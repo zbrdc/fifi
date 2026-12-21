@@ -1,17 +1,15 @@
 /*
- * The in-house Q3_K decode matvec. No vendored includes: the weights are the file's own
- * 110-byte Q3_K blocks (see the layout note at q3k_terms), the activation is the shared
- * quantize_q8_1 output (36 bytes per 32 values: fp16 d, fp16 s, 32 int8 quants; only d and
- * the quants feed this kernel), and the arithmetic is plain f32.
+ * The in-house Q3_K decode matvec, aligned with matvec_q4k.cu and matvec_common.cuh.
+ * Native 110-byte Q3_K blocks (32 hmask, 64 qs, 12 packed 6-bit scales, f16 d at +108)
+ * against q8_1 activations (36 bytes per 32 values).
  *
- * One warp owns one weight row and walks every activation column in turn, like matvec_q5k.
- * Each lane carries the eight block values whose low nibble is lane & 15: two per chunk c (0..3)
- * at group g2 (0..1), where the half selector L >> 4 picks the qs bit pair and hmask bit
- * the value reads. The numerics match the CPU dequant oracle (weights/gguf_dequant.rs q3_k)
- * and the staged GEMM decoder (prefill/gemm_dq_decoders.cuh Q3kDecoder) exactly.
- *
- * Every exported function has C linkage, takes and returns C types only, and wraps its body
- * in try/catch, like matvec_q.cu.
+ * Four warps form a 128-thread CTA. Sixteen lanes cooperate on one 256-value super-block
+ * (two super-blocks per warp per pass, 512 values): each lane reads 4 contiguous qs bytes
+ * and 4 matching hmask bytes via two u16 loads (safe for 2-byte-aligned 110-byte blocks),
+ * keeping them packed across all four 2-bit quarters j=0..3 so qs is read once per super-block
+ * and hmask/scales/d are halved versus 32 lanes/SB. Each quarter decodes to exact signed
+ * int8 (-4..3) via __vsub4 and dots via __dp4a against its q8_1 block. Columns tile inside
+ * the weight loop (RowsPerWarp=2 at ncols>=4) with bit-exact column-invariance across 1..8.
  */
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -19,100 +17,152 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <string.h>
-
 #include "abi.h"
 #include "device.h"
+#include "resident/matvec_common.cuh"
 #include "resident/matvec_q3k.h"
 
 namespace {
 
-const int kQK = 256;    /* values per Q3_K block */
-const int kBlockBytes = 110;
-const int kXBlock = 36; /* bytes per q8_1 block of 32 values */
-const int kWarps = 8;   /* warps per CTA */
+constexpr int kQK = 256;    /* values per Q3_K block */
+constexpr int kBlockBytes = 110;
+constexpr int kXBlock = fifi_matvec::kQ81BlockBytes;
+constexpr int kWarps = 4;   /* warps per CTA */
+constexpr int kSharedRowLimit = 2048;
 
-__device__ __forceinline__ float half_at(const unsigned char *p) {
-    __half raw;
-    memcpy(&raw, p, sizeof(raw));
-    return __half2float(raw);
-}
-
-/* One of the 16 packed 6-bit sub-scales of the ggml aux shuffle, identical to
- * Q3kDecoder::scale_of (prefill/gemm_dq_decoders.cuh) and the CPU oracle: scale `is` is
- * byte is&3 of row is>>2, low nibble of ks[(row&1)*4 + byte] at shift 4*(row>>1), plus the
- * 2-bit high field of ks[8+byte] at shift 2*row. */
-__device__ __forceinline__ int q3k_scale_of(const unsigned char *ks, int is) {
+__device__ __forceinline__ int q3k_scale_of(uint32_t s0, uint32_t s1, uint32_t s2, int is) {
     const int row = is >> 2;
     const int byte = is & 3;
-    const int lo = (ks[(row & 1) * 4 + byte] >> (4 * (row >> 1))) & 0x0f;
-    const int hi = ((ks[8 + byte] >> (2 * row)) & 0x03) << 4;
+    const uint32_t lo_w = (row & 1) ? s1 : s0;
+    const int lo = ((lo_w >> (8 * byte + 4 * (row >> 1))) & 0x0Fu);
+    const int hi = ((s2 >> (8 * byte + 2 * row)) & 0x03u) << 4;
     return lo | hi;
 }
 
-/* One lane's f32 terms of the block: chunk c (0..3) carries values [64c, 64c+64); within
- * it, j = 2*(c&1) + (lane>>4) fixes the qs bit pair and hmask bit, and group g2 owns
- * values [64c + 32*(lane>>4) + 16*g2, +16) at low nibble l = lane&15. The value weighs
- *   d * (scale - 32) * (low2 - (hmask clear ? 4 : 0))
- * against the q8_1 block of its 32-value window. */
-__device__ __forceinline__ void q3k_terms(const unsigned char *block, const unsigned char *xrow,
-                                          int b, int c, int lane, float *acc) {
-    const float d = half_at(block + 108);
-    const unsigned char *hm = block;
-    const unsigned char *qs = block + 32 + 32 * (c >> 1);
-    const unsigned char *ks = block + 96;
-    const int l = lane & 15;
-    const int j = 2 * (c & 1) + (lane >> 4);
-    const unsigned mask_bit = 1u << (4 * (c >> 1) + j);
+__device__ __forceinline__ void load_q3k_row(const unsigned char *base, int b, int half,
+                                             int grp, int w4, uint32_t &qs_w, uint32_t &hm_w,
+                                             float (&ds)[4]) {
+    const unsigned char *blk = base + (size_t)b * kBlockBytes;
+    qs_w = fifi_matvec::u32_align2_ldg(blk + 32 + 32 * half + 16 * grp + 4 * w4);
+    hm_w = fifi_matvec::u32_align2_ldg(blk + 16 * grp + 4 * w4);
+    const uint32_t s0 = fifi_matvec::u32_align2_ldg(blk + 96);
+    const uint32_t s1 = fifi_matvec::u32_align2_ldg(blk + 100);
+    const uint32_t s2 = fifi_matvec::u32_align2_ldg(blk + 104);
+    const float d = fifi_matvec::half_at_ldg(blk + 108);
     #pragma unroll
-    for (int g2 = 0; g2 < 2; ++g2) {
-        const int qv = (int)((qs[16 * g2 + l] >> (2 * j)) & 3) -
-                       ((hm[16 * g2 + l] & mask_bit) == 0 ? 4 : 0);
-        const float dl = d * (float)(q3k_scale_of(ks, (c >> 1) * 8 + 2 * j + g2) - 32);
-        /* Value 64c + 32*jp + 16g2 + l (jp = lane>>4 picks the half) sits in q8_1 block
-         * 8b + 2c + jp at offset 16g2 + l; j is only the qs/hmask shift of the half. */
-        const unsigned char *xb = xrow + (size_t)(8 * b + 2 * c + (lane >> 4)) * kXBlock;
-        const float xv = half_at(xb) * (float)(int8_t)xb[4 + 16 * g2 + l];
-        *acc = fmaf(dl * (float)qv, xv, *acc);
+    for (int j = 0; j < 4; ++j) {
+        ds[j] = __fmul_rn(d, (float)(q3k_scale_of(s0, s1, s2, 8 * half + 2 * j + grp) - 32));
     }
 }
 
-__global__ void __launch_bounds__(256, 2) matvec_q3k(const unsigned char *w,
-                                                     const unsigned char *x_q8, float *y, int k,
-                                                     int rows, int ncols, int w_blocks,
-                                                     size_t x_row_bytes) {
+__device__ __forceinline__ int decode_q3k_quarter(uint32_t qs_w, uint32_t hm_w, int half, int j) {
+    const uint32_t q = (qs_w >> (2 * j)) & 0x03030303u;
+    const uint32_t m = (~(hm_w >> (4 * half + j))) & 0x01010101u;
+    return (int)__vsub4(q, m << 2);
+}
+
+template <int NCols, int WarpsPerRow, int RowsPerWarp>
+__global__ void __launch_bounds__(128, (NCols >= 4) ? 4 : 8)
+matvec_q3k(const unsigned char *__restrict__ w, const unsigned char *__restrict__ x_q8,
+           float *__restrict__ y, int rows, int nblocks, size_t x_row_bytes) {
+    static_assert(kWarps % WarpsPerRow == 0, "a block's warps divide evenly over its rows");
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
-    const int row = blockIdx.x * kWarps + warp;
-    if (row >= rows) {
-        return;
+    const int row_group = blockIdx.x * (kWarps / WarpsPerRow) + warp / WarpsPerRow;
+    const int row0 = row_group * RowsPerWarp;
+    const int share = warp % WarpsPerRow;
+    const bool live0 = row0 < rows;
+    if constexpr (WarpsPerRow == 1) {
+        if (!live0) {
+            return;
+        }
     }
-    const unsigned char *wrow = w + (size_t)row * w_blocks * kBlockBytes;
-    for (int col = 0; col < ncols; ++col) {
-        const unsigned char *xrow = x_q8 + (size_t)col * x_row_bytes;
-        float acc = 0.0f;
-        for (int b = 0; b < w_blocks; ++b) {
-            const unsigned char *block = wrow + (size_t)b * kBlockBytes;
-            #pragma unroll
-            for (int c = 0; c < 4; ++c) {
-                q3k_terms(block, xrow, b, c, lane, &acc);
+    const bool live1 = (RowsPerWarp == 2) && (row0 + 1 < rows);
+    const size_t row_bytes = (size_t)nblocks * kBlockBytes;
+    const unsigned char *w0 = live0 ? (w + (size_t)row0 * row_bytes) : w;
+    const unsigned char *w1 = live1 ? (w0 + row_bytes) : w0;
+    const int sb_in_warp = lane >> 4;
+    const int tid = lane & 15;
+    const int half = tid >> 3;
+    const int grp = (tid >> 2) & 1;
+    const int w4 = tid & 3;
+    const int x_word = 4 * grp + w4;
+    const int q8_base = 4 * half;
+    float acc[RowsPerWarp][NCols] = {};
+    constexpr int kUnroll = (NCols == 1 && RowsPerWarp == 1) ? 4 : 1;
+    #pragma unroll kUnroll
+    for (int b = live0 ? (sb_in_warp + 2 * share) : nblocks; b < nblocks;
+         b += 2 * WarpsPerRow) {
+        uint32_t qs0 = 0u, hm0 = 0u;
+        float ds0[4] = {};
+        load_q3k_row(w0, b, half, grp, w4, qs0, hm0, ds0);
+        uint32_t qs1 = 0u, hm1 = 0u;
+        float ds1[4] = {};
+        if constexpr (RowsPerWarp == 2) {
+            if (live1) {
+                load_q3k_row(w1, b, half, grp, w4, qs1, hm1, ds1);
             }
         }
-        /* Warp reduce the 32 lane partials; every lane holds the sum after the loop. */
+        const size_t q8_off = (size_t)(8 * b + q8_base) * kXBlock;
         #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            acc += __shfl_down_sync(0xffffffffu, acc, off);
-        }
-        if (lane == 0) {
-            y[(size_t)col * rows + row] = acc;
+        for (int col = 0; col < NCols; ++col) {
+            const unsigned char *act_base = x_q8 + (size_t)col * x_row_bytes + q8_off;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned char *act = act_base + (size_t)j * kXBlock;
+                const int a = __ldg(reinterpret_cast<const int *>(act + 4) + x_word);
+                const float dx = fifi_matvec::half_at_ldg(act);
+                const int v0 = decode_q3k_quarter(qs0, hm0, half, j);
+                acc[0][col] = __fmaf_rn(__fmul_rn(ds0[j], dx), (float)__dp4a(v0, a, 0), acc[0][col]);
+                if constexpr (RowsPerWarp == 2) {
+                    const int v1 = decode_q3k_quarter(qs1, hm1, half, j);
+                    acc[1][col] = __fmaf_rn(__fmul_rn(ds1[j], dx), (float)__dp4a(v1, a, 0), acc[1][col]);
+                }
+            }
         }
     }
+    __shared__ float ws[kWarps][RowsPerWarp][NCols];
+    fifi_matvec::finish_cta_rows<kWarps, WarpsPerRow, RowsPerWarp, NCols>(
+        acc, ws, warp, lane, share, row0, rows, live0, live1, y);
 }
 
-bool aligned(const void *p, size_t alignment) { return (uintptr_t)p % alignment == 0; }
+/* Depends ONLY on (rows, k) so column j of any 1..8-column launch is bit-identical to ncols=1. */
+int warps_per_row_for(int rows, int k) {
+    if (rows > kSharedRowLimit) {
+        return 1;
+    }
+    const int iters = k / 512;
+    if (iters <= 2) {
+        return 1;
+    }
+    if (iters <= 4) {
+        return 2;
+    }
+    return 4;
+}
 
-bool apart(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
-    return (uintptr_t)a + a_bytes <= (uintptr_t)b || (uintptr_t)b + b_bytes <= (uintptr_t)a;
+template <int NCols>
+void launch_cols(int warps_per_row, const inference_cuda_matvec_q3k_args &args,
+                 size_t x_row_bytes, cudaStream_t stream) {
+    constexpr int kRpw = (NCols >= 4) ? 2 : 1;
+    const int row_groups = (args.rows - 1) / kRpw + 1;
+    const int groups_per_block = kWarps / warps_per_row;
+    const int blocks = (row_groups - 1) / groups_per_block + 1;
+    const int nblocks = args.k / kQK;
+    const unsigned char *w = (const unsigned char *)args.w;
+    const unsigned char *x_q8 = (const unsigned char *)args.x_q8;
+    dim3 grid(blocks), block(kWarps * 32);
+#define LAUNCH(SHARES) \
+    matvec_q3k<NCols, SHARES, kRpw><<<grid, block, 0, stream>>>( \
+        w, x_q8, args.y, args.rows, nblocks, x_row_bytes)
+    if (warps_per_row == 1) {
+        LAUNCH(1);
+    } else if (warps_per_row == 2) {
+        LAUNCH(2);
+    } else {
+        LAUNCH(4);
+    }
+#undef LAUNCH
 }
 
 }  // namespace
@@ -121,33 +171,47 @@ extern "C" int inference_cuda_matvec_q3k_launch(const inference_cuda_matvec_q3k_
                                                 size_t x_row_bytes, void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
-        if (args == NULL || stream == NULL || x_row_bytes == 0) {
+        if (args == NULL || args->w == NULL || args->x_q8 == NULL || args->y == NULL ||
+            stream == NULL || x_row_bytes == 0 || (x_row_bytes & 3u) != 0) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const int k = args->k;
         const int rows = args->rows;
         const int ncols = args->ncols;
-        if (k <= 0 || k % kQK != 0 || rows <= 0 || ncols <= 0) {
+        if (k <= 0 || k % kQK != 0 || rows <= 0 || ncols <= 0 || ncols > 8) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
-        /* The Rust gate's twins: the column bound, and an x_row_bytes that covers at
-         * least the unpadded k/32 q8_1 blocks of one activation row. */
-        if (ncols > 8 || x_row_bytes < (size_t)(k / 32) * kXBlock) {
+        if (x_row_bytes < (size_t)(k / 32) * kXBlock ||
+            x_row_bytes > SIZE_MAX / (size_t)ncols) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const size_t w_bytes = (size_t)rows * (size_t)(k / kQK) * kBlockBytes;
         const size_t x_bytes = x_row_bytes * (size_t)ncols;
         const size_t y_bytes = (size_t)rows * (size_t)ncols * sizeof(float);
-        if (!aligned(args->w, 4) || !aligned(args->x_q8, 4) || !aligned(args->y, 4)) {
+        if (!fifi_matvec::aligned(args->w, 2) || !fifi_matvec::aligned(args->x_q8, 4) ||
+            !fifi_matvec::aligned(args->y, 4)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
-        if (!apart(args->w, w_bytes, args->y, y_bytes) || !apart(args->x_q8, x_bytes, args->y, y_bytes)) {
+        if (!fifi_matvec::apart(args->w, w_bytes, args->y, y_bytes) ||
+            !fifi_matvec::apart(args->x_q8, x_bytes, args->y, y_bytes)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
-        const int blocks = (rows + kWarps - 1) / kWarps;
-        matvec_q3k<<<blocks, kWarps * 32, 0, (cudaStream_t)stream>>>(
-            (const unsigned char *)args->w, (const unsigned char *)args->x_q8, args->y, k, rows,
-            ncols, k / kQK, x_row_bytes);
+        const int warps_per_row = warps_per_row_for(rows, k);
+#define LAUNCH_COLS(N) \
+    case N: \
+        launch_cols<N>(warps_per_row, *args, x_row_bytes, (cudaStream_t)stream); \
+        break;
+        switch (ncols) {
+            LAUNCH_COLS(1);
+            LAUNCH_COLS(2);
+            LAUNCH_COLS(3);
+            LAUNCH_COLS(4);
+            LAUNCH_COLS(5);
+            LAUNCH_COLS(6);
+            LAUNCH_COLS(7);
+            LAUNCH_COLS(8);
+        }
+#undef LAUNCH_COLS
         Failure failure;
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);

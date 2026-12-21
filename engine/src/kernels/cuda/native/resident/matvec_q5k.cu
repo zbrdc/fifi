@@ -1,17 +1,14 @@
 /*
- * The in-house Q5_K decode matvec. No vendored includes: the weights are the file's own
- * 176-byte Q5_K blocks (16-byte header + 32 high-bit bytes + 128 4-bit code bytes), the
- * activation is the shared quantize_q8_1 output (36 bytes per 32 values: fp16 d, fp16 s,
- * 32 int8 quants), and the inner products use integer __dp4a with f32 group accumulation.
+ * The in-house Q5_K decode matvec, aligned with matvec_q4k.cu and matvec_common.cuh.
+ * Native 176-byte Q5_K super-blocks (16-byte header, 32 qh bytes, 128 qs bytes) against
+ * q8_1 activations (36 bytes per 32 values).
  *
- * One warp owns one weight row. Its 32 lanes partition each 256-value block into all 8
- * 32-value groups in parallel (g = lane >> 2, 4 lanes per group, 8 consecutive values per
- * lane via two 4-byte loads). Multi-column calls tile up to 4 columns per pass over the
- * weight row so each decoded weight block is reused across columns while preserving exact
- * per-column block and warp-reduction order (bit-identical to single-column execution).
- *
- * Every exported function has C linkage, takes and returns C types only, and wraps its body
- * in try/catch, like matvec_q.cu.
+ * Four warps form a 128-thread CTA. Sixteen lanes cooperate on one 256-value super-block
+ * (two super-blocks per warp per pass, 512 values). When w is 16-byte aligned (176 % 16 == 0)
+ * and x_q8 is 8-byte aligned with x_row_bytes % 8 == 0, headers use uint4 loads, qh/qs use
+ * uint2 loads, and act1 + 4 uses int2 loads. Columns 1..8 execute in a single pass over W
+ * (RowsPerWarp=2 at ncols>=4) with exact integer qsum (never reading q8_1.ds.y) and bit-exact
+ * column-invariance across ncols=1..8.
  */
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -19,122 +16,177 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include <string.h>
-
 #include "abi.h"
 #include "device.h"
+#include "resident/matvec_common.cuh"
 #include "resident/matvec_q5k.h"
-#include "resident/k4_scales.cuh"
 
 namespace {
 
-const int kQK = 256;    /* values per Q5_K block */
-const int kBlockBytes = 176;
-const int kXBlock = 36; /* bytes per q8_1 block of 32 values */
-const int kWarps = 8;   /* warps per CTA */
+constexpr int kQK = 256;    /* values per Q5_K block */
+constexpr int kBlockBytes = 176;
+constexpr int kXBlock = fifi_matvec::kQ81BlockBytes;
+constexpr int kWarps = 4;   /* warps per CTA */
+constexpr int kSharedRowLimit = 2048;
 
-__device__ __forceinline__ float half_at(const unsigned char *p) {
-    __half raw;
-    memcpy(&raw, p, sizeof(raw));
-    return __half2float(raw);
+template <bool FastAligned>
+__device__ __forceinline__ void load_q5k_row(const unsigned char *base, int sb, int tid,
+                                             int chunk, int pair,
+                                             int &ql0, int &ql1, int &qh0, int &qh1,
+                                             float &ds0, float &dm0, float &ds1, float &dm1) {
+    const unsigned char *blk = base + (size_t)sb * kBlockBytes;
+    float d, dmin;
+    unsigned sc0, mn0, sc1, mn1;
+    fifi_matvec::load_k4_head_pair<FastAligned>(blk, chunk, d, dmin, sc0, mn0, sc1, mn1);
+    const unsigned char *hp = blk + 16 + 8 * pair;
+    const unsigned char *cp = blk + 48 + 8 * tid;
+    uint32_t h0, h1, c0, c1;
+    if constexpr (FastAligned) {
+        const uint2 hv = __ldg(reinterpret_cast<const uint2 *>(hp));
+        const uint2 cv = __ldg(reinterpret_cast<const uint2 *>(cp));
+        h0 = hv.x;
+        h1 = hv.y;
+        c0 = cv.x;
+        c1 = cv.y;
+    } else {
+        h0 = fifi_matvec::u32_align2_ldg(hp);
+        h1 = fifi_matvec::u32_align2_ldg(hp + 4);
+        c0 = fifi_matvec::u32_align2_ldg(cp);
+        c1 = fifi_matvec::u32_align2_ldg(cp + 4);
+    }
+    const int bit_lo = 2 * chunk;
+    const int bit_hi = bit_lo + 1;
+    ql0 = (int)((c0 & 0x0F0F0F0Fu) | (((h0 >> bit_lo) & 0x01010101u) << 4));
+    ql1 = (int)((c1 & 0x0F0F0F0Fu) | (((h1 >> bit_lo) & 0x01010101u) << 4));
+    qh0 = (int)(((c0 >> 4) & 0x0F0F0F0Fu) | (((h0 >> bit_hi) & 0x01010101u) << 4));
+    qh1 = (int)(((c1 >> 4) & 0x0F0F0F0Fu) | (((h1 >> bit_hi) & 0x01010101u) << 4));
+    ds0 = __fmul_rn(d, (float)sc0);
+    dm0 = -__fmul_rn(dmin, (float)mn0);
+    ds1 = __fmul_rn(d, (float)sc1);
+    dm1 = -__fmul_rn(dmin, (float)mn1);
 }
 
-/* Unpacks 4 consecutive 5-bit unsigned Q5_K codes (values in 0..31) into four signed int8
- * bytes inside one int32 for __dp4a. `code4` holds 4 packed nibble bytes (`hi_half` selects
- * low vs high nibble), `high4` holds the matching 4 high-bit bytes, and `g` (0..7) is the
- * bit index of this 32-value group within each high-bit byte. */
-__device__ __forceinline__ int unpack_q5k_4(uint32_t code4, uint32_t high4, int hi_half, int g) {
-    const uint32_t nib4 = hi_half ? ((code4 >> 4) & 0x0f0f0f0fu) : (code4 & 0x0f0f0f0fu);
-    const uint32_t hbit4 = ((high4 >> g) & 0x01010101u) << 4;
-    return (int)(nib4 | hbit4);
-}
-
-/* Accumulates one lane's 8-value slice of group `g` against one column's q8_1 block using
- * exact integer __dp4a for both the weighted dot product and the activation quant sum (never
- * reading q8_1.ds.y, matching the integer reference bit-for-bit across rounded/unrounded q8_1). */
-__device__ __forceinline__ void accum_col_slice(const unsigned char *xrow, int b, int g, int t,
-                                                int v0, int v1, float mul, float off, float &acc) {
-    const unsigned char *xb = xrow + (size_t)(8 * b + g) * kXBlock;
-    const float dx = half_at(xb);
-    const int *xq = reinterpret_cast<const int *>(xb + 4 + 8 * t);
-    const int x0 = __ldg(xq);
-    const int x1 = __ldg(xq + 1);
-    int dot = __dp4a(v0, x0, 0);
-    dot = __dp4a(v1, x1, dot);
-    int qsum = __dp4a(0x01010101, x0, 0);
-    qsum = __dp4a(0x01010101, x1, qsum);
-    acc = fmaf(dx, fmaf(mul, (float)dot, -off * (float)qsum), acc);
-}
-
-template <int kTileN>
-__global__ void __launch_bounds__(256, 2) matvec_q5k_tiled(const unsigned char *__restrict__ w,
-                                                           const unsigned char *__restrict__ x_q8,
-                                                           float *__restrict__ y, int rows,
-                                                           int ncols, int w_blocks,
-                                                           size_t x_row_bytes) {
+template <int NCols, int WarpsPerRow, int RowsPerWarp, bool FastAligned>
+__global__ void __launch_bounds__(128, (NCols >= 4) ? 4 : 8)
+matvec_q5k(const unsigned char *__restrict__ w, const unsigned char *__restrict__ x_q8,
+           float *__restrict__ y, int rows, int nblocks, size_t x_row_bytes) {
+    static_assert(kWarps % WarpsPerRow == 0, "a block's warps divide evenly over its rows");
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
-    const int row = blockIdx.x * kWarps + warp;
-    if (row >= rows) {
-        return;
-    }
-    const int g = lane >> 2;      /* 0..7: 32-value group within the 256-value block */
-    const int t = lane & 3;       /* 0..3: 8-value slice within the 32-value group */
-    const int c = g >> 1;         /* 0..3: 64-value code chunk */
-    const int hi_half = g & 1;    /* 0: low nibble, 1: high nibble */
-    const unsigned char *wrow = w + (size_t)row * w_blocks * kBlockBytes;
-
-    for (int col0 = 0; col0 < ncols; col0 += kTileN) {
-        const int live = ncols - col0 < kTileN ? (ncols - col0) : kTileN;
-        float acc[kTileN];
-        #pragma unroll
-        for (int j = 0; j < kTileN; ++j) {
-            acc[j] = 0.0f;
-        }
-        for (int b = 0; b < w_blocks; ++b) {
-            const unsigned char *block = wrow + (size_t)b * kBlockBytes;
-            const float d = half_at(block);
-            const float dmin = half_at(block + 2);
-            unsigned sc, mn;
-            scale_min_k4(block + 4, g, sc, mn);
-            const float mul = d * (float)sc;
-            const float off = dmin * (float)mn;
-            const uint32_t *hp = reinterpret_cast<const uint32_t *>(block + 16 + 8 * t);
-            const uint32_t *cp = reinterpret_cast<const uint32_t *>(block + 48 + 32 * c + 8 * t);
-            const uint32_t h0 = __ldg(hp);
-            const uint32_t h1 = __ldg(hp + 1);
-            const uint32_t c0 = __ldg(cp);
-            const uint32_t c1 = __ldg(cp + 1);
-            const int v0 = unpack_q5k_4(c0, h0, hi_half, g);
-            const int v1 = unpack_q5k_4(c1, h1, hi_half, g);
-            #pragma unroll
-            for (int j = 0; j < kTileN; ++j) {
-                if (j < live) {
-                    const unsigned char *xrow = x_q8 + (size_t)(col0 + j) * x_row_bytes;
-                    accum_col_slice(xrow, b, g, t, v0, v1, mul, off, acc[j]);
-                }
-            }
-        }
-        #pragma unroll
-        for (int j = 0; j < kTileN; ++j) {
-            if (j < live) {
-                float sum = acc[j];
-                #pragma unroll
-                for (int off_lane = 16; off_lane > 0; off_lane >>= 1) {
-                    sum += __shfl_down_sync(0xffffffffu, sum, off_lane);
-                }
-                if (lane == 0) {
-                    y[(size_t)(col0 + j) * rows + row] = sum;
-                }
-            }
+    const int row_group = blockIdx.x * (kWarps / WarpsPerRow) + warp / WarpsPerRow;
+    const int row0 = row_group * RowsPerWarp;
+    const int share = warp % WarpsPerRow;
+    const bool live0 = row0 < rows;
+    if constexpr (WarpsPerRow == 1) {
+        if (!live0) {
+            return;
         }
     }
+    const bool live1 = (RowsPerWarp == 2) && (row0 + 1 < rows);
+    const size_t row_bytes = (size_t)nblocks * kBlockBytes;
+    const unsigned char *w0 = live0 ? (w + (size_t)row0 * row_bytes) : w;
+    const unsigned char *w1 = live1 ? (w0 + row_bytes) : w0;
+    const int sb_in_warp = lane >> 4;
+    const int tid = lane & 15;
+    const int chunk = tid >> 2;
+    const int pair = tid & 3;
+    float acc[RowsPerWarp][NCols] = {};
+    constexpr int kUnroll = (NCols <= 2 && RowsPerWarp == 1) ? 4 : 1;
+    #pragma unroll kUnroll
+    for (int sb = live0 ? (sb_in_warp + 2 * share) : nblocks; sb < nblocks;
+         sb += 2 * WarpsPerRow) {
+        int ql0_0, ql1_0, qh0_0, qh1_0;
+        float ds0_0, dm0_0, ds1_0, dm1_0;
+        load_q5k_row<FastAligned>(w0, sb, tid, chunk, pair, ql0_0, ql1_0, qh0_0, qh1_0,
+                                  ds0_0, dm0_0, ds1_0, dm1_0);
+        int ql0_1 = 0, ql1_1 = 0, qh0_1 = 0, qh1_1 = 0;
+        float ds0_1 = 0.0f, dm0_1 = 0.0f, ds1_1 = 0.0f, dm1_1 = 0.0f;
+        if constexpr (RowsPerWarp == 2) {
+            if (live1) {
+                load_q5k_row<FastAligned>(w1, sb, tid, chunk, pair, ql0_1, ql1_1, qh0_1, qh1_1,
+                                          ds0_1, dm0_1, ds1_1, dm1_1);
+            }
+        }
+        const size_t g_off = (size_t)(8 * sb + 2 * chunk) * kXBlock;
+        #pragma unroll
+        for (int col = 0; col < NCols; ++col) {
+            const unsigned char *act0 = x_q8 + (size_t)col * x_row_bytes + g_off;
+            int a0, a1, a2, a3;
+            float dx0, dx1;
+            fifi_matvec::load_q8_1_pair<FastAligned>(act0, pair, a0, a1, a2, a3, dx0, dx1);
+            const float sum0 = (float)__dp4a(a1, 0x01010101, __dp4a(a0, 0x01010101, 0));
+            const float sum1 = (float)__dp4a(a3, 0x01010101, __dp4a(a2, 0x01010101, 0));
+            const float dot0_0 = (float)__dp4a(ql1_0, a1, __dp4a(ql0_0, a0, 0));
+            const float dot1_0 = (float)__dp4a(qh1_0, a3, __dp4a(qh0_0, a2, 0));
+            const float t0_0 = __fmaf_rn(ds0_0, dot0_0, __fmul_rn(dm0_0, sum0));
+            const float t1_0 = __fmaf_rn(ds1_0, dot1_0, __fmul_rn(dm1_0, sum1));
+            acc[0][col] = __fmaf_rn(dx1, t1_0, __fmaf_rn(dx0, t0_0, acc[0][col]));
+            if constexpr (RowsPerWarp == 2) {
+                const float dot0_1 = (float)__dp4a(ql1_1, a1, __dp4a(ql0_1, a0, 0));
+                const float dot1_1 = (float)__dp4a(qh1_1, a3, __dp4a(qh0_1, a2, 0));
+                const float t0_1 = __fmaf_rn(ds0_1, dot0_1, __fmul_rn(dm0_1, sum0));
+                const float t1_1 = __fmaf_rn(ds1_1, dot1_1, __fmul_rn(dm1_1, sum1));
+                acc[1][col] = __fmaf_rn(dx1, t1_1, __fmaf_rn(dx0, t0_1, acc[1][col]));
+            }
+        }
+    }
+    __shared__ float ws[kWarps][RowsPerWarp][NCols];
+    fifi_matvec::finish_cta_rows<kWarps, WarpsPerRow, RowsPerWarp, NCols>(
+        acc, ws, warp, lane, share, row0, rows, live0, live1, y);
 }
 
-bool aligned(const void *p, size_t alignment) { return (uintptr_t)p % alignment == 0; }
+/* Depends ONLY on (rows, k) so column j of any 1..8-column launch is bit-identical to ncols=1. */
+int warps_per_row_for(int rows, int k) {
+    if (rows > kSharedRowLimit) {
+        return 1;
+    }
+    const int iters = k / 512;
+    if (iters <= 2) {
+        return 1;
+    }
+    if (iters <= 4) {
+        return 2;
+    }
+    return 4;
+}
 
-bool apart(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
-    return (uintptr_t)a + a_bytes <= (uintptr_t)b || (uintptr_t)b + b_bytes <= (uintptr_t)a;
+template <int NCols>
+void launch_cols(int warps_per_row, const inference_cuda_matvec_q5k_args &args,
+                 size_t x_row_bytes, cudaStream_t stream) {
+    constexpr int kRpw = (NCols >= 4) ? 2 : 1;
+    const int row_groups = (args.rows - 1) / kRpw + 1;
+    const int groups_per_block = kWarps / warps_per_row;
+    const int blocks = (row_groups - 1) / groups_per_block + 1;
+    const int nblocks = args.k / kQK;
+    const unsigned char *w = (const unsigned char *)args.w;
+    const unsigned char *x_q8 = (const unsigned char *)args.x_q8;
+    const bool fast_aligned = fifi_matvec::aligned(args.w, 16) &&
+                              fifi_matvec::aligned(args.x_q8, 8) &&
+                              ((x_row_bytes & 7u) == 0u);
+    dim3 grid(blocks), block(kWarps * 32);
+#define LAUNCH(SHARES, FAST) \
+    matvec_q5k<NCols, SHARES, kRpw, FAST><<<grid, block, 0, stream>>>( \
+        w, x_q8, args.y, args.rows, nblocks, x_row_bytes)
+    if (warps_per_row == 1) {
+        if (fast_aligned) {
+            LAUNCH(1, true);
+        } else {
+            LAUNCH(1, false);
+        }
+    } else if (warps_per_row == 2) {
+        if (fast_aligned) {
+            LAUNCH(2, true);
+        } else {
+            LAUNCH(2, false);
+        }
+    } else {
+        if (fast_aligned) {
+            LAUNCH(4, true);
+        } else {
+            LAUNCH(4, false);
+        }
+    }
+#undef LAUNCH
 }
 
 }  // namespace
@@ -143,38 +195,47 @@ extern "C" int inference_cuda_matvec_q5k_launch(const inference_cuda_matvec_q5k_
                                                 size_t x_row_bytes, void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
-        if (args == NULL || stream == NULL || x_row_bytes == 0) {
+        if (args == NULL || args->w == NULL || args->x_q8 == NULL || args->y == NULL ||
+            stream == NULL || x_row_bytes == 0 || (x_row_bytes & 3u) != 0) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const int k = args->k;
         const int rows = args->rows;
         const int ncols = args->ncols;
-        if (k <= 0 || k % kQK != 0 || rows <= 0 || ncols <= 0) {
+        if (k <= 0 || k % kQK != 0 || rows <= 0 || ncols <= 0 || ncols > 8) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        if (x_row_bytes < (size_t)(k / 32) * kXBlock ||
+            x_row_bytes > SIZE_MAX / (size_t)ncols) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const size_t w_bytes = (size_t)rows * (size_t)(k / kQK) * kBlockBytes;
         const size_t x_bytes = x_row_bytes * (size_t)ncols;
         const size_t y_bytes = (size_t)rows * (size_t)ncols * sizeof(float);
-        if (!aligned(args->w, 4) || !aligned(args->x_q8, 4) || !aligned(args->y, 4)) {
+        if (!fifi_matvec::aligned(args->w, 2) || !fifi_matvec::aligned(args->x_q8, 4) ||
+            !fifi_matvec::aligned(args->y, 4)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
-        if (!apart(args->w, w_bytes, args->y, y_bytes) || !apart(args->x_q8, x_bytes, args->y, y_bytes)) {
+        if (!fifi_matvec::apart(args->w, w_bytes, args->y, y_bytes) ||
+            !fifi_matvec::apart(args->x_q8, x_bytes, args->y, y_bytes)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
-        const int blocks = (rows + kWarps - 1) / kWarps;
-        if (ncols == 1) {
-            matvec_q5k_tiled<1><<<blocks, kWarps * 32, 0, (cudaStream_t)stream>>>(
-                (const unsigned char *)args->w, (const unsigned char *)args->x_q8, args->y, rows,
-                ncols, k / kQK, x_row_bytes);
-        } else if (ncols == 2) {
-            matvec_q5k_tiled<2><<<blocks, kWarps * 32, 0, (cudaStream_t)stream>>>(
-                (const unsigned char *)args->w, (const unsigned char *)args->x_q8, args->y, rows,
-                ncols, k / kQK, x_row_bytes);
-        } else {
-            matvec_q5k_tiled<4><<<blocks, kWarps * 32, 0, (cudaStream_t)stream>>>(
-                (const unsigned char *)args->w, (const unsigned char *)args->x_q8, args->y, rows,
-                ncols, k / kQK, x_row_bytes);
+        const int warps_per_row = warps_per_row_for(rows, k);
+#define LAUNCH_COLS(N) \
+    case N: \
+        launch_cols<N>(warps_per_row, *args, x_row_bytes, (cudaStream_t)stream); \
+        break;
+        switch (ncols) {
+            LAUNCH_COLS(1);
+            LAUNCH_COLS(2);
+            LAUNCH_COLS(3);
+            LAUNCH_COLS(4);
+            LAUNCH_COLS(5);
+            LAUNCH_COLS(6);
+            LAUNCH_COLS(7);
+            LAUNCH_COLS(8);
         }
+#undef LAUNCH_COLS
         Failure failure;
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
