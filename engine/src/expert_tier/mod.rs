@@ -21,16 +21,19 @@
 //! 3. a GPU expert kernel: [`GpuExpertStore`] uploads an expert part and reports free VRAM; the
 //!    family's decode step calls its own device kernel on resident keys.
 //!
-//! The CPU pool and mapping follow the patterns of `family::qwen::qwen36::tiered` (`cpu_pool`,
-//! `mapped_file`, `host`), whose [`MappedFile`](crate::family::mapped_file) this
-//! reuses unchanged; extracting that module onto this interface is the next step.
+//! The CPU pool (`cpu_pool`), expert locator (`locator`), layer server (`server`), and router
+//! guess (`guess`) now live directly in this shared module alongside [`MappedFile`](crate::family::mapped_file).
 
 mod cpu;
+pub mod cpu_pool;
 pub(crate) mod gpu_stream;
+pub mod guess;
+pub mod locator;
 mod overlap;
 mod plan;
 mod report;
 mod residency;
+pub mod server;
 mod stream;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 mod stream_cuda;

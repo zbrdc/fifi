@@ -10,14 +10,11 @@
 //! mapping of [`crate::family::mapped_file`]. The tiered step uses it through `cuda/tiered_step.rs`
 //! and `cuda/tiered_load.rs`.
 
-pub mod cpu_pool;
-pub mod guess;
+pub use crate::expert_tier::{cpu_pool, guess, locator, server};
 pub mod host;
-pub mod locator;
 pub mod policy;
 pub mod report;
 pub mod residency;
-pub mod server;
 pub mod watchdog;
 
 /// Environment override disabling chunked prefill in tiered Q36 sessions (`0` turns it off).
@@ -250,9 +247,9 @@ mod tests {
             include_str!("policy.rs"),
             include_str!("residency.rs"),
             include_str!("report.rs"),
-            include_str!("cpu_pool.rs"),
-            include_str!("guess.rs"),
-            include_str!("locator.rs"),
+            include_str!("../../../../expert_tier/cpu_pool.rs"),
+            include_str!("../../../../expert_tier/guess.rs"),
+            include_str!("../../../../expert_tier/locator.rs"),
         ] {
             assert!(!source.contains(&needle));
         }

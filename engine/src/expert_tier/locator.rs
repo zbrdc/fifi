@@ -156,7 +156,7 @@ impl ExpertLocator {
     }
 
     /// Bytes of one expert (gate + up + down) — the number
-    /// [`ExpertSize::bytes`](super::budget::ExpertSize::bytes) wants. Units:
+    /// [`ExpertSize::bytes`](crate::family::tier_budget::ExpertSize::bytes) wants. Units:
     /// bytes, `u64` so the budget planners consume it directly.
     pub fn expert_bytes(&self) -> u64 {
         self.expert_bytes
@@ -205,7 +205,7 @@ impl ExpertLocator {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::{ExpertLocator, ExpertTensorNames, LocatorError};
-    use crate::family::qwen::qwen36::tiered::cpu_pool::{CpuPool, MappedRegion};
+    use crate::expert_tier::cpu_pool::{CpuPool, MappedRegion};
     use crate::family::qwen::qwen36::tiered::{PolicyMode, TieredConfig};
     use crate::family::tier_budget::ExpertSize;
     use crate::kernels::expert_cpu::{
@@ -565,8 +565,8 @@ pub(crate) mod tests {
         // The whole host path: a synthetic GGUF written to disk, mapped read-only
         // by `MappedFile`, indexed by the locator and run on a 3-thread Q8_K pool
         // gives the bits of the same jobs over the file's bytes held in memory.
+        use crate::expert_tier::cpu_pool::ExpertKernel;
         use crate::family::mapped_file::MappedFile;
-        use crate::family::qwen::qwen36::tiered::cpu_pool::ExpertKernel;
         use crate::kernels::expert_cpu_q8k::DotBackend;
         use std::io::Write;
 

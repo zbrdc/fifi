@@ -3,12 +3,12 @@
 //! and the CPU pool are real, over the synthetic GGUF fixtures of the locator tests —
 //! so every answer is checked against the same jobs run through a fresh pool.
 
-use crate::family::qwen::qwen36::tiered::cpu_pool::{CpuPool, ExpertJob, MappedRegion, PoolError};
-use crate::family::qwen::qwen36::tiered::locator::ExpertLocator;
-use crate::family::qwen::qwen36::tiered::locator::ExpertTensorNames;
-use crate::family::qwen::qwen36::tiered::locator::LocatorError;
-use crate::family::qwen::qwen36::tiered::locator::tests::{Lcg, expert_file, parse};
-use crate::family::qwen::qwen36::tiered::server::{
+use crate::expert_tier::cpu_pool::{CpuPool, ExpertJob, MappedRegion, PoolError};
+use crate::expert_tier::locator::ExpertLocator;
+use crate::expert_tier::locator::ExpertTensorNames;
+use crate::expert_tier::locator::LocatorError;
+use crate::expert_tier::locator::tests::{Lcg, expert_file, parse};
+use crate::expert_tier::server::{
     ERR_ANSWER, ERR_BAD_REQUEST, ERR_DEAD, ERR_LOCATOR, ERR_MISSING, ERR_NON_FINITE, ERR_POOL,
     ERR_ROW, LayerServer, RequestPort, ServeError, ServerRequest,
 };

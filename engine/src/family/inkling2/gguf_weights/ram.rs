@@ -5,13 +5,13 @@ use std::{cell::RefCell, collections::BTreeMap, ops::Range};
 use super::{GgufCuda, GgufTextWeights, MappedFile, TextSpec, bad, expert_layer_order};
 use crate::{
     EngError,
+    expert_tier::guess::{LayerRouter, RecallMeter, RouterGuess},
     family::{
         inkling2::cpu_forward::{route, sigmoid},
         mem::{
             HostFacts,
             resource_cost::{RamTierBudget, plan_host_ram_tier, should_issue_predictive_prefetch},
         },
-        qwen::qwen36::tiered::guess::{LayerRouter, RecallMeter, RouterGuess},
     },
 };
 

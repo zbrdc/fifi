@@ -1030,8 +1030,8 @@ mod tests {
                 0,
             ),
             (
-                "tiered/locator.rs",
-                include_str!("../family/qwen/qwen36/tiered/locator.rs"),
+                "expert_tier/locator.rs",
+                include_str!("../expert_tier/locator.rs"),
                 0,
             ),
             (
@@ -1040,8 +1040,8 @@ mod tests {
                 0,
             ),
             (
-                "tiered/cpu_pool.rs",
-                include_str!("../family/qwen/qwen36/tiered/cpu_pool.rs"),
+                "expert_tier/cpu_pool.rs",
+                include_str!("../expert_tier/cpu_pool.rs"),
                 0,
             ),
             (
@@ -1055,8 +1055,8 @@ mod tests {
                 0,
             ),
             (
-                "tiered/guess.rs",
-                include_str!("../family/qwen/qwen36/tiered/guess.rs"),
+                "expert_tier/guess.rs",
+                include_str!("../expert_tier/guess.rs"),
                 0,
             ),
             (

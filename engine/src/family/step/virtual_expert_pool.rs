@@ -13,10 +13,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::EngError;
+use crate::expert_tier::cpu_pool::MappedRegion;
 use crate::expert_tier::{RawStageBankLayout, RawStagePoolPlan};
 use crate::family::mem::HostFacts;
 use crate::family::mem::resource_ledger::ResourceLedger;
-use crate::family::qwen::qwen36::tiered::cpu_pool::MappedRegion;
 use crate::family::step::moe::{ExpertInput, ExpertStep};
 use crate::family::step::rows::StepIo;
 use crate::kernels::cuda::prefill::gemm_q::{GemmQIds, GemmQType};
