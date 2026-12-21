@@ -532,6 +532,23 @@ impl NemoProjector {
         let _ = (slot, selected, latent, activate);
         Ok(None)
     }
+
+    pub(crate) fn moe_routed_batch<F: FnMut(&mut [f32])>(
+        &mut self,
+        slot: usize,
+        selected_rows: &[Vec<(usize, f32)>],
+        latents: &[Vec<f32>],
+        activate: F,
+    ) -> Result<Option<Vec<Vec<f32>>>, EngError> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if let Some(cuda) = self.cuda.as_mut() {
+            return cuda
+                .moe_routed_batch(slot, selected_rows, latents, activate)
+                .map(Some);
+        }
+        let _ = (slot, selected_rows, latents, activate);
+        Ok(None)
+    }
 }
 
 impl Projector for NemoProjector {
@@ -1361,6 +1378,283 @@ mod cuda_state {
                 }
             }
             Ok(routed)
+        }
+
+        /// Runs routed MXFP4 experts for a chunk of rows at MoE `slot`, staging each
+        /// unique cold expert at most once per bank batch and reducing each row in
+        /// its original selection order for exact parity with [`Self::moe_routed`].
+        pub(super) fn moe_routed_batch<F: FnMut(&mut [f32])>(
+            &mut self,
+            slot: usize,
+            selected_rows: &[Vec<(usize, f32)>],
+            latents: &[Vec<f32>],
+            mut activate: F,
+        ) -> Result<Vec<Vec<f32>>, EngError> {
+            let num_rows = selected_rows.len();
+            if num_rows != latents.len() {
+                return Err(EngError::BadRequest(format!(
+                    "nemochonk cuda: moe_routed_batch got {num_rows} selections and {} latents",
+                    latents.len()
+                )));
+            }
+            if num_rows == 0 {
+                return Ok(Vec::new());
+            }
+            if num_rows == 1 {
+                return Ok(vec![self.moe_routed(
+                    slot,
+                    &selected_rows[0],
+                    &latents[0],
+                    activate,
+                )?]);
+            }
+            let experts = self.source.index.experts();
+            if slot >= self.source.index.layers() {
+                return Err(EngError::BadRequest(format!(
+                    "nemochonk cuda: MoE slot {slot} is outside {}",
+                    self.source.index.layers()
+                )));
+            }
+            for (row_idx, (selected, latent)) in
+                selected_rows.iter().zip(latents.iter()).enumerate()
+            {
+                if latent.len() != self.latent {
+                    return Err(EngError::BadRequest(format!(
+                        "nemochonk cuda: row {row_idx} routed MOE takes {} latent values, got {}",
+                        self.latent,
+                        latent.len()
+                    )));
+                }
+                if selected.len() > self.top_k {
+                    return Err(EngError::BadRequest(format!(
+                        "nemochonk cuda: row {row_idx} routed MOE takes at most {} experts, got {}",
+                        self.top_k,
+                        selected.len()
+                    )));
+                }
+                for &(expert, weight) in selected {
+                    if expert >= experts {
+                        return Err(EngError::BadRequest(format!(
+                            "nemochonk cuda: selected expert {expert} is outside 0..{experts}"
+                        )));
+                    }
+                    if !weight.is_finite() {
+                        return Err(EngError::BadRequest(
+                            "nemochonk cuda: routed expert weight is not finite".into(),
+                        ));
+                    }
+                }
+            }
+
+            let mut resident_items: Vec<(usize, usize, usize)> = Vec::new();
+            let mut cold_map: BTreeMap<u32, Vec<(usize, usize)>> = BTreeMap::new();
+            let mut down_parts: Vec<Vec<Option<Vec<f32>>>> = selected_rows
+                .iter()
+                .map(|sel| vec![None; sel.len()])
+                .collect();
+
+            for (row_idx, selected) in selected_rows.iter().enumerate() {
+                for (sel_idx, &(expert, _)) in selected.iter().enumerate() {
+                    let id = ExpertId {
+                        layer: slot as u32,
+                        expert: expert as u32,
+                    };
+                    if self.residency.placement(id) == Placement::Gpu {
+                        resident_items.push((row_idx, sel_idx, expert));
+                    } else {
+                        cold_map
+                            .entry(expert as u32)
+                            .or_default()
+                            .push((row_idx, sel_idx));
+                    }
+                }
+            }
+
+            let Self {
+                dense,
+                source,
+                stream,
+                x_buf,
+                y_buf,
+                part_bytes,
+                expert_ff,
+                latent: latent_dim,
+                top_k,
+                resident,
+                banks,
+                ..
+            } = self;
+            let context = dense.context();
+            let chunk_cap = (*top_k).max(1);
+
+            let run_work_chunk = |compute: &DeviceStream,
+                                  lease: Option<&CudaBankLease<'_>>,
+                                  items: &[(usize, usize, usize)],
+                                  down_parts: &mut [Vec<Option<Vec<f32>>>],
+                                  activate: &mut F|
+             -> Result<(), EngError> {
+                let count = items.len();
+                if count == 0 {
+                    return Ok(());
+                }
+                let mut x_up = Vec::with_capacity(count * *latent_dim * 4);
+                for &(row_idx, _, _) in items {
+                    for &value in &latents[row_idx] {
+                        x_up.extend_from_slice(&value.to_le_bytes());
+                    }
+                }
+                context.upload_at(x_buf, 0, &x_up)?;
+                let mut up_calls = Vec::with_capacity(count);
+                for (item_idx, &(_, _, expert)) in items.iter().enumerate() {
+                    let id = ExpertId {
+                        layer: slot as u32,
+                        expert: expert as u32,
+                    };
+                    let weight = if let Some(lease) = lease {
+                        lease.part(id, 0)?.data
+                    } else {
+                        let bank = resident
+                            .get(&(slot as u32))
+                            .and_then(|parts| parts[0].as_ref())
+                            .ok_or_else(|| {
+                                EngError::Checkpoint(format!(
+                                    "nemochonk cuda: resident expert {expert} of slot {slot} has no up bank"
+                                ))
+                            })?;
+                        bank.range(expert * part_bytes[0], part_bytes[0])?
+                    };
+                    up_calls.push(DenseGemvCall {
+                        shape: DenseGemvShape::packed(1, *expert_ff, *latent_dim),
+                        dtype: DenseDtype::PackedGguf(GgufType::Mxfp4),
+                        w: weight,
+                        x: x_buf.range(item_idx * *latent_dim * 4, *latent_dim * 4)?,
+                        y: y_buf.range(item_idx * *expert_ff * 4, *expert_ff * 4)?,
+                    });
+                }
+                context.dense_gemv_group(compute, &up_calls)?;
+                compute.synchronize()?;
+                let mut up_host = vec![0u8; count * *expert_ff * 4];
+                context.download_range(y_buf.range(0, up_host.len())?, &mut up_host)?;
+                let mut activated = Vec::with_capacity(count * *expert_ff * 4);
+                for item_idx in 0..count {
+                    let start = item_idx * *expert_ff * 4;
+                    let mut values: Vec<f32> = up_host[start..start + *expert_ff * 4]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|word| f32::from_le_bytes(*word))
+                        .collect();
+                    activate(&mut values);
+                    for value in values {
+                        activated.extend_from_slice(&value.to_le_bytes());
+                    }
+                }
+                context.upload_at(x_buf, 0, &activated)?;
+                let mut down_calls = Vec::with_capacity(count);
+                for (item_idx, &(_, _, expert)) in items.iter().enumerate() {
+                    let id = ExpertId {
+                        layer: slot as u32,
+                        expert: expert as u32,
+                    };
+                    let weight = if let Some(lease) = lease {
+                        lease.part(id, 1)?.data
+                    } else {
+                        let bank = resident
+                            .get(&(slot as u32))
+                            .and_then(|parts| parts[1].as_ref())
+                            .ok_or_else(|| {
+                                EngError::Checkpoint(format!(
+                                    "nemochonk cuda: resident expert {expert} of slot {slot} has no down bank"
+                                ))
+                            })?;
+                        bank.range(expert * part_bytes[1], part_bytes[1])?
+                    };
+                    down_calls.push(DenseGemvCall {
+                        shape: DenseGemvShape::packed(1, *latent_dim, *expert_ff),
+                        dtype: DenseDtype::PackedGguf(GgufType::Mxfp4),
+                        w: weight,
+                        x: x_buf.range(item_idx * *expert_ff * 4, *expert_ff * 4)?,
+                        y: y_buf.range(item_idx * *latent_dim * 4, *latent_dim * 4)?,
+                    });
+                }
+                context.dense_gemv_group(compute, &down_calls)?;
+                compute.synchronize()?;
+                let mut down_host = vec![0u8; count * *latent_dim * 4];
+                context.download_range(y_buf.range(0, down_host.len())?, &mut down_host)?;
+                for (item_idx, &(row_idx, sel_idx, _)) in items.iter().enumerate() {
+                    let start = item_idx * *latent_dim * 4;
+                    let values: Vec<f32> = down_host[start..start + *latent_dim * 4]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|word| f32::from_le_bytes(*word))
+                        .collect();
+                    down_parts[row_idx][sel_idx] = Some(values);
+                }
+                Ok(())
+            };
+
+            for chunk in resident_items.chunks(chunk_cap) {
+                run_work_chunk(stream, None, chunk, &mut down_parts, &mut activate)?;
+            }
+
+            let cold_experts: Vec<u32> = cold_map.keys().copied().collect();
+            for expert_chunk in cold_experts.chunks(chunk_cap) {
+                let cold_ids: Vec<ExpertId> = expert_chunk
+                    .iter()
+                    .map(|&expert| ExpertId {
+                        layer: slot as u32,
+                        expert,
+                    })
+                    .collect();
+                let (bank, _) = banks.slots_mut();
+                let lease = bank.stage_demand(context, source, &cold_ids)?;
+                let mut items: Vec<(usize, usize, usize)> = Vec::new();
+                for &expert in expert_chunk {
+                    if let Some(uses) = cold_map.get(&expert) {
+                        for &(row_idx, sel_idx) in uses {
+                            items.push((row_idx, sel_idx, expert as usize));
+                        }
+                    }
+                }
+                let run_result: Result<(), EngError> = (|| {
+                    let compute = lease
+                        .as_ref()
+                        .map(CudaBankLease::stream)
+                        .unwrap_or(&*stream);
+                    for chunk in items.chunks(chunk_cap) {
+                        run_work_chunk(
+                            compute,
+                            lease.as_ref(),
+                            chunk,
+                            &mut down_parts,
+                            &mut activate,
+                        )?;
+                    }
+                    Ok(())
+                })();
+                if let Some(lease) = lease {
+                    lease.finish()?;
+                }
+                run_result?;
+            }
+
+            let mut outputs = Vec::with_capacity(num_rows);
+            for (row_idx, selected) in selected_rows.iter().enumerate() {
+                let mut routed = vec![0.0f32; *latent_dim];
+                for (sel_idx, &(_, weight)) in selected.iter().enumerate() {
+                    let values = down_parts[row_idx][sel_idx].as_deref().ok_or_else(|| {
+                        EngError::Checkpoint(format!(
+                            "nemochonk cuda: missing routed expert output for row {row_idx} slot {slot}"
+                        ))
+                    })?;
+                    for (acc, &value) in routed.iter_mut().zip(values) {
+                        *acc += weight * value;
+                    }
+                }
+                outputs.push(routed);
+            }
+            Ok(outputs)
         }
     }
 }

@@ -37,8 +37,9 @@ use crate::weights::{
     nemochonk_backend::checkpoint_context, nemochonk_checkpoint::CheckpointManifest,
 };
 
-// Every row is a synchronous host forward; allow cancellation between rows.
-const PREFILL_PIECE: usize = 1;
+// Process prompts in 16-row chunks so cold MoE experts stage once per chunk while allowing
+// cancellation between chunks.
+const PREFILL_PIECE: usize = 16;
 
 /// The context the model was trained for, from its header.
 fn trained_context(file: &Path) -> Result<u32, EngError> {

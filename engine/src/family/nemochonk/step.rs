@@ -261,6 +261,258 @@ impl Step {
         Ok(final_hidden)
     }
 
+    /// Advances the model by one chunk of prompt tokens layer-by-layer so shared
+    /// cold MoE experts are staged once per bank batch across the chunk.
+    pub(crate) fn advance_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if tokens.len() == 1 {
+            return self.advance(tokens[0]).map(drop);
+        }
+        let geometry = self.weights.geometry().clone();
+        for &token in tokens {
+            if token as usize >= geometry.vocab {
+                return Err(EngError::BadRequest(format!(
+                    "nemochonk: token {token} is outside the vocabulary {}",
+                    geometry.vocab
+                )));
+            }
+        }
+        let end_pos = self.state.pos.checked_add(tokens.len()).ok_or_else(|| {
+            EngError::BadRequest("nemochonk: prompt length overflows context".into())
+        })?;
+        if end_pos > geometry.context {
+            return Err(EngError::BadRequest(format!(
+                "nemochonk: position {} exceeds declared context {}",
+                end_pos - 1,
+                geometry.context
+            )));
+        }
+        let base_pos = self.state.pos;
+        let weights = &self.weights;
+        let projector = &mut self.projector;
+        let state = &mut self.state;
+
+        let mut streams_by_row = Vec::with_capacity(tokens.len());
+        for &token in tokens {
+            let embedded = projector.rows(weights.token_embd(), &[token])?;
+            if embedded.len() != geometry.dim {
+                return Err(EngError::Checkpoint(format!(
+                    "nemochonk: embedding row has {} values, expected {}",
+                    embedded.len(),
+                    geometry.dim
+                )));
+            }
+            let mut streams = vec![0.0; geometry.hyper * geometry.dim];
+            for stream in 0..geometry.hyper {
+                streams[stream * geometry.dim..(stream + 1) * geometry.dim]
+                    .copy_from_slice(&embedded);
+            }
+            streams_by_row.push(streams);
+        }
+
+        for (block, layer) in weights.layers().iter().enumerate() {
+            let mut shortcuts = Vec::with_capacity(tokens.len());
+            for (row_idx, streams) in streams_by_row.iter_mut().enumerate() {
+                let attn_input = read_streams(
+                    &layer.attn_connection,
+                    &layer.attn_norm,
+                    streams,
+                    geometry.eps,
+                    geometry.dim,
+                )?;
+                let shortcut = match &layer.shortcut {
+                    Some((read, norm)) => Some(read_streams_weights(
+                        read,
+                        norm,
+                        streams,
+                        geometry.eps,
+                        geometry.dim,
+                    )?),
+                    None => None,
+                };
+                let update = match (&layer.mixer, &mut state.blocks[block]) {
+                    (MixerWeights::Gdp(gdp), BlockState::Gdp(gdp_state)) => {
+                        gdp_step(&geometry, gdp, gdp_state, projector, &attn_input, block)?
+                    }
+                    (MixerWeights::Sparse(sparse), BlockState::Sparse(sparse_state)) => {
+                        sparse_step(
+                            &geometry,
+                            sparse,
+                            sparse_state,
+                            projector,
+                            &attn_input,
+                            base_pos + row_idx,
+                            block,
+                        )?
+                    }
+                    _ => {
+                        return Err(EngError::Checkpoint(format!(
+                            "nemochonk: block {block} state does not match its mixer"
+                        )));
+                    }
+                };
+                write_streams(
+                    &layer.attn_connection,
+                    streams,
+                    &update,
+                    geometry.hyper,
+                    geometry.dim,
+                );
+                shortcuts.push(shortcut);
+            }
+
+            if let Some(norm) = &layer.ffn_norm {
+                let connection = layer.ffn_connection.as_ref().ok_or_else(|| {
+                    EngError::Checkpoint(format!(
+                        "nemochonk: block {block} has an FFN norm without a connection"
+                    ))
+                })?;
+                match &layer.ffn {
+                    FfnWeights::None => {
+                        return Err(EngError::Checkpoint(format!(
+                            "nemochonk: block {block} has no FFN for its norm"
+                        )));
+                    }
+                    FfnWeights::Dense(dense) => {
+                        for streams in &mut streams_by_row {
+                            let ffn_input = read_streams(
+                                connection,
+                                norm,
+                                streams,
+                                geometry.eps,
+                                geometry.dim,
+                            )?;
+                            let mut hidden = projector.linear(&dense.up, &ffn_input)?;
+                            clamped_relu2(&mut hidden);
+                            let update = projector.linear(&dense.down, &hidden)?;
+                            write_streams(
+                                connection,
+                                streams,
+                                &update,
+                                geometry.hyper,
+                                geometry.dim,
+                            );
+                        }
+                    }
+                    FfnWeights::Moe(moe) => {
+                        let mut ffn_inputs = Vec::with_capacity(tokens.len());
+                        let mut selected_rows = Vec::with_capacity(tokens.len());
+                        let mut latents = Vec::with_capacity(tokens.len());
+                        for (row_idx, streams) in streams_by_row.iter().enumerate() {
+                            let ffn_input = read_streams(
+                                connection,
+                                norm,
+                                streams,
+                                geometry.eps,
+                                geometry.dim,
+                            )?;
+                            let shortcut = shortcuts[row_idx].as_deref().ok_or_else(|| {
+                                EngError::Checkpoint(format!(
+                                    "nemochonk: MoE block {block} has no shortcut read"
+                                ))
+                            })?;
+                            let logits = projector.linear(&moe.gate, shortcut)?;
+                            if logits.len() != geometry.experts
+                                || moe.exp_bias.len() != geometry.experts
+                            {
+                                return Err(EngError::Checkpoint(format!(
+                                    "nemochonk: MoE router width differs from geometry at slot {}",
+                                    moe.expert_slot
+                                )));
+                            }
+                            let selected = select_experts(
+                                &logits,
+                                &moe.exp_bias,
+                                geometry.top_k,
+                                geometry.routed_scale,
+                                geometry.router_bias_on_logits,
+                            );
+                            let latent = projector.linear(&moe.latent_down, shortcut)?;
+                            if latent.len() != geometry.latent {
+                                return Err(EngError::Checkpoint(
+                                    "nemochonk: latent down projection width differs from geometry"
+                                        .into(),
+                                ));
+                            }
+                            ffn_inputs.push(ffn_input);
+                            selected_rows.push(selected);
+                            latents.push(latent);
+                        }
+                        let routed_rows = match projector.moe_routed_batch(
+                            moe.expert_slot,
+                            &selected_rows,
+                            &latents,
+                            clamped_relu2,
+                        )? {
+                            Some(rows) => rows,
+                            None => {
+                                let mut rows = Vec::with_capacity(tokens.len());
+                                for (selected, latent) in selected_rows.iter().zip(&latents) {
+                                    let mut routed = vec![0.0f32; geometry.latent];
+                                    for &(expert, weight) in selected {
+                                        let slices = weights
+                                            .expert_index()
+                                            .slices(moe.expert_slot, expert)?;
+                                        let mut up = projector.expert_slice_linear(
+                                            &slices.up,
+                                            geometry.expert_ff,
+                                            geometry.latent,
+                                            latent,
+                                        )?;
+                                        clamped_relu2(&mut up);
+                                        let down = projector.expert_slice_linear(
+                                            &slices.down,
+                                            geometry.latent,
+                                            geometry.expert_ff,
+                                            &up,
+                                        )?;
+                                        for (acc, value) in routed.iter_mut().zip(down) {
+                                            *acc += weight * value;
+                                        }
+                                    }
+                                    rows.push(routed);
+                                }
+                                rows
+                            }
+                        };
+                        for ((streams, ffn_input), routed) in
+                            streams_by_row.iter_mut().zip(&ffn_inputs).zip(&routed_rows)
+                        {
+                            let routed_norm = rms_plain(routed, &moe.routed_norm, geometry.eps)?;
+                            let routed_up = projector.linear(&moe.latent_up, &routed_norm)?;
+                            let mut shared = projector.linear(&moe.shared_up, ffn_input)?;
+                            clamped_relu2(&mut shared);
+                            let shared_down = projector.linear(&moe.shared_down, &shared)?;
+                            if routed_up.len() != geometry.dim || shared_down.len() != geometry.dim
+                            {
+                                return Err(EngError::Checkpoint(
+                                    "nemochonk: MoE output width differs from geometry".into(),
+                                ));
+                            }
+                            let update: Vec<f32> = shared_down
+                                .into_iter()
+                                .zip(routed_up)
+                                .map(|(shared, routed)| shared + routed)
+                                .collect();
+                            write_streams(
+                                connection,
+                                streams,
+                                &update,
+                                geometry.hyper,
+                                geometry.dim,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        state.pos = end_pos;
+        Ok(())
+    }
+
     fn head_logits(&mut self, hidden: &[f32]) -> Result<Vec<f32>, EngError> {
         let output = self.weights.output();
         let logits = self.projector.linear(output, hidden)?;
@@ -289,6 +541,10 @@ impl TokenStepper for Step {
 
     fn feed(&mut self, token: u32) -> Result<(), EngError> {
         self.advance(token).map(drop)
+    }
+
+    fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+        self.advance_rows(tokens)
     }
 
     fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {

@@ -531,6 +531,25 @@ fn feed_evolves_the_same_state_as_logits() {
 }
 
 #[test]
+fn feed_rows_matches_serial_feed_and_final_logits() {
+    let (_dir, path) = fixture();
+    let prompt = [1u32, 0, 2, 1, 3];
+
+    let mut serial = open_step(&path);
+    for &token in &prompt {
+        serial.feed(token).unwrap();
+    }
+    let expected_kept = serial.keep().unwrap();
+    let expected_logits = serial.logits(4).unwrap();
+
+    let mut batched = open_step(&path);
+    batched.feed_rows(&prompt).unwrap();
+    assert_eq!(batched.fed(), prompt.len());
+    assert_eq!(batched.keep().unwrap().parts, expected_kept.parts);
+    assert_eq!(batched.logits(4).unwrap(), expected_logits);
+}
+
+#[test]
 fn sparse_and_recurrent_state_advance_and_snapshot_complete() {
     let (_dir, path) = fixture();
     let mut step = open_step(&path);
