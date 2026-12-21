@@ -33,10 +33,11 @@ pub(crate) struct ExtentPlan {
 }
 
 impl ExtentPlan {
-    /// The plan used until a probe has measured the drive.
+    /// The plan used until a probe has measured the drive (sized for typical consumer NVMe
+    /// `O_DIRECT` saturation at `w=2..4` and doubled `4 MiB` coalesced reads).
     pub(crate) const DEFAULT: Self = Self {
-        threads: 8,
-        chunk: 2 << 20,
+        threads: 4,
+        chunk: 4 << 20,
     };
 
     /// The candidates [`probe_plan`] times: a queue depth and a read size each.

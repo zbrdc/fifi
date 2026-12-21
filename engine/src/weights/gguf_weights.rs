@@ -556,8 +556,11 @@ impl GgufWeights {
     /// The range must lie inside the tensor; one that does not (including an
     /// offset that overflows) fails with `EngError::BadRequest` before any
     /// read. An unknown name and a file length that differs from the parsed
-    /// header, checked before and after the read as in [`Self::read_tensor`],
-    /// fail with `EngError::Checkpoint`.
+    /// header (checked after the read, and on read error before returning so
+    /// truncation preserves the `file length changed` diagnostic; host backing
+    /// checks shard size before copying), fail with `EngError::Checkpoint`.
+    /// On a length-change error after reading starts, `buf` may hold partial
+    /// bytes and must be discarded by the caller.
     pub(crate) fn read_range(
         &self,
         name: &str,
@@ -578,17 +581,19 @@ impl GgufWeights {
         let at = tensor.abs_offset().checked_add(offset).ok_or_else(|| {
             checkpoint(format!("tensor {name} offset {offset} overflows the file"))
         })?;
-        self.check_len(tensor.shard())?;
         if let Some(backing) = self.current_host_backing()
             && backing.copy_range(tensor.shard(), at, buf, 1)?
         {
             return self.check_len(tensor.shard());
         }
         // A positioned read shares no file cursor, so concurrent callers on
-        // one `GgufWeights` cannot receive each other's bytes.
-        self.files[tensor.shard()]
-            .read_exact_at(buf, at)
-            .map_err(|e| read_error(name, &e))?;
+        // one `GgufWeights` cannot receive each other's bytes. Check length once
+        // after a successful read (and before surfacing a read error so truncation
+        // keeps the `file length changed` diagnostic).
+        if let Err(e) = self.files[tensor.shard()].read_exact_at(buf, at) {
+            self.check_len(tensor.shard())?;
+            return Err(read_error(name, &e));
+        }
         self.check_len(tensor.shard())
     }
 

@@ -572,7 +572,8 @@ impl Drop for PinnedMissStager {
 }
 
 /// Admits `bytes` against [`HostFacts`] (including cross-process `HostLedger` promises) and reads
-/// a tensor into a page-locked [`crate::kernels::cuda::PinnedBuf`] in bounded `chunk_bytes` pieces.
+/// a tensor directly into a page-locked [`crate::kernels::cuda::PinnedBuf`] in bounded
+/// `chunk_bytes` pieces without an intermediate heap bounce copy.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) fn read_pinned_buf(
     ctx: &crate::kernels::cuda::CudaContext,
@@ -585,15 +586,54 @@ pub(crate) fn read_pinned_buf(
         facts.admit_payload(bytes as u64, label)?;
     }
     let mut buffer = ctx.pinned_buf(bytes)?;
-    let mut chunk = vec![0u8; chunk_bytes.max(1).min(bytes.max(1))];
+    let step = chunk_bytes.max(1).min(bytes);
     let mut done = 0usize;
     while done < bytes {
-        let take = chunk.len().min(bytes - done);
-        read_range(done as u64, &mut chunk[..take])?;
-        buffer.write(done, &chunk[..take])?;
+        let take = step.min(bytes - done);
+        buffer.fill_range(done, take, |dst| read_range(done as u64, dst))?;
         done += take;
     }
     Ok(buffer)
+}
+
+/// Uploads `0..prefix_bytes` into a new device buffer either straight from the pinned copy loaded
+/// via [`read_pinned_buf`] (when `pin_host` is true: zero disk re-read, zero bounce heap copy) or
+/// from a temporary `prefix_bytes` read buffer (when `pin_host` is false).
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_pinned_or_file_prefix(
+    ctx: &crate::kernels::cuda::CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    pin_host: bool,
+    bytes: usize,
+    chunk_bytes: usize,
+    prefix_bytes: usize,
+    label: &'static str,
+    mut read_range: impl FnMut(u64, &mut [u8]) -> Result<(), EngError>,
+) -> Result<
+    (
+        Option<crate::kernels::cuda::PinnedBuf>,
+        crate::kernels::cuda::DeviceBuffer,
+    ),
+    EngError,
+> {
+    if prefix_bytes == 0 || prefix_bytes > bytes {
+        return Err(EngError::BadRequest(format!(
+            "pinned prefix upload of {prefix_bytes} bytes is outside 1..={bytes}"
+        )));
+    }
+    if !pin_host {
+        let mut first = vec![0u8; prefix_bytes];
+        read_range(0, &mut first)?;
+        return Ok((None, ctx.upload(&first)?));
+    }
+    let mut pin = read_pinned_buf(ctx, bytes, chunk_bytes, label, read_range)?;
+    let dev = ctx.allocate(prefix_bytes)?;
+    let copy_res = ctx.copy_from_pinned(stream, &mut pin, 0, dev.range(0, prefix_bytes)?);
+    let sync_res = pin.complete(stream);
+    copy_res?;
+    sync_res?;
+    Ok((Some(pin), dev))
 }
 
 /// Opens shard `shard` once through the local-storage guard and caches its handle in `files`.

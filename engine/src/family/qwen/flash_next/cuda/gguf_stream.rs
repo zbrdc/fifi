@@ -24,7 +24,7 @@ use crate::{
     expert_tier::{LayerBlockTable, LayerOccupancySnapshot, sum_occupancy_snapshots},
     family::expert_bank::{
         layer_stream::Home,
-        pinned_region::{PinnedMissStager, open_local_shard, read_pinned_buf},
+        pinned_region::{PinnedMissStager, load_pinned_or_file_prefix, open_local_shard},
         policy::LayerLru,
     },
     kernels::cuda::{
@@ -134,21 +134,24 @@ impl ExpertCache {
                 }
                 let each = bytes / experts;
                 record[part] = each;
-                let source = match plan.homes[layer] {
-                    Home::Pinned => {
-                        let buf = read_pinned_buf(
-                            ctx,
-                            bytes,
-                            FILL_CHUNK,
-                            "Flash-Next pinned",
-                            |o, d| weights.read_range(&stack.name, o, d),
-                        )?;
-                        store.push(buf);
-                        Source::Pinned {
-                            buf: store.len() - 1,
-                        }
+                let is_pin = matches!(plan.homes[layer], Home::Pinned);
+                let (pin, buffer) = load_pinned_or_file_prefix(
+                    ctx,
+                    &copy,
+                    is_pin,
+                    bytes,
+                    FILL_CHUNK,
+                    each * slots,
+                    "Flash-Next pinned",
+                    |o, d| weights.read_range(&stack.name, o, d),
+                )?;
+                let source = if let Some(p) = pin {
+                    store.push(p);
+                    Source::Pinned {
+                        buf: store.len() - 1,
                     }
-                    _ => Source::File {
+                } else {
+                    Source::File {
                         file: open_local_shard(
                             "Flash-Next GGUF expert cache",
                             weights.paths(),
@@ -156,12 +159,8 @@ impl ExpertCache {
                             &mut files,
                         )?,
                         offset: slice.file_range.start,
-                    },
+                    }
                 };
-                // The slots start as experts 0..slots: the first `slots` records of the stack.
-                let mut first = vec![0u8; each * slots];
-                weights.read_range(&stack.name, 0, &mut first)?;
-                let buffer = ctx.upload(&first)?;
                 bufs.push(NativeWeight::from_buffer(
                     buffer,
                     quant,
