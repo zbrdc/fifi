@@ -175,6 +175,20 @@ impl ModelState {
     }
 }
 
+/// Releases any cross-process `HostLedger` stage claimed for expert staging/workspace on drop.
+struct HostLedgerStageGuard {
+    key: String,
+    active: bool,
+}
+
+impl Drop for HostLedgerStageGuard {
+    fn drop(&mut self) {
+        if self.active {
+            crate::family::mem::host_ledger::HostLedger::unstage(&self.key);
+        }
+    }
+}
+
 /// Unified host stepper for `nemotron_h_moe` GGUF models.
 pub(crate) struct Step {
     weights: Weights,
@@ -184,6 +198,9 @@ pub(crate) struct Step {
     /// used for atomic `HostSnapshotReuse` / `HostStoreDisk` export and import.
     kv_state: crate::family::step::host_state::HostStepState,
     ledger: std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    _expert_staging: Option<crate::family::mem::resource_ledger::CommittedAllocation>,
+    _workspace: Option<crate::family::mem::resource_ledger::CommittedAllocation>,
+    _host_stage: HostLedgerStageGuard,
     layout: crate::family::step::layout::StepStateLayout,
     kept_bytes: u64,
 }
@@ -195,11 +212,91 @@ impl Step {
         )?;
         let kept_bytes = layout.standalone_bytes()?;
         let ledger = crate::family::mem::resource_ledger::ResourceLedger::host_arc();
+        let domain = crate::family::mem::resource_ledger::PhysicalMemoryDomain::HostRam;
         let kv_state = crate::family::step::host_state::HostStepState::try_new_with_ledger(
             layout.clone(),
             &ledger,
-            crate::family::mem::resource_ledger::PhysicalMemoryDomain::HostRam,
+            domain,
         )?;
+        let (expert_staging_bytes, workspace_bytes) = {
+            let s = weights.spec();
+            let expert_bytes = if s.moe_count() > 0 {
+                (s.expert_used_count as u64)
+                    .saturating_mul(2)
+                    .saturating_mul(s.hidden_size as u64)
+                    .saturating_mul(s.moe_intermediate_size as u64)
+                    .saturating_mul(4)
+            } else {
+                0
+            };
+            let ws_elems = (s.ssm_in_dim() as u64)
+                .saturating_add(s.conv_dim() as u64)
+                .saturating_add(s.ssm_inner_size as u64)
+                .saturating_add(s.shared_expert_intermediate_size as u64)
+                .saturating_add(s.vocab_size as u64);
+            (expert_bytes, ws_elems.saturating_mul(4))
+        };
+        let stage_key = format!("{FAMILY}:staging:{:p}", ledger.as_ref());
+        let total_staged = expert_staging_bytes.saturating_add(workspace_bytes);
+        let stage_active = if crate::family::mem::host_ledger::HostLedger::is_active()
+            && total_staged > 0
+        {
+            if !crate::family::mem::host_ledger::HostLedger::try_stage_strict(
+                &stage_key,
+                total_staged,
+            )? {
+                return Err(EngError::MemoryPlan(format!(
+                    "{FAMILY}: HostLedger denied {total_staged} B for expert staging and workspace"
+                )));
+            }
+            true
+        } else {
+            false
+        };
+        let expert_owner = ledger.register_owner(
+            crate::family::mem::resource_ledger::ResourceOwnerKind::ExpertPool,
+            "nemotron_h_moe_experts",
+        );
+        let expert_staging = if expert_staging_bytes > 0 {
+            Some(
+                ledger
+                    .try_reserve(
+                        expert_owner,
+                        domain,
+                        crate::family::mem::resource_ledger::ResourceCategory::StagingBuffers,
+                        expert_staging_bytes,
+                    )
+                    .map_err(|e| {
+                        EngError::MemoryPlan(format!(
+                            "{FAMILY}: expert staging reservation denied: {e}"
+                        ))
+                    })?
+                    .commit(),
+            )
+        } else {
+            None
+        };
+        let ws_owner = ledger.register_owner(
+            crate::family::mem::resource_ledger::ResourceOwnerKind::Engine,
+            "nemotron_h_moe_workspace",
+        );
+        let workspace = if workspace_bytes > 0 {
+            Some(
+                ledger
+                    .try_reserve(
+                        ws_owner,
+                        domain,
+                        crate::family::mem::resource_ledger::ResourceCategory::ExecutionWorkspace,
+                        workspace_bytes,
+                    )
+                    .map_err(|e| {
+                        EngError::MemoryPlan(format!("{FAMILY}: workspace reservation denied: {e}"))
+                    })?
+                    .commit(),
+            )
+        } else {
+            None
+        };
         let state = ModelState::new(&weights, capacity)?;
         Ok(Self {
             weights,
@@ -207,6 +304,12 @@ impl Step {
             state,
             kv_state,
             ledger,
+            _expert_staging: expert_staging,
+            _workspace: workspace,
+            _host_stage: HostLedgerStageGuard {
+                key: stage_key,
+                active: stage_active,
+            },
             layout,
             kept_bytes,
         })
@@ -911,5 +1014,24 @@ pub(super) mod tests {
         let weights = Weights::open(&path).unwrap();
         let err = weights.read_ssm_a_as_log("blk.0.ssm_a", 4).unwrap_err();
         assert!(format!("{err:?}").contains("strictly negative"), "{err:?}");
+    }
+
+    #[test]
+    fn resource_ledger_tracks_state_expert_staging_and_workspace() {
+        use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger.gguf");
+        write_tiny_gguf(&path, -0.5);
+
+        let weights = Weights::open(&path).unwrap();
+        let step = Step::open(weights, 16).unwrap();
+        let snap = step.resource_ledger_arc().snapshot();
+        let dom = PhysicalMemoryDomain::HostRam.index();
+
+        assert!(snap.categories[dom][ResourceCategory::RecurrentState.index()].backed_bytes > 0);
+        assert!(snap.categories[dom][ResourceCategory::StagingBuffers.index()].backed_bytes > 0);
+        assert!(
+            snap.categories[dom][ResourceCategory::ExecutionWorkspace.index()].backed_bytes > 0
+        );
     }
 }
