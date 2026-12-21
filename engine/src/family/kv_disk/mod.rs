@@ -4180,13 +4180,185 @@ impl WriteJob {
     }
 }
 
+/// Maximum concurrent `ObjectWriter::finish` workers per multi-object save, matching
+/// `READ_WORKERS` so `fsync` + `hard_link` latency overlaps without unbounded staging pressure.
+const FINISH_WORKERS: usize = 4;
+
+type FinishMsg = (usize, Result<disk_store::Dependency, String>);
+
+struct FinishPool {
+    tx: Option<mpsc::SyncSender<(usize, disk_store::ObjectWriter)>>,
+    rx: Receiver<FinishMsg>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+    in_flight: usize,
+    first_err: Option<String>,
+}
+
+impl FinishPool {
+    fn new(shared: &Arc<Shared>, worker_count: usize) -> Result<Self, String> {
+        let (tx, work_rx) = mpsc::sync_channel::<(usize, disk_store::ObjectWriter)>(worker_count);
+        let work_rx = Arc::new(std::sync::Mutex::new(work_rx));
+        let (done_tx, rx) = mpsc::channel();
+        let mut workers = Vec::with_capacity(worker_count);
+        for i in 0..worker_count {
+            let shared = Arc::clone(shared);
+            let work_rx = Arc::clone(&work_rx);
+            let done_tx = done_tx.clone();
+            let handle = std::thread::Builder::new()
+                .name(format!("kv-disk-finisher-{i}"))
+                .spawn(move || {
+                    loop {
+                        let next = work_rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                        let Ok((index, writer)) = next else {
+                            break;
+                        };
+                        let res = writer.finish(&shared.root).map_err(|e| e.to_string());
+                        let _ = done_tx.send((index, res));
+                    }
+                })
+                .map_err(|e| format!("starting finish worker {i}: {e}"))?;
+            workers.push(handle);
+        }
+        Ok(Self {
+            tx: Some(tx),
+            rx,
+            workers,
+            in_flight: 0,
+            first_err: None,
+        })
+    }
+
+    fn apply_one(
+        &mut self,
+        shared: &Shared,
+        installed: &mut [Option<disk_store::Dependency>],
+        newly_pinned: &mut Vec<H64>,
+        written_bytes: &mut u64,
+        index: usize,
+        res: Result<disk_store::Dependency, String>,
+    ) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        match res {
+            Ok(dep) => record_installed(shared, installed, newly_pinned, written_bytes, index, dep),
+            Err(err) => {
+                self.first_err.get_or_insert(err);
+            }
+        }
+    }
+
+    fn poll_ready(
+        &mut self,
+        shared: &Shared,
+        installed: &mut [Option<disk_store::Dependency>],
+        newly_pinned: &mut Vec<H64>,
+        written_bytes: &mut u64,
+    ) -> Result<(), String> {
+        while let Ok((index, res)) = self.rx.try_recv() {
+            self.apply_one(shared, installed, newly_pinned, written_bytes, index, res);
+        }
+        if let Some(err) = self.first_err.clone() {
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn submit(
+        &mut self,
+        shared: &Shared,
+        installed: &mut [Option<disk_store::Dependency>],
+        newly_pinned: &mut Vec<H64>,
+        written_bytes: &mut u64,
+        index: usize,
+        writer: disk_store::ObjectWriter,
+    ) -> Result<(), String> {
+        self.poll_ready(shared, installed, newly_pinned, written_bytes)?;
+        let mut pending = (index, writer);
+        loop {
+            let tx = self.tx.as_ref().ok_or("the finish pool is closed")?;
+            match tx.try_send(pending) {
+                Ok(()) => {
+                    self.in_flight += 1;
+                    return Ok(());
+                }
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    pending = returned;
+                    match self.rx.recv() {
+                        Ok((idx, res)) => {
+                            self.apply_one(
+                                shared,
+                                installed,
+                                newly_pinned,
+                                written_bytes,
+                                idx,
+                                res,
+                            );
+                            if let Some(err) = self.first_err.clone() {
+                                return Err(err);
+                            }
+                        }
+                        Err(_) => {
+                            return Err("the finish worker pool stopped unexpectedly".into());
+                        }
+                    }
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    return Err("the finish worker pool stopped unexpectedly".into());
+                }
+            }
+        }
+    }
+
+    fn finish_all(
+        mut self,
+        shared: &Shared,
+        installed: &mut [Option<disk_store::Dependency>],
+        newly_pinned: &mut Vec<H64>,
+        written_bytes: &mut u64,
+    ) -> Result<(), String> {
+        drop(self.tx.take());
+        while let Ok((index, res)) = self.rx.recv() {
+            self.apply_one(shared, installed, newly_pinned, written_bytes, index, res);
+        }
+        for handle in self.workers.drain(..) {
+            if handle.join().is_err() {
+                self.first_err
+                    .get_or_insert_with(|| "a finish worker panicked".into());
+            }
+        }
+        if let Some(err) = self.first_err {
+            return Err(err);
+        }
+        if self.in_flight != 0 {
+            return Err("a finish worker dropped an object without reporting completion".into());
+        }
+        Ok(())
+    }
+}
+
+fn record_installed(
+    shared: &Shared,
+    installed: &mut [Option<disk_store::Dependency>],
+    newly_pinned: &mut Vec<H64>,
+    written_bytes: &mut u64,
+    index: usize,
+    dep: disk_store::Dependency,
+) {
+    let mut state = shared.lock();
+    *state.pinned.entry(dep.id.0).or_insert(0) += 1;
+    state.pinned_bytes.entry(dep.id.0).or_insert(dep.file_bytes);
+    newly_pinned.push(dep.id);
+    *written_bytes = written_bytes.saturating_add(dep.file_bytes);
+    installed[index] = Some(dep);
+}
+
 struct Current {
     id: u64,
     spec: WriteSpec,
     need: u64,
     namespace: [u8; 32],
     identity: Identity,
-    installed: Vec<disk_store::Dependency>,
+    installed: Vec<Option<disk_store::Dependency>>,
+    next_obj: usize,
     /// Pre-existing dependencies pinned by `begin_write`.
     reused_pinned: Vec<H64>,
     /// Newly written dependencies pinned during `feed`.
@@ -4195,11 +4367,12 @@ struct Current {
     written_bytes: u64,
     writer: Option<disk_store::ObjectWriter>,
     written_in_object: u64,
+    finisher: Option<FinishPool>,
     began: Instant,
     reservation: Option<DiskWriteReservation>,
 }
 
-fn writer_loop(shared: &Shared, commands: &Receiver<Command>, events: &Sender<WriteEvent>) {
+fn writer_loop(shared: &Arc<Shared>, commands: &Receiver<Command>, events: &Sender<WriteEvent>) {
     let mut current: Option<Current> = None;
     while let Ok(command) = commands.recv() {
         // A cancel recorded in the shared state takes effect before the next command, even when
@@ -4225,18 +4398,21 @@ fn writer_loop(shared: &Shared, commands: &Receiver<Command>, events: &Sender<Wr
                 if let Some(old) = current.take() {
                     release(shared, old);
                 }
+                let object_count = spec.object_bytes.len();
                 let mut job = Current {
                     id,
                     spec: *spec,
                     need,
                     namespace,
                     identity: *identity,
-                    installed: Vec::new(),
+                    installed: vec![None; object_count],
+                    next_obj: 0,
                     reused_pinned,
                     newly_pinned: Vec::new(),
                     written_bytes: 0,
                     writer: None,
                     written_in_object: 0,
+                    finisher: None,
                     began: Instant::now(),
                     reservation,
                 };
@@ -4282,11 +4458,19 @@ fn writer_loop(shared: &Shared, commands: &Receiver<Command>, events: &Sender<Wr
     }
 }
 
-/// Drops any open staging file, unlinks/accounts uncommitted objects, reconciles durable +
-/// unreclaimed on-disk bytes, and only then atomically releases the in-flight reservation credit.
+/// Drops any open staging file, drains in-flight object finishes so every completed install is
+/// accounted and unpinned, reconciles durable + unreclaimed bytes, and releases reservation credit.
 fn release(shared: &Shared, mut job: Current) {
     if let Some(writer) = job.writer.take() {
         shared.root.discard_object(writer);
+    }
+    if let Some(pool) = job.finisher.take() {
+        let _ = pool.finish_all(
+            shared,
+            &mut job.installed,
+            &mut job.newly_pinned,
+            &mut job.written_bytes,
+        );
     }
     let mut state = shared.lock();
     state.aborted.remove(&job.id);
@@ -4316,18 +4500,23 @@ fn release(shared: &Shared, mut job: Current) {
 /// Appends `bytes` across object boundaries, skipping pre-verified reused `PageChunk` dependencies.
 /// Returns the completion event when the last object has been installed and the manifest published.
 fn feed(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     job: &mut Current,
     mut bytes: &[u8],
 ) -> Result<Option<WriteEvent>, String> {
     let advance_reused = |job: &mut Current| {
-        while let Some(Some(dep)) = job.spec.reused_objects.get(job.installed.len()) {
-            job.installed.push(dep.clone());
+        while let Some(Some(dep)) = job.spec.reused_objects.get(job.next_obj) {
+            job.installed[job.next_obj] = Some(dep.clone());
+            job.next_obj += 1;
         }
     };
     advance_reused(job);
+    let unreused_count = (0..job.spec.object_bytes.len())
+        .filter(|&i| !matches!(job.spec.reused_objects.get(i), Some(Some(_))))
+        .count();
+    let pool_workers = FINISH_WORKERS.min(unreused_count);
     while !bytes.is_empty() {
-        let index = job.installed.len();
+        let index = job.next_obj;
         let Some(&size) = job.spec.object_bytes.get(index) else {
             return Err("more bytes than the entry holds".into());
         };
@@ -4344,21 +4533,44 @@ fn feed(
         bytes = &bytes[take..];
         if job.written_in_object == size {
             let writer = job.writer.take().expect("the object writer exists");
-            let installed = writer.finish(&shared.root).map_err(|e| e.to_string())?;
-            let mut state = shared.lock();
-            *state.pinned.entry(installed.id.0).or_insert(0) += 1;
-            state
-                .pinned_bytes
-                .entry(installed.id.0)
-                .or_insert(installed.file_bytes);
-            job.newly_pinned.push(installed.id);
-            job.written_bytes = job.written_bytes.saturating_add(installed.file_bytes);
-            job.installed.push(installed);
+            job.next_obj += 1;
+            if pool_workers > 1 {
+                if job.finisher.is_none() {
+                    job.finisher = Some(FinishPool::new(shared, pool_workers)?);
+                }
+                let pool = job.finisher.as_mut().expect("the finish pool exists");
+                pool.submit(
+                    shared,
+                    &mut job.installed,
+                    &mut job.newly_pinned,
+                    &mut job.written_bytes,
+                    index,
+                    writer,
+                )?;
+            } else {
+                let installed = writer.finish(&shared.root).map_err(|e| e.to_string())?;
+                record_installed(
+                    shared,
+                    &mut job.installed,
+                    &mut job.newly_pinned,
+                    &mut job.written_bytes,
+                    index,
+                    installed,
+                );
+            }
             advance_reused(job);
         }
     }
-    if job.installed.len() < job.spec.object_bytes.len() {
+    if job.next_obj < job.spec.object_bytes.len() {
         return Ok(None);
+    }
+    if let Some(pool) = job.finisher.take() {
+        pool.finish_all(
+            shared,
+            &mut job.installed,
+            &mut job.newly_pinned,
+            &mut job.written_bytes,
+        )?;
     }
     shared.root.sync_objects().map_err(|e| e.to_string())?;
     let manifest = build_manifest(shared, job)?;
@@ -4457,6 +4669,7 @@ fn build_manifest(shared: &Shared, job: &Current) -> Result<Manifest, String> {
     let mut seen_deps = HashSet::new();
     let mut dependencies = Vec::with_capacity(job.installed.len());
     for dep in &job.installed {
+        let dep = dep.as_ref().ok_or("missing installed object")?;
         if seen_deps.insert(dep.id) {
             dependencies.push(dep.clone());
         }
@@ -4502,6 +4715,7 @@ fn build_manifest(shared: &Shared, job: &Current) -> Result<Manifest, String> {
     let mut fixed = 0u32;
     let mut pages = 0u32;
     for (dep, role) in job.installed.iter().zip(&spec.object_roles) {
+        let dep = dep.as_ref().ok_or("missing installed object")?;
         match *role {
             ObjectRole::FixedState { kind } => {
                 manifest.fixed_state.push(FixedState {

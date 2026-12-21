@@ -3949,3 +3949,46 @@ fn purge_prunes_missing_slab_obligation_while_keeping_replacement_veto() {
         "replacement veto stays intact"
     );
 }
+
+#[test]
+fn multi_object_parallel_finish_preserves_order_bytes_and_cleans_staging_on_abort() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("c");
+    let (mut cache, _) = KvDisk::open(&root, 64 << 20, &load("w")).unwrap();
+    let parts: Vec<Vec<u8>> = (0..10u8)
+        .map(|i| vec![i.wrapping_mul(29).wrapping_add(7); 32 * 1024 + (i as usize) * 13])
+        .collect();
+    let key = tokens(1_500, 1);
+    store(&mut cache, &key, Capture::Tip, &parts).unwrap();
+    let prompt = extended(&key, 3);
+    let got = fetch(&mut cache, &prompt, &shape(&parts)).unwrap().unwrap();
+    assert_eq!(got, parts);
+    let manifest_sha = cache.shared.lock().records[0].sha;
+    let manifest = cache.shared.root.read_entry(&manifest_sha).unwrap();
+    assert_eq!(manifest.dependencies.len(), parts.len());
+    for (dep, expected) in manifest.dependencies.iter().zip(&parts) {
+        assert_eq!(dep.file_bytes, expected.len() as u64);
+    }
+
+    // Abort mid-save after queuing more than `FINISH_WORKERS` objects: zero staging leftovers
+    // and zero leaked pins in `state.pinned`.
+    let abort_key = tokens(1_500, 99);
+    let job = cache
+        .begin_write(WriteSpec {
+            tokens: abort_key,
+            capture: Capture::Tip,
+            object_bytes: parts.iter().map(|p| p.len() as u64).collect(),
+            object_roles: roles_of(parts.len()),
+            reused_objects: Vec::new(),
+        })
+        .unwrap();
+    let mut joined = Vec::new();
+    for p in &parts[..6] {
+        joined.extend_from_slice(p);
+    }
+    assert!(matches!(cache.push(&job, joined), Push::Sent));
+    cache.abort(&job);
+    assert!(cache.wait_idle(Duration::from_secs(30)));
+    assert!(root.join("staging").read_dir().unwrap().next().is_none());
+    assert!(cache.shared.lock().pinned.is_empty());
+}
