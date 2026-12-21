@@ -195,7 +195,7 @@ typedef struct inference_cuda_derived_kv_fit_cov_args {
     const void *q_gram;    /* NULL if has_q_gram == 0, else f64 [n_kv_head][D*(D+1)/2] */
     const void *mu_f64;    /* f64 [n_kv_head][head_dim] */
     const void *cov_f64;   /* f64 [n_kv_head][D*(D+1)/2] */
-    void *ws_f64;          /* f64 [n_kv_head][2 * head_dim * head_dim] (L, Linv) */
+    void *ws_f64;          /* f64 [n_kv_head][3 * head_dim * head_dim] (L, Linv, tmp) */
     void *ws_f32;          /* f32 [n_kv_head][2 * head_dim * head_dim] (S, U_T) */
     void *mu_out;          /* f32 [n_kv_head][head_dim] */
     void *fwd_out;         /* f32 [n_kv_head][head_dim][head_dim] */

@@ -2832,8 +2832,9 @@ __global__ void derived_kv_fit_cov_k(KvFitCovArgs a) {
     const double *mu_in = a.mu_f64 + (size_t)kvh * (size_t)hd;
     const double *cov_tri = a.cov_f64 + (size_t)kvh * (size_t)tri_len;
     const double *q_tri = a.has_q_gram ? (a.q_gram + (size_t)kvh * (size_t)tri_len) : NULL;
-    double *L = a.ws_f64 + (size_t)kvh * 2u * (size_t)nn;
+    double *L = a.ws_f64 + (size_t)kvh * 3u * (size_t)nn;
     double *Linv = L + (size_t)nn;
+    double *tmp = Linv + (size_t)nn;
     float *S = a.ws_f32 + (size_t)kvh * 2u * (size_t)nn;
     float *UT = S + (size_t)nn;
     float *mu_out = a.mu_out + (size_t)kvh * (size_t)hd;
@@ -2922,7 +2923,7 @@ __global__ void derived_kv_fit_cov_k(KvFitCovArgs a) {
                     const double ljk = L[(size_t)j * (size_t)hd + (size_t)k];
                     s -= ljk * ljk;
                 }
-                if (!(s > 0.0) || !isfinite(s)) {
+                if (!(s > 1e-30) || !isfinite(s)) {
                     sm_ok = 0;
                 } else {
                     L[(size_t)j * (size_t)hd + (size_t)j] = sqrt(s);
@@ -2966,9 +2967,8 @@ __global__ void derived_kv_fit_cov_k(KvFitCovArgs a) {
     }
     __syncthreads();
 
-    /* Step 1: tmp = (cov / n_tok) * L stored in Linv? Keep Linv intact by storing row sums
-     * directly into S (float) after f64 accumulation: first compute tmp_i[j] in UT (float),
-     * then S[i, j] = sum_{k=i..hd-1} L[k, i] * tmp[k, j] in f64! */
+    /* Compute S = L^T (cov / n_tok) L in f64 (keeping tmp in f64 avoids cancellation),
+     * then store scale-normalized S in ws_f32 for fast parallel Jacobi. */
     const double inv_ntok = 1.0 / (double)a.n_tok;
     for (int idx = tid; idx < nn; idx += 256) {
         const int i = idx / hd;
@@ -2978,7 +2978,7 @@ __global__ void derived_kv_fit_cov_k(KvFitCovArgs a) {
             acc += cov_tri[tri_upper_idx(i, k, hd)] * inv_ntok *
                    L[(size_t)k * (size_t)hd + (size_t)j];
         }
-        UT[idx] = (float)acc;
+        tmp[idx] = acc;
     }
     __syncthreads();
 
@@ -2988,7 +2988,7 @@ __global__ void derived_kv_fit_cov_k(KvFitCovArgs a) {
         const int j = idx - i * hd;
         double acc = 0.0;
         for (int k = i; k < hd; ++k) {
-            acc += L[(size_t)k * (size_t)hd + (size_t)i] * (double)UT[(size_t)k * (size_t)hd + (size_t)j];
+            acc += L[(size_t)k * (size_t)hd + (size_t)i] * tmp[(size_t)k * (size_t)hd + (size_t)j];
         }
         const float sv = (float)acc;
         if (!isfinite(sv)) bad = 1;
@@ -3036,6 +3036,7 @@ __global__ void derived_kv_fit_cov_k(KvFitCovArgs a) {
     __syncthreads();
 
     /* Parallel cyclic two-sided Jacobi eigh on normalized symmetric S (f32 store, f64 Givens). */
+    int converged = (scale_s == 0.0) ? 1 : 0;
     if (scale_s > 0.0) {
         for (int sweep = 0; sweep < 16; ++sweep) {
             int sweep_rot = 0;
@@ -3112,11 +3113,26 @@ __global__ void derived_kv_fit_cov_k(KvFitCovArgs a) {
                 }
                 __syncthreads();
             }
-            if (!sweep_rot) break;
+            if (!sweep_rot) {
+                converged = 1;
+                break;
+            }
+        }
+        if (!converged) {
+            int unconverged = 0;
+            for (int idx = tid; idx < nn; idx += 256) {
+                const int i = idx / hd;
+                const int j = idx - i * hd;
+                if (i < j && fabsf(S[idx]) > 1e-3f) unconverged = 1;
+            }
+            if (__syncthreads_or(unconverged)) {
+                if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+                return;
+            }
         }
     }
 
-    /* Stable ascending sort of eigenvalues via sm_ord index indirection (U[k, c] = UT[ord[c], k]). */
+    /* Ascending eigenvalue sort via sm_ord indirection (matches kvq_codec::eigh selection sort). */
     if (tid < hd) {
         sm_lam[tid] = (double)S[(size_t)tid * (size_t)hd + (size_t)tid] * scale_s;
         sm_ord[tid] = (uint16_t)tid;
@@ -3169,7 +3185,9 @@ __global__ void derived_kv_fit_cov_k(KvFitCovArgs a) {
         inv_out[idx] = iv;
     }
     if (tid < hd) {
-        const double lv = sm_lam[tid] > 1e-30 ? sm_lam[tid] : 1e-30;
+        const double raw_l = sm_lam[tid];
+        if (!isfinite(raw_l)) bad = 1;
+        const double lv = raw_l > 1e-30 ? raw_l : 1e-30;
         const float sv = (float)sqrt(lv);
         if (!isfinite(sv)) bad = 1;
         sig_out[tid] = sv;
@@ -3350,7 +3368,9 @@ __global__ void derived_kv_finish_table_k(KvFinishTableArgs a) {
                                       : ((size_t)i * (size_t)hd + (size_t)tid);
             inv8_h[dst] = q;
         }
-        aux_h[tid] = (b != 0u) ? (sm_step[pc] * s) : 0.f;
+        const float ax = (b != 0u) ? (sm_step[pc] * s) : 0.f;
+        if (!isfinite(ax)) bad = 1;
+        aux_h[tid] = ax;
         aux_h[hd + tid] = mu_h[tid];
         aux_h[2 * hd + tid] = (float)b;
     }

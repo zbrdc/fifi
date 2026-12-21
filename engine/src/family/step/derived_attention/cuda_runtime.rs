@@ -168,7 +168,7 @@ impl GpuHeadBatch {
     #[allow(clippy::too_many_arguments)]
     fn alloc(
         ctx: &CudaContext,
-        quota: &Quota,
+        quota: &Arc<Quota>,
         cap: usize,
         rows: usize,
         kw: usize,
@@ -211,7 +211,7 @@ impl GpuHeadBatch {
         &mut self,
         ctx: &CudaContext,
         stream: &DeviceStream,
-        quota: &Quota,
+        quota: &Arc<Quota>,
         need_pages: usize,
         max_pages: usize,
         gqa: usize,
@@ -229,24 +229,28 @@ impl GpuHeadBatch {
             if need_parts > have_parts {
                 let new_part_cap =
                     need_parts.max(tight_part_cap(sm_count, self.page_cap, gqa, cfg.tile_g));
-                let bytes = Self::total_bytes(
-                    self.page_cap,
-                    self.rows_per_page,
-                    self.k_row_words,
-                    self.v_row_words,
-                    hd,
-                    new_part_cap,
-                )?;
-                let charge = Charge::new(quota, bytes).map_err(|_| {
+                let per_part = 8usize
+                    .checked_add(
+                        hd.checked_mul(4)
+                            .ok_or_else(|| bad("partial stride overflow"))?,
+                    )
+                    .ok_or_else(|| bad("partial stride overflow"))?;
+                let delta_parts = new_part_cap - have_parts;
+                let delta_bytes = delta_parts
+                    .checked_mul(per_part)
+                    .ok_or_else(|| bad("derived partial delta overflow"))?;
+                let new_m = ctx.allocate(new_part_cap * 4)?;
+                let new_l = ctx.allocate(new_part_cap * 4)?;
+                let new_v = ctx.allocate(new_part_cap * hd * 4)?;
+                self._charge.grow(delta_bytes).map_err(|_| {
                     bad(&format!(
-                        "derived GPU partials need {bytes} bytes, quota limit is {}",
+                        "derived GPU partials delta {delta_bytes} bytes exceeds quota limit {}",
                         quota.limit()
                     ))
                 })?;
-                self.out_m = ctx.allocate(new_part_cap * 4)?;
-                self.out_l = ctx.allocate(new_part_cap * 4)?;
-                self.out_v = ctx.allocate(new_part_cap * hd * 4)?;
-                self._charge = charge;
+                self.out_m = new_m;
+                self.out_l = new_l;
+                self.out_v = new_v;
             }
             self.n_splits = n_splits;
             return Ok(());
@@ -325,6 +329,8 @@ impl HeadState {
     }
 }
 
+/// Reusable per-slot transient scratch (intentionally outside per-page `Quota`, sized once per
+/// slot rather than scaling with context length).
 struct SealScratch {
     mu_f64: DeviceBuffer,
     cov_f64: DeviceBuffer,
@@ -362,7 +368,7 @@ impl SealScratch {
         Ok(Self {
             mu_f64: ctx.allocate(hkv * hd * 8)?,
             cov_f64: ctx.allocate(hkv * tri_len * 8)?,
-            ws_f64: ctx.allocate(2 * mat_elems * 8)?,
+            ws_f64: ctx.allocate(3 * mat_elems * 8)?,
             ws_f32: ctx.allocate(2 * mat_elems * 4)?,
             mu_f32: ctx.allocate(hkv * hd * 4)?,
             fwd_f32: ctx.allocate(mat_elems * 4)?,
@@ -546,7 +552,7 @@ impl SlotState {
         &mut self,
         ctx: &CudaContext,
         stream: &DeviceStream,
-        quota: &Quota,
+        quota: &Arc<Quota>,
         gqa: usize,
         k_cache: DeviceRange<'_>,
         v_cache: DeviceRange<'_>,
@@ -761,18 +767,20 @@ impl SlotState {
                     )?;
                 }
             }
-            for head in &mut self.heads {
-                head.gpu.as_mut().expect("gpu batch").uploaded_pages = need_pages;
-            }
         }
-        // Single 4-byte fail-closed status check after all K/V pages are enqueued (0 B moment D2H).
+        // Single 4-byte fail-closed status check BEFORE committing `uploaded_pages`
+        // (0 B moment D2H; leaves sealed page count unchanged and resets status on error).
         let mut st_bytes = [0u8; 4];
         status_buf.read_at(stream, 0, &mut st_bytes)?;
         let st = i32::from_le_bytes(st_bytes);
         if st != 0 {
+            self.status_needs_zero = true;
             return Err(bad(&format!(
                 "derived GPU seal raised non-finite/invalid status {st:#x}"
             )));
+        }
+        for head in &mut self.heads {
+            head.gpu.as_mut().expect("gpu batch").uploaded_pages = want_pages;
         }
         Ok(true)
     }

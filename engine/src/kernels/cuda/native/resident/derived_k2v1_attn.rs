@@ -1487,7 +1487,7 @@ pub(in crate::kernels::cuda) fn derived_kv_fit_cov_launch(
     let tri_len = hd * (hd + 1) / 2;
     let mu64_need = product(&[hkv, hd, 8])?;
     let tri_need = product(&[hkv, tri_len, 8])?;
-    let ws64_need = product(&[hkv, 2, hd, hd, 8])?;
+    let ws64_need = product(&[hkv, 3, hd, hd, 8])?;
     let ws32_need = product(&[hkv, 2, hd, hd, 4])?;
     let mu32_need = product(&[hkv, hd, 4])?;
     let mat32_need = product(&[hkv, hd, hd, 4])?;

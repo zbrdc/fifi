@@ -1157,12 +1157,17 @@ impl CudaContext {
             return Err(rule("invalid derived_kv_fit_cov shape"));
         }
         let tri_len = head_dim * (head_dim + 1) / 2;
-        let mu64_bytes = n_kv_head * head_dim * 8;
-        let tri_bytes = n_kv_head * tri_len * 8;
-        let ws64_bytes = n_kv_head * 2 * head_dim * head_dim * 8;
-        let ws32_bytes = n_kv_head * 2 * head_dim * head_dim * 4;
-        let mu32_bytes = n_kv_head * head_dim * 4;
-        let mat32_bytes = n_kv_head * head_dim * head_dim * 4;
+        let mul = |a: usize, b: usize| {
+            a.checked_mul(b)
+                .ok_or_else(|| rule("derived_kv_fit_cov span overflow"))
+        };
+        let mu64_bytes = mul(mul(n_kv_head, head_dim)?, 8)?;
+        let tri_bytes = mul(mul(n_kv_head, tri_len)?, 8)?;
+        let mat_elems = mul(mul(n_kv_head, head_dim)?, head_dim)?;
+        let ws64_bytes = mul(mul(mat_elems, 3)?, 8)?;
+        let ws32_bytes = mul(mul(mat_elems, 2)?, 4)?;
+        let mu32_bytes = mul(mul(n_kv_head, head_dim)?, 4)?;
+        let mat32_bytes = mul(mat_elems, 4)?;
         require_fit("mu_f64", &mu_f64, mu64_bytes, 8)?;
         require_fit("cov_f64", &cov_f64, tri_bytes, 8)?;
         require_fit("ws_f64", &ws_f64, ws64_bytes, 8)?;
@@ -1269,12 +1274,17 @@ impl CudaContext {
         {
             return Err(rule("invalid derived_kv_finish_table shape"));
         }
-        let mu_bytes = n_kv_head * head_dim * 4;
-        let inv_bytes = n_kv_head * head_dim * head_dim * 4;
-        let bits_bytes = n_kv_head * head_dim;
-        let perm_bytes = bits_bytes * 2;
-        let inv8_bytes = n_kv_head * head_dim * head_dim;
-        let aux_bytes = n_kv_head * 3 * head_dim * 4;
+        let mul = |a: usize, b: usize| {
+            a.checked_mul(b)
+                .ok_or_else(|| rule("derived_kv_finish_table span overflow"))
+        };
+        let mu_bytes = mul(mul(n_kv_head, head_dim)?, 4)?;
+        let mat_elems = mul(mul(n_kv_head, head_dim)?, head_dim)?;
+        let inv_bytes = mul(mat_elems, 4)?;
+        let bits_bytes = mul(n_kv_head, head_dim)?;
+        let perm_bytes = mul(bits_bytes, 2)?;
+        let inv8_bytes = mat_elems;
+        let aux_bytes = mul(mul(mul(n_kv_head, 3)?, head_dim)?, 4)?;
         require_fit("mu", &mu, mu_bytes, 4)?;
         require_fit("inv", &inv, inv_bytes, 4)?;
         require_fit("sigma", &sigma, mu_bytes, 4)?;
