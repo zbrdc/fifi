@@ -7,15 +7,17 @@ use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
 };
 use crate::kernels::cuda::native::resident::derived_k2v1_attn::{
-    DerivedExactTailDataRaw, DerivedExactTailInts, DerivedK2v1DataRaw, DerivedK2v1GqaDataRaw,
-    DerivedK2v1GqaInts, DerivedK2v1Ints, DerivedK2v1MergeCombineDataRaw,
+    DerivedExactTailDataRaw, DerivedExactTailInts, DerivedExactTailRingDataRaw, DerivedK2v1DataRaw,
+    DerivedK2v1GqaDataRaw, DerivedK2v1GqaInts, DerivedK2v1Ints, DerivedK2v1MergeCombineDataRaw,
     DerivedK2v1MergeCombineInts, DerivedK2v1MergeDataRaw, DerivedK2v1MergeInts,
     DerivedKvCovDataRaw, DerivedKvFinishTableDataRaw, DerivedKvFitCovDataRaw, DerivedKvMuDataRaw,
     DerivedKvPackDataRaw, DerivedKvWindowInts, DerivedQGramDataRaw, DerivedQGramInts,
-    DerivedVShapeDataRaw, derived_exact_tail_launch, derived_k2v1_attn_gqa_heads_launch,
-    derived_k2v1_attn_launch, derived_k2v1_merge_combine_heads_launch, derived_k2v1_merge_launch,
-    derived_kv_cov_launch, derived_kv_finish_table_launch, derived_kv_fit_cov_launch,
-    derived_kv_mu_launch, derived_kv_pack_launch, derived_q_gram_launch, derived_v_shape_launch,
+    DerivedVShapeDataRaw, derived_exact_tail_launch, derived_exact_tail_ring_launch,
+    derived_k2v1_attn_gqa_heads_launch, derived_k2v1_attn_launch,
+    derived_k2v1_merge_combine_heads_launch, derived_k2v1_merge_combine_rows_launch,
+    derived_k2v1_merge_launch, derived_k2v1_prefill_gqa_launch, derived_kv_cov_launch,
+    derived_kv_finish_table_launch, derived_kv_fit_cov_launch, derived_kv_mu_launch,
+    derived_kv_pack_launch, derived_q_gram_launch, derived_v_shape_launch,
 };
 
 pub(crate) const MIN_HEAD_DIM: usize = 32;
@@ -32,6 +34,7 @@ pub(crate) struct DerivedKvWindowShape {
     pub(crate) cache_rows: usize,
     pub(crate) n_kv_head: usize,
     pub(crate) head_dim: usize,
+    pub(crate) ring_mode: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +65,13 @@ pub(crate) struct DerivedExactTailShape {
     pub(crate) scale: f32,
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "linear exact-tail wrapper retained for parity tests"
+    )
+)]
 pub(crate) struct DerivedExactTailData<'a> {
     pub(crate) q: DeviceRange<'a>,
     pub(crate) k_cache: DeviceRange<'a>,
@@ -584,6 +594,13 @@ impl CudaContext {
     /// Evaluates exact FP16 `sink` (`[0..sink_exact)`) and `tail`
     /// (`[sink_exact + sealed_rows..kv_len)`) rows across all `n_kv_head` KV heads in one
     /// device-`kv_len` launch (`sealed_rows == 0` selects exact-only `[0..kv_len)`).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "linear exact-tail wrapper retained for parity tests"
+        )
+    )]
     pub(crate) fn derived_exact_tail(
         &self,
         stream: &DeviceStream,
@@ -899,12 +916,17 @@ impl CudaContext {
     fn check_kv_window(
         shape: DerivedKvWindowShape,
     ) -> Result<(DerivedKvWindowInts, usize, usize, usize), EngError> {
-        if shape.n_rows == 0
-            || shape.cache_rows == 0
-            || shape
+        let range_bad = if shape.ring_mode {
+            shape.n_rows > shape.cache_rows
+        } else {
+            shape
                 .first_row
                 .checked_add(shape.n_rows)
                 .is_none_or(|end| end > shape.cache_rows)
+        };
+        if shape.n_rows == 0
+            || shape.cache_rows == 0
+            || range_bad
             || shape.n_kv_head == 0
             || shape.n_kv_head > MAX_GQA_PAGES
             || !shape.head_dim.is_multiple_of(MIN_HEAD_DIM)
@@ -935,8 +957,449 @@ impl CudaContext {
             cache_rows: to_int(shape.cache_rows)?,
             n_kv_head: to_int(shape.n_kv_head)?,
             head_dim: to_int(shape.head_dim)?,
+            ring_mode: c_int::from(shape.ring_mode),
         };
         Ok((ints, kv_bytes, mu_f64_bytes, cov_bytes))
+    }
+
+    /// Evaluates sealed `[n_pages][n_kv_head]` derived pages for `m_rows` query rows,
+    /// accumulating online-softmax partials directly across `n_pages` (`O(1)` VRAM in `n_pages`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn derived_k2v1_prefill_gqa(
+        &self,
+        stream: &DeviceStream,
+        shape: DerivedK2v1GqaShape,
+        n_pages: usize,
+        n_kv_head: usize,
+        m_rows: usize,
+        exact_k2v1: bool,
+        data: DerivedK2v1Data<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        if !shape.head_dim.is_multiple_of(MIN_HEAD_DIM)
+            || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&shape.head_dim)
+            || shape.rows == 0
+            || shape.k_row_words == 0
+            || shape.v_row_words < 2
+            || !(1..=MAX_SPLITS.min(shape.rows)).contains(&shape.n_splits)
+            || !(1..=MAX_GQA_GROUP).contains(&shape.gqa_group)
+            || !matches!(shape.tile_g, 2 | 4 | 8)
+            || !(1..=MAX_GQA_PAGES).contains(&n_pages)
+            || !(1..=MAX_GQA_PAGES).contains(&n_kv_head)
+            || !(1..=MAX_GQA_PAGES).contains(&m_rows)
+            || (exact_k2v1 && (shape.k_row_words > 32 || shape.v_row_words > 32))
+            || !shape.scale.is_finite()
+            || shape.scale <= 0.0
+        {
+            return Err(rule("invalid derived_k2v1_prefill_gqa shape"));
+        }
+        let g_tiles = shape.gqa_group.div_ceil(shape.tile_g);
+        if m_rows
+            .checked_mul(g_tiles)
+            .is_none_or(|v| v > MAX_GQA_PAGES)
+        {
+            return Err(rule("m_rows * g_tiles exceeds MAX_GQA_PAGES"));
+        }
+        let slots = n_pages
+            .checked_mul(n_kv_head)
+            .ok_or_else(|| rule("prefill slot count overflow"))?;
+        let q_bytes = m_rows
+            .checked_mul(n_kv_head)
+            .and_then(|v| v.checked_mul(shape.gqa_group))
+            .and_then(|v| v.checked_mul(shape.head_dim))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("prefill q span overflow"))?;
+        let kp_bytes = slots
+            .checked_mul(shape.rows)
+            .and_then(|v| v.checked_mul(shape.k_row_words))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("prefill k_packed span overflow"))?;
+        let vp_bytes = slots
+            .checked_mul(shape.rows)
+            .and_then(|v| v.checked_mul(shape.v_row_words))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("prefill v_packed span overflow"))?;
+        let inv_bytes = slots
+            .checked_mul(shape.head_dim * shape.head_dim)
+            .ok_or_else(|| rule("prefill inv8 span overflow"))?;
+        let aux_bytes = slots
+            .checked_mul(3 * shape.head_dim * 4)
+            .ok_or_else(|| rule("prefill aux span overflow"))?;
+        let sp_bytes = m_rows
+            .checked_mul(n_kv_head)
+            .and_then(|v| v.checked_mul(shape.gqa_group))
+            .and_then(|v| v.checked_mul(shape.n_splits))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("prefill partial span overflow"))?;
+        let out_v_bytes = sp_bytes
+            .checked_mul(shape.head_dim)
+            .ok_or_else(|| rule("prefill out_v span overflow"))?;
+        require_fit("q", &data.q, q_bytes, 4)?;
+        require_fit("k_packed", &data.k_packed, kp_bytes, 4)?;
+        require_fit("k_inv8", &data.k_inv8, inv_bytes, 4)?;
+        require_fit("k_aux", &data.k_aux, aux_bytes, 4)?;
+        require_fit("v_packed", &data.v_packed, vp_bytes, 4)?;
+        require_fit("v_inv8", &data.v_inv8, inv_bytes, 4)?;
+        require_fit("v_aux", &data.v_aux, aux_bytes, 4)?;
+        require_fit("out_m", &data.out_m, sp_bytes, 4)?;
+        require_fit("out_l", &data.out_l, sp_bytes, 4)?;
+        require_fit("out_v", &data.out_v, out_v_bytes, 4)?;
+        require_fit("status", &data.status, 4, 4)?;
+        let writes = [
+            Claim::of("out_m", &data.out_m, sp_bytes),
+            Claim::of("out_l", &data.out_l, sp_bytes),
+            Claim::of("out_v", &data.out_v, out_v_bytes),
+            Claim::of("status", &data.status, 4),
+        ];
+        let reads = [
+            Claim::of("q", &data.q, q_bytes),
+            Claim::of("k_packed", &data.k_packed, kp_bytes),
+            Claim::of("k_inv8", &data.k_inv8, inv_bytes),
+            Claim::of("k_aux", &data.k_aux, aux_bytes),
+            Claim::of("v_packed", &data.v_packed, vp_bytes),
+            Claim::of("v_inv8", &data.v_inv8, inv_bytes),
+            Claim::of("v_aux", &data.v_aux, aux_bytes),
+        ];
+        for (wi, w) in writes.iter().enumerate() {
+            for r in &reads {
+                require_apart(w, r)?;
+            }
+            for w2 in &writes[wi + 1..] {
+                require_apart(w, w2)?;
+            }
+        }
+        let raw = DerivedK2v1GqaDataRaw {
+            q: self.raw_range(&data.q)?,
+            k_packed: self.raw_range(&data.k_packed)?,
+            k_inv8: self.raw_range(&data.k_inv8)?,
+            k_aux: self.raw_range(&data.k_aux)?,
+            v_packed: self.raw_range(&data.v_packed)?,
+            v_inv8: self.raw_range(&data.v_inv8)?,
+            v_aux: self.raw_range(&data.v_aux)?,
+            out_m: self.raw_range(&data.out_m)?,
+            out_l: self.raw_range(&data.out_l)?,
+            out_v: self.raw_range(&data.out_v)?,
+            status: self.raw_range(&data.status)?,
+            ints: DerivedK2v1GqaInts {
+                head_dim: to_int(shape.head_dim)?,
+                rows: to_int(shape.rows)?,
+                k_row_words: to_int(shape.k_row_words)?,
+                v_row_words: to_int(shape.v_row_words)?,
+                n_splits: to_int(shape.n_splits)?,
+                gqa_group: to_int(shape.gqa_group)?,
+                tile_g: to_int(shape.tile_g)?,
+                n_pages: to_int(n_pages)?,
+                table_shared: 0,
+                scale: shape.scale,
+            },
+        };
+        let (hkv_i, m_i) = (to_int(n_kv_head)?, to_int(m_rows)?);
+        self.launch_on(stream, move |raw_stream| {
+            derived_k2v1_prefill_gqa_launch(raw_stream, raw, hkv_i, m_i, exact_k2v1)
+        })
+    }
+
+    /// Evaluates exact FP16 `sink` (separate `sink_k`/`sink_v` in ring mode) and wrapped
+    /// `tail` rows for decode (`p0 = None`, device `kv_len`) or prefill (`p0 = Some(p0)`, `m_rows`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn derived_exact_tail_ring(
+        &self,
+        stream: &DeviceStream,
+        shape: DerivedExactTailShape,
+        ring_mode: bool,
+        p0: Option<usize>,
+        m_rows: usize,
+        q: DeviceRange<'_>,
+        k_cache: DeviceRange<'_>,
+        v_cache: DeviceRange<'_>,
+        sink_k: Option<DeviceRange<'_>>,
+        sink_v: Option<DeviceRange<'_>>,
+        kv_len: Option<DeviceRange<'_>>,
+        out_m: DeviceRange<'_>,
+        out_l: DeviceRange<'_>,
+        out_v: DeviceRange<'_>,
+        status: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        if !shape.head_dim.is_multiple_of(MIN_HEAD_DIM)
+            || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&shape.head_dim)
+            || !(1..=MAX_GQA_GROUP).contains(&shape.gqa_group)
+            || !(1..=MAX_GQA_PAGES).contains(&shape.n_kv_head)
+            || shape.cache_rows == 0
+            || !(1..=MAX_EXACT_SPLITS).contains(&shape.n_splits)
+            || !(1..=MAX_GQA_PAGES).contains(&m_rows)
+            || (p0.is_none() && (m_rows != 1 || kv_len.is_none()))
+            || (p0.is_some() && kv_len.is_some())
+            || (!ring_mode && (sink_k.is_some() || sink_v.is_some()))
+            || (ring_mode
+                && shape.sink_exact > 0
+                && shape.sealed_rows > 0
+                && (sink_k.is_none() || sink_v.is_none()))
+            || (sink_k.is_some() != sink_v.is_some())
+            || !shape.scale.is_finite()
+            || shape.scale <= 0.0
+        {
+            return Err(rule("invalid derived_exact_tail_ring shape"));
+        }
+        let q_bytes = m_rows
+            .checked_mul(shape.n_kv_head)
+            .and_then(|v| v.checked_mul(shape.gqa_group))
+            .and_then(|v| v.checked_mul(shape.head_dim))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("exact tail q span overflow"))?;
+        let kv_bytes = shape
+            .cache_rows
+            .checked_mul(shape.n_kv_head)
+            .and_then(|v| v.checked_mul(shape.head_dim))
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| rule("exact tail kv span overflow"))?;
+        let m_bytes = m_rows
+            .checked_mul(shape.n_kv_head)
+            .and_then(|v| v.checked_mul(shape.gqa_group))
+            .and_then(|v| v.checked_mul(shape.n_splits))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("exact tail out_m span overflow"))?;
+        let v_bytes = m_bytes
+            .checked_mul(shape.head_dim)
+            .ok_or_else(|| rule("exact tail out_v span overflow"))?;
+        require_fit("q", &q, q_bytes, 4)?;
+        require_fit("k_cache", &k_cache, kv_bytes, 2)?;
+        require_fit("v_cache", &v_cache, kv_bytes, 2)?;
+        require_fit("out_m", &out_m, m_bytes, 4)?;
+        require_fit("out_l", &out_l, m_bytes, 4)?;
+        require_fit("out_v", &out_v, v_bytes, 4)?;
+        require_fit("status", &status, 4, 4)?;
+        let mut reads = vec![
+            Claim::of("q", &q, q_bytes),
+            Claim::of("k_cache", &k_cache, kv_bytes),
+            Claim::of("v_cache", &v_cache, kv_bytes),
+        ];
+        let (sk_raw, sv_raw) = match (sink_k, sink_v) {
+            (Some(sk), Some(sv)) => {
+                let s_bytes = shape
+                    .sink_exact
+                    .checked_mul(shape.n_kv_head)
+                    .and_then(|v| v.checked_mul(shape.head_dim))
+                    .and_then(|v| v.checked_mul(2))
+                    .ok_or_else(|| rule("exact tail sink span overflow"))?;
+                require_fit("sink_k", &sk, s_bytes, 2)?;
+                require_fit("sink_v", &sv, s_bytes, 2)?;
+                reads.push(Claim::of("sink_k", &sk, s_bytes));
+                reads.push(Claim::of("sink_v", &sv, s_bytes));
+                (Some(self.raw_range(&sk)?), Some(self.raw_range(&sv)?))
+            }
+            _ => (None, None),
+        };
+        let kv_len_raw = match kv_len {
+            Some(kvl) => {
+                require_fit("kv_len", &kvl, 4, 4)?;
+                reads.push(Claim::of("kv_len", &kvl, 4));
+                Some(self.raw_range(&kvl)?)
+            }
+            None => None,
+        };
+        let writes = [
+            Claim::of("out_m", &out_m, m_bytes),
+            Claim::of("out_l", &out_l, m_bytes),
+            Claim::of("out_v", &out_v, v_bytes),
+            Claim::of("status", &status, 4),
+        ];
+        for (wi, w) in writes.iter().enumerate() {
+            for r in &reads {
+                require_apart(w, r)?;
+            }
+            for w2 in &writes[wi + 1..] {
+                require_apart(w, w2)?;
+            }
+        }
+        let raw = DerivedExactTailRingDataRaw {
+            q: self.raw_range(&q)?,
+            k_cache: self.raw_range(&k_cache)?,
+            v_cache: self.raw_range(&v_cache)?,
+            sink_k: sk_raw,
+            sink_v: sv_raw,
+            kv_len: kv_len_raw,
+            out_m: self.raw_range(&out_m)?,
+            out_l: self.raw_range(&out_l)?,
+            out_v: self.raw_range(&out_v)?,
+            status: self.raw_range(&status)?,
+            ints: DerivedExactTailInts {
+                head_dim: to_int(shape.head_dim)?,
+                gqa_group: to_int(shape.gqa_group)?,
+                n_kv_head: to_int(shape.n_kv_head)?,
+                cache_rows: to_int(shape.cache_rows)?,
+                sink_exact: to_int(shape.sink_exact)?,
+                sealed_rows: to_int(shape.sealed_rows)?,
+                n_splits: to_int(shape.n_splits)?,
+                scale: shape.scale,
+            },
+            ring_mode: c_int::from(ring_mode),
+            p0: match p0 {
+                Some(v) => to_int(v)?,
+                None => -1,
+            },
+            m_rows: to_int(m_rows)?,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            derived_exact_tail_ring_launch(raw_stream, raw)
+        })
+    }
+
+    /// Merges `[m_rows][n_pages][n_kv_head][gqa_group][n_splits]` derived partials with
+    /// `[m_rows][n_kv_head][gqa_group][exact_splits]` exact partials across all KV heads and rows.
+    pub(crate) fn derived_k2v1_merge_combine_rows(
+        &self,
+        stream: &DeviceStream,
+        shape: DerivedK2v1MergeCombineShape,
+        n_kv_head: usize,
+        m_rows: usize,
+        data: DerivedK2v1MergeCombineData<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        if !shape.head_dim.is_multiple_of(MIN_HEAD_DIM)
+            || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&shape.head_dim)
+            || !(1..=MAX_GQA_GROUP).contains(&shape.gqa_group)
+            || !(1..=MAX_GQA_PAGES).contains(&n_kv_head)
+            || !(1..=MAX_GQA_PAGES).contains(&m_rows)
+            || m_rows
+                .checked_mul(n_kv_head)
+                .is_none_or(|v| v > MAX_GQA_PAGES)
+            || !(1..=MAX_EXACT_SPLITS).contains(&shape.exact_splits)
+        {
+            return Err(rule("invalid derived_k2v1_merge_combine_rows shape"));
+        }
+        let hg = n_kv_head
+            .checked_mul(shape.gqa_group)
+            .ok_or_else(|| rule("merge_combine head count overflow"))?;
+        let ex_m_bytes = m_rows
+            .checked_mul(hg)
+            .and_then(|v| v.checked_mul(shape.exact_splits))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("merge_combine ex_m span overflow"))?;
+        let ex_v_bytes = ex_m_bytes
+            .checked_mul(shape.head_dim)
+            .ok_or_else(|| rule("merge_combine ex_v span overflow"))?;
+        let out_bytes = m_rows
+            .checked_mul(hg)
+            .and_then(|v| v.checked_mul(shape.head_dim))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("merge_combine out span overflow"))?;
+        require_fit("ex_m", &data.ex_m, ex_m_bytes, 4)?;
+        require_fit("ex_l", &data.ex_l, ex_m_bytes, 4)?;
+        require_fit("ex_v", &data.ex_v, ex_v_bytes, 4)?;
+        require_fit("out", &data.out, out_bytes, 4)?;
+        require_fit("status", &data.status, 4, 4)?;
+        let mut reads = vec![
+            Claim::of("ex_m", &data.ex_m, ex_m_bytes),
+            Claim::of("ex_l", &data.ex_l, ex_m_bytes),
+            Claim::of("ex_v", &data.ex_v, ex_v_bytes),
+        ];
+        let (drv_m, drv_l, drv_v) = if shape.n_pages == 0 {
+            if shape.n_splits != 0
+                || data.drv_m.is_some()
+                || data.drv_l.is_some()
+                || data.drv_v.is_some()
+            {
+                return Err(rule("n_pages=0 requires n_splits=0 and null drv buffers"));
+            }
+            (None, None, None)
+        } else {
+            if !(1..=MAX_SPLITS).contains(&shape.n_splits) {
+                return Err(rule("n_splits must be in 1..=256 when n_pages > 0"));
+            }
+            let (Some(dm), Some(dl), Some(dv)) = (data.drv_m, data.drv_l, data.drv_v) else {
+                return Err(rule("n_pages > 0 requires drv_m, drv_l, drv_v"));
+            };
+            let drv_m_bytes = m_rows
+                .checked_mul(shape.n_pages)
+                .and_then(|v| v.checked_mul(hg))
+                .and_then(|v| v.checked_mul(shape.n_splits))
+                .and_then(|v| v.checked_mul(4))
+                .ok_or_else(|| rule("merge_combine drv_m span overflow"))?;
+            let drv_v_bytes = drv_m_bytes
+                .checked_mul(shape.head_dim)
+                .ok_or_else(|| rule("merge_combine drv_v span overflow"))?;
+            require_fit("drv_m", &dm, drv_m_bytes, 4)?;
+            require_fit("drv_l", &dl, drv_m_bytes, 4)?;
+            require_fit("drv_v", &dv, drv_v_bytes, 4)?;
+            reads.push(Claim::of("drv_m", &dm, drv_m_bytes));
+            reads.push(Claim::of("drv_l", &dl, drv_m_bytes));
+            reads.push(Claim::of("drv_v", &dv, drv_v_bytes));
+            (
+                Some(self.raw_range(&dm)?),
+                Some(self.raw_range(&dl)?),
+                Some(self.raw_range(&dv)?),
+            )
+        };
+        let sinks = match data.sinks {
+            Some(s) => {
+                let bytes = hg
+                    .checked_mul(4)
+                    .ok_or_else(|| rule("merge_combine sinks span overflow"))?;
+                require_fit("sinks", &s, bytes, 4)?;
+                reads.push(Claim::of("sinks", &s, bytes));
+                Some(self.raw_range(&s)?)
+            }
+            None => None,
+        };
+        let proj = match data.proj {
+            Some(p) => {
+                let need_ld = shape
+                    .head_base
+                    .checked_add(hg)
+                    .and_then(|v| v.checked_mul(2))
+                    .and_then(|v| v.checked_mul(shape.head_dim))
+                    .ok_or_else(|| rule("merge_combine ld overflow"))?;
+                if shape.ld < need_ld {
+                    return Err(rule("merge_combine ld smaller than head slice gate span"));
+                }
+                let bytes = m_rows
+                    .checked_mul(shape.ld)
+                    .and_then(|v| v.checked_mul(4))
+                    .ok_or_else(|| rule("merge_combine proj span overflow"))?;
+                require_fit("proj", &p, bytes, 4)?;
+                reads.push(Claim::of("proj", &p, bytes));
+                Some(self.raw_range(&p)?)
+            }
+            None => None,
+        };
+        let writes = [
+            Claim::of("out", &data.out, out_bytes),
+            Claim::of("status", &data.status, 4),
+        ];
+        for (wi, w) in writes.iter().enumerate() {
+            for r in &reads {
+                require_apart(w, r)?;
+            }
+            for w2 in &writes[wi + 1..] {
+                require_apart(w, w2)?;
+            }
+        }
+        let raw = DerivedK2v1MergeCombineDataRaw {
+            drv_m,
+            drv_l,
+            drv_v,
+            ex_m: self.raw_range(&data.ex_m)?,
+            ex_l: self.raw_range(&data.ex_l)?,
+            ex_v: self.raw_range(&data.ex_v)?,
+            sinks,
+            proj,
+            out: self.raw_range(&data.out)?,
+            status: self.raw_range(&data.status)?,
+            ints: DerivedK2v1MergeCombineInts {
+                head_dim: to_int(shape.head_dim)?,
+                gqa_group: to_int(shape.gqa_group)?,
+                n_pages: to_int(shape.n_pages)?,
+                n_splits: to_int(shape.n_splits)?,
+                exact_splits: to_int(shape.exact_splits)?,
+                head_base: to_int(shape.head_base)?,
+                ld: to_int(shape.ld)?,
+            },
+        };
+        let (hkv_i, m_i) = (to_int(n_kv_head)?, to_int(m_rows)?);
+        self.launch_on(stream, move |raw_stream| {
+            derived_k2v1_merge_combine_rows_launch(raw_stream, raw, hkv_i, m_i)
+        })
     }
 
     /// Computes per-KV-head `f64` means across `[first_row..first_row+n_rows)` on device.

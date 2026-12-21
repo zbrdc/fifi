@@ -137,6 +137,9 @@ pub(crate) struct State<B = DefaultBuffer> {
     raw_rings: Option<B>,
     /// 16-byte sentinel buffer when attention KV planes live in an external shared [`GpuKvBlockPool`].
     external_kv: Option<B>,
+    /// True when linear attention KV planes hold a physical ring buffer for derived attention
+    /// (`meta.physical_rows < self.rows`, `Cache.window == None`, `Cache.ring == meta.physical_rows`).
+    derived_ring: bool,
     /// Reserved logical row ceiling and authoritative `ResourceLedgerVmmHooks` when global F16 KV
     /// planes use elastic stock-driver CUDA VMM backing.
     #[cfg(feature = "native-cuda")]
@@ -267,6 +270,27 @@ impl<B> State<B> {
         layout: &StepStateLayout,
         physical_rows: usize,
     ) -> Result<Self, EngError> {
+        Self::from_layout_bounded_kv_inner(a, layout, physical_rows, false)
+    }
+
+    /// Allocates recurrent and metadata state with linear attention KV planes backed by a fixed
+    /// circular ring of `ring_rows` (`<= layout.rows()`) for `FIFI_KVQ_DERIVED_STATE=1` while
+    /// keeping `self.rows()` as the logical context capacity and `Cache.window == None`.
+    #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+    pub(crate) fn from_layout_derived_ring_kv<A: Alloc<Buf = B>>(
+        a: &A,
+        layout: &StepStateLayout,
+        ring_rows: usize,
+    ) -> Result<Self, EngError> {
+        Self::from_layout_bounded_kv_inner(a, layout, ring_rows, true)
+    }
+
+    fn from_layout_bounded_kv_inner<A: Alloc<Buf = B>>(
+        a: &A,
+        layout: &StepStateLayout,
+        physical_rows: usize,
+        derived_ring: bool,
+    ) -> Result<Self, EngError> {
         layout.verify_layout()?;
         if layout.extra_fixed().bytes > 0 {
             return Err(EngError::BadRequest(
@@ -386,6 +410,7 @@ impl<B> State<B> {
             index_keys,
             raw_rings,
             external_kv: None,
+            derived_ring,
             #[cfg(feature = "native-cuda")]
             vmm_f16: None,
         })
@@ -477,9 +502,22 @@ impl<B> State<B> {
             index_keys,
             raw_rings,
             external_kv,
+            derived_ring: false,
             #[cfg(feature = "native-cuda")]
             vmm_f16: None,
         })
+    }
+
+    /// True when linear attention KV planes back a fixed circular ring for derived attention.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn is_derived_ring(&self) -> bool {
+        self.derived_ring
+    }
+
+    /// Updates logical sequence capacity metadata in O(1) when physical ring capacity is fixed.
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn set_logical_rows(&mut self, rows: usize) {
+        self.rows = rows;
     }
 
     /// True when attention KV planes live in an external shared block pool rather than `self.keys`.
@@ -834,7 +872,7 @@ impl<B> State<B> {
                 v,
                 rows: meta.physical_rows,
                 window: meta.sliding.map(|s| s.window),
-                ring: if meta.sliding.is_some() {
+                ring: if meta.sliding.is_some() || self.derived_ring {
                     meta.physical_rows
                 } else {
                     0
@@ -1246,6 +1284,7 @@ impl State<DefaultBuffer> {
                 index_keys,
                 raw_rings,
                 external_kv: None,
+                derived_ring: false,
                 vmm_f16: Some(StateVmmF16Meta {
                     max_rows,
                     chunk_bytes,
@@ -3779,6 +3818,35 @@ mod tests {
         assert!(state.indexer_key_plane(1).is_err());
         assert!(state.indexer_ring(1).is_err());
         assert_eq!(state.buffers().count(), 6);
+    }
+
+    #[test]
+    fn from_layout_derived_ring_kv_caps_linear_planes_and_preserves_sliding() {
+        let shape = KvRowShape {
+            heads_kv: 2,
+            head_dim: 128,
+        };
+        let sw = crate::family::step::layout::SlidingWindow::new(256, 16, 272).unwrap();
+        let layout = StepStateLayout::builder(16_384)
+            .push_attention(AttentionSpec::uniform(KvFormat::F16, shape, None))
+            .push_attention(AttentionSpec::uniform(KvFormat::F16, shape, Some(sw)))
+            .finalize()
+            .unwrap();
+        let count = Count::default();
+        let state = State::from_layout_derived_ring_kv(&count, &layout, 1_024).unwrap();
+        assert!(state.is_derived_ring());
+        assert_eq!(state.rows(), 16_384);
+        assert_eq!(count.total(), 2 * (1_024 + 272) * 2 * 128 * 2);
+        let lin = state.visit_spec(0).unwrap();
+        assert_eq!(lin.physical_rows, 1_024);
+        assert_eq!(lin.sliding, None);
+        let win = state.visit_spec(1).unwrap();
+        assert_eq!(win.physical_rows, 272);
+        assert_eq!(win.sliding, Some(sw));
+        assert_eq!(
+            state.global_kv_occupied_bytes(16_384),
+            Some(2 * 1_024 * 2 * 128 * 2)
+        );
     }
 
     #[test]

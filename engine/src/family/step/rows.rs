@@ -3346,7 +3346,6 @@ impl Device for Cuda {
                     }
                     #[cfg(feature = "native-cuda")]
                     if n == 1
-                        && cache.ring == 0
                         && cache.window.is_none()
                         && super::derived_attention::cuda_runtime::decode_attend_one_if_active(
                             io.ctx,
@@ -3846,51 +3845,88 @@ impl Device for Cuda {
                             chunk_tx.tag()
                         )));
                     }
-                    let plan = cpf_attn_launch_plan(
-                        CpfAttnGeometry {
-                            m: n,
-                            n_head: hq,
-                            n_kv_head: hkv,
-                            head_dim: hd,
-                        },
-                        p0 + n,
-                        usize::try_from(span.window).unwrap_or(0),
-                        sm_count,
-                    )?;
-                    io.ctx.attn_prefill(
-                        io.stream,
-                        AttnPrefillCall {
-                            storage,
-                            kv_views,
-                            shape: AttnPrefillShape {
+                    #[cfg(all(test, feature = "native-cuda"))]
+                    let derived_eval_on = super::derived_attention::cuda_eval::is_active();
+                    #[cfg(not(all(test, feature = "native-cuda")))]
+                    let derived_eval_on = false;
+                    #[cfg(feature = "native-cuda")]
+                    let derived_attended = if q8.is_none()
+                        && cache.window.is_none()
+                        && chunk_tx.is_none()
+                        && !derived_eval_on
+                    {
+                        super::derived_attention::cuda_runtime::prefill_attend_if_active(
+                            io.ctx,
+                            io.stream,
+                            cache.slot,
+                            hq,
+                            hkv,
+                            hd,
+                            cache_rows,
+                            p0,
+                            n,
+                            ld,
+                            dims.scale,
+                            has_gate,
+                            k_cache,
+                            v_cache,
+                            query,
+                            has_gate.then_some(proj),
+                            sinks,
+                            attended,
+                        )?
+                    } else {
+                        false
+                    };
+                    #[cfg(not(feature = "native-cuda"))]
+                    let derived_attended = false;
+                    if !derived_attended {
+                        let plan = cpf_attn_launch_plan(
+                            CpfAttnGeometry {
                                 m: n,
                                 n_head: hq,
                                 n_kv_head: hkv,
                                 head_dim: hd,
-                                cache_rows,
-                                ld,
-                                p0: p0 as i64,
                             },
-                            span,
-                            split: CpfAttnSplit {
-                                max_splits: plan.max_splits,
-                                min_keys: plan.min_keys,
+                            p0 + n,
+                            usize::try_from(span.window).unwrap_or(0),
+                            sm_count,
+                        )?;
+                        io.ctx.attn_prefill(
+                            io.stream,
+                            AttnPrefillCall {
+                                storage,
+                                kv_views,
+                                shape: AttnPrefillShape {
+                                    m: n,
+                                    n_head: hq,
+                                    n_kv_head: hkv,
+                                    head_dim: hd,
+                                    cache_rows,
+                                    ld,
+                                    p0: p0 as i64,
+                                },
+                                span,
+                                split: CpfAttnSplit {
+                                    max_splits: plan.max_splits,
+                                    min_keys: plan.min_keys,
+                                },
+                                q_tile: CPF_ATTN_Q_TILE,
+                                scale: dims.scale,
+                                q: query,
+                                proj: (has_gate && !chunk_tx.uses_hadamard()).then_some(proj),
+                                sinks,
+                                k_cache,
+                                v_cache,
+                                part: part.range(0, part.bytes())?,
+                                out: attended,
+                                status: None,
                             },
-                            q_tile: CPF_ATTN_Q_TILE,
-                            scale: dims.scale,
-                            q: query,
-                            proj: (has_gate && !chunk_tx.uses_hadamard()).then_some(proj),
-                            sinks,
-                            k_cache,
-                            v_cache,
-                            part: part.range(0, part.bytes())?,
-                            out: attended,
-                            status: None,
-                        },
-                    )?;
-                    crate::family::decode_step::hadamard::finish_attn_out(
-                        io.ctx, io.stream, chunk_tx, cache.slot, n, hq, hd, ld, attended, proj,
-                    )?;
+                        )?;
+                        crate::family::decode_step::hadamard::finish_attn_out(
+                            io.ctx, io.stream, chunk_tx, cache.slot, n, hq, hd, ld, attended, proj,
+                        )?;
+                    }
                     #[cfg(all(test, feature = "native-cuda"))]
                     let eval_handled =
                         if q8.is_none() && super::derived_attention::cuda_eval::is_active() {
@@ -3910,7 +3946,7 @@ impl Device for Cuda {
                     #[cfg(not(all(test, feature = "native-cuda")))]
                     let eval_handled = false;
                     #[cfg(feature = "native-cuda")]
-                    if !eval_handled && q8.is_none() && cache.ring == 0 && cache.window.is_none() {
+                    if !eval_handled && q8.is_none() && cache.window.is_none() {
                         super::derived_attention::cuda_runtime::after_prefill_chunk_if_active(
                             io.ctx, io.stream, cache.slot, hq, hkv, hd, p0, n, k_cache, v_cache,
                             query,

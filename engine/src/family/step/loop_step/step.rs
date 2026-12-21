@@ -1533,6 +1533,22 @@ impl<'a> LoopStep<'a> {
             && has_gate
             && !is_packed
             && !attn_slot_window.iter().any(Option::is_some);
+        let derived_ring_rows = (crate::family::step::derived_state::enabled()
+            && !q8_kv
+            && !is_packed
+            && kv_transform.is_none()
+            && dormant_cfg.is_none()
+            && spec.indexer.is_none()
+            && drv_rt::eligible_geometry(spec.heads_q, spec.heads_kv, spec.head_dim)
+            && layers.iter().any(|l| {
+                matches!(
+                    l.mixer,
+                    Mixer::Attend { slot, .. }
+                        if attn_slot_window.get(slot).copied().flatten().is_none()
+                )
+            }))
+        .then(|| drv_rt::ring_rows_for_prefill(prefill_rows))
+        .filter(|&r| cache_rows > r);
         let (vmm_switch_cfg, vmm_ledger) = dormant_exec::resolve_vmm_ledger_and_validate_tier(
             &ctx,
             cache_rows > 1,
@@ -1551,6 +1567,7 @@ impl<'a> LoopStep<'a> {
             dormant_plan,
             (cow_sessions, cow_keep_free),
             cow_eligible,
+            derived_ring_rows,
             vmm_ledger.as_ref(),
             vmm_switch_cfg,
         )?;
@@ -1633,8 +1650,13 @@ impl<'a> LoopStep<'a> {
             moe_dims,
         )?;
         let kv_transform = spec.kv_transform;
-        let eligible =
-            !q8_kv && !state.has_quantized_visit() && dormant.is_none() && active_cow.is_none();
+        let eligible = !q8_kv
+            && !state.has_quantized_visit()
+            && kv_transform.is_none()
+            && dormant.is_none()
+            && active_cow.is_none()
+            && spec.indexer.is_none()
+            && drv_rt::eligible_geometry(spec.heads_q, spec.heads_kv, spec.head_dim);
         let derived = drv_rt::StepDerived::open(
             &ctx,
             &layers,
@@ -1643,6 +1665,10 @@ impl<'a> LoopStep<'a> {
             spec.head_dim,
             cache_rows,
             eligible,
+            state
+                .is_derived_ring()
+                .then_some(derived_ring_rows)
+                .flatten(),
         )?;
         let _ = ctx.is_integrated();
         let _ = ctx.device_attributes_cached();

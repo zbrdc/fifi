@@ -506,14 +506,30 @@ impl LoopStep<'_> {
                 })
             })
             .flatten();
-        let (state, cow) = alloc_step_part_state(
-            self.cow_pool.as_ref(),
-            &self.ctx,
-            &self.stream,
-            &layout,
-            &params,
-            vmm_f16,
-        )?;
+        let (state, cow) = if self.state.is_derived_ring()
+            && let Some(ring_rows) = self.derived.ring_rows()
+            && cells > ring_rows
+        {
+            (
+                State::from_layout_derived_ring_kv(
+                    &crate::family::step::scratch::Zeroed(crate::family::step::scratch::OnDevice(
+                        &self.ctx,
+                    )),
+                    &layout,
+                    ring_rows,
+                )?,
+                None,
+            )
+        } else {
+            alloc_step_part_state(
+                self.cow_pool.as_ref(),
+                &self.ctx,
+                &self.stream,
+                &layout,
+                &params,
+                vmm_f16,
+            )?
+        };
         let dormant_session = self
             .dormant
             .as_ref()
@@ -529,7 +545,11 @@ impl LoopStep<'_> {
             state,
             params,
             dormant_session,
-            derived: self.derived.fork_empty(),
+            derived: if let Some(ring_rows) = self.derived.ring_rows() {
+                self.derived.fork_empty_with_ring(cells > ring_rows)
+            } else {
+                self.derived.fork_empty()
+            },
             cow,
             expert_generation: self.expert_generation,
             cow_backing_generation,
@@ -602,6 +622,11 @@ impl LoopStep<'_> {
             part.cache_rows = cells;
             return Ok(());
         }
+        if part.state.is_derived_ring() {
+            part.state.set_logical_rows(cells);
+            part.cache_rows = cells;
+            return Ok(());
+        }
         if part.state.is_vmm_f16() {
             self.stream.synchronize()?;
             let _ = part.state.resize_vmm_f16(cells, part.fed, 1, &|| false)?;
@@ -645,7 +670,11 @@ impl LoopStep<'_> {
         cells: usize,
     ) -> Result<u64, EngError> {
         self.check_sessions()?;
-        if part.cow.is_some() || part.state.is_vmm_f16() || part.state.is_external_kv() {
+        if part.cow.is_some()
+            || part.state.is_vmm_f16()
+            || part.state.is_external_kv()
+            || part.state.is_derived_ring()
+        {
             return Ok(0);
         }
         let target = cells.max(part.fed.max(1));
@@ -704,6 +733,7 @@ impl LoopStep<'_> {
             || self.dormant.is_some()
             || self.state.is_vmm_f16()
             || self.state.is_external_kv()
+            || self.state.is_derived_ring()
         {
             return Ok(0);
         }
@@ -1038,11 +1068,12 @@ impl LoopStep<'_> {
     /// Exposes `(state, stream)` for shared `PooledStepHost` parking/anchors unless dormant KV
     /// recall splits state outside the resident planes.
     pub(crate) fn step_state_if_hot(&self) -> Option<(&State, &DeviceStream)> {
-        (self.dormant.is_none() && self.cow_pool.is_none()).then_some((&self.state, &self.stream))
+        (self.dormant.is_none() && self.cow_pool.is_none() && !self.state.is_derived_ring())
+            .then_some((&self.state, &self.stream))
     }
 
     pub(crate) fn has_hot_resident_state(&self) -> bool {
-        self.dormant.is_none()
+        self.dormant.is_none() && !self.state.is_derived_ring()
     }
 
     pub(crate) fn save_cow_park_anchor(

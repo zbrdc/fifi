@@ -3140,6 +3140,7 @@ fn derived_kv_seal_kernels_match_kvq_codec_and_refuse_bad_inputs() {
         cache_rows,
         n_kv_head: hkv,
         head_dim: hd,
+        ring_mode: false,
     };
 
     let read_f64s = |buf: &crate::kernels::cuda::DeviceBuffer, n: usize| -> Vec<f64> {
@@ -3500,6 +3501,7 @@ fn derived_kv_fit_cov_and_finish_table_parity_and_refusals() {
         cache_rows,
         n_kv_head: hkv,
         head_dim: hd,
+        ring_mode: false,
     };
 
     for (use_q, is_v, avg_bits, label) in [

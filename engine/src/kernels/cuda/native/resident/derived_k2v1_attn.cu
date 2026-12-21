@@ -448,7 +448,7 @@ struct GqaArgs {
     float *out_v;
     int *status;
     int head_dim, rows, k_row_words, v_row_words, n_splits, gqa_group, n_pages, table_shared;
-    int n_kv_head;
+    int n_kv_head, m_rows;
     float scale;
 };
 
@@ -465,15 +465,24 @@ constexpr float kLn2 = 0.6931471805599453f;
 
 // Cap register use so kTileG=2 keeps 3 CTAs/SM (<=80 regs) and kTileG=4 keeps
 // 2 CTAs/SM (<=128 regs) on SM86/SM89 without local spills.
-template <int kTileG, bool kExactK2V1>
+// When kAccumPages is true (prefill), the CTA loops over all n_pages pages and merges each
+// page's partial directly into [m_rows][n_kv_head][gqa_group][n_splits] (O(1) VRAM in n_pages).
+template <int kTileG, bool kExactK2V1, bool kAccumPages = false>
 __global__ void __launch_bounds__(kThreads, (kTileG == 2 ? 3 : (kTileG == 4 ? 2 : 1)))
 derived_k2v1_attn_gqa_k(GqaArgs a) {
     const int split = blockIdx.x;
-    const int g_base = blockIdx.y * kTileG;
     const int H = (a.n_kv_head > 1) ? a.n_kv_head : 1;
-    const int slot_idx = blockIdx.z;
-    if ((long long)slot_idx >= (long long)a.n_pages * (long long)H) return;
-    const int kvh = (H > 1) ? (slot_idx % H) : 0;
+    const int g_tiles = (a.gqa_group + kTileG - 1) / kTileG;
+    const int q_row = kAccumPages ? (blockIdx.y / g_tiles) : 0;
+    const int g_tile = kAccumPages ? (blockIdx.y % g_tiles) : blockIdx.y;
+    const int g_base = g_tile * kTileG;
+    const int slot_z = blockIdx.z;
+    const int kvh = kAccumPages ? slot_z : ((H > 1) ? (slot_z % H) : 0);
+    if (kAccumPages) {
+        if (q_row >= a.m_rows || kvh >= H) return;
+    } else if ((long long)slot_z >= (long long)a.n_pages * (long long)H) {
+        return;
+    }
     const int g_cnt = min(a.gqa_group - g_base, kTileG);
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -482,23 +491,30 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
     const int D4 = D >> 2;
     const int steps = D >> 5;
 
-    a.q += (size_t)kvh * (size_t)a.gqa_group * (size_t)D;
+    const float *const q_base = a.q + ((size_t)q_row * (size_t)H + (size_t)kvh) * (size_t)a.gqa_group * (size_t)D;
+    const uint32_t *const kp_base = a.k_packed;
+    const uint32_t *const vp_base = a.v_packed;
+    const int8_t *const ki_base = a.k_inv8;
+    const int8_t *const vi_base = a.v_inv8;
+    const float *const ka_base = a.k_aux;
+    const float *const va_base = a.v_aux;
+    float *const om_base = a.out_m + (kAccumPages
+                                          ? (((size_t)q_row * (size_t)H + (size_t)kvh) * (size_t)a.gqa_group * (size_t)a.n_splits)
+                                          : ((size_t)slot_z * (size_t)a.gqa_group * (size_t)a.n_splits));
+    float *const ol_base = a.out_l + (kAccumPages
+                                          ? (((size_t)q_row * (size_t)H + (size_t)kvh) * (size_t)a.gqa_group * (size_t)a.n_splits)
+                                          : ((size_t)slot_z * (size_t)a.gqa_group * (size_t)a.n_splits));
+    float *const ov_base = a.out_v + (kAccumPages
+                                          ? (((size_t)q_row * (size_t)H + (size_t)kvh) * (size_t)a.gqa_group * (size_t)a.n_splits * (size_t)D)
+                                          : ((size_t)slot_z * (size_t)a.gqa_group * (size_t)a.n_splits * (size_t)D));
+    a.q = q_base;
+    a.out_m = om_base;
+    a.out_l = ol_base;
+    a.out_v = ov_base;
     const size_t k_page_words = (size_t)a.rows * (size_t)a.k_row_words;
     const size_t v_page_words = (size_t)a.rows * (size_t)a.v_row_words;
-    a.k_packed += (size_t)slot_idx * k_page_words;
-    a.v_packed += (size_t)slot_idx * v_page_words;
-    if (a.table_shared == 0) {
-        const size_t inv_stride = (size_t)D * (size_t)D;
-        const size_t aux_stride = 3u * (size_t)D;
-        a.k_inv8 += (size_t)slot_idx * inv_stride;
-        a.v_inv8 += (size_t)slot_idx * inv_stride;
-        a.k_aux += (size_t)slot_idx * aux_stride;
-        a.v_aux += (size_t)slot_idx * aux_stride;
-    }
-    const size_t page_ml_base = (size_t)slot_idx * (size_t)a.gqa_group * (size_t)a.n_splits;
-    a.out_m += page_ml_base;
-    a.out_l += page_ml_base;
-    a.out_v += page_ml_base * (size_t)D;
+    const size_t inv_stride = (size_t)D * (size_t)D;
+    const size_t aux_stride = 3u * (size_t)D;
 
     // Static shared memory: 15,152 B (kTileG=2) / 17,224 B (kTileG=4) / 21,368 B (kTileG=8).
     // w_k is reused as shifted_v after the double-barrier __syncthreads_or(bad) ending Phase 1.
@@ -520,6 +536,20 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
     __shared__ unsigned int k_all_b4_s, v_all_b4_s;
     __shared__ float wm[kWarps], wl[kWarps], wpg[kWarps];
     __shared__ float m_blk_s[kTileG], l_blk_s[kTileG];
+    __shared__ float acc_alpha_s[kTileG], acc_beta_s[kTileG];
+
+    const int pg_iters = kAccumPages ? a.n_pages : 1;
+    for (int pg = 0; pg < pg_iters; ++pg) {
+        const size_t slot_idx = kAccumPages ? ((size_t)pg * (size_t)H + (size_t)kvh) : (size_t)slot_z;
+        a.k_packed = kp_base + slot_idx * k_page_words;
+        a.v_packed = vp_base + slot_idx * v_page_words;
+        if (a.table_shared == 0) {
+            a.k_inv8 = ki_base + slot_idx * inv_stride;
+            a.v_inv8 = vi_base + slot_idx * inv_stride;
+            a.k_aux = ka_base + slot_idx * aux_stride;
+            a.v_aux = va_base + slot_idx * aux_stride;
+        }
+        if (kAccumPages && pg > 0) __syncthreads();
 
     int bad = 0;
     unsigned int bk_my = 0u, bv_my = 0u;
@@ -1287,8 +1317,40 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                 m_blk_s[g] = mb;
                 l_blk_s[g] = lb;
                 const size_t ml_off = (size_t)(g_base + g) * a.n_splits + split;
-                a.out_m[ml_off] = (mb == -INFINITY) ? -INFINITY : (mb * kLn2);
-                a.out_l[ml_off] = lb;
+                const float mp_nat = (mb == -INFINITY) ? -INFINITY : (mb * kLn2);
+                if constexpr (kAccumPages) {
+                    if (pg == 0) {
+                        acc_alpha_s[g] = 0.f;
+                        acc_beta_s[g] = (lb > 0.f && isfinite(lb)) ? 1.f : 0.f;
+                        a.out_m[ml_off] = mp_nat;
+                        a.out_l[ml_off] = lb;
+                    } else {
+                        const float m_prev = a.out_m[ml_off];
+                        const float l_prev = a.out_l[ml_off];
+                        const bool has_prev = l_prev > 0.f && isfinite(l_prev) && isfinite(m_prev);
+                        const bool has_cur = lb > 0.f && isfinite(lb) && isfinite(mp_nat);
+                        if (!has_cur) {
+                            acc_alpha_s[g] = has_prev ? 1.f : 0.f;
+                            acc_beta_s[g] = 0.f;
+                        } else if (!has_prev) {
+                            acc_alpha_s[g] = 0.f;
+                            acc_beta_s[g] = 1.f;
+                            a.out_m[ml_off] = mp_nat;
+                            a.out_l[ml_off] = lb;
+                        } else {
+                            const float m_new = fmaxf(m_prev, mp_nat);
+                            const float alpha = expf(m_prev - m_new);
+                            const float beta = expf(mp_nat - m_new);
+                            acc_alpha_s[g] = alpha;
+                            acc_beta_s[g] = beta;
+                            a.out_m[ml_off] = m_new;
+                            a.out_l[ml_off] = l_prev * alpha + lb * beta;
+                        }
+                    }
+                } else {
+                    a.out_m[ml_off] = mp_nat;
+                    a.out_l[ml_off] = lb;
+                }
             }
             __syncthreads();
             const float mb = m_blk_s[g];
@@ -1296,7 +1358,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             if (lb <= 0.f || !isfinite(lb)) {
                 const size_t v_off = ((size_t)(g_base + g) * a.n_splits + split) * D;
                 for (int i = tid; i < D; i += kThreads) {
-                    a.out_v[v_off + i] = 0.f;
+                    if (!kAccumPages || pg == 0) a.out_v[v_off + i] = 0.f;
                     w_k[g][i] = 0.f;
                 }
             } else {
@@ -1370,7 +1432,19 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
 #pragma unroll
                     for (int w = 0; w < kWarps; ++w) res += u_warp[w][col];
                     if (!isfinite(res)) bad = 1;
-                    a.out_v[v_off + col] = res;
+                    if constexpr (kAccumPages) {
+                        if (pg == 0) {
+                            a.out_v[v_off + col] = res;
+                        } else {
+                            const float alpha = acc_alpha_s[g];
+                            const float prev = (alpha > 0.f) ? a.out_v[v_off + col] : 0.f;
+                            const float merged = prev * alpha + res * acc_beta_s[g];
+                            if (!isfinite(merged)) bad = 1;
+                            a.out_v[v_off + col] = merged;
+                        }
+                    } else {
+                        a.out_v[v_off + col] = res;
+                    }
                 }
                 __syncthreads();
             }
@@ -1378,7 +1452,9 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
     }
     if (__syncthreads_or(bad)) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
     }
+    }  // pg
 }
 
 bool aligned_to(const void *p, uintptr_t n) { return ((uintptr_t)p & (n - 1)) == 0; }
@@ -1622,19 +1698,24 @@ struct ExactTailArgs {
     const float *q;
     const __half *k_cache;
     const __half *v_cache;
+    const __half *sink_k;
+    const __half *sink_v;
     const int *kv_len;
     float *out_m;
     float *out_l;
     float *out_v;
     int *status;
     int head_dim, gqa_group, n_kv_head, cache_rows, sink_exact, sealed_rows, n_splits;
+    int ring_mode, p0, m_rows;
     float scale;
 };
 
-__device__ inline void write_exact_head_status(ExactTailArgs a, int kvh, int split, float m_val) {
+__device__ inline void write_exact_head_status(ExactTailArgs a, int q_row, int kvh, int split,
+                                               float m_val) {
     const int G = a.gqa_group;
     const int S = a.n_splits;
-    const size_t base = ((size_t)kvh * (size_t)G) * (size_t)S + (size_t)split;
+    const size_t base =
+        ((size_t)q_row * (size_t)a.n_kv_head + (size_t)kvh) * (size_t)G * (size_t)S + (size_t)split;
     for (int g = 0; g < G; ++g) {
         a.out_m[base + (size_t)g * (size_t)S] = m_val;
         a.out_l[base + (size_t)g * (size_t)S] = 0.f;
@@ -1644,6 +1725,8 @@ __device__ inline void write_exact_head_status(ExactTailArgs a, int kvh, int spl
 __global__ void derived_exact_tail_k(ExactTailArgs a) {
     const int split = blockIdx.x;
     const int kvh = blockIdx.y;
+    const int q_row = (a.p0 >= 0) ? (int)blockIdx.z : 0;
+    if (a.p0 >= 0 && q_row >= a.m_rows) return;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
@@ -1652,31 +1735,34 @@ __global__ void derived_exact_tail_k(ExactTailArgs a) {
     const int S = a.n_splits;
     const int d_iters = D >> 5;
 
-    const int len = *a.kv_len;
+    const int len = (a.p0 >= 0) ? (a.p0 + q_row + 1) : *a.kv_len;
     const bool sealed_bad =
         a.sealed_rows > 0 && ((size_t)a.sink_exact + (size_t)a.sealed_rows) > (size_t)len;
-    if (len < 1 || len > a.cache_rows || sealed_bad) {
-        if (tid == 0) {
-            atomicOr(a.status, kStatusInvalidStepState);
-            write_exact_head_status(a, kvh, split, NAN);
-        }
-        return;
-    }
     const int sink_end = (a.sealed_rows == 0) ? 0 : (a.sink_exact < len ? a.sink_exact : len);
     const int tail_start = (a.sealed_rows == 0) ? 0 : (a.sink_exact + a.sealed_rows);
     const int tail_len = len - tail_start;
+    const bool cap_bad = a.ring_mode ? (tail_len > a.cache_rows) : (len > a.cache_rows);
+    const bool sink_bad =
+        a.ring_mode && sink_end > 0 && (a.sink_k == NULL || a.sink_v == NULL);
+    if (len < 1 || sealed_bad || cap_bad || sink_bad) {
+        if (tid == 0) {
+            atomicOr(a.status, kStatusInvalidStepState);
+            write_exact_head_status(a, q_row, kvh, split, NAN);
+        }
+        return;
+    }
     const int n_exact = sink_end + tail_len;
     const int chunk = (n_exact + S - 1) / S;
     const int e_begin = split * chunk;
     const int e_end = (e_begin + chunk < n_exact) ? (e_begin + chunk) : n_exact;
     if (e_begin >= e_end) {
-        if (tid == 0) write_exact_head_status(a, kvh, split, -INFINITY);
+        if (tid == 0) write_exact_head_status(a, q_row, kvh, split, -INFINITY);
         return;
     }
 
     extern __shared__ float q_sh[];
     const int q_elems = G * D;
-    const float *q_src = a.q + (size_t)kvh * (size_t)q_elems;
+    const float *q_src = a.q + ((size_t)q_row * (size_t)a.n_kv_head + (size_t)kvh) * (size_t)q_elems;
     int bad_q = 0;
     for (int i = tid; i < q_elems; i += kThreads) {
         const float qv = q_src[i];
@@ -1686,7 +1772,7 @@ __global__ void derived_exact_tail_k(ExactTailArgs a) {
     if (__syncthreads_or(bad_q)) {
         if (tid == 0) {
             atomicOr(a.status, kStatusInvalidStepState);
-            write_exact_head_status(a, kvh, split, NAN);
+            write_exact_head_status(a, q_row, kvh, split, NAN);
         }
         return;
     }
@@ -1703,10 +1789,19 @@ __global__ void derived_exact_tail_k(ExactTailArgs a) {
         int lbad = 0;
 
         for (int e = e_begin; e < e_end; ++e) {
-            const int r = (e < sink_end) ? e : (tail_start + (e - sink_end));
-            const size_t roff = (size_t)r * kv_stride + head_off;
-            const __half *kr = a.k_cache + roff;
-            const __half *vr = a.v_cache + roff;
+            const __half *kr;
+            const __half *vr;
+            if (e < sink_end && a.ring_mode) {
+                const size_t soff = (size_t)e * kv_stride + head_off;
+                kr = a.sink_k + soff;
+                vr = a.sink_v + soff;
+            } else {
+                const int r_abs = (e < sink_end) ? e : (tail_start + (e - sink_end));
+                const int r = a.ring_mode ? (r_abs % a.cache_rows) : r_abs;
+                const size_t roff = (size_t)r * kv_stride + head_off;
+                kr = a.k_cache + roff;
+                vr = a.v_cache + roff;
+            }
             float dot = 0.f;
             float v_reg[kMaxSteps];
             int kbad = 0;
@@ -1743,7 +1838,10 @@ __global__ void derived_exact_tail_k(ExactTailArgs a) {
         for (int k = 0; k < d_iters; ++k) {
             if (!isfinite(acc[k])) vbad = 1;
         }
-        const size_t ml_idx = (((size_t)kvh * (size_t)G) + (size_t)g) * (size_t)S + (size_t)split;
+        const size_t ml_idx =
+            (((size_t)q_row * (size_t)a.n_kv_head + (size_t)kvh) * (size_t)G + (size_t)g) *
+                (size_t)S +
+            (size_t)split;
         if (__any_sync(0xffffffffu, vbad)) {
             if (lane == 0) {
                 atomicOr(a.status, kStatusInvalidStepState);
@@ -1774,19 +1872,35 @@ struct MergeCombineArgs {
     const float *proj;
     float *out;
     int *status;
-    int head_dim, gqa_group, n_pages, n_splits, exact_splits, head_base, ld, n_kv_head;
+    int head_dim, gqa_group, n_pages, n_splits, exact_splits, head_base, ld, n_kv_head, m_rows;
 };
 
 __global__ void derived_k2v1_merge_combine_k(MergeCombineArgs a) {
     const size_t g = (size_t)blockIdx.x;
     const size_t d_tile = (size_t)blockIdx.y;
-    const size_t kvh = (size_t)blockIdx.z;
     const size_t D = (size_t)a.head_dim;
     const size_t G = (size_t)a.gqa_group;
     const size_t H = (a.n_kv_head > 1) ? (size_t)a.n_kv_head : 1u;
+    const size_t q_row = (a.m_rows > 1) ? ((size_t)blockIdx.z / H) : 0u;
+    const size_t kvh = (a.m_rows > 1) ? ((size_t)blockIdx.z % H) : (size_t)blockIdx.z;
     const size_t S = (size_t)a.n_splits;
     const size_t E = (size_t)a.exact_splits;
     if (kvh >= H || g >= G || d_tile * 32u >= D) return;
+    if (a.m_rows > 1) {
+        if (q_row >= (size_t)a.m_rows) return;
+        const size_t drv_row_ml = (size_t)a.n_pages * H * G * S;
+        const size_t ex_row_ml = H * G * E;
+        if (a.drv_m != NULL) {
+            a.drv_m += q_row * drv_row_ml;
+            a.drv_l += q_row * drv_row_ml;
+            a.drv_v += q_row * drv_row_ml * D;
+        }
+        a.ex_m += q_row * ex_row_ml;
+        a.ex_l += q_row * ex_row_ml;
+        a.ex_v += q_row * ex_row_ml * D;
+        if (a.proj != NULL) a.proj += q_row * (size_t)a.ld;
+        a.out += q_row * H * G * D;
+    }
     const size_t hg = kvh * G + g;
     const size_t drv_parts = (size_t)a.n_pages * S;
     const int tid = threadIdx.x;
@@ -2000,9 +2114,9 @@ __global__ void derived_k2v1_merge_combine_k(MergeCombineArgs a) {
     if (warp == 0 && d < D) a.out[hg * D + d] = res;
 }
 
-template <bool kExactK2V1>
+template <bool kExactK2V1, bool kAccumPages = false>
 static int launch_gqa_common(const inference_cuda_derived_k2v1_attn_gqa_args *in, int n_kv_head,
-                             void *stream, int *out_stage) {
+                             int m_rows, void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (in == NULL || in->q == NULL || in->k_packed == NULL || in->k_inv8 == NULL ||
@@ -2019,11 +2133,17 @@ static int launch_gqa_common(const inference_cuda_derived_k2v1_attn_gqa_args *in
             in->n_splits > kMaxSplits || in->n_splits > in->rows || in->gqa_group < 1 ||
             in->gqa_group > 16 || (in->tile_g != 2 && in->tile_g != 4 && in->tile_g != 8) ||
             in->n_pages < 1 || in->n_pages > 65535 || n_kv_head < 1 || n_kv_head > 65535 ||
-            (long long)in->n_pages * (long long)n_kv_head > 65535LL ||
+            m_rows < 1 || m_rows > 65535 ||
+            (!kAccumPages && (long long)in->n_pages * (long long)n_kv_head > 65535LL) ||
             (in->table_shared != 0 && in->table_shared != 1) ||
             (n_kv_head > 1 && in->table_shared != 0) ||
+            (kAccumPages && in->table_shared != 0) ||
             (kExactK2V1 && (in->k_row_words > kWarp || in->v_row_words > kWarp)) ||
             !isfinite(in->scale) || !(in->scale > 0.f)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        const int g_tiles = (in->gqa_group + in->tile_g - 1) / in->tile_g;
+        if (kAccumPages && (long long)m_rows * (long long)g_tiles > 65535LL) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         GqaArgs a = {};
@@ -2047,16 +2167,20 @@ static int launch_gqa_common(const inference_cuda_derived_k2v1_attn_gqa_args *in
         a.n_pages = in->n_pages;
         a.table_shared = in->table_shared;
         a.n_kv_head = n_kv_head;
+        a.m_rows = m_rows;
         a.scale = in->scale;
-        const int g_tiles = (in->gqa_group + in->tile_g - 1) / in->tile_g;
-        const dim3 grid(in->n_splits, g_tiles, in->n_pages * n_kv_head);
+        const dim3 grid(in->n_splits, kAccumPages ? (m_rows * g_tiles) : g_tiles,
+                        kAccumPages ? n_kv_head : (in->n_pages * n_kv_head));
         Failure failure;
         if (in->tile_g == 2) {
-            derived_k2v1_attn_gqa_k<2, kExactK2V1><<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+            derived_k2v1_attn_gqa_k<2, kExactK2V1, kAccumPages>
+                <<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
         } else if (in->tile_g == 4) {
-            derived_k2v1_attn_gqa_k<4, kExactK2V1><<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+            derived_k2v1_attn_gqa_k<4, kExactK2V1, kAccumPages>
+                <<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
         } else {
-            derived_k2v1_attn_gqa_k<8, kExactK2V1><<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+            derived_k2v1_attn_gqa_k<8, kExactK2V1, kAccumPages>
+                <<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
         }
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
@@ -2080,17 +2204,34 @@ static int launch_gqa_heads_impl(const inference_cuda_derived_k2v1_attn_gqa_head
         in->n_splits,    in->gqa_group,  in->tile_g, in->n_pages, in->table_shared,
         in->scale,
     };
-    return launch_gqa_common<kExactK2V1>(&base, in->n_kv_head, stream, out_stage);
+    return launch_gqa_common<kExactK2V1, false>(&base, in->n_kv_head, 1, stream, out_stage);
+}
+
+template <bool kExactK2V1>
+static int launch_prefill_gqa_impl(const inference_cuda_derived_k2v1_prefill_gqa_args *in,
+                                   void *stream, int *out_stage) {
+    if (in == NULL) {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        return INFERENCE_CUDA_INVALID_ARGUMENT;
+    }
+    inference_cuda_derived_k2v1_attn_gqa_args base = {
+        in->q,           in->k_packed,   in->k_inv8, in->k_aux,   in->v_packed,
+        in->v_inv8,      in->v_aux,      in->out_m,  in->out_l,   in->out_v,
+        in->status,      in->head_dim,   in->rows,   in->k_row_words, in->v_row_words,
+        in->n_splits,    in->gqa_group,  in->tile_g, in->n_pages, 0,
+        in->scale,
+    };
+    return launch_gqa_common<kExactK2V1, true>(&base, in->n_kv_head, in->m_rows, stream, out_stage);
 }
 
 extern "C" int inference_cuda_derived_k2v1_attn_gqa_launch(
     const inference_cuda_derived_k2v1_attn_gqa_args *in, void *stream, int *out_stage) {
-    return launch_gqa_common<false>(in, 1, stream, out_stage);
+    return launch_gqa_common<false, false>(in, 1, 1, stream, out_stage);
 }
 
 extern "C" int inference_cuda_derived_k2v1_attn_gqa_exact_launch(
     const inference_cuda_derived_k2v1_attn_gqa_args *in, void *stream, int *out_stage) {
-    return launch_gqa_common<true>(in, 1, stream, out_stage);
+    return launch_gqa_common<true, false>(in, 1, 1, stream, out_stage);
 }
 
 extern "C" int inference_cuda_derived_k2v1_attn_gqa_heads_launch(
@@ -2101,6 +2242,16 @@ extern "C" int inference_cuda_derived_k2v1_attn_gqa_heads_launch(
 extern "C" int inference_cuda_derived_k2v1_attn_gqa_heads_exact_launch(
     const inference_cuda_derived_k2v1_attn_gqa_heads_args *in, void *stream, int *out_stage) {
     return launch_gqa_heads_impl<true>(in, stream, out_stage);
+}
+
+extern "C" int inference_cuda_derived_k2v1_prefill_gqa_launch(
+    const inference_cuda_derived_k2v1_prefill_gqa_args *in, void *stream, int *out_stage) {
+    return launch_prefill_gqa_impl<false>(in, stream, out_stage);
+}
+
+extern "C" int inference_cuda_derived_k2v1_prefill_gqa_exact_launch(
+    const inference_cuda_derived_k2v1_prefill_gqa_args *in, void *stream, int *out_stage) {
+    return launch_prefill_gqa_impl<true>(in, stream, out_stage);
 }
 
 extern "C" int inference_cuda_derived_k2v1_merge_launch(
@@ -2140,14 +2291,13 @@ extern "C" int inference_cuda_derived_k2v1_merge_launch(
     }
 }
 
-extern "C" int inference_cuda_derived_exact_tail_launch(
-    const inference_cuda_derived_exact_tail_args *in, void *stream, int *out_stage) {
+static int launch_exact_tail_common(const inference_cuda_derived_exact_tail_ring_args *in,
+                                    void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (in == NULL || in->q == NULL || in->k_cache == NULL || in->v_cache == NULL ||
-            in->kv_len == NULL || in->out_m == NULL || in->out_l == NULL || in->out_v == NULL ||
-            in->status == NULL || !aligned_to(in->q, 4) || !aligned_to(in->k_cache, 2) ||
-            !aligned_to(in->v_cache, 2) || !aligned_to(in->kv_len, 4) ||
+            in->out_m == NULL || in->out_l == NULL || in->out_v == NULL || in->status == NULL ||
+            !aligned_to(in->q, 4) || !aligned_to(in->k_cache, 2) || !aligned_to(in->v_cache, 2) ||
             !aligned_to(in->out_m, 4) || !aligned_to(in->out_l, 4) || !aligned_to(in->out_v, 4) ||
             !aligned_to(in->status, 4)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
@@ -2156,13 +2306,35 @@ extern "C" int inference_cuda_derived_exact_tail_launch(
             in->gqa_group < 1 || in->gqa_group > 16 || in->n_kv_head < 1 ||
             in->n_kv_head > 65535 || in->cache_rows < 1 || in->sink_exact < 0 ||
             in->sealed_rows < 0 || in->n_splits < 1 || in->n_splits > kMaxExactSplits ||
-            !isfinite(in->scale) || !(in->scale > 0.f)) {
+            (in->ring_mode != 0 && in->ring_mode != 1) || in->p0 < -1 || in->m_rows < 1 ||
+            in->m_rows > 65535 || in->pad != 0 || !isfinite(in->scale) || !(in->scale > 0.f)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        if (in->p0 == -1) {
+            if (in->m_rows != 1 || in->kv_len == NULL || !aligned_to(in->kv_len, 4)) {
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            }
+        } else {
+            if (in->kv_len != NULL) return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        if (in->ring_mode == 0) {
+            if (in->sink_k != NULL || in->sink_v != NULL) return INFERENCE_CUDA_INVALID_ARGUMENT;
+        } else if (in->sink_exact > 0 && in->sealed_rows > 0) {
+            if (in->sink_k == NULL || in->sink_v == NULL || !aligned_to(in->sink_k, 2) ||
+                !aligned_to(in->sink_v, 2)) {
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            }
+        } else if ((in->sink_k != NULL && !aligned_to(in->sink_k, 2)) ||
+                   (in->sink_v != NULL && !aligned_to(in->sink_v, 2)) ||
+                   ((in->sink_k == NULL) != (in->sink_v == NULL))) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         ExactTailArgs a = {};
         a.q = (const float *)in->q;
         a.k_cache = (const __half *)in->k_cache;
         a.v_cache = (const __half *)in->v_cache;
+        a.sink_k = (const __half *)in->sink_k;
+        a.sink_v = (const __half *)in->sink_v;
         a.kv_len = (const int *)in->kv_len;
         a.out_m = (float *)in->out_m;
         a.out_l = (float *)in->out_l;
@@ -2175,9 +2347,12 @@ extern "C" int inference_cuda_derived_exact_tail_launch(
         a.sink_exact = in->sink_exact;
         a.sealed_rows = in->sealed_rows;
         a.n_splits = in->n_splits;
+        a.ring_mode = in->ring_mode;
+        a.p0 = in->p0;
+        a.m_rows = in->m_rows;
         a.scale = in->scale;
         const size_t smem = (size_t)in->gqa_group * (size_t)in->head_dim * sizeof(float);
-        const dim3 grid(in->n_splits, in->n_kv_head);
+        const dim3 grid(in->n_splits, in->n_kv_head, in->m_rows);
         Failure failure;
         derived_exact_tail_k<<<grid, kThreads, smem, (cudaStream_t)stream>>>(a);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
@@ -2188,8 +2363,29 @@ extern "C" int inference_cuda_derived_exact_tail_launch(
     }
 }
 
+extern "C" int inference_cuda_derived_exact_tail_launch(
+    const inference_cuda_derived_exact_tail_args *in, void *stream, int *out_stage) {
+    if (in == NULL) {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        return INFERENCE_CUDA_INVALID_ARGUMENT;
+    }
+    inference_cuda_derived_exact_tail_ring_args r = {
+        in->q,           in->k_cache,   in->v_cache,    NULL,          NULL,
+        in->kv_len,      in->out_m,     in->out_l,      in->out_v,     in->status,
+        in->head_dim,    in->gqa_group, in->n_kv_head,  in->cache_rows,
+        in->sink_exact,  in->sealed_rows, in->n_splits, 0,             -1,
+        1,               in->scale,     0,
+    };
+    return launch_exact_tail_common(&r, stream, out_stage);
+}
+
+extern "C" int inference_cuda_derived_exact_tail_ring_launch(
+    const inference_cuda_derived_exact_tail_ring_args *in, void *stream, int *out_stage) {
+    return launch_exact_tail_common(in, stream, out_stage);
+}
+
 static int launch_merge_combine_common(const inference_cuda_derived_k2v1_merge_combine_args *in,
-                                       int n_kv_head, void *stream, int *out_stage) {
+                                       int n_kv_head, int m_rows, void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (in == NULL || in->ex_m == NULL || in->ex_l == NULL || in->ex_v == NULL ||
@@ -2200,8 +2396,9 @@ static int launch_merge_combine_common(const inference_cuda_derived_k2v1_merge_c
         }
         if (in->head_dim < kWarp || in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0 ||
             in->gqa_group < 1 || in->gqa_group > 16 || n_kv_head < 1 || n_kv_head > 65535 ||
-            in->n_pages < 0 || in->exact_splits < 1 || in->exact_splits > kMaxExactSplits ||
-            in->pad != 0) {
+            m_rows < 1 || m_rows > 65535 ||
+            (long long)m_rows * (long long)n_kv_head > 65535LL || in->n_pages < 0 ||
+            in->exact_splits < 1 || in->exact_splits > kMaxExactSplits || in->pad != 0) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         if (in->n_pages == 0) {
@@ -2248,7 +2445,8 @@ static int launch_merge_combine_common(const inference_cuda_derived_k2v1_merge_c
         a.head_base = in->head_base;
         a.ld = in->ld;
         a.n_kv_head = n_kv_head;
-        const dim3 grid(in->gqa_group, in->head_dim / kWarp, n_kv_head);
+        a.m_rows = m_rows;
+        const dim3 grid(in->gqa_group, in->head_dim / kWarp, m_rows * n_kv_head);
         Failure failure;
         derived_k2v1_merge_combine_k<<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
@@ -2261,7 +2459,7 @@ static int launch_merge_combine_common(const inference_cuda_derived_k2v1_merge_c
 
 extern "C" int inference_cuda_derived_k2v1_merge_combine_launch(
     const inference_cuda_derived_k2v1_merge_combine_args *in, void *stream, int *out_stage) {
-    return launch_merge_combine_common(in, 1, stream, out_stage);
+    return launch_merge_combine_common(in, 1, 1, stream, out_stage);
 }
 
 extern "C" int inference_cuda_derived_k2v1_merge_combine_heads_launch(
@@ -2276,7 +2474,22 @@ extern "C" int inference_cuda_derived_k2v1_merge_combine_heads_launch(
         in->head_dim,     in->gqa_group,  in->n_pages,   in->n_splits,
         in->exact_splits, in->head_base,  in->ld,        0,
     };
-    return launch_merge_combine_common(&base, in->n_kv_head, stream, out_stage);
+    return launch_merge_combine_common(&base, in->n_kv_head, 1, stream, out_stage);
+}
+
+extern "C" int inference_cuda_derived_k2v1_merge_combine_rows_launch(
+    const inference_cuda_derived_k2v1_merge_combine_rows_args *in, void *stream, int *out_stage) {
+    if (in == NULL || in->pad != 0) {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        return INFERENCE_CUDA_INVALID_ARGUMENT;
+    }
+    inference_cuda_derived_k2v1_merge_combine_args base = {
+        in->drv_m,        in->drv_l,      in->drv_v,     in->ex_m,   in->ex_l,
+        in->ex_v,         in->sinks,      in->proj,      in->out,    in->status,
+        in->head_dim,     in->gqa_group,  in->n_pages,   in->n_splits,
+        in->exact_splits, in->head_base,  in->ld,        0,
+    };
+    return launch_merge_combine_common(&base, in->n_kv_head, in->m_rows, stream, out_stage);
 }
 
 namespace {
@@ -2408,7 +2621,7 @@ struct KvMuArgs {
     const __half *kv_cache;
     double *mu_out;
     int *status;
-    int first_row, n_rows, cache_rows, n_kv_head, head_dim;
+    int first_row, n_rows, cache_rows, n_kv_head, head_dim, ring_mode;
 };
 
 struct KvCovArgs {
@@ -2416,7 +2629,7 @@ struct KvCovArgs {
     const double *mu;
     double *cov_out;
     int *status;
-    int first_row, n_rows, cache_rows, n_kv_head, head_dim;
+    int first_row, n_rows, cache_rows, n_kv_head, head_dim, ring_mode;
 };
 
 struct VShapeArgs {
@@ -2426,7 +2639,7 @@ struct VShapeArgs {
     const float *gain_den;
     double *shape_sq_out;
     int *status;
-    int first_row, n_rows, cache_rows, n_kv_head, head_dim, n_splits;
+    int first_row, n_rows, cache_rows, n_kv_head, head_dim, n_splits, ring_mode;
 };
 
 struct KvPackArgs {
@@ -2439,8 +2652,14 @@ struct KvPackArgs {
     const float *gain_den;
     uint32_t *out_packed;
     int *status;
-    int first_row, n_rows, cache_rows, n_kv_head, head_dim, row_words, is_v;
+    int first_row, n_rows, cache_rows, n_kv_head, head_dim, row_words, is_v, ring_mode;
 };
+
+__device__ __forceinline__ size_t ring_abs_row(int first_row, int r, int cache_rows,
+                                               int ring_mode) {
+    const long long abs_r = (long long)first_row + (long long)r;
+    return (size_t)(ring_mode ? (abs_r % (long long)cache_rows) : abs_r);
+}
 
 /* Deterministic f64 mean reduction across [first_row..first_row+n_rows) for each (kv_head, d). */
 __global__ void derived_kv_mu_k(KvMuArgs a) {
@@ -2449,11 +2668,12 @@ __global__ void derived_kv_mu_k(KvMuArgs a) {
     const int warp = (int)threadIdx.x >> 5;
     const int lane = (int)threadIdx.x & 31;
     const size_t stride = (size_t)a.n_kv_head * (size_t)a.head_dim;
-    const size_t base = (size_t)a.first_row * stride + (size_t)kvh * (size_t)a.head_dim + (size_t)d;
+    const size_t col_off = (size_t)kvh * (size_t)a.head_dim + (size_t)d;
     double sum = 0.0;
     int bad = 0;
     for (int r = warp; r < a.n_rows; r += 8) {
-        const float v = __half2float(a.kv_cache[base + (size_t)r * stride]);
+        const size_t row = ring_abs_row(a.first_row, r, a.cache_rows, a.ring_mode);
+        const float v = __half2float(a.kv_cache[row * stride + col_off]);
         if (!isfinite(v)) bad = 1;
         sum += (double)v;
     }
@@ -2522,7 +2742,8 @@ __global__ void derived_kv_cov_k(KvCovArgs a) {
     for (int base = 0; base < a.n_rows; base += 8) {
         const int cnt = (a.n_rows - base) < 8 ? (a.n_rows - base) : 8;
         if (p < cnt) {
-            const size_t off = (size_t)(a.first_row + base + p) * stride + mu_base + (size_t)load_dim;
+            const size_t row = ring_abs_row(a.first_row, base + p, a.cache_rows, a.ring_mode);
+            const size_t off = row * stride + mu_base + (size_t)load_dim;
             const float fv = __half2float(a.kv_cache[off]);
             if (!isfinite(fv)) bad = 1;
             const double centered = (double)fv - m_val;
@@ -2576,7 +2797,8 @@ __global__ void derived_v_shape_sigma_k(VShapeArgs a) {
 
     for (int r = r_lo; r < r_hi; ++r) {
         if (tid < hd) {
-            const float xv = __half2float(a.v_cache[(size_t)(a.first_row + r) * stride + h_off + (size_t)tid]);
+            const size_t row = ring_abs_row(a.first_row, r, a.cache_rows, a.ring_mode);
+            const float xv = __half2float(a.v_cache[row * stride + h_off + (size_t)tid]);
             if (!isfinite(xv)) bad = 1;
             sm_xc[tid] = xv - mu_d;
         }
@@ -2643,7 +2865,8 @@ __global__ void derived_kv_encode_pack_k(KvPackArgs a) {
 
     if (tid < hd) {
         const float mu_d = mu_h[tid];
-        const float xv = __half2float(a.kv_cache[(size_t)(a.first_row + r) * stride + h_off + (size_t)tid]);
+        const size_t row = ring_abs_row(a.first_row, r, a.cache_rows, a.ring_mode);
+        const float xv = __half2float(a.kv_cache[row * stride + h_off + (size_t)tid]);
         if (!isfinite(mu_d) || !isfinite(xv)) bad = 1;
         sm_xc[tid] = xv - mu_d;
     }
@@ -2762,9 +2985,12 @@ extern "C" int inference_cuda_derived_kv_mu_launch(
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         if (in->first_row < 0 || in->n_rows < 1 || in->cache_rows < 1 ||
-            (long long)in->first_row + (long long)in->n_rows > (long long)in->cache_rows ||
+            (in->ring_mode != 0 && in->ring_mode != 1) ||
+            (in->ring_mode == 0 &&
+             (long long)in->first_row + (long long)in->n_rows > (long long)in->cache_rows) ||
+            (in->ring_mode == 1 && in->n_rows > in->cache_rows) ||
             in->n_kv_head < 1 || in->n_kv_head > 65535 || in->head_dim < kWarp ||
-            in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0 || in->pad != 0) {
+            in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         KvMuArgs a = {};
@@ -2776,6 +3002,7 @@ extern "C" int inference_cuda_derived_kv_mu_launch(
         a.cache_rows = in->cache_rows;
         a.n_kv_head = in->n_kv_head;
         a.head_dim = in->head_dim;
+        a.ring_mode = in->ring_mode;
         const dim3 grid(in->head_dim / 32, in->n_kv_head);
         Failure failure;
         derived_kv_mu_k<<<grid, 256, 0, (cudaStream_t)stream>>>(a);
@@ -2797,9 +3024,12 @@ extern "C" int inference_cuda_derived_kv_cov_launch(
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         if (in->first_row < 0 || in->n_rows < 1 || in->cache_rows < 1 ||
-            (long long)in->first_row + (long long)in->n_rows > (long long)in->cache_rows ||
+            (in->ring_mode != 0 && in->ring_mode != 1) ||
+            (in->ring_mode == 0 &&
+             (long long)in->first_row + (long long)in->n_rows > (long long)in->cache_rows) ||
+            (in->ring_mode == 1 && in->n_rows > in->cache_rows) ||
             in->n_kv_head < 1 || in->n_kv_head > 65535 || in->head_dim < kWarp ||
-            in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0 || in->pad != 0) {
+            in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const int n_tiles = in->head_dim / 16;
@@ -2814,6 +3044,7 @@ extern "C" int inference_cuda_derived_kv_cov_launch(
         a.cache_rows = in->cache_rows;
         a.n_kv_head = in->n_kv_head;
         a.head_dim = in->head_dim;
+        a.ring_mode = in->ring_mode;
         const dim3 grid(total_tiles, in->n_kv_head);
         Failure failure;
         derived_kv_cov_k<<<grid, 256, 0, (cudaStream_t)stream>>>(a);
@@ -2837,10 +3068,13 @@ extern "C" int inference_cuda_derived_v_shape_launch(
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         if (in->first_row < 0 || in->n_rows < 1 || in->cache_rows < 1 ||
-            (long long)in->first_row + (long long)in->n_rows > (long long)in->cache_rows ||
+            (in->ring_mode != 0 && in->ring_mode != 1) ||
+            (in->ring_mode == 0 &&
+             (long long)in->first_row + (long long)in->n_rows > (long long)in->cache_rows) ||
+            (in->ring_mode == 1 && in->n_rows > in->cache_rows) ||
             in->n_kv_head < 1 || in->n_kv_head > 65535 || in->head_dim < kWarp ||
             in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0 || in->n_splits < 1 ||
-            in->n_splits > kMaxExactSplits || in->n_splits > in->n_rows) {
+            in->n_splits > kMaxExactSplits || in->n_splits > in->n_rows || in->pad != 0) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         VShapeArgs a = {};
@@ -2856,6 +3090,7 @@ extern "C" int inference_cuda_derived_v_shape_launch(
         a.n_kv_head = in->n_kv_head;
         a.head_dim = in->head_dim;
         a.n_splits = in->n_splits;
+        a.ring_mode = in->ring_mode;
         const dim3 grid(in->n_splits, in->n_kv_head);
         Failure failure;
         derived_v_shape_sigma_k<<<grid, 256, 0, (cudaStream_t)stream>>>(a);
@@ -2891,9 +3126,12 @@ extern "C" int inference_cuda_derived_kv_pack_launch(
             }
         }
         if (in->first_row < 0 || in->n_rows < 1 || in->n_rows > 65535 || in->cache_rows < 1 ||
-            (long long)in->first_row + (long long)in->n_rows > (long long)in->cache_rows ||
+            (in->ring_mode != 0 && in->ring_mode != 1) ||
+            (in->ring_mode == 0 &&
+             (long long)in->first_row + (long long)in->n_rows > (long long)in->cache_rows) ||
+            (in->ring_mode == 1 && in->n_rows > in->cache_rows) ||
             in->n_kv_head < 1 || in->n_kv_head > 65535 || in->head_dim < kWarp ||
-            in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0 || in->pad != 0) {
+            in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         KvPackArgs a = {};
@@ -2913,6 +3151,7 @@ extern "C" int inference_cuda_derived_kv_pack_launch(
         a.head_dim = in->head_dim;
         a.row_words = in->row_words;
         a.is_v = in->is_v;
+        a.ring_mode = in->ring_mode;
         const dim3 grid(in->n_rows, in->n_kv_head);
         Failure failure;
         derived_kv_encode_pack_k<<<grid, 256, 0, (cudaStream_t)stream>>>(a);

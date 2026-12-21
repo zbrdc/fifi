@@ -25,9 +25,9 @@ use crate::family::mem::quota::{Charge, Quota};
 use crate::family::step::chunk_identity::optional_tenant_scope_digest;
 use crate::family::step::derived_state::CodecConfig;
 use crate::kernels::cuda::resident::derived_k2v1_attn::{
-    DerivedExactTailData, DerivedExactTailShape, DerivedK2v1Data, DerivedK2v1GqaShape,
-    DerivedK2v1MergeCombineData, DerivedK2v1MergeCombineShape, DerivedKvWindowShape,
-    DerivedQGramData, DerivedQGramShape, MAX_EXACT_SPLITS, MAX_SPLITS,
+    DerivedExactTailShape, DerivedK2v1Data, DerivedK2v1GqaShape, DerivedK2v1MergeCombineData,
+    DerivedK2v1MergeCombineShape, DerivedKvWindowShape, DerivedQGramData, DerivedQGramShape,
+    MAX_EXACT_SPLITS, MAX_GQA_PAGES, MAX_SPLITS,
 };
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 
@@ -49,6 +49,24 @@ pub(crate) const DEFAULT_CODEC: CodecConfig = CodecConfig {
 };
 /// Default exact sink prefix rows retained verbatim beside derived pages.
 pub(crate) const DEFAULT_SINK_EXACT: usize = 4;
+/// True when `FIFI_KVQ_DERIVED_STATE=1` and the geometry is supported by the native CUDA derived
+/// kernels (`gqa in 1..=16`, `head_dim` a multiple of `32` in `32..=256`).
+pub(crate) fn eligible_geometry(hq: usize, hkv: usize, hd: usize) -> bool {
+    hkv > 0
+        && hq.is_multiple_of(hkv)
+        && (1..=16).contains(&(hq / hkv))
+        && hd.is_multiple_of(32)
+        && (32..=256).contains(&hd)
+}
+
+/// Physical FP16 ring capacity holding the exact sink prefix, one full unsealed derived chunk,
+/// and one worst-case prefill chunk (minimum `16` rows for decode/short chunks).
+pub(crate) fn ring_rows_for_prefill(prefill_rows: usize) -> usize {
+    DEFAULT_SINK_EXACT
+        .saturating_add(DEFAULT_CODEC.chunk_rows)
+        .saturating_add(prefill_rows.max(16))
+}
+
 /// Query-tile group width (`kTileG = 4` holds 2 CTAs/SM on SM86 with zero spills).
 const DEFAULT_TILE_G: usize = 4;
 /// Upper bound on query rows sampled per prefill chunk for causal `Q^T Q` accumulation.
@@ -125,6 +143,7 @@ pub(crate) struct DerivedRuntimeConfig {
     pub(crate) sink_exact: usize,
     pub(crate) tile_g: usize,
     pub(crate) quota_bytes: usize,
+    pub(crate) ring_mode: bool,
 }
 
 impl DerivedRuntimeConfig {
@@ -136,7 +155,13 @@ impl DerivedRuntimeConfig {
             sink_exact: DEFAULT_SINK_EXACT,
             tile_g: DEFAULT_TILE_G,
             quota_bytes,
+            ring_mode: false,
         }
+    }
+
+    pub(crate) fn with_ring_mode(mut self, ring_mode: bool) -> Self {
+        self.ring_mode = ring_mode;
+        self
     }
 }
 
@@ -477,11 +502,73 @@ impl QGramScratch {
     }
 }
 
+/// Reusable per-slot prefill partial buffers (`O(1)` VRAM in `n_pages` because
+/// `derived_k2v1_prefill_gqa` accumulates across all sealed pages inside the kernel).
+struct PrefillScratch {
+    m_cap: usize,
+    gqa: usize,
+    drv_splits: usize,
+    ex_splits: usize,
+    drv_m: DeviceBuffer,
+    drv_l: DeviceBuffer,
+    drv_v: DeviceBuffer,
+    ex_m: DeviceBuffer,
+    ex_l: DeviceBuffer,
+    ex_v: DeviceBuffer,
+}
+
+impl PrefillScratch {
+    fn new(
+        ctx: &CudaContext,
+        m_cap: usize,
+        hkv: usize,
+        gqa: usize,
+        hd: usize,
+        drv_splits: usize,
+        ex_splits: usize,
+    ) -> Result<Self, EngError> {
+        let d_ml = m_cap
+            .checked_mul(hkv)
+            .and_then(|v| v.checked_mul(gqa))
+            .and_then(|v| v.checked_mul(drv_splits))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| bad("prefill drv_ml overflow"))?;
+        let d_v = d_ml
+            .checked_mul(hd)
+            .ok_or_else(|| bad("prefill drv_v overflow"))?;
+        let e_ml = m_cap
+            .checked_mul(hkv)
+            .and_then(|v| v.checked_mul(gqa))
+            .and_then(|v| v.checked_mul(ex_splits))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| bad("prefill ex_ml overflow"))?;
+        let e_v = e_ml
+            .checked_mul(hd)
+            .ok_or_else(|| bad("prefill ex_v overflow"))?;
+        Ok(Self {
+            m_cap,
+            gqa,
+            drv_splits,
+            ex_splits,
+            drv_m: ctx.allocate(d_ml)?,
+            drv_l: ctx.allocate(d_ml)?,
+            drv_v: ctx.allocate(d_v)?,
+            ex_m: ctx.allocate(e_ml)?,
+            ex_l: ctx.allocate(e_ml)?,
+            ex_v: ctx.allocate(e_v)?,
+        })
+    }
+}
+
 struct SlotState {
     hkv: usize,
     hd: usize,
     gpu: Option<GpuSlotBatch>,
     exact: Option<ExactScratch>,
+    prefill: Option<PrefillScratch>,
+    sink_k: Option<DeviceBuffer>,
+    sink_v: Option<DeviceBuffer>,
+    sinks_captured: usize,
     q_gram_dev: Option<QGramScratch>,
     seal: Option<SealScratch>,
     status_dev: Option<DeviceBuffer>,
@@ -496,6 +583,10 @@ impl SlotState {
             hd,
             gpu: None,
             exact: None,
+            prefill: None,
+            sink_k: None,
+            sink_v: None,
+            sinks_captured: 0,
             q_gram_dev: None,
             seal: None,
             status_dev: None,
@@ -506,8 +597,101 @@ impl SlotState {
 
     fn reset(&mut self) {
         self.gpu = None;
+        self.sinks_captured = 0;
         self.status_needs_zero = true;
         self.q_rows_seen = 0;
+    }
+
+    fn capture_sinks_if_needed(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        k_cache: DeviceRange<'_>,
+        v_cache: DeviceRange<'_>,
+        p0: usize,
+        n: usize,
+        cfg: DerivedRuntimeConfig,
+    ) -> Result<(), EngError> {
+        if !cfg.ring_mode || cfg.sink_exact == 0 || p0 >= cfg.sink_exact || n == 0 {
+            return Ok(());
+        }
+        let end = (p0 + n).min(cfg.sink_exact);
+        if end <= self.sinks_captured {
+            return Ok(());
+        }
+        let row_bytes = self
+            .hkv
+            .checked_mul(self.hd)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| bad("sink row byte overflow"))?;
+        if row_bytes == 0
+            || k_cache.bytes() != v_cache.bytes()
+            || !k_cache.bytes().is_multiple_of(row_bytes)
+        {
+            return Err(bad("kv_cache bytes incompatible with sink capture"));
+        }
+        let cache_rows = k_cache.bytes() / row_bytes;
+        let sink_bytes = cfg
+            .sink_exact
+            .checked_mul(row_bytes)
+            .ok_or_else(|| bad("sink buffer overflow"))?;
+        if self.sink_k.is_none() {
+            self.sink_k = Some(ctx.allocate(sink_bytes)?);
+            self.sink_v = Some(ctx.allocate(sink_bytes)?);
+        }
+        let sk = self.sink_k.as_ref().expect("sink_k");
+        let sv = self.sink_v.as_ref().expect("sink_v");
+        let start = p0.max(self.sinks_captured);
+        for r in start..end {
+            let src_row = r % cache_rows;
+            ctx.copy_device(
+                stream,
+                k_cache.slice(src_row * row_bytes, row_bytes)?,
+                sk.range(r * row_bytes, row_bytes)?,
+            )?;
+            ctx.copy_device(
+                stream,
+                v_cache.slice(src_row * row_bytes, row_bytes)?,
+                sv.range(r * row_bytes, row_bytes)?,
+            )?;
+        }
+        self.sinks_captured = end;
+        Ok(())
+    }
+
+    fn ensure_prefill(
+        &mut self,
+        ctx: &CudaContext,
+        m_rows: usize,
+        gqa: usize,
+        sm_count: usize,
+        cfg: DerivedRuntimeConfig,
+    ) -> Result<&PrefillScratch, EngError> {
+        let g_tiles = gqa.div_ceil(cfg.tile_g.max(1)).max(1);
+        let drv_splits = auto_splits(
+            sm_count,
+            m_rows.saturating_mul(self.hkv).saturating_mul(g_tiles),
+            1,
+            cfg.chunk_rows,
+            1,
+        );
+        let ex_splits = auto_exact_splits(sm_count, m_rows.saturating_mul(self.hkv));
+        let stale = self.prefill.as_ref().is_none_or(|p| {
+            p.m_cap < m_rows
+                || p.gqa != gqa
+                || p.drv_splits != drv_splits
+                || p.ex_splits != ex_splits
+        });
+        if stale {
+            let m_cap = self
+                .prefill
+                .as_ref()
+                .map_or(m_rows, |p| p.m_cap.max(m_rows));
+            self.prefill = Some(PrefillScratch::new(
+                ctx, m_cap, self.hkv, gqa, self.hd, drv_splits, ex_splits,
+            )?);
+        }
+        Ok(self.prefill.as_ref().expect("prefill scratch initialized"))
     }
 
     fn sealed_pages(&self) -> usize {
@@ -587,7 +771,14 @@ impl SlotState {
             return Err(bad("kv_cache bytes incompatible with slot geometry"));
         }
         let cache_rows = k_cache.bytes() / row_bytes;
-        let max_pages = cache_rows.saturating_sub(cfg.sink_exact) / cfg.chunk_rows;
+        if cfg.ring_mode && cfg.chunk_rows > cache_rows {
+            return Err(bad("ring cache_rows smaller than chunk_rows"));
+        }
+        let max_pages = if cfg.ring_mode {
+            (MAX_GQA_PAGES / self.hkv.max(1)).max(want_pages)
+        } else {
+            cache_rows.saturating_sub(cfg.sink_exact) / cfg.chunk_rows
+        };
         let (hkv, hd) = (self.hkv, self.hd);
         let k_rw = expected_code_words(cfg.key_bits, hd);
         let v_rw = expected_code_words(cfg.value_bits, hd) + 1;
@@ -610,10 +801,16 @@ impl SlotState {
 
         for p in have_pages..want_pages {
             let first = cfg.sink_exact + p * cfg.chunk_rows;
-            if first
-                .checked_add(cfg.chunk_rows)
-                .is_none_or(|end| end > committed_rows || end > cache_rows)
-            {
+            let end_bad = if cfg.ring_mode {
+                first
+                    .checked_add(cfg.chunk_rows)
+                    .is_none_or(|end| end > committed_rows)
+            } else {
+                first
+                    .checked_add(cfg.chunk_rows)
+                    .is_none_or(|end| end > committed_rows || end > cache_rows)
+            };
+            if end_bad {
                 return Err(bad(&format!(
                     "page {p} reaches beyond committed/cache rows"
                 )));
@@ -624,6 +821,7 @@ impl SlotState {
                 cache_rows,
                 n_kv_head: hkv,
                 head_dim: hd,
+                ring_mode: cfg.ring_mode,
             };
             let need_pages = p + 1;
             if let Some(gpu) = self.gpu.as_mut() {
@@ -898,6 +1096,7 @@ impl DerivedRuntime {
         if slot.hkv != hkv || slot.hd != hd {
             return Err(bad("slot geometry changed mid-session"));
         }
+        slot.capture_sinks_if_needed(ctx, stream, k_cache, v_cache, p0, n, cfg)?;
         // Accumulate causal Q^T Q entirely on device (zero D2H syncs per prefill chunk).
         let samples = n.min(MAX_Q_SAMPLES_PER_CHUNK);
         let zero_first = slot.q_rows_seen == 0;
@@ -952,6 +1151,182 @@ impl DerivedRuntime {
         Ok(())
     }
 
+    /// Evaluates prefill chunk `[p0..p0+n)` against sealed derived pages (when `sealed_pages > 0`)
+    /// plus exact `sink` and causal wrapped in-ring tail. Returns `Ok(false)` while `sealed_pages == 0`
+    /// so the caller keeps exact `attn_prefill`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn prefill_attend(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        slot_id: usize,
+        hq: usize,
+        hkv: usize,
+        hd: usize,
+        cache_rows: usize,
+        p0: usize,
+        n: usize,
+        ld: usize,
+        scale: f32,
+        has_gate: bool,
+        k_cache: DeviceRange<'_>,
+        v_cache: DeviceRange<'_>,
+        query: DeviceRange<'_>,
+        proj: Option<DeviceRange<'_>>,
+        sinks: Option<DeviceRange<'_>>,
+        attended: DeviceRange<'_>,
+    ) -> Result<bool, EngError> {
+        if n == 0 || !hq.is_multiple_of(hkv) {
+            return Ok(false);
+        }
+        let gqa = hq / hkv;
+        if !(1..=16).contains(&gqa) || !hd.is_multiple_of(32) || !(32..=256).contains(&hd) {
+            return Ok(false);
+        }
+        let mut inner = self.inner.borrow_mut();
+        let (cfg, sm_count) = (inner.cfg, inner.sm_count);
+        let slot = inner
+            .slots
+            .entry(slot_id)
+            .or_insert_with(|| SlotState::new(hkv, hd));
+        if slot.hkv != hkv || slot.hd != hd {
+            return Err(bad("slot geometry changed mid-session"));
+        }
+        slot.capture_sinks_if_needed(ctx, stream, k_cache, v_cache, p0, n, cfg)?;
+        let n_pages = slot.sealed_pages();
+        if n_pages == 0 {
+            if cfg.ring_mode && p0.checked_add(n).is_none_or(|end| end > cache_rows) {
+                return Err(bad(
+                    "ring prefill chunk exceeds cache_rows before first seal",
+                ));
+            }
+            return Ok(false);
+        }
+        let sealed_rows = n_pages * cfg.chunk_rows;
+        let _ = slot.ensure_status(ctx, stream)?;
+        let _ = slot.ensure_prefill(ctx, n, gqa, sm_count, cfg)?;
+        // Reuses `slot.status_dev` to keep prefill zero-sync; any fault in the final prefill
+        // chunk surfaces at the next `seal_missing_pages` check (up to `chunk_rows - 1` tokens
+        // later; `decode_attend_one` passes the step's own status buffer).
+        let pf = slot.prefill.as_ref().expect("prefill scratch ready");
+        let st_buf = slot.status_dev.as_ref().expect("status ready");
+        let status = st_buf.range(0, 4)?;
+        let gpu = slot
+            .gpu
+            .as_ref()
+            .ok_or_else(|| bad("missing uploaded derived batch"))?;
+        let d_ml = n * hkv * gqa * pf.drv_splits * 4;
+        let d_v = d_ml * hd;
+        let e_ml = n * hkv * gqa * pf.ex_splits * 4;
+        let e_v = e_ml * hd;
+        let slots = n_pages * hkv;
+        let kp_b = slots * gpu.rows_per_page * gpu.k_row_words * 4;
+        let vp_b = slots * gpu.rows_per_page * gpu.v_row_words * 4;
+        let inv_b = slots * hd * hd;
+        let aux_b = slots * 3 * hd * 4;
+
+        ctx.derived_k2v1_prefill_gqa(
+            stream,
+            DerivedK2v1GqaShape {
+                head_dim: hd,
+                rows: gpu.rows_per_page,
+                k_row_words: gpu.k_row_words,
+                v_row_words: gpu.v_row_words,
+                n_splits: pf.drv_splits,
+                gqa_group: gqa,
+                tile_g: cfg.tile_g,
+                scale,
+            },
+            n_pages,
+            hkv,
+            n,
+            gpu.exact_k2v1,
+            DerivedK2v1Data {
+                q: query,
+                k_packed: gpu.k_packed.range(0, kp_b)?,
+                k_inv8: gpu.k_inv8.range(0, inv_b)?,
+                k_aux: gpu.k_aux.range(0, aux_b)?,
+                v_packed: gpu.v_packed.range(0, vp_b)?,
+                v_inv8: gpu.v_inv8.range(0, inv_b)?,
+                v_aux: gpu.v_aux.range(0, aux_b)?,
+                out_m: pf.drv_m.range(0, d_ml)?,
+                out_l: pf.drv_l.range(0, d_ml)?,
+                out_v: pf.drv_v.range(0, d_v)?,
+                status,
+            },
+        )?;
+        let (sk_r, sv_r) = if cfg.ring_mode && cfg.sink_exact > 0 {
+            let sk = slot
+                .sink_k
+                .as_ref()
+                .ok_or_else(|| bad("ring sink_k missing"))?;
+            let sv = slot
+                .sink_v
+                .as_ref()
+                .ok_or_else(|| bad("ring sink_v missing"))?;
+            (
+                Some(sk.range(0, sk.bytes())?),
+                Some(sv.range(0, sv.bytes())?),
+            )
+        } else {
+            (None, None)
+        };
+        ctx.derived_exact_tail_ring(
+            stream,
+            DerivedExactTailShape {
+                head_dim: hd,
+                gqa_group: gqa,
+                n_kv_head: hkv,
+                cache_rows,
+                sink_exact: cfg.sink_exact,
+                sealed_rows,
+                n_splits: pf.ex_splits,
+                scale,
+            },
+            cfg.ring_mode,
+            Some(p0),
+            n,
+            query,
+            k_cache,
+            v_cache,
+            sk_r,
+            sv_r,
+            None,
+            pf.ex_m.range(0, e_ml)?,
+            pf.ex_l.range(0, e_ml)?,
+            pf.ex_v.range(0, e_v)?,
+            status,
+        )?;
+        let pj_opt = has_gate.then_some(proj).flatten();
+        ctx.derived_k2v1_merge_combine_rows(
+            stream,
+            DerivedK2v1MergeCombineShape {
+                head_dim: hd,
+                gqa_group: gqa,
+                n_pages: 1,
+                n_splits: pf.drv_splits,
+                exact_splits: pf.ex_splits,
+                head_base: 0,
+                ld: if pj_opt.is_some() { ld } else { 0 },
+            },
+            hkv,
+            n,
+            DerivedK2v1MergeCombineData {
+                drv_m: Some(pf.drv_m.range(0, d_ml)?),
+                drv_l: Some(pf.drv_l.range(0, d_ml)?),
+                drv_v: Some(pf.drv_v.range(0, d_v)?),
+                ex_m: pf.ex_m.range(0, e_ml)?,
+                ex_l: pf.ex_l.range(0, e_ml)?,
+                ex_v: pf.ex_v.range(0, e_v)?,
+                sinks,
+                proj: pj_opt,
+                out: attended,
+                status,
+            },
+        )?;
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode_attend_one(
         &self,
@@ -993,6 +1368,26 @@ impl DerivedRuntime {
         if slot.hkv != hkv || slot.hd != hd {
             return Err(bad("slot geometry changed mid-session"));
         }
+        if cfg.ring_mode
+            && cfg.sink_exact > 0
+            && slot.sinks_captured < cfg.sink_exact
+            && let Some(len) = commit_kv_len
+            && len > 0
+            && len <= cache_rows
+        {
+            let target = len.min(cfg.sink_exact);
+            if target > slot.sinks_captured {
+                slot.capture_sinks_if_needed(
+                    ctx,
+                    stream,
+                    k_cache,
+                    v_cache,
+                    slot.sinks_captured,
+                    target - slot.sinks_captured,
+                    cfg,
+                )?;
+            }
+        }
         let sealed = if allow_seal && let Some(len) = commit_kv_len {
             slot.seal_missing_pages(
                 ctx, stream, &quota, gqa, k_cache, v_cache, len, sm_count, cfg,
@@ -1012,7 +1407,23 @@ impl DerivedRuntime {
         let ex_splits = exact.splits;
 
         // 1. Evaluate exact sink + tail rows across all KV heads in one device-kv_len launch.
-        ctx.derived_exact_tail(
+        let (sk_r, sv_r) = if cfg.ring_mode && cfg.sink_exact > 0 && n_pages > 0 {
+            let sk = slot
+                .sink_k
+                .as_ref()
+                .ok_or_else(|| bad("ring sink_k missing"))?;
+            let sv = slot
+                .sink_v
+                .as_ref()
+                .ok_or_else(|| bad("ring sink_v missing"))?;
+            (
+                Some(sk.range(0, sk.bytes())?),
+                Some(sv.range(0, sv.bytes())?),
+            )
+        } else {
+            (None, None)
+        };
+        ctx.derived_exact_tail_ring(
             stream,
             DerivedExactTailShape {
                 head_dim: hd,
@@ -1024,16 +1435,19 @@ impl DerivedRuntime {
                 n_splits: ex_splits,
                 scale,
             },
-            DerivedExactTailData {
-                q: query,
-                k_cache,
-                v_cache,
-                kv_len,
-                out_m: exact.ex_m.range(0, exact.ex_m.bytes())?,
-                out_l: exact.ex_l.range(0, exact.ex_l.bytes())?,
-                out_v: exact.ex_v.range(0, exact.ex_v.bytes())?,
-                status,
-            },
+            cfg.ring_mode,
+            None,
+            1,
+            query,
+            k_cache,
+            v_cache,
+            sk_r,
+            sv_r,
+            Some(kv_len),
+            exact.ex_m.range(0, exact.ex_m.bytes())?,
+            exact.ex_l.range(0, exact.ex_l.bytes())?,
+            exact.ex_v.range(0, exact.ex_v.bytes())?,
+            status,
         )?;
 
         // 2. Evaluate sealed derived pages and merge all KV heads in 2 batched launches/layer
@@ -1166,6 +1580,7 @@ impl DerivedScopeGuard {
 pub(crate) struct StepDerived {
     rt: Option<Arc<DerivedRuntime>>,
     generation: u64,
+    ring_rows: Option<usize>,
 }
 
 impl StepDerived {
@@ -1177,6 +1592,7 @@ impl StepDerived {
         head_dim: usize,
         cache_rows: usize,
         eligible: bool,
+        ring_rows: Option<usize>,
     ) -> Result<Self, EngError> {
         let (rt, generation) = open_for_step(
             ctx,
@@ -1186,8 +1602,18 @@ impl StepDerived {
             head_dim,
             cache_rows,
             eligible,
+            ring_rows.is_some(),
         )?;
-        Ok(Self { rt, generation })
+        let ring_rows = rt.is_some().then_some(ring_rows).flatten();
+        Ok(Self {
+            rt,
+            generation,
+            ring_rows,
+        })
+    }
+
+    pub(crate) fn ring_rows(&self) -> Option<usize> {
+        self.ring_rows
     }
 
     pub(crate) fn set_tenant_scope(&self, scope: Option<&str>) {
@@ -1213,17 +1639,22 @@ impl StepDerived {
     }
 
     pub(crate) fn fork_empty(&self) -> Self {
+        self.fork_empty_with_ring(self.ring_rows.is_some())
+    }
+
+    pub(crate) fn fork_empty_with_ring(&self, ring_mode: bool) -> Self {
         let Some(d) = &self.rt else {
             return Self {
                 rt: None,
                 generation: 0,
+                ring_rows: None,
             };
         };
         d.pooled.set(true);
         let inner = d.inner.borrow();
         let rt = Arc::new(DerivedRuntime {
             inner: RefCell::new(RuntimeInner {
-                cfg: inner.cfg,
+                cfg: inner.cfg.with_ring_mode(ring_mode),
                 tenant: d.desired_tenant.get(),
                 quota: Arc::clone(&inner.quota),
                 sm_count: inner.sm_count,
@@ -1237,6 +1668,7 @@ impl StepDerived {
         Self {
             rt: Some(rt),
             generation: 0,
+            ring_rows: ring_mode.then_some(self.ring_rows).flatten(),
         }
     }
 
@@ -1269,6 +1701,7 @@ fn open_for_step(
     head_dim: usize,
     cache_rows: usize,
     eligible: bool,
+    ring_mode: bool,
 ) -> Result<(Option<Arc<DerivedRuntime>>, u64), EngError> {
     if !eligible || !crate::family::step::derived_state::enabled() {
         return Ok((None, 0));
@@ -1291,7 +1724,7 @@ fn open_for_step(
         .saturating_mul(head_dim)
         .saturating_mul(4)
         .saturating_mul(full_slots);
-    let cfg = DerivedRuntimeConfig::default_k4v4_qcov(quota_bytes);
+    let cfg = DerivedRuntimeConfig::default_k4v4_qcov(quota_bytes).with_ring_mode(ring_mode);
     let rt = Arc::new(DerivedRuntime::new(
         cfg,
         None,
@@ -1351,6 +1784,37 @@ impl Drop for DerivedScopeGuard {
     fn drop(&mut self) {
         let prev = self.prev.take();
         ACTIVE_DERIVED.with_borrow_mut(|slot| *slot = prev);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prefill_attend_if_active(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    slot_id: usize,
+    hq: usize,
+    hkv: usize,
+    hd: usize,
+    cache_rows: usize,
+    p0: usize,
+    n: usize,
+    ld: usize,
+    scale: f32,
+    has_gate: bool,
+    k_cache: DeviceRange<'_>,
+    v_cache: DeviceRange<'_>,
+    query: DeviceRange<'_>,
+    proj: Option<DeviceRange<'_>>,
+    sinks: Option<DeviceRange<'_>>,
+    attended: DeviceRange<'_>,
+) -> Result<bool, EngError> {
+    let active = ACTIVE_DERIVED.with_borrow(|slot| slot.as_ref().map(|(r, _, _)| Arc::clone(r)));
+    match active {
+        Some(rt) => rt.prefill_attend(
+            ctx, stream, slot_id, hq, hkv, hd, cache_rows, p0, n, ld, scale, has_gate, k_cache,
+            v_cache, query, proj, sinks, attended,
+        ),
+        None => Ok(false),
     }
 }
 
@@ -1492,6 +1956,7 @@ mod tests {
             sink_exact,
             tile_g: 4,
             quota_bytes: 64 << 20,
+            ring_mode: false,
         };
         let rt = DerivedRuntime::new(cfg, Some("tenant-batched"), 82);
         let k_f16: Vec<f16> = (0..cache_rows * hkv * hd)
@@ -1829,6 +2294,7 @@ mod tests {
             sink_exact: 4,
             tile_g: 4,
             quota_bytes: 64 << 20,
+            ring_mode: false,
         };
         let rt = DerivedRuntime::new(cfg, Some("tenant-a"), 82);
         assert!(!rt.needs_seal(67));
@@ -2194,5 +2660,259 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn derived_ring_wraps_and_matches_linear_reference() {
+        if !device_present("derived_ring_wraps_and_matches_linear_reference") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("stream");
+        let (hkv, gqa, hd, chunk_rows, sink_exact, ring_rows) =
+            (2usize, 4usize, 64usize, 64usize, 4usize, 72usize);
+        let hq = hkv * gqa;
+        // 200 prefill rows = 2.78x wrap over 72-row ring; 210 total rows = 2.92x wrap.
+        let prefill_total = 200usize;
+        let decode_steps = 10usize;
+        let total_rows = prefill_total + decode_steps;
+        let ld = hq * 2 * hd;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let cfg_lin = DerivedRuntimeConfig {
+            chunk_rows,
+            key_bits: 4,
+            value_bits: 4,
+            sink_exact,
+            tile_g: 4,
+            quota_bytes: 64 << 20,
+            ring_mode: false,
+        };
+        let cfg_ring = cfg_lin.with_ring_mode(true);
+        let rt_lin = DerivedRuntime::new(cfg_lin, Some("tenant-ring"), 82);
+        let rt_ring = DerivedRuntime::new(cfg_ring, Some("tenant-ring"), 82);
+
+        let k_all: Vec<f16> = (0..total_rows * hkv * hd)
+            .map(|i| f16::from_f32(((i as f32 * 0.13).sin()) * 0.45))
+            .collect();
+        let v_all: Vec<f16> = (0..total_rows * hkv * hd)
+            .map(|i| f16::from_f32(((i as f32 * 0.19).cos()) * 0.45))
+            .collect();
+        let q_all: Vec<f32> = (0..total_rows * hq * hd)
+            .map(|i| ((i as f32 * 0.23).sin()) * 0.25)
+            .collect();
+        let sinks: Vec<f32> = (0..hq).map(|i| -0.4 + (i as f32) * 0.08).collect();
+        let proj_all: Vec<f32> = (0..total_rows * ld)
+            .map(|i| ((i as f32 * 0.05).cos()) * 0.7)
+            .collect();
+
+        let k_lin_dev = ctx.upload(&f16_bytes(&k_all)).expect("k_lin");
+        let v_lin_dev = ctx.upload(&f16_bytes(&v_all)).expect("v_lin");
+        let k_ring_dev = ctx.allocate(ring_rows * hkv * hd * 2).expect("k_ring");
+        let v_ring_dev = ctx.allocate(ring_rows * hkv * hd * 2).expect("v_ring");
+        let sk_dev = ctx.upload(&f32_bytes(&sinks)).expect("sk");
+        let pj_dev = ctx.upload(&f32_bytes(&proj_all)).expect("pj");
+        let q_dev = ctx.upload(&f32_bytes(&q_all)).expect("q");
+        let st_dev = ctx.upload(&0u32.to_le_bytes()).expect("st");
+        let row_bytes = hkv * hd * 2;
+        let write_ring = |p0: usize, n: usize| {
+            for r in p0..p0 + n {
+                let dst_r = r % ring_rows;
+                k_ring_dev
+                    .write_at_enqueue(
+                        &stream,
+                        dst_r * row_bytes,
+                        &f16_bytes(&k_all[r * hkv * hd..(r + 1) * hkv * hd]),
+                    )
+                    .expect("wk");
+                v_ring_dev
+                    .write_at_enqueue(
+                        &stream,
+                        dst_r * row_bytes,
+                        &f16_bytes(&v_all[r * hkv * hd..(r + 1) * hkv * hd]),
+                    )
+                    .expect("wv");
+            }
+        };
+
+        let mut p0 = 0usize;
+        while p0 < prefill_total {
+            let n = (prefill_total - p0).min(8);
+            write_ring(p0, n);
+            let q_r = q_dev.range(p0 * hq * hd * 4, n * hq * hd * 4).expect("qr");
+            let pj_r = pj_dev.range(p0 * ld * 4, n * ld * 4).expect("pjr");
+            if rt_lin.sealed_pages(0) > 0 {
+                let out_lin = ctx.allocate(n * hq * hd * 4).expect("ol");
+                let out_ring = ctx.allocate(n * hq * hd * 4).expect("or");
+                assert!(
+                    rt_lin
+                        .prefill_attend(
+                            &ctx,
+                            &stream,
+                            0,
+                            hq,
+                            hkv,
+                            hd,
+                            total_rows,
+                            p0,
+                            n,
+                            ld,
+                            scale,
+                            true,
+                            k_lin_dev.range(0, k_lin_dev.bytes()).expect("kl"),
+                            v_lin_dev.range(0, v_lin_dev.bytes()).expect("vl"),
+                            q_r,
+                            Some(pj_r),
+                            Some(sk_dev.range(0, sk_dev.bytes()).expect("sk")),
+                            out_lin.range(0, out_lin.bytes()).expect("olr"),
+                        )
+                        .expect("lin prefill")
+                );
+                assert!(
+                    rt_ring
+                        .prefill_attend(
+                            &ctx,
+                            &stream,
+                            0,
+                            hq,
+                            hkv,
+                            hd,
+                            ring_rows,
+                            p0,
+                            n,
+                            ld,
+                            scale,
+                            true,
+                            k_ring_dev.range(0, k_ring_dev.bytes()).expect("kr"),
+                            v_ring_dev.range(0, v_ring_dev.bytes()).expect("vr"),
+                            q_r,
+                            Some(pj_r),
+                            Some(sk_dev.range(0, sk_dev.bytes()).expect("sk")),
+                            out_ring.range(0, out_ring.bytes()).expect("orr"),
+                        )
+                        .expect("ring prefill")
+                );
+                let mut lb = vec![0u8; n * hq * hd * 4];
+                let mut rb = vec![0u8; n * hq * hd * 4];
+                out_lin.read_at(&stream, 0, &mut lb).expect("rlb");
+                out_ring.read_at(&stream, 0, &mut rb).expect("rrb");
+                assert_eq!(lb, rb, "prefill ring mismatch at p0={p0} n={n}");
+            }
+            rt_lin
+                .after_prefill_chunk(
+                    &ctx,
+                    &stream,
+                    0,
+                    hq,
+                    hkv,
+                    hd,
+                    p0,
+                    n,
+                    k_lin_dev.range(0, k_lin_dev.bytes()).expect("kl"),
+                    v_lin_dev.range(0, v_lin_dev.bytes()).expect("vl"),
+                    q_r,
+                )
+                .expect("lin seal");
+            rt_ring
+                .after_prefill_chunk(
+                    &ctx,
+                    &stream,
+                    0,
+                    hq,
+                    hkv,
+                    hd,
+                    p0,
+                    n,
+                    k_ring_dev.range(0, k_ring_dev.bytes()).expect("kr"),
+                    v_ring_dev.range(0, v_ring_dev.bytes()).expect("vr"),
+                    q_r,
+                )
+                .expect("ring seal");
+            assert_eq!(rt_lin.sealed_pages(0), rt_ring.sealed_pages(0));
+            p0 += n;
+        }
+        assert_eq!(rt_ring.sealed_pages(0), 3);
+
+        let out_lin = ctx.allocate(hq * hd * 4).expect("odl");
+        let out_ring = ctx.allocate(hq * hd * 4).expect("odr");
+        for pos in prefill_total..total_rows {
+            write_ring(pos, 1);
+            let kvl_dev = ctx.upload(&((pos + 1) as i32).to_le_bytes()).expect("kvl");
+            let q_r = q_dev.range(pos * hq * hd * 4, hq * hd * 4).expect("qd");
+            let pj_r = pj_dev.range(pos * ld * 4, ld * 4).expect("pd");
+            assert!(
+                rt_lin
+                    .decode_attend_one(
+                        &ctx,
+                        &stream,
+                        0,
+                        hq,
+                        hkv,
+                        hd,
+                        total_rows,
+                        ld,
+                        scale,
+                        true,
+                        true,
+                        Some(pos + 1),
+                        k_lin_dev.range(0, k_lin_dev.bytes()).expect("kl"),
+                        v_lin_dev.range(0, v_lin_dev.bytes()).expect("vl"),
+                        q_r,
+                        Some(pj_r),
+                        Some(sk_dev.range(0, sk_dev.bytes()).expect("sk")),
+                        kvl_dev.range(0, 4).expect("kvl"),
+                        st_dev.range(0, 4).expect("st"),
+                        out_lin.range(0, out_lin.bytes()).expect("olr"),
+                    )
+                    .expect("lin dec")
+            );
+            assert!(
+                rt_ring
+                    .decode_attend_one(
+                        &ctx,
+                        &stream,
+                        0,
+                        hq,
+                        hkv,
+                        hd,
+                        ring_rows,
+                        ld,
+                        scale,
+                        true,
+                        true,
+                        Some(pos + 1),
+                        k_ring_dev.range(0, k_ring_dev.bytes()).expect("kr"),
+                        v_ring_dev.range(0, v_ring_dev.bytes()).expect("vr"),
+                        q_r,
+                        Some(pj_r),
+                        Some(sk_dev.range(0, sk_dev.bytes()).expect("sk")),
+                        kvl_dev.range(0, 4).expect("kvl"),
+                        st_dev.range(0, 4).expect("st"),
+                        out_ring.range(0, out_ring.bytes()).expect("orr"),
+                    )
+                    .expect("ring dec")
+            );
+            let mut lb = vec![0u8; hq * hd * 4];
+            let mut rb = vec![0u8; hq * hd * 4];
+            out_lin.read_at(&stream, 0, &mut lb).expect("rlb");
+            out_ring.read_at(&stream, 0, &mut rb).expect("rrb");
+            assert_eq!(lb, rb, "decode ring mismatch at pos={pos}");
+        }
+        let mut st_b = [0u8; 4];
+        st_dev.read_at(&stream, 0, &mut st_b).expect("st");
+        assert_eq!(u32::from_le_bytes(st_b), 0);
+    }
+
+    #[test]
+    fn ring_rows_and_eligible_geometry_invariants() {
+        assert_eq!(ring_rows_for_prefill(1), 4 + 8192 + 16);
+        assert_eq!(ring_rows_for_prefill(512), 4 + 8192 + 512);
+        assert_eq!(ring_rows_for_prefill(2048), 4 + 8192 + 2048);
+        assert!(eligible_geometry(32, 8, 256));
+        assert!(eligible_geometry(64, 4, 128));
+        assert!(!eligible_geometry(32, 0, 256));
+        assert!(!eligible_geometry(33, 8, 256));
+        assert!(!eligible_geometry(17, 1, 256));
+        assert!(!eligible_geometry(8, 8, 96));
+        assert!(!eligible_geometry(8, 8, 512));
     }
 }

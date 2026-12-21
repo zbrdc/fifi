@@ -2507,6 +2507,11 @@ mod cuda {
         stage_owner: &AsyncStageOwner,
         fed: usize,
     ) -> Result<StateSnapshot, EngError> {
+        if state.is_derived_ring() {
+            return Err(EngError::BadRequest(
+                "prefix snapshot export is not yet supported for derived-ring KV backing".into(),
+            ));
+        }
         if let Some(cow) = active_cow {
             if let Some(res) = stage_owner.with_stage(ctx, |stage| {
                 cow.export_snapshot_staged(ctx, stream, stage, state, dormant, fed)
@@ -2548,6 +2553,11 @@ mod cuda {
         snap: &StateSnapshot,
         tokens: Option<&[u32]>,
     ) -> Result<bool, EngError> {
+        if state.is_derived_ring() {
+            return Err(EngError::BadRequest(
+                "prefix snapshot import is not yet supported for derived-ring KV backing".into(),
+            ));
+        }
         if let (Some(pool), Some(cow)) = (cow_pool, active_cow) {
             if let Some(d) = dormant
                 && d.is_cow_backed()
@@ -3532,6 +3542,7 @@ mod cuda {
         dormant_plan: Option<DormantPhysicalPlan>,
         (sessions, keep_free): (usize, u64),
         cow_eligible: bool,
+        derived_ring_rows: Option<usize>,
         vmm_ledger: Option<&Arc<ResourceLedger>>,
         vmm_switch_cfg: VmmSwitchConfig,
     ) -> Result<
@@ -3608,6 +3619,23 @@ mod cuda {
                 None
             };
             return Ok((state, dormant, Some(pool), Some(part)));
+        }
+        if !q8_kv
+            && dormant_cfg.is_none()
+            && let Some(ring_rows) = derived_ring_rows
+            && cache_rows > ring_rows
+        {
+            let layout = spec.state_layout(cache_rows, false)?;
+            let state =
+                State::from_layout_derived_ring_kv(&Zeroed(OnDevice(ctx)), &layout, ring_rows)?;
+            eprintln!(
+                "{} cuda: f16 kv backing = derived_ring (logical_rows={}, ring_rows={}, f16_reduction={:.2}x)",
+                spec.family,
+                cache_rows,
+                ring_rows,
+                cache_rows as f64 / ring_rows as f64,
+            );
+            return Ok((state, None, None, None));
         }
         if !q8_kv
             && dormant_cfg.is_none()
