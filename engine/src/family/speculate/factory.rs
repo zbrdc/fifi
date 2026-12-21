@@ -22,7 +22,7 @@ use crate::{
 #[cfg(target_pointer_width = "64")]
 use super::dspark::DsparkDrafter;
 #[cfg(target_pointer_width = "64")]
-use crate::weights::dspark_gguf::DsparkGguf;
+use super::dspark_gguf::DsparkGguf;
 
 const PEEK_HEADER_LIMIT: u64 = 32 << 20;
 const PEEK_TENSOR_LIMIT: u64 = 1 << 30;

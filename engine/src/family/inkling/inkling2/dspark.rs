@@ -6,7 +6,7 @@ use super::serve::InklingDraft;
 use crate::{
     EngError,
     family::speculate::dspark::{CUDA_MARKOV_ENV, cuda_markov_requested},
-    weights::dspark_gguf::DsparkGguf,
+    family::speculate::dspark_gguf::DsparkGguf,
 };
 
 pub(crate) fn configured_draft(context: usize) -> Result<Option<InklingDraft>, EngError> {

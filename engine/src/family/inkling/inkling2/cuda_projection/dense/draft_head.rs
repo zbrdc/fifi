@@ -273,9 +273,9 @@ mod tests {
     use crate::{
         family::{
             inkling::inkling2::cuda_projection::{DensePlan, upload_tensor},
-            speculate::dspark::choose_token,
+            speculate::{dspark::choose_token, dspark_gguf::DsparkGguf},
         },
-        weights::{GgufLimits, GgufWeights, dspark_gguf::DsparkGguf},
+        weights::{GgufLimits, GgufWeights},
     };
 
     #[test]

@@ -16,7 +16,7 @@ use crate::{
         inkling::pooled::emit_prefix_io_log,
         sampler::Sampler,
         session::{DecodeSession, Kept, StoreLimits, TokenStepper, sample_logits},
-        speculate::{driver::Speculator, dspark::DsparkDrafter},
+        speculate::{driver::Speculator, dspark::DsparkDrafter, dspark_gguf::DsparkGguf},
         step::{
             layout::PositionEncoding,
             snapshot::StateSnapshot,
@@ -25,7 +25,6 @@ use crate::{
     },
     sched::worker::{Engine, ReadyNote},
     tokenizer::TokenizerBundle,
-    weights::dspark_gguf::DsparkGguf,
 };
 
 pub(crate) fn start_engine(

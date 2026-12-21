@@ -1,7 +1,8 @@
-//! Speculative decoding, host side: the settings, the draft sources, shared target
+//! Speculative decoding: the settings, the draft sources, shared target
 //! conditioning, the acceptance rule and the bookkeeping of a verify window.
 //!
-//! Nothing here touches a device. A draft is a guess for the tokens that follow the pending
+//! Mostly host-side, with gated device helpers (`cuda_output`, `dspark_gguf` `DeviceDraft` and
+//! `DeviceDraftOptions`). A draft is a guess for the tokens that follow the pending
 //! token; the target model runs one window of `1 + drafts` rows and draws a token at every row
 //! with the job's own sampler. A draft is accepted exactly when it equals that draw, so the
 //! committed tokens are the draws a one-row run would make, for greedy and for sampled requests
@@ -21,6 +22,7 @@ pub(crate) mod dflash2;
 pub(crate) mod driver;
 #[cfg(target_pointer_width = "64")]
 pub(crate) mod dspark;
+pub(crate) mod dspark_gguf;
 pub(crate) mod exact_sample;
 #[cfg(test)]
 pub(crate) mod factory;

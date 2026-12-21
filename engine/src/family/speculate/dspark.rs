@@ -10,15 +10,15 @@ use super::{
 };
 use crate::{
     EngError,
-    weights::dspark_gguf::{
+    family::speculate::dspark_gguf::{
         DsparkBlock, DsparkConfig, DsparkGguf, DsparkMarkovWeights, MarkovMatrix,
     },
 };
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 use crate::{
+    family::speculate::dspark_gguf::{DeviceDraft, DeviceDraftOptions},
     kernels::cuda::CudaContext,
-    weights::dspark_gguf::{DeviceDraft, DeviceDraftOptions},
 };
 
 pub(crate) const CUDA_MARKOV_ENV: &str = "FIFI_INKLING_DSPARK_CUDA_MARKOV";

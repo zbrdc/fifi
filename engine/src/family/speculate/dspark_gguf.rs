@@ -4,8 +4,8 @@
 
 use std::path::Path;
 
-use super::{GgufLimits, GgufType, GgufWeights, MetaValue, dequantize, dequantize_into};
 use crate::EngError;
+use crate::weights::{GgufLimits, GgufType, GgufWeights, MetaValue, dequantize, dequantize_into};
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 mod device;
