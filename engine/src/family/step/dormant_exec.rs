@@ -660,6 +660,8 @@ struct CompactSlot {
     logical_to_phys: Vec<Option<usize>>,
     phys_to_logical: Vec<Option<usize>>,
     free_phys: Vec<usize>,
+    /// Length of the longest contiguous prefix `0..k` mapped linearly (`phys == logical`).
+    linear_hot_prefix_blocks: usize,
 }
 
 impl CompactSlot {
@@ -677,6 +679,23 @@ impl CompactSlot {
             logical_to_phys: vec![None; full_blocks],
             phys_to_logical: vec![None; hot_pool_blocks],
             free_phys: (0..hot_pool_blocks).rev().collect(),
+            linear_hot_prefix_blocks: 0,
+        }
+    }
+
+    fn has_linear_prefix(&self, num_blocks: usize) -> bool {
+        self.linear_hot_prefix_blocks >= num_blocks
+    }
+
+    fn advance_linear_prefix(&mut self) {
+        while self.linear_hot_prefix_blocks < self.phys_to_logical.len()
+            && self
+                .logical_to_phys
+                .get(self.linear_hot_prefix_blocks)
+                .copied()
+                == Some(Some(self.linear_hot_prefix_blocks))
+        {
+            self.linear_hot_prefix_blocks += 1;
         }
     }
 
@@ -687,6 +706,9 @@ impl CompactSlot {
         let phys = self.free_phys.pop()?;
         self.logical_to_phys[logical_block] = Some(phys);
         self.phys_to_logical[phys] = Some(logical_block);
+        if phys == logical_block && logical_block == self.linear_hot_prefix_blocks {
+            self.advance_linear_prefix();
+        }
         Some(phys)
     }
 
@@ -694,6 +716,9 @@ impl CompactSlot {
         let phys = self.logical_to_phys.get_mut(logical_block)?.take()?;
         self.phys_to_logical[phys] = None;
         self.free_phys.push(phys);
+        if logical_block < self.linear_hot_prefix_blocks {
+            self.linear_hot_prefix_blocks = logical_block;
+        }
         Some(phys)
     }
 
@@ -726,6 +751,9 @@ impl CompactSlot {
         self.free_phys.swap_remove(pos);
         self.logical_to_phys[logical_block] = Some(logical_block);
         self.phys_to_logical[logical_block] = Some(logical_block);
+        if logical_block == self.linear_hot_prefix_blocks {
+            self.advance_linear_prefix();
+        }
         true
     }
 }
@@ -1978,8 +2006,7 @@ impl StepDormantExecutor {
                 return false;
             };
             return slots.iter().all(|cs| {
-                (0..num_blocks).all(|b| cs.phys_of(b) == Some(b))
-                    && cs.can_claim_linear_phys(append_blk)
+                cs.has_linear_prefix(num_blocks) && cs.can_claim_linear_phys(append_blk)
             });
         }
         pos < self.config.sink + self.config.recent && !self.has_capped_blocks()
@@ -3950,7 +3977,7 @@ impl StepDormantExecutor {
             return false;
         }
         let num_blocks = visible_end.div_ceil(bt);
-        (0..num_blocks).all(|b| cs.phys_of(b) == Some(b))
+        cs.has_linear_prefix(num_blocks)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6133,6 +6160,7 @@ impl StepDormantExecutor {
             let saved_l2p = cs.logical_to_phys.clone();
             let saved_p2l = cs.phys_to_logical.clone();
             let saved_free = cs.free_phys.clone();
+            let saved_linear_prefix = cs.linear_hot_prefix_blocks;
             let mut promote_phys = std::collections::BTreeMap::new();
             for &(b, _) in &plan.demotions {
                 let _ = cs.free_logical(b);
@@ -6144,6 +6172,7 @@ impl StepDormantExecutor {
                         cs.logical_to_phys = saved_l2p;
                         cs.phys_to_logical = saved_p2l;
                         cs.free_phys = saved_free;
+                        cs.linear_hot_prefix_blocks = saved_linear_prefix;
                         stage.tracker_mut().restore_snapshot(tracker_snap);
                         return Err(bad_request(format!(
                             "compact slot exhausted promoting block {b}"
@@ -6172,6 +6201,7 @@ impl StepDormantExecutor {
                     cs.logical_to_phys = saved_l2p;
                     cs.phys_to_logical = saved_p2l;
                     cs.free_phys = saved_free;
+                    cs.linear_hot_prefix_blocks = saved_linear_prefix;
                     stage.tracker_mut().restore_snapshot(tracker_snap);
                     return Err(err);
                 }
@@ -6614,7 +6644,7 @@ impl StepDormantExecutor {
                 if let Some(slots) = compact.as_mut() {
                     for (slot_idx, cs) in slots.iter_mut().enumerate() {
                         if cs.phys_of(blk).is_none()
-                            && (0..blk).all(|b| cs.phys_of(b) == Some(b))
+                            && cs.has_linear_prefix(blk)
                             && cs.can_claim_linear_phys(blk)
                         {
                             let _ = cs.claim_linear_phys(blk);
@@ -15515,5 +15545,71 @@ mod tests {
             select_eviction_victim(&slots, 2, |_| true, |_| false, util),
             None
         );
+    }
+
+    #[test]
+    fn compact_slot_linear_hot_prefix_matches_full_scan() {
+        let check = |cs: &CompactSlot, full_blocks: usize| {
+            for k in 0..=full_blocks {
+                let expected = (0..k).all(|b| cs.phys_of(b) == Some(b));
+                assert_eq!(
+                    cs.has_linear_prefix(k),
+                    expected,
+                    "k={k}, watermark={}",
+                    cs.linear_hot_prefix_blocks
+                );
+            }
+        };
+        let full_blocks = 8;
+        let mut cs = CompactSlot::new(full_blocks, 5, 16, 1, 64);
+        check(&cs, full_blocks);
+
+        // Claim out of order: watermark stays 0 until block 0 is mapped, then jumps past 1 and 2.
+        assert!(cs.claim_linear_phys(1));
+        assert!(cs.claim_linear_phys(2));
+        check(&cs, full_blocks);
+        assert_eq!(cs.linear_hot_prefix_blocks, 0);
+
+        assert_eq!(cs.alloc_phys(0), Some(0));
+        check(&cs, full_blocks);
+        assert_eq!(cs.linear_hot_prefix_blocks, 3);
+
+        // Mapping block 4 to slot 3 breaks linearity at 3 (block 3 unmapped).
+        assert_eq!(cs.alloc_phys(4), Some(3));
+        check(&cs, full_blocks);
+        assert_eq!(cs.linear_hot_prefix_blocks, 3);
+
+        // Freeing a block beyond the watermark keeps it; freeing block 1 shrinks it to 1.
+        assert_eq!(cs.free_logical(4), Some(3));
+        check(&cs, full_blocks);
+        assert_eq!(cs.linear_hot_prefix_blocks, 3);
+
+        assert_eq!(cs.free_logical(1), Some(1));
+        check(&cs, full_blocks);
+        assert_eq!(cs.linear_hot_prefix_blocks, 1);
+
+        // Reclaiming block 1 skips past already-linear block 2; claiming 3 and 4 fills the pool.
+        assert!(cs.claim_linear_phys(1));
+        check(&cs, full_blocks);
+        assert_eq!(cs.linear_hot_prefix_blocks, 3);
+
+        assert!(cs.claim_linear_phys(3));
+        assert!(cs.claim_linear_phys(4));
+        check(&cs, full_blocks);
+        assert_eq!(cs.linear_hot_prefix_blocks, 5);
+        assert!(!cs.can_claim_linear_phys(5));
+
+        // Rollback preserves the exact watermark when re-applying saved fields.
+        let saved_l2p = cs.logical_to_phys.clone();
+        let saved_p2l = cs.phys_to_logical.clone();
+        let saved_free = cs.free_phys.clone();
+        let saved_linear_prefix = cs.linear_hot_prefix_blocks;
+        assert_eq!(cs.free_logical(0), Some(0));
+        assert_eq!(cs.linear_hot_prefix_blocks, 0);
+        cs.logical_to_phys = saved_l2p;
+        cs.phys_to_logical = saved_p2l;
+        cs.free_phys = saved_free;
+        cs.linear_hot_prefix_blocks = saved_linear_prefix;
+        check(&cs, full_blocks);
     }
 }
