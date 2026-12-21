@@ -36,21 +36,20 @@ pub(crate) const MAX_CELLS: usize = (1 << 30) - 1;
 pub(crate) const MAX_BLOCKS: usize = 1 << 24;
 pub(crate) const MAX_SCORE_SPLITS: usize = 64;
 
-/// Picks a split factor targeting at least 128 CTAs and at most 512 sub-blocks per split,
-/// clamped to `1..=MAX_SCORE_SPLITS` and at least 64 sub-blocks per split when possible.
+/// Picks a split factor targeting up to 128 total CTAs while keeping at least 512 sub-blocks per
+/// split (and capping at 32 splits so per-CTA `Q*basis` recomputation never dominates).
 pub(crate) fn sketch_score_split_count(
     n_kv_head: usize,
     n_samples: usize,
     past_blocks: usize,
 ) -> usize {
-    if past_blocks <= 128 || n_kv_head == 0 || n_samples == 0 {
+    if past_blocks < 1024 || n_kv_head == 0 || n_samples == 0 {
         return 1;
     }
     let base = n_kv_head.saturating_mul(n_samples).max(1);
     let by_ctas = 128usize.div_ceil(base);
-    let by_work = past_blocks.div_ceil(512);
-    let cap = past_blocks.div_ceil(64).min(MAX_SCORE_SPLITS).max(1);
-    by_ctas.max(by_work).clamp(1, cap)
+    let cap = (past_blocks / 512).min(32).max(1);
+    by_ctas.clamp(1, cap)
 }
 
 #[derive(Debug, Clone, Copy)]

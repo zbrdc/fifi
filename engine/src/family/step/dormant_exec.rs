@@ -66,7 +66,7 @@ use crate::kernels::cuda::resident::kv8_append::{
 use crate::kernels::cuda::resident::kv8_block_table::KV8_BT_BLOCK_TOKENS;
 use crate::kernels::cuda::resident::sparse_block_sketch::{
     BlockSketchAppendData, BlockSketchAppendFusedData, BlockSketchAppendShape,
-    BlockSketchScoreData, BlockSketchScoreShape,
+    BlockSketchScoreShape,
 };
 use crate::kernels::cuda::resident::sparse_decode::{
     SPARSE_DECODE_MAX_SPLITS, SparseDecodeData, SparseDecodeShape, sparse_decode_part_bytes,
@@ -4037,6 +4037,7 @@ impl StepDormantExecutor {
         };
         let n_samples = PREFILL_SPARSE_SAMPLES.min(batch_len).max(1);
         let mut max_mass = vec![0.0_f64; tail_blk];
+        let mut pre_checked_status: Option<u32> = None;
 
         {
             let mut raw = self.host_scores_raw.borrow_mut();
@@ -4056,7 +4057,8 @@ impl StepDormantExecutor {
                 } else {
                     (q_sub, hq * hd, batch_len)
                 };
-                io.ctx.sparse_block_sketch_score(
+                let status = sparse.score_blocks_and_read(
+                    io.ctx,
                     io.stream,
                     BlockSketchScoreShape {
                         n_samples,
@@ -4070,17 +4072,12 @@ impl StepDormantExecutor {
                         scale: score_scale,
                         q_total_rows,
                     },
-                    BlockSketchScoreData {
-                        q: q_range,
-                        basis: basis_range,
-                        bounds: sparse.block_bounds_plane(plane_idx)?,
-                        block_scores: sparse.block_scores_range()?,
-                        status: status_word,
-                    },
+                    q_range,
+                    sparse.block_bounds_plane(plane_idx)?,
+                    need_span_bytes,
+                    &mut raw,
                 )?;
-                sparse
-                    .block_scores_buffer()?
-                    .read_at(io.stream, 0, &mut raw[..need_span_bytes])?;
+                pre_checked_status = Some(status);
                 for &b in &cold_candidates {
                     max_mass[b] = pool_block_sketch_max(
                         &raw,
@@ -4171,11 +4168,16 @@ impl StepDormantExecutor {
                 }
             }
         }
-        let mut status_bytes = [0u8; 4];
-        sparse
-            .status_buffer()
-            .read_at(io.stream, 0, &mut status_bytes)?;
-        let status = u32::from_le_bytes(status_bytes);
+        let status = match pre_checked_status {
+            Some(s) => s,
+            None => {
+                let mut status_bytes = [0u8; 4];
+                sparse
+                    .status_buffer()
+                    .read_at(io.stream, 0, &mut status_bytes)?;
+                u32::from_le_bytes(status_bytes)
+            }
+        };
         if status != 0 {
             return Err(bad_request(format!(
                 "sparse prefill scoring raised status mask {status:#x}"
@@ -5752,7 +5754,13 @@ impl StepDormantExecutor {
             let sub_bt = sparse.sketch_block_tokens();
             let sub_per_blk = sparse.sketch_sub_blocks_per_block();
             let past_sub_blocks = visible_keys.div_ceil(sub_bt).min(stride_sub_blocks);
-            io.ctx.sparse_block_sketch_score(
+            let need_span_bytes = ((hkv - 1) * stride_sub_blocks + past_sub_blocks) * 4;
+            let mut raw = self.host_scores_raw.borrow_mut();
+            if raw.len() < need_span_bytes {
+                raw.resize(need_span_bytes, 0);
+            }
+            let status = sparse.score_blocks_and_read(
+                io.ctx,
                 io.stream,
                 BlockSketchScoreShape {
                     n_samples: 1,
@@ -5766,27 +5774,11 @@ impl StepDormantExecutor {
                     scale: score_scale,
                     q_total_rows: 0,
                 },
-                BlockSketchScoreData {
-                    q: query,
-                    basis: sparse.basis_range()?,
-                    bounds: sparse.block_bounds_plane(plane_idx)?,
-                    block_scores: sparse.block_scores_range()?,
-                    status: status_word,
-                },
+                query,
+                sparse.block_bounds_plane(plane_idx)?,
+                need_span_bytes,
+                &mut raw,
             )?;
-            let need_span_bytes = ((hkv - 1) * stride_sub_blocks + past_sub_blocks) * 4;
-            let mut raw = self.host_scores_raw.borrow_mut();
-            if raw.len() < need_span_bytes {
-                raw.resize(need_span_bytes, 0);
-            }
-            sparse
-                .block_scores_buffer()?
-                .read_at(io.stream, 0, &mut raw[..need_span_bytes])?;
-            let mut status_bytes = [0u8; 4];
-            sparse
-                .status_buffer()
-                .read_at(io.stream, 0, &mut status_bytes)?;
-            let status = u32::from_le_bytes(status_bytes);
             if status != 0 {
                 return Err(bad_request(format!(
                     "sparse block_only decode scoring raised status mask {status:#x}"

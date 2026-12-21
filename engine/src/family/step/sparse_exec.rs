@@ -145,6 +145,11 @@ pub(crate) fn plane_bytes_with_options(
     plane_bytes_with_full_options(geom, cfg, block_tokens, block_sketch, false)
 }
 
+/// Maximum query samples served by the preallocated split-reduce partials buffer.
+pub(crate) const MAX_SCORE_PARTIALS_SAMPLES: usize = 8;
+/// Maximum split factor backed by `SparseExec::score_partials` (matches `sketch_score_split_count`).
+pub(crate) const AUTO_SCORE_PARTIALS_SPLITS: usize = 32;
+
 /// Exact device bytes of persistent sparse planes, optionally enabling block-summary-only mode
 /// (omitting per-token `sketch` and `scores` planes when `block_sketch && block_only`).
 pub(crate) fn plane_bytes_with_full_options(
@@ -191,15 +196,28 @@ pub(crate) fn plane_bytes_with_sketch_options(
     let indices = n_kv_head as u64 * row as u64 * 4;
     let counts = n_kv_head as u64 * 4;
     let block_sums = n_kv_head as u64 * blocks * 4;
-    let (bounds, block_scores) = if block_sketch && sketch_blocks > 0 {
+    let (bounds, block_scores, score_partials) = if block_sketch && sketch_blocks > 0 {
         (
             layers as u64 * n_kv_head as u64 * sketch_blocks * 2 * cfg.rank as u64 * 2,
             n_kv_head as u64 * sketch_blocks * 4,
+            geom.n_q_head as u64
+                * MAX_SCORE_PARTIALS_SAMPLES as u64
+                * AUTO_SCORE_PARTIALS_SPLITS as u64
+                * 8,
         )
     } else {
-        (0, 0)
+        (0, 0, 0)
     };
-    sketch + basis + scores + block_sums + bounds + block_scores + indices + counts + 4
+    sketch
+        + basis
+        + scores
+        + block_sums
+        + bounds
+        + block_scores
+        + score_partials
+        + indices
+        + counts
+        + 4
 }
 
 impl SparseConfig {
@@ -314,6 +332,8 @@ pub(crate) struct SparseExec {
     block_sums: Option<DeviceBuffer>,
     block_bounds: Option<DeviceBuffer>,
     block_scores: Option<DeviceBuffer>,
+    score_partials: Option<DeviceBuffer>,
+    scores_pinned: Option<std::cell::RefCell<crate::kernels::cuda::PinnedBuf>>,
     bounds_reset_from: Vec<std::cell::Cell<usize>>,
     block_tokens: Option<usize>,
     sketch_block_tokens: Option<usize>,
@@ -527,39 +547,51 @@ impl SparseExec {
         } else {
             None
         };
-        let (block_bounds, block_scores, bounds_reset_from) = if block_sketch {
-            let bt = sketch_block_tokens
-                .or(block_tokens)
-                .expect("validated sketch_block_tokens for block_sketch");
-            let blocks = geom.capacity.div_ceil(bt) as u64;
-            let bounds_bytes = (geom.layers as u64)
-                .checked_mul(geom.n_kv_head as u64)
-                .and_then(|v| v.checked_mul(blocks))
-                .and_then(|v| v.checked_mul(2))
-                .and_then(|v| v.checked_mul(cfg.rank as u64))
-                .and_then(|v| v.checked_mul(2))
-                .and_then(|v| usize::try_from(v).ok())
-                .ok_or_else(|| rule("block_bounds above usize".into()))?;
-            let score_bytes = (geom.n_kv_head as u64)
-                .checked_mul(blocks)
-                .and_then(|v| v.checked_mul(4))
-                .and_then(|v| usize::try_from(v).ok())
-                .ok_or_else(|| rule("block_scores above usize".into()))?;
-            let blocks_usize = usize::try_from(blocks)
-                .map_err(|_| rule("block_bounds blocks above usize".into()))?;
-            let bounds_buf = context.allocate(bounds_bytes)?;
-            let scores_buf = context.allocate(score_bytes)?;
-            // Eagerly initialize all layers to (+inf, -inf) at construction so graph-capturable
-            // decode steps never enqueue conditional reset nodes.
-            let init_stream = context.stream()?;
-            let plane_stride = geom.n_kv_head * blocks_usize * 2 * cfg.rank * 2;
-            let pairs = cfg.rank / 2;
-            let max_blk_chunk = ((65_535usize * 256) / pairs.max(1)).max(1);
-            for layer in 0..geom.layers {
-                let mut cur = 0usize;
-                while cur < blocks_usize {
-                    let end = (cur + max_blk_chunk).min(blocks_usize);
-                    context.sparse_block_sketch_reset(
+        let (block_bounds, block_scores, score_partials, scores_pinned, bounds_reset_from) =
+            if block_sketch {
+                let bt = sketch_block_tokens
+                    .or(block_tokens)
+                    .expect("validated sketch_block_tokens for block_sketch");
+                let blocks = geom.capacity.div_ceil(bt) as u64;
+                let bounds_bytes = (geom.layers as u64)
+                    .checked_mul(geom.n_kv_head as u64)
+                    .and_then(|v| v.checked_mul(blocks))
+                    .and_then(|v| v.checked_mul(2))
+                    .and_then(|v| v.checked_mul(cfg.rank as u64))
+                    .and_then(|v| v.checked_mul(2))
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| rule("block_bounds above usize".into()))?;
+                let score_bytes = (geom.n_kv_head as u64)
+                    .checked_mul(blocks)
+                    .and_then(|v| v.checked_mul(4))
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(|| rule("block_scores above usize".into()))?;
+                let blocks_usize = usize::try_from(blocks)
+                    .map_err(|_| rule("block_bounds blocks above usize".into()))?;
+                let bounds_buf = context.allocate(bounds_bytes)?;
+                let scores_buf = context.allocate(score_bytes)?;
+                let part_bytes = geom
+                    .n_q_head
+                    .checked_mul(MAX_SCORE_PARTIALS_SAMPLES)
+                    .and_then(|v| v.checked_mul(AUTO_SCORE_PARTIALS_SPLITS))
+                    .and_then(|v| v.checked_mul(8))
+                    .ok_or_else(|| rule("score_partials above usize".into()))?;
+                let partials_buf = context.allocate(part_bytes)?;
+                let pinned_bytes = score_bytes
+                    .checked_add(4)
+                    .ok_or_else(|| rule("scores_pinned above usize".into()))?;
+                let pinned_buf = context.pinned_buf(pinned_bytes)?;
+                // Eagerly initialize all layers to (+inf, -inf) at construction so graph-capturable
+                // decode steps never enqueue conditional reset nodes.
+                let init_stream = context.stream()?;
+                let plane_stride = geom.n_kv_head * blocks_usize * 2 * cfg.rank * 2;
+                let pairs = cfg.rank / 2;
+                let max_blk_chunk = ((65_535usize * 256) / pairs.max(1)).max(1);
+                for layer in 0..geom.layers {
+                    let mut cur = 0usize;
+                    while cur < blocks_usize {
+                        let end = (cur + max_blk_chunk).min(blocks_usize);
+                        context.sparse_block_sketch_reset(
                         &init_stream,
                         bounds_buf.range(layer * plane_stride, plane_stride)?,
                         crate::kernels::cuda::resident::sparse_block_sketch::BlockSketchResetShape {
@@ -570,17 +602,23 @@ impl SparseExec {
                             blk_end: end,
                         },
                     )?;
-                    cur = end;
+                        cur = end;
+                    }
                 }
-            }
-            init_stream.synchronize()?;
-            let reset = (0..geom.layers)
-                .map(|_| std::cell::Cell::new(blocks_usize))
-                .collect();
-            (Some(bounds_buf), Some(scores_buf), reset)
-        } else {
-            (None, None, Vec::new())
-        };
+                init_stream.synchronize()?;
+                let reset = (0..geom.layers)
+                    .map(|_| std::cell::Cell::new(blocks_usize))
+                    .collect();
+                (
+                    Some(bounds_buf),
+                    Some(scores_buf),
+                    Some(partials_buf),
+                    Some(std::cell::RefCell::new(pinned_buf)),
+                    reset,
+                )
+            } else {
+                (None, None, None, None, Vec::new())
+            };
         let row = cfg.row() as u64;
         let indices = context.allocate(
             usize::try_from(geom.n_kv_head as u64 * row * 4)
@@ -595,6 +633,8 @@ impl SparseExec {
             block_sums,
             block_bounds,
             block_scores,
+            score_partials,
+            scores_pinned,
             bounds_reset_from,
             block_tokens,
             sketch_block_tokens,
@@ -738,6 +778,78 @@ impl SparseExec {
         self.block_scores
             .as_ref()
             .ok_or_else(|| rule("block_scores buffer not allocated".into()))
+    }
+
+    /// Runs Quest block-sketch scoring (using the multi-CTA split-reduce kernel whenever
+    /// `sketch_score_split_count > 1` fits the preallocated partials buffer) and copies both
+    /// `block_scores[0..need_span_bytes]` and the 4-byte `status` word back into a reused pinned
+    /// host buffer with a single stream synchronization.
+    pub(crate) fn score_blocks_and_read(
+        &self,
+        ctx: &CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+        shape: crate::kernels::cuda::resident::sparse_block_sketch::BlockSketchScoreShape,
+        q: DeviceRange<'_>,
+        bounds: DeviceRange<'_>,
+        need_span_bytes: usize,
+        raw_out: &mut [u8],
+    ) -> Result<u32, EngError> {
+        use crate::kernels::cuda::resident::sparse_block_sketch::{
+            BlockSketchScoreData, sketch_score_split_count,
+        };
+        let scores_buf = self.block_scores_buffer()?;
+        let score_bytes = scores_buf.bytes();
+        if need_span_bytes == 0 || need_span_bytes > score_bytes || raw_out.len() < need_span_bytes
+        {
+            return Err(rule(format!(
+                "invalid block score read span {need_span_bytes} (buf={score_bytes}, dst={})",
+                raw_out.len()
+            )));
+        }
+        let status_word = self.status_range()?;
+        let data = BlockSketchScoreData {
+            q,
+            basis: self.basis_range()?,
+            bounds,
+            block_scores: self.block_scores_range()?,
+            status: status_word,
+        };
+        let n_splits =
+            sketch_score_split_count(shape.n_kv_head, shape.n_samples, shape.past_blocks);
+        if n_splits > 1
+            && shape.n_samples <= MAX_SCORE_PARTIALS_SAMPLES
+            && n_splits <= AUTO_SCORE_PARTIALS_SPLITS
+            && let Some(part_buf) = self.score_partials.as_ref()
+        {
+            let group = shape.n_q_head / shape.n_kv_head;
+            let part_bytes = shape.n_kv_head * shape.n_samples * n_splits * group * 8;
+            ctx.sparse_block_sketch_score_split(
+                stream,
+                shape,
+                n_splits,
+                data,
+                part_buf.range(0, part_bytes)?,
+            )?;
+        } else {
+            ctx.sparse_block_sketch_score(stream, shape, data)?;
+        }
+        let pinned_cell = self
+            .scores_pinned
+            .as_ref()
+            .ok_or_else(|| rule("scores_pinned buffer not allocated".into()))?;
+        let mut pinned = pinned_cell.borrow_mut();
+        ctx.copy_to_pinned(
+            stream,
+            scores_buf.range(0, need_span_bytes)?,
+            &mut pinned,
+            0,
+        )?;
+        ctx.copy_to_pinned(stream, status_word, &mut pinned, score_bytes)?;
+        pinned.complete(stream)?;
+        pinned.read(0, &mut raw_out[..need_span_bytes])?;
+        let mut status_bytes = [0u8; 4];
+        pinned.read(score_bytes, &mut status_bytes)?;
+        Ok(u32::from_le_bytes(status_bytes))
     }
 
     /// Eagerly resets sub-blocks `[ceil(tokens / sketch_block_tokens) .. sketch_blocks())` across
@@ -1064,9 +1176,13 @@ mod tests {
         let block_only = plane_bytes_with_full_options(&geom(), &cfg, Some(128), true, true);
         let bounds = 28u64 * 8 * ((1 << 17) / 128) * 2 * 16 * 2;
         let block_scores = 8u64 * ((1 << 17) / 128) * 4;
+        let partials = geom().n_q_head as u64
+            * MAX_SCORE_PARTIALS_SAMPLES as u64
+            * AUTO_SCORE_PARTIALS_SPLITS as u64
+            * 8;
         assert_eq!(
             block_only,
-            with_blocks - (939_524_096 + 8 * (1 << 17) * 4) + bounds + block_scores
+            with_blocks - (939_524_096 + 8 * (1 << 17) * 4) + bounds + block_scores + partials
         );
         assert_eq!(
             939_524_096u64 / bounds,

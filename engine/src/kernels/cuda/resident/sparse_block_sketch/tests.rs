@@ -1273,10 +1273,12 @@ fn sparse_block_sketch_score_split_parity_and_refusals() {
     }
     let ctx = CudaContext::new().expect("cuda ctx");
     let stream = ctx.stream().expect("stream");
-    assert_eq!(sketch_score_split_count(2, 1, 128), 1);
-    assert_eq!(sketch_score_split_count(2, 1, 2048), 32);
-    assert_eq!(sketch_score_split_count(2, 1, 65_536), 64);
-    assert_eq!(sketch_score_split_count(2, 8, 65_536), 64);
+    assert_eq!(sketch_score_split_count(2, 1, 512), 1);
+    assert_eq!(sketch_score_split_count(2, 1, 2048), 4);
+    assert_eq!(sketch_score_split_count(2, 1, 4096), 8);
+    assert_eq!(sketch_score_split_count(2, 1, 8192), 16);
+    assert_eq!(sketch_score_split_count(2, 1, 65_536), 32);
+    assert_eq!(sketch_score_split_count(2, 8, 65_536), 8);
 
     for (hq, hkv, hd, rank, bt, blocks, past_blocks, n_samples, n_splits) in [
         (
