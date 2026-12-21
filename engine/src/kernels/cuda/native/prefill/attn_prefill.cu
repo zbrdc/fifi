@@ -2335,6 +2335,8 @@ extern "C" int inference_cuda_attn_prefill_q8_tiled_launch(
         const Args k = to_args(a);
         const inference_cuda_attn_kv_pair &views = *a->kv_views;
         if (k.head_dim != 128 || k.mode != 0 || k.n_head / k.n_kv_head > 8 ||
+            views.k.storage != INFERENCE_CUDA_ATTN_STORAGE_Q8_AFFINE ||
+            views.v.storage != INFERENCE_CUDA_ATTN_STORAGE_Q8_AFFINE ||
             views.k.group_size != 32 || views.v.group_size != 32) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;  // refuse silently-degraded routing
         }
@@ -2493,7 +2495,9 @@ extern "C" int inference_cuda_attn_prefill_q8_tiled_route(
                                k.n_head / k.n_kv_head <= 8;
         if (use_tiled && predicate) {
             const inference_cuda_attn_kv_pair &views = *a->kv_views;
-            if (views.k.group_size == 32 && views.v.group_size == 32) {
+            if (views.k.storage == INFERENCE_CUDA_ATTN_STORAGE_Q8_AFFINE &&
+                views.v.storage == INFERENCE_CUDA_ATTN_STORAGE_Q8_AFFINE &&
+                views.k.group_size == 32 && views.v.group_size == 32) {
                 report_route(out_route, 1);
                 const Failure failure = enqueue_q8_tiled<128>(k, views, stream);
                 report_stage(out_stage, failure.stage);
