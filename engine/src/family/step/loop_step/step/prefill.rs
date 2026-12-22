@@ -619,7 +619,8 @@ impl Model for LoopStep<'_> {
         };
         let io = self.io(self.exact(n));
         let resolved = crate::family::step::mamba::Mamba::resolve(names, &io.map(), dims)?;
-        let (rings, records) = self.state.delta_buffers()?;
+        let err = || EngError::BadRequest(format!("{}: no Mamba-2 state", self.family));
+        let (rings, records) = self.state.delta_buffers_opt().ok_or_else(err)?;
         let ring_bytes = dims.ring_floats() * F32;
         let rec_bytes = dims.record_floats() * F32;
         let state = crate::family::step::mamba::MambaState {
@@ -660,8 +661,8 @@ impl Model for LoopStep<'_> {
             )));
         };
         let io = self.io(self.exact(n));
-        let shared_arg = match shared {
-            Some(names) => Some((
+        let shared_arg = shared.map(|names| {
+            (
                 names,
                 moe::UngatedShared {
                     up_out: &self.rows.gu,
@@ -669,9 +670,8 @@ impl Model for LoopStep<'_> {
                     act_q8: &self.rows.q8f,
                     inner: self.shared_ff,
                 },
-            )),
-            None => None,
-        };
+            )
+        });
         moe::forward_ungated_relu2_cuda(
             &io,
             router,

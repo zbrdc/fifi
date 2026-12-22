@@ -19,11 +19,6 @@
 //!
 //! The caller clears the shared 4-byte `nonfinite` device word once per step (not per layer).
 
-#![allow(
-    dead_code,
-    reason = "shared Mamba-2 device mixer staged for Walk/LoopStep integration"
-)]
-
 #[cfg(feature = "native-cuda")]
 use super::recipe::MambaNames;
 #[cfg(feature = "native-cuda")]

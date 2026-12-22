@@ -286,10 +286,10 @@ pub(crate) fn start_engine(
         engine_announce::bounded_context, executor::SerialDecode, session::DecodeSession,
     };
     use crate::sched::worker::spawn_engine_noted;
-    use crate::tokenizer::gguf::bundle_from_gguf;
+    use crate::tokenizer::gguf::bundle_from_gguf_for;
 
     let file = select_gguf(model_dir)?;
-    let bundle = bundle_from_gguf(&file)?;
+    let bundle = bundle_from_gguf_for(&file, crate::family::QWEN_PROTOCOL)?;
     let (sampler_vocab, eos) = (
         bundle.vocab_size() as usize,
         bundle.eos_token_ids().to_vec(),

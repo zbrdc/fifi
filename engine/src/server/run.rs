@@ -1870,7 +1870,8 @@ fn start_nemotron_h_moe(
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     {
         let file = nemotron_h_moe::weights::select_gguf(&config.model_dir)?;
-        let bundle = crate::tokenizer::gguf::bundle_from_gguf(&file)?;
+        let bundle =
+            crate::tokenizer::gguf::bundle_from_gguf_for(&file, crate::family::QWEN_PROTOCOL)?;
         let eos = bundle.eos_token_ids().to_vec();
         let sampler_vocab = usize::try_from(bundle.vocab_size())
             .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".into()))?;
