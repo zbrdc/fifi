@@ -827,6 +827,31 @@ impl Default for MoeEvictConfig {
     }
 }
 
+/// Parses `FIFI_MOE_EVICT_MAILBOX` (`0`/`false`/`off`/`no` or `1`/`true`/`on`/`yes`).
+pub(crate) fn parse_use_mailbox(raw: Option<&str>) -> Result<bool, EngError> {
+    let Some(raw) = raw else {
+        return Ok(false);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "0" | "false" | "off" | "no" => Ok(false),
+        "1" | "true" | "on" | "yes" => Ok(true),
+        other => Err(bad_request(format!(
+            "{ENV_USE_MAILBOX}={other:?} is invalid (use 0 or 1)"
+        ))),
+    }
+}
+
+/// Reads `FIFI_MOE_EVICT_MAILBOX` from the environment (default `false`; `=0` rolls back).
+pub(crate) fn use_mailbox_from_env() -> Result<bool, EngError> {
+    match std::env::var(ENV_USE_MAILBOX) {
+        Ok(v) => parse_use_mailbox(Some(&v)),
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(bad_request(format!("{ENV_USE_MAILBOX} is not valid UTF-8")))
+        }
+    }
+}
+
 impl MoeEvictConfig {
     /// Returns a copy of this configuration with `enabled` forced on (for compacted layers).
     pub(crate) const fn enabled_for_eviction(mut self) -> Self {
@@ -1187,18 +1212,7 @@ impl MoeEvictConfig {
                 .map_err(|_| bad_request(format!("{ENV_MAX_LAYERS_PCT}={raw:?} is not a u8")))?;
             cfg.max_evicted_layers_pct = pct;
         }
-        if let Some(raw) = use_mailbox {
-            let trimmed = raw.trim().to_ascii_lowercase();
-            match trimmed.as_str() {
-                "" | "0" | "false" | "off" | "no" => cfg.use_mailbox = false,
-                "1" | "true" | "on" | "yes" => cfg.use_mailbox = true,
-                other => {
-                    return Err(bad_request(format!(
-                        "{ENV_USE_MAILBOX}={other:?} is invalid (use 0 or 1)"
-                    )));
-                }
-            }
-        }
+        cfg.use_mailbox = parse_use_mailbox(use_mailbox)?;
         if let Some(raw) = policy {
             let trimmed = raw.trim();
             if trimmed.is_empty() {

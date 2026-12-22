@@ -22,15 +22,19 @@ use super::super::load::gguf::{
 use crate::{
     EngError,
     expert_tier::{LayerBlockTable, LayerOccupancySnapshot, sum_occupancy_snapshots},
-    family::expert_bank::{
-        layer_stream::Home,
-        pinned_region::{PinnedMissStager, load_pinned_or_file_prefix, open_local_shard},
-        policy::LayerLru,
+    family::{
+        expert_bank::{
+            layer_stream::Home,
+            pinned_region::{PinnedMissStager, load_pinned_or_file_prefix, open_local_shard},
+            policy::LayerLru,
+        },
+        step::mailbox_decode::{MailboxDecode, MailboxTotals},
     },
     kernels::cuda::{
-        CudaContext, DeviceEvent, DeviceStream, NativeWeight, PinnedBuf,
+        CudaContext, DeviceEvent, DeviceRange, DeviceStream, NativeWeight, PinnedBuf,
         resident::matvec_q::QuantType,
     },
+    kernels::expert_cpu::{ExpertActivation, ExpertShape},
 };
 
 fn refuse(detail: impl AsRef<str>) -> EngError {
@@ -82,6 +86,8 @@ pub(in crate::family::qwen::flash_next) struct ExpertCache {
     store: Vec<PinnedBuf>,
     /// Reusable pageable staging and shared async pinned pipeline for file-backed misses.
     stager: PinnedMissStager,
+    /// Opt-in zero-D2H / zero-sync CPU Mailbox decode (`FIFI_MOE_EVICT_MAILBOX=1`).
+    pub(super) mailbox: Option<MailboxDecode>,
     slots: usize,
     totals: StreamTotals,
     /// Why a pass failed after it queued a copy: the slots hold bytes the row does not describe.
@@ -192,6 +198,24 @@ impl ExpertCache {
                 record,
             });
         }
+        let mailbox = match (stacks.first(), weights.paths().first()) {
+            (Some(first), Some(path)) => MailboxDecode::try_open_from_env(
+                ctx,
+                weights,
+                path,
+                &(0..stacks.len()).collect::<Vec<_>>(),
+                experts,
+                slots,
+                plan.top_k,
+                ExpertShape {
+                    hidden: first.stacks[0].k,
+                    inter: first.stacks[2].k,
+                },
+                ExpertActivation::Swiglu,
+                "flash-next gguf",
+            )?,
+            _ => None,
+        };
         Ok(Self {
             ctx: Rc::clone(ctx),
             copy,
@@ -199,6 +223,7 @@ impl ExpertCache {
             layers,
             store,
             stager: PinnedMissStager::empty(),
+            mailbox,
             slots,
             totals: StreamTotals::default(),
             poisoned: None,
@@ -351,6 +376,10 @@ impl ExpertCache {
         self.totals.needed += (order.len() * record_bytes) as u64;
         self.totals.host_seconds += started.elapsed().as_secs_f64();
         Ok(())
+    }
+
+    pub(super) fn mailbox_totals(&self) -> Option<MailboxTotals> {
+        self.mailbox.as_ref().map(MailboxDecode::totals)
     }
 
     pub(in crate::family::qwen::flash_next) fn totals(&self) -> StreamTotals {

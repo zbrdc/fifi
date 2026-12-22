@@ -79,6 +79,27 @@ impl<'w> GgufMoe<'w> {
         self.clock = clock;
     }
 
+    pub(in crate::family::qwen::flash_next) fn arm_mailbox(&mut self) {
+        if let Some(mb) = self.cache.as_mut().and_then(|c| c.mailbox.as_mut()) {
+            mb.arm();
+        }
+    }
+    pub(in crate::family::qwen::flash_next) fn finish_mailbox(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &crate::kernels::cuda::DeviceStream,
+    ) -> Result<(), EngError> {
+        self.cache
+            .as_mut()
+            .and_then(|c| c.mailbox.as_mut())
+            .map_or(Ok(()), |mb| mb.finish(ctx, stream))
+    }
+    pub(in crate::family::qwen::flash_next) fn mailbox_totals(
+        &self,
+    ) -> Option<crate::family::step::mailbox_decode::MailboxTotals> {
+        self.cache.as_ref().and_then(ExpertCache::mailbox_totals)
+    }
+
     /// What the staging has moved and used so far, when any layer streams.
     pub(in crate::family::qwen::flash_next) fn stream_totals(&self) -> Option<StreamTotals> {
         self.cache.as_ref().map(ExpertCache::totals)
@@ -136,16 +157,18 @@ impl GgufMoe<'_> {
         &'b self,
         bufs: &'b Exl3MoeBufs<'b>,
         moe: DeviceRange<'b>,
+        mb_route: Option<(DeviceRange<'b>, DeviceRange<'b>)>,
     ) -> Result<MoeBuffers<'b>, EngError> {
         let route = &bufs.route;
+        let (ids, weights) = mb_route.unwrap_or((route.ids, route.weights));
         Ok(MoeBuffers {
             route: RouteBufs {
                 resid_in: route.resid_in,
                 resid_out: route.resid_out,
                 norm_row: route.norm_row,
                 logits: route.logits,
-                ids: route.ids,
-                weights: route.weights,
+                ids,
+                weights,
                 shared_gate: route.shared_gate,
                 status: route.status,
             },
@@ -186,12 +209,12 @@ impl MoeBlock for GgufMoe<'_> {
         )?;
         if self.cache.is_none() {
             let weights = self.layer_weights(layer, self.resident_stacks(layer)?)?;
-            let buffers = self.buffers(bufs, moe)?;
+            let buffers = self.buffers(bufs, moe, None)?;
             return run_moe_block(launch, &weights, &buffers, dims);
         }
-        // Overlap shared-expert dense launches on `launch.stream` with async pick D2H, CPU LRU,
-        // missed-expert H2D, and remapped slot-ID H2D on the cache's copy stream (GPU-only fence).
-        let run_phase = |this: &Self, phase: u8| -> Result<(), EngError> {
+        // Overlap shared-expert dense launches on `launch.stream` with either opt-in zero-D2H
+        // Mailbox classify/CPU serve (`FIFI_MOE_EVICT_MAILBOX=1`) or async pick D2H staging.
+        let run_phase = |this: &Self, phase: u8, mb: Option<(DeviceRange<'_>, DeviceRange<'_>)>| {
             let cache = this
                 .cache
                 .as_ref()
@@ -202,22 +225,42 @@ impl MoeBlock for GgufMoe<'_> {
                 cache.stack(layer, 2)?,
             ];
             let weights = this.layer_weights(layer, stacks)?;
-            let buffers = this.buffers(bufs, moe)?;
+            let buffers = this.buffers(bufs, moe, mb)?;
             run_moe_ops(launch, &weights, &buffers, dims, phase)
         };
-        run_phase(self, 0)?;
+        run_phase(self, 0, None)?;
+        if let Some(mb) = self
+            .cache
+            .as_ref()
+            .and_then(|c| c.mailbox.as_ref())
+            .filter(|m| m.is_armed())
+        {
+            let route = mb.classify(
+                launch.ctx,
+                launch.stream,
+                layer,
+                bufs.route.ids,
+                bufs.route.weights,
+                bufs.route.norm_row,
+            )?;
+            self.clock.open(launch.stream, Phases::MoeShared.index());
+            run_phase(self, 1, None)?;
+            self.clock.open(launch.stream, Phases::MoeExperts.index());
+            run_phase(self, 2, Some(route))?;
+            return mb.wait_add(launch.ctx, launch.stream, bufs.route.resid_out);
+        }
         self.cache
             .as_mut()
             .ok_or_else(|| refuse("no expert cache".into()))?
             .begin_picks(launch.stream, bufs.route.ids)?;
         self.clock.open(launch.stream, Phases::MoeShared.index());
-        run_phase(self, 1)?;
+        run_phase(self, 1, None)?;
         self.clock.open(launch.stream, Phases::MoeStage.index());
         self.cache
             .as_mut()
             .ok_or_else(|| refuse("no expert cache".into()))?
             .stage_and_upload_slots(launch.stream, bufs.route.ids, layer, dims.n_expert)?;
         self.clock.open(launch.stream, Phases::MoeExperts.index());
-        run_phase(self, 2)
+        run_phase(self, 2, None)
     }
 }

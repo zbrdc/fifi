@@ -247,7 +247,9 @@ impl StartSink for GgufDevice {
 impl TokenDevice for GgufDevice {
     fn begin_token(&mut self) -> Result<(), EngError> {
         self.clock.begin_step();
-        self.owner.step().step.begin_token()
+        let GgufRun { step, moe, .. } = self.owner.step_mut();
+        moe.arm_mailbox();
+        step.begin_token()
     }
     fn mark(&mut self, phase: usize) -> Result<(), EngError> {
         self.owner.step().step.mark(phase);
@@ -388,10 +390,26 @@ impl TokenDevice for GgufDevice {
         }) {
             eprintln!("flash-next gguf: {line}");
         }
-        self.finish_resident_head()
+        let head_res = self.finish_resident_head();
+        let GgufRun { step, moe, .. } = self.owner.step_mut();
+        let mb_res = moe.finish_mailbox(&step.ctx, &step.stream);
+        head_res?;
+        mb_res
     }
 
     fn reset(&mut self) -> Result<(), EngError> {
+        let GgufRun { step, moe, .. } = self.owner.step_mut();
+        let _ = moe.finish_mailbox(&step.ctx, &step.stream);
+        if let Some(mb) = moe.mailbox_totals()
+            && mb.visits != 0
+        {
+            eprintln!(
+                "flash-next gguf: mailbox decode totals: {} layer visits, {} miss requests, server busy {:.3} s",
+                mb.visits,
+                mb.requests,
+                mb.busy_us as f64 / 1e6,
+            );
+        }
         if let Some(now) = self.owner.step().moe.stream_totals()
             && now.visits != self.reported.visits
         {

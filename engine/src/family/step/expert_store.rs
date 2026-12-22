@@ -93,12 +93,12 @@ const RING_DEPTH: usize = 8;
 /// Experts packed per pinned ring DMA transfer for PCIe throughput.
 const RING_BATCH: usize = 4;
 /// Mailbox server CPU pool timeout per cold decode miss.
-const MAILBOX_POOL_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const MAILBOX_POOL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Device `tiered_wait_add` poll timeout (must exceed [`MAILBOX_POOL_TIMEOUT`]).
-const MAILBOX_WAIT_TIMEOUT_NS: u64 = 15_000_000_000;
+pub(crate) const MAILBOX_WAIT_TIMEOUT_NS: u64 = 15_000_000_000;
 /// Pinned bytes reserved for coalesced `finish_decode_after_sync` D2H readback:
 /// `ctrl[2..4]` (16 B at offset `0`) + `word` (4 B at offset `16`), padded to 8-byte alignment.
-const MAILBOX_STATUS_PINNED_BYTES: usize = 24;
+pub(crate) const MAILBOX_STATUS_PINNED_BYTES: usize = 24;
 
 /// Summary of one physical migration applied by [`CompactedExpertStore::apply_plan`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -692,9 +692,9 @@ impl ColdStageBank {
 /// Maximum coalesced D2D/H2D transfer chunk size when migrating compacted expert banks.
 const COALESCED_TRANSFER_CHUNK_BYTES: u64 = 16 << 20;
 /// Re-seed `last_seen_dev` and `ctrl[3]` before `(visit_seq << 4) | pick` approaches `u64::MAX`.
-const LRU_VISIT_WRAP_THRESHOLD: u64 = 1u64 << 59;
+pub(crate) const LRU_VISIT_WRAP_THRESHOLD: u64 = 1u64 << 59;
 
-fn seed_last_seen_bytes(slots: usize) -> Vec<u8> {
+pub(crate) fn seed_last_seen_bytes(slots: usize) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(slots * size_of::<u64>());
     for slot in 0..slots {
         bytes.extend_from_slice(&(slot as u64).to_le_bytes());
@@ -702,7 +702,7 @@ fn seed_last_seen_bytes(slots: usize) -> Vec<u8> {
     bytes
 }
 
-fn seed_last_seen(ctx: &CudaContext, slots: usize) -> Result<DeviceBuffer, EngError> {
+pub(crate) fn seed_last_seen(ctx: &CudaContext, slots: usize) -> Result<DeviceBuffer, EngError> {
     ctx.upload(&seed_last_seen_bytes(slots))
 }
 
@@ -1913,16 +1913,16 @@ pub(crate) fn take_path_notes() -> Vec<(moe::ExpertExecPath, usize)> {
     PATH_NOTES.with_borrow_mut(std::mem::take)
 }
 
-struct ShardMappings {
-    single: Option<Arc<dyn MappedRegion>>,
-    shards: Vec<Arc<dyn MappedRegion>>,
+pub(crate) struct ShardMappings {
+    pub(crate) single: Option<Arc<dyn MappedRegion>>,
+    pub(crate) shards: Vec<Arc<dyn MappedRegion>>,
 }
 
 /// Opens read-only file mappings for single-file and split multi-shard GGUF checkpoints when
 /// `gguf_path` is provided. On a single-file GGUF, both returned handles share one [`MappedFile`]
 /// allocation. On a split GGUF, `single` stays `None` (keeping `mapped_slice` on `pread`) and
 /// `shards` either maps every shard or stays empty on any error.
-fn open_shard_regions(gguf: &GgufWeights, gguf_path: Option<&Path>) -> ShardMappings {
+pub(crate) fn open_shard_regions(gguf: &GgufWeights, gguf_path: Option<&Path>) -> ShardMappings {
     let empty = ShardMappings {
         single: None,
         shards: Vec::new(),

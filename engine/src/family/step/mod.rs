@@ -201,6 +201,8 @@ pub(crate) mod keep;
 pub(crate) mod layout;
 pub(crate) mod loop_shape;
 pub(crate) mod loop_step;
+#[cfg(feature = "native-cuda")]
+pub(crate) mod mailbox_decode;
 #[cfg(all(
     feature = "native-metal",
     feature = "native-ane",
