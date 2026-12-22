@@ -165,6 +165,15 @@ unsafe extern "C" {
         stream: *mut c_void,
         stage: *mut c_int,
     ) -> c_int;
+    #[link_name = "inference_cuda_shortlist_with_mass_launch"]
+    fn launch_with_mass_raw(args: *const MassArgs, stream: *mut c_void, stage: *mut c_int)
+    -> c_int;
+    #[link_name = "inference_cuda_shortlist_masked_with_mass_launch"]
+    fn launch_masked_with_mass_raw(
+        args: *const MassMaskedArgs,
+        stream: *mut c_void,
+        stage: *mut c_int,
+    ) -> c_int;
     #[link_name = "inference_cuda_shortlist_rows_launch"]
     fn launch_rows_raw(args: *const RowsArgs, stream: *mut c_void, stage: *mut c_int) -> c_int;
 }
@@ -412,5 +421,80 @@ pub(in crate::kernels::cuda) fn launch_mass_masked(
     // writable `scratch`. The live stream and argument struct outlive this launch-only call;
     // native free drains queued work.
     let status = unsafe { launch_mass_masked_raw(&raw const args, stream.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+/// Queues the fused shortlist + softmax-mass kernels (two launches instead of three) writing the
+/// shortlist record at `result_offset` and one deterministic `f64` mass at `mass_offset`.
+pub(in crate::kernels::cuda) fn launch_with_mass(
+    stream: &RawStream,
+    io: MassRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let bytes = io.n.checked_mul(4).ok_or_else(invalid_argument)?;
+    let shape = Shape::of(io.k).ok_or_else(invalid_argument)?;
+    if !(1..=MAX_LOGITS).contains(&io.n)
+        || !io.inv_temperature.is_finite()
+        || io.inv_temperature <= 0.0
+        || io.logits.bytes < bytes
+        || !io.logits.offset.is_multiple_of(4)
+        || io.scratch.bytes < shape.mass_scratch_bytes
+        || !io.scratch.offset.is_multiple_of(16)
+        || !Span::of(&io.logits, bytes).apart(&Span::of(&io.scratch, shape.mass_scratch_bytes))
+    {
+        return Err(invalid_argument());
+    }
+    let args = MassArgs {
+        logits: io.logits.address().cast_const(),
+        scratch: io.scratch.address(),
+        n: io.n as c_int,
+        inv_temperature: io.inv_temperature,
+        k: io.k as c_int,
+        reserved: 0,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: same validated disjoint extents, alignments, and live ranges as `launch_mass`.
+    let status = unsafe { launch_with_mass_raw(&raw const args, stream.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+/// Queues the bitmask-fused shortlist + softmax-mass kernels (two launches instead of three).
+pub(in crate::kernels::cuda) fn launch_masked_with_mass(
+    stream: &RawStream,
+    io: MassMaskedRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let bytes = io.n.checked_mul(4).ok_or_else(invalid_argument)?;
+    let mask_bytes =
+        io.n.div_ceil(32)
+            .checked_mul(4)
+            .ok_or_else(invalid_argument)?;
+    let shape = Shape::of(io.k).ok_or_else(invalid_argument)?;
+    let scratch_span = Span::of(&io.scratch, shape.mass_scratch_bytes);
+    if !(1..=MAX_LOGITS).contains(&io.n)
+        || !io.inv_temperature.is_finite()
+        || io.inv_temperature <= 0.0
+        || io.logits.bytes < bytes
+        || !io.logits.offset.is_multiple_of(4)
+        || io.bitmask.bytes < mask_bytes
+        || !io.bitmask.offset.is_multiple_of(4)
+        || io.scratch.bytes < shape.mass_scratch_bytes
+        || !io.scratch.offset.is_multiple_of(16)
+        || !Span::of(&io.logits, bytes).apart(&scratch_span)
+        || !Span::of(&io.bitmask, mask_bytes).apart(&scratch_span)
+    {
+        return Err(invalid_argument());
+    }
+    let args = MassMaskedArgs {
+        logits: io.logits.address().cast_const(),
+        bitmask: io.bitmask.address().cast_const().cast::<u32>(),
+        scratch: io.scratch.address(),
+        n: io.n as c_int,
+        inv_temperature: io.inv_temperature,
+        k: io.k as c_int,
+        reserved: 0,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: same validated disjoint extents, alignments, and live ranges as `launch_mass_masked`.
+    let status =
+        unsafe { launch_masked_with_mass_raw(&raw const args, stream.as_ptr(), &mut stage) };
     checked(status, stage)
 }

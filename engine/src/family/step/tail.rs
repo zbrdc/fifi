@@ -426,9 +426,31 @@ fn decode_shortlist(bytes: &[u8], vocab: usize) -> Result<Vec<(u32, f32)>, EngEr
         .collect())
 }
 
+/// Tri-state opt-in switch for fused shortlist + softmax-mass (`FIFI_CUDA_SHORTLIST_FUSE_MASS`,
+/// default off until qualified across discrete CUDA architectures).
+fn shortlist_fuse_mass_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = std::env::var("FIFI_CUDA_SHORTLIST_FUSE_MASS").ok();
+        match crate::env_switch::parse_tri_state_bool(
+            "FIFI_CUDA_SHORTLIST_FUSE_MASS",
+            raw.as_deref(),
+            false,
+        ) {
+            Ok(Some(v)) => v,
+            Ok(None) => false,
+            Err(msg) => {
+                eprintln!("warning: {msg}; defaulting to off");
+                false
+            }
+        }
+    })
+}
+
 /// Draws one token from a device logits range using the host-equal shortlist (`top_k` 1..=20,
-/// 176-byte readback) or shortlist plus softmax-mass certificate (`top_k == 0`, 240-byte readback,
-/// reading the full logits range only when the certificate declines).
+/// 176-byte readback) or shortlist plus softmax-mass certificate (`top_k == 0`, 240-byte readback
+/// unfused or 184-byte readback with `FIFI_CUDA_SHORTLIST_FUSE_MASS=1`, reading the full logits
+/// range only when the certificate declines).
 pub(crate) fn sample_shortlist_range(
     ctx: &CudaContext,
     stream: &DeviceStream,
@@ -447,6 +469,37 @@ pub(crate) fn sample_shortlist_range(
         )));
     }
     let logits_range = logits.slice(0, logits_bytes)?;
+    if sampler.open_draw_on_device() && shortlist_fuse_mass_enabled() {
+        let inv_temperature = (1.0 / sampler.params().temperature()) as f32;
+        ctx.shortlist_with_mass(
+            stream,
+            ShortlistMassCall {
+                k: shortlist::K,
+                logits: logits_range,
+                scratch: scratch.slice(0, shortlist::MASS_SCRATCH_BYTES)?,
+                n: sampler_vocab,
+                inv_temperature,
+            },
+        )?;
+        const _: () =
+            assert!(shortlist::RESULT_OFFSET + shortlist::RESULT_BYTES == shortlist::MASS_OFFSET);
+        const COMBINED_FUSED: usize = shortlist::RESULT_BYTES + size_of::<f64>();
+        let mut buf = [0u8; COMBINED_FUSED];
+        scratch.buffer().read_at(
+            stream,
+            scratch.offset() + shortlist::RESULT_OFFSET,
+            &mut buf,
+        )?;
+        let candidates = decode_shortlist(&buf[..shortlist::RESULT_BYTES], sampler_vocab)?;
+        let mass = f64::from_le_bytes(
+            buf[shortlist::RESULT_BYTES..]
+                .try_into()
+                .expect("fused mass word"),
+        );
+        return sampler.sample_open_shortlist(&candidates, sampler_vocab, mass, || {
+            read_logits_range(stream, logits, sampler_vocab)
+        });
+    }
     ctx.shortlist(
         stream,
         ShortlistCall {
@@ -567,6 +620,40 @@ pub(crate) fn sample_shortlist_masked_range(
     mask_buf
         .buffer()
         .write_at(stream, mask_buf.offset(), &mask_bytes)?;
+    if !sampler.is_greedy() && sampler.params().top_k() == 0 && shortlist_fuse_mass_enabled() {
+        let inv_temperature = (1.0 / sampler.params().temperature()) as f32;
+        ctx.shortlist_masked_with_mass(
+            stream,
+            ShortlistMassMaskedCall {
+                k: shortlist::K,
+                logits: logits_range,
+                bitmask: mask_range,
+                scratch: scratch.slice(0, shortlist::MASS_SCRATCH_BYTES)?,
+                n: sampler_vocab,
+                inv_temperature,
+            },
+        )?;
+        const COMBINED_FUSED: usize = shortlist::RESULT_BYTES + size_of::<f64>();
+        let mut buf = [0u8; COMBINED_FUSED];
+        scratch.buffer().read_at(
+            stream,
+            scratch.offset() + shortlist::RESULT_OFFSET,
+            &mut buf,
+        )?;
+        let candidates = decode_shortlist_masked(&buf[..shortlist::RESULT_BYTES], sampler_vocab)?;
+        let mass = f64::from_le_bytes(
+            buf[shortlist::RESULT_BYTES..]
+                .try_into()
+                .expect("fused mass word"),
+        );
+        return sampler.sample_open_shortlist_masked(
+            &candidates,
+            sampler_vocab,
+            mass,
+            bitmask,
+            || read_logits_range(stream, logits, sampler_vocab),
+        );
+    }
     ctx.shortlist_masked(
         stream,
         ShortlistMaskedCall {

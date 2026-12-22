@@ -185,15 +185,54 @@ __device__ __forceinline__ bool mask_allows(const uint32_t *bitmask, size_t inde
     return ((bitmask[index >> 5] >> (index & 31u)) & 1u) != 0u;
 }
 
-template <int K, bool Masked>
+template <int K>
+__device__ __forceinline__ void store_tile_mass(PartK<K> &part, float tile_max, double tile_mass) {
+    part.pad[0] = __float_as_uint(tile_max);
+    const uint64_t bits = static_cast<uint64_t>(__double_as_longlong(tile_mass));
+    part.pad[1] = static_cast<uint32_t>(bits);
+    part.pad[2] = static_cast<uint32_t>(bits >> 32);
+}
+
+template <int K>
+__device__ __forceinline__ void load_tile_mass(const PartK<K> &part, float &tile_max,
+                                               double &tile_mass) {
+    tile_max = __uint_as_float(part.pad[0]);
+    const uint64_t bits =
+        static_cast<uint64_t>(part.pad[1]) | (static_cast<uint64_t>(part.pad[2]) << 32);
+    tile_mass = __longlong_as_double(static_cast<long long>(bits));
+}
+
+template <int K>
+__device__ __forceinline__ void finish_fused_mass(const PartK<K> *parts, PartK<K> *out,
+                                                  unsigned bad, float inv_temperature) {
+    const float top = out->entries[0].logit;
+    double total = 0.0;
+    if (bad == 0 && isfinite(top)) {
+        const double inv_t = double(inv_temperature);
+        const double top_d = double(top);
+        for (int i = 0; i < kTiles; ++i) {
+            float tmax = -INFINITY;
+            double tmass = 0.0;
+            load_tile_mass(parts[i], tmax, tmass);
+            if (isfinite(tmax) && tmass > 0.0) {
+                total += tmass * exp((double(tmax) - top_d) * inv_t);
+            }
+        }
+    }
+    *reinterpret_cast<double *>(reinterpret_cast<char *>(out) + part_bytes(K)) = total;
+}
+
+template <int K, bool Masked, bool WithMass = false>
 __device__ void shortlist_parts_fast_impl(const float *row_logits, const uint32_t *bitmask, int n,
-                                          PartK<K> *parts) {
+                                          PartK<K> *parts, float inv_temperature = 0.0f) {
     __shared__ uint32_t s_hist[kHistBins];
     __shared__ uint32_t s_grp[256];
     __shared__ uint32_t s_warp_tot[kWarps];
     __shared__ Candidate s_cand[kMaxCand];
     __shared__ Candidate warps[kWarps], chosen;
     __shared__ unsigned warp_bad[kWarps];
+    __shared__ float s_warp_max[kWarps];
+    __shared__ double s_warp_mass[kWarps];
     __shared__ uint32_t s_thr_bin;
     __shared__ uint32_t s_strict_above;
     __shared__ uint32_t s_total_cand;
@@ -213,23 +252,44 @@ __device__ void shortlist_parts_fast_impl(const float *row_logits, const uint32_
     __syncthreads();
 
     // Pass 1: single coalesced read of [first, end) to build the coarse 11-bit order-preserving
-    // histogram and check finiteness on every raw logit before applying any bitmask.
+    // histogram, check finiteness on every raw logit before applying any bitmask, and (when
+    // WithMass is set) track the exact finite tile maximum.
     bool bad = false;
+    float tile_max_local = -INFINITY;
     for (size_t index = first + tid; index < end; index += kThreads) {
         const float v = row_logits[index];
         if (!isfinite(v)) {
             bad = true;
         } else if (!Masked || mask_allows(bitmask, index)) {
+            if constexpr (WithMass) {
+                if (v > tile_max_local) tile_max_local = v;
+            }
             atomicAdd(&s_hist[float_to_ordered_key(v) >> 21], 1u);
         }
     }
     const unsigned any_bad_warp = __any_sync(0xffffffffu, bad);
     if (lane == 0) warp_bad[warp] = any_bad_warp;
+    if constexpr (WithMass) {
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, tile_max_local, off);
+            if (other > tile_max_local) tile_max_local = other;
+        }
+        if (lane == 0) s_warp_max[warp] = tile_max_local;
+    }
     __syncthreads();
 
     // Find the largest coarse bin such that sum_{b >= thr_bin} s_hist[b] >= K.
     find_hist_threshold(s_hist, s_grp, s_warp_tot, uint32_t(K),
                         &s_thr_bin, &s_strict_above, &s_total_cand);
+
+    float tile_max = -INFINITY;
+    if constexpr (WithMass) {
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) {
+            if (s_warp_max[w] > tile_max) tile_max = s_warp_max[w];
+        }
+    }
 
     const uint32_t thr_bin = s_thr_bin;
     const uint32_t strict_above = s_strict_above;
@@ -267,16 +327,30 @@ __device__ void shortlist_parts_fast_impl(const float *row_logits, const uint32_
 
     if (eff_total_cand <= uint32_t(kMaxCand)) {
         // Fast path: collect all finite elements with (ordered_key >> 10) >= thr_key22 into SMEM
-        // (L1/L2-hot from Pass 1), then run the exact K-round block_best over the <= kMaxCand
-        // candidates. Every element equal to the K-th value shares the exact same 22-bit prefix,
-        // so tie-breaking by smallest token id is bit-identical to the baseline K-pass scan.
+        // (L1/L2-hot from Pass 1), accumulating tile softmax mass in the same pass when WithMass
+        // is enabled, then run the exact K-round block_best over the <= kMaxCand candidates.
+        float mass_acc = 0.0f;
         for (size_t index = first + tid; index < end; index += kThreads) {
             const float v = row_logits[index];
-            if (isfinite(v) && (!Masked || mask_allows(bitmask, index)) &&
-                (float_to_ordered_key(v) >> 10) >= thr_key22) {
-                const uint32_t pos = atomicAdd(&s_cand_n, 1u);
-                s_cand[pos] = Candidate{v, unsigned(index)};
+            if (isfinite(v) && (!Masked || mask_allows(bitmask, index))) {
+                if constexpr (WithMass) {
+                    if (isfinite(tile_max)) {
+                        mass_acc += expf((v - tile_max) * inv_temperature);
+                    }
+                }
+                if ((float_to_ordered_key(v) >> 10) >= thr_key22) {
+                    const uint32_t pos = atomicAdd(&s_cand_n, 1u);
+                    s_cand[pos] = Candidate{v, unsigned(index)};
+                }
             }
+        }
+        if constexpr (WithMass) {
+            double msum = double(mass_acc);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                msum += __shfl_down_sync(0xffffffffu, msum, off);
+            }
+            if (lane == 0) s_warp_mass[warp] = msum;
         }
         __syncthreads();
         const uint32_t cand_n = s_cand_n;
@@ -300,11 +374,28 @@ __device__ void shortlist_parts_fast_impl(const float *row_logits, const uint32_
 #pragma unroll 1
         for (int rank = 0; rank < K; ++rank) {
             Candidate best = empty_candidate();
+            float mass_acc = 0.0f;
             for (size_t index = first + tid; index < end; index += kThreads) {
                 const Candidate value{row_logits[index], unsigned(index)};
-                if (isfinite(value.logit) && (!Masked || mask_allows(bitmask, index)) &&
-                    better(cutoff, value) && better(value, best)) {
-                    best = value;
+                if (isfinite(value.logit) && (!Masked || mask_allows(bitmask, index))) {
+                    if constexpr (WithMass) {
+                        if (rank == 0 && isfinite(tile_max)) {
+                            mass_acc += expf((value.logit - tile_max) * inv_temperature);
+                        }
+                    }
+                    if (better(cutoff, value) && better(value, best)) {
+                        best = value;
+                    }
+                }
+            }
+            if constexpr (WithMass) {
+                if (rank == 0) {
+                    double msum = double(mass_acc);
+#pragma unroll
+                    for (int off = 16; off > 0; off >>= 1) {
+                        msum += __shfl_down_sync(0xffffffffu, msum, off);
+                    }
+                    if (lane == 0) s_warp_mass[warp] = msum;
                 }
             }
             cutoff = block_best(best, warps, &chosen);
@@ -317,19 +408,39 @@ __device__ void shortlist_parts_fast_impl(const float *row_logits, const uint32_
 #pragma unroll
         for (int i = 0; i < kWarps; ++i) any_bad |= warp_bad[i];
         parts[blockIdx.x].non_finite = any_bad;
-        for (int i = 0; i < 3; ++i) parts[blockIdx.x].pad[i] = 0;
+        if constexpr (WithMass) {
+            double tile_mass = 0.0;
+#pragma unroll
+            for (int i = 0; i < kWarps; ++i) tile_mass += s_warp_mass[i];
+            store_tile_mass(parts[blockIdx.x], tile_max, tile_mass);
+        } else {
+            for (int i = 0; i < 3; ++i) parts[blockIdx.x].pad[i] = 0;
+        }
     }
 }
 
 template <int K>
 __global__ void shortlist_parts_fast_k(const float *logits, int n, PartK<K> *parts) {
-    shortlist_parts_fast_impl<K, false>(logits, nullptr, n, parts);
+    shortlist_parts_fast_impl<K, false, false>(logits, nullptr, n, parts);
+}
+
+template <int K>
+__global__ void shortlist_parts_with_mass_fast_k(const float *logits, int n, PartK<K> *parts,
+                                                 float inv_temperature) {
+    shortlist_parts_fast_impl<K, false, true>(logits, nullptr, n, parts, inv_temperature);
 }
 
 template <int K>
 __global__ void shortlist_parts_masked_fast_k(const float *logits, const uint32_t *bitmask, int n,
                                               PartK<K> *parts) {
-    shortlist_parts_fast_impl<K, true>(logits, bitmask, n, parts);
+    shortlist_parts_fast_impl<K, true, false>(logits, bitmask, n, parts);
+}
+
+template <int K>
+__global__ void shortlist_parts_masked_with_mass_fast_k(const float *logits,
+                                                        const uint32_t *bitmask, int n,
+                                                        PartK<K> *parts, float inv_temperature) {
+    shortlist_parts_fast_impl<K, true, true>(logits, bitmask, n, parts, inv_temperature);
 }
 
 template <int K>
@@ -337,14 +448,15 @@ __global__ void shortlist_parts_rows_fast_k(const float *logits, long long ld, i
                                             char *scratch, long long stride) {
     const float *row_logits = logits + (size_t)blockIdx.y * (size_t)ld;
     PartK<K> *parts = reinterpret_cast<PartK<K> *>(scratch + (size_t)blockIdx.y * (size_t)stride);
-    shortlist_parts_fast_impl<K, false>(row_logits, nullptr, n, parts);
+    shortlist_parts_fast_impl<K, false, false>(row_logits, nullptr, n, parts);
 }
 
 /* Register-resident final merge: kTiles * K <= 1024, so each of the 256 threads holds at most
  * kPer = (kTiles * K + kThreads - 1) / kThreads <= 4 candidates in registers with zero global
  * memory reads inside the K-round selection loop. */
-template <int K>
-__device__ void shortlist_final_fast_impl(const PartK<K> *parts, PartK<K> *out) {
+template <int K, bool WithMass = false>
+__device__ void shortlist_final_fast_impl(const PartK<K> *parts, PartK<K> *out,
+                                          float inv_temperature = 0.0f) {
     constexpr int kTotal = kTiles * K;
     constexpr int kPer = (kTotal + kThreads - 1) / kThreads;
     __shared__ Candidate warps[kWarps], chosen;
@@ -379,48 +491,78 @@ __device__ void shortlist_final_fast_impl(const PartK<K> *parts, PartK<K> *out) 
         for (int i = 0; i < kTiles; ++i) bad |= parts[i].non_finite;
         out->non_finite = bad;
         for (int i = 0; i < 3; ++i) out->pad[i] = 0;
+        if constexpr (WithMass) {
+            finish_fused_mass(parts, out, bad, inv_temperature);
+        }
     }
 }
 
 template <int K>
 __global__ void shortlist_final_fast_k(PartK<K> *parts) {
-    shortlist_final_fast_impl<K>(parts, &parts[kTiles]);
+    shortlist_final_fast_impl<K, false>(parts, &parts[kTiles]);
+}
+
+template <int K>
+__global__ void shortlist_final_with_mass_fast_k(PartK<K> *parts, float inv_temperature) {
+    shortlist_final_fast_impl<K, true>(parts, &parts[kTiles], inv_temperature);
 }
 
 template <int K>
 __global__ void shortlist_final_rows_fast_k(const char *scratch, long long stride, PartK<K> *out) {
     const PartK<K> *parts =
         reinterpret_cast<const PartK<K> *>(scratch + (size_t)blockIdx.x * (size_t)stride);
-    shortlist_final_fast_impl<K>(parts, out + blockIdx.x);
+    shortlist_final_fast_impl<K, false>(parts, out + blockIdx.x);
 }
 
-template <int K, bool Masked>
+template <int K, bool Masked, bool WithMass = false>
 __device__ void shortlist_parts_baseline_impl(const float *logits, const uint32_t *bitmask, int n,
-                                              PartK<K> *parts) {
+                                              PartK<K> *parts, float inv_temperature = 0.0f) {
     __shared__ Candidate warps[kWarps], chosen;
     __shared__ unsigned warp_bad[kWarps];
+    __shared__ double s_warp_mass[kWarps];
     const size_t first = size_t(n) * blockIdx.x / kTiles;
     const size_t end = size_t(n) * (blockIdx.x + 1) / kTiles;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     Candidate cutoff{INFINITY, 0};
+    float tile_max = -INFINITY;
     bool bad = false;
 #pragma unroll 1
     for (int rank = 0; rank < K; ++rank) {
         Candidate best = empty_candidate();
+        float mass_acc = 0.0f;
         for (size_t index = first + threadIdx.x; index < end; index += kThreads) {
             const Candidate value{logits[index], unsigned(index)};
             if (!isfinite(value.logit)) {
                 bad = true;
-            } else if ((!Masked || mask_allows(bitmask, index)) && better(cutoff, value) &&
-                       better(value, best)) {
-                best = value;
+            } else if (!Masked || mask_allows(bitmask, index)) {
+                if constexpr (WithMass) {
+                    if (rank == 1 && isfinite(tile_max)) {
+                        mass_acc += expf((value.logit - tile_max) * inv_temperature);
+                    }
+                }
+                if (better(cutoff, value) && better(value, best)) {
+                    best = value;
+                }
             }
         }
         if (rank == 0) {
             const unsigned any_bad = __any_sync(0xffffffffu, bad);
             if (lane == 0) warp_bad[warp] = any_bad;
         }
+        if constexpr (WithMass) {
+            if (rank == 1) {
+                double msum = double(mass_acc);
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    msum += __shfl_down_sync(0xffffffffu, msum, off);
+                }
+                if (lane == 0) s_warp_mass[warp] = msum;
+            }
+        }
         cutoff = block_best(best, warps, &chosen);
+        if constexpr (WithMass) {
+            if (rank == 0) tile_max = cutoff.logit;
+        }
         if (threadIdx.x == 0) parts[blockIdx.x].entries[rank] = cutoff;
     }
     if (threadIdx.x == 0) {
@@ -428,23 +570,42 @@ __device__ void shortlist_parts_baseline_impl(const float *logits, const uint32_
 #pragma unroll
         for (int i = 0; i < kWarps; ++i) any_bad |= warp_bad[i];
         parts[blockIdx.x].non_finite = any_bad;
-        for (int i = 0; i < 3; ++i) parts[blockIdx.x].pad[i] = 0;
+        if constexpr (WithMass) {
+            double tile_mass = 0.0;
+#pragma unroll
+            for (int i = 0; i < kWarps; ++i) tile_mass += s_warp_mass[i];
+            store_tile_mass(parts[blockIdx.x], tile_max, tile_mass);
+        } else {
+            for (int i = 0; i < 3; ++i) parts[blockIdx.x].pad[i] = 0;
+        }
     }
 }
 
 template <int K>
 __global__ void shortlist_parts_k(const float *logits, int n, PartK<K> *parts) {
-    shortlist_parts_baseline_impl<K, false>(logits, nullptr, n, parts);
+    shortlist_parts_baseline_impl<K, false, false>(logits, nullptr, n, parts);
+}
+
+template <int K>
+__global__ void shortlist_parts_with_mass_k(const float *logits, int n, PartK<K> *parts,
+                                            float inv_temperature) {
+    shortlist_parts_baseline_impl<K, false, true>(logits, nullptr, n, parts, inv_temperature);
 }
 
 template <int K>
 __global__ void shortlist_parts_masked_k(const float *logits, const uint32_t *bitmask, int n,
                                          PartK<K> *parts) {
-    shortlist_parts_baseline_impl<K, true>(logits, bitmask, n, parts);
+    shortlist_parts_baseline_impl<K, true, false>(logits, bitmask, n, parts);
 }
 
 template <int K>
-__global__ void shortlist_final_k(PartK<K> *parts) {
+__global__ void shortlist_parts_masked_with_mass_k(const float *logits, const uint32_t *bitmask,
+                                                   int n, PartK<K> *parts, float inv_temperature) {
+    shortlist_parts_baseline_impl<K, true, true>(logits, bitmask, n, parts, inv_temperature);
+}
+
+template <int K, bool WithMass = false>
+__device__ void shortlist_final_baseline_impl(PartK<K> *parts, float inv_temperature = 0.0f) {
     __shared__ Candidate warps[kWarps], chosen;
     Candidate cutoff{INFINITY, 0};
 #pragma unroll 1
@@ -463,7 +624,20 @@ __global__ void shortlist_final_k(PartK<K> *parts) {
         for (int i = 0; i < kTiles; ++i) bad |= parts[i].non_finite;
         parts[kTiles].non_finite = bad;
         for (int i = 0; i < 3; ++i) parts[kTiles].pad[i] = 0;
+        if constexpr (WithMass) {
+            finish_fused_mass(parts, &parts[kTiles], bad, inv_temperature);
+        }
     }
+}
+
+template <int K>
+__global__ void shortlist_final_k(PartK<K> *parts) {
+    shortlist_final_baseline_impl<K, false>(parts);
+}
+
+template <int K>
+__global__ void shortlist_final_with_mass_k(PartK<K> *parts, float inv_temperature) {
+    shortlist_final_baseline_impl<K, true>(parts, inv_temperature);
 }
 
 /* The K-row shortlist: row r of the m logits rows (row r starts r * ld floats after the first) gets
@@ -812,6 +986,86 @@ extern "C" int inference_cuda_shortlist_mass_masked_launch(
             static_cast<char *>(a->scratch), a->inv_temperature, result_offset(a->k),
             mass_offset(a->k));
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return int(failure.err);
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_shortlist_with_mass_launch(
+    const inference_cuda_shortlist_mass_args *a, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (!valid_mass(a, stream)) return INFERENCE_CUDA_INVALID_ARGUMENT;
+        Failure failure;
+        const cudaStream_t s = static_cast<cudaStream_t>(stream);
+        const bool fast = shortlist_fast_enabled();
+        auto run = [&](auto width) {
+            constexpr int K = decltype(width)::value;
+            auto parts = static_cast<PartK<K> *>(a->scratch);
+            if (fast) {
+                shortlist_parts_with_mass_fast_k<K><<<kTiles, kThreads, 0, s>>>(
+                    static_cast<const float *>(a->logits), a->n, parts, a->inv_temperature);
+            } else {
+                shortlist_parts_with_mass_k<K><<<kTiles, kThreads, 0, s>>>(
+                    static_cast<const float *>(a->logits), a->n, parts, a->inv_temperature);
+            }
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+            if (failure.ok()) {
+                if (fast) {
+                    shortlist_final_with_mass_fast_k<K><<<1, kThreads, 0, s>>>(
+                        parts, a->inv_temperature);
+                } else {
+                    shortlist_final_with_mass_k<K><<<1, kThreads, 0, s>>>(
+                        parts, a->inv_temperature);
+                }
+                failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+            }
+        };
+        if (a->k == kWidthA) run(std::integral_constant<int, kWidthA>{});
+        else run(std::integral_constant<int, kWidthB>{});
+        report_stage(out_stage, failure.stage);
+        return int(failure.err);
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_shortlist_masked_with_mass_launch(
+    const inference_cuda_shortlist_mass_masked_args *a, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (!valid_mass_masked(a, stream)) return INFERENCE_CUDA_INVALID_ARGUMENT;
+        Failure failure;
+        const cudaStream_t s = static_cast<cudaStream_t>(stream);
+        const bool fast = shortlist_fast_enabled();
+        auto run = [&](auto width) {
+            constexpr int K = decltype(width)::value;
+            auto parts = static_cast<PartK<K> *>(a->scratch);
+            if (fast) {
+                shortlist_parts_masked_with_mass_fast_k<K><<<kTiles, kThreads, 0, s>>>(
+                    static_cast<const float *>(a->logits), a->bitmask, a->n, parts,
+                    a->inv_temperature);
+            } else {
+                shortlist_parts_masked_with_mass_k<K><<<kTiles, kThreads, 0, s>>>(
+                    static_cast<const float *>(a->logits), a->bitmask, a->n, parts,
+                    a->inv_temperature);
+            }
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+            if (failure.ok()) {
+                if (fast) {
+                    shortlist_final_with_mass_fast_k<K><<<1, kThreads, 0, s>>>(
+                        parts, a->inv_temperature);
+                } else {
+                    shortlist_final_with_mass_k<K><<<1, kThreads, 0, s>>>(
+                        parts, a->inv_temperature);
+                }
+                failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+            }
+        };
+        if (a->k == kWidthA) run(std::integral_constant<int, kWidthA>{});
+        else run(std::integral_constant<int, kWidthB>{});
         report_stage(out_stage, failure.stage);
         return int(failure.err);
     } catch (...) {

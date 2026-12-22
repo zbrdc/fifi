@@ -310,6 +310,123 @@ impl CudaContext {
             )
         })
     }
+
+    /// Fused single-row shortlist + softmax mass (two kernels instead of three), writing the
+    /// record at `result_offset` and one deterministic `f64` total mass at [`MASS_OFFSET`].
+    pub(crate) fn shortlist_with_mass(
+        &self,
+        stream: &DeviceStream,
+        call: ShortlistMassCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let logits = self.raw_range(&call.logits)?;
+        let scratch = self.raw_range(&call.scratch)?;
+        if !(1..=raw::MAX_LOGITS).contains(&call.n) {
+            return Err(EngError::BadRequest(
+                "device shortlist mass vocabulary must be in 1..=2^30".to_owned(),
+            ));
+        }
+        if !call.inv_temperature.is_finite() || call.inv_temperature <= 0.0 {
+            return Err(EngError::BadRequest(
+                "device shortlist mass needs a finite positive inverse temperature".to_owned(),
+            ));
+        }
+        let bytes = call.n.checked_mul(4).ok_or_else(|| {
+            EngError::BadRequest("device shortlist mass size overflows".to_owned())
+        })?;
+        require_fit("shortlist mass logits", &call.logits, bytes, 4)?;
+        let layout = shape(call.k)?;
+        require_fit(
+            "shortlist mass scratch",
+            &call.scratch,
+            layout.mass_scratch_bytes,
+            16,
+        )?;
+        require_apart(
+            &Claim::of(
+                "shortlist mass scratch",
+                &call.scratch,
+                layout.mass_scratch_bytes,
+            ),
+            &Claim::of("shortlist mass logits", &call.logits, bytes),
+        )?;
+        self.launch_on(stream, move |s| {
+            raw::launch_with_mass(
+                s,
+                MassRaw {
+                    logits,
+                    scratch,
+                    n: call.n,
+                    inv_temperature: call.inv_temperature,
+                    k: call.k,
+                },
+            )
+        })
+    }
+
+    /// Bitmask-fused single-row shortlist + softmax mass (two kernels instead of three), writing
+    /// the record at `result_offset` and one deterministic `f64` total mass at [`MASS_OFFSET`].
+    pub(crate) fn shortlist_masked_with_mass(
+        &self,
+        stream: &DeviceStream,
+        call: ShortlistMassMaskedCall<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let logits = self.raw_range(&call.logits)?;
+        let bitmask = self.raw_range(&call.bitmask)?;
+        let scratch = self.raw_range(&call.scratch)?;
+        if !(1..=raw::MAX_LOGITS).contains(&call.n) {
+            return Err(EngError::BadRequest(
+                "device shortlist mass vocabulary must be in 1..=2^30".to_owned(),
+            ));
+        }
+        if !call.inv_temperature.is_finite() || call.inv_temperature <= 0.0 {
+            return Err(EngError::BadRequest(
+                "device shortlist mass needs a finite positive inverse temperature".to_owned(),
+            ));
+        }
+        let bytes = call.n.checked_mul(4).ok_or_else(|| {
+            EngError::BadRequest("device shortlist mass size overflows".to_owned())
+        })?;
+        let mask_bytes = call.n.div_ceil(32).checked_mul(4).ok_or_else(|| {
+            EngError::BadRequest("device shortlist mass bitmask overflows".to_owned())
+        })?;
+        require_fit("shortlist mass logits", &call.logits, bytes, 4)?;
+        require_fit("shortlist mass bitmask", &call.bitmask, mask_bytes, 4)?;
+        let layout = shape(call.k)?;
+        require_fit(
+            "shortlist mass scratch",
+            &call.scratch,
+            layout.mass_scratch_bytes,
+            16,
+        )?;
+        let scratch_claim = Claim::of(
+            "shortlist mass scratch",
+            &call.scratch,
+            layout.mass_scratch_bytes,
+        );
+        require_apart(
+            &scratch_claim,
+            &Claim::of("shortlist mass logits", &call.logits, bytes),
+        )?;
+        require_apart(
+            &scratch_claim,
+            &Claim::of("shortlist mass bitmask", &call.bitmask, mask_bytes),
+        )?;
+        self.launch_on(stream, move |s| {
+            raw::launch_masked_with_mass(
+                s,
+                MassMaskedRaw {
+                    logits,
+                    bitmask,
+                    scratch,
+                    n: call.n,
+                    inv_temperature: call.inv_temperature,
+                    k: call.k,
+                },
+            )
+        })
+    }
 }
 impl CudaContext {
     /// The K-row shortlist: two kernels on `stream`, one record per row, no allocation, copy or

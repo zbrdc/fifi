@@ -85,6 +85,17 @@ typedef struct inference_cuda_shortlist_mass_masked_args {
  * -INFINITY), writes 0.0 partials without producing NaN. */
 int inference_cuda_shortlist_mass_masked_launch(
     const inference_cuda_shortlist_mass_masked_args *args, void *stream, int *out_stage);
+/* Fused single-row shortlist + softmax mass: two kernels instead of three, folding the mass
+ * accumulation into the existing Pass-2 logits scan (tile max from Pass 1, tile mass stored in
+ * internal partial pad[0..2], rescaled and summed in f64 during the final merge). Writes the
+ * 176-byte (K=20) or 528-byte (K=64) shortlist record with zeroed pad words at scratch +
+ * result_offset(k) and one deterministic f64 total mass (8 bytes) at scratch + mass_offset(k).
+ * Uses the exact same scratch extent (mass_scratch_bytes(k)) and validation as the unfused mass
+ * launches. Writes 0.0 mass when non_finite != 0 or all indices are masked out. */
+int inference_cuda_shortlist_with_mass_launch(const inference_cuda_shortlist_mass_args *args,
+                                              void *stream, int *out_stage);
+int inference_cuda_shortlist_masked_with_mass_launch(
+    const inference_cuda_shortlist_mass_masked_args *args, void *stream, int *out_stage);
 typedef struct inference_cuda_shortlist_rows_args {
     const void *logits;
     void *scratch;

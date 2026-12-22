@@ -844,3 +844,192 @@ fn device_shortlist_masked_matches_host_sampler_and_catches_masked_non_finite() 
         "wide masked mass {got_mass} vs expected {want_allowed}"
     );
 }
+
+#[test]
+fn fused_shortlist_with_mass_matches_unfused_and_edge_cases() {
+    if !device_present("fused_shortlist_with_mass_matches_unfused_and_edge_cases") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("cuda context");
+    let stream = ctx.stream().expect("stream");
+    // Host validation rejects bad inv_temperature, bad width, and short scratch without latching.
+    let small_logits = ctx.allocate(4 * 4).expect("small logits");
+    let small_scratch = ctx.allocate(MASS_SCRATCH_BYTES).expect("small scratch");
+    let bad_call = |inv_t: f32, bytes: usize, k: usize| ShortlistMassCall {
+        logits: small_logits.range(0, 16).expect("logits"),
+        scratch: small_scratch.range(0, bytes).expect("scratch"),
+        n: 4,
+        inv_temperature: inv_t,
+        k,
+    };
+    assert!(
+        ctx.shortlist_with_mass(&stream, bad_call(0.0, MASS_SCRATCH_BYTES, K))
+            .is_err()
+    );
+    assert!(
+        ctx.shortlist_with_mass(&stream, bad_call(f32::NAN, MASS_SCRATCH_BYTES, K))
+            .is_err()
+    );
+    assert!(
+        ctx.shortlist_with_mass(&stream, bad_call(1.0, MASS_SCRATCH_BYTES - 1, K))
+            .is_err()
+    );
+    assert!(
+        ctx.shortlist_with_mass(&stream, bad_call(1.0, MASS_SCRATCH_BYTES, 7))
+            .is_err()
+    );
+
+    let check_case = |label: &str, k: usize, logits: &[f32], mask: Option<&[u32]>, inv_t: f32| {
+        let layout = shape(k).expect("shape");
+        let n = logits.len();
+        let d_logits = testkit::upload_f32(&ctx, logits);
+        let d_unfused = ctx.allocate(layout.mass_scratch_bytes).expect("unfused");
+        let d_fused = ctx.allocate(layout.mass_scratch_bytes).expect("fused");
+        let d_mask = mask.map(|m| {
+            let bytes: Vec<u8> = m.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let buf = ctx.allocate(bytes.len()).expect("mask");
+            buf.write_at(&stream, 0, &bytes).expect("upload mask");
+            buf
+        });
+        let lr = d_logits.range(0, n * 4).expect("logits range");
+        let ur = d_unfused.range(0, layout.scratch_bytes).expect("u scratch");
+        let umr = d_unfused
+            .range(0, layout.mass_scratch_bytes)
+            .expect("um scratch");
+        let fmr = d_fused
+            .range(0, layout.mass_scratch_bytes)
+            .expect("fm scratch");
+        if let Some(ref mb) = d_mask {
+            let mr = mb.range(0, n.div_ceil(32) * 4).expect("mask range");
+            ctx.shortlist_masked(
+                &stream,
+                ShortlistMaskedCall {
+                    k,
+                    logits: lr,
+                    bitmask: mr,
+                    scratch: ur,
+                    n,
+                },
+            )
+            .expect("unfused masked");
+            ctx.shortlist_mass_masked(
+                &stream,
+                ShortlistMassMaskedCall {
+                    k,
+                    logits: lr,
+                    bitmask: mr,
+                    scratch: umr,
+                    n,
+                    inv_temperature: inv_t,
+                },
+            )
+            .expect("unfused mass masked");
+            ctx.shortlist_masked_with_mass(
+                &stream,
+                ShortlistMassMaskedCall {
+                    k,
+                    logits: lr,
+                    bitmask: mr,
+                    scratch: fmr,
+                    n,
+                    inv_temperature: inv_t,
+                },
+            )
+            .expect("fused masked");
+        } else {
+            ctx.shortlist(
+                &stream,
+                ShortlistCall {
+                    k,
+                    logits: lr,
+                    scratch: ur,
+                    n,
+                },
+            )
+            .expect("unfused");
+            ctx.shortlist_mass(
+                &stream,
+                ShortlistMassCall {
+                    k,
+                    logits: lr,
+                    scratch: umr,
+                    n,
+                    inv_temperature: inv_t,
+                },
+            )
+            .expect("unfused mass");
+            ctx.shortlist_with_mass(
+                &stream,
+                ShortlistMassCall {
+                    k,
+                    logits: lr,
+                    scratch: fmr,
+                    n,
+                    inv_temperature: inv_t,
+                },
+            )
+            .expect("fused");
+        }
+        let mut u_buf = vec![0u8; layout.part_bytes + MASS_PARTS * 8];
+        let mut f_buf = vec![0u8; layout.part_bytes + 8];
+        d_unfused
+            .read_at(&stream, layout.result_offset, &mut u_buf)
+            .expect("read unfused");
+        d_fused
+            .read_at(&stream, layout.result_offset, &mut f_buf)
+            .expect("read fused");
+        assert_eq!(
+            &f_buf[..layout.part_bytes],
+            &u_buf[..layout.part_bytes],
+            "{label}: shortlist record must be bit-identical"
+        );
+        let non_finite = u32::from_le_bytes(f_buf[k * 8..k * 8 + 4].try_into().unwrap());
+        let f_mass = f64::from_le_bytes(f_buf[layout.part_bytes..].try_into().unwrap());
+        let all_masked = mask.is_some_and(|m| (0..n).all(|i| (m[i / 32] >> (i % 32)) & 1 == 0));
+        if non_finite != 0 || all_masked {
+            assert_eq!(f_mass, 0.0, "{label}: expected 0.0 mass");
+        } else {
+            let top = f32::from_le_bytes(f_buf[..4].try_into().unwrap()) as f64;
+            let ref_mass: f64 = logits
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| mask.is_none_or(|m| (m[*i / 32] >> (*i % 32)) & 1 != 0))
+                .map(|(_, &v)| ((v as f64 - top) * inv_t as f64).exp())
+                .sum();
+            let rel = (f_mass - ref_mass).abs() / ref_mass.max(1e-30);
+            assert!(
+                rel <= crate::family::sampler::DEVICE_MASS_RELATIVE_BOUND,
+                "{label}: fused mass {f_mass} vs f64 ref {ref_mass} rel={rel:e}"
+            );
+        }
+    };
+
+    let wide_n = 248_320usize;
+    let wide_logits: Vec<f32> = (0..wide_n)
+        .map(|i| (((i.wrapping_mul(1_103_515_245).wrapping_add(12_345)) >> 8) as f32) * 1e-6 - 4.0)
+        .collect();
+    let wide_mask: Vec<u32> = (0..wide_n.div_ceil(32))
+        .map(|w| if w % 3 == 0 { 0xAAAA_5555 } else { 0xFFFF_FFFF })
+        .collect();
+    for k in [K, WIDE_K] {
+        check_case(&format!("wide_unmasked_k{k}"), k, &wide_logits, None, 1.25);
+        check_case(
+            &format!("wide_masked_k{k}"),
+            k,
+            &wide_logits,
+            Some(&wide_mask),
+            0.8,
+        );
+    }
+    let tie_n = 4096usize;
+    let ties = vec![1.5_f32; tie_n];
+    check_case("tie_storm_k20", K, &ties, None, 1.0);
+    let zeros = vec![0u32; 16];
+    check_case("all_masked", K, &vec![2.0; 500], Some(&zeros), 1.0);
+    let mut nan_masked = vec![1.0_f32; 256];
+    nan_masked[7] = f32::NAN;
+    let mask_drop_7: Vec<u32> = (0..8)
+        .map(|w| if w == 0 { !(1u32 << 7) } else { u32::MAX })
+        .collect();
+    check_case("nan_masked", K, &nan_masked, Some(&mask_drop_7), 1.0);
+}
