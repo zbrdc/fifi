@@ -189,6 +189,27 @@ fn to_int(v: usize) -> Result<c_int, EngError> {
     c_int::try_from(v).map_err(|_| rule("integer argument exceeds i32::MAX"))
 }
 
+fn exact_tail_i32_bounds_ok(
+    p0: Option<usize>,
+    m_rows: usize,
+    has_kv_len: bool,
+    sink_exact: usize,
+    sealed_rows: usize,
+) -> bool {
+    let p_ok = match p0 {
+        None => m_rows == 1 && has_kv_len,
+        Some(p) => {
+            !has_kv_len
+                && p.checked_add(m_rows)
+                    .is_some_and(|s| s <= i32::MAX as usize)
+        }
+    };
+    let s_ok = sink_exact
+        .checked_add(sealed_rows)
+        .is_some_and(|s| s <= i32::MAX as usize);
+    p_ok && s_ok
+}
+
 impl CudaContext {
     /// Launches `shape.n_splits` blocks evaluating one fitted `(K, V)` `DerivedPage` pair strictly
     /// in the packed code domain using the `V`-transform linearity identity.
@@ -1132,16 +1153,13 @@ impl CudaContext {
             || shape.cache_rows == 0
             || !(1..=MAX_EXACT_SPLITS).contains(&shape.n_splits)
             || !(1..=MAX_GQA_PAGES).contains(&m_rows)
-            || (p0.is_none() && (m_rows != 1 || kv_len.is_none()))
-            || (p0.is_some() && kv_len.is_some())
-            || p0.is_some_and(|p| {
-                p.checked_add(m_rows)
-                    .is_none_or(|sum| sum > i32::MAX as usize)
-            })
-            || shape
-                .sink_exact
-                .checked_add(shape.sealed_rows)
-                .is_none_or(|sum| sum > i32::MAX as usize)
+            || !exact_tail_i32_bounds_ok(
+                p0,
+                m_rows,
+                kv_len.is_some(),
+                shape.sink_exact,
+                shape.sealed_rows,
+            )
             || (!ring_mode && (sink_k.is_some() || sink_v.is_some()))
             || (ring_mode
                 && shape.sink_exact > 0

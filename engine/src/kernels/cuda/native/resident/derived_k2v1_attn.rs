@@ -1679,6 +1679,17 @@ pub(in crate::kernels::cuda) fn derived_k2v1_prefill_gqa_launch(
     checked(status, stage)
 }
 
+fn exact_tail_i32_bounds_ok(
+    p0: c_int,
+    m_rows: c_int,
+    sink_exact: c_int,
+    sealed_rows: c_int,
+) -> bool {
+    p0 >= -1
+        && (p0 < 0 || p0.checked_add(m_rows).is_some())
+        && sink_exact.checked_add(sealed_rows).is_some()
+}
+
 pub(in crate::kernels::cuda) fn derived_exact_tail_ring_launch(
     stream: &RawStream,
     io: DerivedExactTailRingDataRaw<'_>,
@@ -1698,9 +1709,7 @@ pub(in crate::kernels::cuda) fn derived_exact_tail_ring_launch(
         || !(1..=65_535).contains(&hkv)
         || !(1..=65_535).contains(&m)
         || !(0..=1).contains(&io.ring_mode)
-        || io.p0 < -1
-        || (io.p0 >= 0 && io.p0.checked_add(io.m_rows).is_none())
-        || i.sink_exact.checked_add(i.sealed_rows).is_none()
+        || !exact_tail_i32_bounds_ok(io.p0, io.m_rows, i.sink_exact, i.sealed_rows)
     {
         return Err(invalid_argument());
     }
