@@ -3742,6 +3742,90 @@ impl ToolCallEngine {
 
     fn step_thread(&mut self, thread: ToolCallThread, b: u8, out: &mut Vec<ToolCallThread>) {
         match thread {
+            ToolCallThread::MistralWait { .. }
+            | ToolCallThread::MistralName { .. }
+            | ToolCallThread::MistralArgs { .. } => self.step_mistral_thread(thread, b, out),
+            ToolCallThread::Complete => {
+                if is_json_ws(b) {
+                    out.push(ToolCallThread::Complete);
+                }
+            }
+            ToolCallThread::Preamble(PreambleStage::WaitClose { matched }) => {
+                let marker = &self.preamble.close_marker;
+                let next_matched = kmp_advance_byte(marker, matched, b);
+                if next_matched == marker.len() {
+                    out.push(ToolCallThread::BeforeOpenWs {
+                        allow_ws: true,
+                        matched: 0,
+                    });
+                } else {
+                    out.push(ToolCallThread::Preamble(PreambleStage::WaitClose {
+                        matched: next_matched,
+                    }));
+                }
+            }
+            ToolCallThread::Preamble(PreambleStage::OptionalOpen { pos }) => {
+                let open = &self.preamble.open_marker;
+                if pos < open.len() && b == open[pos] {
+                    if pos + 1 == open.len() {
+                        out.push(wait_close_thread(self.grammar));
+                    } else {
+                        out.push(ToolCallThread::Preamble(PreambleStage::OptionalOpen {
+                            pos: pos + 1,
+                        }));
+                    }
+                }
+            }
+            ToolCallThread::Preamble(_) => {}
+            ToolCallThread::BeforeOpenWs { allow_ws, matched } => {
+                if allow_ws && matched == 0 && is_json_ws(b) {
+                    out.push(ToolCallThread::BeforeOpenWs {
+                        allow_ws: true,
+                        matched: 0,
+                    });
+                    return;
+                }
+                let open = self.call_open_bytes();
+                if matched < open.len() && b == open[matched] {
+                    if matched + 1 == open.len() {
+                        let next_body = self.enter_open_body();
+                        out.push(next_body);
+                    } else {
+                        out.push(ToolCallThread::BeforeOpenWs {
+                            allow_ws: false,
+                            matched: matched + 1,
+                        });
+                    }
+                }
+            }
+            ToolCallThread::JsonEnvelopeBody { .. } => {
+                self.step_json_envelope_thread(thread, b, out)
+            }
+            ToolCallThread::XmlFuncAfterName { .. }
+            | ToolCallThread::XmlFuncPickName { .. }
+            | ToolCallThread::XmlFuncBodyWs { .. }
+            | ToolCallThread::XmlFuncTag { .. }
+            | ToolCallThread::XmlFuncParamKey { .. }
+            | ToolCallThread::XmlFuncParamLeadingNl { .. }
+            | ToolCallThread::XmlFuncParamValue { .. }
+            | ToolCallThread::XmlFuncParamCloseTrailing { .. }
+            | ToolCallThread::XmlFuncClose { .. } => self.step_xml_func_thread(thread, b, out),
+            ToolCallThread::XmlPairsPickName { .. } | ToolCallThread::XmlPairsBody { .. } => {
+                self.step_xml_pairs_thread(thread, b, out)
+            }
+            ToolCallThread::ColonPickName { .. }
+            | ToolCallThread::ColonBody { .. }
+            | ToolCallThread::ColonClose { .. } => self.step_colon_thread(thread, b, out),
+        }
+    }
+
+    fn step_mistral_thread(
+        &mut self,
+        thread: ToolCallThread,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        match thread {
             ToolCallThread::MistralWait {
                 close_matched,
                 call_matched,
@@ -3833,158 +3917,89 @@ impl ToolCallEngine {
                     });
                 }
             }
-            ToolCallThread::Complete => {
-                if is_json_ws(b) {
+            _ => {}
+        }
+    }
+
+    fn step_json_envelope_thread(
+        &mut self,
+        thread: ToolCallThread,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let ToolCallThread::JsonEnvelopeBody {
+            mut engine,
+            mut close_pos,
+            closing,
+            done: _,
+        } = thread
+        else {
+            return;
+        };
+        let close = match self.grammar {
+            CallGrammar::JsonEnvelope { close, .. } => close.as_bytes(),
+            _ => b"",
+        };
+        if closing {
+            if close_pos < close.len() && b == close[close_pos] {
+                close_pos += 1;
+                if close_pos == close.len() {
                     out.push(ToolCallThread::Complete);
-                }
-            }
-            ToolCallThread::Preamble(PreambleStage::WaitClose { matched }) => {
-                let marker = &self.preamble.close_marker;
-                let next_matched = kmp_advance_byte(marker, matched, b);
-                if next_matched == marker.len() {
-                    out.push(ToolCallThread::BeforeOpenWs {
-                        allow_ws: true,
-                        matched: 0,
-                    });
                 } else {
-                    out.push(ToolCallThread::Preamble(PreambleStage::WaitClose {
-                        matched: next_matched,
-                    }));
-                }
-            }
-            ToolCallThread::Preamble(PreambleStage::OptionalOpen { pos }) => {
-                let open = &self.preamble.open_marker;
-                if pos < open.len() && b == open[pos] {
-                    if pos + 1 == open.len() {
-                        out.push(wait_close_thread(self.grammar));
-                    } else {
-                        out.push(ToolCallThread::Preamble(PreambleStage::OptionalOpen {
-                            pos: pos + 1,
-                        }));
-                    }
-                }
-            }
-            ToolCallThread::Preamble(_) => {}
-            ToolCallThread::BeforeOpenWs { allow_ws, matched } => {
-                if allow_ws && matched == 0 && is_json_ws(b) {
-                    out.push(ToolCallThread::BeforeOpenWs {
-                        allow_ws: true,
-                        matched: 0,
-                    });
-                    return;
-                }
-                let open = self.call_open_bytes();
-                if matched < open.len() && b == open[matched] {
-                    if matched + 1 == open.len() {
-                        let next_body = self.enter_open_body();
-                        out.push(next_body);
-                    } else {
-                        out.push(ToolCallThread::BeforeOpenWs {
-                            allow_ws: false,
-                            matched: matched + 1,
-                        });
-                    }
-                }
-            }
-            ToolCallThread::JsonEnvelopeBody {
-                mut engine,
-                mut close_pos,
-                closing,
-                done: _,
-            } => {
-                let close = match self.grammar {
-                    CallGrammar::JsonEnvelope { close, .. } => close.as_bytes(),
-                    _ => b"",
-                };
-                if closing {
-                    if close_pos < close.len() && b == close[close_pos] {
-                        close_pos += 1;
-                        if close_pos == close.len() {
-                            out.push(ToolCallThread::Complete);
-                        } else {
-                            out.push(ToolCallThread::JsonEnvelopeBody {
-                                engine,
-                                close_pos,
-                                closing: true,
-                                done: false,
-                            });
-                        }
-                    }
-                    return;
-                }
-                if engine.is_complete() {
-                    if is_json_ws(b) {
-                        out.push(ToolCallThread::JsonEnvelopeBody {
-                            engine,
-                            close_pos: 0,
-                            closing: false,
-                            done: false,
-                        });
-                        return;
-                    }
-                    if !close.is_empty() && b == close[0] {
-                        if close.len() == 1 {
-                            out.push(ToolCallThread::Complete);
-                        } else {
-                            out.push(ToolCallThread::JsonEnvelopeBody {
-                                engine,
-                                close_pos: 1,
-                                closing: true,
-                                done: false,
-                            });
-                        }
-                    }
-                    return;
-                }
-                if engine.step_one_byte(b) {
                     out.push(ToolCallThread::JsonEnvelopeBody {
                         engine,
-                        close_pos: 0,
-                        closing: false,
+                        close_pos,
+                        closing: true,
                         done: false,
                     });
                 }
             }
-            // XmlFunction framing: `\s*<function=NAME>\s*(<parameter=KEY>\nVAL\n</parameter>\s*)*</function>\s*</tool_call>`
-            ToolCallThread::XmlFuncAfterName {
-                tool_idx,
-                saw_tag_end,
-            } => {
-                if tool_idx == usize::MAX {
-                    // Wait for `\s*<function=` encoded cleanly via tag buffer in XmlFuncTag sentinel
-                    if is_json_ws(b) {
-                        out.push(ToolCallThread::XmlFuncAfterName {
-                            tool_idx,
-                            saw_tag_end,
-                        });
-                    } else if b == b'<' {
-                        out.push(ToolCallThread::XmlFuncTag {
-                            tool_idx: usize::MAX,
-                            seen_props: Vec::new(),
-                            seen_extra: BTreeSet::new(),
-                            buf: vec![b],
-                        });
-                    }
-                    return;
-                }
-                if !saw_tag_end {
-                    return;
-                }
-                if is_json_ws(b) {
-                    out.push(ToolCallThread::XmlFuncBodyWs {
-                        tool_idx,
-                        seen_props: vec![false; self.tools[tool_idx].prop_index.len()],
-                        seen_extra: BTreeSet::new(),
-                    });
-                } else if b == b'<' {
-                    let seen_props = vec![false; self.tools[tool_idx].prop_index.len()];
-                    out.push(ToolCallThread::XmlFuncTag {
-                        tool_idx,
-                        seen_props,
-                        seen_extra: BTreeSet::new(),
-                        buf: vec![b],
+            return;
+        }
+        if engine.is_complete() {
+            if is_json_ws(b) {
+                out.push(ToolCallThread::JsonEnvelopeBody {
+                    engine,
+                    close_pos: 0,
+                    closing: false,
+                    done: false,
+                });
+                return;
+            }
+            if !close.is_empty() && b == close[0] {
+                if close.len() == 1 {
+                    out.push(ToolCallThread::Complete);
+                } else {
+                    out.push(ToolCallThread::JsonEnvelopeBody {
+                        engine,
+                        close_pos: 1,
+                        closing: true,
+                        done: false,
                     });
                 }
+            }
+            return;
+        }
+        if engine.step_one_byte(b) {
+            out.push(ToolCallThread::JsonEnvelopeBody {
+                engine,
+                close_pos: 0,
+                closing: false,
+                done: false,
+            });
+        }
+    }
+
+    // XmlFunction framing: `\s*<function=NAME>\s*(<parameter=KEY>\nVAL\n</parameter>\s*)*</function>\s*</tool_call>`
+    fn step_xml_func_thread(
+        &mut self,
+        thread: ToolCallThread,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        match thread {
+            ToolCallThread::XmlFuncAfterName { .. } => {
+                self.step_xml_func_after_name(thread, b, out)
             }
             ToolCallThread::XmlFuncPickName { mut name_buf } => {
                 if b == b'>' {
@@ -4028,135 +4043,8 @@ impl ToolCallEngine {
                     });
                 }
             }
-            ToolCallThread::XmlFuncTag {
-                tool_idx,
-                seen_props,
-                seen_extra,
-                mut buf,
-            } => {
-                buf.push(b);
-                if tool_idx == usize::MAX {
-                    const OPEN: &[u8] = b"<function=";
-                    if buf == OPEN {
-                        out.push(ToolCallThread::XmlFuncPickName {
-                            name_buf: Vec::new(),
-                        });
-                    } else if OPEN.starts_with(&buf) {
-                        out.push(ToolCallThread::XmlFuncTag {
-                            tool_idx,
-                            seen_props,
-                            seen_extra,
-                            buf,
-                        });
-                    }
-                    return;
-                }
-                const P_OPEN: &[u8] = b"<parameter=";
-                const F_CLOSE: &[u8] = b"</function>";
-                let tool = &self.tools[tool_idx];
-                let more_params =
-                    tool.additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
-                let all_req = xml_all_required_seen(tool, &seen_props, &seen_extra);
-
-                if more_params && buf == P_OPEN {
-                    out.push(ToolCallThread::XmlFuncParamKey {
-                        tool_idx,
-                        seen_props,
-                        seen_extra,
-                        key_buf: Vec::new(),
-                    });
-                    return;
-                }
-                if all_req && buf == F_CLOSE {
-                    out.push(ToolCallThread::XmlFuncClose { pos: 0 });
-                    return;
-                }
-                if (more_params && P_OPEN.starts_with(&buf))
-                    || (all_req && F_CLOSE.starts_with(&buf))
-                {
-                    out.push(ToolCallThread::XmlFuncTag {
-                        tool_idx,
-                        seen_props,
-                        seen_extra,
-                        buf,
-                    });
-                }
-            }
-            ToolCallThread::XmlFuncParamKey {
-                tool_idx,
-                mut seen_props,
-                mut seen_extra,
-                mut key_buf,
-            } => {
-                let tool = &self.tools[tool_idx];
-                if b == b'>' {
-                    let Ok(key_str) = std::str::from_utf8(&key_buf) else {
-                        return;
-                    };
-                    if key_str.is_empty()
-                        || key_str.chars().any(char::is_whitespace)
-                        || key_str.contains('<')
-                    {
-                        return;
-                    }
-                    if let Some(&pidx) = tool.prop_index.get(key_str) {
-                        if seen_props[pidx] {
-                            return;
-                        }
-                        seen_props[pidx] = true;
-                        let pnode = match tool.params_program.node(tool.params_program.root_node())
-                        {
-                            SchemaNode::Object { properties, .. } => Some(properties[pidx].1),
-                            _ => None,
-                        };
-                        out.push(ToolCallThread::XmlFuncParamLeadingNl {
-                            tool_idx,
-                            seen_props,
-                            seen_extra,
-                            param_idx: Some(pidx),
-                            param_node: pnode,
-                            is_str: tool.param_is_string[pidx],
-                        });
-                    } else if tool.additional != AdditionalProps::Forbid
-                        && !seen_extra.contains(key_str)
-                    {
-                        seen_extra.insert(key_str.to_string());
-                        let pnode = match &tool.additional {
-                            AdditionalProps::AllowAny => None,
-                            AdditionalProps::Schema(s) => Some(*s),
-                            AdditionalProps::Forbid => return,
-                        };
-                        out.push(ToolCallThread::XmlFuncParamLeadingNl {
-                            tool_idx,
-                            seen_props,
-                            seen_extra,
-                            param_idx: None,
-                            param_node: pnode,
-                            is_str: false,
-                        });
-                    }
-                    return;
-                }
-                key_buf.push(b);
-                if b.is_ascii_whitespace() || b == b'<' {
-                    return;
-                }
-                let ok = if tool.additional == AdditionalProps::Forbid {
-                    tool.prop_index
-                        .iter()
-                        .any(|(k, &idx)| !seen_props[idx] && k.as_bytes().starts_with(&key_buf))
-                } else {
-                    true
-                };
-                if ok {
-                    out.push(ToolCallThread::XmlFuncParamKey {
-                        tool_idx,
-                        seen_props,
-                        seen_extra,
-                        key_buf,
-                    });
-                }
-            }
+            ToolCallThread::XmlFuncTag { .. } => self.step_xml_func_tag(thread, b, out),
+            ToolCallThread::XmlFuncParamKey { .. } => self.step_xml_func_param_key(thread, b, out),
             ToolCallThread::XmlFuncParamLeadingNl {
                 tool_idx,
                 seen_props,
@@ -4176,164 +4064,8 @@ impl ToolCallEngine {
                     });
                 }
             }
-            ToolCallThread::XmlFuncParamValue {
-                tool_idx,
-                seen_props,
-                seen_extra,
-                mut mode,
-            } => {
-                match &mut mode {
-                    TagValueMode::RawString {
-                        exact,
-                        matched,
-                        utf8,
-                        close_tag,
-                        close_matched,
-                        ..
-                    } => {
-                        if let Some(target) = exact.as_ref() {
-                            // Inside exact string constant (or union?): accept target bytes then optional `\n` + `</parameter>`.
-                            if *close_matched == 0
-                                && *matched < target.len()
-                                && b == target[*matched]
-                            {
-                                *matched += 1;
-                                out.push(ToolCallThread::XmlFuncParamValue {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    mode,
-                                });
-                                return;
-                            }
-                            if *matched == target.len() {
-                                if *close_matched == 0 && b == b'\n' {
-                                    out.push(ToolCallThread::XmlFuncParamValue {
-                                        tool_idx,
-                                        seen_props,
-                                        seen_extra,
-                                        mode,
-                                    });
-                                    return;
-                                }
-                                if *close_matched < close_tag.len()
-                                    && b == close_tag[*close_matched]
-                                {
-                                    *close_matched += 1;
-                                    if *close_matched == close_tag.len() {
-                                        out.push(ToolCallThread::XmlFuncBodyWs {
-                                            tool_idx,
-                                            seen_props,
-                                            seen_extra,
-                                        });
-                                    } else {
-                                        out.push(ToolCallThread::XmlFuncParamValue {
-                                            tool_idx,
-                                            seen_props,
-                                            seen_extra,
-                                            mode,
-                                        });
-                                    }
-                                }
-                            }
-                            return;
-                        }
-                        if utf8.is_ready()
-                            && *close_matched < close_tag.len()
-                            && b == close_tag[*close_matched]
-                        {
-                            *close_matched += 1;
-                            if *close_matched == close_tag.len() {
-                                out.push(ToolCallThread::XmlFuncBodyWs {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                });
-                                return;
-                            }
-                            out.push(ToolCallThread::XmlFuncParamValue {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                mode,
-                            });
-                            return;
-                        }
-                        // If we had matched partial prefix of close_tag and diverged, reset close_matched via KMP!
-                        let next_close = kmp_advance_byte(close_tag, *close_matched, b);
-                        if next_close == close_tag.len() {
-                            out.push(ToolCallThread::XmlFuncBodyWs {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                            });
-                            return;
-                        }
-                        if let Some(next_utf8) = utf8.feed(b) {
-                            *utf8 = next_utf8;
-                            *close_matched = if utf8.is_ready() { next_close } else { 0 };
-                            out.push(ToolCallThread::XmlFuncParamValue {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                mode,
-                            });
-                        }
-                    }
-                    TagValueMode::Json { engine } => {
-                        if engine.is_complete() {
-                            if is_json_ws(b) {
-                                out.push(ToolCallThread::XmlFuncParamValue {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    mode,
-                                });
-                                return;
-                            }
-                            const P_CLOSE: &[u8] = b"</parameter>";
-                            if b == P_CLOSE[0] {
-                                out.push(ToolCallThread::XmlFuncParamCloseTrailing {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    pos: 1,
-                                });
-                            }
-                            return;
-                        }
-                        if engine.step_one_byte(b) {
-                            out.push(ToolCallThread::XmlFuncParamValue {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                mode,
-                            });
-                        } else if engine.can_finish_eos() && is_json_ws(b) {
-                            // Wait: top-level JSON number finishing on trailing `\n`!
-                            // Close any open number frame cleanly into Complete state on whitespace!
-                            if close_top_level_number_in_engine(engine) {
-                                out.push(ToolCallThread::XmlFuncParamValue {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    mode,
-                                });
-                            }
-                        } else if engine.can_finish_eos()
-                            && b == b'<'
-                            && close_top_level_number_in_engine(engine)
-                        {
-                            out.push(ToolCallThread::XmlFuncParamCloseTrailing {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                pos: 1,
-                            });
-                        }
-                    }
-                    TagValueMode::ColonBraceVal { .. } => {}
-                }
+            ToolCallThread::XmlFuncParamValue { .. } => {
+                self.step_xml_func_param_value(thread, b, out)
             }
             ToolCallThread::XmlFuncParamCloseTrailing {
                 tool_idx,
@@ -4375,818 +4107,1482 @@ impl ToolCallEngine {
                     }
                 }
             }
-            // XmlArgPairs: `<tool_call>NAME(<arg_key>K</arg_key><arg_value>V</arg_value>)*</tool_call>`
-            ToolCallThread::XmlPairsPickName { mut buf } => {
-                if b == b'<' {
-                    let Ok(name) = std::str::from_utf8(&buf) else {
-                        return;
-                    };
-                    if let Some(idx) = self.tools.iter().position(|t| t.name == name) {
-                        out.push(ToolCallThread::XmlPairsBody {
-                            tool_idx: idx,
-                            seen_props: vec![false; self.tools[idx].prop_index.len()],
-                            seen_extra: BTreeSet::new(),
-                            stage: XmlPairsStage::AfterToolName { buf: vec![b'<'] },
-                        });
-                    }
+            _ => {}
+        }
+    }
+
+    fn step_xml_func_after_name(
+        &mut self,
+        thread: ToolCallThread,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let ToolCallThread::XmlFuncAfterName {
+            tool_idx,
+            saw_tag_end,
+        } = thread
+        else {
+            return;
+        };
+        if tool_idx == usize::MAX {
+            // Wait for `\s*<function=` encoded cleanly via tag buffer in XmlFuncTag sentinel
+            if is_json_ws(b) {
+                out.push(ToolCallThread::XmlFuncAfterName {
+                    tool_idx,
+                    saw_tag_end,
+                });
+            } else if b == b'<' {
+                out.push(ToolCallThread::XmlFuncTag {
+                    tool_idx: usize::MAX,
+                    seen_props: Vec::new(),
+                    seen_extra: BTreeSet::new(),
+                    buf: vec![b],
+                });
+            }
+            return;
+        }
+        if !saw_tag_end {
+            return;
+        }
+        if is_json_ws(b) {
+            out.push(ToolCallThread::XmlFuncBodyWs {
+                tool_idx,
+                seen_props: vec![false; self.tools[tool_idx].prop_index.len()],
+                seen_extra: BTreeSet::new(),
+            });
+        } else if b == b'<' {
+            let seen_props = vec![false; self.tools[tool_idx].prop_index.len()];
+            out.push(ToolCallThread::XmlFuncTag {
+                tool_idx,
+                seen_props,
+                seen_extra: BTreeSet::new(),
+                buf: vec![b],
+            });
+        }
+    }
+
+    fn step_xml_func_tag(&mut self, thread: ToolCallThread, b: u8, out: &mut Vec<ToolCallThread>) {
+        let ToolCallThread::XmlFuncTag {
+            tool_idx,
+            seen_props,
+            seen_extra,
+            mut buf,
+        } = thread
+        else {
+            return;
+        };
+        buf.push(b);
+        if tool_idx == usize::MAX {
+            const OPEN: &[u8] = b"<function=";
+            if buf == OPEN {
+                out.push(ToolCallThread::XmlFuncPickName {
+                    name_buf: Vec::new(),
+                });
+            } else if OPEN.starts_with(&buf) {
+                out.push(ToolCallThread::XmlFuncTag {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    buf,
+                });
+            }
+            return;
+        }
+        const P_OPEN: &[u8] = b"<parameter=";
+        const F_CLOSE: &[u8] = b"</function>";
+        let tool = &self.tools[tool_idx];
+        let more_params =
+            tool.additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
+        let all_req = xml_all_required_seen(tool, &seen_props, &seen_extra);
+
+        if more_params && buf == P_OPEN {
+            out.push(ToolCallThread::XmlFuncParamKey {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                key_buf: Vec::new(),
+            });
+            return;
+        }
+        if all_req && buf == F_CLOSE {
+            out.push(ToolCallThread::XmlFuncClose { pos: 0 });
+            return;
+        }
+        if (more_params && P_OPEN.starts_with(&buf)) || (all_req && F_CLOSE.starts_with(&buf)) {
+            out.push(ToolCallThread::XmlFuncTag {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                buf,
+            });
+        }
+    }
+
+    fn step_xml_func_param_key(
+        &mut self,
+        thread: ToolCallThread,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let ToolCallThread::XmlFuncParamKey {
+            tool_idx,
+            mut seen_props,
+            mut seen_extra,
+            mut key_buf,
+        } = thread
+        else {
+            return;
+        };
+        let tool = &self.tools[tool_idx];
+        if b == b'>' {
+            let Ok(key_str) = std::str::from_utf8(&key_buf) else {
+                return;
+            };
+            if key_str.is_empty()
+                || key_str.chars().any(char::is_whitespace)
+                || key_str.contains('<')
+            {
+                return;
+            }
+            if let Some(&pidx) = tool.prop_index.get(key_str) {
+                if seen_props[pidx] {
                     return;
                 }
-                buf.push(b);
-                if self
-                    .tools
-                    .iter()
-                    .any(|t| t.name.as_bytes().starts_with(&buf))
-                {
-                    out.push(ToolCallThread::XmlPairsPickName { buf });
+                seen_props[pidx] = true;
+                let pnode = match tool.params_program.node(tool.params_program.root_node()) {
+                    SchemaNode::Object { properties, .. } => Some(properties[pidx].1),
+                    _ => None,
+                };
+                out.push(ToolCallThread::XmlFuncParamLeadingNl {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    param_idx: Some(pidx),
+                    param_node: pnode,
+                    is_str: tool.param_is_string[pidx],
+                });
+            } else if tool.additional != AdditionalProps::Forbid && !seen_extra.contains(key_str) {
+                seen_extra.insert(key_str.to_string());
+                let pnode = match &tool.additional {
+                    AdditionalProps::AllowAny => None,
+                    AdditionalProps::Schema(s) => Some(*s),
+                    AdditionalProps::Forbid => return,
+                };
+                out.push(ToolCallThread::XmlFuncParamLeadingNl {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    param_idx: None,
+                    param_node: pnode,
+                    is_str: false,
+                });
+            }
+            return;
+        }
+        key_buf.push(b);
+        if b.is_ascii_whitespace() || b == b'<' {
+            return;
+        }
+        let ok = if tool.additional == AdditionalProps::Forbid {
+            tool.prop_index
+                .iter()
+                .any(|(k, &idx)| !seen_props[idx] && k.as_bytes().starts_with(&key_buf))
+        } else {
+            true
+        };
+        if ok {
+            out.push(ToolCallThread::XmlFuncParamKey {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                key_buf,
+            });
+        }
+    }
+
+    fn step_xml_func_param_value(
+        &mut self,
+        thread: ToolCallThread,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let ToolCallThread::XmlFuncParamValue {
+            tool_idx,
+            seen_props,
+            seen_extra,
+            mode,
+        } = thread
+        else {
+            return;
+        };
+        match mode {
+            TagValueMode::RawString { .. } => {
+                self.step_xml_func_param_raw(tool_idx, seen_props, seen_extra, mode, b, out)
+            }
+            TagValueMode::Json { .. } => {
+                self.step_xml_func_param_json(tool_idx, seen_props, seen_extra, mode, b, out)
+            }
+            TagValueMode::ColonBraceVal { .. } => {}
+        }
+    }
+
+    fn step_xml_func_param_raw(
+        &mut self,
+        tool_idx: usize,
+        seen_props: Vec<bool>,
+        seen_extra: BTreeSet<String>,
+        mut mode: TagValueMode,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let TagValueMode::RawString {
+            exact,
+            matched,
+            utf8,
+            close_tag,
+            close_matched,
+            ..
+        } = &mut mode
+        else {
+            return;
+        };
+        if let Some(target) = exact.as_ref() {
+            // Inside exact string constant: accept target bytes then optional `\n` + `</parameter>`.
+            if *close_matched == 0 && *matched < target.len() && b == target[*matched] {
+                *matched += 1;
+                out.push(ToolCallThread::XmlFuncParamValue {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    mode,
+                });
+                return;
+            }
+            if *matched == target.len() {
+                if *close_matched == 0 && b == b'\n' {
+                    out.push(ToolCallThread::XmlFuncParamValue {
+                        tool_idx,
+                        seen_props,
+                        seen_extra,
+                        mode,
+                    });
+                    return;
+                }
+                if *close_matched < close_tag.len() && b == close_tag[*close_matched] {
+                    *close_matched += 1;
+                    if *close_matched == close_tag.len() {
+                        out.push(ToolCallThread::XmlFuncBodyWs {
+                            tool_idx,
+                            seen_props,
+                            seen_extra,
+                        });
+                    } else {
+                        out.push(ToolCallThread::XmlFuncParamValue {
+                            tool_idx,
+                            seen_props,
+                            seen_extra,
+                            mode,
+                        });
+                    }
                 }
             }
-            ToolCallThread::XmlPairsBody {
+            return;
+        }
+        if utf8.is_ready() && *close_matched < close_tag.len() && b == close_tag[*close_matched] {
+            *close_matched += 1;
+            if *close_matched == close_tag.len() {
+                out.push(ToolCallThread::XmlFuncBodyWs {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                });
+                return;
+            }
+            out.push(ToolCallThread::XmlFuncParamValue {
                 tool_idx,
-                mut seen_props,
-                mut seen_extra,
-                stage,
-            } => {
-                let tool = &self.tools[tool_idx];
-                let more_params =
-                    tool.additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
-                let all_req = xml_all_required_seen(tool, &seen_props, &seen_extra);
-                match stage {
-                    XmlPairsStage::AfterToolName { mut buf } => {
-                        if buf.is_empty() && is_json_ws(b) {
-                            out.push(ToolCallThread::XmlPairsBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                stage: XmlPairsStage::AfterToolName { buf },
-                            });
-                            return;
-                        }
-                        buf.push(b);
-                        const AK_OPEN: &[u8] = b"<arg_key>";
-                        const TC_CLOSE: &[u8] = b"</tool_call>";
-                        if more_params && buf == AK_OPEN {
-                            out.push(ToolCallThread::XmlPairsBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                stage: XmlPairsStage::InKey {
-                                    key_buf: Vec::new(),
-                                    match_close: 0,
-                                },
-                            });
-                            return;
-                        }
-                        if all_req && buf == TC_CLOSE {
-                            out.push(ToolCallThread::Complete);
-                            return;
-                        }
-                        if (more_params && AK_OPEN.starts_with(&buf))
-                            || (all_req && TC_CLOSE.starts_with(&buf))
-                        {
-                            out.push(ToolCallThread::XmlPairsBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                stage: XmlPairsStage::AfterToolName { buf },
-                            });
-                        }
-                    }
-                    XmlPairsStage::InKey {
-                        mut key_buf,
-                        match_close,
-                    } => {
-                        const KEY_CLOSE: &[u8] = b"</arg_key>";
-                        if match_close > 0 || b == b'<' {
-                            let next_m = if b == KEY_CLOSE[match_close] {
-                                match_close + 1
-                            } else {
-                                return;
-                            };
-                            if next_m == KEY_CLOSE.len() {
-                                let Ok(key_str) = std::str::from_utf8(&key_buf) else {
-                                    return;
-                                };
-                                if let Some(&pidx) = tool.prop_index.get(key_str) {
-                                    if seen_props[pidx] {
-                                        return;
-                                    }
-                                    seen_props[pidx] = true;
-                                    let pnode = match tool
-                                        .params_program
-                                        .node(tool.params_program.root_node())
-                                    {
-                                        SchemaNode::Object { properties, .. } => {
-                                            Some(properties[pidx].1)
-                                        }
-                                        _ => None,
-                                    };
-                                    out.push(ToolCallThread::XmlPairsBody {
-                                        tool_idx,
-                                        seen_props,
-                                        seen_extra,
-                                        stage: XmlPairsStage::WaitArgValueOpen {
-                                            key: key_str.to_string(),
-                                            param_idx: Some(pidx),
-                                            param_node: pnode,
-                                            is_str: tool.param_is_string[pidx],
-                                            pos: 0,
-                                        },
-                                    });
-                                } else if tool.additional != AdditionalProps::Forbid
-                                    && !seen_extra.contains(key_str)
-                                {
-                                    seen_extra.insert(key_str.to_string());
-                                    let pnode = match &tool.additional {
-                                        AdditionalProps::AllowAny => None,
-                                        AdditionalProps::Schema(s) => Some(*s),
-                                        AdditionalProps::Forbid => return,
-                                    };
-                                    out.push(ToolCallThread::XmlPairsBody {
-                                        tool_idx,
-                                        seen_props,
-                                        seen_extra,
-                                        stage: XmlPairsStage::WaitArgValueOpen {
-                                            key: key_str.to_string(),
-                                            param_idx: None,
-                                            param_node: pnode,
-                                            is_str: false,
-                                            pos: 0,
-                                        },
-                                    });
-                                }
-                                return;
-                            }
-                            out.push(ToolCallThread::XmlPairsBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                stage: XmlPairsStage::InKey {
-                                    key_buf,
-                                    match_close: next_m,
-                                },
-                            });
-                            return;
-                        }
-                        if b < 0x20 || b == b'>' {
-                            return;
-                        }
-                        key_buf.push(b);
-                        let ok = if tool.additional == AdditionalProps::Forbid {
-                            tool.prop_index.iter().any(|(k, &idx)| {
-                                !seen_props[idx] && k.as_bytes().starts_with(&key_buf)
-                            })
-                        } else {
-                            true
-                        };
-                        if ok {
-                            out.push(ToolCallThread::XmlPairsBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                stage: XmlPairsStage::InKey {
-                                    key_buf,
-                                    match_close: 0,
-                                },
-                            });
-                        }
-                    }
-                    XmlPairsStage::WaitArgValueOpen {
-                        key: _,
-                        param_idx: _,
+                seen_props,
+                seen_extra,
+                mode,
+            });
+            return;
+        }
+        // If we had matched partial prefix of close_tag and diverged, reset close_matched via KMP!
+        let next_close = kmp_advance_byte(close_tag, *close_matched, b);
+        if next_close == close_tag.len() {
+            out.push(ToolCallThread::XmlFuncBodyWs {
+                tool_idx,
+                seen_props,
+                seen_extra,
+            });
+            return;
+        }
+        if let Some(next_utf8) = utf8.feed(b) {
+            *utf8 = next_utf8;
+            *close_matched = if utf8.is_ready() { next_close } else { 0 };
+            out.push(ToolCallThread::XmlFuncParamValue {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                mode,
+            });
+        }
+    }
+
+    fn step_xml_func_param_json(
+        &mut self,
+        tool_idx: usize,
+        seen_props: Vec<bool>,
+        seen_extra: BTreeSet<String>,
+        mut mode: TagValueMode,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let TagValueMode::Json { engine } = &mut mode else {
+            return;
+        };
+        if engine.is_complete() {
+            if is_json_ws(b) {
+                out.push(ToolCallThread::XmlFuncParamValue {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    mode,
+                });
+                return;
+            }
+            const P_CLOSE: &[u8] = b"</parameter>";
+            if b == P_CLOSE[0] {
+                out.push(ToolCallThread::XmlFuncParamCloseTrailing {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    pos: 1,
+                });
+            }
+            return;
+        }
+        if engine.step_one_byte(b) {
+            out.push(ToolCallThread::XmlFuncParamValue {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                mode,
+            });
+        } else if engine.can_finish_eos() && is_json_ws(b) {
+            // Wait: top-level JSON number finishing on trailing `\n`!
+            // Close any open number frame cleanly into Complete state on whitespace!
+            if close_top_level_number_in_engine(engine) {
+                out.push(ToolCallThread::XmlFuncParamValue {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    mode,
+                });
+            }
+        } else if engine.can_finish_eos() && b == b'<' && close_top_level_number_in_engine(engine) {
+            out.push(ToolCallThread::XmlFuncParamCloseTrailing {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                pos: 1,
+            });
+        }
+    }
+
+    fn step_xml_pairs_thread(
+        &mut self,
+        thread: ToolCallThread,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let ToolCallThread::XmlPairsBody {
+            tool_idx,
+            seen_props,
+            seen_extra,
+            stage,
+        } = thread
+        else {
+            self.step_xml_pairs_pick_name(thread, b, out);
+            return;
+        };
+        match stage {
+            XmlPairsStage::AfterToolName { .. } => {
+                self.step_xml_pairs_after_tool_name(tool_idx, seen_props, seen_extra, stage, b, out)
+            }
+            XmlPairsStage::InKey { .. } => {
+                self.step_xml_pairs_in_key(tool_idx, seen_props, seen_extra, stage, b, out)
+            }
+            XmlPairsStage::WaitArgValueOpen { .. } => {
+                self.step_xml_pairs_wait_open(tool_idx, seen_props, seen_extra, stage, b, out)
+            }
+            XmlPairsStage::InValue { .. } => {
+                self.step_xml_pairs_in_value(tool_idx, seen_props, seen_extra, stage, b, out)
+            }
+            XmlPairsStage::AfterValueWs { .. } => {
+                self.step_xml_pairs_after_value(tool_idx, seen_props, seen_extra, stage, b, out)
+            }
+        }
+    }
+
+    fn step_xml_pairs_pick_name(
+        &mut self,
+        thread: ToolCallThread,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let ToolCallThread::XmlPairsPickName { mut buf } = thread else {
+            return;
+        };
+        if b == b'<' {
+            let Ok(name) = std::str::from_utf8(&buf) else {
+                return;
+            };
+            if let Some(idx) = self.tools.iter().position(|t| t.name == name) {
+                out.push(ToolCallThread::XmlPairsBody {
+                    tool_idx: idx,
+                    seen_props: vec![false; self.tools[idx].prop_index.len()],
+                    seen_extra: BTreeSet::new(),
+                    stage: XmlPairsStage::AfterToolName { buf: vec![b'<'] },
+                });
+            }
+            return;
+        }
+        buf.push(b);
+        if self
+            .tools
+            .iter()
+            .any(|t| t.name.as_bytes().starts_with(&buf))
+        {
+            out.push(ToolCallThread::XmlPairsPickName { buf });
+        }
+    }
+
+    fn step_xml_pairs_after_tool_name(
+        &mut self,
+        tool_idx: usize,
+        mut seen_props: Vec<bool>,
+        mut seen_extra: BTreeSet<String>,
+        stage: XmlPairsStage,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let tool = &self.tools[tool_idx];
+        let more_params =
+            tool.additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
+        let all_req = xml_all_required_seen(tool, &seen_props, &seen_extra);
+        let _ = (more_params, all_req, &mut seen_props, &mut seen_extra);
+        let XmlPairsStage::AfterToolName { mut buf } = stage else {
+            return;
+        };
+        if buf.is_empty() && is_json_ws(b) {
+            out.push(ToolCallThread::XmlPairsBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                stage: XmlPairsStage::AfterToolName { buf },
+            });
+            return;
+        }
+        buf.push(b);
+        const AK_OPEN: &[u8] = b"<arg_key>";
+        const TC_CLOSE: &[u8] = b"</tool_call>";
+        if more_params && buf == AK_OPEN {
+            out.push(ToolCallThread::XmlPairsBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                stage: XmlPairsStage::InKey {
+                    key_buf: Vec::new(),
+                    match_close: 0,
+                },
+            });
+            return;
+        }
+        if all_req && buf == TC_CLOSE {
+            out.push(ToolCallThread::Complete);
+            return;
+        }
+        if (more_params && AK_OPEN.starts_with(&buf)) || (all_req && TC_CLOSE.starts_with(&buf)) {
+            out.push(ToolCallThread::XmlPairsBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                stage: XmlPairsStage::AfterToolName { buf },
+            });
+        }
+    }
+
+    fn step_xml_pairs_in_key(
+        &mut self,
+        tool_idx: usize,
+        seen_props: Vec<bool>,
+        seen_extra: BTreeSet<String>,
+        stage: XmlPairsStage,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let XmlPairsStage::InKey {
+            mut key_buf,
+            match_close,
+        } = stage
+        else {
+            return;
+        };
+        const KEY_CLOSE: &[u8] = b"</arg_key>";
+        if match_close > 0 || b == b'<' {
+            let next_m = if b == KEY_CLOSE[match_close] {
+                match_close + 1
+            } else {
+                return;
+            };
+            if next_m == KEY_CLOSE.len() {
+                self.finish_xml_pairs_key(tool_idx, seen_props, seen_extra, &key_buf, out);
+                return;
+            }
+            out.push(ToolCallThread::XmlPairsBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                stage: XmlPairsStage::InKey {
+                    key_buf,
+                    match_close: next_m,
+                },
+            });
+            return;
+        }
+        if b < 0x20 || b == b'>' {
+            return;
+        }
+        key_buf.push(b);
+        let tool = &self.tools[tool_idx];
+        let ok = if tool.additional == AdditionalProps::Forbid {
+            tool.prop_index
+                .iter()
+                .any(|(k, &idx)| !seen_props[idx] && k.as_bytes().starts_with(&key_buf))
+        } else {
+            true
+        };
+        if ok {
+            out.push(ToolCallThread::XmlPairsBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                stage: XmlPairsStage::InKey {
+                    key_buf,
+                    match_close: 0,
+                },
+            });
+        }
+    }
+
+    fn finish_xml_pairs_key(
+        &self,
+        tool_idx: usize,
+        mut seen_props: Vec<bool>,
+        mut seen_extra: BTreeSet<String>,
+        key_buf: &[u8],
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let Ok(key_str) = std::str::from_utf8(key_buf) else {
+            return;
+        };
+        let tool = &self.tools[tool_idx];
+        if let Some(&pidx) = tool.prop_index.get(key_str) {
+            if seen_props[pidx] {
+                return;
+            }
+            seen_props[pidx] = true;
+            let pnode = match tool.params_program.node(tool.params_program.root_node()) {
+                SchemaNode::Object { properties, .. } => Some(properties[pidx].1),
+                _ => None,
+            };
+            out.push(ToolCallThread::XmlPairsBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                stage: XmlPairsStage::WaitArgValueOpen {
+                    key: key_str.to_string(),
+                    param_idx: Some(pidx),
+                    param_node: pnode,
+                    is_str: tool.param_is_string[pidx],
+                    pos: 0,
+                },
+            });
+        } else if tool.additional != AdditionalProps::Forbid && !seen_extra.contains(key_str) {
+            seen_extra.insert(key_str.to_string());
+            let pnode = match &tool.additional {
+                AdditionalProps::AllowAny => None,
+                AdditionalProps::Schema(s) => Some(*s),
+                AdditionalProps::Forbid => return,
+            };
+            out.push(ToolCallThread::XmlPairsBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                stage: XmlPairsStage::WaitArgValueOpen {
+                    key: key_str.to_string(),
+                    param_idx: None,
+                    param_node: pnode,
+                    is_str: false,
+                    pos: 0,
+                },
+            });
+        }
+    }
+
+    fn step_xml_pairs_wait_open(
+        &mut self,
+        tool_idx: usize,
+        mut seen_props: Vec<bool>,
+        mut seen_extra: BTreeSet<String>,
+        stage: XmlPairsStage,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let tool = &self.tools[tool_idx];
+        let more_params =
+            tool.additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
+        let all_req = xml_all_required_seen(tool, &seen_props, &seen_extra);
+        let _ = (more_params, all_req, &mut seen_props, &mut seen_extra);
+        let XmlPairsStage::WaitArgValueOpen {
+            key: _,
+            param_idx: _,
+            param_node,
+            is_str,
+            mut pos,
+        } = stage
+        else {
+            return;
+        };
+        const OPEN: &[u8] = b"<arg_value>";
+        if pos == 0 && is_json_ws(b) {
+            out.push(ToolCallThread::XmlPairsBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                stage: XmlPairsStage::WaitArgValueOpen {
+                    key: String::new(),
+                    param_idx: None,
+                    param_node,
+                    is_str,
+                    pos: 0,
+                },
+            });
+            return;
+        }
+        if pos < OPEN.len() && b == OPEN[pos] {
+            pos += 1;
+            if pos == OPEN.len() {
+                let mode =
+                    self.start_xml_param_value(tool_idx, param_node, is_str, b"</arg_value>");
+                out.push(ToolCallThread::XmlPairsBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    stage: XmlPairsStage::InValue { mode },
+                });
+            } else {
+                out.push(ToolCallThread::XmlPairsBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    stage: XmlPairsStage::WaitArgValueOpen {
+                        key: String::new(),
+                        param_idx: None,
                         param_node,
                         is_str,
-                        mut pos,
-                    } => {
-                        const OPEN: &[u8] = b"<arg_value>";
-                        if pos == 0 && is_json_ws(b) {
-                            out.push(ToolCallThread::XmlPairsBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                stage: XmlPairsStage::WaitArgValueOpen {
-                                    key: String::new(),
-                                    param_idx: None,
-                                    param_node,
-                                    is_str,
-                                    pos: 0,
-                                },
-                            });
-                            return;
-                        }
-                        if pos < OPEN.len() && b == OPEN[pos] {
-                            pos += 1;
-                            if pos == OPEN.len() {
-                                let mode = self.start_xml_param_value(
-                                    tool_idx,
-                                    param_node,
-                                    is_str,
-                                    b"</arg_value>",
-                                );
-                                out.push(ToolCallThread::XmlPairsBody {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    stage: XmlPairsStage::InValue { mode },
-                                });
-                            } else {
-                                out.push(ToolCallThread::XmlPairsBody {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    stage: XmlPairsStage::WaitArgValueOpen {
-                                        key: String::new(),
-                                        param_idx: None,
-                                        param_node,
-                                        is_str,
-                                        pos,
-                                    },
-                                });
-                            }
-                        }
-                    }
-                    XmlPairsStage::InValue { mut mode } => match &mut mode {
-                        TagValueMode::RawString {
-                            exact,
-                            matched,
-                            utf8,
-                            close_tag,
-                            close_matched,
-                            ..
-                        } => {
-                            if let Some(target) = exact.as_ref() {
-                                if *close_matched == 0
-                                    && *matched < target.len()
-                                    && b == target[*matched]
-                                {
-                                    *matched += 1;
-                                    out.push(ToolCallThread::XmlPairsBody {
-                                        tool_idx,
-                                        seen_props,
-                                        seen_extra,
-                                        stage: XmlPairsStage::InValue { mode },
-                                    });
-                                    return;
-                                }
-                                if *matched == target.len()
-                                    && *close_matched < close_tag.len()
-                                    && b == close_tag[*close_matched]
-                                {
-                                    *close_matched += 1;
-                                    if *close_matched == close_tag.len() {
-                                        out.push(ToolCallThread::XmlPairsBody {
-                                            tool_idx,
-                                            seen_props,
-                                            seen_extra,
-                                            stage: XmlPairsStage::AfterToolName { buf: Vec::new() },
-                                        });
-                                    } else {
-                                        out.push(ToolCallThread::XmlPairsBody {
-                                            tool_idx,
-                                            seen_props,
-                                            seen_extra,
-                                            stage: XmlPairsStage::InValue { mode },
-                                        });
-                                    }
-                                }
-                                return;
-                            }
-                            let next_close = kmp_advance_byte(close_tag, *close_matched, b);
-                            if next_close == close_tag.len() && utf8.is_ready() {
-                                out.push(ToolCallThread::XmlPairsBody {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    stage: XmlPairsStage::AfterToolName { buf: Vec::new() },
-                                });
-                                return;
-                            }
-                            if let Some(next_utf8) = utf8.feed(b) {
-                                *utf8 = next_utf8;
-                                *close_matched = if utf8.is_ready() { next_close } else { 0 };
-                                out.push(ToolCallThread::XmlPairsBody {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    stage: XmlPairsStage::InValue { mode },
-                                });
-                            }
-                        }
-                        TagValueMode::Json { engine } => {
-                            if engine.is_complete() {
-                                if is_json_ws(b) {
-                                    out.push(ToolCallThread::XmlPairsBody {
-                                        tool_idx,
-                                        seen_props,
-                                        seen_extra,
-                                        stage: XmlPairsStage::InValue { mode },
-                                    });
-                                    return;
-                                }
-                                if b == b'<' {
-                                    out.push(ToolCallThread::XmlPairsBody {
-                                        tool_idx,
-                                        seen_props,
-                                        seen_extra,
-                                        stage: XmlPairsStage::AfterValueWs { close_pos: 1 },
-                                    });
-                                }
-                                return;
-                            }
-                            if engine.step_one_byte(b) {
-                                out.push(ToolCallThread::XmlPairsBody {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    stage: XmlPairsStage::InValue { mode },
-                                });
-                            } else if engine.can_finish_eos() && is_json_ws(b) {
-                                if close_top_level_number_in_engine(engine) {
-                                    out.push(ToolCallThread::XmlPairsBody {
-                                        tool_idx,
-                                        seen_props,
-                                        seen_extra,
-                                        stage: XmlPairsStage::InValue { mode },
-                                    });
-                                }
-                            } else if engine.can_finish_eos()
-                                && b == b'<'
-                                && close_top_level_number_in_engine(engine)
-                            {
-                                out.push(ToolCallThread::XmlPairsBody {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    stage: XmlPairsStage::AfterValueWs { close_pos: 1 },
-                                });
-                            }
-                        }
-                        TagValueMode::ColonBraceVal { .. } => {}
+                        pos,
                     },
-                    XmlPairsStage::AfterValueWs { mut close_pos } => {
-                        const CLOSE: &[u8] = b"</arg_value>";
-                        if close_pos < CLOSE.len() && b == CLOSE[close_pos] {
-                            close_pos += 1;
-                            if close_pos == CLOSE.len() {
-                                out.push(ToolCallThread::XmlPairsBody {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    stage: XmlPairsStage::AfterToolName { buf: Vec::new() },
-                                });
-                            } else {
-                                out.push(ToolCallThread::XmlPairsBody {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    stage: XmlPairsStage::AfterValueWs { close_pos },
-                                });
-                            }
-                        }
-                    }
+                });
+            }
+        }
+    }
+
+    fn step_xml_pairs_in_value(
+        &mut self,
+        tool_idx: usize,
+        seen_props: Vec<bool>,
+        seen_extra: BTreeSet<String>,
+        stage: XmlPairsStage,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let XmlPairsStage::InValue { mode } = stage else {
+            return;
+        };
+        match mode {
+            TagValueMode::RawString { .. } => {
+                self.step_xml_pairs_raw_value(tool_idx, seen_props, seen_extra, mode, b, out)
+            }
+            TagValueMode::Json { .. } => {
+                self.step_xml_pairs_json_value(tool_idx, seen_props, seen_extra, mode, b, out)
+            }
+            TagValueMode::ColonBraceVal { .. } => {}
+        }
+    }
+
+    fn step_xml_pairs_raw_value(
+        &mut self,
+        tool_idx: usize,
+        seen_props: Vec<bool>,
+        seen_extra: BTreeSet<String>,
+        mut mode: TagValueMode,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let TagValueMode::RawString {
+            exact,
+            matched,
+            utf8,
+            close_tag,
+            close_matched,
+            ..
+        } = &mut mode
+        else {
+            return;
+        };
+        if let Some(target) = exact.as_ref() {
+            if *close_matched == 0 && *matched < target.len() && b == target[*matched] {
+                *matched += 1;
+                out.push(ToolCallThread::XmlPairsBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    stage: XmlPairsStage::InValue { mode },
+                });
+                return;
+            }
+            if *matched == target.len()
+                && *close_matched < close_tag.len()
+                && b == close_tag[*close_matched]
+            {
+                *close_matched += 1;
+                if *close_matched == close_tag.len() {
+                    out.push(ToolCallThread::XmlPairsBody {
+                        tool_idx,
+                        seen_props,
+                        seen_extra,
+                        stage: XmlPairsStage::AfterToolName { buf: Vec::new() },
+                    });
+                } else {
+                    out.push(ToolCallThread::XmlPairsBody {
+                        tool_idx,
+                        seen_props,
+                        seen_extra,
+                        stage: XmlPairsStage::InValue { mode },
+                    });
                 }
             }
-            // ColonBrace framing: `<|tool_call>call:NAME{k1:<|"|>v<|"|>,k2:1}<tool_call|>`
-            ToolCallThread::ColonPickName { mut name_buf } => {
-                if name_buf.is_empty() && is_json_ws(b) {
-                    out.push(ToolCallThread::ColonPickName { name_buf });
-                    return;
-                }
-                if b == b'{' {
-                    let Ok(name) = std::str::from_utf8(&name_buf) else {
-                        return;
-                    };
-                    if let Some(idx) = self.tools.iter().position(|t| t.name == name) {
-                        out.push(ToolCallThread::ColonBody {
-                            tool_idx: idx,
-                            seen_props: vec![false; self.tools[idx].prop_index.len()],
-                            seen_extra: BTreeSet::new(),
-                            obj_stage: ColonObjStage::AfterOpen,
-                            active_val: None,
-                        });
-                    }
-                    return;
-                }
-                name_buf.push(b);
-                if self
-                    .tools
-                    .iter()
-                    .any(|t| t.name.as_bytes().starts_with(&name_buf))
-                {
-                    out.push(ToolCallThread::ColonPickName { name_buf });
-                }
-            }
-            ToolCallThread::ColonBody {
+            return;
+        }
+        let next_close = kmp_advance_byte(close_tag, *close_matched, b);
+        if next_close == close_tag.len() && utf8.is_ready() {
+            out.push(ToolCallThread::XmlPairsBody {
                 tool_idx,
-                mut seen_props,
-                mut seen_extra,
-                mut obj_stage,
-                active_val,
-            } => {
-                if let Some(mut val_mode) = active_val {
-                    let program = Arc::clone(&self.tools[tool_idx].params_program);
-                    match step_colon_value(&program, &mut self.next_group_id, &mut val_mode, b) {
-                        ColonValStep::Continue => {
-                            out.push(ToolCallThread::ColonBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                obj_stage,
-                                active_val: Some(val_mode),
-                            });
-                        }
-                        ColonValStep::FinishedConsumed => {
-                            out.push(ToolCallThread::ColonBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                obj_stage: ColonObjStage::AfterValue,
-                                active_val: None,
-                            });
-                        }
-                        ColonValStep::FinishedWithLookahead => {
-                            let next_thread = ToolCallThread::ColonBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                obj_stage: ColonObjStage::AfterValue,
-                                active_val: None,
-                            };
-                            self.step_thread(next_thread, b, out);
-                        }
-                        ColonValStep::Reject => {}
+                seen_props,
+                seen_extra,
+                stage: XmlPairsStage::AfterToolName { buf: Vec::new() },
+            });
+            return;
+        }
+        if let Some(next_utf8) = utf8.feed(b) {
+            *utf8 = next_utf8;
+            *close_matched = if utf8.is_ready() { next_close } else { 0 };
+            out.push(ToolCallThread::XmlPairsBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                stage: XmlPairsStage::InValue { mode },
+            });
+        }
+    }
+
+    fn step_xml_pairs_json_value(
+        &mut self,
+        tool_idx: usize,
+        seen_props: Vec<bool>,
+        seen_extra: BTreeSet<String>,
+        mut mode: TagValueMode,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let TagValueMode::Json { engine } = &mut mode else {
+            return;
+        };
+        if engine.is_complete() {
+            if is_json_ws(b) {
+                out.push(ToolCallThread::XmlPairsBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    stage: XmlPairsStage::InValue { mode },
+                });
+                return;
+            }
+            if b == b'<' {
+                out.push(ToolCallThread::XmlPairsBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    stage: XmlPairsStage::AfterValueWs { close_pos: 1 },
+                });
+            }
+            return;
+        }
+        if engine.step_one_byte(b) {
+            out.push(ToolCallThread::XmlPairsBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                stage: XmlPairsStage::InValue { mode },
+            });
+        } else if engine.can_finish_eos() && is_json_ws(b) {
+            if close_top_level_number_in_engine(engine) {
+                out.push(ToolCallThread::XmlPairsBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    stage: XmlPairsStage::InValue { mode },
+                });
+            }
+        } else if engine.can_finish_eos() && b == b'<' && close_top_level_number_in_engine(engine) {
+            out.push(ToolCallThread::XmlPairsBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                stage: XmlPairsStage::AfterValueWs { close_pos: 1 },
+            });
+        }
+    }
+
+    fn step_xml_pairs_after_value(
+        &mut self,
+        tool_idx: usize,
+        mut seen_props: Vec<bool>,
+        mut seen_extra: BTreeSet<String>,
+        stage: XmlPairsStage,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let tool = &self.tools[tool_idx];
+        let more_params =
+            tool.additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
+        let all_req = xml_all_required_seen(tool, &seen_props, &seen_extra);
+        let _ = (more_params, all_req, &mut seen_props, &mut seen_extra);
+        let XmlPairsStage::AfterValueWs { mut close_pos } = stage else {
+            return;
+        };
+        const CLOSE: &[u8] = b"</arg_value>";
+        if close_pos < CLOSE.len() && b == CLOSE[close_pos] {
+            close_pos += 1;
+            if close_pos == CLOSE.len() {
+                out.push(ToolCallThread::XmlPairsBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    stage: XmlPairsStage::AfterToolName { buf: Vec::new() },
+                });
+            } else {
+                out.push(ToolCallThread::XmlPairsBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    stage: XmlPairsStage::AfterValueWs { close_pos },
+                });
+            }
+        }
+    }
+
+    fn step_colon_thread(&mut self, thread: ToolCallThread, b: u8, out: &mut Vec<ToolCallThread>) {
+        let ToolCallThread::ColonBody {
+            tool_idx,
+            seen_props,
+            seen_extra,
+            obj_stage,
+            active_val,
+        } = thread
+        else {
+            match thread {
+                ToolCallThread::ColonPickName { mut name_buf } => {
+                    if name_buf.is_empty() && is_json_ws(b) {
+                        out.push(ToolCallThread::ColonPickName { name_buf });
+                        return;
                     }
+                    if b == b'{' {
+                        let Ok(name) = std::str::from_utf8(&name_buf) else {
+                            return;
+                        };
+                        if let Some(idx) = self.tools.iter().position(|t| t.name == name) {
+                            out.push(ToolCallThread::ColonBody {
+                                tool_idx: idx,
+                                seen_props: vec![false; self.tools[idx].prop_index.len()],
+                                seen_extra: BTreeSet::new(),
+                                obj_stage: ColonObjStage::AfterOpen,
+                                active_val: None,
+                            });
+                        }
+                        return;
+                    }
+                    name_buf.push(b);
+                    if self
+                        .tools
+                        .iter()
+                        .any(|t| t.name.as_bytes().starts_with(&name_buf))
+                    {
+                        out.push(ToolCallThread::ColonPickName { name_buf });
+                    }
+                }
+                ToolCallThread::ColonClose { mut pos } => {
+                    const CLOSE: &[u8] = b"<tool_call|>";
+                    if pos == 0 && is_json_ws(b) {
+                        out.push(ToolCallThread::ColonClose { pos: 0 });
+                        return;
+                    }
+                    if pos < CLOSE.len() && b == CLOSE[pos] {
+                        pos += 1;
+                        if pos == CLOSE.len() {
+                            out.push(ToolCallThread::Complete);
+                        } else {
+                            out.push(ToolCallThread::ColonClose { pos });
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        };
+        if let Some(val_mode) = active_val {
+            self.step_colon_active_value(
+                tool_idx, seen_props, seen_extra, obj_stage, val_mode, b, out,
+            );
+            return;
+        }
+        match obj_stage {
+            ColonObjStage::AfterOpen => {
+                self.step_colon_obj_after_open(tool_idx, seen_props, seen_extra, obj_stage, b, out)
+            }
+            ColonObjStage::AfterComma => {
+                self.step_colon_obj_after_comma(tool_idx, seen_props, seen_extra, obj_stage, b, out)
+            }
+            ColonObjStage::BareKey { .. } => {
+                self.step_colon_obj_bare_key(tool_idx, seen_props, seen_extra, obj_stage, b, out)
+            }
+            ColonObjStage::QuotedKey { .. } => {
+                self.step_colon_obj_quoted_key(tool_idx, seen_props, seen_extra, obj_stage, b, out)
+            }
+            ColonObjStage::AfterKey { .. } => {
+                self.step_colon_obj_after_key(tool_idx, seen_props, seen_extra, obj_stage, b, out)
+            }
+            ColonObjStage::AfterColon { .. } => {
+                self.step_colon_obj_after_colon(tool_idx, seen_props, seen_extra, obj_stage, b, out)
+            }
+            ColonObjStage::AfterValue => {
+                self.step_colon_obj_after_value(tool_idx, seen_props, seen_extra, obj_stage, b, out)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_colon_active_value(
+        &mut self,
+        tool_idx: usize,
+        seen_props: Vec<bool>,
+        seen_extra: BTreeSet<String>,
+        obj_stage: ColonObjStage,
+        mut val_mode: TagValueMode,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let program = Arc::clone(&self.tools[tool_idx].params_program);
+        match step_colon_value(&program, &mut self.next_group_id, &mut val_mode, b) {
+            ColonValStep::Continue => {
+                out.push(ToolCallThread::ColonBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    obj_stage,
+                    active_val: Some(val_mode),
+                });
+            }
+            ColonValStep::FinishedConsumed => {
+                out.push(ToolCallThread::ColonBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    obj_stage: ColonObjStage::AfterValue,
+                    active_val: None,
+                });
+            }
+            ColonValStep::FinishedWithLookahead => {
+                let next_thread = ToolCallThread::ColonBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    obj_stage: ColonObjStage::AfterValue,
+                    active_val: None,
+                };
+                self.step_thread(next_thread, b, out);
+            }
+            ColonValStep::Reject => {}
+        }
+    }
+
+    fn step_colon_obj_after_open(
+        &mut self,
+        tool_idx: usize,
+        mut seen_props: Vec<bool>,
+        mut seen_extra: BTreeSet<String>,
+        mut obj_stage: ColonObjStage,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let tool = &self.tools[tool_idx];
+        let all_req = xml_all_required_seen(tool, &seen_props, &seen_extra);
+        let more_keys =
+            tool.additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
+        let _ = (all_req, more_keys, &mut seen_props, &mut seen_extra);
+        let ColonObjStage::AfterOpen = &mut obj_stage else {
+            return;
+        };
+        if is_json_ws(b) {
+            out.push(ToolCallThread::ColonBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                obj_stage,
+                active_val: None,
+            });
+            return;
+        }
+        if b == b'}' && all_req {
+            out.push(ToolCallThread::ColonClose { pos: 0 });
+            return;
+        }
+        if more_keys && b == b'<' {
+            out.push(ToolCallThread::ColonBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                obj_stage: ColonObjStage::QuotedKey {
+                    bytes: Vec::new(),
+                    utf8: Utf8Step::Ready,
+                    close_pos: 1,
+                    pending_buf: [b'<', 0, 0, 0, 0],
+                    pending_len: 1,
+                },
+                active_val: None,
+            });
+        } else if more_keys && is_colon_bare_char(b) {
+            let key = vec![b];
+            let ok = colon_key_prefix_ok(tool, &seen_props, &key);
+            if ok {
+                out.push(ToolCallThread::ColonBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    obj_stage: ColonObjStage::BareKey { bytes: key },
+                    active_val: None,
+                });
+            }
+        }
+    }
+
+    fn step_colon_obj_after_comma(
+        &mut self,
+        tool_idx: usize,
+        mut seen_props: Vec<bool>,
+        mut seen_extra: BTreeSet<String>,
+        mut obj_stage: ColonObjStage,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let tool = &self.tools[tool_idx];
+        let all_req = xml_all_required_seen(tool, &seen_props, &seen_extra);
+        let more_keys =
+            tool.additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
+        let _ = (all_req, more_keys, &mut seen_props, &mut seen_extra);
+        let ColonObjStage::AfterComma = &mut obj_stage else {
+            return;
+        };
+        if is_json_ws(b) {
+            out.push(ToolCallThread::ColonBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                obj_stage,
+                active_val: None,
+            });
+            return;
+        }
+        if more_keys && b == b'<' {
+            out.push(ToolCallThread::ColonBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                obj_stage: ColonObjStage::QuotedKey {
+                    bytes: Vec::new(),
+                    utf8: Utf8Step::Ready,
+                    close_pos: 1,
+                    pending_buf: [b'<', 0, 0, 0, 0],
+                    pending_len: 1,
+                },
+                active_val: None,
+            });
+        } else if more_keys && is_colon_bare_char(b) {
+            let key = vec![b];
+            if colon_key_prefix_ok(tool, &seen_props, &key) {
+                out.push(ToolCallThread::ColonBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    obj_stage: ColonObjStage::BareKey { bytes: key },
+                    active_val: None,
+                });
+            }
+        }
+    }
+
+    fn step_colon_obj_bare_key(
+        &mut self,
+        tool_idx: usize,
+        mut seen_props: Vec<bool>,
+        mut seen_extra: BTreeSet<String>,
+        mut obj_stage: ColonObjStage,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let tool = &self.tools[tool_idx];
+        let all_req = xml_all_required_seen(tool, &seen_props, &seen_extra);
+        let more_keys =
+            tool.additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
+        let _ = (all_req, more_keys, &mut seen_props, &mut seen_extra);
+        let ColonObjStage::BareKey { bytes } = &mut obj_stage else {
+            return;
+        };
+        if b == b':' || is_json_ws(b) {
+            let Ok(key_str) = std::str::from_utf8(bytes) else {
+                return;
+            };
+            if let Some(&pidx) = tool.prop_index.get(key_str) {
+                if seen_props[pidx] {
                     return;
                 }
-
-                let tool = &self.tools[tool_idx];
-                let all_req = xml_all_required_seen(tool, &seen_props, &seen_extra);
-                let more_keys =
-                    tool.additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
-
-                match &mut obj_stage {
-                    ColonObjStage::AfterOpen => {
-                        if is_json_ws(b) {
-                            out.push(ToolCallThread::ColonBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                obj_stage,
-                                active_val: None,
-                            });
-                            return;
-                        }
-                        if b == b'}' && all_req {
-                            out.push(ToolCallThread::ColonClose { pos: 0 });
-                            return;
-                        }
-                        if more_keys && b == b'<' {
-                            out.push(ToolCallThread::ColonBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                obj_stage: ColonObjStage::QuotedKey {
-                                    bytes: Vec::new(),
-                                    utf8: Utf8Step::Ready,
-                                    close_pos: 1,
-                                    pending_buf: [b'<', 0, 0, 0, 0],
-                                    pending_len: 1,
-                                },
-                                active_val: None,
-                            });
-                        } else if more_keys && is_colon_bare_char(b) {
-                            let key = vec![b];
-                            let ok = colon_key_prefix_ok(tool, &seen_props, &key);
-                            if ok {
-                                out.push(ToolCallThread::ColonBody {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    obj_stage: ColonObjStage::BareKey { bytes: key },
-                                    active_val: None,
-                                });
-                            }
-                        }
+                seen_props[pidx] = true;
+                let next_stage = if b == b':' {
+                    ColonObjStage::AfterColon {
+                        prop_match: Some(pidx),
                     }
-                    ColonObjStage::AfterComma => {
-                        if is_json_ws(b) {
-                            out.push(ToolCallThread::ColonBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                obj_stage,
-                                active_val: None,
-                            });
-                            return;
-                        }
-                        if more_keys && b == b'<' {
-                            out.push(ToolCallThread::ColonBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                obj_stage: ColonObjStage::QuotedKey {
-                                    bytes: Vec::new(),
-                                    utf8: Utf8Step::Ready,
-                                    close_pos: 1,
-                                    pending_buf: [b'<', 0, 0, 0, 0],
-                                    pending_len: 1,
-                                },
-                                active_val: None,
-                            });
-                        } else if more_keys && is_colon_bare_char(b) {
-                            let key = vec![b];
-                            if colon_key_prefix_ok(tool, &seen_props, &key) {
-                                out.push(ToolCallThread::ColonBody {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    obj_stage: ColonObjStage::BareKey { bytes: key },
-                                    active_val: None,
-                                });
-                            }
-                        }
+                } else {
+                    ColonObjStage::AfterKey {
+                        prop_match: Some(pidx),
+                        required_extra_name: None,
                     }
-                    ColonObjStage::BareKey { bytes } => {
-                        if b == b':' || is_json_ws(b) {
-                            let Ok(key_str) = std::str::from_utf8(bytes) else {
-                                return;
-                            };
-                            if let Some(&pidx) = tool.prop_index.get(key_str) {
-                                if seen_props[pidx] {
-                                    return;
-                                }
-                                seen_props[pidx] = true;
-                                let next_stage = if b == b':' {
-                                    ColonObjStage::AfterColon {
-                                        prop_match: Some(pidx),
-                                    }
-                                } else {
-                                    ColonObjStage::AfterKey {
-                                        prop_match: Some(pidx),
-                                        required_extra_name: None,
-                                    }
-                                };
-                                out.push(ToolCallThread::ColonBody {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    obj_stage: next_stage,
-                                    active_val: None,
-                                });
-                            } else if tool.additional != AdditionalProps::Forbid
-                                && !seen_extra.contains(key_str)
-                            {
-                                seen_extra.insert(key_str.to_string());
-                                let next_stage = if b == b':' {
-                                    ColonObjStage::AfterColon { prop_match: None }
-                                } else {
-                                    ColonObjStage::AfterKey {
-                                        prop_match: None,
-                                        required_extra_name: Some(key_str.to_string()),
-                                    }
-                                };
-                                out.push(ToolCallThread::ColonBody {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    obj_stage: next_stage,
-                                    active_val: None,
-                                });
-                            }
-                            return;
-                        }
-                        if is_colon_bare_char(b) {
-                            bytes.push(b);
-                            if colon_key_prefix_ok(tool, &seen_props, bytes) {
-                                out.push(ToolCallThread::ColonBody {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    obj_stage,
-                                    active_val: None,
-                                });
-                            }
-                        }
+                };
+                out.push(ToolCallThread::ColonBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    obj_stage: next_stage,
+                    active_val: None,
+                });
+            } else if tool.additional != AdditionalProps::Forbid && !seen_extra.contains(key_str) {
+                seen_extra.insert(key_str.to_string());
+                let next_stage = if b == b':' {
+                    ColonObjStage::AfterColon { prop_match: None }
+                } else {
+                    ColonObjStage::AfterKey {
+                        prop_match: None,
+                        required_extra_name: Some(key_str.to_string()),
                     }
-                    ColonObjStage::QuotedKey {
-                        bytes,
-                        utf8,
-                        close_pos,
-                        pending_buf,
-                        pending_len,
-                    } => {
-                        // First 5 bytes match `<|"|>` opening quote! Use pending_len before close_pos starts at 5.
-                        if *close_pos < 5 && bytes.is_empty() && *pending_len < 5 {
-                            if b == COLON_QUOTE[*close_pos] {
-                                pending_buf[*close_pos] = b;
-                                *close_pos += 1;
-                                *pending_len += 1;
-                                if *close_pos == 5 {
-                                    *pending_len = 0;
-                                    *close_pos = 5; // now in body, close matching at 0..5 -> 10
-                                }
-                                out.push(ToolCallThread::ColonBody {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    obj_stage,
-                                    active_val: None,
-                                });
-                            }
-                            return;
-                        }
-                        let matched_close = *close_pos - 5;
-                        if utf8.is_ready() && b == COLON_QUOTE[matched_close] {
-                            pending_buf[matched_close] = b;
-                            *pending_len = (matched_close + 1) as u8;
-                            *close_pos += 1;
-                            if *close_pos == 10 {
-                                let Ok(key_str) = std::str::from_utf8(bytes) else {
-                                    return;
-                                };
-                                if key_str.is_empty() {
-                                    return;
-                                }
-                                if let Some(&pidx) = tool.prop_index.get(key_str) {
-                                    if seen_props[pidx] {
-                                        return;
-                                    }
-                                    seen_props[pidx] = true;
-                                    out.push(ToolCallThread::ColonBody {
-                                        tool_idx,
-                                        seen_props,
-                                        seen_extra,
-                                        obj_stage: ColonObjStage::AfterKey {
-                                            prop_match: Some(pidx),
-                                            required_extra_name: None,
-                                        },
-                                        active_val: None,
-                                    });
-                                } else if tool.additional != AdditionalProps::Forbid
-                                    && !seen_extra.contains(key_str)
-                                {
-                                    seen_extra.insert(key_str.to_string());
-                                    out.push(ToolCallThread::ColonBody {
-                                        tool_idx,
-                                        seen_props,
-                                        seen_extra,
-                                        obj_stage: ColonObjStage::AfterKey {
-                                            prop_match: None,
-                                            required_extra_name: Some(key_str.to_string()),
-                                        },
-                                        active_val: None,
-                                    });
-                                }
-                                return;
-                            }
-                            out.push(ToolCallThread::ColonBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                obj_stage,
-                                active_val: None,
-                            });
-                            return;
-                        }
-                        if matched_close > 0 {
-                            bytes.extend_from_slice(&pending_buf[..matched_close]);
-                            *pending_len = 0;
-                            *close_pos = 5;
-                        }
-                        if let Some(next_utf8) = utf8.feed(b) {
-                            *utf8 = next_utf8;
-                            bytes.push(b);
-                            if colon_key_prefix_ok(tool, &seen_props, bytes) {
-                                out.push(ToolCallThread::ColonBody {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    obj_stage,
-                                    active_val: None,
-                                });
-                            }
-                        }
-                    }
-                    ColonObjStage::AfterKey { prop_match, .. } => {
-                        if is_json_ws(b) {
-                            out.push(ToolCallThread::ColonBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                obj_stage,
-                                active_val: None,
-                            });
-                            return;
-                        }
-                        if b == b':' {
-                            out.push(ToolCallThread::ColonBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                obj_stage: ColonObjStage::AfterColon {
-                                    prop_match: *prop_match,
-                                },
-                                active_val: None,
-                            });
-                        }
-                    }
-                    ColonObjStage::AfterColon { prop_match } => {
-                        if is_json_ws(b) {
-                            out.push(ToolCallThread::ColonBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                obj_stage,
-                                active_val: None,
-                            });
-                            return;
-                        }
-                        let val_node = match *prop_match {
-                            Some(idx) => {
-                                match tool.params_program.node(tool.params_program.root_node()) {
-                                    SchemaNode::Object { properties, .. } => {
-                                        Some(properties[idx].1)
-                                    }
-                                    _ => None,
-                                }
-                            }
-                            None => match &tool.additional {
-                                AdditionalProps::AllowAny => None,
-                                AdditionalProps::Schema(s) => Some(*s),
-                                AdditionalProps::Forbid => return,
-                            },
-                        };
-                        let mut val_mode = TagValueMode::ColonBraceVal {
-                            stack: Vec::new(),
-                            expect_value_ws: Some(val_node),
-                            complete: false,
-                            oneof_stack: Vec::new(),
-                        };
-                        let program = Arc::clone(&tool.params_program);
-                        match step_colon_value(&program, &mut self.next_group_id, &mut val_mode, b)
-                        {
-                            ColonValStep::Continue => {
-                                out.push(ToolCallThread::ColonBody {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    obj_stage,
-                                    active_val: Some(val_mode),
-                                });
-                            }
-                            ColonValStep::FinishedConsumed => {
-                                out.push(ToolCallThread::ColonBody {
-                                    tool_idx,
-                                    seen_props,
-                                    seen_extra,
-                                    obj_stage: ColonObjStage::AfterValue,
-                                    active_val: None,
-                                });
-                            }
-                            ColonValStep::FinishedWithLookahead | ColonValStep::Reject => {}
-                        }
-                    }
-                    ColonObjStage::AfterValue => {
-                        if is_json_ws(b) {
-                            out.push(ToolCallThread::ColonBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                obj_stage,
-                                active_val: None,
-                            });
-                            return;
-                        }
-                        if b == b'}' && all_req {
-                            out.push(ToolCallThread::ColonClose { pos: 0 });
-                            return;
-                        }
-                        if b == b',' && more_keys {
-                            out.push(ToolCallThread::ColonBody {
-                                tool_idx,
-                                seen_props,
-                                seen_extra,
-                                obj_stage: ColonObjStage::AfterComma,
-                                active_val: None,
-                            });
-                        }
-                    }
-                }
+                };
+                out.push(ToolCallThread::ColonBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    obj_stage: next_stage,
+                    active_val: None,
+                });
             }
-            ToolCallThread::ColonClose { mut pos } => {
-                const CLOSE: &[u8] = b"<tool_call|>";
-                if pos == 0 && is_json_ws(b) {
-                    out.push(ToolCallThread::ColonClose { pos: 0 });
+            return;
+        }
+        if is_colon_bare_char(b) {
+            bytes.push(b);
+            if colon_key_prefix_ok(tool, &seen_props, bytes) {
+                out.push(ToolCallThread::ColonBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    obj_stage,
+                    active_val: None,
+                });
+            }
+        }
+    }
+
+    fn step_colon_obj_quoted_key(
+        &mut self,
+        tool_idx: usize,
+        mut seen_props: Vec<bool>,
+        mut seen_extra: BTreeSet<String>,
+        mut obj_stage: ColonObjStage,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let tool = &self.tools[tool_idx];
+        let all_req = xml_all_required_seen(tool, &seen_props, &seen_extra);
+        let more_keys =
+            tool.additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
+        let _ = (all_req, more_keys, &mut seen_props, &mut seen_extra);
+        let ColonObjStage::QuotedKey {
+            bytes,
+            utf8,
+            close_pos,
+            pending_buf,
+            pending_len,
+        } = &mut obj_stage
+        else {
+            return;
+        };
+        // First 5 bytes match `<|"|>` opening quote! Use pending_len before close_pos starts at 5.
+        if *close_pos < 5 && bytes.is_empty() && *pending_len < 5 {
+            if b == COLON_QUOTE[*close_pos] {
+                pending_buf[*close_pos] = b;
+                *close_pos += 1;
+                *pending_len += 1;
+                if *close_pos == 5 {
+                    *pending_len = 0;
+                    *close_pos = 5; // now in body, close matching at 0..5 -> 10
+                }
+                out.push(ToolCallThread::ColonBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    obj_stage,
+                    active_val: None,
+                });
+            }
+            return;
+        }
+        let matched_close = *close_pos - 5;
+        if utf8.is_ready() && b == COLON_QUOTE[matched_close] {
+            pending_buf[matched_close] = b;
+            *pending_len = (matched_close + 1) as u8;
+            *close_pos += 1;
+            if *close_pos == 10 {
+                let Ok(key_str) = std::str::from_utf8(bytes) else {
+                    return;
+                };
+                if key_str.is_empty() {
                     return;
                 }
-                if pos < CLOSE.len() && b == CLOSE[pos] {
-                    pos += 1;
-                    if pos == CLOSE.len() {
-                        out.push(ToolCallThread::Complete);
-                    } else {
-                        out.push(ToolCallThread::ColonClose { pos });
+                if let Some(&pidx) = tool.prop_index.get(key_str) {
+                    if seen_props[pidx] {
+                        return;
                     }
+                    seen_props[pidx] = true;
+                    out.push(ToolCallThread::ColonBody {
+                        tool_idx,
+                        seen_props,
+                        seen_extra,
+                        obj_stage: ColonObjStage::AfterKey {
+                            prop_match: Some(pidx),
+                            required_extra_name: None,
+                        },
+                        active_val: None,
+                    });
+                } else if tool.additional != AdditionalProps::Forbid
+                    && !seen_extra.contains(key_str)
+                {
+                    seen_extra.insert(key_str.to_string());
+                    out.push(ToolCallThread::ColonBody {
+                        tool_idx,
+                        seen_props,
+                        seen_extra,
+                        obj_stage: ColonObjStage::AfterKey {
+                            prop_match: None,
+                            required_extra_name: Some(key_str.to_string()),
+                        },
+                        active_val: None,
+                    });
                 }
+                return;
             }
+            out.push(ToolCallThread::ColonBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                obj_stage,
+                active_val: None,
+            });
+            return;
+        }
+        if matched_close > 0 {
+            bytes.extend_from_slice(&pending_buf[..matched_close]);
+            *pending_len = 0;
+            *close_pos = 5;
+        }
+        if let Some(next_utf8) = utf8.feed(b) {
+            *utf8 = next_utf8;
+            bytes.push(b);
+            if colon_key_prefix_ok(tool, &seen_props, bytes) {
+                out.push(ToolCallThread::ColonBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    obj_stage,
+                    active_val: None,
+                });
+            }
+        }
+    }
+
+    fn step_colon_obj_after_key(
+        &mut self,
+        tool_idx: usize,
+        mut seen_props: Vec<bool>,
+        mut seen_extra: BTreeSet<String>,
+        mut obj_stage: ColonObjStage,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let tool = &self.tools[tool_idx];
+        let all_req = xml_all_required_seen(tool, &seen_props, &seen_extra);
+        let more_keys =
+            tool.additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
+        let _ = (all_req, more_keys, &mut seen_props, &mut seen_extra);
+        let ColonObjStage::AfterKey { prop_match, .. } = &mut obj_stage else {
+            return;
+        };
+        if is_json_ws(b) {
+            out.push(ToolCallThread::ColonBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                obj_stage,
+                active_val: None,
+            });
+            return;
+        }
+        if b == b':' {
+            out.push(ToolCallThread::ColonBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                obj_stage: ColonObjStage::AfterColon {
+                    prop_match: *prop_match,
+                },
+                active_val: None,
+            });
+        }
+    }
+
+    fn step_colon_obj_after_colon(
+        &mut self,
+        tool_idx: usize,
+        mut seen_props: Vec<bool>,
+        mut seen_extra: BTreeSet<String>,
+        mut obj_stage: ColonObjStage,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let tool = &self.tools[tool_idx];
+        let all_req = xml_all_required_seen(tool, &seen_props, &seen_extra);
+        let more_keys =
+            tool.additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
+        let _ = (all_req, more_keys, &mut seen_props, &mut seen_extra);
+        let ColonObjStage::AfterColon { prop_match } = &mut obj_stage else {
+            return;
+        };
+        if is_json_ws(b) {
+            out.push(ToolCallThread::ColonBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                obj_stage,
+                active_val: None,
+            });
+            return;
+        }
+        let val_node = match *prop_match {
+            Some(idx) => match tool.params_program.node(tool.params_program.root_node()) {
+                SchemaNode::Object { properties, .. } => Some(properties[idx].1),
+                _ => None,
+            },
+            None => match &tool.additional {
+                AdditionalProps::AllowAny => None,
+                AdditionalProps::Schema(s) => Some(*s),
+                AdditionalProps::Forbid => return,
+            },
+        };
+        let mut val_mode = TagValueMode::ColonBraceVal {
+            stack: Vec::new(),
+            expect_value_ws: Some(val_node),
+            complete: false,
+            oneof_stack: Vec::new(),
+        };
+        let program = Arc::clone(&tool.params_program);
+        match step_colon_value(&program, &mut self.next_group_id, &mut val_mode, b) {
+            ColonValStep::Continue => {
+                out.push(ToolCallThread::ColonBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    obj_stage,
+                    active_val: Some(val_mode),
+                });
+            }
+            ColonValStep::FinishedConsumed => {
+                out.push(ToolCallThread::ColonBody {
+                    tool_idx,
+                    seen_props,
+                    seen_extra,
+                    obj_stage: ColonObjStage::AfterValue,
+                    active_val: None,
+                });
+            }
+            ColonValStep::FinishedWithLookahead | ColonValStep::Reject => {}
+        }
+    }
+
+    fn step_colon_obj_after_value(
+        &mut self,
+        tool_idx: usize,
+        mut seen_props: Vec<bool>,
+        mut seen_extra: BTreeSet<String>,
+        mut obj_stage: ColonObjStage,
+        b: u8,
+        out: &mut Vec<ToolCallThread>,
+    ) {
+        let tool = &self.tools[tool_idx];
+        let all_req = xml_all_required_seen(tool, &seen_props, &seen_extra);
+        let more_keys =
+            tool.additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
+        let _ = (all_req, more_keys, &mut seen_props, &mut seen_extra);
+        let ColonObjStage::AfterValue = &mut obj_stage else {
+            return;
+        };
+        if is_json_ws(b) {
+            out.push(ToolCallThread::ColonBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                obj_stage,
+                active_val: None,
+            });
+            return;
+        }
+        if b == b'}' && all_req {
+            out.push(ToolCallThread::ColonClose { pos: 0 });
+            return;
+        }
+        if b == b',' && more_keys {
+            out.push(ToolCallThread::ColonBody {
+                tool_idx,
+                seen_props,
+                seen_extra,
+                obj_stage: ColonObjStage::AfterComma,
+                active_val: None,
+            });
         }
     }
 
