@@ -1,18 +1,20 @@
 //! GGUF weight loader for `nemotron_h_moe` backed by Fifi's shared [`GgufWeights`]
 //! and [`dequantize_into`] (supporting `Q8_0`, `Q5_0`, `IQ4_NL`, `MXFP4`, `F32`, `F16`, `BF16`).
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::path::{Path, PathBuf};
+#[cfg(any(test, not(all(feature = "native-cuda", target_os = "linux"))))]
+use std::sync::Arc;
 
+use crate::{EngError, weights::GgufLimits};
+#[cfg(any(test, not(all(feature = "native-cuda", target_os = "linux"))))]
 use crate::{
-    EngError,
     tensor::{Dtype, Tensor},
-    weights::{GgufLimits, GgufTensor, GgufWeights, check_dequantizable, dequantize_into},
+    weights::{GgufTensor, GgufWeights, check_dequantizable, dequantize_into},
 };
 
-use super::{FAMILY, NemotronHMoeSpec};
+use super::FAMILY;
+#[cfg(any(test, not(all(feature = "native-cuda", target_os = "linux"))))]
+use super::NemotronHMoeSpec;
 
 /// Maximum accepted GGUF header and single-tensor payload bounds for `nemotron_h_moe`.
 pub(crate) const LIMITS: GgufLimits = GgufLimits {
@@ -56,11 +58,13 @@ pub(crate) fn select_gguf(model_dir: &Path) -> Result<PathBuf, EngError> {
 }
 
 /// Validated `nemotron_h_moe` GGUF handle with shared on-demand tensor reading & dequantization.
+#[cfg(any(test, not(all(feature = "native-cuda", target_os = "linux"))))]
 pub(crate) struct Weights {
     pub(crate) spec: NemotronHMoeSpec,
     gguf: Arc<GgufWeights>,
 }
 
+#[cfg(any(test, not(all(feature = "native-cuda", target_os = "linux"))))]
 impl Weights {
     /// Opens a `nemotron_h_moe` GGUF file, parses its spec, and validates every expected tensor.
     pub(crate) fn open(path: &Path) -> Result<Self, EngError> {

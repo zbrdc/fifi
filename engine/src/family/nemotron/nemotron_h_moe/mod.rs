@@ -13,6 +13,7 @@
 //!   `LazyGrammar`, `bounded_context`, `spawn_engine_noted`.
 
 pub(crate) mod serve;
+#[cfg(any(test, not(all(feature = "native-cuda", target_os = "linux"))))]
 pub(crate) mod step;
 pub(crate) mod weights;
 
@@ -282,6 +283,7 @@ impl NemotronHMoeSpec {
     }
 
     /// `in_proj_dim = inner_size (z) + conv_dim (x, B, C) + num_heads (dt)`.
+    #[cfg(any(test, not(all(feature = "native-cuda", target_os = "linux"))))]
     pub(crate) fn ssm_in_dim(&self) -> usize {
         self.ssm_inner_size + self.conv_dim() + self.ssm_num_heads
     }
@@ -391,6 +393,7 @@ impl NemotronHMoeSpec {
     }
 
     /// Exact tensor name inventory expected in the GGUF file.
+    #[cfg(any(test, not(all(feature = "native-cuda", target_os = "linux"))))]
     pub(crate) fn expected_tensors(&self) -> Vec<String> {
         let mut names = vec![
             "token_embd.weight".to_owned(),
