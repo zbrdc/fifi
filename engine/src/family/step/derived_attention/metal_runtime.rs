@@ -886,12 +886,7 @@ impl QGramSlot {
             .checked_mul(self.row_bytes)
             .ok_or_else(|| bad("q capture read overflow"))?;
         let raw = self.cap_buf.read(0, bytes)?;
-        let target = if n <= MAX_Q_SAMPLES_PER_CHUNK {
-            Q_SAMPLES_PER_SMALL_CHUNK
-        } else {
-            MAX_Q_SAMPLES_PER_CHUNK
-        };
-        let samples = n.min(target);
+        let samples = n.min(Q_SAMPLES_PER_SMALL_CHUNK);
         let tri_len = self.hd * (self.hd + 1) / 2;
         if self.tri.is_empty() {
             self.tri = (0..self.hkv).map(|_| vec![0.0f64; tri_len]).collect();
@@ -935,6 +930,9 @@ impl QGramSlot {
                         idx += hd - i;
                     }
                 }
+            }
+            if self.part.iter().any(|v| !v.is_finite()) {
+                return Err(bad("overflow in f32 Q^T Q partial accumulator"));
             }
             for (dst, &src) in self.tri[kvh].iter_mut().zip(&self.part) {
                 *dst += f64::from(src);
@@ -1133,7 +1131,7 @@ impl MetalStepDerived {
                     }
                     Err(err) => {
                         eprintln!(
-                            "inference: metal derived Q^T Q capture skipped for slot {}: {err}",
+                            "inference: metal derived Q^T Q capture skipped for slot {}: {err:?}",
                             info.slot
                         );
                     }
