@@ -702,3 +702,50 @@ fn with_test_probe_rate_restores_previous_value_even_on_panic() {
     assert!(panicked.is_err());
     assert_eq!(TEST_PROBE_RATE.with(|cell| cell.get()), None);
 }
+
+#[test]
+fn anti_thrash_throttles_redundant_spills_behind_inflight_and_queued_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tier = tier(dir.path());
+    let base = key(10_000, 1);
+
+    // 1. Queued Tip covers >= 90% of a Periodic offer -> Periodic is throttled immediately.
+    assert!(tier.enqueue(held(base.clone(), Capture::Tip, Reason::Watermark, 1)));
+    let mut periodic_near = base.clone();
+    periodic_near.extend(key(500, 2));
+    assert!(!tier.enqueue(held(periodic_near, Capture::Periodic, Reason::Watermark, 2)));
+    assert_eq!(tier.counters.throttled, 1);
+    assert_eq!(tier.queued.len(), 1);
+
+    // 2. Queued Tip is still replaced by a longer Tip (even small delta) so only the newest waits.
+    let mut tip_ext = base;
+    tip_ext.extend(key(200, 3));
+    assert!(tier.enqueue(held(tip_ext.clone(), Capture::Tip, Reason::Watermark, 3)));
+    assert_eq!(tier.queued.len(), 1);
+    assert_eq!(tier.queued[0].key, tip_ext);
+
+    // 3. Once `tip_ext` enters `copying`, a tiny-delta background Tip is throttled (no 2x write),
+    //    while another tenant, `Reason::Stop`, and >= 512-token progress still enqueue.
+    tier.pump(&shape_of, 1024);
+    assert!(tier.copying.is_some());
+    assert!(tier.queued.is_empty());
+
+    let mut tip_tiny = tip_ext.clone();
+    tip_tiny.extend(key(200, 4));
+    assert!(!tier.enqueue(held(tip_tiny.clone(), Capture::Tip, Reason::Budget, 4)));
+    assert_eq!(tier.counters.throttled, 2);
+    assert!(tier.queued.is_empty());
+
+    let mut other_scope = held(tip_tiny.clone(), Capture::Tip, Reason::Budget, 4);
+    other_scope.tenant_scope = Some(std::sync::Arc::from("tenant-b"));
+    assert!(tier.enqueue(other_scope));
+    assert_eq!(tier.queued.len(), 1);
+
+    assert!(tier.enqueue(held(tip_tiny, Capture::Tip, Reason::Stop, 5)));
+    assert_eq!(tier.queued.len(), 2);
+
+    let mut tip_progress = tip_ext;
+    tip_progress.extend(key(600, 6));
+    assert!(tier.enqueue(held(tip_progress, Capture::Tip, Reason::Watermark, 6)));
+    pump_until_idle(&mut tier);
+}

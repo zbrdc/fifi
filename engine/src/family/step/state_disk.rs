@@ -1063,6 +1063,13 @@ impl StepDiskTier {
             SaveKind::Tip => Capture::Tip,
             SaveKind::Root | SaveKind::Periodic | SaveKind::Block => Capture::Periodic,
         };
+        if self
+            .disk
+            .tier
+            .would_throttle_spill(key, tenant_scope, capture, Reason::Watermark)
+        {
+            return false;
+        }
         let offer = crate::family::kv_disk::Held {
             reason: Reason::Watermark,
             slot,
@@ -1073,7 +1080,9 @@ impl StepDiskTier {
             bytes: total_bytes,
             reused_objects,
         };
-        self.disk.tier.enqueue(offer);
+        if !self.disk.tier.enqueue(offer) {
+            return false;
+        }
         self.stats.spills += 1;
         self.max_enqueued_positions = Some(
             self.max_enqueued_positions
@@ -1246,6 +1255,17 @@ impl StepDiskTier {
         if self.disk.tier.has_scoped(key, tenant_scope) {
             return false;
         }
+        let capture = match kind {
+            SaveKind::Tip => Capture::Tip,
+            SaveKind::Root | SaveKind::Periodic | SaveKind::Block => Capture::Periodic,
+        };
+        if self
+            .disk
+            .tier
+            .would_throttle_spill(key, tenant_scope, capture, Reason::Watermark)
+        {
+            return false;
+        }
         let offer = {
             let family = self.family();
             let Some(offer) = held_of(
@@ -1260,7 +1280,9 @@ impl StepDiskTier {
             };
             offer
         };
-        self.disk.tier.enqueue(offer);
+        if !self.disk.tier.enqueue(offer) {
+            return false;
+        }
         self.stats.spills += 1;
         self.max_enqueued_positions = Some(
             self.max_enqueued_positions

@@ -1066,6 +1066,34 @@ impl DiskTier {
         false
     }
 
+    fn longest_covered_prefix_len_in_scope(
+        &self,
+        key: &[u32],
+        tenant_scope: Option<&str>,
+        include_queued: bool,
+    ) -> usize {
+        let mut best = self
+            .cache
+            .longest_stored_prefix_len_in_scope(key, tenant_scope);
+        let consider = |held: &Held, best: &mut usize| {
+            if held.tenant_scope.as_deref() == tenant_scope
+                && held.key.len() <= key.len()
+                && key.starts_with(&held.key)
+            {
+                *best = (*best).max(held.key.len());
+            }
+        };
+        if let Some(copying) = self.copying.as_ref() {
+            consider(&copying.held, &mut best);
+        }
+        if include_queued {
+            for held in &self.queued {
+                consider(held, &mut best);
+            }
+        }
+        best
+    }
+
     fn should_throttle_background_spill_fields(
         &mut self,
         key: &[u32],
@@ -1094,22 +1122,18 @@ impl DiskTier {
                 return true;
             }
             // 4. >= 90% prefix overlap deduplication: skip redundant periodic writes when an
-            //    already-persisted prefix covers at least 90% of this snapshot's tokens.
-            let covered = self
-                .cache
-                .longest_stored_prefix_len_in_scope(key, tenant_scope);
+            //    already-persisted, copying, or queued prefix covers at least 90% of `key`.
+            let covered = self.longest_covered_prefix_len_in_scope(key, tenant_scope, true);
             if covered > 0 && covered.saturating_mul(10) >= key.len().saturating_mul(9) {
                 return true;
             }
         } else {
             // 5. Multi-turn tiny-delta Tip deduplication on background spills (`Watermark`/`Budget`):
-            //    skip spilling a ~500 MiB Tip mid-conversation when an already-persisted prefix on
-            //    disk already covers >= 95% of the tokens and leaves fewer than 512 uncovered tokens
-            //    (re-prefilling < 512 tokens costs < 80 ms vs > 1 s and full-entry SSD wear).
-            //    Graceful stop (`Reason::Stop`) is never throttled and always persists the latest Tip.
-            let covered = self
-                .cache
-                .longest_stored_prefix_len_in_scope(key, tenant_scope);
+            //    skip spilling a ~500 MiB Tip mid-conversation when an already-persisted or
+            //    actively-copying prefix covers >= 95% of tokens and leaves fewer than 512
+            //    uncovered tokens. Queued Tips stay excluded so a longer Tip still replaces a
+            //    shorter waiting Tip. Graceful stop (`Reason::Stop`) is never throttled.
+            let covered = self.longest_covered_prefix_len_in_scope(key, tenant_scope, false);
             let delta = key.len().saturating_sub(covered);
             if covered > 0
                 && delta < 512
@@ -1121,12 +1145,13 @@ impl DiskTier {
         false
     }
 
-    /// Adds a spill behind the copy in progress. A waiting tip that the new tip extends is dead;
-    /// a full queue drops its least valuable entry (a periodic one before a tip, oldest first),
-    /// or the offer itself when it is a periodic entry and every waiter is a tip.
-    pub(crate) fn enqueue(&mut self, offer: Held) {
+    /// Adds a spill behind the copy in progress, returning `true` when queued. A waiting tip that
+    /// the new tip extends is dead; a full queue drops its least valuable entry (a periodic one
+    /// before a tip, oldest first), or the offer itself when it is a periodic entry and every
+    /// waiter is a tip.
+    pub(crate) fn enqueue(&mut self, offer: Held) -> bool {
         if self.has_scoped(&offer.key, offer.tenant_scope.as_deref()) {
-            return;
+            return false;
         }
         if self.record_spill_throttle(
             &offer.key,
@@ -1135,7 +1160,7 @@ impl DiskTier {
             offer.reason,
             Instant::now(),
         ) {
-            return;
+            return false;
         }
         if offer.capture == Capture::Tip {
             let before = self.queued.len();
@@ -1155,12 +1180,13 @@ impl DiskTier {
                 .or_else(|| (offer.capture == Capture::Tip).then_some(0));
             let Some(at) = victim else {
                 self.counters.dropped += 1;
-                return;
+                return false;
             };
             self.queued.remove(at);
             self.counters.dropped += 1;
         }
         self.queued.push(offer);
+        true
     }
 }
 
