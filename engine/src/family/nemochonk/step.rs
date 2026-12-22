@@ -679,7 +679,7 @@ impl TokenStepper for Step {
 
 /// Serving stepper selecting the shared CUDA 13.0 path or the host CPU rollback/checkpoint step.
 pub(crate) enum ServeStep {
-    Cpu(Step),
+    Cpu(Box<Step>),
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     Cuda(Box<super::cuda_step::CudaStep>),
 }
@@ -693,7 +693,9 @@ impl ServeStep {
                 limit as usize,
             )?)));
         }
-        Ok(Self::Cpu(Step::open_for_serve(weights, cuda, limit)?))
+        Ok(Self::Cpu(Box::new(Step::open_for_serve(
+            weights, cuda, limit,
+        )?)))
     }
 
     pub(crate) fn geometry(&self) -> &Geometry {
