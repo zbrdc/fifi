@@ -294,13 +294,25 @@ impl<'a> WideCall<'a> {
         code_stride_blocks: usize,
         scale_stride_blocks: usize,
     ) -> Result<Self, EngError> {
-        const BLOCK_TOKENS: usize = 128;
+        use crate::kernels::cuda::resident::kv8_block_table::{
+            KV8_BT_BLOCK_TOKENS, KV8_BT_MAX_BLOCKS,
+        };
+        if code_stride_blocks == 0
+            || scale_stride_blocks == 0
+            || code_stride_blocks > KV8_BT_MAX_BLOCKS
+            || scale_stride_blocks > KV8_BT_MAX_BLOCKS
+        {
+            return Err(rule(
+                "wide stride",
+                "code/scale stride blocks must be in 1..=KV8_BT_MAX_BLOCKS",
+            ));
+        }
         let code_stride = code_stride_blocks
-            .checked_mul(BLOCK_TOKENS)
+            .checked_mul(KV8_BT_BLOCK_TOKENS)
             .and_then(|c| c.checked_mul(CPF_ATTN_WIDE_HEAD_DIM))
             .ok_or_else(|| rule("wide stride", "code head stride overflow"))?;
         let scale_stride = scale_stride_blocks
-            .checked_mul(BLOCK_TOKENS)
+            .checked_mul(KV8_BT_BLOCK_TOKENS)
             .and_then(|c| c.checked_mul(CPF_ATTN_WIDE_HEAD_DIM / 32))
             .and_then(|c| c.checked_mul(2))
             .ok_or_else(|| rule("wide stride", "scale head stride overflow"))?;
@@ -454,6 +466,19 @@ impl WideAttention {
             view.payload = codes.slice(0, extents.payload_bytes)?;
             view.scales = Some(scales.slice(0, extents.scale_bytes.unwrap_or(0))?);
         } else if let Some([code_stride, scale_stride]) = head_strides {
+            let min_code_stride = cells
+                .checked_mul(CPF_ATTN_WIDE_HEAD_DIM)
+                .ok_or_else(|| rule("wide stride", "minimum code stride overflow"))?;
+            let min_scale_stride = cells
+                .checked_mul(CPF_ATTN_WIDE_HEAD_DIM / 32)
+                .and_then(|c| c.checked_mul(2))
+                .ok_or_else(|| rule("wide stride", "minimum scale stride overflow"))?;
+            if code_stride < min_code_stride || scale_stride < min_scale_stride {
+                return Err(rule(
+                    "wide stride",
+                    "explicit head stride is smaller than cells",
+                ));
+            }
             view.layout.payload_strides.head_stride_bytes = code_stride;
             if let Some(plane) = view.layout.scales.as_mut() {
                 plane.strides.head_stride_bytes = scale_stride;

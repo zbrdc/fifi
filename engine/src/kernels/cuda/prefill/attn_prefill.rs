@@ -689,6 +689,15 @@ pub(crate) fn kv8_slab_views<'b>(
             "paged prefill Q8 views require HeadMajor layout",
         ));
     }
+    if shape.total_blocks == 0
+        || shape.code_stride_blocks < shape.total_blocks
+        || shape.scale_stride_blocks < shape.total_blocks
+    {
+        return Err(rule(
+            "slab stride",
+            "HeadMajor slab requires total_blocks >= 1 and code/scale strides >= total_blocks",
+        ));
+    }
     let hd = shape.head_dim;
     if hd == 0 || !hd.is_multiple_of(32) {
         return Err(rule(
@@ -696,7 +705,7 @@ pub(crate) fn kv8_slab_views<'b>(
             "paged prefill Q8 views require non-zero head_dim divisible by 32",
         ));
     }
-    let cells = shape
+    let _cells = shape
         .total_blocks
         .checked_mul(KV8_BT_BLOCK_TOKENS)
         .ok_or_else(|| rule("slab cells", "total_blocks * block_tokens overflow"))?;
@@ -705,21 +714,48 @@ pub(crate) fn kv8_slab_views<'b>(
         .checked_mul(KV8_BT_BLOCK_TOKENS)
         .and_then(|c| c.checked_mul(hd))
         .ok_or_else(|| rule("slab stride", "code head stride overflow"))?;
+    let groups = hd / 32;
+    let scale_time_stride = groups
+        .checked_mul(2)
+        .ok_or_else(|| rule("slab stride", "scale time stride overflow"))?;
     let scale_head_stride = shape
         .scale_stride_blocks
         .checked_mul(KV8_BT_BLOCK_TOKENS)
-        .and_then(|c| c.checked_mul(hd / 32))
-        .and_then(|c| c.checked_mul(2))
+        .and_then(|c| c.checked_mul(scale_time_stride))
         .ok_or_else(|| rule("slab stride", "scale head stride overflow"))?;
-    let mut k = kv8_plane_view(slab.k_codes, slab.k_scales, cells, hd);
-    let mut v = kv8_plane_view(slab.v_codes, slab.v_scales, cells, hd);
-    for view in [&mut k, &mut v] {
-        view.layout.payload_strides.head_stride_bytes = code_head_stride;
-        if let Some(scales) = view.layout.scales.as_mut() {
-            scales.strides.head_stride_bytes = scale_head_stride;
-        }
-    }
-    Ok([k, v])
+    let layout = AttnKvLayout {
+        storage: AttnKvStorage::Q8Affine {
+            group_size: 32,
+            signed: true,
+        },
+        payload_strides: AttnStrides {
+            time_stride_bytes: hd,
+            head_stride_bytes: code_head_stride,
+        },
+        scales: Some(AttnScalarLayout {
+            dtype: Dtype::F16,
+            strides: AttnStrides {
+                time_stride_bytes: scale_time_stride,
+                head_stride_bytes: scale_head_stride,
+            },
+            group_stride_bytes: 2,
+        }),
+        bias: None,
+    };
+    Ok([
+        AttnKvView {
+            layout,
+            payload: slab.k_codes,
+            scales: Some(slab.k_scales),
+            bias: None,
+        },
+        AttnKvView {
+            layout,
+            payload: slab.v_codes,
+            scales: Some(slab.v_scales),
+            bias: None,
+        },
+    ])
 }
 
 fn check_storage(storage: AttnKvStorage, dim: usize) -> Result<(), EngError> {

@@ -247,21 +247,25 @@ pub(crate) struct CowKvGeometry {
 
 impl CowKvGeometry {
     /// Returns `true` iff this geometry maps directly onto `kv8_block_table.cu`
-    /// (`G in {4, 8, 16}` at `D = 128`, `G in {4, 8}` at `D = 256`, `Int8G32`, untransformed or
-    /// `FWHT_Q8_D256` at `D = 256`). Kept locked to `kv8_bt_supports_attn_geom` by contract test.
+    /// (`G in {4, 8, 16}` at `D = 128`, `G in {4, 8}` at `D = 256`, `Int8G32`, `heads_kv in 1..=64`,
+    /// untransformed or `FWHT_Q8_D256` at `D = 256`). Kept locked to `kv8_bt_supports_attn_geom` by
+    /// contract test.
     pub(crate) fn is_supported(&self) -> bool {
         let tx_ok = match self.kv_transform {
             KvTransformMeta::NONE => true,
             KvTransformMeta::FWHT_Q8_D256 => self.head_dim == 256,
             _ => false,
         };
+        if self.heads_kv == 0 || self.heads_kv > 64 {
+            return false;
+        }
         let geom_ok = (self.head_dim == 128
             && (self.heads_q == 4 * self.heads_kv
                 || self.heads_q == 8 * self.heads_kv
                 || self.heads_q == 16 * self.heads_kv))
             || (self.head_dim == 256
                 && (self.heads_q == 4 * self.heads_kv || self.heads_q == 8 * self.heads_kv));
-        self.q8_kv && self.attend_slots > 0 && self.heads_kv > 0 && geom_ok && tx_ok
+        self.q8_kv && self.attend_slots > 0 && geom_ok && tx_ok
     }
 
     /// Authoritative [`KvBlockReprDesc`] derived from [`KvFormat`] and this pool's geometry
@@ -1801,8 +1805,6 @@ mod cuda {
         }
     }
 
-    /// Borrowed per-visit GPU CoW dispatch view carried inside [`attend::Q8Attend`].
-    #[derive(Clone, Copy)]
     /// Machine-readable reason why `StepCowAttend::attend_hot_paged_or_fallback` fell back from
     /// tensor-core `attn_prefill_paged` to scalar `kv8_bt_prefill`.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1837,6 +1839,8 @@ mod cuda {
         PAGED_TC_FALLBACKS[reason as usize].load(Ordering::Relaxed)
     }
 
+    /// Borrowed per-visit GPU CoW dispatch view carried inside [`attend::Q8Attend`].
+    #[derive(Clone, Copy)]
     pub(crate) struct StepCowAttend<'a> {
         pub(crate) pool: &'a RefCell<GpuKvBlockPool>,
         pub(crate) handle: &'a GpuKvSequenceHandle,
@@ -3778,29 +3782,32 @@ mod tests {
         };
         assert!(d128_g16.is_supported());
 
-        // Exhaustive contract parity with kv8_bt_supports_attn_geom across (D, G).
+        // Exhaustive contract parity with kv8_bt_supports_attn_geom across (D, G, heads_kv bounds).
         #[cfg(feature = "native-cuda")]
-        for hd in [64usize, 128, 256, 512] {
-            for g in [1usize, 2, 3, 4, 8, 12, 16, 32] {
-                let geom = CowKvGeometry {
-                    heads_q: g * 2,
-                    heads_kv: 2,
-                    head_dim: hd,
-                    q8_kv: true,
-                    attend_slots: 1,
-                    kv_transform: KvTransformMeta::NONE,
-                };
-                let want = (hd == 128 || hd == 256)
-                    && crate::kernels::cuda::resident::kv8_block_table::kv8_bt_supports_attn_geom(
-                        geom.heads_q,
-                        geom.heads_kv,
-                        hd,
+        for hkv in [0usize, 1, 2, 64, 65, usize::MAX] {
+            for hd in [64usize, 128, 256, 512] {
+                for g in [1usize, 2, 3, 4, 8, 12, 16, 32] {
+                    let Some(hq) = hkv.checked_mul(g) else {
+                        continue;
+                    };
+                    let geom = CowKvGeometry {
+                        heads_q: hq,
+                        heads_kv: hkv,
+                        head_dim: hd,
+                        q8_kv: true,
+                        attend_slots: 1,
+                        kv_transform: KvTransformMeta::NONE,
+                    };
+                    let want = (hd == 128 || hd == 256)
+                        && crate::kernels::cuda::resident::kv8_block_table::kv8_bt_supports_attn_geom(
+                            hq, hkv, hd,
+                        );
+                    assert_eq!(
+                        geom.is_supported(),
+                        want,
+                        "CowKvGeometry::is_supported drifted from kv8_bt_supports_attn_geom at hkv={hkv} hd={hd} g={g}"
                     );
-                assert_eq!(
-                    geom.is_supported(),
-                    want,
-                    "CowKvGeometry::is_supported drifted from kv8_bt_supports_attn_geom at hd={hd} g={g}"
-                );
+                }
             }
         }
 
@@ -5840,6 +5847,7 @@ mod tests {
                     .expect("d128 paged supported query"),
                 "{label}: expected D=128 paged FA2 support on CUDA test device"
             );
+            // Exact delta assertions require serialized CUDA execution (`--test-threads=1`).
             let routes_before = cuda::paged_tc_route_count();
             let fb_small_before =
                 cuda::paged_tc_fallback_count(cuda::PagedTcFallbackReason::PartWorkspaceTooSmall);
@@ -5930,7 +5938,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
-        use std::sync::atomic::{AtomicU64, Ordering};
 
         if !device_present("cuda_unified_kv_cow_dormant_honeycomb_direct_io_parity_and_metrics") {
             return;
