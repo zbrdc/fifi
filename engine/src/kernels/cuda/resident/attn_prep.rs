@@ -665,13 +665,6 @@ impl CudaContext {
     /// hold the full `shape.rows` f32 cache and are written at `[*pos + t]`, keeping CUDA graph
     /// capture position-independent. Reuses `check_rows_shape`, so shape errors carry the
     /// `attn_prep_rows:` prefix.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "shared device-indexed f32 cache entry adopted by Flash-Next graph capture"
-        )
-    )]
     pub(crate) fn attn_prep_f32_cache(
         &self,
         stream: &DeviceStream,

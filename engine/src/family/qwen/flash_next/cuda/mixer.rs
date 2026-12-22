@@ -12,10 +12,10 @@
 //!
 //! QSA: `q|gate`, `k`, `v` and the indexer projection, `attn_prep` (q and k norms, rope, the fp16
 //! K/V append), the indexer (pooled keys, scores, selection of the best blocks), the gated sparse
-//! attention over the selected blocks and the open tail, the output projection. Every QSA kernel
-//! reads the position from the device word of the step parameters. The DeltaNet scan does not: it
-//! takes its start position from the host launch, so only the QSA half of a layer is
-//! position-independent.
+//! attention over the selected blocks and the open tail, the output projection. For single-token
+//! decode (`m == 1`), both QSA (including `f32` cache) and DeltaNet read the position from the
+//! device word of the step parameters, making the full mixer position-independent for CUDA graph
+//! capture; multi-row prefill (`m > 1`) keeps the routed chunk-parallel WY DeltaNet scan.
 #![cfg_attr(not(test), allow(dead_code, reason = "staged for the executor"))]
 
 use super::{
@@ -49,6 +49,44 @@ fn head<'r>(range: &DeviceRange<'r>, bytes: usize) -> Result<DeviceRange<'r>, En
 
 impl FlashStep<'_> {
     /// The mixer of `layer` for `m` rows at `pos`.
+    fn run_gdn_scan(
+        &self,
+        layer: usize,
+        shape: ScanShape,
+        need: crate::kernels::cuda::prefill::gdn_scan_seq::ScanBytes,
+        conv: &DeviceRange<'_>,
+        proj: &DeviceRange<'_>,
+        o_out: &DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let rec = self.state_slot(StateSlot::DeltaRec(layer))?;
+        let (a, dt_bias, norm_w) = (
+            self.float(&layer_name(layer, "linear_attn.A_log"))?,
+            self.float(&layer_name(layer, "linear_attn.dt_bias"))?,
+            self.float(&layer_name(layer, "linear_attn.norm.weight"))?,
+        );
+        let call = GdnScanSeqCall {
+            shape,
+            eps: GDN_SCAN_EPS,
+            conv: head(conv, need.conv)?,
+            proj: head(proj, need.proj)?,
+            weights: ScanWeights {
+                a: head(&a, need.a)?,
+                dt_bias: head(&dt_bias, need.dt_bias)?,
+                norm_w: head(&norm_w, need.norm_w)?,
+            },
+            state: head(&rec, need.state)?,
+            o_out: head(o_out, need.o_out)?,
+            status: None,
+        };
+        if shape.m == 1 {
+            self.ctx
+                .gdn_scan_seq_form_dev_pos(&self.stream, call, self.pos_word()?, self.gdn_form)
+        } else {
+            self.ctx
+                .gdn_scan_seq_form(&self.stream, call, self.gdn_form)
+        }
+    }
+
     pub(super) fn mixer(&self, layer: usize, pos: usize, m: usize) -> Result<(), EngError> {
         match self.geometry.layers.get(layer) {
             Some(AttentionKind::DeltaNet) => self.delta_mixer(layer, pos, m),
@@ -154,31 +192,8 @@ impl FlashStep<'_> {
             alpha_off,
         };
         let need = scan_bytes(shape)?;
-        let rec = self.state_slot(StateSlot::DeltaRec(layer))?;
         let core = self.slot(Slot::DeltaCore)?;
-        let (a, dt_bias, norm_w) = (
-            self.float(&at("linear_attn.A_log"))?,
-            self.float(&at("linear_attn.dt_bias"))?,
-            self.float(&at("linear_attn.norm.weight"))?,
-        );
-        self.ctx.gdn_scan_seq_form(
-            &self.stream,
-            GdnScanSeqCall {
-                shape,
-                eps: GDN_SCAN_EPS,
-                conv: head(&conv_out, need.conv)?,
-                proj: head(&row, need.proj)?,
-                weights: ScanWeights {
-                    a: head(&a, need.a)?,
-                    dt_bias: head(&dt_bias, need.dt_bias)?,
-                    norm_w: head(&norm_w, need.norm_w)?,
-                },
-                state: head(&rec, need.state)?,
-                o_out: head(&core, need.o_out)?,
-                status: None,
-            },
-            self.gdn_form,
-        )?;
+        self.run_gdn_scan(layer, shape, need, &conv_out, &row, &core)?;
 
         let out_name = at("linear_attn.out_proj");
         let projection_input = match self.weights.get(&out_name) {
@@ -294,12 +309,8 @@ impl FlashStep<'_> {
         let k_norm = self.float(&at("self_attn.k_norm.weight"))?;
         self.mark(Phases::QsaCore.index());
         if self.qsa_cache_f32 {
-            // The f32 rows entry writes its m rows from the start of the range it is given, so
-            // each range is the plane from this step's position, in bytes. The slots live in one
-            // arena: a buffer range counts from the arena, so each starts at its slot's offset.
-            let plane_row = qsa.heads_kv * qsa.head_dim * std::mem::size_of::<f32>();
-            let (start, len) = (pos * plane_row, m * plane_row);
-            self.ctx.attn_prep_rows(
+            // Device-indexed full f32 cache: writes at `[*pos + t]` without baking `pos` into the range.
+            self.ctx.attn_prep_f32_cache(
                 &self.stream,
                 AttnPrepRowsCall {
                     shape,
@@ -307,8 +318,8 @@ impl FlashStep<'_> {
                     admit_pos: pos,
                     proj: row,
                     norms: Some((q_norm, k_norm)),
-                    k_rows: k_cache.buffer().range(k_cache.offset() + start, len)?,
-                    v_rows: v_cache.buffer().range(v_cache.offset() + start, len)?,
+                    k_rows: k_cache,
+                    v_rows: v_cache,
                     q,
                     pos: self.pos_word()?,
                     status: self.status_word()?,
@@ -585,38 +596,14 @@ impl FlashStep<'_> {
         for (r, &pos) in positions.iter().enumerate() {
             self.swap_state_part(parts[r]);
             let result = (|| -> Result<(), EngError> {
-                let (a, dt_bias, norm_w) = (
-                    self.float(&at("linear_attn.A_log"))?,
-                    self.float(&at("linear_attn.dt_bias"))?,
-                    self.float(&at("linear_attn.norm.weight"))?,
-                );
                 let proj_row = self.slot_row(Slot::DeltaProj, r, ld)?;
                 let conv_out_row = self.slot_row(Slot::DeltaConv, r, delta.conv_dim)?;
                 let shape = ScanShape {
                     p0: i64::try_from(pos).map_err(|_| refuse("position overflows".into()))?,
                     ..scan_shape
                 };
-                let rec = self.state_slot(StateSlot::DeltaRec(layer))?;
                 let core_row = self.slot_row(Slot::DeltaCore, r, delta.value_width())?;
-                let need = scan_need;
-                self.ctx.gdn_scan_seq_form(
-                    &self.stream,
-                    GdnScanSeqCall {
-                        shape,
-                        eps: GDN_SCAN_EPS,
-                        conv: head(&conv_out_row, need.conv)?,
-                        proj: head(&proj_row, need.proj)?,
-                        weights: ScanWeights {
-                            a: head(&a, need.a)?,
-                            dt_bias: head(&dt_bias, need.dt_bias)?,
-                            norm_w: head(&norm_w, need.norm_w)?,
-                        },
-                        state: head(&rec, need.state)?,
-                        o_out: head(&core_row, need.o_out)?,
-                        status: None,
-                    },
-                    self.gdn_form,
-                )
+                self.run_gdn_scan(layer, shape, scan_need, &conv_out_row, &proj_row, &core_row)
             })();
             self.swap_state_part(parts[r]);
             result?;
@@ -759,9 +746,7 @@ impl FlashStep<'_> {
                 let k_cache = self.state_slot(StateSlot::QsaK(layer))?;
                 let v_cache = self.state_slot(StateSlot::QsaV(layer))?;
                 if self.qsa_cache_f32 {
-                    let plane_row = qsa.heads_kv * qsa.head_dim * size_of::<f32>();
-                    let (start, len) = (pos * plane_row, plane_row);
-                    self.ctx.attn_prep_rows(
+                    self.ctx.attn_prep_f32_cache(
                         &self.stream,
                         AttnPrepRowsCall {
                             shape,
@@ -769,8 +754,8 @@ impl FlashStep<'_> {
                             admit_pos: pos,
                             proj: proj_attn,
                             norms: Some((q_norm, k_norm)),
-                            k_rows: k_cache.buffer().range(k_cache.offset() + start, len)?,
-                            v_rows: v_cache.buffer().range(v_cache.offset() + start, len)?,
+                            k_rows: k_cache,
+                            v_rows: v_cache,
                             q: q_row,
                             pos: self.pos_word()?,
                             status: self.status_word()?,
