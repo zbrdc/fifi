@@ -2355,7 +2355,7 @@ DEFINE_PREFILL_GQA(derived_k2v1_attn_prefill_gqa8_exact_d128, 8u, true, 128u)
 //   dynamic scaling for w_k_h (zero overflow/underflow) on hardware simdgroup_half8x8 AMX.
 // - Keeps w_k in half8x8 registers and O accumulators in float8x8 registers (zero acc_u SMEM
 //   round-trips across KV tiles), running all 8 warps on S[16][32], softmax, and O[16][128].
-// - SMEM: 26,672 B (< 32 KiB) for 256 threads (8 simdgroups).
+// - SMEM: 26,608 B (< 32 KiB) for 256 threads (8 simdgroups).
 struct PrefillQt16Smem {
   float s_sh[16][32];     // 2,048 B
   float off_k[128];       //   512 B
@@ -2381,10 +2381,10 @@ struct PrefillQt16Smem {
   atomic_uint v_active_s;
   atomic_uint k_all_b4_s;
   atomic_uint v_all_b4_s;
-  // Offset 5,168 B (16-byte aligned: 5168 / 16 = 323).
+  // Offset 5,104 B (16-byte aligned: 5104 / 16 = 319).
   float o_sh[16][128];    // 8,192 B (Phase 0: Q[16][128]; Phase 2a: stored o_acc)
   half kv_h[32][128];     // 8,192 B (Phase 0/2b: float[16][128] w_k / shifted_v; Phase 1: K/V)
-  half w_k_h[16][128];    // 4,096 B (Phase 0/2b: float red[8][128]; Phase 0->1: w_k_h)
+  half w_k_h[16][128];    // 4,096 B (Phase 0/2b: float red[8][128]; Phase 0->1: w_k hi/lo)
   half p_sh[16][32];      // 1,024 B (Phase 1: P * gain)
 };
 
@@ -2645,7 +2645,8 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
       sm.beta_s[t] = 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // Pack wk_f into sm.w_k_h[16][128] (red is dead after the loop barrier above).
+    // Pack wk_f into two half slices (hi + lo, ~22-bit mantissa) reusing sm.w_k_h (0 extra SMEM)
+    // so S[16][32] = (w_k_hi + w_k_lo) @ K_u^T preserves FP32 accuracy on hardware half8x8 AMX.
     for (uint i = tid; i < QT * D; i += kThreads) {
       const uint t = i >> 7u;
       const uint c = i & 127u;
@@ -2661,12 +2662,26 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
       return;
     }
 
-    // Load w_k_h into half8x8 registers once per page; keep O accumulators in float8x8 registers.
-    simdgroup_half8x8 w_k_reg[16];
+    simdgroup_half8x8 w_k_hi[16];
+    simdgroup_half8x8 w_k_lo[16];
+#pragma unroll
+    for (uint kk = 0u; kk < 16u; ++kk) {
+      simdgroup_load(w_k_hi[kk], &sm.w_k_h[r_warp][kk * 8u], D, ulong2(0, 0), false);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < QT * D; i += kThreads) {
+      const uint t = i >> 7u;
+      const uint c = i & 127u;
+      const float inv_s = (sm.w_scale[t] > 0.0f) ? (1.0f / sm.w_scale[t]) : 0.0f;
+      const float ws = wk_f[i] * inv_s;
+      const float wl_f = ws - float(half(ws));
+      sm.w_k_h[t][c] = half(wl_f);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     simdgroup_float8x8 o_acc[kDTiles];
 #pragma unroll
     for (uint kk = 0u; kk < 16u; ++kk) {
-      simdgroup_load(w_k_reg[kk], &sm.w_k_h[r_warp][kk * 8u], D, ulong2(0, 0), false);
+      simdgroup_load(w_k_lo[kk], &sm.w_k_h[r_warp][kk * 8u], D, ulong2(0, 0), false);
     }
 #pragma unroll
     for (uint jt = 0u; jt < kDTiles; ++jt) {
@@ -2708,14 +2723,18 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      // S[16][32] = w_k_reg[16][128] @ kv_h[32][128]^T across all 8 simdgroups.
+      // S[16][32] = (w_k_hi + w_k_lo) @ kv_h[32][128]^T across all 8 simdgroups (22-bit precision).
       simdgroup_float8x8 S = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      simdgroup_float8x8 S_lo = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 #pragma unroll
       for (uint kk = 0u; kk < 16u; ++kk) {
         simdgroup_half8x8 B;
         simdgroup_load(B, &sm.kv_h[s_col][kk * 8u], D, ulong2(0, 0), true);
-        simdgroup_multiply_accumulate(S, w_k_reg[kk], B, S);
+        simdgroup_multiply_accumulate(S, w_k_hi[kk], B, S);
+        simdgroup_multiply_accumulate(S_lo, w_k_lo[kk], B, S_lo);
       }
+      S.thread_elements()[0] += S_lo.thread_elements()[0];
+      S.thread_elements()[1] += S_lo.thread_elements()[1];
       simdgroup_store(S, &sm.s_sh[r_warp][s_col], KT);
       if (tid < KT) {
         device const uint *vr_g = vp + size_t(row_base + tid) * size_t(p.v_row_words);
