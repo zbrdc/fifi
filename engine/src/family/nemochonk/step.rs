@@ -112,24 +112,9 @@ impl Step {
 
     pub(crate) fn open_for_serve(
         weights: Weights,
-        cuda: bool,
-        limit: u32,
+        _cuda: bool,
+        _limit: u32,
     ) -> Result<Self, EngError> {
-        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        if cuda {
-            crate::family::mem::require_discrete_cuda_host(
-                crate::family::mem::is_integrated_uma_host(),
-            )?;
-            let state_bytes = state_bytes_at(weights.geometry(), limit as usize);
-            let projector = weights.cuda_projector(state_bytes)?;
-            let state = ModelState::new(weights.geometry());
-            return Ok(Self {
-                weights,
-                projector,
-                state,
-            });
-        }
-        let _ = (cuda, limit);
         Ok(Self::open(weights))
     }
 
@@ -440,43 +425,31 @@ impl Step {
                             selected_rows.push(selected);
                             latents.push(latent);
                         }
-                        let routed_rows = match projector.moe_routed_batch(
-                            moe.expert_slot,
-                            &selected_rows,
-                            &latents,
-                            clamped_relu2,
-                        )? {
-                            Some(rows) => rows,
-                            None => {
-                                let mut rows = Vec::with_capacity(tokens.len());
-                                for (selected, latent) in selected_rows.iter().zip(&latents) {
-                                    let mut routed = vec![0.0f32; geometry.latent];
-                                    for &(expert, weight) in selected {
-                                        let slices = weights
-                                            .expert_index()
-                                            .slices(moe.expert_slot, expert)?;
-                                        let mut up = projector.expert_slice_linear(
-                                            &slices.up,
-                                            geometry.expert_ff,
-                                            geometry.latent,
-                                            latent,
-                                        )?;
-                                        clamped_relu2(&mut up);
-                                        let down = projector.expert_slice_linear(
-                                            &slices.down,
-                                            geometry.latent,
-                                            geometry.expert_ff,
-                                            &up,
-                                        )?;
-                                        for (acc, value) in routed.iter_mut().zip(down) {
-                                            *acc += weight * value;
-                                        }
-                                    }
-                                    rows.push(routed);
+                        let mut routed_rows = Vec::with_capacity(tokens.len());
+                        for (selected, latent) in selected_rows.iter().zip(&latents) {
+                            let mut routed = vec![0.0f32; geometry.latent];
+                            for &(expert, weight) in selected {
+                                let slices =
+                                    weights.expert_index().slices(moe.expert_slot, expert)?;
+                                let mut up = projector.expert_slice_linear(
+                                    &slices.up,
+                                    geometry.expert_ff,
+                                    geometry.latent,
+                                    latent,
+                                )?;
+                                clamped_relu2(&mut up);
+                                let down = projector.expert_slice_linear(
+                                    &slices.down,
+                                    geometry.latent,
+                                    geometry.expert_ff,
+                                    &up,
+                                )?;
+                                for (acc, value) in routed.iter_mut().zip(down) {
+                                    *acc += weight * value;
                                 }
-                                rows
                             }
-                        };
+                            routed_rows.push(routed);
+                        }
                         for ((streams, ffn_input), routed) in
                             streams_by_row.iter_mut().zip(&ffn_inputs).zip(&routed_rows)
                         {
@@ -1149,32 +1122,26 @@ fn moe_step(
             "nemochonk: latent down projection width differs from geometry".into(),
         ));
     }
-    let routed = match projector.moe_routed(moe.expert_slot, &selected, &latent, clamped_relu2)? {
-        Some(routed) => routed,
-        None => {
-            let mut routed = vec![0.0f32; geometry.latent];
-            for &(expert, weight) in &selected {
-                let slices = weights.expert_index().slices(moe.expert_slot, expert)?;
-                let mut up = projector.expert_slice_linear(
-                    &slices.up,
-                    geometry.expert_ff,
-                    geometry.latent,
-                    &latent,
-                )?;
-                clamped_relu2(&mut up);
-                let down = projector.expert_slice_linear(
-                    &slices.down,
-                    geometry.latent,
-                    geometry.expert_ff,
-                    &up,
-                )?;
-                for (acc, value) in routed.iter_mut().zip(down) {
-                    *acc += weight * value;
-                }
-            }
-            routed
+    let mut routed = vec![0.0f32; geometry.latent];
+    for &(expert, weight) in &selected {
+        let slices = weights.expert_index().slices(moe.expert_slot, expert)?;
+        let mut up = projector.expert_slice_linear(
+            &slices.up,
+            geometry.expert_ff,
+            geometry.latent,
+            &latent,
+        )?;
+        clamped_relu2(&mut up);
+        let down = projector.expert_slice_linear(
+            &slices.down,
+            geometry.latent,
+            geometry.expert_ff,
+            &up,
+        )?;
+        for (acc, value) in routed.iter_mut().zip(down) {
+            *acc += weight * value;
         }
-    };
+    }
     let routed_norm = rms_plain(&routed, &moe.routed_norm, geometry.eps)?;
     let routed_up = projector.linear(&moe.latent_up, &routed_norm)?;
 

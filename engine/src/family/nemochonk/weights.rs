@@ -553,39 +553,6 @@ impl Weights {
     pub(crate) fn projector(&self) -> NemoProjector {
         NemoProjector::new(self.gguf.clone(), self.checkpoint.clone())
     }
-
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    pub(crate) fn cuda_projector(&self, state_bytes: u64) -> Result<NemoProjector, EngError> {
-        let gguf = self.gguf.clone().ok_or_else(|| {
-            EngError::Checkpoint("nemochonk cuda: a checkpoint backend has no CUDA path".into())
-        })?;
-        let NemoExpertIndex::Gguf(expert_index) = &self.expert_index else {
-            return Err(EngError::Checkpoint(
-                "nemochonk cuda: a checkpoint backend has no CUDA path".into(),
-            ));
-        };
-        let mut dense_names = self.cuda_dense_names();
-        dense_names.sort();
-        dense_names.dedup();
-        NemoProjector::new_cuda(
-            gguf,
-            expert_index.clone(),
-            dense_names,
-            self.geometry.expert_ff,
-            self.geometry.latent,
-            self.geometry.experts,
-            self.geometry.top_k,
-            state_bytes,
-        )
-    }
-
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    fn cuda_dense_names(&self) -> Vec<String> {
-        let Some(gguf) = self.gguf.as_ref() else {
-            return Vec::new();
-        };
-        crate::family::project::nemo::cuda_dense_names_for(gguf.header(), &self.geometry)
-    }
 }
 
 /// Validates everything admission needs without reading tensor payloads or
