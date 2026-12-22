@@ -1912,6 +1912,14 @@ impl CompactedExpertStore {
         let activation = match join {
             ffn::Join::Swiglu => ExpertActivation::Swiglu,
             ffn::Join::Situ { beta, linear_beta } => ExpertActivation::Situ { beta, linear_beta },
+            ffn::Join::ClampedRelu2 { clamp } => {
+                if !clamp.is_finite() {
+                    return Err(EngError::BadRequest(
+                        "expert_store: ClampedRelu2 clamp must be finite".into(),
+                    ));
+                }
+                ExpertActivation::ClampedRelu2 { clamp }
+            }
             ffn::Join::GeluTanh => {
                 return Err(EngError::BadRequest(
                     "the expert store has no GELU-tanh expert activation".to_owned(),

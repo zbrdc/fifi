@@ -17,6 +17,13 @@ pub(crate) enum Join {
     Situ { beta: f32, linear_beta: f32 },
     /// `gelu_tanh(gate) * up`. The gate and up rows sit in their own buffers.
     GeluTanh,
+    /// Ungated tanh-clamped squared ReLU (`clamp <= 0.0` runs unclamped `relu2`; propagates NaN).
+    /// Used through [`ungated`] and `ExpertActivation::ClampedRelu2`.
+    #[allow(
+        dead_code,
+        reason = "shared ungated ClampedRelu2 activation wired by Slice 2C"
+    )]
+    ClampedRelu2 { clamp: f32 },
 }
 
 pub(crate) struct Weights<'w, D: Device = DefaultDevice> {
@@ -104,6 +111,37 @@ pub(crate) fn gated<D: Device>(
     io.project(weights.down, scratch.act, out, n)
 }
 
+/// Runs an ungated `down(clamped_relu2(up(x)))` block over `n` rows of `x` into `out`.
+/// `up_buf` and `act.f32` must be distinct buffers (`BlockOp::clamped_relu2` checks disjointness).
+#[allow(
+    dead_code,
+    clippy::too_many_arguments,
+    reason = "shared ungated ClampedRelu2 FFN wired by Slice 2C"
+)]
+pub(crate) fn ungated<D: Device>(
+    io: &StepIo<'_, D>,
+    up: &D::Weight,
+    down: &D::Weight,
+    x: Rows<'_, D>,
+    n: usize,
+    clamp: f32,
+    up_buf: &D::Buffer,
+    act: Rows<'_, D>,
+    out: &D::Buffer,
+) -> Result<(), EngError> {
+    let width = D::weight_rows(up);
+    if n == 0 || width == 0 || !clamp.is_finite() || act.f32.is_none() {
+        return Err(EngError::BadRequest(format!(
+            "{}: ungated ClampedRelu2 requires n >= 1, width >= 1, finite clamp, and f32 act buffer",
+            io.family
+        )));
+    }
+    let reads_q8 = io.reads_q8(down, act, n);
+    io.project_into(up, x, n, Out::packed(up_buf, n, width)?)?;
+    D::clamped_relu2_act(io, n, width, clamp, up_buf, act, reads_q8)?;
+    io.project(down, act, out, n)
+}
+
 /// Joins `n` gate and up rows of `width` values into the joined rows of `scratch`. `q8_rows` says
 /// whether a reader needs the q8_1 rows of a swiglu (the SiTU kernel always writes them).
 pub(crate) fn joined<D: Device>(
@@ -117,5 +155,9 @@ pub(crate) fn joined<D: Device>(
         Join::Swiglu => D::swiglu_join(io, n, width, scratch, q8_rows),
         Join::Situ { beta, linear_beta } => D::situ_join(io, n, width, beta, linear_beta, scratch),
         Join::GeluTanh => D::gelu_tanh_join(io, n, width, scratch, q8_rows),
+        Join::ClampedRelu2 { .. } => Err(EngError::BadRequest(format!(
+            "{}: ClampedRelu2 is ungated; call ffn::ungated",
+            io.family
+        ))),
     }
 }

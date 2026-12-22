@@ -368,6 +368,23 @@ pub(crate) trait Device: Copy + 'static {
         scratch: ffn::Scratch<'_, Self>,
     ) -> Result<(), EngError>;
 
+    /// Applies ungated tanh-clamped squared ReLU (`clamp <= 0.0` runs unclamped `relu2`) to `n`
+    /// packed rows of `width` floats, writing `act.f32` and optionally `act.q8`.
+    fn clamped_relu2_act(
+        io: &StepIo<'_, Self>,
+        _n: usize,
+        _width: usize,
+        _clamp: f32,
+        _src: &Self::Buffer,
+        _act: Rows<'_, Self>,
+        _q8_rows: bool,
+    ) -> Result<(), EngError> {
+        Err(EngError::BadRequest(format!(
+            "{}: this backend does not implement ClampedRelu2",
+            io.family
+        )))
+    }
+
     fn dense_head(
         io: &StepIo<'_, Self>,
         codes: Self::Range<'_>,
@@ -1948,6 +1965,61 @@ impl Device for Cuda {
                 f32: act.f32.map(|b| b.range(0, n * width * 4)).transpose()?,
             },
         )?)
+    }
+
+    fn clamped_relu2_act(
+        io: &StepIo<'_, Cuda>,
+        n: usize,
+        width: usize,
+        clamp: f32,
+        src: &DeviceBuffer,
+        act: Rows<'_, Cuda>,
+        q8_rows: bool,
+    ) -> Result<(), EngError> {
+        if n == 0 || width == 0 || !clamp.is_finite() {
+            return Err(EngError::BadRequest(
+                "clamped_relu2_act requires n >= 1, width >= 1, and finite clamp".into(),
+            ));
+        }
+        let count = n
+            .checked_mul(width)
+            .ok_or_else(|| EngError::BadRequest("clamped_relu2 count overflows".into()))?;
+        let bytes = count
+            .checked_mul(4)
+            .ok_or_else(|| EngError::BadRequest("clamped_relu2 bytes overflow".into()))?;
+        let dst = act.f32.ok_or_else(|| {
+            EngError::BadRequest("clamped_relu2_act requires f32 act buffer".into())
+        })?;
+        let q8_y = if q8_rows {
+            if !width.is_multiple_of(32) {
+                return Err(EngError::BadRequest(
+                    "clamped_relu2_act q8_1 requires width divisible by 32".into(),
+                ));
+            }
+            let y_bytes = q8_1_bytes(width, n)
+                .ok_or_else(|| EngError::BadRequest("clamped_relu2 q8 bytes overflow".into()))?;
+            Some(act.q8.range(0, y_bytes)?)
+        } else {
+            None
+        };
+        io.run(BlockOp::clamped_relu2(
+            count,
+            clamp,
+            src.range(0, bytes)?,
+            dst.range(0, bytes)?,
+        )?)?;
+        if let Some(y) = q8_y {
+            io.ctx.quantize_q8_1_rows(
+                io.stream,
+                QuantizeCall {
+                    x: dst.range(0, bytes)?,
+                    y,
+                    k: width,
+                    ncols: n,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     fn dense_head(

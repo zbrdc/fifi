@@ -667,10 +667,6 @@ impl<'b> BlockOp<'b> {
 
     /// Tanh-clamped squared ReLU (`clamp <= 0.0` runs unclamped `relu2`). Propagates NaN
     /// (`v > 0.0 || isnan(v)`), unlike `expert_activation::relu_squared_kernel` which suppresses NaN.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wide-step ops await first production caller")
-    )]
     pub(crate) fn clamped_relu2(
         count: usize,
         clamp: f32,
