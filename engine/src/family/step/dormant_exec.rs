@@ -10701,7 +10701,7 @@ pub(crate) fn open_step_state_and_dormant_with_plan(
     if dormant_cfg.is_some() {
         spec.check_dormant_topology_support()?;
     }
-    if spec.delta_slots > 0 {
+    if spec.delta_slots > 0 && spec.recurrent_kind != RecurrentKind::Mamba {
         attend::check_loop_geometry(
             spec.heads_q,
             spec.heads_kv,

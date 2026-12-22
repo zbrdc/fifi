@@ -1881,7 +1881,7 @@ fn start_nemotron_h_moe(
         } else {
             false
         };
-        let (engine, context_limit) = crate::family::step::loop_step::serve::start_nemotron_h_moe(
+        let (engine, context_limit) = nemotron_h_moe::serve::start_cuda_engine(
             file,
             nemotron_h_moe::weights::LIMITS,
             ready_note,

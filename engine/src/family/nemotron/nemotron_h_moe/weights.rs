@@ -75,6 +75,7 @@ impl Weights {
         &self.spec
     }
 
+    #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
     pub(crate) fn path(&self) -> &Path {
         &self.gguf.paths()[0]
     }

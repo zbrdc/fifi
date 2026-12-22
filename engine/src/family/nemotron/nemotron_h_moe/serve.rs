@@ -1,174 +1,185 @@
-//! Server factory and unified `ExecutorOps` adapter for `nemotron_h_moe` GGUF models.
+//! Unified serving launcher for `nemotron_h_moe` GGUF models.
 //!
-//! Composes Fifi's shared serving infrastructure with zero parallel implementations:
-//! - `SerialDecode<Step>` + `DecodeSession` (execution, cancellation, sampling, grammar)
-//! - `HostSnapshotReuse` + `HostStoreDisk` (`step-state-v2`) via `impl_host_snapshot_reuse_ops!`
-//!   (tenant-scoped prefix isolation, persistent KV-disk restore across restart, `SharedDiskBudget`)
-//! - `ResourceLedger` binding across both `HostStepState` and `HostSnapshotReuse`
-//! - `tokenizer::gguf::bundle_from_gguf` (`gpt2` + `tekken`)
-//! - `bounded_context` + `spawn_engine_noted`
+//! - On CUDA Linux (`native-cuda`), launches directly onto Fifi's shared [`LoopStep`] +
+//!   [`CardDevice`] + [`serial_reuse_gguf_disk_with_lattice`] stack (`HostStoreDisk`
+//!   `step-state-v2`, `ResourceLedger`, `RecurrentKind::Mamba`, `PositionEncoding::None`) with
+//!   zero custom `ExecutorOps` implementation.
+//! - On non-CUDA hosts, serves through `SerialDecode<Step>` (CPU reference oracle).
 
-use std::{path::Path, sync::Arc};
+#[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+use std::path::Path;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+use std::{path::PathBuf, rc::Rc, sync::Arc, time::Instant};
 
+#[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) use crate::family::executor::StartedEngine;
-use crate::{
-    EngError,
-    family::{
-        engine_announce::bounded_context,
-        executor::{ExecutorOps, GenerationState, SerialDecode},
-        kv_disk::KvCacheSettings,
-        mem::resource_ledger::ResourceLedger,
-        session::{DecodeSession, POOLED_PREFIX_LIMITS, SaveKind, TokenStepper},
-        step::state_disk::{HostSnapshotReuse, impl_host_snapshot_reuse_ops},
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+use crate::family::{
+    engine_announce::{bounded_context, spawn_planned_engine},
+    kv_disk::KvCacheSettings,
+    project::cuda::{CudaWeights, served_admission},
+    qwen::recipe::tensors,
+    step::{
+        card_device::{CardDevice, acquire_card_guard, embed_table_keep_free},
+        expert_store,
+        layout::PositionEncoding,
+        loop_step::step::LoopStep,
+        prefill_geometry::PrefillGeometry,
+        recipe::{dense_tensors, gate_fuses},
+        stepper::serial_reuse_gguf_disk_with_lattice,
     },
-    sched::worker::{ReadyNote, spawn_engine_noted},
-    tokenizer::{DecodeBatch, gguf::bundle_from_gguf},
 };
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+use crate::kernels::cuda::CudaContext;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+use crate::sched::worker::Engine;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+use crate::tokenizer::TokenizerIdentity;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+use crate::weights::{GgufLimits, GgufWeights};
+use crate::{EngError, sched::worker::ReadyNote};
 
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+use super::{ARCH, BlockKind, FAMILY, NemotronHMoeSpec};
+
+#[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
 use super::{
     FAMILY,
     step::Step,
     weights::{Weights, select_gguf},
 };
 
-// Every token runs synchronously on the host reference path; allow cancellation between tokens.
-const PREFILL_PIECE: usize = 1;
+/// Starts a `nemotron_h_moe` hybrid Mamba-2 / NoPE GQA / ungated ReLU² MoE checkpoint on the
+/// unified CUDA [`LoopStep`] + [`CardDevice`] path with `HostStoreDisk` (`step-state-v2`) and
+/// `ResourceLedger`. Converts GGUF `blk.{i}.ssm_a` (`-exp(A_log)`) to `A_log` once at upload time.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_cuda_engine(
+    file: PathBuf,
+    limits: GgufLimits,
+    ready_note: ReadyNote,
+    eos: Vec<u32>,
+    sampler_vocab: usize,
+    text_identity: TokenizerIdentity,
+    kv_cache: Option<KvCacheSettings>,
+    context_limit: Option<u32>,
+    prefix_reuse: bool,
+    geometry: PrefillGeometry,
+) -> Result<(Engine, u32), EngError> {
+    let header = crate::weights::shared_header(&file, limits.max_header_bytes)?;
+    let spec = NemotronHMoeSpec::from_header_file(&header, &file)?;
+    bounded_context(FAMILY, context_limit, spec.context_length)?;
+    geometry.check_capacity(spec.hidden_size)?;
+    let mut guard = acquire_card_guard()?;
+    let requested = context_limit.map(|v| v as usize);
+    let piece = geometry.piece_rows;
+    let vocab = spec.vocab_size;
+    let hidden = spec.hidden_size;
+    let pos_enc = PositionEncoding::None;
 
-/// Thin `ExecutorOps` wrapper composing `SerialDecode<Step>` with shared `HostSnapshotReuse`,
-/// `HostStoreDisk` (`step-state-v2`), `SharedDiskBudget`, tenant scoping, and `ResourceLedger`.
-pub(crate) struct NemotronHMoeExec {
-    inner: SerialDecode<Step>,
-    reuse: Option<HostSnapshotReuse>,
-}
-
-impl NemotronHMoeExec {
-    pub(crate) fn new(
-        step: Step,
-        eos: Vec<u32>,
-        sampler_vocab: usize,
-        context_limit: usize,
-        mut reuse: Option<HostSnapshotReuse>,
-    ) -> Self {
-        let ledger = step.resource_ledger_arc();
-        if let Some(r) = reuse.as_mut() {
-            r.attach_resource_ledger(&ledger);
+    spawn_planned_engine(piece, ready_note, "the card", move |stages, announce| {
+        let began = Instant::now();
+        let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
+        let gguf = Arc::new(GgufWeights::open_any_type(&file, limits, None)?);
+        let model_layers = spec.recipe_layers();
+        let all_names = tensors(&model_layers);
+        let dense = dense_tensors(&model_layers, Some("output.weight"));
+        let fuses = gate_fuses(&model_layers, spec.head_dim);
+        let (keep_free, _) = embed_table_keep_free(&gguf, true);
+        let (mut loaded, _plan) = expert_store::load_planned_native_dense(
+            ARCH,
+            &ctx,
+            &gguf,
+            &model_layers,
+            &all_names,
+            &dense,
+            &fuses,
+            keep_free,
+            &["FIFI_HOST_EXPERT_BYTES"],
+        )?;
+        // Convert GGUF ssm_a = -exp(A_log) -> A_log once on upload (zero runtime overhead).
+        for (i, kind) in spec.blocks.iter().enumerate() {
+            if *kind == BlockKind::Mamba {
+                let name = format!("blk.{i}.ssm_a");
+                loaded.map_raw_f32(&ctx, &name, |idx, a| {
+                    if !a.is_finite() || a >= 0.0 {
+                        return Err(EngError::Checkpoint(format!(
+                            "{FAMILY}: {name}[{idx}] = {a}; expected strictly negative finite -exp(A_log)"
+                        )));
+                    }
+                    Ok((-a).ln())
+                })?;
+            }
         }
-        Self {
-            inner: SerialDecode::new(step, eos, sampler_vocab, context_limit),
-            reuse,
-        }
-    }
+        guard.commit();
+        let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+        let mut expert_store = None;
+        let mut step = LoopStep::open_nemotron_h_moe_planned(
+            Rc::clone(&ctx),
+            loaded,
+            &spec,
+            spec.context_length as usize,
+            requested,
+            keep_free,
+            1,
+            true,
+            &mut expert_store,
+            piece,
+        )?;
+        step.configure_dormant_identity(gguf.header(), true)?;
+        let numeric_path = step.numeric_path();
+        let rows = step.cache_rows();
+        let kv_fmt = step.kv_format_label();
+        let (kv_pair, kv_tx_id) = step.resolved_kv_identity();
+        stages.publish_kv_identity(kv_pair, kv_tx_id);
+        let device = CardDevice::new_for_shape(step, &gguf, vocab, hidden, 0)?;
+        announce(u32::try_from(rows).unwrap_or(u32::MAX));
+        let (plain, session) = serial_reuse_gguf_disk_with_lattice(
+            device,
+            eos,
+            sampler_vocab,
+            rows,
+            piece,
+            1,
+            FAMILY,
+            "step.nemotron_h_moe",
+            kv_cache.as_ref(),
+            prefix_reuse,
+            &file,
+            &header,
+            &text_identity,
+            &pos_enc,
+            numeric_path,
+        )?;
+        eprintln!(
+            "{ARCH} cuda: ready in {:.1} s; kv={kv_fmt} mamba={} moe={} attn={} (serial, prefix_reuse={prefix_reuse}) serves {rows} positions",
+            began.elapsed().as_secs_f64(),
+            spec.mamba_count(),
+            spec.moe_count(),
+            spec.attention_count(),
+        );
+        Ok((plain, session))
+    })
 }
 
-impl ExecutorOps for NemotronHMoeExec {
-    type Session = DecodeSession;
-
-    fn enforces_output_constraints(&self) -> bool {
-        self.inner.enforces_output_constraints()
-    }
-
-    fn residency_degradation(&self) -> Option<String> {
-        self.inner.residency_degradation()
-    }
-
-    fn check_prompt(&self, prompt_tokens: usize) -> Result<(), EngError> {
-        self.inner.check_prompt(prompt_tokens)
-    }
-
-    fn history<'s>(&self, st: &'s Self::Session) -> &'s [u32] {
-        self.inner.history(st)
-    }
-
-    fn state_positions(&self, st: &Self::Session) -> Option<(usize, Option<u32>)> {
-        self.inner.state_positions(st)
-    }
-
-    fn reset(&mut self, st: &mut Self::Session) -> Result<(), EngError> {
-        self.inner.reset(st)
-    }
-
-    fn reset_for_request(
-        &mut self,
-        st: &mut Self::Session,
-        prompt_tokens: usize,
-        completion_limit: Option<u32>,
-        has_prefix_boundary: bool,
-    ) -> Result<(), EngError> {
-        self.inner
-            .reset_for_request(st, prompt_tokens, completion_limit, has_prefix_boundary)
-    }
-
-    fn prefill(&mut self, st: &mut Self::Session, toks: &[u32]) -> Result<(), EngError> {
-        self.inner.prefill(st, toks)
-    }
-
-    fn prefill_for_decode(
-        &mut self,
-        st: &mut Self::Session,
-        toks: &[u32],
-    ) -> Result<(), EngError> {
-        self.inner.prefill_for_decode(st, toks)
-    }
-
-    fn decode(
-        &mut self,
-        st: &mut Self::Session,
-        generation: &mut GenerationState,
-    ) -> Result<DecodeBatch, EngError> {
-        self.inner.decode(st, generation)
-    }
-
-    fn boundary(&mut self, st: &mut Self::Session) {
-        self.inner.boundary(st);
-    }
-
-    impl_host_snapshot_reuse_ops!(reuse);
-
-    fn save_prefix(
-        &mut self,
-        st: &Self::Session,
-        key: &[u32],
-        kind: SaveKind,
-    ) -> Result<bool, EngError> {
-        let Some(reuse) = self.reuse.as_mut() else {
-            return Ok(false);
-        };
-        let fed = self.inner.step().fed();
-        let inner = &mut self.inner;
-        reuse.save(st, fed, key, kind, FAMILY, || {
-            inner.step_mut().export_state_snapshot()
-        })
-    }
-
-    fn restore_prefix(
-        &mut self,
-        st: &mut Self::Session,
-        prompt: &[u32],
-    ) -> Result<usize, EngError> {
-        let Some(reuse) = self.reuse.as_mut() else {
-            return Ok(0);
-        };
-        let inner = &mut self.inner;
-        reuse.restore(st, prompt, |snap| {
-            inner.step_mut().import_state_snapshot(snap)
-        })
-    }
-
-    fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
-        Some(self.inner.step().resource_ledger_arc())
-    }
-}
-
+/// Non-CUDA reference host engine using shared `SerialDecode<Step>` directly (zero custom
+/// `ExecutorOps` wrapper).
+#[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) fn start_engine(
     model_dir: &Path,
     requested_context: Option<u32>,
-    prefix_reuse: bool,
-    kv_cache: Option<&KvCacheSettings>,
+    _prefix_reuse: bool,
+    _kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
     ready_note: ReadyNote,
 ) -> Result<(StartedEngine, bool), EngError> {
+    use crate::family::{
+        engine_announce::bounded_context, executor::SerialDecode, session::DecodeSession,
+    };
+    use crate::sched::worker::spawn_engine_noted;
+    use crate::tokenizer::gguf::bundle_from_gguf;
+
     let file = select_gguf(model_dir)?;
     let bundle = bundle_from_gguf(&file)?;
-    let text_identity = *bundle.identity();
     let (sampler_vocab, eos) = (
         bundle.vocab_size() as usize,
         bundle.eos_token_ids().to_vec(),
@@ -176,38 +187,12 @@ pub(crate) fn start_engine(
     let weights = Weights::open(&file)?;
     let trained = weights.spec().context_length;
     let limit = bounded_context(FAMILY, requested_context, trained)?;
-    let kv_cache_owned = kv_cache.cloned();
-    let kv_disk_armed = if prefix_reuse {
-        crate::family::kv_disk::plan_explicit_origin(kv_cache_owned.as_ref(), FAMILY)?.is_some()
-    } else {
-        false
-    };
-    let engine = spawn_engine_noted(PREFILL_PIECE, ready_note, move |_| {
-        let model_path = weights.path().to_path_buf();
+    let engine = spawn_engine_noted(1, ready_note, move |_| {
         let step = Step::open(weights, limit as usize)?;
-        let reuse = if prefix_reuse {
-            let weights_hex = crate::weights::sha256_hex(&crate::weights::pack_digest(
-                &model_path,
-                crate::weights::Hidden::Skipped,
-            )?);
-            Some(HostSnapshotReuse::open_explicit(
-                FAMILY,
-                FAMILY,
-                "step.nemotron_h_moe",
-                "cpu.reference",
-                kv_cache_owned.as_ref(),
-                true,
-                weights_hex,
-                &text_identity,
-                step.state_layout(),
-                "f32.host".to_string(),
-                POOLED_PREFIX_LIMITS,
-            )?)
-        } else {
-            None
-        };
-        let exec = NemotronHMoeExec::new(step, eos, sampler_vocab, limit as usize, reuse);
-        Ok((exec, DecodeSession::default()))
+        Ok((
+            SerialDecode::new(step, eos, sampler_vocab, limit as usize),
+            DecodeSession::default(),
+        ))
     })?;
     Ok((
         StartedEngine {
@@ -215,14 +200,19 @@ pub(crate) fn start_engine(
             bundle,
             context_limit: limit,
         },
-        kv_disk_armed,
+        false,
     ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::family::session::StoreLimits;
+    use super::super::FAMILY;
+    use super::super::step::Step;
+    use super::super::weights::Weights;
+    use crate::family::kv_disk::DiskOwner;
+    use crate::family::kv_disk::KvCacheSettings;
+    use crate::family::session::{DecodeSession, POOLED_PREFIX_LIMITS, SaveKind, TokenStepper};
+    use crate::family::step::state_disk::HostSnapshotReuse;
     use crate::tokenizer::TokenizerIdentity;
 
     #[test]
@@ -246,117 +236,224 @@ mod tests {
             chat_template_jinja: [3u8; 32],
             generation_config_json: [4u8; 32],
         };
-        let open_exec = |with_disk: bool| {
+        let open_pair = || {
             let weights = Weights::open(&gguf_path).unwrap();
-            let step = Step::open(weights, ctx as usize).unwrap();
-            let reuse = with_disk.then(|| {
-                let kv = KvCacheSettings {
-                    enabled: Some(true),
-                    dir: Some(cache_dir.path().to_path_buf()),
-                    quota_bytes: Some(128 * 1024 * 1024),
-                };
-                HostSnapshotReuse::open_explicit(
-                    FAMILY,
-                    FAMILY,
-                    "step.nemotron_h_moe",
-                    "cpu.reference",
-                    Some(&kv),
-                    true,
-                    "nemotron-h-moe-test-weights".to_string(),
-                    &text_id,
-                    step.state_layout(),
-                    "f32.host".to_string(),
-                    POOLED_PREFIX_LIMITS,
-                )
-                .unwrap()
-            });
-            let exec = NemotronHMoeExec::new(step, vec![1], 16, ctx as usize, reuse);
-            (exec, DecodeSession::default())
+            let mut step = Step::open(weights, ctx as usize).unwrap();
+            let kv = KvCacheSettings {
+                enabled: Some(true),
+                dir: Some(cache_dir.path().to_path_buf()),
+                quota_bytes: Some(128 * 1024 * 1024),
+            };
+            let mut reuse = HostSnapshotReuse::open_explicit(
+                FAMILY,
+                FAMILY,
+                "step.nemotron_h_moe",
+                "cpu.reference",
+                Some(&kv),
+                true,
+                "nemotron-h-moe-test-weights".to_string(),
+                &text_id,
+                step.state_layout(),
+                "f32.host".to_string(),
+                POOLED_PREFIX_LIMITS,
+            )
+            .unwrap();
+            let ledger = step.resource_ledger_arc();
+            reuse.attach_resource_ledger(&ledger);
+            step.reset().unwrap();
+            (step, reuse, DecodeSession::default())
         };
 
-        // 1. Without reuse, disk tier is off while ResourceLedger remains bound.
-        let (mut plain, _plain_st) = open_exec(false);
-        assert_eq!(plain.prefix_limits(), StoreLimits::NONE);
-        assert!(!plain.has_disk_tier());
-        assert!(plain.shared_disk_budget().is_none());
-        assert!(plain.resource_ledger_arc().is_some());
-
-        // 2. Save a Tip prefix (>= MIN_POSITIONS) under tenant-a and spill to HostStoreDisk.
         let prefix: Vec<u32> = (0..(min_pos + 1)).map(|i| (i % 15) as u32).collect();
         let mut full_prompt = prefix.clone();
         full_prompt.push(7);
         full_prompt.push(9);
         {
-            let (mut exec, mut st) = open_exec(true);
-            assert!(exec.has_disk_tier());
-            assert!(exec.shared_disk_budget().is_some());
-            assert!(exec.resource_ledger_arc().is_some());
-
-            exec.set_tenant_scope(Some("tenant-a"));
-            exec.prefill(&mut st, &prefix).unwrap();
-            assert!(exec.save_prefix(&st, &prefix, SaveKind::Tip).unwrap());
-            assert_eq!(exec.prefix_report().unwrap().entries, 1);
+            let (mut step, mut reuse, mut st) = open_pair();
+            assert!(reuse.has_disk_tier());
+            assert!(reuse.shared_disk_budget().is_some());
+            reuse.set_tenant_scope(Some("tenant-a"));
+            st.prefill(&mut step, &prefix, ctx as usize).unwrap();
+            let fed = step.fed();
+            assert!(
+                reuse
+                    .save(&st, fed, &prefix, SaveKind::Tip, FAMILY, || {
+                        step.export_state_snapshot()
+                    })
+                    .unwrap()
+            );
 
             // Tenant isolation: tenant-b must not see tenant-a's cached hybrid state.
-            exec.reset(&mut st).unwrap();
-            exec.set_tenant_scope(Some("tenant-b"));
-            assert_eq!(exec.restore_prefix(&mut st, &full_prompt).unwrap(), 0);
-            assert_eq!(exec.inner.step().fed(), 0);
-
-            // Same tenant restores the exact saved position (final token stays in st.pending()).
-            exec.set_tenant_scope(Some("tenant-a"));
+            st.reset(&mut step).unwrap();
+            reuse.set_tenant_scope(Some("tenant-b"));
             assert_eq!(
-                exec.restore_prefix(&mut st, &full_prompt).unwrap(),
+                reuse
+                    .restore(&mut st, &full_prompt, |snap| step
+                        .import_state_snapshot(snap))
+                    .unwrap(),
+                0
+            );
+            assert_eq!(step.fed(), 0);
+
+            // Same tenant restores the exact saved position.
+            reuse.set_tenant_scope(Some("tenant-a"));
+            assert_eq!(
+                reuse
+                    .restore(&mut st, &full_prompt, |snap| step
+                        .import_state_snapshot(snap))
+                    .unwrap(),
                 prefix.len()
             );
-            assert_eq!(exec.inner.step().fed(), prefix.len() - 1);
+            assert_eq!(step.fed(), prefix.len() - 1);
             assert_eq!(st.pending(), Some(*prefix.last().unwrap()));
 
-            exec.reuse
-                .as_mut()
-                .unwrap()
-                .spill_entry_now(&prefix, SaveKind::Tip);
-            exec.background_drain();
+            reuse.spill_entry_now(&prefix, SaveKind::Tip);
+            reuse.drain_disk();
         }
-        assert!(std::fs::read_dir(cache_dir.path()).unwrap().next().is_some());
-
-        // 3. Oracle logits without prefix reuse (feed every token before the last).
-        let oracle_logits = {
-            let (mut oracle, mut ost) = open_exec(false);
-            for &tok in &full_prompt[..full_prompt.len() - 1] {
-                oracle.inner.step_mut().feed(tok).unwrap();
-            }
-            let _ = &mut ost;
-            oracle
-                .inner
-                .step_mut()
-                .logits(*full_prompt.last().unwrap())
+        assert!(
+            std::fs::read_dir(cache_dir.path())
                 .unwrap()
+                .next()
+                .is_some()
+        );
+
+        let oracle_logits = {
+            let weights = Weights::open(&gguf_path).unwrap();
+            let mut oracle = Step::open(weights, ctx as usize).unwrap();
+            for &tok in &full_prompt[..full_prompt.len() - 1] {
+                oracle.feed(tok).unwrap();
+            }
+            oracle.logits(*full_prompt.last().unwrap()).unwrap()
         };
 
-        // 4. Cold reopen restores hybrid Mamba+KV state from disk with bit-exact logits.
-        let (mut reopened, mut rst) = open_exec(true);
-        reopened.set_tenant_scope(Some("tenant-a"));
+        let (mut step, mut reuse, mut st) = open_pair();
+        reuse.set_tenant_scope(Some("tenant-a"));
         assert_eq!(
-            reopened.restore_prefix(&mut rst, &full_prompt).unwrap(),
+            reuse
+                .restore(&mut st, &full_prompt, |snap| step
+                    .import_state_snapshot(snap))
+                .unwrap(),
             prefix.len()
         );
-        assert_eq!(reopened.inner.step().fed(), prefix.len() - 1);
-        assert_eq!(rst.pending(), Some(*prefix.last().unwrap()));
-        // Feed pending token + remaining prompt tokens before the last.
-        reopened
-            .inner
-            .step_mut()
-            .feed(rst.pending().unwrap())
-            .unwrap();
+        step.feed(st.pending().unwrap()).unwrap();
         for &tok in &full_prompt[prefix.len()..full_prompt.len() - 1] {
-            reopened.inner.step_mut().feed(tok).unwrap();
+            step.feed(tok).unwrap();
         }
-        let restored_logits = reopened
-            .inner
-            .step_mut()
-            .logits(*full_prompt.last().unwrap())
+        assert_eq!(
+            step.logits(*full_prompt.last().unwrap()).unwrap(),
+            oracle_logits
+        );
+    }
+
+    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+    #[test]
+    #[ignore = "real Cascade-3 IQ4_NL GPU benchmark: run explicitly via fifi-gpu-run -- --ignored --nocapture"]
+    fn bench_cascade3_real_gguf_cuda() {
+        use super::*;
+        use crate::family::step::stepper::DeviceStep;
+
+        let Some(path) = std::env::var_os("FIFI_CASCADE3_GGUF").map(PathBuf::from) else {
+            eprintln!("skipping bench_cascade3_real_gguf_cuda: set FIFI_CASCADE3_GGUF");
+            return;
+        };
+        assert!(
+            path.exists(),
+            "missing Cascade-3 GGUF at {}",
+            path.display()
+        );
+        let limits = super::super::weights::LIMITS;
+        let header = crate::weights::shared_header(&path, limits.max_header_bytes).unwrap();
+        let spec = NemotronHMoeSpec::from_header_file(&header, &path).unwrap();
+        let ctx = Rc::new(CudaContext::with_admission(&served_admission()).unwrap());
+        let gguf = Arc::new(GgufWeights::open_any_type(&path, limits, None).unwrap());
+        let model_layers = spec.recipe_layers();
+        let all_names = tensors(&model_layers);
+        let dense = dense_tensors(&model_layers, Some("output.weight"));
+        let fuses = gate_fuses(&model_layers, spec.head_dim);
+        let (keep_free, _) = embed_table_keep_free(&gguf, true);
+        let t_load = Instant::now();
+        let (mut loaded, _plan) = expert_store::load_planned_native_dense(
+            ARCH,
+            &ctx,
+            &gguf,
+            &model_layers,
+            &all_names,
+            &dense,
+            &fuses,
+            keep_free,
+            &["FIFI_HOST_EXPERT_BYTES"],
+        )
+        .unwrap();
+        for (i, kind) in spec.blocks.iter().enumerate() {
+            if *kind == BlockKind::Mamba {
+                let name = format!("blk.{i}.ssm_a");
+                loaded
+                    .map_raw_f32(&ctx, &name, |idx, a| {
+                        assert!(a.is_finite() && a < 0.0, "{name}[{idx}] = {a}");
+                        Ok((-a).ln())
+                    })
+                    .unwrap();
+            }
+        }
+        let load_s = t_load.elapsed().as_secs_f64();
+        let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
+        let mut expert_store = None;
+        let piece = 512usize;
+        let mut step = LoopStep::open_nemotron_h_moe_planned(
+            Rc::clone(&ctx),
+            loaded,
+            &spec,
+            spec.context_length as usize,
+            Some(2048),
+            keep_free,
+            1,
+            true,
+            &mut expert_store,
+            piece,
+        )
+        .unwrap();
+        step.configure_dormant_identity(gguf.header(), true)
             .unwrap();
-        assert_eq!(restored_logits, oracle_logits);
+        let rows = step.cache_rows();
+        let mut card =
+            CardDevice::new_for_shape(step, &gguf, spec.vocab_size, spec.hidden_size, 0).unwrap();
+
+        let read_bytes = || -> u64 {
+            std::fs::read_to_string("/proc/self/io")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find_map(|l| l.strip_prefix("read_bytes: "))
+                        .and_then(|v| v.trim().parse().ok())
+                })
+                .unwrap_or(0)
+        };
+
+        let prompt: Vec<u32> = (0..512).map(|i| 100 + (i % 1000) as u32).collect();
+        // Warmup 8 tokens
+        card.reset().unwrap();
+        card.feed_rows(&prompt[..8], 0).unwrap();
+        card.reset().unwrap();
+
+        let io_before = read_bytes();
+        let t_prefill = Instant::now();
+        card.feed_rows(&prompt, 0).unwrap();
+        let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
+        let prefill_tps = prompt.len() as f64 / (prefill_ms / 1e3);
+
+        let decode_steps = 32usize;
+        let mut tok = 42u32;
+        let t_decode = Instant::now();
+        for step_idx in 0..decode_steps {
+            let logits = card.logits(tok, prompt.len() + step_idx).unwrap();
+            assert_eq!(logits.len(), spec.vocab_size);
+            tok = (tok + 1) % 1000 + 1;
+        }
+        let decode_ms = t_decode.elapsed().as_secs_f64() * 1e3;
+        let decode_tps = decode_steps as f64 / (decode_ms / 1e3);
+        let io_delta = read_bytes().saturating_sub(io_before);
+        println!(
+            "cascade3_iq4_nl_cuda: load={load_s:.2}s ctx={rows} prefill_512={prefill_ms:.2}ms ({prefill_tps:.1} tok/s) decode_32={decode_ms:.2}ms ({decode_tps:.2} tok/s) steady_disk_read_bytes={io_delta}"
+        );
     }
 }

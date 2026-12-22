@@ -694,10 +694,18 @@ impl Layer {
                 let _ = names.resolve(map, delta)?;
             }
             Mixer::Mamba { names, .. } => {
-                names
-                    .tensors()
-                    .iter()
-                    .try_for_each(|n| map.raw(n).map(drop))?;
+                map.native(&names.in_proj)?;
+                map.native(&names.out_proj)?;
+                for n in [
+                    &names.conv_weight,
+                    &names.conv_bias,
+                    &names.dt_bias,
+                    &names.a,
+                    &names.d,
+                    &names.norm,
+                ] {
+                    map.raw(n)?;
+                }
             }
             Mixer::Attend { scoring, .. } => scoring.check(map, attend)?,
             Mixer::None => {}
@@ -820,10 +828,18 @@ impl Layer {
                 let _ = names.resolve_on(map, dims)?;
             }
             Mixer::Mamba { names, .. } => {
-                names
-                    .tensors()
-                    .iter()
-                    .try_for_each(|n| map.raw(n).map(drop))?;
+                map.native(&names.in_proj)?;
+                map.native(&names.out_proj)?;
+                for n in [
+                    &names.conv_weight,
+                    &names.conv_bias,
+                    &names.dt_bias,
+                    &names.a,
+                    &names.d,
+                    &names.norm,
+                ] {
+                    map.raw(n)?;
+                }
             }
             Mixer::Attend { scoring, .. } => scoring.check_on(map, attend)?,
             Mixer::None => {}
