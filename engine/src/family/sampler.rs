@@ -1559,8 +1559,15 @@ impl Sampler {
 
     /// Produces the active grammar bitmask for the next decode step (`Ok(None)` when unconstrained).
     #[cfg_attr(
-        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
-        allow(dead_code, reason = "used by the CUDA constrained shortlist path")
+        not(any(
+            test,
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos")
+        )),
+        allow(
+            dead_code,
+            reason = "used by the CUDA/Metal constrained shortlist path"
+        )
     )]
     pub(crate) fn next_grammar_bitmask(&mut self) -> Result<Option<LogitBitmask>, EngError> {
         match self.grammar.as_mut() {

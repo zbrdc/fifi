@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use super::{ROW_SCORE_BYTES, SHORTLIST_K};
+use super::{ROW_SCORE_BYTES, SHORTLIST_K, TailScratch};
 use crate::EngError;
 use crate::family::scoring::{CompactRow, TopLogprob, assert_compact_row_close};
 use crate::kernels::metal::testkit::f32_bytes;
@@ -251,6 +251,22 @@ fn metal_tail_scratch_masked_shortlist_grows_and_matches_host() {
             Err(EngError::BadRequest(_))
         ));
         bad_frame.drain().unwrap();
+    }
+
+    // All-masked empty shortlist and >= 20 allowed tokens (no EMPTY_ID trailer).
+    let n = 64usize;
+    let logits: Vec<f32> = (0..n).map(|i| i as f32 * 0.25).collect();
+    let d_logits = ctx.upload(&f32_bytes(&logits)).unwrap();
+    for mask in [vec![0u32; 2], vec![0x00ff_ffffu32, 0x0000_00ffu32]] {
+        let mut frame = ctx.frame();
+        scratch
+            .encode_shortlist_masked(&ctx, &mut frame, full(&d_logits), &mask, n, false, 1.0)
+            .unwrap();
+        frame.drain().unwrap();
+        assert_eq!(
+            scratch.read_shortlist(n).unwrap(),
+            host_shortlist(&logits, Some(&mask)).unwrap()
+        );
     }
 }
 

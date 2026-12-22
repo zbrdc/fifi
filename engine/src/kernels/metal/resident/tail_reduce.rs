@@ -432,9 +432,10 @@ impl Frame {
     }
 }
 
-/// Reusable device scratch buffers for single-row Metal tail reductions (`12,604 B` total),
-/// allowing step runners to chain `argmax`, `shortlist`, `shortlist_mass`, and `row_score_batch`
-/// into the same command buffer as the output head.
+/// Reusable device scratch buffers for single-row Metal tail reductions (`12,604 B` base, plus
+/// lazily grown `ceil(vocab/32) * 4` B bitmask scratch for masked shortlist: `31,040 B` at
+/// `vocab = 248,320`), allowing step runners to chain `argmax`, `shortlist`, `shortlist_mass`,
+/// and `row_score_batch` into the same command buffer as the output head.
 pub(crate) struct TailScratch {
     argmax_parts: DeviceBuffer,
     argmax_out: DeviceBuffer,
@@ -443,6 +444,7 @@ pub(crate) struct TailScratch {
     mass_out: DeviceBuffer,
     dummy_mask: DeviceBuffer,
     bitmask: Option<DeviceBuffer>,
+    bitmask_host: Vec<u8>,
     score_sel: DeviceBuffer,
     score_out: DeviceBuffer,
 }
@@ -468,6 +470,7 @@ impl TailScratch {
             mass_out: ctx.allocate(MASS_BYTES)?,
             dummy_mask: ctx.allocate(4)?,
             bitmask: None,
+            bitmask_host: Vec::new(),
             score_sel: ctx.allocate(4)?,
             score_out: ctx.allocate(ROW_SCORE_BYTES)?,
         })
@@ -570,11 +573,12 @@ impl TailScratch {
             self.bitmask = Some(ctx.allocate(mask_bytes)?);
         }
         let buf = self.bitmask.as_ref().expect("allocated bitmask buffer");
-        let mut raw = Vec::with_capacity(mask_bytes);
+        self.bitmask_host.clear();
+        self.bitmask_host.reserve(mask_bytes);
         for &w in &words[..mask_words] {
-            raw.extend_from_slice(&w.to_le_bytes());
+            self.bitmask_host.extend_from_slice(&w.to_le_bytes());
         }
-        buf.write(0, &raw)?;
+        buf.write(0, &self.bitmask_host)?;
         let mask_range = buf.range(0, mask_bytes)?;
         let out_range = self.shortlist_out.range(0, SHORTLIST_RESULT_BYTES)?;
         frame.shortlist_f32(
