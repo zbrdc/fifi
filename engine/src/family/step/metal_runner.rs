@@ -22,6 +22,9 @@ use super::state::State;
 use super::state_disk::{RowStreamingReassembler, SparseSlotParts, export_sparse_snapshot_slot};
 use super::walk;
 use crate::EngError;
+// TODO(boundary-metal-runner): open_gguf_qwen, open_gguf_flint and open_gguf_muse_glimmer are the
+// last upward family imports in the shared core; they move into the family trees (or take their
+// spec as a parameter) in a Metal lane with an onyx window.
 use crate::family::flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec};
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::muse_glimmer::{ARCH as MUSE_GLIMMER_ARCH, MuseGlimmerGgufSpec};
