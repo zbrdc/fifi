@@ -152,10 +152,15 @@ impl ExpertLocator {
             let slices = index.slices(layer, 0)?;
             let gate = slices.require_gate()?;
             if slices.up.shard != gate.shard || slices.down.shard != gate.shard {
+                let bad = if slices.up.shard != gate.shard {
+                    slices.up.name
+                } else {
+                    slices.down.name
+                };
                 return Err(LocatorError::BadTensor {
-                    name: slices.up.name.to_owned(),
+                    name: bad.to_owned(),
                     why: format!(
-                        "layer {layer} stacks span shards ({}, {}, {})",
+                        "dense layer {layer} stacks span shards ({}, {}, {})",
                         gate.shard + 1,
                         slices.up.shard + 1,
                         slices.down.shard + 1
@@ -261,10 +266,15 @@ impl ExpertLocator {
         let gate = slices.require_gate()?;
         let shard = gate.shard;
         if slices.up.shard != shard || slices.down.shard != shard {
+            let bad = if slices.up.shard != shard {
+                slices.up.name
+            } else {
+                slices.down.name
+            };
             return Err(LocatorError::BadTensor {
-                name: slices.up.name.to_owned(),
+                name: bad.to_owned(),
                 why: format!(
-                    "layer {layer} stacks span shards ({}, {}, {})",
+                    "dense layer {layer} stacks span shards ({}, {}, {})",
                     shard + 1,
                     slices.up.shard + 1,
                     slices.down.shard + 1
@@ -274,11 +284,24 @@ impl ExpertLocator {
         let region = regions.get(shard).ok_or_else(|| LocatorError::BadTensor {
             name: gate.name.to_owned(),
             why: format!(
-                "layer {layer} requires shard index {shard}, but only {} mapped region(s) were supplied",
+                "dense layer {layer} requires shard index {shard}, but only {} mapped region(s) were supplied",
                 regions.len()
             ),
         })?;
-        self.job(Arc::clone(region), layer, expert, weight)
+        let to_range = |r: &Range<u64>| -> Result<Range<usize>, LocatorError> {
+            Ok(
+                usize::try_from(r.start).map_err(|_| LocatorError::Overflow)?
+                    ..usize::try_from(r.end).map_err(|_| LocatorError::Overflow)?,
+            )
+        };
+        Ok(ExpertJob {
+            region: Arc::clone(region),
+            quant: [gate.ty, slices.up.ty, slices.down.ty],
+            gate: to_range(&gate.file_range)?,
+            up: to_range(&slices.up.file_range)?,
+            down: to_range(&slices.down.file_range)?,
+            weight,
+        })
     }
 }
 
@@ -928,12 +951,7 @@ pub(crate) mod tests {
         let (hidden, inter, experts) = (256usize, 96usize, 3usize);
         let q4k_per = inter * (hidden / 256) * 144;
         let q80_per = hidden * (inter / 32) * 34;
-        let layer_t = |blk: usize, down_ty: GgufType| {
-            let down_per = if down_ty == GgufType::Q80 {
-                q80_per
-            } else {
-                hidden * (inter / 32) * 18
-            };
+        let layer_t = |blk: usize| {
             vec![
                 T {
                     name: format!("blk.{blk}.ffn_gate_exps.weight"),
@@ -950,14 +968,14 @@ pub(crate) mod tests {
                 T {
                     name: format!("blk.{blk}.ffn_down_exps.weight"),
                     dims: vec![inter as u64, hidden as u64, experts as u64],
-                    ty: down_ty,
-                    payload: vec![(blk + 3) as u8; experts * down_per],
+                    ty: GgufType::Q80,
+                    payload: vec![(blk + 3) as u8; experts * q80_per],
                 },
             ]
         };
         write(&path(1), &split(0), &[]);
-        write(&path(2), &split(1), &layer_t(0, GgufType::Q80));
-        write(&path(3), &split(2), &layer_t(1, GgufType::Q80));
+        write(&path(2), &split(1), &layer_t(0));
+        write(&path(3), &split(2), &layer_t(1));
         let weights = GgufWeights::open_any_type(&path(1), LIMITS, None).expect("open split");
         let lens: Vec<u64> = [1, 2, 3]
             .into_iter()
@@ -1006,7 +1024,7 @@ pub(crate) mod tests {
                 kv_u16("split.tensors.count", 3),
             ]
         };
-        let mut lt = layer_t(0, GgufType::Q80);
+        let mut lt = layer_t(0);
         let down = lt.pop().expect("down");
         write(&bad(1), &bsplit(0), &lt);
         write(&bad(2), &bsplit(1), &[down]);
@@ -1024,6 +1042,9 @@ pub(crate) mod tests {
             ExpertShape { hidden, inter },
         )
         .expect_err("cross-shard layer rejected");
-        assert!(matches!(err, LocatorError::BadTensor { .. }), "{err:?}");
+        assert!(
+            matches!(&err, LocatorError::BadTensor { name, .. } if name == "blk.0.ffn_down_exps.weight"),
+            "{err:?}"
+        );
     }
 }

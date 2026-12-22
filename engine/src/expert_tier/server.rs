@@ -231,7 +231,7 @@ fn thread_main<P: RequestPort>(rig: Rig<P>, shared: Arc<(Mutex<Token>, Condvar)>
     }
 }
 
-/// The CPU-expert server: one thread over a port, a locator, a region and a pool.
+/// The CPU-expert server: one thread over a port, a locator, one or more shard regions, and a pool.
 pub struct LayerServer {
     shared: Arc<(Mutex<Token>, Condvar)>,
     handle: Option<JoinHandle<()>>,
@@ -267,12 +267,23 @@ impl LayerServer {
         if regions.is_empty() {
             return Err(ServeError::BadRequest("regions must be nonempty".into()));
         }
+        let last_expert = locator.experts() - 1;
         for layer in 0..locator.layers() {
             let shard = locator.shard(layer).map_err(ServeError::Locator)?;
-            if shard >= regions.len() {
-                return Err(ServeError::BadRequest(format!(
-                    "layer {layer} requires shard index {shard}, but only {} region(s) were supplied",
+            let region = regions.get(shard).ok_or_else(|| {
+                ServeError::BadRequest(format!(
+                    "dense layer {layer} requires shard index {shard}, but only {} region(s) were supplied",
                     regions.len()
+                ))
+            })?;
+            let ranges = locator
+                .ranges(layer, last_expert)
+                .map_err(ServeError::Locator)?;
+            let need = ranges.gate.end.max(ranges.up.end).max(ranges.down.end);
+            if region.bytes().len() < need {
+                return Err(ServeError::BadRequest(format!(
+                    "dense layer {layer} shard index {shard} region is {} B, needs at least {need} B",
+                    region.bytes().len()
                 )));
             }
         }
