@@ -5453,23 +5453,43 @@ static inline size_t ring_abs_row_u(uint first_row, uint r, uint cache_rows, uin
 }
 
 // Transforms, quantizes, and bit-packs FP16 K/V rows directly into device u32 code words.
-// Matches kvq_codec::{encode,pack_rows} and CUDA derived_kv_encode_pack_k with fail-closed
-// status |= 4 semantics. Uses compensated float2 (hi, lo) reduction for V gain_den normalization.
+// Uses Apple Silicon hardware AMX simdgroup_float8x8 (8xD @ DxD) with 4 simdgroups (128 threads,
+// 100% active at both d=128 and d=256), hoisting metadata validation once per 8-row tile, and
+// packing via zero-atomic fast_b4 or parallel threadgroup atomic_fetch_or (zero global RMWs).
+constant uint kKvPackAmxRows = 8u;
+constant uint kKvPackAmxWarps = 4u;
+constant uint kKvPackAmxThreads = 128u;
+constant uint kKvPackMaxDataWords = 64u;
+
+static inline bool tg_any_bad4(int bad, uint warp, uint lane, threadgroup uint *bad_lanes) {
+  const uint any_w = simd_any(bad != 0) ? 1u : 0u;
+  if (lane == 0u) {
+    bad_lanes[warp] = any_w;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint any_all = bad_lanes[0] | bad_lanes[1] | bad_lanes[2] | bad_lanes[3];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  return any_all != 0u;
+}
+
 template <uint kDimMax>
 static inline void derived_kv_encode_pack_impl(
     device const half *kv_cache, device const float *mu, device const float *fwd,
     device const float *step, device const uchar *bits, device const ushort *perm,
     device const float *gain_den, device uint *out_packed, device atomic_uint *status,
-    constant DerivedKvPackParams &p, threadgroup float *sm_xc, threadgroup float2 *sm_ss,
-    threadgroup float &sm_g, threadgroup char *sm_code, threadgroup uint *bad_lanes, uint3 tg_id,
-    uint tid) {
-  const uint r = tg_id.x;
+    constant DerivedKvPackParams &p, threadgroup float *sm_xc, threadgroup float *sm_yc,
+    threadgroup float2 *sm_ss, threadgroup float *sm_g, threadgroup float *sm_step,
+    threadgroup uchar *sm_bits, threadgroup ushort *sm_perm, threadgroup uint *sm_off,
+    threadgroup char *sm_code, threadgroup atomic_uint *sm_out, threadgroup uint *sm_meta,
+    threadgroup uint *bad_lanes, uint3 tg_id, uint tid) {
+  const uint r_base = tg_id.x * kKvPackAmxRows;
   const uint kvh = tg_id.y;
   const uint hd = p.head_dim;
-  if (r >= p.n_rows || kvh >= p.n_kv_head) {
+  if (r_base >= p.n_rows || kvh >= p.n_kv_head) {
     return;
   }
-  if (hd > kDimMax || (p.is_v != 0u && p.row_words < 2u) || p.row_words < 1u) {
+  const uint r_cnt = min(kKvPackAmxRows, p.n_rows - r_base);
+  if (hd > kDimMax || (hd & 31u) != 0u || (p.is_v != 0u && p.row_words < 2u) || p.row_words < 1u) {
     if (tid == 0u) {
       atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
     }
@@ -5482,53 +5502,156 @@ static inline void derived_kv_encode_pack_impl(
   device const float *step_h = step + h_off;
   device const uchar *bits_h = bits + h_off;
   device const ushort *perm_h = perm + h_off;
+  const uint lane = tid & 31u;
+  const uint warp = tid >> 5u;
 
   int bad = 0;
-  if (tid < hd) {
-    const float mu_d = mu_h[tid];
-    const size_t row = ring_abs_row_u(p.first_row, r, p.cache_rows, p.ring_mode);
-    const float xv = float(kv_cache[row * stride + h_off + (size_t)tid]);
-    if (!isfinite(mu_d) || !isfinite(xv)) {
+  for (uint d = tid; d < hd; d += kKvPackAmxThreads) {
+    const float mu_d = mu_h[d];
+    const uchar b = bits_h[d];
+    const ushort pc = perm_h[d];
+    sm_bits[d] = b;
+    sm_perm[d] = pc;
+    if (!isfinite(mu_d) || b > 8u) {
+      bad = 1;
+    } else if (b > 0u) {
+      const float st = step_h[d];
+      if (!(st > 0.0f) || !isfinite(st)) {
+        bad = 1;
+      }
+      sm_step[d] = st;
+    } else {
+      sm_step[d] = 0.0f;
+    }
+  }
+  float gden = 0.0f;
+  if (p.is_v != 0u) {
+    gden = gain_den[kvh];
+    if (!(gden > 0.0f) || !isfinite(gden)) {
       bad = 1;
     }
-    sm_xc[tid] = xv - mu_d;
   }
-  if (tg_any_bad(bad, tid >> 5u, tid & 31u, bad_lanes)) {
+  if (tg_any_bad4(bad, warp, lane, bad_lanes)) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
+    return;
+  }
+  if (tid == 0u) {
+    uint o = 0u;
+    uint fast_b4 = ((hd & 7u) == 0u) ? 1u : 0u;
+    for (uint idx = 0u; idx < hd; ++idx) {
+      const uint pc = (uint)sm_perm[idx];
+      if (pc >= hd) {
+        bad = 1;
+        break;
+      }
+      const uint b = (uint)sm_bits[pc];
+      if (b > 8u) {
+        bad = 1;
+        break;
+      }
+      if (b != 4u || pc != idx) {
+        fast_b4 = 0u;
+      }
+      sm_off[idx] = o;
+      o += b;
+    }
+    const uint need_words = (o + 31u) / 32u + ((p.is_v != 0u) ? 1u : 0u);
+    if (need_words > p.row_words) {
+      bad = 1;
+    }
+    sm_meta[0] = fast_b4;
+  }
+  // Load centered rows into sm_xc[8][kDimMax], zero-padding inactive tail rows.
+  for (uint d = tid; d < hd; d += kKvPackAmxThreads) {
+    const float mu_d = mu_h[d];
+    for (uint rr = 0u; rr < kKvPackAmxRows; ++rr) {
+      if (rr < r_cnt) {
+        const size_t row = ring_abs_row_u(p.first_row, r_base + rr, p.cache_rows, p.ring_mode);
+        const float xv = float(kv_cache[row * stride + h_off + (size_t)d]);
+        if (!isfinite(xv)) {
+          bad = 1;
+        }
+        sm_xc[rr * kDimMax + d] = xv - mu_d;
+      } else {
+        sm_xc[rr * kDimMax + d] = 0.0f;
+      }
+    }
+  }
+  if (tg_any_bad4(bad, warp, lane, bad_lanes)) {
     if (tid == 0u) {
       atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
     }
     return;
   }
 
-  float yc = 0.0f;
-  if (tid < hd) {
-    for (uint i = 0u; i < hd; ++i) {
-      yc += sm_xc[i] * fwd_h[(size_t)i * (size_t)hd + (size_t)tid];
+  // AMX matrix multiply: (8 x hd) @ (hd x hd) -> sm_yc[8][kDimMax].
+  // When hd is 128 or 256, each SG holds 4 output tiles (8x32) to reuse A 4x per kk step.
+  if (hd == 128u || hd == 256u) {
+    for (uint n_base = 0u; n_base < hd; n_base += 128u) {
+      const uint n0 = n_base + warp * 32u;
+      simdgroup_float8x8 c0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      simdgroup_float8x8 c1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      simdgroup_float8x8 c2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      simdgroup_float8x8 c3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      for (uint kk = 0u; kk < hd; kk += 8u) {
+        simdgroup_float8x8 a, b0, b1, b2, b3;
+        simdgroup_load(a, sm_xc + kk, kDimMax);
+        simdgroup_load(b0, fwd_h + (size_t)kk * (size_t)hd + (n0 + 0u), hd);
+        simdgroup_load(b1, fwd_h + (size_t)kk * (size_t)hd + (n0 + 8u), hd);
+        simdgroup_load(b2, fwd_h + (size_t)kk * (size_t)hd + (n0 + 16u), hd);
+        simdgroup_load(b3, fwd_h + (size_t)kk * (size_t)hd + (n0 + 24u), hd);
+        simdgroup_multiply_accumulate(c0, a, b0, c0);
+        simdgroup_multiply_accumulate(c1, a, b1, c1);
+        simdgroup_multiply_accumulate(c2, a, b2, c2);
+        simdgroup_multiply_accumulate(c3, a, b3, c3);
+      }
+      simdgroup_store(c0, sm_yc + (n0 + 0u), kDimMax);
+      simdgroup_store(c1, sm_yc + (n0 + 8u), kDimMax);
+      simdgroup_store(c2, sm_yc + (n0 + 16u), kDimMax);
+      simdgroup_store(c3, sm_yc + (n0 + 24u), kDimMax);
     }
-    if (!isfinite(yc)) {
-      bad = 1;
+  } else {
+    for (uint n0 = warp * 8u; n0 < hd; n0 += kKvPackAmxWarps * 8u) {
+      simdgroup_float8x8 c = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+      for (uint kk = 0u; kk < hd; kk += 8u) {
+        simdgroup_float8x8 a, b;
+        simdgroup_load(a, sm_xc + kk, kDimMax);
+        simdgroup_load(b, fwd_h + (size_t)kk * (size_t)hd + n0, hd);
+        simdgroup_multiply_accumulate(c, a, b, c);
+      }
+      simdgroup_store(c, sm_yc + n0, kDimMax);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint rr = 0u; rr < r_cnt; ++rr) {
+    for (uint d = tid; d < hd; d += kKvPackAmxThreads) {
+      if (!isfinite(sm_yc[rr * kDimMax + d])) {
+        bad = 1;
+      }
     }
   }
   if (p.is_v != 0u) {
-    const float gden = gain_den[kvh];
-    if (!(gden > 0.0f) || !isfinite(gden)) {
-      bad = 1;
-    }
-    float2 part = (tid < hd) ? df_sq(yc) : float2(0.0f, 0.0f);
-    const uint lane = tid & 31u;
-    const uint warp = tid >> 5u;
-    for (ushort off = ushort(16); off > ushort(0); off >>= 1u) {
-      const float2 other = float2(simd_shuffle_down(part.x, off), simd_shuffle_down(part.y, off));
-      part = df_add(part, other);
-    }
-    if (lane == 0u) {
-      sm_ss[warp] = part;
+    for (uint rr = 0u; rr < r_cnt; ++rr) {
+      float2 part = float2(0.0f, 0.0f);
+      for (uint d = tid; d < hd; d += kKvPackAmxThreads) {
+        part = df_add(part, df_sq(sm_yc[rr * kDimMax + d]));
+      }
+      for (ushort off = ushort(16); off > ushort(0); off >>= 1u) {
+        const float2 other = float2(simd_shuffle_down(part.x, off), simd_shuffle_down(part.y, off));
+        part = df_add(part, other);
+      }
+      if (lane == 0u) {
+        sm_ss[rr * kKvPackAmxWarps + warp] = part;
+      }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid == 0u) {
+    if (tid < r_cnt) {
       float2 ss = float2(0.0f, 0.0f);
-      for (uint w = 0u; w < kWarps; ++w) {
-        ss = df_add(ss, sm_ss[w]);
+      for (uint w = 0u; w < kKvPackAmxWarps; ++w) {
+        ss = df_add(ss, sm_ss[tid * kKvPackAmxWarps + w]);
       }
       const float total_ss = ss.x + ss.y;
       const float g =
@@ -5538,89 +5661,85 @@ static inline void derived_kv_encode_pack_impl(
       if (!(g > 0.0f) || !isfinite(g)) {
         bad = 1;
       }
-      sm_g = g;
+      sm_g[tid] = g;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < hd && sm_g > 0.0f) {
-      yc /= sm_g;
-    }
   }
-  if (tid < hd) {
-    const uint b = (uint)bits_h[tid];
-    if (b > 8u) {
-      bad = 1;
-      sm_code[tid] = char(0);
-    } else if (b == 0u) {
-      sm_code[tid] = char(0);
-    } else {
-      const float st = step_h[tid];
-      if (!(st > 0.0f) || !isfinite(st) || !isfinite(yc)) {
-        bad = 1;
-        sm_code[tid] = char(0);
+  if (tg_any_bad4(bad, warp, lane, bad_lanes)) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
+    return;
+  }
+
+  const uint fast_b4 = sm_meta[0];
+  const uint data_words = min(p.row_words, kKvPackMaxDataWords);
+  const uint write_words = (p.is_v != 0u) ? (p.row_words - 1u) : p.row_words;
+  for (uint rr = 0u; rr < r_cnt; ++rr) {
+    const float inv_g = (p.is_v != 0u) ? (1.0f / sm_g[rr]) : 1.0f;
+    for (uint d = tid; d < hd; d += kKvPackAmxThreads) {
+      const uint b = (uint)sm_bits[d];
+      if (b == 0u) {
+        sm_code[d] = char(0);
       } else {
+        const float yc = (p.is_v != 0u) ? (sm_yc[rr * kDimMax + d] * inv_g) : sm_yc[rr * kDimMax + d];
         const float half_rng = (float)(1u << (b - 1u));
-        float q = floor(yc / st);
+        float q = floor(yc / sm_step[d]);
         if (q < -half_rng) {
           q = -half_rng;
         }
         if (q > half_rng - 1.0f) {
           q = half_rng - 1.0f;
         }
-        sm_code[tid] = char((int)q);
+        sm_code[d] = char((int)q);
       }
     }
-  }
-  if (tid == 0u) {
-    uint o = 0u;
-    for (uint idx = 0u; idx < hd; ++idx) {
-      const uint pc = (uint)perm_h[idx];
-      if (pc >= hd) {
-        bad = 1;
-        break;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device uint *out_row =
+        out_packed + ((size_t)kvh * (size_t)p.n_rows + (size_t)(r_base + rr)) * (size_t)p.row_words;
+    if (fast_b4 != 0u) {
+      const uint n_b4_words = hd >> 3u;
+      if (tid < n_b4_words) {
+        const uint base = tid << 3u;
+        uint packed = 0u;
+        for (uint k = 0u; k < 8u; ++k) {
+          const uint u = ((uint)((int)sm_code[base + k] + 8)) & 0xfu;
+          packed |= u << (k << 2u);
+        }
+        out_row[tid] = packed;
       }
-      const uint b = (uint)bits_h[pc];
-      if (b > 8u) {
-        bad = 1;
-        break;
+      for (uint w = n_b4_words + tid; w < write_words; w += kKvPackAmxThreads) {
+        out_row[w] = 0u;
       }
-      o += b;
-    }
-    const uint need_words = (o + 31u) / 32u + ((p.is_v != 0u) ? 1u : 0u);
-    if (need_words > p.row_words) {
-      bad = 1;
-    }
-  }
-  if (tg_any_bad(bad, tid >> 5u, tid & 31u, bad_lanes)) {
-    if (tid == 0u) {
-      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
-    }
-    return;
-  }
-  device uint *out_row =
-      out_packed + ((size_t)kvh * (size_t)p.n_rows + (size_t)r) * (size_t)p.row_words;
-  for (uint w = tid; w < p.row_words; w += kThreads) {
-    out_row[w] = 0u;
-  }
-  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-  if (tid == 0u) {
-    uint o = 0u;
-    for (uint idx = 0u; idx < hd; ++idx) {
-      const uint pc = (uint)perm_h[idx];
-      const uint b = (uint)bits_h[pc];
-      if (b == 0u) {
-        continue;
+    } else {
+      if (tid < data_words) {
+        atomic_store_explicit(&sm_out[tid], 0u, memory_order_relaxed);
       }
-      const uint u = ((uint)((int)sm_code[pc] + (int)(1u << (b - 1u)))) & ((1u << b) - 1u);
-      const uint word = o >> 5u;
-      const uint shift = o & 31u;
-      out_row[word] |= u << shift;
-      if (shift + b > 32u) {
-        out_row[word + 1u] |= u >> (32u - shift);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint idx = tid; idx < hd; idx += kKvPackAmxThreads) {
+        const uint pc = (uint)sm_perm[idx];
+        const uint b = (uint)sm_bits[pc];
+        if (b != 0u) {
+          const uint o = sm_off[idx];
+          const uint u = ((uint)((int)sm_code[pc] + (int)(1u << (b - 1u)))) & ((1u << b) - 1u);
+          const uint word = o >> 5u;
+          const uint shift = o & 31u;
+          atomic_fetch_or_explicit(&sm_out[word], u << shift, memory_order_relaxed);
+          if (shift + b > 32u) {
+            atomic_fetch_or_explicit(&sm_out[word + 1u], u >> (32u - shift), memory_order_relaxed);
+          }
+        }
       }
-      o += b;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint w = tid; w < write_words; w += kKvPackAmxThreads) {
+        out_row[w] = (w < data_words) ? atomic_load_explicit(&sm_out[w], memory_order_relaxed) : 0u;
+      }
     }
-    if (p.is_v != 0u) {
-      out_row[p.row_words - 1u] = (uint)as_type<ushort>(half(sm_g));
+    if (p.is_v != 0u && tid == 0u) {
+      out_row[p.row_words - 1u] = (uint)as_type<ushort>(half(sm_g[rr]));
+    }
+    if (rr + 1u < r_cnt) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
   }
 }
@@ -5637,13 +5756,21 @@ kernel void derived_kv_encode_pack(device const half *kv_cache [[buffer(0)]],
                                    constant DerivedKvPackParams &p [[buffer(9)]],
                                    uint3 tg_id [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float sm_xc[kMaxDim];
-  threadgroup float2 sm_ss[kWarps];
-  threadgroup float sm_g;
+  threadgroup float sm_xc[kKvPackAmxRows * kMaxDim];
+  threadgroup float sm_yc[kKvPackAmxRows * kMaxDim];
+  threadgroup float2 sm_ss[kKvPackAmxRows * kKvPackAmxWarps];
+  threadgroup float sm_g[kKvPackAmxRows];
+  threadgroup float sm_step[kMaxDim];
+  threadgroup uchar sm_bits[kMaxDim];
+  threadgroup ushort sm_perm[kMaxDim];
+  threadgroup uint sm_off[kMaxDim];
   threadgroup char sm_code[kMaxDim];
-  threadgroup uint bad_lanes[kWarps];
+  threadgroup atomic_uint sm_out[kKvPackMaxDataWords];
+  threadgroup uint sm_meta[1];
+  threadgroup uint bad_lanes[kKvPackAmxWarps];
   derived_kv_encode_pack_impl<kMaxDim>(kv_cache, mu, fwd, step, bits, perm, gain_den, out_packed,
-                                       status, p, sm_xc, sm_ss, sm_g, sm_code, bad_lanes, tg_id,
+                                       status, p, sm_xc, sm_yc, sm_ss, sm_g, sm_step, sm_bits,
+                                       sm_perm, sm_off, sm_code, sm_out, sm_meta, bad_lanes, tg_id,
                                        tid);
 }
 
@@ -5659,11 +5786,19 @@ kernel void derived_kv_encode_pack_d128(device const half *kv_cache [[buffer(0)]
                                         constant DerivedKvPackParams &p [[buffer(9)]],
                                         uint3 tg_id [[threadgroup_position_in_grid]],
                                         uint tid [[thread_index_in_threadgroup]]) {
-  threadgroup float sm_xc[128u];
-  threadgroup float2 sm_ss[kWarps];
-  threadgroup float sm_g;
+  threadgroup float sm_xc[kKvPackAmxRows * 128u];
+  threadgroup float sm_yc[kKvPackAmxRows * 128u];
+  threadgroup float2 sm_ss[kKvPackAmxRows * kKvPackAmxWarps];
+  threadgroup float sm_g[kKvPackAmxRows];
+  threadgroup float sm_step[128u];
+  threadgroup uchar sm_bits[128u];
+  threadgroup ushort sm_perm[128u];
+  threadgroup uint sm_off[128u];
   threadgroup char sm_code[128u];
-  threadgroup uint bad_lanes[kWarps];
+  threadgroup atomic_uint sm_out[kKvPackMaxDataWords];
+  threadgroup uint sm_meta[1];
+  threadgroup uint bad_lanes[kKvPackAmxWarps];
   derived_kv_encode_pack_impl<128u>(kv_cache, mu, fwd, step, bits, perm, gain_den, out_packed,
-                                    status, p, sm_xc, sm_ss, sm_g, sm_code, bad_lanes, tg_id, tid);
+                                    status, p, sm_xc, sm_yc, sm_ss, sm_g, sm_step, sm_bits, sm_perm,
+                                    sm_off, sm_code, sm_out, sm_meta, bad_lanes, tg_id, tid);
 }

@@ -1001,7 +1001,13 @@ impl Frame {
         bytes[24..28].copy_from_slice(&p.ring_mode.to_le_bytes());
         bytes[28..32].copy_from_slice(&p.is_v.to_le_bytes());
         bytes[32..36].copy_from_slice(&p.pad.to_le_bytes());
-        let grid: Grid = [p.n_rows as usize * THREADS, p.n_kv_head as usize, 1];
+        const KV_PACK_TILE_R: usize = 8;
+        const KV_PACK_THREADS: usize = 128;
+        let grid: Grid = [
+            (p.n_rows as usize).div_ceil(KV_PACK_TILE_R) * KV_PACK_THREADS,
+            p.n_kv_head as usize,
+            1,
+        ];
         if grid
             .iter()
             .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
@@ -1009,7 +1015,7 @@ impl Frame {
         {
             return Err(rule("kv_encode_pack launch grid exceeds u32::MAX threads"));
         }
-        self.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1)
+        self.encode(&kernel, &bindings, &bytes, grid, [KV_PACK_THREADS, 1, 1], 1)
     }
 }
 
