@@ -6596,14 +6596,15 @@ fn loopstep_group4_q8_batched_window_parity_and_graph_replay() {
     // Int8G32 explicitly to exercise the format-identity separation.
     assert!(!LoopStep::q8_kv(None, &f.model).expect("the pre-placement KV form"));
 
-    let mut batched = LoopStep::open_model(
+    let mut batched = LoopStep::open_model_with_kv(
         f.ctx.clone(),
         &f.loaded,
         &f.model,
         f.routing,
         SYNTH_CEILING_ROWS,
+        true,
     )
-    .expect("open default-on g4 Int8G32 step");
+    .expect("open explicit g4 Int8G32 step");
     let f16_step = LoopStep::open_model_with_kv(
         f.ctx.clone(),
         &f.loaded,
@@ -11347,12 +11348,13 @@ fn loopstep_pooled_window_and_stepper_honor_grammar_and_modifiers_on_device() {
     let tok = Tokenizer::from_bytes(tok_json.as_bytes()).expect("synth tokenizer");
 
     let open_serial = || {
-        let step = LoopStep::open_model(
+        let step = LoopStep::open_model_with_kv(
             f.ctx.clone(),
             &f.loaded,
             &f.model,
             f.routing,
             SYNTH_CEILING_ROWS,
+            true,
         )
         .expect("open serial LoopStep");
         let stepper = DeviceStepper::over(SynthPooledStep {
@@ -11481,8 +11483,9 @@ fn loopstep_pooled_window_and_stepper_honor_grammar_and_modifiers_on_device() {
         ));
     }
 
-    let step_pool = LoopStep::open_model(f.ctx.clone(), &f.loaded, &f.model, f.routing, 4096)
-        .expect("open pooled LoopStep");
+    let step_pool =
+        LoopStep::open_model_with_kv(f.ctx.clone(), &f.loaded, &f.model, f.routing, 4096, true)
+            .expect("open pooled LoopStep");
     assert!(step_pool.can_batch_window());
     let shape = step_pool.snapshot_shape();
     let ledger = Arc::new(ResourceLedger::discrete(8 << 30, 8 << 30));
