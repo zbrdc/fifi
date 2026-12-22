@@ -112,6 +112,21 @@ pub(crate) fn span_of(offset: u64, bytes: usize) -> (usize, usize) {
     (span as usize, (offset - start) as usize)
 }
 
+fn read_chunk(file: &File, at: u64, part: &mut [u8]) -> Result<(), String> {
+    let mut done = 0usize;
+    while done < part.len() {
+        match file.read_at(&mut part[done..], at + done as u64) {
+            Ok(0) => break,
+            Ok(n) => done += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                return Err(format!("read at {}: {error}", at + done as u64));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Reads `bytes` at `offset` of `file` (opened for direct reads) into the front of `dst`. `dst`
 /// must start at a sector-aligned address and hold at least [`span_of`]'s span; the extent's
 /// bytes end up `delta` bytes into it. A read that runs past the end of the file leaves the rest
@@ -139,43 +154,46 @@ pub(crate) fn read_extent(
     }
     let started = Instant::now();
     let threads = plan.threads.min(span.div_ceil(plan.chunk)).max(1);
-    let mut lanes: Vec<Vec<(u64, &mut [u8])>> = (0..threads).map(|_| Vec::new()).collect();
-    for (index, part) in dst[..span].chunks_mut(plan.chunk).enumerate() {
-        lanes[index % threads].push((start + (index * plan.chunk) as u64, part));
-    }
-    let outcome: Result<(), String> = std::thread::scope(|scope| {
-        let handles: Vec<_> = lanes
-            .into_iter()
-            .map(|lane| {
-                scope.spawn(move || -> Result<(), String> {
-                    for (at, part) in lane {
-                        let mut done = 0usize;
-                        while done < part.len() {
-                            match file.read_at(&mut part[done..], at + done as u64) {
-                                Ok(0) => break,
-                                Ok(n) => done += n,
-                                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                                Err(error) => {
-                                    return Err(format!("read at {}: {error}", at + done as u64));
-                                }
-                            }
-                        }
-                    }
-                    Ok(())
-                })
-            })
-            .collect();
+    let outcome: Result<(), String> = if threads == 1 {
+        let mut at = start;
         let mut result = Ok(());
-        for handle in handles {
-            let joined = handle
-                .join()
-                .unwrap_or_else(|_| Err("a reader thread panicked".to_string()));
-            if result.is_ok() {
-                result = joined;
+        for part in dst[..span].chunks_mut(plan.chunk) {
+            if let Err(err) = read_chunk(file, at, part) {
+                result = Err(err);
+                break;
             }
+            at += part.len() as u64;
         }
         result
-    });
+    } else {
+        let mut lanes: Vec<Vec<(u64, &mut [u8])>> = (0..threads).map(|_| Vec::new()).collect();
+        for (index, part) in dst[..span].chunks_mut(plan.chunk).enumerate() {
+            lanes[index % threads].push((start + (index * plan.chunk) as u64, part));
+        }
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = lanes
+                .into_iter()
+                .map(|lane| {
+                    scope.spawn(move || -> Result<(), String> {
+                        for (at, part) in lane {
+                            read_chunk(file, at, part)?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            let mut result = Ok(());
+            for handle in handles {
+                let joined = handle
+                    .join()
+                    .unwrap_or_else(|_| Err("a reader thread panicked".to_string()));
+                if result.is_ok() {
+                    result = joined;
+                }
+            }
+            result
+        })
+    };
     outcome.map_err(read_error)?;
     Ok(ExtentStats {
         bytes: span as u64,
