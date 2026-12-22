@@ -428,6 +428,51 @@ fn stop_picks_are_the_live_tips_newest_first() {
 }
 
 #[test]
+fn spill_and_stop_picks_handle_duplicates_empty_scopes_and_mixed_chains() {
+    let a = key(10, 1);
+    let mut ab = a.clone();
+    ab.extend(key(5, 2));
+    let mut abc = ab.clone();
+    abc.extend(key(5, 3));
+    // Duplicate `a` under None and Some("") normalize to the same scope; duplicate `ab` stays
+    // live only when no strictly longer tip covers it.
+    let entries = [
+        Stored {
+            key: &a,
+            tip: true,
+            tenant_scope: None,
+        },
+        Stored {
+            key: &a,
+            tip: true,
+            tenant_scope: Some(""),
+        },
+        Stored {
+            key: &ab,
+            tip: true,
+            tenant_scope: None,
+        },
+        Stored {
+            key: &ab,
+            tip: true,
+            tenant_scope: Some(""),
+        },
+        Stored {
+            key: &ab,
+            tip: false,
+            tenant_scope: None,
+        },
+        Stored {
+            key: &abc,
+            tip: true,
+            tenant_scope: Some("other"),
+        },
+    ];
+    assert_eq!(spill_picks(&entries, entries.len()), vec![2, 3, 4, 5]);
+    assert_eq!(stop_picks(&entries), vec![5, 3, 2]);
+}
+
+#[test]
 fn memory_is_short_only_when_the_host_cannot_fund_another_entry_above_the_reserve() {
     let gib = 1u64 << 30;
     assert!(!host_memory_is_short(Some(40 * gib), gib, 2 * gib));

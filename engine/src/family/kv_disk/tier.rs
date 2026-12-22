@@ -1213,39 +1213,59 @@ pub(crate) struct Stored<'a> {
     pub(crate) tenant_scope: Option<&'a str>,
 }
 
-/// Whether a tip of `entries` is dead: a longer tip of the same tenant/namespace and conversation
-/// covers every prompt it would.
-fn extended_by_a_tip(entries: &[Stored<'_>], of: &Stored<'_>) -> bool {
-    let of_scope = of.tenant_scope.filter(|s| !s.is_empty());
-    of.tip
-        && entries.iter().any(|newer| {
-            newer.tip
-                && newer.tenant_scope.filter(|s| !s.is_empty()) == of_scope
-                && newer.key.len() > of.key.len()
-                && newer.key.starts_with(of.key)
-        })
+/// Flags every tip in `entries` eclipsed by a strictly longer tip of the same tenant/namespace
+/// in one `O(nodes)` post-order pass per scope instead of an `O(N^2 * L)` prefix scan.
+fn dead_tip_flags(entries: &[Stored<'_>]) -> Vec<bool> {
+    let mut dead = vec![false; entries.len()];
+    if entries.iter().filter(|e| e.tip).count() <= 1 {
+        return dead;
+    }
+    let mut tries: std::collections::HashMap<
+        Option<&str>,
+        crate::family::prefix_index::TokenPrefixIndex<usize>,
+    > = std::collections::HashMap::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry.tip {
+            let scope = entry.tenant_scope.filter(|s| !s.is_empty());
+            tries
+                .entry(scope)
+                .or_default()
+                .insert(std::sync::Arc::from(entry.key), idx);
+        }
+    }
+    for trie in tries.values() {
+        trie.for_each_branch_rank(|&idx, rank| {
+            if rank > 0 {
+                dead[idx] = true;
+            }
+        });
+    }
+    dead
 }
 
 /// Which stored entries to offer the disk now, as indexes into `entries` (least recently used
 /// first): the `want` oldest, less the dead tips. `entries` are in use order, oldest first.
 pub(crate) fn spill_picks(entries: &[Stored<'_>], want: usize) -> Vec<usize> {
-    entries
-        .iter()
-        .enumerate()
-        .take(want)
-        .filter(|(_, entry)| !extended_by_a_tip(entries, entry))
-        .map(|(at, _)| at)
-        .collect()
+    let limit = want.min(entries.len());
+    if limit == 0 {
+        return Vec::new();
+    }
+    if !entries[..limit].iter().any(|entry| entry.tip) {
+        return (0..limit).collect();
+    }
+    let dead = dead_tip_flags(entries);
+    (0..limit).filter(|&at| !dead[at]).collect()
 }
 
 /// Which stored entries a graceful stop writes: the live tips, newest first. What is not a tip is
 /// left out; a tip that a longer tip extends is dead.
 pub(crate) fn stop_picks(entries: &[Stored<'_>]) -> Vec<usize> {
+    let dead = dead_tip_flags(entries);
     entries
         .iter()
         .enumerate()
         .rev()
-        .filter(|(_, entry)| entry.tip && !extended_by_a_tip(entries, entry))
+        .filter(|&(at, entry)| entry.tip && !dead[at])
         .map(|(at, _)| at)
         .collect()
 }
