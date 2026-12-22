@@ -4641,6 +4641,7 @@ mod tests {
         //   T_restore (~191 ms) + T_delta (12 ms) = 203 ms > T_cold (171.4 ms) -> skip to cold!
         // - Long prompt (17,000 tokens, 16,384 cached -> ~13.11 MiB):
         //   T_restore (~449 ms) + T_delta (77 ms) = 526 ms <= T_cold (2,125 ms) -> promote NVMe!
+        let _cost_guard = crate::family::kv_disk::cost::cost_gate_test_guard();
         tier.record_prefill_sample(1_600, 200.0);
         tier.record_restore_sample(3_000_000, 100.0);
 
@@ -4890,6 +4891,7 @@ mod tests {
         let outcome = live.drain_pending_with_bound(&PATIENT);
         assert!(outcome.persisted && !outcome.failed_or_timed_out);
 
+        let _cost_guard = crate::family::kv_disk::cost::cost_gate_test_guard();
         live.record_prefill_sample(1_088, 404.0);
         live.record_prefill_sample(96, 237.3);
         // Slow contended restore (600 ms > 404 ms bypassed bulk prefill): skip & preserve entry.

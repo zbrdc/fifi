@@ -2839,6 +2839,7 @@ mod async_promote_tests {
 
         // Calibrate fast prefill (100 tok/ms => 1,024 pos cold = 10.24 ms) vs slow restore
         // (10,000 B/ms => 262,144 B restore = 12 + 26.2 = 38.2 ms > 10.24 ms).
+        let _cost_guard = crate::family::kv_disk::cost::cost_gate_test_guard();
         crate::family::kv_disk::cost::set_cost_gate_override_for_test(Some(true));
         disk.record_prefill_sample(1_024, 10.24);
         disk.record_prefill_sample(64, 1.0);
@@ -2920,7 +2921,6 @@ mod async_promote_tests {
             store_override.longest_candidate_len(&prompt_short, &0u8),
             Some(short_key.len())
         );
-        crate::family::kv_disk::cost::set_cost_gate_override_for_test(None);
     }
 
     #[test]

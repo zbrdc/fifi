@@ -320,6 +320,7 @@ fn inkling_latency_aware_restore_selects_cold_on_short_prompt_and_nvme_on_long_c
     // Calibrate prefill (4.0 tok/ms) and restore (10,000 B/ms): on the 1,280-token prompt, fixed
     // 40-visit SWA + conv overhead pushes T_restore + T_delta above T_cold, whereas at 4,600
     // tokens only the 8 global visits grow and NVMe restoration beats cold prefill.
+    let _cost_guard = crate::family::kv_disk::cost::cost_gate_test_guard();
     tier.record_prefill_sample(1_600, 400.0);
     tier.record_restore_sample(1_000_000, 100.0);
 

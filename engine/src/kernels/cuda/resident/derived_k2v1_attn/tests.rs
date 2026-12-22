@@ -3929,11 +3929,7 @@ fn derived_kv_fit_cov_and_finish_table_parity_and_refusals() {
     assert_eq!(read_u32(&st_dev, &stream) & 4, 4);
 }
 
-fn build_synthetic_k4v4_d256(
-    rows: usize,
-    gqa: usize,
-    k_row_words: usize,
-) -> (
+type SyntheticK4v4D256 = (
     Vec<f32>,
     Vec<u32>,
     Vec<i8>,
@@ -3941,7 +3937,9 @@ fn build_synthetic_k4v4_d256(
     Vec<u32>,
     Vec<i8>,
     Vec<f32>,
-) {
+);
+
+fn build_synthetic_k4v4_d256(rows: usize, gqa: usize, k_row_words: usize) -> SyntheticK4v4D256 {
     let hd = 256usize;
     let v_row_words = 33usize;
     let q_all: Vec<f32> = (0..gqa * hd)

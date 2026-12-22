@@ -843,6 +843,7 @@ fn flint_mlx_framed_disk_roundtrip_reuses_page_chunks_and_restores_async() {
         roots: 0,
         entries: 2,
     });
+    let _cost_guard = crate::family::kv_disk::cost::cost_gate_test_guard();
     disk.record_prefill_sample(4_096, 1.0); // 4,096 tok/ms (artificially ultra-fast cold prefill)
     disk.record_restore_sample_for_test(full_turn2_bytes, 500.0); // slow restore
     let skipped = {

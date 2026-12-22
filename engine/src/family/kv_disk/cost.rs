@@ -30,6 +30,24 @@ static COST_GATE_TEST_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic:
 
 #[cfg(test)]
 #[allow(dead_code)]
+pub(crate) struct CostGateTestGuard(std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl Drop for CostGateTestGuard {
+    fn drop(&mut self) {
+        COST_GATE_TEST_OVERRIDE.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn cost_gate_test_guard() -> CostGateTestGuard {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    CostGateTestGuard(LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn set_cost_gate_override_for_test(enabled: Option<bool>) {
     let raw = match enabled {
         None => 0,

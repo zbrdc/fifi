@@ -6716,6 +6716,7 @@ mod tests {
 
         // 3. Calibrate fast prefill + slow restore -> breakeven cost gate skips restore and
         //    preserves the valid checkpoint on disk.
+        let _cost_guard = crate::family::kv_disk::cost::cost_gate_test_guard();
         crate::family::kv_disk::cost::set_cost_gate_override_for_test(Some(true));
         if let Some(disk) = executor.disk.as_mut() {
             disk.record_prefill_sample(1_024, 5.0);
@@ -6770,7 +6771,6 @@ mod tests {
                 "async restored logits row {n}"
             );
         }
-        crate::family::kv_disk::cost::set_cost_gate_override_for_test(None);
     }
 
     #[test]
