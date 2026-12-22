@@ -400,6 +400,305 @@ pub(crate) fn read_logits_row(
     read_logits_range(stream, logits.range(0, logits.bytes())?, vocab)
 }
 
+/// One visible head shard participating in [`sample_sharded_shortlist`].
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged for multi-card sharded-head sampling (e.g., qwen36 CardSession)"
+    )
+)]
+pub(crate) struct ShortlistShard<'a> {
+    pub(crate) ctx: &'a CudaContext,
+    pub(crate) stream: &'a DeviceStream,
+    /// Global vocabulary row index where this shard's logits begin.
+    pub(crate) start: usize,
+    pub(crate) logits: DeviceRange<'a>,
+    pub(crate) scratch: DeviceRange<'a>,
+}
+
+/// Whether `sampler` can draw from a cross-shard top-`K` shortlist without pulling the full
+/// distributed logits row over PCIe. Excludes grammar masks, modifiers, logprobs, capture, and
+/// greedy draws (greedy uses the smaller argmax winner path).
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged for multi-card sharded-head sampling (e.g., qwen36 CardSession)"
+    )
+)]
+pub(crate) fn can_sharded_shortlist_sample(
+    sampler: &Sampler,
+    vocab: usize,
+    session_vocab: usize,
+) -> bool {
+    if vocab == 0
+        || vocab > session_vocab
+        || u32::try_from(vocab).is_err()
+        || sampler.is_grammar_mask_active()
+        || sampler.capture_armed()
+        || sampler.has_logits_modifiers()
+        || sampler.wants_logprobs()
+        || sampler.is_greedy()
+    {
+        return false;
+    }
+    let top_k = sampler.params().top_k() as usize;
+    if (1..=shortlist::K).contains(&top_k) {
+        return true;
+    }
+    top_k == 0 && sampler.open_unconstrained_draw_on_device()
+}
+
+/// Merges per-shard top-`K` `(local_id, logit)` shortlists into the exact global top-`k`
+/// ordered by descending logit and ascending global token id (matching host `Sampler::sample`).
+/// Drops padded ids `>= vocab`, rejects non-finite logits, overflow, and duplicate global ids.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged for multi-card sharded-head sampling (e.g., qwen36 CardSession)"
+    )
+)]
+pub(crate) fn merge_sharded_shortlists(
+    shards: impl IntoIterator<Item = (usize, Vec<(u32, f32)>)>,
+    vocab: usize,
+    k: usize,
+) -> Result<Vec<(u32, f32)>, EngError> {
+    if k == 0 || vocab == 0 || u32::try_from(vocab).is_err() {
+        return Err(EngError::BadRequest(format!(
+            "sharded shortlist requires positive k ({k}) and u32 vocab ({vocab})"
+        )));
+    }
+    let mut merged = Vec::new();
+    for (start, entries) in shards {
+        for (local_id, logit) in entries {
+            if !logit.is_finite() {
+                return Err(EngError::Backend {
+                    operation: "sample",
+                    message: "device shortlist found non-finite logits".to_owned(),
+                });
+            }
+            let global = start
+                .checked_add(local_id as usize)
+                .ok_or_else(|| EngError::Backend {
+                    operation: "sample",
+                    message: "sharded shortlist token index overflows".to_owned(),
+                })?;
+            if global >= vocab {
+                continue;
+            }
+            merged.push((global as u32, logit));
+        }
+    }
+    if merged.is_empty() {
+        return Err(EngError::Backend {
+            operation: "sample",
+            message: "sharded shortlist produced no visible candidates".to_owned(),
+        });
+    }
+    merged.sort_unstable_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    for pair in merged.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(EngError::BadRequest(format!(
+                "sharded shortlist received duplicate global token id {}",
+                pair[0].0
+            )));
+        }
+    }
+    merged.truncate(k);
+    Ok(merged)
+}
+
+/// Rescales per-shard softmax masses (each anchored at its own shard maximum `max_c`) onto
+/// `global_max` in `f64`. Enforces `max_c <= global_max` so every exponent is non-positive.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged for multi-card sharded-head sampling (e.g., qwen36 CardSession)"
+    )
+)]
+pub(crate) fn combine_sharded_masses(
+    shard_max_and_mass: &[(f32, f64)],
+    global_max: f32,
+    inv_temperature: f32,
+) -> Result<f64, EngError> {
+    if !inv_temperature.is_finite() || inv_temperature <= 0.0 || !global_max.is_finite() {
+        return Err(EngError::BadRequest(
+            "sharded softmax mass requires finite positive inverse temperature and global max"
+                .to_owned(),
+        ));
+    }
+    let mut total = 0.0_f64;
+    let inv_t = f64::from(inv_temperature);
+    let gmax = f64::from(global_max);
+    for &(max_c, mass_c) in shard_max_and_mass {
+        if !max_c.is_finite() || max_c > global_max || !mass_c.is_finite() || mass_c < 0.0 {
+            return Err(EngError::Backend {
+                operation: "sample",
+                message: format!(
+                    "invalid sharded softmax mass entry (max={max_c}, global_max={global_max}, mass={mass_c})"
+                ),
+            });
+        }
+        total += mass_c * ((f64::from(max_c) - gmax) * inv_t).exp();
+    }
+    if !total.is_finite() || total <= 0.0 {
+        return Err(EngError::Backend {
+            operation: "sample",
+            message: format!("combined sharded softmax mass is not positive finite ({total})"),
+        });
+    }
+    Ok(total)
+}
+
+/// Runs `shortlist` (and `shortlist_mass` for open-vocabulary `top_k == 0`) in parallel across
+/// visible head shards, reads back only `176 B` (or `240 B` with mass) per shard, merges them on
+/// the host, and invokes `sampler` (calling `fallback_row` only if the open certificate declines).
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged for multi-card sharded-head sampling (e.g., qwen36 CardSession)"
+    )
+)]
+pub(crate) fn sample_sharded_shortlist(
+    shards: &[ShortlistShard<'_>],
+    sampler: &mut Sampler,
+    vocab: usize,
+    fallback_row: impl FnOnce() -> Result<Vec<f32>, EngError>,
+) -> Result<u32, EngError> {
+    if shards.is_empty() || vocab == 0 || u32::try_from(vocab).is_err() {
+        return Err(EngError::BadRequest(format!(
+            "sharded shortlist requires non-empty shards and u32 vocab ({vocab})"
+        )));
+    }
+    if !can_sharded_shortlist_sample(sampler, vocab, vocab) {
+        return Err(EngError::BadRequest(
+            "sampler configuration is not eligible for sharded shortlist".to_owned(),
+        ));
+    }
+    let top_k = sampler.params().top_k() as usize;
+    let want_mass = top_k == 0;
+    if !want_mass && !(1..=shortlist::K).contains(&top_k) {
+        return Err(EngError::BadRequest(format!(
+            "sharded shortlist requires top_k 0 or 1..={}, got {top_k}",
+            shortlist::K
+        )));
+    }
+    let inv_temperature = if want_mass {
+        let t = (1.0 / sampler.params().temperature()) as f32;
+        if !t.is_finite() || t <= 0.0 {
+            return Err(EngError::BadRequest(
+                "sharded open shortlist requires finite positive temperature".to_owned(),
+            ));
+        }
+        Some(t)
+    } else {
+        None
+    };
+    let need_scratch = if want_mass {
+        shortlist::MASS_SCRATCH_BYTES
+    } else {
+        shortlist::SCRATCH_BYTES
+    };
+    // Queue every visible shard before synchronizing any card so shards run in parallel.
+    let mut active = Vec::with_capacity(shards.len());
+    for shard in shards {
+        if shard.start >= vocab {
+            continue;
+        }
+        let shard_rows = shard.logits.bytes() / size_of::<f32>();
+        let visible_n = shard_rows.min(vocab - shard.start);
+        if visible_n == 0 {
+            continue;
+        }
+        if shard.scratch.bytes() < need_scratch {
+            return Err(EngError::MemoryPlan(format!(
+                "sharded shortlist scratch has {} bytes, needs {need_scratch}",
+                shard.scratch.bytes()
+            )));
+        }
+        let logits_range = shard.logits.slice(0, visible_n * size_of::<f32>())?;
+        let shortlist_scratch = shard.scratch.slice(0, shortlist::SCRATCH_BYTES)?;
+        shard.ctx.shortlist(
+            shard.stream,
+            ShortlistCall {
+                k: shortlist::K,
+                logits: logits_range,
+                scratch: shortlist_scratch,
+                n: visible_n,
+            },
+        )?;
+        if let Some(inv_t) = inv_temperature {
+            let mass_scratch = shard.scratch.slice(0, shortlist::MASS_SCRATCH_BYTES)?;
+            shard.ctx.shortlist_mass(
+                shard.stream,
+                ShortlistMassCall {
+                    k: shortlist::K,
+                    logits: logits_range,
+                    scratch: mass_scratch,
+                    n: visible_n,
+                    inv_temperature: inv_t,
+                },
+            )?;
+        }
+        active.push((shard, visible_n));
+    }
+    if active.is_empty() {
+        return Err(EngError::Backend {
+            operation: "sample",
+            message: "sharded shortlist had no visible shards".to_owned(),
+        });
+    }
+    let mut per_shard = Vec::with_capacity(active.len());
+    let mut max_and_mass = Vec::with_capacity(active.len());
+    const COMBINED: usize = shortlist::RESULT_BYTES + shortlist::MASS_PARTS * 8;
+    let mut buf = [0u8; COMBINED];
+    for (shard, visible_n) in active {
+        let read_len = if want_mass {
+            COMBINED
+        } else {
+            shortlist::RESULT_BYTES
+        };
+        shard.scratch.buffer().read_at(
+            shard.stream,
+            shard.scratch.offset() + shortlist::RESULT_OFFSET,
+            &mut buf[..read_len],
+        )?;
+        let entries = decode_shortlist(&buf[..shortlist::RESULT_BYTES], visible_n)?;
+        if want_mass {
+            let shard_max = entries
+                .first()
+                .map(|&(_, l)| l)
+                .ok_or_else(|| EngError::Backend {
+                    operation: "sample",
+                    message: "sharded shortlist returned an empty shard".to_owned(),
+                })?;
+            let mass: f64 = buf[shortlist::RESULT_BYTES..COMBINED]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|part| f64::from_le_bytes(*part))
+                .sum();
+            max_and_mass.push((shard_max, mass));
+        }
+        per_shard.push((shard.start, entries));
+    }
+    let merged = merge_sharded_shortlists(per_shard, vocab, shortlist::K)?;
+    if let Some(inv_t) = inv_temperature {
+        let global_mass = combine_sharded_masses(&max_and_mass, merged[0].1, inv_t)?;
+        sampler.sample_open_shortlist(&merged, vocab, global_mass, fallback_row)
+    } else {
+        sampler.sample_shortlist(&merged, vocab)
+    }
+}
+
 pub(crate) fn decode_shortlist(bytes: &[u8], vocab: usize) -> Result<Vec<(u32, f32)>, EngError> {
     if bytes.len() < shortlist::RESULT_BYTES {
         return Err(EngError::Backend {
@@ -997,5 +1296,77 @@ mod tests {
         for (idx, (&a, &b)) in got.iter().zip(&expected).enumerate() {
             assert_eq!(a.to_bits(), b.to_bits(), "idx={idx}: got {a:?} vs {b:?}");
         }
+    }
+
+    #[test]
+    fn merge_sharded_shortlists_sorts_ties_drops_padding_and_rejects_bad_inputs() {
+        let s0 = vec![(0u32, 3.0f32), (2, 3.0), (5, 1.0)];
+        let s1 = vec![(1u32, 4.5f32), (0, 3.0), (4, 9.0)];
+        // vocab=10 drops shard-1 local 4 (global 10 >= 10). Ties (including +0.0/-0.0) keep ascending global id.
+        let got = merge_sharded_shortlists([(0, s0), (6, s1)], 10, 4).expect("merge");
+        assert_eq!(got, vec![(7, 4.5), (0, 3.0), (2, 3.0), (6, 3.0)]);
+        let z = merge_sharded_shortlists([(0, vec![(1, -0.0f32)]), (2, vec![(0, 0.0f32)])], 4, 2)
+            .expect("signed zero tie");
+        assert_eq!(z.iter().map(|&(id, _)| id).collect::<Vec<_>>(), vec![1, 2]);
+
+        // Non-finite logit rejected.
+        assert!(matches!(
+            merge_sharded_shortlists([(0, vec![(0, f32::NAN)])], 4, 4),
+            Err(EngError::Backend {
+                operation: "sample",
+                ..
+            })
+        ));
+        // Duplicate global token id rejected.
+        assert!(matches!(
+            merge_sharded_shortlists([(0, vec![(3, 1.0)]), (2, vec![(1, 2.0)])], 8, 4),
+            Err(EngError::BadRequest(_))
+        ));
+        // Empty visible result after dropping padding rejected.
+        assert!(matches!(
+            merge_sharded_shortlists([(4, vec![(0, 1.0)])], 4, 4),
+            Err(EngError::Backend {
+                operation: "sample",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn combine_sharded_masses_matches_full_row_f64_reference() {
+        let row = [1.2_f32, -0.5, 3.8, 0.4, 2.1, -2.0, 3.8, 1.9];
+        let temp = 0.7_f32;
+        let inv_t = 1.0_f32 / temp;
+        let shard0 = &row[..3];
+        let shard1 = &row[3..];
+        let shard_stats = |s: &[f32]| -> (f32, f64) {
+            let m = s.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f64 = s.iter().map(|&x| f64::from(((x - m) * inv_t).exp())).sum();
+            (m, sum)
+        };
+        let s0 = shard_stats(shard0);
+        let s1 = shard_stats(shard1);
+        let gmax = s0.0.max(s1.0);
+        let combined = combine_sharded_masses(&[s0, s1], gmax, inv_t).expect("combine");
+        let expected: f64 = row
+            .iter()
+            .map(|&x| ((f64::from(x) - f64::from(gmax)) * f64::from(inv_t)).exp())
+            .sum();
+        assert!(
+            (combined - expected).abs() <= 1e-6 * expected,
+            "combined={combined} expected={expected}"
+        );
+        // Reject shard max strictly above global max and non-positive inverse temperature.
+        assert!(matches!(
+            combine_sharded_masses(&[(4.0, 1.0)], 3.0, inv_t),
+            Err(EngError::Backend {
+                operation: "sample",
+                ..
+            })
+        ));
+        assert!(matches!(
+            combine_sharded_masses(&[(1.0, 1.0)], 1.0, 0.0),
+            Err(EngError::BadRequest(_))
+        ));
     }
 }
