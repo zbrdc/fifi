@@ -31,7 +31,7 @@ use crate::{
         step::mailbox_decode::{MailboxDecode, MailboxTotals},
     },
     kernels::cuda::{
-        CudaContext, DeviceEvent, DeviceRange, DeviceStream, NativeWeight, PinnedBuf,
+        CudaContext, DeviceEvent, DeviceStream, NativeWeight, PinnedBuf,
         resident::matvec_q::QuantType,
     },
     kernels::expert_cpu::{ExpertActivation, ExpertShape},

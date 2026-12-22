@@ -134,7 +134,9 @@ impl MailboxDecode {
         activation: ExpertActivation,
     ) -> Result<Option<Self>, EngError> {
         if block_indices.is_empty()
-            || slots == 0
+            || block_indices.len() > 1024
+            || experts > 4096
+            || slots < top_k
             || slots > experts
             || top_k == 0
             || top_k > MAX_TOP_K
@@ -348,6 +350,9 @@ impl MailboxDecode {
         self.totals.requests = self.totals.requests.saturating_add(served.served);
         let busy_us = served.busy.as_micros().min(u128::from(u64::MAX)) as u64;
         self.totals.busy_us = self.totals.busy_us.saturating_add(busy_us);
+        if status_res.is_err() {
+            self.poisoned = true;
+        }
         status_res?;
         if let Some(err) = served.first_error {
             self.poisoned = true;

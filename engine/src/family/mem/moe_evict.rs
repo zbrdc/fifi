@@ -1049,12 +1049,13 @@ impl MoeEvictConfig {
             read(ENV_PREFILL_BUDGET_MIB_PER_K)?.as_deref(),
             read(ENV_MAX_PCT)?.as_deref(),
             read(ENV_MAX_LAYERS_PCT)?.as_deref(),
-            read(ENV_USE_MAILBOX)?.as_deref(),
+            None,
             read(ENV_POLICY)?.as_deref(),
             read(ENV_SWAP_MIN_DWELL)?.as_deref(),
             read(ENV_SWAP_RATIO)?.as_deref(),
             read(ENV_MAX_SWAPS)?.as_deref(),
         )?;
+        cfg.use_mailbox = use_mailbox_from_env()?;
         cfg.apply_e12_env(
             read(ENV_SWAP_INTERVAL)?.as_deref(),
             read(ENV_ASYNC_STAGE)?.as_deref(),

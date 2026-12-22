@@ -340,10 +340,13 @@ impl TokenDevice for GgufDevice {
         }) {
             eprintln!("flash-next gguf: {line}");
         }
-        let step = &self.owner.step().step;
+        let GgufRun { step, moe, .. } = self.owner.step_mut();
         let token = step.argmax_token(sampler_vocab);
+        let mb_res = moe.finish_mailbox(&step.ctx, &step.stream);
         let _ = self.clock.close(&step.stream, Phases::End.index(), 0);
-        token.map(Some)
+        let token = token?;
+        mb_res?;
+        Ok(Some(token))
     }
 
     fn takes_shortlist(&self) -> bool {
