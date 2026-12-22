@@ -515,6 +515,11 @@ impl Weights {
         &self.geometry
     }
 
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn gguf(&self) -> Option<&Arc<GgufWeights>> {
+        self.gguf.as_ref()
+    }
+
     pub(crate) fn layers(&self) -> &[Layer] {
         &self.layers
     }

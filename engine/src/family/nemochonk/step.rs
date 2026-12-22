@@ -677,6 +677,118 @@ impl TokenStepper for Step {
     }
 }
 
+/// Serving stepper selecting the shared CUDA 13.0 path or the host CPU rollback/checkpoint step.
+pub(crate) enum ServeStep {
+    Cpu(Step),
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    Cuda(Box<super::cuda_step::CudaStep>),
+}
+
+impl ServeStep {
+    pub(crate) fn open(weights: Weights, cuda: bool, limit: u32) -> Result<Self, EngError> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if cuda {
+            return Ok(Self::Cuda(Box::new(super::cuda_step::CudaStep::open(
+                weights,
+                limit as usize,
+            )?)));
+        }
+        Ok(Self::Cpu(Step::open_for_serve(weights, cuda, limit)?))
+    }
+
+    pub(crate) fn geometry(&self) -> &Geometry {
+        match self {
+            Self::Cpu(step) => step.weights.geometry(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::Cuda(step) => step.geometry(),
+        }
+    }
+}
+
+impl TokenStepper for ServeStep {
+    const OPERATION: &'static str = "nemochonk_logits";
+
+    fn feed(&mut self, token: u32) -> Result<(), EngError> {
+        match self {
+            Self::Cpu(step) => step.feed(token),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::Cuda(step) => step.feed(token),
+        }
+    }
+
+    fn feed_rows(&mut self, tokens: &[u32]) -> Result<(), EngError> {
+        match self {
+            Self::Cpu(step) => step.feed_rows(tokens),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::Cuda(step) => step.feed_rows(tokens),
+        }
+    }
+
+    fn logits(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
+        match self {
+            Self::Cpu(step) => step.logits(token),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::Cuda(step) => step.logits(token),
+        }
+    }
+
+    fn fed(&self) -> usize {
+        match self {
+            Self::Cpu(step) => step.fed(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::Cuda(step) => step.fed(),
+        }
+    }
+
+    fn reset(&mut self) -> Result<(), EngError> {
+        match self {
+            Self::Cpu(step) => step.reset(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::Cuda(step) => step.reset(),
+        }
+    }
+
+    fn kept_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Cpu(step) => step.kept_bytes(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::Cuda(step) => step.kept_bytes(),
+        }
+    }
+
+    fn keeps_full_state_in_ram(&self) -> bool {
+        match self {
+            Self::Cpu(step) => step.keeps_full_state_in_ram(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::Cuda(step) => step.keeps_full_state_in_ram(),
+        }
+    }
+
+    fn keep(&mut self) -> Result<Kept, EngError> {
+        match self {
+            Self::Cpu(step) => step.keep(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::Cuda(step) => step.keep(),
+        }
+    }
+
+    fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+        match self {
+            Self::Cpu(step) => step.put_back(kept),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::Cuda(step) => step.put_back(kept),
+        }
+    }
+
+    fn kept_generation(&self) -> u64 {
+        match self {
+            Self::Cpu(step) => step.kept_generation(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::Cuda(step) => step.kept_generation(),
+        }
+    }
+}
+
 fn read_streams(
     connection: &WideConnection,
     norm: &[f32],

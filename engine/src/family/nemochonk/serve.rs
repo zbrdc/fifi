@@ -32,7 +32,7 @@ use super::{
     FAMILY,
     backend::checkpoint_context,
     checkpoint::CheckpointManifest,
-    step::{Step, snapshot_shape},
+    step::{ServeStep, snapshot_shape},
     weights::{LIMITS, Weights},
 };
 
@@ -149,9 +149,9 @@ pub(crate) fn start_engine(
                 Weights::open_checkpoint(CheckpointManifest::open(directory)?)?
             }
         };
-        let step = Step::open_for_serve(weights, cuda, limit)?;
+        let step = ServeStep::open(weights, cuda, limit)?;
         let disk_tier = if prefix_reuse {
-            let shape = snapshot_shape(step.weights.geometry())?;
+            let shape = snapshot_shape(step.geometry())?;
             let (label, adapter, backend_tag, numeric_path) = if cuda {
                 (
                     "nemochonk cuda",

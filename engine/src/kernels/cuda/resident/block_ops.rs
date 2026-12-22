@@ -685,10 +685,6 @@ impl<'b> BlockOp<'b> {
     }
 
     /// Exact `f64` mean/variance LayerNorm.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wide-step ops await first production caller")
-    )]
     pub(crate) fn layer_norm(
         dim: usize,
         eps: f32,
@@ -885,10 +881,6 @@ impl<'b> BlockOp<'b> {
     /// `NaN -> +inf`, lower-id tiebreak, and raw unbiased mass division; distinct from Nemotron
     /// 3.5's grouped routing and Flash-Next's multi-warp `router.cu` path).
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wide-step ops await first production caller")
-    )]
     pub(crate) fn sigmoid_bias_route(
         experts: usize,
         top_k: usize,
@@ -920,10 +912,6 @@ impl<'b> BlockOp<'b> {
     }
 
     /// Weighted reduction `out[d] = sum_r weights[r] * rows[r * dim + d]`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wide-step ops await first production caller")
-    )]
     pub(crate) fn weighted_sum_rows(
         count: usize,
         dim: usize,
@@ -943,10 +931,6 @@ impl<'b> BlockOp<'b> {
     }
 
     /// Elementwise vector addition `out[i] = a[i] + b[i]`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wide-step ops await first production caller")
-    )]
     pub(crate) fn vec_add(
         count: usize,
         a: DeviceRange<'b>,
@@ -965,10 +949,6 @@ impl<'b> BlockOp<'b> {
     }
 
     /// Exact `f64` RMSNorm (`out[d] = x[d] * w[d] / sqrt(mean(x^2) + eps)`).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wide-step ops await first production caller")
-    )]
     pub(crate) fn rms_plain(
         dim: usize,
         eps: f32,
@@ -1116,10 +1096,6 @@ impl CudaContext {
     /// radix `qsa_select_signed` when `pos + 1 > dsa_topk` (replacing the retired serial
     /// `dsa_select_kernel`), and `dsa_gqa` (op 34). All validation runs before any launch.
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wide-step DSA attention awaits Slice 2C caller")
-    )]
     pub(crate) fn dsa_attend(
         &self,
         stream: &DeviceStream,
