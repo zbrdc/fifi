@@ -28,6 +28,7 @@
 #include "abi.h"
 #include "device.h"
 #include "resident/k4_scales.cuh"
+#include "resident/matvec_common.cuh"
 #include "resident/matvec_expert_q.h"
 
 namespace {
@@ -136,11 +137,6 @@ __device__ __forceinline__ float half_at(const unsigned char *p) {
     return __half2float(__ldg(reinterpret_cast<const __half *>(p)));
 }
 
-__device__ __forceinline__ uint32_t word2_u32(const unsigned char *p) {
-    const uint16_t *q = reinterpret_cast<const uint16_t *>(p);
-    return static_cast<uint32_t>(__ldg(&q[0])) | (static_cast<uint32_t>(__ldg(&q[1])) << 16);
-}
-
 __device__ __forceinline__ float silu_exact(float x) {
     return x / (1.0f + expf(-x));
 }
@@ -191,7 +187,7 @@ __device__ __forceinline__ void finish_row2_lanes8(unsigned mask, int sub, float
  * Standard quantized formats: Q4_K, Q5_0, Q6_K, Q8_0 (128 threads/CTA)
  * ============================================================================ */
 
-template <bool Aligned16>
+template <bool Aligned16, bool EvictFirst>
 __device__ __forceinline__ float q4k_sub_dot(const unsigned char *blk, int sub8,
                                              const int (&a)[8], float dx, int sum_x) {
     const __half2 dm = __ldg(reinterpret_cast<const __half2 *>(blk));
@@ -205,8 +201,8 @@ __device__ __forceinline__ float q4k_sub_dot(const unsigned char *blk, int sub8,
     int sumi = 0;
     if constexpr (Aligned16) {
         const uint4 *v = reinterpret_cast<const uint4 *>(code);
-        const uint4 lo = __ldg(&v[0]);
-        const uint4 up = __ldg(&v[1]);
+        const uint4 lo = fifi_matvec::ld_u4_ldg_opt(&v[0], EvictFirst);
+        const uint4 up = fifi_matvec::ld_u4_ldg_opt(&v[1], EvictFirst);
         const uint32_t q[8] = {lo.x, lo.y, lo.z, lo.w, up.x, up.y, up.z, up.w};
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -216,7 +212,7 @@ __device__ __forceinline__ float q4k_sub_dot(const unsigned char *blk, int sub8,
     } else {
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const uint32_t qw = word2_u32(code + 4 * i);
+            const uint32_t qw = fifi_matvec::u32_align2_ldg_opt(code + 4 * i, EvictFirst);
             const uint32_t nib = hi ? ((qw >> 4) & 0x0F0F0F0Fu) : (qw & 0x0F0F0F0Fu);
             sumi = __dp4a(static_cast<int>(nib), a[i], sumi);
         }
@@ -225,7 +221,7 @@ __device__ __forceinline__ float q4k_sub_dot(const unsigned char *blk, int sub8,
                      -(dmin * static_cast<float>(mn)) * static_cast<float>(sum_x));
 }
 
-template <bool HasGate, bool Aligned16, int LanesPerRow>
+template <bool HasGate, bool Aligned16, int LanesPerRow, bool EvictFirst>
 __global__ void __launch_bounds__(128, 8)
 expert_q4k(const unsigned char *__restrict__ w_stack,
            const unsigned char *__restrict__ gate_stack,
@@ -289,9 +285,9 @@ expert_q4k(const unsigned char *__restrict__ w_stack,
             sum_x = __dp4a(0x01010101, a[i], sum_x);
         }
         const size_t off = static_cast<size_t>(sb) * 144u;
-        acc += q4k_sub_dot<Aligned16>(w_row + off, sub8, a, dx, sum_x);
+        acc += q4k_sub_dot<Aligned16, EvictFirst>(w_row + off, sub8, a, dx, sum_x);
         if constexpr (HasGate) {
-            gate_acc += q4k_sub_dot<Aligned16>(g_row + off, sub8, a, dx, sum_x);
+            gate_acc += q4k_sub_dot<Aligned16, EvictFirst>(g_row + off, sub8, a, dx, sum_x);
         }
     }
 
@@ -299,14 +295,15 @@ expert_q4k(const unsigned char *__restrict__ w_stack,
                                      yslot, row);
 }
 
+template <bool EvictFirst>
 __device__ __forceinline__ float q50_block_dot(const unsigned char *blk, const int (&a)[8],
                                                float dx, float sx) {
     const float d = half_at(blk);
-    const uint32_t qh = word2_u32(blk + 2);
+    const uint32_t qh = fifi_matvec::u32_align2_ldg(blk + 2);
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const uint32_t q4 = word2_u32(blk + 6 + 4 * i);
+        const uint32_t q4 = fifi_matvec::u32_align2_ldg_opt(blk + 6 + 4 * i, EvictFirst);
         const uint32_t h_lo = qh >> (4 * i);
         const uint32_t hi0 = ((h_lo & 1u) << 4) | ((h_lo & 2u) << 11) |
                              ((h_lo & 4u) << 18) | ((h_lo & 8u) << 25);
@@ -321,7 +318,7 @@ __device__ __forceinline__ float q50_block_dot(const unsigned char *blk, const i
     return d * fmaf(dx, static_cast<float>(sumi), -16.0f * sx);
 }
 
-template <bool HasGate, int LanesPerRow>
+template <bool HasGate, int LanesPerRow, bool EvictFirst>
 __global__ void __launch_bounds__(128, 8)
 expert_q50(const unsigned char *__restrict__ w_stack,
            const unsigned char *__restrict__ gate_stack,
@@ -381,9 +378,9 @@ expert_q50(const unsigned char *__restrict__ w_stack,
             a[i] = __ldg(&aq[i]);
         }
         const size_t off = static_cast<size_t>(b) * 22u;
-        acc += q50_block_dot(w_row + off, a, dx, sx);
+        acc += q50_block_dot<EvictFirst>(w_row + off, a, dx, sx);
         if constexpr (HasGate) {
-            gate_acc += q50_block_dot(g_row + off, a, dx, sx);
+            gate_acc += q50_block_dot<EvictFirst>(g_row + off, a, dx, sx);
         }
     }
 
@@ -392,6 +389,7 @@ expert_q50(const unsigned char *__restrict__ w_stack,
 }
 
 /* Two scoped halves keep ql0 and ql1 non-overlapping in registers (zero spills). */
+template <bool EvictFirst>
 __device__ __forceinline__ float q6k_lane_dot(const unsigned char *blk, int half, int c,
                                               const int (&a)[8], const float (&dx)[4]) {
     const unsigned char *pql0 = blk + 64 * half + 8 * c;
@@ -399,13 +397,13 @@ __device__ __forceinline__ float q6k_lane_dot(const unsigned char *blk, int half
     const int sc_off = 192 + 8 * half + (c >> 1);
     const float d = half_at(blk + 208);
 
-    const uint32_t qhx = word2_u32(pqh);
-    const uint32_t qhy = word2_u32(pqh + 4);
+    const uint32_t qhx = fifi_matvec::u32_align2_ldg_opt(pqh, EvictFirst);
+    const uint32_t qhy = fifi_matvec::u32_align2_ldg_opt(pqh + 4, EvictFirst);
 
     float sumf;
     {
-        const uint32_t ql0x = word2_u32(pql0);
-        const uint32_t ql0y = word2_u32(pql0 + 4);
+        const uint32_t ql0x = fifi_matvec::u32_align2_ldg_opt(pql0, EvictFirst);
+        const uint32_t ql0y = fifi_matvec::u32_align2_ldg_opt(pql0 + 4, EvictFirst);
         const int sc0 = static_cast<int>(static_cast<int8_t>(__ldg(&blk[sc_off + 0])));
         const int sc2 = static_cast<int>(static_cast<int8_t>(__ldg(&blk[sc_off + 4])));
         const int w00 = static_cast<int>(
@@ -421,8 +419,8 @@ __device__ __forceinline__ float q6k_lane_dot(const unsigned char *blk, int half
         sumf = fmaf(dx[0], static_cast<float>(sc0 * dot0), dx[2] * static_cast<float>(sc2 * dot2));
     }
     {
-        const uint32_t ql1x = word2_u32(pql0 + 32);
-        const uint32_t ql1y = word2_u32(pql0 + 36);
+        const uint32_t ql1x = fifi_matvec::u32_align2_ldg_opt(pql0 + 32, EvictFirst);
+        const uint32_t ql1y = fifi_matvec::u32_align2_ldg_opt(pql0 + 36, EvictFirst);
         const int sc1 = static_cast<int>(static_cast<int8_t>(__ldg(&blk[sc_off + 2])));
         const int sc3 = static_cast<int>(static_cast<int8_t>(__ldg(&blk[sc_off + 6])));
         const int w10 = static_cast<int>(
@@ -441,7 +439,7 @@ __device__ __forceinline__ float q6k_lane_dot(const unsigned char *blk, int half
     return d * sumf;
 }
 
-template <bool HasGate, int LanesPerRow>
+template <bool HasGate, int LanesPerRow, bool EvictFirst>
 __global__ void __launch_bounds__(128, HasGate ? 6 : 8)
 expert_q6k(const unsigned char *__restrict__ w_stack,
            const unsigned char *__restrict__ gate_stack,
@@ -506,9 +504,9 @@ expert_q6k(const unsigned char *__restrict__ w_stack,
             a[2 * q + 1] = __ldg(&aq[2 * c + 1]);
         }
         const size_t off = static_cast<size_t>(sb) * 210u;
-        acc += q6k_lane_dot(w_row + off, half, c, a, dx);
+        acc += q6k_lane_dot<EvictFirst>(w_row + off, half, c, a, dx);
         if constexpr (HasGate) {
-            gate_acc += q6k_lane_dot(g_row + off, half, c, a, dx);
+            gate_acc += q6k_lane_dot<EvictFirst>(g_row + off, half, c, a, dx);
         }
     }
 
@@ -516,18 +514,20 @@ expert_q6k(const unsigned char *__restrict__ w_stack,
                                      yslot, row);
 }
 
+template <bool EvictFirst>
 __device__ __forceinline__ float q80_block_dot(const unsigned char *blk, const int (&a)[8],
                                                float dx) {
     const float d = half_at(blk);
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        sumi = __dp4a(static_cast<int>(word2_u32(blk + 2 + 4 * i)), a[i], sumi);
+        sumi = __dp4a(static_cast<int>(fifi_matvec::u32_align2_ldg_opt(blk + 2 + 4 * i, EvictFirst)),
+                      a[i], sumi);
     }
     return (d * dx) * static_cast<float>(sumi);
 }
 
-template <bool HasGate, int LanesPerRow>
+template <bool HasGate, int LanesPerRow, bool EvictFirst>
 __global__ void __launch_bounds__(128, 8)
 expert_q80(const unsigned char *__restrict__ w_stack,
            const unsigned char *__restrict__ gate_stack,
@@ -585,9 +585,9 @@ expert_q80(const unsigned char *__restrict__ w_stack,
             a[i] = __ldg(&aq[i]);
         }
         const size_t off = static_cast<size_t>(b) * 34u;
-        acc += q80_block_dot(w_row + off, a, dx);
+        acc += q80_block_dot<EvictFirst>(w_row + off, a, dx);
         if constexpr (HasGate) {
-            gate_acc += q80_block_dot(g_row + off, a, dx);
+            gate_acc += q80_block_dot<EvictFirst>(g_row + off, a, dx);
         }
     }
 
@@ -621,20 +621,21 @@ __device__ __forceinline__ int2 iq4nl_lookup8(uint32_t q4) {
                      static_cast<int>(__byte_perm(t0, t1, 0x7531u)));
 }
 
+template <bool EvictFirst>
 __device__ __forceinline__ float iq4nl_block_dot(const unsigned char *blk, const int (&a)[8],
                                                  float dx) {
     const float d = half_at(blk);
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        const int2 v = iq4nl_lookup8(word2_u32(blk + 2 + 4 * i));
+        const int2 v = iq4nl_lookup8(fifi_matvec::u32_align2_ldg_opt(blk + 2 + 4 * i, EvictFirst));
         sumi = __dp4a(v.x, a[i], sumi);
         sumi = __dp4a(v.y, a[4 + i], sumi);
     }
     return (d * dx) * static_cast<float>(sumi);
 }
 
-template <bool HasGate, int Threads, int MinBlocks>
+template <bool HasGate, int Threads, int MinBlocks, bool EvictFirst>
 __global__ void __launch_bounds__(Threads, MinBlocks)
 expert_iq4nl(const unsigned char *__restrict__ w_stack,
              const unsigned char *__restrict__ gate_stack,
@@ -688,15 +689,16 @@ expert_iq4nl(const unsigned char *__restrict__ w_stack,
             a[i] = __ldg(&aq[i]);
         }
         const size_t off = static_cast<size_t>(b) * 18u;
-        acc += iq4nl_block_dot(w_row + off, a, dx);
+        acc += iq4nl_block_dot<EvictFirst>(w_row + off, a, dx);
         if constexpr (HasGate) {
-            gate_acc += iq4nl_block_dot(g_row + off, a, dx);
+            gate_acc += iq4nl_block_dot<EvictFirst>(g_row + off, a, dx);
         }
     }
 
     finish_row<8, HasGate>(0xFFu << (group * 8), sub, acc, gate_acc, yslot, row);
 }
 
+template <bool EvictFirst>
 __device__ __forceinline__ float q20_win_dot(const unsigned char *blk, int half_idx,
                                              const int (&a)[8], float dx) {
     const float d = half_at(blk);
@@ -704,7 +706,7 @@ __device__ __forceinline__ float q20_win_dot(const unsigned char *blk, int half_
     int sumi = 0;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const uint32_t q = static_cast<uint32_t>(__ldg(&qs16[j]));
+        const uint32_t q = static_cast<uint32_t>(fifi_matvec::ld_u16_ldg_opt(&qs16[j], EvictFirst));
         const uint32_t qe = __byte_perm(0x020100FFu, 0x020100FFu, q);
         const uint32_t qo = __byte_perm(0x020100FFu, 0x020100FFu, q >> 2);
         const int qx = static_cast<int>(__byte_perm(qe, qo, 0x5140u));
@@ -715,7 +717,7 @@ __device__ __forceinline__ float q20_win_dot(const unsigned char *blk, int half_
     return (d * dx) * static_cast<float>(sumi);
 }
 
-template <bool HasGate, int Threads, int MinBlocks>
+template <bool HasGate, int Threads, int MinBlocks, bool EvictFirst>
 __global__ void __launch_bounds__(Threads, MinBlocks)
 expert_q20(const unsigned char *__restrict__ w_stack,
            const unsigned char *__restrict__ gate_stack,
@@ -770,20 +772,21 @@ expert_q20(const unsigned char *__restrict__ w_stack,
         }
         const size_t boff = static_cast<size_t>(w >> 1) * 18u;
         const int half_idx = w & 1;
-        acc += q20_win_dot(w_row + boff, half_idx, a, dx);
+        acc += q20_win_dot<EvictFirst>(w_row + boff, half_idx, a, dx);
         if constexpr (HasGate) {
-            gate_acc += q20_win_dot(g_row + boff, half_idx, a, dx);
+            gate_acc += q20_win_dot<EvictFirst>(g_row + boff, half_idx, a, dx);
         }
     }
 
     finish_row<8, HasGate>(0xFFu << (group * 8), sub, acc, gate_acc, yslot, row);
 }
 
+template <bool EvictFirst>
 __device__ __forceinline__ float iq1s_win_dot(const unsigned char *blk, int sub8,
                                               const uint32_t *__restrict__ grid_ptr,
                                               const int (&a)[8], float dx, float sx) {
     const float d = half_at(blk);
-    const uint32_t qs = word2_u32(blk + 2 + 4 * sub8);
+    const uint32_t qs = fifi_matvec::u32_align2_ldg_opt(blk + 2 + 4 * sub8, EvictFirst);
     const uint32_t qh =
         static_cast<uint32_t>(__ldg(reinterpret_cast<const uint16_t *>(blk + 34 + 2 * sub8)));
     uint32_t g[4];
@@ -804,6 +807,7 @@ __device__ __forceinline__ float iq1s_win_dot(const unsigned char *blk, int sub8
 }
 
 /* Plain IQ1_S: 64 threads/CTA (2 warps), LanesPerRow=8, 2 sequential rows/thread (16 rows/CTA). */
+template <bool EvictFirst>
 __global__ void __launch_bounds__(64, 16)
 expert_iq1s_plain(const unsigned char *__restrict__ w_stack,
                   const int32_t *__restrict__ ids,
@@ -864,14 +868,15 @@ expert_iq1s_plain(const unsigned char *__restrict__ w_stack,
             a[i] = __ldg(&aq[i]);
         }
         const size_t off = static_cast<size_t>(sb) * 50u;
-        acc0 += iq1s_win_dot(w0 + off, sub, grid_ptr, a, dx, sx);
-        acc1 += iq1s_win_dot(w1 + off, sub, grid_ptr, a, dx, sx);
+        acc0 += iq1s_win_dot<EvictFirst>(w0 + off, sub, grid_ptr, a, dx, sx);
+        acc1 += iq1s_win_dot<EvictFirst>(w1 + off, sub, grid_ptr, a, dx, sx);
     }
 
     finish_row2_lanes8(0xFFu << (group * 8), sub, acc0, acc1, yslot, row0, live1);
 }
 
 /* Fused GLU IQ1_S: 128 threads/CTA (4 warps), LanesPerRow=8, 16 rows/CTA. */
+template <bool EvictFirst>
 __global__ void __launch_bounds__(128, 8)
 expert_iq1s_glu(const unsigned char *__restrict__ w_stack,
                 const unsigned char *__restrict__ gate_stack,
@@ -924,8 +929,8 @@ expert_iq1s_glu(const unsigned char *__restrict__ w_stack,
             a[i] = __ldg(&aq[i]);
         }
         const size_t off = static_cast<size_t>(sb) * 50u;
-        acc += iq1s_win_dot(w_row + off, sub, grid_ptr, a, dx, sx);
-        gate_acc += iq1s_win_dot(g_row + off, sub, grid_ptr, a, dx, sx);
+        acc += iq1s_win_dot<EvictFirst>(w_row + off, sub, grid_ptr, a, dx, sx);
+        gate_acc += iq1s_win_dot<EvictFirst>(g_row + off, sub, grid_ptr, a, dx, sx);
     }
 
     finish_row<8, true>(0xFFu << (group * 8), sub, acc, gate_acc, yslot, row);
@@ -937,12 +942,13 @@ __device__ __forceinline__ uint32_t unpack_ksigns7(uint32_t v7) {
     return s * 0x01010101u;
 }
 
+template <bool EvictFirst>
 __device__ __forceinline__ float iq2xxs_win_dot(const unsigned char *blk, int sub8,
                                                 const uint2 *__restrict__ grid_ptr,
                                                 const int (&a)[8], float dx) {
     const float d = half_at(blk);
-    const uint32_t q2 = word2_u32(blk + 2 + 8 * sub8);
-    const uint32_t aux32 = word2_u32(blk + 6 + 8 * sub8);
+    const uint32_t q2 = fifi_matvec::u32_align2_ldg_opt(blk + 2 + 8 * sub8, EvictFirst);
+    const uint32_t aux32 = fifi_matvec::u32_align2_ldg_opt(blk + 6 + 8 * sub8, EvictFirst);
     uint2 gp[4];
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
@@ -963,7 +969,7 @@ __device__ __forceinline__ float iq2xxs_win_dot(const unsigned char *blk, int su
     return (0.125f * d * dx) * static_cast<float>(sumi * ls);
 }
 
-template <bool HasGate, int Threads, int MinBlocks>
+template <bool HasGate, int Threads, int MinBlocks, bool EvictFirst>
 __global__ void __launch_bounds__(Threads, MinBlocks)
 expert_iq2xxs(const unsigned char *__restrict__ w_stack,
               const unsigned char *__restrict__ gate_stack,
@@ -1018,21 +1024,22 @@ expert_iq2xxs(const unsigned char *__restrict__ w_stack,
             a[i] = __ldg(&aq[i]);
         }
         const size_t off = static_cast<size_t>(sb) * 66u;
-        acc += iq2xxs_win_dot(w_row + off, sub, grid_ptr, a, dx);
+        acc += iq2xxs_win_dot<EvictFirst>(w_row + off, sub, grid_ptr, a, dx);
         if constexpr (HasGate) {
-            gate_acc += iq2xxs_win_dot(g_row + off, sub, grid_ptr, a, dx);
+            gate_acc += iq2xxs_win_dot<EvictFirst>(g_row + off, sub, grid_ptr, a, dx);
         }
     }
 
     finish_row<8, HasGate>(0xFFu << (group * 8), sub, acc, gate_acc, yslot, row);
 }
 
+template <bool EvictFirst>
 __device__ __forceinline__ float iq2xs_win_dot(const unsigned char *blk, int sub8,
                                                const uint2 *__restrict__ grid_ptr,
                                                const int (&a)[8], float dx) {
     const float d = half_at(blk);
-    const uint32_t v0 = word2_u32(blk + 2 + 8 * sub8);
-    const uint32_t v1 = word2_u32(blk + 6 + 8 * sub8);
+    const uint32_t v0 = fifi_matvec::u32_align2_ldg_opt(blk + 2 + 8 * sub8, EvictFirst);
+    const uint32_t v1 = fifi_matvec::u32_align2_ldg_opt(blk + 6 + 8 * sub8, EvictFirst);
     const uint32_t sc = static_cast<uint32_t>(__ldg(&blk[66 + sub8]));
     const int ls0 = static_cast<int>(2u * (sc & 0x0Fu) + 1u);
     const int ls1 = static_cast<int>(2u * (sc >> 4) + 1u);
@@ -1064,6 +1071,7 @@ __device__ __forceinline__ float iq2xs_win_dot(const unsigned char *blk, int sub
 }
 
 /* Plain IQ2_XS: 64 threads/CTA (2 warps), LanesPerRow=8, 2 sequential rows/thread (16 rows/CTA). */
+template <bool EvictFirst>
 __global__ void __launch_bounds__(64, 16)
 expert_iq2xs_plain(const unsigned char *__restrict__ w_stack,
                    const int32_t *__restrict__ ids,
@@ -1122,14 +1130,15 @@ expert_iq2xs_plain(const unsigned char *__restrict__ w_stack,
             a[i] = __ldg(&aq[i]);
         }
         const size_t off = static_cast<size_t>(sb) * 74u;
-        acc0 += iq2xs_win_dot(w0 + off, sub, grid_ptr, a, dx);
-        acc1 += iq2xs_win_dot(w1 + off, sub, grid_ptr, a, dx);
+        acc0 += iq2xs_win_dot<EvictFirst>(w0 + off, sub, grid_ptr, a, dx);
+        acc1 += iq2xs_win_dot<EvictFirst>(w1 + off, sub, grid_ptr, a, dx);
     }
 
     finish_row2_lanes8(0xFFu << (group * 8), sub, acc0, acc1, yslot, row0, live1);
 }
 
 /* Fused GLU IQ2_XS: 128 threads/CTA (4 warps), LanesPerRow=8, 16 rows/CTA. */
+template <bool EvictFirst>
 __global__ void __launch_bounds__(128, 8)
 expert_iq2xs_glu(const unsigned char *__restrict__ w_stack,
                  const unsigned char *__restrict__ gate_stack,
@@ -1180,19 +1189,20 @@ expert_iq2xs_glu(const unsigned char *__restrict__ w_stack,
             a[i] = __ldg(&aq[i]);
         }
         const size_t off = static_cast<size_t>(sb) * 74u;
-        acc += iq2xs_win_dot(w_row + off, sub, grid_ptr, a, dx);
-        gate_acc += iq2xs_win_dot(g_row + off, sub, grid_ptr, a, dx);
+        acc += iq2xs_win_dot<EvictFirst>(w_row + off, sub, grid_ptr, a, dx);
+        gate_acc += iq2xs_win_dot<EvictFirst>(g_row + off, sub, grid_ptr, a, dx);
     }
 
     finish_row<8, true>(0xFFu << (group * 8), sub, acc, gate_acc, yslot, row);
 }
 
+template <bool EvictFirst>
 __device__ __forceinline__ float iq2s_win_dot(const unsigned char *blk, int sub8,
                                               const uint2 *__restrict__ grid_ptr,
                                               const int (&a)[8], float dx) {
     const float d = half_at(blk);
-    const uint32_t qs = word2_u32(blk + 2 + 4 * sub8);
-    const uint32_t signs_w = word2_u32(blk + 34 + 4 * sub8);
+    const uint32_t qs = fifi_matvec::u32_align2_ldg_opt(blk + 2 + 4 * sub8, EvictFirst);
+    const uint32_t signs_w = fifi_matvec::u32_align2_ldg_opt(blk + 34 + 4 * sub8, EvictFirst);
     const uint32_t qh = static_cast<uint32_t>(__ldg(&blk[66 + sub8]));
     const uint32_t sc = static_cast<uint32_t>(__ldg(&blk[74 + sub8]));
     const int ls0 = static_cast<int>(2u * (sc & 0x0Fu) + 1u);
@@ -1224,6 +1234,7 @@ __device__ __forceinline__ float iq2s_win_dot(const unsigned char *blk, int sub8
 }
 
 /* Plain IQ2_S: 64 threads/CTA (2 warps), LanesPerRow=8, 2 sequential rows/thread (16 rows/CTA). */
+template <bool EvictFirst>
 __global__ void __launch_bounds__(64, 16)
 expert_iq2s_plain(const unsigned char *__restrict__ w_stack,
                   const int32_t *__restrict__ ids,
@@ -1282,14 +1293,15 @@ expert_iq2s_plain(const unsigned char *__restrict__ w_stack,
             a[i] = __ldg(&aq[i]);
         }
         const size_t off = static_cast<size_t>(sb) * 82u;
-        acc0 += iq2s_win_dot(w0 + off, sub, grid_ptr, a, dx);
-        acc1 += iq2s_win_dot(w1 + off, sub, grid_ptr, a, dx);
+        acc0 += iq2s_win_dot<EvictFirst>(w0 + off, sub, grid_ptr, a, dx);
+        acc1 += iq2s_win_dot<EvictFirst>(w1 + off, sub, grid_ptr, a, dx);
     }
 
     finish_row2_lanes8(0xFFu << (group * 8), sub, acc0, acc1, yslot, row0, live1);
 }
 
 /* Fused GLU IQ2_S: 128 threads/CTA (4 warps), LanesPerRow=8, 16 rows/CTA. */
+template <bool EvictFirst>
 __global__ void __launch_bounds__(128, 8)
 expert_iq2s_glu(const unsigned char *__restrict__ w_stack,
                 const unsigned char *__restrict__ gate_stack,
@@ -1340,8 +1352,8 @@ expert_iq2s_glu(const unsigned char *__restrict__ w_stack,
             a[i] = __ldg(&aq[i]);
         }
         const size_t off = static_cast<size_t>(sb) * 82u;
-        acc += iq2s_win_dot(w_row + off, sub, grid_ptr, a, dx);
-        gate_acc += iq2s_win_dot(g_row + off, sub, grid_ptr, a, dx);
+        acc += iq2s_win_dot<EvictFirst>(w_row + off, sub, grid_ptr, a, dx);
+        gate_acc += iq2s_win_dot<EvictFirst>(g_row + off, sub, grid_ptr, a, dx);
     }
 
     finish_row<8, true>(0xFFu << (group * 8), sub, acc, gate_acc, yslot, row);
@@ -1349,7 +1361,7 @@ expert_iq2s_glu(const unsigned char *__restrict__ w_stack,
 
 /* Dispatch helper for Q4_K, Q5_0, Q6_K, Q8_0: chooses wider sub-warp row sharing only when
  * total active output rows are modest and k divides the wider stride without tail waste. */
-template <bool HasGate>
+template <bool HasGate, bool EvictFirst>
 void launch_standard(int type, const unsigned char *w, const unsigned char *g,
                      const int32_t *ids, const unsigned char *x, int x_per_slot,
                      size_t x_row_bytes, float *y, int y_slot_stride,
@@ -1371,33 +1383,33 @@ void launch_standard(int type, const unsigned char *w, const unsigned char *g,
         if (wide32) {
             const dim3 grid = grid_for(32);
             if (a16) {
-                expert_q4k<HasGate, true, 32><<<grid, 128, 0, st>>>(
+                expert_q4k<HasGate, true, 32, EvictFirst><<<grid, 128, 0, st>>>(
                     w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
                     out_slots, y_slots);
             } else {
-                expert_q4k<HasGate, false, 32><<<grid, 128, 0, st>>>(
+                expert_q4k<HasGate, false, 32, EvictFirst><<<grid, 128, 0, st>>>(
                     w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
                     out_slots, y_slots);
             }
         } else if (wide16) {
             const dim3 grid = grid_for(16);
             if (a16) {
-                expert_q4k<HasGate, true, 16><<<grid, 128, 0, st>>>(
+                expert_q4k<HasGate, true, 16, EvictFirst><<<grid, 128, 0, st>>>(
                     w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
                     out_slots, y_slots);
             } else {
-                expert_q4k<HasGate, false, 16><<<grid, 128, 0, st>>>(
+                expert_q4k<HasGate, false, 16, EvictFirst><<<grid, 128, 0, st>>>(
                     w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
                     out_slots, y_slots);
             }
         } else {
             const dim3 grid = grid_for(8);
             if (a16) {
-                expert_q4k<HasGate, true, 8><<<grid, 128, 0, st>>>(
+                expert_q4k<HasGate, true, 8, EvictFirst><<<grid, 128, 0, st>>>(
                     w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
                     out_slots, y_slots);
             } else {
-                expert_q4k<HasGate, false, 8><<<grid, 128, 0, st>>>(
+                expert_q4k<HasGate, false, 8, EvictFirst><<<grid, 128, 0, st>>>(
                     w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
                     out_slots, y_slots);
             }
@@ -1407,15 +1419,15 @@ void launch_standard(int type, const unsigned char *w, const unsigned char *g,
     case kTypeQ50: {
         const int n_blk = k / 32;
         if (total_rows <= 4096 && n_blk >= 64 && ((n_blk & 31) == 0)) {
-            expert_q50<HasGate, 32><<<grid_for(32), 128, 0, st>>>(
+            expert_q50<HasGate, 32, EvictFirst><<<grid_for(32), 128, 0, st>>>(
                 w, g, ids, x, y, rows, n_blk, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
                 out_slots, y_slots);
         } else if (total_rows <= 8192 && n_blk >= 32 && ((n_blk & 15) == 0)) {
-            expert_q50<HasGate, 16><<<grid_for(16), 128, 0, st>>>(
+            expert_q50<HasGate, 16, EvictFirst><<<grid_for(16), 128, 0, st>>>(
                 w, g, ids, x, y, rows, n_blk, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
                 out_slots, y_slots);
         } else {
-            expert_q50<HasGate, 8><<<grid_for(8), 128, 0, st>>>(
+            expert_q50<HasGate, 8, EvictFirst><<<grid_for(8), 128, 0, st>>>(
                 w, g, ids, x, y, rows, n_blk, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
                 out_slots, y_slots);
         }
@@ -1424,15 +1436,15 @@ void launch_standard(int type, const unsigned char *w, const unsigned char *g,
     case kTypeQ6K: {
         const int n_sb = k / 256;
         if (total_rows <= 4096 && n_sb >= 8 && ((n_sb & 3) == 0)) {
-            expert_q6k<HasGate, 32><<<grid_for(32), 128, 0, st>>>(
+            expert_q6k<HasGate, 32, EvictFirst><<<grid_for(32), 128, 0, st>>>(
                 w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
                 out_slots, y_slots);
         } else if (n_sb >= 2 && ((n_sb & 1) == 0)) {
-            expert_q6k<HasGate, 16><<<grid_for(16), 128, 0, st>>>(
+            expert_q6k<HasGate, 16, EvictFirst><<<grid_for(16), 128, 0, st>>>(
                 w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
                 out_slots, y_slots);
         } else {
-            expert_q6k<HasGate, 8><<<grid_for(8), 128, 0, st>>>(
+            expert_q6k<HasGate, 8, EvictFirst><<<grid_for(8), 128, 0, st>>>(
                 w, g, ids, x, y, rows, n_sb, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
                 out_slots, y_slots);
         }
@@ -1441,11 +1453,11 @@ void launch_standard(int type, const unsigned char *w, const unsigned char *g,
     case kTypeQ80: {
         const int n_blk = k / 32;
         if (total_rows <= 4096 && n_blk >= 64 && ((n_blk & 31) == 0)) {
-            expert_q80<HasGate, 32><<<grid_for(32), 128, 0, st>>>(
+            expert_q80<HasGate, 32, EvictFirst><<<grid_for(32), 128, 0, st>>>(
                 w, g, ids, x, y, rows, n_blk, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
                 out_slots, y_slots);
         } else {
-            expert_q80<HasGate, 8><<<grid_for(8), 128, 0, st>>>(
+            expert_q80<HasGate, 8, EvictFirst><<<grid_for(8), 128, 0, st>>>(
                 w, g, ids, x, y, rows, n_blk, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
                 out_slots, y_slots);
         }
@@ -1456,6 +1468,7 @@ void launch_standard(int type, const unsigned char *w, const unsigned char *g,
     }
 }
 
+template <bool EvictFirst>
 void launch_codebook(int type, const unsigned char *w, const unsigned char *g,
                      const int32_t *ids, const unsigned char *x, const void *table,
                      int x_per_slot, size_t x_row_bytes, float *y, int y_slot_stride,
@@ -1468,22 +1481,22 @@ void launch_codebook(int type, const unsigned char *w, const unsigned char *g,
     switch (type) {
     case kTypeIq4Nl:
         if (has_gate) {
-            expert_iq4nl<true, 128, 8><<<grid16, 128, 0, st>>>(
+            expert_iq4nl<true, 128, 8, EvictFirst><<<grid16, 128, 0, st>>>(
                 w, g, ids, x, y, rows, k / 32, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
                 out_slots, y_slots);
         } else {
-            expert_iq4nl<false, 64, 16><<<grid8, 64, 0, st>>>(
+            expert_iq4nl<false, 64, 16, EvictFirst><<<grid8, 64, 0, st>>>(
                 w, nullptr, ids, x, y, rows, k / 32, n_expert, x_per_slot, x_row_bytes,
                 y_slot_stride, out_slots, y_slots);
         }
         break;
     case kTypeQ20:
         if (has_gate) {
-            expert_q20<true, 128, 8><<<grid16, 128, 0, st>>>(
+            expert_q20<true, 128, 8, EvictFirst><<<grid16, 128, 0, st>>>(
                 w, g, ids, x, y, rows, k / 32, n_expert, x_per_slot, x_row_bytes, y_slot_stride,
                 out_slots, y_slots);
         } else {
-            expert_q20<false, 64, 16><<<grid8, 64, 0, st>>>(
+            expert_q20<false, 64, 16, EvictFirst><<<grid8, 64, 0, st>>>(
                 w, nullptr, ids, x, y, rows, k / 32, n_expert, x_per_slot, x_row_bytes,
                 y_slot_stride, out_slots, y_slots);
         }
@@ -1491,11 +1504,11 @@ void launch_codebook(int type, const unsigned char *w, const unsigned char *g,
     case kTypeIq1S: {
         const auto *grid_ptr = static_cast<const uint32_t *>(table);
         if (has_gate) {
-            expert_iq1s_glu<<<grid16, 128, 0, st>>>(
+            expert_iq1s_glu<EvictFirst><<<grid16, 128, 0, st>>>(
                 w, g, ids, x, grid_ptr, y, rows, k / 256, n_expert, y_slot_stride, out_slots,
                 y_slots);
         } else {
-            expert_iq1s_plain<<<grid16, 64, 0, st>>>(
+            expert_iq1s_plain<EvictFirst><<<grid16, 64, 0, st>>>(
                 w, ids, x, grid_ptr, y, rows, k / 256, n_expert, x_per_slot, x_row_bytes,
                 y_slot_stride, out_slots, y_slots);
         }
@@ -1504,11 +1517,11 @@ void launch_codebook(int type, const unsigned char *w, const unsigned char *g,
     case kTypeIq2Xxs: {
         const auto *grid_ptr = static_cast<const uint2 *>(table);
         if (has_gate) {
-            expert_iq2xxs<true, 128, 8><<<grid16, 128, 0, st>>>(
+            expert_iq2xxs<true, 128, 8, EvictFirst><<<grid16, 128, 0, st>>>(
                 w, g, ids, x, grid_ptr, y, rows, k / 256, n_expert, x_per_slot, x_row_bytes,
                 y_slot_stride, out_slots, y_slots);
         } else {
-            expert_iq2xxs<false, 64, 16><<<grid8, 64, 0, st>>>(
+            expert_iq2xxs<false, 64, 16, EvictFirst><<<grid8, 64, 0, st>>>(
                 w, nullptr, ids, x, grid_ptr, y, rows, k / 256, n_expert, x_per_slot, x_row_bytes,
                 y_slot_stride, out_slots, y_slots);
         }
@@ -1517,11 +1530,11 @@ void launch_codebook(int type, const unsigned char *w, const unsigned char *g,
     case kTypeIq2Xs: {
         const auto *grid_ptr = static_cast<const uint2 *>(table);
         if (has_gate) {
-            expert_iq2xs_glu<<<grid16, 128, 0, st>>>(
+            expert_iq2xs_glu<EvictFirst><<<grid16, 128, 0, st>>>(
                 w, g, ids, x, grid_ptr, y, rows, k / 256, n_expert, y_slot_stride, out_slots,
                 y_slots);
         } else {
-            expert_iq2xs_plain<<<grid16, 64, 0, st>>>(
+            expert_iq2xs_plain<EvictFirst><<<grid16, 64, 0, st>>>(
                 w, ids, x, grid_ptr, y, rows, k / 256, n_expert, x_per_slot, x_row_bytes,
                 y_slot_stride, out_slots, y_slots);
         }
@@ -1530,11 +1543,11 @@ void launch_codebook(int type, const unsigned char *w, const unsigned char *g,
     case kTypeIq2S: {
         const auto *grid_ptr = static_cast<const uint2 *>(table);
         if (has_gate) {
-            expert_iq2s_glu<<<grid16, 128, 0, st>>>(
+            expert_iq2s_glu<EvictFirst><<<grid16, 128, 0, st>>>(
                 w, g, ids, x, grid_ptr, y, rows, k / 256, n_expert, y_slot_stride, out_slots,
                 y_slots);
         } else {
-            expert_iq2s_plain<<<grid16, 64, 0, st>>>(
+            expert_iq2s_plain<EvictFirst><<<grid16, 64, 0, st>>>(
                 w, ids, x, grid_ptr, y, rows, k / 256, n_expert, x_per_slot, x_row_bytes,
                 y_slot_stride, out_slots, y_slots);
         }
@@ -1641,21 +1654,41 @@ extern "C" int inference_cuda_matvec_expert_q_launch(
         const auto *out_slots = static_cast<const int32_t *>(args->out_slots);
         const int y_slots = static_cast<int>(y_total);
         const auto st = static_cast<cudaStream_t>(stream);
+        const bool evict_first = fifi_matvec::matvec_weight_evict_first_enabled();
 
         if (args->type == kTypeQ4K || args->type == kTypeQ50 || args->type == kTypeQ6K ||
             args->type == kTypeQ80) {
             if (g != nullptr) {
-                launch_standard<true>(args->type, w, g, ids, x, per_slot, x_row_bytes, args->y,
-                                      y_slot_stride, out_slots, y_slots, rows, k, n_expert, n_used,
-                                      st);
+                if (evict_first) {
+                    launch_standard<true, true>(args->type, w, g, ids, x, per_slot, x_row_bytes,
+                                                args->y, y_slot_stride, out_slots, y_slots, rows, k,
+                                                n_expert, n_used, st);
+                } else {
+                    launch_standard<true, false>(args->type, w, g, ids, x, per_slot, x_row_bytes,
+                                                 args->y, y_slot_stride, out_slots, y_slots, rows,
+                                                 k, n_expert, n_used, st);
+                }
             } else {
-                launch_standard<false>(args->type, w, nullptr, ids, x, per_slot, x_row_bytes,
+                if (evict_first) {
+                    launch_standard<false, true>(args->type, w, nullptr, ids, x, per_slot,
+                                                 x_row_bytes, args->y, y_slot_stride, out_slots,
+                                                 y_slots, rows, k, n_expert, n_used, st);
+                } else {
+                    launch_standard<false, false>(args->type, w, nullptr, ids, x, per_slot,
+                                                  x_row_bytes, args->y, y_slot_stride, out_slots,
+                                                  y_slots, rows, k, n_expert, n_used, st);
+                }
+            }
+        } else {
+            if (evict_first) {
+                launch_codebook<true>(args->type, w, g, ids, x, args->table, per_slot, x_row_bytes,
+                                      args->y, y_slot_stride, out_slots, y_slots, rows, k, n_expert,
+                                      n_used, st);
+            } else {
+                launch_codebook<false>(args->type, w, g, ids, x, args->table, per_slot, x_row_bytes,
                                        args->y, y_slot_stride, out_slots, y_slots, rows, k,
                                        n_expert, n_used, st);
             }
-        } else {
-            launch_codebook(args->type, w, g, ids, x, args->table, per_slot, x_row_bytes, args->y,
-                            y_slot_stride, out_slots, y_slots, rows, k, n_expert, n_used, st);
         }
 
         Failure failure;
