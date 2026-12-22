@@ -282,12 +282,19 @@ struct Mxfp4 {
         return r;
     }
     /* Coalesced 4-byte aligned load for interior blocks (caller guarantees >= 3 readable bytes
-     * past blk + 16, e.g. win + 1 < nwin): 5 aligned LDG.E.U32 + funnel shift vs 17 LDG.E.U8. */
+     * past blk + 16, e.g. win + 1 < nwin): 5 aligned LDG.E.U32 + funnel shift vs 17 LDG.E.U8.
+     * When `Stream` is true, issues `__ldcs` so one-shot weight reads do not evict hot reused
+     * activations or KV cache lines from L2. */
+    template <bool Stream = false>
     static __device__ __forceinline__ Raw load_interior(const unsigned char *blk) {
         const uintptr_t addr = reinterpret_cast<uintptr_t>(blk);
         const unsigned off = static_cast<unsigned>(addr & 3u);
         const unsigned *w = reinterpret_cast<const unsigned *>(addr - off);
-        const unsigned w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3], w4 = w[4];
+        const unsigned w0 = Stream ? __ldcs(w + 0) : w[0];
+        const unsigned w1 = Stream ? __ldcs(w + 1) : w[1];
+        const unsigned w2 = Stream ? __ldcs(w + 2) : w[2];
+        const unsigned w3 = Stream ? __ldcs(w + 3) : w[3];
+        const unsigned w4 = Stream ? __ldcs(w + 4) : w[4];
         const unsigned s = off * 8u;
         const unsigned p0 = __funnelshift_r(w0, w1, s);
         const unsigned p1 = __funnelshift_r(w1, w2, s);

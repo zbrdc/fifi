@@ -41,6 +41,7 @@
 #include "abi.h"
 #include "device.h"
 #include "resident/gguf_decode.cuh"
+#include "resident/matvec_common.cuh"
 #include "resident/matvec_gguf.h"
 #include "resident/step_params.h"  // INFERENCE_CUDA_STATUS_INVALID_STEP_STATE
 
@@ -468,12 +469,12 @@ __device__ __forceinline__ void accumulate_pair(const typename T::Raw &raw_up,
     acc_gate = tg;
 }
 
-template <class T>
+template <class T, bool WeightLdcs = false>
 __device__ __forceinline__ typename T::Raw load_win(const unsigned char *blk, int wi,
                                                     bool safe_tail) {
     if constexpr (std::is_same_v<T, gguf::Mxfp4>) {
         if (safe_tail) {
-            return gguf::Mxfp4::load_interior(blk);
+            return gguf::Mxfp4::load_interior<WeightLdcs>(blk);
         }
     }
     return T::load(blk, wi);
@@ -483,7 +484,7 @@ __device__ __forceinline__ typename T::Raw load_win(const unsigned char *blk, in
  * the q8_1 or the exact f32 accumulate. Heavy super-block types (Q3K, Q5K, Q6K: kBlockBytes >= 110
  * with two 32-byte payload arrays) single-buffer to keep register pressure low and raise SM
  * occupancy without changing summation order. */
-template <class T, class XR, int MaxCols>
+template <class T, class XR, int MaxCols, bool WeightLdcs = false>
 __device__ __forceinline__ void row_dot(const unsigned char *wrow, const XR &xr,
                                         int nwin, int ncols, const uint32_t *tab, int lane,
                                         float (&acc)[MaxCols]) {
@@ -492,7 +493,7 @@ __device__ __forceinline__ void row_dot(const unsigned char *wrow, const XR &xr,
         for (int base = 0; base < nwin; base += 32) {
             const int wa = base + lane;
             if (wa < nwin) {
-                const typename T::Raw ra = load_win<T>(
+                const typename T::Raw ra = load_win<T, WeightLdcs>(
                     wrow + (size_t)(wa / T::kWinPerBlock) * T::kBlockBytes,
                     wa % T::kWinPerBlock, wa + 1 < nwin);
                 accumulate<T>(ra, wa, xr, ncols, tab, acc);
@@ -507,12 +508,14 @@ __device__ __forceinline__ void row_dot(const unsigned char *wrow, const XR &xr,
             typename T::Raw ra{};
             typename T::Raw rb{};
             if (va) {
-                ra = load_win<T>(wrow + (size_t)(wa / T::kWinPerBlock) * T::kBlockBytes,
-                                 wa % T::kWinPerBlock, wa + 1 < nwin);
+                ra = load_win<T, WeightLdcs>(
+                    wrow + (size_t)(wa / T::kWinPerBlock) * T::kBlockBytes, wa % T::kWinPerBlock,
+                    wa + 1 < nwin);
             }
             if (vb) {
-                rb = load_win<T>(wrow + (size_t)(wb / T::kWinPerBlock) * T::kBlockBytes,
-                                 wb % T::kWinPerBlock, wb + 1 < nwin);
+                rb = load_win<T, WeightLdcs>(
+                    wrow + (size_t)(wb / T::kWinPerBlock) * T::kBlockBytes, wb % T::kWinPerBlock,
+                    wb + 1 < nwin);
             }
             if (va) {
                 accumulate<T>(ra, wa, xr, ncols, tab, acc);
@@ -526,7 +529,7 @@ __device__ __forceinline__ void row_dot(const unsigned char *wrow, const XR &xr,
 
 /* Two-pass row dot for heavy/exact fused SwiGLU: runs two un-unrolled row_dot passes against
  * scalar accumulators so nvcc keeps a single decoder body with zero stack spills. */
-template <class T, class XR>
+template <class T, class XR, bool WeightLdcs = false>
 __device__ __forceinline__ void row_dot_glu_two_pass(const unsigned char *wrow_up,
                                                      const unsigned char *wrow_gate,
                                                      const XR &xr, int nwin, const uint32_t *tab,
@@ -535,7 +538,7 @@ __device__ __forceinline__ void row_dot_glu_two_pass(const unsigned char *wrow_u
     for (int p = 0; p < 2; ++p) {
         const unsigned char *wrow = (p == 0) ? wrow_up : wrow_gate;
         float acc[1] = {(p == 0) ? acc_up : acc_gate};
-        row_dot<T>(wrow, xr, nwin, 1, tab, lane, acc);
+        row_dot<T, XR, 1, WeightLdcs>(wrow, xr, nwin, 1, tab, lane, acc);
         if (p == 0) {
             acc_up = acc[0];
         } else {
@@ -547,22 +550,25 @@ __device__ __forceinline__ void row_dot_glu_two_pass(const unsigned char *wrow_u
 /* Single-pass fused up+gate row dot (q8_1 activations): shares the activation load and dp4a
  * sums across up and gate; heavy super-block types (Q3K, Q5K, Q6K) delegate to
  * row_dot_glu_two_pass so only one decoder body and Raw struct stay live in registers. */
-template <class T, bool Staged>
+template <class T, bool Staged, bool WeightLdcs = false>
 __device__ __forceinline__ void row_dot_glu(const unsigned char *wrow_up,
                                             const unsigned char *wrow_gate,
                                             const XRef<Staged> &xr, int nwin, const uint32_t *tab,
                                             int lane, float &acc_up, float &acc_gate) {
     if constexpr (sizeof(typename T::Raw) >= 40 && T::kWinPerBlock == 8 && T::kBlockBytes >= 110 &&
                   !T::kHasAdd) {
-        row_dot_glu_two_pass<T>(wrow_up, wrow_gate, xr, nwin, tab, lane, acc_up, acc_gate);
+        row_dot_glu_two_pass<T, XRef<Staged>, WeightLdcs>(wrow_up, wrow_gate, xr, nwin, tab, lane,
+                                                          acc_up, acc_gate);
     } else {
         for (int base = 0; base < nwin; base += 32) {
             const int wa = base + lane;
             if (wa < nwin) {
                 const size_t blk_off = (size_t)(wa / T::kWinPerBlock) * T::kBlockBytes;
                 const int wi = wa % T::kWinPerBlock;
-                const typename T::Raw ru = load_win<T>(wrow_up + blk_off, wi, wa + 1 < nwin);
-                const typename T::Raw rg = load_win<T>(wrow_gate + blk_off, wi, wa + 1 < nwin);
+                const typename T::Raw ru =
+                    load_win<T, WeightLdcs>(wrow_up + blk_off, wi, wa + 1 < nwin);
+                const typename T::Raw rg =
+                    load_win<T, WeightLdcs>(wrow_gate + blk_off, wi, wa + 1 < nwin);
                 accumulate_pair<T>(ru, rg, wa, xr, tab, acc_up, acc_gate);
             }
         }
@@ -572,13 +578,14 @@ __device__ __forceinline__ void row_dot_glu(const unsigned char *wrow_up,
 /* Single-pass fused up+gate row dot (exact f32 activations): delegates to row_dot_glu_two_pass
  * against the shared-memory staged activations (zero stack spills with identical summation
  * order across all GGUF encodings). */
-template <class T, bool Staged>
+template <class T, bool Staged, bool WeightLdcs = false>
 __device__ __forceinline__ void row_dot_glu(const unsigned char *wrow_up,
                                             const unsigned char *wrow_gate,
                                             const XRefF32<Staged> &xr, int nwin,
                                             const uint32_t *tab, int lane, float &acc_up,
                                             float &acc_gate) {
-    row_dot_glu_two_pass<T>(wrow_up, wrow_gate, xr, nwin, tab, lane, acc_up, acc_gate);
+    row_dot_glu_two_pass<T, XRefF32<Staged>, WeightLdcs>(wrow_up, wrow_gate, xr, nwin, tab, lane,
+                                                         acc_up, acc_gate);
 }
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -670,7 +677,7 @@ __global__ void __launch_bounds__(BlockWarps * 32)
  * staged activation loads across up+gate on fused SwiGLU) and on HalfWarp (for k <= 512 /
  * nwin <= 16 without gate, keeping all 32 lanes active on 2 rows per warp instead of leaving
  * lanes 16..31 idle). */
-template <class T, class Act, bool HasGate, bool HalfWarp = false>
+template <class T, class Act, bool HasGate, bool HalfWarp = false, bool WeightLdcs = false>
 __global__ void __launch_bounds__(kThreads)
     matvec_expert(const unsigned char *w_stack, const int *ids, float *y,
                   const unsigned char *gate_stack, const int *out_slots, int y_slots, int rows,
@@ -710,7 +717,7 @@ __global__ void __launch_bounds__(kThreads)
             float acc[1] = {0.0f};
             if (hlane < act.nwin) {
                 const unsigned char *wrow = w_stack + expert_off + (size_t)row * row_bytes;
-                const typename T::Raw ra = load_win<T>(
+                const typename T::Raw ra = load_win<T, WeightLdcs>(
                     wrow + (size_t)(hlane / T::kWinPerBlock) * T::kBlockBytes,
                     hlane % T::kWinPerBlock, hlane + 1 < act.nwin);
                 accumulate<T>(ra, hlane, xr, 1, stab, acc);
@@ -729,8 +736,8 @@ __global__ void __launch_bounds__(kThreads)
                 float acc_up = 0.0f;
                 float acc_gate = 0.0f;
                 const size_t roff = expert_off + (size_t)row * row_bytes;
-                row_dot_glu<T>(w_stack + roff, gate_stack + roff, xr, act.nwin, stab, lane,
-                               acc_up, acc_gate);
+                row_dot_glu<T, Act::kStaged, WeightLdcs>(w_stack + roff, gate_stack + roff, xr,
+                                                         act.nwin, stab, lane, acc_up, acc_gate);
                 float out = warp_sum(acc_up);
                 const float g = warp_sum(acc_gate);
                 out *= g / (1.0f + expf(-g));
@@ -739,8 +746,9 @@ __global__ void __launch_bounds__(kThreads)
                 }
             } else {
                 float acc[1] = {0.0f};
-                row_dot<T>(w_stack + expert_off + (size_t)row * row_bytes, xr, act.nwin, 1, stab,
-                           lane, acc);
+                row_dot<T, decltype(xr), 1, WeightLdcs>(
+                    w_stack + expert_off + (size_t)row * row_bytes, xr, act.nwin, 1, stab, lane,
+                    acc);
                 const float out = warp_sum(acc[0]);
                 if (lane == 0) {
                     yslot[row] = out;
@@ -950,19 +958,39 @@ inline void launch_dense_dispatch(const unsigned char *w, const unsigned char *g
     }
 }
 
+template <class T, bool HasGate, bool HalfWarp, bool WeightLdcs, class Act>
+inline void launch_expert_kernel_ldcs(const unsigned char *w, const int *ids, float *y,
+                                      const unsigned char *gate, const int *out_slots, int y_slots,
+                                      int rows, int n_expert, int n_used, int per_slot,
+                                      int y_slot_stride, int groups, int sms, size_t smem, Act act,
+                                      Tab<T::kTabWords> tab, void *stream) {
+    const auto kernel = matvec_expert<T, Act, HasGate, HalfWarp, WeightLdcs>;
+    const int cap = sms * ctas_per_sm<T, Act, HasGate ? 1 : 0,
+                                      (HalfWarp ? 1 : 0) | (WeightLdcs ? 2 : 0)>(
+                              kernel, kThreads, smem, stream);
+    const int want = (cap + n_used - 1) / n_used;
+    const dim3 grid(groups < want ? groups : want, n_used);
+    kernel<<<grid, kThreads, smem, (cudaStream_t)stream>>>(
+        w, ids, y, gate, out_slots, y_slots, rows, n_expert, per_slot, y_slot_stride, act, tab);
+}
+
 template <class T, bool HasGate, bool HalfWarp, class Act>
 inline void launch_expert_kernel(const unsigned char *w, const int *ids, float *y,
                                  const unsigned char *gate, const int *out_slots, int y_slots,
                                  int rows, int n_expert, int n_used, int per_slot,
                                  int y_slot_stride, int groups, int sms, size_t smem, Act act,
                                  Tab<T::kTabWords> tab, void *stream) {
-    const auto kernel = matvec_expert<T, Act, HasGate, HalfWarp>;
-    const int cap = sms * ctas_per_sm<T, Act, HasGate ? 1 : 0, HalfWarp ? 1 : 0>(
-                              kernel, kThreads, smem, stream);
-    const int want = (cap + n_used - 1) / n_used;
-    const dim3 grid(groups < want ? groups : want, n_used);
-    kernel<<<grid, kThreads, smem, (cudaStream_t)stream>>>(
-        w, ids, y, gate, out_slots, y_slots, rows, n_expert, per_slot, y_slot_stride, act, tab);
+    if constexpr (std::is_same_v<T, gguf::Mxfp4>) {
+        if (fifi_matvec::matvec_weight_evict_first_enabled()) {
+            launch_expert_kernel_ldcs<T, HasGate, HalfWarp, true>(
+                w, ids, y, gate, out_slots, y_slots, rows, n_expert, n_used, per_slot,
+                y_slot_stride, groups, sms, smem, act, tab, stream);
+            return;
+        }
+    }
+    launch_expert_kernel_ldcs<T, HasGate, HalfWarp, false>(
+        w, ids, y, gate, out_slots, y_slots, rows, n_expert, n_used, per_slot, y_slot_stride,
+        groups, sms, smem, act, tab, stream);
 }
 
 template <class T, class Act>

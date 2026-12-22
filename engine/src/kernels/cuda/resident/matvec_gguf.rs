@@ -1341,6 +1341,144 @@ fn gguf_matvec_inside_a_capture_equals_eager() {
     }
 }
 
+/// Computes FNV-1a digests for MXFP4 `matvec_expert` across non-half-warp, half-warp, per-slot,
+/// and fused SwiGLU specializations so `FIFI_CUDA_MATVEC_WEIGHT_EVICT_FIRST=1` is pinned bitwise
+/// against `=0`.
+fn mxfp4_weight_ldcs_digests() -> Option<Vec<(String, u64)>> {
+    if !testkit::device_present(
+        "matvec_gguf_mxfp4_expert_weight_evict_first_matches_rollback_bitwise",
+    ) {
+        return None;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let ty = QuantType::Mxfp4;
+    let shapes = [
+        ("up_shared", 768usize, 64usize, false, false),
+        ("down_perslot", 4096usize, 32usize, true, false),
+        ("halfwarp", 512usize, 64usize, false, false),
+        ("glu_shared", 768usize, 64usize, false, true),
+    ];
+    let (n_expert, n_used) = (8usize, 4usize);
+    let ids = ids_buffer(&ctx, &[0, 2, 5, 7]);
+    let mut out = Vec::with_capacity(shapes.len());
+    for (label, k, rows, per_slot, glu) in shapes {
+        let mut rng =
+            testkit::Rng::new(0x1d_c500 + (k as u64) * 31 + (rows as u64) * 7 + u64::from(glu));
+        let blocks = n_expert * rows * (k / ty.block_size());
+        let w_bytes = random_blocks(ty, blocks, &mut rng, 0.001, 0.05);
+        let stack = testkit::upload_bytes(&ctx, &w_bytes);
+        let gate = glu.then(|| {
+            testkit::upload_bytes(&ctx, &random_blocks(ty, blocks, &mut rng, 0.001, 0.05))
+        });
+        let x = quantize_rows(
+            &ctx,
+            &stream,
+            &mut rng,
+            k,
+            if per_slot { n_used } else { 1 },
+        );
+        let y_bytes = n_used * rows * 4;
+        let y = testkit::upload_filled(&ctx, 0xAA, y_bytes);
+        ctx.matvec_expert(
+            &stream,
+            ExpertMatvecCall {
+                ty,
+                w_stack: stack.range(0, w_bytes.len()).expect("stack"),
+                ids: ids.range(0, n_used * 4).expect("ids"),
+                x_q8: x
+                    .buffer
+                    .range(0, x.row_bytes * if per_slot { n_used } else { 1 })
+                    .expect("x"),
+                x_per_slot: per_slot,
+                y: y.range(0, y_bytes).expect("y"),
+                y_slot_stride: rows,
+                k,
+                rows,
+                n_expert,
+                n_used,
+                glu_gate: gate
+                    .as_ref()
+                    .map(|g| g.range(0, w_bytes.len()).expect("gate")),
+            },
+        )
+        .expect("mxfp4 expert");
+        stream.synchronize().expect("drain");
+        let raw = testkit::read_bytes(&ctx, &y, y_bytes);
+        let vals: Vec<f32> = raw
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        crate::test_parity::assert_all_finite(&format!("mxfp4_ldcs {label}"), &vals);
+        let hash = raw.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        out.push((label.to_string(), hash));
+    }
+    Some(out)
+}
+
+#[test]
+#[ignore = "device: needs the card"]
+fn matvec_gguf_mxfp4_expert_weight_evict_first_matches_rollback_bitwise() {
+    const CHILD_FLAG: &str = "MATVEC_EF_CHILD";
+    const ENV: &str = "FIFI_CUDA_MATVEC_WEIGHT_EVICT_FIRST";
+    if std::env::var_os(CHILD_FLAG).is_some() {
+        let Some(digests) = mxfp4_weight_ldcs_digests() else {
+            return;
+        };
+        for (label, hash) in digests {
+            println!("MATVEC_EF_DIGEST:{label}:{hash:016x}");
+        }
+        return;
+    }
+    if !testkit::device_present(
+        "matvec_gguf_mxfp4_expert_weight_evict_first_matches_rollback_bitwise",
+    ) {
+        return;
+    }
+    let test_path = format!(
+        "{}::matvec_gguf_mxfp4_expert_weight_evict_first_matches_rollback_bitwise",
+        module_path!()
+            .split_once("::")
+            .expect("crate-qualified module path")
+            .1
+    );
+    let run_child = |val: &str| {
+        let output = std::process::Command::new(std::env::current_exe().expect("test exe"))
+            .args([
+                &test_path,
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD_FLAG, "1")
+            .env(ENV, val)
+            .output()
+            .expect("spawn child");
+        assert!(
+            output.status.success(),
+            "child {ENV}={val} failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|l| l.starts_with("MATVEC_EF_DIGEST:"))
+            .map(ToOwned::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let d0 = run_child("0");
+    let d1 = run_child("1");
+    assert_eq!(d0.len(), 4, "expected 4 digests for {ENV}=0, got {d0:?}");
+    assert_eq!(
+        d0, d1,
+        "{ENV}=1 must match {ENV}=0 bitwise for MXFP4 experts"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Prefill: the dequantizing GEMM over the codebook types.
 // ---------------------------------------------------------------------------------------------
