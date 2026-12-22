@@ -589,21 +589,6 @@ fn bytes_to_f32(raw: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// Host per-block shift for Q5_0 on `ExpertKernel::InHouse`, which multiplies the zero-point
-/// offset against the q8_1 block's stored f16 sum `s` rather than the quantized sum.
-fn inhouse_q8_1_shift(ty: QuantType, row_blocks: &[u8], b: usize) -> Option<f64> {
-    let f16 = |at: usize| {
-        f64::from(testkit::f16_to_f32(u16::from_le_bytes([
-            row_blocks[at],
-            row_blocks[at + 1],
-        ])))
-    };
-    match ty {
-        QuantType::Q50 => Some(-16.0 * f16(b * ty.block_bytes())),
-        _ => None,
-    }
-}
-
 /// The routed-expert matvec takes every type: for each of the 19 kernel formats, the default
 /// route (`ExpertKernel::of`) matches the f64 product of the host-dequantized weights with the
 /// q8_1 activations, and the window kernel matches it too for every format it serves.
@@ -669,14 +654,6 @@ fn expert_matvec_takes_every_type() {
                 f64::from(d) * f64::from(block[4 + i % 32] as i8)
             })
             .collect();
-        let block_sums: Vec<(f64, f64)> = (0..k / 32)
-            .map(|b| {
-                let block = &q8[b * 36..];
-                let stored = testkit::f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
-                (xq[b * 32..][..32].iter().sum(), f64::from(stored))
-            })
-            .collect();
-        let row_bytes = k / ty.block_size() * ty.block_bytes();
         let weights = crate::weights::dequantize(gguf, &blocks).expect("dequantize");
         let default_kernel = ExpertKernel::of(ty);
         let primary = run(default_kernel);
@@ -693,23 +670,11 @@ fn expert_matvec_takes_every_type() {
                     w.iter().zip(&xq).fold((0.0, 0.0), |(s, a), (&w, &x)| {
                         (s + f64::from(w) * x, a + (f64::from(w) * x).abs())
                     });
-                let mut shifted_sum = quantized_sum;
-                let row_blocks = &blocks[(id as usize * rows + row) * row_bytes..];
-                for (b, (quantized, stored)) in block_sums.iter().enumerate() {
-                    if let Some(shift) = inhouse_q8_1_shift(ty, row_blocks, b) {
-                        shifted_sum += shift * (stored - quantized);
-                    }
-                }
-                let want_primary = if default_kernel == ExpertKernel::InHouse {
-                    shifted_sum
-                } else {
-                    quantized_sum
-                };
                 let bound = 1e-4 * abs + 1e-6;
                 let got = f64::from(primary[slot * rows + row]);
                 assert!(
-                    (got - want_primary).abs() <= bound,
-                    "{ty:?} slot {slot} row {row}: {default_kernel:?} {got} vs {want_primary} (bound {bound})"
+                    (got - quantized_sum).abs() <= bound,
+                    "{ty:?} slot {slot} row {row}: {default_kernel:?} {got} vs {quantized_sum} (bound {bound})"
                 );
                 if let Some(window) = &window {
                     let other = f64::from(window[slot * rows + row]);
@@ -1806,14 +1771,14 @@ fn check_rel_rms(label: &str, got: &[f32], want: &[f32], stride: usize, rows: us
 }
 
 /// Host f64 reference for a routed-expert matvec (plain or fused SwiGLU), returning
-/// `[n_used][stride]` floats. Applies [`inhouse_q8_1_shift`] only for [`ExpertKernel::InHouse`].
+/// `[n_used][stride]` floats.
 #[allow(
     clippy::too_many_arguments,
     reason = "host reference helper mirroring expert launch arguments"
 )]
 fn host_expert_reference(
     ty: QuantType,
-    kernel: ExpertKernel,
+    _kernel: ExpertKernel,
     w_bytes: &[u8],
     g_bytes: Option<&[u8]>,
     x_q8_bytes: &[u8],
@@ -1824,59 +1789,37 @@ fn host_expert_reference(
     stride: usize,
 ) -> Vec<f32> {
     let qrow = q8_1_bytes(k, 1).expect("qrow");
-    let row_bytes = k / ty.block_size() * ty.block_bytes();
     let w_deq = crate::weights::dequantize(ty.gguf(), w_bytes).expect("dequantize w");
     let g_deq = g_bytes.map(|gb| crate::weights::dequantize(ty.gguf(), gb).expect("dequantize g"));
-    struct DecodedX {
-        xq: Vec<f64>,
-        block_sums: Vec<(f64, f64)>,
-    }
     let x_rows = if x_per_slot { ids.len() } else { 1 };
-    let decoded_x: Vec<DecodedX> = (0..x_rows)
+    let decoded_x: Vec<Vec<f64>> = (0..x_rows)
         .map(|row| {
             let q8 = &x_q8_bytes[row * qrow..(row + 1) * qrow];
-            let xq: Vec<f64> = (0..k)
+            (0..k)
                 .map(|i| {
                     let block = &q8[(i / 32) * 36..];
                     let d = testkit::f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
                     f64::from(d) * f64::from(block[4 + i % 32] as i8)
                 })
-                .collect();
-            let block_sums: Vec<(f64, f64)> = (0..k / 32)
-                .map(|b| {
-                    let block = &q8[b * 36..];
-                    let stored = testkit::f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
-                    (xq[b * 32..][..32].iter().sum(), f64::from(stored))
-                })
-                .collect();
-            DecodedX { xq, block_sums }
+                .collect()
         })
         .collect();
-    let dot_row = |deq: &[f32], raw: &[u8], id: usize, row: usize, x_idx: usize| -> f64 {
-        let DecodedX { xq, block_sums } = &decoded_x[x_idx];
+    let dot_row = |deq: &[f32], id: usize, row: usize, x_idx: usize| -> f64 {
+        let xq = &decoded_x[x_idx];
         let w = &deq[(id * rows + row) * k..][..k];
-        let mut sum: f64 = w.iter().zip(xq).map(|(&wv, &xv)| f64::from(wv) * xv).sum();
-        if kernel == ExpertKernel::InHouse {
-            let row_blocks = &raw[(id * rows + row) * row_bytes..];
-            for (b, (quantized, stored)) in block_sums.iter().enumerate() {
-                if let Some(shift) = inhouse_q8_1_shift(ty, row_blocks, b) {
-                    sum += shift * (stored - quantized);
-                }
-            }
-        }
-        sum
+        w.iter().zip(xq).map(|(&wv, &xv)| f64::from(wv) * xv).sum()
     };
     let mut out = vec![0.0_f32; ids.len() * stride];
     for (slot, &id) in ids.iter().enumerate() {
         let x_idx = if x_per_slot { slot } else { 0 };
         for row in 0..rows {
-            let up = dot_row(&w_deq, w_bytes, id as usize, row, x_idx);
-            let val = match (&g_deq, g_bytes) {
-                (Some(gd), Some(gb)) => {
-                    let gate = dot_row(gd, gb, id as usize, row, x_idx);
+            let up = dot_row(&w_deq, id as usize, row, x_idx);
+            let val = match &g_deq {
+                Some(gd) => {
+                    let gate = dot_row(gd, id as usize, row, x_idx);
                     up * (gate / (1.0 + (-gate).exp()))
                 }
-                _ => up,
+                None => up,
             };
             out[slot * stride + row] = val as f32;
         }

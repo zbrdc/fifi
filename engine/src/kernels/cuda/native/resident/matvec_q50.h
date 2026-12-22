@@ -29,9 +29,9 @@ typedef struct inference_cuda_matvec_q50_args {
 
 /* One launch on stream (must not be NULL). The weights are read in the file's native block
  * layout; x_q8 is the padded quantize_q8_1 output of ncols activation rows, whose per-row
- * stride (padded blocks x 36) the caller passes in x_row_bytes. A block's term is the
- * vendored kernel's form, d * (xd * sum(q * xq) - 16 * s) with s the activation block's
- * stored raw input sum. Returns INFERENCE_CUDA_INVALID_ARGUMENT before any CUDA call for a
+ * stride (padded blocks x 36) the caller passes in x_row_bytes. A block folds the -16 offset
+ * directly into signed int8 weights (q - 16 in [-16, 15]) without reading q8_1.ds.y. Returns
+ * INFERENCE_CUDA_INVALID_ARGUMENT before any CUDA call for a
  * bad argument, else the launch status. Column j comes from x_q8 row j alone with lane
  * arithmetics that do not depend on ncols: column j of an ncols launch is bit-identical to a
  * 1-column launch over the same bytes. */

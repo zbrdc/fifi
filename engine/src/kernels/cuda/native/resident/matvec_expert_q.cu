@@ -297,7 +297,7 @@ expert_q4k(const unsigned char *__restrict__ w_stack,
 
 template <bool EvictFirst>
 __device__ __forceinline__ float q50_block_dot(const unsigned char *blk, const int (&a)[8],
-                                               float dx, float sx) {
+                                               float dx) {
     const float d = half_at(blk);
     const uint32_t qh = fifi_matvec::u32_align2_ldg(blk + 2);
     int sumi = 0;
@@ -310,12 +310,12 @@ __device__ __forceinline__ float q50_block_dot(const unsigned char *blk, const i
         const uint32_t h_hi = qh >> (16 + 4 * i);
         const uint32_t hi1 = ((h_hi & 1u) << 4) | ((h_hi & 2u) << 11) |
                              ((h_hi & 4u) << 18) | ((h_hi & 8u) << 25);
-        const int w_lo = static_cast<int>((q4 & 0x0F0F0F0Fu) | hi0);
-        const int w_hi = static_cast<int>(((q4 >> 4) & 0x0F0F0F0Fu) | hi1);
+        const int w_lo = static_cast<int>(__vsub4((q4 & 0x0F0F0F0Fu) | hi0, 0x10101010u));
+        const int w_hi = static_cast<int>(__vsub4(((q4 >> 4) & 0x0F0F0F0Fu) | hi1, 0x10101010u));
         sumi = __dp4a(w_lo, a[i], sumi);
         sumi = __dp4a(w_hi, a[4 + i], sumi);
     }
-    return d * fmaf(dx, static_cast<float>(sumi), -16.0f * sx);
+    return (d * dx) * static_cast<float>(sumi);
 }
 
 template <bool HasGate, int LanesPerRow, bool EvictFirst>
@@ -368,9 +368,7 @@ expert_q50(const unsigned char *__restrict__ w_stack,
 #pragma unroll kUnroll
     for (int b = sub; b < n_blocks; b += LanesPerRow) {
         const unsigned char *act = x_base + static_cast<size_t>(b) * kXBlock;
-        const __half2 ds = __ldg(reinterpret_cast<const __half2 *>(act));
-        const float dx = __low2float(ds);
-        const float sx = __high2float(ds);
+        const float dx = half_at(act);
         const int *aq = reinterpret_cast<const int *>(act + 4);
         int a[8];
 #pragma unroll
@@ -378,9 +376,9 @@ expert_q50(const unsigned char *__restrict__ w_stack,
             a[i] = __ldg(&aq[i]);
         }
         const size_t off = static_cast<size_t>(b) * 22u;
-        acc += q50_block_dot<EvictFirst>(w_row + off, a, dx, sx);
+        acc += q50_block_dot<EvictFirst>(w_row + off, a, dx);
         if constexpr (HasGate) {
-            gate_acc += q50_block_dot<EvictFirst>(g_row + off, a, dx, sx);
+            gate_acc += q50_block_dot<EvictFirst>(g_row + off, a, dx);
         }
     }
 

@@ -6,8 +6,9 @@
 //! order, so the tolerance is `64 * 2^-24 * sum(|term|)` per output; the max error and the max
 //! error ratio are reported.
 //!
-//! Q5_0 note: the in-house kernel subtracts the q8_1 block's stored f16 sum `s` for the -16
-//! offset, not `d * sum(qx)`; the reference mirrors that.
+//! Q5_0 note: both dense and expert Q5_0 kernels fold `-16` directly into signed int8 weights
+//! (`q - 16 in [-16, 15]`) and match the unified `d * (q - 16) * (xd * xq)` reference without
+//! reading `q8_1.ds.y`.
 
 use super::{MatvecCall, QuantType, matvec_needs};
 use crate::EngError;
@@ -210,7 +211,7 @@ pub(in crate::kernels::cuda) mod reference {
     }
 
     /// The reference dot of one output row against one activation row of q8_1 blocks, with the
-    /// sum of the absolute terms for the tolerance. Q5_0 uses the kernel's raw-sum offset.
+    /// sum of the absolute terms for the tolerance.
     pub(in crate::kernels::cuda) fn reference_dot(
         ty: QuantType,
         w: &[u8],
@@ -226,27 +227,6 @@ pub(in crate::kernels::cuda) mod reference {
         let mut abs = 0.0f64;
         for b in 0..blocks {
             let block = &w[b * bb..(b + 1) * bb];
-            if ty == QuantType::Q50 {
-                // d5 * (d8 * sum(q*qx) - 16 * s), the kernel's exact form.
-                let (xd, xs, xq) = &x_all[b];
-                let (xd, xs) = (*xd, *xs);
-                let d = half_at(block, 0) as f64;
-                let mut sq = 0i64;
-                for i in 0..32 {
-                    let qh = u32::from_le_bytes([block[2], block[3], block[4], block[5]]);
-                    let nib = if i < 16 {
-                        (block[6 + i] & 0xF) as i64
-                    } else {
-                        (block[6 + i - 16] >> 4) as i64
-                    };
-                    let q = nib | ((((qh >> i) & 1) as i64) << 4);
-                    sq += q * xq[i] as i64;
-                }
-                let term = d * (xd as f64 * sq as f64 - 16.0 * xs as f64);
-                sum += term;
-                abs += term.abs();
-                continue;
-            }
             for i in 0..qk {
                 let (xd, _, xq) = &x_all[b * (qk / 32) + i / 32];
                 let term = weight_value(ty, block, i) * (*xd as f64 * xq[i % 32] as f64);
@@ -1772,9 +1752,8 @@ impl AbRig<'_> {
     }
 
     /// One row of the table: both routes timed on the same shape, the rate of the weight bytes
-    /// each reads, and the largest gap between their outputs. A wrong decode is off by a large
-    /// fraction; the 5 percent bound lets through the known Q5_0 rule difference (the warp-per-row
-    /// kernel subtracts the stored half sum, about a third of a percent) and nothing much larger.
+    /// each reads, and the largest gap between their outputs. Both routes now use the exact
+    /// quantized integer dot for every format (including Q5_0 via `q - 16`).
     fn report(
         &self,
         label: &str,

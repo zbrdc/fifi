@@ -7,15 +7,14 @@
  * activation is the shared quantize_q8_1 output (36 bytes per 32 values: an f16 d, an f16 s,
  * 32 int8 quants), and the arithmetic is plain f32.
  *
- * A block's term is the vendored kernel's exact form, which the test file's reference mirrors:
- * d * (xd * sum(q * xq) - 16 * s), with s the activation block's stored raw input sum, not xd
- * times the quantized sum. The exact quantized form would differ from every served Q5_0
- * output by quantization-level noise, so it is not used.
+ * A block's term folds the -16 offset directly into each signed 5-bit weight
+ * (q - 16 in [-16, 15]) via __vsub4(..., 0x10101010u), matching prefill gemm_q_types.cuh and
+ * Metal gguf_matvec.metal without reading q8_1.ds.y.
  *
  * Four warps form a 128-thread CTA. Four lanes cooperate on each 32-value block (8 blocks per
  * warp per pass, 256 values): each lane unpacks 4 low-nibble codes and 4 high-nibble codes
- * with their fifth bits from qh, forms the exact integer dot via __dp4a, and sub-lane 0 adds
- * the -16 * s term once for the block before the full xor-tree warp reduce. One, two, or four
+ * with their fifth bits from qh, subtracts 16 per byte via __vsub4, forms the exact integer dot
+ * via __dp4a, and accumulates (d * xd) * dp before the full xor-tree warp reduce. One, two, or four
  * warps share a row (warps_per_row_for depends only on (rows, k), never on ncols or
  * RowsPerWarp). At ncols >= 4 each warp reuses the loaded activations across two adjacent
  * weight rows (RowsPerWarp = 2); at ncols <= 3 each warp owns one row at a time. Every column
@@ -85,9 +84,11 @@ matvec_q50(const unsigned char *__restrict__ w, const unsigned char *__restrict_
         const unsigned char *wb0 = w0 + (size_t)b * kBlockBytes;
         const uint32_t qh0 = fifi_matvec::u32_align2(wb0 + 2);
         const uint32_t c0 = fifi_matvec::u32_align2_opt(wb0 + 6 + 4 * sub, EvictFirst);
-        const int q0_0 = (int)((c0 & 0x0F0F0F0Fu) | fifth_bits_u32((qh0 >> (4 * sub)) & 0xFu));
-        const int q1_0 =
-            (int)(((c0 >> 4) & 0x0F0F0F0Fu) | fifth_bits_u32((qh0 >> (16 + 4 * sub)) & 0xFu));
+        const int q0_0 = (int)__vsub4(
+            (c0 & 0x0F0F0F0Fu) | fifth_bits_u32((qh0 >> (4 * sub)) & 0xFu), 0x10101010u);
+        const int q1_0 = (int)__vsub4(
+            ((c0 >> 4) & 0x0F0F0F0Fu) | fifth_bits_u32((qh0 >> (16 + 4 * sub)) & 0xFu),
+            0x10101010u);
         const float d0 = half_at(wb0);
         int q0_1 = 0, q1_1 = 0;
         float d1 = 0.0f;
@@ -96,9 +97,11 @@ matvec_q50(const unsigned char *__restrict__ w, const unsigned char *__restrict_
                 const unsigned char *wb1 = w1 + (size_t)b * kBlockBytes;
                 const uint32_t qh1 = fifi_matvec::u32_align2(wb1 + 2);
                 const uint32_t c1 = fifi_matvec::u32_align2_opt(wb1 + 6 + 4 * sub, EvictFirst);
-                q0_1 = (int)((c1 & 0x0F0F0F0Fu) | fifth_bits_u32((qh1 >> (4 * sub)) & 0xFu));
-                q1_1 = (int)(((c1 >> 4) & 0x0F0F0F0Fu) |
-                             fifth_bits_u32((qh1 >> (16 + 4 * sub)) & 0xFu));
+                q0_1 = (int)__vsub4(
+                    (c1 & 0x0F0F0F0Fu) | fifth_bits_u32((qh1 >> (4 * sub)) & 0xFu), 0x10101010u);
+                q1_1 = (int)__vsub4(
+                    ((c1 >> 4) & 0x0F0F0F0Fu) | fifth_bits_u32((qh1 >> (16 + 4 * sub)) & 0xFu),
+                    0x10101010u);
                 d1 = half_at(wb1);
             }
         }
@@ -108,14 +111,12 @@ matvec_q50(const unsigned char *__restrict__ w, const unsigned char *__restrict_
             const int *aq = (const int *)(act + 4);
             const int a0 = aq[sub];
             const int a1 = aq[sub + 4];
-            const __half2 ds = *(const __half2 *)act;
-            const float dx = __low2float(ds);
-            const float s_term = (sub == 0) ? __fmul_rn(-16.0f, __high2float(ds)) : 0.0f;
+            const float dx = half_at(act);
             const int dp0 = __dp4a(q1_0, a1, __dp4a(q0_0, a0, 0));
-            acc[0][col] = __fmaf_rn(d0, __fmaf_rn(dx, (float)dp0, s_term), acc[0][col]);
+            acc[0][col] = __fmaf_rn(__fmul_rn(d0, dx), (float)dp0, acc[0][col]);
             if constexpr (RowsPerWarp == 2) {
                 const int dp1 = __dp4a(q1_1, a1, __dp4a(q0_1, a0, 0));
-                acc[1][col] = __fmaf_rn(d1, __fmaf_rn(dx, (float)dp1, s_term), acc[1][col]);
+                acc[1][col] = __fmaf_rn(__fmul_rn(d1, dx), (float)dp1, acc[1][col]);
             }
         }
     }
