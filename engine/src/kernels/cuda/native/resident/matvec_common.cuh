@@ -100,6 +100,10 @@ __device__ __forceinline__ uint2 ld_u2_ldg_opt(const uint2 *p, bool evict_first)
     return evict_first ? __ldcs(p) : __ldg(p);
 }
 
+__device__ __forceinline__ uint4 ld_u4_opt(const uint4 *p, bool evict_first) {
+    return evict_first ? __ldcs(p) : *p;
+}
+
 /* Opt-in switch for L2 evict-first (__ldcs) on unshared resident matvec weight payloads.
  * Default off during qualification; reuses fifi_cuda_env::parse_default_off_named
  * (1/true/on enables, 0/false/off or unset disables, malformed warns and fails closed).
