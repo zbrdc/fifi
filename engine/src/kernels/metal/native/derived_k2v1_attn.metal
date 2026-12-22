@@ -1060,7 +1060,7 @@ static inline void derived_k2v1_attn_gqa_impl(
         }
 #pragma unroll
         for (uint b = 0u; b < 8u; ++b) {
-          const float uf = float(kw & 0xfu);
+          const float uf = (as_type<float>(0x4b000000u | (kw & 0xfu)) - 8388608.0f);
           kw >>= 4u;
 #pragma unroll
           for (uint g = 0u; g < kTileG; ++g) {
@@ -1113,7 +1113,7 @@ static inline void derived_k2v1_attn_gqa_impl(
         }
 #pragma unroll
         for (uint b = 0u; b < 8u; ++b) {
-          const float uv = float(vw & 0xfu);
+          const float uv = (as_type<float>(0x4b000000u | (vw & 0xfu)) - 8388608.0f);
           vw >>= 4u;
 #pragma unroll
           for (uint g = 0u; g < kTileG; ++g) {
@@ -1203,8 +1203,8 @@ static inline void derived_k2v1_attn_gqa_impl(
         }
 #pragma unroll
         for (uint b = 0u; b < 8u; ++b) {
-          const float uf0 = float(kw0 & 0xfu);
-          const float uf1 = float(kw1 & 0xfu);
+          const float uf0 = (as_type<float>(0x4b000000u | (kw0 & 0xfu)) - 8388608.0f);
+          const float uf1 = (as_type<float>(0x4b000000u | (kw1 & 0xfu)) - 8388608.0f);
           kw0 >>= 4u;
           kw1 >>= 4u;
 #pragma unroll
@@ -1262,8 +1262,8 @@ static inline void derived_k2v1_attn_gqa_impl(
         }
 #pragma unroll
         for (uint b = 0u; b < 8u; ++b) {
-          const float uv0 = float(vw0 & 0xfu);
-          const float uv1 = float(vw1 & 0xfu);
+          const float uv0 = (as_type<float>(0x4b000000u | (vw0 & 0xfu)) - 8388608.0f);
+          const float uv1 = (as_type<float>(0x4b000000u | (vw1 & 0xfu)) - 8388608.0f);
           vw0 >>= 4u;
           vw1 >>= 4u;
 #pragma unroll
@@ -1285,7 +1285,7 @@ static inline void derived_k2v1_attn_gqa_impl(
         }
 #pragma unroll
         for (uint b = 0u; b < 8u; ++b) {
-          const float uf = float(kw & 0xfu);
+          const float uf = (as_type<float>(0x4b000000u | (kw & 0xfu)) - 8388608.0f);
           kw >>= 4u;
 #pragma unroll
           for (uint g = 0u; g < kTileG; ++g) {
@@ -1334,7 +1334,7 @@ static inline void derived_k2v1_attn_gqa_impl(
         }
 #pragma unroll
         for (uint b = 0u; b < 8u; ++b) {
-          const float uv = float(vw & 0xfu);
+          const float uv = (as_type<float>(0x4b000000u | (vw & 0xfu)) - 8388608.0f);
           vw >>= 4u;
 #pragma unroll
           for (uint g = 0u; g < kTileG; ++g) {
