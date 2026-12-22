@@ -13,6 +13,14 @@ mod host_load;
 pub(crate) use crate::family::mem::unified as host_plan;
 #[cfg(test)]
 mod host_real;
+#[cfg_attr(
+    not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+    allow(
+        dead_code,
+        reason = "Qwen3.6 native Metal launcher is only called on Apple Silicon native-metal builds"
+    )
+)]
+pub(crate) mod metal_serve;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 mod pair_router_report;
 #[cfg(test)]
