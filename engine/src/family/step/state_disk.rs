@@ -2549,7 +2549,7 @@ pub(crate) fn direct_restore_metal_rings(
 pub(crate) fn pack_snapshot_planes(
     shape: &SnapshotShape,
     positions: usize,
-    mut fixed_bytes: Vec<u8>,
+    fixed_bytes: Vec<u8>,
     mut read_visit: impl FnMut(
         usize,
         usize,
@@ -2565,8 +2565,13 @@ pub(crate) fn pack_snapshot_planes(
             fixed_bytes.len()
         )));
     }
-    let mut buf = Vec::with_capacity(total_bytes);
-    buf.append(&mut fixed_bytes);
+    if total_bytes == expected_fixed {
+        return StateSnapshot::from_parts(shape.clone(), positions, fixed_bytes);
+    }
+    let mut buf = crate::alloc_zeroed_bytes("snapshot pack", total_bytes)?;
+    buf[..expected_fixed].copy_from_slice(&fixed_bytes);
+    drop(fixed_bytes);
+    let mut cursor = expected_fixed;
     for (slot, vshape) in shape.visits.iter().enumerate() {
         let range = vshape.stored_range(positions);
         let rows = range.end.saturating_sub(range.start);
@@ -2583,16 +2588,21 @@ pub(crate) fn pack_snapshot_planes(
             }
             None => 0,
         };
-        let start = buf.len();
-        buf.resize(start + k_bytes + v_bytes, 0);
-        let (k_slice, v_tail) = buf[start..].split_at_mut(k_bytes);
+        let end = cursor
+            .checked_add(k_bytes)
+            .and_then(|n| n.checked_add(v_bytes))
+            .filter(|&end| end <= buf.len())
+            .ok_or_else(|| {
+                EngError::Checkpoint("snapshot pack plane overflows planned slab".into())
+            })?;
+        let (k_slice, v_tail) = buf[cursor..end].split_at_mut(k_bytes);
         let v_opt = (v_bytes > 0).then_some(v_tail);
         read_visit(slot, range.start, rows, k_slice, v_opt)?;
+        cursor = end;
     }
-    if buf.len() != total_bytes {
+    if cursor != total_bytes {
         return Err(EngError::Checkpoint(format!(
-            "snapshot pack wrote {} B != expected {total_bytes} B",
-            buf.len()
+            "snapshot pack wrote {cursor} B != expected {total_bytes} B"
         )));
     }
     StateSnapshot::from_parts(shape.clone(), positions, buf)
@@ -5965,6 +5975,36 @@ mod tests {
         slot.read(g_tail_off, &mut g_tail_buf)
             .expect("read dirty global suffix");
         assert_eq!(g_tail_buf, snap.buffer()[g_tail_off..]);
+
+        // Zero-KV-row fast path returns fixed_bytes intact without allocating a new slab.
+        let fixed_only = vec![0xCDu8; 32];
+        let zero_snap = pack_snapshot_planes(&shape, 0, fixed_only.clone(), |_, _, _, _, _| {
+            panic!("zero-row pack must not invoke read_visit")
+        })
+        .expect("zero-row pack");
+        assert_eq!(zero_snap.buffer(), fixed_only.as_slice());
+
+        // Partial writes leave untouched bytes zeroed (virtual zero pages via alloc_zeroed_bytes).
+        let sparse_fill = pack_snapshot_planes(
+            &shape,
+            positions,
+            fixed_only,
+            |slot, _start, _rows, k_dst, _v_opt| {
+                if slot == 0 {
+                    k_dst[0] = 0x5A;
+                }
+                Ok(())
+            },
+        )
+        .expect("sparse zero-fill pack");
+        assert_eq!(sparse_fill.buffer()[32], 0x5A);
+        assert!(sparse_fill.buffer()[33..].iter().all(|&b| b == 0));
+
+        // Early callback failure propagates cleanly without returning a partial snapshot.
+        let err = pack_snapshot_planes(&shape, positions, vec![0xEFu8; 32], |_, _, _, _, _| {
+            Err(EngError::Checkpoint("injected pack failure".into()))
+        });
+        assert!(err.is_err());
     }
 
     #[test]

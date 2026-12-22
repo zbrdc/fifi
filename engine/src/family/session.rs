@@ -390,6 +390,46 @@ impl Kept {
     pub(crate) fn bytes(&self) -> u64 {
         self.parts.iter().map(|part| part.len() as u64).sum()
     }
+
+    /// Validates that `self.parts` totals `expected` bytes and returns a borrowed slice when the
+    /// payload is already a single buffer, or an exact fallibly-allocated joined buffer otherwise.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(
+            dead_code,
+            reason = "shared zero-copy single-part Kept view used by CUDA put_back and tests"
+        )
+    )]
+    pub(crate) fn contiguous_bytes(
+        &self,
+        label: &str,
+        expected: usize,
+    ) -> Result<std::borrow::Cow<'_, [u8]>> {
+        let got = self
+            .parts
+            .iter()
+            .try_fold(0usize, |acc, part| acc.checked_add(part.len()))
+            .ok_or_else(|| EngError::Checkpoint(format!("{label}: kept parts overflow")))?;
+        if got != expected {
+            return Err(EngError::Checkpoint(format!(
+                "{label}: kept state has {got} bytes, expected {expected}"
+            )));
+        }
+        match self.parts.as_slice() {
+            [] => Ok(std::borrow::Cow::Borrowed(&[])),
+            [single] => Ok(std::borrow::Cow::Borrowed(single.as_slice())),
+            parts => {
+                let mut joined = Vec::new();
+                joined
+                    .try_reserve_exact(expected)
+                    .map_err(|e| EngError::MemoryPlan(e.to_string()))?;
+                for part in parts {
+                    joined.extend_from_slice(part);
+                }
+                Ok(std::borrow::Cow::Owned(joined))
+            }
+        }
+    }
 }
 
 /// Samples only the tokenizer-visible vocabulary, with the same width check for solo and rows.
@@ -9538,5 +9578,28 @@ mod tests {
         }
         assert_eq!(s.entries_len(), 0);
         assert_in_sync(&s);
+
+        // Verify shared Kept::contiguous_bytes zero-copy single-part borrow, multi-part join,
+        // empty slice, and length mismatch error.
+        let empty = super::Kept {
+            rows: 0,
+            parts: Vec::new(),
+        };
+        assert!(empty.contiguous_bytes("t", 0).unwrap().is_empty());
+        let single = super::Kept {
+            rows: 1,
+            parts: vec![vec![1, 2, 3, 4]],
+        };
+        let borrowed = single.contiguous_bytes("t", 4).unwrap();
+        assert!(matches!(borrowed, std::borrow::Cow::Borrowed(_)));
+        assert!(std::ptr::eq(borrowed.as_ref(), single.parts[0].as_slice()));
+        let multi = super::Kept {
+            rows: 2,
+            parts: vec![vec![1, 2], vec![3, 4, 5]],
+        };
+        let owned = multi.contiguous_bytes("t", 5).unwrap();
+        assert!(matches!(owned, std::borrow::Cow::Owned(_)));
+        assert_eq!(owned.as_ref(), &[1, 2, 3, 4, 5]);
+        assert!(multi.contiguous_bytes("t", 4).is_err());
     }
 }

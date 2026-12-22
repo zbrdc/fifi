@@ -1216,17 +1216,25 @@ impl TokenStepper for CudaStep {
     }
 
     fn keep(&mut self) -> Result<Kept, EngError> {
-        let total = super::step::state_bytes_at(&self.geometry, self.pos);
-        let mut part = Vec::new();
-        part.try_reserve_exact(usize::try_from(total).unwrap_or(usize::MAX))
-            .map_err(|e| EngError::MemoryPlan(e.to_string()))?;
+        let total = usize::try_from(super::step::state_bytes_at(&self.geometry, self.pos))
+            .map_err(|_| {
+                EngError::MemoryPlan("nemochonk cuda: kept state size overflows".into())
+            })?;
+        let mut part = crate::alloc_zeroed_bytes("nemochonk cuda kept state", total)?;
+        let mut cursor = 0usize;
         let mut read_buf = |buf: &DeviceBuffer, bytes: usize| -> Result<(), EngError> {
             if bytes == 0 {
                 return Ok(());
             }
-            let start = part.len();
-            part.resize(start + bytes, 0);
-            buf.read_at(&self.stream, 0, &mut part[start..])
+            let end = cursor
+                .checked_add(bytes)
+                .filter(|&end| end <= part.len())
+                .ok_or_else(|| {
+                    EngError::MemoryPlan("nemochonk cuda: kept state plane exceeds total".into())
+                })?;
+            buf.read_at(&self.stream, 0, &mut part[cursor..end])?;
+            cursor = end;
+            Ok(())
         };
         for ring in &self.gdp_rings {
             read_buf(ring, ring.bytes())?;
@@ -1240,6 +1248,11 @@ impl TokenStepper for CudaStep {
             read_buf(&c.keys, self.pos * kv_row)?;
             read_buf(&c.values, self.pos * kv_row)?;
             read_buf(&c.idx_keys, self.pos * idx_row)?;
+        }
+        if cursor != total {
+            return Err(EngError::Checkpoint(format!(
+                "nemochonk cuda: kept state wrote {cursor} bytes, expected {total}"
+            )));
         }
         Ok(Kept {
             rows: self.pos,
@@ -1258,17 +1271,7 @@ impl TokenStepper for CudaStep {
             .map_err(|_| {
                 EngError::Checkpoint("nemochonk cuda: kept state size overflows".into())
             })?;
-        let got = kept
-            .parts
-            .iter()
-            .try_fold(0usize, |acc, p| acc.checked_add(p.len()))
-            .ok_or_else(|| EngError::Checkpoint("nemochonk cuda: kept parts overflow".into()))?;
-        if got != want {
-            return Err(EngError::Checkpoint(format!(
-                "nemochonk cuda: kept state has {got} bytes, expected {want}"
-            )));
-        }
-        let flat: Vec<u8> = kept.parts.iter().flat_map(|p| p.iter().copied()).collect();
+        let flat = kept.contiguous_bytes("nemochonk cuda", want)?;
         let mut off = 0usize;
         let mut write_buf = |buf: &DeviceBuffer, bytes: usize| -> Result<(), EngError> {
             if bytes == 0 {

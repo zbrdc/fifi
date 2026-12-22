@@ -74,14 +74,7 @@ pub(crate) fn bytes(state: &State) -> u64 {
 pub(crate) fn keep(state: &State, stream: &DeviceStream, rows: usize) -> Result<Kept, EngError> {
     let mut parts = Vec::new();
     for buffer in state.running() {
-        let mut part = Vec::new();
-        part.try_reserve_exact(buffer.bytes()).map_err(|_| {
-            EngError::MemoryPlan(format!(
-                "the host cannot hold a kept step state of {} bytes",
-                buffer.bytes()
-            ))
-        })?;
-        part.resize(buffer.bytes(), 0);
+        let mut part = crate::alloc_zeroed_bytes("kept step state", buffer.bytes())?;
         buffer.read_at(stream, 0, &mut part)?;
         parts.push(part);
     }
