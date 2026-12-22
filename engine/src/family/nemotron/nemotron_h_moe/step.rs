@@ -198,12 +198,18 @@ pub(crate) struct Step {
     /// used for atomic `HostSnapshotReuse` / `HostStoreDisk` export and import.
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "used by snapshot/state tests outside CUDA Linux builds")
+        allow(
+            dead_code,
+            reason = "used by snapshot/state tests outside CUDA Linux builds"
+        )
     )]
     kv_state: crate::family::step::host_state::HostStepState,
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "used by snapshot/state tests outside CUDA Linux builds")
+        allow(
+            dead_code,
+            reason = "used by snapshot/state tests outside CUDA Linux builds"
+        )
     )]
     ledger: std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     _expert_staging: Option<crate::family::mem::resource_ledger::CommittedAllocation>,
@@ -211,7 +217,10 @@ pub(crate) struct Step {
     _host_stage: HostLedgerStageGuard,
     #[cfg_attr(
         not(test),
-        allow(dead_code, reason = "used by snapshot/state tests outside CUDA Linux builds")
+        allow(
+            dead_code,
+            reason = "used by snapshot/state tests outside CUDA Linux builds"
+        )
     )]
     layout: crate::family::step::layout::StepStateLayout,
     kept_bytes: u64,
