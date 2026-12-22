@@ -1896,31 +1896,40 @@ pub(crate) fn take_path_notes() -> Vec<(moe::ExpertExecPath, usize)> {
     PATH_NOTES.with_borrow_mut(std::mem::take)
 }
 
+struct ShardMappings {
+    single: Option<Arc<dyn MappedRegion>>,
+    shards: Vec<Arc<dyn MappedRegion>>,
+}
+
 /// Opens read-only file mappings for single-file and split multi-shard GGUF checkpoints when
 /// `gguf_path` is provided. On a single-file GGUF, both returned handles share one [`MappedFile`]
-/// allocation. On a split GGUF, `single_file_region` stays `None` (keeping `mapped_slice` on
-/// `pread`) and `shard_regions` either maps every shard or stays empty on any error.
-fn open_shard_regions(
-    gguf: &GgufWeights,
-    gguf_path: Option<&Path>,
-) -> (Option<Arc<dyn MappedRegion>>, Vec<Arc<dyn MappedRegion>>) {
+/// allocation. On a split GGUF, `single` stays `None` (keeping `mapped_slice` on `pread`) and
+/// `shards` either maps every shard or stays empty on any error.
+fn open_shard_regions(gguf: &GgufWeights, gguf_path: Option<&Path>) -> ShardMappings {
+    let empty = ShardMappings {
+        single: None,
+        shards: Vec::new(),
+    };
     let Some(primary_path) = gguf_path else {
-        return (None, Vec::new());
+        return empty;
     };
     if !gguf.is_split() {
         return match MappedFile::open(primary_path, gguf.header().file_len()) {
             Ok(mapped) => {
                 let arc: Arc<dyn MappedRegion> = Arc::new(mapped);
-                (Some(Arc::clone(&arc)), vec![arc])
+                ShardMappings {
+                    single: Some(Arc::clone(&arc)),
+                    shards: vec![arc],
+                }
             }
             Err(err) => {
                 eprintln!("expert_store: read-only mmap unavailable ({err}); using pread fallback");
-                (None, Vec::new())
+                empty
             }
         };
     }
     if gguf.has_host_backing() {
-        return (None, Vec::new());
+        return empty;
     }
     let paths = gguf.paths();
     let lens = gguf.shard_lens();
@@ -1930,7 +1939,7 @@ fn open_shard_regions(
             paths.len(),
             lens.len()
         );
-        return (None, Vec::new());
+        return empty;
     }
     let mut regions = Vec::with_capacity(paths.len());
     for (shard, (path, &len)) in paths.iter().zip(lens).enumerate() {
@@ -1942,11 +1951,14 @@ fn open_shard_regions(
                     shard + 1,
                     paths.len()
                 );
-                return (None, Vec::new());
+                return empty;
             }
         }
     }
-    (None, regions)
+    ShardMappings {
+        single: None,
+        shards: regions,
+    }
 }
 
 impl CompactedExpertStore {
@@ -2229,7 +2241,10 @@ impl CompactedExpertStore {
 
         // Open read-only file mappings for fast zero-syscall cold staging & Mailbox CPU serving
         // across single-file and split multi-shard GGUFs. Falls back cleanly to `read_range`.
-        let (region, shard_regions) = open_shard_regions(&gguf, gguf_path);
+        let ShardMappings {
+            single: region,
+            shards: shard_regions,
+        } = open_shard_regions(&gguf, gguf_path);
 
         if opts.raw_stage_pool {
             tracing::info!(
@@ -14360,10 +14375,10 @@ mod tests {
         write(&single_path, &[], &[]);
         let single_gguf =
             GgufWeights::open_any_type(&single_path, LIMITS, None).expect("open single");
-        let (single_reg, single_shards) = open_shard_regions(&single_gguf, Some(&single_path));
-        let single_reg = single_reg.expect("single-file mapping");
-        assert_eq!(single_shards.len(), 1);
-        assert!(Arc::ptr_eq(&single_reg, &single_shards[0]));
+        let single = open_shard_regions(&single_gguf, Some(&single_path));
+        let single_reg = single.single.expect("single-file mapping");
+        assert_eq!(single.shards.len(), 1);
+        assert!(Arc::ptr_eq(&single_reg, &single.shards[0]));
 
         let first = dir.path().join("split-00001-of-00002.gguf");
         let second = dir.path().join("split-00002-of-00002.gguf");
@@ -14382,16 +14397,19 @@ mod tests {
         assert!(split_gguf.is_split());
         let first_bytes = std::fs::read(&first).expect("read shard 1");
         let second_bytes = std::fs::read(&second).expect("read shard 2");
-        let (split_reg, split_shards) = open_shard_regions(&split_gguf, Some(&second));
-        assert!(split_reg.is_none(), "mapped_slice stays single-file only");
-        assert_eq!(split_shards.len(), 2);
-        assert_eq!(split_shards[0].bytes(), first_bytes.as_slice());
-        assert_eq!(split_shards[1].bytes(), second_bytes.as_slice());
-        drop(split_shards);
+        let split = open_shard_regions(&split_gguf, Some(&second));
+        assert!(
+            split.single.is_none(),
+            "mapped_slice stays single-file only"
+        );
+        assert_eq!(split.shards.len(), 2);
+        assert_eq!(split.shards[0].bytes(), first_bytes.as_slice());
+        assert_eq!(split.shards[1].bytes(), second_bytes.as_slice());
+        drop(split);
 
-        let (no_path_reg, no_path_shards) = open_shard_regions(&split_gguf, None);
-        assert!(no_path_reg.is_none());
-        assert!(no_path_shards.is_empty());
+        let no_path = open_shard_regions(&split_gguf, None);
+        assert!(no_path.single.is_none());
+        assert!(no_path.shards.is_empty());
 
         // Truncate shard 2 after dropping live mappings to confirm any shard error drops all partial mappings.
         let shard2 = &split_gguf.paths()[1];
@@ -14402,8 +14420,8 @@ mod tests {
             .expect("open shard2")
             .set_len(orig_len - 1)
             .expect("truncate shard2");
-        let (bad_reg, bad_shards) = open_shard_regions(&split_gguf, Some(&first));
-        assert!(bad_reg.is_none());
-        assert!(bad_shards.is_empty());
+        let bad = open_shard_regions(&split_gguf, Some(&first));
+        assert!(bad.single.is_none());
+        assert!(bad.shards.is_empty());
     }
 }
