@@ -115,7 +115,13 @@ pub(in crate::family::qwen::flash_next) fn gguf_driver_with_index(
     .with_gdn_form(GdnForm::FLASH_NEXT_GGUF);
     let clock = phases::clock(&ctx, layers)?;
     step.set_phase_clock(clock.clone());
-    let receipt = memory_receipt(&ctx, &model, &stacks, &setup);
+    let receipt = memory_receipt(
+        &ctx,
+        &model,
+        &stacks,
+        &setup,
+        cache.as_ref().is_some_and(|c| c.mailbox.is_some()),
+    );
     let ledger = ExpertCache::adopt_receipt(cache.as_mut(), &ctx, receipt.as_ref().ok())?;
     let mut moe = GgufMoe::new(
         &ctx,
@@ -174,6 +180,7 @@ fn memory_receipt(
     model: &GgufModel,
     stacks: &[LayerStacks],
     setup: &ExpertSetup,
+    mailbox_active: bool,
 ) -> Result<TierReceipt, EngError> {
     let experts = model.config().experts() as u64;
     let info = ctx.memory_info()?;
@@ -181,12 +188,16 @@ fn memory_receipt(
         ExpertSetup::Resident => (experts, 0),
         ExpertSetup::Cached(plan) => (
             plan.slots as u64,
-            stacks
-                .iter()
-                .zip(&plan.homes)
-                .filter(|&(_, &home)| home == Home::Pinned)
-                .map(|(layer, _)| layer.stacks.iter().map(|stack| stack.bytes).sum::<u64>())
-                .sum(),
+            if mailbox_active {
+                0
+            } else {
+                stacks
+                    .iter()
+                    .zip(&plan.homes)
+                    .filter(|&(_, &home)| home == Home::Pinned)
+                    .map(|(layer, _)| layer.stacks.iter().map(|stack| stack.bytes).sum::<u64>())
+                    .sum()
+            },
         ),
     };
     let tiers: Vec<LayerTier> = stacks

@@ -94,10 +94,14 @@ pub(in crate::family::qwen::flash_next) struct ExpertCache {
     poisoned: Option<String>,
 }
 
+fn should_pin_layer(home: Home, mailbox_active: bool) -> bool {
+    !mailbox_active && matches!(home, Home::Pinned)
+}
+
 impl ExpertCache {
-    /// The cache of `plan.slots` experts per layer. The layers `plan` homes in pinned memory are
-    /// read into pinned buffers now; the others keep their file open. Every slot starts holding
-    /// the expert of its own number, which is uploaded here.
+    /// The cache of `plan.slots` experts per layer. When `FIFI_MOE_EVICT_MAILBOX=1` opens the
+    /// shared read-only shard-mapped [`MailboxDecode`] server first, `Home::Pinned` layers skip
+    /// redundant host pinning and startup reads (keeping `Source::File` handles for fallback).
     pub(in crate::family::qwen::flash_next) fn new(
         model: &GgufModel,
         stacks: &[LayerStacks],
@@ -107,6 +111,24 @@ impl ExpertCache {
         let experts = model.config().experts();
         let slots = plan.slots;
         let weights = &*model.weights;
+        let mailbox = match (stacks.first(), weights.paths().first()) {
+            (Some(first), Some(path)) => MailboxDecode::try_open_from_env(
+                ctx,
+                weights,
+                path,
+                &(0..stacks.len()).collect::<Vec<_>>(),
+                experts,
+                slots,
+                plan.top_k,
+                ExpertShape {
+                    hidden: first.stacks[0].k,
+                    inter: first.stacks[2].k,
+                },
+                ExpertActivation::Swiglu,
+                "flash-next gguf",
+            )?,
+            _ => None,
+        };
         let mut files: Vec<Option<Arc<File>>> = vec![None; weights.paths().len()];
         let mut store: Vec<PinnedBuf> = Vec::new();
         let index = model.expert_index()?;
@@ -140,7 +162,7 @@ impl ExpertCache {
                 }
                 let each = bytes / experts;
                 record[part] = each;
-                let is_pin = matches!(plan.homes[layer], Home::Pinned);
+                let is_pin = should_pin_layer(plan.homes[layer], mailbox.is_some());
                 let (pin, buffer) = load_pinned_or_file_prefix(
                     ctx,
                     &copy,
@@ -198,24 +220,6 @@ impl ExpertCache {
                 record,
             });
         }
-        let mailbox = match (stacks.first(), weights.paths().first()) {
-            (Some(first), Some(path)) => MailboxDecode::try_open_from_env(
-                ctx,
-                weights,
-                path,
-                &(0..stacks.len()).collect::<Vec<_>>(),
-                experts,
-                slots,
-                plan.top_k,
-                ExpertShape {
-                    hidden: first.stacks[0].k,
-                    inter: first.stacks[2].k,
-                },
-                ExpertActivation::Swiglu,
-                "flash-next gguf",
-            )?,
-            _ => None,
-        };
         Ok(Self {
             ctx: Rc::clone(ctx),
             copy,
@@ -433,5 +437,13 @@ mod tests {
         assert!(next.slot_of(2).is_some());
         assert_eq!(lru.slot_of(2), None, "the live row waits for the copies");
         assert_eq!(lru.state(), before);
+    }
+
+    #[test]
+    fn mailbox_skips_redundant_home_pinned_allocation() {
+        assert!(should_pin_layer(Home::Pinned, false));
+        assert!(!should_pin_layer(Home::Pinned, true));
+        assert!(!should_pin_layer(Home::Disk, false));
+        assert!(!should_pin_layer(Home::Disk, true));
     }
 }
