@@ -19,7 +19,8 @@ use crate::family::session::{Kept, TokenStepper};
 use crate::family::step::attend::dsa;
 use crate::family::step::delta::{self, DeltaNames, DeltaRows, DeltaState, RuleNames};
 use crate::family::step::expert_store_ungated::{
-    UngatedExpertStore, UngatedLayerNames, UngatedScratch, UngatedStoreConfig, plan_resident_layers,
+    UngatedExpertStore, UngatedLayerNames, UngatedScratch, UngatedStoreConfig,
+    plan_resident_layers_with_stage,
 };
 use crate::family::step::ffn;
 use crate::family::step::rows::{Out, Rows, StepIo};
@@ -35,6 +36,7 @@ use crate::weights::GgufType;
 const F32: usize = size_of::<f32>();
 const I32: usize = size_of::<i32>();
 const MAX_PIECE: usize = 16;
+const STAGE_SLOTS: usize = 32;
 
 struct SparseCache {
     keys: DeviceBuffer,
@@ -217,7 +219,7 @@ fn alloc_q8(ctx: &CudaContext, label: &str, k: usize, n: usize) -> Result<Device
     ctx.allocate(bytes)
 }
 
-fn estimate_scratch_bytes(g: &Geometry, limit: usize) -> Result<u64, EngError> {
+fn estimate_scratch_bytes(g: &Geometry, limit: usize) -> (u64, u64) {
     let kv_w = g.kv_heads.saturating_mul(g.head_dim);
     let sp_blocks = g
         .blocks
@@ -240,15 +242,11 @@ fn estimate_scratch_bytes(g: &Geometry, limit: usize) -> Result<u64, EngError> {
                 .saturating_add(g.inner().saturating_mul(g.qk_head_dim))) as u64,
         )
         .saturating_mul(F32 as u64);
-    // Conservative fixed workspace reserve plus 2-bank ungated active-expert staging.
     let stage_slice = (g.expert_ff as u64)
         .saturating_mul(g.latent.div_ceil(32) as u64)
         .saturating_mul(17);
-    let stage_bytes = stage_slice
-        .saturating_mul(2)
-        .saturating_mul(2)
-        .saturating_mul(g.top_k as u64)
-        .saturating_add(64 << 20);
+    let stage_slots = STAGE_SLOTS.min(g.experts).max(g.top_k) as u64;
+    let stage_bytes = stage_slice.saturating_mul(4).saturating_mul(stage_slots);
     let work = (MAX_PIECE as u64)
         .saturating_mul(
             (g.dense_ff
@@ -257,10 +255,13 @@ fn estimate_scratch_bytes(g: &Geometry, limit: usize) -> Result<u64, EngError> {
                 .saturating_add(g.vocab)) as u64,
         )
         .saturating_mul(F32 as u64);
-    Ok(kv_bytes
-        .saturating_add(gdp_bytes)
-        .saturating_add(stage_bytes)
-        .saturating_add(work))
+    (
+        kv_bytes
+            .saturating_add(gdp_bytes)
+            .saturating_add(work)
+            .saturating_add(64 << 20),
+        stage_bytes,
+    )
 }
 
 impl CudaStep {
@@ -558,11 +559,6 @@ impl CudaStep {
             DEVICE.runtime_overhead_floor,
             Some(ctx.physical_device_key()),
         )?);
-        let reserve =
-            estimate_scratch_bytes(&g, limit)?.saturating_add(DEVICE.expert_tier_headroom);
-        let avail_for_experts = u64::try_from(info.free)
-            .unwrap_or(0)
-            .saturating_sub(reserve);
         let layer_bytes: Vec<u64> = moe_names
             .iter()
             .map(|n| {
@@ -571,31 +567,31 @@ impl CudaStep {
                 up.saturating_add(down)
             })
             .collect();
-        let resident_layers = plan_resident_layers(&layer_bytes, avail_for_experts);
-        let mut experts = UngatedExpertStore::from_gguf(
-            &ctx,
-            Arc::clone(&gguf),
-            &moe_names,
-            UngatedStoreConfig {
-                hidden: g.latent,
-                inter: g.expert_ff,
-                experts: g.experts,
-                top_k: g.top_k,
-                stage_slots: g.top_k,
-                resident_layers,
-                clamp: ACTIVATION_CLAMP,
-            },
-        )?;
-        experts.bind_resource_ledger(&ledger, true);
-        tracing::info!(
-            operation = "nemochonk_cuda_open",
+        let free = u64::try_from(info.free).unwrap_or(0);
+        let (base_work, stage_res) = estimate_scratch_bytes(&g, limit);
+        let base_res = base_work.saturating_add(DEVICE.expert_tier_headroom);
+        let resident_layers =
+            plan_resident_layers_with_stage(&layer_bytes, free, base_res, stage_res);
+        let host_budget_bytes = UngatedExpertStore::read_host_budget("nemochonk", "CudaStep");
+        let stage_slots = STAGE_SLOTS.min(g.experts).max(g.top_k);
+        let cfg = UngatedStoreConfig {
+            hidden: g.latent,
+            inter: g.expert_ff,
+            experts: g.experts,
+            top_k: g.top_k,
+            stage_slots,
             resident_layers,
-            total_moe_layers = moe_names.len(),
-            resident_bytes = experts.device_resident_bytes(),
-            staging_bytes = experts.staging_vram_bytes(),
-            pinned_host_bytes = experts.pinned_host_bytes(),
-            "NemoChonk CUDA loaded on shared UngatedExpertStore"
+            host_budget_bytes,
+            clamp: ACTIVATION_CLAMP,
+        };
+        let mut experts = UngatedExpertStore::from_gguf(&ctx, Arc::clone(&gguf), &moe_names, cfg)?;
+        experts.bind_resource_ledger(&ledger, true);
+        let summary = format!(
+            "nemochonk cuda: {} host_budget_bytes={host_budget_bytes}",
+            experts.residency_summary()
         );
+        tracing::info!(operation = "nemochonk_cuda_open", "{summary}");
+        eprintln!("{summary}");
 
         let q_w = g.heads * g.head_dim;
         let kv_w = g.kv_heads * g.head_dim;

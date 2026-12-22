@@ -1,10 +1,12 @@
 //! Shared physical 2-stack ungated routed-expert store for CUDA models (`[up, down]`).
 //!
 //! Keeps a prefix of layers fully resident in VRAM ([`NativeWeight`] pairs, zero staging VRAM,
-//! zero host sync) and serves remaining layers from an attached `SharedHostWeightBacking` (zero
-//! NVMe reads when RAM fits) or coalesced `GgufWeights::read_tensor_runs` into a page-locked
-//! [`PinnedBuf`] DMA ring feeding two ping-pong ungated [`ExpertBank`] staging banks (saving
-//! one third of VRAM and host staging versus 3-stack banks by omitting the dummy gate stack).
+//! zero host sync), pins as many remaining layers as the shared [`layer_rung`] host budget admits
+//! in page-locked RAM ([`PinnedBuf`] pairs copied straight to the card via `copy_from_pinned` with
+//! coalesced spans and zero disk re-reads), and serves any leftover layers from coalesced
+//! `GgufWeights::read_tensor_runs` into a page-locked [`PinnedBuf`] DMA ring feeding two ping-pong
+//! ungated [`ExpertBank`] staging banks (saving one third of VRAM and host staging versus 3-stack
+//! banks by omitting the dummy gate stack).
 
 #![allow(dead_code, reason = "wired by NemoChonk LoopStep recipe in Slice 2C-3")]
 
@@ -14,7 +16,11 @@ use std::sync::Arc;
 
 use crate::EngError;
 use crate::expert_tier::LayerOccupancySnapshot;
+use crate::family::expert_bank::pinned_region::read_pinned_buf;
 use crate::family::mem::HostFacts;
+use crate::family::mem::layer_rung::{
+    self, Home as RungHome, Placement as RungPlacement, RungBudget, RungModel,
+};
 use crate::family::mem::resource_ledger::{
     ExpertResidencyLedgerInput, ResourceLedger, ResourceOwnerId, ResourceOwnerKind,
 };
@@ -27,12 +33,13 @@ use crate::kernels::cuda::{
     CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceEvent, DeviceStream, ExpertBank,
     ExpertBankGeometry, NativeWeight, PinnedBuf, QuantTensor,
 };
-use crate::weights::{GgufType, GgufWeights};
+use crate::weights::{GgufType, GgufWeights, page_cache};
 
 const F32: usize = size_of::<f32>();
 const RING_DEPTH: usize = 4;
 const RING_BATCH: usize = 4;
 const MAX_STAGE_SLOTS: usize = 64;
+const PINNED_FILL_CHUNK: usize = 64 << 20;
 
 /// Tensor names of one ungated 2-stack MoE layer.
 #[derive(Clone, Debug)]
@@ -56,6 +63,9 @@ pub(crate) struct UngatedStoreConfig {
     pub(crate) stage_slots: usize,
     /// Number of leading layers kept fully resident in VRAM.
     pub(crate) resident_layers: usize,
+    /// Host RAM budget passed to [`layer_rung::place`] for pinning cold layers (`0` keeps all
+    /// non-resident layers on disk).
+    pub(crate) host_budget_bytes: u64,
     /// Finite `ClampedRelu2` tanh clamp (`<= 0.0` runs unclamped `relu2`).
     pub(crate) clamp: f32,
 }
@@ -101,6 +111,25 @@ pub(crate) fn plan_resident_layers(layer_bytes: &[u64], device_budget: u64) -> u
     count
 }
 
+/// Plans resident layers against `free_bytes`, charging `stage_reserve` only when at least one
+/// layer must stream through the ping-pong staging pool.
+pub(crate) fn plan_resident_layers_with_stage(
+    layer_bytes: &[u64],
+    free_bytes: u64,
+    base_reserve: u64,
+    stage_reserve: u64,
+) -> usize {
+    let total = layer_bytes.iter().copied().try_fold(0u64, u64::checked_add);
+    if total.is_some_and(|sum| sum <= free_bytes.saturating_sub(base_reserve)) {
+        layer_bytes.len()
+    } else {
+        plan_resident_layers(
+            layer_bytes,
+            free_bytes.saturating_sub(base_reserve.saturating_add(stage_reserve)),
+        )
+    }
+}
+
 /// Reusable device workspace for [`UngatedExpertStore::forward_layer`].
 pub(crate) struct UngatedScratch<'a> {
     /// `f32[top_k * inter]` buffer for `up` output and `ClampedRelu2` activations.
@@ -123,7 +152,11 @@ pub(crate) struct UngatedScratch<'a> {
 
 enum LayerBacking {
     Resident([NativeWeight; 2]),
-    HostOrDisk,
+    /// Read-only after load; copied exclusively on `StagePool::copy_stream` (so sequential
+    /// `copy_from_pinned` calls reuse the same stream and `UngatedExpertStore::drop` drains and
+    /// clears `pending` via `complete` before dropping the buffers).
+    HostPinned([PinnedBuf; 2]),
+    Disk,
 }
 
 struct UngatedLayer {
@@ -144,8 +177,80 @@ impl UngatedLayer {
             LayerBacking::Resident([up, down]) => {
                 (up.active_bytes() as u64).saturating_add(down.active_bytes() as u64)
             }
-            LayerBacking::HostOrDisk => 0,
+            LayerBacking::HostPinned(_) | LayerBacking::Disk => 0,
         }
+    }
+}
+
+/// Returns `(start_idx, len)` spans of consecutive ascending expert IDs within `experts`.
+fn contiguous_expert_runs(experts: &[u16]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut start = 0usize;
+    while start < experts.len() {
+        let mut end = start + 1;
+        while end < experts.len() && usize::from(experts[end]) == usize::from(experts[end - 1]) + 1
+        {
+            end += 1;
+        }
+        runs.push((start, end - start));
+        start = end;
+    }
+    runs
+}
+
+/// Selects cold layer indices (relative to `cold_bytes`) to pin in host RAM via the shared
+/// [`layer_rung::place`] planner.
+fn plan_host_pinned_layers(cold_bytes: &[u64], host_budget_bytes: u64) -> Vec<bool> {
+    let mut mask = vec![false; cold_bytes.len()];
+    if cold_bytes.is_empty() || host_budget_bytes == 0 {
+        return mask;
+    }
+    let Some(&max_layer) = cold_bytes.iter().max() else {
+        return mask;
+    };
+    let model = RungModel {
+        layers: cold_bytes.to_vec(),
+        card_fixed_bytes: 0,
+        host_table_bytes: 0,
+    };
+    let budget = RungBudget {
+        card_free: max_layer,
+        state_bytes: 0,
+        reserve_bytes: 0,
+        host_spare: host_budget_bytes,
+    };
+    let Ok(placement) = layer_rung::place(&model, &budget) else {
+        return mask;
+    };
+    match placement {
+        RungPlacement::Resident => {
+            let room = host_budget_bytes.saturating_sub(layer_rung::STAGE_CHUNK_RING_BYTES);
+            if cold_bytes.len() == 1 && cold_bytes[0] <= room {
+                mask[0] = true;
+            }
+        }
+        RungPlacement::Streamed(rung) => {
+            for (slot, home) in mask.iter_mut().zip(rung.homes) {
+                *slot = home == RungHome::Pinned;
+            }
+        }
+    }
+    mask
+}
+
+/// Advises the OS to drop clean page-cache pages for `name` after copying it to VRAM or pinned
+/// RAM so resident layers are not double-buffered against remaining disk layers.
+fn release_tensor_page_cache(gguf: &GgufWeights, name: &str) {
+    let Some(tensor) = gguf.header().tensor(name) else {
+        return;
+    };
+    let file = gguf.file_of(tensor);
+    if let Err(err) = page_cache::drop_file_range(file, tensor.abs_offset(), tensor.byte_len()) {
+        tracing::warn!(
+            tensor = name,
+            error = %err,
+            "ungated_store: posix_fadvise(DONTNEED) failed; continuing"
+        );
     }
 }
 
@@ -178,30 +283,38 @@ impl StagePool {
         base_geom: ExpertBankGeometry,
         quants: &[[GgufType; 2]],
         cap: usize,
+        has_disk_layers: bool,
     ) -> Result<Self, EngError> {
         let widest = ExpertBankGeometry::widest_ungated(base_geom, quants)?;
         let [up_b, down_b] = widest.ungated_slice_bytes()?;
         let max_slice = up_b.max(down_b);
-        let slot_bytes = max_slice
-            .checked_mul(RING_BATCH)
-            .ok_or_else(|| EngError::MemoryPlan("ungated stage: ring slot overflows".into()))?;
-        let ring_total = (slot_bytes as u64)
-            .checked_mul(RING_DEPTH as u64)
-            .ok_or_else(|| EngError::MemoryPlan("ungated stage: ring total overflows".into()))?;
-        if let Ok(facts) = HostFacts::read("ungated stage pool", "UngatedExpertStore") {
-            facts.admit_payload(ring_total, "ungated stage pinned ring")?;
-        }
+        let (ring, ring_total) = if has_disk_layers {
+            let slot_bytes = max_slice
+                .checked_mul(RING_BATCH)
+                .ok_or_else(|| EngError::MemoryPlan("ungated stage: ring slot overflows".into()))?;
+            let total = (slot_bytes as u64)
+                .checked_mul(RING_DEPTH as u64)
+                .ok_or_else(|| {
+                    EngError::MemoryPlan("ungated stage: ring total overflows".into())
+                })?;
+            if let Ok(facts) = HostFacts::read("ungated stage pool", "UngatedExpertStore") {
+                facts.admit_payload(total, "ungated stage pinned ring")?;
+            }
+            let mut ring = Vec::with_capacity(RING_DEPTH);
+            for _ in 0..RING_DEPTH {
+                ring.push(RingSlot {
+                    buf: ctx.pinned_buf(slot_bytes)?,
+                    event: ctx.host_sync_event()?,
+                    pending: false,
+                });
+            }
+            (ring, total)
+        } else {
+            (Vec::new(), 0)
+        };
         let bank0 = ExpertBank::new_ungated(ctx, widest, cap)?;
         let bank1 = ExpertBank::new_ungated(ctx, widest, cap)?;
         let vram_bytes = bank0.total_bytes().saturating_add(bank1.total_bytes());
-        let mut ring = Vec::with_capacity(RING_DEPTH);
-        for _ in 0..RING_DEPTH {
-            ring.push(RingSlot {
-                buf: ctx.pinned_buf(slot_bytes)?,
-                event: ctx.host_sync_event()?,
-                pending: false,
-            });
-        }
         let banks = [
             StageSlot {
                 bank: bank0,
@@ -236,12 +349,12 @@ impl StagePool {
         }
     }
 
-    fn stage_chunk(
+    fn stage_pinned_chunk(
         &mut self,
         ctx: &CudaContext,
         compute_stream: &DeviceStream,
-        gguf: &GgufWeights,
-        layer: &UngatedLayer,
+        pinned: &mut [PinnedBuf; 2],
+        slice_bytes: [usize; 2],
         experts: &[u16],
     ) -> Result<(usize, u64), EngError> {
         let bank_idx = self.stage_cursor & 1;
@@ -253,6 +366,75 @@ impl StagePool {
             )));
         }
         self.stage_cursor ^= 1;
+        let runs = contiguous_expert_runs(experts);
+        let res = (|| -> Result<u64, EngError> {
+            let stage = &mut self.banks[bank_idx];
+            if stage.live {
+                self.copy_stream.wait(&stage.consumed)?;
+            }
+            let [up_pin, down_pin] = pinned;
+            let mut dma_bytes = 0u64;
+            for (src_pin, sb, dst_buf) in [
+                (up_pin, slice_bytes[0], stage.bank.up().buffer()),
+                (down_pin, slice_bytes[1], stage.bank.down().buffer()),
+            ] {
+                for &(run_start, count) in &runs {
+                    let src_off =
+                        usize::from(experts[run_start])
+                            .checked_mul(sb)
+                            .ok_or_else(|| {
+                                EngError::BadRequest(
+                                    "ungated stage: pinned src offset overflow".into(),
+                                )
+                            })?;
+                    let batch_bytes = count.checked_mul(sb).ok_or_else(|| {
+                        EngError::BadRequest("ungated stage: pinned batch bytes overflow".into())
+                    })?;
+                    let dst_off = run_start.checked_mul(sb).ok_or_else(|| {
+                        EngError::BadRequest("ungated stage: pinned dst offset overflow".into())
+                    })?;
+                    let dst = dst_buf.range(dst_off, batch_bytes)?;
+                    ctx.copy_from_pinned(&self.copy_stream, src_pin, src_off, dst)?;
+                    dma_bytes = dma_bytes.saturating_add(batch_bytes as u64);
+                }
+            }
+            self.copy_stream.record(&stage.ready)?;
+            compute_stream.wait(&stage.ready)?;
+            Ok(dma_bytes)
+        })();
+        match res {
+            Ok(dma_bytes) => Ok((bank_idx, dma_bytes)),
+            Err(err) => {
+                self.drain();
+                Err(err)
+            }
+        }
+    }
+
+    fn stage_disk_chunk(
+        &mut self,
+        ctx: &CudaContext,
+        compute_stream: &DeviceStream,
+        gguf: &GgufWeights,
+        names: &UngatedLayerNames,
+        slice_bytes: [usize; 2],
+        experts: &[u16],
+    ) -> Result<(usize, u64), EngError> {
+        let bank_idx = self.stage_cursor & 1;
+        let slots_cap = self.banks[bank_idx].bank.slots_of();
+        if experts.is_empty() || experts.len() > slots_cap {
+            return Err(EngError::BadRequest(format!(
+                "ungated stage: invalid expert batch len {} for bank capacity {slots_cap}",
+                experts.len()
+            )));
+        }
+        if self.ring.is_empty() {
+            return Err(EngError::Backend {
+                operation: "ungated_store",
+                message: "disk staging ring is not allocated".into(),
+            });
+        }
+        self.stage_cursor ^= 1;
         let res = (|| -> Result<u64, EngError> {
             let stage = &mut self.banks[bank_idx];
             if stage.live {
@@ -260,16 +442,8 @@ impl StagePool {
             }
             let mut dma_bytes = 0u64;
             for (name, slice_bytes, dst_buf) in [
-                (
-                    &layer.names.up,
-                    layer.slice_bytes[0],
-                    stage.bank.up().buffer(),
-                ),
-                (
-                    &layer.names.down,
-                    layer.slice_bytes[1],
-                    stage.bank.down().buffer(),
-                ),
+                (&names.up, slice_bytes[0], stage.bank.up().buffer()),
+                (&names.down, slice_bytes[1], stage.bank.down().buffer()),
             ] {
                 for (batch_idx, batch) in experts.chunks(RING_BATCH).enumerate() {
                     let batch_bytes = batch.len().checked_mul(slice_bytes).ok_or_else(|| {
@@ -318,12 +492,16 @@ impl Drop for StagePool {
 pub(crate) struct UngatedExpertStore {
     cfg: UngatedStoreConfig,
     gguf: Arc<GgufWeights>,
-    layers: Vec<UngatedLayer>,
+    // Field order matters: `stages` drops first, synchronizing `copy_stream` before any
+    // `LayerBacking::HostPinned` `PinnedBuf` is freed.
     stages: Option<StagePool>,
+    layers: Vec<UngatedLayer>,
     ledger: Option<(Arc<ResourceLedger>, ResourceOwnerId)>,
     device_resident_bytes: u64,
+    host_pinned_expert_bytes: u64,
     dma_bytes: Cell<u64>,
-    host_stage_calls: Cell<u64>,
+    pinned_stage_calls: Cell<u64>,
+    disk_stage_calls: Cell<u64>,
 }
 
 fn stack_quant_tensor<'a>(
@@ -422,6 +600,7 @@ impl UngatedExpertStore {
         }
         let mut layers = Vec::with_capacity(layer_names.len());
         let mut cold_quants = Vec::new();
+        let mut cold_bytes = Vec::new();
         let mut device_resident_bytes = 0u64;
         for (idx, names) in layer_names.iter().enumerate() {
             let up_t = gguf.header().tensor(&names.up).ok_or_else(|| {
@@ -445,6 +624,8 @@ impl UngatedExpertStore {
                 device_resident_bytes = device_resident_bytes
                     .saturating_add(up_w.active_bytes() as u64)
                     .saturating_add(down_w.active_bytes() as u64);
+                release_tensor_page_cache(&gguf, &names.up);
+                release_tensor_page_cache(&gguf, &names.down);
                 LayerBacking::Resident([up_w, down_w])
             } else {
                 for (name, got, slice) in [
@@ -465,7 +646,8 @@ impl UngatedExpertStore {
                     }
                 }
                 cold_quants.push(quant);
-                LayerBacking::HostOrDisk
+                cold_bytes.push(up_t.byte_len().saturating_add(down_t.byte_len()));
+                LayerBacking::Disk
             };
             layers.push(UngatedLayer {
                 names: names.clone(),
@@ -474,6 +656,78 @@ impl UngatedExpertStore {
                 backing,
             });
         }
+
+        let pin_mask = plan_host_pinned_layers(&cold_bytes, cfg.host_budget_bytes);
+        let mut host_pinned_expert_bytes = 0u64;
+        let mut cold_idx = 0usize;
+        let mut pinning_stopped = false;
+        for (layer_idx, layer) in layers.iter_mut().enumerate() {
+            if !matches!(layer.backing, LayerBacking::Disk) {
+                continue;
+            }
+            let want_pin = pin_mask.get(cold_idx).copied().unwrap_or(false);
+            cold_idx += 1;
+            if !want_pin || pinning_stopped {
+                continue;
+            }
+            let up_bytes = cfg
+                .experts
+                .checked_mul(layer.slice_bytes[0])
+                .ok_or_else(|| {
+                    EngError::MemoryPlan("ungated_store: up pinned bytes overflow".into())
+                })?;
+            let down_bytes = cfg
+                .experts
+                .checked_mul(layer.slice_bytes[1])
+                .ok_or_else(|| {
+                    EngError::MemoryPlan("ungated_store: down pinned bytes overflow".into())
+                })?;
+            let label = "ungated expert pinned layer";
+            let up_res = read_pinned_buf(ctx, up_bytes, PINNED_FILL_CHUNK, label, |off, dst| {
+                gguf.read_range(&layer.names.up, off, dst)
+            });
+            let up_pin = match up_res {
+                Ok(buf) => buf,
+                Err(err @ EngError::MemoryPlan(_)) => {
+                    tracing::warn!(
+                        layer_idx,
+                        error = %err.describe(),
+                        "ungated_store: stopping host pinning after budget refusal; remaining layers stay on disk"
+                    );
+                    pinning_stopped = true;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            let down_res =
+                read_pinned_buf(ctx, down_bytes, PINNED_FILL_CHUNK, label, |off, dst| {
+                    gguf.read_range(&layer.names.down, off, dst)
+                });
+            let down_pin = match down_res {
+                Ok(buf) => buf,
+                Err(err @ EngError::MemoryPlan(_)) => {
+                    drop(up_pin);
+                    tracing::warn!(
+                        layer_idx,
+                        error = %err.describe(),
+                        "ungated_store: stopping host pinning after budget refusal; remaining layers stay on disk"
+                    );
+                    pinning_stopped = true;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+            release_tensor_page_cache(&gguf, &layer.names.up);
+            release_tensor_page_cache(&gguf, &layer.names.down);
+            host_pinned_expert_bytes = host_pinned_expert_bytes
+                .saturating_add(up_pin.len() as u64)
+                .saturating_add(down_pin.len() as u64);
+            layer.backing = LayerBacking::HostPinned([up_pin, down_pin]);
+        }
+
+        let has_disk_layers = layers
+            .iter()
+            .any(|l| matches!(l.backing, LayerBacking::Disk));
         let stages = if cold_quants.is_empty() {
             None
         } else {
@@ -488,17 +742,20 @@ impl UngatedExpertStore {
                 base_geom,
                 &cold_quants,
                 cfg.stage_slots,
+                has_disk_layers,
             )?)
         };
         Ok(Self {
             cfg,
             gguf,
-            layers,
             stages,
+            layers,
             ledger: None,
             device_resident_bytes,
+            host_pinned_expert_bytes,
             dma_bytes: Cell::new(0),
-            host_stage_calls: Cell::new(0),
+            pinned_stage_calls: Cell::new(0),
+            disk_stage_calls: Cell::new(0),
         })
     }
 
@@ -543,7 +800,7 @@ impl UngatedExpertStore {
                 logical_expert_bytes,
                 occupancy,
                 device_staging_bytes: 0,
-                host_pinned_expert_bytes: 0,
+                host_pinned_expert_bytes: self.host_pinned_expert_bytes,
                 host_pinned_staging_bytes: self.pinned_host_bytes(),
                 host_pageable_staging_bytes: 0,
                 transient_migration_bytes: 0,
@@ -563,6 +820,20 @@ impl UngatedExpertStore {
             .count()
     }
 
+    pub(crate) fn host_pinned_layer_count(&self) -> usize {
+        self.layers
+            .iter()
+            .filter(|l| matches!(l.backing, LayerBacking::HostPinned(_)))
+            .count()
+    }
+
+    pub(crate) fn disk_layer_count(&self) -> usize {
+        self.layers
+            .iter()
+            .filter(|l| matches!(l.backing, LayerBacking::Disk))
+            .count()
+    }
+
     pub(crate) fn is_layer_resident(&self, layer_idx: usize) -> bool {
         self.layers
             .get(layer_idx)
@@ -571,6 +842,10 @@ impl UngatedExpertStore {
 
     pub(crate) fn device_resident_bytes(&self) -> u64 {
         self.device_resident_bytes
+    }
+
+    pub(crate) fn host_pinned_expert_bytes(&self) -> u64 {
+        self.host_pinned_expert_bytes
     }
 
     pub(crate) fn staging_vram_bytes(&self) -> u64 {
@@ -586,7 +861,42 @@ impl UngatedExpertStore {
     }
 
     pub(crate) fn host_stage_calls(&self) -> u64 {
-        self.host_stage_calls.get()
+        self.pinned_stage_calls
+            .get()
+            .saturating_add(self.disk_stage_calls.get())
+    }
+
+    pub(crate) fn pinned_stage_calls(&self) -> u64 {
+        self.pinned_stage_calls.get()
+    }
+
+    pub(crate) fn disk_stage_calls(&self) -> u64 {
+        self.disk_stage_calls.get()
+    }
+
+    pub(crate) fn read_host_budget(label: &'static str, root: &'static str) -> u64 {
+        match HostFacts::read(label, root) {
+            Ok(h) => h.payload_spare(),
+            Err(err) => {
+                tracing::warn!(error = %err.describe(), "{label}: HostFacts::read failed");
+                0
+            }
+        }
+    }
+
+    pub(crate) fn residency_summary(&self) -> String {
+        format!(
+            "resident={} host_pinned={} disk={} total={} resident_bytes={} host_pinned_bytes={} staging_vram_bytes={} staging_ring_bytes={} stage_slots={}",
+            self.resident_layer_count(),
+            self.host_pinned_layer_count(),
+            self.disk_layer_count(),
+            self.layers.len(),
+            self.device_resident_bytes,
+            self.host_pinned_expert_bytes,
+            self.staging_vram_bytes(),
+            self.pinned_host_bytes(),
+            self.cfg.stage_slots,
+        )
     }
 
     /// Runs `layer_idx` for `n` rows reading `x` (`[n, hidden]`), `ids_dev` (`i32[n * top_k]`),
@@ -640,8 +950,8 @@ impl UngatedExpertStore {
         );
         let x_q8_buf = x.q8;
 
-        let layer = &self.layers[layer_idx];
-        match &layer.backing {
+        let layer = &mut self.layers[layer_idx];
+        match &mut layer.backing {
             LayerBacking::Resident([up_w, down_w]) => {
                 let up_ty = up_w.quant();
                 let down_ty = down_w.quant();
@@ -676,7 +986,7 @@ impl UngatedExpertStore {
                 }
                 Ok(())
             }
-            LayerBacking::HostOrDisk => {
+            backing @ (LayerBacking::HostPinned(_) | LayerBacking::Disk) => {
                 let mut raw_id_bytes = vec![0u8; pick_bytes];
                 ids_dev.read_at(io.stream, 0, &mut raw_id_bytes)?;
                 let raw_ids: Vec<i32> = raw_id_bytes
@@ -715,12 +1025,19 @@ impl UngatedExpertStore {
                         .map(|(slot, &id)| (id, slot as i32))
                         .collect();
                     let (bank_idx, bank_slots) = if let Some(chunk) = chunks.first() {
-                        let (idx, bytes) =
-                            stages.stage_chunk(io.ctx, io.stream, &self.gguf, layer, chunk)?;
-                        self.dma_bytes
-                            .set(self.dma_bytes.get().saturating_add(bytes));
-                        self.host_stage_calls
-                            .set(self.host_stage_calls.get().saturating_add(1));
+                        let idx = stage_layer_chunk(
+                            stages,
+                            io.ctx,
+                            io.stream,
+                            &self.gguf,
+                            backing,
+                            &layer.names,
+                            layer.slice_bytes,
+                            chunk,
+                            &self.dma_bytes,
+                            &self.pinned_stage_calls,
+                            &self.disk_stage_calls,
+                        )?;
                         (Some(idx), stages.banks[idx].bank.slots_of())
                     } else {
                         (None, cfg.stage_slots)
@@ -810,12 +1127,19 @@ impl UngatedExpertStore {
                         .enumerate()
                         .map(|(slot, &id)| (id, slot as i32))
                         .collect();
-                    let (bank_idx, bytes) =
-                        stages.stage_chunk(io.ctx, io.stream, &self.gguf, layer, chunk)?;
-                    self.dma_bytes
-                        .set(self.dma_bytes.get().saturating_add(bytes));
-                    self.host_stage_calls
-                        .set(self.host_stage_calls.get().saturating_add(1));
+                    let bank_idx = stage_layer_chunk(
+                        stages,
+                        io.ctx,
+                        io.stream,
+                        &self.gguf,
+                        backing,
+                        &layer.names,
+                        layer.slice_bytes,
+                        chunk,
+                        &self.dma_bytes,
+                        &self.pinned_stage_calls,
+                        &self.disk_stage_calls,
+                    )?;
                     let mut queued = false;
                     let mut record_ok = true;
                     let res = {
@@ -907,10 +1231,52 @@ impl UngatedExpertStore {
 
 impl Drop for UngatedExpertStore {
     fn drop(&mut self) {
+        if let Some(stages) = self.stages.as_mut() {
+            stages.drain();
+            for layer in &mut self.layers {
+                if let LayerBacking::HostPinned(pins) = &mut layer.backing {
+                    for pin in pins {
+                        let _ = pin.complete(&stages.copy_stream);
+                    }
+                }
+            }
+        }
         if let Some((ledger, owner)) = self.ledger.take() {
             ledger.remove_owner_overlay(owner);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_layer_chunk(
+    stages: &mut StagePool,
+    ctx: &CudaContext,
+    compute_stream: &DeviceStream,
+    gguf: &GgufWeights,
+    backing: &mut LayerBacking,
+    names: &UngatedLayerNames,
+    slice_bytes: [usize; 2],
+    chunk: &[u16],
+    dma_bytes: &Cell<u64>,
+    pinned_stage_calls: &Cell<u64>,
+    disk_stage_calls: &Cell<u64>,
+) -> Result<usize, EngError> {
+    let (idx, bytes) = match backing {
+        LayerBacking::HostPinned(pins) => {
+            let out = stages.stage_pinned_chunk(ctx, compute_stream, pins, slice_bytes, chunk)?;
+            pinned_stage_calls.set(pinned_stage_calls.get().saturating_add(1));
+            out
+        }
+        LayerBacking::Disk => {
+            let out =
+                stages.stage_disk_chunk(ctx, compute_stream, gguf, names, slice_bytes, chunk)?;
+            disk_stage_calls.set(disk_stage_calls.get().saturating_add(1));
+            out
+        }
+        LayerBacking::Resident(_) => unreachable!(),
+    };
+    dma_bytes.set(dma_bytes.get().saturating_add(bytes));
+    Ok(idx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1000,6 +1366,12 @@ mod tests {
         assert_eq!(plan_resident_layers(&[101, 1], 100), 0);
         assert_eq!(plan_resident_layers(&[10, 20, 30], 100), 3);
         assert_eq!(plan_resident_layers(&[u64::MAX, 1], u64::MAX), 1);
+        assert_eq!(plan_resident_layers_with_stage(&[50, 50], 120, 20, 30), 2);
+        assert_eq!(plan_resident_layers_with_stage(&[50, 50], 119, 20, 30), 1);
+        assert_eq!(
+            plan_resident_layers_with_stage(&[u64::MAX, 1], u64::MAX, 0, 0),
+            1
+        );
     }
 
     #[test]
@@ -1011,6 +1383,7 @@ mod tests {
             top_k: 8,
             stage_slots: 8,
             resident_layers: 0,
+            host_budget_bytes: 0,
             clamp: 16.0,
         };
         assert!(base.validate().is_ok());
@@ -1081,5 +1454,37 @@ mod tests {
             vec![0, 3, 9]
         );
         assert!(dedup_sorted_valid_ids(&[-1, 512], 512).is_empty());
+    }
+
+    #[test]
+    fn contiguous_expert_runs_coalesces_adjacent_ids() {
+        assert!(contiguous_expert_runs(&[]).is_empty());
+        assert_eq!(contiguous_expert_runs(&[5]), vec![(0, 1)]);
+        assert_eq!(
+            contiguous_expert_runs(&[2, 3, 4, 9, 10]),
+            vec![(0, 3), (3, 2)]
+        );
+        assert_eq!(contiguous_expert_runs(&[0, u16::MAX]), vec![(0, 1), (1, 1)]);
+        assert_eq!(
+            contiguous_expert_runs(&[u16::MAX, u16::MAX]),
+            vec![(0, 1), (1, 1)]
+        );
+    }
+
+    #[test]
+    fn plan_host_pinned_layers_uses_layer_rung_budget() {
+        let ring = layer_rung::STAGE_CHUNK_RING_BYTES;
+        assert!(plan_host_pinned_layers(&[], u64::MAX).is_empty());
+        assert_eq!(plan_host_pinned_layers(&[100, 100], 0), vec![false, false]);
+        assert_eq!(
+            plan_host_pinned_layers(&[100, 100], ring + 100),
+            vec![true, false]
+        );
+        assert_eq!(
+            plan_host_pinned_layers(&[100, 100], ring + 200),
+            vec![true, true]
+        );
+        assert_eq!(plan_host_pinned_layers(&[100], ring + 99), vec![false]);
+        assert_eq!(plan_host_pinned_layers(&[100], ring + 100), vec![true]);
     }
 }
