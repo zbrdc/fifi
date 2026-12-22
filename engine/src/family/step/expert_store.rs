@@ -7850,8 +7850,8 @@ mod tests {
             .iter()
             .map(|c| u64::from_le_bytes(*c))
             .collect();
-        for pick in 0..top_k {
-            assert_eq!(seen[pick], (expected_visit << 4) | pick as u64);
+        for (pick, &stamp) in seen.iter().enumerate().take(top_k) {
+            assert_eq!(stamp, (expected_visit << 4) | pick as u64);
         }
         for (slot, &stamp) in seen.iter().enumerate().skip(top_k) {
             assert_eq!(stamp, slot as u64);
