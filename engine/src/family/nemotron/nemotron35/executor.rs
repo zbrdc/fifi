@@ -531,7 +531,7 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
         Some(std::sync::Arc::clone(&self.ledger))
     }
 
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))] #[rustfmt::skip]    crate::family::executor::impl_serial_score!(NemotronSession<S>, |this, st| (crate::family::stack_score::StackScoreStep(&mut st.stack), this.vocab_size as usize));
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))] #[rustfmt::skip]    crate::family::executor::impl_serial_score!(NemotronSession<S>, |this, st| (super::stack_score::StackScoreStep(&mut st.stack), this.vocab_size as usize));
 }
 
 fn can_use_device_greedy(sampler: &crate::family::sampler::Sampler) -> bool {

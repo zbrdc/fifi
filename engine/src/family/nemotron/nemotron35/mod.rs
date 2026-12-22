@@ -17,6 +17,8 @@ pub mod loader;
 pub(crate) mod projection;
 pub mod runner;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) mod stack_score;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) mod transport_accounting;
 pub use keys::{NemotronKeyClass, NemotronPlannedKey, NemotronTensorPart};
 

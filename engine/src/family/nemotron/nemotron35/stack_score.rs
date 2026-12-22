@@ -1,16 +1,11 @@
-//! Shared scoring adapter for a family stack that already owns a host logits row.
+//! Serial scoring adapter for [`NemotronStack`], which owns a host logits row.
 //!
 //! The adapter is only the [`TokenStepper`] seam: feeding, one-token logits, position, and
 //! reset. The reductions, request validation, cancellation, and prompt/continuation walk stay
 //! in `family::executor` and `family::scoring`; no family-specific score math lives here.
 
-use crate::{
-    EngError,
-    family::{
-        nemotron::nemotron35::exec::{NemotronStack, WeightSource},
-        session::TokenStepper,
-    },
-};
+use super::exec::{NemotronStack, WeightSource};
+use crate::{EngError, family::session::TokenStepper};
 
 /// One prepared serial session over a [`NemotronStack`].
 pub(crate) struct StackScoreStep<'a, S: WeightSource>(pub(crate) &'a mut NemotronStack<S>);

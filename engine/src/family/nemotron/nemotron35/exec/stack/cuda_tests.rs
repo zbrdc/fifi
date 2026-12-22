@@ -1124,7 +1124,8 @@ fn cuda_worker_production_path_enforces_constraints_and_sampling() {
 #[test]
 fn cuda_stack_score_step_compact_row_matches_logits_and_preserves_state() {
     use crate::family::{
-        session::TokenStepper, stack_score::StackScoreStep, step::stepper::compact_row_from_logits,
+        nemotron::nemotron35::stack_score::StackScoreStep, session::TokenStepper,
+        step::stepper::compact_row_from_logits,
     };
 
     let _gpu = super::gpu_test_lock();
@@ -1188,7 +1189,8 @@ fn cuda_executor_compact_score_matches_full_logits() {
     let (mut exec, mut sess) = NemotronExecutor::new(cuda_stack(), vec![2]).unwrap();
     let compact = exec.score(&mut sess, &req, &cancel).expect("compact score");
     let mut ref_stack = cuda_stack();
-    let mut ref_stepper = crate::family::stack_score::StackScoreStep(&mut ref_stack);
+    let mut ref_stepper =
+        crate::family::nemotron::nemotron35::stack_score::StackScoreStep(&mut ref_stack);
     let mut logits =
         crate::family::session::TokenStepper::logits(&mut ref_stepper, req.prompt[0]).unwrap();
     let mut ref_prompt = Vec::with_capacity(req.prompt.len() - 1);
