@@ -47,7 +47,7 @@ pub(crate) struct MambaDims {
 
 impl MambaDims {
     /// Validates positive dimensions, divisibility, and finite numerical parameters.
-    #[cfg(any(test, feature = "native-cuda"))]
+    #[cfg(feature = "native-cuda")]
     pub(crate) fn validate(&self) -> Result<(), crate::EngError> {
         if self.num_heads == 0
             || self.head_dim == 0

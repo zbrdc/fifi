@@ -79,11 +79,6 @@ impl Weights {
         &self.spec
     }
 
-    #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-    pub(crate) fn path(&self) -> &Path {
-        &self.gguf.paths()[0]
-    }
-
     pub(crate) fn tensor_info(&self, name: &str) -> Result<&GgufTensor, EngError> {
         self.gguf
             .header()

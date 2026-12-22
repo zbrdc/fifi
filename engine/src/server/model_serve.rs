@@ -1934,6 +1934,7 @@ mod tests {
                     | crate::family::inkling::inkling2::FAMILY
                     | crate::family::flint::FAMILY
                     | crate::family::muse_glimmer::FAMILY
+                    | crate::family::nemotron::nemotron_h_moe::FAMILY
             );
             assert_eq!(
                 accepts_context,

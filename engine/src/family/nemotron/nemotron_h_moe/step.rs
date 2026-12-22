@@ -196,11 +196,23 @@ pub(crate) struct Step {
     state: ModelState,
     /// Canonical `step-state-v2` hybrid state mirror (Mamba slots + two-plane F32 NoPE KV)
     /// used for atomic `HostSnapshotReuse` / `HostStoreDisk` export and import.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "used by snapshot/state tests outside CUDA Linux builds")
+    )]
     kv_state: crate::family::step::host_state::HostStepState,
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "used by snapshot/state tests outside CUDA Linux builds")
+    )]
     ledger: std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     _expert_staging: Option<crate::family::mem::resource_ledger::CommittedAllocation>,
     _workspace: Option<crate::family::mem::resource_ledger::CommittedAllocation>,
     _host_stage: HostLedgerStageGuard,
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "used by snapshot/state tests outside CUDA Linux builds")
+    )]
     layout: crate::family::step::layout::StepStateLayout,
     kept_bytes: u64,
 }
@@ -315,18 +327,21 @@ impl Step {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn resource_ledger_arc(
         &self,
     ) -> std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger> {
         std::sync::Arc::clone(&self.ledger)
     }
 
+    #[cfg(test)]
     pub(crate) fn state_layout(&self) -> &crate::family::step::layout::StepStateLayout {
         &self.layout
     }
 
     /// Exports the hybrid state (all Mamba conv/SSM slots + all NoPE attention K/V planes at
     /// `self.state.pos`) into a canonical `step-state-v2` [`StateSnapshot`].
+    #[cfg(test)]
     pub(crate) fn export_state_snapshot(
         &mut self,
     ) -> Result<crate::family::step::snapshot::StateSnapshot, EngError> {
@@ -368,6 +383,7 @@ impl Step {
 
     /// Validates and imports a canonical `step-state-v2` [`StateSnapshot`] atomically into both
     /// Mamba recurrent slots and NoPE attention K/V planes before updating live state.
+    #[cfg(test)]
     pub(crate) fn import_state_snapshot(
         &mut self,
         snap: &crate::family::step::snapshot::StateSnapshot,
