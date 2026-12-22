@@ -462,8 +462,8 @@ __global__ void ssm_step_fast_kernel(
 /* One CTA (128 threads = 4 warps) per group; warp-shuffle + shared RMS sum. */
 template <bool kApplyGate>
 __global__ void gated_norm_fast_kernel(
-    const float *__restrict__ scan, const float *__restrict__ gate,
-    const float *__restrict__ weight, float *__restrict__ out,
+    const float *scan, const float *__restrict__ gate,
+    const float *__restrict__ weight, float *out,
     unsigned int *__restrict__ nonfinite,
     size_t group_size, float eps) {
     __shared__ float warp_sums[kFastWarps];
@@ -509,8 +509,8 @@ __global__ void gated_norm_fast_kernel(
 }
 
 __global__ void residual_fast_vec4_kernel(
-    const float4 *__restrict__ y, const float4 *__restrict__ residual,
-    float4 *__restrict__ out, unsigned int *__restrict__ nonfinite,
+    const float4 *y, const float4 *residual,
+    float4 *out, unsigned int *__restrict__ nonfinite,
     size_t n4) {
     const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
     for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -972,10 +972,10 @@ __global__ void ssm_prefill_reg_kernel(
 
 template <bool kApplyGate>
 __global__ void gated_norm_prefill_kernel(
-    const float *__restrict__ scan,
+    const float *scan,
     const float *__restrict__ proj,
     const float *__restrict__ weight,
-    float *__restrict__ out,
+    float *out,
     unsigned int *__restrict__ nonfinite,
     size_t inner_size, size_t group_size, size_t proj_dim, float eps) {
     __shared__ float warp_sums[kFastWarps];

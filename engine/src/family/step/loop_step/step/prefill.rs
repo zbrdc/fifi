@@ -631,7 +631,7 @@ impl Model for LoopStep<'_> {
             proj: &self.rows.core.proj,
             conv_out: &self.rows.core.conv_out,
             scan,
-            normed: StepRows::both(&self.rows.q8a, &self.rows.core.read),
+            normed: StepRows::both(&self.rows.core.read_q8, &self.rows.core.read),
             out: &self.rows.core.mix_out,
             nonfinite: self.params_word(OFFSET_STATUS)?,
         };

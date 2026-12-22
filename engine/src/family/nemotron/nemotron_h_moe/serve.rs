@@ -18,14 +18,13 @@ use crate::family::{
     engine_announce::{bounded_context, spawn_planned_engine},
     kv_disk::KvCacheSettings,
     project::cuda::{CudaWeights, served_admission},
-    qwen::recipe::tensors,
     step::{
         card_device::{CardDevice, acquire_card_guard, embed_table_keep_free},
         expert_store,
         layout::PositionEncoding,
         loop_step::step::LoopStep,
         prefill_geometry::PrefillGeometry,
-        recipe::{dense_tensors, gate_fuses},
+        recipe::{dense_tensors, gate_fuses, tensors},
         stepper::serial_reuse_gguf_disk_with_lattice,
     },
 };

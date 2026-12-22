@@ -53,7 +53,6 @@ pub(crate) fn gguf_architecture_note(architecture: &str) -> Option<&'static str>
         "qwen4exp" => {
             "Flash-Next's loader stops on quantization kernels that do not exist yet (IQ2_S and others)"
         }
-        "nemotron_h_moe" => "the Nemotron entry needs an options block: write a --config file",
         SENSENOVA_ARCH => "SenseNova CPU serving is experimental; pass --family sensenova",
         "mellum" => {
             "pass --family mellum2_1 (default-on on qualified M4 Max through 32,768 context, or set FIFI_MELLUM_METAL=1)"

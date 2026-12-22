@@ -558,16 +558,16 @@ fn plan(ty: GgufType, src_len: usize) -> Result<(Decoder, usize, usize, usize), 
     Ok((decode, block_bytes, block_elems, values))
 }
 
-/// Dequantizes whole blocks of `ty` from `src` into `dst`.
-///
-/// `src` must hold a whole number of blocks. A malformed source or an
-/// unsupported type returns `EngError::Checkpoint`. A `dst` that does not hold
-/// exactly the block values returns `EngError::BadRequest`.
 /// Checks whether `ty` is present in the shared GGUF dequantization table.
 pub fn check_dequantizable(ty: GgufType) -> Result<(), EngError> {
     plan(ty, ty.block_bytes() as usize).map(drop)
 }
 
+/// Dequantizes whole blocks of `ty` from `src` into `dst`.
+///
+/// `src` must hold a whole number of blocks. A malformed source or an
+/// unsupported type returns `EngError::Checkpoint`. A `dst` that does not hold
+/// exactly the block values returns `EngError::BadRequest`.
 pub fn dequantize_into(ty: GgufType, src: &[u8], dst: &mut [f32]) -> Result<(), EngError> {
     let (decode, block_bytes, block_elems, values) = plan(ty, src.len())?;
     if dst.len() != values {
