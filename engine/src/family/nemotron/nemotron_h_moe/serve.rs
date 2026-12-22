@@ -437,6 +437,7 @@ mod tests {
         let io_before = read_bytes();
         let t_prefill = Instant::now();
         card.feed_rows(&prompt, 0).unwrap();
+        card.step.stream().synchronize().unwrap();
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
         let prefill_tps = prompt.len() as f64 / (prefill_ms / 1e3);
 
@@ -448,6 +449,7 @@ mod tests {
             assert_eq!(logits.len(), spec.vocab_size);
             tok = (tok + 1) % 1000 + 1;
         }
+        card.step.stream().synchronize().unwrap();
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1e3;
         let decode_tps = decode_steps as f64 / (decode_ms / 1e3);
         let io_delta = read_bytes().saturating_sub(io_before);
