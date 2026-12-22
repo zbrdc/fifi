@@ -322,7 +322,6 @@ __device__ __forceinline__ void row_score_warp_body(const float *x, int n, unsig
         }
     }
     if (lane == 0) {
-#pragma unroll
         warp_best[warp][0] = best.v0; warp_id[warp][0] = best.i0;
         warp_best[warp][1] = best.v1; warp_id[warp][1] = best.i1;
         warp_best[warp][2] = best.v2; warp_id[warp][2] = best.i2;
@@ -468,7 +467,6 @@ __global__ void row_score_batch_tile_kernel(const float *x, int tile_n, int row_
         }
     }
     if (lane == 0) {
-#pragma unroll
         warp_best[warp][0] = best.v0; warp_id[warp][0] = best.i0;
         warp_best[warp][1] = best.v1; warp_id[warp][1] = best.i1;
         warp_best[warp][2] = best.v2; warp_id[warp][2] = best.i2;
