@@ -4899,7 +4899,7 @@ fn striped_read_and_dedup_probe() {
         roles: roles.clone(),
     };
 
-    let push_parts = |cache: &mut KvDisk, key: &[u32]| -> (u64, u64, u64, f64) {
+    let push_parts = |cache: &mut KvDisk, key: &[u32]| -> (u64, u64, u64, f64, f64) {
         let sync0 = cache.shared.root.objects_sync_count();
         let t = Instant::now();
         let spec = WriteSpec {
@@ -4923,6 +4923,7 @@ fn striped_read_and_dedup_probe() {
                 }
             }
         }
+        let enqueue_ms = t.elapsed().as_secs_f64() * 1e3;
         let deadline = Instant::now() + Duration::from_secs(120);
         let (bytes, written) = loop {
             let mut found = None;
@@ -4951,21 +4952,23 @@ fn striped_read_and_dedup_probe() {
         };
         let ms = t.elapsed().as_secs_f64() * 1e3;
         let sync_delta = cache.shared.root.objects_sync_count() - sync0;
-        (bytes, written, sync_delta, ms)
+        (bytes, written, sync_delta, enqueue_ms, ms)
     };
 
     let k1 = tokens(11_000, 1);
-    let (b1, w1, s1, ms1) = push_parts(&mut cache, &k1);
+    let (b1, w1, s1, enq1, ms1) = push_parts(&mut cache, &k1);
     eprintln!(
-        "cold_write: {ms1:.3} ms ({:.2} MB/s) bytes={b1} written={w1} obj_sync={s1}",
+        "cold_write: {ms1:.3} ms (enqueue={enq1:.3} ms, {:.2} MB/s) bytes={b1} written={w1} obj_sync={s1}",
         total as f64 / 1e3 / ms1
     );
+    assert_eq!(w1, b1, "cold write must persist every stripe and manifest");
+    assert_eq!(s1, 1, "cold write must sync objects dir exactly once");
 
     let k2 = tokens(11_100, 1);
-    let (b2, w2, s2, ms2) = push_parts(&mut cache, &k2);
+    let (b2, w2, s2, enq2, ms2) = push_parts(&mut cache, &k2);
     let m2 = b2 - total as u64;
     eprintln!(
-        "dup_write_live: {ms2:.3} ms ({:.2} MB/s) bytes={b2} written={w2} manifest={m2} obj_sync={s2}",
+        "dup_write_live: {ms2:.3} ms (enqueue={enq2:.3} ms, {:.2} MB/s) bytes={b2} written={w2} manifest={m2} obj_sync={s2}",
         total as f64 / 1e3 / ms2
     );
     assert_eq!(w2, m2, "live duplicate save must write only manifest");
@@ -5016,6 +5019,7 @@ fn striped_read_and_dedup_probe() {
         cache.shared.finish_max_workers, cache.shared.read_max_workers
     );
     let cand = cache.lookup(&prompt).expect("reopened entry must exist");
+    dst.fill(0);
     for round in 0..3 {
         let t = Instant::now();
         let stats = cache
@@ -5036,10 +5040,10 @@ fn striped_read_and_dedup_probe() {
     }
 
     let k3 = tokens(11_200, 1);
-    let (b3, w3, s3, ms3) = push_parts(&mut cache, &k3);
+    let (b3, w3, s3, enq3, ms3) = push_parts(&mut cache, &k3);
     let m3 = b3 - total as u64;
     eprintln!(
-        "dup_write_post_reopen: {ms3:.3} ms ({:.2} MB/s) bytes={b3} written={w3} manifest={m3} obj_sync={s3}",
+        "dup_write_post_reopen: {ms3:.3} ms (enqueue={enq3:.3} ms, {:.2} MB/s) bytes={b3} written={w3} manifest={m3} obj_sync={s3}",
         total as f64 / 1e3 / ms3
     );
     assert_eq!(
@@ -5047,4 +5051,110 @@ fn striped_read_and_dedup_probe() {
         "post-reopen verified read must populate verified_live for dedup"
     );
     assert_eq!(s3, 0, "post-reopen duplicate save must skip sync_objects");
+    let p3 = extended(&k3, 3);
+    let c3 = cache.lookup(&p3).expect("k3 entry must exist");
+    dst.fill(0);
+    cache
+        .read_into_slice(&c3, &p3, &layout, &mut dst)
+        .expect("k3 read_into_slice must succeed");
+    for (s, part) in parts.iter().enumerate() {
+        assert_eq!(&dst[s * stripe..(s + 1) * stripe], part.as_slice());
+    }
+}
+
+#[test]
+fn parallel_finish_pool_hash_dedup_handles_intra_save_dups_mixed_and_repair() {
+    with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("kv");
+        let (mut cache, _) = KvDisk::open(&root_dir, 128 << 20, &load("80")).unwrap();
+        let mk = |tag: u8| -> Vec<u8> {
+            (0..65_536usize)
+                .map(|i| (i.wrapping_mul(37) ^ (i >> 7)) as u8 ^ tag)
+                .collect()
+        };
+        let a = mk(0x11);
+        let b = mk(0x22);
+        let c = mk(0x33);
+        let d = mk(0x44);
+        let e = mk(0x55);
+        let parts1 = vec![
+            a.clone(),
+            a.clone(),
+            b.clone(),
+            c.clone(),
+            b.clone(),
+            d.clone(),
+        ];
+        let lens: Vec<u64> = parts1.iter().map(|p| p.len() as u64).collect();
+        let roles = vec![ObjectRole::Pages; parts1.len()];
+        let unique1 = 4 * 65_536u64;
+        let unique3 = 5 * 65_536u64;
+
+        // 1. Six-object save with intra-save duplicates (`[A, A, B, C, B, D]`) dispatches through
+        //    `FinishPool` `HashDedupOrWrite`, syncs `objects/` once, and reads back exact bytes.
+        let sync0 = cache.shared.root.objects_sync_count();
+        let k1 = tokens(12_000, 1);
+        let (bytes1, written1) = store_with_event(
+            &mut cache,
+            &k1,
+            Capture::Periodic,
+            roles.clone(),
+            &parts1,
+            65_536,
+        );
+        assert!(bytes1 > unique1);
+        assert_eq!(written1, bytes1);
+        assert_eq!(cache.shared.root.objects_sync_count() - sync0, 1);
+        assert_eq!(read_parts_back(&mut cache, &k1, &lens), parts1);
+
+        // 2. Pure duplicate save with new tokens skips object writes and `sync_objects()`.
+        let sync1 = cache.shared.root.objects_sync_count();
+        let k2 = tokens(12_100, 1);
+        let (bytes2, written2) = store_with_event(
+            &mut cache,
+            &k2,
+            Capture::Periodic,
+            roles.clone(),
+            &parts1,
+            65_536,
+        );
+        assert_eq!(written2, bytes2 - unique1);
+        assert_eq!(cache.shared.root.objects_sync_count(), sync1);
+        assert_eq!(read_parts_back(&mut cache, &k2, &lens), parts1);
+
+        // 3. Mixed hit/miss writes only the new object `E`.
+        let mixed = vec![
+            a.clone(),
+            e.clone(),
+            b.clone(),
+            c.clone(),
+            b.clone(),
+            d.clone(),
+        ];
+        let sync2 = cache.shared.root.objects_sync_count();
+        let k3 = tokens(12_200, 1);
+        let (bytes3, written3) = store_with_event(
+            &mut cache,
+            &k3,
+            Capture::Periodic,
+            roles.clone(),
+            &mixed,
+            65_536,
+        );
+        assert_eq!(written3, 65_536 + (bytes3 - unique3));
+        assert_eq!(cache.shared.root.objects_sync_count() - sync2, 1);
+        assert_eq!(read_parts_back(&mut cache, &k3, &lens), mixed);
+
+        // 4. External removal of `E` triggers miss -> rewrite -> `objects_dirty` -> `sync_objects`.
+        let sha_e = crate::digest::sha256_bytes(&e);
+        std::fs::remove_file(cache.shared.root.object_path(&H64::from_digest(sha_e))).unwrap();
+        let sync3 = cache.shared.root.objects_sync_count();
+        let k4 = tokens(12_300, 1);
+        let (bytes4, written4) =
+            store_with_event(&mut cache, &k4, Capture::Periodic, roles, &mixed, 65_536);
+        assert_eq!(written4, 65_536 + (bytes4 - unique3));
+        assert_eq!(cache.shared.root.objects_sync_count() - sync3, 1);
+        assert_eq!(read_parts_back(&mut cache, &k4, &lens), mixed);
+    });
 }

@@ -4872,8 +4872,79 @@ type FinishMsg = (usize, Result<(disk_store::Dependency, bool), String>);
 
 const GROUP_COMMIT_MAX_ENTRIES: usize = WRITER_QUEUE;
 
+enum FinishTask {
+    Writer {
+        index: usize,
+        writer: disk_store::ObjectWriter,
+    },
+    HashDedupOrWrite {
+        index: usize,
+        buf: Arc<Vec<u8>>,
+        range: std::ops::Range<usize>,
+        size: u64,
+    },
+}
+
+impl FinishTask {
+    fn discard(self, root: &DiskRoot) {
+        if let Self::Writer { writer, .. } = self {
+            root.discard_object(writer);
+        }
+    }
+}
+
+fn finish_and_record_writer(
+    shared: &Shared,
+    writer: disk_store::ObjectWriter,
+) -> Result<(disk_store::Dependency, bool), String> {
+    let res = writer
+        .finish_batched_status(&shared.root)
+        .map_err(|e| e.to_string());
+    if let Ok((ref dep, wrote_new)) = res {
+        // Pin, mark dirty if newly written, and mark verified under `shared.lock()` before the
+        // next Data chunk or dedup check.
+        let mut state = shared.lock();
+        *state.pinned.entry(dep.id.0).or_insert(0) += 1;
+        state.pinned_bytes.entry(dep.id.0).or_insert(dep.file_bytes);
+        if wrote_new {
+            state.objects_dirty = true;
+        }
+        state.verified_live.insert(dep.id.0);
+    }
+    res
+}
+
+fn run_finish_task(shared: &Shared, task: FinishTask) -> FinishMsg {
+    match task {
+        FinishTask::Writer { index, writer } => (index, finish_and_record_writer(shared, writer)),
+        FinishTask::HashDedupOrWrite {
+            index,
+            buf,
+            range,
+            size,
+        } => {
+            let slice = &buf[range];
+            let sha = crate::digest::sha256_bytes(slice);
+            let crc = disk_store::crc32c(slice);
+            // `try_dedup_verified_live` already pins the object under `shared.lock()`.
+            if let Some(dep) = try_dedup_verified_live(shared, sha, crc, size) {
+                return (index, Ok((dep, false)));
+            }
+            let res = (|| {
+                let mut writer = shared.root.begin_object().map_err(|e| e.to_string())?;
+                if let Err(err) = writer.write_whole_prehashed(slice, sha, crc) {
+                    shared.root.discard_object(writer);
+                    return Err(err.to_string());
+                }
+                finish_and_record_writer(shared, writer)
+            })();
+            (index, res)
+        }
+    }
+}
+
 struct FinishPool {
-    tx: Option<mpsc::SyncSender<(usize, disk_store::ObjectWriter)>>,
+    tx: Option<mpsc::SyncSender<FinishTask>>,
     rx: Receiver<FinishMsg>,
     workers: Vec<std::thread::JoinHandle<()>>,
     capacity: usize,
@@ -4894,7 +4965,7 @@ impl Drop for FinishPool {
 
 impl FinishPool {
     fn new(shared: &Arc<Shared>, worker_count: usize) -> Result<Self, String> {
-        let (tx, work_rx) = mpsc::sync_channel::<(usize, disk_store::ObjectWriter)>(worker_count);
+        let (tx, work_rx) = mpsc::sync_channel::<FinishTask>(worker_count);
         let work_rx = Arc::new(std::sync::Mutex::new(work_rx));
         let (done_tx, rx) = mpsc::channel();
         let worker_panicked = Arc::new(AtomicBool::new(false));
@@ -4909,34 +4980,20 @@ impl FinishPool {
                 .spawn(move || {
                     loop {
                         let next = work_rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
-                        let Ok((index, writer)) = next else {
+                        let Ok(task) = next else {
                             break;
                         };
-                        let res =
+                        let msg =
                             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                let res = writer
-                                    .finish_batched_status(&shared.root)
-                                    .map_err(|e| e.to_string());
-                                if let Ok((ref dep, wrote_new)) = res {
-                                    // Pin, mark dirty if newly written, and mark verified under
-                                    // `shared.lock()` before the next Data chunk or dedup check.
-                                    let mut state = shared.lock();
-                                    *state.pinned.entry(dep.id.0).or_insert(0) += 1;
-                                    state.pinned_bytes.entry(dep.id.0).or_insert(dep.file_bytes);
-                                    if wrote_new {
-                                        state.objects_dirty = true;
-                                    }
-                                    state.verified_live.insert(dep.id.0);
-                                }
-                                res
+                                run_finish_task(&shared, task)
                             })) {
-                                Ok(res) => res,
+                                Ok(msg) => msg,
                                 Err(_) => {
                                     panicked.store(true, Ordering::Release);
-                                    Err("a finish worker panicked".into())
+                                    (0, Err("a finish worker panicked".into()))
                                 }
                             };
-                        let _ = done_tx.send((index, res));
+                        let _ = done_tx.send(msg);
                     }
                 }) {
                 Ok(handle) => handle,
@@ -5013,11 +5070,10 @@ impl FinishPool {
         newly_pinned: &mut Vec<H64>,
         written_bytes: &mut u64,
         max_in_flight: usize,
-        index: usize,
-        writer: disk_store::ObjectWriter,
+        task: FinishTask,
     ) -> Result<(), String> {
         if let Err(err) = self.poll_ready(installed, newly_pinned, written_bytes) {
-            shared.root.discard_object(writer);
+            task.discard(&shared.root);
             return Err(err);
         }
         let wave_cap = max_in_flight.max(1);
@@ -5026,23 +5082,23 @@ impl FinishPool {
                 Ok((idx, res)) => {
                     self.apply_one(installed, newly_pinned, written_bytes, idx, res);
                     if let Some(err) = self.first_err.clone() {
-                        shared.root.discard_object(writer);
+                        task.discard(&shared.root);
                         return Err(err);
                     }
                 }
                 Err(_) => {
                     self.broken = true;
                     self.in_flight = 0;
-                    shared.root.discard_object(writer);
+                    task.discard(&shared.root);
                     return Err("the finish worker pool stopped unexpectedly".into());
                 }
             }
         }
-        let mut pending = (index, writer);
+        let mut pending = task;
         loop {
             let Some(tx) = self.tx.as_ref() else {
                 self.broken = true;
-                shared.root.discard_object(pending.1);
+                pending.discard(&shared.root);
                 return Err("the finish pool is closed".into());
             };
             match tx.try_send(pending) {
@@ -5056,14 +5112,14 @@ impl FinishPool {
                         Ok((idx, res)) => {
                             self.apply_one(installed, newly_pinned, written_bytes, idx, res);
                             if let Some(err) = self.first_err.clone() {
-                                shared.root.discard_object(pending.1);
+                                pending.discard(&shared.root);
                                 return Err(err);
                             }
                         }
                         Err(_) => {
                             self.broken = true;
                             self.in_flight = 0;
-                            shared.root.discard_object(pending.1);
+                            pending.discard(&shared.root);
                             return Err("the finish worker pool stopped unexpectedly".into());
                         }
                     }
@@ -5071,7 +5127,7 @@ impl FinishPool {
                 Err(mpsc::TrySendError::Disconnected(returned)) => {
                     self.broken = true;
                     self.in_flight = 0;
-                    shared.root.discard_object(returned.1);
+                    returned.discard(&shared.root);
                     return Err("the finish worker pool stopped unexpectedly".into());
                 }
             }
@@ -5206,6 +5262,40 @@ fn try_dedup_verified_live(
     None
 }
 
+fn submit_finish_task(
+    shared: &Arc<Shared>,
+    job: &mut Current,
+    finisher: &mut Option<FinishPool>,
+    pool_workers: usize,
+    task: FinishTask,
+) -> Result<(), String> {
+    if finisher
+        .as_ref()
+        .is_some_and(|pool| pool.is_broken() || pool.capacity < pool_workers)
+    {
+        *finisher = None;
+    }
+    if finisher.is_none() {
+        match FinishPool::new(shared, pool_workers) {
+            Ok(pool) => *finisher = Some(pool),
+            Err(err) => {
+                task.discard(&shared.root);
+                return Err(err);
+            }
+        }
+    }
+    job.submitted_to_finisher = true;
+    let pool = finisher.as_mut().expect("the finish pool exists");
+    pool.submit(
+        shared,
+        &mut job.installed,
+        &mut job.newly_pinned,
+        &mut job.written_bytes,
+        pool_workers,
+        task,
+    )
+}
+
 fn submit_finished_writer(
     shared: &Arc<Shared>,
     job: &mut Current,
@@ -5215,31 +5305,12 @@ fn submit_finished_writer(
     writer: disk_store::ObjectWriter,
 ) -> Result<(), String> {
     if pool_workers > 1 {
-        if finisher
-            .as_ref()
-            .is_some_and(|pool| pool.is_broken() || pool.capacity < pool_workers)
-        {
-            *finisher = None;
-        }
-        if finisher.is_none() {
-            match FinishPool::new(shared, pool_workers) {
-                Ok(pool) => *finisher = Some(pool),
-                Err(err) => {
-                    shared.root.discard_object(writer);
-                    return Err(err);
-                }
-            }
-        }
-        job.submitted_to_finisher = true;
-        let pool = finisher.as_mut().expect("the finish pool exists");
-        pool.submit(
+        submit_finish_task(
             shared,
-            &mut job.installed,
-            &mut job.newly_pinned,
-            &mut job.written_bytes,
+            job,
+            finisher,
             pool_workers,
-            index,
-            writer,
+            FinishTask::Writer { index, writer },
         )
     } else {
         let installed = writer
@@ -5255,6 +5326,49 @@ fn submit_finished_writer(
         );
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_hash_first_object(
+    shared: &Arc<Shared>,
+    job: &mut Current,
+    finisher: &mut Option<FinishPool>,
+    verify_pool: &mut Option<disk_store::WriteVerifyPool>,
+    verify_pool_failed: &mut bool,
+    pool_workers: usize,
+    index: usize,
+    buf: &Arc<Vec<u8>>,
+    range: std::ops::Range<usize>,
+    size: u64,
+) -> Result<(), String> {
+    // Dispatch hash + live dedup + conditional write across `FinishPool` on multi-object saves so
+    // duplicate and cold striped saves scale past the single-core SHA-256 ceiling.
+    if pool_workers > 1 {
+        return submit_finish_task(
+            shared,
+            job,
+            finisher,
+            pool_workers,
+            FinishTask::HashDedupOrWrite {
+                index,
+                buf: Arc::clone(buf),
+                range,
+                size,
+            },
+        );
+    }
+    let (sha, crc) = compute_object_digest(buf, range.clone(), verify_pool, verify_pool_failed);
+    if let Some(dep) = try_dedup_verified_live(shared, sha, crc, size) {
+        job.newly_pinned.push(dep.id);
+        job.installed[index] = Some(dep);
+        return Ok(());
+    }
+    let mut writer = shared.root.begin_object().map_err(|e| e.to_string())?;
+    if let Err(err) = writer.write_whole_prehashed(&buf[range], sha, crc) {
+        shared.root.discard_object(writer);
+        return Err(err.to_string());
+    }
+    submit_finished_writer(shared, job, finisher, pool_workers, index, writer)
 }
 
 struct Current {
@@ -5342,9 +5456,36 @@ fn writer_loop(shared: &Arc<Shared>, commands: &Receiver<Command>, events: &Send
             flush_pending_commits(shared, events, &mut pending_commits, &mut finisher);
         }
         let command = if pending_commits.is_empty() {
-            match commands.recv() {
-                Ok(cmd) => cmd,
-                Err(_) => break,
+            let awaiting_finisher = current.as_ref().is_some_and(|j| j.submitted_to_finisher)
+                && finisher.as_ref().is_some_and(|p| p.in_flight > 0);
+            if awaiting_finisher {
+                match commands.recv_timeout(Duration::from_millis(5)) {
+                    Ok(cmd) => cmd,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        sweep_aborted(shared, &mut current, &mut pending_commits, &mut finisher);
+                        if let Some(job) = current.as_mut()
+                            && job.submitted_to_finisher
+                            && let Some(pool) = finisher.as_mut()
+                            && let Err(reason) = pool.poll_ready(
+                                &mut job.installed,
+                                &mut job.newly_pinned,
+                                &mut job.written_bytes,
+                            )
+                        {
+                            let job = current.take().expect("current job exists");
+                            let id = job.id;
+                            release(shared, job, &mut finisher);
+                            let _ = events.send(WriteEvent::Failed { id, reason });
+                        }
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match commands.recv() {
+                    Ok(cmd) => cmd,
+                    Err(_) => break,
+                }
             }
         } else {
             match commands.try_recv() {
@@ -5541,25 +5682,18 @@ fn feed(
                 && job.written_in_object == 0
                 && (take as u64) == size;
             if single_chunk {
-                let (sha, crc) = compute_object_digest(
-                    buf,
-                    offset..offset + take,
+                submit_hash_first_object(
+                    shared,
+                    job,
+                    finisher,
                     verify_pool,
                     verify_pool_failed,
-                );
-                if let Some(dep) = try_dedup_verified_live(shared, sha, crc, size) {
-                    job.newly_pinned.push(dep.id);
-                    job.installed[index] = Some(dep);
-                } else {
-                    let mut writer = shared.root.begin_object().map_err(|e| e.to_string())?;
-                    if let Err(err) =
-                        writer.write_whole_prehashed(&buf[offset..offset + take], sha, crc)
-                    {
-                        shared.root.discard_object(writer);
-                        return Err(err.to_string());
-                    }
-                    submit_finished_writer(shared, job, finisher, pool_workers, index, writer)?;
-                }
+                    pool_workers,
+                    index,
+                    buf,
+                    offset..offset + take,
+                    size,
+                )?;
                 job.next_obj += 1;
                 offset += take;
                 advance_reused(job);
@@ -5580,24 +5714,20 @@ fn feed(
                 offset += take;
                 if job.written_in_object == size {
                     let obj_arc = Arc::new(std::mem::take(&mut job.pending_obj_buf));
-                    let (sha, crc) = compute_object_digest(
-                        &obj_arc,
-                        0..obj_arc.len(),
+                    let obj_len = obj_arc.len();
+                    job.written_in_object = 0;
+                    submit_hash_first_object(
+                        shared,
+                        job,
+                        finisher,
                         verify_pool,
                         verify_pool_failed,
-                    );
-                    job.written_in_object = 0;
-                    if let Some(dep) = try_dedup_verified_live(shared, sha, crc, size) {
-                        job.newly_pinned.push(dep.id);
-                        job.installed[index] = Some(dep);
-                    } else {
-                        let mut writer = shared.root.begin_object().map_err(|e| e.to_string())?;
-                        if let Err(err) = writer.write_whole_prehashed(&obj_arc, sha, crc) {
-                            shared.root.discard_object(writer);
-                            return Err(err.to_string());
-                        }
-                        submit_finished_writer(shared, job, finisher, pool_workers, index, writer)?;
-                    }
+                        pool_workers,
+                        index,
+                        &obj_arc,
+                        0..obj_len,
+                        size,
+                    )?;
                     job.next_obj += 1;
                     advance_reused(job);
                 }
