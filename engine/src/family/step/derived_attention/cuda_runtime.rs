@@ -24,8 +24,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use super::runtime_policy::tight_part_cap;
 pub(crate) use super::runtime_policy::{
-    DEFAULT_CODEC, DEFAULT_SINK_EXACT, DerivedRuntimeConfig, eligible_geometry,
-    ring_rows_for_prefill,
+    DerivedRuntimeConfig, eligible_geometry, ring_rows_for_prefill,
 };
 use super::runtime_policy::{
     MAX_Q_SAMPLES_PER_CHUNK, QCOV_REG_EPS, expected_code_words, tight_part_cap_batched,
