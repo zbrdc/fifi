@@ -2907,12 +2907,12 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
         device const uint *kr = kp + size_t(row_base + rr) * size_t(p.k_row_words);
         if (k_fast4) {
           const uint kw = kr[cc];
-          *(threadgroup half4 *)(&sm.kv_h[rr][c_base]) =
-              half4(half(kw & 0xfu), half((kw >> 4u) & 0xfu),
-                    half((kw >> 8u) & 0xfu), half((kw >> 12u) & 0xfu));
-          *(threadgroup half4 *)(&sm.kv_h[rr][c_base + 4u]) =
-              half4(half((kw >> 16u) & 0xfu), half((kw >> 20u) & 0xfu),
-                    half((kw >> 24u) & 0xfu), half((kw >> 28u) & 0xfu));
+          const ushort4 lo = ushort4(ushort(kw & 0xfu), ushort((kw >> 4u) & 0xfu),
+                                     ushort((kw >> 8u) & 0xfu), ushort((kw >> 12u) & 0xfu));
+          const ushort4 hi = ushort4(ushort((kw >> 16u) & 0xfu), ushort((kw >> 20u) & 0xfu),
+                                     ushort((kw >> 24u) & 0xfu), ushort((kw >> 28u) & 0xfu));
+          *(threadgroup half4 *)(&sm.kv_h[rr][c_base]) = as_type<half4>(lo | ushort4(0x6400u)) - half4(1024.0h);
+          *(threadgroup half4 *)(&sm.kv_h[rr][c_base + 4u]) = as_type<half4>(hi | ushort4(0x6400u)) - half4(1024.0h);
         } else {
           half4 h0, h1;
           h0.x = (c_base + 0u < k_active) ? half(read_code_meta(kr, sm.meta_k[c_base + 0u])) : 0.0h;
@@ -2990,12 +2990,12 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
         device const uint *vr = vp + size_t(row_base + rr) * size_t(p.v_row_words);
         if (v_fast4) {
           const uint vw = vr[cc];
-          *(threadgroup half4 *)(&sm.kv_h[rr][c_base]) =
-              half4(half(vw & 0xfu), half((vw >> 4u) & 0xfu),
-                    half((vw >> 8u) & 0xfu), half((vw >> 12u) & 0xfu));
-          *(threadgroup half4 *)(&sm.kv_h[rr][c_base + 4u]) =
-              half4(half((vw >> 16u) & 0xfu), half((vw >> 20u) & 0xfu),
-                    half((vw >> 24u) & 0xfu), half((vw >> 28u) & 0xfu));
+          const ushort4 lo = ushort4(ushort(vw & 0xfu), ushort((vw >> 4u) & 0xfu),
+                                     ushort((vw >> 8u) & 0xfu), ushort((vw >> 12u) & 0xfu));
+          const ushort4 hi = ushort4(ushort((vw >> 16u) & 0xfu), ushort((vw >> 20u) & 0xfu),
+                                     ushort((vw >> 24u) & 0xfu), ushort((vw >> 28u) & 0xfu));
+          *(threadgroup half4 *)(&sm.kv_h[rr][c_base]) = as_type<half4>(lo | ushort4(0x6400u)) - half4(1024.0h);
+          *(threadgroup half4 *)(&sm.kv_h[rr][c_base + 4u]) = as_type<half4>(hi | ushort4(0x6400u)) - half4(1024.0h);
         } else {
           half4 h0, h1;
           h0.x = (c_base + 0u < v_active) ? half(read_code_meta(vr, sm.meta_v[c_base + 0u])) : 0.0h;
@@ -3543,12 +3543,12 @@ kernel void derived_k2v1_attn_prefill_qt16_d256(
         device const uint *kr = kp + size_t(row_base + rr) * size_t(p.k_row_words);
         if (k_fast4) {
           const uint kw = kr[cc];
-          *(threadgroup half4 *)(&sm.kv_h[rr][c_base]) =
-              half4(half(kw & 0xfu), half((kw >> 4u) & 0xfu),
-                    half((kw >> 8u) & 0xfu), half((kw >> 12u) & 0xfu));
-          *(threadgroup half4 *)(&sm.kv_h[rr][c_base + 4u]) =
-              half4(half((kw >> 16u) & 0xfu), half((kw >> 20u) & 0xfu),
-                    half((kw >> 24u) & 0xfu), half((kw >> 28u) & 0xfu));
+          const ushort4 lo = ushort4(ushort(kw & 0xfu), ushort((kw >> 4u) & 0xfu),
+                                     ushort((kw >> 8u) & 0xfu), ushort((kw >> 12u) & 0xfu));
+          const ushort4 hi = ushort4(ushort((kw >> 16u) & 0xfu), ushort((kw >> 20u) & 0xfu),
+                                     ushort((kw >> 24u) & 0xfu), ushort((kw >> 28u) & 0xfu));
+          *(threadgroup half4 *)(&sm.kv_h[rr][c_base]) = as_type<half4>(lo | ushort4(0x6400u)) - half4(1024.0h);
+          *(threadgroup half4 *)(&sm.kv_h[rr][c_base + 4u]) = as_type<half4>(hi | ushort4(0x6400u)) - half4(1024.0h);
         } else {
           half4 h0, h1;
           h0.x = (c_base + 0u < k_active) ? half(read_code_meta(kr, sm.meta_k[c_base + 0u])) : 0.0h;
@@ -3630,12 +3630,12 @@ kernel void derived_k2v1_attn_prefill_qt16_d256(
         device const uint *vr = vp + size_t(row_base + rr) * size_t(p.v_row_words);
         if (v_fast4) {
           const uint vw = vr[cc];
-          *(threadgroup half4 *)(&sm.kv_h[rr][c_base]) =
-              half4(half(vw & 0xfu), half((vw >> 4u) & 0xfu),
-                    half((vw >> 8u) & 0xfu), half((vw >> 12u) & 0xfu));
-          *(threadgroup half4 *)(&sm.kv_h[rr][c_base + 4u]) =
-              half4(half((vw >> 16u) & 0xfu), half((vw >> 20u) & 0xfu),
-                    half((vw >> 24u) & 0xfu), half((vw >> 28u) & 0xfu));
+          const ushort4 lo = ushort4(ushort(vw & 0xfu), ushort((vw >> 4u) & 0xfu),
+                                     ushort((vw >> 8u) & 0xfu), ushort((vw >> 12u) & 0xfu));
+          const ushort4 hi = ushort4(ushort((vw >> 16u) & 0xfu), ushort((vw >> 20u) & 0xfu),
+                                     ushort((vw >> 24u) & 0xfu), ushort((vw >> 28u) & 0xfu));
+          *(threadgroup half4 *)(&sm.kv_h[rr][c_base]) = as_type<half4>(lo | ushort4(0x6400u)) - half4(1024.0h);
+          *(threadgroup half4 *)(&sm.kv_h[rr][c_base + 4u]) = as_type<half4>(hi | ushort4(0x6400u)) - half4(1024.0h);
         } else {
           half4 h0, h1;
           h0.x = (c_base + 0u < v_active) ? half(read_code_meta(vr, sm.meta_v[c_base + 0u])) : 0.0h;
