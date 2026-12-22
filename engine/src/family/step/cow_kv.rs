@@ -69,11 +69,22 @@ pub(crate) fn is_cascade_qualified_device(cc: (u32, u32), integrated: bool) -> b
     !integrated && crate::family::session_park::is_honeycomb_gpu_cow_qualified_cc(cc)
 }
 
-/// Experimental default-off switch selecting the FA2 Tensor-Core shared-prefix cascade backend
-/// (`FIFI_HONEYCOMB_CASCADE_TC=1`: reuses `attn_prefill_cascade_prefix_paged` +
-/// `kv8_bt_cascade_suffix_combine` on qualified `(D=256, G=8)` or `(D=128, G in {4, 8, 16})`,
-/// `HeadMajor` slabs whenever cascade attention activates; unset/`auto`/`=0` keeps the scalar
-/// `kv8_bt_cascade_decode_multi` path).
+/// Returns `true` when `(cc, integrated, [hq, hkv, hd])` is inside the served-qualified
+/// discrete `sm_86` `(D=256, G=8)` automatic FA2 Tensor-Core cascade scope (`sm_89` and `D=128`
+/// remain opt-in via `FIFI_HONEYCOMB_CASCADE_TC=1` pending served A/B qualification).
+pub(crate) fn is_cascade_tc_qualified_device(
+    cc: (u32, u32),
+    integrated: bool,
+    [hq, hkv, hd]: [usize; 3],
+) -> bool {
+    !integrated && cc == (8, 6) && hd == 256 && hq == 8 * hkv
+}
+
+/// Tri-state switch selecting the FA2 Tensor-Core shared-prefix cascade backend
+/// (`FIFI_HONEYCOMB_CASCADE_TC`: automatic on verified discrete `sm_86` for `(D=256, G=8)`
+/// `HeadMajor` slabs whenever cascade attention activates; `=0` rolls back cleanly to scalar
+/// `kv8_bt_cascade_decode_multi`; `=1` opts in on other supported `(D=256, G=8)` or
+/// `(D=128, G in {4, 8, 16})` paths).
 pub(crate) const CASCADE_TC_VAR: &str = "FIFI_HONEYCOMB_CASCADE_TC";
 
 /// Default `min_keys` granularity passed to the FA2 Tensor-Core cascade prefix producer.
@@ -106,14 +117,14 @@ pub(crate) fn window_graph_cascade_key_for(
 }
 
 /// Resolves `FIFI_HONEYCOMB_CASCADE_TC` via shared tri-state `env_switch`
-/// (default-off experimental until dual-GPU crossover qualification).
-pub(crate) fn cascade_tc_enabled_from_raw(raw: Option<&str>) -> Result<bool, crate::EngError> {
-    match crate::env_switch::parse_auto_or_bool(CASCADE_TC_VAR, raw)
+/// (`env_override.unwrap_or(qualified_default)`, preserving `=0` rollback everywhere).
+pub(crate) fn cascade_tc_enabled_from_raw(
+    raw: Option<&str>,
+    qualified_default: bool,
+) -> Result<bool, crate::EngError> {
+    Ok(crate::env_switch::parse_auto_or_bool(CASCADE_TC_VAR, raw)
         .map_err(crate::EngError::BadRequest)?
-    {
-        Some(true) => Ok(true),
-        Some(false) | None => Ok(false),
-    }
+        .unwrap_or(qualified_default))
 }
 
 /// Computes the single-wave prefix split count for FA2 Tensor-Core cascade decode,
@@ -489,8 +500,9 @@ mod cuda {
         active_host_kv_stage_wanted_from_env, cascade_attn_policy_from_raw,
         cascade_tc_enabled_from_raw, cascade_tc_prefix_part_bytes, cascade_tc_prefix_splits,
         common_shared_prefix_blocks_from_tables, is_cascade_qualified_device, is_cascade_tc_geom,
-        pack_staged_layer_block_payload, plan_cow_pool_blocks_with_reserved,
-        staged_layer_snapshot_bytes, window_graph_cascade_key_for,
+        is_cascade_tc_qualified_device, pack_staged_layer_block_payload,
+        plan_cow_pool_blocks_with_reserved, staged_layer_snapshot_bytes,
+        window_graph_cascade_key_for,
     };
     use crate::EngError;
     use crate::family::decode_step::draw::route;
@@ -868,10 +880,29 @@ mod cuda {
                 }
                 CascadeAttnPolicy::Disabled => {}
             }
+            let cascade_tc_qualified_default = ctx
+                .device_attributes_cached()
+                .ok()
+                .zip(ctx.is_integrated().ok())
+                .is_some_and(|(attrs, integrated)| {
+                    is_cascade_tc_qualified_device(
+                        attrs.compute_capability,
+                        integrated,
+                        [geom.heads_q, geom.heads_kv, geom.head_dim],
+                    )
+                });
             let cascade_tc_raw =
                 crate::env_switch::read_env_opt(CASCADE_TC_VAR, std::env::var(CASCADE_TC_VAR))
                     .map_err(EngError::BadRequest)?;
-            let cascade_tc_enabled = cascade_tc_enabled_from_raw(cascade_tc_raw.as_deref())?;
+            let cascade_tc_enabled = cascade_tc_enabled_from_raw(
+                cascade_tc_raw.as_deref(),
+                cascade_tc_qualified_default,
+            )?;
+            let cascade_tc_source = if cascade_tc_raw.is_some() {
+                "env"
+            } else {
+                "auto"
+            };
             let cascade_tc_supported = if cascade_tc_enabled
                 && is_cascade_tc_geom([geom.heads_q, geom.heads_kv, geom.head_dim])
             {
@@ -891,7 +922,7 @@ mod cuda {
                 .map_or(0, |a| a.sm_count as usize);
             if cascade_tc_enabled {
                 eprintln!(
-                    "{family} cuda: step cow cascade_tc = {} ({CASCADE_TC_VAR} enabled, supported={cascade_tc_supported}, sm={cascade_tc_sm_count}, hq={}, hkv={}, d={})",
+                    "{family} cuda: step cow cascade_tc = {} ({CASCADE_TC_VAR} source={cascade_tc_source}, supported={cascade_tc_supported}, sm={cascade_tc_sm_count}, hq={}, hkv={}, d={})",
                     if cascade_tc_supported {
                         "on"
                     } else {
@@ -1176,6 +1207,11 @@ mod cuda {
 
         pub(crate) fn cascade_policy(&self) -> CascadeAttnPolicy {
             self.cascade_policy
+        }
+
+        #[cfg(test)]
+        pub(super) fn cascade_tc_enabled(&self) -> bool {
+            self.cascade_tc_enabled
         }
 
         pub(crate) fn window_graph_cascade_key(
@@ -4269,14 +4305,23 @@ mod tests {
 
     #[test]
     fn cascade_tc_env_switch_splits_and_part_bytes() {
-        assert!(!cascade_tc_enabled_from_raw(None).unwrap());
-        assert!(!cascade_tc_enabled_from_raw(Some("auto")).unwrap());
-        assert!(!cascade_tc_enabled_from_raw(Some("0")).unwrap());
-        assert!(!cascade_tc_enabled_from_raw(Some("off")).unwrap());
-        assert!(cascade_tc_enabled_from_raw(Some("1")).unwrap());
-        assert!(cascade_tc_enabled_from_raw(Some("true")).unwrap());
-        assert!(cascade_tc_enabled_from_raw(Some("on")).unwrap());
-        assert!(cascade_tc_enabled_from_raw(Some("maybe")).is_err());
+        assert!(!cascade_tc_enabled_from_raw(None, false).unwrap());
+        assert!(!cascade_tc_enabled_from_raw(Some("auto"), false).unwrap());
+        assert!(!cascade_tc_enabled_from_raw(Some("0"), false).unwrap());
+        assert!(!cascade_tc_enabled_from_raw(Some("off"), false).unwrap());
+        assert!(cascade_tc_enabled_from_raw(Some("1"), false).unwrap());
+        assert!(cascade_tc_enabled_from_raw(Some("true"), false).unwrap());
+        assert!(cascade_tc_enabled_from_raw(Some("on"), false).unwrap());
+        assert!(cascade_tc_enabled_from_raw(None, true).unwrap());
+        assert!(cascade_tc_enabled_from_raw(Some("auto"), true).unwrap());
+        assert!(!cascade_tc_enabled_from_raw(Some("0"), true).unwrap());
+        assert!(!cascade_tc_enabled_from_raw(Some("off"), true).unwrap());
+        assert!(cascade_tc_enabled_from_raw(Some("maybe"), false).is_err());
+        assert!(is_cascade_tc_qualified_device((8, 6), false, [16, 2, 256]));
+        assert!(!is_cascade_tc_qualified_device((8, 6), true, [16, 2, 256]));
+        assert!(!is_cascade_tc_qualified_device((8, 9), false, [16, 2, 256]));
+        assert!(!is_cascade_tc_qualified_device((8, 6), false, [16, 2, 128]));
+        assert!(!is_cascade_tc_qualified_device((8, 6), false, [16, 4, 256]));
 
         assert_eq!(cascade_tc_prefix_splits(82, 82, 2), 41);
         assert_eq!(cascade_tc_prefix_splits(82, 20, 2), 10);
@@ -5615,6 +5660,17 @@ mod tests {
                 .is_some_and(|(attrs, integrated)| {
                     is_cascade_qualified_device(attrs.compute_capability, integrated)
                 });
+            let tc_qualified = ctx
+                .device_attributes_cached()
+                .ok()
+                .zip(ctx.is_integrated().ok())
+                .is_some_and(|(attrs, integrated)| {
+                    is_cascade_tc_qualified_device(
+                        attrs.compute_capability,
+                        integrated,
+                        [geom.heads_q, geom.heads_kv, geom.head_dim],
+                    )
+                });
             let opened = StepCowPool::open(
                 &ctx,
                 "cow-cascade-test",
@@ -5640,23 +5696,44 @@ mod tests {
                         CascadeAttnPolicy::Disabled
                     };
                     assert_eq!(pool.cascade_policy(), expected);
+                    assert_eq!(pool.cascade_tc_enabled(), tc_qualified);
                 }
                 "zero" => {
                     let pool = opened
                         .expect("open rollback=0")
                         .expect("FIFI_HONEYCOMB_GPU_COW=1 opens StepCowPool");
                     assert_eq!(pool.cascade_policy(), CascadeAttnPolicy::Disabled);
+                    assert_eq!(pool.cascade_tc_enabled(), tc_qualified);
                 }
                 "one" => {
                     let pool = opened
                         .expect("open opt-in=1")
                         .expect("FIFI_HONEYCOMB_GPU_COW=1 opens StepCowPool");
                     assert_eq!(pool.cascade_policy(), CascadeAttnPolicy::ExplicitOptIn);
+                    assert_eq!(pool.cascade_tc_enabled(), tc_qualified);
                 }
                 "invalid" => {
                     assert!(
                         matches!(opened, Err(EngError::BadRequest(_))),
                         "malformed FIFI_HONEYCOMB_CASCADE_ATTN must return BadRequest"
+                    );
+                }
+                "tc_zero" => {
+                    let pool = opened
+                        .expect("open tc rollback=0")
+                        .expect("FIFI_HONEYCOMB_GPU_COW=1 opens StepCowPool");
+                    assert!(!pool.cascade_tc_enabled());
+                }
+                "tc_one" => {
+                    let pool = opened
+                        .expect("open tc opt-in=1")
+                        .expect("FIFI_HONEYCOMB_GPU_COW=1 opens StepCowPool");
+                    assert!(pool.cascade_tc_enabled());
+                }
+                "tc_invalid" => {
+                    assert!(
+                        matches!(opened, Err(EngError::BadRequest(_))),
+                        "malformed FIFI_HONEYCOMB_CASCADE_TC must return BadRequest"
                     );
                 }
                 other => panic!("unexpected subproc case: {other}"),
@@ -5665,26 +5742,37 @@ mod tests {
         }
 
         let exe = std::env::current_exe().expect("current test binary");
-        let cases: &[(&str, Option<&str>)] = &[
-            ("unset", None),
-            ("auto", Some("auto")),
-            ("zero", Some("0")),
-            ("one", Some("1")),
-            ("invalid", Some("invalid-cascade-val")),
+        let cases: &[(&str, Option<&str>, Option<&str>)] = &[
+            ("unset", None, None),
+            ("auto", Some("auto"), Some("auto")),
+            ("zero", Some("0"), None),
+            ("one", Some("1"), None),
+            ("invalid", Some("invalid-cascade-val"), None),
+            ("tc_zero", None, Some("0")),
+            ("tc_one", None, Some("1")),
+            ("tc_invalid", None, Some("invalid-tc-val")),
         ];
-        for &(case, val) in cases {
+        for &(case, attn_val, tc_val) in cases {
             let mut cmd = std::process::Command::new(&exe);
             cmd.arg("--exact")
                 .arg("family::step::cow_kv::tests::cuda_step_cow_pool_open_cascade_policy_env_and_rollback")
                 .arg("--nocapture")
                 .env(SUBPROC_VAR, case)
                 .env(GPU_COW_VAR, "1");
-            match val {
+            match attn_val {
                 Some(v) => {
                     cmd.env(CASCADE_ATTN_VAR, v);
                 }
                 None => {
                     cmd.env_remove(CASCADE_ATTN_VAR);
+                }
+            }
+            match tc_val {
+                Some(v) => {
+                    cmd.env(CASCADE_TC_VAR, v);
+                }
+                None => {
+                    cmd.env_remove(CASCADE_TC_VAR);
                 }
             }
             let out = cmd.output().expect("spawn cascade policy subproc");
