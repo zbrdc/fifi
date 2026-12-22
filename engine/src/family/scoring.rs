@@ -1114,7 +1114,7 @@ pub(crate) fn check_compact_batch_bounds(
     cells: usize,
     vocab: usize,
     tokens: &[u32],
-) -> Result<(), EngError> {
+) -> Result<()> {
     if tokens.is_empty() {
         return Err(EngError::BadRequest(format!(
             "{family}: a feed needs a token"
@@ -1136,10 +1136,7 @@ pub(crate) fn check_compact_batch_bounds(
 
 /// Validates that every selected continuation token sits inside `0..sampler_vocab` before
 /// mutating device KV/recurrent state.
-pub(crate) fn check_compact_selected(
-    selected: &[u32],
-    sampler_vocab: usize,
-) -> Result<(), EngError> {
+pub(crate) fn check_compact_selected(selected: &[u32], sampler_vocab: usize) -> Result<()> {
     if let Some(&tok) = selected.iter().find(|&&t| t as usize >= sampler_vocab) {
         return Err(EngError::BadRequest(format!(
             "score: selected token {tok} is outside the sampler vocabulary of {sampler_vocab}"
@@ -1158,9 +1155,9 @@ pub(crate) fn score_compact_chunks<S>(
     selected: &[u32],
     sampler_vocab: usize,
     piece: usize,
-    mut single_row: impl FnMut(&mut S, u32, u32) -> Result<CompactRow, EngError>,
-    mut batch_chunk: impl FnMut(&mut S, &[u32], &[u32]) -> Result<Vec<CompactRow>, EngError>,
-) -> Result<Option<Vec<CompactRow>>, EngError> {
+    mut single_row: impl FnMut(&mut S, u32, u32) -> Result<CompactRow>,
+    mut batch_chunk: impl FnMut(&mut S, &[u32], &[u32]) -> Result<Vec<CompactRow>>,
+) -> Result<Option<Vec<CompactRow>>> {
     if inputs.len() != selected.len() {
         return Err(EngError::BadRequest(format!(
             "score: input count {} does not match selected count {}",

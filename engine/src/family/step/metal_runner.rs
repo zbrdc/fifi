@@ -2017,7 +2017,11 @@ impl MetalStepRunner {
                             eps: self.eps,
                             x,
                             delta: None,
-                            weight: norm_weight.slice(0, self.hidden * 4)?,
+                            weight: <Metal as crate::family::step::rows::Device>::range_slice(
+                                norm_weight,
+                                0,
+                                self.hidden * 4,
+                            )?,
                         },
                         normed_f32,
                         normed_q8,
