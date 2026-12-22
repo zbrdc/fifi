@@ -822,12 +822,12 @@ fn nemochonk_checks(
 ) {
     use crate::family::NEMOCHONK_PROTOCOL;
     use crate::family::NEMOCHONK_TEMPLATE;
+    use crate::family::nemochonk::checkpoint::CheckpointManifest;
     use crate::family::nemochonk::serve::{Backend, select_backend};
     use crate::server::config::check_nemochonk_tokenizer_path;
     use crate::tokenizer::tekken::{
         bundle_from_tekken_dir_with_template, bundle_from_tekken_for_gguf,
     };
-    use crate::weights::nemochonk_checkpoint::CheckpointManifest;
 
     checks.retain(|check| check.name != "tokenizer files");
     if candidate.kv_dtype.is_some() || candidate.prefill_rows.is_some() {

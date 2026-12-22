@@ -9,12 +9,9 @@ use crate::{
         mem::layer_rung::{
             self, Home as RungHome, Placement as RungPlacement, RungBudget, RungModel,
         },
-        nemochonk::{FfnKind, MixerKind, weights::Geometry},
+        nemochonk::{FfnKind, MixerKind, checkpoint::CheckpointManifest, weights::Geometry},
     },
-    weights::{
-        ExpertSlice, GgufExpertIndex, GgufHeader, GgufType, GgufWeights, LocatorError,
-        nemochonk_checkpoint::CheckpointManifest,
-    },
+    weights::{ExpertSlice, GgufExpertIndex, GgufHeader, GgufType, GgufWeights, LocatorError},
 };
 
 use super::{

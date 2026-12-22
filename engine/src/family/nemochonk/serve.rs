@@ -25,16 +25,15 @@ use crate::{
     },
 };
 
-use super::{
-    FAMILY,
-    step::{Step, snapshot_shape},
-    weights::{LIMITS, Weights},
-};
-pub(crate) use crate::weights::nemochonk_backend::{
+pub(crate) use super::backend::{
     Backend, has_checkpoint, select_backend, select_gguf, weight_format,
 };
-use crate::weights::{
-    nemochonk_backend::checkpoint_context, nemochonk_checkpoint::CheckpointManifest,
+use super::{
+    FAMILY,
+    backend::checkpoint_context,
+    checkpoint::CheckpointManifest,
+    step::{Step, snapshot_shape},
+    weights::{LIMITS, Weights},
 };
 
 // Process prompts in 16-row chunks so cold MoE experts stage once per chunk while allowing

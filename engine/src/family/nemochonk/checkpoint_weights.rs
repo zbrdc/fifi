@@ -11,7 +11,9 @@ use crate::{
     EngError,
     family::{
         nemochonk::{
-            FfnKind, MixerKind, ModelConfig, preview_blocks,
+            FfnKind, MixerKind, ModelConfig,
+            checkpoint::{CheckpointManifest, StorageClass},
+            preview_blocks,
             weights::{
                 BlockPlan, CONV_KERNEL, DenseFfn, FfnWeights, GdpWeights, Geometry, HOUSEHOLDERS,
                 IndexerWeights, Layer, MixerWeights, MoeFfn, SparseWeights, Weights,
@@ -24,7 +26,6 @@ use crate::{
         },
         sigmoid,
     },
-    weights::nemochonk_checkpoint::{CheckpointManifest, StorageClass},
 };
 
 const VECTOR_MAX_BYTES: u64 = 16 << 20;
@@ -725,13 +726,13 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::{
-        family::{
-            nemochonk::weights::{FfnWeights, MixerWeights},
-            project::Projector,
-            sigmoid,
+    use crate::family::{
+        nemochonk::{
+            checkpoint::{CheckpointManifest, expected_for_tests},
+            weights::{FfnWeights, MixerWeights},
         },
-        weights::nemochonk_checkpoint::{CheckpointManifest, expected_for_tests},
+        project::Projector,
+        sigmoid,
     };
 
     const PATTERN: &str = concat!("M", "-M*E");

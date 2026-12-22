@@ -16,11 +16,11 @@ use crate::{
     family::project::nemo::{NemoExpertIndex, NemoMatrix as TensorRef, NemoProjector},
     weights::{
         ExpertTensorNames, GgufExpertIndex, GgufHeader, GgufLimits, GgufType, GgufWeights,
-        MetaValue, dequantize_into, nemochonk_checkpoint::CheckpointManifest,
+        MetaValue, dequantize_into,
     },
 };
 
-use super::{ARCHITECTURE, FfnKind, MixerKind, preview_blocks};
+use super::{ARCHITECTURE, FfnKind, MixerKind, checkpoint::CheckpointManifest, preview_blocks};
 
 /// Maximum accepted GGUF header and single-tensor payload bounds.
 pub(crate) const LIMITS: GgufLimits = GgufLimits {
@@ -482,7 +482,7 @@ impl Weights {
     /// Validates the consolidated checkpoint manifest and builds the typed
     /// host weights without reading matrix payloads.
     pub(crate) fn open_checkpoint(manifest: CheckpointManifest) -> Result<Self, EngError> {
-        crate::weights::nemochonk_checkpoint_weights::open(manifest)
+        super::checkpoint_weights::open(manifest)
     }
 
     #[allow(clippy::too_many_arguments)]

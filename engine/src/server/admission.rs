@@ -2100,7 +2100,7 @@ fn plan_nemochonk_checkpoint_demand_at(
     let files = resolve_referenced_files(&paths).map_err(|e| map_eng_err(engine, e))?;
     require_nonempty_files(engine, &files)?;
     let payload_bytes = manifest.payload_bytes;
-    let geometry = crate::weights::nemochonk_checkpoint_weights::geometry_from_manifest(&manifest)
+    let geometry = crate::family::nemochonk::checkpoint_weights::geometry_from_manifest(&manifest)
         .map_err(|e| map_eng_err(engine, e))?;
     let trained_context = u32::try_from(geometry.context).map_err(|_| {
         refuse_plan(
@@ -3444,7 +3444,7 @@ mod tests {
     #[test]
     fn nemochonk_cuda_plan_charges_shared_device_host_and_resident_tiers() {
         let dir = tempfile::tempdir().unwrap();
-        let gguf = crate::weights::nemochonk_gguf::tests::write_admission_fixture(dir.path());
+        let gguf = crate::family::nemochonk::gguf::tests::write_admission_fixture(dir.path());
         let engine = nemochonk_fixture_engine(dir.path());
         let no_budget =
             plan_nemochonk_demand_with_cuda(&engine, PhysicalAdmissionBudget::default(), true)
@@ -3572,7 +3572,7 @@ mod tests {
         use crate::family::mem::resource_ledger::ResourceCategory;
 
         let dir = tempfile::tempdir().unwrap();
-        crate::weights::nemochonk_gguf::tests::write_admission_two_moe_fixture(dir.path());
+        crate::family::nemochonk::gguf::tests::write_admission_two_moe_fixture(dir.path());
         let engine = nemochonk_fixture_engine(dir.path());
         let layer_bytes = cuda_demand_geometry(2, 32, 32, 32, 2).unwrap().layer_bytes;
         let all =
@@ -3620,7 +3620,7 @@ mod tests {
         use crate::family::mem::{HostFacts, HostMemory};
 
         let dir = tempfile::tempdir().unwrap();
-        crate::weights::nemochonk_gguf::tests::write_admission_two_moe_fixture(dir.path());
+        crate::family::nemochonk::gguf::tests::write_admission_two_moe_fixture(dir.path());
         let engine = nemochonk_fixture_engine(dir.path());
         let plan_geometry = cuda_demand_geometry(2, 32, 32, 32, 2).unwrap();
         let layer_bytes = plan_geometry.layer_bytes;
@@ -3682,7 +3682,7 @@ mod tests {
     #[test]
     fn nemochonk_cuda_plan_is_not_applied_without_native_cuda() {
         let dir = tempfile::tempdir().unwrap();
-        crate::weights::nemochonk_gguf::tests::write_admission_fixture(dir.path());
+        crate::family::nemochonk::gguf::tests::write_admission_fixture(dir.path());
         let engine = nemochonk_fixture_engine(dir.path());
         let cpu = plan_nemochonk_demand_with_cuda(
             &engine,
@@ -3702,7 +3702,7 @@ mod tests {
     #[test]
     fn nemochonk_checkpoint_stays_host_only_and_mixed_selects_gguf() {
         let dir = tempfile::tempdir().unwrap();
-        crate::weights::nemochonk_checkpoint::tests::write_admission_fixture(dir.path());
+        crate::family::nemochonk::checkpoint::tests::write_admission_fixture(dir.path());
         let engine = nemochonk_fixture_engine(dir.path());
         let checkpoint = plan_nemochonk_demand_with_cuda(
             &engine,
@@ -3719,7 +3719,7 @@ mod tests {
         assert!(checkpoint.host_persistent_bytes > 0);
 
         // A directory with both a GGUF set and checkpoint files selects GGUF, as start_engine does.
-        crate::weights::nemochonk_gguf::tests::write_admission_fixture(dir.path());
+        crate::family::nemochonk::gguf::tests::write_admission_fixture(dir.path());
         let mixed = plan_nemochonk_demand_with_cuda(
             &engine,
             PhysicalAdmissionBudget {

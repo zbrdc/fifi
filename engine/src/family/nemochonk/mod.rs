@@ -4,16 +4,16 @@
 //! into an ordinary transformer with 72 attention layers. The host F32 step
 //! and GGUF serving registration live in `step`, `weights`, and `serve`.
 
+pub(crate) mod backend;
+pub(crate) mod checkpoint;
+pub(crate) mod checkpoint_weights;
+pub(crate) mod gguf;
 pub(crate) mod serve;
 pub(crate) mod step;
 pub(crate) mod weights;
 pub use crate::tokenizer::tekken::{SpecialMode, TekkenTokenizer};
-pub use crate::weights::nemochonk_checkpoint::{
-    CheckpointManifest, ExpectedTensor, StorageClass, TensorFact,
-};
-pub use crate::weights::nemochonk_gguf::{
-    DOCUMENTED_GGUF_SEQUENCE_TOKENS, GgufManifest, GgufTensorFact,
-};
+pub use checkpoint::{CheckpointManifest, ExpectedTensor, StorageClass, TensorFact};
+pub use gguf::{DOCUMENTED_GGUF_SEQUENCE_TOKENS, GgufManifest, GgufTensorFact};
 
 use crate::{EngError, checkpoint_json::UniqueValue};
 

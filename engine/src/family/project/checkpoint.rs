@@ -10,9 +10,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::{
     EngError,
-    family::math::dot,
+    family::{
+        math::dot,
+        nemochonk::checkpoint::{CheckpointManifest, StorageClass},
+    },
     kernels::nvfp4::{E2M1_VALUES, E4M3_VALUES},
-    weights::nemochonk_checkpoint::{CheckpointManifest, StorageClass},
 };
 
 use super::Projector;
