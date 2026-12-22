@@ -1167,7 +1167,42 @@ fn start_muse_glimmer(
             max_tensor_bytes: 8 << 30,
         };
         let checkpoint_path = file.clone();
-        let (engine, context_limit) = crate::family::step::loop_step::serve::start_muse_glimmer(
+        // 512 rows * hidden 6656 = 3,407,872 values, within row_add's 4,194,304-value launch.
+        let geometry = crate::family::step::prefill_geometry::PrefillGeometry {
+            piece_rows: 512,
+            flag: "",
+        };
+        let gguf_preview = crate::weights::GgufWeights::open_any_type(&file, limits, None)?;
+        let spec = crate::family::muse_glimmer::MuseGlimmerGgufSpec::from_weights(&gguf_preview)?;
+        drop(gguf_preview);
+        let dflash2 = crate::family::step::spec_host::Dflash2ServeOptions::from_env()?;
+        let init_plan_spec = crate::family::step::dormant_exec::StepPlanSpec::from_muse_glimmer(
+            &spec,
+            geometry.piece_rows.max(16),
+            false,
+        )?;
+        let desc = crate::family::step::loop_step::serve::PureAttnCardDesc {
+            arch: crate::family::muse_glimmer::ARCH,
+            family: crate::family::muse_glimmer::FAMILY,
+            adapter: "step.muse_glimmer",
+            context: spec.context,
+            vocab: spec.vocab,
+            hidden: spec.hidden,
+            gqa_group: spec.heads_q / spec.heads_kv.max(1),
+            head_dim: spec.head_dim,
+            pos_enc: spec.position_encoding(),
+            ready_suffix: format!(
+                " softcap={:?} logit_scale={:?}",
+                spec.final_logit_softcapping, spec.logit_scale
+            ),
+            serial_lattice: Some(1),
+            set_batched_window: true,
+            init_plan_spec,
+            dflash2,
+        };
+        let spec_for_load = spec.clone();
+        let spec_for_step = spec;
+        let (engine, context_limit) = crate::family::step::loop_step::serve::start_pure_attn_card(
             file,
             limits,
             ready_note,
@@ -1177,11 +1212,58 @@ fn start_muse_glimmer(
             kv_cache,
             config.context_limit,
             prefix_reuse,
-            // 512 rows * hidden 6656 = 3,407,872 values, within row_add's 4,194,304-value launch.
-            crate::family::step::prefill_geometry::PrefillGeometry {
-                piece_rows: 512,
-                flag: "",
+            geometry,
+            desc,
+            move |ctx, gguf, _file, _piece, slack, requested, keep_free| {
+                let model_layers = spec_for_load.layers();
+                let all_names = crate::family::step::trunk_recipe::tensors(&model_layers);
+                let dense = crate::family::step::recipe::dense_tensors(
+                    &model_layers,
+                    Some("output.weight"),
+                );
+                let fuses =
+                    crate::family::step::recipe::gate_fuses(&model_layers, spec_for_load.head_dim);
+                let kv_per_cell =
+                    crate::family::step::loop_step::step::LoopStep::swa_kv_bytes_per_cell_for(
+                        &spec_for_load.is_swa,
+                        spec_for_load.heads_q,
+                        spec_for_load.heads_kv,
+                        spec_for_load.head_dim,
+                    )?;
+                let target_kv = requested.unwrap_or_else(|| spec_for_load.context.min(32_768));
+                let swa_layers = spec_for_load.is_swa.iter().filter(|&&swa| swa).count();
+                let reserve_bytes = crate::family::step::expert_store::swa_kv_device_reserve(
+                    crate::family::muse_glimmer::ARCH,
+                    keep_free,
+                    swa_layers,
+                    spec_for_load.sliding_window,
+                    slack,
+                    spec_for_load.heads_kv,
+                    spec_for_load.head_dim,
+                    kv_per_cell,
+                    u64::try_from(target_kv).unwrap_or(u64::MAX),
+                )?;
+                let (mut loaded, _plan) =
+                    crate::family::step::expert_store::load_planned_native_dense_uninterleave_qk(
+                        crate::family::muse_glimmer::ARCH,
+                        ctx,
+                        gguf,
+                        &model_layers,
+                        &all_names,
+                        &dense,
+                        &fuses,
+                        reserve_bytes,
+                        &["FIFI_HOST_EXPERT_BYTES"],
+                        spec_for_load.head_dim,
+                    )?;
+                if let Some(scale) = spec_for_load.logit_scale
+                    && (scale - 1.0).abs() > f32::EPSILON
+                {
+                    loaded.scale_raw_f32(ctx, "output_norm.weight", scale)?;
+                }
+                Ok((loaded, None))
             },
+            move |slack, q8| spec_for_step.step_spec(slack, q8),
         )?;
         let effective = shared_served_effective(
             "cuda",
@@ -1278,18 +1360,116 @@ fn start_flint(
                 max_tensor_bytes: 8 << 30,
             };
             let checkpoint_path = file.clone();
-            let (engine, context_limit) = crate::family::step::loop_step::serve::start_flint(
-                file,
-                limits,
-                ready_note,
-                eos,
-                sampler_vocab,
-                text_identity,
-                kv_cache,
-                config.context_limit,
-                prefix_reuse,
-                crate::family::step::prefill_geometry::PrefillGeometry::default(),
+            let geometry = crate::family::step::prefill_geometry::PrefillGeometry::default();
+            let evict_cfg = crate::family::mem::moe_evict::MoeEvictConfig::from_env()?;
+            let gguf_preview = crate::weights::GgufWeights::open_any_type(&file, limits, None)?;
+            let flint = crate::family::flint::recipe::FlintGgufSpec::from_weights(&gguf_preview)?;
+            drop(gguf_preview);
+            let init_plan_spec = crate::family::step::dormant_exec::StepPlanSpec::from_flint(
+                &flint,
+                geometry.piece_rows.max(16),
+                false,
             )?;
+            let desc = crate::family::step::loop_step::serve::PureAttnCardDesc {
+                arch: crate::family::flint::recipe::ARCH,
+                family: crate::family::flint::FAMILY,
+                adapter: "step.flint",
+                context: flint.context,
+                vocab: flint.vocab,
+                hidden: flint.hidden,
+                gqa_group: flint.heads_q / flint.heads_kv.max(1),
+                head_dim: flint.head_dim,
+                pos_enc: flint.position_encoding(),
+                ready_suffix: String::new(),
+                serial_lattice: None,
+                set_batched_window: false,
+                init_plan_spec,
+                dflash2: None,
+            };
+            let flint_for_load = flint.clone();
+            let flint_for_step = flint;
+            let (engine, context_limit) =
+                crate::family::step::loop_step::serve::start_pure_attn_card(
+                    file,
+                    limits,
+                    ready_note,
+                    eos,
+                    sampler_vocab,
+                    text_identity,
+                    kv_cache,
+                    config.context_limit,
+                    prefix_reuse,
+                    geometry,
+                    desc,
+                    move |ctx, gguf, path, piece, slack, requested, keep_free| {
+                        let model_layers = flint_for_load.layers();
+                        let all_names = crate::family::step::trunk_recipe::tensors(&model_layers);
+                        let kv_per_cell =
+                            crate::family::step::loop_step::step::LoopStep::swa_kv_bytes_per_cell_for(
+                                &flint_for_load.is_swa,
+                                flint_for_load.heads_q,
+                                flint_for_load.heads_kv,
+                                flint_for_load.head_dim,
+                            )?;
+                        if evict_cfg.enabled {
+                            let moe_dims = crate::family::step::moe::Dims {
+                                hidden: flint_for_load.hidden,
+                                inner: flint_for_load.expert_ff,
+                                experts: flint_for_load.experts,
+                                used: flint_for_load.experts_used,
+                                gated_shared: false,
+                            };
+                            let (loaded, store) =
+                                crate::family::step::expert_store::open_evict_store_without_routed(
+                                    ctx,
+                                    gguf,
+                                    Some(path),
+                                    &model_layers,
+                                    flint_for_load.head_dim,
+                                    moe_dims,
+                                    piece,
+                                    kv_per_cell,
+                                    evict_cfg,
+                                )?;
+                            Ok((loaded, Some(store)))
+                        } else {
+                            let dense = crate::family::step::recipe::dense_tensors(
+                                &model_layers,
+                                Some("output.weight"),
+                            );
+                            let fuses = crate::family::step::recipe::gate_fuses(
+                                &model_layers,
+                                flint_for_load.head_dim,
+                            );
+                            let full_target_kv = requested.unwrap_or(flint_for_load.context);
+                            let target_kv = requested.unwrap_or_else(|| full_target_kv.min(32_768));
+                            let reserve_bytes =
+                                crate::family::step::dormant_exec::dormant_flint_startup_gpu_reserve_bytes(
+                                    &flint_for_load,
+                                    keep_free,
+                                    slack,
+                                    kv_per_cell,
+                                    full_target_kv,
+                                    target_kv,
+                                    piece,
+                                )?;
+                            let (loaded, _plan) =
+                                crate::family::step::expert_store::load_planned_native_dense(
+                                    "flint",
+                                    ctx,
+                                    gguf,
+                                    &model_layers,
+                                    &all_names,
+                                    &dense,
+                                    &fuses,
+                                    reserve_bytes,
+                                    &["FIFI_HOST_EXPERT_BYTES", "FIFI_FLINT_HOST_EXPERT_BYTES"],
+                                )?;
+                            Ok((loaded, None))
+                        }
+                    },
+                    move |slack, q8| flint_for_step.step_spec(slack, q8),
+                )?;
             let effective = shared_served_effective(
                 "cuda",
                 crate::capability::effective::Origin::Derived,
