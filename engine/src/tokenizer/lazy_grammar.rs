@@ -2082,27 +2082,24 @@ impl JsonEngineState {
 
         match top {
             JsonFrame::Null { pos } => {
-                const TARGET: &[u8] = b"null";
-                if (*pos as usize) < TARGET.len() && b == TARGET[*pos as usize] {
-                    *pos += 1;
-                    if *pos as usize == TARGET.len() {
-                        let popped = pop_completed_frame(&mut thread);
-                        out.push((thread, popped));
+                if let Some(done) = Self::step_literal_byte(b"null", pos, b) {
+                    let popped = if done {
+                        pop_completed_frame(&mut thread)
                     } else {
-                        out.push((thread, Vec::new()));
-                    }
+                        Vec::new()
+                    };
+                    out.push((thread, popped));
                 }
             }
             JsonFrame::Bool { target_true, pos } => {
                 let target: &[u8] = if *target_true { b"true" } else { b"false" };
-                if (*pos as usize) < target.len() && b == target[*pos as usize] {
-                    *pos += 1;
-                    if *pos as usize == target.len() {
-                        let popped = pop_completed_frame(&mut thread);
-                        out.push((thread, popped));
+                if let Some(done) = Self::step_literal_byte(target, pos, b) {
+                    let popped = if done {
+                        pop_completed_frame(&mut thread)
                     } else {
-                        out.push((thread, Vec::new()));
-                    }
+                        Vec::new()
+                    };
+                    out.push((thread, popped));
                 }
             }
             JsonFrame::String {
@@ -2131,312 +2128,320 @@ impl JsonEngineState {
                     out.push((thread, Vec::new()));
                 }
             }
-            JsonFrame::Number {
-                integer_only,
-                exact_choices,
-                stage,
-                buf,
-            } => {
-                if let Some(next_stage) =
-                    step_number_byte(*stage, b, *integer_only, buf, exact_choices.as_deref())
-                {
-                    *stage = next_stage;
-                    buf.push(b);
-                    out.push((thread, Vec::new()));
+            JsonFrame::Number { .. } => self.step_number_frame(thread, b, out),
+            JsonFrame::Array { .. } => self.step_array_frame(thread, b, out),
+            JsonFrame::Object { .. } => self.step_object_frame(thread, b, out),
+        }
+    }
+
+    fn step_literal_byte(target: &[u8], pos: &mut u8, b: u8) -> Option<bool> {
+        if (*pos as usize) < target.len() && b == target[*pos as usize] {
+            *pos += 1;
+            Some(*pos as usize == target.len())
+        } else {
+            None
+        }
+    }
+
+    fn step_number_frame(
+        &mut self,
+        mut thread: SchemaThread,
+        b: u8,
+        out: &mut Vec<(SchemaThread, Vec<OneOfMarker>)>,
+    ) {
+        let Some(JsonFrame::Number {
+            integer_only,
+            exact_choices,
+            stage,
+            buf,
+        }) = thread.stack.last_mut()
+        else {
+            return;
+        };
+        if let Some(next_stage) =
+            step_number_byte(*stage, b, *integer_only, buf, exact_choices.as_deref())
+        {
+            *stage = next_stage;
+            buf.push(b);
+            out.push((thread, Vec::new()));
+            return;
+        }
+        // Delimiter ends number only if complete and matching any `exact_choices`.
+        if stage.is_complete() && number_matches_exact(buf, exact_choices.as_deref()) {
+            let popped = pop_completed_frame(&mut thread);
+            if !popped.is_empty() {
+                let mut sub = Vec::new();
+                self.step_body_byte(thread, b, &mut sub);
+                for (t, mut inner_pop) in sub {
+                    let mut combined = popped.clone();
+                    combined.append(&mut inner_pop);
+                    out.push((t, combined));
+                }
+            } else {
+                self.step_body_byte(thread, b, out);
+            }
+        }
+    }
+
+    fn step_array_frame(
+        &mut self,
+        mut thread: SchemaThread,
+        b: u8,
+        out: &mut Vec<(SchemaThread, Vec<OneOfMarker>)>,
+    ) {
+        let Some(JsonFrame::Array { node, count, stage }) = thread.stack.last_mut() else {
+            return;
+        };
+        let node = *node;
+        let (min_items, max_items, items, prefix_items, items_after_prefix) = match node {
+            None => (0usize, None, None, &[][..], true),
+            Some(n) => match self.program.node(n) {
+                SchemaNode::Array {
+                    min_items,
+                    max_items,
+                    items,
+                    prefix_items,
+                    items_after_prefix,
+                } => (
+                    *min_items,
+                    *max_items,
+                    *items,
+                    prefix_items.as_slice(),
+                    *items_after_prefix,
+                ),
+                _ => return,
+            },
+        };
+        if is_json_ws(b) {
+            out.push((thread, Vec::new()));
+            return;
+        }
+        match stage {
+            ArrayStage::AfterOpen => {
+                if b == b']' && *count >= min_items {
+                    let popped = pop_completed_frame(&mut thread);
+                    out.push((thread, popped));
                     return;
                 }
-                // Delimiter ends number only if complete and matching any `exact_choices`.
-                if stage.is_complete() && number_matches_exact(buf, exact_choices.as_deref()) {
+                if array_can_add_element(*count, max_items, prefix_items.len(), items_after_prefix)
+                {
+                    let elem_node = array_element_node(*count, items, prefix_items);
+                    *count += 1;
+                    *stage = ArrayStage::AfterValue;
+                    thread.expect_value_ws = Some(elem_node);
+                    let mut expanded = Vec::new();
+                    self.expand_expect_value(&thread, &mut expanded);
+                    for exp in expanded {
+                        self.step_body_byte(exp, b, out);
+                    }
+                }
+            }
+            ArrayStage::AfterValue => {
+                if b == b']' && *count >= min_items {
                     let popped = pop_completed_frame(&mut thread);
-                    if !popped.is_empty() {
-                        // Defer delimiter byte step on popped parent? First keep popped markers and step!
-                        let mut sub = Vec::new();
-                        self.step_body_byte(thread, b, &mut sub);
-                        for (t, mut inner_pop) in sub {
-                            let mut combined = popped.clone();
-                            combined.append(&mut inner_pop);
-                            out.push((t, combined));
-                        }
-                    } else {
-                        self.step_body_byte(thread, b, out);
+                    out.push((thread, popped));
+                    return;
+                }
+                if b == b','
+                    && array_can_add_element(
+                        *count,
+                        max_items,
+                        prefix_items.len(),
+                        items_after_prefix,
+                    )
+                {
+                    *stage = ArrayStage::Comma;
+                    out.push((thread, Vec::new()));
+                }
+            }
+            ArrayStage::Comma => {
+                if array_can_add_element(*count, max_items, prefix_items.len(), items_after_prefix)
+                {
+                    let elem_node = array_element_node(*count, items, prefix_items);
+                    *count += 1;
+                    *stage = ArrayStage::AfterValue;
+                    thread.expect_value_ws = Some(elem_node);
+                    let mut expanded = Vec::new();
+                    self.expand_expect_value(&thread, &mut expanded);
+                    for exp in expanded {
+                        self.step_body_byte(exp, b, out);
                     }
                 }
             }
-            JsonFrame::Array { node, count, stage } => {
-                let node = *node;
-                let (min_items, max_items, items, prefix_items, items_after_prefix) = match node {
-                    None => (0usize, None, None, &[][..], true),
-                    Some(n) => match self.program.node(n) {
-                        SchemaNode::Array {
-                            min_items,
-                            max_items,
-                            items,
-                            prefix_items,
-                            items_after_prefix,
-                        } => (
-                            *min_items,
-                            *max_items,
-                            *items,
-                            prefix_items.as_slice(),
-                            *items_after_prefix,
-                        ),
-                        _ => return,
-                    },
+        }
+    }
+
+    fn step_object_frame(
+        &mut self,
+        mut thread: SchemaThread,
+        b: u8,
+        out: &mut Vec<(SchemaThread, Vec<OneOfMarker>)>,
+    ) {
+        let Some(JsonFrame::Object {
+            node,
+            seen_props,
+            seen_extra_keys,
+            stage,
+        }) = thread.stack.last_mut()
+        else {
+            return;
+        };
+        let node = *node;
+        let (properties, required, additional) = match node {
+            None => (&[][..], &[][..], &AdditionalProps::AllowAny),
+            Some(n) => match self.program.node(n) {
+                SchemaNode::Object {
+                    properties,
+                    required,
+                    additional,
+                } => (properties.as_slice(), required.as_slice(), additional),
+                _ => return,
+            },
+        };
+
+        if matches!(stage, ObjStage::InKey { .. }) {
+            Self::step_object_in_key(thread, b, properties, required, additional, out);
+            return;
+        }
+        if is_json_ws(b) {
+            out.push((thread, Vec::new()));
+            return;
+        }
+
+        let all_required_seen =
+            object_all_required_seen(properties, required, seen_props, seen_extra_keys);
+        let more_keys_allowed =
+            *additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
+
+        match stage {
+            ObjStage::AfterOpen | ObjStage::AfterValue if b == b'}' && all_required_seen => {
+                let popped = pop_completed_frame(&mut thread);
+                out.push((thread, popped));
+            }
+            ObjStage::AfterOpen | ObjStage::AfterComma if b == b'"' && more_keys_allowed => {
+                *stage = ObjStage::InKey {
+                    bytes: Vec::new(),
+                    escape: StrEscape::None,
+                    utf8: Utf8Step::Ready,
+                    raw_utf8_buf: [0; 4],
+                    raw_utf8_len: 0,
                 };
-                match stage {
-                    ArrayStage::AfterOpen => {
-                        if is_json_ws(b) {
-                            out.push((thread, Vec::new()));
-                            return;
-                        }
-                        if b == b']' && *count >= min_items {
-                            let popped = pop_completed_frame(&mut thread);
-                            out.push((thread, popped));
-                            return;
-                        }
-                        if array_can_add_element(
-                            *count,
-                            max_items,
-                            prefix_items.len(),
-                            items_after_prefix,
-                        ) {
-                            let elem_node = array_element_node(*count, items, prefix_items);
-                            *count += 1;
-                            *stage = ArrayStage::AfterValue;
-                            thread.expect_value_ws = Some(elem_node);
-                            let mut expanded = Vec::new();
-                            self.expand_expect_value(&thread, &mut expanded);
-                            for exp in expanded {
-                                self.step_body_byte(exp, b, out);
-                            }
-                        }
-                    }
-                    ArrayStage::AfterValue => {
-                        if is_json_ws(b) {
-                            out.push((thread, Vec::new()));
-                            return;
-                        }
-                        if b == b']' && *count >= min_items {
-                            let popped = pop_completed_frame(&mut thread);
-                            out.push((thread, popped));
-                            return;
-                        }
-                        if b == b','
-                            && array_can_add_element(
-                                *count,
-                                max_items,
-                                prefix_items.len(),
-                                items_after_prefix,
-                            )
-                        {
-                            *stage = ArrayStage::Comma;
-                            out.push((thread, Vec::new()));
-                        }
-                    }
-                    ArrayStage::Comma => {
-                        if is_json_ws(b) {
-                            out.push((thread, Vec::new()));
-                            return;
-                        }
-                        if array_can_add_element(
-                            *count,
-                            max_items,
-                            prefix_items.len(),
-                            items_after_prefix,
-                        ) {
-                            let elem_node = array_element_node(*count, items, prefix_items);
-                            *count += 1;
-                            *stage = ArrayStage::AfterValue;
-                            thread.expect_value_ws = Some(elem_node);
-                            let mut expanded = Vec::new();
-                            self.expand_expect_value(&thread, &mut expanded);
-                            for exp in expanded {
-                                self.step_body_byte(exp, b, out);
-                            }
-                        }
-                    }
-                }
+                out.push((thread, Vec::new()));
             }
-            JsonFrame::Object {
-                node,
-                seen_props,
-                seen_extra_keys,
-                stage,
+            ObjStage::AfterKey {
+                prop_match,
+                is_extra: _,
+                required_extra_name,
+            } if b == b':' => {
+                *stage = ObjStage::AfterColon {
+                    prop_match: *prop_match,
+                    required_extra_name: required_extra_name.clone(),
+                };
+                out.push((thread, Vec::new()));
+            }
+            ObjStage::AfterColon {
+                prop_match,
+                required_extra_name: _,
             } => {
-                let node = *node;
-                let (properties, required, additional) = match node {
-                    None => (&[][..], &[][..], &AdditionalProps::AllowAny),
-                    Some(n) => match self.program.node(n) {
-                        SchemaNode::Object {
-                            properties,
-                            required,
-                            additional,
-                        } => (properties.as_slice(), required.as_slice(), additional),
-                        _ => return,
+                let val_node = match prop_match {
+                    Some(idx) => Some(properties[*idx].1),
+                    None => match additional {
+                        AdditionalProps::AllowAny => None,
+                        AdditionalProps::Schema(s) => Some(*s),
+                        AdditionalProps::Forbid => return,
                     },
                 };
-
-                let all_required_seen =
-                    object_all_required_seen(properties, required, seen_props, seen_extra_keys);
-                let more_keys_allowed =
-                    *additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
-
-                match stage {
-                    ObjStage::AfterOpen => {
-                        if is_json_ws(b) {
-                            out.push((thread, Vec::new()));
-                            return;
-                        }
-                        if b == b'}' && all_required_seen {
-                            let popped = pop_completed_frame(&mut thread);
-                            out.push((thread, popped));
-                            return;
-                        }
-                        if b == b'"' && more_keys_allowed {
-                            *stage = ObjStage::InKey {
-                                bytes: Vec::new(),
-                                escape: StrEscape::None,
-                                utf8: Utf8Step::Ready,
-                                raw_utf8_buf: [0; 4],
-                                raw_utf8_len: 0,
-                            };
-                            out.push((thread, Vec::new()));
-                        }
-                    }
-                    ObjStage::AfterComma => {
-                        if is_json_ws(b) {
-                            out.push((thread, Vec::new()));
-                            return;
-                        }
-                        if b == b'"' && more_keys_allowed {
-                            *stage = ObjStage::InKey {
-                                bytes: Vec::new(),
-                                escape: StrEscape::None,
-                                utf8: Utf8Step::Ready,
-                                raw_utf8_buf: [0; 4],
-                                raw_utf8_len: 0,
-                            };
-                            out.push((thread, Vec::new()));
-                        }
-                    }
-                    ObjStage::InKey {
-                        bytes: key_bytes,
-                        escape,
-                        utf8,
-                        raw_utf8_buf,
-                        raw_utf8_len,
-                    } => {
-                        let key_ok = step_object_key_byte(
-                            b,
-                            key_bytes,
-                            escape,
-                            utf8,
-                            raw_utf8_buf,
-                            raw_utf8_len,
-                            properties,
-                            seen_props,
-                            seen_extra_keys,
-                            additional,
-                        );
-                        match key_ok {
-                            Some(false) => {
-                                out.push((thread, Vec::new()));
-                            }
-                            Some(true) => {
-                                let finished_key = String::from_utf8(key_bytes.clone()).ok();
-                                let Some(key_str) = finished_key else {
-                                    return;
-                                };
-                                if let Some(prop_idx) =
-                                    properties.iter().position(|(name, _)| *name == key_str)
-                                {
-                                    if seen_props[prop_idx] {
-                                        return;
-                                    }
-                                    seen_props[prop_idx] = true;
-                                    *stage = ObjStage::AfterKey {
-                                        prop_match: Some(prop_idx),
-                                        is_extra: false,
-                                        required_extra_name: None,
-                                    };
-                                    out.push((thread, Vec::new()));
-                                } else if *additional != AdditionalProps::Forbid
-                                    && !seen_extra_keys.contains(&key_str)
-                                {
-                                    let req_extra = required
-                                        .iter()
-                                        .any(|r| r == &key_str)
-                                        .then_some(key_str.clone());
-                                    seen_extra_keys.insert(key_str);
-                                    *stage = ObjStage::AfterKey {
-                                        prop_match: None,
-                                        is_extra: true,
-                                        required_extra_name: req_extra,
-                                    };
-                                    out.push((thread, Vec::new()));
-                                }
-                            }
-                            None => {}
-                        }
-                    }
-                    ObjStage::AfterKey {
-                        prop_match,
-                        is_extra: _,
-                        required_extra_name,
-                    } => {
-                        if is_json_ws(b) {
-                            out.push((thread, Vec::new()));
-                            return;
-                        }
-                        if b == b':' {
-                            *stage = ObjStage::AfterColon {
-                                prop_match: *prop_match,
-                                required_extra_name: required_extra_name.clone(),
-                            };
-                            out.push((thread, Vec::new()));
-                        }
-                    }
-                    ObjStage::AfterColon {
-                        prop_match,
-                        required_extra_name: _,
-                    } => {
-                        if is_json_ws(b) {
-                            out.push((thread, Vec::new()));
-                            return;
-                        }
-                        let val_node = match prop_match {
-                            Some(idx) => Some(properties[*idx].1),
-                            None => match additional {
-                                AdditionalProps::AllowAny => None,
-                                AdditionalProps::Schema(s) => Some(*s),
-                                AdditionalProps::Forbid => return,
-                            },
-                        };
-                        *stage = ObjStage::AfterValue;
-                        thread.expect_value_ws = Some(val_node);
-                        let mut expanded = Vec::new();
-                        self.expand_expect_value(&thread, &mut expanded);
-                        for exp in expanded {
-                            self.step_body_byte(exp, b, out);
-                        }
-                    }
-                    ObjStage::AfterValue => {
-                        if is_json_ws(b) {
-                            out.push((thread, Vec::new()));
-                            return;
-                        }
-                        if b == b'}' && all_required_seen {
-                            let popped = pop_completed_frame(&mut thread);
-                            out.push((thread, popped));
-                            return;
-                        }
-                        if b == b',' && more_keys_allowed {
-                            *stage = ObjStage::AfterComma;
-                            out.push((thread, Vec::new()));
-                        }
-                    }
+                *stage = ObjStage::AfterValue;
+                thread.expect_value_ws = Some(val_node);
+                let mut expanded = Vec::new();
+                self.expand_expect_value(&thread, &mut expanded);
+                for exp in expanded {
+                    self.step_body_byte(exp, b, out);
                 }
             }
+            ObjStage::AfterValue if b == b',' && more_keys_allowed => {
+                *stage = ObjStage::AfterComma;
+                out.push((thread, Vec::new()));
+            }
+            _ => {}
+        }
+    }
+
+    fn step_object_in_key(
+        mut thread: SchemaThread,
+        b: u8,
+        properties: &[(String, usize)],
+        required: &[String],
+        additional: &AdditionalProps,
+        out: &mut Vec<(SchemaThread, Vec<OneOfMarker>)>,
+    ) {
+        let Some(JsonFrame::Object {
+            seen_props,
+            seen_extra_keys,
+            stage,
+            ..
+        }) = thread.stack.last_mut()
+        else {
+            return;
+        };
+        let ObjStage::InKey {
+            bytes: key_bytes,
+            escape,
+            utf8,
+            raw_utf8_buf,
+            raw_utf8_len,
+        } = stage
+        else {
+            return;
+        };
+        let key_ok = step_object_key_byte(
+            b,
+            key_bytes,
+            escape,
+            utf8,
+            raw_utf8_buf,
+            raw_utf8_len,
+            properties,
+            seen_props,
+            seen_extra_keys,
+            additional,
+        );
+        match key_ok {
+            Some(false) => {
+                out.push((thread, Vec::new()));
+            }
+            Some(true) => {
+                let Some(key_str) = String::from_utf8(key_bytes.clone()).ok() else {
+                    return;
+                };
+                if let Some(prop_idx) = properties.iter().position(|(name, _)| *name == key_str) {
+                    if seen_props[prop_idx] {
+                        return;
+                    }
+                    seen_props[prop_idx] = true;
+                    *stage = ObjStage::AfterKey {
+                        prop_match: Some(prop_idx),
+                        is_extra: false,
+                        required_extra_name: None,
+                    };
+                    out.push((thread, Vec::new()));
+                } else if *additional != AdditionalProps::Forbid
+                    && !seen_extra_keys.contains(&key_str)
+                {
+                    let req_extra = required
+                        .iter()
+                        .any(|r| r == &key_str)
+                        .then_some(key_str.clone());
+                    seen_extra_keys.insert(key_str);
+                    *stage = ObjStage::AfterKey {
+                        prop_match: None,
+                        is_extra: true,
+                        required_extra_name: req_extra,
+                    };
+                    out.push((thread, Vec::new()));
+                }
+            }
+            None => {}
         }
     }
 
