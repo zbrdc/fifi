@@ -793,6 +793,69 @@ extern "C" int inference_cuda_mamba_residual_fast_launch(
 
 namespace {
 
+constexpr size_t kConvTileT = 16;
+constexpr int kGrpWarps = 8;
+constexpr int kGrpThreads = kGrpWarps * kWarp;
+constexpr int kSsmTileT = 8;
+
+/* 2D-tiled k=4 causal depthwise conv1d prefill: breaks the n_rows serial chain into
+ * independent kConvTileT-row tiles using proj halo rows (full SM occupancy, coalesced). */
+__global__ void conv1d_prefill_k4_tiled_kernel(
+    float *__restrict__ conv_state,
+    const float *__restrict__ proj,
+    const float *__restrict__ weight,
+    const float *__restrict__ bias,
+    float *__restrict__ conv_out,
+    unsigned int *__restrict__ nonfinite,
+    size_t n_rows, size_t conv_dim, size_t inner_size, size_t proj_dim) {
+    const size_t ch = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (ch >= conv_dim) return;
+    const size_t t0 = static_cast<size_t>(blockIdx.y) * kConvTileT;
+    if (t0 >= n_rows) return;
+    const size_t t1 = (t0 + kConvTileT < n_rows) ? (t0 + kConvTileT) : n_rows;
+
+    const size_t base = ch * 4;
+    float s0, s1, s2, s3;
+    if (t0 == 0) {
+        s0 = conv_state[base + 0];
+        s1 = conv_state[base + 1];
+        s2 = conv_state[base + 2];
+        s3 = conv_state[base + 3];
+    } else {
+        /* t0 >= kConvTileT = 16 >= 3, so all 3 halo rows live in proj (no conv_state read). */
+        s0 = 0.0f;
+        s1 = proj[(t0 - 3) * proj_dim + inner_size + ch];
+        s2 = proj[(t0 - 2) * proj_dim + inner_size + ch];
+        s3 = proj[(t0 - 1) * proj_dim + inner_size + ch];
+    }
+    const float w0 = weight[base + 0];
+    const float w1 = weight[base + 1];
+    const float w2 = weight[base + 2];
+    const float w3 = weight[base + 3];
+    const float b = bias[ch];
+    bool bad = false;
+    for (size_t t = t0; t < t1; ++t) {
+        const float x = proj[t * proj_dim + inner_size + ch];
+        s0 = s1;
+        s1 = s2;
+        s2 = s3;
+        s3 = x;
+        const float sum = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, fmaf(s3, w3, b))));
+        const float val = silu_device(sum);
+        if (!isfinite(val))
+            bad = true;
+        else
+            conv_out[t * conv_dim + ch] = val;
+    }
+    if (t1 == n_rows) {
+        conv_state[base + 0] = s0;
+        conv_state[base + 1] = s1;
+        conv_state[base + 2] = s2;
+        conv_state[base + 3] = s3;
+    }
+    if (bad) atomicOr(nonfinite, 1u);
+}
+
 __global__ void conv1d_prefill_k4_kernel(
     float *__restrict__ conv_state,
     const float *__restrict__ proj,
@@ -970,6 +1033,191 @@ __global__ void ssm_prefill_reg_kernel(
     }
 }
 
+/* Group-shared B/C tiled Mamba-2 prefill: 1 CTA per (group, p), up to kGrpWarps heads
+ * share coalesced float4 B/C tiles in __shared__ memory (eliminates heads_per_group-way
+ * global B/C re-reads while keeping ssm_state strictly in float4 registers). */
+template <int kVec4PerLane, bool kFuseGate>
+__global__ void ssm_prefill_grp_shared_kernel(
+    float *__restrict__ ssm_state,
+    const float *__restrict__ conv_out,
+    const float *__restrict__ proj,
+    const float *__restrict__ dt_bias,
+    const float *__restrict__ a_log,
+    const float *__restrict__ d,
+    float *__restrict__ out,
+    unsigned int *__restrict__ nonfinite,
+    size_t n_rows, size_t num_heads, size_t head_dim, size_t n_groups,
+    size_t inner_size, size_t conv_dim, size_t proj_dim,
+    float time_step_min) {
+    constexpr int kVec4s = kVec4PerLane * kWarp;
+    constexpr size_t kStateSize = static_cast<size_t>(kVec4s) * 4u;
+    __shared__ float4 b_sh[kSsmTileT][kVec4s];
+    __shared__ float4 c_sh[kSsmTileT][kVec4s];
+
+    const unsigned tx = threadIdx.x;
+    const unsigned lane = tx & 31u;
+    const unsigned warp = tx >> 5;
+    const size_t heads_per_group = num_heads / n_groups;
+    const size_t group = static_cast<size_t>(blockIdx.x) / head_dim;
+    const size_t p = static_cast<size_t>(blockIdx.x) % head_dim;
+    const size_t grouped = n_groups * kStateSize;
+    const size_t b_col = inner_size + group * kStateSize;
+    const size_t c_col = inner_size + grouped + group * kStateSize;
+
+    const bool active = warp < heads_per_group;
+    const size_t h = group * heads_per_group + warp;
+    const size_t row = h * head_dim + p;
+    const size_t dt_col = inner_size + conv_dim + h;
+
+    float4 *s4 = active ? reinterpret_cast<float4 *>(ssm_state + row * kStateSize) : nullptr;
+    float4 st[kVec4PerLane];
+    float dt_b = 0.0f;
+    float a_neg = 0.0f;
+    float dh = 0.0f;
+    if (active) {
+        #pragma unroll
+        for (int k = 0; k < kVec4PerLane; ++k) st[k] = s4[lane + k * kWarp];
+        if (lane == 0) {
+            dt_b = dt_bias[h];
+            a_neg = -expf(a_log[h]);
+            dh = d[h];
+        }
+        dt_b = __shfl_sync(0xffffffffu, dt_b, 0);
+        a_neg = __shfl_sync(0xffffffffu, a_neg, 0);
+        dh = __shfl_sync(0xffffffffu, dh, 0);
+    }
+
+    bool bad = false;
+    for (size_t t0 = 0; t0 < n_rows; t0 += kSsmTileT) {
+        const size_t chunk = (t0 + kSsmTileT < n_rows) ? kSsmTileT : (n_rows - t0);
+        const int total_vec = static_cast<int>(chunk) * kVec4s;
+        for (int i = static_cast<int>(tx); i < total_vec; i += kGrpThreads) {
+            const int ti = i / kVec4s;
+            const int vi = i - ti * kVec4s;
+            const float *c_row = conv_out + (t0 + static_cast<size_t>(ti)) * conv_dim;
+            b_sh[ti][vi] = reinterpret_cast<const float4 *>(c_row + b_col)[vi];
+            c_sh[ti][vi] = reinterpret_cast<const float4 *>(c_row + c_col)[vi];
+        }
+        __syncthreads();
+
+        if (active) {
+            for (size_t ti = 0; ti < chunk; ++ti) {
+                const size_t t = t0 + ti;
+                const float *c_row = conv_out + t * conv_dim;
+                const float *p_row = proj + t * proj_dim;
+                float step = 0.0f;
+                float decay = 0.0f;
+                float xi = 0.0f;
+                if (lane == 0) {
+                    const float raw = p_row[dt_col] + dt_b;
+                    const float sp = raw > 20.0f ? raw : logf(1.0f + expf(raw));
+                    step = fmaxf(sp, time_step_min);
+                    decay = expf(step * a_neg);
+                    xi = c_row[row];
+                }
+                step = __shfl_sync(0xffffffffu, step, 0);
+                decay = __shfl_sync(0xffffffffu, decay, 0);
+                xi = __shfl_sync(0xffffffffu, xi, 0);
+                const float step_xi = step * xi;
+
+                float y = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < kVec4PerLane; ++k) {
+                    const int vi = static_cast<int>(lane) + k * kWarp;
+                    const float4 bv = b_sh[ti][vi];
+                    const float4 cv = c_sh[ti][vi];
+                    st[k].x = fmaf(st[k].x, decay, step_xi * bv.x);
+                    st[k].y = fmaf(st[k].y, decay, step_xi * bv.y);
+                    st[k].z = fmaf(st[k].z, decay, step_xi * bv.z);
+                    st[k].w = fmaf(st[k].w, decay, step_xi * bv.w);
+                    y = fmaf(st[k].x, cv.x, y);
+                    y = fmaf(st[k].y, cv.y, y);
+                    y = fmaf(st[k].z, cv.z, y);
+                    y = fmaf(st[k].w, cv.w, y);
+                }
+                y = warp_sum(y);
+                if (lane == 0) {
+                    float val = fmaf(dh, xi, y);
+                    if (kFuseGate) val *= silu_device(p_row[row]);
+                    if (!isfinite(val))
+                        bad = true;
+                    else
+                        out[t * inner_size + row] = val;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (active) {
+        #pragma unroll
+        for (int k = 0; k < kVec4PerLane; ++k) s4[lane + k * kWarp] = st[k];
+        if (bad) atomicOr(nonfinite, 1u);
+    }
+}
+
+template <bool kApplyGate>
+__global__ void gated_norm_prefill_reg_kernel(
+    const float *scan,
+    const float *__restrict__ proj,
+    const float *__restrict__ weight,
+    float *out,
+    unsigned int *__restrict__ nonfinite,
+    size_t inner_size, size_t group_size, size_t proj_dim, float eps) {
+    /* group_size <= kFastThreads * 4 = 512: hold values in registers, single HBM write. */
+    __shared__ float warp_sums[kFastWarps];
+    const size_t g = blockIdx.x;
+    const size_t t = blockIdx.y;
+    const size_t col_base = g * group_size;
+    const float *s = scan + t * inner_size + col_base;
+    const float *gt = kApplyGate ? (proj + t * proj_dim + col_base) : nullptr;
+    const float *w = weight + col_base;
+    float *o = out + t * inner_size + col_base;
+
+    float vals[4];
+    float local = 0.0f;
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const size_t i = static_cast<size_t>(threadIdx.x) + static_cast<size_t>(r) * kFastThreads;
+        if (i < group_size) {
+            const float v = kApplyGate ? (s[i] * silu_device(gt[i])) : s[i];
+            vals[r] = v;
+            local = fmaf(v, v, local);
+        } else {
+            vals[r] = 0.0f;
+        }
+    }
+    local = warp_sum(local);
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
+    if (lane == 0) warp_sums[warp] = local;
+    __syncthreads();
+
+    if (warp == 0) {
+        float total_sq = (lane < kFastWarps) ? warp_sums[lane] : 0.0f;
+        total_sq = warp_sum(total_sq);
+        if (lane == 0) {
+            warp_sums[0] = __frsqrt_rn(total_sq / static_cast<float>(group_size) + eps);
+        }
+    }
+    __syncthreads();
+
+    const float scale = warp_sums[0];
+    bool bad = false;
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const size_t i = static_cast<size_t>(threadIdx.x) + static_cast<size_t>(r) * kFastThreads;
+        if (i < group_size) {
+            const float val = (vals[r] * scale) * w[i];
+            if (!isfinite(val))
+                bad = true;
+            else
+                o[i] = val;
+        }
+    }
+    if (bad) atomicOr(nonfinite, 1u);
+}
+
 template <bool kApplyGate>
 __global__ void gated_norm_prefill_kernel(
     const float *scan,
@@ -1069,9 +1317,17 @@ extern "C" int inference_cuda_mamba_conv1d_prefill_launch(
             return static_cast<int>(sticky);
         cudaStream_t s = static_cast<cudaStream_t>(stream);
         if (conv_kernel == 4) {
-            conv1d_prefill_k4_kernel<<<grid_for(conv_dim), kStepThreads, 0, s>>>(
-                conv_state, proj, weight, bias, conv_out, nonfinite,
-                n_rows, conv_dim, inner_size, proj_dim);
+            const size_t ty_blocks = (n_rows + kConvTileT - 1) / kConvTileT;
+            if (n_rows > 1 && ty_blocks <= 65535) {
+                const dim3 grid(grid_for(conv_dim), static_cast<unsigned>(ty_blocks));
+                conv1d_prefill_k4_tiled_kernel<<<grid, kStepThreads, 0, s>>>(
+                    conv_state, proj, weight, bias, conv_out, nonfinite,
+                    n_rows, conv_dim, inner_size, proj_dim);
+            } else {
+                conv1d_prefill_k4_kernel<<<grid_for(conv_dim), kStepThreads, 0, s>>>(
+                    conv_state, proj, weight, bias, conv_out, nonfinite,
+                    n_rows, conv_dim, inner_size, proj_dim);
+            }
         } else {
             conv1d_prefill_kernel<<<grid_for(conv_dim), kStepThreads, 0, s>>>(
                 conv_state, proj, weight, bias, conv_out, nonfinite,
@@ -1156,28 +1412,57 @@ extern "C" int inference_cuda_mamba_ssm_prefill_launch(
         if (sticky != cudaSuccess && sticky_prior(sticky, out_stage))
             return static_cast<int>(sticky);
         cudaStream_t s = static_cast<cudaStream_t>(stream);
-        const unsigned grid = ssm_fast_grid(inner_size);
         const bool fg = (fuse_gate != 0);
-        if (state_size == 128 && fg) {
-            ssm_prefill_reg_kernel<1, true><<<grid, kFastThreads, 0, s>>>(
-                ssm_state, conv_out, proj, dt_bias, a_log, d, out, nonfinite,
-                n_rows, num_heads, head_dim, n_groups,
-                inner_size, conv_dim, proj_dim, time_step_min);
-        } else if (state_size == 128) {
-            ssm_prefill_reg_kernel<1, false><<<grid, kFastThreads, 0, s>>>(
-                ssm_state, conv_out, proj, dt_bias, a_log, d, out, nonfinite,
-                n_rows, num_heads, head_dim, n_groups,
-                inner_size, conv_dim, proj_dim, time_step_min);
-        } else if (fg) {
-            ssm_prefill_reg_kernel<2, true><<<grid, kFastThreads, 0, s>>>(
-                ssm_state, conv_out, proj, dt_bias, a_log, d, out, nonfinite,
-                n_rows, num_heads, head_dim, n_groups,
-                inner_size, conv_dim, proj_dim, time_step_min);
+        const size_t heads_per_group = num_heads / n_groups;
+        const size_t grp_grid = n_groups * head_dim;
+        const bool use_grp_shared = (heads_per_group >= 2 && heads_per_group <= kGrpWarps &&
+                                     grp_grid >= 64 && grp_grid <= 65535);
+        if (use_grp_shared) {
+            const unsigned ggrid = static_cast<unsigned>(grp_grid);
+            if (state_size == 128 && fg) {
+                ssm_prefill_grp_shared_kernel<1, true><<<ggrid, kGrpThreads, 0, s>>>(
+                    ssm_state, conv_out, proj, dt_bias, a_log, d, out, nonfinite,
+                    n_rows, num_heads, head_dim, n_groups,
+                    inner_size, conv_dim, proj_dim, time_step_min);
+            } else if (state_size == 128) {
+                ssm_prefill_grp_shared_kernel<1, false><<<ggrid, kGrpThreads, 0, s>>>(
+                    ssm_state, conv_out, proj, dt_bias, a_log, d, out, nonfinite,
+                    n_rows, num_heads, head_dim, n_groups,
+                    inner_size, conv_dim, proj_dim, time_step_min);
+            } else if (fg) {
+                ssm_prefill_grp_shared_kernel<2, true><<<ggrid, kGrpThreads, 0, s>>>(
+                    ssm_state, conv_out, proj, dt_bias, a_log, d, out, nonfinite,
+                    n_rows, num_heads, head_dim, n_groups,
+                    inner_size, conv_dim, proj_dim, time_step_min);
+            } else {
+                ssm_prefill_grp_shared_kernel<2, false><<<ggrid, kGrpThreads, 0, s>>>(
+                    ssm_state, conv_out, proj, dt_bias, a_log, d, out, nonfinite,
+                    n_rows, num_heads, head_dim, n_groups,
+                    inner_size, conv_dim, proj_dim, time_step_min);
+            }
         } else {
-            ssm_prefill_reg_kernel<2, false><<<grid, kFastThreads, 0, s>>>(
-                ssm_state, conv_out, proj, dt_bias, a_log, d, out, nonfinite,
-                n_rows, num_heads, head_dim, n_groups,
-                inner_size, conv_dim, proj_dim, time_step_min);
+            const unsigned grid = ssm_fast_grid(inner_size);
+            if (state_size == 128 && fg) {
+                ssm_prefill_reg_kernel<1, true><<<grid, kFastThreads, 0, s>>>(
+                    ssm_state, conv_out, proj, dt_bias, a_log, d, out, nonfinite,
+                    n_rows, num_heads, head_dim, n_groups,
+                    inner_size, conv_dim, proj_dim, time_step_min);
+            } else if (state_size == 128) {
+                ssm_prefill_reg_kernel<1, false><<<grid, kFastThreads, 0, s>>>(
+                    ssm_state, conv_out, proj, dt_bias, a_log, d, out, nonfinite,
+                    n_rows, num_heads, head_dim, n_groups,
+                    inner_size, conv_dim, proj_dim, time_step_min);
+            } else if (fg) {
+                ssm_prefill_reg_kernel<2, true><<<grid, kFastThreads, 0, s>>>(
+                    ssm_state, conv_out, proj, dt_bias, a_log, d, out, nonfinite,
+                    n_rows, num_heads, head_dim, n_groups,
+                    inner_size, conv_dim, proj_dim, time_step_min);
+            } else {
+                ssm_prefill_reg_kernel<2, false><<<grid, kFastThreads, 0, s>>>(
+                    ssm_state, conv_out, proj, dt_bias, a_log, d, out, nonfinite,
+                    n_rows, num_heads, head_dim, n_groups,
+                    inner_size, conv_dim, proj_dim, time_step_min);
+            }
         }
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
@@ -1233,7 +1518,17 @@ extern "C" int inference_cuda_mamba_gated_norm_prefill_launch(
         cudaStream_t s = static_cast<cudaStream_t>(stream);
         const dim3 grid(static_cast<unsigned>(inner_size / group_size),
                         static_cast<unsigned>(n_rows));
-        if (ag) {
+        if (group_size <= static_cast<size_t>(kFastThreads) * 4u) {
+            if (ag) {
+                gated_norm_prefill_reg_kernel<true><<<grid, kFastThreads, 0, s>>>(
+                    scan, proj, weight, out, nonfinite,
+                    inner_size, group_size, proj_dim, eps);
+            } else {
+                gated_norm_prefill_reg_kernel<false><<<grid, kFastThreads, 0, s>>>(
+                    scan, nullptr, weight, out, nonfinite,
+                    inner_size, group_size, proj_dim, eps);
+            }
+        } else if (ag) {
             gated_norm_prefill_kernel<true><<<grid, kFastThreads, 0, s>>>(
                 scan, proj, weight, out, nonfinite,
                 inner_size, group_size, proj_dim, eps);
