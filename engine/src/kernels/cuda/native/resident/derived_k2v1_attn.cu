@@ -3101,12 +3101,22 @@ __global__ void derived_v_shape_sigma_k(VShapeArgs a) {
 }
 
 /* Transforms, quantizes, and bit-packs FP16 K/V rows directly into device u32 code words,
- * eliminating the packed-code H2D upload and host KV mirror. Matches kvq_codec::{encode,pack_rows}. */
-__global__ void derived_kv_encode_pack_k(KvPackArgs a) {
-    const int r = (int)blockIdx.x;
+ * eliminating the packed-code H2D upload and host KV mirror. Matches kvq_codec::{encode,pack_rows}.
+ * Processes kKvPackTileRows rows per block so each coalesced fwd_h load is reused 16x across rows
+ * while metadata validation and bit-packing execute once per tile / in parallel via smem. */
+constexpr int kKvPackTileRows = 16;
+
+template <int kDimMax, int kBlockThreads>
+__device__ __forceinline__ void derived_kv_encode_pack_impl(KvPackArgs a) {
+    constexpr int kPackWarps = kBlockThreads / kWarp;
+    constexpr int kMaxDataWords = (kDimMax * 8 + 31) / 32;
+    const int r_base = (int)blockIdx.x * kKvPackTileRows;
     const int kvh = (int)blockIdx.y;
     const int hd = a.head_dim;
     const int tid = (int)threadIdx.x;
+    const int r_cnt = min(kKvPackTileRows, a.n_rows - r_base);
+    if (r_cnt <= 0) return;
+
     const size_t stride = (size_t)a.n_kv_head * (size_t)hd;
     const size_t h_off = (size_t)kvh * (size_t)hd;
     const float *mu_h = a.mu + h_off;
@@ -3115,120 +3125,213 @@ __global__ void derived_kv_encode_pack_k(KvPackArgs a) {
     const uint8_t *bits_h = a.bits + h_off;
     const uint16_t *perm_h = a.perm + h_off;
 
-    __shared__ float sm_xc[kMaxDim];
-    __shared__ double sm_ss[8];
-    __shared__ float sm_g;
-    __shared__ signed char sm_code[kMaxDim];
+    __shared__ float sm_xc[kKvPackTileRows * kDimMax];
+    __shared__ double sm_ss[kKvPackTileRows * kPackWarps];
+    __shared__ float sm_g[kKvPackTileRows];
+    __shared__ float sm_mu[kDimMax];
+    __shared__ float sm_step[kDimMax];
+    __shared__ uint8_t sm_bits[kDimMax];
+    __shared__ uint16_t sm_perm[kDimMax];
+    __shared__ uint32_t sm_off[kDimMax];
+    __shared__ signed char sm_code[kDimMax];
+    __shared__ uint32_t sm_out[kMaxDataWords];
+    __shared__ int sm_fast_b4;
     int bad = 0;
 
     if (tid < hd) {
         const float mu_d = mu_h[tid];
-        const size_t row = ring_abs_row(a.first_row, r, a.cache_rows, a.ring_mode);
-        const float xv = __half2float(a.kv_cache[row * stride + h_off + (size_t)tid]);
-        if (!isfinite(mu_d) || !isfinite(xv)) bad = 1;
-        sm_xc[tid] = xv - mu_d;
+        const uint8_t b = bits_h[tid];
+        const uint16_t pc = perm_h[tid];
+        sm_mu[tid] = mu_d;
+        sm_bits[tid] = b;
+        sm_perm[tid] = pc;
+        if (!isfinite(mu_d) || b > 8u) {
+            bad = 1;
+            sm_step[tid] = 0.f;
+        } else if (b > 0u) {
+            const float st = step_h[tid];
+            if (!(st > 0.f) || !isfinite(st)) bad = 1;
+            sm_step[tid] = st;
+        } else {
+            sm_step[tid] = 0.f;
+        }
     }
-    __syncthreads();
+    float gden = 0.f;
+    if (a.is_v) {
+        gden = a.gain_den[kvh];
+        if (!(gden > 0.f) || !isfinite(gden)) bad = 1;
+    }
     if (__syncthreads_or(bad)) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
         return;
     }
 
-    float yc = 0.f;
-    if (tid < hd) {
-        for (int i = 0; i < hd; ++i) {
-            yc += sm_xc[i] * fwd_h[(size_t)i * (size_t)hd + (size_t)tid];
-        }
-        if (!isfinite(yc)) bad = 1;
-    }
-    if (a.is_v) {
-        const float gden = a.gain_den[kvh];
-        if (!(gden > 0.f) || !isfinite(gden)) bad = 1;
-        double part = (tid < hd) ? ((double)yc * (double)yc) : 0.0;
-        const int lane = tid & 31;
-        const int warp = tid >> 5;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) part += __shfl_down_sync(0xffffffffu, part, off);
-        if (lane == 0) sm_ss[warp] = part;
-        __syncthreads();
-        if (tid == 0) {
-            double ss = 0.0;
-#pragma unroll
-            for (int w = 0; w < 8; ++w) ss += sm_ss[w];
-            const float g = (gden > 0.f && isfinite(gden)) ? ((float)sqrt(ss / (double)gden) + 1e-8f) : 0.f;
-            if (!(g > 0.f) || !isfinite(g)) bad = 1;
-            sm_g = g;
-        }
-        __syncthreads();
-        if (tid < hd && sm_g > 0.f) yc /= sm_g;
-    }
-    if (tid < hd) {
-        const uint8_t b = bits_h[tid];
-        if (b > 8u) {
-            bad = 1;
-            sm_code[tid] = 0;
-        } else if (b == 0u) {
-            sm_code[tid] = 0;
-        } else {
-            const float st = step_h[tid];
-            if (!(st > 0.f) || !isfinite(st) || !isfinite(yc)) {
-                bad = 1;
-                sm_code[tid] = 0;
-            } else {
-                const float half = (float)(1u << (b - 1u));
-                float q = floorf(yc / st);
-                if (q < -half) q = -half;
-                if (q > half - 1.f) q = half - 1.f;
-                sm_code[tid] = (signed char)(int)q;
-            }
-        }
-    }
     if (tid == 0) {
-        int o = 0;
+        uint32_t o = 0u;
+        int fast_b4 = ((hd & 7) == 0) ? 1 : 0;
         for (int idx = 0; idx < hd; ++idx) {
-            const int pc = (int)perm_h[idx];
+            const int pc = (int)sm_perm[idx];
             if (pc < 0 || pc >= hd) {
                 bad = 1;
                 break;
             }
-            const int b = (int)bits_h[pc];
+            const int b = (int)sm_bits[pc];
             if (b < 0 || b > 8) {
                 bad = 1;
                 break;
             }
-            o += b;
+            if (b != 4 || pc != idx) fast_b4 = 0;
+            sm_off[idx] = o;
+            o += (uint32_t)b;
         }
-        const int need_words = (o + 31) / 32 + a.is_v;
+        const int need_words = (int)((o + 31u) / 32u) + a.is_v;
         if (need_words > a.row_words) bad = 1;
+        sm_fast_b4 = fast_b4;
+    }
+    if (tid < hd) {
+        const float mu_d = sm_mu[tid];
+        for (int rr = 0; rr < r_cnt; ++rr) {
+            const size_t row = ring_abs_row(a.first_row, r_base + rr, a.cache_rows, a.ring_mode);
+            const float xv = __half2float(a.kv_cache[row * stride + h_off + (size_t)tid]);
+            if (!isfinite(xv)) bad = 1;
+            sm_xc[rr * kDimMax + tid] = xv - mu_d;
+        }
     }
     if (__syncthreads_or(bad)) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
         return;
     }
-    uint32_t *out_row =
-        a.out_packed + ((size_t)kvh * (size_t)a.n_rows + (size_t)r) * (size_t)a.row_words;
-    for (int w = tid; w < a.row_words; w += 256) out_row[w] = 0u;
-    __syncthreads();
-    if (tid == 0) {
-        int o = 0;
-        for (int idx = 0; idx < hd; ++idx) {
-            const int pc = (int)perm_h[idx];
-            const int b = (int)bits_h[pc];
-            if (b == 0) continue;
-            const uint32_t u =
-                ((uint32_t)((int)sm_code[pc] + (1 << (b - 1)))) & ((1u << b) - 1u);
-            const int word = o >> 5;
-            const int shift = o & 31;
-            out_row[word] |= u << shift;
-            if (shift + b > 32) {
-                out_row[word + 1] |= u >> (32 - shift);
+
+    float yc[kKvPackTileRows];
+#pragma unroll
+    for (int rr = 0; rr < kKvPackTileRows; ++rr) yc[rr] = 0.f;
+    if (tid < hd) {
+        const float *fw_ptr = fwd_h + (size_t)tid;
+        if (r_cnt == kKvPackTileRows) {
+            for (int i = 0; i < hd; ++i) {
+                const float fw = fw_ptr[(size_t)i * (size_t)hd];
+#pragma unroll
+                for (int rr = 0; rr < kKvPackTileRows; ++rr) {
+                    yc[rr] = fmaf(sm_xc[rr * kDimMax + i], fw, yc[rr]);
+                }
             }
-            o += b;
+        } else {
+            for (int i = 0; i < hd; ++i) {
+                const float fw = fw_ptr[(size_t)i * (size_t)hd];
+#pragma unroll
+                for (int rr = 0; rr < kKvPackTileRows; ++rr) {
+                    if (rr < r_cnt) yc[rr] = fmaf(sm_xc[rr * kDimMax + i], fw, yc[rr]);
+                }
+            }
         }
-        if (a.is_v) {
-            out_row[a.row_words - 1] = (uint32_t)__half_as_ushort(__float2half_rn(sm_g));
+#pragma unroll
+        for (int rr = 0; rr < kKvPackTileRows; ++rr) {
+            if (rr < r_cnt && !isfinite(yc[rr])) bad = 1;
         }
     }
+
+    if (a.is_v) {
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+#pragma unroll
+        for (int rr = 0; rr < kKvPackTileRows; ++rr) {
+            if (rr < r_cnt) {
+                double part = (tid < hd) ? ((double)yc[rr] * (double)yc[rr]) : 0.0;
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) part += __shfl_down_sync(0xffffffffu, part, off);
+                if (lane == 0) sm_ss[rr * kPackWarps + warp] = part;
+            }
+        }
+        __syncthreads();
+        if (tid < r_cnt) {
+            double ss = 0.0;
+#pragma unroll
+            for (int w = 0; w < kPackWarps; ++w) ss += sm_ss[tid * kPackWarps + w];
+            const float g =
+                (gden > 0.f && isfinite(gden)) ? ((float)sqrt(ss / (double)gden) + 1e-8f) : 0.f;
+            if (!(g > 0.f) || !isfinite(g)) bad = 1;
+            sm_g[tid] = g;
+        }
+    }
+    if (__syncthreads_or(bad)) {
+        if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
+        return;
+    }
+
+    const int fast_b4 = sm_fast_b4;
+    const int write_words = a.is_v ? (a.row_words - 1) : a.row_words;
+    const int data_words = (write_words < kMaxDataWords) ? write_words : kMaxDataWords;
+    for (int rr = 0; rr < r_cnt; ++rr) {
+        if (rr > 0) __syncthreads();
+        if (tid < hd) {
+            const uint8_t b = sm_bits[tid];
+            if (b == 0u) {
+                sm_code[tid] = 0;
+            } else {
+                float y_rr = 0.f;
+#pragma unroll
+                for (int k = 0; k < kKvPackTileRows; ++k) {
+                    if (k == rr) y_rr = yc[k];
+                }
+                const float y = a.is_v ? (y_rr / sm_g[rr]) : y_rr;
+                const float half_rng = (float)(1u << (b - 1u));
+                float q = floorf(y / sm_step[tid]);
+                if (q < -half_rng) q = -half_rng;
+                if (q > half_rng - 1.f) q = half_rng - 1.f;
+                sm_code[tid] = (signed char)(int)q;
+            }
+        }
+        __syncthreads();
+        uint32_t *out_row =
+            a.out_packed + ((size_t)kvh * (size_t)a.n_rows + (size_t)(r_base + rr)) * (size_t)a.row_words;
+        if (fast_b4 != 0) {
+            const int n_b4_words = hd >> 3;
+            if (tid < n_b4_words) {
+                const int base = tid << 3;
+                uint32_t packed = 0u;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    const uint32_t u = ((uint32_t)((int)sm_code[base + k] + 8)) & 0xfu;
+                    packed |= u << (k << 2);
+                }
+                out_row[tid] = packed;
+            }
+            for (int w = n_b4_words + tid; w < write_words; w += kBlockThreads) out_row[w] = 0u;
+        } else {
+            if (tid < data_words) sm_out[tid] = 0u;
+            __syncthreads();
+            if (tid < hd) {
+                const int pc = (int)sm_perm[tid];
+                const int b = (int)sm_bits[pc];
+                if (b != 0) {
+                    const uint32_t o = sm_off[tid];
+                    const uint32_t u =
+                        ((uint32_t)((int)sm_code[pc] + (1 << (b - 1)))) & ((1u << b) - 1u);
+                    const uint32_t word = o >> 5;
+                    const uint32_t shift = o & 31u;
+                    atomicOr(&sm_out[word], u << shift);
+                    if (shift + (uint32_t)b > 32u) {
+                        atomicOr(&sm_out[word + 1u], u >> (32u - shift));
+                    }
+                }
+            }
+            __syncthreads();
+            for (int w = tid; w < write_words; w += kBlockThreads) {
+                out_row[w] = (w < data_words) ? sm_out[w] : 0u;
+            }
+        }
+        if (a.is_v && tid == 0) {
+            out_row[a.row_words - 1] = (uint32_t)__half_as_ushort(__float2half_rn(sm_g[rr]));
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void derived_kv_encode_pack_k(KvPackArgs a) {
+    derived_kv_encode_pack_impl<kMaxDim, 256>(a);
+}
+
+__global__ __launch_bounds__(128) void derived_kv_encode_pack_d128_k(KvPackArgs a) {
+    derived_kv_encode_pack_impl<128, 128>(a);
 }
 
 }  // namespace
@@ -3410,9 +3513,13 @@ extern "C" int inference_cuda_derived_kv_pack_launch(
         a.row_words = in->row_words;
         a.is_v = in->is_v;
         a.ring_mode = in->ring_mode;
-        const dim3 grid(in->n_rows, in->n_kv_head);
+        const dim3 grid((in->n_rows + kKvPackTileRows - 1) / kKvPackTileRows, in->n_kv_head);
         Failure failure;
-        derived_kv_encode_pack_k<<<grid, 256, 0, (cudaStream_t)stream>>>(a);
+        if (in->head_dim <= 128) {
+            derived_kv_encode_pack_d128_k<<<grid, 128, 0, (cudaStream_t)stream>>>(a);
+        } else {
+            derived_kv_encode_pack_k<<<grid, 256, 0, (cudaStream_t)stream>>>(a);
+        }
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
