@@ -251,30 +251,31 @@ pub(crate) fn load(path: &std::path::Path) -> Result<Gemma, EngError> {
     let out_norm = vector(&weights, &ctx, "output_norm.weight", HIDDEN)?;
     let rope_freqs = Some(vector(&weights, &ctx, "rope_freqs.weight", 256)?);
     let eps = epsilon(&weights)?;
+    let vf = |len, value| vector_filled_on(&ctx, &stream, len, value);
     let h = [
-        vector_filled(&ctx, HIDDEN, 0.0)?,
-        vector_filled(&ctx, HIDDEN, 0.0)?,
-        vector_filled(&ctx, HIDDEN, 0.0)?,
-        vector_filled(&ctx, HIDDEN, 0.0)?,
+        vf(HIDDEN, 0.0)?,
+        vf(HIDDEN, 0.0)?,
+        vf(HIDDEN, 0.0)?,
+        vf(HIDDEN, 0.0)?,
     ];
     let z = |bytes| zero_on(&ctx, &stream, bytes);
     let scratch = Scratch {
         h,
-        nrm: vector_filled(&ctx, HIDDEN, 0.0)?,
-        nrm2: vector_filled(&ctx, HIDDEN, 0.0)?,
-        q_normed: vector_filled(&ctx, HEADS * 512, 0.0)?,
-        k_normed: vector_filled(&ctx, 8 * 256, 0.0)?,
-        v_normed: vector_filled(&ctx, 8 * 512, 0.0)?,
-        ones: vector_filled(&ctx, 512, 1.0)?,
-        q: vector_filled(&ctx, HEADS * 512, 0.0)?,
-        k: vector_filled(&ctx, 8 * 256, 0.0)?,
-        v: vector_filled(&ctx, 8 * 256, 0.0)?,
-        ctx_out: vector_filled(&ctx, HEADS * 512, 0.0)?,
-        proj: vector_filled(&ctx, HIDDEN, 0.0)?,
-        gate: vector_filled(&ctx, FFN, 0.0)?,
-        up: vector_filled(&ctx, FFN, 0.0)?,
-        mixed: vector_filled(&ctx, FFN, 0.0)?,
-        down: vector_filled(&ctx, HIDDEN, 0.0)?,
+        nrm: vf(HIDDEN, 0.0)?,
+        nrm2: vf(HIDDEN, 0.0)?,
+        q_normed: vf(HEADS * 512, 0.0)?,
+        k_normed: vf(8 * 256, 0.0)?,
+        v_normed: vf(8 * 512, 0.0)?,
+        ones: vf(512, 1.0)?,
+        q: vf(HEADS * 512, 0.0)?,
+        k: vf(8 * 256, 0.0)?,
+        v: vf(8 * 256, 0.0)?,
+        ctx_out: vf(HEADS * 512, 0.0)?,
+        proj: vf(HIDDEN, 0.0)?,
+        gate: vf(FFN, 0.0)?,
+        up: vf(FFN, 0.0)?,
+        mixed: vf(FFN, 0.0)?,
+        down: vf(HIDDEN, 0.0)?,
         q8_hidden: z(q8_1_bytes(HIDDEN, 1).expect("hidden q8 size"))?,
         q8_ctx: z(q8_1_bytes(HEADS * 512, 1).expect("context q8 size"))?,
         q8_mixed: z(q8_1_bytes(FFN, 1).expect("mixed q8 size"))?,
@@ -284,8 +285,8 @@ pub(crate) fn load(path: &std::path::Path) -> Result<Gemma, EngError> {
         kv_len: z(4)?,
         status: z(4)?,
     };
-    let logits = vector_filled(&ctx, VOCAB, 0.0)?;
-    let logits_capped = vector_filled(&ctx, VOCAB, 0.0)?;
+    let logits = vf(VOCAB, 0.0)?;
+    let logits_capped = vf(VOCAB, 0.0)?;
     // The wide prefill attention is built wherever the device gate passes and starts as the
     // override or the default says.
     let wide_prefill = WideAttention::load(&ctx, "gemma4 humanizer", wide_geometry())?;
@@ -317,7 +318,21 @@ fn zero_on(
     Ok(buffer)
 }
 
-fn vector_filled(ctx: &CudaContext, len: usize, value: f32) -> Result<Vector, EngError> {
+/// Allocates `len` f32s on device; positive zero (`+0.0`) clears asynchronously on `stream` via
+/// [`zero_on`] without host allocation or PCIe upload, while non-zero values (including `-0.0`)
+/// upload the repeated bit pattern.
+fn vector_filled_on(
+    ctx: &CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    len: usize,
+    value: f32,
+) -> Result<Vector, EngError> {
+    if value.to_bits() == 0 {
+        return Ok(Vector {
+            buf: zero_on(ctx, stream, len * size_of::<f32>())?,
+            len,
+        });
+    }
     let bytes: Vec<u8> = value.to_le_bytes().repeat(len);
     Ok(Vector {
         buf: ctx.upload(&bytes)?,

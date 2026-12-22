@@ -39,7 +39,8 @@ use super::bolt_graph::{
 };
 use super::step::layer_buffers;
 use super::{
-    Kv, Vector, epsilon, matrix, matrix_from_bytes, matvec, scalar, vector, vector_filled, zero_on,
+    Kv, Vector, epsilon, matrix, matrix_from_bytes, matvec, scalar, vector, vector_filled_on,
+    zero_on,
 };
 use crate::EngError;
 use crate::family::card_fit::CellFigures;
@@ -977,11 +978,12 @@ fn load_choosing_inner(
     let out_norm = vector(&weights, &ctx, "output_norm.weight", HIDDEN)?;
     let rope_freqs = Some(vector(&weights, &ctx, "rope_freqs.weight", 256)?);
     let eps = epsilon(&weights)?;
+    let vf = |len, value| vector_filled_on(&ctx, &stream, len, value);
     let h = [
-        vector_filled(&ctx, HIDDEN, 0.0)?,
-        vector_filled(&ctx, HIDDEN, 0.0)?,
-        vector_filled(&ctx, HIDDEN, 0.0)?,
-        vector_filled(&ctx, HIDDEN, 0.0)?,
+        vf(HIDDEN, 0.0)?,
+        vf(HIDDEN, 0.0)?,
+        vf(HIDDEN, 0.0)?,
+        vf(HIDDEN, 0.0)?,
     ];
     // The attention split refuses a bad switch value before any allocation.
     let attn_split = attn_split_wanted()?;
@@ -989,26 +991,26 @@ fn load_choosing_inner(
     let z = |bytes| zero_on(&ctx, &stream, bytes);
     let scratch = Scratch {
         h,
-        nrm: vector_filled(&ctx, HIDDEN, 0.0)?,
-        nrm2: vector_filled(&ctx, HIDDEN, 0.0)?,
-        q_normed: vector_filled(&ctx, HEADS * GLOBAL_HEAD, 0.0)?,
-        k_normed: vector_filled(&ctx, KV_HEADS * GLOBAL_HEAD, 0.0)?,
-        v_normed: vector_filled(&ctx, KV_HEADS * GLOBAL_HEAD, 0.0)?,
-        ones: vector_filled(&ctx, GLOBAL_HEAD, 1.0)?,
-        q: vector_filled(&ctx, HEADS * GLOBAL_HEAD, 0.0)?,
-        k: vector_filled(&ctx, KV_HEADS * GLOBAL_HEAD, 0.0)?,
-        v: vector_filled(&ctx, KV_HEADS * GLOBAL_HEAD, 0.0)?,
-        ctx_out: vector_filled(&ctx, HEADS * GLOBAL_HEAD, 0.0)?,
-        proj: vector_filled(&ctx, HIDDEN, 0.0)?,
-        gate: vector_filled(&ctx, FFN, 0.0)?,
-        up: vector_filled(&ctx, FFN, 0.0)?,
-        mixed: vector_filled(&ctx, FFN, 0.0)?,
-        down: vector_filled(&ctx, HIDDEN, 0.0)?,
-        ple_all: vector_filled(&ctx, LAYERS * PLE, 0.0)?,
-        ple_scaled: vector_filled(&ctx, LAYERS * PLE, 0.0)?,
-        ple_nrm: vector_filled(&ctx, PLE, 0.0)?,
-        ple_tbl: vector_filled(&ctx, PLE, 0.0)?,
-        ple_mixed: vector_filled(&ctx, PLE, 0.0)?,
+        nrm: vf(HIDDEN, 0.0)?,
+        nrm2: vf(HIDDEN, 0.0)?,
+        q_normed: vf(HEADS * GLOBAL_HEAD, 0.0)?,
+        k_normed: vf(KV_HEADS * GLOBAL_HEAD, 0.0)?,
+        v_normed: vf(KV_HEADS * GLOBAL_HEAD, 0.0)?,
+        ones: vf(GLOBAL_HEAD, 1.0)?,
+        q: vf(HEADS * GLOBAL_HEAD, 0.0)?,
+        k: vf(KV_HEADS * GLOBAL_HEAD, 0.0)?,
+        v: vf(KV_HEADS * GLOBAL_HEAD, 0.0)?,
+        ctx_out: vf(HEADS * GLOBAL_HEAD, 0.0)?,
+        proj: vf(HIDDEN, 0.0)?,
+        gate: vf(FFN, 0.0)?,
+        up: vf(FFN, 0.0)?,
+        mixed: vf(FFN, 0.0)?,
+        down: vf(HIDDEN, 0.0)?,
+        ple_all: vf(LAYERS * PLE, 0.0)?,
+        ple_scaled: vf(LAYERS * PLE, 0.0)?,
+        ple_nrm: vf(PLE, 0.0)?,
+        ple_tbl: vf(PLE, 0.0)?,
+        ple_mixed: vf(PLE, 0.0)?,
         q8_hidden: z(q8_1_bytes(HIDDEN, 1).expect("hidden q8 size"))?,
         q8_ctx: z(q8_1_bytes(HEADS * GLOBAL_HEAD, 1).expect("context q8 size"))?,
         q8_mixed: z(q8_1_bytes(FFN, 1).expect("mixed q8 size"))?,
@@ -1023,8 +1025,8 @@ fn load_choosing_inner(
             None
         },
     };
-    let logits = vector_filled(&ctx, VOCAB, 0.0)?;
-    let logits_capped = vector_filled(&ctx, VOCAB, 0.0)?;
+    let logits = vf(VOCAB, 0.0)?;
+    let logits_capped = vf(VOCAB, 0.0)?;
     let wide_prefill = wide_load.build(&ctx, wide_geometry(cells))?;
     let gemm = DenseChunkGemm::new(&ctx, GEMM_K_MAX, rows)
         .inspect_err(|error| eprintln!("bolt cuda: no tensor-core prefill: {}", error.describe()))
@@ -1910,8 +1912,8 @@ impl Bolt {
         }
         self.window = Some(WindowBuffers {
             rows,
-            logits: vector_filled(&self.ctx, rows * VOCAB, 0.0)?,
-            capped: vector_filled(&self.ctx, rows * VOCAB, 0.0)?,
+            logits: vector_filled_on(&self.ctx, &self.stream, rows * VOCAB, 0.0)?,
+            capped: vector_filled_on(&self.ctx, &self.stream, rows * VOCAB, 0.0)?,
             tables: self
                 .ctx
                 .allocate(rows * PHYSICAL_LAYERS * ROW_RECORD_BYTES)?,
