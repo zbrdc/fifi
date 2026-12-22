@@ -48,6 +48,9 @@ pub(in crate::family::qwen::flash_next) struct GgufCardDevice<'a> {
     logits_width: usize,
     /// The bank's counters at the last report; `None` until the first.
     reported: Option<BankStats>,
+    /// Cached `(row_cap, sampler_vocab, buffers)` for batched decode windows so repeated windows
+    /// reuse device draw scratch and `probs` instead of allocating and freeing per step.
+    window_draw: Option<(usize, usize, DrawBuffers)>,
 }
 
 crate::family::mem::accounting_report::forward_accounting_owner!(['a] GgufCardDevice<'a>, step);
@@ -64,6 +67,7 @@ impl<'a> GgufCardDevice<'a> {
             stream_width,
             logits_width,
             reported: None,
+            window_draw: None,
         }
     }
 }
@@ -259,8 +263,25 @@ impl GgufCardDevice<'_> {
                 .map(|(&pos, sampler)| route(sampler, pos as u64, WIDE_K, sampler_vocab))
                 .collect();
             let logits = inner.slot(Slot::Logits)?;
-            let draw =
-                DrawBuffers::new_strided(&inner.ctx, m, sampler_vocab, self.logits_width, WIDE_K)?;
+            if self
+                .window_draw
+                .as_ref()
+                .is_none_or(|(have, vocab, _)| *have < m || *vocab != sampler_vocab)
+            {
+                let cap = crate::family::decode_step::window::window_capacity(m)?;
+                self.window_draw = Some((
+                    cap,
+                    sampler_vocab,
+                    DrawBuffers::new_strided(
+                        &inner.ctx,
+                        cap,
+                        sampler_vocab,
+                        self.logits_width,
+                        WIDE_K,
+                    )?,
+                ));
+            }
+            let (_, _, draw) = self.window_draw.as_ref().expect("window draw initialized");
             let drawn = draw.draw_at(&inner.ctx, &inner.stream, logits, &routes)?;
             inner.finish_token()?;
             drawn
