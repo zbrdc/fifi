@@ -243,6 +243,17 @@ mod device {
                     message: "the sampler vocabulary is not the head width".to_owned(),
                 });
             }
+            let m = &mut *self.model;
+            if let Some(d) =
+                crate::family::decode_step::draw::try_draw_masked(sampler, VOCAB, |k, s| {
+                    m.decode(self.seq, token, *self.pos)?;
+                    *self.pos += 1;
+                    m.draw
+                        .draw_masked(&m.ctx, &m.stream, &m.logits_capped.buf, k, s, VOCAB)
+                })?
+            {
+                return Ok(d);
+            }
             if sampler.blocks_unmasked_device_draw() {
                 let logits = self.logits(token)?;
                 return crate::family::decode_step::draw::host_draw(

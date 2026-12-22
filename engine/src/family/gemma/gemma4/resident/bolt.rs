@@ -542,7 +542,7 @@ pub(crate) struct Bolt {
     graph_explicit_single_session: bool,
     /// The logits rows of a window, present once `reserve_window` ran.
     window: Option<WindowBuffers>,
-    draw: crate::family::decode_step::draw::DrawBuffers,
+    pub(crate) draw: crate::family::decode_step::draw::DrawBuffers,
     /// What names the checkpoint to an entry kept outside this process: its header digest, a
     /// sample of every tensor and its length and modification time.
     pub(crate) weights_identity: String,

@@ -7,11 +7,15 @@
 
 use crate::EngError;
 use crate::family::sampler::{Sampler, SamplingParams};
+use crate::family::step::tail::sample_shortlist_masked_range;
+use crate::kernels::cuda::resident::logit_mask::plan_geometry;
 use crate::kernels::cuda::resident::sample::{
     SampleCall, SampleParams, SampleShortlistCall, ShortlistDraw,
 };
 use crate::kernels::cuda::resident::shortlist::{self, ShortlistRowsCall};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
+use crate::tokenizer::lazy_grammar::LogitBitmask;
+use std::cell::RefCell;
 
 /// The sampler one token takes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -75,6 +79,28 @@ pub(crate) fn host_draw(
     sampler.sample(visible)
 }
 
+/// Runs `draw` via the bitmask-fused device shortlist when `sampler` allows masked device
+/// sampling and supplies a grammar bitmask covering `vocab`, then notifies the sampler via
+/// `observe_external_token`. Returns `Ok(None)` without invoking `draw` when ineligible.
+pub(crate) fn try_draw_masked(
+    sampler: &mut Sampler,
+    vocab: usize,
+    draw: impl FnOnce(&LogitBitmask, &mut Sampler) -> Result<u32, EngError>,
+) -> Result<Option<u32>, EngError> {
+    if !sampler.can_shortlist_sample_masked(true) {
+        return Ok(None);
+    }
+    let Some(mask) = sampler.next_grammar_bitmask()? else {
+        return Ok(None);
+    };
+    if mask.vocab < vocab {
+        return Ok(None);
+    }
+    let drawn = draw(&mask, sampler)?;
+    sampler.observe_external_token(drawn)?;
+    Ok(Some(drawn))
+}
+
 /// The route of the next token of `sampler`, drawn at `position`, when the card ranks `width`
 /// candidates per row of `vocab` logits.
 pub(crate) fn route(sampler: &Sampler, position: u64, width: usize, vocab: usize) -> DrawRoute {
@@ -116,6 +142,9 @@ pub(crate) struct DrawBuffers {
     records: DeviceBuffer,
     words: DeviceBuffer,
     probs: DeviceBuffer,
+    /// Lazily allocated `(shortlist_mass_scratch, bitmask)` for constrained/JSON GPU sampling
+    /// (`0 B` allocated when unconstrained).
+    masked: RefCell<Option<(DeviceBuffer, DeviceBuffer)>>,
     rows: usize,
     vocab: usize,
     ld: usize,
@@ -152,11 +181,64 @@ impl DrawBuffers {
             records: ctx.allocate(rows * ranking.part_bytes)?,
             words: ctx.allocate(rows * WORD_BYTES)?,
             probs: ctx.allocate(vocab * 4)?,
+            masked: RefCell::new(None),
             rows,
             vocab,
             ld,
             width,
         })
+    }
+
+    /// Draws one grammar-masked token from row 0 of `logits` on `stream` via
+    /// [`sample_shortlist_masked_range`], lazily allocating the bitmask and mass scratch once.
+    pub(crate) fn draw_masked(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        logits: &DeviceBuffer,
+        bitmask: &LogitBitmask,
+        sampler: &mut Sampler,
+        sampler_vocab: usize,
+    ) -> Result<u32, EngError> {
+        let geom = plan_geometry(1, sampler_vocab)?;
+        let range = logits.range(0, geom.logits_bytes)?;
+        self.draw_masked_range(ctx, stream, range, bitmask, sampler, sampler_vocab)
+    }
+
+    /// As [`Self::draw_masked`] for a pre-sliced device logits range.
+    pub(crate) fn draw_masked_range(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        logits: DeviceRange<'_>,
+        bitmask: &LogitBitmask,
+        sampler: &mut Sampler,
+        sampler_vocab: usize,
+    ) -> Result<u32, EngError> {
+        if sampler_vocab != self.vocab {
+            return Err(EngError::BadRequest(format!(
+                "masked draw buffers cover vocab {}, got {sampler_vocab}",
+                self.vocab
+            )));
+        }
+        let geom = plan_geometry(1, sampler_vocab)?;
+        let mut slot = self.masked.borrow_mut();
+        if slot.is_none() {
+            let scratch = ctx.allocate(shortlist::MASS_SCRATCH_BYTES)?;
+            let mask_buf = ctx.allocate(geom.mask_bytes)?;
+            *slot = Some((scratch, mask_buf));
+        }
+        let (scratch, mask_buf) = slot.as_ref().expect("masked buffers initialized");
+        sample_shortlist_masked_range(
+            ctx,
+            stream,
+            logits,
+            scratch.range(0, shortlist::MASS_SCRATCH_BYTES)?,
+            mask_buf.range(0, geom.mask_bytes)?,
+            bitmask,
+            sampler,
+            sampler_vocab,
+        )
     }
 
     /// Ranks each of the `routes.len()` logits rows of `logits` and draws one token from each by
@@ -404,5 +486,126 @@ mod tests {
             )
             .expect("the next draw is valid");
         assert_eq!(drawn, vec![0]);
+    }
+
+    #[test]
+    fn try_draw_masked_skips_unmasked_and_observes_only_on_success() {
+        use crate::tokenizer::lazy_grammar::{
+            ConstraintError, ConstraintMatcher, LazyGrammarConfig, LazyGrammarController,
+        };
+        struct CountingMatcher(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl ConstraintMatcher for CountingMatcher {
+            fn fill_bitmask(&mut self, mask: &mut LogitBitmask) -> Result<(), ConstraintError> {
+                mask.set(7, true);
+                Ok(())
+            }
+            fn accept_token(&mut self, id: u32) -> Result<bool, ConstraintError> {
+                assert_eq!(id, 7);
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(false)
+            }
+            fn checkpoint(&mut self) -> Result<(), ConstraintError> {
+                Ok(())
+            }
+            fn rollback(&mut self, _: usize) -> Result<(), ConstraintError> {
+                Ok(())
+            }
+            fn reset(&mut self) {}
+        }
+        let mut unmasked = sampler(0.0, 1.0, 0);
+        let mut called = false;
+        let out = try_draw_masked(&mut unmasked, VOCAB, |_, _| {
+            called = true;
+            Ok(1)
+        })
+        .expect("unmasked");
+        assert_eq!(out, None);
+        assert!(!called);
+
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut s = Sampler::greedy().with_lazy_grammar(LazyGrammarController::new(
+            LazyGrammarConfig::new(32, 31, vec![]),
+            Box::new(CountingMatcher(accepted.clone())) as Box<dyn ConstraintMatcher>,
+        ));
+        let mut row = [0.0_f32; 32];
+        row[7] = 10.0;
+        s.sample(&row).expect("latch margin");
+        let before = accepted.load(std::sync::atomic::Ordering::SeqCst);
+        let err = try_draw_masked(&mut s, 32, |_, _| Err(EngError::BadRequest("boom".into())));
+        assert!(err.is_err());
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), before);
+        let picked = try_draw_masked(&mut s, 32, |mask, _| {
+            assert!(mask.is_allowed(7));
+            Ok(7)
+        })
+        .expect("masked ok");
+        assert_eq!(picked, Some(7));
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            before + 1
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device; run with --ignored, one per process"]
+    fn a_device_masked_draw_respects_bitmask_and_reuses_lazy_buffers() {
+        use crate::tokenizer::lazy_grammar::{
+            ConstraintError, ConstraintMatcher, LazyGrammarConfig, LazyGrammarController,
+        };
+        struct AllowSet(Vec<u32>);
+        impl ConstraintMatcher for AllowSet {
+            fn fill_bitmask(&mut self, mask: &mut LogitBitmask) -> Result<(), ConstraintError> {
+                for &id in &self.0 {
+                    mask.set(id, true);
+                }
+                Ok(())
+            }
+            fn accept_token(&mut self, _: u32) -> Result<bool, ConstraintError> {
+                Ok(false)
+            }
+            fn checkpoint(&mut self) -> Result<(), ConstraintError> {
+                Ok(())
+            }
+            fn rollback(&mut self, _: usize) -> Result<(), ConstraintError> {
+                Ok(())
+            }
+            fn reset(&mut self) {}
+        }
+        assert!(crate::kernels::cuda::device_present(
+            "a_device_masked_draw_respects_bitmask_and_reuses_lazy_buffers"
+        ));
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let mut row = [0.0_f32; 32];
+        row[0] = 50.0; // disallowed winner
+        row[7] = 10.0; // allowed winner
+        let bytes: Vec<u8> = row.into_iter().flat_map(f32::to_le_bytes).collect();
+        let logits = ctx.upload(&bytes).expect("logits");
+        let buffers = DrawBuffers::new(&ctx, 1, 32, 20).expect("draw buffers");
+        assert!(buffers.masked.borrow().is_none());
+        let mut s = Sampler::greedy().with_lazy_grammar(LazyGrammarController::new(
+            LazyGrammarConfig::new(32, 31, vec![]),
+            Box::new(AllowSet(vec![7, 9])) as Box<dyn ConstraintMatcher>,
+        ));
+        // Latch first-token margin as production does before masked device draw.
+        s.sample(&row).expect("first token");
+        let mask = s.next_grammar_bitmask().expect("mask").expect("some mask");
+        let picked = buffers
+            .draw_masked(&ctx, &stream, &logits, &mask, &mut s, 32)
+            .expect("masked draw");
+        assert_eq!(picked, 7);
+        assert!(buffers.masked.borrow().is_some());
+        let live_after_first = ctx.live_bytes();
+        let picked_again = buffers
+            .draw_masked(&ctx, &stream, &logits, &mask, &mut s, 32)
+            .expect("second masked draw");
+        assert_eq!(picked_again, 7);
+        assert_eq!(ctx.live_bytes(), live_after_first);
+        let short_mask = LogitBitmask::all_allowed(16);
+        assert!(
+            buffers
+                .draw_masked(&ctx, &stream, &logits, &short_mask, &mut s, 32)
+                .is_err()
+        );
     }
 }
