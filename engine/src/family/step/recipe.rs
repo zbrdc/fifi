@@ -950,6 +950,10 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn delta_checkpoints(&self) -> Option<&super::state::DeltaCheckpoints> {
         None
     }
+    /// Runs a Mamba-2 mixer visit (`slot`) over `n` rows starting at `p0`, writing `core.mix_out`.
+    fn mamba(&self, _visit: usize, _slot: usize, _n: usize, _p0: usize) -> Result<(), EngError> {
+        unsupported(self.family(), "a Mamba-2 mixer on this device walk")
+    }
     /// Whether an `n`-row chunk is a speculative verify window: a few rows, whose mixers then
     /// serve one row at a time by the one-row rule, so each keeps the bits of a one-row step.
     fn verify_window(&self, _n: usize) -> bool {
@@ -1018,6 +1022,23 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     /// mixed input and writing `core.forward_out`.
     fn stacked_routed(&self, _visit: usize, _n: usize, _p0: usize) -> Result<(), EngError> {
         unsupported(self.family(), "a stacked routed feed-forward")
+    }
+    /// Non-gated 2-matrix routed experts (`up -> activation -> down`) with optional bias and
+    /// optional 2-matrix shared expert, writing `core.forward_out`.
+    #[allow(clippy::too_many_arguments)]
+    fn routed_ungated(
+        &self,
+        _visit: usize,
+        _router: &str,
+        _bias: Option<&str>,
+        _stacks: &[String; 2],
+        _shared: Option<&[String; 2]>,
+        _n: usize,
+    ) -> Result<(), EngError> {
+        unsupported(
+            self.family(),
+            "non-gated 2-matrix routed experts on this device walk",
+        )
     }
     /// The activation and the scratch of a dense feed-forward over `n` rows.
     fn dense(&self, _n: usize) -> Result<(ffn::Join, ffn::Scratch<'_, D>), EngError> {
@@ -1270,7 +1291,19 @@ impl<M: Model> Visits for Walk<'_, M> {
                             (&core.resid[next], None)
                         }
                     }
+                    Half::Mixer if matches!(layer.mixer, Mixer::None) => {
+                        return m.tap(visit, half, Stage::Read);
+                    }
+                    Half::Forward if matches!(layer.forward, Forward::None) => {
+                        return m.tap(visit, half, Stage::Read);
+                    }
                     Half::Mixer => (&core.resid[cur_idx], None),
+                    Half::Forward
+                        if matches!(layer.site, Site::Plain)
+                            && matches!(layer.mixer, Mixer::None) =>
+                    {
+                        (&core.resid[cur_idx], None)
+                    }
                     Half::Forward if matches!(layer.site, Site::Plain) => (
                         &core.resid[cur_idx],
                         Some(core.mix_out.range(0, n * h * 4)?),
@@ -1429,9 +1462,7 @@ impl<M: Model> Visits for Walk<'_, M> {
                         delta::mix(&io, &resolved, &rows, state, n, p0)?;
                     }
                 }
-                Mixer::Mamba { .. } => {
-                    return unsupported(m.family(), "a Mamba-2 mixer on this device walk");
-                }
+                Mixer::Mamba { slot, .. } => m.mamba(visit, *slot, n, p0)?,
                 Mixer::None => {}
                 Mixer::Attend { scoring, slot } => match scoring {
                     attend::Scoring::Rotary {
@@ -1537,11 +1568,14 @@ impl<M: Model> Visits for Walk<'_, M> {
                     }
                     m.observe_routed(visit, n)?;
                 }
-                Forward::RoutedUngated { .. } => {
-                    return unsupported(
-                        m.family(),
-                        "non-gated 2-matrix routed experts on this device walk",
-                    );
+                Forward::RoutedUngated {
+                    router,
+                    bias,
+                    stacks,
+                    shared,
+                } => {
+                    m.routed_ungated(visit, router, bias.as_deref(), stacks, shared.as_ref(), n)?;
+                    m.observe_routed(visit, n)?;
                 }
                 Forward::StackedRouted => m.stacked_routed(visit, n, p0)?,
                 Forward::None => {}
@@ -1561,6 +1595,15 @@ impl<M: Model> Visits for Walk<'_, M> {
         let (cur, next) = (core.cur.get(), core.cur.get() ^ 1);
         let branch = walk.branch_rows(half);
         match &layer.site {
+            Site::Plain if half == Half::Mixer && matches!(layer.mixer, Mixer::None) => {}
+            Site::Plain if half == Half::Forward && matches!(layer.forward, Forward::None) => {}
+            Site::Plain if half == Half::Mixer && matches!(layer.forward, Forward::None) => {
+                let len = n * h;
+                let out = core.resid[next].range(0, len * 4)?;
+                let x = core.resid[cur].range(0, len * 4)?;
+                site::add(&io, out, x, branch.range(0, len * 4)?, len)?;
+                core.cur.set(next);
+            }
             Site::Plain if half == Half::Mixer => {}
             Site::Plain if self.0.can_defer_forward_delta(visit) => {
                 core.pending_forward_delta.set(true);
@@ -1757,9 +1800,7 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                     let state = m.state().delta_for::<D>(*slot, &resolved)?;
                     delta::mix(&io, &resolved, &rows, state, n, p0)?;
                 }
-                Mixer::Mamba { .. } => {
-                    return unsupported(m.family(), "a Mamba-2 mixer on this device walk");
-                }
+                Mixer::Mamba { slot, .. } => m.mamba(visit, *slot, n, p0)?,
                 Mixer::None => {}
                 Mixer::Attend { scoring, slot } => match scoring {
                     attend::Scoring::Rotary {
@@ -1817,11 +1858,14 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                     }
                     m.observe_routed(visit, n)?;
                 }
-                Forward::RoutedUngated { .. } => {
-                    return unsupported(
-                        m.family(),
-                        "non-gated 2-matrix routed experts on this device walk",
-                    );
+                Forward::RoutedUngated {
+                    router,
+                    bias,
+                    stacks,
+                    shared,
+                } => {
+                    m.routed_ungated(visit, router, bias.as_deref(), stacks, shared.as_ref(), n)?;
+                    m.observe_routed(visit, n)?;
                 }
                 Forward::StackedRouted => m.stacked_routed(visit, n, p0)?,
                 Forward::None => {}
@@ -1836,6 +1880,15 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
         let (cur, next) = (core.cur.get(), core.cur.get() ^ 1);
         let branch = self.branch_rows(half);
         match &layer.site {
+            Site::Plain if half == Half::Mixer && matches!(layer.mixer, Mixer::None) => {}
+            Site::Plain if half == Half::Forward && matches!(layer.forward, Forward::None) => {}
+            Site::Plain if half == Half::Mixer && matches!(layer.forward, Forward::None) => {
+                let len = n * h;
+                let out = D::buffer_range(&core.resid[next], 0, len * 4)?;
+                let x = D::buffer_range(&core.resid[cur], 0, len * 4)?;
+                site::add(&io, out, x, D::buffer_range(branch, 0, len * 4)?, len)?;
+                core.cur.set(next);
+            }
             Site::Plain if half == Half::Mixer => {}
             Site::Plain => {
                 let len = n * h;

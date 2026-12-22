@@ -7791,6 +7791,7 @@ pub(crate) struct StepPlanSpec {
     pub(crate) adapter_digest: [u8; 32],
     pub(crate) rope_digest: [u8; 32],
     pub(crate) tenant_scope: [u8; 32],
+    pub(crate) recurrent_kind: RecurrentKind,
 }
 
 impl StepPlanSpec {
@@ -7879,7 +7880,14 @@ impl StepPlanSpec {
             adapter_digest: Sha256::digest(b"fifi-no-adapter-v1").into(),
             rope_digest,
             tenant_scope: Sha256::digest(b"fifi-default-tenant-v1").into(),
+            recurrent_kind: RecurrentKind::DeltaNet,
         }
+    }
+
+    /// Sets the recurrent mixer kind (`RecurrentKind::Mamba` vs `RecurrentKind::DeltaNet`).
+    pub(crate) fn with_recurrent_kind(mut self, kind: RecurrentKind) -> Self {
+        self.recurrent_kind = kind;
+        self
     }
 
     /// Builds a [`StepPlanSpec`] for a Flint GGUF specification (`sliding_per_slot` omitted when
@@ -8221,6 +8229,9 @@ impl StepPlanSpec {
         let mut rope_h = Sha256::new();
         rope_h.update(self.rope_digest);
         rope_h.update(layout_digest);
+        if self.recurrent_kind != RecurrentKind::DeltaNet {
+            rope_h.update(self.recurrent_kind.record_role_kind().as_bytes());
+        }
         let rope_and_layout_digest: [u8; 32] = rope_h.finalize().into();
 
         CausalChunkNamespace::from_spec(&CausalNamespaceSpec {
@@ -8239,7 +8250,7 @@ impl StepPlanSpec {
         let mut builder = StepStateLayout::builder(rows);
         if self.delta_slots > 0 {
             builder = builder.recurrent_with_kind(
-                RecurrentKind::DeltaNet,
+                self.recurrent_kind,
                 self.delta_slots,
                 self.ring_floats,
                 self.record_floats,

@@ -48,7 +48,7 @@ use crate::family::step::stepper::{
     validate_whole_stack_host_mapped_bytes, whole_stack_routed_expert_residency,
 };
 use crate::family::step::tail::Tail;
-use crate::family::step::{attend, delta, keep};
+use crate::family::step::{attend, delta, keep, mamba};
 use crate::kernels::cuda::resident::embed::EmbedTable;
 #[cfg(test)]
 use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
@@ -165,6 +165,12 @@ pub(crate) struct LoopStep<'a> {
     routing: Routing,
     /// The widths and the rows of a routed feed-forward, for a model that has one.
     moe: Option<(moe::Dims, moe::Scratch)>,
+    /// Optional Mamba-2 mixer geometry and single-row scan output buffer (`OFFSET_STATUS` is the
+    /// shared step-scoped nonfinite word, cleared once per step by `step_begin`).
+    mamba_dims: Option<mamba::MambaDims>,
+    mamba_scan: Option<DeviceBuffer>,
+    /// Optional sigmoid routing rule for `Forward::RoutedUngated` 2-matrix ReLU² MoE layers.
+    ungated_moe_rule: Option<moe::SigmoidRule>,
     spec: StepPlanSpec,
     cache_rows: usize,
     ceiling_cells: usize,
@@ -367,6 +373,11 @@ pub(crate) struct StepSpec {
     /// Parameter-free embedding RMSNorm epsilon (`NormedEmbedding`), `None` when the model
     /// embeds directly.
     pub(crate) embed_norm_eps: Option<f32>,
+    /// Optional Mamba-2 mixer geometry (drives `family::step::mamba::mix_cuda` and `LoopArena`
+    /// scratch sizing).
+    pub(crate) mamba_dims: Option<mamba::MambaDims>,
+    /// Optional sigmoid routing rule for `Forward::RoutedUngated` 2-matrix ReLU² MoE layers.
+    pub(crate) ungated_moe_rule: Option<moe::SigmoidRule>,
     pub(crate) plan_spec: StepPlanSpec,
 }
 
@@ -415,6 +426,8 @@ impl StepSpec {
             inv_freq: yarn_inv_freq(rope),
             softcap: None,
             embed_norm_eps: None,
+            mamba_dims: None,
+            ungated_moe_rule: None,
             plan_spec,
         })
     }
@@ -470,6 +483,8 @@ impl StepSpec {
             inv_freq: rope_policy.inv_freqs_f32(),
             softcap,
             embed_norm_eps,
+            mamba_dims: None,
+            ungated_moe_rule: None,
             plan_spec,
         })
     }
@@ -1456,6 +1471,8 @@ impl<'a> LoopStep<'a> {
             inv_freq: inv_freq_host,
             softcap,
             embed_norm_eps,
+            mamba_dims,
+            ungated_moe_rule,
             plan_spec: mut spec,
         } = desc;
         let h = shape.hidden;
@@ -1648,7 +1665,16 @@ impl<'a> LoopStep<'a> {
             prefill_rows,
             prefill::indexer_scratch(&layers, cache_rows),
             moe_dims,
+            mamba_dims,
         )?;
+        let mamba_scan = mamba_dims
+            .map(|d| {
+                let elems = prefill_rows.checked_mul(d.inner_size()).ok_or_else(|| {
+                    EngError::MemoryPlan(format!("{family}: mamba_scan size overflow"))
+                })?;
+                ctx.upload(&le_f32(&vec![0.0; elems]))
+            })
+            .transpose()?;
         let kv_transform = spec.kv_transform;
         let eligible = !q8_kv
             && !state.has_quantized_visit()
@@ -1709,6 +1735,9 @@ impl<'a> LoopStep<'a> {
             family,
             routing,
             moe,
+            mamba_dims,
+            mamba_scan,
+            ungated_moe_rule,
             spec,
             cache_rows,
             ceiling_cells: cache_rows,

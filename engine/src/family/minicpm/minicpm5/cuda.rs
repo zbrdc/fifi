@@ -307,6 +307,8 @@ fn minicpm5_step_spec(
         inv_freq: rope_policy.inv_freqs_f32(),
         softcap: None,
         embed_norm_eps: None,
+        mamba_dims: None,
+        ungated_moe_rule: None,
         plan_spec,
     })
 }

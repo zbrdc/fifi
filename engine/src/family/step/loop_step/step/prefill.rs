@@ -120,14 +120,17 @@ pub(super) fn open_rows_and_moe(
     piece_rows: usize,
     indexer: Option<IndexerScratch>,
     moe_dims: Option<moe::Dims>,
+    mamba_dims: Option<crate::family::step::mamba::MambaDims>,
 ) -> Result<(Rows, Option<(moe::Dims, moe::Scratch)>), EngError> {
     let h = shape.hidden;
     let ff = shape.feed_forward.max(dense_ff).max(shared_ff);
-    let value_width = shape.delta_value_heads * shape.delta_value_dim;
+    let value_width = (shape.delta_value_heads * shape.delta_value_dim)
+        .max(mamba_dims.map_or(0, |d| d.inner_size()));
     let q_width = shape.heads_q * shape.head_dim;
     let idx_cols = indexer.map_or(0, |i| i.heads * i.dim + i.dim);
     let proj_width = (qkvz_row(shape) + 2 * shape.delta_value_heads)
-        .max(attn_row_for(shape, has_gate) + idx_cols);
+        .max(attn_row_for(shape, has_gate) + idx_cols)
+        .max(mamba_dims.map_or(0, |d| d.proj_dim()));
     if piece_rows.checked_mul(h).is_none_or(|n| n > ROW_ADD_MAX) {
         return Err(EngError::BadRequest(
             "the Loop shape's hidden breaks row_add's one-launch limit over a prefill chunk"
@@ -140,7 +143,10 @@ pub(super) fn open_rows_and_moe(
         hidden: h,
         ff,
         proj_width,
-        conv_width: shape.conv_dim().max(1),
+        conv_width: shape
+            .conv_dim()
+            .max(mamba_dims.map_or(0, |d| d.conv_dim()))
+            .max(1),
         value_width: value_width.max(1),
         q_width,
         kv_width: shape.heads_kv * shape.head_dim,
@@ -527,9 +533,10 @@ impl Model for LoopStep<'_> {
         self.shape.eps
     }
 
-    /// A chunk of a few rows reads its first position from the step parameters.
+    /// A chunk of a few rows reads its first position from the step parameters; Mamba-2 steps
+    /// clear `OFFSET_STATUS` once here so per-layer kernels perform zero `cudaMemsetAsync`.
     fn begin(&self, n: usize) -> Result<(), EngError> {
-        if self.at_step_position(n) {
+        if self.at_step_position(n) || self.mamba_dims.is_some() {
             self.ctx
                 .step_begin(&self.stream, bytes_range(&self.params, STEP_PARAMS_BYTES)?)?;
         }
@@ -589,6 +596,95 @@ impl Model for LoopStep<'_> {
 
     fn delta(&self) -> Result<(delta::Dims, Option<delta::ChannelRows<'_>>), EngError> {
         Ok((self.delta_dims, None))
+    }
+
+    fn mamba(&self, visit: usize, slot: usize, n: usize, _p0: usize) -> Result<(), EngError> {
+        let Some(dims) = self.mamba_dims else {
+            return Err(EngError::BadRequest(format!(
+                "{}: this step has no Mamba-2 geometry",
+                self.family
+            )));
+        };
+        let Some(scan) = &self.mamba_scan else {
+            return Err(EngError::BadRequest(format!(
+                "{}: this step has no Mamba-2 scan scratch",
+                self.family
+            )));
+        };
+        let Mixer::Mamba { names, .. } = &self.layers[visit].mixer else {
+            return Err(EngError::BadRequest(format!(
+                "{}: visit {visit} is not a Mamba-2 mixer",
+                self.family
+            )));
+        };
+        let io = self.io(self.exact(n));
+        let resolved = crate::family::step::mamba::Mamba::resolve(names, &io.map(), dims)?;
+        let (rings, records) = self.state.delta_buffers()?;
+        let ring_bytes = dims.ring_floats() * F32;
+        let rec_bytes = dims.record_floats() * F32;
+        let state = crate::family::step::mamba::MambaState {
+            conv_state: rings.range(slot * ring_bytes, ring_bytes)?,
+            ssm_state: records.range(slot * rec_bytes, rec_bytes)?,
+        };
+        let rows = crate::family::step::mamba::MambaRows {
+            input: self.rows.core.normed_rows(),
+            proj: &self.rows.core.proj,
+            conv_out: &self.rows.core.conv_out,
+            scan,
+            normed: StepRows::both(&self.rows.q8a, &self.rows.core.read),
+            out: &self.rows.core.mix_out,
+            nonfinite: self.params_word(OFFSET_STATUS)?,
+        };
+        crate::family::step::mamba::mix_cuda(&io, &resolved, &rows, state, n)
+    }
+
+    fn routed_ungated(
+        &self,
+        _visit: usize,
+        router: &str,
+        bias: Option<&str>,
+        stacks: &[String; 2],
+        shared: Option<&[String; 2]>,
+        n: usize,
+    ) -> Result<(), EngError> {
+        let Some((dims, scratch)) = &self.moe else {
+            return Err(EngError::BadRequest(format!(
+                "{}: this model has no routed feed-forward",
+                self.family
+            )));
+        };
+        let Some(rule) = self.ungated_moe_rule else {
+            return Err(EngError::BadRequest(format!(
+                "{}: ungated MoE has no configured sigmoid rule",
+                self.family
+            )));
+        };
+        let io = self.io(self.exact(n));
+        let shared_arg = match shared {
+            Some(names) => Some((
+                names,
+                moe::UngatedShared {
+                    up_out: &self.rows.gu,
+                    act_f32: &self.rows.act,
+                    act_q8: &self.rows.q8f,
+                    inner: self.shared_ff,
+                },
+            )),
+            None => None,
+        };
+        moe::forward_ungated_relu2_cuda(
+            &io,
+            router,
+            bias,
+            rule,
+            stacks,
+            shared_arg,
+            *dims,
+            scratch,
+            self.rows.core.normed_rows(),
+            n,
+            &self.rows.core.forward_out,
+        )
     }
 
     fn verify_window(&self, n: usize) -> bool {

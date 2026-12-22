@@ -21554,6 +21554,7 @@ mod tests {
                 adapter_digest: adp_a,
                 rope_digest: [0x02; 32],
                 tenant_scope: [0; 32],
+                recurrent_kind: crate::family::step::layout::RecurrentKind::DeltaNet,
             };
             let spec_diff_adp = StepPlanSpec {
                 adapter_digest: adp_b,
