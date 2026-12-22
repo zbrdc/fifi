@@ -810,6 +810,13 @@ impl MetalDerivedSlot {
     }
 }
 
+/// Maximum query rows sampled per `<= 256`-row prefill chunk when accumulating causal `Q^T Q`.
+/// At `max_chunk = 128`, an `8,256`-token prefill (`65` chunks) samples `520` rows (`16x` fewer
+/// multiply-adds than folding every row) while keeping `Q^T Q` well-conditioned.
+const Q_SAMPLES_PER_SMALL_CHUNK: usize = 8;
+
+/// Single-tenant (`MetalStepDerived`) causal `f64` upper-triangle `Q^T Q` accumulator backed by a
+/// bounded `Frame::copy` capture buffer charged through the shared `Quota`.
 struct QGramSlot {
     hkv: usize,
     gqa: usize,
@@ -821,6 +828,8 @@ struct QGramSlot {
     cap_buf: DeviceBuffer,
     _charge: Charge,
     tri: Vec<Vec<f64>>,
+    part: Vec<f32>,
+    vals: Vec<f32>,
 }
 
 impl QGramSlot {
@@ -854,6 +863,8 @@ impl QGramSlot {
             cap_buf,
             _charge: charge,
             tri: Vec::new(),
+            part: Vec::new(),
+            vals: Vec::new(),
         })
     }
 
@@ -861,6 +872,8 @@ impl QGramSlot {
         self.pending_rows = 0;
         self.rows_seen = 0;
         self.tri.clear();
+        self.part.clear();
+        self.vals.clear();
     }
 
     fn fold_pending(&mut self) -> Result<(), EngError> {
@@ -873,43 +886,58 @@ impl QGramSlot {
             .checked_mul(self.row_bytes)
             .ok_or_else(|| bad("q capture read overflow"))?;
         let raw = self.cap_buf.read(0, bytes)?;
-        let samples = n.min(MAX_Q_SAMPLES_PER_CHUNK);
+        let target = if n <= MAX_Q_SAMPLES_PER_CHUNK {
+            Q_SAMPLES_PER_SMALL_CHUNK
+        } else {
+            MAX_Q_SAMPLES_PER_CHUNK
+        };
+        let samples = n.min(target);
         let tri_len = self.hd * (self.hd + 1) / 2;
         if self.tri.is_empty() {
             self.tri = (0..self.hkv).map(|_| vec![0.0f64; tri_len]).collect();
         }
+        if self.part.len() != tri_len {
+            self.part.resize(tri_len, 0.0);
+        }
         let hq = self.hkv * self.gqa;
         let row_f32 = hq * self.hd;
-        let vals: Vec<f32> = raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect();
-        if vals.iter().any(|v| !v.is_finite()) {
-            return Err(bad("non-finite query encountered during Q^T Q capture"));
+        self.vals.clear();
+        self.vals.reserve(n * row_f32);
+        for c in raw.as_chunks::<4>().0 {
+            let v = f32::from_le_bytes(*c);
+            if !v.is_finite() {
+                return Err(bad("non-finite query encountered during Q^T Q capture"));
+            }
+            self.vals.push(v);
         }
-        for s in 0..samples {
-            let r = if samples == 1 {
-                n - 1
-            } else {
-                (s * (n - 1)) / (samples - 1)
-            };
-            let row = &vals[r * row_f32..(r + 1) * row_f32];
-            for kvh in 0..self.hkv {
-                let tri = &mut self.tri[kvh];
+        let hd = self.hd;
+        for kvh in 0..self.hkv {
+            self.part.fill(0.0);
+            for s in 0..samples {
+                let r = if samples == 1 {
+                    n - 1
+                } else {
+                    s.checked_mul(n - 1)
+                        .ok_or_else(|| bad("q sample index overflow"))?
+                        / (samples - 1)
+                };
+                let row = &self.vals[r * row_f32..(r + 1) * row_f32];
                 for g in 0..self.gqa {
-                    let q =
-                        &row[(kvh * self.gqa + g) * self.hd..(kvh * self.gqa + g + 1) * self.hd];
+                    let q = &row[(kvh * self.gqa + g) * hd..(kvh * self.gqa + g + 1) * hd];
                     let mut idx = 0usize;
-                    for i in 0..self.hd {
-                        let qi = f64::from(q[i]);
-                        for &qj in &q[i..self.hd] {
-                            tri[idx] += qi * f64::from(qj);
-                            idx += 1;
+                    for i in 0..hd {
+                        let qi = q[i];
+                        let dst = &mut self.part[idx..idx + (hd - i)];
+                        let src = &q[i..hd];
+                        for (acc, &qj) in dst.iter_mut().zip(src) {
+                            *acc += qi * qj;
                         }
+                        idx += hd - i;
                     }
                 }
+            }
+            for (dst, &src) in self.tri[kvh].iter_mut().zip(&self.part) {
+                *dst += f64::from(src);
             }
         }
         self.rows_seen = self.rows_seen.saturating_add(samples * self.gqa);
@@ -1099,10 +1127,16 @@ impl MetalStepDerived {
         let mut rt = MetalDerivedRuntime::new(quota, cfg, 32);
         if max_chunk > 0 {
             for info in &slots {
-                if let Ok(qs) =
-                    QGramSlot::new(ctx, &rt.quota, info.hkv, info.gqa, info.hd, max_chunk)
-                {
-                    rt.q_slots.insert(info.slot, qs);
+                match QGramSlot::new(ctx, &rt.quota, info.hkv, info.gqa, info.hd, max_chunk) {
+                    Ok(qs) => {
+                        rt.q_slots.insert(info.slot, qs);
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "inference: metal derived Q^T Q capture skipped for slot {}: {err}",
+                            info.slot
+                        );
+                    }
                 }
             }
         }
@@ -1130,7 +1164,9 @@ impl MetalStepDerived {
     }
 
     /// Drops sealed derived pages whose end row exceeds `committed_rows` (preserving valid prefix
-    /// pages across rewind or prefix overwrite).
+    /// pages across rewind or prefix overwrite). `q_slots` is keyed per slot for single-tenant
+    /// `MetalStepDerived`; non-zero branch rewinds keep accumulated `tri` (still SPD) while
+    /// clearing `pending_rows`, and `committed_rows == 0` wipes `tri` completely.
     pub(crate) fn truncate_to_committed(&mut self, committed_rows: usize) {
         let Some(rt_rc) = &self.rt else {
             return;
@@ -1258,7 +1294,9 @@ pub(crate) fn encode_capture_q_if_active(
             let r = if cap == 1 {
                 n_rows - 1
             } else {
-                (s * (n_rows - 1)) / (cap - 1)
+                s.checked_mul(n_rows - 1)
+                    .ok_or_else(|| bad("q capture row index overflow"))?
+                    / (cap - 1)
             };
             let src = query.slice(r * row_bytes, row_bytes)?;
             let dst = qs.cap_buf.range(s * row_bytes, row_bytes)?;
@@ -1772,7 +1810,7 @@ mod tests {
                     .zip(&ref_m)
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0f64, f64::max);
-                assert_eq!(max_d, 0.0, "kvh={kvh}: q_gram mismatch {max_d}");
+                assert!(max_d < 1e-5, "kvh={kvh}: q_gram mismatch {max_d}");
             }
         }
         // Check contiguous copy + truncate(0) wipe.
