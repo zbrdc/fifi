@@ -711,130 +711,13 @@ impl UngatedExpertStore {
             if !want_pin || pinning_stopped {
                 continue;
             }
-            let up_bytes = cfg
-                .experts
-                .checked_mul(layer.slice_bytes[0])
-                .ok_or_else(|| {
-                    EngError::MemoryPlan("ungated_store: up pinned bytes overflow".into())
-                })?;
-            let down_bytes = cfg
-                .experts
-                .checked_mul(layer.slice_bytes[1])
-                .ok_or_else(|| {
-                    EngError::MemoryPlan("ungated_store: down pinned bytes overflow".into())
-                })?;
-            let label = if cfg.host_mapped {
-                "ungated expert host-mapped layer"
-            } else {
-                "ungated expert pinned layer"
-            };
-            if cfg.host_mapped {
-                let layer_host_bytes = (up_bytes as u64)
-                    .checked_add(down_bytes as u64)
-                    .ok_or_else(|| {
-                        EngError::MemoryPlan("ungated_store: mapped layer bytes overflow".into())
-                    })?;
-                if let Ok(facts) = HostFacts::read(label, label)
-                    && let Err(err @ EngError::MemoryPlan(_)) =
-                        facts.admit_payload(layer_host_bytes, label)
-                {
-                    tracing::warn!(
-                        layer_idx,
-                        error = %err.describe(),
-                        "ungated_store: stopping host mapping after budget refusal; remaining layers stay on disk"
-                    );
-                    pinning_stopped = true;
-                    continue;
+            match pin_cold_layer(ctx, &gguf, cfg, layer_idx, layer)? {
+                Some((backing, bytes)) => {
+                    host_pinned_expert_bytes = host_pinned_expert_bytes.saturating_add(bytes);
+                    layer.backing = backing;
                 }
-                let up_w = match upload_mapped_stack(
-                    ctx,
-                    &gguf,
-                    &layer.names.up,
-                    cfg.inter,
-                    cfg.hidden,
-                    cfg.experts,
-                ) {
-                    Ok(buf) => buf,
-                    Err(err @ EngError::MemoryPlan(_)) => {
-                        tracing::warn!(
-                            layer_idx,
-                            error = %err.describe(),
-                            "ungated_store: stopping host mapping after budget refusal; remaining layers stay on disk"
-                        );
-                        pinning_stopped = true;
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                };
-                let down_w = match upload_mapped_stack(
-                    ctx,
-                    &gguf,
-                    &layer.names.down,
-                    cfg.hidden,
-                    cfg.inter,
-                    cfg.experts,
-                ) {
-                    Ok(buf) => buf,
-                    Err(err @ EngError::MemoryPlan(_)) => {
-                        drop(up_w);
-                        tracing::warn!(
-                            layer_idx,
-                            error = %err.describe(),
-                            "ungated_store: stopping host mapping after budget refusal; remaining layers stay on disk"
-                        );
-                        pinning_stopped = true;
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                };
-                release_tensor_page_cache(&gguf, &layer.names.up);
-                release_tensor_page_cache(&gguf, &layer.names.down);
-                host_pinned_expert_bytes = host_pinned_expert_bytes
-                    .saturating_add(up_w.buffer().host_mapped_bytes() as u64)
-                    .saturating_add(down_w.buffer().host_mapped_bytes() as u64);
-                layer.backing = LayerBacking::HostMapped([up_w, down_w]);
-                continue;
+                None => pinning_stopped = true,
             }
-            let up_res = read_pinned_buf(ctx, up_bytes, PINNED_FILL_CHUNK, label, |off, dst| {
-                gguf.read_range(&layer.names.up, off, dst)
-            });
-            let up_pin = match up_res {
-                Ok(buf) => buf,
-                Err(err @ EngError::MemoryPlan(_)) => {
-                    tracing::warn!(
-                        layer_idx,
-                        error = %err.describe(),
-                        "ungated_store: stopping host pinning after budget refusal; remaining layers stay on disk"
-                    );
-                    pinning_stopped = true;
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-            let down_res =
-                read_pinned_buf(ctx, down_bytes, PINNED_FILL_CHUNK, label, |off, dst| {
-                    gguf.read_range(&layer.names.down, off, dst)
-                });
-            let down_pin = match down_res {
-                Ok(buf) => buf,
-                Err(err @ EngError::MemoryPlan(_)) => {
-                    drop(up_pin);
-                    tracing::warn!(
-                        layer_idx,
-                        error = %err.describe(),
-                        "ungated_store: stopping host pinning after budget refusal; remaining layers stay on disk"
-                    );
-                    pinning_stopped = true;
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-            release_tensor_page_cache(&gguf, &layer.names.up);
-            release_tensor_page_cache(&gguf, &layer.names.down);
-            host_pinned_expert_bytes = host_pinned_expert_bytes
-                .saturating_add(up_pin.len() as u64)
-                .saturating_add(down_pin.len() as u64);
-            layer.backing = LayerBacking::HostPinned([up_pin, down_pin]);
         }
 
         let stage_quants: Vec<[GgufType; 2]> = layers
@@ -1386,6 +1269,106 @@ impl Drop for UngatedExpertStore {
             ledger.remove_owner_overlay(owner);
         }
     }
+}
+
+fn pin_cold_layer(
+    ctx: &CudaContext,
+    gguf: &GgufWeights,
+    cfg: UngatedStoreConfig,
+    layer_idx: usize,
+    layer: &UngatedLayer,
+) -> Result<Option<(LayerBacking, u64)>, EngError> {
+    let up_bytes = cfg
+        .experts
+        .checked_mul(layer.slice_bytes[0])
+        .ok_or_else(|| EngError::MemoryPlan("ungated_store: up pinned bytes overflow".into()))?;
+    let down_bytes = cfg
+        .experts
+        .checked_mul(layer.slice_bytes[1])
+        .ok_or_else(|| EngError::MemoryPlan("ungated_store: down pinned bytes overflow".into()))?;
+    let warn_stop = |mode: &str, err: &EngError| {
+        tracing::warn!(
+            layer_idx,
+            error = %err.describe(),
+            "ungated_store: stopping host {mode} after budget refusal; remaining layers stay on disk"
+        );
+    };
+    if cfg.host_mapped {
+        let label = "ungated expert host-mapped layer";
+        let layer_host_bytes = (up_bytes as u64)
+            .checked_add(down_bytes as u64)
+            .ok_or_else(|| {
+                EngError::MemoryPlan("ungated_store: mapped layer bytes overflow".into())
+            })?;
+        if let Ok(facts) = HostFacts::read(label, label)
+            && let Err(err @ EngError::MemoryPlan(_)) = facts.admit_payload(layer_host_bytes, label)
+        {
+            warn_stop("mapping", &err);
+            return Ok(None);
+        }
+        let up_w = match upload_mapped_stack(
+            ctx,
+            gguf,
+            &layer.names.up,
+            cfg.inter,
+            cfg.hidden,
+            cfg.experts,
+        ) {
+            Ok(buf) => buf,
+            Err(err @ EngError::MemoryPlan(_)) => {
+                warn_stop("mapping", &err);
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let down_w = match upload_mapped_stack(
+            ctx,
+            gguf,
+            &layer.names.down,
+            cfg.hidden,
+            cfg.inter,
+            cfg.experts,
+        ) {
+            Ok(buf) => buf,
+            Err(err @ EngError::MemoryPlan(_)) => {
+                drop(up_w);
+                warn_stop("mapping", &err);
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        release_tensor_page_cache(gguf, &layer.names.up);
+        release_tensor_page_cache(gguf, &layer.names.down);
+        let bytes = (up_w.buffer().host_mapped_bytes() as u64)
+            .saturating_add(down_w.buffer().host_mapped_bytes() as u64);
+        return Ok(Some((LayerBacking::HostMapped([up_w, down_w]), bytes)));
+    }
+    let label = "ungated expert pinned layer";
+    let up_pin = match read_pinned_buf(ctx, up_bytes, PINNED_FILL_CHUNK, label, |off, dst| {
+        gguf.read_range(&layer.names.up, off, dst)
+    }) {
+        Ok(buf) => buf,
+        Err(err @ EngError::MemoryPlan(_)) => {
+            warn_stop("pinning", &err);
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+    let down_pin = match read_pinned_buf(ctx, down_bytes, PINNED_FILL_CHUNK, label, |off, dst| {
+        gguf.read_range(&layer.names.down, off, dst)
+    }) {
+        Ok(buf) => buf,
+        Err(err @ EngError::MemoryPlan(_)) => {
+            drop(up_pin);
+            warn_stop("pinning", &err);
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
+    release_tensor_page_cache(gguf, &layer.names.up);
+    release_tensor_page_cache(gguf, &layer.names.down);
+    let bytes = (up_pin.len() as u64).saturating_add(down_pin.len() as u64);
+    Ok(Some((LayerBacking::HostPinned([up_pin, down_pin]), bytes)))
 }
 
 #[allow(clippy::too_many_arguments)]
