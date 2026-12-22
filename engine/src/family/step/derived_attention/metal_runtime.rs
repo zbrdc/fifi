@@ -180,7 +180,11 @@ pub(crate) struct MetalDerivedSlot {
 }
 
 impl MetalDerivedSlot {
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::type_complexity,
+        reason = "internal byte-layout tuple returning 9 buffer sizes"
+    )]
     fn alloc_backing(
         page_cap: usize,
         gpu_units: usize,
@@ -258,6 +262,10 @@ impl MetalDerivedSlot {
         Ok((kp, vp, inv, aux, ml, dv, ex_ml, ex_v, total))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "runtime slot constructor matching MetalDerivedSlot geometry"
+    )]
     pub(crate) fn new(
         ctx: &MetalContext,
         quota: Arc<Quota>,
@@ -852,7 +860,7 @@ impl MetalDerivedSlot {
         } else {
             let mut kh = Vec::with_capacity(hkv);
             let mut vh = Vec::with_capacity(hkv);
-            for kvh in 0..hkv {
+            for (kvh, k_metric) in k_metrics.iter().enumerate().take(hkv) {
                 kh.push(Self::fit_one_head(
                     &raw_k,
                     rows,
@@ -862,7 +870,7 @@ impl MetalDerivedSlot {
                     k_row_words,
                     k_bits,
                     false,
-                    k_metrics[kvh],
+                    k_metric,
                 )?);
                 vh.push(Self::fit_one_head(
                     &raw_v,
@@ -1242,7 +1250,7 @@ impl QGramSlot {
         hd: usize,
         max_chunk: usize,
     ) -> Result<Self, EngError> {
-        let cap_rows = max_chunk.min(MAX_Q_SAMPLES_PER_CHUNK).max(1);
+        let cap_rows = max_chunk.clamp(1, MAX_Q_SAMPLES_PER_CHUNK);
         let row_bytes = hkv
             .checked_mul(gqa)
             .and_then(|v| v.checked_mul(hd))
@@ -1399,6 +1407,10 @@ impl MetalDerivedRuntime {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "lazy slot lookup forwards tenant, slot index, and geometry"
+    )]
     pub(crate) fn get_or_create_slot(
         &mut self,
         ctx: &MetalContext,
@@ -2386,7 +2398,7 @@ mod tests {
             let metrics = qs.regularized_metrics().unwrap().unwrap();
             assert_eq!(metrics.len(), hkv);
             // Sampled rows for n=5, cap=3 are r = 0, 2, 4.
-            for kvh in 0..hkv {
+            for (kvh, got_m) in metrics.iter().enumerate().take(hkv) {
                 let mut ref_g = vec![0.0f64; hd * hd];
                 for &r in &[0usize, 2, 4] {
                     for g in 0..gqa {
@@ -2400,7 +2412,7 @@ mod tests {
                     }
                 }
                 let ref_m = regularized_qcov(&ref_g, hd).unwrap();
-                let max_d = metrics[kvh]
+                let max_d = got_m
                     .iter()
                     .zip(&ref_m)
                     .map(|(a, b)| (a - b).abs())

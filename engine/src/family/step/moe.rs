@@ -258,6 +258,13 @@ impl MoeDispatchReason {
 /// execution-path trace tag. The dispatch branch in `expert_store::forward_routed` matches on this
 /// same decision, so a trace tag cannot name a path the dispatch did not take. Pure and
 /// host-testable: it reads no device state and changes no routing, placement, or precision.
+#[cfg_attr(
+    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+    allow(
+        dead_code,
+        reason = "used by CUDA expert_store dispatch tracing and tests"
+    )
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExpertExecPath {
     /// This layer is full-resident: shared + expert CUDA kernels, no cold staging.
@@ -270,6 +277,13 @@ pub(crate) enum ExpertExecPath {
     StagedGpu,
 }
 
+#[cfg_attr(
+    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+    allow(
+        dead_code,
+        reason = "used by CUDA expert_store dispatch tracing and tests"
+    )
+)]
 impl ExpertExecPath {
     /// Stable machine-readable identifier for the trace tag (same convention as
     /// [`MoeDispatchReason::as_str`]).

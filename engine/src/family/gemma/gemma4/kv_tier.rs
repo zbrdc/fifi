@@ -1,7 +1,7 @@
 //! The Bolt engine's use of the shared on-disk prefix tier. A Bolt prefix is a host copy of the
 //! kept positions of every physical layer (`BoltSnapshot`): positions `0..fed` of a full-attention
 //! layer and the last window of a sliding layer, in position order; the family tells the shared
-//! host-store adapter (`kv_disk::HostFamily`) how many cells a snapshot covers, how an entry is
+//! host-store adapter (`kv_disk::VecFamily`) how many cells a snapshot covers, how an entry is
 //! cut into one object per physical layer and how a snapshot is rebuilt from a verified read.
 //! The policy (when to write, how long a stop may wait, how a damaged entry falls back) is the
 //! tier's.

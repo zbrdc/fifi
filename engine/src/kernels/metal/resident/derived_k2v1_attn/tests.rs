@@ -3517,7 +3517,7 @@ fn metal_derived_exact_tail_and_merge_combine_parity_and_refusals() {
     .expect("non-ring sealed+sink");
     assert_eq!(read_u32(&nr_st, "non-ring sealed+sink st"), 0);
     let nr_em_v = floats(&nr_em.read("nr_em"));
-    assert!(nr_em_v.iter().any(|&v| v == f32::NEG_INFINITY));
+    assert!(nr_em_v.contains(&f32::NEG_INFINITY));
 
     // (d) Empty exact tail (sink_exact=0, len==sealed_rows=4 -> n_exact=0)
     let ez_st = Padded::new(ctx, &u32_bytes(&[0]), 0);
@@ -3907,8 +3907,10 @@ fn metal_derived_kv_encode_pack_matches_kvq_codec_and_refuses_bad_inputs() {
             assert_eq!(read_u32(&st_b, "pack st"), 0);
             let got_raw = out_b.read("out_packed");
             let got_words: Vec<u32> = got_raw
-                .chunks_exact(4)
-                .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| u32::from_le_bytes(*c))
                 .collect();
 
             let mut exact_words = 0usize;
@@ -4599,7 +4601,7 @@ fn metal_derived_k2v1_gqa_heads_matches_single_head_and_merge_combine() {
         }
 
         // Host refusals for n_kv_head == 0 and n_pages * n_kv_head > 65_535.
-        let dummy = Padded::new(ctx, &vec![0u8; 4], 0);
+        let dummy = Padded::new(ctx, &[0u8; 4], 0);
         let dummy_call = DerivedK2v1GqaCall {
             q: q_buf.all(),
             k_packed: kp_buf.all(),

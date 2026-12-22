@@ -1,6 +1,6 @@
 //! The Qwen3.6 MLX engine's use of the shared on-disk prefix tier. A saved prefix is a
 //! `ResidentSnapshot`: shared device arrays. The family tells the shared host-store adapter
-//! (`kv_disk::HostFamily`) how many positions a snapshot covers, how an entry is cut into one
+//! (`kv_disk::VecFamily`) how many positions a snapshot covers, how an entry is cut into one
 //! object per layer, how the device arrays are read back into a host copy when a write is queued,
 //! and how a verified read becomes a snapshot again. The policy (when to write, how long a stop
 //! may wait, how a damaged entry falls back) is the tier's.
