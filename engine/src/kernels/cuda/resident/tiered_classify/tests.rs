@@ -905,6 +905,11 @@ fn check_shape_refuses_every_limit_and_names_the_values() {
 
 #[test]
 fn tiered_classify_lru_stamps_hits_only_and_skips_mailbox_when_all_hit() {
+    if !testkit::device_present(
+        "tiered_classify_lru_stamps_hits_only_and_skips_mailbox_when_all_hit",
+    ) {
+        return;
+    }
     struct LruOutcome {
         miss_count: u64,
         expect_seq: u64,
