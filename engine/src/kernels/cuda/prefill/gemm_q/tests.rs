@@ -3710,3 +3710,229 @@ fn gemm_q_codebook_compact_effective_dispatch_under_zero_overrides() {
         );
     }
 }
+
+#[test]
+fn gemm_q_k64_codebook_dense_and_mmid_match_fp64() {
+    let Some((ctx, stream, fixup, fixup_bytes, _nsm)) =
+        open_ampere("gemm_q_k64_codebook_dense_and_mmid_match_fp64")
+    else {
+        return;
+    };
+    let poison_fixup = vec![POISON; fixup_bytes];
+    let cases: &[(GemmQType, usize, usize, usize)] = &[
+        (GemmQType::Iq4Nl, 64, 71, 13),
+        (GemmQType::Iq4Nl, 192, 131, 48),
+        (GemmQType::Iq4Nl, 1856, 131, 97),
+        (GemmQType::Q40, 64, 67, 15),
+        (GemmQType::Q40, 192, 133, 48),
+        (GemmQType::Q20, 64, 67, 15),
+        (GemmQType::Q20, 192, 133, 48),
+        (GemmQType::Mxfp4, 64, 67, 15),
+        (GemmQType::Mxfp4, 192, 133, 48),
+    ];
+    for (ci, &(ty, k, n, m)) in cases.iter().enumerate() {
+        let row_stride = k + 4;
+        let col_off = 3usize;
+        let ld = n + 9;
+        let x = make_activations(m, k, row_stride, 0x7100_0001 + ci as u64);
+        let x_buf = testkit::upload_f32(&ctx, &x);
+        let y_need = gemm_q_act_bytes(k, m).expect("k64 cb act_bytes");
+        let y_buf = testkit::upload_filled(&ctx, POISON, y_need + CANARY);
+        ctx.gemm_q_quantize(
+            &stream,
+            GemmQQuantizeCall {
+                k,
+                row_stride,
+                m,
+                x: x_buf.range(0, x_buf.bytes()).expect("x"),
+                y: y_buf.range(0, y_need).expect("y"),
+            },
+        )
+        .unwrap_or_else(|e| panic!("k64 cb dense quantize {ty:?} k={k}: {e:?}"));
+
+        let w_host = make_weights(ty, n, k, 0x7200_0001 + ci as u64 * 29);
+        let w_buf = testkit::upload_bytes(&ctx, &w_host);
+        let dst_total = m * ld * 4;
+        let dst_buf = testkit::upload_filled(&ctx, POISON, dst_total + CANARY);
+        fixup
+            .write_at(&stream, 0, &poison_fixup)
+            .expect("poison fixup");
+        ctx.gemm_q_dense(
+            &stream,
+            GemmQDenseCall {
+                ty,
+                k,
+                n,
+                m,
+                ld,
+                col_off,
+                w: w_buf.range(0, w_host.len()).expect("w"),
+                y: y_buf.range(0, y_need).expect("y"),
+                dst: dst_buf.range(0, dst_total).expect("dst"),
+                fixup: fixup.range(0, fixup_bytes).expect("fixup"),
+                y_scale: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("k64 cb dense {ty:?} k={k}: {e:?}"));
+        stream.synchronize().expect("sync");
+        let dst_bytes = testkit::read_bytes(&ctx, &dst_buf, dst_total + CANARY);
+        assert!(dst_bytes[dst_total..].iter().all(|&b| b == POISON));
+        let dst_f32 = testkit::floats(&dst_bytes[..dst_total]);
+        let mut got = Vec::with_capacity(m * n);
+        for j in 0..m {
+            for i in 0..ld {
+                let v = dst_f32[j * ld + i];
+                if (col_off..col_off + n).contains(&i) {
+                    assert!(v.is_finite(), "k64 cb dense {ty:?} k={k}: non-finite");
+                    got.push(f64::from(v));
+                } else {
+                    assert_eq!(v.to_bits(), 0xffff_ffff);
+                }
+            }
+        }
+        let want = reference_fp64(ty, &w_host, &x, row_stride, n, k, m, None);
+        let err = energy_nmse(&got, &want);
+        assert!(
+            err < 5e-4,
+            "k64 cb dense {ty:?} k={k} m={m}: NMSE {err:.3e} >= 5e-4"
+        );
+    }
+
+    let mmid_cases: &[(GemmQType, usize, usize, usize, usize, usize)] = &[
+        (GemmQType::Iq4Nl, 64, 71, 6, 37, 2),
+        (GemmQType::Iq4Nl, 192, 131, 6, 80, 2),
+        (GemmQType::Iq4Nl, 1856, 131, 8, 96, 4),
+        (GemmQType::Q40, 192, 131, 6, 80, 2),
+        (GemmQType::Q20, 192, 131, 6, 80, 2),
+        (GemmQType::Mxfp4, 192, 131, 6, 80, 2),
+    ];
+    for (ci, &(ty, k, n, n_experts, m, top_k)) in mmid_cases.iter().enumerate() {
+        let shape = GemmQIdsShape {
+            n_experts,
+            m,
+            top_k,
+        };
+        let tc = shape.total_cols();
+        let col_off = 3usize;
+        let ld = n + 9;
+        let row_stride = k + 4;
+        let mut state = 0x7300_0001u64 + ci as u64;
+        let mut ids_host = vec![0i32; tc];
+        for tok in 0..m {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let base = ((state >> 32) as usize) % n_experts;
+            for s in 0..top_k {
+                ids_host[tok * top_k + s] = ((base + s) % n_experts) as i32;
+            }
+        }
+        let ids_buf = testkit::upload_bytes(
+            &ctx,
+            &ids_host
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let ids_g_buf = ctx.allocate(tc * 4).expect("ids_g");
+        let ids_src1_buf = ctx.allocate(tc * 4).expect("ids_src1");
+        let ids_dst_buf = ctx.allocate(tc * 4).expect("ids_dst");
+        let bounds_buf = ctx.allocate((n_experts + 1) * 4).expect("bounds");
+        let built = ctx
+            .gemm_q_build_ids(
+                &stream,
+                GemmQBuildIdsCall {
+                    shape,
+                    ids: ids_buf.range(0, tc * 4).expect("ids"),
+                    ids_g: ids_g_buf.range(0, tc * 4).expect("ids_g"),
+                    ids_src1: ids_src1_buf.range(0, tc * 4).expect("ids_src1"),
+                    ids_dst: ids_dst_buf.range(0, tc * 4).expect("ids_dst"),
+                    expert_bounds: bounds_buf.range(0, (n_experts + 1) * 4).expect("bounds"),
+                    status: None,
+                },
+            )
+            .expect("k64 cb build_ids");
+
+        let x = make_activations(tc, k, row_stride, 0x7400_0001 + ci as u64);
+        let x_buf = testkit::upload_f32(&ctx, &x);
+        let y_need = gemm_q_grouped_act_bytes(k, tc).expect("k64 cb grouped act");
+        let y_buf = testkit::upload_filled(&ctx, POISON, y_need + CANARY);
+        ctx.gemm_q_quantize_gather(
+            &stream,
+            &built,
+            GemmQQuantizeGatherCall {
+                k,
+                row_stride,
+                x_div: 1,
+                src_rows: tc,
+                x: x_buf.range(0, x_buf.bytes()).expect("x"),
+                y: y_buf.range(0, y_need).expect("y"),
+            },
+        )
+        .unwrap_or_else(|e| panic!("k64 cb quantize_gather {ty:?} k={k}: {e:?}"));
+
+        let one_e = ty.weight_bytes(n, k).expect("one expert");
+        let expert_stride = one_e.next_multiple_of(16) + 32;
+        let mut w_stack = vec![0u8; (n_experts - 1) * expert_stride + one_e];
+        for e in 0..n_experts {
+            let w_e = make_weights(ty, n, k, 0x7500_0001 + ci as u64 * 101 + e as u64 * 17);
+            let off = e * expert_stride;
+            w_stack[off..off + one_e].copy_from_slice(&w_e);
+        }
+        let w_buf = testkit::upload_bytes(&ctx, &w_stack);
+        let dst_total = tc * ld * 4;
+        let dst_buf = testkit::upload_filled(&ctx, POISON, dst_total + CANARY);
+        ctx.gemm_q_mmid(
+            &stream,
+            &built,
+            GemmQMmidCall {
+                ty,
+                k,
+                n,
+                expert_stride,
+                ld,
+                col_off,
+                w: w_buf.range(0, w_stack.len()).expect("w"),
+                y: y_buf.range(0, y_need).expect("y"),
+                dst: dst_buf.range(0, dst_total).expect("dst"),
+                y_scale: None,
+            },
+        )
+        .unwrap_or_else(|e| panic!("k64 cb mmid {ty:?} k={k}: {e:?}"));
+        stream.synchronize().expect("sync");
+
+        let dst_bytes = testkit::read_bytes(&ctx, &dst_buf, dst_total + CANARY);
+        assert!(dst_bytes[dst_total..].iter().all(|&b| b == POISON));
+        let dst_f32 = testkit::floats(&dst_bytes[..dst_total]);
+        let mut got = Vec::with_capacity(tc * n);
+        for slot in 0..tc {
+            for i in 0..ld {
+                let v = dst_f32[slot * ld + i];
+                if (col_off..col_off + n).contains(&i) {
+                    assert!(v.is_finite(), "k64 cb mmid {ty:?} k={k}: non-finite");
+                    got.push(f64::from(v));
+                } else {
+                    assert_eq!(v.to_bits(), 0xffff_ffff);
+                }
+            }
+        }
+        let want = reference_mmid_fp64(
+            ty,
+            &w_stack,
+            expert_stride,
+            &x,
+            row_stride,
+            1,
+            &ids_host,
+            n,
+            k,
+            n_experts,
+            None,
+        );
+        let err = energy_nmse(&got, &want);
+        assert!(
+            err < 5e-4,
+            "k64 cb mmid {ty:?} k={k} m={m}: NMSE {err:.3e} >= 5e-4"
+        );
+    }
+}

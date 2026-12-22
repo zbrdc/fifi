@@ -159,23 +159,27 @@ impl GemmQType {
     }
 
     /// Minimum reduction dimension and required multiple for this weight format (`64` for
-    /// `Q5_0`/`Q8_0`, `128` for `NVFP4`/`Q4_0`/`IQ4_NL`/`Q2_0`/`MXFP4`, `256` for all other
+    /// `Q5_0`/`Q8_0`/`Q4_0`/`IQ4_NL`/`Q2_0`/`MXFP4`, `128` for `NVFP4`, `256` for all other
     /// formats).
     pub(crate) fn k_grid(self) -> usize {
         match self {
-            Self::Q50 | Self::Q80 => K_ACT_GRID,
-            Self::Nvfp4 | Self::Q40 | Self::Iq4Nl | Self::Q20 | Self::Mxfp4 => K_GRID_128,
+            Self::Q50 | Self::Q80 | Self::Q40 | Self::Iq4Nl | Self::Q20 | Self::Mxfp4 => K_ACT_GRID,
+            Self::Nvfp4 => K_GRID_128,
             _ => K_GRID,
         }
     }
 
     /// Whether `k` is enabled for model prefill dispatch on this weight format and device.
-    /// Qualified `sm_86` cards enable sub-256 `Q5_0`/`Q8_0` (`K=64`) and `NVFP4` (`K=128`) by
-    /// default (`FIFI_CUDA_GEMM_Q_SUB256=0` rolls back); other Ampere+ cards keep the legacy
-    /// `K=256` gate unless `FIFI_CUDA_GEMM_Q_SUB256=1` is set.
+    /// Qualified `sm_86` cards enable sub-256 `Q5_0`/`Q8_0`/`Q4_0`/`IQ4_NL`/`Q2_0`/`MXFP4`
+    /// (`K=64`) and `NVFP4` (`K=128`) by default (`FIFI_CUDA_GEMM_Q_SUB256=0` rolls back);
+    /// other Ampere+ cards keep legacy gates (`K=256` for `Q5_0`/`Q8_0`/`NVFP4`, `K=128` for
+    /// `Q4_0`/`IQ4_NL`/`Q2_0`/`MXFP4`) unless `FIFI_CUDA_GEMM_Q_SUB256=1` is set.
     pub(crate) fn prefill_k_valid(self, ctx: &CudaContext, k: usize) -> bool {
         let g = match self {
             Self::Q50 | Self::Q80 | Self::Nvfp4 if !sub256_prefill_enabled(ctx) => K_GRID,
+            Self::Q40 | Self::Iq4Nl | Self::Q20 | Self::Mxfp4 if !sub256_prefill_enabled(ctx) => {
+                K_GRID_128
+            }
             _ => self.k_grid(),
         };
         (g..=K_MAX).contains(&k) && k.is_multiple_of(g)

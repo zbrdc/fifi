@@ -78,10 +78,10 @@ typedef struct inference_cuda_gemm_q_dense_args {
     size_t table_bytes;
     /* GGML type code: 6 (Q5_0), 8 (Q8_0), 12 (Q4_K), 13 (Q5_K), 14 (Q6_K), 40 (NVFP4),
      * K=256 codebook/window types 11 (Q3_K), 16 (IQ2_XXS), 17 (IQ2_XS), 18 (IQ3_XXS), 19 (IQ1_S),
-     * 21 (IQ3_S), 22 (IQ2_S), 23 (IQ4_XS), 29 (IQ1_M), or K=128 types 2 (Q4_0), 20 (IQ4_NL),
+     * 21 (IQ3_S), 22 (IQ2_S), 23 (IQ4_XS), 29 (IQ1_M), or K=64 codebook types 2 (Q4_0), 20 (IQ4_NL),
      * 39 (MXFP4), 42 (Q2_0). */
     int type;
-    /* Reduction dimension: multiple of type's k-grid (128 for Q4_0/IQ4_NL/MXFP4/Q2_0, 256 otherwise) in [k_grid, 32768]. */
+    /* Reduction dimension: multiple of type's k-grid (64 for Q5_0/Q8_0/Q4_0/IQ4_NL/MXFP4/Q2_0, 128 for NVFP4, 256 otherwise) in [k_grid, 32768]. */
     int k;
     /* Output rows, >= 1. */
     int n;
@@ -194,10 +194,10 @@ typedef struct inference_cuda_gemm_q_mmid_args {
     size_t table_bytes;
     /* GGML type code: 6 (Q5_0), 8 (Q8_0), 12 (Q4_K), 13 (Q5_K), 14 (Q6_K), 40 (NVFP4),
      * K=256 codebook/window types 11 (Q3_K), 16 (IQ2_XXS), 17 (IQ2_XS), 18 (IQ3_XXS), 19 (IQ1_S),
-     * 21 (IQ3_S), 22 (IQ2_S), 23 (IQ4_XS), 29 (IQ1_M), or K=128 types 2 (Q4_0), 20 (IQ4_NL),
+     * 21 (IQ3_S), 22 (IQ2_S), 23 (IQ4_XS), 29 (IQ1_M), or K=64 codebook types 2 (Q4_0), 20 (IQ4_NL),
      * 39 (MXFP4), 42 (Q2_0). */
     int type;
-    /* Reduction dimension: multiple of type's k-grid (128 for Q4_0/IQ4_NL/MXFP4/Q2_0, 256 otherwise) in [k_grid, 32768]. */
+    /* Reduction dimension: multiple of type's k-grid (64 for Q5_0/Q8_0/Q4_0/IQ4_NL/MXFP4/Q2_0, 128 for NVFP4, 256 otherwise) in [k_grid, 32768]. */
     int k;
     /* Output rows per expert, >= 1. */
     int n;

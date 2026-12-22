@@ -44,15 +44,15 @@ WeightSpec weight_spec(int type) {
     case gguf::kIq2Xs:              return {256, gguf::Iq2Xs::kBlockBytes, kKGrid, 4u * gguf::Iq2Xs::kHostTabWords};
     case gguf::kIq3Xxs:             return {256, gguf::Iq3Xxs::kBlockBytes, kKGrid, 4u * gguf::Iq3Xxs::kHostTabWords};
     case gguf::kIq1S:               return {256, gguf::Iq1S::kBlockBytes, kKGrid, 4u * gguf::Iq1S::kHostTabWords};
-    case gguf::kIq4Nl:              return {32, gguf::Iq4Nl::kBlockBytes, kKGrid128, 4u * gguf::Iq4Nl::kHostTabWords};
+    case gguf::kIq4Nl:              return {32, gguf::Iq4Nl::kBlockBytes, kKActGrid, 4u * gguf::Iq4Nl::kHostTabWords};
     case gguf::kIq3S:               return {256, gguf::Iq3S::kBlockBytes, kKGrid, 4u * gguf::Iq3S::kHostTabWords};
     case gguf::kIq2S:               return {256, gguf::Iq2S::kBlockBytes, kKGrid, 4u * gguf::Iq2S::kHostTabWords};
     case gguf::kIq4Xs:              return {256, gguf::Iq4Xs::kBlockBytes, kKGrid, 4u * gguf::Iq4Xs::kHostTabWords};
     case gguf::kIq1M:               return {256, gguf::Iq1M::kBlockBytes, kKGrid, 4u * gguf::Iq1M::kHostTabWords};
-    case gguf::kQ2_0:               return {64, gguf::Q2_0::kBlockBytes, kKGrid128, 4u * gguf::Q2_0::kHostTabWords};
-    case gguf::kQ4_0:               return {32, gguf::Q4_0::kBlockBytes, kKGrid128, 4u * gguf::Q4_0::kHostTabWords};
+    case gguf::kQ2_0:               return {64, gguf::Q2_0::kBlockBytes, kKActGrid, 4u * gguf::Q2_0::kHostTabWords};
+    case gguf::kQ4_0:               return {32, gguf::Q4_0::kBlockBytes, kKActGrid, 4u * gguf::Q4_0::kHostTabWords};
     case gguf::kQ3K:                return {256, gguf::Q3K::kBlockBytes, kKGrid, 4u * gguf::Q3K::kHostTabWords};
-    case gguf::kMxfp4:              return {32, gguf::Mxfp4::kBlockBytes, kKGrid128, 4u * gguf::Mxfp4::kHostTabWords};
+    case gguf::kMxfp4:              return {32, gguf::Mxfp4::kBlockBytes, kKActGrid, 4u * gguf::Mxfp4::kHostTabWords};
     default:                        return {0, 0, 0, 0u};
     }
 }
