@@ -1622,7 +1622,7 @@ pub(crate) fn read_object_verified_pipelined(
 ///
 /// Opens with [`open_owned`] (preserving `O_NOFOLLOW`, regularity, single-link, owner-only checks
 /// without `O_DIRECT` on Linux or `F_NOCACHE` on Apple). On Linux this probes already-resident
-/// page-cache bytes via `preadv2(RWF_NOWAIT)` in L2-hot 512 KiB slices; any cache miss returns
+/// page-cache bytes via `preadv2(RWF_NOWAIT)` in L2-hot 256 KiB slices; any cache miss returns
 /// `Ok(false)` so the caller falls back to `O_DIRECT` from offset `0`. On non-Linux targets it
 /// reads directly via `pread_at_most`. Enforces the same size bounds, cooperative stop check, and
 /// whole-object SHA-256 + CRC32C verification as [`read_object_verified_pipelined_with_mode`].
@@ -1659,7 +1659,9 @@ pub(crate) fn read_object_verified_direct_buffered(
             dep.file_bytes
         )));
     }
-    const DIRECT_VERIFY_CHUNK: usize = 512 << 10;
+    // Measured L2 sweet spot across Zen 4 (`1 MiB`/core: btrfs `+6.35%`, ext4 `+14.04%` vs 512 KiB)
+    // and M4 Max (`16 MiB` shared: `+0.48%` vs 512 KiB, `+7.94%` vs 8 MiB).
+    const DIRECT_VERIFY_CHUNK: usize = 256 << 10;
     let mut hasher = crate::digest::FastSha256::new();
     let mut crc_state = 0xffff_ffff;
     let mut done = 0usize;
@@ -1698,6 +1700,132 @@ pub(crate) fn read_object_verified_direct_buffered(
         )));
     }
     Ok(true)
+}
+
+/// Open-fd file identity used to guard opt-in live-process `CRC32C`-only re-reads.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LiveFileStamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+#[cfg(unix)]
+pub(crate) fn file_stamp(meta: &std::fs::Metadata) -> LiveFileStamp {
+    use std::os::unix::fs::MetadataExt;
+    LiveFileStamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        size: meta.len(),
+        mtime_sec: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime_sec: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+    }
+}
+
+/// Result metadata returned by [`read_object_verified_direct_buffered_with_stamp`].
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirectReadStamp {
+    pub(crate) stamp: LiveFileStamp,
+    pub(crate) crc_only: bool,
+}
+
+/// Opt-in stamp-guarded counterpart of [`read_object_verified_direct_buffered`].
+///
+/// Always enforces `open_owned` (`O_NOFOLLOW`, regular, single-link, owner-only), exact file
+/// length, cooperative stop checks, and full hardware `CRC32C`. Skips `SHA-256` solely when
+/// `expected_stamp` matches the open descriptor's
+/// `(dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec)`; any
+/// cold open, external touch, chmod, inode swap, or size change transparently falls back to full
+/// `SHA-256 + CRC32C`.
+#[cfg(unix)]
+pub(crate) fn read_object_verified_direct_buffered_with_stamp(
+    root: &DiskRoot,
+    dep: &Dependency,
+    dst: &mut [u8],
+    expected_stamp: Option<LiveFileStamp>,
+    should_stop: impl Fn() -> bool,
+) -> Result<Option<DirectReadStamp>, DiskMiss> {
+    if dep.file_bytes == 0 || dep.file_bytes > OBJECT_BYTE_MAX {
+        return Err(corrupt(format!(
+            "dependency {} is {} bytes, outside 1..={OBJECT_BYTE_MAX}",
+            dep.id, dep.file_bytes
+        )));
+    }
+    if dst.len() as u64 != dep.file_bytes {
+        return Err(DiskMiss::Refused(format!(
+            "direct read buffer for {} is {} bytes, expected {}",
+            dep.id,
+            dst.len(),
+            dep.file_bytes
+        )));
+    }
+    let path = root.object_path(&dep.id);
+    let file = open_owned(&path, root.owner_uid)?;
+    let meta = file
+        .metadata()
+        .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
+    if meta.len() != dep.file_bytes {
+        return Err(corrupt(format!(
+            "object {} is {} bytes on disk, the manifest says {} — truncated or padded",
+            dep.id,
+            meta.len(),
+            dep.file_bytes
+        )));
+    }
+    let stamp = file_stamp(&meta);
+    let crc_only = expected_stamp.is_some_and(|exp| exp == stamp);
+    // Measured L2 sweet spot across Zen 4 (`1 MiB`/core: btrfs `+6.35%`, ext4 `+14.04%` vs 512 KiB)
+    // and M4 Max (`16 MiB` shared: `+0.48%` vs 512 KiB, `+7.94%` vs 8 MiB).
+    const DIRECT_VERIFY_CHUNK: usize = 256 << 10;
+    let mut hasher = (!crc_only).then(crate::digest::FastSha256::new);
+    let mut crc_state = 0xffff_ffff;
+    let mut done = 0usize;
+    while done < dst.len() {
+        if should_stop() {
+            return Err(DiskMiss::Refused("the read was stopped".into()));
+        }
+        let end = (done + DIRECT_VERIFY_CHUNK).min(dst.len());
+        let slice = &mut dst[done..end];
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        let got = try_preadv2_nowait_exact(&file, slice, done as u64)
+            .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
+        #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+        let got = crate::weights::expert_store::pread_at_most(&file, slice, done as u64)
+            .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
+        if got < slice.len() {
+            #[cfg(all(target_os = "linux", not(target_os = "android")))]
+            return Ok(None);
+            #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+            return Err(corrupt(format!(
+                "object {} ended after {} bytes, the manifest says {} — truncated",
+                dep.id,
+                done + got,
+                dep.file_bytes
+            )));
+        }
+        if let Some(h) = hasher.as_mut() {
+            h.update(slice);
+        }
+        crc_state = crc32c_resume(crc_state, slice);
+        done = end;
+    }
+    let crc_ok = (crc32c_resume(crc_state, &[]) ^ 0xffff_ffff) == u32::from_be_bytes(dep.crc32c.0);
+    let sha_ok = hasher.is_none_or(|h| h.finalize()[..] == dep.id.0);
+    if !sha_ok || !crc_ok {
+        return Err(corrupt(format!(
+            "object {} fails its hash or CRC32C on read-back",
+            dep.id
+        )));
+    }
+    Ok(Some(DirectReadStamp { stamp, crc_only }))
 }
 
 /// Like [`read_object_verified_pipelined`], optionally reading through the OS page cache when

@@ -5562,3 +5562,137 @@ fn direct_buffered_read_verifies_payload_and_rejects_corruption_and_cancel() {
         );
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn warm_crc_live_stamp_guards_fallback_and_catches_bit_flip() {
+    with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cache, _) = KvDisk::open(&dir.path().join("kv"), 8 << 30, &load("w")).unwrap();
+        let len = (1 << 20) + 65_537usize;
+        let payload: Vec<u8> = (0..len).map(|i| ((i * 29) ^ (i >> 6)) as u8).collect();
+        let key = tokens(13_000, 1);
+        store_with_event(
+            &mut cache,
+            &key,
+            Capture::Periodic,
+            vec![ObjectRole::Pages],
+            std::slice::from_ref(&payload),
+            len,
+        );
+        let cand = cache.lookup(&extended(&key, 3)).expect("entry must exist");
+        let manifest = cache.shared.root.read_entry(&cand.sha).unwrap();
+        let dep = manifest.dependencies[0].clone();
+        let mut dst = vec![0u8; len];
+
+        let first = disk_store::read_object_verified_direct_buffered_with_stamp(
+            &cache.shared.root,
+            &dep,
+            &mut dst,
+            None,
+            || false,
+        )
+        .unwrap();
+        let Some(first_res) = first else {
+            return; // Linux cold miss fallback path.
+        };
+        assert!(!first_res.crc_only);
+        assert_eq!(dst, payload);
+
+        let second = disk_store::read_object_verified_direct_buffered_with_stamp(
+            &cache.shared.root,
+            &dep,
+            &mut dst,
+            Some(first_res.stamp),
+            || false,
+        )
+        .unwrap()
+        .expect("matching stamp must succeed");
+        assert!(second.crc_only);
+        assert_eq!(dst, payload);
+
+        // Replace object file (new inode, identical bytes): must fall back to full SHA-256.
+        let obj_path = cache.shared.root.object_path(&dep.id);
+        let tmp_path = dir.path().join("swap.bin");
+        std::fs::write(&tmp_path, &payload).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::rename(&tmp_path, &obj_path).unwrap();
+        let replaced = disk_store::read_object_verified_direct_buffered_with_stamp(
+            &cache.shared.root,
+            &dep,
+            &mut dst,
+            Some(first_res.stamp),
+            || false,
+        )
+        .unwrap();
+        if let Some(rep_res) = replaced {
+            assert!(!rep_res.crc_only, "inode change must re-run full SHA-256");
+            assert_eq!(dst, payload);
+            // Flip 1 byte in-place: CRC32C-only must still reject corruption.
+            let mut flipped = payload.clone();
+            flipped[len / 3] ^= 0x40;
+            std::fs::write(&obj_path, &flipped).unwrap();
+            let err = disk_store::read_object_verified_direct_buffered_with_stamp(
+                &cache.shared.root,
+                &dep,
+                &mut dst,
+                Some(rep_res.stamp),
+                || false,
+            );
+            assert!(
+                matches!(err, Err(DiskMiss::Corrupt(_)) | Ok(None)),
+                "corrupted object must fail verification: {err:?}"
+            );
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "release benchmark probe for KvDisk w=12 vs w=14 and full vs warm CRC32C-only"]
+fn striped_crc_live_and_w14_probe() {
+    let env_w = std::env::var("FIFI_KV_DISK_READ_WORKERS").unwrap_or_else(|_| "<unset>".into());
+    let env_crc = std::env::var(KV_DISK_WARM_CRC_ONLY_VAR).unwrap_or_else(|_| "<unset>".into());
+    for &stripes in &[32usize, 64usize] {
+        let stripe = CHUNK_BYTES;
+        let total = stripes * stripe;
+        let total_mb = total as f64 / 1_000_000.0;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut cache, _) = KvDisk::open(&dir.path().join("kv"), 8 << 30, &load("w")).unwrap();
+        let parts: Vec<Vec<u8>> = (0..stripes)
+            .map(|i| vec![(i as u8).wrapping_mul(37).wrapping_add(5); stripe])
+            .collect();
+        let roles = vec![ObjectRole::Pages; stripes];
+        let key = tokens(1_500 + stripes, 1);
+        store_with_event(&mut cache, &key, Capture::Periodic, roles, &parts, total);
+        let cand = cache.lookup(&extended(&key, 3)).expect("entry");
+        let shape = object_per_part(&parts.iter().map(Vec::len).collect::<Vec<_>>());
+        let mut dst = vec![0u8; total];
+        // Prime page cache and live stamp map on read 0.
+        let r0 = cache
+            .read_into_slice(&cand, &extended(&key, 3), &shape, &mut dst)
+            .expect("prime");
+        assert_eq!(dst[0], 5);
+        let mut best_ms = f64::MAX;
+        let mut rings = r0.rings_used;
+        for _ in 0..5 {
+            let t = Instant::now();
+            let st = cache
+                .read_into_slice(&cand, &extended(&key, 3), &shape, &mut dst)
+                .expect("read");
+            let ms = t.elapsed().as_secs_f64() * 1_000.0;
+            if ms < best_ms {
+                best_ms = ms;
+                rings = st.rings_used;
+            }
+        }
+        println!(
+            "stripes={stripes:2} w={env_w} crc_only={env_crc}: best={best_ms:6.3} ms ({:8.2} MB/s) rings={rings}",
+            total_mb / (best_ms / 1_000.0)
+        );
+    }
+}

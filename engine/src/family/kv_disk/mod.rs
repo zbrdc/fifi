@@ -615,6 +615,10 @@ struct State {
     /// Objects verified byte-for-byte in this live process (via write install or full read).
     /// Starts empty on [`KvDisk::open`] so unread offline corruption is still repaired on rewrite.
     verified_live: HashSet<[u8; 32]>,
+    /// Open-fd `(dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec)` captured on full
+    /// `SHA-256 + CRC32C` verification for opt-in `FIFI_KV_DISK_WARM_CRC_ONLY=1` re-reads. Empty on [`KvDisk::open`].
+    #[cfg(unix)]
+    verified_live_stamps: std::collections::HashMap<[u8; 32], disk_store::LiveFileStamp>,
     /// True when at least one object was newly installed or corrupt-repaired since the last
     /// successful [`DiskRoot::sync_objects`] barrier.
     objects_dirty: bool,
@@ -1072,6 +1076,8 @@ impl Shared {
 
     fn remove_object_file(&self, state: &mut State, id: &H64, byte_hint: u64) -> bool {
         state.verified_live.remove(&id.0);
+        #[cfg(unix)]
+        state.verified_live_stamps.remove(&id.0);
         if self.root.remove_object(id) {
             state
                 .unreclaimed_files
@@ -1172,6 +1178,8 @@ impl Shared {
     /// `state.deferred_corrupt_objects` so the purge completes as soon as that hold releases.
     fn purge_corrupt_object(&self, state: &mut State, corrupt_id: &H64) {
         state.verified_live.remove(&corrupt_id.0);
+        #[cfg(unix)]
+        state.verified_live_stamps.remove(&corrupt_id.0);
         if state.has_live_object(&corrupt_id.0) {
             let mut idx = state.records.len();
             while idx > 0 {
@@ -2614,6 +2622,8 @@ impl KvDisk {
             unique_object_bytes,
             object_refs,
             verified_live: HashSet::new(),
+            #[cfg(unix)]
+            verified_live_stamps: std::collections::HashMap::new(),
             objects_dirty: false,
             record_shas,
             lru_order,
@@ -3454,6 +3464,8 @@ impl KvDisk {
         for (id, _, _) in &objects {
             if !state.has_live_object(&id.0) && !state.pinned.contains_key(&id.0) {
                 state.verified_live.remove(&id.0);
+                #[cfg(unix)]
+                state.verified_live_stamps.remove(&id.0);
                 self.shared.root.remove_object(id);
                 report.removed_orphan_objects += 1;
             }
@@ -3770,6 +3782,12 @@ impl Drop for ActiveKvReadFence {
     }
 }
 
+#[cfg(unix)]
+type LiveStampUpdate = ([u8; 32], disk_store::LiveFileStamp);
+#[cfg(not(unix))]
+type LiveStampUpdate = ([u8; 32], ());
+type LiveStampUpdates = Vec<LiveStampUpdate>;
+
 #[allow(clippy::too_many_arguments)]
 fn finish_read_fence(
     shared: &Arc<Shared>,
@@ -3778,6 +3796,7 @@ fn finish_read_fence(
     mut fence: ActiveKvReadFence,
     outcome: Result<(u64, usize), DiskMiss>,
     verified_objects: &[H64],
+    verified_stamps: &[LiveStampUpdate],
     corrupt_objects: &[H64],
 ) -> Result<ReadStats, DiskMiss> {
     let mut state = shared.lock();
@@ -3789,6 +3808,14 @@ fn finish_read_fence(
                     state.verified_live.insert(id.0);
                 }
             }
+            #[cfg(unix)]
+            for &(id, stamp) in verified_stamps {
+                if state.has_live_object(&id) || state.pinned.contains_key(&id) {
+                    state.verified_live_stamps.insert(id, stamp);
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = verified_stamps;
             let stamp = state.tick();
             let mut should_touch = false;
             if let Some(at) = state.sha_index_first(&candidate.sha.0) {
@@ -3866,6 +3893,7 @@ fn read_entry_into(
         fence,
         outcome,
         &verified_objects,
+        &[],
         &corrupt_objects,
     )
 }
@@ -3888,6 +3916,7 @@ fn read_entry_into_targets(
     let fence =
         preacquired_fence.unwrap_or_else(|| ActiveKvReadFence::acquire(shared, candidate.sha.0));
     let mut verified_objects: Vec<H64> = Vec::new();
+    let mut verified_stamps = LiveStampUpdates::new();
     let mut corrupt_objects: Vec<H64> = Vec::new();
     let outcome = read_inner_on_targets(
         shared,
@@ -3899,6 +3928,7 @@ fn read_entry_into_targets(
         false,
         cancel,
         &mut verified_objects,
+        &mut verified_stamps,
         &mut corrupt_objects,
     );
     finish_read_fence(
@@ -3908,6 +3938,7 @@ fn read_entry_into_targets(
         fence,
         outcome,
         &verified_objects,
+        &verified_stamps,
         &corrupt_objects,
     )
 }
@@ -3927,6 +3958,7 @@ fn read_entry_into_slice(
     let fence =
         preacquired_fence.unwrap_or_else(|| ActiveKvReadFence::acquire(shared, candidate.sha.0));
     let mut verified_objects: Vec<H64> = Vec::new();
+    let mut verified_stamps = LiveStampUpdates::new();
     let mut corrupt_objects: Vec<H64> = Vec::new();
     let mut targets = [(0usize, target)];
     let outcome = read_inner_on_targets(
@@ -3939,6 +3971,7 @@ fn read_entry_into_slice(
         true,
         cancel,
         &mut verified_objects,
+        &mut verified_stamps,
         &mut corrupt_objects,
     );
     finish_read_fence(
@@ -3948,6 +3981,7 @@ fn read_entry_into_slice(
         fence,
         outcome,
         &verified_objects,
+        &verified_stamps,
         &corrupt_objects,
     )
 }
@@ -4194,6 +4228,7 @@ fn read_inner_on_targets(
     allow_overlap_fallback: bool,
     cancel: Option<&AtomicBool>,
     verified_objects: &mut Vec<H64>,
+    verified_stamps: &mut LiveStampUpdates,
     corrupt_objects: &mut Vec<H64>,
 ) -> Result<(u64, usize), DiskMiss> {
     let object_bytes = shape.object_bytes();
@@ -4334,6 +4369,17 @@ fn read_inner_on_targets(
     let stop = AtomicBool::new(false);
     let failure: Mutex<Option<DiskMiss>> = Mutex::new(None);
     let corrupt_found: Mutex<Vec<H64>> = Mutex::new(Vec::new());
+    let recorded_stamps: Mutex<LiveStampUpdates> = Mutex::new(Vec::new());
+    let warm_crc_only = resolve_warm_crc_only();
+    #[cfg(unix)]
+    let expected_stamps: Vec<Option<disk_store::LiveFileStamp>> = if warm_crc_only {
+        let state = shared.lock();
+        deps.iter()
+            .map(|dep| state.verified_live_stamps.get(&dep.id.0).copied())
+            .collect()
+    } else {
+        vec![None; deps.len()]
+    };
     let root = &shared.root;
     let base_workers = workers.min(rings.len());
     let extra_workers = workers.saturating_sub(base_workers);
@@ -4343,8 +4389,16 @@ fn read_inner_on_targets(
     std::thread::scope(|scope| {
         for ring in primary_base.iter_mut().chain(primary_extra.iter_mut()) {
             let prefetch = spare_iter.next();
-            let (next, stop, dep_jobs, failure, corrupt_found) =
-                (&next, &stop, &dep_jobs, &failure, &corrupt_found);
+            let (next, stop, dep_jobs, failure, corrupt_found, recorded_stamps) = (
+                &next,
+                &stop,
+                &dep_jobs,
+                &failure,
+                &corrupt_found,
+                &recorded_stamps,
+            );
+            #[cfg(unix)]
+            let expected_stamps = &expected_stamps;
             scope.spawn(move || {
                 read_objects_direct(
                     root,
@@ -4352,16 +4406,25 @@ fn read_inner_on_targets(
                     ring,
                     prefetch,
                     allow_page_cache,
+                    warm_crc_only,
+                    #[cfg(unix)]
+                    expected_stamps,
                     next,
                     stop,
                     cancel,
                     dep_jobs,
                     failure,
                     corrupt_found,
+                    recorded_stamps,
                 );
             });
         }
     });
+    verified_stamps.extend(
+        recorded_stamps
+            .into_inner()
+            .unwrap_or_else(|p| p.into_inner()),
+    );
     corrupt_objects.extend(
         corrupt_found
             .into_inner()
@@ -4379,6 +4442,46 @@ fn read_inner_on_targets(
 type DepSlices<'a> = Vec<(u64, u64, &'a mut [u8])>;
 
 /// Reads dependencies directly into disjoint caller slice targets owned by each worker job.
+fn try_read_single_direct_buffered(
+    root: &DiskRoot,
+    dep: &disk_store::Dependency,
+    dst: &mut [u8],
+    warm_crc_only: bool,
+    #[cfg(unix)] expected_stamp: Option<disk_store::LiveFileStamp>,
+    recorded_stamps: &Mutex<LiveStampUpdates>,
+    should_stop: impl Fn() -> bool,
+) -> Option<Result<(), DiskMiss>> {
+    #[cfg(unix)]
+    if warm_crc_only {
+        return match disk_store::read_object_verified_direct_buffered_with_stamp(
+            root,
+            dep,
+            dst,
+            expected_stamp,
+            should_stop,
+        ) {
+            Ok(Some(res)) => {
+                if !res.crc_only {
+                    recorded_stamps
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .push((dep.id.0, res.stamp));
+                }
+                Some(Ok(()))
+            }
+            Ok(None) => None,
+            Err(miss) => Some(Err(miss)),
+        };
+    }
+    #[cfg(not(unix))]
+    let _ = (warm_crc_only, recorded_stamps);
+    match disk_store::read_object_verified_direct_buffered(root, dep, dst, should_stop) {
+        Ok(true) => Some(Ok(())),
+        Ok(false) => None,
+        Err(miss) => Some(Err(miss)),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_objects_direct(
     root: &DiskRoot,
@@ -4386,12 +4489,15 @@ fn read_objects_direct(
     ring: &mut ODirectRing,
     mut prefetch_ring: Option<&mut ODirectRing>,
     allow_page_cache: bool,
+    warm_crc_only: bool,
+    #[cfg(unix)] expected_stamps: &[Option<disk_store::LiveFileStamp>],
     next: &AtomicUsize,
     stop: &AtomicBool,
     cancel: Option<&AtomicBool>,
     dep_jobs: &[Mutex<Option<DepSlices<'_>>>],
     failure: &Mutex<Option<DiskMiss>>,
     corrupt_found: &Mutex<Vec<H64>>,
+    recorded_stamps: &Mutex<LiveStampUpdates>,
 ) {
     loop {
         let index = next.fetch_add(1, Ordering::Relaxed);
@@ -4416,16 +4522,16 @@ fn read_objects_direct(
         let mut fallback_allow_page_cache = allow_page_cache;
         let direct_outcome = if full_single_dst {
             fallback_allow_page_cache = false;
-            match disk_store::read_object_verified_direct_buffered(
+            try_read_single_direct_buffered(
                 root,
                 &deps[index],
                 targets[0].2,
+                warm_crc_only,
+                #[cfg(unix)]
+                expected_stamps[index],
+                recorded_stamps,
                 should_stop,
-            ) {
-                Ok(true) => Some(Ok(())),
-                Ok(false) => None,
-                Err(miss) => Some(Err(miss)),
-            }
+            )
         } else {
             None
         };
@@ -4895,7 +5001,8 @@ const DEFAULT_CONCURRENT_ASYNC_READS: usize = 2;
 
 const READ_WORKERS: usize = 4;
 /// Upper bound on parallel read workers on Apple Silicon solo full-pool restores (measured peak
-/// at `w=12` across `120x560 KiB`, `49x4 MiB`, and `32x8 MiB` shapes on M4 Max).
+/// at `w=12` across `120x560 KiB`, `49x4 MiB`, `32x8 MiB`, and `64x8 MiB` `CRC32C`-only `67.9 GB/s`;
+/// `w=14` regressed `64x8 MiB` `CRC32C`-only `7.903 -> 8.508 ms` and default `striped_read_and_dedup_probe`).
 const APPLE_MAX_READ_WORKERS: usize = 12;
 /// Upper bound on parallel verified read workers on Linux `btrfs` or fast measured NVMe drives
 /// (`calibrated_read_bps >= FAST_NVME_READ_FLOOR_BPS`). Measured `O_DIRECT` + SHA-256 scaling:
@@ -4988,6 +5095,18 @@ fn recycle_chunk_buf(pool: &std::sync::Mutex<Vec<Vec<u8>>>, buf: Vec<u8>) {
 /// - unset/`auto`: enabled on unpressured Apple Silicon APFS (`room >= 2 * total_bytes + 2 GiB`);
 ///   stays off on Linux until `btrfs` + `ext4` end-to-end qualification completes.
 pub(crate) const KV_DISK_BUFFERED_READ_VAR: &str = "FIFI_KV_DISK_BUFFERED_READ";
+/// Opt-in experimental switch (`=1`/`true`/`on`/`yes`): on live-process re-reads whose open-fd
+/// `(dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec)` matches an earlier full
+/// `SHA-256 + CRC32C` check, verifies exact length + hardware `CRC32C` only. Default/unset/`auto`/
+/// `0`/malformed stays on full `SHA-256 + CRC32C`.
+pub(crate) const KV_DISK_WARM_CRC_ONLY_VAR: &str = "FIFI_KV_DISK_WARM_CRC_ONLY";
+
+fn resolve_warm_crc_only() -> bool {
+    crate::env_switch::parse_auto_or_bool_env(KV_DISK_WARM_CRC_ONLY_VAR)
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
 const BUFFERED_READ_MIN_SPARE_BYTES: u64 = 2 << 30;
 
 fn resolve_buffered_read(
@@ -5572,6 +5691,8 @@ fn try_dedup_verified_live(
     }
     if !meta_ok {
         state.verified_live.remove(&sha);
+        #[cfg(unix)]
+        state.verified_live_stamps.remove(&sha);
     }
     shared.release_pinned_objects(&mut state, &[id]);
     None
