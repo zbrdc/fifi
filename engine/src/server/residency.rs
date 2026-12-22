@@ -503,6 +503,35 @@ struct VictimDrainOutcome {
     victim_page_cache: Option<VictimPageCacheReceipt>,
 }
 
+struct SwitchVictimPlan {
+    target_model_dir: PathBuf,
+    target_owner_id: ResourceOwnerId,
+    target_engine: EngineConfig,
+    dead_victims: Vec<(String, PathBuf, Arc<LiveWorker>)>,
+    lru_victim: Option<(String, PathBuf, Arc<LiveWorker>)>,
+    live_count_after_dead: usize,
+    remaining_live_residents: usize,
+}
+
+#[derive(Default)]
+struct CoResidentReservation {
+    dev_reservations: Vec<(ResourceCategory, LedgerReservation)>,
+    finalized_requirements: Vec<(ResourceCategory, u64)>,
+    host_staging_reservation: Option<LedgerReservation>,
+    host_persistent_reservation: Option<LedgerReservation>,
+    step1b_vram_used_mib: Option<u64>,
+    planned_device_bytes: Option<u64>,
+    planned_host_bytes: Option<u64>,
+}
+
+impl CoResidentReservation {
+    fn clear_all(&mut self) {
+        self.dev_reservations.clear();
+        drop(self.host_staging_reservation.take());
+        drop(self.host_persistent_reservation.take());
+    }
+}
+
 /// Active RAII lease on a resident worker. Keeps `inflight > 0` until the forwarded HTTP
 /// request (including its full SSE response stream) finishes or cancels, preventing eviction
 /// mid-generation.
@@ -1305,26 +1334,13 @@ impl ResidencyManager {
         let total_began = Instant::now();
         // A failed slot is loaded again at most once per cooldown: the requests queued behind a
         // failed load get its failure instead of another worker start.
-        let in_cooldown = {
-            let inner = self.inner.lock().unwrap_or_else(poison);
-            inner
-                .slots
-                .iter()
-                .find(|s| s.spec.id == target_id)
-                .and_then(|slot| match (&slot.phase, slot.failed_at) {
-                    (SlotPhase::Failed(message), Some(at)) => {
-                        cooldown_left(at).map(|_| message.clone())
-                    }
-                    _ => None,
-                })
-        };
-        if let Some(failure) = in_cooldown {
+        if let Some(failure) = self.cooldown_failure(target_id) {
             return Err(failure);
         }
         // 1. Reap all crashed/exited resident slots first so their stale ledger allocations are
         //    reclaimed immediately; then select one live LRU victim only if live slots still fill
         //    `self.policy.max_resident`.
-        let (
+        let SwitchVictimPlan {
             target_model_dir,
             target_owner_id,
             target_engine,
@@ -1332,72 +1348,7 @@ impl ResidencyManager {
             lru_victim,
             live_count_after_dead,
             remaining_live_residents,
-        ) = {
-            let mut inner = self.inner.lock().unwrap_or_else(poison);
-            let Some((target_dir, target_owner_id, target_engine)) = inner
-                .slots
-                .iter()
-                .find(|s| s.spec.id == target_id)
-                .map(|s| (s.spec.model_dir.clone(), s.owner_id, s.spec.engine.clone()))
-            else {
-                return Err(format!("unknown managed engine {target_id}"));
-            };
-            // Even an exclusive slot without a HostLedger is a scalar launcher.
-            super::admission::check_scalar_worker_device_set(&target_engine)?;
-            inner.switching_target = Some(target_id.to_string());
-            let mut dead_victims = Vec::new();
-            for slot in &mut inner.slots {
-                if matches!(&slot.phase, SlotPhase::Resident(w) if !w.is_alive()) {
-                    let old_phase = std::mem::replace(&mut slot.phase, SlotPhase::Draining);
-                    let worker = match old_phase {
-                        SlotPhase::Resident(w) => w,
-                        _ => unreachable!("filtered on Resident"),
-                    };
-                    dead_victims.push((slot.spec.id.clone(), slot.spec.model_dir.clone(), worker));
-                }
-            }
-            let live_count = inner
-                .slots
-                .iter()
-                .filter(|s| matches!(&s.phase, SlotPhase::Resident(w) if w.is_alive()))
-                .count();
-            let lru_idx = if live_count < self.policy.max_resident {
-                None
-            } else {
-                // Prefer evicting an idle LRU resident worker (`inflight == 0`) over an actively
-                // leased worker (`inflight > 0`) when co-resident slots are full.
-                inner
-                    .slots
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| matches!(&s.phase, SlotPhase::Resident(w) if w.is_alive()))
-                    .min_by_key(|(_, s)| (s.inflight > 0, s.last_used_seq))
-                    .map(|(i, _)| i)
-            };
-            let remaining = if lru_idx.is_some() {
-                live_count.saturating_sub(1)
-            } else {
-                live_count
-            };
-            let lru_victim = lru_idx.map(|idx| {
-                let slot = &mut inner.slots[idx];
-                let old_phase = std::mem::replace(&mut slot.phase, SlotPhase::Draining);
-                let worker = match old_phase {
-                    SlotPhase::Resident(w) => w,
-                    _ => unreachable!("filtered on Resident"),
-                };
-                (slot.spec.id.clone(), slot.spec.model_dir.clone(), worker)
-            });
-            (
-                target_dir,
-                target_owner_id,
-                target_engine,
-                dead_victims,
-                lru_victim,
-                live_count,
-                remaining,
-            )
-        };
+        } = self.select_switch_victims(target_id)?;
         let _switching_guard = SwitchTargetGuard { inner: &self.inner };
         // Cancel and join any prior background PTE-promotion job off the Tokio worker thread
         // before probing page cache, starting predictive staging, or draining/reclaiming victims.
@@ -1410,69 +1361,21 @@ impl ResidencyManager {
                 .ok()
                 .flatten();
 
-        // Adopt any matching proactive staging job, or launch drain-overlapped advisory warming
-        // when predictive staging is opted in and at least one victim is about to drain.
-        let taken_stage = self.active_stage.lock().unwrap_or_else(poison).take();
-        let mut stage_job: Option<ActiveStageJob> = match taken_stage {
-            Some(job) if job.target_id() == target_id => Some(job),
-            Some(other) => {
-                self.cancel_stage_job_async(other, "switch_requested_different_model")
-                    .await;
-                None
-            }
-            None => None,
-        };
-        if stage_job.is_none()
-            && self.predictive_staging_enabled
-            && (lru_victim.is_some() || !dead_victims.is_empty())
-        {
-            let stage_id = target_id.to_string();
-            let stage_dir = target_model_dir.clone();
-            let pre_probe = target_page_cache_before.clone();
-            stage_job = tokio::task::spawn_blocking(move || {
-                ActiveStageJob::start_with_probe(
-                    stage_id,
-                    stage_dir,
-                    "in_process_overlapped",
-                    pre_probe.as_ref(),
-                )
-            })
-            .await
-            .ok();
-        }
+        let has_victims = lru_victim.is_some() || !dead_victims.is_empty();
+        let mut stage_job = self
+            .start_or_adopt_stage_job(
+                target_id,
+                &target_model_dir,
+                target_page_cache_before.as_ref(),
+                has_victims,
+            )
+            .await;
         let overlap_began = Instant::now();
 
         let victim_meta = lru_victim
             .as_ref()
             .or_else(|| dead_victims.last())
             .map(|(id, dir, _)| (id.clone(), dir.clone()));
-        let mut last_dead_outcome: Option<VictimDrainOutcome> = None;
-        for dead in dead_victims {
-            let remaining_for_dead = if lru_victim.is_some() {
-                live_count_after_dead
-            } else {
-                remaining_live_residents
-            };
-            match self
-                .drain_victim_phase(
-                    target_id,
-                    &target_model_dir,
-                    target_page_cache_before.as_ref(),
-                    Some(dead),
-                    remaining_for_dead,
-                )
-                .await
-            {
-                Ok(outcome) => last_dead_outcome = Some(outcome),
-                Err(err) => {
-                    if let Some(job) = stage_job.take() {
-                        self.cancel_stage_job_async(job, "victim_drain_failed")
-                            .await;
-                    }
-                    return Err(err);
-                }
-            }
-        }
         let VictimDrainOutcome {
             from_engine,
             wait_inflight_ms,
@@ -1484,28 +1387,18 @@ impl ResidencyManager {
             vram_within_baseline,
             drain_outcome,
             victim_page_cache,
-        } = match (lru_victim, last_dead_outcome) {
-            (None, Some(dead_outcome)) => dead_outcome,
-            (maybe_lru, _) => match self
-                .drain_victim_phase(
-                    target_id,
-                    &target_model_dir,
-                    target_page_cache_before.as_ref(),
-                    maybe_lru,
-                    remaining_live_residents,
-                )
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    if let Some(job) = stage_job.take() {
-                        self.cancel_stage_job_async(job, "victim_drain_failed")
-                            .await;
-                    }
-                    return Err(err);
-                }
-            },
-        };
+        } = self
+            .drain_victims_for_switch(
+                target_id,
+                &target_model_dir,
+                target_page_cache_before.as_ref(),
+                dead_victims,
+                lru_victim,
+                live_count_after_dead,
+                remaining_live_residents,
+                &mut stage_job,
+            )
+            .await?;
 
         let overlapped_with_drain_ms = if from_engine.is_some() {
             overlap_began.elapsed().as_secs_f64() * 1000.0
@@ -1527,433 +1420,57 @@ impl ResidencyManager {
             )
         })?;
         let enforce_cp_admission = shared_cross_process || has_cp_peers;
-        let mut dev_reservations: Vec<(ResourceCategory, LedgerReservation)> = Vec::new();
-        // What the parent will require per category once the plan is materialized.
-        let mut finalized_requirements: Vec<(ResourceCategory, u64)> = Vec::new();
-        let mut host_staging_reservation: Option<LedgerReservation> = None;
-        let mut host_persistent_reservation: Option<LedgerReservation> = None;
-        let mut step1b_vram_used_mib: Option<u64> = None;
-        let mut planned_device_bytes: Option<u64> = None;
-        let mut planned_host_bytes: Option<u64> = None;
+        let mut co_res = CoResidentReservation::default();
         if remaining_live_residents > 0 || enforce_cp_admission {
-            let others_promised = match HostLedger::try_others_promised_bytes() {
-                Ok(promised) => promised,
-                Err(err) => {
-                    if let Some(job) = stage_job.take() {
-                        self.cancel_stage_job_async(job, "co_resident_host_ledger_failed")
-                            .await;
-                    }
-                    return Err(format!(
-                        "memory_plan: co-resident admission refused for {target_id}: HostLedger check failed: {err:?}"
-                    ));
-                }
-            };
-            self.ledger.record_host_ledger_promises(others_promised);
-
-            let backend_domain = self.backend_domain;
-            let dev_domain = self.ledger.canonical_device_domain();
-            let dev_cap = self.ledger.domain_capacity(dev_domain);
-            let ledger_headroom_bytes =
-                (dev_cap > 0).then(|| self.ledger.domain_headroom(dev_domain));
-            let outstanding_device_bytes = self
-                .ledger
-                .snapshot()
-                .domain(dev_domain)
-                .outstanding_credits;
-            let host_domain = self.ledger.canonical_host_domain();
-            let host_cap = self.ledger.domain_capacity(host_domain);
-            let host_avail_mib = (backend_domain == PhysicalBackendDomain::DiscreteGpu
-                && host_cap > 0)
-                .then(|| self.ledger.domain_headroom(host_domain) / MIB_BYTES);
-            let probe = Arc::clone(&self.vram_probe);
-            let engine_for_plan = target_engine.clone();
-            let id_for_plan = target_id.to_string();
-            let admission = tokio::task::spawn_blocking(move || {
-                let reading = probe();
-                let demand = check_co_resident_physical_admission_with_budget(
-                    &id_for_plan,
-                    &engine_for_plan,
-                    reading,
-                    backend_domain,
-                    host_avail_mib,
-                    outstanding_device_bytes,
-                    ledger_headroom_bytes,
-                )?;
-                Ok::<(RuntimeMemoryDemand, Option<u64>), String>((
-                    demand,
-                    reading.map(|r| r.used_mib),
-                ))
-            })
-            .await
-            .map_err(|e| format!("memory_plan: co-resident admission probe failed: {e}"))?;
-
-            let (demand, probed_used_mib) = match admission {
-                Ok(ok) => ok,
-                Err(err) => {
-                    if let Some(job) = stage_job.take() {
-                        self.cancel_stage_job_async(job, "co_resident_admission_refused")
-                            .await;
-                    }
-                    tracing::warn!(
-                        operation = "co_resident_admission",
-                        engine = target_id,
-                        family = target_engine.family.as_str(),
-                        slots = remaining_live_residents,
-                        outcome = "refused",
-                        reason = "physical_vram_or_plan_refused",
-                        "co-resident pre-spawn admission refused"
-                    );
-                    return Err(err);
-                }
-            };
-            step1b_vram_used_mib = probed_used_mib;
-            planned_device_bytes = Some(demand.total_device_bytes());
-            planned_host_bytes = Some(demand.total_host_bytes());
-            finalized_requirements = demand.device_finalized_requirements();
-
-            let reserve_result: Result<(), String> = (|| {
-                if dev_cap > 0 {
-                    for (cat, bytes) in demand.device_ledger_requests() {
-                        let res = self
-                            .ledger
-                            .try_reserve(target_owner_id, dev_domain, cat, bytes)
-                            .map_err(|reserve_err| {
-                                format!(
-                                    "memory_plan: co-resident admission refused for {target_id}: {} ({} bytes requested in {cat:?}, {} bytes headroom available)",
-                                    reserve_err.reason,
-                                    reserve_err.requested_bytes,
-                                    reserve_err.available_bytes,
-                                )
-                            })?;
-                        dev_reservations.push((cat, res));
-                    }
-                }
-                if host_cap > 0 && backend_domain == PhysicalBackendDomain::DiscreteGpu {
-                    let (host_persistent, host_transient) = demand.split_host_bytes();
-                    if host_persistent > 0 {
-                        let res = self
-                            .ledger
-                            .try_reserve(
-                                target_owner_id,
-                                host_domain,
-                                ResourceCategory::ExpertWeights,
-                                host_persistent,
-                            )
-                            .map_err(|reserve_err| {
-                                format!(
-                                    "memory_plan: co-resident host-RAM admission refused for {target_id}: {} ({} bytes persistent requested, {} bytes headroom available)",
-                                    reserve_err.reason,
-                                    reserve_err.requested_bytes,
-                                    reserve_err.available_bytes,
-                                )
-                            })?;
-                        host_persistent_reservation = Some(res);
-                    }
-                    if host_transient > 0 {
-                        let res = self
-                            .ledger
-                            .try_reserve(
-                                target_owner_id,
-                                host_domain,
-                                ResourceCategory::StagingBuffers,
-                                host_transient,
-                            )
-                            .map_err(|reserve_err| {
-                                format!(
-                                    "memory_plan: co-resident host-staging admission refused for {target_id}: {} ({} bytes staging requested, {} bytes headroom available)",
-                                    reserve_err.reason,
-                                    reserve_err.requested_bytes,
-                                    reserve_err.available_bytes,
-                                )
-                            })?;
-                        host_staging_reservation = Some(res);
-                    }
-                }
-                Ok(())
-            })();
-
-            if let Err(err) = reserve_result {
-                dev_reservations.clear();
-                drop(host_staging_reservation.take());
-                drop(host_persistent_reservation.take());
-                if let Some(job) = stage_job.take() {
-                    self.cancel_stage_job_async(job, "co_resident_ledger_refused")
-                        .await;
-                }
-                tracing::warn!(
-                    operation = "co_resident_admission",
-                    engine = target_id,
-                    family = target_engine.family.as_str(),
-                    slots = remaining_live_residents,
-                    bytes = demand.total_device_bytes(),
-                    outcome = "refused",
-                    reason = "ledger_headroom_exhausted",
-                    "co-resident ResourceLedger reservation refused"
-                );
-                return Err(err);
-            }
-            tracing::info!(
-                operation = "co_resident_admission",
-                engine = target_id,
-                family = target_engine.family.as_str(),
-                slots = remaining_live_residents,
-                bytes = demand.total_device_bytes(),
-                outcome = "admitted",
-                "co-resident pre-spawn admission succeeded"
-            );
+            co_res = self
+                .admit_and_reserve_co_resident(
+                    target_id,
+                    target_owner_id,
+                    &target_engine,
+                    remaining_live_residents,
+                    &mut stage_job,
+                )
+                .await?;
         }
 
-        let predictive_stage = match stage_job {
-            Some(job) => {
-                let selection_reason = self.predictive_staging_selection_reason;
-                tokio::task::spawn_blocking(move || {
-                    let mut receipt = job.finish_for_load(overlapped_with_drain_ms);
-                    receipt.selection_reason = Some(selection_reason);
-                    receipt
-                })
-                .await
-                .ok()
-            }
-            None => None,
-        };
+        let predictive_stage = self
+            .finish_stage_job_receipt(stage_job, overlapped_with_drain_ms)
+            .await;
 
-        let host_weight_backing = if self.host_weight_backing_enabled {
-            let backings = Arc::clone(&self.retained_backings);
-            let t_id = target_id.to_string();
-            let t_dir = target_model_dir.clone();
-            let v_meta = victim_meta;
-            let victim_action = victim_page_cache.as_ref().map(|v| v.action);
-            tokio::task::spawn_blocking(move || {
-                reconcile_retained_host_backing(&backings, &t_id, &t_dir, v_meta, victim_action)
-            })
-            .await
-            .ok()
-        } else {
-            None
-        };
+        let host_weight_backing = self
+            .reconcile_host_weight_backing(
+                target_id,
+                &target_model_dir,
+                victim_meta,
+                victim_page_cache.as_ref().map(|v| v.action),
+            )
+            .await;
 
-        if planned_device_bytes.is_none()
+        if co_res.planned_device_bytes.is_none()
             && (self.policy.max_resident > 1 || self.ledger.has_cross_process_ledger())
+            && let Some((dev_b, host_b)) = self.probe_planned_memory_bytes(&target_engine).await
         {
-            let backend_domain = self.backend_domain;
-            let probe = Arc::clone(&self.vram_probe);
-            let engine_for_plan = target_engine.clone();
-            let host_domain = self.ledger.canonical_host_domain();
-            let host_cap = self.ledger.domain_capacity(host_domain);
-            let host_avail_bytes = (host_cap > 0).then(|| self.ledger.domain_headroom(host_domain));
-            let planned_pair = tokio::task::spawn_blocking(move || {
-                let free_device_bytes = probe().map(|r| {
-                    r.total_mib
-                        .saturating_sub(r.used_mib)
-                        .saturating_mul(MIB_BYTES)
-                });
-                let budget = super::admission::PhysicalAdmissionBudget {
-                    free_device_bytes,
-                    outstanding_device_reservations_bytes: 0,
-                    host_available_bytes: host_avail_bytes,
-                    topology: match backend_domain {
-                        PhysicalBackendDomain::DiscreteGpu => {
-                            crate::family::step::expert_placement::PlacementTopology::Discrete
-                        }
-                        PhysicalBackendDomain::UnifiedMemory => {
-                            crate::family::step::expert_placement::PlacementTopology::Unified {
-                                working_set_ceiling_bytes: free_device_bytes,
-                            }
-                        }
-                    },
-                };
-                super::admission::plan_runtime_memory_demand_for_budget(&engine_for_plan, budget)
-                    .or_else(|_| super::admission::plan_runtime_memory_demand(&engine_for_plan))
-                    .ok()
-                    .map(|d| (d.total_device_bytes(), d.total_host_bytes()))
-            })
-            .await
-            .ok()
-            .flatten();
-            if let Some((dev_b, host_b)) = planned_pair {
-                planned_device_bytes = Some(dev_b);
-                planned_host_bytes = Some(host_b);
-            }
+            co_res.planned_device_bytes = Some(dev_b);
+            co_res.planned_host_bytes = Some(host_b);
         }
 
-        let before_load_mib = match step1b_vram_used_mib.or(vram_after_unload_mib) {
+        let before_load_mib = match co_res.step1b_vram_used_mib.or(vram_after_unload_mib) {
             Some(used) => Some(used),
             None => self.probe_used_vram_mib().await.or(self.vram_baseline_mib),
         };
 
         // 2. Mark target as Loading and spawn its worker process.
-        let spec = {
-            let mut inner = self.inner.lock().unwrap_or_else(poison);
-            let slot = inner
-                .slots
-                .iter_mut()
-                .find(|s| s.spec.id == target_id)
-                .ok_or_else(|| format!("unknown managed engine {target_id}"))?;
-            slot.phase = SlotPhase::Loading;
-            slot.spec.clone()
-        };
-
         let dev_domain = self.ledger.canonical_device_domain();
-        let headroom = self.headroom_input(dev_domain, 0);
-        if headroom.capacity_bytes > 0 && headroom.available_with_reclaim_bytes() == 0 {
-            eprintln!(
-                "residency: WARNING loading {target_id} with 0 bytes free+reclaimable in {:?} \
-                 (capacity={} committed={})",
-                dev_domain, headroom.capacity_bytes, headroom.committed_physical_bytes
-            );
-        }
-        let stage_guard = match StageGuard::acquire(&spec.engine) {
-            Ok(guard) => guard,
-            Err(error) => {
-                dev_reservations.clear();
-                drop(host_staging_reservation.take());
-                drop(host_persistent_reservation.take());
-                let msg = format!("target {target_id}: {error}");
-                self.finish_failed_load(target_id, &msg, predictive_stage.as_ref());
-                return Err(msg);
-            }
-        };
-        let stage_key = stage_guard.key().map(str::to_owned);
-        let mut worker_grant: Option<IssuedWorkerGrantGuard> = None;
-        let mut worker_grant_env: Option<String> = None;
-        if self.ledger.has_cross_process_ledger() && HostLedger::env_override() != Some(false) {
-            let is_unified = self.ledger.topology().is_unified();
-            let dev_slot = self.ledger.slot_domain(dev_domain).index();
-            let host_domain = self.ledger.canonical_host_domain();
-            let host_slot = self.ledger.slot_domain(host_domain).index();
-            let dev_reserved: u64 = dev_reservations
-                .iter()
-                .map(|(_, r)| r.reserved_bytes())
-                .fold(0u64, u64::saturating_add);
-            let host_reserved = host_persistent_reservation
-                .as_ref()
-                .map_or(0, LedgerReservation::reserved_bytes)
-                .saturating_add(
-                    host_staging_reservation
-                        .as_ref()
-                        .map_or(0, LedgerReservation::reserved_bytes),
-                );
-            let mut parent_backed_bytes = [0u64; PHYSICAL_DOMAIN_COUNT];
-            parent_backed_bytes[dev_slot] =
-                parent_backed_bytes[dev_slot].saturating_add(dev_reserved);
-            if host_reserved > 0 {
-                parent_backed_bytes[host_slot] =
-                    parent_backed_bytes[host_slot].saturating_add(host_reserved);
-            }
-            let mut authorized_bytes = parent_backed_bytes;
-            if let Some(dev_planned) = planned_device_bytes {
-                if is_unified {
-                    let combined = dev_planned.max(planned_host_bytes.unwrap_or(0));
-                    authorized_bytes[dev_slot] = authorized_bytes[dev_slot].max(combined);
-                } else {
-                    authorized_bytes[dev_slot] = authorized_bytes[dev_slot].max(dev_planned);
-                }
-            }
-            if !is_unified && let Some(host_planned) = planned_host_bytes {
-                authorized_bytes[host_slot] = authorized_bytes[host_slot].max(host_planned);
-            }
-            let unified_accel_parent_backed = dev_reservations
-                .iter()
-                .filter(|(_, r)| is_unified && r.domain() == PhysicalMemoryDomain::DiscreteDevice)
-                .map(|(_, r)| r.reserved_bytes())
-                .fold(0u64, u64::saturating_add);
-            let unified_accel_authorized = if is_unified {
-                unified_accel_parent_backed.max(planned_device_bytes.unwrap_or(0))
-            } else {
-                0
-            };
-            let category_commitments =
-                grant_category_commitments(&dev_reservations, host_persistent_reservation.as_ref());
-            let grant_res = self.ledger.issue_worker_grant(IssueWorkerGrantInput {
-                device_key: self.device_key.clone(),
-                strict_ceiling: self.strict_worker_grants,
-                authorized_bytes,
-                parent_backed_bytes,
-                unified_accel_authorized,
-                unified_accel_parent_backed,
-                commitment_version: 1,
-                category_commitments,
-            });
-            let encoded = grant_res.and_then(|g| {
-                let env_str = g.encoded_env()?;
-                Ok((g, env_str))
-            });
-            match encoded {
-                Ok((g, env_str)) => {
-                    worker_grant = Some(g);
-                    worker_grant_env = Some(env_str);
-                }
-                Err(err) => {
-                    drop(stage_guard);
-                    dev_reservations.clear();
-                    drop(host_staging_reservation.take());
-                    drop(host_persistent_reservation.take());
-                    let msg = format!(
-                        "memory_plan: host ledger grant failed for {target_id}: {}",
-                        err.describe()
-                    );
-                    self.finish_failed_load(target_id, &msg, predictive_stage.as_ref());
-                    return Err(msg);
-                }
-            }
-        }
-
-        let load_began = Instant::now();
-        let binary = self.binary.clone();
-        let seq = SPAWN_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-        let load_timeout = Duration::from_secs(self.policy.load_timeout_secs);
-        let spawn_result = tokio::task::spawn_blocking(move || {
-            spawn_and_wait_ready(
-                &spec,
-                binary,
-                seq,
-                load_timeout,
-                stage_key.as_deref(),
-                worker_grant_env.as_deref(),
+        let (worker, worker_io, load_profile, mut worker_grant, load_ms) = self
+            .spawn_worker_for_switch(
+                target_id,
+                &target_engine,
+                remaining_live_residents,
+                dev_domain,
+                &mut co_res,
+                predictive_stage.as_ref(),
             )
-        })
-        .await;
-        drop(stage_guard);
-        drop(host_staging_reservation.take());
-        let (worker, worker_io, load_profile) = match spawn_result {
-            Ok(Ok((worker, worker_io, load_profile))) => {
-                (Arc::new(worker), worker_io, load_profile)
-            }
-            Ok(Err(error)) => {
-                dev_reservations.clear();
-                drop(host_persistent_reservation.take());
-                drop(worker_grant.take());
-                tracing::warn!(
-                    operation = "residency_switch",
-                    engine = target_id,
-                    family = target_engine.family.as_str(),
-                    slots = remaining_live_residents,
-                    outcome = "spawn_failed",
-                    reason = "worker_startup_error",
-                    "residency worker failed before reporting ready"
-                );
-                self.finish_failed_load(target_id, &error, predictive_stage.as_ref());
-                return Err(error);
-            }
-            Err(join_err) => {
-                dev_reservations.clear();
-                drop(host_persistent_reservation.take());
-                drop(worker_grant.take());
-                tracing::warn!(
-                    operation = "residency_switch",
-                    engine = target_id,
-                    family = target_engine.family.as_str(),
-                    slots = remaining_live_residents,
-                    outcome = "spawn_failed",
-                    reason = "spawn_task_panicked",
-                    "residency spawn task failed"
-                );
-                let error = format!("target {target_id} spawn task failed: {join_err}");
-                self.finish_failed_load(target_id, &error, predictive_stage.as_ref());
-                return Err(error);
-            }
-        };
-        let load_ms = load_began.elapsed().as_secs_f64() * 1000.0;
+            .await?;
         let vram_after_load_mib = self.probe_used_vram_mib().await;
         let vram_loaded_delta_mib = match (vram_after_load_mib, before_load_mib) {
             (Some(after), Some(base)) => Some(after as i64 - base as i64),
@@ -1967,24 +1484,9 @@ impl ResidencyManager {
                 .flatten();
         let total_switch_ms = total_began.elapsed().as_secs_f64() * 1000.0;
 
-        let promote_candidate = self.host_weight_backing_enabled
-            && !is_integrated_uma_host()
-            && victim_page_cache
-                .as_ref()
-                .is_none_or(|v| !v.cgroup_bounded && v.action != "reclaimed")
-            && target_page_cache_after
-                .as_ref()
-                .and_then(|pc| pc.resident_pct)
-                .is_some_and(|pct| pct >= 90.0);
-        // Live HostFacts verification prevents promoting `inactive_file -> active_file` inside a
-        // bounded cgroup even on first load, same-model reload, or empty-victim transitions.
-        let promote_allowed = if promote_candidate {
-            tokio::task::spawn_blocking(uncapped_verified_host_allows_promotion)
-                .await
-                .unwrap_or(false)
-        } else {
-            false
-        };
+        let promote_allowed = self
+            .backing_promote_allowed(victim_page_cache.as_ref(), target_page_cache_after.as_ref())
+            .await;
 
         // Reconcile this worker's incremental VRAM delta and persistent host reservation with
         // ResourceLedger before locking `inner` so `self.inner` and `self.ledger` never nest.
@@ -1994,114 +1496,30 @@ impl ResidencyManager {
         let delta_bytes = measured_delta_bytes.unwrap_or(0);
         let fail_closed_overshoot =
             (remaining_live_residents > 0 && self.policy.max_resident > 1) || enforce_cp_admission;
-        let mut resident_allocs = match reconcile_device_reservations(
-            &self.ledger,
-            target_owner_id,
-            dev_domain,
-            dev_reservations,
-            measured_delta_bytes,
-            target_id,
-            fail_closed_overshoot,
-            worker_grant.as_ref(),
-        ) {
-            Ok(allocs) => allocs,
-            Err(err) => {
-                drop(host_persistent_reservation.take());
-                let stop_timeout = Duration::from_secs(self.policy.drain_timeout_secs);
-                let spawned_worker = worker;
-                let _ =
-                    tokio::task::spawn_blocking(move || spawned_worker.graceful_stop(stop_timeout))
-                        .await;
-                drop(worker_grant.take());
-                tracing::warn!(
-                    operation = "co_resident_admission",
-                    engine = target_id,
-                    family = target_engine.family.as_str(),
-                    slots = remaining_live_residents,
-                    bytes = delta_bytes,
-                    outcome = "overshoot_refused",
-                    reason = "post_load_overshoot_exceeded_headroom",
-                    "post-load VRAM overshoot exceeded ledger headroom; worker stopped and rolled back"
-                );
-                self.finish_capacity_rollback(target_id, predictive_stage.as_ref());
-                return Err(err);
-            }
-        };
-        if let Some(res) = host_persistent_reservation.take() {
-            resident_allocs.push(res.commit());
-        }
-        if let Some(ref grant) = worker_grant {
-            let mut committed_by_dom = [0u64; PHYSICAL_DOMAIN_COUNT];
-            let mut unified_accel_committed = 0u64;
-            let is_unified = self.ledger.topology().is_unified();
-            for alloc in &resident_allocs {
-                let slot_dom = self.ledger.slot_domain(alloc.domain());
-                committed_by_dom[slot_dom.index()] =
-                    committed_by_dom[slot_dom.index()].saturating_add(alloc.backed_bytes());
-                if is_unified && alloc.domain() == PhysicalMemoryDomain::DiscreteDevice {
-                    unified_accel_committed =
-                        unified_accel_committed.saturating_add(alloc.backed_bytes());
-                }
-            }
-            let next_authorized = if self.strict_worker_grants {
-                let mut auth = grant.authorized_bytes();
-                for i in 0..PHYSICAL_DOMAIN_COUNT {
-                    if auth[i] == 0 {
-                        auth[i] = committed_by_dom[i];
-                    }
-                }
-                auth
-            } else {
-                committed_by_dom
-            };
-            let next_accel_auth =
-                if self.strict_worker_grants && is_unified && planned_device_bytes.unwrap_or(0) > 0
-                {
-                    planned_device_bytes.unwrap_or(0)
-                } else {
-                    unified_accel_committed
-                };
-            if let Err(err) = grant.update_budgets(
-                next_authorized,
-                committed_by_dom,
-                next_accel_auth,
-                unified_accel_committed,
-            ) {
-                eprintln!(
-                    "residency: warning: failed updating worker grant budgets for {target_id}: {}",
-                    err.describe()
-                );
-            }
-        }
+        let resident_allocs = self
+            .reconcile_post_load_allocs(
+                target_id,
+                target_owner_id,
+                &target_engine,
+                remaining_live_residents,
+                dev_domain,
+                co_res.dev_reservations,
+                co_res.host_persistent_reservation.take(),
+                co_res.planned_device_bytes,
+                measured_delta_bytes,
+                fail_closed_overshoot,
+                &mut worker_grant,
+                &worker,
+                predictive_stage.as_ref(),
+            )
+            .await?;
 
         let (
             planned_receipt_bytes,
             observed_receipt_bytes,
             estimator_delta_bytes,
             estimator_outcome,
-        ) = if self.policy.max_resident > 1 {
-            let delta = match (planned_device_bytes, measured_delta_bytes) {
-                (Some(planned), Some(observed)) => i64::try_from(observed)
-                    .ok()
-                    .zip(i64::try_from(planned).ok())
-                    .map(|(obs, pln)| obs.saturating_sub(pln)),
-                _ => None,
-            };
-            let outcome = match (planned_device_bytes, measured_delta_bytes) {
-                (Some(planned), Some(observed)) if observed > planned => "overshoot_admitted",
-                (Some(_), Some(_)) => "within_plan",
-                (Some(_), None) => "probe_unavailable",
-                (None, _) => "plan_unavailable",
-            };
-            (
-                planned_device_bytes,
-                measured_delta_bytes,
-                delta,
-                Some(outcome.to_string()),
-            )
-        } else {
-            (None, None, None, None)
-        };
+        ) = self.compute_estimator_outcome(co_res.planned_device_bytes, measured_delta_bytes);
 
         // 3. Install Resident worker, record receipt, and immediately acquire caller's lease.
         let (receipt, lease, resident_count) = {
@@ -2124,7 +1542,7 @@ impl ResidencyManager {
             // it actually requires per category. The provisional margin reserved at admission is
             // neither a finalized requirement nor an outstanding commitment to anyone.
             if let Some(grant) = worker_grant.as_ref() {
-                for &(category, finalized) in &finalized_requirements {
+                for &(category, finalized) in &co_res.finalized_requirements {
                     grant.set_category_commitment(category, finalized, 0);
                 }
             }
@@ -2174,35 +1592,7 @@ impl ResidencyManager {
             };
             (receipt, lease, resident_count)
         };
-        if let (Some(outcome_label), Some(planned), Some(observed)) = (
-            receipt.estimator_outcome.as_deref(),
-            receipt.planned_device_bytes,
-            receipt.observed_device_delta_bytes,
-        ) {
-            if observed > planned {
-                tracing::warn!(
-                    operation = "co_resident_admission",
-                    engine = target_id,
-                    family = target_engine.family.as_str(),
-                    slots = resident_count,
-                    bytes = observed.saturating_sub(planned),
-                    outcome = outcome_label,
-                    reason = "actual_vram_delta_exceeded_plan_within_headroom",
-                    "co-resident post-load VRAM delta exceeded pre-spawn plan within ledger headroom"
-                );
-            } else {
-                tracing::info!(
-                    operation = "co_resident_admission",
-                    engine = target_id,
-                    family = target_engine.family.as_str(),
-                    slots = resident_count,
-                    bytes = planned.saturating_sub(observed),
-                    outcome = outcome_label,
-                    reason = "actual_vram_delta_within_plan",
-                    "co-resident post-load VRAM delta matched pre-spawn plan"
-                );
-            }
-        }
+        Self::log_estimator_outcome(target_id, &target_engine, resident_count, &receipt);
         tracing::info!(
             operation = "residency_switch",
             engine = target_id,
@@ -2218,6 +1608,832 @@ impl ResidencyManager {
         }
         eprintln!("fifi: residency_switch {}", json!(receipt));
         Ok(lease)
+    }
+
+    async fn spawn_worker_for_switch(
+        &self,
+        target_id: &str,
+        target_engine: &EngineConfig,
+        remaining_live_residents: usize,
+        dev_domain: PhysicalMemoryDomain,
+        co_res: &mut CoResidentReservation,
+        predictive_stage: Option<&PredictiveStageReceipt>,
+    ) -> Result<
+        (
+            Arc<LiveWorker>,
+            Option<WorkerIoReceipt>,
+            Option<LoadProfileRecord>,
+            Option<IssuedWorkerGrantGuard>,
+            f64,
+        ),
+        String,
+    > {
+        let spec = {
+            let mut inner = self.inner.lock().unwrap_or_else(poison);
+            let slot = inner
+                .slots
+                .iter_mut()
+                .find(|s| s.spec.id == target_id)
+                .ok_or_else(|| format!("unknown managed engine {target_id}"))?;
+            slot.phase = SlotPhase::Loading;
+            slot.spec.clone()
+        };
+
+        let headroom = self.headroom_input(dev_domain, 0);
+        if headroom.capacity_bytes > 0 && headroom.available_with_reclaim_bytes() == 0 {
+            eprintln!(
+                "residency: WARNING loading {target_id} with 0 bytes free+reclaimable in {:?} \
+                 (capacity={} committed={})",
+                dev_domain, headroom.capacity_bytes, headroom.committed_physical_bytes
+            );
+        }
+        let stage_guard = match StageGuard::acquire(&spec.engine) {
+            Ok(guard) => guard,
+            Err(error) => {
+                co_res.clear_all();
+                let msg = format!("target {target_id}: {error}");
+                self.finish_failed_load(target_id, &msg, predictive_stage);
+                return Err(msg);
+            }
+        };
+        let stage_key = stage_guard.key().map(str::to_owned);
+        let (mut worker_grant, worker_grant_env) =
+            match self.issue_worker_grant_for_spawn(target_id, dev_domain, co_res) {
+                Ok(pair) => pair,
+                Err(msg) => {
+                    drop(stage_guard);
+                    co_res.clear_all();
+                    self.finish_failed_load(target_id, &msg, predictive_stage);
+                    return Err(msg);
+                }
+            };
+
+        let load_began = Instant::now();
+        let binary = self.binary.clone();
+        let seq = SPAWN_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        let load_timeout = Duration::from_secs(self.policy.load_timeout_secs);
+        let spawn_result = tokio::task::spawn_blocking(move || {
+            spawn_and_wait_ready(
+                &spec,
+                binary,
+                seq,
+                load_timeout,
+                stage_key.as_deref(),
+                worker_grant_env.as_deref(),
+            )
+        })
+        .await;
+        drop(stage_guard);
+        drop(co_res.host_staging_reservation.take());
+        let (worker, worker_io, load_profile) = match spawn_result {
+            Ok(Ok((worker, worker_io, load_profile))) => {
+                (Arc::new(worker), worker_io, load_profile)
+            }
+            Ok(Err(error)) => {
+                co_res.clear_all();
+                drop(worker_grant.take());
+                tracing::warn!(
+                    operation = "residency_switch",
+                    engine = target_id,
+                    family = target_engine.family.as_str(),
+                    slots = remaining_live_residents,
+                    outcome = "spawn_failed",
+                    reason = "worker_startup_error",
+                    "residency worker failed before reporting ready"
+                );
+                self.finish_failed_load(target_id, &error, predictive_stage);
+                return Err(error);
+            }
+            Err(join_err) => {
+                co_res.clear_all();
+                drop(worker_grant.take());
+                tracing::warn!(
+                    operation = "residency_switch",
+                    engine = target_id,
+                    family = target_engine.family.as_str(),
+                    slots = remaining_live_residents,
+                    outcome = "spawn_failed",
+                    reason = "spawn_task_panicked",
+                    "residency spawn task failed"
+                );
+                let error = format!("target {target_id} spawn task failed: {join_err}");
+                self.finish_failed_load(target_id, &error, predictive_stage);
+                return Err(error);
+            }
+        };
+        let load_ms = load_began.elapsed().as_secs_f64() * 1000.0;
+        Ok((worker, worker_io, load_profile, worker_grant, load_ms))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reconcile_post_load_allocs(
+        &self,
+        target_id: &str,
+        target_owner_id: ResourceOwnerId,
+        target_engine: &EngineConfig,
+        remaining_live_residents: usize,
+        dev_domain: PhysicalMemoryDomain,
+        dev_reservations: Vec<(ResourceCategory, LedgerReservation)>,
+        host_persistent_reservation: Option<LedgerReservation>,
+        planned_device_bytes: Option<u64>,
+        measured_delta_bytes: Option<u64>,
+        fail_closed_overshoot: bool,
+        worker_grant: &mut Option<IssuedWorkerGrantGuard>,
+        worker: &Arc<LiveWorker>,
+        predictive_stage: Option<&PredictiveStageReceipt>,
+    ) -> Result<Vec<CommittedAllocation>, String> {
+        let delta_bytes = measured_delta_bytes.unwrap_or(0);
+        let mut resident_allocs = match reconcile_device_reservations(
+            &self.ledger,
+            target_owner_id,
+            dev_domain,
+            dev_reservations,
+            measured_delta_bytes,
+            target_id,
+            fail_closed_overshoot,
+            worker_grant.as_ref(),
+        ) {
+            Ok(allocs) => allocs,
+            Err(err) => {
+                drop(host_persistent_reservation);
+                let stop_timeout = Duration::from_secs(self.policy.drain_timeout_secs);
+                let spawned_worker = Arc::clone(worker);
+                let _ =
+                    tokio::task::spawn_blocking(move || spawned_worker.graceful_stop(stop_timeout))
+                        .await;
+                drop(worker_grant.take());
+                tracing::warn!(
+                    operation = "co_resident_admission",
+                    engine = target_id,
+                    family = target_engine.family.as_str(),
+                    slots = remaining_live_residents,
+                    bytes = delta_bytes,
+                    outcome = "overshoot_refused",
+                    reason = "post_load_overshoot_exceeded_headroom",
+                    "post-load VRAM overshoot exceeded ledger headroom; worker stopped and rolled back"
+                );
+                self.finish_capacity_rollback(target_id, predictive_stage);
+                return Err(err);
+            }
+        };
+        if let Some(res) = host_persistent_reservation {
+            resident_allocs.push(res.commit());
+        }
+        if let Some(ref grant) = *worker_grant {
+            self.update_post_load_grant(target_id, grant, &resident_allocs, planned_device_bytes);
+        }
+        Ok(resident_allocs)
+    }
+
+    async fn finish_stage_job_receipt(
+        &self,
+        stage_job: Option<ActiveStageJob>,
+        overlapped_with_drain_ms: f64,
+    ) -> Option<PredictiveStageReceipt> {
+        let job = stage_job?;
+        let selection_reason = self.predictive_staging_selection_reason;
+        tokio::task::spawn_blocking(move || {
+            let mut receipt = job.finish_for_load(overlapped_with_drain_ms);
+            receipt.selection_reason = Some(selection_reason);
+            receipt
+        })
+        .await
+        .ok()
+    }
+
+    async fn reconcile_host_weight_backing(
+        &self,
+        target_id: &str,
+        target_model_dir: &Path,
+        victim_meta: Option<(String, PathBuf)>,
+        victim_action: Option<&'static str>,
+    ) -> Option<HostWeightBackingReceipt> {
+        if !self.host_weight_backing_enabled {
+            return None;
+        }
+        let backings = Arc::clone(&self.retained_backings);
+        let t_id = target_id.to_string();
+        let t_dir = target_model_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            reconcile_retained_host_backing(&backings, &t_id, &t_dir, victim_meta, victim_action)
+        })
+        .await
+        .ok()
+    }
+
+    fn cooldown_failure(&self, target_id: &str) -> Option<String> {
+        let inner = self.inner.lock().unwrap_or_else(poison);
+        inner
+            .slots
+            .iter()
+            .find(|s| s.spec.id == target_id)
+            .and_then(|slot| match (&slot.phase, slot.failed_at) {
+                (SlotPhase::Failed(message), Some(at)) => {
+                    cooldown_left(at).map(|_| message.clone())
+                }
+                _ => None,
+            })
+    }
+
+    fn select_switch_victims(&self, target_id: &str) -> Result<SwitchVictimPlan, String> {
+        let mut inner = self.inner.lock().unwrap_or_else(poison);
+        let Some((target_model_dir, target_owner_id, target_engine)) = inner
+            .slots
+            .iter()
+            .find(|s| s.spec.id == target_id)
+            .map(|s| (s.spec.model_dir.clone(), s.owner_id, s.spec.engine.clone()))
+        else {
+            return Err(format!("unknown managed engine {target_id}"));
+        };
+        // Even an exclusive slot without a HostLedger is a scalar launcher.
+        super::admission::check_scalar_worker_device_set(&target_engine)?;
+        inner.switching_target = Some(target_id.to_string());
+        let mut dead_victims = Vec::new();
+        for slot in &mut inner.slots {
+            if matches!(&slot.phase, SlotPhase::Resident(w) if !w.is_alive()) {
+                let old_phase = std::mem::replace(&mut slot.phase, SlotPhase::Draining);
+                let worker = match old_phase {
+                    SlotPhase::Resident(w) => w,
+                    _ => unreachable!("filtered on Resident"),
+                };
+                dead_victims.push((slot.spec.id.clone(), slot.spec.model_dir.clone(), worker));
+            }
+        }
+        let live_count_after_dead = inner
+            .slots
+            .iter()
+            .filter(|s| matches!(&s.phase, SlotPhase::Resident(w) if w.is_alive()))
+            .count();
+        let lru_idx = if live_count_after_dead < self.policy.max_resident {
+            None
+        } else {
+            // Prefer evicting an idle LRU resident worker (`inflight == 0`) over an actively
+            // leased worker (`inflight > 0`) when co-resident slots are full.
+            inner
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| matches!(&s.phase, SlotPhase::Resident(w) if w.is_alive()))
+                .min_by_key(|(_, s)| (s.inflight > 0, s.last_used_seq))
+                .map(|(i, _)| i)
+        };
+        let remaining_live_residents = if lru_idx.is_some() {
+            live_count_after_dead.saturating_sub(1)
+        } else {
+            live_count_after_dead
+        };
+        let lru_victim = lru_idx.map(|idx| {
+            let slot = &mut inner.slots[idx];
+            let old_phase = std::mem::replace(&mut slot.phase, SlotPhase::Draining);
+            let worker = match old_phase {
+                SlotPhase::Resident(w) => w,
+                _ => unreachable!("filtered on Resident"),
+            };
+            (slot.spec.id.clone(), slot.spec.model_dir.clone(), worker)
+        });
+        Ok(SwitchVictimPlan {
+            target_model_dir,
+            target_owner_id,
+            target_engine,
+            dead_victims,
+            lru_victim,
+            live_count_after_dead,
+            remaining_live_residents,
+        })
+    }
+
+    async fn start_or_adopt_stage_job(
+        &self,
+        target_id: &str,
+        target_model_dir: &Path,
+        target_page_cache_before: Option<&PageCacheResidency>,
+        has_victims: bool,
+    ) -> Option<ActiveStageJob> {
+        // Adopt any matching proactive staging job, or launch drain-overlapped advisory warming
+        // when predictive staging is opted in and at least one victim is about to drain.
+        let taken_stage = self.active_stage.lock().unwrap_or_else(poison).take();
+        let mut stage_job: Option<ActiveStageJob> = match taken_stage {
+            Some(job) if job.target_id() == target_id => Some(job),
+            Some(other) => {
+                self.cancel_stage_job_async(other, "switch_requested_different_model")
+                    .await;
+                None
+            }
+            None => None,
+        };
+        if stage_job.is_none() && self.predictive_staging_enabled && has_victims {
+            let stage_id = target_id.to_string();
+            let stage_dir = target_model_dir.to_path_buf();
+            let pre_probe = target_page_cache_before.cloned();
+            stage_job = tokio::task::spawn_blocking(move || {
+                ActiveStageJob::start_with_probe(
+                    stage_id,
+                    stage_dir,
+                    "in_process_overlapped",
+                    pre_probe.as_ref(),
+                )
+            })
+            .await
+            .ok();
+        }
+        stage_job
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drain_victims_for_switch(
+        &self,
+        target_id: &str,
+        target_model_dir: &Path,
+        target_page_cache_before: Option<&PageCacheResidency>,
+        dead_victims: Vec<(String, PathBuf, Arc<LiveWorker>)>,
+        lru_victim: Option<(String, PathBuf, Arc<LiveWorker>)>,
+        live_count_after_dead: usize,
+        remaining_live_residents: usize,
+        stage_job: &mut Option<ActiveStageJob>,
+    ) -> Result<VictimDrainOutcome, String> {
+        let mut last_dead_outcome: Option<VictimDrainOutcome> = None;
+        for dead in dead_victims {
+            let remaining_for_dead = if lru_victim.is_some() {
+                live_count_after_dead
+            } else {
+                remaining_live_residents
+            };
+            match self
+                .drain_victim_phase(
+                    target_id,
+                    target_model_dir,
+                    target_page_cache_before,
+                    Some(dead),
+                    remaining_for_dead,
+                )
+                .await
+            {
+                Ok(outcome) => last_dead_outcome = Some(outcome),
+                Err(err) => {
+                    if let Some(job) = stage_job.take() {
+                        self.cancel_stage_job_async(job, "victim_drain_failed")
+                            .await;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        match (lru_victim, last_dead_outcome) {
+            (None, Some(dead_outcome)) => Ok(dead_outcome),
+            (maybe_lru, _) => match self
+                .drain_victim_phase(
+                    target_id,
+                    target_model_dir,
+                    target_page_cache_before,
+                    maybe_lru,
+                    remaining_live_residents,
+                )
+                .await
+            {
+                Ok(outcome) => Ok(outcome),
+                Err(err) => {
+                    if let Some(job) = stage_job.take() {
+                        self.cancel_stage_job_async(job, "victim_drain_failed")
+                            .await;
+                    }
+                    Err(err)
+                }
+            },
+        }
+    }
+
+    async fn admit_and_reserve_co_resident(
+        &self,
+        target_id: &str,
+        target_owner_id: ResourceOwnerId,
+        target_engine: &EngineConfig,
+        remaining_live_residents: usize,
+        stage_job: &mut Option<ActiveStageJob>,
+    ) -> Result<CoResidentReservation, String> {
+        let others_promised = match HostLedger::try_others_promised_bytes() {
+            Ok(promised) => promised,
+            Err(err) => {
+                if let Some(job) = stage_job.take() {
+                    self.cancel_stage_job_async(job, "co_resident_host_ledger_failed")
+                        .await;
+                }
+                return Err(format!(
+                    "memory_plan: co-resident admission refused for {target_id}: HostLedger check failed: {err:?}"
+                ));
+            }
+        };
+        self.ledger.record_host_ledger_promises(others_promised);
+
+        let backend_domain = self.backend_domain;
+        let dev_domain = self.ledger.canonical_device_domain();
+        let dev_cap = self.ledger.domain_capacity(dev_domain);
+        let ledger_headroom_bytes = (dev_cap > 0).then(|| self.ledger.domain_headroom(dev_domain));
+        let outstanding_device_bytes = self
+            .ledger
+            .snapshot()
+            .domain(dev_domain)
+            .outstanding_credits;
+        let host_domain = self.ledger.canonical_host_domain();
+        let host_cap = self.ledger.domain_capacity(host_domain);
+        let host_avail_mib = (backend_domain == PhysicalBackendDomain::DiscreteGpu && host_cap > 0)
+            .then(|| self.ledger.domain_headroom(host_domain) / MIB_BYTES);
+        let probe = Arc::clone(&self.vram_probe);
+        let engine_for_plan = target_engine.clone();
+        let id_for_plan = target_id.to_string();
+        let admission = tokio::task::spawn_blocking(move || {
+            let reading = probe();
+            let demand = check_co_resident_physical_admission_with_budget(
+                &id_for_plan,
+                &engine_for_plan,
+                reading,
+                backend_domain,
+                host_avail_mib,
+                outstanding_device_bytes,
+                ledger_headroom_bytes,
+            )?;
+            Ok::<(RuntimeMemoryDemand, Option<u64>), String>((demand, reading.map(|r| r.used_mib)))
+        })
+        .await
+        .map_err(|e| format!("memory_plan: co-resident admission probe failed: {e}"))?;
+
+        let (demand, probed_used_mib) = match admission {
+            Ok(ok) => ok,
+            Err(err) => {
+                if let Some(job) = stage_job.take() {
+                    self.cancel_stage_job_async(job, "co_resident_admission_refused")
+                        .await;
+                }
+                tracing::warn!(
+                    operation = "co_resident_admission",
+                    engine = target_id,
+                    family = target_engine.family.as_str(),
+                    slots = remaining_live_residents,
+                    outcome = "refused",
+                    reason = "physical_vram_or_plan_refused",
+                    "co-resident pre-spawn admission refused"
+                );
+                return Err(err);
+            }
+        };
+        let mut co_res = CoResidentReservation {
+            finalized_requirements: demand.device_finalized_requirements(),
+            step1b_vram_used_mib: probed_used_mib,
+            planned_device_bytes: Some(demand.total_device_bytes()),
+            planned_host_bytes: Some(demand.total_host_bytes()),
+            ..CoResidentReservation::default()
+        };
+
+        let reserve_result: Result<(), String> = (|| {
+            if dev_cap > 0 {
+                for (cat, bytes) in demand.device_ledger_requests() {
+                    let res = self
+                        .ledger
+                        .try_reserve(target_owner_id, dev_domain, cat, bytes)
+                        .map_err(|reserve_err| {
+                            format!(
+                                "memory_plan: co-resident admission refused for {target_id}: {} ({} bytes requested in {cat:?}, {} bytes headroom available)",
+                                reserve_err.reason,
+                                reserve_err.requested_bytes,
+                                reserve_err.available_bytes,
+                            )
+                        })?;
+                    co_res.dev_reservations.push((cat, res));
+                }
+            }
+            if host_cap > 0 && backend_domain == PhysicalBackendDomain::DiscreteGpu {
+                let (host_persistent, host_transient) = demand.split_host_bytes();
+                if host_persistent > 0 {
+                    let res = self
+                        .ledger
+                        .try_reserve(
+                            target_owner_id,
+                            host_domain,
+                            ResourceCategory::ExpertWeights,
+                            host_persistent,
+                        )
+                        .map_err(|reserve_err| {
+                            format!(
+                                "memory_plan: co-resident host-RAM admission refused for {target_id}: {} ({} bytes persistent requested, {} bytes headroom available)",
+                                reserve_err.reason,
+                                reserve_err.requested_bytes,
+                                reserve_err.available_bytes,
+                            )
+                        })?;
+                    co_res.host_persistent_reservation = Some(res);
+                }
+                if host_transient > 0 {
+                    let res = self
+                        .ledger
+                        .try_reserve(
+                            target_owner_id,
+                            host_domain,
+                            ResourceCategory::StagingBuffers,
+                            host_transient,
+                        )
+                        .map_err(|reserve_err| {
+                            format!(
+                                "memory_plan: co-resident host-staging admission refused for {target_id}: {} ({} bytes staging requested, {} bytes headroom available)",
+                                reserve_err.reason,
+                                reserve_err.requested_bytes,
+                                reserve_err.available_bytes,
+                            )
+                        })?;
+                    co_res.host_staging_reservation = Some(res);
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = reserve_result {
+            co_res.clear_all();
+            if let Some(job) = stage_job.take() {
+                self.cancel_stage_job_async(job, "co_resident_ledger_refused")
+                    .await;
+            }
+            tracing::warn!(
+                operation = "co_resident_admission",
+                engine = target_id,
+                family = target_engine.family.as_str(),
+                slots = remaining_live_residents,
+                bytes = demand.total_device_bytes(),
+                outcome = "refused",
+                reason = "ledger_headroom_exhausted",
+                "co-resident ResourceLedger reservation refused"
+            );
+            return Err(err);
+        }
+        tracing::info!(
+            operation = "co_resident_admission",
+            engine = target_id,
+            family = target_engine.family.as_str(),
+            slots = remaining_live_residents,
+            bytes = demand.total_device_bytes(),
+            outcome = "admitted",
+            "co-resident pre-spawn admission succeeded"
+        );
+        Ok(co_res)
+    }
+
+    async fn probe_planned_memory_bytes(&self, target_engine: &EngineConfig) -> Option<(u64, u64)> {
+        let backend_domain = self.backend_domain;
+        let probe = Arc::clone(&self.vram_probe);
+        let engine_for_plan = target_engine.clone();
+        let host_domain = self.ledger.canonical_host_domain();
+        let host_cap = self.ledger.domain_capacity(host_domain);
+        let host_avail_bytes = (host_cap > 0).then(|| self.ledger.domain_headroom(host_domain));
+        tokio::task::spawn_blocking(move || {
+            let free_device_bytes = probe().map(|r| {
+                r.total_mib
+                    .saturating_sub(r.used_mib)
+                    .saturating_mul(MIB_BYTES)
+            });
+            let budget = super::admission::PhysicalAdmissionBudget {
+                free_device_bytes,
+                outstanding_device_reservations_bytes: 0,
+                host_available_bytes: host_avail_bytes,
+                topology: match backend_domain {
+                    PhysicalBackendDomain::DiscreteGpu => {
+                        crate::family::step::expert_placement::PlacementTopology::Discrete
+                    }
+                    PhysicalBackendDomain::UnifiedMemory => {
+                        crate::family::step::expert_placement::PlacementTopology::Unified {
+                            working_set_ceiling_bytes: free_device_bytes,
+                        }
+                    }
+                },
+            };
+            super::admission::plan_runtime_memory_demand_for_budget(&engine_for_plan, budget)
+                .or_else(|_| super::admission::plan_runtime_memory_demand(&engine_for_plan))
+                .ok()
+                .map(|d| (d.total_device_bytes(), d.total_host_bytes()))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    fn issue_worker_grant_for_spawn(
+        &self,
+        target_id: &str,
+        dev_domain: PhysicalMemoryDomain,
+        co_res: &CoResidentReservation,
+    ) -> Result<(Option<IssuedWorkerGrantGuard>, Option<String>), String> {
+        if !(self.ledger.has_cross_process_ledger() && HostLedger::env_override() != Some(false)) {
+            return Ok((None, None));
+        }
+        let is_unified = self.ledger.topology().is_unified();
+        let dev_slot = self.ledger.slot_domain(dev_domain).index();
+        let host_domain = self.ledger.canonical_host_domain();
+        let host_slot = self.ledger.slot_domain(host_domain).index();
+        let dev_reserved: u64 = co_res
+            .dev_reservations
+            .iter()
+            .map(|(_, r)| r.reserved_bytes())
+            .fold(0u64, u64::saturating_add);
+        let host_reserved = co_res
+            .host_persistent_reservation
+            .as_ref()
+            .map_or(0, LedgerReservation::reserved_bytes)
+            .saturating_add(
+                co_res
+                    .host_staging_reservation
+                    .as_ref()
+                    .map_or(0, LedgerReservation::reserved_bytes),
+            );
+        let mut parent_backed_bytes = [0u64; PHYSICAL_DOMAIN_COUNT];
+        parent_backed_bytes[dev_slot] = parent_backed_bytes[dev_slot].saturating_add(dev_reserved);
+        if host_reserved > 0 {
+            parent_backed_bytes[host_slot] =
+                parent_backed_bytes[host_slot].saturating_add(host_reserved);
+        }
+        let mut authorized_bytes = parent_backed_bytes;
+        if let Some(dev_planned) = co_res.planned_device_bytes {
+            if is_unified {
+                let combined = dev_planned.max(co_res.planned_host_bytes.unwrap_or(0));
+                authorized_bytes[dev_slot] = authorized_bytes[dev_slot].max(combined);
+            } else {
+                authorized_bytes[dev_slot] = authorized_bytes[dev_slot].max(dev_planned);
+            }
+        }
+        if !is_unified && let Some(host_planned) = co_res.planned_host_bytes {
+            authorized_bytes[host_slot] = authorized_bytes[host_slot].max(host_planned);
+        }
+        let unified_accel_parent_backed = co_res
+            .dev_reservations
+            .iter()
+            .filter(|(_, r)| is_unified && r.domain() == PhysicalMemoryDomain::DiscreteDevice)
+            .map(|(_, r)| r.reserved_bytes())
+            .fold(0u64, u64::saturating_add);
+        let unified_accel_authorized = if is_unified {
+            unified_accel_parent_backed.max(co_res.planned_device_bytes.unwrap_or(0))
+        } else {
+            0
+        };
+        let category_commitments = grant_category_commitments(
+            &co_res.dev_reservations,
+            co_res.host_persistent_reservation.as_ref(),
+        );
+        let grant_res = self.ledger.issue_worker_grant(IssueWorkerGrantInput {
+            device_key: self.device_key.clone(),
+            strict_ceiling: self.strict_worker_grants,
+            authorized_bytes,
+            parent_backed_bytes,
+            unified_accel_authorized,
+            unified_accel_parent_backed,
+            commitment_version: 1,
+            category_commitments,
+        });
+        grant_res
+            .and_then(|g| {
+                let env_str = g.encoded_env()?;
+                Ok((Some(g), Some(env_str)))
+            })
+            .map_err(|err| {
+                format!(
+                    "memory_plan: host ledger grant failed for {target_id}: {}",
+                    err.describe()
+                )
+            })
+    }
+
+    async fn backing_promote_allowed(
+        &self,
+        victim_page_cache: Option<&VictimPageCacheReceipt>,
+        target_page_cache_after: Option<&PageCacheResidency>,
+    ) -> bool {
+        let promote_candidate = self.host_weight_backing_enabled
+            && !is_integrated_uma_host()
+            && victim_page_cache.is_none_or(|v| !v.cgroup_bounded && v.action != "reclaimed")
+            && target_page_cache_after
+                .and_then(|pc| pc.resident_pct)
+                .is_some_and(|pct| pct >= 90.0);
+        // Live HostFacts verification prevents promoting `inactive_file -> active_file` inside a
+        // bounded cgroup even on first load, same-model reload, or empty-victim transitions.
+        if promote_candidate {
+            tokio::task::spawn_blocking(uncapped_verified_host_allows_promotion)
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        }
+    }
+
+    fn update_post_load_grant(
+        &self,
+        target_id: &str,
+        grant: &IssuedWorkerGrantGuard,
+        resident_allocs: &[CommittedAllocation],
+        planned_device_bytes: Option<u64>,
+    ) {
+        let mut committed_by_dom = [0u64; PHYSICAL_DOMAIN_COUNT];
+        let mut unified_accel_committed = 0u64;
+        let is_unified = self.ledger.topology().is_unified();
+        for alloc in resident_allocs {
+            let slot_dom = self.ledger.slot_domain(alloc.domain());
+            committed_by_dom[slot_dom.index()] =
+                committed_by_dom[slot_dom.index()].saturating_add(alloc.backed_bytes());
+            if is_unified && alloc.domain() == PhysicalMemoryDomain::DiscreteDevice {
+                unified_accel_committed =
+                    unified_accel_committed.saturating_add(alloc.backed_bytes());
+            }
+        }
+        let next_authorized = if self.strict_worker_grants {
+            let mut auth = grant.authorized_bytes();
+            for i in 0..PHYSICAL_DOMAIN_COUNT {
+                if auth[i] == 0 {
+                    auth[i] = committed_by_dom[i];
+                }
+            }
+            auth
+        } else {
+            committed_by_dom
+        };
+        let next_accel_auth =
+            if self.strict_worker_grants && is_unified && planned_device_bytes.unwrap_or(0) > 0 {
+                planned_device_bytes.unwrap_or(0)
+            } else {
+                unified_accel_committed
+            };
+        if let Err(err) = grant.update_budgets(
+            next_authorized,
+            committed_by_dom,
+            next_accel_auth,
+            unified_accel_committed,
+        ) {
+            eprintln!(
+                "residency: warning: failed updating worker grant budgets for {target_id}: {}",
+                err.describe()
+            );
+        }
+    }
+
+    fn compute_estimator_outcome(
+        &self,
+        planned_device_bytes: Option<u64>,
+        measured_delta_bytes: Option<u64>,
+    ) -> (Option<u64>, Option<u64>, Option<i64>, Option<String>) {
+        if self.policy.max_resident <= 1 {
+            return (None, None, None, None);
+        }
+        let delta = match (planned_device_bytes, measured_delta_bytes) {
+            (Some(planned), Some(observed)) => i64::try_from(observed)
+                .ok()
+                .zip(i64::try_from(planned).ok())
+                .map(|(obs, pln)| obs.saturating_sub(pln)),
+            _ => None,
+        };
+        let outcome = match (planned_device_bytes, measured_delta_bytes) {
+            (Some(planned), Some(observed)) if observed > planned => "overshoot_admitted",
+            (Some(_), Some(_)) => "within_plan",
+            (Some(_), None) => "probe_unavailable",
+            (None, _) => "plan_unavailable",
+        };
+        (
+            planned_device_bytes,
+            measured_delta_bytes,
+            delta,
+            Some(outcome.to_string()),
+        )
+    }
+
+    fn log_estimator_outcome(
+        target_id: &str,
+        target_engine: &EngineConfig,
+        resident_count: usize,
+        receipt: &SwitchReceipt,
+    ) {
+        let Some((outcome_label, planned, observed)) = receipt
+            .estimator_outcome
+            .as_deref()
+            .zip(receipt.planned_device_bytes)
+            .zip(receipt.observed_device_delta_bytes)
+            .map(|((a, b), c)| (a, b, c))
+        else {
+            return;
+        };
+        if observed > planned {
+            tracing::warn!(
+                operation = "co_resident_admission",
+                engine = target_id,
+                family = target_engine.family.as_str(),
+                slots = resident_count,
+                bytes = observed.saturating_sub(planned),
+                outcome = outcome_label,
+                reason = "actual_vram_delta_exceeded_plan_within_headroom",
+                "co-resident post-load VRAM delta exceeded pre-spawn plan within ledger headroom"
+            );
+        } else {
+            tracing::info!(
+                operation = "co_resident_admission",
+                engine = target_id,
+                family = target_engine.family.as_str(),
+                slots = resident_count,
+                bytes = planned.saturating_sub(observed),
+                outcome = outcome_label,
+                reason = "actual_vram_delta_within_plan",
+                "co-resident post-load VRAM delta matched pre-spawn plan"
+            );
+        }
     }
 
     async fn drain_victim_phase(
