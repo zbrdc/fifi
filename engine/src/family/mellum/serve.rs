@@ -1,6 +1,6 @@
 //! Native Metal serving launcher for Mellum 2.1 (`mellum2_1`) over the shared
-//! [`crate::family::step::metal_runner::MetalStepRunner`] and
-//! [`crate::family::step::metal_serve::warm_and_build_metal_step_executor`].
+//! `crate::family::step::metal_runner::MetalStepRunner` and
+//! `crate::family::step::metal_serve::warm_and_build_metal_step_executor`.
 
 use std::path::Path;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
