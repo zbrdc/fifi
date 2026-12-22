@@ -659,6 +659,34 @@ impl MetalContext {
     }
 }
 
+fn prefill_qt16_plan(
+    head_dim: u32,
+    rows: u32,
+    n_splits: u32,
+    total_q: usize,
+    n_kv_head: usize,
+    exact_k2v1: bool,
+) -> Option<(&'static str, Grid)> {
+    if exact_k2v1 || n_splits != 1 || total_q < 16 {
+        return None;
+    }
+    let kname = match head_dim {
+        128 if (rows & 31) == 0 => KERNEL_PREFILL_QT16_D128,
+        256 if (rows & 15) == 0 => KERNEL_PREFILL_QT16_D256,
+        _ => return None,
+    };
+    let q_tiles = total_q.div_ceil(16);
+    if q_tiles > MAX_GRID_DIM {
+        return None;
+    }
+    let grid: Grid = [THREADS, q_tiles, n_kv_head];
+    let fits = grid
+        .iter()
+        .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+        .is_some_and(|total| total <= u32::MAX as usize);
+    fits.then_some((kname, grid))
+}
+
 impl Frame {
     /// Encodes one code-domain `DerivedPage` attention dispatch into the frame.
     pub(crate) fn derived_k2v1_attn(&mut self, call: DerivedK2v1Call<'_>) -> Result<(), EngError> {
@@ -780,29 +808,11 @@ impl Frame {
             plan_gqa_call_inner(shared, &call, n_pages, n_kv_head, m_rows, false, true)?;
         let bytes = encode_gqa_params(&p);
         let total_q = m_rows.saturating_mul(p.gqa_group as usize);
-        if !exact_k2v1
-            && ((p.head_dim == 128 && (p.rows & 31) == 0)
-                || (p.head_dim == 256 && (p.rows & 15) == 0))
-            && p.n_splits == 1
-            && total_q >= 16
-        {
-            let q_tiles = total_q.div_ceil(16);
-            if q_tiles <= MAX_GRID_DIM {
-                let kname = if p.head_dim == 128 {
-                    KERNEL_PREFILL_QT16_D128
-                } else {
-                    KERNEL_PREFILL_QT16_D256
-                };
-                let kernel = shared.kernel(kname, SOURCE)?;
-                let grid: Grid = [THREADS, q_tiles, n_kv_head];
-                if grid
-                    .iter()
-                    .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
-                    .is_some_and(|total| total <= u32::MAX as usize)
-                {
-                    return self.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1);
-                }
-            }
+        if let Some((kname, grid)) = prefill_qt16_plan(
+            p.head_dim, p.rows, p.n_splits, total_q, n_kv_head, exact_k2v1,
+        ) {
+            let kernel = shared.kernel(kname, SOURCE)?;
+            return self.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1);
         }
         let kname = match (tile_g, exact_k2v1, p.head_dim <= 128) {
             (2, false, false) => KERNEL_PREFILL_GQA2,
