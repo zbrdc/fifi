@@ -4482,6 +4482,103 @@ fn try_read_single_direct_buffered(
     }
 }
 
+/// Reads a full `0..dep.file_bytes` target directly via `try_read_single_direct_buffered` and,
+/// only after integrity verification succeeds, copies overlapping byte ranges into any duplicate
+/// or secondary target slices in memory without re-reading disk or allocating staging buffers.
+/// Returns `(outcome, fallback_allow_page_cache)`.
+#[allow(clippy::too_many_arguments)]
+fn try_read_full_target_direct_buffered(
+    root: &DiskRoot,
+    dep: &disk_store::Dependency,
+    targets: &mut DepSlices<'_>,
+    allow_page_cache: bool,
+    warm_crc_only: bool,
+    #[cfg(unix)] expected_stamp: Option<disk_store::LiveFileStamp>,
+    recorded_stamps: &Mutex<LiveStampUpdates>,
+    should_stop: &impl Fn() -> bool,
+) -> (Option<Result<(), DiskMiss>>, bool) {
+    if !allow_page_cache {
+        return (None, false);
+    }
+    let Some(full_idx) = targets.iter().position(|(ds, de, dst)| {
+        *ds == 0 && *de == dep.file_bytes && dst.len() as u64 == dep.file_bytes
+    }) else {
+        return (None, true);
+    };
+    let (left, mid_and_right) = targets.split_at_mut(full_idx);
+    let Some((primary, right)) = mid_and_right.split_first_mut() else {
+        return (None, true);
+    };
+    let outcome = try_read_single_direct_buffered(
+        root,
+        dep,
+        primary.2,
+        warm_crc_only,
+        #[cfg(unix)]
+        expected_stamp,
+        recorded_stamps,
+        should_stop,
+    );
+    let Some(Ok(())) = outcome else {
+        return (outcome, false);
+    };
+    let verified: &[u8] = primary.2;
+    let mut secondaries = Vec::with_capacity(left.len() + right.len());
+    for (dep_start, dep_end, dst) in left.iter_mut().chain(right.iter_mut()) {
+        let (Ok(start), Ok(end)) = (usize::try_from(*dep_start), usize::try_from(*dep_end)) else {
+            return (
+                Some(Err(DiskMiss::Refused(
+                    "kv disk: dedup target range overflows usize".into(),
+                ))),
+                false,
+            );
+        };
+        if end < start || end > verified.len() || dst.len() != end - start {
+            return (
+                Some(Err(DiskMiss::Refused(
+                    "kv disk: dedup target range out of bounds".into(),
+                ))),
+                false,
+            );
+        }
+        secondaries.push((start, end, &mut **dst));
+    }
+    if secondaries.len() == 1 {
+        let (start, end, dst) = &mut secondaries[0];
+        if should_stop() {
+            return (
+                Some(Err(DiskMiss::Refused("the read was stopped".into()))),
+                false,
+            );
+        }
+        dst.copy_from_slice(&verified[*start..*end]);
+    } else if !secondaries.is_empty() {
+        // Tile fan-out in L2-resident stripes so deduped source objects are read once across
+        // all secondary destinations instead of thrashing L2 per full-object copy.
+        const FANOUT_TILE: usize = 256 << 10;
+        let mut tile_start = 0usize;
+        while tile_start < verified.len() {
+            if should_stop() {
+                return (
+                    Some(Err(DiskMiss::Refused("the read was stopped".into()))),
+                    false,
+                );
+            }
+            let tile_end = (tile_start + FANOUT_TILE).min(verified.len());
+            for (start, end, dst) in &mut secondaries {
+                let ov_start = tile_start.max(*start);
+                let ov_end = tile_end.min(*end);
+                if ov_start < ov_end {
+                    dst[ov_start - *start..ov_end - *start]
+                        .copy_from_slice(&verified[ov_start..ov_end]);
+                }
+            }
+            tile_start = tile_end;
+        }
+    }
+    (Some(Ok(())), false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_objects_direct(
     root: &DiskRoot,
@@ -4514,27 +4611,17 @@ fn read_objects_direct(
             .unwrap_or_default();
         let should_stop =
             || stop.load(Ordering::Relaxed) || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
-        let full_single_dst = allow_page_cache
-            && targets.len() == 1
-            && targets[0].0 == 0
-            && targets[0].1 == deps[index].file_bytes
-            && targets[0].2.len() as u64 == deps[index].file_bytes;
-        let mut fallback_allow_page_cache = allow_page_cache;
-        let direct_outcome = if full_single_dst {
-            fallback_allow_page_cache = false;
-            try_read_single_direct_buffered(
-                root,
-                &deps[index],
-                targets[0].2,
-                warm_crc_only,
-                #[cfg(unix)]
-                expected_stamps[index],
-                recorded_stamps,
-                should_stop,
-            )
-        } else {
-            None
-        };
+        let (direct_outcome, fallback_allow_page_cache) = try_read_full_target_direct_buffered(
+            root,
+            &deps[index],
+            &mut targets,
+            allow_page_cache,
+            warm_crc_only,
+            #[cfg(unix)]
+            expected_stamps[index],
+            recorded_stamps,
+            &should_stop,
+        );
         let outcome = match direct_outcome {
             Some(done) => done,
             None => match ring.acquire() {
