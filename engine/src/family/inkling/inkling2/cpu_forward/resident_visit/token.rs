@@ -294,6 +294,7 @@ pub(crate) struct TokenWorkspace {
     /// The depth site's mark: the states as the first pass's first visit found them.
     prelude: DeviceBuffer,
     tail: Tail,
+    masked: crate::family::decode_step::draw::LazyMaskedDraw,
     constants: DeviceBuffer,
     params: DeviceBuffer,
     scratch: DeviceBuffer,
@@ -444,6 +445,7 @@ impl TokenWorkspace {
             depth,
             prelude,
             tail,
+            masked: crate::family::decode_step::draw::LazyMaskedDraw::default(),
             constants,
             params,
             scratch,

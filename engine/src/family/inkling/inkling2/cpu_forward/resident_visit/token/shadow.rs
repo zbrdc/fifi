@@ -284,6 +284,36 @@ impl CpuForward {
         })
     }
 
+    pub(in crate::family::inkling::inkling2) fn masked_resident_token(
+        &mut self,
+        id: u32,
+        vocab: usize,
+        sampler: &mut crate::family::sampler::Sampler,
+    ) -> Result<Option<u32>, EngError> {
+        if !Switch::ResidentToken.on()
+            || self.draft_window_enabled()
+            || !self.taps.is_empty()
+            || self
+                .gguf_weights()
+                .and_then(|w| w.cuda())
+                .is_none_or(|c| c.has_evicted_experts())
+        {
+            return Ok(None);
+        }
+        crate::family::decode_step::draw::try_draw_masked_opt(sampler, vocab, |mask, s| {
+            self.run_resident_mode(id, vocab, None, |ws, ctx| {
+                ws.masked.draw_range(
+                    ctx,
+                    &ws.stream,
+                    ws.logits.device(&ws.journal)?,
+                    mask,
+                    s,
+                    vocab,
+                )
+            })
+        })
+    }
+
     pub(in crate::family::inkling::inkling2) fn compact_row_resident_token(
         &mut self,
         id: u32,

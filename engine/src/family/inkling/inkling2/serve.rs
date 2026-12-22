@@ -650,6 +650,13 @@ impl TokenStepper for CpuForward {
         sampler_vocab: usize,
     ) -> Result<u32, EngError> {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if sampler.can_shortlist_sample_masked(true)
+            && let Some(next) = self
+                .run_resident_profiled(|f| f.masked_resident_token(token, sampler_vocab, sampler))?
+        {
+            return Ok(next);
+        }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if sampler.allows_device_greedy()
             && let Some(next) =
                 self.run_resident_profiled(|s| s.greedy_resident_token(token, sampler_vocab))?

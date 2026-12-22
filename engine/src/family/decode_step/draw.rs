@@ -87,6 +87,16 @@ pub(crate) fn try_draw_masked(
     vocab: usize,
     draw: impl FnOnce(&LogitBitmask, &mut Sampler) -> Result<u32, EngError>,
 ) -> Result<Option<u32>, EngError> {
+    try_draw_masked_opt(sampler, vocab, |mask, s| draw(mask, s).map(Some))
+}
+
+/// As [`try_draw_masked`] for callers whose device path may decline with `Ok(None)`, leaving the
+/// grammar untouched for the host fallback.
+pub(crate) fn try_draw_masked_opt(
+    sampler: &mut Sampler,
+    vocab: usize,
+    draw: impl FnOnce(&LogitBitmask, &mut Sampler) -> Result<Option<u32>, EngError>,
+) -> Result<Option<u32>, EngError> {
     if !sampler.can_shortlist_sample_masked(true) {
         return Ok(None);
     }
@@ -96,9 +106,64 @@ pub(crate) fn try_draw_masked(
     if mask.vocab < vocab {
         return Ok(None);
     }
-    let drawn = draw(&mask, sampler)?;
+    let Some(drawn) = draw(&mask, sampler)? else {
+        return Ok(None);
+    };
     sampler.observe_external_token(drawn)?;
     Ok(Some(drawn))
+}
+
+/// Lazily allocated `(shortlist_mass_scratch, bitmask)` buffers for constrained/JSON GPU sampling
+/// (`0 B` VRAM allocated when unconstrained; reused across subsequent tokens).
+#[derive(Default)]
+pub(crate) struct LazyMaskedDraw {
+    scratch: RefCell<Option<DeviceBuffer>>,
+    mask: RefCell<Option<(usize, DeviceBuffer)>>,
+}
+
+impl LazyMaskedDraw {
+    #[cfg(test)]
+    pub(crate) fn is_allocated(&self) -> bool {
+        self.scratch.borrow().is_some() && self.mask.borrow().is_some()
+    }
+
+    /// Draws one grammar-masked token from a pre-sliced device logits range via
+    /// [`sample_shortlist_masked_range`], keeping the constant-size mass scratch allocated once
+    /// and growing the cached bitmask buffer only when `sampler_vocab` exceeds its capacity.
+    pub(crate) fn draw_range(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        logits: DeviceRange<'_>,
+        bitmask: &LogitBitmask,
+        sampler: &mut Sampler,
+        sampler_vocab: usize,
+    ) -> Result<u32, EngError> {
+        let geom = plan_geometry(1, sampler_vocab)?;
+        let mut scratch_slot = self.scratch.borrow_mut();
+        if scratch_slot.is_none() {
+            *scratch_slot = Some(ctx.allocate(shortlist::MASS_SCRATCH_BYTES)?);
+        }
+        let mut mask_slot = self.mask.borrow_mut();
+        if mask_slot
+            .as_ref()
+            .is_none_or(|(cap, _)| *cap < sampler_vocab)
+        {
+            *mask_slot = Some((sampler_vocab, ctx.allocate(geom.mask_bytes)?));
+        }
+        let scratch = scratch_slot.as_ref().expect("masked scratch initialized");
+        let (_, mask_buf) = mask_slot.as_ref().expect("masked bitmask initialized");
+        sample_shortlist_masked_range(
+            ctx,
+            stream,
+            logits,
+            scratch.range(0, shortlist::MASS_SCRATCH_BYTES)?,
+            mask_buf.range(0, geom.mask_bytes)?,
+            bitmask,
+            sampler,
+            sampler_vocab,
+        )
+    }
 }
 
 /// The route of the next token of `sampler`, drawn at `position`, when the card ranks `width`
@@ -144,7 +209,7 @@ pub(crate) struct DrawBuffers {
     probs: DeviceBuffer,
     /// Lazily allocated `(shortlist_mass_scratch, bitmask)` for constrained/JSON GPU sampling
     /// (`0 B` allocated when unconstrained).
-    masked: RefCell<Option<(DeviceBuffer, DeviceBuffer)>>,
+    masked: LazyMaskedDraw,
     rows: usize,
     vocab: usize,
     ld: usize,
@@ -181,7 +246,7 @@ impl DrawBuffers {
             records: ctx.allocate(rows * ranking.part_bytes)?,
             words: ctx.allocate(rows * WORD_BYTES)?,
             probs: ctx.allocate(vocab * 4)?,
-            masked: RefCell::new(None),
+            masked: LazyMaskedDraw::default(),
             rows,
             vocab,
             ld,
@@ -221,24 +286,8 @@ impl DrawBuffers {
                 self.vocab
             )));
         }
-        let geom = plan_geometry(1, sampler_vocab)?;
-        let mut slot = self.masked.borrow_mut();
-        if slot.is_none() {
-            let scratch = ctx.allocate(shortlist::MASS_SCRATCH_BYTES)?;
-            let mask_buf = ctx.allocate(geom.mask_bytes)?;
-            *slot = Some((scratch, mask_buf));
-        }
-        let (scratch, mask_buf) = slot.as_ref().expect("masked buffers initialized");
-        sample_shortlist_masked_range(
-            ctx,
-            stream,
-            logits,
-            scratch.range(0, shortlist::MASS_SCRATCH_BYTES)?,
-            mask_buf.range(0, geom.mask_bytes)?,
-            bitmask,
-            sampler,
-            sampler_vocab,
-        )
+        self.masked
+            .draw_range(ctx, stream, logits, bitmask, sampler, sampler_vocab)
     }
 
     /// Ranks each of the `routes.len()` logits rows of `logits` and draws one token from each by
@@ -534,6 +583,10 @@ mod tests {
         let err = try_draw_masked(&mut s, 32, |_, _| Err(EngError::BadRequest("boom".into())));
         assert!(err.is_err());
         assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), before);
+        let declined =
+            try_draw_masked_opt(&mut s, 32, |_, _| Ok(None)).expect("declined device path");
+        assert_eq!(declined, None);
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), before);
         let picked = try_draw_masked(&mut s, 32, |mask, _| {
             assert!(mask.is_allowed(7));
             Ok(7)
@@ -582,7 +635,7 @@ mod tests {
         let bytes: Vec<u8> = row.into_iter().flat_map(f32::to_le_bytes).collect();
         let logits = ctx.upload(&bytes).expect("logits");
         let buffers = DrawBuffers::new(&ctx, 1, 32, 20).expect("draw buffers");
-        assert!(buffers.masked.borrow().is_none());
+        assert!(!buffers.masked.is_allocated());
         let mut s = Sampler::greedy().with_lazy_grammar(LazyGrammarController::new(
             LazyGrammarConfig::new(32, 31, vec![]),
             Box::new(AllowSet(vec![7, 9])) as Box<dyn ConstraintMatcher>,
@@ -594,7 +647,7 @@ mod tests {
             .draw_masked(&ctx, &stream, &logits, &mask, &mut s, 32)
             .expect("masked draw");
         assert_eq!(picked, 7);
-        assert!(buffers.masked.borrow().is_some());
+        assert!(buffers.masked.is_allocated());
         let live_after_first = ctx.live_bytes();
         let picked_again = buffers
             .draw_masked(&ctx, &stream, &logits, &mask, &mut s, 32)
@@ -607,5 +660,47 @@ mod tests {
                 .draw_masked(&ctx, &stream, &logits, &short_mask, &mut s, 32)
                 .is_err()
         );
+        // Exercise LazyMaskedDraw shrink-reuse (16 <= 32) and growth (64 > 32, same scratch).
+        let lazy = LazyMaskedDraw::default();
+        let wide_row = vec![0.0_f32; 64];
+        let wide_bytes: Vec<u8> = wide_row.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let wide_logits = ctx.upload(&wide_bytes).expect("wide logits");
+        let p32 = lazy
+            .draw_range(
+                &ctx,
+                &stream,
+                wide_logits.range(0, 32 * 4).expect("32"),
+                &mask,
+                &mut s,
+                32,
+            )
+            .expect("lazy 32");
+        assert_eq!(p32, 7);
+        let live32 = ctx.live_bytes();
+        let p16 = lazy
+            .draw_range(
+                &ctx,
+                &stream,
+                wide_logits.range(0, 16 * 4).expect("16"),
+                &short_mask,
+                &mut s,
+                16,
+            )
+            .expect("lazy 16 shrink-reuse");
+        assert!(p16 < 16);
+        assert_eq!(ctx.live_bytes(), live32);
+        let wide_mask = LogitBitmask::all_allowed(64);
+        let p64 = lazy
+            .draw_range(
+                &ctx,
+                &stream,
+                wide_logits.range(0, 64 * 4).expect("64"),
+                &wide_mask,
+                &mut s,
+                64,
+            )
+            .expect("lazy 64 grow");
+        assert!(p64 < 64);
+        assert_eq!(lazy.mask.borrow().as_ref().map(|(c, _)| *c), Some(64));
     }
 }
