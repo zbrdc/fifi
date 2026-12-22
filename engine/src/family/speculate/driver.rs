@@ -95,6 +95,27 @@ pub(crate) trait DraftOutput {
     }
 }
 
+/// Device-resident target feature taps staged tap-major as
+/// `[n_taps][window_rows][per_tap_width]` for zero-H2D transfer into a CUDA drafter.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[derive(Clone, Copy)]
+pub(crate) struct DeviceTaps<'a> {
+    pub(crate) buf: &'a crate::kernels::cuda::DeviceBuffer,
+    pub(crate) ready: &'a crate::kernels::cuda::DeviceEvent,
+    /// Recorded on the drafter's stream after copying out of `buf` so the target stream can wait
+    /// without a CPU sync before reusing `buf`.
+    pub(crate) consumed: &'a crate::kernels::cuda::DeviceEvent,
+    pub(crate) consumed_pending: &'a std::cell::Cell<bool>,
+    /// Committed token position stored at row `0` of each tap slab.
+    pub(crate) start_pos: usize,
+    /// Row stride (`m`) between consecutive tap slabs in `buf`.
+    pub(crate) window_rows: usize,
+    /// Accepted committed rows valid starting at `start_pos` (`<= window_rows`).
+    pub(crate) valid_rows: usize,
+    pub(crate) visits: &'a [usize],
+    pub(crate) per_tap_width: usize,
+}
+
 /// Features of all committed inputs, in position order. The pending token in the
 /// session has not been fed and does not appear in these rows.
 pub(crate) struct TargetConditioning<'a> {
@@ -102,6 +123,9 @@ pub(crate) struct TargetConditioning<'a> {
     /// Changes whenever the committed stream can diverge at an existing position.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(crate) lineage: &'a Arc<()>,
+    /// Optional device-resident copy of the most recently committed verify window's accepted taps.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) device_taps: Option<DeviceTaps<'a>>,
     pub(crate) output: &'a dyn DraftOutput,
 }
 

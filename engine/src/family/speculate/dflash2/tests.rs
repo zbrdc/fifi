@@ -278,6 +278,8 @@ fn opens_model_agnostic_dflash2_and_proposes_conditioned_drafts() {
             features: &features,
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             lineage: &lineage,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            device_taps: None,
             output: &output,
         };
         let prop = drafter
@@ -291,6 +293,8 @@ fn opens_model_agnostic_dflash2_and_proposes_conditioned_drafts() {
             features: &features,
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             lineage: &lineage,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            device_taps: None,
             output: &output,
         };
         let capped = drafter
@@ -304,6 +308,8 @@ fn opens_model_agnostic_dflash2_and_proposes_conditioned_drafts() {
             features: &features[..2],
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             lineage: &lineage,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            device_taps: None,
             output: &output,
         };
         assert!(
@@ -398,6 +404,8 @@ fn opens_unsoftcapped_and_wider_target_hidden_dflash2() {
         features: &features,
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         lineage: &lineage,
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        device_taps: None,
         output: &output,
     };
     let prop = drafter
@@ -483,6 +491,8 @@ fn propose_conditioned_batches_only_requested_room_rows() {
         features: &features,
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         lineage: &lineage,
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        device_taps: None,
         output: &out,
     };
     let prop = drafter
@@ -593,6 +603,8 @@ fn incremental_kv_cache_matches_cold_forward_across_sliding_window_and_rollback(
             features: feats,
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             lineage: &lin,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            device_taps: None,
             output: &output,
         };
         cold.propose_conditioned(hist, 3, Some(cond))
@@ -605,6 +617,8 @@ fn incremental_kv_cache_matches_cold_forward_across_sliding_window_and_rollback(
         features: &features,
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         lineage: &lineage,
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        device_taps: None,
         output: &output,
     };
     let p1 = warm.propose_conditioned(&history, 3, Some(cond)).unwrap();
@@ -621,6 +635,8 @@ fn incremental_kv_cache_matches_cold_forward_across_sliding_window_and_rollback(
         features: &features,
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         lineage: &lineage,
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        device_taps: None,
         output: &output,
     };
     let p2 = warm.propose_conditioned(&history, 3, Some(cond)).unwrap();
@@ -637,6 +653,8 @@ fn incremental_kv_cache_matches_cold_forward_across_sliding_window_and_rollback(
         features: &features,
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         lineage: &lineage,
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        device_taps: None,
         output: &output,
     };
     let p3 = warm.propose_conditioned(&history, 3, Some(cond)).unwrap();
@@ -654,6 +672,8 @@ fn incremental_kv_cache_matches_cold_forward_across_sliding_window_and_rollback(
         features: &features,
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         lineage: &new_lineage,
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        device_taps: None,
         output: &output,
     };
     let p4 = warm.propose_conditioned(&history, 3, Some(cond)).unwrap();
@@ -741,6 +761,7 @@ fn cuda_dflash2_matches_cpu_parity() {
                 Some(TargetConditioning {
                     features: &features,
                     lineage: &lin,
+                    device_taps: None,
                     output: &output,
                 }),
             )
@@ -752,6 +773,7 @@ fn cuda_dflash2_matches_cpu_parity() {
                 Some(TargetConditioning {
                     features: &features,
                     lineage: &lin,
+                    device_taps: None,
                     output: &output,
                 }),
             )
@@ -801,6 +823,7 @@ fn cuda_dflash2_matches_cpu_parity() {
                 Some(TargetConditioning {
                     features: &real_feats,
                     lineage: &lineage,
+                    device_taps: None,
                     output: &out_real,
                 }),
             )
@@ -815,6 +838,7 @@ fn cuda_dflash2_matches_cpu_parity() {
                 Some(TargetConditioning {
                     features: &real_feats,
                     lineage: &lineage,
+                    device_taps: None,
                     output: &out_real,
                 }),
             )
@@ -837,6 +861,7 @@ fn cuda_dflash2_matches_cpu_parity() {
                 Some(TargetConditioning {
                     features: &feats2,
                     lineage: &lineage,
+                    device_taps: None,
                     output: &out_real,
                 }),
             )
@@ -934,6 +959,8 @@ fn dflash2_prefers_project_batch_top_k_and_falls_back_on_none() {
                 features: &features,
                 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
                 lineage: &lineage,
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                device_taps: None,
                 output: &fast,
             }),
         )
@@ -959,6 +986,8 @@ fn dflash2_prefers_project_batch_top_k_and_falls_back_on_none() {
                 features: &features,
                 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
                 lineage: &lineage,
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                device_taps: None,
                 output: &fallback,
             }),
         )
@@ -1088,6 +1117,7 @@ fn cuda_dflash2_device_event_handoff_skips_hidden_d2h() {
             Some(TargetConditioning {
                 features: &features,
                 lineage: &lineage,
+                device_taps: None,
                 output: &output,
             }),
         )
@@ -1129,6 +1159,7 @@ fn cuda_dflash2_device_event_handoff_skips_hidden_d2h() {
             &TargetConditioning {
                 features: &features,
                 lineage: &lineage,
+                device_taps: None,
                 output: &output,
             },
             &noise,
@@ -1147,10 +1178,197 @@ fn cuda_dflash2_device_event_handoff_skips_hidden_d2h() {
             Some(TargetConditioning {
                 features: &features,
                 lineage: &lineage,
+                device_taps: None,
                 output: &output,
             }),
         )
         .unwrap();
+    assert_eq!(fast.tokens, want.tokens);
+    crate::kernels::cuda::record_device_test_passed(NAME);
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn cuda_dflash2_device_taps_handoff_skips_h2d_and_matches_host() {
+    use crate::family::speculate::driver::DeviceTaps;
+    use std::cell::Cell;
+
+    const NAME: &str = "cuda_dflash2_device_taps_handoff_skips_h2d_and_matches_host";
+    if !crate::kernels::cuda::device_present(NAME) {
+        return;
+    }
+    struct CudaTapsOutput<'a> {
+        hidden: usize,
+        vocab: usize,
+        cuda: &'a crate::kernels::cuda::CudaContext,
+    }
+    impl DraftOutput for CudaTapsOutput<'_> {
+        fn embedding(&self, id: u32) -> Result<Vec<f32>, EngError> {
+            Ok((0..self.hidden)
+                .map(|i| ((id as f32) * 0.17 + (i as f32) * 0.03).sin())
+                .collect())
+        }
+        fn project(&self, hidden: &[f32]) -> Result<Vec<f32>, EngError> {
+            let sum: f32 = hidden.iter().sum();
+            Ok((0..self.vocab)
+                .map(|v| (v as f32 * 0.19 + sum).sin())
+                .collect())
+        }
+        fn cuda_context(&self) -> Option<&crate::kernels::cuda::CudaContext> {
+            Some(self.cuda)
+        }
+    }
+
+    let cuda = crate::kernels::cuda::CudaContext::new().expect("cuda context");
+    let prod = cuda.stream().expect("producer stream");
+    let ready = cuda.event().expect("ready event");
+    let consumed = cuda.event().expect("consumed event");
+    let consumed_pending = Cell::new(false);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cuda_dev_taps.gguf");
+    std::fs::write(&path, synthetic_dflash2_gguf("dflash.target_layers")).unwrap();
+    let mut gpu = Dflash2Drafter::open(&path).unwrap();
+    gpu.enable_cuda(&cuda, |_| 64 << 20).expect("enable cuda");
+
+    let n_taps = gpu.config.target_visits.len();
+    let per_tap = gpu.config.target_hidden_size;
+    let tap_width = n_taps * per_tap;
+    let features: Vec<Arc<[f32]>> = (0..5)
+        .map(|t| {
+            Arc::<[f32]>::from(
+                (0..tap_width)
+                    .map(|i| ((t * 37 + i) as f32 * 0.07).sin())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    // Stage rows 2..5 (valid_rows=3) inside a window_rows=4 tap-major buffer [n_taps][4][per_tap].
+    let start_pos = 2usize;
+    let window_rows = 4usize;
+    let valid_rows = 3usize;
+    let mut slab = vec![0.0f32; n_taps * window_rows * per_tap];
+    for slot in 0..n_taps {
+        for r in 0..valid_rows {
+            let src = &features[start_pos + r][slot * per_tap..(slot + 1) * per_tap];
+            let dst_off = (slot * window_rows + r) * per_tap;
+            slab[dst_off..dst_off + per_tap].copy_from_slice(src);
+        }
+    }
+    let bytes: Vec<u8> = slab.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let taps_buf = cuda.allocate(bytes.len()).expect("taps buf");
+    taps_buf
+        .write_at_enqueue(&prod, 0, &bytes)
+        .expect("upload taps slab");
+    prod.record(&ready).expect("record ready");
+
+    let output = CudaTapsOutput {
+        hidden: gpu.config.hidden,
+        vocab: gpu.config.vocab_size,
+        cuda: &cuda,
+    };
+    let lineage = Arc::new(());
+    let history = vec![1, 2, 3, 4, 5, 6];
+    let count = 3usize;
+    let dev_tile_bytes = valid_rows * tap_width * size_of::<f32>();
+
+    // Exercise default `Dflash2TapMode::Pre` resolution (non-sentinel entries decremented by 1).
+    let pre_visits: Vec<usize> = gpu
+        .config
+        .target_visits
+        .iter()
+        .map(|&v| {
+            if v == crate::family::speculate::taps::FINAL_NORM_TAP_SENTINEL {
+                v
+            } else {
+                v.saturating_sub(1)
+            }
+        })
+        .collect();
+    let before = cuda.buffer_requests();
+    let fast = gpu
+        .propose_conditioned(
+            &history,
+            count,
+            Some(TargetConditioning {
+                features: &features,
+                lineage: &lineage,
+                device_taps: Some(DeviceTaps {
+                    buf: &taps_buf,
+                    ready: &ready,
+                    consumed: &consumed,
+                    consumed_pending: &consumed_pending,
+                    start_pos,
+                    window_rows,
+                    valid_rows,
+                    visits: &pre_visits,
+                    per_tap_width: per_tap,
+                }),
+                output: &output,
+            }),
+        )
+        .expect("device taps propose");
+    let after = cuda.buffer_requests();
+    assert!(
+        consumed_pending.get(),
+        "drafter must mark device taps consumed for target-stream fencing"
+    );
+    assert_eq!(
+        after.ranged_h2d.get(&dev_tile_bytes).copied().unwrap_or(0)
+            - before.ranged_h2d.get(&dev_tile_bytes).copied().unwrap_or(0),
+        0,
+        "device-taps handoff must not H2D upload the {dev_tile_bytes} B device suffix"
+    );
+    prod.wait(&consumed).expect("wait consumed");
+    prod.synchronize().expect("drain producer");
+
+    // Reordered visits (with fresh lineage to force re-encoding) must fall back to host taps.
+    let mut swapped_visits = pre_visits.clone();
+    if swapped_visits.len() >= 2 {
+        swapped_visits.swap(0, 1);
+    }
+    let swapped_lineage = Arc::new(());
+    consumed_pending.set(false);
+    let _ = gpu
+        .propose_conditioned(
+            &history,
+            count,
+            Some(TargetConditioning {
+                features: &features,
+                lineage: &swapped_lineage,
+                device_taps: Some(DeviceTaps {
+                    buf: &taps_buf,
+                    ready: &ready,
+                    consumed: &consumed,
+                    consumed_pending: &consumed_pending,
+                    start_pos,
+                    window_rows,
+                    valid_rows,
+                    visits: &swapped_visits,
+                    per_tap_width: per_tap,
+                }),
+                output: &output,
+            }),
+        )
+        .expect("reordered visits fallback");
+    assert!(
+        !consumed_pending.get(),
+        "reordered visit schedule must fall back to host taps"
+    );
+
+    let mut cpu = Dflash2Drafter::open(&path).unwrap();
+    let want = cpu
+        .propose_conditioned(
+            &history,
+            count,
+            Some(TargetConditioning {
+                features: &features,
+                lineage: &lineage,
+                device_taps: None,
+                output: &output,
+            }),
+        )
+        .expect("cpu reference propose");
     assert_eq!(fast.tokens, want.tokens);
     crate::kernels::cuda::record_device_test_passed(NAME);
 }

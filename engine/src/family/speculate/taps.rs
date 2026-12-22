@@ -369,6 +369,8 @@ impl FeatureTapBuffer {
             features: &self.committed,
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             lineage: &self.lineage,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            device_taps: None,
             output,
         }
     }

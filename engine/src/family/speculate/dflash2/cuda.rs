@@ -17,7 +17,10 @@ use super::{
 };
 use crate::{
     EngError,
-    family::speculate::driver::{DraftOutput, TargetConditioning, TopKRow},
+    family::speculate::{
+        driver::{DraftOutput, TargetConditioning, TopKRow},
+        taps::FINAL_NORM_TAP_SENTINEL,
+    },
     kernels::cuda::{
         BorrowedNativeWeight, CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceEvent, DeviceRange,
         DeviceStream,
@@ -609,16 +612,110 @@ impl Dflash2Cuda {
         let ffn = config.ffn_hidden;
 
         // 1. Incrementally encode any newly committed target taps into per-layer device ring KV.
-        let mut tile_start = new_from;
-        while tile_start < committed_len {
-            let tile_n = (committed_len - tile_start).min(self.tile_rows);
-            let mut tap_bytes = Vec::with_capacity(tile_n * config.tap_width() * F32);
-            for row in &ctx.features[tile_start..tile_start + tile_n] {
-                for &v in row.iter() {
-                    tap_bytes.extend_from_slice(&v.to_le_bytes());
+        // When `ctx.device_taps` covers a tile on the same CUDA device, wait on its `ready` event
+        // and copy tap-major rows straight into `self.ws.taps` via D2D (`copy_device_pinned`),
+        // eliminating CPU packing and the H2D re-upload (e.g. 640 KiB/step at m=8, H=4096, 5 taps).
+        let dev_taps = ctx.device_taps.filter(|dt| {
+            let visits_match = dt.visits.len() == config.target_visits.len() && {
+                let mut offset: Option<usize> = None;
+                dt.visits
+                    .iter()
+                    .zip(&config.target_visits)
+                    .all(|(&resolved, &cfg)| {
+                        if cfg == FINAL_NORM_TAP_SENTINEL {
+                            resolved == FINAL_NORM_TAP_SENTINEL
+                        } else if let Some(diff) = cfg.checked_sub(resolved)
+                            && diff <= 1
+                        {
+                            *offset.get_or_insert(diff) == diff
+                        } else {
+                            false
+                        }
+                    })
+            };
+            visits_match
+                && dt.per_tap_width == config.target_hidden_size
+                && dt.valid_rows > 0
+                && dt.valid_rows <= dt.window_rows
+                && dt
+                    .visits
+                    .len()
+                    .checked_mul(dt.window_rows)
+                    .and_then(|s| s.checked_mul(dt.per_tap_width))
+                    .and_then(|s| s.checked_mul(F32))
+                    .is_some_and(|need| dt.buf.bytes() >= need)
+        });
+        struct TapReadGuard<'a> {
+            stream: &'a DeviceStream,
+            consumed_pending: Option<&'a std::cell::Cell<bool>>,
+            active: bool,
+        }
+        impl Drop for TapReadGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let _ = self.stream.synchronize();
+                    if let Some(pending) = self.consumed_pending {
+                        pending.set(false);
+                    }
                 }
             }
-            self.ws.taps.write_at_enqueue(&self.stream, 0, &tap_bytes)?;
+        }
+        let mut waited_device_taps = false;
+        let mut tap_guard = TapReadGuard {
+            stream: &self.stream,
+            consumed_pending: dev_taps.map(|dt| dt.consumed_pending),
+            active: false,
+        };
+        let mut tile_start = new_from;
+        while tile_start < committed_len {
+            let mut tile_n = (committed_len - tile_start).min(self.tile_rows);
+            let use_dev = if let Some(dt) = dev_taps {
+                let dev_end = dt.start_pos.saturating_add(dt.valid_rows);
+                if tile_start < dt.start_pos {
+                    tile_n = tile_n.min(dt.start_pos - tile_start);
+                    false
+                } else if tile_start < dev_end {
+                    tile_n = tile_n.min(dev_end - tile_start);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if use_dev {
+                let dt = dev_taps.expect("use_dev implies Some(dt)");
+                if !waited_device_taps {
+                    self.stream.wait(dt.ready)?;
+                    waited_device_taps = true;
+                }
+                // Arm drop-sync before the first D2D enqueue so any error (mid-loop, record, or
+                // step 2) drains `self.stream` before `dt.buf` can be reused or dropped.
+                tap_guard.active = true;
+                let n_taps = dt.visits.len();
+                let row_bytes = dt.per_tap_width * F32;
+                let tap_width_bytes = n_taps * row_bytes;
+                for row in 0..tile_n {
+                    let src_row = (tile_start + row) - dt.start_pos;
+                    for slot in 0..n_taps {
+                        let src_off = (slot * dt.window_rows + src_row) * row_bytes;
+                        let dst_off = row * tap_width_bytes + slot * row_bytes;
+                        cuda.copy_device_pinned(
+                            &self.stream,
+                            dt.buf.range(src_off, row_bytes)?,
+                            self.ws.taps.range(dst_off, row_bytes)?,
+                        )?;
+                    }
+                }
+            } else {
+                let mut tap_bytes = Vec::with_capacity(tile_n * config.tap_width() * F32);
+                for row in &ctx.features[tile_start..tile_start + tile_n] {
+                    for &v in row.iter() {
+                        tap_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+                self.ws.taps.write_at_enqueue(&self.stream, 0, &tap_bytes)?;
+            }
             self.project_device(cuda, "fc.weight", &self.ws.taps, tile_n, &self.ws.new_ctx)?;
             cuda.dflash2_rmsnorm(
                 &self.stream,
@@ -697,6 +794,12 @@ impl Dflash2Cuda {
                 )?;
             }
             tile_start += tile_n;
+        }
+        if let Some(dt) = dev_taps
+            && tap_guard.active
+        {
+            self.stream.record(dt.consumed)?;
+            dt.consumed_pending.set(true);
         }
 
         let ctx_len = committed_len.saturating_sub(self.kv_state.start);
@@ -983,6 +1086,7 @@ impl Dflash2Cuda {
         } else {
             self.kv_state.invalidate();
         }
+        tap_guard.active = false;
         Ok(())
     }
 

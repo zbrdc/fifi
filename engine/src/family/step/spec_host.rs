@@ -124,6 +124,10 @@ pub(crate) struct VerifySpecState {
     argmax_part: DeviceBuffer,
     argmax_res: DeviceBuffer,
     taps_dev: Option<DeviceBuffer>,
+    taps_ready: Option<crate::kernels::cuda::DeviceEvent>,
+    taps_consumed: Option<crate::kernels::cuda::DeviceEvent>,
+    taps_consumed_pending: Cell<bool>,
+    taps_staged_window: Cell<Option<(usize, usize)>>,
 }
 
 impl VerifySpecState {
@@ -152,6 +156,10 @@ impl VerifySpecState {
             argmax_part,
             argmax_res,
             taps_dev: None,
+            taps_ready: None,
+            taps_consumed: None,
+            taps_consumed_pending: Cell::new(false),
+            taps_staged_window: Cell::new(None),
         })
     }
 
@@ -192,6 +200,29 @@ impl VerifySpecState {
         self.replay.clear_mut();
     }
 
+    pub(crate) fn taps_need_alloc(&self, visits: &[usize]) -> bool {
+        self.taps_dev.is_none() || self.tap_visits != visits
+    }
+
+    /// Fences `stream` behind any cross-stream drafter copy currently reading `taps_dev`.
+    /// When `sync_for_realloc` is true, also drains `stream` before `taps_dev` is dropped.
+    pub(crate) fn wait_taps_consumed(
+        &self,
+        stream: &DeviceStream,
+        sync_for_realloc: bool,
+    ) -> Result<(), EngError> {
+        self.taps_staged_window.set(None);
+        if self.taps_consumed_pending.replace(false)
+            && let Some(consumed) = &self.taps_consumed
+        {
+            stream.wait(consumed)?;
+            if sync_for_realloc {
+                stream.synchronize()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Ensures the contiguous device tap-staging buffer matches `visits`, invalidating cached
     /// verify graphs only if the tap schedule changed or the buffer was newly allocated.
     pub(crate) fn ensure_taps(
@@ -199,14 +230,53 @@ impl VerifySpecState {
         ctx: &CudaContext,
         visits: &[usize],
     ) -> Result<(), EngError> {
-        if self.taps_dev.is_some() && self.tap_visits == visits {
+        if !self.taps_need_alloc(visits) {
             return Ok(());
         }
         self.replay.clear_mut();
         let bytes = visits.len().max(1) * self.max_rows * self.hidden * F32;
         self.taps_dev = Some(ctx.allocate(bytes)?);
+        if self.taps_ready.is_none() {
+            self.taps_ready = Some(ctx.event()?);
+        }
+        if self.taps_consumed.is_none() {
+            self.taps_consumed = Some(ctx.event()?);
+        }
+        self.taps_consumed_pending.set(false);
+        self.taps_staged_window.set(None);
         self.tap_visits = visits.to_vec();
         Ok(())
+    }
+
+    /// Borrows the last verified window's accepted rows inside `taps_dev` for zero-H2D transfer.
+    pub(crate) fn device_taps(
+        &self,
+        start_pos: usize,
+        valid_rows: usize,
+        expected_visits: &[usize],
+        per_tap_width: usize,
+    ) -> Option<crate::family::speculate::driver::DeviceTaps<'_>> {
+        let (staged_pos, window_rows) = self.taps_staged_window.get()?;
+        if staged_pos != start_pos
+            || valid_rows == 0
+            || valid_rows > window_rows
+            || self.tap_visits.is_empty()
+            || self.tap_visits != expected_visits
+            || self.hidden != per_tap_width
+        {
+            return None;
+        }
+        Some(crate::family::speculate::driver::DeviceTaps {
+            buf: self.taps_dev.as_ref()?,
+            ready: self.taps_ready.as_ref()?,
+            consumed: self.taps_consumed.as_ref()?,
+            consumed_pending: &self.taps_consumed_pending,
+            start_pos,
+            window_rows,
+            valid_rows,
+            visits: &self.tap_visits,
+            per_tap_width,
+        })
     }
 
     /// Async D2D copy of `m` hidden rows from `src` into every slot requesting `visit`.
@@ -414,6 +484,7 @@ impl VerifySpecState {
     pub(crate) fn read_taps_into(
         &self,
         stream: &DeviceStream,
+        start_pos: usize,
         m: usize,
         taps: &mut FeatureTapBuffer,
     ) -> Result<(), EngError> {
@@ -430,6 +501,10 @@ impl VerifySpecState {
             let start = slot * per_tap;
             taps.record_tap(visit, &flat[start..start + per_tap])?;
         }
+        if let Some(ready) = &self.taps_ready {
+            stream.record(ready)?;
+            self.taps_staged_window.set(Some((start_pos, m)));
+        }
         Ok(())
     }
 
@@ -437,12 +512,13 @@ impl VerifySpecState {
     pub(crate) fn collect_greedy(
         &self,
         stream: &DeviceStream,
+        start_pos: usize,
         m: usize,
         greedy_vocab: usize,
         taps: &mut FeatureTapBuffer,
     ) -> Result<Vec<u32>, EngError> {
         let tokens = self.read_greedy_tokens(stream, m, greedy_vocab)?;
-        self.read_taps_into(stream, m, taps)?;
+        self.read_taps_into(stream, start_pos, m, taps)?;
         Ok(tokens)
     }
 
@@ -450,11 +526,12 @@ impl VerifySpecState {
     pub(crate) fn collect_logits(
         &self,
         stream: &DeviceStream,
+        start_pos: usize,
         m: usize,
         taps: &mut FeatureTapBuffer,
     ) -> Result<Vec<Vec<f32>>, EngError> {
         let logits = self.read_logits_rows(stream, m)?;
-        self.read_taps_into(stream, m, taps)?;
+        self.read_taps_into(stream, start_pos, m, taps)?;
         Ok(logits)
     }
 }
@@ -730,6 +807,10 @@ fn run_verify_spec_host<M: StepModelHost>(
     }
     model.host_ensure_rows(pos, m)?;
     let ctx = model.host_ctx();
+    if let Some(spec) = model.host_verify_spec() {
+        let need_alloc = spec.taps_need_alloc(&taps.spec().visits);
+        spec.wait_taps_consumed(model.host_stream(), need_alloc)?;
+    }
     let Some(spec) = model.host_verify_spec_mut() else {
         return Ok(None);
     };
@@ -956,6 +1037,7 @@ pub(crate) fn verify_rows_greedy_tapped_model<M: StepModelHost>(
     let spec = model.host_verify_spec().expect("verify_spec present");
     Ok(Some(spec.collect_greedy(
         model.host_stream(),
+        pos,
         m,
         vocab,
         taps,
@@ -1036,7 +1118,7 @@ pub(crate) fn verify_rows_tapped_model<M: StepModelHost>(
     prepare_dormant_verify_window(model, embed_rows, m, pos)?;
     if let Some(m) = run_verify_spec_host(model, embed_rows, pos, taps, 0)? {
         let spec = model.host_verify_spec().expect("verify_spec present");
-        return spec.collect_logits(model.host_stream(), m, taps);
+        return spec.collect_logits(model.host_stream(), pos, m, taps);
     }
     walk_tapped_host(model, embed_rows, m, pos, taps, m > 1)?;
     let core = model.core();
@@ -1338,6 +1420,18 @@ pub(crate) trait TappedStep {
         Ok(None)
     }
 
+    /// Optional device-resident view of the most recently verified window's accepted taps.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn device_taps(
+        &self,
+        _start_pos: usize,
+        _valid_rows: usize,
+        _expected_visits: &[usize],
+        _per_tap_width: usize,
+    ) -> Option<crate::family::speculate::driver::DeviceTaps<'_>> {
+        None
+    }
+
     /// Whether on-device per-row recurrent checkpoints are active for verify rollback.
     fn has_verify_checkpoints(&self) -> bool;
 
@@ -1386,6 +1480,9 @@ pub(crate) struct TappedSpecBackend<S, E = CudaHeadOutput> {
     taps: FeatureTapBuffer,
     output: E,
     pending_window: Option<(usize, usize)>,
+    /// Committed `(start_pos, valid_rows)` range still resident in the step's device tap buffer.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    committed_device_taps: Option<(usize, usize)>,
     /// Test-only override of the default-off `FIFI_DEVICE_EXACT_VERIFY` switch.
     device_exact_verify_override: Option<bool>,
 }
@@ -1430,6 +1527,8 @@ impl<S: TappedStep, E: TargetEmbedding> TappedSpecBackend<S, E> {
             taps,
             output,
             pending_window: None,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            committed_device_taps: None,
             device_exact_verify_override: None,
         }
     }
@@ -1486,6 +1585,10 @@ impl<S: TappedStep, E: TargetEmbedding> StepVerifyBackend for TappedSpecBackend<
     fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
         const TAPPED_PREFILL_CHUNK: usize = 1024;
         self.pending_window = None;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            self.committed_device_taps = None;
+        }
         if pos < self.taps.len() {
             self.taps.truncate(pos);
         }
@@ -1513,6 +1616,10 @@ impl<S: TappedStep, E: TargetEmbedding> StepVerifyBackend for TappedSpecBackend<
 
     fn decode_row_logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngError> {
         self.pending_window = None;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            self.committed_device_taps = None;
+        }
         if pos < self.taps.len() {
             self.taps.truncate(pos);
         }
@@ -1530,6 +1637,10 @@ impl<S: TappedStep, E: TargetEmbedding> StepVerifyBackend for TappedSpecBackend<
         sampler_vocab: usize,
     ) -> Result<Option<u32>, EngError> {
         self.pending_window = None;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            self.committed_device_taps = None;
+        }
         if pos < self.taps.len() {
             self.taps.truncate(pos);
         }
@@ -1547,6 +1658,10 @@ impl<S: TappedStep, E: TargetEmbedding> StepVerifyBackend for TappedSpecBackend<
         pos: usize,
     ) -> Result<Vec<Vec<f32>>, EngError> {
         self.pending_window = None;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            self.committed_device_taps = None;
+        }
         if pos < self.taps.len() {
             self.taps.truncate(pos);
         }
@@ -1566,6 +1681,10 @@ impl<S: TappedStep, E: TargetEmbedding> StepVerifyBackend for TappedSpecBackend<
         sampler_vocab: usize,
     ) -> Result<Option<Vec<u32>>, EngError> {
         self.pending_window = None;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            self.committed_device_taps = None;
+        }
         if pos < self.taps.len() {
             self.taps.truncate(pos);
         }
@@ -1607,6 +1726,10 @@ impl<S: TappedStep, E: TargetEmbedding> StepVerifyBackend for TappedSpecBackend<
         params: SamplingParams,
     ) -> Result<bool, EngError> {
         self.pending_window = None;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            self.committed_device_taps = None;
+        }
         if !self.can_verify_rows_exact(tokens.len(), pos, sampler_vocab, params) {
             return Ok(false);
         }
@@ -1662,11 +1785,19 @@ impl<S: TappedStep, E: TargetEmbedding> StepVerifyBackend for TappedSpecBackend<
         if verdict.is_err() {
             // Do not leave a stale window eligible for a later device-only retry.
             self.pending_window = None;
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            {
+                self.committed_device_taps = None;
+            }
         }
         verdict
     }
 
     fn commit_rows(&mut self, committed_rows: usize) -> Result<(), EngError> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            self.committed_device_taps = None;
+        }
         if let Some((base_pos, window_len)) = self.pending_window.take() {
             let kept_rows = committed_rows.saturating_sub(base_pos);
             if self.step.has_verify_checkpoints() && kept_rows > 0 && kept_rows < window_len {
@@ -1682,6 +1813,11 @@ impl<S: TappedStep, E: TargetEmbedding> StepVerifyBackend for TappedSpecBackend<
                 // A stateless step (no recurrent buffers to snapshot or replay) still stages
                 // its accepted tap rows here; commit only the accepted prefix.
                 self.taps.finish_chunk(kept_rows)?;
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                {
+                    self.committed_device_taps =
+                        (kept_rows > 0 && kept_rows <= window_len).then_some((base_pos, kept_rows));
+                }
             } else {
                 // Non-checkpointed fallback already replayed accepted rows via `feed_rows`.
                 self.taps.truncate(committed_rows);
@@ -1712,9 +1848,24 @@ impl<S: TappedStep, E: TargetEmbedding> StepVerifyBackend for TappedSpecBackend<
     }
 
     fn draft_conditioning(&self) -> Option<TargetConditioning<'_>> {
-        self.output
-            .draft_output()
-            .map(|output| self.taps.as_conditioning(output))
+        self.output.draft_output().map(|output| {
+            #[allow(unused_mut)]
+            let mut cond = self.taps.as_conditioning(output);
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            {
+                cond.device_taps =
+                    self.committed_device_taps
+                        .and_then(|(start_pos, valid_rows)| {
+                            self.step.device_taps(
+                                start_pos,
+                                valid_rows,
+                                &self.taps.spec().visits,
+                                self.taps.spec().per_tap_width,
+                            )
+                        });
+            }
+            cond
+        })
     }
 
     fn tap_snapshot_bytes(&self) -> u64 {
@@ -1730,17 +1881,29 @@ impl<S: TappedStep, E: TargetEmbedding> StepVerifyBackend for TappedSpecBackend<
         snapshot: &crate::family::speculate::taps::TapSnapshot,
     ) -> Result<(), EngError> {
         self.pending_window = None;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            self.committed_device_taps = None;
+        }
         self.taps.restore_snapshot(snapshot)
     }
 
     fn reset(&mut self) -> Result<(), EngError> {
         self.pending_window = None;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            self.committed_device_taps = None;
+        }
         self.taps.reset();
         self.step.reset()
     }
 
     fn reset_running(&mut self) -> Result<(), EngError> {
         self.pending_window = None;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            self.committed_device_taps = None;
+        }
         self.taps.reset();
         self.step.reset_running()
     }
@@ -1755,6 +1918,10 @@ impl<S: TappedStep, E: TargetEmbedding> StepVerifyBackend for TappedSpecBackend<
 
     fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
         self.pending_window = None;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            self.committed_device_taps = None;
+        }
         self.taps.truncate(kept.rows);
         self.step.put_back(kept)
     }

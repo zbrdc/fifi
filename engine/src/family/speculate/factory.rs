@@ -357,6 +357,8 @@ mod tests {
             features: &features,
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             lineage: &lineage,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            device_taps: None,
             output: &FakeOutput,
         };
         let prop = dflash

@@ -171,6 +171,8 @@ impl WindowModel for CpuForward {
             features: &self.features,
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             lineage: &self.draft_lineage,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            device_taps: None,
             output: self,
         })
     }

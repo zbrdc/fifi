@@ -1018,9 +1018,20 @@ impl TappedStep for LoopStep<'static> {
             eos,
             limit,
         )?;
-        spec.read_taps_into(self.host_stream(), m, taps)?;
+        spec.read_taps_into(self.host_stream(), pos, m, taps)?;
         Ok(Some(verdict))
     }
+    fn device_taps(
+        &self,
+        start_pos: usize,
+        valid_rows: usize,
+        expected_visits: &[usize],
+        per_tap_width: usize,
+    ) -> Option<crate::family::speculate::driver::DeviceTaps<'_>> {
+        self.host_verify_spec()?
+            .device_taps(start_pos, valid_rows, expected_visits, per_tap_width)
+    }
+
     fn has_verify_checkpoints(&self) -> bool {
         self.verify_spec
             .as_ref()
