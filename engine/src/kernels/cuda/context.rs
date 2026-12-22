@@ -2611,14 +2611,7 @@ fn repack_error(name: &str, status: c_int) -> EngError {
 }
 
 fn host_source(name: &str, len: usize) -> Result<Vec<u8>, EngError> {
-    let mut source = Vec::new();
-    source.try_reserve_exact(len).map_err(|error| {
-        EngError::MemoryPlan(format!(
-            "{ALLOCATE_OPERATION}: host source chunk of tensor {name}: {error}"
-        ))
-    })?;
-    source.resize(len, 0);
-    Ok(source)
+    crate::alloc_zeroed_bytes(name, len)
 }
 
 fn host_tiles(name: &str, vecs: usize) -> Result<Vec<TileVec>, EngError> {

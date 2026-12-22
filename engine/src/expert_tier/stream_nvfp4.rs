@@ -125,11 +125,7 @@ pub(crate) fn read_f32_rows(
     let output_bytes = output_count
         .checked_mul(size_of::<f32>())
         .ok_or_else(memory)?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(output_bytes)
-        .map_err(|_| memory())?;
-    bytes.resize(output_bytes, 0);
+    let mut bytes = crate::alloc_zeroed_bytes("NVFP4 stream output", output_bytes)?;
     output.read_at(stream, 0, &mut bytes)?;
     let mut result = Vec::new();
     result

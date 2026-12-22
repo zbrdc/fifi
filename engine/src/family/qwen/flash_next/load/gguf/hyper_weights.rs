@@ -116,19 +116,18 @@ impl<'a> Staging<'a> {
             .map(|n| n.max(self.block_bytes))
             .ok_or_else(|| EngError::Checkpoint("GGUF hyper block overflows".into()))?;
         let chunk_blocks = (CHUNK_LIMIT / block_footprint).max(1).min(self.blocks);
-        let mut raw = Vec::new();
-        raw.try_reserve_exact(chunk_blocks * self.block_bytes)
-            .map_err(|_| EngError::MemoryPlan("GGUF hyper staging allocation failed".into()))?;
+        let mut raw =
+            crate::alloc_zeroed_bytes("GGUF hyper staging", chunk_blocks * self.block_bytes)?;
         let buffer = ctx.allocate(self.output_bytes)?;
         for first in (0..self.blocks).step_by(chunk_blocks) {
             let count = chunk_blocks.min(self.blocks - first);
-            raw.resize(count * self.block_bytes, 0);
+            let slice = &mut raw[..count * self.block_bytes];
             model.weights.read_span_range(
                 &self.entry.span(),
                 (first * self.block_bytes) as u64,
-                &mut raw,
+                slice,
             )?;
-            let values = dequantize(self.entry.ty, &raw)?;
+            let values = dequantize(self.entry.ty, slice)?;
             if values.len() != count * self.block_elements {
                 return Err(EngError::Checkpoint(format!(
                     "Flash-Next GGUF: invalid hyper data {}",
@@ -158,19 +157,18 @@ impl<'a> Staging<'a> {
         stream: &DeviceStream,
     ) -> Result<CudaWeight, EngError> {
         let chunk_blocks = (CHUNK_LIMIT / self.block_bytes).max(1).min(self.blocks);
-        let mut raw = Vec::new();
-        raw.try_reserve_exact(chunk_blocks * self.block_bytes)
-            .map_err(|_| EngError::MemoryPlan("GGUF hyper staging allocation failed".into()))?;
+        let mut raw =
+            crate::alloc_zeroed_bytes("GGUF hyper staging", chunk_blocks * self.block_bytes)?;
         let buffer = ctx.allocate(self.output_bytes)?;
         for first in (0..self.blocks).step_by(chunk_blocks) {
             let count = chunk_blocks.min(self.blocks - first);
-            raw.resize(count * self.block_bytes, 0);
+            let slice = &mut raw[..count * self.block_bytes];
             model.weights.read_span_range(
                 &self.entry.span(),
                 (first * self.block_bytes) as u64,
-                &mut raw,
+                slice,
             )?;
-            buffer.write_at(stream, first * self.block_bytes, &raw)?;
+            buffer.write_at(stream, first * self.block_bytes, slice)?;
         }
         Ok(CudaWeight::Raw {
             name,

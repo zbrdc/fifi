@@ -1756,13 +1756,7 @@ impl Bolt {
             total,
             crate::family::mem::HostFacts::read("a Bolt prefix snapshot", "a Bolt prefix snapshot"),
         )?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(total).map_err(|_| {
-            EngError::MemoryPlan(format!(
-                "the host cannot hold a {total} byte prefix snapshot"
-            ))
-        })?;
-        data.resize(total, 0);
+        let mut data = crate::alloc_zeroed_bytes("Bolt prefix snapshot", total)?;
         let mut at = 0;
         for (index, layer) in self.layers.iter().enumerate() {
             if !layer.physical() {

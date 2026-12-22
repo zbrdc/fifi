@@ -373,13 +373,7 @@ impl SafetensorDense {
             Ok(())
         };
         check_len()?;
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(range.len()).map_err(|_| {
-            EngError::MemoryPlan(format!(
-                "Inkling dense weight {name} does not fit in host memory"
-            ))
-        })?;
-        bytes.resize(range.len(), 0);
+        let mut bytes = crate::alloc_zeroed_bytes(name, range.len())?;
         let offset = self.data_start + entry.info.data_offsets.0 as u64 + range.start as u64;
         read_exact_at(shard, &mut bytes, offset).map_err(|error| {
             checkpoint_error(format!("dense weight {name} read at {offset}: {error}"))

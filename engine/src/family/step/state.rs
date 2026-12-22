@@ -3494,14 +3494,7 @@ fn push_plane_spans(
 
 #[cfg(feature = "native-cuda")]
 pub(crate) fn try_alloc_zeroed(len: usize) -> Result<Vec<u8>, EngError> {
-    let mut out = Vec::new();
-    out.try_reserve_exact(len).map_err(|_| {
-        EngError::MemoryPlan(format!(
-            "the host cannot allocate {len} bytes for a prefix state snapshot"
-        ))
-    })?;
-    out.resize(len, 0);
-    Ok(out)
+    crate::alloc_zeroed_bytes("prefix state snapshot", len)
 }
 
 /// On-device per-row recurrent checkpoints for multi-row speculative verification.

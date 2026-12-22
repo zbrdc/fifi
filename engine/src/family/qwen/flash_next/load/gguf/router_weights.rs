@@ -59,16 +59,15 @@ impl<'a> FloatPlan<'a> {
     ) -> Result<CudaWeight, EngError> {
         let output_bytes = self.elements * size_of::<f32>(); // checked in new
         let chunk_elements = (CHUNK_LIMIT / size_of::<f32>()).min(self.elements);
-        let mut raw = Vec::new();
-        raw.try_reserve_exact(chunk_elements * self.scalar_bytes)
-            .map_err(|_| EngError::MemoryPlan("GGUF router staging allocation failed".into()))?;
+        let mut raw =
+            crate::alloc_zeroed_bytes("GGUF router staging", chunk_elements * self.scalar_bytes)?;
         let buffer = ctx.allocate(output_bytes)?;
         for first in (0..self.elements).step_by(chunk_elements) {
             let count = chunk_elements.min(self.elements - first);
-            raw.resize(count * self.scalar_bytes, 0);
+            let slice = &mut raw[..count * self.scalar_bytes];
             self.entry
-                .read_range(&model.weights, (first * self.scalar_bytes) as u64, &mut raw)?;
-            let values = dequantize(self.entry.ty, &raw)?;
+                .read_range(&model.weights, (first * self.scalar_bytes) as u64, slice)?;
+            let values = dequantize(self.entry.ty, slice)?;
             if values.len() != count {
                 return Err(EngError::Checkpoint(format!(
                     "Flash-Next GGUF: invalid router data {}",

@@ -5615,13 +5615,8 @@ impl CompactedExpertStore {
             let total_staged = new_slots.checked_mul(expert_bytes_usize).ok_or_else(|| {
                 EngError::BadRequest("expert_store: low-vram staging overflows".into())
             })?;
-            let mut staged = Vec::new();
-            staged.try_reserve_exact(total_staged).map_err(|_| {
-                EngError::MemoryPlan(format!(
-                    "expert_store: host memory unavailable ({total_staged} B) for safe low-VRAM pre-staging of layer {layer_idx}"
-                ))
-            })?;
-            staged.resize(total_staged, 0);
+            let mut staged =
+                crate::alloc_zeroed_bytes("expert_store: safe low-VRAM pre-staging", total_staged)?;
             let [s0, s1, _s2] = slice_bytes;
             let offsets = [0usize, s0, s0 + s1];
             let uploads: Vec<(usize, usize)> = target_kept
@@ -5796,12 +5791,8 @@ impl CompactedExpertStore {
                 .ok_or_else(|| {
                     EngError::BadRequest("expert_store: VMM upload staging overflows".into())
                 })?;
-            staged_uploads.try_reserve_exact(total).map_err(|_| {
-                EngError::MemoryPlan(format!(
-                    "expert_store: host memory unavailable ({total} B) for VMM compact pre-staging"
-                ))
-            })?;
-            staged_uploads.resize(total, 0);
+            staged_uploads =
+                crate::alloc_zeroed_bytes("expert_store: VMM compact pre-staging", total)?;
             let offsets = [0usize, s0, s0 + s1];
             for (idx, &(expert_u16, _dst_slot)) in evac_plan.host_uploads.iter().enumerate() {
                 let base = idx * expert_bytes_usize;
@@ -6177,12 +6168,8 @@ impl CompactedExpertStore {
                 .ok_or_else(|| {
                     EngError::BadRequest("expert_store: VMM restore staging overflows".into())
                 })?;
-            staged_uploads.try_reserve_exact(total).map_err(|_| {
-                EngError::MemoryPlan(format!(
-                    "expert_store: host memory unavailable ({total} B) for VMM full restore pre-staging"
-                ))
-            })?;
-            staged_uploads.resize(total, 0);
+            staged_uploads =
+                crate::alloc_zeroed_bytes("expert_store: VMM full restore pre-staging", total)?;
             let offsets = [0usize, s0, s0 + s1];
             for (idx, &expert_u16) in id_plan.host_uploads.iter().enumerate() {
                 let base = idx * expert_bytes_usize;
