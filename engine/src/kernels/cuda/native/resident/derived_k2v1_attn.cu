@@ -544,30 +544,15 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
     const int D4 = D >> 2;
     const int steps = D >> 5;
 
-    const float *const q_base = a.q + ((size_t)q_row * (size_t)H + (size_t)kvh) * (size_t)a.gqa_group * (size_t)D;
-    const uint32_t *const kp_base = a.k_packed;
-    const uint32_t *const vp_base = a.v_packed;
-    const int8_t *const ki_base = a.k_inv8;
-    const int8_t *const vi_base = a.v_inv8;
-    const float *const ka_base = a.k_aux;
-    const float *const va_base = a.v_aux;
-    float *const om_base = a.out_m + (kAccumPages
-                                          ? (((size_t)q_row * (size_t)H + (size_t)kvh) * (size_t)a.gqa_group * (size_t)a.n_splits)
-                                          : ((size_t)slot_z * (size_t)a.gqa_group * (size_t)a.n_splits));
-    float *const ol_base = a.out_l + (kAccumPages
-                                          ? (((size_t)q_row * (size_t)H + (size_t)kvh) * (size_t)a.gqa_group * (size_t)a.n_splits)
-                                          : ((size_t)slot_z * (size_t)a.gqa_group * (size_t)a.n_splits));
-    float *const ov_base = a.out_v + (kAccumPages
-                                          ? (((size_t)q_row * (size_t)H + (size_t)kvh) * (size_t)a.gqa_group * (size_t)a.n_splits * (size_t)D)
-                                          : ((size_t)slot_z * (size_t)a.gqa_group * (size_t)a.n_splits * (size_t)D));
-    a.q = q_base;
-    a.out_m = om_base;
-    a.out_l = ol_base;
-    a.out_v = ov_base;
-    const size_t k_page_words = (size_t)a.rows * (size_t)a.k_row_words;
-    const size_t v_page_words = (size_t)a.rows * (size_t)a.v_row_words;
-    const size_t inv_stride = (size_t)D * (size_t)D;
-    const size_t aux_stride = 3u * (size_t)D;
+    // Keep GqaArgs unmodified in cmem[0] and stage per-page/output pointers plus the page index
+    // in __shared__ so kAccumPages keeps zero extra 64-bit base pointers live across Phase 1.
+    struct PagePtrs {
+        const uint32_t *kp, *vp;
+        const int8_t *ki, *vi;
+        const float *ka, *va, *q;
+        float *om, *ol, *ov;
+        int pg;
+    };
 
     // Static shared memory: 15,152 B (kTileG=2) / 17,224 B (kTileG=4) / 21,368 B (kTileG=8).
     // w_k is reused as shifted_v after the double-barrier __syncthreads_or(bad) ending Phase 1.
@@ -590,25 +575,44 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
     __shared__ float wm[kWarps], wl[kWarps], wpg[kWarps];
     __shared__ float m_blk_s[kTileG], l_blk_s[kTileG];
     __shared__ float acc_alpha_s[kTileG], acc_beta_s[kTileG];
+    __shared__ PagePtrs pp;
 
-    const int pg_iters = kAccumPages ? a.n_pages : 1;
-    for (int pg = 0; pg < pg_iters; ++pg) {
-        const size_t slot_idx = kAccumPages ? ((size_t)pg * (size_t)H + (size_t)kvh) : (size_t)slot_z;
-        a.k_packed = kp_base + slot_idx * k_page_words;
-        a.v_packed = vp_base + slot_idx * v_page_words;
-        if (a.table_shared == 0) {
-            a.k_inv8 = ki_base + slot_idx * inv_stride;
-            a.v_inv8 = vi_base + slot_idx * inv_stride;
-            a.k_aux = ka_base + slot_idx * aux_stride;
-            a.v_aux = va_base + slot_idx * aux_stride;
+    if constexpr (kAccumPages) {
+        if (tid == 0) pp.pg = 0;
+        __syncthreads();
+    }
+    for (;;) {
+        if (tid == 0) {
+            const int pg_cur = kAccumPages ? pp.pg : 0;
+            const int H_l = (a.n_kv_head > 1) ? a.n_kv_head : 1;
+            const int gt_l = (a.gqa_group + kTileG - 1) / kTileG;
+            const int qr_l = kAccumPages ? (blockIdx.y / gt_l) : 0;
+            const int sz_l = blockIdx.z;
+            const int kvh_l = kAccumPages ? sz_l : ((H_l > 1) ? (sz_l % H_l) : 0);
+            const size_t slot_idx = kAccumPages ? ((size_t)pg_cur * (size_t)H_l + (size_t)kvh_l) : (size_t)sz_l;
+            const size_t ml_off = kAccumPages
+                                      ? (((size_t)qr_l * (size_t)H_l + (size_t)kvh_l) * (size_t)a.gqa_group * (size_t)a.n_splits)
+                                      : ((size_t)sz_l * (size_t)a.gqa_group * (size_t)a.n_splits);
+            pp.q = a.q + ((size_t)qr_l * (size_t)H_l + (size_t)kvh_l) * (size_t)a.gqa_group * (size_t)D;
+            pp.om = a.out_m + ml_off;
+            pp.ol = a.out_l + ml_off;
+            pp.ov = a.out_v + ml_off * (size_t)D;
+            pp.kp = a.k_packed + slot_idx * ((size_t)a.rows * (size_t)a.k_row_words);
+            pp.vp = a.v_packed + slot_idx * ((size_t)a.rows * (size_t)a.v_row_words);
+            const size_t inv_s = (size_t)D * (size_t)D;
+            const size_t aux_s = 3u * (size_t)D;
+            pp.ki = a.table_shared ? a.k_inv8 : (a.k_inv8 + slot_idx * inv_s);
+            pp.vi = a.table_shared ? a.v_inv8 : (a.v_inv8 + slot_idx * inv_s);
+            pp.ka = a.table_shared ? a.k_aux : (a.k_aux + slot_idx * aux_s);
+            pp.va = a.table_shared ? a.v_aux : (a.v_aux + slot_idx * aux_s);
         }
-        if (kAccumPages && pg > 0) __syncthreads();
+        __syncthreads();
 
     int bad = 0;
     unsigned int bk_my = 0u, bv_my = 0u;
     if (tid < D) {
-        const float bkf = a.k_aux[2 * D + tid];
-        const float bvf = a.v_aux[2 * D + tid];
+        const float bkf = pp.ka[2 * D + tid];
+        const float bvf = pp.va[2 * D + tid];
         if (!isfinite(bkf) || bkf < 0.f || bkf > 8.f || floorf(bkf) != bkf ||
             !isfinite(bvf) || bvf < 0.f || bvf > 8.f || floorf(bvf) != bvf) {
             bad = 1;
@@ -706,7 +710,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
     const int i_lo = (warp * D) / kWarps;
     const int i_hi = ((warp + 1) * D) / kWarps;
     const int n_passes = (D4 + kWarp - 1) / kWarp;
-    const char4 *k_inv4 = reinterpret_cast<const char4 *>(a.k_inv8);
+    const char4 *k_inv4 = reinterpret_cast<const char4 *>(pp.ki);
     for (int pass = 0; pass < n_passes; ++pass) {
         const int c4 = pass * kWarp + lane;
         const int c0 = c4 << 2;
@@ -728,7 +732,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
 #pragma unroll
                 for (int g = 0; g < kTileG; ++g) {
                     const int g_idx = min(g_base + g, a.gqa_group - 1);
-                    const float qi = a.q[(size_t)g_idx * D + i];
+                    const float qi = pp.q[(size_t)g_idx * D + i];
                     ax[g] = __fmaf_rn(vx, qi, ax[g]);
                     ay[g] = __fmaf_rn(vy, qi, ay[g]);
                     az[g] = __fmaf_rn(vz, qi, az[g]);
@@ -752,7 +756,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                         float sum = 0.f;
 #pragma unroll
                         for (int w = 0; w < kWarps; ++w) sum += u_warp[w][col];
-                        const float wc = (sum * a.k_aux[col]) * scale_log2;
+                        const float wc = (sum * pp.ka[col]) * scale_log2;
                         if (!isfinite(wc)) bad = 1;
                         w_k[g][col] = wc;
                     } else {
@@ -769,7 +773,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
     for (int g = 0; g < g_cnt; ++g) {
         float qb_lane = 0.f;
         if (tid < D) {
-            qb_lane = (a.q[(size_t)(g_base + g) * D + tid] * a.k_aux[D + tid]) * scale_log2;
+            qb_lane = (pp.q[(size_t)(g_base + g) * D + tid] * pp.ka[D + tid]) * scale_log2;
             if (tid < k_active) qb_lane = __fmaf_rn(off_k[tid], w_k[g][tid], qb_lane);
         }
         const float qb_w = warp_sum(qb_lane);
@@ -815,7 +819,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
         const int sh2 = (lane & 15) << 1;
         const int kw_off = lane >> 4;
         for (int r0 = row_lo + warp * 4; r0 < quad_end; r0 += kWarps * 4) {
-            const uint32_t *kr0 = a.k_packed + (size_t)r0 * a.k_row_words;
+            const uint32_t *kr0 = pp.kp + (size_t)r0 * a.k_row_words;
             const uint32_t *kr1 = kr0 + a.k_row_words;
             const uint32_t *kr2 = kr1 + a.k_row_words;
             const uint32_t *kr3 = kr2 + a.k_row_words;
@@ -852,7 +856,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                     d3[g] = __fmaf_rn(u3, w, d3[g]);
                 }
             }
-            const uint32_t *vr0 = a.v_packed + (size_t)r0 * a.v_row_words;
+            const uint32_t *vr0 = pp.vp + (size_t)r0 * a.v_row_words;
             const uint32_t *vr1 = vr0 + a.v_row_words;
             const uint32_t *vr2 = vr1 + a.v_row_words;
             const uint32_t *vr3 = vr2 + a.v_row_words;
@@ -941,7 +945,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             }
         }
         for (int r = quad_end + warp; r < row_hi && !bad; r += kWarps) {
-            const uint32_t *kr = a.k_packed + (size_t)r * a.k_row_words;
+            const uint32_t *kr = pp.kp + (size_t)r * a.k_row_words;
             float dot_lane[kTileG];
 #pragma unroll
             for (int g = 0; g < kTileG; ++g) dot_lane[g] = 0.f;
@@ -953,7 +957,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                     dot_lane[g] = __fmaf_rn(uf, w_k[g][c], dot_lane[g]);
                 }
             }
-            const uint32_t *vr = a.v_packed + (size_t)r * a.v_row_words;
+            const uint32_t *vr = pp.vp + (size_t)r * a.v_row_words;
             const float gain =
                 __half2float(__ushort_as_half((unsigned short)(vr[v_gain_word] & 0xffffu)));
             if (!isfinite(gain)) {
@@ -1013,7 +1017,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
         const int n_pairs = row_cnt >> 1;
         const int pair_end = row_lo + (n_pairs << 1);
         for (int r0 = row_lo + warp * 2; r0 < pair_end; r0 += kWarps * 2) {
-            const uint32_t *kr0 = a.k_packed + (size_t)r0 * a.k_row_words;
+            const uint32_t *kr0 = pp.kp + (size_t)r0 * a.k_row_words;
             const uint32_t *kr1 = kr0 + a.k_row_words;
             float d0[kTileG], d1[kTileG];
 #pragma unroll
@@ -1113,7 +1117,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                     }
                 }
             }
-            const uint32_t *vr0 = a.v_packed + (size_t)r0 * a.v_row_words;
+            const uint32_t *vr0 = pp.vp + (size_t)r0 * a.v_row_words;
             const uint32_t *vr1 = vr0 + a.v_row_words;
             const float gn0 =
                 __half2float(__ushort_as_half((unsigned short)(vr0[v_gain_word] & 0xffffu)));
@@ -1262,7 +1266,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             }
         }
         for (int r = pair_end + warp; r < row_hi && !bad; r += kWarps) {
-            const uint32_t *kr = a.k_packed + (size_t)r * a.k_row_words;
+            const uint32_t *kr = pp.kp + (size_t)r * a.k_row_words;
             float dot_lane[kTileG];
 #pragma unroll
             for (int g = 0; g < kTileG; ++g) dot_lane[g] = 0.f;
@@ -1294,7 +1298,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                     }
                 }
             }
-            const uint32_t *vr = a.v_packed + (size_t)r * a.v_row_words;
+            const uint32_t *vr = pp.vp + (size_t)r * a.v_row_words;
             const float gain =
                 __half2float(__ushort_as_half((unsigned short)(vr[v_gain_word] & 0xffffu)));
             if (!isfinite(gain)) {
@@ -1392,14 +1396,14 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                 const size_t ml_off = (size_t)(g_base + g) * a.n_splits + split;
                 const float mp_nat = (mb == -INFINITY) ? -INFINITY : (mb * kLn2);
                 if constexpr (kAccumPages) {
-                    if (pg == 0) {
+                    if (pp.pg == 0) {
                         acc_alpha_s[g] = 0.f;
                         acc_beta_s[g] = (lb > 0.f && isfinite(lb)) ? 1.f : 0.f;
-                        a.out_m[ml_off] = mp_nat;
-                        a.out_l[ml_off] = lb;
+                        pp.om[ml_off] = mp_nat;
+                        pp.ol[ml_off] = lb;
                     } else {
-                        const float m_prev = a.out_m[ml_off];
-                        const float l_prev = a.out_l[ml_off];
+                        const float m_prev = pp.om[ml_off];
+                        const float l_prev = pp.ol[ml_off];
                         const bool has_prev = l_prev > 0.f && isfinite(l_prev) && isfinite(m_prev);
                         const bool has_cur = lb > 0.f && isfinite(lb) && isfinite(mp_nat);
                         if (!has_cur) {
@@ -1408,21 +1412,21 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                         } else if (!has_prev) {
                             acc_alpha_s[g] = 0.f;
                             acc_beta_s[g] = 1.f;
-                            a.out_m[ml_off] = mp_nat;
-                            a.out_l[ml_off] = lb;
+                            pp.om[ml_off] = mp_nat;
+                            pp.ol[ml_off] = lb;
                         } else {
                             const float m_new = fmaxf(m_prev, mp_nat);
                             const float alpha = expf(m_prev - m_new);
                             const float beta = expf(mp_nat - m_new);
                             acc_alpha_s[g] = alpha;
                             acc_beta_s[g] = beta;
-                            a.out_m[ml_off] = m_new;
-                            a.out_l[ml_off] = l_prev * alpha + lb * beta;
+                            pp.om[ml_off] = m_new;
+                            pp.ol[ml_off] = l_prev * alpha + lb * beta;
                         }
                     }
                 } else {
-                    a.out_m[ml_off] = mp_nat;
-                    a.out_l[ml_off] = lb;
+                    pp.om[ml_off] = mp_nat;
+                    pp.ol[ml_off] = lb;
                 }
             }
             __syncthreads();
@@ -1431,7 +1435,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             if (lb <= 0.f || !isfinite(lb)) {
                 const size_t v_off = ((size_t)(g_base + g) * a.n_splits + split) * D;
                 for (int i = tid; i < D; i += kThreads) {
-                    if (!kAccumPages || pg == 0) a.out_v[v_off + i] = 0.f;
+                    if (!kAccumPages || pp.pg == 0) pp.ov[v_off + i] = 0.f;
                     w_k[g][i] = 0.f;
                 }
             } else {
@@ -1445,7 +1449,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                                 pgt = __fmaf_rn(wpg[w], sc, pgt);
                             }
                         }
-                        w_k[g][c] = (ut + off_v[c] * pgt) * a.v_aux[c];
+                        w_k[g][c] = (ut + off_v[c] * pgt) * pp.va[c];
                     } else {
                         w_k[g][c] = 0.f;
                     }
@@ -1458,7 +1462,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
     // Phase 2b: read v_inv8 once across all g_cnt heads in 128-column passes.
     const int c_lo = (warp * v_active) / kWarps;
     const int c_hi = ((warp + 1) * v_active) / kWarps;
-    const char4 *v_inv4 = reinterpret_cast<const char4 *>(a.v_inv8);
+    const char4 *v_inv4 = reinterpret_cast<const char4 *>(pp.vi);
     for (int pass = 0; pass < n_passes; ++pass) {
         const int i4 = pass * kWarp + lane;
         const int i0 = i4 << 2;
@@ -1501,22 +1505,22 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                 const int col = col_lo + tid;
                 if (lb > 0.f && isfinite(lb) && col < col_hi) {
                     const size_t v_off = ((size_t)(g_base + g) * a.n_splits + split) * D;
-                    float res = lb * a.v_aux[D + col];
+                    float res = lb * pp.va[D + col];
 #pragma unroll
                     for (int w = 0; w < kWarps; ++w) res += u_warp[w][col];
                     if (!isfinite(res)) bad = 1;
                     if constexpr (kAccumPages) {
-                        if (pg == 0) {
-                            a.out_v[v_off + col] = res;
+                        if (pp.pg == 0) {
+                            pp.ov[v_off + col] = res;
                         } else {
                             const float alpha = acc_alpha_s[g];
-                            const float prev = (alpha > 0.f) ? a.out_v[v_off + col] : 0.f;
+                            const float prev = (alpha > 0.f) ? pp.ov[v_off + col] : 0.f;
                             const float merged = prev * alpha + res * acc_beta_s[g];
                             if (!isfinite(merged)) bad = 1;
-                            a.out_v[v_off + col] = merged;
+                            pp.ov[v_off + col] = merged;
                         }
                     } else {
-                        a.out_v[v_off + col] = res;
+                        pp.ov[v_off + col] = res;
                     }
                 }
                 __syncthreads();
@@ -1527,6 +1531,10 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
         return;
     }
+    if constexpr (!kAccumPages) break;
+    if (tid == 0) pp.pg += 1;
+    __syncthreads();
+    if (pp.pg >= a.n_pages) break;
     }  // pg
 }
 
