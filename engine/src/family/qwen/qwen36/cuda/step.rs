@@ -2915,7 +2915,7 @@ impl<'a> QwenResidentStep<'a> {
             }
         }
 
-        let outcome: Result<(Vec<u32>, i32, Vec<i32>), EngError> = (|| {
+        let outcome: Result<(Vec<u32>, Option<i32>), EngError> = (|| {
             window.status.write_at_enqueue(&self.stream, 0, &[0u8; 4])?;
             let id_bytes: Vec<u8> = ids_i32.iter().flat_map(|id| id.to_le_bytes()).collect();
             ids_range
@@ -3018,26 +3018,23 @@ impl<'a> QwenResidentStep<'a> {
                     )
                 })
                 .collect();
-            let drawn = window
-                .draw
-                .draw(self.context, &self.stream, &window.logits, &routes)?;
-
-            let mut win_word = [0u8; 4];
-            window.status.read_at(&self.stream, 0, &mut win_word)?;
-            let win_status = i32::from_le_bytes(win_word);
-            let mut part_statuses = Vec::with_capacity(m);
+            let mut status_ranges = Vec::with_capacity(1 + m);
+            status_ranges.push(window.status.range(0, size_of::<i32>())?);
             for part in parts.iter() {
-                part_statuses.push(part.state.read_step_status(&self.stream)?);
+                status_ranges.push(part.state.step_status_range()?);
             }
-            Ok((drawn, win_status, part_statuses))
+            window.draw.draw_checking_statuses(
+                self.context,
+                &self.stream,
+                &window.logits,
+                &routes,
+                &status_ranges,
+            )
         })();
 
         match outcome {
-            Ok((drawn, win_status, part_statuses)) => {
-                if let Some(fault) = std::iter::once(win_status)
-                    .chain(part_statuses)
-                    .find(|&s| s != 0)
-                {
+            Ok((drawn, fault)) => {
+                if let Some(fault) = fault {
                     for part in parts.iter_mut() {
                         part.state.poison();
                     }

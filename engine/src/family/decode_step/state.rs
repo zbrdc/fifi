@@ -780,12 +780,11 @@ impl ResidentState {
         Ok(())
     }
 
-    /// Reads this sequence's `StepParams.status` word on `stream`.
-    pub(crate) fn read_step_status(&self, stream: &DeviceStream) -> Result<i32, EngError> {
-        let mut word = [0u8; 4];
+    /// Returns the 4-byte device range holding this sequence's `StepParams.status` word so callers
+    /// can coalesce status readback into a single pinned D2H wait alongside drawn tokens.
+    pub(crate) fn step_status_range(&self) -> Result<DeviceRange<'_>, EngError> {
         self.words
-            .read_at(stream, Word::StepParams.offset() + OFFSET_STATUS, &mut word)?;
-        Ok(i32::from_le_bytes(word))
+            .range(Word::StepParams.offset() + OFFSET_STATUS, size_of::<i32>())
     }
 
     pub(crate) fn check_block(&self, stream: &DeviceStream) -> Result<(), EngError> {

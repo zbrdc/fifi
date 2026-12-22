@@ -3777,8 +3777,7 @@ mod cuda {
             .zip(samplers)
             .map(|(&pos, sampler)| route(sampler, pos as u64, shortlist::WIDE_K, sampler_vocab))
             .collect();
-        let drawn = window.draw.draw(ctx, stream, &window.logits, &routes)?;
-        let mut status_count = 0usize;
+        let mut status_ranges = Vec::with_capacity(m);
         for (i, params) in part_params.enumerate() {
             if i >= window.cap {
                 return Err(EngError::BadRequest(format!(
@@ -3786,24 +3785,17 @@ mod cuda {
                     window.cap
                 )));
             }
-            ctx.copy_device_nonoverlapping(
-                stream,
-                params.range(OFFSET_STATUS, size_of::<i32>())?,
-                window
-                    .status
-                    .range(i * size_of::<i32>(), size_of::<i32>())?,
-            )?;
-            status_count = i + 1;
+            status_ranges.push(params.range(OFFSET_STATUS, size_of::<i32>())?);
         }
-        if status_count > 0 {
-            let mut words = vec![0u8; status_count * size_of::<i32>()];
-            window.status.read_at(stream, 0, &mut words)?;
-            for word in words.as_chunks::<4>().0 {
-                let status = i32::from_le_bytes(*word);
-                if status != 0 {
-                    return Err(crate::family::graph_state::book::status_error(status));
-                }
-            }
+        let (drawn, fault) = window.draw.draw_checking_statuses(
+            ctx,
+            stream,
+            &window.logits,
+            &routes,
+            &status_ranges,
+        )?;
+        if let Some(status) = fault {
+            return Err(crate::family::graph_state::book::status_error(status));
         }
         Ok(drawn)
     }

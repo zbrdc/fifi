@@ -13,7 +13,9 @@ use crate::kernels::cuda::resident::sample::{
     SampleCall, SampleParams, SampleShortlistCall, ShortlistDraw,
 };
 use crate::kernels::cuda::resident::shortlist::{self, ShortlistRowsCall};
-use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
+use crate::kernels::cuda::{
+    CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, PinnedBuf,
+};
 use crate::tokenizer::lazy_grammar::LogitBitmask;
 use std::cell::RefCell;
 
@@ -210,6 +212,9 @@ pub(crate) struct DrawBuffers {
     /// Lazily allocated `(shortlist_mass_scratch, bitmask)` for constrained/JSON GPU sampling
     /// (`0 B` allocated when unconstrained).
     masked: LazyMaskedDraw,
+    /// Lazily allocated `(pinned_host, event)` for coalescing `words` and extra 4-byte device
+    /// status reads into a single event wait (`0` pinned pages when unused).
+    pinned: RefCell<Option<(PinnedBuf, DeviceEvent)>>,
     rows: usize,
     vocab: usize,
     ld: usize,
@@ -247,6 +252,7 @@ impl DrawBuffers {
             words: ctx.allocate(rows * WORD_BYTES)?,
             probs: ctx.allocate(vocab * 4)?,
             masked: LazyMaskedDraw::default(),
+            pinned: RefCell::new(None),
             rows,
             vocab,
             ld,
@@ -304,6 +310,46 @@ impl DrawBuffers {
         self.draw_at(ctx, stream, base, routes)
     }
 
+    /// As [`Self::draw`] while also coalescing `extra_status` (4-byte `i32` device words) into the
+    /// same single pinned D2H event wait, avoiding extra `cuStreamSynchronize` round-trips, D2D
+    /// staging copies, and heap staging allocations on batched decode windows.
+    pub(crate) fn draw_with_statuses(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        logits: &DeviceBuffer,
+        routes: &[DrawRoute],
+        extra_status: &[DeviceRange<'_>],
+        out_statuses: &mut [i32],
+    ) -> Result<Vec<u32>, EngError> {
+        let m = routes.len();
+        let base = logits.range(0, m * self.ld * 4)?;
+        self.draw_at_with_statuses(ctx, stream, base, routes, extra_status, out_statuses)
+    }
+
+    /// As [`Self::draw_with_statuses`] returning the first non-zero status word in `extra_status`
+    /// without allocating a status `Vec` for up to 17 words.
+    pub(crate) fn draw_checking_statuses(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        logits: &DeviceBuffer,
+        routes: &[DrawRoute],
+        extra_status: &[DeviceRange<'_>],
+    ) -> Result<(Vec<u32>, Option<i32>), EngError> {
+        let mut stack = [0i32; 17];
+        let mut vec;
+        let out = if extra_status.len() <= stack.len() {
+            &mut stack[..extra_status.len()]
+        } else {
+            vec = vec![0i32; extra_status.len()];
+            &mut vec[..]
+        };
+        let drawn = self.draw_with_statuses(ctx, stream, logits, routes, extra_status, out)?;
+        let fault = out.iter().copied().find(|&s| s != 0);
+        Ok((drawn, fault))
+    }
+
     /// As [`Self::draw`] with the logits row starting at `base` (a step arena slot range), each
     /// row `ld` floats apart.
     pub(crate) fn draw_at(
@@ -312,6 +358,20 @@ impl DrawBuffers {
         stream: &DeviceStream,
         base: DeviceRange<'_>,
         routes: &[DrawRoute],
+    ) -> Result<Vec<u32>, EngError> {
+        self.draw_at_with_statuses(ctx, stream, base, routes, &[], &mut [])
+    }
+
+    /// As [`Self::draw_at`] while coalescing `extra_status` (4-byte `i32` device words) into the
+    /// same single pinned D2H event wait.
+    pub(crate) fn draw_at_with_statuses(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        base: DeviceRange<'_>,
+        routes: &[DrawRoute],
+        extra_status: &[DeviceRange<'_>],
+        out_statuses: &mut [i32],
     ) -> Result<Vec<u32>, EngError> {
         let m = routes.len();
         if m == 0 || m > self.rows {
@@ -326,6 +386,22 @@ impl DrawBuffers {
                 m * self.ld * 4,
                 base.bytes()
             )));
+        }
+        if extra_status.len() != out_statuses.len() {
+            return Err(EngError::BadRequest(format!(
+                "draw status slice length {} does not match {} device ranges",
+                out_statuses.len(),
+                extra_status.len()
+            )));
+        }
+        for (i, range) in extra_status.iter().enumerate() {
+            if range.bytes() != size_of::<i32>() {
+                return Err(EngError::BadRequest(format!(
+                    "draw extra status[{i}] has {} bytes, expected {}",
+                    range.bytes(),
+                    size_of::<i32>()
+                )));
+            }
         }
         let logits = base;
         let (vocab, ld, width) = (self.vocab, self.ld, self.width);
@@ -395,9 +471,57 @@ impl DrawBuffers {
                 }
             }
         }
-        let mut bytes = vec![0u8; m * WORD_BYTES];
-        self.words.read_at(stream, 0, &mut bytes)?;
-        bytes
+        let words_bytes = m * WORD_BYTES;
+        let mut word_stack = [0u8; 16 * WORD_BYTES];
+        let mut word_vec;
+        let word_out = if words_bytes <= word_stack.len() {
+            &mut word_stack[..words_bytes]
+        } else {
+            word_vec = vec![0u8; words_bytes];
+            &mut word_vec[..]
+        };
+        if extra_status.is_empty() {
+            self.words.read_at(stream, 0, word_out)?;
+        } else {
+            let extra_bytes = extra_status.len() * size_of::<i32>();
+            let total_bytes = words_bytes.checked_add(extra_bytes).ok_or_else(|| {
+                EngError::MemoryPlan("draw pinned status buffer size overflows".into())
+            })?;
+            let mut slot = self.pinned.borrow_mut();
+            if slot.as_ref().is_none_or(|(buf, _)| buf.len() < total_bytes) {
+                *slot = Some((ctx.pinned_buf(total_bytes)?, ctx.event()?));
+            }
+            let (pin, event) = slot.as_mut().expect("pinned draw slot initialized");
+            let enqueue_res = (|| {
+                ctx.copy_to_pinned(stream, self.words.range(0, words_bytes)?, pin, 0)?;
+                for (j, range) in extra_status.iter().enumerate() {
+                    ctx.copy_to_pinned(stream, *range, pin, words_bytes + j * size_of::<i32>())?;
+                }
+                stream.record(event)
+            })();
+            if let Err(err) = enqueue_res {
+                let _ = pin.synchronize(stream);
+                return Err(err);
+            }
+            PinnedBuf::wait_all(&mut [pin], event)?;
+            pin.read(0, word_out)?;
+            let mut extra_stack = [0u8; 17 * size_of::<i32>()];
+            let mut extra_vec;
+            let extra_out = if extra_bytes <= extra_stack.len() {
+                &mut extra_stack[..extra_bytes]
+            } else {
+                extra_vec = vec![0u8; extra_bytes];
+                &mut extra_vec[..]
+            };
+            pin.read(words_bytes, extra_out)?;
+            for (dst, raw) in out_statuses
+                .iter_mut()
+                .zip(extra_out.as_chunks::<4>().0.iter())
+            {
+                *dst = i32::from_le_bytes(*raw);
+            }
+        }
+        word_out
             .as_chunks::<WORD_BYTES>()
             .0
             .iter()
@@ -702,5 +826,83 @@ mod tests {
             .expect("lazy 64 grow");
         assert!(p64 < 64);
         assert_eq!(lazy.mask.borrow().as_ref().map(|(c, _)| *c), Some(64));
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device; run with --ignored, one per process"]
+    fn draw_with_statuses_coalesces_disjoint_words_and_reuses_pinned_slot() {
+        assert!(crate::kernels::cuda::device_present(
+            "draw_with_statuses_coalesces_disjoint_words_and_reuses_pinned_slot"
+        ));
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let mut row = [-30.0_f32; 32];
+        row[3] = 30.0;
+        let bytes: Vec<u8> = row.into_iter().flat_map(f32::to_le_bytes).collect();
+        let logits = ctx.upload(&bytes).expect("logits");
+        let st_a = ctx.upload(&0x1234_i32.to_le_bytes()).expect("st_a");
+        let st_b = ctx.upload(&(-7_i32).to_le_bytes()).expect("st_b");
+        let buffers = DrawBuffers::new(&ctx, 1, 32, 20).expect("draw buffers");
+        assert!(buffers.pinned.borrow().is_none());
+        let mut out = [0_i32; 2];
+        let mismatch = buffers.draw_with_statuses(
+            &ctx,
+            &stream,
+            &logits,
+            &[route(&sampler(0.0, 1.0, 0), 0, 20, 32)],
+            &[st_a.range(0, 4).expect("a")],
+            &mut out,
+        );
+        assert!(matches!(mismatch, Err(EngError::BadRequest(_))));
+        let bad_len = buffers.draw_with_statuses(
+            &ctx,
+            &stream,
+            &logits,
+            &[route(&sampler(0.0, 1.0, 0), 0, 20, 32)],
+            &[st_a.range(0, 2).expect("short")],
+            &mut out[..1],
+        );
+        assert!(matches!(bad_len, Err(EngError::BadRequest(_))));
+        let drawn = buffers
+            .draw_with_statuses(
+                &ctx,
+                &stream,
+                &logits,
+                &[route(&sampler(0.0, 1.0, 0), 0, 20, 32)],
+                &[st_a.range(0, 4).expect("a"), st_b.range(0, 4).expect("b")],
+                &mut out,
+            )
+            .expect("coalesced draw");
+        assert_eq!(drawn, vec![3]);
+        assert_eq!(out, [0x1234, -7]);
+        let pinned_len = buffers.pinned.borrow().as_ref().expect("pinned").0.len();
+        let live_after_first = ctx.live_bytes();
+        out = [0_i32; 2];
+        let drawn_again = buffers
+            .draw_with_statuses(
+                &ctx,
+                &stream,
+                &logits,
+                &[route(&sampler(0.0, 1.0, 0), 0, 20, 32)],
+                &[st_b.range(0, 4).expect("b"), st_a.range(0, 4).expect("a")],
+                &mut out,
+            )
+            .expect("reused coalesced draw");
+        assert_eq!(drawn_again, vec![3]);
+        assert_eq!(out, [-7, 0x1234]);
+        assert_eq!(
+            buffers.pinned.borrow().as_ref().expect("pinned").0.len(),
+            pinned_len
+        );
+        assert_eq!(ctx.live_bytes(), live_after_first);
+        let refused = buffers.draw_with_statuses(
+            &ctx,
+            &stream,
+            &logits,
+            &[route(&sampler(1e-40, 1.0, 0), 0, 20, 32)],
+            &[st_a.range(0, 4).expect("a"), st_b.range(0, 4).expect("b")],
+            &mut out,
+        );
+        assert!(matches!(refused, Err(EngError::Backend { .. })));
     }
 }
