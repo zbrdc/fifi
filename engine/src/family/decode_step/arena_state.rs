@@ -796,6 +796,34 @@ impl ArenaStatePlan {
     }
 }
 
+fn coalesce_zero_ranges(
+    ranges: impl IntoIterator<Item = (usize, usize)>,
+) -> Result<Vec<(usize, usize)>, EngError> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (start, bytes) in ranges {
+        if bytes == 0 {
+            continue;
+        }
+        let end = start.checked_add(bytes).ok_or_else(overflow)?;
+        spans.push((start, end));
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    Ok(merged
+        .into_iter()
+        .map(|(start, end)| (start, end - start))
+        .collect())
+}
+
 #[cfg(all(test, feature = "native-cuda"))]
 mod int8g32_device_tests {
     use super::*;
@@ -918,32 +946,4 @@ mod zero_range_tests {
         assert!(coalesce_zero_ranges([(usize::MAX - 4, 16)]).is_err());
         assert!(coalesce_zero_ranges([(usize::MAX, 1)]).is_err());
     }
-}
-
-fn coalesce_zero_ranges(
-    ranges: impl IntoIterator<Item = (usize, usize)>,
-) -> Result<Vec<(usize, usize)>, EngError> {
-    let mut spans: Vec<(usize, usize)> = Vec::new();
-    for (start, bytes) in ranges {
-        if bytes == 0 {
-            continue;
-        }
-        let end = start.checked_add(bytes).ok_or_else(overflow)?;
-        spans.push((start, end));
-    }
-    spans.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
-    for (start, end) in spans {
-        if let Some(last) = merged.last_mut()
-            && start <= last.1
-        {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
-    }
-    Ok(merged
-        .into_iter()
-        .map(|(start, end)| (start, end - start))
-        .collect())
 }
