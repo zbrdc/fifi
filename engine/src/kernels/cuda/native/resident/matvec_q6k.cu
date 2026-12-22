@@ -32,6 +32,7 @@
 
 #include "abi.h"
 #include "device.h"
+#include "resident/matvec_common.cuh"
 #include "resident/matvec_q6k.h"
 
 namespace {
@@ -46,18 +47,12 @@ __device__ __forceinline__ float half_at(const unsigned char *p) {
     return __half2float(*(const __half *)p);
 }
 
-/* A 32-bit word at an even address: two u16 loads build the unsigned word without UB. */
-__device__ __forceinline__ uint32_t word2_u32(const unsigned char *p) {
-    const uint16_t *q = (const uint16_t *)p;
-    return (uint32_t)q[0] | ((uint32_t)q[1] << 16);
-}
-
 __device__ __forceinline__ void load_q6k_row(const unsigned char *base, int b, int ql_off,
-                                             int qh_off, int qh_shift, int sc_off, int &v0,
-                                             int &v1, float &ds0, float &ds1) {
+                                             int qh_off, int qh_shift, int sc_off, bool evict_first,
+                                             int &v0, int &v1, float &ds0, float &ds1) {
     const unsigned char *blk = base + (size_t)b * kBlockBytes;
-    const uint32_t vl = word2_u32(blk + ql_off);
-    const uint32_t vh = word2_u32(blk + qh_off) >> qh_shift;
+    const uint32_t vl = fifi_matvec::u32_align2_opt(blk + ql_off, evict_first);
+    const uint32_t vh = fifi_matvec::u32_align2_opt(blk + qh_off, evict_first) >> qh_shift;
     v0 = __vsubss4((int)((vl & 0x0F0F0F0Fu) | ((vh << 4) & 0x30303030u)), 0x20202020);
     v1 = __vsubss4((int)(((vl >> 4) & 0x0F0F0F0Fu) | (vh & 0x30303030u)), 0x20202020);
     const float d = half_at(blk + 208);
@@ -70,7 +65,7 @@ __device__ __forceinline__ void load_q6k_row(const unsigned char *base, int b, i
 template <int NCols, int WarpsPerRow, int RowsPerWarp>
 __global__ void __launch_bounds__(128, (NCols >= 4) ? 4 : 8)
 matvec_q6k(const unsigned char *__restrict__ w, const unsigned char *__restrict__ x_q8,
-           float *__restrict__ y, int rows, int nblocks, size_t x_row_bytes) {
+           float *__restrict__ y, int rows, int nblocks, size_t x_row_bytes, int evict_first = 0) {
     static_assert(kWarps % WarpsPerRow == 0, "a block's warps divide evenly over its rows");
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
@@ -101,12 +96,13 @@ matvec_q6k(const unsigned char *__restrict__ w, const unsigned char *__restrict_
     for (int b = live0 ? share : nblocks; b < nblocks; b += WarpsPerRow) {
         int v0_0, v1_0;
         float ds0_0, ds1_0;
-        load_q6k_row(w0, b, ql_off, qh_off, qh_shift, sc_off, v0_0, v1_0, ds0_0, ds1_0);
+        const bool ef = evict_first != 0;
+        load_q6k_row(w0, b, ql_off, qh_off, qh_shift, sc_off, ef, v0_0, v1_0, ds0_0, ds1_0);
         int v0_1 = 0, v1_1 = 0;
         float ds0_1 = 0.0f, ds1_1 = 0.0f;
         if constexpr (RowsPerWarp == 2) {
             if (live1) {
-                load_q6k_row(w1, b, ql_off, qh_off, qh_shift, sc_off, v0_1, v1_1, ds0_1, ds1_1);
+                load_q6k_row(w1, b, ql_off, qh_off, qh_shift, sc_off, ef, v0_1, v1_1, ds0_1, ds1_1);
             }
         }
         const size_t q8_off = (size_t)(8 * b + q8_base) * kXBlock;
@@ -197,7 +193,7 @@ int warps_per_row_for(int rows, int k) {
 
 template <int NCols>
 void launch_cols(int warps_per_row, const inference_cuda_matvec_q6k_args &args,
-                 size_t x_row_bytes, cudaStream_t stream) {
+                 size_t x_row_bytes, cudaStream_t stream, int evict_first) {
     constexpr int kRpw = (NCols >= 4) ? 2 : 1;
     const int row_groups = (args.rows - 1) / kRpw + 1;
     const int groups_per_block = kWarps / warps_per_row;
@@ -208,7 +204,7 @@ void launch_cols(int warps_per_row, const inference_cuda_matvec_q6k_args &args,
     dim3 grid(blocks), block(kWarps * 32);
 #define LAUNCH(SHARES) \
     matvec_q6k<NCols, SHARES, kRpw><<<grid, block, 0, stream>>>( \
-        w, x_q8, args.y, args.rows, nblocks, x_row_bytes)
+        w, x_q8, args.y, args.rows, nblocks, x_row_bytes, evict_first)
     if (warps_per_row == 1) {
         LAUNCH(1);
     } else if (warps_per_row == 2) {
@@ -252,9 +248,10 @@ extern "C" int inference_cuda_matvec_q6k_launch(const inference_cuda_matvec_q6k_
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const int warps_per_row = warps_per_row_for(rows, k);
+        const int evict_first = fifi_matvec::matvec_weight_evict_first_enabled() ? 1 : 0;
 #define LAUNCH_COLS(N) \
     case N: \
-        launch_cols<N>(warps_per_row, *args, x_row_bytes, (cudaStream_t)stream); \
+        launch_cols<N>(warps_per_row, *args, x_row_bytes, (cudaStream_t)stream, evict_first); \
         break;
         switch (ncols) {
             LAUNCH_COLS(1);

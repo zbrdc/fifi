@@ -16,9 +16,11 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cstdlib>
 #include <stddef.h>
 #include <stdint.h>
 
+#include "resident/env_switch.cuh"
 #include "resident/k4_scales.cuh"
 
 namespace fifi_matvec {
@@ -72,6 +74,41 @@ __device__ __forceinline__ uint32_t u32_align2(const unsigned char *p) {
 __device__ __forceinline__ uint32_t u32_align2_ldg(const unsigned char *p) {
     const uint16_t *q = reinterpret_cast<const uint16_t *>(p);
     return static_cast<uint32_t>(__ldg(&q[0])) | (static_cast<uint32_t>(__ldg(&q[1])) << 16);
+}
+
+/* Streaming (evict-first) variants for one-shot unshared weight code payloads so dense/MoE
+ * matvec sweeps do not evict hot activations or KV cache lines from L2. Warp-shared headers
+ * and scales stay on normal/L1-cached loads. */
+__device__ __forceinline__ uint32_t u32_align2_ldcs(const unsigned char *p) {
+    const uint16_t *q = reinterpret_cast<const uint16_t *>(p);
+    return static_cast<uint32_t>(__ldcs(&q[0])) | (static_cast<uint32_t>(__ldcs(&q[1])) << 16);
+}
+
+__device__ __forceinline__ uint32_t u32_align2_opt(const unsigned char *p, bool evict_first) {
+    return evict_first ? u32_align2_ldcs(p) : u32_align2(p);
+}
+
+__device__ __forceinline__ uint32_t u32_align2_ldg_opt(const unsigned char *p, bool evict_first) {
+    return evict_first ? u32_align2_ldcs(p) : u32_align2_ldg(p);
+}
+
+__device__ __forceinline__ uint2 ld_u2_opt(const uint2 *p, bool evict_first) {
+    return evict_first ? __ldcs(p) : *p;
+}
+
+__device__ __forceinline__ uint2 ld_u2_ldg_opt(const uint2 *p, bool evict_first) {
+    return evict_first ? __ldcs(p) : __ldg(p);
+}
+
+/* Opt-in switch for L2 evict-first (__ldcs) on unshared resident matvec weight payloads.
+ * Default off during qualification; reuses fifi_cuda_env::parse_default_off_named
+ * (1/true/on enables, 0/false/off or unset disables, malformed warns and fails closed).
+ * Cached once per process. */
+inline bool matvec_weight_evict_first_enabled() {
+    static const bool enabled = fifi_cuda_env::parse_default_off_named(
+        "FIFI_CUDA_MATVEC_WEIGHT_EVICT_FIRST",
+        std::getenv("FIFI_CUDA_MATVEC_WEIGHT_EVICT_FIRST"));
+    return enabled;
 }
 
 /* Load a Q4_K/Q5_K 16-byte header (d, dmin, 12 scale bytes) for sub-block pair
