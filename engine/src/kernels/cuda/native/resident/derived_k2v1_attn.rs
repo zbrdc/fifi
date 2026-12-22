@@ -99,10 +99,6 @@ struct DerivedK2v1MergeArgsRaw {
     sink_logit: c_float,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "linear exact-tail ABI retained for parity tests")
-)]
 #[repr(C)]
 struct DerivedExactTailArgsRaw {
     q: *const c_void,
@@ -1764,9 +1760,9 @@ pub(in crate::kernels::cuda) fn derived_exact_tail_ring_launch(
         reads.push(Span::of(sk, sink_need));
         reads.push(Span::of(sv, sink_need));
         (sk.address().cast_const(), sv.address().cast_const())
-    } else if i.sink_exact > 0 && i.sealed_rows > 0 {
-        return Err(invalid_argument());
-    } else if io.sink_k.is_some() != io.sink_v.is_some() {
+    } else if (i.sink_exact > 0 && i.sealed_rows > 0)
+        || (io.sink_k.is_some() != io.sink_v.is_some())
+    {
         return Err(invalid_argument());
     } else {
         (std::ptr::null(), std::ptr::null())

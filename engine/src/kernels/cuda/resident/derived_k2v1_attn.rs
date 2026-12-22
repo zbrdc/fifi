@@ -695,6 +695,10 @@ impl CudaContext {
 
     /// Merges one KV head's derived page partials (`n_pages >= 0`) with its exact `sink + tail`
     /// partials, optional learned `sinks`, and optional `sigmoid(gate)` entirely on device.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "single-head wrapper retained for parity tests")
+    )]
     pub(crate) fn derived_k2v1_merge_combine(
         &self,
         stream: &DeviceStream,

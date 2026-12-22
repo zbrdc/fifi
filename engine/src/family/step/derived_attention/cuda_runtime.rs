@@ -603,6 +603,7 @@ impl SlotState {
         self.q_rows_seen = 0;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn capture_sinks_if_needed(
         &mut self,
         ctx: &CudaContext,
@@ -1539,6 +1540,11 @@ fn bad(what: &str) -> EngError {
 }
 
 #[cfg(test)]
+fn f16_bytes(v: &[f16]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+#[cfg(test)]
 fn f32_bytes(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
@@ -1585,6 +1591,7 @@ pub(crate) struct StepDerived {
 }
 
 impl StepDerived {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         ctx: &CudaContext,
         layers: &[crate::family::step::recipe::Layer],
@@ -1694,6 +1701,7 @@ impl StepDerived {
 
 /// Constructs a per-`LoopStep` `DerivedRuntime` when `FIFI_KVQ_DERIVED_STATE=1` on eligible
 /// linear FP16 non-dormant non-CoW steps.
+#[allow(clippy::too_many_arguments)]
 fn open_for_step(
     ctx: &CudaContext,
     layers: &[crate::family::step::recipe::Layer],
@@ -1937,11 +1945,11 @@ mod tests {
 
     #[test]
     fn hkv_batched_matches_per_head_and_refuses_bad_shapes() {
-        if !device_present() {
+        if !device_present("hkv_batched_matches_per_head_and_refuses_bad_shapes") {
             return;
         }
         let ctx = CudaContext::new().expect("cuda ctx");
-        let stream = ctx.new_stream().expect("stream");
+        let stream = ctx.stream().expect("stream");
         let (hkv, gqa, hd, chunk_rows, sink_exact, n_pages) =
             (3usize, 4usize, 64usize, 64usize, 4usize, 2usize);
         let hq = hkv * gqa;
@@ -2257,7 +2265,7 @@ mod tests {
     #[test]
     fn pooled_tenant_scope_does_not_clobber_active_part() {
         let cfg = DerivedRuntimeConfig::default_k4v4_qcov(1024);
-        let mut part_a = StepDerived {
+        let part_a = StepDerived {
             rt: Some(Rc::new(DerivedRuntime::new(cfg, Some("tenant-a"), 82))),
             generation: 0,
             ring_rows: None,

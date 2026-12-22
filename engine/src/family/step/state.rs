@@ -3844,8 +3844,15 @@ mod tests {
         assert_eq!(win.physical_rows, 272);
         assert_eq!(win.sliding, Some(sw));
         assert_eq!(
-            state.global_kv_occupied_bytes(16_384),
-            Some(2 * 1_024 * 2 * 128 * 2)
+            crate::family::step::layout::visit_kv_bytes_per_position(
+                lin.row_shape,
+                lin.k_format,
+                lin.v_format,
+                lin.indexer,
+            )
+            .unwrap()
+                * lin.physical_rows as u64,
+            2 * 1_024 * 2 * 128 * 2
         );
     }
 

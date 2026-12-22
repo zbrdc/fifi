@@ -6,7 +6,8 @@ use std::time::Instant;
 use super::{
     DerivedExactTailData, DerivedExactTailShape, DerivedK2v1Data, DerivedK2v1GqaShape,
     DerivedK2v1MergeCombineData, DerivedK2v1MergeCombineShape, DerivedK2v1MergeData,
-    DerivedK2v1MergeShape, DerivedK2v1Shape,
+    DerivedK2v1MergeShape, DerivedK2v1Shape, DerivedKvWindowShape, DerivedQGramData,
+    DerivedQGramShape,
 };
 use crate::family::mem::quota::Quota;
 use crate::family::step::derived_attention::Bias;
@@ -16,7 +17,11 @@ use crate::family::step::derived_attention::fast_linear::{
 };
 use crate::family::step::derived_state::{CodecConfig, DerivedStore, PageKey, Plane, PlaneView};
 use crate::kernels::cuda::testkit;
-use crate::kernels::cuda::{CudaContext, DeviceBuffer};
+use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
+
+fn f16_bytes(v: &[half::f16]) -> Vec<u8> {
+    v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
 
 fn f32s(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
