@@ -24,8 +24,8 @@ use crate::family::inkling::inkling2_mini;
 use crate::family::minicpm::minicpm5;
 use crate::family::muse_glimmer;
 use crate::family::nemochonk;
-use crate::family::nemotron::nemotron35::factory as nemotron_factory;
 use crate::family::nemotron::nemotron_h_moe;
+use crate::family::nemotron::nemotron35::factory as nemotron_factory;
 use crate::family::qwen::flash_next::factory;
 use crate::family::qwen::qwen36::factory as q36_factory;
 use crate::family::qwen::sensenova;
@@ -1867,31 +1867,82 @@ fn start_nemotron_h_moe(
         .map(crate::family::kv_disk::KvCacheOptions::checked)
         .transpose()
         .map_err(EngError::BadRequest)?;
-    let (started, kv_disk) = nemotron_h_moe::serve::start_engine(
-        &config.model_dir,
-        config.context_limit,
-        prefix_reuse,
-        kv_cache.as_ref(),
-        ready_note,
-    )?;
-    let effective = shared_served_effective(
-        "cpu",
-        crate::capability::effective::Origin::Default,
-        "gguf",
-        &config.model_dir,
-        started.context_limit,
-        context_origin_of(config),
-        prefix_reuse,
-        prefix_reuse_origin_of(config, false),
-        kv_disk,
-        None,
-    );
-    Ok(StartedEngine {
-        engine: started.engine,
-        bundle: Arc::new(started.bundle),
-        context_limit: started.context_limit,
-        effective,
-    })
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    {
+        let file = nemotron_h_moe::weights::select_gguf(&config.model_dir)?;
+        let bundle = crate::tokenizer::gguf::bundle_from_gguf(&file)?;
+        let eos = bundle.eos_token_ids().to_vec();
+        let sampler_vocab = usize::try_from(bundle.vocab_size())
+            .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".into()))?;
+        let text_identity = *bundle.identity();
+        let kv_disk = if prefix_reuse {
+            crate::family::kv_disk::plan_explicit_origin(kv_cache.as_ref(), nemotron_h_moe::FAMILY)?
+                .is_some()
+        } else {
+            false
+        };
+        let (engine, context_limit) = crate::family::step::loop_step::serve::start_nemotron_h_moe(
+            file,
+            nemotron_h_moe::weights::LIMITS,
+            ready_note,
+            eos,
+            sampler_vocab,
+            text_identity,
+            kv_cache,
+            config.context_limit,
+            prefix_reuse,
+            crate::family::step::prefill_geometry::PrefillGeometry {
+                piece_rows: 512,
+                flag: "",
+            },
+        )?;
+        let effective = shared_served_effective(
+            "cuda",
+            crate::capability::effective::Origin::Derived,
+            "gguf",
+            &config.model_dir,
+            context_limit,
+            context_origin_of(config),
+            prefix_reuse,
+            prefix_reuse_origin_of(config, prefix_reuse),
+            kv_disk,
+            None,
+        );
+        Ok(StartedEngine {
+            engine,
+            bundle: Arc::new(bundle),
+            context_limit,
+            effective,
+        })
+    }
+    #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+    {
+        let (started, kv_disk) = nemotron_h_moe::serve::start_engine(
+            &config.model_dir,
+            config.context_limit,
+            prefix_reuse,
+            kv_cache.as_ref(),
+            ready_note,
+        )?;
+        let effective = shared_served_effective(
+            "cpu",
+            crate::capability::effective::Origin::Default,
+            "gguf",
+            &config.model_dir,
+            started.context_limit,
+            context_origin_of(config),
+            prefix_reuse,
+            prefix_reuse_origin_of(config, false),
+            kv_disk,
+            None,
+        );
+        Ok(StartedEngine {
+            engine: started.engine,
+            bundle: Arc::new(started.bundle),
+            context_limit: started.context_limit,
+            effective,
+        })
+    }
 }
 
 fn start_sensenova(

@@ -300,13 +300,13 @@ impl CudaWeights {
         self.index.get(name).map(|&slot| &self.weights[slot])
     }
 
-    /// Multiplies an uploaded raw F32 tensor by `scale` once on the host and re-uploads it
-    /// (e.g. folding `logit_scale` into `output_norm.weight` with zero extra kernel launches).
-    pub(crate) fn scale_raw_f32(
+    /// Applies an elementwise host transform to an uploaded raw F32 tensor and re-uploads it
+    /// once at load time (zero extra runtime kernel launches).
+    pub(crate) fn map_raw_f32(
         &mut self,
         ctx: &CudaContext,
         name: &str,
-        scale: f32,
+        mut f: impl FnMut(usize, f32) -> Result<f32, EngError>,
     ) -> Result<(), EngError> {
         let Some(&slot) = self.index.get(name) else {
             return Err(EngError::Checkpoint(format!(
@@ -320,18 +320,29 @@ impl CudaWeights {
         };
         if *ty != GgufType::F32 || !buffer.bytes().is_multiple_of(4) {
             return Err(EngError::Checkpoint(format!(
-                "tensor {name} must be raw F32 to apply scalar multiplier"
+                "tensor {name} must be raw F32 to transform in place"
             )));
         }
         let mut bytes = vec![0u8; buffer.bytes()];
         ctx.download(buffer, &mut bytes)?;
         let (chunks, _) = bytes.as_chunks_mut::<4>();
-        for chunk in chunks {
-            let v = f32::from_le_bytes(*chunk) * scale;
+        for (i, chunk) in chunks.iter_mut().enumerate() {
+            let v = f(i, f32::from_le_bytes(*chunk))?;
             *chunk = v.to_le_bytes();
         }
         *buffer = ctx.upload(&bytes)?;
         Ok(())
+    }
+
+    /// Multiplies an uploaded raw F32 tensor by `scale` once on the host and re-uploads it
+    /// (e.g. folding `logit_scale` into `output_norm.weight` with zero extra kernel launches).
+    pub(crate) fn scale_raw_f32(
+        &mut self,
+        ctx: &CudaContext,
+        name: &str,
+        scale: f32,
+    ) -> Result<(), EngError> {
+        self.map_raw_f32(ctx, name, |_i, v| Ok(v * scale))
     }
 
     pub(crate) fn len(&self) -> usize {
