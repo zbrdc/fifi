@@ -29,7 +29,7 @@ use super::{
     swiglu_rows_needs,
 };
 use crate::EngError;
-use crate::kernels::cuda::resident::add_rmsnorm_q8::tests::{butterfly32, q8_ref};
+use crate::kernels::cuda::resident::add_rmsnorm_q8::tests::q8_ref;
 use crate::kernels::cuda::resident::swiglu_q8::{SwigluQ8Call, swiglu_q8_needs};
 use crate::kernels::cuda::testkit::{self, Rng};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
@@ -813,13 +813,11 @@ fn assert_block_in_window(x: &[f32; 32], stored: &[u8], block: usize, tally: &mu
         half_of(d_lo) <= d && d <= half_of(d_hi),
         "block {block}: d {d} outside [{d_lo}, {d_hi}]"
     );
-    let mut lanes = *x;
-    butterfly32(&mut lanes);
-    let slack = (ETA + 11.0 * ROUND) * x.iter().map(|v| f64::from(v.abs())).sum::<f64>();
-    let (s, s_r) = (half(2), f64::from(lanes[0]));
-    assert!(
-        half_of(s_r - slack) <= s && s <= half_of(s_r + slack),
-        "block {block}: s {s} outside {s_r} +- {slack}"
+    assert_eq!(
+        &stored[2..4],
+        &[0, 0],
+        "block {block}: unused ds.y {:?} is not zero",
+        &stored[2..4]
     );
     let low = (1.0 - ETA) * (1.0 - ROUND) / ((1.0 + ETA) * (1.0 + ROUND));
     let high = (1.0 + ETA) * (1.0 + ROUND) / ((1.0 - ETA) * (1.0 - ROUND));
@@ -855,8 +853,7 @@ fn assert_block_in_window(x: &[f32; 32], stored: &[u8], block: usize, tally: &mu
 /// - each code q = roundf(f32(x8 / d8)): between the roundings of r * (1 - ETA)(1 - ROUND) /
 ///   ((1 + ETA)(1 + ROUND)) and r * (1 + ETA)(1 + ROUND) / ((1 - ETA)(1 - ROUND)), r =
 ///   127 * x / amax;
-/// - s = fp16 of the butterfly sum: within (ETA + 11 ROUND) * sum|x| of the host butterfly sum
-///   of x (two five-level sums plus the value difference), then fp16-rounded.
+/// - ds.y = +0.0h (no reader consumes ds.y).
 ///
 /// A swapped half, a sigmoid, a dropped column or any error well above 2^-18 moves codes outside
 /// their windows; an error inside SW0 can only flip a code whose r sits within about

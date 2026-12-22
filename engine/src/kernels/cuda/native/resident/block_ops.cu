@@ -3,7 +3,7 @@
  * Numerics: f32 throughout with IEEE expf/tanhf/logf (this unit is built without
  * -use_fast_math). Reductions run in a fixed order (warp shuffle tree, then the warp
  * partials summed in index order), so a launch repeats bit for bit. q8_1 blocks follow the
- * vendored quantize rule: d = amax / 127, q = roundf(x / d), s = the raw sum of the inputs.
+ * quantize rule: d = amax / 127, q = roundf(x / d), unused ds.y = +0.0h (no reader consumes it).
  * The chunk and single-row decode forms of the latent score (resident/mla_attn_chunk.cuh) and
  * the chunk projection GEMMs (resident/block_gemm.cuh) multiply f16 or tf32 operands on tensor
  * cores; their sums are f32 and in a fixed order too. */

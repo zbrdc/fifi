@@ -16,8 +16,8 @@ extern "C" {
 /* For each of `slots` expert-slot rows of `gu` (slot s at gu + s * y_slot_stride ELEMENTS, the
  * [slot][gate|up] layout of the step's ExpertGu): q8 row s = the block_q8_1 quantization of
  * silu(gate) * up over the n_ff live values, with the vendored quantize_q8_1 block rule (per 32
- * values amax, d = amax/127, q = amax == 0 ? 0 : roundf(x/d), ds = half2(d, sum x) with the warp
- * butterfly sum) computed in IEEE arithmetic — this entry's translation unit is in the
+ * values amax, d = amax/127, q = amax == 0 ? 0 : roundf(x/d), ds = half2(d, 0) with unused ds.y
+ * zeroed) computed in IEEE arithmetic — this entry's translation unit is in the
  * warnings-into-errors group WITHOUT -use_fast_math, unlike the vendored quantize.cu object —
  * except silu itself, which keeps swiglu_pack_k's fast form x / (1 + __expf(-x)) (the numerics
  * domain of the swiglu_pack doc; __expf stays on purpose). With glu_done set, silu is not
@@ -51,7 +51,7 @@ int inference_cuda_swiglu_q8_launch(const inference_cuda_swiglu_q8_args *args, v
                                     int *out_stage);
 
 /* Mode-selectable SwiGLU + q8_1 pack: exact_exp (0 = __expf, 1 = IEEE expf), rounded_q8
- * (0 = legacy unrounded ds.y sum, 1 = f16-scale-aware q and rounded ds.y = d * sum(q)). */
+ * (0 = legacy IEEE d, 1 = fp16-rounded d + ties-to-even q; unused ds.y is always +0.0h). */
 int inference_cuda_swiglu_q8_launch_mode(const inference_cuda_swiglu_q8_args *args, void *stream,
                                          int *out_stage, int exact_exp, int rounded_q8);
 

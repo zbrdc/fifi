@@ -115,12 +115,10 @@ __global__ void add_rmsnorm_q8_f4_k(float * __restrict__ base_h,
 
   if constexpr (WriteQ8) {
     float amax = fabsf(x[0]);
-    float sum = x[0];
 #pragma unroll
     for (int i = 1; i < 16; ++i) {
       const float ax = fabsf(x[i]);
       amax = (isnan(amax) || isnan(ax)) ? (amax + ax) : fmaxf(amax, ax);
-      sum += x[i];
     }
     const float peer_amax = __shfl_xor_sync(0xffffffffu, amax, 1);
     amax = (isnan(amax) || isnan(peer_amax)) ? (amax + peer_amax) : fmaxf(amax, peer_amax);
@@ -130,7 +128,6 @@ __global__ void add_rmsnorm_q8_f4_k(float * __restrict__ base_h,
       const __half d_half = __float2half(amax / 127.0f);
       const float d = __half2float(d_half);
       const float id = d != 0.0f ? (1.0f / d) : 0.0f;
-      int qsum = 0;
 #pragma unroll
       for (int widx = 0; widx < 4; ++widx) {
         uint32_t packed = 0;
@@ -138,17 +135,14 @@ __global__ void add_rmsnorm_q8_f4_k(float * __restrict__ base_h,
         for (int b = 0; b < 4; ++b) {
           const int q_raw = __float2int_rn(x[widx * 4 + b] * id);
           const int q_clamped = q_raw < -127 ? -127 : (q_raw > 127 ? 127 : q_raw);
-          qsum += q_clamped;
           packed |= ((uint32_t)(uint8_t)(int8_t)q_clamped) << (b * 8);
         }
         qs32[widx] = packed;
       }
-      qsum += __shfl_xor_sync(0xffffffffu, qsum, 1);
       if ((tid & 1) == 0) {
-        blk->ds = __halves2half2(d_half, __float2half(d * (float)qsum));
+        blk->ds = __halves2half2(d_half, __ushort_as_half(0));
       }
     } else {
-      sum += __shfl_xor_sync(0xffffffffu, sum, 1);
       const float d = amax / 127.0f;
       const bool zero_scale = (amax == 0.0f || d == 0.0f);
 #pragma unroll
@@ -162,7 +156,7 @@ __global__ void add_rmsnorm_q8_f4_k(float * __restrict__ base_h,
         qs32[widx] = packed;
       }
       if ((tid & 1) == 0) {
-        blk->ds = make_half2(d, sum);
+        blk->ds = __halves2half2(__float2half(d), __ushort_as_half(0));
       }
     }
   }

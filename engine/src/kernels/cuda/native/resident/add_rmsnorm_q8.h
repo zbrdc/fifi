@@ -19,11 +19,11 @@ extern "C" {
  * norm_out that entry writes on the same input; norm_out receives that f32 row ([n], the router
  * input). q8 receives the block_q8_1 quantization of the SAME normalized values with the vendored
  * quantize_q8_1 block rule (per 32 values amax, d = amax/127, q = amax == 0 ? 0 : roundf(x/d),
- * ds = half2(d, sum x) with the warp butterfly sum), computed in IEEE arithmetic: this entry's
+ * ds = half2(d, 0) with unused ds.y zeroed), computed in IEEE arithmetic: this entry's
  * translation unit is in the warnings-into-errors group WITHOUT -use_fast_math (unlike the
  * vendored quantize.cu object), so d is the IEEE division and the output is bit-checkable
  * against a host reference. The row is padded to MATRIX_ROW_PADDING (512) values: the tail
- * blocks past n are written as zeros (d = 0, q = 0, s = 0), q8 holds pad(n, 512)/32 blocks of
+ * blocks past n are written as zeros (d = 0, ds.y = 0, q = 0), q8 holds pad(n, 512)/32 blocks of
  * 36 bytes. One kernel, one block per row: 256 threads, or 1024 when `threads` says so (the
  * same block code over a quarter of the strided rounds; the q8 blocks are independent, but the
  * sum of squares adds in another float order, so its last bits differ).
@@ -57,7 +57,7 @@ _Static_assert(sizeof(inference_cuda_add_rmsnorm_q8_args) == 64 && offsetof(infe
 int inference_cuda_add_rmsnorm_q8_launch(const inference_cuda_add_rmsnorm_q8_args *args,
                                          void *stream, int *out_stage);
 
-/* Scale-consistent, rounded-sum q8_1 variant (FIFI_CUDA_Q8_1_ROUNDED=1). */
+/* Scale-consistent q8_1 variant (FIFI_CUDA_Q8_1_ROUNDED=1; unused ds.y is +0.0h). */
 int inference_cuda_add_rmsnorm_q8_rounded_launch(const inference_cuda_add_rmsnorm_q8_args *args,
                                                  void *stream, int *out_stage);
 

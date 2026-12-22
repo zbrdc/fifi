@@ -3,14 +3,14 @@
 //!
 //! The kernel is built with the compiler's default arithmetic, so it is the host model of the
 //! active Q8_1 block rule, operation for operation: `reference_block` restates both the default
-//! scale-consistent rounded-sum rule (`FIFI_CUDA_Q8_1_ROUNDED=1`: fp16-rounded `d`, ties-to-even
-//! codes, `s = d * sum(q)`) and the legacy unrounded rule (`FIFI_CUDA_Q8_1_ROUNDED=0`: IEEE `d`,
-//! half-away-from-zero `round`, butterfly warp sum in xor offsets 16, 8, 4, 2, 1). The device test
+//! fp16-scale ties-to-even rule (`FIFI_CUDA_Q8_1_ROUNDED=1`) and the legacy IEEE-`d`
+//! half-away-from-zero rule (`FIFI_CUDA_Q8_1_ROUNDED=0`), both with zeroed unused `ds.y` (no
+//! reader consumes `ds.y`). The device test
 //! asserts the BYTES of every block against it:
 //! - the padded tail of every row is exactly zero (the kernel writes it: a value past the live
 //!   width is read as 0, which gives d = 0, q = 0, s = 0), all-zero blocks are exactly zero, and
 //!   nothing beyond `q8_1_bytes` is written (canaries);
-//! - a column of denormals is asserted too: its half scale and half sum both round to zero, its
+//! - a column of denormals is asserted too: its half scale rounds to zero (unused `ds.y` is 0), its
 //!   codes are 0 under default rounded mode (127 under `FIFI_CUDA_Q8_1_ROUNDED=0`) as the model
 //!   gives them, and with a zero scale they dequantize to zero.
 //!
@@ -32,21 +32,7 @@ use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
 /// rule with k % 512 != 0 and k % 32 == 0.
 const K: usize = 2080;
 
-/// The kernel's f32 warp reduction order for the stored s (xor offsets 16, 8, 4, 2, 1).
-fn butterfly_sum(values: &[f32]) -> f32 {
-    let mut lanes: Vec<f32> = values.to_vec();
-    let mut offset = 16;
-    while offset > 0 {
-        let before = lanes.clone();
-        for lane in 0..32 {
-            lanes[lane] += before[lane ^ offset];
-        }
-        offset /= 2;
-    }
-    lanes[0]
-}
-
-/// The IEEE host reference of one 32-value block: (d half bits, s half bits, qs bytes).
+/// The IEEE host reference of one 32-value block: (d half bits, s half bits (always 0), qs).
 fn reference_block(values: &[f32]) -> (u16, u16, [i8; 32]) {
     let amax = values
         .iter()
@@ -57,7 +43,6 @@ fn reference_block(values: &[f32]) -> (u16, u16, [i8; 32]) {
     if crate::kernels::cuda::native::resident::rounded_q8_1() {
         let d = testkit::f16_to_f32(d_bits);
         let id = if d == 0.0 { 0.0 } else { 1.0 / d };
-        let mut qsum = 0i32;
         for (i, value) in values.iter().enumerate() {
             let r = (value * id).round_ties_even();
             qs[i] = if r.is_nan() {
@@ -65,13 +50,7 @@ fn reference_block(values: &[f32]) -> (u16, u16, [i8; 32]) {
             } else {
                 r.clamp(-127.0, 127.0) as i8
             };
-            qsum += i32::from(qs[i]);
         }
-        (
-            d_bits,
-            testkit::f64_to_f16_bits(f64::from(d * qsum as f32)),
-            qs,
-        )
     } else {
         for (i, value) in values.iter().enumerate() {
             qs[i] = if amax == 0.0 {
@@ -80,12 +59,8 @@ fn reference_block(values: &[f32]) -> (u16, u16, [i8; 32]) {
                 (value / d_raw).round() as i8
             };
         }
-        (
-            d_bits,
-            testkit::f64_to_f16_bits(butterfly_sum(values) as f64),
-            qs,
-        )
     }
+    (d_bits, 0, qs)
 }
 
 /// Parses one 36-byte `block_q8_1`: (d, s, qs).

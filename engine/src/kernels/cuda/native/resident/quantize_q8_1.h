@@ -1,6 +1,6 @@
 /*
  * Launch entry of the engine's quantize of f32 activation rows into block_q8_1 (d = amax/127,
- * codes, s = the raw f32 sum of the inputs), in the MATRIX_ROW_PADDING (512) layout MMVQ reads.
+ * codes, unused ds.y = +0.0h), in the MATRIX_ROW_PADDING (512) layout MMVQ reads.
  * Launch-only, like the other resident headers: nothing here allocates,
  * copies or synchronizes; a fault in queued work surfaces at the next synchronize. Per-kernel
  * header of the layout in kernels/cuda/resident/mod.rs; abi_resident.h stays closed.
@@ -33,13 +33,13 @@ _Static_assert(sizeof(inference_cuda_quantize_q8_1_args) == 24 && offsetof(infer
  * ncols * pad(k, 512)/32 blocks of 36 bytes; the kernel writes the padded tail of each row as
  * zeros (xi = 0 gives d = 0, q = 0, s = 0). x is read as k values per row, unpadded. Returns
  * INFERENCE_CUDA_INVALID_ARGUMENT before any CUDA call for a bad argument, else the launch status.
- * Built in IEEE arithmetic (no -use_fast_math) over resident/q8_1_store.cuh: the unrounded entry
- * stores s as the raw f32 sum (FIFI_CUDA_Q8_1_ROUNDED=0), and the rounded entry (default) rounds
- * d to fp16 before quantizing and stores d * sum(q) in s. */
+ * Built in IEEE arithmetic (no -use_fast_math) over resident/q8_1_store.cuh: the legacy entry
+ * uses IEEE f32 d (FIFI_CUDA_Q8_1_ROUNDED=0), and the rounded entry (default) rounds d to fp16
+ * before quantizing with ties-to-even codes; both write +0.0h to unused ds.y. */
 int inference_cuda_quantize_q8_1_launch(const inference_cuda_quantize_q8_1_args *args, void *stream,
                                         int *out_stage);
 
-/* In-house IEEE scale-consistent rounded-sum q8_1 quantizer (FIFI_CUDA_Q8_1_ROUNDED=1). */
+/* In-house IEEE scale-consistent q8_1 quantizer (FIFI_CUDA_Q8_1_ROUNDED=1; ds.y = +0.0h). */
 int inference_cuda_quantize_q8_1_rounded_launch(const inference_cuda_quantize_q8_1_args *args,
                                                 void *stream, int *out_stage);
 

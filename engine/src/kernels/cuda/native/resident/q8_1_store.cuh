@@ -1,10 +1,10 @@
 /* The block_q8_1 writer shared by the fused producers (add_rmsnorm_q8, swiglu_q8, block_ops) and
- * the row quantizer (quantize_q8_1.cu): one warp quantizes one 32-value block with the engine's
- * Q8_1 block rule, from ggml's quantize_q8_1 (THIRD_PARTY_NOTICES.md), in IEEE arithmetic: d =
- * amax / 127, q = roundf(x / d) (0 when amax is 0), s the warp sum of the inputs. Lane
- * `threadIdx.x % 32` holds element `lane` of the block; a value past the live
- * width is passed as 0 so the padding blocks come out as zeros. The header includes
- * quant_blocks.h, which defines block_q8_1, so the include order is free. */
+ * the row quantizer (quantize_q8_1.cu): one warp quantizes one 32-value block in IEEE arithmetic
+ * (d = amax / 127, q = roundf(x / d), 0 when amax is 0; or rounded fp16 scale + ties-to-even).
+ * No reader in the engine uses ds.y, so both modes skip the dead sum/qsum warp reduction and store
+ * +0.0h in ds.y while keeping sizeof(block_q8_1) == 36 until the SoA migration. Lane
+ * `threadIdx.x % 32` holds element `lane` of the block; a value past the live width is passed as
+ * 0 so padding blocks come out as zeros. */
 #ifndef INFERENCE_CUDA_RESIDENT_Q8_1_STORE_CUH
 #define INFERENCE_CUDA_RESIDENT_Q8_1_STORE_CUH
 
@@ -15,20 +15,18 @@
 __device__ __forceinline__ void store_q8_1_block(block_q8_1 *y, float xi) {
   const int lane = threadIdx.x % 32;
   float amax = fabsf(xi);
-  float sum = xi;
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) {
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    sum += __shfl_xor_sync(0xffffffffu, sum, o);
   }
   const float d = amax / 127.0f;
   const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
   y->qs[lane] = q;
-  if (lane == 0) y->ds = make_half2(d, sum);
+  if (lane == 0) y->ds = __halves2half2(__float2half(d), __ushort_as_half(0));
 }
 
-/* Scale-consistent, rounded-sum block_q8_1 writer: rounds d to fp16 before quantizing q against
- * 1 / __half2float(d_half), and stores d * sum(q_i) in ds.y (llama.cpp#31247). */
+/* Scale-consistent block_q8_1 writer: rounds d to fp16 before quantizing q against
+ * 1 / __half2float(d_half), leaving ds.y zeroed (no reader consumes ds.y). */
 __device__ __forceinline__ void store_q8_1_block_rounded(block_q8_1 *y, float xi) {
   const int lane = threadIdx.x % 32;
   float amax = fabsf(xi);
@@ -44,12 +42,7 @@ __device__ __forceinline__ void store_q8_1_block_rounded(block_q8_1 *y, float xi
   const int q_raw = __float2int_rn(xi * id);
   const int q_clamped = q_raw < -127 ? -127 : (q_raw > 127 ? 127 : q_raw);
   y->qs[lane] = (int8_t)q_clamped;
-  int qsum = q_clamped;
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) {
-    qsum += __shfl_xor_sync(0xffffffffu, qsum, o);
-  }
-  if (lane == 0) y->ds = __halves2half2(d_half, __float2half(d * (float)qsum));
+  if (lane == 0) y->ds = __halves2half2(d_half, __ushort_as_half(0));
 }
 
 template <bool Rounded>

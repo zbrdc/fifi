@@ -33,7 +33,7 @@ fn swiglu_q8_needs_are_pure_and_exact() {
 }
 
 use super::{SwigluQ8Call, swiglu_q8_needs};
-use crate::kernels::cuda::resident::add_rmsnorm_q8::tests::{butterfly32, q8_ref};
+use crate::kernels::cuda::resident::add_rmsnorm_q8::tests::q8_ref;
 use crate::kernels::cuda::resident::add_rmsnorm_q8::{AddNormQ8Call, add_rmsnorm_q8_needs};
 use crate::kernels::cuda::testkit;
 use crate::kernels::cuda::{CudaContext, DeviceStream};
@@ -150,46 +150,23 @@ fn swiglu_q8_matches_the_host_reference() {
                 stored[n_ff / 32 * 36..].iter().all(|&byte| byte == 0),
                 "{name} slot {slot}: the padded tail is not zero"
             );
-            let mut amax_ref = 0.0f64;
             for block in 0..n_ff / 32 {
                 let (d, s, qs) = parse_block(stored, block * 36);
                 let mut ref_values = [0f32; 32];
                 ref_values.copy_from_slice(&reference[block * 32..block * 32 + 32]);
                 let ref_block = q8_ref::block(&ref_values);
-                let (ref_d, ref_s, _) = parse_block(&ref_block, 0);
-                for value in ref_values {
-                    amax_ref = amax_ref.max(f64::from(value.abs()));
-                }
+                let (ref_d, _, _) = parse_block(&ref_block, 0);
                 let codes_d = testkit::f64_to_f16_bits(f64::from(d))
                     .abs_diff(testkit::f64_to_f16_bits(f64::from(ref_d)));
                 assert!(
                     codes_d <= 1,
                     "{name} slot {slot} block {block}: d {d} vs {ref_d}"
                 );
-                // s: matches the active q8_1 block rule (rounded d * sum(q) by default, or
-                // butterfly sum of f32 values when FIFI_CUDA_Q8_1_ROUNDED=0), plus transcendental
-                // and half-store slack.
-                let (s_ref, slack_s) = if crate::kernels::cuda::native::resident::rounded_q8_1() {
-                    let sr = f64::from(ref_s);
-                    (
-                        sr,
-                        32.0 * 1e-5 * amax_ref
-                            + sr.abs() * 2.0f64.powi(-11)
-                            + 4.0 * f64::from(ref_d)
-                            + 1e-24,
-                    )
-                } else {
-                    let mut lanes = ref_values;
-                    butterfly32(&mut lanes);
-                    let sr = f64::from(lanes[0]);
-                    (
-                        sr,
-                        32.0 * 1e-5 * amax_ref + sr.abs() * 2.0f64.powi(-11) + 1e-24,
-                    )
-                };
-                assert!(
-                    (f64::from(s) - s_ref).abs() <= slack_s,
-                    "{name} slot {slot} block {block}: s {s} vs {s_ref}"
+                // Unused ds.y is always stored as +0.0h (no reader consumes ds.y).
+                assert_eq!(
+                    s.to_bits(),
+                    0,
+                    "{name} slot {slot} block {block}: unused ds.y {s} is not zero"
                 );
                 for (i, q) in qs.iter().enumerate() {
                     let value = f64::from(ref_values[i]);
@@ -260,11 +237,11 @@ fn swiglu_q8_slots_are_independent() {
 }
 
 /// NaN semantics: a faulted router slot reaches the producer as a NaN row (the guard writes the
-/// whole slot). Its LIVE blocks carry NaN scales — any binary16 NaN; the device's
-/// `__float2half(NaN)` is 0x7fff, not the host oracle's 0x7e00 — with zero codes, no crash, no
-/// clamp to zero, and no other slot's bytes and no byte outside the output moves. Both shapes:
-/// the Qwen width 512 (no padded tail) and the Mellum width 896 whose four tail blocks are
-/// all-zero (an amax of 0 gives d = s = 0, not NaN).
+/// whole slot). Its LIVE blocks carry NaN `d` scales — any binary16 NaN; the device's
+/// `__float2half(NaN)` is 0x7fff, not the host oracle's 0x7e00 — with zeroed unused `ds.y`,
+/// zero codes, no crash, no clamp to zero, and no other slot's bytes and no byte outside the
+/// output moves. Both shapes: the Qwen width 512 (no padded tail) and the Mellum width 896 whose
+/// four tail blocks are all-zero (an amax of 0 gives `d = 0`, `ds.y = 0`, not NaN).
 #[test]
 fn swiglu_q8_propagates_nan_slots() {
     if !testkit::device_present("swiglu_q8_propagates_nan_slots") {
@@ -297,7 +274,7 @@ fn swiglu_q8_propagates_nan_slots() {
                 q8_ref::assert_nan_row(
                     b,
                     n_ff,
-                    "n_ff {n_ff}: the NaN slot's blocks are NaN scales with zero codes",
+                    "n_ff {n_ff}: the NaN slot's blocks are NaN d scales with zeroed ds.y and codes",
                 );
             } else {
                 assert_eq!(

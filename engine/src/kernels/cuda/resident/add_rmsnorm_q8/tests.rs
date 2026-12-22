@@ -6,8 +6,8 @@
 //! with `rsqrtf` modeled as the IEEE reciprocal square root within its documented 2 ulp (the
 //! byte-exact anchor is `add_norm_pack`'s `norm_out`, same expressions in the same build group),
 //! and `q8` against the host restatement of the block rule (amax over `fabsf` with `fmaxf`
-//! NaN-skipping semantics, `d = amax/127`, `q = amax == 0 ? 0 : roundf(x/d)`, `ds` = the halves
-//! of `d` and the butterfly sum) applied to the device-read `norm_out` — byte for byte.
+//! NaN-skipping semantics, `d = amax/127`, `q = amax == 0 ? 0 : roundf(x/d)`, `ds` = half `d`
+//! with zeroed unused `ds.y`) applied to the device-read `norm_out` — byte for byte.
 
 use super::{AddNormQ8Call, add_rmsnorm_q8_needs};
 use crate::kernels::cuda::native::xf_bytes;
@@ -18,9 +18,9 @@ use crate::kernels::cuda::resident::quantize_q8_1::QuantizeCall;
 use crate::kernels::cuda::testkit;
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
 
-/// The kernel's f32 warp butterfly (xor offsets 16, 8, 4, 2, 1) over 32 lanes, in place. Shared
-/// with the swiglu_q8 tests.
-pub(in crate::kernels::cuda) fn butterfly32(lanes: &mut [f32; 32]) {
+/// The kernel's f32 warp butterfly (xor offsets 16, 8, 4, 2, 1) over 32 lanes, in place,
+/// matching the RMSNorm `ss` reduction order.
+fn butterfly32(lanes: &mut [f32; 32]) {
     let mut offset = 16;
     while offset > 0 {
         let before = *lanes;
@@ -34,8 +34,8 @@ pub(in crate::kernels::cuda) fn butterfly32(lanes: &mut [f32; 32]) {
 /// The host restatement of the producer kernels' q8_1 block rule: `amax` over
 /// `fabsf` with `fmaxf` NaN-skipping semantics, `d = amax/127` (IEEE division), `q = amax == 0 ?
 /// 0 : roundf(x/d)` (roundf rounds halfway cases away from zero; a NaN casts to 0 like the PTX
-/// cvt), and `ds` = the halves of `d` and of the butterfly sum. The producers run in the
-/// warnings-into-errors group WITHOUT `-use_fast_math`, so this is byte-exact. Shared with the
+/// cvt), and `ds` = half `d` with zeroed `ds.y` (no reader consumes `ds.y`). The producers run in
+/// the warnings-into-errors group WITHOUT `-use_fast_math`, so this is byte-exact. Shared with the
 /// swiglu_q8 tests.
 pub(in crate::kernels::cuda) mod q8_ref {
     use super::*;
@@ -49,7 +49,6 @@ pub(in crate::kernels::cuda) mod q8_ref {
         if crate::kernels::cuda::native::resident::rounded_q8_1() {
             let d = testkit::f16_to_f32(d_bits);
             let id = if d == 0.0 { 0.0 } else { 1.0 / d };
-            let mut qsum = 0i32;
             for (i, value) in values.iter().enumerate() {
                 let r = (value * id).round_ties_even();
                 let q = if r.is_nan() {
@@ -57,19 +56,9 @@ pub(in crate::kernels::cuda) mod q8_ref {
                 } else {
                     r.clamp(-127.0, 127.0) as i8
                 };
-                qsum += i32::from(q);
                 bytes[4 + i] = q as u8;
             }
-            bytes[2..4].copy_from_slice(
-                &testkit::f64_to_f16_bits(f64::from(d * qsum as f32)).to_le_bytes(),
-            );
         } else {
-            let sum = {
-                let mut lanes = *values;
-                butterfly32(&mut lanes);
-                lanes[0]
-            };
-            bytes[2..4].copy_from_slice(&testkit::f64_to_f16_bits(f64::from(sum)).to_le_bytes());
             for (i, value) in values.iter().enumerate() {
                 bytes[4 + i] = if amax == 0.0 {
                     0
@@ -96,12 +85,10 @@ pub(in crate::kernels::cuda) mod q8_ref {
     }
 
     /// The row of an all-NaN input, as the device writes it: the LIVE blocks (the first
-    /// `live / 32`) carry NaN `d` and `s` halves — ANY pattern with the exponent all ones and a
-    /// nonzero mantissa, because the two producers disagree on the payload: the device's
-    /// `__float2half(NaN)` is 0x7fff, the host oracle `f64_to_f16_bits` is 0x7e00 — with zero
-    /// codes (a NaN casts to 0 like the PTX cvt), and the TAIL past the live width (the padded
-    /// zeros of a width below the 512 grid, e.g. n_ff 896) is all-zero blocks: an amax of 0
-    /// gives d = s = 0 and zero codes, not NaN scales.
+    /// `live / 32`) carry a NaN `d` half — ANY pattern with the exponent all ones and a nonzero
+    /// mantissa, because the two producers disagree on the payload — with zeroed unused `ds.y`
+    /// (`0x0000`) and zero codes (a NaN casts to 0 like the PTX cvt), and the TAIL past the live
+    /// width (the padded zeros of a width below the 512 grid, e.g. n_ff 896) is all-zero blocks.
     pub(in crate::kernels::cuda) fn assert_nan_row(bytes: &[u8], live: usize, what: &str) {
         let live_blocks = live / 32;
         let blocks = live.next_multiple_of(512) / 32;
@@ -120,8 +107,13 @@ pub(in crate::kernels::cuda) mod q8_ref {
                 continue;
             }
             assert!(
-                nan_half(at) && nan_half(at + 2),
-                "{what}: block {block} scales are not NaN halves"
+                nan_half(at),
+                "{what}: block {block} d scale is not a NaN half"
+            );
+            assert_eq!(
+                &bytes[at + 2..at + 4],
+                &[0, 0],
+                "{what}: block {block} unused ds.y is not zero"
             );
             assert!(
                 bytes[at + 4..at + 36].iter().all(|&byte| byte == 0),
@@ -320,8 +312,8 @@ fn add_rmsnorm_q8_vec128_matches_the_256_thread_form() {
             "block {block}: scales {d_a:e} {d_b:e}"
         );
         assert!(
-            (s_a - s_b).abs() <= 1e-2 * s_a.abs().max(1.0),
-            "block {block}: sums {s_a:e} {s_b:e}"
+            s_a.to_bits() == 0 && s_b.to_bits() == 0,
+            "block {block}: unused ds.y {s_a:e} {s_b:e} not zero"
         );
         assert!(
             q_a.iter()
@@ -1157,17 +1149,19 @@ fn add_rmsnorm_q8_matches_unfused_quantize() {
     let mut bit_equal = 0usize;
     for block in 0..blocks {
         let (d, s, qs) = parse_block(unfused, block * 36);
-        let (ref_d, ref_s, ref_qs) = parse_block(&expected, block * 36);
+        let (ref_d, _, ref_qs) = parse_block(&expected, block * 36);
         if unfused[block * 36..block * 36 + 36] == expected[block * 36..block * 36 + 36] {
             bit_equal += 1;
             continue;
         }
         let codes = testkit::f64_to_f16_bits(f64::from(d))
             .abs_diff(testkit::f64_to_f16_bits(f64::from(ref_d)));
-        let codes_s = testkit::f64_to_f16_bits(f64::from(s))
-            .abs_diff(testkit::f64_to_f16_bits(f64::from(ref_s)));
         assert!(codes <= 1, "block {block}: unfused d {d} vs {ref_d}");
-        assert!(codes_s <= 1, "block {block}: unfused s {s} vs {ref_s}");
+        assert_eq!(
+            s.to_bits(),
+            0,
+            "block {block}: unfused unused ds.y {s} not zero"
+        );
         // The 0.07 slack subsumes the half store of d as well: the dequantized q * d_half
         // carries |q| * d * 2^-11 on top of the half step, and |q| <= 127 gives at most
         // 127 * 2^-11 ~ 0.062 of d (the swiglu reference test spells the term out; the stated
@@ -1421,11 +1415,11 @@ fn add_rmsnorm_f4_generalized_2560_and_256_match_reference() {
                         &exp[4..36],
                         "n={n} block {blk_idx} qs mismatch"
                     );
-                    let gs = testkit::f16_to_f32(u16::from_le_bytes([got[2], got[3]]));
-                    let es = testkit::f16_to_f32(u16::from_le_bytes([exp[2], exp[3]]));
-                    assert!(
-                        (gs - es).abs() <= 1e-2 * es.abs().max(1.0),
-                        "n={n} block {blk_idx} sum mismatch: {gs} vs {es}"
+                    assert_eq!(
+                        &got[2..4],
+                        &[0, 0],
+                        "n={n} block {blk_idx} unused ds.y mismatch: {:?}",
+                        &got[2..4]
                     );
                 }
             }
@@ -1470,6 +1464,11 @@ fn add_rmsnorm_f4_generalized_2560_and_256_match_reference() {
         assert!(
             (d_bits & 0x7FFF) > 0x7C00,
             "NaN row block {blk_idx} swallowed NaN into non-NaN d_half=0x{d_bits:04x}"
+        );
+        assert_eq!(
+            &blk[2..4],
+            &[0, 0],
+            "NaN row block {blk_idx} unused ds.y is not zero"
         );
     }
 

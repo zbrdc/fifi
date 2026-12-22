@@ -45,8 +45,9 @@ pub(in crate::kernels::cuda) fn exact_transcendentals() -> bool {
 }
 
 /// Default-on switch (`FIFI_CUDA_Q8_1_ROUNDED`, set `0`/`false`/`off`/`no` to disable): routes
-/// decode `block_q8_1` producers (`quantize_q8_1`, `add_rmsnorm_q8`, `swiglu_q8`, `block_ops`) to
-/// the f16-scale-consistent rounded-sum rule (`ds.y = d_f16 * sum(q)`).
+/// decode `block_q8_1` producers (`quantize_q8_1`, `add_rmsnorm_q8`, `swiglu_q8`, `block_ops`,
+/// `gelu_ffn`, `attn_decode_q8`) to fp16-rounded scale + ties-to-even codes; unused `ds.y` is
+/// always `+0.0h`.
 pub(in crate::kernels::cuda) fn rounded_q8_1() -> bool {
     static ROUNDED: OnceLock<bool> = OnceLock::new();
     *ROUNDED.get_or_init(|| crate::env_switch::rollback_default_on("FIFI_CUDA_Q8_1_ROUNDED"))

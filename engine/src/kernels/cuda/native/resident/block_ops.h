@@ -188,7 +188,7 @@ _Static_assert(sizeof(inference_cuda_block_ops_args) == 264 && offsetof(inferenc
 int inference_cuda_block_ops_launch(const inference_cuda_block_ops_args *args, void *stream,
                                     int *out_stage);
 
-/* Mode-selectable block_ops launch: rounded_q8 (0 = legacy unrounded ds.y, 1 = rounded ds.y). */
+/* Mode-selectable block_ops launch: rounded_q8 (0 = legacy IEEE d, 1 = fp16-rounded d; ds.y is 0). */
 int inference_cuda_block_ops_launch_mode(const inference_cuda_block_ops_args *args, void *stream,
                                          int *out_stage, int rounded_q8);
 
