@@ -80,8 +80,8 @@ pub use gguf::{
 pub(crate) use gguf::{hash_sampled_edges, shared_header};
 pub(crate) use gguf_dequant::project_f32_rows;
 pub use gguf_dequant::{
-    dequantize, dequantize_into, dequantize_nvfp4_expert_into, repack_nvfp4_into,
-    widen_to_f32_bytes,
+    check_dequantizable, dequantize, dequantize_into, dequantize_nvfp4_expert_into,
+    repack_nvfp4_into, widen_to_f32_bytes,
 };
 pub(crate) use gguf_dequant::{dot_q6_k, dot_q8_0};
 pub use gguf_encode::{encode_plain_float_rows, encode_q8_0, is_plain_float, q8_0_len};

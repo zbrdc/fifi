@@ -9,7 +9,7 @@ use std::{
 use crate::{
     EngError,
     tensor::{Dtype, Tensor},
-    weights::{GgufLimits, GgufTensor, GgufType, GgufWeights, dequantize_into},
+    weights::{GgufLimits, GgufTensor, GgufWeights, check_dequantizable, dequantize_into},
 };
 
 use super::{FAMILY, NemotronHMoeSpec};
@@ -43,7 +43,10 @@ pub(crate) fn select_gguf(model_dir: &Path) -> Result<PathBuf, EngError> {
     found.sort();
     match found.as_slice() {
         [single] => Ok(single.clone()),
-        [] => Err(err(format!("no .gguf file found in {}", model_dir.display()))),
+        [] => Err(err(format!(
+            "no .gguf file found in {}",
+            model_dir.display()
+        ))),
         many => Err(err(format!(
             "found {} .gguf files in {}; keep one model file per directory",
             many.len(),
@@ -86,12 +89,8 @@ impl Weights {
     fn verify_inventory(&self) -> Result<(), EngError> {
         for name in self.spec.expected_tensors() {
             let info = self.tensor_info(&name)?;
-            if !supported_type(info.ggml_type()) {
-                return Err(err(format!(
-                    "tensor {name} uses unsupported GGUF type {:?}",
-                    info.ggml_type()
-                )));
-            }
+            check_dequantizable(info.ggml_type())
+                .map_err(|e| err(format!("tensor {name}: {e:?}")))?;
         }
         Ok(())
     }
@@ -200,24 +199,6 @@ impl Weights {
         }
         Tensor::try_from_host(Dtype::F32, vec![rows as u32, cols as u32], bytes)
     }
-}
-
-/// Every GGML quant type used by FiskQ Cascade-3 (`Q8_0`, `Q5_0`, `IQ4_NL`, `MXFP4`) plus plain floats.
-pub(crate) fn supported_type(ty: GgufType) -> bool {
-    matches!(
-        ty,
-        GgufType::F32
-            | GgufType::F16
-            | GgufType::Bf16
-            | GgufType::Q80
-            | GgufType::Q50
-            | GgufType::Iq4Nl
-            | GgufType::Mxfp4
-            | GgufType::Q40
-            | GgufType::Q4K
-            | GgufType::Q5K
-            | GgufType::Q6K
-    )
 }
 
 fn err(msg: impl Into<String>) -> EngError {
