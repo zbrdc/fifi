@@ -60,7 +60,7 @@ use crate::family::{
     gguf_model, gguf_select,
     inkling::{inkling2, inkling2_mini},
     nemochonk,
-    nemotron::{nemotron35, nemotron_h_moe},
+    nemotron::{nemotron_h_moe, nemotron35},
     qwen::flash_next,
     qwen::qwen36,
     qwen::sensenova,
@@ -1469,13 +1469,11 @@ fn plan_nemotron35_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, 
 }
 
 fn plan_nemotron_h_moe_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, String> {
-    let gguf_path =
-        nemotron_h_moe::weights::select_gguf(&engine.model_dir).map_err(|e| map_eng_err(engine, e))?;
-    let header = crate::weights::shared_header(
-        &gguf_path,
-        nemotron_h_moe::weights::LIMITS.max_header_bytes,
-    )
-    .map_err(|e| map_eng_err(engine, e))?;
+    let gguf_path = nemotron_h_moe::weights::select_gguf(&engine.model_dir)
+        .map_err(|e| map_eng_err(engine, e))?;
+    let header =
+        crate::weights::shared_header(&gguf_path, nemotron_h_moe::weights::LIMITS.max_header_bytes)
+            .map_err(|e| map_eng_err(engine, e))?;
     let spec = nemotron_h_moe::NemotronHMoeSpec::from_header_file(&header, &gguf_path)
         .map_err(|e| map_eng_err(engine, e))?;
     let file_bytes = std::fs::metadata(&gguf_path)

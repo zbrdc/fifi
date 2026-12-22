@@ -139,18 +139,19 @@ impl NemotronHMoeSpec {
         let expert_used_count = req_usize(header, "nemotron_h_moe.expert_used_count")?;
         let expert_group_count = req_usize(header, "nemotron_h_moe.expert_group_count")?;
         let expert_group_used_count = req_usize(header, "nemotron_h_moe.expert_group_used_count")?;
-        let moe_intermediate_size =
-            req_usize(header, "nemotron_h_moe.expert_feed_forward_length")?;
+        let moe_intermediate_size = req_usize(header, "nemotron_h_moe.expert_feed_forward_length")?;
         let shared_expert_intermediate_size =
             req_usize(header, "nemotron_h_moe.expert_shared_feed_forward_length")?;
         let shared_expert_count = req_usize(header, "nemotron_h_moe.expert_shared_count")?;
         let norm_topk_prob = req_bool(header, "nemotron_h_moe.expert_weights_norm")?;
         let routed_scaling_factor = req_f32(header, "nemotron_h_moe.expert_weights_scale")?;
 
-        let ff_lengths =
-            req_u32_array(header, "nemotron_h_moe.feed_forward_length", &mut read_at)?;
-        let kv_counts =
-            req_u32_array(header, "nemotron_h_moe.attention.head_count_kv", &mut read_at)?;
+        let ff_lengths = req_u32_array(header, "nemotron_h_moe.feed_forward_length", &mut read_at)?;
+        let kv_counts = req_u32_array(
+            header,
+            "nemotron_h_moe.attention.head_count_kv",
+            &mut read_at,
+        )?;
         if ff_lengths.len() != block_count || kv_counts.len() != block_count {
             return Err(spec_err(format!(
                 "layer arrays must have length block_count ({block_count}), got ff={} kv={}",
@@ -286,7 +287,10 @@ impl NemotronHMoeSpec {
     }
 
     pub(crate) fn mamba_count(&self) -> usize {
-        self.blocks.iter().filter(|b| **b == BlockKind::Mamba).count()
+        self.blocks
+            .iter()
+            .filter(|b| **b == BlockKind::Mamba)
+            .count()
     }
 
     pub(crate) fn attention_count(&self) -> usize {
@@ -446,7 +450,9 @@ fn req_u32(header: &GgufHeader, key: &str) -> Result<u32, EngError> {
     match header.meta(key) {
         Some(MetaValue::U32(v)) => Ok(*v),
         Some(MetaValue::I32(v)) if *v >= 0 => Ok(*v as u32),
-        Some(MetaValue::U64(v)) => u32::try_from(*v).map_err(|_| spec_err(format!("{key} overflow"))),
+        Some(MetaValue::U64(v)) => {
+            u32::try_from(*v).map_err(|_| spec_err(format!("{key} overflow")))
+        }
         _ => Err(spec_err(format!("missing or non-u32 metadata key {key}"))),
     }
 }
@@ -459,7 +465,9 @@ fn req_f32(header: &GgufHeader, key: &str) -> Result<f32, EngError> {
     match header.meta(key) {
         Some(MetaValue::F32(v)) if v.is_finite() => Ok(*v),
         Some(MetaValue::F64(v)) if v.is_finite() => Ok(*v as f32),
-        _ => Err(spec_err(format!("missing or non-finite f32 metadata key {key}"))),
+        _ => Err(spec_err(format!(
+            "missing or non-finite f32 metadata key {key}"
+        ))),
     }
 }
 
@@ -625,7 +633,10 @@ mod tests {
         assert_eq!(spec.ssm_head_dim(), 4);
         assert_eq!(spec.conv_dim(), 32); // 16 + 2 * 2 * 4
         assert_eq!(spec.ssm_in_dim(), 52); // 16 + 32 + 4
-        assert_eq!(spec.expected_tensors().len(), 3 + (1 + 8) + (1 + 6) + (1 + 4));
+        assert_eq!(
+            spec.expected_tensors().len(),
+            3 + (1 + 8) + (1 + 6) + (1 + 4)
+        );
 
         let layout = spec.canonical_state_layout(64).unwrap();
         assert!(layout.standalone_bytes().unwrap() > 0);

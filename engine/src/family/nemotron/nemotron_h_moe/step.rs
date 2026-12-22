@@ -511,7 +511,9 @@ impl Step {
         };
 
         let BlockState::Mamba { conv, ssm } = &mut self.state.blocks[layer] else {
-            return Err(err(format!("block {layer} state kind mismatch (expected Mamba)")));
+            return Err(err(format!(
+                "block {layer} state kind mismatch (expected Mamba)"
+            )));
         };
         let (out, next_conv, next_ssm) = mamba_block_forward_with_projector(
             norm_w,
@@ -607,10 +609,9 @@ impl Step {
             &format!("blk.{layer}.ffn_gate_inp.weight"),
             &[experts as u32, width as u32],
         )?;
-        let bias = self.weights.read_f32_tensor(
-            &format!("blk.{layer}.exp_probs_b.bias"),
-            &[experts as u32],
-        )?;
+        let bias = self
+            .weights
+            .read_f32_tensor(&format!("blk.{layer}.exp_probs_b.bias"), &[experts as u32])?;
         let cfg = MoeConfig {
             n_group: s.expert_group_count as u32,
             topk_group: s.expert_group_used_count as u32,
@@ -619,13 +620,8 @@ impl Step {
             routed_scaling_factor: s.routed_scaling_factor,
             eps: s.rms_eps,
         };
-        let selected = route_with_projector(
-            &normalized,
-            &router_w,
-            &bias,
-            cfg,
-            &mut self.projector,
-        )?;
+        let selected =
+            route_with_projector(&normalized, &router_w, &bias, cfg, &mut self.projector)?;
 
         // Read only the selected routed experts (never dequantizes unselected experts).
         let mut loaded = Vec::with_capacity(selected[0].len());
@@ -694,9 +690,10 @@ impl Step {
             .read_f32_tensor("output_norm.weight", &[s.hidden_size as u32])?;
         let normed = rms_norm(hidden, &out_norm, s.rms_eps)?;
         let normed_vals = tensor_to_f32(&normed)?;
-        let lm_head = self
-            .weights
-            .read_f32_tensor("output.weight", &[s.vocab_size as u32, s.hidden_size as u32])?;
+        let lm_head = self.weights.read_f32_tensor(
+            "output.weight",
+            &[s.vocab_size as u32, s.hidden_size as u32],
+        )?;
         project_rows(
             &mut self.projector,
             &lm_head,
@@ -880,7 +877,10 @@ pub(super) mod tests {
             kv_u32("nemotron_h_moe.expert_used_count", 2),
             kv_u32("nemotron_h_moe.expert_group_count", 1),
             kv_u32("nemotron_h_moe.expert_group_used_count", 1),
-            kv_u32("nemotron_h_moe.expert_feed_forward_length", moe_inter as u32),
+            kv_u32(
+                "nemotron_h_moe.expert_feed_forward_length",
+                moe_inter as u32,
+            ),
             kv_u32(
                 "nemotron_h_moe.expert_shared_feed_forward_length",
                 sh_inter as u32,
@@ -888,8 +888,14 @@ pub(super) mod tests {
             kv_u32("nemotron_h_moe.expert_shared_count", 1),
             kv_bool("nemotron_h_moe.expert_weights_norm", true),
             kv_f32("nemotron_h_moe.expert_weights_scale", 2.5),
-            kv_u32_arr("nemotron_h_moe.feed_forward_length", &[0, moe_inter as u32, 0]),
-            kv_u32_arr("nemotron_h_moe.attention.head_count_kv", &[0, 0, kv_heads as u32]),
+            kv_u32_arr(
+                "nemotron_h_moe.feed_forward_length",
+                &[0, moe_inter as u32, 0],
+            ),
+            kv_u32_arr(
+                "nemotron_h_moe.attention.head_count_kv",
+                &[0, 0, kv_heads as u32],
+            ),
         ];
 
         let mut tensors: Vec<(&str, Vec<u64>, Vec<u8>)> = Vec::new();
@@ -897,44 +903,127 @@ pub(super) mod tests {
             let n: usize = dims.iter().map(|&d| d as usize).product();
             let mut bytes = Vec::with_capacity(n * 4);
             for i in 0..n {
-                let v = val_override.unwrap_or_else(|| {
-                    (((i as f32 + seed) * 0.137).sin()) * 0.05
-                });
+                let v = val_override.unwrap_or_else(|| (((i as f32 + seed) * 0.137).sin()) * 0.05);
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
             tensors.push((name, dims, bytes));
         };
 
-        add("token_embd.weight", vec![width as u64, vocab as u64], 1.0, None);
+        add(
+            "token_embd.weight",
+            vec![width as u64, vocab as u64],
+            1.0,
+            None,
+        );
         add("output_norm.weight", vec![width as u64], 0.0, Some(1.0));
         add("output.weight", vec![width as u64, vocab as u64], 2.0, None);
 
         // Block 0: Mamba
         add("blk.0.attn_norm.weight", vec![width as u64], 0.0, Some(1.0));
-        add("blk.0.ssm_in.weight", vec![width as u64, ssm_in_dim as u64], 3.0, None);
-        add("blk.0.ssm_out.weight", vec![ssm_inner as u64, width as u64], 4.0, None);
-        add("blk.0.ssm_conv1d.weight", vec![ssm_kernel as u64, conv_dim as u64], 5.0, None);
-        add("blk.0.ssm_conv1d.bias", vec![conv_dim as u64], 0.0, Some(0.01));
-        add("blk.0.ssm_a", vec![1, ssm_heads as u64], 0.0, Some(ssm_a_val));
+        add(
+            "blk.0.ssm_in.weight",
+            vec![width as u64, ssm_in_dim as u64],
+            3.0,
+            None,
+        );
+        add(
+            "blk.0.ssm_out.weight",
+            vec![ssm_inner as u64, width as u64],
+            4.0,
+            None,
+        );
+        add(
+            "blk.0.ssm_conv1d.weight",
+            vec![ssm_kernel as u64, conv_dim as u64],
+            5.0,
+            None,
+        );
+        add(
+            "blk.0.ssm_conv1d.bias",
+            vec![conv_dim as u64],
+            0.0,
+            Some(0.01),
+        );
+        add(
+            "blk.0.ssm_a",
+            vec![1, ssm_heads as u64],
+            0.0,
+            Some(ssm_a_val),
+        );
         add("blk.0.ssm_d", vec![1, ssm_heads as u64], 0.0, Some(0.5));
         add("blk.0.ssm_dt.bias", vec![ssm_heads as u64], 0.0, Some(0.1));
-        add("blk.0.ssm_norm.weight", vec![(ssm_inner / ssm_groups) as u64, ssm_groups as u64], 0.0, Some(1.0));
+        add(
+            "blk.0.ssm_norm.weight",
+            vec![(ssm_inner / ssm_groups) as u64, ssm_groups as u64],
+            0.0,
+            Some(1.0),
+        );
 
         // Block 1: MoE
         add("blk.1.attn_norm.weight", vec![width as u64], 0.0, Some(1.0));
-        add("blk.1.ffn_gate_inp.weight", vec![width as u64, experts as u64], 6.0, None);
-        add("blk.1.exp_probs_b.bias", vec![experts as u64], 0.0, Some(0.0));
-        add("blk.1.ffn_up_exps.weight", vec![width as u64, moe_inter as u64, experts as u64], 7.0, None);
-        add("blk.1.ffn_down_exps.weight", vec![moe_inter as u64, width as u64, experts as u64], 8.0, None);
-        add("blk.1.ffn_up_shexp.weight", vec![width as u64, sh_inter as u64], 9.0, None);
-        add("blk.1.ffn_down_shexp.weight", vec![sh_inter as u64, width as u64], 10.0, None);
+        add(
+            "blk.1.ffn_gate_inp.weight",
+            vec![width as u64, experts as u64],
+            6.0,
+            None,
+        );
+        add(
+            "blk.1.exp_probs_b.bias",
+            vec![experts as u64],
+            0.0,
+            Some(0.0),
+        );
+        add(
+            "blk.1.ffn_up_exps.weight",
+            vec![width as u64, moe_inter as u64, experts as u64],
+            7.0,
+            None,
+        );
+        add(
+            "blk.1.ffn_down_exps.weight",
+            vec![moe_inter as u64, width as u64, experts as u64],
+            8.0,
+            None,
+        );
+        add(
+            "blk.1.ffn_up_shexp.weight",
+            vec![width as u64, sh_inter as u64],
+            9.0,
+            None,
+        );
+        add(
+            "blk.1.ffn_down_shexp.weight",
+            vec![sh_inter as u64, width as u64],
+            10.0,
+            None,
+        );
 
         // Block 2: Attention (NoPE GQA)
         add("blk.2.attn_norm.weight", vec![width as u64], 0.0, Some(1.0));
-        add("blk.2.attn_q.weight", vec![width as u64, q_dim as u64], 11.0, None);
-        add("blk.2.attn_k.weight", vec![width as u64, kv_dim as u64], 12.0, None);
-        add("blk.2.attn_v.weight", vec![width as u64, kv_dim as u64], 13.0, None);
-        add("blk.2.attn_output.weight", vec![q_dim as u64, width as u64], 14.0, None);
+        add(
+            "blk.2.attn_q.weight",
+            vec![width as u64, q_dim as u64],
+            11.0,
+            None,
+        );
+        add(
+            "blk.2.attn_k.weight",
+            vec![width as u64, kv_dim as u64],
+            12.0,
+            None,
+        );
+        add(
+            "blk.2.attn_v.weight",
+            vec![width as u64, kv_dim as u64],
+            13.0,
+            None,
+        );
+        add(
+            "blk.2.attn_output.weight",
+            vec![q_dim as u64, width as u64],
+            14.0,
+            None,
+        );
 
         let mut out = Vec::new();
         out.extend(b"GGUF");
