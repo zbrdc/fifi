@@ -408,7 +408,9 @@ impl Alloc for OnMetal<'_> {
     }
 
     fn zeroed(&self, bytes: usize) -> Result<MetalBuffer, EngError> {
-        self.0.upload(&vec![0u8; bytes])
+        // `inference_metal_buffer_new` zero-fills newly allocated shared Metal buffers
+        // via `std::memset`, so `allocate` avoids a second heap buffer, zero-fill, and copy.
+        self.0.allocate(bytes)
     }
 }
 

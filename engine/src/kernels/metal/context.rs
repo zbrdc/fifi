@@ -163,7 +163,8 @@ impl MetalContext {
         self.shared.live_buffers.load(Ordering::Acquire)
     }
 
-    /// A new unwritten buffer of `bytes` bytes on the device.
+    /// A new zero-initialized buffer of `bytes` bytes on the device
+    /// (`inference_metal_buffer_new` zeroes the full allocation with `std::memset`).
     pub(crate) fn allocate(&self, bytes: usize) -> Result<DeviceBuffer, EngError> {
         if bytes == 0 {
             return Err(EngError::BadRequest(
