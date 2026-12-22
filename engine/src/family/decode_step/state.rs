@@ -710,14 +710,13 @@ impl ResidentState {
         self.book.revalidate(tokens, prefill_status)
     }
 
-    /// Zeroes the prefill status word: a 4-byte `write_at` of `Word::PrefillStatus`, ordered on
-    /// `stream` behind the work already queued there. Called at chunk open, right after
-    /// `begin_prefill`: the stream is drained at a chunk boundary (the previous chunk ended with
-    /// its status read), so the write queues behind nothing, and a bit left by an earlier chunk
-    /// cannot fail this one. Blocking like every `write_at` of this type. A failed write leaves the
-    /// state `PrefillOpen`, not poisoned: an open chunk already refuses decode, commit, export and
-    /// a new `begin_prefill`, `reset` accepts any health, and the driver poisons on any error of
-    /// the chunk body.
+    /// Zeroes the prefill status word via a 4-byte stream-ordered async `DeviceBuffer::zero_at`
+    /// (`cudaMemsetAsync`) of `Word::PrefillStatus`, ordered on `stream` behind any queued work.
+    /// Called at chunk open, right after `begin_prefill`: the stream is drained at a chunk boundary
+    /// (the previous chunk ended with its status read), so a bit left by an earlier chunk cannot
+    /// fail this one. A failed enqueue leaves the state `PrefillOpen`, not poisoned: an open chunk
+    /// already refuses decode, commit, export and a new `begin_prefill`, `reset` accepts any
+    /// health, and the driver poisons on any error of the chunk body.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "first caller: the chunked prefill driver")
@@ -725,8 +724,7 @@ impl ResidentState {
     pub(crate) fn clear_prefill_status(&self, stream: &DeviceStream) -> Result<(), EngError> {
         self.book
             .begin_prefill_word(stream.id(), "clear_prefill_status")?;
-        self.words
-            .write_at(stream, Word::PrefillStatus.offset(), &[0u8; 4])
+        self.words.zero_at(stream, Word::PrefillStatus.offset(), 4)
     }
 
     /// Reads the prefill status word after the chunk's work, once per chunk, at chunk close:

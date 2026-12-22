@@ -1,19 +1,21 @@
 //! The CUDA arena-fill and chunk-driver primitives of the chunked prefill, shared by every family
 //! that arenas prompt chunks (promoted from the first chunked family).
 //!
-//! [`zero_spans`] and [`ZERO_CHUNK`] are the one reused zero buffer of the arena fill;
-//! [`allocate_zeroed`] is the fill itself — one arena, a whole-arena scribble when the golden
-//! capture arm asks for it, then one zero fill. The family's test-only I/O counters ride along as
-//! [`ArenaHooks`] fn pointers, so no family name travels through here. [`PrefillStep`] is the
-//! family-neutral step the shared chunk loop plans and walks.
+//! [`allocate_zeroed`] creates one arena, optionally scribbles `0xA5` when the golden capture
+//! arm asks for it, and zeroes the whole allocation with one stream-ordered `DeviceBuffer::zero_at`
+//! (`cudaMemsetAsync`, zero host staging and zero PCIe transfers). [`zero_spans`] and
+//! [`ZERO_CHUNK`] remain for chunked-fill planning tests and the `scribble` sentinel path. The
+//! family's test-only I/O counters ride along as [`ArenaHooks`] fn pointers, so no family name
+//! travels through here. [`PrefillStep`] is the family-neutral step the shared chunk loop plans
+//! and walks.
 
 use crate::{
     EngError,
     kernels::cuda::{ArenaTensor, CudaContext, DeviceArena, DeviceStream},
 };
 
-/// The one reused zero buffer of the arena fill: about 8 MiB per synchronous `write_at`, 27-93
-/// spans for the 213.6-741 MiB arenas of the promoting ladder (`zero_spans`, ESTIMATE).
+/// Chunk size (`8 MiB`) retained for [`zero_spans`] planning tests and the golden-capture
+/// `0xA5` scribble path.
 pub(crate) const ZERO_CHUNK: usize = 8 << 20;
 
 /// The spans that cover `[0, total)` exactly once, each `1..=chunk` bytes long, contiguous
@@ -45,10 +47,11 @@ pub(crate) struct ArenaHooks {
 }
 
 /// Builds ONE device arena for `tensors` and zero-fills the WHOLE arena (the fixup range included)
-/// through one reused [`ZERO_CHUNK`] host buffer at every [`zero_spans`] span — 27-93 synchronous
-/// writes, about 9-78 ms, once per session. `scribble` (the golden capture arm) writes a 0xA5
-/// pattern over the whole fresh allocation first, so a span `zero_spans` misses cannot hide behind
-/// the allocator.
+/// with one stream-ordered async `DeviceBuffer::zero_at` (`cudaMemsetAsync`, zero host staging and
+/// zero PCIe transfers). `scribble` (the golden capture arm) writes a `0xA5` pattern over the whole
+/// fresh allocation first, so an unzeroed byte cannot hide behind the allocator. When
+/// `hooks.on_span_write` is set, it fires once for the single whole-arena fill so tests exercise
+/// the exact production path.
 pub(crate) fn allocate_zeroed(
     ctx: &CudaContext,
     stream: &DeviceStream,
@@ -72,12 +75,9 @@ pub(crate) fn allocate_zeroed(
             at += len;
         }
     }
-    let zeros = vec![0u8; ZERO_CHUNK.min(arena.bytes())];
-    for (at, len) in zero_spans(arena.bytes(), ZERO_CHUNK)? {
-        arena.buffer().write_at(stream, at, &zeros[..len])?;
-        if let Some(on_span_write) = hooks.on_span_write {
-            on_span_write();
-        }
+    arena.buffer().zero_at(stream, 0, arena.bytes())?;
+    if let Some(on_span_write) = hooks.on_span_write {
+        on_span_write();
     }
     Ok(arena)
 }

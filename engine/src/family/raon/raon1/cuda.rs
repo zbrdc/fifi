@@ -823,7 +823,7 @@ impl Raon1Device {
         let planned_tier_plan = Some(tier_plan);
         crate::family::mem::alloc_sampler::sample("raon1_state");
         let params = ctx.allocate(STEP_PARAMS_BYTES)?;
-        params.write_at(&stream, 0, &[0u8; STEP_PARAMS_BYTES])?;
+        params.zero_at(&stream, 0, STEP_PARAMS_BYTES)?;
         crate::family::mem::alloc_sampler::sample("raon1_tail_before");
         let mut tail = Tail::open_chunks(
             &ctx,
@@ -1304,7 +1304,7 @@ impl Raon1Device {
             &state_layout(&self.layers, cells)?,
         )?;
         let params = self.ctx.allocate(STEP_PARAMS_BYTES)?;
-        params.write_at(&self.stream, 0, &[0u8; STEP_PARAMS_BYTES])?;
+        params.zero_at(&self.stream, 0, STEP_PARAMS_BYTES)?;
         Ok(Raon1Part {
             replays: PairedReplay::default(),
             graph_generation: self.expert_generation,

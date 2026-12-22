@@ -659,8 +659,8 @@ impl<'a> FlashStep<'a> {
     }
 
     /// Zeroes the persistent state (the recurrent states, the rings, the caches) and clears the
-    /// poison: a new sequence. The device has no memset wrapper yet, so the zeros go over in chunks
-    /// of 16 MiB; a state of 6 GiB (a 262,144-position context) takes about half a second.
+    /// poison: a new sequence. Uses stream-ordered device-side `cudaMemsetAsync` via
+    /// `DeviceBuffer::zero_at` with zero host staging and zero PCIe transfers.
     ///
     /// With the prefix-resume switch armed, only the fixed state is zeroed (the recurrent
     /// states, the conv rings, the PLE ring, the words and the raw-key ring): the QSA planes and

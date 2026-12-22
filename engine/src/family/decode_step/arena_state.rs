@@ -521,15 +521,15 @@ impl ArenaStatePlan {
     }
 
     /// Zeroes either only non-position fixed slots (`fixed_only = true`, leaving position planes in
-    /// place under the valid length) or the entire arena (`fixed_only = false`) in 16 MiB chunks.
+    /// place under the valid length) or the entire arena (`fixed_only = false`) via coalesced
+    /// stream-ordered device-side `cudaMemsetAsync` fills (`DeviceBuffer::zero_at`).
     pub(crate) fn reset_arena(
         &self,
         arena: &DeviceArena,
         stream: &DeviceStream,
         fixed_only: bool,
     ) -> Result<(), EngError> {
-        let zeros = vec![0u8; 1 << 24];
-        let ranges: Vec<(usize, usize)> = if fixed_only {
+        let raw_ranges: Vec<(usize, usize)> = if fixed_only {
             self.slots
                 .iter()
                 .filter(|&&(slot, _)| !slot.is_position_state())
@@ -538,14 +538,8 @@ impl ArenaStatePlan {
         } else {
             vec![(0, arena.bytes())]
         };
-        for (start, bytes) in ranges {
-            let mut at = start;
-            let end = start.checked_add(bytes).ok_or_else(overflow)?;
-            while at < end {
-                let len = zeros.len().min(end - at);
-                arena.buffer().write_at(stream, at, &zeros[..len])?;
-                at += len;
-            }
+        for (start, bytes) in coalesce_zero_ranges(raw_ranges)? {
+            arena.buffer().zero_at(stream, start, bytes)?;
         }
         Ok(())
     }
@@ -895,4 +889,61 @@ mod int8g32_device_tests {
             "Int8G32 snapshot must not import into an F32 arena"
         );
     }
+}
+
+#[cfg(test)]
+mod zero_range_tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_zero_ranges_skips_empty_and_merges_contiguous_spans() {
+        assert_eq!(coalesce_zero_ranges([]).expect("empty"), vec![]);
+        assert_eq!(
+            coalesce_zero_ranges([(8, 0), (0, 0)]).expect("zero-len"),
+            vec![]
+        );
+        assert_eq!(
+            coalesce_zero_ranges([(64, 16), (0, 32), (32, 32), (16, 8), (128, 12)])
+                .expect("merged"),
+            vec![(0, 80), (128, 12)]
+        );
+        assert_eq!(
+            coalesce_zero_ranges([(16, 16), (16, 16)]).expect("duplicate"),
+            vec![(16, 16)]
+        );
+        assert_eq!(
+            coalesce_zero_ranges([(0, 16), (256, 16)]).expect("gapped"),
+            vec![(0, 16), (256, 16)]
+        );
+        assert!(coalesce_zero_ranges([(usize::MAX - 4, 16)]).is_err());
+        assert!(coalesce_zero_ranges([(usize::MAX, 1)]).is_err());
+    }
+}
+
+fn coalesce_zero_ranges(
+    ranges: impl IntoIterator<Item = (usize, usize)>,
+) -> Result<Vec<(usize, usize)>, EngError> {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for (start, bytes) in ranges {
+        if bytes == 0 {
+            continue;
+        }
+        let end = start.checked_add(bytes).ok_or_else(overflow)?;
+        spans.push((start, end));
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            merged.push((start, end));
+        }
+    }
+    Ok(merged
+        .into_iter()
+        .map(|(start, end)| (start, end - start))
+        .collect())
 }

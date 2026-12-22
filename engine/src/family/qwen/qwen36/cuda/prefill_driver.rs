@@ -609,11 +609,11 @@ pub(super) struct PrefillArena {
 
 impl PrefillArena {
     /// Builds and zero-fills the arena of `m_sess` rows: the tensor list, ONE device arena for it,
-    /// the WHOLE arena (the fixup range included) zeroed through one reused [`ZERO_CHUNK`] host
-    /// buffer at every [`zero_spans`] span — 27-93 synchronous writes, about 9-78 ms, once per
-    /// session — and then the `part` buffer at [`CPF_ATTN_PART_CAP`], which is NOT zero-filled (the
-    /// attention kernel writes what it reads). `part` is allocated last, so any refusal drops the
-    /// whole partly built arena before it returns.
+    /// the WHOLE arena (the fixup range included) zeroed via a single stream-ordered
+    /// `DeviceBuffer::zero_at` (`cudaMemsetAsync`, zero host staging), and then the `part` buffer
+    /// at [`CPF_ATTN_PART_CAP`], which is NOT zero-filled (the attention kernel writes what it
+    /// reads). `part` is allocated last, so any refusal drops the whole partly built arena before
+    /// it returns.
     pub(super) fn allocate(
         ctx: &CudaContext,
         stream: &DeviceStream,

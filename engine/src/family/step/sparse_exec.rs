@@ -1009,7 +1009,7 @@ impl SparseExec {
         &self,
         stream: &crate::kernels::cuda::DeviceStream,
     ) -> Result<(), EngError> {
-        self.status.write_at(stream, 0, &[0u8; 4])
+        self.status.zero_at(stream, 0, 4)
     }
 
     /// Stream-ordered blocking read of the chain status word to detect post-launch refusal.
