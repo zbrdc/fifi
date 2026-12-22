@@ -78,6 +78,7 @@ inline bool gemm_dq_weight_evict_first_enabled() {
     }
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void)cudaGetLastError();
         return false;
     }
     static int sm86_cache[64] = {
@@ -88,11 +89,16 @@ inline bool gemm_dq_weight_evict_first_enabled() {
     };
     int cached = __atomic_load_n(&sm86_cache[dev], __ATOMIC_RELAXED);
     if (cached < 0) {
-        int major = 0, minor = 0;
+        int major = 0, minor = 0, integrated = 0;
         const bool ok =
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
-        cached = (ok && major == 8 && minor == 6) ? 1 : 0;
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess;
+        if (!ok) {
+            (void)cudaGetLastError();
+            return false;
+        }
+        cached = (major == 8 && minor == 6 && integrated == 0) ? 1 : 0;
         __atomic_store_n(&sm86_cache[dev], cached, __ATOMIC_RELAXED);
     }
     return cached == 1;
