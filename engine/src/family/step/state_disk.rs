@@ -2384,6 +2384,155 @@ pub(crate) fn plan_snapshot_slab(
     Ok((total_bytes, fixed_bytes, planes))
 }
 
+/// Pushes one or two disjoint `(slab_offset, &mut [u8])` destination slices covering a canonical
+/// plane (`rows` rows of `row_bytes` bytes at `slab_start`, logical start `first_logical_pos`)
+/// into a unified-memory Metal linear buffer or modulo-`physical_rows` ring buffer.
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_metal_plane_targets<'a>(
+    targets: &mut Vec<crate::family::kv_disk::SlabTarget<'a>>,
+    buf: &'a mut crate::kernels::metal::DeviceBuffer,
+    physical_rows: usize,
+    is_ring: bool,
+    slab_start: usize,
+    first_logical_pos: usize,
+    rows: usize,
+    row_bytes: usize,
+) -> Result<(), EngError> {
+    if rows == 0 {
+        return Ok(());
+    }
+    let plane_len = rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| EngError::MemoryPlan("metal direct restore plane bytes overflow".into()))?;
+    if !is_ring {
+        let off = first_logical_pos
+            .checked_mul(row_bytes)
+            .ok_or_else(|| EngError::MemoryPlan("metal direct restore offset overflow".into()))?;
+        targets.push((slab_start, buf.range_bytes_mut(off, plane_len)?));
+        return Ok(());
+    }
+    if physical_rows == 0 || rows > physical_rows {
+        return Err(EngError::BadRequest(format!(
+            "metal direct restore: rows {rows} exceeds ring capacity {physical_rows}"
+        )));
+    }
+    let start_cell = first_logical_pos % physical_rows;
+    let first_run = rows.min(physical_rows - start_cell);
+    let rem = rows - first_run;
+    let first_bytes = first_run * row_bytes;
+    if rem == 0 {
+        targets.push((
+            slab_start,
+            buf.range_bytes_mut(start_cell * row_bytes, first_bytes)?,
+        ));
+    } else {
+        let ring_bytes = physical_rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| EngError::MemoryPlan("metal direct restore ring overflow".into()))?;
+        let full = buf.range_bytes_mut(0, ring_bytes)?;
+        let (head, tail) = full.split_at_mut(start_cell * row_bytes);
+        targets.push((slab_start, &mut tail[..first_bytes]));
+        targets.push((slab_start + first_bytes, &mut head[..rem * row_bytes]));
+    }
+    Ok(())
+}
+
+/// Direct unified-memory Metal ring target: `(k_buf, v_buf, capacity_rows, row_bytes)`.
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) type MetalRingTarget<'a> = (
+    &'a mut crate::kernels::metal::DeviceBuffer,
+    &'a mut crate::kernels::metal::DeviceBuffer,
+    usize,
+    usize,
+);
+
+/// Reads canonical row-major K/V planes and leading fixed bytes directly into unified-memory
+/// Metal ring buffers via disjoint `(slab_offset, &mut [u8])` slices. Returns `Ok(Some(fixed))`
+/// on success, `Ok(None)` to fall back to chunked streaming, or `Err(removed)` if `read` fails.
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn direct_restore_metal_rings(
+    rings: Vec<MetalRingTarget<'_>>,
+    shape: &SnapshotShape,
+    positions: usize,
+    read: &mut dyn FnMut(
+        &mut [crate::family::kv_disk::SlabTarget<'_>],
+    ) -> std::result::Result<(), bool>,
+) -> std::result::Result<Option<Vec<u8>>, bool> {
+    if shape.extra_fixed.is_some()
+        || shape.record.is_some_and(|n| n > 0)
+        || shape.visits.iter().any(|v| v.indexer.is_some())
+    {
+        return Ok(None);
+    }
+    let Ok((total_bytes, fixed_bytes, planes)) = plan_snapshot_slab(shape, positions) else {
+        return Ok(None);
+    };
+    if fixed_bytes != shape.ring.unwrap_or(0)
+        || rings.is_empty()
+        || rings.len() != shape.visits.len()
+    {
+        return Ok(None);
+    }
+    let mut by_slot = vec![(None, None); rings.len()];
+    for span in planes {
+        let Some(entry) = by_slot.get_mut(span.visit_slot) else {
+            return Ok(None);
+        };
+        if span.is_value {
+            if entry.1.replace(span).is_some() {
+                return Ok(None);
+            }
+        } else if entry.0.replace(span).is_some() {
+            return Ok(None);
+        }
+    }
+    let Ok(mut fixed_buf) =
+        crate::family::kv_disk::alloc_zeroed_bytes("direct metal ring fixed state", fixed_bytes)
+    else {
+        return Ok(None);
+    };
+    let mut targets: Vec<crate::family::kv_disk::SlabTarget<'_>> =
+        Vec::with_capacity(1 + rings.len() * 4);
+    if fixed_bytes > 0 {
+        targets.push((0, fixed_buf.as_mut_slice()));
+    }
+    let mut covered = fixed_bytes;
+    for ((k_buf, v_buf, capacity, row_bytes), (k_span, v_span)) in rings.into_iter().zip(by_slot) {
+        for (buf, span_opt) in [(k_buf, k_span), (v_buf, v_span)] {
+            let Some(span) = span_opt else {
+                continue;
+            };
+            let plane_len = span.slab_end.saturating_sub(span.slab_start);
+            if row_bytes == 0 || span.row_bytes != row_bytes || !plane_len.is_multiple_of(row_bytes)
+            {
+                return Ok(None);
+            }
+            let rows = plane_len / row_bytes;
+            if push_metal_plane_targets(
+                &mut targets,
+                buf,
+                capacity,
+                true,
+                span.slab_start,
+                span.first_logical_pos,
+                rows,
+                row_bytes,
+            )
+            .is_err()
+            {
+                return Ok(None);
+            }
+            covered = covered.saturating_add(plane_len);
+        }
+    }
+    if covered != total_bytes {
+        return Ok(None);
+    }
+    read(&mut targets)?;
+    Ok(Some(fixed_buf))
+}
+
 /// Packs `fixed_bytes` followed by each visit's native row-major K and optional V plane into one
 /// canonical [`StateSnapshot`] without F32 expansion.
 #[cfg_attr(

@@ -1471,44 +1471,19 @@ impl MetalStepRunner {
                     if rows == 0 {
                         continue;
                     }
-                    if spec.sliding.is_none() {
-                        let Some(off) = span.first_logical_pos.checked_mul(span.row_bytes) else {
-                            return Ok(false);
-                        };
-                        let Ok(slice) = buf.range_bytes_mut(off, plane_len) else {
-                            return Ok(false);
-                        };
-                        targets.push((span.slab_start, slice));
-                    } else {
-                        if spec.physical_rows == 0 || rows > spec.physical_rows {
-                            return Ok(false);
-                        }
-                        let start_cell = span.first_logical_pos % spec.physical_rows;
-                        let first_run = rows.min(spec.physical_rows - start_cell);
-                        let rem = rows - first_run;
-                        let first_bytes = first_run * span.row_bytes;
-                        if rem == 0 {
-                            let Ok(slice) =
-                                buf.range_bytes_mut(start_cell * span.row_bytes, first_bytes)
-                            else {
-                                return Ok(false);
-                            };
-                            targets.push((span.slab_start, slice));
-                        } else {
-                            let Some(ring_bytes) = spec.physical_rows.checked_mul(span.row_bytes)
-                            else {
-                                return Ok(false);
-                            };
-                            let Ok(full) = buf.range_bytes_mut(0, ring_bytes) else {
-                                return Ok(false);
-                            };
-                            let (head, tail) = full.split_at_mut(start_cell * span.row_bytes);
-                            targets.push((span.slab_start, &mut tail[..first_bytes]));
-                            targets.push((
-                                span.slab_start + first_bytes,
-                                &mut head[..rem * span.row_bytes],
-                            ));
-                        }
+                    if super::state_disk::push_metal_plane_targets(
+                        &mut targets,
+                        buf,
+                        spec.physical_rows,
+                        spec.sliding.is_some(),
+                        span.slab_start,
+                        span.first_logical_pos,
+                        rows,
+                        span.row_bytes,
+                    )
+                    .is_err()
+                    {
+                        return Ok(false);
                     }
                     covered = covered.saturating_add(plane_len);
                 }

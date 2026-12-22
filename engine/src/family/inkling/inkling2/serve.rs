@@ -857,6 +857,20 @@ impl TokenStepper for CpuForward {
         self.abort_device_streaming_restore();
     }
 
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    fn try_direct_streaming_restore(
+        &mut self,
+        positions: usize,
+        read: &mut dyn FnMut(
+            &mut [crate::family::kv_disk::SlabTarget<'_>],
+        ) -> std::result::Result<(), bool>,
+    ) -> std::result::Result<bool, bool> {
+        self.try_direct_device_streaming_restore(positions, read)
+    }
+
     fn export_snapshot(&mut self) -> Result<Option<StateSnapshot>, EngError> {
         let Some(shape) = self.serve.as_ref().map(|s| s.snapshot_shape.clone()) else {
             return Ok(None);

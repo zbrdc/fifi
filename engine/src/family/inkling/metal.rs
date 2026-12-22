@@ -1477,6 +1477,22 @@ impl MetalSafetensorsProjection {
         Ok(())
     }
 
+    /// Reads canonical row-major K/V planes and leading fixed conv bytes directly into
+    /// `self.rel_rings` unified-memory Metal buffers via shared `direct_restore_metal_rings`.
+    pub(crate) fn try_direct_streaming_restore_relative_rings(
+        &self,
+        shape: &crate::family::step::snapshot::SnapshotShape,
+        positions: usize,
+        read: &mut dyn FnMut(
+            &mut [crate::family::kv_disk::SlabTarget<'_>],
+        ) -> std::result::Result<(), bool>,
+    ) -> std::result::Result<Option<Vec<u8>>, bool> {
+        let Ok(mut rings) = self.rel_rings.try_borrow_mut() else {
+            return Ok(None);
+        };
+        try_direct_restore_relative_rings_slice(&mut rings, shape, positions, read)
+    }
+
     /// Reads the active K and V rows (`min(position, capacity)`) for `visit_slot` from the
     /// persistent Metal relative-attention rings (`F32`, `F16`, or `Int8`), returning
     /// `(keys, values)` in canonical newest-first order widened to `f32`.
@@ -3010,6 +3026,25 @@ pub(crate) fn map_relative_kv_format(
     }
 }
 
+/// Delegates `rings` to shared `state_disk::direct_restore_metal_rings`.
+fn try_direct_restore_relative_rings_slice(
+    rings: &mut [RelativeRing],
+    shape: &crate::family::step::snapshot::SnapshotShape,
+    positions: usize,
+    read: &mut dyn FnMut(
+        &mut [crate::family::kv_disk::SlabTarget<'_>],
+    ) -> std::result::Result<(), bool>,
+) -> std::result::Result<Option<Vec<u8>>, bool> {
+    let targets = rings
+        .iter_mut()
+        .map(|r| {
+            let row_bytes = r.shape.kv_heads * r.shape.format.head_bytes();
+            (&mut r.k_cache, &mut r.v_cache, r.shape.capacity, row_bytes)
+        })
+        .collect();
+    crate::family::step::state_disk::direct_restore_metal_rings(targets, shape, positions, read)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3436,6 +3471,160 @@ mod tests {
                     "fmt={fmt:?} pos={position}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn metal_direct_streaming_restore_relative_rings_wrapped_f16_and_int8_gpu() {
+        use crate::family::kv_format::{KvFormat, KvRowShape};
+        use crate::family::step::snapshot::{
+            SnapshotShape, VisitSnapshotShape, WindowSnapshotSpec,
+        };
+        use crate::kernels::metal::RelativeKvFormat;
+
+        let ctx = MetalContext::new().expect("Metal context");
+        let capacity = 64usize;
+        let kv_heads = 4usize;
+        let head_dim = crate::kernels::metal::RELATIVE_HEAD_DIM as u64;
+        let base_live = ctx.live_bytes();
+
+        let make_ring = |format: RelativeKvFormat| {
+            let row_bytes = kv_heads * format.head_bytes();
+            let ring_bytes = capacity * row_bytes;
+            RelativeRing {
+                shape: RelativeAttentionShape {
+                    query_heads: kv_heads,
+                    kv_heads,
+                    relative_dims: 32,
+                    relative_extent: capacity,
+                    capacity,
+                    format,
+                },
+                k_cache: ctx.allocate(ring_bytes).expect("k_cache"),
+                v_cache: ctx.allocate(ring_bytes).expect("v_cache"),
+            }
+        };
+
+        let mut rings = vec![
+            make_ring(RelativeKvFormat::F16),
+            make_ring(RelativeKvFormat::Int8),
+        ];
+        let live_with_rings = ctx.live_bytes();
+        assert!(live_with_rings > base_live);
+
+        let f16_fmt = KvFormat::F16;
+        let int8_fmt = KvFormat::Int8 {
+            group: 32,
+            scale_bytes: 2,
+        };
+        let row_shape = KvRowShape {
+            heads_kv: kv_heads as u64,
+            head_dim,
+        };
+        let window = Some(WindowSnapshotSpec {
+            window: capacity,
+            rollback_slack: 0,
+        });
+        let fixed_len = 128usize;
+        let shape = SnapshotShape::from_visits(
+            Some(fixed_len),
+            None,
+            vec![
+                VisitSnapshotShape {
+                    row_shape,
+                    k_format: f16_fmt,
+                    v_format: Some(f16_fmt),
+                    window,
+                    indexer: None,
+                },
+                VisitSnapshotShape {
+                    row_shape,
+                    k_format: int8_fmt,
+                    v_format: Some(int8_fmt),
+                    window,
+                    indexer: None,
+                },
+            ],
+        );
+
+        // `positions = 95` with `capacity = 64` starts at `31` and wraps `33 + 31` rows.
+        let positions = 95usize;
+        let (total_bytes, fixed_bytes, planes) =
+            crate::family::step::state_disk::plan_snapshot_slab(&shape, positions)
+                .expect("plan slab");
+        assert_eq!(fixed_bytes, fixed_len);
+        let slab: Vec<u8> = (0..total_bytes)
+            .map(|i: usize| ((i.wrapping_mul(67) ^ (i >> 7).wrapping_mul(41)) & 0xFF) as u8)
+            .collect();
+
+        // Fallback cases return Ok(None) without invoking `read`.
+        let mut bad_shape = shape.clone();
+        bad_shape.extra_fixed = Some(16);
+        assert_eq!(
+            try_direct_restore_relative_rings_slice(&mut rings, &bad_shape, positions, &mut |_| {
+                panic!("read must not run on fallback shape")
+            }),
+            Ok(None)
+        );
+        let mut mismatch_shape = shape.clone();
+        mismatch_shape.visits[0].k_format = int8_fmt;
+        assert_eq!(
+            try_direct_restore_relative_rings_slice(
+                &mut rings,
+                &mismatch_shape,
+                positions,
+                &mut |_| panic!("read must not run on row_bytes mismatch")
+            ),
+            Ok(None)
+        );
+
+        // Read errors propagate cleanly without allocating new Metal buffers.
+        assert_eq!(
+            try_direct_restore_relative_rings_slice(&mut rings, &shape, positions, &mut |_| {
+                Err(true)
+            }),
+            Err(true)
+        );
+        assert_eq!(ctx.live_bytes(), live_with_rings);
+
+        // Full wrapped restore writes fixed bytes and both F16/Int8 rings bit-for-bit.
+        let conv_buf = try_direct_restore_relative_rings_slice(
+            &mut rings,
+            &shape,
+            positions,
+            &mut |targets| {
+                for (slab_start, dst) in targets.iter_mut() {
+                    let len = dst.len();
+                    dst.copy_from_slice(&slab[*slab_start..*slab_start + len]);
+                }
+                Ok(())
+            },
+        )
+        .expect("direct restore ok")
+        .expect("direct restore active");
+        assert_eq!(conv_buf.as_slice(), &slab[..fixed_len]);
+        assert_eq!(ctx.live_bytes(), live_with_rings);
+
+        let oldest = positions - capacity;
+        assert_eq!(oldest % capacity, 31);
+        for span in planes {
+            let ring = &rings[span.visit_slot];
+            let buf = if span.is_value {
+                &ring.v_cache
+            } else {
+                &ring.k_cache
+            };
+            let rows = (span.slab_end - span.slab_start) / span.row_bytes;
+            let start_slot = span.first_logical_pos % capacity;
+            let first_rows = rows.min(capacity - start_slot);
+            let rem_rows = rows - first_rows;
+            assert!(rem_rows > 0, "expected wrapped ring split");
+            let first_bytes = first_rows * span.row_bytes;
+            let mut got = buf
+                .read(start_slot * span.row_bytes, first_bytes)
+                .expect("read head");
+            got.extend_from_slice(&buf.read(0, rem_rows * span.row_bytes).expect("read wrap"));
+            assert_eq!(got.as_slice(), &slab[span.slab_start..span.slab_end]);
         }
     }
 }

@@ -2031,6 +2031,56 @@ impl CpuForward {
         self.reset();
     }
 
+    /// Reads a verified disk checkpoint directly into Metal relative-attention rings via
+    /// disjoint `(slab_offset, &mut [u8])` slices, bypassing `RowStreamingReassembler` and
+    /// `DeviceBuffer::write` copies. Returns `Ok(false)` on non-Metal backends or fallback shapes.
+    #[cfg(any(
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"),
+        all(feature = "native-cuda", target_os = "linux")
+    ))]
+    pub(super) fn try_direct_device_streaming_restore(
+        &mut self,
+        positions: usize,
+        read: &mut dyn FnMut(
+            &mut [crate::family::kv_disk::SlabTarget<'_>],
+        ) -> std::result::Result<(), bool>,
+    ) -> std::result::Result<bool, bool> {
+        #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+        {
+            let Some(shape) = self.serve.as_ref().map(|s| s.snapshot_shape.clone()) else {
+                return Ok(false);
+            };
+            if self.device_streaming_restore.is_some() || positions > self.context {
+                return Ok(false);
+            }
+            let Ok(metal) = self.metal_relative_ref() else {
+                return Ok(false);
+            };
+            match metal.try_direct_streaming_restore_relative_rings(&shape, positions, read) {
+                Ok(Some(conv_buf)) => {
+                    if self
+                        .commit_device_restore(positions, &conv_buf, false)
+                        .is_err()
+                    {
+                        self.abort_device_streaming_restore();
+                        return Err(false);
+                    }
+                    Ok(true)
+                }
+                Ok(None) => Ok(false),
+                Err(removed) => {
+                    self.abort_device_streaming_restore();
+                    Err(removed)
+                }
+            }
+        }
+        #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
+        {
+            let _ = (positions, read);
+            Ok(false)
+        }
+    }
+
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     pub(super) fn restore_metal(&mut self, saved: &PrefixState) -> Result<(), EngError> {
         self.restore(saved);
