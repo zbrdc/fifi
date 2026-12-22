@@ -957,7 +957,10 @@ impl MetalStepDerived {
             return Ok(Self::disabled());
         }
         let max_ws = ctx.recommended_max_working_set_size().unwrap_or(2 << 30);
-        let quota_bytes = (max_ws / 2).clamp(64 << 20, 2 << 30);
+        let quota_bytes = (max_ws / 2).min(2 << 30);
+        if quota_bytes == 0 {
+            return Ok(Self::disabled());
+        }
         let quota = Arc::new(Quota::new(0, quota_bytes));
         let cfg = DerivedRuntimeConfig::default_k4v4_qcov(quota_bytes);
         Ok(Self {
@@ -981,8 +984,27 @@ impl MetalStepDerived {
         }
     }
 
+    /// Drops sealed derived pages whose end row exceeds `committed_rows` (preserving valid prefix
+    /// pages across rewind or prefix overwrite).
+    pub(crate) fn truncate_to_committed(&mut self, committed_rows: usize) {
+        let Some(rt_rc) = &self.rt else {
+            return;
+        };
+        let mut rt = rt_rc.borrow_mut();
+        let (sink_exact, chunk_rows) = (rt.cfg.sink_exact, rt.cfg.chunk_rows);
+        if chunk_rows == 0 || committed_rows < sink_exact.saturating_add(chunk_rows) {
+            rt.clear_tenant(None);
+            return;
+        }
+        let keep_pages = (committed_rows - sink_exact) / chunk_rows;
+        for slot in rt.slots.values_mut() {
+            slot.truncate_to_sealed_pages(keep_pages);
+        }
+    }
+
     /// Seals every complete `chunk_rows` page across eligible linear slots once `committed_rows`
-    /// positions have drained into `state`.
+    /// positions have drained into `state`. Early-returns before allocating any slot backing when
+    /// `committed_rows < sink_exact + chunk_rows`.
     pub(crate) fn seal_available(
         &self,
         ctx: &MetalContext,
@@ -994,6 +1016,9 @@ impl MetalStepDerived {
         };
         let mut rt = rt_rc.borrow_mut();
         let (sink_exact, chunk_rows) = (rt.cfg.sink_exact, rt.cfg.chunk_rows);
+        if committed_rows < sink_exact.saturating_add(chunk_rows) {
+            return Ok(());
+        }
         for info in &self.slots {
             let k_buf = state.key_buffer(info.slot)?;
             let Some(v_buf) = state.value_buffer(info.slot)? else {
@@ -1440,6 +1465,10 @@ mod tests {
         assert!(out.iter().all(|v| v.is_finite()));
 
         // Reset releases all derived backing charged to shared Quota.
+        step.truncate_to_committed(sink_exact + chunk_rows);
+        assert!(quota.used() > 0);
+        step.truncate_to_committed(sink_exact + chunk_rows - 1);
+        assert_eq!(quota.used(), 0);
         step.reset();
         assert_eq!(quota.used(), 0);
     }

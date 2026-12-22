@@ -1546,6 +1546,7 @@ impl MetalStepRunner {
         if let Some((_, scratch)) = &self.moe {
             scratch.status.write(0, &0u32.to_le_bytes())?;
         }
+        self.derived.reset();
         Ok(())
     }
 
@@ -1603,6 +1604,7 @@ impl MetalStepRunner {
         if let Some((_, scratch)) = &self.moe {
             scratch.status.write(0, &0u32.to_le_bytes())?;
         }
+        self.derived.truncate_to_committed(kept.rows);
         Ok(())
     }
 
@@ -1631,6 +1633,9 @@ impl MetalStepRunner {
 
     /// Feeds `tokens` starting at `p0` through the trunk in chunks of at most `max_chunk`,
     /// advancing recurrent and KV cache state without running the output head.
+    ///
+    /// Expects contiguous prefix-preserved positions `0..p0`; any derived KV pages covering rows
+    /// at or past `p0` are dropped before feeding.
     pub(crate) fn feed_tokens(&mut self, tokens: &[u32], p0: usize) -> Result<(), EngError> {
         if tokens.is_empty() {
             return Ok(());
@@ -1644,6 +1649,7 @@ impl MetalStepRunner {
                 self.family, self.cache_rows
             )));
         }
+        self.derived.truncate_to_committed(p0);
         let mut offset = 0usize;
         while offset < tokens.len() {
             let chunk = &tokens[offset..(offset + self.max_chunk).min(tokens.len())];
