@@ -470,6 +470,27 @@ fn spill_and_stop_picks_handle_duplicates_empty_scopes_and_mixed_chains() {
     ];
     assert_eq!(spill_picks(&entries, entries.len()), vec![2, 3, 4, 5]);
     assert_eq!(stop_picks(&entries), vec![5, 3, 2]);
+    let arc_keys: Vec<std::sync::Arc<[u32]>> = entries
+        .iter()
+        .map(|e| std::sync::Arc::from(e.key))
+        .collect();
+    let shared_entries: Vec<SharedStored<'_>> = entries
+        .iter()
+        .zip(&arc_keys)
+        .map(|(e, k)| SharedStored {
+            key: k,
+            tip: e.tip,
+            tenant_scope: e.tenant_scope,
+        })
+        .collect();
+    assert_eq!(
+        spill_picks_shared(&shared_entries, entries.len()),
+        vec![2, 3, 4, 5]
+    );
+    assert_eq!(stop_picks_shared(&shared_entries), vec![5, 3, 2]);
+    assert_eq!(spill_picks_shared(&shared_entries, 0), Vec::<usize>::new());
+    assert_eq!(spill_picks_shared(&shared_entries, 100), vec![2, 3, 4, 5]);
+    assert_eq!(spill_picks_shared(&shared_entries, 2), Vec::<usize>::new());
 }
 
 #[test]
@@ -822,17 +843,42 @@ fn spill_stop_picks_scale_probe() {
                 },
             })
             .collect();
+        let arc_keys: Vec<std::sync::Arc<[u32]>> = keys
+            .iter()
+            .map(|k| std::sync::Arc::from(k.as_slice()))
+            .collect();
+        let shared_entries: Vec<SharedStored<'_>> = arc_keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| SharedStored {
+                key: k,
+                tip: true,
+                tenant_scope: if i % 2 == 0 {
+                    Some("tenant-a")
+                } else {
+                    Some("tenant-b")
+                },
+            })
+            .collect();
         let t0 = std::time::Instant::now();
         let spilled = spill_picks(&entries, n);
         let spill_ms = t0.elapsed().as_secs_f64() * 1_000.0;
         let t1 = std::time::Instant::now();
         let stopped = stop_picks(&entries);
         let stop_ms = t1.elapsed().as_secs_f64() * 1_000.0;
+        let t2 = std::time::Instant::now();
+        let spilled_sh = spill_picks_shared(&shared_entries, n);
+        let spill_sh_ms = t2.elapsed().as_secs_f64() * 1_000.0;
+        let t3 = std::time::Instant::now();
+        let stopped_sh = stop_picks_shared(&shared_entries);
+        let stop_sh_ms = t3.elapsed().as_secs_f64() * 1_000.0;
+        assert_eq!(spilled_sh, spilled);
+        assert_eq!(stopped_sh, stopped);
         let spill_sum: usize = spilled.iter().copied().sum();
         let stop_sum: usize = stopped.iter().copied().sum();
         println!(
-            "n={n} shared={SHARED} spill_len={} spill_sum={spill_sum} spill_ms={spill_ms:.3} \
-             stop_len={} stop_sum={stop_sum} stop_ms={stop_ms:.3}",
+            "n={n} shared={SHARED} spill_len={} spill_sum={spill_sum} spill_ms={spill_ms:.3} spill_sh_ms={spill_sh_ms:.3} \
+             stop_len={} stop_sum={stop_sum} stop_ms={stop_ms:.3} stop_sh_ms={stop_sh_ms:.3}",
             spilled.len(),
             stopped.len()
         );

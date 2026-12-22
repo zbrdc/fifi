@@ -1664,6 +1664,21 @@ impl<S, P> PrefixStore<S, P> {
         })
     }
 
+    /// Zero-copy counterpart of [`Self::entries_lru_with_tenant`] exposing shared `Arc<[u32]>`
+    /// keys so radix pickers avoid copying prompt tokens.
+    pub(crate) fn entries_lru_with_tenant_arc(
+        &self,
+    ) -> impl Iterator<Item = (&std::sync::Arc<[u32]>, SaveKind, &S, Option<&str>)> {
+        self.roots.iter().chain(&self.lru).map(|stored| {
+            (
+                &stored.saved.key,
+                stored.kind,
+                &stored.saved.state,
+                stored.saved.tenant_label.as_deref(),
+            )
+        })
+    }
+
     /// The key length and `is_root` of every stored entry, roots first, each list from the least
     /// to the most recently used. For tests and logs.
     pub(crate) fn keys(&self) -> Vec<(usize, bool)> {

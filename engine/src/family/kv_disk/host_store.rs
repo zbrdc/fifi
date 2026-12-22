@@ -6,12 +6,13 @@
 //! in chunks, what a graceful stop writes, how a hit becomes an ordinary store entry, and how a
 //! damaged entry falls back. The family keeps its own store and its own restore.
 
+use super::tier::{SharedStored, spill_picks_shared, stop_picks_shared};
 use super::{
     AdaptivePumpInputs, Capture, DiskMiss, DiskTier, Held, Hit, KvCacheSettings, KvDisk,
     LoadIdentity, MIN_POSITIONS, ObjectRole, PUMP_IDLE_BYTES, Plan, PumpPhase, Reason, Resolved,
-    Run, SlabLayout, SlotBytes, Stored, adaptive_pump_budget, adaptive_pump_enabled, drain_bound,
+    Run, SlabLayout, SlotBytes, adaptive_pump_budget, adaptive_pump_enabled, drain_bound,
     host_memory_is_short, hurry_flag, restore_report, retry_while_removed, spill_candidates,
-    spill_picks, start_line, start_plan, stop_picks,
+    start_line, start_plan,
 };
 use crate::{
     EngError,
@@ -390,12 +391,12 @@ pub(crate) enum AsyncPromoteStart {
     Started(u64),
 }
 
-fn stored_views<'a, S>(
-    entries: &[(&'a [u32], SaveKind, &'a S, Option<&'a str>)],
-) -> Vec<Stored<'a>> {
+type SharedEntry<'a, S> = (&'a std::sync::Arc<[u32]>, SaveKind, &'a S, Option<&'a str>);
+
+fn shared_stored_views<'a, S>(entries: &[SharedEntry<'a, S>]) -> Vec<SharedStored<'a>> {
     entries
         .iter()
-        .map(|&(key, kind, _, tenant_scope)| Stored {
+        .map(|&(key, kind, _, tenant_scope)| SharedStored {
             key,
             tip: kind == SaveKind::Tip,
             tenant_scope,
@@ -1211,13 +1212,18 @@ impl HostStoreDisk {
         if want == 0 || !short {
             return;
         }
-        let entries: Vec<_> = store.entries_lru_with_tenant().collect();
-        let view = stored_views(&entries);
-        for at in spill_picks(&view, want) {
+        let entries: Vec<_> = store.entries_lru_with_tenant_arc().collect();
+        let view = shared_stored_views(&entries);
+        for at in spill_picks_shared(&view, want) {
             let (key, kind, snapshot, tenant_scope) = entries[at];
-            if let Some(held) =
-                self.prepare_held(family, key, kind, snapshot, Reason::Watermark, tenant_scope)
-            {
+            if let Some(held) = self.prepare_held(
+                family,
+                key.as_ref(),
+                kind,
+                snapshot,
+                Reason::Watermark,
+                tenant_scope,
+            ) {
                 self.tier.enqueue(held);
             }
         }
@@ -1446,13 +1452,20 @@ impl HostStoreDisk {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
-        let entries: Vec<_> = store.entries_lru_with_tenant().collect();
-        let view = stored_views(&entries);
-        let tips: Vec<Held> = stop_picks(&view)
+        let entries: Vec<_> = store.entries_lru_with_tenant_arc().collect();
+        let view = shared_stored_views(&entries);
+        let tips: Vec<Held> = stop_picks_shared(&view)
             .into_iter()
             .filter_map(|at| {
                 let (key, kind, snapshot, tenant_scope) = entries[at];
-                self.prepare_held(family, key, kind, snapshot, Reason::Stop, tenant_scope)
+                self.prepare_held(
+                    family,
+                    key.as_ref(),
+                    kind,
+                    snapshot,
+                    Reason::Stop,
+                    tenant_scope,
+                )
             })
             .collect();
         let left_in_memory = entries.len().saturating_sub(tips.len());

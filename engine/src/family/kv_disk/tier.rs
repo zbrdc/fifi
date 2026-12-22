@@ -1213,24 +1213,34 @@ pub(crate) struct Stored<'a> {
     pub(crate) tenant_scope: Option<&'a str>,
 }
 
-/// Flags every tip in `entries` eclipsed by a strictly longer tip of the same tenant/namespace
+/// Zero-copy counterpart of [`Stored`] borrowing `Arc<[u32]>` keys directly from `PrefixStore`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SharedStored<'a> {
+    pub(crate) key: &'a std::sync::Arc<[u32]>,
+    pub(crate) tip: bool,
+    pub(crate) tenant_scope: Option<&'a str>,
+}
+
+/// Flags every tip in `0..len` eclipsed by a strictly longer tip of the same tenant/namespace
 /// in one `O(nodes)` post-order pass per scope instead of an `O(N^2 * L)` prefix scan.
-fn dead_tip_flags(entries: &[Stored<'_>]) -> Vec<bool> {
-    let mut dead = vec![false; entries.len()];
-    if entries.iter().filter(|e| e.tip).count() <= 1 {
+fn dead_tip_flags_with<'a>(
+    len: usize,
+    tip_at: impl Fn(usize) -> bool,
+    scope_at: impl Fn(usize) -> Option<&'a str>,
+    arc_key_at: impl Fn(usize) -> std::sync::Arc<[u32]>,
+) -> Vec<bool> {
+    let mut dead = vec![false; len];
+    if (0..len).filter(|&i| tip_at(i)).count() <= 1 {
         return dead;
     }
     let mut tries: std::collections::HashMap<
-        Option<&str>,
+        Option<&'a str>,
         crate::family::prefix_index::TokenPrefixIndex<usize>,
     > = std::collections::HashMap::new();
-    for (idx, entry) in entries.iter().enumerate() {
-        if entry.tip {
-            let scope = entry.tenant_scope.filter(|s| !s.is_empty());
-            tries
-                .entry(scope)
-                .or_default()
-                .insert(std::sync::Arc::from(entry.key), idx);
+    for idx in 0..len {
+        if tip_at(idx) {
+            let scope = scope_at(idx).filter(|s| !s.is_empty());
+            tries.entry(scope).or_default().insert(arc_key_at(idx), idx);
         }
     }
     for trie in tries.values() {
@@ -1253,14 +1263,59 @@ pub(crate) fn spill_picks(entries: &[Stored<'_>], want: usize) -> Vec<usize> {
     if !entries[..limit].iter().any(|entry| entry.tip) {
         return (0..limit).collect();
     }
-    let dead = dead_tip_flags(entries);
+    let dead = dead_tip_flags_with(
+        entries.len(),
+        |i| entries[i].tip,
+        |i| entries[i].tenant_scope,
+        |i| std::sync::Arc::from(entries[i].key),
+    );
+    (0..limit).filter(|&at| !dead[at]).collect()
+}
+
+/// Zero-copy [`spill_picks`] over [`SharedStored`] entries backed by `Arc<[u32]>` keys.
+pub(crate) fn spill_picks_shared(entries: &[SharedStored<'_>], want: usize) -> Vec<usize> {
+    let limit = want.min(entries.len());
+    if limit == 0 {
+        return Vec::new();
+    }
+    if !entries[..limit].iter().any(|entry| entry.tip) {
+        return (0..limit).collect();
+    }
+    let dead = dead_tip_flags_with(
+        entries.len(),
+        |i| entries[i].tip,
+        |i| entries[i].tenant_scope,
+        |i| std::sync::Arc::clone(entries[i].key),
+    );
     (0..limit).filter(|&at| !dead[at]).collect()
 }
 
 /// Which stored entries a graceful stop writes: the live tips, newest first. What is not a tip is
 /// left out; a tip that a longer tip extends is dead.
 pub(crate) fn stop_picks(entries: &[Stored<'_>]) -> Vec<usize> {
-    let dead = dead_tip_flags(entries);
+    let dead = dead_tip_flags_with(
+        entries.len(),
+        |i| entries[i].tip,
+        |i| entries[i].tenant_scope,
+        |i| std::sync::Arc::from(entries[i].key),
+    );
+    entries
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|&(at, entry)| entry.tip && !dead[at])
+        .map(|(at, _)| at)
+        .collect()
+}
+
+/// Zero-copy [`stop_picks`] over [`SharedStored`] entries backed by `Arc<[u32]>` keys.
+pub(crate) fn stop_picks_shared(entries: &[SharedStored<'_>]) -> Vec<usize> {
+    let dead = dead_tip_flags_with(
+        entries.len(),
+        |i| entries[i].tip,
+        |i| entries[i].tenant_scope,
+        |i| std::sync::Arc::clone(entries[i].key),
+    );
     entries
         .iter()
         .enumerate()
