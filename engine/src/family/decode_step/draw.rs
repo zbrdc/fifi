@@ -130,8 +130,9 @@ pub(crate) fn try_draw_shortlist_opt(
     draw(sampler)
 }
 
-/// Lazily allocated `(shortlist_mass_scratch, bitmask)` buffers for constrained/JSON GPU sampling
-/// (`0 B` VRAM allocated when unconstrained; reused across subsequent tokens).
+/// Lazily allocated `(shortlist_mass_scratch, bitmask)` buffers for resident shortlist and
+/// constrained/JSON GPU sampling (`0 B` bitmask VRAM when unconstrained; `0 B` total when greedy
+/// or host-sampled; reused across subsequent tokens).
 #[derive(Default)]
 pub(crate) struct LazyMaskedDraw {
     scratch: RefCell<Option<DeviceBuffer>>,

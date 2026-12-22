@@ -328,8 +328,11 @@ fn vector_filled_on(
     value: f32,
 ) -> Result<Vector, EngError> {
     if value.to_bits() == 0 {
+        let bytes = len
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(|| EngError::BadRequest("vector byte length overflows".to_owned()))?;
         return Ok(Vector {
-            buf: zero_on(ctx, stream, len * size_of::<f32>())?,
+            buf: zero_on(ctx, stream, bytes)?,
             len,
         });
     }
