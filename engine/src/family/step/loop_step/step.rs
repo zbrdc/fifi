@@ -57,8 +57,6 @@ use crate::kernels::cuda::resident::step_params::{
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream, NativeWeight};
 use crate::kernels::vmm_core::VmmSwitchConfig;
 
-use crate::family::flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec};
-use crate::family::muse_glimmer::{ARCH as MUSE_GLIMMER_ARCH, MuseGlimmerGgufSpec};
 use crate::family::step::cow_kv::{
     StepCowAttend, StepCowPart, StepCowPool, after_decode_cow_dormant_opt, bind_step_gguf_identity,
     cow_cap_ceiling, ensure_cow_writable_opt, open_step_state_cow_or_dormant,
@@ -419,23 +417,27 @@ impl StepSpec {
         })
     }
 
-    fn from_flint(
-        flint: &FlintGgufSpec,
-        sliding_slack: usize,
-        q8_kv: bool,
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_pure_attn(
+        family: &'static str,
+        shape: LoopShape,
+        layers: Vec<Layer>,
+        experts: Option<(usize, usize)>,
+        dense_ff: usize,
+        shared_ff: usize,
+        has_gate: bool,
+        attn_slot_dims: Vec<attend::Dims>,
+        attn_slot_window: Vec<Option<usize>>,
+        rot_dims: usize,
+        freq_base: f32,
+        context: usize,
+        softcap: Option<f32>,
+        embed_norm_eps: Option<f32>,
+        plan_spec: StepPlanSpec,
     ) -> Result<Self, EngError> {
-        let shape = flint.to_loop_shape();
-        let layers = flint.layers();
-        let row_splits = if q8_kv {
-            crate::kernels::cuda::resident::attn_decode::AttnSplit::Q8.max_splits
-        } else {
-            MAX_SPLITS
-        };
-        let attn_slot_dims = flint.slot_dims(row_splits);
         let attn_dims = attn_slot_dims.first().copied().ok_or_else(|| {
-            EngError::Checkpoint(format!("{FLINT_ARCH}: block_count must be positive"))
+            EngError::Checkpoint(format!("{family}: block_count must be positive"))
         })?;
-        let attn_slot_window = flint.slot_windows();
         let delta_dims = delta::Dims {
             key_heads: 0,
             key_dim: 0,
@@ -444,16 +446,9 @@ impl StepSpec {
             conv_kernel: 1,
             conv_dim: 0,
         };
-        let rope_policy = YarnPolicy::unscaled(
-            FLINT_ARCH,
-            flint.rot_dims,
-            f64::from(flint.freq_base),
-            flint.context,
-        )?;
-        let plan_spec =
-            StepPlanSpec::from_flint(flint, sliding_slack, q8_kv)?.with_layers_of(&layers)?;
+        let rope_policy = YarnPolicy::unscaled(family, rot_dims, f64::from(freq_base), context)?;
         Ok(Self {
-            family: FLINT_ARCH,
+            family,
             shape,
             routing: Routing {
                 pre_scale: 1.0,
@@ -461,81 +456,28 @@ impl StepSpec {
                 fixed_identity: true,
             },
             layers,
-            experts: Some((flint.experts, flint.experts_used)),
+            experts,
             gated_shared: false,
-            dense_ff: flint.dense_ff,
-            shared_ff: flint.shared_ff,
-            has_gate: false,
+            dense_ff,
+            shared_ff,
+            has_gate,
             delta_dims,
             attn_dims,
             attn_slot_dims,
             attn_slot_window,
             inv_freq: rope_policy.inv_freqs_f32(),
-            softcap: None,
-            embed_norm_eps: None,
+            softcap,
+            embed_norm_eps,
             plan_spec,
         })
     }
 
-    fn from_muse_glimmer(
-        spec: &MuseGlimmerGgufSpec,
-        sliding_slack: usize,
-        q8_kv: bool,
-    ) -> Result<Self, EngError> {
-        let shape = spec.to_loop_shape();
-        let layers = spec.layers();
-        let row_splits = if q8_kv {
+    pub(crate) fn pure_attn_row_splits(q8_kv: bool) -> usize {
+        if q8_kv {
             crate::kernels::cuda::resident::attn_decode::AttnSplit::Q8.max_splits
         } else {
             MAX_SPLITS
-        };
-        let attn_slot_dims = spec.slot_dims(row_splits);
-        let attn_dims = attn_slot_dims.first().copied().ok_or_else(|| {
-            EngError::Checkpoint(format!("{MUSE_GLIMMER_ARCH}: block_count must be positive"))
-        })?;
-        let attn_slot_window = spec.slot_windows();
-        let delta_dims = delta::Dims {
-            key_heads: 0,
-            key_dim: 0,
-            value_heads: 0,
-            value_dim: 0,
-            conv_kernel: 1,
-            conv_dim: 0,
-        };
-        let rope_policy = YarnPolicy::unscaled(
-            MUSE_GLIMMER_ARCH,
-            spec.rot_dims,
-            f64::from(spec.freq_base_swa),
-            spec.context,
-        )?;
-        let plan_spec = crate::family::step::dormant_exec::StepPlanSpec::from_muse_glimmer(
-            spec,
-            sliding_slack,
-            q8_kv,
-        )?;
-        Ok(Self {
-            family: MUSE_GLIMMER_ARCH,
-            shape,
-            routing: Routing {
-                pre_scale: 1.0,
-                iterations: 1,
-                fixed_identity: true,
-            },
-            layers,
-            experts: None,
-            gated_shared: false,
-            dense_ff: spec.ffn,
-            shared_ff: 0,
-            has_gate: true,
-            delta_dims,
-            attn_dims,
-            attn_slot_dims,
-            attn_slot_window,
-            inv_freq: rope_policy.inv_freqs_f32(),
-            softcap: spec.final_logit_softcapping,
-            embed_norm_eps: Some(spec.eps),
-            plan_spec,
-        })
+        }
     }
 }
 
@@ -992,19 +934,6 @@ impl<'a> LoopStep<'a> {
         Ok(attend::kv_pair_bytes_per_cell(full_slots, heads_kv, head_dim, pair)?.max(1))
     }
 
-    pub(crate) fn flint_kv_bytes_per_cell_for(
-        flint: &FlintGgufSpec,
-        sliding_slack: usize,
-    ) -> Result<u64, EngError> {
-        let _ = sliding_slack;
-        Self::swa_kv_bytes_per_cell_for(
-            &flint.is_swa,
-            flint.heads_q,
-            flint.heads_kv,
-            flint.head_dim,
-        )
-    }
-
     /// Plans the cache bytes per cell for this model on this target. The device record is
     /// required, not optional: an explicit compact request is refused without authoritative
     /// device facts, and a planner that passed none refused every served card-step load under
@@ -1136,69 +1065,6 @@ impl<'a> LoopStep<'a> {
             expert_store,
             prefill_rows,
             |q8| StepSpec::from_qwen(model, routing, q8),
-        )
-    }
-
-    /// Opens a planned resident CUDA `LoopStep` for a Muse Glimmer 1.5 GGUF specification.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_muse_glimmer_planned(
-        ctx: Rc<CudaContext>,
-        weights: &'a CudaWeights,
-        spec: &MuseGlimmerGgufSpec,
-        trained: usize,
-        requested: Option<usize>,
-        keep_free: u64,
-        sessions: usize,
-        exact_sessions: bool,
-        prefill_rows: usize,
-    ) -> Result<Self, EngError> {
-        let slack = prefill_rows.max(16);
-        let init = StepSpec::from_muse_glimmer(spec, slack, false)?;
-        let mut no_experts = None;
-        Self::open_spec_planned(
-            ctx,
-            weights,
-            init.plan_spec,
-            trained,
-            requested,
-            keep_free,
-            sessions,
-            exact_sessions,
-            &mut no_experts,
-            prefill_rows,
-            |q8| StepSpec::from_muse_glimmer(spec, slack, q8),
-        )
-    }
-
-    /// Opens a planned resident CUDA `LoopStep` for a Flint GGUF specification using the shared
-    /// mixed full/ring state planner and optional `CompactedExpertStore`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn open_flint_planned_with_experts(
-        ctx: Rc<CudaContext>,
-        weights: &'a CudaWeights,
-        flint: &FlintGgufSpec,
-        trained: usize,
-        requested: Option<usize>,
-        keep_free: u64,
-        sessions: usize,
-        exact_sessions: bool,
-        expert_store: &mut Option<CompactedExpertStore>,
-        prefill_rows: usize,
-    ) -> Result<Self, EngError> {
-        let slack = prefill_rows.max(16);
-        let init = StepSpec::from_flint(flint, slack, false)?;
-        Self::open_spec_planned(
-            ctx,
-            weights,
-            init.plan_spec,
-            trained,
-            requested,
-            keep_free,
-            sessions,
-            exact_sessions,
-            expert_store,
-            prefill_rows,
-            |q8| StepSpec::from_flint(flint, slack, q8),
         )
     }
 
@@ -1395,37 +1261,6 @@ impl<'a> LoopStep<'a> {
             cache_rows,
             Self::test_prefill_rows(model.shape.hidden),
             Some(crate::family::kv_format::KvTransformMeta::NONE),
-            (1, 0),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn open_flint_with_kv_pair(
-        ctx: Rc<CudaContext>,
-        weights: &'a CudaWeights,
-        flint: &FlintGgufSpec,
-        cache_rows: usize,
-        kv_pair: crate::family::kv_format::KvPlanePair,
-        kv_transform: crate::family::kv_format::KvTransformMeta,
-    ) -> Result<Self, EngError> {
-        let q8_kv = !kv_pair.k.is_float() || !kv_pair.v.is_float();
-        let prefill_rows = Self::test_prefill_rows(flint.hidden);
-        let slack = prefill_rows.max(16);
-        let mut desc = StepSpec::from_flint(flint, slack, q8_kv)?;
-        desc.plan_spec = desc.plan_spec.with_kv_pair(kv_pair);
-        let mut none_store = None;
-        Self::open_spec_with(
-            ctx,
-            weights,
-            desc,
-            cache_rows,
-            q8_kv,
-            None,
-            &mut none_store,
-            false,
-            cache_rows,
-            prefill_rows,
-            Some(kv_transform),
             (1, 0),
         )
     }

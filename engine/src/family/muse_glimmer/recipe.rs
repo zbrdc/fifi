@@ -416,6 +416,38 @@ mod native_recipe {
                 })
                 .collect()
         }
+
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        pub(crate) fn step_spec(
+            &self,
+            sliding_slack: usize,
+            q8_kv: bool,
+        ) -> Result<crate::family::step::loop_step::step::StepSpec, crate::EngError> {
+            use crate::family::step::loop_step::step::StepSpec;
+            let row_splits = StepSpec::pure_attn_row_splits(q8_kv);
+            let plan_spec = crate::family::step::dormant_exec::StepPlanSpec::from_muse_glimmer(
+                self,
+                sliding_slack,
+                q8_kv,
+            )?;
+            StepSpec::from_pure_attn(
+                super::ARCH,
+                self.to_loop_shape(),
+                self.layers(),
+                None,
+                self.ffn,
+                0,
+                true,
+                self.slot_dims(row_splits),
+                self.slot_windows(),
+                self.rot_dims,
+                self.freq_base_swa,
+                self.context,
+                self.final_logit_softcapping,
+                Some(self.eps),
+                plan_spec,
+            )
+        }
     }
 }
 
@@ -898,16 +930,21 @@ mod cuda_tests {
             .scale_raw_f32(&ctx, "output_norm.weight", scale)
             .expect("scale output_norm");
         let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
-        let mut step = LoopStep::open_muse_glimmer_planned(
+        let slack = piece.max(16);
+        let init = spec.step_spec(slack, false).expect("step_spec");
+        let mut no_experts = None;
+        let mut step = LoopStep::open_spec_planned(
             Rc::clone(&ctx),
             loaded,
-            &spec,
+            init.plan_spec,
             spec.context,
             requested,
             keep_free,
             1,
             true,
+            &mut no_experts,
             piece,
+            |q8| spec.step_spec(slack, q8),
         )
         .expect("open LoopStep");
         let mem = ctx.memory_info().expect("memory_info");
@@ -1043,16 +1080,21 @@ mod cuda_tests {
             .scale_raw_f32(&ctx, "output_norm.weight", scale)
             .expect("scale output_norm");
         let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
-        let mut step = LoopStep::open_muse_glimmer_planned(
+        let slack = piece.max(16);
+        let init = spec.step_spec(slack, false).expect("step_spec");
+        let mut no_experts = None;
+        let mut step = LoopStep::open_spec_planned(
             Rc::clone(&ctx),
             loaded,
-            &spec,
+            init.plan_spec,
             spec.context,
             requested,
             keep_free,
             1,
             true,
+            &mut no_experts,
             piece,
+            |q8| spec.step_spec(slack, q8),
         )
         .expect("open LoopStep");
         step.configure_dormant_identity(gguf.header(), true)

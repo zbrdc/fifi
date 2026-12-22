@@ -598,7 +598,12 @@ pub(crate) fn start_flint(
         let model_layers = flint.layers();
         let all_names = tensors(&model_layers);
         let (keep_free, _) = embed_table_keep_free(&gguf, true);
-        let kv_per_cell = LoopStep::flint_kv_bytes_per_cell_for(&flint, slack)?;
+        let kv_per_cell = LoopStep::swa_kv_bytes_per_cell_for(
+            &flint.is_swa,
+            flint.heads_q,
+            flint.heads_kv,
+            flint.head_dim,
+        )?;
         let (loaded, mut expert_store) = if evict_cfg.enabled {
             let moe_dims = crate::family::step::moe::Dims {
                 hidden: flint.hidden,
@@ -650,10 +655,11 @@ pub(crate) fn start_flint(
         };
         guard.commit();
         let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
-        let mut step = LoopStep::open_flint_planned_with_experts(
+        let init_spec = flint.step_spec(slack, false)?;
+        let mut step = LoopStep::open_spec_planned(
             Rc::clone(&ctx),
             loaded,
-            &flint,
+            init_spec.plan_spec,
             flint.context,
             requested,
             keep_free,
@@ -661,6 +667,7 @@ pub(crate) fn start_flint(
             exact_sessions,
             &mut expert_store,
             piece,
+            |q8| flint.step_spec(slack, q8),
         )?;
         step.configure_dormant_identity(gguf.header(), true)?;
         let numeric_path = step.numeric_path();
@@ -823,16 +830,20 @@ pub(crate) fn start_muse_glimmer(
         }
         guard.commit();
         let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
-        let mut step = LoopStep::open_muse_glimmer_planned(
+        let init_spec = spec.step_spec(slack, false)?;
+        let mut no_experts = None;
+        let mut step = LoopStep::open_spec_planned(
             Rc::clone(&ctx),
             loaded,
-            &spec,
+            init_spec.plan_spec,
             spec.context,
             requested,
             keep_free,
             sessions_target,
             exact_sessions,
+            &mut no_experts,
             piece,
+            |q8| spec.step_spec(slack, q8),
         )?;
         step.configure_dormant_identity(gguf.header(), true)?;
         let explicit_batched =

@@ -390,6 +390,40 @@ impl FlintGgufSpec {
             eps: self.eps,
         }
     }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn step_spec(
+        &self,
+        sliding_slack: usize,
+        q8_kv: bool,
+    ) -> Result<crate::family::step::loop_step::step::StepSpec, EngError> {
+        let layers = self.layers();
+        let row_splits =
+            crate::family::step::loop_step::step::StepSpec::pure_attn_row_splits(q8_kv);
+        let plan_spec = crate::family::step::dormant_exec::StepPlanSpec::from_flint(
+            self,
+            sliding_slack,
+            q8_kv,
+        )?
+        .with_layers_of(&layers)?;
+        crate::family::step::loop_step::step::StepSpec::from_pure_attn(
+            ARCH,
+            self.to_loop_shape(),
+            layers,
+            Some((self.experts, self.experts_used)),
+            self.dense_ff,
+            self.shared_ff,
+            false,
+            self.slot_dims(row_splits),
+            self.slot_windows(),
+            self.rot_dims,
+            self.freq_base,
+            self.context,
+            None,
+            None,
+            plan_spec,
+        )
+    }
 }
 
 #[cfg(any(

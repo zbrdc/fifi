@@ -11698,7 +11698,13 @@ fn flint_v1_1_residency_and_stage1_packed_kv_screening() {
     let all_names = tensors(&model_layers);
     let dense = dense_tensors(&model_layers, Some("output.weight"));
     let fuses = gate_fuses(&model_layers, flint.head_dim);
-    let f16_kv_per_cell = LoopStep::flint_kv_bytes_per_cell_for(&flint, slack).expect("kv/cell");
+    let f16_kv_per_cell = LoopStep::swa_kv_bytes_per_cell_for(
+        &flint.is_swa,
+        flint.heads_q,
+        flint.heads_kv,
+        flint.head_dim,
+    )
+    .expect("kv/cell");
     let target_kv = 4096usize;
     let reserve_base = swa_kv_base_reserve(
         DEVICE.load_headroom + (1536 << 20),
@@ -11809,9 +11815,29 @@ fn flint_v1_1_residency_and_stage1_packed_kv_screening() {
 
     for &(label, pair, tx) in formats {
         let pre_open = ctx.memory_info().expect("pre_open");
-        let step =
-            LoopStep::open_flint_with_kv_pair(Rc::clone(&ctx), loaded, &flint, init_rows, pair, tx)
-                .unwrap_or_else(|e| panic!("open flint {label}: {e:?}"));
+        let step = {
+            let q8_kv = !pair.k.is_float() || !pair.v.is_float();
+            let prefill_rows = LoopStep::test_prefill_rows(flint.hidden);
+            let test_slack = prefill_rows.max(16);
+            let mut desc = flint.step_spec(test_slack, q8_kv).expect("flint step_spec");
+            desc.plan_spec = desc.plan_spec.with_kv_pair(pair);
+            let mut none_store = None;
+            LoopStep::open_spec_with(
+                Rc::clone(&ctx),
+                loaded,
+                desc,
+                init_rows,
+                q8_kv,
+                None,
+                &mut none_store,
+                false,
+                init_rows,
+                prefill_rows,
+                Some(tx),
+                (1, 0),
+            )
+        }
+        .unwrap_or_else(|e| panic!("open flint {label}: {e:?}"));
         let (global_kv, swa_kv, rec_b) = step.state_for_test().category_backed_bytes();
         let post_step = ctx.memory_info().expect("post_step");
         let step_oh = (pre_open.free as u64)
