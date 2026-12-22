@@ -1252,6 +1252,36 @@ mod cuda {
             self.record_cascade_dispatch(n, shared_prefix_tokens);
         }
 
+        #[cfg(test)]
+        pub(super) fn set_cascade_for_test(
+            &mut self,
+            policy: CascadeAttnPolicy,
+            tc_enabled: bool,
+            tc_supported: bool,
+            sm_count: usize,
+        ) {
+            self.cascade_policy = policy;
+            self.cascade_tc_enabled = tc_enabled;
+            self.cascade_tc_supported = tc_supported;
+            self.cascade_tc_sm_count = sm_count;
+        }
+
+        #[cfg(test)]
+        pub(super) fn take_cascade_counts(&self) -> (u64, u64) {
+            let counts = (
+                self.cascade_dispatches.get(),
+                self.cascade_tc_dispatches.get(),
+            );
+            self.cascade_dispatches.set(0);
+            self.cascade_tc_dispatches.set(0);
+            counts
+        }
+
+        #[cfg(test)]
+        pub(super) fn has_cascade_prefix_part(&self) -> bool {
+            self.cascade_prefix_part.borrow().is_some()
+        }
+
         pub(crate) fn common_shared_prefix_tokens(&self, parts: &[(&StepCowPart, usize)]) -> usize {
             if !self.cascade_policy.is_active() || parts.len() < 2 {
                 return 0;
@@ -6713,6 +6743,334 @@ mod tests {
                 out.status.success(),
                 "unified kv combined case={case} failed:\nstdout={stdout}\nstderr={stderr}"
             );
+        }
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn cuda_step_cow_multi_row_cascade_tc_parity_and_rollback() {
+        use crate::family::kv_format::KvTransformMeta;
+        use crate::family::step::layout::StepStateLayout;
+        use crate::family::step::scratch::{OnDevice, Zeroed};
+        use crate::family::step::snapshot::StateSnapshot;
+        use crate::family::step::state::State;
+        use crate::kernels::cuda::prefill::attn_prefill::AttnBlockTable;
+        use crate::kernels::cuda::resident::attn_decode_q8::attn_q8_part_bytes_for;
+        use crate::kernels::cuda::resident::kv8_block_table::{
+            KV8_BT_BLOCK_TOKENS, KV8_BT_ROW_BYTES,
+        };
+        use crate::kernels::cuda::resident::multi_row::KvRow;
+        use crate::kernels::cuda::resident::step_params::{STEP_PARAMS_BYTES, StepParams};
+        use crate::kernels::cuda::{CudaContext, device_present};
+        use crate::kv_format::{KV_INT8_G32, KvRowShape};
+
+        if !device_present("cuda_step_cow_multi_row_cascade_tc_parity_and_rollback") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("cuda ctx");
+        let stream = ctx.stream().expect("cuda stream");
+        let sm_count = ctx.device_multiprocessors().expect("sm_count");
+        let d256_ok = ctx
+            .attn_prefill_q8_d256_fa2_paged_supported()
+            .expect("d256 support");
+
+        let det_f32 = |seed: u64, len: usize, scale: f32| -> Vec<f32> {
+            let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            (0..len)
+                .map(|_| {
+                    s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    (((s >> 33) as u32) as f32 / (u32::MAX as f32) * 2.0 - 1.0) * scale
+                })
+                .collect()
+        };
+        let to_bytes =
+            |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let read_f32 = |buf: &crate::kernels::cuda::DeviceBuffer, len: usize| -> Vec<f32> {
+            let mut raw = vec![0u8; len * 4];
+            buf.read_at(&stream, 0, &mut raw).expect("read f32");
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect()
+        };
+
+        let dummy_kv_buf = ctx.allocate(STEP_PARAMS_BYTES).expect("dummy kv");
+        let dummy_r = dummy_kv_buf.range(0, STEP_PARAMS_BYTES).expect("dummy r");
+        let dummy_kv = ctx
+            .kv_rows(&[KvRow {
+                k_codes: dummy_r,
+                k_scales: dummy_r,
+                v_codes: dummy_r,
+                v_scales: dummy_r,
+                step: dummy_r,
+                cells: 1,
+            }])
+            .expect("dummy kv_rows");
+
+        const N_SEQ: usize = 4;
+        const FED_PREFIX: usize = 256; // 2 shared 128-token CoW physical blocks
+        const POSITIONS: [usize; N_SEQ] = [260, 261, 262, 263];
+        const ROW_SPLITS: usize = 16;
+
+        let cases: &[(&str, usize, usize, usize, KvTransformMeta, bool)] = &[
+            ("d256_g8_none", 16, 2, 256, KvTransformMeta::NONE, d256_ok),
+            (
+                "d256_g8_fwht",
+                16,
+                2,
+                256,
+                KvTransformMeta::FWHT_Q8_D256,
+                d256_ok,
+            ),
+            (
+                "d128_g16_none",
+                16,
+                1,
+                128,
+                KvTransformMeta::NONE,
+                ctx.attn_prefill_d128_paged_supported(16, true)
+                    .expect("d128 g16 support"),
+            ),
+        ];
+
+        for &(label, hq, hkv, hd, kv_transform, supported) in cases {
+            if !supported {
+                continue;
+            }
+            let geom = CowKvGeometry {
+                attend_slots: 1,
+                heads_q: hq,
+                heads_kv: hkv,
+                head_dim: hd,
+                q8_kv: true,
+                kv_transform,
+            };
+            let mut pool =
+                StepCowPool::open_for_test(&ctx, geom, 1 + 2 + N_SEQ * 2, 4).expect("pool");
+            pool.set_cascade_for_test(CascadeAttnPolicy::ExplicitOptIn, true, true, sm_count);
+            let layout = StepStateLayout::builder(512)
+                .attention_uniform(
+                    1,
+                    KV_INT8_G32,
+                    KvRowShape {
+                        heads_kv: hkv as u32,
+                        head_dim: hd as u32,
+                    },
+                    None,
+                )
+                .finalize()
+                .expect("layout");
+            let state0 =
+                State::from_layout_external_kv(&Zeroed(OnDevice(&ctx)), &layout).expect("state0");
+            let shape = state0.snapshot_shape();
+            let snap_bytes = shape.bytes(FED_PREFIX).expect("snap bytes");
+            let mut snap_payload = vec![0u8; snap_bytes];
+            let scale_unit = (hd / 32) * 2;
+            let units = [hd, scale_unit, hd, scale_unit];
+            let mut off = 0usize;
+            for (plane_idx, &unit) in units.iter().enumerate() {
+                let len = hkv * FED_PREFIX * unit;
+                if plane_idx % 2 == 0 {
+                    for (j, byte) in snap_payload[off..off + len].iter_mut().enumerate() {
+                        *byte = (((j.wrapping_mul(29) ^ (j >> 3)) % 193) as i32 - 96) as i8 as u8;
+                    }
+                } else {
+                    const F16_SCALES: [u16; 4] = [0x2800, 0x2c00, 0x3000, 0x3400];
+                    for (j, pair) in snap_payload[off..off + len].chunks_exact_mut(2).enumerate() {
+                        pair.copy_from_slice(&F16_SCALES[(j + plane_idx) % 4].to_le_bytes());
+                    }
+                }
+                off += len;
+            }
+            assert_eq!(off, snap_bytes, "{label}: snapshot plane bytes");
+            let snap =
+                StateSnapshot::from_parts(shape, FED_PREFIX, snap_payload).expect("snapshot");
+            let prefix_tokens: Vec<u32> = (0..=FED_PREFIX as u32).map(|t| 2000 + t).collect();
+
+            let mut param_bufs = Vec::with_capacity(N_SEQ);
+            let mut parts = Vec::with_capacity(N_SEQ);
+            let ns = pool.active_namespace();
+            for (i, &pos) in POSITIONS.iter().enumerate() {
+                let sp = StepParams::new((10 + i) as i32, pos as i32)
+                    .expect("step params")
+                    .to_bytes();
+                let pbuf = ctx.upload(&sp).expect("upload params");
+                let mut part = pool.new_part(&ctx, &stream, &pbuf).expect("new part");
+                let matched = part
+                    .import_snapshot(&stream, &state0, &snap, Some(&prefix_tokens), ns)
+                    .expect("import prefix");
+                assert_eq!(
+                    matched,
+                    if i == 0 { 0 } else { FED_PREFIX },
+                    "{label} i={i}"
+                );
+                part.ensure_writable(&ctx, &stream, FED_PREFIX, pos + 1, ns)
+                    .expect("suffix writable");
+                param_bufs.push(pbuf);
+                parts.push(part);
+            }
+            assert_eq!(
+                pool.accounting(FED_PREFIX * N_SEQ).deduplicated_blocks(),
+                (N_SEQ - 1) * (FED_PREFIX / KV8_BT_BLOCK_TOKENS),
+                "{label}: all sessions must share 2 physical prefix blocks"
+            );
+
+            // Seed distinct finite suffix KV rows at [FED_PREFIX..pos_i) before attending at pos_i.
+            let suffix_k = ctx
+                .upload(&to_bytes(&det_f32(55, hkv * hd, 0.5)))
+                .expect("suffix k");
+            let suffix_v = ctx
+                .upload(&to_bytes(&det_f32(66, hkv * hd, 0.5)))
+                .expect("suffix v");
+            let suffix_bt_buf = ctx.allocate(KV8_BT_ROW_BYTES).expect("suffix bt");
+            let pool_rc = pool.pool_rc();
+            for (i, &pos) in POSITIONS.iter().enumerate() {
+                for p in FED_PREFIX..pos {
+                    let sp = StepParams::new(0, p as i32).expect("suffix sp").to_bytes();
+                    let sp_buf = ctx.upload(&sp).expect("suffix sp buf");
+                    let srows = pool
+                        .build_window_bt_rows(
+                            &ctx,
+                            &stream,
+                            &suffix_bt_buf,
+                            &[(&parts[i], &sp_buf)],
+                        )
+                        .expect("suffix bt rows");
+                    pool_rc
+                        .borrow()
+                        .with_leased_layer_slab(&ctx, &stream, 0, |slab| {
+                            ctx.kv8_bt_append_multi(
+                                &stream,
+                                crate::kernels::cuda::resident::kv8_block_table::Kv8BtAppendMultiCall {
+                                    slab,
+                                    k: suffix_k.range(0, suffix_k.bytes())?,
+                                    v: suffix_v.range(0, suffix_v.bytes())?,
+                                    rows: &srows,
+                                    code_scale:
+                                        crate::kernels::cuda::resident::kv8_append::Kv8CodeScale::StoredHalf,
+                                },
+                            )
+                        })
+                        .expect("seed suffix row");
+                }
+            }
+
+            prepare_window_cow(
+                Some(&pool),
+                &ctx,
+                &stream,
+                parts
+                    .iter_mut()
+                    .zip(POSITIONS)
+                    .map(|(p, pos)| (Some(p), pos)),
+                N_SEQ,
+            )
+            .expect("prepare_window_cow");
+            assert!(pool.has_cascade_prefix_part(), "{label}");
+
+            let pos_pairs: Vec<_> = parts
+                .iter()
+                .zip(POSITIONS)
+                .map(|(p, pos)| (p, pos))
+                .collect();
+            let shared = pool.common_shared_prefix_tokens(&pos_pairs);
+            assert_eq!(shared, FED_PREFIX, "{label}: common shared prefix");
+            let bt_buf = ctx.allocate(N_SEQ * KV8_BT_ROW_BYTES).expect("bt buf");
+            let bt_items: Vec<_> = parts.iter().zip(&param_bufs).collect();
+            let bt_rows = pool
+                .build_window_bt_rows(&ctx, &stream, &bt_buf, &bt_items)
+                .expect("bt rows");
+            let prefix_bt = AttnBlockTable {
+                block_table: parts[0].handle().device_table_range().expect("bt0"),
+                max_blocks: parts[0].handle().max_blocks(),
+            };
+            let ld = hq * hd;
+            let q_host = to_bytes(&det_f32(11, N_SEQ * hq * hd, 0.5));
+            let k_host = to_bytes(&det_f32(22, N_SEQ * hkv * hd, 0.5));
+            let v_host = to_bytes(&det_f32(33, N_SEQ * hkv * hd, 0.5));
+            let proj_host = to_bytes(&det_f32(44, N_SEQ * ld, 0.5));
+            let part_buf = ctx
+                .allocate(attn_q8_part_bytes_for(N_SEQ, hq, hd, ROW_SPLITS).expect("part bytes"))
+                .expect("part buf");
+            let scale = (hd as f32).sqrt().recip();
+
+            let run_arm = |pool: &StepCowPool, pbt: Option<AttnBlockTable<'_>>| {
+                let q_dev = ctx.upload(&q_host).expect("q");
+                let k_dev = ctx.upload(&k_host).expect("k");
+                let v_dev = ctx.upload(&v_host).expect("v");
+                let proj_dev = ctx.upload(&proj_host).expect("proj");
+                let out_dev = ctx.allocate(N_SEQ * hq * hd * 4).expect("out");
+                multi_row_attend_dispatch(
+                    &ctx,
+                    &stream,
+                    true,
+                    None,
+                    None,
+                    Some(pool),
+                    Some(&bt_rows),
+                    shared,
+                    pbt,
+                    kv_transform,
+                    0,
+                    0,
+                    0,
+                    N_SEQ,
+                    ROW_SPLITS,
+                    scale,
+                    [hq, hkv, hd, ld],
+                    [
+                        q_dev.range(0, q_dev.bytes()).expect("qr"),
+                        k_dev.range(0, k_dev.bytes()).expect("kr"),
+                        v_dev.range(0, v_dev.bytes()).expect("vr"),
+                        proj_dev.range(0, proj_dev.bytes()).expect("pr"),
+                        out_dev.range(0, out_dev.bytes()).expect("or"),
+                    ],
+                    &part_buf,
+                    &dummy_kv,
+                )
+                .expect("multi_row_attend_dispatch");
+                (
+                    read_f32(&out_dev, N_SEQ * hq * hd),
+                    pool.take_cascade_counts(),
+                )
+            };
+
+            // Arm A: TC cascade enabled and eligible (graph key must bypass capture).
+            assert!(
+                pool.window_graph_cascade_key(N_SEQ, shared).is_none(),
+                "{label}"
+            );
+            let (out_tc, counts_tc) = run_arm(&pool, Some(prefix_bt));
+            assert_eq!(counts_tc, (1, 1), "{label}: expected 1 TC cascade dispatch");
+
+            // Arm B: TC enabled but missing prefix_bt -> scalar cascade fallback.
+            let (out_no_bt, counts_no_bt) = run_arm(&pool, None);
+            assert_eq!(counts_no_bt, (1, 0), "{label}: expected scalar fallback");
+
+            // Arm C: TC rolled back (=0) -> graph key present and scalar cascade matches Arm B.
+            pool.set_cascade_for_test(CascadeAttnPolicy::ExplicitOptIn, false, true, sm_count);
+            assert!(
+                pool.window_graph_cascade_key(N_SEQ, shared).is_some(),
+                "{label}"
+            );
+            let (out_scalar, counts_scalar) = run_arm(&pool, None);
+            assert_eq!(counts_scalar, (1, 0), "{label}: expected scalar rollback");
+
+            assert_eq!(
+                out_no_bt.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                out_scalar.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{label}: missing-bt fallback must match rollback=0 bit-for-bit"
+            );
+            let mut max_abs = 0.0f32;
+            for (&a, &b) in out_tc.iter().zip(&out_scalar) {
+                assert!(
+                    a.is_finite() && b.is_finite(),
+                    "{label}: non-finite {a} vs {b}"
+                );
+                max_abs = max_abs.max((a - b).abs());
+            }
+            assert!(max_abs < 5e-3, "{label}: TC vs scalar max_abs={max_abs}");
         }
     }
 }
