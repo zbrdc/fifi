@@ -4039,8 +4039,11 @@ impl CompactedExpertStore {
                         ..
                     } = &layer.residency
                     {
-                        reset_res = last_seen_dev
-                            .write_at(stream, 0, &seed_last_seen_bytes(bank.slots_of()));
+                        reset_res = last_seen_dev.write_at(
+                            stream,
+                            0,
+                            &seed_last_seen_bytes(bank.slots_of()),
+                        );
                         if reset_res.is_err() {
                             break;
                         }
