@@ -25,8 +25,8 @@ pub(crate) fn check_gguf_backend() -> Result<(), EngError> {
 }
 
 pub(crate) fn check_backend() -> Result<(), EngError> {
-    if crate::family::step::metal_serve::inkling2_mini_metal_selected_from_env()? {
-        return crate::family::step::metal_serve::check_inkling2_mini_metal_backend();
+    if super::metal_serve::inkling2_mini_metal_selected_from_env()? {
+        return super::metal_serve::check_inkling2_mini_metal_backend();
     }
     check_backend_with(NATIVE_MLX, std::env::var_os(ENABLE_MLX).as_deref())
 }
@@ -35,19 +35,17 @@ pub(crate) fn check_backend_for_entry(
     model_dir: &Path,
     context: Option<u32>,
 ) -> Result<(), EngError> {
-    let selection =
-        crate::family::step::metal_serve::inkling2_mini_metal_selection(model_dir, context)?;
+    let selection = super::metal_serve::inkling2_mini_metal_selection(model_dir, context)?;
     if selection.use_metal() {
-        return crate::family::step::metal_serve::check_inkling2_mini_metal_backend();
+        return super::metal_serve::check_inkling2_mini_metal_backend();
     }
     check_backend_with(NATIVE_MLX, std::env::var_os(ENABLE_MLX).as_deref())
 }
 
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn uses_mlx_backend(model_dir: &Path, context: Option<u32>) -> bool {
-    let use_metal =
-        crate::family::step::metal_serve::inkling2_mini_metal_selection(model_dir, context)
-            .is_ok_and(|selection| selection.use_metal());
+    let use_metal = super::metal_serve::inkling2_mini_metal_selection(model_dir, context)
+        .is_ok_and(|selection| selection.use_metal());
     !use_metal && check_backend_with(NATIVE_MLX, std::env::var_os(ENABLE_MLX).as_deref()).is_ok()
 }
 
@@ -83,7 +81,7 @@ pub(crate) fn prefix_reuse_metal_enabled(
     model_dir: &Path,
     context: Option<u32>,
 ) -> Result<bool, EngError> {
-    crate::family::step::metal_serve::inkling2_mini_metal_prefix_reuse_allowed(model_dir, context)
+    super::metal_serve::inkling2_mini_metal_prefix_reuse_allowed(model_dir, context)
 }
 
 pub(crate) fn prefix_reuse_allowed(
@@ -105,22 +103,20 @@ pub(crate) fn start_engine(
     kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32, bool), EngError> {
-    let selection =
-        crate::family::step::metal_serve::inkling2_mini_metal_selection(model_dir, context)?;
+    let selection = super::metal_serve::inkling2_mini_metal_selection(model_dir, context)?;
     if selection.use_metal() {
-        crate::family::step::metal_serve::check_inkling2_mini_metal_backend()?;
+        super::metal_serve::check_inkling2_mini_metal_backend()?;
         let context = context_limit(context)?;
         let kv_disk_armed = kv_cache.is_some();
-        let (engine, bundle, context) =
-            crate::family::step::metal_serve::start_inkling2_mini_entry(
-                model_dir,
-                tokenizer_dir,
-                context,
-                prefix_reuse,
-                kv_cache,
-                selection,
-                ready_note,
-            )?;
+        let (engine, bundle, context) = super::metal_serve::start_inkling2_mini_entry(
+            model_dir,
+            tokenizer_dir,
+            context,
+            prefix_reuse,
+            kv_cache,
+            selection,
+            ready_note,
+        )?;
         return Ok((engine, bundle, context, kv_disk_armed));
     }
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
