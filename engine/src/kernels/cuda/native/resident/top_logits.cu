@@ -56,6 +56,86 @@ namespace {
 constexpr int kWarpRowScoreThreads = 256;
 constexpr int kRowScoreTop = 5;
 constexpr int kMaxWarps = 32;
+constexpr int kPow2TableSize = 64;
+constexpr float kExpCutoff = -40.0f;
+constexpr double kInvLn2Times64 = 92.332482616893658;
+constexpr double kLn2Over64 = 0.010830424696249145;
+constexpr float kLn2Over64Hi = (float)kLn2Over64;
+constexpr float kLn2Over64Mi = (float)(kLn2Over64 - (double)kLn2Over64Hi);
+constexpr float kLn2Over64Lo =
+    (float)((kLn2Over64 - (double)kLn2Over64Hi) - (double)kLn2Over64Mi);
+
+struct Df {
+    float hi;
+    float lo;
+};
+
+__device__ __forceinline__ Df two_sum(float a, float b) {
+    const float s = a + b;
+    const float v = s - a;
+    const float e = (a - (s - v)) + (b - v);
+    return Df{s, e};
+}
+
+__device__ __forceinline__ Df two_diff(float a, float b) {
+    const float s = a - b;
+    const float v = s - a;
+    const float e = (a - (s - v)) - (b + v);
+    return Df{s, e};
+}
+
+__device__ __forceinline__ Df fast_two_sum(float a, float b) {
+    const float s = a + b;
+    const float e = b - (s - a);
+    return Df{s, e};
+}
+
+__device__ __forceinline__ Df df_add(Df a, Df b) {
+    Df s = two_sum(a.hi, b.hi);
+    s.lo += a.lo + b.lo;
+    return fast_two_sum(s.hi, s.lo);
+}
+
+__device__ __forceinline__ Df df_add_f(Df a, float b) {
+    Df s = two_sum(a.hi, b);
+    s.lo += a.lo;
+    return fast_two_sum(s.hi, s.lo);
+}
+
+__device__ __forceinline__ Df df_mul(Df a, Df b) {
+    const float p = a.hi * b.hi;
+    const float e = fmaf(a.hi, b.hi, -p);
+    const float lo = fmaf(a.hi, b.lo, fmaf(a.lo, b.hi, e));
+    return fast_two_sum(p, lo);
+}
+
+__device__ __forceinline__ void init_pow2_table(float *s_pow2_hi, float *s_pow2_lo, int tid) {
+    static_assert(kWarpRowScoreThreads >= kPow2TableSize, "block must populate full pow2 table");
+    if (tid < kPow2TableSize) {
+        const double p = exp2((double)tid * (1.0 / (double)kPow2TableSize));
+        const float hi = (float)p;
+        s_pow2_hi[tid] = hi;
+        s_pow2_lo[tid] = (float)(p - (double)hi);
+    }
+}
+
+/* Computes exp(delta) for delta in (kExpCutoff, 0] in double-float arithmetic to avoid 1:64 FP64
+ * ALU throughput while keeping worst-case entropy error < 1e-8 (over 100x below 1e-6). */
+__device__ __forceinline__ Df exp_neg_df(Df delta, const float *s_pow2_hi, const float *s_pow2_lo) {
+    const int idx = (int)rintf(delta.hi * (float)kInvLn2Times64);
+    const int m = idx & (kPow2TableSize - 1);
+    const int q = (idx - m) / kPow2TableSize;
+    const float fi = (float)idx;
+    float r = fmaf(-fi, kLn2Over64Hi, delta.hi);
+    r = fmaf(-fi, kLn2Over64Mi, r);
+    r = fmaf(-fi, kLn2Over64Lo, r) + delta.lo;
+    const float corr = r * fmaf(r, fmaf(r, fmaf(r, 1.0f / 24.0f, 1.0f / 6.0f), 0.5f), 1.0f);
+    const float t_hi = s_pow2_hi[m];
+    const float t_lo = s_pow2_lo[m];
+    const Df w = fast_two_sum(t_hi, fmaf(t_hi, corr, t_lo));
+    const float scale_q = __int_as_float((q + 127) << 23);
+    return Df{w.hi * scale_q, w.lo * scale_q};
+}
 
 __device__ __forceinline__ bool warp_ranks_before(float value, unsigned id, float other,
                                                   unsigned other_id) {
@@ -146,6 +226,49 @@ __device__ __forceinline__ void combine_stats(float &max_value, double &z,
     max_value = merged_max;
 }
 
+__device__ __forceinline__ void row_score_scan_row(
+    const float *x, int n, int vocab_offset, int tid, int stride, const float *s_pow2_hi,
+    const float *s_pow2_lo, TopFive &best, int &unmasked, float &max_seen, double &z, double &s,
+    bool &bad) {
+    Df z_df{0.0f, 0.0f};
+    Df s_df{0.0f, 0.0f};
+    for (int i = tid; i < n; i += stride) {
+        const float value = x[i];
+        if (isnan(value) || value == INFINITY) { bad = true; break; }
+        if (!isfinite(value)) continue;
+        ++unmasked;
+        top_insert(best, value, (unsigned)(vocab_offset + i));
+        if (value > max_seen) {
+            if (z_df.hi == 0.0f) {
+                max_seen = value;
+                z_df = Df{1.0f, 0.0f};
+                s_df = Df{0.0f, 0.0f};
+            } else {
+                const float delta_hi = max_seen - value;
+                if (!(delta_hi > kExpCutoff)) {
+                    z_df = Df{1.0f, 0.0f};
+                    s_df = Df{0.0f, 0.0f};
+                } else {
+                    const Df delta = two_diff(max_seen, value);
+                    const Df scale = exp_neg_df(delta, s_pow2_hi, s_pow2_lo);
+                    s_df = df_mul(scale, df_add(s_df, df_mul(delta, z_df)));
+                    z_df = df_add_f(df_mul(scale, z_df), 1.0f);
+                }
+                max_seen = value;
+            }
+        } else {
+            const float delta_hi = value - max_seen;
+            if (!(delta_hi > kExpCutoff)) continue;
+            const Df delta = two_diff(value, max_seen);
+            const Df weight = exp_neg_df(delta, s_pow2_hi, s_pow2_lo);
+            z_df = df_add(z_df, weight);
+            s_df = df_add(s_df, df_mul(weight, delta));
+        }
+    }
+    z = (double)z_df.hi + (double)z_df.lo;
+    s = (double)s_df.hi + (double)s_df.lo;
+}
+
 __device__ __forceinline__ void row_score_warp_body(const float *x, int n, unsigned selected,
                                                     unsigned *ids, float *lp, float *summary,
                                                     unsigned *count, unsigned *status) {
@@ -155,12 +278,15 @@ __device__ __forceinline__ void row_score_warp_body(const float *x, int n, unsig
     __shared__ float warp_max[kMaxWarps];
     __shared__ double warp_z[kMaxWarps];
     __shared__ double warp_s[kMaxWarps];
+    __shared__ float s_pow2_hi[kPow2TableSize];
+    __shared__ float s_pow2_lo[kPow2TableSize];
     __shared__ int block_status;
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
     const int stride = blockDim.x;
     if (tid == 0) block_status = 0;
+    init_pow2_table(s_pow2_hi, s_pow2_lo, tid);
     __syncthreads();
 
     TopFive best = top_empty();
@@ -169,31 +295,8 @@ __device__ __forceinline__ void row_score_warp_body(const float *x, int n, unsig
     float max_seen = -INFINITY;
     double z = 0.0;
     double s = 0.0;
-    for (int i = tid; i < n; i += stride) {
-        const float value = x[i];
-        if (isnan(value) || value == INFINITY) { bad = true; break; }
-        if (!isfinite(value)) continue;
-        ++unmasked;
-        top_insert(best, value, (unsigned)i);
-        if (value > max_seen) {
-            if (z == 0.0) {
-                max_seen = value;
-                z = 1.0;
-                s = 0.0;
-            } else {
-                const double delta = (double)max_seen - (double)value;
-                const double scale = exp(delta);
-                s = scale * (s + delta * z);
-                z = scale * z + 1.0;
-                max_seen = value;
-            }
-        } else {
-            const double delta = (double)value - (double)max_seen;
-            const double weight = exp(delta);
-            z += weight;
-            s += weight * delta;
-        }
-    }
+    row_score_scan_row(x, n, 0, tid, stride, s_pow2_hi, s_pow2_lo, best, unmasked, max_seen, z, s,
+                       bad);
     if (bad) atomicExch(&block_status, 1);
 
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -319,6 +422,8 @@ __global__ void row_score_batch_tile_kernel(const float *x, int tile_n, int row_
     __shared__ float warp_max[kMaxWarps];
     __shared__ double warp_z[kMaxWarps];
     __shared__ double warp_s[kMaxWarps];
+    __shared__ float s_pow2_hi[kPow2TableSize];
+    __shared__ float s_pow2_lo[kPow2TableSize];
     __shared__ int block_status;
     const int row = blockIdx.x;
     const float *row_x = x + (size_t)row * (size_t)row_stride;
@@ -327,6 +432,7 @@ __global__ void row_score_batch_tile_kernel(const float *x, int tile_n, int row_
     const int warp = tid >> 5;
     const int stride = blockDim.x;
     if (tid == 0) block_status = 0;
+    init_pow2_table(s_pow2_hi, s_pow2_lo, tid);
     __syncthreads();
 
     TopFive best = top_empty();
@@ -335,31 +441,8 @@ __global__ void row_score_batch_tile_kernel(const float *x, int tile_n, int row_
     float max_seen = -INFINITY;
     double z = 0.0;
     double s = 0.0;
-    for (int i = tid; i < tile_n; i += stride) {
-        const float value = row_x[i];
-        if (isnan(value) || value == INFINITY) { bad = true; break; }
-        if (!isfinite(value)) continue;
-        ++unmasked;
-        top_insert(best, value, (unsigned)(vocab_offset + i));
-        if (value > max_seen) {
-            if (z == 0.0) {
-                max_seen = value;
-                z = 1.0;
-                s = 0.0;
-            } else {
-                const double delta = (double)max_seen - (double)value;
-                const double scale = exp(delta);
-                s = scale * (s + delta * z);
-                z = scale * z + 1.0;
-                max_seen = value;
-            }
-        } else {
-            const double delta = (double)value - (double)max_seen;
-            const double weight = exp(delta);
-            z += weight;
-            s += weight * delta;
-        }
-    }
+    row_score_scan_row(row_x, tile_n, vocab_offset, tid, stride, s_pow2_hi, s_pow2_lo, best,
+                       unmasked, max_seen, z, s, bad);
     if (bad) atomicExch(&block_status, 1);
 
     for (int offset = 16; offset > 0; offset >>= 1) {

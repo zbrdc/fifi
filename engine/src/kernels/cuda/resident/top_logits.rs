@@ -1383,4 +1383,137 @@ mod tests {
             "expected NaN error: {err:?}"
         );
     }
+
+    #[test]
+    fn compact_row_score_matches_host_on_adversarial_bimodal_and_cutoff() {
+        if !testkit::device_present("row score double-float adversarial parity") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        // Bimodal worst-case for exp() relative error: 2 entries at 0.0 and 248,315 entries at
+        // -ln(124,160), plus cutoff-boundary entries (-39.9, -40.0, -40.1) placed on tid=0
+        // (multiples of 256) so row_score_scan_row exercises its cutoff-skip branch.
+        let n = 248_320usize;
+        let tail_val = -(124_160.0_f64.ln()) as f32;
+        let mut bimodal = vec![tail_val; n];
+        bimodal[0] = 0.0;
+        bimodal[256] = -39.9;
+        bimodal[512] = -40.0;
+        bimodal[768] = -40.1;
+        bimodal[n / 2] = 0.0;
+        let got_bi = assert_row_score_parity(&ctx, &stream, &bimodal, 256, "bimodal_248k");
+        // Place rising-max entries on tid=0 (stride 256) so the same lane exercises DF rescale
+        // and rising-max cutoff reset at 41.0 (not just combine_stats).
+        let seq = [-45.0_f32, -40.0, -39.9, -10.0, -0.5, 0.0, 1.0, 41.0, 41.25];
+        let mut rising = vec![f32::NEG_INFINITY; seq.len() * 256];
+        for (k, &v) in seq.iter().enumerate() {
+            rising[k * 256] = v;
+        }
+        assert_row_score_parity(&ctx, &stream, &rising, 7 * 256, "rising_cutoff_reset");
+        // Verify near-FLT_MAX overflow/skip and tie handling on tid=0 using relative tolerance
+        // since f32 summary rounding at 1e38 exceeds 1e-6 absolute difference against f64.
+        let extreme_seq = [1.0e38_f32, -1.0e38, 1.0e38];
+        let mut extreme = vec![f32::NEG_INFINITY; extreme_seq.len() * 256];
+        for (k, &v) in extreme_seq.iter().enumerate() {
+            extreme[k * 256] = v;
+        }
+        let ex_dev = testkit::upload_f32(&ctx, &extreme);
+        let got_ex = ctx
+            .row_score(
+                &stream,
+                ex_dev.range(0, extreme.len() * 4).unwrap(),
+                extreme.len(),
+                256,
+            )
+            .expect("near_flt_max row_score");
+        let ln2 = std::f64::consts::LN_2;
+        let max_f64 = f64::from(1.0e38_f32);
+        let sel_f64 = f64::from(-1.0e38_f32);
+        let analytical_sel = (sel_f64 - max_f64) - ln2;
+        let analytical_margin = max_f64 - sel_f64;
+        assert_eq!(got_ex.argmax, 0);
+        assert_eq!(got_ex.runner_up, 512);
+        assert!((f64::from(got_ex.entropy) - ln2).abs() < 1e-6);
+        assert!(
+            (f64::from(got_ex.selected_logprob) - analytical_sel).abs() / analytical_sel.abs()
+                < 1e-6
+        );
+        assert!(
+            (f64::from(got_ex.margin) - analytical_margin).abs() / analytical_margin.abs() < 1e-6
+        );
+        // Confirm row_score_batch_launch matches single-row exactly on the bimodal row.
+        let dev = testkit::upload_f32(&ctx, &bimodal);
+        let out = testkit::upload_filled(&ctx, 0, 60);
+        ctx.row_score_batch_launch(
+            &stream,
+            dev.range(0, n * 4).expect("bimodal"),
+            n,
+            n,
+            &[256],
+            out.range(0, 60).expect("out"),
+        )
+        .expect("batch bimodal launch");
+        let batch = ctx
+            .row_score_batch_readback_range(&stream, out.range(0, 60).unwrap(), 1, n)
+            .expect("batch bimodal readback");
+        assert_eq!(batch[0], got_bi);
+    }
+
+    #[test]
+    #[ignore = "microbenchmark"]
+    fn row_score_batch_microbenchmark() {
+        if !testkit::device_present("row score microbenchmark") {
+            return;
+        }
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let n = 248_320usize;
+        let max_b = 64usize;
+        let mut flat = vec![0.0f32; max_b * n];
+        for (i, v) in flat.iter_mut().enumerate() {
+            *v = ((i as f32) * 0.013_13).sin() * 8.0 - ((i % 29) as f32) * 0.15;
+        }
+        let selected: Vec<u32> = (0..max_b).map(|r| ((r * 997 + 17) % n) as u32).collect();
+        let dev = testkit::upload_f32(&ctx, &flat);
+        let out = testkit::upload_filled(&ctx, 0, max_b * 60);
+        let t_host = std::time::Instant::now();
+        let _ = score_row(0, &flat[..n], n, selected[0], 5).expect("host score");
+        let host_us = t_host.elapsed().as_secs_f64() * 1e6;
+        for b in [1usize, 32, 64] {
+            let in_bytes = b * n * 4;
+            let out_bytes = b * 60;
+            for _ in 0..5 {
+                ctx.row_score_batch_launch(
+                    &stream,
+                    dev.range(0, in_bytes).unwrap(),
+                    n,
+                    n,
+                    &selected[..b],
+                    out.range(0, out_bytes).unwrap(),
+                )
+                .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let iters = 50usize;
+            let started = std::time::Instant::now();
+            for _ in 0..iters {
+                ctx.row_score_batch_launch(
+                    &stream,
+                    dev.range(0, in_bytes).unwrap(),
+                    n,
+                    n,
+                    &selected[..b],
+                    out.range(0, out_bytes).unwrap(),
+                )
+                .unwrap();
+            }
+            stream.synchronize().unwrap();
+            let total_us = started.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            eprintln!(
+                "row_score_batch b={b} n={n} total_us={total_us:.2} per_row_us={:.2} host_1row_us={host_us:.2}",
+                total_us / b as f64
+            );
+        }
+    }
 }
