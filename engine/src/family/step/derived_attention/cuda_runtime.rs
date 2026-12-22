@@ -2922,7 +2922,8 @@ mod tests {
         assert!(!eligible_geometry(32, 0, 256));
         assert!(!eligible_geometry(33, 8, 256));
         assert!(!eligible_geometry(17, 1, 256));
-        assert!(!eligible_geometry(8, 8, 96));
+        assert!(eligible_geometry(8, 8, 96));
+        assert!(!eligible_geometry(8, 8, 95));
         assert!(!eligible_geometry(8, 8, 512));
     }
 }
