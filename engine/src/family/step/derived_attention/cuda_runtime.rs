@@ -1540,7 +1540,7 @@ fn bad(what: &str) -> EngError {
 }
 
 #[cfg(test)]
-fn f16_bytes(v: &[f16]) -> Vec<u8> {
+fn f16_bytes(v: &[half::f16]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
 
