@@ -788,3 +788,466 @@ extern "C" int inference_cuda_mamba_residual_fast_launch(
                             : static_cast<int>(failure.err);
     }
 }
+
+/* ---------- Batched Mamba-2 prefill kernels (zero-memset, pure GPU HBM/SRAM) ---------- */
+
+namespace {
+
+__global__ void conv1d_prefill_k4_kernel(
+    float *__restrict__ conv_state,
+    const float *__restrict__ proj,
+    const float *__restrict__ weight,
+    const float *__restrict__ bias,
+    float *__restrict__ conv_out,
+    unsigned int *__restrict__ nonfinite,
+    size_t n_rows, size_t conv_dim, size_t inner_size, size_t proj_dim) {
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    for (size_t ch = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         ch < conv_dim; ch += stride) {
+        const size_t base = ch * 4;
+        float s0 = conv_state[base + 0];
+        float s1 = conv_state[base + 1];
+        float s2 = conv_state[base + 2];
+        float s3 = conv_state[base + 3];
+        const float w0 = weight[base + 0];
+        const float w1 = weight[base + 1];
+        const float w2 = weight[base + 2];
+        const float w3 = weight[base + 3];
+        const float b = bias[ch];
+        bool bad = false;
+        for (size_t t = 0; t < n_rows; ++t) {
+            const float x = proj[t * proj_dim + inner_size + ch];
+            s0 = s1;
+            s1 = s2;
+            s2 = s3;
+            s3 = x;
+            const float sum = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, fmaf(s3, w3, b))));
+            const float val = silu_device(sum);
+            if (!isfinite(val))
+                bad = true;
+            else
+                conv_out[t * conv_dim + ch] = val;
+        }
+        conv_state[base + 0] = s0;
+        conv_state[base + 1] = s1;
+        conv_state[base + 2] = s2;
+        conv_state[base + 3] = s3;
+        if (bad) atomicOr(nonfinite, 1u);
+    }
+}
+
+__global__ void conv1d_prefill_kernel(
+    float *__restrict__ conv_state,
+    const float *__restrict__ proj,
+    const float *__restrict__ weight,
+    const float *__restrict__ bias,
+    float *__restrict__ conv_out,
+    unsigned int *__restrict__ nonfinite,
+    size_t n_rows, size_t conv_dim, size_t conv_kernel,
+    size_t inner_size, size_t proj_dim) {
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    for (size_t ch = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         ch < conv_dim; ch += stride) {
+        float *state = conv_state + ch * conv_kernel;
+        const float *w = weight + ch * conv_kernel;
+        const float b = bias[ch];
+        bool bad = false;
+        for (size_t t = 0; t < n_rows; ++t) {
+            for (size_t i = 0; i + 1 < conv_kernel; ++i) state[i] = state[i + 1];
+            state[conv_kernel - 1] = proj[t * proj_dim + inner_size + ch];
+            float sum = b;
+            for (size_t i = 0; i < conv_kernel; ++i) sum = fmaf(state[i], w[i], sum);
+            const float val = silu_device(sum);
+            if (!isfinite(val))
+                bad = true;
+            else
+                conv_out[t * conv_dim + ch] = val;
+        }
+        if (bad) atomicOr(nonfinite, 1u);
+    }
+}
+
+/* 1 warp per (head, head_dim) row, 4 warps/CTA; ssm_state lives in float4 registers
+ * across all n_rows tokens (kVec4PerLane=1 => state_size=128, 2 => state_size=256).
+ * Reads/writes ssm_state ONCE per prefill and precomputes a = -expf(a_log[h]) once. */
+template <int kVec4PerLane, bool kFuseGate>
+__global__ void ssm_prefill_reg_kernel(
+    float *__restrict__ ssm_state,
+    const float *__restrict__ conv_out,
+    const float *__restrict__ proj,
+    const float *__restrict__ dt_bias,
+    const float *__restrict__ a_log,
+    const float *__restrict__ d,
+    float *__restrict__ out,
+    unsigned int *__restrict__ nonfinite,
+    size_t n_rows, size_t num_heads, size_t head_dim, size_t n_groups,
+    size_t inner_size, size_t conv_dim, size_t proj_dim,
+    float time_step_min) {
+    constexpr size_t kStateSize = static_cast<size_t>(kVec4PerLane) * kWarp * 4u;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
+    const size_t total = num_heads * head_dim;
+    const size_t row_stride = static_cast<size_t>(gridDim.x) * kFastWarps;
+    const size_t heads_per_group = num_heads / n_groups;
+    const size_t grouped = n_groups * kStateSize;
+
+    for (size_t row = static_cast<size_t>(blockIdx.x) * kFastWarps + warp;
+         row < total; row += row_stride) {
+        const size_t h = row / head_dim;
+        const size_t group = h / heads_per_group;
+
+        float4 *s4 = reinterpret_cast<float4 *>(ssm_state + row * kStateSize);
+        float4 st[kVec4PerLane];
+        #pragma unroll
+        for (int k = 0; k < kVec4PerLane; ++k) st[k] = s4[lane + k * kWarp];
+
+        float dt_b = 0.0f;
+        float a_neg = 0.0f;
+        float dh = 0.0f;
+        if (lane == 0) {
+            dt_b = dt_bias[h];
+            a_neg = -expf(a_log[h]);
+            dh = d[h];
+        }
+        dt_b = __shfl_sync(0xffffffffu, dt_b, 0);
+        a_neg = __shfl_sync(0xffffffffu, a_neg, 0);
+        dh = __shfl_sync(0xffffffffu, dh, 0);
+
+        bool bad = false;
+        const size_t dt_col = inner_size + conv_dim + h;
+        const size_t b_col = inner_size + group * kStateSize;
+        const size_t c_col = inner_size + grouped + group * kStateSize;
+
+        for (size_t t = 0; t < n_rows; ++t) {
+            const float *c_row = conv_out + t * conv_dim;
+            const float *p_row = proj + t * proj_dim;
+            float step = 0.0f;
+            float decay = 0.0f;
+            float xi = 0.0f;
+            if (lane == 0) {
+                const float raw = p_row[dt_col] + dt_b;
+                const float sp = raw > 20.0f ? raw : logf(1.0f + expf(raw));
+                step = fmaxf(sp, time_step_min);
+                decay = expf(step * a_neg);
+                xi = c_row[row];
+            }
+            step = __shfl_sync(0xffffffffu, step, 0);
+            decay = __shfl_sync(0xffffffffu, decay, 0);
+            xi = __shfl_sync(0xffffffffu, xi, 0);
+            const float step_xi = step * xi;
+
+            const float4 *b4 = reinterpret_cast<const float4 *>(c_row + b_col);
+            const float4 *c4 = reinterpret_cast<const float4 *>(c_row + c_col);
+            float y = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < kVec4PerLane; ++k) {
+                const size_t idx = lane + k * kWarp;
+                const float4 bv = b4[idx];
+                const float4 cv = c4[idx];
+                st[k].x = fmaf(st[k].x, decay, step_xi * bv.x);
+                st[k].y = fmaf(st[k].y, decay, step_xi * bv.y);
+                st[k].z = fmaf(st[k].z, decay, step_xi * bv.z);
+                st[k].w = fmaf(st[k].w, decay, step_xi * bv.w);
+                y = fmaf(st[k].x, cv.x, y);
+                y = fmaf(st[k].y, cv.y, y);
+                y = fmaf(st[k].z, cv.z, y);
+                y = fmaf(st[k].w, cv.w, y);
+            }
+            y = warp_sum(y);
+            if (lane == 0) {
+                float val = fmaf(dh, xi, y);
+                if (kFuseGate) val *= silu_device(p_row[row]);
+                if (!isfinite(val))
+                    bad = true;
+                else
+                    out[t * inner_size + row] = val;
+            }
+        }
+
+        #pragma unroll
+        for (int k = 0; k < kVec4PerLane; ++k) s4[lane + k * kWarp] = st[k];
+        if (bad) atomicOr(nonfinite, 1u);
+    }
+}
+
+template <bool kApplyGate>
+__global__ void gated_norm_prefill_kernel(
+    const float *__restrict__ scan,
+    const float *__restrict__ proj,
+    const float *__restrict__ weight,
+    float *__restrict__ out,
+    unsigned int *__restrict__ nonfinite,
+    size_t inner_size, size_t group_size, size_t proj_dim, float eps) {
+    __shared__ float warp_sums[kFastWarps];
+    const size_t g = blockIdx.x;
+    const size_t t = blockIdx.y;
+    const size_t col_base = g * group_size;
+    const float *s = scan + t * inner_size + col_base;
+    const float *gt = kApplyGate ? (proj + t * proj_dim + col_base) : nullptr;
+    const float *w = weight + col_base;
+    float *o = out + t * inner_size + col_base;
+
+    float local = 0.0f;
+    for (size_t i = threadIdx.x; i < group_size; i += blockDim.x) {
+        const float v = kApplyGate ? (s[i] * silu_device(gt[i])) : s[i];
+        o[i] = v;
+        local = fmaf(v, v, local);
+    }
+    local = warp_sum(local);
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
+    if (lane == 0) warp_sums[warp] = local;
+    __syncthreads();
+
+    if (warp == 0) {
+        float total_sq = (lane < kFastWarps) ? warp_sums[lane] : 0.0f;
+        total_sq = warp_sum(total_sq);
+        if (lane == 0) {
+            warp_sums[0] = __frsqrt_rn(total_sq / static_cast<float>(group_size) + eps);
+        }
+    }
+    __syncthreads();
+
+    const float scale = warp_sums[0];
+    bool bad = false;
+    for (size_t i = threadIdx.x; i < group_size; i += blockDim.x) {
+        const float val = (o[i] * scale) * w[i];
+        if (!isfinite(val))
+            bad = true;
+        else
+            o[i] = val;
+    }
+    if (bad) atomicOr(nonfinite, 1u);
+}
+
+}  // namespace
+
+extern "C" int inference_cuda_mamba_conv1d_prefill_launch(
+    float *conv_state, size_t conv_state_bytes,
+    const float *proj, size_t proj_bytes,
+    const float *weight, size_t weight_bytes,
+    const float *bias, size_t bias_bytes,
+    float *conv_out, size_t conv_out_bytes,
+    unsigned int *nonfinite,
+    size_t n_rows, size_t conv_dim, size_t conv_kernel,
+    size_t inner_size, size_t proj_dim,
+    void *stream, int *out_stage) {
+    Failure failure;
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (n_rows == 0 || conv_dim == 0 || conv_kernel == 0 || proj_dim == 0 ||
+            inner_size > proj_dim || conv_dim > proj_dim - inner_size)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (conv_dim > SIZE_MAX / sizeof(float) ||
+            conv_kernel > (SIZE_MAX / sizeof(float)) / conv_dim ||
+            n_rows > (SIZE_MAX / sizeof(float)) / conv_dim ||
+            n_rows > (SIZE_MAX / sizeof(float)) / proj_dim)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const size_t state_bytes = conv_dim * conv_kernel * sizeof(float);
+        const size_t vec_bytes = conv_dim * sizeof(float);
+        const size_t p_bytes = n_rows * proj_dim * sizeof(float);
+        const size_t o_bytes = n_rows * conv_dim * sizeof(float);
+        if (!step_usable(conv_state, conv_state_bytes, state_bytes) ||
+            !step_usable(proj, proj_bytes, p_bytes) ||
+            !step_usable(weight, weight_bytes, state_bytes) ||
+            !step_usable(bias, bias_bytes, vec_bytes) ||
+            !step_usable(conv_out, conv_out_bytes, o_bytes) ||
+            !nf_usable(nonfinite))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (!ptr_apart(conv_state, state_bytes, proj, p_bytes) ||
+            !ptr_apart(conv_state, state_bytes, weight, state_bytes) ||
+            !ptr_apart(conv_state, state_bytes, bias, vec_bytes) ||
+            !ptr_apart(conv_state, state_bytes, conv_out, o_bytes) ||
+            !ptr_apart(conv_out, o_bytes, proj, p_bytes) ||
+            !ptr_apart(conv_out, o_bytes, weight, state_bytes) ||
+            !ptr_apart(conv_out, o_bytes, bias, vec_bytes) ||
+            !ptr_apart(nonfinite, sizeof(unsigned int), conv_state, state_bytes) ||
+            !ptr_apart(nonfinite, sizeof(unsigned int), conv_out, o_bytes))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const cudaError_t sticky = cudaPeekAtLastError();
+        if (sticky != cudaSuccess && sticky_prior(sticky, out_stage))
+            return static_cast<int>(sticky);
+        cudaStream_t s = static_cast<cudaStream_t>(stream);
+        if (conv_kernel == 4) {
+            conv1d_prefill_k4_kernel<<<grid_for(conv_dim), kStepThreads, 0, s>>>(
+                conv_state, proj, weight, bias, conv_out, nonfinite,
+                n_rows, conv_dim, inner_size, proj_dim);
+        } else {
+            conv1d_prefill_kernel<<<grid_for(conv_dim), kStepThreads, 0, s>>>(
+                conv_state, proj, weight, bias, conv_out, nonfinite,
+                n_rows, conv_dim, conv_kernel, inner_size, proj_dim);
+        }
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return static_cast<int>(failure.err);
+    } catch (...) {
+        report_stage(out_stage, failure.stage);
+        return failure.ok() ? INFERENCE_CUDA_NATIVE_EXCEPTION
+                            : static_cast<int>(failure.err);
+    }
+}
+
+extern "C" int inference_cuda_mamba_ssm_prefill_launch(
+    float *ssm_state, size_t ssm_state_bytes,
+    const float *conv_out, size_t conv_out_bytes,
+    const float *proj, size_t proj_bytes,
+    const float *dt_bias, size_t dt_bias_bytes,
+    const float *a_log, size_t a_log_bytes,
+    const float *d, size_t d_bytes,
+    float *out, size_t out_bytes,
+    unsigned int *nonfinite,
+    size_t n_rows, size_t num_heads, size_t head_dim,
+    size_t state_size, size_t n_groups,
+    size_t conv_dim, size_t proj_dim,
+    float time_step_min, int fuse_gate,
+    void *stream, int *out_stage) {
+    Failure failure;
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (n_rows == 0 || num_heads == 0 || head_dim == 0 || n_groups == 0 ||
+            (state_size != 128 && state_size != 256) ||
+            num_heads % n_groups != 0 ||
+            !std::isfinite(time_step_min) || time_step_min < 0.0f)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (num_heads > SIZE_MAX / head_dim || n_groups > SIZE_MAX / state_size)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const size_t inner_size = num_heads * head_dim;
+        const size_t grouped = n_groups * state_size;
+        if (grouped > SIZE_MAX / 2 || inner_size > SIZE_MAX - 2 * grouped)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const size_t min_conv_dim = inner_size + 2 * grouped;
+        if (conv_dim < min_conv_dim || inner_size % 4 != 0 || conv_dim % 4 != 0)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (inner_size > proj_dim || conv_dim > proj_dim - inner_size ||
+            num_heads > proj_dim - inner_size - conv_dim)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (inner_size > (SIZE_MAX / sizeof(float)) / state_size ||
+            n_rows > (SIZE_MAX / sizeof(float)) / inner_size ||
+            n_rows > (SIZE_MAX / sizeof(float)) / conv_dim ||
+            n_rows > (SIZE_MAX / sizeof(float)) / proj_dim)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const size_t state_bytes = inner_size * state_size * sizeof(float);
+        const size_t c_bytes = n_rows * conv_dim * sizeof(float);
+        const size_t p_bytes = n_rows * proj_dim * sizeof(float);
+        const size_t o_bytes = n_rows * inner_size * sizeof(float);
+        const size_t head_bytes = num_heads * sizeof(float);
+        if (!step_usable(ssm_state, ssm_state_bytes, state_bytes) ||
+            !step_usable(conv_out, conv_out_bytes, c_bytes) ||
+            !step_usable(proj, proj_bytes, p_bytes) ||
+            !step_usable(dt_bias, dt_bias_bytes, head_bytes) ||
+            !step_usable(a_log, a_log_bytes, head_bytes) ||
+            !step_usable(d, d_bytes, head_bytes) ||
+            !step_usable(out, out_bytes, o_bytes) ||
+            !nf_usable(nonfinite) ||
+            !is_aligned_16(ssm_state) || !is_aligned_16(conv_out))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (!ptr_apart(ssm_state, state_bytes, out, o_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, conv_out, c_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, proj, p_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, dt_bias, head_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, a_log, head_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, d, head_bytes) ||
+            !ptr_apart(out, o_bytes, conv_out, c_bytes) ||
+            !ptr_apart(out, o_bytes, proj, p_bytes) ||
+            !ptr_apart(nonfinite, sizeof(unsigned int), ssm_state, state_bytes) ||
+            !ptr_apart(nonfinite, sizeof(unsigned int), out, o_bytes))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const cudaError_t sticky = cudaPeekAtLastError();
+        if (sticky != cudaSuccess && sticky_prior(sticky, out_stage))
+            return static_cast<int>(sticky);
+        cudaStream_t s = static_cast<cudaStream_t>(stream);
+        const unsigned grid = ssm_fast_grid(inner_size);
+        const bool fg = (fuse_gate != 0);
+        if (state_size == 128 && fg) {
+            ssm_prefill_reg_kernel<1, true><<<grid, kFastThreads, 0, s>>>(
+                ssm_state, conv_out, proj, dt_bias, a_log, d, out, nonfinite,
+                n_rows, num_heads, head_dim, n_groups,
+                inner_size, conv_dim, proj_dim, time_step_min);
+        } else if (state_size == 128) {
+            ssm_prefill_reg_kernel<1, false><<<grid, kFastThreads, 0, s>>>(
+                ssm_state, conv_out, proj, dt_bias, a_log, d, out, nonfinite,
+                n_rows, num_heads, head_dim, n_groups,
+                inner_size, conv_dim, proj_dim, time_step_min);
+        } else if (fg) {
+            ssm_prefill_reg_kernel<2, true><<<grid, kFastThreads, 0, s>>>(
+                ssm_state, conv_out, proj, dt_bias, a_log, d, out, nonfinite,
+                n_rows, num_heads, head_dim, n_groups,
+                inner_size, conv_dim, proj_dim, time_step_min);
+        } else {
+            ssm_prefill_reg_kernel<2, false><<<grid, kFastThreads, 0, s>>>(
+                ssm_state, conv_out, proj, dt_bias, a_log, d, out, nonfinite,
+                n_rows, num_heads, head_dim, n_groups,
+                inner_size, conv_dim, proj_dim, time_step_min);
+        }
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return static_cast<int>(failure.err);
+    } catch (...) {
+        report_stage(out_stage, failure.stage);
+        return failure.ok() ? INFERENCE_CUDA_NATIVE_EXCEPTION
+                            : static_cast<int>(failure.err);
+    }
+}
+
+extern "C" int inference_cuda_mamba_gated_norm_prefill_launch(
+    const float *scan, size_t scan_bytes,
+    const float *proj, size_t proj_bytes,
+    const float *weight, size_t weight_bytes,
+    float *out, size_t out_bytes,
+    unsigned int *nonfinite,
+    size_t n_rows, size_t inner_size, size_t group_size, size_t proj_dim,
+    float eps, int apply_gate,
+    void *stream, int *out_stage) {
+    Failure failure;
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (n_rows == 0 || inner_size == 0 || group_size == 0 ||
+            inner_size % group_size != 0 ||
+            (inner_size / group_size) > 65535 || n_rows > 65535 ||
+            !std::isfinite(eps) || eps <= 0.0f)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const bool ag = (apply_gate != 0);
+        if (ag && proj_dim < inner_size)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (inner_size > SIZE_MAX / sizeof(float) ||
+            n_rows > (SIZE_MAX / sizeof(float)) / inner_size ||
+            (ag && n_rows > (SIZE_MAX / sizeof(float)) / proj_dim))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const size_t io_bytes = n_rows * inner_size * sizeof(float);
+        const size_t w_bytes = inner_size * sizeof(float);
+        const size_t p_bytes = ag ? (n_rows * proj_dim * sizeof(float)) : 0;
+        if (!step_usable(scan, scan_bytes, io_bytes) ||
+            !step_usable(weight, weight_bytes, w_bytes) ||
+            !step_usable(out, out_bytes, io_bytes) ||
+            !nf_usable(nonfinite) ||
+            (ag && !step_usable(proj, proj_bytes, p_bytes)))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (!ptr_apart(nonfinite, sizeof(unsigned int), out, io_bytes) ||
+            !ptr_apart(out, io_bytes, weight, w_bytes) ||
+            (out != scan && !ptr_apart(out, io_bytes, scan, io_bytes)) ||
+            (ag && !ptr_apart(out, io_bytes, proj, p_bytes)))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const cudaError_t sticky = cudaPeekAtLastError();
+        if (sticky != cudaSuccess && sticky_prior(sticky, out_stage))
+            return static_cast<int>(sticky);
+        cudaStream_t s = static_cast<cudaStream_t>(stream);
+        const dim3 grid(static_cast<unsigned>(inner_size / group_size),
+                        static_cast<unsigned>(n_rows));
+        if (ag) {
+            gated_norm_prefill_kernel<true><<<grid, kFastThreads, 0, s>>>(
+                scan, proj, weight, out, nonfinite,
+                inner_size, group_size, proj_dim, eps);
+        } else {
+            gated_norm_prefill_kernel<false><<<grid, kFastThreads, 0, s>>>(
+                scan, nullptr, weight, out, nonfinite,
+                inner_size, group_size, proj_dim, eps);
+        }
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return static_cast<int>(failure.err);
+    } catch (...) {
+        report_stage(out_stage, failure.stage);
+        return failure.ok() ? INFERENCE_CUDA_NATIVE_EXCEPTION
+                            : static_cast<int>(failure.err);
+    }
+}

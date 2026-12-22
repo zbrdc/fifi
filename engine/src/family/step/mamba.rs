@@ -233,79 +233,139 @@ pub(crate) fn mix_cuda(
         },
     )?;
 
-    let conv_out = Cuda::buffer_range(rows.conv_out, 0, conv_dim * F32)?;
-    let scan_row = Cuda::buffer_range(rows.scan, 0, inner * F32)?;
+    // 2. Recurrence: single-launch register-resident prefill when n > 1 and supported;
+    // otherwise zero-memset warp-coalesced fast decode step(s).
+    let can_prefill_reg = n > 1
+        && n <= 65535
+        && (d.state_size == 128 || d.state_size == 256)
+        && inner.is_multiple_of(4)
+        && conv_dim.is_multiple_of(4);
     let conv_w = Cuda::range_slice(layer.conv_weight, 0, d.ring_floats() * F32)?;
     let conv_b = Cuda::range_slice(layer.conv_bias, 0, conv_dim * F32)?;
     let dt_b = Cuda::range_slice(layer.dt_bias, 0, d.num_heads * F32)?;
     let a_log = Cuda::range_slice(layer.a_log, 0, d.num_heads * F32)?;
     let skip_d = Cuda::range_slice(layer.d, 0, d.num_heads * F32)?;
     let norm_w = Cuda::range_slice(layer.norm, 0, inner * F32)?;
-    let x_slice = Cuda::buffer_range(rows.conv_out, 0, inner * F32)?;
-    let b_slice = Cuda::buffer_range(rows.conv_out, inner * F32, grouped * F32)?;
-    let c_slice = Cuda::buffer_range(rows.conv_out, (inner + grouped) * F32, grouped * F32)?;
+    let normed_all = Cuda::buffer_range(normed_f32, 0, n * inner * F32)?;
 
-    // 2. Recurrence step(s): zero per-layer memsets, fused SiLU gate in ssm_step_fast.
-    for row in 0..n {
-        let row_byte_off = row * proj_dim * F32;
-        let gate_row = Cuda::buffer_range(rows.proj, row_byte_off, inner * F32)?;
-        let xbc_row = Cuda::buffer_range(rows.proj, row_byte_off + inner * F32, conv_dim * F32)?;
-        let dt_row = Cuda::buffer_range(
-            rows.proj,
-            row_byte_off + (inner + conv_dim) * F32,
-            d.num_heads * F32,
-        )?;
-        let norm_row = Cuda::buffer_range(normed_f32, row * inner * F32, inner * F32)?;
-
-        io.ctx.mamba_conv1d_step_fast(
+    if can_prefill_reg {
+        let conv_out_all = Cuda::buffer_range(rows.conv_out, 0, n * conv_dim * F32)?;
+        let scan_all = Cuda::buffer_range(rows.scan, 0, n * inner * F32)?;
+        io.ctx.mamba_conv1d_prefill(
             io.stream,
-            MambaConv1dCall {
-                conv_state: state.conv_state,
-                xbc: xbc_row,
-                weight: conv_w,
-                bias: conv_b,
-                out: conv_out,
-                nonfinite: rows.nonfinite,
-                conv_dim,
-                conv_kernel: d.conv_kernel,
-            },
+            state.conv_state,
+            proj_all,
+            conv_w,
+            conv_b,
+            conv_out_all,
+            rows.nonfinite,
+            n,
+            conv_dim,
+            d.conv_kernel,
+            inner,
+            proj_dim,
         )?;
-        io.ctx.mamba_ssm_step_fast(
+        io.ctx.mamba_ssm_prefill(
             io.stream,
-            MambaSsmCall {
-                ssm_state: state.ssm_state,
-                x: x_slice,
-                b: b_slice,
-                c: c_slice,
-                dt: dt_row,
-                dt_bias: dt_b,
-                a_log,
-                d: skip_d,
-                out: scan_row,
-                nonfinite: rows.nonfinite,
-                num_heads: d.num_heads,
-                head_dim: d.head_dim,
-                state_size: d.state_size,
-                n_groups: d.n_groups,
-                time_step_min: d.time_step_min,
-            },
-            Some(gate_row),
+            state.ssm_state,
+            conv_out_all,
+            proj_all,
+            dt_b,
+            a_log,
+            skip_d,
+            scan_all,
+            rows.nonfinite,
+            n,
+            d.num_heads,
+            d.head_dim,
+            d.state_size,
+            d.n_groups,
+            conv_dim,
+            proj_dim,
+            d.time_step_min,
+            true,
         )?;
-        io.ctx.mamba_gated_norm_fast(
+        io.ctx.mamba_gated_norm_prefill(
             io.stream,
-            scan_row,
+            scan_all,
             None,
             norm_w,
-            norm_row,
+            normed_all,
             rows.nonfinite,
+            n,
             inner,
             group_size,
+            proj_dim,
             d.eps,
         )?;
+    } else {
+        let conv_out = Cuda::buffer_range(rows.conv_out, 0, conv_dim * F32)?;
+        let scan_row = Cuda::buffer_range(rows.scan, 0, inner * F32)?;
+        let x_slice = Cuda::buffer_range(rows.conv_out, 0, inner * F32)?;
+        let b_slice = Cuda::buffer_range(rows.conv_out, inner * F32, grouped * F32)?;
+        let c_slice = Cuda::buffer_range(rows.conv_out, (inner + grouped) * F32, grouped * F32)?;
+
+        for row in 0..n {
+            let row_byte_off = row * proj_dim * F32;
+            let gate_row = Cuda::buffer_range(rows.proj, row_byte_off, inner * F32)?;
+            let xbc_row =
+                Cuda::buffer_range(rows.proj, row_byte_off + inner * F32, conv_dim * F32)?;
+            let dt_row = Cuda::buffer_range(
+                rows.proj,
+                row_byte_off + (inner + conv_dim) * F32,
+                d.num_heads * F32,
+            )?;
+            let norm_row = Cuda::buffer_range(normed_f32, row * inner * F32, inner * F32)?;
+
+            io.ctx.mamba_conv1d_step_fast(
+                io.stream,
+                MambaConv1dCall {
+                    conv_state: state.conv_state,
+                    xbc: xbc_row,
+                    weight: conv_w,
+                    bias: conv_b,
+                    out: conv_out,
+                    nonfinite: rows.nonfinite,
+                    conv_dim,
+                    conv_kernel: d.conv_kernel,
+                },
+            )?;
+            io.ctx.mamba_ssm_step_fast(
+                io.stream,
+                MambaSsmCall {
+                    ssm_state: state.ssm_state,
+                    x: x_slice,
+                    b: b_slice,
+                    c: c_slice,
+                    dt: dt_row,
+                    dt_bias: dt_b,
+                    a_log,
+                    d: skip_d,
+                    out: scan_row,
+                    nonfinite: rows.nonfinite,
+                    num_heads: d.num_heads,
+                    head_dim: d.head_dim,
+                    state_size: d.state_size,
+                    n_groups: d.n_groups,
+                    time_step_min: d.time_step_min,
+                },
+                Some(gate_row),
+            )?;
+            io.ctx.mamba_gated_norm_fast(
+                io.stream,
+                scan_row,
+                None,
+                norm_w,
+                norm_row,
+                rows.nonfinite,
+                inner,
+                group_size,
+                d.eps,
+            )?;
+        }
     }
 
     // 3. Batched output projection: [n, inner] -> [n, hidden].
-    let normed_all = Cuda::buffer_range(normed_f32, 0, n * inner * F32)?;
     if io.reads_q8(layer.out_proj, rows.normed, n) {
         Cuda::quantize_q8_1_rows(io, normed_all, rows.normed.q8, inner, n)?;
     }

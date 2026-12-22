@@ -15,10 +15,12 @@
 use crate::EngError;
 use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
 use crate::kernels::cuda::native::resident::mamba_step::{
-    MambaConv1dRaw, MambaGatedNormRaw, MambaResidualRaw, MambaSsmRaw,
+    MambaConv1dPrefillRaw, MambaConv1dRaw, MambaGatedNormPrefillRaw, MambaGatedNormRaw,
+    MambaResidualRaw, MambaSsmPrefillRaw, MambaSsmRaw, mamba_conv1d_prefill_launch,
     mamba_conv1d_step_fast_launch, mamba_conv1d_step_launch, mamba_gated_norm_fast_launch,
-    mamba_gated_norm_launch, mamba_residual_fast_launch, mamba_residual_launch,
-    mamba_ssm_step_fast_launch, mamba_ssm_step_launch,
+    mamba_gated_norm_launch, mamba_gated_norm_prefill_launch, mamba_residual_fast_launch,
+    mamba_residual_launch, mamba_ssm_prefill_launch, mamba_ssm_step_fast_launch,
+    mamba_ssm_step_launch,
 };
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
@@ -540,6 +542,286 @@ impl CudaContext {
         };
         self.launch_on(stream, move |raw_stream| {
             mamba_residual_fast_launch(raw_stream, &raw)
+        })
+    }
+
+    /// Zero-memset batched causal depthwise conv1d prefill across `n_rows` rows.
+    /// Reads `xBC` directly from `proj[t, inner_size..inner_size + conv_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mamba_conv1d_prefill(
+        &self,
+        stream: &DeviceStream,
+        conv_state: DeviceRange<'_>,
+        proj: DeviceRange<'_>,
+        weight: DeviceRange<'_>,
+        bias: DeviceRange<'_>,
+        conv_out: DeviceRange<'_>,
+        nonfinite: DeviceRange<'_>,
+        n_rows: usize,
+        conv_dim: usize,
+        conv_kernel: usize,
+        inner_size: usize,
+        proj_dim: usize,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        if n_rows == 0
+            || conv_dim == 0
+            || conv_kernel == 0
+            || proj_dim == 0
+            || inner_size > proj_dim
+            || conv_dim > proj_dim - inner_size
+        {
+            return Err(bad("invalid conv1d_prefill geometry"));
+        }
+        let state_bytes = conv_dim
+            .checked_mul(conv_kernel)
+            .and_then(|n| n.checked_mul(FLOAT))
+            .ok_or_else(|| bad("conv state byte size overflow"))?;
+        let vec_bytes = conv_dim
+            .checked_mul(FLOAT)
+            .ok_or_else(|| bad("conv bias byte size overflow"))?;
+        let proj_bytes = n_rows
+            .checked_mul(proj_dim)
+            .and_then(|n| n.checked_mul(FLOAT))
+            .ok_or_else(|| bad("conv proj byte size overflow"))?;
+        let out_bytes = n_rows
+            .checked_mul(conv_dim)
+            .and_then(|n| n.checked_mul(FLOAT))
+            .ok_or_else(|| bad("conv out byte size overflow"))?;
+        require_fit("conv_state", &conv_state, state_bytes, FLOAT)?;
+        require_fit("proj", &proj, proj_bytes, FLOAT)?;
+        require_fit("weight", &weight, state_bytes, FLOAT)?;
+        require_fit("bias", &bias, vec_bytes, FLOAT)?;
+        require_fit("conv_out", &conv_out, out_bytes, FLOAT)?;
+        require_fit("nonfinite", &nonfinite, FLOAT, FLOAT)?;
+        let st = Claim::of("conv_state", &conv_state, state_bytes);
+        let pr = Claim::of("proj", &proj, proj_bytes);
+        let wt = Claim::of("weight", &weight, state_bytes);
+        let bi = Claim::of("bias", &bias, vec_bytes);
+        let co = Claim::of("conv_out", &conv_out, out_bytes);
+        let nf = Claim::of("nonfinite", &nonfinite, FLOAT);
+        for other in [&pr, &wt, &bi, &co, &nf] {
+            require_apart(&st, other)?;
+        }
+        for other in [&pr, &wt, &bi, &nf] {
+            require_apart(&co, other)?;
+        }
+        let raw = MambaConv1dPrefillRaw {
+            conv_state: self.raw_range(&conv_state)?,
+            proj: self.raw_range(&proj)?,
+            weight: self.raw_range(&weight)?,
+            bias: self.raw_range(&bias)?,
+            conv_out: self.raw_range(&conv_out)?,
+            nonfinite: self.raw_range(&nonfinite)?,
+            n_rows,
+            conv_dim,
+            conv_kernel,
+            inner_size,
+            proj_dim,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            mamba_conv1d_prefill_launch(raw_stream, &raw)
+        })
+    }
+
+    /// Zero-memset register-resident selective SSM prefill across `n_rows` rows.
+    /// Reads/writes `ssm_state` once per prefill (`state_size` 128 or 256, 16-byte aligned).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mamba_ssm_prefill(
+        &self,
+        stream: &DeviceStream,
+        ssm_state: DeviceRange<'_>,
+        conv_out: DeviceRange<'_>,
+        proj: DeviceRange<'_>,
+        dt_bias: DeviceRange<'_>,
+        a_log: DeviceRange<'_>,
+        d: DeviceRange<'_>,
+        out: DeviceRange<'_>,
+        nonfinite: DeviceRange<'_>,
+        n_rows: usize,
+        num_heads: usize,
+        head_dim: usize,
+        state_size: usize,
+        n_groups: usize,
+        conv_dim: usize,
+        proj_dim: usize,
+        time_step_min: f32,
+        fuse_gate: bool,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        if n_rows == 0
+            || num_heads == 0
+            || head_dim == 0
+            || n_groups == 0
+            || (state_size != 128 && state_size != 256)
+            || !num_heads.is_multiple_of(n_groups)
+            || !time_step_min.is_finite()
+            || time_step_min < 0.0
+        {
+            return Err(bad("invalid ssm_prefill geometry or parameters"));
+        }
+        let inner_size = num_heads
+            .checked_mul(head_dim)
+            .ok_or_else(|| bad("inner_size overflow"))?;
+        let grouped = n_groups
+            .checked_mul(state_size)
+            .ok_or_else(|| bad("grouped state overflow"))?;
+        let min_conv_dim = grouped
+            .checked_mul(2)
+            .and_then(|g2| inner_size.checked_add(g2))
+            .ok_or_else(|| bad("min_conv_dim overflow"))?;
+        if conv_dim < min_conv_dim
+            || !inner_size.is_multiple_of(4)
+            || !conv_dim.is_multiple_of(4)
+            || inner_size > proj_dim
+            || conv_dim > proj_dim - inner_size
+            || num_heads > proj_dim - inner_size - conv_dim
+        {
+            return Err(bad("invalid ssm_prefill strides or alignment"));
+        }
+        let state_bytes = inner_size
+            .checked_mul(state_size)
+            .and_then(|n| n.checked_mul(FLOAT))
+            .ok_or_else(|| bad("ssm_state byte size overflow"))?;
+        let conv_bytes = n_rows
+            .checked_mul(conv_dim)
+            .and_then(|n| n.checked_mul(FLOAT))
+            .ok_or_else(|| bad("conv_out byte size overflow"))?;
+        let proj_bytes = n_rows
+            .checked_mul(proj_dim)
+            .and_then(|n| n.checked_mul(FLOAT))
+            .ok_or_else(|| bad("proj byte size overflow"))?;
+        let out_bytes = n_rows
+            .checked_mul(inner_size)
+            .and_then(|n| n.checked_mul(FLOAT))
+            .ok_or_else(|| bad("out byte size overflow"))?;
+        let head_bytes = num_heads
+            .checked_mul(FLOAT)
+            .ok_or_else(|| bad("head byte size overflow"))?;
+        require_fit("ssm_state", &ssm_state, state_bytes, 16)?;
+        require_fit("conv_out", &conv_out, conv_bytes, 16)?;
+        require_fit("proj", &proj, proj_bytes, FLOAT)?;
+        require_fit("dt_bias", &dt_bias, head_bytes, FLOAT)?;
+        require_fit("a_log", &a_log, head_bytes, FLOAT)?;
+        require_fit("d", &d, head_bytes, FLOAT)?;
+        require_fit("out", &out, out_bytes, FLOAT)?;
+        require_fit("nonfinite", &nonfinite, FLOAT, FLOAT)?;
+        let st = Claim::of("ssm_state", &ssm_state, state_bytes);
+        let co = Claim::of("conv_out", &conv_out, conv_bytes);
+        let pr = Claim::of("proj", &proj, proj_bytes);
+        let db = Claim::of("dt_bias", &dt_bias, head_bytes);
+        let al = Claim::of("a_log", &a_log, head_bytes);
+        let dv = Claim::of("d", &d, head_bytes);
+        let out_c = Claim::of("out", &out, out_bytes);
+        let nf = Claim::of("nonfinite", &nonfinite, FLOAT);
+        for other in [&out_c, &co, &pr, &db, &al, &dv, &nf] {
+            require_apart(&st, other)?;
+        }
+        for other in [&co, &pr, &nf] {
+            require_apart(&out_c, other)?;
+        }
+        let raw = MambaSsmPrefillRaw {
+            ssm_state: self.raw_range(&ssm_state)?,
+            conv_out: self.raw_range(&conv_out)?,
+            proj: self.raw_range(&proj)?,
+            dt_bias: self.raw_range(&dt_bias)?,
+            a_log: self.raw_range(&a_log)?,
+            d: self.raw_range(&d)?,
+            out: self.raw_range(&out)?,
+            nonfinite: self.raw_range(&nonfinite)?,
+            n_rows,
+            num_heads,
+            head_dim,
+            state_size,
+            n_groups,
+            conv_dim,
+            proj_dim,
+            time_step_min,
+            fuse_gate,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            mamba_ssm_prefill_launch(raw_stream, &raw)
+        })
+    }
+
+    /// Zero-memset batched grouped RMSNorm prefill across `n_rows` rows.
+    /// When `proj` is `None`, assumes `scan` already carries the fused SiLU gate.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mamba_gated_norm_prefill(
+        &self,
+        stream: &DeviceStream,
+        scan: DeviceRange<'_>,
+        proj: Option<DeviceRange<'_>>,
+        weight: DeviceRange<'_>,
+        out: DeviceRange<'_>,
+        nonfinite: DeviceRange<'_>,
+        n_rows: usize,
+        inner_size: usize,
+        group_size: usize,
+        proj_dim: usize,
+        eps: f32,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        if n_rows == 0
+            || inner_size == 0
+            || group_size == 0
+            || !inner_size.is_multiple_of(group_size)
+            || inner_size / group_size > 65535
+            || n_rows > 65535
+            || !eps.is_finite()
+            || eps <= 0.0
+        {
+            return Err(bad("invalid gated_norm_prefill geometry or eps"));
+        }
+        if proj.is_some() && proj_dim < inner_size {
+            return Err(bad("proj_dim must be >= inner_size when apply_gate=true"));
+        }
+        let io_bytes = n_rows
+            .checked_mul(inner_size)
+            .and_then(|n| n.checked_mul(FLOAT))
+            .ok_or_else(|| bad("gated_norm_prefill io byte size overflow"))?;
+        let w_bytes = inner_size
+            .checked_mul(FLOAT)
+            .ok_or_else(|| bad("gated_norm_prefill weight byte size overflow"))?;
+        require_fit("scan", &scan, io_bytes, FLOAT)?;
+        require_fit("weight", &weight, w_bytes, FLOAT)?;
+        require_fit("out", &out, io_bytes, FLOAT)?;
+        require_fit("nonfinite", &nonfinite, FLOAT, FLOAT)?;
+        let out_claim = Claim::of("out", &out, io_bytes);
+        let nf_claim = Claim::of("nonfinite", &nonfinite, FLOAT);
+        require_apart(&out_claim, &nf_claim)?;
+        require_apart(&out_claim, &Claim::of("weight", &weight, w_bytes))?;
+        let scan_raw = self.raw_range(&scan)?;
+        let out_raw = self.raw_range(&out)?;
+        if out_raw.address() != scan_raw.address() {
+            require_apart(&out_claim, &Claim::of("scan", &scan, io_bytes))?;
+        }
+        let proj_raw = match &proj {
+            Some(p) => {
+                let p_bytes = n_rows
+                    .checked_mul(proj_dim)
+                    .and_then(|n| n.checked_mul(FLOAT))
+                    .ok_or_else(|| bad("gated_norm_prefill proj byte size overflow"))?;
+                require_fit("proj", p, p_bytes, FLOAT)?;
+                require_apart(&out_claim, &Claim::of("proj", p, p_bytes))?;
+                Some(self.raw_range(p)?)
+            }
+            None => None,
+        };
+        let raw = MambaGatedNormPrefillRaw {
+            scan: scan_raw,
+            proj: proj_raw,
+            weight: self.raw_range(&weight)?,
+            out: out_raw,
+            nonfinite: self.raw_range(&nonfinite)?,
+            n_rows,
+            inner_size,
+            group_size,
+            proj_dim,
+            eps,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            mamba_gated_norm_prefill_launch(raw_stream, &raw)
         })
     }
 }
