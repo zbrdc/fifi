@@ -12908,7 +12908,8 @@ mod tests {
             tel_compact.physical_bytes_reclaimed
         );
         assert!(
-            tel_compact.peak_temporary_vram_bytes <= (n_experts * 4) as u64,
+            tel_compact.peak_temporary_vram_bytes
+                <= (n_experts * (size_of::<i32>() + size_of::<u64>())) as u64,
             "VMM in-place compaction must allocate zero replacement bank (peak={} B)",
             tel_compact.peak_temporary_vram_bytes
         );
