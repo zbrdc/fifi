@@ -448,7 +448,9 @@ pub fn protocol_for_family(family: &str) -> Option<ChatProtocol> {
 /// where the starter binds the protocol of the checkpoint it loaded.
 pub fn protocols_for_family(family: &str) -> &'static [ChatProtocol] {
     match family {
-        "qwen3_6_35b_a3b" | "qwen3_8_27b_dense" | "sensenova" => &[QWEN_PROTOCOL],
+        "qwen3_6_35b_a3b" | "qwen3_8_27b_dense" | "sensenova" | "nemotron_h_moe" => {
+            &[QWEN_PROTOCOL]
+        }
         "qwen3_8_flash_next" => &[FLASH_NEXT_PROTOCOL, QWEN4_PROTOCOL],
         "nemotron35" => &[NEMOTRON_35_PROTOCOL],
         "raon1" => &[RAON1_PROTOCOL],
