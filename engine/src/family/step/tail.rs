@@ -400,7 +400,8 @@ pub(crate) fn read_logits_row(
     read_logits_range(stream, logits.range(0, logits.bytes())?, vocab)
 }
 
-/// One visible head shard participating in [`sample_sharded_shortlist`].
+/// One visible head shard participating in [`sample_sharded_shortlist`]. Callers must supply
+/// disjoint shards covering all visible token ids `[0, vocab)`.
 #[cfg_attr(
     not(test),
     allow(
@@ -447,7 +448,11 @@ pub(crate) fn can_sharded_shortlist_sample(
     if (1..=shortlist::K).contains(&top_k) {
         return true;
     }
-    top_k == 0 && sampler.open_unconstrained_draw_on_device()
+    if top_k == 0 && sampler.open_unconstrained_draw_on_device() {
+        let inv_temp = (1.0 / sampler.params().temperature()) as f32;
+        return inv_temp.is_finite() && inv_temp > 0.0;
+    }
+    false
 }
 
 /// Merges per-shard top-`K` `(local_id, logit)` shortlists into the exact global top-`k`
@@ -558,8 +563,13 @@ pub(crate) fn combine_sharded_masses(
 }
 
 /// Runs `shortlist` (and `shortlist_mass` for open-vocabulary `top_k == 0`) in parallel across
-/// visible head shards, reads back only `176 B` (or `240 B` with mass) per shard, merges them on
-/// the host, and invokes `sampler` (calling `fallback_row` only if the open certificate declines).
+/// disjoint visible head shards covering `[0, vocab)`, reads back only `176 B` (or `240 B` with
+/// mass) per shard, merges them on the host, and invokes `sampler` (calling `fallback_row` only if
+/// the open certificate declines).
+///
+/// Final shortlist record (`RESULT_BYTES`) and `MASS_PARTS` `f64` partials sit contiguously.
+const MASS_COMBINED_BYTES: usize = shortlist::RESULT_BYTES + shortlist::MASS_PARTS * 8;
+const _: () = assert!(shortlist::RESULT_OFFSET + shortlist::RESULT_BYTES == shortlist::MASS_OFFSET);
 #[cfg_attr(
     not(test),
     allow(
@@ -658,11 +668,10 @@ pub(crate) fn sample_sharded_shortlist(
     }
     let mut per_shard = Vec::with_capacity(active.len());
     let mut max_and_mass = Vec::with_capacity(active.len());
-    const COMBINED: usize = shortlist::RESULT_BYTES + shortlist::MASS_PARTS * 8;
-    let mut buf = [0u8; COMBINED];
+    let mut buf = [0u8; MASS_COMBINED_BYTES];
     for (shard, visible_n) in active {
         let read_len = if want_mass {
-            COMBINED
+            MASS_COMBINED_BYTES
         } else {
             shortlist::RESULT_BYTES
         };
@@ -680,7 +689,7 @@ pub(crate) fn sample_sharded_shortlist(
                     operation: "sample",
                     message: "sharded shortlist returned an empty shard".to_owned(),
                 })?;
-            let mass: f64 = buf[shortlist::RESULT_BYTES..COMBINED]
+            let mass: f64 = buf[shortlist::RESULT_BYTES..MASS_COMBINED_BYTES]
                 .as_chunks::<8>()
                 .0
                 .iter()
