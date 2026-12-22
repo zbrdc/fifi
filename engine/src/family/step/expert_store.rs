@@ -3763,6 +3763,7 @@ impl CompactedExpertStore {
                         None
                     },
                     &mut started_timing,
+                    shared_cost.as_ref(),
                 );
             total_enqueued_bytes = total_enqueued_bytes.saturating_add(layer_bytes);
             if let Some(err) = item_err {
@@ -3780,6 +3781,7 @@ impl CompactedExpertStore {
                     repair_row,
                     &mut committed,
                     layer_swaps,
+                    shared_cost.as_ref(),
                 )
             {
                 break;
@@ -3843,6 +3845,7 @@ impl CompactedExpertStore {
         epoch: u64,
         calib_start: Option<&TimingEvent>,
         started_timing: &mut bool,
+        shared_cost: Option<&Arc<SharedResourceCost>>,
     ) -> (
         Vec<crate::family::mem::moe_evict::ExpertSwap>,
         u64,
@@ -3927,14 +3930,8 @@ impl CompactedExpertStore {
                     .ok()
                     .map(|r_dst| (r_dst, rb))
             });
-            let enqueue_res = stage.enqueue_packed_expert(
-                ctx,
-                copy_stream,
-                dsts,
-                slices,
-                trailing,
-                shared_cost.as_ref(),
-            );
+            let enqueue_res =
+                stage.enqueue_packed_expert(ctx, copy_stream, dsts, slices, trailing, shared_cost);
             let enqueue_res = Self::finish_triple_vmm_leases(
                 ctx,
                 copy_stream,
@@ -4045,6 +4042,7 @@ impl CompactedExpertStore {
         repair_row: bool,
         committed: &mut Vec<crate::family::mem::moe_evict::ExpertSwap>,
         layer_swaps: Vec<crate::family::mem::moe_evict::ExpertSwap>,
+        shared_cost: Option<&Arc<SharedResourceCost>>,
     ) -> bool {
         committed.extend(layer_swaps);
         if !row_flushed || repair_row {
@@ -4055,13 +4053,7 @@ impl CompactedExpertStore {
                 slot_row_dev.write_at(copy_stream, 0, &row_bytes)
             } else if row_bytes.len() <= stage.ring_slot_bytes() {
                 slot_row_dev.range(0, row_bytes.len()).and_then(|dst| {
-                    stage.enqueue_from_host_slice(
-                        ctx,
-                        copy_stream,
-                        dst,
-                        &row_bytes,
-                        shared_cost.as_ref(),
-                    )
+                    stage.enqueue_from_host_slice(ctx, copy_stream, dst, &row_bytes, shared_cost)
                 })
             } else {
                 slot_row_dev.write_at(copy_stream, 0, &row_bytes)
