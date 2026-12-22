@@ -920,8 +920,12 @@ struct EvictScratch {
     /// Pinned host staging for overlapped route `ids` D2H readback.
     ids_pinned: RefCell<PinnedBuf>,
     read_event: DeviceEvent,
-    /// Reusable host scratch vector to avoid per-layer heap churn.
+    /// Reusable host scratch vectors to avoid per-layer heap churn in `forward_compacted_staged`.
     host_ids_bytes: RefCell<Vec<u8>>,
+    host_ids_i32: RefCell<Vec<i32>>,
+    host_weights_bytes: RefCell<Vec<u8>>,
+    cold_t_ids_bytes: RefCell<Vec<u8>>,
+    cold_t_orig_k: RefCell<Vec<usize>>,
 }
 
 impl EvictScratch {
@@ -951,6 +955,10 @@ impl EvictScratch {
             ids_pinned: RefCell::new(ctx.pinned_buf(ids_bytes)?),
             read_event: ctx.host_sync_event()?,
             host_ids_bytes: RefCell::new(vec![0u8; ids_bytes]),
+            host_ids_i32: RefCell::new(vec![0i32; max_slots]),
+            host_weights_bytes: RefCell::new(vec![0u8; weights_bytes]),
+            cold_t_ids_bytes: RefCell::new(Vec::with_capacity(dims.used * size_of::<i32>())),
+            cold_t_orig_k: RefCell::new(Vec::with_capacity(dims.used)),
         })
     }
 }
@@ -1224,6 +1232,7 @@ fn encode_i32s(ints: &[i32]) -> Vec<u8> {
     bytes
 }
 
+#[cfg(test)]
 fn encode_f32s(vals: &[f32]) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(vals.len() * 4);
     for &v in vals {
@@ -1232,9 +1241,39 @@ fn encode_f32s(vals: &[f32]) -> Vec<u8> {
     bytes
 }
 
+fn encode_i32s_into(ints: &[i32], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(std::mem::size_of_val(ints));
+    for &v in ints {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+}
+
+/// Encodes resident hits (`slot >= 0`) as `(slot, 1.0)` and missed/absent slots (`slot < 0`) as
+/// `(0, 0.0)` into reusable LE byte buffers so steady-state decode allocates zero temporary `Vec`s.
+fn encode_masked_slots_into(slot_ids: &[i32], ids_out: &mut Vec<u8>, weights_out: &mut Vec<u8>) {
+    ids_out.clear();
+    weights_out.clear();
+    ids_out.reserve(std::mem::size_of_val(slot_ids));
+    weights_out.reserve(slot_ids.len() * size_of::<f32>());
+    let zero_i = 0i32.to_le_bytes();
+    let zero_f = 0.0f32.to_le_bytes();
+    let one_f = 1.0f32.to_le_bytes();
+    for &slot in slot_ids {
+        if slot >= 0 {
+            ids_out.extend_from_slice(&slot.to_le_bytes());
+            weights_out.extend_from_slice(&one_f);
+        } else {
+            ids_out.extend_from_slice(&zero_i);
+            weights_out.extend_from_slice(&zero_f);
+        }
+    }
+}
+
 /// Maps resident hits (`slot >= 0`) to `(slot, 1.0)` and missed/absent slots (`slot < 0`) to
 /// `(0, 0.0)` so both loop `matvec_expert` and grouped `gemm_q_build_ids` execute cleanly even
 /// when `bank_slots < top_k` or multiple misses collide on dummy slot `0`.
+#[cfg(test)]
 fn mask_absent_slots_with_zero_weight(slot_ids: &[i32]) -> (Vec<i32>, Vec<f32>) {
     let mut masked_ids = Vec::with_capacity(slot_ids.len());
     let mut masked_weights = Vec::with_capacity(slot_ids.len());
@@ -6386,16 +6425,21 @@ impl CompactedExpertStore {
         let shared_res = run_shared_cuda(io, names, join, sc, shared, x, n);
 
         // Wait on route readback event (even if `run_shared_cuda` failed, so `ids_pin` is never
-        // left in-flight) and decode picked expert IDs on host.
-        let mut host_ids = vec![0i32; total_picks];
+        // left in-flight) and decode picked expert IDs into preallocated host scratch.
+        let mut host_ids = self.scratch.host_ids_i32.borrow_mut();
         {
             let mut ids_pin = self.scratch.ids_pinned.borrow_mut();
             let wait_res = PinnedBuf::wait_all(&mut [&mut ids_pin], &self.scratch.read_event);
             shared_res?;
             wait_res?;
             let mut ib = self.scratch.host_ids_bytes.borrow_mut();
+            // Restore len after prior `encode_*_into` calls that cleared `ib` (capacity stays >= pick_bytes).
+            ib.resize(pick_bytes, 0);
             ids_pin.read(0, &mut ib[..pick_bytes])?;
-            for (dst, chunk) in host_ids.iter_mut().zip(ib[..pick_bytes].as_chunks::<4>().0) {
+            for (dst, chunk) in host_ids[..total_picks]
+                .iter_mut()
+                .zip(ib[..pick_bytes].as_chunks::<4>().0)
+            {
                 *dst = i32::from_le_bytes(*chunk);
             }
         }
@@ -6404,7 +6448,14 @@ impl CompactedExpertStore {
         // absent experts via `RouteCoalescer` (zero per-layer `BTreeMap` heap churn).
         let mut coalescer = self.coalescer.borrow_mut();
         let host_backed = self.region.is_some() || self.gguf.has_host_backing();
-        let stats = coalescer.coalesce_from_table(n, d.used, table, &host_ids, host_backed)?;
+        let stats = coalescer.coalesce_from_table(
+            n,
+            d.used,
+            table,
+            &host_ids[..total_picks],
+            host_backed,
+        )?;
+        drop(host_ids);
         if stats.unique_absent_experts > 0 {
             let mut tel = self.stage_telemetry.get();
             tel.record_coalesced_window(
@@ -6420,11 +6471,13 @@ impl CompactedExpertStore {
 
         // Fast path: ZERO cold misses in this chunk/window -> 100% bit-exact bank launch!
         if coalescer.cold_unique.is_empty() {
-            let slot_bytes = encode_i32s(&coalescer.slot_ids);
+            let mut slot_bytes = self.scratch.host_ids_bytes.borrow_mut();
+            encode_i32s_into(&coalescer.slot_ids, &mut slot_bytes);
             drop(coalescer);
             self.scratch
                 .slot_ids
                 .write_at_enqueue(io.stream, 0, &slot_bytes)?;
+            drop(slot_bytes);
             return run_stacks_cuda_observed(
                 io,
                 [bank.gate(), bank.up(), bank.down()],
@@ -6502,14 +6555,21 @@ impl CompactedExpertStore {
         let has_any_hit = stats.resident_hits > 0;
         let has_any_fault = stats.fault_picks > 0;
         if (has_any_hit || has_any_fault) && bank_slots > 0 {
-            let (hit_slot_ids, hit_weights) =
-                mask_absent_slots_with_zero_weight(&coalescer.slot_ids);
+            let mut hit_slot_bytes = self.scratch.host_ids_bytes.borrow_mut();
+            let mut hit_weight_bytes = self.scratch.host_weights_bytes.borrow_mut();
+            encode_masked_slots_into(
+                &coalescer.slot_ids,
+                &mut hit_slot_bytes,
+                &mut hit_weight_bytes,
+            );
             self.scratch
                 .slot_ids
-                .write_at_enqueue(io.stream, 0, &encode_i32s(&hit_slot_ids))?;
+                .write_at_enqueue(io.stream, 0, &hit_slot_bytes)?;
             self.scratch
                 .weights
-                .write_at_enqueue(io.stream, 0, &encode_f32s(&hit_weights))?;
+                .write_at_enqueue(io.stream, 0, &hit_weight_bytes)?;
+            drop(hit_slot_bytes);
+            drop(hit_weight_bytes);
             // Honor the resolved `CompactedStaged` decision: grouped-capable sides filter the
             // zero-weight absent slots cleanly, while loop sides and `bank_slots < d.used` run
             // per-slot matvec and cold staging overwrites every missed slot before `moe_combine`.
@@ -6616,22 +6676,26 @@ impl CompactedExpertStore {
                     && inner.is_multiple_of(32)
                     && fused_swiglu_serves_staged(sb.gate, sb.up);
                 for t in 0..n {
-                    let mut t_ids = Vec::with_capacity(used);
-                    let mut t_orig_k = Vec::with_capacity(used);
+                    let mut t_ids_bytes = self.scratch.cold_t_ids_bytes.borrow_mut();
+                    let mut t_orig_k = self.scratch.cold_t_orig_k.borrow_mut();
+                    t_ids_bytes.clear();
+                    t_orig_k.clear();
                     for k in 0..used {
                         let c = cold_idx_of_pick[t * used + k];
                         if c >= 0 && (c as usize) >= b0 && (c as usize) < b1 {
-                            t_ids.push((c as usize - b0) as i32);
+                            t_ids_bytes
+                                .extend_from_slice(&((c as usize - b0) as i32).to_le_bytes());
                             t_orig_k.push(k);
                         }
                     }
-                    if t_ids.is_empty() {
+                    if t_orig_k.is_empty() {
                         continue;
                     }
-                    let c_used = t_ids.len();
+                    let c_used = t_orig_k.len();
                     self.scratch
                         .cold_ids
-                        .write_at_enqueue(io.stream, 0, &encode_i32s(&t_ids))?;
+                        .write_at_enqueue(io.stream, 0, &t_ids_bytes)?;
+                    drop(t_ids_bytes);
                     let c_ids_range = self.scratch.cold_ids.range(0, c_used * 4)?;
                     let c_act_bytes = c_used * inner * 4;
                     if fused {
@@ -12257,6 +12321,33 @@ mod tests {
             weights,
             vec![1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0]
         );
+    }
+
+    #[test]
+    fn scratch_le_encoders_match_allocating_helpers_across_reuse() {
+        let mut ids_buf = Vec::with_capacity(12 * size_of::<i32>());
+        let mut weights_buf = Vec::with_capacity(12 * size_of::<f32>());
+
+        let long = [0, -1, 5, -2, 12, 0, -1, 3];
+        encode_i32s_into(&long, &mut ids_buf);
+        assert_eq!(ids_buf, encode_i32s(&long));
+        encode_masked_slots_into(&long, &mut ids_buf, &mut weights_buf);
+        let (want_ids, want_weights) = mask_absent_slots_with_zero_weight(&long);
+        assert_eq!(ids_buf, encode_i32s(&want_ids));
+        assert_eq!(weights_buf, encode_f32s(&want_weights));
+
+        // Reusing with a shorter slice, extremes, and empty slice must leave no trailing bytes
+        // and preserve capacity.
+        let cap_before = (ids_buf.capacity(), weights_buf.capacity());
+        for slice in [&[-1, 7][..], &[i32::MIN, i32::MAX, 0, -1][..], &[][..]] {
+            encode_i32s_into(slice, &mut ids_buf);
+            assert_eq!(ids_buf, encode_i32s(slice));
+            encode_masked_slots_into(slice, &mut ids_buf, &mut weights_buf);
+            let (want_ids, want_weights) = mask_absent_slots_with_zero_weight(slice);
+            assert_eq!(ids_buf, encode_i32s(&want_ids));
+            assert_eq!(weights_buf, encode_f32s(&want_weights));
+        }
+        assert_eq!((ids_buf.capacity(), weights_buf.capacity()), cap_before);
     }
 
     #[test]
