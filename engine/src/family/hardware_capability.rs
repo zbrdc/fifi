@@ -146,13 +146,6 @@ impl MemoryTopologyClass {
             Some(true) | None => Self::Unified,
         }
     }
-
-    /// Resolves the serving CUDA context's topology through its cached `cudaDevAttrIntegrated`
-    /// attribute without creating duplicate sysfs or driver queries.
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    pub(crate) fn from_cuda_context(ctx: &crate::kernels::cuda::CudaContext) -> Self {
-        Self::from_cuda_integrated(ctx.is_integrated().ok())
-    }
 }
 
 /// The part of the contract that does not change while the process runs.
