@@ -367,7 +367,9 @@ impl Frame {
         )
     }
 
-    /// Batched compact `60 B/row` log-softmax reduction across `count` rows (`ld >= n`).
+    /// Batched compact `60 B/row` log-softmax reduction across `count` rows (`ld >= n`), with
+    /// optional fused `softcap` (`Some(cap)` matching `softcap.metal`; `None` disables it).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn row_score_batch_f32(
         &mut self,
         rows: DeviceRange<'_>,
@@ -376,6 +378,7 @@ impl Frame {
         n: usize,
         ld: usize,
         count: usize,
+        softcap: Option<f32>,
     ) -> Result<(), EngError> {
         let shared = self.shared();
         let _ = check_vocab(n)?;
@@ -384,6 +387,15 @@ impl Frame {
                 "metal row score batch needs n >= 2, count > 0, and ld ({ld}) >= n ({n}), got count={count}"
             )));
         }
+        let cap_f32 = match softcap {
+            None => 0.0f32,
+            Some(cap) if cap.is_finite() && cap > 0.0 => cap,
+            Some(cap) => {
+                return Err(EngError::BadRequest(format!(
+                    "metal row score softcap must be finite and > 0, got {cap}"
+                )));
+            }
+        };
         let n_u32 = u32::try_from(n)
             .map_err(|_| EngError::BadRequest(format!("metal row score n ({n}) exceeds u32")))?;
         let ld_u32 = u32::try_from(ld)
@@ -420,10 +432,11 @@ impl Frame {
         check_disjoint(&rows, &out, "rows/out")?;
         check_disjoint(&selected, &out, "selected/out")?;
         let kernel = shared.kernel("row_score_batch_f32", SOURCE)?;
-        let mut params = [0u8; 12];
+        let mut params = [0u8; 16];
         params[0..4].copy_from_slice(&n_u32.to_le_bytes());
         params[4..8].copy_from_slice(&ld_u32.to_le_bytes());
         params[8..12].copy_from_slice(&count_u32.to_le_bytes());
+        params[12..16].copy_from_slice(&cap_f32.to_le_bytes());
         self.encode(
             &kernel,
             &[rows.binding(), selected.binding(), out.binding()],
@@ -668,6 +681,7 @@ impl TailScratch {
             n,
             n,
             1,
+            None,
         )
     }
 
@@ -735,6 +749,7 @@ impl TailScratch {
         selected: &[u32],
         n: usize,
         ld: usize,
+        softcap: Option<f32>,
     ) -> Result<(), EngError> {
         let count = selected.len();
         let row_bytes = check_vocab(n)?;
@@ -787,6 +802,7 @@ impl TailScratch {
             n,
             ld,
             count,
+            softcap,
         )
     }
 
@@ -942,6 +958,17 @@ impl MetalContext {
         n: usize,
         ld: usize,
     ) -> Result<Vec<CompactRow>, EngError> {
+        self.row_score_batch_f32_capped(rows, selected, n, ld, None)
+    }
+
+    pub(crate) fn row_score_batch_f32_capped(
+        &self,
+        rows: DeviceRange<'_>,
+        selected: &[u32],
+        n: usize,
+        ld: usize,
+        softcap: Option<f32>,
+    ) -> Result<Vec<CompactRow>, EngError> {
         let count = selected.len();
         let _ = check_vocab(n)?;
         if n < 2 || ld < n {
@@ -972,6 +999,7 @@ impl MetalContext {
             n,
             ld,
             count,
+            softcap,
         )?;
         frame.drain()?;
         let raw = d_out.read(0, count * ROW_SCORE_BYTES)?;

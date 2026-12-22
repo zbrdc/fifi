@@ -9,7 +9,7 @@
 // Threadgroup memory budgets (verified via math-ledger, vs 32,768 B default limit):
 // - shortlist stage 1 (128 threads, K=20): 128 * 20 * 8 + 128 * 4 = 20,992 B (11,776 B headroom).
 // - shortlist stage 2 (64 threads, K=20):   64 * 20 * 8 +  64 * 4 = 10,496 B (22,272 B headroom).
-// - row_score_batch (256 threads, K=5):    256 *  5 * 8 + 256 * 2 * 4 = 12,288 B (20,480 B headroom).
+// - row_score_batch (256 threads, K=5):    256 *  5 * 8 + 7 * 8 * 4 = 10,464 B (22,304 B headroom).
 //
 // Uses explicit IEEE bit checks for NaN/Inf and Knuth TwoSum double-single accumulation because
 // Metal GPU shaders do not provide native IEEE double.
@@ -68,6 +68,46 @@ static inline Ds ds_add_f(Ds a, float b) {
   float lo = t - (hi - s);
   return {hi, lo};
 }
+
+static inline Ds ds_mul_f(Ds a, float b) {
+  float p = a.hi * b;
+  float err = fma(a.hi, b, -p);
+  float t = fma(a.lo, b, err);
+  float hi = p + t;
+  float lo = t - (hi - p);
+  return {hi, lo};
+}
+
+// Matches softcap.metal (cap_tanh): preserves NaN, +Inf, -Inf, +0.0f, and -0.0f.
+static inline float cap_tanh_series(float t) {
+  const float u = t * t;
+  float p = 0.00359212804f;
+  p = -0.00886323553f + u * p;
+  p = 0.0218694885f + u * p;
+  p = -0.0539682540f + u * p;
+  p = 0.133333333f + u * p;
+  p = -0.333333333f + u * p;
+  return t * (1.0f + u * p);
+}
+
+static inline float apply_softcap(float v, float cap) {
+  if (cap <= 0.0f || is_nonfinite(v) || v == 0.0f) return v;
+  const float t = v / cap;
+  const float a = fabs(t);
+  float th;
+  if (a >= 10.0f) {
+    th = copysign(1.0f, t);
+  } else if (a < 0.5f) {
+    th = cap_tanh_series(t);
+  } else {
+    const float e = exp(2.0f * t);
+    th = (e - 1.0f) / (e + 1.0f);
+  }
+  return cap * th;
+}
+
+// At d = -50, 248320 * 50 * exp(-50) ~= 2.39e-15 < 2^-48 ~= 3.55e-15 (double-single floor).
+constant float EXP_CUTOFF = -50.0f;
 
 static inline bool bit_allowed(const device uint *mask, uint id) {
   return (mask[id >> 5u] & (1u << (id & 31u))) != 0u;
@@ -203,17 +243,17 @@ static inline void insert_topk(thread float *vals, thread uint *ids, float v, ui
   ids[pos] = id;
 }
 
+template <uint K>
 static inline void merge_topk(threadgroup float *dst_v,
                               threadgroup uint *dst_i,
                               const threadgroup float *src_v,
-                              const threadgroup uint *src_i,
-                              uint k) {
-  float ov[20];
-  uint oi[20];
+                              const threadgroup uint *src_i) {
+  float ov[K];
+  uint oi[K];
   uint a = 0u;
   uint b = 0u;
-  for (uint m = 0u; m < k; m++) {
-    bool take_a = (a < k) && (b >= k || better_pair(dst_v[a], dst_i[a], src_v[b], src_i[b]));
+  for (uint m = 0u; m < K; m++) {
+    bool take_a = (a < K) && (b >= K || better_pair(dst_v[a], dst_i[a], src_v[b], src_i[b]));
     if (take_a) {
       ov[m] = dst_v[a];
       oi[m] = dst_i[a];
@@ -224,7 +264,7 @@ static inline void merge_topk(threadgroup float *dst_v,
       b++;
     }
   }
-  for (uint m = 0u; m < k; m++) {
+  for (uint m = 0u; m < K; m++) {
     dst_v[m] = ov[m];
     dst_i[m] = oi[m];
   }
@@ -264,11 +304,10 @@ kernel void shortlist_stage1_f32(const device float *logits [[buffer(0)]],
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint step = SHORTLIST_STAGE1_THREADS / 2u; step > 0u; step >>= 1u) {
     if (tid < step) {
-      merge_topk(&s_v[tid * SHORTLIST_K],
-                 &s_i[tid * SHORTLIST_K],
-                 &s_v[(tid + step) * SHORTLIST_K],
-                 &s_i[(tid + step) * SHORTLIST_K],
-                 SHORTLIST_K);
+      merge_topk<SHORTLIST_K>(&s_v[tid * SHORTLIST_K],
+                              &s_i[tid * SHORTLIST_K],
+                              &s_v[(tid + step) * SHORTLIST_K],
+                              &s_i[(tid + step) * SHORTLIST_K]);
       s_b[tid] |= s_b[tid + step];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -301,11 +340,10 @@ kernel void shortlist_stage2_f32(const device ShortlistRecord *parts [[buffer(0)
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint step = SHORTLIST_GROUPS / 2u; step > 0u; step >>= 1u) {
     if (tid < step) {
-      merge_topk(&s_v[tid * SHORTLIST_K],
-                 &s_i[tid * SHORTLIST_K],
-                 &s_v[(tid + step) * SHORTLIST_K],
-                 &s_i[(tid + step) * SHORTLIST_K],
-                 SHORTLIST_K);
+      merge_topk<SHORTLIST_K>(&s_v[tid * SHORTLIST_K],
+                              &s_i[tid * SHORTLIST_K],
+                              &s_v[(tid + step) * SHORTLIST_K],
+                              &s_i[(tid + step) * SHORTLIST_K]);
       s_b[tid] |= s_b[tid + step];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -344,7 +382,10 @@ kernel void shortlist_mass_f32(const device float *logits [[buffer(0)]],
     for (uint idx = gid * ARGMAX_THREADS + tid; idx < p.n; idx += stride) {
       float v = logits[idx];
       if (!is_nonfinite(v) && (p.masked == 0u || bit_allowed(bitmask, idx))) {
-        acc = ds_add_f(acc, exp((v - max_v) * p.inv_temp));
+        float d = (v - max_v) * p.inv_temp;
+        if (d >= EXP_CUTOFF) {
+          acc = ds_add_f(acc, exp(d));
+        }
       }
     }
   }
@@ -372,7 +413,83 @@ struct RowScoreParams {
   uint n;
   uint ld;
   uint count;
+  float softcap;
 };
+
+static inline void online_rescale(thread float &m, thread Ds &z, thread Ds &ed,
+                                  thread uint &valid, float new_m) {
+  if (valid == 0u) {
+    m = new_m;
+    z = {0.0f, 0.0f};
+    ed = {0.0f, 0.0f};
+    return;
+  }
+  float d = m - new_m;
+  m = new_m;
+  if (d < EXP_CUTOFF) {
+    z = {0.0f, 0.0f};
+    ed = {0.0f, 0.0f};
+    return;
+  }
+  float a = exp(d);
+  Ds shifted = ds_add(ed, ds_mul_f(z, d));
+  z = ds_mul_f(z, a);
+  ed = ds_mul_f(shifted, a);
+}
+
+static inline void online_push_valid(float v, uint idx, thread float &m, thread Ds &z,
+                                     thread Ds &ed, thread uint &valid,
+                                     thread float *vals, thread uint *ids) {
+  insert_topk(vals, ids, v, idx, SCORE_TOP);
+  if (valid == 0u) {
+    m = v;
+    z = {1.0f, 0.0f};
+    ed = {0.0f, 0.0f};
+    valid = 1u;
+    return;
+  }
+  if (v > m) {
+    online_rescale(m, z, ed, valid, v);
+    z = ds_add_f(z, 1.0f);
+  } else {
+    float d = v - m;
+    if (d >= EXP_CUTOFF) {
+      float e = exp(d);
+      z = ds_add_f(z, e);
+      ed = ds_add_f(ed, e * d);
+    }
+  }
+  valid++;
+}
+
+static inline void online_merge(thread float &m_a, thread Ds &z_a, thread Ds &ed_a,
+                                thread uint &v_a, float m_b, Ds z_b, Ds ed_b, uint v_b) {
+  if (v_b == 0u) return;
+  if (v_a == 0u) {
+    m_a = m_b;
+    z_a = z_b;
+    ed_a = ed_b;
+    v_a = v_b;
+    return;
+  }
+  if (m_b > m_a) {
+    float tm = m_a; m_a = m_b; m_b = tm;
+    Ds tz = z_a; z_a = z_b; z_b = tz;
+    Ds te = ed_a; ed_a = ed_b; ed_b = te;
+  }
+  float d = m_b - m_a;
+  v_a += v_b;
+  if (d < EXP_CUTOFF) return;
+  if (d == 0.0f) {
+    z_a = ds_add(z_a, z_b);
+    ed_a = ds_add(ed_a, ed_b);
+    return;
+  }
+  float e = exp(d);
+  Ds sb = ds_add(ed_b, ds_mul_f(z_b, d));
+  z_a = ds_add(z_a, ds_mul_f(z_b, e));
+  ed_a = ds_add(ed_a, ds_mul_f(sb, e));
+}
 
 kernel void row_score_batch_f32(const device float *rows [[buffer(0)]],
                                 const device uint *selected [[buffer(1)]],
@@ -382,6 +499,8 @@ kernel void row_score_batch_f32(const device float *rows [[buffer(0)]],
                                 uint r [[threadgroup_position_in_grid]]) {
   if (r >= p.count) return;
   const device float *row = rows + (size_t)r * (size_t)p.ld;
+  const float cap = p.softcap;
+  const bool do_cap = cap > 0.0f;
   uint sel = selected[r];
   float vals[SCORE_TOP];
   uint ids[SCORE_TOP];
@@ -391,112 +510,159 @@ kernel void row_score_batch_f32(const device float *rows [[buffer(0)]],
   }
   uint bad = 0u;
   uint valid = 0u;
-  for (uint idx = tid; idx < p.n; idx += SCORE_THREADS) {
-    float v = row[idx];
+  float m_loc = -INFINITY;
+  Ds z = {0.0f, 0.0f};
+  Ds ed = {0.0f, 0.0f};
+
+  uint tail_start = 0u;
+  if ((((ulong)row) & 15ul) == 0ul) {
+    uint n4 = p.n >> 2u;
+    const device float4 *row4 = (const device float4 *)row;
+    for (uint i4 = tid; i4 < n4; i4 += SCORE_THREADS) {
+      float4 v4 = row4[i4];
+      if (do_cap) {
+        v4.x = apply_softcap(v4.x, cap);
+        v4.y = apply_softcap(v4.y, cap);
+        v4.z = apply_softcap(v4.z, cap);
+        v4.w = apply_softcap(v4.w, cap);
+      }
+      uint b0 = i4 << 2u;
+      bool bad0 = is_nan_or_pos_inf(v4.x);
+      bool bad1 = is_nan_or_pos_inf(v4.y);
+      bool bad2 = is_nan_or_pos_inf(v4.z);
+      bool bad3 = is_nan_or_pos_inf(v4.w);
+      if (bad0 || bad1 || bad2 || bad3) {
+        bad = 1u;
+        continue;
+      }
+      bool ok0 = !is_neg_inf(v4.x);
+      bool ok1 = !is_neg_inf(v4.y);
+      bool ok2 = !is_neg_inf(v4.z);
+      bool ok3 = !is_neg_inf(v4.w);
+      if (ok0 && ok1 && ok2 && ok3) {
+        float m4 = max(max(v4.x, v4.y), max(v4.z, v4.w));
+        if (valid == 0u || m4 > m_loc) {
+          online_rescale(m_loc, z, ed, valid, m4);
+        }
+        insert_topk(vals, ids, v4.x, b0, SCORE_TOP);
+        insert_topk(vals, ids, v4.y, b0 + 1u, SCORE_TOP);
+        insert_topk(vals, ids, v4.z, b0 + 2u, SCORE_TOP);
+        insert_topk(vals, ids, v4.w, b0 + 3u, SCORE_TOP);
+        float d0 = v4.x - m_loc;
+        float d1 = v4.y - m_loc;
+        float d2 = v4.z - m_loc;
+        float d3 = v4.w - m_loc;
+        if (d0 >= EXP_CUTOFF) { float e = (d0 == 0.0f) ? 1.0f : exp(d0); z = ds_add_f(z, e); ed = ds_add_f(ed, e * d0); }
+        if (d1 >= EXP_CUTOFF) { float e = (d1 == 0.0f) ? 1.0f : exp(d1); z = ds_add_f(z, e); ed = ds_add_f(ed, e * d1); }
+        if (d2 >= EXP_CUTOFF) { float e = (d2 == 0.0f) ? 1.0f : exp(d2); z = ds_add_f(z, e); ed = ds_add_f(ed, e * d2); }
+        if (d3 >= EXP_CUTOFF) { float e = (d3 == 0.0f) ? 1.0f : exp(d3); z = ds_add_f(z, e); ed = ds_add_f(ed, e * d3); }
+        valid += 4u;
+      } else {
+        if (ok0) online_push_valid(v4.x, b0, m_loc, z, ed, valid, vals, ids);
+        if (ok1) online_push_valid(v4.y, b0 + 1u, m_loc, z, ed, valid, vals, ids);
+        if (ok2) online_push_valid(v4.z, b0 + 2u, m_loc, z, ed, valid, vals, ids);
+        if (ok3) online_push_valid(v4.w, b0 + 3u, m_loc, z, ed, valid, vals, ids);
+      }
+    }
+    tail_start = n4 << 2u;
+  }
+  for (uint idx = tail_start + tid; idx < p.n; idx += SCORE_THREADS) {
+    float v = do_cap ? apply_softcap(row[idx], cap) : row[idx];
     if (is_nan_or_pos_inf(v)) {
       bad = 1u;
     } else if (!is_neg_inf(v)) {
-      valid++;
-      insert_topk(vals, ids, v, idx, SCORE_TOP);
+      online_push_valid(v, idx, m_loc, z, ed, valid, vals, ids);
     }
   }
+
+  // First reduce (m, z, ed, bad, valid) inside each 32-lane simdgroup with zero shared traffic.
+  const uint lane = tid & 31u;
+  const uint sg = tid >> 5u;
+  for (uint offset = 16u; offset > 0u; offset >>= 1u) {
+    float om = simd_shuffle_down(m_loc, ushort(offset));
+    float oz_hi = simd_shuffle_down(z.hi, ushort(offset));
+    float oz_lo = simd_shuffle_down(z.lo, ushort(offset));
+    float oed_hi = simd_shuffle_down(ed.hi, ushort(offset));
+    float oed_lo = simd_shuffle_down(ed.lo, ushort(offset));
+    uint ob = simd_shuffle_down(bad, ushort(offset));
+    uint oc = simd_shuffle_down(valid, ushort(offset));
+    if (lane < offset) {
+      bad |= ob;
+      online_merge(m_loc, z, ed, valid, om, {oz_hi, oz_lo}, {oed_hi, oed_lo}, oc);
+    }
+  }
+
   threadgroup float s_v[SCORE_THREADS * SCORE_TOP];
   threadgroup uint s_i[SCORE_THREADS * SCORE_TOP];
-  threadgroup uint s_b[SCORE_THREADS];
-  threadgroup uint s_c[SCORE_THREADS];
+  threadgroup float sg_m[8];
+  threadgroup float sg_z_hi[8];
+  threadgroup float sg_z_lo[8];
+  threadgroup float sg_ed_hi[8];
+  threadgroup float sg_ed_lo[8];
+  threadgroup uint sg_b[8];
+  threadgroup uint sg_c[8];
   uint base = tid * SCORE_TOP;
   for (uint k = 0u; k < SCORE_TOP; k++) {
     s_v[base + k] = vals[k];
     s_i[base + k] = ids[k];
   }
-  s_b[tid] = bad;
-  s_c[tid] = valid;
+  if (lane == 0u) {
+    sg_m[sg] = m_loc;
+    sg_z_hi[sg] = z.hi;
+    sg_z_lo[sg] = z.lo;
+    sg_ed_hi[sg] = ed.hi;
+    sg_ed_lo[sg] = ed.lo;
+    sg_b[sg] = bad;
+    sg_c[sg] = valid;
+  }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint step = SCORE_THREADS / 2u; step > 0u; step >>= 1u) {
     if (tid < step) {
-      merge_topk(&s_v[tid * SCORE_TOP],
-                 &s_i[tid * SCORE_TOP],
-                 &s_v[(tid + step) * SCORE_TOP],
-                 &s_i[(tid + step) * SCORE_TOP],
-                 SCORE_TOP);
-      s_b[tid] |= s_b[tid + step];
-      s_c[tid] += s_c[tid + step];
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-  uint status = 0u;
-  if (s_b[0] != 0u) {
-    status = 1u;
-  } else if (s_c[0] < 2u) {
-    status = 2u;
-  } else if (sel >= p.n) {
-    status = 3u;
-  } else if (is_neg_inf(row[sel])) {
-    status = 4u;
-  }
-  device uint *dst = out_words + (size_t)r * 15u;
-  if (status != 0u) {
-    if (tid == 0u) {
-      for (uint w = 0u; w < 14u; w++) dst[w] = 0u;
-      dst[14] = status;
-    }
-    return;
-  }
-  float max_v = s_v[0];
-  uint top_len = min(s_c[0], min(p.n, SCORE_TOP));
-  uint top_ids[SCORE_TOP];
-  float top_vals[SCORE_TOP];
-  for (uint k = 0u; k < SCORE_TOP; k++) {
-    top_ids[k] = s_i[k];
-    top_vals[k] = s_v[k];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  Ds z = {0.0f, 0.0f};
-  Ds ed = {0.0f, 0.0f};
-  for (uint idx = tid; idx < p.n; idx += SCORE_THREADS) {
-    float v = row[idx];
-    if (!is_neg_inf(v)) {
-      float d = v - max_v;
-      float e = exp(d);
-      if (e > 0.0f) {
-        z = ds_add_f(z, e);
-        ed = ds_add_f(ed, e * d);
-      }
-    }
-  }
-  // Reuse s_v (256 * 5 * 4 = 5,120 B) for 4 * 256 = 1,024 floats (4,096 B).
-  threadgroup float *z_hi = s_v;
-  threadgroup float *z_lo = s_v + SCORE_THREADS;
-  threadgroup float *ed_hi = s_v + 2u * SCORE_THREADS;
-  threadgroup float *ed_lo = s_v + 3u * SCORE_THREADS;
-  z_hi[tid] = z.hi;
-  z_lo[tid] = z.lo;
-  ed_hi[tid] = ed.hi;
-  ed_lo[tid] = ed.lo;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint step = SCORE_THREADS / 2u; step > 0u; step >>= 1u) {
-    if (tid < step) {
-      Ds sz = ds_add({z_hi[tid], z_lo[tid]}, {z_hi[tid + step], z_lo[tid + step]});
-      Ds sed = ds_add({ed_hi[tid], ed_lo[tid]}, {ed_hi[tid + step], ed_lo[tid + step]});
-      z_hi[tid] = sz.hi;
-      z_lo[tid] = sz.lo;
-      ed_hi[tid] = sed.hi;
-      ed_lo[tid] = sed.lo;
+      merge_topk<SCORE_TOP>(&s_v[tid * SCORE_TOP],
+                            &s_i[tid * SCORE_TOP],
+                            &s_v[(tid + step) * SCORE_TOP],
+                            &s_i[(tid + step) * SCORE_TOP]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   if (tid == 0u) {
-    float z_sum = z_hi[0];
-    float log_z = log(z_sum) + (z_lo[0] / z_sum);
-    float ed_sum = ed_hi[0] + ed_lo[0];
-    float entropy = log_z - (ed_sum / (z_hi[0] + z_lo[0]));
+    uint row_bad = sg_b[0];
+    uint row_valid = sg_c[0];
+    float max_v = sg_m[0];
+    Ds rz = {sg_z_hi[0], sg_z_lo[0]};
+    Ds red = {sg_ed_hi[0], sg_ed_lo[0]};
+    for (uint g = 1u; g < 8u; g++) {
+      row_bad |= sg_b[g];
+      online_merge(max_v, rz, red, row_valid,
+                   sg_m[g], {sg_z_hi[g], sg_z_lo[g]}, {sg_ed_hi[g], sg_ed_lo[g]}, sg_c[g]);
+    }
+    float sel_v = (sel < p.n) ? (do_cap ? apply_softcap(row[sel], cap) : row[sel]) : -INFINITY;
+    uint status = 0u;
+    if (row_bad != 0u) {
+      status = 1u;
+    } else if (row_valid < 2u) {
+      status = 2u;
+    } else if (sel >= p.n) {
+      status = 3u;
+    } else if (is_neg_inf(sel_v)) {
+      status = 4u;
+    }
+    device uint *dst = out_words + (size_t)r * 15u;
+    if (status != 0u) {
+      for (uint w = 0u; w < 14u; w++) dst[w] = 0u;
+      dst[14] = status;
+      return;
+    }
+    uint top_len = min(row_valid, min(p.n, SCORE_TOP));
+    float z_sum = rz.hi;
+    float log_z = log(z_sum) + (rz.lo / z_sum);
+    float ed_sum = red.hi + red.lo;
+    float entropy = log_z - (ed_sum / (rz.hi + rz.lo));
     if (entropy < 0.0f) entropy = 0.0f;
-    float sel_v = row[sel];
     float sel_lp = (sel_v - max_v) - log_z;
     for (uint k = 0u; k < SCORE_TOP; k++) {
-      dst[k] = (k < top_len) ? top_ids[k] : 0u;
-      dst[5u + k] = (k < top_len) ? as_type<uint>((top_vals[k] - max_v) - log_z) : 0u;
+      dst[k] = (k < top_len) ? s_i[k] : 0u;
+      dst[5u + k] = (k < top_len) ? as_type<uint>((s_v[k] - max_v) - log_z) : 0u;
     }
     dst[10] = as_type<uint>(sel_lp);
     dst[11] = as_type<uint>(entropy);

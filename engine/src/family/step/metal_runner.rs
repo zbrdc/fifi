@@ -2027,23 +2027,13 @@ impl MetalStepRunner {
                         normed_q8,
                     )?;
                     io.project(head_weight, self.core.normed_rows(), logits_buf, tile_n)?;
-                    if let Some(cap) = self.final_softcap {
-                        let total = tile_n * self.vocab;
-                        let max_n = crate::kernels::metal::resident::softcap::SOFTCAP_MAX_N;
-                        for start in (0..total).step_by(max_n) {
-                            let len = (total - start).min(max_n);
-                            let lr = logits_buf.range(start * 4, len * 4)?;
-                            <Metal as crate::family::step::rows::Device>::softcap_in_place(
-                                &io, lr, len, cap,
-                            )?;
-                        }
-                    }
                 }
                 self.tail.encode_row_score_batch(
                     &mut self.frame.borrow_mut(),
                     &selected[offset..offset + tile_n],
                     sampler_vocab,
                     self.vocab,
+                    self.final_softcap,
                 )
             })();
             if let Err(err) = step {

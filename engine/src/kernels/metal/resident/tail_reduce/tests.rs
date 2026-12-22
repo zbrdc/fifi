@@ -322,6 +322,7 @@ fn metal_batched_lm_head_microbenchmark() {
                 vocab,
                 vocab,
                 1,
+                None,
             )
             .expect("warmup serial score");
         frame.drain().expect("warmup serial drain");
@@ -355,6 +356,7 @@ fn metal_batched_lm_head_microbenchmark() {
                 vocab,
                 vocab,
                 1,
+                None,
             )
             .expect("serial score");
         frame.drain().expect("serial drain");
@@ -381,7 +383,7 @@ fn metal_batched_lm_head_microbenchmark() {
             })
             .expect("warmup batch matvec");
         scratch
-            .encode_row_score_batch(&mut frame, &sel, vocab, vocab)
+            .encode_row_score_batch(&mut frame, &sel, vocab, vocab, None)
             .expect("warmup batch score");
         frame.drain().expect("warmup batch drain");
         let _ = scratch
@@ -408,7 +410,7 @@ fn metal_batched_lm_head_microbenchmark() {
             })
             .expect("batch matvec");
         scratch
-            .encode_row_score_batch(&mut frame, &sel, vocab, vocab)
+            .encode_row_score_batch(&mut frame, &sel, vocab, vocab, None)
             .expect("batch score");
         frame.drain().expect("batch drain");
         let _ = scratch
@@ -472,6 +474,90 @@ fn metal_row_score_batch_matches_host_and_rejects_invalid_inputs() {
     ));
     assert!(matches!(
         ctx.row_score_batch_f32(full(&d_rows), &[0], 1, 1),
+        Err(EngError::BadRequest(_))
+    ));
+}
+
+#[test]
+fn metal_row_score_online_handles_softcap_increasing_and_extremes() {
+    let Ok(ctx) = MetalContext::new() else {
+        return;
+    };
+    let n = 4_099usize;
+    let mut rows = vec![0.0f32; 4 * n];
+    // Row 0: strictly increasing slope 0.001 (exercises frequent online rescaling).
+    for j in 0..n {
+        rows[j] = j as f32 * 0.001 - 2.0;
+    }
+    // Row 1: gentle slope 1e-4 with ties and -inf holes.
+    for j in 0..n {
+        rows[n + j] = if j % 17 == 0 {
+            f32::NEG_INFINITY
+        } else {
+            (j / 3) as f32 * 1e-4
+        };
+    }
+    // Row 2: extreme dynamic range (> 50 cutoff and subnormal-free gap).
+    rows[2 * n..3 * n].fill(-1e30);
+    rows[2 * n + 11] = 1e30;
+    rows[2 * n + 12] = 1e30;
+    rows[2 * n + 13] = 1e30 - 1e20;
+    // Row 3: values spanning softcap linear, exp, and saturation regimes (plus -0.0).
+    for j in 0..n {
+        rows[3 * n + j] = (j as f32 - 2_048.0) * 0.25;
+    }
+    rows[3 * n + 7] = -0.0;
+    let sel = [4_000u32, 4_098u32, 12u32, 3_000u32];
+    let d_rows = ctx.upload(&f32_bytes(&rows)).unwrap();
+    let got = ctx.row_score_batch_f32(full(&d_rows), &sel, n, n).unwrap();
+    for (r, &s) in sel.iter().enumerate() {
+        let want = host_row_score_f64(&rows[r * n..(r + 1) * n], n, s);
+        assert_compact_row_close(&got[r], &want);
+    }
+
+    // Fused softcap matches standalone softcap_in_place + row_score_batch_f32 (and host f64).
+    use crate::kernels::metal::resident::softcap::SoftcapCall;
+    let cap = 30.0f32;
+    let got_cap = ctx
+        .row_score_batch_f32_capped(full(&d_rows), &sel, n, n, Some(cap))
+        .unwrap();
+    let d_capped = ctx.upload(&f32_bytes(&rows)).unwrap();
+    {
+        let mut frame = ctx.frame();
+        frame
+            .softcap_in_place(SoftcapCall {
+                x: full(&d_capped),
+                n: 4 * n,
+                cap,
+            })
+            .unwrap();
+        frame.drain().unwrap();
+    }
+    let sep_cap = ctx
+        .row_score_batch_f32(full(&d_capped), &sel, n, n)
+        .unwrap();
+    let capped_raw = d_capped.read(0, 4 * n * 4).unwrap();
+    let capped_host: Vec<f32> = capped_raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect();
+    for (r, &s) in sel.iter().enumerate() {
+        assert_eq!(got_cap[r].argmax, sep_cap[r].argmax, "row {r} fused argmax");
+        assert_eq!(
+            got_cap[r].runner_up, sep_cap[r].runner_up,
+            "row {r} fused runner_up"
+        );
+        let want = host_row_score_f64(&capped_host[r * n..(r + 1) * n], n, s);
+        assert_compact_row_close(&got_cap[r], &want);
+    }
+    assert!(matches!(
+        ctx.row_score_batch_f32_capped(full(&d_rows), &sel, n, n, Some(0.0)),
+        Err(EngError::BadRequest(_))
+    ));
+    assert!(matches!(
+        ctx.row_score_batch_f32_capped(full(&d_rows), &sel, n, n, Some(f32::NAN)),
         Err(EngError::BadRequest(_))
     ));
 }
