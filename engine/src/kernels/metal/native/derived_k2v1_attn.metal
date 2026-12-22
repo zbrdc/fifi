@@ -2348,38 +2348,44 @@ DEFINE_PREFILL_GQA(derived_k2v1_attn_prefill_gqa4_exact_d128, 4u, true, 128u)
 DEFINE_PREFILL_GQA(derived_k2v1_attn_prefill_gqa8_exact_d128, 8u, true, 128u)
 #undef DEFINE_PREFILL_GQA
 
-// Q-tiled (QT=16 queries, KT=16 KV rows) FP32 simdgroup_float8x8 prefill kernel for head_dim=128
-// when n_splits == 1 and rows % 16 == 0. Reuses every unpacked K/V row and K_inv8/V_inv8 matmul
-// across 16 flattened (q_row, g) queries (8x fewer page reads than gqa4/gqa2, 4x fewer than gqa4
-// at m_rows=128), handles both uniform K4V4 (zero-shuffle local unpack) and variable-bit fit_bits,
-// and accumulates all n_pages pages directly in natural log into [m_rows][H][G][1].
+// Q-tiled (QT=16 queries, KT=32 KV rows) hardware simdgroup_half8x8 prefill kernel for
+// head_dim=128 when n_splits == 1 and rows % 32 == 0.
+// - Reuses every unpacked K/V row and K_inv8/V_inv8 matmul across 16 flattened (q_row, g) queries.
+// - Uses exact IEEE-754 half representation of integer codes (0..=255 bit-exact) and per-row
+//   dynamic scaling for w_k_h (zero overflow/underflow) on hardware simdgroup_half8x8 AMX.
+// - Keeps w_k in half8x8 registers and O accumulators in float8x8 registers (zero acc_u SMEM
+//   round-trips across KV tiles), running all 8 warps on S[16][32], softmax, and O[16][128].
+// - SMEM: 26,672 B (< 32 KiB) for 256 threads (8 simdgroups).
 struct PrefillQt16Smem {
-  float w_k[16][128];
-  float acc_u[16][128];
-  float kv_sh[16][128];
-  float s_sh[16][16];
-  float off_k[128];
-  float off_v[128];
-  uint meta_k[128];
-  uint meta_v[128];
-  uchar bits_k[128];
-  uchar bits_v[128];
+  float s_sh[16][32];     // 2,048 B
+  float off_k[128];       //   512 B
+  float off_v[128];       //   512 B
+  uint meta_k[128];       //   512 B
+  uint meta_v[128];       //   512 B
+  float q_bias[16];       //    64 B
+  float w_scale[16];      //    64 B
+  float m_cur[16];        //    64 B
+  float l_cur[16];        //    64 B
+  float pg_cur[16];       //    64 B
+  float alpha_s[16];      //    64 B
+  float beta_s[16];       //    64 B
+  float gain_sh[32];      //   128 B
   uint k_warp_sum[kWarps];
   uint v_warp_sum[kWarps];
   uint k_warp_base[kWarps];
   uint v_warp_base[kWarps];
-  float q_bias[16];
-  float m_cur[16];
-  float l_cur[16];
-  float pg_cur[16];
-  float alpha_s[16];
-  float beta_s[16];
-  float gain_sh[16];
   uint bad_lanes[kWarps];
+  uchar bits_k[128];
+  uchar bits_v[128];
   atomic_uint k_active_s;
   atomic_uint v_active_s;
   atomic_uint k_all_b4_s;
   atomic_uint v_all_b4_s;
+  // Offset 5,168 B (16-byte aligned: 5168 / 16 = 323).
+  float o_sh[16][128];    // 8,192 B (Phase 0: Q[16][128]; Phase 2a: stored o_acc)
+  half kv_h[32][128];     // 8,192 B (Phase 0/2b: float[16][128] w_k / shifted_v; Phase 1: K/V)
+  half w_k_h[16][128];    // 4,096 B (Phase 0/2b: float red[8][128]; Phase 0->1: w_k_h)
+  half p_sh[16][32];      // 1,024 B (Phase 1: P * gain)
 };
 
 kernel void derived_k2v1_attn_prefill_qt16_d128(
@@ -2400,8 +2406,9 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
   constexpr uint D = 128u;
   constexpr uint D4 = 32u;
   constexpr uint QT = 16u;
-  constexpr uint KT = 16u;
+  constexpr uint KT = 32u;
   constexpr uint kSteps = 4u;
+  constexpr uint kDTiles = 4u;
   const uint H = p.n_kv_head;
   const uint G = p.gqa_group;
   const uint kvh = tg_id.z;
@@ -2418,12 +2425,33 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
   const uint q_cnt = min(total_q - q_base, QT);
   const uint warp = tid >> 5u;
   const uint lane = tid & 31u;
+  const uint r_warp = (warp >> 2u) * 8u;
+  const uint s_col = (warp & 3u) * 8u;
+  const uint o_cgrp = (warp & 3u) * 32u;
   const size_t k_page_words = size_t(p.rows) * size_t(p.k_row_words);
   const size_t v_page_words = size_t(p.rows) * size_t(p.v_row_words);
   const size_t inv_stride = size_t(D) * size_t(D);
   const size_t aux_stride = 3u * size_t(D);
 
   threadgroup PrefillQt16Smem sm;
+  // Portable lane->row probe for in-register simdgroup_float8x8 rescaling.
+  threadgroup float *my_probe = &sm.s_sh[warp * 2u][0];
+  {
+    const uint r_el = lane >> 2u;
+    const uint c_el = (lane & 3u) * 2u;
+    my_probe[r_el * 8u + c_el + 0u] = float(r_el);
+    my_probe[r_el * 8u + c_el + 1u] = float(r_el);
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  simdgroup_float8x8 row_probe;
+  simdgroup_load(row_probe, my_probe, 8u, ulong2(0, 0), false);
+  const uint my_r0 = uint(row_probe.thread_elements()[0]);
+  const uint my_r1 = uint(row_probe.thread_elements()[1]);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  threadgroup float *wk_f = (threadgroup float *)sm.kv_h;
+  threadgroup float *red = (threadgroup float *)sm.w_k_h;
+
   for (uint pg = 0u; pg < p.n_pages; ++pg) {
     if (pg > 0u) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2520,7 +2548,7 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
         }
       }
     }
-    // Load QT queries into sm.kv_sh (dead during Phase 0) and validate finiteness.
+    // Load QT queries into sm.o_sh (dead during Phase 1) and validate finiteness.
     for (uint i = tid; i < QT * D; i += kThreads) {
       const uint t = i >> 7u;
       const uint d = i & 127u;
@@ -2533,7 +2561,7 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
                size_t(g) * size_t(D) + size_t(d)];
         if (!isfinite(qv)) bad = 1;
       }
-      sm.kv_sh[t][d] = qv;
+      sm.o_sh[t][d] = qv;
     }
     if (tg_any_bad(bad, warp, lane, sm.bad_lanes)) {
       if (tid == 0u) {
@@ -2548,10 +2576,10 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
     const uint v_all_b4 = atomic_load_explicit(&sm.v_all_b4_s, memory_order_relaxed);
     const uint v_gain_word = p.v_row_words - 1u;
     const bool k_fast4 = (k_all_b4 != 0u && k_active == D && p.k_row_words == 16u);
-    const bool v_fast4 = (v_all_b4 != 0u && v_active == D && v_gain_word == 16u && p.v_row_words >= 17u);
+    const bool v_fast4 =
+        (v_all_b4 != 0u && v_active == D && v_gain_word == 16u && p.v_row_words >= 17u);
 
-    // Phase 0: w_k[16][128] = Q[16][128] @ K_inv8[128][128] (two 8-query char4 passes, reading
-    // K_inv8 ONCE per 8 queries) + scale by k_aux[c] * p.scale + q_bias[t].
+    // Phase 0: wk_f[16][128] = Q[16][128] @ K_inv8[128][128] (two 8-query char4 passes).
     device const char4 *k_inv4 = (device const char4 *)ki;
     const uint c4 = lane;
     const uint c0 = c4 << 2u;
@@ -2567,55 +2595,64 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
           const float4 kv = float4(k_inv4[size_t(i) * size_t(D4) + size_t(c4)]);
 #pragma unroll
           for (uint t = 0u; t < 8u; ++t) {
-            acc[t] = fma(kv, float4(sm.kv_sh[qt0 + t][i]), acc[t]);
+            acc[t] = fma(kv, float4(sm.o_sh[qt0 + t][i]), acc[t]);
           }
         }
       }
 #pragma unroll
       for (uint t = 0u; t < 8u; ++t) {
-        sm.acc_u[warp][c0 + 0u] = acc[t].x;
-        sm.acc_u[warp][c0 + 1u] = acc[t].y;
-        sm.acc_u[warp][c0 + 2u] = acc[t].z;
-        sm.acc_u[warp][c0 + 3u] = acc[t].w;
+        red[warp * D + c0 + 0u] = acc[t].x;
+        red[warp * D + c0 + 1u] = acc[t].y;
+        red[warp * D + c0 + 2u] = acc[t].z;
+        red[warp * D + c0 + 3u] = acc[t].w;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid < D) {
           float sum = 0.0f;
           if (tid < k_active) {
-            for (uint w = 0u; w < kWarps; ++w) sum += sm.acc_u[w][tid];
+            for (uint w = 0u; w < kWarps; ++w) sum += red[w * D + tid];
             sum *= ka[tid];
             if (!isfinite(sum)) bad = 1;
           }
-          sm.w_k[qt0 + t][tid] = sum;
+          wk_f[(qt0 + t) * D + tid] = sum;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
       }
     }
-    // Compute q_bias[t] = (sum_c w_k[t][c] * off_k[c] + sum_d q[t][d] * k_aux[D + d]) * scale,
-    // and pre-scale w_k[t][c] *= scale in natural-log domain.
+    // Compute q_bias[t] and per-row dynamic half scale w_scale[t] so w_k_h retains full half
+    // precision without overflow or underflow.
     if (tid < QT) {
       const uint t = tid;
       float qb = 0.0f;
+      float w_max = 0.0f;
       if (t < q_cnt) {
         for (uint c = 0u; c < k_active; ++c) {
-          qb = fma(sm.w_k[t][c], sm.off_k[c], qb);
+          const float wc = wk_f[t * D + c];
+          qb = fma(wc, sm.off_k[c], qb);
+          w_max = fmax(w_max, fabs(wc));
         }
         for (uint d = 0u; d < D; ++d) {
-          qb = fma(sm.kv_sh[t][d], ka[D + d], qb);
+          qb = fma(sm.o_sh[t][d], ka[D + d], qb);
         }
         qb *= p.scale;
-        if (!isfinite(qb)) bad = 1;
+        if (!isfinite(qb) || !isfinite(w_max)) bad = 1;
       }
       sm.q_bias[t] = qb;
+      sm.w_scale[t] = (w_max > 0.0f) ? (w_max * (1.0f / 512.0f)) : 1.0f;
       sm.m_cur[t] = -INFINITY;
       sm.l_cur[t] = 0.0f;
       sm.pg_cur[t] = 0.0f;
+      sm.alpha_s[t] = 0.0f;
+      sm.beta_s[t] = 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Pack wk_f into sm.w_k_h[16][128] (red is dead after the loop barrier above).
     for (uint i = tid; i < QT * D; i += kThreads) {
       const uint t = i >> 7u;
       const uint c = i & 127u;
-      sm.w_k[t][c] *= p.scale;
-      sm.acc_u[t][c] = 0.0f;
+      const float inv_s = (sm.w_scale[t] > 0.0f) ? (1.0f / sm.w_scale[t]) : 0.0f;
+      const half wh = half(wk_f[i] * inv_s);
+      if (!isfinite(float(wh))) bad = 1;
+      sm.w_k_h[t][c] = wh;
     }
     if (tg_any_bad(bad, warp, lane, sm.bad_lanes)) {
       if (tid == 0u) {
@@ -2624,44 +2661,62 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
       return;
     }
 
-    // Phase 1: stream KT=16 KV rows at a time, using hardware simdgroup_float8x8 AMX matmuls
-    // for both S[16][16] = w_k @ K_u^T and acc_u[16][128] += (P * gain) @ V_u.
-    const uint rr = tid >> 4u;
+    // Load w_k_h into half8x8 registers once per page; keep O accumulators in float8x8 registers.
+    simdgroup_half8x8 w_k_reg[16];
+    simdgroup_float8x8 o_acc[kDTiles];
+#pragma unroll
+    for (uint kk = 0u; kk < 16u; ++kk) {
+      simdgroup_load(w_k_reg[kk], &sm.w_k_h[r_warp][kk * 8u], D, ulong2(0, 0), false);
+    }
+#pragma unroll
+    for (uint jt = 0u; jt < kDTiles; ++jt) {
+      o_acc[jt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
+    bool has_o = false;
+
+    // Phase 1: stream KT=32 KV rows using hardware simdgroup_half8x8 AMX (exact integer codes).
+    const uint rr0 = tid >> 4u;
     const uint cc = tid & 15u;
     const uint c_base = cc << 3u;
     for (uint row_base = 0u; row_base < p.rows; row_base += KT) {
-      // Unpack KT=16 rows of K codes into sm.kv_sh[16][128].
-      device const uint *kr = kp + size_t(row_base + rr) * size_t(p.k_row_words);
-      if (k_fast4) {
-        uint kw = kr[cc];
+      // Unpack KT=32 K rows into sm.kv_h[32][128] (2 rows/thread).
 #pragma unroll
-        for (uint b = 0u; b < 8u; ++b) {
-          sm.kv_sh[rr][c_base + b] = float(kw & 0xfu);
-          kw >>= 4u;
-        }
-      } else {
-#pragma unroll
-        for (uint b = 0u; b < 8u; ++b) {
-          const uint c = c_base + b;
-          sm.kv_sh[rr][c] = (c < k_active) ? float(read_code_meta(kr, sm.meta_k[c])) : 0.0f;
+      for (uint rs = 0u; rs < 2u; ++rs) {
+        const uint rr = rr0 + rs * 16u;
+        device const uint *kr = kp + size_t(row_base + rr) * size_t(p.k_row_words);
+        if (k_fast4) {
+          const uint kw = kr[cc];
+          *(threadgroup half4 *)(&sm.kv_h[rr][c_base]) =
+              half4(half(kw & 0xfu), half((kw >> 4u) & 0xfu),
+                    half((kw >> 8u) & 0xfu), half((kw >> 12u) & 0xfu));
+          *(threadgroup half4 *)(&sm.kv_h[rr][c_base + 4u]) =
+              half4(half((kw >> 16u) & 0xfu), half((kw >> 20u) & 0xfu),
+                    half((kw >> 24u) & 0xfu), half((kw >> 28u) & 0xfu));
+        } else {
+          half4 h0, h1;
+          h0.x = (c_base + 0u < k_active) ? half(read_code_meta(kr, sm.meta_k[c_base + 0u])) : 0.0h;
+          h0.y = (c_base + 1u < k_active) ? half(read_code_meta(kr, sm.meta_k[c_base + 1u])) : 0.0h;
+          h0.z = (c_base + 2u < k_active) ? half(read_code_meta(kr, sm.meta_k[c_base + 2u])) : 0.0h;
+          h0.w = (c_base + 3u < k_active) ? half(read_code_meta(kr, sm.meta_k[c_base + 3u])) : 0.0h;
+          h1.x = (c_base + 4u < k_active) ? half(read_code_meta(kr, sm.meta_k[c_base + 4u])) : 0.0h;
+          h1.y = (c_base + 5u < k_active) ? half(read_code_meta(kr, sm.meta_k[c_base + 5u])) : 0.0h;
+          h1.z = (c_base + 6u < k_active) ? half(read_code_meta(kr, sm.meta_k[c_base + 6u])) : 0.0h;
+          h1.w = (c_base + 7u < k_active) ? half(read_code_meta(kr, sm.meta_k[c_base + 7u])) : 0.0h;
+          *(threadgroup half4 *)(&sm.kv_h[rr][c_base]) = h0;
+          *(threadgroup half4 *)(&sm.kv_h[rr][c_base + 4u]) = h1;
         }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      // S[16][16] = w_k[16][128] @ kv_sh[16][128]^T across warps 0..3.
-      if (warp < 4u) {
-        const uint r0 = (warp >> 1u) * 8u;
-        const uint n0 = (warp & 1u) * 8u;
-        simdgroup_float8x8 S = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-        for (uint kk = 0u; kk < D; kk += 8u) {
-          simdgroup_float8x8 A, B;
-          simdgroup_load(A, &sm.w_k[r0][kk], D, ulong2(0, 0), false);
-          simdgroup_load(B, &sm.kv_sh[n0][kk], D, ulong2(0, 0), true);
-          simdgroup_multiply_accumulate(S, A, B, S);
-        }
-        simdgroup_store(S, &sm.s_sh[r0][n0], KT);
+      // S[16][32] = w_k_reg[16][128] @ kv_h[32][128]^T across all 8 simdgroups.
+      simdgroup_float8x8 S = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#pragma unroll
+      for (uint kk = 0u; kk < 16u; ++kk) {
+        simdgroup_half8x8 B;
+        simdgroup_load(B, &sm.kv_h[s_col][kk * 8u], D, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(S, w_k_reg[kk], B, S);
       }
-      // Load V gain for the 16 rows in parallel with softmax setup.
+      simdgroup_store(S, &sm.s_sh[r_warp][s_col], KT);
       if (tid < KT) {
         device const uint *vr_g = vp + size_t(row_base + tid) * size_t(p.v_row_words);
         const float gv = float(as_type<half>(ushort(vr_g[v_gain_word] & 0xffffu)));
@@ -2670,58 +2725,64 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
-      // Online softmax over the KT=16 tile per query t in [0..q_cnt).
-      if (tid < QT) {
-        const uint t = tid;
-        if (t < q_cnt) {
-          const float qb = sm.q_bias[t];
-          float m_tile = -INFINITY;
-          float lg[KT];
+      // Online softmax across all 8 simdgroups (2 rows/warp, 1 lane = 1 KV column) in natural log.
 #pragma unroll
-          for (uint j = 0u; j < KT; ++j) {
-            const float lval = qb + sm.s_sh[t][j];
-            if (!isfinite(lval)) bad = 1;
-            lg[j] = lval;
-            m_tile = fmax(m_tile, lval);
-          }
+      for (uint ri = 0u; ri < 2u; ++ri) {
+        const uint t = warp + ri * 8u;
+        if (t < q_cnt) {
+          const float eff_s = sm.w_scale[t] * p.scale;
+          const float lval = sm.q_bias[t] + sm.s_sh[t][lane] * eff_s;
+          if (!isfinite(lval)) bad = 1;
+          const float m_tile = simd_max(lval);
           const float m_prev = sm.m_cur[t];
           const float m_new = fmax(m_prev, m_tile);
-          const float alpha =
-              (m_prev == -INFINITY) ? 0.0f : precise::exp(m_prev - m_new);
-          float l_tile = 0.0f;
-          float pg_tile = 0.0f;
-#pragma unroll
-          for (uint j = 0u; j < KT; ++j) {
-            const float pj = precise::exp(lg[j] - m_new);
-            l_tile += pj;
-            const float pgj = pj * sm.gain_sh[j];
-            pg_tile += pgj;
-            sm.s_sh[t][j] = pgj;
+          const float alpha = (m_prev == -INFINITY)
+                                  ? 0.0f
+                                  : ((m_new == m_prev) ? 1.0f : precise::exp(m_prev - m_new));
+          const float pj = precise::exp(lval - m_new);
+          const float pgj = pj * sm.gain_sh[lane];
+          const half pgh = half(pgj);
+          if (!isfinite(float(pgh))) bad = 1;
+          sm.p_sh[t][lane] = pgh;
+          const float l_tile = simd_sum(pj);
+          const float pg_tile = simd_sum(pgj);
+          if (lane == 0u) {
+            sm.alpha_s[t] = alpha;
+            sm.m_cur[t] = m_new;
+            sm.l_cur[t] = fma(sm.l_cur[t], alpha, l_tile);
+            sm.pg_cur[t] = fma(sm.pg_cur[t], alpha, pg_tile);
           }
-          sm.alpha_s[t] = alpha;
-          sm.m_cur[t] = m_new;
-          sm.l_cur[t] = sm.l_cur[t] * alpha + l_tile;
-          sm.pg_cur[t] = sm.pg_cur[t] * alpha + pg_tile;
         } else {
-          sm.alpha_s[t] = 0.0f;
-#pragma unroll
-          for (uint j = 0u; j < KT; ++j) sm.s_sh[t][j] = 0.0f;
+          sm.p_sh[t][lane] = 0.0h;
+          if (lane == 0u) sm.alpha_s[t] = 0.0f;
         }
       }
-      // Unpack KT=16 rows of V codes into sm.kv_sh[16][128] (overwriting K).
-      device const uint *vr = vp + size_t(row_base + rr) * size_t(p.v_row_words);
-      if (v_fast4) {
-        uint vw = vr[cc];
+
+      // Unpack KT=32 V rows into sm.kv_h[32][128] (overwriting K; K reads finished above).
 #pragma unroll
-        for (uint b = 0u; b < 8u; ++b) {
-          sm.kv_sh[rr][c_base + b] = float(vw & 0xfu);
-          vw >>= 4u;
-        }
-      } else {
-#pragma unroll
-        for (uint b = 0u; b < 8u; ++b) {
-          const uint c = c_base + b;
-          sm.kv_sh[rr][c] = (c < v_active) ? float(read_code_meta(vr, sm.meta_v[c])) : 0.0f;
+      for (uint rs = 0u; rs < 2u; ++rs) {
+        const uint rr = rr0 + rs * 16u;
+        device const uint *vr = vp + size_t(row_base + rr) * size_t(p.v_row_words);
+        if (v_fast4) {
+          const uint vw = vr[cc];
+          *(threadgroup half4 *)(&sm.kv_h[rr][c_base]) =
+              half4(half(vw & 0xfu), half((vw >> 4u) & 0xfu),
+                    half((vw >> 8u) & 0xfu), half((vw >> 12u) & 0xfu));
+          *(threadgroup half4 *)(&sm.kv_h[rr][c_base + 4u]) =
+              half4(half((vw >> 16u) & 0xfu), half((vw >> 20u) & 0xfu),
+                    half((vw >> 24u) & 0xfu), half((vw >> 28u) & 0xfu));
+        } else {
+          half4 h0, h1;
+          h0.x = (c_base + 0u < v_active) ? half(read_code_meta(vr, sm.meta_v[c_base + 0u])) : 0.0h;
+          h0.y = (c_base + 1u < v_active) ? half(read_code_meta(vr, sm.meta_v[c_base + 1u])) : 0.0h;
+          h0.z = (c_base + 2u < v_active) ? half(read_code_meta(vr, sm.meta_v[c_base + 2u])) : 0.0h;
+          h0.w = (c_base + 3u < v_active) ? half(read_code_meta(vr, sm.meta_v[c_base + 3u])) : 0.0h;
+          h1.x = (c_base + 4u < v_active) ? half(read_code_meta(vr, sm.meta_v[c_base + 4u])) : 0.0h;
+          h1.y = (c_base + 5u < v_active) ? half(read_code_meta(vr, sm.meta_v[c_base + 5u])) : 0.0h;
+          h1.z = (c_base + 6u < v_active) ? half(read_code_meta(vr, sm.meta_v[c_base + 6u])) : 0.0h;
+          h1.w = (c_base + 7u < v_active) ? half(read_code_meta(vr, sm.meta_v[c_base + 7u])) : 0.0h;
+          *(threadgroup half4 *)(&sm.kv_h[rr][c_base]) = h0;
+          *(threadgroup half4 *)(&sm.kv_h[rr][c_base + 4u]) = h1;
         }
       }
       if (tg_any_bad(bad, warp, lane, sm.bad_lanes)) {
@@ -2731,35 +2792,49 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
         return;
       }
 
-      // Rescale acc_u[t][c] by alpha[t] before accumulating this tile's (P * gain) @ V_u.
-      for (uint i = tid; i < QT * D; i += kThreads) {
-        const uint t = i >> 7u;
-        const uint c = i & 127u;
-        sm.acc_u[t][c] *= sm.alpha_s[t];
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      // acc_u[16][128] += s_sh[16][16] @ kv_sh[16][128] across all 8 warps (4 8x8 tiles/warp).
-      const uint r0 = (warp >> 2u) * 8u;
-      const uint c_grp = (warp & 3u) * 32u;
+      if (has_o) {
+        const float a0 = sm.alpha_s[r_warp + my_r0];
+        const float a1 = sm.alpha_s[r_warp + my_r1];
+        if (a0 != 1.0f || a1 != 1.0f) {
 #pragma unroll
-      for (uint jt = 0u; jt < 4u; ++jt) {
-        const uint col0 = c_grp + jt * 8u;
-        simdgroup_float8x8 U;
-        simdgroup_load(U, &sm.acc_u[r0][col0], D, ulong2(0, 0), false);
-        simdgroup_float8x8 P0, V0, P1, V1;
-        simdgroup_load(P0, &sm.s_sh[r0][0u], KT, ulong2(0, 0), false);
-        simdgroup_load(V0, &sm.kv_sh[0u][col0], D, ulong2(0, 0), false);
-        simdgroup_multiply_accumulate(U, P0, V0, U);
-        simdgroup_load(P1, &sm.s_sh[r0][8u], KT, ulong2(0, 0), false);
-        simdgroup_load(V1, &sm.kv_sh[8u][col0], D, ulong2(0, 0), false);
-        simdgroup_multiply_accumulate(U, P1, V1, U);
-        simdgroup_store(U, &sm.acc_u[r0][col0], D);
+          for (uint jt = 0u; jt < kDTiles; ++jt) {
+            o_acc[jt].thread_elements()[0] *= a0;
+            o_acc[jt].thread_elements()[1] *= a1;
+          }
+        }
+      }
+      has_o = true;
+
+      // O[16][128] += p_sh[16][32] @ kv_h[32][128] across all 8 simdgroups.
+      simdgroup_half8x8 p0, p1, p2, p3;
+      simdgroup_load(p0, &sm.p_sh[r_warp][0u], KT, ulong2(0, 0), false);
+      simdgroup_load(p1, &sm.p_sh[r_warp][8u], KT, ulong2(0, 0), false);
+      simdgroup_load(p2, &sm.p_sh[r_warp][16u], KT, ulong2(0, 0), false);
+      simdgroup_load(p3, &sm.p_sh[r_warp][24u], KT, ulong2(0, 0), false);
+#pragma unroll
+      for (uint jt = 0u; jt < kDTiles; ++jt) {
+        const uint col0 = o_cgrp + jt * 8u;
+        simdgroup_half8x8 v0, v1, v2, v3;
+        simdgroup_load(v0, &sm.kv_h[0u][col0], D, ulong2(0, 0), false);
+        simdgroup_load(v1, &sm.kv_h[8u][col0], D, ulong2(0, 0), false);
+        simdgroup_load(v2, &sm.kv_h[16u][col0], D, ulong2(0, 0), false);
+        simdgroup_load(v3, &sm.kv_h[24u][col0], D, ulong2(0, 0), false);
+        simdgroup_multiply_accumulate(o_acc[jt], p0, v0, o_acc[jt]);
+        simdgroup_multiply_accumulate(o_acc[jt], p1, v1, o_acc[jt]);
+        simdgroup_multiply_accumulate(o_acc[jt], p2, v2, o_acc[jt]);
+        simdgroup_multiply_accumulate(o_acc[jt], p3, v3, o_acc[jt]);
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Phase 2a: merge page (m_cur, l_cur) into global out_m/out_l and compute shifted_v in sm.w_k.
+    // Phase 2a: store o_acc to sm.o_sh, merge page (m_cur, l_cur) into global out_m/out_l, and
+    // compute shifted_v in wk_f (reusing sm.kv_h).
+#pragma unroll
+    for (uint jt = 0u; jt < kDTiles; ++jt) {
+      simdgroup_store(o_acc[jt], &sm.o_sh[r_warp][o_cgrp + jt * 8u], D);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     if (tid < q_cnt) {
       const uint t = tid;
       const uint qi = q_base + t;
@@ -2801,15 +2876,14 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
       const uint t = i >> 7u;
       const uint c = i & 127u;
       if (t < q_cnt && c < v_active && sm.l_cur[t] > 0.0f && isfinite(sm.l_cur[t])) {
-        sm.w_k[t][c] = (sm.acc_u[t][c] + sm.off_v[c] * sm.pg_cur[t]) * va[c];
+        wk_f[i] = (sm.o_sh[t][c] + sm.off_v[c] * sm.pg_cur[t]) * va[c];
       } else {
-        sm.w_k[t][c] = 0.0f;
+        wk_f[i] = 0.0f;
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Phase 2b: out_v = shifted_v[16][128] @ V_inv8[128][128] (two 8-query char4 passes, reading
-    // V_inv8 ONCE per 8 queries) + online-softmax page merge into out_v.
+    // Phase 2b: out_v = shifted_v[16][128] @ V_inv8[128][128] (two 8-query char4 passes).
     device const char4 *v_inv4 = (device const char4 *)vi;
     const uint c_lo = (warp * v_active) / kWarps;
     const uint c_hi = ((warp + 1u) * v_active) / kWarps;
@@ -2822,16 +2896,16 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
         const float4 vv = float4(v_inv4[size_t(c) * size_t(D4) + size_t(c4)]);
 #pragma unroll
         for (uint t = 0u; t < 8u; ++t) {
-          acc[t] = fma(float4(sm.w_k[qt0 + t][c]), vv, acc[t]);
+          acc[t] = fma(float4(wk_f[(qt0 + t) * D + c]), vv, acc[t]);
         }
       }
 #pragma unroll
       for (uint t = 0u; t < 8u; ++t) {
         const uint qt = qt0 + t;
-        sm.acc_u[warp][c0 + 0u] = acc[t].x;
-        sm.acc_u[warp][c0 + 1u] = acc[t].y;
-        sm.acc_u[warp][c0 + 2u] = acc[t].z;
-        sm.acc_u[warp][c0 + 3u] = acc[t].w;
+        red[warp * D + c0 + 0u] = acc[t].x;
+        red[warp * D + c0 + 1u] = acc[t].y;
+        red[warp * D + c0 + 2u] = acc[t].z;
+        red[warp * D + c0 + 3u] = acc[t].w;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (qt < q_cnt && tid < D) {
           const uint qi = q_base + qt;
@@ -2845,7 +2919,7 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
             if (pg == 0u) out_v[v_off] = 0.0f;
           } else {
             float res = lb * va[D + tid];
-            for (uint w = 0u; w < kWarps; ++w) res += sm.acc_u[w][tid];
+            for (uint w = 0u; w < kWarps; ++w) res += red[w * D + tid];
             if (!isfinite(res)) bad = 1;
             if (pg > 0u) {
               const float a_p = sm.alpha_s[qt];

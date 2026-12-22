@@ -781,7 +781,7 @@ impl Frame {
         if !exact_k2v1
             && p.head_dim == 128
             && p.n_splits == 1
-            && (p.rows & 15) == 0
+            && (p.rows & 31) == 0
             && total_q >= 16
         {
             let q_tiles = total_q.div_ceil(16);
@@ -873,7 +873,17 @@ impl Frame {
         bytes[48..52].copy_from_slice(&p.scale.to_le_bytes());
         bytes[52..56].copy_from_slice(&p.pad.to_le_bytes());
         let total_q = (p.m_rows as usize).saturating_mul(p.gqa_group as usize);
-        if p.p0 >= 0 && p.m_rows >= 2 && p.n_splits == 1 && p.head_dim == 128 && total_q >= 16 {
+        let h4_aligned = call.k_cache.offset().is_multiple_of(8)
+            && call.v_cache.offset().is_multiple_of(8)
+            && call.sink_k.is_none_or(|b| b.offset().is_multiple_of(8))
+            && call.sink_v.is_none_or(|b| b.offset().is_multiple_of(8));
+        if h4_aligned
+            && p.p0 >= 0
+            && p.m_rows >= 2
+            && p.n_splits == 1
+            && p.head_dim == 128
+            && total_q >= 16
+        {
             let q_tiles = total_q.div_ceil(16);
             if q_tiles <= MAX_GRID_DIM {
                 let grid: Grid = [THREADS, q_tiles, p.n_kv_head as usize];
