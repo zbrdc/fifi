@@ -3392,22 +3392,20 @@ impl KvDisk {
 
     /// Longest persisted key of this load that is a prefix of (or equal to) `key`.
     pub(crate) fn longest_stored_prefix_len(&self, key: &[u32]) -> usize {
-        self.longest_stored_prefix_len_in_scope(key, None)
+        self.scoped_longest_prefix(key, None).1
     }
 
-    pub(crate) fn longest_stored_prefix_len_in_scope(
-        &self,
-        key: &[u32],
-        tenant_scope: Option<&str>,
-    ) -> usize {
+    fn scoped_longest_prefix(&self, key: &[u32], tenant_scope: Option<&str>) -> ([u8; 32], usize) {
         let state = self.shared.lock();
         let (namespace, _) = self.shared.scope_pair(&state, tenant_scope);
-        state
+        let len = state
             .prefix_index
             .get(&namespace)
             .and_then(|trie| trie.longest_prefix(key, key.len()))
-            .map_or(0, |(len, _)| len)
+            .map_or(0, |(len, _)| len);
+        (namespace, len)
     }
+
     /// Entries removed to stay inside the quota since open.
     pub(crate) fn evicted(&self) -> u64 {
         self.shared.lock().evicted

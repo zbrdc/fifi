@@ -770,6 +770,45 @@ fn with_test_probe_rate_restores_previous_value_even_on_panic() {
 }
 
 #[test]
+fn finishing_prefix_covers_background_spills_until_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tier = tier(dir.path());
+    tier.cache.set_tenant_scope(Some("a"));
+    let base = key(10_000, 1);
+    assert!(tier.enqueue(held(base.clone(), Capture::Tip, Reason::Watermark, 1)));
+
+    // Hold the writer after the last copy, before the catalog sees the prefix.
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let writer = std::mem::replace(&mut tier.cache.commands, tx);
+    tier.pump(&shape_of, 1024);
+    tier.cache.set_tenant_scope(Some("b"));
+    let other_copy = tier.longest_covered_prefix_len_in_scope(&base, None, false);
+    tier.cache.set_tenant_scope(Some("a"));
+    tier.pump(&shape_of, usize::MAX);
+    assert_eq!(tier.pending_bytes(), 0);
+    assert!(!tier.is_durably_published_in_scope(&base, None));
+
+    let mut next = base;
+    next.extend(key(200, 2));
+    let offered = tier.enqueue(held(next.clone(), Capture::Tip, Reason::Budget, 2));
+    tier.cache.set_tenant_scope(Some("b"));
+    assert!(!tier.would_throttle_spill(&next, None, Capture::Tip, Reason::Budget));
+    assert!(!tier.would_throttle_spill(&next, Some("a"), Capture::Tip, Reason::Stop));
+    let periodic =
+        tier.would_throttle_spill(&next, Some("a"), Capture::Periodic, Reason::Watermark);
+    tier.cache.set_tenant_scope(Some("a"));
+    for command in rx.try_iter() {
+        writer.send(command).unwrap();
+    }
+    tier.cache.commands = writer;
+    pump_until_idle(&mut tier);
+    assert_eq!(tier.counters.saved, 1, "one publication across handoff");
+    assert!(!offered);
+    assert!(periodic);
+    assert_eq!(other_copy, 0);
+}
+
+#[test]
 fn anti_thrash_throttles_redundant_spills_behind_inflight_and_queued_prefixes() {
     let dir = tempfile::tempdir().unwrap();
     let mut tier = tier(dir.path());

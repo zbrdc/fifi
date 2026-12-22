@@ -1135,23 +1135,28 @@ impl DiskTier {
         tenant_scope: Option<&str>,
         include_queued: bool,
     ) -> usize {
-        let mut best = self
-            .cache
-            .longest_stored_prefix_len_in_scope(key, tenant_scope);
-        let consider = |held: &Held, best: &mut usize| {
-            if held.tenant_scope.as_deref() == tenant_scope
-                && held.key.len() <= key.len()
-                && key.starts_with(&held.key)
-            {
-                *best = (*best).max(held.key.len());
+        let (namespace, mut best) = self.cache.scoped_longest_prefix(key, tenant_scope);
+        let mut consider = |prefix: &[u32]| {
+            if prefix.len() > best && key.starts_with(prefix) {
+                best = prefix.len();
             }
         };
-        if let Some(copying) = self.copying.as_ref() {
-            consider(&copying.held, &mut best);
+        // The active tenant can change after a writer binds its namespace.
+        if let Some(copying) = &self.copying
+            && copying.job.namespace == namespace
+        {
+            consider(&copying.held.key);
+        }
+        for write in &self.finishing {
+            if write.job.namespace == namespace {
+                consider(&write.key);
+            }
         }
         if include_queued {
             for held in &self.queued {
-                consider(held, &mut best);
+                if held.tenant_scope.as_deref() == tenant_scope {
+                    consider(&held.key);
+                }
             }
         }
         best
@@ -1184,8 +1189,8 @@ impl DiskTier {
             if self.cache.write_rate().0 < SLOW_DISK_PERIODIC_FLOOR_BPS {
                 return true;
             }
-            // 4. >= 90% prefix overlap deduplication: skip redundant periodic writes when an
-            //    already-persisted, copying, or queued prefix covers at least 90% of `key`.
+            // 4. >= 90% prefix overlap deduplication: skip redundant periodic writes when a
+            //    persisted, in-flight, or queued prefix covers at least 90% of `key`.
             let covered = self.longest_covered_prefix_len_in_scope(key, tenant_scope, true);
             if covered > 0 && covered.saturating_mul(10) >= key.len().saturating_mul(9) {
                 return true;
@@ -1193,7 +1198,7 @@ impl DiskTier {
         } else {
             // 5. Multi-turn tiny-delta Tip deduplication on background spills (`Watermark`/`Budget`):
             //    skip spilling a ~500 MiB Tip mid-conversation when an already-persisted or
-            //    actively-copying prefix covers >= 95% of tokens and leaves fewer than 512
+            //    in-flight prefix covers >= 95% of tokens and leaves fewer than 512
             //    uncovered tokens. Queued Tips stay excluded so a longer Tip still replaces a
             //    shorter waiting Tip. Graceful stop (`Reason::Stop`) is never throttled.
             let covered = self.longest_covered_prefix_len_in_scope(key, tenant_scope, false);
