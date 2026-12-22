@@ -1367,25 +1367,22 @@ impl LoopStep<'_> {
                 && self.moe_heat.is_none()
                 && tables.packed_slots.is_none()
                 && parts.iter().all(|p| !p.state.is_vmm_f16());
-            if graph_eligible {
+            let c_pfx = tables.cascade_shared_prefix;
+            let graph_key = graph_eligible
+                .then(|| {
+                    self.cow_pool
+                        .as_ref()
+                        .map_or(Some(0), |p| p.window_graph_cascade_key(m, c_pfx))
+                })
+                .flatten();
+            if let Some(cascade_key) = graph_key {
                 use crate::family::decode_step::window::{WindowGraphKey, run_window_graph};
                 let cow_bytes = cow_buf_guard
                     .as_ref()
                     .and_then(|g| g.as_ref())
                     .map_or(0, DeviceBuffer::bytes);
-                let c_pfx = tables.cascade_shared_prefix;
-                let cascade_on = c_pfx > 0
-                    && self
-                        .cow_pool
-                        .as_ref()
-                        .is_some_and(|p| p.cascade_policy().should_dispatch(m, c_pfx));
-                let key = WindowGraphKey::new(
-                    m,
-                    window.cap,
-                    cow_bytes,
-                    if cascade_on { c_pfx } else { 0 },
-                    self.q8_kv,
-                );
+                let cascade_on = cascade_key > 0;
+                let key = WindowGraphKey::new(m, window.cap, cow_bytes, cascade_key, self.q8_kv);
                 let end_cur = run_window_graph(
                     &self.window_replays,
                     &self.window_cow_buf_bytes,

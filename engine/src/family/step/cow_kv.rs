@@ -79,6 +79,22 @@ pub(crate) const CASCADE_TC_VAR: &str = "FIFI_HONEYCOMB_CASCADE_TC";
 #[cfg(feature = "native-cuda")]
 const CASCADE_TC_PREFIX_MIN_KEYS: usize = 32;
 
+/// Computes the `WindowGraphKey` cascade slot, returning `None` when the experimental
+/// FA2 Tensor-Core cascade path would bake a per-sequence `block_table` pointer into a graph.
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+pub(crate) fn window_graph_cascade_key_for(
+    policy: CascadeAttnPolicy,
+    tc_active: bool,
+    m: usize,
+    shared_prefix: usize,
+) -> Option<usize> {
+    if shared_prefix > 0 && policy.should_dispatch(m, shared_prefix) {
+        if tc_active { None } else { Some(shared_prefix) }
+    } else {
+        Some(0)
+    }
+}
+
 /// Resolves `FIFI_HONEYCOMB_CASCADE_TC` via shared tri-state `env_switch`
 /// (default-off experimental until dual-GPU crossover qualification).
 pub(crate) fn cascade_tc_enabled_from_raw(raw: Option<&str>) -> Result<bool, crate::EngError> {
@@ -464,7 +480,7 @@ mod cuda {
         cascade_tc_enabled_from_raw, cascade_tc_prefix_part_bytes, cascade_tc_prefix_splits,
         common_shared_prefix_blocks_from_tables, is_cascade_qualified_device,
         pack_staged_layer_block_payload, plan_cow_pool_blocks_with_reserved,
-        staged_layer_snapshot_bytes,
+        staged_layer_snapshot_bytes, window_graph_cascade_key_for,
     };
     use crate::EngError;
     use crate::family::decode_step::draw::route;
@@ -861,7 +877,7 @@ mod cuda {
                 .map_or(0, |a| a.sm_count as usize);
             if cascade_tc_enabled {
                 eprintln!(
-                    "{family} cuda: step cow cascade_tc = {} ({CASCADE_TC_VAR}=1, supported={cascade_tc_supported}, sm={cascade_tc_sm_count}, hq={}, hkv={}, d={})",
+                    "{family} cuda: step cow cascade_tc = {} ({CASCADE_TC_VAR} enabled, supported={cascade_tc_supported}, sm={cascade_tc_sm_count}, hq={}, hkv={}, d={})",
                     if cascade_tc_supported {
                         "on"
                     } else {
@@ -1148,10 +1164,26 @@ mod cuda {
             self.cascade_policy
         }
 
+        pub(crate) fn window_graph_cascade_key(
+            &self,
+            m: usize,
+            shared_prefix: usize,
+        ) -> Option<usize> {
+            window_graph_cascade_key_for(
+                self.cascade_policy,
+                self.cascade_tc_enabled && self.cascade_tc_supported,
+                m,
+                shared_prefix,
+            )
+        }
+
         pub(crate) fn cascade_tc_eligible(
             &self,
             layout: Kv8BtSlabLayout,
             total_blocks: usize,
+            hq: usize,
+            hkv: usize,
+            hd: usize,
             shared_prefix_tokens: usize,
             n: usize,
         ) -> bool {
@@ -1159,8 +1191,8 @@ mod cuda {
                 && self.cascade_tc_supported
                 && self.cascade_tc_sm_count > 0
                 && layout == Kv8BtSlabLayout::HeadMajor
-                && self.geom.head_dim == 256
-                && self.geom.heads_q == 8 * self.geom.heads_kv
+                && hd == 256
+                && hq == 8 * hkv
                 && shared_prefix_tokens >= KV8_BT_BLOCK_TOKENS
                 && shared_prefix_tokens.is_multiple_of(KV8_BT_BLOCK_TOKENS)
                 && (shared_prefix_tokens / KV8_BT_BLOCK_TOKENS) < total_blocks
@@ -2482,6 +2514,9 @@ mod cuda {
                     && cow_pool.cascade_tc_eligible(
                         slab.shape.layout,
                         slab.shape.total_blocks,
+                        hq,
+                        hkv,
+                        hd,
                         cascade_shared_prefix,
                         n,
                     )
@@ -3608,15 +3643,16 @@ mod cuda {
                     .map(|(&(cow, _), pos)| (cow, pos))
                     .collect();
                 let shared = pool.common_shared_prefix_tokens(&pos_pairs);
-                let prefix_bt = if shared > 0 {
-                    let first = items[0].0;
-                    Some(AttnBlockTable {
-                        block_table: first.handle.device_table_range()?,
-                        max_blocks: first.handle.max_blocks(),
-                    })
-                } else {
-                    None
-                };
+                let prefix_bt =
+                    if shared > 0 && pool.cascade_tc_enabled && pool.cascade_tc_supported {
+                        let first = items[0].0;
+                        Some(AttnBlockTable {
+                            block_table: first.handle.device_table_range()?,
+                            max_blocks: first.handle.max_blocks(),
+                        })
+                    } else {
+                        None
+                    };
                 (
                     Some(pool.build_window_bt_rows(ctx, stream, buf, &items)?),
                     shared,
@@ -4221,6 +4257,23 @@ mod tests {
         assert_eq!(
             cascade_tc_prefix_part_bytes(8, 16, 2, 256, 41),
             Some(5_415_936)
+        );
+        // Active TC cascade excludes WindowGraph capture so per-sequence block tables cannot alias.
+        assert_eq!(
+            window_graph_cascade_key_for(CascadeAttnPolicy::ExplicitOptIn, true, 4, 8192),
+            None
+        );
+        assert_eq!(
+            window_graph_cascade_key_for(CascadeAttnPolicy::ExplicitOptIn, false, 4, 8192),
+            Some(8192)
+        );
+        assert_eq!(
+            window_graph_cascade_key_for(CascadeAttnPolicy::QualifiedAuto, true, 4, 8192),
+            Some(0)
+        );
+        assert_eq!(
+            window_graph_cascade_key_for(CascadeAttnPolicy::QualifiedAuto, true, 4, 32768),
+            None
         );
     }
 
