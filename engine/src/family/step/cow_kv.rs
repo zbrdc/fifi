@@ -1181,9 +1181,7 @@ mod cuda {
             &self,
             layout: Kv8BtSlabLayout,
             total_blocks: usize,
-            hq: usize,
-            hkv: usize,
-            hd: usize,
+            [hq, hkv, hd]: [usize; 3],
             shared_prefix_tokens: usize,
             n: usize,
         ) -> bool {
@@ -2514,9 +2512,7 @@ mod cuda {
                     && cow_pool.cascade_tc_eligible(
                         slab.shape.layout,
                         slab.shape.total_blocks,
-                        hq,
-                        hkv,
-                        hd,
+                        [hq, hkv, hd],
                         cascade_shared_prefix,
                         n,
                     )
