@@ -633,7 +633,8 @@ impl MetalDerivedSlot {
     ) -> Result<FittedHead, EngError> {
         let head_f32 = f16_bytes_to_f32_head(raw_kv, rows, hkv, hd, kvh);
         let mut table = Table::new(hd, is_v);
-        kvq_codec::fit(&mut table, &head_f32, metric, avg_bits, is_v)
+        let uniform_bits = crate::family::step::derived_state::uniform_bits_enabled();
+        kvq_codec::fit_with_uniform(&mut table, &head_f32, metric, avg_bits, is_v, uniform_bits)
             .map_err(|e| bad(&format!("kvq_codec::fit failed: {e}")))?;
         if kvq_codec::pack_words(&table) > row_words {
             return Err(bad(

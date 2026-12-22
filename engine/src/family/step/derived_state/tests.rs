@@ -496,3 +496,30 @@ fn derived_store_charges_and_truncates_through_bound_resource_ledger() {
     assert_eq!(m2.live_bytes, 0);
     assert_eq!(m2.peak_live_bytes, expected);
 }
+
+#[test]
+fn uniform_bits_switch_is_tristate_and_separates_page_identity() {
+    assert!(!uniform_bits_default());
+    assert!(!uniform_bits_from(None));
+    assert!(!uniform_bits_from(Some("0")));
+    assert!(!uniform_bits_from(Some("off")));
+    assert!(!uniform_bits_from(Some("garbage")));
+    assert!(uniform_bits_from(Some("1")));
+    assert!(uniform_bits_from(Some("true")));
+    assert!(uniform_bits_from(Some("on")));
+
+    let x = rows(64, 11);
+    let m = metric(N);
+    let inputs = DerivedInputs {
+        key: key(Plane::Key, 0, 64),
+        row_width: N,
+        row_digest: row_digest(&x),
+        metric_digest: metric_digest(&m),
+    };
+    let cfg = config(64);
+    let id_default = DerivedIdentity::of(&cfg, &inputs);
+    let id_var = DerivedIdentity::of_mode(&cfg, &inputs, false);
+    let id_uni = DerivedIdentity::of_mode(&cfg, &inputs, true);
+    assert_eq!(id_default, id_var);
+    assert_ne!(id_var, id_uni);
+}

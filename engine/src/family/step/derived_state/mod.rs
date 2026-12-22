@@ -35,7 +35,9 @@ use crate::family::kvq_codec::{self, Table};
 use crate::family::mem::quota::{Charge, Quota};
 
 const DERIVED_STATE_VAR: &str = "FIFI_KVQ_DERIVED_STATE";
+const UNIFORM_BITS_VAR: &str = "FIFI_KVQ_UNIFORM_BITS";
 const IDENTITY_DOMAIN: &[u8] = b"fifi/kvq-derived-identity/v1";
+const IDENTITY_DOMAIN_UNIFORM: &[u8] = b"fifi/kvq-derived-identity/v1/uniform";
 const ROWS_DOMAIN: &[u8] = b"fifi/kvq-derived-rows/v1";
 const METRIC_DOMAIN: &[u8] = b"fifi/kvq-derived-metric/v1";
 /// The two reference counts of an `Arc`, the same figure the paged KV backing charges.
@@ -67,6 +69,21 @@ pub(crate) fn enabled_from(raw: Option<&str>) -> bool {
 /// Whether derived pages are fitted in this process (`FIFI_KVQ_DERIVED_STATE`).
 pub(crate) fn enabled() -> bool {
     enabled_from(std::env::var(DERIVED_STATE_VAR).ok().as_deref())
+}
+
+/// Default-off until real-text cross-family quality qualification passes.
+pub(crate) fn uniform_bits_default() -> bool {
+    false
+}
+
+/// Tri-state resolution for `FIFI_KVQ_UNIFORM_BITS`: operator word, else default-off.
+pub(crate) fn uniform_bits_from(raw: Option<&str>) -> bool {
+    override_from(raw).unwrap_or_else(uniform_bits_default)
+}
+
+/// Whether KVQ derived-page fitting uses uniform component bit widths (`FIFI_KVQ_UNIFORM_BITS`).
+pub(crate) fn uniform_bits_enabled() -> bool {
+    uniform_bits_from(std::env::var(UNIFORM_BITS_VAR).ok().as_deref())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -154,6 +171,10 @@ pub(crate) struct DerivedIdentity([u8; 32]);
 
 impl DerivedIdentity {
     fn of(config: &CodecConfig, inputs: &DerivedInputs) -> Self {
+        Self::of_mode(config, inputs, false)
+    }
+
+    fn of_mode(config: &CodecConfig, inputs: &DerivedInputs, uniform_bits: bool) -> Self {
         let k = &inputs.key;
         let mut words = Vec::with_capacity(88);
         for v in [
@@ -172,8 +193,13 @@ impl DerivedIdentity {
         ] {
             words.extend_from_slice(&v.to_le_bytes());
         }
+        let domain = if uniform_bits {
+            IDENTITY_DOMAIN_UNIFORM
+        } else {
+            IDENTITY_DOMAIN
+        };
         Self(digest(&[
-            IDENTITY_DOMAIN,
+            domain,
             &k.tenant,
             &words,
             &inputs.row_digest,
@@ -497,19 +523,21 @@ impl DerivedStore {
             row_digest: row_digest(&rows),
             metric_digest: metric_digest(metric),
         };
-        let identity = DerivedIdentity::of(&self.config, &inputs);
+        let uniform_bits = uniform_bits_enabled();
+        let identity = DerivedIdentity::of_mode(&self.config, &inputs, uniform_bits);
         if let Some(page) = self.get(&identity) {
             return Ok(page.identity());
         }
 
         let is_v = key.plane.is_v();
         let mut table = Table::new(n, is_v);
-        kvq_codec::fit(
+        kvq_codec::fit_with_uniform(
             &mut table,
             &rows,
             metric,
             key.plane.avg_bits(&self.config),
             is_v,
+            uniform_bits,
         )
         .map_err(DerivedError::Fit)?;
         let mut codes = vec![0i8; rows.len()];

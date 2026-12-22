@@ -503,6 +503,16 @@ pub(crate) fn fit_bits(t: &mut Table, avg_bits: f32) {
         .collect();
 }
 
+/// Uniform bit allocation (`avg_bits` rounded and clamped to `0..=8`) and Gaussian step per
+/// component.
+pub(crate) fn fit_bits_uniform(t: &mut Table, avg_bits: f32) {
+    let b = avg_bits.round().clamp(0.0, 8.0) as u8;
+    t.bits = vec![b; t.n];
+    t.step = (0..t.n)
+        .map(|c| GAUSS_STEP[b as usize] * t.sigma[c])
+        .collect();
+}
+
 /// The fit from the moments of the rows: `mu` the mean, `cov` the sum over the rows of
 /// `(x - mu)(x - mu)^T`, `metric[n*n]` the quadratic error metric. Sets everything but
 /// `bits` and `step`. Returns the ridge the metric needed, 1e-6 of its mean diagonal
@@ -576,6 +586,20 @@ pub(crate) fn fit(
     avg_bits: f32,
     is_v: bool,
 ) -> Result<f64, FitError> {
+    fit_with_uniform(t, x, metric, avg_bits, is_v, false)
+}
+
+/// Same as [`fit`], optionally assigning a uniform bit width (`fit_bits_uniform`) to every
+/// component when `uniform_bits` is `true` so SIMD/warp decoders can take the zero-shuffle
+/// uniform fast path.
+pub(crate) fn fit_with_uniform(
+    t: &mut Table,
+    x: &[f32],
+    metric: &[f64],
+    avg_bits: f32,
+    is_v: bool,
+    uniform_bits: bool,
+) -> Result<f64, FitError> {
     let n = t.n;
     let n_tok = x.len().checked_div(n).unwrap_or(0);
     if n_tok < 1 || n < 1 {
@@ -613,7 +637,11 @@ pub(crate) fn fit(
             *s = (v / n_tok as f64).sqrt() as f32;
         }
     }
-    fit_bits(t, avg_bits);
+    if uniform_bits {
+        fit_bits_uniform(t, avg_bits);
+    } else {
+        fit_bits(t, avg_bits);
+    }
     Ok(ridge)
 }
 
@@ -1315,5 +1343,18 @@ mod tests {
             transformed <= plain,
             "transformed {transformed} vs plain {plain}"
         );
+    }
+
+    #[test]
+    fn fit_bits_uniform_assigns_clamped_constant_width() {
+        let mut t = Table::new(8, false);
+        t.sigma = vec![10.0, 5.0, 2.0, 1.0, 0.5, 0.25, 0.1, 0.01];
+        fit_bits_uniform(&mut t, 4.0);
+        assert_eq!(t.bits, vec![4; 8]);
+        assert!((t.step[0] - GAUSS_STEP[4] * 10.0).abs() < 1e-6);
+        fit_bits_uniform(&mut t, 12.0);
+        assert_eq!(t.bits, vec![8; 8]);
+        fit_bits_uniform(&mut t, -1.0);
+        assert_eq!(t.bits, vec![0; 8]);
     }
 }
