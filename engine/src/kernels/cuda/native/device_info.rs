@@ -184,5 +184,32 @@ mod tests {
             )
         };
         assert_eq!(status, STATUS_INVALID_ARGUMENT);
+        let (mut sm, mut maj, mut min, mut bus) = (0, 0, 0, [0u8; BUS_ID_BYTES]);
+        let mut l2 = 0;
+        let mut persist = 0;
+        // SAFETY: non-null outs are live locals; null out must be rejected before any write.
+        let status_l2 = unsafe {
+            device_attributes_raw(
+                &mut sm,
+                &mut maj,
+                &mut min,
+                bus.as_mut_ptr(),
+                std::ptr::null_mut(),
+                &mut persist,
+            )
+        };
+        assert_eq!(status_l2, STATUS_INVALID_ARGUMENT);
+        // SAFETY: same guard for max persisting L2 out pointer.
+        let status_persist = unsafe {
+            device_attributes_raw(
+                &mut sm,
+                &mut maj,
+                &mut min,
+                bus.as_mut_ptr(),
+                &mut l2,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(status_persist, STATUS_INVALID_ARGUMENT);
     }
 }

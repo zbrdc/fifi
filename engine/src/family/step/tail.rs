@@ -633,6 +633,8 @@ pub(crate) fn sample_shortlist_masked_range(
                 inv_temperature,
             },
         )?;
+        const _: () =
+            assert!(shortlist::RESULT_OFFSET + shortlist::RESULT_BYTES == shortlist::MASS_OFFSET);
         const COMBINED_FUSED: usize = shortlist::RESULT_BYTES + size_of::<f64>();
         let mut buf = [0u8; COMBINED_FUSED];
         scratch.buffer().read_at(

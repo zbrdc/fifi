@@ -1021,9 +1021,27 @@ fn fused_shortlist_with_mass_matches_unfused_and_edge_cases() {
             0.8,
         );
     }
-    let tie_n = 4096usize;
+    let tie_n = 32_768usize;
     let ties = vec![1.5_f32; tie_n];
     check_case("tie_storm_k20", K, &ties, None, 1.0);
+    let tie_mask: Vec<u32> = (0..tie_n.div_ceil(32))
+        .map(|w| if w % 2 == 0 { 0xFFFF_FFFF } else { 0x0F0F_0F0F })
+        .collect();
+    check_case("tie_storm_masked_k20", K, &ties, Some(&tie_mask), 1.0);
+    let mut spike = vec![-2.0_f32; 32_768];
+    for i in 0..spike.len() {
+        spike[i] = -10.0 + (i % 17) as f32 * 0.25;
+    }
+    spike[32_000] = 6.5;
+    check_case("single_tile_spike_hi_t", K, &spike, None, 0.05);
+    check_case("single_tile_spike_lo_t", K, &spike, None, 4.0);
+    check_case(
+        "tiny_n_below_tiles",
+        K,
+        &[1.0, -3.5, 2.25, 2.25, 0.0],
+        None,
+        1.0,
+    );
     let zeros = vec![0u32; 16];
     check_case("all_masked", K, &vec![2.0; 500], Some(&zeros), 1.0);
     let mut nan_masked = vec![1.0_f32; 256];

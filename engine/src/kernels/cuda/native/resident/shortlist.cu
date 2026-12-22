@@ -219,7 +219,9 @@ __device__ __forceinline__ void finish_fused_mass(const PartK<K> *parts, PartK<K
             }
         }
     }
-    *reinterpret_cast<double *>(reinterpret_cast<char *>(out) + part_bytes(K)) = total;
+    static_assert(sizeof(PartK<K>) == size_t(K) * 8 + 16, "PartK layout");
+    static_assert(sizeof(PartK<K>) % alignof(double) == 0, "fused mass alignment");
+    *reinterpret_cast<double *>(reinterpret_cast<char *>(out) + sizeof(PartK<K>)) = total;
 }
 
 template <int K, bool Masked, bool WithMass = false>
