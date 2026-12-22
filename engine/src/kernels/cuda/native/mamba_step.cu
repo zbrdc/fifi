@@ -799,7 +799,9 @@ constexpr int kGrpThreads = kGrpWarps * kWarp;
 constexpr int kSsmTileT = 8;
 
 /* 2D-tiled k=4 causal depthwise conv1d prefill: breaks the n_rows serial chain into
- * independent kConvTileT-row tiles using proj halo rows (full SM occupancy, coalesced). */
+ * independent kConvTileT-row tiles using proj halo rows (full SM occupancy, coalesced).
+ * When ty_blocks > 1 (write_state == 0), conv_state is strictly read-only here and
+ * updated afterward by conv1d_prefill_k4_commit_state_kernel to prevent inter-CTA races. */
 __global__ void conv1d_prefill_k4_tiled_kernel(
     float *__restrict__ conv_state,
     const float *__restrict__ proj,
@@ -807,53 +809,73 @@ __global__ void conv1d_prefill_k4_tiled_kernel(
     const float *__restrict__ bias,
     float *__restrict__ conv_out,
     unsigned int *__restrict__ nonfinite,
-    size_t n_rows, size_t conv_dim, size_t inner_size, size_t proj_dim) {
-    const size_t ch = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (ch >= conv_dim) return;
+    size_t n_rows, size_t conv_dim, size_t inner_size, size_t proj_dim,
+    int write_state) {
     const size_t t0 = static_cast<size_t>(blockIdx.y) * kConvTileT;
     if (t0 >= n_rows) return;
     const size_t t1 = (t0 + kConvTileT < n_rows) ? (t0 + kConvTileT) : n_rows;
-
-    const size_t base = ch * 4;
-    float s0, s1, s2, s3;
-    if (t0 == 0) {
-        s0 = conv_state[base + 0];
-        s1 = conv_state[base + 1];
-        s2 = conv_state[base + 2];
-        s3 = conv_state[base + 3];
-    } else {
-        /* t0 >= kConvTileT = 16 >= 3, so all 3 halo rows live in proj (no conv_state read). */
-        s0 = 0.0f;
-        s1 = proj[(t0 - 3) * proj_dim + inner_size + ch];
-        s2 = proj[(t0 - 2) * proj_dim + inner_size + ch];
-        s3 = proj[(t0 - 1) * proj_dim + inner_size + ch];
-    }
-    const float w0 = weight[base + 0];
-    const float w1 = weight[base + 1];
-    const float w2 = weight[base + 2];
-    const float w3 = weight[base + 3];
-    const float b = bias[ch];
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
     bool bad = false;
-    for (size_t t = t0; t < t1; ++t) {
-        const float x = proj[t * proj_dim + inner_size + ch];
-        s0 = s1;
-        s1 = s2;
-        s2 = s3;
-        s3 = x;
-        const float sum = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, fmaf(s3, w3, b))));
-        const float val = silu_device(sum);
-        if (!isfinite(val))
-            bad = true;
-        else
-            conv_out[t * conv_dim + ch] = val;
-    }
-    if (t1 == n_rows) {
-        conv_state[base + 0] = s0;
-        conv_state[base + 1] = s1;
-        conv_state[base + 2] = s2;
-        conv_state[base + 3] = s3;
+
+    for (size_t ch = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         ch < conv_dim; ch += stride) {
+        const size_t base = ch * 4;
+        float s0 = 0.0f, s1, s2, s3;
+        if (t0 == 0) {
+            s0 = conv_state[base + 0];
+            s1 = conv_state[base + 1];
+            s2 = conv_state[base + 2];
+            s3 = conv_state[base + 3];
+        } else {
+            /* t0 >= kConvTileT = 16 >= 3, so all 3 halo rows live in proj (no conv_state read). */
+            s1 = proj[(t0 - 3) * proj_dim + inner_size + ch];
+            s2 = proj[(t0 - 2) * proj_dim + inner_size + ch];
+            s3 = proj[(t0 - 1) * proj_dim + inner_size + ch];
+        }
+        const float w0 = weight[base + 0];
+        const float w1 = weight[base + 1];
+        const float w2 = weight[base + 2];
+        const float w3 = weight[base + 3];
+        const float b = bias[ch];
+        for (size_t t = t0; t < t1; ++t) {
+            const float x = proj[t * proj_dim + inner_size + ch];
+            s0 = s1;
+            s1 = s2;
+            s2 = s3;
+            s3 = x;
+            const float sum = fmaf(s0, w0, fmaf(s1, w1, fmaf(s2, w2, fmaf(s3, w3, b))));
+            const float val = silu_device(sum);
+            if (!isfinite(val))
+                bad = true;
+            else
+                conv_out[t * conv_dim + ch] = val;
+        }
+        if (write_state != 0 && t1 == n_rows) {
+            conv_state[base + 0] = s0;
+            conv_state[base + 1] = s1;
+            conv_state[base + 2] = s2;
+            conv_state[base + 3] = s3;
+        }
     }
     if (bad) atomicOr(nonfinite, 1u);
+}
+
+/* Updates conv_state from the last 4 rows of proj after multi-CTA conv1d_prefill_k4_tiled_kernel
+ * completes (n_rows > kConvTileT >= 4 guaranteed by launcher). */
+__global__ void conv1d_prefill_k4_commit_state_kernel(
+    float *__restrict__ conv_state,
+    const float *__restrict__ proj,
+    size_t n_rows, size_t conv_dim, size_t inner_size, size_t proj_dim) {
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    for (size_t ch = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         ch < conv_dim; ch += stride) {
+        const size_t base = ch * 4;
+        const size_t col = inner_size + ch;
+        conv_state[base + 0] = proj[(n_rows - 4) * proj_dim + col];
+        conv_state[base + 1] = proj[(n_rows - 3) * proj_dim + col];
+        conv_state[base + 2] = proj[(n_rows - 2) * proj_dim + col];
+        conv_state[base + 3] = proj[(n_rows - 1) * proj_dim + col];
+    }
 }
 
 __global__ void conv1d_prefill_k4_kernel(
@@ -1319,10 +1341,22 @@ extern "C" int inference_cuda_mamba_conv1d_prefill_launch(
         if (conv_kernel == 4) {
             const size_t ty_blocks = (n_rows + kConvTileT - 1) / kConvTileT;
             if (n_rows > 1 && ty_blocks <= 65535) {
-                const dim3 grid(grid_for(conv_dim), static_cast<unsigned>(ty_blocks));
+                const unsigned gx = grid_for(conv_dim);
+                const dim3 grid(gx, static_cast<unsigned>(ty_blocks));
+                const int write_inline = (ty_blocks == 1) ? 1 : 0;
                 conv1d_prefill_k4_tiled_kernel<<<grid, kStepThreads, 0, s>>>(
                     conv_state, proj, weight, bias, conv_out, nonfinite,
-                    n_rows, conv_dim, inner_size, proj_dim);
+                    n_rows, conv_dim, inner_size, proj_dim, write_inline);
+                if (!write_inline) {
+                    const cudaError_t first_err = cudaGetLastError();
+                    if (first_err != cudaSuccess) {
+                        failure.record(first_err, INFERENCE_CUDA_STAGE_LAUNCH);
+                        report_stage(out_stage, failure.stage);
+                        return static_cast<int>(failure.err);
+                    }
+                    conv1d_prefill_k4_commit_state_kernel<<<gx, kStepThreads, 0, s>>>(
+                        conv_state, proj, n_rows, conv_dim, inner_size, proj_dim);
+                }
             } else {
                 conv1d_prefill_k4_kernel<<<grid_for(conv_dim), kStepThreads, 0, s>>>(
                     conv_state, proj, weight, bias, conv_out, nonfinite,
