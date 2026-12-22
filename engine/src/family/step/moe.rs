@@ -1658,36 +1658,105 @@ pub(crate) fn forward_ungated_relu2_cuda(
         CudaDev::buffer_range(zero, 0, n * hidden * 4)?
     };
 
-    // Routed experts: up -> batched relu² -> batched quantize_q8_1 -> down.
+    // Routed experts: grouped Tensor Core GEMM (gemm_q_mmid / gemm_dq_mmid) when n > 1 and the
+    // shared cost policy approves it; exact/decode keeps the per-token matvec_expert loop.
+    // ReLU² stays in F32 and quantizes directly to Q8_1 (F32 scale) so gemm_q_mmid avoids F16 overflow.
     let [up, down] = stacks;
+    let up_w = io.native(up)?;
+    let down_w = io.native(down)?;
     let expert_f32 = io.exact || CudaDev::EXPERT_READS_F32;
-    let x_stride = q8(hidden, 1);
-    let up_row_bytes = used * inner * 4;
-    for t in 0..n {
-        let slot_ids = CudaDev::buffer_range(&sc.ids, t * used * 4, used * 4)?;
-        let row = if expert_f32 {
-            ExpertInput::F32(CudaDev::buffer_range(x_f32, t * hidden * 4, hidden * 4)?)
-        } else {
-            ExpertInput::Q8(CudaDev::buffer_range(x.q8, t * x_stride, x_stride)?)
-        };
-        let y = CudaDev::buffer_range(&sc.gate_up, t * up_row_bytes, up_row_bytes)?;
-        CudaDev::matvec_expert(
-            io,
-            io.native(up)?,
-            row,
-            slot_ids,
-            y,
-            ExpertStep {
-                x_per_slot: false,
-                y_slot_stride: inner,
-                rows: inner,
-                k: hidden,
-                n_expert: d.experts,
-                n_used: used,
-            },
+    let slots = n * used;
+    let grouped_ok = n > 1 && !expert_f32 && d.experts >= used;
+    let (up_grouped, down_grouped) = if grouped_ok {
+        let decision = grouped_policy()?.decide(&MoeDispatchQuery {
+            exact: io.exact,
+            m: n,
+            hidden,
+            inner,
+            n_experts: d.experts,
+            used,
+            fused_swiglu_join: false,
+            gate: cuda_stack_profile(io.ctx, up_w),
+            up: cuda_stack_profile(io.ctx, up_w),
+            down: cuda_stack_profile(io.ctx, down_w),
+            spread: RoutingSpread::ExpectedUniform,
+            residency: ExpertResidency::Resident,
+            workspace_preallocated: true,
+        });
+        (decision.gate_up, decision.down)
+    } else {
+        (false, false)
+    };
+    let ids = if up_grouped || down_grouped {
+        Some(
+            super::experts::Picks {
+                experts: d.experts,
+                used,
+                ids: &sc.ids,
+                ids_g: &sc.ids_g,
+                ids_src1: &sc.ids_src1,
+                ids_dst: &sc.ids_dst,
+                expert_bounds: &sc.expert_bounds,
+            }
+            .ids_with_weights(io, n, Some(&sc.weights))?,
+        )
+    } else {
+        None
+    };
+
+    if let Some(ids) = ids.as_ref().filter(|_| up_grouped) {
+        let x_routed = super::experts::token_rows(
+            ids,
+            x_f32.range(0, n * hidden * 4)?,
+            hidden,
+            sc.routed_q8.range(0, product_q8_bytes(hidden, slots)?)?,
+        );
+        let dst = sc.gate_up.range(0, slots * inner * 4)?;
+        crate::kernels::cuda::prefill::grouped::routed_gemm(
+            io.ctx, io.stream, up_w, ids, &x_routed, inner, dst,
         )?;
+        if let Some(ids_g) = ids.inactive_ids_g() {
+            io.ctx.gemm_q_zero_inactive(
+                io.stream,
+                crate::kernels::cuda::prefill::gemm_q::GemmQZeroInactiveCall {
+                    total_cols: slots,
+                    rows: inner,
+                    ld: inner,
+                    ids_g,
+                    dst,
+                },
+            )?;
+        }
+    } else {
+        let x_stride = q8(hidden, 1);
+        let up_row_bytes = used * inner * 4;
+        for t in 0..n {
+            let slot_ids = CudaDev::buffer_range(&sc.ids, t * used * 4, used * 4)?;
+            let row = if expert_f32 {
+                ExpertInput::F32(CudaDev::buffer_range(x_f32, t * hidden * 4, hidden * 4)?)
+            } else {
+                ExpertInput::Q8(CudaDev::buffer_range(x.q8, t * x_stride, x_stride)?)
+            };
+            let y = CudaDev::buffer_range(&sc.gate_up, t * up_row_bytes, up_row_bytes)?;
+            CudaDev::matvec_expert(
+                io,
+                up_w,
+                row,
+                slot_ids,
+                y,
+                ExpertStep {
+                    x_per_slot: false,
+                    y_slot_stride: inner,
+                    rows: inner,
+                    k: hidden,
+                    n_expert: d.experts,
+                    n_used: used,
+                },
+            )?;
+        }
     }
-    let total_act = n * used * inner;
+
+    let total_act = slots * inner;
     io.ctx.relu_squared(
         io.stream,
         ReluSquaredCall {
@@ -1696,45 +1765,78 @@ pub(crate) fn forward_ungated_relu2_cuda(
             values: total_act,
         },
     )?;
-    if !expert_f32 {
-        CudaDev::quantize_rows(
-            io,
-            CudaDev::buffer_range(&sc.act, 0, total_act * 4)?,
-            CudaDev::buffer_range(&sc.act_q8, 0, q8(inner, n * used))?,
+
+    if let Some(ids) = ids.as_ref().filter(|_| down_grouped) {
+        let act_routed = super::experts::slot_rows(
+            ids,
+            sc.act.range(0, total_act * 4)?,
             inner,
-            n * used,
+            sc.act_product_q8
+                .range(0, product_q8_bytes(inner, slots)?)?,
+        );
+        let dst = sc.down.range(0, slots * hidden * 4)?;
+        crate::kernels::cuda::prefill::grouped::routed_gemm(
+            io.ctx,
+            io.stream,
+            down_w,
+            ids,
+            &act_routed,
+            hidden,
+            dst,
         )?;
-    }
-    let e_stride = q8(inner, 1);
-    for t in 0..n {
-        let input = if expert_f32 {
-            ExpertInput::F32(CudaDev::buffer_range(
-                &sc.act,
-                t * used * inner * 4,
-                used * inner * 4,
-            )?)
-        } else {
-            ExpertInput::Q8(CudaDev::buffer_range(
-                &sc.act_q8,
-                t * used * e_stride,
-                used * e_stride,
-            )?)
-        };
-        CudaDev::matvec_expert(
-            io,
-            io.native(down)?,
-            input,
-            CudaDev::buffer_range(&sc.ids, t * used * 4, used * 4)?,
-            CudaDev::buffer_range(&sc.down, t * used * hidden * 4, used * hidden * 4)?,
-            ExpertStep {
-                x_per_slot: true,
-                y_slot_stride: hidden,
-                rows: hidden,
-                k: inner,
-                n_expert: d.experts,
-                n_used: used,
-            },
-        )?;
+        if let Some(ids_g) = ids.inactive_ids_g() {
+            io.ctx.gemm_q_zero_inactive(
+                io.stream,
+                crate::kernels::cuda::prefill::gemm_q::GemmQZeroInactiveCall {
+                    total_cols: slots,
+                    rows: hidden,
+                    ld: hidden,
+                    ids_g,
+                    dst,
+                },
+            )?;
+        }
+    } else {
+        if !expert_f32 {
+            CudaDev::quantize_rows(
+                io,
+                CudaDev::buffer_range(&sc.act, 0, total_act * 4)?,
+                CudaDev::buffer_range(&sc.act_q8, 0, q8(inner, slots))?,
+                inner,
+                slots,
+            )?;
+        }
+        let e_stride = q8(inner, 1);
+        for t in 0..n {
+            let input = if expert_f32 {
+                ExpertInput::F32(CudaDev::buffer_range(
+                    &sc.act,
+                    t * used * inner * 4,
+                    used * inner * 4,
+                )?)
+            } else {
+                ExpertInput::Q8(CudaDev::buffer_range(
+                    &sc.act_q8,
+                    t * used * e_stride,
+                    used * e_stride,
+                )?)
+            };
+            CudaDev::matvec_expert(
+                io,
+                down_w,
+                input,
+                CudaDev::buffer_range(&sc.ids, t * used * 4, used * 4)?,
+                CudaDev::buffer_range(&sc.down, t * used * hidden * 4, used * hidden * 4)?,
+                ExpertStep {
+                    x_per_slot: true,
+                    y_slot_stride: hidden,
+                    rows: hidden,
+                    k: inner,
+                    n_expert: d.experts,
+                    n_used: used,
+                },
+            )?;
+        }
     }
 
     CudaDev::moe_combine(
