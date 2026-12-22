@@ -4,7 +4,7 @@ use crate::EngError;
 use crate::family::kv_disk::PumpPhase;
 use crate::family::mem::resource_ledger::ResourceLedger;
 use crate::family::sampler::{Sampler, TokenLogprob};
-use crate::family::scoring::{ScoreOutput, ScoreRequest, score_row};
+use crate::family::scoring::{CompactRow, ScoreOutput, ScoreRequest, score_row};
 use crate::family::session::{
     self, DecodeSession, Kept, Limits, PrefixStore, SaveKind, SnapshotBudget, StoreLimits,
     TokenStepper,
@@ -1477,6 +1477,183 @@ fn compact_score_pairs<'a>(
     }
 }
 
+fn validate_score_cursor(step: &mut impl TokenStepper, request: &ScoreRequest) -> Result<usize> {
+    if request.include_prompt_logprobs {
+        let fed = step.fed();
+        if fed != 0 {
+            return Err(EngError::BadRequest(format!(
+                "score: include_prompt_logprobs requires fresh session cursor 0, got {fed}"
+            )));
+        }
+        return Ok(request.prompt.len() - 1);
+    }
+    let prefix_len = request.prompt.len() - 1;
+    let fed = step.fed();
+    if fed > prefix_len {
+        return Err(EngError::BadRequest(format!(
+            "score: session cursor ({fed}) exceeds prompt prefix ({prefix_len})"
+        )));
+    }
+    if fed < prefix_len {
+        step.feed_rows(&request.prompt[fed..prefix_len])?;
+    }
+    Ok(0)
+}
+
+fn score_compact_rows_single(
+    step: &mut impl TokenStepper,
+    inputs: &[u32],
+    selected: &[u32],
+    cancel: &AtomicBool,
+    sampler_vocab: usize,
+    compact_rows: &mut Vec<CompactRow>,
+) -> Result<usize> {
+    let mut count = 0usize;
+    for (&input, &sel) in inputs.iter().zip(selected.iter()) {
+        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(EngError::BadRequest("score: cancelled".into()));
+        }
+        compact_rows.push(
+            step.compact_row(input, sel, sampler_vocab)?
+                .ok_or_else(|| {
+                    EngError::BadRequest(
+                        "score: compact scoring is unavailable after its capability was reported"
+                            .into(),
+                    )
+                })?,
+        );
+        count += 1;
+    }
+    Ok(count)
+}
+
+fn score_serial_compact_rows(
+    step: &mut impl TokenStepper,
+    request: &ScoreRequest,
+    cancel: &AtomicBool,
+    sampler_vocab: usize,
+) -> Result<ScoreOutput> {
+    let request_started = std::time::Instant::now();
+    let prompt_started = std::time::Instant::now();
+    let prompt_scored = validate_score_cursor(step, request)?;
+    let prompt_elapsed = prompt_started.elapsed();
+    let prefill_ns = prompt_elapsed.as_nanos() as u64;
+    let prompt_ms = prompt_elapsed.as_secs_f64() * 1e3;
+    let cont_started = std::time::Instant::now();
+    let total_scored = prompt_scored + request.continuation.len();
+    let mut compact_rows = Vec::with_capacity(total_scored);
+    let mut batches = 0usize;
+    let mut synchronizations = 0usize;
+    let mut readback_bytes = 0usize;
+    // Teacher-forcing alignment: position `i` scores `selected[i]` from the row following
+    // `inputs[i]`. When `include_prompt_logprobs` is set, score prompt positions `1..P` and
+    // continuation positions `0..C` in one contiguous compact pass (`60 B/tok` instead of
+    // full-vocabulary logits rows, reusing `compact_rows_batch` across the prompt too).
+    let (inputs, selected) = compact_score_pairs(request, prompt_scored);
+    if inputs.len() != selected.len() || selected.len() != total_scored {
+        return Err(EngError::BadRequest(
+            "score: compact input/selected length mismatch".into(),
+        ));
+    }
+    if total_scored > 1 && step.compact_batch_size() > 1 {
+        let mut off = 0usize;
+        while off < total_scored {
+            if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(EngError::BadRequest("score: cancelled".into()));
+            }
+            let chunk_len = step.compact_batch_size().clamp(1, total_scored - off);
+            let in_chunk = &inputs[off..off + chunk_len];
+            let sel_chunk = &selected[off..off + chunk_len];
+            if chunk_len >= 2
+                && let Some(rows) = step.compact_rows_batch(in_chunk, sel_chunk, sampler_vocab)?
+            {
+                if rows.len() != sel_chunk.len() {
+                    return Err(EngError::BadRequest(
+                        "score: compact batch row count mismatch".into(),
+                    ));
+                }
+                compact_rows.extend(rows);
+                batches += 1;
+                synchronizations += 1;
+                readback_bytes = readback_bytes.saturating_add(sel_chunk.len().saturating_mul(60));
+            } else {
+                let count = score_compact_rows_single(
+                    step,
+                    in_chunk,
+                    sel_chunk,
+                    cancel,
+                    sampler_vocab,
+                    &mut compact_rows,
+                )?;
+                synchronizations += count;
+                readback_bytes = readback_bytes.saturating_add(count.saturating_mul(60));
+            }
+            off += chunk_len;
+        }
+    } else {
+        let count = score_compact_rows_single(
+            step,
+            &inputs,
+            &selected,
+            cancel,
+            sampler_vocab,
+            &mut compact_rows,
+        )?;
+        synchronizations += count;
+        readback_bytes = readback_bytes.saturating_add(count.saturating_mul(60));
+    }
+    let cont_elapsed = cont_started.elapsed();
+    let row_ns = cont_elapsed.as_nanos() as u64;
+    let continuation_ms = cont_elapsed.as_secs_f64() * 1e3;
+    let post_started = std::time::Instant::now();
+    let mut iter = compact_rows.into_iter();
+    let mut prompt = vec![None; request.prompt.len()];
+    for (idx, &token) in request.prompt[1..].iter().enumerate().take(prompt_scored) {
+        let current = iter
+            .next()
+            .ok_or_else(|| EngError::BadRequest("score: compact prompt row went missing".into()))?;
+        prompt[idx + 1] = Some(current.into_token_score(idx + 1, token, request.top_n)?);
+    }
+    let mut continuation = Vec::with_capacity(request.continuation.len());
+    for (position, &token) in request.continuation.iter().enumerate() {
+        let current = iter.next().ok_or_else(|| {
+            EngError::BadRequest("score: compact continuation row went missing".into())
+        })?;
+        continuation.push(current.into_token_score(position, token, request.top_n)?);
+    }
+    let post_elapsed = post_started.elapsed();
+    let build_ns = post_elapsed.as_nanos() as u64;
+    let host_post_ms = post_elapsed.as_secs_f64() * 1e3;
+    let profile = crate::family::scoring::take_score_profile();
+    tracing::info!(
+        rows = total_scored.max(profile.rows as usize),
+        batches,
+        readback_bytes,
+        synchronizations,
+        prompt_ms,
+        continuation_ms,
+        host_post_ms,
+        top_n = request.top_n,
+        prefill_us = prefill_ns / 1_000,
+        row_us = row_ns / 1_000,
+        build_us = build_ns / 1_000,
+        upload_us = profile.upload_ns / 1_000,
+        launch_us = profile.launch_ns / 1_000,
+        sync_us = profile.sync_ns / 1_000,
+        download_us = profile.download_ns / 1_000,
+        decode_us = profile.decode_ns / 1_000,
+        request_us = request_started.elapsed().as_micros() as u64,
+        "score: compact device row path"
+    );
+    step.on_turn_end(false);
+    ScoreOutput::from_records(
+        request.prompt.len(),
+        request.continuation.len(),
+        prompt,
+        continuation,
+    )
+}
+
 /// Scores one prepared serial session through its existing [`TokenStepper`]. Validates the
 /// request length, sets the request budget, checks cancellation before feeding any prompt token,
 /// and runs the prompt/continuation row walk so every serial executor shares one scoring contract.
@@ -1504,169 +1681,12 @@ pub(crate) fn score_serial_rows(
         return Err(EngError::BadRequest("score: cancelled".into()));
     }
     if request.top_n <= 5 && step.supports_compact_scoring() {
-        let request_started = std::time::Instant::now();
-        let prompt_started = std::time::Instant::now();
-        let prompt_scored = if request.include_prompt_logprobs {
-            let fed = step.fed();
-            if fed != 0 {
-                return Err(EngError::BadRequest(format!(
-                    "score: include_prompt_logprobs requires fresh session cursor 0, got {fed}"
-                )));
-            }
-            request.prompt.len() - 1
-        } else {
-            let prefix_len = request.prompt.len() - 1;
-            let fed = step.fed();
-            if fed > prefix_len {
-                return Err(EngError::BadRequest(format!(
-                    "score: session cursor ({fed}) exceeds prompt prefix ({prefix_len})"
-                )));
-            }
-            if fed < prefix_len {
-                step.feed_rows(&request.prompt[fed..prefix_len])?;
-            }
-            0
-        };
-        let prompt_elapsed = prompt_started.elapsed();
-        let prefill_ns = prompt_elapsed.as_nanos() as u64;
-        let prompt_ms = prompt_elapsed.as_secs_f64() * 1e3;
-        let cont_started = std::time::Instant::now();
-        let total_scored = prompt_scored + request.continuation.len();
-        let mut compact_rows = Vec::with_capacity(total_scored);
-        let mut batches = 0usize;
-        let mut synchronizations = 0usize;
-        let mut readback_bytes = 0usize;
-        // Teacher-forcing alignment: position `i` scores `selected[i]` from the row following
-        // `inputs[i]`. When `include_prompt_logprobs` is set, score prompt positions `1..P` and
-        // continuation positions `0..C` in one contiguous compact pass (`60 B/tok` instead of
-        // full-vocabulary logits rows, reusing `compact_rows_batch` across the prompt too).
-        let (inputs, selected) = compact_score_pairs(request, prompt_scored);
-        if inputs.len() != selected.len() || selected.len() != total_scored {
-            return Err(EngError::BadRequest(
-                "score: compact input/selected length mismatch".into(),
-            ));
-        }
-        if total_scored > 1 && step.compact_batch_size() > 1 {
-            let mut off = 0usize;
-            while off < total_scored {
-                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                    return Err(EngError::BadRequest("score: cancelled".into()));
-                }
-                let rem = total_scored - off;
-                let chunk_len = step.compact_batch_size().clamp(1, rem);
-                let in_chunk = &inputs[off..off + chunk_len];
-                let sel_chunk = &selected[off..off + chunk_len];
-                if chunk_len >= 2
-                    && let Some(rows) =
-                        step.compact_rows_batch(in_chunk, sel_chunk, sampler_vocab)?
-                {
-                    if rows.len() != sel_chunk.len() {
-                        return Err(EngError::BadRequest(
-                            "score: compact batch row count mismatch".into(),
-                        ));
-                    }
-                    compact_rows.extend(rows);
-                    batches += 1;
-                    synchronizations += 1;
-                    readback_bytes =
-                        readback_bytes.saturating_add(sel_chunk.len().saturating_mul(60));
-                } else {
-                    for (&input, &sel) in in_chunk.iter().zip(sel_chunk.iter()) {
-                        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                            return Err(EngError::BadRequest("score: cancelled".into()));
-                        }
-                        compact_rows.push(
-                            step.compact_row(input, sel, sampler_vocab)?
-                                .ok_or_else(|| {
-                                    EngError::BadRequest(
-                                        "score: compact scoring is unavailable after its capability was reported"
-                                            .into(),
-                                    )
-                                })?,
-                        );
-                        synchronizations += 1;
-                        readback_bytes = readback_bytes.saturating_add(60);
-                    }
-                }
-                off += chunk_len;
-            }
-        } else {
-            for (&input, &sel) in inputs.iter().zip(selected.iter()) {
-                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                    return Err(EngError::BadRequest("score: cancelled".into()));
-                }
-                compact_rows.push(step.compact_row(input, sel, sampler_vocab)?.ok_or_else(
-                    || {
-                        EngError::BadRequest(
-                        "score: compact scoring is unavailable after its capability was reported"
-                            .into(),
-                    )
-                    },
-                )?);
-                synchronizations += 1;
-                readback_bytes = readback_bytes.saturating_add(60);
-            }
-        }
-        let cont_elapsed = cont_started.elapsed();
-        let row_ns = cont_elapsed.as_nanos() as u64;
-        let continuation_ms = cont_elapsed.as_secs_f64() * 1e3;
-        let post_started = std::time::Instant::now();
-        let mut iter = compact_rows.into_iter();
-        let mut prompt = vec![None; request.prompt.len()];
-        for (idx, &token) in request.prompt[1..].iter().enumerate().take(prompt_scored) {
-            let current = iter.next().ok_or_else(|| {
-                EngError::BadRequest("score: compact prompt row went missing".into())
-            })?;
-            prompt[idx + 1] = Some(current.into_token_score(idx + 1, token, request.top_n)?);
-        }
-        let mut continuation = Vec::with_capacity(request.continuation.len());
-        for (position, &token) in request.continuation.iter().enumerate() {
-            let current = iter.next().ok_or_else(|| {
-                EngError::BadRequest("score: compact continuation row went missing".into())
-            })?;
-            continuation.push(current.into_token_score(position, token, request.top_n)?);
-        }
-        let post_elapsed = post_started.elapsed();
-        let build_ns = post_elapsed.as_nanos() as u64;
-        let host_post_ms = post_elapsed.as_secs_f64() * 1e3;
-        let profile = crate::family::scoring::take_score_profile();
-        tracing::info!(
-            rows = total_scored.max(profile.rows as usize),
-            batches,
-            readback_bytes,
-            synchronizations,
-            prompt_ms,
-            continuation_ms,
-            host_post_ms,
-            top_n = request.top_n,
-            prefill_us = prefill_ns / 1_000,
-            row_us = row_ns / 1_000,
-            build_us = build_ns / 1_000,
-            upload_us = profile.upload_ns / 1_000,
-            launch_us = profile.launch_ns / 1_000,
-            sync_us = profile.sync_ns / 1_000,
-            download_us = profile.download_ns / 1_000,
-            decode_us = profile.decode_ns / 1_000,
-            request_us = request_started.elapsed().as_micros() as u64,
-            "score: compact device row path"
-        );
-        step.on_turn_end(false);
-        return ScoreOutput::from_records(
-            request.prompt.len(),
-            request.continuation.len(),
-            prompt,
-            continuation,
-        );
+        return score_serial_compact_rows(step, request, cancel, sampler_vocab);
     }
     let top_n = request.top_n;
+    let prompt_scored = validate_score_cursor(step, request)?;
     let mut prompt = vec![None; request.prompt.len()];
-    let mut row = if request.include_prompt_logprobs {
-        let fed = step.fed();
-        if fed != 0 {
-            return Err(EngError::BadRequest(format!(
-                "score: include_prompt_logprobs requires fresh session cursor 0, got {fed}"
-            )));
-        }
+    let mut row = if prompt_scored > 0 {
         let mut row = step.logits(request.prompt[0])?;
         for position in 1..request.prompt.len() {
             prompt[position] = Some(score_row(
@@ -1680,16 +1700,6 @@ pub(crate) fn score_serial_rows(
         }
         row
     } else {
-        let prefix_len = request.prompt.len() - 1;
-        let fed = step.fed();
-        if fed > prefix_len {
-            return Err(EngError::BadRequest(format!(
-                "score: session cursor ({fed}) exceeds prompt prefix ({prefix_len})"
-            )));
-        }
-        if fed < prefix_len {
-            step.feed_rows(&request.prompt[fed..prefix_len])?;
-        }
         step.logits(request.prompt[request.prompt.len() - 1])?
     };
     let mut continuation = Vec::with_capacity(request.continuation.len());
