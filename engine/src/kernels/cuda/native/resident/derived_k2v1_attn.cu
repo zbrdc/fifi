@@ -1769,6 +1769,7 @@ __global__ void derived_k2v1_merge_k(MergeArgs a) {
 }
 
 constexpr int kMaxExactSplits = 64;
+constexpr int kExactTileK = 8;
 
 struct ExactTailArgs {
     const float *q;
@@ -1855,8 +1856,12 @@ __global__ void derived_exact_tail_k(ExactTailArgs a) {
 
     const size_t kv_stride = (size_t)a.n_kv_head * (size_t)D;
     const size_t head_off = (size_t)kvh * (size_t)D;
-    for (int g = warp; g < G; g += kWarps) {
-        const float *qg = q_sh + (size_t)g * (size_t)D;
+    __half *k_sh = (__half *)(q_sh + q_elems);
+    __half *v_sh = k_sh + (size_t)kExactTileK * (size_t)D;
+    for (int g_base = 0; g_base < G; g_base += kWarps) {
+        const int g = g_base + warp;
+        const bool active_g = (g < G);
+        const float *qg = active_g ? (q_sh + (size_t)g * (size_t)D) : q_sh;
         float acc[kMaxSteps];
 #pragma unroll
         for (int k = 0; k < kMaxSteps; ++k) acc[k] = 0.f;
@@ -1864,76 +1869,104 @@ __global__ void derived_exact_tail_k(ExactTailArgs a) {
         float l_w = 0.f;
         int lbad = 0;
 
-        for (int e = e_begin; e < e_end; ++e) {
-            const __half *kr;
-            const __half *vr;
-            if (e < sink_end && a.ring_mode) {
-                const size_t soff = (size_t)e * kv_stride + head_off;
-                kr = a.sink_k + soff;
-                vr = a.sink_v + soff;
-            } else {
-                const int r_abs = (e < sink_end) ? e : (tail_start + (e - sink_end));
-                const int r = a.ring_mode ? (r_abs % a.cache_rows) : r_abs;
-                const size_t roff = (size_t)r * kv_stride + head_off;
-                kr = a.k_cache + roff;
-                vr = a.v_cache + roff;
+        for (int e0 = e_begin; e0 < e_end; e0 += kExactTileK) {
+            const int tile_n = (e0 + kExactTileK < e_end) ? kExactTileK : (e_end - e0);
+            // Each of the 8 warps cooperatively loads one FP16 K/V row into shared memory so all
+            // G query heads in this pass share one coalesced global read (G x fewer DRAM reads).
+            int bad_tile = 0;
+            if (warp < tile_n) {
+                const int e = e0 + warp;
+                const __half *kr;
+                const __half *vr;
+                if (e < sink_end && a.ring_mode) {
+                    const size_t soff = (size_t)e * kv_stride + head_off;
+                    kr = a.sink_k + soff;
+                    vr = a.sink_v + soff;
+                } else {
+                    const int r_abs = (e < sink_end) ? e : (tail_start + (e - sink_end));
+                    const int r = a.ring_mode ? (r_abs % a.cache_rows) : r_abs;
+                    const size_t roff = (size_t)r * kv_stride + head_off;
+                    kr = a.k_cache + roff;
+                    vr = a.v_cache + roff;
+                }
+                __half *kd = k_sh + (size_t)warp * (size_t)D;
+                __half *vd = v_sh + (size_t)warp * (size_t)D;
+                for (int k = 0; k < d_iters; ++k) {
+                    const int d = lane + k * kWarp;
+                    const __half kh = ld_half_stream(kr + d, a.l2_evict_first);
+                    const __half vh = ld_half_stream(vr + d, a.l2_evict_first);
+                    if (!isfinite(__half2float(kh)) || !isfinite(__half2float(vh))) bad_tile = 1;
+                    kd[d] = kh;
+                    vd[d] = vh;
+                }
             }
-            float dot = 0.f;
-            float v_reg[kMaxSteps];
-            int kbad = 0;
-            for (int k = 0; k < d_iters; ++k) {
-                const int d = lane + k * kWarp;
-                const float kv = __half2float(ld_half_stream(kr + d, a.l2_evict_first));
-                const float vv = __half2float(ld_half_stream(vr + d, a.l2_evict_first));
-                if (!isfinite(kv) || !isfinite(vv)) kbad = 1;
-                dot = __fmaf_rn(qg[d], kv, dot);
-                v_reg[k] = vv;
-            }
-            dot = warp_sum(dot) * a.scale;
-            if (__any_sync(0xffffffffu, kbad) || !isfinite(dot)) {
+            if (__syncthreads_or(bad_tile)) {
                 lbad = 1;
                 break;
             }
-            if (dot > m_w) {
-                const float c = (l_w > 0.f) ? expf(m_w - dot) : 0.f;
-                l_w = __fmaf_rn(l_w, c, 1.f);
-                m_w = dot;
-                for (int k = 0; k < d_iters; ++k) {
-                    acc[k] = __fmaf_rn(acc[k], c, v_reg[k]);
+            if (active_g && !lbad) {
+                for (int t = 0; t < tile_n; ++t) {
+                    const __half *ks = k_sh + (size_t)t * (size_t)D;
+                    const __half *vs = v_sh + (size_t)t * (size_t)D;
+                    float dot = 0.f;
+                    float v_reg[kMaxSteps];
+                    for (int k = 0; k < d_iters; ++k) {
+                        const int d = lane + k * kWarp;
+                        const float kv = __half2float(ks[d]);
+                        const float vv = __half2float(vs[d]);
+                        dot = __fmaf_rn(qg[d], kv, dot);
+                        v_reg[k] = vv;
+                    }
+                    dot = warp_sum(dot) * a.scale;
+                    if (!isfinite(dot)) {
+                        lbad = 1;
+                        break;
+                    }
+                    if (dot > m_w) {
+                        const float c = (l_w > 0.f) ? expf(m_w - dot) : 0.f;
+                        l_w = __fmaf_rn(l_w, c, 1.f);
+                        m_w = dot;
+                        for (int k = 0; k < d_iters; ++k) {
+                            acc[k] = __fmaf_rn(acc[k], c, v_reg[k]);
+                        }
+                    } else {
+                        const float w = expf(dot - m_w);
+                        l_w += w;
+                        for (int k = 0; k < d_iters; ++k) {
+                            acc[k] = __fmaf_rn(w, v_reg[k], acc[k]);
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        if (active_g) {
+            int vbad = (lbad || !isfinite(m_w) || !isfinite(l_w) || l_w <= 0.f) ? 1 : 0;
+            for (int k = 0; k < d_iters; ++k) {
+                if (!isfinite(acc[k])) vbad = 1;
+            }
+            const size_t ml_idx =
+                (((size_t)q_row * (size_t)a.n_kv_head + (size_t)kvh) * (size_t)G + (size_t)g) *
+                    (size_t)S +
+                (size_t)split;
+            if (__any_sync(0xffffffffu, vbad)) {
+                if (lane == 0) {
+                    atomicOr(a.status, kStatusInvalidStepState);
+                    a.out_m[ml_idx] = NAN;
+                    a.out_l[ml_idx] = 0.f;
                 }
             } else {
-                const float w = expf(dot - m_w);
-                l_w += w;
+                if (lane == 0) {
+                    a.out_m[ml_idx] = m_w;
+                    a.out_l[ml_idx] = l_w;
+                }
+                float *v_out = a.out_v + ml_idx * (size_t)D;
                 for (int k = 0; k < d_iters; ++k) {
-                    acc[k] = __fmaf_rn(w, v_reg[k], acc[k]);
+                    v_out[lane + k * kWarp] = acc[k];
                 }
             }
         }
-
-        int vbad = (lbad || !isfinite(m_w) || !isfinite(l_w) || l_w <= 0.f) ? 1 : 0;
-        for (int k = 0; k < d_iters; ++k) {
-            if (!isfinite(acc[k])) vbad = 1;
-        }
-        const size_t ml_idx =
-            (((size_t)q_row * (size_t)a.n_kv_head + (size_t)kvh) * (size_t)G + (size_t)g) *
-                (size_t)S +
-            (size_t)split;
-        if (__any_sync(0xffffffffu, vbad)) {
-            if (lane == 0) {
-                atomicOr(a.status, kStatusInvalidStepState);
-                a.out_m[ml_idx] = NAN;
-                a.out_l[ml_idx] = 0.f;
-            }
-        } else {
-            if (lane == 0) {
-                a.out_m[ml_idx] = m_w;
-                a.out_l[ml_idx] = l_w;
-            }
-            float *v_out = a.out_v + ml_idx * (size_t)D;
-            for (int k = 0; k < d_iters; ++k) {
-                v_out[lane + k * kWarp] = acc[k];
-            }
-        }
+        if (g_base + kWarps < G) __syncthreads();
     }
 }
 
@@ -2446,7 +2479,8 @@ static int launch_exact_tail_common(const inference_cuda_derived_exact_tail_ring
         a.m_rows = in->m_rows;
         a.l2_evict_first = derived_l2_evict_first_enabled() ? 1 : 0;
         a.scale = in->scale;
-        const size_t smem = (size_t)in->gqa_group * (size_t)in->head_dim * sizeof(float);
+        const size_t smem = (size_t)in->gqa_group * (size_t)in->head_dim * sizeof(float) +
+                            (size_t)2 * (size_t)kExactTileK * (size_t)in->head_dim * sizeof(__half);
         const dim3 grid(in->n_splits, in->n_kv_head, in->m_rows);
         Failure failure;
         derived_exact_tail_k<<<grid, kThreads, smem, (cudaStream_t)stream>>>(a);
