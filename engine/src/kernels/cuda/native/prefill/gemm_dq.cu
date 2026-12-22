@@ -56,14 +56,46 @@ __host__ __device__ constexpr int tile_region_bytes(int bn) {
     return tiles > out ? tiles : out;
 }
 
-/* Opt-in L2 streaming load hint for single-N-tile dense weight loads (zero cross-CTA reuse).
- * Enable with FIFI_CUDA_GEMM_DQ_EVICT_FIRST=1 during qualification; read once per process. */
+/* Tri-state L2 streaming load hint for single-N-tile dense weight loads (zero cross-CTA reuse).
+ * Automatically enabled on qualified sm_86; set FIFI_CUDA_GEMM_DQ_EVICT_FIRST=0 to roll back to
+ * __ldg everywhere, or =1 to opt in on other devices. Cached once per process/device. */
 inline bool gemm_dq_weight_evict_first_enabled() {
-    static const bool enabled = []() {
+    static const int env_mode = []() {
         const char *env = std::getenv("FIFI_CUDA_GEMM_DQ_EVICT_FIRST");
-        return env != nullptr && strcmp(env, "1") == 0;
+        if (env == nullptr || env[0] == '\0') {
+            return -1; /* unset: follow qualified default (sm_86) */
+        }
+        if (strcmp(env, "0") == 0) {
+            return 0;
+        }
+        if (strcmp(env, "1") == 0) {
+            return 1;
+        }
+        return 0;
     }();
-    return enabled;
+    if (env_mode >= 0) {
+        return env_mode == 1;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        return false;
+    }
+    static int sm86_cache[64] = {
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    };
+    int cached = __atomic_load_n(&sm86_cache[dev], __ATOMIC_RELAXED);
+    if (cached < 0) {
+        int major = 0, minor = 0;
+        const bool ok =
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        cached = (ok && major == 8 && minor == 6) ? 1 : 0;
+        __atomic_store_n(&sm86_cache[dev], cached, __ATOMIC_RELAXED);
+    }
+    return cached == 1;
 }
 
 /* Coalesced warp-per-row staging of one tile's raw chunk bytes (`kChunkBytes` per row, covering
