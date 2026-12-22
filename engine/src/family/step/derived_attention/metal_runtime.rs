@@ -1856,10 +1856,7 @@ pub(crate) fn encode_active_decode_if_ready(
     let Some(slot_ref) = rt.slots.get(&key) else {
         return Ok(false);
     };
-    if !slot_ref.cfg.ring_mode
-        || slot_ref.sealed_pages() == 0
-        || (slot_ref.hkv, slot_ref.gqa, slot_ref.hd) != (hkv, gqa, hd)
-    {
+    if slot_ref.sealed_pages() == 0 || (slot_ref.hkv, slot_ref.gqa, slot_ref.hd) != (hkv, gqa, hd) {
         return Ok(false);
     }
     let (sink_k, sink_v) = if slot_ref.cfg.ring_mode && slot_ref.cfg.sink_exact > 0 {
