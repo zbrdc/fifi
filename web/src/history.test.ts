@@ -248,13 +248,16 @@ test("noModelNotice names the missing selection and stays silent once set", () =
   strictEqual(noModelNotice("fifi-q36"), null);
 });
 
-test("chat search matches title and message text, case aside", async () => {
-  const { chatMatchesQuery } = await import("./history.js");
-  const record = { title: "Trip plan", messages: [{ role: "user" as const, content: "Find a Train" }] };
-  strictEqual(chatMatchesQuery(record, "trip"), true);
-  strictEqual(chatMatchesQuery(record, "TRAIN"), true);
-  strictEqual(chatMatchesQuery(record, "plane"), false);
-  strictEqual(chatMatchesQuery(record, "  "), true);
+test("search keeps title matches and locates the first matching message by id", async () => {
+  const { searchChat } = await import("./history.js");
+  const answer = msg("assistant", "Find a\nTrain");
+  const record = { title: "Train trip", messages: [msg("user", "where?"), answer, msg("user", "train")] };
+  strictEqual(searchChat(record, "trip", true), "chat");
+  strictEqual(searchChat(record, "TRAIN", false), "chat");
+  strictEqual(searchChat(record, "where", false), "chat");
+  strictEqual(searchChat(record, "plane", true), null);
+  strictEqual(searchChat(record, "  ", true), "chat");
+  deepStrictEqual(searchChat(record, " TRAIN ", true), { id: answer.id, query: "train", excerpt: "Find a Train" });
 });
 
 test("chat export renders title and turns as markdown", async () => {

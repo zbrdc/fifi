@@ -23,7 +23,7 @@ import {
 import { MonitorView, type MonitorTab } from "./monitor";
 import { ModelsView } from "./models";
 import { noticeList } from "./notices";
-import { chatMarkdown, chatMatchesQuery } from "./history";
+import { chatMarkdown, searchChat } from "./history";
 import { downloadText } from "./copy";
 import { pollPlan } from "./panel";
 import { TraceView } from "./trace";
@@ -652,7 +652,13 @@ function main(): void {
         // keep the key the reader is typing and its focus; only bring the notice in line.
         sayAuthReason(AUTH_REJECTED);
       },
-      onChatsChanged: () => void renderChatList(),
+      onChatsChanged: (changed) => {
+        if (changed && searchList?.stored) {
+          // A local edit or fork already has the whole record. Don't fetch every chat again.
+          searchList.chats = [changed, ...searchList.chats.filter((row) => row.id !== changed.id)];
+          drawChatList(searchList);
+        } else void renderChatList();
+      },
       onNotice: (text) => showNotice(text),
       onAnnounce: (text) => announce(text),
       onShowTrace: (message) => {
@@ -838,14 +844,28 @@ function main(): void {
   }
 
   let searchQuery = "";
+  type Listing = { chats: ChatRecord[]; stored: boolean };
+  let searchList: Listing | undefined;
   const searchInput = document.createElement("input");
   searchInput.type = "search";
   searchInput.className = "chat-search";
-  searchInput.placeholder = "Search chats";
-  searchInput.setAttribute("aria-label", "Search chats");
+  searchInput.placeholder = chat.chatTools ? "Search chats and messages" : "Search chats";
+  searchInput.setAttribute("aria-label", searchInput.placeholder);
   searchInput.addEventListener("input", () => {
     searchQuery = searchInput.value;
-    void renderChatList();
+    if (chat.chatTools) {
+      chat.closeFind();
+      if (searchList) drawChatList(searchList);
+    } else void renderChatList();
+  });
+  if (chat.chatTools) searchInput.addEventListener("keydown", (event) => {
+    if (event.isComposing || !searchList) return;
+    const first = chatList.querySelector<HTMLButtonElement>(".chat-open");
+    if (event.key === "Enter") first?.click();
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      first?.focus();
+    }
   });
   chatList.parentElement?.insertBefore(searchInput, chatList);
   chatList.addEventListener("keydown", (e) => {
@@ -867,7 +887,8 @@ function main(): void {
     // keep an earlier answer off the screen, so the list is never left as it was for a read
     // that has not come back.
     const render = ++listRender;
-    let listed: { chats: ChatRecord[]; stored: boolean };
+    searchList = undefined;
+    let listed: Listing;
     try {
       listed = await chat.listChats();
     } catch {
@@ -882,6 +903,12 @@ function main(): void {
     }
     if (render <= listDrawn) return;
     listDrawn = render;
+    // Reuse the rows already in memory instead of reading IndexedDB on every keystroke.
+    if (chat.chatTools) searchList = listed;
+    drawChatList(listed);
+  }
+
+  function drawChatList(listed: Listing): void {
     chatList.textContent = "";
     if (!listed.stored) {
       const item = document.createElement("li");
@@ -898,7 +925,10 @@ function main(): void {
       chatList.append(item);
       return;
     }
-    const visible = chats.filter((record) => chatMatchesQuery(record, searchQuery));
+    const visible = chats.flatMap((record) => {
+      const match = searchChat(record, searchQuery, chat.chatTools);
+      return match === null ? [] : [{ record, hit: match === "chat" ? undefined : match }];
+    });
     if (visible.length === 0) {
       const item = document.createElement("li");
       item.className = "chat-empty";
@@ -906,7 +936,7 @@ function main(): void {
       chatList.append(item);
       return;
     }
-    for (const record of visible) {
+    for (const { record, hit } of visible) {
       const item = document.createElement("li");
       item.className = "chat-item";
       if (record.id === currentId) item.setAttribute("aria-current", "true");
@@ -914,6 +944,12 @@ function main(): void {
       open.type = "button";
       open.className = "chat-open";
       open.textContent = record.title;
+      if (hit) {
+        const preview = document.createElement("span");
+        preview.className = "chat-excerpt";
+        preview.textContent = hit.excerpt;
+        open.append(preview);
+      }
       if (chat.activeChatIds().includes(record.id)) {
         item.classList.add("is-generating");
         const mark = document.createElement("span");
@@ -925,11 +961,17 @@ function main(): void {
         open.prepend(mark);
       }
       open.addEventListener("click", () => {
-        chat.openChat(record.id).catch(() => {
-          // openChat reports read failures through its own notice hook.
-        });
-        if (currentView !== "chat") window.location.hash = "#chat";
+        if (currentView !== "chat") {
+          if (hit) showView("chat");
+          window.location.hash = "#chat";
+        }
         closeSidebar();
+        void chat.openChat(record.id, hit).then(() => {
+          if (chat.chatTools && chat.currentChatId() === record.id && item.isConnected) {
+            chatList.querySelector("[aria-current]")?.removeAttribute("aria-current");
+            item.setAttribute("aria-current", "true");
+          }
+        }).catch(() => showNotice("Could not open this chat."));
       });
       const startRename = (): void => {
         const editor = document.createElement("input");
@@ -1114,7 +1156,9 @@ function main(): void {
       about.followKeyNote();
     }
     watchKeyNotices();
-    if (name === "chat") el<HTMLTextAreaElement>("composer-input").focus();
+    if (name === "chat" && !document.activeElement?.closest(".chat-find")) {
+      el<HTMLTextAreaElement>("composer-input").focus();
+    }
   }
 
   function applyHashRoute(): void {

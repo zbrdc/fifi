@@ -5331,6 +5331,55 @@ try {
   await waitFor(() => evaluate(`${shownText}.includes('Fork only.')`), "fork saved independently on next turn");
   check("sent draft cleared", await evaluate("!document.querySelector('#composer-input').value && !document.querySelector('.paste-chip')"));
 
+  // The sidebar reads the current list, not a new copy of IndexedDB for each key.
+  await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 790, deviceScaleFactor: 1, mobile: true });
+  await evaluate(`(() => {
+    const getAll = IDBObjectStore.prototype.getAll;
+    window.searchReads = 0;
+    IDBObjectStore.prototype.getAll = function (...args) { window.searchReads++; return getAll.apply(this, args); };
+    document.querySelector('#sidebar-toggle').click();
+    const search = document.querySelector('.chat-search');
+    search.focus();
+    for (const text of ['only in', 'ONLY IN ORIGINAL']) {
+      search.value = text;
+      search.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    return true;
+  })()`);
+  check("message search shows one excerpt and does not reread storage on input", await evaluate(`
+    document.querySelectorAll('.chat-excerpt').length === 1 &&
+    document.querySelector('.chat-excerpt').textContent.includes('Only in original.') && !window.searchReads`));
+  await key("Enter", "Enter", 13);
+  await waitFor(() => evaluate("!!document.querySelector('.msg-user.msg-match')"), "first matching message");
+  check("Enter opens the hit on mobile with a draft intact and accessible match controls", await evaluate(`
+    !document.body.classList.contains('sidebar-open') && document.activeElement.closest('.chat-find') !== null
+    && document.querySelector('.msg-match .bubble').textContent === 'Only in original.'
+    && document.querySelector('#composer-input').value === 'Unsent original'
+    && document.querySelector('.chat-find').scrollWidth <= document.querySelector('.chat-find').clientWidth`));
+  check("previous wraps and next returns to the first match", await evaluate(`(() => {
+    const [previous, next] = document.querySelectorAll('.chat-find button');
+    previous.click();
+    const last = !!document.querySelector('.msg-assistant.msg-match');
+    next.click();
+    return last && !!document.querySelector('.msg-user.msg-match') && document.querySelectorAll('.msg-match').length === 1;
+  })()`));
+  await key("Escape", "Escape", 27);
+  check("Escape dismisses matches and returns to the composer", await evaluate(`
+    !document.querySelector('.msg-match, .chat-find') && document.activeElement.id === 'composer-input'`));
+
+  await evaluate(`(() => {
+    const search = document.querySelector('.chat-search');
+    search.value = 'fork only';
+    search.dispatchEvent(new Event('input'));
+    document.querySelector('.chat-open').click();
+    return true;
+  })()`);
+  await waitFor(() => evaluate("!!document.querySelector('.msg-user.msg-match')"), "fork message matched");
+  await evaluate("document.querySelector('.msg-match [aria-label^=Edit]').click(); true");
+  await waitFor(() => evaluate("document.querySelector('.chat-empty')?.textContent === 'No chats match the search.'"), "edited turns leave the search results");
+  check("an edit removes stale matches without losing the new draft", await evaluate(`
+    !document.querySelector('.msg-match, .chat-find, .chat-excerpt') && !window.searchReads && document.querySelector('#composer-input').value === 'Fork only.'`));
+
   // The page's egress, audited from the first request of the run until the page is navigated
   // away and the browser has gone quiet: every request the page and its other targets made went
   // to the origin it was loaded from. Observation ends before the audit's own probes are made.

@@ -14,7 +14,7 @@ import {
   type ToolCallDelta,
   type Usage,
 } from "./api";
-import { buildChatBody, buildMessages, noModelNotice } from "./history";
+import { buildChatBody, buildMessages, noModelNotice, type MessageHit } from "./history";
 import {
   deleteChat,
   getChat,
@@ -43,7 +43,7 @@ export interface ChatHooks {
   /** The server rejected the credential a reply started with, in the credential generation
    *  that reply captured when its stream started. */
   onUnauthorized(credentialEpoch: number): void;
-  onChatsChanged(): void;
+  onChatsChanged(changed?: ChatRecord): void;
   onNotice(text: string): void;
   /** One polite announcement per stream lifecycle event, never per token. */
   onAnnounce(text: string): void;
@@ -141,6 +141,7 @@ export class ChatView {
   private readonly hooks: ChatHooks;
 
   private chat: ChatRecord | null = null;
+  private findBar: HTMLElement | null = null;
   private offline = false;
   /** One generation per chat, by chat id: a chat that is not on screen keeps
    * generating, and the chat on screen streams into its own elements. */
@@ -547,7 +548,7 @@ export class ChatView {
     return this.state.list();
   }
 
-  async openChat(id: string): Promise<void> {
+  async openChat(id: string, hit?: MessageHit): Promise<void> {
     // A chat that is generating keeps generating: the view moves, the generation does not.
     const opened = await this.state.open(id);
     if (opened.kind === "ignored") return;
@@ -556,6 +557,7 @@ export class ChatView {
       return;
     }
     this.showChat(opened.record);
+    if (hit) this.findMessages(hit);
     if (opened.notice !== null) this.hooks.onNotice(opened.notice);
   }
 
@@ -593,7 +595,7 @@ export class ChatView {
     this.state.leave();
     this.showChat(branch);
     void this.state.save(branch);
-    this.hooks.onChatsChanged();
+    this.hooks.onChatsChanged(branch);
     this.hooks.onAnnounce("Opened " + branch.title);
     this.input.focus();
   }
@@ -612,7 +614,67 @@ export class ChatView {
     this.column.append(hero);
   }
 
+  closeFind(): void {
+    if (this.findBar === null) return;
+    this.findBar.remove();
+    this.findBar = null;
+    this.column.querySelector(".msg-match")?.classList.remove("msg-match");
+  }
+
+  private findMessages(hit: MessageHit): void {
+    // The list may predate a save or edit. Resolve by message id in the chat just opened.
+    const matches = (this.chat?.messages ?? []).flatMap((message, index) =>
+      message.content.toLowerCase().includes(hit.query) ? [{ id: message.id, index }] : []
+    );
+    let current = matches.findIndex((match) => match.id === hit.id);
+    if (current < 0) {
+      this.hooks.onNotice("That message is no longer available.");
+      return;
+    }
+    const bar = document.createElement("div");
+    bar.className = "chat-find";
+    bar.setAttribute("role", "group");
+    bar.setAttribute("aria-label", "Matching messages");
+    const status = document.createElement("span");
+    status.setAttribute("role", "status");
+    const move = (step: number) => {
+      current = (current + step + matches.length) % matches.length;
+      const target = this.column.children[matches[current]!.index]!;
+      this.column.querySelector(".msg-match")?.classList.remove("msg-match");
+      target.classList.add("msg-match");
+      target.querySelector<HTMLButtonElement>('.msg-expand[aria-expanded="false"]')?.click();
+      target.scrollIntoView({ block: "start" });
+      status.textContent = `${current + 1} of ${matches.length} · ${hit.query}`;
+    };
+    const close = () => {
+      this.closeFind();
+      this.input.focus();
+    };
+    const button = (label: string, action: () => void) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "btn-subtle";
+      b.textContent = label;
+      b.addEventListener("click", action);
+      return b;
+    };
+    bar.append(status);
+    if (matches.length > 1) bar.append(button("Previous", () => move(-1)), button("Next", () => move(1)));
+    bar.append(button("Done", close));
+    bar.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        close();
+      }
+    });
+    this.findBar = bar;
+    this.scroll.before(bar);
+    move(0);
+    bar.querySelector("button")?.focus({ preventScroll: true });
+  }
+
   private renderAll(): void {
+    this.closeFind();
     this.column.textContent = "";
     const messages = this.chat?.messages ?? [];
     const run = this.currentRun();
@@ -845,7 +907,7 @@ export class ChatView {
   }
 
   private scrollToEnd(): void {
-    this.scroll.scrollTop = this.scroll.scrollHeight;
+    if (this.findBar === null) this.scroll.scrollTop = this.scroll.scrollHeight;
   }
 
   private buildBody(run: Run): ChatRequestBody {
@@ -970,6 +1032,7 @@ export class ChatView {
     chat.messages.splice(idx);
     chat.updatedAt = Date.now();
     void this.state.save(chat);
+    if (this.chatTools) this.hooks.onChatsChanged(chat);
     this.input.value = m.content;
     this.renderAll();
     this.autosize();
@@ -984,6 +1047,7 @@ export class ChatView {
 
   /** Register one generation for a chat, before anything is awaited. */
   private beginRun(chat: ChatRecord): Run {
+    this.closeFind();
     const run: Run = {
       chat,
       settings: loadSettings(),
@@ -1294,7 +1358,7 @@ export class ChatView {
         onCopyCode: (code, btn) => void this.copyCode(code, btn),
       });
       dom.renderedText = msg.content;
-      dom.textHost.scrollIntoView({ block: "end" });
+      if (this.findBar === null) dom.textHost.scrollIntoView({ block: "end" });
     }
   }
 

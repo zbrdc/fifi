@@ -59,6 +59,7 @@ Open `http://127.0.0.1:18791/?chattools=1#chat` (or add `?chattools=1` before th
 
 - Choose **Fork from here** under a completed reply. A separate chat opens with the messages through that reply. Nothing is generated until you send. The original keeps its later turns and any unfinished draft. Choose a model before continuing if you want to switch.
 - Switch chats to set aside unsent text, large pastes and attachments. **New chat** returns to the unfinished new message, if any. Drafts stay in this page only: sending clears the draft, deleting the chat discards it, and a reload loses all drafts. Images are previews only.
+- Type in **Search chats and messages**. Select an excerpt or press **Enter** to open the first matching message. **Previous** and **Next** move between matching messages in that chat. **Done** or **Escape** in the search controls returns to the composer. A title-only match opens the chat normally.
 - Forks are ordinary chats saved in the browser, not links to the original. If saving fails, keep the page open until you have copied anything you need. **Edit** and **Regenerate** still remove later turns in the chat you use them in.
 
 ## 4. Live status bar

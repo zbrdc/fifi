@@ -9,7 +9,7 @@ import type {
   ThinkingCapability,
   ThinkingMode,
 } from "./api.js";
-import type { Settings } from "./store.js";
+import type { ChatRecord, Settings } from "./store.js";
 
 /** History turns as they are stored; only role and content are read. */
 export interface HistoryTurn {
@@ -88,12 +88,29 @@ export function buildChatBody(
   };
 }
 
-/** Sidebar search: title or any message text contains the query. */
-export function chatMatchesQuery(record: { title: string; messages: readonly HistoryTurn[] }, query: string): boolean {
+export interface MessageHit {
+  id: string;
+  query: string;
+  excerpt: string;
+}
+
+/** One row per chat. Only read beyond a matching title when showing a message preview. */
+export function searchChat(
+  record: Pick<ChatRecord, "title" | "messages">, query: string, preview: boolean
+): MessageHit | "chat" | null {
   const q = query.trim().toLowerCase();
-  if (q === "") return true;
-  if (record.title.toLowerCase().includes(q)) return true;
-  return record.messages.some((m) => m.content.toLowerCase().includes(q));
+  if (!q) return "chat";
+  const title = record.title.toLowerCase().includes(q);
+  if (title && !preview) return "chat";
+  for (const message of record.messages) {
+    const at = message.content.toLowerCase().indexOf(q);
+    if (at < 0) continue;
+    if (!preview) return "chat";
+    const start = Math.max(0, at - 12);
+    const excerpt = (start > 0 ? "…" : "") + message.content.slice(start, at + 60).replace(/\s+/g, " ");
+    return { id: message.id, query: q, excerpt };
+  }
+  return title ? "chat" : null;
 }
 
 /** A conversation as markdown, for export. */
