@@ -18,8 +18,100 @@ use std::ops::Range;
 
 use super::derived_state::{DerivedPage, Plane};
 use crate::EngError;
-use crate::family::flint::reference::AttentionPartial;
 use crate::family::kvq_codec::{self, Table, pack_perm};
+
+/// Unnormalized attention statistics for ONE query head, with no sink yet.
+/// Merge any number of KV partitions, then call `finish` exactly once.
+#[derive(Clone, Debug)]
+pub struct AttentionPartial {
+    max: f64,
+    sum: f64,
+    weighted: Vec<f64>,
+}
+
+impl AttentionPartial {
+    pub fn new(value_dim: usize) -> Result<Self, EngError> {
+        if value_dim == 0 {
+            return Err(EngError::BadRequest(
+                "attention value dimension must be positive".into(),
+            ));
+        }
+        Ok(Self {
+            max: f64::NEG_INFINITY,
+            sum: 0.0,
+            weighted: vec![0.0; value_dim],
+        })
+    }
+
+    /// `score` is an already-scaled QK logit. Omit masked keys entirely.
+    pub fn push(&mut self, score: f64, value: &[f64]) -> Result<(), EngError> {
+        if value.len() != self.weighted.len()
+            || !score.is_finite()
+            || value.iter().any(|v| !v.is_finite())
+        {
+            return Err(EngError::BadRequest(
+                "attention score/value must be finite and match the value dimension".into(),
+            ));
+        }
+        let max = self.max.max(score);
+        let old = (self.max - max).exp();
+        let new = (score - max).exp();
+        self.sum = self.sum * old + new;
+        for (out, &v) in self.weighted.iter_mut().zip(value) {
+            *out = *out * old + new * v;
+        }
+        self.max = max;
+        Ok(())
+    }
+
+    pub fn merge(&mut self, other: &Self) -> Result<(), EngError> {
+        if self.weighted.len() != other.weighted.len() {
+            return Err(EngError::BadRequest(
+                "attention partition value dimensions differ".into(),
+            ));
+        }
+        if other.sum == 0.0 {
+            return Ok(());
+        }
+        if self.sum == 0.0 {
+            *self = other.clone();
+            return Ok(());
+        }
+        let max = self.max.max(other.max);
+        let a = (self.max - max).exp();
+        let b = (other.max - max).exp();
+        self.sum = self.sum * a + other.sum * b;
+        for (out, &v) in self.weighted.iter_mut().zip(&other.weighted) {
+            *out = *out * a + v * b;
+        }
+        self.max = max;
+        Ok(())
+    }
+
+    /// Adds the sink once, after all KV partitions have been merged. An empty
+    /// real-key set returns zero, including when all keys were masked.
+    pub fn finish(self, sink_logit: f64) -> Result<Vec<f64>, EngError> {
+        if !sink_logit.is_finite() {
+            return Err(EngError::BadRequest(
+                "attention sink logit must be finite".into(),
+            ));
+        }
+        let max = self.max.max(sink_logit);
+        let rescale = (self.max - max).exp();
+        let denominator = self.sum * rescale + (sink_logit - max).exp();
+        let output: Vec<_> = self
+            .weighted
+            .into_iter()
+            .map(|v| v * rescale / denominator)
+            .collect();
+        if output.iter().any(|x| !x.is_finite()) {
+            return Err(EngError::BadRequest(
+                "attention value accumulation overflowed".into(),
+            ));
+        }
+        Ok(output)
+    }
+}
 
 /// The relative-position bias of one query head: `sum_j table[j][distance] * relative[j]`
 /// for a key `distance` positions behind the query, 0 from `extent` on.

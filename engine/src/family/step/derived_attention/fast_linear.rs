@@ -11,9 +11,8 @@
 //! code-domain kernel contract bit-for-bit in algebra and keeping `FIFI_KVQ_DERIVED_STATE`
 //! independent of any full-precision `Table` copy.
 
-use super::{Partitions, Query, bad, dot, page_pair_ends};
+use super::{AttentionPartial, Partitions, Query, bad, dot, page_pair_ends};
 use crate::EngError;
-use crate::family::flint::reference::AttentionPartial;
 use crate::family::step::derived_state::DerivedPage;
 use half::f16;
 
