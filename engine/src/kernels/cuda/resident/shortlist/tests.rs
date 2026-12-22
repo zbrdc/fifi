@@ -847,7 +847,7 @@ fn device_shortlist_masked_matches_host_sampler_and_catches_masked_non_finite() 
 
 #[test]
 fn fused_shortlist_with_mass_matches_unfused_and_edge_cases() {
-    if !device_present("fused_shortlist_with_mass_matches_unfused_and_edge_cases") {
+    if !testkit::device_present("fused_shortlist_with_mass_matches_unfused_and_edge_cases") {
         return;
     }
     let ctx = CudaContext::new().expect("cuda context");
