@@ -27,6 +27,8 @@ unsafe extern "C" {
         out_cc_major: *mut c_int,
         out_cc_minor: *mut c_int,
         out_bus_id: *mut u8,
+        out_l2_cache_bytes: *mut c_int,
+        out_max_persisting_l2_bytes: *mut c_int,
     ) -> c_int;
 }
 
@@ -36,7 +38,8 @@ unsafe extern "C" {
 pub(in crate::kernels::cuda) const BUS_ID_BYTES: usize = 16;
 
 /// The static device facts the tuner prices against: multiprocessor count,
-/// compute capability and the PCI bus id (for the sysfs link read).
+/// compute capability, PCI bus id (for the sysfs link read), total L2 cache
+/// bytes, and maximum persisting L2 carve-out bytes (`0` when unavailable).
 // The production caller is the tuner line in the next commit.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -44,6 +47,8 @@ pub(crate) struct DeviceAttributes {
     pub sm_count: u32,
     pub compute_capability: (u32, u32),
     pub bus_id: String,
+    pub l2_cache_bytes: u64,
+    pub max_persisting_l2_bytes: u64,
 }
 
 // The production caller is the tuner line in the next commit.
@@ -53,6 +58,8 @@ pub(crate) fn device_attributes() -> Result<DeviceAttributes, c_int> {
     let mut cc_major: c_int = 0;
     let mut cc_minor: c_int = 0;
     let mut bus_id = [0u8; BUS_ID_BYTES];
+    let mut l2_cache_bytes: c_int = 0;
+    let mut max_persisting_l2_bytes: c_int = 0;
     // SAFETY: every out pointer is a live, writable buffer for the whole
     // call; the adapter keeps no pointer after it returns.
     let status = unsafe {
@@ -61,6 +68,8 @@ pub(crate) fn device_attributes() -> Result<DeviceAttributes, c_int> {
             &mut cc_major,
             &mut cc_minor,
             bus_id.as_mut_ptr(),
+            &mut l2_cache_bytes,
+            &mut max_persisting_l2_bytes,
         )
     };
     if status == STATUS_OK {
@@ -72,6 +81,8 @@ pub(crate) fn device_attributes() -> Result<DeviceAttributes, c_int> {
             sm_count: sm_count.max(0) as u32,
             compute_capability: (cc_major.max(0) as u32, cc_minor.max(0) as u32),
             bus_id: String::from_utf8_lossy(&bus_id[..end]).into_owned(),
+            l2_cache_bytes: l2_cache_bytes.max(0) as u64,
+            max_persisting_l2_bytes: max_persisting_l2_bytes.max(0) as u64,
         })
     } else {
         Err(status)
@@ -140,11 +151,13 @@ mod tests {
             "a discrete card has a bus id"
         );
         eprintln!(
-            "device attributes: sm={} cc={}.{} bus={}",
+            "device attributes: sm={} cc={}.{} bus={} l2={} max_persist={}",
             attributes.sm_count,
             attributes.compute_capability.0,
             attributes.compute_capability.1,
-            attributes.bus_id
+            attributes.bus_id,
+            attributes.l2_cache_bytes,
+            attributes.max_persisting_l2_bytes,
         );
     }
 
@@ -162,6 +175,8 @@ mod tests {
         // and writes nothing through a null pointer.
         let status = unsafe {
             device_attributes_raw(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),

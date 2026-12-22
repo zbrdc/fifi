@@ -33,16 +33,21 @@ extern "C" int inference_cuda_device_integrated(int *out_integrated) {
 extern "C" int inference_cuda_device_attributes(int *out_sm_count,
                                                  int *out_cc_major,
                                                  int *out_cc_minor,
-                                                 char *out_bus_id) {
+                                                 char *out_bus_id,
+                                                 int *out_l2_cache_bytes,
+                                                 int *out_max_persisting_l2_bytes) {
     try {
         if (out_sm_count == NULL || out_cc_major == NULL ||
-            out_cc_minor == NULL || out_bus_id == NULL) {
+            out_cc_minor == NULL || out_bus_id == NULL ||
+            out_l2_cache_bytes == NULL || out_max_persisting_l2_bytes == NULL) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         *out_sm_count = 0;
         *out_cc_major = 0;
         *out_cc_minor = 0;
         out_bus_id[0] = '\0';
+        *out_l2_cache_bytes = 0;
+        *out_max_persisting_l2_bytes = 0;
         const cudaError_t sticky = cudaPeekAtLastError();
         if (sticky != cudaSuccess && sticky_prior(sticky, NULL))
             return static_cast<int>(sticky);
@@ -62,10 +67,25 @@ extern "C" int inference_cuda_device_attributes(int *out_sm_count,
                 cudaSuccess) {
                 out_bus_id[0] = '\0';
             }
+            int l2 = 0;
+            if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device) == cudaSuccess &&
+                l2 > 0) {
+                *out_l2_cache_bytes = l2;
+            }
+#if CUDART_VERSION >= 11000
+            int max_persist = 0;
+            if (cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize,
+                                       device) == cudaSuccess &&
+                max_persist > 0) {
+                *out_max_persisting_l2_bytes = max_persist;
+            }
+#endif
         }
         (void)cudaGetLastError();
         if (err != cudaSuccess) {
             out_bus_id[0] = '\0';
+            *out_l2_cache_bytes = 0;
+            *out_max_persisting_l2_bytes = 0;
             return (int)err;
         }
         return INFERENCE_CUDA_OK;

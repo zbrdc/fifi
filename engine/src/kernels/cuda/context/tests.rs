@@ -748,6 +748,8 @@ fn attributes(sm_count: u32, major: u32, minor: u32) -> native::device_info::Dev
         sm_count,
         compute_capability: (major, minor),
         bus_id: "0000:01:00.0".to_owned(),
+        l2_cache_bytes: 0,
+        max_persisting_l2_bytes: 0,
     }
 }
 
