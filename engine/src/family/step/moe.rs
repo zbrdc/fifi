@@ -1550,6 +1550,209 @@ pub(super) fn forward_on_with_policy<D: Device>(
     )
 }
 
+/// Scratch rows for an optional 2-matrix ReLU² shared expert (`up -> relu² -> down`).
+#[cfg(feature = "native-cuda")]
+#[allow(
+    dead_code,
+    reason = "shared ungated ReLU² MoE entry staged for Walk/LoopStep wiring"
+)]
+pub(crate) struct UngatedShared<'a> {
+    pub(crate) up_out: &'a crate::kernels::cuda::DeviceBuffer,
+    pub(crate) act_f32: &'a crate::kernels::cuda::DeviceBuffer,
+    pub(crate) act_q8: &'a crate::kernels::cuda::DeviceBuffer,
+    pub(crate) inner: usize,
+}
+
+/// Runs a non-gated 2-matrix ReLU² MoE block on CUDA (`up -> relu² -> down`) reusing the shared
+/// `router_sigmoid`, `matvec_expert_q`, `relu_squared`, `quantize_q8_1`, and `moe_combine`
+/// kernels (zero new CUDA kernels; works across `IQ4_NL`, `Q5_0`, `Q8_0`, `Q4_K`, `Q6_K`, etc.).
+///
+/// The `matvec_expert_q` path keeps Q8_1 activations with F32 scales and dot products, so ReLU²
+/// intermediates stay free of F16 overflow. When a grouped Tensor Core `gemm_q_mmid` path is
+/// wired for `n > GROUPED_FROM`, wrap the activation with `resident::row_scale::row_pow2`.
+#[cfg(feature = "native-cuda")]
+#[allow(
+    dead_code,
+    clippy::too_many_arguments,
+    reason = "shared ungated ReLU² MoE entry staged for Walk/LoopStep wiring"
+)]
+pub(crate) fn forward_ungated_relu2_cuda(
+    io: &StepIo<'_, super::rows::Cuda>,
+    router: &str,
+    bias: Option<&str>,
+    rule: SigmoidRule,
+    stacks: &[String; 2],
+    shared: Option<(&[String; 2], UngatedShared<'_>)>,
+    d: Dims,
+    sc: &Scratch,
+    x: Rows<'_, super::rows::Cuda>,
+    n: usize,
+    out: &crate::kernels::cuda::DeviceBuffer,
+) -> Result<(), EngError> {
+    use super::rows::Cuda as CudaDev;
+    use crate::kernels::cuda::resident::expert_activation::ReluSquaredCall;
+
+    if n == 0 || d.used == 0 {
+        return Err(EngError::BadRequest(format!(
+            "{}: ungated MoE requires positive rows and used experts",
+            io.family
+        )));
+    }
+    let (hidden, inner, used) = (d.hidden, d.inner, d.used);
+    let x_f32 = x.f32.ok_or_else(|| {
+        EngError::BadRequest(format!("{}: ungated MoE router needs f32 rows", io.family))
+    })?;
+    let shape = RouteShape {
+        m: n,
+        hidden,
+        n_expert: d.experts,
+        top_k: used,
+    };
+    let status = CudaDev::buffer_range(&sc.status, 0, CudaDev::buffer_bytes(&sc.status))?;
+    CudaDev::router_sigmoid(
+        io,
+        shape,
+        CudaDev::buffer_range(x_f32, 0, n * hidden * 4)?,
+        io.raw(router)?,
+        bias.map(|b| io.raw(b)).transpose()?,
+        rule,
+        CudaDev::buffer_range(&sc.logits, 0, n * d.experts * 4)?,
+        CudaDev::buffer_range(&sc.ids, 0, n * used * 4)?,
+        CudaDev::buffer_range(&sc.weights, 0, n * used * 4)?,
+        status,
+    )?;
+
+    // Optional 2-matrix ReLU² shared expert: up -> relu² -> down into sc.shared.
+    let base_term = if let Some(([sh_up, sh_down], sh)) = shared {
+        let up_w = io.native(sh_up)?;
+        let down_w = io.native(sh_down)?;
+        io.project_into(up_w, x, n, Out::packed(sh.up_out, n, sh.inner)?)?;
+        let sh_vals = n * sh.inner;
+        io.ctx.relu_squared(
+            io.stream,
+            ReluSquaredCall {
+                out: CudaDev::buffer_range(sh.act_f32, 0, sh_vals * 4)?,
+                x: CudaDev::buffer_range(sh.up_out, 0, sh_vals * 4)?,
+                values: sh_vals,
+            },
+        )?;
+        let sh_act = Rows::both(sh.act_q8, sh.act_f32);
+        if io.reads_q8(down_w, sh_act, n) {
+            CudaDev::quantize_q8_1_rows(
+                io,
+                CudaDev::buffer_range(sh.act_f32, 0, sh_vals * 4)?,
+                sh.act_q8,
+                sh.inner,
+                n,
+            )?;
+        }
+        io.project(down_w, sh_act, &sc.shared, n)?;
+        CudaDev::buffer_range(&sc.shared, 0, n * hidden * 4)?
+    } else {
+        let Some((_, zero)) = &sc.gated else {
+            return Err(EngError::BadRequest(format!(
+                "{}: ungated MoE without shared expert needs a zero base buffer",
+                io.family
+            )));
+        };
+        CudaDev::buffer_range(zero, 0, n * hidden * 4)?
+    };
+
+    // Routed experts: up -> batched relu² -> batched quantize_q8_1 -> down.
+    let [up, down] = stacks;
+    let expert_f32 = io.exact || CudaDev::EXPERT_READS_F32;
+    let x_stride = q8(hidden, 1);
+    let up_row_bytes = used * inner * 4;
+    for t in 0..n {
+        let slot_ids = CudaDev::buffer_range(&sc.ids, t * used * 4, used * 4)?;
+        let row = if expert_f32 {
+            ExpertInput::F32(CudaDev::buffer_range(x_f32, t * hidden * 4, hidden * 4)?)
+        } else {
+            ExpertInput::Q8(CudaDev::buffer_range(x.q8, t * x_stride, x_stride)?)
+        };
+        let y = CudaDev::buffer_range(&sc.gate_up, t * up_row_bytes, up_row_bytes)?;
+        CudaDev::matvec_expert(
+            io,
+            io.native(up)?,
+            row,
+            slot_ids,
+            y,
+            ExpertStep {
+                x_per_slot: false,
+                y_slot_stride: inner,
+                rows: inner,
+                k: hidden,
+                n_expert: d.experts,
+                n_used: used,
+            },
+        )?;
+    }
+    let total_act = n * used * inner;
+    io.ctx.relu_squared(
+        io.stream,
+        ReluSquaredCall {
+            out: CudaDev::buffer_range(&sc.act, 0, total_act * 4)?,
+            x: CudaDev::buffer_range(&sc.gate_up, 0, total_act * 4)?,
+            values: total_act,
+        },
+    )?;
+    if !expert_f32 {
+        CudaDev::quantize_rows(
+            io,
+            CudaDev::buffer_range(&sc.act, 0, total_act * 4)?,
+            CudaDev::buffer_range(&sc.act_q8, 0, q8(inner, n * used))?,
+            inner,
+            n * used,
+        )?;
+    }
+    let e_stride = q8(inner, 1);
+    for t in 0..n {
+        let input = if expert_f32 {
+            ExpertInput::F32(CudaDev::buffer_range(
+                &sc.act,
+                t * used * inner * 4,
+                used * inner * 4,
+            )?)
+        } else {
+            ExpertInput::Q8(CudaDev::buffer_range(
+                &sc.act_q8,
+                t * used * e_stride,
+                used * e_stride,
+            )?)
+        };
+        CudaDev::matvec_expert(
+            io,
+            io.native(down)?,
+            input,
+            CudaDev::buffer_range(&sc.ids, t * used * 4, used * 4)?,
+            CudaDev::buffer_range(&sc.down, t * used * hidden * 4, used * hidden * 4)?,
+            ExpertStep {
+                x_per_slot: true,
+                y_slot_stride: hidden,
+                rows: hidden,
+                k: inner,
+                n_expert: d.experts,
+                n_used: used,
+            },
+        )?;
+    }
+
+    CudaDev::moe_combine(
+        io,
+        CombineDims {
+            m: n,
+            n: hidden,
+            top_k: used,
+            ld_down: hidden,
+        },
+        base_term,
+        CudaDev::buffer_range(&sc.down, 0, n * used * hidden * 4)?,
+        CudaDev::buffer_range(&sc.weights, 0, n * used * 4)?,
+        None,
+        CudaDev::buffer_range(out, 0, n * hidden * 4)?,
+    )
+}
+
 /// Runs only the CUDA router stage of a routed block into `sc.ids` and `sc.weights`, returning
 /// `(shared_gate, zero_base)` for [`Router::Softmax`] or `None` otherwise.
 #[cfg(feature = "native-cuda")]

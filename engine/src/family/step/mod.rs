@@ -203,6 +203,14 @@ pub(crate) mod loop_shape;
 pub(crate) mod loop_step;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod mailbox_decode;
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "shared Mamba-2 device mixer staged for Walk/LoopStep integration"
+    )
+)]
+pub(crate) mod mamba;
 #[cfg(all(
     feature = "native-metal",
     feature = "native-ane",

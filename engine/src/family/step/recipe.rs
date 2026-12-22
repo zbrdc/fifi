@@ -694,7 +694,10 @@ impl Layer {
                 let _ = names.resolve(map, delta)?;
             }
             Mixer::Mamba { names, .. } => {
-                names.tensors().iter().try_for_each(|n| map.raw(n).map(drop))?;
+                names
+                    .tensors()
+                    .iter()
+                    .try_for_each(|n| map.raw(n).map(drop))?;
             }
             Mixer::Attend { scoring, .. } => scoring.check(map, attend)?,
             Mixer::None => {}
@@ -817,7 +820,10 @@ impl Layer {
                 let _ = names.resolve_on(map, dims)?;
             }
             Mixer::Mamba { names, .. } => {
-                names.tensors().iter().try_for_each(|n| map.raw(n).map(drop))?;
+                names
+                    .tensors()
+                    .iter()
+                    .try_for_each(|n| map.raw(n).map(drop))?;
             }
             Mixer::Attend { scoring, .. } => scoring.check_on(map, attend)?,
             Mixer::None => {}
