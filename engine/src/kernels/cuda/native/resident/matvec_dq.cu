@@ -114,9 +114,10 @@ __device__ __forceinline__ float apply_k4_head(const unsigned char *blk, int chu
 /* Q4_K decode dq matvec: 8 lanes per 144-byte super-block (4 super-blocks/warp), 2 rows/warp.
  * Each lane loads one aligned uint4 of qs (16 bytes -> 16 low-nibble + 16 high-nibble values)
  * per row and shares the streamed float4 activation loads and offset sums across both rows. */
+template <bool EvictFirst>
 __global__ void __launch_bounds__(kWarps * 32, 8)
 matvec_dq_q4k_kernel(const unsigned char *__restrict__ w, const float *__restrict__ x,
-                     float *__restrict__ y, int rows, int blocks, int evict_first = 0) {
+                     float *__restrict__ y, int rows, int blocks) {
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31u);
     const int row0 = ((int)blockIdx.x * kWarps + warp) * 2;
@@ -137,16 +138,15 @@ matvec_dq_q4k_kernel(const unsigned char *__restrict__ w, const float *__restric
 
     float acc0 = 0.0f;
     float acc1 = 0.0f;
-    #pragma unroll 2
+    #pragma unroll (EvictFirst ? 1 : 2)
     for (int b = sb_in_warp; b < blocks; b += 4) {
         const size_t off = (size_t)b * kQ4kBlockBytes;
         const unsigned char *b0 = w0 + off;
         const unsigned char *b1 = w1 + off;
-        const bool ef = evict_first != 0;
         const uint4 qs0 = fifi_matvec::ld_u4_opt(
-            reinterpret_cast<const uint4 *>(b0 + 16 + 16 * tid), ef);
+            reinterpret_cast<const uint4 *>(b0 + 16 + 16 * tid), EvictFirst);
         const uint4 qs1 = live1 ? fifi_matvec::ld_u4_opt(
-                                      reinterpret_cast<const uint4 *>(b1 + 16 + 16 * tid), ef)
+                                      reinterpret_cast<const uint4 *>(b1 + 16 + 16 * tid), EvictFirst)
                                 : make_uint4(0u, 0u, 0u, 0u);
         const uint32_t q0v[4] = {qs0.x, qs0.y, qs0.z, qs0.w};
         const uint32_t q1v[4] = {qs1.x, qs1.y, qs1.z, qs1.w};
@@ -194,9 +194,10 @@ matvec_dq_q4k_kernel(const unsigned char *__restrict__ w, const float *__restric
 /* Q5_K decode dq matvec: 16 lanes per 176-byte super-block (2 super-blocks/warp), 1 row/warp.
  * Each lane reads an aligned uint2 of qs (8 bytes) and the matching aligned uint2 of qh (8 bytes),
  * decoding 8 low-nibble + 8 high-nibble values with streamed float4 activation loads. */
+template <bool EvictFirst>
 __global__ void __launch_bounds__(kWarps * 32, 8)
 matvec_dq_q5k_kernel(const unsigned char *__restrict__ w, const float *__restrict__ x,
-                     float *__restrict__ y, int rows, int blocks, int evict_first = 0) {
+                     float *__restrict__ y, int rows, int blocks) {
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31u);
     const int row = (int)blockIdx.x * kWarps + warp;
@@ -217,7 +218,7 @@ matvec_dq_q5k_kernel(const unsigned char *__restrict__ w, const float *__restric
     for (int b = sb_in_warp; b < blocks; b += 2) {
         const unsigned char *blk = wrow + (size_t)b * kQ5kBlockBytes;
         const uint2 qs = fifi_matvec::ld_u2_opt(
-            reinterpret_cast<const uint2 *>(blk + 48 + 8 * tid), evict_first != 0);
+            reinterpret_cast<const uint2 *>(blk + 48 + 8 * tid), EvictFirst);
         const uint2 qh = *reinterpret_cast<const uint2 *>(blk + 16 + 8 * pair);
         const uint32_t h0 = qh.x >> bit0;
         const uint32_t h1 = qh.y >> bit0;
@@ -250,9 +251,10 @@ matvec_dq_q5k_kernel(const unsigned char *__restrict__ w, const float *__restric
  * Lane l reads ql word l (128 contiguous bytes across the warp) and the matching 4-byte qh word
  * via two u16 loads (every 210-byte block starts on an even address), decoding 4 low-nibble values
  * in quarter q_bit and 4 high-nibble values in quarter q_bit + 2 without reloading ql or qh. */
+template <bool EvictFirst>
 __global__ void __launch_bounds__(kWarps * 32, 8)
 matvec_dq_q6k_kernel(const unsigned char *__restrict__ w, const float *__restrict__ x,
-                     float *__restrict__ y, int rows, int blocks, int evict_first = 0) {
+                     float *__restrict__ y, int rows, int blocks) {
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31u);
     const int row = (int)blockIdx.x * kWarps + warp;
@@ -272,10 +274,9 @@ matvec_dq_q6k_kernel(const unsigned char *__restrict__ w, const float *__restric
     #pragma unroll 4
     for (int b = 0; b < blocks; ++b) {
         const unsigned char *blk = wrow + (size_t)b * kQ6kBlockBytes;
-        const bool ef = evict_first != 0;
-        const uint32_t vl = fifi_matvec::u32_align2_opt(blk + 4 * lane, ef);
+        const uint32_t vl = fifi_matvec::u32_align2_opt(blk + 4 * lane, EvictFirst);
         const uint32_t vh =
-            fifi_matvec::u32_align2_opt(blk + 128 + 32 * half + 4 * word, ef) >> qh_shift;
+            fifi_matvec::u32_align2_opt(blk + 128 + 32 * half + 4 * word, EvictFirst) >> qh_shift;
         const float d = half_at(blk + 208);
         const float ds0 = d * (float)(signed char)blk[sc_off];
         const float ds1 = d * (float)(signed char)blk[sc_off + 4];
@@ -297,9 +298,10 @@ matvec_dq_q6k_kernel(const unsigned char *__restrict__ w, const float *__restric
 /* Q8_0 decode dq matvec: 8 lanes per 34-byte block (4 blocks/warp, 128 values/pass), 1 row/warp.
  * Each lane reads 4 contiguous int8 quants via two u16 loads (zero warp divergence across block
  * parity) and one aligned float4 activation vector. */
+template <bool EvictFirst>
 __global__ void __launch_bounds__(kWarps * 32, 8)
 matvec_dq_q80_kernel(const unsigned char *__restrict__ w, const float *__restrict__ x,
-                     float *__restrict__ y, int rows, int w_blocks, int evict_first = 0) {
+                     float *__restrict__ y, int rows, int w_blocks) {
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31u);
     const int row = (int)blockIdx.x * kWarps + warp;
@@ -314,7 +316,7 @@ matvec_dq_q80_kernel(const unsigned char *__restrict__ w, const float *__restric
     #pragma unroll 4
     for (int b = blk_in_warp; b < w_blocks; b += 4) {
         const unsigned char *wb = wrow + (size_t)b * kQ80BlockBytes;
-        const uint32_t v = fifi_matvec::u32_align2_opt(wb + 2 + 4 * sub, evict_first != 0) ^ 0x80808080u;
+        const uint32_t v = fifi_matvec::u32_align2_opt(wb + 2 + 4 * sub, EvictFirst) ^ 0x80808080u;
         const float d = half_at(wb);
         const float4 xv = *reinterpret_cast<const float4 *>(x + (size_t)b * 32 + 4 * sub);
         acc = fmaf(d, dot4_s8(v, xv), acc);
@@ -370,11 +372,10 @@ __device__ __forceinline__ void store_cols(float (&acc)[R][N], float *y, int row
     }
 }
 
-template <int N, int R = 1>
+template <int N, int R = 1, bool EvictFirst = false>
 __global__ void __launch_bounds__(kWarps * 32, (R == 2 ? 3 : 4))
 matvec_dq_q4k_cols_kernel(const unsigned char *__restrict__ w, const float *__restrict__ x,
-                          float *__restrict__ y, int rows, int blocks, int y_ld,
-                          int evict_first = 0) {
+                          float *__restrict__ y, int rows, int blocks, int y_ld) {
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31u);
     const int row = ((int)blockIdx.x * kWarps + warp) * R;
@@ -398,7 +399,7 @@ matvec_dq_q4k_cols_kernel(const unsigned char *__restrict__ w, const float *__re
             const int wr = row + r < rows ? row + r : row;
             const unsigned char *blk = w + ((size_t)wr * blocks + b) * kQ4kBlockBytes;
             const uint4 qs = fifi_matvec::ld_u4_opt(
-                reinterpret_cast<const uint4 *>(blk + 16 + 16 * tid), evict_first != 0);
+                reinterpret_cast<const uint4 *>(blk + 16 + 16 * tid), EvictFirst);
             qv[r][0] = qs.x;
             qv[r][1] = qs.y;
             qv[r][2] = qs.z;
@@ -440,11 +441,10 @@ matvec_dq_q4k_cols_kernel(const unsigned char *__restrict__ w, const float *__re
     store_cols(acc, y, row, rows, y_ld, lane);
 }
 
-template <int N>
+template <int N, bool EvictFirst = false>
 __global__ void __launch_bounds__(kWarps * 32, 4)
 matvec_dq_q5k_cols_kernel(const unsigned char *__restrict__ w, const float *__restrict__ x,
-                          float *__restrict__ y, int rows, int blocks, int y_ld,
-                          int evict_first = 0) {
+                          float *__restrict__ y, int rows, int blocks, int y_ld) {
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31u);
     const int row = (int)blockIdx.x * kWarps + warp;
@@ -469,7 +469,7 @@ matvec_dq_q5k_cols_kernel(const unsigned char *__restrict__ w, const float *__re
     for (int b = sb_in_warp; b < blocks; b += 2) {
         const unsigned char *blk = wrow + (size_t)b * kQ5kBlockBytes;
         const uint2 qs = fifi_matvec::ld_u2_opt(
-            reinterpret_cast<const uint2 *>(blk + 48 + 8 * tid), evict_first != 0);
+            reinterpret_cast<const uint2 *>(blk + 48 + 8 * tid), EvictFirst);
         const uint2 qh = *reinterpret_cast<const uint2 *>(blk + 16 + 8 * pair);
         const uint32_t h0 = qh.x >> bit0;
         const uint32_t h1 = qh.y >> bit0;
@@ -511,11 +511,10 @@ matvec_dq_q5k_cols_kernel(const unsigned char *__restrict__ w, const float *__re
     }
 }
 
-template <int N, int R = 1>
+template <int N, int R = 1, bool EvictFirst = false>
 __global__ void __launch_bounds__(kWarps * 32, (R == 2 ? 3 : 4))
 matvec_dq_q6k_cols_kernel(const unsigned char *__restrict__ w, const float *__restrict__ x,
-                          float *__restrict__ y, int rows, int blocks, int y_ld,
-                          int evict_first = 0) {
+                          float *__restrict__ y, int rows, int blocks, int y_ld) {
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31u);
     const int row = ((int)blockIdx.x * kWarps + warp) * R;
@@ -539,10 +538,9 @@ matvec_dq_q6k_cols_kernel(const unsigned char *__restrict__ w, const float *__re
             // Reuse the last live row for an odd tail; never form an out-of-range block.
             const int wr = row + r < rows ? row + r : row;
             const unsigned char *blk = w + ((size_t)wr * blocks + b) * kQ6kBlockBytes;
-            const bool ef = evict_first != 0;
-            const uint32_t vl = fifi_matvec::u32_align2_opt(blk + 4 * lane, ef);
+            const uint32_t vl = fifi_matvec::u32_align2_opt(blk + 4 * lane, EvictFirst);
             const uint32_t vh =
-                fifi_matvec::u32_align2_opt(blk + 128 + 32 * half + 4 * word, ef) >> qh_shift;
+                fifi_matvec::u32_align2_opt(blk + 128 + 32 * half + 4 * word, EvictFirst) >> qh_shift;
             const float d = half_at(blk + 208);
             ds0[r] = d * (float)(signed char)blk[sc_off];
             ds1[r] = d * (float)(signed char)blk[sc_off + 4];
@@ -565,11 +563,10 @@ matvec_dq_q6k_cols_kernel(const unsigned char *__restrict__ w, const float *__re
     store_cols(acc, y, row, rows, y_ld, lane);
 }
 
-template <int N>
+template <int N, bool EvictFirst = false>
 __global__ void __launch_bounds__(kWarps * 32, 4)
 matvec_dq_q80_cols_kernel(const unsigned char *__restrict__ w, const float *__restrict__ x,
-                          float *__restrict__ y, int rows, int w_blocks, int y_ld,
-                          int evict_first = 0) {
+                          float *__restrict__ y, int rows, int w_blocks, int y_ld) {
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31u);
     const int row = (int)blockIdx.x * kWarps + warp;
@@ -588,7 +585,7 @@ matvec_dq_q80_cols_kernel(const unsigned char *__restrict__ w, const float *__re
     }
     for (int b = blk_in_warp; b < w_blocks; b += 4) {
         const unsigned char *wb = wrow + (size_t)b * kQ80BlockBytes;
-        const uint32_t v = fifi_matvec::u32_align2_opt(wb + 2 + 4 * sub, evict_first != 0) ^ 0x80808080u;
+        const uint32_t v = fifi_matvec::u32_align2_opt(wb + 2 + 4 * sub, EvictFirst) ^ 0x80808080u;
         const float d = half_at(wb);
         const size_t bx = (size_t)b * 32 + 4 * sub;
         #pragma unroll
@@ -612,29 +609,39 @@ matvec_dq_q80_cols_kernel(const unsigned char *__restrict__ w, const float *__re
     }
 }
 
-template <int N, bool Pair>
+template <int N, bool Pair, bool EvictFirst>
 void launch_cols_n(int type, const unsigned char *w, const float *x, float *y, int k, int rows,
-                   int y_ld, cudaStream_t stream, int evict_first) {
+                   int y_ld, cudaStream_t stream) {
     constexpr int q4_rows = Pair ? 2 : 1;
     constexpr int q6_rows = Pair && N >= 7 ? 2 : 1;
     const unsigned int grid = (unsigned int)(((size_t)rows + kWarps - 1) / kWarps);
     const unsigned int paired_grid = (grid + 1) / 2;
     const int blocks = k / kQK;
     if (type == INFERENCE_CUDA_TYPE_Q4_K) {
-        matvec_dq_q4k_cols_kernel<N, q4_rows>
+        matvec_dq_q4k_cols_kernel<N, q4_rows, EvictFirst>
             <<<q4_rows == 2 ? paired_grid : grid, kWarps * 32, 0, stream>>>(
-                w, x, y, rows, blocks, y_ld, evict_first);
+                w, x, y, rows, blocks, y_ld);
     } else if (type == INFERENCE_CUDA_TYPE_Q5_K) {
-        matvec_dq_q5k_cols_kernel<N><<<grid, kWarps * 32, 0, stream>>>(
-            w, x, y, rows, blocks, y_ld, evict_first);
+        matvec_dq_q5k_cols_kernel<N, EvictFirst><<<grid, kWarps * 32, 0, stream>>>(
+            w, x, y, rows, blocks, y_ld);
     } else if (type == INFERENCE_CUDA_TYPE_Q6_K) {
-        matvec_dq_q6k_cols_kernel<N, q6_rows>
+        matvec_dq_q6k_cols_kernel<N, q6_rows, EvictFirst>
             <<<q6_rows == 2 ? paired_grid : grid, kWarps * 32, 0, stream>>>(
-                w, x, y, rows, blocks, y_ld, evict_first);
+                w, x, y, rows, blocks, y_ld);
     } else {
         const int w_blocks = k / 32;
-        matvec_dq_q80_cols_kernel<N>
-            <<<grid, kWarps * 32, 0, stream>>>(w, x, y, rows, w_blocks, y_ld, evict_first);
+        matvec_dq_q80_cols_kernel<N, EvictFirst>
+            <<<grid, kWarps * 32, 0, stream>>>(w, x, y, rows, w_blocks, y_ld);
+    }
+}
+
+template <int N, bool Pair>
+void launch_cols_n(int type, const unsigned char *w, const float *x, float *y, int k, int rows,
+                   int y_ld, cudaStream_t stream, bool evict_first) {
+    if (evict_first) {
+        launch_cols_n<N, Pair, true>(type, w, x, y, k, rows, y_ld, stream);
+    } else {
+        launch_cols_n<N, Pair, false>(type, w, x, y, k, rows, y_ld, stream);
     }
 }
 
@@ -679,24 +686,49 @@ extern "C" int inference_cuda_matvec_dq_launch(const inference_cuda_matvec_dq_ar
         const unsigned char *w = (const unsigned char *)args->w;
         const float *x = (const float *)args->x;
         cudaStream_t cu_stream = (cudaStream_t)stream;
-        const int evict_first = fifi_matvec::matvec_weight_evict_first_enabled() ? 1 : 0;
+        const bool evict_first = fifi_matvec::matvec_weight_evict_first_enabled();
         if (q4k) {
             const unsigned int grid =
                 (unsigned int)(((size_t)rows + 2 * kWarps - 1) / (2 * kWarps));
-            matvec_dq_q4k_kernel<<<grid, kWarps * 32, 0, cu_stream>>>(w, x, args->y, rows,
-                                                                      (int)blocks, evict_first);
+            if (evict_first) {
+                matvec_dq_q4k_kernel<true><<<grid, kWarps * 32, 0, cu_stream>>>(w, x, args->y, rows,
+                                                                                (int)blocks);
+            } else {
+                matvec_dq_q4k_kernel<false><<<grid, kWarps * 32, 0, cu_stream>>>(w, x, args->y, rows,
+                                                                                 (int)blocks);
+            }
         } else {
             const unsigned int grid = (unsigned int)(((size_t)rows + kWarps - 1) / kWarps);
             if (q5k) {
-                matvec_dq_q5k_kernel<<<grid, kWarps * 32, 0, cu_stream>>>(w, x, args->y, rows,
-                                                                          (int)blocks, evict_first);
+                if (evict_first) {
+                    matvec_dq_q5k_kernel<true><<<grid, kWarps * 32, 0, cu_stream>>>(w, x, args->y,
+                                                                                    rows,
+                                                                                    (int)blocks);
+                } else {
+                    matvec_dq_q5k_kernel<false><<<grid, kWarps * 32, 0, cu_stream>>>(w, x, args->y,
+                                                                                     rows,
+                                                                                     (int)blocks);
+                }
             } else if (q6k) {
-                matvec_dq_q6k_kernel<<<grid, kWarps * 32, 0, cu_stream>>>(w, x, args->y, rows,
-                                                                          (int)blocks, evict_first);
+                if (evict_first) {
+                    matvec_dq_q6k_kernel<true><<<grid, kWarps * 32, 0, cu_stream>>>(w, x, args->y,
+                                                                                    rows,
+                                                                                    (int)blocks);
+                } else {
+                    matvec_dq_q6k_kernel<false><<<grid, kWarps * 32, 0, cu_stream>>>(w, x, args->y,
+                                                                                     rows,
+                                                                                     (int)blocks);
+                }
             } else {
                 const int w_blocks = k / 32;
-                matvec_dq_q80_kernel<<<grid, kWarps * 32, 0, cu_stream>>>(w, x, args->y, rows,
-                                                                          w_blocks, evict_first);
+                if (evict_first) {
+                    matvec_dq_q80_kernel<true><<<grid, kWarps * 32, 0, cu_stream>>>(w, x, args->y,
+                                                                                    rows, w_blocks);
+                } else {
+                    matvec_dq_q80_kernel<false><<<grid, kWarps * 32, 0, cu_stream>>>(w, x, args->y,
+                                                                                     rows,
+                                                                                     w_blocks);
+                }
             }
         }
         Failure failure;
@@ -749,7 +781,7 @@ static int launch_cols(const inference_cuda_matvec_dq_cols_args *args, void *str
         const unsigned char *w = (const unsigned char *)args->w;
         const float *x = (const float *)args->x;
         cudaStream_t cu_stream = (cudaStream_t)stream;
-        const int evict_first = fifi_matvec::matvec_weight_evict_first_enabled() ? 1 : 0;
+        const bool evict_first = fifi_matvec::matvec_weight_evict_first_enabled();
         switch (ncols) {
             case 2:
                 launch_cols_n<2, Pair>(args->type, w, x, args->y, k, rows, y_ld, cu_stream, evict_first);
