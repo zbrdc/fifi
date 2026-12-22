@@ -174,6 +174,7 @@ pub(crate) struct MetalDerivedSlot {
     prefill_ex_v: Option<DeviceBuffer>,
     prefill_cap_rows: usize,
     prefill_drv_splits: usize,
+    prefill_ex_splits: usize,
     status: DeviceBuffer,
     charged_bytes: usize,
     _charge: Charge,
@@ -378,6 +379,7 @@ impl MetalDerivedSlot {
             prefill_ex_v: None,
             prefill_cap_rows: 0,
             prefill_drv_splits: 0,
+            prefill_ex_splits: 0,
             status: ctx.upload(&0u32.to_le_bytes())?,
             charged_bytes: charge_bytes,
             _charge: charge,
@@ -394,18 +396,27 @@ impl MetalDerivedSlot {
         }
         let drv_splits = auto_splits_batched(
             self.gpu_units,
-            1,
+            m_rows,
             self.hkv,
             self.gqa,
             self.cfg.chunk_rows,
             self.cfg.tile_g,
             MAX_SPLITS,
         );
-        if m_rows <= self.prefill_cap_rows && drv_splits <= self.prefill_drv_splits {
+        let ex_splits = auto_exact_splits(
+            self.gpu_units,
+            m_rows.saturating_mul(self.hkv),
+            MAX_EXACT_SPLITS,
+        );
+        if m_rows <= self.prefill_cap_rows
+            && drv_splits <= self.prefill_drv_splits
+            && ex_splits <= self.prefill_ex_splits
+        {
             return Ok(());
         }
         let cap = self.prefill_cap_rows.max(m_rows);
         let ds = self.prefill_drv_splits.max(drv_splits);
+        let es = self.prefill_ex_splits.max(ex_splits);
         let d_ml = cap
             .checked_mul(self.hkv)
             .and_then(|v| v.checked_mul(self.gqa))
@@ -418,7 +429,7 @@ impl MetalDerivedSlot {
         let e_ml = cap
             .checked_mul(self.hkv)
             .and_then(|v| v.checked_mul(self.gqa))
-            .and_then(|v| v.checked_mul(self.exact_splits))
+            .and_then(|v| v.checked_mul(es))
             .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| bad("prefill ex ml bytes overflow"))?;
         let e_v = e_ml
@@ -472,6 +483,7 @@ impl MetalDerivedSlot {
         self.prefill_ex_v = Some(prefill_ex_v);
         self.prefill_cap_rows = cap;
         self.prefill_drv_splits = ds;
+        self.prefill_ex_splits = es;
         self.charged_bytes = next_total;
         self._charge = next_charge;
         Ok(())
@@ -974,7 +986,7 @@ impl MetalDerivedSlot {
                 cache_rows,
                 sink_exact: self.cfg.sink_exact,
                 sealed_rows: self.sealed_rows(),
-                n_splits: self.exact_splits,
+                n_splits: ex_splits,
                 ring_mode: self.cfg.ring_mode,
                 p0,
                 m_rows: 1,
@@ -1088,19 +1100,26 @@ impl MetalDerivedSlot {
         }
         let drv_splits = auto_splits_batched(
             self.gpu_units,
-            1,
+            m_rows,
             self.hkv,
             self.gqa,
             self.cfg.chunk_rows,
             self.cfg.tile_g,
             MAX_SPLITS,
-        );
-        if drv_splits > self.prefill_drv_splits {
-            return Err(bad("prefill drv_splits exceeds allocated scratch"));
+        )
+        .min(self.prefill_drv_splits);
+        let ex_splits = auto_exact_splits(
+            self.gpu_units,
+            m_rows.saturating_mul(self.hkv),
+            MAX_EXACT_SPLITS,
+        )
+        .min(self.prefill_ex_splits);
+        if drv_splits == 0 || ex_splits == 0 {
+            return Err(bad("prefill scratch splits not initialized"));
         }
         let d_ml = m_rows * self.hkv * self.gqa * drv_splits * 4;
         let d_v = d_ml * self.hd;
-        let e_ml = m_rows * self.hkv * self.gqa * self.exact_splits * 4;
+        let e_ml = m_rows * self.hkv * self.gqa * ex_splits * 4;
         let e_v = e_ml * self.hd;
         let dm = self
             .prefill_drv_m
@@ -1186,7 +1205,7 @@ impl MetalDerivedSlot {
                 cache_rows,
                 sink_exact: self.cfg.sink_exact,
                 sealed_rows: self.sealed_rows(),
-                n_splits: self.exact_splits,
+                n_splits: ex_splits,
                 ring_mode: self.cfg.ring_mode,
                 p0: p0_i32,
                 m_rows,
@@ -1209,7 +1228,7 @@ impl MetalDerivedSlot {
                 gqa_group: self.gqa,
                 n_pages: 1,
                 n_splits: drv_splits,
-                exact_splits: self.exact_splits,
+                exact_splits: ex_splits,
                 head_base: 0,
                 ld,
                 n_kv_head: self.hkv,
