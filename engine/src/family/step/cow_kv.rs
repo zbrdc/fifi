@@ -6794,15 +6794,19 @@ mod tests {
                 .collect()
         };
 
-        let dummy_kv_buf = ctx.allocate(STEP_PARAMS_BYTES).expect("dummy kv");
-        let dummy_r = dummy_kv_buf.range(0, STEP_PARAMS_BYTES).expect("dummy r");
+        let dummy_kv_buf = ctx.allocate(5 * STEP_PARAMS_BYTES).expect("dummy kv");
+        let dummy_r = |i: usize| {
+            dummy_kv_buf
+                .range(i * STEP_PARAMS_BYTES, STEP_PARAMS_BYTES)
+                .expect("dummy r")
+        };
         let dummy_kv = ctx
             .kv_rows(&[KvRow {
-                k_codes: dummy_r,
-                k_scales: dummy_r,
-                v_codes: dummy_r,
-                v_scales: dummy_r,
-                step: dummy_r,
+                k_codes: dummy_r(0),
+                k_scales: dummy_r(1),
+                v_codes: dummy_r(2),
+                v_scales: dummy_r(3),
+                step: dummy_r(4),
                 cells: 1,
             }])
             .expect("dummy kv_rows");
