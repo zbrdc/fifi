@@ -3927,7 +3927,14 @@ impl CompactedExpertStore {
                     .ok()
                     .map(|r_dst| (r_dst, rb))
             });
-            let enqueue_res = stage.enqueue_packed_expert(ctx, copy_stream, dsts, slices, trailing, shared_cost.as_ref());
+            let enqueue_res = stage.enqueue_packed_expert(
+                ctx,
+                copy_stream,
+                dsts,
+                slices,
+                trailing,
+                shared_cost.as_ref(),
+            );
             let enqueue_res = Self::finish_triple_vmm_leases(
                 ctx,
                 copy_stream,
@@ -4048,7 +4055,13 @@ impl CompactedExpertStore {
                 slot_row_dev.write_at(copy_stream, 0, &row_bytes)
             } else if row_bytes.len() <= stage.ring_slot_bytes() {
                 slot_row_dev.range(0, row_bytes.len()).and_then(|dst| {
-                    stage.enqueue_from_host_slice(ctx, copy_stream, dst, &row_bytes, shared_cost.as_ref())
+                    stage.enqueue_from_host_slice(
+                        ctx,
+                        copy_stream,
+                        dst,
+                        &row_bytes,
+                        shared_cost.as_ref(),
+                    )
                 })
             } else {
                 slot_row_dev.write_at(copy_stream, 0, &row_bytes)
