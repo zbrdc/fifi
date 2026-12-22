@@ -1072,8 +1072,8 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                     }
                 }
             } else if (direct4) {
-                const uint32_t kw0 = ld_u32_stream(kr0 + lane, a.l2_evict_first);
-                const uint32_t kw1 = ld_u32_stream(kr1 + lane, a.l2_evict_first);
+                const uint32_t kw0 = ld_u32_stream<kEvictFirst>(kr0 + lane);
+                const uint32_t kw1 = ld_u32_stream<kEvictFirst>(kr1 + lane);
 #pragma unroll
                 for (int s = 0; s < kStepsMax; ++s) {
                     const int c = s * kWarp + lane;
@@ -1227,8 +1227,8 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                     }
                 }
             } else if (direct4) {
-                const uint32_t vw0 = ld_u32_stream(vr0 + lane, a.l2_evict_first);
-                const uint32_t vw1 = ld_u32_stream(vr1 + lane, a.l2_evict_first);
+                const uint32_t vw0 = ld_u32_stream<kEvictFirst>(vr0 + lane);
+                const uint32_t vw1 = ld_u32_stream<kEvictFirst>(vr1 + lane);
 #pragma unroll
                 for (int s = 0; s < kStepsMax; ++s) {
                     const int sh = s << 2;
@@ -1326,7 +1326,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                     }
                 }
             } else if (direct4) {
-                const uint32_t kw = ld_u32_stream(kr + lane, a.l2_evict_first);
+                const uint32_t kw = ld_u32_stream<kEvictFirst>(kr + lane);
 #pragma unroll
                 for (int s = 0; s < kStepsMax; ++s) {
                     const int c = s * kWarp + lane;
@@ -1397,7 +1397,7 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                     }
                 }
             } else if (direct4) {
-                const uint32_t vw = ld_u32_stream(vr + lane, a.l2_evict_first);
+                const uint32_t vw = ld_u32_stream<kEvictFirst>(vr + lane);
 #pragma unroll
                 for (int s = 0; s < kStepsMax; ++s) {
                     const float uf = (float)((vw >> (s << 2)) & 0xfu);
