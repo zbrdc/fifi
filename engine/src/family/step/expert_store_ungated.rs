@@ -8,7 +8,10 @@
 //! ungated [`ExpertBank`] staging banks (saving one third of VRAM and host staging versus 3-stack
 //! banks by omitting the dummy gate stack).
 
-#![allow(dead_code, reason = "wired by NemoChonk LoopStep recipe in Slice 2C-3")]
+#![allow(
+    dead_code,
+    reason = "some helpers are only called on Linux native-cuda paths"
+)]
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -23,6 +26,7 @@ use crate::family::mem::layer_rung::{
 };
 use crate::family::mem::resource_ledger::{
     ExpertResidencyLedgerInput, ResourceLedger, ResourceOwnerId, ResourceOwnerKind,
+    parse_tristate_switch, resolve_qualified_switch,
 };
 use crate::family::step::rows::{Rows, StepIo};
 use crate::kernels::cuda::resident::block_ops::BlockOp;
@@ -40,6 +44,9 @@ const RING_DEPTH: usize = 4;
 const RING_BATCH: usize = 4;
 const MAX_STAGE_SLOTS: usize = 64;
 const PINNED_FILL_CHUNK: usize = 64 << 20;
+/// Opt-in tri-state switch (`1`/`true`/`on`/`yes` enables zero-copy `cudaHostAllocMapped`
+/// expert stacks; unset/`0` keeps `HostPinned` DMA staging until RTX 3090 parity/bandwidth passes).
+pub(crate) const HOST_MAPPED_ENV: &str = "FIFI_UNGATED_HOST_MAPPED";
 
 /// Tensor names of one ungated 2-stack MoE layer.
 #[derive(Clone, Debug)]
@@ -66,6 +73,9 @@ pub(crate) struct UngatedStoreConfig {
     /// Host RAM budget passed to [`layer_rung::place`] for pinning cold layers (`0` keeps all
     /// non-resident layers on disk).
     pub(crate) host_budget_bytes: u64,
+    /// When `true`, pins cold layers via `upload_native_mapped` (`cudaHostAllocMapped` zero-copy
+    /// UVA) so `forward_layer` runs without per-layer `ids_dev.read_at` syncs or DMA staging.
+    pub(crate) host_mapped: bool,
     /// Finite `ClampedRelu2` tanh clamp (`<= 0.0` runs unclamped `relu2`).
     pub(crate) clamp: f32,
 }
@@ -152,6 +162,9 @@ pub(crate) struct UngatedScratch<'a> {
 
 enum LayerBacking {
     Resident([NativeWeight; 2]),
+    /// Read-only `cudaHostAllocMapped` stacks addressed directly by `matvec_expert` over PCIe
+    /// without per-layer `ids_dev.read_at` syncs, DMA staging banks, or `BTreeMap` remapping.
+    HostMapped([NativeWeight; 2]),
     /// Read-only after load; copied exclusively on `StagePool::copy_stream` (so sequential
     /// `copy_from_pinned` calls reuse the same stream and `UngatedExpertStore::drop` drains and
     /// clears `pending` via `complete` before dropping the buffers).
@@ -177,7 +190,7 @@ impl UngatedLayer {
             LayerBacking::Resident([up, down]) => {
                 (up.active_bytes() as u64).saturating_add(down.active_bytes() as u64)
             }
-            LayerBacking::HostPinned(_) | LayerBacking::Disk => 0,
+            LayerBacking::HostMapped(_) | LayerBacking::HostPinned(_) | LayerBacking::Disk => 0,
         }
     }
 }
@@ -548,6 +561,36 @@ fn upload_stack(
         .with_experts(Some(n_experts)))
 }
 
+fn upload_mapped_stack(
+    ctx: &CudaContext,
+    gguf: &GgufWeights,
+    name: &str,
+    n_rows_per_expert: usize,
+    k: usize,
+    n_experts: usize,
+) -> Result<NativeWeight, EngError> {
+    let qt = stack_quant_tensor(gguf, name, n_rows_per_expert, k, n_experts)?;
+    let mut read = |offset: usize, out: &mut [u8]| gguf.read_range(name, offset as u64, out);
+    Ok(ctx
+        .upload_native_mapped(qt, PINNED_FILL_CHUNK, &mut read)?
+        .with_experts(Some(n_experts)))
+}
+
+fn resolve_host_mapped(raw: Option<&str>) -> bool {
+    let env_override = match parse_tristate_switch(HOST_MAPPED_ENV, raw) {
+        Ok(val) => val,
+        Err(err) => {
+            tracing::warn!(
+                env = HOST_MAPPED_ENV,
+                error = %err.describe(),
+                "ungated_store: ignoring invalid switch override; keeping default"
+            );
+            None
+        }
+    };
+    resolve_qualified_switch(env_override, false)
+}
+
 fn dedup_sorted_valid_ids(raw_ids: &[i32], experts: usize) -> Vec<u16> {
     let mut out: Vec<u16> = raw_ids
         .iter()
@@ -599,7 +642,6 @@ impl UngatedExpertStore {
             ));
         }
         let mut layers = Vec::with_capacity(layer_names.len());
-        let mut cold_quants = Vec::new();
         let mut cold_bytes = Vec::new();
         let mut device_resident_bytes = 0u64;
         for (idx, names) in layer_names.iter().enumerate() {
@@ -645,7 +687,6 @@ impl UngatedExpertStore {
                         )));
                     }
                 }
-                cold_quants.push(quant);
                 cold_bytes.push(up_t.byte_len().saturating_add(down_t.byte_len()));
                 LayerBacking::Disk
             };
@@ -682,7 +723,78 @@ impl UngatedExpertStore {
                 .ok_or_else(|| {
                     EngError::MemoryPlan("ungated_store: down pinned bytes overflow".into())
                 })?;
-            let label = "ungated expert pinned layer";
+            let label = if cfg.host_mapped {
+                "ungated expert host-mapped layer"
+            } else {
+                "ungated expert pinned layer"
+            };
+            if cfg.host_mapped {
+                let layer_host_bytes = (up_bytes as u64)
+                    .checked_add(down_bytes as u64)
+                    .ok_or_else(|| {
+                        EngError::MemoryPlan("ungated_store: mapped layer bytes overflow".into())
+                    })?;
+                if let Ok(facts) = HostFacts::read(label, label)
+                    && let Err(err @ EngError::MemoryPlan(_)) =
+                        facts.admit_payload(layer_host_bytes, label)
+                {
+                    tracing::warn!(
+                        layer_idx,
+                        error = %err.describe(),
+                        "ungated_store: stopping host mapping after budget refusal; remaining layers stay on disk"
+                    );
+                    pinning_stopped = true;
+                    continue;
+                }
+                let up_w = match upload_mapped_stack(
+                    ctx,
+                    &gguf,
+                    &layer.names.up,
+                    cfg.inter,
+                    cfg.hidden,
+                    cfg.experts,
+                ) {
+                    Ok(buf) => buf,
+                    Err(err @ EngError::MemoryPlan(_)) => {
+                        tracing::warn!(
+                            layer_idx,
+                            error = %err.describe(),
+                            "ungated_store: stopping host mapping after budget refusal; remaining layers stay on disk"
+                        );
+                        pinning_stopped = true;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                let down_w = match upload_mapped_stack(
+                    ctx,
+                    &gguf,
+                    &layer.names.down,
+                    cfg.hidden,
+                    cfg.inter,
+                    cfg.experts,
+                ) {
+                    Ok(buf) => buf,
+                    Err(err @ EngError::MemoryPlan(_)) => {
+                        drop(up_w);
+                        tracing::warn!(
+                            layer_idx,
+                            error = %err.describe(),
+                            "ungated_store: stopping host mapping after budget refusal; remaining layers stay on disk"
+                        );
+                        pinning_stopped = true;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                release_tensor_page_cache(&gguf, &layer.names.up);
+                release_tensor_page_cache(&gguf, &layer.names.down);
+                host_pinned_expert_bytes = host_pinned_expert_bytes
+                    .saturating_add(up_w.buffer().host_mapped_bytes() as u64)
+                    .saturating_add(down_w.buffer().host_mapped_bytes() as u64);
+                layer.backing = LayerBacking::HostMapped([up_w, down_w]);
+                continue;
+            }
             let up_res = read_pinned_buf(ctx, up_bytes, PINNED_FILL_CHUNK, label, |off, dst| {
                 gguf.read_range(&layer.names.up, off, dst)
             });
@@ -725,22 +837,27 @@ impl UngatedExpertStore {
             layer.backing = LayerBacking::HostPinned([up_pin, down_pin]);
         }
 
+        let stage_quants: Vec<[GgufType; 2]> = layers
+            .iter()
+            .filter(|l| matches!(l.backing, LayerBacking::HostPinned(_) | LayerBacking::Disk))
+            .map(|l| l.quant)
+            .collect();
         let has_disk_layers = layers
             .iter()
             .any(|l| matches!(l.backing, LayerBacking::Disk));
-        let stages = if cold_quants.is_empty() {
+        let stages = if stage_quants.is_empty() {
             None
         } else {
             let base_geom = ExpertBankGeometry {
                 hidden: cfg.hidden,
                 inter: cfg.inter,
                 top_k: cfg.top_k,
-                quant: [GgufType::F32, cold_quants[0][0], cold_quants[0][1]],
+                quant: [GgufType::F32, stage_quants[0][0], stage_quants[0][1]],
             };
             Some(StagePool::new(
                 ctx,
                 base_geom,
-                &cold_quants,
+                &stage_quants,
                 cfg.stage_slots,
                 has_disk_layers,
             )?)
@@ -820,6 +937,29 @@ impl UngatedExpertStore {
             .count()
     }
 
+    pub(crate) fn host_mapped_enabled() -> bool {
+        match std::env::var_os(HOST_MAPPED_ENV) {
+            None => false,
+            Some(os) => match os.to_str() {
+                Some(s) => resolve_host_mapped(Some(s)),
+                None => {
+                    tracing::warn!(
+                        env = HOST_MAPPED_ENV,
+                        "ungated_store: ignoring non-UTF-8 switch override; keeping default"
+                    );
+                    false
+                }
+            },
+        }
+    }
+
+    pub(crate) fn host_mapped_layer_count(&self) -> usize {
+        self.layers
+            .iter()
+            .filter(|l| matches!(l.backing, LayerBacking::HostMapped(_)))
+            .count()
+    }
+
     pub(crate) fn host_pinned_layer_count(&self) -> usize {
         self.layers
             .iter()
@@ -886,8 +1026,9 @@ impl UngatedExpertStore {
 
     pub(crate) fn residency_summary(&self) -> String {
         format!(
-            "resident={} host_pinned={} disk={} total={} resident_bytes={} host_pinned_bytes={} staging_vram_bytes={} staging_ring_bytes={} stage_slots={}",
+            "resident={} host_mapped={} host_pinned={} disk={} total={} resident_bytes={} host_pinned_bytes={} staging_vram_bytes={} staging_ring_bytes={} stage_slots={}",
             self.resident_layer_count(),
+            self.host_mapped_layer_count(),
             self.host_pinned_layer_count(),
             self.disk_layer_count(),
             self.layers.len(),
@@ -952,7 +1093,7 @@ impl UngatedExpertStore {
 
         let layer = &mut self.layers[layer_idx];
         match &mut layer.backing {
-            LayerBacking::Resident([up_w, down_w]) => {
+            LayerBacking::Resident([up_w, down_w]) | LayerBacking::HostMapped([up_w, down_w]) => {
                 let up_ty = up_w.quant();
                 let down_ty = down_w.quant();
                 let up_len = cfg
@@ -1273,7 +1414,7 @@ fn stage_layer_chunk(
             disk_stage_calls.set(disk_stage_calls.get().saturating_add(1));
             out
         }
-        LayerBacking::Resident(_) => unreachable!(),
+        LayerBacking::Resident(_) | LayerBacking::HostMapped(_) => unreachable!(),
     };
     dma_bytes.set(dma_bytes.get().saturating_add(bytes));
     Ok(idx)
@@ -1384,6 +1525,7 @@ mod tests {
             stage_slots: 8,
             resident_layers: 0,
             host_budget_bytes: 0,
+            host_mapped: false,
             clamp: 16.0,
         };
         assert!(base.validate().is_ok());
@@ -1486,5 +1628,17 @@ mod tests {
         );
         assert_eq!(plan_host_pinned_layers(&[100], ring + 99), vec![false]);
         assert_eq!(plan_host_pinned_layers(&[100], ring + 100), vec![true]);
+    }
+
+    #[test]
+    fn resolve_host_mapped_defaults_off_and_honors_tristate() {
+        assert!(!resolve_host_mapped(None));
+        assert!(!resolve_host_mapped(Some("auto")));
+        assert!(!resolve_host_mapped(Some("0")));
+        assert!(!resolve_host_mapped(Some("false")));
+        assert!(resolve_host_mapped(Some("1")));
+        assert!(resolve_host_mapped(Some("true")));
+        assert!(resolve_host_mapped(Some("on")));
+        assert!(!resolve_host_mapped(Some("bogus")));
     }
 }

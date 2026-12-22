@@ -582,6 +582,7 @@ impl CudaStep {
             stage_slots,
             resident_layers,
             host_budget_bytes,
+            host_mapped: UngatedExpertStore::host_mapped_enabled(),
             clamp: ACTIVATION_CLAMP,
         };
         let mut experts = UngatedExpertStore::from_gguf(&ctx, Arc::clone(&gguf), &moe_names, cfg)?;
