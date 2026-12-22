@@ -2504,8 +2504,8 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
       } else {
         const uint kbit = sm.k_warp_base[warp] + bk_ex;
         const uint vbit = sm.v_warp_base[warp] + bv_ex;
-        sm.meta_k[tid] = (kbit << 4u) | bk_my;
-        sm.meta_v[tid] = (vbit << 4u) | bv_my;
+        sm.meta_k[tid] = pack_code_meta(kbit, bk_my);
+        sm.meta_v[tid] = pack_code_meta(vbit, bv_my);
         if (bk_my != 0u) {
           atomic_fetch_max_explicit(&sm.k_active_s, tid + 1u, memory_order_relaxed);
         }
@@ -2546,16 +2546,9 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
     const uint v_active = atomic_load_explicit(&sm.v_active_s, memory_order_relaxed);
     const uint k_all_b4 = atomic_load_explicit(&sm.k_all_b4_s, memory_order_relaxed);
     const uint v_all_b4 = atomic_load_explicit(&sm.v_all_b4_s, memory_order_relaxed);
-    const uint v_gain_word = (v_active == 0u) ? 0u : ((v_active + 31u) / 32u);
+    const uint v_gain_word = p.v_row_words - 1u;
     const bool k_fast4 = (k_all_b4 != 0u && k_active == D && p.k_row_words == 16u);
     const bool v_fast4 = (v_all_b4 != 0u && v_active == D && v_gain_word == 16u && p.v_row_words >= 17u);
-    if (v_active > 0u) {
-      uint cv = 0u;
-      for (uint w = 0u; w < kSteps; ++w) cv += sm.v_warp_sum[w];
-      if (((cv + 31u) >> 5u) + 1u > p.v_row_words) {
-        bad = 1;
-      }
-    }
 
     // Phase 0: w_k[16][128] = Q[16][128] @ K_inv8[128][128] (two 8-query char4 passes, reading
     // K_inv8 ONCE per 8 queries) + scale by k_aux[c] * p.scale + q_bias[t].
@@ -2617,6 +2610,7 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
       sm.l_cur[t] = 0.0f;
       sm.pg_cur[t] = 0.0f;
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = tid; i < QT * D; i += kThreads) {
       const uint t = i >> 7u;
       const uint c = i & 127u;
