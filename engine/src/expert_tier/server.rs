@@ -268,22 +268,33 @@ impl LayerServer {
             return Err(ServeError::BadRequest("regions must be nonempty".into()));
         }
         let last_expert = locator.experts() - 1;
+        let mut need_by_shard: Vec<Option<(usize, usize)>> = vec![None; regions.len()];
         for layer in 0..locator.layers() {
             let shard = locator.shard(layer).map_err(ServeError::Locator)?;
-            let region = regions.get(shard).ok_or_else(|| {
-                ServeError::BadRequest(format!(
+            if shard >= regions.len() {
+                return Err(ServeError::BadRequest(format!(
                     "dense layer {layer} requires shard index {shard}, but only {} region(s) were supplied",
                     regions.len()
-                ))
-            })?;
+                )));
+            }
             let ranges = locator
                 .ranges(layer, last_expert)
                 .map_err(ServeError::Locator)?;
             let need = ranges.gate.end.max(ranges.up.end).max(ranges.down.end);
-            if region.bytes().len() < need {
+            match &mut need_by_shard[shard] {
+                Some((_, cur)) => *cur = (*cur).max(need),
+                slot @ None => *slot = Some((layer, need)),
+            }
+        }
+        // Check each referenced shard's byte length once before spawning the worker thread.
+        for (shard, entry) in need_by_shard.into_iter().enumerate() {
+            let Some((layer, need)) = entry else {
+                continue;
+            };
+            let len = regions[shard].bytes().len();
+            if len < need {
                 return Err(ServeError::BadRequest(format!(
-                    "dense layer {layer} shard index {shard} region is {} B, needs at least {need} B",
-                    region.bytes().len()
+                    "dense layer {layer} shard index {shard} region is {len} B, needs at least {need} B"
                 )));
             }
         }

@@ -572,6 +572,8 @@ fn a_worker_panic_answers_worker_lost_and_the_next_request_is_served() {
     let pool = CpuPool::new(2, SHAPE).unwrap();
     let (port, inner) = MockPort::new(row.clone());
     let server = LayerServer::spawn(port, locate(&bytes), region, pool, LONG).unwrap();
+    // Exclude spawn_shards' upfront shard-bounds check so call 4 is request 2's worker call.
+    calls.store(0, Ordering::Relaxed);
     server.arm();
     for seq in 1..=3u64 {
         inner.publish(request(seq, 0, &[3], &[0.5]));
@@ -682,6 +684,8 @@ fn server_refuses_a_bad_request_with_an_error_answer() {
     let pool = CpuPool::new(2, SHAPE).unwrap();
     let (port, inner) = MockPort::new(row.clone());
     let server = LayerServer::spawn(port, locate(&bytes), region, pool, LONG).unwrap();
+    // Exclude spawn_shards' upfront shard-bounds check; assert no refusal starts a job.
+    calls.store(0, Ordering::Relaxed);
     let cases = [
         ("count 0", 1, Vec::new(), Vec::new(), false),
         (
