@@ -785,9 +785,12 @@ struct Shared {
     legacy_base_load: Option<LoadIdentity>,
     /// Filesystem- and core-bounded concurrent `ObjectWriter::finish_batched` limit for saves.
     finish_max_workers: usize,
+    /// True when the backing cache directory resides on Linux `btrfs`.
+    is_btrfs: bool,
     /// Platform-, filesystem-, and calibration-bounded parallel read worker cap (`12` Apple,
-    /// `8` Linux `btrfs` or healthy measured `>= 2.5 GB/s` NVMe, `4` elsewhere).
-    read_max_workers: usize,
+    /// `8` Linux `btrfs` or healthy measured `>= 2.5 GB/s` NVMe, `4` elsewhere). Updated
+    /// dynamically when live restore telemetry crosses `FAST_NVME_READ_FLOOR_BPS` or degrades.
+    read_max_workers: AtomicUsize,
     state: Mutex<State>,
     /// Lazy bounded extra read rings for solo full-pool restores (`<= 64.03 MiB` Apple,
     /// `<= 32.02 MiB` Linux `btrfs` or healthy measured `>= 2.5 GB/s` NVMe, `0` elsewhere).
@@ -2530,7 +2533,8 @@ impl KvDisk {
             base_load: load.clone(),
             legacy_base_load: legacy.cloned(),
             finish_max_workers,
-            read_max_workers,
+            is_btrfs,
+            read_max_workers: AtomicUsize::new(read_max_workers),
             state: Mutex::new(state),
             extra_read_rings: Mutex::new(ExtraReadRingPool::default()),
         });
@@ -2775,7 +2779,19 @@ impl KvDisk {
     ) {
         #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         {
-            if self.synthetic_probe || !read_bps.is_finite() || read_bps < WRITE_RATE_FLOOR {
+            if !read_bps.is_finite() || read_bps < WRITE_RATE_FLOOR {
+                return;
+            }
+            let effective_bps = (!self.is_runtime_degraded()).then_some(read_bps);
+            let next_limit = read_worker_limit(
+                cfg!(target_vendor = "apple"),
+                self.shared.is_btrfs,
+                effective_bps,
+            );
+            self.shared
+                .read_max_workers
+                .store(next_limit, Ordering::Relaxed);
+            if self.synthetic_probe {
                 return;
             }
             let ttl = probe_cache_ttl_secs();
@@ -3766,13 +3782,15 @@ fn read_entry_into_slice(
     )
 }
 
-type PreparedRead = (
-    disk_store::Manifest,
-    Vec<(usize, u64, u64)>,
-    Vec<Vec<(usize, u64, u64)>>,
-    u64,
-    usize,
-);
+struct PreparedRead {
+    manifest: disk_store::Manifest,
+    logical: Vec<(usize, u64, u64)>,
+    targets_by_dep: Vec<Vec<(usize, u64, u64)>>,
+    total_bytes: u64,
+    allow_page_cache: bool,
+    target: usize,
+    max_workers: usize,
+}
 
 fn prepare_read_plan(
     shared: &Shared,
@@ -3841,19 +3859,34 @@ fn prepare_read_plan(
         targets_by_dep[dep_idx].push((obj_idx, byte_offset, byte_length));
     }
     let total_bytes: u64 = deps.iter().map(|dep| dep.file_bytes).sum();
+    let allow_page_cache = resolve_buffered_read_for_entry(total_bytes)?;
     let env_override = std::env::var("FIFI_KV_DISK_READ_WORKERS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok());
     let cores = std::thread::available_parallelism().map_or(READ_WORKERS, NonZeroUsize::get);
+    let max_workers = read_worker_cap_for_mode(
+        cfg!(target_vendor = "apple"),
+        shared.is_btrfs,
+        allow_page_cache,
+        shared.read_max_workers.load(Ordering::Relaxed),
+    );
     let target = read_worker_target(
         rings_len,
         deps.len(),
         total_bytes,
         env_override,
         cores,
-        shared.read_max_workers,
+        max_workers,
     );
-    Ok((manifest, logical, targets_by_dep, total_bytes, target))
+    Ok(PreparedRead {
+        manifest,
+        logical,
+        targets_by_dep,
+        total_bytes,
+        allow_page_cache,
+        target,
+        max_workers,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3868,14 +3901,20 @@ fn read_inner_on(
     verified_objects: &mut Vec<H64>,
     corrupt_objects: &mut Vec<H64>,
 ) -> Result<(u64, usize), DiskMiss> {
-    let (manifest, _logical, targets_by_dep, total_bytes, target) =
-        prepare_read_plan(shared, rings.len(), candidate, prompt, object_bytes, cancel)?;
-    let allow_page_cache = resolve_buffered_read_for_entry(total_bytes)?;
+    let PreparedRead {
+        manifest,
+        logical: _logical,
+        targets_by_dep,
+        total_bytes,
+        allow_page_cache,
+        target,
+        max_workers,
+    } = prepare_read_plan(shared, rings.len(), candidate, prompt, object_bytes, cancel)?;
     let deps = &manifest.dependencies;
     let mut extra_guard = ExtraReadRingsGuard::acquire(
         &shared.extra_read_rings,
         target.saturating_sub(rings.len()),
-        shared.read_max_workers.saturating_sub(READ_WORKERS),
+        max_workers.saturating_sub(READ_WORKERS),
     );
     let extra_slice: &mut [ODirectRing] = &mut extra_guard.rings;
     let workers = target.min(rings.len() + extra_slice.len());
@@ -3985,7 +4024,15 @@ fn read_inner_on_slice(
     corrupt_objects: &mut Vec<H64>,
 ) -> Result<(u64, usize), DiskMiss> {
     let object_bytes = shape.object_bytes();
-    let (manifest, logical, _targets_by_dep, total_bytes, worker_target) = prepare_read_plan(
+    let PreparedRead {
+        manifest,
+        logical,
+        targets_by_dep: _targets_by_dep,
+        total_bytes,
+        allow_page_cache,
+        target: worker_target,
+        max_workers,
+    } = prepare_read_plan(
         shared,
         rings.len(),
         candidate,
@@ -3993,7 +4040,6 @@ fn read_inner_on_slice(
         &object_bytes,
         cancel,
     )?;
-    let allow_page_cache = resolve_buffered_read_for_entry(total_bytes)?;
     let deps = &manifest.dependencies;
     let mut run_spans: Vec<(usize, usize, usize, u64)> = Vec::new();
     for (obj_idx, &(dep_idx, obj_dep_offset, _)) in logical.iter().enumerate() {
@@ -4049,7 +4095,7 @@ fn read_inner_on_slice(
     let mut extra_guard = ExtraReadRingsGuard::acquire(
         &shared.extra_read_rings,
         worker_target.saturating_sub(rings.len()),
-        shared.read_max_workers.saturating_sub(READ_WORKERS),
+        max_workers.saturating_sub(READ_WORKERS),
     );
     let extra_slice: &mut [ODirectRing] = &mut extra_guard.rings;
     let workers = worker_target.min(rings.len() + extra_slice.len());
@@ -4618,6 +4664,23 @@ fn read_worker_limit(apple: bool, is_btrfs: bool, calibrated_read_bps: Option<f6
         FAST_NVME_MAX_READ_WORKERS
     } else {
         READ_WORKERS
+    }
+}
+
+/// Bounds dynamic read-worker expansion for non-`btrfs` Linux `O_DIRECT` restores, where
+/// `8 x 8 MiB` concurrent direct reads regressed `ext4` NVMe bandwidth (`3,190 -> 2,527 MB/s`,
+/// `+26.21%` latency), while keeping `w=8` for `RWF_NOWAIT` page-cache reads (`5,060 -> 6,147 MB/s`),
+/// Linux `btrfs`, and `w=12` for Apple Silicon.
+fn read_worker_cap_for_mode(
+    apple: bool,
+    is_btrfs: bool,
+    allow_page_cache: bool,
+    calibrated_max: usize,
+) -> usize {
+    if apple || is_btrfs || allow_page_cache {
+        calibrated_max
+    } else {
+        calibrated_max.min(READ_WORKERS)
     }
 }
 

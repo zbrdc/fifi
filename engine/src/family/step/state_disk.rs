@@ -941,6 +941,7 @@ impl StepDiskTier {
     /// `ms` milliseconds).
     pub(crate) fn record_restore_sample(&mut self, bytes: u64, ms: f64) {
         self.cost.record_restore_sample(bytes, ms);
+        self.disk.record_read_sample(bytes, ms);
     }
 
     /// Estimates `T_restore + T_delta_prefill` vs `T_cold_prefill` once restore byte throughput

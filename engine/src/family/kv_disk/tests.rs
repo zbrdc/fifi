@@ -4870,7 +4870,7 @@ fn striped_read_and_dedup_probe() {
         stripe >> 20,
         total >> 20,
         cache.shared.finish_max_workers,
-        cache.shared.read_max_workers,
+        cache.shared.read_max_workers.load(Ordering::Relaxed),
         cache.rings.len(),
     );
 
@@ -5016,7 +5016,8 @@ fn striped_read_and_dedup_probe() {
     let allow_buf_reopen = resolve_buffered_read_for_entry(total as u64).unwrap();
     eprintln!(
         "reopen: finish_max={} read_max={} allow_buf={allow_buf_reopen}",
-        cache.shared.finish_max_workers, cache.shared.read_max_workers
+        cache.shared.finish_max_workers,
+        cache.shared.read_max_workers.load(Ordering::Relaxed)
     );
     let cand = cache.lookup(&prompt).expect("reopened entry must exist");
     dst.fill(0);
@@ -5033,6 +5034,36 @@ fn striped_read_and_dedup_probe() {
         }
         eprintln!(
             "read_into_slice reopen {round}: {ms:.3} ms ({:.2} MB/s) inner_ms={:.3} rings={}",
+            stats.bytes as f64 / 1e3 / ms,
+            stats.ms,
+            stats.rings_used
+        );
+        if round == 2 {
+            cache.record_observed_read_bps(
+                stats.bytes as f64 / (ms / 1e3),
+                None,
+                None,
+                stats.bytes,
+                0,
+            );
+        }
+    }
+    let post_max = cache.shared.read_max_workers.load(Ordering::Relaxed);
+    let post_eff = read_worker_cap_for_mode(
+        cfg!(target_vendor = "apple"),
+        cache.shared.is_btrfs,
+        allow_buf_reopen,
+        post_max,
+    );
+    eprintln!("post_calibration: read_max={post_max} effective_max={post_eff}");
+    for round in 0..3 {
+        let t = Instant::now();
+        let stats = cache
+            .read_into_slice(&cand, &prompt, &layout, &mut dst)
+            .expect("post-calibration read_into_slice must succeed");
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "read_into_slice post_cal {round}: {ms:.3} ms ({:.2} MB/s) inner_ms={:.3} rings={}",
             stats.bytes as f64 / 1e3 / ms,
             stats.ms,
             stats.rings_used
@@ -5156,5 +5187,88 @@ fn parallel_finish_pool_hash_dedup_handles_intra_save_dups_mixed_and_repair() {
         assert_eq!(written4, 65_536 + (bytes4 - unique3));
         assert_eq!(cache.shared.root.objects_sync_count() - sync3, 1);
         assert_eq!(read_parts_back(&mut cache, &k4, &lens), mixed);
+    });
+}
+
+#[test]
+fn dynamic_read_worker_limit_upgrades_and_degrades_with_observed_read_bps() {
+    with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, _) = KvDisk::open(&dir.path().join("kv"), 128 << 20, &load("81")).unwrap();
+        let expected_high = read_worker_limit(
+            cfg!(target_vendor = "apple"),
+            cache.shared.is_btrfs,
+            Some(FAST_NVME_READ_FLOOR_BPS + 500_000_000.0),
+        );
+        let expected_low = read_worker_limit(
+            cfg!(target_vendor = "apple"),
+            cache.shared.is_btrfs,
+            Some(FAST_NVME_READ_FLOOR_BPS - 500_000_000.0),
+        );
+        // Fast observed restore throughput unlocks the platform ceiling immediately without reopen.
+        cache.record_observed_read_bps(
+            FAST_NVME_READ_FLOOR_BPS + 500_000_000.0,
+            None,
+            None,
+            256 << 20,
+            0,
+        );
+        assert_eq!(
+            cache.shared.read_max_workers.load(Ordering::Relaxed),
+            expected_high
+        );
+        // Throughput below the floor pulls non-btrfs/non-Apple drives back to `READ_WORKERS`.
+        cache.record_observed_read_bps(
+            FAST_NVME_READ_FLOOR_BPS - 500_000_000.0,
+            None,
+            None,
+            256 << 20,
+            0,
+        );
+        assert_eq!(
+            cache.shared.read_max_workers.load(Ordering::Relaxed),
+            expected_low
+        );
+        // Runtime degradation forces `effective_bps = None` even when the caller passes a high rate.
+        cache.record_observed_read_bps(
+            FAST_NVME_READ_FLOOR_BPS + 1_000_000_000.0,
+            None,
+            None,
+            256 << 20,
+            0,
+        );
+        assert_eq!(
+            cache.shared.read_max_workers.load(Ordering::Relaxed),
+            expected_high
+        );
+        cache.set_runtime_degraded(true);
+        cache.record_observed_read_bps(
+            FAST_NVME_READ_FLOOR_BPS + 1_000_000_000.0,
+            None,
+            None,
+            256 << 20,
+            1,
+        );
+        assert_eq!(
+            cache.shared.read_max_workers.load(Ordering::Relaxed),
+            read_worker_limit(cfg!(target_vendor = "apple"), cache.shared.is_btrfs, None)
+        );
+        // Non-btrfs Linux O_DIRECT stays capped at READ_WORKERS; buffered RWF_NOWAIT, btrfs, and Apple expand.
+        assert_eq!(
+            read_worker_cap_for_mode(false, false, false, FAST_NVME_MAX_READ_WORKERS),
+            READ_WORKERS
+        );
+        assert_eq!(
+            read_worker_cap_for_mode(false, false, true, FAST_NVME_MAX_READ_WORKERS),
+            FAST_NVME_MAX_READ_WORKERS
+        );
+        assert_eq!(
+            read_worker_cap_for_mode(false, true, false, FAST_NVME_MAX_READ_WORKERS),
+            FAST_NVME_MAX_READ_WORKERS
+        );
+        assert_eq!(
+            read_worker_cap_for_mode(true, false, false, APPLE_MAX_READ_WORKERS),
+            APPLE_MAX_READ_WORKERS
+        );
     });
 }

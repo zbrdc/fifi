@@ -740,7 +740,7 @@ impl HostStoreDisk {
         DISK_READ_BASE_OVERHEAD_MS + (bytes as f64) / rate
     }
 
-    pub(super) fn record_read_sample(&mut self, bytes: u64, ms: f64) {
+    pub(crate) fn record_read_sample(&mut self, bytes: u64, ms: f64) {
         self.cost.record_restore_sample(bytes, ms);
         if bytes == 0 || !ms.is_finite() || ms <= 0.0 {
             return;
