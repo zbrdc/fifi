@@ -3568,11 +3568,59 @@ __device__ __forceinline__ size_t tri_upper_idx(int i, int j, int hd) {
     return (size_t)lo * (size_t)(2 * hd - lo + 1) / 2u + (size_t)(hi - lo);
 }
 
-/* On-device replacement for kvq_codec::fit_cov: f64 metric Cholesky + lower_inverse +
- * f64-accumulated whitened covariance S = L^T (cov / n_tok) L, followed by scale-normalized
- * parallel cyclic two-sided Jacobi eigh (f32 matrices, f64 Givens rotations) and f64-accumulated
- * fwd = L * U, inv = U^T * L^-1. Eliminates seal moment D2H and transform H2D entirely. */
-__global__ void derived_kv_fit_cov_k(KvFitCovArgs a) {
+/* Overflow/underflow-safe Givens rotation (c, s, r) with c = g/r, s = f/r, r = hypot(f, g).
+ * Avoids subnormal 1/mx overflow by dividing (f, g) by mx in the scaled branch. */
+__device__ __forceinline__ void givens_f(float f, float g, float *out_c, float *out_s,
+                                         float *out_r) {
+    const float af = fabsf(f), ag = fabsf(g);
+    const float mx = (af > ag) ? af : ag;
+    if (mx == 0.f) {
+        *out_c = 1.f;
+        *out_s = 0.f;
+        *out_r = 0.f;
+        return;
+    }
+    if (mx >= 1e-18f && mx <= 1e18f) {
+        const float x2 = f * f + g * g;
+        float inv = rsqrtf(x2);
+        inv = inv * (1.5f - 0.5f * x2 * inv * inv);
+        *out_r = x2 * inv;
+        *out_c = g * inv;
+        *out_s = f * inv;
+        return;
+    }
+    const float fs = f / mx;
+    const float gs = g / mx;
+    const float t2 = fs * fs + gs * gs;
+    float inv_t = rsqrtf(t2);
+    inv_t = inv_t * (1.5f - 0.5f * t2 * inv_t * inv_t);
+    *out_r = mx * (t2 * inv_t);
+    *out_c = gs * inv_t;
+    *out_s = fs * inv_t;
+}
+
+__device__ __forceinline__ float safe_hypot_f(float a, float b) {
+    float c = 0.f, s = 0.f, r = 0.f;
+    givens_f(a, b, &c, &s, &r);
+    return r;
+}
+
+/* Relaxed GPU-scope atomic status read (avoids plain load vs cross-CTA atomicOr data race). */
+__device__ __forceinline__ int status_has_error(int *status) {
+    unsigned int v = 0u;
+    asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(status));
+    return ((int)v & kStatusInvalidStepState) != 0;
+}
+
+/* On-device replacement for kvq_codec::fit_cov (6-stage zero-ABI-change, zero-extra-VRAM pipeline):
+ *   1. derived_kv_fit_prep_k: f64 metric Cholesky + lower_inverse (1024t/head).
+ *   2. derived_kv_fit_tmp_k: multi-CTA f64 tmp = (cov / n_tok) * L.
+ *   3. derived_kv_fit_s_k: multi-CTA f64 S = L^T * tmp -> ws_f32.
+ *   4. derived_kv_fit_trid_k: 1024t coalesced Householder tridiagonalization + sorgtr.
+ *   5. derived_kv_fit_tql2_k: multi-CTA single-warp shared-mem implicit-shift QR (sm_ut[256][32]).
+ *   6. derived_kv_fit_finish_k: multi-CTA f64 fwd = L * U, inv = U^T * Linv, V gain_den.
+ * Replaces serial cyclic Jacobi (1 CTA/head, double Givens, uncoalesced column updates). */
+__global__ __launch_bounds__(1024) void derived_kv_fit_prep_k(KvFitCovArgs a) {
     const int kvh = (int)blockIdx.x;
     const int hd = a.head_dim;
     const int nn = hd * hd;
@@ -3580,28 +3628,15 @@ __global__ void derived_kv_fit_cov_k(KvFitCovArgs a) {
     const int tid = (int)threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int half_n = hd >> 1;
 
     const double *mu_in = a.mu_f64 + (size_t)kvh * (size_t)hd;
     const double *cov_tri = a.cov_f64 + (size_t)kvh * (size_t)tri_len;
     const double *q_tri = a.has_q_gram ? (a.q_gram + (size_t)kvh * (size_t)tri_len) : NULL;
     double *L = a.ws_f64 + (size_t)kvh * 3u * (size_t)nn;
     double *Linv = L + (size_t)nn;
-    double *tmp = Linv + (size_t)nn;
-    float *S = a.ws_f32 + (size_t)kvh * 2u * (size_t)nn;
-    float *UT = S + (size_t)nn;
     float *mu_out = a.mu_out + (size_t)kvh * (size_t)hd;
-    float *fwd_out = a.fwd_out + (size_t)kvh * (size_t)nn;
-    float *inv_out = a.inv_out + (size_t)kvh * (size_t)nn;
-    float *sig_out = a.sigma_out + (size_t)kvh * (size_t)hd;
 
-    __shared__ double sm_red[8];
-    __shared__ double sm_lam[kMaxDim];
-    __shared__ double sm_c[kMaxDim / 2];
-    __shared__ double sm_s[kMaxDim / 2];
-    __shared__ uint16_t sm_ord[kMaxDim];
-    __shared__ uint16_t sm_p[kMaxDim / 2];
-    __shared__ uint16_t sm_q[kMaxDim / 2];
+    __shared__ double sm_red[32];
     __shared__ double sm_scale;
     __shared__ int sm_ok;
     __shared__ int sm_use_q;
@@ -3612,7 +3647,7 @@ __global__ void derived_kv_fit_cov_k(KvFitCovArgs a) {
         if (!isfinite(mv)) bad = 1;
         mu_out[tid] = (float)mv;
     }
-    for (int idx = tid; idx < tri_len; idx += 256) {
+    for (int idx = tid; idx < tri_len; idx += 1024) {
         if (!isfinite(cov_tri[idx])) bad = 1;
         if (q_tri != NULL && !isfinite(q_tri[idx])) bad = 1;
     }
@@ -3623,18 +3658,14 @@ __global__ void derived_kv_fit_cov_k(KvFitCovArgs a) {
 
     double q_trace = 0.0;
     if (q_tri != NULL) {
-        if (tid < hd) {
-            q_trace = q_tri[tri_upper_idx(tid, tid, hd)];
-        }
-        double pt = q_trace;
+        if (tid < hd) q_trace = q_tri[tri_upper_idx(tid, tid, hd)];
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) pt += __shfl_down_sync(0xffffffffu, pt, off);
-        if (lane == 0) sm_red[warp] = pt;
+        for (int off = 16; off > 0; off >>= 1) q_trace += __shfl_down_sync(0xffffffffu, q_trace, off);
+        if (lane == 0) sm_red[warp] = q_trace;
         __syncthreads();
         if (tid == 0) {
             double tr = 0.0;
-#pragma unroll
-            for (int w = 0; w < 8; ++w) tr += sm_red[w];
+            for (int w = 0; w < 32; ++w) tr += sm_red[w];
             sm_use_q = (isfinite(tr) && tr > 0.0) ? 1 : 0;
             sm_scale = sm_use_q ? ((double)hd / tr) : 1.0;
         }
@@ -3649,12 +3680,11 @@ __global__ void derived_kv_fit_cov_k(KvFitCovArgs a) {
     const double q_scale = sm_scale;
     const double q_eps = (double)a.qcov_reg_eps;
 
-    /* Cholesky of metric + ridge * (tr / hd) * I in f64 for ridge in [1e-6, 1e-4, 1e-2]. */
     int chol_ok = 0;
     for (int ri = 0; ri < 3 && !chol_ok; ++ri) {
         const double ridge = (ri == 0) ? 1e-6 : ((ri == 1) ? 1e-4 : 1e-2);
         const double ridge_add = ridge * (use_q ? (1.0 + q_eps) : 1.0);
-        for (int idx = tid; idx < nn; idx += 256) {
+        for (int idx = tid; idx < nn; idx += 1024) {
             const int i = idx / hd;
             const int j = idx - i * hd;
             double v;
@@ -3685,7 +3715,7 @@ __global__ void derived_kv_fit_cov_k(KvFitCovArgs a) {
             __syncthreads();
             if (!sm_ok) break;
             const double ljj = L[(size_t)j * (size_t)hd + (size_t)j];
-            for (int i = j + 1 + tid; i < hd; i += 256) {
+            for (int i = j + 1 + tid; i < hd; i += 1024) {
                 double v = L[(size_t)i * (size_t)hd + (size_t)j];
                 for (int k = 0; k < j; ++k) {
                     v -= L[(size_t)i * (size_t)hd + (size_t)k] *
@@ -3693,7 +3723,7 @@ __global__ void derived_kv_fit_cov_k(KvFitCovArgs a) {
                 }
                 L[(size_t)i * (size_t)hd + (size_t)j] = v / ljj;
             }
-            for (int i = tid; i < j; i += 256) {
+            for (int i = tid; i < j; i += 1024) {
                 L[(size_t)i * (size_t)hd + (size_t)j] = 0.0;
             }
             __syncthreads();
@@ -3705,8 +3735,7 @@ __global__ void derived_kv_fit_cov_k(KvFitCovArgs a) {
         return;
     }
 
-    /* Invert lower triangular L -> Linv in f64 (columns independent). */
-    for (int j = tid; j < hd; j += 256) {
+    for (int j = tid; j < hd; j += 1024) {
         for (int i = 0; i < hd; ++i) Linv[(size_t)i * (size_t)hd + (size_t)j] = 0.0;
         Linv[(size_t)j * (size_t)hd + (size_t)j] = 1.0 / L[(size_t)j * (size_t)hd + (size_t)j];
         for (int i = j + 1; i < hd; ++i) {
@@ -3715,251 +3744,477 @@ __global__ void derived_kv_fit_cov_k(KvFitCovArgs a) {
                 s += L[(size_t)i * (size_t)hd + (size_t)k] *
                      Linv[(size_t)k * (size_t)hd + (size_t)j];
             }
-            Linv[(size_t)i * (size_t)hd + (size_t)j] = -s / L[(size_t)i * (size_t)hd + (size_t)i];
+            Linv[(size_t)i * (size_t)hd + (size_t)j] =
+                -s / L[(size_t)i * (size_t)hd + (size_t)i];
         }
     }
-    __syncthreads();
+}
 
-    /* Compute S = L^T (cov / n_tok) L in f64 (keeping tmp in f64 avoids cancellation),
-     * then store scale-normalized S in ws_f32 for fast parallel Jacobi. */
+__global__ __launch_bounds__(256) void derived_kv_fit_tmp_k(KvFitCovArgs a) {
+    const int kvh = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    __shared__ int sm_skip;
+    if (tid == 0) sm_skip = status_has_error(a.status);
+    __syncthreads();
+    if (sm_skip) return;
+    const int hd = a.head_dim;
+    const int nn = hd * hd;
+    const int tri_len = hd * (hd + 1) / 2;
+    const double *cov_tri = a.cov_f64 + (size_t)kvh * (size_t)tri_len;
+    const double *L = a.ws_f64 + (size_t)kvh * 3u * (size_t)nn;
+    double *tmp = a.ws_f64 + (size_t)kvh * 3u * (size_t)nn + 2u * (size_t)nn;
     const double inv_ntok = 1.0 / (double)a.n_tok;
-    for (int idx = tid; idx < nn; idx += 256) {
-        const int i = idx / hd;
-        const int j = idx - i * hd;
-        double acc = 0.0;
-        for (int k = j; k < hd; ++k) {
-            acc += cov_tri[tri_upper_idx(i, k, hd)] * inv_ntok *
-                   L[(size_t)k * (size_t)hd + (size_t)j];
+    const int row0 = (int)blockIdx.x * 8;
+    for (int dr = 0; dr < 8; ++dr) {
+        const int i = row0 + dr;
+        if (i >= hd) break;
+        for (int j = tid; j < hd; j += 256) {
+            double acc = 0.0;
+            for (int k = j; k < hd; ++k) {
+                acc += cov_tri[tri_upper_idx(i, k, hd)] * inv_ntok *
+                       L[(size_t)k * (size_t)hd + (size_t)j];
+            }
+            tmp[(size_t)i * (size_t)hd + (size_t)j] = acc;
         }
-        tmp[idx] = acc;
     }
-    __syncthreads();
+}
 
-    double loc_max = 0.0;
-    for (int idx = tid; idx < nn; idx += 256) {
-        const int i = idx / hd;
-        const int j = idx - i * hd;
-        double acc = 0.0;
-        for (int k = i; k < hd; ++k) {
-            acc += L[(size_t)k * (size_t)hd + (size_t)i] * tmp[(size_t)k * (size_t)hd + (size_t)j];
+__global__ __launch_bounds__(256) void derived_kv_fit_s_k(KvFitCovArgs a) {
+    const int kvh = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    __shared__ int sm_skip;
+    if (tid == 0) sm_skip = status_has_error(a.status);
+    __syncthreads();
+    if (sm_skip) return;
+    const int hd = a.head_dim;
+    const int nn = hd * hd;
+    const double *L = a.ws_f64 + (size_t)kvh * 3u * (size_t)nn;
+    const double *tmp = L + 2u * (size_t)nn;
+    float *S = a.ws_f32 + (size_t)kvh * 2u * (size_t)nn;
+    const int row0 = (int)blockIdx.x * 8;
+    int bad = 0;
+    for (int dr = 0; dr < 8; ++dr) {
+        const int i = row0 + dr;
+        if (i >= hd) break;
+        for (int j = tid; j < hd; j += 256) {
+            double acc = 0.0;
+            for (int k = i; k < hd; ++k) {
+                acc += L[(size_t)k * (size_t)hd + (size_t)i] *
+                       tmp[(size_t)k * (size_t)hd + (size_t)j];
+            }
+            const float sv = (float)acc;
+            if (!isfinite(sv)) bad = 1;
+            S[(size_t)i * (size_t)hd + (size_t)j] = sv;
         }
-        const float sv = (float)acc;
-        if (!isfinite(sv)) bad = 1;
-        S[idx] = sv;
-        const double av = fabs((double)sv);
-        if (av > loc_max) loc_max = av;
     }
     if (__syncthreads_or(bad)) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
-        return;
     }
-    double pm = loc_max;
+}
+
+__global__ __launch_bounds__(1024) void derived_kv_fit_trid_k(KvFitCovArgs a) {
+    const int kvh = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    __shared__ int sm_skip;
+    if (tid == 0) sm_skip = status_has_error(a.status);
+    __syncthreads();
+    if (sm_skip) return;
+    const int hd = a.head_dim;
+    const int nn = hd * hd;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int tx = tid & 255;
+    const int ty = tid >> 8;
+
+    double *tmp = a.ws_f64 + (size_t)kvh * 3u * (size_t)nn + 2u * (size_t)nn;
+    float *S = a.ws_f32 + (size_t)kvh * 2u * (size_t)nn;
+    float *UT = S + (size_t)nn;
+
+    __shared__ float sm_red_f[32];
+    __shared__ float sm_d[kMaxDim];
+    __shared__ float sm_e[kMaxDim];
+    __shared__ float sm_tau[kMaxDim];
+    __shared__ float sm_p[kMaxDim];
+    __shared__ float sm_v[kMaxDim];
+    __shared__ float sm_scale;
+    __shared__ float sm_scalar;
+
+    float loc_max = 0.f;
+    for (int idx = tid; idx < nn; idx += 1024) {
+        const float av = fabsf(S[idx]);
+        if (av > loc_max) loc_max = av;
+    }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-        const double o = __shfl_down_sync(0xffffffffu, pm, off);
-        if (o > pm) pm = o;
+        const float o = __shfl_down_sync(0xffffffffu, loc_max, off);
+        if (o > loc_max) loc_max = o;
     }
-    if (lane == 0) sm_red[warp] = pm;
+    if (lane == 0) sm_red_f[warp] = loc_max;
     __syncthreads();
     if (tid == 0) {
-        double m = 0.0;
-#pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            if (sm_red[w] > m) m = sm_red[w];
+        float m = 0.f;
+        for (int w = 0; w < 32; ++w) {
+            if (sm_red_f[w] > m) m = sm_red_f[w];
         }
         sm_scale = m;
     }
     __syncthreads();
-    const double scale_s = sm_scale;
+    const float scale_s = sm_scale;
 
-    /* Symmetrize and scale S into [-1, 1]; initialize U_T = I. */
-    const double inv_s = (scale_s > 0.0) ? (1.0 / scale_s) : 0.0;
-    for (int idx = tid; idx < nn; idx += 256) {
+    for (int idx = tid; idx < nn; idx += 1024) {
         const int i = idx / hd;
         const int j = idx - i * hd;
         if (i <= j) {
-            const double v =
-                0.5 * ((double)S[idx] + (double)S[(size_t)j * (size_t)hd + (size_t)i]) * inv_s;
-            S[idx] = (float)v;
-            S[(size_t)j * (size_t)hd + (size_t)i] = (float)v;
+            const float v =
+                (scale_s > 0.f)
+                    ? (0.5f * (S[idx] / scale_s + S[(size_t)j * (size_t)hd + (size_t)i] / scale_s))
+                    : 0.f;
+            S[idx] = v;
+            S[(size_t)j * (size_t)hd + (size_t)i] = v;
         }
         UT[idx] = (i == j) ? 1.f : 0.f;
     }
-    if (tid < hd) sm_ord[tid] = (uint16_t)tid;
     __syncthreads();
 
-    /* Parallel cyclic two-sided Jacobi eigh on normalized symmetric S (f32 store, f64 Givens). */
-    int converged = (scale_s == 0.0) ? 1 : 0;
-    if (scale_s > 0.0) {
-        for (int sweep = 0; sweep < 16; ++sweep) {
-            int sweep_rot = 0;
-            for (int st = 0; st < hd - 1; ++st) {
-                int pair_rot = 0;
-                if (tid < half_n) {
-                    const uint16_t oa = sm_ord[tid];
-                    const uint16_t ob = sm_ord[hd - 1 - tid];
-                    const int p = (oa < ob) ? (int)oa : (int)ob;
-                    const int q = (oa < ob) ? (int)ob : (int)oa;
-                    sm_p[tid] = (uint16_t)p;
-                    sm_q[tid] = (uint16_t)q;
-                    const double app = (double)S[(size_t)p * (size_t)hd + (size_t)p];
-                    const double aqq = (double)S[(size_t)q * (size_t)hd + (size_t)q];
-                    const double apq = (double)S[(size_t)p * (size_t)hd + (size_t)q];
-                    if (fabs(apq) > 1e-7) {
-                        const double tau = (aqq - app) / (2.0 * apq);
-                        const double at = fabs(tau);
-                        const double t = (tau >= 0.0) ? (1.0 / (at + sqrt(1.0 + tau * tau)))
-                                                      : (-1.0 / (at + sqrt(1.0 + tau * tau)));
-                        const double c = 1.0 / sqrt(1.0 + t * t);
-                        const double s = t * c;
-                        sm_c[tid] = c;
-                        sm_s[tid] = s;
-                        if (fabs(apq) > 1e-6) pair_rot = 1;
+    if (scale_s > 0.f) {
+        for (int k = 0; k < hd - 2; ++k) {
+            const int m = hd - 1 - k;
+            const int base = k + 1;
+            float tail_sq = 0.f;
+            if (tid < m) {
+                const float x = S[(size_t)k * (size_t)hd + (size_t)(base + tid)];
+                sm_v[tid] = x;
+                /* Sum only tid >= 1 to avoid catastrophic cancellation in norm^2 - x0^2. */
+                if (tid >= 1) tail_sq = x * x;
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                tail_sq += __shfl_down_sync(0xffffffffu, tail_sq, off);
+            }
+            if (lane == 0) sm_red_f[warp] = tail_sq;
+            __syncthreads();
+            if (tid == 0) {
+                float tsq = 0.f;
+                for (int w = 0; w < 32; ++w) tsq += sm_red_f[w];
+                const float x0 = sm_v[0];
+                const float sum = x0 * x0 + tsq;
+                const float xnorm = sqrtf(sum);
+                sm_d[k] = S[(size_t)k * (size_t)hd + (size_t)k];
+                if (xnorm == 0.f || tsq <= 1e-30f * sum) {
+                    sm_e[k] = x0;
+                    sm_tau[k] = 0.f;
+                    sm_scalar = 0.f;
+                } else {
+                    const float alpha = (x0 >= 0.f) ? -xnorm : xnorm;
+                    const float v0 = x0 - alpha;
+                    const float denom = tsq + v0 * v0;
+                    if (!(denom > 1e-36f) || !isfinite(denom)) {
+                        sm_e[k] = x0;
+                        sm_tau[k] = 0.f;
+                        sm_scalar = 0.f;
                     } else {
-                        sm_c[tid] = 1.0;
-                        sm_s[tid] = 0.0;
+                        const float tau = 2.f / denom;
+                        sm_e[k] = alpha;
+                        sm_v[0] = v0;
+                        sm_tau[k] = tau;
+                        sm_scalar = tau;
                     }
                 }
-                if (__syncthreads_or(pair_rot)) sweep_rot = 1;
-
-                /* Left update J^T * S and U_T row update (disjoint pairs -> race-free). */
-                for (int kp = 0; kp < half_n; ++kp) {
-                    const int p = (int)sm_p[kp];
-                    const int q = (int)sm_q[kp];
-                    const double c = sm_c[kp];
-                    const double s = sm_s[kp];
-                    if (s == 0.0) continue;
-                    const size_t rp = (size_t)p * (size_t)hd;
-                    const size_t rq = (size_t)q * (size_t)hd;
-                    if (tid < hd) {
-                        const double sp = (double)S[rp + (size_t)tid];
-                        const double sq = (double)S[rq + (size_t)tid];
-                        S[rp + (size_t)tid] = (float)(c * sp - s * sq);
-                        S[rq + (size_t)tid] = (float)(s * sp + c * sq);
-                        const double up = (double)UT[rp + (size_t)tid];
-                        const double uq = (double)UT[rq + (size_t)tid];
-                        UT[rp + (size_t)tid] = (float)(c * up - s * uq);
-                        UT[rq + (size_t)tid] = (float)(s * up + c * uq);
-                    }
+            }
+            __syncthreads();
+            const float tau = sm_scalar;
+            if (tau == 0.f) continue;
+            if (tid < m) S[(size_t)k * (size_t)hd + (size_t)(base + tid)] = sm_v[tid];
+            for (int r = warp; r < m; r += 32) {
+                const float *row = S + (size_t)(base + r) * (size_t)hd + (size_t)base;
+                float acc = 0.f;
+                for (int j = lane; j < m; j += 32) acc = fmaf(row[j], sm_v[j], acc);
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    acc += __shfl_down_sync(0xffffffffu, acc, off);
                 }
-                __syncthreads();
-                /* Right update (J^T * S) * J (disjoint columns -> race-free). */
-                for (int kp = 0; kp < half_n; ++kp) {
-                    const int p = (int)sm_p[kp];
-                    const int q = (int)sm_q[kp];
-                    const double c = sm_c[kp];
-                    const double s = sm_s[kp];
-                    if (s == 0.0) continue;
-                    if (tid < hd) {
-                        const size_t row = (size_t)tid * (size_t)hd;
-                        const double sp = (double)S[row + (size_t)p];
-                        const double sq = (double)S[row + (size_t)q];
-                        S[row + (size_t)p] = (float)(c * sp - s * sq);
-                        S[row + (size_t)q] = (float)(s * sp + c * sq);
-                    }
-                }
-                __syncthreads();
-                if (tid == 0) {
-                    const uint16_t last = sm_ord[hd - 1];
-                    for (int i = hd - 1; i >= 2; --i) sm_ord[i] = sm_ord[i - 1];
-                    sm_ord[1] = last;
-                }
-                __syncthreads();
+                if (lane == 0) sm_p[r] = tau * acc;
             }
-            if (!sweep_rot) {
-                converged = 1;
-                break;
+            __syncthreads();
+            float pv = (tid < m) ? (sm_v[tid] * sm_p[tid]) : 0.f;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) pv += __shfl_down_sync(0xffffffffu, pv, off);
+            if (lane == 0) sm_red_f[warp] = pv;
+            __syncthreads();
+            if (tid == 0) {
+                float sum = 0.f;
+                for (int w = 0; w < 32; ++w) sum += sm_red_f[w];
+                sm_scalar = 0.5f * tau * sum;
             }
-        }
-        if (!converged) {
-            int unconverged = 0;
-            for (int idx = tid; idx < nn; idx += 256) {
-                const int i = idx / hd;
-                const int j = idx - i * hd;
-                if (i < j && fabsf(S[idx]) > 1e-3f) unconverged = 1;
-            }
-            if (__syncthreads_or(unconverged)) {
-                if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
-                return;
-            }
-        }
-    }
-
-    /* Ascending eigenvalue sort via sm_ord indirection (matches kvq_codec::eigh selection sort). */
-    if (tid < hd) {
-        sm_lam[tid] = (double)S[(size_t)tid * (size_t)hd + (size_t)tid] * scale_s;
-        sm_ord[tid] = (uint16_t)tid;
-    }
-    __syncthreads();
-    if (tid == 0) {
-        for (int i = 0; i < hd - 1; ++i) {
-            int best = i;
-            double bp = sm_lam[i];
-            for (int j = i + 1; j < hd; ++j) {
-                if (sm_lam[j] < bp) {
-                    best = j;
-                    bp = sm_lam[j];
+            __syncthreads();
+            const float coef = sm_scalar;
+            if (tid < m) sm_p[tid] = fmaf(-coef, sm_v[tid], sm_p[tid]);
+            __syncthreads();
+            if (tx < m) {
+                const float vj = sm_v[tx];
+                const float wj = sm_p[tx];
+                for (int i = ty; i < m; i += 4) {
+                    const size_t pos = (size_t)(base + i) * (size_t)hd + (size_t)(base + tx);
+                    S[pos] -= sm_v[i] * wj + sm_p[i] * vj;
                 }
             }
-            if (best != i) {
-                const double tl = sm_lam[i];
-                sm_lam[i] = sm_lam[best];
-                sm_lam[best] = tl;
-                const uint16_t to = sm_ord[i];
-                sm_ord[i] = sm_ord[best];
-                sm_ord[best] = to;
+            __syncthreads();
+        }
+        if (tid == 0) {
+            sm_d[hd - 2] = S[(size_t)(hd - 2) * (size_t)hd + (size_t)(hd - 2)];
+            sm_e[hd - 2] = S[(size_t)(hd - 2) * (size_t)hd + (size_t)(hd - 1)];
+            sm_d[hd - 1] = S[(size_t)(hd - 1) * (size_t)hd + (size_t)(hd - 1)];
+            sm_e[hd - 1] = 0.f;
+        }
+        __syncthreads();
+
+        for (int k = hd - 3; k >= 0; --k) {
+            const float tau = sm_tau[k];
+            if (tau == 0.f) continue;
+            const int m = hd - 1 - k;
+            const int base = k + 1;
+            if (tid < m) sm_v[tid] = S[(size_t)k * (size_t)hd + (size_t)(base + tid)];
+            __syncthreads();
+            for (int r = warp; r < m; r += 32) {
+                const float *row = UT + (size_t)(base + r) * (size_t)hd + (size_t)base;
+                float acc = 0.f;
+                for (int j = lane; j < m; j += 32) acc = fmaf(row[j], sm_v[j], acc);
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    acc += __shfl_down_sync(0xffffffffu, acc, off);
+                }
+                if (lane == 0) sm_p[r] = -tau * acc;
             }
+            __syncthreads();
+            if (tx < m) {
+                const float vj = sm_v[tx];
+                for (int r = ty; r < m; r += 4) {
+                    const size_t pos = (size_t)(base + r) * (size_t)hd + (size_t)(base + tx);
+                    UT[pos] = fmaf(sm_p[r], vj, UT[pos]);
+                }
+            }
+            __syncthreads();
         }
-    }
-    __syncthreads();
-
-    /* fwd = L * U, inv = U^T * Linv (f64 accumulation, matching kvq_codec::forward_inverse). */
-    for (int idx = tid; idx < nn; idx += 256) {
-        const int i = idx / hd;
-        const int c = idx - i * hd;
-        const int u_row = (int)sm_ord[c];
-        double f_acc = 0.0;
-        for (int k = 0; k <= i; ++k) {
-            f_acc += L[(size_t)i * (size_t)hd + (size_t)k] *
-                     (double)UT[(size_t)u_row * (size_t)hd + (size_t)k];
+    } else {
+        if (tid < hd) {
+            sm_d[tid] = 0.f;
+            sm_e[tid] = 0.f;
         }
-        const float fv = (float)f_acc;
-        if (!isfinite(fv)) bad = 1;
-        fwd_out[idx] = fv;
-
-        double i_acc = 0.0;
-        for (int k = c; k < hd; ++k) {
-            /* row idx represents (c_out=i, j_out=c) in inv_out */
-            i_acc += (double)UT[(size_t)sm_ord[i] * (size_t)hd + (size_t)k] *
-                     Linv[(size_t)k * (size_t)hd + (size_t)c];
-        }
-        const float iv = (float)i_acc;
-        if (!isfinite(iv)) bad = 1;
-        inv_out[idx] = iv;
     }
     if (tid < hd) {
-        const double raw_l = sm_lam[tid];
-        if (!isfinite(raw_l)) bad = 1;
-        const double lv = raw_l > 1e-30 ? raw_l : 1e-30;
-        const float sv = (float)sqrt(lv);
-        if (!isfinite(sv)) bad = 1;
-        sig_out[tid] = sv;
+        tmp[tid] = (double)sm_d[tid];
+        tmp[kMaxDim + tid] = (double)sm_e[tid];
+    }
+    if (tid == 0) tmp[2 * kMaxDim] = (double)scale_s;
+}
+
+__global__ __launch_bounds__(32) void derived_kv_fit_tql2_k(KvFitCovArgs a) {
+    const int col_tile = (int)blockIdx.x;
+    const int kvh = (int)blockIdx.y;
+    const int lane = (int)threadIdx.x;
+    int skip = 0;
+    if (lane == 0) skip = status_has_error(a.status);
+    skip = __shfl_sync(0xffffffffu, skip, 0);
+    if (skip) return;
+    const int hd = a.head_dim;
+    const int nn = hd * hd;
+    const int col = col_tile * 32 + lane;
+
+    double *tmp = a.ws_f64 + (size_t)kvh * 3u * (size_t)nn + 2u * (size_t)nn;
+    float *UT = a.ws_f32 + (size_t)kvh * 2u * (size_t)nn + (size_t)nn;
+    float *sig_out = a.sigma_out + (size_t)kvh * (size_t)hd;
+
+    __shared__ float sm_ut[kMaxDim][32];
+    __shared__ float sm_d[kMaxDim];
+    __shared__ float sm_e[kMaxDim];
+    __shared__ float sm_cs_c[kMaxDim];
+    __shared__ float sm_cs_s[kMaxDim];
+    __shared__ double sm_lam[kMaxDim];
+    __shared__ uint16_t sm_ord[kMaxDim];
+
+    for (int i = lane; i < hd; i += 32) {
+        sm_d[i] = (float)tmp[i];
+        sm_e[i] = (float)tmp[kMaxDim + i];
+    }
+    const double scale_s = tmp[2 * kMaxDim];
+    for (int i = 0; i < hd; ++i) {
+        sm_ut[i][lane] = UT[(size_t)i * (size_t)hd + (size_t)col];
+    }
+    __syncwarp(0xffffffffu);
+
+    if (scale_s > 0.0) {
+        for (int l = 0; l < hd; ++l) {
+            int iter = 0;
+            for (;;) {
+                int mm = l;
+                int stop_i = l - 1;
+                if (lane == 0) {
+                    for (; mm < hd - 1; ++mm) {
+                        const float dd = fabsf(sm_d[mm]) + fabsf(sm_d[mm + 1]);
+                        if (fabsf(sm_e[mm]) <= 1e-6f * dd || fabsf(sm_e[mm]) <= 1e-30f) break;
+                    }
+                    if (mm != l) {
+                        if (++iter > 64) {
+                            mm = -2;
+                            atomicOr(a.status, kStatusInvalidStepState);
+                        } else {
+                            float g = (sm_d[l + 1] - sm_d[l]) / (2.f * sm_e[l]);
+                            float r = safe_hypot_f(g, 1.f);
+                            g = sm_d[mm] - sm_d[l] + sm_e[l] / (g + ((g >= 0.f) ? r : -r));
+                            float s = 1.f, c = 1.f, p = 0.f;
+                            for (int i = mm - 1; i >= l; --i) {
+                                const float ei = sm_e[i];
+                                const float f = s * ei;
+                                const float b = c * ei;
+                                givens_f(f, g, &c, &s, &r);
+                                sm_e[i + 1] = r;
+                                if (r == 0.f) {
+                                    sm_d[i + 1] -= p;
+                                    sm_e[mm] = 0.f;
+                                    stop_i = i;
+                                    break;
+                                }
+                                g = sm_d[i + 1] - p;
+                                r = (sm_d[i] - g) * s + 2.f * c * b;
+                                p = s * r;
+                                sm_d[i + 1] = g + p;
+                                g = c * r - b;
+                                sm_cs_c[i] = c;
+                                sm_cs_s[i] = s;
+                            }
+                            if (stop_i < l) {
+                                sm_d[l] -= p;
+                                sm_e[l] = g;
+                                sm_e[mm] = 0.f;
+                            }
+                        }
+                    }
+                }
+                mm = __shfl_sync(0xffffffffu, mm, 0);
+                if (mm == -2) return;
+                if (mm == l) break;
+                stop_i = __shfl_sync(0xffffffffu, stop_i, 0);
+                const int i_end = (stop_i >= l) ? (stop_i + 1) : l;
+                __syncwarp(0xffffffffu);
+                if (mm - 1 >= i_end) {
+                    float ui1 = sm_ut[mm][lane];
+                    for (int i = mm - 1; i >= i_end; --i) {
+                        const float cf = sm_cs_c[i];
+                        const float sf = sm_cs_s[i];
+                        const float ui = sm_ut[i][lane];
+                        sm_ut[i + 1][lane] = sf * ui + cf * ui1;
+                        ui1 = cf * ui - sf * ui1;
+                    }
+                    sm_ut[i_end][lane] = ui1;
+                }
+                __syncwarp(0xffffffffu);
+            }
+        }
+    }
+
+    for (int i = 0; i < hd; ++i) {
+        UT[(size_t)i * (size_t)hd + (size_t)col] = sm_ut[i][lane];
+    }
+
+    if (col_tile == 0) {
+        for (int i = lane; i < hd; i += 32) {
+            sm_lam[i] = (double)sm_d[i] * scale_s;
+            sm_ord[i] = (uint16_t)i;
+        }
+        __syncwarp(0xffffffffu);
+        if (lane == 0) {
+            for (int i = 0; i < hd - 1; ++i) {
+                int best = i;
+                double bp = sm_lam[i];
+                for (int j = i + 1; j < hd; ++j) {
+                    if (sm_lam[j] < bp) {
+                        best = j;
+                        bp = sm_lam[j];
+                    }
+                }
+                if (best != i) {
+                    const double tl = sm_lam[i];
+                    sm_lam[i] = sm_lam[best];
+                    sm_lam[best] = tl;
+                    const uint16_t to = sm_ord[i];
+                    sm_ord[i] = sm_ord[best];
+                    sm_ord[best] = to;
+                }
+            }
+        }
+        __syncwarp(0xffffffffu);
+        for (int i = lane; i < hd; i += 32) {
+            const double raw_l = sm_lam[i];
+            if (!isfinite(raw_l)) atomicOr(a.status, kStatusInvalidStepState);
+            const double lv = raw_l > 1e-30 ? raw_l : 1e-30;
+            const float sv = (float)sqrt(lv);
+            if (!isfinite(sv)) atomicOr(a.status, kStatusInvalidStepState);
+            sig_out[i] = sv;
+            /* Disjoint from tmp[0..2*kMaxDim] read by sibling col_tile CTAs (fits min hd=32). */
+            tmp[3 * kMaxDim + i] = (double)sm_ord[i];
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void derived_kv_fit_finish_k(KvFitCovArgs a) {
+    const int kvh = (int)blockIdx.y;
+    const int tid = (int)threadIdx.x;
+    __shared__ int sm_skip;
+    if (tid == 0) sm_skip = status_has_error(a.status);
+    __syncthreads();
+    if (sm_skip) return;
+    const int hd = a.head_dim;
+    const int nn = hd * hd;
+    const double *L = a.ws_f64 + (size_t)kvh * 3u * (size_t)nn;
+    const double *Linv = L + (size_t)nn;
+    const double *ord_d = Linv + (size_t)nn + 3 * kMaxDim;
+    const float *UT = a.ws_f32 + (size_t)kvh * 2u * (size_t)nn + (size_t)nn;
+    float *fwd_out = a.fwd_out + (size_t)kvh * (size_t)nn;
+    float *inv_out = a.inv_out + (size_t)kvh * (size_t)nn;
+    const int row0 = (int)blockIdx.x * 8;
+    int bad = 0;
+    for (int dr = 0; dr < 8; ++dr) {
+        const int i = row0 + dr;
+        if (i >= hd) break;
+        const int u_row_i = (int)ord_d[i];
+        for (int c = tid; c < hd; c += 256) {
+            const int u_row_c = (int)ord_d[c];
+            double f_acc = 0.0;
+            for (int k = 0; k <= i; ++k) {
+                f_acc += L[(size_t)i * (size_t)hd + (size_t)k] *
+                         (double)UT[(size_t)u_row_c * (size_t)hd + (size_t)k];
+            }
+            const float fv = (float)f_acc;
+            if (!isfinite(fv)) bad = 1;
+            fwd_out[(size_t)i * (size_t)hd + (size_t)c] = fv;
+
+            double i_acc = 0.0;
+            for (int k = c; k < hd; ++k) {
+                i_acc += (double)UT[(size_t)u_row_i * (size_t)hd + (size_t)k] *
+                         Linv[(size_t)k * (size_t)hd + (size_t)c];
+            }
+            const float iv = (float)i_acc;
+            if (!isfinite(iv)) bad = 1;
+            inv_out[(size_t)i * (size_t)hd + (size_t)c] = iv;
+        }
     }
     if (__syncthreads_or(bad)) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
         return;
     }
-    if (a.is_v && tid == 0) {
+    if (a.is_v && blockIdx.x == 0 && tid == 0) {
+        const float *sig = a.sigma_out + (size_t)kvh * (size_t)hd;
         double den = 0.0;
         for (int c = 0; c < hd; ++c) {
-            const double s = (double)sig_out[c];
+            const double s = (double)sig[c];
             den += s * s;
         }
-        if (!(den > 0.0) || !isfinite(den)) {
+        const float den_f = (float)den;
+        if (!(den > 0.0) || !isfinite(den) || !isfinite(den_f)) {
             atomicOr(a.status, kStatusInvalidStepState);
             a.gain_den_out[kvh] = 0.f;
         } else {
-            a.gain_den_out[kvh] = (float)den;
+            a.gain_den_out[kvh] = den_f;
         }
     }
 }
@@ -4207,8 +4462,31 @@ extern "C" int inference_cuda_derived_kv_fit_cov_launch(
         a.is_v = in->is_v;
         a.qcov_reg_eps = in->qcov_reg_eps;
         Failure failure;
-        derived_kv_fit_cov_k<<<in->n_kv_head, 256, 0, (cudaStream_t)stream>>>(a);
+        const cudaStream_t cs = (cudaStream_t)stream;
+        const dim3 grid_rows((in->head_dim + 7) / 8, in->n_kv_head);
+        const dim3 grid_tql(in->head_dim / 32, in->n_kv_head);
+        derived_kv_fit_prep_k<<<in->n_kv_head, 1024, 0, cs>>>(a);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        if (failure.err == INFERENCE_CUDA_OK) {
+            derived_kv_fit_tmp_k<<<grid_rows, 256, 0, cs>>>(a);
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        }
+        if (failure.err == INFERENCE_CUDA_OK) {
+            derived_kv_fit_s_k<<<grid_rows, 256, 0, cs>>>(a);
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        }
+        if (failure.err == INFERENCE_CUDA_OK) {
+            derived_kv_fit_trid_k<<<in->n_kv_head, 1024, 0, cs>>>(a);
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        }
+        if (failure.err == INFERENCE_CUDA_OK) {
+            derived_kv_fit_tql2_k<<<grid_tql, 32, 0, cs>>>(a);
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        }
+        if (failure.err == INFERENCE_CUDA_OK) {
+            derived_kv_fit_finish_k<<<grid_rows, 256, 0, cs>>>(a);
+            failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        }
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {
