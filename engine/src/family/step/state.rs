@@ -689,6 +689,27 @@ impl<B> State<B> {
         self.record.as_ref()
     }
 
+    /// Disjoint mutable access to the recurrent ring/record buffers and per-visit K/V planes
+    /// for direct unified-memory streaming restore.
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn streaming_buffers_mut(
+        &mut self,
+    ) -> (
+        Option<&mut B>,
+        Option<&mut B>,
+        Vec<(&mut B, Option<&mut B>, VisitStateSpec)>,
+    ) {
+        let visits = self
+            .keys
+            .iter_mut()
+            .zip(self.values.iter_mut())
+            .zip(self.visit_meta.iter().copied())
+            .map(|((k, v), spec)| (k, v.as_mut(), spec))
+            .collect();
+        (self.ring.as_mut(), self.record.as_mut(), visits)
+    }
+
     /// The pooled keys of attention slot `slot`, `f32 [cap_blocks][head_dim]`; refused for a
     /// visit the layout gives no indexer.
     #[cfg_attr(

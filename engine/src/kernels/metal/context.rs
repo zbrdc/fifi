@@ -688,6 +688,21 @@ impl DeviceBuffer {
             .map_err(|_| adapter_bug("the host write into a Metal buffer"))
     }
 
+    /// Settles in-flight GPU work binding this buffer and exposes its unified-memory storage
+    /// `[offset..offset + bytes]` for exclusive host mutation while the returned borrow is held.
+    pub(crate) fn range_bytes_mut(
+        &mut self,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<&mut [u8], EngError> {
+        ensure_usable(&TERMINAL)?;
+        self.check_writable()?;
+        let _ = self.range(offset, bytes)?;
+        self.shared.settle(self.raw.pointer())?;
+        native::buffer_slice_mut(&mut self.raw, offset, bytes)
+            .map_err(|_| adapter_bug("the host storage of a Metal buffer"))
+    }
+
     /// Encodes a fill of the `bytes` bytes at `offset` with zero into `frame`, behind the work
     /// the frame encoded before: the next work of the frame reads the zeros. The device fills;
     /// the host neither waits nor copies. `BadRequest` for an empty range and for one past

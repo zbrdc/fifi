@@ -978,6 +978,21 @@ impl DiskTier {
         self.finish_read_miss(candidate, read)
     }
 
+    /// Reads `candidate` directly into disjoint `(slab_offset, &mut [u8])` destination slices
+    /// in parallel, preserving full integrity verification before returning `Ok`.
+    pub(crate) fn read_into_targets(
+        &mut self,
+        candidate: &Candidate,
+        prompt: &[u32],
+        shape: &SlabLayout,
+        targets: &mut [super::SlabTarget<'_>],
+    ) -> Result<ReadStats, bool> {
+        let read = self
+            .cache
+            .read_into_targets(candidate, prompt, shape, targets);
+        self.finish_read_miss(candidate, read)
+    }
+
     fn finish_read_miss(
         &mut self,
         candidate: &Candidate,

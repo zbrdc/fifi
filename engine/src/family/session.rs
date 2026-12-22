@@ -230,8 +230,23 @@ pub(crate) trait TokenStepper {
             "this stepper does not support streaming disk restore".to_string(),
         ))
     }
-    /// Discards any partial state from an aborted or corrupt streaming disk restore.
+    /// Aborts any partial state from a streaming disk restore.
     fn abort_streaming_restore(&mut self) {}
+    /// Optional zero-copy parallel direct streaming restore hook for unified-memory steppers
+    /// whose device buffers can be written directly via disjoint `(slab_offset, &mut [u8])`
+    /// slices. Returns `Ok(true)` if `read` succeeded and the restored state is committed,
+    /// `Ok(false)` to fall back to [`Self::begin_streaming_restore`], or `Err(removed)` after
+    /// resetting partial state on read failure.
+    #[allow(clippy::type_complexity)]
+    fn try_direct_streaming_restore(
+        &mut self,
+        _positions: usize,
+        _read: &mut dyn FnMut(
+            &mut [crate::family::kv_disk::SlabTarget<'_>],
+        ) -> std::result::Result<(), bool>,
+    ) -> std::result::Result<bool, bool> {
+        Ok(false)
+    }
     /// Exports a full self-contained [`StateSnapshot`] at `self.fed()` positions, when supported.
     fn export_snapshot(&mut self) -> Result<Option<crate::family::step::snapshot::StateSnapshot>> {
         Ok(None)

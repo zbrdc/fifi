@@ -1384,6 +1384,157 @@ impl MetalStepRunner {
         let _ = self.reset();
     }
 
+    /// Reads a verified disk checkpoint directly into this runner's unified-memory Metal buffers
+    /// through disjoint `(slab_offset, &mut [u8])` slices, bypassing `RowStreamingReassembler`,
+    /// intermediate chunk buffers, and host-to-buffer copy passes.
+    pub(crate) fn try_direct_streaming_restore(
+        &mut self,
+        positions: usize,
+        read: &mut dyn FnMut(&mut [crate::family::kv_disk::SlabTarget<'_>]) -> Result<(), bool>,
+    ) -> Result<bool, bool> {
+        if self.streaming_restore.is_some()
+            || self.snapshot_shape.extra_fixed.is_some()
+            || self
+                .snapshot_shape
+                .visits
+                .iter()
+                .any(|v| v.indexer.is_some())
+            || positions > self.cache_rows
+        {
+            return Ok(false);
+        }
+        let Ok((total_bytes, fixed_bytes, planes)) =
+            super::state_disk::plan_snapshot_slab(&self.snapshot_shape, positions)
+        else {
+            return Ok(false);
+        };
+        let ring_len = self.snapshot_shape.ring.unwrap_or(0);
+        let record_len = self.snapshot_shape.record.unwrap_or(0);
+        if fixed_bytes != ring_len.saturating_add(record_len) {
+            return Ok(false);
+        }
+        if self.frame.drain().is_err() {
+            return Ok(false);
+        }
+        let mut by_slot = vec![(None, None); self.snapshot_shape.visits.len()];
+        for span in planes {
+            let Some(entry) = by_slot.get_mut(span.visit_slot) else {
+                return Ok(false);
+            };
+            if span.is_value {
+                if entry.1.replace(span).is_some() {
+                    return Ok(false);
+                }
+            } else if entry.0.replace(span).is_some() {
+                return Ok(false);
+            }
+        }
+        let read_res = {
+            let (ring_buf, record_buf, visits) = self.state.streaming_buffers_mut();
+            if visits.len() != by_slot.len() {
+                return Ok(false);
+            }
+            let mut targets: Vec<crate::family::kv_disk::SlabTarget<'_>> =
+                Vec::with_capacity(2 + by_slot.len() * 4);
+            if ring_len > 0 {
+                let Some(buf) = ring_buf else {
+                    return Ok(false);
+                };
+                let Ok(slice) = buf.range_bytes_mut(0, ring_len) else {
+                    return Ok(false);
+                };
+                targets.push((0, slice));
+            }
+            if record_len > 0 {
+                let Some(buf) = record_buf else {
+                    return Ok(false);
+                };
+                let Ok(slice) = buf.range_bytes_mut(0, record_len) else {
+                    return Ok(false);
+                };
+                targets.push((ring_len, slice));
+            }
+            let mut covered = ring_len + record_len;
+            for ((k_buf, v_buf, spec), (k_span, v_span)) in visits.into_iter().zip(by_slot) {
+                for (buf_opt, span_opt) in [(Some(k_buf), k_span), (v_buf, v_span)] {
+                    let Some(span) = span_opt else {
+                        continue;
+                    };
+                    let Some(buf) = buf_opt else {
+                        return Ok(false);
+                    };
+                    let plane_len = span.slab_end.saturating_sub(span.slab_start);
+                    if span.row_bytes == 0 || !plane_len.is_multiple_of(span.row_bytes) {
+                        return Ok(false);
+                    }
+                    let rows = plane_len / span.row_bytes;
+                    if rows == 0 {
+                        continue;
+                    }
+                    if spec.sliding.is_none() {
+                        let Some(off) = span.first_logical_pos.checked_mul(span.row_bytes) else {
+                            return Ok(false);
+                        };
+                        let Ok(slice) = buf.range_bytes_mut(off, plane_len) else {
+                            return Ok(false);
+                        };
+                        targets.push((span.slab_start, slice));
+                    } else {
+                        if spec.physical_rows == 0 || rows > spec.physical_rows {
+                            return Ok(false);
+                        }
+                        let start_cell = span.first_logical_pos % spec.physical_rows;
+                        let first_run = rows.min(spec.physical_rows - start_cell);
+                        let rem = rows - first_run;
+                        let first_bytes = first_run * span.row_bytes;
+                        if rem == 0 {
+                            let Ok(slice) =
+                                buf.range_bytes_mut(start_cell * span.row_bytes, first_bytes)
+                            else {
+                                return Ok(false);
+                            };
+                            targets.push((span.slab_start, slice));
+                        } else {
+                            let Some(ring_bytes) = spec.physical_rows.checked_mul(span.row_bytes)
+                            else {
+                                return Ok(false);
+                            };
+                            let Ok(full) = buf.range_bytes_mut(0, ring_bytes) else {
+                                return Ok(false);
+                            };
+                            let (head, tail) = full.split_at_mut(start_cell * span.row_bytes);
+                            targets.push((span.slab_start, &mut tail[..first_bytes]));
+                            targets.push((
+                                span.slab_start + first_bytes,
+                                &mut head[..rem * span.row_bytes],
+                            ));
+                        }
+                    }
+                    covered = covered.saturating_add(plane_len);
+                }
+            }
+            if covered != total_bytes {
+                return Ok(false);
+            }
+            read(&mut targets)
+        };
+        if let Err(removed) = read_res {
+            self.abort_streaming_restore();
+            return Err(removed);
+        }
+        if self.attn_status.write(0, &0u32.to_le_bytes()).is_err() {
+            self.abort_streaming_restore();
+            return Err(false);
+        }
+        if let Some((_, scratch)) = &self.moe
+            && scratch.status.write(0, &0u32.to_le_bytes()).is_err()
+        {
+            self.abort_streaming_restore();
+            return Err(false);
+        }
+        Ok(true)
+    }
+
     /// Resets every carried DeltaNet ring/record and KV cache plane on the GPU.
     pub(crate) fn reset(&mut self) -> Result<(), EngError> {
         self.state.reset(&self.frame)?;
@@ -2055,6 +2206,28 @@ impl TokenStepper for MetalTokenStepper {
         self.fed = 0;
         self.generation += 1;
         self.failed = false;
+    }
+
+    fn try_direct_streaming_restore(
+        &mut self,
+        positions: usize,
+        read: &mut dyn FnMut(&mut [crate::family::kv_disk::SlabTarget<'_>]) -> Result<(), bool>,
+    ) -> Result<bool, bool> {
+        match self.runner.try_direct_streaming_restore(positions, read) {
+            Ok(true) => {
+                self.fed = positions;
+                self.generation += 1;
+                self.failed = false;
+                Ok(true)
+            }
+            Ok(false) => Ok(false),
+            Err(removed) => {
+                self.fed = 0;
+                self.generation += 1;
+                self.failed = false;
+                Err(removed)
+            }
+        }
     }
 }
 
@@ -3934,5 +4107,242 @@ mod tests {
             "prefill+decode vs sequential decode max_diff={max_diff}"
         );
         stepper.reset().expect("stepper reset");
+    }
+
+    #[test]
+    fn metal_token_stepper_direct_streaming_restore_ring_wrap_and_abort() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-muse-direct.gguf");
+        write_synthetic_muse_gguf(&path);
+
+        let runner = MetalStepRunner::open_gguf_muse(&path, 64, 4).expect("open_gguf_muse");
+        let mut stepper = MetalTokenStepper::new(runner);
+        let baseline_live_bytes = stepper.runner.live_bytes();
+
+        // Window=8, slack=16 => physical_rows=24; positions=28 starts at 20 and wraps 4+4 rows.
+        let positions = 28usize;
+        let shape = stepper.runner.snapshot_shape().clone();
+        let (total_bytes, fixed_bytes, planes) =
+            crate::family::step::state_disk::plan_snapshot_slab(&shape, positions)
+                .expect("plan slab");
+        let mut saw_wrap = false;
+        for span in &planes {
+            let spec = stepper
+                .runner
+                .state
+                .visit_spec(span.visit_slot)
+                .expect("visit spec");
+            let rows = (span.slab_end - span.slab_start) / span.row_bytes;
+            if spec.sliding.is_some()
+                && (span.first_logical_pos % spec.physical_rows) + rows > spec.physical_rows
+            {
+                saw_wrap = true;
+            }
+        }
+        let mut slab: Vec<u8> = (0..total_bytes)
+            .map(|i: usize| ((i.wrapping_mul(73) ^ (i >> 8).wrapping_mul(19)) & 0xFF) as u8)
+            .collect();
+        if fixed_bytes > 0 {
+            for (i, b) in slab[..fixed_bytes].iter_mut().enumerate() {
+                *b = ((i * 29 + 3) & 0xFF) as u8;
+            }
+        }
+
+        // First confirm abort/error resets fed == 0 and preserves live_bytes.
+        let err = stepper.try_direct_streaming_restore(positions, &mut |targets| {
+            assert!(!targets.is_empty());
+            Err(true)
+        });
+        assert_eq!(err, Err(true));
+        assert_eq!(stepper.fed(), 0);
+        assert_eq!(stepper.runner.live_bytes(), baseline_live_bytes);
+
+        // Now restore the full slab directly into Metal unified-memory buffers and verify exact bytes.
+        let ok = stepper.try_direct_streaming_restore(positions, &mut |targets| {
+            for (slab_start, dst) in targets.iter_mut() {
+                let len = dst.len();
+                dst.copy_from_slice(&slab[*slab_start..*slab_start + len]);
+            }
+            Ok(())
+        });
+        assert_eq!(ok, Ok(true));
+        assert_eq!(stepper.fed(), positions);
+        assert_eq!(stepper.runner.live_bytes(), baseline_live_bytes);
+
+        for span in &planes {
+            let spec = stepper
+                .runner
+                .state
+                .visit_spec(span.visit_slot)
+                .expect("visit spec");
+            let buf = if span.is_value {
+                stepper
+                    .runner
+                    .state
+                    .value_buffer(span.visit_slot)
+                    .expect("value_buffer")
+                    .expect("value plane present")
+            } else {
+                stepper
+                    .runner
+                    .state
+                    .key_buffer(span.visit_slot)
+                    .expect("key_buffer")
+            };
+            let rows = (span.slab_end - span.slab_start) / span.row_bytes;
+            let got = MetalStepRunner::read_plane_rows(
+                buf,
+                spec.physical_rows,
+                spec.sliding.is_some(),
+                span.first_logical_pos,
+                rows,
+                span.row_bytes,
+            )
+            .expect("read_plane_rows");
+            assert_eq!(got.as_slice(), &slab[span.slab_start..span.slab_end]);
+        }
+        assert!(saw_wrap, "expected sliding window wrap coverage");
+        stepper.reset().expect("reset");
+    }
+
+    /// Compares legacy chunked `read_into` + `buf.write` against direct unified-memory
+    /// `read_into_targets` into 32 separate 8 MiB `MTLResourceStorageModeShared` buffers (256 MiB).
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn metal_direct_targets_vs_chunked_probe() {
+        use crate::family::kv_disk::{
+            CHUNK_BYTES, Capture, FamilyContract, KvDisk, LoadIdentity, ObjectRole, Push,
+            SlabTarget, WriteEvent, WriteSpec, object_per_part,
+        };
+        const STRIPES: usize = 32;
+        let stripe = CHUNK_BYTES;
+        let ctx = MetalContext::new().expect("MetalContext");
+        let mut metal_bufs: Vec<MetalBuffer> = (0..STRIPES)
+            .map(|_| ctx.allocate(stripe).expect("alloc MetalBuffer"))
+            .collect();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root_dir = dir.path().join("kv-metal-probe");
+        let identity = LoadIdentity::unscoped(
+            "metal-targets-probe",
+            "tok",
+            "tpl",
+            "steps-fp16",
+            "probe-32x8m",
+            FamilyContract {
+                adapter: "metal.probe",
+                backend: "metal.apple-silicon",
+                snapshot_schema: "probe.v1",
+                payload_abi: "probe.payload.v1",
+                position_policy: "absolute",
+                render_mode: "chat",
+            },
+        );
+        let (mut cache, _) = KvDisk::open(&root_dir, 2 << 30, &identity).expect("open KvDisk");
+        let parts: Vec<Vec<u8>> = (0..STRIPES)
+            .map(|s| {
+                let mut v = vec![0u8; stripe];
+                let seed = (s as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_1234_5678;
+                for (i, w) in v.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                    let x = seed.wrapping_add((i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                    *w = (x ^ (x >> 30)).to_le_bytes();
+                }
+                v
+            })
+            .collect();
+        let lens = vec![stripe; STRIPES];
+        let roles = vec![ObjectRole::Pages; STRIPES];
+        let layout = object_per_part(&lens);
+        let key: Vec<u32> = (0..crate::family::kv_disk::MIN_POSITIONS + 16)
+            .map(|i| (12_000 + i) as u32)
+            .collect();
+        let job = cache
+            .begin_write(WriteSpec {
+                tokens: key.clone(),
+                capture: Capture::Tip,
+                object_bytes: vec![stripe as u64; STRIPES],
+                object_roles: roles,
+                reused_objects: Vec::new(),
+            })
+            .expect("begin_write");
+        for part in &parts {
+            let mut chunk = part.clone();
+            loop {
+                match cache.push(&job, chunk) {
+                    Push::Sent => break,
+                    Push::Full(back) => {
+                        chunk = back;
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Push::Dead => panic!("writer stopped"),
+                }
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        loop {
+            if cache
+                .poll()
+                .into_iter()
+                .any(|ev| matches!(ev, WriteEvent::Done { id, .. } if id == job.id()))
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "save timed out");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut prompt = key.clone();
+        prompt.extend_from_slice(&[7, 8, 9]);
+        let cand = cache.lookup(&prompt).expect("entry exists");
+        let obj_bytes = layout.object_bytes();
+        for round in 0..4 {
+            let t = std::time::Instant::now();
+            let stats = cache
+                .read(&cand, &prompt, &obj_bytes, &mut |obj, off, bytes| {
+                    metal_bufs[obj].write(off as usize, bytes).map_err(|e| {
+                        crate::family::expert_bank::disk_store::DiskMiss::Refused(format!("{e:?}"))
+                    })
+                })
+                .expect("legacy Metal read_into");
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            if round == 0 {
+                for (s, part) in parts.iter().enumerate() {
+                    assert_eq!(metal_bufs[s].read(0, stripe).expect("readback"), *part);
+                }
+            }
+            eprintln!(
+                "metal legacy read_into+write warm {round}: {ms:.3} ms ({:.2} MB/s) inner_ms={:.3} rings={}",
+                stats.bytes as f64 / 1e3 / ms,
+                stats.ms,
+                stats.rings_used
+            );
+        }
+        for round in 0..4 {
+            let t = std::time::Instant::now();
+            let mut targets: Vec<SlabTarget<'_>> = metal_bufs
+                .iter_mut()
+                .enumerate()
+                .map(|(s, b)| {
+                    (
+                        s * stripe,
+                        b.range_bytes_mut(0, stripe).expect("range_bytes_mut"),
+                    )
+                })
+                .collect();
+            let stats = cache
+                .read_into_targets(&cand, &prompt, &layout, &mut targets)
+                .expect("direct Metal read_into_targets");
+            drop(targets);
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            if round == 0 {
+                for (s, part) in parts.iter().enumerate() {
+                    assert_eq!(metal_bufs[s].read(0, stripe).expect("readback"), *part);
+                }
+            }
+            eprintln!(
+                "metal direct read_into_targets warm {round}: {ms:.3} ms ({:.2} MB/s) inner_ms={:.3} rings={}",
+                stats.bytes as f64 / 1e3 / ms,
+                stats.ms,
+                stats.rings_used
+            );
+        }
     }
 }

@@ -3378,6 +3378,32 @@ impl KvDisk {
         )
     }
 
+    /// Reads the entry directly into disjoint `(slab_offset, &mut [u8])` destination slices in
+    /// parallel according to `shape`, eliminating intermediate chunk buffers, mutexes, and copy
+    /// stages while preserving full SHA-256 and CRC32C verification before returning `Ok`.
+    /// Requires `targets` to cover every non-empty run of `shape` without overlaps; returns
+    /// `Err(DiskMiss::Refused)` before spawning I/O otherwise. Note that target slice slots are
+    /// moved out during intersection (callers release them after return) and discarded on `Err`.
+    pub(crate) fn read_into_targets(
+        &mut self,
+        candidate: &Candidate,
+        prompt: &[u32],
+        shape: &SlabLayout,
+        targets: &mut [SlabTarget<'_>],
+    ) -> Result<ReadStats, DiskMiss> {
+        self.cancel_async_read();
+        read_entry_into_targets(
+            &self.shared,
+            &mut self.rings,
+            candidate,
+            prompt,
+            shape,
+            targets,
+            None,
+            None,
+        )
+    }
+
     /// Reads the entry directly into `target` in parallel according to `shape`, eliminating the
     /// intermediate per-chunk copy, recycle mutex, and single-threaded scatter bottleneck while
     /// preserving full SHA-256 and CRC32C verification before returning `Ok`. Falls back cleanly
@@ -3744,6 +3770,48 @@ fn read_entry_into(
     )
 }
 
+/// Disjoint caller destination slice mapped to `slab_offset` in a [`SlabLayout`].
+pub(crate) type SlabTarget<'a> = (usize, &'a mut [u8]);
+
+#[allow(clippy::too_many_arguments)]
+fn read_entry_into_targets(
+    shared: &Arc<Shared>,
+    rings: &mut [ODirectRing],
+    candidate: &Candidate,
+    prompt: &[u32],
+    shape: &SlabLayout,
+    targets: &mut [SlabTarget<'_>],
+    cancel: Option<&AtomicBool>,
+    preacquired_fence: Option<ActiveKvReadFence>,
+) -> Result<ReadStats, DiskMiss> {
+    let began = Instant::now();
+    let fence =
+        preacquired_fence.unwrap_or_else(|| ActiveKvReadFence::acquire(shared, candidate.sha.0));
+    let mut verified_objects: Vec<H64> = Vec::new();
+    let mut corrupt_objects: Vec<H64> = Vec::new();
+    let outcome = read_inner_on_targets(
+        shared,
+        rings,
+        candidate,
+        prompt,
+        shape,
+        targets,
+        false,
+        cancel,
+        &mut verified_objects,
+        &mut corrupt_objects,
+    );
+    finish_read_fence(
+        shared,
+        candidate,
+        began,
+        fence,
+        outcome,
+        &verified_objects,
+        &corrupt_objects,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_entry_into_slice(
     shared: &Arc<Shared>,
@@ -3760,13 +3828,15 @@ fn read_entry_into_slice(
         preacquired_fence.unwrap_or_else(|| ActiveKvReadFence::acquire(shared, candidate.sha.0));
     let mut verified_objects: Vec<H64> = Vec::new();
     let mut corrupt_objects: Vec<H64> = Vec::new();
-    let outcome = read_inner_on_slice(
+    let mut targets = [(0usize, target)];
+    let outcome = read_inner_on_targets(
         shared,
         rings,
         candidate,
         prompt,
         shape,
-        target,
+        &mut targets,
+        true,
         cancel,
         &mut verified_objects,
         &mut corrupt_objects,
@@ -4007,18 +4077,21 @@ fn read_inner_on(
     }
 }
 
-/// Reads and verifies every dependency directly into disjoint `&mut [u8]` sub-slices of `target`
-/// across all active reader workers, eliminating the intermediate chunk buffer copy, recycle
-/// mutex, channel hop, and single-threaded scatter/page-fault bottleneck. Falls back cleanly to
-/// [`read_inner_on`] when `shape` contains overlapping slab spans.
+/// Reads and verifies every dependency directly into disjoint caller `(slab_offset, &mut [u8])`
+/// slices across all active reader workers, eliminating intermediate chunk buffers, recycle
+/// mutexes, channel hops, and single-threaded scatter bottlenecks. When `allow_overlap_fallback`
+/// is true (single contiguous slab slice at offset 0), overlapping slab runs fall back cleanly
+/// to [`read_inner_on`]; otherwise overlaps or incomplete target coverage fail closed with
+/// `DiskMiss::Refused` before spawning I/O.
 #[allow(clippy::too_many_arguments)]
-fn read_inner_on_slice(
+fn read_inner_on_targets(
     shared: &Shared,
     rings: &mut [ODirectRing],
     candidate: &Candidate,
     prompt: &[u32],
     shape: &SlabLayout,
-    target: &mut [u8],
+    targets: &mut [SlabTarget<'_>],
+    allow_overlap_fallback: bool,
     cancel: Option<&AtomicBool>,
     verified_objects: &mut Vec<H64>,
     corrupt_objects: &mut Vec<H64>,
@@ -4042,6 +4115,8 @@ fn read_inner_on_slice(
     )?;
     let deps = &manifest.dependencies;
     let mut run_spans: Vec<(usize, usize, usize, u64)> = Vec::new();
+    let single_limit = (allow_overlap_fallback && targets.len() == 1 && targets[0].0 == 0)
+        .then(|| targets[0].1.len());
     for (obj_idx, &(dep_idx, obj_dep_offset, _)) in logical.iter().enumerate() {
         let mut within = 0u64;
         for run in &shape.objects[obj_idx] {
@@ -4049,7 +4124,7 @@ fn read_inner_on_slice(
                 let end = run
                     .slab
                     .checked_add(run.bytes)
-                    .filter(|&end| end <= target.len())
+                    .filter(|&end| single_limit.is_none_or(|limit| end <= limit))
                     .ok_or_else(|| DiskMiss::Refused("kv disk: a part past the snapshot".into()))?;
                 run_spans.push((run.slab, end, dep_idx, obj_dep_offset + within));
                 within += run.bytes as u64;
@@ -4059,34 +4134,90 @@ fn read_inner_on_slice(
     run_spans.sort_unstable_by_key(|&(start, end, _, _)| (start, end));
     let has_overlap = run_spans.windows(2).any(|pair| pair[0].1 > pair[1].0);
     if has_overlap {
-        return read_inner_on(
-            shared,
-            rings,
-            candidate,
-            prompt,
-            &object_bytes,
-            cancel,
-            &mut |object, offset, bytes| {
-                shape
-                    .scatter(object, offset, bytes, &mut |slab, part| {
-                        host_store::place_in_vec(target, slab, part)
-                    })
-                    .map_err(|error| DiskMiss::Refused(format!("{error:?}")))
-            },
-            verified_objects,
-            corrupt_objects,
-        );
+        if allow_overlap_fallback && targets.len() == 1 && targets[0].0 == 0 {
+            let target = &mut *targets[0].1;
+            return read_inner_on(
+                shared,
+                rings,
+                candidate,
+                prompt,
+                &object_bytes,
+                cancel,
+                &mut |object, offset, bytes| {
+                    shape
+                        .scatter(object, offset, bytes, &mut |slab, part| {
+                            host_store::place_in_vec(target, slab, part)
+                        })
+                        .map_err(|error| DiskMiss::Refused(format!("{error:?}")))
+                },
+                verified_objects,
+                corrupt_objects,
+            );
+        }
+        return Err(DiskMiss::Refused(
+            "kv disk: overlapping slab runs require buffered scatter".into(),
+        ));
+    }
+    targets.sort_unstable_by_key(|(start, _)| *start);
+    let mut prev_end = 0usize;
+    for (i, (start, buf)) in targets.iter().enumerate() {
+        let end = start
+            .checked_add(buf.len())
+            .ok_or_else(|| DiskMiss::Refused("kv disk: read target overflows usize".into()))?;
+        if i > 0 && *start < prev_end {
+            return Err(DiskMiss::Refused(
+                "kv disk: overlapping read targets".into(),
+            ));
+        }
+        prev_end = end;
     }
     let mut slices_by_dep: Vec<DepSlices<'_>> = (0..deps.len()).map(|_| Vec::new()).collect();
-    let mut rest: &mut [u8] = target;
-    let mut cursor = 0usize;
-    for (slab_start, slab_end, dep_idx, dep_offset) in run_spans {
-        let (_, after_gap) = rest.split_at_mut(slab_start - cursor);
-        let (chunk, tail) = after_gap.split_at_mut(slab_end - slab_start);
-        rest = tail;
-        cursor = slab_end;
-        let len = (slab_end - slab_start) as u64;
-        slices_by_dep[dep_idx].push((dep_offset, dep_offset + len, chunk));
+    let mut matched_bytes = 0u64;
+    let mut run_idx = 0usize;
+    for (t_start, t_buf) in targets.iter_mut() {
+        let mut rest: &mut [u8] = std::mem::take(t_buf);
+        if rest.is_empty() {
+            continue;
+        }
+        let mut cursor = *t_start;
+        let t_end = cursor + rest.len();
+        while run_idx < run_spans.len() {
+            let (r_start, r_end, dep_idx, dep_offset) = run_spans[run_idx];
+            if r_end <= cursor {
+                run_idx += 1;
+                continue;
+            }
+            if r_start >= t_end {
+                break;
+            }
+            let ov_start = r_start.max(cursor);
+            let ov_end = r_end.min(t_end);
+            let skip = ov_start - cursor;
+            let take = ov_end - ov_start;
+            let (_, after_gap) = rest.split_at_mut(skip);
+            let (chunk, tail) = after_gap.split_at_mut(take);
+            rest = tail;
+            cursor = ov_end;
+            let off_in_run = (ov_start - r_start) as u64;
+            let len = take as u64;
+            slices_by_dep[dep_idx].push((
+                dep_offset + off_in_run,
+                dep_offset + off_in_run + len,
+                chunk,
+            ));
+            matched_bytes += len;
+            if ov_end == r_end {
+                run_idx += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    let expected_bytes: u64 = run_spans.iter().map(|&(s, e, _, _)| (e - s) as u64).sum();
+    if matched_bytes != expected_bytes {
+        return Err(DiskMiss::Refused(format!(
+            "kv disk: read targets covered {matched_bytes} B of {expected_bytes} B"
+        )));
     }
     let dep_jobs: Vec<Mutex<Option<DepSlices<'_>>>> = slices_by_dep
         .into_iter()

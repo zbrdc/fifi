@@ -4272,6 +4272,106 @@ fn read_into_slice_matches_read_into_across_deduped_and_striped_objects() {
 }
 
 #[test]
+fn read_into_targets_splits_across_runs_and_rejects_gaps_and_overlaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_dir = dir.path().join("kv-direct-targets");
+    with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        let (mut cache, _) = KvDisk::open(&root_dir, 128 << 20, &load("direct-targets")).unwrap();
+        let a: Vec<u8> = (0..1_000_000usize).map(|i| (i * 13 + 7) as u8).collect();
+        let b: Vec<u8> = (0..400_000usize).map(|i| (i * 31 + 5) as u8).collect();
+        let c: Vec<u8> = (0..600_000usize).map(|i| (i * 19 + 1) as u8).collect();
+        let parts = vec![a.clone(), b.clone(), c.clone()];
+        let total = a.len() + b.len() + c.len();
+        let layout = SlabLayout {
+            objects: vec![
+                vec![slab::Run {
+                    slab: 0,
+                    bytes: a.len(),
+                }],
+                vec![slab::Run {
+                    slab: a.len(),
+                    bytes: b.len(),
+                }],
+                vec![slab::Run {
+                    slab: a.len() + b.len(),
+                    bytes: c.len(),
+                }],
+            ],
+            roles: roles_of(3),
+        };
+        let key = tokens(4_300, 1);
+        store(&mut cache, &key, Capture::Tip, &parts).unwrap();
+        let prompt = extended(&key, 3);
+        let cand = cache.lookup(&prompt).expect("entry should be found");
+
+        let mut expected = vec![0u8; total];
+        cache
+            .read_into_slice(&cand, &prompt, &layout, &mut expected)
+            .unwrap();
+
+        // Target 0 spans all of `a` + first 100 KiB of `b`; Target 1 takes the rest of `b` + all
+        // of `c` (passed out of order to verify sorting and cross-run splitting).
+        let split = a.len() + 100_000;
+        let mut p1 = vec![0u8; total - split];
+        let mut p0 = vec![0u8; split];
+        let mut empty = vec![0u8; 0];
+        let mut targets: Vec<SlabTarget<'_>> = vec![
+            (split, p1.as_mut_slice()),
+            (0, empty.as_mut_slice()),
+            (0, p0.as_mut_slice()),
+        ];
+        cache
+            .read_into_targets(&cand, &prompt, &layout, &mut targets)
+            .unwrap();
+        assert_eq!(&p0[..], &expected[..split]);
+        assert_eq!(&p1[..], &expected[split..]);
+
+        // Gap in target coverage fails closed with Refused and preserves the cached entry.
+        let mut g0 = vec![0u8; split - 1];
+        let mut g1 = vec![0u8; total - split];
+        let mut gap_targets: Vec<SlabTarget<'_>> =
+            vec![(0, g0.as_mut_slice()), (split, g1.as_mut_slice())];
+        assert!(matches!(
+            cache.read_into_targets(&cand, &prompt, &layout, &mut gap_targets),
+            Err(DiskMiss::Refused(_))
+        ));
+        assert!(cache.lookup(&prompt).is_some());
+
+        // Overlapping targets fail closed with Refused and preserve the cached entry.
+        let mut o0 = vec![0u8; split + 1];
+        let mut o1 = vec![0u8; total - split];
+        let mut overlap_targets: Vec<SlabTarget<'_>> =
+            vec![(0, o0.as_mut_slice()), (split, o1.as_mut_slice())];
+        assert!(matches!(
+            cache.read_into_targets(&cand, &prompt, &layout, &mut overlap_targets),
+            Err(DiskMiss::Refused(_))
+        ));
+        assert!(cache.lookup(&prompt).is_some());
+
+        // Corrupt object fails closed with Corrupt and removes the entry.
+        let obj_dir = root_dir.join("objects");
+        let target_file = std::fs::read_dir(&obj_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.metadata().map(|m| m.len()).unwrap_or(0) == b.len() as u64)
+            .unwrap();
+        let mut raw = std::fs::read(&target_file).unwrap();
+        raw[128] ^= 0xAA;
+        std::fs::write(&target_file, &raw).unwrap();
+        let mut b0 = vec![0u8; split];
+        let mut b1 = vec![0u8; total - split];
+        let mut bad_targets: Vec<SlabTarget<'_>> =
+            vec![(0, b0.as_mut_slice()), (split, b1.as_mut_slice())];
+        assert!(matches!(
+            cache.read_into_targets(&cand, &prompt, &layout, &mut bad_targets),
+            Err(DiskMiss::Corrupt(_))
+        ));
+        assert!(cache.lookup(&prompt).is_none());
+    });
+}
+
+#[test]
 fn group_commit_batches_four_entries_into_one_sync_pair_handles_tip_abort_and_rollback() {
     with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
         let dir = tempfile::tempdir().unwrap();
@@ -5090,6 +5190,129 @@ fn striped_read_and_dedup_probe() {
         .expect("k3 read_into_slice must succeed");
     for (s, part) in parts.iter().enumerate() {
         assert_eq!(&dst[s * stripe..(s + 1) * stripe], part.as_slice());
+    }
+}
+
+/// Compares legacy chunked `read_into` scatter against direct parallel `read_into_targets` across
+/// 32 separate 8 MiB plane buffers (256 MiB total).
+#[test]
+#[ignore = "a measurement, not a check"]
+fn read_into_targets_vs_chunked_probe() {
+    const STRIPES: usize = 32;
+    let stripe = CHUNK_BYTES;
+    let dir = tempfile::tempdir().unwrap();
+    let root_dir = dir.path().join("kv-targets-probe");
+    let (mut cache, _) = KvDisk::open(&root_dir, 2 << 30, &load("targets-probe")).unwrap();
+    let parts: Vec<Vec<u8>> = (0..STRIPES)
+        .map(|s| {
+            let mut v = vec![0u8; stripe];
+            let seed = (s as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_1234_5678;
+            for (i, w) in v.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let x = seed.wrapping_add((i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                *w = (x ^ (x >> 30)).to_le_bytes();
+            }
+            v
+        })
+        .collect();
+    let lens: Vec<u64> = vec![stripe as u64; STRIPES];
+    let roles = vec![ObjectRole::Pages; STRIPES];
+    let layout = SlabLayout {
+        objects: (0..STRIPES)
+            .map(|s| {
+                vec![slab::Run {
+                    slab: s * stripe,
+                    bytes: stripe,
+                }]
+            })
+            .collect(),
+        roles: roles.clone(),
+    };
+    let key = tokens(12_000, 1);
+    let job = cache
+        .begin_write(WriteSpec {
+            tokens: key.clone(),
+            capture: Capture::Tip,
+            object_bytes: lens.clone(),
+            object_roles: roles,
+            reused_objects: Vec::new(),
+        })
+        .unwrap();
+    for part in &parts {
+        let mut chunk = part.clone();
+        loop {
+            match cache.push(&job, chunk) {
+                Push::Sent => break,
+                Push::Full(back) => {
+                    chunk = back;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Push::Dead => panic!("writer stopped"),
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        if cache
+            .poll()
+            .into_iter()
+            .any(|ev| matches!(ev, WriteEvent::Done { id, .. } if id == job.id()))
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for save");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let prompt = extended(&key, 3);
+    let cand = cache.lookup(&prompt).expect("entry must exist");
+    let obj_bytes = layout.object_bytes();
+    let mut planes: Vec<Vec<u8>> = (0..STRIPES).map(|_| vec![0u8; stripe]).collect();
+    for round in 0..4 {
+        let t = Instant::now();
+        let stats = cache
+            .read(&cand, &prompt, &obj_bytes, &mut |obj, off, bytes| {
+                planes[obj][off as usize..off as usize + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            })
+            .expect("chunked read must succeed");
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        if round == 0 {
+            for (s, part) in parts.iter().enumerate() {
+                assert_eq!(&planes[s], part);
+            }
+        }
+        eprintln!(
+            "chunked read_into warm {round}: {ms:.3} ms ({:.2} MB/s) inner_ms={:.3} rings={}",
+            stats.bytes as f64 / 1e3 / ms,
+            stats.ms,
+            stats.rings_used
+        );
+    }
+    for round in 0..4 {
+        for p in &mut planes {
+            p.fill(0);
+        }
+        let mut targets: Vec<SlabTarget<'_>> = planes
+            .iter_mut()
+            .enumerate()
+            .map(|(s, p)| (s * stripe, p.as_mut_slice()))
+            .collect();
+        let t = Instant::now();
+        let stats = cache
+            .read_into_targets(&cand, &prompt, &layout, &mut targets)
+            .expect("read_into_targets must succeed");
+        drop(targets);
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        if round == 0 {
+            for (s, part) in parts.iter().enumerate() {
+                assert_eq!(&planes[s], part);
+            }
+        }
+        eprintln!(
+            "direct read_into_targets warm {round}: {ms:.3} ms ({:.2} MB/s) inner_ms={:.3} rings={}",
+            stats.bytes as f64 / 1e3 / ms,
+            stats.ms,
+            stats.rings_used
+        );
     }
 }
 

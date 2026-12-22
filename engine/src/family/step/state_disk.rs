@@ -1172,6 +1172,50 @@ impl StepDiskTier {
                 tried_longer = true;
                 continue;
             };
+            let began = Instant::now();
+            let mut direct_stats = None;
+            let direct_outcome = {
+                let tier = &mut self.disk.tier;
+                let mut reader = |targets: &mut [crate::family::kv_disk::SlabTarget<'_>]| {
+                    let stats = tier.read_into_targets(&candidate, below, &slab_layout, targets)?;
+                    direct_stats = Some(stats);
+                    Ok(())
+                };
+                stepper.try_direct_streaming_restore(positions, &mut reader)
+            };
+            match direct_outcome {
+                Ok(true) => {
+                    if let Some(stats) = direct_stats {
+                        self.disk.tier.counters.restored += 1;
+                        self.disk.tier.hit = Some(crate::family::kv_disk::Hit {
+                            key_len: candidate.key_len,
+                            bytes: stats.bytes,
+                            ms: stats.ms,
+                        });
+                        self.last_tier =
+                            restore_tier(Some(&mut self.disk), candidate.key_len, None);
+                        self.stats.promotions += 1;
+                        if tried_longer {
+                            self.stats.shortened_promotions += 1;
+                        }
+                        let elapsed_ms = began.elapsed().as_secs_f64() * 1_000.0;
+                        self.record_restore_sample(stats.bytes, elapsed_ms);
+                        return Some(candidate.key_len);
+                    }
+                    stepper.abort_streaming_restore();
+                    self.disk.tier.counters.missed += 1;
+                    tried_longer = true;
+                    continue;
+                }
+                Err(removed) => {
+                    if removed {
+                        self.stats.corrupt_rejects += 1;
+                    }
+                    tried_longer = true;
+                    continue;
+                }
+                Ok(false) => {}
+            }
             if stepper.begin_streaming_restore(positions).is_err() {
                 stepper.abort_streaming_restore();
                 tried_longer = true;

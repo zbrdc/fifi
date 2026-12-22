@@ -365,6 +365,26 @@ pub(super) fn buffer_write(buffer: &RawBuffer, offset: usize, data: &[u8]) -> Re
     Ok(())
 }
 
+/// Exposes `[offset..offset + len]` of an exclusively borrowed buffer's unified-memory storage
+/// as a mutable byte slice.
+pub(super) fn buffer_slice_mut(
+    buffer: &mut RawBuffer,
+    offset: usize,
+    len: usize,
+) -> Result<&mut [u8], c_int> {
+    if !inside(buffer, offset, len) {
+        return Err(STATUS_INVALID);
+    }
+    let ptr = contents(buffer);
+    if ptr.is_null() {
+        return Err(STATUS_INVALID);
+    }
+    // SAFETY: `inside` proved `len` bytes of the buffer start at `offset`, `ptr` is non-null and
+    // valid for `buffer.bytes` (checked for `MTLResourceStorageModeShared` ownership and settled
+    // against in-flight GPU work by the caller), and `&mut RawBuffer` guarantees exclusive access.
+    Ok(unsafe { std::slice::from_raw_parts_mut(ptr.add(offset), len) })
+}
+
 /// Copies `bytes` bytes of the buffer from `offset` on.
 pub(super) fn buffer_read(
     buffer: &RawBuffer,
