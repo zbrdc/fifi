@@ -489,7 +489,7 @@ impl DrawBuffers {
             })?;
             let mut slot = self.pinned.borrow_mut();
             if slot.as_ref().is_none_or(|(buf, _)| buf.len() < total_bytes) {
-                *slot = Some((ctx.pinned_buf(total_bytes)?, ctx.event()?));
+                *slot = Some((ctx.pinned_buf(total_bytes)?, ctx.host_sync_event()?));
             }
             let (pin, event) = slot.as_mut().expect("pinned draw slot initialized");
             let enqueue_res = (|| {
