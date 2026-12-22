@@ -22,8 +22,8 @@ use crate::kernels::cuda::native::resident::kv8_block_table::{
     BLOCK_TOKENS, BT_ROW_BYTES, Kv8BtAppendMultiRaw, Kv8BtChunkRaw, Kv8BtCopyBlockRaw,
     Kv8BtDecodeMultiRaw, Kv8BtPrefillRaw, Kv8BtRowRaw, LAYOUT_BLOCK_MAJOR, LAYOUT_HEAD_MAJOR,
     MAX_ROWS, STEP_BYTES, kv8_bt_append_multi_launch, kv8_bt_cascade_decode_multi_launch,
-    kv8_bt_chunk_launch, kv8_bt_copy_block_launch, kv8_bt_decode_multi_launch,
-    kv8_bt_prefill_launch,
+    kv8_bt_cascade_suffix_combine_launch, kv8_bt_chunk_launch, kv8_bt_copy_block_launch,
+    kv8_bt_decode_multi_launch, kv8_bt_prefill_launch,
 };
 use crate::kernels::cuda::resident::attn_decode::AttnSplit;
 use crate::kernels::cuda::resident::attn_decode_q8::attn_q8_part_bytes_for;
@@ -777,6 +777,80 @@ impl CudaContext {
         let raw = self.prepare_decode_multi_raw(&call, 0)?;
         self.launch_on(stream, move |raw_stream| {
             kv8_bt_cascade_decode_multi_launch(raw_stream, raw, shared_prefix_tokens)
+        })
+    }
+
+    /// Runs the private-suffix decode stage over `[shared_prefix_tokens, kv_len)` and merges
+    /// FA2-layout shared-prefix partials from `prefix_part` into `call.out`.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "staged Tensor-Core cascade suffix+combine host wrapper for FIFI_HONEYCOMB_CASCADE_TC"
+        )
+    )]
+    pub(crate) fn kv8_bt_cascade_suffix_combine(
+        &self,
+        stream: &DeviceStream,
+        call: Kv8BtDecodeMultiCall<'_>,
+        shared_prefix_tokens: usize,
+        prefix_part: DeviceRange<'_>,
+        n_prefix_splits: usize,
+        prefix_min_keys: usize,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        call.slab.shape.validate("cascade_suffix_combine")?;
+        call.slab.check_fit()?;
+        let shape = call.slab.shape;
+        require_fit("k_codes", &call.slab.k_codes, shape.code_span_bytes(), 16)?;
+        require_fit("v_codes", &call.slab.v_codes, shape.code_span_bytes(), 16)?;
+        require_fit("k_scales", &call.slab.k_scales, shape.scale_span_bytes(), 8)?;
+        require_fit("v_scales", &call.slab.v_scales, shape.scale_span_bytes(), 8)?;
+        let n = call.rows.len();
+        if n < 2
+            || call.window != 0
+            || n_prefix_splits == 0
+            || n_prefix_splits >= call.split.max_splits
+            || prefix_min_keys < 32
+            || !prefix_min_keys.is_multiple_of(32)
+            || prefix_min_keys > (1 << 20)
+            || shared_prefix_tokens < BLOCK_TOKENS
+            || !shared_prefix_tokens.is_multiple_of(BLOCK_TOKENS)
+            || (shared_prefix_tokens / BLOCK_TOKENS) >= shape.total_blocks
+        {
+            return Err(rule(
+                "cascade_suffix_combine",
+                "requires n>=2, window=0, 1<=n_prefix_splits<max_splits, prefix_min_keys multiple of 32, and valid shared_prefix_tokens multiple of 128",
+            ));
+        }
+        Self::validate_decode_multi_plan(
+            &call,
+            "cascade_suffix_combine",
+            2,
+            "invalid split plan (max_splits>=2) or scale",
+        )?;
+        let g = call.n_head / shape.n_kv_head;
+        let q_tiles = n.div_ceil(8);
+        let pre_bytes = q_tiles
+            .checked_mul(8)
+            .and_then(|v| v.checked_mul(shape.n_kv_head))
+            .and_then(|v| v.checked_mul(n_prefix_splits))
+            .and_then(|v| v.checked_mul(g))
+            .and_then(|v| v.checked_mul(2 + shape.head_dim))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("cascade_suffix_combine", "prefix_part byte size overflows"))?;
+        require_fit("prefix_part", &prefix_part, pre_bytes, 16)?;
+        let raw = self.prepare_decode_multi_raw(&call, 0)?;
+        let raw_pre = prefix_part.raw();
+        self.launch_on(stream, move |raw_stream| {
+            kv8_bt_cascade_suffix_combine_launch(
+                raw_stream,
+                raw,
+                shared_prefix_tokens,
+                raw_pre,
+                n_prefix_splits,
+                prefix_min_keys,
+            )
         })
     }
 

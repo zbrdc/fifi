@@ -1416,6 +1416,130 @@ impl CudaContext {
             })
     }
 
+    /// Writes non-causal shared-prefix partials over `[0, shared_prefix_tokens)` for `call.shape.m`
+    /// concurrent sequences using the paged Q8 `D=256, G=8` FA2 Tensor Core kernel (mode 4).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "staged Tensor-Core cascade prefix host wrapper for FIFI_HONEYCOMB_CASCADE_TC"
+        )
+    )]
+    pub(crate) fn attn_prefill_cascade_prefix_paged(
+        &self,
+        stream: &DeviceStream,
+        call: AttnPrefillCall<'_>,
+        paged: AttnBlockTable<'_>,
+        shared_prefix_tokens: usize,
+    ) -> Result<(), EngError> {
+        const BLOCK_TOKENS: usize = 128;
+        if shared_prefix_tokens < BLOCK_TOKENS
+            || !shared_prefix_tokens.is_multiple_of(BLOCK_TOKENS)
+            || call.shape.head_dim != 256
+            || call.shape.n_head != 8 * call.shape.n_kv_head
+            || call.span.window != 0
+            || call.span.ring != 0
+            || call.shape.m > shared_prefix_tokens
+            || paged.max_blocks == 0
+            || shared_prefix_tokens
+                > paged
+                    .max_blocks
+                    .checked_mul(BLOCK_TOKENS)
+                    .ok_or_else(|| rule("paged", "max_blocks * 128 overflows"))?
+            || call.shape.cache_rows < BLOCK_TOKENS
+            || !call.shape.cache_rows.is_multiple_of(BLOCK_TOKENS)
+        {
+            return Err(rule(
+                "cascade_prefix_paged",
+                "requires D=256, G=8, window=0, ring=0, m<=P, and P multiple of 128 within paged blocks",
+            ));
+        }
+        check_storage(call.storage, call.shape.head_dim)?;
+        if !matches!(call.storage, AttnKvStorage::Q8Affine { .. }) || call.kv_views.is_none() {
+            return Err(rule(
+                "kv_views",
+                "cascade_prefix_paged requires signed Int8G32 F16-scale KV views",
+            ));
+        }
+        self.ensure_usable()?;
+        let mut clamp = call.shape;
+        clamp.p0 = 0;
+        let mut ints = check_shape_mode(&clamp, call.q_tile, true, call.storage)?;
+        ints.ld = if call.proj.is_some() { ints.ld } else { 0 };
+        check_span_split(&call)?;
+        let bytes = cpf_attn_part_bytes(geometry(&call.shape), plan_of(&call.split))?;
+        if bytes > CPF_ATTN_PART_CAP {
+            return Err(EngError::MemoryPlan(format!(
+                "attn_prefill: part cap: cascade prefix partials need {bytes} bytes, above {CPF_ATTN_PART_CAP}"
+            )));
+        }
+        let need = needs(&call)?;
+        check_fit(&call, &need)?;
+        check_apart(&call, &need)?;
+        let table_bytes = paged
+            .max_blocks
+            .checked_mul(4)
+            .ok_or_else(|| rule("paged", "block_table byte length overflows"))?;
+        require_fit("block_table", &paged.block_table, table_bytes, 4)?;
+        let bt_claim = Claim::of("block_table", &paged.block_table, table_bytes);
+        require_apart(&bt_claim, &Claim::of("out", &call.out, need.out))?;
+        require_apart(&bt_claim, &Claim::of("part", &call.part, need.part))?;
+        if let Some(status) = &call.status {
+            require_apart(&bt_claim, &Claim::of("status", status, 4))?;
+        }
+        check_kv_views(self, &call, &need)?;
+        ints.max_splits = to_int("max_splits", call.split.max_splits)?;
+        ints.min_keys = to_int("min_keys", call.split.min_keys)?;
+        ints.window = 0;
+        ints.ring = 0;
+        let max_blocks = to_int("max_blocks", paged.max_blocks)?;
+        let p_i32 = to_int("shared_prefix_tokens", shared_prefix_tokens)?;
+        let (q, k_cache, v_cache, part, out, block_table) = (
+            self.raw_range(&call.q)?,
+            self.raw_range(&call.k_cache)?,
+            self.raw_range(&call.v_cache)?,
+            self.raw_range(&call.part)?,
+            self.raw_range(&call.out)?,
+            self.raw_range(&paged.block_table)?,
+        );
+        let proj = call.proj.as_ref().map(|r| self.raw_range(r)).transpose()?;
+        let status = call
+            .status
+            .as_ref()
+            .map(|r| self.raw_range(r))
+            .transpose()?;
+        let sinks = call.sinks.as_ref().map(|r| self.raw_range(r)).transpose()?;
+        let kv_views = match call.kv_views.as_ref() {
+            Some([k, v]) => Some([raw_kv(self, k)?, raw_kv(self, v)?]),
+            None => None,
+        };
+        let scale = call.scale;
+        self.launch_on(stream, move |raw| {
+            attn_prefill_cascade_prefix_paged_launch(
+                raw,
+                AttnPrefillRaw {
+                    q,
+                    proj,
+                    k_cache,
+                    v_cache,
+                    kv_views,
+                    part,
+                    out,
+                    status,
+                    sinks,
+                    ints,
+                    scale,
+                },
+                AttnBlockTableRaw {
+                    block_table,
+                    max_blocks,
+                    block_tokens: BLOCK_TOKENS as c_int,
+                },
+                p_i32,
+            )
+        })
+    }
+
     /// Queues paged `head_dim` in `{128, 256, 512}` chunked-prefill attention over 128-token KV8 slab blocks
     /// indexed by `paged.block_table`, sharing the `sm_80+` MMA part and combine kernels with
     /// [`Self::attn_prefill`].

@@ -248,6 +248,10 @@ int inference_cuda_kv8_bt_decode_multi_launch(
     const inference_cuda_kv8_bt_decode_multi_args *args, void *stream, int *out_stage);
 int inference_cuda_kv8_bt_cascade_decode_multi_launch(
     const inference_cuda_kv8_bt_cascade_decode_multi_args *args, void *stream, int *out_stage);
+/* Runs the private-suffix stage and merges FA2-layout prefix partials with suffix partials. */
+int inference_cuda_kv8_bt_cascade_suffix_combine_launch(
+    const inference_cuda_kv8_bt_cascade_decode_multi_args *args, const void *prefix_part,
+    int n_prefix_splits, int prefix_min_keys, void *stream, int *out_stage);
 int inference_cuda_kv8_bt_copy_block_launch(
     const inference_cuda_kv8_bt_copy_block_args *args, void *stream, int *out_stage);
 int inference_cuda_kv8_bt_prefill_launch(

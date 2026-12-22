@@ -213,6 +213,12 @@ int inference_cuda_attn_prefill_paged_launch(const inference_cuda_attn_prefill_a
                                              const inference_cuda_attn_block_table *paged,
                                              void *stream, int *out_stage);
 
+/* Writes non-causal shared-prefix partials over [0, shared_prefix_tokens) for all m sequences
+ * using the paged Q8 D256 GQA=8 FlashAttention-2 Tensor Core kernel (mode 4, skip combine). */
+int inference_cuda_attn_prefill_cascade_prefix_paged_launch(
+    const inference_cuda_attn_prefill_args *args, const inference_cuda_attn_block_table *paged,
+    int shared_prefix_tokens, void *stream, int *out_stage);
+
 /* Bounded staging: cache_rows is the physical stage extent, p0 stays absolute, window
  * and ring must be zero, max_splits is N total segment slots (partials <=64MiB).
  * PART reads stage rows 0..key_rows and writes only part_index, including neutral rows

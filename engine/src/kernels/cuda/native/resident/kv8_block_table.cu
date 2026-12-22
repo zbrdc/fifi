@@ -1091,6 +1091,109 @@ __global__ void __launch_bounds__(D) kv8_bt_cascade_combine_k(CascadeDecodeArgs 
 }
 
 template <int D, int G>
+__global__ void __launch_bounds__(D)
+    kv8_bt_cascade_combine_tc_k(CascadeDecodeArgs a, const float *prefix_part,
+                                int prefix_min_keys) {
+    constexpr int kQTile = 8;
+    constexpr int kRows = kQTile * G;
+    constexpr int kPrefillTile = 32;
+    __shared__ float s_w[kMaxSplits], s_l[kMaxSplits], s_red[D / 32];
+    const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
+    const int kvh = h / G, g = h % G;
+    float *o = a.base.out + ((size_t)t * a.base.n_head + h) * D + d;
+    const inference_cuda_kv8_bt_row &rw = a.base.rows[t];
+    const int kv_len = *(const int *)((const char *)rw.step + INFERENCE_CUDA_STEP_KV_LEN_OFFSET);
+    const long long max_tokens = (long long)rw.max_blocks * kBlockTokens;
+    if (kv_len <= a.shared_prefix_tokens || rw.max_blocks <= 0 || rw.block_table == nullptr ||
+        (long long)kv_len > max_tokens) {
+        *o = nan_f32();
+        return;
+    }
+    const int p_want = (a.shared_prefix_tokens + prefix_min_keys - 1) / prefix_min_keys;
+    const int p_split = p_want < 1 ? 1 : (p_want > a.n_prefix_splits ? a.n_prefix_splits : p_want);
+    const int p_chunk =
+        (((a.shared_prefix_tokens + p_split - 1) / p_split) + kPrefillTile - 1) / kPrefillTile *
+        kPrefillTile;
+    const int n_pre_active = (a.shared_prefix_tokens + p_chunk - 1) / p_chunk;
+
+    const int count = kv_len - a.shared_prefix_tokens;
+    const int rem_splits = a.base.max_splits - a.n_prefix_splits;
+    int s_chunk, n_suf_active;
+    split_plan(count, rem_splits, a.base.min_keys, s_chunk, n_suf_active);
+    const int n_active = n_pre_active + n_suf_active;
+
+    // Prefix partials written by attn_prefill FA2: [q_tiles][n_kv_head][n_prefix_splits][kRows].
+    const int q_tiles = (a.base.n + kQTile - 1) / kQTile;
+    const int tile = t / kQTile;
+    const int rr = (t % kQTile) * G + g;
+    const size_t n_pre_cells = (size_t)q_tiles * a.base.n_kv_head * a.n_prefix_splits;
+    const size_t pre_cell0 = ((size_t)tile * a.base.n_kv_head + kvh) * a.n_prefix_splits;
+    const float *pre_ml = prefix_part + (pre_cell0 * kRows + rr) * 2;
+    const float *pre_ac =
+        prefix_part + n_pre_cells * kRows * 2 + (pre_cell0 * kRows + rr) * D + d;
+    const size_t pre_ml_step = (size_t)kRows * 2, pre_ac_step = (size_t)kRows * D;
+
+    // Suffix partials written by kv8_bt_cascade_suffix_k into base.part slots
+    // [n_prefix_splits, n_prefix_splits + n_suf_active).
+    const size_t n_suf_cells = (size_t)a.base.n * a.base.n_kv_head * a.base.max_splits;
+    const size_t suf_cell0 =
+        ((size_t)t * a.base.n_kv_head + kvh) * a.base.max_splits + a.n_prefix_splits;
+    const float *suf_ml = a.base.part + (suf_cell0 * G + g) * 2;
+    const float *suf_ac = a.base.part + n_suf_cells * G * 2 + (suf_cell0 * G + g) * D + d;
+    const size_t suf_ml_step = (size_t)G * 2, suf_ac_step = (size_t)G * D;
+
+    float ms = -INFINITY;
+    if (d < n_pre_active) {
+        ms = pre_ml[(size_t)d * pre_ml_step];
+        s_l[d] = pre_ml[(size_t)d * pre_ml_step + 1];
+    } else if (d < n_active) {
+        const int si = d - n_pre_active;
+        ms = suf_ml[(size_t)si * suf_ml_step];
+        s_l[d] = suf_ml[(size_t)si * suf_ml_step + 1];
+    }
+    const float wm = warp_max_a(ms);
+    if ((d & 31) == 0) s_red[d >> 5] = wm;
+    __syncthreads();
+    float M = s_red[0];
+#pragma unroll
+    for (int i = 1; i < D / 32; ++i) M = fmaxf(M, s_red[i]);
+    if (d < n_active) {
+        s_w[d] = (ms == -INFINITY && s_l[d] == 0.f) ? 0.f : expf(ms - M);
+    }
+    __syncthreads();
+    float L = 0.f, A = 0.f;
+    for (int s = 0; s < n_pre_active; ++s) {
+        L = fmaf(s_l[s], s_w[s], L);
+        A = fmaf(pre_ac[(size_t)s * pre_ac_step], s_w[s], A);
+    }
+    for (int si = 0; si < n_suf_active; ++si) {
+        const int s = n_pre_active + si;
+        L = fmaf(s_l[s], s_w[s], L);
+        A = fmaf(suf_ac[(size_t)si * suf_ac_step], s_w[s], A);
+    }
+    const float sig =
+        a.base.proj == nullptr
+            ? 1.f
+            : 1.f / (1.f + expf(-a.base.proj[(size_t)t * a.base.ld + (size_t)h * 2 * D + D + d]));
+    *o = (L == 0.f && A == 0.f ? 0.f : A / L) * sig;
+}
+
+template <int D, int G>
+Failure launch_cascade_suffix_combine_spec(const CascadeDecodeArgs &a, const float *prefix_part,
+                                           int prefix_min_keys, cudaStream_t s) {
+    Failure failure;
+    const int rem_splits = a.base.max_splits - a.n_prefix_splits;
+    kv8_bt_cascade_suffix_k<D, G><<<dim3(rem_splits, a.base.n_kv_head, a.base.n), 256, 0, s>>>(a);
+    failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    if (failure.ok()) {
+        kv8_bt_cascade_combine_tc_k<D, G>
+            <<<dim3(a.base.n_head, a.base.n), D, 0, s>>>(a, prefix_part, prefix_min_keys);
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+    }
+    return failure;
+}
+
+template <int D, int G>
 Failure launch_cascade_decode_spec(const CascadeDecodeArgs &a, cudaStream_t s) {
     Failure failure;
     const int n_groups = (a.base.n + kCascadeM - 1) / kCascadeM;
@@ -1566,6 +1669,90 @@ extern "C" int inference_cuda_kv8_bt_cascade_decode_multi_launch(
             failure = launch_cascade_decode_spec<256, 4>(ca, s);
         } else {
             failure = launch_cascade_decode_spec<512, 4>(ca, s);
+        }
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_kv8_bt_cascade_suffix_combine_launch(
+    const inference_cuda_kv8_bt_cascade_decode_multi_args *cin, const void *prefix_part,
+    int n_prefix_splits, int prefix_min_keys, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (cin == nullptr || stream == nullptr || prefix_part == nullptr ||
+            !aligned_to(prefix_part, 16) || cin->reserved != 0) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        const inference_cuda_kv8_bt_decode_multi_args *in = &cin->base;
+        if (in->q == nullptr || in->rows == nullptr || in->part == nullptr || in->out == nullptr ||
+            !aligned_to(in->q, 16) || !aligned_to(in->rows, 8) || !aligned_to(in->part, 16) ||
+            !aligned_to(in->out, 4) || (in->proj != nullptr && !aligned_to(in->proj, 4)) ||
+            !valid_planes(in->k_codes, in->k_scales, in->v_codes, in->v_scales) ||
+            !aligned_to(in->k_codes, 16) || !aligned_to(in->v_codes, 16) ||
+            !aligned_to(in->k_scales, 8) || !aligned_to(in->v_scales, 8)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        bool g16 = false, g8 = false;
+        const bool dim_ok = valid_gqa_head_dim(in->n_head, in->n_kv_head, in->head_dim, g16, g8);
+        const bool gate_ok = in->proj == nullptr || in->ld >= in->n_head * 2 * in->head_dim;
+        const bool scale_ok = in->scale > 0.f && in->scale < 1e30f;
+        const bool prefix_ok = cin->shared_prefix_tokens >= kBlockTokens &&
+                               (cin->shared_prefix_tokens % kBlockTokens) == 0 &&
+                               (cin->shared_prefix_tokens / kBlockTokens) < in->total_blocks;
+        if (!dim_ok || !gate_ok || !scale_ok || !prefix_ok || in->n < 2 ||
+            in->n > INFERENCE_CUDA_KV8_BT_MAX_ROWS || in->total_blocks < 2 ||
+            in->total_blocks > kMaxBlocks || in->max_splits < 2 || in->max_splits > kMaxSplits ||
+            n_prefix_splits < 1 || n_prefix_splits >= in->max_splits ||
+            prefix_min_keys < 32 || (prefix_min_keys % 32) != 0 || prefix_min_keys > (1 << 20) ||
+            in->min_keys < kTile || in->min_keys % kTile != 0 || in->min_keys > (1 << 20) ||
+            in->window != 0 || in->reserved != 0 ||
+            !valid_layout_strides(in->layout_mode, in->total_blocks, in->code_stride_blocks,
+                                  in->scale_stride_blocks)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        CascadeDecodeArgs ca = {};
+        ca.base.q = (const float *)in->q;
+        ca.base.proj = (const float *)in->proj;
+        ca.base.k_codes = (const signed char *)in->k_codes;
+        ca.base.k_scales = (const unsigned short *)in->k_scales;
+        ca.base.v_codes = (const signed char *)in->v_codes;
+        ca.base.v_scales = (const unsigned short *)in->v_scales;
+        ca.base.rows = in->rows;
+        ca.base.part = (float *)in->part;
+        ca.base.out = (float *)in->out;
+        compute_layout_strides(in->layout_mode, in->n_kv_head, in->code_stride_blocks,
+                               in->scale_stride_blocks, ca.base.code_head_cells,
+                               ca.base.scale_head_cells, ca.base.block_stride_cells);
+        ca.base.n = in->n;
+        ca.base.ld = in->ld;
+        ca.base.n_head = in->n_head;
+        ca.base.n_kv_head = in->n_kv_head;
+        ca.base.total_blocks = in->total_blocks;
+        ca.base.max_splits = in->max_splits;
+        ca.base.min_keys = in->min_keys;
+        ca.base.window = 0;
+        ca.base.scale = in->scale;
+        ca.shared_prefix_tokens = cin->shared_prefix_tokens;
+        ca.n_prefix_splits = n_prefix_splits;
+
+        const cudaStream_t s = (cudaStream_t)stream;
+        const float *pp = (const float *)prefix_part;
+        Failure failure;
+        if (g16) {
+            failure = launch_cascade_suffix_combine_spec<128, 16>(ca, pp, prefix_min_keys, s);
+        } else if (g8) {
+            failure = in->head_dim == 128
+                          ? launch_cascade_suffix_combine_spec<128, 8>(ca, pp, prefix_min_keys, s)
+                          : launch_cascade_suffix_combine_spec<256, 8>(ca, pp, prefix_min_keys, s);
+        } else if (in->head_dim == 128) {
+            failure = launch_cascade_suffix_combine_spec<128, 4>(ca, pp, prefix_min_keys, s);
+        } else if (in->head_dim == 256) {
+            failure = launch_cascade_suffix_combine_spec<256, 4>(ca, pp, prefix_min_keys, s);
+        } else {
+            failure = launch_cascade_suffix_combine_spec<512, 4>(ca, pp, prefix_min_keys, s);
         }
         report_stage(out_stage, failure.stage);
         return (int)failure.err;

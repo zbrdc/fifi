@@ -123,6 +123,10 @@ __device__ inline bool bounds_ok(const Args &a) {
             return false;
         const long long paged_limit =
             min((long long)a.max_blocks * a.block_tokens, (long long)kMaxRows);
+        if (a.mode == 4) {
+            return a.p0 >= 128 && (a.p0 % 128) == 0 && a.m >= 1 &&
+                   (long long)a.p0 <= paged_limit;
+        }
         return a.p0 >= 0 && a.m >= 1 && end <= paged_limit;
     }
     if (a.p0 < 0 || a.m < 1 || end > (a.mode == 0 && a.ring == 0 ? a.cache_rows : kMaxRows)) return false;
@@ -178,6 +182,17 @@ __device__ inline bool block_of(const Args &a, int s, int kvh, int tile, Block &
         b.k_begin = 0;
         b.k_end = max(0, min(b.n_keys, a.key_origin + a.key_rows) - b.first);
         // Even an empty tile runs the existing zero-key recurrence and writes neutral partials.
+        return true;
+    }
+    if (a.mode == 4) {
+        b.n_keys = a.p0;
+        b.max_p = a.p0 - 1;
+        b.first = 0;
+        int chunk, n_active;
+        plan_splits<kHeadDim>(a, a.p0, chunk, n_active);
+        if (s >= n_active) return false;
+        b.k_begin = s * chunk;
+        b.k_end = min(a.p0, b.k_begin + chunk);
         return true;
     }
     int count;
@@ -1783,7 +1798,7 @@ static Failure enqueue_q8_d256_dsplit_impl(const Args &k, inference_cuda_attn_kv
                               views.k.scale_dtype == 0 && views.v.scale_dtype == 0;
         bool launched_fa2 = false;
         if constexpr (kG == kGroup) {
-            if (fast_f16 && k.mode == 0 && k.ring == 0 && k.window == 0) {
+            if (fast_f16 && (k.mode == 0 || k.mode == 4) && k.ring == 0 && k.window == 0) {
                 const D512Arm fa2 = q8_d256_fa2_arm<Paged>(device);
                 if (fa2.err != cudaSuccess) {
                     failure.record(fa2.err, INFERENCE_CUDA_STAGE_LAUNCH);
@@ -1800,6 +1815,11 @@ static Failure enqueue_q8_d256_dsplit_impl(const Args &k, inference_cuda_attn_kv
                 }
             }
         }
+        if (k.mode == 4 && !launched_fa2) {
+            failure.err = static_cast<cudaError_t>(INFERENCE_CUDA_INVALID_ARGUMENT);
+            failure.stage = INFERENCE_CUDA_STAGE_LAUNCH;
+            return failure;
+        }
         if (!launched_fa2) {
             const auto part = fast_f16 ? attn_prefill_part_q8_dsplit_k<true, kG, Paged>
                                        : attn_prefill_part_q8_dsplit_k<false, kG, Paged>;
@@ -1808,7 +1828,7 @@ static Failure enqueue_q8_d256_dsplit_impl(const Args &k, inference_cuda_attn_kv
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         }
     }
-    if (failure.ok() && k.mode != 1) {
+    if (failure.ok() && k.mode != 1 && k.mode != 4) {
         attn_prefill_combine_k<kHeadDim, kG><<<dim3(k.n_head, k.m), kHeadDim, 0,
                                                (cudaStream_t)stream>>>(k);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
@@ -2127,6 +2147,44 @@ extern "C" int inference_cuda_attn_prefill_paged_launch(
         k.max_blocks = paged->max_blocks;
         k.block_tokens = paged->block_tokens;
         const Failure failure = enqueue(k, stream, a->kv_views);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_attn_prefill_cascade_prefix_paged_launch(
+    const inference_cuda_attn_prefill_args *a, const inference_cuda_attn_block_table *paged,
+    int shared_prefix_tokens, void *stream, int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (a == NULL || paged == NULL || stream == NULL || shared_prefix_tokens < 128 ||
+            (shared_prefix_tokens % 128) != 0 || a->head_dim != kHeadDim ||
+            a->n_head != kGroup * a->n_kv_head || a->window != 0 || a->ring != 0 ||
+            a->kv_mode != INFERENCE_CUDA_PREFILL_KV_VIEW || a->kv_views == NULL ||
+            paged->block_tokens != 128 ||
+            (long long)shared_prefix_tokens > (long long)paged->max_blocks * paged->block_tokens) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        // Validate non-bound fields via valid() with p0 clamped inside the paged prefix.
+        inference_cuda_attn_prefill_args v = *a;
+        v.p0 = 0;
+        if (v.m > shared_prefix_tokens || !valid(&v, false, paged)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        const inference_cuda_attn_kv_pair &views = *a->kv_views;
+        if (views.k.q8_signed != 1 || views.v.q8_signed != 1 || views.k.scale_dtype != 0 ||
+            views.v.scale_dtype != 0 || !q8_d256_dsplit_views(views, to_args(&v))) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        Args k = to_args(a);
+        k.block_table = paged->block_table;
+        k.max_blocks = paged->max_blocks;
+        k.block_tokens = paged->block_tokens;
+        k.p0 = shared_prefix_tokens;
+        k.mode = 4;
+        const Failure failure = enqueue_q8_d256_dsplit_impl<kGroup, true>(k, views, stream);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {

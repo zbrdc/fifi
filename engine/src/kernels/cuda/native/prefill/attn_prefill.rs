@@ -194,6 +194,14 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[link_name = "inference_cuda_attn_prefill_cascade_prefix_paged_launch"]
+    fn attn_prefill_cascade_prefix_paged_launch_raw(
+        args: *const AttnPrefillArgsRaw,
+        paged: *const AttnBlockTableC,
+        shared_prefix_tokens: c_int,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
     #[link_name = "inference_cuda_attn_prefill_part_launch"]
     fn attn_prefill_part_launch_raw(
         args: *const AttnPrefillArgsRaw,
@@ -923,6 +931,72 @@ pub(in crate::kernels::cuda) fn attn_prefill_paged_launch(
     // across the synchronous enqueue call and the C entry copies them into kernel parameters.
     let status =
         unsafe { attn_prefill_paged_launch_raw(&args, &c_paged, stream.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged Tensor-Core cascade prefix wrapper for FIFI_HONEYCOMB_CASCADE_TC"
+    )
+)]
+pub(in crate::kernels::cuda) fn attn_prefill_cascade_prefix_paged_launch(
+    stream: &RawStream,
+    io: AttnPrefillRaw<'_>,
+    paged: AttnBlockTableRaw<'_>,
+    shared_prefix_tokens: c_int,
+) -> Result<(), DeviceFailure> {
+    if shared_prefix_tokens < 128
+        || shared_prefix_tokens % 128 != 0
+        || io.head_dim != 256
+        || io.n_head != 8 * io.n_kv_head
+        || io.window != 0
+        || io.ring != 0
+        || io.m > shared_prefix_tokens
+        || paged.max_blocks < 1
+        || paged.block_tokens != 128
+        || (shared_prefix_tokens as i64) > (paged.max_blocks as i64) * (paged.block_tokens as i64)
+    {
+        return Err(invalid_argument());
+    }
+    let need = needs(&io)?;
+    check_attn(&io)?;
+    let table_bytes = product(&[size(paged.max_blocks)?, 4])?;
+    if paged.block_table.bytes() < table_bytes || !paged.block_table.offset().is_multiple_of(4) {
+        return Err(invalid_argument());
+    }
+    let bt_span = Span::of(&paged.block_table, table_bytes);
+    let out = Span::of(&io.out, need.out);
+    let part = Span::of(&io.part, need.part);
+    if !bt_span.apart(&out)
+        || !bt_span.apart(&part)
+        || io
+            .status
+            .as_ref()
+            .is_some_and(|s| !bt_span.apart(&Span::of(s, 4)))
+    {
+        return Err(invalid_argument());
+    }
+    let views = c_views(&io)?;
+    let args = c_args(&io, views.as_ref());
+    let c_paged = AttnBlockTableC {
+        block_table: paged.block_table.address().cast_const(),
+        max_blocks: paged.max_blocks,
+        block_tokens: paged.block_tokens,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: `check_attn` and the paged checks above proved every buffer live, sized, aligned,
+    // and disjoint from writable outputs; `args`, `views`, and `c_paged` outlive the enqueue call.
+    let status = unsafe {
+        attn_prefill_cascade_prefix_paged_launch_raw(
+            &args,
+            &c_paged,
+            shared_prefix_tokens,
+            stream.as_ptr(),
+            &mut stage,
+        )
+    };
     checked(status, stage)
 }
 

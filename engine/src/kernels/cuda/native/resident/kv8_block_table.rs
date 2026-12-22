@@ -212,6 +212,15 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[link_name = "inference_cuda_kv8_bt_cascade_suffix_combine_launch"]
+    fn cascade_suffix_combine_raw(
+        args: *const CascadeDecodeMultiArgsRaw,
+        prefix_part: *const c_void,
+        n_prefix_splits: c_int,
+        prefix_min_keys: c_int,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
     #[link_name = "inference_cuda_kv8_bt_copy_block_launch"]
     fn copy_block_raw(
         args: *const CopyBlockArgsRaw,
@@ -643,6 +652,81 @@ pub(in crate::kernels::cuda) fn kv8_bt_cascade_decode_multi_launch(
     // SAFETY: all input/output/scratch/table ranges proved live, sized, aligned, and `out`/`part`
     // disjoint from each other and every read; row descriptor pointers proved by safe wrapper.
     let status = unsafe { cascade_decode_multi_raw(&args, stream.as_ptr(), &mut stage) };
+    checked(status, stage)
+}
+
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "staged Tensor-Core cascade suffix+combine wrapper for FIFI_HONEYCOMB_CASCADE_TC"
+    )
+)]
+pub(in crate::kernels::cuda) fn kv8_bt_cascade_suffix_combine_launch(
+    stream: &RawStream,
+    call: Kv8BtDecodeMultiRaw<'_>,
+    shared_prefix_tokens: usize,
+    prefix_part: RawRange<'_>,
+    n_prefix_splits: usize,
+    prefix_min_keys: usize,
+) -> Result<(), DeviceFailure> {
+    if !(2..=MAX_ROWS).contains(&call.n)
+        || call.window != 0
+        || call.max_splits < 2
+        || n_prefix_splits < 1
+        || n_prefix_splits >= call.max_splits
+        || prefix_min_keys < 32
+        || !prefix_min_keys.is_multiple_of(32)
+        || prefix_min_keys > (1 << 20)
+        || shared_prefix_tokens < BLOCK_TOKENS
+        || !shared_prefix_tokens.is_multiple_of(BLOCK_TOKENS)
+    {
+        return Err(invalid_argument());
+    }
+    let g = call
+        .n_head
+        .checked_div(call.n_kv_head)
+        .ok_or_else(invalid_argument)?;
+    let q_tiles = call.n.div_ceil(8);
+    let pre_floats = q_tiles
+        .checked_mul(8)
+        .and_then(|v| v.checked_mul(call.n_kv_head))
+        .and_then(|v| v.checked_mul(n_prefix_splits))
+        .and_then(|v| v.checked_mul(g))
+        .and_then(|v| v.checked_mul(2 + call.head_dim))
+        .ok_or_else(invalid_argument)?;
+    let pre_bytes = pre_floats.checked_mul(4).ok_or_else(invalid_argument)?;
+    if prefix_part.bytes() < pre_bytes || !prefix_part.offset().is_multiple_of(16) {
+        return Err(invalid_argument());
+    }
+    let pre_span = Span::of(&prefix_part, pre_bytes);
+    let out_bytes = call
+        .n
+        .checked_mul(call.n_head)
+        .and_then(|v| v.checked_mul(call.head_dim))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(invalid_argument)?;
+    if !pre_span.apart(&Span::of(&call.out, out_bytes)) {
+        return Err(invalid_argument());
+    }
+    let args = CascadeDecodeMultiArgsRaw {
+        base: decode_multi_args(&call)?,
+        shared_prefix_tokens: int(shared_prefix_tokens)?,
+        reserved: 0,
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: `decode_multi_args` and the checks above proved every input/output/scratch/table
+    // range live, sized, aligned, and disjoint from `out`; `prefix_part` covers `pre_bytes`.
+    let status = unsafe {
+        cascade_suffix_combine_raw(
+            &args,
+            prefix_part.address().cast_const(),
+            int(n_prefix_splits)?,
+            int(prefix_min_keys)?,
+            stream.as_ptr(),
+            &mut stage,
+        )
+    };
     checked(status, stage)
 }
 
