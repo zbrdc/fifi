@@ -482,12 +482,7 @@ impl Weights {
     }
 
     fn buffer(&self, name: &str, len: usize) -> Result<Vec<u8>, EngError> {
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(len).map_err(|_| {
-            EngError::MemoryPlan(format!("Inkling GGUF tensor {name} needs {len} bytes"))
-        })?;
-        bytes.resize(len, 0);
-        Ok(bytes)
+        crate::alloc_zeroed_bytes(name, len)
     }
 
     /// Portable projection for selected experts. Only one expert plane is streamed at a time.

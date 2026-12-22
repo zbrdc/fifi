@@ -911,11 +911,7 @@ fn check_int_array<R: HeaderRangeReader + ?Sized>(
     }
     let byte_len = usize::try_from(actual_bytes)
         .map_err(|_| reject(format!("metadata key {key} is too large for this host")))?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(byte_len)
-        .map_err(|error| EngError::MemoryPlan(format!("read metadata array {key}: {error}")))?;
-    bytes.resize(byte_len, 0);
+    let mut bytes = crate::alloc_zeroed_bytes(key, byte_len)?;
     reader.read_header_range(array.byte_range.start, &mut bytes)?;
     for (index, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let raw = u32::from_le_bytes(*chunk);

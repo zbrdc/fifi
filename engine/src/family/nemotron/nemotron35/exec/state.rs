@@ -125,10 +125,6 @@ impl NemotronState {
 
 fn zeros(shape: &[u32]) -> Result<Tensor, EngError> {
     let len = byte_len(shape)?;
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(len)
-        .map_err(|_| invalid("cannot allocate session tensor"))?;
-    bytes.resize(len, 0);
+    let bytes = crate::alloc_zeroed_bytes("session tensor", len)?;
     Tensor::try_from_host(Dtype::F32, shape.to_vec(), bytes)
 }

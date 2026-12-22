@@ -110,3 +110,52 @@ impl EngError {
         format!("prompt is too long: {prompt_tokens} tokens > {limit_tokens} maximum")
     }
 }
+
+/// Allocates `total` zeroed host bytes via OS `alloc_zeroed` so large buffers skip eager
+/// user-space zero-fill before callers overwrite them, while keeping untouched pages unfaulted on
+/// early failure or cancellation and failing cleanly with [`EngError::MemoryPlan`] instead of
+/// aborting on overflow or OOM.
+pub(crate) fn alloc_zeroed_bytes(label: &str, total: usize) -> Result<Vec<u8>, EngError> {
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let alloc_layout = std::alloc::Layout::array::<u8>(total).map_err(|_| {
+        EngError::MemoryPlan(format!("{label}: {total} host bytes do not fit in memory"))
+    })?;
+    // SAFETY: `total > 0`, `alloc_layout` matches `Vec<u8>`'s exact global allocator layout
+    // (`align == 1, size == total`), and null is checked before calling `Vec::from_raw_parts`.
+    #[allow(
+        unsafe_code,
+        reason = "fallible OS alloc_zeroed avoids eager user-space zero-fill before overwrite"
+    )]
+    let ptr = unsafe { std::alloc::alloc_zeroed(alloc_layout) };
+    if ptr.is_null() {
+        return Err(EngError::MemoryPlan(format!(
+            "{label}: {total} host bytes do not fit in memory"
+        )));
+    }
+    // SAFETY: `ptr` was returned non-null by `alloc_zeroed(alloc_layout)` with `total` zeroed bytes.
+    #[allow(
+        unsafe_code,
+        reason = "fallible OS alloc_zeroed avoids eager user-space zero-fill before overwrite"
+    )]
+    let data = unsafe { Vec::from_raw_parts(ptr, total, total) };
+    Ok(data)
+}
+
+#[cfg(test)]
+mod alloc_zeroed_tests {
+    use super::{EngError, alloc_zeroed_bytes};
+
+    #[test]
+    fn alloc_zeroed_bytes_handles_zero_nonzero_and_overflow() {
+        assert!(alloc_zeroed_bytes("empty", 0).unwrap().is_empty());
+        let buf = alloc_zeroed_bytes("nonzero", 4097).unwrap();
+        assert_eq!(buf.len(), 4097);
+        assert!(buf.iter().all(|&b| b == 0));
+        assert!(matches!(
+            alloc_zeroed_bytes("overflow", isize::MAX as usize + 1),
+            Err(EngError::MemoryPlan(_))
+        ));
+    }
+}

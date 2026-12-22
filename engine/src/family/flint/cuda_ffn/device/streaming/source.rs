@@ -22,11 +22,7 @@ impl<'a> GgufSource<'a> {
 }
 
 fn zeros(bytes: usize) -> Result<Vec<u8>, EngError> {
-    let mut data = Vec::new();
-    data.try_reserve_exact(bytes)
-        .map_err(|_| EngError::MemoryPlan("Flint expert payload allocation failed".into()))?;
-    data.resize(bytes, 0);
-    Ok(data)
+    crate::alloc_zeroed_bytes("Flint expert payload", bytes)
 }
 
 impl ExpertPayloadSource for GgufSource<'_> {

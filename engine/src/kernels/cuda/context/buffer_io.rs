@@ -635,13 +635,10 @@ impl DeviceBuffer {
 /// Two adapter leases need at most 128 MiB of staging, including retained storage.
 /// Allocation is fallible, and caller-borrowed host pointers never reach CUDA.
 fn pageable_staging(bytes: usize) -> Result<Vec<u8>, EngError> {
-    let bytes = bytes.min(CHUNK_LIMIT);
-    let mut staging = Vec::new();
-    staging.try_reserve_exact(bytes).map_err(|error| {
-        EngError::MemoryPlan(format!("cuda allocate: pageable copy staging: {error}"))
-    })?;
-    staging.resize(bytes, 0);
-    Ok(staging)
+    crate::alloc_zeroed_bytes(
+        "cuda allocate: pageable copy staging",
+        bytes.min(CHUNK_LIMIT),
+    )
 }
 
 /// The native Rust wrapper owns the bytes through copy and fence, even on error.

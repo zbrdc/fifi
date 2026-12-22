@@ -551,11 +551,7 @@ impl GgufWeights {
         let len = usize::try_from(tensor.byte_len()).map_err(|_| {
             EngError::MemoryPlan(format!("gguf: tensor {name} does not fit in memory"))
         })?;
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(len).map_err(|e| {
-            EngError::MemoryPlan(format!("gguf: tensor {name} needs {len} bytes: {e}"))
-        })?;
-        buf.resize(len, 0);
+        let mut buf = crate::alloc_zeroed_bytes(name, len)?;
         self.read_range(name, 0, &mut buf)?;
         Ok((tensor.ggml_type(), buf))
     }
@@ -646,11 +642,7 @@ impl GgufWeights {
         let len = usize::try_from(span.len).map_err(|_| {
             EngError::MemoryPlan(format!("gguf: tensor {} does not fit in memory", span.name))
         })?;
-        let mut buf = Vec::new();
-        buf.try_reserve_exact(len).map_err(|e| {
-            EngError::MemoryPlan(format!("gguf: tensor {} needs {len} bytes: {e}", span.name))
-        })?;
-        buf.resize(len, 0);
+        let mut buf = crate::alloc_zeroed_bytes(&span.name, len)?;
         self.read_span_range(span, 0, &mut buf)?;
         Ok((ty, buf))
     }

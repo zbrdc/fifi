@@ -159,11 +159,7 @@ fn upload_indexer_pair(
     }
     let total = sizes[0].checked_add(sizes[1]).ok_or_else(bad)?;
     let chunk = total.min(CHUNK_LIMIT);
-    let mut staging = Vec::new();
-    staging
-        .try_reserve_exact(chunk)
-        .map_err(|_| EngError::MemoryPlan("GGUF indexer staging allocation failed".into()))?;
-    staging.resize(chunk, 0);
+    let mut staging = crate::alloc_zeroed_bytes("GGUF indexer staging", chunk)?;
     let buffer = ctx.allocate(total)?;
     let mut dst = 0;
     for (entry, size) in pair.into_iter().zip(sizes) {
@@ -443,11 +439,7 @@ impl GgufModel {
             .map_err(|_| bad())?;
             let row_out = k.checked_mul(4).ok_or_else(bad)?;
             let output_bytes = rows.checked_mul(row_out).ok_or_else(bad)?;
-            let mut raw = Vec::new();
-            raw.try_reserve_exact(row_bytes).map_err(|_| {
-                EngError::MemoryPlan("GGUF DeltaNet scalar staging allocation failed".into())
-            })?;
-            raw.resize(row_bytes, 0);
+            let mut raw = crate::alloc_zeroed_bytes("GGUF DeltaNet scalar staging", row_bytes)?;
             let buffer = ctx.allocate(output_bytes)?;
             let span = entry.span();
             for row in 0..rows {

@@ -86,11 +86,7 @@ impl SafetensorsShardReader {
         }
         let header_size = usize::try_from(header_len)
             .map_err(|_| EngError::Checkpoint("shard header does not fit host size".into()))?;
-        let mut header = Vec::new();
-        header
-            .try_reserve_exact(header_size)
-            .map_err(|error| EngError::MemoryPlan(format!("allocate shard header: {error}")))?;
-        header.resize(header_size, 0);
+        let mut header = crate::alloc_zeroed_bytes("shard header", header_size)?;
         file.read_exact(&mut header)
             .map_err(|error| EngError::Checkpoint(format!("read shard header: {error}")))?;
 
@@ -246,11 +242,7 @@ impl SafetensorsShardReader {
 
         let size = usize::try_from(tensor.byte_len)
             .map_err(|_| EngError::MemoryPlan(format!("tensor {name:?} is too large to read")))?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(size)
-            .map_err(|error| EngError::MemoryPlan(format!("allocate tensor {name:?}: {error}")))?;
-        bytes.resize(size, 0);
+        let mut bytes = crate::alloc_zeroed_bytes(name, size)?;
         self.file
             .seek(SeekFrom::Start(start))
             .map_err(|error| EngError::Checkpoint(format!("seek to tensor {name:?}: {error}")))?;
