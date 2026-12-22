@@ -1036,10 +1036,10 @@ static inline void derived_k2v1_attn_gqa_impl(
         for (uint s = 0u; s < kStepsMax; ++s) {
           if (s < steps) {
             const uint kidx4 = (s << 2u) + lane_div8;
-            const float uf0 = float((simd_shuffle(kw0, kidx4) >> shift4) & 0xfu);
-            const float uf1 = float((simd_shuffle(kw1, kidx4) >> shift4) & 0xfu);
-            const float uf2 = float((simd_shuffle(kw2, kidx4) >> shift4) & 0xfu);
-            const float uf3 = float((simd_shuffle(kw3, kidx4) >> shift4) & 0xfu);
+            const float uf0 = float((simd_shuffle(kw0, ushort(kidx4)) >> shift4) & 0xfu);
+            const float uf1 = float((simd_shuffle(kw1, ushort(kidx4)) >> shift4) & 0xfu);
+            const float uf2 = float((simd_shuffle(kw2, ushort(kidx4)) >> shift4) & 0xfu);
+            const float uf3 = float((simd_shuffle(kw3, ushort(kidx4)) >> shift4) & 0xfu);
             const uint c = s * kWarp + lane;
 #pragma unroll
             for (uint g = 0u; g < kTileG; ++g) {
@@ -1060,13 +1060,13 @@ static inline void derived_k2v1_attn_gqa_impl(
         const uint vw2 = (lane <= v_gain_word) ? vr2[lane] : 0u;
         const uint vw3 = (lane <= v_gain_word) ? vr3[lane] : 0u;
         const float gain0 =
-            float(as_type<half>(ushort(simd_shuffle(vw0, v_gain_word) & 0xffffu)));
+            float(as_type<half>(ushort(simd_shuffle(vw0, ushort(v_gain_word)) & 0xffffu)));
         const float gain1 =
-            float(as_type<half>(ushort(simd_shuffle(vw1, v_gain_word) & 0xffffu)));
+            float(as_type<half>(ushort(simd_shuffle(vw1, ushort(v_gain_word)) & 0xffffu)));
         const float gain2 =
-            float(as_type<half>(ushort(simd_shuffle(vw2, v_gain_word) & 0xffffu)));
+            float(as_type<half>(ushort(simd_shuffle(vw2, ushort(v_gain_word)) & 0xffffu)));
         const float gain3 =
-            float(as_type<half>(ushort(simd_shuffle(vw3, v_gain_word) & 0xffffu)));
+            float(as_type<half>(ushort(simd_shuffle(vw3, ushort(v_gain_word)) & 0xffffu)));
         if (!isfinite(gain0) || !isfinite(gain1) || !isfinite(gain2) || !isfinite(gain3)) {
           bad = 1;
           break;
@@ -1129,13 +1129,227 @@ static inline void derived_k2v1_attn_gqa_impl(
         for (uint s = 0u; s < kStepsMax; ++s) {
           if (s < steps) {
             const uint vidx4 = (s << 2u) + lane_div8;
-            const float uf0 = float((simd_shuffle(vw0, vidx4) >> shift4) & 0xfu);
-            const float uf1 = float((simd_shuffle(vw1, vidx4) >> shift4) & 0xfu);
-            const float uf2 = float((simd_shuffle(vw2, vidx4) >> shift4) & 0xfu);
-            const float uf3 = float((simd_shuffle(vw3, vidx4) >> shift4) & 0xfu);
+            const float uf0 = float((simd_shuffle(vw0, ushort(vidx4)) >> shift4) & 0xfu);
+            const float uf1 = float((simd_shuffle(vw1, ushort(vidx4)) >> shift4) & 0xfu);
+            const float uf2 = float((simd_shuffle(vw2, ushort(vidx4)) >> shift4) & 0xfu);
+            const float uf3 = float((simd_shuffle(vw3, ushort(vidx4)) >> shift4) & 0xfu);
 #pragma unroll
             for (uint g = 0u; g < kTileG; ++g) {
               u_acc[g][s] = fma(pg3[g], uf3, fma(pg2[g], uf2, fma(pg1[g], uf1, fma(pg0[g], uf0, u_acc[g][s]))));
+            }
+          }
+        }
+      }
+      if (bad == 0) {
+        r = quad_end + warp;
+        kr = k_packed + size_t(r) * size_t(p.k_row_words);
+        vr = v_packed + size_t(r) * size_t(p.v_row_words);
+      }
+    } else if (!kExactK2V1 && !k_fast2 && !v_fast1 && k_warp && v_warp && v_gain_word < kWarp &&
+               kDimMax <= 128u && kTileG <= 4u) {
+      // Hoisted branch-free 4-row ILP4 fast path for variable-bit fit_bits KVQ pages (the actual
+      // production path for K4V4/K*V* models): pre-unpacks meta_k/meta_v and w_k into registers
+      // once before the row loop, skips cross-word simd_shuffle on non-crossing steps, and loads
+      // 4 contiguous rows/warp with single coalesced LDGs per row (K and V+gain).
+      float wk_r[kTileG][kStepsMax];
+      ushort km_lo[kStepsMax], km_hi[kStepsMax];
+      uint km_sh[kStepsMax], km_rsh[kStepsMax], km_mask[kStepsMax];
+      bool km_cross[kStepsMax], k_step_cross[kStepsMax];
+      ushort vm_lo[kStepsMax], vm_hi[kStepsMax];
+      uint vm_sh[kStepsMax], vm_rsh[kStepsMax], vm_mask[kStepsMax];
+      bool vm_cross[kStepsMax], v_step_cross[kStepsMax];
+#pragma unroll
+      for (uint s = 0u; s < kStepsMax; ++s) {
+        const uint c = s * kWarp + lane;
+        const bool ka = s < k_steps;
+        const uint km = ka ? meta_k[c] : 0u;
+        const uint kw = km & 0xffu;
+        const uint ksh = (km >> 8u) & 0x1fu;
+        const bool kc = ka && ((km & (1u << 24u)) != 0u);
+        km_lo[s] = ushort(min(kw, 31u));
+        km_hi[s] = ushort(min(kw + 1u, 31u));
+        km_sh[s] = ksh;
+        km_rsh[s] = kc ? (32u - ksh) : 0u;
+        km_mask[s] = (km >> 16u) & 0xffu;
+        km_cross[s] = kc;
+        k_step_cross[s] = simd_any(kc);
+#pragma unroll
+        for (uint g = 0u; g < kTileG; ++g) {
+          wk_r[g][s] = ka ? w_k[g][c] : 0.0f;
+        }
+        const bool va = s < v_steps;
+        const uint vm = va ? meta_v[c] : 0u;
+        const uint vw = vm & 0xffu;
+        const uint vsh = (vm >> 8u) & 0x1fu;
+        const bool vc = va && ((vm & (1u << 24u)) != 0u);
+        vm_lo[s] = ushort(min(vw, 31u));
+        vm_hi[s] = ushort(min(vw + 1u, 31u));
+        vm_sh[s] = vsh;
+        vm_rsh[s] = vc ? (32u - vsh) : 0u;
+        vm_mask[s] = (vm >> 16u) & 0xffu;
+        vm_cross[s] = vc;
+        v_step_cross[s] = simd_any(vc);
+      }
+      const uint quad_rows = 4u * kWarps;
+      const uint n_quads = (row_hi - row_lo) / quad_rows;
+      const uint quad_end = row_lo + n_quads * quad_rows;
+      uint rq = row_lo + warp * 4u;
+      device const uint *krq = k_packed + size_t(rq) * size_t(p.k_row_words);
+      device const uint *vrq = v_packed + size_t(rq) * size_t(p.v_row_words);
+      for (; rq < quad_end; rq += quad_rows, krq += 4u * k_stride, vrq += 4u * v_stride) {
+        device const uint *kr1 = krq + size_t(p.k_row_words);
+        device const uint *kr2 = kr1 + size_t(p.k_row_words);
+        device const uint *kr3 = kr2 + size_t(p.k_row_words);
+        const uint kw0 = (lane < p.k_row_words) ? krq[lane] : 0u;
+        const uint kw1 = (lane < p.k_row_words) ? kr1[lane] : 0u;
+        const uint kw2 = (lane < p.k_row_words) ? kr2[lane] : 0u;
+        const uint kw3 = (lane < p.k_row_words) ? kr3[lane] : 0u;
+        float dot0[kTileG];
+        float dot1[kTileG];
+        float dot2[kTileG];
+        float dot3[kTileG];
+#pragma unroll
+        for (uint g = 0u; g < kTileG; ++g) {
+          dot0[g] = 0.0f;
+          dot1[g] = 0.0f;
+          dot2[g] = 0.0f;
+          dot3[g] = 0.0f;
+        }
+#pragma unroll
+        for (uint s = 0u; s < kStepsMax; ++s) {
+          if (s < k_steps) {
+            uint u0 = simd_shuffle(kw0, km_lo[s]) >> km_sh[s];
+            uint u1 = simd_shuffle(kw1, km_lo[s]) >> km_sh[s];
+            uint u2 = simd_shuffle(kw2, km_lo[s]) >> km_sh[s];
+            uint u3 = simd_shuffle(kw3, km_lo[s]) >> km_sh[s];
+            if (k_step_cross[s]) {
+              const uint h0 = simd_shuffle(kw0, km_hi[s]);
+              const uint h1 = simd_shuffle(kw1, km_hi[s]);
+              const uint h2 = simd_shuffle(kw2, km_hi[s]);
+              const uint h3 = simd_shuffle(kw3, km_hi[s]);
+              if (km_cross[s]) {
+                u0 |= h0 << km_rsh[s];
+                u1 |= h1 << km_rsh[s];
+                u2 |= h2 << km_rsh[s];
+                u3 |= h3 << km_rsh[s];
+              }
+            }
+            const float uf0 = float(u0 & km_mask[s]);
+            const float uf1 = float(u1 & km_mask[s]);
+            const float uf2 = float(u2 & km_mask[s]);
+            const float uf3 = float(u3 & km_mask[s]);
+#pragma unroll
+            for (uint g = 0u; g < kTileG; ++g) {
+              const float wk = wk_r[g][s];
+              dot0[g] = fma(uf0, wk, dot0[g]);
+              dot1[g] = fma(uf1, wk, dot1[g]);
+              dot2[g] = fma(uf2, wk, dot2[g]);
+              dot3[g] = fma(uf3, wk, dot3[g]);
+            }
+          }
+        }
+
+        device const uint *vr1 = vrq + size_t(p.v_row_words);
+        device const uint *vr2 = vr1 + size_t(p.v_row_words);
+        device const uint *vr3 = vr2 + size_t(p.v_row_words);
+        const uint vw0 = (lane <= v_gain_word) ? vrq[lane] : 0u;
+        const uint vw1 = (lane <= v_gain_word) ? vr1[lane] : 0u;
+        const uint vw2 = (lane <= v_gain_word) ? vr2[lane] : 0u;
+        const uint vw3 = (lane <= v_gain_word) ? vr3[lane] : 0u;
+        const float gain0 =
+            float(as_type<half>(ushort(simd_shuffle(vw0, ushort(v_gain_word)) & 0xffffu)));
+        const float gain1 =
+            float(as_type<half>(ushort(simd_shuffle(vw1, ushort(v_gain_word)) & 0xffffu)));
+        const float gain2 =
+            float(as_type<half>(ushort(simd_shuffle(vw2, ushort(v_gain_word)) & 0xffffu)));
+        const float gain3 =
+            float(as_type<half>(ushort(simd_shuffle(vw3, ushort(v_gain_word)) & 0xffffu)));
+        if (!isfinite(gain0) || !isfinite(gain1) || !isfinite(gain2) || !isfinite(gain3)) {
+          bad = 1;
+          break;
+        }
+
+        float pg0[kTileG];
+        float pg1[kTileG];
+        float pg2[kTileG];
+        float pg3[kTileG];
+#pragma unroll
+        for (uint g = 0u; g < kTileG; ++g) {
+          if (g < g_cnt) {
+            const float l0 = q_bias_r[g] + simd_sum(dot0[g]);
+            const float l1 = q_bias_r[g] + simd_sum(dot1[g]);
+            const float l2 = q_bias_r[g] + simd_sum(dot2[g]);
+            const float l3 = q_bias_r[g] + simd_sum(dot3[g]);
+            if (!isfinite(l0) || !isfinite(l1) || !isfinite(l2) || !isfinite(l3)) {
+              bad = 1;
+              pg0[g] = 0.0f;
+              pg1[g] = 0.0f;
+              pg2[g] = 0.0f;
+              pg3[g] = 0.0f;
+            } else {
+              const float m_quad = fmax(fmax(l0, l1), fmax(l2, l3));
+              if (m_quad > m_cur[g]) {
+                const float alpha =
+                    (m_cur[g] == -INFINITY) ? 0.0f : precise::exp2(m_cur[g] - m_quad);
+                l_cur[g] *= alpha;
+                pg_sum[g] *= alpha;
+#pragma unroll
+                for (uint s = 0u; s < kStepsMax; ++s) {
+                  u_acc[g][s] *= alpha;
+                }
+                m_cur[g] = m_quad;
+              }
+              const float w0 = precise::exp2(l0 - m_cur[g]);
+              const float w1 = precise::exp2(l1 - m_cur[g]);
+              const float w2 = precise::exp2(l2 - m_cur[g]);
+              const float w3 = precise::exp2(l3 - m_cur[g]);
+              l_cur[g] += (w0 + w1) + (w2 + w3);
+              const float p0 = w0 * gain0;
+              const float p1 = w1 * gain1;
+              const float p2 = w2 * gain2;
+              const float p3 = w3 * gain3;
+              pg_sum[g] += (p0 + p1) + (p2 + p3);
+              pg0[g] = p0;
+              pg1[g] = p1;
+              pg2[g] = p2;
+              pg3[g] = p3;
+            }
+          } else {
+            pg0[g] = 0.0f;
+            pg1[g] = 0.0f;
+            pg2[g] = 0.0f;
+            pg3[g] = 0.0f;
+          }
+        }
+        if (bad != 0) break;
+
+#pragma unroll
+        for (uint s = 0u; s < kStepsMax; ++s) {
+          if (s < v_steps) {
+            uint u0 = simd_shuffle(vw0, vm_lo[s]) >> vm_sh[s];
+            uint u1 = simd_shuffle(vw1, vm_lo[s]) >> vm_sh[s];
+            uint u2 = simd_shuffle(vw2, vm_lo[s]) >> vm_sh[s];
+            uint u3 = simd_shuffle(vw3, vm_lo[s]) >> vm_sh[s];
+            if (v_step_cross[s]) {
+              const uint h0 = simd_shuffle(vw0, vm_hi[s]);
+              const uint h1 = simd_shuffle(vw1, vm_hi[s]);
+              const uint h2 = simd_shuffle(vw2, vm_hi[s]);
+              const uint h3 = simd_shuffle(vw3, vm_hi[s]);
+              if (vm_cross[s]) {
+                u0 |= h0 << vm_rsh[s];
+                u1 |= h1 << vm_rsh[s];
+                u2 |= h2 << vm_rsh[s];
+                u3 |= h3 << vm_rsh[s];
+              }
+            }
+            const float uf0 = float(u0 & vm_mask[s]);
+            const float uf1 = float(u1 & vm_mask[s]);
+            const float uf2 = float(u2 & vm_mask[s]);
+            const float uf3 = float(u3 & vm_mask[s]);
+#pragma unroll
+            for (uint g = 0u; g < kTileG; ++g) {
+              u_acc[g][s] = fma(pg3[g], uf3,
+                                fma(pg2[g], uf2, fma(pg1[g], uf1, fma(pg0[g], uf0, u_acc[g][s]))));
             }
           }
         }
