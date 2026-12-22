@@ -121,6 +121,18 @@ fn check_table_exact_bits(table: &Table, expected: u8) -> bool {
     table.bits.iter().all(|&b| b == expected)
 }
 
+struct FittedHead {
+    mu: Vec<f32>,
+    fwd: Vec<f32>,
+    step: Vec<f32>,
+    bits: Vec<u8>,
+    perm: Vec<u16>,
+    gain_den: f32,
+    inv: Vec<i8>,
+    aux: Vec<f32>,
+    exact: bool,
+}
+
 /// `[page_cap][hkv]` Metal backing for one attention slot, charged through shared [`Quota`].
 pub(crate) struct MetalDerivedSlot {
     quota: Arc<Quota>,
@@ -430,37 +442,22 @@ impl MetalDerivedSlot {
         Ok(())
     }
 
-    fn pack_plane_gpu(
+    fn read_plane_bytes(
         &self,
-        ctx: &MetalContext,
         kv_cache: DeviceRange<'_>,
         cache_rows: usize,
         first_row: usize,
-        page_idx: usize,
-        is_v: bool,
-        metric_per_head: Option<&[Vec<f64>]>,
-    ) -> Result<bool, EngError> {
+    ) -> Result<Vec<u8>, EngError> {
         let rows = self.cfg.chunk_rows;
-        let hkv = self.hkv;
-        let hd = self.hd;
-        let row_words = if is_v {
-            self.v_row_words
-        } else {
-            self.k_row_words
-        };
-        let avg_bits = f32::from(if is_v {
-            self.cfg.value_bits
-        } else {
-            self.cfg.key_bits
-        });
-        let row_bytes = hkv
-            .checked_mul(hd)
+        let row_bytes = self
+            .hkv
+            .checked_mul(self.hd)
             .and_then(|v| v.checked_mul(2))
             .ok_or_else(|| bad("kv row byte overflow"))?;
         let chunk_bytes = rows
             .checked_mul(row_bytes)
             .ok_or_else(|| bad("kv chunk byte overflow"))?;
-        let raw_kv = if self.cfg.ring_mode {
+        if self.cfg.ring_mode {
             let start_row = first_row % cache_rows;
             let first_len_rows = rows.min(cache_rows - start_row);
             let first_off = start_row
@@ -477,14 +474,78 @@ impl MetalDerivedSlot {
                 let tail = kv_cache.slice(0, rem_bytes)?.read()?;
                 linear.extend_from_slice(&tail);
             }
-            linear
+            Ok(linear)
         } else {
             let kv_slice_off = first_row
                 .checked_mul(row_bytes)
                 .ok_or_else(|| bad("kv_cache offset overflow"))?;
-            kv_cache.slice(kv_slice_off, chunk_bytes)?.read()?
-        };
+            kv_cache.slice(kv_slice_off, chunk_bytes)?.read()
+        }
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn fit_one_head(
+        raw_kv: &[u8],
+        rows: usize,
+        hkv: usize,
+        hd: usize,
+        kvh: usize,
+        row_words: usize,
+        avg_bits: f32,
+        is_v: bool,
+        metric: &[f64],
+    ) -> Result<FittedHead, EngError> {
+        let head_f32 = f16_bytes_to_f32_head(raw_kv, rows, hkv, hd, kvh);
+        let mut table = Table::new(hd, is_v);
+        kvq_codec::fit(&mut table, &head_f32, metric, avg_bits, is_v)
+            .map_err(|e| bad(&format!("kvq_codec::fit failed: {e}")))?;
+        if kvq_codec::pack_words(&table) > row_words {
+            return Err(bad(
+                "fitted table requires more packed words than slot stride",
+            ));
+        }
+        let expect_bits = if is_v { 1u8 } else { 2u8 };
+        let exact = check_table_exact_bits(&table, expect_bits);
+        let perm_raw = kvq_codec::pack_perm(&table);
+        let mut perm = Vec::with_capacity(perm_raw.len());
+        for p in perm_raw {
+            perm.push(u16::try_from(p).map_err(|_| bad("perm index exceeds u16"))?);
+        }
+        let mut inv = vec![0i8; hd * hd];
+        let mut aux = vec![0.0f32; 3 * hd];
+        kvq_codec::pack_table(&table, &mut inv, &mut aux);
+        Ok(FittedHead {
+            mu: table.mu,
+            fwd: table.fwd,
+            step: table.step,
+            bits: table.bits,
+            perm,
+            gain_den: table.gain_den,
+            inv,
+            aux,
+            exact,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_and_pack_plane(
+        &self,
+        ctx: &MetalContext,
+        kv_cache: DeviceRange<'_>,
+        cache_rows: usize,
+        first_row: usize,
+        page_idx: usize,
+        is_v: bool,
+        heads: Vec<FittedHead>,
+    ) -> Result<bool, EngError> {
+        let rows = self.cfg.chunk_rows;
+        let hkv = self.hkv;
+        let hd = self.hd;
+        let row_words = if is_v {
+            self.v_row_words
+        } else {
+            self.k_row_words
+        };
         let mut mu_all = Vec::with_capacity(hkv * hd);
         let mut fwd_all = Vec::with_capacity(hkv * hd * hd);
         let mut step_all = Vec::with_capacity(hkv * hd);
@@ -493,49 +554,17 @@ impl MetalDerivedSlot {
         let mut gd_all = Vec::with_capacity(hkv);
         let mut inv_all = Vec::with_capacity(hkv * hd * hd);
         let mut aux_all = Vec::with_capacity(hkv * 3 * hd);
-        let id_metric = if metric_per_head.is_none() {
-            Some(identity_metric(hd))
-        } else {
-            None
-        };
         let mut exact_plane = true;
-        let expect_bits = if is_v { 1u8 } else { 2u8 };
-
-        for kvh in 0..hkv {
-            let head_f32 = f16_bytes_to_f32_head(&raw_kv, rows, hkv, hd, kvh);
-            let metric = match metric_per_head {
-                Some(ms) => {
-                    let m = ms.get(kvh).ok_or_else(|| bad("missing per-head metric"))?;
-                    if m.len() != hd * hd {
-                        return Err(bad("per-head metric dimension mismatch"));
-                    }
-                    m.as_slice()
-                }
-                None => id_metric.as_deref().unwrap(),
-            };
-            let mut table = Table::new(hd, is_v);
-            kvq_codec::fit(&mut table, &head_f32, metric, avg_bits, is_v)
-                .map_err(|e| bad(&format!("kvq_codec::fit failed: {e}")))?;
-            if kvq_codec::pack_words(&table) > row_words {
-                return Err(bad(
-                    "fitted table requires more packed words than slot stride",
-                ));
-            }
-            exact_plane &= check_table_exact_bits(&table, expect_bits);
-            let perm = kvq_codec::pack_perm(&table);
-            let mut inv = vec![0i8; hd * hd];
-            let mut aux = vec![0.0f32; 3 * hd];
-            kvq_codec::pack_table(&table, &mut inv, &mut aux);
-            mu_all.extend_from_slice(&table.mu);
-            fwd_all.extend_from_slice(&table.fwd);
-            step_all.extend_from_slice(&table.step);
-            bits_all.extend_from_slice(&table.bits);
-            for p in perm {
-                perm_all.push(u16::try_from(p).map_err(|_| bad("perm index exceeds u16"))?);
-            }
-            gd_all.push(table.gain_den);
-            inv_all.extend_from_slice(&inv);
-            aux_all.extend_from_slice(&aux);
+        for h in heads {
+            exact_plane &= h.exact;
+            mu_all.extend_from_slice(&h.mu);
+            fwd_all.extend_from_slice(&h.fwd);
+            step_all.extend_from_slice(&h.step);
+            bits_all.extend_from_slice(&h.bits);
+            perm_all.extend_from_slice(&h.perm);
+            gd_all.push(h.gain_den);
+            inv_all.extend_from_slice(&h.inv);
+            aux_all.extend_from_slice(&h.aux);
         }
 
         let tbl_off_inv = page_idx * hkv * hd * hd;
@@ -596,6 +625,9 @@ impl MetalDerivedSlot {
 
     /// Seals one `chunk_rows` page starting at `first_row = sink_exact + sealed_pages * chunk_rows`
     /// directly from `k_cache`/`v_cache` into `[page_idx][hkv]` device buffers.
+    ///
+    /// Fits all `2 * hkv` `(K, V) x head` tables concurrently via `std::thread::scope` when
+    /// `chunk_rows >= 512`, preserving bitwise-identical `kvq_codec::fit` results.
     pub(crate) fn seal_next_page(
         &mut self,
         ctx: &MetalContext,
@@ -625,17 +657,117 @@ impl MetalDerivedSlot {
         }
         let page_idx = self.sealed_pages;
         self.ensure_page_cap(ctx, page_idx + 1)?;
-        let exact_k = self.pack_plane_gpu(
-            ctx,
-            k_cache,
-            cache_rows,
-            first_row,
-            page_idx,
-            false,
-            metric_per_head,
+        let rows = self.cfg.chunk_rows;
+        let hkv = self.hkv;
+        let hd = self.hd;
+        let k_row_words = self.k_row_words;
+        let v_row_words = self.v_row_words;
+        let k_bits = f32::from(self.cfg.key_bits);
+        let v_bits = f32::from(self.cfg.value_bits);
+        let raw_k = self.read_plane_bytes(k_cache, cache_rows, first_row)?;
+        let raw_v = self.read_plane_bytes(v_cache, cache_rows, first_row)?;
+        let id_metric = identity_metric(hd);
+        let mut k_metrics: Vec<&[f64]> = Vec::with_capacity(hkv);
+        for kvh in 0..hkv {
+            let m = match metric_per_head {
+                Some(ms) => {
+                    let m = ms.get(kvh).ok_or_else(|| bad("missing per-head metric"))?;
+                    if m.len() != hd * hd {
+                        return Err(bad("per-head metric dimension mismatch"));
+                    }
+                    m.as_slice()
+                }
+                None => id_metric.as_slice(),
+            };
+            k_metrics.push(m);
+        }
+
+        let (k_heads, v_heads): (Vec<FittedHead>, Vec<FittedHead>) = if rows >= 512 && hkv > 0 {
+            let k_ref = raw_k.as_slice();
+            let v_ref = raw_v.as_slice();
+            let id_ref = id_metric.as_slice();
+            let (kr, vr) = std::thread::scope(|s| {
+                let k_handles: Vec<_> = (0..hkv)
+                    .map(|kvh| {
+                        let m = k_metrics[kvh];
+                        s.spawn(move || {
+                            Self::fit_one_head(
+                                k_ref,
+                                rows,
+                                hkv,
+                                hd,
+                                kvh,
+                                k_row_words,
+                                k_bits,
+                                false,
+                                m,
+                            )
+                        })
+                    })
+                    .collect();
+                let v_handles: Vec<_> = (0..hkv)
+                    .map(|kvh| {
+                        s.spawn(move || {
+                            Self::fit_one_head(
+                                v_ref,
+                                rows,
+                                hkv,
+                                hd,
+                                kvh,
+                                v_row_words,
+                                v_bits,
+                                true,
+                                id_ref,
+                            )
+                        })
+                    })
+                    .collect();
+                let kr: Result<Vec<_>, EngError> = k_handles
+                    .into_iter()
+                    .map(|h| h.join().map_err(|_| bad("K fit worker panicked"))?)
+                    .collect();
+                let vr: Result<Vec<_>, EngError> = v_handles
+                    .into_iter()
+                    .map(|h| h.join().map_err(|_| bad("V fit worker panicked"))?)
+                    .collect();
+                (kr, vr)
+            });
+            (kr?, vr?)
+        } else {
+            let mut kh = Vec::with_capacity(hkv);
+            let mut vh = Vec::with_capacity(hkv);
+            for kvh in 0..hkv {
+                kh.push(Self::fit_one_head(
+                    &raw_k,
+                    rows,
+                    hkv,
+                    hd,
+                    kvh,
+                    k_row_words,
+                    k_bits,
+                    false,
+                    k_metrics[kvh],
+                )?);
+                vh.push(Self::fit_one_head(
+                    &raw_v,
+                    rows,
+                    hkv,
+                    hd,
+                    kvh,
+                    v_row_words,
+                    v_bits,
+                    true,
+                    &id_metric,
+                )?);
+            }
+            (kh, vh)
+        };
+
+        let exact_k = self.upload_and_pack_plane(
+            ctx, k_cache, cache_rows, first_row, page_idx, false, k_heads,
         )?;
-        let exact_v =
-            self.pack_plane_gpu(ctx, v_cache, cache_rows, first_row, page_idx, true, None)?;
+        let exact_v = self
+            .upload_and_pack_plane(ctx, v_cache, cache_rows, first_row, page_idx, true, v_heads)?;
         self.sealed_pages += 1;
         self.all_exact_k2v1 &= exact_k && exact_v;
         Ok(())
@@ -1834,6 +1966,80 @@ mod tests {
             assert_eq!(qs.rows_seen, 0);
             assert_eq!(qs.pending_rows, 0);
             assert!(qs.tri.is_empty());
+        }
+    }
+
+    #[test]
+    fn metal_parallel_fit_matches_serial_head_tables() {
+        let ctx = MetalContext::new().expect("metal context");
+        let (rows, hkv, gqa, hd) = (512usize, 2usize, 2usize, 32usize);
+        let k_data = synth_f32(rows * hkv * hd, 0xC11);
+        let v_data = synth_f32(rows * hkv * hd, 0xD22);
+        let k_raw = f32_to_f16_bytes(&k_data);
+        let v_raw = f32_to_f16_bytes(&v_data);
+        let k_buf = ctx.upload(&k_raw).expect("k");
+        let v_buf = ctx.upload(&v_raw).expect("v");
+        let quota = Arc::new(Quota::new(0, 64 << 20));
+        let cfg = DerivedRuntimeConfig {
+            chunk_rows: rows,
+            key_bits: 4,
+            value_bits: 4,
+            sink_exact: 0,
+            tile_g: 4,
+            quota_bytes: 64 << 20,
+            ring_mode: false,
+        };
+        let mut slot = MetalDerivedSlot::new(&ctx, quota, cfg, 32, hkv, gqa, hd, 1).expect("slot");
+        slot.seal_next_page(
+            &ctx,
+            k_buf.range(0, k_buf.bytes()).unwrap(),
+            v_buf.range(0, v_buf.bytes()).unwrap(),
+            rows,
+            None,
+        )
+        .expect("parallel seal");
+        let id_m = identity_metric(hd);
+        let got_k_inv = slot.k_inv8.read(0, hkv * hd * hd).expect("k_inv8");
+        let got_k_aux = slot.k_aux.read(0, hkv * 3 * hd * 4).expect("k_aux");
+        let got_v_inv = slot.v_inv8.read(0, hkv * hd * hd).expect("v_inv8");
+        let got_v_aux = slot.v_aux.read(0, hkv * 3 * hd * 4).expect("v_aux");
+        for kvh in 0..hkv {
+            let ek = MetalDerivedSlot::fit_one_head(
+                &k_raw,
+                rows,
+                hkv,
+                hd,
+                kvh,
+                slot.k_row_words,
+                4.0,
+                false,
+                &id_m,
+            )
+            .expect("serial k");
+            let ev = MetalDerivedSlot::fit_one_head(
+                &v_raw,
+                rows,
+                hkv,
+                hd,
+                kvh,
+                slot.v_row_words,
+                4.0,
+                true,
+                &id_m,
+            )
+            .expect("serial v");
+            let io = kvh * hd * hd;
+            let ao = kvh * 3 * hd * 4;
+            assert_eq!(&got_k_inv[io..io + hd * hd], i8_to_u8(&ek.inv).as_slice());
+            assert_eq!(
+                &got_k_aux[ao..ao + 3 * hd * 4],
+                f32_to_le_bytes(&ek.aux).as_slice()
+            );
+            assert_eq!(&got_v_inv[io..io + hd * hd], i8_to_u8(&ev.inv).as_slice());
+            assert_eq!(
+                &got_v_aux[ao..ao + 3 * hd * 4],
+                f32_to_le_bytes(&ev.aux).as_slice()
+            );
         }
     }
 }
