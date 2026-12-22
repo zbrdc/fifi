@@ -96,6 +96,9 @@ const RING_BATCH: usize = 4;
 const MAILBOX_POOL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Device `tiered_wait_add` poll timeout (must exceed [`MAILBOX_POOL_TIMEOUT`]).
 const MAILBOX_WAIT_TIMEOUT_NS: u64 = 15_000_000_000;
+/// Pinned bytes reserved for coalesced `finish_decode_after_sync` D2H readback:
+/// `ctrl[2..4]` (16 B at offset `0`) + `word` (4 B at offset `16`), padded to 8-byte alignment.
+const MAILBOX_STATUS_PINNED_BYTES: usize = 24;
 
 /// Summary of one physical migration applied by [`CompactedExpertStore::apply_plan`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -971,7 +974,7 @@ impl EvictScratch {
             cold_act: ctx.upload(&vec![0u8; dims.used * dims.inner * size_of::<f32>()])?,
             cold_act_q8: ctx.upload(&vec![0u8; q8(dims.inner, dims.used)])?,
             cold_down: ctx.upload(&vec![0u8; dims.used * dims.hidden * size_of::<f32>()])?,
-            ids_pinned: RefCell::new(ctx.pinned_buf(ids_bytes)?),
+            ids_pinned: RefCell::new(ctx.pinned_buf(ids_bytes.max(MAILBOX_STATUS_PINNED_BYTES))?),
             read_event: ctx.host_sync_event()?,
             host_ids_bytes: RefCell::new(vec![0u8; ids_bytes]),
             host_ids_i32: RefCell::new(vec![0i32; max_slots]),
@@ -3749,7 +3752,7 @@ impl CompactedExpertStore {
         } else {
             // Synchronous fallback (`FIFI_MOE_EVICT_ASYNC_STAGE=0` or CPU Mailbox armed).
             stream.synchronize()?;
-            self.finish_decode_after_sync(stream)?;
+            self.finish_decode_after_sync(ctx, stream)?;
             self.drain_cold_stages();
 
             // Pre-size pinned transfer buffer across ALL layers before mutating any layer so an
@@ -3980,33 +3983,54 @@ impl CompactedExpertStore {
         }
     }
 
-    /// Disarms the mailbox server and validates the device tiered word after `stream` has
-    /// synchronized (e.g. after `tail.picked`, logits readback, or before prefill/migration).
-    pub(crate) fn finish_decode_after_sync(&self, stream: &DeviceStream) -> Result<(), EngError> {
+    /// Disarms the mailbox server and validates device `ctrl[2..4]` and tiered `word` using one
+    /// coalesced pinned D2H batch and a single event wait (eliminating the two blocking
+    /// `DeviceBuffer::read_at` stream synchronizations and heap staging allocations per armed
+    /// decode step). Safe to call without a prior `stream.synchronize()` because both pinned
+    /// copies are stream-ordered behind earlier work on `stream`.
+    pub(crate) fn finish_decode_after_sync(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+    ) -> Result<(), EngError> {
         self.harvest_stage_timings();
         if !self.mailbox_armed.replace(false) {
             return Ok(());
         }
-        // Read device `ctrl[2]` (sequence counter at +16) and `ctrl[3]` (LRU visit sequence at
-        // +24) in one transfer so `server.collect` waits for the exact count answered on this step
-        // and we detect approaching `(visit_seq << 4)` wrap-around.
-        let ctrl_res = {
-            let mut ctrl_bytes = [0u8; 16];
-            self.scratch
-                .ctrl
-                .read_at(stream, 16, &mut ctrl_bytes)
-                .map(|()| {
-                    let seq = u64::from_le_bytes(ctrl_bytes[..8].try_into().expect("8 bytes"));
-                    let visit = u64::from_le_bytes(ctrl_bytes[8..16].try_into().expect("8 bytes"));
-                    (seq, visit)
+        // Enqueue `ctrl[2]` (sequence counter at +16), `ctrl[3]` (LRU visit sequence at +24), and
+        // `word` (+0) into the reusable pinned buffer and wait on a single event so `server.collect`
+        // waits for the exact count answered on this step without two extra `cuStreamSynchronize`
+        // round-trips or pageable staging allocations.
+        let status_res = {
+            let mut pin = self.scratch.ids_pinned.borrow_mut();
+            let enqueue_res = (|| {
+                ctx.copy_to_pinned(stream, self.scratch.ctrl.range(16, 16)?, &mut pin, 0)?;
+                ctx.copy_to_pinned(stream, self.scratch.word.range(0, 4)?, &mut pin, 16)?;
+                stream.record(&self.scratch.read_event)
+            })();
+            if let Err(err) = enqueue_res {
+                let _ = pin.synchronize(stream);
+                Err(err)
+            } else {
+                PinnedBuf::wait_all(&mut [&mut pin], &self.scratch.read_event).and_then(|()| {
+                    let mut status_bytes = [0u8; 20];
+                    pin.read(0, &mut status_bytes)?;
+                    let seq = u64::from_le_bytes(status_bytes[0..8].try_into().expect("8 bytes"));
+                    let visit =
+                        u64::from_le_bytes(status_bytes[8..16].try_into().expect("8 bytes"));
+                    let word =
+                        i32::from_le_bytes(status_bytes[16..20].try_into().expect("4 bytes"));
+                    Ok((seq, visit, word))
                 })
+            }
         };
-        let (expected, visit_seq) = match ctrl_res {
-            Ok((seq_now, visit)) => (
+        let (expected, visit_seq, word) = match status_res {
+            Ok((seq_now, visit, word)) => (
                 seq_now.saturating_sub(self.last_mailbox_seq.replace(seq_now)),
                 visit,
+                word,
             ),
-            Err(_) => (0, 0),
+            Err(_) => (0, 0, 0),
         };
         let mut server_err = None;
         if let Some(server) = &self.mailbox_server {
@@ -4024,7 +4048,7 @@ impl CompactedExpertStore {
                 });
             }
         }
-        ctrl_res?;
+        status_res?;
         if let Some(err) = server_err {
             return Err(err);
         }
@@ -4055,9 +4079,6 @@ impl CompactedExpertStore {
                 return Err(err);
             }
         }
-        let mut word_bytes = [0u8; 4];
-        self.scratch.word.read_at(stream, 0, &mut word_bytes)?;
-        let word = i32::from_le_bytes(word_bytes);
         if word != 0 {
             let _ = self.scratch.word.zero_at(stream, 0, 4);
             return Err(EngError::Backend {
@@ -4689,7 +4710,7 @@ impl CompactedExpertStore {
             ));
         }
         stream.synchronize()?;
-        self.finish_decode_after_sync(stream)?;
+        self.finish_decode_after_sync(ctx, stream)?;
         // Drain any asynchronous cold-stage / E1.2 hot-swap work on `copy_stream` before
         // migrating or unmapping any layer so multi-stream VMM fences are strictly quiescent.
         self.drain_cold_stages();
@@ -4902,7 +4923,7 @@ impl CompactedExpertStore {
         heat: &MoeHeatEpochTracker,
     ) -> Result<(), EngError> {
         stream.synchronize()?;
-        self.finish_decode_after_sync(stream)?;
+        self.finish_decode_after_sync(ctx, stream)?;
         self.drain_cold_stages();
         self.slot_row_sync_failed.set(false);
         self.cold_stages.borrow_mut().clear();
@@ -7831,7 +7852,9 @@ mod tests {
             "compacted decode must capture and replay CUDA Graph"
         );
         stream.synchronize().expect("sync");
-        store.finish_decode_after_sync(&stream).expect("mailbox ok");
+        store
+            .finish_decode_after_sync(&ctx, &stream)
+            .expect("mailbox ok");
         let mut visit_bytes = [0u8; 8];
         store
             .scratch
@@ -7864,7 +7887,7 @@ mod tests {
             .expect("inject wrap ctrl[3]");
         store.prepare_decode_step();
         store
-            .finish_decode_after_sync(&stream)
+            .finish_decode_after_sync(&ctx, &stream)
             .expect("wrap reset ok");
         store
             .scratch
@@ -8190,7 +8213,7 @@ mod tests {
                 stream.synchronize().expect("sync");
                 if use_mailbox {
                     store
-                        .finish_decode_after_sync(&stream)
+                        .finish_decode_after_sync(&ctx, &stream)
                         .expect("finish mailbox");
                 }
                 // The tag must name the path that ran. The store's own counters are the
@@ -8684,7 +8707,7 @@ mod tests {
                 stream.synchronize().expect("sync");
                 if use_mailbox {
                     store
-                        .finish_decode_after_sync(stream)
+                        .finish_decode_after_sync(ctx, stream)
                         .expect("finish mailbox");
                 }
                 let mut raw = vec![0u8; n * hidden * 4];
@@ -9253,7 +9276,7 @@ mod tests {
             stream.synchronize().expect("sync");
             if use_mailbox {
                 store
-                    .finish_decode_after_sync(&stream)
+                    .finish_decode_after_sync(&ctx, &stream)
                     .expect("finish mailbox");
             }
             read_f32s(&out_buf, n * hidden)
@@ -9802,7 +9825,7 @@ mod tests {
 
         // Verify deferred async TimingEvent calibration harvested positive H2D time.
         store
-            .finish_decode_after_sync(&stream)
+            .finish_decode_after_sync(&ctx, &stream)
             .expect("harvest async stage timings");
         assert!(
             store.report().physical_reload_us_total > 0,

@@ -1794,8 +1794,7 @@ impl<'a> LoopStep<'a> {
             return Ok(());
         };
         if store.is_mailbox_armed() {
-            self.stream.synchronize()?;
-            store.finish_decode_after_sync(&self.stream)?;
+            store.finish_decode_after_sync(&self.ctx, &self.stream)?;
         }
         Ok(())
     }
@@ -2119,7 +2118,7 @@ impl<'a> LoopStep<'a> {
             .picked(&self.stream);
         let post = match (&picked_res, &self.expert_store) {
             (Ok(_), Some(store)) if store.is_mailbox_armed() => {
-                store.finish_decode_after_sync(&self.stream)
+                store.finish_decode_after_sync(&self.ctx, &self.stream)
             }
             (Err(_), _) => self.finish_moe_evict_mailbox_if_armed(),
             _ => Ok(()),

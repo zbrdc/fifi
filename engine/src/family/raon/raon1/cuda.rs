@@ -1166,10 +1166,7 @@ impl Raon1Device {
             return Ok(());
         };
         if store.is_mailbox_armed() {
-            let sync_res = self.stream.synchronize();
-            let finish_res = store.finish_decode_after_sync(&self.stream);
-            sync_res?;
-            return finish_res;
+            return store.finish_decode_after_sync(&self.ctx, &self.stream);
         }
         Ok(())
     }
