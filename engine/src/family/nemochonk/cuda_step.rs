@@ -743,7 +743,7 @@ impl CudaStep {
             }
         }
         let p0 = self.pos;
-        let io = StepIo {
+        let io: StepIo<'_, crate::family::step::rows::Cuda> = StepIo {
             family: FAMILY,
             ctx: self.ctx.as_ref(),
             stream: &self.stream,
@@ -754,21 +754,21 @@ impl CudaStep {
             exact: false,
         };
 
-        let mut id_bytes = Vec::with_capacity(n * F32);
+        let mut id_bytes = Vec::with_capacity(n * I32);
         for &tok in tokens {
             id_bytes.extend_from_slice(&(tok as i32).to_le_bytes());
         }
         self.sc
             .emb_ids
             .write_at_enqueue(&self.stream, 0, &id_bytes)?;
-        self.sc.emb_status.zero_at(&self.stream, 0, F32)?;
+        self.sc.emb_status.zero_at(&self.stream, 0, I32)?;
         io.ctx.embed_native(
             &self.stream,
             EmbedNativeCall {
                 weight: io.native("token_embd.weight")?,
-                ids: self.sc.emb_ids.range(0, n * F32)?,
+                ids: self.sc.emb_ids.range(0, n * I32)?,
                 x: self.sc.emb_out.range(0, n * g.dim * F32)?,
-                status: self.sc.emb_status.range(0, F32)?,
+                status: self.sc.emb_status.range(0, I32)?,
                 m: n,
             },
         )?;
