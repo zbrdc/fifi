@@ -4399,7 +4399,7 @@ fn metal_derived_k2v1_gqa_heads_matches_single_head_and_merge_combine() {
             .map(|i| {
                 let in_row = i % v_rw;
                 if in_row + 1 == v_rw {
-                    (0.5f32 + ((i / v_rw) % 5) as f32 * 0.1).to_bits()
+                    u32::from(f32_to_f16_bits(0.5f32 + ((i / v_rw) % 5) as f32 * 0.1))
                 } else {
                     (i as u32).wrapping_mul(0x85EB_CA6B) ^ 0x1357_9BDF
                 }

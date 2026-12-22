@@ -86,7 +86,7 @@ pub(crate) fn auto_splits(
     let denom = n_pages.saturating_mul(g_tiles).max(1);
     target_groups
         .div_ceil(denom)
-        .clamp(1, max_splits.min(rows_per_page.max(1)))
+        .clamp(1, max_splits.max(1).min(rows_per_page.max(1)))
 }
 
 /// Batched split selector matching `grid.z = n_pages * hkv`.
@@ -184,6 +184,7 @@ mod tests {
         assert_eq!(ring_rows_for_prefill(512), 8708);
 
         assert_eq!(auto_splits(82, 1, 4, 8192, 4, 256), 164);
+        assert_eq!(auto_splits(82, 1, 4, 8192, 4, 0), 1);
         assert_eq!(auto_splits_batched(82, 1, 8, 4, 8192, 4, 256), 21);
         assert_eq!(auto_exact_splits(82, 8, 64), 21);
         assert!(

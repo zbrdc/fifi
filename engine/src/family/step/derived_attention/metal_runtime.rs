@@ -3,11 +3,11 @@
 //! derived-KV kernels (`derived_kv_encode_pack`, `derived_exact_tail`,
 //! `derived_k2v1_attn_gqa_heads_with_mode`, `derived_k2v1_merge_combine`).
 //!
-//! Apple Silicon uses unified memory (`MTLResourceStorageModeShared`), so exact IEEE `f64`
-//! `kvq_codec::fit` runs over shared K/V cache bytes with `0 B` PCIe transfer, `derived_kv_encode_pack`
-//! encodes and packs directly into `[page_cap][hkv]` GPU buffers with zero host code mirror, and
-//! steady-state decode issues at most `3` Metal dispatches per layer across all KV heads (`2` when
-//! `sealed_pages == 0`).
+//! Apple Silicon uses unified memory (`MTLResourceStorageModeShared`, `0 B` PCIe transfer), so
+//! `pack_plane_gpu` copies only the sealed row slice(s) into host DRAM for exact IEEE `f64`
+//! `kvq_codec::fit`, `derived_kv_encode_pack` encodes and packs directly into `[page_cap][hkv]`
+//! GPU buffers with zero host code mirror, and steady-state decode issues at most `3` Metal
+//! dispatches per layer across all KV heads (`2` when `sealed_pages == 0`).
 
 #![cfg_attr(
     not(test),
@@ -260,6 +260,10 @@ impl MetalDerivedSlot {
         }
         let tile_g = recommended_multipage_tile_g(hd);
         let page_cap = initial_page_cap.max(1);
+        const MAX_GRID_DIM: usize = 65_535;
+        if page_cap.checked_mul(hkv).is_none_or(|ph| ph > MAX_GRID_DIM) {
+            return Err(bad("page_cap * hkv exceeds Metal grid.z limit"));
+        }
         let k_row_words = expected_code_words(cfg.key_bits, hd);
         let v_row_words = expected_code_words(cfg.value_bits, hd)
             .checked_add(1)
@@ -275,13 +279,29 @@ impl MetalDerivedSlot {
             v_row_words,
             tile_g,
         )?;
-        let seal_vec = hkv * hd * 4;
-        let seal_fwd_bytes = seal_vec * hd;
-        let seal_bits_bytes = hkv * hd;
-        let seal_perm_bytes = hkv * hd * 2;
-        let seal_gd_bytes = hkv * 4;
-        let seal_total =
-            seal_vec * 2 + seal_fwd_bytes + seal_bits_bytes + seal_perm_bytes + seal_gd_bytes + 4;
+        let seal_bits_bytes = hkv
+            .checked_mul(hd)
+            .ok_or_else(|| bad("seal bits bytes overflow"))?;
+        let seal_vec = seal_bits_bytes
+            .checked_mul(4)
+            .ok_or_else(|| bad("seal vec bytes overflow"))?;
+        let seal_fwd_bytes = seal_vec
+            .checked_mul(hd)
+            .ok_or_else(|| bad("seal fwd bytes overflow"))?;
+        let seal_perm_bytes = seal_bits_bytes
+            .checked_mul(2)
+            .ok_or_else(|| bad("seal perm bytes overflow"))?;
+        let seal_gd_bytes = hkv
+            .checked_mul(4)
+            .ok_or_else(|| bad("seal gain_den bytes overflow"))?;
+        let seal_total = seal_vec
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(seal_fwd_bytes))
+            .and_then(|v| v.checked_add(seal_bits_bytes))
+            .and_then(|v| v.checked_add(seal_perm_bytes))
+            .and_then(|v| v.checked_add(seal_gd_bytes))
+            .and_then(|v| v.checked_add(4))
+            .ok_or_else(|| bad("seal total bytes overflow"))?;
         let charge_bytes = total
             .checked_add(seal_total)
             .ok_or_else(|| bad("slot charge overflow"))?;
@@ -355,7 +375,12 @@ impl MetalDerivedSlot {
         if need_pages <= self.page_cap {
             return Ok(());
         }
-        let next_cap = self.page_cap.saturating_mul(2).max(need_pages);
+        const MAX_GRID_DIM: usize = 65_535;
+        let max_cap = MAX_GRID_DIM / self.hkv;
+        if need_pages > max_cap {
+            return Err(bad("need_pages * hkv exceeds Metal grid.z limit"));
+        }
+        let next_cap = self.page_cap.saturating_mul(2).max(need_pages).min(max_cap);
         let (kp, vp, inv, aux, ml, dv, ex_ml, ex_v, total) = Self::alloc_backing(
             next_cap,
             self.gpu_units,
@@ -374,7 +399,9 @@ impl MetalDerivedSlot {
             + self.seal_perm.bytes()
             + self.seal_gain_den.bytes()
             + 4;
-        let next_charge_bytes = total.saturating_add(seal_extra);
+        let next_charge_bytes = total
+            .checked_add(seal_extra)
+            .ok_or_else(|| bad("grown slot charge overflow"))?;
         let next_charge = Charge::new(&self.quota, next_charge_bytes)?;
         let k_packed = grow_and_copy(ctx, &self.k_packed, kp)?;
         let k_inv8 = grow_and_copy(ctx, &self.k_inv8, inv)?;
@@ -424,31 +451,36 @@ impl MetalDerivedSlot {
         } else {
             self.cfg.key_bits
         });
-        let kv_slice_off = if self.cfg.ring_mode {
-            0
-        } else {
-            first_row
-                .checked_mul(hkv)
-                .and_then(|v| v.checked_mul(hd))
-                .and_then(|v| v.checked_mul(2))
-                .ok_or_else(|| bad("kv_cache offset overflow"))?
-        };
+        let row_bytes = hkv
+            .checked_mul(hd)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| bad("kv row byte overflow"))?;
+        let chunk_bytes = rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| bad("kv chunk byte overflow"))?;
         let raw_kv = if self.cfg.ring_mode {
-            let full = kv_cache
-                .buffer()
-                .read(kv_cache.offset(), cache_rows * hkv * hd * 2)?;
-            let row_bytes = hkv * hd * 2;
-            let mut linear = Vec::with_capacity(rows * row_bytes);
-            for r in 0..rows {
-                let slot_r = (first_row + r) % cache_rows;
-                let off = slot_r * row_bytes;
-                linear.extend_from_slice(&full[off..off + row_bytes]);
+            let start_row = first_row % cache_rows;
+            let first_len_rows = rows.min(cache_rows - start_row);
+            let first_off = start_row
+                .checked_mul(row_bytes)
+                .ok_or_else(|| bad("kv ring offset overflow"))?;
+            let first_bytes = first_len_rows
+                .checked_mul(row_bytes)
+                .ok_or_else(|| bad("kv ring first span overflow"))?;
+            let mut linear = kv_cache.slice(first_off, first_bytes)?.read()?;
+            if first_len_rows < rows {
+                let rem_bytes = (rows - first_len_rows)
+                    .checked_mul(row_bytes)
+                    .ok_or_else(|| bad("kv ring wrap span overflow"))?;
+                let tail = kv_cache.slice(0, rem_bytes)?.read()?;
+                linear.extend_from_slice(&tail);
             }
             linear
         } else {
-            kv_cache
-                .buffer()
-                .read(kv_cache.offset() + kv_slice_off, rows * hkv * hd * 2)?
+            let kv_slice_off = first_row
+                .checked_mul(row_bytes)
+                .ok_or_else(|| bad("kv_cache offset overflow"))?;
+            kv_cache.slice(kv_slice_off, chunk_bytes)?.read()?
         };
 
         let mut mu_all = Vec::with_capacity(hkv * hd);
@@ -586,8 +618,8 @@ impl MetalDerivedSlot {
         {
             return Err(bad("linear seal exceeds cache_rows"));
         }
-        if self.cfg.ring_mode && cache_rows == 0 {
-            return Err(bad("ring seal requires cache_rows > 0"));
+        if self.cfg.ring_mode && (cache_rows == 0 || self.cfg.chunk_rows > cache_rows) {
+            return Err(bad("ring seal requires 0 < chunk_rows <= cache_rows"));
         }
         let page_idx = self.sealed_pages;
         self.ensure_page_cap(ctx, page_idx + 1)?;
@@ -609,6 +641,9 @@ impl MetalDerivedSlot {
 
     /// Decodes one step (`m_rows == 1` with device `kv_len`, or causal prefill with `p0 >= 0`)
     /// using at most `3` Metal dispatches (`exact_tail` + optional `gqa_heads` + `merge_combine`).
+    ///
+    /// Stays zero-sync on steady state; callers inspecting fail-closed `status |= 4` must call
+    /// [`Self::read_status`] after `decode_attend`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode_attend(
         &self,
@@ -788,7 +823,11 @@ impl MetalDerivedRuntime {
             )?;
             self.slots.insert(key, s);
         }
-        Ok(self.slots.get_mut(&key).unwrap())
+        let slot_ref = self.slots.get_mut(&key).unwrap();
+        if (slot_ref.hkv, slot_ref.gqa, slot_ref.hd) != (hkv, gqa, hd) {
+            return Err(bad("existing slot geometry does not match request"));
+        }
+        Ok(slot_ref)
     }
 
     pub(crate) fn clear_tenant(&mut self, tenant_scope: Option<&str>) {
@@ -985,6 +1024,25 @@ mod tests {
         );
         assert_eq!(tiny_quota.used(), 0);
         let ok_quota = Arc::new(Quota::new(0, 64 << 20));
-        assert!(MetalDerivedSlot::new(&ctx, ok_quota, cfg, 32, 1, 17, 128, 1).is_err());
+        assert!(
+            MetalDerivedSlot::new(&ctx, Arc::clone(&ok_quota), cfg, 32, 1, 17, 128, 1).is_err()
+        );
+
+        // Short subrange inside a larger slab buffer must fail before reading past the slice.
+        let mut rt = MetalDerivedRuntime::new(Arc::clone(&ok_quota), cfg, 32);
+        let slab = ctx.allocate(64 * 2 * 128 * 2).expect("slab");
+        let short_k = slab.range(0, 8 * 2 * 128 * 2).expect("short_k");
+        let ok_v = slab.range(0, slab.bytes()).expect("ok_v");
+        let slot = rt
+            .get_or_create_slot(&ctx, Some("tenant-s"), 0, 2, 4, 128, 1)
+            .expect("slot");
+        assert!(slot.seal_next_page(&ctx, short_k, ok_v, 64, None).is_err());
+        assert_eq!(slot.sealed_pages(), 0);
+
+        // Requesting an existing slot with mismatched (hkv, gqa, hd) must fail closed.
+        assert!(
+            rt.get_or_create_slot(&ctx, Some("tenant-s"), 0, 4, 2, 128, 1)
+                .is_err()
+        );
     }
 }
