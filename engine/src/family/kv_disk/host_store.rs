@@ -2075,9 +2075,13 @@ pub(crate) trait VecFamily {
     fn longest_entry(&self) -> usize;
     /// The bytes of each part (a layer) of an entry of `positions`, in order.
     fn part_bytes(&self, positions: usize) -> Result<Vec<usize>, EngError>;
-    /// The slab layout of an entry of `positions`; defaults to one `Pages` object per part.
+    /// The slab layout of an entry of `positions`; defaults to `ObjectRole::Pages` per part with
+    /// oversized objects (`> FIXED_STATE_STRIPE_BYTES`) split into prefix-stable stripes so all
+    /// `VecFamily` adopters unlock parallel verified reads and hash-first dedup.
     fn slab_layout(&self, positions: usize) -> Result<SlabLayout, EngError> {
-        Ok(object_per_part(&self.part_bytes(positions)?))
+        let mut layout = object_per_part(&self.part_bytes(positions)?);
+        layout.stripe_large_objects();
+        Ok(layout)
     }
     /// The slab layout of a compatible legacy entry of `positions` admitted for migration.
     fn legacy_slab_layout(&self, _positions: usize) -> Result<SlabLayout, EngError> {

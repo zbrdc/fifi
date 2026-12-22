@@ -1514,3 +1514,40 @@ fn vec_landing_handles_zero_zeroed_pages_and_budget_refusal() {
     let err = vec_landing("test", &layout, Some(256 * 1024 - 1)).unwrap_err();
     assert!(matches!(err, EngError::MemoryPlan(_)), "{err:?}");
 }
+
+#[test]
+fn vec_family_default_slab_layout_stripes_large_pages_prefix_stably() {
+    struct StripedVec(usize);
+    impl VecFamily for StripedVec {
+        type Snapshot = Snap;
+        type Path = u8;
+        const LABEL: &'static str = "striped-vec";
+        fn longest_entry(&self) -> usize {
+            4_000
+        }
+        fn part_bytes(&self, _positions: usize) -> Result<Vec<usize>, EngError> {
+            Ok(vec![self.0])
+        }
+        fn view_of(&self, _snapshot: &Snap) -> Option<SnapshotView> {
+            None
+        }
+        fn finish(&mut self, landing: Vec<u8>, positions: usize) -> Result<Snap, EngError> {
+            Ok(Snap {
+                positions,
+                data: Rc::new(landing),
+            })
+        }
+    }
+    let stripe = crate::family::kv_disk::slab::FIXED_STATE_STRIPE_BYTES;
+    let small = StripedVec(stripe).slab_layout(1_024).unwrap();
+    assert_eq!(small.object_bytes(), vec![stripe as u64]);
+
+    let large = StripedVec(stripe * 2 + (4 << 20))
+        .slab_layout(1_024)
+        .unwrap();
+    assert_eq!(
+        large.object_bytes(),
+        vec![stripe as u64, stripe as u64, 4 << 20]
+    );
+    assert!(large.roles.iter().all(|role| *role == ObjectRole::Pages));
+}
