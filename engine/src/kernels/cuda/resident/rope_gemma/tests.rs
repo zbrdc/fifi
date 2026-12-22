@@ -243,12 +243,10 @@ fn factors_table_scales_and_zeros_above_threshold() {
         let half = dim / 2;
         let input: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.03125).sin()).collect();
         let factors: Vec<f32> = (0..half)
-            .map(|p| {
-                if p % 5 == 0 {
-                    1.0e30
-                } else {
-                    1.0 + (p as f32) * 0.125
-                }
+            .map(|p| match p % 5 {
+                0 => 1.0e30,
+                1 => 1.0e29,
+                _ => 1.0 + (p as f32) * 0.125,
             })
             .collect();
         let q = testkit::upload_f32(&ctx, &input.repeat(q_heads));
@@ -271,7 +269,8 @@ fn factors_table_scales_and_zeros_above_threshold() {
         )
         .expect("rotation");
         stream.synchronize().expect("drain");
-        let got_q = testkit::floats(&testkit::read_bytes(&ctx, &q, dim * 4));
+        let got_q = testkit::floats(&testkit::read_bytes(&ctx, &q, q_heads * dim * 4));
+        let got_k = testkit::floats(&testkit::read_bytes(&ctx, &k, kv_heads * dim * 4));
         for pair in 0..half {
             let mut freq = if !global || pair < 64 {
                 base.powf(-(2.0 * pair as f64) / dim as f64) as f32
@@ -289,16 +288,21 @@ fn factors_table_scales_and_zeros_above_threshold() {
             let (a, b) = (input[pair], input[pair + half]);
             let want0 = a * c - b * s;
             let want1 = a * s + b * c;
-            assert!(
-                (got_q[pair] - want0).abs() <= 2e-6,
-                "dim={dim} pair={pair} lo: got={} want={want0}",
-                got_q[pair]
-            );
-            assert!(
-                (got_q[pair + half] - want1).abs() <= 2e-6,
-                "dim={dim} pair={pair} hi: got={} want={want1}",
-                got_q[pair + half]
-            );
+            for (name, got, heads) in [("q", &got_q, q_heads), ("k", &got_k, kv_heads)] {
+                for h in [0_usize, heads - 1] {
+                    let row = &got[h * dim..][..dim];
+                    assert!(
+                        (row[pair] - want0).abs() <= 2e-6,
+                        "{name} h={h} dim={dim} pair={pair} lo: got={} want={want0}",
+                        row[pair]
+                    );
+                    assert!(
+                        (row[pair + half] - want1).abs() <= 2e-6,
+                        "{name} h={h} dim={dim} pair={pair} hi: got={} want={want1}",
+                        row[pair + half]
+                    );
+                }
+            }
         }
     }
 }

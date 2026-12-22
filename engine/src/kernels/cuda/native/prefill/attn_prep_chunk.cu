@@ -234,8 +234,8 @@ __global__ void attn_prep_chunk_row_k(ChunkArgs a) {
         }
         __syncthreads();
     }
-    const float qn = kNorm ? a.q_norm[d] : 1.0f;
-    const float kn = kNorm ? a.k_norm[d] : 1.0f;
+    [[maybe_unused]] const float qn = kNorm ? a.q_norm[d] : 1.0f;
+    [[maybe_unused]] const float kn = kNorm ? a.k_norm[d] : 1.0f;
     const int qk_heads = a.n_head + a.n_kv_head;
     for (int head = 0; head < qk_heads; ++head) {
         const bool is_q = head < a.n_head;

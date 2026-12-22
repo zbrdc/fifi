@@ -1091,8 +1091,8 @@ fn attn_prep_chunk_fault_bad_bounds_reports_bit_8() {
     // every other rule of the call holds, only the bound is violated (the entry forces p0 =
     // rows). The guard must write no KV row, make every q element NaN, and OR mask 8 of the
     // prefill status word — with no illegal access (the q range is valid).
-    let phase = || -> Result<(Vec<f32>, Vec<u8>, i32), EngError> {
-        let fx = Fx::new(qwen(4, 64, 0), Out::Fp16, true)?;
+    let phase = |m: usize| -> Result<(Vec<f32>, Vec<u8>, i32), EngError> {
+        let fx = Fx::new(qwen(m, 64, 0), Out::Fp16, true)?;
         let io = fx.fault_io()?;
         fx.ctx.launch_on(&fx.stream, |raw| {
             crate::kernels::cuda::native::prefill::attn_prep_chunk::attn_prep_chunk_fault_bad_bounds(
@@ -1100,24 +1100,26 @@ fn attn_prep_chunk_fault_bad_bounds_reports_bit_8() {
             )
         })?;
         fx.stream.synchronize()?;
-        let q = testkit::floats(&fx.bytes(Q)[..q_bytes(4, 16, D)]);
+        let q = testkit::floats(&fx.bytes(Q)[..q_bytes(m, 16, D)]);
         let (kc, status) = (fx.bytes(KC), fx.status_word());
         drop(fx);
         Ok((q, kc, status))
     };
-    let (q, kc, status) = phase().expect("the device phase");
-    assert!(
-        q.iter().all(|v| v.is_nan()),
-        "a refused launch makes every q element NaN"
-    );
-    assert!(
-        kc.iter().all(|&b| b == SENT),
-        "a refused launch writes no cache byte"
-    );
-    assert_eq!(
-        status, PREFILL_STATUS_BOUND_VIOLATION,
-        "mask 8 of the prefill status word"
-    );
+    for m in [4_usize, 64] {
+        let (q, kc, status) = phase(m).expect("the device phase");
+        assert!(
+            q.iter().all(|v| v.is_nan()),
+            "m={m}: a refused launch makes every q element NaN"
+        );
+        assert!(
+            kc.iter().all(|&b| b == SENT),
+            "m={m}: a refused launch writes no cache byte"
+        );
+        assert_eq!(
+            status, PREFILL_STATUS_BOUND_VIOLATION,
+            "m={m}: mask 8 of the prefill status word"
+        );
+    }
 }
 // ---- pure checks --------------------------------------------------------------------------
 
@@ -1289,6 +1291,7 @@ fn attn_prep_chunk_tall_row_kernel_matches_single_row_and_nonorm() {
     fx.run().expect("tall fp16");
     fx.run_other_mode().expect("tall rows");
     let chunk = read_run(&fx);
+    drop(fx);
     let (q_row, row_bytes, f32_row) = (16 * D * 4, 2 * D * 2, 2 * D * 4);
     for t in [0_usize, 1, 31, 63] {
         let mut one =
@@ -1297,6 +1300,7 @@ fn attn_prep_chunk_tall_row_kernel_matches_single_row_and_nonorm() {
         one.run().expect("single fp16");
         one.run_other_mode().expect("single rows");
         let single = read_run(&one);
+        drop(one);
         let at = (p0 as usize + t) * row_bytes;
         assert_eq!(
             &chunk[0][t * q_row..(t + 1) * q_row],
@@ -1339,24 +1343,30 @@ fn attn_prep_chunk_tall_row_kernel_matches_single_row_and_nonorm() {
     let q_nr = testkit::floats(&fx_nr.bytes(Q)[..q_bytes(m, no_rope.n_head, D)]);
     let k_nr = testkit::floats(&fx_nr.bytes(KR)[..q_bytes(m, no_rope.n_kv_head, D)]);
     let v_nr = testkit::floats(&fx_nr.bytes(VR)[..q_bytes(m, no_rope.n_kv_head, D)]);
+    drop(fx_nr);
     let kv_base = no_rope.n_head * 2 * D;
     for t in [0_usize, 63] {
         let row = &data.proj[t * no_rope.ld..];
-        assert_eq!(
-            &q_nr[t * no_rope.n_head * D..][..D],
-            &row[..D],
-            "no-rope q row {t}"
-        );
-        assert_eq!(
-            &k_nr[t * no_rope.n_kv_head * D..][..D],
-            &row[kv_base..kv_base + D],
-            "no-rope k row {t}"
-        );
-        assert_eq!(
-            &v_nr[t * no_rope.n_kv_head * D..][..D],
-            &row[kv_base + no_rope.n_kv_head * D..kv_base + no_rope.n_kv_head * D + D],
-            "no-rope v row {t}"
-        );
+        for h in [0_usize, no_rope.n_head - 1] {
+            assert_eq!(
+                &q_nr[(t * no_rope.n_head + h) * D..][..D],
+                &row[h * 2 * D..h * 2 * D + D],
+                "no-rope q row {t} head {h}"
+            );
+        }
+        for j in [0_usize, no_rope.n_kv_head - 1] {
+            assert_eq!(
+                &k_nr[(t * no_rope.n_kv_head + j) * D..][..D],
+                &row[kv_base + j * D..kv_base + (j + 1) * D],
+                "no-rope k row {t} head {j}"
+            );
+            assert_eq!(
+                &v_nr[(t * no_rope.n_kv_head + j) * D..][..D],
+                &row[kv_base + (no_rope.n_kv_head + j) * D
+                    ..kv_base + (no_rope.n_kv_head + j + 1) * D],
+                "no-rope v row {t} head {j}"
+            );
+        }
     }
 }
 
@@ -1372,7 +1382,7 @@ fn attn_prep_chunk_tall_microbenchmark() {
         n_kv_head: 8,
         head_dim: D,
         n_rot: D,
-        has_gate: false,
+        has_gate: true,
         slot: SlotMode::Position,
         rows: 512,
         ld: row_width(32, 8, D),
