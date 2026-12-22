@@ -6341,9 +6341,9 @@ impl WriterCtx {
             )
         {
             let job = self.current.take().expect("current job exists");
-            let id = job.id;
+            // An idle writer must have queued every report before the tier polls.
+            let _ = events.send(WriteEvent::Failed { id: job.id, reason });
             release(shared, job, &mut self.finisher);
-            let _ = events.send(WriteEvent::Failed { id, reason });
         }
     }
 
