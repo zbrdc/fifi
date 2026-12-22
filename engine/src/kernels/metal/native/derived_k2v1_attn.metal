@@ -1176,10 +1176,107 @@ static inline void derived_k2v1_attn_gqa_impl(
       }
       const size_t k_row_stride = size_t(kWarps) * 32u;
       const size_t v_row_stride = size_t(kWarps) * size_t(p.v_row_words);
-      const uint r_start = row_lo + warp;
+      const uint pair_rows = 2u * kWarps;
+      const uint n_pairs = (row_hi - row_lo) / pair_rows;
+      const uint pair_end = row_lo + n_pairs * pair_rows;
+      const uint rp_start = row_lo + warp * 2u;
+      device const uint *krp2 = k_packed + size_t(rp_start) * 32u;
+      device const uint *vrp2 = v_packed + size_t(rp_start) * size_t(p.v_row_words);
+      const size_t k_pair_stride = 2u * k_row_stride;
+      const size_t v_pair_stride = 2u * v_row_stride;
+      for (uint rp = 0u; rp < n_pairs; ++rp, krp2 += k_pair_stride, vrp2 += v_pair_stride) {
+        // Issue all 4 coalesced 128 B row loads up front to hide DRAM latency and fuse both
+        // online-softmax rescales and simd_any checks into one pass per pair.
+        uint kw0 = krp2[lane];
+        uint kw1 = krp2[32u + lane];
+        uint vw0 = vrp2[lane];
+        uint vw1 = vrp2[size_t(p.v_row_words) + lane];
+        const float gain0 = float(as_type<half>(ushort(vrp2[32] & 0xffffu)));
+        const float gain1 =
+            float(as_type<half>(ushort(vrp2[size_t(p.v_row_words) + 32u] & 0xffffu)));
+        float dot0[kTileG];
+        float dot1[kTileG];
+#pragma unroll
+        for (uint g = 0u; g < kTileG; ++g) {
+          dot0[g] = 0.0f;
+          dot1[g] = 0.0f;
+        }
+#pragma unroll
+        for (uint b = 0u; b < 8u; ++b) {
+          const float uf0 = float(kw0 & 0xfu);
+          const float uf1 = float(kw1 & 0xfu);
+          kw0 >>= 4u;
+          kw1 >>= 4u;
+#pragma unroll
+          for (uint g = 0u; g < kTileG; ++g) {
+            const float wk = wk_r[g][b];
+            dot0[g] = fma(uf0, wk, dot0[g]);
+            dot1[g] = fma(uf1, wk, dot1[g]);
+          }
+        }
+        if (!isfinite(gain0) || !isfinite(gain1)) {
+          bad = 1;
+          break;
+        }
+        float pg0[kTileG];
+        float pg1[kTileG];
+#pragma unroll
+        for (uint g = 0u; g < kTileG; ++g) {
+          if (g < g_cnt) {
+            const float l0 = q_bias_r[g] + simd_sum(dot0[g]);
+            const float l1 = q_bias_r[g] + simd_sum(dot1[g]);
+            if (!isfinite(l0) || !isfinite(l1) || bad != 0) {
+              bad = 1;
+              pg0[g] = 0.0f;
+              pg1[g] = 0.0f;
+            } else {
+              const float m_pair = fmax(l0, l1);
+              if (m_pair > m_cur[g]) {
+                const float alpha =
+                    (m_cur[g] == -INFINITY) ? 0.0f : precise::exp2(m_cur[g] - m_pair);
+                l_cur[g] *= alpha;
+                pg_sum[g] *= alpha;
+#pragma unroll
+                for (uint b = 0u; b < 8u; ++b) {
+                  u_full[g][b] *= alpha;
+                }
+                m_cur[g] = m_pair;
+              }
+              const float w0 = precise::exp2(l0 - m_cur[g]);
+              const float w1 = precise::exp2(l1 - m_cur[g]);
+              l_cur[g] += w0 + w1;
+              const float p0 = w0 * gain0;
+              const float p1 = w1 * gain1;
+              pg_sum[g] += p0 + p1;
+              pg0[g] = p0;
+              pg1[g] = p1;
+            }
+          } else {
+            pg0[g] = 0.0f;
+            pg1[g] = 0.0f;
+          }
+        }
+        if (simd_any(bad != 0)) {
+          bad = 1;
+          break;
+        }
+#pragma unroll
+        for (uint b = 0u; b < 8u; ++b) {
+          const float uv0 = float(vw0 & 0xfu);
+          const float uv1 = float(vw1 & 0xfu);
+          vw0 >>= 4u;
+          vw1 >>= 4u;
+#pragma unroll
+          for (uint g = 0u; g < kTileG; ++g) {
+            u_full[g][b] = fma(pg1[g], uv1, fma(pg0[g], uv0, u_full[g][b]));
+          }
+        }
+      }
+      const uint r_start = pair_end + warp;
       device const uint *krp = k_packed + size_t(r_start) * 32u;
       device const uint *vrp = v_packed + size_t(r_start) * size_t(p.v_row_words);
-      for (uint rr = r_start; rr < row_hi; rr += kWarps, krp += k_row_stride, vrp += v_row_stride) {
+      for (uint rr = r_start; bad == 0 && rr < row_hi;
+           rr += kWarps, krp += k_row_stride, vrp += v_row_stride) {
         uint kw = krp[lane];
         float dot[kTileG];
 #pragma unroll
@@ -1245,7 +1342,7 @@ static inline void derived_k2v1_attn_gqa_impl(
           }
         }
       }
-      if (bad == 0 && r_start < row_hi) {
+      if (bad == 0 && (n_pairs > 0u || r_start < row_hi)) {
 #pragma unroll
         for (uint g = 0u; g < kTileG; ++g) {
           if (g < g_cnt) {
