@@ -76,7 +76,6 @@ impl Gemma {
             (&mut sc.proj, HIDDEN),
             (&mut sc.gate, FFN),
             (&mut sc.up, FFN),
-            (&mut sc.mixed, FFN),
             (&mut sc.down, HIDDEN),
         ]) {
             if v.len < rows * width {
@@ -432,23 +431,17 @@ impl Gemma {
         )?;
         matvec(ctx, stream, &layer.gate, FFN, &sc.q8_hidden, &sc.gate, m)?;
         matvec(ctx, stream, &layer.up, FFN, &sc.q8_hidden, &sc.up, m)?;
-        ctx.gelu_ffn(
+        // `gelu_ffn_q8` fuses `gelu_ffn` + `quantize_q8_1` bit-exact (m <= 8 <= 64, FFN % 32 == 0),
+        // saving 48 launches/token, 5.625 MiB/token of intermediate f32 VRAM traffic at m = 1,
+        // and 480 KiB of dead `Scratch.mixed` allocation at PREFILL_BATCH = 8.
+        ctx.gelu_ffn_q8(
             stream,
             GeluFfnCall {
-                out: sc.mixed.buf.range(0, m * FFN * 4)?,
+                out: sc.q8_mixed.range(0, sc.q8_mixed.bytes())?,
                 gate: sc.gate.buf.range(0, m * FFN * 4)?,
                 up: sc.up.buf.range(0, m * FFN * 4)?,
                 m,
                 n: FFN,
-            },
-        )?;
-        ctx.quantize_q8_1(
-            stream,
-            QuantizeCall {
-                x: sc.mixed.buf.range(0, m * FFN * 4)?,
-                y: sc.q8_mixed.range(0, sc.q8_mixed.bytes())?,
-                k: FFN,
-                ncols: m,
             },
         )?;
         matvec(ctx, stream, &layer.down, HIDDEN, &sc.q8_mixed, &sc.down, m)?;
