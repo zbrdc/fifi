@@ -2012,7 +2012,7 @@ impl MetalStepRunner {
                     let head_weight = io.native("output.weight")?;
                     io.norm(
                         tile_n,
-                        Norm {
+                        crate::family::step::rows::Norm {
                             d: self.hidden,
                             eps: self.eps,
                             x,
@@ -2024,8 +2024,15 @@ impl MetalStepRunner {
                     )?;
                     io.project(head_weight, self.core.normed_rows(), logits_buf, tile_n)?;
                     if let Some(cap) = self.final_softcap {
-                        let lr = logits_buf.range(0, tile_n * self.vocab * 4)?;
-                        <Metal as Device>::softcap_in_place(&io, lr, tile_n * self.vocab, cap)?;
+                        let total = tile_n * self.vocab;
+                        let max_n = crate::kernels::metal::resident::softcap::SOFTCAP_MAX_N;
+                        for start in (0..total).step_by(max_n) {
+                            let len = (total - start).min(max_n);
+                            let lr = logits_buf.range(start * 4, len * 4)?;
+                            <Metal as crate::family::step::rows::Device>::softcap_in_place(
+                                &io, lr, len, cap,
+                            )?;
+                        }
                     }
                 }
                 self.tail.encode_row_score_batch(
@@ -2288,7 +2295,7 @@ impl TokenStepper for MetalTokenStepper {
                 self.runner.vocab
             )));
         }
-        crate::family::step::stepper::check_compact_batch_bounds(
+        crate::family::scoring::check_compact_batch_bounds(
             self.runner.family,
             self.fed,
             self.runner.cache_rows,
@@ -2296,7 +2303,7 @@ impl TokenStepper for MetalTokenStepper {
             inputs,
         )?;
         let piece = self.compact_batch_size();
-        crate::family::step::stepper::score_compact_chunks(
+        crate::family::scoring::score_compact_chunks(
             self,
             inputs,
             selected,
@@ -3085,46 +3092,59 @@ mod tests {
             assert!(float_within(g.logprob, w.logprob, 1e-5));
         }
 
-        // Batched compact_rows_batch matches serial compact_row and preserves KV/recurrent state.
-        let batch_selected: Vec<u32> = (0..prompt.len())
-            .map(|i| ((i * 7 + 3) % vocab) as u32)
+        // Batched compact_rows_batch matches serial compact_row (including top entries, 1-token
+        // tail, and strided sampler_vocab < vocab) and preserves KV/recurrent state.
+        let mut tail_prompt = prompt.to_vec();
+        tail_prompt.push(prompt[0]);
+        let batch_selected: Vec<u32> = (0..tail_prompt.len())
+            .map(|i| ((i * 7 + 3) % (vocab - 4)) as u32)
             .collect();
-        stepper.reset().expect("reset serial score ref");
-        let serial_rows: Vec<CompactRow> = prompt
-            .iter()
-            .zip(&batch_selected)
-            .map(|(&tok, &sel)| {
-                stepper
-                    .compact_row(tok, sel, vocab)
-                    .expect("serial compact_row ok")
-                    .expect("serial compact_row Some")
-            })
-            .collect();
-        let serial_next = stepper.logits(prompt[0]).expect("serial next logits");
-        stepper.reset().expect("reset batch score");
-        let batch_rows = stepper
-            .compact_rows_batch(&prompt, &batch_selected, vocab)
-            .expect("compact_rows_batch ok")
-            .expect("compact_rows_batch Some");
-        assert_eq!(batch_rows.len(), serial_rows.len());
-        assert_eq!(stepper.fed(), prompt.len());
-        for (idx, (g, w)) in batch_rows.iter().zip(&serial_rows).enumerate() {
-            assert_eq!(g.argmax, w.argmax, "batch argmax row {idx}");
-            assert_eq!(g.runner_up, w.runner_up, "batch runner_up row {idx}");
-            assert!(float_within(g.selected_logprob, w.selected_logprob, 1e-4));
-            assert!(float_within(g.entropy, w.entropy, 1e-4));
-            assert!(float_within(g.margin, w.margin, 1e-4));
+        for sv in [vocab, vocab - 4] {
+            stepper.reset().expect("reset serial score ref");
+            let serial_rows: Vec<CompactRow> = tail_prompt
+                .iter()
+                .zip(&batch_selected)
+                .map(|(&tok, &sel)| {
+                    stepper
+                        .compact_row(tok, sel, sv)
+                        .expect("serial compact_row ok")
+                        .expect("serial compact_row Some")
+                })
+                .collect();
+            let serial_next = stepper.logits(prompt[0]).expect("serial next logits");
+            stepper.reset().expect("reset batch score");
+            let batch_rows = stepper
+                .compact_rows_batch(&tail_prompt, &batch_selected, sv)
+                .expect("compact_rows_batch ok")
+                .expect("compact_rows_batch Some");
+            assert_eq!(batch_rows.len(), serial_rows.len());
+            assert_eq!(stepper.fed(), tail_prompt.len());
+            for (idx, (g, w)) in batch_rows.iter().zip(&serial_rows).enumerate() {
+                assert_eq!(g.argmax, w.argmax, "sv={sv} batch argmax row {idx}");
+                assert_eq!(
+                    g.runner_up, w.runner_up,
+                    "sv={sv} batch runner_up row {idx}"
+                );
+                assert!(float_within(g.selected_logprob, w.selected_logprob, 1e-4));
+                assert!(float_within(g.entropy, w.entropy, 1e-4));
+                assert!(float_within(g.margin, w.margin, 1e-4));
+                assert_eq!(g.top.len(), w.top.len(), "sv={sv} batch top len row {idx}");
+                for (gt, wt) in g.top.iter().zip(&w.top) {
+                    assert_eq!(gt.token, wt.token, "sv={sv} batch top token row {idx}");
+                    assert!(float_within(gt.logprob, wt.logprob, 1e-4));
+                }
+            }
+            let batch_next = stepper.logits(prompt[0]).expect("batch next logits");
+            let next_diff = batch_next
+                .iter()
+                .zip(&serial_next)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                next_diff <= 1e-3,
+                "sv={sv} compact_rows_batch changed subsequent decode state: max_diff={next_diff}"
+            );
         }
-        let batch_next = stepper.logits(prompt[0]).expect("batch next logits");
-        let next_diff = batch_next
-            .iter()
-            .zip(&serial_next)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0f32, f32::max);
-        assert!(
-            next_diff <= 1e-3,
-            "compact_rows_batch changed subsequent decode state: max_diff={next_diff}"
-        );
 
         // Greedy next_token latches margin on token 0, then runs 8 B device argmax on tokens 1..=2.
         let mut s_ref = Sampler::new(SamplingParams::greedy(), 17);

@@ -380,44 +380,9 @@ pub(crate) fn plan_vocab_tiled_score_batch(
     None
 }
 
-/// Validates context span and input vocabulary bounds for a batched compact-scoring request
-/// before advancing device state.
-#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
-pub(crate) fn check_compact_batch_bounds(
-    family: &str,
-    pos: usize,
-    cells: usize,
-    vocab: usize,
-    tokens: &[u32],
-) -> Result<(), EngError> {
-    if tokens.is_empty() {
-        return Err(EngError::BadRequest(format!(
-            "{family}: a feed needs a token"
-        )));
-    }
-    crate::family::step::walk::check_span(family, pos, tokens.len(), cells)?;
-    if let Some(&token) = tokens.iter().find(|&&t| t as usize >= vocab) {
-        return Err(EngError::BadRequest(format!(
-            "{family}: token {token} is outside the vocabulary of {vocab}"
-        )));
-    }
-    Ok(())
-}
-
-/// Validates that every selected continuation token sits inside `0..sampler_vocab` before
-/// mutating device KV/recurrent state.
-#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
-pub(crate) fn check_compact_selected(
-    selected: &[u32],
-    sampler_vocab: usize,
-) -> Result<(), EngError> {
-    if let Some(&tok) = selected.iter().find(|&&t| t as usize >= sampler_vocab) {
-        return Err(EngError::BadRequest(format!(
-            "score: selected token {tok} is outside the sampler vocabulary of {sampler_vocab}"
-        )));
-    }
-    Ok(())
-}
+pub(crate) use crate::family::scoring::{
+    check_compact_batch_bounds, check_compact_selected, score_compact_chunks,
+};
 
 /// Environment switch selecting the batched LM-head projection precision for `POST /v1/score`.
 pub(crate) const SCORE_HEAD_PRECISION_ENV: &str = "FIFI_SCORE_HEAD_PRECISION";
@@ -1317,42 +1282,6 @@ pub(crate) fn compact_row_from_logits(
         margin: scored.margin,
         top: scored.top_logprobs,
     })
-}
-
-/// Shared multi-chunk driver for `compact_rows_batch` implementations across model families:
-/// validates batch invariants and selected-token bounds before mutating device state, splits
-/// `inputs`/`selected` into pieces of at most `piece` rows, dispatches 1-row tails through
-/// `single_row`, and multi-row chunks through `batch_chunk`.
-#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
-pub(crate) fn score_compact_chunks<S>(
-    state: &mut S,
-    inputs: &[u32],
-    selected: &[u32],
-    sampler_vocab: usize,
-    piece: usize,
-    mut single_row: impl FnMut(&mut S, u32, u32) -> Result<CompactRow, EngError>,
-    mut batch_chunk: impl FnMut(&mut S, &[u32], &[u32]) -> Result<Vec<CompactRow>, EngError>,
-) -> Result<Option<Vec<CompactRow>>, EngError> {
-    if inputs.len() != selected.len() {
-        return Err(EngError::BadRequest(format!(
-            "score: input count {} does not match selected count {}",
-            inputs.len(),
-            selected.len()
-        )));
-    }
-    if piece <= 1 || inputs.len() < 2 {
-        return Ok(None);
-    }
-    check_compact_selected(selected, sampler_vocab)?;
-    let mut out = Vec::with_capacity(inputs.len());
-    for (in_chunk, sel_chunk) in inputs.chunks(piece).zip(selected.chunks(piece)) {
-        if in_chunk.len() == 1 {
-            out.push(single_row(state, in_chunk[0], sel_chunk[0])?);
-        } else {
-            out.extend(batch_chunk(state, in_chunk, sel_chunk)?);
-        }
-    }
-    Ok(Some(out))
 }
 
 /// Shared native-head scoring over candidate idle scratch buffers (choosing the widest via

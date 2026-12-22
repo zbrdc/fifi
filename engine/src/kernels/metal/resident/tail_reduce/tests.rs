@@ -325,6 +325,9 @@ fn metal_batched_lm_head_microbenchmark() {
             )
             .expect("warmup serial score");
         frame.drain().expect("warmup serial drain");
+        let _ = single_out
+            .read(0, ROW_SCORE_BYTES)
+            .expect("warmup serial read");
     }
     let t0 = Instant::now();
     for i in 0..batch {
@@ -381,6 +384,9 @@ fn metal_batched_lm_head_microbenchmark() {
             .encode_row_score_batch(&mut frame, &sel, vocab, vocab)
             .expect("warmup batch score");
         frame.drain().expect("warmup batch drain");
+        let _ = scratch
+            .read_row_score_batch(batch, vocab)
+            .expect("warmup batch read");
     }
     let iters = 5usize;
     let t1 = Instant::now();

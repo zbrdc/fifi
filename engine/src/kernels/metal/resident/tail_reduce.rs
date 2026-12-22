@@ -436,7 +436,6 @@ impl Frame {
 }
 
 struct BatchScoreScratch {
-    cap_rows: usize,
     logits: DeviceBuffer,
     sel: DeviceBuffer,
     out: DeviceBuffer,
@@ -711,15 +710,14 @@ impl TailScratch {
                 && b.out.bytes() >= out_bytes
         });
         if !reuse {
+            // Drop any prior allocation before allocating replacement buffers to avoid 2x peak.
+            self.score_batch = None;
             self.score_batch = Some(BatchScoreScratch {
-                cap_rows: tile_cap,
                 logits: ctx.allocate(logits_bytes)?,
                 sel: ctx.allocate(sel_bytes)?,
                 out: ctx.allocate(out_bytes)?,
                 sel_host: Vec::with_capacity(sel_bytes),
             });
-        } else if let Some(b) = self.score_batch.as_mut() {
-            b.cap_rows = b.cap_rows.max(tile_cap);
         }
         Ok(tile_cap)
     }
@@ -762,24 +760,30 @@ impl TailScratch {
             .and_then(|v| v.checked_mul(4))
             .and_then(|v| v.checked_add(row_bytes))
             .ok_or_else(|| EngError::BadRequest("metal batch logits span overflows".to_owned()))?;
+        let sel_bytes = count.checked_mul(4).ok_or_else(|| {
+            EngError::BadRequest("metal batch selected span overflows".to_owned())
+        })?;
+        let out_bytes = count
+            .checked_mul(ROW_SCORE_BYTES)
+            .ok_or_else(|| EngError::BadRequest("metal batch output span overflows".to_owned()))?;
         if need_logits > batch.logits.bytes()
-            || count * 4 > batch.sel.bytes()
-            || count * ROW_SCORE_BYTES > batch.out.bytes()
+            || sel_bytes > batch.sel.bytes()
+            || out_bytes > batch.out.bytes()
         {
             return Err(EngError::BadRequest(
                 "metal row score batch exceeds allocated scratch capacity".to_owned(),
             ));
         }
         batch.sel_host.clear();
-        batch.sel_host.reserve(count * 4);
+        batch.sel_host.reserve(sel_bytes);
         for &id in selected {
             batch.sel_host.extend_from_slice(&id.to_le_bytes());
         }
         batch.sel.write(0, &batch.sel_host)?;
         frame.row_score_batch_f32(
             batch.logits.range(0, need_logits)?,
-            batch.sel.range(0, count * 4)?,
-            batch.out.range(0, count * ROW_SCORE_BYTES)?,
+            batch.sel.range(0, sel_bytes)?,
+            batch.out.range(0, out_bytes)?,
             n,
             ld,
             count,
@@ -797,7 +801,10 @@ impl TailScratch {
         let batch = self.score_batch.as_ref().ok_or_else(|| {
             EngError::BadRequest("metal row score batch scratch not initialized".to_owned())
         })?;
-        let raw = batch.out.read(0, count * ROW_SCORE_BYTES)?;
+        let out_bytes = count
+            .checked_mul(ROW_SCORE_BYTES)
+            .ok_or_else(|| EngError::BadRequest("metal batch output span overflows".to_owned()))?;
+        let raw = batch.out.read(0, out_bytes)?;
         raw.as_chunks::<ROW_SCORE_BYTES>()
             .0
             .iter()
