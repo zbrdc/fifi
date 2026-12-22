@@ -92,14 +92,14 @@ pub(crate) fn admit_metal_kept(bytes: usize) -> Result<(), EngError> {
 /// Qualified on M4 Max Qwen3.6 live HTTP serving (192/192 greedy parity, 1,146–1,218 tok/s 4K
 /// prefill, -2.4% prefill energy, -218 ms queued short-request TTFT, 0.436s mid-prefill abort
 /// recovery, 12.92/12.99/13.00 ms decode ITL p50/p95/p99).
-pub(crate) const METAL_Q36_AUTO_CHUNK_PREFERRED: usize = 1024;
+pub(crate) const METAL_AUTO_CHUNK_PREFERRED: usize = 1024;
 
-/// Compact automatic prefill chunk size selected above [`METAL_Q36_COMPACT_CHUNK_CONTEXT_THRESHOLD`]
+/// Compact automatic prefill chunk size selected above [`METAL_COMPACT_CHUNK_CONTEXT_THRESHOLD`]
 /// to conserve ~151 MiB of Metal scratch when long-context KV caches tighten wired headroom.
-pub(crate) const METAL_Q36_AUTO_CHUNK_COMPACT: usize = 512;
+pub(crate) const METAL_AUTO_CHUNK_COMPACT: usize = 512;
 
 /// Context-limit threshold above which automatic chunk selection steps down from 1024 to 512.
-pub(crate) const METAL_Q36_COMPACT_CHUNK_CONTEXT_THRESHOLD: u32 = 262_144;
+pub(crate) const METAL_COMPACT_CHUNK_CONTEXT_THRESHOLD: u32 = 262_144;
 
 /// Maximum prefill chunk size admitted by the native Metal serving launcher.
 pub(crate) const METAL_MAX_PREFILL_CHUNK: usize = 1024;
@@ -123,10 +123,10 @@ pub(crate) fn parse_opt_in_flag(name: &str, raw: Option<&str>) -> Result<bool, E
 /// qualified contexts up to `262_144`, steps down to `512` above `262_144` to preserve wired
 /// memory headroom, and clamps to `context_limit` for tiny contexts.
 pub(crate) fn auto_metal_prefill_chunk(context_limit: u32) -> usize {
-    let preferred = if context_limit > METAL_Q36_COMPACT_CHUNK_CONTEXT_THRESHOLD {
-        METAL_Q36_AUTO_CHUNK_COMPACT
+    let preferred = if context_limit > METAL_COMPACT_CHUNK_CONTEXT_THRESHOLD {
+        METAL_AUTO_CHUNK_COMPACT
     } else {
-        METAL_Q36_AUTO_CHUNK_PREFERRED
+        METAL_AUTO_CHUNK_PREFERRED
     };
     preferred.min((context_limit as usize).max(1))
 }
@@ -669,15 +669,15 @@ mod tests {
         assert_eq!(
             resolve_metal_prefill_chunk(None, None, METAL_Q36_DEFAULT_CONTEXT_LIMIT)
                 .expect("auto 32k"),
-            (METAL_Q36_AUTO_CHUNK_PREFERRED, "auto")
+            (METAL_AUTO_CHUNK_PREFERRED, "auto")
         );
         assert_eq!(
             resolve_metal_prefill_chunk(None, None, 262_144).expect("auto 256k"),
-            (METAL_Q36_AUTO_CHUNK_PREFERRED, "auto")
+            (METAL_AUTO_CHUNK_PREFERRED, "auto")
         );
         assert_eq!(
             resolve_metal_prefill_chunk(None, None, 524_288).expect("auto 512k"),
-            (METAL_Q36_AUTO_CHUNK_COMPACT, "auto")
+            (METAL_AUTO_CHUNK_COMPACT, "auto")
         );
         assert_eq!(
             resolve_metal_prefill_chunk(None, None, 256).expect("auto tiny context"),
