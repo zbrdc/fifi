@@ -955,10 +955,14 @@ pub(in crate::kernels::cuda) fn attn_prefill_cascade_prefix_paged_launch(
 ) -> Result<(), DeviceFailure> {
     let need = needs(&io)?;
     check_attn(&io)?;
+    let is_d256_g8 = io.ints.head_dim == 256 && io.ints.n_head == 8 * io.ints.n_kv_head;
+    let is_d128_g = io.ints.head_dim == 128
+        && (io.ints.n_head == 4 * io.ints.n_kv_head
+            || io.ints.n_head == 8 * io.ints.n_kv_head
+            || io.ints.n_head == 16 * io.ints.n_kv_head);
     if shared_prefix_tokens < 128
         || shared_prefix_tokens % 128 != 0
-        || io.ints.head_dim != 256
-        || io.ints.n_head != 8 * io.ints.n_kv_head
+        || !(is_d256_g8 || is_d128_g)
         || io.ints.window != 0
         || io.ints.ring != 0
         || io.ints.m > shared_prefix_tokens

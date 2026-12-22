@@ -79,6 +79,15 @@ pub(crate) const CASCADE_TC_VAR: &str = "FIFI_HONEYCOMB_CASCADE_TC";
 #[cfg(feature = "native-cuda")]
 const CASCADE_TC_PREFIX_MIN_KEYS: usize = 32;
 
+/// Returns `true` when `(hq, hkv, hd)` is supported by the paged Q8 FA2 Tensor-Core cascade
+/// prefix producer (`(D=256, G=8)` or `(D=128, G in {4, 8, 16})`).
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+pub(crate) fn is_cascade_tc_geom([hq, hkv, hd]: [usize; 3]) -> bool {
+    hkv > 0
+        && ((hd == 256 && hq == 8 * hkv)
+            || (hd == 128 && (hq == 4 * hkv || hq == 8 * hkv || hq == 16 * hkv)))
+}
+
 /// Computes the `WindowGraphKey` cascade slot, returning `None` when the experimental
 /// FA2 Tensor-Core cascade path would bake a per-sequence `block_table` pointer into a graph.
 #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
@@ -478,7 +487,7 @@ mod cuda {
         CASCADE_TC_VAR, COW_KV_BLOCK_TOKENS, CascadeAttnPolicy, CowBlockAccounting, CowKvGeometry,
         active_host_kv_stage_wanted_from_env, cascade_attn_policy_from_raw,
         cascade_tc_enabled_from_raw, cascade_tc_prefix_part_bytes, cascade_tc_prefix_splits,
-        common_shared_prefix_blocks_from_tables, is_cascade_qualified_device,
+        common_shared_prefix_blocks_from_tables, is_cascade_qualified_device, is_cascade_tc_geom,
         pack_staged_layer_block_payload, plan_cow_pool_blocks_with_reserved,
         staged_layer_snapshot_bytes, window_graph_cascade_key_for,
     };
@@ -863,11 +872,15 @@ mod cuda {
                     .map_err(EngError::BadRequest)?;
             let cascade_tc_enabled = cascade_tc_enabled_from_raw(cascade_tc_raw.as_deref())?;
             let cascade_tc_supported = if cascade_tc_enabled
-                && geom.head_dim == 256
-                && geom.heads_q == 8 * geom.heads_kv
+                && is_cascade_tc_geom([geom.heads_q, geom.heads_kv, geom.head_dim])
             {
-                ctx.attn_prefill_q8_d256_fa2_paged_supported()
-                    .unwrap_or(false)
+                if geom.head_dim == 256 {
+                    ctx.attn_prefill_q8_d256_fa2_paged_supported()
+                        .unwrap_or(false)
+                } else {
+                    ctx.attn_prefill_d128_paged_supported(geom.heads_q / geom.heads_kv, true)
+                        .unwrap_or(false)
+                }
             } else {
                 false
             };
@@ -1189,8 +1202,7 @@ mod cuda {
                 && self.cascade_tc_supported
                 && self.cascade_tc_sm_count > 0
                 && layout == Kv8BtSlabLayout::HeadMajor
-                && hd == 256
-                && hq == 8 * hkv
+                && is_cascade_tc_geom([hq, hkv, hd])
                 && shared_prefix_tokens >= KV8_BT_BLOCK_TOKENS
                 && shared_prefix_tokens.is_multiple_of(KV8_BT_BLOCK_TOKENS)
                 && (shared_prefix_tokens / KV8_BT_BLOCK_TOKENS) < total_blocks
@@ -1208,8 +1220,7 @@ mod cuda {
                 || !self.cascade_tc_supported
                 || !self.cascade_policy.is_active()
                 || self.cascade_tc_sm_count == 0
-                || self.geom.head_dim != 256
-                || self.geom.heads_q != 8 * self.geom.heads_kv
+                || !is_cascade_tc_geom([self.geom.heads_q, self.geom.heads_kv, self.geom.head_dim])
                 || m < 2
             {
                 return Ok(());
@@ -4271,6 +4282,13 @@ mod tests {
             window_graph_cascade_key_for(CascadeAttnPolicy::QualifiedAuto, true, 4, 32768),
             None
         );
+        assert!(is_cascade_tc_geom([16, 2, 256]));
+        assert!(is_cascade_tc_geom([16, 4, 128]));
+        assert!(is_cascade_tc_geom([16, 2, 128]));
+        assert!(is_cascade_tc_geom([16, 1, 128]));
+        assert!(!is_cascade_tc_geom([16, 4, 256]));
+        assert!(!is_cascade_tc_geom([16, 8, 128]));
+        assert!(!is_cascade_tc_geom([16, 0, 128]));
     }
 
     #[test]

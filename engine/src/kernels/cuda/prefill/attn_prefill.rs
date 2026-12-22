@@ -1431,7 +1431,8 @@ impl CudaContext {
     }
 
     /// Writes non-causal shared-prefix partials over `[0, shared_prefix_tokens)` for `call.shape.m`
-    /// concurrent sequences using the paged Q8 `D=256, G=8` FA2 Tensor Core kernel (mode 4).
+    /// concurrent sequences using the paged Q8 `D=256, G=8` or `D=128, G in {4, 8, 16}` FA2 Tensor
+    /// Core kernel (mode 4).
     pub(crate) fn attn_prefill_cascade_prefix_paged(
         &self,
         stream: &DeviceStream,
@@ -1440,10 +1441,17 @@ impl CudaContext {
         shared_prefix_tokens: usize,
     ) -> Result<(), EngError> {
         const BLOCK_TOKENS: usize = 128;
+        let is_d256_g8 = call.shape.head_dim == 256
+            && call.shape.n_kv_head > 0
+            && call.shape.n_head == 8 * call.shape.n_kv_head;
+        let is_d128_g = call.shape.head_dim == 128
+            && call.shape.n_kv_head > 0
+            && (call.shape.n_head == 4 * call.shape.n_kv_head
+                || call.shape.n_head == 8 * call.shape.n_kv_head
+                || call.shape.n_head == 16 * call.shape.n_kv_head);
         if shared_prefix_tokens < BLOCK_TOKENS
             || !shared_prefix_tokens.is_multiple_of(BLOCK_TOKENS)
-            || call.shape.head_dim != 256
-            || call.shape.n_head != 8 * call.shape.n_kv_head
+            || !(is_d256_g8 || is_d128_g)
             || call.span.window != 0
             || call.span.ring != 0
             || call.shape.m > shared_prefix_tokens
@@ -1458,7 +1466,7 @@ impl CudaContext {
         {
             return Err(rule(
                 "cascade_prefix_paged",
-                "requires D=256, G=8, window=0, ring=0, m<=P, and P multiple of 128 within paged blocks",
+                "requires (D=256, G=8) or (D=128, G in {4, 8, 16}), window=0, ring=0, m<=P, and P multiple of 128 within paged blocks",
             ));
         }
         check_storage(call.storage, call.shape.head_dim)?;
@@ -1489,10 +1497,15 @@ impl CudaContext {
                 ));
             }
         }
-        if !self.attn_prefill_q8_d256_fa2_paged_supported()? {
+        let supported = if is_d256_g8 {
+            self.attn_prefill_q8_d256_fa2_paged_supported()?
+        } else {
+            self.attn_prefill_d128_paged_supported(call.shape.n_head / call.shape.n_kv_head, true)?
+        };
+        if !supported {
             return Err(rule(
                 "cascade_prefix_paged",
-                "paged Q8 D256 GQA=8 FA2 Tensor Core kernel unavailable on this device or disabled via FIFI_CUDA_ATTN_PREFILL_Q8_FA2=0",
+                "paged Q8 FA2 Tensor Core kernel unavailable on this device or disabled",
             ));
         }
         self.ensure_usable()?;

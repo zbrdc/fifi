@@ -2024,7 +2024,7 @@ static Failure enqueue_q8_d128_fa2_impl(const Args &k, inference_cuda_attn_kv_pa
             return enqueue_q8<128>(k, views, stream);
         }
     }
-    if (failure.ok() && k.mode != 1) {
+    if (failure.ok() && k.mode != 1 && k.mode != 4) {
         attn_prefill_combine_k<128, kG>
             <<<dim3(k.n_head, k.m), 128, 0, (cudaStream_t)stream>>>(k);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
@@ -2164,10 +2164,14 @@ extern "C" int inference_cuda_attn_prefill_cascade_prefix_paged_launch(
     int shared_prefix_tokens, void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        const bool is_d256_g8 = a->head_dim == kHeadDim && a->n_head == kGroup * a->n_kv_head;
+        const bool is_d128_g =
+            a->head_dim == kD128 &&
+            (a->n_head == 4 * a->n_kv_head || a->n_head == 8 * a->n_kv_head ||
+             a->n_head == 16 * a->n_kv_head);
         if (a == NULL || paged == NULL || stream == NULL || shared_prefix_tokens < 128 ||
-            (shared_prefix_tokens % 128) != 0 || a->head_dim != kHeadDim ||
-            a->n_head != kGroup * a->n_kv_head || a->window != 0 || a->ring != 0 ||
-            a->kv_mode != INFERENCE_CUDA_PREFILL_KV_VIEW || a->kv_views == NULL ||
+            (shared_prefix_tokens % 128) != 0 || !(is_d256_g8 || is_d128_g) || a->window != 0 ||
+            a->ring != 0 || a->kv_mode != INFERENCE_CUDA_PREFILL_KV_VIEW || a->kv_views == NULL ||
             paged->block_tokens != 128 ||
             (long long)shared_prefix_tokens > (long long)paged->max_blocks * paged->block_tokens) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
@@ -2180,7 +2184,9 @@ extern "C" int inference_cuda_attn_prefill_cascade_prefix_paged_launch(
         }
         const inference_cuda_attn_kv_pair &views = *a->kv_views;
         if (views.k.q8_signed != 1 || views.v.q8_signed != 1 || views.k.scale_dtype != 0 ||
-            views.v.scale_dtype != 0 || !q8_d256_dsplit_views(views, to_args(&v))) {
+            views.v.scale_dtype != 0 ||
+            (is_d256_g8 ? !q8_d256_dsplit_views(views, to_args(&v))
+                        : !q8_d128_fa2_views(views, to_args(&v)))) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         Args k = to_args(a);
@@ -2189,7 +2195,16 @@ extern "C" int inference_cuda_attn_prefill_cascade_prefix_paged_launch(
         k.block_tokens = paged->block_tokens;
         k.p0 = shared_prefix_tokens;
         k.mode = 4;
-        const Failure failure = enqueue_q8_d256_dsplit_impl<kGroup, true>(k, views, stream);
+        Failure failure;
+        if (is_d256_g8) {
+            failure = enqueue_q8_d256_dsplit_impl<kGroup, true>(k, views, stream);
+        } else if (k.n_head == 16 * k.n_kv_head) {
+            failure = enqueue_q8_d128_fa2_impl<16, true>(k, views, stream);
+        } else if (k.n_head == 8 * k.n_kv_head) {
+            failure = enqueue_q8_d128_fa2_impl<8, true>(k, views, stream);
+        } else {
+            failure = enqueue_q8_d128_fa2_impl<4, true>(k, views, stream);
+        }
         report_stage(out_stage, failure.stage);
         return (int)failure.err;
     } catch (...) {
