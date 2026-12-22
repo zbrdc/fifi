@@ -5294,6 +5294,307 @@ enum ColonValStep {
     Reject,
 }
 
+fn colon_pop_frame(stack: &mut Vec<ColonFrame>) -> ColonValStep {
+    stack.pop();
+    if stack.is_empty() {
+        ColonValStep::FinishedConsumed
+    } else {
+        ColonValStep::Continue
+    }
+}
+
+fn step_colon_literal(target: &[u8], pos: &mut u8, b: u8) -> Option<bool> {
+    if (*pos as usize) < target.len() && b == target[*pos as usize] {
+        *pos += 1;
+        Some(*pos as usize == target.len())
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn step_colon_delim_string(
+    exact: &Option<Vec<u8>>,
+    matched: &mut usize,
+    utf8: &mut Utf8Step,
+    raw_utf8_buf: &mut [u8; 4],
+    raw_utf8_len: &mut u8,
+    close_pos: &mut usize,
+    pending_buf: &mut [u8; 5],
+    pending_len: &mut u8,
+    b: u8,
+) -> Option<bool> {
+    // Opening `<|"|>` was 1..5 in close_pos (0..4 already matched `<`, leaving close_pos < 5)
+    if *close_pos < 5 && *pending_len == 0 && bytes_zero(*matched, *raw_utf8_len) {
+        if b == COLON_QUOTE[*close_pos] {
+            *close_pos += 1;
+            return Some(false);
+        }
+        return None;
+    }
+    let cpos = *close_pos - 5;
+    if exact.is_none() && utf8.is_ready() && b == COLON_QUOTE[cpos] {
+        pending_buf[cpos] = b;
+        *pending_len = (cpos + 1) as u8;
+        *close_pos += 1;
+        return Some(*close_pos == 10);
+    }
+    if let Some(target) = exact.as_deref()
+        && *matched == target.len()
+        && utf8.is_ready()
+        && b == COLON_QUOTE[cpos]
+    {
+        *close_pos += 1;
+        return Some(*close_pos == 10);
+    }
+    if cpos > 0 {
+        let flushed = &pending_buf[..cpos];
+        if let Some(target) = exact.as_deref() {
+            if !target[*matched..].starts_with(flushed) {
+                return None;
+            }
+            *matched += flushed.len();
+        }
+        *pending_len = 0;
+        *close_pos = 5;
+    }
+    let next_utf8 = utf8.feed(b)?;
+    if let Some(target) = exact.as_deref() {
+        if next_utf8.is_ready() && *raw_utf8_len == 0 {
+            if target.get(*matched) != Some(&b) {
+                return None;
+            }
+            *matched += 1;
+        } else {
+            raw_utf8_buf[*raw_utf8_len as usize] = b;
+            *raw_utf8_len += 1;
+            *utf8 = next_utf8;
+            if utf8.is_ready() {
+                let chunk = &raw_utf8_buf[..*raw_utf8_len as usize];
+                if !target[*matched..].starts_with(chunk) {
+                    return None;
+                }
+                *matched += chunk.len();
+                *raw_utf8_len = 0;
+            }
+        }
+    } else {
+        *utf8 = next_utf8;
+    }
+    Some(false)
+}
+
+fn step_colon_array(program: &SchemaProgram, stack: &mut Vec<ColonFrame>, b: u8) -> ColonValStep {
+    let Some(ColonFrame::Array { node, count, stage }) = stack.last_mut() else {
+        return ColonValStep::Reject;
+    };
+    let (min_items, max_items, items, prefix_items, items_after_prefix) = match *node {
+        None => (0, None, None, &[][..], true),
+        Some(n) => match program.node(n) {
+            SchemaNode::Array {
+                min_items,
+                max_items,
+                items,
+                prefix_items,
+                items_after_prefix,
+            } => (
+                *min_items,
+                *max_items,
+                *items,
+                prefix_items.as_slice(),
+                *items_after_prefix,
+            ),
+            _ => return ColonValStep::Reject,
+        },
+    };
+    if is_json_ws(b) {
+        return ColonValStep::Continue;
+    }
+    match stage {
+        ArrayStage::AfterOpen | ArrayStage::AfterValue if b == b']' && *count >= min_items => {
+            colon_pop_frame(stack)
+        }
+        ArrayStage::AfterValue
+            if b == b','
+                && array_can_add_element(
+                    *count,
+                    max_items,
+                    prefix_items.len(),
+                    items_after_prefix,
+                ) =>
+        {
+            *stage = ArrayStage::Comma;
+            ColonValStep::Continue
+        }
+        ArrayStage::AfterOpen
+            if array_can_add_element(*count, max_items, prefix_items.len(), items_after_prefix) =>
+        {
+            let elem_node = array_element_node(*count, items, prefix_items);
+            *count += 1;
+            *stage = ArrayStage::AfterValue;
+            let resolved = unwrap_union_node(program, elem_node, b);
+            start_colon_frame(program, stack, resolved, b)
+        }
+        ArrayStage::Comma => {
+            let elem_node = array_element_node(*count, items, prefix_items);
+            *count += 1;
+            *stage = ArrayStage::AfterValue;
+            let resolved = unwrap_union_node(program, elem_node, b);
+            start_colon_frame(program, stack, resolved, b)
+        }
+        _ => ColonValStep::Reject,
+    }
+}
+
+fn colon_bare_key_prefix_ok(
+    bytes: &[u8],
+    properties: &[(String, usize)],
+    seen_props: &[bool],
+    additional: &AdditionalProps,
+) -> bool {
+    *additional != AdditionalProps::Forbid
+        || properties
+            .iter()
+            .enumerate()
+            .any(|(i, (k, _))| !seen_props[i] && k.as_bytes().starts_with(bytes))
+}
+
+fn step_colon_object_bare_key(
+    properties: &[(String, usize)],
+    seen_props: &mut [bool],
+    seen_extra_keys: &mut BTreeSet<String>,
+    additional: &AdditionalProps,
+    stage: &mut ColonObjStage,
+    b: u8,
+) -> ColonValStep {
+    let ColonObjStage::BareKey { bytes } = stage else {
+        return ColonValStep::Reject;
+    };
+    if b == b':' || is_json_ws(b) {
+        let Ok(key_str) = std::str::from_utf8(bytes) else {
+            return ColonValStep::Reject;
+        };
+        if let Some(pidx) = properties.iter().position(|(k, _)| k == key_str) {
+            if seen_props[pidx] {
+                return ColonValStep::Reject;
+            }
+            seen_props[pidx] = true;
+            *stage = if b == b':' {
+                ColonObjStage::AfterColon {
+                    prop_match: Some(pidx),
+                }
+            } else {
+                ColonObjStage::AfterKey {
+                    prop_match: Some(pidx),
+                    required_extra_name: None,
+                }
+            };
+            return ColonValStep::Continue;
+        }
+        if *additional != AdditionalProps::Forbid && !seen_extra_keys.contains(key_str) {
+            seen_extra_keys.insert(key_str.to_string());
+            *stage = if b == b':' {
+                ColonObjStage::AfterColon { prop_match: None }
+            } else {
+                ColonObjStage::AfterKey {
+                    prop_match: None,
+                    required_extra_name: Some(key_str.to_string()),
+                }
+            };
+            return ColonValStep::Continue;
+        }
+        return ColonValStep::Reject;
+    }
+    if is_colon_bare_char(b) {
+        bytes.push(b);
+        if !colon_bare_key_prefix_ok(bytes, properties, seen_props, additional) {
+            return ColonValStep::Reject;
+        }
+        return ColonValStep::Continue;
+    }
+    ColonValStep::Reject
+}
+
+fn step_colon_object(program: &SchemaProgram, stack: &mut Vec<ColonFrame>, b: u8) -> ColonValStep {
+    let Some(ColonFrame::Object {
+        node,
+        seen_props,
+        seen_extra_keys,
+        stage,
+    }) = stack.last_mut()
+    else {
+        return ColonValStep::Reject;
+    };
+    let (properties, required, additional) = match *node {
+        None => (&[][..], &[][..], &AdditionalProps::AllowAny),
+        Some(n) => match program.node(n) {
+            SchemaNode::Object {
+                properties,
+                required,
+                additional,
+            } => (properties.as_slice(), required.as_slice(), additional),
+            _ => return ColonValStep::Reject,
+        },
+    };
+    if matches!(stage, ColonObjStage::BareKey { .. }) {
+        return step_colon_object_bare_key(
+            properties,
+            seen_props,
+            seen_extra_keys,
+            additional,
+            stage,
+            b,
+        );
+    }
+    if matches!(stage, ColonObjStage::QuotedKey { .. }) {
+        return ColonValStep::Reject;
+    }
+    if is_json_ws(b) {
+        return ColonValStep::Continue;
+    }
+    let all_req = object_all_required_seen(properties, required, seen_props, seen_extra_keys);
+    let more_keys = *additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
+    match stage {
+        ColonObjStage::AfterOpen | ColonObjStage::AfterValue if b == b'}' && all_req => {
+            colon_pop_frame(stack)
+        }
+        ColonObjStage::AfterValue if b == b',' && more_keys => {
+            *stage = ColonObjStage::AfterComma;
+            ColonValStep::Continue
+        }
+        ColonObjStage::AfterOpen | ColonObjStage::AfterComma
+            if more_keys && is_colon_bare_char(b) =>
+        {
+            let key = vec![b];
+            if !colon_bare_key_prefix_ok(&key, properties, seen_props, additional) {
+                return ColonValStep::Reject;
+            }
+            *stage = ColonObjStage::BareKey { bytes: key };
+            ColonValStep::Continue
+        }
+        ColonObjStage::AfterKey { prop_match, .. } if b == b':' => {
+            *stage = ColonObjStage::AfterColon {
+                prop_match: *prop_match,
+            };
+            ColonValStep::Continue
+        }
+        ColonObjStage::AfterColon { prop_match } => {
+            let val_node = match *prop_match {
+                Some(idx) => Some(properties[idx].1),
+                None => match additional {
+                    AdditionalProps::AllowAny => None,
+                    AdditionalProps::Schema(s) => Some(*s),
+                    AdditionalProps::Forbid => return ColonValStep::Reject,
+                },
+            };
+            *stage = ColonObjStage::AfterValue;
+            let resolved = unwrap_union_node(program, val_node, b);
+            start_colon_frame(program, stack, resolved, b)
+        }
+        _ => ColonValStep::Reject,
+    }
+}
+
 fn step_colon_value(
     program: &SchemaProgram,
     next_group_id: &mut u64,
@@ -5324,37 +5625,18 @@ fn step_colon_value(
         return ColonValStep::Reject;
     };
     match top {
-        ColonFrame::Null { pos } => {
-            const TARGET: &[u8] = b"null";
-            if (*pos as usize) < TARGET.len() && b == TARGET[*pos as usize] {
-                *pos += 1;
-                if *pos as usize == TARGET.len() {
-                    stack.pop();
-                    return if stack.is_empty() {
-                        ColonValStep::FinishedConsumed
-                    } else {
-                        ColonValStep::Continue
-                    };
-                }
-                return ColonValStep::Continue;
-            }
-            ColonValStep::Reject
-        }
+        ColonFrame::Null { pos } => match step_colon_literal(b"null", pos, b) {
+            Some(true) => colon_pop_frame(stack),
+            Some(false) => ColonValStep::Continue,
+            None => ColonValStep::Reject,
+        },
         ColonFrame::Bool { target_true, pos } => {
             let target: &[u8] = if *target_true { b"true" } else { b"false" };
-            if (*pos as usize) < target.len() && b == target[*pos as usize] {
-                *pos += 1;
-                if *pos as usize == target.len() {
-                    stack.pop();
-                    return if stack.is_empty() {
-                        ColonValStep::FinishedConsumed
-                    } else {
-                        ColonValStep::Continue
-                    };
-                }
-                return ColonValStep::Continue;
+            match step_colon_literal(target, pos, b) {
+                Some(true) => colon_pop_frame(stack),
+                Some(false) => ColonValStep::Continue,
+                None => ColonValStep::Reject,
             }
-            ColonValStep::Reject
         }
         ColonFrame::DelimString {
             exact,
@@ -5365,85 +5647,21 @@ fn step_colon_value(
             close_pos,
             pending_buf,
             pending_len,
-        } => {
-            // Opening `<|"|>` was 1..5 in close_pos (0..4 already matched `<`, leaving close_pos < 5)
-            if *close_pos < 5 && *pending_len == 0 && bytes_zero(*matched, *raw_utf8_len) {
-                // initial wait for `<|"|>` rest
-                if b == COLON_QUOTE[*close_pos] {
-                    *close_pos += 1;
-                    return ColonValStep::Continue;
-                }
-                return ColonValStep::Reject;
-            }
-            let cpos = *close_pos - 5;
-            if exact.is_none() && utf8.is_ready() && b == COLON_QUOTE[cpos] {
-                pending_buf[cpos] = b;
-                *pending_len = (cpos + 1) as u8;
-                *close_pos += 1;
-                if *close_pos == 10 {
-                    stack.pop();
-                    return if stack.is_empty() {
-                        ColonValStep::FinishedConsumed
-                    } else {
-                        ColonValStep::Continue
-                    };
-                }
-                return ColonValStep::Continue;
-            }
-            if let Some(target) = exact.as_deref()
-                && *matched == target.len()
-                && utf8.is_ready()
-                && b == COLON_QUOTE[cpos]
-            {
-                *close_pos += 1;
-                if *close_pos == 10 {
-                    stack.pop();
-                    return if stack.is_empty() {
-                        ColonValStep::FinishedConsumed
-                    } else {
-                        ColonValStep::Continue
-                    };
-                }
-                return ColonValStep::Continue;
-            }
-            if cpos > 0 {
-                let flushed = &pending_buf[..cpos];
-                if let Some(target) = exact.as_deref() {
-                    if !target[*matched..].starts_with(flushed) {
-                        return ColonValStep::Reject;
-                    }
-                    *matched += flushed.len();
-                }
-                *pending_len = 0;
-                *close_pos = 5;
-            }
-            let Some(next_utf8) = utf8.feed(b) else {
-                return ColonValStep::Reject;
-            };
-            if let Some(target) = exact.as_deref() {
-                if next_utf8.is_ready() && *raw_utf8_len == 0 {
-                    if target.get(*matched) != Some(&b) {
-                        return ColonValStep::Reject;
-                    }
-                    *matched += 1;
-                } else {
-                    raw_utf8_buf[*raw_utf8_len as usize] = b;
-                    *raw_utf8_len += 1;
-                    *utf8 = next_utf8;
-                    if utf8.is_ready() {
-                        let chunk = &raw_utf8_buf[..*raw_utf8_len as usize];
-                        if !target[*matched..].starts_with(chunk) {
-                            return ColonValStep::Reject;
-                        }
-                        *matched += chunk.len();
-                        *raw_utf8_len = 0;
-                    }
-                }
-            } else {
-                *utf8 = next_utf8;
-            }
-            ColonValStep::Continue
-        }
+        } => match step_colon_delim_string(
+            exact,
+            matched,
+            utf8,
+            raw_utf8_buf,
+            raw_utf8_len,
+            close_pos,
+            pending_buf,
+            pending_len,
+            b,
+        ) {
+            None => ColonValStep::Reject,
+            Some(true) => colon_pop_frame(stack),
+            Some(false) => ColonValStep::Continue,
+        },
         ColonFrame::Number {
             integer_only,
             exact_choices,
@@ -5466,238 +5684,8 @@ fn step_colon_value(
             }
             ColonValStep::Reject
         }
-        ColonFrame::Array { node, count, stage } => {
-            let (min_items, max_items, items, prefix_items, items_after_prefix) = match *node {
-                None => (0, None, None, &[][..], true),
-                Some(n) => match program.node(n) {
-                    SchemaNode::Array {
-                        min_items,
-                        max_items,
-                        items,
-                        prefix_items,
-                        items_after_prefix,
-                    } => (
-                        *min_items,
-                        *max_items,
-                        *items,
-                        prefix_items.as_slice(),
-                        *items_after_prefix,
-                    ),
-                    _ => return ColonValStep::Reject,
-                },
-            };
-            match stage {
-                ArrayStage::AfterOpen | ArrayStage::AfterValue => {
-                    if is_json_ws(b) {
-                        return ColonValStep::Continue;
-                    }
-                    if b == b']' && *count >= min_items {
-                        stack.pop();
-                        return if stack.is_empty() {
-                            ColonValStep::FinishedConsumed
-                        } else {
-                            ColonValStep::Continue
-                        };
-                    }
-                    let allow_next = match stage {
-                        ArrayStage::AfterOpen => array_can_add_element(
-                            *count,
-                            max_items,
-                            prefix_items.len(),
-                            items_after_prefix,
-                        ),
-                        ArrayStage::AfterValue => {
-                            b == b','
-                                && array_can_add_element(
-                                    *count,
-                                    max_items,
-                                    prefix_items.len(),
-                                    items_after_prefix,
-                                )
-                        }
-                        ArrayStage::Comma => false,
-                    };
-                    if !allow_next {
-                        return ColonValStep::Reject;
-                    }
-                    if matches!(stage, ArrayStage::AfterValue) {
-                        *stage = ArrayStage::Comma;
-                        return ColonValStep::Continue;
-                    }
-                    let elem_node = array_element_node(*count, items, prefix_items);
-                    *count += 1;
-                    *stage = ArrayStage::AfterValue;
-                    let resolved = unwrap_union_node(program, elem_node, b);
-                    start_colon_frame(program, stack, resolved, b)
-                }
-                ArrayStage::Comma => {
-                    if is_json_ws(b) {
-                        return ColonValStep::Continue;
-                    }
-                    let elem_node = array_element_node(*count, items, prefix_items);
-                    *count += 1;
-                    *stage = ArrayStage::AfterValue;
-                    let resolved = unwrap_union_node(program, elem_node, b);
-                    start_colon_frame(program, stack, resolved, b)
-                }
-            }
-        }
-        ColonFrame::Object {
-            node,
-            seen_props,
-            seen_extra_keys,
-            stage,
-        } => {
-            let (properties, required, additional) = match *node {
-                None => (&[][..], &[][..], &AdditionalProps::AllowAny),
-                Some(n) => match program.node(n) {
-                    SchemaNode::Object {
-                        properties,
-                        required,
-                        additional,
-                    } => (properties.as_slice(), required.as_slice(), additional),
-                    _ => return ColonValStep::Reject,
-                },
-            };
-            let all_req =
-                object_all_required_seen(properties, required, seen_props, seen_extra_keys);
-            let more_keys =
-                *additional != AdditionalProps::Forbid || seen_props.iter().any(|&s| !s);
-            match stage {
-                ColonObjStage::AfterOpen | ColonObjStage::AfterValue => {
-                    if is_json_ws(b) {
-                        return ColonValStep::Continue;
-                    }
-                    if b == b'}' && all_req {
-                        stack.pop();
-                        return if stack.is_empty() {
-                            ColonValStep::FinishedConsumed
-                        } else {
-                            ColonValStep::Continue
-                        };
-                    }
-                    if matches!(stage, ColonObjStage::AfterValue) {
-                        if b == b',' && more_keys {
-                            *stage = ColonObjStage::AfterComma;
-                            return ColonValStep::Continue;
-                        }
-                        return ColonValStep::Reject;
-                    }
-                    if more_keys && is_colon_bare_char(b) {
-                        let key = vec![b];
-                        if *additional == AdditionalProps::Forbid
-                            && !properties
-                                .iter()
-                                .enumerate()
-                                .any(|(i, (k, _))| !seen_props[i] && k.as_bytes().starts_with(&key))
-                        {
-                            return ColonValStep::Reject;
-                        }
-                        *stage = ColonObjStage::BareKey { bytes: key };
-                        return ColonValStep::Continue;
-                    }
-                    ColonValStep::Reject
-                }
-                ColonObjStage::AfterComma => {
-                    if is_json_ws(b) {
-                        return ColonValStep::Continue;
-                    }
-                    if more_keys && is_colon_bare_char(b) {
-                        let key = vec![b];
-                        if *additional == AdditionalProps::Forbid
-                            && !properties
-                                .iter()
-                                .enumerate()
-                                .any(|(i, (k, _))| !seen_props[i] && k.as_bytes().starts_with(&key))
-                        {
-                            return ColonValStep::Reject;
-                        }
-                        *stage = ColonObjStage::BareKey { bytes: key };
-                        return ColonValStep::Continue;
-                    }
-                    ColonValStep::Reject
-                }
-                ColonObjStage::BareKey { bytes } => {
-                    if b == b':' || is_json_ws(b) {
-                        let Ok(key_str) = std::str::from_utf8(bytes) else {
-                            return ColonValStep::Reject;
-                        };
-                        if let Some(pidx) = properties.iter().position(|(k, _)| k == key_str) {
-                            if seen_props[pidx] {
-                                return ColonValStep::Reject;
-                            }
-                            seen_props[pidx] = true;
-                            *stage = if b == b':' {
-                                ColonObjStage::AfterColon {
-                                    prop_match: Some(pidx),
-                                }
-                            } else {
-                                ColonObjStage::AfterKey {
-                                    prop_match: Some(pidx),
-                                    required_extra_name: None,
-                                }
-                            };
-                            return ColonValStep::Continue;
-                        } else if *additional != AdditionalProps::Forbid
-                            && !seen_extra_keys.contains(key_str)
-                        {
-                            seen_extra_keys.insert(key_str.to_string());
-                            *stage = if b == b':' {
-                                ColonObjStage::AfterColon { prop_match: None }
-                            } else {
-                                ColonObjStage::AfterKey {
-                                    prop_match: None,
-                                    required_extra_name: Some(key_str.to_string()),
-                                }
-                            };
-                            return ColonValStep::Continue;
-                        }
-                        return ColonValStep::Reject;
-                    }
-                    if is_colon_bare_char(b) {
-                        bytes.push(b);
-                        if *additional == AdditionalProps::Forbid
-                            && !properties.iter().enumerate().any(|(i, (k, _))| {
-                                !seen_props[i] && k.as_bytes().starts_with(bytes)
-                            })
-                        {
-                            return ColonValStep::Reject;
-                        }
-                        return ColonValStep::Continue;
-                    }
-                    ColonValStep::Reject
-                }
-                ColonObjStage::QuotedKey { .. } => ColonValStep::Reject,
-                ColonObjStage::AfterKey { prop_match, .. } => {
-                    if is_json_ws(b) {
-                        return ColonValStep::Continue;
-                    }
-                    if b == b':' {
-                        *stage = ColonObjStage::AfterColon {
-                            prop_match: *prop_match,
-                        };
-                        return ColonValStep::Continue;
-                    }
-                    ColonValStep::Reject
-                }
-                ColonObjStage::AfterColon { prop_match } => {
-                    if is_json_ws(b) {
-                        return ColonValStep::Continue;
-                    }
-                    let val_node = match *prop_match {
-                        Some(idx) => Some(properties[idx].1),
-                        None => match additional {
-                            AdditionalProps::AllowAny => None,
-                            AdditionalProps::Schema(s) => Some(*s),
-                            AdditionalProps::Forbid => return ColonValStep::Reject,
-                        },
-                    };
-                    *stage = ColonObjStage::AfterValue;
-                    let resolved = unwrap_union_node(program, val_node, b);
-                    start_colon_frame(program, stack, resolved, b)
-                }
-            }
-        }
+        ColonFrame::Array { .. } => step_colon_array(program, stack, b),
+        ColonFrame::Object { .. } => step_colon_object(program, stack, b),
     }
 }
 
