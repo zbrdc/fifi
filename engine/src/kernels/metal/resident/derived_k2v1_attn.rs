@@ -1456,6 +1456,16 @@ fn plan_merge_call(
     ))
 }
 
+fn plan_gqa_call(
+    shared: &Shared,
+    call: &DerivedK2v1GqaCall<'_>,
+    n_pages: usize,
+    n_kv_head: usize,
+    table_shared: bool,
+) -> Result<([Binding; 11], DerivedK2v1GqaParams), EngError> {
+    plan_gqa_call_inner(shared, call, n_pages, n_kv_head, 1, table_shared, false)
+}
+
 fn plan_gqa_call_inner(
     shared: &Shared,
     call: &DerivedK2v1GqaCall<'_>,

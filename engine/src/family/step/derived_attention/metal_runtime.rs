@@ -419,40 +419,52 @@ impl MetalDerivedSlot {
         let need_pf = d_ml
             .checked_mul(2)
             .and_then(|v| v.checked_add(d_v))
-            .and_then(|v| v.checked_add(e_ml.saturating_mul(2)))
+            .and_then(|v| e_ml.checked_mul(2).and_then(|e2| v.checked_add(e2)))
             .and_then(|v| v.checked_add(e_v))
             .ok_or_else(|| bad("prefill scratch total overflow"))?;
-        let base_bytes = self
-            .k_packed
-            .bytes()
-            .saturating_add(self.v_packed.bytes())
-            .saturating_add(self.k_inv8.bytes())
-            .saturating_add(self.v_inv8.bytes())
-            .saturating_add(self.k_aux.bytes())
-            .saturating_add(self.v_aux.bytes())
-            .saturating_add(self.drv_m.bytes())
-            .saturating_add(self.drv_l.bytes())
-            .saturating_add(self.drv_v.bytes())
-            .saturating_add(self.ex_m.bytes())
-            .saturating_add(self.ex_l.bytes())
-            .saturating_add(self.ex_v.bytes())
-            .saturating_add(self.seal_mu.bytes())
-            .saturating_add(self.seal_fwd.bytes())
-            .saturating_add(self.seal_step.bytes())
-            .saturating_add(self.seal_bits.bytes())
-            .saturating_add(self.seal_perm.bytes())
-            .saturating_add(self.seal_gain_den.bytes())
-            .saturating_add(4);
-        let next_charge = Charge::new(&self.quota, base_bytes.saturating_add(need_pf))?;
-        self.prefill_drv_m = Some(ctx.allocate(d_ml)?);
-        self.prefill_drv_l = Some(ctx.allocate(d_ml)?);
-        self.prefill_drv_v = Some(ctx.allocate(d_v)?);
-        self.prefill_ex_m = Some(ctx.allocate(e_ml)?);
-        self.prefill_ex_l = Some(ctx.allocate(e_ml)?);
-        self.prefill_ex_v = Some(ctx.allocate(e_v)?);
+        let base_bytes = [
+            self.k_packed.bytes(),
+            self.v_packed.bytes(),
+            self.k_inv8.bytes(),
+            self.v_inv8.bytes(),
+            self.k_aux.bytes(),
+            self.v_aux.bytes(),
+            self.drv_m.bytes(),
+            self.drv_l.bytes(),
+            self.drv_v.bytes(),
+            self.ex_m.bytes(),
+            self.ex_l.bytes(),
+            self.ex_v.bytes(),
+            self.seal_mu.bytes(),
+            self.seal_fwd.bytes(),
+            self.seal_step.bytes(),
+            self.seal_bits.bytes(),
+            self.seal_perm.bytes(),
+            self.seal_gain_den.bytes(),
+            4usize,
+        ]
+        .into_iter()
+        .try_fold(0usize, usize::checked_add)
+        .ok_or_else(|| bad("slot base bytes overflow"))?;
+        let next_total = base_bytes
+            .checked_add(need_pf)
+            .ok_or_else(|| bad("slot prefill charge overflow"))?;
+        let next_charge = Charge::new(&self.quota, next_total)?;
+        let prefill_drv_m = ctx.allocate(d_ml)?;
+        let prefill_drv_l = ctx.allocate(d_ml)?;
+        let prefill_drv_v = ctx.allocate(d_v)?;
+        let prefill_ex_m = ctx.allocate(e_ml)?;
+        let prefill_ex_l = ctx.allocate(e_ml)?;
+        let prefill_ex_v = ctx.allocate(e_v)?;
+        self.prefill_drv_m = Some(prefill_drv_m);
+        self.prefill_drv_l = Some(prefill_drv_l);
+        self.prefill_drv_v = Some(prefill_drv_v);
+        self.prefill_ex_m = Some(prefill_ex_m);
+        self.prefill_ex_l = Some(prefill_ex_l);
+        self.prefill_ex_v = Some(prefill_ex_v);
         self.prefill_cap_rows = cap;
         self.prefill_drv_splits = ds;
-        self.charged_bytes = base_bytes.saturating_add(need_pf);
+        self.charged_bytes = next_total;
         self._charge = next_charge;
         Ok(())
     }
@@ -1649,13 +1661,16 @@ impl MetalStepDerived {
             let Some(ss) = rt.sink_slots.get_mut(&info.slot) else {
                 continue;
             };
+            if p0 > ss.rows_captured {
+                return Err(bad(&format!(
+                    "non-contiguous sink capture for slot {}: p0={p0} > rows_captured={}",
+                    info.slot, ss.rows_captured
+                )));
+            }
             if end <= ss.rows_captured {
                 continue;
             }
-            let copy_start = p0.max(ss.rows_captured);
-            if copy_start >= end {
-                continue;
-            }
+            let copy_start = ss.rows_captured;
             let row_bytes = ss.hkv * ss.hd * 2;
             let off = copy_start * row_bytes;
             let len = (end - copy_start) * row_bytes;
@@ -1841,7 +1856,10 @@ pub(crate) fn encode_active_decode_if_ready(
     let Some(slot_ref) = rt.slots.get(&key) else {
         return Ok(false);
     };
-    if slot_ref.sealed_pages() == 0 || (slot_ref.hkv, slot_ref.gqa, slot_ref.hd) != (hkv, gqa, hd) {
+    if !slot_ref.cfg.ring_mode
+        || slot_ref.sealed_pages() == 0
+        || (slot_ref.hkv, slot_ref.gqa, slot_ref.hd) != (hkv, gqa, hd)
+    {
         return Ok(false);
     }
     let (sink_k, sink_v) = if slot_ref.cfg.ring_mode && slot_ref.cfg.sink_exact > 0 {
@@ -1910,7 +1928,10 @@ pub(crate) fn encode_active_prefill_if_ready(
     let Some(slot_ref) = rt.slots.get(&key) else {
         return Ok(false);
     };
-    if slot_ref.sealed_pages() == 0 || (slot_ref.hkv, slot_ref.gqa, slot_ref.hd) != (hkv, gqa, hd) {
+    if !slot_ref.cfg.ring_mode
+        || slot_ref.sealed_pages() == 0
+        || (slot_ref.hkv, slot_ref.gqa, slot_ref.hd) != (hkv, gqa, hd)
+    {
         return Ok(false);
     }
     let (sink_k, sink_v) = if slot_ref.cfg.ring_mode && slot_ref.cfg.sink_exact > 0 {
@@ -2178,7 +2199,9 @@ mod tests {
                 gqa,
                 hd,
             }],
-            cache_rows: total_rows,
+            phys_rows: total_rows,
+            max_chunk: 0,
+            ring_mode: false,
         };
 
         let k_data = synth_f32(total_rows * hkv * hd, 0x501);
@@ -2335,7 +2358,9 @@ mod tests {
                 gqa,
                 hd,
             }],
-            cache_rows: 64,
+            phys_rows: 64,
+            max_chunk: 0,
+            ring_mode: false,
         };
 
         let q_vals = synth_f32(n_rows * hq * hd, 0xA11);

@@ -150,29 +150,33 @@ fn metal_kv_admit_bytes(layout: &StepStateLayout, derived_ring_rows: Option<usiz
     let Some(ring_rows) = derived_ring_rows else {
         return layout.kv_slab_bytes();
     };
-    let logical_rows = layout.rows();
     layout
-        .attention_visits()
+        .attention()
         .iter()
         .map(|visit| {
+            if visit.physical_rows == 0 {
+                return 0;
+            }
             let eff_rows = if visit.sliding.is_some() {
                 visit.physical_rows
             } else {
                 visit.physical_rows.min(ring_rows)
             };
-            if logical_rows == 0 || visit.physical_rows == 0 {
-                0
-            } else {
-                let k_b = (visit.k_plane_bytes / visit.physical_rows).saturating_mul(eff_rows);
-                let v_b = (visit.v_plane_bytes / visit.physical_rows).saturating_mul(eff_rows);
-                k_b.saturating_add(v_b)
-            }
+            let k_b = visit
+                .k_plane_bytes
+                .div_ceil(visit.physical_rows)
+                .saturating_mul(eff_rows);
+            let v_b = visit
+                .v_plane_bytes
+                .div_ceil(visit.physical_rows)
+                .saturating_mul(eff_rows);
+            k_b.saturating_add(v_b)
         })
         .fold(0usize, usize::saturating_add)
 }
 
-fn open_metal_state(
-    alloc: &MetalAlloc,
+fn open_metal_state<A: super::state::Alloc<Buf = MetalBuffer>>(
+    alloc: &A,
     layout: &StepStateLayout,
     derived_ring_rows: Option<usize>,
     family: &str,
@@ -322,13 +326,6 @@ impl MetalStepRunner {
         let scratch_bytes = ctx.live_bytes().saturating_sub(weights_bytes);
         let derived_ring_rows =
             metal_derived_ring_rows(&layers, &[], &[], Some(attn_dims), cache_rows, max_chunk);
-        let eff_kv_rows = derived_ring_rows.unwrap_or(cache_rows);
-        let kv_bytes = 2usize
-            .saturating_mul(slots.attend)
-            .saturating_mul(eff_kv_rows)
-            .saturating_mul(attn_dims.kv_heads)
-            .saturating_mul(attn_dims.head_dim)
-            .saturating_mul(2);
         let delta_bytes = slots
             .delta
             .saturating_mul(
@@ -343,15 +340,6 @@ impl MetalStepRunner {
                     ),
             )
             .saturating_mul(4);
-        super::metal_serve::check_metal_working_set_admission(
-            model.family,
-            weights_bytes,
-            kv_bytes,
-            delta_bytes.saturating_add(scratch_bytes),
-            cache_rows,
-            ctx.recommended_max_working_set_size()?,
-        )?;
-
         let position_encoding = PositionEncoding::rotary(
             model.rope.dims,
             model.rope.freq_base,
@@ -385,6 +373,15 @@ impl MetalStepRunner {
                 None,
             )
             .finalize()?;
+        let kv_bytes = metal_kv_admit_bytes(&state_layout, derived_ring_rows);
+        super::metal_serve::check_metal_working_set_admission(
+            model.family,
+            weights_bytes,
+            kv_bytes,
+            delta_bytes.saturating_add(scratch_bytes),
+            cache_rows,
+            ctx.recommended_max_working_set_size()?,
+        )?;
         let snapshot_shape = SnapshotShape::from_layout(&state_layout, 0)?;
         let state = open_metal_state(&alloc, &state_layout, derived_ring_rows, model.family)?;
 
@@ -1077,22 +1074,6 @@ impl MetalStepRunner {
             cache_rows,
             max_chunk,
         );
-        let eff_kv_rows = derived_ring_rows.unwrap_or(cache_rows);
-        let kv_bytes = 2usize
-            .saturating_mul(block_count)
-            .saturating_mul(eff_kv_rows)
-            .saturating_mul(heads_kv)
-            .saturating_mul(head_dim)
-            .saturating_mul(2);
-        super::metal_serve::check_metal_working_set_admission(
-            "mellum",
-            weights_bytes,
-            kv_bytes,
-            scratch_bytes,
-            cache_rows,
-            ctx.recommended_max_working_set_size()?,
-        )?;
-
         let position_encoding = PositionEncoding::rotary(
             rot_dims,
             freq_base,
@@ -1113,6 +1094,15 @@ impl MetalStepRunner {
                 None,
             )
             .finalize()?;
+        let kv_bytes = metal_kv_admit_bytes(&state_layout, derived_ring_rows);
+        super::metal_serve::check_metal_working_set_admission(
+            "mellum",
+            weights_bytes,
+            kv_bytes,
+            scratch_bytes,
+            cache_rows,
+            ctx.recommended_max_working_set_size()?,
+        )?;
         let snapshot_shape = SnapshotShape::from_layout(&state_layout, 0)?;
         let state = open_metal_state(&alloc, &state_layout, derived_ring_rows, "mellum")?;
 
@@ -1546,6 +1536,7 @@ impl MetalStepRunner {
         read: &mut dyn FnMut(&mut [crate::family::kv_disk::SlabTarget<'_>]) -> Result<(), bool>,
     ) -> Result<bool, bool> {
         if self.streaming_restore.is_some()
+            || self.state.is_derived_ring()
             || self.snapshot_shape.extra_fixed.is_some()
             || self
                 .snapshot_shape
