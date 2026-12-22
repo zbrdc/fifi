@@ -25,8 +25,8 @@ use std::sync::Arc;
 use half::f16;
 
 use super::runtime_policy::{
-    DerivedRuntimeConfig, QCOV_REG_EPS, auto_exact_splits, auto_splits_batched, eligible_geometry,
-    expected_code_words, tight_part_cap_batched,
+    DerivedRuntimeConfig, MAX_Q_SAMPLES_PER_CHUNK, QCOV_REG_EPS, auto_exact_splits,
+    auto_splits_batched, eligible_geometry, expected_code_words, tight_part_cap_batched,
 };
 use crate::EngError;
 use crate::family::kvq_codec::{self, Table};
@@ -810,6 +810,136 @@ impl MetalDerivedSlot {
     }
 }
 
+struct QGramSlot {
+    hkv: usize,
+    gqa: usize,
+    hd: usize,
+    cap_rows: usize,
+    row_bytes: usize,
+    pending_rows: usize,
+    rows_seen: usize,
+    cap_buf: DeviceBuffer,
+    _charge: Charge,
+    tri: Vec<Vec<f64>>,
+}
+
+impl QGramSlot {
+    fn new(
+        ctx: &MetalContext,
+        quota: &Arc<Quota>,
+        hkv: usize,
+        gqa: usize,
+        hd: usize,
+        max_chunk: usize,
+    ) -> Result<Self, EngError> {
+        let cap_rows = max_chunk.min(MAX_Q_SAMPLES_PER_CHUNK).max(1);
+        let row_bytes = hkv
+            .checked_mul(gqa)
+            .and_then(|v| v.checked_mul(hd))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| bad("q capture row bytes overflow"))?;
+        let bytes = cap_rows
+            .checked_mul(row_bytes)
+            .ok_or_else(|| bad("q capture buffer bytes overflow"))?;
+        let charge = Charge::new(quota, bytes)?;
+        let cap_buf = ctx.allocate(bytes)?;
+        Ok(Self {
+            hkv,
+            gqa,
+            hd,
+            cap_rows,
+            row_bytes,
+            pending_rows: 0,
+            rows_seen: 0,
+            cap_buf,
+            _charge: charge,
+            tri: Vec::new(),
+        })
+    }
+
+    fn reset(&mut self) {
+        self.pending_rows = 0;
+        self.rows_seen = 0;
+        self.tri.clear();
+    }
+
+    fn fold_pending(&mut self) -> Result<(), EngError> {
+        let n = self.pending_rows;
+        if n == 0 {
+            return Ok(());
+        }
+        self.pending_rows = 0;
+        let bytes = n
+            .checked_mul(self.row_bytes)
+            .ok_or_else(|| bad("q capture read overflow"))?;
+        let raw = self.cap_buf.read(0, bytes)?;
+        let samples = n.min(MAX_Q_SAMPLES_PER_CHUNK);
+        let tri_len = self.hd * (self.hd + 1) / 2;
+        if self.tri.is_empty() {
+            self.tri = (0..self.hkv).map(|_| vec![0.0f64; tri_len]).collect();
+        }
+        let hq = self.hkv * self.gqa;
+        let row_f32 = hq * self.hd;
+        let vals: Vec<f32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        if vals.iter().any(|v| !v.is_finite()) {
+            return Err(bad("non-finite query encountered during Q^T Q capture"));
+        }
+        for s in 0..samples {
+            let r = if samples == 1 {
+                n - 1
+            } else {
+                (s * (n - 1)) / (samples - 1)
+            };
+            let row = &vals[r * row_f32..(r + 1) * row_f32];
+            for kvh in 0..self.hkv {
+                let tri = &mut self.tri[kvh];
+                for g in 0..self.gqa {
+                    let q =
+                        &row[(kvh * self.gqa + g) * self.hd..(kvh * self.gqa + g + 1) * self.hd];
+                    let mut idx = 0usize;
+                    for i in 0..self.hd {
+                        let qi = f64::from(q[i]);
+                        for &qj in &q[i..self.hd] {
+                            tri[idx] += qi * f64::from(qj);
+                            idx += 1;
+                        }
+                    }
+                }
+            }
+        }
+        self.rows_seen = self.rows_seen.saturating_add(samples * self.gqa);
+        Ok(())
+    }
+
+    fn regularized_metrics(&self) -> Result<Option<Vec<Vec<f64>>>, EngError> {
+        if self.rows_seen == 0 || self.tri.is_empty() {
+            return Ok(None);
+        }
+        let hd = self.hd;
+        let mut metrics = Vec::with_capacity(self.hkv);
+        let mut full = vec![0.0f64; hd * hd];
+        for kvh in 0..self.hkv {
+            let tri = &self.tri[kvh];
+            let mut idx = 0usize;
+            for i in 0..hd {
+                for j in i..hd {
+                    let v = tri[idx];
+                    full[i * hd + j] = v;
+                    full[j * hd + i] = v;
+                    idx += 1;
+                }
+            }
+            metrics.push(regularized_qcov(&full, hd)?);
+        }
+        Ok(Some(metrics))
+    }
+}
+
 /// Multi-tenant, multi-slot registry over [`MetalDerivedSlot`] keyed by
 /// `(optional_tenant_scope_digest, slot)`.
 pub(crate) struct MetalDerivedRuntime {
@@ -817,6 +947,7 @@ pub(crate) struct MetalDerivedRuntime {
     cfg: DerivedRuntimeConfig,
     gpu_units: usize,
     slots: BTreeMap<([u8; 32], usize), MetalDerivedSlot>,
+    q_slots: BTreeMap<usize, QGramSlot>,
 }
 
 impl MetalDerivedRuntime {
@@ -826,6 +957,7 @@ impl MetalDerivedRuntime {
             cfg,
             gpu_units: gpu_units.max(1),
             slots: BTreeMap::new(),
+            q_slots: BTreeMap::new(),
         }
     }
 
@@ -926,6 +1058,7 @@ impl MetalStepDerived {
         attn_slot_dims: &[crate::family::step::attend::Dims],
         default_dims: Option<crate::family::step::attend::Dims>,
         cache_rows: usize,
+        max_chunk: usize,
     ) -> Result<Self, EngError> {
         if !crate::family::step::derived_state::enabled() {
             return Ok(Self::disabled());
@@ -963,10 +1096,18 @@ impl MetalStepDerived {
         }
         let quota = Arc::new(Quota::new(0, quota_bytes));
         let cfg = DerivedRuntimeConfig::default_k4v4_qcov(quota_bytes);
+        let mut rt = MetalDerivedRuntime::new(quota, cfg, 32);
+        if max_chunk > 0 {
+            for info in &slots {
+                if let Ok(qs) =
+                    QGramSlot::new(ctx, &rt.quota, info.hkv, info.gqa, info.hd, max_chunk)
+                {
+                    rt.q_slots.insert(info.slot, qs);
+                }
+            }
+        }
         Ok(Self {
-            rt: Some(Rc::new(RefCell::new(MetalDerivedRuntime::new(
-                quota, cfg, 32,
-            )))),
+            rt: Some(Rc::new(RefCell::new(rt))),
             slots,
             cache_rows,
         })
@@ -980,7 +1121,11 @@ impl MetalStepDerived {
 
     pub(crate) fn reset(&mut self) {
         if let Some(rt) = &self.rt {
-            rt.borrow_mut().clear_tenant(None);
+            let mut rt_m = rt.borrow_mut();
+            rt_m.clear_tenant(None);
+            for qs in rt_m.q_slots.values_mut() {
+                qs.reset();
+            }
         }
     }
 
@@ -991,6 +1136,12 @@ impl MetalStepDerived {
             return;
         };
         let mut rt = rt_rc.borrow_mut();
+        for qs in rt.q_slots.values_mut() {
+            qs.pending_rows = 0;
+            if committed_rows == 0 {
+                qs.reset();
+            }
+        }
         let (sink_exact, chunk_rows) = (rt.cfg.sink_exact, rt.cfg.chunk_rows);
         if chunk_rows == 0 || committed_rows < sink_exact.saturating_add(chunk_rows) {
             rt.clear_tenant(None);
@@ -1000,6 +1151,19 @@ impl MetalStepDerived {
         for slot in rt.slots.values_mut() {
             slot.truncate_to_sealed_pages(keep_pages);
         }
+    }
+
+    /// Folds every chunk-prefill query capture blitted during the preceding `Frame` into its
+    /// slot's causal `f64` upper-triangle `Q^T Q` accumulator.
+    pub(crate) fn fold_captured_q_grams(&self) -> Result<(), EngError> {
+        let Some(rt_rc) = &self.rt else {
+            return Ok(());
+        };
+        let mut rt = rt_rc.borrow_mut();
+        for qs in rt.q_slots.values_mut() {
+            qs.fold_pending()?;
+        }
+        Ok(())
     }
 
     /// Seals every complete `chunk_rows` page across eligible linear slots once `committed_rows`
@@ -1024,6 +1188,12 @@ impl MetalStepDerived {
             let Some(v_buf) = state.value_buffer(info.slot)? else {
                 continue;
             };
+            let metrics = rt
+                .q_slots
+                .get(&info.slot)
+                .map(QGramSlot::regularized_metrics)
+                .transpose()?
+                .flatten();
             let slot =
                 rt.get_or_create_slot(ctx, None, info.slot, info.hkv, info.gqa, info.hd, 1)?;
             while sink_exact.saturating_add(
@@ -1037,12 +1207,66 @@ impl MetalStepDerived {
                     k_buf.range(0, k_buf.bytes())?,
                     v_buf.range(0, v_buf.bytes())?,
                     self.cache_rows,
-                    None,
+                    metrics.as_deref(),
                 )?;
             }
         }
         Ok(())
     }
+}
+
+/// Blits up to `cap_rows` post-RoPE query rows from `query` into the active slot's capture buffer
+/// inside the caller's existing prefill `Frame` (zero extra `drain()`, zero decode cost).
+pub(crate) fn encode_capture_q_if_active(
+    frame: &mut Frame,
+    slot: usize,
+    hkv: usize,
+    gqa: usize,
+    hd: usize,
+    n_rows: usize,
+    query: &DeviceRange<'_>,
+) -> Result<(), EngError> {
+    if n_rows == 0 {
+        return Ok(());
+    }
+    let maybe_rt = ACTIVE_METAL_DERIVED.with(|cell| cell.borrow().as_ref().map(Rc::clone));
+    let Some(rt_rc) = maybe_rt else {
+        return Ok(());
+    };
+    let mut rt = rt_rc.borrow_mut();
+    let Some(qs) = rt.q_slots.get_mut(&slot) else {
+        return Ok(());
+    };
+    if (qs.hkv, qs.gqa, qs.hd) != (hkv, gqa, hd) {
+        return Ok(());
+    }
+    let row_bytes = qs.row_bytes;
+    let total_bytes = n_rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| bad("q capture source size overflow"))?;
+    if query.bytes() < total_bytes {
+        return Err(bad("query range shorter than n_rows * hq * hd * 4"));
+    }
+    if n_rows <= qs.cap_rows {
+        let src = query.slice(0, total_bytes)?;
+        let dst = qs.cap_buf.range(0, total_bytes)?;
+        frame.copy(&src, &dst)?;
+        qs.pending_rows = n_rows;
+    } else {
+        let cap = qs.cap_rows;
+        for s in 0..cap {
+            let r = if cap == 1 {
+                n_rows - 1
+            } else {
+                (s * (n_rows - 1)) / (cap - 1)
+            };
+            let src = query.slice(r * row_bytes, row_bytes)?;
+            let dst = qs.cap_buf.range(s * row_bytes, row_bytes)?;
+            frame.copy(&src, &dst)?;
+        }
+        qs.pending_rows = cap;
+    }
+    Ok(())
 }
 
 /// Encodes derived `exact_tail + gqa_heads + merge_combine` into `frame` when an active
@@ -1471,5 +1695,109 @@ mod tests {
         assert_eq!(quota.used(), 0);
         step.reset();
         assert_eq!(quota.used(), 0);
+    }
+
+    #[test]
+    fn metal_q_gram_captures_folds_samples_and_resets() {
+        let ctx = MetalContext::new().expect("metal context");
+        let (hkv, gqa, hd, n_rows, cap_rows) = (2usize, 2usize, 32usize, 5usize, 3usize);
+        let hq = hkv * gqa;
+        let quota = Arc::new(Quota::new(0, 64 << 20));
+        let cfg = DerivedRuntimeConfig {
+            chunk_rows: 16,
+            key_bits: 4,
+            value_bits: 4,
+            sink_exact: 4,
+            tile_g: 4,
+            quota_bytes: 64 << 20,
+            ring_mode: false,
+        };
+        let mut rt = MetalDerivedRuntime::new(Arc::clone(&quota), cfg, 32);
+        let qs = QGramSlot::new(&ctx, &quota, hkv, gqa, hd, cap_rows).expect("qgram slot");
+        rt.q_slots.insert(0, qs);
+        assert!(quota.used() > 0);
+        let mut step = MetalStepDerived {
+            rt: Some(Rc::new(RefCell::new(rt))),
+            slots: vec![EligibleMetalSlot {
+                slot: 0,
+                hkv,
+                gqa,
+                hd,
+            }],
+            cache_rows: 64,
+        };
+
+        let q_vals = synth_f32(n_rows * hq * hd, 0xA11);
+        let q_buf = ctx.upload(&f32_to_le_bytes(&q_vals)).expect("q upload");
+        {
+            let _scope = step.scope();
+            let mut frame = ctx.frame();
+            encode_capture_q_if_active(
+                &mut frame,
+                0,
+                hkv,
+                gqa,
+                hd,
+                n_rows,
+                &q_buf.range(0, q_buf.bytes()).unwrap(),
+            )
+            .expect("capture sampled");
+            frame.drain().expect("drain copy");
+        }
+        step.fold_captured_q_grams().expect("fold sampled");
+        {
+            let rt_ref = step.rt.as_ref().unwrap().borrow();
+            let qs = rt_ref.q_slots.get(&0).unwrap();
+            assert_eq!(qs.rows_seen, cap_rows * gqa);
+            assert_eq!(qs.pending_rows, 0);
+            let metrics = qs.regularized_metrics().unwrap().unwrap();
+            assert_eq!(metrics.len(), hkv);
+            // Sampled rows for n=5, cap=3 are r = 0, 2, 4.
+            for kvh in 0..hkv {
+                let mut ref_g = vec![0.0f64; hd * hd];
+                for &r in &[0usize, 2, 4] {
+                    for g in 0..gqa {
+                        let base = (r * hq + kvh * gqa + g) * hd;
+                        for i in 0..hd {
+                            for j in 0..hd {
+                                ref_g[i * hd + j] +=
+                                    f64::from(q_vals[base + i]) * f64::from(q_vals[base + j]);
+                            }
+                        }
+                    }
+                }
+                let ref_m = regularized_qcov(&ref_g, hd).unwrap();
+                let max_d = metrics[kvh]
+                    .iter()
+                    .zip(&ref_m)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f64, f64::max);
+                assert_eq!(max_d, 0.0, "kvh={kvh}: q_gram mismatch {max_d}");
+            }
+        }
+        // Check contiguous copy + truncate(0) wipe.
+        {
+            let _scope = step.scope();
+            let mut frame = ctx.frame();
+            encode_capture_q_if_active(
+                &mut frame,
+                0,
+                hkv,
+                gqa,
+                hd,
+                2,
+                &q_buf.range(0, 2 * hq * hd * 4).unwrap(),
+            )
+            .expect("capture contiguous");
+            frame.drain().expect("drain contiguous");
+        }
+        step.truncate_to_committed(0);
+        {
+            let rt_ref = step.rt.as_ref().unwrap().borrow();
+            let qs = rt_ref.q_slots.get(&0).unwrap();
+            assert_eq!(qs.rows_seen, 0);
+            assert_eq!(qs.pending_rows, 0);
+            assert!(qs.tri.is_empty());
+        }
     }
 }

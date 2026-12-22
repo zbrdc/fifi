@@ -354,6 +354,7 @@ impl MetalStepRunner {
             &self.attn_slot_dims,
             self.attn_dims,
             self.cache_rows,
+            self.max_chunk,
         )?;
         {
             let map_view = self.io(false).map();
@@ -1674,6 +1675,7 @@ impl MetalStepRunner {
             drop(_drv);
             self.frame.drain()?;
             self.check_status_words()?;
+            self.derived.fold_captured_q_grams()?;
             self.derived
                 .seal_available(&self.ctx, &self.state, pos + n)?;
             offset += n;

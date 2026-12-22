@@ -5422,6 +5422,17 @@ impl Device for Metal {
                     v_cache,
                     q: query,
                 })?;
+                if cache.ring == 0 && cache.window.is_none() {
+                    super::derived_attention::metal_runtime::encode_capture_q_if_active(
+                        &mut frame,
+                        cache.slot,
+                        dims.kv_heads,
+                        dims.heads / dims.kv_heads,
+                        dims.head_dim,
+                        n,
+                        &query,
+                    )?;
+                }
                 let call = MetalAttnDecodeChunkCall {
                     shape: decode_shape,
                     span,
