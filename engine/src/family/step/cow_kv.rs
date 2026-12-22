@@ -6749,7 +6749,7 @@ mod tests {
     #[cfg(feature = "native-cuda")]
     #[test]
     fn cuda_step_cow_multi_row_cascade_tc_parity_and_rollback() {
-        use crate::family::kv_format::KvTransformMeta;
+        use crate::family::kv_format::{KV_INT8_G32, KvRowShape, KvTransformMeta};
         use crate::family::step::layout::StepStateLayout;
         use crate::family::step::scratch::{OnDevice, Zeroed};
         use crate::family::step::snapshot::StateSnapshot;
@@ -6762,7 +6762,6 @@ mod tests {
         use crate::kernels::cuda::resident::multi_row::KvRow;
         use crate::kernels::cuda::resident::step_params::{STEP_PARAMS_BYTES, StepParams};
         use crate::kernels::cuda::{CudaContext, device_present};
-        use crate::kv_format::{KV_INT8_G32, KvRowShape};
 
         if !device_present("cuda_step_cow_multi_row_cascade_tc_parity_and_rollback") {
             return;
