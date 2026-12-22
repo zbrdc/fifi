@@ -47,6 +47,7 @@ const KERNEL_PREFILL_GQA8_D128: &str = "derived_k2v1_attn_prefill_gqa8_d128";
 const KERNEL_PREFILL_GQA2_EXACT_D128: &str = "derived_k2v1_attn_prefill_gqa2_exact_d128";
 const KERNEL_PREFILL_GQA4_EXACT_D128: &str = "derived_k2v1_attn_prefill_gqa4_exact_d128";
 const KERNEL_PREFILL_GQA8_EXACT_D128: &str = "derived_k2v1_attn_prefill_gqa8_exact_d128";
+const KERNEL_PREFILL_QT16_D128: &str = "derived_k2v1_attn_prefill_qt16_d128";
 const KERNEL_MERGE: &str = "derived_k2v1_merge";
 const KERNEL_EXACT_TAIL: &str = "derived_exact_tail";
 const KERNEL_EXACT_TAIL_D128: &str = "derived_exact_tail_d128";
@@ -774,6 +775,27 @@ impl Frame {
         let shared = self.shared();
         let (bindings, p) =
             plan_gqa_call_inner(shared, &call, n_pages, n_kv_head, m_rows, false, true)?;
+        let bytes = encode_gqa_params(&p);
+        let total_q = m_rows.saturating_mul(p.gqa_group as usize);
+        if !exact_k2v1
+            && p.head_dim == 128
+            && p.n_splits == 1
+            && (p.rows & 15) == 0
+            && total_q >= 16
+        {
+            let q_tiles = total_q.div_ceil(16);
+            if q_tiles <= MAX_GRID_DIM {
+                let kernel = shared.kernel(KERNEL_PREFILL_QT16_D128, SOURCE)?;
+                let grid: Grid = [THREADS, q_tiles, n_kv_head];
+                if grid
+                    .iter()
+                    .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+                    .is_some_and(|total| total <= u32::MAX as usize)
+                {
+                    return self.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1);
+                }
+            }
+        }
         let kname = match (tile_g, exact_k2v1, p.head_dim <= 128) {
             (2, false, false) => KERNEL_PREFILL_GQA2,
             (4, false, false) => KERNEL_PREFILL_GQA4,
@@ -790,7 +812,6 @@ impl Frame {
             _ => return Err(rule("tile_g must be 2, 4, or 8")),
         };
         let kernel = shared.kernel(kname, SOURCE)?;
-        let bytes = encode_gqa_params(&p);
         let g_tiles = (p.gqa_group as usize).div_ceil(tile_g);
         let y_dim = m_rows
             .checked_mul(g_tiles)
