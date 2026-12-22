@@ -1017,7 +1017,147 @@ static inline void derived_k2v1_attn_gqa_impl(
     const uint v_steps = (v_active + 31u) >> 5u;
     const bool k_warp = p.k_row_words <= kWarp;
     const bool v_warp = v_gain_word <= kWarp;
-    if (!kExactK2V1 && k_fast4 && v_fast4 && k_warp && v_gain_word < kWarp &&
+    if (!kExactK2V1 && k_fast4 && v_fast4 && D == 128u && kDimMax == 128u && kTileG <= 4u &&
+        p.k_row_words == 16u && v_gain_word == 16u && p.v_row_words >= 17u) {
+      // Zero-shuffle half-warp fast path for uniform K4V4 at head_dim=128: lanes 0..15 and 16..31
+      // each own 1 full row (16 uint32 words = 64 B, 128 B coalesced load across 2 consecutive
+      // rows per warp), unpacking all 8 local 4-bit nibbles directly in registers with zero
+      // code simd_shuffles and reducing both rows simultaneously via 4-step xor butterfly.
+      const uint hw = lane & 15u;
+      const uint rh = lane >> 4u;
+      const uint c_base = hw << 3u;
+      float wk_r[kTileG][8];
+      float u_hw[kTileG][8];
+      float m_hw[kTileG];
+      float l_hw[kTileG];
+      float pg_hw[kTileG];
+#pragma unroll
+      for (uint g = 0u; g < kTileG; ++g) {
+        m_hw[g] = -INFINITY;
+        l_hw[g] = 0.0f;
+        pg_hw[g] = 0.0f;
+#pragma unroll
+        for (uint b = 0u; b < 8u; ++b) {
+          wk_r[g][b] = w_k[g][c_base + b];
+          u_hw[g][b] = 0.0f;
+        }
+      }
+      const uint pair_rows = 2u * kWarps;
+      const uint n_pairs = (row_hi - row_lo) / pair_rows;
+      const uint pair_end = row_lo + n_pairs * pair_rows;
+      const uint r_start = row_lo + warp * 2u + rh;
+      device const uint *krp = k_packed + size_t(r_start) * 16u;
+      device const uint *vrp = v_packed + size_t(r_start) * size_t(p.v_row_words);
+      const size_t k_pair_stride = size_t(pair_rows) * 16u;
+      const size_t v_pair_stride = size_t(pair_rows) * size_t(p.v_row_words);
+      for (uint rp = 0u; rp < n_pairs; ++rp, krp += k_pair_stride, vrp += v_pair_stride) {
+        uint kw = krp[hw];
+        float dot[kTileG];
+#pragma unroll
+        for (uint g = 0u; g < kTileG; ++g) {
+          dot[g] = 0.0f;
+        }
+#pragma unroll
+        for (uint b = 0u; b < 8u; ++b) {
+          const float uf = float(kw & 0xfu);
+          kw >>= 4u;
+#pragma unroll
+          for (uint g = 0u; g < kTileG; ++g) {
+            dot[g] = fma(uf, wk_r[g][b], dot[g]);
+          }
+        }
+        uint vw = vrp[hw];
+        const float gain = float(as_type<half>(ushort(vrp[16] & 0xffffu)));
+        if (!isfinite(gain)) {
+          bad = 1;
+        }
+        float pg[kTileG];
+#pragma unroll
+        for (uint g = 0u; g < kTileG; ++g) {
+          float s = dot[g];
+          s += simd_shuffle_xor(s, ushort(8));
+          s += simd_shuffle_xor(s, ushort(4));
+          s += simd_shuffle_xor(s, ushort(2));
+          s += simd_shuffle_xor(s, ushort(1));
+          if (g < g_cnt) {
+            const float lg = q_bias_r[g] + s;
+            if (!isfinite(lg) || bad != 0) {
+              bad = 1;
+              pg[g] = 0.0f;
+            } else {
+              if (lg > m_hw[g]) {
+                const float alpha =
+                    (m_hw[g] == -INFINITY) ? 0.0f : precise::exp2(m_hw[g] - lg);
+                l_hw[g] *= alpha;
+                pg_hw[g] *= alpha;
+#pragma unroll
+                for (uint b = 0u; b < 8u; ++b) {
+                  u_hw[g][b] *= alpha;
+                }
+                m_hw[g] = lg;
+              }
+              const float wg = precise::exp2(lg - m_hw[g]);
+              l_hw[g] += wg;
+              const float pgg = wg * gain;
+              pg_hw[g] += pgg;
+              pg[g] = pgg;
+            }
+          } else {
+            pg[g] = 0.0f;
+          }
+        }
+        if (simd_any(bad != 0)) {
+          bad = 1;
+          break;
+        }
+#pragma unroll
+        for (uint b = 0u; b < 8u; ++b) {
+          const float uv = float(vw & 0xfu);
+          vw >>= 4u;
+#pragma unroll
+          for (uint g = 0u; g < kTileG; ++g) {
+            u_hw[g][b] = fma(pg[g], uv, u_hw[g][b]);
+          }
+        }
+      }
+      if (bad == 0 && n_pairs > 0u) {
+#pragma unroll
+        for (uint g = 0u; g < kTileG; ++g) {
+          if (g < g_cnt) {
+            const float m_other = simd_shuffle_xor(m_hw[g], ushort(16));
+            const float l_other = simd_shuffle_xor(l_hw[g], ushort(16));
+            const float pg_other = simd_shuffle_xor(pg_hw[g], ushort(16));
+            const float m_pair = fmax(m_hw[g], m_other);
+            const float a_me =
+                (m_hw[g] == -INFINITY) ? 0.0f : precise::exp2(m_hw[g] - m_pair);
+            const float a_other =
+                (m_other == -INFINITY) ? 0.0f : precise::exp2(m_other - m_pair);
+            m_cur[g] = m_pair;
+            l_cur[g] = l_hw[g] * a_me + l_other * a_other;
+            pg_sum[g] = pg_hw[g] * a_me + pg_other * a_other;
+#pragma unroll
+            for (uint b = 0u; b < 8u; ++b) {
+              const float v_me = u_hw[g][b] * a_me;
+              const float v_pair = v_me + simd_shuffle_xor(v_me, ushort(16));
+              if (rh == 0u) {
+                u_warp[warp][c_base + b] = v_pair;
+              }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+            for (uint s = 0u; s < kStepsMax; ++s) {
+              u_acc[g][s] = u_warp[warp][s * kWarp + lane];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+          }
+        }
+      }
+      if (bad == 0) {
+        r = pair_end + warp;
+        kr = k_packed + size_t(r) * size_t(p.k_row_words);
+        vr = v_packed + size_t(r) * size_t(p.v_row_words);
+      }
+    } else if (!kExactK2V1 && k_fast4 && v_fast4 && k_warp && v_gain_word < kWarp &&
         p.k_row_words >= (steps << 2u) && v_gain_word >= (steps << 2u)) {
       // Hoisted branch-free 4-row ILP4 fast path for uniform K4V4 (hd <= 128 on Apple Silicon):
       // contiguous 4 rows/warp with single coalesced simd_shuffle LDG per row (K and V+gain) and
