@@ -9919,6 +9919,7 @@ mod tests {
             bank,
             slot_row_dev,
             block_table,
+            ..
         } = &layer.residency
         else {
             panic!("expected compacted bank");
@@ -10625,6 +10626,7 @@ mod tests {
                 bank,
                 slot_row_dev,
                 block_table,
+                ..
             } => {
                 assert_eq!(
                     bank.gate().buffer() as *const DeviceBuffer as usize,

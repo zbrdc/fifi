@@ -312,7 +312,7 @@ fn zero(ctx: &CudaContext, bytes: usize) -> Result<DeviceBuffer, EngError> {
 /// or PCIe uploads. Subsequent work on `stream` observes the zeros in stream order.
 fn zero_on(
     ctx: &CudaContext,
-    stream: &crate::kernels::cuda::context::DeviceStream,
+    stream: &crate::kernels::cuda::DeviceStream,
     bytes: usize,
 ) -> Result<DeviceBuffer, EngError> {
     let buffer = ctx.allocate(bytes)?;
