@@ -24,6 +24,7 @@ use crate::family::step::expert_store_ungated::{
 use crate::family::step::ffn;
 use crate::family::step::rows::{Out, Rows, StepIo};
 use crate::family::step::site::StaticHyper;
+use crate::kernels::cuda::prefill::gemm_q::gemm_q_act_bytes;
 use crate::kernels::cuda::resident::block_ops::BlockOp;
 use crate::kernels::cuda::resident::embed::EmbedNativeCall;
 use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
@@ -664,7 +665,7 @@ impl CudaStep {
             exp_row_acc: alloc_f32(&ctx, "exp_row_acc", 1, g.latent)?,
             exp_mapped_ids: alloc_i32(&ctx, "exp_mapped_ids", 1, g.top_k)?,
             exp_mapped_weights: alloc_f32(&ctx, "exp_mapped_weights", 1, g.top_k)?,
-            product_q8: alloc_q8(&ctx, "product", max_k, MAX_PIECE)?,
+            product_q8: ctx.allocate(gemm_q_act_bytes(max_k, MAX_PIECE)?)?,
             fixup: ctx.allocate(ctx.gemm_q_fixup_bytes()?)?,
             logits: alloc_f32(&ctx, "logits", 1, g.vocab)?,
         };
