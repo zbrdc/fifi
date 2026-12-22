@@ -800,6 +800,22 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
     const int row_cnt = row_hi - row_lo;
     const int v_gain_word = a.v_row_words - 1;
 
+    // Production K4V4 D=256 zero-shuffle fast path: each lane owns 1 uint32_t = 8 consecutive
+    // 4-bit codes [lane*8..lane*8+7] for both K and V, eliminating all 32 __shfl_sync/row-pair.
+    const bool direct4 = (!kExactK2V1) && (kDimMax == kMaxDim) && !k_all_b2 && !v_all_b1 &&
+                         k_all_b4 && v_all_b4 && k_active == D && v_active == D &&
+                         D == kMaxDim && a.k_row_words == kWarp && v_gain_word == kWarp;
+    if constexpr (!kExactK2V1 && kDimMax == kMaxDim) {
+        if (direct4) {
+            for (int g = 0; g < g_cnt; ++g) {
+                if (tid < D) u_warp[0][tid] = w_k[g][((tid & 31) << 3) + (tid >> 5)];
+                __syncthreads();
+                if (tid < D) w_k[g][tid] = u_warp[0][tid];
+                __syncthreads();
+            }
+        }
+    }
+
     float m_cur[kTileG], l_cur[kTileG], pg_sum[kTileG], u_acc[kTileG][kStepsMax];
 #pragma unroll
     for (int g = 0; g < kTileG; ++g) {
@@ -1055,6 +1071,22 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                         d1[g] = __fmaf_rn(u1, w, d1[g]);
                     }
                 }
+            } else if (direct4) {
+                const uint32_t kw0 = ld_u32_stream(kr0 + lane, a.l2_evict_first);
+                const uint32_t kw1 = ld_u32_stream(kr1 + lane, a.l2_evict_first);
+#pragma unroll
+                for (int s = 0; s < kStepsMax; ++s) {
+                    const int c = s * kWarp + lane;
+                    const int sh = s << 2;
+                    const float u0 = (float)((kw0 >> sh) & 0xfu);
+                    const float u1 = (float)((kw1 >> sh) & 0xfu);
+#pragma unroll
+                    for (int g = 0; g < kTileG; ++g) {
+                        const float w = w_k[g][c];
+                        d0[g] = __fmaf_rn(u0, w, d0[g]);
+                        d1[g] = __fmaf_rn(u1, w, d1[g]);
+                    }
+                }
             } else if (k_fast4 && k_warp) {
                 // Production K4V4 D=256: 1 coalesced 128 B LDG per row + warp shuffle (8x fewer LDGs).
                 const uint32_t kw0 =
@@ -1194,6 +1226,20 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                         }
                     }
                 }
+            } else if (direct4) {
+                const uint32_t vw0 = ld_u32_stream(vr0 + lane, a.l2_evict_first);
+                const uint32_t vw1 = ld_u32_stream(vr1 + lane, a.l2_evict_first);
+#pragma unroll
+                for (int s = 0; s < kStepsMax; ++s) {
+                    const int sh = s << 2;
+                    const float u0 = (float)((vw0 >> sh) & 0xfu);
+                    const float u1 = (float)((vw1 >> sh) & 0xfu);
+#pragma unroll
+                    for (int g = 0; g < kTileG; ++g) {
+                        u_acc[g][s] = __fmaf_rn(pg0[g], u0, u_acc[g][s]);
+                        u_acc[g][s] = __fmaf_rn(pg1[g], u1, u_acc[g][s]);
+                    }
+                }
             } else if (v_fast4 && v_warp) {
                 // Production K4V4 D=256: 1 coalesced 128 B LDG per row + warp shuffle (8x fewer LDGs).
                 const uint32_t vw0 =
@@ -1279,6 +1325,17 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                         dot_lane[g] = __fmaf_rn(uf, w_k[g][c], dot_lane[g]);
                     }
                 }
+            } else if (direct4) {
+                const uint32_t kw = ld_u32_stream(kr + lane, a.l2_evict_first);
+#pragma unroll
+                for (int s = 0; s < kStepsMax; ++s) {
+                    const int c = s * kWarp + lane;
+                    const float uf = (float)((kw >> (s << 2)) & 0xfu);
+#pragma unroll
+                    for (int g = 0; g < kTileG; ++g) {
+                        dot_lane[g] = __fmaf_rn(uf, w_k[g][c], dot_lane[g]);
+                    }
+                }
             } else if (k_fast4) {
                 for (int s = 0; s < steps; ++s) {
                     const int c = s * kWarp + lane;
@@ -1339,6 +1396,16 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                         for (int g = 0; g < kTileG; ++g) u_acc[g][s] += pg[g];
                     }
                 }
+            } else if (direct4) {
+                const uint32_t vw = ld_u32_stream(vr + lane, a.l2_evict_first);
+#pragma unroll
+                for (int s = 0; s < kStepsMax; ++s) {
+                    const float uf = (float)((vw >> (s << 2)) & 0xfu);
+#pragma unroll
+                    for (int g = 0; g < kTileG; ++g) {
+                        u_acc[g][s] = __fmaf_rn(pg[g], uf, u_acc[g][s]);
+                    }
+                }
             } else if (v_fast4) {
 #pragma unroll
                 for (int s = 0; s < kStepsMax; ++s) {
@@ -1381,7 +1448,10 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             }
 #pragma unroll
             for (int s = 0; s < kStepsMax; ++s) {
-                if (s < steps) u_warp[warp][s * kWarp + lane] = u_acc[g][s];
+                if (s < steps) {
+                    const int out_c = direct4 ? ((lane << 3) + s) : (s * kWarp + lane);
+                    u_warp[warp][out_c] = u_acc[g][s];
+                }
             }
             __syncthreads();
             if (tid == 0) {
