@@ -16,7 +16,7 @@
 //! which covers `3 * steps + 5 + 1` roundings with margin; the measured max error over the
 //! bound is printed.
 
-use super::matvec_expert::ExpertMatvecCall;
+use super::matvec_expert::{ExpertKernel, ExpertMatvecCall};
 use super::matvec_q::tests::{assert_bad_request, bench, nan_filled};
 use super::matvec_q::{MatvecCall, QuantType};
 use super::quantize_q8_1::{QuantizeCall, q8_1_bytes};
@@ -1092,8 +1092,10 @@ fn gguf_expert_matvec_matches_the_cpu_reference() {
     }
 }
 
-/// An expert slot equals the dense matvec over that expert's rows, bit for bit: the two
-/// launches run the same lane arithmetic.
+/// On the window kernel (`matvec_gguf.cu`), an expert slot equals the dense matvec over that
+/// expert's rows, bit for bit: the two launches run the same lane arithmetic. Pins
+/// `ExpertKernel::Window` explicitly because `ExpertKernel::of` routes half of `DENSE_TYPES`
+/// (6 of 12) to `matvec_expert_q.cu`, which uses a different reduction order.
 #[test]
 #[ignore = "device: needs the card"]
 fn gguf_expert_slot_equals_the_dense_matvec_of_its_expert() {
@@ -1113,7 +1115,7 @@ fn gguf_expert_slot_equals_the_dense_matvec_of_its_expert() {
         let ids = [4i32, 1, 3];
         let ids_dev = ids_buffer(&ctx, &ids);
         let y = testkit::upload_filled(&ctx, 0xAA, ids.len() * rows * 4);
-        ctx.matvec_expert(
+        ctx.matvec_expert_on(
             &stream,
             ExpertMatvecCall {
                 ty,
@@ -1129,6 +1131,7 @@ fn gguf_expert_slot_equals_the_dense_matvec_of_its_expert() {
                 n_used: ids.len(),
                 glu_gate: None,
             },
+            ExpertKernel::Window,
         )
         .expect("expert");
         stream.synchronize().expect("drain");

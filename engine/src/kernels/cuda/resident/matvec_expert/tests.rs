@@ -589,8 +589,8 @@ fn bytes_to_f32(raw: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// Host per-block shift for Q5_0 and IQ1_S on `ExpertKernel::InHouse`, which multiplies the
-/// zero-point offset against the q8_1 block's stored f16 sum `s` rather than the quantized sum.
+/// Host per-block shift for Q5_0 on `ExpertKernel::InHouse`, which multiplies the zero-point
+/// offset against the q8_1 block's stored f16 sum `s` rather than the quantized sum.
 fn inhouse_q8_1_shift(ty: QuantType, row_blocks: &[u8], b: usize) -> Option<f64> {
     let f16 = |at: usize| {
         f64::from(testkit::f16_to_f32(u16::from_le_bytes([
@@ -600,17 +600,6 @@ fn inhouse_q8_1_shift(ty: QuantType, row_blocks: &[u8], b: usize) -> Option<f64>
     };
     match ty {
         QuantType::Q50 => Some(-16.0 * f16(b * ty.block_bytes())),
-        QuantType::Iq1S => {
-            // block_iq1_s: f16 d, 32 bytes of grid indices, then one u16 per sub-block.
-            let (block, sub) = (b / 8 * ty.block_bytes(), b % 8);
-            let qh = u16::from_le_bytes([
-                row_blocks[block + 34 + 2 * sub],
-                row_blocks[block + 35 + 2 * sub],
-            ]);
-            let scale = f64::from(2 * ((qh >> 12) & 7) + 1);
-            let delta = if qh & 0x8000 != 0 { -0.125 } else { 0.125 };
-            Some(f16(block) * scale * (delta - 1.0))
-        }
         _ => None,
     }
 }

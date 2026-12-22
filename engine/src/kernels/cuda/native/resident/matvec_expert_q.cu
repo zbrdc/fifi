@@ -784,7 +784,7 @@ expert_q20(const unsigned char *__restrict__ w_stack,
 template <bool EvictFirst>
 __device__ __forceinline__ float iq1s_win_dot(const unsigned char *blk, int sub8,
                                               const uint32_t *__restrict__ grid_ptr,
-                                              const int (&a)[8], float dx, float sx) {
+                                              const int (&a)[8], float dx, int sum_x) {
     const float d = half_at(blk);
     const uint32_t qs = fifi_matvec::u32_align2_ldg_opt(blk + 2 + 4 * sub8, EvictFirst);
     const uint32_t qh =
@@ -803,7 +803,7 @@ __device__ __forceinline__ float iq1s_win_dot(const unsigned char *blk, int sub8
     }
     const float d1q = d * static_cast<float>(((qh >> 11) & 0x0Eu) + 1u);
     const float delta = (qh & 0x8000u) ? -1.125f : -0.875f;
-    return d1q * fmaf(dx, static_cast<float>(sumi), sx * delta);
+    return (d1q * dx) * fmaf(static_cast<float>(sum_x), delta, static_cast<float>(sumi));
 }
 
 /* Plain IQ1_S: 64 threads/CTA (2 warps), LanesPerRow=8, 2 sequential rows/thread (16 rows/CTA). */
@@ -858,18 +858,18 @@ expert_iq1s_plain(const unsigned char *__restrict__ w_stack,
     float acc1 = 0.0f;
     for (int sb = 0; sb < n_sb; ++sb) {
         const unsigned char *act = x_base + static_cast<size_t>(sb * 8 + sub) * kXBlock;
-        const __half2 ds = __ldg(reinterpret_cast<const __half2 *>(act));
-        const float dx = __low2float(ds);
-        const float sx = __high2float(ds);
+        const float dx = half_at(act);
         const int *aq = reinterpret_cast<const int *>(act + 4);
         int a[8];
+        int sum_x = 0;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             a[i] = __ldg(&aq[i]);
+            sum_x = __dp4a(0x01010101, a[i], sum_x);
         }
         const size_t off = static_cast<size_t>(sb) * 50u;
-        acc0 += iq1s_win_dot<EvictFirst>(w0 + off, sub, grid_ptr, a, dx, sx);
-        acc1 += iq1s_win_dot<EvictFirst>(w1 + off, sub, grid_ptr, a, dx, sx);
+        acc0 += iq1s_win_dot<EvictFirst>(w0 + off, sub, grid_ptr, a, dx, sum_x);
+        acc1 += iq1s_win_dot<EvictFirst>(w1 + off, sub, grid_ptr, a, dx, sum_x);
     }
 
     finish_row2_lanes8(0xFFu << (group * 8), sub, acc0, acc1, yslot, row0, live1);
@@ -919,18 +919,18 @@ expert_iq1s_glu(const unsigned char *__restrict__ w_stack,
     float gate_acc = 0.0f;
     for (int sb = 0; sb < n_sb; ++sb) {
         const unsigned char *act = x_q8 + static_cast<size_t>(sb * 8 + sub) * kXBlock;
-        const __half2 ds = __ldg(reinterpret_cast<const __half2 *>(act));
-        const float dx = __low2float(ds);
-        const float sx = __high2float(ds);
+        const float dx = half_at(act);
         const int *aq = reinterpret_cast<const int *>(act + 4);
         int a[8];
+        int sum_x = 0;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             a[i] = __ldg(&aq[i]);
+            sum_x = __dp4a(0x01010101, a[i], sum_x);
         }
         const size_t off = static_cast<size_t>(sb) * 50u;
-        acc += iq1s_win_dot<EvictFirst>(w_row + off, sub, grid_ptr, a, dx, sx);
-        gate_acc += iq1s_win_dot<EvictFirst>(g_row + off, sub, grid_ptr, a, dx, sx);
+        acc += iq1s_win_dot<EvictFirst>(w_row + off, sub, grid_ptr, a, dx, sum_x);
+        gate_acc += iq1s_win_dot<EvictFirst>(g_row + off, sub, grid_ptr, a, dx, sum_x);
     }
 
     finish_row<8, true>(0xFFu << (group * 8), sub, acc, gate_acc, yslot, row);
