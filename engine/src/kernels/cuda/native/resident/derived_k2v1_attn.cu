@@ -1770,6 +1770,7 @@ __global__ void derived_k2v1_merge_k(MergeArgs a) {
 
 constexpr int kMaxExactSplits = 64;
 constexpr int kExactTileK = 8;
+static_assert(kExactTileK == kWarps, "exact-tail tile assumes 1 row per warp");
 
 struct ExactTailArgs {
     const float *q;
