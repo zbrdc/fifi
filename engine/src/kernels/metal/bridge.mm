@@ -567,6 +567,43 @@ int inference_metal_command_fill(void *held, void *buffer, size_t offset, size_t
     });
 }
 
+int inference_metal_command_copy(void *held, void *src_buffer, size_t src_offset,
+                                 void *dst_buffer, size_t dst_offset, size_t bytes) noexcept {
+    return guarded("command_copy", [&]() -> int {
+        FifiMetalCommand *cmd = (__bridge FifiMetalCommand *)held;
+        id<MTLBuffer> src = (__bridge id<MTLBuffer>)src_buffer;
+        id<MTLBuffer> dst = (__bridge id<MTLBuffer>)dst_buffer;
+        if (cmd == nil || cmd.buffer == nil || src == nil || dst == nil || bytes == 0) {
+            return kStatusInvalid;
+        }
+        if (src_offset > src.length || bytes > src.length - src_offset ||
+            dst_offset > dst.length || bytes > dst.length - dst_offset) {
+            return kStatusInvalid;
+        }
+        if (src == dst && src_offset < dst_offset + bytes && dst_offset < src_offset + bytes) {
+            set_error("command_copy", "overlapping ranges within one buffer");
+            return kStatusInvalid;
+        }
+        if (!is_open(cmd.buffer)) {
+            set_error("command_copy", "the command buffer is committed: it takes no copy");
+            return kStatusInvalid;
+        }
+        [cmd endCompute];
+        id<MTLBlitCommandEncoder> encoder = [cmd.buffer blitCommandEncoder];
+        if (encoder == nil) {
+            set_error("command_copy", "the command buffer gave no blit encoder");
+            return kStatusFailed;
+        }
+        [encoder copyFromBuffer:src
+                   sourceOffset:src_offset
+                       toBuffer:dst
+              destinationOffset:dst_offset
+                           size:bytes];
+        [encoder endEncoding];
+        return kStatusOk;
+    });
+}
+
 int inference_metal_command_commit(void *held) noexcept {
     return guarded("command_commit", [&]() -> int {
         FifiMetalCommand *cmd = (__bridge FifiMetalCommand *)held;

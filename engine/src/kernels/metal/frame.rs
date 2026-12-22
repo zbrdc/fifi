@@ -299,6 +299,54 @@ impl Frame {
         self.note([range.buffer().raw().pointer()], 1)
     }
 
+    /// Encodes a device-side blit copy of `src` into `dst` (non-overlapping, equal byte length)
+    /// into the frame, behind the work it encoded before.
+    pub(crate) fn copy(
+        &mut self,
+        src: &DeviceRange<'_>,
+        dst: &DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        if src.owner() != self.shared.id() || dst.owner() != self.shared.id() {
+            return Err(EngError::BadRequest(
+                "the copy needs source and destination ranges in the same Metal context".to_owned(),
+            ));
+        }
+        if src.bytes() == 0 || src.bytes() != dst.bytes() {
+            return Err(EngError::BadRequest(format!(
+                "the copy needs matching non-zero byte lengths (src={}, dst={})",
+                src.bytes(),
+                dst.bytes()
+            )));
+        }
+        let same_buf = src.buffer().raw().pointer() == dst.buffer().raw().pointer();
+        if same_buf
+            && src.offset() < dst.offset().saturating_add(dst.bytes())
+            && dst.offset() < src.offset().saturating_add(src.bytes())
+        {
+            return Err(EngError::BadRequest(
+                "the copy ranges overlap within one Metal buffer".to_owned(),
+            ));
+        }
+        ensure_usable(&TERMINAL)?;
+        let _guard = DispatchGuard::enter(&TERMINAL);
+        {
+            let open = self.open()?;
+            native::copy(
+                &open.command,
+                src.buffer().raw(),
+                src.offset(),
+                dst.buffer().raw(),
+                dst.offset(),
+                src.bytes(),
+            )
+            .map_err(launch_failure)?;
+        }
+        self.note(
+            [src.buffer().raw().pointer(), dst.buffer().raw().pointer()],
+            1,
+        )
+    }
+
     /// The open command buffer of the frame, made when the frame has none.
     fn open(&mut self) -> Result<&mut Open, EngError> {
         if self.open.is_none() {

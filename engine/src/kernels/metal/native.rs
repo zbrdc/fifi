@@ -164,6 +164,15 @@ unsafe extern "C" {
         offset: usize,
         bytes: usize,
     ) -> c_int;
+    #[link_name = "inference_metal_command_copy"]
+    fn bridge_command_copy(
+        command: *mut c_void,
+        src_buffer: *mut c_void,
+        src_offset: usize,
+        dst_buffer: *mut c_void,
+        dst_offset: usize,
+        bytes: usize,
+    ) -> c_int;
     #[link_name = "inference_metal_command_commit"]
     fn bridge_command_commit(command: *mut c_void) -> c_int;
     #[cfg(test)]
@@ -519,6 +528,41 @@ pub(super) fn fill(
         return Err(STATUS_INVALID);
     }
     let status = unsafe { bridge_command_fill(command.pointer, buffer.pointer, offset, bytes) };
+    if status != 0 {
+        return Err(status);
+    }
+    Ok(())
+}
+
+/// Encodes a device-side copy of `bytes` from `src[src_offset..]` to `dst[dst_offset..]` into the
+/// open command buffer, behind the work encoded before it, and ends the encoder.
+pub(super) fn copy(
+    command: &RawCommand,
+    src: &RawBuffer,
+    src_offset: usize,
+    dst: &RawBuffer,
+    dst_offset: usize,
+    bytes: usize,
+) -> Result<(), c_int> {
+    if bytes == 0 || !inside(src, src_offset, bytes) || !inside(dst, dst_offset, bytes) {
+        return Err(STATUS_INVALID);
+    }
+    if src.pointer == dst.pointer
+        && src_offset < dst_offset + bytes
+        && dst_offset < src_offset + bytes
+    {
+        return Err(STATUS_INVALID);
+    }
+    let status = unsafe {
+        bridge_command_copy(
+            command.pointer,
+            src.pointer,
+            src_offset,
+            dst.pointer,
+            dst_offset,
+            bytes,
+        )
+    };
     if status != 0 {
         return Err(status);
     }
