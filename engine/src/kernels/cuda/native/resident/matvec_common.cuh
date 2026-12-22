@@ -78,10 +78,38 @@ __device__ __forceinline__ uint32_t u32_align2_ldg(const unsigned char *p) {
 
 /* Streaming (evict-first) variants for one-shot unshared weight code payloads so dense/MoE
  * matvec sweeps do not evict hot activations or KV cache lines from L2. Warp-shared headers
- * and scales stay on normal/L1-cached loads. */
+ * and scales stay on normal/L1-cached loads.
+ *
+ * For 2-byte-aligned u16 weight loads on sm_80+, __ldcs sets L1::evict_first which evicts
+ * active 32 B sectors mid-block across strided Q5_0/Q8_0/Q4_0/IQ* blocks (measured -30% on
+ * Q8_0 GLU). Using ld.global.nc.L1::evict_last.L2::cache_hint.u16 keeps the sector resident
+ * in L1 for the remaining u16 loads in the block while still marking the line L2::evict_first. */
+__device__ __forceinline__ uint64_t l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t pol;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+#else
+    return 0ull;
+#endif
+}
+
+__device__ __forceinline__ uint16_t ld_u16_nc_l2ef(const uint16_t *p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint16_t v;
+    asm("ld.global.nc.L1::evict_last.L2::cache_hint.u16 %0, [%1], %2;"
+        : "=h"(v)
+        : "l"(p), "l"(l2_evict_first_policy()));
+    return v;
+#else
+    return __ldcs(p);
+#endif
+}
+
 __device__ __forceinline__ uint32_t u32_align2_ldcs(const unsigned char *p) {
     const uint16_t *q = reinterpret_cast<const uint16_t *>(p);
-    return static_cast<uint32_t>(__ldcs(&q[0])) | (static_cast<uint32_t>(__ldcs(&q[1])) << 16);
+    return static_cast<uint32_t>(ld_u16_nc_l2ef(&q[0])) |
+           (static_cast<uint32_t>(ld_u16_nc_l2ef(&q[1])) << 16);
 }
 
 __device__ __forceinline__ uint32_t u32_align2_opt(const unsigned char *p, bool evict_first) {
@@ -109,7 +137,7 @@ __device__ __forceinline__ uint4 ld_u4_ldg_opt(const uint4 *p, bool evict_first)
 }
 
 __device__ __forceinline__ uint16_t ld_u16_ldg_opt(const uint16_t *p, bool evict_first) {
-    return evict_first ? __ldcs(p) : __ldg(p);
+    return evict_first ? ld_u16_nc_l2ef(p) : __ldg(p);
 }
 
 /* Opt-in switch for L2 evict-first (__ldcs) on unshared resident matvec weight payloads.
