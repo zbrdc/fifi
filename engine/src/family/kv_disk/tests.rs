@@ -4850,3 +4850,201 @@ fn aborted_writer_with_sibling_dedup_still_syncs_objects() {
         assert_eq!(cache.shared.root.objects_sync_count(), obj_sync_after);
     });
 }
+
+/// Measures end-to-end striped `32 x 8 MiB` (`256 MiB`) `KvDisk` cold write, Slice BV verified-live
+/// dedup save, parallel `read_into_slice` (warm handle and reopened), sink `cache.read`, and
+/// post-reopen dedup save. Run explicitly with `--release -- --ignored --nocapture --test-threads=1`.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn striped_read_and_dedup_probe() {
+    const STRIPES: usize = 32;
+    let stripe = CHUNK_BYTES;
+    let total = STRIPES * stripe;
+    let dir = tempfile::tempdir().unwrap();
+    let root_dir = dir.path().join("kv");
+    let (mut cache, _) = KvDisk::open(&root_dir, 2 << 30, &load("striped-probe")).unwrap();
+    let env_buf = std::env::var(KV_DISK_BUFFERED_READ_VAR).unwrap_or_else(|_| "<unset>".into());
+    let allow_buf = resolve_buffered_read_for_entry(total as u64).unwrap();
+    eprintln!(
+        "config: stripes={STRIPES}x{}MiB total={}MiB finish_max={} read_max={} base_rings={} env_buf={env_buf} allow_buf={allow_buf}",
+        stripe >> 20,
+        total >> 20,
+        cache.shared.finish_max_workers,
+        cache.shared.read_max_workers,
+        cache.rings.len(),
+    );
+
+    let parts: Vec<Vec<u8>> = (0..STRIPES)
+        .map(|s| {
+            let mut v = vec![0u8; stripe];
+            let seed = (s as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_1234_5678;
+            for (i, w) in v.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let x = seed.wrapping_add((i as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                *w = (x ^ (x >> 30)).to_le_bytes();
+            }
+            v
+        })
+        .collect();
+    let lens: Vec<u64> = vec![stripe as u64; STRIPES];
+    let roles = vec![ObjectRole::Pages; STRIPES];
+    let layout = SlabLayout {
+        objects: (0..STRIPES)
+            .map(|s| {
+                vec![slab::Run {
+                    slab: s * stripe,
+                    bytes: stripe,
+                }]
+            })
+            .collect(),
+        roles: roles.clone(),
+    };
+
+    let push_parts = |cache: &mut KvDisk, key: &[u32]| -> (u64, u64, u64, f64) {
+        let sync0 = cache.shared.root.objects_sync_count();
+        let t = Instant::now();
+        let spec = WriteSpec {
+            tokens: key.to_vec(),
+            capture: Capture::Periodic,
+            object_bytes: lens.clone(),
+            object_roles: roles.clone(),
+            reused_objects: Vec::new(),
+        };
+        let job = cache.begin_write(spec).expect("begin_write must succeed");
+        for part in &parts {
+            let mut chunk = part.clone();
+            loop {
+                match cache.push(&job, chunk) {
+                    Push::Sent => break,
+                    Push::Full(back) => {
+                        chunk = back;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Push::Dead => panic!("the writer stopped"),
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let (bytes, written) = loop {
+            let mut found = None;
+            for event in cache.poll() {
+                match event {
+                    WriteEvent::Done {
+                        id,
+                        bytes,
+                        written_bytes,
+                        ..
+                    } if id == job.id() => {
+                        found = Some((bytes, written_bytes));
+                        break;
+                    }
+                    WriteEvent::Failed { id, reason } if id == job.id() => {
+                        panic!("save failed: {reason}");
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(pair) = found {
+                break pair;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for save");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        let sync_delta = cache.shared.root.objects_sync_count() - sync0;
+        (bytes, written, sync_delta, ms)
+    };
+
+    let k1 = tokens(11_000, 1);
+    let (b1, w1, s1, ms1) = push_parts(&mut cache, &k1);
+    eprintln!(
+        "cold_write: {ms1:.3} ms ({:.2} MB/s) bytes={b1} written={w1} obj_sync={s1}",
+        total as f64 / 1e3 / ms1
+    );
+
+    let k2 = tokens(11_100, 1);
+    let (b2, w2, s2, ms2) = push_parts(&mut cache, &k2);
+    let m2 = b2 - total as u64;
+    eprintln!(
+        "dup_write_live: {ms2:.3} ms ({:.2} MB/s) bytes={b2} written={w2} manifest={m2} obj_sync={s2}",
+        total as f64 / 1e3 / ms2
+    );
+    assert_eq!(w2, m2, "live duplicate save must write only manifest");
+    assert_eq!(s2, 0, "live duplicate save must skip sync_objects");
+
+    let prompt = extended(&k2, 3);
+    let cand = cache.lookup(&prompt).expect("entry must exist");
+    let mut dst = vec![0u8; total];
+    for round in 0..4 {
+        let t = Instant::now();
+        let stats = cache
+            .read_into_slice(&cand, &prompt, &layout, &mut dst)
+            .expect("read_into_slice must succeed");
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        if round == 0 {
+            for (s, part) in parts.iter().enumerate() {
+                assert_eq!(&dst[s * stripe..(s + 1) * stripe], part.as_slice());
+            }
+        }
+        eprintln!(
+            "read_into_slice warm {round}: {ms:.3} ms ({:.2} MB/s) inner_ms={:.3} rings={}",
+            stats.bytes as f64 / 1e3 / ms,
+            stats.ms,
+            stats.rings_used
+        );
+    }
+
+    for round in 0..3 {
+        let t = Instant::now();
+        let got = fetch(&mut cache, &prompt, &lens)
+            .expect("entry must exist")
+            .expect("fetch must succeed");
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        if round == 0 {
+            assert_eq!(got.len(), STRIPES);
+        }
+        eprintln!(
+            "fetch_sink warm {round}: {ms:.3} ms ({:.2} MB/s)",
+            total as f64 / 1e3 / ms
+        );
+    }
+
+    drop(cache);
+    let (mut cache, _) = KvDisk::open(&root_dir, 2 << 30, &load("striped-probe")).unwrap();
+    let allow_buf_reopen = resolve_buffered_read_for_entry(total as u64).unwrap();
+    eprintln!(
+        "reopen: finish_max={} read_max={} allow_buf={allow_buf_reopen}",
+        cache.shared.finish_max_workers, cache.shared.read_max_workers
+    );
+    let cand = cache.lookup(&prompt).expect("reopened entry must exist");
+    for round in 0..3 {
+        let t = Instant::now();
+        let stats = cache
+            .read_into_slice(&cand, &prompt, &layout, &mut dst)
+            .expect("reopened read_into_slice must succeed");
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        if round == 0 {
+            for (s, part) in parts.iter().enumerate() {
+                assert_eq!(&dst[s * stripe..(s + 1) * stripe], part.as_slice());
+            }
+        }
+        eprintln!(
+            "read_into_slice reopen {round}: {ms:.3} ms ({:.2} MB/s) inner_ms={:.3} rings={}",
+            stats.bytes as f64 / 1e3 / ms,
+            stats.ms,
+            stats.rings_used
+        );
+    }
+
+    let k3 = tokens(11_200, 1);
+    let (b3, w3, s3, ms3) = push_parts(&mut cache, &k3);
+    let m3 = b3 - total as u64;
+    eprintln!(
+        "dup_write_post_reopen: {ms3:.3} ms ({:.2} MB/s) bytes={b3} written={w3} manifest={m3} obj_sync={s3}",
+        total as f64 / 1e3 / ms3
+    );
+    assert_eq!(
+        w3, m3,
+        "post-reopen verified read must populate verified_live for dedup"
+    );
+    assert_eq!(s3, 0, "post-reopen duplicate save must skip sync_objects");
+}
