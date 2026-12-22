@@ -45,12 +45,6 @@ pub(crate) const METAL_FLINT_QUALIFIED_DEFAULT_CONTEXT_LIMIT: u32 = 131_072;
 /// Maximum native context limit admitted by the Flint GGUF native Metal serving launcher.
 pub(crate) const METAL_FLINT_MAX_CONTEXT_LIMIT: u32 = 262_144;
 
-/// Default context limit for the opt-in Muse Glimmer native Metal launcher.
-pub(crate) const METAL_MUSE_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
-
-/// Maximum native context limit admitted by the opt-in Muse Glimmer native Metal launcher.
-pub(crate) const METAL_MUSE_MAX_CONTEXT_LIMIT: u32 = 131_072;
-
 /// Default context limit when serving Qwen3.6 via native Metal without an explicit config value.
 /// 32,768 positions of FP16 KV across Qwen3.6's 10 attention layers take ~640 MiB.
 pub(crate) const METAL_Q36_DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
@@ -1280,126 +1274,6 @@ pub(crate) fn start_flint_entry(
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     check_flint_backend(context_limit)?;
     unreachable!("non-Metal flint GGUF start is rejected by check_flint_backend")
-}
-
-/// Validates that Muse Glimmer native Metal serving is available on this build and opted in.
-/// Native Metal qualification is pending on Apple Silicon, so `FIFI_MUSE_METAL=1` is required.
-pub(crate) fn check_muse_metal_backend(context_limit: Option<u32>) -> Result<(), EngError> {
-    let native_metal = cfg!(all(
-        feature = "native-metal",
-        target_os = "macos",
-        target_arch = "aarch64"
-    ));
-    if !native_metal {
-        return Err(EngError::BadRequest(
-            "engine config: Muse Glimmer 1.5 Metal serving requires --features native-metal on Apple Silicon".into(),
-        ));
-    }
-    let context = context_limit.unwrap_or(METAL_MUSE_DEFAULT_CONTEXT_LIMIT);
-    if !(2..=METAL_MUSE_MAX_CONTEXT_LIMIT).contains(&context) {
-        return Err(EngError::BadRequest(format!(
-            "engine config: Muse Glimmer Metal context_limit must be between 2 and {METAL_MUSE_MAX_CONTEXT_LIMIT}, found {context}"
-        )));
-    }
-    match std::env::var("FIFI_MUSE_METAL").ok().as_deref().map(str::trim) {
-        Some("1") => Ok(()),
-        Some("0") => Err(EngError::BadRequest(
-            "engine config: Muse Glimmer 1.5 native Metal serving disabled by FIFI_MUSE_METAL=0".into(),
-        )),
-        None | Some("") => Err(EngError::BadRequest(
-            "engine config: Muse Glimmer 1.5 native Metal serving requires FIFI_MUSE_METAL=1 until Mac qualification completes".into(),
-        )),
-        Some(other) => Err(EngError::BadRequest(format!(
-            "engine config: FIFI_MUSE_METAL must be 0 or 1, got {other:?}"
-        ))),
-    }
-}
-
-/// Starts a Muse Glimmer 1.5 GGUF engine on native Metal (`MetalStepRunner` + shared
-/// `SerialDecode` with optional prefix reuse and NVMe persistence).
-#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn start_muse_entry(
-    model_dir: &Path,
-    tokenizer_dir: &Path,
-    context_limit: Option<u32>,
-    prefix_reuse: bool,
-    kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
-    ready_note: ReadyNote,
-) -> Result<(Engine, TokenizerBundle, u32), EngError> {
-    use super::metal_runner::MetalStepRunner;
-    use crate::family::engine_announce::spawn_planned_engine;
-    use crate::family::executor::KEPT_LIMITS;
-    use crate::family::session::DecodeSession;
-
-    check_muse_metal_backend(context_limit)?;
-    let gguf_path = select_gguf_for_arch(
-        model_dir,
-        crate::family::muse_glimmer::ARCH,
-        "Muse Glimmer Metal model",
-    )?;
-    let context_limit = context_limit.unwrap_or(METAL_MUSE_DEFAULT_CONTEXT_LIMIT);
-    let env_chunk = std::env::var("FIFI_METAL_PREFILL_CHUNK").ok();
-    let (max_chunk, chunk_source) =
-        resolve_metal_prefill_chunk(env_chunk.as_deref(), None, context_limit)?;
-    let bundle =
-        TokenizerBundle::load_observed_for(tokenizer_dir, crate::family::MUSE_GLIMMER_PROTOCOL)?;
-    let text_identity = *bundle.identity();
-    let eos = bundle.eos_token_ids().to_vec();
-    let sampler_vocab = usize::try_from(bundle.vocab_size())
-        .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".to_owned()))?;
-    let reuse_limits = prefix_reuse.then_some(KEPT_LIMITS);
-    let cache_rows = (context_limit as usize).saturating_add(1);
-    let gguf_for_worker = gguf_path.clone();
-    let (engine, context_limit) = spawn_planned_engine(
-        max_chunk,
-        ready_note,
-        "muse_glimmer metal",
-        move |stages, announce| {
-            stages.begin("opening Muse Glimmer Metal GGUF");
-            let t0 = Instant::now();
-            let runner = MetalStepRunner::open_gguf_muse(&gguf_for_worker, cache_rows, max_chunk)?;
-            stages.begin("warming Metal pipelines");
-            let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
-                runner,
-                eos,
-                sampler_vocab,
-                context_limit,
-                max_chunk,
-                reuse_limits,
-                MetalDiskTierSpec {
-                    label: "muse_glimmer metal",
-                    family_dir: "muse_glimmer",
-                    adapter: "muse_glimmer.metal",
-                    kv_cache: kv_cache.as_ref(),
-                    text_identity: &text_identity,
-                    numeric_path: format!("metal;kv=f16;prefill={max_chunk}"),
-                    default_on: false,
-                },
-            )?;
-            let load_s = t0.elapsed().as_secs_f64();
-            eprintln!(
-                "muse_glimmer metal: loaded {} in {load_s:.2}s (selection=FIFI_MUSE_METAL=1, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
-                gguf_for_worker.display(),
-                live_bytes as f64 / (1024.0 * 1024.0),
-            );
-            announce(context_limit);
-            Ok((exec, DecodeSession::default()))
-        },
-    )?;
-    Ok((engine, bundle, context_limit))
-}
-
-#[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
-pub(crate) fn start_muse_entry(
-    _model_dir: &Path,
-    _tokenizer_dir: &Path,
-    context_limit: Option<u32>,
-    _prefix_reuse: bool,
-    _kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
-    _ready_note: ReadyNote,
-) -> Result<(Engine, TokenizerBundle, u32), EngError> {
-    check_muse_metal_backend(context_limit)?;
-    unreachable!("non-Metal Muse Glimmer start is rejected by check_muse_metal_backend")
 }
 
 /// Starts an Inkling 2 Mini safetensors engine on native Metal (`CpuForward::enable_metal` +

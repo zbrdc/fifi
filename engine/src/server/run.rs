@@ -882,7 +882,9 @@ fn check_family_backend(config: &EngineConfig) -> Result<(), EngError> {
             }
             #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
             {
-                crate::family::step::metal_serve::check_muse_metal_backend(config.context_limit)
+                crate::family::muse_glimmer::metal_serve::check_muse_metal_backend(
+                    config.context_limit,
+                )
             }
             #[cfg(not(any(
                 all(feature = "native-cuda", target_os = "linux"),
@@ -1108,14 +1110,15 @@ fn start_muse_glimmer(
             .map(|opts| opts.checked().map_err(EngError::BadRequest))
             .transpose()?;
         let kv_disk = kv_cache.is_some();
-        let (engine, bundle, context_limit) = crate::family::step::metal_serve::start_muse_entry(
-            &config.model_dir,
-            &config.tokenizer_dir,
-            config.context_limit,
-            prefix_reuse,
-            kv_cache,
-            ready_note,
-        )?;
+        let (engine, bundle, context_limit) =
+            crate::family::muse_glimmer::metal_serve::start_muse_entry(
+                &config.model_dir,
+                &config.tokenizer_dir,
+                config.context_limit,
+                prefix_reuse,
+                kv_cache,
+                ready_note,
+            )?;
         let effective = shared_served_effective(
             "metal",
             crate::capability::effective::Origin::Derived,
