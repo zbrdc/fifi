@@ -595,8 +595,16 @@ impl HostStoreDisk {
         out: &mut Vec<crate::sched::slo::PrefixCatalogEntry>,
         max_positions: usize,
     ) {
-        for (key, bytes) in self.verified_catalog_entries(max_positions) {
-            if out.iter().any(|ram| ram.key.as_ref() == key.as_ref()) {
+        let disk_entries = self.verified_catalog_entries(max_positions);
+        if disk_entries.is_empty() {
+            return;
+        }
+        let mut seen: std::collections::HashSet<std::sync::Arc<[u32]>> = out
+            .iter()
+            .map(|ram| std::sync::Arc::clone(&ram.key))
+            .collect();
+        for (key, bytes) in disk_entries {
+            if !seen.insert(std::sync::Arc::clone(&key)) {
                 continue;
             }
             let nvme_ms = self.estimate_read_ms(bytes);

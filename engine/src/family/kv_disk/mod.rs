@@ -4683,6 +4683,32 @@ impl KvDisk {
         out
     }
 
+    fn validate_reused_objects(root: &DiskRoot, spec: &WriteSpec) -> Result<Vec<H64>, WriteSkip> {
+        let mut reused_pinned: Vec<H64> = Vec::new();
+        let mut checked_deps: std::collections::HashMap<[u8; 32], Option<u64>> =
+            std::collections::HashMap::new();
+        for (idx, maybe_dep) in spec.reused_objects.iter().enumerate() {
+            if let Some(dep) = maybe_dep {
+                if !matches!(spec.object_roles[idx], ObjectRole::PageChunk { .. })
+                    || dep.file_bytes != spec.object_bytes[idx]
+                {
+                    return Err(WriteSkip::Invalid);
+                }
+                let actual = *checked_deps.entry(dep.id.0).or_insert_with(|| {
+                    std::fs::metadata(root.object_path(&dep.id))
+                        .ok()
+                        .filter(|m| m.is_file())
+                        .map(|m| m.len())
+                });
+                if actual != Some(dep.file_bytes) {
+                    return Err(WriteSkip::Invalid);
+                }
+                reused_pinned.push(dep.id);
+            }
+        }
+        Ok(reused_pinned)
+    }
+
     /// Starts a save, or says why it is not worth one. The entry's bytes are reserved against the
     /// quota first, evicting the least recently used entries to make room.
     pub(crate) fn begin_write(&mut self, spec: WriteSpec) -> Result<WriteJob, WriteSkip> {
@@ -4737,23 +4763,7 @@ impl KvDisk {
         }
         // Fail closed on any reused dependency that is wrong-sized, missing on disk, or attached
         // to non-PageChunk fixed state.
-        let mut reused_pinned: Vec<H64> = Vec::new();
-        for (idx, maybe_dep) in spec.reused_objects.iter().enumerate() {
-            if let Some(dep) = maybe_dep {
-                if !matches!(spec.object_roles[idx], ObjectRole::PageChunk { .. })
-                    || dep.file_bytes != spec.object_bytes[idx]
-                {
-                    return Err(WriteSkip::Invalid);
-                }
-                let ok = std::fs::metadata(self.shared.root.object_path(&dep.id))
-                    .map(|m| m.is_file() && m.len() == dep.file_bytes)
-                    .unwrap_or(false);
-                if !ok {
-                    return Err(WriteSkip::Invalid);
-                }
-                reused_pinned.push(dep.id);
-            }
-        }
+        let reused_pinned = Self::validate_reused_objects(&self.shared.root, &spec)?;
         if (spec.positions() as usize) < MIN_POSITIONS {
             return Err(WriteSkip::Short);
         }
