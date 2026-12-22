@@ -15,7 +15,7 @@ use super::ffn;
 use super::moe;
 #[cfg(feature = "native-cuda")]
 use super::rows::raw;
-use super::rows::{DefaultDevice, Device, Map, Norm, StepIo, q8};
+use super::rows::{DefaultDevice, Device, Map, Norm, Rows, StepIo, q8};
 use super::scratch::Core;
 use super::site;
 #[cfg(feature = "native-cuda")]
