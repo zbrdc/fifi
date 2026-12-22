@@ -219,8 +219,8 @@ pub(crate) const fn resolve_cuda_hardware_class(integrated: Option<bool>) -> Har
 
 /// Resolves `(HardwareClass, Option<pci_bus_id>)` for an active serving CUDA context through
 /// [`MemoryTopologyClass::from_cuda_integrated`](crate::family::hardware_capability::MemoryTopologyClass::from_cuda_integrated)
-/// and the context's cached `cudaDevAttrIntegrated` attribute (without switching active devices
-/// or latching the backend).
+/// and the context's cached `cudaDevAttrIntegrated` attribute, which is queried once on first use
+/// (without switching active devices or latching the backend).
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) fn cuda_hardware_profile_for_context(
     ctx: &crate::kernels::cuda::CudaContext,

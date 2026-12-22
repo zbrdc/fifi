@@ -113,7 +113,8 @@ pub(crate) mod page_io_block {
 }
 
 // The arena planner is pure host arithmetic: it is compiled for tests on any
-// host and for the CUDA tree, which plans its device arena with it.
+// host and for the CUDA tree, which plans its device arena with it. A device
+// tree that plans with it adds its own gate here.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) mod arena;
 

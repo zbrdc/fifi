@@ -71,9 +71,10 @@ pub(crate) mod set_pool;
 #[cfg(test)]
 mod testkit;
 
-/// The planner lives in [`crate::kernels::arena`]; this alias keeps the
-/// `kernels::cuda::arena` paths of the resident step resolving.
-pub(crate) use crate::kernels::arena;
+/// The planner lives in [`crate::kernels::arena`]; this alias keeps the in-tree
+/// `kernels::cuda::arena` paths of the resident step resolving, so the move
+/// touches no call site.
+use crate::kernels::arena;
 
 #[allow(
     unused_imports,

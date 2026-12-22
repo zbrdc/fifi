@@ -19,7 +19,7 @@ use crate::EngError;
 /// that alignment in the allocation. The definition lives in
 /// [`crate::kernels`] because host-side planning (the Flint EXL3 pack
 /// placement) places with the same rule without a device; re-exported
-/// here so the historical `kernels::cuda::ARENA_ALIGN` path keeps
+/// here so the historical `kernels::cuda::arena::ARENA_ALIGN` path keeps
 /// resolving.
 pub(crate) use crate::kernels::ARENA_ALIGN;
 
