@@ -2963,8 +2963,8 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
           const float m_new = fmax(m_prev, m_tile);
           const float alpha = (m_prev == -INFINITY)
                                   ? 0.0f
-                                  : ((m_new == m_prev) ? 1.0f : precise::exp(m_prev - m_new));
-          const float pj = precise::exp(lval - m_new);
+                                  : ((m_new == m_prev) ? 1.0f : exp2((m_prev - m_new) * 1.4426950408889634f));
+          const float pj = exp2((lval - m_new) * 1.4426950408889634f);
           const float pgj = pj * sm.gain_sh[lane];
           const half pgh = half(pgj);
           if (!isfinite(float(pgh))) bad = 1;
@@ -3010,12 +3010,7 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
           *(threadgroup half4 *)(&sm.kv_h[rr][c_base + 4u]) = h1;
         }
       }
-      if (tg_any_bad(bad, warp, lane, sm.bad_lanes)) {
-        if (tid == 0u) {
-          atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
-        }
-        return;
-      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
 
       if (has_o) {
         const float a0 = sm.alpha_s[r_warp + my_r0];
@@ -3052,6 +3047,13 @@ kernel void derived_k2v1_attn_prefill_qt16_d128(
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    // Phase 2a: fail closed on any bad KV/score/weight before writing outputs.
+    if (tg_any_bad(bad, warp, lane, sm.bad_lanes)) {
+      if (tid == 0u) {
+        atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+      }
+      return;
+    }
     // Phase 2a: store o_acc to sm.o_sh, merge page (m_cur, l_cur) into global out_m/out_l, and
     // compute shifted_v in wk_f (reusing sm.kv_h).
 #pragma unroll
@@ -3597,8 +3599,8 @@ kernel void derived_k2v1_attn_prefill_qt16_d256(
           const float m_new = fmax(m_prev, m_tile);
           const float alpha = (m_prev == -INFINITY)
                                   ? 0.0f
-                                  : ((m_new == m_prev) ? 1.0f : precise::exp(m_prev - m_new));
-          const float pj = (in_k && m_new > -INFINITY) ? precise::exp(lval - m_new) : 0.0f;
+                                  : ((m_new == m_prev) ? 1.0f : exp2((m_prev - m_new) * 1.4426950408889634f));
+          const float pj = (in_k && m_new > -INFINITY) ? exp2((lval - m_new) * 1.4426950408889634f) : 0.0f;
           const float pgj = in_k ? (pj * sm.gain_sh[lane]) : 0.0f;
           const half pgh = half(pgj);
           if (in_k && !isfinite(float(pgh))) bad = 1;
@@ -3648,12 +3650,7 @@ kernel void derived_k2v1_attn_prefill_qt16_d256(
           *(threadgroup half4 *)(&sm.kv_h[rr][c_base + 4u]) = h1;
         }
       }
-      if (tg_any_bad(bad, warp, lane, sm.bad_lanes)) {
-        if (tid == 0u) {
-          atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
-        }
-        return;
-      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
 
       if (has_o) {
         const float a0 = sm.alpha_s[o_r + my_r0];
@@ -3683,6 +3680,13 @@ kernel void derived_k2v1_attn_prefill_qt16_d256(
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
+    // Phase 2a: fail closed on any bad KV/score/weight before writing outputs.
+    if (tg_any_bad(bad, warp, lane, sm.bad_lanes)) {
+      if (tid == 0u) {
+        atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+      }
+      return;
+    }
     // Phase 2a: store o_acc into main_f (p_sh is dead), merge (m_cur, l_cur), transform in place.
 #pragma unroll
     for (uint jt = 0u; jt < kDTiles; ++jt) {
@@ -4555,18 +4559,7 @@ kernel void derived_exact_tail_prefill_qt16_d128(
     load_exact_tail_tile_h4(k_cache, sink_k, kv_stride, head_off, p.cache_rows, p.ring_mode,
                             sink_end, tail_start, e_base, min_n_exact, max_n_exact, sm.kv_h, tid,
                             bad);
-    if (tg_any_bad(bad, warp, lane, sm.bad_lanes)) {
-      if (tid == 0u) {
-        atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
-        for (uint t = 0u; t < q_cnt; ++t) {
-          const size_t ml_idx =
-              (size_t(sm.q_row_sh[t]) * size_t(H) + size_t(kvh)) * size_t(G) + size_t(sm.g_sh[t]);
-          out_m[ml_idx] = NAN;
-          out_l[ml_idx] = 0.0f;
-        }
-      }
-      return;
-    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // S[16][32] = Q[16][128] @ K[32][128]^T across all 8 simdgroups.
     simdgroup_float8x8 S = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -4596,8 +4589,8 @@ kernel void derived_exact_tail_prefill_qt16_d128(
         const float new_m = fmax(old_m, bmax);
         const float alpha = (old_m == -INFINITY)
                                 ? 0.0f
-                                : ((new_m == old_m) ? 1.0f : precise::exp(old_m - new_m));
-        const float pv = (valid && new_m > -INFINITY) ? precise::exp(sv - new_m) : 0.0f;
+                                : ((new_m == old_m) ? 1.0f : exp2((old_m - new_m) * 1.4426950408889634f));
+        const float pv = (valid && new_m > -INFINITY) ? exp2((sv - new_m) * 1.4426950408889634f) : 0.0f;
         sm.p_sh[t][lane] = half(pv);
         const float l_tile = simd_sum(pv);
         if (lane == 0u) {
@@ -4617,18 +4610,7 @@ kernel void derived_exact_tail_prefill_qt16_d128(
     load_exact_tail_tile_h4(v_cache, sink_v, kv_stride, head_off, p.cache_rows, p.ring_mode,
                             sink_end, tail_start, e_base, min_n_exact, max_n_exact, sm.kv_h, tid,
                             bad);
-    if (tg_any_bad(bad, warp, lane, sm.bad_lanes)) {
-      if (tid == 0u) {
-        atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
-        for (uint t = 0u; t < q_cnt; ++t) {
-          const size_t ml_idx =
-              (size_t(sm.q_row_sh[t]) * size_t(H) + size_t(kvh)) * size_t(G) + size_t(sm.g_sh[t]);
-          out_m[ml_idx] = NAN;
-          out_l[ml_idx] = 0.0f;
-        }
-      }
-      return;
-    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (has_o) {
       const float a0 = sm.alpha_s[r_warp + my_r0];
@@ -4966,18 +4948,7 @@ kernel void derived_exact_tail_prefill_qt16_d256(
     load_exact_tail_tile_d256_h4(k_cache, sink_k, kv_stride, head_off, p.cache_rows, p.ring_mode,
                                  sink_end, tail_start, e_base, min_n_exact, max_n_exact, sm.kv_h,
                                  tid, bad);
-    if (tg_any_bad(bad, warp, lane, sm.bad_lanes)) {
-      if (tid == 0u) {
-        atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
-        for (uint t = 0u; t < q_cnt; ++t) {
-          const size_t ml_idx =
-              (size_t(sm.q_row_sh[t]) * size_t(H) + size_t(kvh)) * size_t(G) + size_t(sm.g_sh[t]);
-          out_m[ml_idx] = NAN;
-          out_l[ml_idx] = 0.0f;
-        }
-      }
-      return;
-    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // S_split[16][16] = Q[16][128] @ K[16][128]^T across all 8 simdgroups.
     simdgroup_float8x8 S = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -5008,8 +4979,8 @@ kernel void derived_exact_tail_prefill_qt16_d256(
         const float new_m = fmax(old_m, bmax);
         const float alpha = (old_m == -INFINITY)
                                 ? 0.0f
-                                : ((new_m == old_m) ? 1.0f : precise::exp(old_m - new_m));
-        const float pv = (valid && new_m > -INFINITY) ? precise::exp(sv - new_m) : 0.0f;
+                                : ((new_m == old_m) ? 1.0f : exp2((old_m - new_m) * 1.4426950408889634f));
+        const float pv = (valid && new_m > -INFINITY) ? exp2((sv - new_m) * 1.4426950408889634f) : 0.0f;
         if (in_k) {
           sm.p_sh[t][lane] = half(pv);
         }
@@ -5033,18 +5004,7 @@ kernel void derived_exact_tail_prefill_qt16_d256(
     load_exact_tail_tile_d256_h4(v_cache, sink_v, kv_stride, head_off, p.cache_rows, p.ring_mode,
                                  sink_end, tail_start, e_base, min_n_exact, max_n_exact, sm.kv_h,
                                  tid, bad);
-    if (tg_any_bad(bad, warp, lane, sm.bad_lanes)) {
-      if (tid == 0u) {
-        atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
-        for (uint t = 0u; t < q_cnt; ++t) {
-          const size_t ml_idx =
-              (size_t(sm.q_row_sh[t]) * size_t(H) + size_t(kvh)) * size_t(G) + size_t(sm.g_sh[t]);
-          out_m[ml_idx] = NAN;
-          out_l[ml_idx] = 0.0f;
-        }
-      }
-      return;
-    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (has_o) {
       const float a0 = sm.alpha_s[o_r + my_r0];
