@@ -165,12 +165,107 @@ pub(crate) fn crc32c_resume(state: u32, bytes: &[u8]) -> u32 {
     crc32c_sw_resume(state, bytes)
 }
 
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const CRC32C_ILP_BLOCK: usize = 4096;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+const CRC32C_ILP_SUPERBLOCK: usize = CRC32C_ILP_BLOCK * 3;
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn crc32c_gf2_mat_vec(mat: &[u32; 32], mut vec: u32) -> u32 {
+    let mut sum = 0u32;
+    let mut i = 0;
+    while vec != 0 {
+        if vec & 1 != 0 {
+            sum ^= mat[i];
+        }
+        vec >>= 1;
+        i += 1;
+    }
+    sum
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn crc32c_gf2_mat_sq(sq: &mut [u32; 32], mat: &[u32; 32]) {
+    for (n, slot) in sq.iter_mut().enumerate() {
+        *slot = crc32c_gf2_mat_vec(mat, mat[n]);
+    }
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+fn crc32c_shift_ops() -> &'static ([u32; 32], [u32; 32]) {
+    static OPS: std::sync::OnceLock<([u32; 32], [u32; 32])> = std::sync::OnceLock::new();
+    OPS.get_or_init(|| {
+        let build = |len: usize| -> [u32; 32] {
+            let mut odd = [0u32; 32];
+            odd[0] = 0x82f6_3b78;
+            for (i, slot) in odd[1..].iter_mut().enumerate() {
+                *slot = 1u32 << i;
+            }
+            let mut even = [0u32; 32];
+            crc32c_gf2_mat_sq(&mut even, &odd);
+            crc32c_gf2_mat_sq(&mut odd, &even);
+            let mut res = [0u32; 32];
+            for (i, slot) in res.iter_mut().enumerate() {
+                *slot = 1u32 << i;
+            }
+            let mut n = len;
+            loop {
+                crc32c_gf2_mat_sq(&mut even, &odd);
+                if n & 1 != 0 {
+                    let mut next = [0u32; 32];
+                    for (i, slot) in next.iter_mut().enumerate() {
+                        *slot = crc32c_gf2_mat_vec(&even, res[i]);
+                    }
+                    res = next;
+                }
+                n >>= 1;
+                if n == 0 {
+                    break;
+                }
+                crc32c_gf2_mat_sq(&mut odd, &even);
+                if n & 1 != 0 {
+                    let mut next = [0u32; 32];
+                    for (i, slot) in next.iter_mut().enumerate() {
+                        *slot = crc32c_gf2_mat_vec(&odd, res[i]);
+                    }
+                    res = next;
+                }
+                n >>= 1;
+                if n == 0 {
+                    break;
+                }
+            }
+            res
+        };
+        (build(CRC32C_ILP_BLOCK), build(CRC32C_ILP_BLOCK * 2))
+    })
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "crc")]
 #[allow(unsafe_code, reason = "runtime-detected ARMv8 CRC32C intrinsics")]
 unsafe fn crc32c_aarch64_resume(mut crc: u32, bytes: &[u8]) -> u32 {
     use std::arch::aarch64::{__crc32cb, __crc32cd};
-    let (chunks, remainder) = bytes.as_chunks::<8>();
+    let mut off = 0usize;
+    if bytes.len() >= CRC32C_ILP_SUPERBLOCK {
+        let (op1, op2) = crc32c_shift_ops();
+        while off + CRC32C_ILP_SUPERBLOCK <= bytes.len() {
+            let (ca, _) = bytes[off..off + CRC32C_ILP_BLOCK].as_chunks::<8>();
+            let (cb, _) =
+                bytes[off + CRC32C_ILP_BLOCK..off + CRC32C_ILP_BLOCK * 2].as_chunks::<8>();
+            let (cc, _) =
+                bytes[off + CRC32C_ILP_BLOCK * 2..off + CRC32C_ILP_SUPERBLOCK].as_chunks::<8>();
+            let (mut c0, mut c1, mut c2) = (crc, 0u32, 0u32);
+            for i in 0..(CRC32C_ILP_BLOCK / 8) {
+                c0 = __crc32cd(c0, u64::from_le_bytes(ca[i]));
+                c1 = __crc32cd(c1, u64::from_le_bytes(cb[i]));
+                c2 = __crc32cd(c2, u64::from_le_bytes(cc[i]));
+            }
+            crc = crc32c_gf2_mat_vec(op2, c0) ^ crc32c_gf2_mat_vec(op1, c1) ^ c2;
+            off += CRC32C_ILP_SUPERBLOCK;
+        }
+    }
+    let (chunks, remainder) = bytes[off..].as_chunks::<8>();
     for chunk in chunks {
         crc = __crc32cd(crc, u64::from_le_bytes(*chunk));
     }
@@ -188,7 +283,26 @@ unsafe fn crc32c_aarch64_resume(mut crc: u32, bytes: &[u8]) -> u32 {
 )]
 unsafe fn crc32c_x86_64_resume(mut crc: u32, bytes: &[u8]) -> u32 {
     use std::arch::x86_64::{_mm_crc32_u8, _mm_crc32_u64};
-    let (chunks, remainder) = bytes.as_chunks::<8>();
+    let mut off = 0usize;
+    if bytes.len() >= CRC32C_ILP_SUPERBLOCK {
+        let (op1, op2) = crc32c_shift_ops();
+        while off + CRC32C_ILP_SUPERBLOCK <= bytes.len() {
+            let (ca, _) = bytes[off..off + CRC32C_ILP_BLOCK].as_chunks::<8>();
+            let (cb, _) =
+                bytes[off + CRC32C_ILP_BLOCK..off + CRC32C_ILP_BLOCK * 2].as_chunks::<8>();
+            let (cc, _) =
+                bytes[off + CRC32C_ILP_BLOCK * 2..off + CRC32C_ILP_SUPERBLOCK].as_chunks::<8>();
+            let (mut c0, mut c1, mut c2) = (crc, 0u32, 0u32);
+            for i in 0..(CRC32C_ILP_BLOCK / 8) {
+                c0 = _mm_crc32_u64(u64::from(c0), u64::from_le_bytes(ca[i])) as u32;
+                c1 = _mm_crc32_u64(u64::from(c1), u64::from_le_bytes(cb[i])) as u32;
+                c2 = _mm_crc32_u64(u64::from(c2), u64::from_le_bytes(cc[i])) as u32;
+            }
+            crc = crc32c_gf2_mat_vec(op2, c0) ^ crc32c_gf2_mat_vec(op1, c1) ^ c2;
+            off += CRC32C_ILP_SUPERBLOCK;
+        }
+    }
+    let (chunks, remainder) = bytes[off..].as_chunks::<8>();
     for chunk in chunks {
         crc = _mm_crc32_u64(u64::from(crc), u64::from_le_bytes(*chunk)) as u32;
     }
@@ -249,7 +363,10 @@ mod tests {
         assert_eq!(crc32c(&[]), 0);
         assert_eq!(crc32c(&[0, 0, 0, 0]), 0x4867_4bc7);
         assert_eq!(crc32c(b"123456789"), 0xe306_9283);
-        let sizes = [0usize, 1, 7, 8, 9, 15, 16, 63, 64, 1025, 139_264];
+        let sizes = [
+            0usize, 1, 7, 8, 9, 15, 16, 63, 64, 1025, 12_287, 12_288, 12_289, 24_576, 36_865,
+            139_264,
+        ];
         for size in sizes {
             let data: Vec<u8> = (0..size).map(|i| ((i * 37 + 13) & 0xFF) as u8).collect();
             let expected = crc32c_sw_resume(0xffff_ffff, &data);
