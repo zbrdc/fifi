@@ -284,20 +284,23 @@ impl CpuForward {
         })
     }
 
+    fn resident_draw_eligible(&self) -> bool {
+        Switch::ResidentToken.on()
+            && !self.draft_window_enabled()
+            && self.taps.is_empty()
+            && self
+                .gguf_weights()
+                .and_then(|w| w.cuda())
+                .is_some_and(|c| !c.has_evicted_experts())
+    }
+
     pub(in crate::family::inkling::inkling2) fn masked_resident_token(
         &mut self,
         id: u32,
         vocab: usize,
         sampler: &mut crate::family::sampler::Sampler,
     ) -> Result<Option<u32>, EngError> {
-        if !Switch::ResidentToken.on()
-            || self.draft_window_enabled()
-            || !self.taps.is_empty()
-            || self
-                .gguf_weights()
-                .and_then(|w| w.cuda())
-                .is_none_or(|c| c.has_evicted_experts())
-        {
+        if !self.resident_draw_eligible() {
             return Ok(None);
         }
         crate::family::decode_step::draw::try_draw_masked_opt(sampler, vocab, |mask, s| {
@@ -307,6 +310,28 @@ impl CpuForward {
                     &ws.stream,
                     ws.logits.device(&ws.journal)?,
                     mask,
+                    s,
+                    vocab,
+                )
+            })
+        })
+    }
+
+    pub(in crate::family::inkling::inkling2) fn shortlist_resident_token(
+        &mut self,
+        id: u32,
+        vocab: usize,
+        sampler: &mut crate::family::sampler::Sampler,
+    ) -> Result<Option<u32>, EngError> {
+        if !self.resident_draw_eligible() {
+            return Ok(None);
+        }
+        crate::family::decode_step::draw::try_draw_shortlist_opt(sampler, |s| {
+            self.run_resident_mode(id, vocab, None, |ws, ctx| {
+                ws.masked.draw_shortlist_range(
+                    ctx,
+                    &ws.stream,
+                    ws.logits.device(&ws.journal)?,
                     s,
                     vocab,
                 )

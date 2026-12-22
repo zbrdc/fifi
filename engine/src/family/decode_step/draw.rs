@@ -7,7 +7,9 @@
 
 use crate::EngError;
 use crate::family::sampler::{Sampler, SamplingParams};
-use crate::family::step::tail::sample_shortlist_masked_range;
+use crate::family::step::tail::{
+    can_shortlist_sample, sample_shortlist_masked_range, sample_shortlist_range,
+};
 use crate::kernels::cuda::resident::logit_mask::plan_geometry;
 use crate::kernels::cuda::resident::sample::{
     SampleCall, SampleParams, SampleShortlistCall, ShortlistDraw,
@@ -115,6 +117,19 @@ pub(crate) fn try_draw_masked_opt(
     Ok(Some(drawn))
 }
 
+/// Runs `draw` via the unmasked device shortlist (176–240 B readback) when `sampler` is
+/// unconstrained and eligible for [`can_shortlist_sample`]. Returns `Ok(None)` without invoking
+/// `draw` when ineligible or when the device path declines.
+pub(crate) fn try_draw_shortlist_opt(
+    sampler: &mut Sampler,
+    draw: impl FnOnce(&mut Sampler) -> Result<Option<u32>, EngError>,
+) -> Result<Option<u32>, EngError> {
+    if sampler.is_constrained() || !can_shortlist_sample(sampler) {
+        return Ok(None);
+    }
+    draw(sampler)
+}
+
 /// Lazily allocated `(shortlist_mass_scratch, bitmask)` buffers for constrained/JSON GPU sampling
 /// (`0 B` VRAM allocated when unconstrained; reused across subsequent tokens).
 #[derive(Default)]
@@ -127,6 +142,40 @@ impl LazyMaskedDraw {
     #[cfg(test)]
     pub(crate) fn is_allocated(&self) -> bool {
         self.scratch.borrow().is_some() && self.mask.borrow().is_some()
+    }
+
+    fn ensure_scratch(&self, ctx: &CudaContext) -> Result<(), EngError> {
+        let mut scratch_slot = self.scratch.borrow_mut();
+        if scratch_slot.is_none() {
+            *scratch_slot = Some(ctx.allocate(shortlist::MASS_SCRATCH_BYTES)?);
+        }
+        Ok(())
+    }
+
+    /// Draws one unconstrained token from a pre-sliced device logits range via
+    /// [`sample_shortlist_range`], lazily allocating only the constant-size mass scratch (`0 B`
+    /// bitmask VRAM allocated).
+    pub(crate) fn draw_shortlist_range(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        logits: DeviceRange<'_>,
+        sampler: &mut Sampler,
+        sampler_vocab: usize,
+    ) -> Result<u32, EngError> {
+        self.ensure_scratch(ctx)?;
+        let scratch_slot = self.scratch.borrow();
+        let scratch = scratch_slot
+            .as_ref()
+            .expect("shortlist scratch initialized");
+        sample_shortlist_range(
+            ctx,
+            stream,
+            logits,
+            scratch.range(0, shortlist::MASS_SCRATCH_BYTES)?,
+            sampler,
+            sampler_vocab,
+        )
     }
 
     /// Draws one grammar-masked token from a pre-sliced device logits range via
@@ -142,10 +191,8 @@ impl LazyMaskedDraw {
         sampler_vocab: usize,
     ) -> Result<u32, EngError> {
         let geom = plan_geometry(1, sampler_vocab)?;
-        let mut scratch_slot = self.scratch.borrow_mut();
-        if scratch_slot.is_none() {
-            *scratch_slot = Some(ctx.allocate(shortlist::MASS_SCRATCH_BYTES)?);
-        }
+        self.ensure_scratch(ctx)?;
+        let scratch_slot = self.scratch.borrow();
         let mut mask_slot = self.mask.borrow_mut();
         if mask_slot
             .as_ref()
@@ -904,5 +951,60 @@ mod tests {
             &mut out,
         );
         assert!(matches!(refused, Err(EngError::Backend { .. })));
+    }
+
+    #[test]
+    fn a_device_shortlist_draw_skips_mask_alloc_and_reuses_scratch() {
+        use crate::family::sampler::SamplingParams;
+        assert!(crate::kernels::cuda::device_present(
+            "a_device_shortlist_draw_skips_mask_alloc_and_reuses_scratch"
+        ));
+        let ctx = CudaContext::new().expect("context");
+        let stream = ctx.stream().expect("stream");
+        let mut row = [0.0_f32; 32];
+        row[11] = 20.0;
+        let bytes: Vec<u8> = row.into_iter().flat_map(f32::to_le_bytes).collect();
+        let logits = ctx.upload(&bytes).expect("logits");
+        let lazy = LazyMaskedDraw::default();
+        let mut s = Sampler::new(SamplingParams::new(0.8, 0.9, 1).expect("params"), 42);
+        let p1 = lazy
+            .draw_shortlist_range(
+                &ctx,
+                &stream,
+                logits.range(0, 32 * 4).expect("r"),
+                &mut s,
+                32,
+            )
+            .expect("first shortlist draw");
+        assert_eq!(p1, 11);
+        assert!(lazy.scratch.borrow().is_some());
+        assert!(lazy.mask.borrow().is_none());
+        let live_after_first = ctx.live_bytes();
+        let p2 = lazy
+            .draw_shortlist_range(
+                &ctx,
+                &stream,
+                logits.range(0, 32 * 4).expect("r"),
+                &mut s,
+                32,
+            )
+            .expect("second shortlist draw");
+        assert_eq!(p2, 11);
+        assert!(lazy.mask.borrow().is_none());
+        assert_eq!(ctx.live_bytes(), live_after_first);
+        // Open-vocabulary top_k=0 path uses softmax-mass certificate on the same scratch.
+        let mut s_open = Sampler::new(SamplingParams::new(0.8, 0.95, 0).expect("open"), 7);
+        let p_open = lazy
+            .draw_shortlist_range(
+                &ctx,
+                &stream,
+                logits.range(0, 32 * 4).expect("r"),
+                &mut s_open,
+                32,
+            )
+            .expect("open shortlist draw");
+        assert_eq!(p_open, 11);
+        assert!(lazy.mask.borrow().is_none());
+        assert_eq!(ctx.live_bytes(), live_after_first);
     }
 }

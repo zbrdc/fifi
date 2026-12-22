@@ -663,6 +663,15 @@ impl TokenStepper for CpuForward {
         {
             return Ok(next);
         }
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if !sampler.is_constrained()
+            && crate::family::step::tail::can_shortlist_sample(sampler)
+            && let Some(next) = self.run_resident_profiled(|f| {
+                f.shortlist_resident_token(token, sampler_vocab, sampler)
+            })?
+        {
+            return Ok(next);
+        }
         let logits = self.logits(token)?;
         self.sample_target(&logits, sampler, sampler_vocab)
     }
