@@ -113,6 +113,8 @@ pub(crate) fn start_engine(
                 kv_cache,
                 bundle.identity(),
                 super::FAMILY,
+                crate::family::qwen::recipe::ROUTED_EXPERTS,
+                crate::family::qwen::recipe::model_of,
             )?
         }
         #[cfg(not(feature = "native-cuda"))]

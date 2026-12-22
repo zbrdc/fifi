@@ -14,7 +14,7 @@
 
 use std::{path::PathBuf, rc::Rc, sync::Arc, time::Instant};
 
-use super::step::{LoopStep, Routing, looped};
+use super::step::{LoopStep, Routing};
 use crate::EngError;
 pub(crate) use crate::family::step::card_device::CardStep;
 use crate::family::{
@@ -22,7 +22,6 @@ use crate::family::{
     executor::{EitherExecutor, SerialDecode},
     mem::moe_evict::{MoeEvictQualificationEnvelope, MoeEvictStructuralProfile},
     project::cuda::{CudaWeights, served_admission},
-    qwen::recipe::{ROUTED_EXPERTS, routed_experts},
     session::{DecodeSession, StoreLimits},
     session_park::SingleEngineGuard,
     step::card_device::{CardDevice, acquire_card_guard, embed_table_keep_free, open_card_disk},
@@ -38,31 +37,8 @@ use crate::kernels::cuda::CudaContext;
 use crate::sched::worker::{Engine, ReadyNote};
 use crate::weights::{GgufLimits, GgufWeights};
 
-/// The model of the lineage a file holds and the routing of its two-stream range: the
-/// routed-expert model by its architecture name, the looped model otherwise (its own reader
-/// refuses a header that is neither).
-pub(crate) fn model_of(file: &Arc<GgufWeights>) -> Result<(Model, Routing), EngError> {
-    if file.header().meta("general.architecture")
-        == Some(&crate::weights::MetaValue::String(
-            ROUTED_EXPERTS.to_owned(),
-        ))
-    {
-        return Ok((
-            routed_experts(file.header())?,
-            Routing {
-                pre_scale: 1.0,
-                iterations: 1,
-                fixed_identity: true,
-            },
-        ));
-    }
-    let host = crate::family::qwen::sensenova::weights::LoopWeights::open(Arc::clone(file))?;
-    let identity = crate::family::kv_format::policy::checkpoint_identity(file.header())?;
-    Ok((
-        looped(host.shape(), host.plan().visits(), host.rope(), identity),
-        host.plan().routing(),
-    ))
-}
+#[cfg(test)]
+pub(crate) use crate::family::qwen::recipe::model_of;
 
 /// The device load of `model`: every tensor its layers name, in the blocks of the file, with dense
 /// plain-float (`F32`/`F16`/`BF16`) projections encoded to `Q8_0` blocks through the shared loader.
@@ -96,6 +72,7 @@ pub(crate) fn load_card_step(
     exact_sessions: bool,
     guard: &mut SingleEngineGuard,
     geometry: PrefillGeometry,
+    resolve_model: fn(&Arc<GgufWeights>) -> Result<(Model, Routing), EngError>,
 ) -> Result<CardLoadBundle, EngError> {
     let profile_on = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
     let t_start = Instant::now();
@@ -107,7 +84,7 @@ pub(crate) fn load_card_step(
     let cuda_ctx_ms = t_ctx.elapsed().as_secs_f64() * 1e3;
     let t_open = Instant::now();
     let gguf = Arc::new(GgufWeights::open_any_type(file, limits, None)?);
-    let (model, routing) = model_of(&gguf)?;
+    let (model, routing) = resolve_model(&gguf)?;
     geometry.check_capacity(model.shape.hidden)?;
     let gguf_open_ms = t_open.elapsed().as_secs_f64() * 1e3;
     let (keep_base, table) = embed_table_keep_free(&gguf, !dflash2);
@@ -269,6 +246,8 @@ pub(crate) fn start(
     kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
     text_identity: &crate::tokenizer::TokenizerIdentity,
     family_dir: &'static str,
+    routed_arch: &'static str,
+    resolve_model: fn(&Arc<GgufWeights>) -> Result<(Model, Routing), EngError>,
 ) -> Result<(Engine, u32, bool), EngError> {
     let pooled = pools_sessions(
         Some(crate::family::seq_plan::GLOBAL_SESSION_TARGET),
@@ -299,6 +278,8 @@ pub(crate) fn start(
         reuse.plain_reuse,
         reuse.disk,
         PrefillGeometry::default(),
+        routed_arch,
+        resolve_model,
     )?;
     Ok((engine, admitted, kv_disk_armed))
 }
@@ -333,12 +314,14 @@ pub(crate) fn start_with_sessions(
     plain_reuse: Option<StoreLimits>,
     disk: Option<DiskPlan>,
     geometry: PrefillGeometry,
+    routed_arch: &'static str,
+    resolve_model: fn(&Arc<GgufWeights>) -> Result<(Model, Routing), EngError>,
 ) -> Result<(Engine, u32), EngError> {
     let yarn_override = crate::family::yarn_policy::env_scale_override()?;
     crate::family::yarn_policy::validate_routed_yarn_override(
         &file,
         limits.max_header_bytes,
-        ROUTED_EXPERTS,
+        routed_arch,
         yarn_override.is_some(),
     )?;
     let effective_trained =
@@ -363,6 +346,7 @@ pub(crate) fn start_with_sessions(
                 !allow_single,
                 &mut guard,
                 geometry,
+                resolve_model,
             )?;
             // Bound again for the rest of the load: the closure ends before serving begins.
             let _sampler_binding = crate::family::mem::alloc_sampler::bind_context(&ctx);
@@ -451,6 +435,7 @@ pub(crate) fn start_with_sessions(
             true,
             &mut guard,
             geometry,
+            resolve_model,
         )?;
         let rows = step.cache_rows();
         let (kv_fmt, kv_tx) = (step.kv_format_label(), step.kv_transform_label());
@@ -887,6 +872,7 @@ mod tests {
             true,
             &mut guard,
             PrefillGeometry::default(),
+            model_of,
         )
         .expect("the served startup loads the explicit compact form");
         assert_eq!(

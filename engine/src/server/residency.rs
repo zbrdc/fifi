@@ -8961,6 +8961,8 @@ httpd.serve_forever()
             Some(KEPT_LIMITS),
             None,
             PrefillGeometry::default(),
+            crate::family::qwen::recipe::ROUTED_EXPERTS,
+            crate::family::qwen::recipe::model_of,
         )
         .expect("the served Qwen engine starts");
         // The server names immediately after the starter returns; the slow load installs the

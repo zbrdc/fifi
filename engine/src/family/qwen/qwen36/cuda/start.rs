@@ -1106,6 +1106,8 @@ pub(crate) fn start_shared_step(
         ),
         disk,
         geometry,
+        crate::family::qwen::recipe::ROUTED_EXPERTS,
+        crate::family::qwen::recipe::model_of,
     )?;
     let mut served = settings.clone();
     served.context_limit = admitted;

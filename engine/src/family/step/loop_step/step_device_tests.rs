@@ -1268,6 +1268,7 @@ fn card_records_where_windows_leave_the_served_decodes_bits() {
             false,
             &mut guard,
             PrefillGeometry::default(),
+            crate::family::qwen::recipe::model_of,
         )
         .unwrap();
         let (vocab, hidden) = (model.shape.vocab, model.shape.hidden);
@@ -1423,6 +1424,7 @@ fn card_records_whether_pooled_windows_keep_each_parts_decode_bits() {
         false,
         &mut guard,
         PrefillGeometry::default(),
+        crate::family::qwen::recipe::model_of,
     )
     .unwrap();
     let vocab = model.shape.vocab;

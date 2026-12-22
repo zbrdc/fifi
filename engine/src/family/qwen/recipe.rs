@@ -117,3 +117,31 @@ pub(crate) fn routed_experts_with_override(
         },
     })
 }
+
+/// The model of the lineage a file holds and the routing of its two-stream range: the
+/// routed-expert model by its architecture name, the looped model otherwise (its own reader
+/// refuses a header that is neither).
+#[cfg(feature = "native-cuda")]
+pub(crate) fn model_of(
+    file: &std::sync::Arc<crate::weights::GgufWeights>,
+) -> Result<(Model, crate::family::step::loop_step::step::Routing), EngError> {
+    use crate::family::step::loop_step::step::{Routing, looped};
+    if file.header().meta("general.architecture") == Some(&MetaValue::String(ROUTED_EXPERTS.into()))
+    {
+        return Ok((
+            routed_experts(file.header())?,
+            Routing {
+                pre_scale: 1.0,
+                iterations: 1,
+                fixed_identity: true,
+            },
+        ));
+    }
+    let host =
+        crate::family::qwen::sensenova::weights::LoopWeights::open(std::sync::Arc::clone(file))?;
+    let identity = crate::family::kv_format::policy::checkpoint_identity(file.header())?;
+    Ok((
+        looped(host.shape(), host.plan().visits(), host.rope(), identity),
+        host.plan().routing(),
+    ))
+}
