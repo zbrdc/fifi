@@ -13,9 +13,11 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <type_traits>
 
 #include "abi.h"
 #include "device.h"
+#include "l2_policy.cuh"
 #include "resident/derived_k2v1_attn.h"
 #include "resident/env_switch.cuh"
 
@@ -29,28 +31,12 @@ inline bool derived_l2_evict_first_enabled() {
     return enabled;
 }
 
-__device__ __forceinline__ uint64_t derived_l2_policy_evict_first() {
+template <bool EvictFirst>
+__device__ __forceinline__ uint32_t ld_u32_stream(const uint32_t *ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint64_t policy;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-    return policy;
-#else
-    return 0ull;
-#endif
-}
-
-__device__ __forceinline__ uint32_t ld_u32_stream(const uint32_t *ptr, int evict_first) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    if (evict_first) {
-        const uint64_t policy = derived_l2_policy_evict_first();
-        uint32_t v;
-        asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u32 %0, [%1], %2;"
-                     : "=r"(v)
-                     : "l"(ptr), "l"(policy));
-        return v;
+    if constexpr (EvictFirst) {
+        return fifi_l2::ld_u32_nc_evict_first(ptr);
     }
-#else
-    (void)evict_first;
 #endif
     return *ptr;
 }
@@ -58,7 +44,7 @@ __device__ __forceinline__ uint32_t ld_u32_stream(const uint32_t *ptr, int evict
 __device__ __forceinline__ __half ld_half_stream(const __half *ptr, int evict_first) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     if (evict_first) {
-        const uint64_t policy = derived_l2_policy_evict_first();
+        const uint64_t policy = fifi_l2::evict_first_policy();
         unsigned short bits;
         asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u16 %0, [%1], %2;"
                      : "=h"(bits)
@@ -499,7 +485,7 @@ struct GqaArgs {
     float *out_v;
     int *status;
     int head_dim, rows, k_row_words, v_row_words, n_splits, gqa_group, n_pages, table_shared;
-    int n_kv_head, m_rows, l2_evict_first;
+    int n_kv_head, m_rows;
     float scale;
 };
 
@@ -518,7 +504,8 @@ constexpr float kLn2 = 0.6931471805599453f;
 // 2 CTAs/SM (<=128 regs) on SM86/SM89 without local spills.
 // When kAccumPages is true (prefill), the CTA loops over all n_pages pages and merges each
 // page's partial directly into [m_rows][n_kv_head][gqa_group][n_splits] (O(1) VRAM in n_pages).
-template <int kTileG, bool kExactK2V1, bool kAccumPages = false, int kDimMax = kMaxDim>
+template <int kTileG, bool kExactK2V1, bool kAccumPages = false, int kDimMax = kMaxDim,
+          bool kEvictFirst = false>
 __global__ void __launch_bounds__(kThreads, (kTileG == 2 ? 3 : (kTileG == 4 ? 2 : 1)))
 derived_k2v1_attn_gqa_k(GqaArgs a) {
     const int split = blockIdx.x;
@@ -824,13 +811,13 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             const uint32_t *kr3 = kr2 + a.k_row_words;
             // Coalesced single LDG per row (16x fewer K LDG instructions via warp shuffle).
             const uint32_t kw0 =
-                (lane < a.k_row_words) ? ld_u32_stream(kr0 + lane, a.l2_evict_first) : 0u;
+                (lane < a.k_row_words) ? ld_u32_stream<kEvictFirst>(kr0 + lane) : 0u;
             const uint32_t kw1 =
-                (lane < a.k_row_words) ? ld_u32_stream(kr1 + lane, a.l2_evict_first) : 0u;
+                (lane < a.k_row_words) ? ld_u32_stream<kEvictFirst>(kr1 + lane) : 0u;
             const uint32_t kw2 =
-                (lane < a.k_row_words) ? ld_u32_stream(kr2 + lane, a.l2_evict_first) : 0u;
+                (lane < a.k_row_words) ? ld_u32_stream<kEvictFirst>(kr2 + lane) : 0u;
             const uint32_t kw3 =
-                (lane < a.k_row_words) ? ld_u32_stream(kr3 + lane, a.l2_evict_first) : 0u;
+                (lane < a.k_row_words) ? ld_u32_stream<kEvictFirst>(kr3 + lane) : 0u;
             float d0[kTileG], d1[kTileG], d2[kTileG], d3[kTileG];
 #pragma unroll
             for (int g = 0; g < kTileG; ++g) {
@@ -862,13 +849,13 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             // Coalesced load includes the trailing gain word at lane == v_gain_word (< kWarp; 8
             // when unpadded at D=256).
             const uint32_t vw0 =
-                (lane <= v_gain_word) ? ld_u32_stream(vr0 + lane, a.l2_evict_first) : 0u;
+                (lane <= v_gain_word) ? ld_u32_stream<kEvictFirst>(vr0 + lane) : 0u;
             const uint32_t vw1 =
-                (lane <= v_gain_word) ? ld_u32_stream(vr1 + lane, a.l2_evict_first) : 0u;
+                (lane <= v_gain_word) ? ld_u32_stream<kEvictFirst>(vr1 + lane) : 0u;
             const uint32_t vw2 =
-                (lane <= v_gain_word) ? ld_u32_stream(vr2 + lane, a.l2_evict_first) : 0u;
+                (lane <= v_gain_word) ? ld_u32_stream<kEvictFirst>(vr2 + lane) : 0u;
             const uint32_t vw3 =
-                (lane <= v_gain_word) ? ld_u32_stream(vr3 + lane, a.l2_evict_first) : 0u;
+                (lane <= v_gain_word) ? ld_u32_stream<kEvictFirst>(vr3 + lane) : 0u;
             const float gn0 = __half2float(__ushort_as_half(
                 (unsigned short)(__shfl_sync(0xffffffffu, vw0, v_gain_word) & 0xffffu)));
             const float gn1 = __half2float(__ushort_as_half(
@@ -1026,9 +1013,9 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             }
             if (k_fast2 && k_warp) {
                 const uint32_t kw0 =
-                    (lane < a.k_row_words) ? ld_u32_stream(kr0 + lane, a.l2_evict_first) : 0u;
+                    (lane < a.k_row_words) ? ld_u32_stream<kEvictFirst>(kr0 + lane) : 0u;
                 const uint32_t kw1 =
-                    (lane < a.k_row_words) ? ld_u32_stream(kr1 + lane, a.l2_evict_first) : 0u;
+                    (lane < a.k_row_words) ? ld_u32_stream<kEvictFirst>(kr1 + lane) : 0u;
                 for (int s = 0; s < steps; ++s) {
                     const int c = s * kWarp + lane;
                     const int kw = (s << 1) + kw_off2;
@@ -1057,9 +1044,9 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             } else if (k_fast4 && k_warp) {
                 // Production K4V4 D=256: 1 coalesced 128 B LDG per row + warp shuffle (8x fewer LDGs).
                 const uint32_t kw0 =
-                    (lane < a.k_row_words) ? ld_u32_stream(kr0 + lane, a.l2_evict_first) : 0u;
+                    (lane < a.k_row_words) ? ld_u32_stream<kEvictFirst>(kr0 + lane) : 0u;
                 const uint32_t kw1 =
-                    (lane < a.k_row_words) ? ld_u32_stream(kr1 + lane, a.l2_evict_first) : 0u;
+                    (lane < a.k_row_words) ? ld_u32_stream<kEvictFirst>(kr1 + lane) : 0u;
                 for (int s = 0; s < steps; ++s) {
                     const int c = s * kWarp + lane;
                     const int kw = (s << 2) + lane_div8;
@@ -1087,9 +1074,9 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                 }
             } else if (k_warp) {
                 const uint32_t kw0 =
-                    (lane < a.k_row_words) ? ld_u32_stream(kr0 + lane, a.l2_evict_first) : 0u;
+                    (lane < a.k_row_words) ? ld_u32_stream<kEvictFirst>(kr0 + lane) : 0u;
                 const uint32_t kw1 =
-                    (lane < a.k_row_words) ? ld_u32_stream(kr1 + lane, a.l2_evict_first) : 0u;
+                    (lane < a.k_row_words) ? ld_u32_stream<kEvictFirst>(kr1 + lane) : 0u;
                 for (int s = 0; s < k_steps; ++s) {
                     const int c = s * kWarp + lane;
                     const uint32_t km = meta_k[c];
@@ -1165,9 +1152,9 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             if (bad) break;
             if (v_fast1 && v_warp) {
                 const uint32_t vw0 =
-                    (lane < v_gain_word) ? ld_u32_stream(vr0 + lane, a.l2_evict_first) : 0u;
+                    (lane < v_gain_word) ? ld_u32_stream<kEvictFirst>(vr0 + lane) : 0u;
                 const uint32_t vw1 =
-                    (lane < v_gain_word) ? ld_u32_stream(vr1 + lane, a.l2_evict_first) : 0u;
+                    (lane < v_gain_word) ? ld_u32_stream<kEvictFirst>(vr1 + lane) : 0u;
 #pragma unroll
                 for (int s = 0; s < kStepsMax; ++s) {
                     if (s < steps) {
@@ -1196,9 +1183,9 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             } else if (v_fast4 && v_warp) {
                 // Production K4V4 D=256: 1 coalesced 128 B LDG per row + warp shuffle (8x fewer LDGs).
                 const uint32_t vw0 =
-                    (lane < v_gain_word) ? ld_u32_stream(vr0 + lane, a.l2_evict_first) : 0u;
+                    (lane < v_gain_word) ? ld_u32_stream<kEvictFirst>(vr0 + lane) : 0u;
                 const uint32_t vw1 =
-                    (lane < v_gain_word) ? ld_u32_stream(vr1 + lane, a.l2_evict_first) : 0u;
+                    (lane < v_gain_word) ? ld_u32_stream<kEvictFirst>(vr1 + lane) : 0u;
 #pragma unroll
                 for (int s = 0; s < kStepsMax; ++s) {
                     if (s < steps) {
@@ -1230,9 +1217,9 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                 }
             } else if (v_warp) {
                 const uint32_t vw0 =
-                    (lane < v_gain_word) ? ld_u32_stream(vr0 + lane, a.l2_evict_first) : 0u;
+                    (lane < v_gain_word) ? ld_u32_stream<kEvictFirst>(vr0 + lane) : 0u;
                 const uint32_t vw1 =
-                    (lane < v_gain_word) ? ld_u32_stream(vr1 + lane, a.l2_evict_first) : 0u;
+                    (lane < v_gain_word) ? ld_u32_stream<kEvictFirst>(vr1 + lane) : 0u;
 #pragma unroll
                 for (int s = 0; s < kStepsMax; ++s) {
                     if (s < v_steps) {
@@ -2278,31 +2265,39 @@ static int launch_gqa_common(const inference_cuda_derived_k2v1_attn_gqa_args *in
         a.table_shared = in->table_shared;
         a.n_kv_head = n_kv_head;
         a.m_rows = m_rows;
-        a.l2_evict_first = derived_l2_evict_first_enabled() ? 1 : 0;
         a.scale = in->scale;
         const dim3 grid(in->n_splits, kAccumPages ? (m_rows * g_tiles) : g_tiles,
                         kAccumPages ? n_kv_head : (in->n_pages * n_kv_head));
         Failure failure;
-        if (in->head_dim <= 128) {
-            if (in->tile_g == 2) {
-                derived_k2v1_attn_gqa_k<2, kExactK2V1, kAccumPages, 128>
+        const bool evict_first = derived_l2_evict_first_enabled();
+        auto launch_gqa = [&](auto ev) {
+            constexpr bool kEF = decltype(ev)::value;
+            if (in->head_dim <= 128) {
+                if (in->tile_g == 2) {
+                    derived_k2v1_attn_gqa_k<2, kExactK2V1, kAccumPages, 128, kEF>
+                        <<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+                } else if (in->tile_g == 4) {
+                    derived_k2v1_attn_gqa_k<4, kExactK2V1, kAccumPages, 128, kEF>
+                        <<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+                } else {
+                    derived_k2v1_attn_gqa_k<8, kExactK2V1, kAccumPages, 128, kEF>
+                        <<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+                }
+            } else if (in->tile_g == 2) {
+                derived_k2v1_attn_gqa_k<2, kExactK2V1, kAccumPages, kMaxDim, kEF>
                     <<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
             } else if (in->tile_g == 4) {
-                derived_k2v1_attn_gqa_k<4, kExactK2V1, kAccumPages, 128>
+                derived_k2v1_attn_gqa_k<4, kExactK2V1, kAccumPages, kMaxDim, kEF>
                     <<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
             } else {
-                derived_k2v1_attn_gqa_k<8, kExactK2V1, kAccumPages, 128>
+                derived_k2v1_attn_gqa_k<8, kExactK2V1, kAccumPages, kMaxDim, kEF>
                     <<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
             }
-        } else if (in->tile_g == 2) {
-            derived_k2v1_attn_gqa_k<2, kExactK2V1, kAccumPages, kMaxDim>
-                <<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
-        } else if (in->tile_g == 4) {
-            derived_k2v1_attn_gqa_k<4, kExactK2V1, kAccumPages, kMaxDim>
-                <<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+        };
+        if (evict_first) {
+            launch_gqa(std::true_type{});
         } else {
-            derived_k2v1_attn_gqa_k<8, kExactK2V1, kAccumPages, kMaxDim>
-                <<<grid, kThreads, 0, (cudaStream_t)stream>>>(a);
+            launch_gqa(std::false_type{});
         }
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);

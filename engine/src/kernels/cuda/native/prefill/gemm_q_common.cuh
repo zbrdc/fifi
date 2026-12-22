@@ -21,6 +21,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "l2_policy.cuh"
+
 namespace gemm_q_ampere {
 
 /* ============================================================================
@@ -52,13 +54,7 @@ __device__ __forceinline__ void cp_async_cg_16(void *smem_ptr, const void *gmem_
 }
 
 __device__ __forceinline__ uint64_t l2_policy_evict_first() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint64_t policy;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
-    return policy;
-#else
-    return 0ull;
-#endif
+    return fifi_l2::evict_first_policy();
 }
 
 __device__ __forceinline__ void cp_async_cg_16_evict_first(

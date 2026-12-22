@@ -20,6 +20,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "l2_policy.cuh"
 #include "resident/env_switch.cuh"
 #include "resident/k4_scales.cuh"
 
@@ -85,25 +86,11 @@ __device__ __forceinline__ uint32_t u32_align2_ldg(const unsigned char *p) {
  * Q8_0 GLU). Using ld.global.nc.L1::evict_last.L2::cache_hint.u16 keeps the sector resident
  * in L1 for the remaining u16 loads in the block while still marking the line L2::evict_first. */
 __device__ __forceinline__ uint64_t l2_evict_first_policy() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint64_t pol;
-    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
-    return pol;
-#else
-    return 0ull;
-#endif
+    return fifi_l2::evict_first_policy();
 }
 
 __device__ __forceinline__ uint16_t ld_u16_nc_l2ef(const uint16_t *p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    uint16_t v;
-    asm("ld.global.nc.L1::evict_last.L2::cache_hint.u16 %0, [%1], %2;"
-        : "=h"(v)
-        : "l"(p), "l"(l2_evict_first_policy()));
-    return v;
-#else
-    return __ldcs(p);
-#endif
+    return fifi_l2::ld_u16_nc_evict_first(p);
 }
 
 __device__ __forceinline__ uint32_t u32_align2_ldcs(const unsigned char *p) {

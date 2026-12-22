@@ -358,6 +358,7 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/prefill/kv8_dequant.h",
     "src/kernels/cuda/native/prefill/row_ops.h",
     "src/kernels/cuda/native/expert_math.cuh",
+    "src/kernels/cuda/native/l2_policy.cuh",
     "src/kernels/cuda/native/prefill/status.h",
     "src/kernels/cuda/native/prefill/swiglu_rows.h",
     "src/kernels/cuda/native/resident/add_norm_pack.h",
