@@ -6880,7 +6880,12 @@ mod tests {
                     }
                 } else {
                     const F16_SCALES: [u16; 4] = [0x2800, 0x2c00, 0x3000, 0x3400];
-                    for (j, pair) in snap_payload[off..off + len].chunks_exact_mut(2).enumerate() {
+                    for (j, pair) in snap_payload[off..off + len]
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .enumerate()
+                    {
                         pair.copy_from_slice(&F16_SCALES[(j + plane_idx) % 4].to_le_bytes());
                     }
                 }
@@ -6979,11 +6984,7 @@ mod tests {
             .expect("prepare_window_cow");
             assert!(pool.has_cascade_prefix_part(), "{label}");
 
-            let pos_pairs: Vec<_> = parts
-                .iter()
-                .zip(POSITIONS)
-                .map(|(p, pos)| (p, pos))
-                .collect();
+            let pos_pairs: Vec<_> = parts.iter().zip(POSITIONS).collect();
             let shared = pool.common_shared_prefix_tokens(&pos_pairs);
             assert_eq!(shared, FED_PREFIX, "{label}: common shared prefix");
             let bt_buf = ctx.allocate(N_SEQ * KV8_BT_ROW_BYTES).expect("bt buf");
