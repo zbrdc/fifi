@@ -5619,7 +5619,22 @@ fn warm_crc_live_stamp_guards_fallback_and_catches_bit_flip() {
         assert!(second.crc_only);
         assert_eq!(dst, payload);
 
-        // Replace object file (new inode, identical bytes): must fall back to full SHA-256.
+        // Matching live stamp passes try_dedup_verified_live; same-size external replacement must
+        // invalidate both verified_live and verified_live_stamps with zero extra syscalls.
+        let crc = disk_store::crc32c(&payload);
+        {
+            let mut state = cache.shared.lock();
+            state.verified_live.insert(dep.id.0);
+            state.verified_live_stamps.insert(dep.id.0, first_res.stamp);
+        }
+        assert!(try_dedup_verified_live(&cache.shared, dep.id.0, crc, len as u64).is_some());
+        {
+            let mut state = cache.shared.lock();
+            cache.shared.release_pinned_objects(&mut state, &[dep.id]);
+        }
+
+        // Replace object file (new inode, identical bytes): must fall back to full SHA-256 and
+        // reject verified-live dedup until re-verified.
         let obj_path = cache.shared.root.object_path(&dep.id);
         let tmp_path = dir.path().join("swap.bin");
         std::fs::write(&tmp_path, &payload).unwrap();
@@ -5629,6 +5644,12 @@ fn warm_crc_live_stamp_guards_fallback_and_catches_bit_flip() {
             std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         std::fs::rename(&tmp_path, &obj_path).unwrap();
+        assert!(try_dedup_verified_live(&cache.shared, dep.id.0, crc, len as u64).is_none());
+        {
+            let state = cache.shared.lock();
+            assert!(!state.verified_live.contains(&dep.id.0));
+            assert!(!state.verified_live_stamps.contains_key(&dep.id.0));
+        }
         let replaced = disk_store::read_object_verified_direct_buffered_with_stamp(
             &cache.shared.root,
             &dep,

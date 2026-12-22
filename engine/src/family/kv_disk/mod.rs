@@ -905,7 +905,7 @@ struct Shared {
     /// `<= 32.02 MiB` Linux `btrfs` or healthy measured `>= 2.5 GB/s` NVMe, `0` elsewhere).
     extra_read_rings: Mutex<ExtraReadRingPool>,
     /// Bounded namespace-isolated `CHUNK_BYTES` write-chunk recycle pool (`<= 32 MiB`, zero
-    /// cross-tenant reuse via `gen` invalidation on namespace change).
+    /// cross-tenant reuse via `epoch` invalidation on namespace change).
     write_recycle: Mutex<WriteChunkRecyclePool>,
 }
 
@@ -5883,6 +5883,8 @@ fn try_dedup_verified_live(
         return None;
     }
     let id = H64::from_digest(sha);
+    #[cfg(unix)]
+    let prior_stamp: Option<disk_store::LiveFileStamp>;
     {
         let mut state = shared.lock();
         if !state.verified_live.contains(&sha) {
@@ -5896,13 +5898,32 @@ fn try_dedup_verified_live(
         if known_size != Some(size) {
             return None;
         }
+        #[cfg(unix)]
+        {
+            prior_stamp = state.verified_live_stamps.get(&sha).copied();
+        }
         *state.pinned.entry(sha).or_insert(0) += 1;
         state.pinned_bytes.entry(sha).or_insert(size);
     }
-    let meta_ok = std::fs::metadata(shared.root.object_path(&id))
-        .is_ok_and(|m| m.is_file() && m.len() == size);
+    let meta_ok = std::fs::metadata(shared.root.object_path(&id)).is_ok_and(|m| {
+        if !m.is_file() || m.len() != size {
+            return false;
+        }
+        #[cfg(unix)]
+        if let Some(expected) = prior_stamp
+            && disk_store::file_stamp(&m) != expected
+        {
+            return false;
+        }
+        true
+    });
     let mut state = shared.lock();
-    if meta_ok && state.verified_live.contains(&sha) {
+    #[cfg(unix)]
+    let stamp_stable =
+        prior_stamp.is_none_or(|st| state.verified_live_stamps.get(&sha).copied() == Some(st));
+    #[cfg(not(unix))]
+    let stamp_stable = true;
+    if meta_ok && stamp_stable && state.verified_live.contains(&sha) {
         return Some(disk_store::Dependency {
             id,
             file_bytes: size,
