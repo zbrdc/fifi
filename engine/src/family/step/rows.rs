@@ -5360,6 +5360,30 @@ impl Device for Metal {
                     pos,
                     status,
                 })?;
+                if n == 1
+                    && cache.ring == 0
+                    && cache.window.is_none()
+                    && super::derived_attention::metal_runtime::encode_active_decode_if_ready(
+                        &mut frame,
+                        cache.slot,
+                        dims.kv_heads,
+                        dims.heads / dims.kv_heads,
+                        dims.head_dim,
+                        cache_rows,
+                        dims.scale,
+                        ld,
+                        query,
+                        k_cache,
+                        v_cache,
+                        kv_len,
+                        sinks,
+                        has_gate.then_some(proj),
+                        attended,
+                        status,
+                    )?
+                {
+                    return Ok(());
+                }
                 let call = MetalAttnDecodeCall {
                     shape: decode_shape,
                     span,

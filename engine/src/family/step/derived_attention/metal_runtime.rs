@@ -17,7 +17,9 @@
     )
 )]
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use half::f16;
@@ -35,7 +37,7 @@ use crate::kernels::metal::resident::derived_k2v1_attn::{
     DerivedK2v1MergeCombineCall, DerivedK2v1MergeCombineShape, DerivedKvPackCall,
     DerivedKvPackShape, MAX_EXACT_SPLITS, MAX_SPLITS, recommended_multipage_tile_g,
 };
-use crate::kernels::metal::{DeviceBuffer, DeviceRange, MetalContext};
+use crate::kernels::metal::{DeviceBuffer, DeviceRange, Frame, MetalContext};
 
 fn bad(what: &str) -> EngError {
     EngError::BadRequest(format!("metal derived runtime: {what}"))
@@ -664,10 +666,40 @@ impl MetalDerivedSlot {
         ld: usize,
     ) -> Result<(), EngError> {
         let mut frame = ctx.frame();
-        let ex_ml_bytes = self.hkv * self.gqa * self.exact_splits * 4;
-        let ex_v_bytes = ex_ml_bytes * self.hd;
         let st_range = self.status.range(0, 4)?;
         frame.zero(&st_range)?;
+        self.encode_decode_attend(
+            &mut frame, q, k_cache, v_cache, sink_k, sink_v, kv_len, sinks, proj, out, st_range,
+            cache_rows, p0, scale, head_base, ld,
+        )?;
+        frame.drain()?;
+        Ok(())
+    }
+
+    /// Encodes one step into the caller's existing [`Frame`] using caller-owned sticky `status`
+    /// (zero extra `drain()` and zero `status` wipe so earlier layers' error bits stay preserved).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_decode_attend(
+        &self,
+        frame: &mut Frame,
+        q: DeviceRange<'_>,
+        k_cache: DeviceRange<'_>,
+        v_cache: DeviceRange<'_>,
+        sink_k: Option<DeviceRange<'_>>,
+        sink_v: Option<DeviceRange<'_>>,
+        kv_len: Option<DeviceRange<'_>>,
+        sinks: Option<DeviceRange<'_>>,
+        proj: Option<DeviceRange<'_>>,
+        out: DeviceRange<'_>,
+        status: DeviceRange<'_>,
+        cache_rows: usize,
+        p0: i32,
+        scale: f32,
+        head_base: usize,
+        ld: usize,
+    ) -> Result<(), EngError> {
+        let ex_ml_bytes = self.hkv * self.gqa * self.exact_splits * 4;
+        let ex_v_bytes = ex_ml_bytes * self.hd;
         frame.derived_exact_tail(DerivedExactTailCall {
             q,
             k_cache,
@@ -678,7 +710,7 @@ impl MetalDerivedSlot {
             out_m: self.ex_m.range(0, ex_ml_bytes)?,
             out_l: self.ex_l.range(0, ex_ml_bytes)?,
             out_v: self.ex_v.range(0, ex_v_bytes)?,
-            status: st_range,
+            status,
             shape: DerivedExactTailShape {
                 head_dim: self.hd,
                 gqa_group: self.gqa,
@@ -725,7 +757,7 @@ impl MetalDerivedSlot {
                     out_m: dm,
                     out_l: dl,
                     out_v: dv,
-                    status: st_range,
+                    status,
                     shape: DerivedK2v1GqaShape {
                         head_dim: self.hd,
                         rows: self.cfg.chunk_rows,
@@ -756,7 +788,7 @@ impl MetalDerivedSlot {
             sinks,
             proj,
             out,
-            status: st_range,
+            status,
             shape: DerivedK2v1MergeCombineShape {
                 head_dim: self.hd,
                 gqa_group: self.gqa,
@@ -768,9 +800,7 @@ impl MetalDerivedSlot {
                 n_kv_head: self.hkv,
                 m_rows: 1,
             },
-        })?;
-        frame.drain()?;
-        Ok(())
+        })
     }
 
     pub(crate) fn read_status(&self) -> Result<u32, EngError> {
@@ -842,6 +872,207 @@ impl MetalDerivedRuntime {
     pub(crate) fn quota_used(&self) -> usize {
         self.quota.used()
     }
+}
+
+thread_local! {
+    static ACTIVE_METAL_DERIVED: RefCell<Option<Rc<RefCell<MetalDerivedRuntime>>>> =
+        const { RefCell::new(None) };
+}
+
+/// Restores the prior [`ACTIVE_METAL_DERIVED`] binding when dropped.
+pub(crate) struct MetalDerivedScope {
+    prev: Option<Rc<RefCell<MetalDerivedRuntime>>>,
+}
+
+impl Drop for MetalDerivedScope {
+    fn drop(&mut self) {
+        ACTIVE_METAL_DERIVED.with(|cell| {
+            *cell.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct EligibleMetalSlot {
+    slot: usize,
+    hkv: usize,
+    gqa: usize,
+    hd: usize,
+}
+
+/// Per-`MetalStepRunner` owner for opt-in `FIFI_KVQ_DERIVED_STATE=1` execution across every
+/// linear full-attention slot of `Qwen3.6`, `Flint`, `Muse Glimmer 1.5`, and `Mellum 2.1`.
+pub(crate) struct MetalStepDerived {
+    rt: Option<Rc<RefCell<MetalDerivedRuntime>>>,
+    slots: Vec<EligibleMetalSlot>,
+    cache_rows: usize,
+}
+
+impl MetalStepDerived {
+    pub(crate) fn disabled() -> Self {
+        Self {
+            rt: None,
+            slots: Vec::new(),
+            cache_rows: 0,
+        }
+    }
+
+    /// Opens the shared Metal derived runtime when `FIFI_KVQ_DERIVED_STATE=1` and at least one
+    /// non-sliding linear attention slot satisfies `eligible_geometry`.
+    pub(crate) fn open(
+        ctx: &MetalContext,
+        layers: &[crate::family::step::recipe::Layer],
+        attn_slot_window: &[Option<usize>],
+        attn_slot_dims: &[crate::family::step::attend::Dims],
+        default_dims: Option<crate::family::step::attend::Dims>,
+        cache_rows: usize,
+    ) -> Result<Self, EngError> {
+        if !crate::family::step::derived_state::enabled() {
+            return Ok(Self::disabled());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut slots = Vec::new();
+        for layer in layers {
+            if let crate::family::step::recipe::Mixer::Attend { slot, .. } = layer.mixer {
+                if !seen.insert(slot) {
+                    continue;
+                }
+                if attn_slot_window.get(slot).copied().flatten().is_some() {
+                    continue;
+                }
+                let Some(dims) = attn_slot_dims.get(slot).copied().or(default_dims) else {
+                    continue;
+                };
+                if eligible_geometry(dims.heads, dims.kv_heads, dims.head_dim) {
+                    slots.push(EligibleMetalSlot {
+                        slot,
+                        hkv: dims.kv_heads,
+                        gqa: dims.heads / dims.kv_heads,
+                        hd: dims.head_dim,
+                    });
+                }
+            }
+        }
+        if slots.is_empty() {
+            return Ok(Self::disabled());
+        }
+        let max_ws = ctx.recommended_max_working_set_size().unwrap_or(2 << 30);
+        let quota_bytes = (max_ws / 2).clamp(64 << 20, 2 << 30);
+        let quota = Arc::new(Quota::new(0, quota_bytes));
+        let cfg = DerivedRuntimeConfig::default_k4v4_qcov(quota_bytes);
+        Ok(Self {
+            rt: Some(Rc::new(RefCell::new(MetalDerivedRuntime::new(
+                quota, cfg, 32,
+            )))),
+            slots,
+            cache_rows,
+        })
+    }
+
+    pub(crate) fn scope(&self) -> Option<MetalDerivedScope> {
+        let rt = self.rt.as_ref().map(Rc::clone)?;
+        let prev = ACTIVE_METAL_DERIVED.with(|cell| cell.borrow_mut().replace(rt));
+        Some(MetalDerivedScope { prev })
+    }
+
+    pub(crate) fn reset(&mut self) {
+        if let Some(rt) = &self.rt {
+            rt.borrow_mut().clear_tenant(None);
+        }
+    }
+
+    /// Seals every complete `chunk_rows` page across eligible linear slots once `committed_rows`
+    /// positions have drained into `state`.
+    pub(crate) fn seal_available(
+        &self,
+        ctx: &MetalContext,
+        state: &crate::family::step::state::State<DeviceBuffer>,
+        committed_rows: usize,
+    ) -> Result<(), EngError> {
+        let Some(rt_rc) = &self.rt else {
+            return Ok(());
+        };
+        let mut rt = rt_rc.borrow_mut();
+        let (sink_exact, chunk_rows) = (rt.cfg.sink_exact, rt.cfg.chunk_rows);
+        for info in &self.slots {
+            let k_buf = state.key_buffer(info.slot)?;
+            let Some(v_buf) = state.value_buffer(info.slot)? else {
+                continue;
+            };
+            let slot =
+                rt.get_or_create_slot(ctx, None, info.slot, info.hkv, info.gqa, info.hd, 1)?;
+            while sink_exact.saturating_add(
+                slot.sealed_pages()
+                    .saturating_add(1)
+                    .saturating_mul(chunk_rows),
+            ) <= committed_rows
+            {
+                slot.seal_next_page(
+                    ctx,
+                    k_buf.range(0, k_buf.bytes())?,
+                    v_buf.range(0, v_buf.bytes())?,
+                    self.cache_rows,
+                    None,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Encodes derived `exact_tail + gqa_heads + merge_combine` into `frame` when an active
+/// [`MetalDerivedScope`] holds at least one sealed page for `slot`; otherwise returns `Ok(false)`
+/// so callers fall through to the exact native Metal attention path.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_active_decode_if_ready(
+    frame: &mut Frame,
+    slot: usize,
+    hkv: usize,
+    gqa: usize,
+    hd: usize,
+    cache_rows: usize,
+    scale: f32,
+    ld: usize,
+    q: DeviceRange<'_>,
+    k_cache: DeviceRange<'_>,
+    v_cache: DeviceRange<'_>,
+    kv_len: DeviceRange<'_>,
+    sinks: Option<DeviceRange<'_>>,
+    proj: Option<DeviceRange<'_>>,
+    out: DeviceRange<'_>,
+    status: DeviceRange<'_>,
+) -> Result<bool, EngError> {
+    let maybe_rt = ACTIVE_METAL_DERIVED.with(|cell| cell.borrow().as_ref().map(Rc::clone));
+    let Some(rt_rc) = maybe_rt else {
+        return Ok(false);
+    };
+    let rt = rt_rc.borrow();
+    let key = (optional_tenant_scope_digest(None), slot);
+    let Some(slot_ref) = rt.slots.get(&key) else {
+        return Ok(false);
+    };
+    if slot_ref.sealed_pages() == 0 || (slot_ref.hkv, slot_ref.gqa, slot_ref.hd) != (hkv, gqa, hd) {
+        return Ok(false);
+    }
+    slot_ref.encode_decode_attend(
+        frame,
+        q,
+        k_cache,
+        v_cache,
+        None,
+        None,
+        Some(kv_len),
+        sinks,
+        proj,
+        out,
+        status,
+        cache_rows,
+        -1,
+        scale,
+        0,
+        ld,
+    )?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -1058,5 +1289,158 @@ mod tests {
             rt.get_or_create_slot(&ctx, Some("tenant-s"), 0, 4, 2, 128, 1)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn metal_step_derived_scope_handles_unsealed_gated_sinks_sticky_status_and_reset() {
+        let ctx = MetalContext::new().expect("metal context");
+        let (hkv, gqa, hd, chunk_rows, sink_exact, total_rows) =
+            (2usize, 4usize, 128usize, 16usize, 4usize, 28usize);
+        let hq = hkv * gqa;
+        let ld = hq * 2 * hd;
+        let scale = (hd as f32).sqrt().recip();
+        let cfg = DerivedRuntimeConfig {
+            chunk_rows,
+            key_bits: 4,
+            value_bits: 4,
+            sink_exact,
+            tile_g: 4,
+            quota_bytes: 64 << 20,
+            ring_mode: false,
+        };
+        let quota = Arc::new(Quota::new(0, 64 << 20));
+        let rt = MetalDerivedRuntime::new(Arc::clone(&quota), cfg, 32);
+        let mut step = MetalStepDerived {
+            rt: Some(Rc::new(RefCell::new(rt))),
+            slots: vec![EligibleMetalSlot {
+                slot: 0,
+                hkv,
+                gqa,
+                hd,
+            }],
+            cache_rows: total_rows,
+        };
+
+        let k_data = synth_f32(total_rows * hkv * hd, 0x501);
+        let v_data = synth_f32(total_rows * hkv * hd, 0x602);
+        let q_data = synth_f32(hq * hd, 0x703);
+        let sinks = synth_f32(hq, 0x804);
+        let proj = synth_f32(ld, 0x905);
+        let k_buf = ctx.upload(&f32_to_f16_bytes(&k_data)).expect("k");
+        let v_buf = ctx.upload(&f32_to_f16_bytes(&v_data)).expect("v");
+        let q_buf = ctx.upload(&f32_to_le_bytes(&q_data)).expect("q");
+        let sinks_buf = ctx.upload(&f32_to_le_bytes(&sinks)).expect("sinks");
+        let proj_buf = ctx.upload(&f32_to_le_bytes(&proj)).expect("proj");
+        let kv_len_buf = ctx.upload(&(total_rows as i32).to_le_bytes()).expect("kvl");
+        let out_buf = ctx.allocate(hq * hd * 4).expect("out");
+        let sticky_status = ctx.upload(&2u32.to_le_bytes()).expect("status");
+
+        // No scope active -> Ok(false).
+        {
+            let mut frame = ctx.frame();
+            assert!(
+                !encode_active_decode_if_ready(
+                    &mut frame,
+                    0,
+                    hkv,
+                    gqa,
+                    hd,
+                    total_rows,
+                    scale,
+                    ld,
+                    q_buf.range(0, q_buf.bytes()).unwrap(),
+                    k_buf.range(0, k_buf.bytes()).unwrap(),
+                    v_buf.range(0, v_buf.bytes()).unwrap(),
+                    kv_len_buf.range(0, 4).unwrap(),
+                    Some(sinks_buf.range(0, sinks_buf.bytes()).unwrap()),
+                    Some(proj_buf.range(0, proj_buf.bytes()).unwrap()),
+                    out_buf.range(0, out_buf.bytes()).unwrap(),
+                    sticky_status.range(0, 4).unwrap(),
+                )
+                .expect("inactive")
+            );
+        }
+
+        // Scope active with 0 sealed pages -> Ok(false).
+        {
+            let _scope = step.scope();
+            let mut frame = ctx.frame();
+            assert!(
+                !encode_active_decode_if_ready(
+                    &mut frame,
+                    0,
+                    hkv,
+                    gqa,
+                    hd,
+                    total_rows,
+                    scale,
+                    ld,
+                    q_buf.range(0, q_buf.bytes()).unwrap(),
+                    k_buf.range(0, k_buf.bytes()).unwrap(),
+                    v_buf.range(0, v_buf.bytes()).unwrap(),
+                    kv_len_buf.range(0, 4).unwrap(),
+                    Some(sinks_buf.range(0, sinks_buf.bytes()).unwrap()),
+                    Some(proj_buf.range(0, proj_buf.bytes()).unwrap()),
+                    out_buf.range(0, out_buf.bytes()).unwrap(),
+                    sticky_status.range(0, 4).unwrap(),
+                )
+                .expect("unsealed")
+            );
+        }
+
+        // Seal 1 page directly into the scoped runtime.
+        {
+            let rt_rc = step.rt.as_ref().unwrap();
+            let mut rt_m = rt_rc.borrow_mut();
+            let slot = rt_m
+                .get_or_create_slot(&ctx, None, 0, hkv, gqa, hd, 1)
+                .expect("slot");
+            slot.seal_next_page(
+                &ctx,
+                k_buf.range(0, k_buf.bytes()).unwrap(),
+                v_buf.range(0, v_buf.bytes()).unwrap(),
+                total_rows,
+                None,
+            )
+            .expect("seal 1 page");
+        }
+        assert!(quota.used() > 0);
+
+        // Scope active with 1 sealed page, sinks + gated proj, and pre-set status bit 2 must
+        // preserve bit 2 (never zero caller's sticky status) and produce finite gated output.
+        {
+            let _scope = step.scope();
+            let mut frame = ctx.frame();
+            assert!(
+                encode_active_decode_if_ready(
+                    &mut frame,
+                    0,
+                    hkv,
+                    gqa,
+                    hd,
+                    total_rows,
+                    scale,
+                    ld,
+                    q_buf.range(0, q_buf.bytes()).unwrap(),
+                    k_buf.range(0, k_buf.bytes()).unwrap(),
+                    v_buf.range(0, v_buf.bytes()).unwrap(),
+                    kv_len_buf.range(0, 4).unwrap(),
+                    Some(sinks_buf.range(0, sinks_buf.bytes()).unwrap()),
+                    Some(proj_buf.range(0, proj_buf.bytes()).unwrap()),
+                    out_buf.range(0, out_buf.bytes()).unwrap(),
+                    sticky_status.range(0, 4).unwrap(),
+                )
+                .expect("active derived")
+            );
+            frame.drain().expect("drain");
+        }
+        let st = u32::from_le_bytes(sticky_status.read(0, 4).unwrap().try_into().unwrap());
+        assert_eq!(st, 2, "sticky status bit 2 must not be cleared or raised");
+        let out = bytes_to_f32(&out_buf.read(0, out_buf.bytes()).unwrap());
+        assert!(out.iter().all(|v| v.is_finite()));
+
+        // Reset releases all derived backing charged to shared Quota.
+        step.reset();
+        assert_eq!(quota.used(), 0);
     }
 }

@@ -106,6 +106,7 @@ pub(crate) struct MetalStepRunner {
     position_encoding: PositionEncoding,
     weights_hex: String,
     streaming_restore: Option<RowStreamingReassembler>,
+    derived: super::derived_attention::metal_runtime::MetalStepDerived,
 }
 
 impl MetalStepRunner {
@@ -339,12 +340,21 @@ impl MetalStepRunner {
             position_encoding,
             weights_hex,
             streaming_restore: None,
+            derived: super::derived_attention::metal_runtime::MetalStepDerived::disabled(),
         };
 
         runner.finish_open()
     }
 
-    fn finish_open(self) -> Result<Self, EngError> {
+    fn finish_open(mut self) -> Result<Self, EngError> {
+        self.derived = super::derived_attention::metal_runtime::MetalStepDerived::open(
+            &self.ctx,
+            &self.layers,
+            &self.attn_slot_window,
+            &self.attn_slot_dims,
+            self.attn_dims,
+            self.cache_rows,
+        )?;
         {
             let map_view = self.io(false).map();
             for (slot, layer) in self.layers.iter().enumerate() {
@@ -514,6 +524,7 @@ impl MetalStepRunner {
             position_encoding,
             weights_hex,
             streaming_restore: None,
+            derived: super::derived_attention::metal_runtime::MetalStepDerived::disabled(),
         };
 
         runner.finish_open()
@@ -676,6 +687,7 @@ impl MetalStepRunner {
             position_encoding,
             weights_hex,
             streaming_restore: None,
+            derived: super::derived_attention::metal_runtime::MetalStepDerived::disabled(),
         };
 
         runner.finish_open()
@@ -1015,6 +1027,7 @@ impl MetalStepRunner {
             position_encoding,
             weights_hex,
             streaming_restore: None,
+            derived: super::derived_attention::metal_runtime::MetalStepDerived::disabled(),
         };
 
         runner.finish_open()
@@ -1375,6 +1388,7 @@ impl MetalStepRunner {
         if let Some((_, scratch)) = &self.moe {
             scratch.status.write(0, &0u32.to_le_bytes())?;
         }
+        self.derived.reset();
         Ok(())
     }
 
@@ -1507,6 +1521,7 @@ impl MetalStepRunner {
             self.abort_streaming_restore();
             return Err(false);
         }
+        self.derived.reset();
         Ok(true)
     }
 
@@ -1518,6 +1533,7 @@ impl MetalStepRunner {
         if let Some((_, scratch)) = &self.moe {
             scratch.status.write(0, &0u32.to_le_bytes())?;
         }
+        self.derived.reset();
         Ok(())
     }
 
@@ -1647,9 +1663,13 @@ impl MetalStepRunner {
                     .write(0, &((pos + 1) as i32).to_le_bytes())?;
             }
             self.core.resid[0].write(0, &f32_bytes(&host_rows))?;
+            let _drv = self.derived.scope();
             walk::visits(&mut Walk(self), n, pos, |_, _| Ok(()))?;
+            drop(_drv);
             self.frame.drain()?;
             self.check_status_words()?;
+            self.derived
+                .seal_available(&self.ctx, &self.state, pos + n)?;
             offset += n;
         }
         Ok(())
@@ -1672,7 +1692,9 @@ impl MetalStepRunner {
         self.kv_len_buf
             .write(0, &((pos + 1) as i32).to_le_bytes())?;
         self.core.resid[0].write(0, &f32_bytes(&row))?;
+        let _drv = self.derived.scope();
         walk::visits(&mut Walk(self), 1, pos, |_, _| Ok(()))?;
+        drop(_drv);
         let io = self.io(false);
         let cur = self.core.cur.get();
         let x = self.core.resid[cur].range(0, self.hidden * 4)?;
@@ -1696,6 +1718,8 @@ impl MetalStepRunner {
     pub(crate) fn decode_logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngError> {
         self.enqueue_decode_to_logits(token, pos)?;
         self.drain_and_check()?;
+        self.derived
+            .seal_available(&self.ctx, &self.state, pos + 1)?;
         let logits = read_f32(&self.core.logits, self.vocab)?;
         if let Some((idx, &val)) = logits.iter().enumerate().find(|(_, v)| !v.is_finite()) {
             return Err(EngError::Backend {
@@ -1744,7 +1768,8 @@ impl MetalStepRunner {
             let _ = self.frame.drain();
             return Err(err);
         }
-        self.drain_and_check()
+        self.drain_and_check()?;
+        self.derived.seal_available(&self.ctx, &self.state, pos + 1)
     }
 
     fn run_greedy_id_device(
