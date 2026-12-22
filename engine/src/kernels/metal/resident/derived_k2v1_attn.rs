@@ -48,6 +48,7 @@ const KERNEL_PREFILL_GQA2_EXACT_D128: &str = "derived_k2v1_attn_prefill_gqa2_exa
 const KERNEL_PREFILL_GQA4_EXACT_D128: &str = "derived_k2v1_attn_prefill_gqa4_exact_d128";
 const KERNEL_PREFILL_GQA8_EXACT_D128: &str = "derived_k2v1_attn_prefill_gqa8_exact_d128";
 const KERNEL_PREFILL_QT16_D128: &str = "derived_k2v1_attn_prefill_qt16_d128";
+const KERNEL_PREFILL_QT16_D256: &str = "derived_k2v1_attn_prefill_qt16_d256";
 const KERNEL_MERGE: &str = "derived_k2v1_merge";
 const KERNEL_EXACT_TAIL: &str = "derived_exact_tail";
 const KERNEL_EXACT_TAIL_D128: &str = "derived_exact_tail_d128";
@@ -780,14 +781,19 @@ impl Frame {
         let bytes = encode_gqa_params(&p);
         let total_q = m_rows.saturating_mul(p.gqa_group as usize);
         if !exact_k2v1
-            && p.head_dim == 128
+            && ((p.head_dim == 128 && (p.rows & 31) == 0)
+                || (p.head_dim == 256 && (p.rows & 15) == 0))
             && p.n_splits == 1
-            && (p.rows & 31) == 0
             && total_q >= 16
         {
             let q_tiles = total_q.div_ceil(16);
             if q_tiles <= MAX_GRID_DIM {
-                let kernel = shared.kernel(KERNEL_PREFILL_QT16_D128, SOURCE)?;
+                let kname = if p.head_dim == 128 {
+                    KERNEL_PREFILL_QT16_D128
+                } else {
+                    KERNEL_PREFILL_QT16_D256
+                };
+                let kernel = shared.kernel(kname, SOURCE)?;
                 let grid: Grid = [THREADS, q_tiles, n_kv_head];
                 if grid
                     .iter()
