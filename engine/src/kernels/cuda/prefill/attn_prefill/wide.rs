@@ -223,6 +223,9 @@ pub(crate) struct WideCall<'a> {
     /// session sized to its request. The key split stays the geometry's, so a row's output does
     /// not depend on how many cells its session holds.
     cells: Option<usize>,
+    /// Optional explicit `[code_head_stride_bytes, scale_head_stride_bytes]` for strided
+    /// `HeadMajor` elastic VMM slabs (`code_stride_blocks > total_blocks`).
+    head_strides: Option<[usize; 2]>,
     /// Optional block-table mapping for paged KV8 slabs.
     paged: Option<WideBlockTable<'a>>,
 }
@@ -243,6 +246,7 @@ impl<'a> WideCall<'a> {
             rows,
             p0,
             cells: None,
+            head_strides: None,
             paged: None,
         }
     }
@@ -269,6 +273,7 @@ impl<'a> WideCall<'a> {
             rows,
             p0,
             cells: None,
+            head_strides: None,
             paged: None,
         }
     }
@@ -277,6 +282,30 @@ impl<'a> WideCall<'a> {
     pub(crate) fn with_cells(mut self, cells: usize) -> Self {
         self.cells = Some(cells);
         self
+    }
+
+    /// Sets explicit per-head strides in blocks (`HeadMajor` elastic VMM slabs).
+    #[allow(
+        dead_code,
+        reason = "ready for VMM WideAttention callers once sibling bolt.rs lanes clear"
+    )]
+    pub(crate) fn with_slab_strides(
+        mut self,
+        code_stride_blocks: usize,
+        scale_stride_blocks: usize,
+    ) -> Result<Self, EngError> {
+        const BLOCK_TOKENS: usize = 128;
+        let code_stride = code_stride_blocks
+            .checked_mul(BLOCK_TOKENS)
+            .and_then(|c| c.checked_mul(CPF_ATTN_WIDE_HEAD_DIM))
+            .ok_or_else(|| rule("wide stride", "code head stride overflow"))?;
+        let scale_stride = scale_stride_blocks
+            .checked_mul(BLOCK_TOKENS)
+            .and_then(|c| c.checked_mul(CPF_ATTN_WIDE_HEAD_DIM / 32))
+            .and_then(|c| c.checked_mul(2))
+            .ok_or_else(|| rule("wide stride", "scale head stride overflow"))?;
+        self.head_strides = Some([code_stride, scale_stride]);
+        Ok(self)
     }
 
     /// Routes the call through the compile-time specialized paged `d512` MMA kernel.
@@ -409,6 +438,7 @@ impl WideAttention {
         codes: DeviceRange<'b>,
         scales: DeviceRange<'b>,
         cells: usize,
+        head_strides: Option<[usize; 2]>,
     ) -> Result<AttnKvView<'b>, EngError> {
         let g = self.geometry;
         let mut view = kv8_plane_view(codes, scales, cells, CPF_ATTN_WIDE_HEAD_DIM);
@@ -423,6 +453,11 @@ impl WideAttention {
                 .extents(cells, g.virtual_kv()?, CPF_ATTN_WIDE_HEAD_DIM)?;
             view.payload = codes.slice(0, extents.payload_bytes)?;
             view.scales = Some(scales.slice(0, extents.scale_bytes.unwrap_or(0))?);
+        } else if let Some([code_stride, scale_stride]) = head_strides {
+            view.layout.payload_strides.head_stride_bytes = code_stride;
+            if let Some(plane) = view.layout.scales.as_mut() {
+                plane.strides.head_stride_bytes = scale_stride;
+            }
         }
         Ok(view)
     }
@@ -465,6 +500,7 @@ impl WideAttention {
                     rows,
                     p0: call.p0 + done,
                     cells: call.cells,
+                    head_strides: call.head_strides,
                     paged: call.paged,
                 },
             )?;
@@ -494,8 +530,8 @@ impl WideAttention {
         };
         let cells = call.cells.unwrap_or(g.cells);
         let views = [
-            self.view_range(k_codes, k_scales, cells)?,
-            self.view_range(v_codes, v_scales, cells)?,
+            self.view_range(k_codes, k_scales, cells, call.head_strides)?,
+            self.view_range(v_codes, v_scales, cells, call.head_strides)?,
         ];
         let split = cpf_attn_wide_split(g.cells)?;
         let part_bytes = cpf_attn_part_bytes(

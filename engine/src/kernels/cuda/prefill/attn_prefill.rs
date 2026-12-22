@@ -675,6 +675,53 @@ pub(crate) fn kv8_plane_view<'b>(
     }
 }
 
+/// Builds Q8 affine KV views directly from a `Kv8BtSlab`, honoring strided `HeadMajor` elastic
+/// VMM layouts (`code_stride_blocks >= total_blocks`, `scale_stride_blocks >= total_blocks`) so
+/// paged prefill kernels run without dropping VMM slabs back to scalar attention.
+pub(crate) fn kv8_slab_views<'b>(
+    slab: crate::kernels::cuda::resident::kv8_block_table::Kv8BtSlab<'b>,
+) -> Result<[AttnKvView<'b>; 2], EngError> {
+    use crate::kernels::cuda::resident::kv8_block_table::{KV8_BT_BLOCK_TOKENS, Kv8BtSlabLayout};
+    let shape = slab.shape;
+    if shape.layout != Kv8BtSlabLayout::HeadMajor {
+        return Err(rule(
+            "slab layout",
+            "paged prefill Q8 views require HeadMajor layout",
+        ));
+    }
+    let hd = shape.head_dim;
+    if hd == 0 || !hd.is_multiple_of(32) {
+        return Err(rule(
+            "slab head_dim",
+            "paged prefill Q8 views require non-zero head_dim divisible by 32",
+        ));
+    }
+    let cells = shape
+        .total_blocks
+        .checked_mul(KV8_BT_BLOCK_TOKENS)
+        .ok_or_else(|| rule("slab cells", "total_blocks * block_tokens overflow"))?;
+    let code_head_stride = shape
+        .code_stride_blocks
+        .checked_mul(KV8_BT_BLOCK_TOKENS)
+        .and_then(|c| c.checked_mul(hd))
+        .ok_or_else(|| rule("slab stride", "code head stride overflow"))?;
+    let scale_head_stride = shape
+        .scale_stride_blocks
+        .checked_mul(KV8_BT_BLOCK_TOKENS)
+        .and_then(|c| c.checked_mul(hd / 32))
+        .and_then(|c| c.checked_mul(2))
+        .ok_or_else(|| rule("slab stride", "scale head stride overflow"))?;
+    let mut k = kv8_plane_view(slab.k_codes, slab.k_scales, cells, hd);
+    let mut v = kv8_plane_view(slab.v_codes, slab.v_scales, cells, hd);
+    for view in [&mut k, &mut v] {
+        view.layout.payload_strides.head_stride_bytes = code_head_stride;
+        if let Some(scales) = view.layout.scales.as_mut() {
+            scales.strides.head_stride_bytes = scale_head_stride;
+        }
+    }
+    Ok([k, v])
+}
+
 fn check_storage(storage: AttnKvStorage, dim: usize) -> Result<(), EngError> {
     if storage == AttnKvStorage::F16 {
         return Ok(());

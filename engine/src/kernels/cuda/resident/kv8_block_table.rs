@@ -38,6 +38,22 @@ pub(crate) const KV8_BT_MAX_BLOCKS: usize = (1 << 23) - 1;
 /// Bytes of one device row descriptor (`inference_cuda_kv8_bt_row`).
 pub(crate) const KV8_BT_ROW_BYTES: usize = BT_ROW_BYTES;
 
+/// Single source of truth for `(n_head, n_kv_head, head_dim)` geometries compiled into
+/// `kv8_block_table.cu` (mirrors C `valid_gqa_head_dim`).
+pub(crate) const fn kv8_bt_supports_attn_geom(
+    n_head: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+) -> bool {
+    if n_kv_head == 0 || n_kv_head > MAX_N_KV_HEAD {
+        return false;
+    }
+    (head_dim == 128
+        && (n_head == 4 * n_kv_head || n_head == 8 * n_kv_head || n_head == 16 * n_kv_head))
+        || (head_dim == 256 && (n_head == 4 * n_kv_head || n_head == 8 * n_kv_head))
+        || (head_dim == 512 && n_head == 4 * n_kv_head)
+}
+
 fn rule(tag: &str, detail: &str) -> EngError {
     EngError::BadRequest(format!("kv8_block_table: {tag}: {detail}"))
 }
@@ -623,13 +639,7 @@ impl CudaContext {
         split_detail: &str,
     ) -> Result<(), EngError> {
         let shape = call.slab.shape;
-        let g16 = call.n_head == 16 * shape.n_kv_head;
-        let g8 = call.n_head == 8 * shape.n_kv_head;
-        let g4 = call.n_head == 4 * shape.n_kv_head;
-        let dim_ok = (g16 && shape.head_dim == 128)
-            || (g8 && matches!(shape.head_dim, 128 | 256))
-            || (g4 && matches!(shape.head_dim, 128 | 256 | 512));
-        if !dim_ok {
+        if !kv8_bt_supports_attn_geom(call.n_head, shape.n_kv_head, shape.head_dim) {
             return Err(rule(
                 operation,
                 "requires (G=16, D=128), (G=8, D in {128, 256}), or (G=4, D in {128, 256, 512})",
@@ -836,13 +846,7 @@ impl CudaContext {
         if call.max_blocks == 0 || call.max_blocks > KV8_BT_MAX_BLOCKS {
             return Err(rule("prefill", "max_blocks out of range"));
         }
-        let g16 = call.n_head == 16 * shape.n_kv_head;
-        let g8 = call.n_head == 8 * shape.n_kv_head;
-        let g4 = call.n_head == 4 * shape.n_kv_head;
-        let dim_ok = (g16 && shape.head_dim == 128)
-            || (g8 && matches!(shape.head_dim, 128 | 256))
-            || (g4 && matches!(shape.head_dim, 128 | 256 | 512));
-        if !dim_ok {
+        if !kv8_bt_supports_attn_geom(call.n_head, shape.n_kv_head, shape.head_dim) {
             return Err(rule(
                 "prefill",
                 "requires (G=16, D=128), (G=8, D in {128, 256}), or (G=4, D in {128, 256, 512})",

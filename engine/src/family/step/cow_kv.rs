@@ -2,7 +2,8 @@
 //!
 //! Extends [`crate::kernels::cuda::resident::gpu_kv_pool::GpuKvBlockPool`] beyond Gemma-4 Bolt
 //! onto `LoopStep` global attention layers (starting with Qwen3.6 `10` global layers:
-//! `n_head=16, n_kv_head=2, G=8, D=256, Int8G32`, SenseNova `G=4, D=256`, plus `G in {4,8}, D=128`),
+//! `n_head=16, n_kv_head=2, G=8, D=256, Int8G32`, SenseNova `G=4, D=256`, plus
+//! `G in {4,8,16}, D=128`),
 //! preserving:
 //! - Independent opt-in selection (`FIFI_HONEYCOMB_GPU_COW=1`) separated from P1 compute
 //!   coalescing (`FIFI_HONEYCOMB_COALESCE`) and session parking (`FIFI_HONEYCOMB_SESSION_PARK`).
@@ -246,19 +247,21 @@ pub(crate) struct CowKvGeometry {
 
 impl CowKvGeometry {
     /// Returns `true` iff this geometry maps directly onto `kv8_block_table.cu`
-    /// (`G in {4, 8}, D in {128, 256}, Int8G32`, untransformed or `FWHT_Q8_D256` at `D = 256`).
+    /// (`G in {4, 8, 16}` at `D = 128`, `G in {4, 8}` at `D = 256`, `Int8G32`, untransformed or
+    /// `FWHT_Q8_D256` at `D = 256`). Kept locked to `kv8_bt_supports_attn_geom` by contract test.
     pub(crate) fn is_supported(&self) -> bool {
         let tx_ok = match self.kv_transform {
             KvTransformMeta::NONE => true,
             KvTransformMeta::FWHT_Q8_D256 => self.head_dim == 256,
             _ => false,
         };
-        self.q8_kv
-            && self.attend_slots > 0
-            && self.heads_kv > 0
-            && (self.head_dim == 128 || self.head_dim == 256)
-            && (self.heads_q == 8 * self.heads_kv || self.heads_q == 4 * self.heads_kv)
-            && tx_ok
+        let geom_ok = (self.head_dim == 128
+            && (self.heads_q == 4 * self.heads_kv
+                || self.heads_q == 8 * self.heads_kv
+                || self.heads_q == 16 * self.heads_kv))
+            || (self.head_dim == 256
+                && (self.heads_q == 4 * self.heads_kv || self.heads_q == 8 * self.heads_kv));
+        self.q8_kv && self.attend_slots > 0 && self.heads_kv > 0 && geom_ok && tx_ok
     }
 
     /// Authoritative [`KvBlockReprDesc`] derived from [`KvFormat`] and this pool's geometry
@@ -397,6 +400,7 @@ mod cuda {
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::{
         ACTIVE_HOST_KV_STAGE_VAR, ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS, CASCADE_ATTN_VAR,
@@ -438,7 +442,7 @@ mod cuda {
     };
     use crate::kernels::cuda::prefill::attn_prefill::{
         AttnBlockTable, AttnPrefillCall, AttnPrefillShape, CPF_ATTN_Q_TILE, CpfAttnGeometry,
-        CpfAttnSpan, CpfAttnSplit, cpf_attn_launch_plan, cpf_attn_part_bytes, kv8_plane_view,
+        CpfAttnSpan, CpfAttnSplit, cpf_attn_launch_plan, cpf_attn_part_bytes, kv8_slab_views,
     };
     use crate::kernels::cuda::prefill::attn_prep_chunk::{
         AttnPrepChunkCall, AttnPrepChunkShape, PrepChunkMode,
@@ -557,8 +561,9 @@ mod cuda {
             }
             if !geom.is_supported() {
                 return Err(EngError::BadRequest(format!(
-                    "{family}: {GPU_COW_VAR}=1 requires Int8G32 KV with G in {{4,8}}, D in {{128,256}}, \
-                     and transform NONE (or FWHT_Q8_D256 at D=256) (got q8={}, slots={}, hq={}, hkv={}, d={}, tx={})",
+                    "{family}: {GPU_COW_VAR}=1 requires Int8G32 KV with G in {{4,8,16}} at D=128 \
+                     or G in {{4,8}} at D=256, and transform NONE (or FWHT_Q8_D256 at D=256) \
+                     (got q8={}, slots={}, hq={}, hkv={}, d={}, tx={})",
                     geom.q8_kv,
                     geom.attend_slots,
                     geom.heads_q,
@@ -1798,6 +1803,40 @@ mod cuda {
 
     /// Borrowed per-visit GPU CoW dispatch view carried inside [`attend::Q8Attend`].
     #[derive(Clone, Copy)]
+    /// Machine-readable reason why `StepCowAttend::attend_hot_paged_or_fallback` fell back from
+    /// tensor-core `attn_prefill_paged` to scalar `kv8_bt_prefill`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    #[repr(usize)]
+    pub(super) enum PagedTcFallbackReason {
+        ExactMode = 0,
+        UnsupportedSlabLayout = 1,
+        UnsupportedGeom = 2,
+        D128DeviceUnsupported = 3,
+        PlanOrOverflow = 4,
+        PartWorkspaceTooSmall = 5,
+    }
+
+    const PAGED_TC_FALLBACK_REASONS: usize = 6;
+    static PAGED_TC_ROUTES: AtomicU64 = AtomicU64::new(0);
+    static PAGED_TC_FALLBACKS: [AtomicU64; PAGED_TC_FALLBACK_REASONS] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+
+    #[cfg(test)]
+    pub(super) fn paged_tc_route_count() -> u64 {
+        PAGED_TC_ROUTES.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn paged_tc_fallback_count(reason: PagedTcFallbackReason) -> u64 {
+        PAGED_TC_FALLBACKS[reason as usize].load(Ordering::Relaxed)
+    }
+
     pub(crate) struct StepCowAttend<'a> {
         pub(crate) pool: &'a RefCell<GpuKvBlockPool>,
         pub(crate) handle: &'a GpuKvSequenceHandle,
@@ -1971,9 +2010,9 @@ mod cuda {
         }
 
         /// Shared hot-slab causal attention helper for `rotary_row` (`n >= 2`) and `rotary_chunk`
-        /// (`n >= 1`): dispatches `attn_prefill_paged` (tensor-core MMA, rounding partial tiles up
-        /// to `CPF_ATTN_Q_TILE = 8`) whenever geometry, slab layout, launch plan, and partial
-        /// workspace admit it, falling back to `kv8_bt_prefill` otherwise.
+        /// (`n >= 1`): dispatches `attn_prefill_paged` (tensor-core MMA, supporting strided
+        /// `HeadMajor` VMM slabs via `kv8_slab_views` and `G in {4,8,16}` at `D=128`, `G in {4,8}`
+        /// at `D=256`) whenever admitted, recording every route and fallback reason.
         #[allow(clippy::too_many_arguments)]
         fn attend_hot_paged_or_fallback(
             &self,
@@ -1992,77 +2031,94 @@ mod cuda {
             sm_count: usize,
         ) -> Result<(), EngError> {
             let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
-            let paged_tc_eligible = !io.exact
-                && slab.shape.layout == Kv8BtSlabLayout::HeadMajor
-                && slab.shape.code_stride_blocks == slab.shape.total_blocks
-                && slab.shape.scale_stride_blocks == slab.shape.total_blocks
-                && (hd == 128 || hd == 256)
-                && hkv > 0
-                && (hq == 4 * hkv || hq == 8 * hkv)
-                && n >= 1
-                && (hd != 128
-                    || io
-                        .ctx
-                        .attn_prefill_d128_paged_supported(hq / hkv, true)
-                        .unwrap_or(false));
-            if paged_tc_eligible {
+            let fallback_reason = if io.exact {
+                Some(PagedTcFallbackReason::ExactMode)
+            } else if slab.shape.layout != Kv8BtSlabLayout::HeadMajor {
+                Some(PagedTcFallbackReason::UnsupportedSlabLayout)
+            } else if !((hd == 128 || hd == 256)
+                && crate::kernels::cuda::resident::kv8_block_table::kv8_bt_supports_attn_geom(
+                    hq, hkv, hd,
+                ))
+            {
+                Some(PagedTcFallbackReason::UnsupportedGeom)
+            } else if hd == 128
+                && !io
+                    .ctx
+                    .attn_prefill_d128_paged_supported(hq / hkv, true)
+                    .unwrap_or(false)
+            {
+                Some(PagedTcFallbackReason::D128DeviceUnsupported)
+            } else {
+                None
+            };
+            if fallback_reason.is_none() && n >= 1 {
                 let geom = CpfAttnGeometry {
                     m: n,
                     n_head: hq,
                     n_kv_head: hkv,
                     head_dim: hd,
                 };
-                if let Some(kv_end) = p0.checked_add(n)
-                    && let Ok(plan) = cpf_attn_launch_plan(geom, kv_end, 0, sm_count)
-                    && let Ok(part_bytes) = cpf_attn_part_bytes(geom, plan)
-                    && part_bytes <= part.bytes()
+                match p0
+                    .checked_add(n)
+                    .and_then(|kv_end| cpf_attn_launch_plan(geom, kv_end, 0, sm_count).ok())
+                    .and_then(|plan| cpf_attn_part_bytes(geom, plan).ok().map(|b| (plan, b)))
                 {
-                    let cells = slab.shape.total_blocks * KV8_BT_BLOCK_TOKENS;
-                    let views = [
-                        kv8_plane_view(slab.k_codes, slab.k_scales, cells, hd),
-                        kv8_plane_view(slab.v_codes, slab.v_scales, cells, hd),
-                    ];
-                    io.ctx.attn_prefill_paged(
-                        io.stream,
-                        AttnPrefillCall {
-                            storage: views[0].layout.storage,
-                            kv_views: Some(views),
-                            shape: AttnPrefillShape {
-                                m: n,
-                                n_head: hq,
-                                n_kv_head: hkv,
-                                head_dim: hd,
-                                cache_rows: cells,
-                                ld: if gated_proj.is_some() { ld } else { 0 },
-                                p0: i64::try_from(p0).map_err(|_| {
-                                    EngError::BadRequest(
-                                        "step cow paged prefill p0 overflows".to_owned(),
-                                    )
-                                })?,
+                    None => {
+                        PAGED_TC_FALLBACKS[PagedTcFallbackReason::PlanOrOverflow as usize]
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some((_, part_bytes)) if part_bytes > part.bytes() => {
+                        PAGED_TC_FALLBACKS[PagedTcFallbackReason::PartWorkspaceTooSmall as usize]
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    Some((plan, part_bytes)) => {
+                        let views = kv8_slab_views(slab)?;
+                        let cells = slab.shape.total_blocks * KV8_BT_BLOCK_TOKENS;
+                        io.ctx.attn_prefill_paged(
+                            io.stream,
+                            AttnPrefillCall {
+                                storage: views[0].layout.storage,
+                                kv_views: Some(views),
+                                shape: AttnPrefillShape {
+                                    m: n,
+                                    n_head: hq,
+                                    n_kv_head: hkv,
+                                    head_dim: hd,
+                                    cache_rows: cells,
+                                    ld: if gated_proj.is_some() { ld } else { 0 },
+                                    p0: i64::try_from(p0).map_err(|_| {
+                                        EngError::BadRequest(
+                                            "step cow paged prefill p0 overflows".to_owned(),
+                                        )
+                                    })?,
+                                },
+                                span: CpfAttnSpan::FULL,
+                                split: CpfAttnSplit {
+                                    max_splits: plan.max_splits,
+                                    min_keys: plan.min_keys,
+                                },
+                                q_tile: CPF_ATTN_Q_TILE,
+                                scale: dims.scale,
+                                q: query,
+                                proj: gated_proj,
+                                sinks: None,
+                                k_cache: views[0].payload,
+                                v_cache: views[1].payload,
+                                part: part.range(0, part_bytes)?,
+                                out: attended,
+                                status: Some(status),
                             },
-                            span: CpfAttnSpan::FULL,
-                            split: CpfAttnSplit {
-                                max_splits: plan.max_splits,
-                                min_keys: plan.min_keys,
+                            AttnBlockTable {
+                                block_table: bt,
+                                max_blocks: self.handle.max_blocks(),
                             },
-                            q_tile: CPF_ATTN_Q_TILE,
-                            scale: dims.scale,
-                            q: query,
-                            proj: gated_proj,
-                            sinks: None,
-                            k_cache: views[0].payload,
-                            v_cache: views[1].payload,
-                            part: part.range(0, part_bytes)?,
-                            out: attended,
-                            status: Some(status),
-                        },
-                        AttnBlockTable {
-                            block_table: bt,
-                            max_blocks: self.handle.max_blocks(),
-                        },
-                    )?;
-                    return Ok(());
+                        )?;
+                        PAGED_TC_ROUTES.fetch_add(1, Ordering::Relaxed);
+                        return Ok(());
+                    }
                 }
+            } else if let Some(reason) = fallback_reason {
+                PAGED_TC_FALLBACKS[reason as usize].fetch_add(1, Ordering::Relaxed);
             }
             io.ctx.kv8_bt_prefill(
                 io.stream,
@@ -3715,6 +3771,39 @@ mod tests {
         };
         assert!(d128_g4.is_supported());
 
+        let d128_g16 = CowKvGeometry {
+            heads_q: 32,
+            head_dim: 128,
+            ..qwen36
+        };
+        assert!(d128_g16.is_supported());
+
+        // Exhaustive contract parity with kv8_bt_supports_attn_geom across (D, G).
+        #[cfg(feature = "native-cuda")]
+        for hd in [64usize, 128, 256, 512] {
+            for g in [1usize, 2, 3, 4, 8, 12, 16, 32] {
+                let geom = CowKvGeometry {
+                    heads_q: g * 2,
+                    heads_kv: 2,
+                    head_dim: hd,
+                    q8_kv: true,
+                    attend_slots: 1,
+                    kv_transform: KvTransformMeta::NONE,
+                };
+                let want = (hd == 128 || hd == 256)
+                    && crate::kernels::cuda::resident::kv8_block_table::kv8_bt_supports_attn_geom(
+                        geom.heads_q,
+                        geom.heads_kv,
+                        hd,
+                    );
+                assert_eq!(
+                    geom.is_supported(),
+                    want,
+                    "CowKvGeometry::is_supported drifted from kv8_bt_supports_attn_geom at hd={hd} g={g}"
+                );
+            }
+        }
+
         // FP16 KV, D=128 FWHT_Q8_D256, and unsupported head_dim / GQA ratios are refused cleanly.
         assert!(
             !CowKvGeometry {
@@ -3732,7 +3821,14 @@ mod tests {
         );
         assert!(
             !CowKvGeometry {
-                heads_q: 32,
+                kv_transform: KvTransformMeta::FWHT_Q8_D256,
+                ..d128_g16
+            }
+            .is_supported()
+        );
+        assert!(
+            !CowKvGeometry {
+                heads_q: 4,
                 ..d128_g8
             }
             .is_supported()
@@ -5627,8 +5723,13 @@ mod tests {
             );
         }
 
-        // Also exercise D=128 G=8 and G=4 through StepCowAttend (both paged FA2 and fallback).
-        for (label, g_hq) in [("d128_g8_none", 16usize), ("d128_g4_none", 8usize)] {
+        // Also exercise D=128 G=4, G=8, and G=16 through StepCowAttend (both paged FA2 and fallback),
+        // asserting exact route/fallback counter deltas so silent fallback cannot pass.
+        for (label, g_hq) in [
+            ("d128_g4_none", 8usize),
+            ("d128_g8_none", 16usize),
+            ("d128_g16_none", 32usize),
+        ] {
             let d_hd = 128usize;
             let d_hkv = 2usize;
             let d_rot = 64usize;
@@ -5739,6 +5840,9 @@ mod tests {
                     .expect("d128 paged supported query"),
                 "{label}: expected D=128 paged FA2 support on CUDA test device"
             );
+            let routes_before = cuda::paged_tc_route_count();
+            let fb_small_before =
+                cuda::paged_tc_fallback_count(cuda::PagedTcFallbackReason::PartWorkspaceTooSmall);
             view.rotary_chunk(
                 &io,
                 d_dims,
@@ -5757,6 +5861,11 @@ mod tests {
                 sm_count,
             )
             .expect("d128 fast rotary_chunk");
+            assert_eq!(
+                cuda::paged_tc_route_count(),
+                routes_before + 1,
+                "{label}: fast rotary_chunk must increment paged_tc_route_count (no silent fallback)"
+            );
             view.rotary_chunk(
                 &io,
                 d_dims,
@@ -5775,6 +5884,11 @@ mod tests {
                 sm_count,
             )
             .expect("d128 fallback rotary_chunk");
+            assert_eq!(
+                cuda::paged_tc_fallback_count(cuda::PagedTcFallbackReason::PartWorkspaceTooSmall),
+                fb_small_before + 1,
+                "{label}: undersized part buffer must record PartWorkspaceTooSmall fallback"
+            );
             let df = read_f32(&d_out_fast, n * g_hq * d_hd);
             let db = read_f32(&d_out_fb, n * g_hq * d_hd);
             let mut d_diff = 0.0f32;
@@ -5816,6 +5930,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::{AtomicU64, Ordering};
 
         if !device_present("cuda_unified_kv_cow_dormant_honeycomb_direct_io_parity_and_metrics") {
             return;
