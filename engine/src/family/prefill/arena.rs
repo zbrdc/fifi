@@ -21,6 +21,7 @@ pub(crate) const ZERO_CHUNK: usize = 8 << 20;
 /// The spans that cover `[0, total)` exactly once, each `1..=chunk` bytes long, contiguous
 /// from 0: the zero fill of a whole arena (the fixup range included) runs through one reused
 /// host buffer of at most [`ZERO_CHUNK`] bytes. Refuses a zero-byte span.
+#[cfg(test)]
 pub(crate) fn zero_spans(total: usize, chunk: usize) -> Result<Vec<(usize, usize)>, EngError> {
     if chunk == 0 {
         return Err(EngError::BadRequest(format!(
