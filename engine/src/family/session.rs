@@ -9031,4 +9031,80 @@ mod tests {
         assert_eq!(c2.finish, Some(DecodeFinish::Length));
         assert_eq!(closed_gen.remaining_tokens(), Some(0));
     }
+
+    #[test]
+    #[ignore = "release benchmark probe for PrefixStore radix-index scaling"]
+    fn prefix_store_radix_scale_probe() {
+        const SHARED: usize = 4_096;
+        const TAIL: usize = 64;
+        for &n in &[256usize, 1_024, 4_096] {
+            let mut store = PrefixStore::<u64, u8>::with_limits(StoreLimits {
+                roots: 4,
+                entries: n + n / 16 + 8,
+            });
+            let mut base_key: Vec<u32> = (0..SHARED as u32).collect();
+            let mut keys: Vec<Vec<u32>> = Vec::with_capacity(n);
+            for i in 0..n {
+                base_key.truncate(SHARED);
+                for j in 0..TAIL {
+                    base_key.push(100_000 + (i as u32).wrapping_mul(131).wrapping_add(j as u32));
+                }
+                if i % 16 == 0 {
+                    // Add an interior branch point so evict_lru_one tests all tiers (0/1/2/3).
+                    let short = base_key[..SHARED - (i % 64)].to_vec();
+                    let _ = store.save_loaded(&short, short[short.len() - 1], 0, SaveKind::Periodic, i as u64);
+                }
+                let kind = if i % 4 == 0 { SaveKind::Periodic } else { SaveKind::Tip };
+                assert!(store.save_loaded(&base_key, base_key[base_key.len() - 1], 0, kind, i as u64).unwrap());
+                keys.push(base_key.clone());
+            }
+            let mut query = keys[n - 1].clone();
+            query.push(999_999);
+            let iters = if n <= 1_024 { 50 } else { 20 };
+
+            let t0 = std::time::Instant::now();
+            let mut last_cand = None;
+            for _ in 0..iters {
+                last_cand = store.restore_candidate(&query, &0);
+            }
+            let cand_us = t0.elapsed().as_secs_f64() * 1_000_000.0 / iters as f64;
+
+            let t1 = std::time::Instant::now();
+            let mut last_uncached = 0;
+            for _ in 0..iters {
+                last_uncached = store.uncached_shared(&query, 0);
+            }
+            let uncached_us = t1.elapsed().as_secs_f64() * 1_000_000.0 / iters as f64;
+
+            let dup_key = &keys[n / 2];
+            let t2 = std::time::Instant::now();
+            for _ in 0..iters {
+                assert!(store.use_duplicate(dup_key, &0, SaveKind::Tip).unwrap());
+            }
+            let dup_us = t2.elapsed().as_secs_f64() * 1_000_000.0 / iters as f64;
+
+            let (evict_ms, evicted_id) = if n <= 1_024
+                || std::env::var_os("FIFI_PROBE_EVICT_4096").is_some()
+            {
+                let before: std::collections::HashSet<u64> =
+                    store.lru.iter().map(|s| s.id).collect();
+                let t3 = std::time::Instant::now();
+                let ok = store.evict_lru_one(None);
+                let ms = t3.elapsed().as_secs_f64() * 1_000.0;
+                assert!(ok);
+                let dropped = before
+                    .into_iter()
+                    .find(|id| !store.lru.iter().any(|s| s.id == *id));
+                (ms, dropped)
+            } else {
+                (-1.0, None)
+            };
+            println!(
+                "n={n} shared={SHARED} tail={TAIL} cand_id={last_cand:?} uncached={last_uncached} \
+                 candidates_us={cand_us:.3} uncached_us={uncached_us:.3} dup_us={dup_us:.3} \
+                 evict_ms={evict_ms:.3} evicted_id={evicted_id:?} lru_after={}",
+                store.entries_len()
+            );
+        }
+    }
 }
