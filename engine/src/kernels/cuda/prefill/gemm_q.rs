@@ -282,11 +282,13 @@ pub(crate) fn q5k_prefill_enabled() -> bool {
     crate::env_switch::rollback_default_on("FIFI_CUDA_GEMM_Q_Q5K")
 }
 
-/// Policy for sub-256 reduction grids (`K=64` for `Q8_0`/`Q5_0` and `K=128` for `NVFP4`):
-/// - `FIFI_CUDA_GEMM_Q_SUB256=0` rolls back to the legacy `K=256` gate on every card.
+/// Policy for sub-256 reduction grids (`K=64` for `Q8_0`/`Q5_0`/`Q4_0`/`IQ4_NL`/`Q2_0`/`MXFP4`
+/// and `K=128` for `NVFP4`):
+/// - `FIFI_CUDA_GEMM_Q_SUB256=0` rolls back to legacy gates (`K=256` for `Q5_0`/`Q8_0`/`NVFP4`,
+///   `K=128` for `Q4_0`/`IQ4_NL`/`Q2_0`/`MXFP4`) on every card.
 /// - `FIFI_CUDA_GEMM_Q_SUB256=1` opts in on any Ampere+ card (`sm_80+`).
 /// - Unset enables automatically on qualified `sm_86` hardware; other architectures stay on the
-///   legacy `K=256` gate until qualified on hardware.
+///   legacy gates until qualified on hardware.
 ///
 /// Malformed or non-UTF-8 overrides warn and fail closed to `false`.
 pub(crate) fn sub256_prefill_enabled_for(cc: (u32, u32), env: Option<&std::ffi::OsStr>) -> bool {

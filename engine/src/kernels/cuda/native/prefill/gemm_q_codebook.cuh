@@ -267,8 +267,11 @@ __device__ __forceinline__ void issue_w_cb_raw(
     const uint32_t valid_step = is_tail64
         ? static_cast<uint32_t>(STEP_BYTES / 2)
         : static_cast<uint32_t>(STEP_BYTES);
+    const bool k_tail_safe = (cb_is_k128<T>() && has_tail64)
+        ? (step_idx + 2 < n_steps_total)
+        : (step_idx + 1 < n_steps_total);
     const int max_row      = rows - 1;
-    const bool safe_bulk   = !is_tail64 && ((tile_m + BM < rows) || (step_idx + 1 < n_steps_total));
+    const bool safe_bulk   = !is_tail64 && ((tile_m + BM < rows) || k_tail_safe);
 
     int r = tx / CHUNKS;
     int c = tx - r * CHUNKS;
@@ -287,6 +290,12 @@ __device__ __forceinline__ void issue_w_cb_raw(
             if (c >= CHUNKS) { c -= CHUNKS; r += 1; }
         }
     } else {
+        const size_t rem_row = row_bytes - k_off;
+        const uint32_t tail_bytes = is_tail64
+            ? valid_step
+            : static_cast<uint32_t>(rem_row < static_cast<size_t>(CHUNKS * 16)
+                                        ? rem_row
+                                        : static_cast<size_t>(CHUNKS * 16));
         #pragma unroll 1
         for (int s = 0; s < STEPS; ++s) {
             if (CHUNKS_TOTAL % 256 == 0 || s * 256 + tx < CHUNKS_TOTAL) {
@@ -295,7 +304,7 @@ __device__ __forceinline__ void issue_w_cb_raw(
                 const uint32_t align_off = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(bptr) & 15u);
                 const uint8_t *src = (bptr - align_off) + c * 16;
                 uint8_t *dst = s_raw + r * STRIDE + c * 16;
-                const uint32_t valid_bytes = align_off + valid_step;
+                const uint32_t valid_bytes = align_off + tail_bytes;
                 if ((!is_tail64 && grow < max_row) ||
                     (static_cast<uint32_t>(c + 1) * 16u) <= valid_bytes) {
                     cp_async_cg_16(dst, src, true);
@@ -848,7 +857,7 @@ inline cudaError_t launch_cb_dp(
 }
 
 inline int cb_dense_split_k(int rows, int k, int m, int bm, int bn, int nsm, bool is_k128) {
-    const int n_steps = is_k128 ? (k >> 7) : (k >> 8);
+    const int n_steps = is_k128 ? ((k + 64) >> 7) : (k >> 8);
     const int64_t ntiles = ceil_div_i64(rows, bm) * ceil_div_i64(m, bn);
     const int max_sk = (bn <= 32) ? 4 : 2;
     const int sk = choose_split_k(ntiles, n_steps, nsm, max_sk);

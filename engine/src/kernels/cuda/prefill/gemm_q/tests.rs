@@ -3726,6 +3726,7 @@ fn gemm_q_k64_codebook_dense_and_mmid_match_fp64() {
         (GemmQType::Q40, 64, 67, 15),
         (GemmQType::Q40, 192, 133, 48),
         (GemmQType::Q20, 64, 67, 15),
+        (GemmQType::Q20, 192, 129, 48),
         (GemmQType::Q20, 192, 133, 48),
         (GemmQType::Mxfp4, 64, 67, 15),
         (GemmQType::Mxfp4, 192, 133, 48),
@@ -3802,8 +3803,12 @@ fn gemm_q_k64_codebook_dense_and_mmid_match_fp64() {
         (GemmQType::Iq4Nl, 64, 71, 6, 37, 2),
         (GemmQType::Iq4Nl, 192, 131, 6, 80, 2),
         (GemmQType::Iq4Nl, 1856, 131, 8, 96, 4),
+        (GemmQType::Q40, 64, 71, 6, 37, 2),
         (GemmQType::Q40, 192, 131, 6, 80, 2),
-        (GemmQType::Q20, 192, 131, 6, 80, 2),
+        (GemmQType::Q20, 64, 71, 6, 37, 2),
+        (GemmQType::Q20, 192, 129, 6, 80, 2),
+        (GemmQType::Q20, 192, 133, 6, 80, 2),
+        (GemmQType::Mxfp4, 64, 71, 6, 37, 2),
         (GemmQType::Mxfp4, 192, 131, 6, 80, 2),
     ];
     for (ci, &(ty, k, n, n_experts, m, top_k)) in mmid_cases.iter().enumerate() {
