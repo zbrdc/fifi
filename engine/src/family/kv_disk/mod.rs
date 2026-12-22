@@ -4175,50 +4175,75 @@ fn read_objects_direct(
             .unwrap_or_else(|p| p.into_inner())
             .take()
             .unwrap_or_default();
-        let outcome = match ring.acquire() {
-            None => Err(DiskMiss::Refused("the read ring is busy".into())),
-            Some(slot) => {
-                let mut prefetch_slot = if deps[index].file_bytes >= 1 << 20 {
-                    prefetch_ring
-                        .as_deref_mut()
-                        .and_then(|pr| pr.acquire().map(|ps| (pr, ps)))
-                } else {
-                    None
-                };
-                let outcome = disk_store::read_object_verified_pipelined_with_mode(
-                    root,
-                    &deps[index],
-                    ring,
-                    slot,
-                    prefetch_slot.as_mut().map(|(pr, ps)| (&mut **pr, *ps)),
-                    allow_page_cache,
-                    &mut |offset, bytes| {
-                        if stop.load(Ordering::Relaxed)
-                            || cancel.is_some_and(|c| c.load(Ordering::Relaxed))
-                        {
-                            return Err(DiskMiss::Refused("the read was stopped".into()));
-                        }
-                        let chunk_end = offset + bytes.len() as u64;
-                        for (dep_start, dep_end, dst) in &mut targets {
-                            let start = offset.max(*dep_start);
-                            let end = chunk_end.min(*dep_end);
-                            if start < end {
-                                let src_start = (start - offset) as usize;
-                                let src_end = (end - offset) as usize;
-                                let dst_start = (start - *dep_start) as usize;
-                                let dst_end = (end - *dep_start) as usize;
-                                dst[dst_start..dst_end].copy_from_slice(&bytes[src_start..src_end]);
-                            }
-                        }
-                        Ok(())
-                    },
-                );
-                if let Some((pr, ps)) = prefetch_slot {
-                    let _ = pr.abandon(ps);
-                }
-                let _ = ring.abandon(slot);
-                outcome
+        let should_stop =
+            || stop.load(Ordering::Relaxed) || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        let full_single_dst = allow_page_cache
+            && targets.len() == 1
+            && targets[0].0 == 0
+            && targets[0].1 == deps[index].file_bytes
+            && targets[0].2.len() as u64 == deps[index].file_bytes;
+        let mut fallback_allow_page_cache = allow_page_cache;
+        let direct_outcome = if full_single_dst {
+            fallback_allow_page_cache = false;
+            match disk_store::read_object_verified_direct_buffered(
+                root,
+                &deps[index],
+                targets[0].2,
+                should_stop,
+            ) {
+                Ok(true) => Some(Ok(())),
+                Ok(false) => None,
+                Err(miss) => Some(Err(miss)),
             }
+        } else {
+            None
+        };
+        let outcome = match direct_outcome {
+            Some(done) => done,
+            None => match ring.acquire() {
+                None => Err(DiskMiss::Refused("the read ring is busy".into())),
+                Some(slot) => {
+                    let mut prefetch_slot = if deps[index].file_bytes >= 1 << 20 {
+                        prefetch_ring
+                            .as_deref_mut()
+                            .and_then(|pr| pr.acquire().map(|ps| (pr, ps)))
+                    } else {
+                        None
+                    };
+                    let outcome = disk_store::read_object_verified_pipelined_with_mode(
+                        root,
+                        &deps[index],
+                        ring,
+                        slot,
+                        prefetch_slot.as_mut().map(|(pr, ps)| (&mut **pr, *ps)),
+                        fallback_allow_page_cache,
+                        &mut |offset, bytes| {
+                            if should_stop() {
+                                return Err(DiskMiss::Refused("the read was stopped".into()));
+                            }
+                            let chunk_end = offset + bytes.len() as u64;
+                            for (dep_start, dep_end, dst) in &mut targets {
+                                let start = offset.max(*dep_start);
+                                let end = chunk_end.min(*dep_end);
+                                if start < end {
+                                    let src_start = (start - offset) as usize;
+                                    let src_end = (end - offset) as usize;
+                                    let dst_start = (start - *dep_start) as usize;
+                                    let dst_end = (end - *dep_start) as usize;
+                                    dst[dst_start..dst_end]
+                                        .copy_from_slice(&bytes[src_start..src_end]);
+                                }
+                            }
+                            Ok(())
+                        },
+                    );
+                    if let Some((pr, ps)) = prefetch_slot {
+                        let _ = pr.abandon(ps);
+                    }
+                    let _ = ring.abandon(slot);
+                    outcome
+                }
+            },
         };
         if let Err(miss) = outcome {
             if matches!(miss, DiskMiss::Corrupt(_) | DiskMiss::Absent) {

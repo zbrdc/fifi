@@ -1617,6 +1617,89 @@ pub(crate) fn read_object_verified_pipelined(
     read_object_verified_pipelined_with_mode(root, dep, ring, slot, prefetch, false, sink)
 }
 
+/// Fast-path verified buffered read straight into a caller-owned full-object destination buffer,
+/// bypassing the staging `ODirectRing` copy and per-chunk `std::thread::scope` sink hop.
+///
+/// Opens with [`open_owned`] (preserving `O_NOFOLLOW`, regularity, single-link, owner-only checks
+/// without `O_DIRECT` on Linux or `F_NOCACHE` on Apple). On Linux this probes already-resident
+/// page-cache bytes via `preadv2(RWF_NOWAIT)` in L2-hot 512 KiB slices; any cache miss returns
+/// `Ok(false)` so the caller falls back to `O_DIRECT` from offset `0`. On non-Linux targets it
+/// reads directly via `pread_at_most`. Enforces the same size bounds, cooperative stop check, and
+/// whole-object SHA-256 + CRC32C verification as [`read_object_verified_pipelined_with_mode`].
+pub(crate) fn read_object_verified_direct_buffered(
+    root: &DiskRoot,
+    dep: &Dependency,
+    dst: &mut [u8],
+    should_stop: impl Fn() -> bool,
+) -> Result<bool, DiskMiss> {
+    if dep.file_bytes == 0 || dep.file_bytes > OBJECT_BYTE_MAX {
+        return Err(corrupt(format!(
+            "dependency {} is {} bytes, outside 1..={OBJECT_BYTE_MAX}",
+            dep.id, dep.file_bytes
+        )));
+    }
+    if dst.len() as u64 != dep.file_bytes {
+        return Err(DiskMiss::Refused(format!(
+            "direct read buffer for {} is {} bytes, expected {}",
+            dep.id,
+            dst.len(),
+            dep.file_bytes
+        )));
+    }
+    let path = root.object_path(&dep.id);
+    let file = open_owned(&path, root.owner_uid)?;
+    let meta = file
+        .metadata()
+        .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
+    if meta.len() != dep.file_bytes {
+        return Err(corrupt(format!(
+            "object {} is {} bytes on disk, the manifest says {} — truncated or padded",
+            dep.id,
+            meta.len(),
+            dep.file_bytes
+        )));
+    }
+    const DIRECT_VERIFY_CHUNK: usize = 512 << 10;
+    let mut hasher = crate::digest::FastSha256::new();
+    let mut crc_state = 0xffff_ffff;
+    let mut done = 0usize;
+    while done < dst.len() {
+        if should_stop() {
+            return Err(DiskMiss::Refused("the read was stopped".into()));
+        }
+        let end = (done + DIRECT_VERIFY_CHUNK).min(dst.len());
+        let slice = &mut dst[done..end];
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        let got = try_preadv2_nowait_exact(&file, slice, done as u64)
+            .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
+        #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+        let got = crate::weights::expert_store::pread_at_most(&file, slice, done as u64)
+            .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
+        if got < slice.len() {
+            #[cfg(all(target_os = "linux", not(target_os = "android")))]
+            return Ok(false);
+            #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+            return Err(corrupt(format!(
+                "object {} ended after {} bytes, the manifest says {} — truncated",
+                dep.id,
+                done + got,
+                dep.file_bytes
+            )));
+        }
+        hasher.update(slice);
+        crc_state = crc32c_resume(crc_state, slice);
+        done = end;
+    }
+    let crc_ok = (crc32c_resume(crc_state, &[]) ^ 0xffff_ffff) == u32::from_be_bytes(dep.crc32c.0);
+    if hasher.finalize()[..] != dep.id.0 || !crc_ok {
+        return Err(corrupt(format!(
+            "object {} fails its hash or CRC32C on read-back",
+            dep.id
+        )));
+    }
+    Ok(true)
+}
+
 /// Like [`read_object_verified_pipelined`], optionally reading through the OS page cache when
 /// `allow_page_cache` is true (skipping `F_NOCACHE` on unpressured Apple Silicon, and probing
 /// resident pages via `preadv2(RWF_NOWAIT)` with seamless `O_DIRECT` fallback on Linux).

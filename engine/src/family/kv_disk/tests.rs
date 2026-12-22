@@ -5272,3 +5272,70 @@ fn dynamic_read_worker_limit_upgrades_and_degrades_with_observed_read_bps() {
         );
     });
 }
+
+#[test]
+fn direct_buffered_read_verifies_payload_and_rejects_corruption_and_cancel() {
+    with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("kv");
+        let (mut cache, _) = KvDisk::open(&root_dir, 128 << 20, &load("82")).unwrap();
+        let len = (1 << 20) + 123_457usize;
+        let payload: Vec<u8> = (0..len).map(|i| ((i * 31) ^ (i >> 7)) as u8).collect();
+        let key = tokens(12_000, 1);
+        store_with_event(
+            &mut cache,
+            &key,
+            Capture::Periodic,
+            vec![ObjectRole::Pages],
+            std::slice::from_ref(&payload),
+            len,
+        );
+        let cand = cache.lookup(&extended(&key, 3)).expect("entry must exist");
+        let manifest = cache.shared.root.read_entry(&cand.sha).unwrap();
+        let dep = manifest.dependencies[0].clone();
+
+        let mut dst = vec![0u8; len];
+        let hit = disk_store::read_object_verified_direct_buffered(
+            &cache.shared.root,
+            &dep,
+            &mut dst,
+            || false,
+        )
+        .expect("direct buffered read must succeed");
+        #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+        assert!(hit, "non-Linux direct buffered read must always populate");
+        if hit {
+            assert_eq!(dst, payload);
+        }
+
+        let err = disk_store::read_object_verified_direct_buffered(
+            &cache.shared.root,
+            &dep,
+            &mut dst,
+            || true,
+        )
+        .expect_err("cancelled read must stop");
+        assert!(matches!(err, DiskMiss::Refused(_)));
+
+        let obj_path = cache.shared.root.object_path(&dep.id);
+        let mut bytes = std::fs::read(&obj_path).unwrap();
+        bytes[len / 2] ^= 0x55;
+        std::fs::write(&obj_path, &bytes).unwrap();
+        let corrupt_res = disk_store::read_object_verified_direct_buffered(
+            &cache.shared.root,
+            &dep,
+            &mut dst,
+            || false,
+        );
+        #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
+        assert!(
+            matches!(corrupt_res, Err(DiskMiss::Corrupt(_))),
+            "corrupted object must fail verification: {corrupt_res:?}"
+        );
+        #[cfg(all(target_os = "linux", not(target_os = "android")))]
+        assert!(
+            matches!(corrupt_res, Err(DiskMiss::Corrupt(_)) | Ok(false)),
+            "unexpected result on corrupted object: {corrupt_res:?}"
+        );
+    });
+}
