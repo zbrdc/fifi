@@ -1925,7 +1925,7 @@ fn start_mellum(
         .map(|options| options.checked().map_err(EngError::BadRequest))
         .transpose()?;
     let kv_disk = kv_cache.is_some();
-    let (engine, bundle, context_limit) = crate::family::step::metal_serve::start_mellum_entry(
+    let (engine, bundle, context_limit) = crate::family::mellum::serve::start_mellum_entry(
         &config.model_dir,
         &config.tokenizer_dir,
         config.context_limit,

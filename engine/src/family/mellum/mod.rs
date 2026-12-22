@@ -5,6 +5,8 @@
 //! envelopes, and explicit rollback semantics live in a declared family module rather than inside
 //! shared step infrastructure.
 
+pub(crate) mod serve;
+
 use crate::EngError;
 use crate::family::step::metal_profile::{is_qualified_m4_max_profile, probe_metal_device_profile};
 

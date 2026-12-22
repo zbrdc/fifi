@@ -3,7 +3,8 @@
 //! executor.
 //!
 //! Qwen3.6-35B-A3B (`qwen3_6_35b_a3b`) GGUF workloads through 256K (`<= 262_144`), Mellum 2.1
-//! (`mellum2_1`) GGUF workloads through 32K (`<= 32_768`), and qualified Inkling 2 Mini
+//! (`mellum2_1`, launcher in `family::mellum::serve`) GGUF workloads through 32K (`<= 32_768`),
+//! and qualified Inkling 2 Mini
 //! (`inkling2_mini`) safetensors workloads through 256K (`<= 262_144`, F16 KV) promote to native
 //! Metal by default on the qualified Apple M4 Max profile (`>= 28 GiB` Metal working set), with
 //! explicit rollback via `FIFI_Q36_METAL=0` / `FIFI_MELLUM_METAL=0` / `FIFI_INKLING2_MINI_METAL=0`.
@@ -25,16 +26,6 @@ use std::time::Instant;
 #[cfg(test)]
 use super::metal_profile::METAL_QUALIFIED_M4_MAX_MIN_WORKING_SET_BYTES;
 use super::metal_profile::{is_qualified_m4_max_profile, probe_metal_device_profile};
-use crate::family::mellum::check_mellum_backend;
-#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-use crate::family::mellum::{
-    DEFAULT_CONTEXT_LIMIT as METAL_MELLUM_DEFAULT_CONTEXT_LIMIT,
-    MAX_CONTEXT_LIMIT as METAL_MELLUM_MAX_CONTEXT_LIMIT,
-};
-#[cfg(test)]
-use crate::family::mellum::{
-    MellumMetalSelection, check_mellum_selection, resolve_mellum_metal_selection,
-};
 
 /// Maximum context limit qualified for default-on Inkling 2 Mini native Metal serving on M4 Max
 /// using FP16 KV. Contexts above 262,144 (including 512K Int8 via
@@ -331,21 +322,21 @@ pub(crate) fn resolve_inkling_metal_global_kv_format(
 /// Per-family identity and policy metadata for opening the shared streaming NVMe disk tier in
 /// [`warm_and_build_metal_step_executor`].
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-struct MetalDiskTierSpec<'a> {
-    label: &'static str,
-    family_dir: &'static str,
-    adapter: &'static str,
-    kv_cache: Option<&'a crate::family::kv_disk::KvCacheSettings>,
-    text_identity: &'a crate::tokenizer::TokenizerIdentity,
-    numeric_path: String,
-    default_on: bool,
+pub(crate) struct MetalDiskTierSpec<'a> {
+    pub(crate) label: &'static str,
+    pub(crate) family_dir: &'static str,
+    pub(crate) adapter: &'static str,
+    pub(crate) kv_cache: Option<&'a crate::family::kv_disk::KvCacheSettings>,
+    pub(crate) text_identity: &'a crate::tokenizer::TokenizerIdentity,
+    pub(crate) numeric_path: String,
+    pub(crate) default_on: bool,
 }
 
 /// Warms a [`MetalStepRunner`]'s Metal compute pipelines (prefill and decode), wraps it in
 /// [`SerialDecode`], and optionally attaches bounded warm prefix reuse and framed streaming NVMe
 /// persistence using [`metal_prefix_reuse_budget`] and [`admit_metal_kept`].
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-fn warm_and_build_metal_step_executor(
+pub(crate) fn warm_and_build_metal_step_executor(
     mut runner: super::metal_runner::MetalStepRunner,
     eos: Vec<u32>,
     sampler_vocab: usize,
@@ -1065,108 +1056,6 @@ fn check_inkling2_mini_metal_backend_with(native_metal: bool) -> Result<(), EngE
     Ok(())
 }
 
-/// Starts a Mellum 2.1 routed-expert GGUF engine on native Metal (`MetalStepRunner` + shared
-/// `SerialDecode` with optional warm prefix reuse).
-#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn start_mellum_entry(
-    model_dir: &Path,
-    tokenizer_dir: &Path,
-    context_limit: Option<u32>,
-    prefix_reuse: bool,
-    kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
-    ready_note: ReadyNote,
-) -> Result<(Engine, TokenizerBundle, u32), EngError> {
-    use super::metal_runner::MetalStepRunner;
-    use crate::family::engine_announce::spawn_planned_engine;
-    use crate::family::executor::KEPT_LIMITS;
-    use crate::family::session::DecodeSession;
-
-    let selection = check_mellum_backend(context_limit)?;
-    let selection_label = selection.label();
-    let gguf_path = select_gguf_for_arch(
-        model_dir,
-        crate::family::mellum::ARCH,
-        "Mellum 2.1 Metal model",
-    )?;
-    let context_limit = context_limit.unwrap_or(METAL_MELLUM_DEFAULT_CONTEXT_LIMIT);
-    if !(2..=METAL_MELLUM_MAX_CONTEXT_LIMIT).contains(&context_limit) {
-        return Err(EngError::BadRequest(format!(
-            "engine config: mellum2_1 context_limit must be between 2 and {METAL_MELLUM_MAX_CONTEXT_LIMIT}, found {context_limit}"
-        )));
-    }
-    let env_chunk = std::env::var("FIFI_METAL_PREFILL_CHUNK").ok();
-    let (max_chunk, chunk_source) =
-        resolve_metal_prefill_chunk(env_chunk.as_deref(), None, context_limit)?;
-
-    // Mellum 2.1 GGUF carries its complete byte-level BPE tokenizer and ChatML/think/tool-call
-    // template in the header.
-    let _ = tokenizer_dir;
-    let bundle = crate::tokenizer::gguf::bundle_from_lone_gguf_for(
-        &gguf_path,
-        crate::family::MELLUM_PROTOCOL,
-    )?;
-    let text_identity = *bundle.identity();
-    let eos = bundle.eos_token_ids().to_vec();
-    let sampler_vocab = usize::try_from(bundle.vocab_size())
-        .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".to_owned()))?;
-    let reuse_limits = prefix_reuse.then_some(KEPT_LIMITS);
-
-    let cache_rows = (context_limit as usize).saturating_add(1);
-    let gguf_for_worker = gguf_path.clone();
-    let (engine, context_limit) = spawn_planned_engine(
-        max_chunk,
-        ready_note,
-        "mellum2_1 metal",
-        move |stages, announce| {
-            stages.begin("opening Mellum 2.1 Metal GGUF");
-            let t0 = Instant::now();
-            let runner =
-                MetalStepRunner::open_gguf_mellum(&gguf_for_worker, cache_rows, max_chunk)?;
-            stages.begin("warming Metal pipelines");
-            let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
-                runner,
-                eos,
-                sampler_vocab,
-                context_limit,
-                max_chunk,
-                reuse_limits,
-                MetalDiskTierSpec {
-                    label: "mellum2_1 metal",
-                    family_dir: "mellum2_1",
-                    adapter: "mellum2_1.metal",
-                    kv_cache: kv_cache.as_ref(),
-                    text_identity: &text_identity,
-                    numeric_path: format!("metal;kv=f16;prefill={max_chunk}"),
-                    default_on: false,
-                },
-            )?;
-            let load_s = t0.elapsed().as_secs_f64();
-            eprintln!(
-                "mellum2_1 metal: loaded {} in {load_s:.2}s (selection={selection_label}, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
-                gguf_for_worker.display(),
-                live_bytes as f64 / (1024.0 * 1024.0),
-            );
-            announce(context_limit);
-            Ok((exec, DecodeSession::default()))
-        },
-    )?;
-
-    Ok((engine, bundle, context_limit))
-}
-
-#[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
-pub(crate) fn start_mellum_entry(
-    _model_dir: &Path,
-    _tokenizer_dir: &Path,
-    context_limit: Option<u32>,
-    _prefix_reuse: bool,
-    _kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
-    _ready_note: ReadyNote,
-) -> Result<(Engine, TokenizerBundle, u32), EngError> {
-    check_mellum_backend(context_limit)?;
-    unreachable!("non-Metal mellum2_1 start is rejected by check_mellum_backend")
-}
-
 /// Backend selection outcome for Flint (`flint`) GGUF native Metal serving.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FlintMetalSelection {
@@ -1714,6 +1603,9 @@ pub(crate) fn start_inkling2_mini_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::family::mellum::{
+        MellumMetalSelection, check_mellum_selection, resolve_mellum_metal_selection,
+    };
 
     #[test]
     fn opt_in_flag_defaults_off_and_rejects_invalid_values() {
