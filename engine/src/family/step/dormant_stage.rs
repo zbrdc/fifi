@@ -2211,11 +2211,7 @@ impl NvmeSpillFile {
         fixed_digest.copy_from_slice(digest);
 
         let old_keys: Vec<(usize, ChunkId)> = if replace_block {
-            self.slots
-                .keys()
-                .filter(|&&(b, _)| b == block_idx)
-                .copied()
-                .collect()
+            self.block_keys(block_idx)
         } else if self.slots.contains_key(&(block_idx, chunk_id)) {
             vec![(block_idx, chunk_id)]
         } else {
@@ -2820,14 +2816,16 @@ impl NvmeSpillFile {
             .is_some_and(|s| s.valid_tokens == valid_tokens && s.digest.as_slice() == digest)
     }
 
+    fn block_keys(&self, block_idx: usize) -> Vec<(usize, ChunkId)> {
+        self.slots
+            .range((block_idx, [0u8; 32])..=(block_idx, [u8::MAX; 32]))
+            .map(|(&k, _)| k)
+            .collect()
+    }
+
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn remove_block(&mut self, block_idx: usize) -> usize {
-        let doomed: Vec<(usize, ChunkId)> = self
-            .slots
-            .keys()
-            .filter(|&&(b, _)| b == block_idx)
-            .copied()
-            .collect();
+        let doomed = self.block_keys(block_idx);
         let removed = doomed.len();
         for k in doomed {
             if let Some(slot) = self.slots.remove(&k) {
@@ -2846,9 +2844,8 @@ impl NvmeSpillFile {
     pub(crate) fn drop_blocks_from(&mut self, min_block_idx: usize) {
         let doomed: Vec<(usize, ChunkId)> = self
             .slots
-            .keys()
-            .filter(|&&(b, _)| b >= min_block_idx)
-            .copied()
+            .range((min_block_idx, [0u8; 32])..)
+            .map(|(&k, _)| k)
             .collect();
         for k in doomed {
             if let Some(slot) = self.slots.remove(&k) {
@@ -2864,11 +2861,9 @@ impl NvmeSpillFile {
                 "dormant_stage: NVMe spill file closed".to_owned(),
             ));
         }
-        let all_keys: Vec<(usize, ChunkId)> = self.slots.keys().copied().collect();
-        for k in all_keys {
-            if let Some(slot) = self.slots.remove(&k) {
-                self.retire_or_defer_slot(k.1, slot.slot_idx);
-            }
+        let old_slots = std::mem::take(&mut self.slots);
+        for ((_, chunk_id), slot) in old_slots {
+            self.retire_or_defer_slot(chunk_id, slot.slot_idx);
         }
         self.reclaim_deferred_fenced_slots();
         self.write_bytes = 0;
