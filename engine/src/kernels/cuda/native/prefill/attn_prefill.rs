@@ -960,21 +960,21 @@ pub(in crate::kernels::cuda) fn attn_prefill_cascade_prefix_paged_launch(
     paged: AttnBlockTableRaw<'_>,
     shared_prefix_tokens: c_int,
 ) -> Result<(), DeviceFailure> {
+    let need = needs(&io)?;
+    check_attn(&io)?;
     if shared_prefix_tokens < 128
         || shared_prefix_tokens % 128 != 0
-        || io.head_dim != 256
-        || io.n_head != 8 * io.n_kv_head
-        || io.window != 0
-        || io.ring != 0
-        || io.m > shared_prefix_tokens
+        || io.ints.head_dim != 256
+        || io.ints.n_head != 8 * io.ints.n_kv_head
+        || io.ints.window != 0
+        || io.ints.ring != 0
+        || io.ints.m > shared_prefix_tokens
         || paged.max_blocks < 1
         || paged.block_tokens != 128
         || (shared_prefix_tokens as i64) > (paged.max_blocks as i64) * (paged.block_tokens as i64)
     {
         return Err(invalid_argument());
     }
-    let need = needs(&io)?;
-    check_attn(&io)?;
     let Some(raw_views) = io.kv_views.as_ref() else {
         return Err(invalid_argument());
     };
