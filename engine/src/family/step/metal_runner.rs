@@ -175,7 +175,7 @@ fn metal_kv_admit_bytes(layout: &StepStateLayout, derived_ring_rows: Option<usiz
         .fold(0usize, usize::saturating_add)
 }
 
-fn open_metal_state<A: super::state::Alloc<Buf = MetalBuffer>>(
+fn open_metal_state<A: super::scratch::Alloc<Buf = MetalBuffer>>(
     alloc: &A,
     layout: &StepStateLayout,
     derived_ring_rows: Option<usize>,
