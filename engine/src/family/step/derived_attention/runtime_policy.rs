@@ -5,14 +5,6 @@
 //! codec defaults, geometry eligibility, ring sizing, split heuristics, and packed word budgets
 //! stay single-sourced across every `LoopStep` and `MetalStepRunner` family.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "shared derived runtime policy consumed by metal_runtime and pending cuda_runtime adoption"
-    )
-)]
-
 use crate::family::step::derived_state::CodecConfig;
 
 /// Regularization factor scaled by mean diagonal of causal `Q^T Q` so Cholesky stays SPD.

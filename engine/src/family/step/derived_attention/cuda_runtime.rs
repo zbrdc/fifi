@@ -21,68 +21,24 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
+#[cfg(test)]
+use super::runtime_policy::tight_part_cap;
+pub(crate) use super::runtime_policy::{
+    DEFAULT_CODEC, DEFAULT_SINK_EXACT, DerivedRuntimeConfig, eligible_geometry,
+    ring_rows_for_prefill,
+};
+use super::runtime_policy::{
+    MAX_Q_SAMPLES_PER_CHUNK, QCOV_REG_EPS, expected_code_words, tight_part_cap_batched,
+};
 use crate::EngError;
 use crate::family::mem::quota::{Charge, Quota};
 use crate::family::step::chunk_identity::optional_tenant_scope_digest;
-use crate::family::step::derived_state::CodecConfig;
 use crate::kernels::cuda::resident::derived_k2v1_attn::{
     DerivedExactTailShape, DerivedK2v1Data, DerivedK2v1GqaShape, DerivedK2v1MergeCombineData,
     DerivedK2v1MergeCombineShape, DerivedKvWindowShape, DerivedQGramData, DerivedQGramShape,
     MAX_EXACT_SPLITS, MAX_GQA_PAGES, MAX_SPLITS,
 };
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
-
-/// Regularization factor scaled by mean diagonal of causal `Q^T Q` so Cholesky stays SPD.
-const QCOV_REG_EPS: f32 = 1e-4;
-
-/// Deterministic packed code words per row from target average bits (matches `kvq_codec::alloc_bits`).
-fn expected_code_words(avg_bits: u8, hd: usize) -> usize {
-    ((f64::from(avg_bits) * hd as f64).round_ties_even() as usize)
-        .clamp(0, hd * 8)
-        .div_ceil(32)
-        .max(1)
-}
-/// Default derived-page codec selected from cross-family `w5`/`w11` Pareto receipts (`K4V4`).
-pub(crate) const DEFAULT_CODEC: CodecConfig = CodecConfig {
-    chunk_rows: 8192,
-    key_bits: 4,
-    value_bits: 4,
-};
-/// Default exact sink prefix rows retained verbatim beside derived pages.
-pub(crate) const DEFAULT_SINK_EXACT: usize = 4;
-/// True when `FIFI_KVQ_DERIVED_STATE=1` and the geometry is supported by the native CUDA derived
-/// kernels (`gqa in 1..=16`, `head_dim` a multiple of `32` in `32..=256`).
-pub(crate) fn eligible_geometry(hq: usize, hkv: usize, hd: usize) -> bool {
-    hkv > 0
-        && hq.is_multiple_of(hkv)
-        && (1..=16).contains(&(hq / hkv))
-        && hd.is_multiple_of(32)
-        && (32..=256).contains(&hd)
-}
-
-/// Physical FP16 ring capacity holding the exact sink prefix, one full unsealed derived chunk,
-/// and one worst-case prefill chunk (minimum `16` rows for decode/short chunks).
-pub(crate) fn ring_rows_for_prefill(prefill_rows: usize) -> usize {
-    DEFAULT_SINK_EXACT
-        .saturating_add(DEFAULT_CODEC.chunk_rows)
-        .saturating_add(prefill_rows.max(16))
-}
-
-/// Query-tile group width (`kTileG = 4` holds 2 CTAs/SM on SM86 with zero spills).
-const DEFAULT_TILE_G: usize = 4;
-/// Upper bound on query rows sampled per prefill chunk for causal `Q^T Q` accumulation.
-const MAX_Q_SAMPLES_PER_CHUNK: usize = 256;
-
-/// Tight upper bound on partial slots across every `1..=cap` page count for `auto_splits`,
-/// preventing spurious `out_m/l/v` reallocations from split-count ceiling rounding.
-fn tight_part_cap(sm_count: usize, cap: usize, gqa: usize, tile_g: usize) -> usize {
-    let target_ctas = sm_count.max(1).saturating_mul(2);
-    let g_tiles = gqa.div_ceil(tile_g.max(1)).max(1);
-    target_ctas
-        .div_ceil(g_tiles)
-        .saturating_add(cap)
-        .saturating_mul(gqa)
-}
 
 /// Hardware-aware split selector targeting `2` CTAs per SM for `tile_g = 4`.
 pub(crate) fn auto_splits(
@@ -92,12 +48,7 @@ pub(crate) fn auto_splits(
     rows_per_page: usize,
     tile_g: usize,
 ) -> usize {
-    let target_ctas = sm_count.max(1).saturating_mul(2);
-    let g_tiles = gqa.div_ceil(tile_g.max(1)).max(1);
-    let denom = n_pages.saturating_mul(g_tiles).max(1);
-    target_ctas
-        .div_ceil(denom)
-        .clamp(1, MAX_SPLITS.min(rows_per_page.max(1)))
+    super::runtime_policy::auto_splits(sm_count, n_pages, gqa, rows_per_page, tile_g, MAX_SPLITS)
 }
 
 /// Batched split selector matching `derived_k2v1_attn_gqa_heads_with_mode` (`grid.z = n_pages * hkv`).
@@ -109,61 +60,20 @@ pub(crate) fn auto_splits_batched(
     rows_per_page: usize,
     tile_g: usize,
 ) -> usize {
-    auto_splits(
+    super::runtime_policy::auto_splits_batched(
         sm_count,
-        n_pages.saturating_mul(hkv),
+        n_pages,
+        hkv,
         gqa,
         rows_per_page,
         tile_g,
+        MAX_SPLITS,
     )
-}
-
-fn tight_part_cap_batched(
-    sm_count: usize,
-    cap: usize,
-    hkv: usize,
-    gqa: usize,
-    tile_g: usize,
-) -> usize {
-    tight_part_cap(sm_count, cap.saturating_mul(hkv), gqa, tile_g)
 }
 
 /// Hardware-aware split selector for exact `sink + tail` across all `n_kv_head` KV heads.
 pub(crate) fn auto_exact_splits(sm_count: usize, n_kv_head: usize) -> usize {
-    let target_ctas = sm_count.max(1).saturating_mul(2);
-    target_ctas
-        .div_ceil(n_kv_head.max(1))
-        .clamp(1, MAX_EXACT_SPLITS)
-}
-
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct DerivedRuntimeConfig {
-    pub(crate) chunk_rows: usize,
-    pub(crate) key_bits: u8,
-    pub(crate) value_bits: u8,
-    pub(crate) sink_exact: usize,
-    pub(crate) tile_g: usize,
-    pub(crate) quota_bytes: usize,
-    pub(crate) ring_mode: bool,
-}
-
-impl DerivedRuntimeConfig {
-    pub(crate) fn default_k4v4_qcov(quota_bytes: usize) -> Self {
-        Self {
-            chunk_rows: DEFAULT_CODEC.chunk_rows,
-            key_bits: DEFAULT_CODEC.key_bits,
-            value_bits: DEFAULT_CODEC.value_bits,
-            sink_exact: DEFAULT_SINK_EXACT,
-            tile_g: DEFAULT_TILE_G,
-            quota_bytes,
-            ring_mode: false,
-        }
-    }
-
-    pub(crate) fn with_ring_mode(mut self, ring_mode: bool) -> Self {
-        self.ring_mode = ring_mode;
-        self
-    }
+    super::runtime_policy::auto_exact_splits(sm_count, n_kv_head, MAX_EXACT_SPLITS)
 }
 
 /// `[page_cap][hkv]` device backing for one `LoopStep` attention slot (`1` `Charge`, `6` D2D
