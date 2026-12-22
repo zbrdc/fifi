@@ -1871,7 +1871,6 @@ impl Raon1Device {
             .as_ref()
             .is_some_and(CompactedExpertStore::is_mailbox_armed)
         {
-            self.stream.synchronize()?;
             self.after_decode_sync()?;
         }
         let n = tokens.len();
