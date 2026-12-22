@@ -6908,8 +6908,6 @@ mod tests {
                     if i == 0 { 0 } else { FED_PREFIX },
                     "{label} i={i}"
                 );
-                part.ensure_writable(&ctx, &stream, FED_PREFIX, pos + 1, ns)
-                    .expect("suffix writable");
                 param_bufs.push(pbuf);
                 parts.push(part);
             }
@@ -6917,6 +6915,15 @@ mod tests {
                 pool.accounting(FED_PREFIX * N_SEQ).deduplicated_blocks(),
                 (N_SEQ - 1) * (FED_PREFIX / KV8_BT_BLOCK_TOKENS),
                 "{label}: all sessions must share 2 physical prefix blocks"
+            );
+            for (part, &pos) in parts.iter_mut().zip(&POSITIONS) {
+                part.ensure_writable(&ctx, &stream, FED_PREFIX, pos + 1, ns)
+                    .expect("suffix writable");
+            }
+            assert_eq!(
+                pool.pool_rc().borrow().stats().in_use_blocks,
+                FED_PREFIX / KV8_BT_BLOCK_TOKENS + N_SEQ,
+                "{label}: 2 shared prefix blocks + 1 private suffix block per session"
             );
 
             // Seed distinct finite suffix KV rows at [FED_PREFIX..pos_i) before attending at pos_i.
