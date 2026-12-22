@@ -4008,7 +4008,8 @@ kernel void derived_exact_tail_prefill_qt16_d256(
   }
 
   // Portable lane->row probe for in-register simdgroup_float8x8 rescaling.
-  threadgroup float *my_probe = &sm.s_sh[0][warp * 2u][0];
+  // Each warp uses 4 disjoint rows x 16 floats = 64 floats across s_sh[2][16][16].
+  threadgroup float *my_probe = &sm.s_sh[warp >> 2u][(warp & 3u) * 4u][0];
   {
     const uint r_el = lane >> 2u;
     const uint c_el = (lane & 3u) * 2u;
