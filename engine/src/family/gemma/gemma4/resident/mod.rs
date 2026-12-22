@@ -168,10 +168,10 @@ pub(crate) fn load(path: &std::path::Path) -> Result<Gemma, EngError> {
         // The planes take the shape's cells: there is one derivation of a ring's cell count.
         let cells = shape.cells;
         let kv = Kv {
-            k_codes: zero(&ctx, n_kv * cells * head)?,
-            k_scales: zero(&ctx, n_kv * cells * (head / 32) * 2)?,
-            v_codes: zero(&ctx, n_kv * cells * head)?,
-            v_scales: zero(&ctx, n_kv * cells * (head / 32) * 2)?,
+            k_codes: zero_on(&ctx, &stream, n_kv * cells * head)?,
+            k_scales: zero_on(&ctx, &stream, n_kv * cells * (head / 32) * 2)?,
+            v_codes: zero_on(&ctx, &stream, n_kv * cells * head)?,
+            v_scales: zero_on(&ctx, &stream, n_kv * cells * (head / 32) * 2)?,
             shape,
             geometry,
             context: CELLS,
@@ -306,6 +306,20 @@ pub(crate) fn load(path: &std::path::Path) -> Result<Gemma, EngError> {
 
 fn zero(ctx: &CudaContext, bytes: usize) -> Result<DeviceBuffer, EngError> {
     ctx.upload(&vec![0u8; bytes])
+}
+
+/// Allocates `bytes` on device and clears them asynchronously on `stream` without host zeroing
+/// or PCIe uploads. Subsequent work on `stream` observes the zeros in stream order.
+fn zero_on(
+    ctx: &CudaContext,
+    stream: &crate::kernels::cuda::context::DeviceStream,
+    bytes: usize,
+) -> Result<DeviceBuffer, EngError> {
+    let buffer = ctx.allocate(bytes)?;
+    if bytes > 0 {
+        buffer.zero_at(stream, 0, bytes)?;
+    }
+    Ok(buffer)
 }
 
 fn vector_filled(ctx: &CudaContext, len: usize, value: f32) -> Result<Vector, EngError> {

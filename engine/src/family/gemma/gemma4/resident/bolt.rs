@@ -40,6 +40,7 @@ use super::bolt_graph::{
 use super::step::layer_buffers;
 use super::{
     Kv, Vector, epsilon, matrix, matrix_from_bytes, matvec, scalar, vector, vector_filled, zero,
+    zero_on,
 };
 use crate::EngError;
 use crate::family::card_fit::CellFigures;
@@ -439,9 +440,6 @@ impl Rows<'_> {
 /// for up to four columns and switches to another above that, so a window of more rows runs the
 /// head in launches of at most this many columns and every row sees the order a lone row sees.
 pub(crate) const HEAD_COLUMNS: usize = 4;
-
-/// The bytes of one zero write when a sequence clears its planes.
-const ZERO_CHUNK: usize = 8 << 20;
 
 static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1583,11 +1581,7 @@ impl Bolt {
     /// planes together. The sequence takes a new id, so a captured decode graph never replays the
     /// old planes.
     fn grow_planes(&self, seq: &mut BoltSeq, cells: usize, fed: usize) -> Result<(), EngError> {
-        let zeros = zero(&self.ctx, ZERO_CHUNK)?;
-        let built = self.build_kv(&zeros, cells, Some(&seq.kv));
-        let drained = self.stream.synchronize();
-        let mut grown = built?;
-        drained?;
+        let mut grown = self.build_kv(cells, Some(&seq.kv))?;
         let keep = fed.min(seq.cells);
         for (old, new) in seq.kv.iter().zip(grown.iter_mut()) {
             let (Some(old), Some(new)) = (old, new) else {
@@ -1634,15 +1628,7 @@ impl Bolt {
         seq.kv = Vec::new();
         seq.cells = 0;
         let cells = seq.lease.cells();
-        // One zero chunk on the device, copied down every plane: the planes are cleared at
-        // device speed and no host memory the size of a plane is touched.
-        let zeros = zero(&self.ctx, ZERO_CHUNK)?;
-        let built = self.build_kv(&zeros, cells, None);
-        // The queued copies read `zeros`: the stream drains before it drops, whether or not the
-        // build succeeded.
-        let drained = self.stream.synchronize();
-        seq.kv = built?;
-        drained?;
+        seq.kv = self.build_kv(cells, None)?;
         seq.cells = cells;
         seq.id = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -1664,21 +1650,10 @@ impl Bolt {
     /// a ring has the same cells at any context, so the caller moves those across.
     fn build_kv(
         &self,
-        zeros: &DeviceBuffer,
         cells: usize,
         holds: Option<&[Option<Kv>]>,
     ) -> Result<Vec<Option<Kv>>, EngError> {
-        let ctx = &self.ctx;
-        let plane = |bytes: usize| -> Result<DeviceBuffer, EngError> {
-            let buffer = ctx.allocate(bytes)?;
-            let mut at = 0;
-            while at < bytes {
-                let len = ZERO_CHUNK.min(bytes - at);
-                ctx.copy_device(&self.stream, zeros.range(0, len)?, buffer.range(at, len)?)?;
-                at += len;
-            }
-            Ok(buffer)
-        };
+        let plane = |bytes: usize| zero_on(&self.ctx, &self.stream, bytes);
         let mut kv = Vec::with_capacity(LAYERS);
         for (index, layer) in self.layers.iter().enumerate() {
             let head = layer.head;
