@@ -955,6 +955,11 @@ mod tests {
                 .expect("seal page 1 (grows cap)");
             assert_eq!(slot_a.sealed_pages(), 2);
             assert_eq!(slot_a.sealed_rows(), 32);
+            assert!(slot_a.charged_bytes() > 0);
+            assert!(!slot_a.is_exact_k2v1());
+            let qcov = regularized_qcov(&identity_metric(hd), hd).expect("qcov");
+            assert_eq!(qcov.len(), hd * hd);
+            assert!(qcov[0] > 1.0);
 
             slot_a
                 .decode_attend(
@@ -998,6 +1003,15 @@ mod tests {
             assert_eq!(rt.active_slots(), 2);
             let used_both = rt.quota_used();
             assert!(used_both > 0);
+            rt.get_or_create_slot(&ctx, Some("tenant-a"), 0, hkv, gqa, hd, 1)
+                .expect("slot_a truncate")
+                .truncate_to_sealed_pages(1);
+            assert_eq!(
+                rt.get_or_create_slot(&ctx, Some("tenant-a"), 0, hkv, gqa, hd, 1)
+                    .expect("slot_a check")
+                    .sealed_pages(),
+                1
+            );
             rt.clear_tenant(Some("tenant-a"));
             assert_eq!(rt.active_slots(), 1);
             assert!(rt.quota_used() < used_both);

@@ -168,6 +168,8 @@ mod tests {
 
     #[test]
     fn policy_helpers_cover_geometry_splits_and_word_budgets() {
+        assert!(QCOV_REG_EPS > 0.0);
+        assert_eq!(MAX_Q_SAMPLES_PER_CHUNK, 256);
         assert!(eligible_geometry(32, 8, 128));
         assert!(eligible_geometry(16, 1, 256));
         assert!(!eligible_geometry(17, 1, 128));
