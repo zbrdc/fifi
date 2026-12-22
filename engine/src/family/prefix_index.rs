@@ -516,6 +516,88 @@ impl<V> TokenPrefixIndex<V> {
         let val = self.nodes[node_idx].values.last()?;
         Some((sp, kl, val))
     }
+
+    /// Returns the length of the longest common prefix between `prompt` and any stored key.
+    pub(crate) fn longest_lcp_len(&self, prompt: &[u32]) -> usize {
+        if self.len == 0 || prompt.is_empty() {
+            return 0;
+        }
+        let mut cur = 0usize;
+        let mut pos = 0usize;
+        while pos < prompt.len() {
+            let Some(child) = self.nodes[cur].children.get(prompt[pos]) else {
+                break;
+            };
+            let edge = self.nodes[child].edge_slice();
+            let off = common_prefix_len(edge, &prompt[pos..]);
+            pos += off;
+            if off < edge.len() {
+                break;
+            }
+            cur = child;
+        }
+        pos
+    }
+
+    /// Visits every stored value with its maximal-extension branch count (`0`, `1`, or `2`) among
+    /// strictly longer keys in this trie, using an iterative post-order pass (`O(nodes)`).
+    ///
+    /// Matches `PrefixStore::evict_lru_one`:
+    /// - `0`: no strictly longer key exists under this node.
+    /// - `1`: all strictly longer keys form one chain with a unique deepest key.
+    /// - `2`: at least two incomparable (or tied deepest duplicate) longer keys exist.
+    pub(crate) fn for_each_branch_rank(&self, mut f: impl FnMut(&V, u8)) {
+        if self.len == 0 {
+            return;
+        }
+        // State per node: 0 = empty subtree, 1 = leaf with 1 val, 2 = leaf with >=2 vals,
+        // 3 = maxima 1 below, 4 = maxima 2 below.
+        let mut states = vec![0u8; self.nodes.len()];
+        let mut stack: Vec<(usize, bool)> = vec![(0, false)];
+        while let Some((idx, expanded)) = stack.pop() {
+            if !expanded {
+                stack.push((idx, true));
+                self.nodes[idx].children.for_each_child(|child| {
+                    stack.push((child, false));
+                });
+                continue;
+            }
+            let mut active = 0u8;
+            let mut sole_state = 0u8;
+            self.nodes[idx].children.for_each_child(|child| {
+                let st = states[child];
+                if st != 0 {
+                    active = active.saturating_add(1);
+                    sole_state = st;
+                }
+            });
+            let vals = &self.nodes[idx].values;
+            let (maxima, state) = match active {
+                0 => (
+                    0,
+                    if vals.is_empty() {
+                        0
+                    } else if vals.len() == 1 {
+                        1
+                    } else {
+                        2
+                    },
+                ),
+                1 => {
+                    let m = match sole_state {
+                        2 | 4 => 2,
+                        _ => 1,
+                    };
+                    (m, if m == 2 { 4 } else { 3 })
+                }
+                _ => (2, 4),
+            };
+            states[idx] = state;
+            for v in vals {
+                f(v, maxima);
+            }
+        }
+    }
 }
 
 fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
@@ -724,5 +806,63 @@ mod tests {
         assert_eq!(trie.remove_matching(&[5, 1], |&v| v == 101), Some(101));
         assert_eq!(trie.get(&[5, 1, 2, 3, 4]), Some(&100));
         assert_eq!(trie.longest_prefix(&[5, 1, 2, 3, 4, 5], 5), Some((5, &100)));
+    }
+
+    #[test]
+    fn longest_lcp_and_branch_ranks_match_oracle() {
+        let mut trie = TokenPrefixIndex::<u64>::new();
+        let entries: &[(u64, &[u32])] = &[
+            (0, &[9]),
+            (1, &[1]),
+            (2, &[1, 2]),
+            (3, &[1, 2]),
+            (4, &[1, 3]),
+            (5, &[1, 2, 3, 4]),
+        ];
+        for &(id, k) in entries {
+            trie.insert(Arc::from(k), id);
+        }
+        assert_eq!(trie.longest_lcp_len(&[1, 2, 3, 99]), 3);
+        assert_eq!(trie.longest_lcp_len(&[8, 7]), 0);
+        assert_eq!(trie.longest_lcp_len(&[]), 0);
+
+        let mut ranks = HashMap::new();
+        trie.for_each_branch_rank(|&id, r| {
+            ranks.insert(id, r);
+        });
+        // [9], [1,3], [1,2,3,4] are leaves (0); [1,2] has single extender [1,2,3,4] (1);
+        // [1] has incomparable [1,2,3,4] and [1,3] (2).
+        assert_eq!(ranks[&0], 0);
+        assert_eq!(ranks[&1], 2);
+        assert_eq!(ranks[&2], 1);
+        assert_eq!(ranks[&3], 1);
+        assert_eq!(ranks[&4], 0);
+        assert_eq!(ranks[&5], 0);
+
+        // Removing [1,2,3,4] exposes duplicate [1,2] leaves: [1] still has rank 2.
+        assert_eq!(trie.remove_matching(&[1, 2, 3, 4], |&v| v == 5), Some(5));
+        ranks.clear();
+        trie.for_each_branch_rank(|&id, r| {
+            ranks.insert(id, r);
+        });
+        assert_eq!(ranks[&1], 2);
+        assert_eq!(ranks[&2], 0);
+        assert_eq!(ranks[&3], 0);
+
+        // Removing [1,3] leaves only duplicate [1,2] under [1]: rank stays 2.
+        assert_eq!(trie.remove_matching(&[1, 3], |&v| v == 4), Some(4));
+        ranks.clear();
+        trie.for_each_branch_rank(|&id, r| {
+            ranks.insert(id, r);
+        });
+        assert_eq!(ranks[&1], 2);
+
+        // Removing one duplicate [1,2] turns [1] into a single-chain interior (rank 1).
+        assert_eq!(trie.remove_matching(&[1, 2], |&v| v == 3), Some(3));
+        ranks.clear();
+        trie.for_each_branch_rank(|&id, r| {
+            ranks.insert(id, r);
+        });
+        assert_eq!(ranks[&1], 1);
     }
 }

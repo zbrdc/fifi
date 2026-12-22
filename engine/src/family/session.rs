@@ -896,11 +896,7 @@ impl DecodeSession {
         let pending = self.prefix_save_pending(key, fed)?;
         if let Some(admit) = admit {
             // An exact match can be reused or promoted without a copy or a memory probe.
-            let duplicate = store
-                .roots
-                .iter()
-                .chain(&store.lru)
-                .any(|entry| store.matches_scope(entry, &path) && entry.saved.key == key);
+            let duplicate = store.contains_exact(key, &path);
             if !duplicate && !admit()? {
                 store.save_refusals += 1;
                 return Ok(false);
@@ -1002,17 +998,10 @@ impl DecodeSession {
         for (id, is_root, _len) in store.candidates(prompt, &path) {
             if let Some((key, pending)) = store.restore_entry(id, is_root, &mut restore)? {
                 if store.protect_recent_longer {
-                    let active_tenant = store.active_tenant;
-                    for stored in store.roots.iter_mut().chain(&mut store.lru) {
-                        if stored.saved.path == path
-                            && stored.saved.tenant == active_tenant
-                            && key.starts_with(&stored.saved.key)
-                        {
-                            stored.requests_since_use = 0;
-                        }
-                    }
+                    store.touch_ancestors(&key, &path);
                 }
-                self.history.clone_from(&key);
+                self.history.clear();
+                self.history.extend_from_slice(&key);
                 self.prompt_len = key.len();
                 self.pending = Some(pending);
                 self.finished = false; // a restored session is not finished
@@ -1369,6 +1358,8 @@ pub(crate) struct PrefixStore<S, P> {
     roots: Vec<Stored<S, P>>,
     /// The LRU entries, from the least to the most recently used.
     lru: Vec<Stored<S, P>>,
+    /// Scoped radix index mirroring `roots` and `lru` by `(tenant, path_id)` and entry `id`.
+    index: ScopedRadix,
     limits: StoreLimits,
     /// CUDA pinned stores opt in; other executors keep the legacy eviction rules.
     protect_recent_longer: bool,
@@ -1482,6 +1473,7 @@ impl<S, P> PrefixStore<S, P> {
         Self {
             roots: Vec::new(),
             lru: Vec::new(),
+            index: ScopedRadix::new(),
             limits,
             protect_recent_longer: false,
             blocks_per_lineage: false,
@@ -1621,10 +1613,18 @@ impl<S, P> PrefixStore<S, P> {
     where
         P: PartialEq,
     {
-        self.roots
+        let path_id = self.find_path_id(path)?;
+        if let Some(id) = self.index.get_id(true, self.active_tenant, path_id, key) {
+            return self
+                .roots
+                .iter()
+                .find(|stored| stored.id == id)
+                .map(|stored| &stored.saved.state);
+        }
+        let id = self.index.get_id(false, self.active_tenant, path_id, key)?;
+        self.lru
             .iter()
-            .chain(&self.lru)
-            .find(|stored| stored.saved.key.as_slice() == key && self.matches_scope(stored, path))
+            .find(|stored| stored.id == id)
             .map(|stored| &stored.saved.state)
     }
 
@@ -1636,20 +1636,7 @@ impl<S, P> PrefixStore<S, P> {
     /// restore that took the longest common prefix reports 0.
     pub(crate) fn uncached_shared(&self, prompt: &[u32], restored: usize) -> u32 {
         // `restored` is the floor: the count saturates at 0 when every key shares less.
-        let mut longest = restored;
-        for stored in self.roots.iter().chain(&self.lru) {
-            if stored.saved.tenant != self.active_tenant {
-                continue;
-            }
-            let shared = stored
-                .saved
-                .key
-                .iter()
-                .zip(prompt)
-                .take_while(|(key, token)| key == token)
-                .count();
-            longest = longest.max(shared);
-        }
+        let longest = restored.max(self.index.longest_lcp_in_tenant(self.active_tenant, prompt));
         u32::try_from(longest - restored).unwrap_or(u32::MAX)
     }
 
@@ -1657,13 +1644,10 @@ impl<S, P> PrefixStore<S, P> {
     /// most recently used.
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn entries_lru(&self) -> impl Iterator<Item = (&[u32], SaveKind, &S)> {
-        self.roots.iter().chain(&self.lru).map(|stored| {
-            (
-                stored.saved.key.as_slice(),
-                stored.kind,
-                &stored.saved.state,
-            )
-        })
+        self.roots
+            .iter()
+            .chain(&self.lru)
+            .map(|stored| (stored.saved.key.as_ref(), stored.kind, &stored.saved.state))
     }
 
     /// Every stored entry together with its owning canonical tenant label (when scoped).
@@ -1672,7 +1656,7 @@ impl<S, P> PrefixStore<S, P> {
     ) -> impl Iterator<Item = (&[u32], SaveKind, &S, Option<&str>)> {
         self.roots.iter().chain(&self.lru).map(|stored| {
             (
-                stored.saved.key.as_slice(),
+                stored.saved.key.as_ref(),
                 stored.kind,
                 &stored.saved.state,
                 stored.saved.tenant_label.as_deref(),
@@ -1691,7 +1675,143 @@ impl<S, P> PrefixStore<S, P> {
     }
 }
 
+impl<S, P> PrefixStore<S, P> {
+    fn push_root(&mut self, stored: Stored<S, P>) {
+        self.index.insert(
+            true,
+            stored.saved.tenant,
+            stored.path_id,
+            std::sync::Arc::clone(&stored.saved.key),
+            stored.id,
+        );
+        self.roots.push(stored);
+    }
+
+    fn push_lru(&mut self, stored: Stored<S, P>) {
+        self.index.insert(
+            false,
+            stored.saved.tenant,
+            stored.path_id,
+            std::sync::Arc::clone(&stored.saved.key),
+            stored.id,
+        );
+        self.lru.push(stored);
+    }
+
+    fn remove_root_at(&mut self, pos: usize) -> Stored<S, P> {
+        let removed = self.roots.remove(pos);
+        self.index.remove(
+            true,
+            removed.saved.tenant,
+            removed.path_id,
+            &removed.saved.key,
+            removed.id,
+        );
+        removed
+    }
+
+    fn remove_lru_at(&mut self, pos: usize) -> Stored<S, P> {
+        let removed = self.lru.remove(pos);
+        self.index.remove(
+            false,
+            removed.saved.tenant,
+            removed.path_id,
+            &removed.saved.key,
+            removed.id,
+        );
+        removed
+    }
+
+    fn retain_roots(&mut self, mut keep: impl FnMut(&Stored<S, P>) -> bool) {
+        let mut kept = Vec::with_capacity(self.roots.len());
+        for entry in self.roots.drain(..) {
+            if keep(&entry) {
+                kept.push(entry);
+            } else {
+                self.index.remove(
+                    true,
+                    entry.saved.tenant,
+                    entry.path_id,
+                    &entry.saved.key,
+                    entry.id,
+                );
+            }
+        }
+        self.roots = kept;
+    }
+
+    fn retain_lru(&mut self, mut keep: impl FnMut(&Stored<S, P>) -> bool) {
+        let mut kept = Vec::with_capacity(self.lru.len());
+        for entry in self.lru.drain(..) {
+            if keep(&entry) {
+                kept.push(entry);
+            } else {
+                self.index.remove(
+                    false,
+                    entry.saved.tenant,
+                    entry.path_id,
+                    &entry.saved.key,
+                    entry.id,
+                );
+            }
+        }
+        self.lru = kept;
+    }
+}
+
 impl<S, P: PartialEq> PrefixStore<S, P> {
+    fn find_path_id(&self, path: &P) -> Option<u64> {
+        self.roots
+            .iter()
+            .chain(&self.lru)
+            .find(|stored| &stored.saved.path == path)
+            .map(|stored| stored.path_id)
+    }
+
+    fn acquire_path_id(&mut self, path: &P) -> u64 {
+        self.find_path_id(path)
+            .unwrap_or_else(|| self.index.alloc_path_id())
+    }
+
+    fn contains_exact(&self, key: &[u32], path: &P) -> bool {
+        let Some(path_id) = self.find_path_id(path) else {
+            return false;
+        };
+        self.index
+            .get_id(true, self.active_tenant, path_id, key)
+            .is_some()
+            || self
+                .index
+                .get_id(false, self.active_tenant, path_id, key)
+                .is_some()
+    }
+
+    fn touch_ancestors(&mut self, key: &[u32], path: &P) {
+        let Some(path_id) = self.find_path_id(path) else {
+            return;
+        };
+        let root_ids = self
+            .index
+            .prefix_ids(true, self.active_tenant, path_id, key, key.len());
+        if !root_ids.is_empty() {
+            for stored in &mut self.roots {
+                if root_ids.contains(&stored.id) {
+                    stored.requests_since_use = 0;
+                }
+            }
+        }
+        let lru_ids = self
+            .index
+            .prefix_ids(false, self.active_tenant, path_id, key, key.len());
+        if !lru_ids.is_empty() {
+            for stored in &mut self.lru {
+                if lru_ids.contains(&stored.id) {
+                    stored.requests_since_use = 0;
+                }
+            }
+        }
+    }
+
     #[inline]
     fn matches_scope(&self, stored: &Stored<S, P>, path: &P) -> bool {
         &stored.saved.path == path && stored.saved.tenant == self.active_tenant
@@ -1721,7 +1841,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
             .map(|stored| {
                 let (restore_ms_hint, restore_bytes) = describe(&stored.saved.state);
                 crate::sched::slo::PrefixCatalogEntry {
-                    key: std::sync::Arc::from(stored.saved.key.as_slice()),
+                    key: std::sync::Arc::clone(&stored.saved.key),
                     pinned: stored.kind == SaveKind::Root,
                     restore_ms_hint,
                     restore_bytes,
@@ -1732,11 +1852,10 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
 
     /// Removes and returns the stored LRU snapshot matching `(key, path)`, if present.
     pub(crate) fn take_snapshot(&mut self, key: &[u32], path: &P) -> Option<S> {
-        let index = self
-            .lru
-            .iter()
-            .position(|stored| self.matches_scope(stored, path) && stored.saved.key == key)?;
-        Some(self.lru.remove(index).saved.state)
+        let path_id = self.find_path_id(path)?;
+        let id = self.index.get_id(false, self.active_tenant, path_id, key)?;
+        let index = self.lru.iter().position(|stored| stored.id == id)?;
+        Some(self.remove_lru_at(index).saved.state)
     }
 
     /// Returns the sole non-root LRU entry `(key, kind, state, tenant_label)` when this store holds
@@ -1757,7 +1876,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         }
         let stored = self.lru.first()?;
         (stored.saved.tenant == self.active_tenant).then_some((
-            stored.saved.key.as_slice(),
+            stored.saved.key.as_ref(),
             stored.kind,
             &stored.saved.state,
             stored.saved.tenant_label.as_deref(),
@@ -1779,7 +1898,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         let restored = self.restored?;
         let stored = self.lru.iter().find(|entry| entry.id == restored)?;
         (stored.saved.tenant == self.active_tenant).then_some((
-            stored.saved.key.as_slice(),
+            stored.saved.key.as_ref(),
             stored.kind,
             &stored.saved.state,
             stored.saved.tenant_label.as_deref(),
@@ -1798,12 +1917,14 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         )
     )]
     pub(crate) fn remove_lru_key(&mut self, key: &[u32]) -> bool {
-        let Some(index) = self.lru.iter().position(|stored| {
-            stored.saved.key == key && stored.saved.tenant == self.active_tenant
-        }) else {
+        let ids = self.index.exact_ids(false, self.active_tenant, key);
+        if ids.is_empty() {
+            return false;
+        }
+        let Some(index) = self.lru.iter().position(|stored| ids.contains(&stored.id)) else {
             return false;
         };
-        let removed = self.lru.remove(index);
+        let removed = self.remove_lru_at(index);
         if self.restored == Some(removed.id) {
             self.restored = None;
         }
@@ -1818,17 +1939,22 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         path: &P,
         eligible: impl Fn(&S) -> bool,
     ) -> Option<S> {
-        if !self.protect_recent_longer {
+        if !self.protect_recent_longer || key.is_empty() {
+            return None;
+        }
+        let path_id = self.find_path_id(path)?;
+        let ids = self
+            .index
+            .prefix_ids(false, self.active_tenant, path_id, key, key.len() - 1);
+        if ids.is_empty() {
             return None;
         }
         let index = self.lru.iter().position(|stored| {
             stored.kind == SaveKind::Tip
-                && self.matches_scope(stored, path)
-                && stored.saved.key.len() < key.len()
-                && key.starts_with(&stored.saved.key)
+                && ids.contains(&stored.id)
                 && eligible(&stored.saved.state)
         })?;
-        let stored = self.lru.remove(index);
+        let stored = self.remove_lru_at(index);
         if self.restored == Some(stored.id) {
             self.restored = None;
             self.restored_replaces += 1;
@@ -1860,13 +1986,23 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
     ) -> bool {
         let per_lineage = self.blocks_per_lineage;
         let active_tenant = self.active_tenant;
+        let exact_ids = self.index.exact_ids_all(active_tenant, key);
+        let lineage_ids = if kind == SaveKind::Block && per_lineage && !key.is_empty() {
+            self.find_path_id(path)
+                .map(|pid| {
+                    self.index
+                        .prefix_ids(false, active_tenant, pid, key, key.len() - 1)
+                })
+                .unwrap_or_default()
+        } else {
+            std::collections::HashSet::new()
+        };
         let rolls = |entry: &Stored<S, P>| {
             kind == SaveKind::Block
                 && entry.kind == SaveKind::Block
                 && entry.saved.path == *path
                 && entry.saved.tenant == active_tenant
-                && (!per_lineage
-                    || (entry.saved.key.len() < key.len() && key.starts_with(&entry.saved.key)))
+                && (!per_lineage || lineage_ids.contains(&entry.id))
         };
         let (list, limit) = if kind == SaveKind::Root {
             (&self.roots, self.limits.roots)
@@ -1883,9 +2019,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         // A duplicate returned before room planning. An equal key still here belongs
         // to a different path within the same tenant and will be replaced, whether it is a root
         // or an LRU entry.
-        let replaced = |entry: &Stored<S, P>| {
-            (entry.saved.key == key && entry.saved.tenant == active_tenant) || rolls(entry)
-        };
+        let replaced = |entry: &Stored<S, P>| exact_ids.contains(&entry.id) || rolls(entry);
         let victim = if list.len() >= limit && !list.iter().any(replaced) {
             let index = if kind == SaveKind::Root {
                 self.first_unprotected_root(key.len())
@@ -1909,11 +2043,13 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
                 return false;
             }
         }
-        self.roots.retain(survives);
-        self.lru.retain(|entry| {
-            self.block_rolls += u64::from(rolls(entry));
+        self.retain_roots(survives);
+        let mut rolled = 0u64;
+        self.retain_lru(|entry| {
+            rolled += u64::from(rolls(entry));
             survives(entry)
         });
+        self.block_rolls += rolled;
         self.room_removals += u64::from(victim.is_some());
         true
     }
@@ -1965,13 +2101,18 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         // path; the reserve above already made their room.
         if kind == SaveKind::Tip {
             let active_tenant = self.active_tenant;
-            let other_path = |stored: &Stored<S, P>| {
-                stored.saved.key == key
-                    && stored.saved.tenant == active_tenant
-                    && stored.saved.path != path
-            };
-            self.roots.retain(|stored| !other_path(stored));
-            self.lru.retain(|stored| !other_path(stored));
+            let root_same_ids = self.index.exact_ids(true, active_tenant, key);
+            if !root_same_ids.is_empty() {
+                self.retain_roots(|stored| {
+                    !(root_same_ids.contains(&stored.id) && stored.saved.path != path)
+                });
+            }
+            let lru_same_ids = self.index.exact_ids(false, active_tenant, key);
+            if !lru_same_ids.is_empty() {
+                self.retain_lru(|stored| {
+                    !(lru_same_ids.contains(&stored.id) && stored.saved.path != path)
+                });
+            }
             if self.limits.entries == 0 {
                 self.save_refusals += 1;
                 return Ok(false);
@@ -1984,7 +2125,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
                 }
                 match self.first_unprotected(key.len()) {
                     Some(pos) => {
-                        self.lru.remove(pos);
+                        self.remove_lru_at(pos);
                         self.room_removals += 1;
                     }
                     None => {
@@ -2008,12 +2149,14 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         loop {
             match snapshot() {
                 Ok(state) => {
+                    let path_id = self.acquire_path_id(&path);
                     let stored = Stored {
                         id: self.next_id,
+                        path_id,
                         kind,
                         requests_since_use: 0,
                         saved: SavedPrefix {
-                            key: key.to_vec(),
+                            key: std::sync::Arc::from(key),
                             pending,
                             path,
                             tenant: self.active_tenant,
@@ -2023,10 +2166,10 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
                     };
                     self.next_id += 1;
                     match kind {
-                        SaveKind::Root => self.roots.push(stored),
-                        SaveKind::Periodic | SaveKind::Block => self.lru.push(stored),
+                        SaveKind::Root => self.push_root(stored),
+                        SaveKind::Periodic | SaveKind::Block => self.push_lru(stored),
                         SaveKind::Tip => {
-                            self.lru.push(stored);
+                            self.push_lru(stored);
                             // (f) A tip that extends the restored entry replaces it.
                             if self.drop_restored_ancestor(key) {
                                 self.restored_replaces += 1;
@@ -2041,13 +2184,13 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
                 }
                 Err(EngError::MemoryPlan(_)) => match self.first_unprotected(key.len()) {
                     Some(pos) => {
-                        self.lru.remove(pos);
+                        self.remove_lru_at(pos);
                         self.room_removals += 1;
                     }
                     None if kind == SaveKind::Root => {
                         match self.first_unprotected_root(key.len()) {
                             Some(pos) => {
-                                self.roots.remove(pos);
+                                self.remove_root_at(pos);
                                 self.room_removals += 1;
                             }
                             None => {
@@ -2088,15 +2231,16 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
     /// A promotion that finds no root to drop leaves the entry in the LRU list as a use and
     /// returns `Some(false)`.
     fn use_duplicate(&mut self, key: &[u32], path: &P, kind: SaveKind) -> Option<bool> {
-        let same =
-            |stored: &Stored<S, P>| stored.saved.key == key && self.matches_scope(stored, path);
-        if let Some(pos) = self.roots.iter().position(same) {
+        let path_id = self.find_path_id(path)?;
+        if let Some(id) = self.index.get_id(true, self.active_tenant, path_id, key) {
+            let pos = self.roots.iter().position(|stored| stored.id == id)?;
             let mut stored = self.roots.remove(pos);
             stored.requests_since_use = 0;
             self.roots.push(stored);
             return Some(true);
         }
-        let pos = self.lru.iter().position(same)?;
+        let id = self.index.get_id(false, self.active_tenant, path_id, key)?;
+        let pos = self.lru.iter().position(|stored| stored.id == id)?;
         let mut stored = self.lru.remove(pos);
         stored.requests_since_use = 0;
         if kind != SaveKind::Root || self.limits.roots == 0 {
@@ -2108,14 +2252,21 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
                 self.lru.push(stored);
                 return Some(false);
             };
-            self.roots.remove(victim);
+            self.remove_root_at(victim);
             // An unrelated root spent to admit this promotion is the same churn the room
             // loop counts: without this, a promotion that discards a root reads as a plain
             // duplicate use and the lost root is invisible in the totals.
             self.room_removals += 1;
         }
+        self.index.remove(
+            false,
+            stored.saved.tenant,
+            stored.path_id,
+            &stored.saved.key,
+            stored.id,
+        );
         stored.kind = SaveKind::Root;
-        self.roots.push(stored);
+        self.push_root(stored);
         Some(true)
     }
 
@@ -2144,41 +2295,13 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
     /// restored it holds its own permit for the shared arrays; the cost is one cache miss for that
     /// conversation, never a correctness change. Returns whether an entry was removed.
     pub(crate) fn evict_lru_one(&mut self, protect: Option<u64>) -> bool {
-        // Only zero, one, or multiple maximal extensions affect the rank. One maximal
-        // extension exists when all extensions form a chain with a unique deepest entry.
-        // Incomparable suffixes stay on separate branches regardless of later entries.
-        let branches_of = |index: usize| {
-            let anchor = &self.lru[index].saved;
-            let mut longest: &[u32] = &[];
-            let mut maxima = 0;
-            for entry in &self.lru {
-                let other = &entry.saved;
-                if other.key.len() <= anchor.key.len() || other.path != anchor.path {
-                    continue;
-                }
-                let Some(suffix) = other.key.strip_prefix(anchor.key.as_slice()) else {
-                    continue;
-                };
-                if suffix.len() > longest.len() {
-                    if !suffix.starts_with(longest) {
-                        return 2;
-                    }
-                    longest = suffix;
-                    maxima = 1;
-                } else {
-                    if !longest.starts_with(suffix) {
-                        return 2;
-                    }
-                    if suffix.len() == longest.len() {
-                        maxima = 2;
-                    }
-                }
-            }
-            maxima
-        };
+        // Compute maximal-extension ranks across every `(tenant, path_id)` LRU trie in one
+        // `O(nodes)` post-order pass instead of an `O(N^2 * L)` suffix comparison loop. Grouping
+        // by `(tenant, path_id)` also prevents another tenant's prompts from affecting rank.
+        let ranks = self.index.lru_branch_ranks();
         let rank_of = |index: usize| {
             let stored = &self.lru[index];
-            let branches = branches_of(index);
+            let branches = ranks.get(&stored.id).copied().unwrap_or(0);
             match (branches, stored.kind == SaveKind::Tip) {
                 (0, true) => 0,
                 (1, _) => 1,
@@ -2200,7 +2323,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
             });
         match victim {
             Some(pos) => {
-                let dropped = self.lru.remove(pos);
+                let dropped = self.remove_lru_at(pos);
                 if self.restored == Some(dropped.id) {
                     self.restored = None;
                     self.restored_kind = None;
@@ -2235,7 +2358,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         let Some(pos) = self.restored_tip_ancestor(key) else {
             return false;
         };
-        self.lru.remove(pos);
+        self.remove_lru_at(pos);
         true
     }
 
@@ -2265,8 +2388,8 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         // A same-key entry here has another path (duplicate uses already returned), so
         // the normal path replacement will free its slot before the snapshot.
         let active_tenant = self.active_tenant;
-        let same_tenant_key =
-            |stored: &Stored<S, P>| stored.saved.key == key && stored.saved.tenant == active_tenant;
+        let same_tenant_ids = self.index.exact_ids_all(active_tenant, key);
+        let same_tenant_key = |stored: &Stored<S, P>| same_tenant_ids.contains(&stored.id);
         let needs_slot =
             self.lru.len() >= self.limits.entries && !self.lru.iter().any(same_tenant_key);
         let primary_victim = if needs_slot {
@@ -2304,14 +2427,18 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
             }
             // Same-lineage shorter Block/Periodic checkpoints superseded by this Tip go first.
             if !fits_with(&planned) {
+                let lineage_ids = if key.is_empty() {
+                    std::collections::HashSet::new()
+                } else {
+                    self.index
+                        .prefix_ids_in_tenant(false, active_tenant, key, key.len() - 1)
+                };
                 for stored in &self.lru {
                     if planned.contains(&stored.id) || same_tenant_key(stored) {
                         continue;
                     }
                     if matches!(stored.kind, SaveKind::Block | SaveKind::Periodic)
-                        && stored.saved.tenant == active_tenant
-                        && stored.saved.key.len() < key.len()
-                        && key.starts_with(&stored.saved.key)
+                        && lineage_ids.contains(&stored.id)
                     {
                         planned.push(stored.id);
                         if fits_with(&planned) {
@@ -2345,7 +2472,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         }
         let spent_ancestor = ancestor_id.is_some_and(|id| planned.contains(&id));
         let room = planned.len() as u64 - u64::from(spent_ancestor);
-        self.lru.retain(|stored| !planned.contains(&stored.id));
+        self.retain_lru(|stored| !planned.contains(&stored.id));
         TipReserve::Spent {
             ancestor: spent_ancestor,
             room,
@@ -2355,17 +2482,15 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
     /// The restore candidates for `prompt` under `path`: every stored entry whose path equals
     /// `path` and whose key is a strict prefix of `prompt`, longest key first.
     fn candidates(&self, prompt: &[u32], path: &P) -> Vec<(u64, bool, usize)> {
-        let mut found: Vec<(u64, bool, usize)> = Vec::new();
-        for (is_root, list) in [(true, &self.roots), (false, &self.lru)] {
-            for stored in list {
-                if self.matches_scope(stored, path)
-                    && stored.saved.key.len() < prompt.len()
-                    && prompt.starts_with(&stored.saved.key)
-                {
-                    found.push((stored.id, is_root, stored.saved.key.len()));
-                }
-            }
+        if prompt.is_empty() {
+            return Vec::new();
         }
+        let Some(path_id) = self.find_path_id(path) else {
+            return Vec::new();
+        };
+        let mut found =
+            self.index
+                .candidates(self.active_tenant, path_id, prompt, prompt.len() - 1);
         found.sort_by_key(|&(_, _, len)| Reverse(len));
         found
     }
@@ -2379,9 +2504,8 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
     /// (`cuda/mod.rs`), so a plain non-test build has no caller.
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn drop_above(&mut self, boundary: usize) {
-        self.roots
-            .retain(|stored| stored.saved.key.len() <= boundary);
-        self.lru.retain(|stored| stored.saved.key.len() <= boundary);
+        self.retain_roots(|stored| stored.saved.key.len() <= boundary);
+        self.retain_lru(|stored| stored.saved.key.len() <= boundary);
     }
 
     /// Drops every entry whose `path` differs from `path`. A store keyed by an arena
@@ -2391,8 +2515,8 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
     /// `drop_above`.
     #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn retain_path(&mut self, path: &P) {
-        self.roots.retain(|stored| stored.saved.path == *path);
-        self.lru.retain(|stored| stored.saved.path == *path);
+        self.retain_roots(|stored| stored.saved.path == *path);
+        self.retain_lru(|stored| stored.saved.path == *path);
     }
 
     /// The first candidate a `restore_prefix` for `prompt` under `path` would try: an
@@ -2449,7 +2573,7 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         id: u64,
         is_root: bool,
         restore: &mut dyn FnMut(&S) -> Result<()>,
-    ) -> Result<Option<(Vec<u32>, u32)>> {
+    ) -> Result<Option<(std::sync::Arc<[u32]>, u32)>> {
         // Two attempts at most. The first adoption `MemoryPlan` denial does NOT drop the candidate
         // (in a replayed trace, the periodic anchor that a 90K turn restores was the candidate, and
         // dropping it made the sixth turn a 410 s re-prefill instead of a 235 s restore): mirror
@@ -2470,7 +2594,10 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
                 Ok(()) => {
                     let mut stored = list.remove(pos);
                     stored.requests_since_use = 0;
-                    let given = (stored.saved.key.clone(), stored.saved.pending);
+                    let given = (
+                        std::sync::Arc::clone(&stored.saved.key),
+                        stored.saved.pending,
+                    );
                     let id = stored.id;
                     let kind = stored.kind;
                     list.push(stored);
@@ -2496,13 +2623,12 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
                         return Ok(None);
                     }
                     self.restore_drops += 1;
-                    let list = if is_root {
-                        &mut self.roots
-                    } else {
-                        &mut self.lru
-                    };
-                    if let Some(pos) = list.iter().position(|stored| stored.id == id) {
-                        list.remove(pos);
+                    if is_root {
+                        if let Some(pos) = self.roots.iter().position(|stored| stored.id == id) {
+                            self.remove_root_at(pos);
+                        }
+                    } else if let Some(pos) = self.lru.iter().position(|stored| stored.id == id) {
+                        self.remove_lru_at(pos);
                     }
                     return Ok(None);
                 }
@@ -2513,8 +2639,201 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
     }
 }
 
+struct ScopedRadix {
+    next_path_id: u64,
+    roots: std::collections::HashMap<
+        ([u8; 32], u64),
+        crate::family::prefix_index::TokenPrefixIndex<u64>,
+    >,
+    lru: std::collections::HashMap<
+        ([u8; 32], u64),
+        crate::family::prefix_index::TokenPrefixIndex<u64>,
+    >,
+}
+
+impl ScopedRadix {
+    fn new() -> Self {
+        Self {
+            next_path_id: 0,
+            roots: std::collections::HashMap::new(),
+            lru: std::collections::HashMap::new(),
+        }
+    }
+
+    fn alloc_path_id(&mut self) -> u64 {
+        let id = self.next_path_id;
+        self.next_path_id = self.next_path_id.wrapping_add(1);
+        id
+    }
+
+    fn map_mut(
+        &mut self,
+        is_root: bool,
+    ) -> &mut std::collections::HashMap<
+        ([u8; 32], u64),
+        crate::family::prefix_index::TokenPrefixIndex<u64>,
+    > {
+        if is_root {
+            &mut self.roots
+        } else {
+            &mut self.lru
+        }
+    }
+
+    fn map(
+        &self,
+        is_root: bool,
+    ) -> &std::collections::HashMap<
+        ([u8; 32], u64),
+        crate::family::prefix_index::TokenPrefixIndex<u64>,
+    > {
+        if is_root { &self.roots } else { &self.lru }
+    }
+
+    fn insert(
+        &mut self,
+        is_root: bool,
+        tenant: [u8; 32],
+        path_id: u64,
+        key: std::sync::Arc<[u32]>,
+        id: u64,
+    ) {
+        self.map_mut(is_root)
+            .entry((tenant, path_id))
+            .or_default()
+            .insert(key, id);
+    }
+
+    fn remove(&mut self, is_root: bool, tenant: [u8; 32], path_id: u64, key: &[u32], id: u64) {
+        let map = self.map_mut(is_root);
+        let bucket = (tenant, path_id);
+        let empty = if let Some(trie) = map.get_mut(&bucket) {
+            let removed = trie.remove_matching(key, |&v| v == id);
+            debug_assert_eq!(removed, Some(id));
+            trie.is_empty()
+        } else {
+            debug_assert!(false, "prefix store radix missing bucket for removed entry");
+            false
+        };
+        if empty {
+            map.remove(&bucket);
+        }
+    }
+
+    fn get_id(&self, is_root: bool, tenant: [u8; 32], path_id: u64, key: &[u32]) -> Option<u64> {
+        self.map(is_root).get(&(tenant, path_id))?.get(key).copied()
+    }
+
+    fn exact_ids(
+        &self,
+        is_root: bool,
+        tenant: [u8; 32],
+        key: &[u32],
+    ) -> std::collections::HashSet<u64> {
+        let mut out = std::collections::HashSet::new();
+        for (&(t, _), trie) in self.map(is_root) {
+            if t == tenant
+                && let Some(&id) = trie.get(key)
+            {
+                out.insert(id);
+            }
+        }
+        out
+    }
+
+    fn exact_ids_all(&self, tenant: [u8; 32], key: &[u32]) -> std::collections::HashSet<u64> {
+        let mut out = self.exact_ids(true, tenant, key);
+        for (&(t, _), trie) in &self.lru {
+            if t == tenant
+                && let Some(&id) = trie.get(key)
+            {
+                out.insert(id);
+            }
+        }
+        out
+    }
+
+    fn prefix_ids(
+        &self,
+        is_root: bool,
+        tenant: [u8; 32],
+        path_id: u64,
+        key: &[u32],
+        max_len: usize,
+    ) -> std::collections::HashSet<u64> {
+        self.map(is_root)
+            .get(&(tenant, path_id))
+            .map(|trie| {
+                trie.collect_prefixes_descending(key, max_len)
+                    .into_iter()
+                    .map(|(_, &id)| id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn prefix_ids_in_tenant(
+        &self,
+        is_root: bool,
+        tenant: [u8; 32],
+        key: &[u32],
+        max_len: usize,
+    ) -> std::collections::HashSet<u64> {
+        let mut out = std::collections::HashSet::new();
+        for (&(t, _), trie) in self.map(is_root) {
+            if t == tenant {
+                for (_, &id) in trie.collect_prefixes_descending(key, max_len) {
+                    out.insert(id);
+                }
+            }
+        }
+        out
+    }
+
+    fn candidates(
+        &self,
+        tenant: [u8; 32],
+        path_id: u64,
+        prompt: &[u32],
+        max_len: usize,
+    ) -> Vec<(u64, bool, usize)> {
+        let mut found = Vec::new();
+        for (is_root, map) in [(true, &self.roots), (false, &self.lru)] {
+            if let Some(trie) = map.get(&(tenant, path_id)) {
+                for (len, &id) in trie.collect_prefixes_descending(prompt, max_len) {
+                    found.push((id, is_root, len));
+                }
+            }
+        }
+        found
+    }
+
+    fn longest_lcp_in_tenant(&self, tenant: [u8; 32], prompt: &[u32]) -> usize {
+        let mut best = 0usize;
+        for map in [&self.roots, &self.lru] {
+            for (&(t, _), trie) in map {
+                if t == tenant {
+                    best = best.max(trie.longest_lcp_len(prompt));
+                }
+            }
+        }
+        best
+    }
+
+    fn lru_branch_ranks(&self) -> std::collections::HashMap<u64, u8> {
+        let mut ranks = std::collections::HashMap::new();
+        for trie in self.lru.values() {
+            trie.for_each_branch_rank(|&id, rank| {
+                ranks.insert(id, rank);
+            });
+        }
+        ranks
+    }
+}
+
 struct Stored<S, P> {
     id: u64,
+    path_id: u64,
     kind: SaveKind,
     /// Requests since the last successful use, saturated rather than wrapped.
     requests_since_use: u8,
@@ -2525,7 +2844,7 @@ struct Stored<S, P> {
 /// feeds.
 struct SavedPrefix<S, P> {
     /// The committed prompt tokens that the state covers.
-    key: Vec<u32>,
+    key: std::sync::Arc<[u32]>,
     /// The token that the next step feeds after a restore.
     pending: u32,
     /// The numeric path that built the state.
@@ -5209,12 +5528,14 @@ mod tests {
         fn victim(keys: &[&[u32]]) -> u64 {
             let mut slot = store(0, keys.len());
             for (id, &key) in keys.iter().enumerate() {
-                slot.lru.push(super::Stored {
+                let path_id = slot.acquire_path_id(&1);
+                slot.push_lru(super::Stored {
                     id: id as u64,
+                    path_id,
                     kind: SaveKind::Periodic,
                     requests_since_use: 0,
                     saved: super::SavedPrefix {
-                        key: key.to_vec(),
+                        key: std::sync::Arc::from(key),
                         pending: 0,
                         path: 1,
                         tenant: [0u8; 32],
@@ -5245,12 +5566,14 @@ mod tests {
         let keys: [&[u32]; 5] = [&[9], &[1], &[1, 2], &[1, 3], &[1, 2, 3, 4]];
         let mut slot = store(0, keys.len());
         for (id, &key) in keys.iter().enumerate() {
-            slot.lru.push(super::Stored {
+            let path_id = slot.acquire_path_id(&1);
+            slot.push_lru(super::Stored {
                 id: id as u64,
+                path_id,
                 kind: SaveKind::Periodic,
                 requests_since_use: 0,
                 saved: super::SavedPrefix {
-                    key: key.to_vec(),
+                    key: std::sync::Arc::from(key),
                     pending: 0,
                     path: 1,
                     tenant: [0u8; 32],
@@ -9052,10 +9375,24 @@ mod tests {
                 if i % 16 == 0 {
                     // Add an interior branch point so evict_lru_one tests all tiers (0/1/2/3).
                     let short = base_key[..SHARED - (i % 64)].to_vec();
-                    let _ = store.save_loaded(&short, short[short.len() - 1], 0, SaveKind::Periodic, i as u64);
+                    let _ = store.save_loaded(
+                        &short,
+                        short[short.len() - 1],
+                        0,
+                        SaveKind::Periodic,
+                        i as u64,
+                    );
                 }
-                let kind = if i % 4 == 0 { SaveKind::Periodic } else { SaveKind::Tip };
-                assert!(store.save_loaded(&base_key, base_key[base_key.len() - 1], 0, kind, i as u64).unwrap());
+                let kind = if i % 4 == 0 {
+                    SaveKind::Periodic
+                } else {
+                    SaveKind::Tip
+                };
+                assert!(
+                    store
+                        .save_loaded(&base_key, base_key[base_key.len() - 1], 0, kind, i as u64)
+                        .unwrap()
+                );
                 keys.push(base_key.clone());
             }
             let mut query = keys[n - 1].clone();
@@ -9083,22 +9420,21 @@ mod tests {
             }
             let dup_us = t2.elapsed().as_secs_f64() * 1_000_000.0 / iters as f64;
 
-            let (evict_ms, evicted_id) = if n <= 1_024
-                || std::env::var_os("FIFI_PROBE_EVICT_4096").is_some()
-            {
-                let before: std::collections::HashSet<u64> =
-                    store.lru.iter().map(|s| s.id).collect();
-                let t3 = std::time::Instant::now();
-                let ok = store.evict_lru_one(None);
-                let ms = t3.elapsed().as_secs_f64() * 1_000.0;
-                assert!(ok);
-                let dropped = before
-                    .into_iter()
-                    .find(|id| !store.lru.iter().any(|s| s.id == *id));
-                (ms, dropped)
-            } else {
-                (-1.0, None)
-            };
+            let (evict_ms, evicted_id) =
+                if n <= 1_024 || std::env::var_os("FIFI_PROBE_EVICT_4096").is_some() {
+                    let before: std::collections::HashSet<u64> =
+                        store.lru.iter().map(|s| s.id).collect();
+                    let t3 = std::time::Instant::now();
+                    let ok = store.evict_lru_one(None);
+                    let ms = t3.elapsed().as_secs_f64() * 1_000.0;
+                    assert!(ok);
+                    let dropped = before
+                        .into_iter()
+                        .find(|id| !store.lru.iter().any(|s| s.id == *id));
+                    (ms, dropped)
+                } else {
+                    (-1.0, None)
+                };
             println!(
                 "n={n} shared={SHARED} tail={TAIL} cand_id={last_cand:?} uncached={last_uncached} \
                  candidates_us={cand_us:.3} uncached_us={uncached_us:.3} dup_us={dup_us:.3} \
@@ -9106,5 +9442,86 @@ mod tests {
                 store.entries_len()
             );
         }
+    }
+
+    #[test]
+    fn radix_index_stays_in_sync_across_tenants_paths_promotions_and_evictions() {
+        use crate::family::prefix_index::TokenPrefixIndex;
+        let assert_in_sync = |s: &PrefixStore<u64, u8>| {
+            let r_cnt: usize = s.index.roots.values().map(TokenPrefixIndex::len).sum();
+            let l_cnt: usize = s.index.lru.values().map(TokenPrefixIndex::len).sum();
+            assert_eq!(r_cnt, s.roots.len(), "root radix count diverged");
+            assert_eq!(l_cnt, s.lru.len(), "lru radix count diverged");
+        };
+
+        let mut s = PrefixStore::<u64, u8>::with_limits(StoreLimits {
+            roots: 2,
+            entries: 8,
+        })
+        .with_recent_longer_protection()
+        .with_blocks_per_lineage();
+
+        // Tenant A, path 0: root [1,2], periodic [1,2,3], tip [1,2,3,4], block [1,2,5].
+        s.set_tenant_scope(Some("tenant-a"));
+        assert!(s.save_loaded(&[1, 2], 2, 0, SaveKind::Root, 10).unwrap());
+        assert!(
+            s.save_loaded(&[1, 2, 3], 3, 0, SaveKind::Periodic, 20)
+                .unwrap()
+        );
+        assert!(
+            s.save_loaded(&[1, 2, 3, 4], 4, 0, SaveKind::Tip, 30)
+                .unwrap()
+        );
+        assert!(
+            s.save_loaded(&[1, 2, 7], 7, 0, SaveKind::Block, 40)
+                .unwrap()
+        );
+        // Promote [1,2,3] to Root (exercises lru -> root reindex).
+        assert_eq!(s.use_duplicate(&[1, 2, 3], &0, SaveKind::Root), Some(true));
+        // Tenant A, path 1: same key [1,2,5] gets replaced when Tip [1,2,5] arrives on path 0.
+        assert!(
+            s.save_loaded(&[1, 2, 5], 5, 1, SaveKind::Periodic, 50)
+                .unwrap()
+        );
+        // Tenant B, path 0: shares prefix [1,2] and key [1,2,5] — must stay isolated.
+        s.set_tenant_scope(Some("tenant-b"));
+        assert!(s.save_loaded(&[1, 2, 5], 5, 0, SaveKind::Tip, 60).unwrap());
+        assert!(
+            s.save_loaded(&[1, 2, 5, 6], 6, 0, SaveKind::Periodic, 70)
+                .unwrap()
+        );
+        assert_in_sync(&s);
+
+        // Tenant A queries must never see tenant B's entries.
+        s.set_tenant_scope(Some("tenant-a"));
+        assert_eq!(s.uncached_shared(&[1, 2, 5, 6, 7], 0), 3);
+        assert_eq!(s.longest_candidate_len(&[1, 2, 3, 4, 9], &0), Some(4));
+        assert_eq!(s.snapshot_for(&[1, 2, 5], &1), Some(&50));
+        // Tip on path 0 replaces same-key path 1 within tenant-a only.
+        assert!(s.save_loaded(&[1, 2, 5], 5, 0, SaveKind::Tip, 80).unwrap());
+        assert_eq!(s.snapshot_for(&[1, 2, 5], &1), None);
+        assert_eq!(s.snapshot_for(&[1, 2, 5], &0), Some(&80));
+        assert_in_sync(&s);
+
+        // Verify tenant B isolation and remove_lru_key.
+        s.set_tenant_scope(Some("tenant-b"));
+        assert_eq!(s.snapshot_for(&[1, 2, 5], &0), Some(&60));
+        assert!(s.remove_lru_key(&[1, 2, 5]));
+        assert_eq!(s.snapshot_for(&[1, 2, 5], &0), None);
+        assert_in_sync(&s);
+
+        // Verify take_tip_if, drop_above, retain_path, and full eviction keep index in sync.
+        s.set_tenant_scope(Some("tenant-a"));
+        assert_eq!(s.take_tip_if(&[1, 2, 3, 4, 9], &0, |_| true), Some(30));
+        assert_in_sync(&s);
+        s.drop_above(3);
+        assert_in_sync(&s);
+        s.retain_path(&0);
+        assert_in_sync(&s);
+        while s.evict_lru_one(None) {
+            assert_in_sync(&s);
+        }
+        assert_eq!(s.entries_len(), 0);
+        assert_in_sync(&s);
     }
 }
