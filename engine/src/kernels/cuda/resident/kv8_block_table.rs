@@ -851,7 +851,7 @@ impl CudaContext {
         require_apart(&pre_claim, &Claim::of("part", &call.part, part_bytes))?;
         require_apart(&pre_claim, &Claim::of("out", &call.out, out_bytes))?;
         let raw = self.prepare_decode_multi_raw(&call, 0)?;
-        let raw_pre = prefix_part.raw();
+        let raw_pre = self.raw_range(&prefix_part)?;
         self.launch_on(stream, move |raw_stream| {
             kv8_bt_cascade_suffix_combine_launch(
                 raw_stream,

@@ -2244,7 +2244,7 @@ fn kv8_bt_cascade_fa2_tc_parity_and_validation() {
             assert!(a.is_finite() && b.is_finite());
             max_abs = max_abs.max((a - b).abs());
         }
-        let st_word = i32::from_le_bytes(rig.read_bytes(&status, 4).try_into().unwrap());
+        let st_word = rig.read_i32_word(&status, 0);
         assert_eq!(st_word, 0, "status must remain zero");
         assert!(
             max_abs < 5e-3,
