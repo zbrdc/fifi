@@ -41,20 +41,30 @@ __device__ __forceinline__ uint32_t ld_u32_stream(const uint32_t *ptr) {
     return *ptr;
 }
 
-__device__ __forceinline__ __half ld_half_stream(const __half *ptr, int evict_first) {
+template <bool EvictFirst>
+__device__ __forceinline__ __half ld_half_stream(const __half *ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    if (evict_first) {
-        const uint64_t policy = fifi_l2::evict_first_policy();
-        unsigned short bits;
-        asm volatile("ld.global.L1::no_allocate.L2::cache_hint.u16 %0, [%1], %2;"
-                     : "=h"(bits)
-                     : "l"(ptr), "l"(policy));
-        return __ushort_as_half(bits);
+    if constexpr (EvictFirst) {
+        return __ushort_as_half(
+            fifi_l2::ld_u16_nc_evict_first(reinterpret_cast<const uint16_t *>(ptr)));
     }
-#else
-    (void)evict_first;
 #endif
     return *ptr;
+}
+
+template <bool EvictFirst>
+__device__ __forceinline__ uint4 ld_u4_stream(const uint4 *ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (EvictFirst) {
+        return fifi_l2::ld_u4_nc_evict_first(ptr);
+    }
+#endif
+    return *ptr;
+}
+
+// Exact IEEE-754 FP16 NaN/Inf check for a packed half2 word (exponent bits all 1).
+__device__ __forceinline__ bool half2_pair_nonfinite(uint32_t w) {
+    return ((w & 0x7c00u) == 0x7c00u) || ((w & 0x7c000000u) == 0x7c000000u);
 }
 
 constexpr int kWarp = 32;
@@ -1771,7 +1781,7 @@ struct ExactTailArgs {
     float *out_v;
     int *status;
     int head_dim, gqa_group, n_kv_head, cache_rows, sink_exact, sealed_rows, n_splits;
-    int ring_mode, p0, m_rows, l2_evict_first;
+    int ring_mode, p0, m_rows;
     float scale;
 };
 
@@ -1787,6 +1797,7 @@ __device__ inline void write_exact_head_status(ExactTailArgs a, int q_row, int k
     }
 }
 
+template <bool kEvictFirst, int kDimMax>
 __global__ void derived_exact_tail_k(ExactTailArgs a) {
     const int split = blockIdx.x;
     const int kvh = blockIdx.y;
@@ -1846,13 +1857,19 @@ __global__ void derived_exact_tail_k(ExactTailArgs a) {
     const size_t head_off = (size_t)kvh * (size_t)D;
     __half *k_sh = (__half *)(q_sh + q_elems);
     __half *v_sh = k_sh + (size_t)kExactTileK * (size_t)D;
+    constexpr int kStepsMax = kDimMax / kWarp;
+    const int vec_n = D >> 3;
     for (int g_base = 0; g_base < G; g_base += kWarps) {
         const int g = g_base + warp;
         const bool active_g = (g < G);
         const float *qg = active_g ? (q_sh + (size_t)g * (size_t)D) : q_sh;
-        float acc[kMaxSteps];
+        float acc[kStepsMax];
+        float q_reg[kStepsMax];
 #pragma unroll
-        for (int k = 0; k < kMaxSteps; ++k) acc[k] = 0.f;
+        for (int k = 0; k < kStepsMax; ++k) {
+            acc[k] = 0.f;
+            q_reg[k] = (active_g && k < d_iters) ? qg[lane + k * kWarp] : 0.f;
+        }
         float m_w = -INFINITY;
         float l_w = 0.f;
         int lbad = 0;
@@ -1879,13 +1896,32 @@ __global__ void derived_exact_tail_k(ExactTailArgs a) {
                 }
                 __half *kd = k_sh + (size_t)warp * (size_t)D;
                 __half *vd = v_sh + (size_t)warp * (size_t)D;
-                for (int k = 0; k < d_iters; ++k) {
-                    const int d = lane + k * kWarp;
-                    const __half kh = ld_half_stream(kr + d, a.l2_evict_first);
-                    const __half vh = ld_half_stream(vr + d, a.l2_evict_first);
-                    if (!isfinite(__half2float(kh)) || !isfinite(__half2float(vh))) bad_tile = 1;
-                    kd[d] = kh;
-                    vd[d] = vh;
+                if ((((uintptr_t)kr | (uintptr_t)vr) & 15u) == 0u) {
+                    const uint4 *k4 = reinterpret_cast<const uint4 *>(kr);
+                    const uint4 *v4 = reinterpret_cast<const uint4 *>(vr);
+                    uint4 *kd4 = reinterpret_cast<uint4 *>(kd);
+                    uint4 *vd4 = reinterpret_cast<uint4 *>(vd);
+                    if (lane < vec_n) {
+                        const uint4 kv = ld_u4_stream<kEvictFirst>(k4 + lane);
+                        const uint4 vv = ld_u4_stream<kEvictFirst>(v4 + lane);
+                        if (half2_pair_nonfinite(kv.x) || half2_pair_nonfinite(kv.y) ||
+                            half2_pair_nonfinite(kv.z) || half2_pair_nonfinite(kv.w) ||
+                            half2_pair_nonfinite(vv.x) || half2_pair_nonfinite(vv.y) ||
+                            half2_pair_nonfinite(vv.z) || half2_pair_nonfinite(vv.w)) {
+                            bad_tile = 1;
+                        }
+                        kd4[lane] = kv;
+                        vd4[lane] = vv;
+                    }
+                } else {
+                    for (int k = 0; k < d_iters; ++k) {
+                        const int d = lane + k * kWarp;
+                        const __half kh = ld_half_stream<kEvictFirst>(kr + d);
+                        const __half vh = ld_half_stream<kEvictFirst>(vr + d);
+                        if (!isfinite(__half2float(kh)) || !isfinite(__half2float(vh))) bad_tile = 1;
+                        kd[d] = kh;
+                        vd[d] = vh;
+                    }
                 }
             }
             if (__syncthreads_or(bad_tile)) {
@@ -1897,13 +1933,16 @@ __global__ void derived_exact_tail_k(ExactTailArgs a) {
                     const __half *ks = k_sh + (size_t)t * (size_t)D;
                     const __half *vs = v_sh + (size_t)t * (size_t)D;
                     float dot = 0.f;
-                    float v_reg[kMaxSteps];
-                    for (int k = 0; k < d_iters; ++k) {
-                        const int d = lane + k * kWarp;
-                        const float kv = __half2float(ks[d]);
-                        const float vv = __half2float(vs[d]);
-                        dot = __fmaf_rn(qg[d], kv, dot);
-                        v_reg[k] = vv;
+                    float v_reg[kStepsMax];
+#pragma unroll
+                    for (int k = 0; k < kStepsMax; ++k) {
+                        if (k < d_iters) {
+                            const int d = lane + k * kWarp;
+                            const float kv = __half2float(ks[d]);
+                            const float vv = __half2float(vs[d]);
+                            dot = __fmaf_rn(q_reg[k], kv, dot);
+                            v_reg[k] = vv;
+                        }
                     }
                     dot = warp_sum(dot) * a.scale;
                     if (!isfinite(dot)) {
@@ -1914,14 +1953,16 @@ __global__ void derived_exact_tail_k(ExactTailArgs a) {
                         const float c = (l_w > 0.f) ? expf(m_w - dot) : 0.f;
                         l_w = __fmaf_rn(l_w, c, 1.f);
                         m_w = dot;
-                        for (int k = 0; k < d_iters; ++k) {
-                            acc[k] = __fmaf_rn(acc[k], c, v_reg[k]);
+#pragma unroll
+                        for (int k = 0; k < kStepsMax; ++k) {
+                            if (k < d_iters) acc[k] = __fmaf_rn(acc[k], c, v_reg[k]);
                         }
                     } else {
                         const float w = expf(dot - m_w);
                         l_w += w;
-                        for (int k = 0; k < d_iters; ++k) {
-                            acc[k] = __fmaf_rn(w, v_reg[k], acc[k]);
+#pragma unroll
+                        for (int k = 0; k < kStepsMax; ++k) {
+                            if (k < d_iters) acc[k] = __fmaf_rn(w, v_reg[k], acc[k]);
                         }
                     }
                 }
@@ -1930,8 +1971,9 @@ __global__ void derived_exact_tail_k(ExactTailArgs a) {
         }
         if (active_g) {
             int vbad = (lbad || !isfinite(m_w) || !isfinite(l_w) || l_w <= 0.f) ? 1 : 0;
-            for (int k = 0; k < d_iters; ++k) {
-                if (!isfinite(acc[k])) vbad = 1;
+#pragma unroll
+            for (int k = 0; k < kStepsMax; ++k) {
+                if (k < d_iters && !isfinite(acc[k])) vbad = 1;
             }
             const size_t ml_idx =
                 (((size_t)q_row * (size_t)a.n_kv_head + (size_t)kvh) * (size_t)G + (size_t)g) *
@@ -1949,8 +1991,9 @@ __global__ void derived_exact_tail_k(ExactTailArgs a) {
                     a.out_l[ml_idx] = l_w;
                 }
                 float *v_out = a.out_v + ml_idx * (size_t)D;
-                for (int k = 0; k < d_iters; ++k) {
-                    v_out[lane + k * kWarp] = acc[k];
+#pragma unroll
+                for (int k = 0; k < kStepsMax; ++k) {
+                    if (k < d_iters) v_out[lane + k * kWarp] = acc[k];
                 }
             }
         }
@@ -2473,13 +2516,25 @@ static int launch_exact_tail_common(const inference_cuda_derived_exact_tail_ring
         a.ring_mode = in->ring_mode;
         a.p0 = in->p0;
         a.m_rows = in->m_rows;
-        a.l2_evict_first = derived_l2_evict_first_enabled() ? 1 : 0;
         a.scale = in->scale;
         const size_t smem = (size_t)in->gqa_group * (size_t)in->head_dim * sizeof(float) +
                             (size_t)2 * (size_t)kExactTileK * (size_t)in->head_dim * sizeof(__half);
         const dim3 grid(in->n_splits, in->n_kv_head, in->m_rows);
         Failure failure;
-        derived_exact_tail_k<<<grid, kThreads, smem, (cudaStream_t)stream>>>(a);
+        const bool evict_first = derived_l2_evict_first_enabled();
+        auto launch_tail = [&](auto ev) {
+            constexpr bool kEF = decltype(ev)::value;
+            if (in->head_dim <= 128) {
+                derived_exact_tail_k<kEF, 128><<<grid, kThreads, smem, (cudaStream_t)stream>>>(a);
+            } else {
+                derived_exact_tail_k<kEF, kMaxDim><<<grid, kThreads, smem, (cudaStream_t)stream>>>(a);
+            }
+        };
+        if (evict_first) {
+            launch_tail(std::true_type{});
+        } else {
+            launch_tail(std::false_type{});
+        }
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
         return (int)failure.err;

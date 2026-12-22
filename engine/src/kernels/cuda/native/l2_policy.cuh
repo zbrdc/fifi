@@ -54,6 +54,18 @@ __device__ __forceinline__ uint32_t ld_u32_nc_evict_first(const uint32_t *p) {
 #endif
 }
 
+__device__ __forceinline__ uint4 ld_u4_nc_evict_first(const uint4 *p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm("ld.global.nc.L1::evict_last.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(p), "l"(evict_first_policy()));
+    return v;
+#else
+    return __ldcs(p);
+#endif
+}
+
 }  // namespace fifi_l2
 
 #endif  // INFERENCE_CUDA_L2_POLICY_CUH
