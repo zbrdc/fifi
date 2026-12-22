@@ -18,6 +18,8 @@ use crate::kernels::cuda::resident::attn_decode::attn_part_bytes;
 use crate::kernels::cuda::resident::attn_decode_loop::attn_loop_part_bytes;
 
 #[cfg(feature = "native-cuda")]
+pub(crate) mod dsa;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod latent;
 pub(crate) mod relative;
 
