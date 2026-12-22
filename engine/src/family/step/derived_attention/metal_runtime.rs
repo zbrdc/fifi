@@ -153,6 +153,7 @@ pub(crate) struct MetalDerivedSlot {
     seal_perm: DeviceBuffer,
     seal_gain_den: DeviceBuffer,
     status: DeviceBuffer,
+    charged_bytes: usize,
     _charge: Charge,
 }
 
@@ -320,6 +321,7 @@ impl MetalDerivedSlot {
             seal_perm: ctx.allocate(seal_perm_bytes)?,
             seal_gain_den: ctx.allocate(seal_gd_bytes)?,
             status: ctx.upload(&0u32.to_le_bytes())?,
+            charged_bytes: charge_bytes,
             _charge: charge,
         })
     }
@@ -333,7 +335,7 @@ impl MetalDerivedSlot {
     }
 
     pub(crate) fn charged_bytes(&self) -> usize {
-        self._charge.bytes()
+        self.charged_bytes
     }
 
     pub(crate) fn is_exact_k2v1(&self) -> bool {
@@ -372,7 +374,8 @@ impl MetalDerivedSlot {
             + self.seal_perm.bytes()
             + self.seal_gain_den.bytes()
             + 4;
-        let next_charge = Charge::new(&self.quota, total.saturating_add(seal_extra))?;
+        let next_charge_bytes = total.saturating_add(seal_extra);
+        let next_charge = Charge::new(&self.quota, next_charge_bytes)?;
         let k_packed = grow_and_copy(ctx, &self.k_packed, kp)?;
         let k_inv8 = grow_and_copy(ctx, &self.k_inv8, inv)?;
         let k_aux = grow_and_copy(ctx, &self.k_aux, aux)?;
@@ -393,6 +396,7 @@ impl MetalDerivedSlot {
         self.drv_l = drv_l;
         self.drv_v = drv_v;
         self.page_cap = next_cap;
+        self.charged_bytes = next_charge_bytes;
         self._charge = next_charge;
         Ok(())
     }
@@ -805,7 +809,15 @@ impl MetalDerivedRuntime {
 mod tests {
     use super::*;
     use crate::family::step::derived_attention::runtime_policy::ring_rows_for_prefill;
-    use crate::kernels::metal::testkit::{f32_bytes, floats};
+
+    fn bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    }
 
     fn synth_f32(n: usize, seed: u32) -> Vec<f32> {
         let mut s = seed.max(1);
@@ -851,7 +863,7 @@ mod tests {
             let q_data = synth_f32(hkv * gqa * hd, 0x303 + hd as u32);
             let k_buf = ctx.upload(&f32_to_f16_bytes(&k_data)).expect("k");
             let v_buf = ctx.upload(&f32_to_f16_bytes(&v_data)).expect("v");
-            let q_buf = ctx.upload(&f32_bytes(&q_data)).expect("q");
+            let q_buf = ctx.upload(&f32_to_le_bytes(&q_data)).expect("q");
             let kv_len_buf = ctx
                 .upload(&(total_rows as i32).to_le_bytes())
                 .expect("kv_len");
@@ -881,7 +893,7 @@ mod tests {
                 )
                 .expect("0-page decode");
             assert_eq!(slot_a.read_status().unwrap(), 0);
-            let exact_out = floats(&out_buf.read(0, out_buf.bytes()).unwrap());
+            let exact_out = bytes_to_f32(&out_buf.read(0, out_buf.bytes()).unwrap());
             assert!(exact_out.iter().all(|v| v.is_finite()));
 
             slot_a
@@ -925,7 +937,7 @@ mod tests {
                 )
                 .expect("2-page decode");
             assert_eq!(slot_a.read_status().unwrap(), 0);
-            let drv_out = floats(&out_buf.read(0, out_buf.bytes()).unwrap());
+            let drv_out = bytes_to_f32(&out_buf.read(0, out_buf.bytes()).unwrap());
             assert!(drv_out.iter().all(|v| v.is_finite()));
             // Check K4V4 derived output stays closely correlated with exact FP16 attention.
             let mut dot = 0.0f64;
