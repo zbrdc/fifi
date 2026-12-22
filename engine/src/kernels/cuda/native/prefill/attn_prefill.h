@@ -219,6 +219,9 @@ int inference_cuda_attn_prefill_cascade_prefix_paged_launch(
     const inference_cuda_attn_prefill_args *args, const inference_cuda_attn_block_table *paged,
     int shared_prefix_tokens, void *stream, int *out_stage);
 
+/* Pure device/env capability query for paged Q8 D256 GQA=8 FA2 (mode-4 cascade prefix). */
+int inference_cuda_attn_prefill_q8_d256_fa2_paged_supported(int *out_supported);
+
 /* Bounded staging: cache_rows is the physical stage extent, p0 stays absolute, window
  * and ring must be zero, max_splits is N total segment slots (partials <=64MiB).
  * PART reads stage rows 0..key_rows and writes only part_index, including neutral rows

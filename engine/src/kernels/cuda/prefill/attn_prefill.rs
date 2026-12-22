@@ -37,8 +37,9 @@ use crate::kernels::cuda::context::{
 };
 use crate::kernels::cuda::native::prefill::attn_prefill::{
     AttnBlockTableRaw, AttnKvRaw, AttnPrefillLaunch, AttnPrefillRaw,
-    attn_prefill_d128_paged_supported, attn_prefill_d512_supported,
-    attn_prefill_f16_group4_supported, attn_prefill_launch, attn_prefill_paged_launch,
+    attn_prefill_cascade_prefix_paged_launch, attn_prefill_d128_paged_supported,
+    attn_prefill_d512_supported, attn_prefill_f16_group4_supported, attn_prefill_launch,
+    attn_prefill_paged_launch, attn_prefill_q8_d256_fa2_paged_supported,
     attn_prefill_q8_d256_supported,
 };
 use crate::kernels::cuda::resident::attn_prep::{HEAD_DIM, MAX_ROWS, MAX_TOKENS};
@@ -1416,6 +1417,18 @@ impl CudaContext {
             })
     }
 
+    /// Whether this context's device and environment support the paged Q8 `D=256, G=8` FA2
+    /// Tensor Core kernel required for mode-4 shared-prefix cascade execution.
+    pub(crate) fn attn_prefill_q8_d256_fa2_paged_supported(&self) -> Result<bool, EngError> {
+        let _dispatch = self.enter()?;
+        attn_prefill_q8_d256_fa2_paged_supported().map_err(|status| {
+            crate::kernels::cuda::diagnostic_backend_error(
+                "attn_prefill Q8 D256 paged FA2 device query",
+                status,
+            )
+        })
+    }
+
     /// Writes non-causal shared-prefix partials over `[0, shared_prefix_tokens)` for `call.shape.m`
     /// concurrent sequences using the paged Q8 `D=256, G=8` FA2 Tensor Core kernel (mode 4).
     #[cfg_attr(
@@ -1455,10 +1468,37 @@ impl CudaContext {
             ));
         }
         check_storage(call.storage, call.shape.head_dim)?;
-        if !matches!(call.storage, AttnKvStorage::Q8Affine { .. }) || call.kv_views.is_none() {
+        let Some(views) = call.kv_views.as_ref() else {
             return Err(rule(
                 "kv_views",
                 "cascade_prefix_paged requires signed Int8G32 F16-scale KV views",
+            ));
+        };
+        for view in views {
+            let strides = view.layout.payload_strides;
+            let fast_q8 = matches!(
+                view.layout.storage,
+                AttnKvStorage::Q8Affine {
+                    group_size: 32,
+                    signed: true,
+                }
+            );
+            let f16_scale = view.layout.scales.is_some_and(|s| s.dtype == Dtype::F16);
+            let align_ok = view.layout.bias.is_none()
+                && view.payload.offset().is_multiple_of(8)
+                && (call.shape.cache_rows <= 1 || strides.time_stride_bytes.is_multiple_of(8))
+                && (call.shape.n_kv_head <= 1 || strides.head_stride_bytes.is_multiple_of(8));
+            if !fast_q8 || !f16_scale || !align_ok {
+                return Err(rule(
+                    "kv_views",
+                    "cascade_prefix_paged requires signed Int8G32, F16 scales, no bias, and 8-byte aligned payload/strides",
+                ));
+            }
+        }
+        if !self.attn_prefill_q8_d256_fa2_paged_supported()? {
+            return Err(rule(
+                "cascade_prefix_paged",
+                "paged Q8 D256 GQA=8 FA2 Tensor Core kernel unavailable on this device or disabled via FIFI_CUDA_ATTN_PREFILL_Q8_FA2=0",
             ));
         }
         self.ensure_usable()?;

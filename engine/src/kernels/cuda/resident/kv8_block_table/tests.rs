@@ -1991,16 +1991,18 @@ fn kv8_bt_cascade_matches_decode_multi_and_measures_hbm_bandwidth() {
 #[test]
 fn kv8_bt_cascade_fa2_tc_parity_and_validation() {
     use crate::kernels::cuda::prefill::attn_prefill::{
-        AttnBlockTable, AttnKvStorage, AttnPrefillCall, AttnPrefillShape, AttnPrefillSpan,
-        AttnSplit as PrefillSplit, cpf_attn_part_bytes, kv8_slab_views,
-    };
-    use crate::kernels::cuda::resident::attn_prefill_types::{
-        AttnPrefillGeom, AttnSplitPlan, Q_TILE,
+        AttnBlockTable, AttnKvStorage, AttnPrefillCall, AttnPrefillShape, CPF_ATTN_Q_TILE,
+        CpfAttnGeometry, CpfAttnPlan, CpfAttnSpan, CpfAttnSplit, cpf_attn_part_bytes,
+        kv8_slab_views,
     };
     if !testkit::device_present("kv8_bt_cascade_fa2_tc_parity_and_validation") {
         return;
     }
     let rig = Rig::new();
+    assert!(
+        rig.ctx.attn_prefill_q8_d256_fa2_paged_supported().unwrap(),
+        "paged Q8 D256 GQA=8 FA2 TC kernel must be supported on qualified sm_86"
+    );
     let mut rng = Rng::new(0xCA5C_ADEE_FA20_0256);
     let (n_head, n_kv_head, head_dim, group) = (16usize, 2usize, 256usize, 8usize);
     let n_pre_splits = 41usize;
@@ -2116,13 +2118,14 @@ fn kv8_bt_cascade_fa2_tc_parity_and_validation() {
         let part_bytes = attn_q8_part_bytes_for(n_seq, n_head, head_dim, split.max_splits).unwrap();
         let part_buf = rig.ctx.allocate(part_bytes).unwrap();
         let pre_bytes = cpf_attn_part_bytes(
-            AttnPrefillGeom {
+            CpfAttnGeometry {
                 m: n_seq,
                 n_head,
                 n_kv_head,
                 head_dim,
             },
-            AttnSplitPlan {
+            CpfAttnPlan {
+                q_tile: CPF_ATTN_Q_TILE,
                 max_splits: n_pre_splits,
                 min_keys: pre_min_keys,
             },
@@ -2155,7 +2158,7 @@ fn kv8_bt_cascade_fa2_tc_parity_and_validation() {
 
         let kv_slab = slab.as_slab().unwrap();
         let views = kv8_slab_views(kv_slab).unwrap();
-        let p_call = AttnPrefillCall {
+        let make_prefill_call = |signed: bool| AttnPrefillCall {
             shape: AttnPrefillShape {
                 p0: 0,
                 m: n_seq,
@@ -2163,18 +2166,18 @@ fn kv8_bt_cascade_fa2_tc_parity_and_validation() {
                 n_kv_head,
                 head_dim,
                 cache_rows: total_blocks * KV8_BT_BLOCK_TOKENS,
+                ld: 0,
             },
-            span: AttnPrefillSpan { window: 0, ring: 0 },
-            split: PrefillSplit {
+            span: CpfAttnSpan { window: 0, ring: 0 },
+            split: CpfAttnSplit {
                 max_splits: n_pre_splits,
                 min_keys: pre_min_keys,
             },
-            q_tile: Q_TILE,
+            q_tile: CPF_ATTN_Q_TILE,
             scale,
             storage: AttnKvStorage::Q8Affine {
                 group_size: 32,
-                signed: true,
-                scale_dtype: crate::kernels::cuda::prefill::attn_prefill::AttnScaleDtype::F16,
+                signed,
             },
             q: q_dev.range(0, n_seq * n_head * head_dim * 4).unwrap(),
             proj: None,
@@ -2189,7 +2192,7 @@ fn kv8_bt_cascade_fa2_tc_parity_and_validation() {
         rig.ctx
             .attn_prefill_cascade_prefix_paged(
                 &rig.stream,
-                p_call,
+                make_prefill_call(true),
                 AttnBlockTable {
                     block_table: bt_shared.range(0, shared_blocks * 4).unwrap(),
                     max_blocks: shared_blocks,
@@ -2234,6 +2237,70 @@ fn kv8_bt_cascade_fa2_tc_parity_and_validation() {
             max_abs < 5e-3,
             "FA2 TC cascade vs decode_multi max_abs={max_abs} (B={n_seq}, P={shared_prefix_tokens}, gated={gated}, group={group})"
         );
+
+        // Negative validation checks must refuse on host without latching TERMINAL.
+        if shared_blocks == 64 && !gated {
+            // 1. Overlapping prefix_part and call.part must be refused.
+            let overlap = rig.ctx.kv8_bt_cascade_suffix_combine(
+                &rig.stream,
+                Kv8BtDecodeMultiCall {
+                    slab: kv_slab,
+                    n_head,
+                    ld: 0,
+                    split,
+                    window: 0,
+                    scale,
+                    q: q_dev.range(0, n_seq * n_head * head_dim * 4).unwrap(),
+                    proj: None,
+                    rows: &rows,
+                    part: part_buf.range(0, part_bytes).unwrap(),
+                    out: out_tc.range(0, n_seq * n_head * head_dim * 4).unwrap(),
+                },
+                shared_prefix_tokens,
+                part_buf.range(0, part_bytes).unwrap(),
+                n_pre_splits,
+                pre_min_keys,
+            );
+            assert!(overlap.is_err(), "overlapping prefix_part/part must error");
+            // 2. Invalid n_prefix_splits >= max_splits must be refused.
+            let bad_splits = rig.ctx.kv8_bt_cascade_suffix_combine(
+                &rig.stream,
+                Kv8BtDecodeMultiCall {
+                    slab: kv_slab,
+                    n_head,
+                    ld: 0,
+                    split,
+                    window: 0,
+                    scale,
+                    q: q_dev.range(0, n_seq * n_head * head_dim * 4).unwrap(),
+                    proj: None,
+                    rows: &rows,
+                    part: part_buf.range(0, part_bytes).unwrap(),
+                    out: out_tc.range(0, n_seq * n_head * head_dim * 4).unwrap(),
+                },
+                shared_prefix_tokens,
+                pre_part.range(0, pre_bytes).unwrap(),
+                split.max_splits,
+                pre_min_keys,
+            );
+            assert!(
+                bad_splits.is_err(),
+                "n_prefix_splits >= max_splits must error"
+            );
+            // 3. Unsigned Q8 storage must be refused on host before launch_on.
+            let bad_signed = rig.ctx.attn_prefill_cascade_prefix_paged(
+                &rig.stream,
+                make_prefill_call(false),
+                AttnBlockTable {
+                    block_table: bt_shared.range(0, shared_blocks * 4).unwrap(),
+                    max_blocks: shared_blocks,
+                },
+                shared_prefix_tokens,
+            );
+            assert!(bad_signed.is_err(), "unsigned Q8 must error on host");
+            // 4. Context remains usable (not TERMINAL).
+            rig.ctx.attn_prefill_q8_d256_fa2_paged_supported().unwrap();
+        }
     }
 }
 

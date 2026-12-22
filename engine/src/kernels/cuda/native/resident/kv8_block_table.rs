@@ -640,6 +640,7 @@ pub(in crate::kernels::cuda) fn kv8_bt_cascade_decode_multi_launch(
         || call.max_splits < 2
         || shared_prefix_tokens < BLOCK_TOKENS
         || !shared_prefix_tokens.is_multiple_of(BLOCK_TOKENS)
+        || (shared_prefix_tokens / BLOCK_TOKENS) >= call.total_blocks
     {
         return Err(invalid_argument());
     }
@@ -680,6 +681,7 @@ pub(in crate::kernels::cuda) fn kv8_bt_cascade_suffix_combine_launch(
         || prefix_min_keys > (1 << 20)
         || shared_prefix_tokens < BLOCK_TOKENS
         || !shared_prefix_tokens.is_multiple_of(BLOCK_TOKENS)
+        || (shared_prefix_tokens / BLOCK_TOKENS) >= call.total_blocks
     {
         return Err(invalid_argument());
     }
@@ -706,7 +708,16 @@ pub(in crate::kernels::cuda) fn kv8_bt_cascade_suffix_combine_launch(
         .and_then(|v| v.checked_mul(call.head_dim))
         .and_then(|v| v.checked_mul(4))
         .ok_or_else(invalid_argument)?;
-    if !pre_span.apart(&Span::of(&call.out, out_bytes)) {
+    let part_bytes = call
+        .n
+        .checked_mul(call.n_head)
+        .and_then(|v| v.checked_mul(call.max_splits))
+        .and_then(|v| v.checked_mul(2 + call.head_dim))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(invalid_argument)?;
+    if !pre_span.apart(&Span::of(&call.out, out_bytes))
+        || !pre_span.apart(&Span::of(&call.part, part_bytes))
+    {
         return Err(invalid_argument());
     }
     let args = CascadeDecodeMultiArgsRaw {

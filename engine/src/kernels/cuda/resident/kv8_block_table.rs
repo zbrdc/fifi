@@ -840,6 +840,16 @@ impl CudaContext {
             .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| rule("cascade_suffix_combine", "prefix_part byte size overflows"))?;
         require_fit("prefix_part", &prefix_part, pre_bytes, 16)?;
+        let pre_claim = Claim::of("prefix_part", &prefix_part, pre_bytes);
+        let part_bytes =
+            attn_q8_part_bytes_for(n, call.n_head, shape.head_dim, call.split.max_splits)?;
+        let out_bytes = n
+            .checked_mul(call.n_head)
+            .and_then(|v| v.checked_mul(shape.head_dim))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| rule("cascade_suffix_combine", "out byte size overflows"))?;
+        require_apart(&pre_claim, &Claim::of("part", &call.part, part_bytes))?;
+        require_apart(&pre_claim, &Claim::of("out", &call.out, out_bytes))?;
         let raw = self.prepare_decode_multi_raw(&call, 0)?;
         let raw_pre = prefix_part.raw();
         self.launch_on(stream, move |raw_stream| {

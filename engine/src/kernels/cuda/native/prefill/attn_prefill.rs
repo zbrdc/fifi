@@ -173,6 +173,8 @@ unsafe extern "C" {
     fn attn_prefill_d512_supported_raw(out_supported: *mut c_int) -> c_int;
     #[link_name = "inference_cuda_attn_prefill_q8_d256_supported"]
     fn attn_prefill_q8_d256_supported_raw(out_supported: *mut c_int) -> c_int;
+    #[link_name = "inference_cuda_attn_prefill_q8_d256_fa2_paged_supported"]
+    fn attn_prefill_q8_d256_fa2_paged_supported_raw(out_supported: *mut c_int) -> c_int;
     #[link_name = "inference_cuda_attn_prefill_f16_group4_supported"]
     fn attn_prefill_f16_group4_supported_raw(out_supported: *mut c_int) -> c_int;
     #[link_name = "inference_cuda_attn_prefill_d128_paged_supported"]
@@ -762,6 +764,17 @@ pub(in crate::kernels::cuda) fn attn_prefill_q8_d256_supported() -> Result<bool,
     }
 }
 
+pub(in crate::kernels::cuda) fn attn_prefill_q8_d256_fa2_paged_supported() -> Result<bool, c_int> {
+    let mut supported: c_int = 0;
+    // SAFETY: `supported` is a live, writable `c_int` for the whole call; pure device/env query.
+    let status = unsafe { attn_prefill_q8_d256_fa2_paged_supported_raw(&mut supported) };
+    if status == 0 {
+        Ok(supported != 0)
+    } else {
+        Err(status)
+    }
+}
+
 /// Whether the calling thread's current device runs the F16 head_dim 256 kernels at a group of
 /// 4 (16 query heads over 4 kv heads): the launch refuses group 4 where the arm is the SIMT
 /// kernel, which was validated for group 8 only.
@@ -962,6 +975,42 @@ pub(in crate::kernels::cuda) fn attn_prefill_cascade_prefix_paged_launch(
     }
     let need = needs(&io)?;
     check_attn(&io)?;
+    let Some(raw_views) = io.kv_views.as_ref() else {
+        return Err(invalid_argument());
+    };
+    for view in raw_views {
+        if view.bias.is_some()
+            || !view.payload.offset().is_multiple_of(8)
+            || (io.ints.cache_rows > 1
+                && !view
+                    .layout
+                    .payload_strides
+                    .time_stride_bytes
+                    .is_multiple_of(8))
+            || (io.ints.n_kv_head > 1
+                && !view
+                    .layout
+                    .payload_strides
+                    .head_stride_bytes
+                    .is_multiple_of(8))
+        {
+            return Err(invalid_argument());
+        }
+        let fast_q8 = matches!(
+            view.layout.storage,
+            crate::kernels::cuda::prefill::attn_prefill::AttnKvStorage::Q8Affine {
+                group_size: 32,
+                signed: true,
+            }
+        );
+        let f16_scale = view
+            .layout
+            .scales
+            .is_some_and(|s| s.dtype == crate::tensor::Dtype::F16);
+        if !fast_q8 || !f16_scale {
+            return Err(invalid_argument());
+        }
+    }
     let table_bytes = product(&[size(paged.max_blocks)?, 4])?;
     if paged.block_table.bytes() < table_bytes || !paged.block_table.offset().is_multiple_of(4) {
         return Err(invalid_argument());

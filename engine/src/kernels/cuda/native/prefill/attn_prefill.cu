@@ -1791,6 +1791,11 @@ static Failure enqueue_q8_d256_dsplit_impl(const Args &k, inference_cuda_attn_kv
             (void)cudaGetLastError();  // consume the duplicate of the reported arm failure
     }
     if (!failure.ok()) return failure;
+    if (k.mode == 4 && !arm.ok) {
+        failure.err = static_cast<cudaError_t>(INFERENCE_CUDA_INVALID_ARGUMENT);
+        failure.stage = INFERENCE_CUDA_STAGE_LAUNCH;
+        return failure;
+    }
     if (!arm.ok) return enqueue_q8<kHeadDim>(k, views, stream);
     if (k.mode != 2) {
         const int q_tiles = (k.m + kQTile - 1) / kQTile;
@@ -2388,6 +2393,28 @@ extern "C" int inference_cuda_attn_prefill_q8_d256_supported(int *out_supported)
             const D512Arm arm = q8_d256_arm<kGroup>(device);
             err = arm.err;
             if (err == cudaSuccess) *out_supported = arm.ok ? 1 : 0;
+        }
+        (void)cudaGetLastError();
+        return (int)err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_attn_prefill_q8_d256_fa2_paged_supported(int *out_supported) {
+    try {
+        if (out_supported == NULL) return INFERENCE_CUDA_INVALID_ARGUMENT;
+        *out_supported = 0;
+        int device = -1;
+        cudaError_t err = cudaGetDevice(&device);
+        if (err == cudaSuccess) {
+            const D512Arm arm = q8_d256_arm<kGroup, true>(device);
+            err = arm.err;
+            if (err == cudaSuccess && arm.ok) {
+                const D512Arm fa2 = q8_d256_fa2_arm<true>(device);
+                err = fa2.err;
+                if (err == cudaSuccess) *out_supported = fa2.ok ? 1 : 0;
+            }
         }
         (void)cudaGetLastError();
         return (int)err;
