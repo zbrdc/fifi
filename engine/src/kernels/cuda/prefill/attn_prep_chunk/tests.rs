@@ -1273,3 +1273,124 @@ fn attn_prep_chunk_512k_rope_matches_f64_reference() {
         }
     }
 }
+
+/// Verifies the tall-chunk row kernel (`m >= 64`) is bit-equal to single-row runs across
+/// `Fp16` and `RowsOut`, and handles `kNorm = false` and `n_rot = 0` cleanly.
+#[test]
+fn attn_prep_chunk_tall_row_kernel_matches_single_row_and_nonorm() {
+    if !testkit::device_present("attn_prep_chunk_tall_row_kernel_matches_single_row_and_nonorm") {
+        return;
+    }
+    let (p0, m) = (7_i64, 64_usize);
+    let rows = p0 as usize + m;
+    let shape = qwen(m, rows, p0);
+    let data = data(&shape, 0x57ab_1234, 1.5);
+    let fx = Fx::with_data(shape, Out::Fp16, true, &data).expect("tall fx");
+    fx.run().expect("tall fp16");
+    fx.run_other_mode().expect("tall rows");
+    let chunk = read_run(&fx);
+    let (q_row, row_bytes, f32_row) = (16 * D * 4, 2 * D * 2, 2 * D * 4);
+    for t in [0_usize, 1, 31, 63] {
+        let mut one =
+            Fx::with_data(qwen(1, rows, p0 + t as i64), Out::Fp16, true, &data).expect("single fx");
+        one.slots[PROJ] = (PROJ, t * one.shape.ld * 4, one.base[PROJ].2);
+        one.run().expect("single fp16");
+        one.run_other_mode().expect("single rows");
+        let single = read_run(&one);
+        let at = (p0 as usize + t) * row_bytes;
+        assert_eq!(
+            &chunk[0][t * q_row..(t + 1) * q_row],
+            &single[0][..q_row],
+            "tall q row {t}"
+        );
+        assert_eq!(
+            &chunk[1][at..at + row_bytes],
+            &single[1][at..at + row_bytes],
+            "tall K plane row {t}"
+        );
+        assert_eq!(
+            &chunk[2][at..at + row_bytes],
+            &single[2][at..at + row_bytes],
+            "tall V plane row {t}"
+        );
+        assert_eq!(
+            &chunk[3][t * f32_row..(t + 1) * f32_row],
+            &single[3][..f32_row],
+            "tall k_rows row {t}"
+        );
+        assert_eq!(
+            &chunk[4][t * f32_row..(t + 1) * f32_row],
+            &single[4][..f32_row],
+            "tall v_rows row {t}"
+        );
+    }
+
+    // `kNorm = false`, `n_rot = 0` passthrough on the tall-chunk path.
+    let mut no_rope = qwen(m, rows, p0);
+    no_rope.n_rot = 0;
+    let fx_nr = Fx::with_data(no_rope, Out::Rows, true, &data).expect("no-rope fx");
+    let mut call = fx_nr.call().expect("no-rope call");
+    call.norms = None;
+    fx_nr
+        .ctx
+        .attn_prep_chunk(&fx_nr.stream, call)
+        .expect("no-rope launch");
+    fx_nr.stream.synchronize().expect("no-rope sync");
+    let q_nr = testkit::floats(&fx_nr.bytes(Q)[..q_bytes(m, no_rope.n_head, D)]);
+    let k_nr = testkit::floats(&fx_nr.bytes(KR)[..q_bytes(m, no_rope.n_kv_head, D)]);
+    let v_nr = testkit::floats(&fx_nr.bytes(VR)[..q_bytes(m, no_rope.n_kv_head, D)]);
+    let kv_base = no_rope.n_head * 2 * D;
+    for t in [0_usize, 63] {
+        let row = &data.proj[t * no_rope.ld..];
+        assert_eq!(
+            &q_nr[t * no_rope.n_head * D..][..D],
+            &row[..D],
+            "no-rope q row {t}"
+        );
+        assert_eq!(
+            &k_nr[t * no_rope.n_kv_head * D..][..D],
+            &row[kv_base..kv_base + D],
+            "no-rope k row {t}"
+        );
+        assert_eq!(
+            &v_nr[t * no_rope.n_kv_head * D..][..D],
+            &row[kv_base + no_rope.n_kv_head * D..kv_base + no_rope.n_kv_head * D + D],
+            "no-rope v row {t}"
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn attn_prep_chunk_tall_microbenchmark() {
+    if !testkit::device_present("attn_prep_chunk_tall_microbenchmark") {
+        return;
+    }
+    let shape = AttnPrepChunkShape {
+        m: 512,
+        n_head: 32,
+        n_kv_head: 8,
+        head_dim: D,
+        n_rot: D,
+        has_gate: false,
+        slot: SlotMode::Position,
+        rows: 512,
+        ld: row_width(32, 8, D),
+        p0: 0,
+    };
+    let data = data(&shape, 0xbeef_5120, 1.0);
+    let fx = Fx::with_data(shape, Out::Fp16, false, &data).expect("bench fx");
+    for _ in 0..10 {
+        fx.run().expect("warmup");
+    }
+    fx.stream.synchronize().expect("warmup drain");
+    let iters = 100;
+    let t0 = std::time::Instant::now();
+    for _ in 0..iters {
+        let call = fx.call().expect("call");
+        fx.ctx.attn_prep_chunk(&fx.stream, call).expect("launch");
+    }
+    fx.stream.synchronize().expect("sync");
+    let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+    println!("attn_prep_chunk m=512 h=32 kv=8 d=256 n_rot=256: {us:.2} us/launch");
+}

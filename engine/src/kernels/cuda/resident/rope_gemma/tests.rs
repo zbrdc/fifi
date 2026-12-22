@@ -226,3 +226,139 @@ fn batch_rows_use_consecutive_positions() {
         }
     }
 }
+
+#[test]
+fn factors_table_scales_and_zeros_above_threshold() {
+    if !testkit::device_present("rope_gemma factors table") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let pos_val = 4096_i32;
+    let pos = testkit::upload_bytes(&ctx, &pos_val.to_le_bytes());
+    for (dim, global, base, q_heads, kv_heads) in [
+        (256_usize, false, 1.0e4_f64, 16_usize, 8_usize),
+        (512, true, 1.0e6, 16, 1),
+    ] {
+        let half = dim / 2;
+        let input: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.03125).sin()).collect();
+        let factors: Vec<f32> = (0..half)
+            .map(|p| {
+                if p % 5 == 0 {
+                    1.0e30
+                } else {
+                    1.0 + (p as f32) * 0.125
+                }
+            })
+            .collect();
+        let q = testkit::upload_f32(&ctx, &input.repeat(q_heads));
+        let k = testkit::upload_f32(&ctx, &input.repeat(kv_heads));
+        let fac = testkit::upload_f32(&ctx, &factors);
+        ctx.rope_gemma(
+            &stream,
+            RopeGemmaCall {
+                q: q.range(0, q.bytes()).expect("q"),
+                k: k.range(0, k.bytes()).expect("k"),
+                pos: pos.range(0, 4).expect("pos"),
+                factors: Some(fac.range(0, fac.bytes()).expect("factors")),
+                rows_q: 1,
+                rows_k: 1,
+                n_q_head: q_heads,
+                n_kv_head: kv_heads,
+                head_dim: dim,
+                global_mode: global,
+            },
+        )
+        .expect("rotation");
+        stream.synchronize().expect("drain");
+        let got_q = testkit::floats(&testkit::read_bytes(&ctx, &q, dim * 4));
+        for pair in 0..half {
+            let mut freq = if !global || pair < 64 {
+                base.powf(-(2.0 * pair as f64) / dim as f64) as f32
+            } else {
+                0.0
+            };
+            if freq != 0.0 {
+                freq = if factors[pair] >= 1.0e29 {
+                    0.0
+                } else {
+                    freq / factors[pair]
+                };
+            }
+            let (s, c) = (pos_val as f32 * freq).sin_cos();
+            let (a, b) = (input[pair], input[pair + half]);
+            let want0 = a * c - b * s;
+            let want1 = a * s + b * c;
+            assert!(
+                (got_q[pair] - want0).abs() <= 2e-6,
+                "dim={dim} pair={pair} lo: got={} want={want0}",
+                got_q[pair]
+            );
+            assert!(
+                (got_q[pair + half] - want1).abs() <= 2e-6,
+                "dim={dim} pair={pair} hi: got={} want={want1}",
+                got_q[pair + half]
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn rope_gemma_microbenchmark() {
+    if !testkit::device_present("rope_gemma_microbenchmark") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let pos = testkit::upload_bytes(&ctx, &8191i32.to_le_bytes());
+    let rows = 64_usize;
+    let iters = 200_usize;
+    for (dim, global, kv_heads) in [(256_usize, false, 16_usize), (512, true, 4)] {
+        let q = testkit::upload_f32(&ctx, &vec![0.5f32; rows * 32 * dim]);
+        let k = testkit::upload_f32(&ctx, &vec![0.5f32; rows * kv_heads * dim]);
+        for _ in 0..20 {
+            ctx.rope_gemma(
+                &stream,
+                RopeGemmaCall {
+                    q: q.range(0, q.bytes()).expect("q"),
+                    k: k.range(0, k.bytes()).expect("k"),
+                    pos: pos.range(0, 4).expect("pos"),
+                    factors: None,
+                    rows_q: rows,
+                    rows_k: rows,
+                    n_q_head: 32,
+                    n_kv_head: kv_heads,
+                    head_dim: dim,
+                    global_mode: global,
+                },
+            )
+            .expect("warmup");
+        }
+        stream.synchronize().expect("warmup drain");
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            ctx.rope_gemma(
+                &stream,
+                RopeGemmaCall {
+                    q: q.range(0, q.bytes()).expect("q"),
+                    k: k.range(0, k.bytes()).expect("k"),
+                    pos: pos.range(0, 4).expect("pos"),
+                    factors: None,
+                    rows_q: rows,
+                    rows_k: rows,
+                    n_q_head: 32,
+                    n_kv_head: kv_heads,
+                    head_dim: dim,
+                    global_mode: global,
+                },
+            )
+            .expect("launch");
+        }
+        stream.synchronize().expect("drain");
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        println!(
+            "rope_gemma dim={dim} global={global} rows={rows} q=32 kv={kv_heads}: {us:.2} us/launch"
+        );
+    }
+}

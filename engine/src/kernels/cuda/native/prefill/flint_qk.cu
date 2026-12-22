@@ -8,6 +8,28 @@
 #include <stdint.h>
 
 namespace {
+
+// Exact IEEE-754 binary64 values of pow(10000.0, -double(pair) / 64.0) for pair in 0..63.
+// Eliminates software-emulated FP64 pow() on 1:64 GeForce parts while keeping bit-exact output.
+__constant__ double kFlintInvFreq[64] = {
+    0x1.0000000000000p+0,  0x1.bb5fad00ab22cp-1,  0x1.7ff2224115d9ap-1,  0x1.4c7bbfcc7c63cp-1,
+    0x1.1feb33c1c381ep-1,  0x1.f2a79d6b34ac7p-2,  0x1.afd1354c40d50p-2,  0x1.75f034d79e965p-2,
+    0x1.43d136248490fp-2,  0x1.186a0714c181bp-2,  0x1.e5a84719edcd2p-3,  0x1.a48fda581eeb9p-3,
+    0x1.6c310e3769f3fp-3,  0x1.3b607ff6227d8p-3,  0x1.111aedafb9a9dp-3,  0x1.d8ffaadd33b09p-4,
+    0x1.999999999999ap-4,  0x1.62b2f0cd55b56p-4,  0x1.33281b6744ae1p-4,  0x1.09fc997063830p-4,
+    0x1.ccab8602d2697p-5,  0x1.8eec7def5d56cp-5,  0x1.59742aa36710dp-5,  0x1.2b2690ac7edeap-5,
+    0x1.030dc4ea03a72p-5,  0x1.c0a9a4ee02692p-6,  0x1.84869f47f170fp-6,  0x1.507315134befap-6,
+    0x1.235a71c5ee5ccp-6,  0x1.f89a66569d95ap-7,  0x1.b4f7e2b2c2a95p-7,  0x1.7a66224a8fc07p-7,
+    0x1.47ae147ae147bp-7,  0x1.1bc25a3dde2acp-7,  0x1.eb735f0ba1168p-8,  0x1.a99428b3d26b3p-8,
+    0x1.7089380241edfp-8,  0x1.3f2397f2b1123p-8,  0x1.145ceee91f40bp-8,  0x1.dea41aad97caap-9,
+    0x1.9e7c6e43390b7p-9,  0x1.66ee1d8b3520ep-9,  0x1.36d219065ac0cp-9,  0x1.0d28dda9098c8p-9,
+    0x1.d22a4fa316facp-10, 0x1.93aeb8454ade2p-10, 0x1.5d931bc235544p-10, 0x1.2eb81b6ed966cp-10,
+    0x1.0624dd2f1a9fcp-10, 0x1.c603c39630446p-11, 0x1.892918d61a787p-11, 0x1.547686f641ef6p-11,
+    0x1.26d42cce9b24cp-11, 0x1.fe9f59844e838p-12, 0x1.ba2e4b0e98677p-12, 0x1.7ee9aef1463bbp-12,
+    0x1.4b96be9c2da2cp-12, 0x1.1f24e46f5db3ep-12, 0x1.f150280a2ace0p-13, 0x1.aea7c90e75adap-13,
+    0x1.74eea61c12623p-13, 0x1.42f22d043be4ep-13, 0x1.17a8e301c4436p-13, 0x1.e459c57e28a47p-14,
+};
+
 struct Region {
     const void *pointer;
     size_t available;
@@ -142,7 +164,7 @@ __global__ void rope_k(inference_cuda_flint_qk_args a) {
         return;
     }
     const double position = double(a.position) + double(row);
-    const double angle = __dmul_rn(position, pow(10000.0, -double(pair) / 64.0));
+    const double angle = __dmul_rn(position, kFlintInvFreq[pair]);
     double sine, cosine;
     sincos(angle, &sine, &cosine);
     out[pair] = publication_input(
@@ -159,7 +181,7 @@ __global__ void rope_rows_k(inference_cuda_flint_qk_args a) {
     const size_t row = blockIdx.x;
     const unsigned pair = threadIdx.x;
     const double position = double(a.position) + double(row);
-    const double angle = __dmul_rn(position, pow(10000.0, -double(pair) / 64.0));
+    const double angle = __dmul_rn(position, kFlintInvFreq[pair]);
     double sine, cosine;
     sincos(angle, &sine, &cosine);
     for (unsigned head = 0; head < 36; ++head) {

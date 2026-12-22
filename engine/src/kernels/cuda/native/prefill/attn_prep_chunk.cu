@@ -130,6 +130,8 @@ __device__ float block_sum(float v) {
 template <int D, bool kNorm>
 __global__ void attn_prep_chunk_k(ChunkArgs a) {
     __shared__ float x[D];
+    __shared__ float s_sn[D / 2];
+    __shared__ float s_cs[D / 2];
     int head = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     const long long limit = a.ring > 0 ? (long long)kMaxRows : (long long)a.rows;
     if ((long long)a.p0 < 0 || (long long)a.p0 + a.m > limit) {
@@ -160,15 +162,19 @@ __global__ void attn_prep_chunk_k(ChunkArgs a) {
     } else {
         x[d] = v;
     }
+    int half = a.n_rot / 2;
+    if (a.n_rot > 0 && d < half) {
+        double freq = a.inv_freq ? (double)a.inv_freq[d] : pow((double)a.rope_base, -2.0 * d / a.n_rot);
+        double theta = (double)pos * freq, sn_d, cs_d;
+        sincos(theta, &sn_d, &cs_d);
+        s_sn[d] = (float)sn_d;
+        s_cs[d] = (float)cs_d;
+    }
     __syncthreads();
     float out = x[d];
     if (a.n_rot > 0 && d < a.n_rot) {
-        int half = a.n_rot / 2;
-        int i = d % half;
-        double freq = a.inv_freq ? (double)a.inv_freq[i] : pow((double)a.rope_base, -2.0 * i / a.n_rot);
-        double theta = (double)pos * freq, sn_d, cs_d;
-        sincos(theta, &sn_d, &cs_d);
-        float sn = (float)sn_d, cs = (float)cs_d;
+        int i = d < half ? d : (d - half);
+        float sn = s_sn[i], cs = s_cs[i];
         out = d < half ? x[d] * cs - x[d + half] * sn : x[d - half] * sn + x[d] * cs;
     }
     if (is_q) {
@@ -177,6 +183,85 @@ __global__ void attn_prep_chunk_k(ChunkArgs a) {
         a.k_rows[((size_t)t * a.n_kv_head + head - a.n_head) * D + d] = out;
     } else {
         a.k_cache[((size_t)cache_row * a.n_kv_head + head - a.n_head) * D + d] = __float2half(out);
+    }
+}
+
+// Tall-chunk form (m >= 64): blockIdx.x == 0 computes each row's FP64 RoPE pow/sincos once for
+// d < n_rot / 2 and reuses s_sn/s_cs and q_norm/k_norm across all Q and K heads; blockIdx.x == 1
+// writes the row's V heads. Preserves bit-for-bit equality with attn_prep_chunk_k.
+template <int D, bool kNorm>
+__global__ void attn_prep_chunk_row_k(ChunkArgs a) {
+    __shared__ float x[D];
+    __shared__ float s_sn[D / 2];
+    __shared__ float s_cs[D / 2];
+    const int t = blockIdx.y;
+    const int d = threadIdx.x;
+    const long long limit = a.ring > 0 ? (long long)kMaxRows : (long long)a.rows;
+    if ((long long)a.p0 < 0 || (long long)a.p0 + a.m > limit) {
+        if (a.status && blockIdx.x == 0 && blockIdx.y == 0 && d == 0)
+            atomicOr(a.status, INFERENCE_CUDA_PREFILL_STATUS_BOUND_VIOLATION);
+        if (blockIdx.x == 0) {
+            const float nan_q = __int_as_float(0x7fc00000);
+            for (int head = 0; head < a.n_head; ++head)
+                a.q[((size_t)t * a.n_head + head) * D + d] = nan_q;
+        }
+        return;
+    }
+    const int pos = a.p0 + t;
+    const int cache_row = a.ring > 0 ? (pos % a.ring) : pos;
+    const float *p = a.proj + (size_t)t * a.ld;
+    const int q_stride = a.has_gate ? 2 * D : D;
+    const int kv_base = a.n_head * q_stride;
+    if (blockIdx.x == 1) {
+        for (int vh = 0; vh < a.n_kv_head; ++vh) {
+            const float v = p[kv_base + (a.n_kv_head + vh) * D + d];
+            if (a.mode == INFERENCE_CUDA_PREP_ROWS_OUT)
+                a.v_rows[((size_t)t * a.n_kv_head + vh) * D + d] = v;
+            else
+                a.v_cache[((size_t)cache_row * a.n_kv_head + vh) * D + d] = __float2half(v);
+        }
+        return;
+    }
+    const int half = a.n_rot / 2;
+    if (a.n_rot > 0) {
+        if (d < half) {
+            const double freq = a.inv_freq ? (double)a.inv_freq[d]
+                                           : pow((double)a.rope_base, -2.0 * d / a.n_rot);
+            double sn_d, cs_d;
+            sincos((double)pos * freq, &sn_d, &cs_d);
+            s_sn[d] = (float)sn_d;
+            s_cs[d] = (float)cs_d;
+        }
+        __syncthreads();
+    }
+    const float qn = kNorm ? a.q_norm[d] : 1.0f;
+    const float kn = kNorm ? a.k_norm[d] : 1.0f;
+    const int qk_heads = a.n_head + a.n_kv_head;
+    for (int head = 0; head < qk_heads; ++head) {
+        const bool is_q = head < a.n_head;
+        const float v = is_q ? p[head * q_stride + d] : p[kv_base + (head - a.n_head) * D + d];
+        if (kNorm) {
+            const float rstd = rsqrtf(block_sum(v * v) / D + a.eps);
+            x[d] = v * rstd * (is_q ? qn : kn);
+        } else {
+            x[d] = v;
+        }
+        __syncthreads();
+        float out = x[d];
+        if (a.n_rot > 0 && d < a.n_rot) {
+            const int i = d < half ? d : (d - half);
+            const float sn = s_sn[i], cs = s_cs[i];
+            out = d < half ? x[d] * cs - x[d + half] * sn : x[d - half] * sn + x[d] * cs;
+        }
+        if (is_q) {
+            a.q[((size_t)t * a.n_head + head) * D + d] = out;
+        } else if (a.mode == INFERENCE_CUDA_PREP_ROWS_OUT) {
+            a.k_rows[((size_t)t * a.n_kv_head + head - a.n_head) * D + d] = out;
+        } else {
+            a.k_cache[((size_t)cache_row * a.n_kv_head + head - a.n_head) * D + d] =
+                __float2half(out);
+        }
+        if (head + 1 < qk_heads) __syncthreads();
     }
 }
 
@@ -207,22 +292,39 @@ ChunkArgs to_chunk_args(const inference_cuda_attn_prep_chunk_args *a) {
     return k;
 }
 
+constexpr int kRowKernelMinM = 64;
+
 /* A null norm pair selects the instance without the per-head RMS norm. The branch is on the
  * host, so each instance is compiled as the kernel it is. */
 Failure launch_chunk(const ChunkArgs &k, int head_dim, void *stream) {
     Failure failure;
-    dim3 grid(k.n_head + 2 * k.n_kv_head, k.m);
     cudaStream_t cu_stream = (cudaStream_t)stream;
-    if (head_dim == 128) {
-        if (k.q_norm)
-            attn_prep_chunk_k<128, true><<<grid, 128, 0, cu_stream>>>(k);
-        else
-            attn_prep_chunk_k<128, false><<<grid, 128, 0, cu_stream>>>(k);
+    if (k.m >= kRowKernelMinM) {
+        dim3 grid(2, k.m);
+        if (head_dim == 128) {
+            if (k.q_norm)
+                attn_prep_chunk_row_k<128, true><<<grid, 128, 0, cu_stream>>>(k);
+            else
+                attn_prep_chunk_row_k<128, false><<<grid, 128, 0, cu_stream>>>(k);
+        } else {
+            if (k.q_norm)
+                attn_prep_chunk_row_k<kHeadDim, true><<<grid, kHeadDim, 0, cu_stream>>>(k);
+            else
+                attn_prep_chunk_row_k<kHeadDim, false><<<grid, kHeadDim, 0, cu_stream>>>(k);
+        }
     } else {
-        if (k.q_norm)
-            attn_prep_chunk_k<kHeadDim, true><<<grid, kHeadDim, 0, cu_stream>>>(k);
-        else
-            attn_prep_chunk_k<kHeadDim, false><<<grid, kHeadDim, 0, cu_stream>>>(k);
+        dim3 grid(k.n_head + 2 * k.n_kv_head, k.m);
+        if (head_dim == 128) {
+            if (k.q_norm)
+                attn_prep_chunk_k<128, true><<<grid, 128, 0, cu_stream>>>(k);
+            else
+                attn_prep_chunk_k<128, false><<<grid, 128, 0, cu_stream>>>(k);
+        } else {
+            if (k.q_norm)
+                attn_prep_chunk_k<kHeadDim, true><<<grid, kHeadDim, 0, cu_stream>>>(k);
+            else
+                attn_prep_chunk_k<kHeadDim, false><<<grid, kHeadDim, 0, cu_stream>>>(k);
+        }
     }
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
     return failure;
