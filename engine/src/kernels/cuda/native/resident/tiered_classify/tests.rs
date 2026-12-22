@@ -411,3 +411,92 @@ fn check_classify_refuses_limits_short_ranges_misalignment_and_overlap() {
         assert!(check_classify(&call).is_err(), "refuses {name}");
     }
 }
+
+#[test]
+fn the_native_classify_lru_entry_refuses_bad_last_seen_before_any_device_call() {
+    let refused = (STATUS_INVALID_ARGUMENT, STAGE_NONE);
+    let p = |addr: usize| ptr::without_provenance_mut::<c_void>(addr);
+    let call_raw = |last_seen: usize| {
+        let args = ClassifyLruArgsRaw {
+            ids: p(BASE.at[IDS]).cast_const(),
+            weights: p(BASE.at[WEIGHTS]).cast_const(),
+            slot_row: p(BASE.at[SLOT_ROW]).cast_const(),
+            norm_row: p(BASE.at[NORM_ROW]).cast_const(),
+            slot_ids_out: p(BASE.at[SLOT_IDS_OUT]),
+            weights_out: p(BASE.at[WEIGHTS_OUT]),
+            log_out: p(BASE.at[LOG_OUT]),
+            ctrl: p(BASE.at[CTRL]),
+            word: p(BASE.at[WORD]),
+            mbox_req: p(BASE.at[MBOX_REQ]),
+            mbox_row: p(BASE.at[MBOX_ROW]),
+            last_seen: p(last_seen),
+            n_expert: BASE.n_expert,
+            slots: BASE.slots,
+            top_k: BASE.top_k,
+            hidden: BASE.hidden,
+            layer: BASE.layer,
+        };
+        let mut stage = STAGE_NONE;
+        // SAFETY: every invocation is refused before reading any pointer or calling CUDA.
+        let status = unsafe {
+            tiered_classify_lru_launch_raw(
+                &raw const args,
+                ptr::without_provenance_mut(BASE.stream),
+                &mut stage,
+            )
+        };
+        (status, stage)
+    };
+    let mut stage = STAGE_NONE;
+    // SAFETY: null args is refused immediately before any pointer use or CUDA call.
+    assert_eq!(
+        unsafe {
+            tiered_classify_lru_launch_raw(
+                ptr::null(),
+                ptr::without_provenance_mut(BASE.stream),
+                &mut stage,
+            )
+        },
+        STATUS_INVALID_ARGUMENT
+    );
+    assert_eq!(stage, STAGE_NONE);
+    assert_eq!(call_raw(0), refused);
+    assert_eq!(call_raw((12 << 32) + 4), refused);
+    assert_eq!(call_raw(BASE.at[IDS]), refused);
+    assert_eq!(call_raw(BASE.at[SLOT_ROW]), refused);
+    assert_eq!(call_raw(BASE.at[CTRL]), refused);
+    assert_eq!(call_raw(BASE.at[MBOX_REQ]), refused);
+    assert_eq!(call_raw(BASE.at[MBOX_ROW]), refused);
+
+    let base_devs: [RawDevice; 11] = std::array::from_fn(|_| RawDevice::unbacked(1 << 20));
+    let extra = RawDevice::unbacked(1 << 20);
+    let call = raw_base(&base_devs);
+    let good_seen = range(&extra, 0, BASE.slots as usize * 8);
+    assert!(check_classify_lru(&call, &good_seen).is_ok());
+    assert!(check_classify_lru(&call, &range(&extra, 4, BASE.slots as usize * 8)).is_err());
+    assert!(check_classify_lru(&call, &range(&extra, 0, BASE.slots as usize * 8 - 8)).is_err());
+    assert!(
+        check_classify_lru(&call, &range(&base_devs[CTRL], 0, BASE.slots as usize * 8)).is_err()
+    );
+    assert!(
+        check_classify_lru(
+            &call,
+            &range(&base_devs[SLOT_ROW], 0, BASE.slots as usize * 8)
+        )
+        .is_err()
+    );
+    assert!(
+        check_classify_lru(
+            &call,
+            &range(&base_devs[MBOX_REQ], 0, BASE.slots as usize * 8)
+        )
+        .is_err()
+    );
+    assert!(
+        check_classify_lru(
+            &call,
+            &range(&base_devs[MBOX_ROW], 0, BASE.slots as usize * 8)
+        )
+        .is_err()
+    );
+}

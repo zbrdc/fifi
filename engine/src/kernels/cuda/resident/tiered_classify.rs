@@ -25,7 +25,7 @@ use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
 };
 use crate::kernels::cuda::native::resident::tiered_classify::{
-    ClassifyRaw, tiered_classify_launch,
+    ClassifyRaw, check_classify_lru, tiered_classify_launch, tiered_classify_lru_launch,
 };
 
 const MAX_EXPERT: usize = 4096;
@@ -36,7 +36,8 @@ pub(crate) const MAX_TOP_K: usize = 12;
 pub(crate) const BASE_PICKS: usize = 8;
 const MAX_HIDDEN: usize = 65536;
 const MAX_LAYER: usize = 1023;
-/// Bytes of the control block: u64 `[0]` miss count, `[1]` expected sequence, `[2]` sequence counter.
+/// Bytes of the control block: u64 `[0]` miss count, `[1]` expected sequence, `[2]` sequence
+/// counter, `[3]` visit sequence (`tiered_classify_lru` only).
 pub(crate) const CTRL_BYTES: usize = 64;
 pub(crate) const REQUEST_BYTES: usize = 128;
 /// Byte offsets inside the request line of pick `index` (`0..MAX_TOP_K`): its expert id and its router weight.
@@ -242,6 +243,66 @@ impl CudaContext {
 }
 
 impl CudaContext {
+    /// Queues [`Self::tiered_classify`] while stamping `last_seen[slot]` in VRAM on every valid
+    /// hit using `ctrl[3]` as the monotonic visit sequence.
+    #[cfg(test)]
+    pub(crate) fn tiered_classify_lru<'b>(
+        &self,
+        stream: &DeviceStream,
+        call: ClassifyCall<'b>,
+        last_seen: DeviceRange<'b>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let raw = self.plan_classify(&call)?;
+        let seen = self.plan_last_seen(&call, &raw, &last_seen)?;
+        self.launch_on(stream, |stream_raw| {
+            tiered_classify_lru_launch(stream_raw, &raw, &seen)
+        })
+    }
+
+    fn plan_last_seen<'b>(
+        &self,
+        call: &ClassifyCall<'b>,
+        raw: &ClassifyRaw<'b>,
+        last_seen: &DeviceRange<'b>,
+    ) -> Result<crate::kernels::cuda::native::resident::RawRange<'b>, EngError> {
+        let seen = self.raw_range(last_seen)?;
+        let bytes = call.shape.slots.checked_mul(8).ok_or_else(|| {
+            EngError::BadRequest("the CUDA tiered classify slots overflow".into())
+        })?;
+        require_fit("last_seen", last_seen, bytes, 8)?;
+        let seen_claim = Claim::of("last_seen", last_seen, bytes);
+        for part in &parts(call) {
+            require_apart(&seen_claim, &Claim::of(part.name, part.range, part.bytes))?;
+        }
+        check_classify_lru(raw, &seen).map_err(|_| {
+            EngError::BadRequest(
+                "the CUDA tiered classify_lru last_seen fails range or mailbox disjointness validation"
+                    .into(),
+            )
+        })?;
+        Ok(seen)
+    }
+
+    fn plan_mailbox_classify<'b>(
+        &self,
+        call: &ClassifyCall<'b>,
+        mailbox: &'b crate::kernels::cuda::context::Mailbox,
+    ) -> Result<ClassifyRaw<'b>, EngError> {
+        mailbox.check_adapter(self)?;
+        if mailbox.hidden() != call.shape.hidden {
+            return Err(EngError::BadRequest(format!(
+                "the CUDA tiered classify takes the hidden width of its mailbox, {}; got {}",
+                mailbox.hidden(),
+                call.shape.hidden
+            )));
+        }
+        let mut raw = self.plan_classify(call)?;
+        raw.mbox_req = mailbox.request_range()?;
+        raw.mbox_row = mailbox.row_range()?;
+        Ok(raw)
+    }
+
     /// [`Self::tiered_classify`] with the request line and the row published into
     /// `mailbox`, the mapped memory a CPU server polls. `call.mbox_req` and `call.mbox_row` are
     /// checked as usual and then replaced by the mailbox's mapped device ranges.
@@ -252,19 +313,29 @@ impl CudaContext {
         mailbox: &'b crate::kernels::cuda::context::Mailbox,
     ) -> Result<(), EngError> {
         self.ensure_usable()?;
-        mailbox.check_adapter(self)?;
-        if mailbox.hidden() != call.shape.hidden {
-            return Err(EngError::BadRequest(format!(
-                "the CUDA tiered classify takes the hidden width of its mailbox, {}; got {}",
-                mailbox.hidden(),
-                call.shape.hidden
-            )));
-        }
-        let mut raw = self.plan_classify(&call)?;
-        raw.mbox_req = mailbox.request_range()?;
-        raw.mbox_row = mailbox.row_range()?;
+        let raw = self.plan_mailbox_classify(&call, mailbox)?;
         self.launch_on(stream, |stream_raw| {
             tiered_classify_launch(stream_raw, &raw)
+        })
+    }
+
+    /// [`Self::tiered_classify_to_mailbox`] with in-VRAM `last_seen[slots]` LRU hit stamps.
+    #[expect(
+        dead_code,
+        reason = "staged for zero-D2H LayerLru tracking in CompactedExpertStore and Flash-Next"
+    )]
+    pub(crate) fn tiered_classify_lru_to_mailbox<'b>(
+        &self,
+        stream: &DeviceStream,
+        call: ClassifyCall<'b>,
+        last_seen: DeviceRange<'b>,
+        mailbox: &'b crate::kernels::cuda::context::Mailbox,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let raw = self.plan_mailbox_classify(&call, mailbox)?;
+        let seen = self.plan_last_seen(&call, &raw, &last_seen)?;
+        self.launch_on(stream, |stream_raw| {
+            tiered_classify_lru_launch(stream_raw, &raw, &seen)
         })
     }
 }

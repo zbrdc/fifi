@@ -76,10 +76,60 @@ const _: () = {
     assert!(offset_of!(ClassifyArgsRaw, layer) == 104);
 };
 
+/// Field for field the `inference_cuda_tiered_classify_lru_args` of `tiered_classify.h`.
+#[repr(C)]
+struct ClassifyLruArgsRaw {
+    ids: *const c_void,
+    weights: *const c_void,
+    slot_row: *const c_void,
+    norm_row: *const c_void,
+    slot_ids_out: *mut c_void,
+    weights_out: *mut c_void,
+    log_out: *mut c_void,
+    ctrl: *mut c_void,
+    word: *mut c_void,
+    mbox_req: *mut c_void,
+    mbox_row: *mut c_void,
+    last_seen: *mut c_void,
+    n_expert: c_int,
+    slots: c_int,
+    top_k: c_int,
+    hidden: c_int,
+    layer: c_int,
+}
+
+const _: () = {
+    assert!(size_of::<ClassifyLruArgsRaw>() == 120);
+    assert!(offset_of!(ClassifyLruArgsRaw, ids) == 0);
+    assert!(offset_of!(ClassifyLruArgsRaw, weights) == 8);
+    assert!(offset_of!(ClassifyLruArgsRaw, slot_row) == 16);
+    assert!(offset_of!(ClassifyLruArgsRaw, norm_row) == 24);
+    assert!(offset_of!(ClassifyLruArgsRaw, slot_ids_out) == 32);
+    assert!(offset_of!(ClassifyLruArgsRaw, weights_out) == 40);
+    assert!(offset_of!(ClassifyLruArgsRaw, log_out) == 48);
+    assert!(offset_of!(ClassifyLruArgsRaw, ctrl) == 56);
+    assert!(offset_of!(ClassifyLruArgsRaw, word) == 64);
+    assert!(offset_of!(ClassifyLruArgsRaw, mbox_req) == 72);
+    assert!(offset_of!(ClassifyLruArgsRaw, mbox_row) == 80);
+    assert!(offset_of!(ClassifyLruArgsRaw, last_seen) == 88);
+    assert!(offset_of!(ClassifyLruArgsRaw, n_expert) == 96);
+    assert!(offset_of!(ClassifyLruArgsRaw, slots) == 100);
+    assert!(offset_of!(ClassifyLruArgsRaw, top_k) == 104);
+    assert!(offset_of!(ClassifyLruArgsRaw, hidden) == 108);
+    assert!(offset_of!(ClassifyLruArgsRaw, layer) == 112);
+};
+
 unsafe extern "C" {
     #[link_name = "inference_cuda_tiered_classify_launch"]
     fn tiered_classify_launch_raw(
         args: *const ClassifyArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+
+    #[link_name = "inference_cuda_tiered_classify_lru_launch"]
+    fn tiered_classify_lru_launch_raw(
+        args: *const ClassifyLruArgsRaw,
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
@@ -108,6 +158,7 @@ pub(in crate::kernels::cuda) struct ClassifyRaw<'a> {
 /// The integers of a call inside the limits of `valid()` in the `.cu` file.
 struct Shape {
     n_expert: usize,
+    slots: usize,
     top_k: usize,
     hidden: usize,
 }
@@ -131,6 +182,7 @@ fn shape(call: &ClassifyRaw<'_>) -> Option<Shape> {
         && layer <= MAX_LAYER;
     inside.then_some(Shape {
         n_expert,
+        slots,
         top_k,
         hidden,
     })
@@ -190,6 +242,65 @@ pub(in crate::kernels::cuda) fn tiered_classify_launch(
             layer: call.layer,
         };
         tiered_classify_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage)
+    };
+    checked(status, stage)
+}
+
+pub(in crate::kernels::cuda) fn check_classify_lru(
+    call: &ClassifyRaw<'_>,
+    last_seen: &RawRange<'_>,
+) -> Result<(), DeviceFailure> {
+    let s = shape(call).ok_or_else(invalid_argument)?;
+    let base = regions(call, &s);
+    let ext: [Region<'_, '_>; 12] = [
+        base[0],
+        base[1],
+        base[2],
+        base[3],
+        base[4],
+        base[5],
+        base[6],
+        base[7],
+        base[8],
+        base[9],
+        base[10],
+        (last_seen, s.slots * 8, 8, true),
+    ];
+    check_regions(&ext)
+}
+
+pub(in crate::kernels::cuda) fn tiered_classify_lru_launch(
+    stream: &RawStream,
+    call: &ClassifyRaw<'_>,
+    last_seen: &RawRange<'_>,
+) -> Result<(), DeviceFailure> {
+    check_classify_lru(call, last_seen)?;
+    let mut stage = STAGE_NONE;
+    // SAFETY: `check_classify_lru` proved all 12 ranges inside their live allocations, sized and
+    // aligned as `tiered_classify.h` requires, with every written range disjoint from all others.
+    // The C entry repeats every check before launching. `args` lives for the call and allocations
+    // remain valid until device sync.
+    let status = unsafe {
+        let args = ClassifyLruArgsRaw {
+            ids: call.ids.address().cast_const(),
+            weights: call.weights.address().cast_const(),
+            slot_row: call.slot_row.address().cast_const(),
+            norm_row: call.norm_row.address().cast_const(),
+            slot_ids_out: call.slot_ids_out.address(),
+            weights_out: call.weights_out.address(),
+            log_out: call.log_out.address(),
+            ctrl: call.ctrl.address(),
+            word: call.word.address(),
+            mbox_req: call.mbox_req.address(),
+            mbox_row: call.mbox_row.address(),
+            last_seen: last_seen.address(),
+            n_expert: call.n_expert,
+            slots: call.slots,
+            top_k: call.top_k,
+            hidden: call.hidden,
+            layer: call.layer,
+        };
+        tiered_classify_lru_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage)
     };
     checked(status, stage)
 }

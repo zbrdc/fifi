@@ -36,13 +36,20 @@ __device__ __forceinline__ void store_release_system(uint64_t *p, uint64_t v) {
     asm volatile("st.release.sys.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
 }
 
-__global__ void __launch_bounds__(kThreads) tiered_classify_k(const inference_cuda_tiered_classify_args a) {
+template <bool kTrackLru>
+__global__ void __launch_bounds__(kThreads) tiered_classify_k(const inference_cuda_tiered_classify_args a,
+                                                              uint64_t *last_seen) {
     __shared__ int s_count;
     __shared__ int s_miss_id[kMaxTop];
     __shared__ float s_miss_w[kMaxTop];
     if (threadIdx.x == 0) {
         int word = 0;
         int count = 0;
+        uint64_t visit_seq = 0;
+        if constexpr (kTrackLru) {
+            visit_seq = a.ctrl[3] + 1;
+            a.ctrl[3] = visit_seq;
+        }
         for (int i = 0; i < a.top_k; ++i) {
             const int id = a.ids[i];
             const float w = a.weights[i];
@@ -70,6 +77,9 @@ __global__ void __launch_bounds__(kThreads) tiered_classify_k(const inference_cu
                     ++count;
                 } else {
                     slot_out = slot;
+                    if constexpr (kTrackLru) {
+                        last_seen[slot] = (visit_seq << 4) | (uint64_t)(unsigned)i;
+                    }
                 }
             }
             a.slot_ids_out[i] = slot_out;
@@ -153,15 +163,15 @@ struct Region {
 };
 
 /* Every written range shares no byte with any other range; the four inputs may alias one another. */
-bool overlaps_ok(const inference_cuda_tiered_classify_args *a) {
+bool overlaps_ok_ext(const inference_cuda_tiered_classify_args *a, const uint64_t *last_seen) {
     const size_t top = (size_t)a->top_k, hidden = (size_t)a->hidden * 4;
     const Region regions[] = {
-        {a->ids, top * 4, false},          {a->weights, top * 4, false},      {a->slot_row, (size_t)a->n_expert * 4, false},
-        {a->norm_row, hidden, false},      {a->slot_ids_out, top * 4, true},  {a->weights_out, top * 4, true},
-        {a->log_out, top * kLogBytes, true}, {a->ctrl, kCtrlBytes, true},     {a->word, 4, true},
-        {a->mbox_req, kRequestBytes, true}, {a->mbox_row, hidden, true},
+        {a->ids, top * 4, false},            {a->weights, top * 4, false},     {a->slot_row, (size_t)a->n_expert * 4, false},
+        {a->norm_row, hidden, false},        {a->slot_ids_out, top * 4, true}, {a->weights_out, top * 4, true},
+        {a->log_out, top * kLogBytes, true}, {a->ctrl, kCtrlBytes, true},      {a->word, 4, true},
+        {a->mbox_req, kRequestBytes, true},  {a->mbox_row, hidden, true},      {last_seen, (size_t)a->slots * 8, true},
     };
-    const size_t n = sizeof(regions) / sizeof(regions[0]);
+    const size_t n = last_seen == NULL ? 11 : 12;
     for (size_t i = 0; i < n; ++i) {
         for (size_t j = i + 1; j < n; ++j) {
             if ((regions[i].written || regions[j].written) &&
@@ -175,7 +185,34 @@ bool overlaps_ok(const inference_cuda_tiered_classify_args *a) {
 
 /* Every term of this test has a twin in the Rust wrapper (check_classify in tiered_classify.rs). */
 bool valid(const inference_cuda_tiered_classify_args *a, void *stream) {
-    return a != NULL && stream != NULL && shapes_ok(a) && pointers_ok(a) && overlaps_ok(a);
+    return a != NULL && stream != NULL && shapes_ok(a) && pointers_ok(a) && overlaps_ok_ext(a, NULL);
+}
+
+inference_cuda_tiered_classify_args base_of(const inference_cuda_tiered_classify_lru_args *a) {
+    inference_cuda_tiered_classify_args base;
+    base.ids = a->ids;
+    base.weights = a->weights;
+    base.slot_row = a->slot_row;
+    base.norm_row = a->norm_row;
+    base.slot_ids_out = a->slot_ids_out;
+    base.weights_out = a->weights_out;
+    base.log_out = a->log_out;
+    base.ctrl = a->ctrl;
+    base.word = a->word;
+    base.mbox_req = a->mbox_req;
+    base.mbox_row = a->mbox_row;
+    base.n_expert = a->n_expert;
+    base.slots = a->slots;
+    base.top_k = a->top_k;
+    base.hidden = a->hidden;
+    base.layer = a->layer;
+    return base;
+}
+
+bool valid_lru(const inference_cuda_tiered_classify_lru_args *a, const inference_cuda_tiered_classify_args *base,
+               void *stream) {
+    return a != NULL && stream != NULL && a->last_seen != NULL && aligned_to(a->last_seen, 8) && shapes_ok(base) &&
+           pointers_ok(base) && overlaps_ok_ext(base, a->last_seen);
 }
 
 }  // namespace
@@ -187,7 +224,28 @@ extern "C" int inference_cuda_tiered_classify_launch(const inference_cuda_tiered
         if (!valid(a, stream)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
-        tiered_classify_k<<<1, kThreads, 0, (cudaStream_t)stream>>>(*a);
+        tiered_classify_k<false><<<1, kThreads, 0, (cudaStream_t)stream>>>(*a, NULL);
+        Failure failure;
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return (int)failure.err;
+    } catch (...) {
+        return INFERENCE_CUDA_NATIVE_EXCEPTION;
+    }
+}
+
+extern "C" int inference_cuda_tiered_classify_lru_launch(const inference_cuda_tiered_classify_lru_args *a, void *stream,
+                                                         int *out_stage) {
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (a == NULL) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        const inference_cuda_tiered_classify_args base = base_of(a);
+        if (!valid_lru(a, &base, stream)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        tiered_classify_k<true><<<1, kThreads, 0, (cudaStream_t)stream>>>(base, a->last_seen);
         Failure failure;
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         report_stage(out_stage, failure.stage);
