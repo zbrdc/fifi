@@ -9,9 +9,9 @@
  *   - Q5_K  (13): 256 values / 176 bytes
  *   - Q6_K  (14): 256 values / 210 bytes
  *   - NVFP4 (40): 64 values / 36 bytes  (256 values = 144 bytes)
- *   - K=256 codebook types: IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ1_S (19),
+ *   - K=256 codebook/window types: Q3_K (11), IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ1_S (19),
  *     IQ3_S (21), IQ2_S (22), IQ4_XS (23), IQ1_M (29)
- *   - K=128 codebook/2-bit types: IQ4_NL (20), Q2_0 (42)
+ *   - K=128 codebook/2-bit/block types: Q4_0 (2), IQ4_NL (20), MXFP4 (39), Q2_0 (42)
  *
  * All supported weight types share ONE packed Q8_1 activation buffer produced by
  * inference_cuda_gemm_q_quantize:
@@ -77,11 +77,11 @@ typedef struct inference_cuda_gemm_q_dense_args {
     /* Byte length of host lookup table (0 for non-codebook types). */
     size_t table_bytes;
     /* GGML type code: 6 (Q5_0), 8 (Q8_0), 12 (Q4_K), 13 (Q5_K), 14 (Q6_K), 40 (NVFP4),
-     * K=256 codebook types 16 (IQ2_XXS), 17 (IQ2_XS), 18 (IQ3_XXS), 19 (IQ1_S),
-     * 21 (IQ3_S), 22 (IQ2_S), 23 (IQ4_XS), 29 (IQ1_M), or K=128 types 20 (IQ4_NL),
-     * 42 (Q2_0). */
+     * K=256 codebook/window types 11 (Q3_K), 16 (IQ2_XXS), 17 (IQ2_XS), 18 (IQ3_XXS), 19 (IQ1_S),
+     * 21 (IQ3_S), 22 (IQ2_S), 23 (IQ4_XS), 29 (IQ1_M), or K=128 types 2 (Q4_0), 20 (IQ4_NL),
+     * 39 (MXFP4), 42 (Q2_0). */
     int type;
-    /* Reduction dimension: multiple of type's k-grid (128 for IQ4_NL/Q2_0, 256 otherwise) in [k_grid, 32768]. */
+    /* Reduction dimension: multiple of type's k-grid (128 for Q4_0/IQ4_NL/MXFP4/Q2_0, 256 otherwise) in [k_grid, 32768]. */
     int k;
     /* Output rows, >= 1. */
     int n;
@@ -193,11 +193,11 @@ typedef struct inference_cuda_gemm_q_mmid_args {
     /* Byte length of host lookup table (0 for non-codebook types). */
     size_t table_bytes;
     /* GGML type code: 6 (Q5_0), 8 (Q8_0), 12 (Q4_K), 13 (Q5_K), 14 (Q6_K), 40 (NVFP4),
-     * K=256 codebook types 16 (IQ2_XXS), 17 (IQ2_XS), 18 (IQ3_XXS), 19 (IQ1_S),
-     * 21 (IQ3_S), 22 (IQ2_S), 23 (IQ4_XS), 29 (IQ1_M), or K=128 types 20 (IQ4_NL),
-     * 42 (Q2_0). */
+     * K=256 codebook/window types 11 (Q3_K), 16 (IQ2_XXS), 17 (IQ2_XS), 18 (IQ3_XXS), 19 (IQ1_S),
+     * 21 (IQ3_S), 22 (IQ2_S), 23 (IQ4_XS), 29 (IQ1_M), or K=128 types 2 (Q4_0), 20 (IQ4_NL),
+     * 39 (MXFP4), 42 (Q2_0). */
     int type;
-    /* Reduction dimension: multiple of type's k-grid (128 for IQ4_NL/Q2_0, 256 otherwise) in [k_grid, 32768]. */
+    /* Reduction dimension: multiple of type's k-grid (128 for Q4_0/IQ4_NL/MXFP4/Q2_0, 256 otherwise) in [k_grid, 32768]. */
     int k;
     /* Output rows per expert, >= 1. */
     int n;

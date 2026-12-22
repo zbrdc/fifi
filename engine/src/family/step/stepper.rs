@@ -427,7 +427,7 @@ pub(crate) const SCORE_HEAD_PRECISION_ENV: &str = "FIFI_SCORE_HEAD_PRECISION";
 pub(crate) enum ScoreHeadPrecision {
     /// Ampere INT8 Tensor Core `gemm_q_dense_native` (32-element FP32-scale `Q8_1`) on
     /// `gemm_q`-served encodings, FP16-activation `gemm_dq` on remaining GGUF encodings
-    /// (`Q4_0`, `Q3_K`, `Q2_K`), and `matvec_native_invariant` on small/scratch-tight tiles.
+    /// (`Q2_K`), and `matvec_native_invariant` on small/scratch-tight tiles.
     GemmQ,
     /// FP16-activation dequantizing Tensor Core `gemm_dq` (no `Q8_1` activation quantization) on
     /// all supported GGUF encodings for `rows > MATVEC_ROWS`, with `matvec_native_invariant`

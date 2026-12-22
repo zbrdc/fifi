@@ -3418,7 +3418,7 @@ mod cuda_tests {
     /// Permanent CUDA regression covering duplicate dummy slots, active+dummy slot-0 collisions,
     /// zero-weight padded routes (including `-1` and `-0.0`), mixed active/inactive rows,
     /// all-dummy rows, NaN-poisoned scratch safety, and numerical parity against `AlwaysLoop`
-    /// across both Ampere INT8 `gemm_q_mmid` (`Q4_K`) and FP16 `gemm_dq_mmid` (`Q3_K`) paths.
+    /// across Ampere INT8 `gemm_q_mmid` (`Q4_K`, `Q3_K`) and FP16 `gemm_dq_mmid` (`Q2_K`) paths.
     #[test]
     fn cuda_moe_grouped_dummy_slots_match_always_loop_parity() {
         use crate::test_parity::{
@@ -3588,7 +3588,11 @@ mod cuda_tests {
         ];
 
         let mut rng = Lcg(0x51a7_c0de_1234_5678);
-        for (fmt_label, ty) in [("Q4_K", GgufType::Q4K), ("Q3_K", GgufType::Q3K)] {
+        for (fmt_label, ty) in [
+            ("Q4_K", GgufType::Q4K),
+            ("Q3_K", GgufType::Q3K),
+            ("Q2_K", GgufType::Q2K),
+        ] {
             let gu_bytes = make_blocks(ty, d.experts * d.inner, d.hidden, &mut rng);
             let up_bytes = make_blocks(ty, d.experts * d.inner, d.hidden, &mut rng);
             let dn_bytes = make_blocks(ty, d.experts * d.hidden, d.inner, &mut rng);
@@ -3604,7 +3608,7 @@ mod cuda_tests {
                 derived: io.derived,
                 product_q8: io.product_q8,
                 fixup: io.fixup,
-                exact: ty == GgufType::Q3K,
+                exact: ty == GgufType::Q2K,
             };
 
             for case in &cases {
@@ -3613,7 +3617,7 @@ mod cuda_tests {
                     .write_at_enqueue(&stream, 0, &w_bytes)
                     .expect("upload weights");
 
-                // 1. AlwaysLoop reference (F32 activations for Q3_K to match gemm_dq_mmid FP16/F32
+                // 1. AlwaysLoop reference (F32 activations for Q2_K to match gemm_dq_mmid FP16/F32
                 //    activations without spurious Q8_1 quantization noise in the reference).
                 poison_scratch();
                 sc.ids
@@ -3797,7 +3801,11 @@ mod cuda_tests {
         let ids_bytes = encode_le(&ids, i32::to_le_bytes);
 
         let mut rng = Lcg(0x7a90_b312_9911_4401);
-        for (fmt_label, ty) in [("Q4_K", GgufType::Q4K), ("Q3_K", GgufType::Q3K)] {
+        for (fmt_label, ty) in [
+            ("Q4_K", GgufType::Q4K),
+            ("Q3_K", GgufType::Q3K),
+            ("Q2_K", GgufType::Q2K),
+        ] {
             let gu_bytes = make_blocks(ty, d.experts * d.inner, d.hidden, &mut rng);
             let up_bytes = make_blocks(ty, d.experts * d.inner, d.hidden, &mut rng);
             let dn_bytes = make_blocks(ty, d.experts * d.hidden, d.inner, &mut rng);
@@ -3813,7 +3821,7 @@ mod cuda_tests {
                 derived: io.derived,
                 product_q8: io.product_q8,
                 fixup: io.fixup,
-                exact: ty == GgufType::Q3K,
+                exact: ty == GgufType::Q2K,
             };
 
             // Case 1: active slot carries NaN weight -> must stay active and propagate NaN to
