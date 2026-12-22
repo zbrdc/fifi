@@ -2467,15 +2467,11 @@ fn kv8_bt_cascade_d128_fa2_tc_parity() {
         let desc: Vec<Kv8BtRow<'_>> = (0..n_seq)
             .map(|i| Kv8BtRow {
                 block_table: bt_bufs[i].range(0, max_blocks * 4).unwrap(),
-                step: step_bufs[i].range(0, STEP_PARAMS_BYTES).unwrap(),
+                step: step_bufs[i].range(0, 32).unwrap(),
                 max_blocks,
             })
             .collect();
-        let rows_buf = rig.ctx.allocate(n_seq * KV8_BT_ROW_BYTES).unwrap();
-        let rows = rig
-            .ctx
-            .kv8_bt_rows_in(&rig.stream, &rows_buf, &desc)
-            .unwrap();
+        let rows = rig.ctx.kv8_bt_rows(&desc).unwrap();
         let q_dev = rig.up_f32(&rand_f32(&mut rng, n_seq * n_head * head_dim, 1.0));
         let ld = n_head * 2 * head_dim + 16;
         let proj_dev = gated.then(|| rig.up_f32(&rand_f32(&mut rng, n_seq * ld, 1.0)));
@@ -2493,6 +2489,7 @@ fn kv8_bt_cascade_d128_fa2_tc_parity() {
                 head_dim,
             },
             CpfAttnPlan {
+                q_tile: CPF_ATTN_Q_TILE,
                 max_splits: n_pre_splits,
                 min_keys: pre_min_keys,
             },
