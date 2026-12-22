@@ -25,6 +25,7 @@
 #include <mma.h>
 
 #include <climits>
+#include <cstdlib>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -55,6 +56,16 @@ __host__ __device__ constexpr int tile_region_bytes(int bn) {
     return tiles > out ? tiles : out;
 }
 
+/* Opt-in L2 streaming load hint for single-N-tile dense weight loads (zero cross-CTA reuse).
+ * Enable with FIFI_CUDA_GEMM_DQ_EVICT_FIRST=1 during qualification; read once per process. */
+inline bool gemm_dq_weight_evict_first_enabled() {
+    static const bool enabled = []() {
+        const char *env = std::getenv("FIFI_CUDA_GEMM_DQ_EVICT_FIRST");
+        return env != nullptr && strcmp(env, "1") == 0;
+    }();
+    return enabled;
+}
+
 /* Coalesced warp-per-row staging of one tile's raw chunk bytes (`kChunkBytes` per row, covering
  * `kChunkBlocks` blocks). Each warp streams 8 rows (`row = warp, warp + 8, ...`) with contiguous
  * lane loads — 16-byte `uint4` when `kChunkBytes % 16 == 0`, otherwise 2-byte `uint16_t` (every
@@ -63,7 +74,7 @@ __host__ __device__ constexpr int tile_region_bytes(int bn) {
 template <int kBlockBytes, int kChunkBytes>
 __device__ __forceinline__ void stage_blocks(const unsigned char *w, int tile_m, int rows,
                                              int w_blocks, int chunk_block_off,
-                                             unsigned char *stage) {
+                                             unsigned char *stage, bool evict_first) {
     static_assert(kChunkBytes % 2 == 0, "all GGUF chunk sizes must be 2-byte aligned");
     const size_t row_bytes = (size_t)w_blocks * kBlockBytes;
     const size_t chunk_off = (size_t)chunk_block_off * kBlockBytes;
@@ -81,7 +92,8 @@ __device__ __forceinline__ void stage_blocks(const unsigned char *w, int tile_m,
             uint4 *dst = reinterpret_cast<uint4 *>(stage + (size_t)row * kChunkBytes);
             #pragma unroll
             for (int q = lane; q < kQuads; q += 32) {
-                dst[q] = src ? __ldg(src + q) : make_uint4(0, 0, 0, 0);
+                dst[q] = src ? (evict_first ? __ldcs(src + q) : __ldg(src + q))
+                             : make_uint4(0, 0, 0, 0);
             }
         }
     } else {
@@ -95,7 +107,7 @@ __device__ __forceinline__ void stage_blocks(const unsigned char *w, int tile_m,
             uint16_t *dst = reinterpret_cast<uint16_t *>(stage + (size_t)row * kChunkBytes);
             #pragma unroll
             for (int j = lane; j < kShorts; j += 32) {
-                dst[j] = src ? __ldg(src + j) : 0u;
+                dst[j] = src ? (evict_first ? __ldcs(src + j) : __ldg(src + j)) : 0u;
             }
         }
     }
@@ -180,7 +192,7 @@ template <class D, bool kGrouped, int BN>
 __global__ void __launch_bounds__(kThreads, 2)
     gemm_dq_kernel(const unsigned char *w, const __half *x, float *y, int k, int rows, int ncols,
                    int w_blocks, int x_col_stride, int y_col_stride, int x_f32,
-                   gguf::Tab<D::kTabWords> tab, GroupedArgs grouped) {
+                   gguf::Tab<D::kTabWords> tab, GroupedArgs grouped, int evict_first = 0) {
     constexpr int kFrags = BN / 32; /* 16-column fragments per warp */
     constexpr int kDecodeThreads = kBM * D::kParts;
     constexpr int kLoadBThreads = kThreads - kDecodeThreads;
@@ -245,7 +257,7 @@ __global__ void __launch_bounds__(kThreads, 2)
          * overwriting it here does not race with the previous step's WMMA on `a`/`b`. */
         if (kChunksPerBlock == 1 || (c & (kChunksPerBlock - 1)) == 0) {
             stage_blocks<D::kBlockBytes, D::kChunkBlocks * D::kBlockBytes>(
-                w, tile_m, rows, w_blocks, D::chunk_block_off(c), stage);
+                w, tile_m, rows, w_blocks, D::chunk_block_off(c), stage, evict_first != 0);
         }
         /* Synchronizes: (1) previous WMMA done reading `a`/`b`, (2) `stage_blocks` done writing
          * `stage`, and on c == 0 (3) `stage_table` done writing `stab` and `s_xoff` ready. */
@@ -408,18 +420,20 @@ int launch(const inference_cuda_gemm_dq_args *args, void *stream, int *out_stage
     // tiles and small prefills) use BN=32 to halve B-tile loads, WMMA B fragments and smem.
     if (ncols <= 32) {
         const dim3 grid((unsigned)((rows + kBM - 1) / kBM), 1u);
+        const int ef = gemm_dq_weight_evict_first_enabled() ? 1 : 0;
         const size_t smem = (size_t)tile_region_bytes(32) + (size_t)stage_bytes_of<D> +
                             4 * (size_t)D::kTabWords;
         gemm_dq_kernel<D, false, 32><<<grid, kThreads, smem, (cudaStream_t)stream>>>(
             (const unsigned char *)args->w, (const __half *)args->x, args->y, k, rows, ncols,
-            w_blocks, x_col_stride, y_col_stride, x_f32, tab, GroupedArgs{});
+            w_blocks, x_col_stride, y_col_stride, x_f32, tab, GroupedArgs{}, ef);
     } else {
         const dim3 grid((unsigned)((rows + kBM - 1) / kBM), (unsigned)((ncols + 63) / 64));
+        const int ef = (grid.y == 1u && gemm_dq_weight_evict_first_enabled()) ? 1 : 0;
         const size_t smem = (size_t)tile_region_bytes(64) + (size_t)stage_bytes_of<D> +
                             4 * (size_t)D::kTabWords;
         gemm_dq_kernel<D, false, 64><<<grid, kThreads, smem, (cudaStream_t)stream>>>(
             (const unsigned char *)args->w, (const __half *)args->x, args->y, k, rows, ncols,
-            w_blocks, x_col_stride, y_col_stride, x_f32, tab, GroupedArgs{});
+            w_blocks, x_col_stride, y_col_stride, x_f32, tab, GroupedArgs{}, ef);
     }
     Failure failure;
     const cudaError_t err = cudaGetLastError();
