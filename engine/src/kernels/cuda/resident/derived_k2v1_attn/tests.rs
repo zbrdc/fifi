@@ -2776,7 +2776,7 @@ fn derived_exact_tail_and_merge_combine_parity_and_refusals() {
         let q_b = ctx.upload(&f32s(&q_v)).expect("bq");
         let mut k_v = k_f16.clone();
         if bad_k {
-            k_v[(0 * hkv + kvh) * hd + 3] = half::f16::NAN;
+            k_v[kvh * hd + 3] = half::f16::NAN;
         }
         let k_b = ctx.upload(&f16_bytes(&k_v)).expect("bk");
         let mut sk_v = sinks.clone();

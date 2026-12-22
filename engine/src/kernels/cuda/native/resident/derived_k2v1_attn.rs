@@ -1030,14 +1030,6 @@ pub(in crate::kernels::cuda) fn derived_k2v1_attn_launch(
     checked(status, stage)
 }
 
-pub(in crate::kernels::cuda) fn derived_k2v1_attn_gqa_launch(
-    stream: &RawStream,
-    io: DerivedK2v1GqaDataRaw<'_>,
-    exact_k2v1: bool,
-) -> Result<(), DeviceFailure> {
-    derived_k2v1_attn_gqa_heads_launch(stream, io, 1, exact_k2v1)
-}
-
 pub(in crate::kernels::cuda) fn derived_k2v1_attn_gqa_heads_launch(
     stream: &RawStream,
     io: DerivedK2v1GqaDataRaw<'_>,
@@ -1347,13 +1339,6 @@ pub(in crate::kernels::cuda) fn derived_exact_tail_launch(
     let status =
         unsafe { derived_exact_tail_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage) };
     checked(status, stage)
-}
-
-pub(in crate::kernels::cuda) fn derived_k2v1_merge_combine_launch(
-    stream: &RawStream,
-    io: DerivedK2v1MergeCombineDataRaw<'_>,
-) -> Result<(), DeviceFailure> {
-    derived_k2v1_merge_combine_heads_launch(stream, io, 1)
 }
 
 pub(in crate::kernels::cuda) fn derived_k2v1_merge_combine_heads_launch(
