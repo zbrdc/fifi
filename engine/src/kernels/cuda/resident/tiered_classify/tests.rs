@@ -905,7 +905,17 @@ fn check_shape_refuses_every_limit_and_names_the_values() {
 
 #[test]
 fn tiered_classify_lru_stamps_hits_only_and_skips_mailbox_when_all_hit() {
-    let outcome: Result<(u64, u64, u64, u64, i32, Vec<u64>, Vec<u8>, Vec<u8>), EngError> = (|| {
+    struct LruOutcome {
+        miss_count: u64,
+        expect_seq: u64,
+        seq_ctr: u64,
+        visit_seq: u64,
+        word: i32,
+        stamps: Vec<u64>,
+        req: Vec<u8>,
+        mbox_row: Vec<u8>,
+    }
+    let outcome: Result<LruOutcome, EngError> = (|| {
         let ctx = CudaContext::new()?;
         let stream = ctx.stream()?;
         let shape = ClassifyShape {
@@ -962,26 +972,34 @@ fn tiered_classify_lru_stamps_hits_only_and_skips_mailbox_when_all_hit() {
         let stamps = (0..shape.slots).map(|i| u64_at(&raw_seen, i)).collect();
         let req = read(&ctx, &rig.mbox_req, REQUEST_BYTES)?;
         let mbox_row = read(&ctx, &rig.mbox_row, shape.hidden * 4)?;
-        Ok((
-            u64_at(&ctrl, 0),
-            u64_at(&ctrl, 1),
-            u64_at(&ctrl, 2),
-            u64_at(&ctrl, 3),
+        Ok(LruOutcome {
+            miss_count: u64_at(&ctrl, 0),
+            expect_seq: u64_at(&ctrl, 1),
+            seq_ctr: u64_at(&ctrl, 2),
+            visit_seq: u64_at(&ctrl, 3),
             word,
             stamps,
             req,
             mbox_row,
-        ))
+        })
     })();
-    let (miss_count, expect_seq, seq_ctr, visit_seq, word, stamps, req, mbox_row) =
-        outcome.expect("tiered_classify_lru device run");
+    let LruOutcome {
+        miss_count,
+        expect_seq,
+        seq_ctr,
+        visit_seq,
+        word,
+        stamps,
+        req,
+        mbox_row,
+    } = outcome.expect("tiered_classify_lru device run");
     assert_eq!(miss_count, 0);
     assert_eq!(expect_seq, 1);
     assert_eq!(seq_ctr, 1);
     assert_eq!(visit_seq, 6);
     assert_eq!(word, 4);
-    assert_eq!(stamps[0], (6 << 4) | 0);
-    assert_eq!(stamps[1], (5 << 4) | 0);
+    assert_eq!(stamps[0], 6 << 4);
+    assert_eq!(stamps[1], 5 << 4);
     assert_eq!(stamps[2], 0xA5A5_A5A5_A5A5_A5A5);
     assert_eq!(stamps[3], (6 << 4) | 1);
     assert!(req.iter().all(|&b| b == UNTOUCHED));
