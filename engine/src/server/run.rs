@@ -977,7 +977,7 @@ fn flint_is_gguf_checkpoint(model_dir: &Path) -> bool {
 fn check_flint_gguf_backend(config: &EngineConfig) -> Result<(), EngError> {
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     {
-        crate::family::step::metal_serve::check_flint_backend(config.context_limit).map(|_| ())
+        crate::family::flint::metal_serve::check_flint_backend(config.context_limit).map(|_| ())
     }
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     {
@@ -1223,7 +1223,7 @@ fn start_flint(
                 .transpose()?;
             let kv_disk = kv_cache.is_some();
             let (engine, bundle, context_limit) =
-                crate::family::step::metal_serve::start_flint_entry(
+                crate::family::flint::metal_serve::start_flint_entry(
                     &config.model_dir,
                     &config.tokenizer_dir,
                     config.context_limit,

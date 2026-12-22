@@ -14,6 +14,14 @@ pub(crate) mod cuda_kv;
 #[cfg(test)]
 mod cuda_kv_tests;
 pub(crate) mod factory;
+#[cfg_attr(
+    not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+    allow(
+        dead_code,
+        reason = "Flint native Metal launcher is only called on Apple Silicon native-metal builds"
+    )
+)]
+pub(crate) mod metal_serve;
 /// Park-identity construction (pack fingerprint, cache-config hash)
 /// for the host park store; pure CPU code, built wherever an executor is.
 #[cfg(any(
