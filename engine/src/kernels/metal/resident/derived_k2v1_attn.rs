@@ -52,6 +52,7 @@ const KERNEL_MERGE: &str = "derived_k2v1_merge";
 const KERNEL_EXACT_TAIL: &str = "derived_exact_tail";
 const KERNEL_EXACT_TAIL_D128: &str = "derived_exact_tail_d128";
 const KERNEL_EXACT_TAIL_PREFILL_QT16_D128: &str = "derived_exact_tail_prefill_qt16_d128";
+const KERNEL_EXACT_TAIL_PREFILL_QT16_D256: &str = "derived_exact_tail_prefill_qt16_d256";
 const KERNEL_MERGE_COMBINE: &str = "derived_k2v1_merge_combine";
 const KERNEL_KV_ENCODE_PACK: &str = "derived_kv_encode_pack";
 const KERNEL_KV_ENCODE_PACK_D128: &str = "derived_kv_encode_pack_d128";
@@ -881,7 +882,7 @@ impl Frame {
             && p.p0 >= 0
             && p.m_rows >= 2
             && p.n_splits == 1
-            && p.head_dim == 128
+            && (p.head_dim == 128 || p.head_dim == 256)
             && total_q >= 16
         {
             let q_tiles = total_q.div_ceil(16);
@@ -892,7 +893,12 @@ impl Frame {
                     .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
                     .is_some_and(|total| total <= u32::MAX as usize)
                 {
-                    let kernel = shared.kernel(KERNEL_EXACT_TAIL_PREFILL_QT16_D128, SOURCE)?;
+                    let kname = if p.head_dim == 128 {
+                        KERNEL_EXACT_TAIL_PREFILL_QT16_D128
+                    } else {
+                        KERNEL_EXACT_TAIL_PREFILL_QT16_D256
+                    };
+                    let kernel = shared.kernel(kname, SOURCE)?;
                     return self.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1);
                 }
             }

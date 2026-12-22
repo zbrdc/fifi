@@ -3871,6 +3871,415 @@ kernel void derived_exact_tail_prefill_qt16_d128(
   }
 }
 
+// SMEM: 19,360 B (< 32 KiB) for 256 threads (8 simdgroups), head_dim=256, QT=16, KT=16.
+// `kv_h` + `q_h` are contiguous (16,384 B) and reused as `float o_sh[16][256]` in the epilogue.
+struct ExactTailQt16D256Smem {
+  float s_sh[2][16][16];  // 2,048 B (split-K=2 partial S[16][16] tiles)
+  float m_cur[16];        //    64 B
+  float l_cur[16];        //    64 B
+  float alpha_s[16];      //    64 B
+  uint n_exact_q[16];     //    64 B
+  uint q_row_sh[16];      //    64 B
+  uint g_sh[16];          //    64 B
+  uint bad_lanes[kWarps]; //    32 B -> offset 2,464 B (16-byte aligned: 2464 / 16 = 154)
+  half kv_h[16][256];     // 8,192 B
+  half q_h[16][256];      // 8,192 B
+  half p_sh[16][16];      //   512 B
+};
+
+static inline void load_exact_tail_tile_d256_h4(device const half *cache, device const half *sink,
+                                                size_t kv_stride, size_t head_off, uint cache_rows,
+                                                uint ring_mode, size_t sink_end, size_t tail_start,
+                                                uint e_base, uint min_n_exact, uint max_n_exact,
+                                                threadgroup half kv_h[16][256], uint tid,
+                                                thread int &bad) {
+  constexpr uint kKT = 16u;
+  constexpr uint kD4 = 64u;  // 256 / 4
+  const bool no_sink = (size_t(e_base) >= sink_end);
+  const bool all_valid = (e_base + kKT <= min_n_exact);
+  const size_t r_start =
+      (no_sink && ring_mode != 0u && cache_rows > 0u)
+          ? ((tail_start + (size_t(e_base) - sink_end)) % size_t(cache_rows))
+          : (no_sink ? (tail_start + (size_t(e_base) - sink_end)) : 0u);
+  const bool direct_tile =
+      no_sink && all_valid && (ring_mode == 0u || (r_start + kKT <= size_t(cache_rows)));
+  if (direct_tile) {
+    device const half *base = cache + r_start * kv_stride + head_off;
+    for (uint idx = tid; idx < kKT * kD4; idx += kThreads) {
+      const uint r = idx >> 6u;
+      const uint c4 = (idx & 63u) << 2u;
+      const half4 v = *(device const half4 *)(base + size_t(r) * kv_stride + size_t(c4));
+      if (!half4_all_finite(v)) {
+        bad = 1;
+      }
+      *(threadgroup half4 *)(&kv_h[r][c4]) = v;
+    }
+    return;
+  }
+  for (uint idx = tid; idx < kKT * kD4; idx += kThreads) {
+    const uint r = idx >> 6u;
+    const uint c4 = (idx & 63u) << 2u;
+    const uint e = e_base + r;
+    half4 v = half4(0.0h);
+    if (e < max_n_exact) {
+      device const half *row;
+      if (size_t(e) < sink_end && ring_mode != 0u) {
+        row = sink + size_t(e) * kv_stride + head_off;
+      } else {
+        const size_t r_abs = (size_t(e) < sink_end)
+                                 ? size_t(e)
+                                 : (tail_start + (size_t(e) - sink_end));
+        const size_t rp = (ring_mode != 0u) ? (r_abs % size_t(cache_rows)) : r_abs;
+        row = cache + rp * kv_stride + head_off;
+      }
+      v = *(device const half4 *)(row + size_t(c4));
+      if (!half4_all_finite(v)) {
+        bad = 1;
+      }
+    }
+    *(threadgroup half4 *)(&kv_h[r][c4]) = v;
+  }
+}
+
+kernel void derived_exact_tail_prefill_qt16_d256(
+    device const float *q [[buffer(0)]],
+    device const half *k_cache [[buffer(1)]],
+    device const half *v_cache [[buffer(2)]],
+    device const half *sink_k [[buffer(3)]],
+    device const half *sink_v [[buffer(4)]],
+    device const int *kv_len [[buffer(5)]],
+    device float *out_m [[buffer(6)]],
+    device float *out_l [[buffer(7)]],
+    device float *out_v [[buffer(8)]],
+    device atomic_uint *status [[buffer(9)]],
+    constant DerivedExactTailParams &p [[buffer(10)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  constexpr uint D = 256u;
+  constexpr uint QT = 16u;
+  constexpr uint KT = 16u;
+  constexpr uint kDTiles = 8u;
+  (void)kv_len;
+  const uint H = p.n_kv_head;
+  const uint G = p.gqa_group;
+  const uint kvh = tg_id.z;
+  const uint q_base = tg_id.y * QT;
+  const uint total_q = p.m_rows * G;
+  if (p.head_dim != D || p.n_splits != 1u || p.p0 < 0 || H == 0u || G == 0u || G > kMaxGqa) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+    }
+    return;
+  }
+  if (kvh >= H || q_base >= total_q) {
+    return;
+  }
+  const uint q_cnt = min(total_q - q_base, QT);
+  const uint warp = tid >> 5u;
+  const uint lane = tid & 31u;
+
+  threadgroup ExactTailQt16D256Smem sm;
+  const uint qr_0 = q_base / G;
+  const uint qr_last = (q_base + q_cnt - 1u) / G;
+  const bool ovf_last = (size_t(p.p0) + size_t(qr_last) + 1u) > 2147483647u;
+  const size_t len_0 = size_t(p.p0) + size_t(qr_0) + 1u;
+  const size_t len_last = ovf_last ? 0u : (size_t(p.p0) + size_t(qr_last) + 1u);
+  const size_t sealed_end = size_t(p.sink_exact) + size_t(p.sealed_rows);
+  const bool sealed_bad = (p.sealed_rows > 0u) && (len_0 < 1u || sealed_end > len_0);
+  const size_t sink_end = (p.sealed_rows == 0u) ? 0u : min(size_t(p.sink_exact), len_last);
+  const size_t tail_start = (p.sealed_rows == 0u) ? 0u : sealed_end;
+  const size_t tail_len_last = (len_last >= tail_start) ? (len_last - tail_start) : 0u;
+  const bool cap_bad = (p.ring_mode != 0u) ? (tail_len_last > size_t(p.cache_rows))
+                                           : (len_last > size_t(p.cache_rows));
+  const bool sink_bad = (p.ring_mode != 0u) && sink_end > 0u && p.has_sinks == 0u;
+  if (ovf_last || len_0 < 1u || sealed_bad || cap_bad || sink_bad) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+      for (uint t = 0u; t < q_cnt; ++t) {
+        const uint qi = q_base + t;
+        const uint qr = qi / G;
+        const uint g = qi - qr * G;
+        const size_t ml_idx = (size_t(qr) * size_t(H) + size_t(kvh)) * size_t(G) + size_t(g);
+        out_m[ml_idx] = NAN;
+        out_l[ml_idx] = 0.0f;
+      }
+    }
+    return;
+  }
+
+  // Portable lane->row probe for in-register simdgroup_float8x8 rescaling.
+  threadgroup float *my_probe = &sm.s_sh[0][warp * 2u][0];
+  {
+    const uint r_el = lane >> 2u;
+    const uint c_el = (lane & 3u) * 2u;
+    my_probe[r_el * 8u + c_el + 0u] = float(r_el);
+    my_probe[r_el * 8u + c_el + 1u] = float(r_el);
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  simdgroup_float8x8 row_probe;
+  simdgroup_load(row_probe, my_probe, 8u, ulong2(0, 0), false);
+  const uint my_r0 = uint(row_probe.thread_elements()[0]);
+  const uint my_r1 = uint(row_probe.thread_elements()[1]);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  int bad = 0;
+  if (tid < QT) {
+    if (tid < q_cnt) {
+      const uint qi = q_base + tid;
+      const uint qr = qi / G;
+      const uint g = qi - qr * G;
+      const size_t len_t = size_t(p.p0) + size_t(qr) + 1u;
+      const size_t se_t = (p.sealed_rows == 0u) ? 0u : min(size_t(p.sink_exact), len_t);
+      sm.q_row_sh[tid] = qr;
+      sm.g_sh[tid] = g;
+      sm.n_exact_q[tid] = uint(se_t + (len_t - tail_start));
+    } else {
+      sm.q_row_sh[tid] = 0u;
+      sm.g_sh[tid] = 0u;
+      sm.n_exact_q[tid] = 0u;
+    }
+    sm.m_cur[tid] = -INFINITY;
+    sm.l_cur[tid] = 0.0f;
+    sm.alpha_s[tid] = 0.0f;
+  }
+  for (uint i = tid; i < QT * D; i += kThreads) {
+    const uint t = i >> 8u;
+    const uint d = i & 255u;
+    half qh = 0.0h;
+    if (t < q_cnt) {
+      const uint qi = q_base + t;
+      const uint qr = qi / G;
+      const uint g = qi - qr * G;
+      const float qv = q[((size_t(qr) * size_t(H) + size_t(kvh)) * size_t(G) + size_t(g)) *
+                             size_t(D) +
+                         size_t(d)];
+      qh = half(qv);
+      if (!isfinite(qv) || !isfinite(float(qh))) {
+        bad = 1;
+      }
+    }
+    sm.q_h[t][d] = qh;
+  }
+  if (tg_any_bad(bad, warp, lane, sm.bad_lanes)) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+      for (uint t = 0u; t < q_cnt; ++t) {
+        const size_t ml_idx =
+            (size_t(sm.q_row_sh[t]) * size_t(H) + size_t(kvh)) * size_t(G) + size_t(sm.g_sh[t]);
+        out_m[ml_idx] = NAN;
+        out_l[ml_idx] = 0.0f;
+      }
+    }
+    return;
+  }
+
+  const uint min_n_exact = sm.n_exact_q[0];
+  const uint max_n_exact = sm.n_exact_q[q_cnt - 1u];
+  if (max_n_exact == 0u) {
+    for (uint i = tid; i < QT * D; i += kThreads) {
+      const uint t = i >> 8u;
+      const uint d = i & 255u;
+      if (t < q_cnt) {
+        const size_t ml_idx =
+            (size_t(sm.q_row_sh[t]) * size_t(H) + size_t(kvh)) * size_t(G) + size_t(sm.g_sh[t]);
+        if (d == 0u) {
+          out_m[ml_idx] = -INFINITY;
+          out_l[ml_idx] = 0.0f;
+        }
+        out_v[ml_idx * size_t(D) + size_t(d)] = 0.0f;
+      }
+    }
+    return;
+  }
+
+  // Q@K^T: 8 warps = 2 q-row halves x 2 k-col halves x 2 K-dim splits (each warp holds 16 tiles).
+  const uint s_r = ((warp >> 1u) & 1u) * 8u;
+  const uint s_c = (warp & 1u) * 8u;
+  const uint k_split = warp >> 2u;
+  const uint k_off = k_split * 128u;
+  // P@V: 8 warps = 2 q-row halves x 4 d-col quarters (each warp holds 8 x 64 = 8 tiles).
+  const uint o_r = (warp >> 2u) * 8u;
+  const uint o_c = (warp & 3u) * 64u;
+  simdgroup_half8x8 q_reg[16];
+  simdgroup_float8x8 o_acc[kDTiles];
+#pragma unroll
+  for (uint kk = 0u; kk < 16u; ++kk) {
+    simdgroup_load(q_reg[kk], &sm.q_h[s_r][k_off + kk * 8u], D, ulong2(0, 0), false);
+  }
+#pragma unroll
+  for (uint jt = 0u; jt < kDTiles; ++jt) {
+    o_acc[jt] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  }
+
+  const size_t kv_stride = size_t(H) * size_t(D);
+  const size_t head_off = size_t(kvh) * size_t(D);
+  bool has_o = false;
+
+  for (uint e_base = 0u; e_base < max_n_exact; e_base += KT) {
+    load_exact_tail_tile_d256_h4(k_cache, sink_k, kv_stride, head_off, p.cache_rows, p.ring_mode,
+                                 sink_end, tail_start, e_base, min_n_exact, max_n_exact, sm.kv_h,
+                                 tid, bad);
+    if (tg_any_bad(bad, warp, lane, sm.bad_lanes)) {
+      if (tid == 0u) {
+        atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+        for (uint t = 0u; t < q_cnt; ++t) {
+          const size_t ml_idx =
+              (size_t(sm.q_row_sh[t]) * size_t(H) + size_t(kvh)) * size_t(G) + size_t(sm.g_sh[t]);
+          out_m[ml_idx] = NAN;
+          out_l[ml_idx] = 0.0f;
+        }
+      }
+      return;
+    }
+
+    // S_split[16][16] = Q[16][128] @ K[16][128]^T across all 8 simdgroups.
+    simdgroup_float8x8 S = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+#pragma unroll
+    for (uint kk = 0u; kk < 16u; ++kk) {
+      simdgroup_half8x8 B;
+      simdgroup_load(B, &sm.kv_h[s_c][k_off + kk * 8u], D, ulong2(0, 0), true);
+      simdgroup_multiply_accumulate(S, q_reg[kk], B, S);
+    }
+    simdgroup_store(S, &sm.s_sh[k_split][s_r][s_c], KT);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Online softmax (2 rows per simdgroup, lanes 0..15 hold KV columns) in natural log.
+    const bool tile_unmasked = (e_base + KT <= min_n_exact) && (q_cnt == QT);
+    const bool in_k = (lane < KT);
+#pragma unroll
+    for (uint ri = 0u; ri < 2u; ++ri) {
+      const uint t = warp + ri * 8u;
+      if (t < q_cnt) {
+        const bool valid = in_k && (tile_unmasked || (e_base + lane < sm.n_exact_q[t]));
+        const float raw_s = in_k ? (sm.s_sh[0][t][lane] + sm.s_sh[1][t][lane]) : 0.0f;
+        if (valid && !isfinite(raw_s)) {
+          bad = 1;
+        }
+        const float sv = valid ? (raw_s * p.scale) : -INFINITY;
+        const float bmax = simd_max(sv);
+        const float old_m = sm.m_cur[t];
+        const float new_m = fmax(old_m, bmax);
+        const float alpha = (old_m == -INFINITY)
+                                ? 0.0f
+                                : ((new_m == old_m) ? 1.0f : precise::exp(old_m - new_m));
+        const float pv = (valid && new_m > -INFINITY) ? precise::exp(sv - new_m) : 0.0f;
+        if (in_k) {
+          sm.p_sh[t][lane] = half(pv);
+        }
+        const float l_tile = simd_sum(pv);
+        if (lane == 0u) {
+          sm.alpha_s[t] = alpha;
+          sm.m_cur[t] = new_m;
+          sm.l_cur[t] = fma(sm.l_cur[t], alpha, l_tile);
+        }
+      } else {
+        if (in_k) {
+          sm.p_sh[t][lane] = 0.0h;
+        }
+        if (lane == 0u) {
+          sm.alpha_s[t] = 0.0f;
+        }
+      }
+    }
+
+    // Load V tile into sm.kv_h (K reads finished before the barrier above).
+    load_exact_tail_tile_d256_h4(v_cache, sink_v, kv_stride, head_off, p.cache_rows, p.ring_mode,
+                                 sink_end, tail_start, e_base, min_n_exact, max_n_exact, sm.kv_h,
+                                 tid, bad);
+    if (tg_any_bad(bad, warp, lane, sm.bad_lanes)) {
+      if (tid == 0u) {
+        atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+        for (uint t = 0u; t < q_cnt; ++t) {
+          const size_t ml_idx =
+              (size_t(sm.q_row_sh[t]) * size_t(H) + size_t(kvh)) * size_t(G) + size_t(sm.g_sh[t]);
+          out_m[ml_idx] = NAN;
+          out_l[ml_idx] = 0.0f;
+        }
+      }
+      return;
+    }
+
+    if (has_o) {
+      const float a0 = sm.alpha_s[o_r + my_r0];
+      const float a1 = sm.alpha_s[o_r + my_r1];
+      if (a0 != 1.0f || a1 != 1.0f) {
+#pragma unroll
+        for (uint jt = 0u; jt < kDTiles; ++jt) {
+          o_acc[jt].thread_elements()[0] *= a0;
+          o_acc[jt].thread_elements()[1] *= a1;
+        }
+      }
+    }
+    has_o = true;
+
+    // O[16][256] += P[16][16] @ V[16][256] across all 8 simdgroups.
+    simdgroup_half8x8 p0, p1;
+    simdgroup_load(p0, &sm.p_sh[o_r][0u], KT, ulong2(0, 0), false);
+    simdgroup_load(p1, &sm.p_sh[o_r][8u], KT, ulong2(0, 0), false);
+#pragma unroll
+    for (uint jt = 0u; jt < kDTiles; ++jt) {
+      const uint col0 = o_c + jt * 8u;
+      simdgroup_half8x8 v0, v1;
+      simdgroup_load(v0, &sm.kv_h[0u][col0], D, ulong2(0, 0), false);
+      simdgroup_load(v1, &sm.kv_h[8u][col0], D, ulong2(0, 0), false);
+      simdgroup_multiply_accumulate(o_acc[jt], p0, v0, o_acc[jt]);
+      simdgroup_multiply_accumulate(o_acc[jt], p1, v1, o_acc[jt]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  // Epilogue: reuse contiguous sm.kv_h + sm.q_h (16,384 B) as float[16][256].
+  threadgroup float *o_sh = (threadgroup float *)sm.kv_h;
+#pragma unroll
+  for (uint jt = 0u; jt < kDTiles; ++jt) {
+    simdgroup_store(o_acc[jt], o_sh + o_r * D + o_c + jt * 8u, D);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint i = tid; i < QT * D; i += kThreads) {
+    const uint t = i >> 8u;
+    const uint d = i & 255u;
+    if (t < q_cnt) {
+      const size_t ml_idx =
+          (size_t(sm.q_row_sh[t]) * size_t(H) + size_t(kvh)) * size_t(G) + size_t(sm.g_sh[t]);
+      if (sm.n_exact_q[t] == 0u) {
+        if (d == 0u) {
+          out_m[ml_idx] = -INFINITY;
+          out_l[ml_idx] = 0.0f;
+        }
+        out_v[ml_idx * size_t(D) + size_t(d)] = 0.0f;
+      } else {
+        const float ov = o_sh[t * D + d];
+        if (!isfinite(ov)) {
+          bad = 1;
+        }
+        out_v[ml_idx * size_t(D) + size_t(d)] = ov;
+        if (d == 0u) {
+          const float mv = sm.m_cur[t];
+          const float lv = sm.l_cur[t];
+          if (!isfinite(mv) || !isfinite(lv) || lv <= 0.0f) {
+            bad = 1;
+          } else {
+            out_m[ml_idx] = mv;
+            out_l[ml_idx] = lv;
+          }
+        }
+      }
+    }
+  }
+  if (tg_any_bad(bad, warp, lane, sm.bad_lanes)) {
+    if (tid == 0u) {
+      atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
+      for (uint t = 0u; t < q_cnt; ++t) {
+        const size_t ml_idx =
+            (size_t(sm.q_row_sh[t]) * size_t(H) + size_t(kvh)) * size_t(G) + size_t(sm.g_sh[t]);
+        out_m[ml_idx] = NAN;
+        out_l[ml_idx] = 0.0f;
+      }
+    }
+  }
+}
+
 kernel void derived_k2v1_merge_combine(device const float *drv_m [[buffer(0)]],
                                        device const float *drv_l [[buffer(1)]],
                                        device const float *drv_v [[buffer(2)]],
