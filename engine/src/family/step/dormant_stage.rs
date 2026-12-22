@@ -2842,15 +2842,9 @@ impl NvmeSpillFile {
     }
 
     pub(crate) fn drop_blocks_from(&mut self, min_block_idx: usize) {
-        let doomed: Vec<(usize, ChunkId)> = self
-            .slots
-            .range((min_block_idx, [0u8; 32])..)
-            .map(|(&k, _)| k)
-            .collect();
-        for k in doomed {
-            if let Some(slot) = self.slots.remove(&k) {
-                self.retire_or_defer_slot(k.1, slot.slot_idx);
-            }
+        let doomed = self.slots.split_off(&(min_block_idx, [0u8; 32]));
+        for ((_, chunk_id), slot) in doomed {
+            self.retire_or_defer_slot(chunk_id, slot.slot_idx);
         }
         self.reconcile_shrink(0);
     }
@@ -3717,7 +3711,11 @@ impl DormantRecallStage {
             self.parked.remove(&b);
             self.remove_cold_backing(b, meta);
         }
-        self.chunk_to_block.retain(|_, &mut b| b < drop_from);
+        // `remove_cold_backing` removes every `b >= drop_from` entry from `chunk_to_block`.
+        debug_assert!(
+            self.chunk_to_block.values().all(|&b| b < drop_from),
+            "chunk_to_block must stay synchronized with parked on rewind"
+        );
         if !self.is_multi_session() {
             #[cfg(unix)]
             if let Some(spill) = &mut self.nvme_spill {
