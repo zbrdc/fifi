@@ -955,6 +955,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a CUDA device; run with --ignored, one per process"]
     fn a_device_shortlist_draw_skips_mask_alloc_and_reuses_scratch() {
         use crate::family::sampler::SamplingParams;
         assert!(crate::kernels::cuda::device_present(
