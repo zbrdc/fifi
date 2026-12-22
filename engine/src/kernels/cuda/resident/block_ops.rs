@@ -637,10 +637,6 @@ impl<'b> BlockOp<'b> {
 
     /// Static wide-residual stream collapse (`out[d] = sum_s read_w[s] * streams[s * dim + d]`),
     /// optionally followed by exact `f64` RMSNorm when `norm_w` is `Some`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wide-step ops await first production caller")
-    )]
     pub(crate) fn hc_static_read(
         hyper: usize,
         dim: usize,
@@ -719,10 +715,6 @@ impl<'b> BlockOp<'b> {
     /// Fused single-token Gated DeltaProduct step (conv1d ring + SiLU + Householder delta rule +
     /// output gate + per-head RMSNorm).
     #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wide-step ops await first production caller")
-    )]
     pub(crate) fn gdp_step(
         (qk_heads, d, v_heads, dv): (usize, usize, usize, usize),
         (conv_kernel, householders): (usize, usize),
