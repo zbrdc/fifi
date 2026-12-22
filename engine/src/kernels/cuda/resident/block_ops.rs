@@ -637,6 +637,10 @@ impl<'b> BlockOp<'b> {
 
     /// Static wide-residual stream collapse (`out[d] = sum_s read_w[s] * streams[s * dim + d]`),
     /// optionally followed by exact `f64` RMSNorm when `norm_w` is `Some`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wide-step ops await first production caller")
+    )]
     pub(crate) fn hc_static_read(
         hyper: usize,
         dim: usize,
@@ -667,6 +671,10 @@ impl<'b> BlockOp<'b> {
 
     /// Tanh-clamped squared ReLU (`clamp <= 0.0` runs unclamped `relu2`). Propagates NaN
     /// (`v > 0.0 || isnan(v)`), unlike `expert_activation::relu_squared_kernel` which suppresses NaN.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wide-step ops await first production caller")
+    )]
     pub(crate) fn clamped_relu2(
         count: usize,
         clamp: f32,
@@ -684,6 +692,10 @@ impl<'b> BlockOp<'b> {
     }
 
     /// Exact `f64` mean/variance LayerNorm.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wide-step ops await first production caller")
+    )]
     pub(crate) fn layer_norm(
         dim: usize,
         eps: f32,
@@ -707,6 +719,10 @@ impl<'b> BlockOp<'b> {
     /// Fused single-token Gated DeltaProduct step (conv1d ring + SiLU + Householder delta rule +
     /// output gate + per-head RMSNorm).
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wide-step ops await first production caller")
+    )]
     pub(crate) fn gdp_step(
         (qk_heads, d, v_heads, dv): (usize, usize, usize, usize),
         (conv_kernel, householders): (usize, usize),
@@ -778,6 +794,10 @@ impl<'b> BlockOp<'b> {
     /// Fused single-token DSA sparse GQA attention (appends KV/indexer key, selects top-k when
     /// `pos + 1 > dsa_topk`, and computes GQA softmax attention).
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wide-step ops await first production caller")
+    )]
     pub(crate) fn dsa_attn(
         (pos, max_ctx): (usize, usize),
         (heads, kv_heads, hd): (usize, usize, usize),
@@ -849,6 +869,11 @@ impl<'b> BlockOp<'b> {
     /// Single-token flat sigmoid-bias radix top-k router (matches `f32` radix key with
     /// `NaN -> +inf`, lower-id tiebreak, and raw unbiased mass division; distinct from Nemotron
     /// 3.5's grouped routing and Flash-Next's multi-warp `router.cu` path).
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wide-step ops await first production caller")
+    )]
     pub(crate) fn sigmoid_bias_route(
         experts: usize,
         top_k: usize,
@@ -880,6 +905,10 @@ impl<'b> BlockOp<'b> {
     }
 
     /// Weighted reduction `out[d] = sum_r weights[r] * rows[r * dim + d]`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wide-step ops await first production caller")
+    )]
     pub(crate) fn weighted_sum_rows(
         count: usize,
         dim: usize,
@@ -899,6 +928,10 @@ impl<'b> BlockOp<'b> {
     }
 
     /// Elementwise vector addition `out[i] = a[i] + b[i]`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wide-step ops await first production caller")
+    )]
     pub(crate) fn vec_add(
         count: usize,
         a: DeviceRange<'b>,
@@ -917,6 +950,10 @@ impl<'b> BlockOp<'b> {
     }
 
     /// Exact `f64` RMSNorm (`out[d] = x[d] * w[d] / sqrt(mean(x^2) + eps)`).
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wide-step ops await first production caller")
+    )]
     pub(crate) fn rms_plain(
         dim: usize,
         eps: f32,
