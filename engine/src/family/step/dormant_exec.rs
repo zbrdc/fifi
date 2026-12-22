@@ -7890,61 +7890,6 @@ impl StepPlanSpec {
         self
     }
 
-    /// Builds a [`StepPlanSpec`] for a Flint GGUF specification (`sliding_per_slot` omitted when
-    /// no attention slot uses sliding windows).
-    pub(crate) fn from_flint(
-        flint: &crate::family::flint::recipe::FlintGgufSpec,
-        sliding_slack: usize,
-        q8_kv: bool,
-    ) -> Result<Self, EngError> {
-        let mut plan_spec = Self::from_parts(
-            crate::family::flint::recipe::ARCH,
-            [0, 0, 0, flint.block_count],
-            [flint.heads_q, flint.heads_kv, flint.head_dim],
-            q8_kv,
-            (
-                flint.rot_dims,
-                [0, 0, 0, 0],
-                flint.freq_base,
-                1.0,
-                flint.context,
-            ),
-        );
-        if flint.is_swa.iter().any(|&swa| swa) {
-            plan_spec = plan_spec.with_sliding_per_slot(flint.sliding_per_slot(sliding_slack)?)?;
-        }
-        if flint.has_sinks.iter().any(|&s| s) {
-            plan_spec = plan_spec.with_has_sinks(true);
-        }
-        Ok(plan_spec)
-    }
-
-    /// Builds a [`StepPlanSpec`] for a Muse Glimmer GGUF specification with per-slot sliding
-    /// windows and caller-selected `q8_kv`.
-    pub(crate) fn from_muse_glimmer(
-        spec: &crate::family::muse_glimmer::recipe::MuseGlimmerGgufSpec,
-        sliding_slack: usize,
-        q8_kv: bool,
-    ) -> Result<Self, EngError> {
-        let layers = spec.layers();
-        let sliding = spec.sliding_per_slot(sliding_slack)?;
-        Self::from_parts(
-            crate::family::muse_glimmer::ARCH,
-            [0, 0, 0, spec.block_count],
-            [spec.heads_q, spec.heads_kv, spec.head_dim],
-            q8_kv,
-            (
-                spec.rot_dims,
-                [0, 0, 0, 0],
-                spec.freq_base_swa,
-                1.0,
-                spec.context,
-            ),
-        )
-        .with_layers_of(&layers)?
-        .with_sliding_per_slot(sliding)
-    }
-
     /// Attaches an authoritative K/V plane format pair to this plan spec.
     pub(crate) const fn with_kv_pair(
         mut self,
@@ -9321,46 +9266,6 @@ pub(crate) fn dormant_startup_gpu_reserve_bytes(
         base_reserve,
         kv_per_cell,
         dense_fallback_kv,
-    )
-}
-
-/// Resolves startup GPU KV reserve bytes for a Flint GGUF model, combining SWA ring fixed
-/// headroom with [`dormant_startup_gpu_reserve_bytes`] for full-attention layers.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn dormant_flint_startup_gpu_reserve_bytes(
-    flint: &crate::family::flint::recipe::FlintGgufSpec,
-    keep_free: u64,
-    slack: usize,
-    kv_per_cell: u64,
-    dormant_target_kv: usize,
-    dense_fallback_kv: usize,
-    piece_rows: usize,
-) -> Result<u64, EngError> {
-    let swa_layers = flint.is_swa.iter().filter(|&&swa| swa).count();
-    let swa_base = crate::family::step::expert_placement::swa_kv_base_reserve(
-        keep_free,
-        swa_layers,
-        flint.sliding_window,
-        slack,
-        flint.heads_kv,
-        flint.head_dim,
-    );
-    let q8_kv = crate::family::step::step_q8_kv_enabled_with_default(
-        flint.heads_q,
-        flint.heads_kv,
-        flint.head_dim,
-        false,
-    )?;
-    let plan_spec = StepPlanSpec::from_flint(flint, slack, q8_kv)?;
-    dormant_startup_gpu_reserve_bytes(
-        &plan_spec,
-        swa_base,
-        kv_per_cell,
-        dormant_target_kv,
-        dense_fallback_kv,
-        1,
-        false,
-        piece_rows,
     )
 }
 

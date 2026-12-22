@@ -499,6 +499,81 @@ mod native_recipe {
     }
 }
 
+/// The shared step's dormant-KV plan for a Flint GGUF specification (`sliding_per_slot` omitted
+/// when no attention slot uses sliding windows). The family owns this builder; the shared step
+/// keeps the generic parts it calls.
+#[cfg(feature = "native-cuda")]
+impl crate::family::step::dormant_exec::StepPlanSpec {
+    pub(crate) fn from_flint(
+        flint: &FlintGgufSpec,
+        sliding_slack: usize,
+        q8_kv: bool,
+    ) -> Result<Self, EngError> {
+        let mut plan_spec = Self::from_parts(
+            ARCH,
+            [0, 0, 0, flint.block_count],
+            [flint.heads_q, flint.heads_kv, flint.head_dim],
+            q8_kv,
+            (
+                flint.rot_dims,
+                [0, 0, 0, 0],
+                flint.freq_base,
+                1.0,
+                flint.context,
+            ),
+        );
+        if flint.is_swa.iter().any(|&swa| swa) {
+            plan_spec = plan_spec.with_sliding_per_slot(flint.sliding_per_slot(sliding_slack)?)?;
+        }
+        if flint.has_sinks.iter().any(|&s| s) {
+            plan_spec = plan_spec.with_has_sinks(true);
+        }
+        Ok(plan_spec)
+    }
+}
+
+/// Resolves startup GPU KV reserve bytes for a Flint GGUF model, combining SWA ring fixed
+/// headroom with the shared step's full-attention reserve for the rest.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dormant_flint_startup_gpu_reserve_bytes(
+    flint: &FlintGgufSpec,
+    keep_free: u64,
+    slack: usize,
+    kv_per_cell: u64,
+    dormant_target_kv: usize,
+    dense_fallback_kv: usize,
+    piece_rows: usize,
+) -> Result<u64, EngError> {
+    let swa_layers = flint.is_swa.iter().filter(|&&swa| swa).count();
+    let swa_base = crate::family::step::expert_placement::swa_kv_base_reserve(
+        keep_free,
+        swa_layers,
+        flint.sliding_window,
+        slack,
+        flint.heads_kv,
+        flint.head_dim,
+    );
+    let q8_kv = crate::family::step::step_q8_kv_enabled_with_default(
+        flint.heads_q,
+        flint.heads_kv,
+        flint.head_dim,
+        false,
+    )?;
+    let plan_spec =
+        crate::family::step::dormant_exec::StepPlanSpec::from_flint(flint, slack, q8_kv)?;
+    crate::family::step::dormant_exec::dormant_startup_gpu_reserve_bytes(
+        &plan_spec,
+        swa_base,
+        kv_per_cell,
+        dormant_target_kv,
+        dense_fallback_kv,
+        1,
+        false,
+        piece_rows,
+    )
+}
+
 #[cfg(all(
     test,
     any(

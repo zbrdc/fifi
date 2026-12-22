@@ -451,6 +451,36 @@ mod native_recipe {
     }
 }
 
+/// The shared step's dormant-KV plan for a Muse Glimmer GGUF specification with per-slot sliding
+/// windows and caller-selected `q8_kv`. The family owns this builder; the shared step keeps the
+/// generic parts it calls.
+#[cfg(feature = "native-cuda")]
+impl crate::family::step::dormant_exec::StepPlanSpec {
+    pub(crate) fn from_muse_glimmer(
+        spec: &MuseGlimmerGgufSpec,
+        sliding_slack: usize,
+        q8_kv: bool,
+    ) -> Result<Self, EngError> {
+        let layers = spec.layers();
+        let sliding = spec.sliding_per_slot(sliding_slack)?;
+        Self::from_parts(
+            ARCH,
+            [0, 0, 0, spec.block_count],
+            [spec.heads_q, spec.heads_kv, spec.head_dim],
+            q8_kv,
+            (
+                spec.rot_dims,
+                [0, 0, 0, 0],
+                spec.freq_base_swa,
+                1.0,
+                spec.context,
+            ),
+        )
+        .with_layers_of(&layers)?
+        .with_sliding_per_slot(sliding)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

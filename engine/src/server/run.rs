@@ -1446,7 +1446,7 @@ fn start_flint(
                             let full_target_kv = requested.unwrap_or(flint_for_load.context);
                             let target_kv = requested.unwrap_or_else(|| full_target_kv.min(32_768));
                             let reserve_bytes =
-                                crate::family::step::dormant_exec::dormant_flint_startup_gpu_reserve_bytes(
+                                crate::family::flint::recipe::dormant_flint_startup_gpu_reserve_bytes(
                                     &flint_for_load,
                                     keep_free,
                                     slack,
