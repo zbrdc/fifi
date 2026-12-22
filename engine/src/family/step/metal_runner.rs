@@ -1891,7 +1891,8 @@ impl MetalStepRunner {
         pos: usize,
         vocab: usize,
         encode: impl FnOnce(
-            &TailScratch,
+            &crate::kernels::metal::MetalContext,
+            &mut TailScratch,
             &mut crate::kernels::metal::Frame,
             crate::kernels::metal::DeviceRange<'_>,
         ) -> Result<(), EngError>,
@@ -1905,7 +1906,12 @@ impl MetalStepRunner {
         let step = (|| {
             self.enqueue_decode_to_logits(token, pos)?;
             let logits = self.core.logits.range(0, vocab * 4)?;
-            encode(&self.tail, &mut self.frame.borrow_mut(), logits)
+            encode(
+                &self.ctx,
+                &mut self.tail,
+                &mut self.frame.borrow_mut(),
+                logits,
+            )
         })();
         if let Err(err) = step {
             let _ = self.frame.drain();
@@ -1922,7 +1928,7 @@ impl MetalStepRunner {
         pos: usize,
         vocab: usize,
     ) -> Result<(), EngError> {
-        self.run_tail_device(token, pos, vocab, |tail, frame, logits| {
+        self.run_tail_device(token, pos, vocab, |_ctx, tail, frame, logits| {
             tail.encode_argmax(frame, logits, vocab)
         })
     }
@@ -1946,7 +1952,7 @@ impl MetalStepRunner {
         selected: u32,
         vocab: usize,
     ) -> Result<(), EngError> {
-        self.run_tail_device(token, pos, vocab, |tail, frame, logits| {
+        self.run_tail_device(token, pos, vocab, |_ctx, tail, frame, logits| {
             tail.encode_row_score(frame, logits, selected, vocab)
         })
     }
@@ -1959,8 +1965,22 @@ impl MetalStepRunner {
         with_mass: bool,
         inv_temp: f32,
     ) -> Result<(), EngError> {
-        self.run_tail_device(token, pos, vocab, |tail, frame, logits| {
+        self.run_tail_device(token, pos, vocab, |_ctx, tail, frame, logits| {
             tail.encode_shortlist(frame, logits, vocab, with_mass, inv_temp)
+        })
+    }
+
+    fn run_shortlist_masked_device(
+        &mut self,
+        token: u32,
+        pos: usize,
+        vocab: usize,
+        words: &[u32],
+        with_mass: bool,
+        inv_temp: f32,
+    ) -> Result<(), EngError> {
+        self.run_tail_device(token, pos, vocab, |ctx, tail, frame, logits| {
+            tail.encode_shortlist_masked(ctx, frame, logits, words, vocab, with_mass, inv_temp)
         })
     }
 }
@@ -2223,9 +2243,51 @@ impl TokenStepper for MetalTokenStepper {
                 self.checked(accepted)?;
                 return Ok(picked);
             }
-            if !sampler.is_grammar_mask_active()
-                && sampler.can_take_device_shortlist(SHORTLIST_K as u32)
-            {
+            if sampler.is_grammar_mask_active() {
+                if sampler.can_shortlist_sample_masked(true)
+                    && let Some(mask) = sampler.next_grammar_bitmask()?
+                    && mask.vocab >= sampler_vocab
+                    && mask.as_words().len() >= sampler_vocab.div_ceil(32)
+                {
+                    let open_draw = !sampler.is_greedy() && sampler.params().top_k() == 0;
+                    let inv_temp = if open_draw {
+                        (1.0 / sampler.params().temperature()) as f32
+                    } else {
+                        1.0
+                    };
+                    self.begin();
+                    let stepped = self.runner.run_shortlist_masked_device(
+                        token,
+                        self.fed,
+                        sampler_vocab,
+                        mask.as_words(),
+                        open_draw,
+                        inv_temp,
+                    );
+                    self.checked(stepped)?;
+                    self.fed += 1;
+                    let picked = if open_draw {
+                        let read = self.runner.tail.read_shortlist_with_mass(sampler_vocab);
+                        let (candidates, mass) = self.checked(read)?;
+                        let logits_buf = &self.runner.core.logits;
+                        sampler.sample_open_shortlist_masked(
+                            &candidates,
+                            sampler_vocab,
+                            mass,
+                            &mask,
+                            || read_f32(logits_buf, sampler_vocab),
+                        )
+                    } else {
+                        let read = self.runner.tail.read_shortlist(sampler_vocab);
+                        let candidates = self.checked(read)?;
+                        sampler.sample_shortlist_masked(&candidates, sampler_vocab)
+                    };
+                    let picked = self.checked(picked)?;
+                    let observed = sampler.observe_external_token(picked);
+                    self.checked(observed)?;
+                    return Ok(picked);
+                }
+            } else if sampler.can_take_device_shortlist(SHORTLIST_K as u32) {
                 let open_draw = sampler.open_draw_on_device();
                 let inv_temp = (1.0 / sampler.params().temperature()) as f32;
                 self.begin();

@@ -442,6 +442,7 @@ pub(crate) struct TailScratch {
     shortlist_out: DeviceBuffer,
     mass_out: DeviceBuffer,
     dummy_mask: DeviceBuffer,
+    bitmask: Option<DeviceBuffer>,
     score_sel: DeviceBuffer,
     score_out: DeviceBuffer,
 }
@@ -466,6 +467,7 @@ impl TailScratch {
             shortlist_out: ctx.allocate(SHORTLIST_RESULT_BYTES)?,
             mass_out: ctx.allocate(MASS_BYTES)?,
             dummy_mask: ctx.allocate(4)?,
+            bitmask: None,
             score_sel: ctx.allocate(4)?,
             score_out: ctx.allocate(ROW_SCORE_BYTES)?,
         })
@@ -526,6 +528,71 @@ impl TailScratch {
                 self.mass_out.range(0, MASS_BYTES)?,
                 n,
                 false,
+                inv_temp,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Encodes a bitmask-fused top-20 shortlist (plus optional double-single mass) using a lazily
+    /// grown scratch bitmask buffer so steady-state masked decode allocates nothing. Callers must
+    /// ensure no in-flight frame references `self.bitmask` (same contract as `encode_row_score`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_shortlist_masked(
+        &mut self,
+        ctx: &MetalContext,
+        frame: &mut Frame,
+        logits: DeviceRange<'_>,
+        words: &[u32],
+        n: usize,
+        with_mass: bool,
+        inv_temp: f32,
+    ) -> Result<(), EngError> {
+        let _ = check_vocab(n)?;
+        if with_mass && (!inv_temp.is_finite() || inv_temp <= 0.0) {
+            return Err(EngError::BadRequest(format!(
+                "metal shortlist mass inv_temp must be finite and > 0, got {inv_temp}"
+            )));
+        }
+        let mask_words = n.div_ceil(32);
+        if words.len() < mask_words {
+            return Err(EngError::BadRequest(format!(
+                "metal masked shortlist needs {mask_words} bitmask words for vocab {n}, got {}",
+                words.len()
+            )));
+        }
+        let mask_bytes = mask_words * 4;
+        let needs_alloc = self
+            .bitmask
+            .as_ref()
+            .is_none_or(|buf| buf.bytes() < mask_bytes);
+        if needs_alloc {
+            self.bitmask = Some(ctx.allocate(mask_bytes)?);
+        }
+        let buf = self.bitmask.as_ref().expect("allocated bitmask buffer");
+        let mut raw = Vec::with_capacity(mask_bytes);
+        for &w in &words[..mask_words] {
+            raw.extend_from_slice(&w.to_le_bytes());
+        }
+        buf.write(0, &raw)?;
+        let mask_range = buf.range(0, mask_bytes)?;
+        let out_range = self.shortlist_out.range(0, SHORTLIST_RESULT_BYTES)?;
+        frame.shortlist_f32(
+            logits,
+            mask_range,
+            self.shortlist_parts.range(0, SHORTLIST_PARTS_BYTES)?,
+            out_range,
+            n,
+            true,
+        )?;
+        if with_mass {
+            frame.shortlist_mass_f32(
+                logits,
+                mask_range,
+                out_range,
+                self.mass_out.range(0, MASS_BYTES)?,
+                n,
+                true,
                 inv_temp,
             )?;
         }

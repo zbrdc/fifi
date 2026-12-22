@@ -184,6 +184,77 @@ fn metal_shortlist_masked_and_mass_match_host_f64() {
 }
 
 #[test]
+fn metal_tail_scratch_masked_shortlist_grows_and_matches_host() {
+    let Ok(ctx) = MetalContext::new() else {
+        return;
+    };
+    let mut scratch = TailScratch::new(&ctx).unwrap();
+    let inv_temp = (1.0f64 / 0.8f64) as f32;
+
+    // Small vocab first, then larger vocab to exercise lazy buffer growth and reuse.
+    for (n, allowed) in [
+        (128usize, vec![2usize, 5, 31, 64, 127]),
+        (1029usize, vec![1, 7, 11, 15, 29, 31, 500, 1024, 1028]),
+    ] {
+        let mut logits: Vec<f32> = (0..n)
+            .map(|i| (((i * 37 + 13) % 97) as f32) * 0.125 - 6.0)
+            .collect();
+        if n > 500 {
+            logits[11] = 7.25;
+            logits[500] = 7.25;
+        }
+        let mut mask = vec![0u32; n.div_ceil(32)];
+        for &id in &allowed {
+            mask[id >> 5] |= 1u32 << (id & 31);
+        }
+        let d_logits = ctx.upload(&f32_bytes(&logits)).unwrap();
+
+        let mut frame = ctx.frame();
+        scratch
+            .encode_shortlist_masked(&ctx, &mut frame, full(&d_logits), &mask, n, true, inv_temp)
+            .unwrap();
+        frame.drain().unwrap();
+        let (got, got_mass) = scratch.read_shortlist_with_mass(n).unwrap();
+        let want = host_shortlist(&logits, Some(&mask)).unwrap();
+        assert_eq!(got, want, "n={n}");
+        let max_v = f64::from(want[0].1);
+        let want_mass: f64 = allowed
+            .iter()
+            .map(|&id| ((f64::from(logits[id]) - max_v) * f64::from(inv_temp)).exp())
+            .sum();
+        let rel = (got_mass - want_mass).abs() / want_mass.max(1e-12);
+        assert!(
+            rel < 1e-5,
+            "n={n}: got={got_mass} want={want_mass} rel={rel}"
+        );
+
+        // Closed draw (with_mass = false) reuses the grown buffer cleanly.
+        let mut frame = ctx.frame();
+        scratch
+            .encode_shortlist_masked(&ctx, &mut frame, full(&d_logits), &mask, n, false, 1.0)
+            .unwrap();
+        frame.drain().unwrap();
+        assert_eq!(scratch.read_shortlist(n).unwrap(), want, "closed n={n}");
+
+        // Short bitmask fails before encoding.
+        let mut bad_frame = ctx.frame();
+        assert!(matches!(
+            scratch.encode_shortlist_masked(
+                &ctx,
+                &mut bad_frame,
+                full(&d_logits),
+                &mask[..mask.len() - 1],
+                n,
+                false,
+                1.0,
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+        bad_frame.drain().unwrap();
+    }
+}
+
+#[test]
 fn metal_row_score_batch_matches_host_and_rejects_invalid_inputs() {
     let Ok(ctx) = MetalContext::new() else {
         return;

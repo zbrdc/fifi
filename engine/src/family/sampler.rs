@@ -1574,8 +1574,15 @@ impl Sampler {
     /// Requires an active grammar mask, no capture/modifiers/logprobs, and (when requested) a
     /// latched first-token unmasked margin so first-decode margin telemetry matches host `sample`.
     #[cfg_attr(
-        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
-        allow(dead_code, reason = "used by the CUDA constrained shortlist path")
+        not(any(
+            test,
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos")
+        )),
+        allow(
+            dead_code,
+            reason = "used by the CUDA/Metal constrained shortlist path"
+        )
     )]
     pub(crate) fn can_shortlist_sample_masked(&self, require_latched_margin: bool) -> bool {
         if !self.is_grammar_mask_active()
@@ -1599,8 +1606,15 @@ impl Sampler {
     /// Draws one token from a device-ranked bitmask-filtered shortlist (`0..=20` finite allowed
     /// candidates) for constrained greedy or constrained `top_k` in `1..=20` sampling.
     #[cfg_attr(
-        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
-        allow(dead_code, reason = "used by the CUDA constrained shortlist path")
+        not(any(
+            test,
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos")
+        )),
+        allow(
+            dead_code,
+            reason = "used by the CUDA/Metal constrained shortlist path"
+        )
     )]
     pub(crate) fn sample_shortlist_masked(
         &mut self,
@@ -1652,8 +1666,15 @@ impl Sampler {
     /// otherwise `open_pick` certifies the draw or falls back to reading the logits row and
     /// masking on host using the exact same random unit.
     #[cfg_attr(
-        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
-        allow(dead_code, reason = "used by the CUDA constrained shortlist path")
+        not(any(
+            test,
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos")
+        )),
+        allow(
+            dead_code,
+            reason = "used by the CUDA/Metal constrained shortlist path"
+        )
     )]
     pub(crate) fn sample_open_shortlist_masked(
         &mut self,
