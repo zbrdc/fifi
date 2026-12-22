@@ -2,7 +2,8 @@
 //!
 //! `BlockSpec` describes checkpoint sublayers; it does not turn the preview
 //! into an ordinary transformer with 72 attention layers. The host F32 step
-//! and GGUF serving registration live in `step`, `weights`, and `serve`.
+//! and GGUF serving registration live in `backend`, `checkpoint`,
+//! `checkpoint_weights`, `gguf`, `step`, `weights`, and `serve`.
 
 pub(crate) mod backend;
 pub(crate) mod checkpoint;
