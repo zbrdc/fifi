@@ -6995,7 +6995,7 @@ mod tests {
                 block_table: parts[0].handle().device_table_range().expect("bt0"),
                 max_blocks: parts[0].handle().max_blocks(),
             };
-            let ld = hq * hd;
+            let ld = hq * 2 * hd;
             let q_host = to_bytes(&det_f32(11, N_SEQ * hq * hd, 0.5));
             let k_host = to_bytes(&det_f32(22, N_SEQ * hkv * hd, 0.5));
             let v_host = to_bytes(&det_f32(33, N_SEQ * hkv * hd, 0.5));
