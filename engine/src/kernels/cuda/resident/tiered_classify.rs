@@ -306,6 +306,10 @@ impl CudaContext {
     /// [`Self::tiered_classify`] with the request line and the row published into
     /// `mailbox`, the mapped memory a CPU server polls. `call.mbox_req` and `call.mbox_row` are
     /// checked as usual and then replaced by the mailbox's mapped device ranges.
+    #[expect(
+        dead_code,
+        reason = "non-LRU mailbox baseline retained for parity; production uses tiered_classify_lru_to_mailbox"
+    )]
     pub(crate) fn tiered_classify_to_mailbox<'b>(
         &self,
         stream: &DeviceStream,
@@ -320,10 +324,6 @@ impl CudaContext {
     }
 
     /// [`Self::tiered_classify_to_mailbox`] with in-VRAM `last_seen[slots]` LRU hit stamps.
-    #[expect(
-        dead_code,
-        reason = "staged for zero-D2H LayerLru tracking in CompactedExpertStore and Flash-Next"
-    )]
     pub(crate) fn tiered_classify_lru_to_mailbox<'b>(
         &self,
         stream: &DeviceStream,

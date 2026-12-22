@@ -9,7 +9,7 @@
 //! [`CompactedExpertStore::apply_plan`] physically replaces the affected layers' full stacks with
 //! smaller [`ExpertBank`] allocations (freeing real VRAM via `cuMemFree`), and serves rare cold
 //! misses via:
-//! - **Captured single-token decode (`n == 1`)**: lock-free `tiered_classify_to_mailbox` +
+//! - **Captured single-token decode (`n == 1`)**: lock-free `tiered_classify_lru_to_mailbox` +
 //!   `tiered_wait_add` backed by a lazily spawned [`LayerServer`] + [`CpuPool`] (`ExpertKernel::Q8g`),
 //!   preserving CUDA Graph replay with zero host sync on cache hits.
 //! - **Prefill and batched window decode (`n >= 2` or non-graphed)**: reusable bounded
@@ -671,6 +671,20 @@ impl ColdStageBank {
 
 /// Maximum coalesced D2D/H2D transfer chunk size when migrating compacted expert banks.
 const COALESCED_TRANSFER_CHUNK_BYTES: u64 = 16 << 20;
+/// Re-seed `last_seen_dev` and `ctrl[3]` before `(visit_seq << 4) | pick` approaches `u64::MAX`.
+const LRU_VISIT_WRAP_THRESHOLD: u64 = 1u64 << 59;
+
+fn seed_last_seen_bytes(slots: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(slots * size_of::<u64>());
+    for slot in 0..slots {
+        bytes.extend_from_slice(&(slot as u64).to_le_bytes());
+    }
+    bytes
+}
+
+fn seed_last_seen(ctx: &CudaContext, slots: usize) -> Result<DeviceBuffer, EngError> {
+    ctx.upload(&seed_last_seen_bytes(slots))
+}
 
 enum LayerResidency {
     /// All `n_experts` resident in original contiguous stacks (zero eviction overhead).
@@ -680,6 +694,8 @@ enum LayerResidency {
         bank: ExpertBank,
         /// Device `i32[n_experts]`: bank slot index for resident experts, `-1` for evicted.
         slot_row_dev: DeviceBuffer,
+        /// Device `u64[bank.slots_of()]`: in-VRAM `(visit_seq << 4) | pick` hit stamps.
+        last_seen_dev: DeviceBuffer,
         /// Shared per-layer block residency table (boxed so `LayerResidency::Full` stays compact
         /// on the resident hot path) whose `block_to_slot()` slice mirrors `slot_row_dev`.
         block_table: Box<RefCell<LayerBlockTable>>,
@@ -906,7 +922,7 @@ struct EvictScratch {
     log_out: DeviceBuffer,
     ctrl: DeviceBuffer,
     word: DeviceBuffer,
-    /// Dummy ranges for `tiered_classify_to_mailbox` (replaced with real mailbox ranges before launch).
+    /// Dummy ranges for `tiered_classify_lru_to_mailbox` (replaced with real mailbox ranges before launch).
     dummy_mbox_req: DeviceBuffer,
     dummy_mbox_row: DeviceBuffer,
     /// Oversized `expert_bounds` buffer holding `slots + cold_unique + pad + 1` bounds for
@@ -939,11 +955,14 @@ impl EvictScratch {
         let ids_bytes = max_slots * size_of::<i32>();
         let weights_bytes = max_slots * size_of::<f32>();
         let bounds_ints = dims.experts + cold_cap + dims.used + 2;
+        let mut ctrl_init = [0u8; CTRL_BYTES];
+        // Seed `ctrl[3]` >= max slots so initial `last_seen[slot] = slot` entries sort older than hits.
+        ctrl_init[24..32].copy_from_slice(&(dims.experts as u64).to_le_bytes());
         Ok(Self {
             slot_ids: ctx.upload(&vec![0u8; ids_bytes])?,
             weights: ctx.upload(&vec![0u8; weights_bytes])?,
             log_out: ctx.upload(&vec![0u8; dims.used * LOG_BYTES_PER_PICK])?,
-            ctrl: ctx.upload(&[0u8; CTRL_BYTES])?,
+            ctrl: ctx.upload(&ctrl_init)?,
             word: ctx.upload(&[0u8; 4])?,
             dummy_mbox_req: ctx.upload(&[0u8; REQUEST_BYTES])?,
             dummy_mbox_row: ctx.upload(&vec![0u8; dims.hidden * size_of::<f32>()])?,
@@ -3475,6 +3494,7 @@ impl CompactedExpertStore {
                     bank,
                     slot_row_dev,
                     block_table,
+                    ..
                 } = &layer.residency
                 else {
                     continue;
@@ -3754,6 +3774,7 @@ impl CompactedExpertStore {
                     bank,
                     slot_row_dev,
                     block_table,
+                    ..
                 } = &layer.residency
                 else {
                     continue;
@@ -3966,19 +3987,26 @@ impl CompactedExpertStore {
         if !self.mailbox_armed.replace(false) {
             return Ok(());
         }
-        // Read device `ctrl[2]` (monotonic sequence counter at byte offset 16) so `server.collect`
-        // waits for the exact number of requests answered on this step rather than racing with
-        // `LayerServer`'s post-answer mutex update via `collect(0)`.
-        let seq_res = {
-            let mut seq_bytes = [0u8; 8];
+        // Read device `ctrl[2]` (sequence counter at +16) and `ctrl[3]` (LRU visit sequence at
+        // +24) in one transfer so `server.collect` waits for the exact count answered on this step
+        // and we detect approaching `(visit_seq << 4)` wrap-around.
+        let ctrl_res = {
+            let mut ctrl_bytes = [0u8; 16];
             self.scratch
                 .ctrl
-                .read_at(stream, 16, &mut seq_bytes)
-                .map(|()| u64::from_le_bytes(seq_bytes))
+                .read_at(stream, 16, &mut ctrl_bytes)
+                .map(|()| {
+                    let seq = u64::from_le_bytes(ctrl_bytes[..8].try_into().expect("8 bytes"));
+                    let visit = u64::from_le_bytes(ctrl_bytes[8..16].try_into().expect("8 bytes"));
+                    (seq, visit)
+                })
         };
-        let expected = match seq_res {
-            Ok(seq_now) => seq_now.saturating_sub(self.last_mailbox_seq.replace(seq_now)),
-            Err(_) => 0,
+        let (expected, visit_seq) = match ctrl_res {
+            Ok((seq_now, visit)) => (
+                seq_now.saturating_sub(self.last_mailbox_seq.replace(seq_now)),
+                visit,
+            ),
+            Err(_) => (0, 0),
         };
         let mut server_err = None;
         if let Some(server) = &self.mailbox_server {
@@ -3996,15 +4024,39 @@ impl CompactedExpertStore {
                 });
             }
         }
-        seq_res?;
+        ctrl_res?;
         if let Some(err) = server_err {
             return Err(err);
+        }
+        if visit_seq >= LRU_VISIT_WRAP_THRESHOLD {
+            let seed_base = (self.dims.experts as u64).to_le_bytes();
+            let mut reset_res = self.scratch.ctrl.write_at(stream, 24, &seed_base);
+            if reset_res.is_ok() {
+                for layer in &self.layers {
+                    if let LayerResidency::Compacted {
+                        bank,
+                        last_seen_dev,
+                        ..
+                    } = &layer.residency
+                    {
+                        reset_res = last_seen_dev
+                            .write_at(stream, 0, &seed_last_seen_bytes(bank.slots_of()));
+                        if reset_res.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Err(err) = reset_res {
+                self.slot_row_sync_failed.set(true);
+                return Err(err);
+            }
         }
         let mut word_bytes = [0u8; 4];
         self.scratch.word.read_at(stream, 0, &mut word_bytes)?;
         let word = i32::from_le_bytes(word_bytes);
         if word != 0 {
-            let _ = self.scratch.word.write_at(stream, 0, &[0u8; 4]);
+            let _ = self.scratch.word.zero_at(stream, 0, 4);
             return Err(EngError::Backend {
                 operation: "moe_evict_mailbox",
                 message: format!("device tiered classify/wait fault (word=0x{word:x})"),
@@ -5133,6 +5185,7 @@ impl CompactedExpertStore {
                                 if ok
                                     && finish_ok
                                     && let Ok(row_dev) = ctx.upload(&encode_i32s(&old_map))
+                                    && let Ok(last_seen_dev) = seed_last_seen(ctx, kept.len())
                                     && let Ok(table) = LayerBlockTable::new_indexed_gpu_chunked(
                                         layer_idx as u32,
                                         n_experts,
@@ -5144,6 +5197,7 @@ impl CompactedExpertStore {
                                     self.layers[layer_idx].residency = LayerResidency::Compacted {
                                         bank: rec_bank,
                                         slot_row_dev: row_dev,
+                                        last_seen_dev,
                                         block_table: Box::new(RefCell::new(table)),
                                     };
                                 }
@@ -5288,6 +5342,7 @@ impl CompactedExpertStore {
                 .as_ref()
                 .map(|l| l.scoped_expert_transient_peak(new_bytes));
             let slot_row_dev = ctx.upload(&slot_row_bytes)?;
+            let last_seen_dev = seed_last_seen(ctx, new_slots)?;
             let new_bank = ExpertBank::new(ctx, geometry, new_slots)?;
             let mut d2d_pairs = Vec::new();
             let mut missing_uploads = Vec::new();
@@ -5363,6 +5418,7 @@ impl CompactedExpertStore {
             self.layers[layer_idx].residency = LayerResidency::Compacted {
                 bank: new_bank,
                 slot_row_dev,
+                last_seen_dev,
                 block_table: Box::new(RefCell::new(new_table)),
             };
         } else {
@@ -5372,6 +5428,7 @@ impl CompactedExpertStore {
             // checkpoint into host RAM BEFORE releasing existing device backing so I/O or host errors
             // cannot destroy live residency.
             let slot_row_dev = ctx.upload(&slot_row_bytes)?;
+            let last_seen_dev = seed_last_seen(ctx, new_slots)?;
             let max_slice = slice_bytes.into_iter().max().unwrap_or(0);
             if self.async_cold_staging {
                 let _ = Self::ensure_transfer_uploader(&self.transfer_uploader, ctx, max_slice)?;
@@ -5438,6 +5495,7 @@ impl CompactedExpertStore {
                     self.layers[layer_idx].residency = LayerResidency::Compacted {
                         bank: new_bank,
                         slot_row_dev,
+                        last_seen_dev,
                         block_table: Box::new(RefCell::new(new_table)),
                     };
                 }
@@ -5483,18 +5541,21 @@ impl CompactedExpertStore {
         old_slots: usize,
         geometry: ExpertBankGeometry,
         prev_slot_row_dev: Option<DeviceBuffer>,
+        prev_last_seen_dev: Option<DeviceBuffer>,
         prev_block_table: Option<Box<RefCell<LayerBlockTable>>>,
     ) {
         if was_full {
             self.layers[layer_idx].residency = LayerResidency::Full(stacks);
-        } else if let (Ok(bank), Some(slot_row_dev), Some(block_table)) = (
+        } else if let (Ok(bank), Some(slot_row_dev), Some(last_seen_dev), Some(block_table)) = (
             ExpertBank::from_stacks(stacks, old_slots, geometry),
             prev_slot_row_dev,
+            prev_last_seen_dev,
             prev_block_table,
         ) {
             self.layers[layer_idx].residency = LayerResidency::Compacted {
                 bank,
                 slot_row_dev,
+                last_seen_dev,
                 block_table,
             };
         }
@@ -5596,16 +5657,28 @@ impl CompactedExpertStore {
         } else {
             None
         };
-        let temp_peak = new_slot_row_dev.as_ref().map_or(0, |b| b.bytes() as u64);
+        let mut new_last_seen_dev = if was_full || old_slots != new_slots {
+            Some(seed_last_seen(ctx, new_slots)?)
+        } else {
+            None
+        };
+        let temp_peak = new_slot_row_dev.as_ref().map_or(0, |b| b.bytes() as u64)
+            + new_last_seen_dev.as_ref().map_or(0, |b| b.bytes() as u64);
 
         let prev = std::mem::replace(&mut self.layers[layer_idx].residency, LayerResidency::Empty);
-        let (mut stacks, prev_slot_row_dev, prev_block_table) = match prev {
-            LayerResidency::Full(s) => (s, None, None),
+        let (mut stacks, prev_slot_row_dev, prev_last_seen_dev, prev_block_table) = match prev {
+            LayerResidency::Full(s) => (s, None, None, None),
             LayerResidency::Compacted {
                 bank,
                 slot_row_dev,
+                last_seen_dev,
                 block_table,
-            } => (bank.into_stacks(), Some(slot_row_dev), Some(block_table)),
+            } => (
+                bank.into_stacks(),
+                Some(slot_row_dev),
+                Some(last_seen_dev),
+                Some(block_table),
+            ),
             LayerResidency::Empty => {
                 return Err(EngError::BadRequest(format!(
                     "expert_store: layer {layer_idx} is Empty during VmmInPlaceCompact"
@@ -5655,6 +5728,7 @@ impl CompactedExpertStore {
                             old_slots,
                             geometry,
                             prev_slot_row_dev,
+                            prev_last_seen_dev,
                             prev_block_table,
                         );
                         return Err(err);
@@ -5842,9 +5916,23 @@ impl CompactedExpertStore {
                 buf
             }
         };
+        let last_seen_dev = match new_last_seen_dev.take() {
+            Some(buf) => buf,
+            None => {
+                let buf = prev_last_seen_dev.expect("compacted layer has last_seen_dev");
+                if let Err(err) = ctx.upload_at(&buf, 0, &seed_last_seen_bytes(new_slots)) {
+                    self.slot_row_sync_failed.set(true);
+                    if post_commit_err.is_none() {
+                        post_commit_err = Some(err);
+                    }
+                }
+                buf
+            }
+        };
         self.layers[layer_idx].residency = LayerResidency::Compacted {
             bank,
             slot_row_dev,
+            last_seen_dev,
             block_table: Box::new(RefCell::new(new_table)),
         };
 
@@ -5955,13 +6043,19 @@ impl CompactedExpertStore {
 
         let was_full = matches!(self.layers[layer_idx].residency, LayerResidency::Full(_));
         let prev = std::mem::replace(&mut self.layers[layer_idx].residency, LayerResidency::Empty);
-        let (mut stacks, prev_slot_row_dev, prev_block_table) = match prev {
-            LayerResidency::Full(s) => (s, None, None),
+        let (mut stacks, prev_slot_row_dev, prev_last_seen_dev, prev_block_table) = match prev {
+            LayerResidency::Full(s) => (s, None, None, None),
             LayerResidency::Compacted {
                 bank,
                 slot_row_dev,
+                last_seen_dev,
                 block_table,
-            } => (bank.into_stacks(), Some(slot_row_dev), Some(block_table)),
+            } => (
+                bank.into_stacks(),
+                Some(slot_row_dev),
+                Some(last_seen_dev),
+                Some(block_table),
+            ),
             LayerResidency::Empty => {
                 return Err(EngError::BadRequest(format!(
                     "expert_store: layer {layer_idx} is Empty during VmmInPlaceFull"
@@ -6012,6 +6106,7 @@ impl CompactedExpertStore {
                             old_slots,
                             geometry,
                             prev_slot_row_dev,
+                            prev_last_seen_dev,
                             prev_block_table,
                         );
                         return Err(err);
@@ -6283,6 +6378,7 @@ impl CompactedExpertStore {
             LayerResidency::Compacted {
                 bank,
                 slot_row_dev,
+                last_seen_dev,
                 block_table,
             } => {
                 // The path tag and the dispatch branch share one decision, so the tag
@@ -6302,7 +6398,7 @@ impl CompactedExpertStore {
                     && let Some(mailbox) = self.mailbox.as_ref()
                 {
                     run_shared_cuda(io, names, join, sc, shared, x, n)?;
-                    io.ctx.tiered_classify_to_mailbox(
+                    io.ctx.tiered_classify_lru_to_mailbox(
                         io.stream,
                         ClassifyCall {
                             shape: ClassifyShape {
@@ -6324,6 +6420,7 @@ impl CompactedExpertStore {
                             mbox_req: self.scratch.dummy_mbox_req.range(0, REQUEST_BYTES)?,
                             mbox_row: self.scratch.dummy_mbox_row.range(0, d.hidden * 4)?,
                         },
+                        last_seen_dev.range(0, bank.slots_of() * size_of::<u64>())?,
                         mailbox,
                     )?;
                     // Mailbox cold misses share fallback slot 0 with weight 0; grouped dispatch
@@ -7662,7 +7759,10 @@ mod tests {
         let mut replay: Replay<usize> = Replay::default();
         store.prepare_decode_step();
         let LayerResidency::Compacted {
-            bank, slot_row_dev, ..
+            bank,
+            slot_row_dev,
+            last_seen_dev,
+            ..
         } = &store.layers[0].residency
         else {
             panic!("layer 0 expected compacted");
@@ -7683,7 +7783,7 @@ mod tests {
         for _ in 0..3 {
             let _ = replay
                 .run(&ctx, &stream, || {
-                    ctx.tiered_classify_to_mailbox(
+                    ctx.tiered_classify_lru_to_mailbox(
                         &stream,
                         ClassifyCall {
                             shape: ClassifyShape {
@@ -7705,6 +7805,7 @@ mod tests {
                             mbox_req: store.scratch.dummy_mbox_req.range(0, REQUEST_BYTES)?,
                             mbox_row: store.scratch.dummy_mbox_row.range(0, hidden * 4)?,
                         },
+                        last_seen_dev.range(0, bank.slots_of() * size_of::<u64>())?,
                         mailbox,
                     )?;
                     ctx.tiered_wait_add(
@@ -7728,6 +7829,55 @@ mod tests {
         );
         stream.synchronize().expect("sync");
         store.finish_decode_after_sync(&stream).expect("mailbox ok");
+        let mut visit_bytes = [0u8; 8];
+        store
+            .scratch
+            .ctrl
+            .read_at(&stream, 24, &mut visit_bytes)
+            .expect("read ctrl[3]");
+        let expected_visit = n_experts as u64 + 3;
+        assert_eq!(u64::from_le_bytes(visit_bytes), expected_visit);
+        let mut seen_raw = vec![0u8; bank.slots_of() * size_of::<u64>()];
+        last_seen_dev
+            .read_at(&stream, 0, &mut seen_raw)
+            .expect("read last_seen_dev");
+        let seen: Vec<u64> = seen_raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect();
+        for pick in 0..top_k {
+            assert_eq!(seen[pick], (expected_visit << 4) | pick as u64);
+        }
+        // Trigger wrap-around reset via `finish_decode_after_sync` and confirm re-seeding.
+        store
+            .scratch
+            .ctrl
+            .write_at(&stream, 24, &LRU_VISIT_WRAP_THRESHOLD.to_le_bytes())
+            .expect("inject wrap ctrl[3]");
+        store.prepare_decode_step();
+        store
+            .finish_decode_after_sync(&stream)
+            .expect("wrap reset ok");
+        store
+            .scratch
+            .ctrl
+            .read_at(&stream, 24, &mut visit_bytes)
+            .expect("read reset ctrl[3]");
+        assert_eq!(u64::from_le_bytes(visit_bytes), n_experts as u64);
+        last_seen_dev
+            .read_at(&stream, 0, &mut seen_raw)
+            .expect("read reset last_seen_dev");
+        let reset_seen: Vec<u64> = seen_raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(*c))
+            .collect();
+        for (slot, &stamp) in reset_seen.iter().enumerate() {
+            assert_eq!(stamp, slot as u64);
+        }
 
         // 4. Invalidate graph BEFORE full restoration -> restores to Full & drops cold stages.
         replay = Replay::default();
