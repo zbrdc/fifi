@@ -5437,7 +5437,6 @@ impl Device for Metal {
                     status,
                 })?;
                 if n == 1
-                    && cache.ring == 0
                     && cache.window.is_none()
                     && super::derived_attention::metal_runtime::encode_active_decode_if_ready(
                         &mut frame,
@@ -5498,7 +5497,7 @@ impl Device for Metal {
                     v_cache,
                     q: query,
                 })?;
-                if cache.ring == 0 && cache.window.is_none() {
+                if cache.window.is_none() {
                     super::derived_attention::metal_runtime::encode_capture_q_if_active(
                         &mut frame,
                         cache.slot,
@@ -5508,6 +5507,26 @@ impl Device for Metal {
                         n,
                         &query,
                     )?;
+                    if super::derived_attention::metal_runtime::encode_active_prefill_if_ready(
+                        &mut frame,
+                        cache.slot,
+                        dims.kv_heads,
+                        dims.heads / dims.kv_heads,
+                        dims.head_dim,
+                        cache_rows,
+                        p0,
+                        n,
+                        dims.scale,
+                        ld,
+                        query,
+                        k_cache,
+                        v_cache,
+                        sinks,
+                        has_gate.then_some(proj),
+                        attended,
+                    )? {
+                        return Ok(());
+                    }
                 }
                 let call = MetalAttnDecodeChunkCall {
                     shape: decode_shape,

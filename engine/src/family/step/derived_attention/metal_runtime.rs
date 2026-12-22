@@ -166,6 +166,14 @@ pub(crate) struct MetalDerivedSlot {
     seal_bits: DeviceBuffer,
     seal_perm: DeviceBuffer,
     seal_gain_den: DeviceBuffer,
+    prefill_drv_m: Option<DeviceBuffer>,
+    prefill_drv_l: Option<DeviceBuffer>,
+    prefill_drv_v: Option<DeviceBuffer>,
+    prefill_ex_m: Option<DeviceBuffer>,
+    prefill_ex_l: Option<DeviceBuffer>,
+    prefill_ex_v: Option<DeviceBuffer>,
+    prefill_cap_rows: usize,
+    prefill_drv_splits: usize,
     status: DeviceBuffer,
     charged_bytes: usize,
     _charge: Charge,
@@ -354,10 +362,99 @@ impl MetalDerivedSlot {
             seal_bits: ctx.allocate(seal_bits_bytes)?,
             seal_perm: ctx.allocate(seal_perm_bytes)?,
             seal_gain_den: ctx.allocate(seal_gd_bytes)?,
+            prefill_drv_m: None,
+            prefill_drv_l: None,
+            prefill_drv_v: None,
+            prefill_ex_m: None,
+            prefill_ex_l: None,
+            prefill_ex_v: None,
+            prefill_cap_rows: 0,
+            prefill_drv_splits: 0,
             status: ctx.upload(&0u32.to_le_bytes())?,
             charged_bytes: charge_bytes,
             _charge: charge,
         })
+    }
+
+    pub(crate) fn ensure_prefill_scratch(
+        &mut self,
+        ctx: &MetalContext,
+        m_rows: usize,
+    ) -> Result<(), EngError> {
+        if m_rows == 0 {
+            return Ok(());
+        }
+        let drv_splits = auto_splits_batched(
+            self.gpu_units,
+            1,
+            self.hkv,
+            self.gqa,
+            self.cfg.chunk_rows,
+            self.cfg.tile_g,
+            MAX_SPLITS,
+        );
+        if m_rows <= self.prefill_cap_rows && drv_splits <= self.prefill_drv_splits {
+            return Ok(());
+        }
+        let cap = self.prefill_cap_rows.max(m_rows);
+        let ds = self.prefill_drv_splits.max(drv_splits);
+        let d_ml = cap
+            .checked_mul(self.hkv)
+            .and_then(|v| v.checked_mul(self.gqa))
+            .and_then(|v| v.checked_mul(ds))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| bad("prefill drv ml bytes overflow"))?;
+        let d_v = d_ml
+            .checked_mul(self.hd)
+            .ok_or_else(|| bad("prefill drv v bytes overflow"))?;
+        let e_ml = cap
+            .checked_mul(self.hkv)
+            .and_then(|v| v.checked_mul(self.gqa))
+            .and_then(|v| v.checked_mul(self.exact_splits))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| bad("prefill ex ml bytes overflow"))?;
+        let e_v = e_ml
+            .checked_mul(self.hd)
+            .ok_or_else(|| bad("prefill ex v bytes overflow"))?;
+        let need_pf = d_ml
+            .checked_mul(2)
+            .and_then(|v| v.checked_add(d_v))
+            .and_then(|v| v.checked_add(e_ml.saturating_mul(2)))
+            .and_then(|v| v.checked_add(e_v))
+            .ok_or_else(|| bad("prefill scratch total overflow"))?;
+        let base_bytes = self
+            .k_packed
+            .bytes()
+            .saturating_add(self.v_packed.bytes())
+            .saturating_add(self.k_inv8.bytes())
+            .saturating_add(self.v_inv8.bytes())
+            .saturating_add(self.k_aux.bytes())
+            .saturating_add(self.v_aux.bytes())
+            .saturating_add(self.drv_m.bytes())
+            .saturating_add(self.drv_l.bytes())
+            .saturating_add(self.drv_v.bytes())
+            .saturating_add(self.ex_m.bytes())
+            .saturating_add(self.ex_l.bytes())
+            .saturating_add(self.ex_v.bytes())
+            .saturating_add(self.seal_mu.bytes())
+            .saturating_add(self.seal_fwd.bytes())
+            .saturating_add(self.seal_step.bytes())
+            .saturating_add(self.seal_bits.bytes())
+            .saturating_add(self.seal_perm.bytes())
+            .saturating_add(self.seal_gain_den.bytes())
+            .saturating_add(4);
+        let next_charge = Charge::new(&self.quota, base_bytes.saturating_add(need_pf))?;
+        self.prefill_drv_m = Some(ctx.allocate(d_ml)?);
+        self.prefill_drv_l = Some(ctx.allocate(d_ml)?);
+        self.prefill_drv_v = Some(ctx.allocate(d_v)?);
+        self.prefill_ex_m = Some(ctx.allocate(e_ml)?);
+        self.prefill_ex_l = Some(ctx.allocate(e_ml)?);
+        self.prefill_ex_v = Some(ctx.allocate(e_v)?);
+        self.prefill_cap_rows = cap;
+        self.prefill_drv_splits = ds;
+        self.charged_bytes = base_bytes.saturating_add(need_pf);
+        self._charge = next_charge;
+        Ok(())
     }
 
     pub(crate) fn sealed_pages(&self) -> usize {
@@ -413,8 +510,15 @@ impl MetalDerivedSlot {
             + self.seal_perm.bytes()
             + self.seal_gain_den.bytes()
             + 4;
+        let pf_extra = self.prefill_drv_m.as_ref().map_or(0, DeviceBuffer::bytes)
+            + self.prefill_drv_l.as_ref().map_or(0, DeviceBuffer::bytes)
+            + self.prefill_drv_v.as_ref().map_or(0, DeviceBuffer::bytes)
+            + self.prefill_ex_m.as_ref().map_or(0, DeviceBuffer::bytes)
+            + self.prefill_ex_l.as_ref().map_or(0, DeviceBuffer::bytes)
+            + self.prefill_ex_v.as_ref().map_or(0, DeviceBuffer::bytes);
         let next_charge_bytes = total
             .checked_add(seal_extra)
+            .and_then(|v| v.checked_add(pf_extra))
             .ok_or_else(|| bad("grown slot charge overflow"))?;
         let next_charge = Charge::new(&self.quota, next_charge_bytes)?;
         let k_packed = grow_and_copy(ctx, &self.k_packed, kp)?;
@@ -940,6 +1044,159 @@ impl MetalDerivedSlot {
             self.status.read(0, 4)?.try_into().unwrap(),
         ))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_prefill_attend(
+        &self,
+        frame: &mut Frame,
+        q: DeviceRange<'_>,
+        k_cache: DeviceRange<'_>,
+        v_cache: DeviceRange<'_>,
+        sink_k: Option<DeviceRange<'_>>,
+        sink_v: Option<DeviceRange<'_>>,
+        sinks: Option<DeviceRange<'_>>,
+        proj: Option<DeviceRange<'_>>,
+        out: DeviceRange<'_>,
+        cache_rows: usize,
+        p0: usize,
+        m_rows: usize,
+        scale: f32,
+        ld: usize,
+    ) -> Result<(), EngError> {
+        if self.sealed_pages == 0 || m_rows == 0 || m_rows > self.prefill_cap_rows {
+            return Err(bad("prefill scratch not ready for derived prefill"));
+        }
+        let drv_splits = auto_splits_batched(
+            self.gpu_units,
+            1,
+            self.hkv,
+            self.gqa,
+            self.cfg.chunk_rows,
+            self.cfg.tile_g,
+            MAX_SPLITS,
+        );
+        if drv_splits > self.prefill_drv_splits {
+            return Err(bad("prefill drv_splits exceeds allocated scratch"));
+        }
+        let d_ml = m_rows * self.hkv * self.gqa * drv_splits * 4;
+        let d_v = d_ml * self.hd;
+        let e_ml = m_rows * self.hkv * self.gqa * self.exact_splits * 4;
+        let e_v = e_ml * self.hd;
+        let dm = self
+            .prefill_drv_m
+            .as_ref()
+            .ok_or_else(|| bad("missing prefill_drv_m"))?
+            .range(0, d_ml)?;
+        let dl = self
+            .prefill_drv_l
+            .as_ref()
+            .ok_or_else(|| bad("missing prefill_drv_l"))?
+            .range(0, d_ml)?;
+        let dv = self
+            .prefill_drv_v
+            .as_ref()
+            .ok_or_else(|| bad("missing prefill_drv_v"))?
+            .range(0, d_v)?;
+        let em = self
+            .prefill_ex_m
+            .as_ref()
+            .ok_or_else(|| bad("missing prefill_ex_m"))?
+            .range(0, e_ml)?;
+        let el = self
+            .prefill_ex_l
+            .as_ref()
+            .ok_or_else(|| bad("missing prefill_ex_l"))?
+            .range(0, e_ml)?;
+        let ev = self
+            .prefill_ex_v
+            .as_ref()
+            .ok_or_else(|| bad("missing prefill_ex_v"))?
+            .range(0, e_v)?;
+        let st = self.status.range(0, 4)?;
+        let page_heads = self.sealed_pages * self.hkv;
+        let kp_bytes = page_heads * self.cfg.chunk_rows * self.k_row_words * 4;
+        let vp_bytes = page_heads * self.cfg.chunk_rows * self.v_row_words * 4;
+        let inv_bytes = page_heads * self.hd * self.hd;
+        let aux_bytes = page_heads * 3 * self.hd * 4;
+        frame.derived_k2v1_prefill_gqa(
+            DerivedK2v1GqaCall {
+                q,
+                k_packed: self.k_packed.range(0, kp_bytes)?,
+                k_inv8: self.k_inv8.range(0, inv_bytes)?,
+                k_aux: self.k_aux.range(0, aux_bytes)?,
+                v_packed: self.v_packed.range(0, vp_bytes)?,
+                v_inv8: self.v_inv8.range(0, inv_bytes)?,
+                v_aux: self.v_aux.range(0, aux_bytes)?,
+                out_m: dm,
+                out_l: dl,
+                out_v: dv,
+                status: st,
+                shape: DerivedK2v1GqaShape {
+                    head_dim: self.hd,
+                    rows: self.cfg.chunk_rows,
+                    k_row_words: self.k_row_words,
+                    v_row_words: self.v_row_words,
+                    n_splits: drv_splits,
+                    gqa_group: self.gqa,
+                    scale,
+                },
+            },
+            self.cfg.tile_g,
+            self.sealed_pages,
+            self.hkv,
+            m_rows,
+            self.all_exact_k2v1,
+        )?;
+        let p0_i32 = i32::try_from(p0).map_err(|_| bad("prefill p0 exceeds i32::MAX"))?;
+        frame.derived_exact_tail(DerivedExactTailCall {
+            q,
+            k_cache,
+            v_cache,
+            sink_k,
+            sink_v,
+            kv_len: None,
+            out_m: em,
+            out_l: el,
+            out_v: ev,
+            status: st,
+            shape: DerivedExactTailShape {
+                head_dim: self.hd,
+                gqa_group: self.gqa,
+                n_kv_head: self.hkv,
+                cache_rows,
+                sink_exact: self.cfg.sink_exact,
+                sealed_rows: self.sealed_rows(),
+                n_splits: self.exact_splits,
+                ring_mode: self.cfg.ring_mode,
+                p0: p0_i32,
+                m_rows,
+                scale,
+            },
+        })?;
+        frame.derived_k2v1_merge_combine(DerivedK2v1MergeCombineCall {
+            drv_m: Some(dm),
+            drv_l: Some(dl),
+            drv_v: Some(dv),
+            ex_m: em,
+            ex_l: el,
+            ex_v: ev,
+            sinks,
+            proj,
+            out,
+            status: st,
+            shape: DerivedK2v1MergeCombineShape {
+                head_dim: self.hd,
+                gqa_group: self.gqa,
+                n_pages: 1,
+                n_splits: drv_splits,
+                exact_splits: self.exact_splits,
+                head_base: 0,
+                ld,
+                n_kv_head: self.hkv,
+                m_rows,
+            },
+        })
+    }
 }
 
 /// Maximum query rows sampled per `<= 256`-row prefill chunk when accumulating causal `Q^T Q`.
@@ -1098,6 +1355,15 @@ impl QGramSlot {
     }
 }
 
+struct SinkSlot {
+    hkv: usize,
+    hd: usize,
+    rows_captured: usize,
+    sink_k: DeviceBuffer,
+    sink_v: DeviceBuffer,
+    _charge: Charge,
+}
+
 /// Multi-tenant, multi-slot registry over [`MetalDerivedSlot`] keyed by
 /// `(optional_tenant_scope_digest, slot)`.
 pub(crate) struct MetalDerivedRuntime {
@@ -1106,6 +1372,7 @@ pub(crate) struct MetalDerivedRuntime {
     gpu_units: usize,
     slots: BTreeMap<([u8; 32], usize), MetalDerivedSlot>,
     q_slots: BTreeMap<usize, QGramSlot>,
+    sink_slots: BTreeMap<usize, SinkSlot>,
 }
 
 impl MetalDerivedRuntime {
@@ -1116,6 +1383,7 @@ impl MetalDerivedRuntime {
             gpu_units: gpu_units.max(1),
             slots: BTreeMap::new(),
             q_slots: BTreeMap::new(),
+            sink_slots: BTreeMap::new(),
         }
     }
 
@@ -1195,7 +1463,9 @@ struct EligibleMetalSlot {
 pub(crate) struct MetalStepDerived {
     rt: Option<Rc<RefCell<MetalDerivedRuntime>>>,
     slots: Vec<EligibleMetalSlot>,
-    cache_rows: usize,
+    phys_rows: usize,
+    max_chunk: usize,
+    ring_mode: bool,
 }
 
 impl MetalStepDerived {
@@ -1203,20 +1473,24 @@ impl MetalStepDerived {
         Self {
             rt: None,
             slots: Vec::new(),
-            cache_rows: 0,
+            phys_rows: 0,
+            max_chunk: 0,
+            ring_mode: false,
         }
     }
 
     /// Opens the shared Metal derived runtime when `FIFI_KVQ_DERIVED_STATE=1` and at least one
     /// non-sliding linear attention slot satisfies `eligible_geometry`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         ctx: &MetalContext,
         layers: &[crate::family::step::recipe::Layer],
         attn_slot_window: &[Option<usize>],
         attn_slot_dims: &[crate::family::step::attend::Dims],
         default_dims: Option<crate::family::step::attend::Dims>,
-        cache_rows: usize,
+        phys_rows: usize,
         max_chunk: usize,
+        ring_mode: bool,
     ) -> Result<Self, EngError> {
         if !crate::family::step::derived_state::enabled() {
             return Ok(Self::disabled());
@@ -1253,7 +1527,7 @@ impl MetalStepDerived {
             return Ok(Self::disabled());
         }
         let quota = Arc::new(Quota::new(0, quota_bytes));
-        let cfg = DerivedRuntimeConfig::default_k4v4_qcov(quota_bytes);
+        let cfg = DerivedRuntimeConfig::default_k4v4_qcov(quota_bytes).with_ring_mode(ring_mode);
         let mut rt = MetalDerivedRuntime::new(quota, cfg, 32);
         if max_chunk > 0 {
             for info in &slots {
@@ -1270,10 +1544,34 @@ impl MetalStepDerived {
                 }
             }
         }
+        if ring_mode && cfg.sink_exact > 0 {
+            for info in &slots {
+                let bytes = cfg
+                    .sink_exact
+                    .checked_mul(info.hkv)
+                    .and_then(|v| v.checked_mul(info.hd))
+                    .and_then(|v| v.checked_mul(2))
+                    .ok_or_else(|| bad("sink buffer bytes overflow"))?;
+                let charge = Charge::new(&rt.quota, bytes.saturating_mul(2))?;
+                rt.sink_slots.insert(
+                    info.slot,
+                    SinkSlot {
+                        hkv: info.hkv,
+                        hd: info.hd,
+                        rows_captured: 0,
+                        sink_k: ctx.allocate(bytes)?,
+                        sink_v: ctx.allocate(bytes)?,
+                        _charge: charge,
+                    },
+                );
+            }
+        }
         Ok(Self {
             rt: Some(Rc::new(RefCell::new(rt))),
             slots,
-            cache_rows,
+            phys_rows,
+            max_chunk,
+            ring_mode,
         })
     }
 
@@ -1289,6 +1587,9 @@ impl MetalStepDerived {
             rt_m.clear_tenant(None);
             for qs in rt_m.q_slots.values_mut() {
                 qs.reset();
+            }
+            for ss in rt_m.sink_slots.values_mut() {
+                ss.rows_captured = 0;
             }
         }
     }
@@ -1308,6 +1609,11 @@ impl MetalStepDerived {
                 qs.reset();
             }
         }
+        for ss in rt.sink_slots.values_mut() {
+            if committed_rows < ss.rows_captured {
+                ss.rows_captured = committed_rows;
+            }
+        }
         let (sink_exact, chunk_rows) = (rt.cfg.sink_exact, rt.cfg.chunk_rows);
         if chunk_rows == 0 || committed_rows < sink_exact.saturating_add(chunk_rows) {
             rt.clear_tenant(None);
@@ -1317,6 +1623,70 @@ impl MetalStepDerived {
         for slot in rt.slots.values_mut() {
             slot.truncate_to_sealed_pages(keep_pages);
         }
+    }
+
+    /// Captures exact `sink_k`/`sink_v` prefix rows `[0..sink_exact)` into per-slot buffers
+    /// before ring wrap can overwrite physical rows `0..sink_exact`.
+    pub(crate) fn capture_sinks_if_needed(
+        &self,
+        state: &crate::family::step::state::State<DeviceBuffer>,
+        p0: usize,
+        n_rows: usize,
+    ) -> Result<(), EngError> {
+        if !self.ring_mode || n_rows == 0 {
+            return Ok(());
+        }
+        let Some(rt_rc) = &self.rt else {
+            return Ok(());
+        };
+        let mut rt = rt_rc.borrow_mut();
+        let sink_exact = rt.cfg.sink_exact;
+        if sink_exact == 0 || p0 >= sink_exact {
+            return Ok(());
+        }
+        let end = p0.saturating_add(n_rows).min(sink_exact);
+        for info in &self.slots {
+            let Some(ss) = rt.sink_slots.get_mut(&info.slot) else {
+                continue;
+            };
+            if end <= ss.rows_captured {
+                continue;
+            }
+            let copy_start = p0.max(ss.rows_captured);
+            if copy_start >= end {
+                continue;
+            }
+            let row_bytes = ss.hkv * ss.hd * 2;
+            let off = copy_start * row_bytes;
+            let len = (end - copy_start) * row_bytes;
+            let k_buf = state.key_buffer(info.slot)?;
+            let Some(v_buf) = state.value_buffer(info.slot)? else {
+                continue;
+            };
+            let kb = k_buf.read(off, len)?;
+            let vb = v_buf.read(off, len)?;
+            ss.sink_k.write(off, &kb)?;
+            ss.sink_v.write(off, &vb)?;
+            ss.rows_captured = end;
+        }
+        Ok(())
+    }
+
+    /// Checks sticky `status` words on every active derived slot after a command buffer drains.
+    pub(crate) fn check_status(&self) -> Result<(), EngError> {
+        let Some(rt_rc) = &self.rt else {
+            return Ok(());
+        };
+        let rt = rt_rc.borrow();
+        for (&(_, slot_id), slot) in &rt.slots {
+            let st = slot.read_status()?;
+            if st != 0 {
+                return Err(bad(&format!(
+                    "derived attention slot {slot_id} reported status={st}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Folds every chunk-prefill query capture blitted during the preceding `Frame` into its
@@ -1372,9 +1742,12 @@ impl MetalStepDerived {
                     ctx,
                     k_buf.range(0, k_buf.bytes())?,
                     v_buf.range(0, v_buf.bytes())?,
-                    self.cache_rows,
+                    self.phys_rows,
                     metrics.as_deref(),
                 )?;
+            }
+            if self.ring_mode && self.max_chunk > 0 && slot.sealed_pages() > 0 {
+                slot.ensure_prefill_scratch(ctx, self.max_chunk)?;
             }
         }
         Ok(())
@@ -1471,13 +1844,28 @@ pub(crate) fn encode_active_decode_if_ready(
     if slot_ref.sealed_pages() == 0 || (slot_ref.hkv, slot_ref.gqa, slot_ref.hd) != (hkv, gqa, hd) {
         return Ok(false);
     }
+    let (sink_k, sink_v) = if slot_ref.cfg.ring_mode && slot_ref.cfg.sink_exact > 0 {
+        let ss = rt
+            .sink_slots
+            .get(&slot)
+            .ok_or_else(|| bad("missing ring sink slot"))?;
+        if ss.rows_captured < slot_ref.cfg.sink_exact {
+            return Err(bad("ring sink prefix incomplete before derived decode"));
+        }
+        (
+            Some(ss.sink_k.range(0, ss.sink_k.bytes())?),
+            Some(ss.sink_v.range(0, ss.sink_v.bytes())?),
+        )
+    } else {
+        (None, None)
+    };
     slot_ref.encode_decode_attend(
         frame,
         q,
         k_cache,
         v_cache,
-        None,
-        None,
+        sink_k,
+        sink_v,
         Some(kv_len),
         sinks,
         proj,
@@ -1488,6 +1876,61 @@ pub(crate) fn encode_active_decode_if_ready(
         scale,
         0,
         ld,
+    )?;
+    Ok(true)
+}
+
+/// Encodes derived `prefill_gqa + exact_tail + merge_combine` for `At::Chunk` when an active
+/// [`MetalDerivedScope`] holds at least one sealed page for `slot`; otherwise returns `Ok(false)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_active_prefill_if_ready(
+    frame: &mut Frame,
+    slot: usize,
+    hkv: usize,
+    gqa: usize,
+    hd: usize,
+    cache_rows: usize,
+    p0: usize,
+    m_rows: usize,
+    scale: f32,
+    ld: usize,
+    q: DeviceRange<'_>,
+    k_cache: DeviceRange<'_>,
+    v_cache: DeviceRange<'_>,
+    sinks: Option<DeviceRange<'_>>,
+    proj: Option<DeviceRange<'_>>,
+    out: DeviceRange<'_>,
+) -> Result<bool, EngError> {
+    let maybe_rt = ACTIVE_METAL_DERIVED.with(|cell| cell.borrow().as_ref().map(Rc::clone));
+    let Some(rt_rc) = maybe_rt else {
+        return Ok(false);
+    };
+    let rt = rt_rc.borrow();
+    let key = (optional_tenant_scope_digest(None), slot);
+    let Some(slot_ref) = rt.slots.get(&key) else {
+        return Ok(false);
+    };
+    if slot_ref.sealed_pages() == 0 || (slot_ref.hkv, slot_ref.gqa, slot_ref.hd) != (hkv, gqa, hd) {
+        return Ok(false);
+    }
+    let (sink_k, sink_v) = if slot_ref.cfg.ring_mode && slot_ref.cfg.sink_exact > 0 {
+        let ss = rt
+            .sink_slots
+            .get(&slot)
+            .ok_or_else(|| bad("missing ring sink slot"))?;
+        if ss.rows_captured < slot_ref.cfg.sink_exact {
+            return Err(bad("ring sink prefix incomplete before derived prefill"));
+        }
+        (
+            Some(ss.sink_k.range(0, ss.sink_k.bytes())?),
+            Some(ss.sink_v.range(0, ss.sink_v.bytes())?),
+        )
+    } else {
+        (None, None)
+    };
+    slot_ref.encode_prefill_attend(
+        frame, q, k_cache, v_cache, sink_k, sink_v, sinks, proj, out, cache_rows, p0, m_rows,
+        scale, ld,
     )?;
     Ok(true)
 }
@@ -2041,5 +2484,211 @@ mod tests {
                 f32_to_le_bytes(&ev.aux).as_slice()
             );
         }
+    }
+
+    #[test]
+    fn metal_derived_ring_wraps_and_matches_linear_reference() {
+        let ctx = MetalContext::new().expect("metal context");
+        let (hkv, gqa, hd) = (2usize, 4usize, 32usize);
+        let hq = hkv * gqa;
+        let (sink_exact, chunk_rows, n_pages, m_rows) = (4usize, 8usize, 3usize, 4usize);
+        let total_rows = sink_exact + n_pages * chunk_rows + m_rows; // 32
+        let ring_rows = 24usize; // wraps rows 24..32 over physical 0..8 (overwriting sinks 0..4!)
+        let row_elems = hkv * hd;
+        let row_bytes = row_elems * 2;
+        let k_all = synth_f32(total_rows * row_elems, 0xBEEF);
+        let v_all = synth_f32(total_rows * row_elems, 0xCAFE);
+        let k_lin_raw = f32_to_f16_bytes(&k_all);
+        let v_lin_raw = f32_to_f16_bytes(&v_all);
+        let k_lin_buf = ctx.upload(&k_lin_raw).expect("k lin");
+        let v_lin_buf = ctx.upload(&v_lin_raw).expect("v lin");
+
+        let quota = Arc::new(Quota::new(0, 64 << 20));
+        let lin_cfg = DerivedRuntimeConfig {
+            chunk_rows,
+            key_bits: 4,
+            value_bits: 4,
+            sink_exact,
+            tile_g: 4,
+            quota_bytes: 64 << 20,
+            ring_mode: false,
+        };
+        let ring_cfg = lin_cfg.with_ring_mode(true);
+        let mut lin_slot =
+            MetalDerivedSlot::new(&ctx, Arc::clone(&quota), lin_cfg, 8, hkv, gqa, hd, 1)
+                .expect("lin slot");
+        let mut ring_slot =
+            MetalDerivedSlot::new(&ctx, Arc::clone(&quota), ring_cfg, 8, hkv, gqa, hd, 1)
+                .expect("ring slot");
+
+        let k_ring_buf = ctx.allocate(ring_rows * row_bytes).expect("k ring");
+        let v_ring_buf = ctx.allocate(ring_rows * row_bytes).expect("v ring");
+        let sink_k = ctx
+            .upload(&k_lin_raw[..sink_exact * row_bytes])
+            .expect("sink k");
+        let sink_v = ctx
+            .upload(&v_lin_raw[..sink_exact * row_bytes])
+            .expect("sink v");
+
+        // Write rows incrementally into the ring and seal pages as each chunk finishes.
+        let mut sealed = 0usize;
+        for r in 0..total_rows {
+            let phys = r % ring_rows;
+            k_ring_buf
+                .write(
+                    phys * row_bytes,
+                    &k_lin_raw[r * row_bytes..(r + 1) * row_bytes],
+                )
+                .expect("k ring write");
+            v_ring_buf
+                .write(
+                    phys * row_bytes,
+                    &v_lin_raw[r * row_bytes..(r + 1) * row_bytes],
+                )
+                .expect("v ring write");
+            let committed = r + 1;
+            while sink_exact + (sealed + 1) * chunk_rows <= committed {
+                lin_slot
+                    .seal_next_page(
+                        &ctx,
+                        k_lin_buf.range(0, k_lin_buf.bytes()).unwrap(),
+                        v_lin_buf.range(0, v_lin_buf.bytes()).unwrap(),
+                        total_rows,
+                        None,
+                    )
+                    .expect("lin seal");
+                ring_slot
+                    .seal_next_page(
+                        &ctx,
+                        k_ring_buf.range(0, k_ring_buf.bytes()).unwrap(),
+                        v_ring_buf.range(0, v_ring_buf.bytes()).unwrap(),
+                        ring_rows,
+                        None,
+                    )
+                    .expect("ring seal");
+                sealed += 1;
+            }
+        }
+        assert_eq!(sealed, n_pages);
+        lin_slot
+            .ensure_prefill_scratch(&ctx, m_rows)
+            .expect("lin pf");
+        ring_slot
+            .ensure_prefill_scratch(&ctx, m_rows)
+            .expect("ring pf");
+
+        let q_pf = synth_f32(m_rows * hq * hd, 0xF00D);
+        let q_pf_buf = ctx.upload(&f32_to_le_bytes(&q_pf)).expect("q pf");
+        let out_bytes = m_rows * hq * hd * 4;
+        let out_lin = ctx.allocate(out_bytes).expect("out lin");
+        let out_ring = ctx.allocate(out_bytes).expect("out ring");
+        let scale = (hd as f32).powf(-0.5);
+        let p0 = sink_exact + n_pages * chunk_rows;
+        {
+            let mut frame = ctx.frame();
+            lin_slot
+                .encode_prefill_attend(
+                    &mut frame,
+                    q_pf_buf.range(0, q_pf_buf.bytes()).unwrap(),
+                    k_lin_buf.range(0, k_lin_buf.bytes()).unwrap(),
+                    v_lin_buf.range(0, v_lin_buf.bytes()).unwrap(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    out_lin.range(0, out_bytes).unwrap(),
+                    total_rows,
+                    p0,
+                    m_rows,
+                    scale,
+                    hq * hd,
+                )
+                .expect("lin prefill");
+            ring_slot
+                .encode_prefill_attend(
+                    &mut frame,
+                    q_pf_buf.range(0, q_pf_buf.bytes()).unwrap(),
+                    k_ring_buf.range(0, k_ring_buf.bytes()).unwrap(),
+                    v_ring_buf.range(0, v_ring_buf.bytes()).unwrap(),
+                    Some(sink_k.range(0, sink_k.bytes()).unwrap()),
+                    Some(sink_v.range(0, sink_v.bytes()).unwrap()),
+                    None,
+                    None,
+                    out_ring.range(0, out_bytes).unwrap(),
+                    ring_rows,
+                    p0,
+                    m_rows,
+                    scale,
+                    hq * hd,
+                )
+                .expect("ring prefill");
+            frame.drain().expect("drain prefill");
+        }
+        assert_eq!(lin_slot.read_status().unwrap(), 0);
+        assert_eq!(ring_slot.read_status().unwrap(), 0);
+        let ol = bytes_to_f32(&out_lin.read(0, out_bytes).unwrap());
+        let or = bytes_to_f32(&out_ring.read(0, out_bytes).unwrap());
+        let max_pf = ol
+            .iter()
+            .zip(&or)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_pf < 1e-4, "ring vs linear prefill max_diff={max_pf}");
+
+        // Compare final single-row decode at kv_len = total_rows.
+        let q1 = synth_f32(hq * hd, 0x1234);
+        let q1_buf = ctx.upload(&f32_to_le_bytes(&q1)).expect("q1");
+        let kv_len_buf = ctx.upload(&(total_rows as i32).to_le_bytes()).expect("len");
+        let d_bytes = hq * hd * 4;
+        let d_lin = ctx.allocate(d_bytes).expect("d lin");
+        let d_ring = ctx.allocate(d_bytes).expect("d ring");
+        lin_slot
+            .decode_attend(
+                &ctx,
+                q1_buf.range(0, d_bytes).unwrap(),
+                k_lin_buf.range(0, k_lin_buf.bytes()).unwrap(),
+                v_lin_buf.range(0, v_lin_buf.bytes()).unwrap(),
+                None,
+                None,
+                Some(kv_len_buf.range(0, 4).unwrap()),
+                None,
+                None,
+                d_lin.range(0, d_bytes).unwrap(),
+                total_rows,
+                -1,
+                scale,
+                0,
+                hq * hd,
+            )
+            .expect("lin decode");
+        ring_slot
+            .decode_attend(
+                &ctx,
+                q1_buf.range(0, d_bytes).unwrap(),
+                k_ring_buf.range(0, k_ring_buf.bytes()).unwrap(),
+                v_ring_buf.range(0, v_ring_buf.bytes()).unwrap(),
+                Some(sink_k.range(0, sink_k.bytes()).unwrap()),
+                Some(sink_v.range(0, sink_v.bytes()).unwrap()),
+                Some(kv_len_buf.range(0, 4).unwrap()),
+                None,
+                None,
+                d_ring.range(0, d_bytes).unwrap(),
+                ring_rows,
+                -1,
+                scale,
+                0,
+                hq * hd,
+            )
+            .expect("ring decode");
+        assert_eq!(lin_slot.read_status().unwrap(), 0);
+        assert_eq!(ring_slot.read_status().unwrap(), 0);
+        let dl = bytes_to_f32(&d_lin.read(0, d_bytes).unwrap());
+        let dr = bytes_to_f32(&d_ring.read(0, d_bytes).unwrap());
+        let max_dec = dl
+            .iter()
+            .zip(&dr)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_dec < 1e-4, "ring vs linear decode max_diff={max_dec}");
     }
 }

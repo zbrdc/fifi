@@ -35,6 +35,18 @@ const KERNEL_GQA8_D128: &str = "derived_k2v1_attn_gqa8_d128";
 const KERNEL_GQA2_EXACT_D128: &str = "derived_k2v1_attn_gqa2_exact_d128";
 const KERNEL_GQA4_EXACT_D128: &str = "derived_k2v1_attn_gqa4_exact_d128";
 const KERNEL_GQA8_EXACT_D128: &str = "derived_k2v1_attn_gqa8_exact_d128";
+const KERNEL_PREFILL_GQA2: &str = "derived_k2v1_attn_prefill_gqa2";
+const KERNEL_PREFILL_GQA4: &str = "derived_k2v1_attn_prefill_gqa4";
+const KERNEL_PREFILL_GQA8: &str = "derived_k2v1_attn_prefill_gqa8";
+const KERNEL_PREFILL_GQA2_EXACT: &str = "derived_k2v1_attn_prefill_gqa2_exact";
+const KERNEL_PREFILL_GQA4_EXACT: &str = "derived_k2v1_attn_prefill_gqa4_exact";
+const KERNEL_PREFILL_GQA8_EXACT: &str = "derived_k2v1_attn_prefill_gqa8_exact";
+const KERNEL_PREFILL_GQA2_D128: &str = "derived_k2v1_attn_prefill_gqa2_d128";
+const KERNEL_PREFILL_GQA4_D128: &str = "derived_k2v1_attn_prefill_gqa4_d128";
+const KERNEL_PREFILL_GQA8_D128: &str = "derived_k2v1_attn_prefill_gqa8_d128";
+const KERNEL_PREFILL_GQA2_EXACT_D128: &str = "derived_k2v1_attn_prefill_gqa2_exact_d128";
+const KERNEL_PREFILL_GQA4_EXACT_D128: &str = "derived_k2v1_attn_prefill_gqa4_exact_d128";
+const KERNEL_PREFILL_GQA8_EXACT_D128: &str = "derived_k2v1_attn_prefill_gqa8_exact_d128";
 const KERNEL_MERGE: &str = "derived_k2v1_merge";
 const KERNEL_EXACT_TAIL: &str = "derived_exact_tail";
 const KERNEL_EXACT_TAIL_D128: &str = "derived_exact_tail_d128";
@@ -307,11 +319,12 @@ struct DerivedK2v1GqaParams {
     table_shared: u32,
     scale: f32,
     n_kv_head: u32,
+    m_rows: u32,
 }
-const _: () = assert!(std::mem::size_of::<DerivedK2v1GqaParams>() == 40);
+const _: () = assert!(std::mem::size_of::<DerivedK2v1GqaParams>() == 44);
 
-fn encode_gqa_params(p: &DerivedK2v1GqaParams) -> [u8; 40] {
-    let mut bytes = [0u8; 40];
+fn encode_gqa_params(p: &DerivedK2v1GqaParams) -> [u8; 44] {
+    let mut bytes = [0u8; 44];
     bytes[0..4].copy_from_slice(&p.head_dim.to_le_bytes());
     bytes[4..8].copy_from_slice(&p.rows.to_le_bytes());
     bytes[8..12].copy_from_slice(&p.k_row_words.to_le_bytes());
@@ -322,6 +335,7 @@ fn encode_gqa_params(p: &DerivedK2v1GqaParams) -> [u8; 40] {
     bytes[28..32].copy_from_slice(&p.table_shared.to_le_bytes());
     bytes[32..36].copy_from_slice(&p.scale.to_le_bytes());
     bytes[36..40].copy_from_slice(&p.n_kv_head.to_le_bytes());
+    bytes[40..44].copy_from_slice(&p.m_rows.to_le_bytes());
     bytes
 }
 
@@ -711,7 +725,8 @@ impl Frame {
         exact_k2v1: bool,
     ) -> Result<(), EngError> {
         let shared = self.shared();
-        let (bindings, p) = plan_gqa_call(shared, &call, n_pages, n_kv_head, table_shared)?;
+        let (bindings, p) =
+            plan_gqa_call_inner(shared, &call, n_pages, n_kv_head, 1, table_shared, false)?;
         let kname = match (tile_g, exact_k2v1, p.head_dim <= 128) {
             (2, false, false) => KERNEL_GQA2,
             (4, false, false) => KERNEL_GQA4,
@@ -734,6 +749,56 @@ impl Frame {
             .checked_mul(p.n_kv_head as usize)
             .ok_or_else(|| rule("gqa_heads grid.z overflow"))?;
         let grid: Grid = [p.n_splits as usize * THREADS, g_tiles, z_dim];
+        if grid
+            .iter()
+            .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+            .is_none_or(|total| total > u32::MAX as usize)
+        {
+            return Err(rule("3-D launch grid exceeds u32::MAX threads"));
+        }
+        self.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1)
+    }
+
+    /// Encodes `m_rows` prefill queries accumulating all `n_pages` derived pages into
+    /// `[m_rows][n_kv_head][gqa_group][n_splits]` partials (`O(1)` VRAM in `n_pages`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn derived_k2v1_prefill_gqa(
+        &mut self,
+        call: DerivedK2v1GqaCall<'_>,
+        tile_g: usize,
+        n_pages: usize,
+        n_kv_head: usize,
+        m_rows: usize,
+        exact_k2v1: bool,
+    ) -> Result<(), EngError> {
+        let shared = self.shared();
+        let (bindings, p) =
+            plan_gqa_call_inner(shared, &call, n_pages, n_kv_head, m_rows, false, true)?;
+        let kname = match (tile_g, exact_k2v1, p.head_dim <= 128) {
+            (2, false, false) => KERNEL_PREFILL_GQA2,
+            (4, false, false) => KERNEL_PREFILL_GQA4,
+            (8, false, false) => KERNEL_PREFILL_GQA8,
+            (2, true, false) => KERNEL_PREFILL_GQA2_EXACT,
+            (4, true, false) => KERNEL_PREFILL_GQA4_EXACT,
+            (8, true, false) => KERNEL_PREFILL_GQA8_EXACT,
+            (2, false, true) => KERNEL_PREFILL_GQA2_D128,
+            (4, false, true) => KERNEL_PREFILL_GQA4_D128,
+            (8, false, true) => KERNEL_PREFILL_GQA8_D128,
+            (2, true, true) => KERNEL_PREFILL_GQA2_EXACT_D128,
+            (4, true, true) => KERNEL_PREFILL_GQA4_EXACT_D128,
+            (8, true, true) => KERNEL_PREFILL_GQA8_EXACT_D128,
+            _ => return Err(rule("tile_g must be 2, 4, or 8")),
+        };
+        let kernel = shared.kernel(kname, SOURCE)?;
+        let bytes = encode_gqa_params(&p);
+        let g_tiles = (p.gqa_group as usize).div_ceil(tile_g);
+        let y_dim = m_rows
+            .checked_mul(g_tiles)
+            .ok_or_else(|| rule("prefill gqa grid.y overflow"))?;
+        if y_dim > MAX_GRID_DIM {
+            return Err(rule("prefill gqa m_rows * g_tiles exceeds grid limit"));
+        }
+        let grid: Grid = [p.n_splits as usize * THREADS, y_dim, n_kv_head];
         if grid
             .iter()
             .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
@@ -1391,17 +1456,26 @@ fn plan_merge_call(
     ))
 }
 
-fn plan_gqa_call(
+fn plan_gqa_call_inner(
     shared: &Shared,
     call: &DerivedK2v1GqaCall<'_>,
     n_pages: usize,
     n_kv_head: usize,
+    m_rows: usize,
     table_shared: bool,
+    accum_pages: bool,
 ) -> Result<([Binding; 11], DerivedK2v1GqaParams), EngError> {
     let s = call.shape;
     let page_heads = n_pages
         .checked_mul(n_kv_head)
         .ok_or_else(|| rule("page_heads overflow"))?;
+    let out_slots = if accum_pages {
+        m_rows
+            .checked_mul(n_kv_head)
+            .ok_or_else(|| rule("m_rows * n_kv_head overflow"))?
+    } else {
+        page_heads
+    };
     if !s.head_dim.is_multiple_of(MIN_HEAD_DIM)
         || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&s.head_dim)
         || s.rows == 0
@@ -1410,14 +1484,19 @@ fn plan_gqa_call(
         || !(1..=MAX_SPLITS.min(s.rows)).contains(&s.n_splits)
         || !(1..=MAX_GQA_GROUP).contains(&s.gqa_group)
         || n_pages == 0
+        || n_pages > MAX_GRID_DIM
         || n_kv_head == 0
-        || page_heads > MAX_GRID_DIM
+        || n_kv_head > MAX_GRID_DIM
+        || m_rows == 0
+        || m_rows > MAX_GRID_DIM
+        || (!accum_pages && page_heads > MAX_GRID_DIM)
+        || (accum_pages && table_shared)
         || !s.scale.is_finite()
         || s.scale <= 0.0
     {
         return Err(rule("invalid derived_k2v1_attn_gqa shape"));
     }
-    let total_parts = page_heads
+    let total_parts = out_slots
         .checked_mul(s.n_splits)
         .ok_or_else(|| rule("part count overflow"))?;
     let _ = to_u32(total_parts)?;
@@ -1427,8 +1506,9 @@ fn plan_gqa_call(
             .ok_or_else(|| rule("split index overflow"))?,
     )?;
     let tbl_pages = if table_shared { n_kv_head } else { page_heads };
-    let q_bytes = n_kv_head
-        .checked_mul(s.gqa_group)
+    let q_bytes = m_rows
+        .checked_mul(n_kv_head)
+        .and_then(|v| v.checked_mul(s.gqa_group))
         .and_then(|v| v.checked_mul(s.head_dim))
         .and_then(|v| v.checked_mul(4))
         .ok_or_else(|| rule("q span overflow"))?;
@@ -1518,6 +1598,7 @@ fn plan_gqa_call(
             table_shared: u32::from(table_shared),
             scale: s.scale,
             n_kv_head: to_u32(n_kv_head)?,
+            m_rows: to_u32(m_rows)?,
         },
     ))
 }

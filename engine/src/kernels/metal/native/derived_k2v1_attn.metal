@@ -486,6 +486,7 @@ struct DerivedK2v1GqaParams {
   uint table_shared;
   float scale;
   uint n_kv_head;
+  uint m_rows;
 };
 
 template <uint kTileG, uint kDimMax = kMaxDim>
@@ -515,10 +516,12 @@ struct GqaSmem {
   float wpg[kWarps];
   float m_blk_s[kTileG];
   float l_blk_s[kTileG];
+  float acc_alpha_s[kTileG];
+  float acc_beta_s[kTileG];
   uint bad_lanes[kWarps];
 };
 
-template <uint kTileG, bool kExactK2V1 = false, uint kDimMax = kMaxDim>
+template <uint kTileG, bool kExactK2V1 = false, uint kDimMax = kMaxDim, bool kAccumPages = false>
 static inline void derived_k2v1_attn_gqa_impl(
     device const float *q,
     device const uint *k_packed,
@@ -536,17 +539,25 @@ static inline void derived_k2v1_attn_gqa_impl(
     uint3 tg_id,
     uint tid) {
   const uint split = tg_id.x;
-  const uint g_base = tg_id.y * kTileG;
-  if (p.n_kv_head == 0u) {
+  const uint H = p.n_kv_head;
+  if (H == 0u) {
     if (tid == 0u) {
       atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
     }
     return;
   }
-  const uint page = tg_id.z / p.n_kv_head;
-  const uint kvh = tg_id.z % p.n_kv_head;
+  const uint g_tiles = (p.gqa_group + kTileG - 1u) / kTileG;
+  const uint q_row = kAccumPages ? (tg_id.y / g_tiles) : 0u;
+  const uint g_tile = kAccumPages ? (tg_id.y % g_tiles) : tg_id.y;
+  const uint g_base = g_tile * kTileG;
+  const uint kvh = kAccumPages ? tg_id.z : (tg_id.z % H);
+  const uint page0 = kAccumPages ? 0u : (tg_id.z / H);
   constexpr uint kStepsMax = kDimMax / kWarp;
-  if (page >= p.n_pages) {
+  if (kAccumPages) {
+    if (q_row >= p.m_rows || kvh >= H) {
+      return;
+    }
+  } else if (page0 >= p.n_pages) {
     return;
   }
   if (p.head_dim > kDimMax) {
@@ -562,22 +573,19 @@ static inline void derived_k2v1_attn_gqa_impl(
   const uint D4 = D >> 2u;
   const uint steps = D >> 5u;
 
-  const size_t page_kvh = size_t(page) * size_t(p.n_kv_head) + size_t(kvh);
   const size_t k_page_words = size_t(p.rows) * size_t(p.k_row_words);
   const size_t v_page_words = size_t(p.rows) * size_t(p.v_row_words);
-  q += size_t(kvh) * size_t(p.gqa_group) * size_t(D);
-  k_packed += page_kvh * k_page_words;
-  v_packed += page_kvh * v_page_words;
-  const size_t tbl_idx = (p.table_shared == 0u) ? page_kvh : size_t(kvh);
-  if (tbl_idx != 0u) {
-    const size_t inv_stride = size_t(D) * size_t(D);
-    const size_t aux_stride = 3u * size_t(D);
-    k_inv8 += tbl_idx * inv_stride;
-    v_inv8 += tbl_idx * inv_stride;
-    k_aux += tbl_idx * aux_stride;
-    v_aux += tbl_idx * aux_stride;
-  }
-  const size_t page_ml_base = page_kvh * size_t(p.gqa_group) * size_t(p.n_splits);
+  const size_t inv_stride = size_t(D) * size_t(D);
+  const size_t aux_stride = 3u * size_t(D);
+  q += (size_t(q_row) * size_t(H) + size_t(kvh)) * size_t(p.gqa_group) * size_t(D);
+  device const uint *const kp_base = k_packed;
+  device const uint *const vp_base = v_packed;
+  device const int8_t *const ki_base = k_inv8;
+  device const int8_t *const vi_base = v_inv8;
+  device const float *const ka_base = k_aux;
+  device const float *const va_base = v_aux;
+  const size_t out_slot = kAccumPages ? (size_t(q_row) * size_t(H) + size_t(kvh)) : size_t(tg_id.z);
+  const size_t page_ml_base = out_slot * size_t(p.gqa_group) * size_t(p.n_splits);
   out_m += page_ml_base;
   out_l += page_ml_base;
   out_v += page_ml_base * size_t(D);
@@ -608,7 +616,24 @@ static inline void derived_k2v1_attn_gqa_impl(
   threadgroup float (&wpg)[kWarps] = sm.wpg;
   threadgroup float (&m_blk_s)[kTileG] = sm.m_blk_s;
   threadgroup float (&l_blk_s)[kTileG] = sm.l_blk_s;
+  threadgroup float (&acc_alpha_s)[kTileG] = sm.acc_alpha_s;
+  threadgroup float (&acc_beta_s)[kTileG] = sm.acc_beta_s;
   threadgroup uint (&bad_lanes)[kWarps] = sm.bad_lanes;
+
+  const uint pg_iters = kAccumPages ? p.n_pages : 1u;
+  for (uint pg = 0u; pg < pg_iters; ++pg) {
+    const uint page = kAccumPages ? pg : page0;
+    const size_t page_kvh = size_t(page) * size_t(H) + size_t(kvh);
+    k_packed = kp_base + page_kvh * k_page_words;
+    v_packed = vp_base + page_kvh * v_page_words;
+    const size_t tbl_idx = (p.table_shared == 0u) ? page_kvh : size_t(kvh);
+    k_inv8 = ki_base + tbl_idx * inv_stride;
+    v_inv8 = vi_base + tbl_idx * inv_stride;
+    k_aux = ka_base + tbl_idx * aux_stride;
+    v_aux = va_base + tbl_idx * aux_stride;
+    if (kAccumPages && pg > 0u) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 
   int bad = 0;
   uint bk_my = 0u;
@@ -1777,8 +1802,39 @@ static inline void derived_k2v1_attn_gqa_impl(
         m_blk_s[g] = mb;
         l_blk_s[g] = lb;
         const size_t ml_off = size_t(g_base + g) * size_t(p.n_splits) + size_t(split);
-        out_m[ml_off] = mb;
-        out_l[ml_off] = lb;
+        if (kAccumPages) {
+          if (pg == 0u) {
+            acc_alpha_s[g] = 0.0f;
+            acc_beta_s[g] = (lb > 0.0f && isfinite(lb)) ? 1.0f : 0.0f;
+            out_m[ml_off] = mb;
+            out_l[ml_off] = lb;
+          } else {
+            const float m_prev = out_m[ml_off];
+            const float l_prev = out_l[ml_off];
+            const bool has_prev = l_prev > 0.0f && isfinite(l_prev) && isfinite(m_prev);
+            const bool has_cur = lb > 0.0f && isfinite(lb) && isfinite(mb);
+            if (!has_cur) {
+              acc_alpha_s[g] = has_prev ? 1.0f : 0.0f;
+              acc_beta_s[g] = 0.0f;
+            } else if (!has_prev) {
+              acc_alpha_s[g] = 0.0f;
+              acc_beta_s[g] = 1.0f;
+              out_m[ml_off] = mb;
+              out_l[ml_off] = lb;
+            } else {
+              const float m_new = fmax(m_prev, mb);
+              const float alpha = precise::exp(m_prev - m_new);
+              const float beta = precise::exp(mb - m_new);
+              acc_alpha_s[g] = alpha;
+              acc_beta_s[g] = beta;
+              out_m[ml_off] = m_new;
+              out_l[ml_off] = l_prev * alpha + lb * beta;
+            }
+          }
+        } else {
+          out_m[ml_off] = mb;
+          out_l[ml_off] = lb;
+        }
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
       const float mb = m_blk_s[g];
@@ -1787,7 +1843,9 @@ static inline void derived_k2v1_attn_gqa_impl(
         const size_t v_off =
             (size_t(g_base + g) * size_t(p.n_splits) + size_t(split)) * size_t(D);
         for (uint i = tid; i < D; i += kThreads) {
-          out_v[v_off + size_t(i)] = 0.0f;
+          if (!kAccumPages || pg == 0u) {
+            out_v[v_off + size_t(i)] = 0.0f;
+          }
           w_k[g][i] = 0.0f;
         }
       } else {
@@ -1856,7 +1914,16 @@ static inline void derived_k2v1_attn_gqa_impl(
             res += u_warp[w][col];
           }
           if (!isfinite(res)) bad = 1;
-          out_v[v_off + size_t(col)] = res;
+          if (kAccumPages && pg > 0u) {
+            const float a_s = acc_alpha_s[g];
+            const float b_s = acc_beta_s[g];
+            const float prev = (a_s > 0.0f) ? out_v[v_off + size_t(col)] : 0.0f;
+            const float merged = fma(prev, a_s, res * b_s);
+            if (!isfinite(merged)) bad = 1;
+            out_v[v_off + size_t(col)] = merged;
+          } else {
+            out_v[v_off + size_t(col)] = res;
+          }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
       }
@@ -1866,6 +1933,8 @@ static inline void derived_k2v1_attn_gqa_impl(
     if (tid == 0u) {
       atomic_fetch_or_explicit(status, kStatusInvalidStepState, memory_order_relaxed);
     }
+    return;
+  }
   }
 }
 
@@ -2102,6 +2171,41 @@ kernel void derived_k2v1_attn_gqa8_exact_d128(device const float *q [[buffer(0)]
                                                   v_aux, out_m, out_l, out_v, status, p, sm, tg_id,
                                                   tid);
 }
+
+#define DEFINE_PREFILL_GQA(NAME, TILE, EXACT, DMAX)                                             \
+  kernel void NAME(device const float *q [[buffer(0)]],                                         \
+                   device const uint *k_packed [[buffer(1)]],                                   \
+                   device const int8_t *k_inv8 [[buffer(2)]],                                   \
+                   device const float *k_aux [[buffer(3)]],                                     \
+                   device const uint *v_packed [[buffer(4)]],                                   \
+                   device const int8_t *v_inv8 [[buffer(5)]],                                   \
+                   device const float *v_aux [[buffer(6)]],                                     \
+                   device float *out_m [[buffer(7)]],                                           \
+                   device float *out_l [[buffer(8)]],                                           \
+                   device float *out_v [[buffer(9)]],                                           \
+                   device atomic_uint *status [[buffer(10)]],                                   \
+                   constant DerivedK2v1GqaParams &p [[buffer(11)]],                             \
+                   uint3 tg_id [[threadgroup_position_in_grid]],                                \
+                   uint tid [[thread_index_in_threadgroup]]) {                                  \
+    threadgroup GqaSmem<TILE, DMAX> sm;                                                         \
+    derived_k2v1_attn_gqa_impl<TILE, EXACT, DMAX, true>(q, k_packed, k_inv8, k_aux, v_packed,   \
+                                                        v_inv8, v_aux, out_m, out_l, out_v,     \
+                                                        status, p, sm, tg_id, tid);             \
+  }
+
+DEFINE_PREFILL_GQA(derived_k2v1_attn_prefill_gqa2, 2u, false, kMaxDim)
+DEFINE_PREFILL_GQA(derived_k2v1_attn_prefill_gqa4, 4u, false, kMaxDim)
+DEFINE_PREFILL_GQA(derived_k2v1_attn_prefill_gqa8, 8u, false, kMaxDim)
+DEFINE_PREFILL_GQA(derived_k2v1_attn_prefill_gqa2_d128, 2u, false, 128u)
+DEFINE_PREFILL_GQA(derived_k2v1_attn_prefill_gqa4_d128, 4u, false, 128u)
+DEFINE_PREFILL_GQA(derived_k2v1_attn_prefill_gqa8_d128, 8u, false, 128u)
+DEFINE_PREFILL_GQA(derived_k2v1_attn_prefill_gqa2_exact, 2u, true, kMaxDim)
+DEFINE_PREFILL_GQA(derived_k2v1_attn_prefill_gqa4_exact, 4u, true, kMaxDim)
+DEFINE_PREFILL_GQA(derived_k2v1_attn_prefill_gqa8_exact, 8u, true, kMaxDim)
+DEFINE_PREFILL_GQA(derived_k2v1_attn_prefill_gqa2_exact_d128, 2u, true, 128u)
+DEFINE_PREFILL_GQA(derived_k2v1_attn_prefill_gqa4_exact_d128, 4u, true, 128u)
+DEFINE_PREFILL_GQA(derived_k2v1_attn_prefill_gqa8_exact_d128, 8u, true, 128u)
+#undef DEFINE_PREFILL_GQA
 
 struct DerivedK2v1MergeParams {
   uint head_dim;

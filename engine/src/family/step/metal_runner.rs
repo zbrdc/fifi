@@ -109,6 +109,89 @@ pub(crate) struct MetalStepRunner {
     derived: super::derived_attention::metal_runtime::MetalStepDerived,
 }
 
+fn metal_derived_ring_rows(
+    layers: &[Layer],
+    attn_slot_window: &[Option<usize>],
+    attn_slot_dims: &[attend::Dims],
+    default_dims: Option<attend::Dims>,
+    cache_rows: usize,
+    max_chunk: usize,
+) -> Option<usize> {
+    if !super::derived_state::enabled() {
+        return None;
+    }
+    let has_eligible = layers.iter().any(|layer| {
+        let Mixer::Attend { slot, .. } = layer.mixer else {
+            return false;
+        };
+        if attn_slot_window.get(slot).copied().flatten().is_some() {
+            return false;
+        }
+        attn_slot_dims
+            .get(slot)
+            .copied()
+            .or(default_dims)
+            .is_some_and(|dims| {
+                super::derived_attention::runtime_policy::eligible_geometry(
+                    dims.heads,
+                    dims.kv_heads,
+                    dims.head_dim,
+                )
+            })
+    });
+    if !has_eligible {
+        return None;
+    }
+    let ring = super::derived_attention::runtime_policy::ring_rows_for_prefill(max_chunk);
+    (cache_rows > ring).then_some(ring)
+}
+
+fn metal_kv_admit_bytes(layout: &StepStateLayout, derived_ring_rows: Option<usize>) -> usize {
+    let Some(ring_rows) = derived_ring_rows else {
+        return layout.kv_slab_bytes();
+    };
+    let logical_rows = layout.rows();
+    layout
+        .attention_visits()
+        .iter()
+        .map(|visit| {
+            let eff_rows = if visit.sliding.is_some() {
+                visit.physical_rows
+            } else {
+                visit.physical_rows.min(ring_rows)
+            };
+            if logical_rows == 0 || visit.physical_rows == 0 {
+                0
+            } else {
+                let k_b = (visit.k_plane_bytes / visit.physical_rows).saturating_mul(eff_rows);
+                let v_b = (visit.v_plane_bytes / visit.physical_rows).saturating_mul(eff_rows);
+                k_b.saturating_add(v_b)
+            }
+        })
+        .fold(0usize, usize::saturating_add)
+}
+
+fn open_metal_state(
+    alloc: &MetalAlloc,
+    layout: &StepStateLayout,
+    derived_ring_rows: Option<usize>,
+    family: &str,
+) -> Result<State<MetalBuffer>, EngError> {
+    if let Some(ring_rows) = derived_ring_rows
+        && layout.rows() > ring_rows
+    {
+        let state = State::from_layout_derived_ring_kv(alloc, layout, ring_rows)?;
+        eprintln!(
+            "{family} metal: f16 kv backing = derived_ring (logical_rows={}, ring_rows={}, f16_reduction={:.2}x)",
+            layout.rows(),
+            ring_rows,
+            layout.rows() as f64 / ring_rows as f64,
+        );
+        return Ok(state);
+    }
+    State::from_layout(alloc, layout)
+}
+
 impl MetalStepRunner {
     /// Opens a Qwen routed-expert GGUF (`qwen35moe`, e.g. Qwen 3.6 35B-A3B) zero-copy on Metal.
     pub(crate) fn open_gguf_qwen(
@@ -237,9 +320,12 @@ impl MetalStepRunner {
         let attn_status = ctx.upload(&0i32.to_le_bytes())?;
 
         let scratch_bytes = ctx.live_bytes().saturating_sub(weights_bytes);
+        let derived_ring_rows =
+            metal_derived_ring_rows(&layers, &[], &[], Some(attn_dims), cache_rows, max_chunk);
+        let eff_kv_rows = derived_ring_rows.unwrap_or(cache_rows);
         let kv_bytes = 2usize
             .saturating_mul(slots.attend)
-            .saturating_mul(cache_rows)
+            .saturating_mul(eff_kv_rows)
             .saturating_mul(attn_dims.kv_heads)
             .saturating_mul(attn_dims.head_dim)
             .saturating_mul(2);
@@ -300,7 +386,7 @@ impl MetalStepRunner {
             )
             .finalize()?;
         let snapshot_shape = SnapshotShape::from_layout(&state_layout, 0)?;
-        let state = State::from_layout(&alloc, &state_layout)?;
+        let state = open_metal_state(&alloc, &state_layout, derived_ring_rows, model.family)?;
 
         let frame = MetalFrame::new(ctx.frame());
         let tail = TailScratch::new(&ctx)?;
@@ -347,14 +433,29 @@ impl MetalStepRunner {
     }
 
     fn finish_open(mut self) -> Result<Self, EngError> {
+        let ring_mode = self.state.is_derived_ring();
+        let phys_rows = if ring_mode {
+            (0..self.layers.len())
+                .find_map(|slot| {
+                    self.state
+                        .visit_spec(slot)
+                        .ok()
+                        .filter(|s| s.sliding.is_none())
+                        .map(|s| s.physical_rows)
+                })
+                .unwrap_or(self.cache_rows)
+        } else {
+            self.cache_rows
+        };
         self.derived = super::derived_attention::metal_runtime::MetalStepDerived::open(
             &self.ctx,
             &self.layers,
             &self.attn_slot_window,
             &self.attn_slot_dims,
             self.attn_dims,
-            self.cache_rows,
+            phys_rows,
             self.max_chunk,
+            ring_mode,
         )?;
         {
             let map_view = self.io(false).map();
@@ -476,7 +577,15 @@ impl MetalStepRunner {
         }
         let state_layout = layout_builder.finalize()?;
         let snapshot_shape = SnapshotShape::from_layout(&state_layout, 0)?;
-        let kv_bytes = state_layout.kv_slab_bytes();
+        let derived_ring_rows = metal_derived_ring_rows(
+            &layers,
+            &attn_slot_window,
+            &attn_slot_dims,
+            Some(attn_dims),
+            cache_rows,
+            max_chunk,
+        );
+        let kv_bytes = metal_kv_admit_bytes(&state_layout, derived_ring_rows);
         super::metal_serve::check_metal_working_set_admission(
             FLINT_ARCH,
             weights_bytes,
@@ -485,7 +594,7 @@ impl MetalStepRunner {
             cache_rows,
             ctx.recommended_max_working_set_size()?,
         )?;
-        let state = State::from_layout(&alloc, &state_layout)?;
+        let state = open_metal_state(&alloc, &state_layout, derived_ring_rows, FLINT_ARCH)?;
 
         let frame = MetalFrame::new(ctx.frame());
         let tail = TailScratch::new(&ctx)?;
@@ -639,7 +748,15 @@ impl MetalStepRunner {
         }
         let state_layout = layout_builder.finalize()?;
         let snapshot_shape = SnapshotShape::from_layout(&state_layout, 0)?;
-        let kv_bytes = state_layout.kv_slab_bytes();
+        let derived_ring_rows = metal_derived_ring_rows(
+            &layers,
+            &attn_slot_window,
+            &attn_slot_dims,
+            Some(attn_dims),
+            cache_rows,
+            max_chunk,
+        );
+        let kv_bytes = metal_kv_admit_bytes(&state_layout, derived_ring_rows);
         super::metal_serve::check_metal_working_set_admission(
             MUSE_GLIMMER_ARCH,
             weights_bytes,
@@ -648,7 +765,7 @@ impl MetalStepRunner {
             cache_rows,
             ctx.recommended_max_working_set_size()?,
         )?;
-        let state = State::from_layout(&alloc, &state_layout)?;
+        let state = open_metal_state(&alloc, &state_layout, derived_ring_rows, MUSE_GLIMMER_ARCH)?;
 
         let frame = MetalFrame::new(ctx.frame());
         let tail = TailScratch::new(&ctx)?;
@@ -952,9 +1069,18 @@ impl MetalStepRunner {
         let attn_status = ctx.upload(&0i32.to_le_bytes())?;
 
         let scratch_bytes = ctx.live_bytes().saturating_sub(weights_bytes);
+        let derived_ring_rows = metal_derived_ring_rows(
+            &layers,
+            &attn_slot_window,
+            &attn_slot_dims,
+            Some(full_dims),
+            cache_rows,
+            max_chunk,
+        );
+        let eff_kv_rows = derived_ring_rows.unwrap_or(cache_rows);
         let kv_bytes = 2usize
             .saturating_mul(block_count)
-            .saturating_mul(cache_rows)
+            .saturating_mul(eff_kv_rows)
             .saturating_mul(heads_kv)
             .saturating_mul(head_dim)
             .saturating_mul(2);
@@ -988,7 +1114,7 @@ impl MetalStepRunner {
             )
             .finalize()?;
         let snapshot_shape = SnapshotShape::from_layout(&state_layout, 0)?;
-        let state = State::from_layout(&alloc, &state_layout)?;
+        let state = open_metal_state(&alloc, &state_layout, derived_ring_rows, "mellum")?;
 
         let frame = MetalFrame::new(ctx.frame());
         let tail = TailScratch::new(&ctx)?;
@@ -1162,6 +1288,12 @@ impl MetalStepRunner {
         positions: usize,
         skip_prefix_rows: usize,
     ) -> Result<Option<SparseSlotParts>, EngError> {
+        if self.state.is_derived_ring() {
+            return Err(EngError::BadRequest(format!(
+                "{}: sparse Metal export is unsupported with derived_ring KV backing",
+                self.family
+            )));
+        }
         if self.snapshot_shape.extra_fixed.is_some()
             || self
                 .snapshot_shape
@@ -1272,6 +1404,12 @@ impl MetalStepRunner {
     /// Initializes bounded-RAM streaming NVMe restoration directly into `self.state` Metal buffers
     /// using the shared [`RowStreamingReassembler`].
     pub(crate) fn begin_streaming_restore(&mut self, positions: usize) -> Result<(), EngError> {
+        if self.state.is_derived_ring() {
+            return Err(EngError::BadRequest(format!(
+                "{}: streaming Metal restore is unsupported with derived_ring KV backing",
+                self.family
+            )));
+        }
         if self.snapshot_shape.extra_fixed.is_some()
             || self
                 .snapshot_shape
@@ -1629,6 +1767,7 @@ impl MetalStepRunner {
                 });
             }
         }
+        self.derived.check_status()?;
         Ok(())
     }
 
@@ -1675,6 +1814,7 @@ impl MetalStepRunner {
             drop(_drv);
             self.frame.drain()?;
             self.check_status_words()?;
+            self.derived.capture_sinks_if_needed(&self.state, pos, n)?;
             self.derived.fold_captured_q_grams()?;
             self.derived
                 .seal_available(&self.ctx, &self.state, pos + n)?;
@@ -1726,6 +1866,7 @@ impl MetalStepRunner {
     pub(crate) fn decode_logits(&mut self, token: u32, pos: usize) -> Result<Vec<f32>, EngError> {
         self.enqueue_decode_to_logits(token, pos)?;
         self.drain_and_check()?;
+        self.derived.capture_sinks_if_needed(&self.state, pos, 1)?;
         self.derived
             .seal_available(&self.ctx, &self.state, pos + 1)?;
         let logits = read_f32(&self.core.logits, self.vocab)?;
@@ -1777,6 +1918,7 @@ impl MetalStepRunner {
             return Err(err);
         }
         self.drain_and_check()?;
+        self.derived.capture_sinks_if_needed(&self.state, pos, 1)?;
         self.derived.seal_available(&self.ctx, &self.state, pos + 1)
     }
 
