@@ -1957,6 +1957,94 @@ impl MetalStepRunner {
         })
     }
 
+    /// Feeds one chunk (`<= max_chunk`) through the trunk once, then projects the output head and
+    /// chains `row_score_batch_f32` in bounded tiles (up to `64 MiB` logits scratch, hitting Metal
+    /// `MMA64X64` on `48..` rows) returning `60 B/row`.
+    fn run_compact_batch_chunk(
+        &mut self,
+        inputs: &[u32],
+        selected: &[u32],
+        pos: usize,
+        sampler_vocab: usize,
+    ) -> Result<Vec<CompactRow>, EngError> {
+        let n = inputs.len();
+        if n == 0 || n > self.max_chunk || n != selected.len() {
+            return Err(EngError::BadRequest(format!(
+                "{}: invalid compact batch chunk len={n} selected={} max_chunk={}",
+                self.family,
+                selected.len(),
+                self.max_chunk
+            )));
+        }
+        if sampler_vocab < 2 || sampler_vocab > self.vocab {
+            return Err(EngError::BadRequest(format!(
+                "{}: compact batch sampler_vocab {sampler_vocab} is outside 2..={}",
+                self.family, self.vocab
+            )));
+        }
+        self.feed_tokens(inputs, pos)?;
+        let tile_cap = self.tail.ensure_row_score_batch(&self.ctx, self.vocab, n)?;
+        let cur = self.core.cur.get();
+        let mut out = Vec::with_capacity(n);
+        for offset in (0..n).step_by(tile_cap) {
+            let tile_n = (n - offset).min(tile_cap);
+            let step = (|| -> Result<(), EngError> {
+                let logits_buf = self
+                    .tail
+                    .batch_logits()
+                    .expect("allocated batch logits scratch");
+                let x = self.core.resid[cur]
+                    .range(offset * self.hidden * 4, tile_n * self.hidden * 4)?;
+                let normed_f32 = self.core.normed.range(0, tile_n * self.hidden * 4)?;
+                let normed_q8 = self.core.normed_q8.range(0, q8(self.hidden, tile_n))?;
+                {
+                    let io = StepIo {
+                        family: self.family,
+                        ctx: &self.ctx,
+                        stream: &self.frame,
+                        weights: &self.weights,
+                        derived: None,
+                        product_q8: &self.core.product_q8,
+                        fixup: &self.core.fixup,
+                        exact: false,
+                    };
+                    let norm_weight = io.raw("output_norm.weight")?;
+                    let head_weight = io.native("output.weight")?;
+                    io.norm(
+                        tile_n,
+                        Norm {
+                            d: self.hidden,
+                            eps: self.eps,
+                            x,
+                            delta: None,
+                            weight: norm_weight.slice(0, self.hidden * 4)?,
+                        },
+                        normed_f32,
+                        normed_q8,
+                    )?;
+                    io.project(head_weight, self.core.normed_rows(), logits_buf, tile_n)?;
+                    if let Some(cap) = self.final_softcap {
+                        let lr = logits_buf.range(0, tile_n * self.vocab * 4)?;
+                        <Metal as Device>::softcap_in_place(&io, lr, tile_n * self.vocab, cap)?;
+                    }
+                }
+                self.tail.encode_row_score_batch(
+                    &mut self.frame.borrow_mut(),
+                    &selected[offset..offset + tile_n],
+                    sampler_vocab,
+                    self.vocab,
+                )
+            })();
+            if let Err(err) = step {
+                let _ = self.frame.drain();
+                return Err(err);
+            }
+            self.drain_and_check()?;
+            out.extend(self.tail.read_row_score_batch(tile_n, sampler_vocab)?);
+        }
+        Ok(out)
+    }
+
     fn run_shortlist_device(
         &mut self,
         token: u32,
@@ -2182,6 +2270,53 @@ impl TokenStepper for MetalTokenStepper {
 
     fn supports_compact_scoring(&self) -> bool {
         self.runner.vocab >= 2
+    }
+
+    fn compact_batch_size(&self) -> usize {
+        self.runner.max_chunk.max(1)
+    }
+
+    fn compact_rows_batch(
+        &mut self,
+        inputs: &[u32],
+        selected: &[u32],
+        sampler_vocab: usize,
+    ) -> Result<Option<Vec<CompactRow>>, EngError> {
+        if sampler_vocab < 2 || sampler_vocab > self.runner.vocab {
+            return Err(EngError::BadRequest(format!(
+                "score: sampler vocabulary {sampler_vocab} is outside 2..={}",
+                self.runner.vocab
+            )));
+        }
+        crate::family::step::stepper::check_compact_batch_bounds(
+            self.runner.family,
+            self.fed,
+            self.runner.cache_rows,
+            self.runner.vocab,
+            inputs,
+        )?;
+        let piece = self.compact_batch_size();
+        crate::family::step::stepper::score_compact_chunks(
+            self,
+            inputs,
+            selected,
+            sampler_vocab,
+            piece,
+            |this, tok, sel| {
+                this.compact_row(tok, sel, sampler_vocab)?.ok_or_else(|| {
+                    EngError::BadRequest("score: metal single row unavailable".to_owned())
+                })
+            },
+            |this, ic, sc| {
+                this.begin();
+                let res = this
+                    .runner
+                    .run_compact_batch_chunk(ic, sc, this.fed, sampler_vocab);
+                let rows = this.checked(res)?;
+                this.fed += ic.len();
+                Ok(rows)
+            },
+        )
     }
 
     fn compact_row(
@@ -2949,6 +3084,47 @@ mod tests {
             assert_eq!(g.token, w.token);
             assert!(float_within(g.logprob, w.logprob, 1e-5));
         }
+
+        // Batched compact_rows_batch matches serial compact_row and preserves KV/recurrent state.
+        let batch_selected: Vec<u32> = (0..prompt.len())
+            .map(|i| ((i * 7 + 3) % vocab) as u32)
+            .collect();
+        stepper.reset().expect("reset serial score ref");
+        let serial_rows: Vec<CompactRow> = prompt
+            .iter()
+            .zip(&batch_selected)
+            .map(|(&tok, &sel)| {
+                stepper
+                    .compact_row(tok, sel, vocab)
+                    .expect("serial compact_row ok")
+                    .expect("serial compact_row Some")
+            })
+            .collect();
+        let serial_next = stepper.logits(prompt[0]).expect("serial next logits");
+        stepper.reset().expect("reset batch score");
+        let batch_rows = stepper
+            .compact_rows_batch(&prompt, &batch_selected, vocab)
+            .expect("compact_rows_batch ok")
+            .expect("compact_rows_batch Some");
+        assert_eq!(batch_rows.len(), serial_rows.len());
+        assert_eq!(stepper.fed(), prompt.len());
+        for (idx, (g, w)) in batch_rows.iter().zip(&serial_rows).enumerate() {
+            assert_eq!(g.argmax, w.argmax, "batch argmax row {idx}");
+            assert_eq!(g.runner_up, w.runner_up, "batch runner_up row {idx}");
+            assert!(float_within(g.selected_logprob, w.selected_logprob, 1e-4));
+            assert!(float_within(g.entropy, w.entropy, 1e-4));
+            assert!(float_within(g.margin, w.margin, 1e-4));
+        }
+        let batch_next = stepper.logits(prompt[0]).expect("batch next logits");
+        let next_diff = batch_next
+            .iter()
+            .zip(&serial_next)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            next_diff <= 1e-3,
+            "compact_rows_batch changed subsequent decode state: max_diff={next_diff}"
+        );
 
         // Greedy next_token latches margin on token 0, then runs 8 B device argmax on tokens 1..=2.
         let mut s_ref = Sampler::new(SamplingParams::greedy(), 17);

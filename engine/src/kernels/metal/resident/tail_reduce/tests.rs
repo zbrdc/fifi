@@ -271,6 +271,152 @@ fn metal_tail_scratch_masked_shortlist_grows_and_matches_host() {
 }
 
 #[test]
+#[ignore]
+fn metal_batched_lm_head_microbenchmark() {
+    use crate::kernels::metal::resident::dense_gemv::DenseGemvShape as MetalDenseGemvShape;
+    use crate::kernels::metal::resident::gguf_matvec::{GgufMatvecCall, MetalQuantType};
+    let Ok(ctx) = MetalContext::new() else {
+        return;
+    };
+    let vocab = 248_320usize;
+    let k = 2_048usize;
+    let batch = 64usize;
+    let w_bytes = MetalQuantType::Q80
+        .weight_bytes(vocab, k)
+        .expect("weight bytes");
+    let w = ctx.allocate(w_bytes).expect("weight buf");
+    let x = ctx.allocate(batch * k * 4).expect("x buf");
+    let mut scratch = TailScratch::new(&ctx).expect("tail scratch");
+    let tile_cap = scratch
+        .ensure_row_score_batch(&ctx, vocab, batch)
+        .expect("batch scratch");
+    assert_eq!(tile_cap, batch, "64 rows fit within 64 MiB logits budget");
+    let sel: Vec<u32> = (0..batch).map(|i| (i * 17 + 1) as u32).collect();
+    let y1 = ctx.allocate(vocab * 4).expect("y1 buf");
+    let single_sel = ctx.upload(&1u32.to_le_bytes()).expect("sel1");
+    let single_out = ctx.allocate(ROW_SCORE_BYTES).expect("out1");
+
+    // Warmup both paths.
+    for _ in 0..2 {
+        let mut frame = ctx.frame();
+        frame
+            .gguf_matvec(GgufMatvecCall {
+                shape: MetalDenseGemvShape {
+                    m: 1,
+                    rows: vocab,
+                    cols: k,
+                    ld_x: k,
+                    ld_y: vocab,
+                },
+                quant: MetalQuantType::Q80,
+                w: full(&w),
+                x: x.range(0, k * 4).expect("x0"),
+                y: full(&y1),
+            })
+            .expect("warmup serial matvec");
+        frame
+            .row_score_batch_f32(
+                full(&y1),
+                full(&single_sel),
+                full(&single_out),
+                vocab,
+                vocab,
+                1,
+            )
+            .expect("warmup serial score");
+        frame.drain().expect("warmup serial drain");
+    }
+    let t0 = Instant::now();
+    for i in 0..batch {
+        let mut frame = ctx.frame();
+        frame
+            .gguf_matvec(GgufMatvecCall {
+                shape: MetalDenseGemvShape {
+                    m: 1,
+                    rows: vocab,
+                    cols: k,
+                    ld_x: k,
+                    ld_y: vocab,
+                },
+                quant: MetalQuantType::Q80,
+                w: full(&w),
+                x: x.range(i * k * 4, k * 4).expect("xi"),
+                y: full(&y1),
+            })
+            .expect("serial matvec");
+        frame
+            .row_score_batch_f32(
+                full(&y1),
+                full(&single_sel),
+                full(&single_out),
+                vocab,
+                vocab,
+                1,
+            )
+            .expect("serial score");
+        frame.drain().expect("serial drain");
+        let _ = single_out.read(0, ROW_SCORE_BYTES).expect("serial read");
+    }
+    let serial_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    // Warmup + measure batched MMA64X64 path (1 matvec + 1 row_score_batch_f32 + 1 drain).
+    for _ in 0..2 {
+        let mut frame = ctx.frame();
+        frame
+            .gguf_matvec(GgufMatvecCall {
+                shape: MetalDenseGemvShape {
+                    m: batch,
+                    rows: vocab,
+                    cols: k,
+                    ld_x: k,
+                    ld_y: vocab,
+                },
+                quant: MetalQuantType::Q80,
+                w: full(&w),
+                x: full(&x),
+                y: full(scratch.batch_logits().expect("batch logits")),
+            })
+            .expect("warmup batch matvec");
+        scratch
+            .encode_row_score_batch(&mut frame, &sel, vocab, vocab)
+            .expect("warmup batch score");
+        frame.drain().expect("warmup batch drain");
+    }
+    let iters = 5usize;
+    let t1 = Instant::now();
+    for _ in 0..iters {
+        let mut frame = ctx.frame();
+        frame
+            .gguf_matvec(GgufMatvecCall {
+                shape: MetalDenseGemvShape {
+                    m: batch,
+                    rows: vocab,
+                    cols: k,
+                    ld_x: k,
+                    ld_y: vocab,
+                },
+                quant: MetalQuantType::Q80,
+                w: full(&w),
+                x: full(&x),
+                y: full(scratch.batch_logits().expect("batch logits")),
+            })
+            .expect("batch matvec");
+        scratch
+            .encode_row_score_batch(&mut frame, &sel, vocab, vocab)
+            .expect("batch score");
+        frame.drain().expect("batch drain");
+        let _ = scratch
+            .read_row_score_batch(batch, vocab)
+            .expect("batch read");
+    }
+    let batch_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
+    println!(
+        "metal_lm_head_score q8_0 vocab={vocab} k={k} batch={batch}: serial={serial_ms:.2}ms batch={batch_ms:.2}ms speedup={:.2}x",
+        serial_ms / batch_ms
+    );
+}
+
+#[test]
 fn metal_row_score_batch_matches_host_and_rejects_invalid_inputs() {
     let Ok(ctx) = MetalContext::new() else {
         return;

@@ -33,6 +33,9 @@ const SHORTLIST_STAGE1_THREADS: usize = 128;
 const SCORE_THREADS: usize = 256;
 const MASK_THREADS: usize = 256;
 const MAX_VOCAB: usize = 1 << 30;
+/// Cap on reusable batched-scoring logits scratch (`64 MiB`): allows `64` rows at `vocab=248,320`
+/// (`60.625 MiB`), unlocking Metal `MMA64X64` (`48..` rows) on the quantized output head.
+const BATCH_LOGITS_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 fn decode_argmax_pair(bytes: &[u8; ARGMAX_RESULT_BYTES], n: usize) -> Result<u32, EngError> {
     let id = u32::from_le_bytes(bytes[0..4].try_into().expect("id word"));
@@ -432,10 +435,19 @@ impl Frame {
     }
 }
 
+struct BatchScoreScratch {
+    cap_rows: usize,
+    logits: DeviceBuffer,
+    sel: DeviceBuffer,
+    out: DeviceBuffer,
+    sel_host: Vec<u8>,
+}
+
 /// Reusable device scratch buffers for single-row Metal tail reductions (`12,604 B` base, plus
 /// lazily grown `ceil(vocab/32) * 4` B bitmask scratch for masked shortlist: `31,040 B` at
-/// `vocab = 248,320`), allowing step runners to chain `argmax`, `shortlist`, `shortlist_mass`,
-/// and `row_score_batch` into the same command buffer as the output head.
+/// `vocab = 248,320`, and lazily grown `<= 64 MiB` batched `row_score_batch` scratch), allowing
+/// step runners to chain `argmax`, `shortlist`, `shortlist_mass`, and `row_score_batch` into the
+/// same command buffer as the output head.
 pub(crate) struct TailScratch {
     argmax_parts: DeviceBuffer,
     argmax_out: DeviceBuffer,
@@ -447,6 +459,7 @@ pub(crate) struct TailScratch {
     bitmask_host: Vec<u8>,
     score_sel: DeviceBuffer,
     score_out: DeviceBuffer,
+    score_batch: Option<BatchScoreScratch>,
 }
 
 impl TailScratch {
@@ -473,6 +486,7 @@ impl TailScratch {
             bitmask_host: Vec::new(),
             score_sel: ctx.allocate(4)?,
             score_out: ctx.allocate(ROW_SCORE_BYTES)?,
+            score_batch: None,
         })
     }
 
@@ -665,6 +679,130 @@ impl TailScratch {
             .try_into()
             .expect("row score result size");
         decode_row_score(&bytes, n)
+    }
+
+    /// Ensures reusable batched `row_score_batch` scratch fits `tile_cap` rows of `vocab` f32
+    /// logits within [`BATCH_LOGITS_BUDGET_BYTES`], returning `tile_cap` (`>= 1`).
+    pub(crate) fn ensure_row_score_batch(
+        &mut self,
+        ctx: &MetalContext,
+        vocab: usize,
+        max_rows: usize,
+    ) -> Result<usize, EngError> {
+        let row_bytes = check_vocab(vocab)?;
+        if max_rows == 0 {
+            return Err(EngError::BadRequest(
+                "metal row score batch needs max_rows >= 1".to_owned(),
+            ));
+        }
+        let tile_cap = max_rows.min((BATCH_LOGITS_BUDGET_BYTES / row_bytes).max(1));
+        let logits_bytes = tile_cap
+            .checked_mul(row_bytes)
+            .ok_or_else(|| EngError::BadRequest("metal batch logits size overflows".to_owned()))?;
+        let sel_bytes = tile_cap.checked_mul(4).ok_or_else(|| {
+            EngError::BadRequest("metal batch selected size overflows".to_owned())
+        })?;
+        let out_bytes = tile_cap
+            .checked_mul(ROW_SCORE_BYTES)
+            .ok_or_else(|| EngError::BadRequest("metal batch score size overflows".to_owned()))?;
+        let reuse = self.score_batch.as_ref().is_some_and(|b| {
+            b.logits.bytes() >= logits_bytes
+                && b.sel.bytes() >= sel_bytes
+                && b.out.bytes() >= out_bytes
+        });
+        if !reuse {
+            self.score_batch = Some(BatchScoreScratch {
+                cap_rows: tile_cap,
+                logits: ctx.allocate(logits_bytes)?,
+                sel: ctx.allocate(sel_bytes)?,
+                out: ctx.allocate(out_bytes)?,
+                sel_host: Vec::with_capacity(sel_bytes),
+            });
+        } else if let Some(b) = self.score_batch.as_mut() {
+            b.cap_rows = b.cap_rows.max(tile_cap);
+        }
+        Ok(tile_cap)
+    }
+
+    pub(crate) fn batch_logits(&self) -> Option<&DeviceBuffer> {
+        self.score_batch.as_ref().map(|b| &b.logits)
+    }
+
+    /// Encodes `row_score_batch_f32` over `selected.len()` rows already projected into
+    /// [`Self::batch_logits`] with row stride `ld`. Callers must ensure no in-flight frame
+    /// references the batch scratch buffers before calling.
+    pub(crate) fn encode_row_score_batch(
+        &mut self,
+        frame: &mut Frame,
+        selected: &[u32],
+        n: usize,
+        ld: usize,
+    ) -> Result<(), EngError> {
+        let count = selected.len();
+        let row_bytes = check_vocab(n)?;
+        if count == 0 || n < 2 || ld < n {
+            return Err(EngError::BadRequest(format!(
+                "metal row score batch needs count >= 1, n >= 2, and ld ({ld}) >= n ({n})"
+            )));
+        }
+        if let Some((row, &id)) = selected
+            .iter()
+            .enumerate()
+            .find(|&(_, &id)| id as usize >= n)
+        {
+            return Err(EngError::BadRequest(format!(
+                "metal row score selected[{row}]={id} is outside 0..{n}"
+            )));
+        }
+        let batch = self.score_batch.as_mut().ok_or_else(|| {
+            EngError::BadRequest("metal row score batch scratch not initialized".to_owned())
+        })?;
+        let need_logits = (count - 1)
+            .checked_mul(ld)
+            .and_then(|v| v.checked_mul(4))
+            .and_then(|v| v.checked_add(row_bytes))
+            .ok_or_else(|| EngError::BadRequest("metal batch logits span overflows".to_owned()))?;
+        if need_logits > batch.logits.bytes()
+            || count * 4 > batch.sel.bytes()
+            || count * ROW_SCORE_BYTES > batch.out.bytes()
+        {
+            return Err(EngError::BadRequest(
+                "metal row score batch exceeds allocated scratch capacity".to_owned(),
+            ));
+        }
+        batch.sel_host.clear();
+        batch.sel_host.reserve(count * 4);
+        for &id in selected {
+            batch.sel_host.extend_from_slice(&id.to_le_bytes());
+        }
+        batch.sel.write(0, &batch.sel_host)?;
+        frame.row_score_batch_f32(
+            batch.logits.range(0, need_logits)?,
+            batch.sel.range(0, count * 4)?,
+            batch.out.range(0, count * ROW_SCORE_BYTES)?,
+            n,
+            ld,
+            count,
+        )
+    }
+
+    pub(crate) fn read_row_score_batch(
+        &self,
+        count: usize,
+        n: usize,
+    ) -> Result<Vec<CompactRow>, EngError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let batch = self.score_batch.as_ref().ok_or_else(|| {
+            EngError::BadRequest("metal row score batch scratch not initialized".to_owned())
+        })?;
+        let raw = batch.out.read(0, count * ROW_SCORE_BYTES)?;
+        raw.as_chunks::<ROW_SCORE_BYTES>()
+            .0
+            .iter()
+            .map(|slot| decode_row_score(slot, n))
+            .collect()
     }
 }
 
