@@ -749,3 +749,47 @@ fn anti_thrash_throttles_redundant_spills_behind_inflight_and_queued_prefixes() 
     assert!(tier.enqueue(held(tip_progress, Capture::Tip, Reason::Watermark, 6)));
     pump_until_idle(&mut tier);
 }
+
+#[test]
+#[ignore = "release benchmark probe for spill_picks/stop_picks radix scaling"]
+fn spill_stop_picks_scale_probe() {
+    const SHARED: usize = 4_096;
+    const STEP: usize = 4;
+    for &n in &[256usize, 512, 1_024] {
+        let keys: Vec<Vec<u32>> = (0..n)
+            .map(|i| {
+                let mut k: Vec<u32> = (0..(SHARED + (i % 64) * STEP) as u32).collect();
+                // Split into 16 independent conversation branches sharing the 4,096-token root.
+                k[SHARED - 1] = 1_000_000 + (i / 64) as u32;
+                k
+            })
+            .collect();
+        let entries: Vec<Stored<'_>> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| Stored {
+                key: k.as_slice(),
+                tip: true,
+                tenant_scope: if i % 2 == 0 {
+                    Some("tenant-a")
+                } else {
+                    Some("tenant-b")
+                },
+            })
+            .collect();
+        let t0 = std::time::Instant::now();
+        let spilled = spill_picks(&entries, n);
+        let spill_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+        let t1 = std::time::Instant::now();
+        let stopped = stop_picks(&entries);
+        let stop_ms = t1.elapsed().as_secs_f64() * 1_000.0;
+        let spill_sum: usize = spilled.iter().copied().sum();
+        let stop_sum: usize = stopped.iter().copied().sum();
+        println!(
+            "n={n} shared={SHARED} spill_len={} spill_sum={spill_sum} spill_ms={spill_ms:.3} \
+             stop_len={} stop_sum={stop_sum} stop_ms={stop_ms:.3}",
+            spilled.len(),
+            stopped.len()
+        );
+    }
+}
