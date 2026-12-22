@@ -1431,13 +1431,6 @@ impl CudaContext {
 
     /// Writes non-causal shared-prefix partials over `[0, shared_prefix_tokens)` for `call.shape.m`
     /// concurrent sequences using the paged Q8 `D=256, G=8` FA2 Tensor Core kernel (mode 4).
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "staged Tensor-Core cascade prefix host wrapper for FIFI_HONEYCOMB_CASCADE_TC"
-        )
-    )]
     pub(crate) fn attn_prefill_cascade_prefix_paged(
         &self,
         stream: &DeviceStream,

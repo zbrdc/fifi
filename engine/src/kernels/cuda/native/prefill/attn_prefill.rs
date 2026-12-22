@@ -947,13 +947,6 @@ pub(in crate::kernels::cuda) fn attn_prefill_paged_launch(
     checked(status, stage)
 }
 
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "staged Tensor-Core cascade prefix wrapper for FIFI_HONEYCOMB_CASCADE_TC"
-    )
-)]
 pub(in crate::kernels::cuda) fn attn_prefill_cascade_prefix_paged_launch(
     stream: &RawStream,
     io: AttnPrefillRaw<'_>,

@@ -69,6 +69,56 @@ pub(crate) fn is_cascade_qualified_device(cc: (u32, u32), integrated: bool) -> b
     !integrated && crate::family::session_park::is_honeycomb_gpu_cow_qualified_cc(cc)
 }
 
+/// Experimental default-off switch selecting the FA2 Tensor-Core shared-prefix cascade backend
+/// (`FIFI_HONEYCOMB_CASCADE_TC=1`: reuses `attn_prefill_cascade_prefix_paged` +
+/// `kv8_bt_cascade_suffix_combine` on qualified `D=256, G=8, HeadMajor` slabs whenever cascade
+/// attention activates; unset/`auto`/`=0` keeps the scalar `kv8_bt_cascade_decode_multi` path).
+pub(crate) const CASCADE_TC_VAR: &str = "FIFI_HONEYCOMB_CASCADE_TC";
+
+/// Default `min_keys` granularity passed to the FA2 Tensor-Core cascade prefix producer.
+#[cfg(feature = "native-cuda")]
+const CASCADE_TC_PREFIX_MIN_KEYS: usize = 32;
+
+/// Resolves `FIFI_HONEYCOMB_CASCADE_TC` via shared tri-state `env_switch`
+/// (default-off experimental until dual-GPU crossover qualification).
+pub(crate) fn cascade_tc_enabled_from_raw(raw: Option<&str>) -> Result<bool, crate::EngError> {
+    match crate::env_switch::parse_auto_or_bool(CASCADE_TC_VAR, raw)
+        .map_err(crate::EngError::BadRequest)?
+    {
+        Some(true) => Ok(true),
+        Some(false) | None => Ok(false),
+    }
+}
+
+/// Computes the single-wave prefix split count for FA2 Tensor-Core cascade decode,
+/// bounded below `row_splits` so the suffix stage always receives at least one split.
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+pub(crate) fn cascade_tc_prefix_splits(row_splits: usize, sm_count: usize, hkv: usize) -> usize {
+    let cap = (sm_count / hkv.max(1)).max(1);
+    (row_splits / 2)
+        .min(cap)
+        .clamp(1, row_splits.saturating_sub(1).max(1))
+}
+
+/// Computes the `prefix_part` scratch size (bytes) matching `kv8_bt_cascade_suffix_combine`.
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+pub(crate) fn cascade_tc_prefix_part_bytes(
+    n: usize,
+    hq: usize,
+    hkv: usize,
+    hd: usize,
+    n_prefix_splits: usize,
+) -> Option<usize> {
+    let g = hq.checked_div(hkv.max(1))?;
+    n.div_ceil(8)
+        .checked_mul(8)?
+        .checked_mul(hkv)?
+        .checked_mul(n_prefix_splits)?
+        .checked_mul(g)?
+        .checked_mul(2 + hd)?
+        .checked_mul(4)
+}
+
 /// Resolves `FIFI_HONEYCOMB_CASCADE_ATTN` via shared tri-state `env_switch`
 /// (`env_override.unwrap_or(qualified_default)`).
 pub(crate) fn cascade_attn_policy_from_raw(
@@ -408,11 +458,13 @@ mod cuda {
 
     use super::{
         ACTIVE_HOST_KV_STAGE_VAR, ACTIVE_HOST_KV_STAGE_WAVE_BLOCKS, CASCADE_ATTN_VAR,
-        CASCADE_AUTO_MIN_PREFIX_B2, CASCADE_AUTO_MIN_PREFIX_B4, COW_KV_BLOCK_TOKENS,
-        CascadeAttnPolicy, CowBlockAccounting, CowKvGeometry, active_host_kv_stage_wanted_from_env,
-        cascade_attn_policy_from_raw, common_shared_prefix_blocks_from_tables,
-        is_cascade_qualified_device, pack_staged_layer_block_payload,
-        plan_cow_pool_blocks_with_reserved, staged_layer_snapshot_bytes,
+        CASCADE_AUTO_MIN_PREFIX_B2, CASCADE_AUTO_MIN_PREFIX_B4, CASCADE_TC_PREFIX_MIN_KEYS,
+        CASCADE_TC_VAR, COW_KV_BLOCK_TOKENS, CascadeAttnPolicy, CowBlockAccounting, CowKvGeometry,
+        active_host_kv_stage_wanted_from_env, cascade_attn_policy_from_raw,
+        cascade_tc_enabled_from_raw, cascade_tc_prefix_part_bytes, cascade_tc_prefix_splits,
+        common_shared_prefix_blocks_from_tables, is_cascade_qualified_device,
+        pack_staged_layer_block_payload, plan_cow_pool_blocks_with_reserved,
+        staged_layer_snapshot_bytes,
     };
     use crate::EngError;
     use crate::family::decode_step::draw::route;
@@ -445,8 +497,9 @@ mod cuda {
         AsyncStageOwner, SnapshotSpanSink, SnapshotStage, State, try_alloc_zeroed,
     };
     use crate::kernels::cuda::prefill::attn_prefill::{
-        AttnBlockTable, AttnPrefillCall, AttnPrefillShape, CPF_ATTN_Q_TILE, CpfAttnGeometry,
-        CpfAttnSpan, CpfAttnSplit, cpf_attn_launch_plan, cpf_attn_part_bytes, kv8_slab_views,
+        AttnBlockTable, AttnPrefillCall, AttnPrefillShape, CPF_ATTN_PART_CAP, CPF_ATTN_Q_TILE,
+        CpfAttnGeometry, CpfAttnSpan, CpfAttnSplit, cpf_attn_launch_plan, cpf_attn_part_bytes,
+        kv8_slab_views,
     };
     use crate::kernels::cuda::prefill::attn_prep_chunk::{
         AttnPrepChunkCall, AttnPrepChunkShape, PrepChunkMode,
@@ -513,9 +566,14 @@ mod cuda {
         dormant_backed: bool,
         window_rows_buf: RefCell<Option<DeviceBuffer>>,
         cascade_policy: CascadeAttnPolicy,
+        cascade_tc_enabled: bool,
+        cascade_tc_supported: bool,
+        cascade_tc_sm_count: usize,
         cascade_dispatches: Cell<u64>,
+        cascade_tc_dispatches: Cell<u64>,
         cascade_shared_tokens_total: Cell<u64>,
         cascade_hbm_bytes_saved_total: Cell<u64>,
+        cascade_prefix_part: RefCell<Option<DeviceBuffer>>,
         active_host_stage: Option<Rc<RefCell<ActiveHostSnapshotStage>>>,
         /// Reusable physical-block list of the active-host stager's transient owners.
         stage_blocks_scratch: RefCell<Vec<u32>>,
@@ -526,7 +584,8 @@ mod cuda {
             let dispatches = self.cascade_dispatches.get();
             if dispatches > 0 {
                 eprintln!(
-                    "step cow: cascade_attn summary (dispatches={dispatches}, shared_tokens_total={}, hbm_bytes_saved={:.2} MiB)",
+                    "step cow: cascade_attn summary (dispatches={dispatches}, tc_dispatches={}, shared_tokens_total={}, hbm_bytes_saved={:.2} MiB)",
+                    self.cascade_tc_dispatches.get(),
                     self.cascade_shared_tokens_total.get(),
                     self.cascade_hbm_bytes_saved_total.get() as f64 / (1024.0 * 1024.0),
                 );
@@ -783,6 +842,36 @@ mod cuda {
                 }
                 CascadeAttnPolicy::Disabled => {}
             }
+            let cascade_tc_raw =
+                crate::env_switch::read_env_opt(CASCADE_TC_VAR, std::env::var(CASCADE_TC_VAR))
+                    .map_err(EngError::BadRequest)?;
+            let cascade_tc_enabled = cascade_tc_enabled_from_raw(cascade_tc_raw.as_deref())?;
+            let cascade_tc_supported = if cascade_tc_enabled
+                && geom.head_dim == 256
+                && geom.heads_q == 8 * geom.heads_kv
+            {
+                ctx.attn_prefill_q8_d256_fa2_paged_supported()
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            let cascade_tc_sm_count = ctx
+                .device_attributes_cached()
+                .ok()
+                .map_or(0, |a| a.sm_count as usize);
+            if cascade_tc_enabled {
+                eprintln!(
+                    "{family} cuda: step cow cascade_tc = {} ({CASCADE_TC_VAR}=1, supported={cascade_tc_supported}, sm={cascade_tc_sm_count}, hq={}, hkv={}, d={})",
+                    if cascade_tc_supported {
+                        "on"
+                    } else {
+                        "fallback-scalar"
+                    },
+                    geom.heads_q,
+                    geom.heads_kv,
+                    geom.head_dim,
+                );
+            }
             let pool = Rc::new(RefCell::new(gpu_pool));
             let active_host_stage = if active_host_stage_wanted {
                 let copy_stream = ctx.stream()?;
@@ -817,9 +906,14 @@ mod cuda {
                 dormant_backed,
                 window_rows_buf: RefCell::new(None),
                 cascade_policy,
+                cascade_tc_enabled,
+                cascade_tc_supported,
+                cascade_tc_sm_count,
                 cascade_dispatches: Cell::new(0),
+                cascade_tc_dispatches: Cell::new(0),
                 cascade_shared_tokens_total: Cell::new(0),
                 cascade_hbm_bytes_saved_total: Cell::new(0),
+                cascade_prefix_part: RefCell::new(None),
                 active_host_stage,
                 stage_blocks_scratch: RefCell::new(Vec::new()),
             }))
@@ -1054,6 +1148,68 @@ mod cuda {
             self.cascade_policy
         }
 
+        pub(crate) fn cascade_tc_eligible(
+            &self,
+            layout: Kv8BtSlabLayout,
+            total_blocks: usize,
+            shared_prefix_tokens: usize,
+            n: usize,
+        ) -> bool {
+            self.cascade_tc_enabled
+                && self.cascade_tc_supported
+                && self.cascade_tc_sm_count > 0
+                && layout == Kv8BtSlabLayout::HeadMajor
+                && self.geom.head_dim == 256
+                && self.geom.heads_q == 8 * self.geom.heads_kv
+                && shared_prefix_tokens >= KV8_BT_BLOCK_TOKENS
+                && shared_prefix_tokens.is_multiple_of(KV8_BT_BLOCK_TOKENS)
+                && (shared_prefix_tokens / KV8_BT_BLOCK_TOKENS) < total_blocks
+                && n <= shared_prefix_tokens
+        }
+
+        /// Lazily pre-allocates the reusable FA2 Tensor-Core prefix partial buffer outside
+        /// CUDA Graph capture when `FIFI_HONEYCOMB_CASCADE_TC=1` is active.
+        pub(crate) fn ensure_cascade_prefix_part(
+            &self,
+            ctx: &CudaContext,
+            m: usize,
+        ) -> Result<(), EngError> {
+            if !self.cascade_tc_enabled
+                || !self.cascade_tc_supported
+                || !self.cascade_policy.is_active()
+                || self.cascade_tc_sm_count == 0
+                || self.geom.head_dim != 256
+                || self.geom.heads_q != 8 * self.geom.heads_kv
+                || m < 2
+            {
+                return Ok(());
+            }
+            let n_pre_cap = (self.cascade_tc_sm_count / self.geom.heads_kv.max(1)).clamp(1, 64);
+            let Some(need) = cascade_tc_prefix_part_bytes(
+                m,
+                self.geom.heads_q,
+                self.geom.heads_kv,
+                self.geom.head_dim,
+                n_pre_cap,
+            ) else {
+                return Ok(());
+            };
+            if need > CPF_ATTN_PART_CAP {
+                return Ok(());
+            }
+            let mut guard = self.cascade_prefix_part.borrow_mut();
+            if guard.as_ref().is_none_or(|b| b.bytes() < need) {
+                *guard = Some(ctx.allocate(need)?);
+            }
+            Ok(())
+        }
+
+        pub(crate) fn record_cascade_tc_dispatch(&self, n: usize, shared_prefix_tokens: usize) {
+            self.cascade_tc_dispatches
+                .set(self.cascade_tc_dispatches.get().saturating_add(1));
+            self.record_cascade_dispatch(n, shared_prefix_tokens);
+        }
+
         pub(crate) fn common_shared_prefix_tokens(&self, parts: &[(&StepCowPart, usize)]) -> usize {
             if !self.cascade_policy.is_active() || parts.len() < 2 {
                 return 0;
@@ -1193,9 +1349,14 @@ mod cuda {
                 dormant_backed: false,
                 window_rows_buf: RefCell::new(None),
                 cascade_policy: CascadeAttnPolicy::Disabled,
+                cascade_tc_enabled: false,
+                cascade_tc_supported: false,
+                cascade_tc_sm_count: 0,
                 cascade_dispatches: Cell::new(0),
+                cascade_tc_dispatches: Cell::new(0),
                 cascade_shared_tokens_total: Cell::new(0),
                 cascade_hbm_bytes_saved_total: Cell::new(0),
+                cascade_prefix_part: RefCell::new(None),
                 active_host_stage: None,
                 stage_blocks_scratch: RefCell::new(Vec::new()),
             })
@@ -2259,7 +2420,8 @@ mod cuda {
     /// to two-stage shared-prefix cascade attention when [`StepCowPool::cascade_policy`] activates
     /// for `(n, cascade_shared_prefix)` (automatic on discrete `sm_86`/`sm_89` above the measured
     /// crossover, or explicitly opted in via `FIFI_HONEYCOMB_CASCADE_ATTN=1`) and a common physical
-    /// block prefix is present.
+    /// block prefix is present. Uses the FA2 Tensor-Core prefix producer when
+    /// `FIFI_HONEYCOMB_CASCADE_TC=1` is opted in on a supported `D=256, G=8, HeadMajor` slab.
     #[allow(clippy::too_many_arguments)]
     fn multi_row_attend_cow(
         ctx: &CudaContext,
@@ -2275,11 +2437,14 @@ mod cuda {
         part: &DeviceBuffer,
         bt_rows: &Kv8BtRows<'_>,
         cascade_shared_prefix: usize,
+        cascade_prefix_bt: Option<AttnBlockTable<'_>>,
     ) -> Result<(), EngError> {
         hadamard::rotate_qkv_rows(ctx, stream, tx, slot, n, hq, hkv, hd, query, k_rows, v_rows)?;
         let pool_rc = cow_pool.pool_rc();
         let pool_guard = pool_rc.borrow();
         let gated_proj = (!tx.uses_hadamard()).then_some(proj);
+        let pre_buf_guard = cow_pool.cascade_prefix_part.borrow();
+        let mut used_tc = false;
         let used_cascade = pool_guard.with_leased_layer_slab(ctx, stream, slot, |slab| {
             ctx.kv8_bt_append_multi(
                 stream,
@@ -2312,6 +2477,68 @@ mod cuda {
                     .cascade_policy()
                     .should_dispatch(n, cascade_shared_prefix)
             {
+                if let (Some(prefix_bt), Some(pre_buf)) =
+                    (cascade_prefix_bt, pre_buf_guard.as_ref())
+                    && cow_pool.cascade_tc_eligible(
+                        slab.shape.layout,
+                        slab.shape.total_blocks,
+                        cascade_shared_prefix,
+                        n,
+                    )
+                {
+                    let n_pre =
+                        cascade_tc_prefix_splits(row_splits, cow_pool.cascade_tc_sm_count, hkv);
+                    if let Some(pre_bytes) = cascade_tc_prefix_part_bytes(n, hq, hkv, hd, n_pre)
+                        && pre_bytes <= CPF_ATTN_PART_CAP
+                        && pre_bytes <= pre_buf.bytes()
+                    {
+                        let views = kv8_slab_views(slab)?;
+                        let pre_range = pre_buf.range(0, pre_bytes)?;
+                        ctx.attn_prefill_cascade_prefix_paged(
+                            stream,
+                            AttnPrefillCall {
+                                storage: views[0].layout.storage,
+                                kv_views: Some(views),
+                                shape: AttnPrefillShape {
+                                    p0: 0,
+                                    m: n,
+                                    n_head: hq,
+                                    n_kv_head: hkv,
+                                    head_dim: hd,
+                                    cache_rows: slab.shape.total_blocks * KV8_BT_BLOCK_TOKENS,
+                                    ld: 0,
+                                },
+                                span: CpfAttnSpan::FULL,
+                                split: CpfAttnSplit {
+                                    max_splits: n_pre,
+                                    min_keys: CASCADE_TC_PREFIX_MIN_KEYS,
+                                },
+                                q_tile: CPF_ATTN_Q_TILE,
+                                scale,
+                                q: query,
+                                proj: None,
+                                sinks: None,
+                                k_cache: views[0].payload,
+                                v_cache: views[1].payload,
+                                part: pre_range,
+                                out: attended,
+                                status: None,
+                            },
+                            prefix_bt,
+                            cascade_shared_prefix,
+                        )?;
+                        ctx.kv8_bt_cascade_suffix_combine(
+                            stream,
+                            call,
+                            cascade_shared_prefix,
+                            pre_range,
+                            n_pre,
+                            CASCADE_TC_PREFIX_MIN_KEYS,
+                        )?;
+                        used_tc = true;
+                        return Ok(true);
+                    }
+                }
                 ctx.kv8_bt_cascade_decode_multi(stream, call, cascade_shared_prefix)?;
                 Ok(true)
             } else {
@@ -2319,7 +2546,10 @@ mod cuda {
                 Ok(false)
             }
         })?;
-        if used_cascade {
+        drop(pre_buf_guard);
+        if used_tc {
+            cow_pool.record_cascade_tc_dispatch(n, cascade_shared_prefix);
+        } else if used_cascade {
             cow_pool.record_cascade_dispatch(n, cascade_shared_prefix);
         }
         hadamard::finish_attn_out(ctx, stream, tx, slot, n, hq, hd, ld, attended, proj)
@@ -2414,6 +2644,7 @@ mod cuda {
         cow_pool: Option<&StepCowPool>,
         bt_rows: Option<&Kv8BtRows<'_>>,
         cascade_shared_prefix: usize,
+        cascade_prefix_bt: Option<AttnBlockTable<'_>>,
         tx: KvTransformMeta,
         slot: usize,
         window: usize,
@@ -2457,6 +2688,7 @@ mod cuda {
                 part,
                 bt,
                 cascade_shared_prefix,
+                cascade_prefix_bt,
             )
         } else {
             hadamard::multi_row_attend(
@@ -3097,6 +3329,7 @@ mod cuda {
         pub(crate) packed_slots: Option<Vec<DeviceRange<'b>>>,
         pub(crate) cow_bt: Option<Kv8BtRows<'b>>,
         pub(crate) cascade_shared_prefix: usize,
+        pub(crate) cascade_prefix_bt: Option<AttnBlockTable<'b>>,
         pub(crate) k_rows: DeviceRange<'b>,
         pub(crate) v_rows: DeviceRange<'b>,
     }
@@ -3118,7 +3351,8 @@ mod cuda {
                 cow.ensure_writable(ctx, stream, pos, pos + 1, ns)?;
             }
         }
-        pool.ensure_window_rows_buf(ctx, m)
+        pool.ensure_window_rows_buf(ctx, m)?;
+        pool.ensure_cascade_prefix_part(ctx, m)
     }
 
     /// Ensures every part in a batched window has hot dormant KV blocks before stepping.
@@ -3357,7 +3591,7 @@ mod cuda {
             None
         };
 
-        let (cow_bt, cascade_shared_prefix) = match (cow_pool, cow_buf) {
+        let (cow_bt, cascade_shared_prefix, cascade_prefix_bt) = match (cow_pool, cow_buf) {
             (Some(pool), Some(buf)) => {
                 let items: Vec<_> = parts
                     .iter()
@@ -3374,12 +3608,22 @@ mod cuda {
                     .map(|(&(cow, _), pos)| (cow, pos))
                     .collect();
                 let shared = pool.common_shared_prefix_tokens(&pos_pairs);
+                let prefix_bt = if shared > 0 {
+                    let first = items[0].0;
+                    Some(AttnBlockTable {
+                        block_table: first.handle.device_table_range()?,
+                        max_blocks: first.handle.max_blocks(),
+                    })
+                } else {
+                    None
+                };
                 (
                     Some(pool.build_window_bt_rows(ctx, stream, buf, &items)?),
                     shared,
+                    prefix_bt,
                 )
             }
-            _ => (None, 0),
+            _ => (None, 0, None),
         };
         let kv_row_bytes = m * spec.heads_kv * spec.head_dim * 4;
         Ok(StepWindowTables {
@@ -3389,6 +3633,7 @@ mod cuda {
             packed_slots,
             cow_bt,
             cascade_shared_prefix,
+            cascade_prefix_bt,
             k_rows: k_buf.range(0, kv_row_bytes)?,
             v_rows: v_buf.range(0, kv_row_bytes)?,
         })
@@ -3952,6 +4197,30 @@ mod tests {
         assert_eq!(
             plan_cow_pool_blocks_with_reserved(exact_min - 1, keep_free, delta, 4, 4096, bpb, 16),
             0
+        );
+    }
+
+    #[test]
+    fn cascade_tc_env_switch_splits_and_part_bytes() {
+        assert!(!cascade_tc_enabled_from_raw(None).unwrap());
+        assert!(!cascade_tc_enabled_from_raw(Some("auto")).unwrap());
+        assert!(!cascade_tc_enabled_from_raw(Some("0")).unwrap());
+        assert!(!cascade_tc_enabled_from_raw(Some("off")).unwrap());
+        assert!(cascade_tc_enabled_from_raw(Some("1")).unwrap());
+        assert!(cascade_tc_enabled_from_raw(Some("true")).unwrap());
+        assert!(cascade_tc_enabled_from_raw(Some("on")).unwrap());
+        assert!(cascade_tc_enabled_from_raw(Some("maybe")).is_err());
+
+        assert_eq!(cascade_tc_prefix_splits(82, 82, 2), 41);
+        assert_eq!(cascade_tc_prefix_splits(82, 20, 2), 10);
+        assert_eq!(cascade_tc_prefix_splits(2, 82, 2), 1);
+        assert_eq!(
+            cascade_tc_prefix_part_bytes(4, 16, 2, 256, 41),
+            Some(5_415_936)
+        );
+        assert_eq!(
+            cascade_tc_prefix_part_bytes(8, 16, 2, 256, 41),
+            Some(5_415_936)
         );
     }
 

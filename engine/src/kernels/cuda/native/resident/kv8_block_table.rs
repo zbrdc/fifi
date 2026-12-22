@@ -656,13 +656,6 @@ pub(in crate::kernels::cuda) fn kv8_bt_cascade_decode_multi_launch(
     checked(status, stage)
 }
 
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "staged Tensor-Core cascade suffix+combine wrapper for FIFI_HONEYCOMB_CASCADE_TC"
-    )
-)]
 pub(in crate::kernels::cuda) fn kv8_bt_cascade_suffix_combine_launch(
     stream: &RawStream,
     call: Kv8BtDecodeMultiRaw<'_>,

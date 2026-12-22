@@ -782,13 +782,6 @@ impl CudaContext {
 
     /// Runs the private-suffix decode stage over `[shared_prefix_tokens, kv_len)` and merges
     /// FA2-layout shared-prefix partials from `prefix_part` into `call.out`.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "staged Tensor-Core cascade suffix+combine host wrapper for FIFI_HONEYCOMB_CASCADE_TC"
-        )
-    )]
     pub(crate) fn kv8_bt_cascade_suffix_combine(
         &self,
         stream: &DeviceStream,

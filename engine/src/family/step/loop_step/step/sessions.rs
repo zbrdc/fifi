@@ -356,6 +356,7 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
             step.cow_pool.as_ref(),
             self.1.cow_bt.as_ref(),
             self.1.cascade_shared_prefix,
+            self.1.cascade_prefix_bt,
             step.kv_transform,
             slot,
             window,
