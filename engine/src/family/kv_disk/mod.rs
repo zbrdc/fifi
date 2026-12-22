@@ -3424,12 +3424,17 @@ impl KvDisk {
     }
 
     pub(crate) fn has_exact_in_scope(&self, tokens: &[u32], tenant_scope: Option<&str>) -> bool {
+        self.scoped_presence(tokens, tenant_scope).1
+    }
+
+    fn scoped_presence(&self, tokens: &[u32], tenant_scope: Option<&str>) -> ([u8; 32], bool) {
         let state = self.shared.lock();
         let (namespace, _) = self.shared.scope_pair(&state, tenant_scope);
-        state
+        let published = state
             .prefix_index
             .get(&namespace)
-            .is_some_and(|trie| trie.get(tokens).is_some())
+            .is_some_and(|trie| trie.get(tokens).is_some());
+        (namespace, published)
     }
 
     /// Entries of this load.
@@ -5168,6 +5173,7 @@ impl KvDisk {
             id,
             positions,
             recycle_gen,
+            namespace,
         })
     }
 
@@ -5579,6 +5585,7 @@ pub(crate) struct WriteJob {
     id: u64,
     positions: u64,
     recycle_gen: u64,
+    namespace: [u8; 32],
 }
 
 impl WriteJob {

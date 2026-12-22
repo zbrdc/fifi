@@ -373,6 +373,23 @@ pub(crate) struct DrainOutcome {
     pub(crate) elapsed_ms: u64,
 }
 
+/// Keep the scoped key after releasing the host slot, until the writer reports.
+struct Finishing {
+    job: WriteJob,
+    key: Vec<u32>,
+    reason: Reason,
+}
+
+impl Finishing {
+    fn new(job: WriteJob, held: Held) -> Self {
+        Self {
+            job,
+            key: held.key,
+            reason: held.reason,
+        }
+    }
+}
+
 pub(crate) struct DiskTier {
     /// What the family says its engine is called in the log lines (`q36 cuda`).
     label: &'static str,
@@ -381,9 +398,7 @@ pub(crate) struct DiskTier {
     queued: Vec<Held>,
     copying: Option<Copying>,
     /// Jobs whose bytes are all handed to the writer and that have not reported yet.
-    finishing: usize,
-    /// The reason of every job that has begun and not yet reported.
-    inflight: Vec<(u64, Reason)>,
+    finishing: Vec<Finishing>,
     /// The retained slots of the pinned pool, which set the watermark.
     pub(crate) retained: usize,
     pub(crate) hit: Option<Hit>,
@@ -408,8 +423,7 @@ impl DiskTier {
             cache,
             queued: Vec::new(),
             copying: None,
-            finishing: 0,
-            inflight: Vec::new(),
+            finishing: Vec::new(),
             retained,
             hit: None,
             recent_hits: Vec::new(),
@@ -514,7 +528,6 @@ impl DiskTier {
         let mut dropped = self.queued.drain(..).count();
         if let Some(copying) = self.copying.take() {
             self.cache.abort(&copying.job);
-            self.inflight.retain(|(id, _)| *id != copying.job.id());
             dropped += 1;
         }
         if dropped > 0 {
@@ -550,8 +563,8 @@ impl DiskTier {
         // every report is already waiting: read the flag first, then the reports.
         let idle = self.cache.is_idle();
         self.poll_write_events();
-        if idle && self.copying.is_none() {
-            self.finishing = 0;
+        if idle {
+            self.finishing.clear();
         }
         let mut left = budget;
         while left > 0 {
@@ -567,7 +580,6 @@ impl DiskTier {
     fn poll_write_events(&mut self) {
         let label = self.label;
         for event in self.cache.poll() {
-            self.finishing = self.finishing.saturating_sub(1);
             match event {
                 WriteEvent::Done {
                     id,
@@ -578,7 +590,7 @@ impl DiskTier {
                 } => {
                     self.counters.saved += 1;
                     self.failures = 0;
-                    let why = take_reason(&mut self.inflight, id);
+                    let why = take_reason(&mut self.finishing, id);
                     let spilled = match why {
                         Reason::Watermark => &mut self.counters.watermark,
                         Reason::Budget => &mut self.counters.budget,
@@ -611,7 +623,12 @@ impl DiskTier {
                     }
                 }
                 WriteEvent::Failed { id, reason } => {
-                    take_reason(&mut self.inflight, id);
+                    // A failed writer can report before the last chunk was offered.
+                    if self.copying.as_ref().is_some_and(|c| c.job.id() == id) {
+                        self.copying = None;
+                    } else {
+                        take_reason(&mut self.finishing, id);
+                    }
                     self.note_failure(Instant::now());
                     eprintln!("{label}: kv disk save failed: {reason}");
                 }
@@ -671,10 +688,9 @@ impl DiskTier {
                     continue;
                 }
             };
-            self.inflight.push((job.id(), held.reason));
             self.record_evictions(held.reason, held.positions, evicted_before);
             if runs.is_empty() {
-                self.finishing += 1;
+                self.finishing.push(Finishing::new(job, held));
                 return false;
             }
             self.copying = Some(Copying {
@@ -730,14 +746,12 @@ impl DiskTier {
                         return false;
                     }
                 }
-                if done {
-                    self.copying = None;
-                    self.finishing += 1;
+                if done && let Some(copy) = self.copying.take() {
+                    self.finishing.push(Finishing::new(copy.job, copy.held));
                 }
             }
             Err(error) => {
                 self.cache.abort(&copying.job);
-                self.inflight.retain(|(id, _)| *id != copying.job.id());
                 self.counters.failed += 1;
                 eprintln!("{label}: kv disk save failed: {error:?}");
                 self.copying = None;
@@ -788,7 +802,6 @@ impl DiskTier {
             && let Some(copying) = self.copying.take()
         {
             self.cache.abort(&copying.job);
-            self.inflight.retain(|(id, _)| *id != copying.job.id());
             dropped += 1;
         }
         self.queued = tips;
@@ -928,7 +941,7 @@ impl DiskTier {
             let unwritten = self
                 .queued
                 .len()
-                .saturating_add(self.finishing)
+                .saturating_add(self.finishing.len())
                 .saturating_add(usize::from(aborted_copying))
                 .saturating_add(failed_unwritten);
             eprintln!(
@@ -1044,7 +1057,7 @@ impl DiskTier {
     }
 
     pub(crate) fn pending(&self) -> bool {
-        !self.queued.is_empty() || self.copying.is_some() || self.finishing > 0
+        !self.queued.is_empty() || self.copying.is_some() || !self.finishing.is_empty()
     }
 
     fn is_queued_or_copying_scoped(&self, key: &[u32], tenant_scope: Option<&str>) -> bool {
@@ -1062,8 +1075,15 @@ impl DiskTier {
     }
 
     pub(crate) fn has_scoped(&self, key: &[u32], tenant_scope: Option<&str>) -> bool {
-        self.is_queued_or_copying_scoped(key, tenant_scope)
-            || self.cache.has_exact_in_scope(key, tenant_scope)
+        if self.is_queued_or_copying_scoped(key, tenant_scope) {
+            return true;
+        }
+        let (namespace, published) = self.cache.scoped_presence(key, tenant_scope);
+        published
+            || self
+                .finishing
+                .iter()
+                .any(|f| f.job.namespace == namespace && f.key == key)
     }
 
     /// Whether `key` under `tenant_scope` is durably committed in the on-disk catalog (not
@@ -1468,10 +1488,10 @@ pub(crate) fn stop_timeout_note(bound: Duration) -> String {
 
 /// The reason a finished job was started for. A job whose record was dropped while it ran (a
 /// stop cancelled it) reads as the watermark, and the first such write says so.
-fn take_reason(inflight: &mut Vec<(u64, Reason)>, id: u64) -> Reason {
+fn take_reason(finishing: &mut Vec<Finishing>, id: u64) -> Reason {
     static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    match inflight.iter().position(|(job, _)| *job == id) {
-        Some(at) => inflight.remove(at).1,
+    match finishing.iter().position(|f| f.job.id() == id) {
+        Some(at) => finishing.swap_remove(at).reason,
         None => {
             if !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 eprintln!(

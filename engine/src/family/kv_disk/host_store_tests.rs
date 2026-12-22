@@ -482,12 +482,72 @@ fn an_entry_already_on_disk_is_not_prepared_again_by_the_next_save() {
     // While it is queued, a second save asks again and prepares nothing.
     disk.spill_over_budget(&Fake, &held);
     assert_eq!(PREPARES.with(|count| count.get()), 1, "queued");
+    // Hold writer commands after the last chunk leaves RAM, before publication.
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    let writer = std::mem::replace(&mut disk.tier.cache.commands, tx);
+    disk.pump_with(&Fake, usize::MAX);
+    assert_eq!(disk.tier.pending_bytes(), 0);
+    assert!(disk.pending());
+    assert!(!disk.is_durably_published_in_scope(&only, None));
+    disk.spill_over_budget(&Fake, &held);
+    disk.pump_with(&Fake, usize::MAX);
+
+    // An implicit scope follows the active namespace, not the last writer.
+    disk.set_tenant_scope(Some("other"));
+    assert!(!disk.tier.has_scoped(&only, None));
+    assert!(!disk.tier.has_scoped(&only, Some("other")));
+    disk.set_tenant_scope(None);
+    for command in rx.try_iter() {
+        writer.send(command).unwrap();
+    }
+    disk.tier.cache.commands = writer;
     pump_until_idle(&mut disk);
+    assert_eq!(disk.tier.counters.saved, 1, "one publication");
+    assert!(disk.is_durably_published_in_scope(&only, None));
     assert!(disk.tier.cache.has_exact(&only));
     // Once it is on disk, every later save leaves it alone.
     disk.spill_over_budget(&Fake, &held);
     disk.spill_over_budget(&Fake, &held);
     assert_eq!(PREPARES.with(|count| count.get()), 1, "on disk");
+}
+
+#[test]
+fn failed_writes_release_the_key_for_retry_during_copy_and_after_handoff() {
+    // The hash-first writer buffers a whole object before the first staging write.
+    let positions = 1_700;
+    let first_object = Fake::bytes_of(positions) / 3;
+    for budget in [first_object, usize::MAX] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut disk = open(dir.path(), 8);
+        let mut held = store(8);
+        let only = put(&mut held, positions, 3, SaveKind::Periodic);
+        disk.host_bytes = Some(10);
+        disk.spill_over_budget(&Fake, &held);
+        let inject = |disk: &HostStoreDisk, fail| {
+            disk.tier
+                .cache
+                .shared
+                .root
+                .set_inject_partial_write_failure(fail);
+        };
+        inject(&disk, true);
+        disk.pump_with(&Fake, budget);
+        assert_eq!(disk.tier.pending_bytes() == 0, budget == usize::MAX);
+        assert!(
+            disk.tier
+                .cache
+                .wait_idle(std::time::Duration::from_secs(30))
+        );
+        disk.pump_with(&Fake, 0);
+        assert_eq!(disk.tier.counters.failed, 1);
+        assert!(!disk.pending());
+        assert!(!disk.tier.has_scoped(&only, None));
+
+        inject(&disk, false);
+        disk.spill_over_budget(&Fake, &held);
+        pump_until_idle(&mut disk);
+        assert!(disk.is_durably_published_in_scope(&only, None));
+    }
 }
 
 #[test]
