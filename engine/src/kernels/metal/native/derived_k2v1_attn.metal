@@ -1158,8 +1158,8 @@ static inline void derived_k2v1_attn_gqa_impl(
         kr = k_packed + size_t(r) * size_t(p.k_row_words);
         vr = v_packed + size_t(r) * size_t(p.v_row_words);
       }
-    } else if (!kExactK2V1 && k_fast4 && v_fast4 && D == 256u && kDimMax == 256u && kTileG <= 4u &&
-               p.k_row_words == 32u && v_gain_word == 32u && p.v_row_words >= 33u) {
+    } else if (!kExactK2V1 && k_fast4 && v_fast4 && D == 256u && kDimMax == 256u && kTileG <= 2u &&
+               p.k_row_words == 32u && v_gain_word == 32u) {
       // Zero-shuffle full-warp fast path for uniform K4V4 at head_dim=256: all 32 lanes own one
       // full row (32 uint32 words = 128 B exact coalesced load), unpacking 8 local 4-bit nibbles
       // directly in registers with zero code simd_shuffles and a uniform scalar gain load at word 32.
@@ -1420,14 +1420,12 @@ static inline void derived_k2v1_attn_gqa_impl(
         kr = k_packed + size_t(r) * size_t(p.k_row_words);
         vr = v_packed + size_t(r) * size_t(p.v_row_words);
       }
-    } else if (!kExactK2V1 && !k_fast2 && !v_fast1 && k_warp && v_warp && kTileG <= 4u &&
-               (kDimMax <= 128u || kTileG <= 2u)) {
+    } else if (!kExactK2V1 && !k_fast2 && !v_fast1 && k_warp && v_warp && v_gain_word < kWarp &&
+               kDimMax <= 128u && kTileG <= 4u) {
       // Hoisted branch-free 4-row ILP4 fast path for variable-bit fit_bits KVQ pages (the actual
-      // production path for K4V4/K*V* models, including head_dim=256 at tile_g<=2 where gain sits
-      // at word 32): pre-unpacks meta_k/meta_v and w_k into registers once before the row loop,
-      // skips cross-word simd_shuffle on non-crossing steps, and loads 4 contiguous rows/warp with
-      // coalesced LDGs per row (K and V).
-      const bool v_gain_in_warp = v_gain_word < kWarp;
+      // production path for K4V4/K*V* models): pre-unpacks meta_k/meta_v and w_k into registers
+      // once before the row loop, skips cross-word simd_shuffle on non-crossing steps, and loads
+      // 4 contiguous rows/warp with single coalesced LDGs per row (K and V+gain).
       float wk_r[kTileG][kStepsMax];
       ushort km_lo[kStepsMax], km_hi[kStepsMax];
       uint km_sh[kStepsMax], km_rsh[kStepsMax], km_mask[kStepsMax];
@@ -1533,18 +1531,14 @@ static inline void derived_k2v1_attn_gqa_impl(
         const uint vw1 = (lane <= v_gain_word) ? vr1[lane] : 0u;
         const uint vw2 = (lane <= v_gain_word) ? vr2[lane] : 0u;
         const uint vw3 = (lane <= v_gain_word) ? vr3[lane] : 0u;
-        const float gain0 = v_gain_in_warp
-                                ? float(as_type<half>(ushort(simd_shuffle(vw0, ushort(v_gain_word)) & 0xffffu)))
-                                : float(as_type<half>(ushort(vrq[v_gain_word] & 0xffffu)));
-        const float gain1 = v_gain_in_warp
-                                ? float(as_type<half>(ushort(simd_shuffle(vw1, ushort(v_gain_word)) & 0xffffu)))
-                                : float(as_type<half>(ushort(vr1[v_gain_word] & 0xffffu)));
-        const float gain2 = v_gain_in_warp
-                                ? float(as_type<half>(ushort(simd_shuffle(vw2, ushort(v_gain_word)) & 0xffffu)))
-                                : float(as_type<half>(ushort(vr2[v_gain_word] & 0xffffu)));
-        const float gain3 = v_gain_in_warp
-                                ? float(as_type<half>(ushort(simd_shuffle(vw3, ushort(v_gain_word)) & 0xffffu)))
-                                : float(as_type<half>(ushort(vr3[v_gain_word] & 0xffffu)));
+        const float gain0 =
+            float(as_type<half>(ushort(simd_shuffle(vw0, ushort(v_gain_word)) & 0xffffu)));
+        const float gain1 =
+            float(as_type<half>(ushort(simd_shuffle(vw1, ushort(v_gain_word)) & 0xffffu)));
+        const float gain2 =
+            float(as_type<half>(ushort(simd_shuffle(vw2, ushort(v_gain_word)) & 0xffffu)));
+        const float gain3 =
+            float(as_type<half>(ushort(simd_shuffle(vw3, ushort(v_gain_word)) & 0xffffu)));
         if (!isfinite(gain0) || !isfinite(gain1) || !isfinite(gain2) || !isfinite(gain3)) {
           bad = 1;
           break;
