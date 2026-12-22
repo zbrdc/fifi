@@ -40,6 +40,9 @@ use crate::weights::{GgufLimits, GgufWeights};
 #[cfg(test)]
 pub(crate) use crate::family::qwen::recipe::model_of;
 
+/// Family-supplied parser resolving a GGUF checkpoint into its [`Model`] and [`Routing`].
+type ModelResolver = fn(&Arc<GgufWeights>) -> Result<(Model, Routing), EngError>;
+
 /// The device load of `model`: every tensor its layers name, in the blocks of the file, with dense
 /// plain-float (`F32`/`F16`/`BF16`) projections encoded to `Q8_0` blocks through the shared loader.
 #[cfg(test)]
@@ -72,7 +75,7 @@ pub(crate) fn load_card_step(
     exact_sessions: bool,
     guard: &mut SingleEngineGuard,
     geometry: PrefillGeometry,
-    resolve_model: fn(&Arc<GgufWeights>) -> Result<(Model, Routing), EngError>,
+    resolve_model: ModelResolver,
 ) -> Result<CardLoadBundle, EngError> {
     let profile_on = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
     let t_start = Instant::now();
@@ -247,7 +250,7 @@ pub(crate) fn start(
     text_identity: &crate::tokenizer::TokenizerIdentity,
     family_dir: &'static str,
     routed_arch: &'static str,
-    resolve_model: fn(&Arc<GgufWeights>) -> Result<(Model, Routing), EngError>,
+    resolve_model: ModelResolver,
 ) -> Result<(Engine, u32, bool), EngError> {
     let pooled = pools_sessions(
         Some(crate::family::seq_plan::GLOBAL_SESSION_TARGET),
@@ -315,7 +318,7 @@ pub(crate) fn start_with_sessions(
     disk: Option<DiskPlan>,
     geometry: PrefillGeometry,
     routed_arch: &'static str,
-    resolve_model: fn(&Arc<GgufWeights>) -> Result<(Model, Routing), EngError>,
+    resolve_model: ModelResolver,
 ) -> Result<(Engine, u32), EngError> {
     let yarn_override = crate::family::yarn_policy::env_scale_override()?;
     crate::family::yarn_policy::validate_routed_yarn_override(
