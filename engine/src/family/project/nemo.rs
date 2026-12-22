@@ -22,21 +22,24 @@ use super::{
 
 pub(crate) use crate::family::mem::CUDA_HOST_STAGING_RESERVE;
 
-/// Bytes of one MXFP4 expert slice in the GGUF block layout: 32 values pack into 16
-/// bytes plus one UE8M0 scale byte (17 bytes per 32-value block).
+/// Bytes of one MXFP4 expert slice in the GGUF block layout using [`GgufType::Mxfp4`] geometry.
 pub(crate) fn mxfp4_slice_bytes(
     rows: usize,
     cols: usize,
     x_len: usize,
     name: &str,
 ) -> Result<usize, EngError> {
-    if rows == 0 || cols == 0 || !cols.is_multiple_of(32) || x_len != cols {
+    let block_elems = usize::try_from(GgufType::Mxfp4.block_elems())
+        .map_err(|_| EngError::MemoryPlan("nemochonk cuda: block_elems overflow".into()))?;
+    let block_bytes = usize::try_from(GgufType::Mxfp4.block_bytes())
+        .map_err(|_| EngError::MemoryPlan("nemochonk cuda: block_bytes overflow".into()))?;
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(block_elems) || x_len != cols {
         return Err(EngError::BadRequest(format!(
             "nemochonk cuda: expert tensor {name} slice {rows}x{cols} needs {cols} inputs, got {x_len}"
         )));
     }
-    let row_bytes = (cols / 32)
-        .checked_mul(17)
+    let row_bytes = (cols / block_elems)
+        .checked_mul(block_bytes)
         .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: row overflow".into()))?;
     rows.checked_mul(row_bytes)
         .ok_or_else(|| EngError::MemoryPlan("nemochonk cuda: slice overflow".into()))
@@ -368,18 +371,6 @@ impl NemoExpertIndex {
             }
         }
     }
-}
-
-/// NemoChonk CUDA plans device and host tiers from separate budgets, so an integrated
-/// unified-memory host must refuse the CUDA path at every start boundary.
-pub(crate) fn require_discrete_cuda_host(integrated_uma: bool) -> Result<(), EngError> {
-    if integrated_uma {
-        return Err(EngError::MemoryPlan(
-            "NemoChonk CUDA requires discrete device and host memory; unified/integrated UMA hosts are refused"
-                .into(),
-        ));
-    }
-    Ok(())
 }
 
 /// Chooses which non-resident MoE layers fit the admitted host budget as pinned layers.
@@ -1070,7 +1061,9 @@ mod cuda_state {
             top_k: usize,
             state_bytes: u64,
         ) -> Result<Self, EngError> {
-            require_discrete_cuda_host(crate::family::mem::is_integrated_uma_host())?;
+            crate::family::mem::require_discrete_cuda_host(
+                crate::family::mem::is_integrated_uma_host(),
+            )?;
             if dense_names.is_empty()
                 || expert_ff == 0
                 || latent == 0

@@ -117,7 +117,7 @@ impl Step {
     ) -> Result<Self, EngError> {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if cuda {
-            crate::family::project::nemo::require_discrete_cuda_host(
+            crate::family::mem::require_discrete_cuda_host(
                 crate::family::mem::is_integrated_uma_host(),
             )?;
             let state_bytes = state_bytes_at(weights.geometry(), limit as usize);

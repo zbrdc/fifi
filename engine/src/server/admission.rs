@@ -3671,14 +3671,14 @@ mod tests {
 
     #[test]
     fn nemochonk_cuda_start_refuses_integrated_uma_host() {
-        let denied = crate::family::project::nemo::require_discrete_cuda_host(true)
+        let denied = crate::family::mem::require_discrete_cuda_host(true)
             .expect_err("integrated UMA host must refuse the CUDA start boundary");
         assert!(
             denied.describe().contains("unified/integrated UMA"),
             "{}",
             denied.describe()
         );
-        crate::family::project::nemo::require_discrete_cuda_host(false)
+        crate::family::mem::require_discrete_cuda_host(false)
             .expect("discrete host passes the CUDA start boundary");
     }
 

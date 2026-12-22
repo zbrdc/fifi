@@ -324,6 +324,18 @@ pub(crate) fn is_integrated_uma_host() -> bool {
     }
 }
 
+/// Refuses a discrete-only CUDA path on a unified/integrated UMA host because discrete tiers
+/// plan device and host budgets separately.
+pub(crate) fn require_discrete_cuda_host(integrated_uma: bool) -> Result<(), crate::EngError> {
+    if integrated_uma {
+        return Err(crate::EngError::MemoryPlan(
+            "discrete CUDA requires separate device and host memory; unified/integrated UMA hosts are refused"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// The layer index of a routed expert tensor name (`...layers.N...switch_mlp...`), which Qwen3.6
 /// and Flint checkpoints share.
 fn expert_layer(name: &str) -> Option<u32> {

@@ -109,7 +109,7 @@ pub(crate) fn start_engine(
     let limit = bounded_context(FAMILY, requested_context, trained)?;
     let cuda = cuda_enabled_for_gguf() && matches!(&backend, Backend::Gguf(_));
     if cuda {
-        crate::family::project::nemo::require_discrete_cuda_host(
+        crate::family::mem::require_discrete_cuda_host(
             crate::family::mem::is_integrated_uma_host(),
         )?;
     }
