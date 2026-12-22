@@ -263,6 +263,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_context_limit: true,
         runtime_kv_dtypes: EMPTY_SLICE,
         runtime_launchable: true,
+        kv_cache_slot: KvCacheSlot::None,
     },
     FamilyMeta {
         name: nemotron_h_moe::FAMILY,
@@ -274,7 +275,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_context_limit: true,
         runtime_kv_dtypes: EMPTY_SLICE,
         runtime_launchable: true,
-        kv_cache_slot: KvCacheSlot::None,
+        kv_cache_slot: KvCacheSlot::TopLevel(nemotron_h_moe::FAMILY),
     },
 ];
 
