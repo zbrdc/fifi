@@ -19,9 +19,9 @@
 //! around the copies) and the seconds the host spends inside `wait` are the exposed part.
 //!
 //! Sources. A pinned source is page-locked host memory the caller filled at load (the copy is
-//! one asynchronous transfer per stack, or per expert record for a subset). A file source is read
-//! in place into the slot's pinned bounce buffer on `begin` (the host is busy for the read, which
-//! the report counts in `read_seconds`) and then copied the same way.
+//! one asynchronous transfer per stack, or per coalesced expert run for a subset). A file source is
+//! read in place into the slot's pinned bounce buffer on `begin` (the host is busy for the read,
+//! which the report counts in `read_seconds`) and then copied the same way.
 
 use std::{fs::File, os::unix::fs::FileExt, sync::Arc, time::Instant};
 
@@ -46,9 +46,9 @@ fn transport_error(detail: String) -> EngError {
 pub(crate) enum StackHome {
     /// In the pinned buffer `buf` of the transport's store, from `offset`.
     Pinned { buf: usize, offset: usize },
-    /// In a model file, from `offset`. A whole-layer copy reads the extent through `direct` (a
-    /// handle opened for direct reads, several threads at once) when there is one; a subset
-    /// copy reads each record through `file`.
+    /// In a model file, from `offset`. Reads through `direct` (a handle opened for direct reads,
+    /// several threads at once) in sector-aligned extents when there is one — whole layers
+    /// directly, subsets as coalesced overlapping-sector runs; otherwise falls back to `file`.
     File {
         file: Arc<File>,
         direct: Option<Arc<File>>,
@@ -139,6 +139,72 @@ pub(crate) struct CardTransport<'a> {
     read_bytes: u64,
     stalls: Vec<StallPair>,
     spare_stalls: Vec<(TimingEvent, TimingEvent)>,
+}
+
+/// Sorts and deduplicates `experts` into contiguous `(first, count)` runs, rejecting ids
+/// `>= max_experts`.
+fn coalesce_expert_runs(
+    experts: &[u32],
+    max_experts: usize,
+) -> Result<Vec<(usize, usize)>, EngError> {
+    if experts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut sorted = Vec::with_capacity(experts.len());
+    for &expert in experts {
+        let id = expert as usize;
+        if id >= max_experts {
+            return Err(transport_error(format!(
+                "expert {id} is out of range for {max_experts} experts"
+            )));
+        }
+        sorted.push(id);
+    }
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for id in sorted {
+        if let Some(last) = runs.last_mut()
+            && last.0 + last.1 == id
+        {
+            last.1 += 1;
+        } else {
+            runs.push((id, 1));
+        }
+    }
+    Ok(runs)
+}
+
+/// Converts sorted, disjoint, in-range contiguous expert runs (as produced by
+/// [`coalesce_expert_runs`]) into sector-aligned direct-read spans
+/// `(bounce_base, file_offset, raw_bytes, span_len)`, merging strictly overlapping sectors so no
+/// physical disk sector is read twice per layer visit.
+fn merge_direct_subset_spans(
+    runs: &[(usize, usize)],
+    record: usize,
+    file_offset: u64,
+    bounce_at: usize,
+) -> Vec<(usize, u64, usize, usize)> {
+    let mut spans: Vec<(usize, u64, usize, usize)> = Vec::with_capacity(runs.len());
+    for &(first, count) in runs {
+        let rel = first * record;
+        let len = count * record;
+        let run_off = file_offset + rel as u64;
+        let (span_len, delta) = span_of(run_off, len);
+        let base = (bounce_at + rel) - delta;
+        if let Some(prev) = spans.last_mut()
+            && base < prev.0 + prev.3
+        {
+            let end = (prev.1 + prev.2 as u64).max(run_off + len as u64);
+            let merged_len = (end - prev.1) as usize;
+            let (merged_span, _) = span_of(prev.1, merged_len);
+            prev.2 = merged_len;
+            prev.3 = merged_span;
+        } else {
+            spans.push((base, run_off, len, span_len));
+        }
+    }
+    spans
 }
 
 impl<'a> CardTransport<'a> {
@@ -346,7 +412,8 @@ impl<'a> CardTransport<'a> {
         (self.read_bytes, self.read_seconds)
     }
 
-    /// Reads `span` from its file into `bounce` at `at`; returns the host seconds it took.
+    /// Reads `bytes` from `file` at `offset` directly into pinned `bounce` at `at`; returns the
+    /// host seconds it took (zero temporary heap buffer or extra memcpy).
     fn read_into(
         bounce: &mut PinnedBuf,
         at: usize,
@@ -355,15 +422,10 @@ impl<'a> CardTransport<'a> {
         bytes: usize,
     ) -> Result<f64, EngError> {
         let started = Instant::now();
-        let mut chunk = vec![0u8; bytes.min(64 << 20)];
-        let mut done = 0usize;
-        while done < bytes {
-            let take = chunk.len().min(bytes - done);
-            file.read_exact_at(&mut chunk[..take], offset + done as u64)
-                .map_err(|error| transport_error(format!("reading the model file: {error}")))?;
-            bounce.write(at + done, &chunk[..take])?;
-            done += take;
-        }
+        bounce.fill_range(at, bytes, |dst| {
+            file.read_exact_at(dst, offset)
+                .map_err(|error| transport_error(format!("reading the model file: {error}")))
+        })?;
         Ok(started.elapsed().as_secs_f64())
     }
 }
@@ -384,6 +446,10 @@ impl ExpertTransport for CardTransport<'_> {
         if slot >= self.slots.len() {
             return Err(transport_error(format!("slot {slot} does not exist")));
         }
+        let runs = match set {
+            UploadSet::Whole => None,
+            UploadSet::Subset(experts) => Some(coalesce_expert_runs(experts, self.experts)?),
+        };
         let stage_of = &self.stage_of[layer];
         let state = &mut self.slots[slot];
         if state.used_recorded {
@@ -409,20 +475,14 @@ impl ExpertTransport for CardTransport<'_> {
                 .bounce
                 .as_mut()
                 .ok_or_else(|| transport_error("a file source needs the bounce buffer".into()))?;
-            match (set, direct) {
-                (UploadSet::Whole, Some(direct)) => {
+            let plan = self.extent;
+            match (&runs, direct) {
+                (None, Some(direct)) => {
                     let (span_len, delta) = span_of(*offset, span.bytes);
                     let base = at - delta;
-                    let plan = self.extent;
                     let mut stats = None;
-                    bounce.fill(base + span_len, |host| {
-                        stats = Some(read_extent(
-                            direct,
-                            *offset,
-                            span.bytes,
-                            &mut host[base..base + span_len],
-                            plan,
-                        )?);
+                    bounce.fill_range(base, span_len, |dst| {
+                        stats = Some(read_extent(direct, *offset, span.bytes, dst, plan)?);
                         Ok(())
                     })?;
                     if let Some(stats) = stats {
@@ -430,15 +490,36 @@ impl ExpertTransport for CardTransport<'_> {
                         read_bytes += stats.bytes;
                     }
                 }
-                (UploadSet::Whole, None) => {
+                (None, None) => {
                     read_seconds += Self::read_into(bounce, at, file, *offset, span.bytes)?;
                 }
-                (UploadSet::Subset(experts), _) => {
+                (Some(runs), Some(direct)) => {
                     let record = span.bytes / self.experts;
-                    for &expert in experts {
-                        let rel = expert as usize * record;
-                        read_seconds +=
-                            Self::read_into(bounce, at + rel, file, *offset + rel as u64, record)?;
+                    for (base, run_off, run_len, span_len) in
+                        merge_direct_subset_spans(runs, record, *offset, at)
+                    {
+                        let mut stats = None;
+                        bounce.fill_range(base, span_len, |dst| {
+                            stats = Some(read_extent(direct, run_off, run_len, dst, plan)?);
+                            Ok(())
+                        })?;
+                        if let Some(stats) = stats {
+                            read_seconds += stats.seconds;
+                            read_bytes += stats.bytes;
+                        }
+                    }
+                }
+                (Some(runs), None) => {
+                    let record = span.bytes / self.experts;
+                    for &(first, count) in runs {
+                        let rel = first * record;
+                        read_seconds += Self::read_into(
+                            bounce,
+                            at + rel,
+                            file,
+                            *offset + rel as u64,
+                            count * record,
+                        )?;
                     }
                 }
             }
@@ -466,15 +547,16 @@ impl ExpertTransport for CardTransport<'_> {
                 self.ctx
                     .copy_from_pinned(&self.copy, source, base.1 + rel, target)
             };
-            match set {
-                UploadSet::Whole => {
+            match &runs {
+                None => {
                     copy_range(0, span.bytes)?;
                     bytes += span.bytes as u64;
                 }
-                UploadSet::Subset(experts) => {
-                    for &expert in experts {
-                        copy_range(expert as usize * record, record)?;
-                        bytes += record as u64;
+                Some(runs) => {
+                    for &(first, count) in runs {
+                        let len = count * record;
+                        copy_range(first * record, len)?;
+                        bytes += len as u64;
                     }
                 }
             }
@@ -547,5 +629,57 @@ impl ExpertTransport for CardTransport<'_> {
         self.compute.record(&state.used)?;
         state.used_recorded = true;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_expert_runs_sorts_dedups_merges_and_checks_bounds() {
+        assert_eq!(coalesce_expert_runs(&[], 8).unwrap(), vec![]);
+        assert_eq!(
+            coalesce_expert_runs(&[5, 2, 3, 2, 7, 4], 8).unwrap(),
+            vec![(2, 4), (7, 1)]
+        );
+        assert!(coalesce_expert_runs(&[8], 8).is_err());
+    }
+
+    #[test]
+    fn merge_direct_subset_spans_aligns_and_merges_overlapping_sectors() {
+        let sector = SECTOR as usize;
+        let file_offset = 1536u64;
+        let record = 1024usize;
+        let experts = 12usize;
+        let (_, delta) = span_of(file_offset, experts * record);
+        let bounce_at = sector + delta;
+        let bounce_bytes = (bounce_at + experts * record).next_multiple_of(sector) + sector;
+        // Experts 0 and 2 share the initial sector; expert 10 lands in a separate later sector.
+        let runs = coalesce_expert_runs(&[0, 2, 10], experts).unwrap();
+        let spans = merge_direct_subset_spans(&runs, record, file_offset, bounce_at);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].1, file_offset);
+        assert_eq!(spans[0].2, 3 * record);
+        assert_eq!(spans[1].1, file_offset + (10 * record) as u64);
+        assert_eq!(spans[1].2, record);
+        for (base, run_off, run_len, span_len) in spans {
+            assert_eq!(base % sector, 0);
+            assert!(base + span_len <= bounce_bytes);
+            assert_eq!(
+                (bounce_at + (run_off - file_offset) as usize) - base,
+                (run_off % sector as u64) as usize
+            );
+            let (want_span, _) = span_of(run_off, run_len);
+            assert_eq!(span_len, want_span);
+        }
+        // `base == 0` when `bounce_at == delta`, and a run ending at the final expert fits cleanly.
+        let tail_runs = coalesce_expert_runs(&[11], experts).unwrap();
+        let tail_spans = merge_direct_subset_spans(&tail_runs, record, file_offset, delta);
+        assert_eq!(tail_spans.len(), 1);
+        let first_runs = coalesce_expert_runs(&[0], experts).unwrap();
+        let first_spans = merge_direct_subset_spans(&first_runs, record, file_offset, delta);
+        assert_eq!(first_spans[0].0, 0);
+        assert!(tail_spans[0].0 + tail_spans[0].3 <= bounce_bytes);
     }
 }
