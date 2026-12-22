@@ -1029,8 +1029,8 @@ fn fused_shortlist_with_mass_matches_unfused_and_edge_cases() {
         .collect();
     check_case("tie_storm_masked_k20", K, &ties, Some(&tie_mask), 1.0);
     let mut spike = vec![-2.0_f32; 32_768];
-    for i in 0..spike.len() {
-        spike[i] = -10.0 + (i % 17) as f32 * 0.25;
+    for (i, slot) in spike.iter_mut().enumerate() {
+        *slot = -10.0 + (i % 17) as f32 * 0.25;
     }
     spike[32_000] = 6.5;
     check_case("single_tile_spike_hi_t", K, &spike, None, 0.05);
