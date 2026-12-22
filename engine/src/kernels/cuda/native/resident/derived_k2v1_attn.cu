@@ -1086,8 +1086,10 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                     }
                 }
             } else if (k_warp) {
-                const uint32_t kw0 = (lane < a.k_row_words) ? kr0[lane] : 0u;
-                const uint32_t kw1 = (lane < a.k_row_words) ? kr1[lane] : 0u;
+                const uint32_t kw0 =
+                    (lane < a.k_row_words) ? ld_u32_stream(kr0 + lane, a.l2_evict_first) : 0u;
+                const uint32_t kw1 =
+                    (lane < a.k_row_words) ? ld_u32_stream(kr1 + lane, a.l2_evict_first) : 0u;
                 for (int s = 0; s < k_steps; ++s) {
                     const int c = s * kWarp + lane;
                     const uint32_t km = meta_k[c];
@@ -1162,8 +1164,10 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
             }
             if (bad) break;
             if (v_fast1 && v_warp) {
-                const uint32_t vw0 = (lane < v_gain_word) ? vr0[lane] : 0u;
-                const uint32_t vw1 = (lane < v_gain_word) ? vr1[lane] : 0u;
+                const uint32_t vw0 =
+                    (lane < v_gain_word) ? ld_u32_stream(vr0 + lane, a.l2_evict_first) : 0u;
+                const uint32_t vw1 =
+                    (lane < v_gain_word) ? ld_u32_stream(vr1 + lane, a.l2_evict_first) : 0u;
 #pragma unroll
                 for (int s = 0; s < kStepsMax; ++s) {
                     if (s < steps) {
@@ -1225,8 +1229,10 @@ derived_k2v1_attn_gqa_k(GqaArgs a) {
                     }
                 }
             } else if (v_warp) {
-                const uint32_t vw0 = (lane < v_gain_word) ? vr0[lane] : 0u;
-                const uint32_t vw1 = (lane < v_gain_word) ? vr1[lane] : 0u;
+                const uint32_t vw0 =
+                    (lane < v_gain_word) ? ld_u32_stream(vr0 + lane, a.l2_evict_first) : 0u;
+                const uint32_t vw1 =
+                    (lane < v_gain_word) ? ld_u32_stream(vr1 + lane, a.l2_evict_first) : 0u;
 #pragma unroll
                 for (int s = 0; s < kStepsMax; ++s) {
                     if (s < v_steps) {
