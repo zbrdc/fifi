@@ -451,10 +451,8 @@ mod tests {
             routed_gemm_q_type_for(true, Some(GemmQType::Iq2S), true, 513, 2, 2048, 1 << 30),
             None
         );
-        // Dequantizing-only formats have no gemm_q prefill mapping.
-        for dq_only in [QuantType::Q2K] {
-            assert_eq!(GemmQType::of_prefill(dq_only), None, "{dq_only:?}");
-        }
+        // Dequantizing-only format has no gemm_q prefill mapping.
+        assert_eq!(GemmQType::of_prefill(QuantType::Q2K), None, "Q2K");
     }
 
     struct Lcg(u64);
