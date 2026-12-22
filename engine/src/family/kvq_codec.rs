@@ -506,7 +506,7 @@ pub(crate) fn fit_bits(t: &mut Table, avg_bits: f32) {
 /// Uniform bit allocation (`avg_bits` rounded and clamped to `0..=8`) and Gaussian step per
 /// component.
 pub(crate) fn fit_bits_uniform(t: &mut Table, avg_bits: f32) {
-    let b = avg_bits.round().clamp(0.0, 8.0) as u8;
+    let b = avg_bits.round_ties_even().clamp(0.0, 8.0) as u8;
     t.bits = vec![b; t.n];
     t.step = (0..t.n)
         .map(|c| GAUSS_STEP[b as usize] * t.sigma[c])
@@ -1352,6 +1352,10 @@ mod tests {
         fit_bits_uniform(&mut t, 4.0);
         assert_eq!(t.bits, vec![4; 8]);
         assert!((t.step[0] - GAUSS_STEP[4] * 10.0).abs() < 1e-6);
+        fit_bits_uniform(&mut t, 2.5);
+        assert_eq!(t.bits, vec![2; 8]);
+        fit_bits_uniform(&mut t, 3.5);
+        assert_eq!(t.bits, vec![4; 8]);
         fit_bits_uniform(&mut t, 12.0);
         assert_eq!(t.bits, vec![8; 8]);
         fit_bits_uniform(&mut t, -1.0);
