@@ -59,8 +59,6 @@ use crate::kernels::vmm_core::VmmSwitchConfig;
 
 use crate::family::flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec};
 use crate::family::muse_glimmer::{ARCH as MUSE_GLIMMER_ARCH, MuseGlimmerGgufSpec};
-use crate::family::qwen::recipe::{Blocks, Model};
-use crate::family::qwen::sensenova::LoopPlan;
 use crate::family::step::cow_kv::{
     StepCowAttend, StepCowPart, StepCowPool, after_decode_cow_dormant_opt, bind_step_gguf_identity,
     cow_cap_ceiling, ensure_cow_writable_opt, open_step_state_cow_or_dormant,
@@ -74,6 +72,7 @@ use crate::family::step::dormant_exec::{
 use crate::family::step::dormant_exec::{DormantStepReport, step_bytes_per_position};
 use crate::family::step::loop_shape::{LoopShape, RopePlan, yarn_inv_freq};
 use crate::family::step::moe;
+use crate::family::step::trunk_recipe::{Blocks, Model, Visit, layers};
 use crate::family::yarn_policy::YarnPolicy;
 
 mod prefill;
@@ -326,11 +325,11 @@ fn attn_row(shape: &LoopShape) -> usize {
     attn_row_for(shape, true)
 }
 
-/// The looped model of the lineage: the visits of `plan` over dense blocks with fused delta
+/// The looped model of the lineage: `visits` over dense blocks with fused delta
 /// inputs.
 pub(crate) fn looped(
     shape: &LoopShape,
-    plan: &LoopPlan,
+    visits: Vec<Visit>,
     rope: &RopePlan,
     identity: crate::family::kv_format::policy::CheckpointIdentity,
 ) -> Model {
@@ -338,7 +337,7 @@ pub(crate) fn looped(
         family: "sensenova",
         identity,
         shape: *shape,
-        visits: plan.visits(),
+        visits,
         blocks: Blocks {
             split_delta_inputs: false,
             experts: false,
@@ -374,7 +373,7 @@ pub(crate) struct StepSpec {
 impl StepSpec {
     fn from_qwen(model: &Model, routing: Routing, q8_kv: bool) -> Result<Self, EngError> {
         let (shape, rope, family) = (&model.shape, &model.rope, model.family);
-        let (layers, _) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
+        let (layers, _) = layers(&model.visits, model.blocks);
         let row_splits = if q8_kv {
             crate::kernels::cuda::resident::attn_decode::AttnSplit::Q8.max_splits
         } else {
@@ -608,7 +607,7 @@ impl<'a> LoopStep<'a> {
         model: &Model,
         request: crate::family::kv_format::policy::KvStepRequest,
     ) -> Result<crate::family::kv_format::policy::KvPrecisionResolution, EngError> {
-        let (_, slots) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
+        let (_, slots) = layers(&model.visits, model.blocks);
         crate::family::kv_format::policy::step_kv_resolution(
             "step.kv_precision",
             &model.shape,
@@ -1018,7 +1017,7 @@ impl<'a> LoopStep<'a> {
 
     pub(crate) fn plan_spec(model: &Model, q8: bool) -> Result<StepPlanSpec, EngError> {
         let (s, r) = (&model.shape, &model.rope);
-        let (layers, sl) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
+        let (layers, sl) = layers(&model.visits, model.blocks);
         let oc = r.original_context;
         let rp = (r.dims, r.sections, r.freq_base, r.factor, oc);
         let rec = s.delta_value_heads * s.delta_key_dim * s.delta_value_dim;

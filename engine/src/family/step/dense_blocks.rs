@@ -1298,7 +1298,7 @@ mod native_cuda_tests {
         let weights = LoopWeights::open(file.clone()).unwrap();
         let model = looped(
             weights.shape(),
-            weights.plan(),
+            weights.plan().visits(),
             weights.rope(),
             crate::family::kv_format::policy::CheckpointIdentity::fixture(),
         );
@@ -1391,7 +1391,7 @@ mod native_cuda_tests {
         let weights = LoopWeights::open(file.clone()).unwrap();
         let model = looped(
             weights.shape(),
-            weights.plan(),
+            weights.plan().visits(),
             weights.rope(),
             crate::family::kv_format::policy::CheckpointIdentity::fixture(),
         );

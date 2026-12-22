@@ -3,7 +3,7 @@
 
 use crate::EngError;
 use crate::family::step::loop_shape::{LoopShape, RopePlan};
-#[cfg(any(test, feature = "native-cuda"))]
+#[cfg(test)]
 pub(crate) use crate::family::step::trunk_recipe::layers;
 pub(crate) use crate::family::step::trunk_recipe::{Blocks, Model, every_nth_attends};
 use crate::weights::{GgufHeader, MetaValue};

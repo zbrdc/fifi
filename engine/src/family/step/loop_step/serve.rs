@@ -61,7 +61,7 @@ pub(crate) fn model_of(file: &Arc<GgufWeights>) -> Result<(Model, Routing), EngE
     let host = crate::family::qwen::sensenova::weights::LoopWeights::open(Arc::clone(file))?;
     let identity = crate::family::kv_format::policy::checkpoint_identity(file.header())?;
     Ok((
-        looped(host.shape(), host.plan(), host.rope(), identity),
+        looped(host.shape(), host.plan().visits(), host.rope(), identity),
         host.plan().routing(),
     ))
 }

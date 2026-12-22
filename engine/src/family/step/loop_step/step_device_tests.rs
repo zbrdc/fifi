@@ -109,7 +109,7 @@ fn open_rig(what: &str) -> Option<Rig> {
     let ctx = Rc::new(CudaContext::new().unwrap());
     let model = looped(
         weights.shape(),
-        weights.plan(),
+        weights.plan().visits(),
         weights.rope(),
         crate::family::kv_format::policy::CheckpointIdentity::fixture(),
     );
@@ -148,7 +148,7 @@ fn open_card<'a>(
 ) -> LoopStep<'a> {
     let model = super::step::looped(
         weights.shape(),
-        weights.plan(),
+        weights.plan().visits(),
         weights.rope(),
         crate::family::kv_format::policy::CheckpointIdentity::fixture(),
     );
@@ -3185,7 +3185,7 @@ fn the_served_stepper_matches_the_direct_walk_and_resets_to_a_fresh_card() {
     let step = open_card(&ctx, loaded, &weights, CACHE_ROWS);
     let model = looped(
         stepper_host.shape(),
-        stepper_host.plan(),
+        stepper_host.plan().visits(),
         stepper_host.rope(),
         crate::family::kv_format::policy::CheckpointIdentity::fixture(),
     );
