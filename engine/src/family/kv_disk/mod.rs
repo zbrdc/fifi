@@ -518,6 +518,8 @@ enum Command {
     Data {
         id: u64,
         bytes: Vec<u8>,
+        len: usize,
+        recycle_gen: u64,
     },
     Abort {
         id: u64,
@@ -902,6 +904,64 @@ struct Shared {
     /// Lazy bounded extra read rings for solo full-pool restores (`<= 64.03 MiB` Apple,
     /// `<= 32.02 MiB` Linux `btrfs` or healthy measured `>= 2.5 GB/s` NVMe, `0` elsewhere).
     extra_read_rings: Mutex<ExtraReadRingPool>,
+    /// Bounded namespace-isolated `CHUNK_BYTES` write-chunk recycle pool (`<= 32 MiB`, zero
+    /// cross-tenant reuse via `gen` invalidation on namespace change).
+    write_recycle: Mutex<WriteChunkRecyclePool>,
+}
+
+const WRITE_RECYCLE_MAX_BUFS: usize = 4;
+
+#[derive(Default)]
+struct WriteChunkRecyclePool {
+    epoch: u64,
+    last_namespace: Option<[u8; 32]>,
+    free: Vec<Vec<u8>>,
+}
+
+impl WriteChunkRecyclePool {
+    fn prepare_namespace(&mut self, namespace: [u8; 32]) -> u64 {
+        if self.last_namespace != Some(namespace) {
+            self.free.clear();
+            self.epoch = self.epoch.wrapping_add(1).max(1);
+            self.last_namespace = Some(namespace);
+        }
+        self.epoch
+    }
+
+    fn pop(&mut self, epoch: u64) -> Option<Vec<u8>> {
+        (epoch != 0 && self.epoch == epoch)
+            .then(|| self.free.pop())
+            .flatten()
+    }
+
+    fn push(&mut self, epoch: u64, buf: Vec<u8>) {
+        if epoch != 0
+            && self.epoch == epoch
+            && buf.len() == CHUNK_BYTES
+            && buf.capacity() == CHUNK_BYTES
+            && self.free.len() < WRITE_RECYCLE_MAX_BUFS
+        {
+            self.free.push(buf);
+        }
+    }
+}
+
+fn recycle_write_buf(pool: &Mutex<WriteChunkRecyclePool>, epoch: u64, buf: Vec<u8>) {
+    if epoch == 0 || buf.len() != CHUNK_BYTES || buf.capacity() != CHUNK_BYTES {
+        return;
+    }
+    pool.lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .push(epoch, buf);
+}
+
+fn recycle_write_arc(pool: &Mutex<WriteChunkRecyclePool>, epoch: u64, buf: Arc<Vec<u8>>) {
+    if epoch == 0 {
+        return;
+    }
+    if let Ok(vec) = Arc::try_unwrap(buf) {
+        recycle_write_buf(pool, epoch, vec);
+    }
 }
 
 #[derive(Default)]
@@ -2654,6 +2714,7 @@ impl KvDisk {
             read_max_workers: AtomicUsize::new(read_max_workers),
             state: Mutex::new(state),
             extra_read_rings: Mutex::new(ExtraReadRingPool::default()),
+            write_recycle: Mutex::new(WriteChunkRecyclePool::default()),
         });
         // A quota below what the directory already holds (the disk filled up since, or the
         // operator lowered it) removes the least recently used entries now, so the bytes never
@@ -4940,6 +5001,12 @@ impl KvDisk {
         self.next_id += 1;
         let id = self.next_id;
         let positions = spec.positions();
+        let recycle_gen = self
+            .shared
+            .write_recycle
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .prepare_namespace(namespace);
         if self
             .commands
             .send(Command::Begin {
@@ -4961,12 +5028,64 @@ impl KvDisk {
             self.shared.sync_budget_usage(&mut state);
             return Err(WriteSkip::WriterDown);
         }
-        Ok(WriteJob { id, positions })
+        Ok(WriteJob {
+            id,
+            positions,
+            recycle_gen,
+        })
+    }
+
+    /// Acquires a `CHUNK_BYTES` write buffer from the namespace-scoped recycle pool (zero page
+    /// faults and zero re-zeroing because `copy_chunk` overwrites `0..chunk_len`), falling back
+    /// to `alloc_zeroed_bytes` on pool miss.
+    pub(crate) fn take_write_chunk(
+        &self,
+        job: &WriteJob,
+        chunk_len: usize,
+    ) -> Result<Vec<u8>, EngError> {
+        if chunk_len == 0 {
+            return Ok(Vec::new());
+        }
+        if chunk_len <= CHUNK_BYTES
+            && let Some(buf) = self
+                .shared
+                .write_recycle
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .pop(job.recycle_gen)
+        {
+            return Ok(buf);
+        }
+        alloc_zeroed_bytes("kv disk chunk", chunk_len)
+    }
+
+    /// Returns an unsent pooled `CHUNK_BYTES` buffer (e.g. after `Push::Full`).
+    pub(crate) fn return_write_chunk(&self, job: &WriteJob, buf: Vec<u8>) {
+        recycle_write_buf(&self.shared.write_recycle, job.recycle_gen, buf);
     }
 
     /// Offers one chunk of the entry's bytes (objects back to back) to the writer.
     pub(crate) fn push(&self, job: &WriteJob, bytes: Vec<u8>) -> Push {
-        match self.commands.try_send(Command::Data { id: job.id, bytes }) {
+        let len = bytes.len();
+        self.push_chunk(job, bytes, len)
+    }
+
+    /// Offers the leading `len` valid bytes of `bytes` to the writer, recycling `bytes` on
+    /// completion when it came from this job's namespace-scoped `CHUNK_BYTES` pool.
+    pub(crate) fn push_chunk(&self, job: &WriteJob, bytes: Vec<u8>, len: usize) -> Push {
+        debug_assert!(len <= bytes.len());
+        let len = len.min(bytes.len());
+        let recycle_gen = if bytes.len() == CHUNK_BYTES && bytes.capacity() == CHUNK_BYTES {
+            job.recycle_gen
+        } else {
+            0
+        };
+        match self.commands.try_send(Command::Data {
+            id: job.id,
+            bytes,
+            len,
+            recycle_gen,
+        }) {
             Ok(()) => Push::Sent,
             Err(TrySendError::Full(Command::Data { bytes, .. })) => Push::Full(bytes),
             Err(_) => Push::Dead,
@@ -5324,6 +5443,7 @@ fn read_objects(
 pub(crate) struct WriteJob {
     id: u64,
     positions: u64,
+    recycle_gen: u64,
 }
 
 impl WriteJob {
@@ -5413,6 +5533,7 @@ enum FinishTask {
         buf: Arc<Vec<u8>>,
         range: std::ops::Range<usize>,
         size: u64,
+        recycle_gen: u64,
     },
 }
 
@@ -5453,12 +5574,14 @@ fn run_finish_task(shared: &Shared, task: FinishTask) -> FinishMsg {
             buf,
             range,
             size,
+            recycle_gen,
         } => {
             let slice = &buf[range];
             let sha = crate::digest::sha256_bytes(slice);
             let crc = disk_store::crc32c(slice);
             // `try_dedup_verified_live` already pins the object under `shared.lock()`.
             if let Some(dep) = try_dedup_verified_live(shared, sha, crc, size) {
+                recycle_write_arc(&shared.write_recycle, recycle_gen, buf);
                 return (index, Ok((dep, false)));
             }
             let res = (|| {
@@ -5469,6 +5592,7 @@ fn run_finish_task(shared: &Shared, task: FinishTask) -> FinishMsg {
                 }
                 finish_and_record_writer(shared, writer)
             })();
+            recycle_write_arc(&shared.write_recycle, recycle_gen, buf);
             (index, res)
         }
     }
@@ -5873,6 +5997,7 @@ fn submit_hash_first_object(
     buf: &Arc<Vec<u8>>,
     range: std::ops::Range<usize>,
     size: u64,
+    recycle_gen: u64,
 ) -> Result<(), String> {
     // Dispatch hash + live dedup + conditional write across `FinishPool` on multi-object saves so
     // duplicate and cold striped saves scale past the single-core SHA-256 ceiling.
@@ -5887,6 +6012,7 @@ fn submit_hash_first_object(
                 buf: Arc::clone(buf),
                 range,
                 size,
+                recycle_gen,
             },
         );
     }
@@ -6097,15 +6223,21 @@ fn writer_loop(shared: &Arc<Shared>, commands: &Receiver<Command>, events: &Send
                     &mut finisher,
                 );
             }
-            Command::Data { id, bytes } => {
+            Command::Data {
+                id,
+                bytes,
+                len,
+                recycle_gen,
+            } => {
                 let Some(mut job) = current.take_if(|job| job.id == id) else {
+                    recycle_write_buf(&shared.write_recycle, recycle_gen, bytes);
                     continue;
                 };
                 let bytes = Arc::new(bytes);
                 match feed(
                     shared,
                     &mut job,
-                    Some(&bytes),
+                    Some((&bytes, len, recycle_gen)),
                     &mut finisher,
                     &mut verify_pool,
                     &mut verify_pool_failed,
@@ -6117,6 +6249,7 @@ fn writer_loop(shared: &Arc<Shared>, commands: &Receiver<Command>, events: &Send
                         release(shared, job, &mut finisher);
                     }
                 }
+                recycle_write_arc(&shared.write_recycle, recycle_gen, bytes);
             }
         }
     }
@@ -6180,7 +6313,7 @@ fn release(shared: &Shared, mut job: Current, finisher: &mut Option<FinishPool>)
 fn feed(
     shared: &Arc<Shared>,
     job: &mut Current,
-    bytes: Option<&Arc<Vec<u8>>>,
+    data: Option<(&Arc<Vec<u8>>, usize, u64)>,
     finisher: &mut Option<FinishPool>,
     verify_pool: &mut Option<disk_store::WriteVerifyPool>,
     verify_pool_failed: &mut bool,
@@ -6197,7 +6330,9 @@ fn feed(
         &job.spec.reused_objects,
         shared.finish_max_workers,
     );
-    let total_len = bytes.map_or(0, |b| b.len());
+    let (bytes, total_len, recycle_gen) = data.map_or((None, 0, 0), |(b, len, epoch)| {
+        (Some(b), len.min(b.len()), epoch)
+    });
     let mut offset = 0usize;
     while offset < total_len {
         let buf = bytes.expect("non-empty bytes buffer exists");
@@ -6226,6 +6361,7 @@ fn feed(
                     buf,
                     offset..offset + take,
                     size,
+                    recycle_gen,
                 )?;
                 job.next_obj += 1;
                 offset += take;
@@ -6260,6 +6396,7 @@ fn feed(
                         &obj_arc,
                         0..obj_len,
                         size,
+                        0,
                     )?;
                     job.next_obj += 1;
                     advance_reused(job);

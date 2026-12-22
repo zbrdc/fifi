@@ -685,14 +685,14 @@ impl DiskTier {
             let Some(copying) = self.copying.as_mut() else {
                 return;
             };
-            match copy_chunk(copying, left.min(CHUNK_BYTES)) {
-                Ok((chunk, done)) => {
-                    let sent = chunk.len();
-                    match self.cache.push(&copying.job, chunk) {
+            match copy_chunk(&self.cache, copying, left.min(CHUNK_BYTES)) {
+                Ok((chunk, sent, done)) => {
+                    match self.cache.push_chunk(&copying.job, chunk, sent) {
                         Push::Sent => left = left.saturating_sub(sent.max(1)),
                         Push::Full(back) => {
-                            // Put the cursor back: the writer is behind, try again later.
-                            rewind(copying, back.len());
+                            // Put the cursor back and return the pooled buffer for reuse.
+                            self.cache.return_write_chunk(&copying.job, back);
+                            rewind(copying, sent);
                             return;
                         }
                         Push::Dead => {
@@ -1465,9 +1465,13 @@ impl Counters {
     }
 }
 
-/// Reads the next chunk of at most `max` bytes from the held slot. The second value is true once
-/// the last byte of the entry has been read.
-fn copy_chunk(copying: &mut Copying, max: usize) -> Result<(Vec<u8>, bool), EngError> {
+/// Reads the next chunk of at most `max` bytes from the held slot into a namespace-scoped
+/// recycled `CHUNK_BYTES` buffer when available. Returns `(buffer, valid_len, done)`.
+fn copy_chunk(
+    cache: &KvDisk,
+    copying: &mut Copying,
+    max: usize,
+) -> Result<(Vec<u8>, usize, bool), EngError> {
     let mut chunk_len = 0usize;
     let mut at = copying.at;
     let mut within = copying.within;
@@ -1481,7 +1485,7 @@ fn copy_chunk(copying: &mut Copying, max: usize) -> Result<(Vec<u8>, bool), EngE
             within = 0;
         }
     }
-    let mut out = super::alloc_zeroed_bytes("kv disk chunk", chunk_len)?;
+    let mut out = cache.take_write_chunk(&copying.job, chunk_len)?;
     let mut from = 0usize;
     let slot = &copying.held.slot;
     while from < chunk_len {
@@ -1499,7 +1503,7 @@ fn copy_chunk(copying: &mut Copying, max: usize) -> Result<(Vec<u8>, bool), EngE
         copying.at += 1;
         copying.within = 0;
     }
-    Ok((out, copying.at == copying.runs.len()))
+    Ok((out, chunk_len, copying.at == copying.runs.len()))
 }
 
 /// Moves the cursor back by `bytes`, undoing a chunk the writer did not take.

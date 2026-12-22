@@ -4427,9 +4427,13 @@ fn group_commit_batches_four_entries_into_one_sync_pair_handles_tip_abort_and_ro
                 reservation,
             })
             .unwrap();
+            let bytes = parts.concat();
+            let len = bytes.len();
             tx.send(Command::Data {
                 id,
-                bytes: parts.concat(),
+                bytes,
+                len,
+                recycle_gen: 0,
             })
             .unwrap();
         };
@@ -4911,9 +4915,13 @@ fn aborted_writer_with_sibling_dedup_still_syncs_objects() {
                     reservation: None,
                 })
                 .unwrap();
+                let bytes = parts[0].clone();
+                let len = bytes.len();
                 tx.send(Command::Data {
                     id,
-                    bytes: parts[0].clone(),
+                    bytes,
+                    len,
+                    recycle_gen: 0,
                 })
                 .unwrap();
             };
@@ -5649,6 +5657,29 @@ fn warm_crc_live_stamp_guards_fallback_and_catches_bit_flip() {
             );
         }
     });
+
+    // Namespace-scoped write-chunk recycle pool: same-namespace pointer reuse, cap at
+    // WRITE_RECYCLE_MAX_BUFS, and strict invalidation across namespace/tenant switches.
+    let mut pool = WriteChunkRecyclePool::default();
+    let g1 = pool.prepare_namespace([1u8; 32]);
+    assert_ne!(g1, 0);
+    let buf_a = alloc_zeroed_bytes("test write chunk a", CHUNK_BYTES).unwrap();
+    let ptr_a = buf_a.as_ptr();
+    pool.push(g1, buf_a);
+    let popped = pool.pop(g1).expect("same namespace must reuse chunk");
+    assert_eq!(popped.as_ptr(), ptr_a);
+    pool.push(g1, popped);
+    let g2 = pool.prepare_namespace([2u8; 32]);
+    assert_ne!(g2, g1);
+    assert!(pool.pop(g2).is_none(), "namespace change must clear pool");
+    let stale = alloc_zeroed_bytes("test stale chunk", CHUNK_BYTES).unwrap();
+    pool.push(g1, stale);
+    assert!(pool.pop(g2).is_none(), "stale generation must be dropped");
+    for _ in 0..=WRITE_RECYCLE_MAX_BUFS {
+        let b = alloc_zeroed_bytes("test cap chunk", CHUNK_BYTES).unwrap();
+        pool.push(g2, b);
+    }
+    assert_eq!(pool.free.len(), WRITE_RECYCLE_MAX_BUFS);
 }
 
 #[cfg(unix)]
