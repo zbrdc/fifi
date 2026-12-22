@@ -621,6 +621,10 @@ struct State {
     objects_dirty: bool,
     /// Reference counts of manifest SHAs present in live `records`.
     record_shas: std::collections::HashMap<[u8; 32], usize>,
+    /// Live record indices ordered by `(last_use, idx)` for `O(1)` unfenced LRU eviction.
+    lru_order: std::collections::BTreeSet<(u64, usize)>,
+    /// Live record indices keyed by manifest SHA for `O(1)` lookup and stale-tip pruning.
+    sha_indices: std::collections::HashMap<[u8; 32], Vec<usize>>,
     /// Per-namespace compressed radix trie indexing live `Record::tokens` to `(sha, capture)` for
     /// `O(match_len)` exact, prefix, longest-prefix, and longest-common-prefix lookups.
     prefix_index:
@@ -665,6 +669,31 @@ impl State {
         }
     }
 
+    fn index_record_pos(
+        lru_order: &mut std::collections::BTreeSet<(u64, usize)>,
+        sha_indices: &mut std::collections::HashMap<[u8; 32], Vec<usize>>,
+        idx: usize,
+        record: &Record,
+    ) {
+        lru_order.insert((record.last_use, idx));
+        sha_indices.entry(record.sha.0).or_default().push(idx);
+    }
+
+    fn remove_sha_index(
+        sha_indices: &mut std::collections::HashMap<[u8; 32], Vec<usize>>,
+        sha: &[u8; 32],
+        idx: usize,
+    ) {
+        if let std::collections::hash_map::Entry::Occupied(mut e) = sha_indices.entry(*sha) {
+            if let Some(pos) = e.get().iter().position(|&i| i == idx) {
+                e.get_mut().swap_remove(pos);
+            }
+            if e.get().is_empty() {
+                e.remove();
+            }
+        }
+    }
+
     fn push_record(&mut self, record: Record) {
         Self::index_record_fields(
             &mut self.manifest_bytes_total,
@@ -674,7 +703,82 @@ impl State {
             &mut self.prefix_index,
             &record,
         );
+        let idx = self.records.len();
+        Self::index_record_pos(&mut self.lru_order, &mut self.sha_indices, idx, &record);
         self.records.push(record);
+        debug_assert_eq!(self.lru_order.len(), self.records.len());
+    }
+
+    fn swap_remove_record(&mut self, at: usize) -> Record {
+        let old_last = self.records.len() - 1;
+        let removed_use = self.records[at].last_use;
+        let removed_sha = self.records[at].sha.0;
+        let was_lru = self.lru_order.remove(&(removed_use, at));
+        debug_assert!(was_lru);
+        Self::remove_sha_index(&mut self.sha_indices, &removed_sha, at);
+        let removed = self.records.swap_remove(at);
+        if at < self.records.len() {
+            let moved_use = self.records[at].last_use;
+            let moved_sha = self.records[at].sha.0;
+            let moved_lru = self.lru_order.remove(&(moved_use, old_last));
+            debug_assert!(moved_lru);
+            self.lru_order.insert((moved_use, at));
+            if let Some(indices) = self.sha_indices.get_mut(&moved_sha)
+                && let Some(slot) = indices.iter_mut().find(|i| **i == old_last)
+            {
+                *slot = at;
+            } else {
+                debug_assert!(false, "swapped record missing from sha_indices");
+            }
+        }
+        debug_assert_eq!(self.lru_order.len(), self.records.len());
+        removed
+    }
+
+    fn set_record_last_use(&mut self, idx: usize, stamp: u64) {
+        let old = self.records[idx].last_use;
+        if old != stamp {
+            let was_present = self.lru_order.remove(&(old, idx));
+            debug_assert!(was_present);
+            self.records[idx].last_use = stamp;
+            self.lru_order.insert((stamp, idx));
+        }
+    }
+
+    fn sha_index_first(&self, sha: &[u8; 32]) -> Option<usize> {
+        self.sha_indices
+            .get(sha)
+            .and_then(|indices| indices.first().copied())
+    }
+
+    fn sha_index_in_namespace(&self, sha: &[u8; 32], namespace: [u8; 32]) -> Option<usize> {
+        self.sha_indices.get(sha).and_then(|indices| {
+            indices
+                .iter()
+                .copied()
+                .find(|&at| self.records[at].namespace == namespace)
+        })
+    }
+
+    fn indices_for_shas(
+        &self,
+        shas: &HashSet<[u8; 32]>,
+        mut keep: impl FnMut(&Record) -> bool,
+    ) -> Vec<usize> {
+        let mut found = Vec::new();
+        for sha in shas {
+            if let Some(indices) = self.sha_indices.get(sha) {
+                found.extend(
+                    indices
+                        .iter()
+                        .copied()
+                        .filter(|&at| keep(&self.records[at])),
+                );
+            }
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
     }
 
     fn unindex_record(&mut self, record: &Record) {
@@ -1027,7 +1131,7 @@ impl Shared {
 
     /// Removes one entry and every object no other entry names.
     fn remove_record(&self, state: &mut State, at: usize) {
-        let record = state.records.remove(at);
+        let record = state.swap_remove_record(at);
         state.unindex_record(&record);
         self.remove_entry_file(state, &record.sha, record.manifest_bytes);
         for &(id, size) in &record.objects {
@@ -1110,12 +1214,12 @@ impl Shared {
                 }
             }
             if !to_remove.is_empty() {
-                let mut idx = state.records.len();
-                while idx > 0 {
-                    idx -= 1;
-                    if to_remove.contains(&state.records[idx].sha.0) {
-                        self.remove_record(state, idx);
-                    }
+                for idx in state
+                    .indices_for_shas(&to_remove, |_| true)
+                    .into_iter()
+                    .rev()
+                {
+                    self.remove_record(state, idx);
                 }
             }
         }
@@ -1132,12 +1236,11 @@ impl Shared {
 
     fn evict_one_unfenced(&self, state: &mut State) -> bool {
         let victim = state
-            .records
+            .lru_order
             .iter()
-            .enumerate()
-            .filter(|(_, record)| !Self::is_reader_fenced(state, &record.sha.0))
-            .min_by_key(|(_, record)| record.last_use)
-            .map(|(at, _)| at);
+            .copied()
+            .find(|&(_, idx)| !Self::is_reader_fenced(state, &state.records[idx].sha.0))
+            .map(|(_, idx)| idx);
         if let Some(at) = victim {
             self.remove_record(state, at);
             state.evicted += 1;
@@ -2473,8 +2576,10 @@ impl KvDisk {
         let mut unique_object_bytes = 0u64;
         let mut object_refs = std::collections::HashMap::new();
         let mut record_shas = std::collections::HashMap::new();
+        let mut lru_order = std::collections::BTreeSet::new();
+        let mut sha_indices = std::collections::HashMap::new();
         let mut prefix_index = std::collections::HashMap::new();
-        for record in &records {
+        for (idx, record) in records.iter().enumerate() {
             State::index_record_fields(
                 &mut manifest_bytes_total,
                 &mut unique_object_bytes,
@@ -2483,6 +2588,7 @@ impl KvDisk {
                 &mut prefix_index,
                 record,
             );
+            State::index_record_pos(&mut lru_order, &mut sha_indices, idx, record);
         }
         let state = State {
             aborted: HashSet::new(),
@@ -2511,6 +2617,8 @@ impl KvDisk {
             verified_live: HashSet::new(),
             objects_dirty: false,
             record_shas,
+            lru_order,
+            sha_indices,
             prefix_index,
             shared_budget: None,
             tracked_committed_bytes: 0,
@@ -3684,12 +3792,9 @@ fn finish_read_fence(
             }
             let stamp = state.tick();
             let mut should_touch = false;
-            if let Some(record) = state
-                .records
-                .iter_mut()
-                .find(|record| record.sha == candidate.sha)
-            {
-                record.last_use = stamp;
+            if let Some(at) = state.sha_index_first(&candidate.sha.0) {
+                state.set_record_last_use(at, stamp);
+                let record = &mut state.records[at];
                 if record.last_disk_touch.elapsed() >= TOUCH_COOLDOWN {
                     record.last_disk_touch = Instant::now();
                     should_touch = true;
@@ -3707,11 +3812,7 @@ fn finish_read_fence(
                 if !state.deferred_corrupt_entries.contains(&candidate.sha) {
                     state.deferred_corrupt_entries.push(candidate.sha);
                 }
-            } else if let Some(at) = state
-                .records
-                .iter()
-                .position(|record| record.sha == candidate.sha)
-            {
+            } else if let Some(at) = state.sha_index_first(&candidate.sha.0) {
                 shared.remove_record(&mut state, at);
             }
             for corrupt_id in corrupt_objects {
@@ -4563,12 +4664,9 @@ impl KvDisk {
                 .map(|&(sha, _)| sha);
             if let Some(sha) = existing_sha {
                 let mut should_touch = false;
-                if let Some(record) = state
-                    .records
-                    .iter_mut()
-                    .find(|record| record.namespace == namespace && record.sha == sha)
-                {
-                    record.last_use = stamp;
+                if let Some(at) = state.sha_index_in_namespace(&sha.0, namespace) {
+                    state.set_record_last_use(at, stamp);
+                    let record = &mut state.records[at];
                     if record.last_disk_touch.elapsed() >= TOUCH_COOLDOWN {
                         record.last_disk_touch = Instant::now();
                         should_touch = true;
@@ -6125,21 +6223,9 @@ fn commit_published_job(
                 })
             })
             .unwrap_or_default();
-        let stale: Vec<usize> = if stale_shas.is_empty() {
-            Vec::new()
-        } else {
-            state
-                .records
-                .iter()
-                .enumerate()
-                .filter(|(_, record)| {
-                    record.namespace == job.namespace
-                        && record.capture == Capture::Tip
-                        && stale_shas.contains(&record.sha.0)
-                })
-                .map(|(at, _)| at)
-                .collect()
-        };
+        let stale = state.indices_for_shas(&stale_shas, |record| {
+            record.namespace == job.namespace && record.capture == Capture::Tip
+        });
         // Records are indexed before removal shifts them: remove from the back.
         state.push_record(Record {
             sha,
@@ -9851,7 +9937,196 @@ mod frame_dedup_tests {
         assert_eq!(state.unique_object_bytes, 0);
         assert!(state.object_refs.is_empty());
         assert!(state.record_shas.is_empty());
+        assert!(state.lru_order.is_empty());
+        assert!(state.sha_indices.is_empty());
         assert_eq!(state.used(), naive_used(&state));
+    }
+
+    #[test]
+    fn state_lru_and_sha_index_survive_swap_remove_updates_and_dups() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cache, _) = KvDisk::open(&dir.path().join("c"), 1024 * 1024, &test_load()).unwrap();
+        let sha_dup = H64::from_digest([21u8; 32]);
+        let sha_b = H64::from_digest([22u8; 32]);
+        let sha_c = H64::from_digest([23u8; 32]);
+        let sha_d = H64::from_digest([24u8; 32]);
+        let ns_a = [1u8; 32];
+        let ns_b = [2u8; 32];
+        let assert_indexes = |state: &State| {
+            let expected_lru: std::collections::BTreeSet<(u64, usize)> = state
+                .records
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r.last_use, i))
+                .collect();
+            let mut expected_sha: std::collections::HashMap<[u8; 32], Vec<usize>> =
+                std::collections::HashMap::new();
+            for (i, r) in state.records.iter().enumerate() {
+                expected_sha.entry(r.sha.0).or_default().push(i);
+            }
+            for v in expected_sha.values_mut() {
+                v.sort_unstable();
+            }
+            assert_eq!(state.lru_order, expected_lru);
+            assert_eq!(state.sha_indices.len(), expected_sha.len());
+            for (k, exp) in &expected_sha {
+                let mut got = state.sha_indices.get(k).cloned().unwrap_or_default();
+                got.sort_unstable();
+                assert_eq!(&got, exp);
+            }
+        };
+        let mut state = cache.shared.lock();
+        for (sha, ns, tok, last_use) in [
+            (sha_dup, ns_a, 1u32, 1u64),
+            (sha_b, ns_a, 2, 2),
+            (sha_dup, ns_b, 3, 3),
+            (sha_c, ns_a, 4, 4),
+            (sha_d, ns_a, 5, 5),
+        ] {
+            state.push_record(Record {
+                sha,
+                namespace: ns,
+                tokens: vec![tok, tok + 10].into(),
+                capture: Capture::Periodic,
+                objects: Vec::new(),
+                manifest_bytes: 16,
+                last_use,
+                last_disk_touch: Instant::now(),
+            });
+        }
+        assert_indexes(&state);
+        let ns_b_idx = state.sha_index_in_namespace(&sha_dup.0, ns_b).unwrap();
+        assert_eq!(state.records[ns_b_idx].namespace, ns_b);
+        state.set_record_last_use(0, 100);
+        assert_indexes(&state);
+        // Fence oldest (sha_b, last_use=2); eviction must skip it and drop sha_dup (ns_b, 3).
+        state.reading.insert(sha_b.0, 1);
+        assert!(cache.shared.evict_one_unfenced(&mut state));
+        assert_indexes(&state);
+        assert_eq!(state.sha_index_in_namespace(&sha_dup.0, ns_b), None);
+        assert!(state.sha_index_in_namespace(&sha_dup.0, ns_a).is_some());
+        state.reading.remove(&sha_b.0);
+        assert!(cache.shared.evict_one_unfenced(&mut state));
+        assert_indexes(&state);
+        assert_eq!(state.sha_index_first(&sha_b.0), None);
+        while cache.shared.evict_one_unfenced(&mut state) {
+            assert_indexes(&state);
+        }
+        assert!(state.records.is_empty());
+        assert!(state.lru_order.is_empty());
+        assert!(state.sha_indices.is_empty());
+        drop(state);
+        drop(cache);
+    }
+
+    #[test]
+    #[ignore = "release benchmark probe for kv_disk State lru_order and sha_indices scaling"]
+    fn state_evict_and_lookup_scale_probe() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_rec = |i: usize, ns: [u8; 32]| {
+            let mut d = [0u8; 32];
+            d[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            Record {
+                sha: H64::from_digest(d),
+                namespace: ns,
+                tokens: vec![i as u32, (i + 1) as u32].into(),
+                capture: Capture::Periodic,
+                objects: Vec::new(),
+                manifest_bytes: 16,
+                last_use: (i + 1) as u64,
+                last_disk_touch: Instant::now(),
+            }
+        };
+        let ns = [7u8; 32];
+        for &n in &[256usize, 1024, 4096] {
+            let (cache_base, _) = KvDisk::open(
+                &dir.path().join(format!("b-{n}")),
+                1024 * 1024,
+                &test_load(),
+            )
+            .unwrap();
+            let (cache_idx, _) = KvDisk::open(
+                &dir.path().join(format!("i-{n}")),
+                1024 * 1024,
+                &test_load(),
+            )
+            .unwrap();
+            let mut shas = Vec::with_capacity(n);
+            {
+                let mut sb = cache_base.shared.lock();
+                let mut si = cache_idx.shared.lock();
+                for i in 0..n {
+                    let r = make_rec(i, ns);
+                    shas.push(r.sha);
+                    sb.records.push(Record {
+                        sha: r.sha,
+                        namespace: r.namespace,
+                        tokens: Arc::clone(&r.tokens),
+                        capture: r.capture,
+                        objects: Vec::new(),
+                        manifest_bytes: r.manifest_bytes,
+                        last_use: r.last_use,
+                        last_disk_touch: r.last_disk_touch,
+                    });
+                    si.push_record(r);
+                }
+            }
+            let half = n / 2;
+            let t0 = Instant::now();
+            let mut base_hits = 0usize;
+            {
+                let sb = cache_base.shared.lock();
+                for sha in shas.iter().rev() {
+                    if let Some(at) = sb.records.iter().position(|r| r.sha == *sha) {
+                        base_hits += at;
+                    }
+                }
+            }
+            let lookup_base_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+            let t1 = Instant::now();
+            let mut idx_hits = 0usize;
+            {
+                let si = cache_idx.shared.lock();
+                for sha in shas.iter().rev() {
+                    if let Some(at) = si.sha_index_first(&sha.0) {
+                        idx_hits += at;
+                    }
+                }
+            }
+            let lookup_idx_ms = t1.elapsed().as_secs_f64() * 1_000.0;
+            assert_eq!(base_hits, idx_hits);
+            let t2 = Instant::now();
+            let mut ev_base = Vec::with_capacity(half);
+            {
+                let mut sb = cache_base.shared.lock();
+                for _ in 0..half {
+                    let at = sb
+                        .records
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, r)| r.last_use)
+                        .map(|(i, _)| i)
+                        .unwrap();
+                    ev_base.push(sb.records.remove(at).sha.0);
+                }
+            }
+            let evict_base_ms = t2.elapsed().as_secs_f64() * 1_000.0;
+            let t3 = Instant::now();
+            let mut ev_idx = Vec::with_capacity(half);
+            {
+                let mut si = cache_idx.shared.lock();
+                for _ in 0..half {
+                    let at = si.lru_order.iter().next().copied().unwrap().1;
+                    ev_idx.push(si.swap_remove_record(at).sha.0);
+                }
+            }
+            let evict_idx_ms = t3.elapsed().as_secs_f64() * 1_000.0;
+            assert_eq!(ev_base, ev_idx);
+            println!(
+                "n={n} half={half} lookup_base_ms={lookup_base_ms:.3} lookup_idx_ms={lookup_idx_ms:.3} \
+                 evict_base_ms={evict_base_ms:.3} evict_idx_ms={evict_idx_ms:.3} hits={idx_hits}"
+            );
+        }
     }
 }
 
