@@ -986,7 +986,7 @@ impl MetalDerivedSlot {
                 cache_rows,
                 sink_exact: self.cfg.sink_exact,
                 sealed_rows: self.sealed_rows(),
-                n_splits: ex_splits,
+                n_splits: self.exact_splits,
                 ring_mode: self.cfg.ring_mode,
                 p0,
                 m_rows: 1,
