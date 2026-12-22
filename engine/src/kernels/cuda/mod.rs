@@ -49,7 +49,6 @@
 //! `resident` holds the safe wrappers of the resident-decode kernels, one file per kernel. Its
 //! doc says how to add one.
 
-mod arena;
 mod context;
 pub mod device_gate;
 #[cfg(all(test, feature = "cuda-fault-qualification"))]
@@ -71,6 +70,10 @@ pub(crate) mod resident;
 pub(crate) mod set_pool;
 #[cfg(test)]
 mod testkit;
+
+/// The planner lives in [`crate::kernels::arena`]; this alias keeps the
+/// `kernels::cuda::arena` paths of the resident step resolving.
+pub(crate) use crate::kernels::arena;
 
 #[allow(
     unused_imports,

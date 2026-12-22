@@ -7,8 +7,9 @@
 //! offset that no tensor live at the same time already covers.
 //!
 //! The planner is pure arithmetic and calls no CUDA function, so it runs and
-//! is tested on any host. Its owner is `context::workspace`; the types and the
-//! planner are re-exported from `kernels::cuda` for the resident decode step.
+//! is tested on any host. It lives here, above the backend trees, so every
+//! device plans with the same rule; `kernels::cuda` re-exports it for the
+//! resident decode step.
 
 use std::cmp::Reverse;
 
