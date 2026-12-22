@@ -42,9 +42,10 @@ pub(crate) struct ExpertBankGeometry {
     pub(crate) quant: [GgufType; 3],
 }
 
-/// Three native stacks of `slots` experts and the geometry they were built for.
+/// Optional gate stack plus up and down native stacks of `slots` experts (`gate: None` for
+/// ungated 2-stack MoE layers, avoiding allocating a dummy third stack).
 pub(crate) struct ExpertBank {
-    gate: NativeWeight,
+    gate: Option<NativeWeight>,
     up: NativeWeight,
     down: NativeWeight,
     slots: usize,
@@ -100,6 +101,17 @@ impl ExpertBankGeometry {
     /// Bytes of one expert's gate, up and down slices: `inter` rows of `hidden` values for the
     /// first two and `hidden` rows of `inter` values for the third, in each stack's own blocks.
     pub(crate) fn slice_bytes(&self) -> Result<[usize; 3], EngError> {
+        self.slice_bytes_with_gate(true)
+    }
+
+    /// Bytes of one expert's up and down slices for an ungated 2-stack bank (ignores `quant[0]`).
+    #[cfg_attr(not(test), allow(dead_code, reason = "wired in Slice 2C-2"))]
+    pub(crate) fn ungated_slice_bytes(&self) -> Result<[usize; 2], EngError> {
+        let [_, up, down] = self.slice_bytes_with_gate(false)?;
+        Ok([up, down])
+    }
+
+    fn slice_bytes_with_gate(&self, gated: bool) -> Result<[usize; 3], EngError> {
         let bytes = |which: usize, rows: usize, k: usize| {
             self.stack_type(which)?
                 .weight_bytes(rows, k)
@@ -109,15 +121,20 @@ impl ExpertBankGeometry {
                     ))
                 })
         };
+        let gate = if gated {
+            bytes(0, self.inter, self.hidden)?
+        } else {
+            0
+        };
         Ok([
-            bytes(0, self.inter, self.hidden)?,
+            gate,
             bytes(1, self.inter, self.hidden)?,
             bytes(2, self.hidden, self.inter)?,
         ])
     }
 
     /// The refusals shared by sizing and building, before anything is allocated.
-    fn check(&self, slots: usize) -> Result<(), EngError> {
+    fn check(&self, slots: usize, gated: bool) -> Result<(), EngError> {
         if self.hidden == 0
             || self.inter == 0
             || !self.hidden.is_multiple_of(4)
@@ -140,16 +157,71 @@ impl ExpertBankGeometry {
                 self.top_k
             )));
         }
-        self.slice_bytes().map(|_| ())
+        self.slice_bytes_with_gate(gated).map(|_| ())
     }
+}
+
+fn validate_stack(
+    label: &str,
+    stack: &NativeWeight,
+    want_quant: QuantType,
+    rows: usize,
+    k: usize,
+    slots: usize,
+    slice_bytes: usize,
+) -> Result<(), EngError> {
+    let want_rows = rows
+        .checked_mul(slots)
+        .ok_or_else(|| refuse(format!("{slots} slots of {rows} rows overflow")))?;
+    let want_bytes = slice_bytes
+        .checked_mul(slots)
+        .ok_or_else(|| refuse(format!("{label}: {slots} slot bytes overflow")))?;
+    if stack.quant() != want_quant
+        || stack.k() != k
+        || stack.n_rows() != want_rows
+        || stack.experts() != Some(slots)
+        || stack.active_bytes() != want_bytes
+    {
+        return Err(refuse(format!(
+            "{label} stack shape mismatch for {slots} slots (quant {:?} vs {:?}, k {} vs {}, n_rows {} vs {}, experts {:?}, active_bytes {} vs {})",
+            stack.quant(),
+            want_quant,
+            stack.k(),
+            k,
+            stack.n_rows(),
+            want_rows,
+            stack.experts(),
+            stack.active_bytes(),
+            want_bytes
+        )));
+    }
+    Ok(())
 }
 
 impl ExpertBank {
     /// Device bytes of a bank of `slots` slots: three stacks. A pure checked function, so
     /// admission can size a bank before allocating it.
     pub(crate) fn bytes_for(geometry: ExpertBankGeometry, slots: usize) -> Result<u64, EngError> {
-        geometry.check(slots)?;
-        let [gate, up, down] = geometry.slice_bytes()?;
+        Self::bytes_for_with_gate(geometry, slots, true)
+    }
+
+    /// Device bytes of an ungated 2-stack bank of `slots` slots (up + down only; ignores
+    /// `geometry.quant[0]`).
+    #[cfg_attr(not(test), allow(dead_code, reason = "wired in Slice 2C-2"))]
+    pub(crate) fn bytes_for_ungated(
+        geometry: ExpertBankGeometry,
+        slots: usize,
+    ) -> Result<u64, EngError> {
+        Self::bytes_for_with_gate(geometry, slots, false)
+    }
+
+    fn bytes_for_with_gate(
+        geometry: ExpertBankGeometry,
+        slots: usize,
+        gated: bool,
+    ) -> Result<u64, EngError> {
+        geometry.check(slots, gated)?;
+        let [gate, up, down] = geometry.slice_bytes_with_gate(gated)?;
         let total = gate
             .checked_add(up)
             .and_then(|both| both.checked_add(down))
@@ -166,7 +238,26 @@ impl ExpertBank {
         geometry: ExpertBankGeometry,
         slots: usize,
     ) -> Result<Self, EngError> {
-        Self::bytes_for(geometry, slots)?;
+        Self::new_with_gate(ctx, geometry, slots, true)
+    }
+
+    /// Builds a zero-initialised ungated 2-stack bank (up + down only; allocates no gate stack).
+    #[cfg_attr(not(test), allow(dead_code, reason = "wired in Slice 2C-2"))]
+    pub(crate) fn new_ungated(
+        ctx: &CudaContext,
+        geometry: ExpertBankGeometry,
+        slots: usize,
+    ) -> Result<Self, EngError> {
+        Self::new_with_gate(ctx, geometry, slots, false)
+    }
+
+    fn new_with_gate(
+        ctx: &CudaContext,
+        geometry: ExpertBankGeometry,
+        slots: usize,
+        gated: bool,
+    ) -> Result<Self, EngError> {
+        Self::bytes_for_with_gate(geometry, slots, gated)?;
         let stack =
             |name: &str, which: usize, rows: usize, k: usize| -> Result<NativeWeight, EngError> {
                 let n_rows = rows
@@ -191,8 +282,18 @@ impl ExpertBank {
                     .upload_native(tensor, ZERO_CHUNK_BYTES, &mut zeros)?
                     .with_experts(Some(slots)))
             };
+        let gate = if gated {
+            Some(stack(
+                "expert bank gate",
+                0,
+                geometry.inter,
+                geometry.hidden,
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
-            gate: stack("expert bank gate", 0, geometry.inter, geometry.hidden)?,
+            gate,
             up: stack("expert bank up", 1, geometry.inter, geometry.hidden)?,
             down: stack("expert bank down", 2, geometry.hidden, geometry.inter)?,
             slots,
@@ -212,9 +313,26 @@ impl ExpertBank {
         self.slots
     }
 
+    /// Whether this bank allocates a gate stack (`true` for 3-stack, `false` for 2-stack).
+    #[cfg_attr(not(test), allow(dead_code, reason = "wired in Slice 2C-2"))]
+    pub(crate) fn is_gated(&self) -> bool {
+        self.gate.is_some()
+    }
+
+    /// Optional gate stack (`None` for ungated 2-stack banks).
+    #[cfg_attr(not(test), allow(dead_code, reason = "wired in Slice 2C-2"))]
+    pub(crate) fn gate_opt(&self) -> Option<&NativeWeight> {
+        self.gate.as_ref()
+    }
+
     /// The gate stack: `slots` experts of `inter` rows of `hidden` values.
+    ///
+    /// Panics if called on an ungated 2-stack bank; check [`Self::is_gated`] or use
+    /// [`Self::gate_opt`] on code paths that accept both layouts.
     pub(crate) fn gate(&self) -> &NativeWeight {
-        &self.gate
+        self.gate
+            .as_ref()
+            .expect("ExpertBank::gate called on an ungated 2-stack bank; use gate_opt()")
     }
 
     /// The up stack, laid out like the gate stack.
@@ -228,12 +346,20 @@ impl ExpertBank {
     }
 
     pub(crate) fn slice_bytes(&self) -> Result<[usize; 3], EngError> {
-        self.geometry.slice_bytes()
+        self.geometry.slice_bytes_with_gate(self.is_gated())
     }
 
-    /// Total device bytes held by all three stacks (`gate + up + down`) of this bank.
+    /// Slice byte sizes for an ungated 2-stack bank (`[up, down]`).
+    #[cfg_attr(not(test), allow(dead_code, reason = "wired in Slice 2C-2"))]
+    pub(crate) fn ungated_slice_bytes(&self) -> Result<[usize; 2], EngError> {
+        self.geometry.ungated_slice_bytes()
+    }
+
+    /// Total device bytes held by all allocated stacks of this bank.
     pub(crate) fn total_bytes(&self) -> u64 {
-        (self.gate.active_bytes() as u64)
+        self.gate
+            .as_ref()
+            .map_or(0u64, |g| g.active_bytes() as u64)
             .saturating_add(self.up.active_bytes() as u64)
             .saturating_add(self.down.active_bytes() as u64)
     }
@@ -248,41 +374,35 @@ impl ExpertBank {
         Self::bytes_for(geometry, slots)?;
         let [gate, up, down] = stacks;
         let expected_slices = geometry.slice_bytes()?;
-        let checks = [
-            ("gate", &gate, 0usize, geometry.inter, geometry.hidden),
-            ("up", &up, 1usize, geometry.inter, geometry.hidden),
-            ("down", &down, 2usize, geometry.hidden, geometry.inter),
-        ];
-        for (label, stack, which, rows, k) in checks {
-            let want_quant = geometry.stack_type(which)?;
-            let want_rows = rows
-                .checked_mul(slots)
-                .ok_or_else(|| refuse(format!("{slots} slots of {rows} rows overflow")))?;
-            let want_bytes = expected_slices[which]
-                .checked_mul(slots)
-                .ok_or_else(|| refuse(format!("{label}: {slots} slot bytes overflow")))?;
-            if stack.quant() != want_quant
-                || stack.k() != k
-                || stack.n_rows() != want_rows
-                || stack.experts() != Some(slots)
-                || stack.active_bytes() != want_bytes
-            {
-                return Err(refuse(format!(
-                    "{label} stack shape mismatch for {slots} slots (quant {:?} vs {:?}, k {} vs {}, n_rows {} vs {}, experts {:?}, active_bytes {} vs {})",
-                    stack.quant(),
-                    want_quant,
-                    stack.k(),
-                    k,
-                    stack.n_rows(),
-                    want_rows,
-                    stack.experts(),
-                    stack.active_bytes(),
-                    want_bytes
-                )));
-            }
-        }
+        validate_stack(
+            "gate",
+            &gate,
+            geometry.stack_type(0)?,
+            geometry.inter,
+            geometry.hidden,
+            slots,
+            expected_slices[0],
+        )?;
+        validate_stack(
+            "up",
+            &up,
+            geometry.stack_type(1)?,
+            geometry.inter,
+            geometry.hidden,
+            slots,
+            expected_slices[1],
+        )?;
+        validate_stack(
+            "down",
+            &down,
+            geometry.stack_type(2)?,
+            geometry.hidden,
+            geometry.inter,
+            slots,
+            expected_slices[2],
+        )?;
         Ok(Self {
-            gate,
+            gate: Some(gate),
             up,
             down,
             slots,
@@ -290,9 +410,62 @@ impl ExpertBank {
         })
     }
 
-    /// Consumes the bank and returns its three owned `[gate, up, down]` native stacks.
+    /// Wraps two already-owned `[up, down]` stacks as an ungated 2-stack [`ExpertBank`].
+    #[cfg_attr(not(test), allow(dead_code, reason = "wired in Slice 2C-2"))]
+    pub(crate) fn from_stacks_ungated(
+        stacks: [NativeWeight; 2],
+        slots: usize,
+        geometry: ExpertBankGeometry,
+    ) -> Result<Self, EngError> {
+        Self::bytes_for_ungated(geometry, slots)?;
+        let [up, down] = stacks;
+        let [up_bytes, down_bytes] = geometry.ungated_slice_bytes()?;
+        validate_stack(
+            "up",
+            &up,
+            geometry.stack_type(1)?,
+            geometry.inter,
+            geometry.hidden,
+            slots,
+            up_bytes,
+        )?;
+        validate_stack(
+            "down",
+            &down,
+            geometry.stack_type(2)?,
+            geometry.hidden,
+            geometry.inter,
+            slots,
+            down_bytes,
+        )?;
+        Ok(Self {
+            gate: None,
+            up,
+            down,
+            slots,
+            geometry,
+        })
+    }
+
+    /// Consumes a gated bank and returns its three owned `[gate, up, down]` native stacks.
+    ///
+    /// Panics if called on an ungated 2-stack bank; use [`Self::into_stacks_ungated`].
     pub(crate) fn into_stacks(self) -> [NativeWeight; 3] {
-        [self.gate, self.up, self.down]
+        let gate = self
+            .gate
+            .expect("ExpertBank::into_stacks called on an ungated 2-stack bank");
+        [gate, self.up, self.down]
+    }
+
+    /// Consumes an ungated 2-stack bank and returns its `[up, down]` native stacks.
+    #[cfg_attr(not(test), allow(dead_code, reason = "wired in Slice 2C-2"))]
+    pub(crate) fn into_stacks_ungated(self) -> Result<[NativeWeight; 2], EngError> {
+        if self.gate.is_some() {
+            return Err(refuse(
+                "gated bank holds a gate stack; use into_stacks".to_owned(),
+            ));
+        }
+        Ok([self.up, self.down])
     }
 
     /// Queues the copy of one expert into `slot` (three copies, gate, up, down) behind the work
@@ -309,6 +482,11 @@ impl ExpertBank {
         up: &[u8],
         down: &[u8],
     ) -> Result<(), EngError> {
+        let Some(gate_w) = self.gate.as_ref() else {
+            return Err(refuse(
+                "ungated bank has no gate stack; use fill_ungated".to_owned(),
+            ));
+        };
         let [gate_bytes, up_bytes, down_bytes] = self.slice_bytes()?;
         if slot >= self.slots {
             return Err(refuse(format!("slot {slot} is outside 0..{}", self.slots)));
@@ -324,9 +502,44 @@ impl ExpertBank {
                 )));
             }
         }
-        self.gate
+        gate_w
             .buffer()
             .write_at_enqueue(stream, slot * gate_bytes, gate)?;
+        self.up
+            .buffer()
+            .write_at_enqueue(stream, slot * up_bytes, up)?;
+        self.down
+            .buffer()
+            .write_at_enqueue(stream, slot * down_bytes, down)
+    }
+
+    /// Queues the copy of one ungated 2-stack expert into `slot` (up, down) behind work queued on
+    /// `stream` without waiting. Refuses gated banks, out-of-range slots, or mismatched lengths
+    /// before issuing any copy.
+    #[cfg_attr(not(test), allow(dead_code, reason = "wired in Slice 2C-2"))]
+    pub(crate) fn fill_ungated(
+        &self,
+        stream: &DeviceStream,
+        slot: usize,
+        up: &[u8],
+        down: &[u8],
+    ) -> Result<(), EngError> {
+        if self.gate.is_some() {
+            return Err(refuse(
+                "gated bank requires a gate slice; use fill".to_owned(),
+            ));
+        }
+        let [up_bytes, down_bytes] = self.ungated_slice_bytes()?;
+        if slot >= self.slots {
+            return Err(refuse(format!("slot {slot} is outside 0..{}", self.slots)));
+        }
+        for (what, got, want) in [("up", up.len(), up_bytes), ("down", down.len(), down_bytes)] {
+            if got != want {
+                return Err(refuse(format!(
+                    "the {what} slice has {got} bytes, a slot holds {want}"
+                )));
+            }
+        }
         self.up
             .buffer()
             .write_at_enqueue(stream, slot * up_bytes, up)?;
@@ -697,5 +910,103 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fill_ungated_queues_its_two_copies_and_blocks_on_none() {
+        let source = include_str!("expert_bank.rs");
+        let start = source
+            .find("pub(crate) fn fill_ungated(")
+            .expect("expert_bank.rs defines fill_ungated");
+        let body = &source[start..];
+        let end = body
+            .find("\n    }\n")
+            .expect("fill_ungated ends at its closing brace");
+        let code: String = body[..end]
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect();
+        assert_eq!(code.matches(".write_at_enqueue(").count(), 2, "{code}");
+        assert_eq!(code.matches(".write_at(").count(), 0, "{code}");
+    }
+
+    #[test]
+    fn ungated_bank_sizes_skip_gate_quant_and_save_one_third() {
+        // Use a non-native gate quant in slot 0 to prove ungated paths never inspect it.
+        let geom = ExpertBankGeometry {
+            hidden: 768,
+            inter: 4096,
+            top_k: 8,
+            quant: [GgufType::F64, GgufType::Mxfp4, GgufType::Mxfp4],
+        };
+        let slice = 4096 * (768 / 32) * 17;
+        assert_eq!(geom.ungated_slice_bytes().unwrap(), [slice, slice]);
+        assert!(geom.slice_bytes().is_err());
+        assert_eq!(
+            ExpertBank::bytes_for_ungated(geom, 512).unwrap(),
+            2 * 512 * slice as u64
+        );
+        let full = ExpertBankGeometry {
+            quant: [GgufType::Mxfp4; 3],
+            ..geom
+        };
+        assert_eq!(
+            ExpertBank::bytes_for(full, 512).unwrap()
+                - ExpertBank::bytes_for_ungated(geom, 512).unwrap(),
+            512 * slice as u64
+        );
+    }
+
+    #[test]
+    fn ungated_fill_touches_only_its_slot_and_roundtrips_stacks() {
+        if !testkit::device_present("ungated_fill_touches_only_its_slot_and_roundtrips_stacks") {
+            return;
+        }
+        let ctx = CudaContext::new().unwrap();
+        let stream = ctx.stream().unwrap();
+        let geom = ExpertBankGeometry {
+            hidden: 128,
+            inter: 128,
+            top_k: 4,
+            quant: [GgufType::F64, GgufType::Mxfp4, GgufType::Mxfp4],
+        };
+        let slice = 128 * (128 / 32) * 17;
+        let total = 4 * slice;
+        let bank = ExpertBank::new_ungated(&ctx, geom, 4).unwrap();
+        assert!(!bank.is_gated());
+        assert!(bank.gate_opt().is_none());
+        assert_eq!(bank.slice_bytes().unwrap(), [0, slice, slice]);
+        assert_eq!(bank.ungated_slice_bytes().unwrap(), [slice, slice]);
+        assert_eq!(bank.total_bytes(), (2 * total) as u64);
+
+        let (up, down) = (vec![0x22u8; slice], vec![0x33u8; slice]);
+        assert!(bank.fill(&stream, 0, &up, &up, &down).is_err());
+        assert!(
+            bank.fill_ungated(&stream, 1, &up[..slice - 1], &down)
+                .is_err()
+        );
+        assert!(bank.fill_ungated(&stream, 4, &up, &down).is_err());
+        bank.fill_ungated(&stream, 1, &up, &down).unwrap();
+        stream.synchronize().unwrap();
+        for (stack, byte) in [(bank.up(), 0x22u8), (bank.down(), 0x33u8)] {
+            let bytes = testkit::read_bytes(&ctx, stack.buffer(), total);
+            assert!(bytes[slice..2 * slice].iter().all(|&x| x == byte));
+            assert!(
+                bytes[..slice]
+                    .iter()
+                    .chain(&bytes[2 * slice..])
+                    .all(|&x| x == 0)
+            );
+        }
+
+        let stacks = bank.into_stacks_ungated().unwrap();
+        let rebuilt = ExpertBank::from_stacks_ungated(stacks, 4, geom).unwrap();
+        assert!(!rebuilt.is_gated());
+        assert_eq!(rebuilt.total_bytes(), (2 * total) as u64);
+
+        let gated = ExpertBank::new(&ctx, REAL, 8).unwrap();
+        let dummy = vec![0u8; SLICE];
+        assert!(gated.fill_ungated(&stream, 0, &dummy, &dummy).is_err());
+        assert!(gated.into_stacks_ungated().is_err());
     }
 }
