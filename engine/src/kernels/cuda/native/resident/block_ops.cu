@@ -818,66 +818,6 @@ __global__ void dsa_score_kernel(const float *q_idx, const float *w_idx, const f
     scores[row] = score;
 }
 
-/* Parallel 256-thread top-k selection using exact radix_key_f32 (matches f32::total_cmp on
- * -0.0/+0.0 and -NaN/+NaN). Marks chosen scores with -NaN (INT_MIN) to drop the inner O(k) scan. */
-__global__ void dsa_select_kernel(float *scores, int *selected, int rows, int topk) {
-    __shared__ int s_key[kWideWarps];
-    __shared__ int s_row[kWideWarps];
-    const int tid = (int)threadIdx.x;
-    const int lane = tid & 31, warp = tid >> 5;
-    for (int k = 0; k < topk; ++k) {
-        int my_key = (int)0x80000000u; /* INT_MIN */
-        int my_row = -1;
-        for (int r = tid; r < rows; r += kWideThreads) {
-            const int key = radix_key_f32(scores[r]);
-            if (my_row < 0 || key > my_key || (key == my_key && r < my_row)) {
-                my_key = key;
-                my_row = r;
-            }
-        }
-        for (int o = 16; o > 0; o >>= 1) {
-            const int ok = __shfl_xor_sync(0xffffffffu, my_key, o);
-            const int orow = __shfl_xor_sync(0xffffffffu, my_row, o);
-            if (orow >= 0 && (my_row < 0 || ok > my_key || (ok == my_key && orow < my_row))) {
-                my_key = ok;
-                my_row = orow;
-            }
-        }
-        if (lane == 0) {
-            s_key[warp] = my_key;
-            s_row[warp] = my_row;
-        }
-        __syncthreads();
-        if (tid == 0) {
-            int best_k = s_key[0];
-            int best_r = s_row[0];
-            for (int w = 1; w < kWideWarps; ++w) {
-                const int wk = s_key[w];
-                const int wr = s_row[w];
-                if (wr >= 0 && (best_r < 0 || wk > best_k || (wk == best_k && wr < best_r))) {
-                    best_k = wk;
-                    best_r = wr;
-                }
-            }
-            selected[k] = best_r;
-            scores[best_r] = __uint_as_float(0xffffffffu); /* -NaN -> INT_MIN sentinel */
-        }
-        __syncthreads();
-    }
-    if (tid == 0) {
-        /* Insertion sort ascending row order for deterministic accumulation. */
-        for (int i = 1; i < topk; ++i) {
-            const int key = selected[i];
-            int j = i - 1;
-            while (j >= 0 && selected[j] > key) {
-                selected[j + 1] = selected[j];
-                --j;
-            }
-            selected[j + 1] = key;
-        }
-    }
-}
-
 __global__ void dsa_gqa_kernel(const float *q, const float *k_cache, const float *v_cache,
                                const int *selected, float *out, int count, int use_selected,
                                int heads, int kv_heads, int hd, float attn_scale) {
@@ -1665,47 +1605,58 @@ extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_o
                 (int)has_min, f[0], f[1]);
             return launch_status(out_stage);
         }
-        case INFERENCE_CUDA_BLOCK_OP_DSA_ATTN: {
+        case INFERENCE_CUDA_BLOCK_OP_DSA_APPEND_SCORE: {
+            const long long pos = i[0], max_ctx = i[1], kv_h = i[2], hd = i[3], dsa_h = i[4],
+                            dsa_hd = i[5], dsa_k = i[6];
+            if (max_ctx < 1 || max_ctx > kDsaMaxCtx || pos < 0 || pos >= max_ctx || kv_h < 1 ||
+                kv_h > kDsaMaxHeads || hd < 1 || hd > kDsaMaxHd || dsa_h < 1 ||
+                dsa_h > kDsaMaxIdxHeads || dsa_hd < 1 || dsa_hd > kDsaMaxIdxHd || dsa_k < 1 ||
+                dsa_k > kDsaMaxTopK || !isfinite(f[0]))
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            const long long kv_w = kv_h * hd;
+            slots.use(0, kv_w * 4, false);
+            slots.use(1, kv_w * 4, false);
+            slots.use(2, dsa_h * dsa_hd * 4, false);
+            slots.use(3, dsa_h * 4, false);
+            slots.use(4, dsa_hd * 4, false);
+            slots.use(5, max_ctx * kv_w * 4, true);
+            slots.use(6, max_ctx * kv_w * 4, true);
+            slots.use(7, max_ctx * dsa_hd * 4, true);
+            slots.use(8, max_ctx * 4, true);
+            if (!slots.valid()) return INFERENCE_CUDA_INVALID_ARGUMENT;
+            const long long copy_n = kv_w > dsa_hd ? kv_w : dsa_hd;
+            dsa_append_kernel<<<(unsigned)((copy_n + 255) / 256), 256, 0, s>>>(
+                (const float *)p[0], (const float *)p[1], (const float *)p[4], (float *)p[5],
+                (float *)p[6], (float *)p[7], (int)pos, kv_w, dsa_hd);
+            const long long rows = pos + 1;
+            if (rows > dsa_k) {
+                dsa_score_kernel<<<(unsigned)((rows + 255) / 256), 256, 0, s>>>(
+                    (const float *)p[2], (const float *)p[3], (const float *)p[7], (float *)p[8],
+                    rows, (int)dsa_h, (int)dsa_hd, f[0]);
+            }
+            return launch_status(out_stage);
+        }
+        case INFERENCE_CUDA_BLOCK_OP_DSA_GQA: {
             const long long pos = i[0], max_ctx = i[1], heads = i[2], kv_h = i[3], hd = i[4],
-                            dsa_h = i[5], dsa_hd = i[6], dsa_k = i[7];
+                            dsa_k = i[5];
             if (max_ctx < 1 || max_ctx > kDsaMaxCtx || pos < 0 || pos >= max_ctx || heads < 1 ||
                 heads > kDsaMaxHeads || kv_h < 1 || kv_h > kDsaMaxHeads || heads % kv_h != 0 ||
-                hd < 1 || hd > kDsaMaxHd || dsa_h < 1 || dsa_h > kDsaMaxIdxHeads || dsa_hd < 1 ||
-                dsa_hd > kDsaMaxIdxHd || dsa_k < 1 || dsa_k > kDsaMaxTopK || !isfinite(f[0]) ||
-                !isfinite(f[1]))
+                hd < 1 || hd > kDsaMaxHd || dsa_k < 1 || dsa_k > kDsaMaxTopK || !isfinite(f[0]))
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
             const long long q_w = heads * hd;
             const long long kv_w = kv_h * hd;
             slots.use(0, q_w * 4, false);
-            slots.use(1, kv_w * 4, false);
-            slots.use(2, kv_w * 4, false);
-            slots.use(3, dsa_h * dsa_hd * 4, false);
-            slots.use(4, dsa_h * 4, false);
-            slots.use(5, dsa_hd * 4, false);
-            slots.use(6, max_ctx * kv_w * 4, true);
-            slots.use(7, max_ctx * kv_w * 4, true);
-            slots.use(8, max_ctx * dsa_hd * 4, true);
-            slots.use(9, max_ctx * 4, true);
-            slots.use(10, dsa_k * 4, true);
-            slots.use(11, q_w * 4, true);
+            slots.use(1, max_ctx * kv_w * 4, false);
+            slots.use(2, max_ctx * kv_w * 4, false);
+            slots.use(3, dsa_k * 4, false);
+            slots.use(4, q_w * 4, true);
             if (!slots.valid()) return INFERENCE_CUDA_INVALID_ARGUMENT;
-            const long long copy_n = kv_w > dsa_hd ? kv_w : dsa_hd;
-            dsa_append_kernel<<<(unsigned)((copy_n + 255) / 256), 256, 0, s>>>(
-                (const float *)p[1], (const float *)p[2], (const float *)p[5], (float *)p[6],
-                (float *)p[7], (float *)p[8], (int)pos, kv_w, dsa_hd);
             const long long rows = pos + 1;
             const int use_sel = rows > dsa_k ? 1 : 0;
-            if (use_sel) {
-                dsa_score_kernel<<<(unsigned)((rows + 255) / 256), 256, 0, s>>>(
-                    (const float *)p[3], (const float *)p[4], (const float *)p[8], (float *)p[9],
-                    rows, (int)dsa_h, (int)dsa_hd, f[1]);
-                dsa_select_kernel<<<1, kWideThreads, 0, s>>>((float *)p[9], (int *)p[10],
-                                                             (int)rows, (int)dsa_k);
-            }
             const int count = (int)(use_sel ? dsa_k : rows);
             dsa_gqa_kernel<<<(unsigned)heads, kDsaThreads, 0, s>>>(
-                (const float *)p[0], (const float *)p[6], (const float *)p[7], (const int *)p[10],
-                (float *)p[11], count, use_sel, (int)heads, (int)kv_h, (int)hd, f[0]);
+                (const float *)p[0], (const float *)p[1], (const float *)p[2], (const int *)p[3],
+                (float *)p[4], count, use_sel, (int)heads, (int)kv_h, (int)hd, f[0]);
             return launch_status(out_stage);
         }
         case INFERENCE_CUDA_BLOCK_OP_SIGMOID_BIAS_ROUTE: {

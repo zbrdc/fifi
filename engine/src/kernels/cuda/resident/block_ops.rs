@@ -18,6 +18,7 @@ use crate::kernels::cuda::context::{
 use crate::kernels::cuda::native::resident::block_ops::{
     BlockOpsRaw, FLOATS, INTS, PTRS, SlotRaw, block_ops_launch,
 };
+use crate::kernels::cuda::resident::qsa_index::{QsaIndexer, QsaPosition, QsaSelectCall};
 use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
 
 /// Selects the pipelined 128x128 expand and 2-stage `ex2.approx` unabsorbed MLA kernels on sm_80+.
@@ -779,34 +780,74 @@ impl<'b> BlockOp<'b> {
         .write(11, mixed, bytes(&[conv_dim, 4])?))
     }
 
-    /// Fused single-token DSA sparse GQA attention (appends KV/indexer key, selects top-k when
-    /// `pos + 1 > dsa_topk`, and computes GQA softmax attention).
-    #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wide-step ops await first production caller")
-    )]
-    pub(crate) fn dsa_attn(
+    /// Appends one token's KV and indexer key and writes signed scores when `pos + 1 > dsa_topk`.
+    pub(crate) fn dsa_append_score(
         (pos, max_ctx): (usize, usize),
-        (heads, kv_heads, hd): (usize, usize, usize),
+        (kv_heads, hd): (usize, usize),
         (dsa_heads, dsa_hd, dsa_topk): (usize, usize, usize),
-        (attn_scale, weight_scale): (f32, f32),
-        (q, k, v, q_idx, w_idx, k_idx): (
-            DeviceRange<'b>,
-            DeviceRange<'b>,
-            DeviceRange<'b>,
-            DeviceRange<'b>,
-            DeviceRange<'b>,
-            DeviceRange<'b>,
-        ),
-        (k_cache, v_cache, idx_cache, scores, selected, out): (
-            DeviceRange<'b>,
+        weight_scale: f32,
+        (k, v, q_idx, w_idx, k_idx): (
             DeviceRange<'b>,
             DeviceRange<'b>,
             DeviceRange<'b>,
             DeviceRange<'b>,
             DeviceRange<'b>,
         ),
+        (k_cache, v_cache, idx_cache, scores): (
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+        ),
+    ) -> Result<Self, EngError> {
+        if max_ctx == 0
+            || max_ctx > 1_048_576
+            || pos >= max_ctx
+            || kv_heads == 0
+            || kv_heads > 256
+            || hd == 0
+            || hd > 512
+            || dsa_heads == 0
+            || dsa_heads > 64
+            || dsa_hd == 0
+            || dsa_hd > 512
+            || dsa_topk == 0
+            || dsa_topk > 4096
+            || !weight_scale.is_finite()
+        {
+            return Err(EngError::BadRequest(
+                "DSA append/score parameter out of bounds".into(),
+            ));
+        }
+        let kv_w = bytes(&[kv_heads, hd])?;
+        Ok(Self::new(
+            29,
+            &[pos, max_ctx, kv_heads, hd, dsa_heads, dsa_hd, dsa_topk],
+            &[weight_scale],
+        )?
+        .read(0, k, bytes(&[kv_w, 4])?)
+        .read(1, v, bytes(&[kv_w, 4])?)
+        .read(2, q_idx, bytes(&[dsa_heads, dsa_hd, 4])?)
+        .read(3, w_idx, bytes(&[dsa_heads, 4])?)
+        .read(4, k_idx, bytes(&[dsa_hd, 4])?)
+        .write(5, k_cache, bytes(&[max_ctx, kv_w, 4])?)
+        .write(6, v_cache, bytes(&[max_ctx, kv_w, 4])?)
+        .write(7, idx_cache, bytes(&[max_ctx, dsa_hd, 4])?)
+        .write(8, scores, bytes(&[max_ctx, 4])?))
+    }
+
+    /// Single-token GQA softmax attention over dense `0..=pos` or pre-selected `selected[0..dsa_topk]`.
+    pub(crate) fn dsa_gqa(
+        (pos, max_ctx): (usize, usize),
+        (heads, kv_heads, hd, dsa_topk): (usize, usize, usize, usize),
+        attn_scale: f32,
+        (q, k_cache, v_cache, selected): (
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+            DeviceRange<'b>,
+        ),
+        out: DeviceRange<'b>,
     ) -> Result<Self, EngError> {
         if max_ctx == 0
             || max_ctx > 1_048_576
@@ -818,40 +859,26 @@ impl<'b> BlockOp<'b> {
             || !heads.is_multiple_of(kv_heads)
             || hd == 0
             || hd > 512
-            || dsa_heads == 0
-            || dsa_heads > 64
-            || dsa_hd == 0
-            || dsa_hd > 512
             || dsa_topk == 0
             || dsa_topk > 4096
             || !attn_scale.is_finite()
-            || !weight_scale.is_finite()
         {
             return Err(EngError::BadRequest(
-                "DSA attention parameter out of bounds".into(),
+                "DSA GQA parameter out of bounds".into(),
             ));
         }
         let q_w = bytes(&[heads, hd])?;
         let kv_w = bytes(&[kv_heads, hd])?;
         Ok(Self::new(
-            29,
-            &[
-                pos, max_ctx, heads, kv_heads, hd, dsa_heads, dsa_hd, dsa_topk,
-            ],
-            &[attn_scale, weight_scale],
+            34,
+            &[pos, max_ctx, heads, kv_heads, hd, dsa_topk],
+            &[attn_scale],
         )?
         .read(0, q, bytes(&[q_w, 4])?)
-        .read(1, k, bytes(&[kv_w, 4])?)
-        .read(2, v, bytes(&[kv_w, 4])?)
-        .read(3, q_idx, bytes(&[dsa_heads, dsa_hd, 4])?)
-        .read(4, w_idx, bytes(&[dsa_heads, 4])?)
-        .read(5, k_idx, bytes(&[dsa_hd, 4])?)
-        .write(6, k_cache, bytes(&[max_ctx, kv_w, 4])?)
-        .write(7, v_cache, bytes(&[max_ctx, kv_w, 4])?)
-        .write(8, idx_cache, bytes(&[max_ctx, dsa_hd, 4])?)
-        .write(9, scores, bytes(&[max_ctx, 4])?)
-        .write(10, selected, bytes(&[dsa_topk, 4])?)
-        .write(11, out, bytes(&[q_w, 4])?))
+        .read(1, k_cache, bytes(&[max_ctx, kv_w, 4])?)
+        .read(2, v_cache, bytes(&[max_ctx, kv_w, 4])?)
+        .read(3, selected, bytes(&[dsa_topk, 4])?)
+        .write(4, out, bytes(&[q_w, 4])?))
     }
 
     /// Single-token flat sigmoid-bias radix top-k router (matches `f32` radix key with
@@ -1017,12 +1044,7 @@ pub(crate) struct RdaInputs<'b> {
 }
 
 impl CudaContext {
-    pub(crate) fn block_op(
-        &self,
-        stream: &DeviceStream,
-        call: BlockOp<'_>,
-    ) -> Result<(), EngError> {
-        self.ensure_usable()?;
+    fn validate_block_op<'b>(&self, call: &BlockOp<'b>) -> Result<BlockOpsRaw<'b>, EngError> {
         let mut slots: [Option<SlotRaw<'_>>; PTRS] = std::array::from_fn(|_| None);
         for (index, range, need, written) in &call.slots {
             if slots[*index].is_some() {
@@ -1052,12 +1074,21 @@ impl CudaContext {
                 }
             }
         }
-        let raw = BlockOpsRaw {
+        Ok(BlockOpsRaw {
             op: call.op,
             ints: call.ints,
             floats: call.floats,
             slots,
-        };
+        })
+    }
+
+    pub(crate) fn block_op(
+        &self,
+        stream: &DeviceStream,
+        call: BlockOp<'_>,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let raw = self.validate_block_op(&call)?;
         self.launch_on(stream, |stream_raw| block_ops_launch(stream_raw, &raw))
     }
 
@@ -1079,6 +1110,106 @@ impl CudaContext {
             self.block_op(stream, BlockOp::hc_mean(0, hidden, src, dst)?)?;
         }
         Ok(())
+    }
+
+    /// Runs single-token DSA sparse GQA attention: `dsa_append_score` (op 29), signed 4-pass
+    /// radix `qsa_select_signed` when `pos + 1 > dsa_topk` (replacing the retired serial
+    /// `dsa_select_kernel`), and `dsa_gqa` (op 34). All validation runs before any launch.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wide-step DSA attention awaits Slice 2C caller")
+    )]
+    pub(crate) fn dsa_attend(
+        &self,
+        stream: &DeviceStream,
+        (pos, max_ctx): (usize, usize),
+        (heads, kv_heads, hd): (usize, usize, usize),
+        (dsa_heads, dsa_hd, dsa_topk): (usize, usize, usize),
+        (attn_scale, weight_scale): (f32, f32),
+        inputs: (
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+        ),
+        state: (
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+            DeviceRange<'_>,
+        ),
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        let (q, k, v, q_idx, w_idx, k_idx) = inputs;
+        let (k_cache, v_cache, idx_cache, scores, selected, out) = state;
+        let append = BlockOp::dsa_append_score(
+            (pos, max_ctx),
+            (kv_heads, hd),
+            (dsa_heads, dsa_hd, dsa_topk),
+            weight_scale,
+            (k, v, q_idx, w_idx, k_idx),
+            (k_cache, v_cache, idx_cache, scores),
+        )?;
+        let gqa = BlockOp::dsa_gqa(
+            (pos, max_ctx),
+            (heads, kv_heads, hd, dsa_topk),
+            attn_scale,
+            (q, k_cache, v_cache, selected),
+            out,
+        )?;
+        // Validate both BlockOps and all `selected` disjointness invariants before launching any
+        // kernel, so a refused call cannot partially mutate caches or `scores`.
+        let append_raw = self.validate_block_op(&append)?;
+        let gqa_raw = self.validate_block_op(&gqa)?;
+        if pos + 1 > dsa_topk {
+            if dsa_topk > max_ctx {
+                return Err(EngError::BadRequest("DSA top-k exceeds max_ctx".into()));
+            }
+            let sel = Claim::of("selected", &selected, dsa_topk * 4);
+            for (index, other, other_need, _) in &append.slots {
+                require_apart(&sel, &Claim::of(SLOT_NAMES[*index], other, *other_need))?;
+            }
+            for (index, other, other_need, _) in &gqa.slots {
+                if *index != 3 {
+                    require_apart(&sel, &Claim::of(SLOT_NAMES[*index], other, *other_need))?;
+                }
+            }
+        }
+        self.launch_on(stream, |stream_raw| {
+            block_ops_launch(stream_raw, &append_raw)
+        })?;
+        if pos + 1 > dsa_topk {
+            self.qsa_select_signed(
+                stream,
+                QsaSelectCall {
+                    // `qsa_select_k<true>` only uses `m`, `ratio`, `cap_blocks`, `budget_blocks`,
+                    // `pos0`, `scores`, and `blocks`; `heads = 1, dim = 32` satisfies `QsaDims::inside`
+                    // without constraining DSA indexer head widths (e.g. `dsa_hd = 4` in unit tests
+                    // or `dsa_heads * dsa_hd > QSA_MAX_QUERY_FLOATS`).
+                    indexer: QsaIndexer {
+                        heads: 1,
+                        dim: 32,
+                        rotary_dim: 2,
+                        theta: 10000.0,
+                        eps: 1e-6,
+                        ratio: 1,
+                        cap_blocks: max_ctx,
+                    },
+                    m: 1,
+                    budget_blocks: dsa_topk,
+                    position: QsaPosition::Host(pos),
+                    scores,
+                    blocks: selected,
+                    status: None,
+                },
+            )?;
+        }
+        self.launch_on(stream, |stream_raw| block_ops_launch(stream_raw, &gqa_raw))
     }
 }
 

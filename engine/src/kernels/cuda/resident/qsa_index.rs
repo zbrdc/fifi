@@ -278,13 +278,6 @@ impl CudaContext {
 
     /// Like [`Self::qsa_select`], ordering all `2^32` `f32` patterns as [`f32::total_cmp`] for
     /// sparse attention indexers that produce signed scores (e.g. weighted DSA heads).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "production caller lands with DSA sparse attention migration onto qsa_select"
-        )
-    )]
     pub(crate) fn qsa_select_signed(
         &self,
         stream: &DeviceStream,

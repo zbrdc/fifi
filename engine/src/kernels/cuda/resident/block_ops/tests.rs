@@ -2035,9 +2035,10 @@ fn wide_step_ops_match_host_formulas_on_device() {
         }
     }
 
-    // dsa_attn: non-constant K/V/indexer keys verifying exact dense (<= topk) and sparse (> topk)
+    // dsa_attend: GQA kv_h=2, heads=4 verifying dense (<= topk), sparse (> topk) via
+    // qsa_select_signed (total_cmp), non-destructive scores, and multi-KV-head grouping.
     let (heads, kv_h, hd, dsa_h, dsa_hd, topk, max_ctx) =
-        (2usize, 1usize, 4usize, 2usize, 4usize, 2usize, 5usize);
+        (4usize, 2usize, 4usize, 2usize, 4usize, 2usize, 5usize);
     let (attn_scale, weight_scale) = (0.5f32, 0.25f32);
     let d_kc = r.zeros(max_ctx * kv_h * hd);
     let d_vc = r.zeros(max_ctx * kv_h * hd);
@@ -2061,7 +2062,9 @@ fn wide_step_ops_match_host_formulas_on_device() {
         let qi: Vec<f32> = (0..dsa_h * dsa_hd)
             .map(|i| ((i + pos) as f32 * 0.43).sin())
             .collect();
-        let wi: Vec<f32> = (0..dsa_h).map(|i| 0.4 + 0.3 * i as f32).collect();
+        let wi: Vec<f32> = (0..dsa_h)
+            .map(|i| if i == 0 { -0.5 } else { 0.4 + 0.3 * i as f32 })
+            .collect();
         let ki: Vec<f32> = (0..dsa_hd)
             .map(|i| ((pos * 7 + i * 2) as f32 * 0.29).cos())
             .collect();
@@ -2074,8 +2077,9 @@ fn wide_step_ops_match_host_formulas_on_device() {
         let d_qi = r.up(&qi);
         let d_wi = r.up(&wi);
         let d_ki = r.up(&ki);
-        r.run(
-            BlockOp::dsa_attn(
+        r.ctx
+            .dsa_attend(
+                &r.stream,
                 (pos, max_ctx),
                 (heads, kv_h, hd),
                 (dsa_h, dsa_hd, topk),
@@ -2097,13 +2101,17 @@ fn wide_step_ops_match_host_formulas_on_device() {
                     whole(&d_ao),
                 ),
             )
-            .unwrap(),
-        );
+            .unwrap();
         let rows = pos + 1;
         let selected: Vec<usize> = if rows <= topk {
             (0..rows).collect()
         } else {
-            let mut sc: Vec<(i32, usize)> = (0..rows)
+            let gpu_scores = r.read(&d_sc, rows);
+            assert!(
+                gpu_scores.iter().all(|s| s.is_finite()),
+                "qsa_select_signed must leave scores intact (no -NaN sentinel)"
+            );
+            let mut sc: Vec<(f32, usize)> = (0..rows)
                 .map(|row| {
                     let mut s = 0.0f32;
                     for h in 0..dsa_h {
@@ -2117,27 +2125,29 @@ fn wide_step_ops_match_host_formulas_on_device() {
                             s += (wi[h] * weight_scale) * df;
                         }
                     }
-                    let bits = s.to_bits();
-                    let rk = if (bits & 0x8000_0000) != 0 {
-                        (bits ^ 0x7fff_ffff) as i32
-                    } else {
-                        bits as i32
-                    };
-                    (rk, row)
+                    (s, row)
                 })
                 .collect();
-            sc.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            sc.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             sc.truncate(topk);
             let mut out: Vec<usize> = sc.into_iter().map(|(_, r)| r).collect();
             out.sort_unstable();
             out
         };
+        let group = heads / kv_h;
+        let kv_w = kv_h * hd;
         let mut exp = vec![0.0f32; heads * hd];
         for h in 0..heads {
+            let kvh = h / group;
             let qh = &q[h * hd..(h + 1) * hd];
             let mut logits: Vec<f32> = selected
                 .iter()
-                .map(|&row| (0..hd).map(|j| qh[j] * h_kc[row * hd + j]).sum::<f32>() * attn_scale)
+                .map(|&row| {
+                    (0..hd)
+                        .map(|j| qh[j] * h_kc[row * kv_w + kvh * hd + j])
+                        .sum::<f32>()
+                        * attn_scale
+                })
                 .collect();
             let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let mut sum = 0.0f32;
@@ -2148,12 +2158,12 @@ fn wide_step_ops_match_host_formulas_on_device() {
             for (slot, &row) in selected.iter().enumerate() {
                 let w = logits[slot] / sum;
                 for j in 0..hd {
-                    exp[h * hd + j] += w * h_vc[row * hd + j];
+                    exp[h * hd + j] += w * h_vc[row * kv_w + kvh * hd + j];
                 }
             }
         }
         assert_close(
-            &format!("dsa_attn pos={pos}"),
+            &format!("dsa_attend pos={pos}"),
             &r.read(&d_ao, heads * hd),
             &exp,
             1e-5,
@@ -2166,7 +2176,8 @@ fn wide_step_ops_match_host_formulas_on_device() {
     let err_nan =
         BlockOp::clamped_relu2(act_in.len(), f32::NAN, whole(&d_act_in), whole(&d_act_out));
     assert!(matches!(err_nan, Err(EngError::BadRequest(_))));
-    let err_dsa = BlockOp::dsa_attn(
+    let err_dsa = r.ctx.dsa_attend(
+        &r.stream,
         (max_ctx, max_ctx),
         (heads, kv_h, hd),
         (dsa_h, dsa_hd, topk),
@@ -2189,6 +2200,45 @@ fn wide_step_ops_match_host_formulas_on_device() {
         ),
     );
     assert!(matches!(err_dsa, Err(EngError::BadRequest(_))));
+    // Refusal in `gqa` (`out` overlapping `q`) must reject before `append` mutates caches.
+    let d_kc_clean = r.zeros(max_ctx * kv_h * hd);
+    let d_vc_clean = r.zeros(max_ctx * kv_h * hd);
+    let d_ic_clean = r.zeros(max_ctx * dsa_hd);
+    let d_sc_clean = r.zeros(max_ctx);
+    let d_q_alias = r.up(&vec![1.0f32; heads * hd]);
+    let d_k_ok = r.up(&vec![2.0f32; kv_h * hd]);
+    let d_v_ok = r.up(&vec![3.0f32; kv_h * hd]);
+    let d_qi_ok = r.up(&vec![0.5f32; dsa_h * dsa_hd]);
+    let d_wi_ok = r.up(&vec![0.5f32; dsa_h]);
+    let d_ki_ok = r.up(&vec![0.5f32; dsa_hd]);
+    let err_gqa = r.ctx.dsa_attend(
+        &r.stream,
+        (0, max_ctx),
+        (heads, kv_h, hd),
+        (dsa_h, dsa_hd, topk),
+        (attn_scale, weight_scale),
+        (
+            whole(&d_q_alias),
+            whole(&d_k_ok),
+            whole(&d_v_ok),
+            whole(&d_qi_ok),
+            whole(&d_wi_ok),
+            whole(&d_ki_ok),
+        ),
+        (
+            whole(&d_kc_clean),
+            whole(&d_vc_clean),
+            whole(&d_ic_clean),
+            whole(&d_sc_clean),
+            whole(&d_sel),
+            whole(&d_q_alias),
+        ),
+    );
+    assert!(matches!(err_gqa, Err(EngError::BadRequest(_))));
+    assert!(
+        r.read(&d_kc_clean, kv_h * hd).iter().all(|&x| x == 0.0),
+        "refused dsa_attend must not mutate k_cache before failing in gqa"
+    );
     assert!(
         r.ctx.ensure_usable().is_ok(),
         "host-side BlockOp refusals must not latch TERMINAL"
