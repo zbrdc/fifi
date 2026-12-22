@@ -4171,13 +4171,13 @@ fn bench_cuda_derived_k4v4_d256_8192() {
             for _ in 0..5 {
                 run_once();
             }
-            stream.sync().expect("warm sync");
+            stream.synchronize().expect("warm sync");
             let iters = 30usize;
             let t0 = std::time::Instant::now();
             for _ in 0..iters {
                 run_once();
             }
-            stream.sync().expect("bench sync");
+            stream.synchronize().expect("bench sync");
             let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
             let f16_bytes = (rows * hd * 2 * 2) as f64;
             let gbs_f16 = f16_bytes / (us * 1e3);
