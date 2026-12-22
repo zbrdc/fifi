@@ -1406,8 +1406,10 @@ fn mxfp4_weight_ldcs_digests() -> Option<Vec<(String, u64)>> {
         stream.synchronize().expect("drain");
         let raw = testkit::read_bytes(&ctx, &y, y_bytes);
         let vals: Vec<f32> = raw
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         crate::test_parity::assert_all_finite(&format!("mxfp4_ldcs {label}"), &vals);
         let hash = raw.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
