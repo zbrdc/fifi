@@ -431,6 +431,7 @@ pub(crate) struct QwenResidentStep<'a> {
     open_mass: Option<f32>,
     /// The settings of a token drawn on the device from the ranked shortlist, set around one run.
     draw: Option<ShortlistDraw>,
+    masked_draw: crate::family::decode_step::draw::LazyMaskedDraw,
     report: RunReport,
     prefill_report: PrefillReport,
     /// The engine's one host-backed prefix entry.
@@ -801,6 +802,7 @@ impl<'a> QwenResidentStep<'a> {
             mass_bytes: [0; shortlist::MASS_PARTS * 8],
             open_mass: None,
             draw: None,
+            masked_draw: crate::family::decode_step::draw::LazyMaskedDraw::default(),
             report: RunReport::default(),
             prefill_report: PrefillReport::default(),
             prefix: PrefixSlot::default(),
@@ -2496,7 +2498,26 @@ impl<'a> QwenResidentStep<'a> {
         sampler_vocab: usize,
     ) -> Result<Option<u32>, EngError> {
         let vocab_matches = sampler_vocab == self.widths.verdict;
-        if !self.shortlist_on || sampler.blocks_unmasked_device_draw() {
+        if !self.shortlist_on {
+            return Ok(None);
+        }
+        if !self.sync_each
+            && vocab_matches
+            && let Some(d) = crate::family::decode_step::draw::try_draw_masked_opt(
+                sampler,
+                sampler_vocab,
+                |mask, s| {
+                    let _ = self.run_token_output(token, false, false)?;
+                    let logits = self.view(Slot::Logits)?;
+                    self.masked_draw
+                        .draw_range(self.context, &self.stream, logits, mask, s, sampler_vocab)
+                        .map(Some)
+                },
+            )?
+        {
+            return Ok(Some(d));
+        }
+        if sampler.blocks_unmasked_device_draw() {
             return Ok(None);
         }
         // A zero `top_p` keeps the top token alone, as on the host.
@@ -2548,7 +2569,10 @@ impl<'a> QwenResidentStep<'a> {
         let ran = self.run_token_output(token, false, true);
         self.open_mass = None;
         ran?;
-        let candidates = self.shortlist_values()?;
+        let candidates = crate::family::step::tail::decode_shortlist(
+            &self.shortlist_bytes,
+            self.widths.verdict,
+        )?;
         let mass: f64 = self
             .mass_bytes
             .as_chunks::<8>()
@@ -2566,27 +2590,6 @@ impl<'a> QwenResidentStep<'a> {
             values.truncate(sampler_vocab);
             Ok(values)
         })
-    }
-
-    fn shortlist_values(&self) -> Result<Vec<(u32, f32)>, EngError> {
-        let bytes = &self.shortlist_bytes;
-        if bytes[160..164] != [0; 4] {
-            return Err(EngError::Backend {
-                operation: "sample",
-                message: "device shortlist found non-finite logits".to_owned(),
-            });
-        }
-        Ok(bytes[..self.widths.verdict.min(shortlist::K) * 8]
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|entry| {
-                (
-                    u32::from_le_bytes(entry[4..8].try_into().expect("candidate id word")),
-                    f32::from_le_bytes(entry[..4].try_into().expect("candidate logit word")),
-                )
-            })
-            .collect())
     }
 
     pub(super) fn compact_rows_device(

@@ -400,7 +400,7 @@ pub(crate) fn read_logits_row(
     read_logits_range(stream, logits.range(0, logits.bytes())?, vocab)
 }
 
-fn decode_shortlist(bytes: &[u8], vocab: usize) -> Result<Vec<(u32, f32)>, EngError> {
+pub(crate) fn decode_shortlist(bytes: &[u8], vocab: usize) -> Result<Vec<(u32, f32)>, EngError> {
     if bytes.len() < shortlist::RESULT_BYTES {
         return Err(EngError::Backend {
             operation: "sample",
