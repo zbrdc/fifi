@@ -2779,8 +2779,15 @@ impl<'a> LoopStep<'a> {
                 }
                 Mixer::Attend { .. } => {}
             }
-            if let Forward::Dense(names) = &layer.forward {
-                weights.extend(names.iter().map(|n| map.native(n).expect("a projection")));
+            match &layer.forward {
+                Forward::Dense(names) => {
+                    weights.extend(names.iter().map(|n| map.native(n).expect("a projection")));
+                }
+                Forward::DenseUngated { up, down, .. } => {
+                    weights.push(map.native(up).expect("a projection"));
+                    weights.push(map.native(down).expect("a projection"));
+                }
+                _ => {}
             }
         }
         weights.push(self.head);

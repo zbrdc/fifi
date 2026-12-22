@@ -406,10 +406,6 @@ impl Gated<'_> {
 /// `BlockOp::hc_static_read`, and returns branch outputs via the existing `hyper_mix_apply` kernel
 /// using row-broadcast transposed `mix_t[src * branches + dst]` and `write` weights.
 #[cfg(feature = "native-cuda")]
-#[allow(
-    dead_code,
-    reason = "shared static-hyper site wired by wide-residual families in Slice 2C"
-)]
 pub(crate) struct StaticHyper<'a> {
     pub(crate) branches: usize,
     pub(crate) hidden: usize,
@@ -419,10 +415,6 @@ pub(crate) struct StaticHyper<'a> {
 }
 
 #[cfg(feature = "native-cuda")]
-#[allow(
-    dead_code,
-    reason = "shared static-hyper site wired by wide-residual families in Slice 2C"
-)]
 impl StaticHyper<'_> {
     /// Collapses `n` stream rows into `self.input` (one launch per row; `norm_w` optional).
     pub(crate) fn read(

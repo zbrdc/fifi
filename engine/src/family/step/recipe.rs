@@ -26,6 +26,8 @@ use crate::EngError;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::hyper::HyperDtype;
 #[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::row_scale::RowScaleCall;
 use crate::weights::query_gate::GateFuse;
 
@@ -67,6 +69,12 @@ pub(crate) enum Site {
         reason = "constructed by Recipe::layers until a model opens from a recipe"
     )]
     Gated { halves: [[String; 4]; 2] },
+    /// Static multi-stream hyper-connection site (`hc_static_read` + `hyper_mix_apply`).
+    /// `halves` names `[read_w, norm_w, mix_t, write_w]` for each half; `read` fuses the RMSNorm
+    /// so `layer.norms` must be `[None, None]`.
+    #[cfg(feature = "native-cuda")]
+    #[allow(dead_code, reason = "constructed by wide-residual recipes in Slice 2C")]
+    StaticHyper { halves: [[String; 4]; 2] },
     /// One stream whose branch rows are RMS-normed before they join it. `post` names the norm
     /// weight of each half's branch rows, `scale` an optional layer output scale (a raw tensor of
     /// one value read by [`Model::scalar`]), and `eps` an optional RMSNorm epsilon overriding
@@ -395,6 +403,13 @@ impl Mixer {
 pub(crate) enum Forward {
     /// The gate, up and down matrices of a gated feed-forward.
     Dense([String; 3]),
+    /// Ungated feed-forward `down(clamped_relu2(up(x), clamp))` reusing [`ffn::ungated`].
+    #[allow(dead_code, reason = "constructed by wide-residual recipes in Slice 2C")]
+    DenseUngated {
+        up: String,
+        down: String,
+        clamp: f32,
+    },
     Routed(moe::Names),
     /// Routed experts over fused gate-up and down GGUF stacks with per-expert scales and a
     /// host-rounded sigmoid router bias.
@@ -417,7 +432,10 @@ impl Layer {
     #[cfg(any(test, feature = "native-cuda"))]
     pub(crate) fn writes_persistent_state(&self) -> bool {
         if !matches!(self.site, Site::Plain | Site::PostNorm { .. })
-            || !matches!(self.forward, Forward::Dense(_))
+            || !matches!(
+                self.forward,
+                Forward::Dense(_) | Forward::DenseUngated { .. }
+            )
         {
             return true;
         }
@@ -450,6 +468,8 @@ impl Layer {
             #[cfg(feature = "native-cuda")]
             Site::Mixed { halves } => names.extend(halves.iter().flatten().cloned()),
             Site::Gated { halves } => names.extend(halves.iter().flatten().cloned()),
+            #[cfg(feature = "native-cuda")]
+            Site::StaticHyper { halves } => names.extend(halves.iter().flatten().cloned()),
             Site::PostNorm { post, scale, .. } => {
                 names.extend(post.iter().cloned());
                 names.extend(scale.iter().cloned());
@@ -467,6 +487,10 @@ impl Layer {
         }
         match &self.forward {
             Forward::Dense(dense) => names.extend(dense.iter().cloned()),
+            Forward::DenseUngated { up, down, .. } => {
+                names.push(up.clone());
+                names.push(down.clone());
+            }
             Forward::Routed(routed) => {
                 names.push(routed.router.clone());
                 if routed.rule.has_shared() {
@@ -498,6 +522,10 @@ impl Layer {
         };
         match &self.forward {
             Forward::Dense(dense) => names.extend(dense.iter().cloned()),
+            Forward::DenseUngated { up, down, .. } => {
+                names.push(up.clone());
+                names.push(down.clone());
+            }
             Forward::Routed(routed) => names.extend(routed.shared.iter().cloned()),
             Forward::StackedRouted => {}
         }
@@ -540,6 +568,15 @@ impl Layer {
             Site::Plain => Vec::new(),
             Site::Routed { routers, .. } => routers.iter().flatten().collect(),
             Site::Mixed { halves } => halves.iter().flatten().collect(),
+            Site::StaticHyper { halves } => {
+                if self.norms.iter().any(Option::is_some) {
+                    return Err(EngError::BadRequest(format!(
+                        "{}: a static-hyper site fuses its norm and requires norms: [None, None]",
+                        map.family
+                    )));
+                }
+                halves.iter().flatten().collect()
+            }
             Site::Gated { halves } => {
                 halves
                     .iter()
@@ -572,6 +609,16 @@ impl Layer {
         }
         match &self.forward {
             Forward::Dense(names) => names.iter().try_for_each(|n| map.native(n).map(drop)),
+            Forward::DenseUngated { up, down, clamp } => {
+                if !clamp.is_finite() {
+                    return Err(EngError::BadRequest(format!(
+                        "{}: ungated dense clamp must be finite",
+                        map.family
+                    )));
+                }
+                map.native(up)?;
+                map.native(down).map(drop)
+            }
             Forward::Routed(names) => {
                 map.raw(&names.router)?;
                 if names.rule.has_shared() {
@@ -660,6 +707,16 @@ impl Layer {
         }
         match &self.forward {
             Forward::Dense(names) => names.iter().try_for_each(|n| map.native(n).map(drop)),
+            Forward::DenseUngated { up, down, clamp } => {
+                if !clamp.is_finite() {
+                    return Err(EngError::BadRequest(format!(
+                        "{}: ungated dense clamp must be finite",
+                        map.family
+                    )));
+                }
+                map.native(up)?;
+                map.native(down).map(drop)
+            }
             Forward::Routed(names) => {
                 map.raw(&names.router)?;
                 if names.rule.has_shared() {
@@ -828,6 +885,10 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn dense(&self, _n: usize) -> Result<(ffn::Join, ffn::Scratch<'_, D>), EngError> {
         unsupported(self.family(), "a dense feed-forward")
     }
+    /// Scratch buffers `(up_buf, act)` for an ungated dense feed-forward over `n` rows.
+    fn dense_ungated(&self, _n: usize) -> Result<(&D::Buffer, Rows<'_, D>), EngError> {
+        unsupported(self.family(), "an ungated dense feed-forward")
+    }
     /// The widths, the activation, the scratch and the shared expert's scratch of a routed
     /// feed-forward over `n` rows.
     #[allow(clippy::type_complexity)]
@@ -874,6 +935,11 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     #[cfg(feature = "native-cuda")]
     fn gated_site(&self) -> Result<site::Gated<'_>, EngError> {
         unsupported(self.family(), "a gated residual site")
+    }
+    /// Static hyper-connection site whose `input` buffer must alias `core.normed`.
+    #[cfg(feature = "native-cuda")]
+    fn static_hyper_site(&self) -> Result<site::StaticHyper<'_>, EngError> {
+        unsupported(self.family(), "a static-hyper residual site")
     }
     /// How the weights of a gated site's `half` reached the device. The kernels decode `down` and
     /// `up` as stored when they are Q8_0 ([`HyperDtype::Q80AndF16`]), so a decoded weight is not
@@ -1110,6 +1176,45 @@ impl<M: Model> Visits for Walk<'_, M> {
                 gated.read(&io, weights, cur, n)?;
                 (gated.input.range(0, n * h * 4)?, None)
             }
+            Site::StaticHyper { halves } => {
+                let sh = m.static_hyper_site()?;
+                if sh.hidden != h || !std::ptr::eq(sh.input, &core.normed) {
+                    return Err(EngError::BadRequest(format!(
+                        "{}: static-hyper site input must alias core.normed with width {h} (got {})",
+                        m.family(),
+                        sh.hidden
+                    )));
+                }
+                let [read_w, norm_w, _, _] = &halves[half as usize];
+                sh.read(&io, io.raw(read_w)?, Some(io.raw(norm_w)?), cur, n)?;
+                if !(half == Half::Mixer && mixer_skips_q8(&m.io(m.exact(n)), &layer.mixer, n)) {
+                    let f32_bytes =
+                        n.checked_mul(h)
+                            .and_then(|v| v.checked_mul(4))
+                            .ok_or_else(|| {
+                                EngError::BadRequest(format!(
+                                    "{}: static-hyper input byte count overflows",
+                                    m.family()
+                                ))
+                            })?;
+                    let q8_bytes = q8_1_bytes(h, n).ok_or_else(|| {
+                        EngError::BadRequest(format!(
+                            "{}: static-hyper q8_1 byte count overflows",
+                            m.family()
+                        ))
+                    })?;
+                    io.ctx.quantize_q8_1_rows(
+                        io.stream,
+                        QuantizeCall {
+                            x: sh.input.range(0, f32_bytes)?,
+                            y: core.normed_q8.range(0, q8_bytes)?,
+                            k: h,
+                            ncols: n,
+                        },
+                    )?;
+                }
+                return m.tap(visit, half, Stage::Read);
+            }
             Site::DepthAttention { queries, seal, .. } => {
                 if m.depth_custom_read(visit, half, n) {
                     return m.tap(visit, half, Stage::Read);
@@ -1267,6 +1372,21 @@ impl<M: Model> Visits for Walk<'_, M> {
                     let x = core.normed_rows();
                     ffn::gated(&io, weights, join, x, n, scratch, &core.forward_out)?;
                 }
+                Forward::DenseUngated { up, down, clamp } => {
+                    let (up_buf, act) = m.dense_ungated(n)?;
+                    let x = core.normed_rows();
+                    ffn::ungated(
+                        &io,
+                        io.native(up)?,
+                        io.native(down)?,
+                        x,
+                        n,
+                        *clamp,
+                        up_buf,
+                        act,
+                        &core.forward_out,
+                    )?;
+                }
                 Forward::Routed(names) => {
                     if !m.forward_routed_external(visit, names, n)? {
                         let (dims, scratch, shared) = m.routed_opt(n)?;
@@ -1319,6 +1439,20 @@ impl<M: Model> Visits for Walk<'_, M> {
                 let gated = m.gated_site()?;
                 // The apply adds under the gate in place, so the residual stays in `cur`.
                 gated.apply(&io, &core.resid[cur], branch, n)?;
+            }
+            Site::StaticHyper { halves } => {
+                let sh = m.static_hyper_site()?;
+                let [_, _, mix_t, write_w] = &halves[half as usize];
+                sh.apply(
+                    &io,
+                    io.raw(mix_t)?,
+                    io.raw(write_w)?,
+                    &core.resid[cur],
+                    &core.resid[next],
+                    branch,
+                    n,
+                )?;
+                core.cur.set(next);
             }
             Site::PostNorm { post, scale, eps } => {
                 let len = n * h;
@@ -1506,6 +1640,21 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                     let weights = ffn::Weights::named(&io, gate, up, down)?;
                     let x = core.normed_rows_for::<D>();
                     ffn::gated(&io, weights, join, x, n, scratch, &core.forward_out)?;
+                }
+                Forward::DenseUngated { up, down, clamp } => {
+                    let (up_buf, act) = m.dense_ungated(n)?;
+                    let x = core.normed_rows_for::<D>();
+                    ffn::ungated(
+                        &io,
+                        io.native(up)?,
+                        io.native(down)?,
+                        x,
+                        n,
+                        *clamp,
+                        up_buf,
+                        act,
+                        &core.forward_out,
+                    )?;
                 }
                 Forward::Routed(names) => {
                     if !m.forward_routed_external(visit, names, n)? {
@@ -2040,5 +2189,54 @@ mod gate_fuse_tests {
         assert_eq!(state_writing_prefix(&depth), 2);
         let routed = [post_norm(qk(false)), routed_shared];
         assert_eq!(state_writing_prefix(&routed), 2);
+    }
+
+    #[test]
+    fn dense_ungated_and_static_hyper_report_tensors_and_persistent_state() {
+        let ungated = Layer {
+            norms: [Some("n0".into()), Some("n1".into())],
+            site: Site::Plain,
+            mixer: Mixer::Attend {
+                scoring: Scoring::Relative,
+                slot: 0,
+            },
+            forward: Forward::DenseUngated {
+                up: "up.w".into(),
+                down: "dn.w".into(),
+                clamp: 16.0,
+            },
+        };
+        assert_eq!(ungated.tensors(), ["n0", "n1", "up.w", "dn.w"]);
+        assert_eq!(ungated.dense_tensors(), ["up.w", "dn.w"]);
+        assert!(ungated.writes_persistent_state());
+
+        #[cfg(feature = "native-cuda")]
+        {
+            let sh = Layer {
+                norms: [None, None],
+                site: Site::StaticHyper {
+                    halves: [
+                        ["r0".into(), "n0".into(), "m0".into(), "w0".into()],
+                        ["r1".into(), "n1".into(), "m1".into(), "w1".into()],
+                    ],
+                },
+                mixer: Mixer::Attend {
+                    scoring: Scoring::Relative,
+                    slot: 0,
+                },
+                forward: Forward::DenseUngated {
+                    up: "up.w".into(),
+                    down: "dn.w".into(),
+                    clamp: 16.0,
+                },
+            };
+            assert_eq!(
+                sh.tensors(),
+                [
+                    "r0", "n0", "m0", "w0", "r1", "n1", "m1", "w1", "up.w", "dn.w"
+                ]
+            );
+            assert!(sh.writes_persistent_state());
+        }
     }
 }

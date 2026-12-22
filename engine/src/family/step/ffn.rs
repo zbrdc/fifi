@@ -113,11 +113,7 @@ pub(crate) fn gated<D: Device>(
 
 /// Runs an ungated `down(clamped_relu2(up(x)))` block over `n` rows of `x` into `out`.
 /// `up_buf` and `act.f32` must be distinct buffers (`BlockOp::clamped_relu2` checks disjointness).
-#[allow(
-    dead_code,
-    clippy::too_many_arguments,
-    reason = "shared ungated ClampedRelu2 FFN wired by Slice 2C"
-)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ungated<D: Device>(
     io: &StepIo<'_, D>,
     up: &D::Weight,

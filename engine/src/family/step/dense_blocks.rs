@@ -885,6 +885,7 @@ fn partition_layer_tensors(layer: &Layer) -> (Vec<String>, Vec<String>) {
         Site::Routed { routers, .. } => dense.extend(routers.iter().flatten().cloned()),
         Site::Mixed { halves } => dense.extend(halves.iter().flatten().cloned()),
         Site::Gated { halves } => dense.extend(halves.iter().flatten().cloned()),
+        Site::StaticHyper { halves } => dense.extend(halves.iter().flatten().cloned()),
         Site::PostNorm { post, scale, .. } => {
             dense.extend(post.iter().cloned());
             dense.extend(scale.iter().cloned());
@@ -894,8 +895,13 @@ fn partition_layer_tensors(layer: &Layer) -> (Vec<String>, Vec<String>) {
         }
         Site::Plain => {}
     }
-    if let Forward::Dense(names) = &layer.forward {
-        dense.extend(names.iter().cloned());
+    match &layer.forward {
+        Forward::Dense(names) => dense.extend(names.iter().cloned()),
+        Forward::DenseUngated { up, down, .. } => {
+            dense.push(up.clone());
+            dense.push(down.clone());
+        }
+        _ => {}
     }
     (attn, dense)
 }
