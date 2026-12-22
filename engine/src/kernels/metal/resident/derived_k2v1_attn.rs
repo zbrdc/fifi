@@ -51,6 +51,7 @@ const KERNEL_PREFILL_QT16_D128: &str = "derived_k2v1_attn_prefill_qt16_d128";
 const KERNEL_MERGE: &str = "derived_k2v1_merge";
 const KERNEL_EXACT_TAIL: &str = "derived_exact_tail";
 const KERNEL_EXACT_TAIL_D128: &str = "derived_exact_tail_d128";
+const KERNEL_EXACT_TAIL_PREFILL_QT16_D128: &str = "derived_exact_tail_prefill_qt16_d128";
 const KERNEL_MERGE_COMBINE: &str = "derived_k2v1_merge_combine";
 const KERNEL_KV_ENCODE_PACK: &str = "derived_kv_encode_pack";
 const KERNEL_KV_ENCODE_PACK_D128: &str = "derived_kv_encode_pack_d128";
@@ -856,12 +857,6 @@ impl Frame {
     ) -> Result<(), EngError> {
         let shared = self.shared();
         let (bindings, p) = plan_exact_tail_call(shared, &call)?;
-        let kname = if p.head_dim <= 128 {
-            KERNEL_EXACT_TAIL_D128
-        } else {
-            KERNEL_EXACT_TAIL
-        };
-        let kernel = shared.kernel(kname, SOURCE)?;
         let mut bytes = [0u8; 56];
         bytes[0..4].copy_from_slice(&p.head_dim.to_le_bytes());
         bytes[4..8].copy_from_slice(&p.gqa_group.to_le_bytes());
@@ -877,6 +872,27 @@ impl Frame {
         bytes[44..48].copy_from_slice(&p.has_kv_len.to_le_bytes());
         bytes[48..52].copy_from_slice(&p.scale.to_le_bytes());
         bytes[52..56].copy_from_slice(&p.pad.to_le_bytes());
+        let total_q = (p.m_rows as usize).saturating_mul(p.gqa_group as usize);
+        if p.p0 >= 0 && p.m_rows >= 2 && p.n_splits == 1 && p.head_dim == 128 && total_q >= 16 {
+            let q_tiles = total_q.div_ceil(16);
+            if q_tiles <= MAX_GRID_DIM {
+                let grid: Grid = [THREADS, q_tiles, p.n_kv_head as usize];
+                if grid
+                    .iter()
+                    .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+                    .is_some_and(|total| total <= u32::MAX as usize)
+                {
+                    let kernel = shared.kernel(KERNEL_EXACT_TAIL_PREFILL_QT16_D128, SOURCE)?;
+                    return self.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1);
+                }
+            }
+        }
+        let kname = if p.head_dim <= 128 {
+            KERNEL_EXACT_TAIL_D128
+        } else {
+            KERNEL_EXACT_TAIL
+        };
+        let kernel = shared.kernel(kname, SOURCE)?;
         let grid: Grid = [
             p.n_splits as usize * THREADS,
             p.n_kv_head as usize,

@@ -4626,3 +4626,288 @@ fn metal_derived_k2v1_gqa_heads_matches_single_head_and_merge_combine() {
         );
     }
 }
+
+#[test]
+fn metal_derived_exact_tail_prefill_qt16_d128_matches_scalar_and_ring_wrap() {
+    use super::{
+        KERNEL_EXACT_TAIL_D128, KERNEL_EXACT_TAIL_PREFILL_QT16_D128, SOURCE, THREADS,
+        plan_exact_tail_call,
+    };
+    let rig = Rig::new();
+    let ctx = &rig.ctx;
+    let hd = 128usize;
+    let scale = (hd as f32).sqrt().recip();
+
+    for &(case_name, ring_mode, hkv, gqa, m_rows, cache_rows, sink_exact, sealed_rows, p0) in &[
+        ("linear_no_seal_m17_g4", false, 2, 4, 17, 128, 0, 0, 40i32),
+        ("ring_wrap_sinks_m17_g8", true, 2, 8, 17, 64, 4, 40, 80i32),
+        ("ring_wrap_tail_m5_g4", true, 2, 4, 5, 48, 4, 12, 50i32),
+        ("ring_empty_start_m4_g4", true, 1, 4, 4, 32, 0, 16, 15i32),
+    ] {
+        let q_f32 = synth(m_rows * hkv * gqa * hd, 0x4101);
+        let k_all = synth(cache_rows * hkv * hd, 0x4202);
+        let v_all = synth(cache_rows * hkv * hd, 0x4303);
+        let k_raw: Vec<u8> = k_all
+            .iter()
+            .flat_map(|&x| f32_to_f16_bits(x).to_le_bytes())
+            .collect();
+        let v_raw: Vec<u8> = v_all
+            .iter()
+            .flat_map(|&x| f32_to_f16_bits(x).to_le_bytes())
+            .collect();
+        let sink_k_raw: Vec<u8> = synth(sink_exact.max(1) * hkv * hd, 0x4404)
+            .iter()
+            .flat_map(|&x| f32_to_f16_bits(x).to_le_bytes())
+            .collect();
+        let sink_v_raw: Vec<u8> = synth(sink_exact.max(1) * hkv * hd, 0x4505)
+            .iter()
+            .flat_map(|&x| f32_to_f16_bits(x).to_le_bytes())
+            .collect();
+        let q_buf = Padded::new(ctx, &f32_bytes(&q_f32), 0);
+        let k_buf = Padded::new(ctx, &k_raw, 0);
+        let v_buf = Padded::new(ctx, &v_raw, 0);
+        let sk_buf = Padded::new(ctx, &sink_k_raw, 0);
+        let sv_buf = Padded::new(ctx, &sink_v_raw, 0);
+        let ml = m_rows * hkv * gqa;
+
+        let run_one = |kname: &'static str, grid: [usize; 3]| {
+            let m_buf = Padded::new(ctx, &vec![0u8; ml * 4], 0);
+            let l_buf = Padded::new(ctx, &vec![0u8; ml * 4], 0);
+            let o_buf = Padded::new(ctx, &vec![0u8; ml * hd * 4], 0);
+            let st_buf = Padded::new(ctx, &u32_bytes(&[0]), 0);
+            let use_sinks = ring_mode && sink_exact > 0 && sealed_rows > 0;
+            let call = DerivedExactTailCall {
+                q: q_buf.all(),
+                k_cache: k_buf.all(),
+                v_cache: v_buf.all(),
+                sink_k: if use_sinks { Some(sk_buf.all()) } else { None },
+                sink_v: if use_sinks { Some(sv_buf.all()) } else { None },
+                kv_len: None,
+                out_m: m_buf.all(),
+                out_l: l_buf.all(),
+                out_v: o_buf.all(),
+                status: st_buf.all(),
+                shape: DerivedExactTailShape {
+                    head_dim: hd,
+                    gqa_group: gqa,
+                    n_kv_head: hkv,
+                    cache_rows,
+                    sink_exact,
+                    sealed_rows,
+                    n_splits: 1,
+                    ring_mode,
+                    p0,
+                    m_rows,
+                    scale,
+                },
+            };
+            let mut frame = ctx.frame();
+            let shared = frame.shared();
+            let (bindings, p) = plan_exact_tail_call(shared, &call).expect("plan");
+            let mut bytes = [0u8; 56];
+            bytes[0..4].copy_from_slice(&p.head_dim.to_le_bytes());
+            bytes[4..8].copy_from_slice(&p.gqa_group.to_le_bytes());
+            bytes[8..12].copy_from_slice(&p.n_kv_head.to_le_bytes());
+            bytes[12..16].copy_from_slice(&p.cache_rows.to_le_bytes());
+            bytes[16..20].copy_from_slice(&p.sink_exact.to_le_bytes());
+            bytes[20..24].copy_from_slice(&p.sealed_rows.to_le_bytes());
+            bytes[24..28].copy_from_slice(&p.n_splits.to_le_bytes());
+            bytes[28..32].copy_from_slice(&p.ring_mode.to_le_bytes());
+            bytes[32..36].copy_from_slice(&p.p0.to_le_bytes());
+            bytes[36..40].copy_from_slice(&p.m_rows.to_le_bytes());
+            bytes[40..44].copy_from_slice(&p.has_sinks.to_le_bytes());
+            bytes[44..48].copy_from_slice(&p.has_kv_len.to_le_bytes());
+            bytes[48..52].copy_from_slice(&p.scale.to_le_bytes());
+            bytes[52..56].copy_from_slice(&p.pad.to_le_bytes());
+            let k = shared.kernel(kname, SOURCE).expect("kernel");
+            frame
+                .encode(&k, &bindings, &bytes, grid, [THREADS, 1, 1], 1)
+                .expect("encode");
+            frame.drain().expect("drain");
+            assert_eq!(read_u32(&st_buf, kname), 0, "{case_name} {kname}");
+            (
+                floats(&m_buf.read("m")),
+                floats(&l_buf.read("l")),
+                floats(&o_buf.read("v")),
+            )
+        };
+        let (mr, lr, vr) = run_one(KERNEL_EXACT_TAIL_D128, [THREADS, hkv, m_rows]);
+        let (mq, lq, vq) = run_one(
+            KERNEL_EXACT_TAIL_PREFILL_QT16_D128,
+            [THREADS, (m_rows * gqa).div_ceil(16), hkv],
+        );
+        let max_dm = mr
+            .iter()
+            .zip(&mq)
+            .map(|(&a, &b)| {
+                if a == f32::NEG_INFINITY && b == f32::NEG_INFINITY {
+                    0.0
+                } else {
+                    (a - b).abs()
+                }
+            })
+            .fold(0.0f32, f32::max);
+        let max_dl = lr
+            .iter()
+            .zip(&lq)
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_dv = vr
+            .iter()
+            .zip(&vq)
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_v = vr.iter().map(|a| a.abs()).fold(1.0f32, f32::max);
+        assert!(
+            max_dm < 5e-3 && max_dl < 5e-2 && max_dv / max_v < 5e-3,
+            "{case_name}: max_dm={max_dm} max_dl={max_dl} max_dv={max_dv} rel_v={}",
+            max_dv / max_v
+        );
+    }
+}
+
+#[test]
+fn metal_derived_k2v1_prefill_qt16_d128_matches_gqa4_and_tail_masks() {
+    use super::{
+        KERNEL_PREFILL_GQA4_D128, KERNEL_PREFILL_QT16_D128, SOURCE, THREADS, encode_gqa_params,
+        plan_gqa_call_inner,
+    };
+    let rig = Rig::new();
+    let ctx = &rig.ctx;
+    let (hd, k_rw, v_rw) = (128usize, 16usize, 17usize);
+    let scale = (hd as f32).sqrt().recip();
+    for &(case_name, uniform, m_rows, gqa, hkv, rows, n_pages) in &[
+        ("k4v4_3p_m128_r64", true, 128, 4, 2, 64, 3),
+        ("varbit_3p_tail_m5_r64", false, 5, 4, 2, 64, 3),
+    ] {
+        let page_heads = n_pages * hkv;
+        let q_f32 = synth(m_rows * hkv * gqa * hd, 0x7101);
+        let k_packed: Vec<u32> = (0..page_heads * rows * k_rw)
+            .map(|i| (i as u32).wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A)
+            .collect();
+        let v_packed: Vec<u32> = (0..page_heads * rows * v_rw)
+            .map(|i| {
+                if i % v_rw + 1 == v_rw {
+                    u32::from(f32_to_f16_bits(0.4 + ((i / v_rw) % 7) as f32 * 0.1))
+                } else {
+                    (i as u32).wrapping_mul(0x85EB_CA6B) ^ 0x1357_9BDF
+                }
+            })
+            .collect();
+        let mut bits_vec = vec![4.0f32; hd];
+        if !uniform {
+            for (d, slot) in bits_vec.iter_mut().enumerate() {
+                *slot = if d < 16 {
+                    7.0
+                } else if d < 48 {
+                    5.0
+                } else if d < 96 {
+                    4.0
+                } else if d < 116 {
+                    2.0
+                } else {
+                    0.0
+                };
+            }
+        }
+        let mut k_inv = Vec::with_capacity(page_heads * hd * hd);
+        let mut v_inv = Vec::with_capacity(page_heads * hd * hd);
+        let mut k_aux = Vec::with_capacity(page_heads * 3 * hd);
+        let mut v_aux = Vec::with_capacity(page_heads * 3 * hd);
+        for t in 0..page_heads {
+            for d in 0..(hd * hd) {
+                k_inv.push((((d + t * 17) % 127) as i8) - 63);
+                v_inv.push((((d + t * 29) % 127) as i8) - 63);
+            }
+            for (seed, dst) in [(t as u32 + 1, &mut k_aux), (t as u32 + 31, &mut v_aux)] {
+                for d in 0..hd {
+                    dst.push(0.012 + ((d as u32 + seed) % 9) as f32 * 0.002);
+                }
+                for d in 0..hd {
+                    dst.push(((d as f32) * 0.07 + seed as f32).sin() * 0.04);
+                }
+                dst.extend_from_slice(&bits_vec);
+            }
+        }
+        let q_buf = Padded::new(ctx, &f32_bytes(&q_f32), 0);
+        let kp_buf = Padded::new(ctx, &u32_bytes(&k_packed), 0);
+        let vp_buf = Padded::new(ctx, &u32_bytes(&v_packed), 0);
+        let ki_buf = Padded::new(ctx, &i8_bytes(&k_inv), 0);
+        let vi_buf = Padded::new(ctx, &i8_bytes(&v_inv), 0);
+        let ka_buf = Padded::new(ctx, &f32_bytes(&k_aux), 0);
+        let va_buf = Padded::new(ctx, &f32_bytes(&v_aux), 0);
+        let ml = m_rows * hkv * gqa;
+        let shape = DerivedK2v1GqaShape {
+            head_dim: hd,
+            rows,
+            k_row_words: k_rw,
+            v_row_words: v_rw,
+            n_splits: 1,
+            gqa_group: gqa,
+            scale,
+        };
+        let run_one = |kname: &'static str, grid: [usize; 3]| {
+            let m_buf = Padded::new(ctx, &vec![0u8; ml * 4], 0);
+            let l_buf = Padded::new(ctx, &vec![0u8; ml * 4], 0);
+            let o_buf = Padded::new(ctx, &vec![0u8; ml * hd * 4], 0);
+            let st_buf = Padded::new(ctx, &u32_bytes(&[0]), 0);
+            let call = DerivedK2v1GqaCall {
+                q: q_buf.all(),
+                k_packed: kp_buf.all(),
+                k_inv8: ki_buf.all(),
+                k_aux: ka_buf.all(),
+                v_packed: vp_buf.all(),
+                v_inv8: vi_buf.all(),
+                v_aux: va_buf.all(),
+                out_m: m_buf.all(),
+                out_l: l_buf.all(),
+                out_v: o_buf.all(),
+                status: st_buf.all(),
+                shape,
+            };
+            let mut frame = ctx.frame();
+            let shared = frame.shared();
+            let (bindings, p) =
+                plan_gqa_call_inner(shared, &call, n_pages, hkv, m_rows, false, true)
+                    .expect("plan");
+            let bytes = encode_gqa_params(&p);
+            let k = shared.kernel(kname, SOURCE).expect("kernel");
+            frame
+                .encode(&k, &bindings, &bytes, grid, [THREADS, 1, 1], 1)
+                .expect("encode");
+            frame.drain().expect("drain");
+            assert_eq!(read_u32(&st_buf, kname), 0);
+            (
+                floats(&m_buf.read("m")),
+                floats(&l_buf.read("l")),
+                floats(&o_buf.read("v")),
+            )
+        };
+        let (mr, lr, vr) = run_one(KERNEL_PREFILL_GQA4_D128, [THREADS, m_rows, hkv]);
+        let (mq, lq, vq) = run_one(
+            KERNEL_PREFILL_QT16_D128,
+            [THREADS, (m_rows * gqa).div_ceil(16), hkv],
+        );
+        let dm = mr
+            .iter()
+            .zip(&mq)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let dl = lr
+            .iter()
+            .zip(&lq)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let dv = vr
+            .iter()
+            .zip(&vq)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_v = vr.iter().map(|a| a.abs()).fold(1.0f32, f32::max);
+        assert!(
+            dm < 2e-3 && dl < 2e-3 && dv / max_v < 5e-4,
+            "{case_name}: dm={dm} dl={dl} rel_v={}",
+            dv / max_v
+        );
+    }
+}
