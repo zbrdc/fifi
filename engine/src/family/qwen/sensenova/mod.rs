@@ -187,8 +187,8 @@ impl LoopPlan {
 
     /// The trunk as the family builder takes it: one visit per logical layer.
     #[cfg(feature = "native-cuda")]
-    pub(crate) fn visits(&self) -> Vec<crate::family::qwen::recipe::Visit> {
-        use crate::family::qwen::recipe::{Streams, Visit};
+    pub(crate) fn visits(&self) -> Vec<crate::family::step::trunk_recipe::Visit> {
+        use crate::family::step::trunk_recipe::{Streams, Visit};
         (0..TRUNK_LAYERS)
             .map(|il| {
                 let p = self.physical(il);

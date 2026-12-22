@@ -24,7 +24,7 @@ use crate::family::{
     mem::moe_evict::{MoeEvictQualificationEnvelope, MoeEvictStructuralProfile},
     muse_glimmer::{ARCH as MUSE_GLIMMER_ARCH, MuseGlimmerGgufSpec},
     project::cuda::{CudaWeights, served_admission},
-    qwen::recipe::{Model, ROUTED_EXPERTS, layers, routed_experts, tensors},
+    qwen::recipe::{ROUTED_EXPERTS, routed_experts},
     session::{DecodeSession, StoreLimits},
     session_park::SingleEngineGuard,
     step::card_device::{CardDevice, acquire_card_guard, embed_table_keep_free, open_card_disk},
@@ -34,6 +34,7 @@ use crate::family::{
     step::prefill_geometry::PrefillGeometry,
     step::recipe::{dense_tensors, gate_fuses},
     step::state_disk::{DiskPlan, TIER_LABEL},
+    step::trunk_recipe::{Model, layers, tensors},
 };
 use crate::kernels::cuda::CudaContext;
 use crate::sched::worker::{Engine, ReadyNote};

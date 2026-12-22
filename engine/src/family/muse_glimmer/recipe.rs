@@ -787,7 +787,6 @@ mod tests {
 mod cuda_tests {
     use super::*;
     use crate::family::project::cuda::{CudaWeights, served_admission};
-    use crate::family::qwen::recipe::tensors;
     use crate::family::step::card_device::{CardDevice, embed_table_keep_free};
     use crate::family::step::expert_store::{
         load_planned_native_dense_uninterleave_qk, swa_kv_device_reserve,
@@ -795,6 +794,7 @@ mod cuda_tests {
     use crate::family::step::loop_step::step::LoopStep;
     use crate::family::step::recipe::{dense_tensors, gate_fuses};
     use crate::family::step::stepper::DeviceStep;
+    use crate::family::step::trunk_recipe::tensors;
     use crate::kernels::cuda::CudaContext;
     use crate::weights::GgufLimits;
     use std::path::PathBuf;

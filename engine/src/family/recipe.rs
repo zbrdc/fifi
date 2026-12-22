@@ -1109,7 +1109,7 @@ mod tests {
         use super::*;
         use crate::family::gguf_model::Inventory;
         use crate::family::qwen::qwen36::recipe_map::Qwen36GgufMap;
-        use crate::family::qwen::recipe::{Blocks, every_nth_attends, layers as specialist};
+        use crate::family::step::trunk_recipe::{Blocks, every_nth_attends, layers as specialist};
         use std::collections::BTreeSet;
 
         fn mixer(layer: &Layer) -> (&'static str, usize) {

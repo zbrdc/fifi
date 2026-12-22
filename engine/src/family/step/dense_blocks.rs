@@ -19,11 +19,11 @@ use crate::weights::{GgufHeader, GgufType};
 #[cfg(feature = "native-cuda")]
 use crate::family::project::cuda::{BorrowedLoader, CudaWeights, TensorKind};
 #[cfg(feature = "native-cuda")]
-use crate::family::qwen::recipe::{Model, Visit, layers, tensors};
-#[cfg(feature = "native-cuda")]
 use crate::family::step::chunk_identity::gguf_model_and_tokenizer_digests;
 #[cfg(feature = "native-cuda")]
 use crate::family::step::recipe::{Forward, Layer, Mixer, Site, dense_tensors, gate_fuses};
+#[cfg(feature = "native-cuda")]
+use crate::family::step::trunk_recipe::{Model, Visit, layers, tensors};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::CudaContext;
 #[cfg(feature = "native-cuda")]

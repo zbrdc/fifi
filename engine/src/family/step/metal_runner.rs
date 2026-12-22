@@ -131,7 +131,8 @@ impl MetalStepRunner {
             scale_override,
         )?;
         let s = &model.shape;
-        let (layers, slots) = qwen_recipe::layers(&model.visits, model.blocks);
+        let (layers, slots) =
+            crate::family::step::trunk_recipe::layers(&model.visits, model.blocks);
         let weights_hex = crate::weights::sha256_hex(
             &crate::weights::gguf_identity_digest(map.header(), path, None).map_err(|error| {
                 EngError::Checkpoint(format!("qwen36 metal prefix identity: {error}"))

@@ -10,7 +10,6 @@ use crate::EngError;
 use crate::family::executor::{ExecutorOps, GenerationState};
 use crate::family::pooled_sessions::{PartHost, PooledSessions};
 use crate::family::project::cuda::{CudaWeight, CudaWeights};
-use crate::family::qwen::recipe::{Blocks, Model, Visit, every_nth_attends, layers};
 use crate::family::session::{DecodeSession, Kept, Limits, TokenStepper};
 use crate::family::session_park::{
     AnchorKind, ParkReason, SessionParkConfig, SessionParkStore, SessionParkTelemetry,
@@ -18,6 +17,7 @@ use crate::family::session_park::{
 use crate::family::step::dormant_exec::StepPlanSpec;
 use crate::family::step::loop_shape::{LoopShape, RopePlan};
 use crate::family::step::stepper::{DeviceStep, DeviceStepper, ShortlistIo};
+use crate::family::step::trunk_recipe::{Blocks, Model, Visit, every_nth_attends, layers};
 use crate::kernels::cuda::{CudaContext, QuantTensor, device_present};
 use crate::tokenizer::{IncrementalDecoder, Tokenizer};
 use crate::weights::GgufType;

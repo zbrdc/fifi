@@ -1039,7 +1039,8 @@ fn card_reports_where_the_quantized_routes_leave_the_exact_one() {
 /// Not a gate: the rows are compared outside, against another engine on the same ids.
 #[test]
 fn card_runs_the_routed_expert_model_of_the_lineage() {
-    use crate::family::qwen::recipe::{layers, routed_experts, tensors};
+    use crate::family::qwen::recipe::routed_experts;
+    use crate::family::step::trunk_recipe::{layers, tensors};
     const SEED: usize = 16;
     let (Ok(path), Ok(out)) = (
         std::env::var("QWEN_EXPERTS_GGUF"),
@@ -1200,9 +1201,9 @@ fn card_runs_the_routed_expert_model_of_the_lineage() {
 #[test]
 #[ignore = "real checkpoint: set FIFI_WINDOW_PARITY_GGUF"]
 fn card_records_where_windows_leave_the_served_decodes_bits() {
-    use crate::family::qwen::recipe::Model;
     use crate::family::step::card_device::{CardDevice, acquire_card_guard};
     use crate::family::step::prefill_geometry::PrefillGeometry;
+    use crate::family::step::trunk_recipe::Model;
     use crate::family::step::window_parity;
 
     let Ok(path) = std::env::var("FIFI_WINDOW_PARITY_GGUF") else {
@@ -1514,11 +1515,11 @@ impl TargetEmbedding for GgufEmbedding {
 #[test]
 #[ignore = "real checkpoint: set FIFI_WINDOW_PARITY_GGUF"]
 fn card_windows_beside_their_steps_through_the_verify_paths() {
-    use crate::family::qwen::recipe::Model;
     use crate::family::speculate::taps::{
         FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, TargetTapSpec,
     };
     use crate::family::step::card_device::CardDevice;
+    use crate::family::step::trunk_recipe::Model;
     use crate::family::step::window_parity;
 
     let Ok(path) = std::env::var("FIFI_WINDOW_PARITY_GGUF") else {
@@ -2057,7 +2058,8 @@ fn card_reports_the_parts_of_a_served_step() {
 /// larger two take the chunk kernels of the delta rule and the products.
 #[test]
 fn card_reports_where_an_exact_chunk_leaves_the_exact_row() {
-    use crate::family::qwen::recipe::{layers, routed_experts, tensors};
+    use crate::family::qwen::recipe::routed_experts;
+    use crate::family::step::trunk_recipe::{layers, tensors};
     let (Ok(path), Ok(out)) = (
         std::env::var("QWEN_EXPERTS_GGUF"),
         std::env::var("QWEN_EXPERTS_ROWS_OUT"),
@@ -3325,9 +3327,9 @@ fn card_chunk_of_one_against_the_decode_walk() {
 fn dormant_loopstep_arm_d_exactness_cancellation_and_graph_replay() {
     use super::step::LoopStep;
     use crate::family::project::cuda::{CudaWeight, CudaWeights};
-    use crate::family::qwen::recipe::{Blocks, Model, Visit, every_nth_attends};
     use crate::family::step::dormant_exec::{DormantExecConfig, DormantMode};
     use crate::family::step::loop_shape::{LoopShape, RopePlan};
+    use crate::family::step::trunk_recipe::{Blocks, Model, Visit, every_nth_attends};
     use crate::kernels::cuda::QuantTensor;
     use crate::weights::GgufType;
 
@@ -4936,10 +4938,10 @@ fn sensenova_dflash2_long_context_sweep() {
 #[test]
 fn loop_step_multi_session_exact_dormant_parity_grow_snapshot_and_drop_cleanup() {
     use crate::family::project::cuda::{CudaWeight, CudaWeights};
-    use crate::family::qwen::recipe::{Blocks, Model, Visit, every_nth_attends};
     use crate::family::sampler::{Sampler, SamplingParams};
     use crate::family::step::dormant_exec::{DormantExecConfig, DormantMode};
     use crate::family::step::loop_shape::{LoopShape, RopePlan};
+    use crate::family::step::trunk_recipe::{Blocks, Model, Visit, every_nth_attends};
     use crate::kernels::cuda::QuantTensor;
     use crate::weights::GgufType;
 
@@ -6152,7 +6154,7 @@ fn sensenova_q8_kv_quality_and_512k_envelope() {
 
     // 1. Measure F16 vs Int8G32 KV bytes/pos and actual 256K/512K memory envelope.
     let s = &model.shape;
-    let (_, sl) = crate::family::qwen::recipe::layers(&model.visits, model.blocks);
+    let (_, sl) = crate::family::step::trunk_recipe::layers(&model.visits, model.blocks);
     let f16_bytes_per_pos = 2 * sl.attend * plane_bytes(1, s.heads_kv, s.head_dim, false);
     let q8_bytes_per_pos = 2 * sl.attend * plane_bytes(1, s.heads_kv, s.head_dim, true);
     let info_weights = ctx.memory_info().expect("memory_info");
@@ -6284,7 +6286,7 @@ fn sensenova_q8_kv_quality_and_512k_envelope() {
 
 struct SynthG4Fixture {
     ctx: Rc<CudaContext>,
-    model: crate::family::qwen::recipe::Model,
+    model: crate::family::step::trunk_recipe::Model,
     routing: super::step::Routing,
     loaded: crate::family::project::cuda::CudaWeights,
     embed_table: Vec<f32>,
@@ -6301,8 +6303,8 @@ const SYNTH_CEILING_ROWS: usize = 512;
 impl SynthG4Fixture {
     fn open() -> Self {
         use crate::family::project::cuda::{CudaWeight, CudaWeights};
-        use crate::family::qwen::recipe::{Blocks, Model, Visit, every_nth_attends};
         use crate::family::step::loop_shape::{LoopShape, RopePlan};
+        use crate::family::step::trunk_recipe::{Blocks, Model, Visit, every_nth_attends};
         use crate::kernels::cuda::QuantTensor;
         use crate::weights::GgufType;
 

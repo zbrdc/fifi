@@ -19,7 +19,7 @@ use crate::family::qwen::sensenova::LoopPlan;
 /// name. The serve wiring takes the same list from the model's layers; the tests here pin it.
 #[cfg(all(test, feature = "native-cuda"))]
 pub(crate) fn tensor_names(plan: &LoopPlan) -> Vec<String> {
-    use crate::family::qwen::recipe::{Blocks, layers, tensors};
+    use crate::family::step::trunk_recipe::{Blocks, layers, tensors};
     let blocks = Blocks {
         split_delta_inputs: false,
         experts: false,

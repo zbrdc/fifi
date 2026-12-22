@@ -376,6 +376,18 @@ pub(crate) mod state_disk;
 pub(crate) mod stepper;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod tail;
+#[cfg(any(
+    feature = "native-cuda",
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(
+        dead_code,
+        reason = "the shared step modules are live on native-Metal builds through metal_runner and on CUDA families; the allow covers builds where only a subset of trunk_recipe items are reached"
+    )
+)]
+pub(crate) mod trunk_recipe;
 #[allow(
     dead_code,
     reason = "shared speculative verify adapter adopted incrementally by device families"
