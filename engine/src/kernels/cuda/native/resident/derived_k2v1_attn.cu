@@ -2332,6 +2332,12 @@ static int launch_exact_tail_common(const inference_cuda_derived_exact_tail_ring
             }
         } else {
             if (in->kv_len != NULL) return INFERENCE_CUDA_INVALID_ARGUMENT;
+            if ((size_t)in->p0 + (size_t)in->m_rows > 2147483647u) {
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            }
+        }
+        if ((size_t)in->sink_exact + (size_t)in->sealed_rows > 2147483647u) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         if (in->ring_mode == 0) {
             if (in->sink_k != NULL || in->sink_v != NULL) return INFERENCE_CUDA_INVALID_ARGUMENT;
@@ -3210,6 +3216,7 @@ struct KvFinishTableArgs {
     int *status;
     int n_tok, n_kv_head, head_dim, v_splits, is_v;
     float avg_bits;
+    int uniform_bits;
 };
 
 __device__ __forceinline__ size_t tri_upper_idx(int i, int j, int hd) {
@@ -3660,68 +3667,78 @@ __global__ void derived_kv_finish_table_k(KvFinishTableArgs a) {
         return;
     }
 
-    /* Sequential alloc_bits + pack_perm in tid == 0 matching kvq_codec::{alloc_bits,pack_perm}. */
+    /* Sequential alloc_bits (or uniform allocation) + pack_perm in tid == 0. */
     if (tid == 0) {
-        const long long max_bits = 8;
-        long long target = llrint((double)a.avg_bits * (double)hd);
-        if (target < 0) target = 0;
-        if (target > (long long)hd * max_bits) target = (long long)hd * max_bits;
-        double lo = INFINITY;
-        double hi = -INFINITY;
-        for (int c = 0; c < hd; ++c) {
-            const double var = (double)sm_sig[c] * (double)sm_sig[c];
-            const double id = 0.5 * log2(var > 1e-30 ? var : 1e-30);
-            sm_ideal[c] = id;
-            if (id < lo) lo = id;
-            if (id > hi) hi = id;
-        }
-        lo -= 20.0;
-        hi += 20.0;
-        double th = 0.0;
-        for (int it = 0; it < 60; ++it) {
-            th = (lo + hi) * 0.5;
-            double sum = 0.0;
+        if (a.uniform_bits != 0) {
+            double br = rint((double)a.avg_bits);
+            if (br < 0.0) br = 0.0;
+            if (br > 8.0) br = 8.0;
+            const uint8_t ub = (uint8_t)(int)br;
             for (int c = 0; c < hd; ++c) {
-                double x = sm_ideal[c] - th;
-                if (x < 0.0) x = 0.0;
-                if (x > (double)max_bits) x = (double)max_bits;
-                sum += x;
+                sm_bits[c] = ub;
             }
-            if (sum > (double)target)
-                lo = th;
-            else
-                hi = th;
-        }
-        long long sum = 0;
-        for (int c = 0; c < hd; ++c) {
-            sm_ideal[c] -= th;
-            double r = rint(sm_ideal[c]);
-            if (r < 0.0) r = 0.0;
-            if (r > (double)max_bits) r = (double)max_bits;
-            sm_bits[c] = (uint8_t)(int)r;
-            sum += (long long)sm_bits[c];
-        }
-        while (sum != target) {
-            int best = -1;
+        } else {
+            const long long max_bits = 8;
+            long long target = llrint((double)a.avg_bits * (double)hd);
+            if (target < 0) target = 0;
+            if (target > (long long)hd * max_bits) target = (long long)hd * max_bits;
+            double lo = INFINITY;
+            double hi = -INFINITY;
             for (int c = 0; c < hd; ++c) {
-                const bool in_range =
-                    (sum > target) ? ((int)sm_bits[c] > 0) : ((int)sm_bits[c] < (int)max_bits);
-                if (!in_range) continue;
-                bool better = (best < 0);
-                if (!better) {
-                    const double dc = (double)sm_bits[c] - sm_ideal[c];
-                    const double db = (double)sm_bits[best] - sm_ideal[best];
-                    better = (sum > target) ? (dc > db) : (dc < db);
+                const double var = (double)sm_sig[c] * (double)sm_sig[c];
+                const double id = 0.5 * log2(var > 1e-30 ? var : 1e-30);
+                sm_ideal[c] = id;
+                if (id < lo) lo = id;
+                if (id > hi) hi = id;
+            }
+            lo -= 20.0;
+            hi += 20.0;
+            double th = 0.0;
+            for (int it = 0; it < 60; ++it) {
+                th = (lo + hi) * 0.5;
+                double sum = 0.0;
+                for (int c = 0; c < hd; ++c) {
+                    double x = sm_ideal[c] - th;
+                    if (x < 0.0) x = 0.0;
+                    if (x > (double)max_bits) x = (double)max_bits;
+                    sum += x;
                 }
-                if (better) best = c;
+                if (sum > (double)target)
+                    lo = th;
+                else
+                    hi = th;
             }
-            if (best < 0) break;
-            if (sum > target) {
-                sm_bits[best] = (uint8_t)((int)sm_bits[best] - 1);
-                sum -= 1;
-            } else {
-                sm_bits[best] = (uint8_t)((int)sm_bits[best] + 1);
-                sum += 1;
+            long long sum = 0;
+            for (int c = 0; c < hd; ++c) {
+                sm_ideal[c] -= th;
+                double r = rint(sm_ideal[c]);
+                if (r < 0.0) r = 0.0;
+                if (r > (double)max_bits) r = (double)max_bits;
+                sm_bits[c] = (uint8_t)(int)r;
+                sum += (long long)sm_bits[c];
+            }
+            while (sum != target) {
+                int best = -1;
+                for (int c = 0; c < hd; ++c) {
+                    const bool in_range =
+                        (sum > target) ? ((int)sm_bits[c] > 0) : ((int)sm_bits[c] < (int)max_bits);
+                    if (!in_range) continue;
+                    bool better = (best < 0);
+                    if (!better) {
+                        const double dc = (double)sm_bits[c] - sm_ideal[c];
+                        const double db = (double)sm_bits[best] - sm_ideal[best];
+                        better = (sum > target) ? (dc > db) : (dc < db);
+                    }
+                    if (better) best = c;
+                }
+                if (best < 0) break;
+                if (sum > target) {
+                    sm_bits[best] = (uint8_t)((int)sm_bits[best] - 1);
+                    sum -= 1;
+                } else {
+                    sm_bits[best] = (uint8_t)((int)sm_bits[best] + 1);
+                    sum += 1;
+                }
             }
         }
         for (int c = 0; c < hd; ++c) {
@@ -3881,7 +3898,8 @@ extern "C" int inference_cuda_derived_kv_finish_table_launch(
         }
         if (in->n_tok < 1 || in->n_kv_head < 1 || in->n_kv_head > 65535 || in->head_dim < kWarp ||
             in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0 || !isfinite(in->avg_bits) ||
-            in->avg_bits < 0.f || in->avg_bits > 8.f) {
+            in->avg_bits < 0.f || in->avg_bits > 8.f ||
+            (in->uniform_bits != 0 && in->uniform_bits != 1) || in->pad != 0) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         KvFinishTableArgs a = {};
@@ -3901,6 +3919,7 @@ extern "C" int inference_cuda_derived_kv_finish_table_launch(
         a.v_splits = in->v_splits;
         a.is_v = in->is_v;
         a.avg_bits = in->avg_bits;
+        a.uniform_bits = in->uniform_bits;
         Failure failure;
         derived_kv_finish_table_k<<<in->n_kv_head, 256, 0, (cudaStream_t)stream>>>(a);
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);

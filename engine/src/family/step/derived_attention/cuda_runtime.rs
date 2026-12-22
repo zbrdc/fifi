@@ -763,6 +763,7 @@ impl SlotState {
                     false,
                 )?);
             }
+            let uniform_bits = crate::family::step::derived_state::uniform_bits_enabled();
             let gpu = self.gpu.as_ref().expect("gpu batch ready");
             for (is_v, src_cache, avg_bits, row_words) in [
                 (false, k_cache, f32::from(cfg.key_bits), k_rw),
@@ -833,6 +834,7 @@ impl SlotState {
                     if is_v { seal.v_splits } else { 0 },
                     is_v,
                     avg_bits,
+                    uniform_bits,
                     seal.mu_f32.range(0, seal.mu_f32.bytes())?,
                     seal.inv_f32.range(0, seal.inv_f32.bytes())?,
                     seal.sigma_f32.range(0, seal.sigma_f32.bytes())?,

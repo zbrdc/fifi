@@ -3600,6 +3600,7 @@ fn derived_kv_fit_cov_and_finish_table_parity_and_refusals() {
             if is_v { v_splits } else { 0 },
             is_v,
             avg_bits,
+            false,
             mu_f32.range(0, mu_f32.bytes()).expect("m"),
             inv_f32.range(0, inv_f32.bytes()).expect("i"),
             sig_f32.range(0, sig_f32.bytes()).expect("sg"),
@@ -3811,6 +3812,7 @@ fn derived_kv_fit_cov_and_finish_table_parity_and_refusals() {
             0,
             true,
             4.0,
+            false,
             mu_f32.range(0, mu_f32.bytes()).expect("m"),
             inv_f32.range(0, inv_f32.bytes()).expect("i"),
             sig_f32.range(0, sig_f32.bytes()).expect("sg"),
@@ -3854,6 +3856,48 @@ fn derived_kv_fit_cov_and_finish_table_parity_and_refusals() {
     .expect("nan fit_cov");
     assert_eq!(read_u32(&st_dev, &stream) & 4, 4);
 
+    // Uniform bit allocation parity: uniform_bits=true sets every component to avg_bits rounded
+    // ties-to-even, matching kvq_codec::fit_bits_uniform.
+    st_dev
+        .write_at(&stream, 0, &0u32.to_le_bytes())
+        .expect("clr");
+    let mut sig_uni = vec![1.0f32; hkv * hd];
+    sig_uni[0] = 64.0;
+    sig_uni[hd - 1] = 1e-4;
+    let sig_uni_bytes: Vec<u8> = sig_uni.iter().flat_map(|v| v.to_le_bytes()).collect();
+    sig_f32
+        .write_at(&stream, 0, &sig_uni_bytes)
+        .expect("sig uni");
+    ctx.derived_kv_finish_table(
+        &stream,
+        n_rows,
+        hkv,
+        hd,
+        0,
+        false,
+        2.5,
+        true,
+        mu_f32.range(0, mu_f32.bytes()).expect("m"),
+        inv_f32.range(0, inv_f32.bytes()).expect("i"),
+        sig_f32.range(0, sig_f32.bytes()).expect("sg"),
+        None,
+        step_f32.range(0, step_f32.bytes()).expect("stp"),
+        bits_u8.range(0, bits_u8.bytes()).expect("b"),
+        perm_u16.range(0, perm_u16.bytes()).expect("p"),
+        inv8_dev.range(0, inv8_dev.bytes()).expect("i8"),
+        aux_dev.range(0, aux_dev.bytes()).expect("ax"),
+        st_dev.range(0, 4).expect("st"),
+    )
+    .expect("uniform finish_table");
+    assert_eq!(read_u32(&st_dev, &stream), 0, "uniform status");
+    let mut uni_bits = vec![0u8; hkv * hd];
+    bits_u8.read_at(&stream, 0, &mut uni_bits).expect("rb uni");
+    assert!(
+        uni_bits.iter().all(|&b| b == 2),
+        "rint(2.5) ties-to-even expected all 2s, got {:?}",
+        &uni_bits[..8]
+    );
+
     // Non-finite sigma in derived_kv_finish_table sets device status bit 4 cleanly.
     st_dev
         .write_at(&stream, 0, &0u32.to_le_bytes())
@@ -3869,6 +3913,7 @@ fn derived_kv_fit_cov_and_finish_table_parity_and_refusals() {
         0,
         false,
         4.0,
+        false,
         mu_f32.range(0, mu_f32.bytes()).expect("m"),
         inv_f32.range(0, inv_f32.bytes()).expect("i"),
         sig_f32.range(0, sig_f32.bytes()).expect("sg"),

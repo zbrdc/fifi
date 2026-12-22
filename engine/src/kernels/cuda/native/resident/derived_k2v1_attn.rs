@@ -322,6 +322,8 @@ struct DerivedKvFinishTableArgsRaw {
     v_splits: c_int,
     is_v: c_int,
     avg_bits: c_float,
+    uniform_bits: c_int,
+    pad: c_int,
 }
 
 const _: () = assert!(
@@ -332,11 +334,13 @@ const _: () = assert!(
         && offset_of!(DerivedKvFitCovArgsRaw, qcov_reg_eps) == 108
 );
 const _: () = assert!(
-    size_of::<DerivedKvFinishTableArgsRaw>() == 104
+    size_of::<DerivedKvFinishTableArgsRaw>() == 112
         && align_of::<DerivedKvFinishTableArgsRaw>() == 8
         && offset_of!(DerivedKvFinishTableArgsRaw, status) == 72
         && offset_of!(DerivedKvFinishTableArgsRaw, n_tok) == 80
         && offset_of!(DerivedKvFinishTableArgsRaw, avg_bits) == 100
+        && offset_of!(DerivedKvFinishTableArgsRaw, uniform_bits) == 104
+        && offset_of!(DerivedKvFinishTableArgsRaw, pad) == 108
 );
 
 const _: () = assert!(
@@ -679,6 +683,7 @@ pub(in crate::kernels::cuda) struct DerivedKvFinishTableDataRaw<'a> {
     pub(in crate::kernels::cuda) v_splits: c_int,
     pub(in crate::kernels::cuda) is_v: c_int,
     pub(in crate::kernels::cuda) avg_bits: c_float,
+    pub(in crate::kernels::cuda) uniform_bits: c_int,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1694,6 +1699,8 @@ pub(in crate::kernels::cuda) fn derived_exact_tail_ring_launch(
         || !(1..=65_535).contains(&m)
         || !(0..=1).contains(&io.ring_mode)
         || io.p0 < -1
+        || (io.p0 >= 0 && io.p0.checked_add(io.m_rows).is_none())
+        || i.sink_exact.checked_add(i.sealed_rows).is_none()
     {
         return Err(invalid_argument());
     }
@@ -2289,6 +2296,7 @@ pub(in crate::kernels::cuda) fn derived_kv_finish_table_launch(
         || !(32..=256).contains(&hd)
         || !hd.is_multiple_of(32)
         || !(0..=1).contains(&io.is_v)
+        || !(0..=1).contains(&io.uniform_bits)
         || !io.avg_bits.is_finite()
         || !(0.0..=8.0).contains(&io.avg_bits)
     {
@@ -2357,6 +2365,8 @@ pub(in crate::kernels::cuda) fn derived_kv_finish_table_launch(
         v_splits: io.v_splits,
         is_v: io.is_v,
         avg_bits: io.avg_bits,
+        uniform_bits: io.uniform_bits,
+        pad: 0,
     };
     let mut stage = STAGE_NONE;
     // SAFETY: sizes, alignments, and pairwise disjointness verified above and rechecked in C.

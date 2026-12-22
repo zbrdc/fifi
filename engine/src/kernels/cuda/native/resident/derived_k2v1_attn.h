@@ -352,6 +352,8 @@ typedef struct inference_cuda_derived_kv_finish_table_args {
     int v_splits;          /* 0 if is_v == 0, else 1..64 */
     int is_v;              /* 0 or 1 */
     float avg_bits;        /* finite in 0.0..=8.0 */
+    int uniform_bits;      /* 0 or 1 */
+    int pad;               /* 0 */
 } inference_cuda_derived_kv_finish_table_args;
 
 #ifdef __cplusplus
@@ -383,7 +385,7 @@ static_assert(alignof(inference_cuda_derived_k2v1_merge_combine_rows_args) == 8 
               "inference_cuda_derived_k2v1_merge_combine_rows_args layout");
 static_assert(alignof(inference_cuda_derived_kv_fit_cov_args) == 8 && sizeof(inference_cuda_derived_kv_fit_cov_args) == 112 && offsetof(inference_cuda_derived_kv_fit_cov_args, status) == 80 && offsetof(inference_cuda_derived_kv_fit_cov_args, n_tok) == 88 && offsetof(inference_cuda_derived_kv_fit_cov_args, qcov_reg_eps) == 108,
               "inference_cuda_derived_kv_fit_cov_args layout");
-static_assert(alignof(inference_cuda_derived_kv_finish_table_args) == 8 && sizeof(inference_cuda_derived_kv_finish_table_args) == 104 && offsetof(inference_cuda_derived_kv_finish_table_args, status) == 72 && offsetof(inference_cuda_derived_kv_finish_table_args, n_tok) == 80 && offsetof(inference_cuda_derived_kv_finish_table_args, avg_bits) == 100,
+static_assert(alignof(inference_cuda_derived_kv_finish_table_args) == 8 && sizeof(inference_cuda_derived_kv_finish_table_args) == 112 && offsetof(inference_cuda_derived_kv_finish_table_args, status) == 72 && offsetof(inference_cuda_derived_kv_finish_table_args, n_tok) == 80 && offsetof(inference_cuda_derived_kv_finish_table_args, avg_bits) == 100 && offsetof(inference_cuda_derived_kv_finish_table_args, uniform_bits) == 104 && offsetof(inference_cuda_derived_kv_finish_table_args, pad) == 108,
               "inference_cuda_derived_kv_finish_table_args layout");
 static_assert(alignof(inference_cuda_derived_k2v1_attn_gqa_heads_args) == 8 && sizeof(inference_cuda_derived_k2v1_attn_gqa_heads_args) == 136 && offsetof(inference_cuda_derived_k2v1_attn_gqa_heads_args, scale) == 124 && offsetof(inference_cuda_derived_k2v1_attn_gqa_heads_args, n_kv_head) == 128 && offsetof(inference_cuda_derived_k2v1_attn_gqa_heads_args, pad) == 132,
               "inference_cuda_derived_k2v1_attn_gqa_heads_args layout");
@@ -418,7 +420,7 @@ _Static_assert(_Alignof(inference_cuda_derived_k2v1_merge_combine_rows_args) == 
                "inference_cuda_derived_k2v1_merge_combine_rows_args layout");
 _Static_assert(_Alignof(inference_cuda_derived_kv_fit_cov_args) == 8 && sizeof(inference_cuda_derived_kv_fit_cov_args) == 112 && offsetof(inference_cuda_derived_kv_fit_cov_args, status) == 80 && offsetof(inference_cuda_derived_kv_fit_cov_args, n_tok) == 88 && offsetof(inference_cuda_derived_kv_fit_cov_args, qcov_reg_eps) == 108,
                "inference_cuda_derived_kv_fit_cov_args layout");
-_Static_assert(_Alignof(inference_cuda_derived_kv_finish_table_args) == 8 && sizeof(inference_cuda_derived_kv_finish_table_args) == 104 && offsetof(inference_cuda_derived_kv_finish_table_args, status) == 72 && offsetof(inference_cuda_derived_kv_finish_table_args, n_tok) == 80 && offsetof(inference_cuda_derived_kv_finish_table_args, avg_bits) == 100,
+_Static_assert(_Alignof(inference_cuda_derived_kv_finish_table_args) == 8 && sizeof(inference_cuda_derived_kv_finish_table_args) == 112 && offsetof(inference_cuda_derived_kv_finish_table_args, status) == 72 && offsetof(inference_cuda_derived_kv_finish_table_args, n_tok) == 80 && offsetof(inference_cuda_derived_kv_finish_table_args, avg_bits) == 100 && offsetof(inference_cuda_derived_kv_finish_table_args, uniform_bits) == 104 && offsetof(inference_cuda_derived_kv_finish_table_args, pad) == 108,
                "inference_cuda_derived_kv_finish_table_args layout");
 _Static_assert(_Alignof(inference_cuda_derived_k2v1_attn_gqa_heads_args) == 8 && sizeof(inference_cuda_derived_k2v1_attn_gqa_heads_args) == 136 && offsetof(inference_cuda_derived_k2v1_attn_gqa_heads_args, scale) == 124 && offsetof(inference_cuda_derived_k2v1_attn_gqa_heads_args, n_kv_head) == 128 && offsetof(inference_cuda_derived_k2v1_attn_gqa_heads_args, pad) == 132,
                "inference_cuda_derived_k2v1_attn_gqa_heads_args layout");

@@ -1134,6 +1134,14 @@ impl CudaContext {
             || !(1..=MAX_GQA_PAGES).contains(&m_rows)
             || (p0.is_none() && (m_rows != 1 || kv_len.is_none()))
             || (p0.is_some() && kv_len.is_some())
+            || p0.is_some_and(|p| {
+                p.checked_add(m_rows)
+                    .is_none_or(|sum| sum > i32::MAX as usize)
+            })
+            || shape
+                .sink_exact
+                .checked_add(shape.sealed_rows)
+                .is_none_or(|sum| sum > i32::MAX as usize)
             || (!ring_mode && (sink_k.is_some() || sink_v.is_some()))
             || (ring_mode
                 && shape.sink_exact > 0
@@ -1757,8 +1765,8 @@ impl CudaContext {
         })
     }
 
-    /// Reduces `V` shape variance (when `is_v`), runs reverse water-filling bit allocation, builds
-    /// `perm`, and packs `inv8`/`aux` tables directly on device.
+    /// Reduces `V` shape variance (when `is_v`), runs reverse water-filling (or uniform when
+    /// `uniform_bits`) bit allocation, builds `perm`, and packs `inv8`/`aux` tables on device.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn derived_kv_finish_table(
         &self,
@@ -1769,6 +1777,7 @@ impl CudaContext {
         v_splits: usize,
         is_v: bool,
         avg_bits: f32,
+        uniform_bits: bool,
         mu: DeviceRange<'_>,
         inv: DeviceRange<'_>,
         sigma: DeviceRange<'_>,
@@ -1860,6 +1869,7 @@ impl CudaContext {
             v_splits: to_int(v_splits)?,
             is_v: c_int::from(is_v),
             avg_bits,
+            uniform_bits: c_int::from(uniform_bits),
         };
         self.launch_on(stream, move |raw_stream| {
             derived_kv_finish_table_launch(raw_stream, raw)
