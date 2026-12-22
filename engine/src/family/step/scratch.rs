@@ -42,26 +42,34 @@ fn product_q8_bytes(width: usize, rows: usize) -> Result<usize, EngError> {
     }
     #[cfg(not(feature = "native-cuda"))]
     {
-        if rows == 0 {
-            return Err(EngError::BadRequest(
-                "product_q8_bytes requires rows >= 1".to_owned(),
-            ));
-        }
-        let rows_pad = rows
-            .checked_add(15)
-            .map(|v| v & !15)
-            .ok_or_else(|| EngError::BadRequest("the q8_1 scratch size overflows".to_owned()))?;
-        let qs = k
-            .checked_mul(rows)
-            .ok_or_else(|| EngError::BadRequest("the q8_1 scratch size overflows".to_owned()))?;
-        let ds = (k / 128)
-            .checked_mul(8)
-            .and_then(|v| v.checked_mul(rows_pad))
-            .and_then(|v| v.checked_mul(4))
-            .ok_or_else(|| EngError::BadRequest("the q8_1 scratch size overflows".to_owned()))?;
-        qs.checked_add(ds)
-            .ok_or_else(|| EngError::BadRequest("the q8_1 scratch size overflows".to_owned()))
+        product_q8_bytes_portable(k, rows)
     }
+}
+
+/// The same byte count as the CUDA kernel-layout authority, for the devices that have no such
+/// authority of their own. `k` is already a multiple of 256, so the 128-wide block padding the
+/// authority applies is a no-op here; the CUDA tests pin the two against each other.
+#[cfg(any(not(feature = "native-cuda"), test))]
+fn product_q8_bytes_portable(k: usize, rows: usize) -> Result<usize, EngError> {
+    if rows == 0 {
+        return Err(EngError::BadRequest(
+            "product_q8_bytes requires rows >= 1".to_owned(),
+        ));
+    }
+    let rows_pad = rows
+        .checked_add(15)
+        .map(|v| v & !15)
+        .ok_or_else(|| EngError::BadRequest("the q8_1 scratch size overflows".to_owned()))?;
+    let qs = k
+        .checked_mul(rows)
+        .ok_or_else(|| EngError::BadRequest("the q8_1 scratch size overflows".to_owned()))?;
+    let ds = (k / 128)
+        .checked_mul(8)
+        .and_then(|v| v.checked_mul(rows_pad))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| EngError::BadRequest("the q8_1 scratch size overflows".to_owned()))?;
+    qs.checked_add(ds)
+        .ok_or_else(|| EngError::BadRequest("the q8_1 scratch size overflows".to_owned()))
 }
 
 pub(crate) trait Alloc {
@@ -872,6 +880,34 @@ pub(crate) fn open_loop_step_scratch(
 mod tests {
     use super::*;
     use crate::kernels::ARENA_ALIGN;
+
+    /// The devices without a kernel-layout authority size the q8_1 product scratch with
+    /// [`product_q8_bytes_portable`]; this pins it to the CUDA authority over the shapes both
+    /// accept, so the two rules cannot drift apart unnoticed.
+    #[test]
+    fn the_portable_product_q8_size_matches_the_cuda_authority() {
+        for width in [1usize, 64, 255, 256, 257, 1024, 4095, 4096, 32_767, 32_768] {
+            for rows in [1usize, 2, 15, 16, 17, 31, 32, 33, 128, 1024, 4096] {
+                let k = width.next_multiple_of(256);
+                let authority = product_q8_bytes(width, rows);
+                let portable = product_q8_bytes_portable(k, rows);
+                assert_eq!(
+                    authority.is_ok(),
+                    portable.is_ok(),
+                    "width {width} rows {rows}"
+                );
+                if let (Ok(authority), Ok(portable)) = (authority, portable) {
+                    assert_eq!(authority, portable, "width {width} rows {rows}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_product_q8_sizes_refuse_zero_rows() {
+        assert!(product_q8_bytes(256, 0).is_err());
+        assert!(product_q8_bytes_portable(256, 0).is_err());
+    }
 
     #[test]
     fn arena_count_aliases_disjoint_phases_and_preserves_overlapping_disjointness() {
