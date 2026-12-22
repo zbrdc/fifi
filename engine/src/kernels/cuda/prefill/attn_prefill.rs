@@ -1352,6 +1352,7 @@ fn raw_kv<'b>(ctx: &CudaContext, view: &AttnKvView<'b>) -> Result<AttnKvRaw<'b>,
 }
 
 /// Block-table descriptor for paged `head_dim` in `{256, 512}` prefill over 128-token KV8 slab blocks.
+#[derive(Clone, Copy)]
 pub(crate) struct AttnBlockTable<'a> {
     /// Device `u32[max_blocks]` physical block IDs (`0` is reserved `NULL_BLOCK`).
     pub(crate) block_table: DeviceRange<'a>,
