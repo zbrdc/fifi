@@ -4220,7 +4220,7 @@ static inline void derived_exact_tail_impl(
         }
         threadgroup half *ks = k_sh + (size_t)warp * (size_t)D;
         threadgroup half *vs = v_sh + (size_t)warp * (size_t)D;
-        if (use_h4) {
+        if (use_h4 && (((ulong)kr | (ulong)vr | (ulong)ks | (ulong)vs) & 7ul) == 0ul) {
           device const half4 *kr4 = (device const half4 *)kr;
           device const half4 *vr4 = (device const half4 *)vr;
           threadgroup half4 *ks4 = (threadgroup half4 *)ks;
