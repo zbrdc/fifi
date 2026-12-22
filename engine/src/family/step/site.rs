@@ -461,6 +461,7 @@ impl StaticHyper<'_> {
     /// Mixes `n` stream rows and adds `write * branch` in one `hyper_mix_apply` launch.
     /// `mix_t` holds row-broadcast `n * branches * branches` weights (`mix_t[src * branches + dst]`)
     /// and `write` holds row-broadcast `n * branches` weights; `resid` and `out` must be distinct.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn apply(
         &self,
         io: &StepIo<'_>,
