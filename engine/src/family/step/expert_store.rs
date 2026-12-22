@@ -1919,6 +1919,9 @@ fn open_shard_regions(
             }
         };
     }
+    if gguf.has_host_backing() {
+        return (None, Vec::new());
+    }
     let paths = gguf.paths();
     let lens = gguf.shard_lens();
     if paths.is_empty() || paths.len() != lens.len() {
@@ -4351,8 +4354,8 @@ impl CompactedExpertStore {
     }
 
     /// Ensures cold-staging banks (one per distinct quant triple among compacted layers) and,
-    /// when single-file mmap is available and routing geometry matches the mailbox protocol,
-    /// the `Mailbox` + `LayerServer` are initialized.
+    /// when single-file or split multi-shard mmap is available and routing geometry matches the
+    /// mailbox protocol, the `Mailbox` + `LayerServer` are initialized.
     fn ensure_cold_runtime(
         &mut self,
         ctx: &CudaContext,
@@ -14377,15 +14380,20 @@ mod tests {
         }
         let split_gguf = GgufWeights::open_any_type(&first, LIMITS, None).expect("open split");
         assert!(split_gguf.is_split());
-        let (split_reg, split_shards) = open_shard_regions(&split_gguf, Some(&first));
+        let first_bytes = std::fs::read(&first).expect("read shard 1");
+        let second_bytes = std::fs::read(&second).expect("read shard 2");
+        let (split_reg, split_shards) = open_shard_regions(&split_gguf, Some(&second));
         assert!(split_reg.is_none(), "mapped_slice stays single-file only");
         assert_eq!(split_shards.len(), 2);
+        assert_eq!(split_shards[0].bytes(), first_bytes.as_slice());
+        assert_eq!(split_shards[1].bytes(), second_bytes.as_slice());
+        drop(split_shards);
 
         let (no_path_reg, no_path_shards) = open_shard_regions(&split_gguf, None);
         assert!(no_path_reg.is_none());
         assert!(no_path_shards.is_empty());
 
-        // Truncate shard 2 after open to confirm any shard error drops all partial mappings.
+        // Truncate shard 2 after dropping live mappings to confirm any shard error drops all partial mappings.
         let shard2 = &split_gguf.paths()[1];
         let orig_len = split_gguf.shard_lens()[1];
         std::fs::OpenOptions::new()
