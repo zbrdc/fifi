@@ -947,52 +947,17 @@ pub(in crate::kernels::cuda) fn attn_prefill_paged_launch(
     checked(status, stage)
 }
 
-pub(in crate::kernels::cuda) fn attn_prefill_cascade_prefix_paged_launch(
-    stream: &RawStream,
-    io: AttnPrefillRaw<'_>,
-    paged: AttnBlockTableRaw<'_>,
-    shared_prefix_tokens: c_int,
-) -> Result<(), DeviceFailure> {
-    let need = needs(&io)?;
-    check_attn(&io)?;
-    let is_d256_g8 = io.ints.head_dim == 256 && io.ints.n_head == 8 * io.ints.n_kv_head;
-    let is_d128_g = io.ints.head_dim == 128
-        && (io.ints.n_head == 4 * io.ints.n_kv_head
-            || io.ints.n_head == 8 * io.ints.n_kv_head
-            || io.ints.n_head == 16 * io.ints.n_kv_head);
-    if shared_prefix_tokens < 128
-        || shared_prefix_tokens % 128 != 0
-        || !(is_d256_g8 || is_d128_g)
-        || io.ints.window != 0
-        || io.ints.ring != 0
-        || io.ints.m > shared_prefix_tokens
-        || paged.max_blocks < 1
-        || paged.block_tokens != 128
-        || (shared_prefix_tokens as i64) > (paged.max_blocks as i64) * (paged.block_tokens as i64)
-    {
-        return Err(invalid_argument());
-    }
+fn cascade_prefix_geom_ok(n_head: c_int, n_kv_head: c_int, head_dim: c_int) -> bool {
+    n_kv_head > 0
+        && n_head % n_kv_head == 0
+        && matches!((head_dim, n_head / n_kv_head), (256, 8) | (128, 4 | 8 | 16))
+}
+
+fn cascade_prefix_views_ok(io: &AttnPrefillRaw<'_>) -> bool {
     let Some(raw_views) = io.kv_views.as_ref() else {
-        return Err(invalid_argument());
+        return false;
     };
-    for view in raw_views {
-        if view.bias.is_some()
-            || !view.payload.offset().is_multiple_of(8)
-            || (io.ints.cache_rows > 1
-                && !view
-                    .layout
-                    .payload_strides
-                    .time_stride_bytes
-                    .is_multiple_of(8))
-            || (io.ints.n_kv_head > 1
-                && !view
-                    .layout
-                    .payload_strides
-                    .head_stride_bytes
-                    .is_multiple_of(8))
-        {
-            return Err(invalid_argument());
-        }
+    raw_views.iter().all(|view| {
         let fast_q8 = matches!(
             view.layout.storage,
             crate::kernels::cuda::prefill::attn_prefill::AttnKvStorage::Q8Affine {
@@ -1004,9 +969,44 @@ pub(in crate::kernels::cuda) fn attn_prefill_cascade_prefix_paged_launch(
             .layout
             .scales
             .is_some_and(|s| s.dtype == crate::tensor::Dtype::F16);
-        if !fast_q8 || !f16_scale {
-            return Err(invalid_argument());
-        }
+        let align_ok = view.bias.is_none()
+            && view.payload.offset().is_multiple_of(8)
+            && (io.ints.cache_rows <= 1
+                || view
+                    .layout
+                    .payload_strides
+                    .time_stride_bytes
+                    .is_multiple_of(8))
+            && (io.ints.n_kv_head <= 1
+                || view
+                    .layout
+                    .payload_strides
+                    .head_stride_bytes
+                    .is_multiple_of(8));
+        fast_q8 && f16_scale && align_ok
+    })
+}
+
+pub(in crate::kernels::cuda) fn attn_prefill_cascade_prefix_paged_launch(
+    stream: &RawStream,
+    io: AttnPrefillRaw<'_>,
+    paged: AttnBlockTableRaw<'_>,
+    shared_prefix_tokens: c_int,
+) -> Result<(), DeviceFailure> {
+    let need = needs(&io)?;
+    check_attn(&io)?;
+    if shared_prefix_tokens < 128
+        || shared_prefix_tokens % 128 != 0
+        || !cascade_prefix_geom_ok(io.ints.n_head, io.ints.n_kv_head, io.ints.head_dim)
+        || io.ints.window != 0
+        || io.ints.ring != 0
+        || io.ints.m > shared_prefix_tokens
+        || paged.max_blocks < 1
+        || paged.block_tokens != 128
+        || (shared_prefix_tokens as i64) > (paged.max_blocks as i64) * (paged.block_tokens as i64)
+        || !cascade_prefix_views_ok(&io)
+    {
+        return Err(invalid_argument());
     }
     let table_bytes = product(&[size(paged.max_blocks)?, 4])?;
     if paged.block_table.bytes() < table_bytes || !paged.block_table.offset().is_multiple_of(4) {

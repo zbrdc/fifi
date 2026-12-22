@@ -1430,46 +1430,16 @@ impl CudaContext {
         })
     }
 
-    /// Writes non-causal shared-prefix partials over `[0, shared_prefix_tokens)` for `call.shape.m`
-    /// concurrent sequences using the paged Q8 `D=256, G=8` or `D=128, G in {4, 8, 16}` FA2 Tensor
-    /// Core kernel (mode 4).
-    pub(crate) fn attn_prefill_cascade_prefix_paged(
-        &self,
-        stream: &DeviceStream,
-        call: AttnPrefillCall<'_>,
-        paged: AttnBlockTable<'_>,
-        shared_prefix_tokens: usize,
-    ) -> Result<(), EngError> {
-        const BLOCK_TOKENS: usize = 128;
-        let is_d256_g8 = call.shape.head_dim == 256
-            && call.shape.n_kv_head > 0
-            && call.shape.n_head == 8 * call.shape.n_kv_head;
-        let is_d128_g = call.shape.head_dim == 128
-            && call.shape.n_kv_head > 0
-            && (call.shape.n_head == 4 * call.shape.n_kv_head
-                || call.shape.n_head == 8 * call.shape.n_kv_head
-                || call.shape.n_head == 16 * call.shape.n_kv_head);
-        if shared_prefix_tokens < BLOCK_TOKENS
-            || !shared_prefix_tokens.is_multiple_of(BLOCK_TOKENS)
-            || !(is_d256_g8 || is_d128_g)
-            || call.span.window != 0
-            || call.span.ring != 0
-            || call.shape.m > shared_prefix_tokens
-            || paged.max_blocks == 0
-            || shared_prefix_tokens
-                > paged
-                    .max_blocks
-                    .checked_mul(BLOCK_TOKENS)
-                    .ok_or_else(|| rule("paged", "max_blocks * 128 overflows"))?
-            || call.shape.cache_rows < BLOCK_TOKENS
-            || !call.shape.cache_rows.is_multiple_of(BLOCK_TOKENS)
-        {
-            return Err(rule(
-                "cascade_prefix_paged",
-                "requires (D=256, G=8) or (D=128, G in {4, 8, 16}), window=0, ring=0, m<=P, and P multiple of 128 within paged blocks",
-            ));
-        }
-        check_storage(call.storage, call.shape.head_dim)?;
+    fn cascade_prefix_geom_ok(shape: &AttnPrefillShape) -> bool {
+        shape.n_kv_head > 0
+            && shape.n_head.is_multiple_of(shape.n_kv_head)
+            && matches!(
+                (shape.head_dim, shape.n_head / shape.n_kv_head),
+                (256, 8) | (128, 4 | 8 | 16)
+            )
+    }
+
+    fn check_cascade_prefix_views(call: &AttnPrefillCall<'_>) -> Result<(), EngError> {
         let Some(views) = call.kv_views.as_ref() else {
             return Err(rule(
                 "kv_views",
@@ -1497,12 +1467,51 @@ impl CudaContext {
                 ));
             }
         }
-        let supported = if is_d256_g8 {
-            self.attn_prefill_q8_d256_fa2_paged_supported()?
+        Ok(())
+    }
+
+    fn cascade_prefix_paged_supported(&self, shape: &AttnPrefillShape) -> Result<bool, EngError> {
+        if shape.head_dim == 256 {
+            self.attn_prefill_q8_d256_fa2_paged_supported()
         } else {
-            self.attn_prefill_d128_paged_supported(call.shape.n_head / call.shape.n_kv_head, true)?
-        };
-        if !supported {
+            self.attn_prefill_d128_paged_supported(shape.n_head / shape.n_kv_head, true)
+        }
+    }
+
+    /// Writes non-causal shared-prefix partials over `[0, shared_prefix_tokens)` for `call.shape.m`
+    /// concurrent sequences using the paged Q8 `D=256, G=8` or `D=128, G in {4, 8, 16}` FA2 Tensor
+    /// Core kernel (mode 4).
+    pub(crate) fn attn_prefill_cascade_prefix_paged(
+        &self,
+        stream: &DeviceStream,
+        call: AttnPrefillCall<'_>,
+        paged: AttnBlockTable<'_>,
+        shared_prefix_tokens: usize,
+    ) -> Result<(), EngError> {
+        const BLOCK_TOKENS: usize = 128;
+        if shared_prefix_tokens < BLOCK_TOKENS
+            || !shared_prefix_tokens.is_multiple_of(BLOCK_TOKENS)
+            || !Self::cascade_prefix_geom_ok(&call.shape)
+            || call.span.window != 0
+            || call.span.ring != 0
+            || call.shape.m > shared_prefix_tokens
+            || paged.max_blocks == 0
+            || shared_prefix_tokens
+                > paged
+                    .max_blocks
+                    .checked_mul(BLOCK_TOKENS)
+                    .ok_or_else(|| rule("paged", "max_blocks * 128 overflows"))?
+            || call.shape.cache_rows < BLOCK_TOKENS
+            || !call.shape.cache_rows.is_multiple_of(BLOCK_TOKENS)
+        {
+            return Err(rule(
+                "cascade_prefix_paged",
+                "requires (D=256, G=8) or (D=128, G in {4, 8, 16}), window=0, ring=0, m<=P, and P multiple of 128 within paged blocks",
+            ));
+        }
+        check_storage(call.storage, call.shape.head_dim)?;
+        Self::check_cascade_prefix_views(&call)?;
+        if !self.cascade_prefix_paged_supported(&call.shape)? {
             return Err(rule(
                 "cascade_prefix_paged",
                 "paged Q8 FA2 Tensor Core kernel unavailable on this device or disabled",
