@@ -77,7 +77,7 @@ pub(crate) fn is_cascade_tc_qualified_device(
     integrated: bool,
     [hq, hkv, hd]: [usize; 3],
 ) -> bool {
-    !integrated && cc == (8, 6) && hd == 256 && hq == 8 * hkv
+    !integrated && cc == (8, 6) && hkv > 0 && hd == 256 && hq == 8 * hkv
 }
 
 /// Tri-state switch selecting the FA2 Tensor-Core shared-prefix cascade backend
@@ -121,10 +121,11 @@ pub(crate) fn window_graph_cascade_key_for(
 pub(crate) fn cascade_tc_enabled_from_raw(
     raw: Option<&str>,
     qualified_default: bool,
-) -> Result<bool, crate::EngError> {
-    Ok(crate::env_switch::parse_auto_or_bool(CASCADE_TC_VAR, raw)
-        .map_err(crate::EngError::BadRequest)?
-        .unwrap_or(qualified_default))
+) -> Result<(bool, &'static str), crate::EngError> {
+    let parsed = crate::env_switch::parse_auto_or_bool(CASCADE_TC_VAR, raw)
+        .map_err(crate::EngError::BadRequest)?;
+    let source = if parsed.is_some() { "env" } else { "auto" };
+    Ok((parsed.unwrap_or(qualified_default), source))
 }
 
 /// Computes the single-wave prefix split count for FA2 Tensor-Core cascade decode,
@@ -894,15 +895,10 @@ mod cuda {
             let cascade_tc_raw =
                 crate::env_switch::read_env_opt(CASCADE_TC_VAR, std::env::var(CASCADE_TC_VAR))
                     .map_err(EngError::BadRequest)?;
-            let cascade_tc_enabled = cascade_tc_enabled_from_raw(
+            let (cascade_tc_enabled, cascade_tc_source) = cascade_tc_enabled_from_raw(
                 cascade_tc_raw.as_deref(),
                 cascade_tc_qualified_default,
             )?;
-            let cascade_tc_source = if cascade_tc_raw.is_some() {
-                "env"
-            } else {
-                "auto"
-            };
             let cascade_tc_supported = if cascade_tc_enabled
                 && is_cascade_tc_geom([geom.heads_q, geom.heads_kv, geom.head_dim])
             {
@@ -1247,7 +1243,7 @@ mod cuda {
         }
 
         /// Lazily pre-allocates the reusable FA2 Tensor-Core prefix partial buffer outside
-        /// CUDA Graph capture when `FIFI_HONEYCOMB_CASCADE_TC=1` is active.
+        /// CUDA Graph capture when `FIFI_HONEYCOMB_CASCADE_TC` is active.
         pub(crate) fn ensure_cascade_prefix_part(
             &self,
             ctx: &CudaContext,
@@ -2529,8 +2525,9 @@ mod cuda {
     /// for `(n, cascade_shared_prefix)` (automatic on discrete `sm_86`/`sm_89` above the measured
     /// crossover, or explicitly opted in via `FIFI_HONEYCOMB_CASCADE_ATTN=1`) and a common physical
     /// block prefix is present. Uses the FA2 Tensor-Core prefix producer when
-    /// `FIFI_HONEYCOMB_CASCADE_TC=1` is opted in on a supported `(D=256, G=8)` or
-    /// `(D=128, G in {4, 8, 16})`, `HeadMajor` slab.
+    /// `FIFI_HONEYCOMB_CASCADE_TC` is active (automatic on discrete `sm_86` for `(D=256, G=8)`,
+    /// opt-in elsewhere) on a supported `(D=256, G=8)` or `(D=128, G in {4, 8, 16})`,
+    /// `HeadMajor` slab.
     #[allow(clippy::too_many_arguments)]
     fn multi_row_attend_cow(
         ctx: &CudaContext,
@@ -4305,23 +4302,61 @@ mod tests {
 
     #[test]
     fn cascade_tc_env_switch_splits_and_part_bytes() {
-        assert!(!cascade_tc_enabled_from_raw(None, false).unwrap());
-        assert!(!cascade_tc_enabled_from_raw(Some("auto"), false).unwrap());
-        assert!(!cascade_tc_enabled_from_raw(Some("0"), false).unwrap());
-        assert!(!cascade_tc_enabled_from_raw(Some("off"), false).unwrap());
-        assert!(cascade_tc_enabled_from_raw(Some("1"), false).unwrap());
-        assert!(cascade_tc_enabled_from_raw(Some("true"), false).unwrap());
-        assert!(cascade_tc_enabled_from_raw(Some("on"), false).unwrap());
-        assert!(cascade_tc_enabled_from_raw(None, true).unwrap());
-        assert!(cascade_tc_enabled_from_raw(Some("auto"), true).unwrap());
-        assert!(!cascade_tc_enabled_from_raw(Some("0"), true).unwrap());
-        assert!(!cascade_tc_enabled_from_raw(Some("off"), true).unwrap());
+        assert_eq!(
+            cascade_tc_enabled_from_raw(None, false).unwrap(),
+            (false, "auto")
+        );
+        assert_eq!(
+            cascade_tc_enabled_from_raw(Some("auto"), false).unwrap(),
+            (false, "auto")
+        );
+        assert_eq!(
+            cascade_tc_enabled_from_raw(Some("  "), false).unwrap(),
+            (false, "auto")
+        );
+        assert_eq!(
+            cascade_tc_enabled_from_raw(Some("0"), false).unwrap(),
+            (false, "env")
+        );
+        assert_eq!(
+            cascade_tc_enabled_from_raw(Some("off"), false).unwrap(),
+            (false, "env")
+        );
+        assert_eq!(
+            cascade_tc_enabled_from_raw(Some("1"), false).unwrap(),
+            (true, "env")
+        );
+        assert_eq!(
+            cascade_tc_enabled_from_raw(Some("true"), false).unwrap(),
+            (true, "env")
+        );
+        assert_eq!(
+            cascade_tc_enabled_from_raw(Some("on"), false).unwrap(),
+            (true, "env")
+        );
+        assert_eq!(
+            cascade_tc_enabled_from_raw(None, true).unwrap(),
+            (true, "auto")
+        );
+        assert_eq!(
+            cascade_tc_enabled_from_raw(Some("auto"), true).unwrap(),
+            (true, "auto")
+        );
+        assert_eq!(
+            cascade_tc_enabled_from_raw(Some("0"), true).unwrap(),
+            (false, "env")
+        );
+        assert_eq!(
+            cascade_tc_enabled_from_raw(Some("off"), true).unwrap(),
+            (false, "env")
+        );
         assert!(cascade_tc_enabled_from_raw(Some("maybe"), false).is_err());
         assert!(is_cascade_tc_qualified_device((8, 6), false, [16, 2, 256]));
         assert!(!is_cascade_tc_qualified_device((8, 6), true, [16, 2, 256]));
         assert!(!is_cascade_tc_qualified_device((8, 9), false, [16, 2, 256]));
         assert!(!is_cascade_tc_qualified_device((8, 6), false, [16, 2, 128]));
         assert!(!is_cascade_tc_qualified_device((8, 6), false, [16, 4, 256]));
+        assert!(!is_cascade_tc_qualified_device((8, 6), false, [0, 0, 256]));
 
         assert_eq!(cascade_tc_prefix_splits(82, 82, 2), 41);
         assert_eq!(cascade_tc_prefix_splits(82, 20, 2), 10);
