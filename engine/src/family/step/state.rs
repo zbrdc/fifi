@@ -3236,6 +3236,11 @@ pub(crate) struct AsyncStageOwner {
 }
 
 #[cfg(feature = "native-cuda")]
+/// Opt-out switch for bounded double-buffered pinned host staging on shared snapshot
+/// export/import (enabled by default; set `FIFI_STEP_PINNED_STAGE=0` for pageable A/B).
+pub(crate) const STEP_PINNED_STAGE_VAR: &str = "FIFI_STEP_PINNED_STAGE";
+
+#[cfg(feature = "native-cuda")]
 impl AsyncStageOwner {
     pub(crate) fn new(enabled: bool) -> Self {
         Self {
@@ -3245,6 +3250,13 @@ impl AsyncStageOwner {
             busy: std::cell::Cell::new(false),
             enabled,
         }
+    }
+
+    pub(crate) fn from_env() -> Self {
+        let enabled = crate::family::decode_step::window::batched_window_enabled(
+            std::env::var(STEP_PINNED_STAGE_VAR).ok().as_deref(),
+        );
+        Self::new(enabled)
     }
 
     pub(crate) fn with_stage<T>(

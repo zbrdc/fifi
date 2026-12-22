@@ -13,11 +13,42 @@ use crate::EngError;
 use crate::family::session::Kept;
 use crate::family::step::keep;
 use crate::family::step::scratch::Core;
-use crate::family::step::state::State;
+use crate::family::step::snapshot::StateSnapshot;
+use crate::family::step::state::{AsyncStageOwner, State};
 use crate::family::step::stepper::{DeviceStep, ShortlistIo};
 use crate::family::step::tail::read_logits_row;
 use crate::family::step::walk::{self, ChunkStep, HeadRows};
 use crate::kernels::cuda::{CudaContext, DeviceStream};
+
+fn export_snapshot_maybe_staged(
+    stage_owner: &AsyncStageOwner,
+    ctx: &CudaContext,
+    state: &State,
+    stream: &DeviceStream,
+    rows: usize,
+) -> Result<Option<StateSnapshot>, EngError> {
+    if let Some(res) = stage_owner.with_stage(ctx, |stage| {
+        state.export_cuda_snapshot_staged(ctx, stream, stage, rows)
+    }) {
+        return res.map(Some);
+    }
+    state.export_cuda_snapshot(stream, rows).map(Some)
+}
+
+fn import_snapshot_maybe_staged(
+    stage_owner: &AsyncStageOwner,
+    ctx: &CudaContext,
+    state: &State,
+    stream: &DeviceStream,
+    snap: &StateSnapshot,
+) -> Result<(), EngError> {
+    if let Some(res) = stage_owner.with_stage(ctx, |stage| {
+        state.import_cuda_snapshot_staged(ctx, stream, stage, snap)
+    }) {
+        return res;
+    }
+    state.import_cuda_snapshot(stream, snap)
+}
 
 /// The embedding rows a step feeds.
 pub(crate) trait Embedding {
@@ -91,6 +122,8 @@ pub(crate) trait RowsStep {
     fn check_status(&self) -> Result<(), EngError> {
         Ok(())
     }
+    /// Must return the same [`CudaContext`] across calls; `AsyncStageOwner` caches one
+    /// `SnapshotStage` allocated against the first context seen.
     fn ctx(&self) -> &Rc<CudaContext>;
     fn stream(&self) -> &DeviceStream;
     fn core(&self) -> &Core;
@@ -100,6 +133,8 @@ pub(crate) trait RowsStep {
 
 /// [`DeviceStep`] over an [`RowsStep`] and the embedding table `E` at the token ids.
 pub(crate) struct RowsDeviceStep<S, E> {
+    // Declared before `step` so pinned buffers/events drop before `S`'s `CudaContext`.
+    stage_owner: AsyncStageOwner,
     pub(crate) step: S,
     embedding: E,
     /// Rows of the chunk in flight.
@@ -118,6 +153,7 @@ impl<S: RowsStep, E: Embedding> RowsDeviceStep<S, E> {
             )));
         }
         Ok(Self {
+            stage_owner: AsyncStageOwner::from_env(),
             step,
             embedding,
             rows: Cell::new(0),
@@ -257,6 +293,28 @@ impl<S: RowsStep, E: Embedding> DeviceStep for RowsDeviceStep<S, E> {
         Some((self.step.state(), self.step.stream()))
     }
 
+    fn export_snapshot(&self, rows: usize) -> Result<Option<StateSnapshot>, EngError> {
+        export_snapshot_maybe_staged(
+            &self.stage_owner,
+            self.step.ctx(),
+            self.step.state(),
+            self.step.stream(),
+            rows,
+        )
+    }
+
+    fn import_snapshot(&mut self, snap: &StateSnapshot) -> Result<(), EngError> {
+        import_snapshot_maybe_staged(
+            &self.stage_owner,
+            self.step.ctx(),
+            self.step.state(),
+            self.step.stream(),
+            snap,
+        )?;
+        self.after_state_import();
+        Ok(())
+    }
+
     /// An imported state starts a new chunk: the plane and the row count begin at zero.
     fn after_state_import(&mut self) {
         self.step.core().cur.set(0);
@@ -274,6 +332,8 @@ impl<S: RowsStep, E: Embedding> DeviceStep for RowsDeviceStep<S, E> {
     )
 )]
 pub(crate) struct IdsDeviceStep<S> {
+    // Declared before `step` so pinned buffers/events drop before `S`'s `CudaContext`.
+    stage_owner: AsyncStageOwner,
     pub(crate) step: S,
     rows: Cell<usize>,
 }
@@ -281,6 +341,7 @@ pub(crate) struct IdsDeviceStep<S> {
 impl<S: RowsStep> IdsDeviceStep<S> {
     pub(crate) fn new(step: S) -> Self {
         Self {
+            stage_owner: AsyncStageOwner::from_env(),
             step,
             rows: Cell::new(0),
         }
@@ -398,6 +459,28 @@ impl<S: RowsStep> DeviceStep for IdsDeviceStep<S> {
 
     fn step_state(&self) -> Option<(&State, &DeviceStream)> {
         Some((self.step.state(), self.step.stream()))
+    }
+
+    fn export_snapshot(&self, rows: usize) -> Result<Option<StateSnapshot>, EngError> {
+        export_snapshot_maybe_staged(
+            &self.stage_owner,
+            self.step.ctx(),
+            self.step.state(),
+            self.step.stream(),
+            rows,
+        )
+    }
+
+    fn import_snapshot(&mut self, snap: &StateSnapshot) -> Result<(), EngError> {
+        import_snapshot_maybe_staged(
+            &self.stage_owner,
+            self.step.ctx(),
+            self.step.state(),
+            self.step.stream(),
+            snap,
+        )?;
+        self.after_state_import();
+        Ok(())
     }
 
     fn after_state_import(&mut self) {

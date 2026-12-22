@@ -1933,7 +1933,7 @@ impl<'a> LoopStep<'a> {
             window_cow_buf_bytes: Cell::new(0),
             window: None,
             window_kv_scratch: None,
-            stage_owner: AsyncStageOwner::new(sessions::step_pinned_stage_from_env()),
+            stage_owner: AsyncStageOwner::from_env(),
             dormant,
             derived,
             active_dormant_session,

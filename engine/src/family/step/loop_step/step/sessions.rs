@@ -53,20 +53,12 @@ pub(crate) const STEP_BATCHED_WINDOW_VAR: &str = "FIFI_STEP_BATCHED_WINDOW";
 /// (enabled by default; set `FIFI_STEP_POOLED_SESSIONS=0`/`false`/`off`/`no` for `serial_reuse`).
 pub(crate) const STEP_POOLED_SESSIONS_VAR: &str = "FIFI_STEP_POOLED_SESSIONS";
 
-/// Opt-out switch for bounded double-buffered pinned host staging on [`LoopStep`] prefix
-/// snapshot export/import (enabled by default; set `FIFI_STEP_PINNED_STAGE=0` for pageable A/B).
-pub(crate) const STEP_PINNED_STAGE_VAR: &str = "FIFI_STEP_PINNED_STAGE";
-
 pub(super) fn step_batched_window_from_env() -> bool {
     batched_window_enabled(std::env::var(STEP_BATCHED_WINDOW_VAR).ok().as_deref())
 }
 
 pub(crate) fn step_pooled_sessions_from_env() -> bool {
     batched_window_enabled(std::env::var(STEP_POOLED_SESSIONS_VAR).ok().as_deref())
-}
-
-pub(super) fn step_pinned_stage_from_env() -> bool {
-    batched_window_enabled(std::env::var(STEP_PINNED_STAGE_VAR).ok().as_deref())
 }
 
 /// Numerical path identity for host prefix snapshots captured from a [`LoopStep`].
