@@ -111,7 +111,7 @@ const WAIT_SLACK: Duration = Duration::from_secs(1);
 struct Rig<P: RequestPort> {
     port: P,
     locator: ExpertLocator,
-    region: Arc<dyn MappedRegion>,
+    regions: Vec<Arc<dyn MappedRegion>>,
     pool: CpuPool,
     timeout: Duration,
 }
@@ -152,8 +152,8 @@ impl<P: RequestPort> Rig<P> {
             if !request.weights[i].is_finite() {
                 return bad("expert weight not finite");
             }
-            let region = Arc::clone(&self.region);
-            let job = locator.job(region, layer, id as usize, request.weights[i]);
+            let job =
+                locator.job_from_shards(&self.regions, layer, id as usize, request.weights[i]);
             jobs.push(job.map_err(ServeError::Locator)?);
         }
         let mut row = vec![0.0f32; self.port.hidden()];
@@ -246,23 +246,47 @@ impl LayerServer {
         pool: CpuPool,
         timeout: Duration,
     ) -> Result<LayerServer, ServeError> {
+        Self::spawn_shards(port, locator, vec![region], pool, timeout)
+    }
+
+    /// Spawns a CPU-expert server backed by one [`MappedRegion`] per GGUF shard file. Every
+    /// indexed layer must have its shard index strictly below `regions.len()`.
+    pub fn spawn_shards(
+        port: impl RequestPort,
+        locator: ExpertLocator,
+        regions: Vec<Arc<dyn MappedRegion>>,
+        pool: CpuPool,
+        timeout: Duration,
+    ) -> Result<LayerServer, ServeError> {
         if port.hidden() != pool.shape().hidden {
             return Err(ServeError::BadRequest("port/pool hidden mismatch".into()));
         }
         if locator.shape() != pool.shape() {
             return Err(ServeError::BadRequest("locator/pool shape mismatch".into()));
         }
+        if regions.is_empty() {
+            return Err(ServeError::BadRequest("regions must be nonempty".into()));
+        }
+        for layer in 0..locator.layers() {
+            let shard = locator.shard(layer).map_err(ServeError::Locator)?;
+            if shard >= regions.len() {
+                return Err(ServeError::BadRequest(format!(
+                    "layer {layer} requires shard index {shard}, but only {} region(s) were supplied",
+                    regions.len()
+                )));
+            }
+        }
         let shared = Arc::new((Mutex::new(Token::default()), Condvar::new()));
         let thread_shared = Arc::clone(&shared);
         let rig = Rig {
             port,
             locator,
-            region,
+            regions,
             pool,
             timeout,
         };
         let handle = Builder::new()
-            .name(String::from("qwen36-tiered-server"))
+            .name(String::from("fifi-tiered-server"))
             .spawn(move || thread_main(rig, thread_shared))
             .map_err(|_| ServeError::Dead)?;
         Ok(LayerServer {

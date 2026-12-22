@@ -72,23 +72,6 @@ impl ExpertLocator {
         experts: usize,
         shape: ExpertShape,
     ) -> Result<ExpertLocator, LocatorError> {
-        let layers = layer_ids.len();
-        if layers == 0 || experts == 0 {
-            return Err(LocatorError::ShapeMismatch(format!(
-                "locator: layers {layers} and experts {experts} must both be nonzero"
-            )));
-        }
-        if shape.hidden == 0 || shape.inter == 0 {
-            return Err(LocatorError::ShapeMismatch(format!(
-                "locator: expert shape {}x{} must have nonzero extents",
-                shape.hidden, shape.inter
-            )));
-        }
-        if names.gate.is_none() {
-            return Err(LocatorError::ShapeMismatch(
-                "locator: the expert kernels need a gate stack, and the names give none".into(),
-            ));
-        }
         // One file: the mapped region holds the whole file at its offsets, so a tensor in a
         // later shard of a split set cannot be addressed by absolute offset.
         for &layer in layer_ids {
@@ -109,9 +92,53 @@ impl ExpertLocator {
                 }
             }
         }
-        let index = GgufExpertIndex::new_for_layers(
+        Self::new_for_shards(
             header,
             &[header.file_len()],
+            names,
+            layer_ids,
+            experts,
+            shape,
+        )
+    }
+
+    /// Validates and indexes the explicit GGUF block indices in `layer_ids` across a split
+    /// multi-shard GGUF set described by `shard_lens` (one byte length per shard). Each layer's
+    /// gate, up, and down tensors must reside in the same shard so one [`MappedRegion`] backs
+    /// every [`ExpertJob`] without splitting per-stack regions.
+    pub fn new_for_shards(
+        header: &GgufHeader,
+        shard_lens: &[u64],
+        names: &ExpertTensorNames,
+        layer_ids: &[usize],
+        experts: usize,
+        shape: ExpertShape,
+    ) -> Result<ExpertLocator, LocatorError> {
+        let layers = layer_ids.len();
+        if layers == 0 || experts == 0 {
+            return Err(LocatorError::ShapeMismatch(format!(
+                "locator: layers {layers} and experts {experts} must both be nonzero"
+            )));
+        }
+        if shape.hidden == 0 || shape.inter == 0 {
+            return Err(LocatorError::ShapeMismatch(format!(
+                "locator: expert shape {}x{} must have nonzero extents",
+                shape.hidden, shape.inter
+            )));
+        }
+        if names.gate.is_none() {
+            return Err(LocatorError::ShapeMismatch(
+                "locator: the expert kernels need a gate stack, and the names give none".into(),
+            ));
+        }
+        if shard_lens.is_empty() {
+            return Err(LocatorError::ShapeMismatch(
+                "locator: shard_lens must be nonempty".into(),
+            ));
+        }
+        let index = GgufExpertIndex::new_for_layers(
+            header,
+            shard_lens,
             names,
             layer_ids,
             experts,
@@ -121,6 +148,21 @@ impl ExpertLocator {
         // Every stack takes the type the file stores it in, whatever it is, as long as a native
         // kernel reads it and the row length is whole blocks of it.
         index.require_native_rows(shape.hidden, shape.inter)?;
+        for layer in 0..layers {
+            let slices = index.slices(layer, 0)?;
+            let gate = slices.require_gate()?;
+            if slices.up.shard != gate.shard || slices.down.shard != gate.shard {
+                return Err(LocatorError::BadTensor {
+                    name: slices.up.name.to_owned(),
+                    why: format!(
+                        "layer {layer} stacks span shards ({}, {}, {})",
+                        gate.shard + 1,
+                        slices.up.shard + 1,
+                        slices.down.shard + 1
+                    ),
+                });
+            }
+        }
         let expert_bytes = index.max_record_bytes()?;
         Ok(ExpertLocator {
             index,
@@ -180,6 +222,11 @@ impl ExpertLocator {
         })
     }
 
+    /// Zero-based shard index holding all three expert stacks of dense layer index `layer`.
+    pub fn shard(&self, layer: usize) -> Result<usize, LocatorError> {
+        Ok(self.index.slices(layer, 0)?.require_gate()?.shard)
+    }
+
     /// Builds the pool job for `(layer, expert)` over `region`, which must hold
     /// the WHOLE file at its offsets (the ranges are absolute file offsets);
     /// `weight` is the router weight carried into the job unchanged.
@@ -199,6 +246,39 @@ impl ExpertLocator {
             down: ranges.down,
             weight,
         })
+    }
+
+    /// Builds the pool job for `(layer, expert)` by selecting the mapped region for `layer`'s
+    /// shard from `regions`.
+    pub fn job_from_shards(
+        &self,
+        regions: &[Arc<dyn MappedRegion>],
+        layer: usize,
+        expert: usize,
+        weight: f32,
+    ) -> Result<ExpertJob, LocatorError> {
+        let slices = self.index.slices(layer, expert)?;
+        let gate = slices.require_gate()?;
+        let shard = gate.shard;
+        if slices.up.shard != shard || slices.down.shard != shard {
+            return Err(LocatorError::BadTensor {
+                name: slices.up.name.to_owned(),
+                why: format!(
+                    "layer {layer} stacks span shards ({}, {}, {})",
+                    shard + 1,
+                    slices.up.shard + 1,
+                    slices.down.shard + 1
+                ),
+            });
+        }
+        let region = regions.get(shard).ok_or_else(|| LocatorError::BadTensor {
+            name: gate.name.to_owned(),
+            why: format!(
+                "layer {layer} requires shard index {shard}, but only {} mapped region(s) were supplied",
+                regions.len()
+            ),
+        })?;
+        self.job(Arc::clone(region), layer, expert, weight)
     }
 }
 
@@ -830,5 +910,120 @@ pub(crate) mod tests {
         let r1 = loc.ranges(1, 2).expect("r1");
         assert_ne!(r0.gate, r1.gate);
         assert_eq!(r0.down.len(), q80_per);
+    }
+
+    #[test]
+    fn new_for_shards_indexes_split_layers_and_rejects_cross_shard_layer() {
+        use crate::weights::GgufWeights;
+        use crate::weights::gguf_experts::test_support::{LIMITS, T, kv_u16, write};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = |n: u16| dir.path().join(format!("ms-{n:05}-of-00003.gguf"));
+        let split = |no: u16| {
+            vec![
+                kv_u16("split.no", no),
+                kv_u16("split.count", 3),
+                kv_u16("split.tensors.count", 6),
+            ]
+        };
+        let (hidden, inter, experts) = (256usize, 96usize, 3usize);
+        let q4k_per = inter * (hidden / 256) * 144;
+        let q80_per = hidden * (inter / 32) * 34;
+        let layer_t = |blk: usize, down_ty: GgufType| {
+            let down_per = if down_ty == GgufType::Q80 {
+                q80_per
+            } else {
+                hidden * (inter / 32) * 18
+            };
+            vec![
+                T {
+                    name: format!("blk.{blk}.ffn_gate_exps.weight"),
+                    dims: vec![hidden as u64, inter as u64, experts as u64],
+                    ty: GgufType::Q4K,
+                    payload: vec![(blk + 1) as u8; experts * q4k_per],
+                },
+                T {
+                    name: format!("blk.{blk}.ffn_up_exps.weight"),
+                    dims: vec![hidden as u64, inter as u64, experts as u64],
+                    ty: GgufType::Q4K,
+                    payload: vec![(blk + 2) as u8; experts * q4k_per],
+                },
+                T {
+                    name: format!("blk.{blk}.ffn_down_exps.weight"),
+                    dims: vec![inter as u64, hidden as u64, experts as u64],
+                    ty: down_ty,
+                    payload: vec![(blk + 3) as u8; experts * down_per],
+                },
+            ]
+        };
+        write(&path(1), &split(0), &[]);
+        write(&path(2), &split(1), &layer_t(0, GgufType::Q80));
+        write(&path(3), &split(2), &layer_t(1, GgufType::Q80));
+        let weights = GgufWeights::open_any_type(&path(1), LIMITS, None).expect("open split");
+        let lens: Vec<u64> = [1, 2, 3]
+            .into_iter()
+            .map(|n| std::fs::metadata(path(n)).expect("stat").len())
+            .collect();
+        let loc = ExpertLocator::new_for_shards(
+            weights.header(),
+            &lens,
+            &ExpertTensorNames::standard(),
+            &[0, 1],
+            experts,
+            ExpertShape { hidden, inter },
+        )
+        .expect("split locator");
+        assert_eq!(loc.shard(0).expect("s0"), 1);
+        assert_eq!(loc.shard(1).expect("s1"), 2);
+        let regions: Vec<Arc<dyn MappedRegion>> = [1, 2, 3]
+            .into_iter()
+            .map(|n| -> Arc<dyn MappedRegion> { Arc::new(std::fs::read(path(n)).expect("read")) })
+            .collect();
+        let j1 = loc
+            .job_from_shards(&regions, 1, 2, 0.5)
+            .expect("shard 2 job");
+        assert_eq!(j1.region.bytes()[j1.gate.start], 2);
+        assert!(loc.job_from_shards(&regions[..2], 1, 0, 0.5).is_err());
+
+        // Single-file constructor still refuses tensors outside shard 0.
+        assert!(
+            ExpertLocator::new_for_layers(
+                weights.header(),
+                &ExpertTensorNames::standard(),
+                &[0, 1],
+                experts,
+                ExpertShape { hidden, inter },
+            )
+            .is_err()
+        );
+
+        // A single layer split across two shard files is rejected up front.
+        let bad_dir = tempfile::tempdir().expect("bad tempdir");
+        let bad = |n: u16| bad_dir.path().join(format!("b-{n:05}-of-00002.gguf"));
+        let bsplit = |no: u16| {
+            vec![
+                kv_u16("split.no", no),
+                kv_u16("split.count", 2),
+                kv_u16("split.tensors.count", 3),
+            ]
+        };
+        let mut lt = layer_t(0, GgufType::Q80);
+        let down = lt.pop().expect("down");
+        write(&bad(1), &bsplit(0), &lt);
+        write(&bad(2), &bsplit(1), &[down]);
+        let bw = GgufWeights::open_any_type(&bad(1), LIMITS, None).expect("open bad");
+        let blens: Vec<u64> = [1, 2]
+            .into_iter()
+            .map(|n| std::fs::metadata(bad(n)).expect("stat").len())
+            .collect();
+        let err = ExpertLocator::new_for_shards(
+            bw.header(),
+            &blens,
+            &ExpertTensorNames::standard(),
+            &[0],
+            experts,
+            ExpertShape { hidden, inter },
+        )
+        .expect_err("cross-shard layer rejected");
+        assert!(matches!(err, LocatorError::BadTensor { .. }), "{err:?}");
     }
 }

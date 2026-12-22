@@ -797,6 +797,107 @@ fn an_unarmed_server_serves_nothing_and_collect_reports_the_shortfall() {
 }
 
 #[test]
+fn spawn_shards_refuses_missing_shard_and_serves_split_layers() {
+    use crate::weights::gguf_experts::test_support::{LIMITS, T, kv_u16, write};
+    use crate::weights::{GgufType, GgufWeights};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = |n: u16| dir.path().join(format!("srv-{n:05}-of-00003.gguf"));
+    let split = |no: u16| {
+        vec![
+            kv_u16("split.no", no),
+            kv_u16("split.count", 3),
+            kv_u16("split.tensors.count", 6),
+        ]
+    };
+    let layer_t = |blk: usize, seed: u8| {
+        let q4k_per = SHAPE.inter * (SHAPE.hidden / 256) * 144;
+        let q4k_down = SHAPE.hidden * (SHAPE.inter / 256) * 144;
+        vec![
+            T {
+                name: format!("blk.{blk}.ffn_gate_exps.weight"),
+                dims: vec![SHAPE.hidden as u64, SHAPE.inter as u64, 2],
+                ty: GgufType::Q4K,
+                payload: vec![seed; 2 * q4k_per],
+            },
+            T {
+                name: format!("blk.{blk}.ffn_up_exps.weight"),
+                dims: vec![SHAPE.hidden as u64, SHAPE.inter as u64, 2],
+                ty: GgufType::Q4K,
+                payload: vec![seed; 2 * q4k_per],
+            },
+            T {
+                name: format!("blk.{blk}.ffn_down_exps.weight"),
+                dims: vec![SHAPE.inter as u64, SHAPE.hidden as u64, 2],
+                ty: GgufType::Q4K,
+                payload: vec![seed; 2 * q4k_down],
+            },
+        ]
+    };
+    write(&path(1), &split(0), &[]);
+    write(&path(2), &split(1), &layer_t(0, 0));
+    write(&path(3), &split(2), &layer_t(1, 0));
+    let weights = GgufWeights::open_any_type(&path(1), LIMITS, None).expect("open split");
+    let lens: Vec<u64> = [1, 2, 3]
+        .into_iter()
+        .map(|n| std::fs::metadata(path(n)).expect("stat").len())
+        .collect();
+    let locator = ExpertLocator::new_for_shards(
+        weights.header(),
+        &lens,
+        &ExpertTensorNames::standard(),
+        &[0, 1],
+        2,
+        SHAPE,
+    )
+    .expect("split locator");
+    let regions: Vec<Arc<dyn MappedRegion>> = [1, 2, 3]
+        .into_iter()
+        .map(|n| -> Arc<dyn MappedRegion> { Arc::new(std::fs::read(path(n)).expect("read")) })
+        .collect();
+    let row = vec![1.0_f32; SHAPE.hidden];
+    // Missing shard 2 is refused before spawning the worker thread.
+    let (p_bad, _) = MockPort::new(row.clone());
+    assert!(matches!(
+        LayerServer::spawn_shards(
+            p_bad,
+            ExpertLocator::new_for_shards(
+                weights.header(),
+                &lens,
+                &ExpertTensorNames::standard(),
+                &[0, 1],
+                2,
+                SHAPE,
+            )
+            .expect("loc"),
+            regions[..2].to_vec(),
+            CpuPool::new(1, SHAPE).unwrap(),
+            LONG,
+        ),
+        Err(ServeError::BadRequest(_))
+    ));
+    let (port, inner) = MockPort::new(row);
+    let server = LayerServer::spawn_shards(
+        port,
+        locator,
+        regions,
+        CpuPool::new(1, SHAPE).unwrap(),
+        LONG,
+    )
+    .expect("spawn_shards");
+    server.arm();
+    inner.publish(request(1, 0, &[0], &[1.0]));
+    inner.publish(request(2, 1, &[1], &[1.0]));
+    let token = server.collect(2);
+    assert_eq!(token.served, 2);
+    assert_eq!(token.first_error, None);
+    let answers = inner.answers();
+    assert_eq!(answers.len(), 2);
+    assert!(answers[0].1.is_ok());
+    assert!(answers[1].1.is_ok());
+    server.shutdown().unwrap();
+}
+
+#[test]
 fn error_codes_are_nonzero_and_distinct() {
     let errors = [
         ServeError::BadRequest(String::from("x")),
