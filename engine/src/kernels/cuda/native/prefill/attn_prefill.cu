@@ -2164,14 +2164,9 @@ extern "C" int inference_cuda_attn_prefill_cascade_prefix_paged_launch(
     int shared_prefix_tokens, void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
-        const bool is_d256_g8 = a->head_dim == kHeadDim && a->n_head == kGroup * a->n_kv_head;
-        const bool is_d128_g =
-            a->head_dim == kD128 &&
-            (a->n_head == 4 * a->n_kv_head || a->n_head == 8 * a->n_kv_head ||
-             a->n_head == 16 * a->n_kv_head);
         if (a == NULL || paged == NULL || stream == NULL || shared_prefix_tokens < 128 ||
-            (shared_prefix_tokens % 128) != 0 || !(is_d256_g8 || is_d128_g) || a->window != 0 ||
-            a->ring != 0 || a->kv_mode != INFERENCE_CUDA_PREFILL_KV_VIEW || a->kv_views == NULL ||
+            (shared_prefix_tokens % 128) != 0 || a->window != 0 || a->ring != 0 ||
+            a->kv_mode != INFERENCE_CUDA_PREFILL_KV_VIEW || a->kv_views == NULL ||
             paged->block_tokens != 128 ||
             (long long)shared_prefix_tokens > (long long)paged->max_blocks * paged->block_tokens) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
@@ -2180,6 +2175,14 @@ extern "C" int inference_cuda_attn_prefill_cascade_prefix_paged_launch(
         inference_cuda_attn_prefill_args v = *a;
         v.p0 = 0;
         if (v.m > shared_prefix_tokens || !valid(&v, false, paged)) {
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
+        const bool is_d256_g8 = v.head_dim == kHeadDim && v.n_head == kGroup * v.n_kv_head;
+        const bool is_d128_g =
+            v.head_dim == kD128 &&
+            (v.n_head == 4 * v.n_kv_head || v.n_head == 8 * v.n_kv_head ||
+             v.n_head == 16 * v.n_kv_head);
+        if (!(is_d256_g8 || is_d128_g)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const inference_cuda_attn_kv_pair &views = *a->kv_views;

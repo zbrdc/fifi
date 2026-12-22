@@ -71,8 +71,9 @@ pub(crate) fn is_cascade_qualified_device(cc: (u32, u32), integrated: bool) -> b
 
 /// Experimental default-off switch selecting the FA2 Tensor-Core shared-prefix cascade backend
 /// (`FIFI_HONEYCOMB_CASCADE_TC=1`: reuses `attn_prefill_cascade_prefix_paged` +
-/// `kv8_bt_cascade_suffix_combine` on qualified `D=256, G=8, HeadMajor` slabs whenever cascade
-/// attention activates; unset/`auto`/`=0` keeps the scalar `kv8_bt_cascade_decode_multi` path).
+/// `kv8_bt_cascade_suffix_combine` on qualified `(D=256, G=8)` or `(D=128, G in {4, 8, 16})`,
+/// `HeadMajor` slabs whenever cascade attention activates; unset/`auto`/`=0` keeps the scalar
+/// `kv8_bt_cascade_decode_multi` path).
 pub(crate) const CASCADE_TC_VAR: &str = "FIFI_HONEYCOMB_CASCADE_TC";
 
 /// Default `min_keys` granularity passed to the FA2 Tensor-Core cascade prefix producer.
@@ -2462,7 +2463,8 @@ mod cuda {
     /// for `(n, cascade_shared_prefix)` (automatic on discrete `sm_86`/`sm_89` above the measured
     /// crossover, or explicitly opted in via `FIFI_HONEYCOMB_CASCADE_ATTN=1`) and a common physical
     /// block prefix is present. Uses the FA2 Tensor-Core prefix producer when
-    /// `FIFI_HONEYCOMB_CASCADE_TC=1` is opted in on a supported `D=256, G=8, HeadMajor` slab.
+    /// `FIFI_HONEYCOMB_CASCADE_TC=1` is opted in on a supported `(D=256, G=8)` or
+    /// `(D=128, G in {4, 8, 16})`, `HeadMajor` slab.
     #[allow(clippy::too_many_arguments)]
     fn multi_row_attend_cow(
         ctx: &CudaContext,

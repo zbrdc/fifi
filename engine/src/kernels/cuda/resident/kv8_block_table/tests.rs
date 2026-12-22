@@ -2346,11 +2346,20 @@ fn kv8_bt_cascade_d128_fa2_tc_parity() {
         ),
         (
             16usize,
+            1usize,
+            16usize,
+            41usize,
+            32usize,
+            &[64usize, 128, 192, 224, 96, 160, 200, 250, 32, 129][..],
+            true,
+        ),
+        (
+            16usize,
             2usize,
             8usize,
             41usize,
             32usize,
-            &[64usize, 128, 192, 300, 17][..],
+            &[64usize, 128, 192, 300, 17, 65, 130, 193, 128, 48][..],
             true,
         ),
         (
@@ -2359,7 +2368,7 @@ fn kv8_bt_cascade_d128_fa2_tc_parity() {
             4usize,
             20usize,
             32usize,
-            &[64usize, 128, 192, 224, 96, 160][..],
+            &[64usize, 128, 192, 224, 96, 160, 33, 140, 210, 77][..],
             true,
         ),
     ] {
@@ -2592,6 +2601,55 @@ fn kv8_bt_cascade_d128_fa2_tc_parity() {
             max_abs < 5e-3,
             "D=128 FA2 TC cascade vs decode_multi max_abs={max_abs} (B={n_seq}, P={shared_prefix_tokens}, gated={gated}, group={group})"
         );
+        // Negative check: unsupported D=128 G=2 must be refused on host without latching TERMINAL.
+        if group == 8 {
+            let bad_g2 = rig.ctx.attn_prefill_cascade_prefix_paged(
+                &rig.stream,
+                AttnPrefillCall {
+                    shape: AttnPrefillShape {
+                        p0: 0,
+                        m: n_seq,
+                        n_head: 2 * n_kv_head,
+                        n_kv_head,
+                        head_dim,
+                        cache_rows: total_blocks * KV8_BT_BLOCK_TOKENS,
+                        ld: 0,
+                    },
+                    span: CpfAttnSpan { window: 0, ring: 0 },
+                    split: CpfAttnSplit {
+                        max_splits: n_pre_splits,
+                        min_keys: pre_min_keys,
+                    },
+                    q_tile: CPF_ATTN_Q_TILE,
+                    scale,
+                    storage: AttnKvStorage::Q8Affine {
+                        group_size: 32,
+                        signed: true,
+                    },
+                    q: q_dev.range(0, n_seq * n_head * head_dim * 4).unwrap(),
+                    proj: None,
+                    sinks: None,
+                    k_cache: kv_slab.k_codes,
+                    v_cache: kv_slab.v_codes,
+                    kv_views: Some(views),
+                    part: pre_part.range(0, pre_bytes).unwrap(),
+                    out: out_tc.range(0, n_seq * n_head * head_dim * 4).unwrap(),
+                    status: Some(status.range(0, 4).unwrap()),
+                },
+                AttnBlockTable {
+                    block_table: bt_shared.range(0, shared_blocks * 4).unwrap(),
+                    max_blocks: shared_blocks,
+                },
+                shared_prefix_tokens,
+            );
+            assert!(
+                bad_g2.is_err(),
+                "D=128 G=2 must be refused by cascade_prefix_paged"
+            );
+            rig.ctx
+                .attn_prefill_d128_paged_supported(group, true)
+                .unwrap();
+        }
     }
     if tested == 0 {
         eprintln!("SKIPPED: kv8_bt_cascade_d128_fa2_tc_parity (no D128 paged FA2 group supported)");
