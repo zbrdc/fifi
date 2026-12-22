@@ -2,11 +2,11 @@
 //! (`native/prefill/gemm_q.cu`): [`CudaContext::gemm_q_quantize`] and
 //! [`CudaContext::gemm_q_dense`].
 //!
-//! All supported weight formats (`Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `NVFP4`, the `K=256`
-//! codebook types `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ1_S`, `IQ3_S`, `IQ2_S`, `IQ4_XS`, `IQ1_M`,
-//! and the `K=128` types `IQ4_NL`, `Q2_0`) read native GGUF block layouts directly without
-//! repacking and share ONE universal packed Q8_1 activation buffer produced by
-//! [`CudaContext::gemm_q_quantize`].
+//! All supported weight formats (`Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q3_K`, `NVFP4`, the
+//! `K=256` codebook types `IQ2_XXS`, `IQ2_XS`, `IQ3_XXS`, `IQ1_S`, `IQ3_S`, `IQ2_S`, `IQ4_XS`,
+//! `IQ1_M`, and the `K=128` types `Q4_0`, `IQ4_NL`, `Q2_0`, `MXFP4`) read native GGUF block
+//! layouts directly without repacking and share ONE universal packed Q8_1 activation buffer
+//! produced by [`CudaContext::gemm_q_quantize`].
 //! Both launches allocate no device memory, hold no mutable global device state, and are safe
 //! under CUDA Graph capture.
 //!
@@ -33,7 +33,7 @@ use crate::kernels::cuda::{NativeBlocks, NativeWeight};
 
 /// Minimum reduction dimension and required multiple for universal Q8_1 activations and `K=64` types.
 pub(crate) const K_ACT_GRID: usize = 64;
-/// Minimum reduction dimension and required multiple for `K=128` weight types (`NVFP4`, `IQ4_NL`, `Q2_0`).
+/// Minimum reduction dimension and required multiple for `K=128` weight types (`NVFP4`, `Q4_0`, `IQ4_NL`, `Q2_0`, `MXFP4`).
 pub(crate) const K_GRID_128: usize = 128;
 /// Minimum reduction dimension and required multiple for `K=256` weight types.
 pub(crate) const K_GRID: usize = 256;
@@ -80,10 +80,12 @@ pub(crate) enum GemmQType {
     Iq1M,
     Q20,
     Mxfp4,
+    Q40,
+    Q3K,
 }
 
 impl GemmQType {
-    pub(crate) const ALL: [Self; 17] = [
+    pub(crate) const ALL: [Self; 19] = [
         Self::Q50,
         Self::Q80,
         Self::Q4K,
@@ -101,6 +103,8 @@ impl GemmQType {
         Self::Iq1M,
         Self::Q20,
         Self::Mxfp4,
+        Self::Q40,
+        Self::Q3K,
     ];
 
     /// Maps a default-enabled [`QuantType`] onto its `gemm_q` variant.
@@ -134,6 +138,8 @@ impl GemmQType {
             QuantType::Iq1M => Some(Self::Iq1M),
             QuantType::Q20 => Some(Self::Q20),
             QuantType::Mxfp4 => Some(Self::Mxfp4),
+            QuantType::Q40 => Some(Self::Q40),
+            QuantType::Q3K => Some(Self::Q3K),
             _ => None,
         }
     }
@@ -153,11 +159,12 @@ impl GemmQType {
     }
 
     /// Minimum reduction dimension and required multiple for this weight format (`64` for
-    /// `Q5_0`/`Q8_0`, `128` for `NVFP4`/`IQ4_NL`/`Q2_0`, `256` for all other formats).
+    /// `Q5_0`/`Q8_0`, `128` for `NVFP4`/`Q4_0`/`IQ4_NL`/`Q2_0`/`MXFP4`, `256` for all other
+    /// formats).
     pub(crate) fn k_grid(self) -> usize {
         match self {
             Self::Q50 | Self::Q80 => K_ACT_GRID,
-            Self::Nvfp4 | Self::Iq4Nl | Self::Q20 | Self::Mxfp4 => K_GRID_128,
+            Self::Nvfp4 | Self::Q40 | Self::Iq4Nl | Self::Q20 | Self::Mxfp4 => K_GRID_128,
             _ => K_GRID,
         }
     }
@@ -194,16 +201,19 @@ impl GemmQType {
             Self::Iq1M => 29,
             Self::Q20 => 42,
             Self::Mxfp4 => 39,
+            Self::Q40 => 2,
+            Self::Q3K => 11,
         }
     }
 
     /// Values per native weight block.
     pub(crate) fn block_values(self) -> usize {
         match self {
-            Self::Q50 | Self::Q80 | Self::Iq4Nl | Self::Mxfp4 => 32,
+            Self::Q50 | Self::Q80 | Self::Q40 | Self::Iq4Nl | Self::Mxfp4 => 32,
             Self::Q4K
             | Self::Q5K
             | Self::Q6K
+            | Self::Q3K
             | Self::Iq2Xxs
             | Self::Iq2Xs
             | Self::Iq3Xxs
@@ -229,8 +239,8 @@ impl GemmQType {
             Self::Iq2Xs => 74,
             Self::Iq3Xxs => 98,
             Self::Iq1S => 50,
-            Self::Iq4Nl | Self::Q20 => 18,
-            Self::Iq3S => 110,
+            Self::Q40 | Self::Iq4Nl | Self::Q20 => 18,
+            Self::Q3K | Self::Iq3S => 110,
             Self::Iq2S => 82,
             Self::Iq4Xs => 136,
             Self::Iq1M => 56,

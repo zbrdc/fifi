@@ -92,6 +92,8 @@ fn gemm_q_type_of_maps_supported_quant_types() {
         Some(GemmQType::Iq1M)
     );
     assert_eq!(GemmQType::of_codebook(QuantType::Q20), Some(GemmQType::Q20));
+    assert_eq!(GemmQType::of_codebook(QuantType::Q40), Some(GemmQType::Q40));
+    assert_eq!(GemmQType::of_codebook(QuantType::Q3K), Some(GemmQType::Q3K));
     assert_eq!(GemmQType::of_codebook(QuantType::Q4K), None);
     assert_eq!(GemmQType::of_codebook(QuantType::Q5K), None);
     assert_eq!(GemmQType::of(QuantType::Q40), None);
@@ -177,6 +179,8 @@ fn gemm_q_dense_rules_and_needs_pin_every_guard() {
         (GemmQType::Iq1M, 29),
         (GemmQType::Q20, 42),
         (GemmQType::Mxfp4, 39),
+        (GemmQType::Q40, 2),
+        (GemmQType::Q3K, 11),
     ] {
         let ints = check_dense_rules(ty, 4096, 131, 67, 200, 13, ty == GemmQType::Nvfp4)
             .expect("valid dense");
@@ -190,6 +194,7 @@ fn gemm_q_dense_rules_and_needs_pin_every_guard() {
         GemmQType::Q20,
         GemmQType::Nvfp4,
         GemmQType::Mxfp4,
+        GemmQType::Q40,
     ] {
         assert!(check_dense_rules(ty, 1152, 64, 16, 64, 0, ty == GemmQType::Nvfp4).is_ok());
         assert!(
@@ -318,6 +323,8 @@ fn gguf_of(ty: GemmQType) -> GgufType {
         GemmQType::Iq1M => GgufType::Iq1M,
         GemmQType::Q20 => GgufType::Q20,
         GemmQType::Mxfp4 => GgufType::Mxfp4,
+        GemmQType::Q40 => GgufType::Q40,
+        GemmQType::Q3K => GgufType::Q3K,
     }
 }
 
@@ -336,6 +343,12 @@ fn make_codebook_weights(ty: GemmQType, n: usize, k: usize, seed: u64) -> Vec<u8
             for _ in 1..bbytes {
                 out.push((rng.next_u64() & 0xff) as u8);
             }
+        } else if ty == GemmQType::Q3K {
+            // Q3_K puts its f16 d scale at the tail (bytes 108..110).
+            for _ in 0..(bbytes - 2) {
+                out.push((rng.next_u64() & 0xff) as u8);
+            }
+            out.extend_from_slice(&d_bits.to_le_bytes());
         } else if ty == GemmQType::Iq1M {
             // IQ1_M packs f16 d across the top nibbles of the 4 u16 scale words at bytes 48..56.
             for _ in 0..48 {
@@ -419,7 +432,9 @@ fn make_weights(ty: GemmQType, n: usize, k: usize, seed: u64) -> Vec<u8> {
         | GemmQType::Iq4Xs
         | GemmQType::Iq1M
         | GemmQType::Q20
-        | GemmQType::Mxfp4 => make_codebook_weights(ty, n, k, seed),
+        | GemmQType::Mxfp4
+        | GemmQType::Q40
+        | GemmQType::Q3K => make_codebook_weights(ty, n, k, seed),
         other => testkit::weight_source(gguf_of(other), n, k),
     }
 }
@@ -3077,11 +3092,16 @@ fn compute_codebook_compact_digests(verify_fp64: bool) -> Option<Vec<CompactDige
         GemmQType::Iq1S,
         GemmQType::Iq1M,
         GemmQType::Mxfp4,
+        GemmQType::Q40,
+        GemmQType::Q3K,
     ];
 
     let mut digests = Vec::new();
     for &ty in &all_types {
-        let is_k128 = matches!(ty, GemmQType::Iq4Nl | GemmQType::Q20 | GemmQType::Mxfp4);
+        let is_k128 = matches!(
+            ty,
+            GemmQType::Iq4Nl | GemmQType::Q20 | GemmQType::Mxfp4 | GemmQType::Q40
+        );
         let cases: Vec<_> = if is_k128 {
             k256_cases
                 .iter()
@@ -3370,6 +3390,8 @@ fn verify_effective_cb_dispatch_in_current_env(expect_compact: bool) {
         GemmQType::Iq2Xxs,
         GemmQType::Iq2Xs,
         GemmQType::Mxfp4,
+        GemmQType::Q40,
+        GemmQType::Q3K,
     ];
     let promoted_large_tc = [
         GemmQType::Iq4Nl,

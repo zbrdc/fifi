@@ -1,18 +1,19 @@
 /*
  * In-house Ampere INT8 Tensor Core Prefill GEMM (dense and grouped mmid) for
  * GGUF codebook and 2-bit weight formats:
- *   - K=256 super-blocks: IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ1_S (19),
+ *   - K=256 super-blocks: Q3_K (11), IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ1_S (19),
  *     IQ3_S (21), IQ2_S (22), IQ4_XS (23), IQ1_M (29)
- *   - K=128 grid blocks:  IQ4_NL (20, 4x32B=72B), Q2_0 (42, 2x64B=36B), MXFP4 (39, 4x32B=68B)
+ *   - K=128 grid blocks:  Q4_0 (2, 4x32B=72B), IQ4_NL (20, 4x32B=72B), Q2_0 (42, 2x64B=36B),
+ *     MXFP4 (39, 4x32B=68B)
  *
  * Reuses the universal Q8_1 activation layout and shared sm_80+ primitives from
  * gemm_q_common.cuh and the exact window decoders from resident/gguf_decode.cuh:
  *   - Two-stage cp.async.cg.16 raw-to-SMEM loader (boundary-safe for any even block size)
  *   - All-256-thread CTA unpack directly to swizzled int8 + float scales
  *   - Exact x8 packed int8 transform for IQ1_S/IQ1_M (+/-0.125 shift -> int8 in [-9, 9])
- *   - Fast mma.m16n8k32.s8 for 32-element-scaled types (IQ4_NL, Q2_0, MXFP4, IQ4_XS, IQ3_XXS,
- *     IQ3_S, IQ2_XXS, IQ1_S) and mma.m16n8k16.s8 for 16-element-scaled types (IQ2_XS,
- *     IQ2_S, IQ1_M)
+ *   - Fast mma.m16n8k32.s8 for 32-element-scaled types (Q4_0, IQ4_NL, Q2_0, MXFP4, IQ4_XS,
+ *     IQ3_XXS, IQ3_S, IQ2_XXS, IQ1_S) and mma.m16n8k16.s8 for 16-element-scaled types (Q3_K,
+ *     IQ2_XS, IQ2_S, IQ1_M)
  *   - Lookup tables ride by-value kernel arguments (never __constant__; see
  *     native/constant_bank_guard.rs) and are staged into SMEM once per CTA
  *     after grouped empty-tile early exit.
@@ -36,10 +37,11 @@ __host__ __device__ constexpr bool cb_is_k128() {
  * (half the MMA and scale-FMA count of mma.m16n8k16.s8). */
 template <class T>
 __host__ __device__ constexpr bool cb_k32_scale() {
-    return std::is_same_v<T, gguf::Iq4Nl> || std::is_same_v<T, gguf::Q2_0> ||
-           std::is_same_v<T, gguf::Iq4Xs> || std::is_same_v<T, gguf::Iq3Xxs> ||
-           std::is_same_v<T, gguf::Iq3S> || std::is_same_v<T, gguf::Iq2Xxs> ||
-           std::is_same_v<T, gguf::Iq1S> || std::is_same_v<T, gguf::Mxfp4>;
+    return std::is_same_v<T, gguf::Q4_0> || std::is_same_v<T, gguf::Iq4Nl> ||
+           std::is_same_v<T, gguf::Q2_0> || std::is_same_v<T, gguf::Iq4Xs> ||
+           std::is_same_v<T, gguf::Iq3Xxs> || std::is_same_v<T, gguf::Iq3S> ||
+           std::is_same_v<T, gguf::Iq2Xxs> || std::is_same_v<T, gguf::Iq1S> ||
+           std::is_same_v<T, gguf::Mxfp4>;
 }
 
 /* Native bytes loaded per row per step: 128 values for K=128 types, 256 values for K=256 types. */
@@ -102,8 +104,8 @@ __host__ __device__ constexpr size_t cb_smem_bytes() {
 /* Compact 2-CTA/SM grouped codebook tiles (<= 49,168 B dynamic + ~268 B static + 1,024 B CUDA
  * reserved -> <= 50,560 B allocated <= 51,200 B = 100 KiB / 2, fitting 2 co-resident CTAs per SM
  * on sm_86/sm_89/sm_120 and sm_80/sm_87/sm_90):
- *   - K=128 types (IQ4_NL, Q2_0): 1 raw + 2 X buffers for both 128x64 and 128x32.
- *   - K=256 types with <= 4 KiB LUT (IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS):
+ *   - K=128 types (Q4_0, IQ4_NL, Q2_0, MXFP4): 1 raw + 2 X buffers for both 128x64 and 128x32.
+ *   - K=256 types with <= 4 KiB LUT (Q3_K, IQ4_XS, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS):
  *     1 raw + 1 X buffer for 128x64, 1 raw + 2 X buffers for 128x32.
  *   - Large-LUT types (IQ2_S 8 KiB, IQ1_S/IQ1_M 16 KiB) stay on legacy tiles (1 CTA/SM otherwise). */
 template <class T>
@@ -126,7 +128,8 @@ __host__ __device__ constexpr bool cb_compact_wins_large_tc() {
            std::is_same_v<T, gguf::Iq3Xxs> || std::is_same_v<T, gguf::Iq2Xxs>;
 }
 
-static_assert(cb_compact_fits_2cta<gguf::Iq4Nl>() && cb_compact_fits_2cta<gguf::Q2_0>() &&
+static_assert(cb_compact_fits_2cta<gguf::Q4_0>() && cb_compact_fits_2cta<gguf::Iq4Nl>() &&
+              cb_compact_fits_2cta<gguf::Q2_0>() && cb_compact_fits_2cta<gguf::Q3K>() &&
               cb_compact_fits_2cta<gguf::Iq4Xs>() && cb_compact_fits_2cta<gguf::Iq3Xxs>() &&
               cb_compact_fits_2cta<gguf::Iq3S>() && cb_compact_fits_2cta<gguf::Iq2Xxs>() &&
               cb_compact_fits_2cta<gguf::Iq2Xs>() && cb_compact_fits_2cta<gguf::Mxfp4>(),

@@ -48,6 +48,8 @@ WeightSpec weight_spec(int type) {
     case gguf::kIq4Xs:              return {256, gguf::Iq4Xs::kBlockBytes, kKGrid, 4u * gguf::Iq4Xs::kHostTabWords};
     case gguf::kIq1M:               return {256, gguf::Iq1M::kBlockBytes, kKGrid, 4u * gguf::Iq1M::kHostTabWords};
     case gguf::kQ2_0:               return {64, gguf::Q2_0::kBlockBytes, kKGrid128, 4u * gguf::Q2_0::kHostTabWords};
+    case gguf::kQ4_0:               return {32, gguf::Q4_0::kBlockBytes, kKGrid128, 4u * gguf::Q4_0::kHostTabWords};
+    case gguf::kQ3K:                return {256, gguf::Q3K::kBlockBytes, kKGrid, 4u * gguf::Q3K::kHostTabWords};
     case gguf::kMxfp4:              return {32, gguf::Mxfp4::kBlockBytes, kKGrid128, 4u * gguf::Mxfp4::kHostTabWords};
     default:                        return {0, 0, 0, 0u};
     }
@@ -267,6 +269,7 @@ extern "C" int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_arg
                 req_err = gemm_q_ampere::typed_required_fixup_bytes<gemm_q_ampere::WeightType::NVFP4>(
                     args->n, args->k, args->m, dev.nsm, dev.device, &required);
                 break;
+            case gguf::kQ3K:
             case gguf::kIq2Xxs:
             case gguf::kIq2Xs:
             case gguf::kIq3Xxs:
@@ -277,6 +280,7 @@ extern "C" int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_arg
             case gguf::kIq1M:
                 required = gemm_q_ampere::cb_required_fixup_bytes(args->n, args->k, args->m, dev.nsm, false);
                 break;
+            case gguf::kQ4_0:
             case gguf::kIq4Nl:
             case gguf::kQ2_0:
             case gguf::kMxfp4:
@@ -375,6 +379,18 @@ extern "C" int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_arg
                 break;
             case gguf::kQ2_0:
                 err = gemm_q_ampere::launch_codebook_dense<gguf::Q2_0>(
+                    args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
+                    args->table, args->table_bytes, args->n, args->k, args->m, args->ld,
+                    dev.nsm, dev.device, s);
+                break;
+            case gguf::kQ4_0:
+                err = gemm_q_ampere::launch_codebook_dense<gguf::Q4_0>(
+                    args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
+                    args->table, args->table_bytes, args->n, args->k, args->m, args->ld,
+                    dev.nsm, dev.device, s);
+                break;
+            case gguf::kQ3K:
+                err = gemm_q_ampere::launch_codebook_dense<gguf::Q3K>(
                     args->w, x_qs, x_ds, dst_base, args->fixup, args->fixup_bytes,
                     args->table, args->table_bytes, args->n, args->k, args->m, args->ld,
                     dev.nsm, dev.device, s);

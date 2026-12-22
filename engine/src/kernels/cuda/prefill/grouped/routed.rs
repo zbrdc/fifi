@@ -379,6 +379,8 @@ mod tests {
             (GemmQType::Iq1M, 256, 512),
             (GemmQType::Iq4Nl, 256, 384),
             (GemmQType::Q20, 256, 384),
+            (GemmQType::Q40, 256, 384),
+            (GemmQType::Q3K, 256, 512),
         ] {
             let need = ty.weight_bytes(experts * n, k).expect("weight bytes");
             assert_eq!(
@@ -406,7 +408,7 @@ mod tests {
             );
         }
 
-        // Explicit rollback (of_prefill returns None) or dequantizing-only types (Q4_0, Q3_K, Q2_K)
+        // Explicit rollback (of_prefill returns None) or dequantizing-only types (Q2_K)
         // must never take gemm_q.
         assert_eq!(
             routed_gemm_q_type_for(
@@ -450,7 +452,7 @@ mod tests {
             None
         );
         // Dequantizing-only formats have no gemm_q prefill mapping.
-        for dq_only in [QuantType::Q40, QuantType::Q3K, QuantType::Q2K] {
+        for dq_only in [QuantType::Q2K] {
             assert_eq!(GemmQType::of_prefill(dq_only), None, "{dq_only:?}");
         }
     }
@@ -482,6 +484,10 @@ mod tests {
             let d = SCALES[(rng.next_u64() % 4) as usize].to_le_bytes();
             if ty == GgufType::Q3K {
                 // Q3_K puts its f16 d scale at the tail (bytes 108..110).
+                block[bb - 2..bb].copy_from_slice(&d);
+            } else if ty == GgufType::Q2K {
+                // Q2_K puts f16 d and dmin at the tail (bytes 80..84).
+                block[bb - 4..bb - 2].copy_from_slice(&d);
                 block[bb - 2..bb].copy_from_slice(&d);
             } else {
                 block[0..2].copy_from_slice(&d);
@@ -590,6 +596,8 @@ mod tests {
             (GgufType::Iq3S, 64, 512),
             (GgufType::Iq4Xs, 64, 512),
             (GgufType::Iq4Nl, 64, 384),
+            (GgufType::Q40, 64, 384),
+            (GgufType::Q3K, 64, 512),
         ] {
             let w_bytes = make_blocks(ty, experts * rows, k, &mut rng);
             let w_ref = dequantize(ty, &w_bytes).expect("dequantize");
@@ -688,9 +696,9 @@ mod tests {
             }
         }
 
-        // 2. Dequantizing-only Q3_K and unaligned-stride IQ3_XXS (rows=1, stride=98B) must fall back to gemm_dq.
+        // 2. Dequantizing-only Q2_K and unaligned-stride IQ3_XXS (rows=1, stride=98B) must fall back to gemm_dq.
         for (ty, rows, k) in [
-            (GgufType::Q3K, 64usize, 512usize),
+            (GgufType::Q2K, 64usize, 512usize),
             (GgufType::Iq3Xxs, 1, 256),
         ] {
             let w_bytes = make_blocks(ty, experts * rows, k, &mut rng);
