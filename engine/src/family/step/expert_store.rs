@@ -7758,7 +7758,7 @@ mod tests {
             "physical expert VRAM must shrink: before={vram_before_evict}, after={vram_after_evict}"
         );
 
-        // 3. CUDA Graph capture + replay over compacted bank with hot picks AND a cold miss!
+        // 3. CUDA Graph capture + replay over compacted bank with hot picks.
         let mut replay: Replay<usize> = Replay::default();
         store.prepare_decode_step();
         let LayerResidency::Compacted {
@@ -7852,6 +7852,9 @@ mod tests {
             .collect();
         for pick in 0..top_k {
             assert_eq!(seen[pick], (expected_visit << 4) | pick as u64);
+        }
+        for (slot, &stamp) in seen.iter().enumerate().skip(top_k) {
+            assert_eq!(stamp, slot as u64);
         }
         // Trigger wrap-around reset via `finish_decode_after_sync` and confirm re-seeding.
         store

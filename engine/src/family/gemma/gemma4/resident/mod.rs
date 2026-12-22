@@ -316,9 +316,7 @@ fn zero_on(
     bytes: usize,
 ) -> Result<DeviceBuffer, EngError> {
     let buffer = ctx.allocate(bytes)?;
-    if bytes > 0 {
-        buffer.zero_at(stream, 0, bytes)?;
-    }
+    buffer.zero_at(stream, 0, bytes)?;
     Ok(buffer)
 }
 
