@@ -4892,12 +4892,11 @@ impl WriteJob {
     }
 }
 
-/// Maximum concurrent `ObjectWriter::finish` workers per multi-object save.
-/// Apple APFS saturates at `w=2-4` once `finish_batched` moves `F_FULLFSYNC` to `sync_objects`;
-/// Linux `ext4` group-commits `jbd2` barriers and peaks around `w=12` for `<= 8 MiB` objects.
-#[cfg(target_vendor = "apple")]
-const FINISH_WORKERS: usize = 4;
-#[cfg(not(target_vendor = "apple"))]
+/// Maximum concurrent `FinishPool` workers per multi-object save (`HashDedupOrWrite` +
+/// `ObjectWriter::finish_batched`). Since Slice BZ moved SHA-256/CRC32C/live-dedup onto
+/// `FinishPool`, Apple Silicon APFS scales sharply past `w=4` (`32x8 MiB` dup save:
+/// `35.28-35.48 ms` / `18.68-18.90 ms` enqueue at `w=4` -> `18.01-18.03 ms` / `5.92 ms` enqueue
+/// at `w=12`, `14.9 GB/s`, matching Linux `ext4` `w=12` and `APPLE_MAX_READ_WORKERS`).
 const FINISH_WORKERS: usize = 12;
 
 /// Measured Linux `btrfs` finish-worker knee on NVMe (`120x560 KiB`: `1.59x-2.04x`,
