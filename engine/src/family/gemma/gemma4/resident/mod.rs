@@ -257,6 +257,7 @@ pub(crate) fn load(path: &std::path::Path) -> Result<Gemma, EngError> {
         vector_filled(&ctx, HIDDEN, 0.0)?,
         vector_filled(&ctx, HIDDEN, 0.0)?,
     ];
+    let z = |bytes| zero_on(&ctx, &stream, bytes);
     let scratch = Scratch {
         h,
         nrm: vector_filled(&ctx, HIDDEN, 0.0)?,
@@ -274,14 +275,14 @@ pub(crate) fn load(path: &std::path::Path) -> Result<Gemma, EngError> {
         up: vector_filled(&ctx, FFN, 0.0)?,
         mixed: vector_filled(&ctx, FFN, 0.0)?,
         down: vector_filled(&ctx, HIDDEN, 0.0)?,
-        q8_hidden: zero(&ctx, q8_1_bytes(HIDDEN, 1).expect("hidden q8 size"))?,
-        q8_ctx: zero(&ctx, q8_1_bytes(HEADS * 512, 1).expect("context q8 size"))?,
-        q8_mixed: zero(&ctx, q8_1_bytes(FFN, 1).expect("mixed q8 size"))?,
-        q8_head: zero(&ctx, q8_1_bytes(512, 1).expect("head q8 size"))?,
-        ids: zero(&ctx, 4)?,
-        pos: zero(&ctx, 4)?,
-        kv_len: zero(&ctx, 4)?,
-        status: zero(&ctx, 4)?,
+        q8_hidden: z(q8_1_bytes(HIDDEN, 1).expect("hidden q8 size"))?,
+        q8_ctx: z(q8_1_bytes(HEADS * 512, 1).expect("context q8 size"))?,
+        q8_mixed: z(q8_1_bytes(FFN, 1).expect("mixed q8 size"))?,
+        q8_head: z(q8_1_bytes(512, 1).expect("head q8 size"))?,
+        ids: z(4)?,
+        pos: z(4)?,
+        kv_len: z(4)?,
+        status: z(4)?,
     };
     let logits = vector_filled(&ctx, VOCAB, 0.0)?;
     let logits_capped = vector_filled(&ctx, VOCAB, 0.0)?;
@@ -302,10 +303,6 @@ pub(crate) fn load(path: &std::path::Path) -> Result<Gemma, EngError> {
         wide_prefill,
         window,
     })
-}
-
-fn zero(ctx: &CudaContext, bytes: usize) -> Result<DeviceBuffer, EngError> {
-    ctx.upload(&vec![0u8; bytes])
 }
 
 /// Allocates `bytes` on device and clears them asynchronously on `stream` without host zeroing

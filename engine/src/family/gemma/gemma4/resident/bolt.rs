@@ -39,8 +39,7 @@ use super::bolt_graph::{
 };
 use super::step::layer_buffers;
 use super::{
-    Kv, Vector, epsilon, matrix, matrix_from_bytes, matvec, scalar, vector, vector_filled, zero,
-    zero_on,
+    Kv, Vector, epsilon, matrix, matrix_from_bytes, matvec, scalar, vector, vector_filled, zero_on,
 };
 use crate::EngError;
 use crate::family::card_fit::CellFigures;
@@ -987,6 +986,7 @@ fn load_choosing_inner(
     // The attention split refuses a bad switch value before any allocation.
     let attn_split = attn_split_wanted()?;
     let attn_splits = device_attn_splits(&ctx)?;
+    let z = |bytes| zero_on(&ctx, &stream, bytes);
     let scratch = Scratch {
         h,
         nrm: vector_filled(&ctx, HIDDEN, 0.0)?,
@@ -1009,22 +1009,16 @@ fn load_choosing_inner(
         ple_nrm: vector_filled(&ctx, PLE, 0.0)?,
         ple_tbl: vector_filled(&ctx, PLE, 0.0)?,
         ple_mixed: vector_filled(&ctx, PLE, 0.0)?,
-        q8_hidden: zero(&ctx, q8_1_bytes(HIDDEN, 1).expect("hidden q8 size"))?,
-        q8_ctx: zero(
-            &ctx,
-            q8_1_bytes(HEADS * GLOBAL_HEAD, 1).expect("context q8 size"),
-        )?,
-        q8_mixed: zero(&ctx, q8_1_bytes(FFN, 1).expect("mixed q8 size"))?,
-        q8_ple_mixed: zero(&ctx, q8_1_bytes(PLE, 1).expect("ple mixed q8 size"))?,
-        q8_head: zero(&ctx, q8_1_bytes(GLOBAL_HEAD, rows).expect("head q8 size"))?,
-        q8_qk: zero(
-            &ctx,
-            q8_1_bytes(GLOBAL_HEAD, rows * HEADS).expect("qk dump size"),
-        )?,
-        ids: zero(&ctx, rows * 4)?,
-        status: zero(&ctx, 4)?,
+        q8_hidden: z(q8_1_bytes(HIDDEN, 1).expect("hidden q8 size"))?,
+        q8_ctx: z(q8_1_bytes(HEADS * GLOBAL_HEAD, 1).expect("context q8 size"))?,
+        q8_mixed: z(q8_1_bytes(FFN, 1).expect("mixed q8 size"))?,
+        q8_ple_mixed: z(q8_1_bytes(PLE, 1).expect("ple mixed q8 size"))?,
+        q8_head: z(q8_1_bytes(GLOBAL_HEAD, rows).expect("head q8 size"))?,
+        q8_qk: z(q8_1_bytes(GLOBAL_HEAD, rows * HEADS).expect("qk dump size"))?,
+        ids: z(rows * 4)?,
+        status: z(4)?,
         attn_part: if attn_split {
-            Some(zero(&ctx, attn_part_bytes(attn_splits, rows))?)
+            Some(z(attn_part_bytes(attn_splits, rows))?)
         } else {
             None
         },
@@ -1083,7 +1077,7 @@ fn load_choosing_inner(
     let (cow, effective_cells) = if gpu_cow {
         let cow_part_bytes =
             attn_q8_part_bytes_for(Bolt::WINDOW_ROWS, HEADS, GLOBAL_HEAD, attn_splits)?;
-        let cow_part = zero(&ctx, cow_part_bytes)?;
+        let cow_part = zero_on(&ctx, &stream, cow_part_bytes)?;
         let held_after_part = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
         let cow_pool_cells =
             cell_figures(split, wide, rows)?.held_pool(pool, held_after_part, reserved);
@@ -1389,9 +1383,9 @@ impl Bolt {
         } else {
             cells
         };
-        let pos = zero(&self.ctx, 4)?;
-        let kv_len = zero(&self.ctx, 4)?;
-        let step = zero(&self.ctx, STEP_BLOCK_BYTES)?;
+        let pos = zero_on(&self.ctx, &self.stream, 4)?;
+        let kv_len = zero_on(&self.ctx, &self.stream, 4)?;
+        let step = zero_on(&self.ctx, &self.stream, STEP_BLOCK_BYTES)?;
         let (cow_seq, cow_reachable) = if let Some(cow) = &self.cow {
             let max_blocks = self.cells.div_ceil(KV8_BT_BLOCK_TOKENS).max(1);
             let handle = cow.pool.borrow().new_empty_handle(
@@ -2181,8 +2175,9 @@ impl Bolt {
         self.graph = None;
         if on {
             if self.scratch.attn_part.is_none() {
-                self.scratch.attn_part = Some(zero(
+                self.scratch.attn_part = Some(zero_on(
                     &self.ctx,
+                    &self.stream,
                     attn_part_bytes(self.attn_splits, self.rows),
                 )?);
             }
