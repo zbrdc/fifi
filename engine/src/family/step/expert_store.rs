@@ -134,7 +134,7 @@ pub(crate) struct ExpertVmmTelemetry {
 }
 
 /// Bridges [`MailboxPort`] to [`LayerServer`]'s [`RequestPort`].
-struct MailboxAdapter(MailboxPort);
+pub(crate) struct MailboxAdapter(pub(crate) MailboxPort);
 
 impl RequestPort for MailboxAdapter {
     fn hidden(&self) -> usize {
@@ -1010,6 +1010,10 @@ pub(crate) struct CompactedExpertStore {
     controller: RefCell<MoeEvictController>,
     gguf: Arc<GgufWeights>,
     region: Option<Arc<dyn MappedRegion>>,
+    /// Per-shard read-only mappings backing [`ExpertLocator::new_for_shards`] and
+    /// [`LayerServer::spawn_shards`]. Shares `region` on single-file GGUFs and stays empty on any
+    /// open error or when `gguf_path` is omitted.
+    shard_regions: Vec<Arc<dyn MappedRegion>>,
     mailbox_armed: Cell<bool>,
     last_mailbox_seq: Cell<u64>,
     /// Set if an in-place `slot_row_dev` update ever fails after mutating `ExpertBank`,
@@ -1892,6 +1896,56 @@ pub(crate) fn take_path_notes() -> Vec<(moe::ExpertExecPath, usize)> {
     PATH_NOTES.with_borrow_mut(std::mem::take)
 }
 
+/// Opens read-only file mappings for single-file and split multi-shard GGUF checkpoints when
+/// `gguf_path` is provided. On a single-file GGUF, both returned handles share one [`MappedFile`]
+/// allocation. On a split GGUF, `single_file_region` stays `None` (keeping `mapped_slice` on
+/// `pread`) and `shard_regions` either maps every shard or stays empty on any error.
+fn open_shard_regions(
+    gguf: &GgufWeights,
+    gguf_path: Option<&Path>,
+) -> (Option<Arc<dyn MappedRegion>>, Vec<Arc<dyn MappedRegion>>) {
+    let Some(primary_path) = gguf_path else {
+        return (None, Vec::new());
+    };
+    if !gguf.is_split() {
+        return match MappedFile::open(primary_path, gguf.header().file_len()) {
+            Ok(mapped) => {
+                let arc: Arc<dyn MappedRegion> = Arc::new(mapped);
+                (Some(Arc::clone(&arc)), vec![arc])
+            }
+            Err(err) => {
+                eprintln!("expert_store: read-only mmap unavailable ({err}); using pread fallback");
+                (None, Vec::new())
+            }
+        };
+    }
+    let paths = gguf.paths();
+    let lens = gguf.shard_lens();
+    if paths.is_empty() || paths.len() != lens.len() {
+        eprintln!(
+            "expert_store: split shard metadata mismatch (paths={}, lens={}); using pread fallback",
+            paths.len(),
+            lens.len()
+        );
+        return (None, Vec::new());
+    }
+    let mut regions = Vec::with_capacity(paths.len());
+    for (shard, (path, &len)) in paths.iter().zip(lens).enumerate() {
+        match MappedFile::open(path, len) {
+            Ok(mapped) => regions.push(Arc::new(mapped) as Arc<dyn MappedRegion>),
+            Err(err) => {
+                eprintln!(
+                    "expert_store: read-only mmap unavailable for shard {}/{}: {err}; using pread fallback",
+                    shard + 1,
+                    paths.len()
+                );
+                return (None, Vec::new());
+            }
+        }
+    }
+    (None, regions)
+}
+
 impl CompactedExpertStore {
     /// Uploads all routed expert stacks from `gguf` into [`LayerResidency::Full`] and arms the
     /// cost-bounded [`MoeEvictController`]. Allocates zero cold-staging banks and spawns zero
@@ -2170,23 +2224,9 @@ impl CompactedExpertStore {
         let cold_cap = budget_slots.clamp(dims.used, MAX_COLD_STAGE_SLOTS);
         let scratch = EvictScratch::new(ctx, dims, max_rows, cold_cap)?;
 
-        // Open a read-only file mapping for fast zero-syscall cold staging & Mailbox CPU serving
-        // when backed by a single-file GGUF. Falls back cleanly to `GgufWeights::read_range`.
-        let region: Option<Arc<dyn MappedRegion>> = if gguf.files().len() == 1
-            && let Some(path) = gguf_path
-        {
-            match MappedFile::open(path, gguf.header().file_len()) {
-                Ok(mapped) => Some(Arc::new(mapped)),
-                Err(err) => {
-                    eprintln!(
-                        "expert_store: read-only mmap unavailable ({err}); using pread fallback"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        // Open read-only file mappings for fast zero-syscall cold staging & Mailbox CPU serving
+        // across single-file and split multi-shard GGUFs. Falls back cleanly to `read_range`.
+        let (region, shard_regions) = open_shard_regions(&gguf, gguf_path);
 
         if opts.raw_stage_pool {
             tracing::info!(
@@ -2218,6 +2258,7 @@ impl CompactedExpertStore {
             controller: RefCell::new(controller),
             gguf,
             region,
+            shard_regions,
             mailbox_armed: Cell::new(false),
             last_mailbox_seq: Cell::new(0),
             slot_row_sync_failed: Cell::new(false),
@@ -4364,14 +4405,15 @@ impl CompactedExpertStore {
             && self.mailbox.is_none()
             && self.dims.used <= BASE_PICKS
             && let Some(block_indices) = standard_block_indices
-            && let Some(region) = self.region.as_ref()
+            && !self.shard_regions.is_empty()
         {
             let shape = ExpertShape {
                 hidden: self.dims.hidden,
                 inter: self.dims.inner,
             };
-            let locator = ExpertLocator::new_for_layers(
+            let locator = ExpertLocator::new_for_shards(
                 self.gguf.header(),
+                self.gguf.shard_lens(),
                 &ExpertTensorNames::standard(),
                 &block_indices,
                 self.dims.experts,
@@ -4395,10 +4437,10 @@ impl CompactedExpertStore {
                         message: format!("failed to spawn cold-expert CPU pool: {e:?}"),
                     })?;
                     let port = mailbox.port()?;
-                    let server = LayerServer::spawn(
+                    let server = LayerServer::spawn_shards(
                         MailboxAdapter(port),
                         locator,
-                        Arc::clone(region),
+                        self.shard_regions.clone(),
                         pool,
                         MAILBOX_POOL_TIMEOUT,
                     )
@@ -14305,5 +14347,55 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp);
         crate::kernels::cuda::record_device_test_passed(test_name);
+    }
+
+    #[test]
+    fn open_shard_regions_maps_single_and_split_ggufs() {
+        use crate::weights::gguf_experts::test_support::{LIMITS, kv_u16, write};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let single_path = dir.path().join("single.gguf");
+        write(&single_path, &[], &[]);
+        let single_gguf =
+            GgufWeights::open_any_type(&single_path, LIMITS, None).expect("open single");
+        let (single_reg, single_shards) = open_shard_regions(&single_gguf, Some(&single_path));
+        let single_reg = single_reg.expect("single-file mapping");
+        assert_eq!(single_shards.len(), 1);
+        assert!(Arc::ptr_eq(&single_reg, &single_shards[0]));
+
+        let first = dir.path().join("split-00001-of-00002.gguf");
+        let second = dir.path().join("split-00002-of-00002.gguf");
+        for (no, path) in [(0u16, &first), (1u16, &second)] {
+            write(
+                path,
+                &[
+                    kv_u16("split.no", no),
+                    kv_u16("split.count", 2),
+                    kv_u16("split.tensors.count", 0),
+                ],
+                &[],
+            );
+        }
+        let split_gguf = GgufWeights::open_any_type(&first, LIMITS, None).expect("open split");
+        assert!(split_gguf.is_split());
+        let (split_reg, split_shards) = open_shard_regions(&split_gguf, Some(&first));
+        assert!(split_reg.is_none(), "mapped_slice stays single-file only");
+        assert_eq!(split_shards.len(), 2);
+
+        let (no_path_reg, no_path_shards) = open_shard_regions(&split_gguf, None);
+        assert!(no_path_reg.is_none());
+        assert!(no_path_shards.is_empty());
+
+        // Truncate shard 2 after open to confirm any shard error drops all partial mappings.
+        let shard2 = &split_gguf.paths()[1];
+        let orig_len = split_gguf.shard_lens()[1];
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(shard2)
+            .expect("open shard2")
+            .set_len(orig_len - 1)
+            .expect("truncate shard2");
+        let (bad_reg, bad_shards) = open_shard_regions(&split_gguf, Some(&first));
+        assert!(bad_reg.is_none());
+        assert!(bad_shards.is_empty());
     }
 }
