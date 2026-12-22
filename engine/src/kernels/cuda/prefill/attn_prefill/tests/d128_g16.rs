@@ -647,15 +647,28 @@ fn d128_g16_bench_sub8_vs_fa2_8w_vs_fa2_16w() {
             (
                 AttnKvStorage::F16,
                 None,
-                vec![(0, "f16_sub8"), (1, "f16_fa2_8w"), (2, "f16_fa2_16w")],
+                vec![
+                    (0, None, "f16_sub8"),
+                    (1, Some(1), "f16_fa2_8w"),
+                    (2, Some(2), "f16_fa2_16w"),
+                ],
             ),
             (
                 q8_views[0].layout.storage,
                 Some(q8_views),
-                vec![(1, "q8_fa2_8w"), (2, "q8_fa2_16w")],
+                vec![(1, Some(3), "q8_fa2_8w"), (2, Some(4), "q8_fa2_16w")],
             ),
         ] {
-            for (mode, label) in modes {
+            for (mode, probe_idx, label) in modes {
+                if let Some(pidx) = probe_idx
+                    && !ctx
+                        .attn_prefill_d128_g16_probe(pidx)
+                        .expect("probe")
+                        .supported
+                {
+                    println!("D128_G16_BENCH {label} p0={p0} m={m}: SKIPPED (unsupported)");
+                    continue;
+                }
                 let run_one = || -> Result<(), EngError> {
                     ctx.attn_prefill_d128_g16_mode(
                         &stream,

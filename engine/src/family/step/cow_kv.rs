@@ -6778,7 +6778,7 @@ mod tests {
             (0..len)
                 .map(|_| {
                     s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                    (((s >> 33) as u32) as f32 / (u32::MAX as f32) * 2.0 - 1.0) * scale
+                    (((s >> 32) as u32) as f32 / (u32::MAX as f32) * 2.0 - 1.0) * scale
                 })
                 .collect()
         };
@@ -6837,10 +6837,13 @@ mod tests {
             ),
         ];
 
+        let mut ran_cases = 0usize;
         for &(label, hq, hkv, hd, kv_transform, supported) in cases {
             if !supported {
+                eprintln!("{label}: skipped (unsupported on device)");
                 continue;
             }
+            ran_cases += 1;
             let geom = CowKvGeometry {
                 attend_slots: 1,
                 heads_q: hq,
@@ -6932,16 +6935,17 @@ mod tests {
             );
 
             // Seed distinct finite suffix KV rows at [FED_PREFIX..pos_i) before attending at pos_i.
-            let suffix_k = ctx
-                .upload(&to_bytes(&det_f32(55, hkv * hd, 0.5)))
-                .expect("suffix k");
-            let suffix_v = ctx
-                .upload(&to_bytes(&det_f32(66, hkv * hd, 0.5)))
-                .expect("suffix v");
             let suffix_bt_buf = ctx.allocate(KV8_BT_ROW_BYTES).expect("suffix bt");
             let pool_rc = pool.pool_rc();
             for (i, &pos) in POSITIONS.iter().enumerate() {
                 for p in FED_PREFIX..pos {
+                    let row_seed = (i as u64) * 100 + p as u64;
+                    let suffix_k = ctx
+                        .upload(&to_bytes(&det_f32(55 + row_seed, hkv * hd, 0.5)))
+                        .expect("suffix k");
+                    let suffix_v = ctx
+                        .upload(&to_bytes(&det_f32(66 + row_seed, hkv * hd, 0.5)))
+                        .expect("suffix v");
                     let sp = StepParams::new(0, p as i32).expect("suffix sp").to_bytes();
                     let sp_buf = ctx.upload(&sp).expect("suffix sp buf");
                     let srows = pool
@@ -7059,13 +7063,15 @@ mod tests {
             let (out_no_bt, counts_no_bt) = run_arm(&pool, None);
             assert_eq!(counts_no_bt, (1, 0), "{label}: expected scalar fallback");
 
-            // Arm C: TC rolled back (=0) -> graph key present and scalar cascade matches Arm B.
+            // Arm C: TC rolled back (=0) with valid prefix_bt -> graph key keeps shared prefix
+            // and scalar cascade ignores prefix_bt, matching Arm B bit-for-bit.
             pool.set_cascade_for_test(CascadeAttnPolicy::ExplicitOptIn, false, true, sm_count);
-            assert!(
-                pool.window_graph_cascade_key(N_SEQ, shared).is_some(),
+            assert_eq!(
+                pool.window_graph_cascade_key(N_SEQ, shared),
+                Some(shared),
                 "{label}"
             );
-            let (out_scalar, counts_scalar) = run_arm(&pool, None);
+            let (out_scalar, counts_scalar) = run_arm(&pool, Some(prefix_bt));
             assert_eq!(counts_scalar, (1, 0), "{label}: expected scalar rollback");
 
             assert_eq!(
@@ -7083,5 +7089,9 @@ mod tests {
             }
             assert!(max_abs < 5e-3, "{label}: TC vs scalar max_abs={max_abs}");
         }
+        assert!(
+            ran_cases > 0,
+            "at least one cascade TC geometry must be supported on this device"
+        );
     }
 }
