@@ -19,10 +19,15 @@ use crate::family::{
     kv_disk::KvCacheSettings,
     project::cuda::{CudaWeights, served_admission},
     step::{
+        attend,
         card_device::{CardDevice, acquire_card_guard, embed_table_keep_free},
+        delta,
+        dormant_exec::StepPlanSpec,
         expert_store,
-        layout::PositionEncoding,
-        loop_step::step::LoopStep,
+        layout::{PositionEncoding, RecurrentKind},
+        loop_shape::LoopShape,
+        loop_step::step::{LoopStep, MAX_SPLITS, Routing, StepSpec},
+        mamba, moe,
         prefill_geometry::PrefillGeometry,
         recipe::{dense_tensors, gate_fuses, tensors},
         stepper::serial_reuse_gguf_disk_with_lattice,
@@ -47,6 +52,110 @@ use super::{
     step::Step,
     weights::{Weights, select_gguf},
 };
+
+/// Builds a shared [`StepSpec`] for a `nemotron_h_moe` hybrid Mamba-2 / NoPE GQA / ReLU² MoE
+/// GGUF specification (`RecurrentKind::Mamba`, `rot_dims = 0`), keeping family construction out of
+/// shared `loop_step/step.rs`.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn step_spec_from_nemotron_h_moe(
+    spec: &NemotronHMoeSpec,
+    q8_kv: bool,
+) -> Result<StepSpec, EngError> {
+    spec.validate()?;
+    let mamba_dims = mamba::MambaDims {
+        num_heads: spec.ssm_num_heads,
+        head_dim: spec.ssm_head_dim(),
+        state_size: spec.ssm_state_size,
+        n_groups: spec.ssm_group_count,
+        conv_kernel: spec.ssm_conv_kernel,
+        eps: spec.rms_eps,
+        time_step_min: spec.time_step_min,
+    };
+    mamba_dims.validate()?;
+    let layers = spec.recipe_layers();
+    let row_splits = if q8_kv {
+        crate::kernels::cuda::resident::attn_decode::AttnSplit::Q8.max_splits
+    } else {
+        MAX_SPLITS
+    };
+    let attn_dims = attend::Dims {
+        heads: spec.attention_heads,
+        kv_heads: spec.kv_heads,
+        head_dim: spec.head_dim,
+        scale: 1.0 / (spec.head_dim as f32).sqrt(),
+        eps: spec.rms_eps,
+        rot_dims: 0,
+        freq_base: 10_000.0,
+        row_splits,
+    };
+    let delta_dims = delta::Dims {
+        key_heads: 0,
+        key_dim: 0,
+        value_heads: 0,
+        value_dim: 0,
+        conv_kernel: 1,
+        conv_dim: 0,
+    };
+    let shape = LoopShape {
+        hidden: spec.hidden_size,
+        feed_forward: spec.moe_intermediate_size,
+        heads_q: spec.attention_heads,
+        heads_kv: spec.kv_heads,
+        head_dim: spec.head_dim,
+        delta_key_heads: 0,
+        delta_key_dim: 0,
+        delta_value_heads: 0,
+        delta_value_dim: 0,
+        conv_kernel: spec.ssm_conv_kernel,
+        vocab: spec.vocab_size,
+        context: spec.context_length as usize,
+        eps: spec.rms_eps,
+    };
+    let plan_spec = StepPlanSpec::with_geometry(
+        ARCH,
+        spec.mamba_count(),
+        mamba_dims.ring_floats(),
+        mamba_dims.record_floats(),
+        spec.attention_count(),
+        spec.attention_heads,
+        spec.kv_heads,
+        spec.head_dim,
+        q8_kv,
+        (0, [0; 4], 10_000.0, 1.0, spec.context_length as usize),
+    )
+    .with_recurrent_kind(RecurrentKind::Mamba)
+    .with_layers_of(&layers)?;
+    let has_moe = spec.moe_count() > 0;
+    let floor = if spec.norm_topk_prob { 1e-20 } else { 1.0 };
+    Ok(StepSpec {
+        family: ARCH,
+        shape,
+        routing: Routing {
+            pre_scale: 1.0,
+            iterations: 1,
+            fixed_identity: true,
+        },
+        layers,
+        experts: has_moe.then_some((spec.expert_count, spec.expert_used_count)),
+        gated_shared: false,
+        dense_ff: 0,
+        shared_ff: spec.shared_expert_intermediate_size,
+        has_gate: false,
+        delta_dims,
+        attn_dims,
+        attn_slot_dims: Vec::new(),
+        attn_slot_window: Vec::new(),
+        inv_freq: vec![1.0; (spec.head_dim / 2).max(1)],
+        softcap: None,
+        embed_norm_eps: None,
+        mamba_dims: Some(mamba_dims),
+        ungated_moe_rule: has_moe.then_some(moe::SigmoidRule::Host {
+            floor,
+            scale: spec.routed_scaling_factor,
+        }),
+        plan_spec,
+    })
+}
 
 /// Starts a `nemotron_h_moe` hybrid Mamba-2 / NoPE GQA / ungated ReLU² MoE checkpoint on the
 /// unified CUDA [`LoopStep`] + [`CardDevice`] path with `HostStoreDisk` (`step-state-v2`) and
@@ -113,10 +222,11 @@ pub(crate) fn start_cuda_engine(
         guard.commit();
         let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
         let mut expert_store = None;
-        let mut step = LoopStep::open_nemotron_h_moe_planned(
+        let init = step_spec_from_nemotron_h_moe(&spec, false)?;
+        let mut step = LoopStep::open_spec_planned(
             Rc::clone(&ctx),
             loaded,
-            &spec,
+            init.plan_spec,
             spec.context_length as usize,
             requested,
             keep_free,
@@ -124,6 +234,7 @@ pub(crate) fn start_cuda_engine(
             true,
             &mut expert_store,
             piece,
+            |q8| step_spec_from_nemotron_h_moe(&spec, q8),
         )?;
         step.configure_dormant_identity(gguf.header(), true)?;
         let numeric_path = step.numeric_path();
@@ -398,10 +509,11 @@ mod tests {
         let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
         let mut expert_store = None;
         let piece = 512usize;
-        let mut step = LoopStep::open_nemotron_h_moe_planned(
+        let init = step_spec_from_nemotron_h_moe(&spec, false).unwrap();
+        let mut step = LoopStep::open_spec_planned(
             Rc::clone(&ctx),
             loaded,
-            &spec,
+            init.plan_spec,
             spec.context_length as usize,
             Some(2048),
             keep_free,
@@ -409,6 +521,7 @@ mod tests {
             true,
             &mut expert_store,
             piece,
+            |q8| step_spec_from_nemotron_h_moe(&spec, q8),
         )
         .unwrap();
         step.configure_dormant_identity(gguf.header(), true)
