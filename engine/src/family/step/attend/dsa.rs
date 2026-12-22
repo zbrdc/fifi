@@ -226,7 +226,7 @@ pub(crate) fn mix(
                 raw.bytes()
             )));
         }
-        Ok(raw.slice(0, need)?)
+        raw.slice(0, need)
     };
     let (qn_w, qn_b, kn_w, kn_b) = (
         exact_norm(&names.idx_q_norm_w, h_one_bytes)?,
