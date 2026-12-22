@@ -112,6 +112,25 @@ interface Run {
   toolCalls: Map<number, { name: string; args: string }>;
 }
 
+/** Unsent content lives only in this page. A file read can outlive its composer. */
+class Draft {
+  text = "";
+  pastes: string[] = [];
+  files: { name: string; text: string }[] = [];
+  images: { name: string; url: string }[] = [];
+  reading = 0;
+  discarded = false;
+
+  get hasAttachments(): boolean {
+    return !!(this.reading || this.pastes.length || this.files.length || this.images.length);
+  }
+
+  discard(): void {
+    this.discarded = true;
+    for (const image of this.images) URL.revokeObjectURL(image.url);
+  }
+}
+
 export class ChatView {
   private readonly column: HTMLElement;
   private readonly scroll: HTMLElement;
@@ -129,18 +148,15 @@ export class ChatView {
   /** The saved state of the chats: what the page holds ahead of storage, the order of one
    *  chat's storage operations, the chats being deleted, and what a late read may show. */
   private readonly state: ChatState;
-  /** Large pastes held as composer attachments until Send. */
-  private pendingPastes: string[] = [];
+  private draft = new Draft();
+  /** Only inactive, nonempty drafts. Null is the as-yet unsent new chat. */
+  private readonly drafts = new Map<string | null, Draft>();
   private pasteTray: HTMLElement | null = null;
   private paramBar: HTMLElement | null = null;
   private engineDefaults: EngineSamplingDefaults | null = null;
   private sampleTraceAllowed: boolean | null = null;
   private thinkingCapability: ThinkingCapability | null = null;
-  /** Text files held as attachments; sent as fenced blocks. */
-  private pendingFiles: { name: string; text: string }[] = [];
-  /** Image attachments: previewed, but a text-only engine cannot take
-   * them; Send says so and sends the text parts only. */
-  private pendingImages: { name: string; url: string }[] = [];
+  readonly chatTools = new URLSearchParams(window.location.search).get("chattools") === "1";
 
   constructor(
     column: HTMLElement,
@@ -180,7 +196,7 @@ export class ChatView {
       const pasted = e.clipboardData?.getData("text") ?? "";
       if (pasted === "" || !isLargePaste(pasted)) return; // small paste: normal textarea behaviour
       e.preventDefault();
-      this.pendingPastes.push(pasted);
+      this.draft.pastes.push(pasted);
       this.renderPasteTray();
       this.updateSendEnabled();
       this.input.focus();
@@ -217,9 +233,9 @@ export class ChatView {
   }
 
   private updateSendEnabled(): void {
-    const hasText = this.input.value.trim() !== "" || this.pendingPastes.length > 0 || this.pendingFiles.length > 0;
+    const hasText = this.input.value.trim() !== "" || this.draft.pastes.length > 0 || this.draft.files.length > 0;
     const streaming = this.currentRun() !== null;
-    this.sendButton.disabled = !streaming && (!hasText || this.offline);
+    this.sendButton.disabled = !streaming && (!hasText || this.offline || (this.chatTools && this.draft.reading > 0));
     // Exactly one icon at a time: the class drives CSS, `hidden` is the
     // no-CSS fallback. Both together fix the both-icons-visible state.
     this.sendButton.classList.toggle("is-streaming", streaming);
@@ -275,25 +291,25 @@ export class ChatView {
     if (tray === null) return;
     tray.textContent = "";
     tray.hidden =
-      this.pendingPastes.length === 0 && this.pendingFiles.length === 0 && this.pendingImages.length === 0;
-    this.pendingPastes.forEach((text, index) => {
+      this.draft.pastes.length === 0 && this.draft.files.length === 0 && this.draft.images.length === 0;
+    this.draft.pastes.forEach((text, index) => {
       tray.append(this.attachChip("Pasted text · " + pasteSummary(text), "Remove pasted text " + (index + 1), () => {
-        this.pendingPastes.splice(index, 1);
+        this.draft.pastes.splice(index, 1);
         this.renderPasteTray();
         this.updateSendEnabled();
       }));
     });
-    this.pendingFiles.forEach((file, index) => {
+    this.draft.files.forEach((file, index) => {
       tray.append(this.attachChip("File · " + file.name, "Remove file " + file.name, () => {
-        this.pendingFiles.splice(index, 1);
+        this.draft.files.splice(index, 1);
         this.renderPasteTray();
         this.updateSendEnabled();
       }));
     });
-    this.pendingImages.forEach((image, index) => {
+    this.draft.images.forEach((image, index) => {
       tray.append(this.attachChip("Image · " + image.name + " (not sent: text-only engine)", "Remove image " + image.name, () => {
         URL.revokeObjectURL(image.url);
-        this.pendingImages.splice(index, 1);
+        this.draft.images.splice(index, 1);
         this.renderPasteTray();
         this.updateSendEnabled();
       }, image.url));
@@ -301,10 +317,8 @@ export class ChatView {
   }
 
   private clearPastes(): void {
-    this.pendingPastes = [];
-    this.pendingFiles = [];
-    for (const image of this.pendingImages) URL.revokeObjectURL(image.url);
-    this.pendingImages = [];
+    this.draft.discard();
+    this.draft = new Draft();
     this.renderPasteTray();
   }
 
@@ -471,21 +485,31 @@ export class ChatView {
   }
 
   private async addFiles(files: FileList): Promise<void> {
-    for (const file of Array.from(files)) {
-      if (file.type.startsWith("image/")) {
-        this.pendingImages.push({ name: file.name, url: URL.createObjectURL(file) });
-        continue;
-      }
-      const text = await file.text().catch(() => null);
-      if (text === null || !looksTextual(text)) {
-        this.hooks.onNotice("Could not attach " + file.name + ": only text files and images are supported.");
-        continue;
-      }
-      this.pendingFiles.push({ name: file.name, text });
-    }
-    this.renderPasteTray();
+    const draft = this.draft;
+    draft.reading++;
     this.updateSendEnabled();
-    this.input.focus();
+    try {
+      for (const file of Array.from(files)) {
+        if (file.type.startsWith("image/")) {
+          draft.images.push({ name: file.name, url: URL.createObjectURL(file) });
+          continue;
+        }
+        const text = await file.text().catch(() => null);
+        if (draft.discarded) return;
+        if (text === null || !looksTextual(text)) {
+          this.hooks.onNotice("Could not attach " + file.name + ": only text files and images are supported.");
+          continue;
+        }
+        draft.files.push({ name: file.name, text });
+      }
+    } finally {
+      draft.reading--;
+      if (draft === this.draft) {
+        this.renderPasteTray();
+        this.updateSendEnabled();
+        this.input.focus();
+      }
+    }
   }
 
   /** Stop the generation of the chat named, or of the chat on screen when
@@ -502,8 +526,12 @@ export class ChatView {
 
   /** Delete a chat. It takes no new turn and is not written back while the delete is waited
    *  for; false, and the chat is whole again, when the delete failed. */
-  deleteChat(id: string): Promise<boolean> {
-    return this.state.deleteChat(id);
+  async deleteChat(id: string): Promise<boolean> {
+    if (!(await this.state.deleteChat(id))) return false;
+    if (this.currentChatId() === id) this.newChat();
+    this.drafts.get(id)?.discard();
+    this.drafts.delete(id);
+    return true;
   }
 
   /** Save the record this page still holds for a chat whose delete failed, so an interrupted
@@ -527,19 +555,46 @@ export class ChatView {
       this.hooks.onNotice(opened.notice);
       return;
     }
-    this.detach();
-    this.chat = opened.record;
-    this.renderAll();
+    this.showChat(opened.record);
     if (opened.notice !== null) this.hooks.onNotice(opened.notice);
+  }
+
+  private showChat(next: ChatRecord | null): void {
+    this.detach();
+    if (this.chatTools) {
+      this.draft.text = this.input.value;
+      if (this.draft.text || this.draft.hasAttachments) this.drafts.set(this.currentChatId(), this.draft);
+      const key = next?.id ?? null;
+      this.draft = this.drafts.get(key) ?? new Draft();
+      this.drafts.delete(key);
+      this.input.value = this.draft.text;
+      this.renderPasteTray();
+      this.autosize();
+    }
+    this.chat = next;
+    this.renderAll();
   }
 
   newChat(): void {
     this.state.leave();
-    this.detach();
-    this.chat = null;
-    this.clearPastes();
-    this.renderEmpty();
-    this.updateSendEnabled();
+    if (!this.chatTools) this.clearPastes();
+    this.showChat(null);
+    this.input.focus();
+  }
+
+  private fork(reply: UiMessage): void {
+    const source = this.chat;
+    if (!source || this.state.isDead(source.id) || reply.state !== "complete") return;
+    const at = source.messages.indexOf(reply);
+    if (at < 0) return;
+    const branch = newChatRecord(source.model);
+    branch.title = "Fork: " + source.title;
+    branch.messages = structuredClone(source.messages.slice(0, at + 1));
+    this.state.leave();
+    this.showChat(branch);
+    void this.state.save(branch);
+    this.hooks.onChatsChanged();
+    this.hooks.onAnnounce("Opened " + branch.title);
     this.input.focus();
   }
 
@@ -672,6 +727,15 @@ export class ChatView {
       download.textContent = "Download";
       download.setAttribute("aria-label", "Download this reply as markdown");
       download.addEventListener("click", () => downloadText("reply.md", raw, "text/markdown"));
+      if (this.chatTools && m.state === "complete") {
+        const fork = document.createElement("button");
+        fork.type = "button";
+        fork.className = "msg-copy msg-fork";
+        fork.textContent = "Fork from here";
+        fork.title = "Open a new chat through this reply without changing the original";
+        fork.addEventListener("click", () => this.fork(m));
+        row.append(fork);
+      }
       row.append(regen, download);
     }
     if (m.role === "assistant" && m.replyId !== undefined && m.traceSegs !== undefined) {
@@ -801,9 +865,10 @@ export class ChatView {
   }
 
   private async send(): Promise<void> {
-    const fileBlocks = this.pendingFiles.map((f) => "File: " + f.name + "\n```\n" + f.text + "\n```");
-    const text = composeOutgoing(this.input.value, [...this.pendingPastes, ...fileBlocks]);
-    if (text !== "" && this.pendingImages.length > 0) {
+    if (this.chatTools && this.draft.reading > 0) return;
+    const fileBlocks = this.draft.files.map((f) => "File: " + f.name + "\n```\n" + f.text + "\n```");
+    const text = composeOutgoing(this.input.value, [...this.draft.pastes, ...fileBlocks]);
+    if (text !== "" && this.draft.images.length > 0) {
       this.hooks.onNotice("Images are not sent: this engine takes text only.");
     }
     if (text === "" || this.offline) return;
@@ -823,17 +888,14 @@ export class ChatView {
     // The generation is registered before the first await, so a second send
     // in this chat cannot start another, and a switch away does not end it.
     const run = this.beginRun(chat);
-    // The composer belongs to the view, not to the chat: what was typed is
-    // sent now, whether or not this chat is still on screen once it is saved.
+    // Clear the accepted draft before a slow save can outlive the view.
     this.input.value = "";
     this.clearPastes();
     this.autosize();
     try {
       const userMsg = newUiMessage("user", text);
       chat.messages.push(userMsg);
-      chat.title = chat.messages.some((m) => m.role === "user")
-        ? titleOf(chat)
-        : chat.title;
+      if (!this.chatTools || chat.messages.length === 1) chat.title = titleOf(chat);
       chat.updatedAt = Date.now();
       // The turn is on screen and the generation is in the list before the save is awaited: a
       // slow store must not leave an accepted message invisible, nor its mark out of the list.
@@ -901,6 +963,10 @@ export class ChatView {
     if (chat === null || this.currentRun() !== null || this.state.isDead(chat.id)) return;
     const idx = chat.messages.indexOf(m);
     if (idx < 0) return;
+    if (this.chatTools && (this.input.value || this.draft.hasAttachments)) {
+      this.hooks.onNotice("Send or clear this draft before editing an earlier message.");
+      return;
+    }
     chat.messages.splice(idx);
     chat.updatedAt = Date.now();
     void this.state.save(chat);
@@ -1015,6 +1081,7 @@ export class ChatView {
     this.hooks.onAnnounce("Answering");
 
     const finish = (state: "complete" | "stopped" | "error", errorMessage?: string, usage?: Usage) => {
+      assistant.state = state;
       const dom = run.dom;
       if (dom !== null) {
         dom.waiting.remove();
@@ -1033,7 +1100,6 @@ export class ChatView {
         dom.meta.textContent = "";
       }
       // Keep the placeholder; the error line carries the reason.
-      assistant.state = state;
       assistant.errorMessage = errorMessage;
       if (usage !== undefined) assistant.usage = usage;
       assistant.durationMs = performance.now() - run.startedAt;

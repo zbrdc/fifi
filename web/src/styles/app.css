@@ -1348,6 +1348,7 @@ details.engine-settings[open] summary { margin-bottom: var(--fifi-space-1); }
 /* Message actions: copy (and trace) under every message. */
 .msg-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--fifi-space-2);
   margin-top: var(--fifi-space-1);

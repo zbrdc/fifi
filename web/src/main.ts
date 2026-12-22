@@ -999,7 +999,6 @@ function main(): void {
           await renderChatList();
           return;
         }
-        if (chat.currentChatId() === record.id) chat.newChat();
         await renderChatList();
       });
       item.append(open, rename, exp, del);

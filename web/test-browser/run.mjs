@@ -895,6 +895,7 @@ try {
           });
         }
         if (window.__fakeChat && url.includes("/v1/chat/completions")) {
+          window.__lastChatBody = JSON.parse(init.body);
           let own = null;
           const stream = new ReadableStream({ start(controller) { own = controller; window.__chatStream = controller; window.__chatStreams.push(controller); window.__chatGen += 1; } });
           // A real fetch ends its body with an AbortError when the request is aborted. So does
@@ -5283,6 +5284,52 @@ try {
     check("every frame sampled while a reply streams shows exactly the text of whole blocks streamed, and never fewer than the frame before", textOk,
       shownEverywhere ? `${streamed.samples.length} frames compared; each of the ${streamed.opened} frames was read in the resize observer${streamed.twice > 0 ? `, ${streamed.twice} of them more than once` : ""}` : "a block did not show the text streamed so far");
   }
+
+  check("fork is opt-in", await evaluate("!!document.querySelector('.msg-assistant') && !document.querySelector('.msg-fork')"));
+  await send("Page.navigate", { url: BASE + "/?chattools=1&statusbar=0" });
+  await waitFor(() => evaluate("location.search.includes('chattools=1') && !!document.querySelector('#model-picker')?.value"), "chat tools ready");
+  await streamReply("Branch source.", "r-source");
+  await streamReply("Only in original.", "r-original");
+  const originalSession = await evaluate("window.__lastChatBody['x-session']");
+  check("fork opens just the selected prefix, without a draft or generation", await evaluate(`(() => {
+    const input = document.querySelector('#composer-input');
+    input.value = 'Unsent original';
+    const paste = new ClipboardEvent('paste', { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, 'clipboardData', { value: { files: [], getData: () => 'p'.repeat(4050) } });
+    input.dispatchEvent(paste);
+    const file = new File([], 'held.txt');
+    file.text = () => new Promise(resolve => { window.releaseFile = resolve; });
+    const drop = new Event('drop', { bubbles: true });
+    drop.dataTransfer = { files: [file] };
+    input.dispatchEvent(drop);
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (record) {
+      if (!record.title.startsWith('Fork:')) return put.call(this, record);
+      IDBObjectStore.prototype.put = put;
+      throw new Error('fork storage refused');
+    };
+    document.querySelector('.msg-fork').click();
+    window.releaseFile('held content');
+    return window.__chatGen === 2 && !input.value && !document.querySelector('.paste-chip')
+      && document.querySelectorAll('.msg').length === 2 && ${shownText} === 'Branch source.';
+  })()`));
+  await waitFor(() => evaluate("[...document.querySelectorAll('.notice-banner')].some(n => n.textContent.includes('fork storage refused'))"), "fork save failure visible");
+  await streamReply("Fork only.", "r-fork");
+  check("new session sends only the prefix and follow-up", await evaluate(`(() => {
+    const body = window.__lastChatBody;
+    return body['x-session']?.startsWith('web-') && body['x-session'] !== ${JSON.stringify(originalSession)}
+      && body.messages.filter(m => m.role !== 'system').map(m => m.content).join('|') === 'Branch source.|Branch source.|Fork only.';
+  })()`));
+  await openChat("Branch source.");
+  await waitFor(() => evaluate(`${shownText}.includes('Only in original.')`), "original turns preserved");
+  check("original alone keeps its draft, paste and delayed file", await evaluate(`
+    document.querySelector('#composer-input').value === 'Unsent original'
+    && document.querySelectorAll('.paste-chip').length === 2
+    && document.querySelector('.paste-tray').textContent.includes('held.txt')
+    && !${shownText}.includes('Fork only.')`));
+  await openChat("Fork: Branch source.");
+  await waitFor(() => evaluate(`${shownText}.includes('Fork only.')`), "fork saved independently on next turn");
+  check("sent draft cleared", await evaluate("!document.querySelector('#composer-input').value && !document.querySelector('.paste-chip')"));
 
   // The page's egress, audited from the first request of the run until the page is navigated
   // away and the browser has gone quiet: every request the page and its other targets made went
