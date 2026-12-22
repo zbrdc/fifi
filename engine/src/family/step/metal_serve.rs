@@ -1,11 +1,11 @@
-//! Native Metal serving launchers over [`super::metal_runner::MetalStepRunner`],
-//! [`crate::family::inkling::inkling2::CpuForward`], and the shared [`crate::family::executor::SerialDecode`]
-//! executor.
+//! Native Metal serving launchers over [`super::metal_runner::MetalStepRunner`] and the shared
+//! [`crate::family::executor::SerialDecode`] executor.
 //!
 //! Qwen3.6-35B-A3B (`qwen3_6_35b_a3b`) GGUF workloads through 256K (`<= 262_144`), Mellum 2.1
 //! (`mellum2_1`, launcher in `family::mellum::serve`) GGUF workloads through 32K (`<= 32_768`),
 //! and qualified Inkling 2 Mini
-//! (`inkling2_mini`, launcher in `family::inkling::inkling2_mini::metal_serve`) safetensors workloads through 256K (`<= 262_144`, F16 KV) promote to native
+//! (`inkling2_mini`, launcher in `family::inkling::inkling2_mini::metal_serve`) safetensors
+//! workloads through 256K (`<= 262_144`, F16 KV) promote to native
 //! Metal by default on the qualified Apple M4 Max profile (`>= 28 GiB` Metal working set), with
 //! explicit rollback via `FIFI_Q36_METAL=0` / `FIFI_MELLUM_METAL=0` / `FIFI_INKLING2_MINI_METAL=0`.
 //! Qwen3.6 512K YaRN (`FIFI_STEP_YARN_FACTOR`), Mellum 2.1 above 32K, Inkling 2 Mini above 256K

@@ -308,7 +308,7 @@ pub(crate) fn inkling2_mini_metal_selection(
     let raw = std::env::var("FIFI_INKLING2_MINI_METAL").ok();
     let trimmed = raw.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let effective_context = context_limit.unwrap_or(super::DEFAULT_CONTEXT);
-    // Fast-path explicit env overrides, non-Metal builds, and contexts above 32K without probing disk or Metal.
+    // Fast-path explicit env overrides, non-Metal builds, and contexts above 256K without probing disk or Metal.
     if trimmed.is_some()
         || !native_metal
         || effective_context > METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT
