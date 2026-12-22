@@ -779,10 +779,13 @@ expert_q20(const unsigned char *__restrict__ w_stack,
     finish_row<8, HasGate>(0xFFu << (group * 8), sub, acc, gate_acc, yslot, row);
 }
 
+/* Fold the packed {0, 1, 2} grid and delta (+/-0.125 - 1.0) into exact signed int8 values
+ * {-9, -7, -1, +1, +7, +9} with scale * 0.125f, eliminating sum_x dp4a (matching prefill
+ * gemm_q_codebook.cuh and inkling_gate_cached.cuh). */
 template <bool EvictFirst>
 __device__ __forceinline__ float iq1s_win_dot(const unsigned char *blk, int sub8,
                                               const uint32_t *__restrict__ grid_ptr,
-                                              const int (&a)[8], float dx, int sum_x) {
+                                              const int (&a)[8], float dx) {
     const float d = half_at(blk);
     const uint32_t qs = fifi_matvec::u32_align2_ldg_opt(blk + 2 + 4 * sub8, EvictFirst);
     const uint32_t qh =
@@ -793,15 +796,17 @@ __device__ __forceinline__ float iq1s_win_dot(const unsigned char *blk, int sub8
         const uint32_t idx = ((qs >> (8 * l)) & 0xFFu) | (((qh >> (3 * l)) & 7u) << 8);
         g[l] = __ldg(&grid_ptr[idx]);
     }
+    const uint32_t bias = (qh & 0x8000u) ? 0x09090909u : 0x07070707u;
     int sumi = 0;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
-        sumi = __dp4a(static_cast<int>(g[l] & 0x0F0F0F0Fu), a[2 * l], sumi);
-        sumi = __dp4a(static_cast<int>((g[l] >> 4) & 0x0F0F0F0Fu), a[2 * l + 1], sumi);
+        const int w_lo = static_cast<int>(__vsub4((g[l] & 0x0F0F0F0Fu) << 3, bias));
+        const int w_hi = static_cast<int>(__vsub4(((g[l] >> 4) & 0x0F0F0F0Fu) << 3, bias));
+        sumi = __dp4a(w_lo, a[2 * l], sumi);
+        sumi = __dp4a(w_hi, a[2 * l + 1], sumi);
     }
-    const float d1q = d * static_cast<float>(((qh >> 11) & 0x0Eu) + 1u);
-    const float delta = (qh & 0x8000u) ? -1.125f : -0.875f;
-    return (d1q * dx) * fmaf(static_cast<float>(sum_x), delta, static_cast<float>(sumi));
+    const float d1q = d * (0.125f * static_cast<float>(((qh >> 11) & 0x0Eu) + 1u));
+    return (d1q * dx) * static_cast<float>(sumi);
 }
 
 /* Plain IQ1_S: 64 threads/CTA (2 warps), LanesPerRow=8, 2 sequential rows/thread (16 rows/CTA). */
@@ -859,15 +864,13 @@ expert_iq1s_plain(const unsigned char *__restrict__ w_stack,
         const float dx = half_at(act);
         const int *aq = reinterpret_cast<const int *>(act + 4);
         int a[8];
-        int sum_x = 0;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             a[i] = __ldg(&aq[i]);
-            sum_x = __dp4a(0x01010101, a[i], sum_x);
         }
         const size_t off = static_cast<size_t>(sb) * 50u;
-        acc0 += iq1s_win_dot<EvictFirst>(w0 + off, sub, grid_ptr, a, dx, sum_x);
-        acc1 += iq1s_win_dot<EvictFirst>(w1 + off, sub, grid_ptr, a, dx, sum_x);
+        acc0 += iq1s_win_dot<EvictFirst>(w0 + off, sub, grid_ptr, a, dx);
+        acc1 += iq1s_win_dot<EvictFirst>(w1 + off, sub, grid_ptr, a, dx);
     }
 
     finish_row2_lanes8(0xFFu << (group * 8), sub, acc0, acc1, yslot, row0, live1);
@@ -920,15 +923,13 @@ expert_iq1s_glu(const unsigned char *__restrict__ w_stack,
         const float dx = half_at(act);
         const int *aq = reinterpret_cast<const int *>(act + 4);
         int a[8];
-        int sum_x = 0;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
             a[i] = __ldg(&aq[i]);
-            sum_x = __dp4a(0x01010101, a[i], sum_x);
         }
         const size_t off = static_cast<size_t>(sb) * 50u;
-        acc += iq1s_win_dot<EvictFirst>(w_row + off, sub, grid_ptr, a, dx, sum_x);
-        gate_acc += iq1s_win_dot<EvictFirst>(g_row + off, sub, grid_ptr, a, dx, sum_x);
+        acc += iq1s_win_dot<EvictFirst>(w_row + off, sub, grid_ptr, a, dx);
+        gate_acc += iq1s_win_dot<EvictFirst>(g_row + off, sub, grid_ptr, a, dx);
     }
 
     finish_row<8, true>(0xFFu << (group * 8), sub, acc, gate_acc, yslot, row);

@@ -258,6 +258,21 @@ struct F32Act {
     }
 };
 
+/* Fold kHasAdd shifts (+/-0.125) into exact signed int8 weights 8*g +/- 1 in
+ * {-9, -7, -1, +1, +7, +9} with scales * 0.125f, matching prefill gemm_q_codebook.cuh. */
+__device__ __forceinline__ void fold_add_shift(Win &wn) {
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t d4 = (wn.a[l] < 0.0f) ? 0xFFFFFFFFu : 0x01010101u;
+        const uint32_t w0 = (static_cast<uint32_t>(wn.w[2 * l]) << 3) & 0xF8F8F8F8u;
+        const uint32_t w1 = (static_cast<uint32_t>(wn.w[2 * l + 1]) << 3) & 0xF8F8F8F8u;
+        wn.w[2 * l] = static_cast<int>(__vadd4(w0, d4));
+        wn.w[2 * l + 1] = static_cast<int>(__vadd4(w1, d4));
+    }
+    wn.s0 *= 0.125f;
+    wn.s1 *= 0.125f;
+}
+
 /* Adds one decoded window's dot products against the first ncols columns into acc. */
 template <class T, bool Staged, int MaxCols>
 __device__ __forceinline__ void accumulate(const typename T::Raw &raw, int win,
@@ -265,6 +280,9 @@ __device__ __forceinline__ void accumulate(const typename T::Raw &raw, int win,
                                            const uint32_t *tab, float (&acc)[MaxCols]) {
     Win wn;
     T::decode(raw, tab, wn);
+    if constexpr (T::kHasAdd) {
+        fold_add_shift(wn);
+    }
 #pragma unroll
     for (int c = 0; c < MaxCols; ++c) {
         if (MaxCols == 1 || c < ncols) {
@@ -279,22 +297,15 @@ __device__ __forceinline__ void accumulate(const typename T::Raw &raw, int win,
                 s1 = __dp4a(wn.w[4 + i], q[4 + i], s1);
             }
             float t = fmaf(wn.s0, (float)s0, __fmul_rn(wn.s1, (float)s1));
-            if constexpr (T::kHasAdd || T::kHasMin) {
-                /* The shifted and offset forms: sums of the activation quants per group of
-                 * eight (a dp4a against ones), then s_h * a_g * sum_g and m_h * sum_h. */
+            if constexpr (T::kHasMin) {
+                /* Per-16-element offset forms (Q2_K, Q4_K, Q5_K): sums of the activation quants
+                 * per group of eight (dp4a against ones), then m_h * sum_h. */
                 int xs[4];
 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
                     xs[g] = __dp4a(0x01010101, q[2 * g + 1], __dp4a(0x01010101, q[2 * g], 0));
                 }
-                if constexpr (T::kHasAdd) {
-                    const float h0 = fmaf(wn.a[0], (float)xs[0], __fmul_rn(wn.a[1], (float)xs[1]));
-                    const float h1 = fmaf(wn.a[2], (float)xs[2], __fmul_rn(wn.a[3], (float)xs[3]));
-                    t = fmaf(wn.s0, h0, fmaf(wn.s1, h1, t));
-                }
-                if constexpr (T::kHasMin) {
-                    t -= fmaf(wn.m0, (float)(xs[0] + xs[1]), __fmul_rn(wn.m1, (float)(xs[2] + xs[3])));
-                }
+                t -= fmaf(wn.m0, (float)(xs[0] + xs[1]), __fmul_rn(wn.m1, (float)(xs[2] + xs[3])));
             }
             acc[c] = fmaf(d, t, acc[c]);
         }
@@ -390,7 +401,7 @@ __device__ __forceinline__ void accumulate_pair(const typename T::Raw &raw_up,
     float d;
     xr.load(0, win, q, d);
     int xs[4];
-    if constexpr (T::kHasAdd || T::kHasMin) {
+    if constexpr (T::kHasMin) {
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
             xs[g] = __dp4a(0x01010101, q[2 * g + 1], __dp4a(0x01010101, q[2 * g], 0));
@@ -399,6 +410,9 @@ __device__ __forceinline__ void accumulate_pair(const typename T::Raw &raw_up,
     auto dot_one = [&](const typename T::Raw &raw, float &acc) {
         Win wn;
         T::decode(raw, tab, wn);
+        if constexpr (T::kHasAdd) {
+            fold_add_shift(wn);
+        }
         int s0 = 0;
         int s1 = 0;
 #pragma unroll
@@ -407,11 +421,6 @@ __device__ __forceinline__ void accumulate_pair(const typename T::Raw &raw_up,
             s1 = __dp4a(wn.w[4 + i], q[4 + i], s1);
         }
         float t = fmaf(wn.s0, (float)s0, __fmul_rn(wn.s1, (float)s1));
-        if constexpr (T::kHasAdd) {
-            const float h0 = fmaf(wn.a[0], (float)xs[0], __fmul_rn(wn.a[1], (float)xs[1]));
-            const float h1 = fmaf(wn.a[2], (float)xs[2], __fmul_rn(wn.a[3], (float)xs[3]));
-            t = fmaf(wn.s0, h0, fmaf(wn.s1, h1, t));
-        }
         if constexpr (T::kHasMin) {
             t -= fmaf(wn.m0, (float)(xs[0] + xs[1]), __fmul_rn(wn.m1, (float)(xs[2] + xs[3])));
         }
