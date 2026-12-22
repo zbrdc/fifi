@@ -5,12 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::{
     EngError,
-    family::{
-        mem::layer_rung::{
-            self, Home as RungHome, Placement as RungPlacement, RungBudget, RungModel,
-        },
-        nemochonk::{FfnKind, MixerKind, checkpoint::CheckpointManifest, weights::Geometry},
-    },
+    family::nemochonk::{FfnKind, MixerKind, checkpoint::CheckpointManifest, weights::Geometry},
     weights::{ExpertSlice, GgufExpertIndex, GgufHeader, GgufType, GgufWeights, LocatorError},
 };
 
@@ -254,14 +249,6 @@ impl NemoMatrix {
             manifest, name, rows, cols, permute,
         )?))
     }
-
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    pub(crate) fn gguf_name(&self) -> Option<&str> {
-        match self {
-            Self::Gguf(matrix) => Some(matrix.name()),
-            Self::Checkpoint(_) => None,
-        }
-    }
 }
 
 pub(crate) enum NemoExpertTensor<'a> {
@@ -378,11 +365,15 @@ impl NemoExpertIndex {
 /// Resident MoE layers were already placed by `place_gpu_layers`. A virtual one-layer card
 /// room leaves every remaining layer to the shared layer rung: its `Streamed` answer assigns
 /// the largest layers that fit `host_spare` to pinned host RAM and the rest to disk.
+#[cfg(test)]
 pub(crate) fn choose_host_pinned_layers(
     cold_layers: &[u32],
     layer_bytes: u64,
     host_spare: u64,
 ) -> Result<Vec<u32>, EngError> {
+    use crate::family::mem::layer_rung::{
+        self, Home as RungHome, Placement as RungPlacement, RungBudget, RungModel,
+    };
     if cold_layers.is_empty() {
         return Ok(Vec::new());
     }

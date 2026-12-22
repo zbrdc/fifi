@@ -110,14 +110,6 @@ impl Step {
         }
     }
 
-    pub(crate) fn open_for_serve(
-        weights: Weights,
-        _cuda: bool,
-        _limit: u32,
-    ) -> Result<Self, EngError> {
-        Ok(Self::open(weights))
-    }
-
     /// Advances the model by one token and returns its final hidden state.
     pub(crate) fn advance(&mut self, token: u32) -> Result<Vec<f32>, EngError> {
         let geometry = self.weights.geometry().clone();
@@ -666,9 +658,8 @@ impl ServeStep {
                 limit as usize,
             )?)));
         }
-        Ok(Self::Cpu(Box::new(Step::open_for_serve(
-            weights, cuda, limit,
-        )?)))
+        let _ = (cuda, limit);
+        Ok(Self::Cpu(Box::new(Step::open(weights))))
     }
 
     pub(crate) fn geometry(&self) -> &Geometry {
