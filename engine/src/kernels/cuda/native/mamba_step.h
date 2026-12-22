@@ -74,6 +74,63 @@ int inference_cuda_mamba_residual_launch(
     unsigned int *nonfinite,
     size_t total,
     void *stream, int *out_stage);
+
+/* Fast zero-memset Mamba-2 decode-step kernels: the caller clears the shared
+ * 4-byte nonfinite device flag once per step instead of per kernel launch.
+ *
+ * - conv1d_step_fast: unrolled conv_kernel == 4 path, general fallback.
+ * - ssm_step_fast: 1 warp per (h, dim), coalesced float4 loads/stores when
+ *   state_size % 4 == 0 and 16-byte aligned, lane-0 per-head expf/softplus
+ *   precompute + warp-shuffle reduction. If gate != NULL, fuses
+ *   out[i] = (y + D[h]*x[i]) * silu(gate[i]) before storing out.
+ * - gated_norm_fast: 1 CTA (128 threads) per group with warp-shuffle RMS
+ *   reduction. If gate == NULL, assumes scan already carries the SiLU gate.
+ * - residual_fast: vectorized float4 residual add when 16-byte aligned.
+ *
+ * All fast entries enforce identical alignment and non-overlap rules as the
+ * Rust host wrapper and never call cudaMemsetAsync. */
+int inference_cuda_mamba_conv1d_step_fast_launch(
+    float *conv_state, size_t conv_state_bytes,
+    const float *xbc, size_t xbc_bytes,
+    const float *weight, size_t weight_bytes,
+    const float *bias, size_t bias_bytes,
+    float *out, size_t out_bytes,
+    unsigned int *nonfinite,
+    size_t conv_dim, size_t conv_kernel,
+    void *stream, int *out_stage);
+
+int inference_cuda_mamba_ssm_step_fast_launch(
+    float *ssm_state, size_t ssm_state_bytes,
+    const float *x, size_t x_bytes,
+    const float *b, size_t b_bytes,
+    const float *c, size_t c_bytes,
+    const float *dt, size_t dt_bytes,
+    const float *dt_bias, size_t dt_bias_bytes,
+    const float *a_log, size_t a_log_bytes,
+    const float *d, size_t d_bytes,
+    const float *gate, size_t gate_bytes,
+    float *out, size_t out_bytes,
+    unsigned int *nonfinite,
+    size_t num_heads, size_t head_dim, size_t state_size, size_t n_groups,
+    float time_step_min,
+    void *stream, int *out_stage);
+
+int inference_cuda_mamba_gated_norm_fast_launch(
+    const float *scan, size_t scan_bytes,
+    const float *gate, size_t gate_bytes,
+    const float *weight, size_t weight_bytes,
+    float *out, size_t out_bytes,
+    unsigned int *nonfinite,
+    size_t total, size_t group_size, float eps,
+    void *stream, int *out_stage);
+
+int inference_cuda_mamba_residual_fast_launch(
+    const float *y, size_t y_bytes,
+    const float *residual, size_t residual_bytes,
+    float *out, size_t out_bytes,
+    unsigned int *nonfinite,
+    size_t total,
+    void *stream, int *out_stage);
 }
 
 #endif /* INFERENCE_CUDA_MAMBA_STEP_H */

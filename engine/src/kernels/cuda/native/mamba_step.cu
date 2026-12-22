@@ -310,3 +310,481 @@ extern "C" int inference_cuda_mamba_residual_launch(
                             : static_cast<int>(failure.err);
     }
 }
+
+/* ---- Fast zero-memset Mamba-2 kernels (engine-wide) ---- */
+namespace {
+
+constexpr unsigned kWarp = 32;
+constexpr unsigned kFastWarps = 4;
+constexpr unsigned kFastThreads = kWarp * kFastWarps;
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_down_sync(0xffffffffu, v, offset);
+    }
+    return v;
+}
+
+__host__ __device__ __forceinline__ bool is_aligned_16(const void *p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0;
+}
+
+bool nf_usable(const unsigned int *p) {
+    return p != nullptr &&
+           (reinterpret_cast<uintptr_t>(p) % alignof(unsigned int)) == 0;
+}
+
+bool ptr_apart(const void *a, size_t ab, const void *b, size_t bb) {
+    const uintptr_t x = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t y = reinterpret_cast<uintptr_t>(b);
+    return x <= y ? ab <= (y - x) : bb <= (x - y);
+}
+
+__global__ void conv1d_step_k4_kernel(
+    float *__restrict__ conv_state, const float *__restrict__ xbc,
+    const float *__restrict__ weight, const float *__restrict__ bias,
+    float *__restrict__ out, unsigned int *__restrict__ nonfinite,
+    size_t conv_dim) {
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    for (size_t ch = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         ch < conv_dim; ch += stride) {
+        const size_t base = ch * 4;
+        const float s0 = conv_state[base + 1];
+        const float s1 = conv_state[base + 2];
+        const float s2 = conv_state[base + 3];
+        const float s3 = xbc[ch];
+        conv_state[base + 0] = s0;
+        conv_state[base + 1] = s1;
+        conv_state[base + 2] = s2;
+        conv_state[base + 3] = s3;
+        float sum = fmaf(s0, weight[base + 0],
+                         fmaf(s1, weight[base + 1],
+                              fmaf(s2, weight[base + 2],
+                                   fmaf(s3, weight[base + 3], bias[ch]))));
+        const float value = silu_device(sum);
+        if (!isfinite(value))
+            atomicOr(nonfinite, 1u);
+        else
+            out[ch] = value;
+    }
+}
+
+/* One warp (32 lanes) per (head, dim) row; 4 warps per block.
+ * Lane 0 computes per-head step/decay/d once and broadcasts via __shfl_sync.
+ * Vectorized float4 path handles any state_size divisible by 4 when aligned. */
+template <bool kVec4, bool kFuseGate>
+__global__ void ssm_step_fast_kernel(
+    float *__restrict__ ssm_state, const float *__restrict__ x,
+    const float *__restrict__ b, const float *__restrict__ c,
+    const float *__restrict__ dt, const float *__restrict__ dt_bias,
+    const float *__restrict__ a_log, const float *__restrict__ d,
+    const float *__restrict__ gate, float *__restrict__ out,
+    unsigned int *__restrict__ nonfinite,
+    size_t num_heads, size_t head_dim, size_t state_size, size_t n_groups,
+    float time_step_min) {
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp_in_block = threadIdx.x >> 5;
+    const size_t total = num_heads * head_dim;
+    const size_t row_stride = static_cast<size_t>(gridDim.x) * kFastWarps;
+    for (size_t row =
+             static_cast<size_t>(blockIdx.x) * kFastWarps + warp_in_block;
+         row < total; row += row_stride) {
+        const size_t h = row / head_dim;
+        const size_t heads_per_group = num_heads / n_groups;
+        const size_t group = h / heads_per_group;
+
+        float step = 0.0f;
+        float decay = 0.0f;
+        float dh = 0.0f;
+        float xi = 0.0f;
+        if (lane == 0) {
+            const float raw = dt[h] + dt_bias[h];
+            const float sp = raw > 20.0f ? raw : logf(1.0f + expf(raw));
+            step = fmaxf(sp, time_step_min);
+            const float a = -expf(a_log[h]);
+            decay = expf(step * a);
+            dh = d[h];
+            xi = x[row];
+        }
+        step = __shfl_sync(0xffffffffu, step, 0);
+        decay = __shfl_sync(0xffffffffu, decay, 0);
+        dh = __shfl_sync(0xffffffffu, dh, 0);
+        xi = __shfl_sync(0xffffffffu, xi, 0);
+        const float step_xi = step * xi;
+
+        float *state = ssm_state + row * state_size;
+        const float *bg = b + group * state_size;
+        const float *cg = c + group * state_size;
+        float y = 0.0f;
+
+        if (kVec4) {
+            const size_t n4 = state_size >> 2;
+            float4 *s4 = reinterpret_cast<float4 *>(state);
+            const float4 *b4 = reinterpret_cast<const float4 *>(bg);
+            const float4 *c4 = reinterpret_cast<const float4 *>(cg);
+            for (size_t idx = lane; idx < n4; idx += kWarp) {
+                float4 sv = s4[idx];
+                const float4 bv = b4[idx];
+                const float4 cv = c4[idx];
+                sv.x = fmaf(sv.x, decay, step_xi * bv.x);
+                sv.y = fmaf(sv.y, decay, step_xi * bv.y);
+                sv.z = fmaf(sv.z, decay, step_xi * bv.z);
+                sv.w = fmaf(sv.w, decay, step_xi * bv.w);
+                s4[idx] = sv;
+                y = fmaf(sv.x, cv.x, y);
+                y = fmaf(sv.y, cv.y, y);
+                y = fmaf(sv.z, cv.z, y);
+                y = fmaf(sv.w, cv.w, y);
+            }
+        } else {
+            for (size_t n = lane; n < state_size; n += kWarp) {
+                const float updated = fmaf(state[n], decay, step_xi * bg[n]);
+                state[n] = updated;
+                y = fmaf(updated, cg[n], y);
+            }
+        }
+
+        y = warp_sum(y);
+        if (lane == 0) {
+            float value = fmaf(dh, xi, y);
+            if (kFuseGate) {
+                value *= silu_device(gate[row]);
+            }
+            if (!isfinite(value))
+                atomicOr(nonfinite, 1u);
+            else
+                out[row] = value;
+        }
+    }
+}
+
+/* One CTA (128 threads = 4 warps) per group; warp-shuffle + shared RMS sum. */
+template <bool kApplyGate>
+__global__ void gated_norm_fast_kernel(
+    const float *__restrict__ scan, const float *__restrict__ gate,
+    const float *__restrict__ weight, float *__restrict__ out,
+    unsigned int *__restrict__ nonfinite,
+    size_t group_size, float eps) {
+    __shared__ float warp_sums[kFastWarps];
+    const size_t g = blockIdx.x;
+    const size_t base = g * group_size;
+    const float *s = scan + base;
+    const float *gt = kApplyGate ? (gate + base) : nullptr;
+    const float *w = weight + base;
+    float *o = out + base;
+
+    float local = 0.0f;
+    for (size_t i = threadIdx.x; i < group_size; i += blockDim.x) {
+        const float v = kApplyGate ? (s[i] * silu_device(gt[i])) : s[i];
+        o[i] = v;
+        local = fmaf(v, v, local);
+    }
+    local = warp_sum(local);
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
+    if (lane == 0) warp_sums[warp] = local;
+    __syncthreads();
+
+    float total_sq = 0.0f;
+    if (warp == 0) {
+        total_sq = (lane < kFastWarps) ? warp_sums[lane] : 0.0f;
+        total_sq = warp_sum(total_sq);
+        if (lane == 0) {
+            const float variance = total_sq / static_cast<float>(group_size) + eps;
+            warp_sums[0] = __frsqrt_rn(variance);
+        }
+    }
+    __syncthreads();
+
+    const float scale = warp_sums[0];
+    for (size_t i = threadIdx.x; i < group_size; i += blockDim.x) {
+        const float value = (o[i] * scale) * w[i];
+        if (!isfinite(value)) {
+            atomicOr(nonfinite, 1u);
+        } else {
+            o[i] = value;
+        }
+    }
+}
+
+__global__ void residual_fast_vec4_kernel(
+    const float4 *__restrict__ y, const float4 *__restrict__ residual,
+    float4 *__restrict__ out, unsigned int *__restrict__ nonfinite,
+    size_t n4) {
+    const size_t stride = static_cast<size_t>(blockDim.x) * gridDim.x;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n4; i += stride) {
+        const float4 a = y[i];
+        const float4 b = residual[i];
+        const float4 r = {a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w};
+        if (!isfinite(r.x) || !isfinite(r.y) || !isfinite(r.z) || !isfinite(r.w))
+            atomicOr(nonfinite, 1u);
+        else
+            out[i] = r;
+    }
+}
+
+unsigned ssm_fast_grid(size_t total) {
+    const size_t blocks = (total + kFastWarps - 1) / kFastWarps;
+    return static_cast<unsigned>(blocks < 65535 ? blocks : 65535);
+}
+
+}  // namespace
+
+extern "C" int inference_cuda_mamba_conv1d_step_fast_launch(
+    float *conv_state, size_t conv_state_bytes,
+    const float *xbc, size_t xbc_bytes,
+    const float *weight, size_t weight_bytes,
+    const float *bias, size_t bias_bytes,
+    float *out, size_t out_bytes,
+    unsigned int *nonfinite,
+    size_t conv_dim, size_t conv_kernel,
+    void *stream, int *out_stage) {
+    Failure failure;
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (conv_dim == 0 || conv_kernel == 0)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (conv_dim > SIZE_MAX / sizeof(float) ||
+            conv_kernel > (SIZE_MAX / sizeof(float)) / conv_dim)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const size_t state_bytes = conv_dim * conv_kernel * sizeof(float);
+        const size_t vec_bytes = conv_dim * sizeof(float);
+        if (!step_usable(conv_state, conv_state_bytes, state_bytes) ||
+            !step_usable(xbc, xbc_bytes, vec_bytes) ||
+            !step_usable(weight, weight_bytes, state_bytes) ||
+            !step_usable(bias, bias_bytes, vec_bytes) ||
+            !step_usable(out, out_bytes, vec_bytes) ||
+            !nf_usable(nonfinite))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (!ptr_apart(conv_state, state_bytes, xbc, vec_bytes) ||
+            !ptr_apart(conv_state, state_bytes, weight, state_bytes) ||
+            !ptr_apart(conv_state, state_bytes, bias, vec_bytes) ||
+            !ptr_apart(conv_state, state_bytes, out, vec_bytes) ||
+            !ptr_apart(out, vec_bytes, xbc, vec_bytes) ||
+            !ptr_apart(out, vec_bytes, weight, state_bytes) ||
+            !ptr_apart(out, vec_bytes, bias, vec_bytes) ||
+            !ptr_apart(nonfinite, sizeof(unsigned int), conv_state, state_bytes) ||
+            !ptr_apart(nonfinite, sizeof(unsigned int), out, vec_bytes))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const cudaError_t sticky = cudaPeekAtLastError();
+        if (sticky != cudaSuccess && sticky_prior(sticky, out_stage))
+            return static_cast<int>(sticky);
+        cudaStream_t s = static_cast<cudaStream_t>(stream);
+        if (conv_kernel == 4) {
+            conv1d_step_k4_kernel<<<grid_for(conv_dim), kStepThreads, 0, s>>>(
+                conv_state, xbc, weight, bias, out, nonfinite, conv_dim);
+        } else {
+            conv1d_step_kernel<<<grid_for(conv_dim), kStepThreads, 0, s>>>(
+                conv_state, xbc, weight, bias, out, nonfinite, conv_dim,
+                conv_kernel);
+        }
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return static_cast<int>(failure.err);
+    } catch (...) {
+        report_stage(out_stage, failure.stage);
+        return failure.ok() ? INFERENCE_CUDA_NATIVE_EXCEPTION
+                            : static_cast<int>(failure.err);
+    }
+}
+
+extern "C" int inference_cuda_mamba_ssm_step_fast_launch(
+    float *ssm_state, size_t ssm_state_bytes,
+    const float *x, size_t x_bytes,
+    const float *b, size_t b_bytes,
+    const float *c, size_t c_bytes,
+    const float *dt, size_t dt_bytes,
+    const float *dt_bias, size_t dt_bias_bytes,
+    const float *a_log, size_t a_log_bytes,
+    const float *d, size_t d_bytes,
+    const float *gate, size_t gate_bytes,
+    float *out, size_t out_bytes,
+    unsigned int *nonfinite,
+    size_t num_heads, size_t head_dim, size_t state_size, size_t n_groups,
+    float time_step_min,
+    void *stream, int *out_stage) {
+    Failure failure;
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (num_heads == 0 || head_dim == 0 || state_size == 0 ||
+            n_groups == 0 || num_heads % n_groups != 0 ||
+            !std::isfinite(time_step_min) || time_step_min < 0.0f)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (num_heads > SIZE_MAX / head_dim)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const size_t total = num_heads * head_dim;
+        if (total > SIZE_MAX / sizeof(float) ||
+            state_size > (SIZE_MAX / sizeof(float)) / total ||
+            n_groups > (SIZE_MAX / sizeof(float)) / state_size)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const size_t state_bytes = total * state_size * sizeof(float);
+        const size_t total_bytes = total * sizeof(float);
+        const size_t group_bytes = n_groups * state_size * sizeof(float);
+        const size_t head_bytes = num_heads * sizeof(float);
+        if (!step_usable(ssm_state, ssm_state_bytes, state_bytes) ||
+            !step_usable(x, x_bytes, total_bytes) ||
+            !step_usable(b, b_bytes, group_bytes) ||
+            !step_usable(c, c_bytes, group_bytes) ||
+            !step_usable(dt, dt_bytes, head_bytes) ||
+            !step_usable(dt_bias, dt_bias_bytes, head_bytes) ||
+            !step_usable(a_log, a_log_bytes, head_bytes) ||
+            !step_usable(d, d_bytes, head_bytes) ||
+            !step_usable(out, out_bytes, total_bytes) ||
+            !nf_usable(nonfinite))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const bool fuse_gate = (gate != nullptr);
+        if (fuse_gate && !step_usable(gate, gate_bytes, total_bytes))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (!ptr_apart(ssm_state, state_bytes, out, total_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, x, total_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, b, group_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, c, group_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, dt, head_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, dt_bias, head_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, a_log, head_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, d, head_bytes) ||
+            !ptr_apart(nonfinite, sizeof(unsigned int), ssm_state, state_bytes) ||
+            !ptr_apart(nonfinite, sizeof(unsigned int), out, total_bytes) ||
+            (fuse_gate && !ptr_apart(ssm_state, state_bytes, gate, total_bytes)))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const cudaError_t sticky = cudaPeekAtLastError();
+        if (sticky != cudaSuccess && sticky_prior(sticky, out_stage))
+            return static_cast<int>(sticky);
+        cudaStream_t s = static_cast<cudaStream_t>(stream);
+        const bool vec4 = (state_size % 4 == 0) &&
+                          is_aligned_16(ssm_state) &&
+                          is_aligned_16(b) &&
+                          is_aligned_16(c);
+        const unsigned grid = ssm_fast_grid(total);
+        if (vec4 && fuse_gate) {
+            ssm_step_fast_kernel<true, true><<<grid, kFastThreads, 0, s>>>(
+                ssm_state, x, b, c, dt, dt_bias, a_log, d, gate, out, nonfinite,
+                num_heads, head_dim, state_size, n_groups, time_step_min);
+        } else if (vec4) {
+            ssm_step_fast_kernel<true, false><<<grid, kFastThreads, 0, s>>>(
+                ssm_state, x, b, c, dt, dt_bias, a_log, d, nullptr, out,
+                nonfinite, num_heads, head_dim, state_size, n_groups,
+                time_step_min);
+        } else if (fuse_gate) {
+            ssm_step_fast_kernel<false, true><<<grid, kFastThreads, 0, s>>>(
+                ssm_state, x, b, c, dt, dt_bias, a_log, d, gate, out, nonfinite,
+                num_heads, head_dim, state_size, n_groups, time_step_min);
+        } else {
+            ssm_step_fast_kernel<false, false><<<grid, kFastThreads, 0, s>>>(
+                ssm_state, x, b, c, dt, dt_bias, a_log, d, nullptr, out,
+                nonfinite, num_heads, head_dim, state_size, n_groups,
+                time_step_min);
+        }
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return static_cast<int>(failure.err);
+    } catch (...) {
+        report_stage(out_stage, failure.stage);
+        return failure.ok() ? INFERENCE_CUDA_NATIVE_EXCEPTION
+                            : static_cast<int>(failure.err);
+    }
+}
+
+extern "C" int inference_cuda_mamba_gated_norm_fast_launch(
+    const float *scan, size_t scan_bytes,
+    const float *gate, size_t gate_bytes,
+    const float *weight, size_t weight_bytes,
+    float *out, size_t out_bytes,
+    unsigned int *nonfinite,
+    size_t total, size_t group_size, float eps,
+    void *stream, int *out_stage) {
+    Failure failure;
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (total == 0 || group_size == 0 || total % group_size != 0 ||
+            !std::isfinite(eps) || eps <= 0.0f)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (total > SIZE_MAX / sizeof(float))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const size_t bytes = total * sizeof(float);
+        const bool apply_gate = (gate != nullptr);
+        if (!step_usable(scan, scan_bytes, bytes) ||
+            (apply_gate && !step_usable(gate, gate_bytes, bytes)) ||
+            !step_usable(weight, weight_bytes, bytes) ||
+            !step_usable(out, out_bytes, bytes) ||
+            !nf_usable(nonfinite))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (!ptr_apart(nonfinite, sizeof(unsigned int), out, bytes) ||
+            !ptr_apart(out, bytes, weight, bytes) ||
+            (out != scan && !ptr_apart(out, bytes, scan, bytes)) ||
+            (apply_gate && !ptr_apart(out, bytes, gate, bytes)))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const cudaError_t sticky = cudaPeekAtLastError();
+        if (sticky != cudaSuccess && sticky_prior(sticky, out_stage))
+            return static_cast<int>(sticky);
+        cudaStream_t s = static_cast<cudaStream_t>(stream);
+        const size_t groups = total / group_size;
+        if (groups > 65535)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (apply_gate) {
+            gated_norm_fast_kernel<true>
+                <<<static_cast<unsigned>(groups), kFastThreads, 0, s>>>(
+                    scan, gate, weight, out, nonfinite, group_size, eps);
+        } else {
+            gated_norm_fast_kernel<false>
+                <<<static_cast<unsigned>(groups), kFastThreads, 0, s>>>(
+                    scan, nullptr, weight, out, nonfinite, group_size, eps);
+        }
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return static_cast<int>(failure.err);
+    } catch (...) {
+        report_stage(out_stage, failure.stage);
+        return failure.ok() ? INFERENCE_CUDA_NATIVE_EXCEPTION
+                            : static_cast<int>(failure.err);
+    }
+}
+
+extern "C" int inference_cuda_mamba_residual_fast_launch(
+    const float *y, size_t y_bytes,
+    const float *residual, size_t residual_bytes,
+    float *out, size_t out_bytes,
+    unsigned int *nonfinite,
+    size_t total,
+    void *stream, int *out_stage) {
+    Failure failure;
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (total == 0 || total > SIZE_MAX / sizeof(float))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const size_t bytes = total * sizeof(float);
+        if (!step_usable(y, y_bytes, bytes) ||
+            !step_usable(residual, residual_bytes, bytes) ||
+            !step_usable(out, out_bytes, bytes) ||
+            !nf_usable(nonfinite))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (!ptr_apart(nonfinite, sizeof(unsigned int), out, bytes) ||
+            (out != y && !ptr_apart(out, bytes, y, bytes)) ||
+            (out != residual && !ptr_apart(out, bytes, residual, bytes)))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const cudaError_t sticky = cudaPeekAtLastError();
+        if (sticky != cudaSuccess && sticky_prior(sticky, out_stage))
+            return static_cast<int>(sticky);
+        cudaStream_t s = static_cast<cudaStream_t>(stream);
+        if ((total % 4 == 0) && is_aligned_16(y) && is_aligned_16(residual) &&
+            is_aligned_16(out)) {
+            const size_t n4 = total >> 2;
+            residual_fast_vec4_kernel<<<grid_for(n4), kStepThreads, 0, s>>>(
+                reinterpret_cast<const float4 *>(y),
+                reinterpret_cast<const float4 *>(residual),
+                reinterpret_cast<float4 *>(out), nonfinite, n4);
+        } else {
+            residual_kernel<<<grid_for(total), kStepThreads, 0, s>>>(
+                y, residual, out, nonfinite, total);
+        }
+        failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return static_cast<int>(failure.err);
+    } catch (...) {
+        report_stage(out_stage, failure.stage);
+        return failure.ok() ? INFERENCE_CUDA_NATIVE_EXCEPTION
+                            : static_cast<int>(failure.err);
+    }
+}
