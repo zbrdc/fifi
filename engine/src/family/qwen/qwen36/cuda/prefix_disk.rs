@@ -26,10 +26,8 @@ use crate::{
     },
     kernels::cuda::{DeviceStream, PinnedBuf},
 };
-use std::{
-    cell::RefCell,
-    time::{Duration, Instant},
-};
+use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 /// What the shared disk tier calls this engine in its log lines.
 const TIER_LABEL: &str = "q36 cuda";
@@ -108,6 +106,13 @@ impl HostFamily for QwenFamily<'_> {
 
     fn place(&self, landing: &mut PinnedLanding, slab: usize, part: &[u8]) -> Result<(), EngError> {
         landing.write(slab, part)
+    }
+
+    fn with_landing_bytes_mut<R>(
+        l: &mut PinnedLanding,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> Option<R> {
+        l.with_bytes_mut(f)
     }
 
     fn finish_landing(

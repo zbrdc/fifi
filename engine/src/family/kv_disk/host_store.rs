@@ -125,6 +125,16 @@ pub(crate) trait HostFamily {
     fn landing_bytes_mut(_landing: &mut Self::Landing) -> Option<&mut [u8]> {
         None
     }
+    /// Scoped alternative to [`Self::landing_bytes_mut`] for landings whose contiguous host
+    /// buffer sits behind interior mutability (e.g. DMA-pinned `RefCell<PinnedBuf>` slots).
+    /// Returns `Some(result)` if `read` ran against the backing slice, or `None` to fall back
+    /// to [`Self::place`].
+    fn with_landing_bytes_mut<R>(
+        _landing: &mut Self::Landing,
+        _read: impl FnOnce(&mut [u8]) -> R,
+    ) -> Option<R> {
+        None
+    }
     /// The snapshot a filled landing becomes.
     fn finish_landing(
         &mut self,
@@ -1592,18 +1602,20 @@ impl HostStoreDisk {
                 return false;
             }
         };
-        let stats = if let Some(target) = F::landing_bytes_mut(&mut landing) {
-            match tier.read_into_slice(&candidate, prompt, &shape, target) {
-                Ok(stats) => stats,
-                Err(removed) => return removed,
-            }
+        let read_outcome = if let Some(target) = F::landing_bytes_mut(&mut landing) {
+            tier.read_into_slice(&candidate, prompt, &shape, target)
+        } else if let Some(res) = F::with_landing_bytes_mut(&mut landing, |target| {
+            tier.read_into_slice(&candidate, prompt, &shape, target)
+        }) {
+            res
         } else {
-            match tier.read_into(&candidate, prompt, &shape, &mut |slab, part| {
+            tier.read_into(&candidate, prompt, &shape, &mut |slab, part| {
                 family.place(&mut landing, slab, part)
-            }) {
-                Ok(stats) => stats,
-                Err(removed) => return removed,
-            }
+            })
+        };
+        let stats = match read_outcome {
+            Ok(stats) => stats,
+            Err(removed) => return removed,
         };
         let snapshot = match if candidate.legacy {
             family.finish_legacy_landing(landing, positions)

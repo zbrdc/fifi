@@ -160,6 +160,112 @@ fn put(store: &mut PrefixStore<Snap, u8>, positions: usize, seed: u32, kind: Sav
 }
 
 #[test]
+fn scoped_landing_bytes_mut_bypasses_place_and_falls_back_when_none() {
+    use std::cell::RefCell;
+    struct ScopedFamily {
+        places: std::cell::Cell<usize>,
+    }
+    impl HostFamily for ScopedFamily {
+        type Snapshot = Snap;
+        type Path = u8;
+        type Landing = RefCell<Vec<u8>>;
+        fn view(&self, snapshot: &Snap) -> Option<SnapshotView> {
+            Fake.view(snapshot)
+        }
+        fn layout(&self, positions: usize) -> Result<SlabLayout, EngError> {
+            Fake.layout(positions)
+        }
+        fn begin_landing(
+            &mut self,
+            _tier: &mut DiskTier,
+            _positions: usize,
+            layout: &SlabLayout,
+        ) -> Result<RefCell<Vec<u8>>, EngError> {
+            vec_landing("scoped", layout, None).map(RefCell::new)
+        }
+        fn place(
+            &self,
+            landing: &mut RefCell<Vec<u8>>,
+            slab: usize,
+            part: &[u8],
+        ) -> Result<(), EngError> {
+            self.places.set(self.places.get() + 1);
+            place_in_vec(&mut landing.borrow_mut(), slab, part)
+        }
+        fn with_landing_bytes_mut<R>(
+            landing: &mut RefCell<Vec<u8>>,
+            read: impl FnOnce(&mut [u8]) -> R,
+        ) -> Option<R> {
+            if SCOPED_ENABLED.with(std::cell::Cell::get) {
+                SCOPED_CALLS.with(|c| c.set(c.get() + 1));
+                let mut guard = landing.try_borrow_mut().ok()?;
+                Some(read(guard.as_mut_slice()))
+            } else {
+                None
+            }
+        }
+        fn finish_landing(
+            &mut self,
+            landing: RefCell<Vec<u8>>,
+            positions: usize,
+        ) -> Result<Snap, EngError> {
+            Fake.finish_landing(landing.into_inner(), positions)
+        }
+    }
+    thread_local! {
+        static SCOPED_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+        static SCOPED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut disk = open(dir.path(), 1);
+    let mut ram = store(1);
+    let saved_key = put(&mut ram, 1_500, 42, SaveKind::Tip);
+    let expected = ram.take_snapshot(&saved_key, &0u8).unwrap();
+    assert!(
+        ram.save_loaded(
+            &saved_key,
+            *saved_key.last().unwrap(),
+            0u8,
+            SaveKind::Tip,
+            expected.clone()
+        )
+        .unwrap()
+    );
+    disk.drain_within(&Fake, &ram, &PATIENT);
+    assert_eq!(disk.tier.cache.entry_count(), 1);
+    let mut prompt = saved_key.clone();
+    prompt.push(7);
+
+    // Enabled: reads directly via `with_landing_bytes_mut`, never calling `place`.
+    SCOPED_ENABLED.with(|f| f.set(true));
+    SCOPED_CALLS.with(|c| c.set(0));
+    let mut fam_direct = ScopedFamily {
+        places: std::cell::Cell::new(0),
+    };
+    let mut dst_direct = store(1);
+    disk.promote(&mut fam_direct, &mut dst_direct, &0u8, &prompt);
+    assert_eq!(SCOPED_CALLS.with(std::cell::Cell::get), 1);
+    assert_eq!(fam_direct.places.get(), 0);
+    let got_direct = dst_direct
+        .take_snapshot(&saved_key, &0u8)
+        .expect("direct hit");
+    assert_eq!(got_direct.data.as_ref(), expected.data.as_ref());
+
+    // Unavailable (`None`): falls back cleanly to chunked `place`.
+    SCOPED_ENABLED.with(|f| f.set(false));
+    let mut fam_fb = ScopedFamily {
+        places: std::cell::Cell::new(0),
+    };
+    let mut dst_fb = store(1);
+    disk.promote(&mut fam_fb, &mut dst_fb, &0u8, &prompt);
+    assert!(fam_fb.places.get() > 0);
+    let got_fb = dst_fb
+        .take_snapshot(&saved_key, &0u8)
+        .expect("fallback hit");
+    assert_eq!(got_fb.data.as_ref(), expected.data.as_ref());
+}
+
+#[test]
 fn nothing_is_written_while_the_host_has_memory_and_a_stop_writes_the_tips() {
     let dir = tempfile::tempdir().unwrap();
     let mut disk = open(dir.path(), 2);

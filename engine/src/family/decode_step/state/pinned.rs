@@ -79,6 +79,19 @@ impl PinnedLanding {
     pub(crate) fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), EngError> {
         self.saved.data.borrow_mut().write(offset, bytes)
     }
+
+    /// Runs `read` directly against the slot's page-locked backing slice when unborrowed and
+    /// idle, bypassing chunk queues and host copies. Returns `None` if unavailable.
+    pub(crate) fn with_bytes_mut<R>(&self, read: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
+        let mut buf = self.saved.data.try_borrow_mut().ok()?;
+        let len = buf.len();
+        let mut out = None;
+        let _ = buf.fill(len, |dst| {
+            out = Some(read(dst));
+            Ok(())
+        });
+        out
+    }
 }
 
 /// Bounded persistent backing: `1..=MAX_RETAINED` retained checkpoints plus one independently
