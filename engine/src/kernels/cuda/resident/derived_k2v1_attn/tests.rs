@@ -3928,3 +3928,262 @@ fn derived_kv_fit_cov_and_finish_table_parity_and_refusals() {
     .expect("nan finish_table");
     assert_eq!(read_u32(&st_dev, &stream) & 4, 4);
 }
+
+fn build_synthetic_k4v4_d256(
+    rows: usize,
+    gqa: usize,
+    k_row_words: usize,
+) -> (
+    Vec<f32>,
+    Vec<u32>,
+    Vec<i8>,
+    Vec<f32>,
+    Vec<u32>,
+    Vec<i8>,
+    Vec<f32>,
+) {
+    let hd = 256usize;
+    let v_row_words = 33usize;
+    let q_all: Vec<f32> = (0..gqa * hd)
+        .map(|i| (((i * 37 + 11) % 251) as f32 - 125.0) * 0.004)
+        .collect();
+    let mut k_packed = vec![0u32; rows * k_row_words];
+    let mut v_packed = vec![0u32; rows * v_row_words];
+    for r in 0..rows {
+        for w in 0..32 {
+            let mut kw = 0u32;
+            let mut vw = 0u32;
+            for nb in 0..8 {
+                let c = w * 8 + nb;
+                let kc = ((r * 13 + c * 7 + 3) & 0xf) as u32;
+                let vc = ((r * 17 + c * 5 + 9) & 0xf) as u32;
+                kw |= kc << (nb * 4);
+                vw |= vc << (nb * 4);
+            }
+            k_packed[r * k_row_words + w] = kw;
+            v_packed[r * v_row_words + w] = vw;
+        }
+        let gain = half::f16::from_f32(0.5 + ((r * 29) % 17) as f32 * 0.05);
+        v_packed[r * v_row_words + 32] = u32::from(gain.to_bits());
+    }
+    let k_inv8: Vec<i8> = (0..hd * hd)
+        .map(|i| {
+            if i / hd == i % hd {
+                16
+            } else {
+                (((i * 19 + 5) % 9) as i8) - 4
+            }
+        })
+        .collect();
+    let v_inv8: Vec<i8> = (0..hd * hd)
+        .map(|i| {
+            if i / hd == i % hd {
+                16
+            } else {
+                (((i * 23 + 7) % 9) as i8) - 4
+            }
+        })
+        .collect();
+    let mut k_aux = vec![0.0f32; 3 * hd];
+    let mut v_aux = vec![0.0f32; 3 * hd];
+    for d in 0..hd {
+        k_aux[d] = 0.015 + (d % 7) as f32 * 0.001;
+        k_aux[hd + d] = ((d % 11) as f32 - 5.0) * 0.005;
+        k_aux[2 * hd + d] = 4.0;
+        v_aux[d] = 0.012 + (d % 5) as f32 * 0.001;
+        v_aux[hd + d] = ((d % 13) as f32 - 6.0) * 0.004;
+        v_aux[2 * hd + d] = 4.0;
+    }
+    (q_all, k_packed, k_inv8, k_aux, v_packed, v_inv8, v_aux)
+}
+
+#[test]
+fn cuda_derived_k4v4_d256_direct4_matches_padded_reference() {
+    if !testkit::device_present("derived_k4v4_d256_direct4") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("cuda ctx");
+    let stream = ctx.stream().expect("stream");
+    let (hd, rows, splits, scale) = (256usize, 35usize, 4usize, 1.0f32 / 16.0);
+    for (gqa, tile_g) in [(2usize, 2usize), (3, 4), (8, 8)] {
+        let (q_all, kp_d, ki, ka, vp, vi, va) = build_synthetic_k4v4_d256(rows, gqa, 32);
+        let (_, kp_ref, _, _, _, _, _) = build_synthetic_k4v4_d256(rows, gqa, 33);
+        let q_dev = ctx.upload(&f32s(&q_all)).expect("q");
+        let kpd_dev = ctx.upload(&u32s(&kp_d)).expect("kpd");
+        let kpr_dev = ctx.upload(&u32s(&kp_ref)).expect("kpr");
+        let ki_dev = ctx.upload(&i8s(&ki)).expect("ki");
+        let ka_dev = ctx.upload(&f32s(&ka)).expect("ka");
+        let vp_dev = ctx.upload(&u32s(&vp)).expect("vp");
+        let vi_dev = ctx.upload(&i8s(&vi)).expect("vi");
+        let va_dev = ctx.upload(&f32s(&va)).expect("va");
+        let om_d = ctx.allocate(gqa * splits * 4).expect("omd");
+        let ol_d = ctx.allocate(gqa * splits * 4).expect("old");
+        let ov_d = ctx.allocate(gqa * splits * hd * 4).expect("ovd");
+        let om_r = ctx.allocate(gqa * splits * 4).expect("omr");
+        let ol_r = ctx.allocate(gqa * splits * 4).expect("olr");
+        let ov_r = ctx.allocate(gqa * splits * hd * 4).expect("ovr");
+        let st_dev = ctx.upload(&0u32.to_le_bytes()).expect("st");
+        ctx.derived_k2v1_attn_gqa(
+            &stream,
+            DerivedK2v1GqaShape {
+                head_dim: hd,
+                rows,
+                k_row_words: 32,
+                v_row_words: 33,
+                n_splits: splits,
+                gqa_group: gqa,
+                tile_g,
+                scale,
+            },
+            DerivedK2v1Data {
+                q: q_dev.range(0, q_dev.bytes()).expect("qr"),
+                k_packed: kpd_dev.range(0, kpd_dev.bytes()).expect("kpr"),
+                k_inv8: ki_dev.range(0, ki_dev.bytes()).expect("kir"),
+                k_aux: ka_dev.range(0, ka_dev.bytes()).expect("kar"),
+                v_packed: vp_dev.range(0, vp_dev.bytes()).expect("vpr"),
+                v_inv8: vi_dev.range(0, vi_dev.bytes()).expect("vir"),
+                v_aux: va_dev.range(0, va_dev.bytes()).expect("var"),
+                out_m: om_d.range(0, om_d.bytes()).expect("omr"),
+                out_l: ol_d.range(0, ol_d.bytes()).expect("olr"),
+                out_v: ov_d.range(0, ov_d.bytes()).expect("ovr"),
+                status: st_dev.range(0, 4).expect("str"),
+            },
+        )
+        .expect("direct4 launch");
+        assert_eq!(read_u32(&st_dev, &stream), 0, "direct4 status");
+        ctx.derived_k2v1_attn_gqa(
+            &stream,
+            DerivedK2v1GqaShape {
+                head_dim: hd,
+                rows,
+                k_row_words: 33,
+                v_row_words: 33,
+                n_splits: splits,
+                gqa_group: gqa,
+                tile_g,
+                scale,
+            },
+            DerivedK2v1Data {
+                q: q_dev.range(0, q_dev.bytes()).expect("qr"),
+                k_packed: kpr_dev.range(0, kpr_dev.bytes()).expect("kpr"),
+                k_inv8: ki_dev.range(0, ki_dev.bytes()).expect("kir"),
+                k_aux: ka_dev.range(0, ka_dev.bytes()).expect("kar"),
+                v_packed: vp_dev.range(0, vp_dev.bytes()).expect("vpr"),
+                v_inv8: vi_dev.range(0, vi_dev.bytes()).expect("vir"),
+                v_aux: va_dev.range(0, va_dev.bytes()).expect("var"),
+                out_m: om_r.range(0, om_r.bytes()).expect("omr"),
+                out_l: ol_r.range(0, ol_r.bytes()).expect("olr"),
+                out_v: ov_r.range(0, ov_r.bytes()).expect("ovr"),
+                status: st_dev.range(0, 4).expect("str"),
+            },
+        )
+        .expect("ref launch");
+        assert_eq!(read_u32(&st_dev, &stream), 0, "ref status");
+        let ms_d = read_f32s(&om_d, &stream, gqa * splits);
+        let ls_d = read_f32s(&ol_d, &stream, gqa * splits);
+        let vs_d = read_f32s(&ov_d, &stream, gqa * splits * hd);
+        let ms_r = read_f32s(&om_r, &stream, gqa * splits);
+        let ls_r = read_f32s(&ol_r, &stream, gqa * splits);
+        let vs_r = read_f32s(&ov_r, &stream, gqa * splits * hd);
+        for g in 0..gqa {
+            let got = merge_splits(
+                &ms_d[g * splits..(g + 1) * splits],
+                &ls_d[g * splits..(g + 1) * splits],
+                &vs_d[g * splits * hd..(g + 1) * splits * hd],
+                hd,
+                0.25,
+            );
+            let want = merge_splits(
+                &ms_r[g * splits..(g + 1) * splits],
+                &ls_r[g * splits..(g + 1) * splits],
+                &vs_r[g * splits * hd..(g + 1) * splits * hd],
+                hd,
+                0.25,
+            );
+            let max_diff = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f64, f64::max);
+            assert!(
+                max_diff < 1e-5,
+                "direct4 gqa={gqa} tile_g={tile_g} head={g}: max_diff={max_diff}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "CUDA K4V4 D=256 direct4 latency benchmark across splits and tile_g"]
+fn bench_cuda_derived_k4v4_d256_8192() {
+    if !testkit::device_present("derived_k4v4_d256 bench") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("cuda ctx");
+    let stream = ctx.stream().expect("stream");
+    let (hd, rows, gqa_max, scale) = (256usize, 8192usize, 8usize, 1.0f32 / 16.0);
+    let (q_all, kp_d, ki, ka, vp, vi, va) = build_synthetic_k4v4_d256(rows, gqa_max, 32);
+    let q_dev = ctx.upload(&f32s(&q_all)).expect("q");
+    let kp_dev = ctx.upload(&u32s(&kp_d)).expect("kp");
+    let ki_dev = ctx.upload(&i8s(&ki)).expect("ki");
+    let ka_dev = ctx.upload(&f32s(&ka)).expect("ka");
+    let vp_dev = ctx.upload(&u32s(&vp)).expect("vp");
+    let vi_dev = ctx.upload(&i8s(&vi)).expect("vi");
+    let va_dev = ctx.upload(&f32s(&va)).expect("va");
+    let max_splits = 256usize;
+    let om_dev = ctx.allocate(gqa_max * max_splits * 4).expect("om");
+    let ol_dev = ctx.allocate(gqa_max * max_splits * 4).expect("ol");
+    let ov_dev = ctx.allocate(gqa_max * max_splits * hd * 4).expect("ov");
+    let st_dev = ctx.upload(&0u32.to_le_bytes()).expect("st");
+    let ev_on = std::env::var("FIFI_DERIVED_L2_EVICT_FIRST").unwrap_or_else(|_| "0".into());
+    for (gqa, tile_g) in [(2usize, 2usize), (4, 4), (8, 8)] {
+        for splits in [32usize, 64, 128, 256] {
+            let shape = DerivedK2v1GqaShape {
+                head_dim: hd,
+                rows,
+                k_row_words: 32,
+                v_row_words: 33,
+                n_splits: splits,
+                gqa_group: gqa,
+                tile_g,
+                scale,
+            };
+            let run_once = || {
+                ctx.derived_k2v1_attn_gqa(
+                    &stream,
+                    shape,
+                    DerivedK2v1Data {
+                        q: q_dev.range(0, gqa * hd * 4).expect("qr"),
+                        k_packed: kp_dev.range(0, kp_dev.bytes()).expect("kpr"),
+                        k_inv8: ki_dev.range(0, ki_dev.bytes()).expect("kir"),
+                        k_aux: ka_dev.range(0, ka_dev.bytes()).expect("kar"),
+                        v_packed: vp_dev.range(0, vp_dev.bytes()).expect("vpr"),
+                        v_inv8: vi_dev.range(0, vi_dev.bytes()).expect("vir"),
+                        v_aux: va_dev.range(0, va_dev.bytes()).expect("var"),
+                        out_m: om_dev.range(0, gqa * splits * 4).expect("omr"),
+                        out_l: ol_dev.range(0, gqa * splits * 4).expect("olr"),
+                        out_v: ov_dev.range(0, gqa * splits * hd * 4).expect("ovr"),
+                        status: st_dev.range(0, 4).expect("str"),
+                    },
+                )
+                .expect("launch");
+            };
+            for _ in 0..5 {
+                run_once();
+            }
+            stream.sync().expect("warm sync");
+            let iters = 30usize;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                run_once();
+            }
+            stream.sync().expect("bench sync");
+            let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+            let f16_bytes = (rows * hd * 2 * 2) as f64;
+            let gbs_f16 = f16_bytes / (us * 1e3);
+            println!(
+                "K4V4_D256_BENCH ev={ev_on} gqa={gqa} tile_g={tile_g} splits={splits} avg_us={us:.2} f16eq_gbs={gbs_f16:.2}"
+            );
+        }
+    }
+}
