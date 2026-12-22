@@ -65,8 +65,9 @@ __host__ __device__ constexpr int cb_step_bytes() {
 template <class T>
 __host__ __device__ constexpr int cb_raw_chunks() {
     constexpr int step = cb_step_bytes<T>();
-    // Callers guarantee 16-byte aligned w and expert_stride; 4-byte steps align mod 16 <= 12.
-    constexpr int max_align = ((step & 3) == 0) ? 12 : 14;
+    // Callers guarantee 16-byte aligned w and expert_stride; K=64 tails allow 2-byte step mod 4.
+    constexpr int align_step = cb_is_k128<T>() ? (step / 2) : step;
+    constexpr int max_align = ((align_step & 3) == 0) ? 12 : 14;
     return (step + max_align + 15) / 16;
 }
 
