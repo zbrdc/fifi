@@ -142,13 +142,30 @@ impl RequestPort for MailboxAdapter {
     }
 
     fn poll(&self, after: u64) -> Option<ServerRequest> {
+        use crate::expert_tier::server::MAX_PICKS;
+        const _: () =
+            assert!(MAX_PICKS == crate::kernels::cuda::resident::tiered_classify::MAX_TOP_K);
         let req = self.0.poll(after)?;
+        let ids = std::array::from_fn(|i| {
+            if i < BASE_PICKS {
+                req.ids[i]
+            } else {
+                req.tail_ids[i - BASE_PICKS]
+            }
+        });
+        let weights = std::array::from_fn(|i| {
+            if i < BASE_PICKS {
+                req.weights[i]
+            } else {
+                req.tail_weights[i - BASE_PICKS]
+            }
+        });
         Some(ServerRequest {
             seq: req.seq,
             layer: req.layer,
             count: req.count,
-            ids: req.ids,
-            weights: req.weights,
+            ids,
+            weights,
         })
     }
 

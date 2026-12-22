@@ -14,18 +14,21 @@ use std::time::{Duration, Instant};
 use super::cpu_pool::{CpuPool, MappedRegion, PoolError};
 use super::locator::{ExpertLocator, LocatorError};
 
+/// Maximum missed experts a single [`ServerRequest`] carries (matches device `MAX_TOP_K`).
+pub const MAX_PICKS: usize = 12;
+
 /// One request the device published (mirror of the mailbox header).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ServerRequest {
     /// Sequence the device released; one per published request, from 1.
     pub seq: u64,
     pub layer: u32,
-    /// Valid entries of `ids` and `weights`; anything outside `1..=8` is refused.
+    /// Valid entries of `ids` and `weights`; anything outside `1..=MAX_PICKS` is refused.
     pub count: u32,
     /// The missed expert ids in pick order; entries past `count` are ignored.
-    pub ids: [i32; 8],
+    pub ids: [i32; MAX_PICKS],
     /// The router weights in pick order; entries past `count` are ignored.
-    pub weights: [f32; 8],
+    pub weights: [f32; MAX_PICKS],
 }
 
 /// The server's side of the mailbox: the CUDA port's mirror as a trait (the adapter that implements
@@ -135,7 +138,7 @@ impl<P: RequestPort> Rig<P> {
         let locator = &self.locator;
         let count = request.count as usize;
         if request.count == 0 || count > request.ids.len() {
-            return bad("count outside 1..=8");
+            return bad("count outside 1..=12");
         }
         let layer = usize::try_from(request.layer).unwrap_or(usize::MAX);
         if layer >= locator.layers() {

@@ -10,7 +10,7 @@ use crate::expert_tier::locator::LocatorError;
 use crate::expert_tier::locator::tests::{Lcg, expert_file, parse};
 use crate::expert_tier::server::{
     ERR_ANSWER, ERR_BAD_REQUEST, ERR_DEAD, ERR_LOCATOR, ERR_MISSING, ERR_NON_FINITE, ERR_POOL,
-    ERR_ROW, LayerServer, RequestPort, ServeError, ServerRequest,
+    ERR_ROW, LayerServer, MAX_PICKS, RequestPort, ServeError, ServerRequest,
 };
 use crate::kernels::expert_cpu::ExpertShape;
 use std::collections::VecDeque;
@@ -185,17 +185,17 @@ fn locate(bytes: &[u8]) -> ExpertLocator {
 }
 
 /// One request: `count` picks, the rest of the header padded as the device pads it
-/// (ids -1, weights 0.0); more than 8 picks fill the array and keep the count, which
-/// is exactly the `count > 8` refusal case.
+/// (ids -1, weights 0.0); more than [`MAX_PICKS`] picks fill the array and keep the count, which
+/// is exactly the `count > MAX_PICKS` refusal case.
 fn request(seq: u64, layer: u32, ids: &[i32], weights: &[f32]) -> ServerRequest {
     let mut out = ServerRequest {
         seq,
         layer,
         count: ids.len() as u32,
-        ids: [-1; 8],
-        weights: [0.0; 8],
+        ids: [-1; MAX_PICKS],
+        weights: [0.0; MAX_PICKS],
     };
-    let picks = ids.len().min(8);
+    let picks = ids.len().min(MAX_PICKS);
     out.ids[..picks].copy_from_slice(&ids[..picks]);
     out.weights[..picks].copy_from_slice(&weights[..picks]);
     out
@@ -689,10 +689,10 @@ fn server_refuses_a_bad_request_with_an_error_answer() {
     let cases = [
         ("count 0", 1, Vec::new(), Vec::new(), false),
         (
-            "count 9",
+            "count 13",
             1,
-            vec![0, 1, 2, 3, 4, 5, 6, 7, 0],
-            vec![0.5; 9],
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4],
+            vec![0.5; 13],
             false,
         ),
         (
@@ -935,6 +935,32 @@ fn spawn_shards_refuses_missing_shard_and_serves_split_layers() {
         a0, a1,
         "distinct shard payloads must yield distinct outputs"
     );
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn server_serves_ten_picks_in_order() {
+    let mut rng = Lcg(0x5EED_C0C5_0000_0010);
+    let ((bytes, _), _) = expert_file(&mut rng, 1, 12, SHAPE);
+    let header = parse(&bytes);
+    let locator =
+        ExpertLocator::new(&header, &ExpertTensorNames::standard(), 1, 12, SHAPE).unwrap();
+    let row: Vec<f32> = (0..SHAPE.hidden)
+        .map(|_| rng.f32_between(-1.0, 1.0))
+        .collect();
+    let region: Arc<dyn MappedRegion> = Arc::new(bytes);
+    let ids = [11, 2, 9, 0, 7, 4, 10, 1, 8, 5];
+    let weights = [0.2, 0.05, 0.12, 0.08, 0.1, 0.07, 0.15, 0.03, 0.11, 0.09];
+    let want = reference(&locator, &region, 0, &ids, &weights, &row);
+    let (port, inner) = MockPort::new(row);
+    let server =
+        LayerServer::spawn(port, locator, region, CpuPool::new(2, SHAPE).unwrap(), LONG).unwrap();
+    server.arm();
+    inner.publish(request(1, 0, &ids, &weights));
+    let token = server.collect(1);
+    assert_eq!(token.served, 1);
+    assert_eq!(token.first_error, None);
+    assert_eq!(inner.answers(), vec![(1, Ok(want))]);
     server.shutdown().unwrap();
 }
 
