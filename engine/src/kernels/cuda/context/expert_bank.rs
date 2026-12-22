@@ -1,13 +1,14 @@
 //! The per-layer expert bank of the tiered decode.
 //!
-//! WHAT: an [`ExpertBank`] is three zero-initialised native-layout weights (gate, up, down)
-//! of `slots` experts each (the file's own record type per stack), the stack the existing
-//! `matvec_expert` launches read with
-//! `n_expert = slots` and the slot index as the expert id. [`ExpertBank::fill`] copies one
-//! expert's three slices into a slot with blocking writes. WHY: the tiered step keeps only the
-//! hot experts of a layer in VRAM; the existing launches stay untouched, so the bank has to
-//! look exactly like an expert stack, and it has to be finite everywhere (a missed pick reads
-//! slot 0 with weight 0.0, and `0 * Inf` would be NaN). Built by the tiered load.
+//! WHAT: an [`ExpertBank`] is two (`up`, `down`, ungated) or three (`gate`, `up`, `down`, gated)
+//! zero-initialised native-layout weights of `slots` experts each (the file's own record type per
+//! stack), the stack the existing `matvec_expert` launches read with `n_expert = slots` and the
+//! slot index as the expert id. [`ExpertBank::fill`] and [`ExpertBank::fill_ungated`] queue
+//! asynchronous H2D copies (`write_at_enqueue`) of one expert's slices into a slot without
+//! blocking the host. WHY: the tiered step keeps only the hot experts of a layer in VRAM; the
+//! existing launches stay untouched, so the bank has to look exactly like an expert stack, and
+//! it has to be finite everywhere (a missed pick reads slot 0 with weight 0.0, and `0 * Inf` would
+//! be NaN). Built by the tiered load.
 //!
 //! `slots` must be at least `top_k`: the launch needs `n_used <= n_expert`. Slot 0 doubles as
 //! the dummy target of a missed pick but may also hold a real expert: duplicate ids in one
@@ -84,6 +85,33 @@ impl ExpertBankGeometry {
         }
         best.map(|(_, geometry)| geometry)
             .ok_or_else(|| refuse("the model has no layers".to_owned()))
+    }
+
+    /// `base` with the independently widest `up` and `down` record types across `quants`,
+    /// guaranteeing every layer's `up` and `down` slices fit without inspecting slot 0 (`gate`).
+    pub(crate) fn widest_ungated(base: Self, quants: &[[GgufType; 2]]) -> Result<Self, EngError> {
+        let mut best_up: Option<(usize, GgufType)> = None;
+        let mut best_down: Option<(usize, GgufType)> = None;
+        for &[up, down] in quants {
+            let geometry = Self {
+                quant: [GgufType::F32, up, down],
+                ..base
+            };
+            let [up_b, down_b] = geometry.ungated_slice_bytes()?;
+            if best_up.is_none_or(|(most, _)| up_b > most) {
+                best_up = Some((up_b, up));
+            }
+            if best_down.is_none_or(|(most, _)| down_b > most) {
+                best_down = Some((down_b, down));
+            }
+        }
+        match (best_up, best_down) {
+            (Some((_, up)), Some((_, down))) => Ok(Self {
+                quant: [GgufType::F32, up, down],
+                ..base
+            }),
+            _ => Err(refuse("the model has no layers".to_owned())),
+        }
     }
 
     /// The kernel type of the stack `which` (0 gate, 1 up, 2 down), refused when the file's type
@@ -314,7 +342,6 @@ impl ExpertBank {
     }
 
     /// Whether this bank allocates a gate stack (`true` for 3-stack, `false` for 2-stack).
-    #[cfg_attr(not(test), allow(dead_code, reason = "wired in Slice 2C-2"))]
     pub(crate) fn is_gated(&self) -> bool {
         self.gate.is_some()
     }
@@ -451,9 +478,9 @@ impl ExpertBank {
     ///
     /// Panics if called on an ungated 2-stack bank; use [`Self::into_stacks_ungated`].
     pub(crate) fn into_stacks(self) -> [NativeWeight; 3] {
-        let gate = self
-            .gate
-            .expect("ExpertBank::into_stacks called on an ungated 2-stack bank");
+        let gate = self.gate.expect(
+            "ExpertBank::into_stacks called on an ungated 2-stack bank; use into_stacks_ungated()",
+        );
         [gate, self.up, self.down]
     }
 
@@ -955,6 +982,17 @@ mod tests {
                 - ExpertBank::bytes_for_ungated(geom, 512).unwrap(),
             512 * slice as u64
         );
+        // Equal-sum swapped quants must take independent per-stack maxima.
+        let wide = ExpertBankGeometry::widest_ungated(
+            geom,
+            &[
+                [GgufType::Q4K, GgufType::Q6K],
+                [GgufType::Q6K, GgufType::Q4K],
+            ],
+        )
+        .unwrap();
+        assert_eq!(wide.quant, [GgufType::F32, GgufType::Q6K, GgufType::Q6K]);
+        assert!(ExpertBankGeometry::widest_ungated(geom, &[]).is_err());
     }
 
     #[test]

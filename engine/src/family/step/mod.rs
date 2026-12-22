@@ -158,6 +158,8 @@ pub(crate) mod expert_placement;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod expert_store;
 #[cfg(feature = "native-cuda")]
+pub(crate) mod expert_store_ungated;
+#[cfg(feature = "native-cuda")]
 pub(crate) mod experts;
 #[cfg(any(
     feature = "native-cuda",
