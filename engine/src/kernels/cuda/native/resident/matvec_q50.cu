@@ -55,10 +55,10 @@ __device__ __forceinline__ uint32_t fifth_bits_u32(uint32_t bits) {
 
 /* 128-thread CTA: 8 blocks/SM at NCols <= 3 (64 regs/thread budget), 4 blocks/SM at NCols >= 4
  * (128 regs/thread budget so 2-row x NCols accumulators stay spill-free in registers). */
-template <int NCols, int WarpsPerRow, int RowsPerWarp>
+template <int NCols, int WarpsPerRow, int RowsPerWarp, bool EvictFirst>
 __global__ void __launch_bounds__(128, (NCols >= 4) ? 4 : 8)
 matvec_q50(const unsigned char *__restrict__ w, const unsigned char *__restrict__ x_q8,
-           float *__restrict__ y, int rows, int w_blocks, size_t x_row_bytes, int evict_first = 0) {
+           float *__restrict__ y, int rows, int w_blocks, size_t x_row_bytes) {
     static_assert(kWarps % WarpsPerRow == 0, "a block's warps divide evenly over its rows");
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
@@ -83,9 +83,8 @@ matvec_q50(const unsigned char *__restrict__ w, const unsigned char *__restrict_
     for (int b = live0 ? (blk_in_warp + 8 * share) : w_blocks; b < w_blocks;
          b += 8 * WarpsPerRow) {
         const unsigned char *wb0 = w0 + (size_t)b * kBlockBytes;
-        const bool ef = evict_first != 0;
         const uint32_t qh0 = fifi_matvec::u32_align2(wb0 + 2);
-        const uint32_t c0 = fifi_matvec::u32_align2_opt(wb0 + 6 + 4 * sub, ef);
+        const uint32_t c0 = fifi_matvec::u32_align2_opt(wb0 + 6 + 4 * sub, EvictFirst);
         const int q0_0 = (int)((c0 & 0x0F0F0F0Fu) | fifth_bits_u32((qh0 >> (4 * sub)) & 0xFu));
         const int q1_0 =
             (int)(((c0 >> 4) & 0x0F0F0F0Fu) | fifth_bits_u32((qh0 >> (16 + 4 * sub)) & 0xFu));
@@ -96,7 +95,7 @@ matvec_q50(const unsigned char *__restrict__ w, const unsigned char *__restrict_
             if (live1) {
                 const unsigned char *wb1 = w1 + (size_t)b * kBlockBytes;
                 const uint32_t qh1 = fifi_matvec::u32_align2(wb1 + 2);
-                const uint32_t c1 = fifi_matvec::u32_align2_opt(wb1 + 6 + 4 * sub, ef);
+                const uint32_t c1 = fifi_matvec::u32_align2_opt(wb1 + 6 + 4 * sub, EvictFirst);
                 q0_1 = (int)((c1 & 0x0F0F0F0Fu) | fifth_bits_u32((qh1 >> (4 * sub)) & 0xFu));
                 q1_1 = (int)(((c1 >> 4) & 0x0F0F0F0Fu) |
                              fifth_bits_u32((qh1 >> (16 + 4 * sub)) & 0xFu));
@@ -189,7 +188,7 @@ int warps_per_row_for(int rows, int k) {
 
 template <int NCols>
 void launch_cols(int warps_per_row, const inference_cuda_matvec_q50_args &args,
-                 size_t x_row_bytes, cudaStream_t stream, int evict_first) {
+                 size_t x_row_bytes, cudaStream_t stream, bool evict_first) {
     constexpr int kRpw = (NCols >= 4) ? 2 : 1;
     const int row_groups = (args.rows - 1) / kRpw + 1;
     const int groups_per_block = kWarps / warps_per_row;
@@ -199,8 +198,15 @@ void launch_cols(int warps_per_row, const inference_cuda_matvec_q50_args &args,
     const unsigned char *x_q8 = (const unsigned char *)args.x_q8;
     dim3 grid(blocks), block(kWarps * 32);
 #define LAUNCH(SHARES) \
-    matvec_q50<NCols, SHARES, kRpw><<<grid, block, 0, stream>>>( \
-        w, x_q8, args.y, args.rows, w_blocks, x_row_bytes, evict_first)
+    do { \
+        if (evict_first) { \
+            matvec_q50<NCols, SHARES, kRpw, true><<<grid, block, 0, stream>>>( \
+                w, x_q8, args.y, args.rows, w_blocks, x_row_bytes); \
+        } else { \
+            matvec_q50<NCols, SHARES, kRpw, false><<<grid, block, 0, stream>>>( \
+                w, x_q8, args.y, args.rows, w_blocks, x_row_bytes); \
+        } \
+    } while (0)
     if (warps_per_row == 1) {
         LAUNCH(1);
     } else if (warps_per_row == 2) {
@@ -244,7 +250,7 @@ extern "C" int inference_cuda_matvec_q50_launch(const inference_cuda_matvec_q50_
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const int warps_per_row = warps_per_row_for(rows, k);
-        const int evict_first = fifi_matvec::matvec_weight_evict_first_enabled() ? 1 : 0;
+        const bool evict_first = fifi_matvec::matvec_weight_evict_first_enabled();
 #define LAUNCH_COLS(N) \
     case N: \
         launch_cols<N>(warps_per_row, *args, x_row_bytes, (cudaStream_t)stream, evict_first); \

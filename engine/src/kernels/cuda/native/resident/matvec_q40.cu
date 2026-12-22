@@ -31,10 +31,10 @@ constexpr int kXBlock = fifi_matvec::kQ81BlockBytes;
 constexpr int kWarps = 4;   /* warps per CTA */
 constexpr int kSharedRowLimit = 2048;
 
-template <int NCols, int WarpsPerRow, int RowsPerWarp>
+template <int NCols, int WarpsPerRow, int RowsPerWarp, bool EvictFirst>
 __global__ void __launch_bounds__(128, (NCols >= 4) ? 4 : 8)
 matvec_q40(const unsigned char *__restrict__ w, const unsigned char *__restrict__ x_q8,
-           float *__restrict__ y, int rows, int w_blocks, size_t x_row_bytes, int evict_first = 0) {
+           float *__restrict__ y, int rows, int w_blocks, size_t x_row_bytes) {
     static_assert(kWarps % WarpsPerRow == 0, "a block's warps divide evenly over its rows");
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
@@ -59,8 +59,7 @@ matvec_q40(const unsigned char *__restrict__ w, const unsigned char *__restrict_
     for (int b = live0 ? (blk_in_warp + 8 * share) : w_blocks; b < w_blocks;
          b += 8 * WarpsPerRow) {
         const unsigned char *wb0 = w0 + (size_t)b * kBlockBytes;
-        const bool ef = evict_first != 0;
-        const uint32_t c0 = fifi_matvec::u32_align2_ldg_opt(wb0 + 2 + 4 * sub, ef);
+        const uint32_t c0 = fifi_matvec::u32_align2_ldg_opt(wb0 + 2 + 4 * sub, EvictFirst);
         const int v0_0 = (int)__vsub4(c0 & 0x0F0F0F0Fu, 0x08080808u);
         const int v1_0 = (int)__vsub4((c0 >> 4) & 0x0F0F0F0Fu, 0x08080808u);
         const float dw0 = fifi_matvec::half_at_ldg(wb0);
@@ -69,7 +68,7 @@ matvec_q40(const unsigned char *__restrict__ w, const unsigned char *__restrict_
         if constexpr (RowsPerWarp == 2) {
             if (live1) {
                 const unsigned char *wb1 = w1 + (size_t)b * kBlockBytes;
-                const uint32_t c1 = fifi_matvec::u32_align2_ldg_opt(wb1 + 2 + 4 * sub, ef);
+                const uint32_t c1 = fifi_matvec::u32_align2_ldg_opt(wb1 + 2 + 4 * sub, EvictFirst);
                 v0_1 = (int)__vsub4(c1 & 0x0F0F0F0Fu, 0x08080808u);
                 v1_1 = (int)__vsub4((c1 >> 4) & 0x0F0F0F0Fu, 0x08080808u);
                 dw1 = fifi_matvec::half_at_ldg(wb1);
@@ -112,7 +111,7 @@ int warps_per_row_for(int rows, int k) {
 
 template <int NCols>
 void launch_cols(int warps_per_row, const inference_cuda_matvec_q40_args &args,
-                 size_t x_row_bytes, cudaStream_t stream, int evict_first) {
+                 size_t x_row_bytes, cudaStream_t stream, bool evict_first) {
     constexpr int kRpw = (NCols >= 4) ? 2 : 1;
     const int row_groups = (args.rows - 1) / kRpw + 1;
     const int groups_per_block = kWarps / warps_per_row;
@@ -122,8 +121,15 @@ void launch_cols(int warps_per_row, const inference_cuda_matvec_q40_args &args,
     const unsigned char *x_q8 = (const unsigned char *)args.x_q8;
     dim3 grid(blocks), block(kWarps * 32);
 #define LAUNCH(SHARES) \
-    matvec_q40<NCols, SHARES, kRpw><<<grid, block, 0, stream>>>( \
-        w, x_q8, args.y, args.rows, w_blocks, x_row_bytes, evict_first)
+    do { \
+        if (evict_first) { \
+            matvec_q40<NCols, SHARES, kRpw, true><<<grid, block, 0, stream>>>( \
+                w, x_q8, args.y, args.rows, w_blocks, x_row_bytes); \
+        } else { \
+            matvec_q40<NCols, SHARES, kRpw, false><<<grid, block, 0, stream>>>( \
+                w, x_q8, args.y, args.rows, w_blocks, x_row_bytes); \
+        } \
+    } while (0)
     if (warps_per_row == 1) {
         LAUNCH(1);
     } else if (warps_per_row == 2) {
@@ -167,7 +173,7 @@ extern "C" int inference_cuda_matvec_q40_launch(const inference_cuda_matvec_q40_
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const int warps_per_row = warps_per_row_for(rows, k);
-        const int evict_first = fifi_matvec::matvec_weight_evict_first_enabled() ? 1 : 0;
+        const bool evict_first = fifi_matvec::matvec_weight_evict_first_enabled();
 #define LAUNCH_COLS(N) \
     case N: \
         launch_cols<N>(warps_per_row, *args, x_row_bytes, (cudaStream_t)stream, evict_first); \

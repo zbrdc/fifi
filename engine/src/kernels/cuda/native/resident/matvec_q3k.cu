@@ -62,10 +62,10 @@ __device__ __forceinline__ int decode_q3k_quarter(uint32_t qs_w, uint32_t hm_w, 
     return (int)__vsub4(q, m << 2);
 }
 
-template <int NCols, int WarpsPerRow, int RowsPerWarp>
+template <int NCols, int WarpsPerRow, int RowsPerWarp, bool EvictFirst>
 __global__ void __launch_bounds__(128, (NCols >= 4) ? 4 : 8)
 matvec_q3k(const unsigned char *__restrict__ w, const unsigned char *__restrict__ x_q8,
-           float *__restrict__ y, int rows, int nblocks, size_t x_row_bytes, int evict_first = 0) {
+           float *__restrict__ y, int rows, int nblocks, size_t x_row_bytes) {
     static_assert(kWarps % WarpsPerRow == 0, "a block's warps divide evenly over its rows");
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
@@ -94,15 +94,14 @@ matvec_q3k(const unsigned char *__restrict__ w, const unsigned char *__restrict_
     #pragma unroll kUnroll
     for (int b = live0 ? (sb_in_warp + 2 * share) : nblocks; b < nblocks;
          b += 2 * WarpsPerRow) {
-        const bool ef = evict_first != 0;
         uint32_t qs0 = 0u, hm0 = 0u;
         float ds0[4] = {};
-        load_q3k_row(w0, b, half, grp, w4, ef, qs0, hm0, ds0);
+        load_q3k_row(w0, b, half, grp, w4, EvictFirst, qs0, hm0, ds0);
         uint32_t qs1 = 0u, hm1 = 0u;
         float ds1[4] = {};
         if constexpr (RowsPerWarp == 2) {
             if (live1) {
-                load_q3k_row(w1, b, half, grp, w4, ef, qs1, hm1, ds1);
+                load_q3k_row(w1, b, half, grp, w4, EvictFirst, qs1, hm1, ds1);
             }
         }
         const size_t q8_off = (size_t)(8 * b + q8_base) * kXBlock;
@@ -145,7 +144,7 @@ int warps_per_row_for(int rows, int k) {
 
 template <int NCols>
 void launch_cols(int warps_per_row, const inference_cuda_matvec_q3k_args &args,
-                 size_t x_row_bytes, cudaStream_t stream, int evict_first) {
+                 size_t x_row_bytes, cudaStream_t stream, bool evict_first) {
     constexpr int kRpw = (NCols >= 4) ? 2 : 1;
     const int row_groups = (args.rows - 1) / kRpw + 1;
     const int groups_per_block = kWarps / warps_per_row;
@@ -155,8 +154,15 @@ void launch_cols(int warps_per_row, const inference_cuda_matvec_q3k_args &args,
     const unsigned char *x_q8 = (const unsigned char *)args.x_q8;
     dim3 grid(blocks), block(kWarps * 32);
 #define LAUNCH(SHARES) \
-    matvec_q3k<NCols, SHARES, kRpw><<<grid, block, 0, stream>>>( \
-        w, x_q8, args.y, args.rows, nblocks, x_row_bytes, evict_first)
+    do { \
+        if (evict_first) { \
+            matvec_q3k<NCols, SHARES, kRpw, true><<<grid, block, 0, stream>>>( \
+                w, x_q8, args.y, args.rows, nblocks, x_row_bytes); \
+        } else { \
+            matvec_q3k<NCols, SHARES, kRpw, false><<<grid, block, 0, stream>>>( \
+                w, x_q8, args.y, args.rows, nblocks, x_row_bytes); \
+        } \
+    } while (0)
     if (warps_per_row == 1) {
         LAUNCH(1);
     } else if (warps_per_row == 2) {
@@ -199,7 +205,7 @@ extern "C" int inference_cuda_matvec_q3k_launch(const inference_cuda_matvec_q3k_
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const int warps_per_row = warps_per_row_for(rows, k);
-        const int evict_first = fifi_matvec::matvec_weight_evict_first_enabled() ? 1 : 0;
+        const bool evict_first = fifi_matvec::matvec_weight_evict_first_enabled();
 #define LAUNCH_COLS(N) \
     case N: \
         launch_cols<N>(warps_per_row, *args, x_row_bytes, (cudaStream_t)stream, evict_first); \

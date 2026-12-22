@@ -67,10 +67,10 @@ __device__ __forceinline__ void load_q5k_row(const unsigned char *base, int sb, 
     dm1 = -__fmul_rn(dmin, (float)mn1);
 }
 
-template <int NCols, int WarpsPerRow, int RowsPerWarp, bool FastAligned>
+template <int NCols, int WarpsPerRow, int RowsPerWarp, bool FastAligned, bool EvictFirst>
 __global__ void __launch_bounds__(128, (NCols >= 4) ? 4 : 8)
 matvec_q5k(const unsigned char *__restrict__ w, const unsigned char *__restrict__ x_q8,
-           float *__restrict__ y, int rows, int nblocks, size_t x_row_bytes, int evict_first = 0) {
+           float *__restrict__ y, int rows, int nblocks, size_t x_row_bytes) {
     static_assert(kWarps % WarpsPerRow == 0, "a block's warps divide evenly over its rows");
     const int warp = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
@@ -98,14 +98,13 @@ matvec_q5k(const unsigned char *__restrict__ w, const unsigned char *__restrict_
          sb += 2 * WarpsPerRow) {
         int ql0_0, ql1_0, qh0_0, qh1_0;
         float ds0_0, dm0_0, ds1_0, dm1_0;
-        const bool ef = evict_first != 0;
-        load_q5k_row<FastAligned>(w0, sb, tid, chunk, pair, ef, ql0_0, ql1_0, qh0_0, qh1_0,
+        load_q5k_row<FastAligned>(w0, sb, tid, chunk, pair, EvictFirst, ql0_0, ql1_0, qh0_0, qh1_0,
                                   ds0_0, dm0_0, ds1_0, dm1_0);
         int ql0_1 = 0, ql1_1 = 0, qh0_1 = 0, qh1_1 = 0;
         float ds0_1 = 0.0f, dm0_1 = 0.0f, ds1_1 = 0.0f, dm1_1 = 0.0f;
         if constexpr (RowsPerWarp == 2) {
             if (live1) {
-                load_q5k_row<FastAligned>(w1, sb, tid, chunk, pair, ef, ql0_1, ql1_1, qh0_1, qh1_1,
+                load_q5k_row<FastAligned>(w1, sb, tid, chunk, pair, EvictFirst, ql0_1, ql1_1, qh0_1, qh1_1,
                                           ds0_1, dm0_1, ds1_1, dm1_1);
             }
         }
@@ -154,7 +153,7 @@ int warps_per_row_for(int rows, int k) {
 
 template <int NCols>
 void launch_cols(int warps_per_row, const inference_cuda_matvec_q5k_args &args,
-                 size_t x_row_bytes, cudaStream_t stream, int evict_first) {
+                 size_t x_row_bytes, cudaStream_t stream, bool evict_first) {
     constexpr int kRpw = (NCols >= 4) ? 2 : 1;
     const int row_groups = (args.rows - 1) / kRpw + 1;
     const int groups_per_block = kWarps / warps_per_row;
@@ -167,8 +166,15 @@ void launch_cols(int warps_per_row, const inference_cuda_matvec_q5k_args &args,
                               ((x_row_bytes & 7u) == 0u);
     dim3 grid(blocks), block(kWarps * 32);
 #define LAUNCH(SHARES, FAST) \
-    matvec_q5k<NCols, SHARES, kRpw, FAST><<<grid, block, 0, stream>>>( \
-        w, x_q8, args.y, args.rows, nblocks, x_row_bytes, evict_first)
+    do { \
+        if (evict_first) { \
+            matvec_q5k<NCols, SHARES, kRpw, FAST, true><<<grid, block, 0, stream>>>( \
+                w, x_q8, args.y, args.rows, nblocks, x_row_bytes); \
+        } else { \
+            matvec_q5k<NCols, SHARES, kRpw, FAST, false><<<grid, block, 0, stream>>>( \
+                w, x_q8, args.y, args.rows, nblocks, x_row_bytes); \
+        } \
+    } while (0)
     if (warps_per_row == 1) {
         if (fast_aligned) {
             LAUNCH(1, true);
@@ -223,7 +229,7 @@ extern "C" int inference_cuda_matvec_q5k_launch(const inference_cuda_matvec_q5k_
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
         const int warps_per_row = warps_per_row_for(rows, k);
-        const int evict_first = fifi_matvec::matvec_weight_evict_first_enabled() ? 1 : 0;
+        const bool evict_first = fifi_matvec::matvec_weight_evict_first_enabled();
 #define LAUNCH_COLS(N) \
     case N: \
         launch_cols<N>(warps_per_row, *args, x_row_bytes, (cudaStream_t)stream, evict_first); \
