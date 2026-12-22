@@ -6749,8 +6749,8 @@ mod tests {
     #[cfg(feature = "native-cuda")]
     #[test]
     fn cuda_step_cow_multi_row_cascade_tc_parity_and_rollback() {
-        use crate::family::kv_format::{KV_INT8_G32, KvRowShape, KvTransformMeta};
-        use crate::family::step::layout::StepStateLayout;
+        use crate::family::kv_format::{KvRowShape, KvTransformMeta};
+        use crate::family::step::layout::{KV_INT8_G32, StepStateLayout};
         use crate::family::step::scratch::{OnDevice, Zeroed};
         use crate::family::step::snapshot::StateSnapshot;
         use crate::family::step::state::State;
@@ -6853,8 +6853,8 @@ mod tests {
                     1,
                     KV_INT8_G32,
                     KvRowShape {
-                        heads_kv: hkv as u32,
-                        head_dim: hd as u32,
+                        heads_kv: hkv as u64,
+                        head_dim: hd as u64,
                     },
                     None,
                 )
