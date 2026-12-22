@@ -46,9 +46,11 @@ fn product_q8_bytes(width: usize, rows: usize) -> Result<usize, EngError> {
     }
 }
 
-/// The same byte count as the CUDA kernel-layout authority, for the devices that have no such
-/// authority of their own. `k` is already a multiple of 256, so the 128-wide block padding the
-/// authority applies is a no-op here; the CUDA tests pin the two against each other.
+/// The same byte count as the CUDA kernel-layout authority for the shapes that authority accepts
+/// (a rounded `k` in 64..=32_768 and rows in 1..=4_096), for the devices that have no such
+/// authority of their own. It does not enforce that domain: the authority refuses a wider `k` or
+/// more rows, and this returns their size. `k` is already a multiple of 256, so the 128-wide block
+/// padding the authority applies is a no-op here; the CUDA tests pin the two against each other.
 #[cfg(any(not(feature = "native-cuda"), test))]
 fn product_q8_bytes_portable(k: usize, rows: usize) -> Result<usize, EngError> {
     if rows == 0 {
@@ -883,12 +885,16 @@ mod tests {
 
     /// The devices without a kernel-layout authority size the q8_1 product scratch with
     /// [`product_q8_bytes_portable`]; this pins it to the CUDA authority over the shapes both
-    /// accept, so the two rules cannot drift apart unnoticed.
+    /// accept, so the two rules cannot drift apart unnoticed. Every shape here is inside the
+    /// authority's domain, so the error branch guards a later grid extension rather than today's
+    /// shapes.
     #[test]
     fn the_portable_product_q8_size_matches_the_cuda_authority() {
         for width in [1usize, 64, 255, 256, 257, 1024, 4095, 4096, 32_767, 32_768] {
             for rows in [1usize, 2, 15, 16, 17, 31, 32, 33, 128, 1024, 4096] {
-                let k = width.next_multiple_of(256);
+                let k = width
+                    .checked_next_multiple_of(256)
+                    .expect("a grid width overflows");
                 let authority = product_q8_bytes(width, rows);
                 let portable = product_q8_bytes_portable(k, rows);
                 assert_eq!(
@@ -905,8 +911,14 @@ mod tests {
 
     #[test]
     fn both_product_q8_sizes_refuse_zero_rows() {
-        assert!(product_q8_bytes(256, 0).is_err());
-        assert!(product_q8_bytes_portable(256, 0).is_err());
+        assert!(matches!(
+            product_q8_bytes(256, 0),
+            Err(crate::EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            product_q8_bytes_portable(256, 0),
+            Err(crate::EngError::BadRequest(_))
+        ));
     }
 
     #[test]

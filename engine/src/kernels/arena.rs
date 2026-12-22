@@ -20,7 +20,7 @@ use crate::EngError;
 /// [`crate::kernels`] because host-side planning (the Flint EXL3 pack
 /// placement) places with the same rule without a device; re-exported
 /// here so the historical `kernels::cuda::arena::ARENA_ALIGN` path keeps
-/// resolving.
+/// resolving inside `kernels::cuda`.
 pub(crate) use crate::kernels::ARENA_ALIGN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
