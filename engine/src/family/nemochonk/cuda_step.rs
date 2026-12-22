@@ -745,7 +745,7 @@ impl CudaStep {
         let p0 = self.pos;
         let io = StepIo {
             family: FAMILY,
-            ctx: &self.ctx,
+            ctx: self.ctx.as_ref(),
             stream: &self.stream,
             weights: &self.weights,
             derived: Some(&self.derived),
