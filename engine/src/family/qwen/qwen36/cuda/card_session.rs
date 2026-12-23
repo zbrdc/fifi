@@ -955,11 +955,11 @@ impl TokenStepper for CardSession {
         }
         if self.compact_greedy && can_sharded_shortlist_sample(sampler, vocab, self.vocab) {
             self.run_token(token, TokenOutput::FullRow)?;
-            let shards = self
-                .shortlist_shards()
-                .inspect_err(|_| self.poisoned = true)?;
-            let id = sample_sharded_shortlist(&shards, sampler, vocab, || self.read_logits())
-                .inspect_err(|_| self.poisoned = true)?;
+            let res = (|| {
+                let shards = self.shortlist_shards()?;
+                sample_sharded_shortlist(&shards, sampler, vocab, || self.read_logits())
+            })();
+            let id = res.inspect_err(|_| self.poisoned = true)?;
             self.sequence.fed += 1;
             return Ok(id);
         }
