@@ -269,7 +269,7 @@ const F32: usize = size_of::<f32>();
 
 /// Splits `total` elements into `(offset_elems, len_elems)` strips capped at `max_elems`.
 #[cfg(any(test, feature = "native-cuda"))]
-fn row_add_strips(total: usize, max_elems: usize) -> Vec<(usize, usize)> {
+pub(crate) fn row_add_strips(total: usize, max_elems: usize) -> Vec<(usize, usize)> {
     let mut strips = Vec::new();
     let mut done = 0usize;
     while done < total && max_elems > 0 {

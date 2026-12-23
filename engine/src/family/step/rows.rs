@@ -126,7 +126,7 @@ use crate::kernels::cuda::resident::router::{
     RouterWeights as CudaRouterWeights,
 };
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::resident::row_add::RowAddCall;
+use crate::kernels::cuda::resident::row_add::{MAX_ROW_ADD_ELEMS, RowAddCall};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::short_conv::ConvCall as CudaShortConvCall;
 #[cfg(feature = "native-cuda")]
@@ -1741,17 +1741,39 @@ impl Device for Cuda {
         y: DeviceRange<'_>,
         len: usize,
     ) -> Result<(), EngError> {
-        io.ctx.row_add(
-            io.stream,
-            RowAddCall {
-                out,
-                x,
-                y,
-                n: len,
-                flag: None,
-                fused: false,
-            },
-        )
+        if len <= MAX_ROW_ADD_ELEMS {
+            return io.ctx.row_add(
+                io.stream,
+                RowAddCall {
+                    out,
+                    x,
+                    y,
+                    n: len,
+                    flag: None,
+                    fused: false,
+                },
+            );
+        }
+        for (done, take) in super::input_rows::row_add_strips(len, MAX_ROW_ADD_ELEMS) {
+            let off = done
+                .checked_mul(size_of::<f32>())
+                .ok_or_else(|| EngError::BadRequest("the row_add strip offset overflows".to_owned()))?;
+            let bytes = take
+                .checked_mul(size_of::<f32>())
+                .ok_or_else(|| EngError::BadRequest("the row_add strip bytes overflow".to_owned()))?;
+            io.ctx.row_add(
+                io.stream,
+                RowAddCall {
+                    out: out.slice(off, bytes)?,
+                    x: x.slice(off, bytes)?,
+                    y: y.slice(off, bytes)?,
+                    n: take,
+                    flag: None,
+                    fused: false,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     fn gelu_tanh_join(

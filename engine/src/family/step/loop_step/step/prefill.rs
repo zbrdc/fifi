@@ -13,7 +13,6 @@
 use super::*;
 use crate::family::speculate::taps::FeatureTapBuffer;
 use crate::family::step::layout::QsaIndexerSpec;
-use crate::family::step::prefill_geometry::ROW_ADD_MAX;
 use crate::family::step::recipe::{Layer, Mixer, Model, Walk};
 use crate::family::step::rows::{FEW_ROWS, Out as StepOut, Rows as StepRows, StepIo};
 use crate::family::step::scratch::{
@@ -131,12 +130,6 @@ pub(super) fn open_rows_and_moe(
     let proj_width = (qkvz_row(shape) + 2 * shape.delta_value_heads)
         .max(attn_row_for(shape, has_gate) + idx_cols)
         .max(mamba_dims.map_or(0, |d| d.proj_dim()));
-    if piece_rows.checked_mul(h).is_none_or(|n| n > ROW_ADD_MAX) {
-        return Err(EngError::BadRequest(
-            "the Loop shape's hidden breaks row_add's one-launch limit over a prefill chunk"
-                .to_owned(),
-        ));
-    }
     let fixup = crate::kernels::cuda::prefill::gemm_q::gemm_q_fixup_bytes_for_sm(nsm)?;
     let spec = LoopStepScratchSpec {
         rows: piece_rows,
