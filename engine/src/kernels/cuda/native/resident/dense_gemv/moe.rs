@@ -166,6 +166,8 @@ impl GgufMoeSchedule {
     const ACTIVATE_ONLY: c_int = 16;
     const SUM_ONLY: c_int = 32;
     const NVFP4_DOWN_COOP: c_int = 64;
+    const ACTIVATE_Q8_ONLY: c_int = 128;
+    const Q8_ROUNDED: c_int = 256;
 
     fn bits(self) -> c_int {
         self.gate as c_int
@@ -195,6 +197,9 @@ impl GgufMoeSchedule {
 pub(in crate::kernels::cuda) enum GgufMoePhase {
     /// The clipped activation of the gate and up products at the start of the scratch.
     Activate,
+    /// Fused clipped activation + `block_q8_1` row packing into the `middles` region (disjoint
+    /// from `products`). Callers verify `q8_1_bytes(middle, count) <= count * middle * 4`.
+    ActivateQ8,
     /// The weighted sum of the down products after the middle rows.
     Sum,
 }
@@ -207,6 +212,24 @@ pub(in crate::kernels::cuda) fn launch_gguf_moe_phase(
 ) -> Result<(), DeviceFailure> {
     let bits = match phase {
         GgufMoePhase::Activate => GgufMoeSchedule::ACTIVATE_ONLY,
+        GgufMoePhase::ActivateQ8 => {
+            let padded = (call.shape.middle + 511) & !511;
+            let row_q8 = (padded / 32).checked_mul(36).ok_or_else(invalid_argument)?;
+            let row_f32 = call
+                .shape
+                .middle
+                .checked_mul(4)
+                .ok_or_else(invalid_argument)?;
+            if row_q8 > row_f32 {
+                return Err(invalid_argument());
+            }
+            GgufMoeSchedule::ACTIVATE_Q8_ONLY
+                | if crate::kernels::cuda::native::resident::rounded_q8_1() {
+                    GgufMoeSchedule::Q8_ROUNDED
+                } else {
+                    0
+                }
+        }
         GgufMoePhase::Sum => GgufMoeSchedule::SUM_ONLY,
     };
     queue(stream, call, bits).map(|_| ())

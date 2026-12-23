@@ -18,6 +18,7 @@
 #include "resident/dense_gemv.h"
 #include "resident/gguf_gemv.cuh"
 #include "resident/k4_scales.cuh"
+#include "resident/q8_1_store.cuh"
 
 namespace {
 
@@ -827,6 +828,30 @@ __global__ void activate_moe(inference_cuda_gguf_moe_args a, float *middle) {
     middle[offset + col] = clipped_expert_activation(gate, up, a.gate_cap, a.up_cap);
 }
 
+template <bool DevicePicks, bool RoundedQ8>
+__global__ void activate_moe_q8(inference_cuda_gguf_moe_args a, block_q8_1 *out,
+                                int blocks_per_row) {
+    const int block_idx = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (block_idx >= blocks_per_row) return;
+    const int lane = threadIdx.x & 31;
+    const int col = block_idx * QK8_1 + lane;
+    float val = 0.0f;
+    if (col < a.middle) {
+        const size_t offset = size_t(blockIdx.y) * a.middle;
+        float scale;
+        if constexpr (DevicePicks) {
+            const unsigned id = unsigned(a.device_ids[blockIdx.y]);
+            scale = a.gate_scales[id < unsigned(a.experts) ? id : 0];
+        } else {
+            scale = a.picks[blockIdx.y].gate_scale;
+        }
+        const float gate = a.scratch[2 * offset + col] * scale;
+        const float up = a.scratch[2 * offset + a.middle + col] * scale;
+        val = clipped_expert_activation(gate, up, a.gate_cap, a.up_cap);
+    }
+    store_q8_1_block_mode<RoundedQ8>(&out[size_t(blockIdx.y) * blocks_per_row + block_idx], val);
+}
+
 template <bool DevicePicks>
 __global__ void sum_moe(inference_cuda_gguf_moe_args a, const float *down) {
     const int col = blockIdx.x * blockDim.x + threadIdx.x;
@@ -875,8 +900,26 @@ void launch_moe(const inference_cuda_gguf_moe_args &a, Index gate, Index selecte
     float *down = middle + size_t(a.count) * a.middle;
     const int request = schedule ? *schedule : 0;
     constexpr int threads = 256;
-    if (request & (INFERENCE_CUDA_GGUF_MOE_ACTIVATE_ONLY | INFERENCE_CUDA_GGUF_MOE_SUM_ONLY)) {
-        if (request & INFERENCE_CUDA_GGUF_MOE_ACTIVATE_ONLY) {
+    if (request & (INFERENCE_CUDA_GGUF_MOE_ACTIVATE_ONLY |
+                   INFERENCE_CUDA_GGUF_MOE_ACTIVATE_Q8_ONLY |
+                   INFERENCE_CUDA_GGUF_MOE_SUM_ONLY)) {
+        if (request & INFERENCE_CUDA_GGUF_MOE_ACTIVATE_Q8_ONLY) {
+            const int padded = (a.middle + 511) & ~511;
+            const int blocks_per_row = padded / QK8_1;
+            if (size_t(blocks_per_row) * sizeof(block_q8_1) > size_t(a.middle) * sizeof(float)) {
+                failure.record(cudaErrorInvalidValue, INFERENCE_CUDA_STAGE_LAUNCH);
+                return;
+            }
+            const dim3 grid((blocks_per_row + 7) / 8, a.count);
+            auto *out = reinterpret_cast<block_q8_1 *>(middle);
+            if (request & INFERENCE_CUDA_GGUF_MOE_Q8_ROUNDED) {
+                activate_moe_q8<DevicePicks, true><<<grid, threads, 0, stream>>>(
+                    a, out, blocks_per_row);
+            } else {
+                activate_moe_q8<DevicePicks, false><<<grid, threads, 0, stream>>>(
+                    a, out, blocks_per_row);
+            }
+        } else if (request & INFERENCE_CUDA_GGUF_MOE_ACTIVATE_ONLY) {
             const dim3 grid((a.middle + threads - 1) / threads, a.count);
             activate_moe<DevicePicks><<<grid, threads, 0, stream>>>(a, middle);
         } else {
@@ -1647,8 +1690,23 @@ extern "C" int inference_cuda_gguf_moe_launch(const inference_cuda_gguf_moe_args
         if (!args || !valid_moe(*args, matrices, stream, sizes)) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
-        constexpr int phases = INFERENCE_CUDA_GGUF_MOE_ACTIVATE_ONLY | INFERENCE_CUDA_GGUF_MOE_SUM_ONLY;
-        if (schedule && (*schedule & phases) == phases) return INFERENCE_CUDA_INVALID_ARGUMENT;
+        constexpr int act_mask = INFERENCE_CUDA_GGUF_MOE_ACTIVATE_ONLY |
+                                   INFERENCE_CUDA_GGUF_MOE_ACTIVATE_Q8_ONLY;
+        if (schedule) {
+            const int req = *schedule;
+            const int has_act = (req & act_mask) != 0;
+            if ((has_act && (req & INFERENCE_CUDA_GGUF_MOE_SUM_ONLY)) ||
+                (req & act_mask) == act_mask) {
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            }
+            if (req & INFERENCE_CUDA_GGUF_MOE_ACTIVATE_Q8_ONLY) {
+                const int padded = (args->middle + 511) & ~511;
+                if (size_t(padded / QK8_1) * sizeof(block_q8_1) >
+                    size_t(args->middle) * sizeof(float)) {
+                    return INFERENCE_CUDA_INVALID_ARGUMENT;
+                }
+            }
+        }
         Failure failure;
         if (matrices) {
             SeparateWeights gate{}, down{};

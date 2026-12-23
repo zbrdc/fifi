@@ -174,7 +174,11 @@ enum {
      * reads down products a caller wrote after the middle rows. */
     INFERENCE_CUDA_GGUF_MOE_ACTIVATE_ONLY = 16,
     INFERENCE_CUDA_GGUF_MOE_SUM_ONLY = 32,
-    INFERENCE_CUDA_GGUF_MOE_NVFP4_DOWN_COOP = 64
+    INFERENCE_CUDA_GGUF_MOE_NVFP4_DOWN_COOP = 64,
+    /* Request only: fuse clipped activation and block_q8_1 packing into the middle rows region
+     * (disjoint from gate/up products); requires padded q8_1 row <= middle * sizeof(float). */
+    INFERENCE_CUDA_GGUF_MOE_ACTIVATE_Q8_ONLY = 128,
+    INFERENCE_CUDA_GGUF_MOE_Q8_ROUNDED = 256
 };
 int inference_cuda_gguf_moe_launch(const inference_cuda_gguf_moe_args *args,
                                   const inference_cuda_gguf_moe_matrices *matrices,

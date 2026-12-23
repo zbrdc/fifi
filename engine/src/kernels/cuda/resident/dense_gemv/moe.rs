@@ -142,12 +142,28 @@ impl CudaContext {
             return Ok(false);
         }
         let input_q8 = downs.slice(0, input_bytes)?;
-        let middle_q8 = products.slice(0, middle_bytes)?;
-        let phase = |phase| {
-            let raw = self.plan_gguf_moe(c)?;
-            self.launch_on(stream, |stream_raw| {
-                launch_gguf_moe_phase(stream_raw, raw, phase)
-            })
+        let fuse_act = middle_bytes <= middles.bytes();
+        let middle_q8 = if fuse_act {
+            middles.slice(0, middle_bytes)?
+        } else {
+            products.slice(0, middle_bytes)?
+        };
+        let phase = |phase| self.gguf_moe_phase(stream, c, phase);
+        let activate = || {
+            if fuse_act {
+                phase(GgufMoePhase::ActivateQ8)
+            } else {
+                phase(GgufMoePhase::Activate)?;
+                self.quantize_q8_1(
+                    stream,
+                    QuantizeCall {
+                        x: middles,
+                        y: middle_q8,
+                        k: middle,
+                        ncols: count,
+                    },
+                )
+            }
         };
 
         match (&c.picks, &c.weights) {
@@ -189,16 +205,7 @@ impl CudaContext {
                     },
                 )?;
                 self.matvec_expert(stream, gate_up)?;
-                phase(GgufMoePhase::Activate)?;
-                self.quantize_q8_1(
-                    stream,
-                    QuantizeCall {
-                        x: middles,
-                        y: middle_q8,
-                        k: middle,
-                        ncols: count,
-                    },
-                )?;
+                activate()?;
                 self.matvec_expert(stream, down)?;
                 phase(GgufMoePhase::Sum)?;
                 Ok(true)
@@ -261,16 +268,7 @@ impl CudaContext {
                         },
                     )?;
                 }
-                phase(GgufMoePhase::Activate)?;
-                self.quantize_q8_1(
-                    stream,
-                    QuantizeCall {
-                        x: middles,
-                        y: middle_q8,
-                        k: middle,
-                        ncols: count,
-                    },
-                )?;
+                activate()?;
                 for (i, pair) in pairs.iter().enumerate() {
                     self.matvec_q(
                         stream,
@@ -290,6 +288,36 @@ impl CudaContext {
             }
             _ => Ok(false),
         }
+    }
+
+    /// Launches one standalone phase of `call` on `stream`, validating `ActivateQ8` capacity on
+    /// the host before `launch_on` so an undersized `middle` returns `BadRequest` without latching
+    /// `TERMINAL`.
+    fn gguf_moe_phase(
+        &self,
+        stream: &DeviceStream,
+        c: &GgufMoeCall<'_>,
+        phase: GgufMoePhase,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        if phase == GgufMoePhase::ActivateQ8 {
+            let mid_bytes = c
+                .picks
+                .len()
+                .checked_mul(c.shape.middle)
+                .and_then(|v| v.checked_mul(size_of::<f32>()))
+                .ok_or_else(bad_group)?;
+            let q8_bytes = q8_1_bytes(c.shape.middle, c.picks.len()).ok_or_else(bad_group)?;
+            if q8_bytes > mid_bytes {
+                return Err(EngError::BadRequest(format!(
+                    "activate_moe_q8 needs padded q8_1 row <= middle f32 bytes ({q8_bytes} > {mid_bytes})"
+                )));
+            }
+        }
+        let raw = self.plan_gguf_moe(c)?;
+        self.launch_on(stream, |stream_raw| {
+            launch_gguf_moe_phase(stream_raw, raw, phase)
+        })
     }
 
     fn plan_gguf_moe<'a>(&self, c: &GgufMoeCall<'a>) -> Result<GgufMoeRaw<'a>, EngError> {
