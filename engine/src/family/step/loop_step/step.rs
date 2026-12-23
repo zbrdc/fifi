@@ -102,34 +102,15 @@ pub(crate) enum Carried {
     Ring(usize),
 }
 
-/// Per-context-bucket CUDA graph replay cache: separates short/medium/long decode grids
-/// (e.g. `max_splits = 1` direct single-pass below 256, `16` below 512, `32` below 2048,
-/// full `82` above) without allocating unused graphs until a bucket is reached.
-#[derive(Default)]
-pub(super) struct DecodeReplayBuckets {
-    buckets: [Replay<usize>; 4],
-    last_bucket: usize,
-}
-
-impl DecodeReplayBuckets {
-    fn bucket_mut(&mut self, bucket: usize) -> &mut Replay<usize> {
-        self.last_bucket = bucket;
-        &mut self.buckets[bucket]
-    }
-
-    #[cfg(test)]
-    fn recorded(&self) -> bool {
-        self.buckets[self.last_bucket].recorded()
-    }
-}
-
 /// The trunk executor: the resolved weights, the per-visit state and the scratch rows.
 /// Built once per engine; [`Self::reset`] starts a new session on the same buffers, and `decode`
 /// runs one token.
 pub(crate) struct LoopStep<'a> {
-    /// Recorded decode trunk/tail graphs and their `tail_vocab`; first so graphs drop before the
-    /// buffers and stream they use.
-    replays: crate::family::step::replay::PairedReplay<DecodeReplayBuckets>,
+    /// Recorded decode whole-step, token-tail, and per-layer trunk graphs (`tail_vocab` coupled);
+    /// first so graphs drop before the buffers and stream they use.
+    pub(super) graphs: crate::family::step::replay::StepGraphCache<
+        crate::family::step::replay::DecodeReplayBuckets,
+    >,
     /// Opt-in multi-sequence decode window CUDA graph cache (`FIFI_STEP_WINDOW_GRAPH`), keyed by
     /// row count, table capacities, cascade prefix, and KV format; dropped before buffers/stream.
     window_replays: crate::family::step::replay::ReplaySlot<
@@ -243,7 +224,7 @@ pub(crate) struct LoopStep<'a> {
     active_cow: Option<StepCowPart>,
     /// Opt-in routed-MoE working-set heat observer (`FIFI_MOE_HEAT_TELEMETRY=exact|gpu|compare`).
     moe_heat: Option<StepMoeHeat>,
-    /// Opt-in physical compacted-expert store (`FIFI_MOE_EVICT=1`). Declared after `replays`
+    /// Opt-in physical compacted-expert store (`FIFI_MOE_EVICT=1`). Declared after `graphs`
     /// and `verify_spec` so all recorded graphs drop before expert banks.
     expert_store: Option<CompactedExpertStore>,
     /// Maps trunk visit index -> dense routed-layer index `[0..routed_layers)` for `moe_heat`.
@@ -1892,7 +1873,7 @@ impl<'a> LoopStep<'a> {
             params,
             ones_router,
             inv_freq,
-            replays: crate::family::step::replay::PairedReplay::default(),
+            graphs: crate::family::step::replay::StepGraphCache::from_step_env(true),
             window_replays: crate::family::step::replay::ReplaySlot::new(
                 crate::family::decode_step::window::WINDOW_GRAPH_BUDGET_BYTES,
             ),
@@ -2152,9 +2133,9 @@ impl<'a> LoopStep<'a> {
             && step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), pos);
         if use_graph {
             let slot = if use_tail {
-                &mut self.replays.tail
+                &mut self.graphs.paired.tail
             } else {
-                &mut self.replays.trunk
+                &mut self.graphs.paired.trunk
             };
             let mut replay = std::mem::take(slot.bucket_mut(bucket));
             let was_recorded = replay.recorded();
@@ -2167,9 +2148,9 @@ impl<'a> LoopStep<'a> {
             };
             let now_recorded = replay.recorded();
             *if use_tail {
-                self.replays.tail.bucket_mut(bucket)
+                self.graphs.paired.tail.bucket_mut(bucket)
             } else {
-                self.replays.trunk.bucket_mut(bucket)
+                self.graphs.paired.trunk.bucket_mut(bucket)
             } = replay;
             self.decode_pos_override.set(None);
             self.rows.core.cur.set(left?);
@@ -2184,7 +2165,14 @@ impl<'a> LoopStep<'a> {
                 h.record_graph_step(!was_recorded && now_recorded, was_recorded && now_recorded);
             }
         } else {
-            self.forget_records();
+            self.graphs.invalidate_whole();
+            self.window_replays.clear_mut();
+            if let Some(spec) = self.verify_spec.as_mut() {
+                spec.clear_graphs();
+            }
+            if !self.moe_heat_disables_graph() {
+                self.graphs.trunk.borrow_mut().clear();
+            }
             let _guard = self.decode_heat_guard();
             let res = body(self);
             self.decode_pos_override.set(None);
@@ -2248,7 +2236,7 @@ impl<'a> LoopStep<'a> {
 
     /// Drops the recorded steps: the next steps record again.
     pub(super) fn forget_records(&mut self) {
-        self.replays.invalidate();
+        self.graphs.invalidate();
         self.window_replays.clear_mut();
         if let Some(spec) = self.verify_spec.as_mut() {
             spec.clear_graphs();
@@ -2283,7 +2271,7 @@ impl<'a> LoopStep<'a> {
         let cap = self.rows.piece_rows.max(1);
         let tail = Tail::from_shared_chunks(&self.ctx, Rc::new(table), self.shape.vocab, cap)?;
         self.tail = Some(tail);
-        self.replays.invalidate_tail();
+        self.graphs.paired.invalidate_tail();
         Ok(())
     }
 
@@ -2354,7 +2342,7 @@ impl<'a> LoopStep<'a> {
         let params = StepParams::new(token as i32, pos as i32)?;
         self.params
             .write_at_enqueue(&self.stream, 0, &params.to_bytes())?;
-        self.replays.ensure_tail_vocab(vocab);
+        self.graphs.sync_tail_vocab(vocab);
         self.record_tok(pos, Some(token), &[])?;
         let exec_res = self.exec_decode_step(pos, true, |s| {
             let tail = s.tail.as_ref().expect("checked tail");
@@ -2478,13 +2466,13 @@ impl<'a> LoopStep<'a> {
     /// Whether the last step from a token id replayed its recorded step.
     #[cfg(test)]
     pub(crate) fn token_step_replayed(&self) -> bool {
-        self.replays.tail.recorded()
+        self.graphs.paired.tail.recorded()
     }
 
     /// Whether the last decode step replayed the recorded step.
     #[cfg(test)]
     pub(crate) fn replayed(&self) -> bool {
-        self.replays.trunk.recorded()
+        self.graphs.paired.trunk.recorded()
     }
 
     /// Puts every projection of this card on the decoding routes, or back on the quantized
@@ -2719,8 +2707,8 @@ impl<'a> LoopStep<'a> {
         op: prog_kv::ExpertResidencyOp<'_>,
     ) -> Result<prog_kv::ExpertResidencyOpResult, (Vec<u32>, EngError)> {
         let piece_rows = self.rows.piece_rows;
-        let (replays, window_replays, vs, eg) = (
-            &mut self.replays,
+        let (graphs, window_replays, vs, eg) = (
+            &mut self.graphs,
             &mut self.window_replays,
             &mut self.verify_spec,
             &mut self.expert_generation,
@@ -2735,7 +2723,7 @@ impl<'a> LoopStep<'a> {
             true,
             op,
             || {
-                replays.invalidate();
+                graphs.invalidate();
                 window_replays.clear_mut();
                 if let Some(spec) = vs.as_mut() {
                     spec.clear_graphs();
@@ -3054,7 +3042,7 @@ impl<'a> LoopStep<'a> {
         let grown = self
             .state
             .grow_cuda(&self.ctx, &self.stream, &layout, fed)?;
-        self.replays.invalidate();
+        self.graphs.invalidate();
         self.window_replays.clear_mut();
         self.derived.reset();
         self.state = grown;

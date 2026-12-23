@@ -14,7 +14,7 @@ use crate::family::project::cuda::{CudaWeight, CudaWeights};
 use crate::family::step::depth::{self as step_depth, Depth, DepthSite};
 use crate::family::step::layout::StepStateLayout;
 use crate::family::step::recipe::{Layer, Model, Walk};
-use crate::family::step::replay::Replay;
+use crate::family::step::replay::{Replay, StepGraphCache, TrunkGraphSet};
 use crate::family::step::rows::StepIo;
 use crate::family::step::scratch::{Core, OnDevice, Widths};
 use crate::family::step::state::State;
@@ -270,23 +270,29 @@ impl Model for ChainStep<'_> {
             input: &self.chain.input,
         })
     }
-}
-
-/// Per-session captured CUDA graph state swapped atomically with [`AttentionKvPart`].
-#[derive(Default)]
-pub(crate) struct TokenGraphState {
-    replays: crate::family::step::replay::PairedReplay<Replay<()>>,
-}
-
-impl TokenGraphState {
-    pub(crate) fn invalidate(&mut self) {
-        self.replays.invalidate();
+    fn on_trunk_graph_phase(
+        &self,
+        visit: usize,
+        is_post: bool,
+        event: crate::family::step::walk::GraphPhaseEvent,
+    ) {
+        if !is_post && let Some(s) = self.slots.get(visit) {
+            let p = matches!(
+                event,
+                crate::family::step::walk::GraphPhaseEvent::BeforeCaptureRetry
+            )
+            .then_some(self.f.position);
+            self.cuda.set_resident_cursor(s.w.plan.visit, p);
+        }
     }
 }
 
+/// Per-session captured CUDA graph state swapped atomically with [`AttentionKvPart`].
+pub(crate) type TokenGraphState = StepGraphCache<Replay<()>>;
+
 pub(crate) struct TokenWorkspace {
     // Captured CUDA graphs drop first, before any device buffers they reference.
-    replays: crate::family::step::replay::PairedReplay<Replay<()>>,
+    graphs: TokenGraphState,
     slots: Vec<Slot>,
     chain: Chain,
     stream: DeviceStream,
@@ -437,7 +443,7 @@ impl TokenWorkspace {
             }
         };
         Ok(Some(Self {
-            replays: crate::family::step::replay::PairedReplay::default(),
+            graphs: StepGraphCache::from_step_env(true),
             warm: vec![false; slots.len()],
             slots,
             chain,
@@ -524,13 +530,13 @@ impl TokenWorkspace {
         }
         self.pinned.write(0, &input)?;
         if let Some(vocab) = greedy {
-            self.replays.ensure_tail_vocab(vocab);
+            self.graphs.sync_tail_vocab(vocab);
         }
-        let mut replay = if greedy.is_some() {
-            std::mem::take(&mut self.replays.tail)
-        } else {
-            std::mem::take(&mut self.replays.trunk)
-        };
+        let whole_graph = Switch::ResidentTokenGraph.on() && !cuda.moe_heat_disables_graph();
+        if !whole_graph {
+            self.graphs.invalidate_whole();
+        }
+        let mut replay = self.graphs.take_replay(greedy.is_some());
         let stream = &self.stream;
         let params = &self.params;
         let head = |i| self.health.device(&self.journal)?.slice(i * WORD, WORD);
@@ -589,7 +595,16 @@ impl TokenWorkspace {
                     params,
                     stream,
                 };
-                walk::visits(&mut Walk(&step), 1, f.position, |_, _| Ok(()))?;
+                TrunkGraphSet::run_or_eager(
+                    !whole_graph && Switch::ResidentTokenGraph.on(),
+                    &self.graphs.trunk,
+                    &mut Walk(&step),
+                    1,
+                    f.position,
+                    0,
+                    ctx,
+                    stream,
+                )?;
                 let last = self.slots.last().ok_or_else(|| bad("empty token chain"))?;
                 let plane = *self
                     .chain
@@ -652,7 +667,7 @@ impl TokenWorkspace {
                 Ok(())
             };
             cuda.fence_moe_heat_stream(stream)?;
-            if Switch::ResidentTokenGraph.on() && !cuda.moe_heat_disables_graph() {
+            if whole_graph {
                 let was_recorded = replay.recorded();
                 let mut calls = 0usize;
                 replay.run(ctx, stream, || {
@@ -689,11 +704,7 @@ impl TokenWorkspace {
                 read_start,
             )
         })();
-        if greedy.is_some() {
-            self.replays.tail = replay;
-        } else {
-            self.replays.trunk = replay;
-        }
+        self.graphs.put_replay(greedy.is_some(), replay);
         self.pinned.synchronize_after_enqueue(stream, queued)?;
         let check = |span: Region| -> Result<(), EngError> {
             if span.read(&self.pinned)?.iter().any(|x| x.to_bits() != 0) {
@@ -836,12 +847,12 @@ impl TokenWorkspace {
     /// Drops any captured CUDA graphs and clears warm flags when device buffers relocate
     /// (e.g. progressive global KV growth or contraction).
     pub(crate) fn invalidate_graphs(&mut self) {
-        self.replays.invalidate();
+        self.graphs.invalidate();
         self.warm.fill(false);
     }
 
     pub(crate) fn swap_graph_state(&mut self, other: &mut TokenGraphState) {
-        self.replays.swap_with(&mut other.replays);
+        self.graphs.swap(other);
         self.warm.fill(false);
     }
 }

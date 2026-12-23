@@ -476,6 +476,18 @@ impl StepMoeHeat {
         matches!(self, Self::Host(_))
     }
 
+    #[cfg(test)]
+    pub(crate) fn host_for_test(geom: MoeHeatGeometry) -> Result<Self, EngError> {
+        let cfg = MoeHeatConfig {
+            mode: MoeHeatMode::Exact,
+            ..MoeHeatConfig::default()
+        };
+        Ok(Self::Host(Box::new(RefCell::new(HostStepMoeHeat {
+            tracker: MoeHeatTracker::new(geom, cfg)?,
+            pinned: None,
+        }))))
+    }
+
     /// Records one routed layer pass from device expert IDs (`i32[n_tokens * top_k]`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn observe_ids(

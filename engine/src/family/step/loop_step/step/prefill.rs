@@ -513,24 +513,49 @@ impl LoopStep<'_> {
         mut trace: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<(), EngError> {
         self.trace_active.set(trace.is_some());
-        let mut walker = Walk(self);
-        let res = (|| {
-            walker.begin(m)?;
-            if self.ngram.as_ref().is_some_and(|ng| ng.spec.layer == 0) {
-                self.fold_ngram(m)?;
-            }
-            let range = walker.range();
-            walk::visits_in(&mut walker, range, m, p0, |_, half| {
-                let (rows, width) = match half {
-                    Half::Mixer => (&self.rows.core.mix_out, self.shape.hidden),
-                    Half::Forward => (
-                        &self.rows.core.resid[self.rows.core.cur.get()],
-                        self.stream_width(),
-                    ),
-                };
-                self.snap(&mut trace, rows, width)
+        let trunk_eligible = trace.is_none()
+            && self.ngram.is_none()
+            && self.decode_pos_override.get().is_some()
+            && self.moe_heat_disables_graph()
+            && super::step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), p0);
+        let res = if trunk_eligible && m == 1 {
+            let key = u64::from(self.decode_bucket_for(p0) as u32);
+            crate::family::step::replay::TrunkGraphSet::run_or_eager(
+                true,
+                &self.graphs.trunk,
+                &mut Walk(self),
+                1,
+                p0,
+                key,
+                &self.ctx,
+                &self.stream,
+            )
+            .and_then(|any_recorded| {
+                if any_recorded {
+                    self.record_vmm_graph_fences()?;
+                }
+                Ok(())
             })
-        })();
+        } else {
+            let mut walker = Walk(self);
+            (|| {
+                walker.begin(m)?;
+                if self.ngram.as_ref().is_some_and(|ng| ng.spec.layer == 0) {
+                    self.fold_ngram(m)?;
+                }
+                let range = walker.range();
+                walk::visits_in(&mut walker, range, m, p0, |_, half| {
+                    let (rows, width) = match half {
+                        Half::Mixer => (&self.rows.core.mix_out, self.shape.hidden),
+                        Half::Forward => (
+                            &self.rows.core.resid[self.rows.core.cur.get()],
+                            self.stream_width(),
+                        ),
+                    };
+                    self.snap(&mut trace, rows, width)
+                })
+            })()
+        };
         self.trace_active.set(false);
         if res.is_err() {
             self.clear_ngram();

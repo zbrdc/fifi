@@ -338,20 +338,33 @@ impl<T: Copy> Replay<T> {
         &mut self,
         ctx: &CudaContext,
         stream: &DeviceStream,
-        mut holds: Vec<ArenaHold>,
+        holds: Vec<ArenaHold>,
         mut on_retry: impl FnMut(),
         mut body: impl FnMut() -> Result<T, EngError>,
     ) -> Result<(T, bool), EngError> {
+        let mut unit = ();
+        self.run_with_holds_hooked_with(ctx, stream, holds, &mut unit, |_| on_retry(), |_| body())
+    }
+
+    pub(crate) fn run_with_holds_hooked_with<C: ?Sized>(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        mut holds: Vec<ArenaHold>,
+        state: &mut C,
+        mut on_retry: impl FnMut(&mut C),
+        mut body: impl FnMut(&mut C) -> Result<T, EngError>,
+    ) -> Result<(T, bool), EngError> {
         match std::mem::take(&mut self.state) {
             State::Cold => {
-                let left = body()?;
+                let left = body(state)?;
                 self.state = State::Warm;
                 Ok((left, false))
             }
             State::Warm => {
                 holds.push(ctx.workspace_hold()?);
                 let plan = CapturePlan { pins: &[], holds };
-                match ctx.capture(stream, plan, || run_capture_guarded(&mut body)) {
+                match ctx.capture(stream, plan, || run_capture_guarded(|| body(state))) {
                     Ok((graph, left)) => {
                         graph.launch(stream)?;
                         self.state = State::Recorded(graph);
@@ -360,8 +373,8 @@ impl<T: Copy> Replay<T> {
                     }
                     Err(refusal) if is_capture_refusal(&refusal) => {
                         self.state = State::Refused;
-                        on_retry();
-                        Ok((body()?, false))
+                        on_retry(state);
+                        Ok((body(state)?, false))
                     }
                     Err(failure) => Err(failure),
                 }
@@ -526,10 +539,37 @@ impl TrunkGraphSet {
         self.post.clear();
     }
 
+    /// Swaps captured `(key, pre, post)` records with `other` while preserving each owner's
+    /// `armed` flag (clearing transferred records when the receiving owner is disarmed).
+    pub(crate) fn swap_records(&mut self, other: &mut Self) {
+        std::mem::swap(&mut self.key, &mut other.key);
+        std::mem::swap(&mut self.pre, &mut other.pre);
+        std::mem::swap(&mut self.post, &mut other.post);
+        if !self.armed {
+            self.clear();
+        }
+        if !other.armed {
+            other.clear();
+        }
+    }
+
     /// Disables trunk replay across every layer and frees any already-captured graphs.
     pub(crate) fn disarm(&mut self) {
         self.armed = false;
         self.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_armed(&mut self, armed: bool) {
+        self.armed = armed;
+        if !armed {
+            self.clear();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn key(&self) -> Option<u64> {
+        self.key
     }
 
     /// Whether layer `layer` holds a recorded pre-forward/whole graph (or post-forward graph).
@@ -541,8 +581,7 @@ impl TrunkGraphSet {
 
     fn run_phase<V: super::walk::Visits + ?Sized>(
         &mut self,
-        visit: usize,
-        is_post: bool,
+        (visit, is_post): (usize, bool),
         model: &mut V,
         ctx: &CudaContext,
         stream: &DeviceStream,
@@ -560,18 +599,21 @@ impl TrunkGraphSet {
         if visit >= table.len() {
             table.resize_with(visit + 1, Replay::default);
         }
-        let (out, replayed) = table[visit].run_with_holds_hooked(
+        let entry_state = model.graph_state();
+        let (out, replayed) = table[visit].run_with_holds_hooked_with(
             ctx,
             stream,
             holds,
-            || {
-                model.on_graph_phase(
+            model,
+            |m| {
+                m.set_graph_state(entry_state);
+                m.on_graph_phase(
                     visit,
                     is_post,
                     super::walk::GraphPhaseEvent::BeforeCaptureRetry,
-                )
+                );
             },
-            || body(model),
+            body,
         )?;
         let recorded = table[visit].recorded();
         let refused = table[visit].is_refused();
@@ -629,11 +671,118 @@ impl TrunkGraphSet {
         super::walk::visits_in_trunk_graphed(model, range, n, p0, |visit, is_post, m, body| {
             let phase_holds = holds()?;
             let (out, recorded) =
-                self.run_phase(visit, is_post, m, ctx, stream, phase_holds, body)?;
+                self.run_phase((visit, is_post), m, ctx, stream, phase_holds, body)?;
             any_recorded |= recorded;
             Ok(out)
         })?;
         Ok(any_recorded)
+    }
+
+    /// Runs `model` with per-layer trunk graphs when `enabled && n == 1 && set.borrow().armed()`,
+    /// falling back to eager [`super::walk::visits`] otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_or_eager<V: super::walk::Visits + ?Sized>(
+        enabled: bool,
+        set: &std::cell::RefCell<Self>,
+        model: &mut V,
+        n: usize,
+        p0: usize,
+        key: u64,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+    ) -> Result<bool, EngError> {
+        if enabled && n == 1 && set.borrow().armed() {
+            return set
+                .borrow_mut()
+                .run_full_walk(model, n, p0, key, ctx, stream, || Ok(Vec::new()));
+        }
+        super::walk::visits(model, n, p0, |_, _| Ok(()))?;
+        Ok(false)
+    }
+}
+
+/// Shared whole-step (`PairedReplay`) plus per-layer trunk CUDA graph replay cache used by
+/// serial and pooled model steps.
+#[cfg(feature = "native-cuda")]
+#[derive(Default)]
+pub(crate) struct StepGraphCache<R> {
+    pub(crate) paired: PairedReplay<R>,
+    pub(crate) trunk: std::cell::RefCell<TrunkGraphSet>,
+}
+
+#[cfg(feature = "native-cuda")]
+impl<R: Default> StepGraphCache<R> {
+    pub(crate) fn from_step_env(allow_trunk: bool) -> Self {
+        Self {
+            paired: PairedReplay::default(),
+            trunk: std::cell::RefCell::new(TrunkGraphSet::from_step_env(allow_trunk)),
+        }
+    }
+
+    pub(crate) fn with_trunk_armed(armed: bool) -> Self {
+        Self {
+            paired: PairedReplay::default(),
+            trunk: std::cell::RefCell::new(TrunkGraphSet::new(armed)),
+        }
+    }
+
+    pub(crate) fn invalidate_whole(&mut self) {
+        self.paired.invalidate();
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.paired.invalidate();
+        self.trunk.borrow_mut().clear();
+    }
+
+    pub(crate) fn sync_tail_vocab(&mut self, vocab: usize) {
+        self.paired.ensure_tail_vocab(vocab);
+    }
+
+    pub(crate) fn take_replay(&mut self, is_tail: bool) -> R {
+        if is_tail {
+            std::mem::take(&mut self.paired.tail)
+        } else {
+            std::mem::take(&mut self.paired.trunk)
+        }
+    }
+
+    pub(crate) fn put_replay(&mut self, is_tail: bool, replay: R) {
+        if is_tail {
+            self.paired.tail = replay;
+        } else {
+            self.paired.trunk = replay;
+        }
+    }
+
+    pub(crate) fn swap(&mut self, other: &mut Self) {
+        self.paired.swap_with(&mut other.paired);
+        self.trunk
+            .borrow_mut()
+            .swap_records(&mut other.trunk.borrow_mut());
+    }
+}
+
+/// Per-context-bucket CUDA graph replay cache: separates short/medium/long decode grids
+/// (e.g. `max_splits = 1` direct single-pass below 256, `16` below 512, `32` below 2048,
+/// full `82` above) without allocating unused graphs until a bucket is reached.
+#[cfg(feature = "native-cuda")]
+#[derive(Default)]
+pub(crate) struct DecodeReplayBuckets {
+    buckets: [Replay<usize>; 4],
+    last_bucket: usize,
+}
+
+#[cfg(feature = "native-cuda")]
+impl DecodeReplayBuckets {
+    pub(crate) fn bucket_mut(&mut self, bucket: usize) -> &mut Replay<usize> {
+        self.last_bucket = bucket;
+        &mut self.buckets[bucket]
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recorded(&self) -> bool {
+        self.buckets[self.last_bucket].recorded()
     }
 }
 

@@ -78,7 +78,9 @@ pub(crate) struct LoopPrefixPath {
 pub(crate) struct LoopPart {
     // Declaration order is drop order: recorded graphs drop before the state and params buffers
     // whose device addresses they bake in.
-    replays: crate::family::step::replay::PairedReplay<super::DecodeReplayBuckets>,
+    graphs: crate::family::step::replay::StepGraphCache<
+        crate::family::step::replay::DecodeReplayBuckets,
+    >,
     state: State,
     params: DeviceBuffer,
     dormant_session: Option<DormantSessionGuard>,
@@ -133,7 +135,7 @@ impl LoopPart {
 
     /// Drops any recorded single-token CUDA graphs held by this sequence part.
     pub(crate) fn invalidate_graphs(&mut self) {
-        self.replays.invalidate();
+        self.graphs.invalidate();
     }
 
     #[cfg(test)]
@@ -537,7 +539,9 @@ impl LoopStep<'_> {
             .map_or(0, StepCowPool::backing_generation);
         let state_backing_generation = state.backing_generation();
         Ok(LoopPart {
-            replays: crate::family::step::replay::PairedReplay::default(),
+            graphs: crate::family::step::replay::StepGraphCache::with_trunk_armed(
+                self.graphs.trunk.borrow().armed(),
+            ),
             state,
             params,
             dormant_session,
@@ -571,7 +575,7 @@ impl LoopStep<'_> {
             part.cow_backing_generation = cur_cow_gen;
             part.state_backing_generation = part.state.backing_generation();
         }
-        self.replays.swap_with(&mut part.replays);
+        self.graphs.swap(&mut part.graphs);
         std::mem::swap(&mut self.state, &mut part.state);
         std::mem::swap(&mut self.params, &mut part.params);
         std::mem::swap(&mut self.active_dormant_session, &mut part.dormant_session);
@@ -650,7 +654,7 @@ impl LoopStep<'_> {
         let grown = part
             .state
             .grow_cuda(&self.ctx, &self.stream, &layout, part.fed)?;
-        part.replays.invalidate();
+        part.graphs.invalidate();
         part.state = grown;
         part.state_backing_generation = part.state.backing_generation();
         part.cache_rows = cells;
@@ -702,7 +706,7 @@ impl LoopStep<'_> {
         let shrunk = part
             .state
             .grow_cuda(&self.ctx, &self.stream, &layout, part.fed)?;
-        part.replays.invalidate();
+        part.graphs.invalidate();
         part.state = shrunk;
         part.state_backing_generation = part.state.backing_generation();
         part.cache_rows = target;
@@ -748,7 +752,7 @@ impl LoopStep<'_> {
         let shrunk = self
             .state
             .grow_cuda(&self.ctx, &self.stream, &layout, populated)?;
-        self.replays.invalidate();
+        self.graphs.invalidate();
         self.derived.reset();
         self.state = shrunk;
         self.state_backing_generation = self.state.backing_generation();
