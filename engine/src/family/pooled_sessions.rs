@@ -1752,19 +1752,29 @@ impl<E: PartHost> PooledSessions<E> {
         mut op: impl FnMut(&mut StepProgressiveKvCoordinator) -> Result<Option<KvGrowthStep>>,
     ) -> Result<()> {
         self.sweep_dropped_progressive_credits();
-        let saved_coordinator = self.step.progressive_kv().cloned();
-        let growth = loop {
-            let res = match self.step.progressive_kv_mut() {
+        loop {
+            // Snapshot per attempt: a reclaim between attempts releases credits the previous
+            // snapshot would put back.
+            let saved_coordinator = self.step.progressive_kv().cloned();
+            let growth = match self.step.progressive_kv_mut() {
                 Some(coord) => op(coord),
                 None => return Ok(()),
             };
-            match res {
-                Ok(g) => break g,
+            // A growth step can be refused either by the coordinator or by the physical expert
+            // owner while it is applied; both leave the coordinator restored, so both can be
+            // retried after an idle or warm session gives its KV back.
+            let applied = match growth {
+                Ok(growth) => {
+                    self.apply_progressive_growth_step_rolling_back(growth, saved_coordinator)
+                }
+                Err(err) => Err(err),
+            };
+            match applied {
+                Ok(()) => return Ok(()),
                 Err(EngError::MemoryPlan(_)) if self.reclaim_one_idle_or_warm_for_pressure()? => {}
                 Err(err) => return Err(err),
             }
-        };
-        self.apply_progressive_growth_step_rolling_back(growth, saved_coordinator)
+        }
     }
 
     /// The turn credit sizing reserves for `slot`. A request that keeps `warm_idle` for adoption
@@ -6398,6 +6408,9 @@ mod tests {
         expert_resident_bytes: u64,
         expert_budget_enforcements: Vec<u64>,
         expert_budget_protected: Vec<u64>,
+        /// The index of the expert-budget enforcement that cannot be met, as a physical expert
+        /// owner with no room to migrate would answer.
+        fail_expert_enforce_at: Option<usize>,
         fail_progressive_growth: bool,
         stepper_prefill_piece_override: Option<usize>,
         prefix_store_active_override: Option<bool>,
@@ -6477,6 +6490,7 @@ mod tests {
                 expert_resident_bytes: 0,
                 expert_budget_enforcements: Vec::new(),
                 expert_budget_protected: Vec::new(),
+                fail_expert_enforce_at: None,
                 fail_progressive_growth: false,
                 stepper_prefill_piece_override: None,
                 prefix_store_active_override: None,
@@ -6813,8 +6827,14 @@ mod tests {
             target_bytes: u64,
             protected_commitments: u64,
         ) -> Result<u64> {
+            let call = self.expert_budget_enforcements.len();
             self.expert_budget_enforcements.push(target_bytes);
             self.expert_budget_protected.push(protected_commitments);
+            if self.fail_expert_enforce_at == Some(call) {
+                return Err(EngError::MemoryPlan(format!(
+                    "expert budget {target_bytes} B cannot be met"
+                )));
+            }
             let before = self.expert_resident_bytes;
             if before > target_bytes {
                 self.expert_resident_bytes = target_bytes;
@@ -8475,26 +8495,6 @@ mod tests {
     }
 
     #[test]
-    fn auto_mode_retains_warm_vram_below_watermark_and_reclaims_on_pressure_timeout_and_cancel() {
-        let tel = Arc::new(SessionParkTelemetry::default());
-        tel.set_policy(crate::family::session_park::SessionParkPolicy {
-            mode: Some(SessionParkMode::Auto),
-            low_watermark_pct: 70,
-            high_watermark_pct: 85,
-            idle_timeout_ms: 20,
-        });
-        let mut step = Fake::new(false);
-        step.parking_armed = true;
-        step.anchoring_armed = true;
-        step.telemetry = Some(Arc::clone(&tel));
-        let (mut engine, mut s1) =
-            PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine");
-        let cancel = AtomicBool::new(false);
-
-        // 1. SeedIdle in Auto mode keeps initial part warm without tearing down GPU buffers.
-        assert_eq!(tel.snapshot().park_seed_idle, 0);
-        assert!(engine.session_has_part(&s1));
-    #[test]
     fn a_warm_session_is_not_counted_twice_when_the_next_turn_is_sized_to_adopt_it() {
         let tel = Arc::new(SessionParkTelemetry::default());
         tel.set_policy(crate::family::session_park::SessionParkPolicy {
@@ -8573,6 +8573,82 @@ mod tests {
         assert!(after.outstanding_credits() <= s2.slot.inner.borrow().lease.cells());
     }
 
+    #[test]
+    fn a_growth_step_that_cannot_be_enforced_evicts_a_warm_session_before_refusing() {
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 20,
+        });
+        let mut step = fake_with_progressive_kv(262_144, false);
+        step.parking_armed = true;
+        step.anchoring_armed = true;
+        step.telemetry = Some(Arc::clone(&tel));
+        // Turn 0 grows to the 131,072-token rung (enforcement 0); the growth to the
+        // 262,144-token rung in turn 1 is enforcement 1, which the expert owner cannot meet.
+        step.fail_expert_enforce_at = Some(1);
+        let (mut engine, mut s1) =
+            PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine");
+        let cancel = AtomicBool::new(false);
+
+        // Turn 0: a 66,000-token prompt on the 131,072-token rung, then parked warm.
+        let prompt: Vec<u32> = (0..66_000).map(|i| (i % 7) + 1).collect();
+        engine
+            .reset_for_request(&mut s1, prompt.len() + 16, Some(4), true)
+            .expect("first turn");
+        engine.prefill(&mut s1, &prompt).expect("prefill");
+        let mut g1 = generation(2);
+        engine.decode(&mut s1, &mut g1).expect("decode");
+        let first_turn_history = engine.history(&s1).to_vec();
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park warm");
+        assert_eq!(engine.warm_idle.len(), 1);
+        assert_eq!(engine.step.expert_budget_enforcements.len(), 1);
+
+        // Turn 1 never adopts the warm entry, so prefill applies the placeholder's pending target
+        // beside the warm session: that needs the 262,144-token rung, whose expert budget cannot
+        // be enforced. The warm session gives its KV back and the turn runs on the
+        // 131,072-token rung instead of being refused.
+        let mut continuation = first_turn_history.clone();
+        continuation.extend_from_slice(&[3, 4]);
+        let mut s2 = engine.new_session().expect("s2");
+        engine
+            .reset_for_request(&mut s2, continuation.len() + 8, Some(4), true)
+            .expect("second turn sizing");
+        engine
+            .prefill(&mut s2, &continuation)
+            .expect("prefill after the warm session is evicted");
+        assert!(engine.warm_idle.is_empty());
+        assert_eq!(engine.step.expert_budget_enforcements.len(), 2);
+        let coord = engine.step.progressive_kv().expect("coordinator");
+        assert_eq!(coord.physical_tokens(), 131_072);
+        assert_eq!(coord.populated_tokens(), continuation.len());
+        assert!(coord.outstanding_credits() <= s2.slot.inner.borrow().lease.cells());
+    }
+
+    #[test]
+    fn auto_mode_retains_warm_vram_below_watermark_and_reclaims_on_pressure_timeout_and_cancel() {
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 20,
+        });
+        let mut step = Fake::new(false);
+        step.parking_armed = true;
+        step.anchoring_armed = true;
+        step.telemetry = Some(Arc::clone(&tel));
+        let (mut engine, mut s1) =
+            PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine");
+        let cancel = AtomicBool::new(false);
+
+        // 1. SeedIdle in Auto mode keeps initial part warm without tearing down GPU buffers.
+        assert_eq!(tel.snapshot().park_seed_idle, 0);
+        assert!(engine.session_has_part(&s1));
 
         // 2. Turn 1 (< 70% utilization): prefill 260 tokens, save TurnPreThink, decode 2, IdleTurnEnd.
         let mut t1_prompt: Vec<u32> = (0..260).map(|i| (i % 7) + 1).collect();
