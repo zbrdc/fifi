@@ -1085,18 +1085,13 @@ impl<S: WeightSource> NemotronStack<S> {
     }
 
     fn step_inner(&mut self, token: u32, head_mode: HeadMode) -> Result<Option<u32>, EngError> {
-        // Disk I/O measurement: read_bytes per token.
-        let io_before = std::fs::read_to_string("/proc/self/io")
-            .ok()
-            .and_then(|text| {
-                text.lines()
-                    .find(|l| l.starts_with("read_bytes:"))
-                    .and_then(|l| {
-                        l.split_whitespace()
-                            .nth(1)
-                            .and_then(|v| v.parse::<u64>().ok())
-                    })
-            });
+        let io_before = tracing::enabled!(
+            target: "fifi::family::nemotron::nemotron35::exec::stack",
+            tracing::Level::TRACE
+        )
+        .then(crate::family::kv_disk::read_proc_self_io_bytes)
+        .flatten()
+        .map(|(read, _)| read);
         if self.shared.hybrid.borrow().is_none() {
             let result = self.step_one(token, head_mode);
             self.resident_guard();
@@ -1112,19 +1107,20 @@ impl<S: WeightSource> NemotronStack<S> {
         result
     }
 
-    /// Prints the disk read delta for this token (the 16x test).
+    /// Emits the per-token block read delta only when `FIFI_TRACE` enables `TRACE` level.
     fn report_io(&self, before: Option<u64>) {
-        let after = before.and_then(|_| {
-            std::fs::read_to_string("/proc/self/io")
-                .ok()?
-                .lines()
-                .find(|l| l.starts_with("read_bytes:"))
-                .and_then(|l| l.split_whitespace().nth(1))
-                .and_then(|v| v.parse::<u64>().ok())
-        });
-        if let (Some(before), Some(after)) = (before, after) {
-            let delta_mb = (after - before) as f64 / 1048576.0;
-            eprintln!("io_read_mb {delta_mb:.0}");
+        let Some(before) = before else {
+            return;
+        };
+        if let Some((after, _)) = crate::family::kv_disk::read_proc_self_io_bytes() {
+            let delta_bytes = after.saturating_sub(before);
+            tracing::trace!(
+                target: "fifi::family::nemotron::nemotron35::exec::stack",
+                operation = "nemotron35_io",
+                read_bytes_delta = delta_bytes,
+                read_mib = delta_bytes as f64 / 1_048_576.0,
+                "nemotron35 step block I/O delta"
+            );
         }
     }
 
@@ -1134,11 +1130,14 @@ impl<S: WeightSource> NemotronStack<S> {
     /// resident and still upload as F32 every call).
     fn resident_guard(&mut self) {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-        if std::env::var_os("NEM35_RESIDENT_DENSE").is_some_and(|v| v == "1")
-            && !self.resident_guard_fired
         {
+            if self.resident_guard_fired {
+                return;
+            }
             self.resident_guard_fired = true;
-            if let StackProjector::Cuda(cuda) = &*self.shared.projector.borrow() {
+            if std::env::var_os("NEM35_RESIDENT_DENSE").is_some_and(|v| v == "1")
+                && let StackProjector::Cuda(cuda) = &*self.shared.projector.borrow()
+            {
                 let f8_count = cuda.resident_f8_count();
                 let f8_bytes = cuda.resident_f8_bytes();
                 let shared_count = cuda.resident_shared_count();
