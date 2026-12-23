@@ -1152,7 +1152,7 @@ pub(in crate::kernels::cuda) fn mamba_gated_norm_prefill_launch(
     checked(code, stage)
 }
 
-pub(in crate::kernels::cuda) const MAMBA_SSD_CHUNK: usize = 64;
+pub(crate) const MAMBA_SSD_CHUNK: usize = 64;
 pub(in crate::kernels::cuda) const MAMBA_SSD_MAX_CHUNKS: usize = 8;
 
 pub(in crate::kernels::cuda) struct MambaSsdPrefillRaw<'b> {
