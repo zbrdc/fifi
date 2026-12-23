@@ -1701,6 +1701,12 @@ impl<'a> LoopStep<'a> {
         let _ = ctx.is_integrated();
         let _ = ctx.device_attributes_cached();
         ctx.ensure_aux_lane()?;
+        let trained_ceiling_cells = trained_ceiling_cells.max(cache_rows);
+        let ceiling_cells = if cow_pool.as_ref().is_some_and(|p| !p.is_vmm()) && dormant.is_none() {
+            cow_cap_ceiling(cow_pool.as_ref(), trained_ceiling_cells)
+        } else {
+            cache_rows
+        };
         Ok(Self {
             accounting: crate::family::mem::accounting_report::AccountingSlot::new(),
             cow_accounting_signature: Cell::new(None),
@@ -1743,8 +1749,8 @@ impl<'a> LoopStep<'a> {
             ungated_moe_rule,
             spec,
             cache_rows,
-            ceiling_cells: cache_rows,
-            trained_ceiling_cells: trained_ceiling_cells.max(cache_rows),
+            ceiling_cells,
+            trained_ceiling_cells,
             funded_sessions: None,
             expert_generation: 0,
             cow_backing_generation,
@@ -2362,6 +2368,17 @@ impl<'a> LoopStep<'a> {
         &self,
         header: &crate::weights::GgufHeader,
     ) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
+        if self.cow_pool.as_ref().is_some_and(|p| !p.is_vmm()) && self.dormant.is_none() {
+            if let Some(pool) = &self.cow_pool {
+                eprintln!(
+                    "{}: progressive_kv bypassed (conventional GPU CoW pool owns {} usable blocks = {} physical tokens)",
+                    self.family,
+                    pool.pool_rc().borrow().usable_blocks(),
+                    pool.max_usable_cells(),
+                );
+            }
+            return Ok(None);
+        }
         let experts_per_layer = self.moe.as_ref().map_or(0, |(dims, _)| dims.experts);
         let cap = cow_cap_ceiling(self.cow_pool.as_ref(), self.trained_ceiling_cells);
         prog_kv::open_cuda_step_progressive_kv_from_env(

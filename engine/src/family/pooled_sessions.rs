@@ -914,6 +914,23 @@ pub(crate) struct PooledSessions<E: PartHost> {
     step: E,
 }
 
+/// Sizes `CellPool` from physical CoW slab capacity when a shared `PagedCowPool` owns global
+/// KV backing (`slab_backed_bytes > 0`), keeping non-CoW and unbacked pools bounded by `ceiling`.
+fn pooled_cell_pool_total(
+    ceiling: usize,
+    summary: &crate::family::mem::resource_ledger::PooledKvBackingSummary,
+) -> usize {
+    match *summary {
+        crate::family::mem::resource_ledger::PooledKvBackingSummary::PagedCowPool {
+            slab_backed_bytes,
+            usable_blocks,
+            block_tokens,
+            ..
+        } if slab_backed_bytes > 0 => usable_blocks.saturating_mul(block_tokens).max(ceiling),
+        _ => ceiling,
+    }
+}
+
 impl<E: PartHost> PooledSessions<E> {
     #[cfg(test)]
     pub(crate) fn step_supports_compact_scoring(&self) -> bool {
@@ -949,7 +966,7 @@ impl<E: PartHost> PooledSessions<E> {
         let max_pool_ceiling = step.trained_ceiling_cells().max(ceiling);
         let initial = INITIAL_CELLS.min(ceiling);
         let max_seqs = max_seqs.min(ceiling / initial.max(1));
-        let pool = CellPool::new(ceiling);
+        let pool = CellPool::new(pooled_cell_pool_total(ceiling, &step.kv_backing_summary()));
         let base_pool_total = pool.total();
         let park_telemetry = step
             .session_park_telemetry()
@@ -1494,8 +1511,10 @@ impl<E: PartHost> PooledSessions<E> {
         if step.new_physical_tokens > self.pool.total() {
             let extra = step.new_physical_tokens - self.pool.total();
             self.pool.grow_total(extra);
-            self.ceiling = self.pool.total().min(self.max_pool_ceiling);
         }
+        self.ceiling = self
+            .ceiling
+            .max(step.new_physical_tokens.min(self.max_pool_ceiling));
         self.moe_calm_since.set(None);
         self.sync_allocated_cells();
         Ok(())
@@ -12684,6 +12703,58 @@ mod tests {
             "CoW-only reclaim must not over-evict warm_idle due to logical pool.free()==0 or pressure_gate"
         );
         drop(active_lease);
+    }
+
+    #[test]
+    fn pooled_cell_pool_total_uses_backed_cow_slab_capacity() {
+        use crate::family::mem::resource_ledger::PooledKvBackingSummary;
+
+        let linear = PooledKvBackingSummary::LinearPerPart {
+            fixed_bytes_per_part: 64,
+            bytes_per_cell: 1024,
+        };
+        assert_eq!(pooled_cell_pool_total(32_768, &linear), 32_768);
+
+        let cow_unbacked = PooledKvBackingSummary::PagedCowPool {
+            fixed_bytes_per_part: 64,
+            bytes_per_block: 1024,
+            block_tokens: 128,
+            slab_backed_bytes: 0,
+            usable_blocks: 1024,
+            in_use_blocks: 0,
+            shared_blocks: 0,
+            logical_ref_blocks: 0,
+            evictable_blocks: 0,
+            pending_unpin_blocks: 0,
+            reserved_private_blocks: 0,
+            transient_cow_blocks: 0,
+            active_owner_blocks: None,
+            dormant_owner_blocks: None,
+            owner_live_blocks: None,
+            cache_only_blocks: None,
+        };
+        assert_eq!(pooled_cell_pool_total(32_768, &cow_unbacked), 32_768);
+
+        let cow_backed = PooledKvBackingSummary::PagedCowPool {
+            fixed_bytes_per_part: 64,
+            bytes_per_block: 1_392_640,
+            block_tokens: 128,
+            slab_backed_bytes: 1_427_406_848,
+            usable_blocks: 1024,
+            in_use_blocks: 193,
+            shared_blocks: 189,
+            logical_ref_blocks: 760,
+            evictable_blocks: 0,
+            pending_unpin_blocks: 0,
+            reserved_private_blocks: 0,
+            transient_cow_blocks: 0,
+            active_owner_blocks: None,
+            dormant_owner_blocks: None,
+            owner_live_blocks: None,
+            cache_only_blocks: None,
+        };
+        assert_eq!(pooled_cell_pool_total(32_768, &cow_backed), 131_072);
+        assert_eq!(pooled_cell_pool_total(262_144, &cow_backed), 262_144);
     }
 
     #[test]
