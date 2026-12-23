@@ -421,12 +421,21 @@ fn activate_moe_q8_matches_unfused_activate_plus_quantize_bit_exact() {
         ctx.gguf_moe_phase(&stream, &call_fused, GgufMoePhase::ActivateQ8)
             .expect("fused activate_q8");
         stream.synchronize().expect("sync");
-        let got = testkit::read_bytes(&ctx, &sc_fused, prod_elems * 4 + q8_bytes);
+        let got = testkit::read_bytes(&ctx, &sc_fused, sc_bytes);
         let want = testkit::read_bytes(&ctx, &q8_ref, q8_bytes);
+        assert_eq!(
+            &got[..prod_elems * 4],
+            floats(&products_host).as_slice(),
+            "products clobbered middle={middle} device_picks={device_picks}"
+        );
         assert_eq!(
             &got[prod_elems * 4..prod_elems * 4 + q8_bytes],
             &want[..],
             "activate_moe_q8 mismatch middle={middle} device_picks={device_picks}"
+        );
+        assert!(
+            got[prod_elems * 4 + q8_bytes..].iter().all(|&b| b == 0xc3),
+            "tail bytes clobbered middle={middle} device_picks={device_picks}"
         );
     }
 }

@@ -93,9 +93,10 @@ impl CudaContext {
     }
 
     /// The q8_1 schedule of a checked `call`: the expert input quantized into the down rows,
-    /// the gate and up products of every pick into the start of the scratch, the activation,
-    /// the middle rows quantized into the dead products, the down products into the down rows,
-    /// and the weighted sum.
+    /// the gate and up products of every pick into the start of the scratch, the activation
+    /// (fused into `middles` via `ActivateQ8` when the padded `block_q8_1` rows fit inside the
+    /// `f32` `middles` region; otherwise `Activate` followed by `quantize_q8_1` into the dead
+    /// `products`), the down products into the down rows, and the weighted sum.
     ///
     /// Supports both device-routed resident stacks (`GgufMoePicks::Device` + `Stacks`) and
     /// host-routed resident/cached/streamed experts (`GgufMoePicks::Host` + `Stacks` or

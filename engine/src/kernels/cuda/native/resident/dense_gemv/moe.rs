@@ -4,7 +4,7 @@ use std::ffi::{c_int, c_void};
 use std::mem::{offset_of, size_of};
 
 use super::{DenseDtype, GEMV_MAX_COLS, GEMV_MAX_ROWS, GemvDims, typed_gemv_need};
-use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, checked};
+use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, checked, invalid_argument};
 
 pub(crate) const MAX_GGUF_MOE_PICKS: usize = 8;
 
@@ -213,7 +213,12 @@ pub(in crate::kernels::cuda) fn launch_gguf_moe_phase(
     let bits = match phase {
         GgufMoePhase::Activate => GgufMoeSchedule::ACTIVATE_ONLY,
         GgufMoePhase::ActivateQ8 => {
-            let padded = (call.shape.middle + 511) & !511;
+            let padded = call
+                .shape
+                .middle
+                .checked_add(511)
+                .ok_or_else(invalid_argument)?
+                & !511;
             let row_q8 = (padded / 32).checked_mul(36).ok_or_else(invalid_argument)?;
             let row_f32 = call
                 .shape
