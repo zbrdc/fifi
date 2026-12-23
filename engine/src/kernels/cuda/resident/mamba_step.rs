@@ -15,16 +15,28 @@
 use crate::EngError;
 use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
 use crate::kernels::cuda::native::resident::mamba_step::{
-    MambaConv1dPrefillRaw, MambaConv1dRaw, MambaGatedNormPrefillRaw, MambaGatedNormRaw,
-    MambaResidualRaw, MambaSsmPrefillRaw, MambaSsmRaw, mamba_conv1d_prefill_launch,
-    mamba_conv1d_step_fast_launch, mamba_conv1d_step_launch, mamba_gated_norm_fast_launch,
-    mamba_gated_norm_launch, mamba_gated_norm_prefill_launch, mamba_residual_fast_launch,
-    mamba_residual_launch, mamba_ssm_prefill_launch, mamba_ssm_step_fast_launch,
+    MAMBA_SSD_CHUNK, MAMBA_SSD_MAX_CHUNKS, MambaConv1dPrefillRaw, MambaConv1dRaw,
+    MambaGatedNormPrefillRaw, MambaGatedNormRaw, MambaResidualRaw, MambaSsdPrefillRaw,
+    MambaSsmPrefillRaw, MambaSsmRaw, mamba_conv1d_prefill_launch, mamba_conv1d_step_fast_launch,
+    mamba_conv1d_step_launch, mamba_gated_norm_fast_launch, mamba_gated_norm_launch,
+    mamba_gated_norm_prefill_launch, mamba_residual_fast_launch, mamba_residual_launch,
+    mamba_ssd_prefill_launch, mamba_ssm_prefill_launch, mamba_ssm_step_fast_launch,
     mamba_ssm_step_launch,
 };
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
 const FLOAT: usize = size_of::<f32>();
+
+/// Bounded `(s_scratch_bytes, g_scratch_bytes)` required by [`CudaContext::mamba_ssd_prefill`]
+/// for any `n_rows >= 1`. Both sizes are multiples of 16 bytes.
+pub(crate) fn mamba_ssd_scratch_bytes(num_heads: usize, state_size: usize) -> Option<(usize, usize)> {
+    let g_bytes = MAMBA_SSD_MAX_CHUNKS
+        .checked_mul(num_heads)?
+        .checked_mul(MAMBA_SSD_CHUNK)?
+        .checked_mul(FLOAT)?;
+    let s_bytes = g_bytes.checked_mul(state_size)?;
+    Some((s_bytes, g_bytes))
+}
 
 pub(crate) struct MambaConv1dCall<'b> {
     pub(crate) conv_state: DeviceRange<'b>,
@@ -822,6 +834,147 @@ impl CudaContext {
         };
         self.launch_on(stream, move |raw_stream| {
             mamba_gated_norm_prefill_launch(raw_stream, &raw)
+        })
+    }
+
+    /// Chunked TF32 Tensor Core Mamba-2 SSD prefill (`arXiv:2405.21060`, `sm_80+`).
+    ///
+    /// Mirrors every alignment, non-overlap, geometry, and compute-capability check of
+    /// `inference_cuda_mamba_ssd_prefill_launch` before calling `launch_on`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mamba_ssd_prefill(
+        &self,
+        stream: &DeviceStream,
+        ssm_state: DeviceRange<'_>,
+        conv_out: DeviceRange<'_>,
+        proj: DeviceRange<'_>,
+        dt_bias: DeviceRange<'_>,
+        a_log: DeviceRange<'_>,
+        d: DeviceRange<'_>,
+        out: DeviceRange<'_>,
+        s_scratch: DeviceRange<'_>,
+        g_scratch: DeviceRange<'_>,
+        nonfinite: DeviceRange<'_>,
+        n_rows: usize,
+        num_heads: usize,
+        head_dim: usize,
+        state_size: usize,
+        n_groups: usize,
+        conv_dim: usize,
+        proj_dim: usize,
+        time_step_min: f32,
+        fuse_gate: bool,
+    ) -> Result<(), EngError> {
+        self.ensure_usable()?;
+        if n_rows == 0
+            || num_heads == 0
+            || num_heads > 65535
+            || head_dim != MAMBA_SSD_CHUNK
+            || n_groups == 0
+            || (state_size != 128 && state_size != 256)
+            || !num_heads.is_multiple_of(n_groups)
+            || !time_step_min.is_finite()
+            || time_step_min < 0.0
+        {
+            return Err(bad("invalid ssd_prefill geometry or parameters"));
+        }
+        if self.device_attributes_cached()?.compute_capability.0 < 8 {
+            return Err(bad("ssd_prefill requires Ampere or newer (sm_80+)"));
+        }
+        let inner_size = num_heads
+            .checked_mul(head_dim)
+            .ok_or_else(|| bad("ssd_prefill inner_size overflow"))?;
+        let grouped = n_groups
+            .checked_mul(state_size)
+            .ok_or_else(|| bad("ssd_prefill grouped state overflow"))?;
+        let min_conv_dim = grouped
+            .checked_mul(2)
+            .and_then(|g2| inner_size.checked_add(g2))
+            .ok_or_else(|| bad("ssd_prefill min_conv_dim overflow"))?;
+        if conv_dim < min_conv_dim
+            || !inner_size.is_multiple_of(4)
+            || !conv_dim.is_multiple_of(4)
+            || inner_size > proj_dim
+            || conv_dim > proj_dim - inner_size
+            || num_heads > proj_dim - inner_size - conv_dim
+        {
+            return Err(bad("invalid ssd_prefill strides or alignment"));
+        }
+        let state_bytes = inner_size
+            .checked_mul(state_size)
+            .and_then(|n| n.checked_mul(FLOAT))
+            .ok_or_else(|| bad("ssd_prefill ssm_state byte size overflow"))?;
+        let conv_bytes = n_rows
+            .checked_mul(conv_dim)
+            .and_then(|n| n.checked_mul(FLOAT))
+            .ok_or_else(|| bad("ssd_prefill conv_out byte size overflow"))?;
+        let proj_bytes = n_rows
+            .checked_mul(proj_dim)
+            .and_then(|n| n.checked_mul(FLOAT))
+            .ok_or_else(|| bad("ssd_prefill proj byte size overflow"))?;
+        let out_bytes = n_rows
+            .checked_mul(inner_size)
+            .and_then(|n| n.checked_mul(FLOAT))
+            .ok_or_else(|| bad("ssd_prefill out byte size overflow"))?;
+        let head_bytes = num_heads
+            .checked_mul(FLOAT)
+            .ok_or_else(|| bad("ssd_prefill head byte size overflow"))?;
+        let (s_scr_bytes, g_scr_bytes) = mamba_ssd_scratch_bytes(num_heads, state_size)
+            .ok_or_else(|| bad("ssd_prefill scratch byte size overflow"))?;
+        require_fit("ssm_state", &ssm_state, state_bytes, 16)?;
+        require_fit("conv_out", &conv_out, conv_bytes, 16)?;
+        require_fit("proj", &proj, proj_bytes, FLOAT)?;
+        require_fit("dt_bias", &dt_bias, head_bytes, FLOAT)?;
+        require_fit("a_log", &a_log, head_bytes, FLOAT)?;
+        require_fit("d", &d, head_bytes, FLOAT)?;
+        require_fit("out", &out, out_bytes, FLOAT)?;
+        require_fit("s_scratch", &s_scratch, s_scr_bytes, 16)?;
+        require_fit("g_scratch", &g_scratch, g_scr_bytes, 16)?;
+        require_fit("nonfinite", &nonfinite, FLOAT, FLOAT)?;
+        let st = Claim::of("ssm_state", &ssm_state, state_bytes);
+        let co = Claim::of("conv_out", &conv_out, conv_bytes);
+        let pr = Claim::of("proj", &proj, proj_bytes);
+        let db = Claim::of("dt_bias", &dt_bias, head_bytes);
+        let al = Claim::of("a_log", &a_log, head_bytes);
+        let dv = Claim::of("d", &d, head_bytes);
+        let out_c = Claim::of("out", &out, out_bytes);
+        let ss = Claim::of("s_scratch", &s_scratch, s_scr_bytes);
+        let gs = Claim::of("g_scratch", &g_scratch, g_scr_bytes);
+        let nf = Claim::of("nonfinite", &nonfinite, FLOAT);
+        for other in [&out_c, &co, &pr, &db, &al, &dv, &ss, &gs, &nf] {
+            require_apart(&st, other)?;
+        }
+        require_apart(&ss, &gs)?;
+        for other in [&out_c, &co, &pr, &db, &al, &dv, &nf] {
+            require_apart(&ss, other)?;
+            require_apart(&gs, other)?;
+        }
+        for other in [&co, &pr, &nf] {
+            require_apart(&out_c, other)?;
+        }
+        let raw = MambaSsdPrefillRaw {
+            ssm_state: self.raw_range(&ssm_state)?,
+            conv_out: self.raw_range(&conv_out)?,
+            proj: self.raw_range(&proj)?,
+            dt_bias: self.raw_range(&dt_bias)?,
+            a_log: self.raw_range(&a_log)?,
+            d: self.raw_range(&d)?,
+            out: self.raw_range(&out)?,
+            s_scratch: self.raw_range(&s_scratch)?,
+            g_scratch: self.raw_range(&g_scratch)?,
+            nonfinite: self.raw_range(&nonfinite)?,
+            n_rows,
+            num_heads,
+            head_dim,
+            state_size,
+            n_groups,
+            conv_dim,
+            proj_dim,
+            time_step_min,
+            fuse_gate,
+        };
+        self.launch_on(stream, move |raw_stream| {
+            mamba_ssd_prefill_launch(raw_stream, &raw)
         })
     }
 }
@@ -2286,5 +2439,273 @@ mod tests {
         println!(
             "mamba_prefill_cascade3 (23 distinct layers, n={n_rows}): {prefill_ms:.3} ms ({us_per_tok:.2} us/tok, {tok_per_s:.0} tok/s)"
         );
+
+        let (s_scr_bytes, g_scr_bytes) = mamba_ssd_scratch_bytes(num_heads, state_size).unwrap();
+        let s_scr = testkit::upload_f32(&ctx, &vec![0.0; s_scr_bytes / 4]);
+        let g_scr = testkit::upload_f32(&ctx, &vec![0.0; g_scr_bytes / 4]);
+        let run_ssd = || {
+            for l in 0..layers {
+                ctx.mamba_conv1d_prefill(
+                    &stream,
+                    cs_bufs[l].range(0, conv_dim * conv_kernel * 4).unwrap(),
+                    proj_buf.range(0, n_rows * proj_dim * 4).unwrap(),
+                    cw_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
+                    cb_buf.range(0, conv_dim * 4).unwrap(),
+                    conv_all.range(0, n_rows * conv_dim * 4).unwrap(),
+                    nf_buf.range(0, 4).unwrap(),
+                    n_rows,
+                    conv_dim,
+                    conv_kernel,
+                    inner,
+                    proj_dim,
+                )
+                .unwrap();
+                ctx.mamba_ssd_prefill(
+                    &stream,
+                    ss_bufs[l].range(0, inner * state_size * 4).unwrap(),
+                    conv_all.range(0, n_rows * conv_dim * 4).unwrap(),
+                    proj_buf.range(0, n_rows * proj_dim * 4).unwrap(),
+                    dtb_buf.range(0, num_heads * 4).unwrap(),
+                    al_buf.range(0, num_heads * 4).unwrap(),
+                    d_buf.range(0, num_heads * 4).unwrap(),
+                    scan_all.range(0, n_rows * inner * 4).unwrap(),
+                    s_scr.range(0, s_scr_bytes).unwrap(),
+                    g_scr.range(0, g_scr_bytes).unwrap(),
+                    nf_buf.range(0, 4).unwrap(),
+                    n_rows,
+                    num_heads,
+                    head_dim,
+                    state_size,
+                    n_groups,
+                    conv_dim,
+                    proj_dim,
+                    time_step_min,
+                    true,
+                )
+                .unwrap();
+                ctx.mamba_gated_norm_prefill(
+                    &stream,
+                    scan_all.range(0, n_rows * inner * 4).unwrap(),
+                    None,
+                    nw_buf.range(0, inner * 4).unwrap(),
+                    norm_all.range(0, n_rows * inner * 4).unwrap(),
+                    nf_buf.range(0, 4).unwrap(),
+                    n_rows,
+                    inner,
+                    group_size,
+                    proj_dim,
+                    eps,
+                )
+                .unwrap();
+            }
+        };
+        for _ in 0..2 {
+            run_ssd();
+        }
+        stream.synchronize().unwrap();
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            run_ssd();
+        }
+        stream.synchronize().unwrap();
+        let ssd_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
+        let ssd_us_per_tok = ssd_ms * 1e3 / n_rows as f64;
+        let ssd_tok_per_s = n_rows as f64 / (ssd_ms / 1e3);
+        println!(
+            "mamba_ssd_prefill_cascade3 (23 distinct layers, n={n_rows}): {ssd_ms:.3} ms ({ssd_us_per_tok:.2} us/tok, {ssd_tok_per_s:.0} tok/s) speedup_vs_grp_shared={:.2}x",
+            prefill_ms / ssd_ms
+        );
+    }
+
+    #[test]
+    fn mamba_ssd_prefill_matches_step_fast_and_handles_tails() {
+        const NAME: &str = "mamba_ssd_prefill_matches_step_fast_and_handles_tails";
+        if !testkit::device_present(NAME) {
+            return;
+        }
+        let ctx = CudaContext::new().expect("context");
+        if ctx.device_attributes_cached().unwrap().compute_capability.0 < 8 {
+            return;
+        }
+        let stream = ctx.stream().expect("stream");
+        let metrics = |a: &[f32], b: &[f32]| -> (f32, f32) {
+            let mut max_abs = 0.0f32;
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                let d = (x - y).abs();
+                if d > max_abs {
+                    max_abs = d;
+                }
+                let df = f64::from(x) - f64::from(y);
+                num += df * df;
+                den += f64::from(x) * f64::from(x);
+            }
+            let rel_l2 = if den > 0.0 { (num / den).sqrt() as f32 } else { 0.0 };
+            (max_abs, rel_l2)
+        };
+        let conv_kernel = 4usize;
+        let time_step_min = 0.001f32;
+        let eps = 1e-5f32;
+        let configs = [
+            (64usize, 128usize, true),
+            (97usize, 128usize, false),
+            (576usize, 128usize, true), // spans 9 chunks => exercises 8+1 batching loop!
+            (97usize, 256usize, true),
+        ];
+        for (ci, &(n_rows, state_size, fuse_gate)) in configs.iter().enumerate() {
+            let num_heads = 8usize;
+            let head_dim = 64usize;
+            let n_groups = 2usize;
+            let inner = num_heads * head_dim; // 512
+            let grouped = n_groups * state_size;
+            let conv_dim = inner + 2 * grouped;
+            let proj_dim = inner + conv_dim + num_heads;
+            let group_size = inner / n_groups;
+
+            let mut rng = Rng::new(0x55D0_0001 + ci as u64);
+            let cs_init = draw(&mut rng, conv_dim * conv_kernel, 0.15);
+            let ss_init = draw(&mut rng, inner * state_size, 0.05);
+            let proj = draw(&mut rng, n_rows * proj_dim, 0.15);
+            let cw = draw(&mut rng, conv_dim * conv_kernel, 0.15);
+            let cb = draw(&mut rng, conv_dim, 0.05);
+            let dtb = draw(&mut rng, num_heads, 0.1);
+            let al = draw(&mut rng, num_heads, 0.3);
+            let dv = draw(&mut rng, num_heads, 0.2);
+            let nw = draw(&mut rng, inner, 0.3);
+
+            let proj_buf = testkit::upload_f32(&ctx, &proj);
+            let cw_buf = testkit::upload_f32(&ctx, &cw);
+            let cb_buf = testkit::upload_f32(&ctx, &cb);
+            let dtb_buf = testkit::upload_f32(&ctx, &dtb);
+            let al_buf = testkit::upload_f32(&ctx, &al);
+            let d_buf = testkit::upload_f32(&ctx, &dv);
+            let nw_buf = testkit::upload_f32(&ctx, &nw);
+            let nf_buf = testkit::upload_f32(&ctx, &[0.0]);
+
+            // Sequential FP32 oracle via mamba_conv1d_prefill + mamba_ssm_prefill (exact FP32).
+            let cs_ref = testkit::upload_f32(&ctx, &cs_init);
+            let ss_ref = testkit::upload_f32(&ctx, &ss_init);
+            let conv_all = testkit::upload_f32(&ctx, &vec![0.0; n_rows * conv_dim]);
+            let scan_ref = testkit::upload_f32(&ctx, &vec![0.0; n_rows * inner]);
+            let norm_ref = testkit::upload_f32(&ctx, &vec![0.0; n_rows * inner]);
+            ctx.mamba_conv1d_prefill(
+                &stream,
+                cs_ref.range(0, conv_dim * conv_kernel * 4).unwrap(),
+                proj_buf.range(0, n_rows * proj_dim * 4).unwrap(),
+                cw_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
+                cb_buf.range(0, conv_dim * 4).unwrap(),
+                conv_all.range(0, n_rows * conv_dim * 4).unwrap(),
+                nf_buf.range(0, 4).unwrap(),
+                n_rows,
+                conv_dim,
+                conv_kernel,
+                inner,
+                proj_dim,
+            )
+            .unwrap();
+            ctx.mamba_ssm_prefill(
+                &stream,
+                ss_ref.range(0, inner * state_size * 4).unwrap(),
+                conv_all.range(0, n_rows * conv_dim * 4).unwrap(),
+                proj_buf.range(0, n_rows * proj_dim * 4).unwrap(),
+                dtb_buf.range(0, num_heads * 4).unwrap(),
+                al_buf.range(0, num_heads * 4).unwrap(),
+                d_buf.range(0, num_heads * 4).unwrap(),
+                scan_ref.range(0, n_rows * inner * 4).unwrap(),
+                nf_buf.range(0, 4).unwrap(),
+                n_rows,
+                num_heads,
+                head_dim,
+                state_size,
+                n_groups,
+                conv_dim,
+                proj_dim,
+                time_step_min,
+                fuse_gate,
+            )
+            .unwrap();
+            let proj_opt = (!fuse_gate).then(|| proj_buf.range(0, n_rows * proj_dim * 4).unwrap());
+            ctx.mamba_gated_norm_prefill(
+                &stream,
+                scan_ref.range(0, n_rows * inner * 4).unwrap(),
+                proj_opt,
+                nw_buf.range(0, inner * 4).unwrap(),
+                norm_ref.range(0, n_rows * inner * 4).unwrap(),
+                nf_buf.range(0, 4).unwrap(),
+                n_rows,
+                inner,
+                group_size,
+                proj_dim,
+                eps,
+            )
+            .unwrap();
+
+            // TF32 Tensor Core SSD path on the exact same conv_all & initial state.
+            let ss_ssd = testkit::upload_f32(&ctx, &ss_init);
+            let scan_ssd = testkit::upload_f32(&ctx, &vec![0.0; n_rows * inner]);
+            let norm_ssd = testkit::upload_f32(&ctx, &vec![0.0; n_rows * inner]);
+            let (s_scr_bytes, g_scr_bytes) = mamba_ssd_scratch_bytes(num_heads, state_size).unwrap();
+            let s_scr = testkit::upload_f32(&ctx, &vec![0.0; s_scr_bytes / 4]);
+            let g_scr = testkit::upload_f32(&ctx, &vec![0.0; g_scr_bytes / 4]);
+            ctx.mamba_ssd_prefill(
+                &stream,
+                ss_ssd.range(0, inner * state_size * 4).unwrap(),
+                conv_all.range(0, n_rows * conv_dim * 4).unwrap(),
+                proj_buf.range(0, n_rows * proj_dim * 4).unwrap(),
+                dtb_buf.range(0, num_heads * 4).unwrap(),
+                al_buf.range(0, num_heads * 4).unwrap(),
+                d_buf.range(0, num_heads * 4).unwrap(),
+                scan_ssd.range(0, n_rows * inner * 4).unwrap(),
+                s_scr.range(0, s_scr_bytes).unwrap(),
+                g_scr.range(0, g_scr_bytes).unwrap(),
+                nf_buf.range(0, 4).unwrap(),
+                n_rows,
+                num_heads,
+                head_dim,
+                state_size,
+                n_groups,
+                conv_dim,
+                proj_dim,
+                time_step_min,
+                fuse_gate,
+            )
+            .unwrap();
+            let proj_opt2 = (!fuse_gate).then(|| proj_buf.range(0, n_rows * proj_dim * 4).unwrap());
+            ctx.mamba_gated_norm_prefill(
+                &stream,
+                scan_ssd.range(0, n_rows * inner * 4).unwrap(),
+                proj_opt2,
+                nw_buf.range(0, inner * 4).unwrap(),
+                norm_ssd.range(0, n_rows * inner * 4).unwrap(),
+                nf_buf.range(0, 4).unwrap(),
+                n_rows,
+                inner,
+                group_size,
+                proj_dim,
+                eps,
+            )
+            .unwrap();
+            stream.synchronize().unwrap();
+
+            assert_eq!(read_u32(&ctx, &nf_buf), 0, "n={n_rows} S={state_size} fg={fuse_gate}");
+            let (ss_max, ss_rel) = metrics(
+                &testkit::floats(&testkit::read_bytes(&ctx, &ss_ref, inner * state_size * 4)),
+                &testkit::floats(&testkit::read_bytes(&ctx, &ss_ssd, inner * state_size * 4)),
+            );
+            let (y_max, y_rel) = metrics(
+                &testkit::floats(&testkit::read_bytes(&ctx, &norm_ref, n_rows * inner * 4)),
+                &testkit::floats(&testkit::read_bytes(&ctx, &norm_ssd, n_rows * inner * 4)),
+            );
+            assert!(
+                ss_rel <= 5e-3,
+                "n={n_rows} S={state_size} fg={fuse_gate} ssm_state rel_l2={ss_rel} max_abs={ss_max}"
+            );
+            assert!(
+                y_rel <= 5e-3,
+                "n={n_rows} S={state_size} fg={fuse_gate} normed rel_l2={y_rel} max_abs={y_max}"
+            );
+        }
+        testkit::record_gpu_passed(NAME);
     }
 }

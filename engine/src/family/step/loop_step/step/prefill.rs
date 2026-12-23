@@ -628,6 +628,7 @@ impl Model for LoopStep<'_> {
             normed: StepRows::both(&self.rows.core.read_q8, &self.rows.core.read),
             out: &self.rows.core.mix_out,
             nonfinite: self.params_word(OFFSET_STATUS)?,
+            ssd_scratch: self.mamba_ssd.as_ref(),
         };
         crate::family::step::mamba::mix_cuda(&io, &resolved, &rows, state, n)
     }

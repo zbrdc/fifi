@@ -169,6 +169,7 @@ pub(crate) struct LoopStep<'a> {
     /// shared step-scoped nonfinite word, cleared once per step by `step_begin`).
     mamba_dims: Option<mamba::MambaDims>,
     mamba_scan: Option<DeviceBuffer>,
+    mamba_ssd: Option<DeviceBuffer>,
     /// Optional sigmoid routing rule for `Forward::RoutedUngated` 2-matrix ReLU² MoE layers.
     ungated_moe_rule: Option<moe::SigmoidRule>,
     spec: StepPlanSpec,
@@ -1675,6 +1676,26 @@ impl<'a> LoopStep<'a> {
                 ctx.upload(&le_f32(&vec![0.0; elems]))
             })
             .transpose()?;
+        let mamba_ssd = if let Some(d) = mamba_dims
+            && prefill_rows >= 64
+            && d.head_dim == 64
+            && (d.state_size == 128 || d.state_size == 256)
+            && ctx
+                .device_attributes_cached()
+                .is_ok_and(|a| a.compute_capability.0 >= 8)
+            && let Some((s_bytes, g_bytes)) =
+                crate::kernels::cuda::resident::mamba_step::mamba_ssd_scratch_bytes(
+                    d.num_heads,
+                    d.state_size,
+                )
+        {
+            let total_bytes = s_bytes.checked_add(g_bytes).ok_or_else(|| {
+                EngError::MemoryPlan(format!("{family}: mamba_ssd scratch size overflow"))
+            })?;
+            Some(ctx.upload(&vec![0u8; total_bytes])?)
+        } else {
+            None
+        };
         let kv_transform = spec.kv_transform;
         let eligible = !q8_kv
             && !state.has_quantized_visit()
@@ -1737,6 +1758,7 @@ impl<'a> LoopStep<'a> {
             moe,
             mamba_dims,
             mamba_scan,
+            mamba_ssd,
             ungated_moe_rule,
             spec,
             cache_rows,

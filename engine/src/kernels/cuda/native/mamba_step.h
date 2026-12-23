@@ -179,6 +179,35 @@ int inference_cuda_mamba_gated_norm_prefill_launch(
     size_t n_rows, size_t inner_size, size_t group_size, size_t proj_dim,
     float eps, int apply_gate,
     void *stream, int *out_stage);
+
+/* Chunked TF32 Tensor Core Mamba-2 SSD prefill (arXiv:2405.21060, sm_80+).
+ *
+ * Requires head_dim == 64, state_size in {128, 256}, n_rows >= 1,
+ * inner_size % 4 == 0, conv_dim % 4 == 0, and 16-byte aligned ssm_state,
+ * conv_out, s_scratch, and g_scratch. Processes chunks of Q=64 rows in
+ * batches of up to 8 chunks (512 rows), so scratch sizes are strictly bounded
+ * for arbitrary n_rows:
+ *   s_scratch: 8 * num_heads * 64 * state_size * sizeof(float) bytes
+ *   g_scratch: 8 * num_heads * 64 * sizeof(float) bytes
+ *
+ * Returns INFERENCE_CUDA_INVALID_ARGUMENT on pre-Ampere devices (< sm_80) or
+ * invalid alignment/bounds/aliasing without launching. */
+int inference_cuda_mamba_ssd_prefill_launch(
+    float *ssm_state, size_t ssm_state_bytes,
+    const float *conv_out, size_t conv_out_bytes,
+    const float *proj, size_t proj_bytes,
+    const float *dt_bias, size_t dt_bias_bytes,
+    const float *a_log, size_t a_log_bytes,
+    const float *d, size_t d_bytes,
+    float *out, size_t out_bytes,
+    float *s_scratch, size_t s_scratch_bytes,
+    float *g_scratch, size_t g_scratch_bytes,
+    unsigned int *nonfinite,
+    size_t n_rows, size_t num_heads, size_t head_dim,
+    size_t state_size, size_t n_groups,
+    size_t conv_dim, size_t proj_dim,
+    float time_step_min, int fuse_gate,
+    void *stream, int *out_stage);
 }
 
 #endif /* INFERENCE_CUDA_MAMBA_STEP_H */

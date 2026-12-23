@@ -254,6 +254,40 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+
+    #[link_name = "inference_cuda_mamba_ssd_prefill_launch"]
+    fn mamba_ssd_prefill_raw(
+        ssm_state: *mut c_float,
+        ssm_state_bytes: usize,
+        conv_out: *const c_float,
+        conv_out_bytes: usize,
+        proj: *const c_float,
+        proj_bytes: usize,
+        dt_bias: *const c_float,
+        dt_bias_bytes: usize,
+        a_log: *const c_float,
+        a_log_bytes: usize,
+        d: *const c_float,
+        d_bytes: usize,
+        out: *mut c_float,
+        out_bytes: usize,
+        s_scratch: *mut c_float,
+        s_scratch_bytes: usize,
+        g_scratch: *mut c_float,
+        g_scratch_bytes: usize,
+        nonfinite: *mut c_uint,
+        n_rows: usize,
+        num_heads: usize,
+        head_dim: usize,
+        state_size: usize,
+        n_groups: usize,
+        conv_dim: usize,
+        proj_dim: usize,
+        time_step_min: c_float,
+        fuse_gate: c_int,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
 }
 
 pub(in crate::kernels::cuda) struct MambaConv1dRaw<'a> {
@@ -1111,6 +1145,184 @@ pub(in crate::kernels::cuda) fn mamba_gated_norm_prefill_launch(
             call.proj_dim,
             call.eps,
             c_int::from(apply_gate),
+            stream.as_ptr(),
+            &mut stage,
+        )
+    };
+    checked(code, stage)
+}
+
+pub(in crate::kernels::cuda) const MAMBA_SSD_CHUNK: usize = 64;
+pub(in crate::kernels::cuda) const MAMBA_SSD_MAX_CHUNKS: usize = 8;
+
+pub(in crate::kernels::cuda) struct MambaSsdPrefillRaw<'b> {
+    pub(in crate::kernels::cuda) ssm_state: RawRange<'b>,
+    pub(in crate::kernels::cuda) conv_out: RawRange<'b>,
+    pub(in crate::kernels::cuda) proj: RawRange<'b>,
+    pub(in crate::kernels::cuda) dt_bias: RawRange<'b>,
+    pub(in crate::kernels::cuda) a_log: RawRange<'b>,
+    pub(in crate::kernels::cuda) d: RawRange<'b>,
+    pub(in crate::kernels::cuda) out: RawRange<'b>,
+    pub(in crate::kernels::cuda) s_scratch: RawRange<'b>,
+    pub(in crate::kernels::cuda) g_scratch: RawRange<'b>,
+    pub(in crate::kernels::cuda) nonfinite: RawRange<'b>,
+    pub(in crate::kernels::cuda) n_rows: usize,
+    pub(in crate::kernels::cuda) num_heads: usize,
+    pub(in crate::kernels::cuda) head_dim: usize,
+    pub(in crate::kernels::cuda) state_size: usize,
+    pub(in crate::kernels::cuda) n_groups: usize,
+    pub(in crate::kernels::cuda) conv_dim: usize,
+    pub(in crate::kernels::cuda) proj_dim: usize,
+    pub(in crate::kernels::cuda) time_step_min: f32,
+    pub(in crate::kernels::cuda) fuse_gate: bool,
+}
+
+pub(in crate::kernels::cuda) fn mamba_ssd_prefill_launch(
+    stream: &RawStream,
+    call: &MambaSsdPrefillRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    if call.n_rows == 0
+        || call.num_heads == 0
+        || call.num_heads > 65535
+        || call.head_dim != MAMBA_SSD_CHUNK
+        || call.n_groups == 0
+        || (call.state_size != 128 && call.state_size != 256)
+        || !call.num_heads.is_multiple_of(call.n_groups)
+        || !call.time_step_min.is_finite()
+        || call.time_step_min < 0.0
+    {
+        return Err(invalid_argument());
+    }
+    let inner_size = call
+        .num_heads
+        .checked_mul(call.head_dim)
+        .ok_or_else(invalid_argument)?;
+    let grouped = call
+        .n_groups
+        .checked_mul(call.state_size)
+        .ok_or_else(invalid_argument)?;
+    let min_conv_dim = grouped
+        .checked_mul(2)
+        .and_then(|g2| inner_size.checked_add(g2))
+        .ok_or_else(invalid_argument)?;
+    if call.conv_dim < min_conv_dim
+        || !inner_size.is_multiple_of(4)
+        || !call.conv_dim.is_multiple_of(4)
+        || inner_size > call.proj_dim
+        || call.conv_dim > call.proj_dim - inner_size
+        || call.num_heads > call.proj_dim - inner_size - call.conv_dim
+    {
+        return Err(invalid_argument());
+    }
+    let state_bytes = inner_size
+        .checked_mul(call.state_size)
+        .and_then(|n| n.checked_mul(WORD_ALIGN))
+        .ok_or_else(invalid_argument)?;
+    let conv_bytes = call
+        .n_rows
+        .checked_mul(call.conv_dim)
+        .and_then(|n| n.checked_mul(WORD_ALIGN))
+        .ok_or_else(invalid_argument)?;
+    let proj_bytes = call
+        .n_rows
+        .checked_mul(call.proj_dim)
+        .and_then(|n| n.checked_mul(WORD_ALIGN))
+        .ok_or_else(invalid_argument)?;
+    let out_bytes = call
+        .n_rows
+        .checked_mul(inner_size)
+        .and_then(|n| n.checked_mul(WORD_ALIGN))
+        .ok_or_else(invalid_argument)?;
+    let head_bytes = call
+        .num_heads
+        .checked_mul(WORD_ALIGN)
+        .ok_or_else(invalid_argument)?;
+    let g_scr_bytes = MAMBA_SSD_MAX_CHUNKS
+        .checked_mul(call.num_heads)
+        .and_then(|n| n.checked_mul(MAMBA_SSD_CHUNK))
+        .and_then(|n| n.checked_mul(WORD_ALIGN))
+        .ok_or_else(invalid_argument)?;
+    let s_scr_bytes = g_scr_bytes
+        .checked_mul(call.state_size)
+        .ok_or_else(invalid_argument)?;
+    if !call.ssm_state.address().addr().is_multiple_of(16)
+        || !call.conv_out.address().addr().is_multiple_of(16)
+        || !call.s_scratch.address().addr().is_multiple_of(16)
+        || !call.g_scratch.address().addr().is_multiple_of(16)
+    {
+        return Err(invalid_argument());
+    }
+    let st = check_range(&call.ssm_state, state_bytes).ok_or_else(invalid_argument)?;
+    let co = check_range(&call.conv_out, conv_bytes).ok_or_else(invalid_argument)?;
+    let pr = check_range(&call.proj, proj_bytes).ok_or_else(invalid_argument)?;
+    let db = check_range(&call.dt_bias, head_bytes).ok_or_else(invalid_argument)?;
+    let al = check_range(&call.a_log, head_bytes).ok_or_else(invalid_argument)?;
+    let dv = check_range(&call.d, head_bytes).ok_or_else(invalid_argument)?;
+    let out = check_range(&call.out, out_bytes).ok_or_else(invalid_argument)?;
+    let ss = check_range(&call.s_scratch, s_scr_bytes).ok_or_else(invalid_argument)?;
+    let gs = check_range(&call.g_scratch, g_scr_bytes).ok_or_else(invalid_argument)?;
+    let nf = check_range(&call.nonfinite, WORD_ALIGN).ok_or_else(invalid_argument)?;
+    let apart = st.apart(&out)
+        && st.apart(&co)
+        && st.apart(&pr)
+        && st.apart(&db)
+        && st.apart(&al)
+        && st.apart(&dv)
+        && st.apart(&ss)
+        && st.apart(&gs)
+        && ss.apart(&gs)
+        && ss.apart(&out)
+        && ss.apart(&co)
+        && ss.apart(&pr)
+        && ss.apart(&db)
+        && ss.apart(&al)
+        && ss.apart(&dv)
+        && gs.apart(&out)
+        && gs.apart(&co)
+        && gs.apart(&pr)
+        && gs.apart(&db)
+        && gs.apart(&al)
+        && gs.apart(&dv)
+        && out.apart(&co)
+        && out.apart(&pr)
+        && nf.apart(&st)
+        && nf.apart(&out)
+        && nf.apart(&ss)
+        && nf.apart(&gs);
+    if !apart {
+        return Err(invalid_argument());
+    }
+    let mut stage = STAGE_NONE;
+    let code = unsafe {
+        mamba_ssd_prefill_raw(
+            call.ssm_state.address().cast(),
+            state_bytes,
+            call.conv_out.address().cast(),
+            conv_bytes,
+            call.proj.address().cast(),
+            proj_bytes,
+            call.dt_bias.address().cast(),
+            head_bytes,
+            call.a_log.address().cast(),
+            head_bytes,
+            call.d.address().cast(),
+            head_bytes,
+            call.out.address().cast(),
+            out_bytes,
+            call.s_scratch.address().cast(),
+            s_scr_bytes,
+            call.g_scratch.address().cast(),
+            g_scr_bytes,
+            call.nonfinite.address().cast(),
+            call.n_rows,
+            call.num_heads,
+            call.head_dim,
+            call.state_size,
+            call.n_groups,
+            call.conv_dim,
+            call.proj_dim,
+            call.time_step_min,
+            c_int::from(call.fuse_gate),
             stream.as_ptr(),
             &mut stage,
         )

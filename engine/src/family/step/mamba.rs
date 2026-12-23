@@ -168,6 +168,21 @@ pub(crate) struct MambaRows<'a> {
     pub(crate) out: &'a DeviceBuffer,
     /// Shared 4-byte step-scoped `nonfinite` device flag, cleared once per step by the caller.
     pub(crate) nonfinite: DeviceRange<'a>,
+    /// Optional bounded TF32 SSD scratch (`s_scratch || g_scratch`), `sm_80+` only.
+    pub(crate) ssd_scratch: Option<&'a DeviceBuffer>,
+}
+
+/// Resolves `FIFI_CUDA_MAMBA_SSD` (`=0` disables TF32 SSD and falls back to register-resident
+/// FP32 `mamba_ssm_prefill`). Cached once to avoid env locks on every layer launch.
+#[cfg(feature = "native-cuda")]
+fn mamba_ssd_env_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("FIFI_CUDA_MAMBA_SSD")
+            .ok()
+            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+            .unwrap_or(true)
+    })
 }
 
 /// Per-visit mutable device state for one Mamba-2 layer.
@@ -260,26 +275,73 @@ pub(crate) fn mix_cuda(
             inner,
             proj_dim,
         )?;
-        io.ctx.mamba_ssm_prefill(
-            io.stream,
-            state.ssm_state,
-            conv_out_all,
-            proj_all,
-            dt_b,
-            a_log,
-            skip_d,
-            scan_all,
-            rows.nonfinite,
-            n,
-            d.num_heads,
-            d.head_dim,
-            d.state_size,
-            d.n_groups,
-            conv_dim,
-            proj_dim,
-            d.time_step_min,
-            true,
-        )?;
+        let ssd_pair = if n >= crate::kernels::cuda::native::resident::mamba_step::MAMBA_SSD_CHUNK
+            && d.head_dim == crate::kernels::cuda::native::resident::mamba_step::MAMBA_SSD_CHUNK
+            && d.num_heads <= 65535
+            && mamba_ssd_env_enabled()
+            && io
+                .ctx
+                .device_attributes_cached()
+                .is_ok_and(|a| a.compute_capability.0 >= 8)
+        {
+            rows.ssd_scratch.and_then(|buf| {
+                let (s_bytes, g_bytes) =
+                    crate::kernels::cuda::resident::mamba_step::mamba_ssd_scratch_bytes(
+                        d.num_heads,
+                        d.state_size,
+                    )?;
+                let s_scr = Cuda::buffer_range(buf, 0, s_bytes).ok()?;
+                let g_scr = Cuda::buffer_range(buf, s_bytes, g_bytes).ok()?;
+                Some((s_scr, g_scr))
+            })
+        } else {
+            None
+        };
+        if let Some((s_scr, g_scr)) = ssd_pair {
+            io.ctx.mamba_ssd_prefill(
+                io.stream,
+                state.ssm_state,
+                conv_out_all,
+                proj_all,
+                dt_b,
+                a_log,
+                skip_d,
+                scan_all,
+                s_scr,
+                g_scr,
+                rows.nonfinite,
+                n,
+                d.num_heads,
+                d.head_dim,
+                d.state_size,
+                d.n_groups,
+                conv_dim,
+                proj_dim,
+                d.time_step_min,
+                true,
+            )?;
+        } else {
+            io.ctx.mamba_ssm_prefill(
+                io.stream,
+                state.ssm_state,
+                conv_out_all,
+                proj_all,
+                dt_b,
+                a_log,
+                skip_d,
+                scan_all,
+                rows.nonfinite,
+                n,
+                d.num_heads,
+                d.head_dim,
+                d.state_size,
+                d.n_groups,
+                conv_dim,
+                proj_dim,
+                d.time_step_min,
+                true,
+            )?;
+        }
         io.ctx.mamba_gated_norm_prefill(
             io.stream,
             scan_all,

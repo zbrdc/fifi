@@ -5,6 +5,7 @@
 #include "mamba_step.h"
 #include "device.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 
@@ -1572,6 +1573,755 @@ extern "C" int inference_cuda_mamba_gated_norm_prefill_launch(
                 inner_size, group_size, proj_dim, eps);
         }
         failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+        report_stage(out_stage, failure.stage);
+        return static_cast<int>(failure.err);
+    } catch (...) {
+        report_stage(out_stage, failure.stage);
+        return failure.ok() ? INFERENCE_CUDA_NATIVE_EXCEPTION
+                            : static_cast<int>(failure.err);
+    }
+}
+
+/* ---------- Chunked TF32 Tensor Core Mamba-2 SSD prefill (sm_80+, Q=64) ---------- */
+
+namespace {
+
+constexpr int kSsdQ = 64;
+constexpr int kSsdP = 64;
+constexpr int kSsdLd = 65; /* +1 bank-conflict-free padding for row & col SMEM reads */
+constexpr int kSsdMaxChunks = 8;
+constexpr int kSsdThreads = 256;
+constexpr size_t kSsdOutSmemBytes = (3 * kSsdQ * kSsdLd + 3 * kSsdQ) * sizeof(float);
+
+__device__ __forceinline__ uint32_t ssd_f32_to_tf32(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+    return r;
+#else
+    (void)x;
+    return 0u;
+#endif
+}
+
+__device__ __forceinline__ void ssd_mma_m16n8k8_tf32_acc(
+    float &d0, float &d1, float &d2, float &d3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void)d0; (void)d1; (void)d2; (void)d3;
+    (void)a0; (void)a1; (void)a2; (void)a3;
+    (void)b0; (void)b1;
+#endif
+}
+
+/* Kernel 1: per-chunk monotonic log-decay prefix sum + S_chunk = X_tilde^T @ B_tilde
+ * Grid: (n_chunks_batch, num_heads), Block: 256 threads (8 warps: 4 M x 2 N).
+ * Static SMEM: 34,048 B (fits 3 CTAs/SM on sm_86/sm_89). */
+template <int kVec4PerLane>
+__global__ void ssd_chunk_states_kernel(
+    const float *__restrict__ conv_out,
+    const float *__restrict__ proj,
+    const float *__restrict__ dt_bias,
+    const float *__restrict__ a_log,
+    float *__restrict__ s_chunk,
+    float *__restrict__ g_all,
+    size_t row_base, size_t n_rows,
+    size_t num_heads, size_t n_groups,
+    size_t inner_size, size_t conv_dim, size_t proj_dim,
+    float time_step_min) {
+    constexpr int kStateSize = kVec4PerLane * 128;
+    __shared__ float x_sh[kSsdQ * kSsdLd];
+    __shared__ float b_sh[kSsdQ * kSsdLd];
+    __shared__ float dt_sh[kSsdQ];
+    __shared__ float g_sh[kSsdQ];
+    __shared__ float exp_end_sh[kSsdQ];
+
+    const int tx = static_cast<int>(threadIdx.x);
+    const int warp = tx >> 5;
+    const int lane = tx & 31;
+    const int group_id = lane >> 2;
+    const int tid = lane & 3;
+    const int warp_m = warp >> 1;  /* 0..3 => p0 = warp_m * 16 */
+    const int warp_n = warp & 1;   /* 0..1 => n0 = warp_n * 32 */
+    const int p0 = warp_m * 16;
+    const int n0 = warp_n * 32;
+
+    const size_t c = static_cast<size_t>(blockIdx.x);
+    const size_t h = static_cast<size_t>(blockIdx.y);
+    const size_t t_base = row_base + c * kSsdQ;
+    const size_t q_len = (t_base + kSsdQ <= n_rows) ? kSsdQ : (n_rows - t_base);
+    const size_t heads_per_group = num_heads / n_groups;
+    const size_t group = h / heads_per_group;
+    const size_t b_col = inner_size + group * kStateSize;
+    const size_t dt_col = inner_size + conv_dim + h;
+
+    /* Step 1: compute dt and per-step log-decay d_i <= 0 (0 for padded rows). */
+    if (tx < kSsdQ) {
+        if (static_cast<size_t>(tx) < q_len) {
+            const float dt_b = dt_bias[h];
+            const float a_neg = -expf(a_log[h]);
+            const float raw = proj[(t_base + static_cast<size_t>(tx)) * proj_dim + dt_col] + dt_b;
+            const float sp = raw > 20.0f ? raw : logf(1.0f + expf(raw));
+            const float step = fmaxf(sp, time_step_min);
+            dt_sh[tx] = step;
+            exp_end_sh[tx] = step * a_neg;
+        } else {
+            dt_sh[tx] = 0.0f;
+            exp_end_sh[tx] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    /* Step 2: deterministic 1-warp inclusive prefix sum over non-positive decays. */
+    if (tx < 32) {
+        float v0 = exp_end_sh[tx];
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const float n = __shfl_up_sync(0xffffffffu, v0, off);
+            if (tx >= off) v0 += n;
+        }
+        g_sh[tx] = v0;
+        const float carry = __shfl_sync(0xffffffffu, v0, 31);
+        float v1 = exp_end_sh[tx + 32];
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const float n = __shfl_up_sync(0xffffffffu, v1, off);
+            if (tx >= off) v1 += n;
+        }
+        g_sh[tx + 32] = carry + v1;
+    }
+    __syncthreads();
+
+    if (tx < kSsdQ) {
+        const float g_i = g_sh[tx];
+        const float g_end = g_sh[kSsdQ - 1];
+        g_all[(c * num_heads + h) * kSsdQ + static_cast<size_t>(tx)] = g_i;
+        exp_end_sh[tx] = (static_cast<size_t>(tx) < q_len)
+                             ? ((static_cast<size_t>(tx) == q_len - 1) ? 1.0f : expf(g_end - g_i))
+                             : 0.0f;
+    }
+    __syncthreads();
+
+    /* Step 3: load X_tilde[t, p] = dt[t] * X[t, p] into x_sh via coalesced float4. */
+    const size_t x_col = h * kSsdP;
+    for (int i = tx; i < (kSsdQ * kSsdP) / 4; i += kSsdThreads) {
+        const int ti = i >> 4;
+        const int pi = (i & 15) << 2;
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (static_cast<size_t>(ti) < q_len) {
+            const float s = dt_sh[ti];
+            const float4 raw = *reinterpret_cast<const float4 *>(
+                conv_out + (t_base + static_cast<size_t>(ti)) * conv_dim + x_col + pi);
+            v.x = raw.x * s;
+            v.y = raw.y * s;
+            v.z = raw.z * s;
+            v.w = raw.w * s;
+        }
+        const int dst = ti * kSsdLd + pi;
+        x_sh[dst + 0] = v.x;
+        x_sh[dst + 1] = v.y;
+        x_sh[dst + 2] = v.z;
+        x_sh[dst + 3] = v.w;
+    }
+
+    /* Step 4: loop N in halves of 64; compute S_chunk[c, h, p, n] = X_tilde^T @ B_tilde. */
+    float *s_out = s_chunk + (c * num_heads + h) * (kSsdP * kStateSize);
+    for (int n_base = 0; n_base < kStateSize; n_base += 64) {
+        for (int i = tx; i < (kSsdQ * 64) / 4; i += kSsdThreads) {
+            const int ti = i >> 4;
+            const int ni = (i & 15) << 2;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (static_cast<size_t>(ti) < q_len) {
+                const float e = exp_end_sh[ti];
+                const float4 raw = *reinterpret_cast<const float4 *>(
+                    conv_out + (t_base + static_cast<size_t>(ti)) * conv_dim + b_col + n_base + ni);
+                v.x = raw.x * e;
+                v.y = raw.y * e;
+                v.z = raw.z * e;
+                v.w = raw.w * e;
+            }
+            const int dst = ti * kSsdLd + ni;
+            b_sh[dst + 0] = v.x;
+            b_sh[dst + 1] = v.y;
+            b_sh[dst + 2] = v.z;
+            b_sh[dst + 3] = v.w;
+        }
+        __syncthreads();
+
+        float acc[4][4] = {};
+        #pragma unroll
+        for (int k0 = 0; k0 < kSsdQ; k0 += 8) {
+            const int rk0 = k0 + tid;
+            const int rk1 = rk0 + 4;
+            const int pa0 = p0 + group_id;
+            const int pa1 = pa0 + 8;
+            const uint32_t a0 = ssd_f32_to_tf32(x_sh[rk0 * kSsdLd + pa0]);
+            const uint32_t a1 = ssd_f32_to_tf32(x_sh[rk0 * kSsdLd + pa1]);
+            const uint32_t a2 = ssd_f32_to_tf32(x_sh[rk1 * kSsdLd + pa0]);
+            const uint32_t a3 = ssd_f32_to_tf32(x_sh[rk1 * kSsdLd + pa1]);
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int nc = n0 + nt * 8 + group_id;
+                const uint32_t b0 = ssd_f32_to_tf32(b_sh[rk0 * kSsdLd + nc]);
+                const uint32_t b1 = ssd_f32_to_tf32(b_sh[rk1 * kSsdLd + nc]);
+                ssd_mma_m16n8k8_tf32_acc(
+                    acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3],
+                    a0, a1, a2, a3, b0, b1);
+            }
+        }
+
+        const int r0 = p0 + group_id;
+        const int r1 = r0 + 8;
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int c0 = n_base + n0 + nt * 8 + 2 * tid;
+            *reinterpret_cast<float2 *>(s_out + r0 * kStateSize + c0) =
+                make_float2(acc[nt][0], acc[nt][1]);
+            *reinterpret_cast<float2 *>(s_out + r1 * kStateSize + c0) =
+                make_float2(acc[nt][2], acc[nt][3]);
+        }
+        __syncthreads();
+    }
+}
+
+/* Kernel 2: inter-chunk recurrent scan in-place over <= kSsdMaxChunks chunks.
+ * 1 warp per (h, p) row, 4 warps/CTA; converts S_chunk[c] -> S_in[c] and updates ssm_state. */
+template <int kVec4PerLane>
+__global__ void ssd_inter_chunk_scan_kernel(
+    float *__restrict__ ssm_state,
+    float *__restrict__ s_chunk,
+    const float *__restrict__ g_all,
+    size_t n_chunks_batch, size_t num_heads) {
+    constexpr size_t kStateSize = static_cast<size_t>(kVec4PerLane) * kWarp * 4u;
+    const unsigned lane = threadIdx.x & 31u;
+    const unsigned warp = threadIdx.x >> 5;
+    const size_t total_rows = num_heads * kSsdP;
+    const size_t row = static_cast<size_t>(blockIdx.x) * kFastWarps + warp;
+    if (row >= total_rows) return;
+
+    const size_t h = row / kSsdP;
+    const size_t p = row % kSsdP;
+    const size_t chunk_stride = num_heads * kSsdP * kStateSize;
+
+    float4 *s_final = reinterpret_cast<float4 *>(ssm_state + row * kStateSize);
+    float4 prev[kVec4PerLane];
+    #pragma unroll
+    for (int k = 0; k < kVec4PerLane; ++k) prev[k] = s_final[lane + k * kWarp];
+
+    for (size_t c = 0; c < n_chunks_batch; ++c) {
+        float decay = 0.0f;
+        if (lane == 0) decay = expf(g_all[(c * num_heads + h) * kSsdQ + (kSsdQ - 1)]);
+        decay = __shfl_sync(0xffffffffu, decay, 0);
+
+        float4 *sc4 = reinterpret_cast<float4 *>(
+            s_chunk + c * chunk_stride + (h * kSsdP + p) * kStateSize);
+        #pragma unroll
+        for (int k = 0; k < kVec4PerLane; ++k) {
+            const size_t idx = lane + k * kWarp;
+            const float4 cur = sc4[idx];
+            sc4[idx] = prev[k];
+            prev[k].x = fmaf(prev[k].x, decay, cur.x);
+            prev[k].y = fmaf(prev[k].y, decay, cur.y);
+            prev[k].z = fmaf(prev[k].z, decay, cur.z);
+            prev[k].w = fmaf(prev[k].w, decay, cur.w);
+        }
+    }
+
+    #pragma unroll
+    for (int k = 0; k < kVec4PerLane; ++k) s_final[lane + k * kWarp] = prev[k];
+}
+
+/* Kernel 3: fused intra-chunk CB @ X_tilde + inter-chunk (exp(g)*C) @ S_in^T + skip/gate epilogue.
+ * Grid: (n_chunks_batch, num_heads), Block: 256 threads (8 warps: 4 M x 2 N).
+ * Dynamic SMEM: 50,688 B (2 CTAs/SM on sm_86/sm_89). */
+template <int kVec4PerLane, bool kFuseGate>
+__global__ void ssd_chunk_output_kernel(
+    const float *__restrict__ conv_out,
+    const float *__restrict__ proj,
+    const float *__restrict__ dt_bias,
+    const float *__restrict__ d,
+    const float *__restrict__ s_in,
+    const float *__restrict__ g_all,
+    float *__restrict__ out,
+    unsigned int *__restrict__ nonfinite,
+    size_t row_base, size_t n_rows,
+    size_t num_heads, size_t n_groups,
+    size_t inner_size, size_t conv_dim, size_t proj_dim,
+    float time_step_min) {
+    constexpr int kStateSize = kVec4PerLane * 128;
+    extern __shared__ float smem[];
+    float *buf0 = smem;
+    float *buf1 = buf0 + kSsdQ * kSsdLd;
+    float *buf2 = buf1 + kSsdQ * kSsdLd;
+    float *g_sh = buf2 + kSsdQ * kSsdLd;
+    float *dt_sh = g_sh + kSsdQ;
+    float *exp_g_sh = dt_sh + kSsdQ;
+
+    const int tx = static_cast<int>(threadIdx.x);
+    const int warp = tx >> 5;
+    const int lane = tx & 31;
+    const int group_id = lane >> 2;
+    const int tid = lane & 3;
+    const int warp_m = warp >> 1;
+    const int warp_n = warp & 1;
+    const int p0 = warp_m * 16;
+    const int n0 = warp_n * 32;
+
+    const size_t c = static_cast<size_t>(blockIdx.x);
+    const size_t h = static_cast<size_t>(blockIdx.y);
+    const size_t t_base = row_base + c * kSsdQ;
+    const size_t q_len = (t_base + kSsdQ <= n_rows) ? kSsdQ : (n_rows - t_base);
+    const size_t heads_per_group = num_heads / n_groups;
+    const size_t group = h / heads_per_group;
+    const size_t b_col = inner_size + group * kStateSize;
+    const size_t c_col = inner_size + n_groups * kStateSize + group * kStateSize;
+    const size_t dt_col = inner_size + conv_dim + h;
+
+    if (tx < kSsdQ) {
+        const float gi = g_all[(c * num_heads + h) * kSsdQ + static_cast<size_t>(tx)];
+        g_sh[tx] = gi;
+        if (static_cast<size_t>(tx) < q_len) {
+            const float raw = proj[(t_base + static_cast<size_t>(tx)) * proj_dim + dt_col] + dt_bias[h];
+            const float sp = raw > 20.0f ? raw : logf(1.0f + expf(raw));
+            dt_sh[tx] = fmaxf(sp, time_step_min);
+            exp_g_sh[tx] = expf(gi);
+        } else {
+            dt_sh[tx] = 0.0f;
+            exp_g_sh[tx] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    /* Stage A: CB[i, j] = (C[i] . B[j]) * exp(g[i] - g[j]) for i >= j, accumulated in registers. */
+    float cb_acc[4][4] = {};
+    for (int n_base = 0; n_base < kStateSize; n_base += 64) {
+        for (int i = tx; i < (kSsdQ * 64) / 4; i += kSsdThreads) {
+            const int ti = i >> 4;
+            const int ni = (i & 15) << 2;
+            float4 cv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 bv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (static_cast<size_t>(ti) < q_len) {
+                const float *row_p = conv_out + (t_base + static_cast<size_t>(ti)) * conv_dim;
+                cv = *reinterpret_cast<const float4 *>(row_p + c_col + n_base + ni);
+                bv = *reinterpret_cast<const float4 *>(row_p + b_col + n_base + ni);
+            }
+            const int dst = ti * kSsdLd + ni;
+            buf0[dst + 0] = cv.x;
+            buf0[dst + 1] = cv.y;
+            buf0[dst + 2] = cv.z;
+            buf0[dst + 3] = cv.w;
+            buf1[dst + 0] = bv.x;
+            buf1[dst + 1] = bv.y;
+            buf1[dst + 2] = bv.z;
+            buf1[dst + 3] = bv.w;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int k0 = 0; k0 < 64; k0 += 8) {
+            const int ck0 = k0 + tid;
+            const int ck1 = ck0 + 4;
+            const int r0 = p0 + group_id;
+            const int r1 = r0 + 8;
+            const uint32_t a0 = ssd_f32_to_tf32(buf0[r0 * kSsdLd + ck0]);
+            const uint32_t a1 = ssd_f32_to_tf32(buf0[r1 * kSsdLd + ck0]);
+            const uint32_t a2 = ssd_f32_to_tf32(buf0[r0 * kSsdLd + ck1]);
+            const uint32_t a3 = ssd_f32_to_tf32(buf0[r1 * kSsdLd + ck1]);
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int j = n0 + nt * 8 + group_id;
+                const uint32_t b0 = ssd_f32_to_tf32(buf1[j * kSsdLd + ck0]);
+                const uint32_t b1 = ssd_f32_to_tf32(buf1[j * kSsdLd + ck1]);
+                ssd_mma_m16n8k8_tf32_acc(
+                    cb_acc[nt][0], cb_acc[nt][1], cb_acc[nt][2], cb_acc[nt][3],
+                    a0, a1, a2, a3, b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+
+    const int r0 = p0 + group_id;
+    const int r1 = r0 + 8;
+    const float gr0 = g_sh[r0];
+    const float gr1 = g_sh[r1];
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int j0 = n0 + nt * 8 + 2 * tid;
+        const int j1 = j0 + 1;
+        const float gj0 = g_sh[j0];
+        const float gj1 = g_sh[j1];
+        const float w00 = (static_cast<size_t>(r0) < q_len && r0 >= j0)
+                              ? (r0 == j0 ? 1.0f : expf(gr0 - gj0)) : 0.0f;
+        const float w01 = (static_cast<size_t>(r0) < q_len && r0 >= j1)
+                              ? (r0 == j1 ? 1.0f : expf(gr0 - gj1)) : 0.0f;
+        const float w10 = (static_cast<size_t>(r1) < q_len && r1 >= j0)
+                              ? (r1 == j0 ? 1.0f : expf(gr1 - gj0)) : 0.0f;
+        const float w11 = (static_cast<size_t>(r1) < q_len && r1 >= j1)
+                              ? (r1 == j1 ? 1.0f : expf(gr1 - gj1)) : 0.0f;
+        buf2[r0 * kSsdLd + j0] = cb_acc[nt][0] * w00;
+        buf2[r0 * kSsdLd + j1] = cb_acc[nt][1] * w01;
+        buf2[r1 * kSsdLd + j0] = cb_acc[nt][2] * w10;
+        buf2[r1 * kSsdLd + j1] = cb_acc[nt][3] * w11;
+    }
+
+    /* Stage B: load X_tilde into buf0 and accumulate Y_diag = CB @ X_tilde into y_acc. */
+    const size_t x_col = h * kSsdP;
+    for (int i = tx; i < (kSsdQ * kSsdP) / 4; i += kSsdThreads) {
+        const int ti = i >> 4;
+        const int pi = (i & 15) << 2;
+        float4 xv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (static_cast<size_t>(ti) < q_len) {
+            const float s = dt_sh[ti];
+            const float4 raw = *reinterpret_cast<const float4 *>(
+                conv_out + (t_base + static_cast<size_t>(ti)) * conv_dim + x_col + pi);
+            xv.x = raw.x * s;
+            xv.y = raw.y * s;
+            xv.z = raw.z * s;
+            xv.w = raw.w * s;
+        }
+        const int dst = ti * kSsdLd + pi;
+        buf0[dst + 0] = xv.x;
+        buf0[dst + 1] = xv.y;
+        buf0[dst + 2] = xv.z;
+        buf0[dst + 3] = xv.w;
+    }
+    __syncthreads();
+
+    float y_acc[4][4] = {};
+    #pragma unroll
+    for (int k0 = 0; k0 < kSsdQ; k0 += 8) {
+        const int ck0 = k0 + tid;
+        const int ck1 = ck0 + 4;
+        const uint32_t a0 = ssd_f32_to_tf32(buf2[r0 * kSsdLd + ck0]);
+        const uint32_t a1 = ssd_f32_to_tf32(buf2[r1 * kSsdLd + ck0]);
+        const uint32_t a2 = ssd_f32_to_tf32(buf2[r0 * kSsdLd + ck1]);
+        const uint32_t a3 = ssd_f32_to_tf32(buf2[r1 * kSsdLd + ck1]);
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int pc = n0 + nt * 8 + group_id;
+            const uint32_t b0 = ssd_f32_to_tf32(buf0[ck0 * kSsdLd + pc]);
+            const uint32_t b1 = ssd_f32_to_tf32(buf0[ck1 * kSsdLd + pc]);
+            ssd_mma_m16n8k8_tf32_acc(
+                y_acc[nt][0], y_acc[nt][1], y_acc[nt][2], y_acc[nt][3],
+                a0, a1, a2, a3, b0, b1);
+        }
+    }
+    __syncthreads();
+
+    /* Stage C: accumulate Y_off = (exp(g) * C) @ S_in^T directly into y_acc. */
+    const float *s_base = s_in + (c * num_heads + h) * (kSsdP * kStateSize);
+    for (int n_base = 0; n_base < kStateSize; n_base += 64) {
+        for (int i = tx; i < (kSsdQ * 64) / 4; i += kSsdThreads) {
+            const int ri = i >> 4;
+            const int ni = (i & 15) << 2;
+            float4 cv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (static_cast<size_t>(ri) < q_len) {
+                const float eg = exp_g_sh[ri];
+                const float4 raw = *reinterpret_cast<const float4 *>(
+                    conv_out + (t_base + static_cast<size_t>(ri)) * conv_dim + c_col + n_base + ni);
+                cv.x = raw.x * eg;
+                cv.y = raw.y * eg;
+                cv.z = raw.z * eg;
+                cv.w = raw.w * eg;
+            }
+            const float4 sv = *reinterpret_cast<const float4 *>(
+                s_base + ri * kStateSize + n_base + ni);
+            const int dst = ri * kSsdLd + ni;
+            buf0[dst + 0] = cv.x;
+            buf0[dst + 1] = cv.y;
+            buf0[dst + 2] = cv.z;
+            buf0[dst + 3] = cv.w;
+            buf1[dst + 0] = sv.x;
+            buf1[dst + 1] = sv.y;
+            buf1[dst + 2] = sv.z;
+            buf1[dst + 3] = sv.w;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int k0 = 0; k0 < 64; k0 += 8) {
+            const int ck0 = k0 + tid;
+            const int ck1 = ck0 + 4;
+            const uint32_t a0 = ssd_f32_to_tf32(buf0[r0 * kSsdLd + ck0]);
+            const uint32_t a1 = ssd_f32_to_tf32(buf0[r1 * kSsdLd + ck0]);
+            const uint32_t a2 = ssd_f32_to_tf32(buf0[r0 * kSsdLd + ck1]);
+            const uint32_t a3 = ssd_f32_to_tf32(buf0[r1 * kSsdLd + ck1]);
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const int pc = n0 + nt * 8 + group_id;
+                const uint32_t b0 = ssd_f32_to_tf32(buf1[pc * kSsdLd + ck0]);
+                const uint32_t b1 = ssd_f32_to_tf32(buf1[pc * kSsdLd + ck1]);
+                ssd_mma_m16n8k8_tf32_acc(
+                    y_acc[nt][0], y_acc[nt][1], y_acc[nt][2], y_acc[nt][3],
+                    a0, a1, a2, a3, b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+
+    /* Stage D: fused skip (D[h] * x) and optional SiLU(gate) epilogue from registers. */
+    const float dh = d[h];
+    bool bad = false;
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        const int pc0 = n0 + nt * 8 + 2 * tid;
+        const int pc1 = pc0 + 1;
+        if (static_cast<size_t>(r0) < q_len) {
+            const size_t t = t_base + static_cast<size_t>(r0);
+            const float *cr = conv_out + t * conv_dim + x_col;
+            const float *pr = kFuseGate ? (proj + t * proj_dim + x_col) : nullptr;
+            float *orow = out + t * inner_size + x_col;
+            float v0 = fmaf(dh, cr[pc0], y_acc[nt][0]);
+            float v1 = fmaf(dh, cr[pc1], y_acc[nt][1]);
+            if (kFuseGate) {
+                v0 *= silu_device(pr[pc0]);
+                v1 *= silu_device(pr[pc1]);
+            }
+            if (!isfinite(v0)) bad = true; else orow[pc0] = v0;
+            if (!isfinite(v1)) bad = true; else orow[pc1] = v1;
+        }
+        if (static_cast<size_t>(r1) < q_len) {
+            const size_t t = t_base + static_cast<size_t>(r1);
+            const float *cr = conv_out + t * conv_dim + x_col;
+            const float *pr = kFuseGate ? (proj + t * proj_dim + x_col) : nullptr;
+            float *orow = out + t * inner_size + x_col;
+            float v0 = fmaf(dh, cr[pc0], y_acc[nt][2]);
+            float v1 = fmaf(dh, cr[pc1], y_acc[nt][3]);
+            if (kFuseGate) {
+                v0 *= silu_device(pr[pc0]);
+                v1 *= silu_device(pr[pc1]);
+            }
+            if (!isfinite(v0)) bad = true; else orow[pc0] = v0;
+            if (!isfinite(v1)) bad = true; else orow[pc1] = v1;
+        }
+    }
+    if (bad) atomicOr(nonfinite, 1u);
+}
+
+template <int kVec4PerLane, bool kFuseGate>
+cudaError_t ensure_ssd_out_smem(int dev) {
+    static std::atomic<uint64_t> configured{0};
+    const uint64_t bit = (dev >= 0 && dev < 64) ? (1ULL << dev) : 0ULL;
+    if (bit != 0ULL && (configured.load(std::memory_order_acquire) & bit) != 0ULL) {
+        return cudaSuccess;
+    }
+    const cudaError_t err = cudaFuncSetAttribute(
+        ssd_chunk_output_kernel<kVec4PerLane, kFuseGate>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        static_cast<int>(kSsdOutSmemBytes));
+    if (err == cudaSuccess && bit != 0ULL) {
+        configured.fetch_or(bit, std::memory_order_release);
+    }
+    return err;
+}
+
+template <int kVec4PerLane, bool kFuseGate>
+void launch_ssd_batch(
+    float *ssm_state,
+    const float *conv_out,
+    const float *proj,
+    const float *dt_bias,
+    const float *a_log,
+    const float *d,
+    float *out,
+    float *s_scratch,
+    float *g_scratch,
+    unsigned int *nonfinite,
+    size_t row_base,
+    size_t n_chunks_batch,
+    size_t n_rows,
+    size_t num_heads,
+    size_t n_groups,
+    size_t inner_size,
+    size_t conv_dim,
+    size_t proj_dim,
+    float time_step_min,
+    cudaStream_t s) {
+    const dim3 chunk_grid(static_cast<unsigned>(n_chunks_batch),
+                          static_cast<unsigned>(num_heads));
+    ssd_chunk_states_kernel<kVec4PerLane><<<chunk_grid, kSsdThreads, 0, s>>>(
+        conv_out, proj, dt_bias, a_log, s_scratch, g_scratch,
+        row_base, n_rows, num_heads, n_groups,
+        inner_size, conv_dim, proj_dim, time_step_min);
+    const unsigned scan_grid = ssm_fast_grid(num_heads * kSsdP);
+    ssd_inter_chunk_scan_kernel<kVec4PerLane><<<scan_grid, kFastThreads, 0, s>>>(
+        ssm_state, s_scratch, g_scratch, n_chunks_batch, num_heads);
+    ssd_chunk_output_kernel<kVec4PerLane, kFuseGate>
+        <<<chunk_grid, kSsdThreads, kSsdOutSmemBytes, s>>>(
+            conv_out, proj, dt_bias, d, s_scratch, g_scratch, out, nonfinite,
+            row_base, n_rows, num_heads, n_groups,
+            inner_size, conv_dim, proj_dim, time_step_min);
+}
+
+}  // namespace
+
+extern "C" int inference_cuda_mamba_ssd_prefill_launch(
+    float *ssm_state, size_t ssm_state_bytes,
+    const float *conv_out, size_t conv_out_bytes,
+    const float *proj, size_t proj_bytes,
+    const float *dt_bias, size_t dt_bias_bytes,
+    const float *a_log, size_t a_log_bytes,
+    const float *d, size_t d_bytes,
+    float *out, size_t out_bytes,
+    float *s_scratch, size_t s_scratch_bytes,
+    float *g_scratch, size_t g_scratch_bytes,
+    unsigned int *nonfinite,
+    size_t n_rows, size_t num_heads, size_t head_dim,
+    size_t state_size, size_t n_groups,
+    size_t conv_dim, size_t proj_dim,
+    float time_step_min, int fuse_gate,
+    void *stream, int *out_stage) {
+    Failure failure;
+    try {
+        report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
+        if (n_rows == 0 || num_heads == 0 || num_heads > 65535 ||
+            head_dim != kSsdP || n_groups == 0 ||
+            (state_size != 128 && state_size != 256) ||
+            num_heads % n_groups != 0 ||
+            !std::isfinite(time_step_min) || time_step_min < 0.0f)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (num_heads > SIZE_MAX / head_dim || n_groups > SIZE_MAX / state_size)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const size_t inner_size = num_heads * head_dim;
+        const size_t grouped = n_groups * state_size;
+        if (grouped > SIZE_MAX / 2 || inner_size > SIZE_MAX - 2 * grouped)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const size_t min_conv_dim = inner_size + 2 * grouped;
+        if (conv_dim < min_conv_dim || inner_size % 4 != 0 || conv_dim % 4 != 0)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (inner_size > proj_dim || conv_dim > proj_dim - inner_size ||
+            num_heads > proj_dim - inner_size - conv_dim)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (inner_size > (SIZE_MAX / sizeof(float)) / state_size ||
+            n_rows > (SIZE_MAX / sizeof(float)) / inner_size ||
+            n_rows > (SIZE_MAX / sizeof(float)) / conv_dim ||
+            n_rows > (SIZE_MAX / sizeof(float)) / proj_dim ||
+            kSsdMaxChunks > (SIZE_MAX / sizeof(float)) / (num_heads * kSsdQ) ||
+            state_size > (SIZE_MAX / sizeof(float)) / (kSsdMaxChunks * num_heads * kSsdQ))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        const size_t state_bytes = inner_size * state_size * sizeof(float);
+        const size_t c_bytes = n_rows * conv_dim * sizeof(float);
+        const size_t p_bytes = n_rows * proj_dim * sizeof(float);
+        const size_t o_bytes = n_rows * inner_size * sizeof(float);
+        const size_t head_bytes = num_heads * sizeof(float);
+        const size_t s_scr_bytes = static_cast<size_t>(kSsdMaxChunks) * num_heads *
+                                   static_cast<size_t>(kSsdQ) * state_size * sizeof(float);
+        const size_t g_scr_bytes = static_cast<size_t>(kSsdMaxChunks) * num_heads *
+                                   static_cast<size_t>(kSsdQ) * sizeof(float);
+        if (!step_usable(ssm_state, ssm_state_bytes, state_bytes) ||
+            !step_usable(conv_out, conv_out_bytes, c_bytes) ||
+            !step_usable(proj, proj_bytes, p_bytes) ||
+            !step_usable(dt_bias, dt_bias_bytes, head_bytes) ||
+            !step_usable(a_log, a_log_bytes, head_bytes) ||
+            !step_usable(d, d_bytes, head_bytes) ||
+            !step_usable(out, out_bytes, o_bytes) ||
+            !step_usable(s_scratch, s_scratch_bytes, s_scr_bytes) ||
+            !step_usable(g_scratch, g_scratch_bytes, g_scr_bytes) ||
+            !nf_usable(nonfinite) ||
+            !is_aligned_16(ssm_state) || !is_aligned_16(conv_out) ||
+            !is_aligned_16(s_scratch) || !is_aligned_16(g_scratch))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+        if (!ptr_apart(ssm_state, state_bytes, out, o_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, conv_out, c_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, proj, p_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, dt_bias, head_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, a_log, head_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, d, head_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, s_scratch, s_scr_bytes) ||
+            !ptr_apart(ssm_state, state_bytes, g_scratch, g_scr_bytes) ||
+            !ptr_apart(s_scratch, s_scr_bytes, g_scratch, g_scr_bytes) ||
+            !ptr_apart(s_scratch, s_scr_bytes, out, o_bytes) ||
+            !ptr_apart(s_scratch, s_scr_bytes, conv_out, c_bytes) ||
+            !ptr_apart(s_scratch, s_scr_bytes, proj, p_bytes) ||
+            !ptr_apart(s_scratch, s_scr_bytes, dt_bias, head_bytes) ||
+            !ptr_apart(s_scratch, s_scr_bytes, a_log, head_bytes) ||
+            !ptr_apart(s_scratch, s_scr_bytes, d, head_bytes) ||
+            !ptr_apart(g_scratch, g_scr_bytes, out, o_bytes) ||
+            !ptr_apart(g_scratch, g_scr_bytes, conv_out, c_bytes) ||
+            !ptr_apart(g_scratch, g_scr_bytes, proj, p_bytes) ||
+            !ptr_apart(g_scratch, g_scr_bytes, dt_bias, head_bytes) ||
+            !ptr_apart(g_scratch, g_scr_bytes, a_log, head_bytes) ||
+            !ptr_apart(g_scratch, g_scr_bytes, d, head_bytes) ||
+            !ptr_apart(out, o_bytes, conv_out, c_bytes) ||
+            !ptr_apart(out, o_bytes, proj, p_bytes) ||
+            !ptr_apart(nonfinite, sizeof(unsigned int), ssm_state, state_bytes) ||
+            !ptr_apart(nonfinite, sizeof(unsigned int), out, o_bytes) ||
+            !ptr_apart(nonfinite, sizeof(unsigned int), s_scratch, s_scr_bytes) ||
+            !ptr_apart(nonfinite, sizeof(unsigned int), g_scratch, g_scr_bytes))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+
+        int dev = 0;
+        int major = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            major < 8)
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+
+        const cudaError_t sticky = cudaPeekAtLastError();
+        if (sticky != cudaSuccess && sticky_prior(sticky, out_stage))
+            return static_cast<int>(sticky);
+
+        const bool fg = (fuse_gate != 0);
+        cudaError_t attr_err = cudaSuccess;
+        if (state_size == 128 && fg)
+            attr_err = ensure_ssd_out_smem<1, true>(dev);
+        else if (state_size == 128)
+            attr_err = ensure_ssd_out_smem<1, false>(dev);
+        else if (fg)
+            attr_err = ensure_ssd_out_smem<2, true>(dev);
+        else
+            attr_err = ensure_ssd_out_smem<2, false>(dev);
+        if (attr_err != cudaSuccess) {
+            failure.record(attr_err, INFERENCE_CUDA_STAGE_LAUNCH);
+            report_stage(out_stage, failure.stage);
+            return static_cast<int>(failure.err);
+        }
+
+        cudaStream_t s = static_cast<cudaStream_t>(stream);
+        const size_t total_chunks = (n_rows + kSsdQ - 1) / kSsdQ;
+        for (size_t c0 = 0; c0 < total_chunks; c0 += kSsdMaxChunks) {
+            const size_t rem = total_chunks - c0;
+            const size_t batch = rem < kSsdMaxChunks ? rem : kSsdMaxChunks;
+            const size_t row_base = c0 * kSsdQ;
+            if (state_size == 128 && fg) {
+                launch_ssd_batch<1, true>(
+                    ssm_state, conv_out, proj, dt_bias, a_log, d, out,
+                    s_scratch, g_scratch, nonfinite, row_base, batch, n_rows,
+                    num_heads, n_groups, inner_size, conv_dim, proj_dim,
+                    time_step_min, s);
+            } else if (state_size == 128) {
+                launch_ssd_batch<1, false>(
+                    ssm_state, conv_out, proj, dt_bias, a_log, d, out,
+                    s_scratch, g_scratch, nonfinite, row_base, batch, n_rows,
+                    num_heads, n_groups, inner_size, conv_dim, proj_dim,
+                    time_step_min, s);
+            } else if (fg) {
+                launch_ssd_batch<2, true>(
+                    ssm_state, conv_out, proj, dt_bias, a_log, d, out,
+                    s_scratch, g_scratch, nonfinite, row_base, batch, n_rows,
+                    num_heads, n_groups, inner_size, conv_dim, proj_dim,
+                    time_step_min, s);
+            } else {
+                launch_ssd_batch<2, false>(
+                    ssm_state, conv_out, proj, dt_bias, a_log, d, out,
+                    s_scratch, g_scratch, nonfinite, row_base, batch, n_rows,
+                    num_heads, n_groups, inner_size, conv_dim, proj_dim,
+                    time_step_min, s);
+            }
+            const cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) {
+                failure.record(err, INFERENCE_CUDA_STAGE_LAUNCH);
+                report_stage(out_stage, failure.stage);
+                return static_cast<int>(failure.err);
+            }
+        }
         report_stage(out_stage, failure.stage);
         return static_cast<int>(failure.err);
     } catch (...) {
