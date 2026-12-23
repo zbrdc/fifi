@@ -776,12 +776,13 @@ fn with_q8_matches_unfused_decode_plus_quantize_bit_exact() {
     }
     let ctx = CudaContext::new().expect("context");
     let stream = ctx.stream().expect("stream");
-    for (n_q_head, n_kv_head, head_dim, m, cells, kv_len, use_split) in [
-        (16, 8, 256, 1, 64, 48, false),
-        (16, 1, 512, 1, 64, 48, false),
-        (16, 8, 256, 4, 64, 48, false),
-        (8, 2, 256, 1, 256, 200, true),
-        (16, 1, 512, 2, 256, 200, true),
+    for (n_q_head, n_kv_head, head_dim, m, cells, kv_len, window, ring, use_split) in [
+        (16, 8, 256, 1, 64, 48, 0, 0, false),
+        (16, 1, 512, 1, 64, 48, 0, 0, false),
+        (16, 8, 256, 4, 64, 48, 0, 0, false),
+        (8, 2, 256, 1, 256, 200, 0, 0, true),
+        (16, 1, 512, 2, 256, 200, 0, 0, true),
+        (16, 8, 256, 2, 64, 90, 32, 64, false),
     ] {
         let width = n_q_head * head_dim;
         let q_bytes = m * width * 4;
@@ -804,10 +805,10 @@ fn with_q8_matches_unfused_decode_plus_quantize_bit_exact() {
         let k_scales = testkit::upload_bytes(&ctx, &scales_host);
         let v_scales = testkit::upload_bytes(&ctx, &scales_host);
         let len = testkit::upload_bytes(&ctx, &(kv_len as i32).to_le_bytes());
-        let out_ref = testkit::upload_filled(&ctx, 0, q_bytes);
-        let out_fused = testkit::upload_filled(&ctx, 0, q_bytes);
-        let q8_ref = testkit::upload_filled(&ctx, 0, q8_bytes);
-        let q8_fused = testkit::upload_filled(&ctx, 0, q8_bytes);
+        let out_ref = testkit::upload_filled(&ctx, 0xa7, q_bytes);
+        let out_fused = testkit::upload_filled(&ctx, 0x5d, q_bytes);
+        let q8_ref = testkit::upload_filled(&ctx, 0x5a, q8_bytes);
+        let q8_fused = testkit::upload_filled(&ctx, 0xc3, q8_bytes);
         let part_buf = use_split.then(|| {
             let floats =
                 crate::kernels::cuda::native::resident::attn_decode_gemma::attn_decode_gemma_part_floats(
@@ -839,10 +840,10 @@ fn with_q8_matches_unfused_decode_plus_quantize_bit_exact() {
                 n_kv_head,
                 head_dim,
                 cells,
-                window: 0,
+                window,
                 scale: 1.0,
                 split: split_of(),
-                ring: 0,
+                ring,
             },
         )
         .expect("unfused decode");
@@ -872,23 +873,23 @@ fn with_q8_matches_unfused_decode_plus_quantize_bit_exact() {
                 n_kv_head,
                 head_dim,
                 cells,
-                window: 0,
+                window,
                 scale: 1.0,
                 split: split_of(),
-                ring: 0,
+                ring,
             },
             Some(q8_fused.range(0, q8_bytes).expect("q8 fused")),
         )
         .expect("fused decode");
         stream.synchronize().expect("sync");
         assert_eq!(
-            testkit::download(&ctx, &out_fused, q_bytes),
-            testkit::download(&ctx, &out_ref, q_bytes),
+            testkit::read_bytes(&ctx, &out_fused, q_bytes),
+            testkit::read_bytes(&ctx, &out_ref, q_bytes),
             "f32 out mismatch h={n_q_head} kvh={n_kv_head} d={head_dim} m={m} split={use_split}"
         );
         assert_eq!(
-            testkit::download(&ctx, &q8_fused, q8_bytes),
-            testkit::download(&ctx, &q8_ref, q8_bytes),
+            testkit::read_bytes(&ctx, &q8_fused, q8_bytes),
+            testkit::read_bytes(&ctx, &q8_ref, q8_bytes),
             "q8 out mismatch h={n_q_head} kvh={n_kv_head} d={head_dim} m={m} split={use_split}"
         );
     }
@@ -955,5 +956,63 @@ fn with_q8_matches_unfused_decode_plus_quantize_bit_exact() {
     assert!(
         matches!(err_overlap, crate::EngError::BadRequest(_)),
         "{err_overlap:?}"
+    );
+    let err_short = ctx
+        .attn_decode_gemma_with_q8(
+            &stream,
+            AttnDecodeGemmaCall {
+                out: out.range(0, q_bytes).expect("out"),
+                status: None,
+                q: q.range(0, q_bytes).expect("q"),
+                k_codes: kc.range(0, 8 * 4 * 256).expect("kc"),
+                k_scales: ks.range(0, 8 * 4 * 8 * 2).expect("ks"),
+                v_codes: kc.range(0, 8 * 4 * 256).expect("vc"),
+                v_scales: ks.range(0, 8 * 4 * 8 * 2).expect("vs"),
+                kv_len: len.range(0, 4).expect("len"),
+                m: 1,
+                n_q_head: 16,
+                n_kv_head: 8,
+                head_dim: 256,
+                cells: 4,
+                window: 0,
+                scale: 1.0,
+                split: None,
+                ring: 0,
+            },
+            Some(q8_bad.range(0, q8_bytes - 4).expect("short q8")),
+        )
+        .expect_err("undersized out_q8 refused");
+    assert!(
+        matches!(err_short, crate::EngError::BadRequest(_)),
+        "{err_short:?}"
+    );
+    let err_kv_len = ctx
+        .attn_decode_gemma_with_q8(
+            &stream,
+            AttnDecodeGemmaCall {
+                out: out.range(0, q_bytes).expect("out"),
+                status: None,
+                q: q.range(0, q_bytes).expect("q"),
+                k_codes: kc.range(0, 8 * 4 * 256).expect("kc"),
+                k_scales: ks.range(0, 8 * 4 * 8 * 2).expect("ks"),
+                v_codes: kc.range(0, 8 * 4 * 256).expect("vc"),
+                v_scales: ks.range(0, 8 * 4 * 8 * 2).expect("vs"),
+                kv_len: q8_bad.range(0, 4).expect("len in q8"),
+                m: 1,
+                n_q_head: 16,
+                n_kv_head: 8,
+                head_dim: 256,
+                cells: 4,
+                window: 0,
+                scale: 1.0,
+                split: None,
+                ring: 0,
+            },
+            Some(q8_bad.range(0, q8_bytes).expect("q8 overlapping kv_len")),
+        )
+        .expect_err("kv_len-overlapping out_q8 refused");
+    assert!(
+        matches!(err_kv_len, crate::EngError::BadRequest(_)),
+        "{err_kv_len:?}"
     );
 }

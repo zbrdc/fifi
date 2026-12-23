@@ -933,20 +933,26 @@ fn gemma_compare(
     }
     let width = N_Q * head_dim;
     let q8_bytes = crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes(width, n).unwrap();
-    let q8_ref = rig.filled(0, q8_bytes);
-    let q8_fused = rig.filled(0, q8_bytes);
+    let q8_ref = rig.filled(0x5a, q8_bytes);
+    let q8_fused = rig.filled(0xc3, q8_bytes);
     let out_fused = rig.filled(0xa7, n * q_row);
-    rig.ctx
-        .quantize_q8_1(
-            &rig.stream,
-            crate::kernels::cuda::resident::quantize_q8_1::QuantizeCall {
-                x: out.range(0, n * q_row).unwrap(),
-                y: q8_ref.range(0, q8_bytes).unwrap(),
-                k: width,
-                ncols: n,
-            },
-        )
-        .expect("quantize ref");
+    let row_q8_bytes = (width / 32) * 36;
+    for start in (0..n).step_by(64) {
+        let count = (n - start).min(64);
+        rig.ctx
+            .quantize_q8_1(
+                &rig.stream,
+                crate::kernels::cuda::resident::quantize_q8_1::QuantizeCall {
+                    x: out.range(start * q_row, count * q_row).unwrap(),
+                    y: q8_ref
+                        .range(start * row_q8_bytes, count * row_q8_bytes)
+                        .unwrap(),
+                    k: width,
+                    ncols: count,
+                },
+            )
+            .expect("quantize ref");
+    }
     rig.ctx
         .attn_decode_gemma_multi_with_q8(
             &rig.stream,
@@ -978,6 +984,70 @@ fn gemma_compare(
         rig.read(&q8_fused, q8_bytes),
         rig.read(&q8_ref, q8_bytes),
         "gemma fused q8 out, head_dim {head_dim} window {window} ring {ring} split {split:?}"
+    );
+    // Refuse out_q8 overlapping the row table before launch (must not latch TERMINAL).
+    let table_buf = rig.filled(0, q8_bytes + n * super::KV_ROW_BYTES);
+    let bad_tables = rig
+        .ctx
+        .kv_rows_layers(
+            &rig.stream,
+            &table_buf,
+            &[rows
+                .iter()
+                .map(|r| gemma_kv_row(r, head_dim))
+                .collect::<Vec<_>>()],
+        )
+        .expect("bad table");
+    let err = rig
+        .ctx
+        .attn_decode_gemma_multi_with_q8(
+            &rig.stream,
+            DecodeGemmaMultiCall {
+                n_q_head: N_Q,
+                n_kv_head: N_KV,
+                head_dim,
+                window,
+                ring,
+                scale: 1.0,
+                q: q.range(0, n * q_row).unwrap(),
+                rows: &bad_tables[0],
+                split: split.map(|(max_splits, min_keys)| AttnDecodeGemmaSplit {
+                    part: part.range(0, part_floats(n, max_splits) * 4).unwrap(),
+                    max_splits,
+                    min_keys,
+                }),
+                out: out_fused.range(0, n * q_row).unwrap(),
+            },
+            Some(table_buf.range(0, q8_bytes).unwrap()),
+        )
+        .expect_err("rows-overlapping out_q8 refused");
+    assert!(matches!(err, crate::EngError::BadRequest(_)), "{err:?}");
+    let err_short = rig
+        .ctx
+        .attn_decode_gemma_multi_with_q8(
+            &rig.stream,
+            DecodeGemmaMultiCall {
+                n_q_head: N_Q,
+                n_kv_head: N_KV,
+                head_dim,
+                window,
+                ring,
+                scale: 1.0,
+                q: q.range(0, n * q_row).unwrap(),
+                rows: &table,
+                split: split.map(|(max_splits, min_keys)| AttnDecodeGemmaSplit {
+                    part: part.range(0, part_floats(n, max_splits) * 4).unwrap(),
+                    max_splits,
+                    min_keys,
+                }),
+                out: out_fused.range(0, n * q_row).unwrap(),
+            },
+            Some(q8_fused.range(0, q8_bytes - 4).unwrap()),
+        )
+        .expect_err("undersized out_q8 refused");
+    assert!(
+        matches!(err_short, crate::EngError::BadRequest(_)),
+        "{err_short:?}"
     );
 }
 

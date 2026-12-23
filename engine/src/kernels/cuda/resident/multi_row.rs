@@ -1093,6 +1093,8 @@ impl CudaContext {
                     .ok_or_else(|| rule("out_q8", "size overflows"))?;
                 require_fit("out_q8", q8, q8_bytes, 4)?;
                 let q8_claim = Claim::of("out_q8", q8, q8_bytes);
+                let rows_range = call.rows.range()?;
+                require_apart(&q8_claim, &Claim::of("rows", &rows_range, n * KV_ROW_BYTES))?;
                 require_apart(&q8_claim, &out)?;
                 require_apart(&q8_claim, &Claim::of("q", &call.q, q_bytes))?;
                 if let Some(plan) = &call.split {

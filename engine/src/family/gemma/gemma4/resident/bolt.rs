@@ -2789,6 +2789,7 @@ impl Bolt {
             }
             let (at, bytes) = (row * q_rows * 4, count * q_rows * 4);
             let (kat, kbytes) = (row * kv_rows * 4, count * kv_rows * 4);
+            debug_assert_eq!(row, 0, "emit_q8_buf slices sc.q8_ctx from offset 0");
             rotate(row, count, seq.pos.range(0, 4)?)?;
             if physical {
                 let data = Kv8Data {
