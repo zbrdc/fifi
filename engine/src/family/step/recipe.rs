@@ -878,6 +878,16 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     fn observe_routed(&self, _visit: usize, _n: usize) -> Result<(), EngError> {
         Ok(())
     }
+    /// Notifies the model when a captured trunk-graph phase retries after capture refusal or
+    /// replays without executing the body closure (no-op by default).
+    #[cfg(feature = "native-cuda")]
+    fn on_trunk_graph_phase(
+        &self,
+        _visit: usize,
+        _is_post: bool,
+        _event: super::walk::GraphPhaseEvent,
+    ) {
+    }
     /// The widths of the delta-rule layers and the rows of the per-channel rule.
     fn delta(&self) -> Result<(delta::Dims, Option<ChannelRows<'_, D>>), EngError> {
         unsupported(self.family(), "a delta-rule layer")
@@ -1717,6 +1727,37 @@ impl<M: Model> Visits for Walk<'_, M> {
         }
         m.tap(visit, half, Stage::Apply)
     }
+
+    fn graph_state(&self) -> super::walk::WalkGraphState {
+        let core = self.0.core();
+        super::walk::WalkGraphState {
+            cur: core.cur.get(),
+            pending_forward_delta: core.pending_forward_delta.get(),
+        }
+    }
+
+    fn set_graph_state(&self, state: super::walk::WalkGraphState) {
+        let core = self.0.core();
+        core.cur.set(state.cur);
+        core.pending_forward_delta.set(state.pending_forward_delta);
+    }
+
+    fn graph_mode(&self, visit: usize) -> super::walk::VisitGraphMode {
+        let Ok(layer) = DeviceWalk::new(self.0).layer(visit) else {
+            return super::walk::VisitGraphMode::PreForwardWithPost;
+        };
+        if matches!(layer.forward, Forward::Dense(_)) {
+            super::walk::VisitGraphMode::WholeVisit
+        } else if matches!(layer.site, Site::Plain) && self.0.can_defer_forward_delta(visit) {
+            super::walk::VisitGraphMode::PreForwardOnly
+        } else {
+            super::walk::VisitGraphMode::PreForwardWithPost
+        }
+    }
+
+    fn on_graph_phase(&self, visit: usize, is_post: bool, event: super::walk::GraphPhaseEvent) {
+        self.0.on_trunk_graph_phase(visit, is_post, event);
+    }
 }
 
 #[cfg(not(feature = "native-cuda"))]
@@ -1967,6 +2008,37 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
             }
         }
         m.tap(visit, half, Stage::Apply)
+    }
+
+    fn graph_state(&self) -> super::walk::WalkGraphState {
+        let core = self.0.core();
+        super::walk::WalkGraphState {
+            cur: core.cur.get(),
+            pending_forward_delta: core.pending_forward_delta.get(),
+        }
+    }
+
+    fn set_graph_state(&self, state: super::walk::WalkGraphState) {
+        let core = self.0.core();
+        core.cur.set(state.cur);
+        core.pending_forward_delta.set(state.pending_forward_delta);
+    }
+
+    fn graph_mode(&self, visit: usize) -> super::walk::VisitGraphMode {
+        let Ok(layer) = DeviceWalk::new(self.0).layer(visit) else {
+            return super::walk::VisitGraphMode::PreForwardWithPost;
+        };
+        if matches!(layer.forward, Forward::Dense(_)) {
+            super::walk::VisitGraphMode::WholeVisit
+        } else if matches!(layer.site, Site::Plain) && self.0.can_defer_forward_delta(visit) {
+            super::walk::VisitGraphMode::PreForwardOnly
+        } else {
+            super::walk::VisitGraphMode::PreForwardWithPost
+        }
+    }
+
+    fn on_graph_phase(&self, visit: usize, is_post: bool, event: super::walk::GraphPhaseEvent) {
+        self.0.on_trunk_graph_phase(visit, is_post, event);
     }
 }
 

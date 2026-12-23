@@ -140,6 +140,49 @@ pub(crate) enum Half {
     Forward,
 }
 
+/// Host cursor state mutated inside [`Visits::read`] / [`Visits::apply`] during a model walk.
+/// Captured and replayed across per-layer CUDA Graph phases so residual alternation and deferred
+/// forward-delta folding match eager execution identically.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "consumed by CUDA trunk-graphed walk paths")
+)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WalkGraphState {
+    pub(crate) cur: usize,
+    pub(crate) pending_forward_delta: bool,
+}
+
+/// Per-visit CUDA Graph segmentation strategy during trunk-graphed walks.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "consumed by CUDA trunk-graphed walk paths")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VisitGraphMode {
+    /// Capture/replay the full visit (`enter`, both halves, and `input_rows`) in one graph.
+    WholeVisit,
+    /// Capture/replay pre-forward, run `Forward::branch` eagerly, and capture/replay `Forward::apply`
+    /// plus `input_rows` in a post-forward graph.
+    PreForwardWithPost,
+    /// Capture/replay pre-forward, run `Forward::branch` eagerly, and run `Forward::apply` plus
+    /// `input_rows` eagerly (e.g., when deferred delta emits zero device launches).
+    PreForwardOnly,
+}
+
+/// Lifecycle callback events emitted by graphed walk runners to keep model-local host state
+/// synchronized when capture refuses and retries or when a captured graph replays without body
+/// execution.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "consumed by CUDA trunk-graphed walk paths")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GraphPhaseEvent {
+    BeforeCaptureRetry,
+    AfterReplayed,
+}
+
 /// The visits of a model over one chunk of rows.
 pub(crate) trait Visits {
     /// Absolute visit indices of the whole walk.
@@ -167,6 +210,18 @@ pub(crate) trait Visits {
     fn input_rows(&mut self, _visit: usize, _n: usize, _p0: usize) -> Result<(), EngError> {
         Ok(())
     }
+    /// Returns walk-local host cursor state (`cur`, `pending_forward_delta`) at phase boundaries.
+    fn graph_state(&self) -> WalkGraphState {
+        WalkGraphState::default()
+    }
+    /// Restores walk-local host cursor state after replaying or running a graphed visit phase.
+    fn set_graph_state(&self, _state: WalkGraphState) {}
+    /// Selects per-visit CUDA Graph segmentation when per-layer trunk graphs are active.
+    fn graph_mode(&self, _visit: usize) -> VisitGraphMode {
+        VisitGraphMode::PreForwardOnly
+    }
+    /// Notifies the walk owner when a graphed phase either retries after refusal or replays.
+    fn on_graph_phase(&self, _visit: usize, _is_post: bool, _event: GraphPhaseEvent) {}
 }
 
 /// Runs a chunk of `n` rows whose first row sits at `p0` through every visit of `model`. `tap`
@@ -230,6 +285,68 @@ pub(crate) fn visits_in_pre_forward_graphed<V: Visits + ?Sized>(
         model.branch(visit, Half::Forward, n, p0)?;
         model.apply(visit, Half::Forward, n)?;
         model.input_rows(visit, n, p0)?;
+    }
+    Ok(())
+}
+
+/// Runs each visit in `range`, segmenting whole dense visits, pre-forward trunks, and optional
+/// post-forward applies across per-layer graph phases while keeping dynamic `Forward::branch`
+/// execution eager and preserving [`WalkGraphState`] across replayed phases.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "consumed by CUDA trunk-graphed walk paths")
+)]
+pub(crate) fn visits_in_trunk_graphed<V: Visits + ?Sized>(
+    model: &mut V,
+    range: Range<usize>,
+    n: usize,
+    p0: usize,
+    mut replay: impl FnMut(
+        usize,
+        bool,
+        &mut V,
+        &mut dyn FnMut(&mut V) -> Result<WalkGraphState, EngError>,
+    ) -> Result<WalkGraphState, EngError>,
+) -> Result<(), EngError> {
+    for visit in range {
+        match model.graph_mode(visit) {
+            VisitGraphMode::WholeVisit => {
+                let out = replay(visit, false, model, &mut |m| {
+                    m.enter(visit, n, p0)?;
+                    for half in [Half::Mixer, Half::Forward] {
+                        m.read(visit, half, n)?;
+                        m.branch(visit, half, n, p0)?;
+                        m.apply(visit, half, n)?;
+                    }
+                    m.input_rows(visit, n, p0)?;
+                    Ok(m.graph_state())
+                })?;
+                model.set_graph_state(out);
+            }
+            mode @ (VisitGraphMode::PreForwardWithPost | VisitGraphMode::PreForwardOnly) => {
+                let pre_out = replay(visit, false, model, &mut |m| {
+                    m.enter(visit, n, p0)?;
+                    m.read(visit, Half::Mixer, n)?;
+                    m.branch(visit, Half::Mixer, n, p0)?;
+                    m.apply(visit, Half::Mixer, n)?;
+                    m.read(visit, Half::Forward, n)?;
+                    Ok(m.graph_state())
+                })?;
+                model.set_graph_state(pre_out);
+                model.branch(visit, Half::Forward, n, p0)?;
+                if mode == VisitGraphMode::PreForwardWithPost {
+                    let post_out = replay(visit, true, model, &mut |m| {
+                        m.apply(visit, Half::Forward, n)?;
+                        m.input_rows(visit, n, p0)?;
+                        Ok(m.graph_state())
+                    })?;
+                    model.set_graph_state(post_out);
+                } else {
+                    model.apply(visit, Half::Forward, n)?;
+                    model.input_rows(visit, n, p0)?;
+                }
+            }
+        }
     }
     Ok(())
 }

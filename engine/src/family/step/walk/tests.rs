@@ -297,3 +297,144 @@ fn no_logits_chunks_route_through_run_chunk_no_logits() {
         ]
     );
 }
+
+#[test]
+fn trunk_graphed_walk_segments_dense_deferred_plain_and_post_visits() {
+    use super::{GraphPhaseEvent, VisitGraphMode, WalkGraphState, visits_in_trunk_graphed};
+    use std::cell::Cell;
+
+    struct SegModel {
+        calls: RefCell<Vec<(&'static str, usize)>>,
+        cur: Cell<usize>,
+        pending: Cell<bool>,
+        modes: [VisitGraphMode; 3],
+    }
+
+    impl Visits for SegModel {
+        fn range(&self) -> Range<usize> {
+            0..self.modes.len()
+        }
+        fn enter(&mut self, visit: usize, _n: usize, _p0: usize) -> Result<(), EngError> {
+            self.calls.borrow_mut().push(("enter", visit));
+            Ok(())
+        }
+        fn read(&mut self, visit: usize, half: Half, _n: usize) -> Result<(), EngError> {
+            self.calls.borrow_mut().push((
+                match half {
+                    Half::Mixer => "mix_read",
+                    Half::Forward => "fwd_read",
+                },
+                visit,
+            ));
+            if half == Half::Mixer && self.pending.replace(false) {
+                self.cur.set(1 - self.cur.get());
+            }
+            Ok(())
+        }
+        fn branch(
+            &mut self,
+            visit: usize,
+            half: Half,
+            _n: usize,
+            _p0: usize,
+        ) -> Result<(), EngError> {
+            self.calls.borrow_mut().push((
+                match half {
+                    Half::Mixer => "mix_branch",
+                    Half::Forward => "fwd_branch",
+                },
+                visit,
+            ));
+            Ok(())
+        }
+        fn apply(&mut self, visit: usize, half: Half, _n: usize) -> Result<(), EngError> {
+            self.calls.borrow_mut().push((
+                match half {
+                    Half::Mixer => "mix_apply",
+                    Half::Forward => "fwd_apply",
+                },
+                visit,
+            ));
+            if half == Half::Forward {
+                match self.modes[visit] {
+                    VisitGraphMode::PreForwardOnly => self.pending.set(true),
+                    VisitGraphMode::PreForwardWithPost | VisitGraphMode::WholeVisit => {
+                        self.cur.set(1 - self.cur.get());
+                    }
+                }
+            }
+            Ok(())
+        }
+        fn input_rows(&mut self, visit: usize, _n: usize, _p0: usize) -> Result<(), EngError> {
+            self.calls.borrow_mut().push(("input_rows", visit));
+            Ok(())
+        }
+        fn graph_state(&self) -> WalkGraphState {
+            WalkGraphState {
+                cur: self.cur.get(),
+                pending_forward_delta: self.pending.get(),
+            }
+        }
+        fn set_graph_state(&self, state: WalkGraphState) {
+            self.cur.set(state.cur);
+            self.pending.set(state.pending_forward_delta);
+        }
+        fn graph_mode(&self, visit: usize) -> VisitGraphMode {
+            self.modes[visit]
+        }
+    }
+
+    let mut eager = SegModel {
+        calls: RefCell::new(Vec::new()),
+        cur: Cell::new(0),
+        pending: Cell::new(false),
+        modes: [
+            VisitGraphMode::WholeVisit,
+            VisitGraphMode::PreForwardOnly,
+            VisitGraphMode::PreForwardWithPost,
+        ],
+    };
+    let mut graphed = SegModel {
+        calls: RefCell::new(Vec::new()),
+        cur: Cell::new(0),
+        pending: Cell::new(false),
+        modes: eager.modes,
+    };
+
+    visits_in(&mut eager, 0..3, 1, 5, |_, _| Ok(())).unwrap();
+    let mut phases = Vec::new();
+    let mut saved: std::collections::BTreeMap<(usize, bool), WalkGraphState> =
+        std::collections::BTreeMap::new();
+    // Pass 1: record all phases and check identical trace order + final cursor state.
+    visits_in_trunk_graphed(&mut graphed, 0..3, 1, 5, |visit, is_post, m, body| {
+        phases.push((visit, is_post));
+        let out = body(m)?;
+        saved.insert((visit, is_post), out);
+        Ok(out)
+    })
+    .unwrap();
+    assert_eq!(*eager.calls.borrow(), *graphed.calls.borrow());
+    assert_eq!(eager.graph_state(), graphed.graph_state());
+    assert_eq!(phases, vec![(0, false), (1, false), (2, false), (2, true)]);
+
+    // Pass 2: replay without running closures — only dynamic Forward::branch and deferred apply run,
+    // while saved WalkGraphState transitions reproduce the exact same cursor state at the end.
+    graphed.calls.borrow_mut().clear();
+    graphed.cur.set(0);
+    graphed.pending.set(false);
+    visits_in_trunk_graphed(&mut graphed, 0..3, 1, 5, |visit, is_post, _m, _body| {
+        Ok(*saved.get(&(visit, is_post)).unwrap())
+    })
+    .unwrap();
+    assert_eq!(
+        *graphed.calls.borrow(),
+        vec![
+            ("fwd_branch", 1),
+            ("fwd_apply", 1),
+            ("input_rows", 1),
+            ("fwd_branch", 2),
+        ]
+    );
+    assert_eq!(eager.graph_state(), graphed.graph_state());
+    let _ = GraphPhaseEvent::BeforeCaptureRetry;
+}

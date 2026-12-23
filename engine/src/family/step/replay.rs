@@ -324,14 +324,29 @@ impl<T: Copy> Replay<T> {
         &mut self,
         ctx: &CudaContext,
         stream: &DeviceStream,
-        mut holds: Vec<ArenaHold>,
-        mut body: impl FnMut() -> Result<T, EngError>,
+        holds: Vec<ArenaHold>,
+        body: impl FnMut() -> Result<T, EngError>,
     ) -> Result<T, EngError> {
+        self.run_with_holds_hooked(ctx, stream, holds, || {}, body)
+            .map(|(left, _)| left)
+    }
+
+    /// Runs one step on `stream` with caller-owned `holds`, invoking `on_retry` before retrying
+    /// after a graph capture refusal and returning `(left, replayed)` so callers can distinguish
+    /// a freshly launched graph replay (`body` skipped) from cold/captured/refused execution.
+    pub(crate) fn run_with_holds_hooked(
+        &mut self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        mut holds: Vec<ArenaHold>,
+        mut on_retry: impl FnMut(),
+        mut body: impl FnMut() -> Result<T, EngError>,
+    ) -> Result<(T, bool), EngError> {
         match std::mem::take(&mut self.state) {
             State::Cold => {
                 let left = body()?;
                 self.state = State::Warm;
-                Ok(left)
+                Ok((left, false))
             }
             State::Warm => {
                 holds.push(ctx.workspace_hold()?);
@@ -341,11 +356,12 @@ impl<T: Copy> Replay<T> {
                         graph.launch(stream)?;
                         self.state = State::Recorded(graph);
                         self.left = Some(left);
-                        Ok(left)
+                        Ok((left, false))
                     }
                     Err(refusal) if is_capture_refusal(&refusal) => {
                         self.state = State::Refused;
-                        body()
+                        on_retry();
+                        Ok((body()?, false))
                     }
                     Err(failure) => Err(failure),
                 }
@@ -354,13 +370,14 @@ impl<T: Copy> Replay<T> {
                 let launched = graph.launch(stream);
                 self.state = State::Recorded(graph);
                 launched?;
-                self.left.ok_or_else(|| {
+                let left = self.left.ok_or_else(|| {
                     EngError::BadRequest("a recorded step lost its host state".to_owned())
-                })
+                })?;
+                Ok((left, true))
             }
             State::Refused => {
                 self.state = State::Refused;
-                body()
+                Ok((body()?, false))
             }
         }
     }
@@ -446,6 +463,177 @@ impl LayerReplays {
             self.disarm();
         }
         result
+    }
+}
+
+/// Shared per-layer CUDA Graph replay cache for single-token walks across shared model families
+/// (`LoopStep`, `Raon1Device`, `Inkling2`), capturing dense visits whole and MoE visits in static
+/// pre/post phases while leaving dynamic routed-MoE dispatch eager when `moe_heat_disables_graph`.
+///
+/// Keyed by caller-defined state (such as decode bucket) so position-bucketed attention grids
+/// never replay against stale kernels, and disarms all layers if capture is refused.
+#[cfg(feature = "native-cuda")]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "consumed by LoopStep, Raon1Device, and Inkling2 trunk-graph wiring"
+    )
+)]
+#[derive(Default)]
+pub(crate) struct TrunkGraphSet {
+    armed: bool,
+    key: Option<u64>,
+    pre: Vec<Replay<super::walk::WalkGraphState>>,
+    post: Vec<Replay<super::walk::WalkGraphState>>,
+}
+
+#[cfg(feature = "native-cuda")]
+impl TrunkGraphSet {
+    pub(crate) const ENV_SWITCH: &'static str = "FIFI_STEP_TRUNK_GRAPH";
+
+    /// Creates a trunk-graph set; allocates no per-layer slots unless `armed` is true.
+    pub(crate) fn new(armed: bool) -> Self {
+        Self {
+            armed,
+            key: None,
+            pre: Vec::new(),
+            post: Vec::new(),
+        }
+    }
+
+    /// Creates a trunk-graph set governed by tri-state switch `var` (default off).
+    pub(crate) fn from_env(var: &'static str, allow: bool) -> Self {
+        let raw = std::env::var_os(var);
+        let armed = allow && crate::env_switch::eval_scoped_switch(var, raw.as_deref(), false);
+        Self::new(armed)
+    }
+
+    /// Creates a trunk-graph set governed by [`Self::ENV_SWITCH`] (`FIFI_STEP_TRUNK_GRAPH`).
+    pub(crate) fn from_step_env(allow: bool) -> Self {
+        Self::from_env(Self::ENV_SWITCH, allow)
+    }
+
+    /// Whether per-layer trunk graph capture/replay is currently armed.
+    pub(crate) fn armed(&self) -> bool {
+        self.armed
+    }
+
+    /// Drops captured graphs while preserving `armed` so subsequent tokens can recapture cleanly.
+    pub(crate) fn clear(&mut self) {
+        self.key = None;
+        self.pre.clear();
+        self.post.clear();
+    }
+
+    /// Disables trunk replay across every layer and frees any already-captured graphs.
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+        self.clear();
+    }
+
+    /// Whether layer `layer` holds a recorded pre-forward/whole graph (or post-forward graph).
+    #[cfg(test)]
+    pub(crate) fn is_recorded(&self, layer: usize) -> bool {
+        self.pre.get(layer).is_some_and(Replay::recorded)
+            || self.post.get(layer).is_some_and(Replay::recorded)
+    }
+
+    fn run_phase<V: super::walk::Visits + ?Sized>(
+        &mut self,
+        visit: usize,
+        is_post: bool,
+        model: &mut V,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        holds: Vec<ArenaHold>,
+        body: &mut dyn FnMut(&mut V) -> Result<super::walk::WalkGraphState, EngError>,
+    ) -> Result<(super::walk::WalkGraphState, bool), EngError> {
+        if !self.armed {
+            return Ok((body(model)?, false));
+        }
+        let table = if is_post {
+            &mut self.post
+        } else {
+            &mut self.pre
+        };
+        if visit >= table.len() {
+            table.resize_with(visit + 1, Replay::default);
+        }
+        let (out, replayed) = table[visit].run_with_holds_hooked(
+            ctx,
+            stream,
+            holds,
+            || {
+                model.on_graph_phase(
+                    visit,
+                    is_post,
+                    super::walk::GraphPhaseEvent::BeforeCaptureRetry,
+                )
+            },
+            || body(model),
+        )?;
+        let recorded = table[visit].recorded();
+        let refused = table[visit].is_refused();
+        if replayed {
+            model.on_graph_phase(visit, is_post, super::walk::GraphPhaseEvent::AfterReplayed);
+        }
+        if refused {
+            self.disarm();
+        }
+        Ok((out, recorded))
+    }
+
+    /// Runs `model.begin(n)` followed by [`Self::run_walk`] over `model.range()`, matching
+    /// [`super::walk::visits`] while preserving per-layer trunk graph capture/replay.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_full_walk<V: super::walk::Visits + ?Sized>(
+        &mut self,
+        model: &mut V,
+        n: usize,
+        p0: usize,
+        key: u64,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        holds: impl FnMut() -> Result<Vec<ArenaHold>, EngError>,
+    ) -> Result<bool, EngError> {
+        model.begin(n)?;
+        let range = model.range();
+        self.run_walk(model, range, n, p0, key, ctx, stream, holds)
+    }
+
+    /// Runs `range` on `model` through [`super::walk::visits_in_trunk_graphed`] when `n == 1 && self.armed`,
+    /// falling back cleanly to eager `visits_in` otherwise. Returns `Ok(true)` if any captured
+    /// graph launched during the walk so the caller can arm VMM reader fences.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_walk<V: super::walk::Visits + ?Sized>(
+        &mut self,
+        model: &mut V,
+        range: std::ops::Range<usize>,
+        n: usize,
+        p0: usize,
+        key: u64,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        mut holds: impl FnMut() -> Result<Vec<ArenaHold>, EngError>,
+    ) -> Result<bool, EngError> {
+        if n != 1 || !self.armed {
+            super::walk::visits_in(model, range, n, p0, |_, _| Ok(()))?;
+            return Ok(false);
+        }
+        if self.key != Some(key) {
+            self.clear();
+            self.key = Some(key);
+        }
+        let mut any_recorded = false;
+        super::walk::visits_in_trunk_graphed(model, range, n, p0, |visit, is_post, m, body| {
+            let phase_holds = holds()?;
+            let (out, recorded) =
+                self.run_phase(visit, is_post, m, ctx, stream, phase_holds, body)?;
+            any_recorded |= recorded;
+            Ok(out)
+        })?;
+        Ok(any_recorded)
     }
 }
 
@@ -1043,5 +1231,38 @@ mod tests {
                 "{off} should stay off / roll back"
             );
         }
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn trunk_graph_set_switch_clear_and_disarm_preserve_invariants() {
+        use std::ffi::OsStr;
+        assert!(!crate::env_switch::eval_scoped_switch(
+            TrunkGraphSet::ENV_SWITCH,
+            None,
+            false
+        ));
+        for on in ["1", "true", "on"] {
+            assert!(crate::env_switch::eval_scoped_switch(
+                TrunkGraphSet::ENV_SWITCH,
+                Some(OsStr::new(on)),
+                false
+            ));
+        }
+        for off in ["0", "false", "off", "no", "yes", "invalid"] {
+            assert!(!crate::env_switch::eval_scoped_switch(
+                TrunkGraphSet::ENV_SWITCH,
+                Some(OsStr::new(off)),
+                false
+            ));
+        }
+
+        let mut set = TrunkGraphSet::new(true);
+        assert!(set.armed());
+        assert!(!set.is_recorded(0));
+        set.clear();
+        assert!(set.armed());
+        set.disarm();
+        assert!(!set.armed());
     }
 }
