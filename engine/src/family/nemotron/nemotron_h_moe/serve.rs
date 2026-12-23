@@ -508,14 +508,18 @@ mod tests {
         let load_s = t_load.elapsed().as_secs_f64();
         let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
         let mut expert_store = None;
-        let piece = 512usize;
+        let piece = std::env::var("FIFI_CASCADE3_PIECE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(512);
         let init = step_spec_from_nemotron_h_moe(&spec, false).unwrap();
         let mut step = LoopStep::open_spec_planned(
             Rc::clone(&ctx),
             loaded,
             init.plan_spec,
             spec.context_length as usize,
-            Some(2048),
+            Some(2560),
             keep_free,
             1,
             true,
@@ -541,24 +545,69 @@ mod tests {
                 .unwrap_or(0)
         };
 
-        let prompt: Vec<u32> = (0..512).map(|i| 100 + (i % 1000) as u32).collect();
+        let sweep = std::env::var("FIFI_CASCADE3_SWEEP").is_ok_and(|v| v == "1");
+        let prefill_n = std::env::var("FIFI_CASCADE3_PREFILL_N")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(512);
+        let sizes: Vec<usize> = if sweep {
+            vec![512, 1024, 2048]
+        } else {
+            vec![prefill_n]
+        };
+        let max_n = *sizes.iter().max().unwrap();
+        let full_prompt: Vec<u32> = (0..max_n).map(|i| 100 + (i % 1000) as u32).collect();
         // Warmup 8 tokens
         card.reset().unwrap();
-        card.feed_rows(&prompt[..8], 0).unwrap();
+        card.feed_rows(&full_prompt[..8], 0).unwrap();
         card.reset().unwrap();
 
+        let mut last_prefill_ms = 0.0f64;
+        let mut last_prefill_tps = 0.0f64;
+        let mut last_n = 0usize;
         let io_before = read_bytes();
-        let t_prefill = Instant::now();
-        card.feed_rows(&prompt, 0).unwrap();
-        card.step.stream().synchronize().unwrap();
-        let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
-        let prefill_tps = prompt.len() as f64 / (prefill_ms / 1e3);
+        for &n in &sizes {
+            card.reset().unwrap();
+            let prompt = &full_prompt[..n];
+            let t_prefill = Instant::now();
+            card.feed_rows(prompt, 0).unwrap();
+            card.step.stream().synchronize().unwrap();
+            let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
+            let prefill_tps = prompt.len() as f64 / (prefill_ms / 1e3);
+            println!(
+                "cascade3_iq4_nl_prefill: piece={piece} n={n} ms={prefill_ms:.2} tps={prefill_tps:.1}"
+            );
+            last_prefill_ms = prefill_ms;
+            last_prefill_tps = prefill_tps;
+            last_n = n;
+        }
 
         let decode_steps = 32usize;
+        let greedy_summary = if card.takes_tokens() {
+            let mut gtok = 42u32;
+            let t_greedy = Instant::now();
+            for step_idx in 0..decode_steps {
+                gtok = card
+                    .decode_token(gtok, last_n + step_idx, spec.vocab_size)
+                    .unwrap();
+            }
+            card.step.stream().synchronize().unwrap();
+            let greedy_ms = t_greedy.elapsed().as_secs_f64() * 1e3;
+            let greedy_tps = decode_steps as f64 / (greedy_ms / 1e3);
+            format!("{greedy_ms:.2}ms ({greedy_tps:.2} tok/s)")
+        } else {
+            "skipped(no_device_table)".to_owned()
+        };
+
+        // Reset to the same prompt end position for full-logits decode baseline.
+        card.reset().unwrap();
+        card.feed_rows(&full_prompt[..512], 0).unwrap();
+        card.step.stream().synchronize().unwrap();
         let mut tok = 42u32;
         let t_decode = Instant::now();
         for step_idx in 0..decode_steps {
-            let logits = card.logits(tok, prompt.len() + step_idx).unwrap();
+            let logits = card.logits(tok, 512 + step_idx).unwrap();
             assert_eq!(logits.len(), spec.vocab_size);
             tok = (tok + 1) % 1000 + 1;
         }
@@ -567,7 +616,8 @@ mod tests {
         let decode_tps = decode_steps as f64 / (decode_ms / 1e3);
         let io_delta = read_bytes().saturating_sub(io_before);
         println!(
-            "cascade3_iq4_nl_cuda: load={load_s:.2}s ctx={rows} prefill_512={prefill_ms:.2}ms ({prefill_tps:.1} tok/s) decode_32={decode_ms:.2}ms ({decode_tps:.2} tok/s) steady_disk_read_bytes={io_delta}"
+            "cascade3_iq4_nl_cuda: load={load_s:.2}s ctx={rows} piece={piece} last_n={last_n} prefill_last={last_prefill_ms:.2}ms ({last_prefill_tps:.1} tok/s) greedy_32={greedy_summary} logits_32={decode_ms:.2}ms ({decode_tps:.2} tok/s) takes_tokens={} steady_disk_read_bytes={io_delta}",
+            card.takes_tokens()
         );
     }
 }
