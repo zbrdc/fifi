@@ -1767,6 +1767,22 @@ impl<E: PartHost> PooledSessions<E> {
         self.apply_progressive_growth_step_rolling_back(growth, saved_coordinator)
     }
 
+    /// The turn credit sizing reserves for `slot`. A request that keeps `warm_idle` for adoption
+    /// reserves only the cells its placeholder holds: adoption replaces the placeholder with a
+    /// warm entry whose lease target already covers those tokens, and the lease target is checked
+    /// against the real total when adoption or `ensure_sized_if_pending` applies it. A session
+    /// that already holds more cells than the request needs keeps the reservation it had.
+    fn sizing_turn_credit(
+        preserve_warm_for_prefix: bool,
+        slot: &Rc<SeqSlot<E::Part>>,
+        cells: usize,
+    ) -> usize {
+        if !preserve_warm_for_prefix {
+            return cells;
+        }
+        slot.inner.borrow().lease.cells().min(cells)
+    }
+
     fn reserve_progressive_turn(
         &mut self,
         credit_id: u64,
@@ -5270,7 +5286,11 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             }
             // Reserve physical KV capacity and run expert cache contraction BEFORE committing
             // cells from `CellPool`.
-            let res = self.reserve_progressive_turn(credit_id, 0, cells);
+            let res = self.reserve_progressive_turn(
+                credit_id,
+                0,
+                Self::sizing_turn_credit(preserve_warm_for_prefix, &st.slot, cells),
+            );
             self.map_alloc_err(res)?;
             let est_decode = completion_limit.map_or(INITIAL_CELLS, |c| c as usize);
             let _ = self.step_phase_turn(WorkloadTurn {
@@ -8474,6 +8494,85 @@ mod tests {
         // 1. SeedIdle in Auto mode keeps initial part warm without tearing down GPU buffers.
         assert_eq!(tel.snapshot().park_seed_idle, 0);
         assert!(engine.session_has_part(&s1));
+    #[test]
+    fn a_warm_session_is_not_counted_twice_when_the_next_turn_is_sized_to_adopt_it() {
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 20,
+        });
+        let mut step = fake_with_progressive_kv(262_144, false);
+        step.parking_armed = true;
+        step.anchoring_armed = true;
+        step.telemetry = Some(Arc::clone(&tel));
+        let (mut engine, mut s1) =
+            PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine");
+        let cancel = AtomicBool::new(false);
+        fn coord(engine: &Engine) -> &StepProgressiveKvCoordinator {
+            engine.step.progressive_kv().expect("coordinator")
+        }
+        let rung = |engine: &Engine| coord(engine).physical_tokens();
+
+        // Turn 0: a 66,000-token prompt on the 131,072-token rung, then parked warm.
+        let prompt: Vec<u32> = (0..66_000).map(|i| (i % 7) + 1).collect();
+        engine
+            .reset_for_request(&mut s1, prompt.len() + 16, Some(4), true)
+            .expect("first turn");
+        engine.prefill(&mut s1, &prompt).expect("prefill");
+        let mut g1 = generation(2);
+        engine.decode(&mut s1, &mut g1).expect("decode");
+        let first_turn_history = engine.history(&s1).to_vec();
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park warm");
+        assert_eq!(engine.warm_idle.len(), 1);
+        assert_eq!(rung(&engine), 131_072);
+        assert_eq!(coord(&engine).populated_tokens(), first_turn_history.len());
+
+        // Turn 1: a continuation, sized for adoption. Its own 66K credit plus the warm session's
+        // 66,0xx tokens exceeds the rung; the placeholder holds only its own lease until it adopts
+        // the entry, whose lease target covers those tokens, so sizing must not grow the pool.
+        let mut continuation = first_turn_history.clone();
+        continuation.extend_from_slice(&[3, 4]);
+        let mut s2 = engine.new_session().expect("s2");
+        engine
+            .reset_for_request(&mut s2, continuation.len() + 8, Some(4), true)
+            .expect("second turn sizing");
+        assert_eq!(rung(&engine), 131_072);
+        assert_eq!(engine.warm_idle.len(), 1);
+        let (placeholder_credit, placeholder_lease) = {
+            let inner = s2.slot.inner.borrow();
+            (inner.credit_id, inner.lease.cells())
+        };
+        assert_eq!(
+            coord(&engine).session_state(placeholder_credit),
+            (0, placeholder_lease)
+        );
+        assert_eq!(coord(&engine).populated_tokens(), first_turn_history.len());
+        assert_eq!(coord(&engine).committed_turn_credits(), placeholder_lease);
+
+        // Adoption takes the warm entry, and the real total (the lease target) still fits.
+        let restored = engine
+            .restore_prefix_under(&mut s2, &continuation, continuation.len() - 1)
+            .expect("adopt the warm entry");
+        assert_eq!(restored, first_turn_history.len());
+        assert_eq!(engine.warm_idle.len(), 0);
+        engine
+            .prefill(&mut s2, &continuation[restored..])
+            .expect("prefill the tail");
+        assert_eq!(rung(&engine), 131_072);
+        let after = coord(&engine);
+        assert_eq!(after.populated_tokens(), continuation.len());
+        assert_eq!(
+            after.outstanding_credits(),
+            after.populated_tokens() + after.committed_turn_credits()
+        );
+        assert!(after.outstanding_credits() <= 131_072);
+        assert!(after.outstanding_credits() <= s2.slot.inner.borrow().lease.cells());
+    }
+
 
         // 2. Turn 1 (< 70% utilization): prefill 260 tokens, save TurnPreThink, decode 2, IdleTurnEnd.
         let mut t1_prompt: Vec<u32> = (0..260).map(|i| (i % 7) + 1).collect();
@@ -11514,11 +11613,12 @@ mod tests {
         assert_eq!(engine.warm_idle_len(), 2);
 
         // Cumulative warm_idle credits = 36_000; a 34_000-token request needs 70_000 > 65_536.
-        // Progressive KV must reclaim warm_idle entries instead of returning MemoryPlan.
+        // Sizing reserves only the placeholder's lease; the lease target then reclaims a
+        // warm_idle entry instead of returning MemoryPlan.
         let mut s3 = engine.new_session().expect("s3");
         let p34: Vec<u32> = (0..34_000u32).map(|i| (i % 23) + 5).collect();
         ExecutorOps::reset_for_request(&mut engine, &mut s3, p34.len(), Some(32), true)
-            .expect("34K request must reclaim warm_idle and succeed");
+            .expect("34K request must size without a refusal");
         ExecutorOps::prefill(&mut engine, &mut s3, &p34).expect("prefill p34");
         ExecutorOps::boundary(&mut engine, &mut s3);
         // Evicting one warm_idle entry leaves 18_000 + 34_000 = 52_000 <= 65_536.
