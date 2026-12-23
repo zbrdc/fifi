@@ -3616,6 +3616,9 @@ pub(crate) struct DiskReadItem {
     pub(crate) slot_idx: usize,
     pub(crate) len: usize,
     pub(crate) expected_digest: [u8; 32],
+    /// Route through the buffered descriptor so shared (`chunk_refcount >= 2`) blocks overflowed
+    /// past `park_budget_mib` hit the OS page cache instead of amplifying `O_DIRECT` NVMe reads.
+    pub(crate) prefer_buffered: bool,
 }
 
 /// Coalesced slab read buffer plus verified `(out_idx, byte_offset, byte_len)` slices inside `buf`.
@@ -3792,16 +3795,22 @@ pub(crate) fn execute_coalesced_slab_reads(
     let max_run_slots = (MAX_COALESCED_RUN_BYTES / stride).max(1);
 
     let mut sorted: Vec<DiskReadItem> = disk_items.to_vec();
-    sorted.sort_unstable_by_key(|item| item.slot_idx);
+    sorted.sort_unstable_by_key(|item| (item.slot_idx, !item.prefer_buffered));
+    for i in 1..sorted.len() {
+        if sorted[i].slot_idx == sorted[i - 1].slot_idx {
+            sorted[i].prefer_buffered |= sorted[i - 1].prefer_buffered;
+        }
+    }
 
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut run_start = 0usize;
     for i in 1..sorted.len() {
         let prev = sorted[i - 1].slot_idx;
         let cur = sorted[i].slot_idx;
+        let same_mode = sorted[i].prefer_buffered == sorted[i - 1].prefer_buffered;
         let contiguous = cur == prev || cur == prev.saturating_add(1);
         let span_slots = cur.saturating_sub(sorted[run_start].slot_idx) + 1;
-        if !contiguous || span_slots > max_run_slots {
+        if !same_mode || !contiguous || span_slots > max_run_slots {
             runs.push((run_start, i));
             run_start = i;
         }
@@ -3853,7 +3862,8 @@ pub(crate) fn execute_coalesced_slab_reads(
         if let Some((_, max_len)) = prev_slot {
             unique_logical_bytes = unique_logical_bytes.saturating_add(max_len as u64);
         }
-        let use_direct = direct_file.is_some() && direct_io_report.active;
+        let use_direct =
+            direct_file.is_some() && direct_io_report.active && !slice[0].prefer_buffered;
         let (read_bytes, mem_align) = if use_direct {
             let ralign = direct_io_report.alignment.read_offset_align_bytes.max(1);
             let aligned = align_up_checked_usize(run_bytes, ralign).ok_or_else(|| {
@@ -5512,6 +5522,7 @@ impl FreelistSpillStore {
                 slot_idx: meta.slot_idx,
                 len: meta.len,
                 expected_digest,
+                prefer_buffered: false,
             });
         }
 
@@ -5690,11 +5701,37 @@ impl FreelistSpillStore {
         self.last_read_metrics
     }
 
+    /// Like [`Self::prepare_disk_read_items`], but marks items where `is_shared(&cid)` is true to
+    /// prefer the buffered descriptor under `O_DIRECT` so shared prefix blocks overflowing
+    /// `park_budget_mib` hit the OS page cache instead of re-reading physical NVMe per client.
+    pub(crate) fn prepare_disk_read_items_with_shared(
+        &mut self,
+        requests: &[(usize, ChunkId)],
+        is_shared: impl Fn(&ChunkId) -> bool,
+    ) -> Result<(Vec<(usize, VerifiedBlockBytes)>, Vec<DiskReadItem>), DiskReadErr> {
+        let (ready, mut disk_items) = self.prepare_disk_read_items(requests)?;
+        for item in &mut disk_items {
+            item.prefer_buffered = is_shared(&item.chunk_id);
+        }
+        Ok((ready, disk_items))
+    }
+
     pub(crate) fn read_verified_batch(
         &mut self,
         requests: &[(usize, ChunkId)],
     ) -> Result<VerifiedBatch, DiskReadErr> {
-        let (mut ready, disk_items) = self.prepare_disk_read_items(requests)?;
+        self.read_verified_batch_with_shared(requests, |_| false)
+    }
+
+    /// Like [`Self::read_verified_batch`], but routes shared items (`is_shared(&cid)`) through the
+    /// buffered descriptor when `O_DIRECT` is active.
+    pub(crate) fn read_verified_batch_with_shared(
+        &mut self,
+        requests: &[(usize, ChunkId)],
+        is_shared: impl Fn(&ChunkId) -> bool,
+    ) -> Result<VerifiedBatch, DiskReadErr> {
+        let (mut ready, disk_items) =
+            self.prepare_disk_read_items_with_shared(requests, is_shared)?;
         let summary = match self.execute_disk_read_items_summary_with_pool(
             &disk_items,
             (!self.read_pool_disabled.load(Ordering::Acquire))
@@ -9007,7 +9044,10 @@ impl SessionParkStore {
                     "session_park: NVMe store absent".into(),
                 ));
             };
-            let (loaded, _coalesced) = match nvme.read_verified_batch(&nvme_reqs) {
+            let (loaded, _coalesced) = match nvme
+                .read_verified_batch_with_shared(&nvme_reqs, |cid| {
+                    self.chunk_refcount.get(cid).copied().unwrap_or(0) >= 2
+                }) {
                 Ok(ok) => ok,
                 Err((bad_cids, err)) => {
                     for cid in &bad_cids {
@@ -11251,7 +11291,9 @@ impl SessionParkStore {
                         plan_failed = true;
                         break;
                     };
-                    match nvme.prepare_disk_read_items(&nvme_reqs) {
+                    match nvme.prepare_disk_read_items_with_shared(&nvme_reqs, |cid| {
+                        self.chunk_refcount.get(cid).copied().unwrap_or(0) >= 2
+                    }) {
                         Ok(pair) => pair,
                         Err((bad_cids, _)) => {
                             for cid in &bad_cids {
@@ -14736,6 +14778,16 @@ mod tests {
             assert_eq!(loaded_no_amp[0].0, BlockTier::Nvme);
             assert_eq!(store.block_tier.get(&shared_cid), Some(&BlockTier::Nvme));
             assert!(!store.nvme.as_ref().unwrap().has_committed_slot(&u3_cid));
+            assert!(
+                store.last_loaded_nvme_metrics.page_cache_read_bytes >= full_block_bytes as u64,
+                "shared refcount>=2 NVMe block must route through buffered descriptor under O_DIRECT: {:?}",
+                store.last_loaded_nvme_metrics
+            );
+            assert!(
+                store.last_loaded_nvme_metrics.direct_nvme_read_bytes >= full_block_bytes as u64,
+                "unshared refcount==1 NVMe block must stay on O_DIRECT: {:?}",
+                store.last_loaded_nvme_metrics
+            );
 
             // Once the victim is already committed on NVMe, promotion succeeds with zero NVMe writes.
             let u3_key = store.park_key_for(&u3_cid);

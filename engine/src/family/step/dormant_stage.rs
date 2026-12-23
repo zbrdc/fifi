@@ -2564,6 +2564,7 @@ impl NvmeSpillFile {
                 slot_idx: slot.slot_idx,
                 len: slot.len,
                 expected_digest: slot.digest,
+                prefer_buffered: false,
             });
             meta_by_req.push((req_idx, block_idx, chunk_id, slot.valid_tokens, slot.digest));
         }
