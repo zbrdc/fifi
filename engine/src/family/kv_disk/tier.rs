@@ -746,7 +746,7 @@ impl DiskTier {
                         return false;
                     }
                 }
-                if done && let Some(copy) = self.copying.take() {
+                if let Some(copy) = self.copying.take_if(|_| done) {
                     self.finishing.push(Finishing::new(copy.job, copy.held));
                 }
             }

@@ -8179,6 +8179,15 @@ impl SessionParkStore {
         self.pin_anchor_chunks_logged(&[chunk_id], Some(tx));
     }
 
+    // An early miss can evict a later hit whose device copy is no longer readable.
+    fn pin_existing_blocks(&mut self, tx: &mut SaveTransaction, chunks: &[ChunkId]) {
+        for &cid in chunks {
+            if self.has_block(&cid) {
+                self.temp_pin(tx, cid);
+            }
+        }
+    }
+
     fn pin_anchor_chunks_logged(
         &mut self,
         block_chunks: &[ChunkId],
@@ -8733,10 +8742,12 @@ impl SessionParkStore {
         .or_else(|| oldest_of(&|a| a.kind == AnchorKind::Root))
     }
 
-    fn clear_satisfied_vram_owners(&mut self) {
+    // A full commit can satisfy any slot; materialization only releases its own slot.
+    fn clear_satisfied_vram_owners(&mut self, only_slot: Option<u64>) {
         let block_tier = &self.block_tier;
         for anchor in &mut self.anchors {
-            if anchor.vram_owner_slot.is_some()
+            if let Some(owner) = anchor.vram_owner_slot
+                && only_slot.is_none_or(|slot| slot == owner)
                 && anchor
                     .block_chunks
                     .iter()
@@ -8838,7 +8849,7 @@ impl SessionParkStore {
         self.pin_anchor_chunks_logged(&anchor.block_chunks, tx);
         self.push_anchor(anchor);
         self.anchor_meta_dirty.store(true, Ordering::Relaxed);
-        self.clear_satisfied_vram_owners();
+        self.clear_satisfied_vram_owners(None);
         Ok(true)
     }
 
@@ -9077,14 +9088,9 @@ impl SessionParkStore {
         let mut deferred_owner: Option<u64> = None;
         let wave_blocks = max_run_blocks.max(1);
 
-        // An early miss can evict a later hit whose device copy is no longer readable.
         let pin_reuse_first = self.config.spill_live_only && self.nvme.is_some();
         if pin_reuse_first {
-            for &cid in &block_chunks {
-                if self.has_block(&cid) {
-                    self.temp_pin(&mut tx, cid);
-                }
-            }
+            self.pin_existing_blocks(&mut tx, &block_chunks);
         }
 
         let mut wave_start = 0usize;
@@ -9266,7 +9272,15 @@ impl SessionParkStore {
 
         self.touch_blocks_batch_logged(&reused_cids, Some(&mut tx));
         if let SaveHint::MaterializeBlocksOnly { slot_id, .. } = effective_hint {
+<<<<<<< HEAD
             self.finish_materialize_blocks_only(slot_id, tx, reused, written);
+=======
+            self.clear_satisfied_vram_owners(Some(slot_id));
+            self.release_anchor_chunks(&tx.temp_pinned);
+            self.telemetry.record_dedup_reused(reused);
+            self.telemetry.record_block_writes(written);
+            self.sync_tier_gauges();
+>>>>>>> 9e1496e021 (refactor(kv): share spill recycling and scoped owner release)
             return Ok(true);
         }
 
@@ -17712,6 +17726,26 @@ mod tests {
             crate::sched::job::PrefixSource::Device
         );
 
+        // Another slot owns the same full blocks but a different continuation.
+        let mut sibling = key.clone();
+        *sibling.last_mut().unwrap() = 999;
+        tel.set_save_hint(SaveHint::DeferBlocks { slot_id: 78 });
+        assert!(
+            store
+                .save_anchor_with_blocks(
+                    &sibling,
+                    AnchorKind::TurnPreThink,
+                    &cancel,
+                    |_, _| panic!("deferred blocks must stay on device"),
+                    || Ok(Some((
+                        vec![vec![0x99; 16]],
+                        GdnSnapshot { buffers: vec![] }
+                    ))),
+                )
+                .unwrap()
+        );
+        assert_eq!(tel.max_vram_owned_blocks(78), Some(2));
+
         // MaterializeBlocksOnly exports the 2 deferred blocks before slot 77 is evicted, with 0 GDN reads!
         let gdn_d2h = Cell::new(0usize);
         tel.set_save_hint(SaveHint::MaterializeBlocksOnly {
@@ -17738,6 +17772,7 @@ mod tests {
         assert_eq!(block_d2h.get(), 2);
         assert_eq!(gdn_d2h.get(), 0);
         assert_eq!(tel.max_vram_owned_blocks(77), None);
+        assert_eq!(tel.max_vram_owned_blocks(78), Some(2));
 
         // Cold restore into a new session now loads both materialized blocks from HostRam!
         let cold_restored = store
