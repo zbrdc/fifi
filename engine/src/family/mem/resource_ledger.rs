@@ -1963,14 +1963,7 @@ impl VmmAdmission {
         // A worker set must already have been claimed; never open an independent scalar ledger.
         let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(ctx))?;
         Self::acquire(&key, supplied.as_ref().or(worker.as_ref()), || {
-            let info = ctx.memory_info()?;
-            ResourceLedger::try_from_current_host_with_device_key(
-                info.total as u64,
-                info.free as u64,
-                super::DEVICE.runtime_overhead_floor,
-                Some(key.clone()),
-            )
-            .map(Arc::new)
+            ResourceLedger::cuda_device_snapshot(key.clone(), ctx.memory_info()?)
         })
     }
 }
@@ -6556,6 +6549,22 @@ impl ResourceLedger {
             return Ok(Arc::new(ledger));
         }
         Self::try_from_current_host_with_device_key(total, free, 0, dev_key).map(Arc::new)
+    }
+
+    /// Use the same runtime floor whether the load is admitted before upload
+    /// or a conventional owner takes its first snapshot after upload.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn cuda_device_snapshot(
+        key: String,
+        info: crate::kernels::cuda::MemoryInfo,
+    ) -> Result<Arc<Self>, EngError> {
+        Self::try_from_current_host_with_device_key(
+            info.total as u64,
+            info.free as u64,
+            super::DEVICE.runtime_overhead_floor,
+            Some(key),
+        )
+        .map(Arc::new)
     }
 
     /// Convenience shared CUDA + host ledger reading live device memory info from `context`.

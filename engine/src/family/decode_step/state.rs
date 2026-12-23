@@ -448,6 +448,21 @@ impl ResidentState {
         ))
     }
 
+    /// Opens a fresh ledger after state allocation for fixed loads.
+    pub(crate) fn bind_after_load(
+        &self,
+        ctx: &CudaContext,
+    ) -> Result<Arc<ResourceLedger>, EngError> {
+        if let Some(ledger) = ctx.dense_ledger()? {
+            self.bind_post_allocation_ledger(&ledger);
+            Ok(ledger)
+        } else {
+            let ledger = ResourceLedger::cuda_arc(ctx)?;
+            self.bind_resource_ledger(&ledger);
+            Ok(ledger)
+        }
+    }
+
     /// Binds this resident state's host backing (in paged or device-first cached mode) and physical
     /// accelerator buffers to an authoritative shared [`ResourceLedger`].
     pub(crate) fn bind_resource_ledger(

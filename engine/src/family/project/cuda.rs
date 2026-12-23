@@ -43,6 +43,7 @@ use super::Projector;
 use crate::family::mem::resource_ledger::{
     ResourceCategory, ResourceLedger, VmmAdmission, worker_set::WorkerBacking,
 };
+use crate::family::step::expert_placement::is_routed_expert_stack_name;
 use crate::kernels::cuda::{LoadPolicy, evict_model, recover_files, retry_on_oom};
 use crate::{
     EngError,
@@ -475,6 +476,14 @@ impl CudaWeights {
             .sum()
     }
 
+    fn backing_bytes(&self, routed: bool) -> u64 {
+        self.weights
+            .iter()
+            .filter(|w| is_routed_expert_stack_name(w.name()) == routed)
+            .map(|w| w.physical_device_bytes() as u64)
+            .sum()
+    }
+
     /// Physical bytes allocated in host-mapped pinned RAM across all loaded weights.
     pub(crate) fn host_mapped_bytes(&self) -> usize {
         self.weights.iter().map(CudaWeight::host_mapped_bytes).sum()
@@ -501,7 +510,7 @@ impl CudaWeights {
     }
 
     /// Preserve the mapping's snapshot provenance. Fixed dense funding also binds
-    /// the stepper when the state falls back to conventional storage.
+    /// the stepper for conventional state storage.
     pub(crate) fn step_admission(&self, mapped: Option<&VmmAdmission>) -> Option<VmmAdmission> {
         mapped
             .cloned()
@@ -692,8 +701,6 @@ pub(crate) struct LoadKnobs<'a> {
     integrated: bool,
     oom_retries: &'a Cell<u32>,
     read_threads: usize,
-    /// The shared step owns all destinations in this immutable, non-routed load.
-    step_dense: bool,
 }
 
 /// One sliced load over a borrowed context: the per-card loads of the two-device start. They run on
@@ -827,7 +834,6 @@ impl<'a> BorrowedLoader<'a> {
             integrated: self.integrated,
             oom_retries: &self.oom_retries,
             read_threads: load_read_threads(),
-            step_dense: false,
         }
     }
 
@@ -881,37 +887,6 @@ impl<'a> BorrowedLoader<'a> {
             host_expert_bytes,
             None,
         )
-    }
-
-    /// Load an immutable shared-step trunk. Worker sets keep their group admission.
-    pub(crate) fn load_step_dense(
-        ctx: &'a CudaContext,
-        weights: &GgufWeights,
-        names: &[String],
-        dense: &[String],
-        fuses: &[GateFuse],
-    ) -> Result<CudaWeights, EngError> {
-        let loader = Self::new(ctx)?;
-        let mut knobs = loader.knobs();
-        if crate::kernels::vmm_core::VmmSwitchConfig::from_env()?.enabled {
-            if names.iter().any(|name| {
-                crate::family::step::expert_placement::is_routed_expert_stack_name(name)
-            }) {
-                crate::family::hardware_capability::record_refusal(
-                    "cuda.step_dense_admission",
-                    "mixed_routed_load",
-                );
-            } else {
-                knobs.step_dense = true;
-            }
-        }
-        let names: Vec<_> = names.iter().map(String::as_str).collect();
-        let dense: Vec<_> = dense.iter().map(String::as_str).collect();
-        let opts = LoadOptions {
-            layout: WeightLayout::Native,
-            ..Default::default()
-        };
-        load_inner(&knobs, weights, &names, &dense, fuses, opts, &[], 0, None)
     }
 
     pub(crate) fn load_native_dense(
@@ -1105,7 +1080,6 @@ impl CudaProjector {
             integrated: self.integrated,
             oom_retries: &self.oom_retries,
             read_threads: load_read_threads(),
-            step_dense: false,
         }
     }
 
@@ -1984,7 +1958,7 @@ fn load_inner(
     uninterleave_qk: Option<usize>,
 ) -> Result<CudaWeights, EngError> {
     let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(knobs.context))?;
-    let (mut plan, device_bytes) = prepare_load(
+    let (mut plan, dense_bytes) = prepare_load(
         knobs,
         weights,
         names,
@@ -2048,21 +2022,24 @@ fn load_inner(
     plan.host_backing_fallback = host_backing_fallback;
     // Declare credit before the load: on failure, the upload ring and all destinations
     // must retire before the pending credit can return to the shared device.
-    let mut funding =
-        if knobs.step_dense && device_bytes != 0 && knobs.context.probe_vmm().supported {
-            knobs.context.require_uncached_backing()?;
-            let admission = VmmAdmission::cuda(knobs.context, None)?;
-            Some(WorkerBacking::step(
-                &admission,
-                ResourceCategory::DenseWeights,
-                device_bytes,
-            )?)
-        } else {
-            None
-        };
+    let mut funding = if dense_bytes != 0
+        && crate::kernels::vmm_core::VmmSwitchConfig::from_env()?.enabled
+        && knobs.context.probe_vmm().supported
+    {
+        knobs.context.require_uncached_backing()?;
+        let admission = VmmAdmission::cuda(knobs.context, None)?;
+        Some(WorkerBacking::step(
+            &admission,
+            ResourceCategory::DenseWeights,
+            dense_bytes,
+        )?)
+    } else {
+        None
+    };
     let mut loaded = transfer(knobs, weights, plan, false, uninterleave_qk)?;
     if let Some(credit) = &mut funding {
-        credit.commit(loaded.physical_device_bytes() as u64)?;
+        credit.commit(loaded.backing_bytes(false))?;
+        knobs.context.bind_dense_backing(credit);
     }
     loaded.funding.extend(funding);
     Ok(loaded)
@@ -2095,16 +2072,9 @@ fn prepare_load<'w>(
         host_expert_bytes,
         worker,
     )?;
-    let total = plan
-        .tensors
-        .iter()
-        .try_fold(0u64, |sum, planned_tensor| {
-            sum.checked_add(if planned_tensor.mapped {
-                0
-            } else {
-                planned_tensor.bytes
-            })
-        })
+    let [dense, routed] = device_totals(&plan.tensors)?;
+    let total = dense
+        .checked_add(routed)
         .ok_or_else(|| EngError::MemoryPlan("cuda admission: tensors overflow u64".into()))?;
     // Before admission: the free figure of an integrated GPU counts cache as
     // free, so evicting first lets the allocator find that memory.
@@ -2114,7 +2084,21 @@ fn prepare_load<'w>(
         }
     }
     admit(knobs, total, options.reserve)?;
-    Ok((plan, total))
+    Ok((plan, dense))
+}
+
+/// Split final destinations, not file sizes: slices and encoding are already
+/// resolved. Host mappings have no device allocation. The routed owner keeps
+/// its own charge alongside dense tensors in the same upload.
+fn device_totals(tensors: &[PlannedTensor<'_>]) -> Result<[u64; 2], EngError> {
+    let mut totals = [0u64; 2];
+    for t in tensors.iter().filter(|t| !t.mapped) {
+        let n = &mut totals[is_routed_expert_stack_name(t.tensor.name()) as usize];
+        *n = n
+            .checked_add(t.bytes)
+            .ok_or_else(|| EngError::MemoryPlan("cuda admission: tensors overflow u64".into()))?;
+    }
+    Ok(totals)
 }
 
 /// Checks and indexes per-tensor slice requests against `names` and `layout`.
@@ -2325,7 +2309,7 @@ fn plan_load<'w>(
             let name = t.tensor.name();
             let eligible = layout == WeightLayout::Native
                 && t.tensor.dims().len() == 3
-                && crate::family::step::expert_placement::is_routed_expert_stack_name(name)
+                && is_routed_expert_stack_name(name)
                 && t.tensor.ggml_type().is_host_mapped_expert_quant();
             (eligible, t.bytes)
         })
@@ -2368,10 +2352,8 @@ struct WorkerLoad<'a, 'w> {
 }
 
 fn worker_geometry(plan: &LoadPlan<'_>, chunk_limit: usize) -> Result<([u64; 2], usize), EngError> {
-    use crate::family::step::expert_placement::is_routed_expert_stack_name as expert;
     let invalid = || EngError::MemoryPlan("invalid native worker upload size".into());
     let mut slot = 0;
-    let mut totals = [0u64; 2];
     for t in &plan.tensors {
         let dims = t
             .slice
@@ -2391,10 +2373,8 @@ fn worker_geometry(plan: &LoadPlan<'_>, chunk_limit: usize) -> Result<([u64; 2],
         } else {
             CudaContext::native_slot_bytes(bytes, 1, chunk_limit)
         });
-        let n = &mut totals[expert(t.tensor.name()) as usize];
-        *n = n.checked_add(t.bytes).ok_or_else(invalid)?;
     }
-    Ok((totals, slot))
+    Ok((device_totals(&plan.tensors)?, slot))
 }
 
 fn reserve_worker_load<'a, 'w>(
@@ -2435,7 +2415,6 @@ fn transfer_workers(
     pending: Vec<WorkerLoad<'_, '_>>,
     lead: &std::sync::Arc<ResourceLedger>,
 ) -> Result<Vec<CudaWeights>, EngError> {
-    use crate::family::step::expert_placement::is_routed_expert_stack_name as expert;
     let slot = pending
         .iter()
         .map(|p| p.slot)
@@ -2460,13 +2439,10 @@ fn transfer_workers(
             let mut charges = funding.iter_mut();
             for (i, total) in totals.into_iter().enumerate() {
                 if total != 0 {
-                    let bytes = loaded
-                        .weights
-                        .iter()
-                        .filter(|w| expert(w.name()) as usize == i)
-                        .map(|w| w.physical_device_bytes() as u64)
-                        .sum();
-                    charges.next().unwrap().commit(bytes)?;
+                    charges
+                        .next()
+                        .unwrap()
+                        .commit(loaded.backing_bytes(i != 0))?;
                 }
             }
             loaded.funding = funding;

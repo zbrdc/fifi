@@ -222,12 +222,12 @@ pub(super) fn open_ungated_store_and_ledger(
     label: &'static str,
 ) -> Result<(UngatedExpertStore, Arc<ResourceLedger>), EngError> {
     let info = ctx.memory_info()?;
-    let ledger = Arc::new(ResourceLedger::try_from_current_host_with_device_key(
-        u64::try_from(info.total).unwrap_or(0),
-        u64::try_from(info.free).unwrap_or(0),
-        DEVICE.runtime_overhead_floor,
-        Some(ctx.physical_device_key()),
-    )?);
+    let bound = ctx.dense_ledger()?;
+    let adopt = bound.is_none();
+    let ledger = match bound {
+        Some(ledger) => ledger,
+        None => ResourceLedger::cuda_device_snapshot(ctx.physical_device_key(), info)?,
+    };
     let (mut max_up, mut max_dn) = (0u64, 0u64);
     let layer_bytes: Vec<u64> = moe_names
         .iter()
@@ -258,7 +258,7 @@ pub(super) fn open_ungated_store_and_ledger(
         clamp: ACTIVATION_CLAMP,
     };
     let mut experts = UngatedExpertStore::from_gguf(ctx, Arc::clone(gguf), moe_names, cfg)?;
-    experts.bind_resource_ledger(&ledger, true);
+    experts.bind_resource_ledger(&ledger, adopt);
     let summary = format!(
         "nemochonk {label}: {} host_budget_bytes={host_budget_bytes}",
         experts.residency_summary()

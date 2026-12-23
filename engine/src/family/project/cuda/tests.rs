@@ -1746,6 +1746,48 @@ fn the_slice_reader_serves_any_chunking_of_the_assembled_stream() {
 }
 
 #[test]
+fn mixed_load_partitions_sliced_dense_and_mapped_destinations_before_upload() {
+    let dense = "blk.0.attn_q.weight";
+    let routed = "blk.0.ffn_down_exps.weight";
+    let (_dir, weights) = open_fixture(&[
+        weight_entry(dense, GgufType::Q80, (8, 64), marked_q80_payload(16)),
+        stack_entry(routed, GgufType::Q80, (2, 8, 64), marked_q80_payload(32)),
+    ]);
+    let opts = LoadOptions {
+        layout: WeightLayout::Native,
+        ..Default::default()
+    };
+    let slice = SliceSpec {
+        cols: 0..32,
+        rows: std::iter::once(0..8).collect(),
+    };
+    let mut plan = plan_load(
+        false,
+        &weights,
+        &[dense, routed],
+        &[],
+        &[],
+        opts,
+        &[(dense, slice)],
+        0,
+        false,
+    )
+    .unwrap();
+    let block = Q8_0_BLOCK_BYTES as u64;
+    assert_eq!(
+        device_totals(&plan.tensors).unwrap(),
+        [8 * block, 32 * block]
+    );
+    assert_eq!(
+        worker_geometry(&plan, CHUNK_LIMIT).unwrap().0,
+        [8 * block, 32 * block]
+    );
+    plan.tensors[1].mapped = true;
+    assert_eq!(device_totals(&plan.tensors).unwrap(), [8 * block, 0]);
+    assert_eq!(device_totals(&plan.tensors[1..]).unwrap(), [0, 0]);
+}
+
+#[test]
 fn a_sliced_native_load_uploads_exactly_the_slice_bytes() {
     const NAME: &str = "a_sliced_native_load_uploads_exactly_the_slice_bytes";
     if !device_present(NAME) {
@@ -1799,6 +1841,38 @@ fn a_sliced_native_load_uploads_exactly_the_slice_bytes() {
         sliced.device_bytes(),
         usize::try_from(plan.bytes).expect("bytes")
     );
+    let admission = sliced.step_admission(None);
+    let ctx = projector.context();
+    assert_eq!(
+        admission.is_some(),
+        crate::kernels::vmm_core::VmmSwitchConfig::from_env()
+            .unwrap()
+            .enabled
+            && ctx.probe_vmm().supported
+    );
+    if let Some(a) = admission {
+        let charged = |category| {
+            a.ledger
+                .snapshot()
+                .category(a.ledger.canonical_device_domain(), category)
+                .backed_bytes
+        };
+        assert_eq!(charged(ResourceCategory::DenseWeights), plan.bytes);
+        let arena = ctx
+            .arena(&[cuda::ArenaTensor {
+                bytes: 512,
+                first: 0,
+                last: 1,
+            }])
+            .unwrap();
+        assert_eq!(
+            charged(ResourceCategory::ExecutionWorkspace),
+            arena.bytes() as u64
+        );
+        drop(arena);
+        assert_eq!(charged(ResourceCategory::ExecutionWorkspace), 0);
+        assert_eq!(charged(ResourceCategory::DenseWeights), plan.bytes);
+    }
     let CudaWeight::Native { weight, .. } = weight_of(&sliced, "stack") else {
         panic!("stack did not load native");
     };
@@ -4991,7 +5065,7 @@ fn a_query_and_its_gate_load_as_one_matrix_in_head_order() {
         weight_entry(QUERY, GgufType::Q80, (ROWS, 32), query.clone()),
         weight_entry(GATE, GgufType::Q80, (ROWS, 32), gate.clone()),
     ]);
-    let loaded = BorrowedLoader::load_step_dense(&ctx, &weights, &names, &[], &fuses)
+    let loaded = BorrowedLoader::load_native_dense(&ctx, &weights, &names, &[], &fuses)
         .expect("load the query with its gate");
     let admission = loaded.step_admission(None);
     assert_eq!(

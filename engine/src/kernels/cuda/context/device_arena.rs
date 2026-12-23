@@ -29,7 +29,7 @@ use std::{cell::Cell, rc::Rc};
 use super::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 use crate::EngError;
 use crate::family::mem::resource_ledger::{
-    ResourceCategory, ResourceLedger, worker_set::WorkerBacking,
+    ResourceCategory, ResourceLedger, VmmAdmission, worker_set::WorkerBacking,
 };
 use crate::kernels::cuda::arena::{ARENA_ALIGN, ArenaPlan, ArenaTensor, plan_arena};
 
@@ -177,6 +177,21 @@ impl CardShard {
 }
 
 impl CudaContext {
+    pub(crate) fn bind_dense_backing(&self, charge: &WorkerBacking) {
+        if let Some(bound) = charge.step_admission() {
+            self.dense_ledger
+                .replace(std::sync::Arc::downgrade(&bound.ledger));
+        }
+    }
+
+    pub(crate) fn dense_ledger(&self) -> Result<Option<std::sync::Arc<ResourceLedger>>, EngError> {
+        let ledger = self.dense_ledger.borrow().upgrade();
+        if let Some(ledger) = &ledger {
+            ledger.check_stepper_worker_grant(&self.physical_device_key())?;
+        }
+        Ok(ledger)
+    }
+
     /// Plans `tensors` with [`plan_arena`] and allocates the arena that holds them.
     ///
     /// Returns `BadRequest` for no tensors, a tensor of 0 bytes, or a tensor that ends before it
@@ -195,6 +210,17 @@ impl CudaContext {
             self.require_uncached_backing()?;
             Some(WorkerBacking::device(
                 &ledger,
+                ResourceCategory::ExecutionWorkspace,
+                plan.total as u64,
+            )?)
+        } else if let Some(ledger) = self.dense_ledger()? {
+            self.ensure_uncaptured("arena construction")?;
+            self.require_uncached_backing()?;
+            Some(WorkerBacking::step(
+                &VmmAdmission {
+                    ledger,
+                    snapshot_covers_experts: false,
+                },
                 ResourceCategory::ExecutionWorkspace,
                 plan.total as u64,
             )?)
