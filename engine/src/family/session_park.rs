@@ -5724,7 +5724,7 @@ impl FreelistSpillStore {
         self.read_verified_batch_with_shared(requests, |_| false)
     }
 
-    /// Like [`Self::read_verified_batch`], but routes shared items (`is_shared(&cid)`) through the
+    /// Like `Self::read_verified_batch`, but routes shared items (`is_shared(&cid)`) through the
     /// buffered descriptor when `O_DIRECT` is active.
     pub(crate) fn read_verified_batch_with_shared(
         &mut self,
