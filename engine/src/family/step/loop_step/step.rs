@@ -2281,6 +2281,7 @@ impl<'a> LoopStep<'a> {
         )?;
         let (rows, moe) = prefill::open_rows_and_moe(
             &ctx,
+            weights.step_admission(vmm_ledger.as_ref()).as_ref(),
             &shape,
             delta_dims,
             delta::max_householders(&layers),

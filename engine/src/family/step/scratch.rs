@@ -17,8 +17,12 @@ use super::rows::{DefaultBuffer, DefaultDevice, Rows, q8};
 use super::stepper::ShortlistIo;
 use crate::EngError;
 #[cfg(feature = "native-cuda")]
+use crate::family::mem::resource_ledger::{
+    ResourceCategory, VmmAdmission, worker_set::WorkerBacking,
+};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{
-    ArenaPlan, ArenaTensor, CudaContext, DeviceBuffer, DeviceStream, plan_arena,
+    ArenaBacking, ArenaPlan, ArenaTensor, CudaContext, DeviceBuffer, DeviceStream, plan_arena,
 };
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 use crate::kernels::metal::{DeviceBuffer as MetalBuffer, MetalContext};
@@ -128,14 +132,19 @@ pub(crate) fn plan<P>(
 /// guaranteeing by construction that planning and device allocation declare identical tensors.
 #[cfg(feature = "native-cuda")]
 macro_rules! alloc_phased {
-    ($ctx:expr, |$a:ident| $body:expr) => {{
+    ($ctx:expr, |$a:ident| $body:expr) => {
+        $crate::family::step::scratch::alloc_phased!($ctx, None, |$a| $body)
+    };
+    ($ctx:expr, $admission:expr, |$a:ident| $body:expr) => {{
         (|| -> Result<_, $crate::EngError> {
             let __count = $crate::family::step::scratch::ArenaCount::default();
             {
                 let $a = &__count;
                 let _ = ($body)?;
             }
-            let __arena = $crate::family::step::scratch::ArenaOnDevice::from_count($ctx, &__count)?;
+            let __arena = $crate::family::step::scratch::ArenaOnDevice::from_count(
+                $ctx, &__count, $admission,
+            )?;
             let __built = {
                 let $a = &__arena;
                 ($body)?
@@ -256,22 +265,45 @@ impl PhasedAlloc for ArenaCount {
 #[cfg(feature = "native-cuda")]
 pub(crate) struct ArenaOnDevice<'a> {
     ctx: &'a CudaContext,
-    backing: Rc<DeviceBuffer>,
+    backing: Rc<ArenaBacking>,
     slots: Vec<Option<(usize, usize)>>,
     cursor: Cell<usize>,
 }
 
 #[cfg(feature = "native-cuda")]
 impl<'a> ArenaOnDevice<'a> {
-    pub(crate) fn from_count(ctx: &'a CudaContext, count: &ArenaCount) -> Result<Self, EngError> {
+    pub(crate) fn from_count(
+        ctx: &'a CudaContext,
+        count: &ArenaCount,
+        admission: Option<&VmmAdmission>,
+    ) -> Result<Self, EngError> {
         let entries = count.entries.borrow();
         let non_zero: Vec<ArenaTensor> = entries.iter().flatten().copied().collect();
         let plan = plan_arena(&non_zero)?;
-        let backing = if plan.total == 0 {
-            Rc::new(ctx.empty_buffer()?)
+        // Only join an admission passed by this step. Taking a new snapshot here would
+        // include the KV state that the stepper must later account for separately.
+        let mut credit = if let Some(admission) = admission.filter(|_| plan.total != 0) {
+            ctx.require_uncached_backing()?;
+            Some(WorkerBacking::step(
+                admission,
+                ResourceCategory::ExecutionWorkspace,
+                plan.total as u64,
+            )?)
         } else {
-            Rc::new(ctx.allocate(plan.total)?)
+            None
         };
+        let buffer = if plan.total == 0 {
+            ctx.empty_buffer()?
+        } else {
+            ctx.allocate(plan.total)?
+        };
+        if let Some(charge) = &mut credit {
+            charge.commit(buffer.physical_device_bytes() as u64)?;
+        }
+        let backing = Rc::new(ArenaBacking {
+            buffer,
+            _credit: credit,
+        });
         let mut offset_iter = plan.offsets.into_iter();
         let slots = entries
             .iter()
@@ -316,7 +348,7 @@ impl<'a> ArenaOnDevice<'a> {
     }
 
     /// Confirms every planned tensor was materialized and returns the owning backing allocation.
-    pub(crate) fn finish(self) -> Result<Rc<DeviceBuffer>, EngError> {
+    pub(crate) fn finish(self) -> Result<Rc<ArenaBacking>, EngError> {
         let used = self.cursor.get();
         if used != self.slots.len() {
             return Err(EngError::BadRequest(format!(
@@ -1325,10 +1357,11 @@ pub(crate) fn plan_loop_step_scratch_bytes(spec: &LoopStepScratchSpec) -> Result
 pub(crate) fn open_loop_step_scratch(
     ctx: &CudaContext,
     spec: &LoopStepScratchSpec,
+    admission: Option<&VmmAdmission>,
 ) -> Result<(LoopStepScratch<DeviceBuffer>, u64), EngError> {
     let planned_bytes = plan_loop_step_scratch_bytes(spec)?;
     crate::family::mem::alloc_sampler::sample("loop_step_scratch_before");
-    let scratch = alloc_phased!(ctx, |a| declare_loop_step_scratch(a, spec))?;
+    let scratch = alloc_phased!(ctx, admission, |a| declare_loop_step_scratch(a, spec))?;
     crate::family::mem::alloc_sampler::sample_with(
         "loop_step_scratch_after",
         &[("scratch_plan_bytes", planned_bytes as i64)],
@@ -1467,12 +1500,23 @@ mod tests {
         let plan = count.plan().expect("plan");
         assert_eq!(plan.total, 4096 + 8192);
 
-        let arena = ArenaOnDevice::from_count(&ctx, &count).expect("arena");
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain::DiscreteDevice, ResourceLedger,
+        };
+        let admission = VmmAdmission {
+            ledger: std::sync::Arc::new(ResourceLedger::discrete(plan.total as u64, 0)),
+            snapshot_covers_experts: false,
+        };
+        let free = || admission.ledger.domain_headroom(DiscreteDevice);
+        let open = || ArenaOnDevice::from_count(&ctx, &count, Some(&admission));
+        let arena = open().expect("arena");
+        assert_eq!(free(), 0);
+        assert!(matches!(open(), Err(EngError::MemoryPlan(_))));
         let p0 = arena.in_phase(0, 2, |a| a.bytes(4096)).expect("p0");
         let p1 = arena.in_phase(1, 1, |a| a.bytes(8192)).expect("p1");
         let p2 = arena.in_phase(2, 2, |a| a.bytes(8192)).expect("p2");
         let backing = arena.finish().expect("finish");
-        assert_eq!(backing.physical_device_bytes(), 4096 + 8192);
+        assert_eq!(backing.buffer.physical_device_bytes(), 4096 + 8192);
         assert_eq!(p0.physical_device_bytes(), 0);
         assert_eq!(p1.physical_device_bytes(), 0);
         assert_eq!(p2.physical_device_bytes(), 0);
@@ -1487,26 +1531,33 @@ mod tests {
             p1.range(0, 8192).unwrap().offset()
         );
 
+        drop((backing, p0, p1));
+        assert_eq!(free(), 0, "last alias still holds the packed charge");
+        drop(p2);
+        assert_eq!(free(), plan.total as u64);
+
         // Size mismatch or under-materialization must fail closed.
-        let bad = ArenaOnDevice::from_count(&ctx, &count).expect("arena bad");
+        let bad = open().expect("arena bad");
         assert!(bad.bytes(1024).is_err());
         assert!(bad.finish().is_err());
+        assert_eq!(free(), plan.total as u64);
 
         // Empty arena plans and zero-byte slots (e.g. cardless fixup = 0) materialize cleanly.
         let empty_count = ArenaCount::default();
         assert_eq!(empty_count.total().unwrap(), 0);
-        let empty_arena = ArenaOnDevice::from_count(&ctx, &empty_count).expect("empty arena");
+        let empty_arena =
+            ArenaOnDevice::from_count(&ctx, &empty_count, Some(&admission)).expect("empty arena");
         let empty_backing = empty_arena.finish().expect("empty finish");
-        assert_eq!(empty_backing.physical_device_bytes(), 0);
+        assert_eq!(empty_backing.buffer.physical_device_bytes(), 0);
 
         let zero_slot = ArenaCount::default();
         zero_slot.bytes(0).unwrap();
         zero_slot.zeroed(0).unwrap();
         assert_eq!(zero_slot.total().unwrap(), 0);
-        let z_arena = ArenaOnDevice::from_count(&ctx, &zero_slot).expect("zero slot arena");
+        let z_arena = ArenaOnDevice::from_count(&ctx, &zero_slot, None).expect("zero slot arena");
         assert_eq!(z_arena.bytes(0).unwrap().bytes(), 0);
         assert_eq!(z_arena.zeroed(0).unwrap().bytes(), 0);
-        assert_eq!(z_arena.finish().unwrap().physical_device_bytes(), 0);
+        assert_eq!(z_arena.finish().unwrap().buffer.physical_device_bytes(), 0);
     }
 
     #[test]
@@ -1754,7 +1805,8 @@ mod tests {
             ungated_moe: None,
         };
         let live_before = ctx.live_bytes();
-        let (sc, planned) = open_loop_step_scratch(&ctx, &spec).expect("open loop step scratch");
+        let (sc, planned) =
+            open_loop_step_scratch(&ctx, &spec, None).expect("open loop step scratch");
         let live_after = ctx.live_bytes();
         assert!(planned > 0);
         // Single LoopArena backing: exact planned allocation with zero physical double-counting.

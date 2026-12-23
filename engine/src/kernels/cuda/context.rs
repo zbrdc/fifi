@@ -49,6 +49,7 @@ use super::{
 };
 use crate::EngError;
 use crate::family::execution_identity::DeviceRef;
+use crate::family::mem::resource_ledger::worker_set::WorkerBacking;
 use crate::kernels::cuda::native::resident::matmul_q5_0::MAX_DENSE_TOKENS;
 use crate::weights::GgufType;
 use workspace::Workspace;
@@ -274,8 +275,15 @@ impl Drop for RaisedAllocCache<'_> {
     }
 }
 
+/// A single charge for the root, not one per alias. Field order queues retirement
+/// after the device free, even for the last slice dropped during capture.
+pub(crate) struct ArenaBacking {
+    pub(crate) buffer: DeviceBuffer,
+    pub(crate) _credit: Option<WorkerBacking>,
+}
+
 struct ArenaSlice {
-    backing: Rc<DeviceBuffer>,
+    backing: Rc<ArenaBacking>,
     offset: usize,
     len: usize,
 }
@@ -831,7 +839,7 @@ impl CudaContext {
                     slice.len
                 )));
             }
-            return self.upload_at(&slice.backing, slice.offset + offset, bytes);
+            return self.upload_at(&slice.backing.buffer, slice.offset + offset, bytes);
         }
         let raw = self.owned(buffer)?;
         let in_range = offset
@@ -2356,7 +2364,7 @@ impl DeviceBuffer {
             BufferStorage::Device(_) => BufferBacking::Device,
             BufferStorage::HostMapped(_) => BufferBacking::HostMapped,
             BufferStorage::Vmm(_) => BufferBacking::Vmm,
-            BufferStorage::ArenaSlice(slice) => slice.backing.backing(),
+            BufferStorage::ArenaSlice(slice) => slice.backing.buffer.backing(),
             BufferStorage::Empty => BufferBacking::Unknown,
         }
     }
@@ -2421,10 +2429,11 @@ impl DeviceBuffer {
     /// double-counting (`physical_device_bytes() == 0`), and full `require_apart` overlap
     /// validation via the shared backing identity.
     pub(crate) fn arena_slice(
-        backing: &Rc<DeviceBuffer>,
+        root: &Rc<ArenaBacking>,
         offset: usize,
         len: usize,
     ) -> Result<Self, EngError> {
+        let backing = &root.buffer;
         if !matches!(backing.storage, BufferStorage::Device(_)) {
             return Err(EngError::BadRequest(
                 "CUDA arena slice requires a conventional device backing buffer".to_owned(),
@@ -2448,7 +2457,7 @@ impl DeviceBuffer {
         }
         Ok(Self {
             storage: BufferStorage::ArenaSlice(Box::new(ArenaSlice {
-                backing: Rc::clone(backing),
+                backing: Rc::clone(root),
                 offset,
                 len,
             })),
@@ -2462,7 +2471,9 @@ impl DeviceBuffer {
     /// `(offset, len)` window.
     pub(super) fn arena_slice_parts(&self) -> Option<(&DeviceBuffer, usize, usize)> {
         match &self.storage {
-            BufferStorage::ArenaSlice(slice) => Some((&slice.backing, slice.offset, slice.len)),
+            BufferStorage::ArenaSlice(slice) => {
+                Some((&slice.backing.buffer, slice.offset, slice.len))
+            }
             _ => None,
         }
     }

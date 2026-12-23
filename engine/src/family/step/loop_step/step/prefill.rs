@@ -274,6 +274,7 @@ pub(super) fn plan_rows_and_moe_bytes(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn open_rows_and_moe(
     ctx: &CudaContext,
+    admission: Option<&VmmAdmission>,
     shape: &LoopShape,
     delta_dims: delta::Dims,
     householders: usize,
@@ -313,7 +314,7 @@ pub(super) fn open_rows_and_moe(
         ngram,
         ungated_moe,
     )?;
-    let (mut sc, _) = open_loop_step_scratch(ctx, &spec)?;
+    let (mut sc, _) = open_loop_step_scratch(ctx, &spec, admission)?;
     let moe = moe_dims.zip(sc.moe.take());
     Ok((
         Rows {

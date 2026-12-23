@@ -8963,7 +8963,10 @@ mod swiglu_fusion_tests {
                 .unwrap(),
             "identical x and act buffer must fall back cleanly instead of raising BadRequest"
         );
-        let arena_backing = std::rc::Rc::new(ctx.allocate(4096).expect("arena backing"));
+        let arena_backing = std::rc::Rc::new(crate::kernels::cuda::ArenaBacking {
+            buffer: ctx.allocate(4096).expect("arena backing"),
+            _credit: None,
+        });
         let slice_x = DeviceBuffer::arena_slice(&arena_backing, 0, k * 4).expect("arena slice x");
         let slice_act_overlap =
             DeviceBuffer::arena_slice(&arena_backing, 256, rows * 4).expect("arena slice overlap");

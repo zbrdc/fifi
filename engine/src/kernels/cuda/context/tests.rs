@@ -845,8 +845,14 @@ fn cuda_arena_slice_aliasing_bounds_accounting_and_overlap_checks() {
     }
     let ctx = CudaContext::new().expect("cuda ctx");
     let stream = ctx.stream().expect("cuda stream");
-    let backing = Rc::new(ctx.allocate(4096).expect("backing allocation"));
-    assert_eq!(backing.physical_device_bytes(), 4096);
+    let root = |buffer| {
+        Rc::new(ArenaBacking {
+            buffer,
+            _credit: None,
+        })
+    };
+    let backing = root(ctx.allocate(4096).expect("backing allocation"));
+    assert_eq!(backing.buffer.physical_device_bytes(), 4096);
 
     // Alignment, zero-length, and out-of-bounds refusals.
     assert!(DeviceBuffer::arena_slice(&backing, 128, 256).is_err());
@@ -860,7 +866,7 @@ fn cuda_arena_slice_aliasing_bounds_accounting_and_overlap_checks() {
     // Non-Device backing (nested ArenaSlice) must fail closed.
     assert!(
         DeviceBuffer::arena_slice(
-            &Rc::new(DeviceBuffer::arena_slice(&backing, 0, 1024).unwrap()),
+            &root(DeviceBuffer::arena_slice(&backing, 0, 1024).unwrap()),
             0,
             256
         )
@@ -873,7 +879,7 @@ fn cuda_arena_slice_aliasing_bounds_accounting_and_overlap_checks() {
     assert_eq!(slice_b.physical_device_bytes(), 0);
     assert_eq!(slice_a.backing(), BufferBacking::Device);
     assert!(ctx.owned(&slice_a).is_err());
-    assert!(ctx.owned(&backing).is_ok());
+    assert!(ctx.owned(&backing.buffer).is_ok());
 
     // Upload/download through arena slices targets the exact byte window and isolates siblings.
     let pat_a = vec![0x5Au8; 1024];
@@ -896,7 +902,7 @@ fn cuda_arena_slice_aliasing_bounds_accounting_and_overlap_checks() {
     let r_a = slice_a.range(0, 1024).expect("range a");
     let r_b = slice_b.range(0, 1024).expect("range b");
     let r_ov = slice_overlap.range(0, 1024).expect("range overlap");
-    assert!(std::ptr::eq(r_a.buffer(), &*backing));
+    assert!(std::ptr::eq(r_a.buffer(), &backing.buffer));
     assert_eq!(r_a.offset(), 0);
     assert_eq!(r_b.offset(), 1024);
     assert_eq!(r_ov.offset(), 512);
