@@ -1085,13 +1085,10 @@ impl<S: WeightSource> NemotronStack<S> {
     }
 
     fn step_inner(&mut self, token: u32, head_mode: HeadMode) -> Result<Option<u32>, EngError> {
-        let io_before = tracing::enabled!(
-            target: "fifi::family::nemotron::nemotron35::exec::stack",
-            tracing::Level::TRACE
-        )
-        .then(crate::family::kv_disk::read_proc_self_io_bytes)
-        .flatten()
-        .map(|(read, _)| read);
+        let io_before = tracing::enabled!(tracing::Level::TRACE)
+            .then(crate::family::kv_disk::read_proc_self_io_bytes)
+            .flatten()
+            .map(|(read, _)| read);
         if self.shared.hybrid.borrow().is_none() {
             let result = self.step_one(token, head_mode);
             self.resident_guard();
@@ -1113,12 +1110,9 @@ impl<S: WeightSource> NemotronStack<S> {
             return;
         };
         if let Some((after, _)) = crate::family::kv_disk::read_proc_self_io_bytes() {
-            let delta_bytes = after.saturating_sub(before);
             tracing::trace!(
-                target: "fifi::family::nemotron::nemotron35::exec::stack",
                 operation = "nemotron35_io",
-                read_bytes_delta = delta_bytes,
-                read_mib = delta_bytes as f64 / 1_048_576.0,
+                bytes = after.saturating_sub(before),
                 "nemotron35 step block I/O delta"
             );
         }
