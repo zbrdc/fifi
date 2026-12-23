@@ -804,7 +804,7 @@ fn with_q8_matches_unfused_decode_plus_quantize_bit_exact() {
         let v_codes = testkit::upload_bytes(&ctx, &v_codes_host);
         let k_scales = testkit::upload_bytes(&ctx, &scales_host);
         let v_scales = testkit::upload_bytes(&ctx, &scales_host);
-        let len = testkit::upload_bytes(&ctx, &(kv_len as i32).to_le_bytes());
+        let len = testkit::upload_bytes(&ctx, &kv_len.to_le_bytes());
         let out_ref = testkit::upload_filled(&ctx, 0xa7, q_bytes);
         let out_fused = testkit::upload_filled(&ctx, 0x5d, q_bytes);
         let q8_ref = testkit::upload_filled(&ctx, 0x5a, q8_bytes);

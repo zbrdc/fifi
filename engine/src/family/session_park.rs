@@ -5708,7 +5708,7 @@ impl FreelistSpillStore {
         &mut self,
         requests: &[(usize, ChunkId)],
         is_shared: impl Fn(&ChunkId) -> bool,
-    ) -> Result<(Vec<(usize, VerifiedBlockBytes)>, Vec<DiskReadItem>), DiskReadErr> {
+    ) -> Result<PreparedDiskReads, DiskReadErr> {
         let (ready, mut disk_items) = self.prepare_disk_read_items(requests)?;
         for item in &mut disk_items {
             item.prefer_buffered = is_shared(&item.chunk_id);
@@ -5716,6 +5716,7 @@ impl FreelistSpillStore {
         Ok((ready, disk_items))
     }
 
+    #[cfg(test)]
     pub(crate) fn read_verified_batch(
         &mut self,
         requests: &[(usize, ChunkId)],
