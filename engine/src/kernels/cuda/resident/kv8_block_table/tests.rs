@@ -4826,7 +4826,9 @@ fn c2_vmm_cow_pool_fault_cancel_isolation_and_ledger_conservation() {
         .unwrap();
 
     // Publish VMM telemetry onto ResourceLedger and verify ZERO double-counting of backed_bytes.
-    let vmm_in = pool.vmm_telemetry_input(0, 0, 0).expect("vmm telemetry");
+    let vmm_in = pool
+        .vmm_telemetry_input(4096, 4096, 0)
+        .expect("vmm telemetry");
     ledger2.record_pooled_kv_vmm_telemetry(vmm_in);
     let snap2 = ledger2.snapshot().category(
         PhysicalMemoryDomain::DiscreteDevice,
@@ -4837,6 +4839,18 @@ fn c2_vmm_cow_pool_fault_cancel_isolation_and_ledger_conservation() {
         pool.total_vram_bytes() as u64,
         "ResourceLedger GlobalKv backed_bytes must equal exact physical slab bytes without double-counting"
     );
+
+    assert!(snap2.occupied_bytes > 0);
+    let recurrent = || {
+        ledger2
+            .snapshot()
+            .category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::RecurrentState,
+            )
+            .backed_bytes
+    };
+    assert_eq!(recurrent(), 4096);
 
     // B3 regression: active VMM backing lease on a layer slab MUST refuse `shrink_blocks` BEFORE
     // mutating logical block capacity or `backing_generation`, so subsequent shrink + regrow work.
@@ -4977,6 +4991,21 @@ fn c2_vmm_cow_pool_fault_cancel_isolation_and_ledger_conservation() {
     drop(part_one);
     drop(out_one);
     drop(pool);
+    assert_eq!(
+        recurrent(),
+        0,
+        "the surviving ledger must release the pool overlay"
+    );
+    assert_eq!(
+        ledger2
+            .snapshot()
+            .category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::GlobalKv,
+            )
+            .occupied_bytes,
+        0
+    );
     rig.stream.synchronize().unwrap();
     assert_eq!(crate::kernels::cuda::live_device_bytes(), live_start);
     assert_eq!(

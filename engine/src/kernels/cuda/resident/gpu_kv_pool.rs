@@ -1045,6 +1045,15 @@ pub(crate) struct GpuKvBlockPool {
     injected_fault: Option<CowFaultStage>,
 }
 
+impl Drop for GpuKvBlockPool {
+    fn drop(&mut self) {
+        // Physical commitments belong to the buffers, but the pool owns the occupancy overlay.
+        if let Some(hooks) = &self.vmm_hooks {
+            hooks.ledger().remove_owner_overlay(hooks.owner());
+        }
+    }
+}
+
 impl GpuKvBlockPool {
     /// Allocates `num_layers` physical KV8 slabs of `total_blocks` blocks (`128` tokens each,
     /// block `0` reserved as `NULL_BLOCK`).
