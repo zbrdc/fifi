@@ -26,8 +26,10 @@ use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceRange, DeviceStream, require_apart, require_fit,
 };
 use crate::kernels::cuda::native::resident::attn_decode_gemma::{
-    AttnDecodeGemmaRaw, attn_decode_gemma_launch, attn_decode_gemma_part_floats,
+    AttnDecodeGemmaRaw, attn_decode_gemma_launch, attn_decode_gemma_launch_q8,
+    attn_decode_gemma_part_floats,
 };
+use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
 
 /// The split plan of a call that opted into the split path: the partial buffer,
 /// its split capacity and the keys-per-split floor. `part` must be 16-byte
@@ -84,10 +86,69 @@ impl CudaContext {
         stream: &DeviceStream,
         call: AttnDecodeGemmaCall<'_>,
     ) -> Result<(), EngError> {
+        self.attn_decode_gemma_with_q8(stream, call, None)
+    }
+
+    /// Runs `attn_decode_gemma` and, when `out_q8` is `Some`, packs `block_q8_1` output rows in
+    /// the same single-pass or combine launch (`(n_q_head * head_dim) % 512 == 0`).
+    pub(crate) fn attn_decode_gemma_with_q8(
+        &self,
+        stream: &DeviceStream,
+        call: AttnDecodeGemmaCall<'_>,
+        out_q8: Option<DeviceRange<'_>>,
+    ) -> Result<(), EngError> {
         self.ensure_usable()?;
         let raw = self.plan_attn_decode_gemma(&call)?;
-        self.launch_on(stream, |stream_raw| {
-            attn_decode_gemma_launch(stream_raw, &raw)
+        let q8_raw = match &out_q8 {
+            Some(q8) => {
+                let width = call.n_q_head * call.head_dim;
+                if !width.is_multiple_of(512) {
+                    return Err(EngError::BadRequest(format!(
+                        "the attention out_q8 needs width a multiple of 512, got {width}"
+                    )));
+                }
+                let q8_bytes = q8_1_bytes(width, call.m).ok_or_else(|| {
+                    EngError::BadRequest("the attention out_q8 size overflows".to_owned())
+                })?;
+                require_fit("out_q8", q8, q8_bytes, 4)?;
+                let q8_claim = Claim::of("out_q8", q8, q8_bytes);
+                let q_bytes = call.m * width * 4;
+                let codes_bytes = call.n_kv_head * call.cells * call.head_dim;
+                let scales_bytes = call.n_kv_head * call.cells * (call.head_dim / 32) * 2;
+                require_apart(&q8_claim, &Claim::of("out", &call.out, q_bytes))?;
+                require_apart(&q8_claim, &Claim::of("q", &call.q, q_bytes))?;
+                require_apart(&q8_claim, &Claim::of("k_codes", &call.k_codes, codes_bytes))?;
+                require_apart(
+                    &q8_claim,
+                    &Claim::of("k_scales", &call.k_scales, scales_bytes),
+                )?;
+                require_apart(&q8_claim, &Claim::of("v_codes", &call.v_codes, codes_bytes))?;
+                require_apart(
+                    &q8_claim,
+                    &Claim::of("v_scales", &call.v_scales, scales_bytes),
+                )?;
+                require_apart(&q8_claim, &Claim::of("kv_len", &call.kv_len, 4))?;
+                if let Some(status) = &call.status {
+                    require_apart(&q8_claim, &Claim::of("status", status, 4))?;
+                }
+                if let Some(plan) = &call.split {
+                    let part_bytes = attn_decode_gemma_part_floats(
+                        call.m,
+                        call.n_q_head,
+                        call.head_dim,
+                        plan.max_splits,
+                    )
+                    .and_then(|f| f.checked_mul(4))
+                    .ok_or_else(|| EngError::BadRequest("the split size overflows".to_owned()))?;
+                    require_apart(&q8_claim, &Claim::of("part", &plan.part, part_bytes))?;
+                }
+                Some(self.raw_range(q8)?)
+            }
+            None => None,
+        };
+        self.launch_on(stream, |stream_raw| match &q8_raw {
+            Some(q8) => attn_decode_gemma_launch_q8(stream_raw, &raw, q8),
+            None => attn_decode_gemma_launch(stream_raw, &raw),
         })
     }
 

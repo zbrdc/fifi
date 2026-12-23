@@ -212,6 +212,14 @@ unsafe extern "C" {
     fn append_raw(args: *const AppendArgsRaw, stream: *mut c_void, out_stage: *mut c_int) -> c_int;
     #[link_name = "inference_cuda_attn_decode_gemma_multi_launch"]
     fn gemma_raw(args: *const GemmaArgsRaw, stream: *mut c_void, out_stage: *mut c_int) -> c_int;
+    #[link_name = "inference_cuda_attn_decode_gemma_multi_launch_q8"]
+    fn gemma_q8_raw(
+        args: *const GemmaArgsRaw,
+        out_q8: *mut c_void,
+        rounded_q8: c_int,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
     #[link_name = "inference_cuda_attn_decode_q8_multi_launch"]
     fn decode_raw(args: *const DecodeArgsRaw, stream: *mut c_void, out_stage: *mut c_int) -> c_int;
     #[link_name = "inference_cuda_attn_decode_multi_launch"]
@@ -716,9 +724,28 @@ pub(in crate::kernels::cuda) fn attn_decode_gemma_multi_launch(
     stream: &RawStream,
     call: GemmaMultiRaw<'_>,
 ) -> Result<(), DeviceFailure> {
+    attn_decode_gemma_multi_launch_inner(stream, call, None)
+}
+
+pub(in crate::kernels::cuda) fn attn_decode_gemma_multi_launch_q8(
+    stream: &RawStream,
+    call: GemmaMultiRaw<'_>,
+    out_q8: RawRange<'_>,
+) -> Result<(), DeviceFailure> {
+    attn_decode_gemma_multi_launch_inner(stream, call, Some(out_q8))
+}
+
+fn attn_decode_gemma_multi_launch_inner(
+    stream: &RawStream,
+    call: GemmaMultiRaw<'_>,
+    out_q8: Option<RawRange<'_>>,
+) -> Result<(), DeviceFailure> {
     let f = size_of::<f32>();
     let [n_q_head, _] = call.heads;
-    let q_need = call.n * n_q_head * call.head_dim * f;
+    let width = n_q_head
+        .checked_mul(call.head_dim)
+        .ok_or_else(invalid_argument)?;
+    let q_need = call.n * width * f;
     let part_need = match &call.part {
         Some(_) => call
             .n
@@ -744,6 +771,21 @@ pub(in crate::kernels::cuda) fn attn_decode_gemma_multi_launch(
         reads.push(span);
     }
     apart = apart && reads.iter().all(|read| out.apart(read));
+    if let Some(q8) = &out_q8 {
+        if !width.is_multiple_of(512) {
+            return Err(invalid_argument());
+        }
+        let q8_need = call
+            .n
+            .checked_mul(width / 32)
+            .and_then(|v| v.checked_mul(36))
+            .ok_or_else(invalid_argument)?;
+        let q8_span = Span::of(q8, q8_need);
+        apart = apart
+            && fits(q8, q8_need, 4)
+            && q8_span.apart(&out)
+            && reads.iter().all(|read| q8_span.apart(read));
+    }
     if !(sized && apart) {
         return Err(invalid_argument());
     }
@@ -769,11 +811,23 @@ pub(in crate::kernels::cuda) fn attn_decode_gemma_multi_launch(
     };
     let mut stage = STAGE_NONE;
     // SAFETY: the ranges are proved live, sized and aligned above (`part` to 16, the table to 8,
-    // the rest to 4) with `out` apart from every other range. The entry checks the shape, the
-    // alignment and the split rules (a `part` pointer, `max_splits` 1 to 128, `min_keys` at
-    // least 8) of the single-row entry on the arguments, but not extents: the extents of every
-    // row's planes and step block were proved, and proved apart from the outputs, by the safe layer,
-    // which is the only writer of the table. `args` and `stage` are live for the call.
-    let status = unsafe { gemma_raw(&args, stream.as_ptr(), &mut stage) };
+    // the rest to 4) with `out` (and `out_q8` when present) apart from every other range. The
+    // entry checks the shape, the alignment and the split rules (a `part` pointer, `max_splits` 1
+    // to 128, `min_keys` at least 8) of the single-row entry on the arguments, but not extents: the
+    // extents of every row's planes and step block were proved, and proved apart from the outputs,
+    // by the safe layer, which is the only writer of the table. `args` and `stage` are live for
+    // the call.
+    let status = match &out_q8 {
+        Some(q8) => unsafe {
+            gemma_q8_raw(
+                &args,
+                q8.address(),
+                c_int::from(super::rounded_q8_1()),
+                stream.as_ptr(),
+                &mut stage,
+            )
+        },
+        None => unsafe { gemma_raw(&args, stream.as_ptr(), &mut stage) },
+    };
     checked(status, stage)
 }

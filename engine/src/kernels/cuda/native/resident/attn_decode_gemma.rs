@@ -24,6 +24,14 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[link_name = "inference_cuda_attn_decode_gemma_launch_q8"]
+    fn attn_decode_gemma_launch_q8_raw(
+        args: *const AttnDecodeGemmaArgsRepr,
+        out_q8: *mut c_void,
+        rounded_q8: c_int,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
     #[link_name = "inference_cuda_attn_decode_gemma_part_floats"]
     fn attn_decode_gemma_part_floats_raw(
         m: c_int,
@@ -239,7 +247,82 @@ pub(in crate::kernels::cuda) fn attn_decode_gemma_launch(
     stream: &RawStream,
     call: &AttnDecodeGemmaRaw<'_>,
 ) -> Result<(), DeviceFailure> {
+    attn_decode_gemma_launch_inner(stream, call, None)
+}
+
+pub(in crate::kernels::cuda) fn attn_decode_gemma_launch_q8(
+    stream: &RawStream,
+    call: &AttnDecodeGemmaRaw<'_>,
+    out_q8: &RawRange<'_>,
+) -> Result<(), DeviceFailure> {
+    attn_decode_gemma_launch_inner(stream, call, Some(out_q8))
+}
+
+fn check_out_q8(call: &AttnDecodeGemmaRaw<'_>, out_q8: &RawRange<'_>) -> Result<(), DeviceFailure> {
+    let width = call
+        .n_q_head
+        .checked_mul(call.head_dim)
+        .ok_or_else(invalid_argument)?;
+    if !width.is_multiple_of(512) {
+        return Err(invalid_argument());
+    }
+    let q8_bytes = call
+        .m
+        .checked_mul(width / 32)
+        .and_then(|v| v.checked_mul(36))
+        .ok_or_else(invalid_argument)?;
+    let q_bytes = call
+        .m
+        .checked_mul(width)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(invalid_argument)?;
+    let (codes, scales) =
+        plane_bytes(call.n_kv_head, call.cells, call.head_dim).ok_or_else(invalid_argument)?;
+    if out_q8.bytes < q8_bytes || !out_q8.offset.is_multiple_of(4) {
+        return Err(invalid_argument());
+    }
+    let q8_span = Span::of(out_q8, q8_bytes);
+    let checks = [
+        (&call.out, q_bytes),
+        (&call.q, q_bytes),
+        (&call.k_codes, codes),
+        (&call.k_scales, scales),
+        (&call.v_codes, codes),
+        (&call.v_scales, scales),
+        (&call.kv_len, 4),
+    ];
+    if checks
+        .iter()
+        .any(|(range, bytes)| !q8_span.apart(&Span::of(range, *bytes)))
+        || call
+            .status
+            .as_ref()
+            .is_some_and(|s| !q8_span.apart(&Span::of(s, 4)))
+    {
+        return Err(invalid_argument());
+    }
+    if call.split {
+        let part = call.part.as_ref().ok_or_else(invalid_argument)?;
+        let part_bytes =
+            attn_decode_gemma_part_floats(call.m, call.n_q_head, call.head_dim, call.max_splits)
+                .and_then(|f| f.checked_mul(4))
+                .ok_or_else(invalid_argument)?;
+        if !q8_span.apart(&Span::of(part, part_bytes)) {
+            return Err(invalid_argument());
+        }
+    }
+    Ok(())
+}
+
+fn attn_decode_gemma_launch_inner(
+    stream: &RawStream,
+    call: &AttnDecodeGemmaRaw<'_>,
+    out_q8: Option<&RawRange<'_>>,
+) -> Result<(), DeviceFailure> {
     check_attn_decode_gemma(call)?;
+    if let Some(q8) = out_q8 {
+        check_out_q8(call, q8)?;
+    }
     let args = AttnDecodeGemmaArgsRepr {
         out: call.out.address(),
         status: call
@@ -271,10 +354,21 @@ pub(in crate::kernels::cuda) fn attn_decode_gemma_launch(
         ring: c_int::try_from(call.ring).map_err(|_| invalid_argument())?,
     };
     let mut stage = STAGE_NONE;
-    // SAFETY: check_attn_decode_gemma proved the ranges inside their live allocations,
-    // large enough, aligned, and out disjoint from q and the code planes; the adapter
-    // repeats the checks on the addresses. The allocations stay valid until the queued
-    // launch finishes because inference_cuda_free synchronizes the device first.
-    let status = unsafe { attn_decode_gemma_launch_raw(&args, stream.0.as_ptr(), &mut stage) };
+    // SAFETY: check_attn_decode_gemma (and check_out_q8 when present) proved the ranges inside
+    // their live allocations, large enough, aligned, and outputs disjoint from all reads and from
+    // each other; the adapter repeats the checks on the addresses. The allocations stay valid
+    // until the queued launch finishes because inference_cuda_free synchronizes the device first.
+    let status = match out_q8 {
+        Some(q8) => unsafe {
+            attn_decode_gemma_launch_q8_raw(
+                &args,
+                q8.address(),
+                c_int::from(super::rounded_q8_1()),
+                stream.0.as_ptr(),
+                &mut stage,
+            )
+        },
+        None => unsafe { attn_decode_gemma_launch_raw(&args, stream.0.as_ptr(), &mut stage) },
+    };
     checked(status, stage)
 }

@@ -355,8 +355,18 @@ impl Gemma {
             pos,
         );
         let take = m > 1 && layer.global;
-        if !WideAttention::try_attend(self.wide_prefill.as_ref(), take, ctx, stream, call)? {
-            ctx.attn_decode_gemma(
+        if WideAttention::try_attend(self.wide_prefill.as_ref(), take, ctx, stream, call)? {
+            ctx.quantize_q8_1(
+                stream,
+                QuantizeCall {
+                    x: sc.ctx_out.buf.range(0, m * q_rows * 4)?,
+                    y: sc.q8_ctx.range(0, sc.q8_ctx.bytes())?,
+                    k: q_rows,
+                    ncols: m,
+                },
+            )?;
+        } else {
+            ctx.attn_decode_gemma_with_q8(
                 stream,
                 AttnDecodeGemmaCall {
                     out: sc.ctx_out.buf.range(0, m * q_rows * 4)?,
@@ -377,17 +387,9 @@ impl Gemma {
                     scale: 1.0,
                     split: None,
                 },
+                Some(sc.q8_ctx.range(0, sc.q8_ctx.bytes())?),
             )?;
         }
-        ctx.quantize_q8_1(
-            stream,
-            QuantizeCall {
-                x: sc.ctx_out.buf.range(0, m * q_rows * 4)?,
-                y: sc.q8_ctx.range(0, sc.q8_ctx.bytes())?,
-                k: q_rows,
-                ncols: m,
-            },
-        )?;
         matvec(ctx, stream, &layer.out, HIDDEN, &sc.q8_ctx, &sc.proj, m)?;
         self.norm_rows(
             AddNormQ8Call {

@@ -11,6 +11,7 @@
 #include "resident/attn_decode_gemma.h"
 #include "resident/multi_row.h"
 #include "resident/attn_split_reduce.cuh"
+#include "resident/q8_1_store.cuh"
 
 namespace {
 
@@ -83,7 +84,7 @@ __global__ void attn_decode_gemma_kernel(
     const signed char *k_codes, const unsigned short *k_scales,
     const signed char *v_codes, const unsigned short *v_scales, const int *kv_len_word,
     int n_q_head, int n_kv_head, int head_dim, int cells, int window, float scale, int ring,
-    const inference_cuda_kv_row *rows = nullptr) {
+    const inference_cuda_kv_row *rows = nullptr, void *out_q8 = nullptr, bool rounded_q8 = false) {
     constexpr int kPerLane = kHeadDim / 32;
     const int token = blockIdx.y;
     const int qh = blockIdx.x;
@@ -171,7 +172,9 @@ __global__ void attn_decode_gemma_kernel(
                 combined += sh_a[w][lane] * wl;
             }
             const int d = lane + 32 * k;
-            out[out_base + d] = combined / denom;
+            const float val = combined / denom;
+            out[out_base + d] = val;
+            store_out_q8_warp(out_q8, rounded_q8, token, n_q_head, kHeadDim, qh, k, val);
         }
         __syncthreads();
     }
@@ -298,7 +301,8 @@ template <int D, bool kMany = false>
 __global__ void __launch_bounds__(D) attn_decode_gemma_combine_k(
     float *out, unsigned int *status, const int *kv_len_word, const float *part,
     int n_q_head, int m, int head_dim, int cells, int window, int max_splits,
-    int min_keys, int ring, const inference_cuda_kv_row *rows = nullptr) {
+    int min_keys, int ring, const inference_cuda_kv_row *rows = nullptr,
+    void *out_q8 = nullptr, bool rounded_q8 = false) {
     __shared__ float s_w[kMaxSplits], s_l[kMaxSplits], s_red[D / 32];
     const int qh = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
     float *o = out + ((size_t)t * n_q_head + qh) * (size_t)head_dim + d;
@@ -337,7 +341,9 @@ __global__ void __launch_bounds__(D) attn_decode_gemma_combine_k(
     __syncthreads();
     float l, a;
     inference::attn_split_sum(n_active, 0.f, s_w, s_l, ac, ac_step, l, a);
-    *o = a / l;
+    const float val = a / l;
+    *o = val;
+    store_out_q8_warp(out_q8, rounded_q8, t, n_q_head, D, qh, d >> 5, val);
 }
 
 }  // namespace
@@ -405,12 +411,47 @@ static int gemma_check(const inference_cuda_attn_decode_gemma_args *args, bool e
     return INFERENCE_CUDA_OK;
 }
 
-extern "C" int inference_cuda_attn_decode_gemma_launch(
-    const inference_cuda_attn_decode_gemma_args *args, void *stream, int *out_stage) {
+static int gemma_check_out_q8(const inference_cuda_attn_decode_gemma_args *args,
+                              void *out_q8, bool extents) {
+    if (out_q8 == NULL) return INFERENCE_CUDA_OK;
+    const size_t width = (size_t)args->n_q_head * (size_t)args->head_dim;
+    if (!aligned(out_q8, 4) || width % 512 != 0) return INFERENCE_CUDA_INVALID_ARGUMENT;
+    const size_t q8_bytes = (size_t)args->m * (width / 32) * sizeof(block_q8_1);
+    const size_t q_bytes = (size_t)args->m * width * 4;
+    if (!apart(out_q8, q8_bytes, args->out, q_bytes) ||
+        !apart(out_q8, q8_bytes, args->q, q_bytes))
+        return INFERENCE_CUDA_INVALID_ARGUMENT;
+    if (args->split != 0) {
+        const size_t part_bytes = (size_t)args->m * args->n_q_head *
+                                  args->max_splits * (2 + args->head_dim) * 4;
+        if (!apart(out_q8, q8_bytes, args->part, part_bytes))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+    }
+    if (!extents) return INFERENCE_CUDA_OK;
+    const size_t plane = (size_t)args->n_kv_head * args->cells;
+    const size_t codes_bytes = plane * args->head_dim;
+    const size_t scales_bytes = plane * (args->head_dim / 32) * 2;
+    const void *reads[] = {args->k_codes, args->k_scales, args->v_codes,
+                           args->v_scales, args->kv_len};
+    const size_t sizes[] = {codes_bytes, scales_bytes, codes_bytes, scales_bytes, sizeof(int)};
+    for (int i = 0; i < 5; ++i) {
+        if (!apart(out_q8, q8_bytes, reads[i], sizes[i]))
+            return INFERENCE_CUDA_INVALID_ARGUMENT;
+    }
+    if (args->status != NULL && !apart(out_q8, q8_bytes, args->status, 4))
+        return INFERENCE_CUDA_INVALID_ARGUMENT;
+    return INFERENCE_CUDA_OK;
+}
+
+static int launch_gemma_impl(
+    const inference_cuda_attn_decode_gemma_args *args, void *out_q8, bool rounded_q8,
+    void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (args == NULL || stream == NULL) return INFERENCE_CUDA_INVALID_ARGUMENT;
-        const int checked = gemma_check(args, true);
+        int checked = gemma_check(args, true);
+        if (checked != INFERENCE_CUDA_OK) return checked;
+        checked = gemma_check_out_q8(args, out_q8, true);
         if (checked != INFERENCE_CUDA_OK) return checked;
         Failure failure;
         const cudaStream_t s = (cudaStream_t)stream;
@@ -442,13 +483,15 @@ extern "C" int inference_cuda_attn_decode_gemma_launch(
                         (float *)args->out, (unsigned int *)args->status,
                         (const int *)args->kv_len, (const float *)args->part,
                         args->n_q_head, args->m, args->head_dim, args->cells,
-                        args->window, args->max_splits, args->min_keys, args->ring);
+                        args->window, args->max_splits, args->min_keys, args->ring,
+                        nullptr, out_q8, rounded_q8);
                 } else {
                     attn_decode_gemma_combine_k<256><<<comb_grid, 256, 0, s>>>(
                         (float *)args->out, (unsigned int *)args->status,
                         (const int *)args->kv_len, (const float *)args->part,
                         args->n_q_head, args->m, args->head_dim, args->cells,
-                        args->window, args->max_splits, args->min_keys, args->ring);
+                        args->window, args->max_splits, args->min_keys, args->ring,
+                        nullptr, out_q8, rounded_q8);
                 }
                 failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             }
@@ -460,14 +503,16 @@ extern "C" int inference_cuda_attn_decode_gemma_launch(
                     (const signed char *)args->k_codes, (const unsigned short *)args->k_scales,
                     (const signed char *)args->v_codes, (const unsigned short *)args->v_scales,
                     (const int *)args->kv_len, args->n_q_head, args->n_kv_head,
-                    args->head_dim, args->cells, args->window, args->scale, args->ring);
+                    args->head_dim, args->cells, args->window, args->scale, args->ring,
+                    nullptr, out_q8, rounded_q8);
             } else {
                 attn_decode_gemma_kernel<false, 256><<<grid, 256, 0, s>>>(
                     (float *)args->out, (unsigned int *)args->status, (const float *)args->q,
                     (const signed char *)args->k_codes, (const unsigned short *)args->k_scales,
                     (const signed char *)args->v_codes, (const unsigned short *)args->v_scales,
                     (const int *)args->kv_len, args->n_q_head, args->n_kv_head,
-                    args->head_dim, args->cells, args->window, args->scale, args->ring);
+                    args->head_dim, args->cells, args->window, args->scale, args->ring,
+                    nullptr, out_q8, rounded_q8);
             }
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         }
@@ -478,18 +523,25 @@ extern "C" int inference_cuda_attn_decode_gemma_launch(
     }
 }
 
-// The many-rows entry: n rows, each the single token of a sequence of its own (multi_row.h). The
-// part scratch is laid out as for m = n tokens.
-extern "C" int inference_cuda_attn_decode_gemma_multi_launch(
-    const inference_cuda_attn_decode_gemma_multi_args *in, void *stream, int *out_stage) {
+extern "C" int inference_cuda_attn_decode_gemma_launch(
+    const inference_cuda_attn_decode_gemma_args *args, void *stream, int *out_stage) {
+    return launch_gemma_impl(args, NULL, false, stream, out_stage);
+}
+
+extern "C" int inference_cuda_attn_decode_gemma_launch_q8(
+    const inference_cuda_attn_decode_gemma_args *args, void *out_q8, int rounded_q8,
+    void *stream, int *out_stage) {
+    return launch_gemma_impl(args, out_q8, rounded_q8 != 0, stream, out_stage);
+}
+
+static int launch_gemma_multi_impl(
+    const inference_cuda_attn_decode_gemma_multi_args *in, void *out_q8, bool rounded_q8,
+    void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (in == NULL || stream == NULL || in->rows == NULL || in->q == NULL || in->out == NULL ||
             in->n < 1 || in->n > INFERENCE_CUDA_MULTI_ROW_MAX || !aligned(in->rows, 8))
             return INFERENCE_CUDA_INVALID_ARGUMENT;
-        // The shared rules of the single entry on a stand-in of one token whose plane and kv_len
-        // pointers are placeholders of the right alignment; the extents of the real rows are proved
-        // on the Rust side.
         inference_cuda_attn_decode_gemma_args shape = {};
         shape.out = in->out;
         shape.q = in->q;
@@ -506,8 +558,19 @@ extern "C" int inference_cuda_attn_decode_gemma_multi_launch(
         shape.max_splits = in->max_splits;
         shape.min_keys = in->min_keys;
         shape.ring = in->ring;
-        const int checked = gemma_check(&shape, false);
+        int checked = gemma_check(&shape, false);
         if (checked != INFERENCE_CUDA_OK) return checked;
+        if (out_q8 != NULL) {
+            shape.m = in->n;
+            checked = gemma_check_out_q8(&shape, out_q8, false);
+            if (checked != INFERENCE_CUDA_OK) return checked;
+            const size_t q8_bytes = (size_t)in->n *
+                                    (((size_t)in->n_q_head * (size_t)in->head_dim) / 32) *
+                                    sizeof(block_q8_1);
+            if (!apart(out_q8, q8_bytes, in->rows,
+                       (size_t)in->n * sizeof(inference_cuda_kv_row)))
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+        }
         Failure failure;
         const cudaStream_t s = (cudaStream_t)stream;
         const unsigned n = (unsigned)in->n;
@@ -531,12 +594,12 @@ extern "C" int inference_cuda_attn_decode_gemma_multi_launch(
                     attn_decode_gemma_combine_k<512, true><<<comb_grid, 512, 0, s>>>(
                         (float *)in->out, NULL, NULL, (const float *)in->part, in->n_q_head, in->n,
                         in->head_dim, in->cells, in->window, in->max_splits, in->min_keys, in->ring,
-                        in->rows);
+                        in->rows, out_q8, rounded_q8);
                 } else {
                     attn_decode_gemma_combine_k<256, true><<<comb_grid, 256, 0, s>>>(
                         (float *)in->out, NULL, NULL, (const float *)in->part, in->n_q_head, in->n,
                         in->head_dim, in->cells, in->window, in->max_splits, in->min_keys, in->ring,
-                        in->rows);
+                        in->rows, out_q8, rounded_q8);
                 }
                 failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
             }
@@ -546,12 +609,12 @@ extern "C" int inference_cuda_attn_decode_gemma_multi_launch(
                 attn_decode_gemma_kernel<true, 512><<<grid, 256, 0, s>>>(
                     (float *)in->out, NULL, (const float *)in->q, NULL, NULL, NULL, NULL, NULL,
                     in->n_q_head, in->n_kv_head, in->head_dim, in->cells, in->window, in->scale,
-                    in->ring, in->rows);
+                    in->ring, in->rows, out_q8, rounded_q8);
             } else {
                 attn_decode_gemma_kernel<true, 256><<<grid, 256, 0, s>>>(
                     (float *)in->out, NULL, (const float *)in->q, NULL, NULL, NULL, NULL, NULL,
                     in->n_q_head, in->n_kv_head, in->head_dim, in->cells, in->window, in->scale,
-                    in->ring, in->rows);
+                    in->ring, in->rows, out_q8, rounded_q8);
             }
             failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
         }
@@ -560,6 +623,17 @@ extern "C" int inference_cuda_attn_decode_gemma_multi_launch(
     } catch (...) {
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
+}
+
+extern "C" int inference_cuda_attn_decode_gemma_multi_launch(
+    const inference_cuda_attn_decode_gemma_multi_args *in, void *stream, int *out_stage) {
+    return launch_gemma_multi_impl(in, NULL, false, stream, out_stage);
+}
+
+extern "C" int inference_cuda_attn_decode_gemma_multi_launch_q8(
+    const inference_cuda_attn_decode_gemma_multi_args *in, void *out_q8, int rounded_q8,
+    void *stream, int *out_stage) {
+    return launch_gemma_multi_impl(in, out_q8, rounded_q8 != 0, stream, out_stage);
 }
 
 extern "C" size_t inference_cuda_attn_decode_gemma_part_floats(

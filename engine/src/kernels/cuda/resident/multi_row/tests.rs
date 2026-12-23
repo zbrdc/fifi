@@ -931,6 +931,54 @@ fn gemma_compare(
             "gemma out, head_dim {head_dim} window {window} ring {ring} split {split:?}, row {r}"
         );
     }
+    let width = N_Q * head_dim;
+    let q8_bytes = crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes(width, n).unwrap();
+    let q8_ref = rig.filled(0, q8_bytes);
+    let q8_fused = rig.filled(0, q8_bytes);
+    let out_fused = rig.filled(0xa7, n * q_row);
+    rig.ctx
+        .quantize_q8_1(
+            &rig.stream,
+            crate::kernels::cuda::resident::quantize_q8_1::QuantizeCall {
+                x: out.range(0, n * q_row).unwrap(),
+                y: q8_ref.range(0, q8_bytes).unwrap(),
+                k: width,
+                ncols: n,
+            },
+        )
+        .expect("quantize ref");
+    rig.ctx
+        .attn_decode_gemma_multi_with_q8(
+            &rig.stream,
+            DecodeGemmaMultiCall {
+                n_q_head: N_Q,
+                n_kv_head: N_KV,
+                head_dim,
+                window,
+                ring,
+                scale: 1.0,
+                q: q.range(0, n * q_row).unwrap(),
+                rows: &table,
+                split: split.map(|(max_splits, min_keys)| AttnDecodeGemmaSplit {
+                    part: part.range(0, part_floats(n, max_splits) * 4).unwrap(),
+                    max_splits,
+                    min_keys,
+                }),
+                out: out_fused.range(0, n * q_row).unwrap(),
+            },
+            Some(q8_fused.range(0, q8_bytes).unwrap()),
+        )
+        .expect("many rows with q8");
+    assert_eq!(
+        rig.read(&out_fused, n * q_row),
+        many,
+        "gemma fused f32 out, head_dim {head_dim} window {window} ring {ring} split {split:?}"
+    );
+    assert_eq!(
+        rig.read(&q8_fused, q8_bytes),
+        rig.read(&q8_ref, q8_bytes),
+        "gemma fused q8 out, head_dim {head_dim} window {window} ring {ring} split {split:?}"
+    );
 }
 
 #[test]

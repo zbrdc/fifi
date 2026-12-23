@@ -91,21 +91,6 @@ struct Args {
     bool rounded_q8 = true;
 };
 
-__device__ __forceinline__ void store_out_q8_warp(void *out_q8, bool rounded_q8, int t, int n_head,
-                                                  int D, int h, int warp_d, float val) {
-    if (out_q8 != nullptr) {
-        const int width = n_head * D;
-        const int blocks_per_row = (((width + 511) / 512) * 512) / 32;
-        block_q8_1 *q8_row = reinterpret_cast<block_q8_1 *>(out_q8) + (size_t)t * blocks_per_row;
-        block_q8_1 *dst = &q8_row[(h * D) / 32 + warp_d];
-        if (rounded_q8) {
-            store_q8_1_block_mode<true>(dst, val);
-        } else {
-            store_q8_1_block_mode<false>(dst, val);
-        }
-    }
-}
-
 // The planes and the visible-key word of one grid row: the launch's own for a single sequence
 // (token t sees kv_len + t keys), the row table's for the many-rows entry (row t sees the kv_len
 // word of its own step block, 8 bytes in, and nothing else).

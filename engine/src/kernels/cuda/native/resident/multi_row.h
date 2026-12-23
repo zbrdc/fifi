@@ -223,6 +223,9 @@ typedef struct inference_cuda_attn_decode_gemma_multi_args {
 } inference_cuda_attn_decode_gemma_multi_args;
 int inference_cuda_attn_decode_gemma_multi_launch(const inference_cuda_attn_decode_gemma_multi_args *args,
                                                   void *stream, int *out_stage);
+int inference_cuda_attn_decode_gemma_multi_launch_q8(
+    const inference_cuda_attn_decode_gemma_multi_args *args, void *out_q8, int rounded_q8,
+    void *stream, int *out_stage);
 
 #ifdef __cplusplus
 static_assert(sizeof(inference_cuda_kv_row) == 64, "inference_cuda_kv_row is 64 bytes");

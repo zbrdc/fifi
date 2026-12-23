@@ -35,9 +35,9 @@ use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
 use crate::kernels::cuda::native::resident::multi_row::{
     Append16MultiRaw, AppendMultiRaw, ConvMultiRaw, DecodeMultiRaw, DeltaMultiRaw, GemmaMultiRaw,
     KV_ROW_BYTES, KvRowRaw, MULTI_ROW_MAX, PrepMultiRaw, STATE_ENTRY_BYTES, STEP_BYTES,
-    attn_decode_gemma_multi_launch, attn_decode_multi_launch, attn_decode_q8_multi_launch,
-    attn_prep_multi_launch, gdn_conv_multi_launch, gdn_delta_multi_launch, kv8_append_multi_launch,
-    kv16_append_multi_launch,
+    attn_decode_gemma_multi_launch, attn_decode_gemma_multi_launch_q8, attn_decode_multi_launch,
+    attn_decode_q8_multi_launch, attn_prep_multi_launch, gdn_conv_multi_launch,
+    gdn_delta_multi_launch, kv8_append_multi_launch, kv16_append_multi_launch,
 };
 use crate::kernels::cuda::resident::attn_decode::{AttnSpan, AttnSplit};
 use crate::kernels::cuda::resident::attn_decode_gemma::{AttnDecodeGemmaSplit, admit_gemma_heads};
@@ -1012,6 +1012,17 @@ impl CudaContext {
         stream: &DeviceStream,
         call: DecodeGemmaMultiCall<'_>,
     ) -> Result<(), EngError> {
+        self.attn_decode_gemma_multi_with_q8(stream, call, None)
+    }
+
+    /// Runs `attn_decode_gemma_multi` and, when `out_q8` is `Some`, packs `block_q8_1` output rows
+    /// in the same single-pass or combine launch (`(n_q_head * head_dim) % 512 == 0`).
+    pub(crate) fn attn_decode_gemma_multi_with_q8(
+        &self,
+        stream: &DeviceStream,
+        call: DecodeGemmaMultiCall<'_>,
+        out_q8: Option<DeviceRange<'_>>,
+    ) -> Result<(), EngError> {
         self.ensure_usable()?;
         let n = call.rows.len();
         admit_gemma_heads(call.n_q_head, call.n_kv_head)?;
@@ -1030,7 +1041,8 @@ impl CudaContext {
             ));
         }
         let f = size_of::<f32>();
-        let q_bytes = n * call.n_q_head * call.head_dim * f;
+        let width = call.n_q_head * call.head_dim;
+        let q_bytes = n * width * f;
         require_fit("q", &call.q, q_bytes, 4)?;
         require_fit("out", &call.out, q_bytes, 4)?;
         let plane = Kv8Shape {
@@ -1072,6 +1084,26 @@ impl CudaContext {
             let part_bytes = n * call.n_q_head * plan.max_splits * (2 + call.head_dim) * f;
             apart_from_rows_per_cell(call.rows, "part", &plan.part, part_bytes, per_cell)?;
         }
+        let q8_raw = match &out_q8 {
+            Some(q8) => {
+                if !width.is_multiple_of(512) {
+                    return Err(rule("out_q8", "width is not a multiple of 512"));
+                }
+                let q8_bytes = crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes(width, n)
+                    .ok_or_else(|| rule("out_q8", "size overflows"))?;
+                require_fit("out_q8", q8, q8_bytes, 4)?;
+                let q8_claim = Claim::of("out_q8", q8, q8_bytes);
+                require_apart(&q8_claim, &out)?;
+                require_apart(&q8_claim, &Claim::of("q", &call.q, q_bytes))?;
+                if let Some(plan) = &call.split {
+                    let part_bytes = n * call.n_q_head * plan.max_splits * (2 + call.head_dim) * f;
+                    require_apart(&q8_claim, &Claim::of("part", &plan.part, part_bytes))?;
+                }
+                apart_from_rows_per_cell(call.rows, "out_q8", q8, q8_bytes, per_cell)?;
+                Some(self.raw_range(q8)?)
+            }
+            None => None,
+        };
         let raw = GemmaMultiRaw {
             q: self.raw_range(&call.q)?,
             table: self.raw_range(&call.rows.range()?)?,
@@ -1086,8 +1118,9 @@ impl CudaContext {
             split,
             scale: call.scale,
         };
-        self.launch_on(stream, move |raw_stream| {
-            attn_decode_gemma_multi_launch(raw_stream, raw)
+        self.launch_on(stream, move |raw_stream| match q8_raw {
+            Some(q8) => attn_decode_gemma_multi_launch_q8(raw_stream, raw, q8),
+            None => attn_decode_gemma_multi_launch(raw_stream, raw),
         })
     }
 }

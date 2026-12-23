@@ -54,4 +54,22 @@ __device__ __forceinline__ void store_q8_1_block_mode(block_q8_1 *y, float xi) {
   }
 }
 
+/* Shared warp-level block_q8_1 epilogue for decode attention kernels (attn_decode_q8,
+ * attn_decode_gemma): writes block `(h * D) / 32 + warp_d` of row `t` when `out_q8 != nullptr`.
+ * Callers validate `(n_head * D) % 512 == 0` and 4-byte alignment before launch. */
+__device__ __forceinline__ void store_out_q8_warp(void *out_q8, bool rounded_q8, int t, int n_head,
+                                                  int D, int h, int warp_d, float val) {
+  if (out_q8 != nullptr) {
+    const int width = n_head * D;
+    const int blocks_per_row = (((width + 511) / 512) * 512) / 32;
+    block_q8_1 *q8_row = reinterpret_cast<block_q8_1 *>(out_q8) + (size_t)t * blocks_per_row;
+    block_q8_1 *dst = &q8_row[(h * D) / 32 + warp_d];
+    if (rounded_q8) {
+      store_q8_1_block_mode<true>(dst, val);
+    } else {
+      store_q8_1_block_mode<false>(dst, val);
+    }
+  }
+}
+
 #endif /* INFERENCE_CUDA_RESIDENT_Q8_1_STORE_CUH */

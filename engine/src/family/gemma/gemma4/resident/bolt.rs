@@ -2708,9 +2708,11 @@ impl Bolt {
     /// Rotation, cache append and attention of one layer. A chunk runs them once over its
     /// consecutive rows against its sequence. A window rotates each row against its own position
     /// word, then runs the append and the attention once over all rows, each reading its own
-    /// planes, cells, position and key count from its record.
-    fn rope_append_attend(&self, index: usize, rows: &Rows<'_>, m: usize) -> Result<(), EngError> {
+    /// planes, cells, position and key count from its record. Returns `true` when packed `q8_ctx`
+    /// rows were emitted directly by the attention launch.
+    fn attend_layer(&self, index: usize, rows: &Rows<'_>, m: usize) -> Result<bool, EngError> {
         let layer = &self.layers[index];
+        let emit_q8 = !on_tensor_cores(std::iter::once(layer.out.quant()), m);
         let ctx = &self.ctx;
         let stream = &self.stream;
         let sc = &self.scratch;
@@ -2760,13 +2762,18 @@ impl Bolt {
                     },
                 )
             };
+        let emit_q8_buf = || {
+            emit_q8
+                .then(|| sc.q8_ctx.range(0, sc.q8_ctx.bytes()))
+                .transpose()
+        };
         // `count` consecutive rows of `seq` starting at row `row` of the scratch, whose first
         // row sits at cell `first`.
         let group = |seq: &BoltSeq,
                      row: usize,
                      count: usize,
                      first: usize|
-         -> Result<(), EngError> {
+         -> Result<bool, EngError> {
             let own = seq.kv[source]
                 .as_ref()
                 .expect("the shared-KV source layer is physical");
@@ -2842,9 +2849,9 @@ impl Bolt {
             .with_cells(own.shape.cells);
             let take = layer.global && count > 1;
             if WideAttention::try_attend(self.wide_prefill.as_ref(), take, ctx, stream, call)? {
-                return Ok(());
+                return Ok(false);
             }
-            ctx.attn_decode_gemma(
+            ctx.attn_decode_gemma_with_q8(
                 stream,
                 AttnDecodeGemmaCall {
                     out: sc.ctx_out.buf.range(at, bytes)?,
@@ -2865,7 +2872,9 @@ impl Bolt {
                     split: attn_split,
                     ring: own.shape.ring,
                 },
-            )
+                emit_q8_buf()?,
+            )?;
+            Ok(emit_q8)
         };
         match rows {
             Rows::Chunk { seq, pos } => {
@@ -2885,7 +2894,7 @@ impl Bolt {
                             }],
                         )?;
                         let part_bytes = attn_q8_part_bytes_for(1, HEADS, head, self.attn_splits)?;
-                        return pool.with_leased_layer_slab(ctx, stream, g_idx, |slab| {
+                        pool.with_leased_layer_slab(ctx, stream, g_idx, |slab| {
                             if physical {
                                 ctx.kv8_bt_append_multi(
                                     stream,
@@ -2918,7 +2927,8 @@ impl Bolt {
                                     out: sc.ctx_out.buf.range(0, q_rows * 4)?,
                                 },
                             )
-                        });
+                        })?;
+                        return Ok(false);
                     }
                     if physical {
                         pool.with_leased_layer_slab(ctx, stream, g_idx, |slab| {
@@ -2960,10 +2970,10 @@ impl Bolt {
                             stream,
                             wide_call,
                         )? {
-                            return Ok(());
+                            return Ok(false);
                         }
                     }
-                    return pool.with_leased_layer_slab(ctx, stream, g_idx, |slab| {
+                    pool.with_leased_layer_slab(ctx, stream, g_idx, |slab| {
                         ctx.kv8_bt_prefill(
                             stream,
                             Kv8BtPrefillCall {
@@ -2981,7 +2991,8 @@ impl Bolt {
                                 out: sc.ctx_out.buf.range(0, m * q_rows * 4)?,
                             },
                         )
-                    });
+                    })?;
+                    return Ok(false);
                 }
                 group(seq, 0, m, *pos)
             }
@@ -3002,7 +3013,7 @@ impl Bolt {
                 {
                     let pool = cow.pool.borrow();
                     let part_bytes = attn_q8_part_bytes_for(rows, HEADS, head, self.attn_splits)?;
-                    return pool.with_leased_layer_slab(ctx, stream, g_idx, |slab| {
+                    pool.with_leased_layer_slab(ctx, stream, g_idx, |slab| {
                         if physical {
                             ctx.kv8_bt_append_multi(
                                 stream,
@@ -3034,7 +3045,8 @@ impl Bolt {
                                 out: sc.ctx_out.buf.range(0, rows * q_rows * 4)?,
                             },
                         )
-                    });
+                    })?;
+                    return Ok(false);
                 }
                 let table = tables[source]
                     .as_ref()
@@ -3053,7 +3065,7 @@ impl Bolt {
                         },
                     )?;
                 }
-                ctx.attn_decode_gemma_multi(
+                ctx.attn_decode_gemma_multi_with_q8(
                     stream,
                     DecodeGemmaMultiCall {
                         n_q_head: HEADS,
@@ -3067,7 +3079,9 @@ impl Bolt {
                         split: attn_split,
                         out: sc.ctx_out.buf.range(0, rows * q_rows * 4)?,
                     },
-                )
+                    emit_q8_buf()?,
+                )?;
+                Ok(emit_q8)
             }
         }
     }
@@ -3195,17 +3209,19 @@ impl Bolt {
                 },
             )?;
         }
-        self.rope_append_attend(index, rows, m)?;
+        let q8_ready = self.attend_layer(index, rows, m)?;
         self.trace(pos, &format!("L{index}_ctx"), &sc.ctx_out, m * q_rows * 4);
-        ctx.quantize_q8_1(
-            stream,
-            QuantizeCall {
-                x: sc.ctx_out.buf.range(0, m * q_rows * 4)?,
-                y: sc.q8_ctx.range(0, sc.q8_ctx.bytes())?,
-                k: q_rows,
-                ncols: m,
-            },
-        )?;
+        if !q8_ready {
+            ctx.quantize_q8_1(
+                stream,
+                QuantizeCall {
+                    x: sc.ctx_out.buf.range(0, m * q_rows * 4)?,
+                    y: sc.q8_ctx.range(0, sc.q8_ctx.bytes())?,
+                    k: q_rows,
+                    ncols: m,
+                },
+            )?;
+        }
         self.project_group(
             &[("attn_output", &layer.out, &sc.proj)],
             &sc.ctx_out,
@@ -4298,7 +4314,7 @@ mod tests {
     }
 
     /// The ring a start builds is exactly as wide as the widest chunk a step takes, and its
-    /// admission rule refuses one row more (the append itself is refused by `rope_append_attend`
+    /// admission rule refuses one row more (the append itself is refused by `attend_layer`
     /// and by the kernel launch, tested there).
     #[test]
     #[ignore = "requires the converted Bolt file and a device; use --release --test-threads=1"]

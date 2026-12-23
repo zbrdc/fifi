@@ -56,6 +56,13 @@ _Static_assert(sizeof(inference_cuda_attn_decode_gemma_args) == 120 && offsetof(
 int inference_cuda_attn_decode_gemma_launch(
     const inference_cuda_attn_decode_gemma_args *args, void *stream, int *out_stage);
 
+/* Variant that also emits packed block_q8_1 rows into `out_q8` (when non-NULL) in the same
+ * single-pass or combine launch: `out_q8` must be 4-byte aligned, disjoint from all other buffers,
+ * and `(n_q_head * head_dim) % 512 == 0`. `rounded_q8` selects rounded fp16 scale mode. */
+int inference_cuda_attn_decode_gemma_launch_q8(
+    const inference_cuda_attn_decode_gemma_args *args, void *out_q8, int rounded_q8,
+    void *stream, int *out_stage);
+
 /* Floats of `part` for the split path: m * n_q_head * max_splits * (2 + head_dim),
  * stats first then accumulators, per (token, q head, split) in that order. */
 size_t inference_cuda_attn_decode_gemma_part_floats(
