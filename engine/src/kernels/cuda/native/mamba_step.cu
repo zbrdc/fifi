@@ -1588,10 +1588,18 @@ namespace {
 
 constexpr int kSsdQ = 64;
 constexpr int kSsdP = 64;
-constexpr int kSsdLd = 65; /* +1 bank-conflict-free padding for row & col SMEM reads */
+constexpr int kSsdLd = 65;    /* +1 stride padding for ssd_chunk_states_kernel (2 CTAs/SM) */
+constexpr int kSsdOutLd = 64; /* unpadded so 2 * (49,920 + 1,024) = 101,888 B <= 102,400 B (2 CTAs/SM) */
 constexpr int kSsdMaxChunks = 8;
 constexpr int kSsdThreads = 256;
-constexpr size_t kSsdOutSmemBytes = (3 * kSsdQ * kSsdLd + 3 * kSsdQ) * sizeof(float);
+constexpr size_t kSsdOutSmemBytes = (3 * kSsdQ * kSsdOutLd + 3 * kSsdQ) * sizeof(float);
+
+/* Computes expf(g_hi - g_lo) for non-positive monotonic prefix sums without
+ * turning (-inf) - (-inf) into NaN (real NaNs still propagate). */
+__device__ __forceinline__ float ssd_exp_diff(float g_hi, float g_lo) {
+    if (isinf(g_hi) && isinf(g_lo) && g_hi < 0.0f && g_lo < 0.0f) return 0.0f;
+    return expf(g_hi - g_lo);
+}
 
 __device__ __forceinline__ uint32_t ssd_f32_to_tf32(float x) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1623,7 +1631,7 @@ __device__ __forceinline__ void ssd_mma_m16n8k8_tf32_acc(
 
 /* Kernel 1: per-chunk monotonic log-decay prefix sum + S_chunk = X_tilde^T @ B_tilde
  * Grid: (n_chunks_batch, num_heads), Block: 256 threads (8 warps: 4 M x 2 N).
- * Static SMEM: 34,048 B (fits 3 CTAs/SM on sm_86/sm_89). */
+ * Static SMEM: 34,048 B (+1,024 B/CTA overhead => 2 CTAs/SM on sm_86/sm_89). */
 template <int kVec4PerLane>
 __global__ void ssd_chunk_states_kernel(
     const float *__restrict__ conv_out,
@@ -1704,7 +1712,7 @@ __global__ void ssd_chunk_states_kernel(
         const float g_end = g_sh[kSsdQ - 1];
         g_all[(c * num_heads + h) * kSsdQ + static_cast<size_t>(tx)] = g_i;
         exp_end_sh[tx] = (static_cast<size_t>(tx) < q_len)
-                             ? ((static_cast<size_t>(tx) == q_len - 1) ? 1.0f : expf(g_end - g_i))
+                             ? ((static_cast<size_t>(tx) == q_len - 1) ? 1.0f : ssd_exp_diff(g_end, g_i))
                              : 0.0f;
     }
     __syncthreads();
@@ -1840,7 +1848,7 @@ __global__ void ssd_inter_chunk_scan_kernel(
 
 /* Kernel 3: fused intra-chunk CB @ X_tilde + inter-chunk (exp(g)*C) @ S_in^T + skip/gate epilogue.
  * Grid: (n_chunks_batch, num_heads), Block: 256 threads (8 warps: 4 M x 2 N).
- * Dynamic SMEM: 50,688 B (2 CTAs/SM on sm_86/sm_89). */
+ * Dynamic SMEM: 49,920 B (+1,024 B/CTA overhead => 2 CTAs/SM on sm_86/sm_89). */
 template <int kVec4PerLane, bool kFuseGate>
 __global__ void ssd_chunk_output_kernel(
     const float *__restrict__ conv_out,
@@ -1858,9 +1866,9 @@ __global__ void ssd_chunk_output_kernel(
     constexpr int kStateSize = kVec4PerLane * 128;
     extern __shared__ float smem[];
     float *buf0 = smem;
-    float *buf1 = buf0 + kSsdQ * kSsdLd;
-    float *buf2 = buf1 + kSsdQ * kSsdLd;
-    float *g_sh = buf2 + kSsdQ * kSsdLd;
+    float *buf1 = buf0 + kSsdQ * kSsdOutLd;
+    float *buf2 = buf1 + kSsdQ * kSsdOutLd;
+    float *g_sh = buf2 + kSsdQ * kSsdOutLd;
     float *dt_sh = g_sh + kSsdQ;
     float *exp_g_sh = dt_sh + kSsdQ;
 
@@ -1912,7 +1920,7 @@ __global__ void ssd_chunk_output_kernel(
                 cv = *reinterpret_cast<const float4 *>(row_p + c_col + n_base + ni);
                 bv = *reinterpret_cast<const float4 *>(row_p + b_col + n_base + ni);
             }
-            const int dst = ti * kSsdLd + ni;
+            const int dst = ti * kSsdOutLd + ni;
             buf0[dst + 0] = cv.x;
             buf0[dst + 1] = cv.y;
             buf0[dst + 2] = cv.z;
@@ -1930,15 +1938,15 @@ __global__ void ssd_chunk_output_kernel(
             const int ck1 = ck0 + 4;
             const int r0 = p0 + group_id;
             const int r1 = r0 + 8;
-            const uint32_t a0 = ssd_f32_to_tf32(buf0[r0 * kSsdLd + ck0]);
-            const uint32_t a1 = ssd_f32_to_tf32(buf0[r1 * kSsdLd + ck0]);
-            const uint32_t a2 = ssd_f32_to_tf32(buf0[r0 * kSsdLd + ck1]);
-            const uint32_t a3 = ssd_f32_to_tf32(buf0[r1 * kSsdLd + ck1]);
+            const uint32_t a0 = ssd_f32_to_tf32(buf0[r0 * kSsdOutLd + ck0]);
+            const uint32_t a1 = ssd_f32_to_tf32(buf0[r1 * kSsdOutLd + ck0]);
+            const uint32_t a2 = ssd_f32_to_tf32(buf0[r0 * kSsdOutLd + ck1]);
+            const uint32_t a3 = ssd_f32_to_tf32(buf0[r1 * kSsdOutLd + ck1]);
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 const int j = n0 + nt * 8 + group_id;
-                const uint32_t b0 = ssd_f32_to_tf32(buf1[j * kSsdLd + ck0]);
-                const uint32_t b1 = ssd_f32_to_tf32(buf1[j * kSsdLd + ck1]);
+                const uint32_t b0 = ssd_f32_to_tf32(buf1[j * kSsdOutLd + ck0]);
+                const uint32_t b1 = ssd_f32_to_tf32(buf1[j * kSsdOutLd + ck1]);
                 ssd_mma_m16n8k8_tf32_acc(
                     cb_acc[nt][0], cb_acc[nt][1], cb_acc[nt][2], cb_acc[nt][3],
                     a0, a1, a2, a3, b0, b1);
@@ -1958,17 +1966,17 @@ __global__ void ssd_chunk_output_kernel(
         const float gj0 = g_sh[j0];
         const float gj1 = g_sh[j1];
         const float w00 = (static_cast<size_t>(r0) < q_len && r0 >= j0)
-                              ? (r0 == j0 ? 1.0f : expf(gr0 - gj0)) : 0.0f;
+                              ? (r0 == j0 ? 1.0f : ssd_exp_diff(gr0, gj0)) : 0.0f;
         const float w01 = (static_cast<size_t>(r0) < q_len && r0 >= j1)
-                              ? (r0 == j1 ? 1.0f : expf(gr0 - gj1)) : 0.0f;
+                              ? (r0 == j1 ? 1.0f : ssd_exp_diff(gr0, gj1)) : 0.0f;
         const float w10 = (static_cast<size_t>(r1) < q_len && r1 >= j0)
-                              ? (r1 == j0 ? 1.0f : expf(gr1 - gj0)) : 0.0f;
+                              ? (r1 == j0 ? 1.0f : ssd_exp_diff(gr1, gj0)) : 0.0f;
         const float w11 = (static_cast<size_t>(r1) < q_len && r1 >= j1)
-                              ? (r1 == j1 ? 1.0f : expf(gr1 - gj1)) : 0.0f;
-        buf2[r0 * kSsdLd + j0] = cb_acc[nt][0] * w00;
-        buf2[r0 * kSsdLd + j1] = cb_acc[nt][1] * w01;
-        buf2[r1 * kSsdLd + j0] = cb_acc[nt][2] * w10;
-        buf2[r1 * kSsdLd + j1] = cb_acc[nt][3] * w11;
+                              ? (r1 == j1 ? 1.0f : ssd_exp_diff(gr1, gj1)) : 0.0f;
+        buf2[r0 * kSsdOutLd + j0] = cb_acc[nt][0] * w00;
+        buf2[r0 * kSsdOutLd + j1] = cb_acc[nt][1] * w01;
+        buf2[r1 * kSsdOutLd + j0] = cb_acc[nt][2] * w10;
+        buf2[r1 * kSsdOutLd + j1] = cb_acc[nt][3] * w11;
     }
 
     /* Stage B: load X_tilde into buf0 and accumulate Y_diag = CB @ X_tilde into y_acc. */
@@ -1986,7 +1994,7 @@ __global__ void ssd_chunk_output_kernel(
             xv.z = raw.z * s;
             xv.w = raw.w * s;
         }
-        const int dst = ti * kSsdLd + pi;
+        const int dst = ti * kSsdOutLd + pi;
         buf0[dst + 0] = xv.x;
         buf0[dst + 1] = xv.y;
         buf0[dst + 2] = xv.z;
@@ -1999,15 +2007,15 @@ __global__ void ssd_chunk_output_kernel(
     for (int k0 = 0; k0 < kSsdQ; k0 += 8) {
         const int ck0 = k0 + tid;
         const int ck1 = ck0 + 4;
-        const uint32_t a0 = ssd_f32_to_tf32(buf2[r0 * kSsdLd + ck0]);
-        const uint32_t a1 = ssd_f32_to_tf32(buf2[r1 * kSsdLd + ck0]);
-        const uint32_t a2 = ssd_f32_to_tf32(buf2[r0 * kSsdLd + ck1]);
-        const uint32_t a3 = ssd_f32_to_tf32(buf2[r1 * kSsdLd + ck1]);
+        const uint32_t a0 = ssd_f32_to_tf32(buf2[r0 * kSsdOutLd + ck0]);
+        const uint32_t a1 = ssd_f32_to_tf32(buf2[r1 * kSsdOutLd + ck0]);
+        const uint32_t a2 = ssd_f32_to_tf32(buf2[r0 * kSsdOutLd + ck1]);
+        const uint32_t a3 = ssd_f32_to_tf32(buf2[r1 * kSsdOutLd + ck1]);
         #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
             const int pc = n0 + nt * 8 + group_id;
-            const uint32_t b0 = ssd_f32_to_tf32(buf0[ck0 * kSsdLd + pc]);
-            const uint32_t b1 = ssd_f32_to_tf32(buf0[ck1 * kSsdLd + pc]);
+            const uint32_t b0 = ssd_f32_to_tf32(buf0[ck0 * kSsdOutLd + pc]);
+            const uint32_t b1 = ssd_f32_to_tf32(buf0[ck1 * kSsdOutLd + pc]);
             ssd_mma_m16n8k8_tf32_acc(
                 y_acc[nt][0], y_acc[nt][1], y_acc[nt][2], y_acc[nt][3],
                 a0, a1, a2, a3, b0, b1);
@@ -2033,7 +2041,7 @@ __global__ void ssd_chunk_output_kernel(
             }
             const float4 sv = *reinterpret_cast<const float4 *>(
                 s_base + ri * kStateSize + n_base + ni);
-            const int dst = ri * kSsdLd + ni;
+            const int dst = ri * kSsdOutLd + ni;
             buf0[dst + 0] = cv.x;
             buf0[dst + 1] = cv.y;
             buf0[dst + 2] = cv.z;
@@ -2049,15 +2057,15 @@ __global__ void ssd_chunk_output_kernel(
         for (int k0 = 0; k0 < 64; k0 += 8) {
             const int ck0 = k0 + tid;
             const int ck1 = ck0 + 4;
-            const uint32_t a0 = ssd_f32_to_tf32(buf0[r0 * kSsdLd + ck0]);
-            const uint32_t a1 = ssd_f32_to_tf32(buf0[r1 * kSsdLd + ck0]);
-            const uint32_t a2 = ssd_f32_to_tf32(buf0[r0 * kSsdLd + ck1]);
-            const uint32_t a3 = ssd_f32_to_tf32(buf0[r1 * kSsdLd + ck1]);
+            const uint32_t a0 = ssd_f32_to_tf32(buf0[r0 * kSsdOutLd + ck0]);
+            const uint32_t a1 = ssd_f32_to_tf32(buf0[r1 * kSsdOutLd + ck0]);
+            const uint32_t a2 = ssd_f32_to_tf32(buf0[r0 * kSsdOutLd + ck1]);
+            const uint32_t a3 = ssd_f32_to_tf32(buf0[r1 * kSsdOutLd + ck1]);
             #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
                 const int pc = n0 + nt * 8 + group_id;
-                const uint32_t b0 = ssd_f32_to_tf32(buf1[pc * kSsdLd + ck0]);
-                const uint32_t b1 = ssd_f32_to_tf32(buf1[pc * kSsdLd + ck1]);
+                const uint32_t b0 = ssd_f32_to_tf32(buf1[pc * kSsdOutLd + ck0]);
+                const uint32_t b1 = ssd_f32_to_tf32(buf1[pc * kSsdOutLd + ck1]);
                 ssd_mma_m16n8k8_tf32_acc(
                     y_acc[nt][0], y_acc[nt][1], y_acc[nt][2], y_acc[nt][3],
                     a0, a1, a2, a3, b0, b1);

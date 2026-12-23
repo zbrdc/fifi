@@ -14,14 +14,14 @@
 
 use crate::EngError;
 use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
+pub(crate) use crate::kernels::cuda::native::resident::mamba_step::MAMBA_SSD_CHUNK;
 use crate::kernels::cuda::native::resident::mamba_step::{
-    MAMBA_SSD_CHUNK, MAMBA_SSD_MAX_CHUNKS, MambaConv1dPrefillRaw, MambaConv1dRaw,
-    MambaGatedNormPrefillRaw, MambaGatedNormRaw, MambaResidualRaw, MambaSsdPrefillRaw,
-    MambaSsmPrefillRaw, MambaSsmRaw, mamba_conv1d_prefill_launch, mamba_conv1d_step_fast_launch,
-    mamba_conv1d_step_launch, mamba_gated_norm_fast_launch, mamba_gated_norm_launch,
-    mamba_gated_norm_prefill_launch, mamba_residual_fast_launch, mamba_residual_launch,
-    mamba_ssd_prefill_launch, mamba_ssm_prefill_launch, mamba_ssm_step_fast_launch,
-    mamba_ssm_step_launch,
+    MAMBA_SSD_MAX_CHUNKS, MambaConv1dPrefillRaw, MambaConv1dRaw, MambaGatedNormPrefillRaw,
+    MambaGatedNormRaw, MambaResidualRaw, MambaSsdPrefillRaw, MambaSsmPrefillRaw, MambaSsmRaw,
+    mamba_conv1d_prefill_launch, mamba_conv1d_step_fast_launch, mamba_conv1d_step_launch,
+    mamba_gated_norm_fast_launch, mamba_gated_norm_launch, mamba_gated_norm_prefill_launch,
+    mamba_residual_fast_launch, mamba_residual_launch, mamba_ssd_prefill_launch,
+    mamba_ssm_prefill_launch, mamba_ssm_step_fast_launch, mamba_ssm_step_launch,
 };
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
@@ -29,7 +29,10 @@ const FLOAT: usize = size_of::<f32>();
 
 /// Bounded `(s_scratch_bytes, g_scratch_bytes)` required by [`CudaContext::mamba_ssd_prefill`]
 /// for any `n_rows >= 1`. Both sizes are multiples of 16 bytes.
-pub(crate) fn mamba_ssd_scratch_bytes(num_heads: usize, state_size: usize) -> Option<(usize, usize)> {
+pub(crate) fn mamba_ssd_scratch_bytes(
+    num_heads: usize,
+    state_size: usize,
+) -> Option<(usize, usize)> {
     let g_bytes = MAMBA_SSD_MAX_CHUNKS
         .checked_mul(num_heads)?
         .checked_mul(MAMBA_SSD_CHUNK)?
@@ -2541,13 +2544,18 @@ mod tests {
                 num += df * df;
                 den += f64::from(x) * f64::from(x);
             }
-            let rel_l2 = if den > 0.0 { (num / den).sqrt() as f32 } else { 0.0 };
+            let rel_l2 = if den > 0.0 {
+                (num / den).sqrt() as f32
+            } else {
+                0.0
+            };
             (max_abs, rel_l2)
         };
         let conv_kernel = 4usize;
         let time_step_min = 0.001f32;
         let eps = 1e-5f32;
         let configs = [
+            (33usize, 128usize, true), // single partial chunk (< 64)
             (64usize, 128usize, true),
             (97usize, 128usize, false),
             (576usize, 128usize, true), // spans 9 chunks => exercises 8+1 batching loop!
@@ -2645,7 +2653,8 @@ mod tests {
             let ss_ssd = testkit::upload_f32(&ctx, &ss_init);
             let scan_ssd = testkit::upload_f32(&ctx, &vec![0.0; n_rows * inner]);
             let norm_ssd = testkit::upload_f32(&ctx, &vec![0.0; n_rows * inner]);
-            let (s_scr_bytes, g_scr_bytes) = mamba_ssd_scratch_bytes(num_heads, state_size).unwrap();
+            let (s_scr_bytes, g_scr_bytes) =
+                mamba_ssd_scratch_bytes(num_heads, state_size).unwrap();
             let s_scr = testkit::upload_f32(&ctx, &vec![0.0; s_scr_bytes / 4]);
             let g_scr = testkit::upload_f32(&ctx, &vec![0.0; g_scr_bytes / 4]);
             ctx.mamba_ssd_prefill(
@@ -2688,7 +2697,11 @@ mod tests {
             .unwrap();
             stream.synchronize().unwrap();
 
-            assert_eq!(read_u32(&ctx, &nf_buf), 0, "n={n_rows} S={state_size} fg={fuse_gate}");
+            assert_eq!(
+                read_u32(&ctx, &nf_buf),
+                0,
+                "n={n_rows} S={state_size} fg={fuse_gate}"
+            );
             let (ss_max, ss_rel) = metrics(
                 &testkit::floats(&testkit::read_bytes(&ctx, &ss_ref, inner * state_size * 4)),
                 &testkit::floats(&testkit::read_bytes(&ctx, &ss_ssd, inner * state_size * 4)),

@@ -557,6 +557,10 @@ mod tests {
             vec![prefill_n]
         };
         let max_n = *sizes.iter().max().unwrap();
+        assert!(
+            max_n <= 2528,
+            "FIFI_CASCADE3_PREFILL_N={max_n} exceeds bench ceiling (2528 + 32 = 2560)"
+        );
         let full_prompt: Vec<u32> = (0..max_n).map(|i| 100 + (i % 1000) as u32).collect();
         // Warmup 8 tokens
         card.reset().unwrap();
@@ -600,14 +604,15 @@ mod tests {
             "skipped(no_device_table)".to_owned()
         };
 
-        // Reset to the same prompt end position for full-logits decode baseline.
+        // Reset to the baseline prompt end position for full-logits decode comparison.
+        let logits_n = 512.min(max_n);
         card.reset().unwrap();
-        card.feed_rows(&full_prompt[..512], 0).unwrap();
+        card.feed_rows(&full_prompt[..logits_n], 0).unwrap();
         card.step.stream().synchronize().unwrap();
         let mut tok = 42u32;
         let t_decode = Instant::now();
         for step_idx in 0..decode_steps {
-            let logits = card.logits(tok, 512 + step_idx).unwrap();
+            let logits = card.logits(tok, logits_n + step_idx).unwrap();
             assert_eq!(logits.len(), spec.vocab_size);
             tok = (tok + 1) % 1000 + 1;
         }
@@ -616,7 +621,7 @@ mod tests {
         let decode_tps = decode_steps as f64 / (decode_ms / 1e3);
         let io_delta = read_bytes().saturating_sub(io_before);
         println!(
-            "cascade3_iq4_nl_cuda: load={load_s:.2}s ctx={rows} piece={piece} last_n={last_n} prefill_last={last_prefill_ms:.2}ms ({last_prefill_tps:.1} tok/s) greedy_32={greedy_summary} logits_32={decode_ms:.2}ms ({decode_tps:.2} tok/s) takes_tokens={} steady_disk_read_bytes={io_delta}",
+            "cascade3_iq4_nl_cuda: load={load_s:.2}s ctx={rows} piece={piece} last_n={last_n} logits_n={logits_n} prefill_last={last_prefill_ms:.2}ms ({last_prefill_tps:.1} tok/s) greedy_32={greedy_summary} logits_32={decode_ms:.2}ms ({decode_tps:.2} tok/s) takes_tokens={} steady_disk_read_bytes={io_delta}",
             card.takes_tokens()
         );
     }

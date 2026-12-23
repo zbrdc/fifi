@@ -1754,13 +1754,26 @@ impl Device for Cuda {
                 },
             );
         }
+        if !len.is_multiple_of(32) {
+            return Err(EngError::BadRequest(format!(
+                "the row_add needs n as a multiple of 32, got {len}"
+            )));
+        }
+        let total_bytes = len
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(|| EngError::BadRequest("the row_add size overflows".to_owned()))?;
+        if out.bytes() < total_bytes || x.bytes() < total_bytes || y.bytes() < total_bytes {
+            return Err(EngError::BadRequest(format!(
+                "the row_add ranges are smaller than {total_bytes} bytes"
+            )));
+        }
         for (done, take) in super::input_rows::row_add_strips(len, MAX_ROW_ADD_ELEMS) {
-            let off = done
-                .checked_mul(size_of::<f32>())
-                .ok_or_else(|| EngError::BadRequest("the row_add strip offset overflows".to_owned()))?;
-            let bytes = take
-                .checked_mul(size_of::<f32>())
-                .ok_or_else(|| EngError::BadRequest("the row_add strip bytes overflow".to_owned()))?;
+            let off = done.checked_mul(size_of::<f32>()).ok_or_else(|| {
+                EngError::BadRequest("the row_add strip offset overflows".to_owned())
+            })?;
+            let bytes = take.checked_mul(size_of::<f32>()).ok_or_else(|| {
+                EngError::BadRequest("the row_add strip bytes overflow".to_owned())
+            })?;
             io.ctx.row_add(
                 io.stream,
                 RowAddCall {

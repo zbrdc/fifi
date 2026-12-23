@@ -175,14 +175,53 @@ pub(crate) struct MambaRows<'a> {
 /// Resolves `FIFI_CUDA_MAMBA_SSD` (`=0` disables TF32 SSD and falls back to register-resident
 /// FP32 `mamba_ssm_prefill`). Cached once to avoid env locks on every layer launch.
 #[cfg(feature = "native-cuda")]
-fn mamba_ssd_env_enabled() -> bool {
+pub(crate) fn mamba_ssd_env_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("FIFI_CUDA_MAMBA_SSD")
             .ok()
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+            .map(|v| {
+                !matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false" | "no"
+                )
+            })
             .unwrap_or(true)
     })
+}
+
+/// Allocates the bounded device-only TF32 SSD scratch buffer (`s_scratch || g_scratch`) when
+/// the device (`sm_80+`), geometry (`head_dim == 64`, `state_size` in `{128, 256}`,
+/// `num_heads <= 65535`), chunk size (`prefill_rows >= 64`), and `FIFI_CUDA_MAMBA_SSD` allow it.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn open_ssd_scratch(
+    ctx: &crate::kernels::cuda::CudaContext,
+    family: &str,
+    mamba_dims: Option<MambaDims>,
+    prefill_rows: usize,
+) -> Result<Option<DeviceBuffer>, EngError> {
+    use crate::kernels::cuda::resident::mamba_step::{MAMBA_SSD_CHUNK, mamba_ssd_scratch_bytes};
+    let Some(d) = mamba_dims else {
+        return Ok(None);
+    };
+    if prefill_rows < MAMBA_SSD_CHUNK
+        || d.head_dim != MAMBA_SSD_CHUNK
+        || (d.state_size != 128 && d.state_size != 256)
+        || d.num_heads > 65535
+        || !mamba_ssd_env_enabled()
+        || !ctx
+            .device_attributes_cached()
+            .is_ok_and(|a| a.compute_capability.0 >= 8)
+    {
+        return Ok(None);
+    }
+    let Some((s_bytes, g_bytes)) = mamba_ssd_scratch_bytes(d.num_heads, d.state_size) else {
+        return Ok(None);
+    };
+    let total_bytes = s_bytes.checked_add(g_bytes).ok_or_else(|| {
+        EngError::MemoryPlan(format!("{family}: mamba_ssd scratch size overflow"))
+    })?;
+    ctx.allocate(total_bytes).map(Some)
 }
 
 /// Per-visit mutable device state for one Mamba-2 layer.
@@ -198,8 +237,9 @@ pub(crate) struct MambaState<'a> {
 ///
 /// For `n == 1` (decode) this performs one `in_proj`, three fast Mamba kernels with fused SiLU
 /// gating (zero per-layer `cudaMemsetAsync`), and one `out_proj`. For `n > 1` (prefill) the
-/// projections batch across all `n` rows while the recurrence steps row-by-row; a future shared
-/// Mamba-2 SSD chunked scan (`arXiv:2405.21060`) plugs directly into the `n > 1` loop here.
+/// projections batch across all `n` rows and dispatch to chunked TF32 Tensor Core SSD (`n >= 64`
+/// on `sm_80+` when `ssd_scratch` is present and `FIFI_CUDA_MAMBA_SSD != 0`) or register-resident
+/// FP32 `mamba_ssm_prefill`.
 #[cfg(feature = "native-cuda")]
 pub(crate) fn mix_cuda(
     io: &StepIo<'_, Cuda>,
@@ -275,8 +315,8 @@ pub(crate) fn mix_cuda(
             inner,
             proj_dim,
         )?;
-        let ssd_pair = if n >= crate::kernels::cuda::native::resident::mamba_step::MAMBA_SSD_CHUNK
-            && d.head_dim == crate::kernels::cuda::native::resident::mamba_step::MAMBA_SSD_CHUNK
+        let ssd_pair = if n >= crate::kernels::cuda::resident::mamba_step::MAMBA_SSD_CHUNK
+            && d.head_dim == crate::kernels::cuda::resident::mamba_step::MAMBA_SSD_CHUNK
             && d.num_heads <= 65535
             && mamba_ssd_env_enabled()
             && io
