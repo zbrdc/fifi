@@ -8468,6 +8468,7 @@ mod tests {
             initial_physical_tokens: 4_096,
             block_tokens: 128,
             growth_headroom_tokens: 256,
+            growth_step_tokens: None,
         };
         let geom = ResidencyGeometry::uniform(16, 128, 256 * MIB, 3 * GIB).expect("geom");
         let total_experts = geom.total_expert_bytes();
@@ -8562,6 +8563,7 @@ mod tests {
             initial_physical_tokens: 4_096,
             block_tokens: 128,
             growth_headroom_tokens: 256,
+            growth_step_tokens: None,
         };
         let geom = ResidencyGeometry::uniform(16, 128, 256 * MIB, 3 * GIB).expect("geom");
         let total_experts = geom.total_expert_bytes();
@@ -8610,6 +8612,7 @@ mod tests {
             initial_physical_tokens: 4_096,
             block_tokens: 128,
             growth_headroom_tokens: 256,
+            growth_step_tokens: None,
         };
         let geom = ResidencyGeometry::uniform(16, 128, 256 * MIB, 3 * GIB).expect("geom");
         let arb = ProgressiveKvArbitrator::new(cfg.clone(), geom, DEFAULT_DECODE_CACHE_FRACTION)
@@ -8747,6 +8750,7 @@ mod tests {
             initial_physical_tokens: 4_096,
             block_tokens: 128,
             growth_headroom_tokens: 256,
+            growth_step_tokens: None,
         };
         let geom = ResidencyGeometry::uniform(16, 128, 256 * MIB, 3 * GIB).expect("geom");
         let arb = ProgressiveKvArbitrator::new(cfg.clone(), geom, DEFAULT_DECODE_CACHE_FRACTION)
@@ -8864,6 +8868,7 @@ mod tests {
             initial_physical_tokens: 4_096,
             block_tokens: 128,
             growth_headroom_tokens: 256,
+            growth_step_tokens: None,
         };
         let geom = ResidencyGeometry::uniform(16, 128, 256 * MIB, 3 * GIB).expect("geom");
         let arb = ProgressiveKvArbitrator::new(cfg.clone(), geom, DEFAULT_DECODE_CACHE_FRACTION)

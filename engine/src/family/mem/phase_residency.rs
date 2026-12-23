@@ -1364,6 +1364,11 @@ pub(crate) struct ProgressiveKvConfig {
     pub(crate) block_tokens: usize,
     /// Minimum free tokens before triggering the next physical rung growth.
     pub(crate) growth_headroom_tokens: usize,
+    /// Rung increment in tokens. `None` doubles (`16K -> 32K -> 64K -> 128K`); `Some(n)` grows in
+    /// fixed block-aligned steps (`16K -> 32K -> 48K`), so each growth gives back a smaller slice
+    /// of expert VRAM and a turn that only just exceeds a rung no longer needs the whole next
+    /// doubling. Mirrors [`ProgressiveKvRuntimePolicy::step_tokens`].
+    pub(crate) growth_step_tokens: Option<usize>,
 }
 
 impl ProgressiveKvConfig {
@@ -1380,8 +1385,9 @@ impl ProgressiveKvConfig {
             .saturating_sub(self.kv_bytes_for(tokens))
     }
 
-    /// Next power-of-two rung (aligned to `block_tokens`, clamped to `logical_max_tokens`) that
-    /// satisfies `populated_tokens + growth_headroom_tokens`.
+    /// Next rung (aligned to `block_tokens`, clamped to `logical_max_tokens`) that satisfies
+    /// `populated_tokens + growth_headroom_tokens`: the next power-of-two rung, or the next
+    /// multiple of `growth_step_tokens` above the initial rung when a step is configured.
     pub(crate) fn target_rung(&self, populated_tokens: usize) -> usize {
         let required = populated_tokens
             .saturating_add(self.growth_headroom_tokens)
@@ -1389,9 +1395,20 @@ impl ProgressiveKvConfig {
         if required >= self.logical_max_tokens {
             return self.align_tokens(self.logical_max_tokens);
         }
-        let mut rung = self.initial_physical_tokens.max(self.block_tokens.max(1));
-        while rung < required && rung < self.logical_max_tokens {
-            rung = rung.saturating_mul(2).min(self.logical_max_tokens);
+        let floor = self.block_tokens.max(1);
+        let mut rung = self.initial_physical_tokens.max(floor);
+        match self.growth_step_tokens {
+            Some(step) => {
+                let inc = self.align_tokens(step).max(floor);
+                while rung < required && rung < self.logical_max_tokens {
+                    rung = rung.saturating_add(inc).min(self.logical_max_tokens);
+                }
+            }
+            None => {
+                while rung < required && rung < self.logical_max_tokens {
+                    rung = rung.saturating_mul(2).min(self.logical_max_tokens);
+                }
+            }
         }
         self.align_tokens(rung.min(self.logical_max_tokens))
     }
@@ -2056,6 +2073,58 @@ mod tests {
     }
 
     #[test]
+    fn additive_growth_step_rungs_are_monotonic_aligned_and_clamped() {
+        let cfg = ProgressiveKvConfig {
+            logical_max_tokens: 262_144,
+            fixed_kv_base_bytes: 0,
+            kv_bytes_per_token: 11_870,
+            total_arbitrable_bytes: 8 * (1 << 30),
+            initial_physical_tokens: 16_384,
+            block_tokens: 128,
+            growth_headroom_tokens: 0,
+            growth_step_tokens: Some(16_384),
+        };
+        assert_eq!(cfg.target_rung(0), 16_384);
+        assert_eq!(cfg.target_rung(16_384), 16_384);
+        assert_eq!(cfg.target_rung(16_385), 32_768);
+        assert_eq!(cfg.target_rung(40_000), 49_152);
+        assert_eq!(cfg.target_rung(131_072), 131_072);
+        assert_eq!(cfg.target_rung(134_028), 147_456);
+        assert_eq!(cfg.target_rung(262_143), 262_144);
+        assert_eq!(cfg.target_rung(262_144), 262_144);
+
+        let mut prev = 0;
+        for populated in (0..=262_144usize).step_by(997) {
+            let rung = cfg.target_rung(populated);
+            assert!(rung >= prev, "rung went backwards at {populated}");
+            assert!(rung >= populated, "rung below populated at {populated}");
+            assert!(rung <= 262_144 && rung % 128 == 0, "bad rung {rung}");
+            prev = rung;
+        }
+    }
+
+    #[test]
+    fn doubling_rungs_are_unchanged_without_a_growth_step() {
+        let mut cfg = ProgressiveKvConfig {
+            logical_max_tokens: 262_144,
+            fixed_kv_base_bytes: 0,
+            kv_bytes_per_token: 11_870,
+            total_arbitrable_bytes: 8 * (1 << 30),
+            initial_physical_tokens: 16_384,
+            block_tokens: 128,
+            growth_headroom_tokens: 0,
+            growth_step_tokens: None,
+        };
+        assert_eq!(cfg.target_rung(16_385), 32_768);
+        assert_eq!(cfg.target_rung(40_000), 65_536);
+        assert_eq!(cfg.target_rung(134_028), 262_144);
+
+        // A zero step is treated as one block, never as an endless loop.
+        cfg.growth_step_tokens = Some(0);
+        assert_eq!(cfg.target_rung(16_385), 16_512);
+    }
+
+    #[test]
     fn progressive_kv_reclaims_vram_at_short_context_and_grows_cleanly_to_128k() {
         // Measured constrained 6 GiB GPU Inkling-2-Mini Q8 KV curve:
         // 64K -> 1,175 MiB, 128K -> 2,263 MiB => ~17,408 B/tok global + ~87 MiB fixed base.
@@ -2068,6 +2137,7 @@ mod tests {
             initial_physical_tokens: 16_384,
             block_tokens: 128,
             growth_headroom_tokens: 512,
+            growth_step_tokens: None,
         };
         let geom = inkling_constrained_iq1m_geometry();
         let mut arb =
@@ -2437,6 +2507,7 @@ mod tests {
             logical_max_tokens: 131_072,
             block_tokens: 16,
             growth_headroom_tokens: 512,
+            growth_step_tokens: None,
             fixed_kv_base_bytes: 0,
             kv_bytes_per_token: 10_880,
             total_arbitrable_bytes: 4 * (1 << 30),

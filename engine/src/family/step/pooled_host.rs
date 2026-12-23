@@ -6316,6 +6316,7 @@ mod tests {
             initial_physical_tokens: 16_384,
             block_tokens: 128,
             growth_headroom_tokens: 512,
+            growth_step_tokens: None,
             cache_fraction: DEFAULT_DECODE_CACHE_FRACTION,
             phase_residency: PhaseResidencyConfig {
                 enabled: true,

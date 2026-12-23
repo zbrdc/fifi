@@ -137,6 +137,8 @@ pub(crate) struct StepProgressiveKvEnv {
     pub(crate) initial_physical_tokens: usize,
     pub(crate) block_tokens: usize,
     pub(crate) growth_headroom_tokens: usize,
+    /// Additive rung increment in tokens (`FIFI_PROGRESSIVE_KV_STEP_TOKENS`); `None` doubles.
+    pub(crate) growth_step_tokens: Option<usize>,
     pub(crate) cache_fraction: f64,
     pub(crate) phase_residency: PhaseResidencyConfig,
 }
@@ -149,6 +151,7 @@ impl Default for StepProgressiveKvEnv {
             initial_physical_tokens: DEFAULT_INITIAL_PHYSICAL_TOKENS,
             block_tokens: DEFAULT_PROGRESSIVE_BLOCK_TOKENS,
             growth_headroom_tokens: DEFAULT_GROWTH_HEADROOM_TOKENS,
+            growth_step_tokens: None,
             cache_fraction: DEFAULT_DECODE_CACHE_FRACTION,
             phase_residency: PhaseResidencyConfig::default(),
         }
@@ -216,6 +219,17 @@ impl StepProgressiveKvEnv {
             phase_residency,
         )?;
         out.phase_override_enabled = phase_override.or(phase_residency.env_override);
+        if let Some(raw) =
+            read(crate::family::mem::phase_residency::ENV_PROGRESSIVE_KV_STEP_TOKENS)?
+        {
+            let v: usize = raw.trim().parse().map_err(|_| {
+                bad_request(format!(
+                    "{}={raw:?} is not a non-negative integer",
+                    crate::family::mem::phase_residency::ENV_PROGRESSIVE_KV_STEP_TOKENS
+                ))
+            })?;
+            out.growth_step_tokens = (v > 0).then_some(v);
+        }
         Ok(out)
     }
 
@@ -290,6 +304,7 @@ impl StepProgressiveKvEnv {
             initial_physical_tokens,
             block_tokens,
             growth_headroom_tokens,
+            growth_step_tokens: self.growth_step_tokens,
         })
     }
 }
@@ -1647,6 +1662,14 @@ mod tests {
         logical_max_tokens: usize,
         phase_enabled: bool,
     ) -> StepProgressiveKvCoordinator {
+        build_coordinator_with_step(logical_max_tokens, phase_enabled, None)
+    }
+
+    fn build_coordinator_with_step(
+        logical_max_tokens: usize,
+        phase_enabled: bool,
+        step_tokens: Option<usize>,
+    ) -> StepProgressiveKvCoordinator {
         // Arbitrable VRAM: 5,120 MiB shared between KV and routed experts.
         // KV rate: 10,880 B/tok + 64 MiB fixed base (262K KV = ~2,784 MiB, leaving >2.3 GiB experts).
         let env = StepProgressiveKvEnv {
@@ -1655,6 +1678,7 @@ mod tests {
             initial_physical_tokens: 16_384,
             block_tokens: 128,
             growth_headroom_tokens: 512,
+            growth_step_tokens: step_tokens,
             cache_fraction: DEFAULT_DECODE_CACHE_FRACTION,
             phase_residency: PhaseResidencyConfig {
                 enabled: phase_enabled,
@@ -1777,6 +1801,75 @@ mod tests {
         assert!(coord.current_residency_mode().is_some());
         coord.observe_throughput(ResidencyMode::DecodeAdaptiveCache, Some(18.0), Some(14.0));
         coord.observe_migration_bandwidth(256 << 20, 25.0, false);
+    }
+
+    #[test]
+    fn additive_growth_step_reaches_ceiling_in_small_steps_within_arbitrable_vram() {
+        let mut coord = build_coordinator_with_step(262_144, false, Some(16_384));
+        let cap = coord.total_arbitrable_bytes();
+        assert_eq!(coord.physical_tokens(), 16_384);
+        assert_eq!(coord.config().growth_step_tokens, Some(16_384));
+
+        // Each turn crosses one 16K boundary, so every rung grows by 16K instead of doubling.
+        let requests = [
+            16_000usize,
+            32_400,
+            48_800,
+            65_200,
+            81_600,
+            98_000,
+            114_400,
+            130_800,
+            147_200,
+            163_600,
+            180_000,
+            196_400,
+            212_800,
+            229_200,
+            245_600,
+        ];
+        let mut expected_rung = 32_768usize;
+        for req_tokens in requests {
+            let cur_pop = coord.session_state(1).0;
+            let step = coord
+                .reserve_turn(1, cur_pop, req_tokens - cur_pop)
+                .unwrap()
+                .expect("expected rung transition");
+            assert_eq!(step.new_physical_tokens, expected_rung);
+            assert_eq!(step.new_kv_bytes + step.new_expert_budget_bytes, cap);
+            assert!(
+                step.new_kv_bytes + coord.current_allocation().total_bytes() <= cap,
+                "decode residency allocation exceeded arbitrable cap at rung {expected_rung}"
+            );
+            coord.finish_turn(1, req_tokens).unwrap();
+            expected_rung += 16_384;
+        }
+
+        assert_eq!(coord.physical_tokens(), 262_144);
+        assert_eq!(coord.snapshot().rung_transitions, requests.len() as u64);
+        assert_eq!(coord.saved_vs_fixed_bytes(), 0);
+    }
+
+    #[test]
+    fn additive_growth_step_reserves_less_than_the_doubling_for_a_small_overshoot() {
+        let mut additive = build_coordinator_with_step(262_144, false, Some(16_384));
+        let mut doubling = build_coordinator_at_ceiling(262_144, false);
+        for coord in [&mut additive, &mut doubling] {
+            coord.reserve_turn(1, 0, 12_000).unwrap();
+            coord.finish_turn(1, 12_000).unwrap();
+            let cur_pop = coord.session_state(1).0;
+            coord.reserve_turn(1, cur_pop, 130_500 - cur_pop).unwrap();
+            coord.finish_turn(1, 130_500).unwrap();
+        }
+        assert_eq!(additive.physical_tokens(), 131_072);
+        assert_eq!(doubling.physical_tokens(), 131_072);
+
+        // 134,028 tokens: a 3% overshoot of the 131,072 rung.
+        let step_additive = additive.reserve_turn(1, 130_500, 3_528).unwrap().unwrap();
+        let step_doubling = doubling.reserve_turn(1, 130_500, 3_528).unwrap().unwrap();
+        assert_eq!(step_additive.new_physical_tokens, 147_456);
+        assert_eq!(step_doubling.new_physical_tokens, 262_144);
+        assert!(step_additive.added_kv_bytes < step_doubling.added_kv_bytes / 4);
     }
 
     #[test]
