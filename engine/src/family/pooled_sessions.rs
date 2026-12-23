@@ -12787,10 +12787,14 @@ mod tests {
         assert_eq!(eng.pool.total(), 131_072);
         let initial_ceiling = eng.ceiling;
         let growth = KvGrowthStep {
+            old_physical_tokens: initial_ceiling,
             new_physical_tokens: 32_768,
             new_kv_bytes: 0,
             added_kv_bytes: 0,
             new_expert_budget_bytes: u64::MAX,
+            saved_vs_fixed_bytes: 0,
+            cache_slots_reclaimed: 0,
+            whole_layers_demoted: 0,
         };
         eng.apply_progressive_growth_step(Some(growth))
             .expect("grow ceiling inside larger CoW pool");

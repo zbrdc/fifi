@@ -4096,13 +4096,13 @@ mod cuda {
 pub(crate) use cuda::{
     StepCowAttend, StepCowPart, StepCowPool, StepWindowTables, StepWindowVmmLeases,
     adopt_step_initial_ledger, after_decode_cow_dormant_opt, alloc_step_part_state,
-    bind_step_gguf_identity, build_step_window_tables, cow_cap_ceiling, cow_prog_kv,
-    dormant_window_after_step, dormant_window_before_step, ensure_cow_writable_opt,
-    export_step_snapshot, finish_window_draw_and_status, import_step_snapshot,
-    multi_row_attend_dispatch, open_step_state_cow_or_dormant, prepare_window_cow,
-    prepare_window_step_params, put_back_with_cow_dormant, restore_cow_park_anchor_opt,
-    save_cow_park_anchor_opt, seal_prefill_cow_dormant_opt, step_can_batch_window_caps,
-    step_can_capture_graph, step_cow_block_headroom, step_kv_backing_summary,
+    bind_step_gguf_identity, build_step_window_tables, cow_prog_kv, dormant_window_after_step,
+    dormant_window_before_step, ensure_cow_writable_opt, export_step_snapshot,
+    finish_window_draw_and_status, import_step_snapshot, multi_row_attend_dispatch,
+    open_step_state_cow_or_dormant, prepare_window_cow, prepare_window_step_params,
+    put_back_with_cow_dormant, restore_cow_park_anchor_opt, save_cow_park_anchor_opt,
+    seal_prefill_cow_dormant_opt, step_can_batch_window_caps, step_can_capture_graph,
+    step_cow_block_headroom, step_kv_backing_summary,
 };
 
 #[cfg(test)]
