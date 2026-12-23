@@ -986,7 +986,8 @@ fn prefill_pieces<E: ExecutorOps>(
             coalesce_min_waiter,
         )?;
         pure_pf += elapsed;
-        let woke = saved.is_some();
+        let woke =
+            saved.is_some_and(|(at, _)| coalesce_min_waiter.is_some_and(|min_at| at >= min_at));
         if let Some(save) = saved {
             saves.push(save);
         }

@@ -2202,16 +2202,71 @@ fn sync_prefix_catalog<E: ExecutorOps>(shared: &Shared, executor: &E) {
     }
 }
 
+const BLOCK_ANCHORS_VAR: &str = "FIFI_HONEYCOMB_BLOCK_ANCHORS";
+
+pub(super) fn block_anchors_enabled_from_raw(raw: Option<&str>) -> bool {
+    raw.and_then(|v| crate::env_switch::parse_bool_word(v, true))
+        .unwrap_or(false)
+}
+
+/// Default-off boolean opt-in (`FIFI_HONEYCOMB_BLOCK_ANCHORS`, default `false`;
+/// `0`/`false`/`off`/`no` rollback) that retains `SaveKind::Periodic` and `SaveKind::Block` save
+/// points as [`AnchorKind::Fork`] anchors under semantic-anchor session parking so prompts sharing
+/// a long prefix recover past divergence.
+pub(super) fn block_anchors_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let raw = std::env::var(BLOCK_ANCHORS_VAR).ok();
+        let trimmed = raw.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let on = match trimmed {
+            None => false,
+            Some(val) => match crate::env_switch::parse_bool_word(val, true) {
+                Some(b) => b,
+                None => {
+                    eprintln!(
+                        "sched: ignoring unrecognized {BLOCK_ANCHORS_VAR}={val:?}; keeping default off"
+                    );
+                    false
+                }
+            },
+        };
+        if on {
+            let shown = trimmed.unwrap_or("1");
+            eprintln!(
+                "sched: honeycomb.block_anchors = on ({BLOCK_ANCHORS_VAR}={shown}, Periodic+Block saved as Fork anchors)"
+            );
+        }
+        on
+    })
+}
+
 pub(super) fn effective_prefix_limits<E: ExecutorOps>(executor: &E) -> StoreLimits {
+    effective_prefix_limits_for(executor, block_anchors_enabled())
+}
+
+pub(super) fn effective_prefix_limits_for<E: ExecutorOps>(
+    executor: &E,
+    block_anchors: bool,
+) -> StoreLimits {
     let mut limits = executor.prefix_limits();
+    let block_anchors = block_anchors && executor.semantic_anchors_armed();
     if executor.session_parking_armed() && !executor.has_disk_tier() {
         limits.roots = 1;
-        limits.entries = 1;
+        limits.entries = if block_anchors { 3 } else { 1 };
     } else if executor.session_parking_armed() {
         limits.roots = limits.roots.max(1);
-        limits.entries = limits.entries.max(1);
-    } else if executor.semantic_anchors_armed() && limits.roots == 0 {
-        limits.roots = 1;
+        limits.entries = if block_anchors {
+            limits.entries.max(3)
+        } else {
+            limits.entries.max(1)
+        };
+    } else if executor.semantic_anchors_armed() {
+        if limits.roots == 0 {
+            limits.roots = 1;
+        }
+        if block_anchors {
+            limits.entries = limits.entries.max(3);
+        }
     }
     limits
 }
@@ -2225,6 +2280,29 @@ pub(super) fn run_save_point<E: ExecutorOps>(
     cancel: &AtomicBool,
     coalesce_save: bool,
 ) -> Result<bool, EngError> {
+    run_save_point_for(
+        executor,
+        session,
+        span_toks,
+        kind,
+        retried,
+        cancel,
+        coalesce_save,
+        block_anchors_enabled(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_save_point_for<E: ExecutorOps>(
+    executor: &mut E,
+    session: &E::Session,
+    span_toks: &[u32],
+    kind: SaveKind,
+    retried: bool,
+    cancel: &AtomicBool,
+    coalesce_save: bool,
+    block_anchors: bool,
+) -> Result<bool, EngError> {
     let mut saved = false;
     if ((!executor.semantic_anchors_armed() || executor.has_disk_tier())
         || (coalesce_save && executor.prefix_limits().entries > 0))
@@ -2232,11 +2310,12 @@ pub(super) fn run_save_point<E: ExecutorOps>(
     {
         saved = executor.save_prefix(session, span_toks, kind)?;
     }
+    let intermediate_anchor = coalesce_save || block_anchors;
     if executor.semantic_anchors_armed() && !retried {
         let anchor_kind = match kind {
             SaveKind::Root => Some(AnchorKind::Root),
             SaveKind::Tip => Some(AnchorKind::TurnPreThink),
-            SaveKind::Periodic | SaveKind::Block if coalesce_save => Some(AnchorKind::Fork),
+            SaveKind::Periodic | SaveKind::Block if intermediate_anchor => Some(AnchorKind::Fork),
             SaveKind::Periodic | SaveKind::Block => None,
         };
         if let Some(anchor_kind) = anchor_kind

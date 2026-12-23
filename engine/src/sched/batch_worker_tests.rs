@@ -4281,6 +4281,192 @@ fn session_parking_with_disk_tier_preserves_both_parking_and_durable_prefix_save
 }
 
 #[test]
+fn honeycomb_block_anchors_switch_retains_periodic_and_block_fork_anchors() {
+    use crate::family::session::StoreLimits;
+    use crate::family::session_park::AnchorKind;
+
+    assert!(!crate::sched::worker::block_anchors_enabled_from_raw(None));
+    assert!(!crate::sched::worker::block_anchors_enabled_from_raw(Some(
+        "0"
+    )));
+    assert!(!crate::sched::worker::block_anchors_enabled_from_raw(Some(
+        "false"
+    )));
+    assert!(!crate::sched::worker::block_anchors_enabled_from_raw(Some(
+        "off"
+    )));
+    assert!(!crate::sched::worker::block_anchors_enabled_from_raw(Some(
+        "no"
+    )));
+    assert!(!crate::sched::worker::block_anchors_enabled_from_raw(Some(
+        "bogus"
+    )));
+    assert!(crate::sched::worker::block_anchors_enabled_from_raw(Some(
+        "1"
+    )));
+    assert!(crate::sched::worker::block_anchors_enabled_from_raw(Some(
+        "true"
+    )));
+    assert!(crate::sched::worker::block_anchors_enabled_from_raw(Some(
+        "ON"
+    )));
+
+    let log = Log::default();
+    let mut fake = WindowFake::new(&log);
+    fake.session_park_armed = true;
+    fake.semantic_anchors_armed = true;
+    fake.has_disk_tier = false;
+
+    assert_eq!(
+        crate::sched::worker::effective_prefix_limits_for(&fake, false),
+        StoreLimits {
+            roots: 1,
+            entries: 1,
+        }
+    );
+    assert_eq!(
+        crate::sched::worker::effective_prefix_limits_for(&fake, true),
+        StoreLimits {
+            roots: 1,
+            entries: 3,
+        }
+    );
+    fake.has_disk_tier = true;
+    fake.prefix_limits_override = Some(StoreLimits {
+        roots: 1,
+        entries: 1,
+    });
+    assert_eq!(
+        crate::sched::worker::effective_prefix_limits_for(&fake, true),
+        StoreLimits {
+            roots: 1,
+            entries: 3,
+        }
+    );
+    fake.prefix_limits_override = Some(StoreLimits {
+        roots: 1,
+        entries: 8,
+    });
+    assert_eq!(
+        crate::sched::worker::effective_prefix_limits_for(&fake, true),
+        StoreLimits {
+            roots: 1,
+            entries: 8,
+        }
+    );
+
+    // R4 physical-only parking (!semantic_anchors_armed) keeps entries=1.
+    fake.has_disk_tier = false;
+    fake.prefix_limits_override = None;
+    fake.semantic_anchors_armed = false;
+    assert_eq!(
+        crate::sched::worker::effective_prefix_limits_for(&fake, true),
+        StoreLimits {
+            roots: 1,
+            entries: 1,
+        }
+    );
+
+    // Semantic-anchors-only (!session_parking_armed) lifts entries<3 to 3.
+    fake.session_park_armed = false;
+    fake.semantic_anchors_armed = true;
+    fake.prefix_limits_override = Some(StoreLimits {
+        roots: 0,
+        entries: 1,
+    });
+    assert_eq!(
+        crate::sched::worker::effective_prefix_limits_for(&fake, true),
+        StoreLimits {
+            roots: 1,
+            entries: 3,
+        }
+    );
+
+    fake.session_park_armed = true;
+    fake.prefix_limits_override = None;
+    fake.has_disk_tier = false;
+    let row = fake.new_session().expect("session");
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let span: Vec<u32> = (0..128).collect();
+    assert!(
+        !crate::sched::worker::run_save_point_for(
+            &mut fake,
+            &row,
+            &span,
+            SaveKind::Block,
+            false,
+            &cancel,
+            false,
+            false,
+        )
+        .expect("block off")
+    );
+    assert!(
+        !crate::sched::worker::run_save_point_for(
+            &mut fake,
+            &row,
+            &span,
+            SaveKind::Periodic,
+            false,
+            &cancel,
+            false,
+            false,
+        )
+        .expect("periodic off")
+    );
+    assert!(
+        !crate::sched::worker::run_save_point_for(
+            &mut fake,
+            &row,
+            &span,
+            SaveKind::Block,
+            true,
+            &cancel,
+            false,
+            true,
+        )
+        .expect("retried suppresses anchor")
+    );
+    assert!(lock(&log).semantic_saves.is_empty());
+
+    assert!(
+        crate::sched::worker::run_save_point_for(
+            &mut fake,
+            &row,
+            &span,
+            SaveKind::Block,
+            false,
+            &cancel,
+            false,
+            true,
+        )
+        .expect("block on")
+    );
+    assert!(
+        crate::sched::worker::run_save_point_for(
+            &mut fake,
+            &row,
+            &span,
+            SaveKind::Periodic,
+            false,
+            &cancel,
+            false,
+            true,
+        )
+        .expect("periodic on")
+    );
+    let tr = lock(&log);
+    assert!(
+        tr.saves.is_empty(),
+        "memory-only parking skips legacy save_prefix"
+    );
+    assert_eq!(
+        tr.semantic_saves,
+        vec![(128, AnchorKind::Fork), (128, AnchorKind::Fork)]
+    );
+}
+
+#[test]
 fn async_disk_promote_and_h2d_overlap_active_decode_and_cancel_cleanly() {
     let log = Log::default();
     let mut fake = WindowFake::new(&log);
