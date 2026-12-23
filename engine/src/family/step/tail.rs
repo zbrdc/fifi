@@ -402,13 +402,6 @@ pub(crate) fn read_logits_row(
 
 /// One visible head shard participating in [`sample_sharded_shortlist`]. Callers must supply
 /// disjoint shards covering all visible token ids `[0, vocab)`.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "staged for multi-card sharded-head sampling (e.g., qwen36 CardSession)"
-    )
-)]
 pub(crate) struct ShortlistShard<'a> {
     pub(crate) ctx: &'a CudaContext,
     pub(crate) stream: &'a DeviceStream,
@@ -421,13 +414,6 @@ pub(crate) struct ShortlistShard<'a> {
 /// Whether `sampler` can draw from a cross-shard top-`K` shortlist without pulling the full
 /// distributed logits row over PCIe. Excludes grammar masks, modifiers, logprobs, capture, and
 /// greedy draws (greedy uses the smaller argmax winner path).
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "staged for multi-card sharded-head sampling (e.g., qwen36 CardSession)"
-    )
-)]
 pub(crate) fn can_sharded_shortlist_sample(
     sampler: &Sampler,
     vocab: usize,
@@ -570,13 +556,6 @@ pub(crate) fn combine_sharded_masses(
 /// Final shortlist record (`RESULT_BYTES`) and `MASS_PARTS` `f64` partials sit contiguously.
 const MASS_COMBINED_BYTES: usize = shortlist::RESULT_BYTES + shortlist::MASS_PARTS * 8;
 const _: () = assert!(shortlist::RESULT_OFFSET + shortlist::RESULT_BYTES == shortlist::MASS_OFFSET);
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "staged for multi-card sharded-head sampling (e.g., qwen36 CardSession)"
-    )
-)]
 pub(crate) fn sample_sharded_shortlist(
     shards: &[ShortlistShard<'_>],
     sampler: &mut Sampler,

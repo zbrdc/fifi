@@ -57,6 +57,9 @@ use crate::family::session::{
     check_prompt, sample_logits,
 };
 use crate::family::state_words::Word;
+use crate::family::step::tail::{
+    ShortlistShard, can_sharded_shortlist_sample, sample_sharded_shortlist,
+};
 use crate::kernels::cuda::resident::step_params::{STEP_PARAMS_BYTES, StepParams};
 use crate::kernels::cuda::{DeviceBuffer, DeviceRange, NativeWeight};
 
@@ -720,13 +723,37 @@ impl CardSession {
         Ok(winners)
     }
 
-    fn logits_view(&self, card: usize) -> Result<DeviceRange<'_>, EngError> {
-        let index = self.stack.plans()[card]
-            .index(Slot::Logits)
-            .ok_or_else(|| {
-                EngError::Checkpoint("card session: the plan holds no logits slot".into())
-            })?;
+    fn shortlist_shards(&self) -> Result<Vec<ShortlistShard<'_>>, EngError> {
+        self.logits_starts
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(c, start)| {
+                let (logits, scratch) = (
+                    self.slot_view(c, Slot::Logits)?,
+                    self.slot_view(c, Slot::ArgmaxPart)?,
+                );
+                let (ctx, stream) = (&self.stack.contexts()[c], &self.stack.streams()[c]);
+                Ok(ShortlistShard {
+                    ctx,
+                    stream,
+                    start,
+                    logits,
+                    scratch,
+                })
+            })
+            .collect()
+    }
+
+    fn slot_view(&self, card: usize, slot: Slot) -> Result<DeviceRange<'_>, EngError> {
+        let index = self.stack.plans()[card].index(slot).ok_or_else(|| {
+            EngError::Checkpoint(format!("card session: the plan holds no {slot:?} slot"))
+        })?;
         self.stack.shards()[card].tensor(index)
+    }
+
+    fn logits_view(&self, card: usize) -> Result<DeviceRange<'_>, EngError> {
+        self.slot_view(card, Slot::Logits)
     }
 
     fn winning_token(&self, winners: &[(i32, f32)], vocab: usize) -> Result<Option<u32>, EngError> {
@@ -925,6 +952,16 @@ impl TokenStepper for CardSession {
             let row = self.read_logits().inspect_err(|_| self.poisoned = true)?;
             self.sequence.fed += 1;
             return sample_logits(Self::OPERATION, &row, sampler, vocab);
+        }
+        if self.compact_greedy && can_sharded_shortlist_sample(sampler, vocab, self.vocab) {
+            self.run_token(token, TokenOutput::FullRow)?;
+            let shards = self
+                .shortlist_shards()
+                .inspect_err(|_| self.poisoned = true)?;
+            let id = sample_sharded_shortlist(&shards, sampler, vocab, || self.read_logits())
+                .inspect_err(|_| self.poisoned = true)?;
+            self.sequence.fed += 1;
+            return Ok(id);
         }
         let row = self.logits(token)?;
         sample_logits(Self::OPERATION, &row, sampler, vocab)
