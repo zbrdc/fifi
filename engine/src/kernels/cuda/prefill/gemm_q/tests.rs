@@ -189,29 +189,21 @@ fn gemm_q_dense_rules_and_needs_pin_every_guard() {
             (ggml, 4096, 131, 67, 200, 13)
         );
     }
+    // NVFP4 stays on K=128 grid; Q4_0/IQ4_NL/Q2_0/MXFP4 moved to K=64 grid in f84b0a3996.
+    for ty in [GemmQType::Nvfp4] {
+        assert!(check_dense_rules(ty, 1152, 64, 16, 64, 0, true).is_ok());
+        assert!(d_refusal(check_dense_rules(ty, 192, 64, 16, 64, 0, true)).contains("gemm_q: K"));
+    }
     for ty in [
+        GemmQType::Q80,
+        GemmQType::Q50,
+        GemmQType::Q40,
         GemmQType::Iq4Nl,
         GemmQType::Q20,
-        GemmQType::Nvfp4,
         GemmQType::Mxfp4,
-        GemmQType::Q40,
     ] {
-        assert!(check_dense_rules(ty, 1152, 64, 16, 64, 0, ty == GemmQType::Nvfp4).is_ok());
-        assert!(
-            d_refusal(check_dense_rules(
-                ty,
-                192,
-                64,
-                16,
-                64,
-                0,
-                ty == GemmQType::Nvfp4
-            ))
-            .contains("gemm_q: K")
-        );
-    }
-    for ty in [GemmQType::Q80, GemmQType::Q50] {
         assert!(check_dense_rules(ty, 64, 64, 16, 64, 0, false).is_ok());
+        assert!(check_dense_rules(ty, 192, 64, 16, 64, 0, false).is_ok());
         assert!(check_dense_rules(ty, 576, 64, 16, 64, 0, false).is_ok());
         assert!(check_dense_rules(ty, 1088, 64, 16, 64, 0, false).is_ok());
         assert!(check_dense_rules(ty, 1152, 64, 16, 64, 0, false).is_ok());
