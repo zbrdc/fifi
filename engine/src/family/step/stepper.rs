@@ -380,9 +380,7 @@ pub(crate) fn plan_vocab_tiled_score_batch(
     None
 }
 
-pub(crate) use crate::family::scoring::{
-    check_compact_batch_bounds, check_compact_selected, score_compact_chunks,
-};
+pub(crate) use crate::family::scoring::{check_compact_batch_bounds, score_compact_chunks};
 
 /// Environment switch selecting the batched LM-head projection precision for `POST /v1/score`.
 pub(crate) const SCORE_HEAD_PRECISION_ENV: &str = "FIFI_SCORE_HEAD_PRECISION";
