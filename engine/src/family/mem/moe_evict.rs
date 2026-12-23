@@ -2357,6 +2357,7 @@ pub(crate) fn plan_and_assess_eviction_demand(
 }
 
 type RestorePick = (ExpertMigration, usize, f64, u64);
+type RestoreCandidate = (usize, usize, u64, f64, u64, bool);
 
 /// A single expert migration delta (`evict` or `restore`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3405,9 +3406,9 @@ impl MoeEvictController {
         epoch: u64,
         chunk: usize,
         cur_pre_bytes: u64,
-    ) -> Vec<(usize, usize, u64, f64, u64, bool)> {
+    ) -> Vec<RestoreCandidate> {
         let e = self.geom.experts_per_layer;
-        let mut candidates: Vec<(usize, usize, u64, f64, u64, bool)> = Vec::new();
+        let mut candidates: Vec<RestoreCandidate> = Vec::new();
         let initially_prefill_over = demand.prefill_active
             && cur_pre_bytes > self.cfg.prefill_pcie_budget_bytes_per_k_tokens;
         for layer in 0..self.geom.layers {
@@ -3445,7 +3446,7 @@ impl MoeEvictController {
 
     fn pick_restore_candidates(
         &self,
-        candidates: &[(usize, usize, u64, f64, u64, bool)],
+        candidates: &[RestoreCandidate],
         demand: MemoryPressureDemand,
         cur_pre_bytes: u64,
     ) -> (Vec<RestorePick>, u64, bool) {
