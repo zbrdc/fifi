@@ -2492,7 +2492,7 @@ pub(crate) fn load_non_routed_weights(
         .filter(|name| !routed_stacks.contains(name.as_str()))
         .collect();
     let fuses = crate::family::step::recipe::gate_fuses(model_layers, head_dim);
-    let loaded = crate::family::project::cuda::BorrowedLoader::load_native_dense(
+    let loaded = crate::family::project::cuda::BorrowedLoader::load_step_dense(
         ctx, gguf, &names, &dense, &fuses,
     )?;
     Ok(loaded)

@@ -3448,7 +3448,7 @@ impl<'a> LoopStep<'a> {
     }
 
     pub(crate) fn existing_resource_ledger(&self) -> Option<VmmAdmission> {
-        self.vmm_ledger.clone()
+        self.weights.step_admission(self.vmm_ledger.as_ref())
     }
 
     pub(crate) fn dormant_executor(&self) -> Option<&StepDormantExecutor> {

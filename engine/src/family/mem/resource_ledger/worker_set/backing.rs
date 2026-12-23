@@ -21,6 +21,40 @@ impl WorkerBacking {
             .as_ref()
             .ok_or_else(|| refuse("missing CUDA load owner"))?
             .load_owner;
+        Self::reserve(ledger, owner, category, bytes)
+    }
+
+    /// Fixed allocations use ordinary additive reservations. Reuse one owner per
+    /// device ledger: opening a sizing probe or retrying must not grow the owner map.
+    pub(crate) fn step(
+        admission: &VmmAdmission,
+        category: ResourceCategory,
+        bytes: u64,
+    ) -> Result<Self, EngError> {
+        let ledger = &admission.ledger;
+        let owner = ledger
+            .step_owner
+            .get_or_init(|| ledger.register_owner(ResourceOwnerKind::Engine, "CUDA step backing"));
+        Self::reserve(ledger, *owner, category, bytes)
+    }
+
+    /// Group-funded worker loads retain their existing binding. A dense reservation
+    /// predates expert loading, so it never covers pre-existing experts.
+    pub(crate) fn step_admission(&self) -> Option<VmmAdmission> {
+        let allocation = self.live.as_ref()?;
+        let ledger = &allocation.ledger;
+        (ledger.step_owner.get() == Some(&allocation.owner)).then(|| VmmAdmission {
+            ledger: Arc::clone(ledger),
+            snapshot_covers_experts: false,
+        })
+    }
+
+    fn reserve(
+        ledger: &Arc<ResourceLedger>,
+        owner: ResourceOwnerId,
+        category: ResourceCategory,
+        bytes: u64,
+    ) -> Result<Self, EngError> {
         let credit = ledger
             .try_reserve(owner, DiscreteDevice, category, bytes)
             .map_err(|e| refuse(&format!("CUDA load: {e}")))?;

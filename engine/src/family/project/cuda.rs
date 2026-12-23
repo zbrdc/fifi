@@ -41,7 +41,7 @@ use std::{
 
 use super::Projector;
 use crate::family::mem::resource_ledger::{
-    ResourceCategory, ResourceLedger, worker_set::WorkerBacking,
+    ResourceCategory, ResourceLedger, VmmAdmission, worker_set::WorkerBacking,
 };
 use crate::kernels::cuda::{LoadPolicy, evict_model, recover_files, retry_on_oom};
 use crate::{
@@ -500,6 +500,14 @@ impl CudaWeights {
         self.weights.iter().flat_map(CudaWeight::buffers)
     }
 
+    /// Preserve the mapping's snapshot provenance. Fixed dense funding also binds
+    /// the stepper when the state falls back to conventional storage.
+    pub(crate) fn step_admission(&self, mapped: Option<&VmmAdmission>) -> Option<VmmAdmission> {
+        mapped
+            .cloned()
+            .or_else(|| self.funding.first()?.step_admission())
+    }
+
     pub(crate) fn times(&self) -> LoadTimes {
         self.times
     }
@@ -684,6 +692,8 @@ pub(crate) struct LoadKnobs<'a> {
     integrated: bool,
     oom_retries: &'a Cell<u32>,
     read_threads: usize,
+    /// The shared step owns all destinations in this immutable, non-routed load.
+    step_dense: bool,
 }
 
 /// One sliced load over a borrowed context: the per-card loads of the two-device start. They run on
@@ -782,7 +792,7 @@ pub(crate) fn load_card_group(
         .zip(&ledgers)
         .map(|((card, knobs), ledger)| {
             let (names, slices) = card.refs();
-            let plan = prepare_load(
+            let (plan, _) = prepare_load(
                 knobs,
                 weights,
                 &names,
@@ -817,6 +827,7 @@ impl<'a> BorrowedLoader<'a> {
             integrated: self.integrated,
             oom_retries: &self.oom_retries,
             read_threads: load_read_threads(),
+            step_dense: false,
         }
     }
 
@@ -870,6 +881,37 @@ impl<'a> BorrowedLoader<'a> {
             host_expert_bytes,
             None,
         )
+    }
+
+    /// Load an immutable shared-step trunk. Worker sets keep their group admission.
+    pub(crate) fn load_step_dense(
+        ctx: &'a CudaContext,
+        weights: &GgufWeights,
+        names: &[String],
+        dense: &[String],
+        fuses: &[GateFuse],
+    ) -> Result<CudaWeights, EngError> {
+        let loader = Self::new(ctx)?;
+        let mut knobs = loader.knobs();
+        if crate::kernels::vmm_core::VmmSwitchConfig::from_env()?.enabled {
+            if names.iter().any(|name| {
+                crate::family::step::expert_placement::is_routed_expert_stack_name(name)
+            }) {
+                crate::family::hardware_capability::record_refusal(
+                    "cuda.step_dense_admission",
+                    "mixed_routed_load",
+                );
+            } else {
+                knobs.step_dense = true;
+            }
+        }
+        let names: Vec<_> = names.iter().map(String::as_str).collect();
+        let dense: Vec<_> = dense.iter().map(String::as_str).collect();
+        let opts = LoadOptions {
+            layout: WeightLayout::Native,
+            ..Default::default()
+        };
+        load_inner(&knobs, weights, &names, &dense, fuses, opts, &[], 0, None)
     }
 
     pub(crate) fn load_native_dense(
@@ -1063,6 +1105,7 @@ impl CudaProjector {
             integrated: self.integrated,
             oom_retries: &self.oom_retries,
             read_threads: load_read_threads(),
+            step_dense: false,
         }
     }
 
@@ -1941,7 +1984,7 @@ fn load_inner(
     uninterleave_qk: Option<usize>,
 ) -> Result<CudaWeights, EngError> {
     let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(knobs.context))?;
-    let mut plan = prepare_load(
+    let (mut plan, device_bytes) = prepare_load(
         knobs,
         weights,
         names,
@@ -2003,7 +2046,26 @@ fn load_inner(
     };
     plan.host_backing_class = host_backing_class;
     plan.host_backing_fallback = host_backing_fallback;
-    transfer(knobs, weights, plan, false, uninterleave_qk)
+    // Declare credit before the load: on failure, the upload ring and all destinations
+    // must retire before the pending credit can return to the shared device.
+    let mut funding =
+        if knobs.step_dense && device_bytes != 0 && knobs.context.probe_vmm().supported {
+            knobs.context.require_uncached_backing()?;
+            let admission = VmmAdmission::cuda(knobs.context, None)?;
+            Some(WorkerBacking::step(
+                &admission,
+                ResourceCategory::DenseWeights,
+                device_bytes,
+            )?)
+        } else {
+            None
+        };
+    let mut loaded = transfer(knobs, weights, plan, false, uninterleave_qk)?;
+    if let Some(credit) = &mut funding {
+        credit.commit(loaded.physical_device_bytes() as u64)?;
+    }
+    loaded.funding.extend(funding);
+    Ok(loaded)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2017,7 +2079,7 @@ fn prepare_load<'w>(
     slices: &[(&str, SliceSpec)],
     host_expert_bytes: u64,
     worker: bool,
-) -> Result<LoadPlan<'w>, EngError> {
+) -> Result<(LoadPlan<'w>, u64), EngError> {
     knobs.context.ensure_usable()?;
     if worker {
         knobs.context.check_worker_upload()?;
@@ -2052,7 +2114,7 @@ fn prepare_load<'w>(
         }
     }
     admit(knobs, total, options.reserve)?;
-    Ok(plan)
+    Ok((plan, total))
 }
 
 /// Checks and indexes per-tensor slice requests against `names` and `layout`.

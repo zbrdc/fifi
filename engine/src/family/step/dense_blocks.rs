@@ -514,7 +514,7 @@ pub(crate) fn load_native_cuda_model(
     let (model_layers, _) = layers(&model.visits, model.blocks);
     let dense = dense_tensors(&model_layers, Some("output.weight"));
     let fuses = gate_fuses(&model_layers, model.shape.head_dim);
-    BorrowedLoader::load_native_dense(ctx, file, &tensors(&model_layers), &dense, &fuses)
+    BorrowedLoader::load_step_dense(ctx, file, &tensors(&model_layers), &dense, &fuses)
 }
 
 /// Loads a dense CUDA `Model` and registers deduplicated `DenseWeight` / `AttentionProj`

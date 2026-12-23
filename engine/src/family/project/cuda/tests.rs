@@ -4991,8 +4991,30 @@ fn a_query_and_its_gate_load_as_one_matrix_in_head_order() {
         weight_entry(QUERY, GgufType::Q80, (ROWS, 32), query.clone()),
         weight_entry(GATE, GgufType::Q80, (ROWS, 32), gate.clone()),
     ]);
-    let loaded = BorrowedLoader::load_native_dense(&ctx, &weights, &names, &[], &fuses)
+    let loaded = BorrowedLoader::load_step_dense(&ctx, &weights, &names, &[], &fuses)
         .expect("load the query with its gate");
+    let admission = loaded.step_admission(None);
+    assert_eq!(
+        admission.is_some(),
+        crate::kernels::vmm_core::VmmSwitchConfig::from_env()
+            .unwrap()
+            .enabled
+            && ctx.probe_vmm().supported
+    );
+    let dense_bytes = || {
+        admission.as_ref().map(|a| {
+            a.ledger
+                .snapshot()
+                .category(
+                    a.ledger.canonical_device_domain(),
+                    ResourceCategory::DenseWeights,
+                )
+                .backed_bytes
+        })
+    };
+    if let Some(bytes) = dense_bytes() {
+        assert_eq!(bytes, loaded.physical_device_bytes() as u64);
+    }
     assert!(
         loaded.get(GATE).is_none(),
         "the gate's rows live in the query; it must not become resident"
@@ -5010,6 +5032,7 @@ fn a_query_and_its_gate_load_as_one_matrix_in_head_order() {
         "the fused rows are each head's query rows then its gate rows"
     );
     drop(loaded);
+    assert_eq!(dense_bytes().unwrap_or(0), 0);
 
     // Upload the second head only: a zero-based read would silently return head zero.
     let cut = SliceSpec {

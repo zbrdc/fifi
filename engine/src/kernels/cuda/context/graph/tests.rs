@@ -208,6 +208,45 @@ impl Rig {
 }
 
 #[test]
+fn step_backing_stays_charged_until_deferred_frees_finish() {
+    use crate::family::mem::resource_ledger::{
+        PhysicalMemoryDomain::DiscreteDevice,
+        ResourceCategory::{DenseWeights, ExecutionWorkspace},
+        ResourceLedger, VmmAdmission,
+        worker_set::WorkerBacking,
+    };
+    let admission = VmmAdmission {
+        ledger: std::sync::Arc::new(ResourceLedger::discrete(4096, 0)),
+        snapshot_covers_experts: true,
+    };
+    let free = || admission.ledger.domain_headroom(DiscreteDevice);
+    let mut dense = WorkerBacking::step(&admission, DenseWeights, 3072).unwrap();
+    assert!(dense.step_admission().is_none());
+    dense.commit(3072).unwrap();
+    let bound = dense.step_admission().unwrap();
+    assert!(!bound.snapshot_covers_experts);
+    assert!(std::sync::Arc::ptr_eq(&bound.ledger, &admission.ledger));
+    assert!(WorkerBacking::step(&bound, ExecutionWorkspace, 1025).is_err());
+    let mut arena = WorkerBacking::step(&bound, ExecutionWorkspace, 1024).unwrap();
+    assert!(arena.commit(512).is_err());
+    assert_eq!(free(), 0, "failed publication still owns the reservation");
+    drop(arena);
+    assert_eq!(free(), 1024);
+    let mut arena = WorkerBacking::step(&bound, ExecutionWorkspace, 1024).unwrap();
+    arena.commit(1024).unwrap();
+    let window = super::WindowScope::open();
+    drop(arena);
+    let deferred = window.close();
+    assert_eq!(free(), 0);
+    for free_backing in deferred {
+        free_backing();
+    }
+    assert_eq!(free(), 1024, "sibling dense weights remain live");
+    drop(dense);
+    assert_eq!(free(), 4096);
+}
+
+#[test]
 fn capture_statuses_form_the_closed_list() {
     for status in 0..=1100 {
         let flag = AtomicBool::new(false);

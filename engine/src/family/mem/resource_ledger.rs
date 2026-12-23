@@ -1989,6 +1989,8 @@ pub(crate) struct ResourceLedger {
     local_nvme_capacity_bytes: AtomicU64,
     cross_process_active: AtomicBool,
     cross_process: Mutex<Option<Arc<HostPhysicalBridge>>>,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    step_owner: OnceLock<ResourceOwnerId>,
     book: Mutex<ReservationBook>,
 }
 
@@ -2051,6 +2053,8 @@ impl ResourceLedger {
             local_nvme_capacity_bytes: AtomicU64::new(0),
             cross_process_active: AtomicBool::new(false),
             cross_process: Mutex::new(None),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            step_owner: OnceLock::new(),
             book: Mutex::new(ReservationBook {
                 next_owner_id: 1,
                 next_vmm_id: 1,
