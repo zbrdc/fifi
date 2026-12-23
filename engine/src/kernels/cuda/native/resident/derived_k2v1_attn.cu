@@ -3027,12 +3027,16 @@ __global__ void derived_kv_cov_k(KvCovArgs a) {
     }
 }
 
-/* Deterministic split-row accumulator for V gain-normalized shape variance sum_r (y_r[c]/g_r)^2. */
+/* Deterministic 8-row-tiled split-row accumulator for V gain-normalized shape variance
+ * sum_r (y_r[c]/g_r)^2. Reuses each global fwd_h[i, tid] load across 8 rows (bitwise exact). */
 __global__ void derived_v_shape_sigma_k(VShapeArgs a) {
+    constexpr int kTile = 8;
     const int kvh = (int)blockIdx.y;
     const int split = (int)blockIdx.x;
     const int hd = a.head_dim;
     const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     const float gden = a.gain_den[kvh];
     if (!(gden > 0.f) || !isfinite(gden)) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
@@ -3047,47 +3051,62 @@ __global__ void derived_v_shape_sigma_k(VShapeArgs a) {
     const float *fwd_h = a.fwd + h_off * (size_t)hd;
     const float mu_d = (tid < hd) ? mu_h[tid] : 0.f;
 
-    __shared__ float sm_xc[kMaxDim];
-    __shared__ double sm_ss[8];
-    __shared__ double sm_g;
+    __shared__ float sm_xc[kTile][kMaxDim];
+    __shared__ double sm_ss[kTile][8];
+    __shared__ double sm_g[kTile];
     double acc = 0.0;
     int bad = (tid < hd && !isfinite(mu_d)) ? 1 : 0;
 
-    for (int r = r_lo; r < r_hi; ++r) {
-        if (tid < hd) {
-            const size_t row = ring_abs_row(a.first_row, r, a.cache_rows, a.ring_mode);
-            const float xv = __half2float(a.v_cache[row * stride + h_off + (size_t)tid]);
-            if (!isfinite(xv)) bad = 1;
-            sm_xc[tid] = xv - mu_d;
+    for (int rb = r_lo; rb < r_hi; rb += kTile) {
+        const int cnt = min(kTile, r_hi - rb);
+        for (int t = 0; t < cnt; ++t) {
+            if (tid < hd) {
+                const size_t row = ring_abs_row(a.first_row, rb + t, a.cache_rows, a.ring_mode);
+                const float xv = __half2float(a.v_cache[row * stride + h_off + (size_t)tid]);
+                if (!isfinite(xv)) bad = 1;
+                sm_xc[t][tid] = xv - mu_d;
+            }
         }
         __syncthreads();
-        float yc = 0.f;
+        float yc[kTile];
+#pragma unroll
+        for (int t = 0; t < kTile; ++t) yc[t] = 0.f;
         if (tid < hd) {
             for (int i = 0; i < hd; ++i) {
-                yc += sm_xc[i] * fwd_h[(size_t)i * (size_t)hd + (size_t)tid];
-            }
-            if (!isfinite(yc)) bad = 1;
-        }
-        double part = (tid < hd) ? ((double)yc * (double)yc) : 0.0;
-        const int lane = tid & 31;
-        const int warp = tid >> 5;
+                const float w = fwd_h[(size_t)i * (size_t)hd + (size_t)tid];
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) part += __shfl_down_sync(0xffffffffu, part, off);
-        if (lane == 0) sm_ss[warp] = part;
+                for (int t = 0; t < kTile; ++t) {
+                    if (t < cnt) yc[t] += sm_xc[t][i] * w;
+                }
+            }
+            for (int t = 0; t < cnt; ++t) {
+                if (!isfinite(yc[t])) bad = 1;
+            }
+        }
+        for (int t = 0; t < cnt; ++t) {
+            double part = (tid < hd) ? ((double)yc[t] * (double)yc[t]) : 0.0;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) part += __shfl_down_sync(0xffffffffu, part, off);
+            if (lane == 0) sm_ss[t][warp] = part;
+        }
         __syncthreads();
-        if (tid == 0) {
+        if (tid < cnt) {
             double ss = 0.0;
 #pragma unroll
-            for (int w = 0; w < 8; ++w) ss += sm_ss[w];
+            for (int w = 0; w < 8; ++w) ss += sm_ss[tid][w];
             const float g = (float)sqrt(ss / (double)gden) + 1e-8f;
             if (!(g > 0.f) || !isfinite(g)) bad = 1;
-            sm_g = (double)g;
+            sm_g[tid] = (double)g;
         }
         __syncthreads();
-        if (tid < hd && sm_g > 0.0) {
-            const float ys = yc / (float)sm_g;
-            if (!isfinite(ys)) bad = 1;
-            acc += (double)ys * (double)ys;
+        if (tid < hd) {
+            for (int t = 0; t < cnt; ++t) {
+                if (sm_g[t] > 0.0) {
+                    const float ys = yc[t] / (float)sm_g[t];
+                    if (!isfinite(ys)) bad = 1;
+                    acc += (double)ys * (double)ys;
+                }
+            }
         }
         __syncthreads();
     }
@@ -3638,6 +3657,8 @@ __global__ __launch_bounds__(1024) void derived_kv_fit_prep_k(KvFitCovArgs a) {
 
     __shared__ double sm_red[32];
     __shared__ double sm_scale;
+    __shared__ double sm_inv_ljj;
+    __shared__ double sm_col[kMaxDim];
     __shared__ int sm_ok;
     __shared__ int sm_use_q;
 
@@ -3681,50 +3702,57 @@ __global__ __launch_bounds__(1024) void derived_kv_fit_prep_k(KvFitCovArgs a) {
     const double q_eps = (double)a.qcov_reg_eps;
 
     int chol_ok = 0;
+    const int tx_rl = tid & 31;
+    const int ty_rl = tid >> 5;
     for (int ri = 0; ri < 3 && !chol_ok; ++ri) {
         const double ridge = (ri == 0) ? 1e-6 : ((ri == 1) ? 1e-4 : 1e-2);
         const double ridge_add = ridge * (use_q ? (1.0 + q_eps) : 1.0);
         for (int idx = tid; idx < nn; idx += 1024) {
             const int i = idx / hd;
             const int j = idx - i * hd;
-            double v;
-            if (use_q) {
-                v = q_tri[tri_upper_idx(i, j, hd)] * q_scale;
-                if (i == j) v += q_eps + ridge_add;
-            } else {
-                v = (i == j) ? (1.0 + ridge_add) : 0.0;
+            double v = 0.0;
+            if (i >= j) {
+                if (use_q) {
+                    v = q_tri[tri_upper_idx(i, j, hd)] * q_scale;
+                    if (i == j) v += q_eps + ridge_add;
+                } else {
+                    v = (i == j) ? (1.0 + ridge_add) : 0.0;
+                }
             }
             L[idx] = v;
         }
         __syncthreads();
         if (tid == 0) sm_ok = 1;
         __syncthreads();
+        /* Right-looking parallel Cholesky (zero k-loop on tid == 0; all 1024 threads update). */
         for (int j = 0; j < hd; ++j) {
             if (tid == 0) {
-                double s = L[(size_t)j * (size_t)hd + (size_t)j];
-                for (int k = 0; k < j; ++k) {
-                    const double ljk = L[(size_t)j * (size_t)hd + (size_t)k];
-                    s -= ljk * ljk;
-                }
+                const double s = L[(size_t)j * (size_t)hd + (size_t)j];
                 if (!(s > 1e-30) || !isfinite(s)) {
                     sm_ok = 0;
                 } else {
-                    L[(size_t)j * (size_t)hd + (size_t)j] = sqrt(s);
+                    const double ljj = sqrt(s);
+                    L[(size_t)j * (size_t)hd + (size_t)j] = ljj;
+                    sm_inv_ljj = 1.0 / ljj;
                 }
             }
             __syncthreads();
             if (!sm_ok) break;
-            const double ljj = L[(size_t)j * (size_t)hd + (size_t)j];
-            for (int i = j + 1 + tid; i < hd; i += 1024) {
-                double v = L[(size_t)i * (size_t)hd + (size_t)j];
-                for (int k = 0; k < j; ++k) {
-                    v -= L[(size_t)i * (size_t)hd + (size_t)k] *
-                         L[(size_t)j * (size_t)hd + (size_t)k];
-                }
-                L[(size_t)i * (size_t)hd + (size_t)j] = v / ljj;
+            const double inv_ljj = sm_inv_ljj;
+            const int m = hd - 1 - j;
+            if (tid < m) {
+                const int i = j + 1 + tid;
+                const double lij = L[(size_t)i * (size_t)hd + (size_t)j] * inv_ljj;
+                L[(size_t)i * (size_t)hd + (size_t)j] = lij;
+                sm_col[tid] = lij;
             }
-            for (int i = tid; i < j; i += 1024) {
-                L[(size_t)i * (size_t)hd + (size_t)j] = 0.0;
+            __syncthreads();
+            for (int r = ty_rl; r < m; r += 32) {
+                const double lr = sm_col[r];
+                double *row = L + (size_t)(j + 1 + r) * (size_t)hd + (size_t)(j + 1);
+                for (int c = tx_rl; c <= r; c += 32) {
+                    row[c] = fma(-lr, sm_col[c], row[c]);
+                }
             }
             __syncthreads();
         }
@@ -4236,11 +4264,17 @@ __global__ void derived_kv_finish_table_k(KvFinishTableArgs a) {
     float *aux_h = a.aux_out + (size_t)kvh * 3u * (size_t)hd;
 
     __shared__ double sm_ideal[kMaxDim];
+    __shared__ double sm_red[8];
+    __shared__ double sm_lo;
+    __shared__ double sm_hi;
+    __shared__ double sm_th;
     __shared__ float sm_sig[kMaxDim];
     __shared__ float sm_step[kMaxDim];
     __shared__ uint8_t sm_bits[kMaxDim];
     __shared__ uint16_t sm_perm[kMaxDim];
 
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     int bad = 0;
     if (tid < hd) {
         if (a.is_v) {
@@ -4265,7 +4299,79 @@ __global__ void derived_kv_finish_table_k(KvFinishTableArgs a) {
         return;
     }
 
-    /* Sequential alloc_bits (or uniform allocation) + pack_perm in tid == 0. */
+    /* Parallel water-filling bisection (exact double) + deterministic tie-break / pack_perm. */
+    const long long max_bits = 8;
+    long long target = llrint((double)a.avg_bits * (double)hd);
+    if (target < 0) target = 0;
+    if (target > (long long)hd * max_bits) target = (long long)hd * max_bits;
+    if (a.uniform_bits == 0) {
+        double id = 0.0;
+        double l_lo = INFINITY;
+        double l_hi = -INFINITY;
+        if (tid < hd) {
+            const double var = (double)sm_sig[tid] * (double)sm_sig[tid];
+            id = 0.5 * log2(var > 1e-30 ? var : 1e-30);
+            sm_ideal[tid] = id;
+            l_lo = id;
+            l_hi = id;
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const double o_lo = __shfl_down_sync(0xffffffffu, l_lo, off);
+            const double o_hi = __shfl_down_sync(0xffffffffu, l_hi, off);
+            if (o_lo < l_lo) l_lo = o_lo;
+            if (o_hi > l_hi) l_hi = o_hi;
+        }
+        if (lane == 0) sm_red[warp] = l_lo;
+        __syncthreads();
+        if (tid == 0) {
+            double mn = INFINITY;
+            for (int w = 0; w < 8; ++w) if (sm_red[w] < mn) mn = sm_red[w];
+            sm_lo = mn - 20.0;
+        }
+        __syncthreads();
+        if (lane == 0) sm_red[warp] = l_hi;
+        __syncthreads();
+        if (tid == 0) {
+            double mx = -INFINITY;
+            for (int w = 0; w < 8; ++w) if (sm_red[w] > mx) mx = sm_red[w];
+            sm_hi = mx + 20.0;
+        }
+        __syncthreads();
+        for (int it = 0; it < 60; ++it) {
+            if (tid == 0) sm_th = (sm_lo + sm_hi) * 0.5;
+            __syncthreads();
+            const double th = sm_th;
+            double x = 0.0;
+            if (tid < hd) {
+                x = id - th;
+                if (x < 0.0) x = 0.0;
+                if (x > (double)max_bits) x = (double)max_bits;
+            }
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) x += __shfl_down_sync(0xffffffffu, x, off);
+            if (lane == 0) sm_red[warp] = x;
+            __syncthreads();
+            if (tid == 0) {
+                double sum = 0.0;
+                for (int w = 0; w < 8; ++w) sum += sm_red[w];
+                if (sum > (double)target)
+                    sm_lo = th;
+                else
+                    sm_hi = th;
+            }
+            __syncthreads();
+        }
+        if (tid < hd) {
+            const double shifted = id - sm_th;
+            sm_ideal[tid] = shifted;
+            double r = rint(shifted);
+            if (r < 0.0) r = 0.0;
+            if (r > (double)max_bits) r = (double)max_bits;
+            sm_bits[tid] = (uint8_t)(int)r;
+        }
+        __syncthreads();
+    }
     if (tid == 0) {
         if (a.uniform_bits != 0) {
             double br = rint((double)a.avg_bits);
@@ -4276,45 +4382,8 @@ __global__ void derived_kv_finish_table_k(KvFinishTableArgs a) {
                 sm_bits[c] = ub;
             }
         } else {
-            const long long max_bits = 8;
-            long long target = llrint((double)a.avg_bits * (double)hd);
-            if (target < 0) target = 0;
-            if (target > (long long)hd * max_bits) target = (long long)hd * max_bits;
-            double lo = INFINITY;
-            double hi = -INFINITY;
-            for (int c = 0; c < hd; ++c) {
-                const double var = (double)sm_sig[c] * (double)sm_sig[c];
-                const double id = 0.5 * log2(var > 1e-30 ? var : 1e-30);
-                sm_ideal[c] = id;
-                if (id < lo) lo = id;
-                if (id > hi) hi = id;
-            }
-            lo -= 20.0;
-            hi += 20.0;
-            double th = 0.0;
-            for (int it = 0; it < 60; ++it) {
-                th = (lo + hi) * 0.5;
-                double sum = 0.0;
-                for (int c = 0; c < hd; ++c) {
-                    double x = sm_ideal[c] - th;
-                    if (x < 0.0) x = 0.0;
-                    if (x > (double)max_bits) x = (double)max_bits;
-                    sum += x;
-                }
-                if (sum > (double)target)
-                    lo = th;
-                else
-                    hi = th;
-            }
             long long sum = 0;
-            for (int c = 0; c < hd; ++c) {
-                sm_ideal[c] -= th;
-                double r = rint(sm_ideal[c]);
-                if (r < 0.0) r = 0.0;
-                if (r > (double)max_bits) r = (double)max_bits;
-                sm_bits[c] = (uint8_t)(int)r;
-                sum += (long long)sm_bits[c];
-            }
+            for (int c = 0; c < hd; ++c) sum += (long long)sm_bits[c];
             while (sum != target) {
                 int best = -1;
                 for (int c = 0; c < hd; ++c) {
