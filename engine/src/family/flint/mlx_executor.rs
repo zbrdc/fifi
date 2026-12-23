@@ -324,7 +324,7 @@ impl FlintExecutor {
                 model.source.mlx_weight_bytes(false),
                 model.cached_expert_bytes,
                 streaming,
-            );
+            )?;
         let mut executor = Self {
             model,
             prefill_piece,

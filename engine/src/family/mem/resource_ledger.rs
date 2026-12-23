@@ -5870,90 +5870,90 @@ impl ResourceLedger {
     /// Constructs a unified-memory [`ResourceLedger`] directly from Apple Silicon [`MacMemory`]
     /// without double-counting shared RAM across host and Metal working-set views.
     #[cfg(any(test, target_os = "macos"))]
-    pub(crate) fn from_mac_memory(input: MacUnifiedLedgerInput) -> Self {
+    pub(crate) fn from_mac_memory(input: MacUnifiedLedgerInput) -> Result<Self, EngError> {
         let budget = input.mac.budget();
         let ledger = Self::unified(input.mac.physical_bytes, Some(budget));
-        let static_reserve = input.mac.physical_bytes.saturating_sub(budget);
         let dom = PhysicalMemoryDomain::UnifiedMemory;
-
-        ledger.set_category(
-            dom,
-            ResourceCategory::DenseWeights,
-            ResourceMetrics {
-                logical_bytes: input.dense_weight_bytes,
-                backed_bytes: input.dense_weight_bytes,
-                occupied_bytes: input.dense_weight_bytes,
-                live_bytes: input.dense_weight_bytes,
-                peak_live_bytes: input.dense_weight_bytes,
-                ..ResourceMetrics::default()
-            },
-        );
-
-        let expert_backed = match input.experts {
-            Some(exp) => {
-                let backed = if input.streaming_experts {
+        let dense = input.dense_weight_bytes;
+        let workspace = input.workspace_bytes;
+        let kv = input.kv_backed_bytes;
+        let occupied = input.kv_occupied_bytes.min(kv);
+        let (logical, experts) = input.experts.map_or((0, 0), |exp| {
+            (
+                exp.total_bytes,
+                if input.streaming_experts {
                     exp.stage_bytes
                 } else {
                     exp.total_bytes
-                };
-                ledger.set_category(
-                    dom,
-                    ResourceCategory::ExpertWeights,
-                    ResourceMetrics {
-                        logical_bytes: exp.total_bytes,
-                        backed_bytes: backed,
-                        occupied_bytes: backed,
-                        live_bytes: backed,
-                        peak_live_bytes: backed,
-                        ..ResourceMetrics::default()
-                    },
-                );
-                backed
-            }
-            None => 0,
-        };
-
-        let kv_occ = input.kv_occupied_bytes.min(input.kv_backed_bytes);
-        ledger.set_category(
-            dom,
-            ResourceCategory::GlobalKv,
-            ResourceMetrics {
-                logical_bytes: max_u64(input.kv_logical_bytes, input.kv_backed_bytes),
-                backed_bytes: input.kv_backed_bytes,
-                occupied_bytes: kv_occ,
-                live_bytes: kv_occ,
-                peak_live_bytes: kv_occ,
-                ..ResourceMetrics::default()
-            },
-        );
-
-        ledger.set_category(
-            dom,
-            ResourceCategory::ExecutionWorkspace,
-            ResourceMetrics {
-                logical_bytes: input.workspace_bytes,
-                backed_bytes: input.workspace_bytes,
-                occupied_bytes: input.workspace_bytes,
-                live_bytes: input.workspace_bytes,
-                peak_live_bytes: input.workspace_bytes,
-                ..ResourceMetrics::default()
-            },
-        );
-
-        let own_backed = input
-            .dense_weight_bytes
-            .saturating_add(expert_backed)
-            .saturating_add(input.kv_backed_bytes)
-            .saturating_add(input.workspace_bytes);
+                },
+            )
+        });
+        let backed = [dense, experts, kv, workspace]
+            .into_iter()
+            .try_fold(0u64, u64::checked_add)
+            .ok_or_else(|| EngError::MemoryPlan("unified startup backing overflow".into()))?;
         let external = input.available_bytes.map_or(0, |avail| {
             input
                 .mac
                 .physical_bytes
                 .saturating_sub(avail)
-                .saturating_sub(own_backed)
+                .saturating_sub(backed)
         });
-        ledger.set_domain_overhead(dom, static_reserve, external);
-        ledger
+        ledger.set_domain_overhead(
+            dom,
+            input.mac.physical_bytes.saturating_sub(budget),
+            external,
+        );
+        ledger.apply_startup_cross_process_config(Some("unified".into()), true)?;
+        // The backend has already materialized these buffers. Check the whole
+        // startup footprint and publish it under the same peer lock before serving.
+        ledger.with_cross_process_book_lock(|cp, book| {
+            if !matches!(cp, CrossProcessLock::Detached) {
+                let free = ledger.domain_headroom_with_cp_locked(
+                    cp,
+                    book,
+                    PhysicalMemoryDomain::DiscreteDevice,
+                )?;
+                if backed > free {
+                    return Err(EngError::MemoryPlan(format!(
+                        "unified startup needs {backed} bytes, {free} available"
+                    )));
+                }
+                // Accelerator ceiling view, not a second physical allocation.
+                ledger.unified_accel_backed.store(backed, Ordering::Relaxed);
+            }
+            for (category, logical_bytes, backed_bytes, live_bytes) in [
+                (ResourceCategory::DenseWeights, dense, dense, dense),
+                (ResourceCategory::ExpertWeights, logical, experts, experts),
+                (
+                    ResourceCategory::GlobalKv,
+                    input.kv_logical_bytes.max(kv),
+                    kv,
+                    occupied,
+                ),
+                (
+                    ResourceCategory::ExecutionWorkspace,
+                    workspace,
+                    workspace,
+                    workspace,
+                ),
+            ] {
+                ledger.set_category_locked(
+                    book,
+                    dom,
+                    category,
+                    ResourceMetrics {
+                        logical_bytes,
+                        backed_bytes,
+                        occupied_bytes: live_bytes,
+                        live_bytes,
+                        ..ResourceMetrics::default()
+                    },
+                );
+            }
+            ledger.publish_cross_process_locked(cp, book)
+        })?;
+        Ok(ledger)
     }
 
     /// Builds a unified-memory [`ResourceLedger`] from [`crate::family::mem::mac_memory`] without
@@ -5961,7 +5961,7 @@ impl ResourceLedger {
     ///
     /// Uses `metal_bytes_override` for a caller (such as a `native-metal` runner built without
     /// `native-mlx`) that already queried Metal's recommended working set. Falls back to
-    /// [`Self::host_arc`] on `mac_memory()` returning `None`.
+    /// [`Self::host_arc`] on `mac_memory()` returning `None`. Coordination failures propagate.
     #[cfg(all(
         target_os = "macos",
         target_arch = "aarch64",
@@ -5974,7 +5974,7 @@ impl ResourceLedger {
         streaming_experts: bool,
         kv_backed_bytes: u64,
         workspace_bytes: u64,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, EngError> {
         Self::from_mac_option(
             crate::family::mem::mac_memory(),
             metal_bytes_override,
@@ -5995,7 +5995,7 @@ impl ResourceLedger {
         total_weight_bytes: u64,
         cached_expert_bytes: u64,
         streaming: bool,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, EngError> {
         let experts = streaming.then(|| ExpertBytes {
             total_bytes: total_weight_bytes.saturating_sub(dense_bytes),
             stage_bytes: cached_expert_bytes,
@@ -6019,14 +6019,21 @@ impl ResourceLedger {
         streaming_experts: bool,
         kv_backed_bytes: u64,
         workspace_bytes: u64,
-    ) -> Arc<Self> {
+    ) -> Result<Arc<Self>, EngError> {
         let Some(mut mac) = memory else {
-            return Self::host_arc();
+            if HostLedger::env_override() != Some(false)
+                && (HostLedger::enabled() || HostLedger::worker_grant_raw()?.is_some())
+            {
+                return Err(EngError::MemoryPlan(
+                    "missing unified startup memory facts".into(),
+                ));
+            }
+            return Ok(Self::host_arc());
         };
         if let Some(bytes) = metal_bytes_override.filter(|&b| b > 0) {
             mac.metal_bytes = Some(bytes);
         }
-        Arc::new(Self::from_mac_memory(MacUnifiedLedgerInput {
+        Self::from_mac_memory(MacUnifiedLedgerInput {
             mac,
             dense_weight_bytes,
             experts,
@@ -6036,7 +6043,8 @@ impl ResourceLedger {
             kv_occupied_bytes: kv_backed_bytes,
             workspace_bytes,
             available_bytes: None,
-        }))
+        })
+        .map(Arc::new)
     }
 
     /// Constructs a discrete-GPU [`ResourceLedger`] from a startup [`TierReceipt`].
@@ -8426,7 +8434,8 @@ mod tests {
             kv_occupied_bytes: 512 * MIB,
             workspace_bytes: 256 * MIB,
             available_bytes: Some(26 * GIB),
-        });
+        })
+        .unwrap();
 
         let snap = ledger.snapshot();
         // Physical pool capacity is strictly 36 GiB (never 36 + 28 = 64 GiB).
@@ -8491,6 +8500,61 @@ mod tests {
     }
 
     #[test]
+    fn mac_startup_coordinates_one_pool_before_serving() {
+        // Keep process-global overrides isolated from other tests.
+        use crate::family::mem::{HOST_LEDGER_VAR, HOST_LEDGER_WORKER_GRANT_ENV};
+        let name = std::thread::current().name().unwrap().to_owned();
+        if std::env::var("MAC_STARTUP_TEST").as_deref() != Ok(&name) {
+            let dir = tempfile::tempdir().unwrap();
+            for mode in ["on", "off", "malformed"] {
+                let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", &name, "--test-threads=1"])
+                    .env("MAC_STARTUP_TEST", &name)
+                    .env("XDG_RUNTIME_DIR", dir.path())
+                    .env(HOST_LEDGER_VAR, if mode == "off" { "0" } else { "1" })
+                    .env_remove(HOST_LEDGER_WORKER_GRANT_ENV);
+                if mode == "malformed" {
+                    cmd.env(HOST_LEDGER_WORKER_GRANT_ENV, "invalid");
+                }
+                let out = cmd.output().unwrap();
+                assert!(
+                    out.status.success()
+                        && String::from_utf8_lossy(&out.stdout).contains("1 passed"),
+                    "{mode}: {}",
+                    String::from_utf8_lossy(&out.stdout)
+                );
+            }
+            return;
+        }
+        let mac = MacMemory {
+            physical_bytes: 36 * GIB,
+            metal_bytes: Some(12 * GIB),
+            ceiling_bytes: None,
+        };
+        let open =
+            |bytes| ResourceLedger::from_mac_option(Some(mac), None, bytes, None, false, 0, 0);
+        if std::env::var_os(HOST_LEDGER_WORKER_GRANT_ENV).is_some() {
+            assert!(open(GIB).is_err());
+            return;
+        }
+        let first = open(8 * GIB).unwrap();
+        if !HostLedger::enabled() {
+            assert!(!first.has_cross_process_ledger());
+            assert!(open(8 * GIB).is_ok());
+            return;
+        }
+        assert!(first.has_cross_process_ledger());
+        assert!(open(5 * GIB).is_err());
+        let other = open(4 * GIB).unwrap();
+        assert_eq!(first.domain_headroom(PhysicalMemoryDomain::HostRam), 0);
+        drop(first);
+        assert_eq!(
+            other.domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+            8 * GIB
+        );
+    }
+
+    #[test]
     fn from_mac_option_applies_metal_override_and_falls_back_to_host_arc() {
         let mac = MacMemory {
             physical_bytes: 36 * GIB,
@@ -8508,7 +8572,8 @@ mod tests {
             true,
             256 * MIB,
             128 * MIB,
-        );
+        )
+        .unwrap();
         let snap = ledger.snapshot();
         assert_eq!(snap.topology.total_physical_capacity_bytes(), 36 * GIB);
         assert_eq!(snap.topology.accelerator_budget_bytes(), 28 * GIB);
@@ -8525,7 +8590,7 @@ mod tests {
             2 * GIB + 512 * MIB + 256 * MIB + 128 * MIB
         );
 
-        let fallback = ResourceLedger::from_mac_option(None, Some(28 * GIB), 0, None, false, 0, 0);
+        let fallback = ResourceLedger::from_mac_option(None, Some(28 * GIB), 0, None, false, 0, 0).unwrap();
         let fallback_snap = fallback.snapshot();
         let unified = fallback_snap.domain(PhysicalMemoryDomain::UnifiedMemory);
         if fallback_snap.topology.is_unified() {

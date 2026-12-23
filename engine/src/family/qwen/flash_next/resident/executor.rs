@@ -413,14 +413,14 @@ impl FlashExecutor {
         let mut decoder = ResidentDecoder::new(kernels, ckpt, flash)?;
         decoder.set_expert_prefetch(rules.expert_prefetch);
         let state = decoder.zero_state()?;
-        let resource_ledger = crate::family::mem::resource_ledger::ResourceLedger::from_current_mac(
+        let resource_ledger = crate::family::mem::ResourceLedger::from_current_mac(
             None,
             decoder.weights.byte_len()?,
             None,
             false,
             state.byte_len()?,
             0,
-        );
+        )?;
         let session = FlashSession {
             state,
             core: DecodeSession::default(),

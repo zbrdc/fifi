@@ -476,7 +476,7 @@ fn build_metal_ledger(
     working_set: usize,
     live_bytes: usize,
     kept_bytes: u64,
-) -> std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger> {
+) -> Result<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>, EngError> {
     crate::family::mem::resource_ledger::ResourceLedger::from_current_mac(
         (working_set > 0).then_some(working_set as u64),
         (live_bytes as u64).saturating_sub(kept_bytes),
@@ -515,7 +515,7 @@ pub(crate) fn warm_and_build_metal_step_executor(
     let working_set = runner.recommended_max_working_set_size().unwrap_or(0);
     let kept_bytes = runner.kept_bytes();
     let kept_mib = kept_bytes as f64 / (1024.0 * 1024.0);
-    let ledger = build_metal_ledger(working_set, live_bytes, kept_bytes);
+    let ledger = build_metal_ledger(working_set, live_bytes, kept_bytes)?;
     let mut exec = SerialDecode::new(
         MetalTokenStepper::new(runner),
         eos,

@@ -503,7 +503,7 @@ pub(crate) fn start_inkling2_mini_entry(
                 false,
                 0,
                 0,
-            );
+            )?;
             let mut exec = SerialDecode::new(forward, eos.clone(), sampler_vocab, context as usize)
                 .with_resource_ledger(std::sync::Arc::clone(&ledger));
             let prefix_note = match max_kept_bytes {

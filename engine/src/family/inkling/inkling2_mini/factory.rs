@@ -241,7 +241,7 @@ fn launch(
             }
             announce(context);
             Ok((
-                executor::Executor::new(decoder, eos, context as usize, reuse, shape),
+                executor::Executor::new(decoder, eos, context as usize, reuse, shape)?,
                 crate::family::session::DecodeSession::default(),
             ))
         },
@@ -344,7 +344,7 @@ mod executor {
             context: usize,
             mut reuse: Option<crate::family::step::state_disk::HostSnapshotReuse>,
             snapshot_shape: Option<crate::family::step::snapshot::SnapshotShape>,
-        ) -> Self {
+        ) -> Result<Self, EngError> {
             let resource_ledger =
                 crate::family::mem::resource_ledger::ResourceLedger::from_current_mac(
                     None,
@@ -353,11 +353,11 @@ mod executor {
                     false,
                     0,
                     0,
-                );
+                )?;
             if let Some(reuse) = reuse.as_mut() {
                 reuse.attach_resource_ledger(&resource_ledger);
             }
-            Self {
+            Ok(Self {
                 stepper: Stepper { decoder, fed: 0 },
                 resource_ledger,
                 reuse,
@@ -368,7 +368,7 @@ mod executor {
                 trace_start: None,
                 phase: None,
                 first_sample: false,
-            }
+            })
         }
 
         fn report_cache_trace(&mut self, completed: bool) {
