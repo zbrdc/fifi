@@ -3905,12 +3905,13 @@ mod cuda {
         }
     }
 
-    /// Reclassifies startup `LoopStep` physical state/slab backing out of
-    /// `snapshot_unattributed_external`.
+    /// Only a post-allocation snapshot can reclassify startup backing. For a ledger
+    /// opened first, charge conventional state to the stepper's own overlay instead.
     pub(crate) fn adopt_step_initial_ledger(
         state: &State,
         cow_pool: Option<&StepCowPool>,
         ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+        prebound_owner: Option<crate::family::mem::resource_ledger::ResourceOwnerId>,
     ) {
         let (global_kv, swa_kv, recurrent) = state.category_backed_bytes();
         let dom = ledger.canonical_device_domain();
@@ -3927,7 +3928,14 @@ mod cuda {
                 }
             } else {
                 let slab = cow.pool_rc().borrow().total_vram_bytes() as u64;
-                ledger.adopt_preallocated_categories(dom, slab, 0, fixed);
+                ledger.adopt_preallocated_categories_for_owner(
+                    prebound_owner,
+                    dom,
+                    slab,
+                    0,
+                    fixed,
+                    prebound_owner.is_none(),
+                );
             }
         } else if state.is_vmm_f16() {
             // VMM F16 global KV backing and initial recurrent state were allocated AFTER
@@ -3954,11 +3962,13 @@ mod cuda {
             };
             ledger.record_pooled_kv_vmm_telemetry(tel);
         } else {
-            ledger.adopt_preallocated_categories(
+            ledger.adopt_preallocated_categories_for_owner(
+                prebound_owner,
                 dom,
                 global_kv,
                 swa_kv,
                 recurrent.saturating_add(STEP_PARAMS_BYTES as u64),
+                prebound_owner.is_none(),
             );
         }
     }
@@ -5997,7 +6007,7 @@ mod tests {
         let ledger = ResourceLedger::cuda_arc(&ctx).unwrap();
         let dom = ledger.canonical_device_domain();
         let before_adopted = ledger.snapshot().domain(dom);
-        adopt_step_initial_ledger(&state_a, Some(&pool), &ledger);
+        adopt_step_initial_ledger(&state_a, Some(&pool), &ledger, None);
         let after_adopted = ledger.snapshot().domain(dom);
         assert_eq!(
             after_adopted.committed_physical_bytes(),

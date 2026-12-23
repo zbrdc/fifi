@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use crate::EngError;
 use crate::family::{
-    mem::resource_ledger::{PooledKvBackingSummary, ResourceLedger},
+    mem::resource_ledger::{PooledKvBackingSummary, ResourceLedger, ResourceOwnerId, VmmAdmission},
     project::Projector,
     sampler::Sampler,
     session::{Kept, StoreLimits},
@@ -825,7 +825,8 @@ impl DeviceStep for CardDevice {
         fn takes_tokens(&self) -> bool;
         fn kept_bytes(&self) -> u64;
         fn keep(&self, rows: usize) -> Result<Kept, EngError>;
-        fn existing_resource_ledger(&self) -> Option<Arc<ResourceLedger>>;
+        fn existing_resource_ledger(&self) -> Option<VmmAdmission>;
+        fn adopt_prebound_state(&self, ledger: &Arc<ResourceLedger>, owner: ResourceOwnerId) -> ();
         fn adopt_initial_ledger(&self, ledger: &Arc<ResourceLedger>) -> ();
         fn bind_accounting_ledger(&self, ledger: &Arc<ResourceLedger>) -> ();
         fn compacted_expert_store(&self) -> Option<&CompactedExpertStore>;

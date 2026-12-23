@@ -27,7 +27,9 @@ use std::sync::Arc;
 use crate::EngError;
 use crate::family::mem::moe_evict::MoeEvictReport;
 use crate::family::mem::moe_heat::MoeHeatReport;
-use crate::family::mem::resource_ledger::{PooledKvVmmTelemetryInput, ResourceLedger};
+use crate::family::mem::resource_ledger::{
+    PooledKvVmmTelemetryInput, ResourceLedger, VmmAdmission,
+};
 use crate::family::project::cuda::CudaWeights;
 pub(crate) use crate::family::project::cuda::WeightsBacking;
 use crate::family::session::Kept;
@@ -222,7 +224,7 @@ pub(crate) struct LoopStep<'a> {
     planned_categories: Option<(u64, u64, u64)>,
     /// Shared authoritative [`ResourceLedger`] created at open when `FIFI_CUDA_VMM=1` is opted in,
     /// reused by [`DeviceStepper`] and [`PooledSessions`] so VMM hooks never split accounting.
-    vmm_ledger: Option<Arc<ResourceLedger>>,
+    vmm_ledger: Option<VmmAdmission>,
     /// Whole-stack host-mapped routed expert residency recorded by [`DeviceStepper`] onto its
     /// shared ledger when neither a tiered expert store nor VMM owns the same bytes.
     whole_stack_expert_residency: Option<WholeStackExpertResidency>,
@@ -1339,7 +1341,7 @@ impl<'a> LoopStep<'a> {
             if self.whole_stack_expert_residency.is_some() && bound_accounting.is_some() {
                 bound_accounting.as_deref()
             } else {
-                self.vmm_ledger.as_deref()
+                self.vmm_ledger.as_ref().map(|a| a.ledger.as_ref())
             };
         self.accounting.publish_at(
             generation,
@@ -2196,7 +2198,7 @@ impl<'a> LoopStep<'a> {
             (cow_sessions, cow_keep_free),
             cow_eligible,
             derived_ring_rows,
-            vmm_ledger.as_ref(),
+            vmm_ledger.as_ref().map(|a| &a.ledger),
             vmm_switch_cfg,
         )?;
         let cache_rows = state.rows();
@@ -2206,7 +2208,7 @@ impl<'a> LoopStep<'a> {
         let cow_backing_generation = cow_pool.as_ref().map_or(0, StepCowPool::backing_generation);
         let state_backing_generation = state.backing_generation();
         let (dormant, active_dormant_session) =
-            StepDormantExecutor::bind_dormant_init(dormant, vmm_ledger.as_ref());
+            StepDormantExecutor::bind_dormant_init(dormant, vmm_ledger.as_ref().map(|a| &a.ledger));
         let routed_layer_map = crate::family::step::moe_heat_gpu::routed_layer_map(&layers);
         let experts_per_layer = moe_dims.map_or(1, |d| d.experts);
         let (visit_to_routed, routed_count, expert_bytes) = if external_routed {
@@ -3445,8 +3447,8 @@ impl<'a> LoopStep<'a> {
         Ok(())
     }
 
-    pub(crate) fn existing_resource_ledger(&self) -> Option<Arc<ResourceLedger>> {
-        self.vmm_ledger.as_ref().map(Arc::clone)
+    pub(crate) fn existing_resource_ledger(&self) -> Option<VmmAdmission> {
+        self.vmm_ledger.clone()
     }
 
     pub(crate) fn dormant_executor(&self) -> Option<&StepDormantExecutor> {
@@ -3478,7 +3480,7 @@ impl<'a> LoopStep<'a> {
             );
         }
         if self.state.is_vmm_f16()
-            && let Some(ledger) = &self.vmm_ledger
+            && let Some(VmmAdmission { ledger, .. }) = &self.vmm_ledger
         {
             let (global_phys, _, _) = self.state.category_backed_bytes();
             let bpc = self.state.global_kv_bytes_per_position();

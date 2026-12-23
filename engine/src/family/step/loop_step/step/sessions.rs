@@ -22,7 +22,9 @@ use crate::family::decode_step::window::{
     WindowScratch, batched_window_enabled, window_chunk_ranges,
 };
 use crate::family::kv_format::KvTransformMeta;
-use crate::family::mem::resource_ledger::{PooledKvBackingSummary, ResourceLedger};
+use crate::family::mem::resource_ledger::{
+    PooledKvBackingSummary, ResourceLedger, ResourceOwnerId,
+};
 use crate::family::sampler::Sampler;
 use crate::family::step::cow_kv::{
     StepWindowTables, StepWindowVmmLeases, adopt_step_initial_ledger, alloc_step_part_state,
@@ -611,9 +613,9 @@ impl LoopStep<'_> {
         let params = self.ctx.upload(&[0u8; STEP_PARAMS_BYTES])?;
         let vmm_f16 = (!self.q8_kv && self.dormant.is_none())
             .then(|| {
-                self.vmm_ledger.as_ref().map(|ledger| {
+                self.vmm_ledger.as_ref().map(|admission| {
                     (
-                        ledger,
+                        &admission.ledger,
                         self.family,
                         self.trained_ceiling_cells.max(cells),
                         self.vmm_switch_cfg,
@@ -1078,7 +1080,15 @@ impl LoopStep<'_> {
 
     /// Reclassifies startup `LoopStep` state/slab allocations onto `ledger`.
     pub(crate) fn adopt_initial_ledger(&self, ledger: &Arc<ResourceLedger>) {
-        adopt_step_initial_ledger(&self.state, self.cow_pool.as_ref(), ledger);
+        adopt_step_initial_ledger(&self.state, self.cow_pool.as_ref(), ledger, None);
+    }
+
+    pub(crate) fn adopt_prebound_state(
+        &self,
+        ledger: &Arc<ResourceLedger>,
+        owner: ResourceOwnerId,
+    ) {
+        adopt_step_initial_ledger(&self.state, self.cow_pool.as_ref(), ledger, Some(owner));
     }
 
     pub(crate) fn cow_pool_block_headroom(&self) -> Option<(usize, usize, usize)> {
@@ -1254,7 +1264,13 @@ impl LoopStep<'_> {
         kv_cache: Option<&crate::family::kv_disk::Resolved>,
     ) -> Result<crate::family::session_park::OpenedSessionPark, EngError> {
         let o = (self.q8_kv, self.funded_sessions, kv_cache);
-        StepDormantExecutor::open_park(&self.ctx, &self.spec, o, &self.dormant, &self.vmm_ledger)
+        StepDormantExecutor::open_park(
+            &self.ctx,
+            &self.spec,
+            o,
+            &self.dormant,
+            self.vmm_ledger.as_ref().map(|a| &a.ledger),
+        )
     }
 
     pub(crate) fn sync_for_reclaim(&self) -> Result<(), EngError> {

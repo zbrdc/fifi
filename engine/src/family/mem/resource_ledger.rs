@@ -1916,6 +1916,65 @@ enum CrossProcessLock<'a> {
 static SHARED_DEVICE_LEDGERS: OnceLock<Mutex<BTreeMap<String, Weak<ResourceLedger>>>> =
     OnceLock::new();
 
+/// The snapshot taken before KV mapping may cover previously loaded conventional experts,
+/// but never this engine's new KV. A registry join must not deduct another engine's baseline.
+#[cfg(any(feature = "native-cuda", test))]
+#[derive(Clone)]
+pub(crate) struct VmmAdmission {
+    pub(crate) ledger: Arc<ResourceLedger>,
+    pub(crate) snapshot_covers_experts: bool,
+}
+
+#[cfg(any(feature = "native-cuda", test))]
+impl VmmAdmission {
+    fn acquire(
+        key: &str,
+        supplied: Option<&Arc<ResourceLedger>>,
+        build: impl FnOnce() -> Result<Arc<ResourceLedger>, EngError>,
+    ) -> Result<Self, EngError> {
+        let (ledger, inserted) =
+            ResourceLedger::shared_or_insert_for_device(key, || match supplied {
+                Some(existing) => {
+                    #[cfg(feature = "native-cuda")]
+                    existing.check_stepper_worker_grant(key)?;
+                    Ok(Arc::clone(existing))
+                }
+                None => build(),
+            })?;
+        if supplied.is_some_and(|s| !Arc::ptr_eq(s, &ledger)) {
+            return Err(EngError::MemoryPlan(
+                "VMM backing conflicts with the live device ledger".into(),
+            ));
+        }
+        #[cfg(feature = "native-cuda")]
+        ledger.check_stepper_worker_grant(key)?;
+        Ok(Self {
+            ledger,
+            snapshot_covers_experts: inserted && supplied.is_none(),
+        })
+    }
+
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn cuda(
+        ctx: &crate::kernels::cuda::CudaContext,
+        supplied: Option<Arc<ResourceLedger>>,
+    ) -> Result<Self, EngError> {
+        let key = ctx.physical_device_key();
+        // A worker set must already have been claimed; never open an independent scalar ledger.
+        let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(ctx))?;
+        Self::acquire(&key, supplied.as_ref().or(worker.as_ref()), || {
+            let info = ctx.memory_info()?;
+            ResourceLedger::try_from_current_host_with_device_key(
+                info.total as u64,
+                info.free as u64,
+                super::DEVICE.runtime_overhead_floor,
+                Some(key.clone()),
+            )
+            .map(Arc::new)
+        })
+    }
+}
+
 /// Lock-free, fixed-size shared physical-resource accounting ledger.
 #[derive(Debug)]
 pub(crate) struct ResourceLedger {
@@ -11986,6 +12045,71 @@ mod tests {
         assert_eq!(
             capped_uma.domain_headroom(PhysicalMemoryDomain::UnifiedMemory),
             pool_avail
+        );
+    }
+
+    #[test]
+    fn vmm_admission_shares_one_device_budget_before_mapping() {
+        let key = "test:vmm-admission";
+        assert!(
+            VmmAdmission::acquire(key, None, || Err(EngError::MemoryPlan("open".into()))).is_err()
+        );
+        let build = || {
+            Ok(Arc::new(ResourceLedger::discrete_with_device_snapshot(
+                12 * MIB,
+                8 * MIB,
+                0,
+                0,
+            )))
+        };
+        let gate = std::sync::Barrier::new(2);
+        let open = || {
+            gate.wait();
+            VmmAdmission::acquire(key, None, build).unwrap()
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let peer = scope.spawn(open);
+            (open(), peer.join().unwrap())
+        });
+        assert_ne!(a.snapshot_covers_experts, b.snapshot_covers_experts);
+        assert!(Arc::ptr_eq(&a.ledger, &b.ledger));
+        let (ordinary, fresh) =
+            ResourceLedger::shared_or_insert_for_device(key, || unreachable!()).unwrap();
+        assert!(!fresh && Arc::ptr_eq(&ordinary, &a.ledger));
+        let other = VmmAdmission::acquire("test:vmm-peer", None, build).unwrap();
+        assert!(!Arc::ptr_eq(&other.ledger, &a.ledger));
+        assert!(VmmAdmission::acquire(key, Some(&other.ledger), build).is_err());
+
+        let dev = PhysicalMemoryDomain::DiscreteDevice;
+        let kv = a.ledger.device_vmm_hooks(
+            a.ledger.register_owner(ResourceOwnerKind::PagedKv, "kv"),
+            ResourceCategory::GlobalKv,
+        );
+        let experts = b.ledger.device_vmm_hooks(
+            b.ledger
+                .register_owner(ResourceOwnerKind::ExpertPool, "experts"),
+            ResourceCategory::ExpertWeights,
+        );
+        let (lhs, rhs) = std::thread::scope(|scope| {
+            let peer = scope.spawn(|| experts.reserve_physical(5 * MIB));
+            (kv.reserve_physical(5 * MIB), peer.join().unwrap())
+        });
+        match (lhs, rhs) {
+            (Ok(credit), Err(EngError::MemoryPlan(_))) => kv.cancel_credit(credit),
+            (Err(EngError::MemoryPlan(_)), Ok(credit)) => experts.cancel_credit(credit),
+            _ => panic!("only one opener can fit beside external usage"),
+        }
+        let mapped = kv.commit_allocated(kv.reserve_physical(8 * MIB).unwrap());
+        drop(a);
+        assert!(experts.reserve_physical(1).is_err());
+        assert_eq!(other.ledger.domain_headroom(dev), 8 * MIB);
+        kv.release_physical(mapped);
+        assert_eq!(b.ledger.domain_headroom(dev), 8 * MIB);
+        drop((kv, experts, ordinary, b));
+        assert!(
+            VmmAdmission::acquire(key, None, build)
+                .unwrap()
+                .snapshot_covers_experts
         );
     }
 

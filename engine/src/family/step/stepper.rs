@@ -11,7 +11,7 @@
 use crate::EngError;
 use crate::family::executor::SerialDecode;
 use crate::family::mem::resource_ledger::{
-    ExpertResidencyLedgerInput, ResourceLedger, ResourceOwnerId, ResourceOwnerKind,
+    ExpertResidencyLedgerInput, ResourceLedger, ResourceOwnerId, ResourceOwnerKind, VmmAdmission,
 };
 use crate::family::sampler::Sampler;
 use crate::family::scoring::{CompactRow, TopLogprob};
@@ -2122,16 +2122,25 @@ pub(crate) trait DeviceStep {
     /// Returns an existing authoritative [`ResourceLedger`] already bound by this device (e.g. from
     /// VMM backing allocated during open). Thus [`DeviceStepper::over`] reuses this ledger instead
     /// of constructing a second ledger.
-    fn existing_resource_ledger(&self) -> Option<Arc<ResourceLedger>> {
+    fn existing_resource_ledger(&self) -> Option<VmmAdmission> {
         #[cfg(feature = "native-cuda")]
         if let Some(ledger) = self
             .compacted_expert_store()
             .filter(|s| s.is_vmm_backed())
             .and_then(crate::family::step::expert_store::CompactedExpertStore::resource_ledger)
         {
-            return Some(ledger);
+            return Some(VmmAdmission {
+                ledger,
+                snapshot_covers_experts: false,
+            });
         }
         None
+    }
+
+    /// VMM hooks already own their physical bytes. Conventional state allocated after opening
+    /// the expert ledger belongs to this stepper, not the ledger's startup snapshot.
+    fn adopt_prebound_state(&self, ledger: &Arc<ResourceLedger>, owner: ResourceOwnerId) {
+        self.adopt_initial_ledger_for_owner(ledger, owner, false);
     }
 
     /// Reclassifies initial pre-allocated device KV, recurrent, and expert-store buffers onto
@@ -2282,11 +2291,18 @@ impl<D: DeviceStep> DeviceStepper<D> {
         ledger_override: Option<Arc<ResourceLedger>>,
     ) -> Result<Self, EngError> {
         let dev_key = device.device_ledger_key();
-        let (ledger, is_new_shared, from_existing) = match ledger_override {
-            Some(explicit) => (explicit, false, false),
-            None => match device.existing_resource_ledger() {
-                Some(existing) => (existing, true, true),
-                None => {
+        let (ledger, covers_experts, from_existing) =
+            match (device.existing_resource_ledger(), ledger_override) {
+                (Some(existing), requested) => {
+                    if requested.is_some_and(|l| !Arc::ptr_eq(&l, &existing.ledger)) {
+                        return Err(EngError::MemoryPlan(
+                            "stepper cannot replace the ledger owning VMM backing".into(),
+                        ));
+                    }
+                    (existing.ledger, existing.snapshot_covers_experts, true)
+                }
+                (None, Some(explicit)) => (explicit, false, false),
+                (None, None) => {
                     let bounds = device.device_memory_bounds();
                     let build = || {
                         let (total, free, reserve) = bounds.unwrap_or((0, 0, 0));
@@ -2305,23 +2321,21 @@ impl<D: DeviceStep> DeviceStepper<D> {
                         (build()?, true, false)
                     }
                 }
-            },
-        };
+            };
         if let Some(key) = dev_key.as_deref() {
             ledger.check_stepper_worker_grant(key)?;
         }
         let owner_id = ledger.register_owner(ResourceOwnerKind::Engine, D::OPERATION);
         if from_existing {
-            device.adopt_initial_ledger(&ledger);
-            #[cfg(feature = "native-cuda")]
+            device.adopt_prebound_state(&ledger, owner_id);
             if let Some(store) = device.compacted_expert_store() {
-                store.bind_resource_ledger(&ledger, true);
+                store.bind_resource_ledger(&ledger, covers_experts);
             }
         } else {
-            device.adopt_initial_ledger_for_owner(&ledger, owner_id, is_new_shared);
+            device.adopt_initial_ledger_for_owner(&ledger, owner_id, covers_experts);
         }
         device.bind_resource_ledger(&ledger);
-        let expert_owner_guard = record_whole_stack_experts(&device, &ledger, is_new_shared);
+        let expert_owner_guard = record_whole_stack_experts(&device, &ledger, covers_experts);
         Ok(Self {
             device,
             pos: 0,
@@ -2865,6 +2879,7 @@ mod tests {
         whole_stack_host_mapped_experts: Option<WholeStackExpertResidency>,
         accounting: crate::family::mem::accounting_report::AccountingSlot,
         bound_ledger: RefCell<Option<Arc<ResourceLedger>>>,
+        admission: Option<VmmAdmission>,
         /// The rows this owner states for its device, and the backing generation it states them at.
         device_rows: Vec<(ResourceCategory, u64)>,
         backing_generation: u64,
@@ -2913,6 +2928,10 @@ mod tests {
 
         fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
             Some(self.accounting.clone())
+        }
+
+        fn existing_resource_ledger(&self) -> Option<VmmAdmission> {
+            self.admission.clone()
         }
 
         fn bind_accounting_ledger(&self, ledger: &Arc<ResourceLedger>) {
@@ -3801,6 +3820,35 @@ mod tests {
         assert!(check_compact_batch_bounds("bolt", 15, 16, 100, &[1, 2]).is_err());
         assert!(check_compact_batch_bounds("bolt", 0, 16, 100, &[1, 100]).is_err());
         check_compact_batch_bounds("bolt", 14, 16, 100, &[0, 99]).expect("in bounds");
+    }
+
+    #[test]
+    fn prebound_steppers_only_adopt_experts_covered_by_their_snapshot() {
+        let ledger = Arc::new(ResourceLedger::discrete_with_device_snapshot(12, 8, 0, 0));
+        let device = |snapshot_covers_experts| FakeDevice {
+            admission: Some(VmmAdmission {
+                ledger: Arc::clone(&ledger),
+                snapshot_covers_experts,
+            }),
+            whole_stack_host_mapped_experts: Some(WholeStackExpertResidency {
+                logical_bytes: 2,
+                resident_device_bytes: 2,
+                host_mapped_bytes: 0,
+            }),
+            ..Default::default()
+        };
+        let free = || ledger.domain_headroom(ledger.canonical_device_domain());
+        let wrong = Arc::new(ResourceLedger::discrete(12, 0));
+        assert!(DeviceStepper::over_with_ledger_opt(device(true), Some(wrong)).is_err());
+        let first = DeviceStepper::over(device(true)).unwrap();
+        assert_eq!(free(), 8);
+        let second =
+            DeviceStepper::over_with_ledger_opt(device(false), Some(Arc::clone(&ledger))).unwrap();
+        assert_eq!(free(), 6);
+        drop(first);
+        assert_eq!(free(), 8);
+        drop(second);
+        assert_eq!(free(), 10);
     }
 
     #[test]

@@ -56,7 +56,7 @@ use crate::family::mem::resource_cost::{
 use crate::family::mem::resource_ledger::PhysicalMemoryDomain;
 use crate::family::mem::resource_ledger::{
     ExpertResidencyLedgerInput, ResourceCategory, ResourceLedger, ResourceLedgerVmmHooks,
-    ResourceOwnerId, ResourceOwnerKind,
+    ResourceOwnerId, ResourceOwnerKind, VmmAdmission,
 };
 use crate::family::step::cassette::CassetteEntry;
 use crate::family::step::ffn;
@@ -2456,34 +2456,23 @@ pub(crate) fn resolve_shared_vmm_ledger(
     vmm_switch_cfg: VmmSwitchConfig,
     kv_vmm_eligible: bool,
     expert_store: Option<&CompactedExpertStore>,
-) -> Result<Option<Arc<ResourceLedger>>, EngError> {
-    if let Some(existing) = expert_store
+) -> Result<Option<VmmAdmission>, EngError> {
+    let existing = expert_store
         .filter(|s| s.is_vmm_backed())
-        .and_then(CompactedExpertStore::resource_ledger)
-    {
-        return Ok(Some(existing));
+        .and_then(CompactedExpertStore::resource_ledger);
+    if existing.is_none() && !(vmm_switch_cfg.enabled && kv_vmm_eligible) {
+        return Ok(None);
     }
-    if vmm_switch_cfg.enabled && kv_vmm_eligible {
-        let info = ctx.memory_info()?;
-        return Ok(Some(Arc::new(
-            ResourceLedger::try_from_current_host_with_device_key(
-                u64::try_from(info.total).unwrap_or(0),
-                u64::try_from(info.free).unwrap_or(0),
-                crate::family::mem::DEVICE.runtime_overhead_floor,
-                Some(ctx.physical_device_key()),
-            )?,
-        )));
-    }
-    Ok(None)
+    VmmAdmission::cuda(ctx, existing).map(Some)
 }
 
 /// Keeps `ledger` only for runs where KV or `expert_store` activated CUDA VMM backing.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) fn retain_active_vmm_ledger(
-    ledger: Option<Arc<ResourceLedger>>,
+    ledger: Option<VmmAdmission>,
     kv_vmm_active: bool,
     expert_store: Option<&CompactedExpertStore>,
-) -> Option<Arc<ResourceLedger>> {
+) -> Option<VmmAdmission> {
     ledger
         .filter(|_| kv_vmm_active || expert_store.is_some_and(CompactedExpertStore::is_vmm_backed))
 }
@@ -3227,18 +3216,7 @@ impl CompactedExpertStore {
         let (vmm_backed, vmm_ledger_init, vmm_owner_id, vmm_granule_bytes) = if opts.vmm.enabled {
             let caps = ctx.probe_vmm();
             if caps.supported {
-                let ledger = match opts.vmm_ledger {
-                    Some(existing) => existing,
-                    None => {
-                        let info = ctx.memory_info()?;
-                        Arc::new(ResourceLedger::try_from_current_host_with_device_key(
-                            u64::try_from(info.total).unwrap_or(0),
-                            u64::try_from(info.free).unwrap_or(0),
-                            crate::family::mem::DEVICE.runtime_overhead_floor,
-                            Some(ctx.physical_device_key()),
-                        )?)
-                    }
-                };
+                let ledger = VmmAdmission::cuda(ctx, opts.vmm_ledger)?.ledger;
                 let owner_id =
                     ledger.register_owner(ResourceOwnerKind::ExpertPool, "compacted_expert_store");
                 tracing::info!(

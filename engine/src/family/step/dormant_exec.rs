@@ -2474,7 +2474,7 @@ impl StepDormantExecutor {
             Option<&crate::family::kv_disk::Resolved>,
         ),
         dormant: &Option<std::rc::Rc<Self>>,
-        vmm_ledger: &Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
+        vmm_ledger: Option<&Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
     ) -> Result<crate::family::session_park::OpenedSessionPark, EngError> {
         let (q8_kv, funded_sessions, kv_cache) = opts;
         let mut opened =
@@ -2484,7 +2484,7 @@ impl StepDormantExecutor {
                 (q8_kv, funded_sessions),
                 kv_cache,
             )?;
-        Self::reconcile_opened_session_park(dormant.as_deref(), &mut opened, vmm_ledger.as_ref());
+        Self::reconcile_opened_session_park(dormant.as_deref(), &mut opened, vmm_ledger);
         Ok(opened)
     }
 
@@ -10880,7 +10880,7 @@ pub(crate) fn resolve_vmm_ledger_and_validate_tier(
 ) -> Result<
     (
         crate::kernels::vmm_core::VmmSwitchConfig,
-        Option<std::sync::Arc<crate::family::mem::ResourceLedger>>,
+        Option<crate::family::mem::resource_ledger::VmmAdmission>,
     ),
     EngError,
 > {
@@ -10891,7 +10891,10 @@ pub(crate) fn resolve_vmm_ledger_and_validate_tier(
         kv_vmm_eligible,
         expert_store,
     )?;
-    validate_step_kv_tier_against_ledger(tier_plan, vmm_ledger.as_deref())?;
+    validate_step_kv_tier_against_ledger(
+        tier_plan,
+        vmm_ledger.as_ref().map(|a| a.ledger.as_ref()),
+    )?;
     Ok((vmm_switch_cfg, vmm_ledger))
 }
 
