@@ -487,6 +487,12 @@ pub(crate) fn plan_cow_pool_blocks_with_reserved(
     if total < min_blocks { 0 } else { total }
 }
 
+/// Returns `true` when a conventional non-VMM GPU CoW pool without a dormant executor already
+/// owns all physical global KV blocks, so per-session linear `progressive_kv` should be bypassed.
+pub(crate) fn cow_bypasses_progressive_kv(conventional_cow: bool, has_dormant: bool) -> bool {
+    conventional_cow && !has_dormant
+}
+
 #[cfg(feature = "native-cuda")]
 mod cuda {
     use std::cell::{Cell, RefCell};
@@ -3870,6 +3876,63 @@ mod cuda {
         })
     }
 
+    /// Returns the initial `LoopStep::ceiling_cells`: lifts to `cow_cap_ceiling` for conventional
+    /// non-VMM CoW pools without a dormant executor so `PooledSessions` uses the slab ceiling.
+    pub(crate) fn cow_cap(
+        cow_pool: Option<&StepCowPool>,
+        has_dormant: bool,
+        cache_rows: usize,
+        trained_ceiling: usize,
+    ) -> usize {
+        let conventional = cow_pool.is_some_and(|p| !p.is_vmm());
+        if super::cow_bypasses_progressive_kv(conventional, has_dormant) {
+            cow_cap_ceiling(cow_pool, trained_ceiling.max(cache_rows))
+        } else {
+            cache_rows
+        }
+    }
+
+    /// Opens progressive KV for a `LoopStep`, bypassing it when a conventional non-VMM GPU CoW
+    /// pool (without dormant recall) already owns all physical global KV blocks.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn cow_prog_kv(
+        (family, cow_pool, has_dormant): (&str, Option<&StepCowPool>, bool),
+        (trained_ceiling, experts_per_layer, header): (usize, usize, &crate::weights::GgufHeader),
+        make_layout: impl FnMut(usize) -> Result<StepStateLayout, EngError>,
+        (layers, expert_store, free_device_bytes): (
+            &[super::super::recipe::Layer],
+            Option<&super::super::expert_store::CompactedExpertStore>,
+            Option<u64>,
+        ),
+    ) -> Result<Option<super::super::progressive_kv::StepProgressiveKvCoordinator>, EngError> {
+        if let Some(pool) = cow_pool
+            && super::cow_bypasses_progressive_kv(!pool.is_vmm(), has_dormant)
+        {
+            let explicit_override = super::super::progressive_kv::StepProgressiveKvEnv::from_env()
+                .ok()
+                .and_then(|e| e.override_enabled)
+                == Some(true);
+            eprintln!(
+                "{family}: progressive_kv bypassed (conventional GPU CoW pool owns {} usable blocks = {} physical tokens, explicit_override={explicit_override})",
+                pool.pool_rc().borrow().usable_blocks(),
+                pool.max_usable_cells(),
+            );
+            return Ok(None);
+        }
+        let cap = cow_cap_ceiling(cow_pool, trained_ceiling);
+        super::super::progressive_kv::open_cuda_step_progressive_kv_from_env(
+            family,
+            make_layout,
+            layers,
+            experts_per_layer,
+            |name| Ok(header.tensor(name).map_or(0, |t| t.byte_len())),
+            expert_store,
+            cap,
+            free_device_bytes,
+            crate::family::mem::DEVICE.runtime_overhead_floor,
+        )
+    }
+
     /// Opens either a GPU-CoW-backed external-KV [`State`] + [`StepCowPool`] + [`StepCowPart`]
     /// (when `FIFI_HONEYCOMB_GPU_COW=1` and `cache_rows > 1`), an elastic VMM F16 [`State`]
     /// (when `FIFI_CUDA_VMM=1` and `!q8_kv` without dormant KV), or the standard contiguous/dormant
@@ -3896,6 +3959,7 @@ mod cuda {
             Option<StepDormantExecutor>,
             Option<StepCowPool>,
             Option<StepCowPart>,
+            usize,
         ),
         EngError,
     > {
@@ -3963,7 +4027,13 @@ mod cuda {
             } else {
                 None
             };
-            return Ok((state, dormant, Some(pool), Some(part)));
+            let ceiling_cells = cow_cap(
+                Some(&pool),
+                dormant.is_some(),
+                cache_rows,
+                trained_ceiling_cells,
+            );
+            return Ok((state, dormant, Some(pool), Some(part), ceiling_cells));
         }
         if !q8_kv
             && dormant_cfg.is_none()
@@ -3980,7 +4050,7 @@ mod cuda {
                 ring_rows,
                 cache_rows as f64 / ring_rows as f64,
             );
-            return Ok((state, None, None, None));
+            return Ok((state, None, None, None, cache_rows));
         }
         if !q8_kv
             && dormant_cfg.is_none()
@@ -4007,7 +4077,7 @@ mod cuda {
                 max_rows,
                 decision.reason_str(),
             );
-            return Ok((state, None, None, None));
+            return Ok((state, None, None, None, cache_rows));
         }
         let (state, dormant) = open_step_state_and_dormant_with_plan(
             ctx,
@@ -4018,7 +4088,7 @@ mod cuda {
             dormant_cfg,
             dormant_plan,
         )?;
-        Ok((state, dormant, None, None))
+        Ok((state, dormant, None, None, cache_rows))
     }
 }
 
@@ -4026,13 +4096,13 @@ mod cuda {
 pub(crate) use cuda::{
     StepCowAttend, StepCowPart, StepCowPool, StepWindowTables, StepWindowVmmLeases,
     adopt_step_initial_ledger, after_decode_cow_dormant_opt, alloc_step_part_state,
-    bind_step_gguf_identity, build_step_window_tables, cow_cap_ceiling, dormant_window_after_step,
-    dormant_window_before_step, ensure_cow_writable_opt, export_step_snapshot,
-    finish_window_draw_and_status, import_step_snapshot, multi_row_attend_dispatch,
-    open_step_state_cow_or_dormant, prepare_window_cow, prepare_window_step_params,
-    put_back_with_cow_dormant, restore_cow_park_anchor_opt, save_cow_park_anchor_opt,
-    seal_prefill_cow_dormant_opt, step_can_batch_window_caps, step_can_capture_graph,
-    step_cow_block_headroom, step_kv_backing_summary,
+    bind_step_gguf_identity, build_step_window_tables, cow_cap_ceiling, cow_prog_kv,
+    dormant_window_after_step, dormant_window_before_step, ensure_cow_writable_opt,
+    export_step_snapshot, finish_window_draw_and_status, import_step_snapshot,
+    multi_row_attend_dispatch, open_step_state_cow_or_dormant, prepare_window_cow,
+    prepare_window_step_params, put_back_with_cow_dormant, restore_cow_park_anchor_opt,
+    save_cow_park_anchor_opt, seal_prefill_cow_dormant_opt, step_can_batch_window_caps,
+    step_can_capture_graph, step_cow_block_headroom, step_kv_backing_summary,
 };
 
 #[cfg(test)]
@@ -4101,6 +4171,14 @@ mod tests {
         );
         assert!(staged_layer_snapshot_bytes(fed, n_kv_head, 0).is_err());
         assert!(staged_layer_snapshot_bytes(fed, n_kv_head, 250).is_err());
+    }
+
+    #[test]
+    fn cow_bypasses_progressive_kv_only_for_conventional_non_dormant_cow() {
+        assert!(cow_bypasses_progressive_kv(true, false));
+        assert!(!cow_bypasses_progressive_kv(true, true));
+        assert!(!cow_bypasses_progressive_kv(false, false));
+        assert!(!cow_bypasses_progressive_kv(false, true));
     }
 
     #[test]

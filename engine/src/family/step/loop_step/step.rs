@@ -60,7 +60,7 @@ use crate::kernels::vmm_core::VmmSwitchConfig;
 
 use crate::family::step::cow_kv::{
     StepCowAttend, StepCowPart, StepCowPool, after_decode_cow_dormant_opt, bind_step_gguf_identity,
-    cow_cap_ceiling, ensure_cow_writable_opt, open_step_state_cow_or_dormant,
+    cow_prog_kv, ensure_cow_writable_opt, open_step_state_cow_or_dormant,
     put_back_with_cow_dormant, seal_prefill_cow_dormant_opt, step_can_capture_graph,
 };
 use crate::family::step::dormant_exec::{
@@ -1573,7 +1573,7 @@ impl<'a> LoopStep<'a> {
             expert_store.as_ref(),
             planned_tier_plan.as_ref(),
         )?;
-        let (state, dormant, cow_pool, active_cow) = open_step_state_cow_or_dormant(
+        let (state, dormant, cow_pool, active_cow, ceiling_cells) = open_step_state_cow_or_dormant(
             &ctx,
             &stream,
             &params,
@@ -1701,12 +1701,6 @@ impl<'a> LoopStep<'a> {
         let _ = ctx.is_integrated();
         let _ = ctx.device_attributes_cached();
         ctx.ensure_aux_lane()?;
-        let trained_ceiling_cells = trained_ceiling_cells.max(cache_rows);
-        let ceiling_cells = if cow_pool.as_ref().is_some_and(|p| !p.is_vmm()) && dormant.is_none() {
-            cow_cap_ceiling(cow_pool.as_ref(), trained_ceiling_cells)
-        } else {
-            cache_rows
-        };
         Ok(Self {
             accounting: crate::family::mem::accounting_report::AccountingSlot::new(),
             cow_accounting_signature: Cell::new(None),
@@ -1750,7 +1744,7 @@ impl<'a> LoopStep<'a> {
             spec,
             cache_rows,
             ceiling_cells,
-            trained_ceiling_cells,
+            trained_ceiling_cells: trained_ceiling_cells.max(cache_rows),
             funded_sessions: None,
             expert_generation: 0,
             cow_backing_generation,
@@ -2366,31 +2360,19 @@ impl<'a> LoopStep<'a> {
 
     pub(crate) fn open_progressive_kv_from_env(
         &self,
-        header: &crate::weights::GgufHeader,
+        hdr: &crate::weights::GgufHeader,
     ) -> Result<Option<StepProgressiveKvCoordinator>, EngError> {
-        if self.cow_pool.as_ref().is_some_and(|p| !p.is_vmm()) && self.dormant.is_none() {
-            if let Some(pool) = &self.cow_pool {
-                eprintln!(
-                    "{}: progressive_kv bypassed (conventional GPU CoW pool owns {} usable blocks = {} physical tokens)",
-                    self.family,
-                    pool.pool_rc().borrow().usable_blocks(),
-                    pool.max_usable_cells(),
-                );
-            }
-            return Ok(None);
-        }
-        let experts_per_layer = self.moe.as_ref().map_or(0, |(dims, _)| dims.experts);
-        let cap = cow_cap_ceiling(self.cow_pool.as_ref(), self.trained_ceiling_cells);
-        prog_kv::open_cuda_step_progressive_kv_from_env(
-            self.family,
-            |cells| self.state_layout_for(cells),
-            &self.layers,
-            experts_per_layer,
-            |name| Ok(header.tensor(name).map_or(0, |t| t.byte_len())),
+        let epl = self.moe.as_ref().map_or(0, |(d, _)| d.experts);
+        let r = (
+            &self.layers[..],
             self.expert_store.as_ref(),
-            cap,
             self.free_device_bytes(),
-            crate::family::mem::DEVICE.runtime_overhead_floor,
+        );
+        cow_prog_kv(
+            (self.family, self.cow_pool.as_ref(), self.dormant.is_some()),
+            (self.trained_ceiling_cells, epl, hdr),
+            |c| self.state_layout_for(c),
+            r,
         )
     }
 

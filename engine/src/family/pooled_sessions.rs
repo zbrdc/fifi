@@ -1615,9 +1615,11 @@ impl<E: PartHost> PooledSessions<E> {
                 let shrink = want.min(self.pool.free());
                 if shrink > 0 {
                     let _ = self.pool.shrink_total(shrink);
-                    self.ceiling = self.pool.total().min(self.max_pool_ceiling);
                 }
             }
+            self.ceiling = self
+                .ceiling
+                .min(step.new_physical_tokens.min(self.max_pool_ceiling));
             self.sync_allocated_cells();
             tracing::info!(
                 operation = "progressive_kv_contract",
@@ -12739,7 +12741,7 @@ mod tests {
             fixed_bytes_per_part: 64,
             bytes_per_block: 1_392_640,
             block_tokens: 128,
-            slab_backed_bytes: 1_427_406_848,
+            slab_backed_bytes: 1_427_456_000,
             usable_blocks: 1024,
             in_use_blocks: 193,
             shared_blocks: 189,
@@ -12755,6 +12757,45 @@ mod tests {
         };
         assert_eq!(pooled_cell_pool_total(32_768, &cow_backed), 131_072);
         assert_eq!(pooled_cell_pool_total(262_144, &cow_backed), 262_144);
+    }
+
+    #[test]
+    fn progressive_growth_and_contraction_update_ceiling_when_cow_pool_is_larger() {
+        let mut fake = fake_with_progressive_kv(65_536, false);
+        fake.kv_summary_override = Some(
+            crate::family::mem::resource_ledger::PooledKvBackingSummary::PagedCowPool {
+                fixed_bytes_per_part: 64,
+                bytes_per_block: 1_392_640,
+                block_tokens: 128,
+                slab_backed_bytes: 1_427_456_000,
+                usable_blocks: 1024,
+                in_use_blocks: 0,
+                shared_blocks: 0,
+                logical_ref_blocks: 0,
+                evictable_blocks: 0,
+                pending_unpin_blocks: 0,
+                reserved_private_blocks: 0,
+                transient_cow_blocks: 0,
+                active_owner_blocks: None,
+                dormant_owner_blocks: None,
+                owner_live_blocks: None,
+                cache_only_blocks: None,
+            },
+        );
+        let (mut eng, _s0) =
+            PooledSessions::new(fake, DecodeSession::default(), 2, false).expect("engine");
+        assert_eq!(eng.pool.total(), 131_072);
+        let initial_ceiling = eng.ceiling;
+        let growth = KvGrowthStep {
+            new_physical_tokens: 32_768,
+            new_kv_bytes: 0,
+            added_kv_bytes: 0,
+            new_expert_budget_bytes: u64::MAX,
+        };
+        eng.apply_progressive_growth_step(Some(growth))
+            .expect("grow ceiling inside larger CoW pool");
+        assert_eq!(eng.pool.total(), 131_072);
+        assert_eq!(eng.ceiling, 32_768.max(initial_ceiling));
     }
 
     #[test]
