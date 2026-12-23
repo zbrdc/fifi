@@ -649,6 +649,11 @@ pub(crate) trait PartHost: ExecutorOps<Session = DecodeSession> + TokenStepper {
     fn semantic_anchors_armed(&self) -> bool {
         false
     }
+    /// Whether a host tier exists to demote idle KV to under admission pressure, with parking
+    /// and semantic anchors off.
+    fn pressure_demote_armed(&self) -> bool {
+        false
+    }
     /// Synchronizes the step's device stream before dropping an inactive `Part`'s buffers.
     fn sync_for_reclaim(&mut self) -> Result<()> {
         Ok(())
@@ -1731,7 +1736,9 @@ impl<E: PartHost> PooledSessions<E> {
             pop.saturating_add(cred)
         };
         let mut total = 0usize;
-        if self.effective_park_mode() == SessionParkMode::Auto {
+        if self.effective_park_mode() == SessionParkMode::Auto
+            || PartHost::pressure_demote_armed(&self.step)
+        {
             for entry in &self.warm_idle {
                 total = total.saturating_add(add_id(entry.credit_id));
             }
@@ -3538,9 +3545,13 @@ impl<E: PartHost> PooledSessions<E> {
         self.deactivate()?;
         let mut entry = self.warm_idle.remove(idx);
         self.step.swap_part(&mut entry.part);
+        // An entry with no history never ran a turn: its part holds nothing worth preserving.
+        let has_history = entry.exact_history.as_ref().is_some_and(|h| h.len() >= 2);
+        let mut anchor_saved = !has_history;
         let save_res = (|| -> Result<()> {
             if PartHost::session_parking_armed(&self.step)
                 || PartHost::semantic_anchors_armed(&self.step)
+                || PartHost::pressure_demote_armed(&self.step)
             {
                 let post_res = if let Some(hist) = &entry.exact_history
                     && hist.len() >= 2
@@ -3552,13 +3563,13 @@ impl<E: PartHost> PooledSessions<E> {
                         hist,
                         AnchorKind::PostDecode,
                         &AtomicBool::new(false),
-                    )
-                    .map(|_| ());
+                    );
                     let _ = self.park_telemetry.take_save_hint();
                     r
                 } else {
-                    Ok(())
+                    Ok(false)
                 };
+                let saved = matches!(post_res, Ok(true));
                 if let Err(err @ EngError::Backend { .. }) = post_res {
                     return Err(err);
                 }
@@ -3572,10 +3583,22 @@ impl<E: PartHost> PooledSessions<E> {
                 }
                 post_res?;
                 mat_res?;
+                anchor_saved |= saved;
             }
             Ok(())
         })();
         self.step.swap_part(&mut entry.part);
+        if reason == ParkReason::MemoryPressure && (!anchor_saved || save_res.is_err()) {
+            // The host tier could not take this entry's KV. Never destroy it to admit a
+            // request: keep the entry on the device and report that nothing was reclaimed.
+            let insert_at = idx.min(self.warm_idle.len());
+            self.warm_idle.insert(insert_at, entry);
+            self.sync_allocated_cells();
+            return match save_res {
+                Err(err @ EngError::Backend { .. }) => Err(err),
+                _ => Ok(false),
+            };
+        }
         let began = Instant::now();
         if let Err(err) = self.step.sync_for_reclaim() {
             // Fail closed on fence failure: retain physical ownership and logical credit in
@@ -3732,12 +3755,56 @@ impl<E: PartHost> PooledSessions<E> {
             true
         });
         if let Some(slot) = candidate {
+            let demote_only = PartHost::pressure_demote_armed(&self.step)
+                && !PartHost::session_parking_armed(&self.step)
+                && !PartHost::semantic_anchors_armed(&self.step);
+            if demote_only && !self.save_slot_pressure_anchor(&slot)? {
+                // The host tier could not take this slot's KV. Never destroy it to admit a
+                // request: report that nothing was reclaimed.
+                return Ok(false);
+            }
             return self.reclaim_unparked_idle_slot(&slot);
         }
-        if self.effective_park_mode() == SessionParkMode::Auto && !self.warm_idle.is_empty() {
+        if (self.effective_park_mode() == SessionParkMode::Auto
+            || PartHost::pressure_demote_armed(&self.step))
+            && !self.warm_idle.is_empty()
+        {
             return self.evict_one_warm_idle(0, ParkReason::MemoryPressure);
         }
         Ok(false)
+    }
+
+    /// Saves a `PostDecode` anchor of an idle slot's KV into the host tier, so admission
+    /// pressure can drop the device copy without losing the session's prefix. Returns `false`
+    /// when the slot holds KV the host tier could not take; `true` when nothing was left on
+    /// the device or the anchor is saved.
+    fn save_slot_pressure_anchor(&mut self, slot: &Rc<SeqSlot<E::Part>>) -> Result<bool> {
+        self.deactivate()?;
+        let (key, part) = {
+            let mut inner = slot.inner.borrow_mut();
+            (Arc::clone(&inner.valid_prefix), inner.part.take())
+        };
+        let Some(mut part) = part else {
+            return Ok(true);
+        };
+        if key.len() < 2 {
+            // No history: the part never ran a turn, so there is nothing to preserve.
+            slot.inner.borrow_mut().part = Some(part);
+            return Ok(true);
+        }
+        self.step.swap_part(&mut part);
+        self.park_telemetry.set_save_hint(SaveHint::Full);
+        let res = PartHost::save_semantic_anchor(
+            &mut self.step,
+            &DecodeSession::default(),
+            &key,
+            AnchorKind::PostDecode,
+            &AtomicBool::new(false),
+        );
+        let _ = self.park_telemetry.take_save_hint();
+        self.step.swap_part(&mut part);
+        slot.inner.borrow_mut().part = Some(part);
+        res
     }
 
     /// Total unused cell slack across active backed parts (matching `backed_active_slack` in
@@ -3989,7 +4056,9 @@ impl<E: PartHost> PooledSessions<E> {
                         break;
                     }
                     self.record_arbitrage_shadow_for_warm_idle(0);
-                    self.evict_one_warm_idle(0, ParkReason::MemoryPressure)?;
+                    if !self.evict_one_warm_idle(0, ParkReason::MemoryPressure)? {
+                        break;
+                    }
                 }
                 if check_cell_or_vram {
                     let _ = self.refresh_pressure_gate(0, 0);
@@ -4205,7 +4274,14 @@ impl<E: PartHost> PooledSessions<E> {
             {
                 return self.reclaim_unparked_idle_slot(&st.slot);
             }
-            st.slot.inner.borrow_mut().idle = true;
+            {
+                let mut inner = st.slot.inner.borrow_mut();
+                if PartHost::pressure_demote_armed(&self.step) && st.core.history().len() >= 2 {
+                    // Keep the key a later pressure demotion needs to anchor this slot's KV.
+                    inner.valid_prefix = Arc::from(st.core.history());
+                }
+                inner.idle = true;
+            }
             self.track_idle_slot(&st.slot);
             return Ok(false);
         }
@@ -4289,7 +4365,9 @@ impl<E: PartHost> PooledSessions<E> {
                             self.is_vram_short(0),
                         )
                     {
-                        self.evict_one_warm_idle(0, ParkReason::MemoryPressure)?;
+                        if !self.evict_one_warm_idle(0, ParkReason::MemoryPressure)? {
+                            break;
+                        }
                     }
                     let still_over = matches!(reason, ParkReason::MemoryPressure)
                         || self.pressure_gate.should_continue_reclaim(
@@ -4482,7 +4560,8 @@ impl<E: PartHost> PooledSessions<E> {
         let credit_id = st.slot.inner.borrow().credit_id;
         let pending_target = st.slot.inner.borrow_mut().pending_target_cells.take();
         let park_store_armed = PartHost::session_parking_armed(&self.step)
-            || PartHost::semantic_anchors_armed(&self.step);
+            || PartHost::semantic_anchors_armed(&self.step)
+            || PartHost::pressure_demote_armed(&self.step);
 
         if self.effective_park_mode() == SessionParkMode::Auto
             && !self.single
@@ -5724,6 +5803,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             };
             let sem_len = if PartHost::session_parking_armed(&self.step)
                 || PartHost::semantic_anchors_armed(&self.step)
+                || PartHost::pressure_demote_armed(&self.step)
             {
                 self.park_telemetry
                     .best_anchor_meta(prompt, limit)
@@ -5794,6 +5874,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             }
             if PartHost::session_parking_armed(&self.step)
                 || PartHost::semantic_anchors_armed(&self.step)
+                || PartHost::pressure_demote_armed(&self.step)
             {
                 let sem_len = self
                     .park_telemetry
@@ -6364,6 +6445,7 @@ mod tests {
         free_bytes: Option<u64>,
         parking_armed: bool,
         anchoring_armed: bool,
+        pressure_demote_armed: bool,
         disk_tier: bool,
         disk_entries: Vec<Vec<u32>>,
         fail_anchor_plan: bool,
@@ -6447,6 +6529,7 @@ mod tests {
                 free_bytes: None,
                 parking_armed: false,
                 anchoring_armed: false,
+                pressure_demote_armed: false,
                 disk_tier: false,
                 disk_entries: Vec::new(),
                 fail_anchor_plan: false,
@@ -7121,6 +7204,10 @@ mod tests {
 
         fn semantic_anchors_armed(&self) -> bool {
             self.anchoring_armed
+        }
+
+        fn pressure_demote_armed(&self) -> bool {
+            self.pressure_demote_armed
         }
 
         fn save_semantic_anchor(
@@ -8627,6 +8714,92 @@ mod tests {
         assert_eq!(coord.physical_tokens(), 131_072);
         assert_eq!(coord.populated_tokens(), continuation.len());
         assert!(coord.outstanding_credits() <= s2.slot.inner.borrow().lease.cells());
+    }
+
+    /// An idle session with parking and semantic anchors off: the turn that needs the larger
+    /// rung cannot enforce it, so admission pressure has to deal with the idle slot.
+    fn demote_only_engine(fail_anchor_plan: bool) -> (Engine, PooledSession<FakePart>) {
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Off),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 20,
+        });
+        let mut step = fake_with_progressive_kv(262_144, false);
+        step.pressure_demote_armed = true;
+        step.fail_anchor_plan = fail_anchor_plan;
+        step.telemetry = Some(Arc::clone(&tel));
+        // Turn 0 grows to the 131,072-token rung (enforcement 0); the growth to the
+        // 262,144-token rung in turn 1 is enforcement 1, which the expert owner cannot meet.
+        step.fail_expert_enforce_at = Some(1);
+        PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine")
+    }
+
+    #[test]
+    fn pressure_demotes_an_idle_slot_to_the_host_tier_instead_of_dropping_its_kv() {
+        let (mut engine, mut s1) = demote_only_engine(false);
+        let cancel = AtomicBool::new(false);
+
+        let prompt: Vec<u32> = (0..66_000).map(|i| (i % 7) + 1).collect();
+        engine
+            .reset_for_request(&mut s1, prompt.len() + 16, Some(4), true)
+            .expect("first turn");
+        engine.prefill(&mut s1, &prompt).expect("prefill");
+        let mut g1 = generation(2);
+        engine.decode(&mut s1, &mut g1).expect("decode");
+        let first_turn_history = engine.history(&s1).to_vec();
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("idle");
+        assert!(engine.warm_idle.is_empty());
+        assert!(engine.session_has_part(&s1));
+
+        let mut continuation = first_turn_history.clone();
+        continuation.extend_from_slice(&[3, 4]);
+        let mut s2 = engine.new_session().expect("s2");
+        engine
+            .reset_for_request(&mut s2, continuation.len() + 8, Some(4), true)
+            .expect("second turn sizing");
+        engine
+            .prefill(&mut s2, &continuation)
+            .expect("prefill after the idle slot is demoted");
+
+        // The idle session's KV went to the host tier, not to the floor.
+        assert_eq!(engine.step.anchors.len(), 1);
+        assert_eq!(engine.step.anchors[0].0, first_turn_history);
+        assert!(!engine.session_has_part(&s1));
+        let coord = engine.step.progressive_kv().expect("coordinator");
+        assert_eq!(coord.physical_tokens(), 131_072);
+    }
+
+    #[test]
+    fn pressure_refuses_and_keeps_the_idle_kv_when_the_host_tier_cannot_take_it() {
+        let (mut engine, mut s1) = demote_only_engine(true);
+        let cancel = AtomicBool::new(false);
+
+        let prompt: Vec<u32> = (0..66_000).map(|i| (i % 7) + 1).collect();
+        engine
+            .reset_for_request(&mut s1, prompt.len() + 16, Some(4), true)
+            .expect("first turn");
+        engine.prefill(&mut s1, &prompt).expect("prefill");
+        let mut g1 = generation(2);
+        engine.decode(&mut s1, &mut g1).expect("decode");
+        let first_turn_history = engine.history(&s1).to_vec();
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("idle");
+
+        let mut continuation = first_turn_history.clone();
+        continuation.extend_from_slice(&[3, 4]);
+        let mut s2 = engine.new_session().expect("s2");
+        // Sizing is where the larger rung is asked for, so that is where the refusal comes from.
+        let err = engine
+            .reset_for_request(&mut s2, continuation.len() + 8, Some(4), true)
+            .expect_err("refused because the host tier cannot take the idle KV");
+        assert!(matches!(err, EngError::MemoryPlan(_)));
+        assert!(engine.step.anchors.is_empty());
+        assert!(engine.session_has_part(&s1));
     }
 
     #[test]

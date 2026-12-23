@@ -1621,6 +1621,12 @@ impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
             .is_some_and(SessionParkStore::semantic_anchors_armed)
     }
 
+    fn pressure_demote_armed(&self) -> bool {
+        self.park
+            .as_ref()
+            .is_some_and(SessionParkStore::pressure_demote_armed)
+    }
+
     fn peek_semantic_anchor_len(&self, prompt: &[u32], limit: usize) -> usize {
         self.park
             .as_ref()

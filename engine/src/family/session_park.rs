@@ -798,6 +798,9 @@ pub(crate) struct SessionParkConfig {
     pub(crate) session_park: bool,
     pub(crate) park_mode: Option<SessionParkMode>,
     pub(crate) semantic_anchors: bool,
+    /// Serve pressure demotion of idle KV to the host tier while parking and semantic anchors
+    /// are off. The store then exists only so admission pressure has somewhere to demote to.
+    pub(crate) pressure_demote: bool,
     pub(crate) max_entries: usize,
     pub(crate) max_anchors_per_lineage: usize,
     pub(crate) gdn_budget_bytes: u64,
@@ -819,6 +822,7 @@ impl Default for SessionParkConfig {
             session_park: false,
             park_mode: None,
             semantic_anchors: false,
+            pressure_demote: true,
             max_entries: DEFAULT_ANCHOR_MAX_ENTRIES,
             max_anchors_per_lineage: DEFAULT_MAX_ANCHORS_PER_LINEAGE,
             gdn_budget_bytes: DEFAULT_GDN_ANCHOR_BUDGET_MIB * 1024 * 1024,
@@ -1854,6 +1858,12 @@ impl SessionParkConfig {
             nvme_max_mib_raw.as_deref(),
             peer,
         )?;
+        let demote_raw = parse_env_opt("FIFI_HONEYCOMB_PRESSURE_DEMOTE")?;
+        cfg.pressure_demote = parse_bool_str(
+            "FIFI_HONEYCOMB_PRESSURE_DEMOTE",
+            demote_raw.as_deref(),
+            true,
+        )?;
         let (nvme_direct_io, _) = resolve_honeycomb_direct_io_decision(
             honeycomb_host_budget_bytes(),
             cfg.nvme_dir.is_some(),
@@ -2013,6 +2023,7 @@ impl SessionParkConfig {
             session_park,
             park_mode: Some(mode),
             semantic_anchors,
+            pressure_demote: true,
             max_entries,
             max_anchors_per_lineage: DEFAULT_MAX_ANCHORS_PER_LINEAGE,
             gdn_budget_bytes,
@@ -2035,14 +2046,29 @@ impl SessionParkConfig {
         self.effective_mode().is_armed() || self.semantic_anchors
     }
 
+    /// True when the store must exist and serve `PostDecode` anchors: parking, semantic
+    /// anchors, or pressure demotion.
+    pub(crate) fn active(&self) -> bool {
+        self.any_armed() || self.pressure_demote
+    }
+
     pub(crate) fn accepts_anchor_kind(&self, kind: AnchorKind) -> bool {
         match kind {
-            AnchorKind::PostDecode => self.any_armed(),
+            AnchorKind::PostDecode => self.active(),
             AnchorKind::Root | AnchorKind::TurnPreThink | AnchorKind::Fork => self.semantic_anchors,
         }
     }
 
     pub(crate) fn validate(&self) -> Result<(), EngError> {
+        self.validate_with(self.any_armed())
+    }
+
+    /// Validates a store that exists only for pressure demotion, so its budgets must hold.
+    pub(crate) fn validate_demotion_only(&self) -> Result<(), EngError> {
+        self.validate_with(true)
+    }
+
+    fn validate_with(&self, budgets_required: bool) -> Result<(), EngError> {
         if self.block_tokens == 0 || !self.block_tokens.is_power_of_two() {
             return Err(bad_request(format!(
                 "block_tokens ({}) must be a positive power of two",
@@ -2066,7 +2092,7 @@ impl SessionParkConfig {
                 self.low_watermark_pct, self.high_watermark_pct
             )));
         }
-        if !self.any_armed() {
+        if !budgets_required {
             return Ok(());
         }
         if self.max_entries == 0 {
@@ -7440,7 +7466,7 @@ impl SessionParkStore {
             }
         }
         let nvme = match &config.nvme_dir {
-            Some(dir) if config.any_armed() => Some(FreelistSpillStore::open_with_direct_io(
+            Some(dir) if config.active() => Some(FreelistSpillStore::open_with_direct_io(
                 dir,
                 full_block_bytes.max(1),
                 config.nvme_max_bytes,
@@ -7452,7 +7478,7 @@ impl SessionParkStore {
         telemetry.set_armed(config.any_armed());
         telemetry.set_policy(config.policy());
         telemetry.set_active_namespace(Some(namespace));
-        let ram_budget = if config.any_armed() {
+        let ram_budget = if config.active() {
             config.park_budget_bytes
         } else {
             0
@@ -7621,7 +7647,7 @@ impl SessionParkStore {
                 q8_kv,
             )?
         };
-        if store.config.any_armed() {
+        if store.config.active() {
             match PingPongStaging::new(ctx, store.config.staging_slot_bytes) {
                 Ok(staging) => store.staging = Some(staging),
                 Err(e @ EngError::BadRequest(_)) => return Err(e),
@@ -7684,6 +7710,11 @@ impl SessionParkStore {
 
     pub(crate) fn semantic_anchors_armed(&self) -> bool {
         self.config.semantic_anchors
+    }
+
+    /// True when the store exists only to demote idle KV under admission pressure.
+    pub(crate) fn pressure_demote_armed(&self) -> bool {
+        self.config.pressure_demote
     }
 
     pub(crate) fn telemetry_arc(&self) -> &Arc<SessionParkTelemetry> {
@@ -7758,7 +7789,7 @@ impl SessionParkStore {
     }
 
     pub(crate) fn longest_match_len(&self, prompt: &[u32], limit: usize) -> usize {
-        if !self.config.any_armed() || prompt.len() < 2 {
+        if !self.config.active() || prompt.len() < 2 {
             return 0;
         }
         let max_len = limit.min(prompt.len() - 1);
@@ -9093,7 +9124,7 @@ impl SessionParkStore {
         limit: usize,
     ) -> Result<Option<AnchorRestorePlan>, EngError> {
         let skip_blocks = self.telemetry.take_restore_skip_blocks().unwrap_or(0);
-        if !self.config.any_armed() || prompt.len() < 2 {
+        if !self.config.active() || prompt.len() < 2 {
             self.record_restore_miss();
             return Ok(None);
         }
@@ -10571,7 +10602,18 @@ impl SessionParkStore {
         let admitted_default = admit_default_park_mode_for_host(default_mode, host_budget);
         let mut cfg = SessionParkConfig::from_env_with_options(admitted_default, true)?;
         if !cfg.any_armed() {
-            return Ok((None, None));
+            if !cfg.pressure_demote {
+                return Ok((None, None));
+            }
+            return Self::demotion_only_step_state_store(
+                ctx,
+                state,
+                header,
+                text_identity,
+                position_encoding,
+                cfg,
+                host_budget,
+            );
         }
         apply_elastic_host_park_budget(&mut cfg, host_budget)?;
         let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
@@ -10593,6 +10635,59 @@ impl SessionParkStore {
             store.attach_shared_disk_budget(Arc::clone(budget));
         }
         Ok((Some(store), shared))
+    }
+
+    /// Builds the store that exists only for pressure demotion, with parking and semantic
+    /// anchors off. It is an admission aid: every failure disables demotion and leaves
+    /// admission as it was, instead of failing startup.
+    fn demotion_only_step_state_store(
+        ctx: &CudaContext,
+        state: &State,
+        header: &GgufHeader,
+        text_identity: &TokenizerIdentity,
+        position_encoding: &PositionEncoding,
+        mut cfg: SessionParkConfig,
+        host_budget: Option<u64>,
+    ) -> Result<OpenedSessionPark, EngError> {
+        let prepared = (|| -> Result<(), EngError> {
+            apply_elastic_host_park_budget(&mut cfg, host_budget)?;
+            // Only an explicit directory opens the disk tier. An unset one would derive a spill
+            // directory from the KV disk cache and create it at startup for every server.
+            let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
+            if let NvmeDirOverride::Explicit(path) = parse_nvme_dir_override(nvme_raw.as_deref()) {
+                cfg.nvme_dir = Some(path);
+            }
+            cfg.validate_demotion_only()?;
+            cfg.apply_env_direct_io_policy(
+                host_budget,
+                crate::kernels::cuda::device_is_integrated().unwrap_or(true),
+                "step_state",
+            )
+        })();
+        if let Err(err) = prepared {
+            eprintln!(
+                "session park: pressure demotion disabled: {}",
+                err.describe()
+            );
+            return Ok((None, None));
+        }
+        match Self::from_step_state_config(
+            ctx,
+            state,
+            header,
+            text_identity,
+            position_encoding,
+            cfg,
+        ) {
+            Ok(store) => Ok((Some(store), None)),
+            Err(err) => {
+                eprintln!(
+                    "session park: pressure demotion disabled: {}",
+                    err.describe()
+                );
+                Ok((None, None))
+            }
+        }
     }
 
     /// Constructs a [`SessionParkStore`] validated against `state`'s uniform single-plane MLA or
@@ -11115,7 +11210,7 @@ impl SessionParkStore {
     ) -> Result<usize, EngError> {
         const RESTORE_WAVE_BLOCKS: usize = 32;
         let total_t0 = Instant::now();
-        if !self.config.any_armed() || prompt.len() < 2 {
+        if !self.config.active() || prompt.len() < 2 {
             let _ = self.telemetry.take_restore_skip_blocks();
             self.record_restore_miss();
             return Ok(0);
@@ -14009,7 +14104,7 @@ impl SessionParkStore {
             single_plane,
             full_block_bytes,
         )?;
-        if store.config.any_armed() {
+        if store.config.active() {
             match PingPongStaging::new(ctx, store.config.staging_slot_bytes) {
                 Ok(staging) => store.staging = Some(staging),
                 Err(e @ EngError::BadRequest(_)) => return Err(e),
