@@ -145,6 +145,8 @@ pub(in crate::family) mod shapes;
 )]
 pub(crate) mod shard;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+// TODO(witness-state-scope): crate scope only for the server-layer witness; revert to
+// pub(in crate::family) when the witness retires.
 pub(crate) mod state;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[allow(
