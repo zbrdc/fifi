@@ -23,3 +23,14 @@ pub const ROW_ADD_F32: Shader = Shader {
     push_constant_bytes: 4,
     workgroup_size: 64,
 };
+
+/// `y = w * x` for a row-major f32 matrix of `rows` by `cols` values.
+pub const DENSE_MATVEC_F32: Shader = Shader {
+    spirv: include_bytes!(concat!(
+        env!("FIFI_VULKAN_SPIRV_DIR"),
+        "/dense_matvec_f32.spv"
+    )),
+    bindings: 3,
+    push_constant_bytes: 8,
+    workgroup_size: 64,
+};

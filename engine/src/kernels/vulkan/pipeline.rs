@@ -8,7 +8,7 @@ use std::io::Cursor;
 use ash::vk;
 
 use super::context::VulkanContext;
-use super::shader::{ROW_ADD_F32, Shader};
+use super::shader::{DENSE_MATVEC_F32, ROW_ADD_F32, Shader};
 use crate::EngError;
 
 /// The operation name of every failure of this module, so a `Backend` error names its stage.
@@ -255,16 +255,19 @@ impl Drop for DescriptorPool {
 pub enum PipelineId {
     /// `out = x + y` over f32 values.
     RowAddF32,
+    /// `y = w * x` for a row-major f32 matrix.
+    DenseMatvecF32,
 }
 
 impl PipelineId {
     /// Every pipeline of a context, in slot order.
-    pub const ALL: [Self; 1] = [Self::RowAddF32];
+    pub const ALL: [Self; 2] = [Self::RowAddF32, Self::DenseMatvecF32];
 
     /// The shader that builds the pipeline.
     pub fn shader(self) -> &'static Shader {
         match self {
             Self::RowAddF32 => &ROW_ADD_F32,
+            Self::DenseMatvecF32 => &DENSE_MATVEC_F32,
         }
     }
 
@@ -272,6 +275,7 @@ impl PipelineId {
     pub(crate) fn index(self) -> usize {
         match self {
             Self::RowAddF32 => 0,
+            Self::DenseMatvecF32 => 1,
         }
     }
 }

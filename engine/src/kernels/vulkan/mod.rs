@@ -11,6 +11,7 @@ pub mod buffer;
 pub mod command;
 pub mod context;
 pub mod elementwise;
+pub mod matvec;
 pub mod pipeline;
 pub mod shader;
 

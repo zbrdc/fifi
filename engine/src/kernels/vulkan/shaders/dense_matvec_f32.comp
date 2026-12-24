@@ -1,0 +1,19 @@
+#version 450
+// y = w * x for a row-major f32 matrix. One invocation sums one row.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) readonly buffer W { float w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform Push { uint rows; uint cols; } push;
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= push.rows) {
+        return;
+    }
+    float sum = 0.0;
+    uint base = row * push.cols;
+    for (uint col = 0; col < push.cols; col++) {
+        sum += w[base + col] * x[col];
+    }
+    y[row] = sum;
+}
