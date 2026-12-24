@@ -782,6 +782,9 @@ pub(crate) enum KvStepRequest {
     ExplicitReference,
     /// An explicit `Int8G32` form.
     ExplicitInt8G32,
+    /// An explicit compiled packed `(K, V)` pair. No receipt exists for any packed pair, so it
+    /// always resolves as `Experimental` and needs the research opt-in.
+    ExplicitPacked(KvPlanePair),
 }
 
 impl KvStepRequest {
@@ -862,7 +865,7 @@ pub(crate) fn step_kv_resolution(
         }
     };
 
-    let candidates = [
+    let mut candidates = vec![
         KvCandidateCapability {
             pair: f16_pair,
             caps: KvCapabilityTriad {
@@ -896,6 +899,38 @@ pub(crate) fn step_kv_resolution(
         KvStepRequest::Automatic => KvPrecisionPolicy::from_preset(KvPrecisionPreset::Balanced),
         KvStepRequest::ExplicitReference => KvPrecisionPolicy::explicit_pinned(f16_pair),
         KvStepRequest::ExplicitInt8G32 => KvPrecisionPolicy::explicit_pinned(q8_pair),
+        KvStepRequest::ExplicitPacked(pair) => {
+            // The compiled packed kernels and the geometry are the technical gate; the
+            // qualification is always Experimental, so the research opt-in decides.
+            let packed_runnable = crate::family::step::is_compiled_packed_kv_pair(pair)
+                && crate::family::step::packed_kv_geometry_ok(
+                    shape.heads_q,
+                    shape.heads_kv,
+                    shape.head_dim,
+                );
+            candidates.push(KvCandidateCapability {
+                pair,
+                caps: KvCapabilityTriad {
+                    can_store: true,
+                    can_convert_and_consume: packed_runnable && device.is_some(),
+                    has_native_arithmetic: true,
+                },
+                qualification: if packed_runnable {
+                    KvQualificationScope::Experimental
+                } else {
+                    KvQualificationScope::Unsupported
+                },
+                bytes_per_position: bytes_per_position(pair)?,
+                perf_rank: 0,
+                quality_rank: 2,
+                unavailable_reason: if packed_runnable {
+                    KvFallbackReason::None
+                } else {
+                    KvFallbackReason::UnsupportedGeometry
+                },
+            });
+            KvPrecisionPolicy::explicit_pinned(pair)
+        }
     };
     let resolution = policy.resolve(&candidates, context_tokens, None, research_opt_in)?;
     if resolution.effective != q8_pair && request == KvStepRequest::Automatic {
@@ -1209,6 +1244,63 @@ mod step_resolution_tests {
             request,
             research,
         )
+    }
+
+    fn resolve_pair(
+        device: Option<&crate::family::execution_identity::DeviceRef>,
+        request: KvStepRequest,
+        research: bool,
+    ) -> Result<KvPrecisionResolution, EngError> {
+        step_kv_resolution(
+            "step.kv_precision",
+            &qwen36_shape(),
+            &identity("qwen35moe"),
+            Some((256, 8)),
+            device,
+            40,
+            4096,
+            request,
+            research,
+        )
+    }
+
+    #[test]
+    fn a_packed_pair_needs_the_research_opt_in() {
+        let device = ampere_device_ref();
+        let pair = KvPlanePair::parse_spec("k8v4_sym").unwrap();
+        let err = resolve_pair(Some(&device), KvStepRequest::ExplicitPacked(pair), false)
+            .expect_err("no receipt names a packed pair");
+        assert!(
+            err.describe().contains("experimental"),
+            "{}",
+            err.describe()
+        );
+        let resolution = resolve_pair(Some(&device), KvStepRequest::ExplicitPacked(pair), true)
+            .expect("the opt-in takes the experimental path");
+        assert_eq!(resolution.effective, pair);
+    }
+
+    #[test]
+    fn a_packed_pair_the_target_cannot_run_is_refused_even_with_the_opt_in() {
+        let pair = KvPlanePair::parse_spec("k8v4_sym").unwrap();
+        assert!(
+            resolve_pair(None, KvStepRequest::ExplicitPacked(pair), true).is_err(),
+            "no authoritative device record: nothing can be said to run here"
+        );
+        let uncompiled = KvPlanePair::asymmetric(
+            KvFormat::INT6_G32,
+            KvFormat::INT5_G32,
+            crate::family::kv_format::KvTransformMeta::NONE,
+        );
+        assert!(
+            resolve_pair(
+                Some(&ampere_device_ref()),
+                KvStepRequest::ExplicitPacked(uncompiled),
+                true
+            )
+            .is_err(),
+            "no compiled kernel implements this pair"
+        );
     }
 
     #[test]

@@ -603,6 +603,15 @@ impl<'a> LoopStep<'a> {
         if pair.k == KvFormat::F16 && pair.v == KvFormat::F16 {
             return Ok(KvStepRequest::ExplicitReference);
         }
+        if crate::family::step::is_packed_kv_pair(pair) {
+            if !crate::family::step::is_compiled_packed_kv_pair(pair) {
+                return Err(EngError::BadRequest(format!(
+                    "FIFI_STEP_KV_FORMAT={} is not implemented by the packed LoopStep attention kernels",
+                    pair.canonical_label()
+                )));
+            }
+            return Ok(KvStepRequest::ExplicitPacked(pair));
+        }
         Err(EngError::BadRequest(format!(
             "FIFI_STEP_KV_FORMAT={} is not supported by the Qwen LoopStep precision policy (supported: f16, q8)",
             pair.canonical_label()
@@ -957,9 +966,22 @@ impl<'a> LoopStep<'a> {
     /// device facts, and a planner that passed none refused every served card-step load under
     /// the explicit form (review finding N1). Callers that hold no context cannot plan here.
     pub(crate) fn kv_bytes_per_cell_for(ctx: &CudaContext, model: &Model) -> Result<u64, EngError> {
-        let spec = Self::plan_spec(model, Self::q8_kv(Some(ctx), model)?)?;
+        let spec = Self::planned_spec(Some(ctx), model)?;
         let pair = spec.resolved_kv_pair()?;
         attend::kv_pair_bytes_per_cell(spec.attend_slots, spec.heads_kv, spec.head_dim, pair)
+    }
+
+    /// The plan spec for this model on this target, carrying the pair the precision policy
+    /// resolved. Admission, the startup reserve and the executor all read the pair from here.
+    pub(crate) fn planned_spec(
+        ctx: Option<&CudaContext>,
+        model: &Model,
+    ) -> Result<StepPlanSpec, EngError> {
+        let resolution = Self::kv_precision_resolution(ctx, model, Self::env_step_kv_request()?)?;
+        Ok(
+            Self::plan_spec(model, Self::q8_from_resolution(&resolution))?
+                .with_precision_resolution(&resolution),
+        )
     }
 
     pub(crate) fn plan_spec(model: &Model, q8: bool) -> Result<StepPlanSpec, EngError> {
@@ -1083,7 +1105,13 @@ impl<'a> LoopStep<'a> {
             exact_sessions,
             expert_store,
             prefill_rows,
-            |q8| StepSpec::from_qwen(model, routing, q8),
+            |q8| {
+                let mut desc = StepSpec::from_qwen(model, routing, q8)?;
+                // The executor reads the pair the policy resolved, not the q8 flag alone, so a
+                // packed request reaches the kernels that implement it.
+                desc.plan_spec = desc.plan_spec.with_precision_resolution(&resolution);
+                Ok(desc)
+            },
         )
     }
 
@@ -2841,5 +2869,47 @@ impl Drop for LoopStep<'_> {
     fn drop(&mut self) {
         // A cancelled or terminated step must not leave an actionable report behind.
         self.accounting.invalidate();
+    }
+}
+
+#[cfg(test)]
+mod kv_request_tests {
+    use super::LoopStep;
+    use crate::family::kv_format::KvPlanePair;
+    use crate::family::kv_format::policy::KvStepRequest;
+
+    #[test]
+    fn a_compiled_packed_pair_becomes_an_explicit_packed_request() {
+        let pair = KvPlanePair::parse_spec("k8v4_sym").unwrap();
+        assert_eq!(
+            LoopStep::step_kv_request_from_raw(Some("k8v4_sym")).unwrap(),
+            KvStepRequest::ExplicitPacked(pair)
+        );
+    }
+
+    #[test]
+    fn an_uncompiled_packed_pair_is_refused() {
+        let err = LoopStep::step_kv_request_from_raw(Some("k:int6-g32,v:int5-g32")).unwrap_err();
+        assert!(
+            err.describe().contains("packed LoopStep attention kernels"),
+            "{}",
+            err.describe()
+        );
+    }
+
+    #[test]
+    fn the_legacy_forms_keep_their_requests() {
+        assert_eq!(
+            LoopStep::step_kv_request_from_raw(None).unwrap(),
+            KvStepRequest::Automatic
+        );
+        assert_eq!(
+            LoopStep::step_kv_request_from_raw(Some("q8")).unwrap(),
+            KvStepRequest::ExplicitInt8G32
+        );
+        assert_eq!(
+            LoopStep::step_kv_request_from_raw(Some("f16")).unwrap(),
+            KvStepRequest::ExplicitReference
+        );
     }
 }

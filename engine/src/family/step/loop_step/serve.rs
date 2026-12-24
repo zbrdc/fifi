@@ -103,7 +103,7 @@ pub(crate) fn load_card_step(
         let dense = dense_tensors(&model_layers, Some("output.weight"));
         let target_kv = requested.unwrap_or_else(|| geometry.piece_rows.max(2048));
         let kv_per_cell = LoopStep::kv_bytes_per_cell_for(ctx.as_ref(), &model)?;
-        let plan_spec = LoopStep::plan_spec(&model, LoopStep::q8_kv(Some(ctx.as_ref()), &model)?)?;
+        let plan_spec = LoopStep::planned_spec(Some(ctx.as_ref()), &model)?;
         let reserve = crate::family::step::dormant_exec::dormant_startup_gpu_reserve_bytes(
             &plan_spec,
             keep_with_table,
