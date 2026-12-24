@@ -747,7 +747,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), EngError> {
                     "Each question is one whole-sequence pass; the answer shape is the vendor's."
                 );
                 println!(
-                    "The trunk runs on the host by default; --device cuda puts it on a CUDA device."
+                    "The trunk runs on the host by default; --device cuda or FIFI_SENSENOVA_DECISION_CUDA=1 puts it on a CUDA device."
                 );
                 return Ok(());
             }
@@ -1255,7 +1255,8 @@ mod tests {
     }
 
     /// The readout row of the device trunk against the host trunk on the same prompt: every
-    /// lane within 2^-10 of the row's largest magnitude (measured 1.1e-4 on an RTX 3090).
+    /// lane difference at most 2^-10 of the row's largest magnitude. Measured: the worst lane
+    /// differs by 2.85e-2, which is 1.12e-4 of 254.3, on an RTX 3090 (`dense_gemv` in TF32).
     #[cfg(feature = "native-cuda")]
     #[test]
     #[ignore = "needs SENSENOVA_DECISION_GGUF, the released checkpoint, and a CUDA device"]
