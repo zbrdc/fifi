@@ -298,6 +298,18 @@ fn direct_matrix_and_embedding_refuse_before_read_or_allocation() {
     assert!(!crate::family::step::tail::embedding_fits(&ctx, 34, 0).unwrap());
     let result = ctx.upload_matrix(q, CHUNK_LIMIT, &mut |_, _| panic!("read before admission"));
     assert!(matches!(result, Err(EngError::MemoryPlan(_))));
+    for (bytes, width) in [(0, 2), (16, 0), (15, 4)] {
+        let result = ctx.upload_weight_blocks("bad", bytes, width, 5, &mut |_, _| {
+            panic!("read malformed tensor")
+        });
+        assert!(matches!(result, Err(EngError::Checkpoint(_))));
+    }
+    for width in [2, 4] {
+        let result = ctx.upload_weight_blocks("dense", 64, width, 5, &mut |_, _| {
+            panic!("read before admission")
+        });
+        assert!(matches!(result, Err(EngError::MemoryPlan(_))));
+    }
     for (kind, len) in [(GgufType::Q80, 34), (GgufType::F32, 128)] {
         let table = EmbedTable::upload(&ctx, q.name, (kind, 1, q.k), &vec![0; len]);
         assert!(matches!(table, Err(EngError::MemoryPlan(_))));
@@ -370,6 +382,21 @@ fn direct_tables_keep_one_charge_through_last_reader_and_failed_upload() {
         n_rows: 1,
         source_len: 34,
     };
+    // A non-aligned limit must not split a dense scalar or over-read the tail.
+    let mut chunks = Vec::new();
+    let streamed = ctx
+        .upload_weight_blocks("dense", 14, 2, 7, &mut |at, dst| {
+            chunks.push((at, dst.len()));
+            dst.fill(at as u8);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(chunks, [(0, 6), (6, 6), (12, 2)]);
+    let mut actual = [0; 14];
+    ctx.download(&streamed, &mut actual).unwrap();
+    assert_eq!(actual, [0, 0, 0, 0, 0, 0, 6, 6, 6, 6, 6, 6, 12, 12]);
+    drop(streamed);
+    assert_eq!(dense(), baseline);
     let err = ctx.upload_matrix(q, 1, &mut |_, _| Err(EngError::Checkpoint("read".into())));
     assert!(matches!(err, Err(EngError::Checkpoint(_))));
     assert_eq!(ledger.domain_headroom(DiscreteDevice), 256);

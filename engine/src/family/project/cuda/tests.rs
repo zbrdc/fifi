@@ -1718,9 +1718,6 @@ fn shared_embedding_preserves_checkpoint_bytes_and_returns_credit() {
     if !device_present("shared_embedding_preserves_checkpoint_bytes_and_returns_credit") {
         return;
     }
-    let bytes = marked_q80_payload(N_ROWS * (K / 32));
-    let entry = weight_entry("w", GgufType::Q80, (N_ROWS, K), bytes.clone());
-    let (_dir, file) = open_fixture(&[entry]);
     let ctx = CudaContext::new().unwrap();
     let ledger = ctx.backing_ledger().unwrap();
     let opted_in = crate::kernels::vmm_core::VmmSwitchConfig::from_env().unwrap();
@@ -1734,18 +1731,31 @@ fn shared_embedding_preserves_checkpoint_bytes_and_returns_credit() {
             .map(|l| l.domain_headroom(l.canonical_device_domain()))
     };
     let before = headroom();
-    let table = device_table(&ctx, &file, "w", (N_ROWS, K)).unwrap();
-    let Some(EmbedTable::Native(weight)) = table else {
-        panic!("expected a resident native embedding");
-    };
-    if let Some(free) = before {
-        assert_eq!(headroom(), Some(free - bytes.len() as u64));
+    for kind in [GgufType::Q80, GgufType::F16, GgufType::Bf16, GgufType::F32] {
+        let bytes = if kind == GgufType::Q80 {
+            marked_q80_payload(N_ROWS * (K / 32))
+        } else {
+            plain_float_fixture_bytes(kind, N_ROWS, K, 1).0
+        };
+        let entry = weight_entry("w", kind, (N_ROWS, K), bytes.clone());
+        let (_dir, file) = open_any_type_fixture(&[entry]);
+        let embedding = device_table(&ctx, &file, "w", (N_ROWS, K))
+            .unwrap()
+            .unwrap();
+        let buffer = match &embedding {
+            EmbedTable::Native(weight) if kind == GgufType::Q80 => weight.buffer(),
+            EmbedTable::Dense { table, ty, .. } if Some(*ty) == EmbedTable::dense(kind) => table,
+            _ => panic!("wrong embedding encoding for {kind:?}"),
+        };
+        if let Some(free) = before {
+            assert_eq!(headroom(), Some(free - bytes.len() as u64));
+        }
+        let mut actual = vec![0; bytes.len()];
+        ctx.download(buffer, &mut actual).unwrap();
+        assert_eq!(actual, bytes);
+        drop(embedding);
+        assert_eq!(headroom(), before);
     }
-    let mut actual = vec![0; bytes.len()];
-    ctx.download(weight.buffer(), &mut actual).unwrap();
-    assert_eq!(actual, bytes);
-    drop(weight);
-    assert_eq!(headroom(), before);
 }
 
 #[test]

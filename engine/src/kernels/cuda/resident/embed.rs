@@ -390,7 +390,7 @@ pub(crate) enum EmbedTable {
 }
 
 impl EmbedTable {
-    fn dense(kind: GgufType) -> Option<DenseEmbed> {
+    pub(crate) fn dense(kind: GgufType) -> Option<DenseEmbed> {
         match kind {
             GgufType::Bf16 => Some(DenseEmbed::Bf16),
             GgufType::F16 => Some(DenseEmbed::F16),

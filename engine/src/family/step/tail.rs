@@ -99,9 +99,21 @@ pub(crate) fn device_table_with_reserve(
             eprintln!("streamed native embedding: {name} {rows}x{k} {len} bytes");
             return Ok(Some(EmbedTable::Native(weight)));
         }
+    } else if let Some(ty) = EmbedTable::dense(kind)
+        && ctx.backing_ledger()?.is_some()
+    {
+        // Dense views may include trailing padding. Copy the stored extent,
+        // not a reconstructed rows * k prefix, just as the bulk path does.
+        let table = ctx.upload_weight_blocks(
+            name,
+            len,
+            ty.width(),
+            crate::kernels::CHUNK_LIMIT,
+            &mut |at, dst| file.read_range(name, at as u64, dst),
+        )?;
+        return Ok(Some(EmbedTable::Dense { table, ty, rows, k }));
     }
-    let mut bytes = crate::alloc_zeroed_bytes(name, len)?;
-    file.read_range(name, 0, &mut bytes)?;
+    let (_, bytes) = file.read_tensor(name)?;
     EmbedTable::upload(ctx, name, (kind, rows, k), &bytes).map(Some)
 }
 

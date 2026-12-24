@@ -6,8 +6,8 @@
 //! `matvec_expert`) and the native embedding gather read them there.
 //!
 //! A chunk holds as many rows as fit `chunk_limit` bytes and at least one row. Thus a row wider
-//! than the limit is its own chunk, and the last chunk may be short. Host memory stays at one
-//! chunk. Rows
+//! than the limit is its own chunk, and the last chunk may be short. Staging uses the shared ring
+//! or one pageable chunk. Rows
 //! may be ANY count from one up. The 8-row group rule is a tile rule, not a property of the file.
 //! The fp16 scale scans of the tiled path do not apply because a native block keeps its exact
 //! scales. Those scans exist for tile dequantisation, so `upload_native` runs none. A failed read
@@ -113,6 +113,7 @@ pub(crate) struct NativeWeight {
 #[derive(Clone, Copy)]
 struct RowChunkPlan {
     rows: usize,
+    row_bytes: usize,
     per_chunk: usize,
 }
 
@@ -120,8 +121,13 @@ impl RowChunkPlan {
     fn new(rows: usize, row_bytes: usize, chunk_limit: usize) -> Self {
         Self {
             rows,
+            row_bytes,
             per_chunk: (chunk_limit / row_bytes).clamp(1, rows),
         }
+    }
+
+    fn chunk_bytes(self) -> usize {
+        self.per_chunk * self.row_bytes
     }
 
     /// Rows of the chunk that starts at row `first` (at least one).
@@ -245,7 +251,7 @@ impl CudaContext {
     }
 
     pub(crate) fn native_slot_bytes(rows: usize, row_bytes: usize, limit: usize) -> usize {
-        RowChunkPlan::new(rows, row_bytes, limit).per_chunk * row_bytes
+        RowChunkPlan::new(rows, row_bytes, limit).chunk_bytes()
     }
 
     pub(crate) fn check_worker_upload(&self) -> Result<(), EngError> {
@@ -309,7 +315,7 @@ impl CudaContext {
         }
         let plan = RowChunkPlan::new(bytes, 1, limit);
         let buffer = self.alloc(bytes)?;
-        if !self.upload_through_ring(&buffer, &plan, 1, plan.per_chunk, read)? {
+        if !self.upload_through_ring(&buffer, plan, read)? {
             return Err(EngError::MemoryPlan("missing worker upload ring".into()));
         }
         Ok(buffer)
@@ -385,15 +391,14 @@ impl CudaContext {
     fn upload_through_ring(
         &self,
         buffer: &DeviceBuffer,
-        plan: &RowChunkPlan,
-        row_bytes: usize,
-        chunk_bytes: usize,
+        plan: RowChunkPlan,
         read: BlockReader<'_>,
     ) -> Result<bool, EngError> {
+        let row_bytes = plan.row_bytes;
         let total_bytes = plan.rows.checked_mul(row_bytes).ok_or_else(|| {
             EngError::BadRequest("native upload ring byte length overflows usize".into())
         })?;
-        let uploaded = self.with_upload_ring(chunk_bytes, |ring| {
+        let uploaded = self.with_upload_ring(plan.chunk_bytes(), |ring| {
             let vmm_lease = match buffer.vmm() {
                 Some(vmm) => Some(vmm.acquire_lease(0..total_bytes, vmm.backing_generation())?),
                 None => None,
@@ -506,23 +511,46 @@ impl CudaContext {
     ) -> Result<NativeWeight, EngError> {
         self.ensure_usable()?;
         let quant = checked_native(tensor)?;
-        let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(self))?;
-        let mut credit = self.fixed_credit(
-            ResourceCategory::DenseWeights,
+        let buffer = self.upload_weight_blocks(
+            tensor.name,
             tensor.source_len,
-            worker.as_ref(),
+            tensor.source_len / tensor.n_rows,
+            chunk_limit,
+            read,
         )?;
-        let mut upload = || self.upload_native_blocks(tensor, quant, chunk_limit, read);
-        let mut weight = if let Some(ledger) = worker {
-            let rows = tensor.n_rows;
-            let slot = Self::native_slot_bytes(rows, tensor.source_len / rows, chunk_limit);
+        NativeWeight::from_buffer(buffer, quant, tensor.k, tensor.n_rows, None)
+    }
+
+    /// Stream a standalone weight in its final encoding. A block is a native
+    /// row or one dense scalar. Reserve the destination and worker slots before reading.
+    pub(crate) fn upload_weight_blocks(
+        &self,
+        name: &str,
+        bytes: usize,
+        block_bytes: usize,
+        chunk_limit: usize,
+        read: BlockReader<'_>,
+    ) -> Result<DeviceBuffer, EngError> {
+        self.ensure_usable()?;
+        if block_bytes == 0 || bytes == 0 || !bytes.is_multiple_of(block_bytes) {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {name} cannot form whole {block_bytes}-byte blocks from {bytes} bytes"
+            )));
+        }
+        let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(self))?;
+        let mut credit =
+            self.fixed_credit(ResourceCategory::DenseWeights, bytes, worker.as_ref())?;
+        let plan = RowChunkPlan::new(bytes / block_bytes, block_bytes, chunk_limit);
+        let mut upload = || self.upload_blocks(name, bytes, plan, read);
+        let mut buffer = if let Some(ledger) = worker {
+            let slot = plan.chunk_bytes();
             let slots = WorkerBacking::upload_slots(&ledger, slot)?;
             self.with_worker_upload(slots, slot, upload)?.0
         } else {
             upload()?
         };
-        weight.buffer.commit_weight(&mut credit)?;
-        Ok(weight)
+        buffer.commit_weight(&mut credit)?;
+        Ok(buffer)
     }
 
     pub(crate) fn upload_matrix_bytes(
@@ -617,43 +645,37 @@ impl CudaContext {
     ) -> Result<NativeWeight, EngError> {
         self.ensure_usable()?;
         super::graph::ensure_closed("a native upload")?;
-        self.upload_native_blocks(tensor, checked_native(tensor)?, chunk_limit, read)
+        let quant = checked_native(tensor)?;
+        let rows = tensor.n_rows;
+        let plan = RowChunkPlan::new(rows, tensor.source_len / rows, chunk_limit);
+        let buffer = self.upload_blocks(tensor.name, tensor.source_len, plan, read)?;
+        NativeWeight::from_buffer(buffer, quant, tensor.k, rows, None)
     }
 
-    fn upload_native_blocks(
+    fn upload_blocks(
         &self,
-        tensor: QuantTensor<'_>,
-        quant: QuantType,
-        chunk_limit: usize,
+        name: &str,
+        bytes: usize,
+        plan: RowChunkPlan,
         read: BlockReader<'_>,
-    ) -> Result<NativeWeight, EngError> {
-        let name = tensor.name;
-        // Unreachable in practice (`checked_native` proved k on the block grid), still a
-        // typed error: the load path never panics.
-        let row_bytes = quant.weight_bytes(1, tensor.k).ok_or_else(|| {
-            EngError::Checkpoint(format!(
-                "tensor {name} has {} values, which the native block grid cannot hold",
-                tensor.k
-            ))
-        })?;
+    ) -> Result<DeviceBuffer, EngError> {
+        let row_bytes = plan.row_bytes;
         let profile = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
-        let plan = RowChunkPlan::new(tensor.n_rows, row_bytes, chunk_limit);
         let t_alloc = profile.then(std::time::Instant::now);
-        let buffer = self.alloc(tensor.source_len)?;
+        let buffer = self.alloc(bytes)?;
         if let Some(t_alloc) = t_alloc {
             let mut p = self.native_upload_profile.get();
             p.tensors += 1;
-            p.bytes = p.bytes.saturating_add(tensor.source_len as u64);
+            p.bytes = p.bytes.saturating_add(bytes as u64);
             p.alloc_ns = p
                 .alloc_ns
                 .saturating_add(t_alloc.elapsed().as_nanos() as u64);
             self.native_upload_profile.set(p);
         }
         let raw = self.owned(&buffer)?;
-        let chunk_bytes = plan.per_chunk * row_bytes;
-        if !self.upload_through_ring(&buffer, &plan, row_bytes, chunk_bytes, read)? {
+        if !self.upload_through_ring(&buffer, plan, read)? {
             // No page-locked memory to be had: the chunks go through one pageable buffer.
-            let mut source = host_source(name, chunk_bytes)?;
+            let mut source = host_source(name, plan.chunk_bytes())?;
             for first in (0..plan.rows).step_by(plan.per_chunk) {
                 let part = &mut source[..plan.count_of(first) * row_bytes];
                 read(first * row_bytes, part)?;
@@ -661,7 +683,7 @@ impl CudaContext {
                 super::host_write(&buffer, raw, first * row_bytes, part)?;
             }
         }
-        NativeWeight::from_buffer(buffer, quant, tensor.k, tensor.n_rows, None)
+        Ok(buffer)
     }
 
     /// Uploads a native quantized weight tensor into an elastic stock-driver CUDA VMM buffer bound
@@ -693,9 +715,8 @@ impl CudaContext {
         vmm.map_chunks(0..chunk_count, 0, &|| false)?;
         sync_vmm_occupied_bytes(&mut vmm, tensor.source_len)?;
         let buffer = DeviceBuffer::from_vmm(vmm);
-        let chunk_bytes = plan.per_chunk * row_bytes;
-        if !self.upload_through_ring(&buffer, &plan, row_bytes, chunk_bytes, read)? {
-            let mut source = host_source(name, chunk_bytes)?;
+        if !self.upload_through_ring(&buffer, plan, read)? {
+            let mut source = host_source(name, plan.chunk_bytes())?;
             let stream = self.stream()?;
             for first in (0..plan.rows).step_by(plan.per_chunk) {
                 let part = &mut source[..plan.count_of(first) * row_bytes];
