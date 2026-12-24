@@ -6,28 +6,16 @@
 //! rebuilt from a verified read. The policy (at what time to write, how long a stop may wait, how a
 //! damaged entry falls back) is the tier's.
 use super::resident::bolt::BoltSnapshot;
+use super::serve::{BOLT_CONTRACT as CONTRACT, BOLT_LAYOUT_TAG as LAYOUT_TAG};
+#[cfg(test)]
+use crate::family::kv_disk::FamilyContract;
 use crate::{
     EngError,
-    family::kv_disk::{FamilyContract, LoadIdentity, SnapshotView, VecFamily},
+    family::kv_disk::{LoadIdentity, SnapshotView, VecFamily},
 };
 
 /// What the shared tier calls this engine in its log lines.
 pub(super) const TIER_LABEL: &str = "gemma4 bolt";
-
-/// Names the layout of a snapshot's bytes. Bump it for a `BoltSnapshot` that stores them
-/// differently. Version 2 keeps only the last window of each sliding layer, in position order. An
-/// entry of version 1 holds every position of every layer and must never be read as one.
-const LAYOUT_TAG: &str = "bolt-kv8-snapshot-v2";
-
-/// What a Bolt single-card CUDA load fixes about the entries it writes.
-const CONTRACT: FamilyContract = FamilyContract {
-    adapter: "gemma4.bolt",
-    backend: "cuda.single-card",
-    snapshot_schema: "gemma4.bolt.kv8-cells.v2",
-    payload_abi: "kv8-planes-by-physical-layer.v1",
-    position_policy: "absolute-rope-from-zero",
-    render_mode: "chat",
-};
 
 /// The layout of an entry: one object per physical layer, each the layer's part of the snapshot.
 /// The objects sit back to back in the order the snapshot stores them.

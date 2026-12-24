@@ -286,6 +286,14 @@ impl ExecutorOps for Probe {
         Some(format!("probe-{}", self.arm.name()))
     }
 
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        self.note(|| "numerical_terms".to_string());
+        Some(crate::family::execution_identity::NumericalTerms {
+            weights: Some(format!("probe-{}", self.arm.name())),
+            ..Default::default()
+        })
+    }
+
     fn state_positions(&self, st: &DecodeSession) -> Option<(usize, Option<u32>)> {
         self.note(|| "state_positions".to_string());
         Some((st.history().len(), Some(self.arm.tag())))
@@ -713,6 +721,7 @@ enum Query {
     EnforcesOutputConstraints,
     SupportsScore,
     ResidencyDegradation,
+    NumericalTerms,
     StatePositions,
     PrefillPiece,
     PrefillBankReport,
@@ -740,13 +749,14 @@ enum Query {
     CoalesceQualifiedDefault,
 }
 
-const QUERY_COUNT: usize = 28;
+const QUERY_COUNT: usize = 29;
 
 impl Query {
     const ALL: [Query; QUERY_COUNT] = [
         Query::EnforcesOutputConstraints,
         Query::SupportsScore,
         Query::ResidencyDegradation,
+        Query::NumericalTerms,
         Query::StatePositions,
         Query::PrefillPiece,
         Query::PrefillBankReport,
@@ -783,6 +793,7 @@ impl Query {
             Query::EnforcesOutputConstraints => "enforces_output_constraints",
             Query::SupportsScore => "supports_score",
             Query::ResidencyDegradation => "residency_degradation",
+            Query::NumericalTerms => "numerical_terms",
             Query::StatePositions => "state_positions",
             Query::PrefillPiece => "prefill_piece",
             Query::PrefillBankReport => "prefill_bank_report",
@@ -1120,6 +1131,15 @@ impl RefState {
                     Query::ResidencyDegradation => {
                         format!("Some({:?})", format!("probe-{}", arm.name()))
                     }
+                    Query::NumericalTerms => {
+                        format!(
+                            "Some({:?})",
+                            crate::family::execution_identity::NumericalTerms {
+                                weights: Some(format!("probe-{}", arm.name())),
+                                ..Default::default()
+                            }
+                        )
+                    }
                     Query::StatePositions => {
                         format!("Some(({}, Some({tag})))", self.history.len())
                     }
@@ -1352,6 +1372,7 @@ impl<F: ExecutorOps<Session = DecodeSession>> SequenceModel for ForwardWorld<F> 
                     }
                     Query::SupportsScore => ask!(f, d, supports_score),
                     Query::ResidencyDegradation => ask!(f, d, residency_degradation),
+                    Query::NumericalTerms => ask!(f, d, numerical_terms),
                     Query::StatePositions => (
                         format!("{:?}", f.state_positions(session)),
                         format!("{:?}", d.state_positions(twin_session)),
@@ -1709,7 +1730,7 @@ fn extended_forwarding_campaign_is_opt_in() {
 fn fixed_seed_replay_reproduces_operation_digest() {
     let outcome = run_campaign_with_seed("executor_forwarding.bounded", 256, 1);
     assert_eq!(
-        outcome.digest, "0511cb9a5c473961eef0ee4edfa1f3888462cd905d181c3a4027fc986f206359",
+        outcome.digest, "0b9380bff71db62d0b10576ee2b28ddb19a49c9118332974088be6e04f4e3dca",
         "a fixed seed must reproduce the exact generated operation-sequence digest"
     );
 }
@@ -1728,8 +1749,8 @@ fn rotating_seed_exploration_is_opt_in() {
 }
 
 /// The methods of the contract `EitherExecutor` forwards. `history` is compared after every
-/// operation. The other 45 are the 17 mutating operations and the 28 questions above.
-const FORWARDED: usize = 46;
+/// operation.
+const FORWARDED: usize = 47;
 
 /// The methods of the contract `EitherExecutor` does not forward: the wrapper answers the
 /// trait default for them whatever the running arm overrides.
@@ -1875,8 +1896,8 @@ fn every_forwarded_method_reaches_its_arm() {
 fn the_methods_the_forwarder_does_not_forward_are_pinned() {
     assert_eq!(
         FORWARDED + NOT_FORWARDED.len(),
-        71,
-        "the contract's five required and sixty-six default methods"
+        72,
+        "the ExecutorOps contract including default methods"
     );
     for which in Query::ALL {
         assert!(

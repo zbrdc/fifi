@@ -616,6 +616,34 @@ impl YarnPolicy {
         self.inv_freqs().into_iter().map(|v| v as f32).collect()
     }
 
+    /// Canonical SHA-256 digest of a rotary configuration and optional YaRN policy (including
+    /// its uploaded `f32` inverse-frequency table and attention scale).
+    #[cfg(any(test, feature = "native-cuda"))]
+    pub(crate) fn rope_digest(
+        rotary_dim: usize,
+        theta: f32,
+        head_dim: usize,
+        yarn: Option<&Self>,
+    ) -> [u8; 32] {
+        let mut h = crate::digest::FastSha256::new();
+        h.update(b"fifi-rope-yarn-v1\0");
+        h.update(&(rotary_dim as u64).to_le_bytes());
+        h.update(&theta.to_bits().to_le_bytes());
+        match yarn {
+            None => h.update(&[0u8]),
+            Some(policy) => {
+                h.update(&[1u8]);
+                h.update(&policy.attn_scale(head_dim).to_bits().to_le_bytes());
+                let freqs = policy.inv_freqs_f32();
+                h.update(&(freqs.len() as u64).to_le_bytes());
+                for freq in freqs {
+                    h.update(&freq.to_bits().to_le_bytes());
+                }
+            }
+        }
+        h.finalize()
+    }
+
     /// Verifies that a candidate inverse-frequency table matches [`Self::inv_freqs`] within
     /// `abs_tol` on every pair. Detects inverted, shifted, or mis-scaled ramps loudly.
     pub(crate) fn verify_inv_freqs(&self, candidate: &[f64], abs_tol: f64) -> Result<(), EngError> {
@@ -1655,6 +1683,21 @@ mod tests {
         let bad_json = hf_config_override_allowed(b"{not-json", "qwen4exp", true)
             .expect_err("invalid config.json must fail when override active");
         assert!(matches!(bad_json, EngError::Checkpoint(_)), "{bad_json:?}");
+    }
+
+    #[test]
+    fn rope_digest_tracks_base_params_and_yarn_policy() {
+        let none = YarnPolicy::rope_digest(64, 1_000_000.0, 256, None);
+        assert_eq!(none, YarnPolicy::rope_digest(64, 1_000_000.0, 256, None));
+        assert_ne!(none, YarnPolicy::rope_digest(32, 1_000_000.0, 256, None));
+        assert_ne!(none, YarnPolicy::rope_digest(64, 500_000.0, 256, None));
+        let unscaled = YarnPolicy::unscaled("qwen35moe", 64, 1_000_000.0, 262_144).unwrap();
+        let scaled =
+            YarnPolicy::yarn("qwen35moe", 64, 1_000_000.0, 2.0, 262_144, 32.0, 1.0, 1.0).unwrap();
+        let d_unscaled = YarnPolicy::rope_digest(64, 1_000_000.0, 256, Some(&unscaled));
+        let d_scaled = YarnPolicy::rope_digest(64, 1_000_000.0, 256, Some(&scaled));
+        assert_ne!(none, d_unscaled);
+        assert_ne!(d_unscaled, d_scaled);
     }
 }
 

@@ -190,6 +190,10 @@ impl TokenStepper for QwenResidentStep<'_> {
     fn on_turn_end(&mut self, _aborted: bool) {
         self.publish_accounting_if_dirty();
     }
+
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        QwenResidentStep::numerical_terms(self)
+    }
 }
 
 impl ExecutorOps for QwenResidentStep<'_> {
@@ -211,6 +215,10 @@ impl ExecutorOps for QwenResidentStep<'_> {
 
     fn kv_transform(&self) -> KvTransformMeta {
         self.state.kv_transform()
+    }
+
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        TokenStepper::numerical_terms(self)
     }
 
     fn prefix_limits(&self) -> StoreLimits {

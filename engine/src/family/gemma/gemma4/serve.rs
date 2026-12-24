@@ -72,6 +72,24 @@ pub(crate) fn bolt_geometry(model_path: &Path) -> Result<(), EngError> {
     bolt_files(model_path).map(|_| ())
 }
 
+#[cfg(any(test, feature = "native-cuda"))]
+/// Names the layout of a Bolt snapshot's bytes: bump it when `BoltSnapshot` stores them differently.
+/// Version 2 keeps only the last window of each sliding layer, in position order; an entry of
+/// version 1 holds every position of every layer and must never be read as one.
+pub(super) const BOLT_LAYOUT_TAG: &str = "bolt-kv8-snapshot-v2";
+
+#[cfg(any(test, feature = "native-cuda"))]
+/// What a Bolt single-card CUDA load fixes about the entries it writes.
+pub(super) const BOLT_CONTRACT: crate::family::kv_disk::FamilyContract =
+    crate::family::kv_disk::FamilyContract {
+        adapter: "gemma4.bolt",
+        backend: "cuda.single-card",
+        snapshot_schema: "gemma4.bolt.kv8-cells.v2",
+        payload_abi: "kv8-planes-by-physical-layer.v1",
+        position_policy: "absolute-rope-from-zero",
+        render_mode: "chat",
+    };
+
 #[cfg(feature = "native-cuda")]
 fn bad(message: &str) -> EngError {
     EngError::BadRequest(format!("gemma4 serve: {message}"))
@@ -79,6 +97,7 @@ fn bad(message: &str) -> EngError {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use crate::family::gguf_select::candidates;
 
     fn scratch(tag: &str) -> std::path::PathBuf {
@@ -99,6 +118,66 @@ mod tests {
         assert_eq!(files[0].path, dir.join("other.gguf"));
         assert_eq!(files[1].path, dir.join("bolt.gguf"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bolt_numerical_terms_bind_weights_layout_splits_and_switches() {
+        use crate::family::execution_identity::{
+            EngineNumericalIdentity, SplitKvLoadSpec, split_kv_load_terms,
+        };
+        let kv_fmt = crate::family::kv_format::KvFormat::INT8_G32.canonical_name();
+        let digest = |w: &str, layers: &[usize], splits, flags: &[(&str, bool)]| {
+            let spec = SplitKvLoadSpec {
+                digest_tag: "bolt-kv-v1",
+                path_prefix: "bolt-kv8",
+                layout_tag: BOLT_LAYOUT_TAG,
+                contract: &BOLT_CONTRACT,
+                layer_bytes: layers,
+                kv_format: &kv_fmt,
+                kv_transform: "none",
+                attention_splits: splits,
+                attn_split_max: 32,
+            };
+            let terms = split_kv_load_terms(w.into(), &spec, flags).expect("non-empty weights");
+            assert!(terms.recurrence.is_none());
+            EngineNumericalIdentity::new(terms).digest
+        };
+        let base_flags = [
+            ("wide_prefill", true),
+            ("dense_chunk_gemm", true),
+            ("fp_tc", false),
+            ("codebook_prefill", false),
+            ("sub256_prefill", true),
+        ];
+        assert!(
+            split_kv_load_terms(
+                String::new(),
+                &SplitKvLoadSpec {
+                    digest_tag: "bolt-kv-v1",
+                    path_prefix: "bolt-kv8",
+                    layout_tag: BOLT_LAYOUT_TAG,
+                    contract: &BOLT_CONTRACT,
+                    layer_bytes: &[8, 16],
+                    kv_format: &kv_fmt,
+                    kv_transform: "none",
+                    attention_splits: Some(32),
+                    attn_split_max: 32,
+                },
+                &base_flags,
+            )
+            .is_none()
+        );
+        let base = digest("w1", &[8, 16], Some(32), &base_flags);
+        assert_eq!(base, digest("w1", &[8, 16], Some(32), &base_flags));
+        assert_ne!(base, digest("w2", &[8, 16], Some(32), &base_flags));
+        assert_ne!(base, digest("w1", &[8, 24], Some(32), &base_flags));
+        assert_ne!(base, digest("w1", &[8, 16], None, &base_flags));
+        assert_ne!(base, digest("w1", &[8, 16], Some(8), &base_flags));
+        for idx in 0..base_flags.len() {
+            let mut changed = base_flags;
+            changed[idx].1 = !changed[idx].1;
+            assert_ne!(base, digest("w1", &[8, 16], Some(32), &changed));
+        }
     }
 }
 
@@ -658,6 +737,46 @@ mod device {
 
         fn kv_dtype_label(&self) -> Option<String> {
             Some(crate::family::kv_format::KvFormat::INT8_G32.canonical_name())
+        }
+
+        fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+            use crate::family::execution_identity::{SplitKvLoadSpec, split_kv_load_terms};
+            use crate::kernels::cuda::{prefill::gemm_q, resident::dense_gemv};
+            let layers = self
+                .model
+                .snapshot_layer_bytes(2 * NEMOTRON_BOLT_E4B.sliding_window as usize);
+            let splits = self
+                .model
+                .scratch
+                .attn_part
+                .is_some()
+                .then(|| self.model.attn_splits());
+            let fmt = crate::family::kv_format::KvFormat::INT8_G32.canonical_name();
+            let spec = SplitKvLoadSpec {
+                digest_tag: "bolt-kv-v1",
+                path_prefix: "bolt-kv8",
+                layout_tag: super::BOLT_LAYOUT_TAG,
+                contract: &super::BOLT_CONTRACT,
+                layer_bytes: &layers,
+                kv_format: &fmt,
+                kv_transform: "none",
+                attention_splits: splits,
+                attn_split_max: bolt::ATTN_SPLIT_MAX,
+            };
+            split_kv_load_terms(
+                self.model.weights_identity.clone(),
+                &spec,
+                &[
+                    ("wide_prefill", self.model.wide_prefill_active()),
+                    ("dense_chunk_gemm", self.model.gemm_active()),
+                    ("fp_tc", dense_gemv::fp_tc_enabled()),
+                    ("codebook_prefill", gemm_q::codebook_prefill_enabled()),
+                    (
+                        "sub256_prefill",
+                        gemm_q::sub256_prefill_enabled(&self.model.ctx),
+                    ),
+                ],
+            )
         }
 
         fn coalesce_qualified_default(&self) -> bool {

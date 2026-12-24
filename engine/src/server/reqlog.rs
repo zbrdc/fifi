@@ -779,6 +779,7 @@ pub(crate) struct RequestLog {
     /// reply pump).
     started: Option<Instant>,
     engine: Option<String>,
+    admitted_engine: Option<Box<execution_identity::EngineReceipt>>,
     session: Option<String>,
     started_at_ms: u64,
     first_batch: Option<(Instant, u32)>,
@@ -842,6 +843,7 @@ impl RequestLog {
             admitted: None,
             started: None,
             engine: None,
+            admitted_engine: None,
             session: None,
             started_at_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -902,6 +904,27 @@ impl RequestLog {
     pub(crate) fn admit(&mut self) {
         self.admitted = Some((self.clock)());
         self.push_active();
+    }
+
+    /// A cache hit has a route and timing but no admitting worker. Only
+    /// successful submissions reach here. Never retain a handle in the log.
+    pub(crate) fn admit_on(&mut self, handle: &crate::sched::worker::EngineHandle) {
+        self.admit();
+        if let Some(instance) = handle.instance()
+            && execution_identity::process_identity().is_some()
+        {
+            self.admitted_engine = Some(Box::new(execution_identity::EngineReceipt {
+                configured_id: instance.configured_id.clone(),
+                instance_id: instance.instance_id.clone(),
+                numerical_digest: handle.numerical_digest().map(str::to_owned),
+                residency: handle.expert_placement().map(|placement| {
+                    execution_identity::ResidencyCondition {
+                        expert_placement: Some(*placement),
+                        ..Default::default()
+                    }
+                }),
+            }));
+        }
     }
 
     pub(crate) fn set_engine(&mut self, id: &str) {
@@ -1170,6 +1193,7 @@ impl RequestLog {
                     },
                     Some(state),
                 );
+                receipt.engine = self.admitted_engine.take();
                 let identity_digest = receipt.identity.clone();
                 if let Some(state) = receipt.state.as_mut() {
                     state.identity = KindState::carried(identity_digest);
@@ -2687,6 +2711,7 @@ mod tests {
         let line = &lines[0];
         assert_eq!(line["outcome"], "error", "{line}");
         assert_eq!(line["error_code"], "context_limit", "{line}");
+        assert!(line["fifi_execution"].get("engine").is_none());
         let mut keys = keys_without_receipt(line);
         keys.sort_unstable();
         assert_eq!(
@@ -2736,6 +2761,75 @@ mod tests {
             .remove("fifi_execution");
         got.as_object_mut().expect("object").remove("fifi_budget");
         assert_eq!(got, want);
+    }
+
+    #[tokio::test]
+    async fn admission_receipts_follow_the_worker_not_the_configured_name() {
+        use crate::family::expert_placement::{ExpertPlacement, ExpertPlacementMode};
+
+        let mut previous = None;
+        for streamed in [true, false] {
+            let engine = crate::sched::worker::spawn_engine(512, move |_| {
+                let mut exec = crate::exec_fake::FakeExecutor::new(
+                    testkit::script("ok"),
+                    &[testkit::EOS],
+                    100_000,
+                );
+                exec.numerical_terms =
+                    streamed.then(|| crate::family::execution_identity::NumericalTerms {
+                        weights: Some("private-weight-identity".into()),
+                        ..Default::default()
+                    });
+                exec.expert_placement = streamed.then_some(ExpertPlacement {
+                    mode: ExpertPlacementMode::HostStreamed,
+                    vram_bytes: Some(48),
+                    ram_bytes: Some(96),
+                    disk_bytes: None,
+                    slots_per_layer: Some(3),
+                    layer_slots_min_max: None,
+                });
+                Ok((exec, Default::default()))
+            })
+            .unwrap();
+            let (app, capture) = app(&engine, 100_000);
+            let body = request(json!({"temperature": 0, "max_tokens": 5}));
+            let post = testkit::post_json("/v1/chat/completions", &body);
+            let (status, _, _) = testkit::send(&app, post).await;
+            assert_eq!(status, StatusCode::OK);
+            let line: Value = serde_json::from_str(&capture.writes()[0]).unwrap();
+            let receipt = &line["fifi_execution"];
+            let handle = engine.handle();
+            assert_eq!(
+                handle.numerical_digest().is_some(),
+                streamed && handle.instance().is_some()
+            );
+            match (
+                crate::family::execution_identity::process_identity(),
+                handle.instance(),
+            ) {
+                (Some(process), Some(instance)) => {
+                    let worker = &receipt["engine"];
+                    assert_eq!(receipt["identity"], process.digest);
+                    assert_eq!(worker["configured_id"], "e1");
+                    assert_eq!(worker["instance_id"], instance.instance_id);
+                    assert_ne!(previous.as_ref(), Some(&instance.instance_id));
+                    previous = Some(instance.instance_id.clone());
+                    assert!(worker.get("pid").is_none());
+                    if streamed {
+                        assert_eq!(
+                            worker["numerical_digest"],
+                            handle.numerical_digest().unwrap()
+                        );
+                        assert!(!line.to_string().contains("private-weight-identity"));
+                        assert_eq!(worker["residency"]["expert_placement"]["ram_bytes"], 96);
+                    } else {
+                        assert!(worker.get("numerical_digest").is_none());
+                        assert!(worker.get("residency").is_none());
+                    }
+                }
+                _ => assert!(receipt.get("engine").is_none()),
+            }
+        }
     }
 
     #[tokio::test]

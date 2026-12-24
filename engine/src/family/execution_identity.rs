@@ -216,9 +216,22 @@ impl ExecutionIdentity {
             identity: self.digest.clone(),
             telemetry,
             prepared,
+            engine: None,
             state,
         }
     }
+}
+
+/// The worker that accepted the job. Placement is not an arithmetic term.
+#[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub(crate) struct EngineReceipt {
+    pub(crate) configured_id: String,
+    pub(crate) instance_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) numerical_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) residency: Option<ResidencyCondition>,
 }
 
 /// What happened in one request, and under which identity.
@@ -228,6 +241,9 @@ pub struct ExecutionReceipt {
     pub identity: String,
     pub telemetry: Value,
     pub prepared: PreparedTerms,
+    #[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) engine: Option<Box<EngineReceipt>>,
     /// The state kinds this job reported, absent until one builds a [`crate::sched::job::JobState`]. Absent keeps
     /// the receipt's wire shape unchanged, so schema 1 still describes it exactly.
     #[cfg_attr(not(any(feature = "server", test)), allow(dead_code))]
@@ -315,9 +331,7 @@ pub(crate) struct NumericalTerms {
 /// Contract 1's record: equal terms give equal digests, and one differing arithmetic term gives
 /// another. It gates nothing, reads no saved state and changes no namespace (N4).
 ///
-/// Staged: no production caller yet. The engine's receipt step, joint with the
-/// elastic-adaptive-execution lane, reports it beside the instance identity, and each identity
-/// system of section 3.3 adopts it in the stages its owner chooses.
+/// The worker publishes only the digest for executors reporting load-time terms.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[allow(dead_code)]
 pub(crate) struct EngineNumericalIdentity {
@@ -591,6 +605,67 @@ pub(crate) fn digest_of(tag: &str, value: &impl Serialize) -> String {
     hasher.update(b"\n");
     hasher.update(serde_json::to_vec(value).expect("identity fields are plain data"));
     format!("{:x}", hasher.finalize())
+}
+
+/// Family-neutral description of a split-KV load whose layer geometry and snapshot contract live
+/// outside `SnapshotShape`.
+#[cfg(any(test, feature = "native-cuda"))]
+pub(crate) struct SplitKvLoadSpec<'a> {
+    pub(crate) digest_tag: &'a str,
+    pub(crate) path_prefix: &'a str,
+    pub(crate) layout_tag: &'a str,
+    pub(crate) contract: &'a crate::family::kv_disk::FamilyContract,
+    pub(crate) layer_bytes: &'a [usize],
+    pub(crate) kv_format: &'a str,
+    pub(crate) kv_transform: &'a str,
+    pub(crate) attention_splits: Option<usize>,
+    pub(crate) attn_split_max: usize,
+}
+
+/// Builds load-time [`NumericalTerms`] for a split-KV engine without depending on any disk tier,
+/// pool size, or backing mode. Returns `None` when `weights` is empty.
+#[cfg(any(test, feature = "native-cuda"))]
+pub(crate) fn split_kv_load_terms(
+    weights: String,
+    spec: &SplitKvLoadSpec<'_>,
+    flags: &[(&str, bool)],
+) -> Option<NumericalTerms> {
+    if weights.is_empty() {
+        return None;
+    }
+    let numeric_path = crate::capability::tuning::split_path_name(
+        spec.path_prefix,
+        spec.attention_splits,
+        spec.attn_split_max,
+    );
+    let kv = digest_of(
+        spec.digest_tag,
+        &(
+            spec.layout_tag,
+            spec.contract.snapshot_schema,
+            spec.contract.payload_abi,
+            spec.contract.position_policy,
+            spec.layer_bytes,
+            spec.kv_format,
+            spec.kv_transform,
+        ),
+    );
+    let mut switches = Vec::with_capacity(flags.len() + 2);
+    switches.push(format!("attn_split={}", spec.attention_splits.is_some()));
+    for (name, on) in flags {
+        switches.push(format!("{name}={on}"));
+    }
+    if let Some(splits) = spec.attention_splits {
+        switches.push(format!("attn_splits={splits}"));
+    }
+    Some(NumericalTerms {
+        weights: Some(weights),
+        numeric_path: Some(numeric_path),
+        kv: Some(kv),
+        recurrence: None,
+        switches,
+        ..Default::default()
+    })
 }
 
 /// Canonical R2b prepared term for a non-identity [`crate::family::kv_format::KvTransformMeta`].
@@ -1109,6 +1184,7 @@ mod tests {
             identity: "id".to_string(),
             telemetry: Value::Null,
             prepared: PreparedTerms::default(),
+            engine: None,
             state: None,
         };
         let value = serde_json::to_value(&receipt).expect("receipt serializes");

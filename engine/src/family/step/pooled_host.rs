@@ -852,6 +852,10 @@ impl<D: PooledDeviceStep> TokenStepper for PooledStepHost<D> {
         self.stepper.kept_generation()
     }
 
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        self.stepper.numerical_terms()
+    }
+
     fn kv_dtype_label(&self) -> Option<String> {
         self.stepper.kv_dtype_label()
     }
@@ -1168,6 +1172,10 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
 
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         self.stepper.device().moe_evict_report()
+    }
+
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        TokenStepper::numerical_terms(self)
     }
 
     fn kv_dtype_label(&self) -> Option<String> {
@@ -2861,6 +2869,13 @@ mod tests {
 
     impl DeviceStep for CapMock {
         const OPERATION: &'static str = "cap_mock";
+        fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+            self.enforces
+                .then(|| crate::family::execution_identity::NumericalTerms {
+                    weights: Some("pooled".into()),
+                    ..Default::default()
+                })
+        }
         fn enforces_output_constraints(&self) -> bool {
             self.enforces
         }
@@ -2978,6 +2993,12 @@ mod tests {
                 shared,
             )
             .expect("pooled host");
+            let terms = ExecutorOps::numerical_terms(&exec);
+            assert_eq!(terms, TokenStepper::numerical_terms(exec.step_ref()));
+            assert_eq!(
+                terms.and_then(|t| t.weights).as_deref(),
+                expected.then_some("pooled")
+            );
             assert_eq!(<PooledSessions<PooledStepHost<CapMock>> as ExecutorOps>::enforces_output_constraints(&exec), expected);
             assert_eq!(
                 <PooledStepHost<CapMock> as ExecutorOps>::enforces_output_constraints(

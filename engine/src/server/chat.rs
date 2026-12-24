@@ -665,7 +665,7 @@ pub(super) fn admit_many_for_tenant(
         if tip.is_some() {
             running.log.set_prefix_boundary();
         }
-        running.log.admit();
+        running.log.admit_on(&entry.handle);
         choices.push(running);
     }
 

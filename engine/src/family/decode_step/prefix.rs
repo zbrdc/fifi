@@ -108,6 +108,21 @@ impl CudaPrefillPath {
     }
 }
 
+/// Canonical numeric-path string for specialist Qwen3.6 CUDA loads, shared between the disk
+/// identity and runtime numerical-identity reporting.
+pub(crate) fn qwen36_numeric_path(layout: &StateLayout, kv_transform: KvTransformMeta) -> String {
+    let path = CudaPrefillPath::for_kv(layout.kv.mode, kv_transform);
+    let tx_suffix = kv_transform
+        .canonical_tag()
+        .map(|tag| format!("; tx={tag}"))
+        .unwrap_or_default();
+    format!(
+        "{:?}; {}{tx_suffix}",
+        path,
+        crate::kernels::cuda::numeric_switches()
+    )
+}
+
 pub(crate) fn qwen36_load_identity(
     layout_tag: &'static str,
     contract: FamilyContract,
@@ -119,18 +134,13 @@ pub(crate) fn qwen36_load_identity(
         .kv
         .prefix_ranges(0, 1)
         .map_or(0, |ranges| ranges.iter().map(|range| range.bytes).sum());
-    let path = CudaPrefillPath::for_kv(layout.kv.mode, kv_transform);
     let tx_suffix = kv_transform
         .canonical_tag()
         .map(|tag| format!("; tx={tag}"))
         .unwrap_or_default();
     LoadIdentity::from_prefix(
         identity,
-        format!(
-            "{:?}; {}{tx_suffix}",
-            path,
-            crate::kernels::cuda::numeric_switches()
-        ),
+        qwen36_numeric_path(layout, kv_transform),
         format!(
             "{layout_tag}; delta {} layers rec {} conv {}; kv {} layers {:?} {per_token} B/token/layer{tx_suffix}",
             layout.delta.layers,

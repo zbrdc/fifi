@@ -1219,6 +1219,16 @@ impl Bolt {
         self.attn_splits
     }
 
+    /// Whether wide prefill attention was built on this load.
+    pub(crate) fn wide_prefill_active(&self) -> bool {
+        self.wide_prefill.is_some()
+    }
+
+    /// Whether the tensor-core dense chunk GEMM path was built on this load.
+    pub(crate) fn gemm_active(&self) -> bool {
+        self.gemm.is_some()
+    }
+
     /// Makes the sliding layers of sequences created from now on keep every position in a linear
     /// plane, or in a ring again. The linear plane is the control a ring must equal bit for bit.
     /// This hook is for tests. The ring is what every load uses.

@@ -221,6 +221,14 @@ pub(crate) fn snapshot_plane_bytes_with_transform(
         .ok_or_else(|| EngError::MemoryPlan("step state snapshot sink sidecar overflows".into()))
 }
 
+#[cfg(any(test, feature = "native-cuda", feature = "native-metal"))]
+pub(crate) enum StepEncoding {
+    #[cfg(any(test, feature = "native-metal"))]
+    Metal,
+    #[cfg(any(test, feature = "native-cuda"))]
+    Cuda { rope_digest: [u8; 32] },
+}
+
 impl SnapshotShape {
     /// Derives a canonical [`SnapshotShape`] directly from a validated [`StepStateLayout`].
     pub(crate) fn from_layout(
@@ -321,7 +329,7 @@ impl SnapshotShape {
     }
 
     /// Attaches validated per-visit transforms (or clears when all are [`KvTransformMeta::NONE`]).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "native-cuda"))]
     pub(crate) fn with_visit_transforms(
         mut self,
         transforms: Vec<KvTransformMeta>,
@@ -569,6 +577,35 @@ impl SnapshotShape {
             .iter()
             .try_fold(0usize, |total, part| total.checked_add(part.bytes))
             .ok_or_else(|| EngError::MemoryPlan("step state snapshot size overflows".into()))
+    }
+
+    /// Identity of a loaded step, independent of whether a disk tier is open.
+    /// Metal embeds position encoding in the shape; CUDA's plan carries
+    /// RoPE separately. Preserve the existing Metal digest stream.
+    #[cfg(any(test, feature = "native-cuda", feature = "native-metal"))]
+    pub(crate) fn numerical_terms(
+        &self,
+        weights: String,
+        numeric_path: String,
+        encoding: StepEncoding,
+        switches: Vec<String>,
+    ) -> crate::family::execution_identity::NumericalTerms {
+        use crate::family::execution_identity::{NumericalTerms, digest_of};
+        let layout = self.describe_canonical();
+        let kv = match encoding {
+            #[cfg(any(test, feature = "native-cuda"))]
+            StepEncoding::Cuda { rope_digest } => digest_of("cuda-kv-v1", &(rope_digest, layout)),
+            #[cfg(any(test, feature = "native-metal"))]
+            StepEncoding::Metal => digest_of("metal-kv-v1", &layout),
+        };
+        NumericalTerms {
+            weights: Some(weights),
+            numeric_path: Some(numeric_path),
+            kv: Some(kv),
+            recurrence: Some(digest_of("recurrence-v1", &self.recurrence.describe())),
+            switches,
+            ..Default::default()
+        }
     }
 
     /// Full per-visit canonical description for versioned disk load identities: records recurrent
@@ -891,10 +928,7 @@ impl StateSnapshot {
 
     /// Absolute position of the first stored row for attention visit `slot`.
     #[cfg_attr(
-        not(any(
-            all(test, feature = "native-cuda"),
-            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
-        )),
+        not(all(test, feature = "native-cuda")),
         expect(dead_code, reason = "window metadata accessor for restore and tests")
     )]
     pub(crate) fn first_stored_row(&self, slot: usize) -> Option<usize> {
@@ -904,10 +938,7 @@ impl StateSnapshot {
     /// Verifies that this snapshot's canonical [`SnapshotShape`] matches `expected`, failing
     /// closed on any format, geometry, sliding-window, indexer, or position-encoding mismatch.
     #[cfg_attr(
-        not(any(
-            test,
-            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
-        )),
+        not(test),
         expect(
             dead_code,
             reason = "canonical shape guard for MLX/device restore and tests"
@@ -1066,6 +1097,25 @@ pub(crate) fn unpack_resume_ple_parts(
 mod tests {
     use super::*;
     use crate::family::step::layout::{AttentionSpec, KV_INT8_G32, SlidingWindow};
+
+    #[test]
+    fn cuda_load_terms_bind_rope_and_the_actual_visit_format() {
+        let terms = |rope, q8| {
+            SnapshotShape::for_test(None, None, vec![true], 4, 128, q8).numerical_terms(
+                "weights".into(),
+                "path".into(),
+                StepEncoding::Cuda {
+                    rope_digest: [rope; 32],
+                },
+                Vec::new(),
+            )
+        };
+        let base = terms(1, false);
+        assert_eq!(base, terms(1, false));
+        assert_ne!(base.kv, terms(2, false).kv);
+        assert_ne!(base.kv, terms(1, true).kv);
+        assert_eq!(base.recurrence, terms(2, true).recurrence);
+    }
 
     #[test]
     fn snapshot_formats_accept_bf16_and_affine8_and_refuse_invalid_affine8() {

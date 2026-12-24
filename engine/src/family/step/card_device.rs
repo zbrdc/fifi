@@ -716,6 +716,41 @@ impl DeviceStep for CardDevice {
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         self.step.moe_evict_report()
     }
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        use crate::kernels::cuda::{
+            prefill::{gdn_scan_seq, gemm_q},
+            resident::{dense_gemv, gdn_conv},
+        };
+        let weights = self.gguf.sampled_identity()?;
+        let spec = self.step.resolved_spec();
+        let mut switches = vec![
+            format!("fp_tc={}", dense_gemv::fp_tc_enabled()),
+            format!(
+                "sub256={}",
+                gemm_q::sub256_prefill_enabled(self.step.context())
+            ),
+            format!("codebook={}", gemm_q::codebook_prefill_enabled()),
+            format!("q5k={}", gemm_q::q5k_prefill_enabled()),
+        ];
+        if spec.delta_slots > 0
+            && spec.recurrent_kind == crate::family::step::layout::RecurrentKind::DeltaNet
+        {
+            switches.extend([
+                format!("gdn_conv={:?}", gdn_conv::prefill_setting()),
+                format!("gdn_cols={:?}", gdn_scan_seq::scan_cols_setting()),
+                format!("gdn_chunk={}", gdn_scan_seq::scan_chunk_setting().is_some()),
+            ]);
+        }
+        Some(self.step.snapshot_shape().numerical_terms(
+            weights,
+            self.step.numeric_path(),
+            crate::family::step::snapshot::StepEncoding::Cuda {
+                rope_digest: spec.rope_digest,
+            },
+            switches,
+        ))
+    }
+
     fn kv_dtype_label(&self) -> Option<String> {
         Some(self.step.kv_format_label().to_owned())
     }

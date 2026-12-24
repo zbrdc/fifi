@@ -148,7 +148,7 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
         log.fail(&err, 0);
         return Err(err);
     }
-    log.admit();
+    log.admit_on(&entry.handle);
     let (mut output, finished) = match await_score(&mut handle, received, &mut log).await {
         Ok(pair) => pair,
         Err(err) => {
@@ -728,6 +728,17 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(lines.len(), 3, "{lines:?}");
+        let handle = engine.handle();
+        for line in &lines {
+            let receipt = &line["fifi_execution"];
+            if let Some(instance) = handle.instance()
+                && crate::family::execution_identity::process_identity().is_some()
+            {
+                assert_eq!(receipt["engine"]["instance_id"], instance.instance_id);
+            } else {
+                assert!(receipt.get("engine").is_none());
+            }
+        }
         assert_eq!(lines[0]["endpoint"], "/v1/score");
         assert_eq!(lines[0]["engine"], "e1");
         assert_eq!(lines[0]["outcome"], "ok");

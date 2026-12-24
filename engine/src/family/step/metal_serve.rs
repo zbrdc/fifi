@@ -289,6 +289,47 @@ pub(crate) fn resolve_metal_prefill_chunk(
     Ok((chunk, source))
 }
 
+/// Keep the deployed disk key spelling. The runner fixes FP16 KV; the full
+/// position encoding remains part of the disk family contract.
+#[cfg(any(
+    test,
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+fn metal_numeric_path(max_chunk: usize, yarn_factor: Option<f64>) -> String {
+    match yarn_factor {
+        Some(factor) => format!("metal;kv=f16;yarn={factor:.4};prefill={max_chunk}"),
+        None => format!("metal;kv=f16;prefill={max_chunk}"),
+    }
+}
+
+/// Use the runner's canonical per-visit shape (including RoPE), not the
+/// tenant-bound pool namespace or a disk key that may never be opened.
+#[cfg(any(
+    test,
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn metal_numerical_terms(
+    weights: &str,
+    shape: &super::snapshot::SnapshotShape,
+    max_chunk: usize,
+    mma: bool,
+    scalar: bool,
+    gdn_tiled: Option<bool>,
+) -> crate::family::execution_identity::NumericalTerms {
+    // The vector widths share one reduction order; scalar does not.
+    let mode = if scalar { "scalar" } else { "vector" };
+    let mut switches = vec![format!("prefill_mma={mma}"), format!("matvec={mode}")];
+    if let Some(tiled) = gdn_tiled {
+        switches.push(format!("gdn_tiled={tiled}"));
+    }
+    shape.numerical_terms(
+        weights.to_owned(),
+        metal_numeric_path(max_chunk, None),
+        super::snapshot::StepEncoding::Metal,
+        switches,
+    )
+}
+
 /// Per-family identity and policy metadata for opening the shared streaming NVMe disk tier in
 /// [`warm_and_build_metal_step_executor`].
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
@@ -754,6 +795,75 @@ mod tests {
             assert!(parse_opt_in_flag(name, Some("true")).is_err());
             assert!(parse_opt_in_flag(name, Some("2")).is_err());
         }
+    }
+
+    #[test]
+    fn metal_load_digest_tracks_the_recipe_without_a_disk_tier() {
+        use crate::family::execution_identity::EngineNumericalIdentity;
+        use crate::family::step::layout::PositionEncoding;
+        use crate::family::step::snapshot::SnapshotShape;
+
+        let shape = SnapshotShape::for_test(None, None, vec![true], 4, 128, false);
+        let with_rope = |theta| {
+            let mut s = shape.clone();
+            s.position_encoding = Some(PositionEncoding::rotary(64, theta, 1.0, 0, [0; 3], None));
+            s
+        };
+        let digest = |w, s: &SnapshotShape, chunk, mma, scalar, gdn| {
+            EngineNumericalIdentity::new(super::metal_numerical_terms(
+                w, s, chunk, mma, scalar, gdn,
+            ))
+            .digest
+        };
+        let base_shape = with_rope(10_000.0);
+        let base = digest("weights", &base_shape, 64, true, false, Some(true));
+        assert_eq!(
+            base,
+            digest("weights", &base_shape, 64, true, false, Some(true))
+        );
+        assert_ne!(
+            base,
+            digest("other", &base_shape, 64, true, false, Some(true))
+        );
+        assert_ne!(
+            base,
+            digest(
+                "weights",
+                &with_rope(1_000_000.0),
+                64,
+                true,
+                false,
+                Some(true)
+            )
+        );
+        assert_ne!(
+            base,
+            digest("weights", &base_shape, 128, true, false, Some(true))
+        );
+        assert_ne!(
+            base,
+            digest("weights", &base_shape, 64, false, false, Some(true))
+        );
+        assert_ne!(
+            base,
+            digest("weights", &base_shape, 64, true, true, Some(true))
+        );
+        assert_ne!(
+            base,
+            digest("weights", &base_shape, 64, true, false, Some(false))
+        );
+        assert_eq!(
+            super::metal_numeric_path(64, None),
+            "metal;kv=f16;prefill=64"
+        );
+        assert_eq!(
+            super::metal_numeric_path(64, Some(1.0)),
+            "metal;kv=f16;yarn=1.0000;prefill=64"
+        );
+        assert_eq!(
+            super::metal_numeric_path(128, Some(2.0)),
+            "metal;kv=f16;yarn=2.0000;prefill=128"
+        );
     }
 
     #[test]

@@ -178,6 +178,10 @@ pub(crate) trait TokenStepper {
     fn kept_bytes(&self) -> Option<u64> {
         None
     }
+    /// Load-time arithmetic inputs only. Unknown is not a shared empty identity.
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        None
+    }
     /// What keeps this model from serving the way its load was planned, as one line for
     /// `/v1/engines`, or `None` when nothing does. A model whose load left weights on the host
     /// says so here.

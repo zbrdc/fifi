@@ -1611,6 +1611,56 @@ impl<'a> QwenResidentStep<'a> {
         self.state.layout()
     }
 
+    /// Load-time numerical terms derived from the bound weights, canonical per-visit layout,
+    /// transform metadata, RoPE/YaRN parameters, and kernel switches without depending on KV
+    /// capacity, disk/park tiers, or pinned pools. Returns `None` if no weights identity was set.
+    pub(super) fn numerical_terms(
+        &self,
+    ) -> Option<crate::family::execution_identity::NumericalTerms> {
+        use crate::family::step::snapshot::{SnapshotShape, StepEncoding};
+        use crate::kernels::cuda::{
+            prefill::{gdn_scan_seq, gemm_q},
+            resident::{dense_gemv, gdn_conv},
+        };
+        if self.prefix_identity.weights.is_empty() {
+            return None;
+        }
+        let layout = self.state.layout();
+        let kv_transform = self.state.kv_transform();
+        let step_layout = layout.canonical_step_layout().ok()?;
+        let shape = SnapshotShape::from_layout(&step_layout, 0)
+            .ok()?
+            .with_visit_transforms(vec![kv_transform; layout.kv.layers])
+            .ok()?;
+        let attn = &self.res.dims.shape.attn;
+        let rope_digest = crate::family::yarn_policy::YarnPolicy::rope_digest(
+            attn.rotary_dim,
+            attn.theta,
+            attn.head_dim,
+            self.res.yarn.as_ref(),
+        );
+        let mut switches = vec![
+            format!("kv8_chunked={}", self.kv8_chunked_prefill),
+            format!("weight_layout={:?}", self.layout),
+            format!("sparse={}", self.res.sparse.is_some()),
+            format!("fp_tc={}", dense_gemv::fp_tc_enabled()),
+            format!("sub256={}", gemm_q::sub256_prefill_enabled(self.context)),
+        ];
+        if layout.delta.layers > 0 {
+            switches.extend([
+                format!("gdn_conv={:?}", gdn_conv::prefill_setting()),
+                format!("gdn_cols={:?}", gdn_scan_seq::scan_cols_setting()),
+                format!("gdn_chunk={}", gdn_scan_seq::scan_chunk_setting().is_some()),
+            ]);
+        }
+        Some(shape.numerical_terms(
+            self.prefix_identity.weights.to_string(),
+            super::prefix::qwen36_numeric_path(layout, kv_transform),
+            StepEncoding::Cuda { rope_digest },
+            switches,
+        ))
+    }
+
     /// Zeroes the session state (see `ResidentState::reset`) and leaves it `Valid`; only a device
     /// write that failed in the middle of the reset leaves it `Poisoned`.
     pub(crate) fn reset_state(&mut self) -> Result<(), EngError> {

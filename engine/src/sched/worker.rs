@@ -174,6 +174,7 @@ struct Shared {
     /// The identity of this started engine, named once by the server during the build of the entry
     /// (`EngineHandle::name_instance`). `None` for an engine no server named.
     instance: OnceLock<EngineInstance>,
+    numerical_digest: OnceLock<String>,
     /// Serializes naming the engine instance with installing the accounting slot. The server names
     /// the engine as soon as the starter returns. The worker installs the slot after a slow load.
     /// Thus both orders must bind the slot deterministically.
@@ -260,6 +261,7 @@ impl Shared {
             kv_transform: OnceLock::new(),
             kv_identity: OnceLock::new(),
             instance: OnceLock::new(),
+            numerical_digest: OnceLock::new(),
             identity_binding: Mutex::new(()),
             effective: OnceLock::new(),
             stop: AtomicBool::new(false),
@@ -290,6 +292,20 @@ impl Shared {
             step_mix: Mutex::new(crate::sched::admission::step_mix_from_env()),
             decision_metrics: DecisionMetricsCounters::default(),
             decision_burst: Mutex::new(DecisionBurstPolicy::from_env()),
+        }
+    }
+
+    /// Publish the loaded arithmetic and placement separately before accepting jobs.
+    fn publish_load_identity(&self, executor: &impl ExecutorOps) {
+        *lock(&self.degradation) = executor.residency_degradation();
+        if let Some(terms) = executor.numerical_terms()
+            && crate::family::engine_identity::EngineIdentity::Enabled.on()
+        {
+            let identity = crate::family::execution_identity::EngineNumericalIdentity::new(terms);
+            let _ = self.numerical_digest.set(identity.digest);
+        }
+        if let Some(placement) = executor.expert_placement() {
+            let _ = self.expert_placement.set(*placement);
         }
     }
 
@@ -605,6 +621,10 @@ impl EngineHandle {
 
     pub(crate) fn mlx_execution(&self) -> Option<&LoadedMlxExecution> {
         self.shared.mlx_execution.get()
+    }
+
+    pub(crate) fn numerical_digest(&self) -> Option<&str> {
+        self.shared.numerical_digest.get().map(String::as_str)
     }
 
     pub(crate) fn expert_placement(&self) -> Option<&ExpertPlacement> {
@@ -1847,7 +1867,7 @@ fn publish_loaded_metadata<E: ExecutorOps>(
     if let Some(validator) = executor.decision_validator() {
         let _ = shared.decision_validator.set(validator);
     }
-    *lock(&shared.degradation) = executor.residency_degradation();
+    shared.publish_load_identity(executor);
     if let Some(plan) = executor.mlx_execution_plan() {
         let _ = shared.mlx_execution.set(LoadedMlxExecution {
             plan: plan.clone(),

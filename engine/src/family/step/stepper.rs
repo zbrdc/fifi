@@ -1816,6 +1816,11 @@ pub(crate) trait DeviceStep {
         None
     }
 
+    /// Absent unless the loaded device can identify its weights and arithmetic.
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        None
+    }
+
     /// Active native KV representation label on this step (`None` when unreported).
     fn kv_dtype_label(&self) -> Option<String> {
         None
@@ -2753,6 +2758,10 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
 
     fn moe_evict_report(&self) -> Option<crate::family::mem::moe_evict::MoeEvictReport> {
         self.device.moe_evict_report()
+    }
+
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        self.device.numerical_terms()
     }
 
     fn kv_dtype_label(&self) -> Option<String> {

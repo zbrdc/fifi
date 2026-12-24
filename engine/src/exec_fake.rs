@@ -185,6 +185,7 @@ pub(crate) struct FakeExecutor {
     window_calls: Arc<std::sync::atomic::AtomicUsize>,
     deny_restore_once: bool,
     mlx_plan: Option<crate::family::mlx_report::MlxExecutionPlan>,
+    pub(crate) numerical_terms: Option<crate::family::execution_identity::NumericalTerms>,
     pub(crate) expert_placement: Option<crate::family::expert_placement::ExpertPlacement>,
     pub(crate) kv_dtype: Option<String>,
     pub(crate) kv_transform: crate::family::kv_format::KvTransformMeta,
@@ -226,6 +227,7 @@ impl FakeExecutor {
             window_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             deny_restore_once: false,
             mlx_plan: None,
+            numerical_terms: None,
             expert_placement: None,
             kv_dtype: None,
             kv_transform: crate::family::kv_format::KvTransformMeta::NONE,
@@ -373,6 +375,10 @@ impl ExecutorOps for FakeExecutor {
 
     fn mlx_execution_plan(&self) -> Option<&crate::family::mlx_report::MlxExecutionPlan> {
         self.mlx_plan.as_ref()
+    }
+
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        self.numerical_terms.clone()
     }
 
     fn expert_placement(&self) -> Option<&crate::family::expert_placement::ExpertPlacement> {

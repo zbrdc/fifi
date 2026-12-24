@@ -684,6 +684,10 @@ pub(crate) trait ExecutorOps {
     fn mlx_execution_plan(&self) -> Option<&super::mlx_report::MlxExecutionPlan> {
         None
     }
+    /// Load-time arithmetic inputs only. Unknown is not a shared empty identity.
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        None
+    }
     /// The routed experts' placement after startup has built the bank.
     fn expert_placement(&self) -> Option<&super::expert_placement::ExpertPlacement> {
         None
@@ -1939,6 +1943,10 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
         self.step.enforces_output_constraints()
     }
 
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        self.step.numerical_terms()
+    }
+
     fn residency_degradation(&self) -> Option<String> {
         self.step.residency_degradation()
     }
@@ -2566,6 +2574,10 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
         self.model.residency_degradation()
     }
 
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        self.model.numerical_terms()
+    }
+
     fn reset(&mut self, st: &mut Self::Session) -> Result<()> {
         if let Some(reuse) = self.reuse.as_mut() {
             reuse.on_lattice = true;
@@ -3045,6 +3057,13 @@ where
         match self {
             Self::Plain(a) => a.check_prompt(prompt_tokens),
             Self::Spec(b) => b.check_prompt(prompt_tokens),
+        }
+    }
+
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        match self {
+            Self::Plain(a) => a.numerical_terms(),
+            Self::Spec(b) => b.numerical_terms(),
         }
     }
 
@@ -4986,6 +5005,13 @@ mod tests {
             Ok(())
         }
 
+        fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+            Some(crate::family::execution_identity::NumericalTerms {
+                weights: Some("target".into()),
+                ..Default::default()
+            })
+        }
+
         fn residency_degradation(&self) -> Option<String> {
             Some("5 of 72 projection groups stayed on the host".to_string())
         }
@@ -5029,6 +5055,8 @@ mod tests {
             4,
             128,
         ));
+        assert_eq!(plain.numerical_terms(), Degraded.numerical_terms());
+        assert_eq!(spec.numerical_terms(), Degraded.numerical_terms());
         assert_eq!(plain.residency_degradation().as_deref(), Some(text));
         assert_eq!(spec.residency_degradation().as_deref(), Some(text));
     }

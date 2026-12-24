@@ -6249,6 +6249,10 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         ExecutorOps::moe_evict_report(&self.step)
     }
 
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        ExecutorOps::numerical_terms(&self.step)
+    }
+
     fn kv_dtype_label(&self) -> Option<String> {
         ExecutorOps::kv_dtype_label(&self.step)
     }
@@ -6983,6 +6987,10 @@ mod tests {
         )
         .expect("engine");
         assert!(!pooled.enforces_output_constraints());
+        assert_eq!(
+            pooled.numerical_terms().unwrap().weights.as_deref(),
+            Some("wrapped-step")
+        );
 
         let (pooled, _session) =
             PooledSessions::new(Fake::new(false), DecodeSession::default(), 2, false)
@@ -7375,6 +7383,13 @@ mod tests {
 
     impl ExecutorOps for Fake {
         type Session = DecodeSession;
+
+        fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+            Some(crate::family::execution_identity::NumericalTerms {
+                weights: Some("wrapped-step".into()),
+                ..Default::default()
+            })
+        }
 
         fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
             self.accounting.clone()

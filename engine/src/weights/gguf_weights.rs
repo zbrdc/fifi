@@ -550,6 +550,26 @@ impl GgufWeights {
         &self.header
     }
 
+    /// Optional reporting only. Do not reopen a path after the load or name a
+    /// partial set when any of its backing files has changed.
+    #[cfg(any(test, feature = "native-cuda"))]
+    pub(crate) fn sampled_identity(&self) -> Option<String> {
+        let unchanged = || {
+            self.files.iter().enumerate().all(|(i, file)| {
+                file.metadata().is_ok_and(|meta| {
+                    meta.len() == self.file_lens[i]
+                        && meta.modified().ok() == Some(self.file_mtimes[i])
+                })
+            })
+        };
+        if !unchanged() {
+            return None;
+        }
+        let digest =
+            super::gguf_identity::digest_from_files(&self.header, &self.files, None).ok()?;
+        unchanged().then(|| super::sha256_hex(&digest))
+    }
+
     /// The open file of shard 1 (the whole file outside a split set). The CUDA loader drops its
     /// page cache. The handle is read-only.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -1617,6 +1637,39 @@ mod tests {
             }
             split
         }
+    }
+
+    #[test]
+    fn sampled_identity_uses_the_loaded_files_and_all_split_offsets() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(&dir, &gguf(&[], &[entry("a", GgufType::F32, &[1; 32])]));
+        let weights = GgufWeights::open(&path, LIMITS, None).unwrap();
+        let expected = crate::weights::gguf_identity_digest(weights.header(), &path, None).unwrap();
+        std::fs::rename(&path, dir.path().join("moved")).unwrap();
+        assert_eq!(
+            weights.sampled_identity(),
+            Some(crate::weights::sha256_hex(&expected))
+        );
+
+        let split = Split::new(vec![vec!["a"], vec!["b"]]);
+        let open = |n| GgufWeights::open(&split.path(n), LIMITS, None).unwrap();
+        let loaded = open(1);
+        let before = loaded.sampled_identity().unwrap();
+        assert_eq!(open(2).sampled_identity().unwrap(), before);
+        let second = split.path(2);
+        let mut bytes = std::fs::read(&second).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        let mtime = std::fs::metadata(&second).unwrap().modified().unwrap();
+        std::fs::write(&second, bytes).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&second)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_ne!(open(1).sampled_identity().unwrap(), before);
+        std::fs::write(&second, []).unwrap();
+        assert!(loaded.sampled_identity().is_none());
     }
 
     #[test]

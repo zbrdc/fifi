@@ -404,6 +404,7 @@ pub(super) struct StepResources {
     pub(super) arena: DeviceArena,
     pub(super) table: LayerTable,
     pub(super) geometry: MixerGeometry,
+    pub(super) yarn: Option<crate::family::yarn_policy::YarnPolicy>,
     pub(super) inv_freq: Option<DeviceBuffer>,
     pub(super) names: GlobalNames,
     pub(super) paged: Option<PagedResources>,
@@ -444,6 +445,7 @@ impl StepResources {
             arena,
             table,
             geometry,
+            yarn,
             inv_freq,
             names,
             paged: None,
@@ -466,6 +468,7 @@ impl StepResources {
             arena,
             table: planned.table,
             geometry: planned.geometry,
+            yarn: planned.yarn,
             inv_freq,
             names: planned.names,
             paged: Some(PagedResources {

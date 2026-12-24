@@ -5454,6 +5454,22 @@ impl MetalTokenStepper {
 impl TokenStepper for MetalTokenStepper {
     const OPERATION: &'static str = "metal step";
 
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        use crate::kernels::metal::resident::{
+            gdn_delta::gdn_tiled_enabled,
+            gguf_matvec::{MatvecDecodeMode, prefill_mma_enabled},
+        };
+        let runner = &self.runner;
+        Some(super::metal_serve::metal_numerical_terms(
+            runner.weights_hex(),
+            runner.snapshot_shape(),
+            runner.max_chunk,
+            prefill_mma_enabled(),
+            MatvecDecodeMode::from_env() == MatvecDecodeMode::Scalar,
+            runner.delta_dims.is_some().then(gdn_tiled_enabled),
+        ))
+    }
+
     /// Apple Metal paths await verified Mac runtime qualification for output constraints.
     fn enforces_output_constraints(&self) -> bool {
         false

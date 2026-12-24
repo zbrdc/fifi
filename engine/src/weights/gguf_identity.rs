@@ -23,8 +23,23 @@ pub fn gguf_identity_digest(
     file: &Path,
     pinned_sha256: Option<&str>,
 ) -> Result<[u8; 32], io::Error> {
+    digest_from_files(header, &[std::fs::File::open(file)?], pinned_sha256)
+}
+
+/// Sample the actual open handles. The one-file stream remains byte-for-byte
+/// compatible with the v2 disk key; split offsets are relative to each shard.
+pub(super) fn digest_from_files(
+    header: &GgufHeader,
+    files: &[std::fs::File],
+    pinned_sha256: Option<&str>,
+) -> io::Result<[u8; 32]> {
     let mut hasher = FastSha256::new();
-    hasher.update(b"fifi-gguf-identity-v2\0");
+    if files.len() > 1 {
+        hasher.update(b"fifi-gguf-split-identity-v1\0");
+        hasher.update(&(files.len() as u64).to_le_bytes());
+    } else {
+        hasher.update(b"fifi-gguf-identity-v2\0");
+    }
     hasher.update(&header.header_sha256());
     match pinned_sha256 {
         Some(pinned) => {
@@ -33,23 +48,36 @@ pub fn gguf_identity_digest(
         }
         None => hasher.update(&[0u8]),
     }
-    let handle = std::fs::File::open(file)?;
-    let meta = handle.metadata()?;
-    hasher.update(&meta.len().to_le_bytes());
-    // The modification time breaks a tie between files of one length and sampled content; a
-    // copy made without preserving it starts a new namespace, which costs only a cold prefill.
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-        .unwrap_or_default();
-    hasher.update(&modified.as_secs().to_le_bytes());
-    hasher.update(&modified.subsec_nanos().to_le_bytes());
+    let mut lengths = Vec::with_capacity(files.len());
+    for handle in files {
+        let meta = handle.metadata()?;
+        lengths.push(meta.len());
+        hasher.update(&meta.len().to_le_bytes());
+        // The modification time breaks a tie between files of one length and sampled content; a
+        // copy made without preserving it starts a new namespace, which costs only a cold prefill.
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .unwrap_or_default();
+        hasher.update(&modified.as_secs().to_le_bytes());
+        hasher.update(&modified.subsec_nanos().to_le_bytes());
+    }
     // A tensor of up to three samples is read whole, so the buffer holds three.
     let mut buf = vec![0u8; 3 * TENSOR_SAMPLE as usize];
     for tensor in header.tensors() {
         let (start, len) = (tensor.abs_offset(), tensor.byte_len());
-        if start.checked_add(len).is_none_or(|end| end > meta.len()) {
+        let shard = tensor.shard();
+        let handle = files.get(shard).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "missing GGUF tensor shard")
+        })?;
+        if files.len() > 1 {
+            hasher.update(&(shard as u64).to_le_bytes());
+        }
+        if start
+            .checked_add(len)
+            .is_none_or(|end| end > lengths[shard])
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("tensor {} lies beyond the end of the file", tensor.name()),
