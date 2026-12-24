@@ -3,7 +3,7 @@
  *
  * For every token row t of m, query head h of n_head and lane d of head_dim:
  *   out[t][out_off + h * head_dim + d] = g * sum_j p_j * v[j][v_off + kh * head_dim + d]
- *   g = sigmoid(gate[t][gate_off + h * head_dim + d]) when gate is not NULL, else 1
+ *   g = sigmoid(gate[t][gate_off + h * gate_step + d]) when gate is not NULL, else 1
  *   kh = h / (n_head / n_kv_head)
  *   s_j = scale * sum_d q[t][q_off + h * head_dim + d] * k[j][k_off + kh * head_dim + d]
  *   p_j = exp(s_j - max_l s_l) / sum_j exp(s_j - max_l s_l)      over ALL keys j < m.
@@ -58,7 +58,7 @@ typedef struct inference_cuda_attn_full_rows_args {
     int v_off;        /* multiple of 4 */
     int out_off;      /* multiple of 4 */
     int ld_q;         /* multiple of 4, >= q_off + n_head * head_dim */
-    int ld_gate;      /* multiple of 4, >= gate_off + n_head * head_dim */
+    int ld_gate;      /* multiple of 4, >= gate_off + (n_head - 1) * gate_step + head_dim */
     int ld_k;         /* multiple of 4, >= k_off + n_kv_head * head_dim */
     int ld_v;         /* multiple of 4, >= v_off + n_kv_head * head_dim */
     int ld_out;       /* multiple of 4, >= out_off + n_head * head_dim */

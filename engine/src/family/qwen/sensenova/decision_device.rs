@@ -34,7 +34,7 @@ use crate::{
             add_norm_pack::AddNormCall,
             attn_prep::{RopeParams, SlotMode},
             dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape},
-            gdn_conv::{ConvCall, ConvShape},
+            gdn_conv::{ConvCall, ConvShape, conv_bytes},
         },
     },
     weights::{GgufType, GgufWeights},
@@ -71,6 +71,11 @@ fn unsupported(detail: &str) -> EngError {
         "sensenova-decision: the device trunk refuses this checkpoint: {detail}"
     ))
 }
+
+/// The place of one fused projection, (`m`, `ld_x`, `col`, `ld_y`). The call covers `m` rows.
+/// A row of `x` holds `ld_x` floats. The outputs start at column `col` of a row of `ld_y`
+/// floats.
+struct At(usize, usize, usize, usize);
 
 /// The smallest workspace the context accepts, one tile: this trunk keeps its own activations.
 fn admission() -> Admission {
@@ -150,22 +155,18 @@ impl Matrix {
         })
     }
 
-    /// Queues `y[t][col..][..rows] = x[t][..cols] . W^T` for `m` rows. A row of `x` is `ld_x`
-    /// floats and a row of `y` is `ld_y` floats.
-    #[allow(clippy::too_many_arguments)]
+    /// Queues `y[t][col..][..rows] = x[t][..cols] . W^T` for the `m` rows of `at`.
     fn project(
         &self,
         ctx: &CudaContext,
         stream: &DeviceStream,
         x: DeviceRange<'_>,
         y: DeviceRange<'_>,
-        m: usize,
-        ld_x: usize,
-        col: usize,
-        ld_y: usize,
+        at: At,
     ) -> Result<(), EngError> {
-        let at = y.offset() + col * 4;
-        let y = y.buffer().range(at, ((m - 1) * ld_y + self.rows) * 4)?;
+        let At(m, ld_x, col, ld_y) = at;
+        let start = y.offset() + col * 4;
+        let y = y.buffer().range(start, ((m - 1) * ld_y + self.rows) * 4)?;
         ctx.dense_gemv(
             stream,
             DenseGemvCall {
@@ -311,7 +312,15 @@ impl Work {
             ))?,
             delta_proj: buffer(rows(shape.qkvz_dim() + 2 * shape.delta_value_heads))?,
             conv_rows: buffer(rows(shape.conv_dim()))?,
-            conv_state: buffer(shape.conv_kernel * shape.conv_dim() * 4)?,
+            // The byte count is the conv kernel's own: its state ring holds three taps a channel.
+            conv_state: buffer(
+                conv_bytes(ConvShape {
+                    m: tokens,
+                    channels: shape.conv_dim(),
+                    ld: shape.qkvz_dim() + 2 * shape.delta_value_heads,
+                })?
+                .state,
+            )?,
             scan_state: buffer(
                 shape.delta_value_heads * shape.delta_key_dim * shape.delta_value_dim * 4,
             )?,
@@ -326,16 +335,17 @@ impl Work {
     }
 }
 
-/// Zero bytes for the two recurrent states of a block.
+/// Zero bytes for the two recurrent states of a block: `conv` is as long as the staged conv
+/// state buffer.
 struct Zeros {
     conv: Vec<u8>,
     scan: Vec<u8>,
 }
 
 impl Zeros {
-    fn new(shape: &LoopShape) -> Self {
+    fn new(shape: &LoopShape, conv_state: usize) -> Self {
         Self {
-            conv: vec![0u8; shape.conv_kernel * shape.conv_dim() * 4],
+            conv: vec![0u8; conv_state],
             scan: vec![
                 0u8;
                 shape.delta_value_heads * shape.delta_key_dim * shape.delta_value_dim * 4
@@ -434,7 +444,7 @@ impl DecisionDevice {
             .flat_map(|value| value.to_le_bytes())
             .collect();
         work.residual.write_at(&self.stream, 0, &bytes)?;
-        let zeros = Zeros::new(&self.shape);
+        let zeros = Zeros::new(&self.shape, work.conv_state.bytes());
         for (at, block) in self.blocks.iter().enumerate() {
             self.block(&work, at, block, &zeros)?;
         }
@@ -533,8 +543,8 @@ impl DecisionDevice {
         // The projection row: `[qkvz | beta | alpha]`.
         let ld = qkvz_dim + 2 * heads;
         let proj = work.delta_proj.range(0, rows(ld))?;
-        qkvz.project(ctx, stream, normed, proj, tokens, hidden, 0, ld)?;
-        beta_alpha.project(ctx, stream, normed, proj, tokens, hidden, qkvz_dim, ld)?;
+        qkvz.project(ctx, stream, normed, proj, At(tokens, hidden, 0, ld))?;
+        beta_alpha.project(ctx, stream, normed, proj, At(tokens, hidden, qkvz_dim, ld))?;
         work.conv_state.write_at(stream, 0, &zeros.conv)?;
         let conv_out = work.conv_rows.range(0, rows(conv_dim))?;
         ctx.gdn_conv(
@@ -594,10 +604,7 @@ impl DecisionDevice {
             stream,
             core,
             mixer,
-            tokens,
-            self.shape.delta_inner(),
-            0,
-            hidden,
+            At(tokens, self.shape.delta_inner(), 0, hidden),
         )
     }
 
@@ -631,17 +638,20 @@ impl DecisionDevice {
         // The projection row: `[q | gate]` per head, then k, then v.
         let ld = 2 * q_width + 2 * kv_width;
         let proj = work.attn_proj.range(0, rows(ld))?;
-        q.project(ctx, stream, normed, proj, tokens, hidden, 0, ld)?;
-        k.project(ctx, stream, normed, proj, tokens, hidden, 2 * q_width, ld)?;
+        q.project(ctx, stream, normed, proj, At(tokens, hidden, 0, ld))?;
+        k.project(
+            ctx,
+            stream,
+            normed,
+            proj,
+            At(tokens, hidden, 2 * q_width, ld),
+        )?;
         v.project(
             ctx,
             stream,
             normed,
             proj,
-            tokens,
-            hidden,
-            2 * q_width + kv_width,
-            ld,
+            At(tokens, hidden, 2 * q_width + kv_width, ld),
         )?;
         let (q_rows, k_rows, v_rows) = (
             work.q_rows.range(0, rows(q_width))?,
@@ -708,7 +718,7 @@ impl DecisionDevice {
                 out: core,
             },
         )?;
-        o.project(ctx, stream, core, mixer, tokens, q_width, 0, hidden)
+        o.project(ctx, stream, core, mixer, At(tokens, q_width, 0, hidden))
     }
 
     /// The FFN of `block`: the gate and up projections into one buffer, the SwiGLU and the
@@ -726,10 +736,10 @@ impl DecisionDevice {
         let gu = work.ffn.range(0, tokens * 2 * ff * 4)?;
         block
             .gate
-            .project(ctx, stream, normed, gu, tokens, hidden, 0, 2 * ff)?;
+            .project(ctx, stream, normed, gu, At(tokens, hidden, 0, 2 * ff))?;
         block
             .up
-            .project(ctx, stream, normed, gu, tokens, hidden, ff, 2 * ff)?;
+            .project(ctx, stream, normed, gu, At(tokens, hidden, ff, 2 * ff))?;
         let act = work.gated.range(0, tokens * ff * 4)?;
         ctx.swiglu_rows(
             stream,
@@ -747,7 +757,7 @@ impl DecisionDevice {
         )?;
         block
             .down
-            .project(ctx, stream, act, mixer, tokens, ff, 0, hidden)
+            .project(ctx, stream, act, mixer, At(tokens, ff, 0, hidden))
     }
 }
 

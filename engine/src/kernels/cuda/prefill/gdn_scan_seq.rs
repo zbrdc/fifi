@@ -27,7 +27,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "the Flash-Next form (gdn_scan_seq_form) waits for the Flash-Next CUDA step"
+        reason = "the chunk form (gdn_scan_seq_chunk_form) waits for its production caller"
     )
 )]
 
