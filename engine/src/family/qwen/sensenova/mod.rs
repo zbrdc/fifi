@@ -17,6 +17,8 @@
 
 pub(crate) mod cuda;
 pub(crate) mod decision;
+#[cfg(all(test, feature = "native-cuda"))]
+mod dense_blocks_tests;
 pub(crate) mod serve;
 pub(crate) mod step;
 #[cfg(test)]
