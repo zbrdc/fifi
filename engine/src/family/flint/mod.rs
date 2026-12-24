@@ -14,6 +14,8 @@ pub(crate) mod cuda_kv;
 #[cfg(test)]
 mod cuda_kv_tests;
 pub(crate) mod factory;
+#[cfg(test)]
+mod metal_selection_tests;
 #[cfg_attr(
     not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
     allow(

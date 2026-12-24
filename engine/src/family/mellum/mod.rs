@@ -5,6 +5,8 @@
 //! envelopes, and explicit rollback semantics live in a declared family module rather than inside
 //! shared step infrastructure.
 
+#[cfg(test)]
+mod metal_selection_tests;
 pub(crate) mod serve;
 
 use crate::EngError;

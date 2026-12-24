@@ -13,6 +13,8 @@ mod host_load;
 pub(crate) use crate::family::mem::unified as host_plan;
 #[cfg(test)]
 mod host_real;
+#[cfg(test)]
+mod metal_selection_tests;
 #[cfg_attr(
     not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
     allow(

@@ -19,6 +19,8 @@ mod gguf_dense;
 pub mod gguf_metadata;
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 mod gguf_mlx;
+#[cfg(test)]
+mod metal_selection_tests;
 #[cfg_attr(
     not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
     allow(
