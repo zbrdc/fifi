@@ -117,6 +117,8 @@ pub(crate) fn prefix_reuse_opt_in() -> bool {
     *FLAG.get_or_init(|| prefix_reuse_for_default(false))
 }
 
+// Every consumer is a test module, so the plan stays out of production builds.
+#[cfg(test)]
 pub mod kv_plan;
 pub mod math;
 pub mod reference;
