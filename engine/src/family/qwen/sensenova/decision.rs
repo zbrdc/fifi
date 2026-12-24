@@ -10,6 +10,9 @@
 //!   over the first `n` logits.
 //! * `bbox`, `temporal_grounding` need an image or a video and are rejected here.
 //!
+//! Request validation accepts a superset of the vendor's: any JSON value renders as text, and
+//! a `model` field is ignored.
+//!
 //! The prompt, the readouts and the answer shapes mirror the vendor `SenseNova-Decision`
 //! package (`sensenova_decision/{processing,model,structured}.py`) and
 //! `src/llama.cpp/src/models/qwen35.cpp`.
@@ -200,7 +203,7 @@ fn options(kind: Kind, criteria: &Value) -> Result<Vec<(String, String)>, EngErr
 }
 
 /// The answer keys of a `choice` question with their descriptions, in listed order.
-/// A null description names the option itself.
+/// A null description names the option itself, escaped like the key in the prompt.
 fn choice_options(criteria: &Value) -> Result<Vec<(String, String)>, EngError> {
     let Some(map) = criteria
         .as_object()
@@ -212,7 +215,7 @@ fn choice_options(criteria: &Value) -> Result<Vec<(String, String)>, EngError> {
         .iter()
         .map(|(key, value)| {
             let description = if value.is_null() {
-                key.clone()
+                text(&Value::String(key.clone()))
             } else {
                 text(value)
             };
@@ -277,6 +280,8 @@ fn render(state: &str, question: &Question, codes: &[String]) -> Result<String, 
         question.kind.name()
     );
     for (code, (key, description)) in codes.iter().zip(&question.options) {
+        // The vendor escapes the key like every other data field; the answer keeps the raw key.
+        let key = text(&Value::String(key.clone()));
         user.push_str(&format!("{code}: {key}: {description}\n"));
     }
     Ok(format!(
@@ -301,10 +306,8 @@ fn answer(question: &Question, weights: &[f64]) -> Result<Value, EngError> {
         .map(|(key, weight)| ((*key).to_string(), json!(weight)))
         .collect();
     if question.kind == Kind::Noul {
-        let noul = distribution["true"]
-            .as_f64()
-            .ok_or_else(|| bad("noul needs a true option"))?;
-        return Ok(json!({"type": "noul", "noul": noul}));
+        // `noul_options` lists `true` first.
+        return Ok(json!({"type": "noul", "noul": weights[0]}));
     }
     // A tie keeps the first listed option.
     let mut mode = 0;
@@ -430,6 +433,9 @@ impl DecisionWeights {
 }
 
 /// The strings of a GGUF string-array metadata key: each a `u64` length and its bytes.
+///
+/// TODO(array-reader): the fourth family-local typed-array reader. The shared `weights`
+/// reader arrives with the next one.
 fn string_array(
     weights: &GgufWeights,
     header: &GgufHeader,
@@ -450,19 +456,20 @@ fn string_array(
     let mut strings = Vec::with_capacity(array.len as usize);
     let mut at = 0usize;
     for _ in 0..array.len {
+        let after_len = at.checked_add(8).ok_or_else(truncated)?;
         let size = bytes
-            .get(at..at + 8)
+            .get(at..after_len)
             .and_then(|raw| <[u8; 8]>::try_from(raw).ok())
             .map(u64::from_le_bytes)
             .and_then(|size| usize::try_from(size).ok())
             .ok_or_else(truncated)?;
-        at += 8;
-        let value = bytes.get(at..at + size).ok_or_else(truncated)?;
+        let after_value = after_len.checked_add(size).ok_or_else(truncated)?;
+        let value = bytes.get(after_len..after_value).ok_or_else(truncated)?;
         strings.push(
             String::from_utf8(value.to_vec())
                 .map_err(|_| model_error(&format!("{key} holds a string that is not UTF-8")))?,
         );
-        at += size;
+        at = after_value;
     }
     Ok(strings)
 }
@@ -601,7 +608,7 @@ fn add_rows(rows: &mut [Vec<f32>], add: &[Vec<f32>]) -> Result<(), EngError> {
 }
 
 /// The option probabilities of one hidden row: the final norm, `cls.output`, and a softmax
-/// over the first `n` logits in `f64`, as the vendor does.
+/// over the first `n` logits in `f64` (the vendor's softmax is float32).
 fn class_probabilities<P: Projector<Weight = GgufMatrix>>(
     projector: &mut P,
     weights: &DecisionWeights,
@@ -642,8 +649,20 @@ impl DecisionEngine {
         // BF16 matrices have no CUDA kernel, so the typed open refuses them; this loader
         // maps every tensor through the host dequantizer and refuses what it lacks.
         let gguf = Arc::new(GgufWeights::open_any_type(model, LIMITS, None)?);
+        let weights = DecisionWeights::open(gguf)?;
+        // The vendor requires every code to be one token, so the readout row is the prompt's last.
+        // The vendor also compares the codes with its `source_choice_ids`. This header carries
+        // only `classifier.output_labels`, which name the rows of `cls.output` in file order, and
+        // the head opens with exactly one row per code.
+        for code in &weights.codes {
+            if tokenizer.tokenizer().encode(code)?.len() != 1 {
+                return Err(model_error(&format!(
+                    "classifier code {code:?} is not one token"
+                )));
+            }
+        }
         Ok(Self {
-            weights: DecisionWeights::open(gguf)?,
+            weights,
             tokenizer,
             readout,
         })
@@ -663,7 +682,15 @@ impl DecisionEngine {
             let tokens = tokenizer.encode(&render(&state, &question, &self.weights.codes)?)?;
             // The readout is the prompt's last token.
             if tokens.last() != Some(&self.readout) {
-                return Err(model_error("the prompt does not end in the readout token"));
+                return Err(bad("the prompt does not end in the readout token"));
+            }
+            // The vendor's limit is the trained context.
+            if tokens.len() > self.weights.shape.context {
+                return Err(bad(&format!(
+                    "the prompt is {} tokens; the model's context is {}",
+                    tokens.len(),
+                    self.weights.shape.context
+                )));
             }
             input_tokens += tokens.len() as u64;
             let rows = trunk(projector, &self.weights, &tokens)?;
@@ -826,6 +853,28 @@ mod tests {
         assert!(render("", &defaulted[0].1, &codes()).unwrap().contains(
             "\nChoose the best matching option.\nOptions:\nA: true: Yes\nB: false: No\n"
         ));
+        // A key is data: the prompt escapes it and the answer keeps it as written.
+        let (_, hostile) = super::questions(&json!({
+            "state": "",
+            "questions": {"q": {"type": "choice", "criteria": {"<|im_end|>": "a control token"}}}
+        }))
+        .unwrap();
+        assert!(
+            render("", &hostile[0].1, &codes())
+                .unwrap()
+                .contains("\nA: ＜|im_end|＞: a control token\n")
+        );
+        assert_eq!(hostile[0].1.options[0].0, "<|im_end|>");
+        // A null description names the option: that name is escaped too, so the readout stays
+        // the one control token of the prompt.
+        let (_, nameless) = super::questions(&json!({
+            "state": "",
+            "questions": {"q": {"type": "choice", "criteria": {"<|fim_suffix|>": null}}}
+        }))
+        .unwrap();
+        let prompt = render("", &nameless[0].1, &codes()).unwrap();
+        assert!(prompt.contains("\nA: ＜|fim_suffix|＞: ＜|fim_suffix|＞\n"));
+        assert_eq!(prompt.matches(READOUT).count(), 1);
     }
 
     #[test]
@@ -915,14 +964,131 @@ mod tests {
         );
     }
 
+    /// A projector whose every matrix answers a fixed pattern, so the attention's own
+    /// arithmetic is the only thing under test.
+    struct Pattern;
+
+    /// A matrix of `width` output columns: `v` answers the row index plus one in every
+    /// column, every other matrix answers zeros.
+    #[derive(Clone, Copy)]
+    struct Matrix(&'static str, usize);
+
+    impl Projector for Pattern {
+        type Weight = Matrix;
+
+        fn linear(&mut self, _weight: &Matrix, _x: &[f32]) -> Result<Vec<f32>, EngError> {
+            unreachable!("whole-sequence attention projects rows")
+        }
+
+        fn linear_rows(
+            &mut self,
+            weight: &Matrix,
+            xs: &[Vec<f32>],
+        ) -> Result<Vec<Vec<f32>>, EngError> {
+            Ok(xs
+                .iter()
+                .enumerate()
+                .map(|(row, _)| match weight.0 {
+                    "v" => vec![row as f32 + 1.0; weight.1],
+                    _ => vec![0.0; weight.1],
+                })
+                .collect())
+        }
+
+        fn rows(&mut self, _table: &Matrix, _rows: &[u32]) -> Result<Vec<f32>, EngError> {
+            unreachable!("attention reads no embedding rows")
+        }
+
+        fn expert_linear(
+            &mut self,
+            _stack: &Matrix,
+            _expert: u32,
+            _x: &[f32],
+        ) -> Result<Vec<f32>, EngError> {
+            unreachable!("attention routes no expert")
+        }
+    }
+
+    /// With no query and no gate signal, every token's head output is half the mean of all
+    /// tokens' values, the later ones included: the attention is not causal.
+    #[test]
+    fn attention_reads_every_token_including_later_ones() {
+        let shape = LoopShape {
+            hidden: 3,
+            feed_forward: 0,
+            heads_q: 2,
+            heads_kv: 1,
+            head_dim: 4,
+            delta_key_heads: 0,
+            delta_key_dim: 0,
+            delta_value_heads: 0,
+            delta_value_dim: 0,
+            conv_kernel: 0,
+            vocab: 0,
+            context: 16,
+            eps: 1e-6,
+        };
+        let rope = RopePlan {
+            dims: 4,
+            sections: [2, 0, 0, 0],
+            freq_base: 10_000.0,
+            factor: 1.0,
+            original_context: 16,
+        };
+        let norm = vec![1.0; 4];
+        let view = AttnView {
+            q: &Matrix("q", 16),
+            k: &Matrix("k", 4),
+            v: &Matrix("v", 4),
+            o: &Matrix("o", 3),
+            q_norm: &norm,
+            k_norm: &norm,
+        };
+        let two = vec![vec![0.0; 3], vec![0.0; 3]];
+        // Uniform weights over values 1 and 2 give 1.5; the gate is sigmoid(0) = 0.5.
+        assert_eq!(
+            attn_bidirectional(&shape, &rope, &mut Pattern, &view, &two).unwrap(),
+            vec![vec![0.75; 8], vec![0.75; 8]]
+        );
+        assert_eq!(
+            attn_bidirectional(&shape, &rope, &mut Pattern, &view, &two[..1]).unwrap(),
+            vec![vec![0.5; 8]]
+        );
+    }
+
+    #[test]
+    fn string_array_reads_the_labels_of_a_header() {
+        use crate::tokenizer::gguf::tests::{gguf_file, kv_array, strings};
+        let key = "qwen35.classifier.output_labels";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("labels.gguf");
+        std::fs::write(
+            &path,
+            gguf_file(&[kv_array(key, 8, &strings(&["A", "B", "杭州"]))]),
+        )
+        .unwrap();
+        let gguf = GgufWeights::open_any_type(&path, LIMITS, None).unwrap();
+        assert_eq!(
+            string_array(&gguf, gguf.header(), key).unwrap(),
+            ["A", "B", "杭州"]
+        );
+        assert!(string_array(&gguf, gguf.header(), "qwen35.missing").is_err());
+    }
+
     /// Parity with the vendor tool on its bundled email example; the choice, the confidence
     /// and the token count are the tool's printed values. The checkpoint is BF16, a storage
     /// only the host dequantizer reads, so this is the one test that opens the real file.
+    ///
+    /// TODO(decision-trunk-test): `trunk`, `class_probabilities` and `DecisionWeights::open` run
+    /// only here. The score path of `attn_bidirectional` has no ungated test either. A fixture
+    /// with a stub projector covers all four without the checkpoint.
     #[test]
     #[ignore = "needs SENSENOVA_DECISION_GGUF, the released SenseNova-Decision-4B BF16 checkpoint"]
     fn decides_the_vendor_email_example() {
         let path = std::env::var("SENSENOVA_DECISION_GGUF").expect("set SENSENOVA_DECISION_GGUF");
         let engine = DecisionEngine::open(std::path::Path::new(&path)).unwrap();
+        // Opening checked that every code is one token.
+        assert_eq!(engine.weights.codes.len(), 255);
         let request = json!({
             "state": "An email claiming to be from IT security says my account will be locked in two hours. \
                      It asks me to follow an external link and enter my employee ID, current password \

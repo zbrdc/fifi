@@ -179,6 +179,10 @@ impl GgufProjector {
     }
 
     /// Splits every [`Projector::linear_rows`] projection over at most `workers` threads.
+    ///
+    /// TODO(proj-split): `row_spans` and this builder's join are `host_rows::RowSplit` and
+    /// `in_parts` written a second time. Fold them at the second caller that splits stored
+    /// rows.
     pub(crate) fn with_workers(mut self, workers: usize) -> Self {
         self.workers = workers.max(1);
         self

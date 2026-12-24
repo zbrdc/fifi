@@ -104,6 +104,10 @@ pub(crate) trait Projector {
     ///
     /// The default calls [`Self::linear`] per row. A projector that streams a matrix from
     /// storage reads each stored row once instead of once per row of `xs`.
+    ///
+    /// TODO(proj-rows): a flat buffer with a row width replaces the `Vec` per row. The `Vec`
+    /// costs one allocation per token per projection. Take the flat shape at the second
+    /// implementor of this method.
     fn linear_rows(
         &mut self,
         weight: &Self::Weight,
