@@ -149,88 +149,113 @@ fn questions(request: &Value) -> Result<(String, Vec<(String, Question)>), EngEr
         Some(Value::Object(map)) if !map.is_empty() => map,
         _ => return Err(bad("questions must be a nonempty object")),
     };
-    let mut out = Vec::with_capacity(entries.len());
-    for (name, value) in entries {
-        let Some(question) = value.as_object() else {
-            return Err(bad("each question must be an object"));
-        };
-        let kind = match question.get("type").and_then(Value::as_str) {
-            Some("choice") => Kind::Choice,
-            Some("noul") => Kind::Noul,
-            Some("score") => Kind::Score,
-            Some("bbox" | "box" | "temporal_grounding") => {
-                return Err(bad("localization questions need the vision path"));
-            }
-            _ => return Err(bad("question type must be choice, noul or score")),
-        };
-        let query = match question.get("instructions") {
-            None | Some(Value::Null) => String::new(),
-            Some(value) => text(value),
-        };
-        let criteria = question.get("criteria").cloned().unwrap_or(Value::Null);
-        let mut options = Vec::new();
-        match kind {
-            Kind::Choice => {
-                let Some(map) = criteria
-                    .as_object()
-                    .filter(|map| !map.is_empty() && map.len() <= 255)
-                else {
-                    return Err(bad("choice requires an object with 1..255 options"));
-                };
-                for (key, value) in map {
-                    // A null description names the option itself.
-                    let description = if value.is_null() {
-                        key.clone()
-                    } else {
-                        text(value)
-                    };
-                    options.push((key.clone(), description));
-                }
-            }
-            Kind::Score => {
-                let Some(levels) = criteria
-                    .as_array()
-                    .filter(|levels| !levels.is_empty() && levels.len() <= 10)
-                else {
-                    return Err(bad("score requires an array of 1..10 levels"));
-                };
-                for (level, value) in levels.iter().enumerate() {
-                    options.push((level.to_string(), text(value)));
-                }
-            }
-            Kind::Noul => {
-                let given = match &criteria {
-                    Value::Null => Map::new(),
-                    Value::Object(map) => map.clone(),
-                    _ => return Err(bad("noul criteria may only contain true and false")),
-                };
-                if given.keys().any(|key| key != "true" && key != "false") {
-                    return Err(bad("noul criteria may only contain true and false"));
-                }
-                for key in ["true", "false"] {
-                    options.push((
-                        key.to_string(),
-                        match given.get(key) {
-                            // The vendor's defaults for a missing definition.
-                            None => if key == "true" { "Yes" } else { "No" }.to_string(),
-                            Some(Value::Null) => key.to_string(),
-                            Some(value) => text(value),
-                        },
-                    ));
-                }
-            }
+    let questions = entries
+        .iter()
+        .map(|(name, value)| question(value).map(|question| (name.clone(), question)))
+        .collect::<Result<Vec<_>, EngError>>()?;
+    Ok((state, questions))
+}
+
+/// One entry of the `questions` object.
+fn question(value: &Value) -> Result<Question, EngError> {
+    let Some(object) = value.as_object() else {
+        return Err(bad("each question must be an object"));
+    };
+    let kind = kind(object.get("type"))?;
+    let query = match object.get("instructions") {
+        None | Some(Value::Null) => String::new(),
+        Some(value) => text(value),
+    };
+    let criteria = object.get("criteria").cloned().unwrap_or(Value::Null);
+    let options = options(kind, &criteria)?;
+    Ok(Question {
+        kind,
+        query,
+        options,
+        criteria,
+    })
+}
+
+/// The vendor's question types this path reads. Localization types need the vision path.
+fn kind(value: Option<&Value>) -> Result<Kind, EngError> {
+    match value.and_then(Value::as_str) {
+        Some("choice") => Ok(Kind::Choice),
+        Some("noul") => Ok(Kind::Noul),
+        Some("score") => Ok(Kind::Score),
+        Some("bbox" | "box" | "temporal_grounding") => {
+            Err(bad("localization questions need the vision path"))
         }
-        out.push((
-            name.clone(),
-            Question {
-                kind,
-                query,
-                options,
-                criteria,
-            },
-        ));
+        _ => Err(bad("question type must be choice, noul or score")),
     }
-    Ok((state, out))
+}
+
+fn options(kind: Kind, criteria: &Value) -> Result<Vec<(String, String)>, EngError> {
+    match kind {
+        Kind::Choice => choice_options(criteria),
+        Kind::Score => score_options(criteria),
+        Kind::Noul => noul_options(criteria),
+    }
+}
+
+/// The answer keys of a `choice` question with their descriptions, in listed order.
+/// A null description names the option itself.
+fn choice_options(criteria: &Value) -> Result<Vec<(String, String)>, EngError> {
+    let Some(map) = criteria
+        .as_object()
+        .filter(|map| !map.is_empty() && map.len() <= 255)
+    else {
+        return Err(bad("choice requires an object with 1..255 options"));
+    };
+    Ok(map
+        .iter()
+        .map(|(key, value)| {
+            let description = if value.is_null() {
+                key.clone()
+            } else {
+                text(value)
+            };
+            (key.clone(), description)
+        })
+        .collect())
+}
+
+/// The numbered levels of a `score` question, in listed order.
+fn score_options(criteria: &Value) -> Result<Vec<(String, String)>, EngError> {
+    let Some(levels) = criteria
+        .as_array()
+        .filter(|levels| !levels.is_empty() && levels.len() <= 10)
+    else {
+        return Err(bad("score requires an array of 1..10 levels"));
+    };
+    Ok(levels
+        .iter()
+        .enumerate()
+        .map(|(level, value)| (level.to_string(), text(value)))
+        .collect())
+}
+
+/// `true` then `false` with their definitions. A missing definition falls back to the
+/// vendor's `Yes` and `No`.
+fn noul_options(criteria: &Value) -> Result<Vec<(String, String)>, EngError> {
+    let given = match criteria {
+        Value::Null => Map::new(),
+        Value::Object(map) => map.clone(),
+        _ => return Err(bad("noul criteria may only contain true and false")),
+    };
+    if given.keys().any(|key| key != "true" && key != "false") {
+        return Err(bad("noul criteria may only contain true and false"));
+    }
+    Ok(["true", "false"]
+        .map(|key| {
+            let description = match given.get(key) {
+                None if key == "true" => "Yes".to_string(),
+                None => "No".to_string(),
+                Some(Value::Null) => key.to_string(),
+                Some(value) => text(value),
+            };
+            (key.to_string(), description)
+        })
+        .to_vec())
 }
 
 /// The vendor's prompt for one text question.
