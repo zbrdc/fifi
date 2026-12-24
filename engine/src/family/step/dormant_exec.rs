@@ -7910,6 +7910,25 @@ impl StepPlanSpec {
         self
     }
 
+    /// Carries the pair the precision policy resolved on this plan. An indexer-scored plan always
+    /// stays on the reference form. Such a plan keeps no pair and refuses a packed one, because
+    /// the pair would only mis-size a plan the executor runs as f16.
+    pub(crate) fn with_resolved_pair(
+        mut self,
+        resolution: &crate::family::kv_format::policy::KvPrecisionResolution,
+    ) -> Result<Self, EngError> {
+        if self.indexer.is_none() {
+            self.kv_pair = Some(resolution.effective);
+            return Ok(self);
+        }
+        if super::is_packed_kv_pair(resolution.effective) {
+            return Err(EngError::BadRequest(
+                "a packed FIFI_STEP_KV_FORMAT pair does not serve an indexer-scored plan".into(),
+            ));
+        }
+        Ok(self)
+    }
+
     /// Attaches canonical KV transform / stored-representation metadata to this plan spec.
     pub(crate) const fn with_kv_transform(mut self, kv_transform: KvTransformMeta) -> Self {
         self.kv_transform = kv_transform;
@@ -10987,6 +11006,61 @@ mod tests {
         assert!(
             indexed.state_layout(8, true).is_err(),
             "an indexed layout must refuse the 8-bit KV cache"
+        );
+    }
+
+    /// An indexer-scored plan keeps no resolved pair, so admission sizes the f16 state the
+    /// executor builds. A packed pair on such a plan is refused.
+    #[test]
+    fn an_indexer_scored_plan_keeps_no_resolved_pair() {
+        use crate::family::kv_format::policy::{
+            KvCapabilityTriad, KvFallbackReason, KvPrecisionResolution, KvQualificationScope,
+        };
+        let resolution = |pair| KvPrecisionResolution {
+            effective: pair,
+            requested_summary: "test".to_owned(),
+            qualification: KvQualificationScope::QualifiedOptIn,
+            caps: KvCapabilityTriad::default(),
+            adaptive_enabled: false,
+            conversion_eligible: false,
+            fallback_reason: KvFallbackReason::None,
+            fallback_detail: None,
+            estimated_kv_bytes: 0,
+        };
+        let q8 = crate::family::kv_format::KvPlanePair::uniform(
+            crate::family::kv_format::KvFormat::INT8_G32,
+            crate::family::kv_format::KvTransformMeta::NONE,
+        );
+        let dense = qwen36_plan_spec()
+            .with_resolved_pair(&resolution(q8))
+            .expect("a dense plan carries the pair");
+        assert_eq!(dense.resolved_kv_pair().expect("dense pair"), q8);
+
+        let indexer = QsaIndexerSpec::new(4, 128).expect("indexer geometry");
+        let indexed = qwen36_plan_spec()
+            .with_indexer(indexer)
+            .with_resolved_pair(&resolution(q8))
+            .expect("an indexer-scored plan is admitted");
+        assert!(indexed.kv_pair.is_none(), "it keeps no pair");
+        assert!(
+            indexed
+                .resolved_kv_pair()
+                .expect("indexed pair")
+                .k
+                .is_float(),
+            "so it resolves to the reference form"
+        );
+
+        let packed =
+            crate::family::kv_format::KvPlanePair::parse_spec("k8v4_sym").expect("packed pair");
+        let err = qwen36_plan_spec()
+            .with_indexer(indexer)
+            .with_resolved_pair(&resolution(packed))
+            .expect_err("a packed pair does not serve an indexer-scored plan");
+        assert!(
+            err.describe().contains("indexer-scored"),
+            "{}",
+            err.describe()
         );
     }
 

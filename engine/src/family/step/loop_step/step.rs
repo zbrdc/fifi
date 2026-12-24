@@ -603,14 +603,8 @@ impl<'a> LoopStep<'a> {
         if pair.k == KvFormat::F16 && pair.v == KvFormat::F16 {
             return Ok(KvStepRequest::ExplicitReference);
         }
-        if crate::family::step::is_packed_kv_pair(pair) {
-            if !crate::family::step::is_compiled_packed_kv_pair(pair) {
-                return Err(EngError::BadRequest(format!(
-                    "FIFI_STEP_KV_FORMAT={} is not implemented by the packed LoopStep attention kernels",
-                    pair.canonical_label()
-                )));
-            }
-            return Ok(KvStepRequest::ExplicitPacked(pair));
+        if let Some(request) = KvStepRequest::explicit_packed(pair)? {
+            return Ok(request);
         }
         Err(EngError::BadRequest(format!(
             "FIFI_STEP_KV_FORMAT={} is not supported by the Qwen LoopStep precision policy (supported: f16, q8)",
@@ -973,33 +967,13 @@ impl<'a> LoopStep<'a> {
 
     /// The plan spec for this model on this target, carrying the pair the precision policy
     /// resolved. Admission, the startup reserve and the executor all read the pair from here.
-    /// Refuses a packed KV pair for an indexer-scored plan. The executor keeps such a plan on
-    /// the reference form, so the pair would only mis-size it.
-    fn refuse_packed_for_indexed_plan(
-        spec: &StepPlanSpec,
-        resolution: &crate::family::kv_format::policy::KvPrecisionResolution,
-    ) -> Result<(), EngError> {
-        if spec.indexer.is_some() && crate::family::step::is_packed_kv_pair(resolution.effective) {
-            return Err(EngError::BadRequest(
-                "a packed FIFI_STEP_KV_FORMAT pair does not serve an indexer-scored plan".into(),
-            ));
-        }
-        Ok(())
-    }
-
     pub(crate) fn planned_spec(
         ctx: Option<&CudaContext>,
         model: &Model,
     ) -> Result<StepPlanSpec, EngError> {
         let resolution = Self::kv_precision_resolution(ctx, model, Self::env_step_kv_request()?)?;
         let spec = Self::plan_spec(model, Self::q8_from_resolution(&resolution))?;
-        Self::refuse_packed_for_indexed_plan(&spec, &resolution)?;
-        // An indexer-scored plan always stays on the reference form, so it keeps no pair.
-        Ok(if spec.indexer.is_none() {
-            spec.with_precision_resolution(&resolution)
-        } else {
-            spec
-        })
+        spec.with_resolved_pair(&resolution)
     }
 
     pub(crate) fn plan_spec(model: &Model, q8: bool) -> Result<StepPlanSpec, EngError> {
@@ -1111,9 +1085,7 @@ impl<'a> LoopStep<'a> {
         let request = Self::env_step_kv_request()?;
         let resolution = Self::kv_precision_resolution(Some(&ctx), model, request)?;
         let q8 = Self::q8_from_resolution(&resolution);
-        let spec = Self::plan_spec(model, q8)?;
-        Self::refuse_packed_for_indexed_plan(&spec, &resolution)?;
-        let spec = spec.with_precision_resolution(&resolution);
+        let spec = Self::plan_spec(model, q8)?.with_resolved_pair(&resolution)?;
         Self::open_spec_planned(
             ctx,
             weights,
@@ -1128,11 +1100,8 @@ impl<'a> LoopStep<'a> {
             |q8| {
                 let mut desc = StepSpec::from_qwen(model, routing, q8)?;
                 // The executor reads the pair the policy resolved, not the q8 flag alone, so a
-                // packed request reaches the kernels that implement it. An indexer-scored plan
-                // keeps no pair: it always stays on the reference form.
-                if desc.plan_spec.indexer.is_none() {
-                    desc.plan_spec = desc.plan_spec.with_precision_resolution(&resolution);
-                }
+                // packed request reaches the kernels that implement it.
+                desc.plan_spec = desc.plan_spec.with_resolved_pair(&resolution)?;
                 Ok(desc)
             },
         )

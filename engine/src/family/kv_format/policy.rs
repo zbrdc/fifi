@@ -796,6 +796,21 @@ impl KvStepRequest {
             Some(true) => Self::ExplicitInt8G32,
         }
     }
+
+    /// The request for an explicit packed pair, or `None` for a pair that is not packed. Refuses a
+    /// packed pair that no packed LoopStep attention kernel implements.
+    pub(crate) fn explicit_packed(pair: KvPlanePair) -> Result<Option<Self>, EngError> {
+        if !crate::family::step::is_packed_kv_pair(pair) {
+            return Ok(None);
+        }
+        if !crate::family::step::is_compiled_packed_kv_pair(pair) {
+            return Err(EngError::BadRequest(format!(
+                "FIFI_STEP_KV_FORMAT={} is not implemented by the packed LoopStep attention kernels",
+                pair.canonical_label()
+            )));
+        }
+        Ok(Some(Self::ExplicitPacked(pair)))
+    }
 }
 
 /// The step's plane pair for a checkpoint its loop shape describes, resolved through the shared
@@ -1347,6 +1362,22 @@ mod step_resolution_tests {
             "{}",
             err.describe()
         );
+
+        // The candidate says the same thing as a capability, and says the opposite on the
+        // geometry the kernels serve.
+        let device = ampere_device_ref();
+        let candidate = |shape: &LoopShape| {
+            packed_kv_candidate(pair, shape, Some(&device), |_| Ok(1)).expect("candidate")
+        };
+        let unsupported = candidate(&shape);
+        assert_eq!(
+            unsupported.unavailable_reason,
+            KvFallbackReason::UnsupportedGeometry
+        );
+        assert!(!unsupported.caps.can_store && !unsupported.caps.has_native_arithmetic);
+        let runnable = candidate(&qwen36_shape());
+        assert!(runnable.caps.can_store && runnable.caps.can_convert_and_consume);
+        assert_eq!(runnable.unavailable_reason, KvFallbackReason::None);
     }
 
     #[test]
