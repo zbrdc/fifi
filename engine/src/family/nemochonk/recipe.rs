@@ -224,10 +224,10 @@ pub(super) fn open_ungated_store_and_ledger(
     let info = ctx.memory_info()?;
     let bound = ctx.dense_ledger()?;
     let adopt = bound.is_none();
-    let ledger = match bound {
-        Some(ledger) => ledger,
-        None => ResourceLedger::cuda_device_snapshot(ctx.physical_device_key(), info)?,
-    };
+    let ledger = bound.map_or_else(
+        || ResourceLedger::cuda_device_snapshot(ctx.physical_device_key(), info),
+        Ok,
+    )?;
     let (mut max_up, mut max_dn) = (0u64, 0u64);
     let layer_bytes: Vec<u64> = moe_names
         .iter()
