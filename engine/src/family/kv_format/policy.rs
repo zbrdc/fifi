@@ -900,35 +900,12 @@ pub(crate) fn step_kv_resolution(
         KvStepRequest::ExplicitReference => KvPrecisionPolicy::explicit_pinned(f16_pair),
         KvStepRequest::ExplicitInt8G32 => KvPrecisionPolicy::explicit_pinned(q8_pair),
         KvStepRequest::ExplicitPacked(pair) => {
-            // The compiled packed kernels and the geometry are the technical gate; the
-            // qualification is always Experimental, so the research opt-in decides.
-            let packed_runnable = crate::family::step::is_compiled_packed_kv_pair(pair)
-                && crate::family::step::packed_kv_geometry_ok(
-                    shape.heads_q,
-                    shape.heads_kv,
-                    shape.head_dim,
-                );
-            candidates.push(KvCandidateCapability {
+            candidates.push(packed_kv_candidate(
                 pair,
-                caps: KvCapabilityTriad {
-                    can_store: true,
-                    can_convert_and_consume: packed_runnable && device.is_some(),
-                    has_native_arithmetic: true,
-                },
-                qualification: if packed_runnable {
-                    KvQualificationScope::Experimental
-                } else {
-                    KvQualificationScope::Unsupported
-                },
-                bytes_per_position: bytes_per_position(pair)?,
-                perf_rank: 0,
-                quality_rank: 2,
-                unavailable_reason: if packed_runnable {
-                    KvFallbackReason::None
-                } else {
-                    KvFallbackReason::UnsupportedGeometry
-                },
-            });
+                shape,
+                device,
+                &bytes_per_position,
+            )?);
             KvPrecisionPolicy::explicit_pinned(pair)
         }
     };
@@ -937,6 +914,44 @@ pub(crate) fn step_kv_resolution(
         record_refusal(gate, q8_reason.label());
     }
     Ok(resolution)
+}
+
+/// The capability a compiled packed pair has on this target. No receipt names a packed pair, so
+/// the scope is `Experimental`. A pair without a compiled kernel or an admissible geometry is
+/// `Unsupported`.
+fn packed_kv_candidate(
+    pair: KvPlanePair,
+    shape: &crate::family::step::loop_shape::LoopShape,
+    device: Option<&crate::family::execution_identity::DeviceRef>,
+    bytes_per_position: impl Fn(KvPlanePair) -> Result<u64, EngError>,
+) -> Result<KvCandidateCapability, EngError> {
+    let runnable = crate::family::step::is_compiled_packed_kv_pair(pair)
+        && crate::family::step::packed_kv_geometry_ok(
+            shape.heads_q,
+            shape.heads_kv,
+            shape.head_dim,
+        );
+    Ok(KvCandidateCapability {
+        pair,
+        caps: KvCapabilityTriad {
+            can_store: true,
+            can_convert_and_consume: runnable && device.is_some(),
+            has_native_arithmetic: true,
+        },
+        qualification: if runnable {
+            KvQualificationScope::Experimental
+        } else {
+            KvQualificationScope::Unsupported
+        },
+        bytes_per_position: bytes_per_position(pair)?,
+        perf_rank: 0,
+        quality_rank: 2,
+        unavailable_reason: if runnable {
+            KvFallbackReason::None
+        } else {
+            KvFallbackReason::UnsupportedGeometry
+        },
+    })
 }
 
 /// The step's `Int8G32` answer for a checkpoint described by its loop shape: the automatic answer
