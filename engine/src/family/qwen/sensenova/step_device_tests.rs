@@ -1,5 +1,5 @@
 //! The slice-C decode parity rig: the device trunk executor
-//! ([`LoopStep`](super::step::LoopStep)) against the CPU reference
+//! ([`LoopStep`](crate::family::step::loop_step::step::LoopStep)) against the CPU reference
 //! (`family/qwen/sensenova/step.rs`) on the released Q4_K_M checkpoint — the same file,
 //! the same tokens, both paths opened once and stepped in lockstep. The 24-token smoke
 //! prompt is the CPU lane's vendor-oracle prompt (`What is the capital of France?…`, the
@@ -17,8 +17,6 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::serve::CardStep;
-use super::step::{Carried, LoopStep, bytes_range, floats, le_f32, looped};
 use crate::EngError;
 use crate::family::math::rms_plain;
 use crate::family::project::Projector;
@@ -28,6 +26,9 @@ use crate::family::qwen::sensenova::step::LoopState;
 use crate::family::qwen::sensenova::step::{logits, trunk_traced};
 use crate::family::qwen::sensenova::weights::{Layer, LoopWeights, Mixer};
 use crate::family::session::TokenStepper;
+use crate::family::step::dormant_exec::{bytes_range, floats, le_f32};
+use crate::family::step::loop_step::serve::CardStep;
+use crate::family::step::loop_step::step::{Carried, LoopStep, looped};
 use crate::kernels::cuda::prefill::attn_prep_chunk::{
     AttnPrepChunkCall, AttnPrepChunkShape, PrepChunkMode,
 };
@@ -113,7 +114,7 @@ fn open_rig(what: &str) -> Option<Rig> {
         weights.rope(),
         crate::family::kv_format::policy::CheckpointIdentity::fixture(),
     );
-    let loaded = super::serve::load_model(&ctx, &file, &model).unwrap();
+    let loaded = crate::family::step::loop_step::serve::load_model(&ctx, &file, &model).unwrap();
     let projector = weights.projector();
     Some((ctx, loaded, weights, projector))
 }
@@ -146,7 +147,7 @@ fn open_card<'a>(
     weights: &LoopWeights,
     cache_rows: usize,
 ) -> LoopStep<'a> {
-    let model = super::step::looped(
+    let model = crate::family::step::loop_step::step::looped(
         weights.shape(),
         weights.plan().visits(),
         weights.rope(),
@@ -1095,7 +1096,7 @@ fn card_runs_the_routed_expert_model_of_the_lineage() {
     .unwrap();
     let mut projector = GgufProjector::new(file.clone());
     // The model has one residual stream; the routing of a two-stream range is unused.
-    let routing = super::step::Routing {
+    let routing = crate::family::step::loop_step::step::Routing {
         pre_scale: 1.0,
         iterations: 1,
         fixed_identity: true,
@@ -1258,19 +1259,20 @@ fn card_records_where_windows_leave_the_served_decodes_bits() {
         let sessions: usize =
             std::env::var("FIFI_WINDOW_PARITY_SESSIONS").map_or(16, |v| v.parse().unwrap());
         let mut guard = acquire_card_guard().unwrap();
-        let (_ctx, gguf, model, step, _dense) = super::serve::load_card_step(
-            std::path::Path::new(&path),
-            limits,
-            u32::MAX,
-            None,
-            false,
-            sessions,
-            false,
-            &mut guard,
-            PrefillGeometry::default(),
-            crate::family::qwen::recipe::model_of,
-        )
-        .unwrap();
+        let (_ctx, gguf, model, step, _dense) =
+            crate::family::step::loop_step::serve::load_card_step(
+                std::path::Path::new(&path),
+                limits,
+                u32::MAX,
+                None,
+                false,
+                sessions,
+                false,
+                &mut guard,
+                PrefillGeometry::default(),
+                crate::family::qwen::recipe::model_of,
+            )
+            .unwrap();
         let (vocab, hidden) = (model.shape.vocab, model.shape.hidden);
         let mut card = CardDevice::new_for_shape(step, &gguf, vocab, hidden, 0).unwrap();
         let ids = ids_of(vocab);
@@ -1321,10 +1323,10 @@ fn card_records_where_windows_leave_the_served_decodes_bits() {
     let file = Arc::new(
         GgufWeights::open_any_type(&std::path::PathBuf::from(&path), limits, None).unwrap(),
     );
-    let (model, routing) = super::serve::model_of(&file).unwrap();
+    let (model, routing) = crate::family::qwen::recipe::model_of(&file).unwrap();
     let ctx = Rc::new(CudaContext::new().unwrap());
     let loaded: &'static crate::family::project::cuda::CudaWeights = Box::leak(Box::new(
-        super::serve::load_model(&ctx, &file, &model).unwrap(),
+        crate::family::step::loop_step::serve::load_model(&ctx, &file, &model).unwrap(),
     ));
     let Model { shape, .. } = &model;
     let open = || {
@@ -1369,8 +1371,8 @@ fn card_records_where_windows_leave_the_served_decodes_bits() {
 #[test]
 #[ignore = "real checkpoint: set FIFI_WINDOW_PARITY_GGUF"]
 fn card_records_whether_pooled_windows_keep_each_parts_decode_bits() {
-    use super::step::LoopPart;
     use crate::family::step::card_device::{CardDevice, acquire_card_guard};
+    use crate::family::step::loop_step::step::LoopPart;
     use crate::family::step::pooled_host::PooledDeviceStep;
     use crate::family::step::prefill_geometry::PrefillGeometry;
     use crate::family::step::stepper::DeviceStep;
@@ -1414,7 +1416,7 @@ fn card_records_whether_pooled_windows_keep_each_parts_decode_bits() {
         max_tensor_bytes: 8 << 30,
     };
     let mut guard = acquire_card_guard().unwrap();
-    let (_ctx, gguf, model, step, _dense) = super::serve::load_card_step(
+    let (_ctx, gguf, model, step, _dense) = crate::family::step::loop_step::serve::load_card_step(
         std::path::Path::new(&path),
         limits,
         u32::MAX,
@@ -1542,10 +1544,10 @@ fn card_windows_beside_their_steps_through_the_verify_paths() {
         )
         .unwrap(),
     );
-    let (model, routing) = super::serve::model_of(&file).unwrap();
+    let (model, routing) = crate::family::qwen::recipe::model_of(&file).unwrap();
     let ctx = Rc::new(CudaContext::new().unwrap());
     let loaded: &'static CudaWeights = Box::leak(Box::new(
-        super::serve::load_model(&ctx, &file, &model).unwrap(),
+        crate::family::step::loop_step::serve::load_model(&ctx, &file, &model).unwrap(),
     ));
     let Model { shape, .. } = &model;
     let count: usize =
@@ -1676,14 +1678,14 @@ fn the_served_stepper_runs_the_routed_expert_model() {
         .iter()
         .map(|c| u32::from_le_bytes(*c))
         .collect();
-    let (model, routing) = super::serve::model_of(&file).unwrap();
+    let (model, routing) = crate::family::qwen::recipe::model_of(&file).unwrap();
     assert!(
         model.experts.is_some(),
         "the file is not the routed-expert model"
     );
     let ctx = Rc::new(CudaContext::new().unwrap());
     let loaded: &'static CudaWeights = Box::leak(Box::new(
-        super::serve::load_model(&ctx, &file, &model).unwrap(),
+        crate::family::step::loop_step::serve::load_model(&ctx, &file, &model).unwrap(),
     ));
     let step = LoopStep::open_model(ctx.clone(), loaded, &model, routing, ids.len() + 1).unwrap();
     let mut card = CardStep::new(step, &file, &model).unwrap();
@@ -1742,9 +1744,9 @@ fn the_token_step_has_the_rows_and_the_pick_of_the_host_step() {
         )
         .unwrap(),
     );
-    let (model, routing) = super::serve::model_of(&file).unwrap();
+    let (model, routing) = crate::family::qwen::recipe::model_of(&file).unwrap();
     let ctx = Rc::new(CudaContext::new().unwrap());
-    let loaded = super::serve::load_model(&ctx, &file, &model).unwrap();
+    let loaded = crate::family::step::loop_step::serve::load_model(&ctx, &file, &model).unwrap();
     let shape = model.shape;
     let embd = crate::family::project::gguf::GgufMatrix::new(
         file.header(),
@@ -1831,10 +1833,10 @@ fn card_reports_the_served_greedy_step_with_and_without_the_device_pick() {
         )
         .unwrap(),
     );
-    let (model, routing) = super::serve::model_of(&file).unwrap();
+    let (model, routing) = crate::family::qwen::recipe::model_of(&file).unwrap();
     let ctx = Rc::new(CudaContext::new().unwrap());
     let loaded: &'static CudaWeights = Box::leak(Box::new(
-        super::serve::load_model(&ctx, &file, &model).unwrap(),
+        crate::family::step::loop_step::serve::load_model(&ctx, &file, &model).unwrap(),
     ));
     let rows = prompt + 2 * STEPS + 32;
     let step = LoopStep::open_model(ctx.clone(), loaded, &model, routing, rows).unwrap();
@@ -1910,9 +1912,9 @@ fn the_planned_step_takes_the_context_the_device_admits() {
         )
         .unwrap(),
     );
-    let (model, routing) = super::serve::model_of(&file).unwrap();
+    let (model, routing) = crate::family::qwen::recipe::model_of(&file).unwrap();
     let ctx = Rc::new(CudaContext::new().unwrap());
-    let loaded = super::serve::load_model(&ctx, &file, &model).unwrap();
+    let loaded = crate::family::step::loop_step::serve::load_model(&ctx, &file, &model).unwrap();
     let keep_free = DEVICE.runtime_overhead_floor;
     let per_position = LoopStep::bytes_per_position(&model).unwrap();
     let before = ctx.memory_info().unwrap().free as u64;
@@ -1933,7 +1935,9 @@ fn the_planned_step_takes_the_context_the_device_admits() {
         model.family,
         (rows as u64 * per_position) as f64 / (1u64 << 30) as f64
     );
-    assert!(rows <= wanted && rows >= wanted.min(super::step::PREFILL_ROWS));
+    assert!(
+        rows <= wanted && rows >= wanted.min(crate::family::step::loop_step::step::PREFILL_ROWS)
+    );
     assert!(
         after >= keep_free / 2,
         "the plan left {after} bytes free, far under the {keep_free} it was told to keep"
@@ -1981,9 +1985,9 @@ fn card_reports_the_parts_of_a_served_step() {
         )
         .unwrap(),
     );
-    let (model, routing) = super::serve::model_of(&file).unwrap();
+    let (model, routing) = crate::family::qwen::recipe::model_of(&file).unwrap();
     let ctx = Rc::new(CudaContext::new().unwrap());
-    let loaded = super::serve::load_model(&ctx, &file, &model).unwrap();
+    let loaded = crate::family::step::loop_step::serve::load_model(&ctx, &file, &model).unwrap();
     let shape = model.shape;
     let embd = crate::family::project::gguf::GgufMatrix::new(
         file.header(),
@@ -2109,7 +2113,7 @@ fn card_reports_where_an_exact_chunk_leaves_the_exact_row() {
     )
     .unwrap();
     let mut projector = GgufProjector::new(file.clone());
-    let routing = super::step::Routing {
+    let routing = crate::family::step::loop_step::step::Routing {
         pre_scale: 1.0,
         iterations: 1,
         fixed_identity: true,
@@ -3327,10 +3331,10 @@ fn card_chunk_of_one_against_the_decode_walk() {
 
 #[test]
 fn dormant_loopstep_arm_d_exactness_cancellation_and_graph_replay() {
-    use super::step::LoopStep;
     use crate::family::project::cuda::{CudaWeight, CudaWeights};
     use crate::family::step::dormant_exec::{DormantExecConfig, DormantMode};
     use crate::family::step::loop_shape::{LoopShape, RopePlan};
+    use crate::family::step::loop_step::step::LoopStep;
     use crate::family::step::trunk_recipe::{Blocks, Model, Visit, every_nth_attends};
     use crate::kernels::cuda::QuantTensor;
     use crate::weights::GgufType;
@@ -3445,7 +3449,7 @@ fn dormant_loopstep_arm_d_exactness_cancellation_and_graph_replay() {
             original_context: CACHE_ROWS,
         },
     };
-    let routing = super::step::Routing {
+    let routing = crate::family::step::loop_step::step::Routing {
         pre_scale: 1.0,
         iterations: 1,
         fixed_identity: false,
@@ -3800,11 +3804,12 @@ fn dormant_loopstep_arm_d_exactness_cancellation_and_graph_replay() {
 #[test]
 #[ignore = "full-model card benchmark: DORMANT_BENCH_GGUF, DORMANT_BENCH_TOKENIZER, DORMANT_BENCH_OUT_JSON, optional DORMANT_BENCH_CONTEXTS, DORMANT_BENCH_DECODE_STEPS"]
 fn card_dormant_multicontext_needle_itl_and_memory_bench() {
-    use super::serve::{load_model, model_of};
-    use super::step::LoopStep;
     use crate::family::mem::process_resident_bytes;
     use crate::family::project::Projector;
     use crate::family::project::gguf::{GgufMatrix, GgufProjector};
+    use crate::family::qwen::recipe::model_of;
+    use crate::family::step::loop_step::serve::load_model;
+    use crate::family::step::loop_step::step::LoopStep;
     use crate::weights::{GgufLimits, GgufWeights};
     use std::time::Instant;
 
@@ -4112,8 +4117,9 @@ fn sensenova_dflash2_depth_sweep() {
         )
         .expect("open target gguf"),
     );
-    let (model, routing) = super::serve::model_of(&gguf).expect("model_of");
-    let loaded = super::serve::load_model(&ctx, &gguf, &model).expect("load_model");
+    let (model, routing) = crate::family::qwen::recipe::model_of(&gguf).expect("model_of");
+    let loaded =
+        crate::family::step::loop_step::serve::load_model(&ctx, &gguf, &model).expect("load_model");
     let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
     let bundle = bundle_from_gguf(std::path::Path::new(&target_path)).expect("gguf tokenizer");
     let tok = bundle.tokenizer();
@@ -4503,8 +4509,9 @@ fn sensenova_dflash2_long_context_sweep() {
         )
         .expect("open target gguf"),
     );
-    let (model, routing) = super::serve::model_of(&gguf).expect("model_of");
-    let loaded = super::serve::load_model(&ctx, &gguf, &model).expect("load_model");
+    let (model, routing) = crate::family::qwen::recipe::model_of(&gguf).expect("model_of");
+    let loaded =
+        crate::family::step::loop_step::serve::load_model(&ctx, &gguf, &model).expect("load_model");
     let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
     let bundle = bundle_from_gguf(std::path::Path::new(&target_path)).expect("gguf tokenizer");
     let tok = bundle.tokenizer();
@@ -5061,7 +5068,7 @@ fn loop_step_multi_session_exact_dormant_parity_grow_snapshot_and_drop_cleanup()
             original_context: CEILING_ROWS,
         },
     };
-    let routing = super::step::Routing {
+    let routing = crate::family::step::loop_step::step::Routing {
         pre_scale: 1.0,
         iterations: 1,
         fixed_identity: false,
@@ -5544,8 +5551,9 @@ fn sensenova_dflash2_multiturn_coding_bench() {
         )
         .expect("open target gguf"),
     );
-    let (model, routing) = super::serve::model_of(&gguf).expect("model_of");
-    let loaded = super::serve::load_model(&ctx, &gguf, &model).expect("load_model");
+    let (model, routing) = crate::family::qwen::recipe::model_of(&gguf).expect("model_of");
+    let loaded =
+        crate::family::step::loop_step::serve::load_model(&ctx, &gguf, &model).expect("load_model");
     let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
     let bundle = bundle_from_gguf(std::path::Path::new(&target_path)).expect("gguf tokenizer");
     let tok = bundle.tokenizer();
@@ -5596,7 +5604,7 @@ fn sensenova_dflash2_multiturn_coding_bench() {
             .map_or(0.0, |kb| kb / 1024.0)
     };
 
-    const PIECE: usize = super::step::PREFILL_ROWS;
+    const PIECE: usize = crate::family::step::loop_step::step::PREFILL_ROWS;
     // Prefills `prompt[start..]` in `PIECE`-sized chunks, returning `(delta_prefill_sec, save_prefix_ms)`
     // so initial D2H state export + tap snapshot cost is measured separately from prefill compute.
     let prefill_with_saves = |exec: &mut dyn ExecutorOps<Session = DecodeSession>,
@@ -6147,8 +6155,9 @@ fn sensenova_q8_kv_quality_and_512k_envelope() {
         )
         .expect("open target gguf"),
     );
-    let (model, routing) = super::serve::model_of(&gguf).expect("model_of");
-    let loaded = super::serve::load_model(&ctx, &gguf, &model).expect("load_model");
+    let (model, routing) = crate::family::qwen::recipe::model_of(&gguf).expect("model_of");
+    let loaded =
+        crate::family::step::loop_step::serve::load_model(&ctx, &gguf, &model).expect("load_model");
     let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
     let bundle = bundle_from_gguf(std::path::Path::new(&target_path)).expect("gguf tokenizer");
     let tok = bundle.tokenizer();
@@ -6289,7 +6298,7 @@ fn sensenova_q8_kv_quality_and_512k_envelope() {
 struct SynthG4Fixture {
     ctx: Rc<CudaContext>,
     model: crate::family::step::trunk_recipe::Model,
-    routing: super::step::Routing,
+    routing: crate::family::step::loop_step::step::Routing,
     loaded: crate::family::project::cuda::CudaWeights,
     embed_table: Vec<f32>,
 }
@@ -6407,7 +6416,7 @@ impl SynthG4Fixture {
                 original_context: SYNTH_CEILING_ROWS,
             },
         };
-        let routing = super::step::Routing {
+        let routing = crate::family::step::loop_step::step::Routing {
             pre_scale: 1.0,
             iterations: 1,
             fixed_identity: false,
@@ -6586,8 +6595,8 @@ impl SynthG4Fixture {
 
 #[test]
 fn loopstep_group4_q8_batched_window_parity_and_graph_replay() {
-    use super::step::LoopStep;
     use crate::family::sampler::{Sampler, SamplingParams};
+    use crate::family::step::loop_step::step::LoopStep;
 
     if !device_present("loopstep_group4_q8_batched_window_parity_and_graph_replay") {
         return;
@@ -6719,9 +6728,9 @@ fn loopstep_group4_q8_batched_window_parity_and_graph_replay() {
 
 #[test]
 fn loop_step_park_format_mismatch_fails_closed() {
-    use super::step::LoopStep;
     use crate::family::kv_format::KvTransformMeta;
     use crate::family::session_park::{AnchorKind, SessionParkConfig, SessionParkStore};
+    use crate::family::step::loop_step::step::LoopStep;
 
     if !device_present("loop_step_park_format_mismatch_fails_closed") {
         return;
@@ -6794,7 +6803,6 @@ fn loop_step_park_format_mismatch_fails_closed() {
 
 #[test]
 fn loop_step_q8_hadamard_end_to_end() {
-    use super::step::LoopStep;
     use crate::family::kv_disk::{HEALTHY_TEST_PROBE_RATE_BPS, Resolved, with_test_probe_rate};
     use crate::family::kv_format::KvTransformMeta;
     use crate::family::sampler::{Sampler, SamplingParams};
@@ -6804,6 +6812,7 @@ fn loop_step_q8_hadamard_end_to_end() {
         FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, TargetTapSpec,
     };
     use crate::family::step::layout::PositionEncoding;
+    use crate::family::step::loop_step::step::LoopStep;
     use crate::family::step::spec_host::TappedStep;
     use crate::family::step::state_disk::StateFamily;
 
@@ -7771,7 +7780,8 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
         (kv_bytes + recurrent_bytes, kv_bytes, recurrent_bytes)
     };
     let pump_until_idle =
-        |disk: &mut HostStoreDisk, family: &StateFamily<'_, super::step::LoopPrefixPath>| {
+        |disk: &mut HostStoreDisk,
+         family: &StateFamily<'_, crate::family::step::loop_step::step::LoopPrefixPath>| {
             let began = Instant::now();
             while disk.pending() {
                 disk.pump_with(family, PUMP_IDLE_BYTES);
@@ -7832,12 +7842,13 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
         )
         .expect("open target gguf"),
     );
-    let (model, routing) = super::serve::model_of(&gguf).expect("model_of");
+    let (model, routing) = crate::family::qwen::recipe::model_of(&gguf).expect("model_of");
     assert!(
         !LoopStep::q8_kv(Some(&ctx), &model).expect("the post-placement KV form"),
         "no receipt names SenseNova, so automatic Int8G32 falls back to F16"
     );
-    let loaded = super::serve::load_model(&ctx, &gguf, &model).expect("load_model");
+    let loaded =
+        crate::family::step::loop_step::serve::load_model(&ctx, &gguf, &model).expect("load_model");
     let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
     let bundle = bundle_from_gguf(Path::new(&target_path)).expect("gguf tokenizer");
     let tok = bundle.tokenizer();
@@ -8006,8 +8017,10 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
         // Set host_bytes = Some(1) in Phase 1 so `spill_over_budget` writes Root@4096 to NVMe
         // through the exact production budget-spill path while `drain_within` writes Tip@ctx.
         let mut disk = open_disk_for(card.loop_step(), Some(1));
-        let mut store: PrefixStore<StateSnapshot, super::step::LoopPrefixPath> =
-            PrefixStore::with_limits(store_limits);
+        let mut store: PrefixStore<
+            StateSnapshot,
+            crate::family::step::loop_step::step::LoopPrefixPath,
+        > = PrefixStore::with_limits(store_limits);
 
         // 1A. Cold prefill first 4096 tokens -> export & persist Root@4096.
         let pf0 = Instant::now();
@@ -8126,8 +8139,10 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
             .export_snapshot(CORRUPT_POS)
             .expect("export Corrupt@4160");
 
-        let mut corrupt_store: PrefixStore<StateSnapshot, super::step::LoopPrefixPath> =
-            PrefixStore::with_limits(store_limits);
+        let mut corrupt_store: PrefixStore<
+            StateSnapshot,
+            crate::family::step::loop_step::step::LoopPrefixPath,
+        > = PrefixStore::with_limits(store_limits);
         assert!(
             corrupt_store
                 .save_loaded(
@@ -8295,8 +8310,10 @@ fn sensenova_256k_prefix_persistence_restart_and_itl_bench() {
         let path = card.loop_step().prefix_path();
         let mut family = StateFamily::new(&shape, cache_rows);
         let mut disk = open_disk_for(card.loop_step(), None);
-        let mut store: PrefixStore<StateSnapshot, super::step::LoopPrefixPath> =
-            PrefixStore::with_limits(store_limits);
+        let mut store: PrefixStore<
+            StateSnapshot,
+            crate::family::step::loop_step::step::LoopPrefixPath,
+        > = PrefixStore::with_limits(store_limits);
 
         // Verify interrupted write + truncated manifest were swept cleanly on reopen.
         let staging_left = std::fs::read_dir(nvme_dir.join("staging"))
@@ -10157,8 +10174,9 @@ fn phase_c_s2_qwen36_served_packed_kv_qualification() {
         )
         .expect("open qwen36 gguf"),
     );
-    let (model, routing) = super::serve::model_of(&gguf).expect("model_of");
-    let loaded = super::serve::load_model(&ctx, &gguf, &model).expect("load_model");
+    let (model, routing) = crate::family::qwen::recipe::model_of(&gguf).expect("model_of");
+    let loaded =
+        crate::family::step::loop_step::serve::load_model(&ctx, &gguf, &model).expect("load_model");
     let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
     let bundle = bundle_from_gguf(std::path::Path::new(&target_path)).expect("gguf tokenizer");
     let tok = bundle.tokenizer();
@@ -10750,7 +10768,6 @@ fn phase_c_s2_qwen36_served_packed_kv_qualification() {
 #[test]
 #[ignore = "requires local Qwen3.6-35B-A3B GGUF; 256K populated execution + production admission"]
 fn phase_c_s3_qwen36_populated_256k_and_production_admission() {
-    use super::step::LoopStep;
     use crate::family::kv_format::{
         DEFAULT_PLANE_ALIGN, KvBlockReprDesc, KvPlanePair, KvRowShape, KvTransformMeta,
     };
@@ -10759,6 +10776,7 @@ fn phase_c_s3_qwen36_populated_256k_and_production_admission() {
         PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerKind,
     };
     use crate::family::step::chunk_identity::{CausalChunkNamespace, CausalNamespaceSpec};
+    use crate::family::step::loop_step::step::LoopStep;
     use std::time::Instant;
 
     if !device_present("phase_c_s3_qwen36_populated_256k_and_production_admission") {
@@ -10785,8 +10803,9 @@ fn phase_c_s3_qwen36_populated_256k_and_production_admission() {
         )
         .expect("open qwen36 gguf"),
     );
-    let (model, routing) = super::serve::model_of(&gguf).expect("model_of");
-    let loaded = super::serve::load_model(&ctx, &gguf, &model).expect("load_model");
+    let (model, routing) = crate::family::qwen::recipe::model_of(&gguf).expect("model_of");
+    let loaded =
+        crate::family::step::loop_step::serve::load_model(&ctx, &gguf, &model).expect("load_model");
     let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
     let vocab = model.shape.vocab;
     let base_info = ctx.memory_info().expect("base memory_info");
@@ -11204,12 +11223,12 @@ fn phase_c_s3_qwen36_populated_256k_and_production_admission() {
 
 #[test]
 fn loopstep_pooled_window_and_stepper_honor_grammar_and_modifiers_on_device() {
-    use super::step::{LoopPart, LoopPrefixPath, LoopStep};
     use crate::family::executor::{ExecutorOps, GenerationState, SerialDecode};
     use crate::family::mem::resource_ledger::ResourceLedger;
     use crate::family::pooled_sessions::PooledSessions;
     use crate::family::sampler::{Sampler, SamplingParams};
     use crate::family::session::{DecodeSession, StoreLimits, TokenStepper};
+    use crate::family::step::loop_step::step::{LoopPart, LoopPrefixPath, LoopStep};
     use crate::family::step::pooled_host::{PooledDeviceStep, finish_pooled_step_host_with_ledger};
     use crate::family::step::snapshot::SnapshotShape;
     use crate::family::step::stepper::{DeviceStep, DeviceStepper, ShortlistIo};
@@ -11625,7 +11644,7 @@ fn the_served_kv_form_on_real_hardware() {
             )
             .expect("open the checkpoint"),
         );
-        let (model, _routing) = super::serve::model_of(&file).expect("model_of");
+        let (model, _routing) = crate::family::qwen::recipe::model_of(&file).expect("model_of");
         let q8 = LoopStep::q8_kv(Some(&ctx), &model).expect("the post-placement KV form");
         println!(
             "{label}: architecture={} file_type={} geometry={}/{}/{} experts={:?} -> q8_kv={q8}",
@@ -11653,13 +11672,13 @@ fn the_served_kv_form_on_real_hardware() {
 #[test]
 #[ignore = "requires local Flint v1.1 GGUF (FLINT_STEP_GGUF); residency + hybrid packed Stage-1 screening"]
 fn flint_v1_1_residency_and_stage1_packed_kv_screening() {
-    use super::step::LoopStep;
     use crate::family::flint::recipe::FlintGgufSpec;
     use crate::family::kv_format::{KvFormat, KvPlanePair, KvTransformMeta};
     use crate::family::mem::DEVICE;
     use crate::family::step::expert_store::{
         kv_device_reserve, load_planned_native_dense, swa_kv_base_reserve,
     };
+    use crate::family::step::loop_step::step::LoopStep;
     use crate::family::step::recipe::{dense_tensors, gate_fuses, tensors};
     use std::time::Instant;
 
@@ -12035,9 +12054,9 @@ fn flint_v1_1_residency_and_stage1_packed_kv_screening() {
 
 #[test]
 fn loopstep_open_planned_records_and_validates_kv_tier_plan() {
-    use super::step::LoopStep;
     use crate::family::mem::DEVICE;
     use crate::family::mem::resource_ledger::ResourceLedger;
+    use crate::family::step::loop_step::step::LoopStep;
 
     if !device_present("loopstep_open_planned_records_and_validates_kv_tier_plan") {
         return;

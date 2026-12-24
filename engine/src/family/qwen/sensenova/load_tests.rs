@@ -1,22 +1,23 @@
-//! The device load of the lineage's looped model: the trunk name template over the GGUF, uploaded
-//! whole through the shared loader in Native layout — Q4_K_M stays 5.5 GB of blocks the
-//! MMVQ matvec reads as stored, the small F32 tensors (conv, `ssm_a`, `dt.bias`, every
-//! norm, the mHC bias) land as raw F32 copies.
+//! The trunk name template of the looped model, and the test that pins it.
 //!
-//! No [`Inventory`](crate::family::gguf_model::Inventory): the list is what the layers of the
-//! family builder name (`family/qwen/recipe.rs`). `load_sliced` refuses a
-//! named tensor the file lacks, which is the whole validation; a file tensor the list does
-//! not name is simply never uploaded.
+//! There is no [`Inventory`](crate::family::gguf_model::Inventory) behind the load. The device
+//! load takes the list from the layers of the family builder (`family/qwen/recipe.rs`).
+//! `load_sliced` refuses a named tensor that the file lacks. That refusal is the whole
+//! validation. A file tensor that the list does not name is never uploaded.
 //!
-//! The embedding stays off the device (the Flash-Next pattern): one 8 KiB F16 row per
-//! token is gathered on the host, and the card spends its bytes on `output.weight`
-//! (≈0.5 GB Q4_K_M) which every step needs.
+//! The shared loader uploads the named tensors whole in Native layout. Q4_K_M stays 5.5 GB of
+//! blocks that the MMVQ matvec reads as stored. The small F32 tensors (conv, `ssm_a`,
+//! `dt.bias`, every norm, the mHC bias) land as raw F32 copies.
+//!
+//! The embedding stays off the device, as in the Flash-Next pattern. The host gathers one 8 KiB
+//! F16 row per token. The card spends its bytes on `output.weight` (about 0.5 GB Q4_K_M), which
+//! every step needs.
 
 #[cfg(all(test, feature = "native-cuda"))]
 use crate::family::qwen::sensenova::LoopPlan;
 
 /// Every tensor the device holds for the looped model, in load order: what the plan's layers
-/// name. The serve wiring takes the same list from the model's layers; the tests here pin it.
+/// name. The serve wiring takes the same list from the model's layers. The tests here pin it.
 #[cfg(all(test, feature = "native-cuda"))]
 pub(crate) fn tensor_names(plan: &LoopPlan) -> Vec<String> {
     use crate::family::step::trunk_recipe::{Blocks, layers, tensors};

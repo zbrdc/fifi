@@ -9,6 +9,8 @@
 pub(crate) mod flash_next;
 /// The `qwen` family: which model a checkpoint is, and which starter serves it.
 pub(crate) mod identity;
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+mod quality_run;
 #[allow(
     dead_code,
     reason = "the Q36 host reference serves later work; until it lands, only tests and the Mac reference run call it"
@@ -23,4 +25,8 @@ pub mod qwen36;
     allow(dead_code, reason = "routed streams and CUDA load list are CUDA-only")
 )]
 pub(crate) mod recipe;
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+mod reuse_device_tests;
 pub(crate) mod sensenova;
+#[cfg(all(test, feature = "native-cuda"))]
+mod serve_startup_tests;

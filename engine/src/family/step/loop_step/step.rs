@@ -2637,7 +2637,7 @@ impl<'a> LoopStep<'a> {
     /// The stored block and head weight bytes one decode step reads: every visit's dense
     /// weights (the loop layers once per revisit) and the head.
     #[cfg(all(test, feature = "native-cuda"))]
-    pub(super) fn step_weight_bytes(&self) -> usize {
+    pub(crate) fn step_weight_bytes(&self) -> usize {
         let trunk: usize = self.sweep_weights().iter().map(|w| w.bytes()).sum();
         trunk
     }
@@ -2655,7 +2655,7 @@ impl<'a> LoopStep<'a> {
     /// weight goes through the f32 decode matvec over one f32 row instead, whatever `ncols`
     /// says: the launch the step issues on its dq route.
     #[cfg(all(test, feature = "native-cuda"))]
-    pub(super) fn sweep_micros(
+    pub(crate) fn sweep_micros(
         &self,
         ncols: usize,
         sweeps: usize,
@@ -2669,7 +2669,7 @@ impl<'a> LoopStep<'a> {
     /// routes: the shape, then the microseconds of each group on the matvec route and on the
     /// dq route.
     #[cfg(all(test, feature = "native-cuda"))]
-    pub(super) fn sweep_shape_micros(
+    pub(crate) fn sweep_shape_micros(
         &self,
         sweeps: usize,
         groups: usize,

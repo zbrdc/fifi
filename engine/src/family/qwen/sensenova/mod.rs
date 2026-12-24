@@ -19,8 +19,12 @@ pub(crate) mod cuda;
 pub(crate) mod decision;
 #[cfg(all(test, feature = "native-cuda"))]
 mod dense_blocks_tests;
+#[cfg(all(test, feature = "native-cuda"))]
+mod load_tests;
 pub(crate) mod serve;
 pub(crate) mod step;
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+mod step_device_tests;
 #[cfg(test)]
 mod tests;
 pub(crate) mod weights;

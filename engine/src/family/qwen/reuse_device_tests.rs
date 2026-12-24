@@ -13,15 +13,16 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use super::serve::{CardStep, load_model, model_of};
-use super::step::LoopStep;
 use crate::EngError;
 use crate::family::executor::{GenerationState, SerialDecode};
 use crate::family::project::Projector;
 use crate::family::project::cuda::CudaWeights;
 use crate::family::project::gguf::{GgufMatrix, GgufProjector};
+use crate::family::qwen::recipe::model_of;
 use crate::family::sampler::Sampler;
 use crate::family::session::{DecodeSession, Kept, TokenStepper, block_spacing_for};
+use crate::family::step::loop_step::serve::{CardStep, load_model};
+use crate::family::step::loop_step::step::LoopStep;
 use crate::family::step::tail::device_table;
 use crate::kernels::cuda::{CudaContext, device_present};
 use crate::sched::job::{Job, JobEvent};

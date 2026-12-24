@@ -11,11 +11,11 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::step::LoopStep;
 use crate::EngError;
 use crate::family::project::Projector;
 use crate::family::project::gguf::{GgufMatrix, GgufProjector};
 use crate::family::session::TokenStepper;
+use crate::family::step::loop_step::step::LoopStep;
 use crate::family::teacher_forced::{Run, score_windows};
 use crate::kernels::cuda::CudaContext;
 use crate::weights::{GgufLimits, GgufWeights};
@@ -101,9 +101,11 @@ fn lineage_quality_leg() {
         )
         .expect("model"),
     );
-    let (model, routing) = super::serve::model_of(&file).expect("a model of the lineage");
+    let (model, routing) =
+        crate::family::qwen::recipe::model_of(&file).expect("a model of the lineage");
     let ctx = Rc::new(CudaContext::new().expect("context"));
-    let loaded = super::serve::load_model(&ctx, &file, &model).expect("load");
+    let loaded =
+        crate::family::step::loop_step::serve::load_model(&ctx, &file, &model).expect("load");
     // `KVQ_EXACT=chunks` puts the prompt pieces of two rows or more on the decoding routes,
     // `=rows` the one-row steps (the scored positions, and a prompt's last piece when it is one
     // row); any other value puts both. Exact reference runs always keep `F16` KV caches.
