@@ -7,6 +7,9 @@
 // tree, and every unsafe block states its safety argument.
 #![allow(unsafe_code)]
 
+pub mod buffer;
+pub mod command;
 pub mod context;
 
+pub use buffer::VulkanBuffer;
 pub use context::{VulkanCapabilities, VulkanContext};
