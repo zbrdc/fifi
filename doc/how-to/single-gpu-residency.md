@@ -1,16 +1,16 @@
 # Share one GPU across multiple models
 
-Dynamic single-GPU model residency lets one `fifisrv` coordinator serve multiple large models on a single CUDA GPU by loading them on demand. Eligible cached prefixes can be saved to local storage across unloads; clients must still send conversation history with each request.
+Dynamic single-GPU model residency lets one `fifisrv` coordinator serve multiple large models on a single CUDA GPU by loading them on demand. Eligible cached prefixes can be saved to local storage across unloads. Clients must still send conversation history with each request.
 
 Dynamic residency is opt-in and off by default. Configurations without a top-level `residency` block keep the standard startup behavior.
 
 ## How it works
 
-1. At startup, the coordinator lists every configured model on `/v1/models` and `/v1/engines`. Models start dormant unless `residency.initial_engine` names one to preload.
-2. When a request targets a model that is not currently loaded, the coordinator:
+1. At startup, the coordinator lists every configured model on `/v1/models` and `/v1/engines`. Each model starts dormant, with one exception: the model that `residency.initial_engine` names preloads.
+2. A request for a model that is not currently loaded makes the coordinator:
    - waits for any in-flight streaming responses on the current worker to finish,
    - sends a graceful stop signal (`SIGTERM`) so the current worker can flush eligible unsaved prefixes to its disk cache and report a structured drain receipt,
-   - confirms via `nvidia-smi` that GPU memory has returned within `vram_tolerance_mib` of the startup baseline,
+   - checks via `nvidia-smi` that GPU memory is back within `vram_tolerance_mib` of the startup baseline,
    - starts a supervised worker process for the requested model, which can reuse an eligible saved prefix and serves the request.
 3. Concurrent requests for the same unloaded model coalesce into one load. A client disconnect during a switch does not leave the coordinator wedged.
 
@@ -25,7 +25,7 @@ Create the parent directory and let `fifisrv` create the leaf cache directory (o
 
 A ready-to-edit copy lives at [`engine/config/residency-3090-qwen36-inkling2-raon1.json`](../../engine/config/residency-3090-qwen36-inkling2-raon1.json).
 
-The file's `prefix_reuse` turns reuse on for Qwen3.6 and Raon-1. The Inkling 2 entry turns it off for itself: its CUDA path holds each saved prefix as a full copy of its state in host memory, four copies with reuse on, which at a long context exceeds the host's memory. An engine's own `prefix_reuse` overrides the file value for that engine. The Inkling 2 entry sets no `context_limit`: for that family a fixed limit is checked against the model's geometry only, so the example leaves the context to the engine, which plans it from free host and device memory when the worker loads.
+The file's `prefix_reuse` turns reuse on for Qwen3.6 and Raon-1. The Inkling 2 entry turns reuse off for itself. The CUDA path of Inkling 2 holds each saved prefix as a full copy of its state in host memory. With reuse on, that makes four copies. At a long context, the four copies exceed the host's memory. An engine's own `prefix_reuse` overrides the file value for that engine. The Inkling 2 entry sets no `context_limit`. For that family, the engine checks a fixed limit against the model's geometry only. The example thus leaves the context to the engine, which plans it from free host and device memory at worker load.
 
 ```json
 {
@@ -87,11 +87,11 @@ export ENGINESRV_API_KEY=my-secret-key
 fifisrv --config engine/config/residency-3090-qwen36-inkling2-raon1.json
 ```
 
-Send requests to any configured `model` (`fifi-q36`, `inkling2`, or `raon1`) on `http://127.0.0.1:18791/v1/chat/completions`. The coordinator swaps workers automatically when the requested model differs from the currently loaded one.
+Send requests to any configured `model` (`fifi-q36`, `inkling2`, or `raon1`) on `http://127.0.0.1:18791/v1/chat/completions`. The coordinator swaps workers automatically for a requested model that differs from the currently loaded one.
 
 ## Inspecting switches and drain receipts
 
-`GET /v1/engines` returns each engine's residency state (`dormant` or `resident`, plus `load_count`) alongside a top-level `residency` summary containing the startup VRAM baseline, total switch count, currently resident engine, and recent switch receipts:
+`GET /v1/engines` returns each engine's residency state (`dormant` or `resident`, plus `load_count`). A top-level `residency` summary holds the startup VRAM baseline, the total switch count, the currently resident engine, and recent switch receipts. Each receipt carries:
 
 - `wait_inflight_ms`: time spent waiting for active streams to complete before unloading.
 - `drain_and_unload_ms`: time spent flushing unsaved checkpoints and stopping the worker process.

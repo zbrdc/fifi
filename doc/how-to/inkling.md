@@ -1,6 +1,6 @@
 # Run Inkling 2 Mini on Apple Silicon
 
-The `inkling2_mini` family runs Inkling 2 Mini on Apple Silicon using either the native Metal backend (`--features native-metal`, **enabled by default on qualified Apple M4 Max** systems with `>= 28 GiB` Metal working set up to `262,144` F16 context) or the MLX backend (`--features native-mlx`, used automatically on smaller Apple Silicon Macs, for GGUF checkpoints, or when `FIFI_INKLING2_MINI_METAL=0` is set).
+The `inkling2_mini` family runs Inkling 2 Mini on Apple Silicon on two backends. The native Metal backend (`--features native-metal`) is **the default on qualified Apple M4 Max** systems with `>= 28 GiB` Metal working set, up to `262,144` F16 context. On smaller Apple Silicon Macs and for GGUF checkpoints, the MLX backend (`--features native-mlx`) needs no opt-in. An explicit `FIFI_INKLING2_MINI_METAL=0` also selects it.
 
 Building with `--features native-metal,native-mlx` compiles both paths so M4 Max automatically selects native Metal while keeping one-variable rollback to MLX.
 
@@ -26,7 +26,7 @@ target/release/fifisrv serve --model ~/models/inkling2-mini \
   --context 32768 --listen 127.0.0.1:18795
 ```
 
-When `--context` (or `context_limit` in a config file) is omitted, `inkling2_mini` defaults to `1,024` tokens. On a 36 GB M4 Max, native Metal is qualified and default-on up to `--context 262144` (`256K` F16 KV, ~`255 tok/s` cold 4K prefill and ~`31 tok/s` decode). For multi-turn conversations, export a config file (`--print-config`) and set `"prefix_reuse": true` to enable default-on Metal KV-ring warm prefix restoration (`<= 262,144` on M4 Max).
+`inkling2_mini` defaults to `1,024` tokens without `--context` and without the config-file key `context_limit`. On a 36 GB M4 Max, the qualification covers native Metal, on by default up to `--context 262144` (`256K` F16 KV, ~`255 tok/s` cold 4K prefill and ~`31 tok/s` decode). For multi-turn conversations, export a config file (`--print-config`) and set `"prefix_reuse": true` to enable default-on Metal KV-ring warm prefix restoration (`<= 262,144` on M4 Max).
 
 ## Start with GGUF (MLX path)
 
@@ -37,7 +37,7 @@ target/release/fifisrv serve --model /path/to/Inkling-2-Mini-IQ2_XXS.gguf \
   --tokenizer-dir ~/models/inkling2-mini --context 4096 --listen 127.0.0.1:18795
 ```
 
-GGUF checkpoints default to the MLX worker (`FIFI_INKLING2_MINI_GGUF_MLX=0` disables GGUF serving). `fifisrv check` inspects vision projector (`clip`) and DSpark drafter (`dflash`) metadata if present, though neither runs on this text worker.
+GGUF checkpoints default to the MLX worker (`FIFI_INKLING2_MINI_GGUF_MLX=0` disables GGUF serving). `fifisrv check` inspects the metadata of a vision projector (`clip`) and of a DSpark drafter (`dflash`) that the checkpoint holds. Neither runs on this text worker.
 
 ## Memory and runtime controls
 
@@ -48,7 +48,7 @@ GGUF checkpoints default to the MLX worker (`FIFI_INKLING2_MINI_GGUF_MLX=0` disa
 
 ## Check serving
 
-Send a greedy completion request to verify output:
+Send a greedy completion request to check the output:
 
 ```sh
 curl --fail-with-body --silent --show-error http://127.0.0.1:18795/v1/completions \

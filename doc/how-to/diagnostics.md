@@ -23,27 +23,28 @@ fifisrv --check-config [--config] <path>
 | What happened at startup? | the banner on standard error, and the same lifecycle lines in `GET /v1/logs` |
 | What should I attach to an issue? | `fifisrv doctor --bundle <file>` |
 
-`GET /v1/logs` holds lifecycle lines only — listening, engine registration, hub download progress
-and failures — with counts, names and clocks; it never holds a key, a prompt or a reply. The
-hardware capability record is a diagnostic: it is computed on every engine start and printed only
-when `FIFI_CAPABILITY_RECORD` is `1`, `true` or `on`.
+`GET /v1/logs` holds lifecycle lines only: listening, engine registration, hub download progress,
+and failures. Each line carries counts, names, and clocks. The ring never holds a key, a prompt, or
+a reply. The hardware capability record is a diagnostic. The engine computes it on every start and
+prints it only with `FIFI_CAPABILITY_RECORD` set to `1`, `true`, or `on`.
 
 - `doctor` — what this build can serve on this machine: compiled backends,
   CUDA device and free VRAM, host RAM and threads. With `--config`, it also
   checks that file (`--json` and `--bundle` are mutually exclusive).
 - `check` — a model directory or one `.gguf` file: compatibility verdict,
   the checks behind it, and a memory estimate where supported. The estimate
-  also proposes the largest context that fits and how many sequences that
-  context could hold; both are proposals, and load-time admission decides. An explicit
-  file excludes other weight files in the directory. It takes its tokenizer
-  and geometry from its own header. A directory reads side files only
-  when `--tokenizer-dir` names it. For Qwen3.6 CUDA, the weight check names the
-  selected GGUF and the estimate uses its byte count. Exit 0 when servable.
+  also proposes the largest context that fits and the number of sequences that
+  context could hold. Both are proposals. Load-time admission decides. An explicit
+  file excludes the other weight files in the directory and takes its tokenizer
+  and geometry from its own header. A directory reads side files only with
+  `--tokenizer-dir`. For Qwen3.6 CUDA, the weight check names the
+  selected GGUF and the estimate uses its byte count. Exit 0 reports a servable
+  model.
 - `config validate <path> [--json]` — the same startup preflight as
   `--check-config`, run against a file: JSON syntax, schema bounds, loopback
   listen address, `api_key_env` and `tenant_keys_env` presence, `web_dir/index.html`,
   and the model and tokenizer directories. It does not touch GPUs or bind a port.
-  Exit 0 when the configuration would start.
+  Exit 0 reports a configuration that would start.
 - `config effective` — the resolved configuration with the origin of every
   value (`config file`, `environment`, `derived`, `default`, or
   `ignored on this backend`).

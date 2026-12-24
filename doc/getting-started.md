@@ -22,7 +22,7 @@ The repository pins the exact Rust version it needs. `cargo` downloads it on fir
 
 ## 2. Get the source and build
 
-fifi is distributed as source. There is no published binary, install script, container image or
+fifi ships as source. There is no published binary, install script, container image or
 service unit yet, so a checkout is the installation.
 
 ```sh
@@ -32,7 +32,7 @@ cargo build --locked --release --bin fifisrv
 ```
 
 `--locked` builds the exact dependency versions the repository pins, so two builds of the same
-commit agree. The repository also pins the Rust toolchain (1.98.1); `cargo` downloads it on first
+commit agree. The repository also pins the Rust toolchain (1.98.1). `cargo` downloads it on first
 use.
 
 This builds without a GPU backend, which is all the `fake` engine needs. For real models, rebuild
@@ -40,10 +40,10 @@ with a backend:
 
 | Backend | Build command | Prerequisites |
 | --- | --- | --- |
-| NVIDIA GPU (Linux) | `cargo build --locked --release --bin fifisrv --features native-cuda` | NVIDIA driver and the CUDA 12 toolkit (`nvcc` 12.1 or newer; 12.8 or newer for `INFERENCE_CUDA_ARCHS=120` on RTX 50 series) |
+| NVIDIA GPU (Linux) | `cargo build --locked --release --bin fifisrv --features native-cuda` | NVIDIA driver and the CUDA 12 toolkit (`nvcc` 12.1 or newer, and 12.8 or newer for `INFERENCE_CUDA_ARCHS=120` on RTX 50 series) |
 | Apple Silicon | `cargo build --locked --release --bin fifisrv --features native-metal,native-mlx` | Xcode command line tools (`xcode-select --install`) |
 
-When it finishes, the server is at `target/release/fifisrv`.
+After the build, the server is at `target/release/fifisrv`.
 
 To put `fifisrv` on your `PATH` (in `~/.cargo/bin`), install it from the checkout with the same
 features you built:
@@ -54,7 +54,7 @@ cargo install --locked --path . --bin fifisrv --features native-cuda   # NVIDIA 
 ```
 
 The optional web UI is a separate build that needs Node.js 20+ (`npm ci` and `npm run build` in
-`web/`); see [Use the web UI](how-to/web-ui.md).
+`web/`). See [Use the web UI](how-to/web-ui.md).
 
 ## 3. Write a config file
 
@@ -111,8 +111,8 @@ curl http://127.0.0.1:18791/ready
 {"status":"ready"}
 ```
 
-`/ready` answers once at least one engine loads. Without `--web`, `/ready` and `/health` are the two routes that need no API key (when `--web` or `web_dir` is set, static `/` and `/assets/*` are also public). `/health` also reports whether the loaded models can serve: after a failed load under residency the server stays up, that engine answers 503 with the cause, and `inference.not_serviceable` lists its id until a later request loads it again.
-If every engine fails to load, the server exits with a non-zero code and prints the cause on standard error instead of waiting.
+`/ready` answers once at least one engine loads. Without `--web`, `/ready` and `/health` are the two routes that need no API key. With `--web` or `web_dir` set, static `/` and `/assets/*` are also public. `/health` also reports whether the loaded models can serve. After a failed load under residency the server stays up. That engine answers 503 with the cause. `inference.not_serviceable` lists its id until a later request loads it again.
+A failure of every engine makes the server exit with a non-zero code and print the cause on standard error. The server does not wait.
 
 ## 6. Send a chat request
 
@@ -190,7 +190,7 @@ Every real model works the same way. Only the engine entry and the build change.
 
 ## Next steps
 
-- Choose a real model: the [model reference](reference/models.md) covers Qwen3.6, Inkling 2, Raon-1, Nemotron Bolt E4B, Mellum 2.1, Flint, Nemotron 3.5 Super, Qwen3.8 Flash-Next, SenseNova-Loop, Qwen3.8-27B and MiniCPM5. Start with [Qwen3.6](how-to/qwen36.md), [Flint](how-to/flint.md) or [Nemotron 3.5 Super](how-to/nemotron.md).
+- Choose a real model. The [model reference](reference/models.md) covers Qwen3.6, Inkling 2, Raon-1, Nemotron Bolt E4B, Mellum 2.1, Flint, Nemotron 3.5 Super, Qwen3.8 Flash-Next, SenseNova-Loop, Qwen3.8-27B, and MiniCPM5. Start with [Qwen3.6](how-to/qwen36.md), [Flint](how-to/flint.md) or [Nemotron 3.5 Super](how-to/nemotron.md).
 - Start a model from a path or a name, without a config file: [Serve a model without a config file](how-to/serve-a-model.md).
 - Open the browser workbench: [Use the web UI](how-to/web-ui.md).
 - Point an SDK or another tool at the server: [Connect a client](how-to/clients.md).
