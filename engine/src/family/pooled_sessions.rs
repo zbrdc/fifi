@@ -971,8 +971,8 @@ fn pressure_refusal_cooling(refused_at: Option<Instant>, cooldown: Duration) -> 
 /// Notes one pressure-demotion refusal. The bounded tracer carries every refusal up to its byte
 /// bound. Standard error carries the first refusal of each kind per process. A host tier that
 /// keeps refusing therefore does not fill the log from every retry loop. `err` is the host
-/// tier's error. It is `None` for a save that returned without an anchor. The function builds
-/// the error text only for a line that it prints or traces.
+/// tier's or the step's error. It is `None` for a save that returned without an anchor. The
+/// function builds the error text only for a line that it prints or traces.
 fn note_pressure_refusal(label: &str, kind: PressureRefusal, err: Option<&EngError>) {
     static NOTED: [std::sync::atomic::AtomicBool; 3] = [
         std::sync::atomic::AtomicBool::new(false),
@@ -3927,7 +3927,8 @@ impl<E: PartHost> PooledSessions<E> {
     /// Saves a `PostDecode` anchor of an idle slot's KV into the host tier, so admission
     /// pressure can drop the device copy without losing the session's prefix. Returns `true`
     /// after a saved anchor, for an empty device, and for a slot whose key is shorter than two
-    /// tokens. Returns `false` for a save that wrote no anchor. An error is a host-tier failure.
+    /// tokens. Returns `false` for a save that wrote no anchor. An error is a host-tier or
+    /// step failure.
     fn save_slot_pressure_anchor(&mut self, slot: &Rc<SeqSlot<E::Part>>) -> Result<bool> {
         // TODO(park-anchor-rollback): a per-anchor drop API, if a reclaim can fail after a
         // saved anchor.
@@ -6036,10 +6037,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             } else {
                 0
             };
-            let sem_len = if PartHost::session_parking_armed(&self.step)
-                || PartHost::semantic_anchors_armed(&self.step)
-                || PartHost::pressure_demote_armed(&self.step)
-            {
+            let sem_len = if self.host_tier_armed() {
                 self.park_telemetry
                     .best_anchor_meta(prompt, limit)
                     .map(|a| a.key.len())
@@ -6107,10 +6105,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                     return Ok(None);
                 }
             }
-            if PartHost::session_parking_armed(&self.step)
-                || PartHost::semantic_anchors_armed(&self.step)
-                || PartHost::pressure_demote_armed(&self.step)
-            {
+            if self.host_tier_armed() {
                 let sem_len = self
                     .park_telemetry
                     .best_anchor_meta(prompt, limit)
