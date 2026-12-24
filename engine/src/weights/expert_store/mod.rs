@@ -1,11 +1,10 @@
 //! Expert record stores: reading one expert's bytes from a backing store
 //! into host memory.
 //!
-//! I/O lives here: this module reads expert records from a backing store
-//! into host memory and knows nothing about placement. Policy stays in
-//! `family/expert_bank` (`bank_tier` chooses the rung, `host_tier` owns the
-//! Linux O_DIRECT ring; the pooled backend in this module stages through
-//! that ring itself, and only `pread_at_most` is shared with it).
+//! I/O lives here: this module reads expert records from a backing store into host memory and knows
+//! nothing about placement. Policy stays in `family/expert_bank` (`bank_tier` chooses the rung,
+//! `host_tier` owns the Linux O_DIRECT ring). The pooled backend in this module stages through that
+//! ring itself, and shares only `pread_at_most` with the ring's owner.
 
 mod buffered;
 pub(crate) mod ring;
@@ -31,27 +30,24 @@ pub(crate) struct RecordSite {
 ///
 /// # Contract
 ///
-/// - One lease per `sites` entry, in the same position: buffer `i` belongs
-///   to `sites[i]`. Sites need not be sorted; a repeated site gets one
-///   lease per entry. An empty batch returns an empty vector.
-/// - A lease owns its bytes until dropped: `Deref` gives exactly that
-///   record's bytes, and a pooled backend keeps the record's slot checked
-///   out for as long as the lease lives. Nothing expires "on the next
-///   call". A caller that enqueues an async device upload FROM a lease
-///   must hold that lease until its own completion event fires; no store
-///   checks that for it.
-/// - A batch larger than [`max_batch`](Self::max_batch) is refused with
+/// - One lease per `sites` entry, in the same position: buffer `i` belongs to `sites[i]`.
+///   Sites need not be sorted. A repeated site gets one lease per entry. An empty batch
+///   returns an empty vector.
+/// - A lease owns its bytes until dropped: `Deref` gives exactly that record's bytes. A pooled
+///   backend keeps the record's slot checked out for as long as the lease lives. Nothing
+///   expires "on the next call". A caller that enqueues an async device upload FROM a lease
+///   must hold that lease until its own completion event fires. No store checks that for it.
+/// - The store refuses a batch larger than [`max_batch`](Self::max_batch) with
 ///   `EngError::BadRequest` before any I/O happens.
-/// - A site outside the store's index is `EngError::BadRequest`, also
-///   refused before any I/O.
-/// - On `Err`, no lease is returned and no site's bytes are defined; the
-///   store releases everything the batch had acquired internally.
-/// - Bytes are readable the moment `read_records` returns. Calls may come
-///   from several threads on one store; a pooled backend may serialize
-///   readers internally, and when its pool cannot satisfy a batch it may
-///   fail with `Backend` after a bounded wait rather than block forever.
-/// - Read order is not observable and not promised; only the buffer-to-site
-///   mapping above is.
+/// - A site outside the store's index is `EngError::BadRequest`, also refused before any I/O.
+/// - On `Err`, the store returns no lease and leaves every site's bytes undefined. The store
+///   releases everything the batch had acquired internally.
+/// - Bytes are readable the moment `read_records` returns. Calls may come from several threads
+///   on one store. A pooled backend may serialize readers internally. The backend may fail
+///   with `Backend` after a bounded wait for a batch that the pool cannot satisfy, rather
+///   than block forever.
+/// - Read order is not observable and not promised. Only the buffer-to-site mapping above is
+///   observable and promised.
 pub(crate) trait ExpertRecordStore: Send + Sync {
     /// The guard this store hands out for one record: dereferences to the
     /// record's bytes and releases them (and any pool slot behind them)
@@ -61,22 +57,21 @@ pub(crate) trait ExpertRecordStore: Send + Sync {
     /// Reads one lease per site, in order.
     fn read_records(&self, sites: &[RecordSite]) -> Result<Vec<Self::Lease>, EngError>;
 
-    /// Bytes of one expert record: the same for every record unless the store overrides
-    /// [`Self::record_bytes_at`], in which case the largest. Drives tier arithmetic and
-    /// batching bounds.
+    /// Bytes of one expert record: the same for every record. A store that overrides
+    /// [`Self::record_bytes_at`] returns the largest record's byte count instead. Drives tier
+    /// arithmetic and batching bounds.
     fn record_bytes(&self) -> u64;
 
-    /// Bytes of one record of `layer`; a layer outside the store is `BadRequest`. A store whose records differ by layer (a GGUF quantizes
-    /// each layer's experts on their own) overrides this; [`Self::record_bytes`] is then the
-    /// largest, which a slot or staging buffer serving every layer must hold. The default is
-    /// the uniform size.
+    /// Bytes of one record of `layer`. A layer outside the store is `BadRequest`. A store whose
+    /// records differ by layer (a GGUF quantizes each layer's experts on their own) overrides this.
+    /// [`Self::record_bytes`] is then the largest, which a slot or staging buffer serving every
+    /// layer must hold. The default is the uniform size.
     fn record_bytes_at(&self, _layer: usize) -> Result<u64, EngError> {
         Ok(self.record_bytes())
     }
 
-    /// The largest batch this store accepts in one call; a bigger batch is
-    /// a `BadRequest` refusal before any I/O. Stores without a bound
-    /// return `usize::MAX`.
+    /// The largest batch this store accepts in one call. A bigger batch is a `BadRequest` refusal
+    /// before any I/O. Stores without a bound return `usize::MAX`.
     fn max_batch(&self) -> usize;
 }
 

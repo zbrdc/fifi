@@ -2,16 +2,16 @@
 //! coalescing composed directly over [`super::LayerBlockTable`].
 //!
 //! Residency tracking, slot mapping, generation fences, reader pins, and poison handling stay
-//! exclusively in [`super::LayerBlockTable`]; this module provides ONLY the orthogonal staging
+//! exclusively in [`super::LayerBlockTable`]. This module provides ONLY the orthogonal staging
 //! layout and routing deduplication helpers:
 //! - [`RawStagePoolPlan`] and [`RawStageBankLayout`] carve 256-byte-aligned `[gate, up, down]`
 //!   projection sub-ranges dynamically inside a shared `[RawStageBank; 2]` arena (`32 MiB` per
-//!   ping-pong bank for a `64 MiB` reserve) across heterogeneous quant triples instead of
-//!   splitting the reserve across distinct triples.
+//!   ping-pong bank for a `64 MiB` reserve) across heterogeneous quant triples. Neither type splits
+//!   the reserve across distinct triples.
 //! - [`RouteCoalescer`] reuses [`ExpertGroupPlan`] over [`super::LayerBlockTable`] (or a direct
-//!   `expert_to_slot` slice) to deduplicate absent-expert picks across multi-row batches and
-//!   multi-session windows so each unique absent `(layer, expert)` crosses PCIe once per batch
-//!   while sharing the staged slice across all matching token rows.
+//!   `expert_to_slot` slice) to deduplicate absent-expert picks across multi-row batches
+//!   and multi-session windows. Thus each unique absent `(layer, expert)` crosses PCIe once per
+//!   batch while sharing the staged slice across all matching token rows.
 
 use crate::EngError;
 use crate::env_switch::parse_tri_state_bool;
@@ -225,8 +225,9 @@ impl RawStagePoolPlan {
         })
     }
 
-    /// Compares `(legacy_split_slots_per_bank, shared_raw_slots_per_bank)` for a layer triple
-    /// under `staging_reserve_bytes` when a checkpoint carries `n_distinct_triples` triples.
+    /// For a checkpoint with `n_distinct_triples` triples, compares
+    /// `(legacy_split_slots_per_bank, shared_raw_slots_per_bank)` for a layer triple
+    /// under `staging_reserve_bytes`.
     pub fn split_vs_shared_slots(
         staging_reserve_bytes: u64,
         n_distinct_triples: usize,

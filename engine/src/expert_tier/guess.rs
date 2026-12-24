@@ -1,17 +1,15 @@
 //! Host-side router-guess arithmetic for expert prefetch advice.
 //!
-//! WHAT: pure arithmetic that guesses the router decision of one MoE layer from
-//! an earlier layer's hidden state, `logits = R_L . (rmsnorm(h) * w_L)`, where
-//! `R_L` is the layer's router matrix, `w_L` its post-attention-norm weight and
-//! `h` the residual after attention of an earlier layer (L-1, L-2, or L-3).
-//! WHY: a measurement showed that this recalls 77 percent of the true top-8
-//! from layer L-1 (69 from L-2, 65 from L-3), which is enough to prefetch
-//! expert weights before the real router runs. The guess is advice for
-//! prefetching only and can never affect results, so this module is pure host
-//! arithmetic: no I/O, no threads, no clock, no prefetch queues, no CUDA. The
-//! norm matches the engine's own rmsnorm and the dot uses the fixed 8-lane
-//! reduction order of the CPU kernels, so the output bits depend on nothing but
-//! the inputs. Staged for later integration.
+//! WHAT: pure arithmetic that guesses the router decision of one MoE layer from an earlier layer's
+//! hidden state, `logits = R_L . (rmsnorm(h) * w_L)`. `R_L` is the layer's router matrix, `w_L`
+//! its post-attention-norm weight and `h` the residual after attention of an earlier layer (L-1,
+//! L-2, or L-3). WHY: a measurement showed that this recalls 77 percent of the true top-8 from
+//! layer L-1 (69 from L-2, 65 from L-3). That recall is enough to prefetch expert weights
+//! before the real router runs. The guess is advice for prefetching only and can never affect
+//! results. Thus this module is pure host arithmetic: no I/O, no threads, no clock, no prefetch
+//! queues, no CUDA. The norm matches the engine's own rmsnorm and the dot uses the fixed 8-lane
+//! reduction order of the CPU kernels. Thus the output bits depend on nothing but the inputs.
+//! Staged for later integration.
 
 use std::sync::Arc;
 
@@ -46,8 +44,8 @@ pub struct RouterGuess {
 }
 
 impl RouterGuess {
-    /// WHY: with every shape and value checked once, the per-token `logits`
-    /// call only re-checks the lengths of the slices it is handed.
+    /// WHY: with every shape and value validated once, the per-token `logits` call only revalidates
+    /// the lengths of the slices it receives.
     pub fn new(
         layers: Vec<LayerRouter>,
         hidden: usize,
@@ -115,13 +113,12 @@ impl RouterGuess {
         self.layers.len()
     }
 
-    /// The router logits of `target_layer` for the earlier hidden state `h`:
-    /// rms-normalise `h` with `target_layer`'s own norm weight (the engine's
-    /// formula: f64 mean and scale, per-value cast, weight in f32), then the
-    /// row-major matvec against that layer's router. `h` must be `hidden` long
-    /// and finite and `out` exactly `experts` long; `out` is fully overwritten
-    /// and stays untouched on error. The dot fills 8 lane accumulators in index
-    /// order, so the bits never depend on anything but the inputs.
+    /// The router logits of `target_layer` for the earlier hidden state `h`: rms-normalise `h` with
+    /// `target_layer`'s own norm weight. The norm follows the engine's formula: f64 mean and scale,
+    /// per-value cast, weight in f32. Then the call runs the row-major matvec against that layer's
+    /// router. `h` must be `hidden` long and finite and `out` exactly `experts` long. The call
+    /// fully overwrites `out` and leaves it untouched on error. The dot fills 8 lane accumulators
+    /// in index order, so the bits never depend on anything but the inputs.
     pub fn logits(
         &self,
         target_layer: usize,
@@ -166,12 +163,11 @@ impl RouterGuess {
         Ok(())
     }
 
-    /// The ids of the `k` largest logits of `target_layer` for the earlier hidden
-    /// state `h`, best logit first; equal logits keep the LOWER id first, `k == 0`
-    /// returns an empty list and `k > experts` is refused. The ranking orders by
-    /// `total_cmp`, a total order, so even a NaN logit (impossible with finite
-    /// inputs) can neither panic the sort nor reorder two runs of one input. WHY:
-    /// these ids are the prefetch advice itself, `u16` like every expert id.
+    /// The ids of the `k` largest logits of `target_layer` for the earlier hidden state `h`, best
+    /// logit first. Equal logits keep the LOWER id first. `k == 0` returns an empty list and the
+    /// call refuses `k > experts`. The ranking orders by `total_cmp`, a total order. Thus even a
+    /// NaN logit (impossible with finite inputs) can neither panic the sort nor reorder two runs of
+    /// one input. WHY: these ids are the prefetch advice itself, `u16` like every expert id.
     pub fn top_k(&self, target_layer: usize, h: &[f32], k: usize) -> Result<Vec<u16>, GuessError> {
         if k > self.experts {
             return Err(GuessError::BadInput(format!(
@@ -195,9 +191,9 @@ impl RouterGuess {
     }
 }
 
-/// How many of the `actual` experts the `guess` contains, `|guess ∩ actual|`; a
-/// duplicate in either list counts once. WHY: recall of the advice against the
-/// true routing is the quality number of the guess, and a repeat must not buy hits.
+/// How many of the `actual` experts the `guess` contains, `|guess ∩ actual|`. A duplicate in either
+/// list counts once. WHY: recall of the advice against the true routing is the quality number of
+/// the guess, and a repeat must not buy hits.
 pub fn hits(guess: &[u16], actual: &[u16]) -> usize {
     let mut count = 0;
     for (at, id) in guess.iter().enumerate() {
@@ -219,16 +215,16 @@ pub struct RecallMeter {
 }
 
 impl RecallMeter {
-    /// Adds one layer's step: [`hits`]` (guess, actual)` hits of `actual.len()`
-    /// actual experts. WHY: one layer per call keeps the meter free of any
-    /// layering assumption; call it once per (step, layer) pair.
+    /// Adds one layer's step: [`hits`]` (guess, actual)` hits of `actual.len()` actual experts.
+    /// WHY: one layer per call keeps the meter free of any layering assumption. Call this method
+    /// once per (step, layer) pair.
     pub fn add(&mut self, guess: &[u16], actual: &[u16]) {
         self.hits += hits(guess, actual) as u64;
         self.total += actual.len() as u64;
         self.samples += 1;
     }
 
-    /// `hits / total`, 0.0 when nothing was added (so averages never see NaN).
+    /// `hits / total`, and 0.0 with nothing added (so averages never see NaN).
     pub fn recall(&self) -> f64 {
         if self.total == 0 {
             0.0
@@ -248,8 +244,8 @@ impl RecallMeter {
     }
 }
 
-/// Sums the 8 lane accumulators as `((l0+l1)+(l2+l3)) + ((l4+l5)+(l6+l7))`; that
-/// fixed order is this module's determinism contract, as in the CPU kernels.
+/// Sums the 8 lane accumulators as `((l0+l1)+(l2+l3)) + ((l4+l5)+(l6+l7))`. That fixed order is
+/// this module's determinism contract, as in the CPU kernels.
 fn reduce8(l: [f32; 8]) -> f32 {
     (l[0] + l[1]) + (l[2] + l[3]) + (l[4] + l[5]) + (l[6] + l[7])
 }

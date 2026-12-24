@@ -1,16 +1,18 @@
 #![allow(unsafe_code)]
-//! Drops file ranges from the OS page cache once their bytes live somewhere else.
+//! Drops file ranges from the OS page cache as soon as their bytes live somewhere else.
 //!
 //! WHAT: [`drop_file_range`] asks the kernel to evict the clean, unmapped cache pages of one byte
 //! range of an open file (`posix_fadvise(POSIX_FADV_DONTNEED)`). WHY: the Nemotron hybrid keeps
 //! every routed expert in exactly one place. An expert uploaded to the GPU must not also sit in the
-//! host page cache, which the CPU-served experts need for themselves (the "exclusive of the page
-//! cache" rule of the Qwen3.6 tier). A read of the file leaves its pages cached; this evicts them.
+//! host page cache. The CPU-served experts need the host page cache for themselves (the "exclusive
+//! of the page cache" rule of the Qwen3.6 tier). A read of the file leaves its pages cached. This
+//! module evicts them.
 //!
-//! Scope: the one `unsafe` block is the foreign call; the declaration below is the whole FFI
-//! surface and std already links libc, so no crate is added. The call moves no data and cannot
-//! invalidate a reference: it is advice about cache residency, and a page that is mapped or
-//! dirty stays in place. The source-scan test pins one `unsafe` block in this file.
+//! Scope: the one `unsafe` block is the foreign call. The declaration below is the whole FFI
+//! surface, and std already links libc, so this file adds no crate. The call moves no data
+//! and cannot invalidate a reference. The reason is that the call is advice about cache residency,
+//! and a page that is mapped or dirty stays in place. The source-scan test pins one `unsafe` block
+//! in this file.
 
 use std::{fs::File, io};
 
@@ -28,8 +30,8 @@ mod linux {
 
 /// Evicts the unmapped, clean cache pages of `offset..offset + length` of `file`.
 ///
-/// A zero `length` is a no-op (POSIX would read it as "to the end of the file"). Returns the OS
-/// error when the kernel refuses the advice. A no-op on targets without `posix_fadvise`.
+/// A zero `length` is a no-op (POSIX would read it as "to the end of the file"). For a kernel that
+/// refuses the advice, the call returns the OS error. A no-op on targets without `posix_fadvise`.
 pub fn drop_file_range(file: &File, offset: u64, length: u64) -> io::Result<()> {
     if length == 0 {
         return Ok(());

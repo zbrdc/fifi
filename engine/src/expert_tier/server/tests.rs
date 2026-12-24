@@ -1,7 +1,7 @@
-//! Tests of the CPU-expert server (TCAP C5): a mock port scripts the device's
-//! published requests and records the answers, while the locator, the shared region
-//! and the CPU pool are real, over the synthetic GGUF fixtures of the locator tests —
-//! so every answer is checked against the same jobs run through a fresh pool.
+//! Tests of the CPU-expert server (TCAP C5). A mock port scripts the device's published requests
+//! and records the answers. The locator, the shared region and the CPU pool are real, over the
+//! synthetic GGUF fixtures of the locator tests. Thus the tests check every answer against the same
+//! jobs run through a fresh pool.
 
 use crate::expert_tier::cpu_pool::{CpuPool, ExpertJob, MappedRegion, PoolError};
 use crate::expert_tier::locator::ExpertLocator;
@@ -25,18 +25,18 @@ const SHAPE: ExpertShape = ExpertShape {
 };
 const LAYERS: usize = 3;
 const EXPERTS: usize = 8;
-/// Generous pool timeout, reached only if something is broken.
+/// Generous pool timeout, reached only in a broken run.
 const LONG: Duration = Duration::from_secs(60);
 
 /// One recorded answer: the sequence and the bits of the partial or the error code.
 type Recorded = (u64, Result<Vec<u32>, u32>);
 
-/// The scripted device side of the mailbox: `poll` pops the next published request
-/// whatever its sequence is (the SERVER owns the staleness rule, so a stale or
-/// repeated pop reaches it), `read_row` serves the scripted row after an optional
-/// delay (whose entry flag lets a test observe the thread inside a request) or refuses
-/// it on demand, `answer` records every `(seq, bits | code)` it was given, and the
-/// drop flag observes the server thread's death through the port it owns.
+/// The scripted device side of the mailbox. `poll` pops the next published request whatever its
+/// sequence is. The SERVER owns the staleness rule, so a stale or repeated pop reaches the SERVER.
+/// `read_row` serves the scripted row after an optional delay (whose entry flag lets a test observe
+/// the thread inside a request) or refuses it on demand. `answer` records every
+/// `(seq, bits | code)` that it receives. The drop flag observes the server thread's death through
+/// the port the thread owns.
 struct MockInner {
     requests: Mutex<VecDeque<ServerRequest>>,
     answers: Mutex<Vec<Recorded>>,
@@ -62,8 +62,7 @@ impl MockInner {
     }
 }
 
-/// The port handle; the server thread owns the only other one, so its `Drop` marks the
-/// thread gone.
+/// The port handle. The server thread owns the only other one, so its `Drop` marks the thread gone.
 #[derive(Clone)]
 struct MockPort(Arc<MockInner>);
 
@@ -140,11 +139,11 @@ impl Drop for MockPort {
     }
 }
 
-/// A region that counts its `bytes()` calls and panics on the `panic_at`-th one
-/// (`panic_at == 0` never panics). The pool calls `bytes()` once per job inside
-/// `start_layer` (validation, server thread) and once inside the worker, so a chosen
-/// call number kills a worker thread (the `WorkerLost` path) and the count itself
-/// proves whether the pool was asked to start anything at all.
+/// A region that counts its `bytes()` calls and panics on the `panic_at`-th one (`panic_at == 0`
+/// never panics). The pool calls `bytes()` once per job inside `start_layer` (validation, server
+/// thread) and once inside the worker. Thus a chosen call number kills a worker thread (the
+/// `WorkerLost` path). The count itself also proves whether the caller asked the pool to start
+/// anything at all.
 struct CountingRegion {
     bytes: Arc<Vec<u8>>,
     calls: Arc<AtomicUsize>,
@@ -184,9 +183,9 @@ fn locate(bytes: &[u8]) -> ExpertLocator {
     .unwrap()
 }
 
-/// One request: `count` picks, the rest of the header padded as the device pads it
-/// (ids -1, weights 0.0); more than [`MAX_PICKS`] picks fill the array and keep the count, which
-/// is exactly the `count > MAX_PICKS` refusal case.
+/// One request: `count` picks, the rest of the header padded as the device pads it (ids -1, weights
+/// 0.0). More than [`MAX_PICKS`] picks fill the array and keep the count, which is exactly the
+/// `count > MAX_PICKS` refusal case.
 fn request(seq: u64, layer: u32, ids: &[i32], weights: &[f32]) -> ServerRequest {
     let mut out = ServerRequest {
         seq,
@@ -201,8 +200,8 @@ fn request(seq: u64, layer: u32, ids: &[i32], weights: &[f32]) -> ServerRequest 
     out
 }
 
-/// The reference answer: the same jobs, in the same pick order, through a fresh pool
-/// on the calling thread's side, as bits (the pool's contract is exact bits).
+/// The reference answer: the same jobs, in the same pick order, through a fresh pool. The pool runs
+/// on the calling thread's side. The answer comes as bits (the pool's contract is exact bits).
 fn reference(
     locator: &ExpertLocator,
     region: &Arc<dyn MappedRegion>,
@@ -324,8 +323,8 @@ fn dropping_the_handle_stops_and_joins_the_thread() {
     );
 }
 
-/// Lets a port blocked in `poll` go after `after`: the safety net that turns a missing
-/// bound (a join that would wait for the stuck thread) into a failed assert instead of a hang.
+/// Lets a port blocked in `poll` go after `after`. This safety net turns a missing bound (a join
+/// that would wait for the stuck thread) into a failed assert instead of a hang.
 fn release_poll_after(inner: &Arc<MockInner>, after: Duration) -> std::thread::JoinHandle<()> {
     let inner = Arc::clone(inner);
     std::thread::spawn(move || {

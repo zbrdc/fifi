@@ -1,12 +1,11 @@
 //! The tier policy of the per-layer expert banks.
 //!
-//! WHAT: decayed popularity scores per (layer, expert), the resident set of every
-//! layer bank, and a swap credit that buys a bounded number of swaps per token.
-//! WHY: a 6 GiB GPU cannot hold 40 x 256 experts, so the engine keeps the hot few
-//! of each layer on the GPU and pays a fixed swap budget for the rest. The
-//! semantics mirror the python model `tier_adaptive.adaptive_per_layer` whose
-//! numbers a trace replay checks. Deterministic: no clock, no randomness, no
-//! threads. Driven by `TieredHost`.
+//! WHAT: decayed popularity scores per (layer, expert), the resident set of every layer bank, and a
+//! swap credit. The credit buys a bounded number of swaps per token. WHY: a 6 GiB GPU cannot hold
+//! 40 x 256 experts. Thus the engine keeps the hot few of each layer on the GPU and pays a fixed
+//! swap budget for the rest. The semantics mirror the python model
+//! `tier_adaptive.adaptive_per_layer` whose numbers a trace replay checks. Deterministic: no clock,
+//! no randomness, no threads. Driven by `TieredHost`.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyMode {
@@ -16,20 +15,20 @@ pub enum PolicyMode {
     Adaptive,
 }
 
-/// The shape and the rates of the tiered expert banks, plain data so it can travel
-/// between threads. `check` validates the invariants before any consumer runs.
+/// The shape and the rates of the tiered expert banks, plain data so it can travel between threads.
+/// `check` tests the invariants before any consumer runs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TieredConfig {
-    /// MoE layer count (40 for Qwen3.6-35B-A3B); layers are indexed `0..layers`.
+    /// MoE layer count (40 for Qwen3.6-35B-A3B). Valid layer indices are `0..layers`.
     pub layers: usize,
-    /// Experts per MoE layer (256 for Qwen3.6-35B-A3B); ids are `0..experts`.
+    /// Experts per MoE layer (256 for Qwen3.6-35B-A3B). Ids are `0..experts`.
     pub experts: usize,
     /// Experts routed per token and layer (top-8 for Qwen3.6-35B-A3B).
     pub top_k: usize,
     pub bank_slots_per_layer: usize,
     pub mode: PolicyMode,
-    /// Swap credit added per token; `floor` of the credit is the swap budget of a
-    /// token boundary. Units: swaps per token (0.25 by default).
+    /// Swap credit added per token. `floor` of the credit is the swap budget of a token boundary.
+    /// Units: swaps per token (0.25 by default).
     pub swaps_per_token: f64,
     /// Popularity decay applied per token, in `(0, 1]` (0.999 keeps roughly a
     /// thousand-token horizon).
@@ -125,9 +124,9 @@ impl StaticProfile {
     }
 }
 
-/// One bank change decided at a token boundary: `promote` enters the bank of
-/// `layer`; `evict` is the expert it replaces, or `None` while the bank still has
-/// a free slot (a warm-up fill).
+/// One bank change decided at a token boundary. `promote` enters the bank of `layer`. `evict`
+/// is the expert the promotion replaces, or `None` while the bank still has a free slot (a
+/// warm-up fill).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Swap {
     pub layer: u16,
@@ -135,22 +134,22 @@ pub struct Swap {
     pub evict: Option<u16>,
 }
 
-/// The tier policy: decayed popularity scores, the per-layer banks and the swap
-/// credit. `observe` scores one token's routes and reports its bank hits;
-/// `boundary` decides the swaps of the token boundary. WHY: the bank must follow
-/// the routing popularity without thrashing and without an unbounded SSD burst.
+/// The tier policy: decayed popularity scores, the per-layer banks and the swap credit. `observe`
+/// scores one token's routes and reports its bank hits. `boundary` decides the swaps of the token
+/// boundary. WHY: the bank must follow the routing popularity without thrashing and without an
+/// unbounded SSD burst.
 pub struct ExpertPolicy {
     cfg: TieredConfig,
     growth: f64,
-    /// The current score increment: it grows by `growth` (`1 / decay`) every token
-    /// and drags every score into a renormalisation once it passes `renorm_at`,
-    /// so the f64 scores can never overflow.
+    /// The current score increment: it grows by `growth` (`1 / decay`) every token. After the
+    /// increment passes `renorm_at`, it drags every score into a renormalisation, so the f64 scores
+    /// can never overflow.
     scale: f64,
     /// The renormalisation threshold: 2^64 in production, smaller in tests.
     renorm_at: f64,
     /// Decayed popularity scores, `[layer][expert]`, always >= 0.
     scores: Vec<Vec<f64>>,
-    /// Bank membership, `[layer][expert]`; `bank_len` counts its row sums.
+    /// Bank membership, `[layer][expert]`. `bank_len` counts its row sums.
     resident: Vec<Vec<bool>>,
     bank_len: Vec<usize>,
     /// The experts routed by the current token that their bank missed, in token
@@ -159,16 +158,16 @@ pub struct ExpertPolicy {
     /// Token stamp per `[layer][expert]` that keeps `touched` duplicate-free.
     stamps: Vec<Vec<u64>>,
     token: u64,
-    /// Swap credit: grows by `swaps_per_token` per token; its integer part is the
-    /// boundary budget and the fraction carries over.
+    /// Swap credit: grows by `swaps_per_token` per token. Its integer part is the boundary budget
+    /// and the fraction carries over.
     credit: f64,
 }
 
 impl ExpertPolicy {
-    /// Builds the policy for a checked `cfg`. A `Static` policy REQUIRES a profile
-    /// and starts with every bank full of it; an `Adaptive` policy takes no profile
-    /// and starts with empty banks that the warm-up fills with the first routed
-    /// experts. `Err` reports a broken config or a mismatched profile.
+    /// Builds the policy for a checked `cfg`. A `Static` policy REQUIRES a profile and starts with
+    /// every bank full of it. An `Adaptive` policy takes no profile and starts with empty banks
+    /// that the warm-up fills with the first routed experts. `Err` reports a broken config or a
+    /// mismatched profile.
     pub fn new(cfg: &TieredConfig, profile: Option<&StaticProfile>) -> Result<Self, String> {
         cfg.check()?;
         if cfg.experts > u16::MAX as usize + 1 {
@@ -312,12 +311,11 @@ impl ExpertPolicy {
         hits
     }
 
-    /// Decides the swaps of the token boundary and applies them to the internal
-    /// banks; the caller mirrors them through the residency table. Warm-up fills
-    /// come first, in token order, while a layer bank still has a free slot; then
-    /// the accumulated credit buys full-bank swaps, best score ratio first. A
-    /// static policy returns an empty list forever; the touches of the token are
-    /// consumed, so a second call without `observe` returns nothing.
+    /// Decides the swaps of the token boundary and applies them to the internal banks. The caller
+    /// mirrors the swaps through the residency table. Warm-up fills come first, in token order,
+    /// while a layer bank still has a free slot. Then the accumulated credit buys full-bank swaps,
+    /// best score ratio first. A static policy returns an empty list forever. The call consumes the
+    /// touches of the token, so a second call without `observe` returns nothing.
     pub fn boundary(&mut self) -> Vec<Swap> {
         let touched = std::mem::take(&mut self.touched);
         if self.cfg.mode != PolicyMode::Adaptive {
@@ -380,15 +378,15 @@ impl ExpertPolicy {
         swaps
     }
 
-    /// The swaps of the prefill warm-up (Q36_TIERED_PREFILL_WARM=1): the non-resident
-    /// picks among the last 32 * top_k picks a chunk stored for a layer are scored on the
-    /// policy's scores (a resident pick adds nothing): the layer's last 32 rows when every
-    /// row routes a full top-k. At most four experts the banks do not hold go to
-    /// [`Self::advise`] in score order, id first among equals. Free slots fill, a full bank
-    /// gives up its lowest-score resident only to a candidate that outscores it, and the
-    /// token boundary's swap credit is not touched, so the first decode token keeps it
-    /// whole. The gate runs this only after a chunk commits; a decode token's one-row
-    /// routes never reach it.
+    /// The swaps of the prefill warm-up (Q36_TIERED_PREFILL_WARM=1). The warm-up scores the
+    /// non-resident picks among the last 32 * top_k picks a chunk stored for a layer on the
+    /// policy's scores. A resident pick adds nothing. With a full top-k on every row, those last
+    /// picks are the layer's last 32 rows. At most four experts the banks do not hold go to
+    /// [`Self::advise`] in score order, id first among equals. Free slots fill. A full bank gives
+    /// up its lowest-score resident only to a candidate that outscores it. The warm-up does not
+    /// touch the token boundary's swap credit, so the first decode token keeps the credit whole.
+    /// The gate runs this only after a chunk commits. A decode token's one-row routes never reach
+    /// the warm-up.
     pub fn prefill_warm_swaps(&mut self, routes: &[Vec<u16>]) -> Vec<Swap> {
         /// The rows at the end of the chunk whose picks the warm-up scores.
         const TAIL_ROWS: usize = 32;
@@ -425,23 +423,22 @@ impl ExpertPolicy {
         swaps
     }
 
-    /// Decides the promotion of ONE candidate outside the token boundary: a router guess
-    /// offers `expert` for `layer` before the layer's route is known. Free bank: the
-    /// promotion is free, exactly a warm-up fill of `boundary`. Full bank: the victim is
-    /// the lowest-score resident of the layer and the promotion only pays when the
-    /// candidate outscores it — the guess carries no routed evidence, so `scores` holds
-    /// only what earlier tokens observed. Marks the swap in the internal bank exactly as
-    /// `boundary` does, so the caller mirrors it through the residency table; `None`
-    /// changes nothing (already resident, static policy, or the candidate loses to the
-    /// victim). WHY: a mid-token promotion publishes at the token boundary like any
-    /// other fill, so it can only ever serve a LATER token, and the score gate keeps a
-    /// wrong guess from evicting a proven resident.
+    /// Decides the promotion of ONE candidate outside the token boundary: a router guess offers
+    /// `expert` for `layer` before the layer's route is known. Free bank: the promotion is free,
+    /// exactly a warm-up fill of `boundary`. Full bank: the victim is the lowest-score resident of
+    /// the layer. The promotion pays only for a candidate that outscores the victim. The reason is
+    /// that the guess carries no routed evidence, so `scores` holds only what earlier tokens
+    /// observed. Marks the swap in the internal bank exactly as `boundary` does, so the caller
+    /// mirrors it through the residency table. `None` changes nothing (already resident, static
+    /// policy, or the candidate loses to the victim). WHY: a mid-token promotion publishes at the
+    /// token boundary like any other fill, so it can only ever serve a LATER token. The score gate
+    /// keeps a wrong guess from evicting a proven resident.
     pub fn advise(&mut self, layer: usize, expert: u16) -> Option<Swap> {
         self.advise_preserving(layer, expert, &[])
     }
 
-    /// Mid-token advice cannot recycle a slot already named by the current route.
-    /// Decline before mutating scores or residency; don't substitute a costlier victim.
+    /// Mid-token advice cannot recycle a slot already named by the current route. Decline
+    /// before mutating scores or residency. Do not substitute a costlier victim.
     pub(crate) fn advise_preserving(
         &mut self,
         layer: usize,
@@ -485,11 +482,11 @@ impl ExpertPolicy {
         None
     }
 
-    /// Reverts the internal marks of an [`ExpertPolicy::advise`] the caller declined to
-    /// mirror through the residency table (the guess-eviction cap hit): the candidate
-    /// stops being resident and, when the advice evicted, the victim returns. The
-    /// free-slot branch gives the slot back (`bank_len` drops); the evicting branch
-    /// changed no length. Only the caller that just took the `Swap` may call this.
+    /// Reverts the internal marks of an [`ExpertPolicy::advise`] the caller declined to mirror
+    /// through the residency table (the guess-eviction cap hit). The candidate stops being
+    /// resident. For an advice that evicted, the victim returns. The free-slot branch gives the
+    /// slot back (`bank_len` drops). The evicting branch changed no length. Only the caller that
+    /// just took the `Swap` may call this.
     pub fn unadvise(&mut self, layer: usize, expert: u16, evict: Option<u16>) {
         let (l, e) = (layer, usize::from(expert));
         self.resident[l][e] = false;
@@ -499,9 +496,9 @@ impl ExpertPolicy {
         }
     }
 
-    /// The resident expert of `layer` with the lowest score; equal scores keep the
-    /// lowest expert id because the scan is in id order. The bank must not be
-    /// empty, which callers guarantee by checking it is full first.
+    /// The resident expert of `layer` with the lowest score. Equal scores keep the lowest expert id
+    /// because the scan is in id order. The bank must not be empty, which callers guarantee by
+    /// checking it is full first.
     fn lowest_of(&self, layer: usize) -> usize {
         let scores = &self.scores[layer];
         let (mut best, mut best_score) = (usize::MAX, f64::INFINITY);

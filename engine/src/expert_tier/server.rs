@@ -1,10 +1,11 @@
-//! The CPU-expert server of the tiered mailbox, staged for the CUDA adapter: the host thread that
-//! answers the device's per-layer expert requests while the device waits inside its graph, by
-//! polling the mailbox through the [`RequestPort`] trait (the only bridge to the device; the CUDA
-//! adapter implements it) and serving the missed experts on the CPU pool in pick order, answering
-//! with the pool's job-order sum bit for bit.
-//! Threads and the clock live here because bounded waits and busy time are the point: every condvar wait carries a
-//! timeout, every loop a stop flag, and a caught panic never poisons a lock, so nothing here can hang.
+//! The CPU-expert server of the tiered mailbox, staged for the CUDA adapter. The server is the host
+//! thread that answers the device's per-layer expert requests while the device waits inside its
+//! graph. The thread polls the mailbox through the [`RequestPort`] trait (the only bridge to the
+//! device). The CUDA adapter implements the trait. The thread serves the missed experts on the CPU
+//! pool in pick order, answering with the pool's job-order sum bit for bit. Threads and the clock
+//! live here because bounded waits and busy time are the point. Every condvar wait carries a
+//! timeout, every loop carries a stop flag, and a caught panic never poisons a lock. Thus nothing
+//! here can hang.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -20,33 +21,35 @@ pub const MAX_PICKS: usize = 12;
 /// One request the device published (mirror of the mailbox header).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ServerRequest {
-    /// Sequence the device released; one per published request, from 1.
+    /// Sequence the device released, one per published request, from 1.
     pub seq: u64,
     pub layer: u32,
-    /// Valid entries of `ids` and `weights`; anything outside `1..=MAX_PICKS` is refused.
+    /// Valid entries of `ids` and `weights`. The server refuses anything outside `1..=MAX_PICKS`.
     pub count: u32,
-    /// The missed expert ids in pick order; entries past `count` are ignored.
+    /// The missed expert ids in pick order. The server ignores entries past `count`.
     pub ids: [i32; MAX_PICKS],
-    /// The router weights in pick order; entries past `count` are ignored.
+    /// The router weights in pick order. The server ignores entries past `count`.
     pub weights: [f32; MAX_PICKS],
 }
 
-/// The server's side of the mailbox: the CUDA port's mirror as a trait (the adapter that implements
-/// it for the device is the only bridge). The protocol's ordering that an implementation must keep:
-/// `poll` ACQUIRES the sequence word, so the header it returns and the row are those the device
-/// wrote before releasing it; `read_row` is valid only for the request just polled (the device
-/// writes the next one only after it has seen the answer); `answer` writes the partial and the code
-/// first and RELEASES `done = seq` last, so a device that acquires `done` sees both. No call may
-/// block past `collect`'s bound (`timeout + 1 s`): a request still inside a port call when the next
-/// token is armed would count toward that token.
+/// The server's side of the mailbox: the CUDA port's mirror as a trait. The adapter that implements
+/// the trait for the device is the only bridge. An implementation must keep the protocol's
+/// ordering. `poll` ACQUIRES the sequence word, so the header it returns and the row are those the
+/// device wrote before releasing the sequence word. `read_row` is valid only for the request just
+/// polled (the device writes the next one only after it has seen the answer). `answer` writes the
+/// partial and the code first and RELEASES `done = seq` last, so a device that acquires `done` sees
+/// both. No call may block past `collect`'s bound (`timeout + 1 s`). The reason is that a request
+/// still inside a port call at the next token's arming would count toward that token.
 pub trait RequestPort: Send + 'static {
-    /// Width of the normed row in floats; must equal the pool's `shape().hidden`.
+    /// Width of the normed row in floats. The width must equal the pool's `shape().hidden`.
     fn hidden(&self) -> usize;
     /// The request with a sequence above `after`, or `None` until the device publishes one.
     fn poll(&self, after: u64) -> Option<ServerRequest>;
-    /// Copies the normed row of the polled request into `out`; `false` if it cannot.
+    /// Copies the normed row of the polled request into `out`. `false` for a row the port
+    /// cannot copy.
     fn read_row(&self, out: &mut [f32]) -> bool;
-    /// Answers `seq` with the partial (`hidden` floats) or an error code; `false` when refused.
+    /// Answers `seq` with the partial (`hidden` floats) or an error code. `false` for a
+    /// refused answer.
     fn answer(&self, seq: u64, result: Result<&[f32], u32>) -> bool;
 }
 
@@ -64,15 +67,15 @@ pub const ERR_DEAD: u32 = 8;
 pub enum ServeError {
     /// Broken request: count, layer, an id, a repeated id or a weight failed validation.
     BadRequest(String),
-    /// The port refused the normed row; nothing was started.
+    /// The port refused the normed row, so the server started nothing.
     Row,
     /// The locator refused a `(layer, expert)` after validation (defensive only).
     Locator(LocatorError),
     /// The pool refused the jobs or failed the run (input, timeout, worker lost).
     Pool(PoolError),
-    /// The job-order partial held a non-finite value; the device must never add NaN.
+    /// The job-order partial held a non-finite value. The device must never add NaN.
     NonFinitePartial,
-    /// The port refused the answer; the request was consumed but not delivered.
+    /// The port refused the answer. The port consumed the request and delivered nothing.
     Answer,
     /// `collect`'s bounded wait ended with `served` of `expected` requests answered.
     Missing { expected: u64, served: u64 },
@@ -104,7 +107,7 @@ pub struct TokenServe {
     pub busy: Duration,
 }
 
-/// How long the armed poll loop spins before yielding; a later measurement tunes it.
+/// How long the armed poll loop spins before yielding. A later measurement tunes the value.
 const POLL_SPIN: Duration = Duration::from_micros(50);
 /// Timeout of every condvar wait while disarmed, and `shutdown`'s join pacing sleep.
 const IDLE_WAIT: Duration = Duration::from_millis(1);
@@ -131,8 +134,8 @@ struct Token {
 }
 
 impl<P: RequestPort> Rig<P> {
-    /// The partial of one request: validation first, jobs in pick order, the pool's job-order sum bit for bit; `Err`
-    /// carries the code the caller answers with.
+    /// The partial of one request: validation first, jobs in pick order, the pool's job-order sum
+    /// bit for bit. `Err` carries the code the caller answers with.
     fn partial(&self, request: ServerRequest) -> Result<Vec<f32>, ServeError> {
         let bad = |why: &str| Err(ServeError::BadRequest(String::from(why)));
         let locator = &self.locator;
@@ -176,8 +179,8 @@ impl<P: RequestPort> Rig<P> {
     }
 }
 
-/// Marks the thread dead when it ends by any road, including a panic outside the caught request body (in a port
-/// call): `collect` then sees it at once instead of waiting out its bound.
+/// Marks the thread dead at its end, by any road, including a panic outside the caught request body
+/// (in a port call). `collect` then sees the dead thread at once instead of waiting out its bound.
 struct ExitGuard(Arc<(Mutex<Token>, Condvar)>);
 
 impl Drop for ExitGuard {
@@ -321,8 +324,9 @@ impl LayerServer {
         })
     }
 
-    /// Starts a token: zeroes the counters and arms the thread; `after` persists. Invariant: no request of the previous
-    /// token is still in flight, because every port call returns well within `collect`'s `timeout + 1 s`.
+    /// Starts a token: zeroes the counters and arms the thread. `after` persists. Invariant: no
+    /// request of the previous token is still in flight, because every port call returns well
+    /// within `collect`'s `timeout + 1 s`.
     pub fn arm(&self) {
         let mut token = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
         token.armed = true;
@@ -332,8 +336,8 @@ impl LayerServer {
         self.shared.1.notify_all();
     }
 
-    /// Ends a token: bounded wait for `expected` answers, then disarm and report; a shortfall is `Missing` unless an
-    /// error came first, and the next `arm` zeroes the counters.
+    /// Ends a token: bounded wait for `expected` answers, then disarm and report. A shortfall is
+    /// `Missing` with no earlier error. The next `arm` zeroes the counters.
     pub fn collect(&self, expected: u64) -> TokenServe {
         let deadline = Instant::now() + self.timeout + WAIT_SLACK;
         let mut token = self.shared.0.lock().unwrap_or_else(PoisonError::into_inner);
@@ -386,8 +390,9 @@ impl LayerServer {
     }
 }
 
-/// Dropping a handle without `shutdown` stops the thread and joins it, bounded by `timeout + 1 s` (a thread stuck in
-/// a port call is left detached), so the server is gone before whatever the caller drops next: the mailbox it polls.
+/// Dropping a handle without `shutdown` stops the thread and joins it, bounded by `timeout + 1 s`
+/// (the drop leaves a thread that is stuck in a port call detached). Thus the server is gone
+/// before whatever the caller drops next: the mailbox the server polls.
 impl Drop for LayerServer {
     fn drop(&mut self) {
         self.shared

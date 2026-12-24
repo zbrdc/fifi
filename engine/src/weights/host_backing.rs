@@ -2,17 +2,18 @@
 //!
 //! Coordinates stable logical weight-region identity, transactional host admission, concurrent
 //! lock-free reads into upload staging rings, independent region prefetching, and pressure-aware
-//! reclamation through existing engine authorities ([`MappedFile`], [`HostFacts`], and
-//! [`LocalGuard`]) without introducing a separate cache manager, allocator, or daemon.
+//! reclamation. The coordination goes through existing engine authorities ([`MappedFile`],
+//! [`HostFacts`], and [`LocalGuard`]) without introducing a separate cache manager, allocator,
+//! or daemon.
 //!
 //! Physical backing classes stay explicitly distinct:
-//! - [`HostBackingClass::ReclaimableFileBacked`]: clean read-only `MAP_SHARED` file pages owned
-//!   by the OS page cache (never pinned or writable, zero writeback, immediately unmappable and
-//!   evictable under pressure).
+//! - [`HostBackingClass::ReclaimableFileBacked`]: clean read-only `MAP_SHARED` file pages owned by
+//!   the OS page cache (never pinned or writable, zero writeback, immediately unmappable
+//!   and evictable under pressure).
 //! - [`HostBackingClass::PinnedTransferRing`]: bounded transient DMA staging buffers accounted
 //!   separately by device upload rings.
-//! - [`HostBackingClass::ColdStorageFallback`]: direct positioned file reads (`pread`) used when
-//!   backing is disabled, declined by admission, or running on unified/integrated memory.
+//! - [`HostBackingClass::ColdStorageFallback`]: direct positioned file reads (`pread`) for a
+//!   disabled backing, a backing declined by admission, or a host on unified/integrated memory.
 
 use std::fs::File;
 use std::path::PathBuf;
@@ -51,15 +52,15 @@ const COLD_PROBE_SAMPLES: usize = 8;
 #[cfg(target_os = "linux")]
 const COLD_PROBE_MAX_DISK_HITS: usize = 3;
 
-/// Accumulated copied bytes per streaming reaper flush (`1 GiB` keeps worker `VmRSS` bounded and
-/// bounds TLB shootdowns to ~1 per GiB while dropping final `munmap` from ~500 ms to <1 ms).
+/// Accumulated copied bytes per streaming reaper flush. `1 GiB` keeps worker `VmRSS` bounded,
+/// bounds TLB shootdowns to ~1 per GiB, and drops final `munmap` from ~500 ms to <1 ms.
 const STREAMING_REAP_WINDOW_BYTES: usize = 1 << 30;
 
-/// Maximum inter-tensor alignment gap (GGUF tensors align to 32 bytes) coalesced when batching
-/// uploaded spans for background `MADV_DONTNEED` PTE release.
+/// Maximum inter-tensor alignment gap (GGUF tensors align to 32 bytes) coalesced during the
+/// batching of uploaded spans for background `MADV_DONTNEED` PTE release.
 const STREAMING_REAP_COALESCE_GAP: usize = 64;
 
-/// Chunk size read per loop iteration when touching a staged weight region into page cache.
+/// Chunk size read per loop iteration during the touch of a staged weight region into page cache.
 const REGION_TOUCH_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 /// Bytes warmed between mid-flight headroom checks during region staging.
@@ -70,7 +71,7 @@ const REGION_PRESSURE_RECHECK_BYTES: u64 = 64 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum HostBackingClass {
-    /// Clean read-only `MAP_SHARED` file pages in the OS page cache; never `mlock`ed or dirtied.
+    /// Clean read-only `MAP_SHARED` file pages in the OS page cache, never `mlock`ed or dirtied.
     ReclaimableFileBacked,
     /// Bounded non-reclaimable page-locked DMA staging memory (e.g. device upload ring slots).
     #[cfg_attr(
@@ -86,7 +87,8 @@ pub(crate) enum HostBackingClass {
 }
 
 impl HostBackingClass {
-    /// True when the OS can reclaim these pages cleanly under memory pressure without writeback.
+    /// True for a class whose pages the OS can reclaim cleanly under memory pressure
+    /// without writeback.
     #[cfg(test)]
     pub(crate) const fn is_os_reclaimable(self) -> bool {
         matches!(
@@ -106,8 +108,9 @@ impl HostBackingClass {
 
 /// Logical granularity tag for an independently addressable immutable weight region.
 ///
-/// Designed to cover whole checkpoints, tensor slices, layer ranges, and MoE expert blocks
-/// through one identity schema independent of physical page, transfer chunk, or compute tile size.
+/// Designed to cover whole checkpoints, tensor slices, layer ranges, and MoE expert blocks through
+/// one identity schema. The schema is independent of physical page, transfer chunk, or compute
+/// tile size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(
@@ -188,8 +191,8 @@ impl LogicalBackingId {
         })
     }
 
-    /// Computes the exact same deterministic checkpoint digest directly from already-opened and
-    /// validated [`MappedFile`] handles, eliminating path-reopen TOCTOU races.
+    /// Computes the exact same deterministic checkpoint digest directly from already-opened
+    /// and checked [`MappedFile`] handles, eliminating path-reopen TOCTOU races.
     pub(crate) fn from_mapped_shards(
         shards: &[MappedFile],
         region_kind: LogicalRegionKind,
@@ -316,7 +319,7 @@ pub(crate) fn resolve_host_weight_backing_os(
     enabled
 }
 
-/// Operator override from `FIFI_HOST_WEIGHT_BACKING`, or `None` when unset.
+/// Operator override from `FIFI_HOST_WEIGHT_BACKING`, or `None` for an unset environment value.
 pub(crate) fn host_weight_backing_env_override() -> Option<bool> {
     let raw = std::env::var_os("FIFI_HOST_WEIGHT_BACKING")?;
     Some(resolve_host_weight_backing_os(Some(&raw), false))
@@ -348,9 +351,9 @@ pub(crate) enum HostBackingAdmission {
 /// host backing on the given device topology and measured [`HostFacts`].
 ///
 /// Refuses unified/integrated GPUs (`integrated_device == true`) where file mappings share the
-/// exact same physical DRAM pool as device weight allocations, refuses unverified cgroup
-/// provenance (`Provenance::Bare`), and refuses when cgroup room or host spare cannot cover
-/// `total_bytes` plus [`HOST_MARGIN_BYTES`].
+/// exact same physical DRAM pool as device weight allocations. Refuses a bare cgroup provenance
+/// (`Provenance::Bare`). Refuses a cgroup room or a host spare that cannot cover `total_bytes`
+/// plus [`HOST_MARGIN_BYTES`].
 pub(crate) fn evaluate_host_backing_admission(
     host: &HostFacts,
     total_bytes: u64,
@@ -424,12 +427,13 @@ pub(crate) struct BackingReaderGuard<'a> {
 }
 
 impl<'a> BackingReaderGuard<'a> {
-    /// Returns the read-only byte slice of shard `shard_index`, or `None` if out of range.
+    /// Returns the read-only byte slice of shard `shard_index`, or `None` for an index out
+    /// of range.
     pub(crate) fn shard_bytes(&self, shard_index: usize) -> Option<&[u8]> {
         self.backing.shards.get(shard_index).map(AsRef::as_ref)
     }
 
-    /// Re-verifies shard `shard_index` inode length and modification time before touching pages.
+    /// Re-checks shard `shard_index` inode length and modification time before touching pages.
     pub(crate) fn check_shard_unchanged(&self, shard_index: usize) -> Result<(), MapError> {
         self.backing
             .shards
@@ -438,7 +442,7 @@ impl<'a> BackingReaderGuard<'a> {
             .check_unchanged()
     }
 
-    /// Re-verifies every shard's open inode length and modification time.
+    /// Re-checks every shard's open inode length and modification time.
     #[cfg(test)]
     pub(crate) fn verify_unchanged(&self) -> Result<(), MapError> {
         self.backing.verify_unchanged()
@@ -456,13 +460,14 @@ fn proc_thread_io_read_bytes() -> Option<u64> {
     None
 }
 
-/// Probes up to [`COLD_PROBE_SAMPLES`] evenly spaced offsets across open checkpoint `files` with
-/// 1-byte `pread`s and observes thread-local `/proc/thread-self/io` `read_bytes` to detect cold
-/// storage without mapping gigabytes, polluting from sibling threads, or introducing `unsafe`.
+/// Probes up to [`COLD_PROBE_SAMPLES`] evenly spaced offsets across open checkpoint `files`
+/// with 1-byte `pread`s. The function observes thread-local `/proc/thread-self/io` `read_bytes`
+/// to detect cold storage without mapping gigabytes, polluting from sibling threads,
+/// or introducing `unsafe`.
 ///
-/// Returns `true` when the checkpoint appears warm in the OS page cache (or below
-/// `min_total_bytes`, or when `/proc/thread-self/io` is unavailable), and `false` when at least
-/// [`COLD_PROBE_MAX_DISK_HITS`] probes triggered physical block-device reads.
+/// Returns `true` for a checkpoint that appears warm in the OS page cache, for a checkpoint below
+/// `min_total_bytes`, or for an unavailable `/proc/thread-self/io`. Returns `false` for at least
+/// [`COLD_PROBE_MAX_DISK_HITS`] probes that trigger physical block-device reads.
 #[cfg(target_os = "linux")]
 pub(crate) fn probe_files_warm_in_page_cache(
     files: &[File],
@@ -527,9 +532,9 @@ pub(crate) fn probe_files_warm_in_page_cache(
     true
 }
 
-/// Coalesces copied byte intervals `(start, end)` on one shard and aligns each merged span inward
-/// to 4 KiB OS page boundaries so `MADV_DONTNEED` never drops an adjacent unread tensor's shared
-/// boundary page.
+/// Coalesces copied byte intervals `(start, end)` on one shard. The function aligns each merged
+/// span inward to 4 KiB OS page boundaries so `MADV_DONTNEED` never drops an adjacent unread
+/// tensor's shared boundary page.
 pub(crate) fn merge_and_align_reap_ranges(
     raw: &mut Vec<(usize, usize)>,
     shard_len: usize,
@@ -594,8 +599,8 @@ impl StreamingReapSink {
 /// Scoped RAII handle owning a background PTE-reaper thread (`MADV_DONTNEED` on completed 1 GiB
 /// upload windows) for a transient worker upload over [`SharedHostWeightBacking`].
 ///
-/// Drops only this worker's page-table entries while preserving the shared OS page cache, bounding
-/// peak worker `VmRSS` to ~1 GiB and cutting final `munmap` teardown from ~500 ms to <1 ms.
+/// Drops only this worker's page-table entries while preserving the shared OS page cache. The drop
+/// bounds peak worker `VmRSS` to ~1 GiB and cuts final `munmap` teardown from ~500 ms to <1 ms.
 #[derive(Debug)]
 pub(crate) struct StreamingPteReaperGuard {
     backing: Arc<SharedHostWeightBacking>,
@@ -614,10 +619,10 @@ impl Drop for StreamingPteReaperGuard {
 /// Shared read-only immutable host-weight backing for one checkpoint (single file or split set).
 ///
 /// Multiple workers or loader threads can share the underlying read-only `MAP_SHARED` inode pages
-/// concurrently with zero extra copies and zero writeback. When reclaimed under pressure,
-/// [`Self::reclaim_under_pressure`] signals fast exit to any staging loop, drains all active
-/// readers via `reclaim_lock`, marks the handle reclaimed, and releases mapped PTEs + clean
-/// OS page cache via [`MappedFile::unmap`] and [`MappedFile::drop_cache`].
+/// concurrently with zero extra copies and zero writeback. For a reclaim under pressure,
+/// [`Self::reclaim_under_pressure`] signals fast exit to any staging loop and drains all active
+/// readers via `reclaim_lock`. The method also marks the handle reclaimed and releases mapped PTEs
+/// + clean OS page cache via [`MappedFile::unmap`] and [`MappedFile::drop_cache`].
 #[derive(Debug)]
 pub(crate) struct SharedHostWeightBacking {
     logical_id: LogicalBackingId,
@@ -634,11 +639,12 @@ pub(crate) struct SharedHostWeightBacking {
 }
 
 impl SharedHostWeightBacking {
-    /// Opens read-only shared immutable host-weight backing for local checkpoint `shards` after
-    /// verifying `storage_guard::LocalGuard` and transactional [`HostFacts`] admission.
+    /// Opens read-only shared immutable host-weight backing for local checkpoint `shards`
+    /// after checking `storage_guard::LocalGuard` and transactional [`HostFacts`] admission.
     ///
-    /// Returns `Ok(Ok(Arc<Self>))` when admitted, `Ok(Err(reason))` for a clean policy/headroom
-    /// fallback to cold loading, and `Err` only when mapping an admitted file fails unexpectedly.
+    /// Returns `Ok(Ok(Arc<Self>))` for an admitted backing and `Ok(Err(reason))` for a clean
+    /// policy/headroom fallback to cold loading. The call returns `Err` only for an unexpected
+    /// mapping failure of an admitted file.
     pub(crate) fn open_admitted(
         shards: &[PathBuf],
         expected_lens: &[u64],
@@ -694,9 +700,9 @@ impl SharedHostWeightBacking {
         }
     }
 
-    /// Opens backing from already-open read-only file handles (`File::try_clone`) after verifying
-    /// local storage, open-time modification timestamps, warm OS page-cache residency, and
-    /// transactional admission. Used by [`crate::weights::GgufWeights`].
+    /// Opens backing from already-open read-only file handles (`File::try_clone`) after checking
+    /// local storage, open-time modification timestamps, warm OS page-cache residency,
+    /// and transactional admission. Used by [`crate::weights::GgufWeights`].
     pub(crate) fn from_open_shards(
         files: &[File],
         paths: &[PathBuf],
@@ -977,7 +983,7 @@ impl SharedHostWeightBacking {
         }
     }
 
-    /// Re-verifies every mapped shard's inode length and modification time.
+    /// Re-checks every mapped shard's inode length and modification time.
     pub(crate) fn verify_unchanged(&self) -> Result<(), MapError> {
         for shard in &self.shards {
             shard.check_unchanged()?;
@@ -985,7 +991,7 @@ impl SharedHostWeightBacking {
         Ok(())
     }
 
-    /// Acquires a concurrent shared reader guard unless this backing has been reclaimed.
+    /// Acquires a concurrent shared reader guard, except for a reclaimed backing.
     pub(crate) fn acquire_reader(&self) -> Option<BackingReaderGuard<'_>> {
         if self.reclaimed_fast.load(Ordering::Acquire) {
             return None;
@@ -1004,9 +1010,9 @@ impl SharedHostWeightBacking {
     /// issuing `pread` syscalls, fanning out across up to `threads` scoped workers for large
     /// chunks (`>= 4 MiB`).
     ///
-    /// Returns `Ok(true)` when served from shared backing, `Ok(false)` when this backing has been
-    /// reclaimed (caller falls back cleanly to positioned file I/O), and `Err` on bounds error,
-    /// external file mutation, or worker thread panic.
+    /// Returns `Ok(true)` for a copy served from shared backing and `Ok(false)` for a reclaimed
+    /// backing (the caller falls back cleanly to positioned file I/O). Returns `Err` on bounds
+    /// error, external file mutation, or worker thread panic.
     pub(crate) fn copy_range(
         &self,
         shard_index: usize,
@@ -1234,9 +1240,9 @@ impl SharedHostWeightBacking {
 
     /// Reclaims mapped PTEs and clean OS file page cache under memory pressure.
     ///
-    /// Signals active staging loops to exit, drains every concurrent reader via the exclusive
-    /// write lock so no concurrent read can re-fault pages past `MADV_DONTNEED`, marks this handle
-    /// reclaimed, and releases mapped PTEs (`MADV_DONTNEED`) + clean page cache
+    /// Signals active staging loops to exit and drains every concurrent reader via the exclusive
+    /// write lock. Thus no concurrent read can re-fault pages past `MADV_DONTNEED`. The method
+    /// marks this handle reclaimed and releases mapped PTEs (`MADV_DONTNEED`) + clean page cache
     /// (`POSIX_FADV_DONTNEED`) on Linux 64-bit.
     pub(crate) fn reclaim_under_pressure(&self) -> u64 {
         self.reclaimed_fast.store(true, Ordering::Release);

@@ -6,20 +6,17 @@
 //! carry the same SAFETY argument, pinned slot memory nobody writes until
 //! the lease drops. The source-scan test below pins that scope.
 //!
-//! Every record lands in one ring slot: the batch acquires slots, stages
-//! each record's aligned span, places the exact bytes at the slot front,
-//! and arms the slot's copy phase with the host fence. The lease IS the
-//! slot: it dereferences to the record's bytes in the pinned slot memory
-//! and releases the slot back to the ring on drop. A batch larger than the
-//! slot count is refused before any I/O; a batch that cannot gather enough
-//! free slots within the store's wait bound fails instead of blocking
-//! forever — a caller holding this store's leases must not expect a new
-//! batch to be satisfied by those same slots. Alignment is the ring's:
-//! sector-aligned, staged, and placed here, never exposed to the caller.
-//! The file handle is the caller's: open it through
-//! `expert_bank::host_tier::open_direct` for the production O_DIRECT path
-//! (a plain page-cache handle also works and simply bypasses O_DIRECT;
-//! the store does not check).
+//! Every record lands in one ring slot: the batch acquires slots and stages each record's
+//! aligned span. The batch places the exact bytes at the slot front and arms the slot's copy
+//! phase with the host fence. The lease IS the slot. The lease dereferences to the record's
+//! bytes in the pinned slot memory and releases the slot back to the ring on drop. The store
+//! refuses a batch larger than the slot count before any I/O. A batch that cannot gather enough
+//! free slots within the store's wait bound fails instead of blocking forever. Thus a caller
+//! holding this store's leases must not expect those same slots to satisfy a new batch.
+//! Alignment is the ring's: sector-aligned, staged, and placed here, never exposed to the
+//! caller. The file handle is the caller's: open it through
+//! `expert_bank::host_tier::open_direct` for the production O_DIRECT path. A plain page-cache
+//! handle also works and simply bypasses O_DIRECT. The store does not check.
 
 use std::fs::File;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -41,13 +38,11 @@ use super::{
 };
 use crate::EngError;
 
-/// The fence for a record whose bytes are final when `read_records`
-/// returns: the synchronous host read staged them and nothing writes the
-/// slot again before release. It is the fence ONLY because this backend
-/// ends at host bytes — a caller that enqueues an async device upload
-/// FROM a lease must hold that lease until its own completion event
-/// fires, and a device-copy backend records the real event fence instead;
-/// the always-complete answer is honest only on this host path.
+/// The fence for a record whose bytes are final as soon as `read_records` returns. The synchronous
+/// host read staged them, and nothing writes the slot again before release. It is the fence ONLY
+/// because this backend ends at host bytes. A caller that enqueues an async device upload FROM a
+/// lease must hold that lease until its own completion event fires. A device-copy backend records
+/// the real event fence instead. Thus the always-complete answer is honest only on this host path.
 struct HostBytesFinal;
 
 impl CopyFence for HostBytesFinal {
@@ -106,23 +101,20 @@ pub(crate) struct SpanRead {
     pub(crate) record_offset: u64,
 }
 
-/// How the span worker opens a shard. Decided once at start by the
-/// caller's probe of every shard — O_DIRECT where every one answers it,
-/// buffered otherwise — and carried in every job, so no read ever
-/// re-decides and a direct-mode shard that stops answering fails loudly
-/// instead of silently switching regimes.
+/// How the span worker opens a shard. Decided once at start by the caller's probe of every shard —
+/// O_DIRECT where every one answers it, buffered otherwise — and carried in every job. Thus no read
+/// ever re-decides, and a direct-mode shard that stops answering fails loudly instead of silently
+/// switching regimes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ShardOpen {
     Direct,
     Buffered,
 }
 
-/// One pooled read. The flat grid reads one aligned window into the
-/// slot's span at offset 0 (the payload is `place`d afterwards); a
-/// span-addressed record stages each extent's aligned window in the
-/// WORKER's own scratch and copies the payload straight to its record
-/// offset, so the slot's span is touched only through this job — no
-/// ring-lock `place` on the span path.
+/// One pooled read. The flat grid reads one aligned window into the slot's span at offset 0 (the
+/// store `place`s the payload afterwards). A span-addressed record stages each extent's aligned
+/// window in the WORKER's own scratch and copies the payload straight to its record offset.
+/// Thus only this job touches the slot's span — no ring-lock `place` on the span path.
 enum Job {
     Flat {
         file: File,
@@ -135,8 +127,8 @@ enum Job {
         slot: RingSlot,
         span: &'static mut [u8],
         reads: Vec<SpanRead>,
-        /// The largest aligned window any extent of any site needs; the
-        /// worker's scratch grows to this once.
+        /// The largest aligned window any extent of any site needs. The worker's scratch grows to
+        /// this once.
         max_window: usize,
         mode: ShardOpen,
     },
@@ -167,11 +159,10 @@ struct Outcome {
     got: Result<usize, String>,
 }
 
-/// One outstanding positioned read per thread. The threads park on the
-/// job channel between batches and are joined when the store drops — a
-/// start that fails after building the store leaves none behind. A start
-/// that keeps the store for the process lifetime (the disk rung leaks
-/// its reader) keeps the workers for that same lifetime.
+/// One outstanding positioned read per thread. The threads park on the job channel between batches,
+/// and the store's drop joins them. A start that fails after building the store leaves none behind.
+/// A start that keeps the store for the process lifetime (the disk rung leaks its reader) keeps the
+/// workers for that same lifetime.
 struct ReadPool {
     workers: Vec<JoinHandle<()>>,
     job_tx: Option<Sender<Job>>,
@@ -301,8 +292,8 @@ impl ReadPool {
             .map_err(|_| backend_err("a pooled read never answered"))
     }
 
-    /// Drops the job channel and joins every worker. Called by the
-    /// store's Drop; never leaves a thread behind.
+    /// Drops the job channel and joins every worker. The store's Drop calls it, and it never leaves
+    /// a thread behind.
     fn shutdown(&mut self) {
         self.job_tx.take();
         for worker in self.workers.drain(..) {
@@ -311,7 +302,7 @@ impl ReadPool {
     }
 }
 
-/// Sends one outcome back; `true` when the store side is gone (stop).
+/// Sends one outcome back. The result is `true` for a store side that is gone (stop).
 fn finish(
     outcome_tx: &Sender<Outcome>,
     slot: RingSlot,
@@ -335,15 +326,13 @@ impl AlignedScratch {
     }
 }
 
-/// Reads one span-addressed record into its loaned slot span: each
-/// extent's aligned window is staged in `scratch` (O_DIRECT needs the
-/// sector-aligned destination; a record's interior is not) and its
-/// payload copied to the extent's record offset. Short files and failed
-/// reads return fully composed messages ("short: ..." / "io: ..."); the
-/// payload never lands partially. Every shard opens in the store's
-/// start-decided `mode` — a direct-mode shard that stops answering
-/// O_DIRECT is a filesystem that changed under the running store, and
-/// the read fails loudly rather than silently switching regimes.
+/// Reads one span-addressed record into its loaned slot span. This function stages each extent's
+/// aligned window in `scratch`: O_DIRECT needs the sector-aligned destination, and a record's
+/// interior is not sector-aligned. It then copies the payload to the extent's record offset. Short
+/// files and failed reads return fully composed messages ("short: ..." / "io: ..."). The payload
+/// never lands partially. Every shard opens in the store's start-decided `mode`. A direct-mode
+/// shard that stops answering O_DIRECT is a filesystem that changed under the running store.
+/// Thus the read fails loudly rather than silently switching regimes.
 fn read_spans_into(
     scratch: &mut AlignedScratch,
     shards: &mut std::collections::HashMap<PathBuf, File>,
@@ -395,10 +384,9 @@ fn read_spans_into(
     Ok(payload)
 }
 
-/// How sites become disk reads. The flat grid keeps the buffered
-/// backend's arithmetic (offset = index x record_bytes in one file); the
-/// span grid carries per-site extent lists — a pack's records live as
-/// component tensors at arbitrary offsets across shard files.
+/// How sites become disk reads. The flat grid keeps the buffered backend's arithmetic (offset =
+/// index x record_bytes in one file). The span grid carries per-site extent lists — a pack's
+/// records live as component tensors at arbitrary offsets across shard files.
 enum Addressing {
     Flat {
         file: File,
@@ -423,10 +411,9 @@ pub(crate) struct RingRecords {
     /// carried in every job.
     shard_open: ShardOpen,
     max_wait: Duration,
-    /// One read worker per slot (the pool's depth IS the slot count: a
-    /// batch cannot have more reads in flight than it has slots to land
-    /// them in). Threads park between batches; a host that never misses
-    /// pays only their parked stacks.
+    /// One read worker per slot. The pool's depth IS the slot count, so a batch cannot have more
+    /// reads in flight than it has slots to land them in. Threads park between batches. A host that
+    /// never misses pays only their parked stacks.
     pool: ReadPool,
     /// Serializes batches internally so the shared outcome channel needs
     /// no batch tags: one batch's reads are reaped before the next
@@ -626,9 +613,8 @@ impl RingRecords {
 }
 
 impl Drop for RingRecords {
-    /// Joins the read pool: the store's last act is to leave no thread
-    /// behind (a failed start that already built the reader takes this
-    /// path through drop too).
+    /// Joins the read pool. The store's last act is to leave no thread behind. A failed start that
+    /// already built the reader takes this path through drop too.
     fn drop(&mut self) {
         self.pool.shutdown();
     }
@@ -688,12 +674,11 @@ impl ExpertRecordStore for RingRecords {
 }
 
 impl RingRecords {
-    /// Fills a batch through the read pool — dispatch, reap, lease — the
-    /// shape both addressings share; the per-mode work lives in
-    /// [`Self::fill_flat`] and [`Self::fill_spans`]. On error the batch's
-    /// cleanup belongs to the caller: every dispatched read is reaped
-    /// and its span returned before this returns, so no slot's memory
-    /// stays on loan, and no lease is dropped here.
+    /// Fills a batch through the read pool — dispatch, reap, lease — the shape both addressings
+    /// share. The per-mode work lives in [`Self::fill_flat`] and [`Self::fill_spans`]. On error the
+    /// batch's cleanup belongs to the caller. Before returning, this function reaps every
+    /// dispatched read and returns its span. Thus no slot's memory stays on loan, and it drops no
+    /// lease here.
     fn fill_batch(
         &self,
         slots: &[RingSlot],
@@ -710,9 +695,9 @@ impl RingRecords {
         }
     }
 
-    /// The flat grid: one aligned positioned read per record, the payload
-    /// `place`d to offset 0 when the file offset was not aligned, the
-    /// lease covering exactly `record_bytes`.
+    /// The flat grid: one aligned positioned read per record. For a file offset that was
+    /// not aligned, this function `place`s the payload to offset 0. The lease covers
+    /// exactly `record_bytes`.
     fn fill_flat(
         &self,
         file: &File,
@@ -801,9 +786,8 @@ impl RingRecords {
         Ok(())
     }
 
-    /// The span grid: one job per record carrying its site's extent
-    /// list; the worker assembles the record (payload already at its
-    /// record offsets), so there is nothing to place and the lease
+    /// The span grid: one job per record carrying its site's extent list. The worker assembles the
+    /// record (payload already at its record offsets), so there is nothing to place. The lease
     /// covers exactly the site's raw bytes.
     fn fill_spans(
         &self,
@@ -896,12 +880,11 @@ impl RingRecords {
             .map_err(backend_err)
     }
 
-    /// Reaps `count` outcomes: spans back under the lock as they land,
-    /// reads matched by slot id (workers finish out of order), a
-    /// worker-composed message mapped to its class ("short: ..." is a
-    /// pack defect, anything else a backend failure). Every dispatched
-    /// read is reaped whatever its outcome — a failed record still leaves
-    /// its slot's memory available for the caller's cleanup.
+    /// Reaps `count` outcomes: spans back under the lock as they land, and reads matched by slot id
+    /// (workers finish out of order). This function maps each worker-composed message to its class
+    /// ("short: ..." is a pack defect, anything else a backend failure). It reaps every dispatched
+    /// read whatever its outcome — a failed record still leaves its slot's memory available for the
+    /// caller's cleanup.
     fn reap(
         &self,
         count: usize,

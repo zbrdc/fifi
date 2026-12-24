@@ -220,10 +220,9 @@ impl StreamedWeights {
         ShardHeader::read(reader, byte_len, max_header_bytes)
     }
 
-    /// The absolute byte position of `key`'s data within this shard's file
-    /// and its length, for callers that re-open the shard for direct reads:
-    /// the streaming reads seek to this same position. `None` when the key
-    /// is absent from this shard's header.
+    /// The absolute byte position of `key`'s data within this shard's file and its length. The two
+    /// values serve callers that re-open the shard for direct reads: the streaming reads seek to
+    /// this same position. The result is `None` for a key that is absent from this shard's header.
     pub fn extent(&self, key: &str) -> Option<(u64, u64)> {
         let entry = self.header.entry(key)?;
         let offsets = entry.offsets();
@@ -356,8 +355,8 @@ impl StreamedWeights {
         self.read_range_with(key, start, bytes, |reader| read_all_vectored(reader, dst))
     }
 
-    /// The entry, data offset, and byte length of leading slice `index` of `key`.
-    /// `None` when the key is absent.
+    /// The entry, data offset, and byte length of leading slice `index` of `key`. The result is
+    /// `None` for an absent key.
     fn slice_span(
         &self,
         key: &str,
@@ -449,11 +448,12 @@ impl StreamedWeights {
     }
 }
 
-/// The cold-load read accounting, live only in test builds (the load harness is a test): a
-/// production build compiles `now` to a constant `None` and `record` to nothing, so the
-/// production read path is behaviorally equivalent to what it was. When switched on around
-/// a load phase, every positioned tensor read accumulates its bytes, wall time, and call
-/// count, giving the phase's effective read rate without touching the read itself.
+/// This module is the cold-load read accounting. It is live only in test builds (the load harness
+/// is a test). A production build compiles `now` to a constant `None` and `record` to nothing,
+/// so the production read path is behaviorally equivalent to what it was. With the accounting
+/// switched on around a load phase, every positioned tensor read accumulates its bytes, wall time,
+/// and call count. The accounting thus gives the phase's effective read rate without touching the
+/// read itself.
 mod read_stats {
     use std::time::{Duration, Instant};
 
@@ -547,10 +547,9 @@ pub struct StreamedCheckpoint {
 }
 
 impl StreamedCheckpoint {
-    /// The shard file name, the absolute data start, and the byte length of
-    /// `key`'s data inside that shard, for callers that re-open the shard
-    /// file for direct reads: the streaming reads seek to these same file
-    /// positions. `None` when the key is absent.
+    /// The shard file name, the absolute data start, and the byte length of `key`'s data inside
+    /// that shard. The three values serve callers that re-open the shard file for direct reads: the
+    /// streaming reads seek to these same file positions. The result is `None` for an absent key.
     pub fn tensor_extent(&self, key: &str) -> Option<(String, u64, u64)> {
         let idx = *self.route.get(key)?;
         let (start, len) = self.stores[idx].extent(key)?;
@@ -710,10 +709,10 @@ impl StreamedCheckpoint {
         offsets.end.checked_sub(offsets.start)
     }
 
-    /// Reads selected whole tensors into a resident source; absent keys are omitted.
+    /// Reads selected whole tensors into a resident source and omits absent keys.
     ///
-    /// Duplicate keys count once. The aggregate stored payload must fit `max_bytes` and host
-    /// limits before any payload read. A zero budget is `BadRequest`; an excess is `MemoryPlan`.
+    /// Duplicate keys count once. The aggregate stored payload must fit `max_bytes` and host limits
+    /// before any payload read. A zero budget is `BadRequest`. An excess is `MemoryPlan`.
     pub fn read_selected(
         &self,
         keys: &[&str],

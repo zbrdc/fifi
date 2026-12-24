@@ -1,18 +1,16 @@
 //! Where the experts of a MoE layer live inside a GGUF file, host only.
 //!
-//! WHAT: [`ExpertLocator`] turns one parsed [`GgufHeader`] into the absolute
-//! byte ranges of single experts inside the three stacked per-layer expert
-//! tensors of a GGUF conversion, into pool jobs over any shared region
-//! holding the whole file, and into the per-expert byte count the budget
-//! planners need. The placement and its validation are the shared
-//! [`GgufExpertIndex`] (`weights::gguf_experts`); this module adds the Q4_K
-//! shape rule and the mapped-region jobs. WHY: the CPU tier reads each routed
-//! expert straight from the memory-mapped file, so it needs one validated,
-//! I/O-free mapping from `(layer, expert)` to bytes, built once at load. This
-//! module does no file I/O and creates no mapping (a file-backed mmap needs
-//! `unsafe`, a separate decision): the caller supplies any `Arc<dyn
-//! MappedRegion>`. Nothing about Qwen3.6 is hard-coded; every number arrives as
-//! an argument. Used by `TieredHost` and the tiered load.
+//! WHAT: [`ExpertLocator`] turns one parsed [`GgufHeader`] into the absolute byte ranges of single
+//! experts inside the three stacked per-layer expert tensors of a GGUF conversion. The locator
+//! turns the header into pool jobs over any shared region holding the whole file. The locator also
+//! turns the header into the per-expert byte count the budget planners need. The shared
+//! [`GgufExpertIndex`] (`weights::gguf_experts`) provides the placement and its validation. This
+//! module adds the Q4_K shape rule and the mapped-region jobs. WHY: the CPU tier reads each routed
+//! expert straight from the memory-mapped file. Thus the CPU tier needs one validated, I/O-free
+//! mapping from `(layer, expert)` to bytes, built once at load. This module does no file I/O
+//! and creates no mapping (a file-backed mmap needs `unsafe`, a separate decision): the caller
+//! supplies any `Arc<dyn MappedRegion>`. Nothing about Qwen3.6 is hard-coded. Every number arrives
+//! as an argument. Used by `TieredHost` and the tiered load.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -34,9 +32,9 @@ pub struct ExpertRanges {
     pub down: Range<usize>,
 }
 
-/// The validated placement of every expert of every requested layer inside one
-/// GGUF file. Built once at load from a parsed header; every later
-/// `ranges`/`job` call is pure arithmetic over the stored spans.
+/// The validated placement of every expert of every requested layer inside one GGUF file. Built
+/// once at load from a parsed header. Every later `ranges`/`job` call is pure arithmetic over the
+/// stored spans.
 #[derive(Debug)]
 pub struct ExpertLocator {
     index: GgufExpertIndex,
@@ -45,13 +43,13 @@ pub struct ExpertLocator {
 }
 
 impl ExpertLocator {
-    /// Validates and indexes `layers` layers: every named tensor must exist,
-    /// be Q4_K and 3-dimensional, with gate/up dims `[hidden, inter, experts]`
-    /// and down dims `[inter, hidden, experts]` (ggml order, `ne0` the row
-    /// length) matching `shape` and `ne2 == experts`, `byte_len == per_expert *
-    /// experts`, its whole range inside `header.file_len()`, and the three
-    /// tensors of a layer disjoint. WHY: one up-front refusal keeps every
-    /// per-token lookup a panic-free subtraction. All arithmetic is checked.
+    /// Validates and indexes `layers` layers: every named tensor must exist, be Q4_K
+    /// and 3-dimensional. The gate/up dims `[hidden, inter, experts]` and down dims
+    /// `[inter, hidden, experts]` (ggml order, `ne0` the row length) must match `shape`
+    /// and `ne2 == experts`. Each tensor must satisfy `byte_len == per_expert * experts` and have
+    /// its whole range inside `header.file_len()`. The three tensors of a layer must be disjoint.
+    /// WHY: one up-front refusal keeps every per-token lookup a panic-free subtraction. The
+    /// validation covers all arithmetic.
     pub fn new(
         header: &GgufHeader,
         names: &ExpertTensorNames,
@@ -176,13 +174,12 @@ impl ExpertLocator {
         })
     }
 
-    /// The layer count this locator was built for; valid layer indices are
-    /// `0..layers()`.
+    /// The layer count this locator was built for. Valid layer indices are `0..layers()`.
     pub fn layers(&self) -> usize {
         self.index.layers()
     }
 
-    /// The expert count per layer; valid expert indices are `0..experts()`.
+    /// The expert count per layer. Valid expert indices are `0..experts()`.
     pub fn experts(&self) -> usize {
         self.index.experts()
     }
@@ -192,7 +189,7 @@ impl ExpertLocator {
         self.index.three_types(layer)
     }
 
-    /// The types every layer shares, `None` when layers differ.
+    /// The types every layer shares, `None` for layers that differ.
     pub fn uniform_quant(&self) -> Result<Option<[GgufType; 3]>, LocatorError> {
         self.index.uniform_types()
     }
@@ -210,8 +207,8 @@ impl ExpertLocator {
     }
 
     /// The absolute byte ranges of expert `expert` of layer `layer`:
-    /// `abs_offset + expert * per_expert .. + per_expert` per stacked tensor,
-    /// checked at every step; the ranges index a region holding the file.
+    /// `abs_offset + expert * per_expert .. + per_expert` per stacked tensor, validated at every
+    /// step. The ranges index a region holding the file.
     pub fn ranges(&self, layer: usize, expert: usize) -> Result<ExpertRanges, LocatorError> {
         let slices = self.index.slices(layer, expert)?;
         let range = |r: &Range<u64>| -> Result<Range<usize>, LocatorError> {
@@ -232,9 +229,9 @@ impl ExpertLocator {
         Ok(self.index.slices(layer, 0)?.require_gate()?.shard)
     }
 
-    /// Builds the pool job for `(layer, expert)` over `region`, which must hold
-    /// the WHOLE file at its offsets (the ranges are absolute file offsets);
-    /// `weight` is the router weight carried into the job unchanged.
+    /// Builds the pool job for `(layer, expert)` over `region`, which must hold the WHOLE file at
+    /// its offsets (the ranges are absolute file offsets). `weight` is the router weight carried
+    /// into the job unchanged.
     pub fn job(
         &self,
         region: Arc<dyn MappedRegion>,

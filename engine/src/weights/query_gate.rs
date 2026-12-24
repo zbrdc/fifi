@@ -1,15 +1,15 @@
 //! The query-and-gate projection of an attention layer whose checkpoint keeps the two matrices
-//! apart. The shared attention kernels read the gate off the Q projection's own output row: head
-//! `h` ends as its `head_dim` query values followed by its `head_dim` gate values. Two matrices of
-//! one type and width give that row when they merge per head, and the merge is byte-exact because
-//! every GGUF type stores a matrix as whole rows.
+//! apart. The shared attention kernels read the gate off the Q projection's own output row. In that
+//! row, head `h` ends as its `head_dim` query values followed by its `head_dim` gate values. Two
+//! matrices of one type and width give that row in a per-head merge. The merge is byte-exact
+//! because every GGUF type stores a matrix as whole rows.
 
 use crate::EngError;
 use crate::weights::gguf::GgufType;
 
-/// One attention layer whose checkpoint keeps the output gate apart from the query: a loader
-/// merges the gate's rows behind each head's query rows into ONE matrix under the query name,
-/// and the gate never becomes resident. `head_dim` rows make a head.
+/// One attention layer whose checkpoint keeps the output gate apart from the query. A loader merges
+/// the gate's rows behind each head's query rows into ONE matrix under the query name. The gate
+/// never becomes resident. `head_dim` rows make a head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GateFuse {
     pub(crate) query: String,
@@ -18,9 +18,9 @@ pub(crate) struct GateFuse {
 }
 
 /// `(rows, k)` of the matrix [`merge_per_head`] builds from the query part `q` and the gate part
-/// `gate`, each the type and the GGUF dimensions of one tensor: twice the query rows over the
-/// query width. Refuses a gate of another type or width, and a query whose row count is not a
-/// whole number of heads.
+/// `gate`. Each part is the type and the GGUF dimensions of one tensor. The result is twice the
+/// query rows over the query width. Refuses a gate of another type or width, and a query whose row
+/// count is not a whole number of heads.
 pub(crate) fn fused_shape(
     q: (GgufType, &[u64]),
     gate: (GgufType, &[u64]),
@@ -56,7 +56,7 @@ pub(crate) fn fused_shape(
 }
 
 /// The bytes of the fused matrix: for each head in turn, its `head_dim` rows of `q` and then its
-/// `head_dim` rows of `gate`; a row is `row_bytes` long.
+/// `head_dim` rows of `gate`. A row is `row_bytes` long.
 #[cfg_attr(
     feature = "native-cuda",
     allow(

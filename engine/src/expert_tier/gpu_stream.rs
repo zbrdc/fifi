@@ -1,10 +1,10 @@
 //! Prefill-chunk routed experts on the device: the dispatch rule only.
 //!
-//! Large chunks stream each layer's routed expert weights over PCIe once per
-//! layer per chunk (llama.cpp's large-batch offload; the Basalt rule): few-row
-//! requests stay on the CPU pool, where per-pair CPU work beats a PCIe pass.
+//! Large chunks stream each layer's routed expert weights over PCIe once per layer per chunk
+//! (llama.cpp's large-batch offload, the Basalt rule). Few-row requests stay on the CPU pool, where
+//! per-pair CPU work beats a PCIe pass.
 
-/// Few-row chunks stay on the CPU; larger supported pair grids may amortize a PCIe pass.
+/// Few-row chunks stay on the CPU. Larger supported pair grids may amortize a PCIe pass.
 #[cfg_attr(
     not(all(feature = "native-cuda", target_os = "linux")),
     allow(dead_code)

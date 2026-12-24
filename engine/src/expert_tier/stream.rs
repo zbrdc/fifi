@@ -47,8 +47,8 @@ impl StreamBankPlan {
         self.host_bytes
     }
 
-    /// Reserve before hot placement; allocate the banks after this wrapper is released.
-    /// The caller's host budget must already exclude model memory and desktop headroom.
+    /// Reserve before hot placement. Allocate the banks after the caller releases this wrapper. The
+    /// caller's host budget must already exclude model memory and desktop headroom.
     pub fn reserve<'a, G: GpuExpertStore>(
         self,
         gpu: &'a mut G,

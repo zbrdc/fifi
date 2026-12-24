@@ -1,5 +1,5 @@
-//! The host side of the tier: a format-specific CPU kernel, its worker pool, and the read-only
-//! mapped views of the experts that stay on the host.
+//! The host side of the tier: a format-specific CPU kernel, its worker pool, and read-only mapped
+//! views of the experts that stay on the host.
 
 use std::{collections::BTreeMap, path::Path};
 
@@ -32,10 +32,9 @@ pub trait CpuExpertKernel: Sync {
         out: &mut [f32],
     ) -> Result<(), EngError>;
 
-    /// Several rows at once: row `t` of `xs`/`out` uses `picks[t]`, and each
-    /// row still accumulates its experts in ascending expert id — so a row's
-    /// result is bit-identical to routing it alone. The default loops
-    /// [`Self::routed`]; kernels with a real batch entry override it.
+    /// Several rows at once: row `t` of `xs`/`out` uses `picks[t]`, and each row still accumulates
+    /// its experts in ascending expert id. Thus a row's result is bit-identical to routing it
+    /// alone. The default loops [`Self::routed`]. Kernels with a real batch entry override it.
     fn routed_batch(
         &self,
         layer: &Self::Layer,
@@ -132,10 +131,10 @@ impl<K: CpuExpertKernel> CpuTier<K> {
 
 /// Maps a whole file read-only and returns its bytes for the life of the process.
 ///
-/// The mapping is leaked on purpose: expert views borrow it for as long as the model lives, and a
-/// model lives as long as the process (the checkpoint is immutable by policy). The scoped
-/// `MappedFile` does the mapping: no mlock, no madvise for this tier (only a CUDA loader
-/// releases ranges it uploaded), and a refusal when the length is not the one the caller expects.
+/// The function leaks the mapping on purpose: expert views borrow it for as long as the model
+/// lives. A model lives as long as the process (the checkpoint is immutable by policy). The scoped
+/// `MappedFile` does the mapping: no mlock, no madvise for this tier, and a refusal for a length
+/// other than the one the caller expects. Only a CUDA loader releases ranges it uploaded.
 pub fn map_read_only(path: &Path, expected_len: u64) -> Result<&'static [u8], EngError> {
     crate::storage_guard::require_local(path, "model weights")?;
     let file = MappedFile::open(path, expected_len)

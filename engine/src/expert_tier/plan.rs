@@ -3,13 +3,13 @@
 use super::{ExpertId, residency::Residency};
 use crate::EngError;
 
-/// VRAM the tier leaves free after its resident experts and the family's dense weight cache
-/// on 24 GiB+ desktop GPUs (and when total VRAM is unknown).
+/// VRAM the tier leaves free after its resident experts and the family's dense weight cache on
+/// 24 GiB+ desktop GPUs (and for unknown total VRAM).
 pub const VRAM_HEADROOM_BYTES: u64 = crate::family::mem::DEVICE.expert_tier_headroom;
 
-/// Capacity-aware expert-tier headroom derived from total device VRAM.
-/// Returns `3 GiB` on `>= 24 GiB` GPUs (or when `total_bytes == 0`), scaling at `total / 8`
-/// down to `512 MiB` on constrained GPUs.
+/// Capacity-aware expert-tier headroom derived from total device VRAM. Returns `3 GiB` on
+/// `>= 24 GiB` GPUs (or for `total_bytes == 0`), scaling at `total / 8` down to `512 MiB` on
+/// constrained GPUs.
 pub const fn vram_headroom_for_total(total_bytes: u64) -> u64 {
     crate::family::mem::expert_tier_headroom_for_total(total_bytes)
 }
@@ -74,8 +74,8 @@ pub(crate) fn expert_cache_reserve(
     }
 }
 
-/// One part of one routed expert as the checkpoint stores it: its quantized data, the group
-/// scales that go with it (empty for formats without them) and one per-tensor scale.
+/// One part of one routed expert as the checkpoint stores it: its quantized data, the group scales
+/// that go with it and one per-tensor scale. The group scales are empty for formats without them.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExpertPayload {
     pub data: Vec<u8>,
@@ -112,8 +112,8 @@ pub trait ExpertPayloadSource {
 
     fn payload(&mut self, id: ExpertId, part: usize) -> Result<ExpertPayload, EngError>;
 
-    /// Called once a layer's experts are on the device: the family drops the host page cache of
-    /// their bytes so the expert is in exactly one place.
+    /// Called after a layer's experts are on the device. The family drops the host page cache of
+    /// their bytes. Thus the expert is in exactly one place.
     fn release_layer(&mut self, layer: u32) -> Result<(), EngError>;
 
     /// The slices remain valid for the callback only. Mapped sources can override
@@ -131,7 +131,7 @@ pub trait ExpertPayloadSource {
         consume(payload.as_view())
     }
 
-    /// An optional hint; it must not change demand order or expert placement.
+    /// An optional hint that must not change demand order or expert placement.
     fn prefetch_experts(&mut self, _ids: &[ExpertId]) -> Result<(), EngError> {
         Ok(())
     }
@@ -160,16 +160,16 @@ pub trait GpuExpertStore {
     /// Free device memory as the driver reports it.
     fn free_bytes(&self) -> Result<u64, EngError>;
 
-    /// Headroom kept free after resident experts and the dense weight cache.
-    /// Defaults to [`VRAM_HEADROOM_BYTES`]; implementations with access to total device VRAM
-    /// override this with [`vram_headroom_for_total`].
+    /// Headroom kept free after resident experts and the dense weight cache. Defaults to
+    /// [`VRAM_HEADROOM_BYTES`]. Implementations with access to total device VRAM override this
+    /// with [`vram_headroom_for_total`].
     fn headroom_bytes(&self) -> Result<u64, EngError> {
         Ok(VRAM_HEADROOM_BYTES)
     }
 
-    /// Device bytes the family still needs for its dense weight cache and staging; resident
-    /// experts must leave them free. [`crate::expert_tier::StreamBankPlan::reserve`]
-    /// includes pending streaming banks here until their allocation consumes the reservation.
+    /// Device bytes the family still needs for its dense weight cache and staging. Resident experts
+    /// must leave these bytes free. [`crate::expert_tier::StreamBankPlan::reserve`] includes
+    /// pending streaming banks here until their allocation consumes the reservation.
     fn reserved_bytes(&self) -> u64;
 
     /// The placement is final: close the per-token upload paths and hold the dense cache to the
@@ -179,8 +179,8 @@ pub trait GpuExpertStore {
 
 /// Uploads whole MoE layers once, last layer first (as llama.cpp's `--n-cpu-moe` keeps its GPU
 /// layers), and returns which experts are now resident. `nominal_layer_bytes` is the stored size of
-/// one layer's experts; later layers are budgeted from what the first one really cost, allocation
-/// rounding included. The policy is whole-layer, the result is expert-granular.
+/// one layer's experts. The function budgets later layers from what the first one really cost, with
+/// allocation rounding included. The policy is whole-layer, the result is expert-granular.
 pub fn place_gpu_layers<G: GpuExpertStore, S: ExpertPayloadSource>(
     plan: GpuLayerPlan,
     moe_layers: &[u32],

@@ -1,12 +1,12 @@
 //! The identity digest of a GGUF checkpoint, for the on-disk prefix cache.
 //!
-//! A cache entry holds the model's state after a prompt, so two checkpoints may share a cache
-//! namespace only when they hold the same weights. Hashing the whole file at every start costs
-//! tens of seconds on a large checkpoint, so the digest covers the header (which names every
-//! tensor with its type, shape and offset), a sample of every tensor's bytes, the file length
-//! and its modification time, and the full-file SHA-256 when the operator pinned one. A
-//! fine-tune or merge changes values throughout a tensor, so the samples of every tensor tell
-//! it from its base; a change confined to bytes the samples skip is not seen.
+//! A cache entry holds the model's state after a prompt, so only checkpoints that hold the same
+//! weights may share a cache namespace. Hashing the whole file at every start costs tens of seconds
+//! on a large checkpoint. Thus the digest covers the header, a sample of every tensor's bytes, the
+//! file length and its modification time. The header names every tensor with its type, shape
+//! and offset. The digest also covers a full-file SHA-256 that the operator pinned. A fine-tune
+//! or merge changes values throughout a tensor. Thus the samples of every tensor tell it from its
+//! base. A change confined to bytes the samples skip is not seen.
 
 use super::GgufHeader;
 use crate::digest::FastSha256;
@@ -16,9 +16,8 @@ use std::{io, os::unix::fs::FileExt, path::Path, time::UNIX_EPOCH};
 /// samples is read whole.
 pub const TENSOR_SAMPLE: u64 = 4096;
 
-/// The identity digest of the checkpoint at `file`, whose header is `header`.
-/// `pinned_sha256` is the operator's full-file digest when one is configured (the open has
-/// already checked it against the file).
+/// The identity digest of the checkpoint at `file`, whose header is `header`. `pinned_sha256` is
+/// the operator's configured full-file digest (the open has already checked it against the file).
 pub fn gguf_identity_digest(
     header: &GgufHeader,
     file: &Path,

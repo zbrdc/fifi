@@ -1,6 +1,6 @@
-//! Host encoders for the blocks the device reads: a plain float matrix becomes Q8_0 blocks, so a
-//! dense role that a file stores as F32, F16 or BF16 runs on the native kernels every other
-//! dense role reads.
+//! Host encoders for the blocks the device reads: a plain float matrix becomes Q8_0 blocks. Thus a
+//! dense role that a file stores as F32, F16 or BF16 runs on the native kernels every other dense
+//! role reads.
 
 use crate::{EngError, weights::GgufType, weights::dequantize};
 
@@ -51,7 +51,7 @@ pub fn encode_q8_0_into(values: &[f32], out: &mut [u8]) -> Result<(), EngError> 
     Ok(())
 }
 
-/// Encodes `values` as Q8_0 blocks; see [`encode_q8_0_into`].
+/// Encodes `values` as Q8_0 blocks. See [`encode_q8_0_into`].
 pub fn encode_q8_0(values: &[f32]) -> Result<Vec<u8>, EngError> {
     let mut out = vec![0u8; q8_0_len(values.len())];
     encode_q8_0_into(values, &mut out)?;

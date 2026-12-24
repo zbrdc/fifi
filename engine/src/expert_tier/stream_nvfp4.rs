@@ -24,8 +24,8 @@ pub(crate) fn project(
     read_f32_rows(ctx, stream, &output, output_count)
 }
 
-/// The grouped launch with host inputs; the output stays ON the device (the
-/// activation between the up and down projections never crosses to the host).
+/// The grouped launch with host inputs. The output stays ON the device (the activation between the
+/// up and down projections never crosses to the host).
 pub(crate) fn launch_host_input(
     ctx: &CudaContext,
     stream: &DeviceStream,

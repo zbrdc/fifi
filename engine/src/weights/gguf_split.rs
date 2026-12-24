@@ -1,9 +1,9 @@
 //! File names of a split GGUF set: `<stem>-00001-of-00004.gguf` through
 //! `<stem>-00004-of-00004.gguf`, all in one directory.
 //!
-//! The split tools write five-digit, one-based shard numbers and the shard count in every
-//! file name. Only shard 1 carries the model metadata; the other shards hold tensors and the
-//! three `split.*` keys.
+//! The split tools write five-digit, one-based shard numbers and the shard count in every file
+//! name. Only shard 1 carries the model metadata. The other shards hold tensors and the three
+//! `split.*` keys.
 
 use std::path::{Path, PathBuf};
 
@@ -65,7 +65,7 @@ fn strip_extension(file_name: &str) -> Option<(&str, &str)> {
         .then_some((body, extension))
 }
 
-/// The shard name of `path`, when its file name follows the split pattern.
+/// The shard name of `path` for a file name that follows the split pattern.
 pub(crate) fn shard_name_of(path: &Path) -> Option<ShardName> {
     ShardName::parse(path.file_name()?.to_str()?)
 }

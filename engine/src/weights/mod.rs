@@ -15,9 +15,9 @@ mod gguf_encode;
 pub(crate) mod gguf_experts;
 mod gguf_split;
 mod gguf_tables;
-/// The lookup tables of the lattice and non-linear GGUF types, re-exported for the CUDA
-/// matvec, which passes them to its kernels as launch arguments, and for the table pin test
-/// of the IQ4_NL header (kernels/cuda/resident/matvec_q/tests.rs).
+/// The lookup tables of the lattice and non-linear GGUF types, re-exported for the CUDA matvec
+/// and the table pin test of the IQ4_NL header (kernels/cuda/resident/matvec_q/tests.rs). The
+/// matvec passes the tables to its kernels as launch arguments.
 #[cfg(feature = "native-cuda")]
 pub(crate) use gguf_tables::{
     IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KVALUES_IQ4NL,
@@ -118,7 +118,7 @@ use crate::{
     tensor::{Backing, Tensor},
 };
 
-/// Length of the little-endian header size that starts every safetensors file.
+/// Length of the little-endian header size that comes first in every safetensors file.
 const PREFIX_LEN: usize = 8;
 
 pub trait WeightSource: Send + Sync {

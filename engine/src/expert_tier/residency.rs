@@ -126,7 +126,7 @@ pub struct BlockGranularity {
     pub logical_block_bytes: u64,
     /// Physical backing allocation stride or alignment granule.
     pub backing_granule_bytes: u64,
-    /// Preferred maximum contiguous DMA transfer chunk size when coalescing adjacent spans.
+    /// Preferred maximum contiguous DMA transfer chunk size for coalescing adjacent spans.
     pub transfer_chunk_bytes: u64,
     /// Compute kernel tile or row-block granularity.
     pub compute_tile_bytes: u64,
@@ -166,7 +166,7 @@ impl BlockGranularity {
     }
 
     /// Standard GPU block granularity with 256-byte backing/compute alignment and bounded transfer
-    /// coalescing chunks. Returns `None` if `logical_block_bytes == 0`.
+    /// coalescing chunks. Returns `None` for `logical_block_bytes == 0`.
     pub fn for_transfer_chunk(logical_block_bytes: u64, max_chunk_bytes: u64) -> Option<Self> {
         if logical_block_bytes == 0 {
             return None;
@@ -328,7 +328,7 @@ pub fn plan_coalesced_slot_copies(
 pub struct InPlaceTailEvacuationPlan {
     /// Resulting resident expert ID at each slot `0..target_slots`.
     pub new_slot_to_expert: Vec<u16>,
-    /// Resulting expert-to-slot table of length `n_experts` (`-1` when evicted).
+    /// Resulting expert-to-slot table of length `n_experts` (`-1` for evicted experts).
     pub new_expert_to_slot: Vec<i32>,
     /// Strictly disjoint `(src_slot, dst_slot)` tail-to-hole D2D copies sorted by `src_slot`.
     pub d2d_copies: Vec<(usize, usize)>,
@@ -341,8 +341,8 @@ pub struct InPlaceTailEvacuationPlan {
 /// Computes a zero-replacement-bank, conflict-free in-place compaction or resize plan for a
 /// uniform-stride expert bank (`Group C C4`).
 ///
-/// `old_slot_to_expert` describes the current occupant of each physical slot `0..old_slots`
-/// (pass identity `[Some(0), Some(1), ..., Some(n_experts - 1)]` when compacting a `Full` layer).
+/// `old_slot_to_expert` describes the current occupant of each physical slot `0..old_slots` (pass
+/// identity `[Some(0), Some(1), ..., Some(n_experts - 1)]` for compacting a `Full` layer).
 /// `target_kept` lists the unique expert IDs that must remain resident in `[0..target_kept.len())`.
 pub fn plan_in_place_tail_evacuation(
     n_experts: usize,
@@ -478,8 +478,8 @@ pub fn plan_in_place_tail_evacuation(
 pub enum InPlaceIdentityStep {
     /// Non-overlapping single-slot D2D move inside the fixed-VA bank.
     SlotToSlot { src_slot: usize, dst_slot: usize },
-    /// Save `src_slot` into an external 1-expert scratch buffer (used only when all `n_experts`
-    /// are simultaneously resident in a non-identity permutation with zero evicted slots).
+    /// Save `src_slot` into an external 1-expert scratch buffer (used only for a non-identity
+    /// permutation with all `n_experts` simultaneously resident and zero evicted slots).
     SaveToScratch { src_slot: usize },
     /// Restore the external 1-expert scratch buffer into `dst_slot`.
     RestoreFromScratch { dst_slot: usize },
@@ -488,10 +488,10 @@ pub enum InPlaceIdentityStep {
 /// Complete in-place identity restoration plan mapping every resident expert back to `slot ==
 /// expert_id` without allocating a replacement bank (`Group C C4`).
 ///
-/// Open chains unwind in reverse with zero scratch. When at least one expert is evicted (always
-/// true when restoring any compacted bank with `old_slots < n_experts`), directed cycles reuse an
-/// evicted in-bank slot as zero-VRAM temporary scratch before `host_uploads` populate evicted
-/// experts into their identity slots.
+/// Open chains unwind in reverse with zero scratch. With at least one expert evicted, directed
+/// cycles reuse an evicted in-bank slot as zero-VRAM temporary scratch. This case always holds for
+/// the restoration of any compacted bank with `old_slots < n_experts`. The reuse comes
+/// before `host_uploads` populate evicted experts into their identity slots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InPlaceIdentityPlan {
     /// Ordered D2D copy steps bringing every currently resident expert to its identity slot.
@@ -502,7 +502,7 @@ pub struct InPlaceIdentityPlan {
     pub already_in_place: usize,
     /// Number of directed cycles broken during in-place permutation.
     pub cycle_count: usize,
-    /// Evicted in-bank slot reused as zero-VRAM cycle-breaking scratch, if any cycles existed.
+    /// Evicted in-bank slot reused as zero-VRAM cycle-breaking scratch in a plan with cycles.
     pub in_bank_scratch_slot: Option<usize>,
     /// `true` iff `SaveToScratch`/`RestoreFromScratch` steps require a 1-expert external buffer.
     pub needs_external_scratch: bool,
@@ -691,7 +691,7 @@ pub(crate) fn copy_coalesced_pinned_slots(
 
 /// Enqueues coalesced device-to-device copies across `N` parallel weight stacks (`[gate, up, down]`
 /// or `[w13, w2]`) for uniform-stride `(src_slot, dst_slot)` pairs bounded by `max_chunk_bytes`.
-/// Returns `true` when at least one D2D copy was enqueued on `stream`.
+/// Returns `true` with at least one D2D copy enqueued on `stream`.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) fn copy_coalesced_d2d_buffers<const N: usize>(
     ctx: &crate::kernels::cuda::CudaContext,
@@ -806,8 +806,8 @@ impl BlockDescriptor {
     }
 }
 
-/// Per-layer residency layout preserving a single-branch zero-indirection fast path when all
-/// blocks of a layer are directly resident, and O(1) indexed block placement/migration otherwise.
+/// Per-layer residency layout preserving a single-branch zero-indirection fast path for a layer
+/// with all blocks directly resident, and O(1) indexed block placement/migration otherwise.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LayerBlockMode {
     /// All `block_count` blocks are directly resident on `device_id` with zero slot lookup.
@@ -1017,8 +1017,8 @@ impl LayerBlockTable {
         self.granularity = Some(granularity);
     }
 
-    /// Sets the exact physical device byte footprint for a `FullDirect` layer (used when mixed
-    /// quantization or uneven padding makes `block_count * logical_block_bytes` approximate).
+    /// Sets the exact physical device byte footprint for a `FullDirect` layer (used for mixed
+    /// quantization or uneven padding that makes `block_count * logical_block_bytes` approximate).
     pub const fn with_full_direct_bytes(mut self, bytes: u64) -> Self {
         self.full_direct_bytes = bytes;
         self
@@ -1032,14 +1032,15 @@ impl LayerBlockTable {
         self.granularity
     }
 
-    /// Logical byte span of all blocks in this layer when [`BlockGranularity`] is configured.
+    /// Logical byte span of all blocks in this layer with [`BlockGranularity`] configured.
     pub fn total_logical_bytes(&self) -> u64 {
         self.granularity.map_or(0, |g| {
             (self.total_blocks() as u64).saturating_mul(g.logical_block_bytes)
         })
     }
 
-    /// Returns the slot currently owning `block` (`Staging`, `Ready`, or `Resident`), if any.
+    /// Returns the slot currently owning `block` (`Staging`, `Ready`, or `Resident`). The
+    /// function returns no slot for a block that no slot owns.
     pub fn find_owned_slot(&self, block: u32) -> Option<usize> {
         let LayerBlockMode::Indexed {
             block_to_slot,
@@ -1060,7 +1061,8 @@ impl LayerBlockTable {
             .position(|entry| entry.is_some_and(|d| d.id.block == block && d.is_owned()))
     }
 
-    /// Returns the lowest `Free` slot index of an indexed layer, or `None` when full or direct.
+    /// Returns the lowest `Free` slot index of an indexed layer, or `None` for a full
+    /// or direct layer.
     pub fn first_free_slot(&self) -> Option<usize> {
         let LayerBlockMode::Indexed { slots, .. } = &self.mode else {
             return None;
@@ -1091,8 +1093,8 @@ impl LayerBlockTable {
         }
     }
 
-    /// Zero-indirection hot-path predicate: when `true`, callers dispatch directly to resident
-    /// contiguous device weights without consulting any slot index.
+    /// Zero-indirection hot-path predicate: for a `true` result, callers dispatch directly to
+    /// resident contiguous device weights without consulting any slot index.
     pub const fn is_full_direct(&self) -> bool {
         matches!(self.mode, LayerBlockMode::FullDirect { .. })
     }
@@ -1108,8 +1110,8 @@ impl LayerBlockTable {
         &self.mode
     }
 
-    /// O(1) slot lookup for indexed layers; returns `None` when the block is cold or the layer is
-    /// in `FullDirect` mode (callers check `is_full_direct()` first on hot paths).
+    /// O(1) slot lookup for indexed layers. Returns `None` for a cold block or a layer in
+    /// `FullDirect` mode (callers test `is_full_direct()` first on hot paths).
     pub fn slot_of(&self, block: u32) -> Option<usize> {
         match &self.mode {
             LayerBlockMode::FullDirect { .. } => None,
@@ -1336,8 +1338,8 @@ impl LayerBlockTable {
         Ok(generation)
     }
 
-    /// Completes the lowest `Staging` slot awaiting `event` (`Staging -> Ready`), returning its
-    /// slot index if matched.
+    /// Completes the lowest `Staging` slot awaiting `event` (`Staging -> Ready`) and returns its
+    /// slot index for a match.
     pub fn complete_stage_event(&mut self, event: u64) -> Option<usize> {
         let LayerBlockMode::Indexed { slots, .. } = &mut self.mode else {
             return None;
@@ -1499,8 +1501,9 @@ impl LayerBlockTable {
         poisoned
     }
 
-    /// Fail-closed poisons an occupied slot (e.g. after a torn partial-upload or DMA failure),
-    /// unmapping it from `block_to_slot` if it was `Resident` so readers never observe torn data.
+    /// Fail-closed poisons an occupied slot (e.g. after a torn partial-upload or DMA failure). For
+    /// a slot that was `Resident`, the function unmaps it from `block_to_slot`, so readers never
+    /// observe torn data.
     pub fn poison_slot(&mut self, slot: usize) -> Result<u64, EngError> {
         let LayerBlockMode::Indexed {
             block_to_slot,
@@ -1650,7 +1653,7 @@ impl LayerBlockTable {
         Ok(desc.readers)
     }
 
-    /// Releases a typed reader on a `Resident` or `Draining` slot. When the last reader leaves a
+    /// Releases a typed reader on a `Resident` or `Draining` slot. After the last reader leaves a
     /// `Draining` slot, the slot transitions to `Free` immediately and returns its reclaimed bytes.
     pub fn release_slot_reader(
         &mut self,
@@ -1708,10 +1711,10 @@ impl LayerBlockTable {
         }
     }
 
-    /// Unpublishes a `Resident` block immediately (so stale lookups miss at once). If active
-    /// readers remain, the slot enters `Draining` and stays accounted until the last reader calls
-    /// [`Self::release_slot_reader`]; if zero readers remain, the slot frees immediately and
-    /// returns `Some(reclaimed_bytes)`.
+    /// Unpublishes a `Resident` block immediately (so stale lookups miss at once). With active
+    /// readers remaining, the slot enters `Draining` and stays accounted until the last reader
+    /// calls [`Self::release_slot_reader`]. With zero readers remaining, the slot frees immediately
+    /// and returns `Some(reclaimed_bytes)`.
     pub fn unpublish_block(&mut self, block: u32) -> Result<(usize, Option<u64>), EngError> {
         let LayerBlockMode::Indexed {
             block_to_slot,
@@ -1884,7 +1887,7 @@ impl LayerBlockTable {
         Ok(total_delta.clamp(i64::MIN as i128, i64::MAX as i128) as i64)
     }
 
-    /// Clones `self` and applies `moves` atomically only when non-empty; returns `Ok(None)` on
+    /// Clones `self` and applies non-empty `moves` atomically. The function returns `Ok(None)` for
     /// empty `moves` without allocating a clone.
     pub fn clone_with_slot_moves(
         &self,
@@ -1974,7 +1977,7 @@ impl LayerBlockTable {
     /// pinned-live, reclaimable, and transient peak bytes for authoritative accounting.
     ///
     /// For `FullDirect` layers, reports exact `full_direct_bytes` (or derives physical backing
-    /// bytes from `block_count * aligned_backing_bytes` when `granularity` is set).
+    /// bytes from `block_count * aligned_backing_bytes` with `granularity` set).
     pub fn occupancy_snapshot(&self) -> LayerOccupancySnapshot {
         let LayerBlockMode::Indexed { slots, .. } = &self.mode else {
             let LayerBlockMode::FullDirect { block_count, .. } = self.mode else {
@@ -2032,7 +2035,7 @@ impl LayerBlockTable {
         snap
     }
 
-    /// Verifies structural and partition invariants of this layer's block table.
+    /// Validates structural and partition invariants of this layer's block table.
     pub fn check_invariants(&self) -> Result<(), String> {
         let LayerBlockMode::Indexed {
             block_to_slot,
@@ -2142,16 +2145,16 @@ pub enum Coverage {
 
 /// The single persistent placement map, keyed by layer and expert.
 ///
-/// Legacy dispatch uses [`Self::coverage`] for GPU versus host; streaming uses
-/// [`Self::placement`] to leave CPU-owned experts in place. Temporary GPU banks do
-/// not change an expert's persistent assignment.
+/// Legacy dispatch uses [`Self::coverage`] for GPU versus host. Streaming uses
+/// [`Self::placement`] to leave CPU-owned experts in place. Temporary GPU banks do not change an
+/// expert's persistent assignment.
 #[derive(Debug, Default)]
 pub struct Residency {
     layers: BTreeMap<u32, Vec<Placement>>,
 }
 
 impl Residency {
-    /// Classifies a source-validated id; unassigned experts belong to the mapped tail.
+    /// Classifies a source-validated id. Unassigned experts belong to the mapped tail.
     pub fn placement(&self, id: ExpertId) -> Placement {
         self.layers
             .get(&id.layer)
@@ -2381,7 +2384,7 @@ pub fn expire_all_staging(tables: &mut [LayerBlockTable], now_ns: u64) -> Vec<(u
     poisoned
 }
 
-/// Verifies partition and staging-event invariants across every table in `tables`.
+/// Validates partition and staging-event invariants across every table in `tables`.
 pub fn check_all_invariants(
     tables: &[LayerBlockTable],
     slots_per_layer: usize,

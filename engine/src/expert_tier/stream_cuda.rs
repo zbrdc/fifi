@@ -1,7 +1,7 @@
-//! Two bounded transport slots for the canonical NVMe tail, never a residency policy.
-//! All GPU reads of a lease's parts must use its stream. Finish before consuming
-//! results; kernel-specific numerical status checks remain the format adapter's job.
-//! A dropped lease also waits, so the slot cannot overwrite an outstanding consumer.
+//! Two bounded transport slots for the canonical NVMe tail, never a residency policy. All GPU reads
+//! of a lease's parts must use its stream. Finish before consuming results. Kernel-specific
+//! numerical status checks remain the format adapter's job. A dropped lease also waits, so the slot
+//! cannot overwrite an outstanding consumer.
 
 use std::ops::Range;
 
@@ -65,7 +65,7 @@ impl CudaStreamBanks {
     // Preserve CUDA allocation alignment for every packed/scales subrange.
     pub(crate) const PAYLOAD_ALIGNMENT: usize = super::STREAM_PAYLOAD_ALIGNMENT;
 
-    /// Use the plan's reservation for hot placement first; allocate after releasing that wrapper.
+    /// Use the plan's reservation for hot placement first. Allocate after releasing that wrapper.
     /// Host scratch covers demand ids, part metadata and one temporary payload per slot.
     pub(crate) fn new(ctx: &CudaContext, plan: StreamBankPlan) -> Result<Self, EngError> {
         Ok(Self {
@@ -349,7 +349,7 @@ fn pack_part(
 }
 
 impl CudaBankLease<'_> {
-    /// Queue every consumer of the bank on this stream; capture/replay is unsupported.
+    /// Queue every consumer of the bank on this stream. Capture/replay is unsupported.
     pub(crate) fn stream(&self) -> &DeviceStream {
         &self.bank.compute
     }

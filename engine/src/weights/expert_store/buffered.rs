@@ -1,11 +1,11 @@
 //! The portable buffered backend: positioned reads over a shared handle.
 //!
-//! `read_at_offset` is plain pread semantics: it fills a caller buffer at a
-//! file offset without touching any cursor, so one shared handle serves
-//! several threads without a mutex. Records form one flat grid: record
-//! `(layer, expert)` sits at `((layer * experts_per_layer) + expert) *
-//! record_bytes` — no header, no per-record table, no second file. A real
-//! pack index replaces the arithmetic inside this module when one exists.
+//! `read_at_offset` is plain pread semantics: it fills a caller buffer at a file offset without
+//! touching any cursor. Thus one shared handle serves several threads without a mutex. Records form
+//! one flat grid: record `(layer, expert)` sits at
+//! `((layer * experts_per_layer) + expert) * record_bytes` — no header, no per-record table, no
+//! second file. For a pack that has a real pack index, the index replaces the arithmetic inside
+//! this module.
 
 use std::fs::File;
 use std::io;
@@ -33,11 +33,10 @@ impl PositionedReader for File {
     }
 }
 
-/// Reads at most `dst.len()` bytes positioned at `offset`, retrying
-/// `Interrupted` (a signal must not fail a read that was making progress).
-/// Returns how many bytes were read; fewer than asked means end of file.
-/// This is the one copy of that loop in the tree: the expert-bank ring
-/// reads through it too.
+/// Reads at most `dst.len()` bytes positioned at `offset`, retrying `Interrupted` (a signal must
+/// not fail a read that was making progress). Returns the count of bytes read. A count below the
+/// requested length means the end of the file. This is the one copy of that loop in the tree: the
+/// expert-bank ring reads through it too.
 pub(crate) fn pread_at_most<R: PositionedReader + ?Sized>(
     reader: &R,
     dst: &mut [u8],
@@ -67,9 +66,9 @@ pub(crate) fn pread_at_most<R: PositionedReader + ?Sized>(
 /// single call no matter how large the batch is.
 pub(crate) const MERGE_CAP_BYTES: u64 = 8 * 1024 * 1024;
 
-/// A lease over one record's bytes: either the record's own buffer (a
-/// single-record run) or a slice of the shared buffer a coalesced run was
-/// read into. Valid until dropped; nothing expires on the next call.
+/// A lease over one record's bytes. The lease covers either the record's own buffer (a
+/// single-record run) or a slice of the shared buffer holding a coalesced run. The lease is valid
+/// until dropped. Nothing expires on the next call.
 pub(crate) struct RunLease {
     run: Arc<Box<[u8]>>,
     range: Range<usize>,
@@ -148,8 +147,8 @@ impl<R: PositionedReader> BufferedRecords<R> {
             .ok_or_else(|| index_arithmetic_overflow("record byte offset"))
     }
 
-    /// Fills `dst` completely from `offset`. An I/O failure is
-    /// `Backend`; a file that ends before the index's extent is `Checkpoint`.
+    /// Fills `dst` completely from `offset`. An I/O failure is `Backend`. A file that ends
+    /// before the index's extent is `Checkpoint`.
     fn read_exact(&self, dst: &mut [u8], offset: u64) -> Result<(), EngError> {
         let mut done = 0;
         while done < dst.len() {
@@ -242,9 +241,9 @@ impl<R: PositionedReader> ExpertRecordStore for BufferedRecords<R> {
     }
 }
 
-/// Shared fixtures for the expert-store backends: an in-memory grid behind
-/// the positioned-read seam that counts read calls, so the coalescing and
-/// pool contracts stay observable through the count.
+/// Shared fixtures for the expert-store backends: an in-memory grid behind the positioned-read
+/// seam that counts read calls. Thus the coalescing and pool contracts stay observable through
+/// the count.
 #[cfg(test)]
 pub(crate) mod tests_support {
     use super::PositionedReader;

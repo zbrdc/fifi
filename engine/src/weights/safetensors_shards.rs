@@ -119,7 +119,7 @@ impl SafetensorsShardReader {
         self.file_len - self.data_start
     }
 
-    /// Length of the shard file; `open` proved the header-declared data section ends exactly here.
+    /// Length of the shard file. `open` proved the header-declared data section ends exactly here.
     pub fn file_len(&self) -> u64 {
         self.file_len
     }
@@ -133,8 +133,8 @@ impl SafetensorsShardReader {
         Some(start..end)
     }
 
-    /// Evicts the clean page-cache pages of the given absolute byte ranges of the shard file, for
-    /// bytes whose only remaining home should be somewhere else (the device).
+    /// Evicts the clean page-cache pages of the given absolute byte ranges of the shard file. The
+    /// call is for bytes whose only remaining home should be somewhere else (the device).
     pub fn drop_cache(&self, ranges: &[Range<usize>]) -> Result<(), EngError> {
         for range in ranges {
             let length = range.end.saturating_sub(range.start);

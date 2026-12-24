@@ -1,16 +1,16 @@
 //! Where the routed experts of a mixture-of-experts GGUF live, and reads of one expert's bytes.
 //!
 //! A GGUF stores the experts of a layer as three stacked tensors (gate, up and down) whose last
-//! dimension indexes the experts, so one expert is one contiguous slice of each tensor. This
-//! module turns a parsed header into the validated placement of every slice: which shard file
-//! holds it (a split set keeps different layers in different files), at which offset, how many
-//! bytes, and of which quantization type. The type may differ from layer to layer, so the size
-//! of an expert record is per layer.
+//! dimension indexes the experts. Thus one expert is one contiguous slice of each tensor. This
+//! module turns a parsed header into the validated placement of every slice. The placement of a
+//! slice names the shard file that holds it (a split set keeps different layers in different
+//! files). The placement also gives the offset, the number of bytes and the quantization type. The
+//! type may differ from layer to layer, so the size of an expert record is per layer.
 //!
 //! [`GgufExpertIndex`] does no I/O. [`GgufRecordStore`] reads records through the checkpoint's
 //! positioned reads and is an [`ExpertRecordStore`], the seam the expert tiers read through.
-//! Families supply the tensor names, the extents and the types they accept; nothing about a
-//! model is fixed here.
+//! Families supply the tensor names, the extents and the types they accept. This module fixes
+//! nothing about a model.
 
 use std::ops::Range;
 
@@ -21,8 +21,8 @@ use super::{
 };
 use crate::EngError;
 
-/// Names of the stacked expert tensors of a layer; the literal `{layer}` is replaced by the layer
-/// number. The gate is absent for experts that have only an up and a down projection.
+/// Names of the stacked expert tensors of a layer. The layer number replaces the literal `{layer}`.
+/// The gate is absent for experts that have only an up and a down projection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpertTensorNames {
     pub gate: Option<String>,
@@ -69,24 +69,24 @@ impl ExpertTensorNames {
     }
 }
 
-/// Typed failure of building or querying an index; every refusal names the tensor or the
-/// arguments that lost, and nothing is half-indexed.
+/// Typed failure of building or querying an index. Every refusal names the tensor or the arguments
+/// that lost, and nothing is half-indexed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum LocatorError {
     MissingTensor {
         /// The looked-up name, `{layer}` already replaced.
         name: String,
     },
-    /// The tensor exists but is unusable: a type the caller does not accept, the wrong rank, a
-    /// byte length that disagrees with its dims, a range beyond its file, or an overlap with a
-    /// sibling of the same layer; `why` says which.
+    /// The tensor exists but is unusable. One cause is a type the caller does not accept, the wrong
+    /// rank, or a byte length that disagrees with its dims. Another cause is a range beyond its
+    /// file, or an overlap with a sibling of the same layer. `why` says which.
     BadTensor { name: String, why: String },
     /// A tensor's dims differ from the expected `[ne0, ne1, ne2]`, or the arguments are
     /// impossible.
     ShapeMismatch(String),
     /// A query named a layer outside `0..layers` or an expert outside `0..experts`.
     OutOfRange { layer: usize, expert: usize },
-    /// A checked offset or size computation overflowed; nothing was indexed.
+    /// An offset or size computation detected an overflow. Nothing was indexed.
     Overflow,
 }
 
@@ -143,7 +143,7 @@ pub struct ExpertSlice<'a> {
     pub tensor_offset: u64,
 }
 
-/// The slices of one expert: gate (when the experts have one), up and down.
+/// The slices of one expert: gate (for experts that have one), up and down.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpertSlices<'a> {
     pub gate: Option<ExpertSlice<'a>>,
@@ -157,12 +157,13 @@ impl<'a> ExpertSlices<'a> {
         self.gate.iter().chain([&self.up, &self.down])
     }
 
-    /// The gate, up and down slices, refused with the tensor named when the experts have no gate.
+    /// The gate, up and down slices. For experts that have no gate, the method refuses them
+    /// and names the tensor.
     pub fn three(&self) -> Result<[&ExpertSlice<'a>; 3], LocatorError> {
         Ok([self.require_gate()?, &self.up, &self.down])
     }
 
-    /// The gate slice, refused with the tensor named when the experts have none.
+    /// The gate slice. For experts that have none, the method refuses it and names the tensor.
     pub fn require_gate(&self) -> Result<&ExpertSlice<'a>, LocatorError> {
         self.gate.as_ref().ok_or_else(|| {
             LocatorError::ShapeMismatch(format!(
@@ -202,8 +203,8 @@ fn widen(n: usize) -> Result<u64, LocatorError> {
 }
 
 impl GgufExpertIndex {
-    /// The index of one layer's stacks in a single file: the set of a model that stores one
-    /// layer per file or a header read for one layer's tensors.
+    /// The index of one layer's stacks in a single file. One case is the set of a model that stores
+    /// one layer per file. The other case is a header read for one layer's tensors.
     pub fn single_file(
         header: &GgufHeader,
         names: &ExpertTensorNames,
@@ -222,8 +223,8 @@ impl GgufExpertIndex {
         )
     }
 
-    /// The gate, up and down slices of one expert, refused with the tensor named when the
-    /// experts have no gate.
+    /// The gate, up and down slices of one expert. For experts that have no gate, the method
+    /// refuses them and names the tensor.
     pub fn three_slices(
         &self,
         layer: usize,
@@ -234,12 +235,12 @@ impl GgufExpertIndex {
         Ok([gate.clone(), up.clone(), down.clone()])
     }
 
-    /// Validates and indexes `layers` layers (`0..layers`). Every named tensor must exist, have a
-    /// type in `accepted` (any type when `None`) and three dimensions: gate (when named) and up
-    /// `[hidden, inter, experts]`, down `[inter, hidden, experts]` (GGUF order, the first the
-    /// contiguous row length), a byte length of `experts` slices, a range inside its shard's file
-    /// (`shard_lens`, one length per shard), and the tensors of a layer must be disjoint. All
-    /// arithmetic is checked.
+    /// Validates and indexes `layers` layers (`0..layers`). Every named tensor must exist. Its type
+    /// must be in `accepted` (any type for `None`). It must have three dimensions: gate (for a
+    /// named gate) and up `[hidden, inter, experts]`, down `[inter, hidden, experts]` (GGUF order,
+    /// the first the contiguous row length). Its byte length must be that of `experts` slices. Its
+    /// range must lie inside its shard's file (`shard_lens`, one length per shard). The tensors of
+    /// a layer must be disjoint. All arithmetic detects overflow.
     pub fn new(
         header: &GgufHeader,
         shard_lens: &[u64],
@@ -393,8 +394,8 @@ impl GgufExpertIndex {
         })
     }
 
-    /// The three tensors of a layer must not overlap each other when they share a file (the
-    /// parser already refuses overlap globally; this keeps the promise local).
+    /// The three tensors of a layer must not overlap each other in a file they share. The parser
+    /// already refuses overlap globally. This keeps the promise local.
     fn check_disjoint(entry: &LayerStacks, experts: u64) -> Result<(), LocatorError> {
         let placed: Vec<&Stack> = entry.gate.iter().chain([&entry.up, &entry.down]).collect();
         for pair in placed.windows(2) {
@@ -430,7 +431,7 @@ impl GgufExpertIndex {
         Ok([gate.ty, up.ty, down.ty])
     }
 
-    /// The types every layer shares, `None` when layers differ.
+    /// The types every layer shares, `None` for layers that differ.
     pub fn uniform_types(&self) -> Result<Option<[GgufType; 3]>, LocatorError> {
         let first = self.three_types(0)?;
         for layer in 1..self.layers.len() {
@@ -441,8 +442,9 @@ impl GgufExpertIndex {
         Ok(Some(first))
     }
 
-    /// Refuses a stack whose type has no native kernel or whose row length (`hidden` for gate
-    /// and up, `inter` for down) is not whole blocks of its type, naming the tensor.
+    /// Refuses a stack whose type has no native kernel. The method also refuses a stack whose row
+    /// length (`hidden` for gate and up, `inter` for down) is not whole blocks of its type. Either
+    /// refusal names the tensor.
     pub fn require_native_rows(&self, hidden: usize, inter: usize) -> Result<(), LocatorError> {
         for layer in 0..self.layers.len() {
             let slices = self.slices(layer, 0)?;
@@ -532,10 +534,10 @@ impl GgufExpertIndex {
             .collect())
     }
 
-    /// Reads one expert's record into `out`: the slices present (gate, up, down) back to back. `out`
-    /// must be exactly [`Self::record_bytes`] of the layer. The index holds each slice's shard
-    /// and file range, so the reads address the files directly (no tensor lookup by name), and
-    /// each shard's length is checked once for the record.
+    /// Reads one expert's record into `out`: the slices present (gate, up, down) back to back.
+    /// `out` must be exactly [`Self::record_bytes`] of the layer. The index holds each slice's
+    /// shard and file range. Thus the reads address the files directly (no tensor lookup by name)
+    /// and validate each shard's length once for the record.
     #[cfg_attr(not(test), expect(dead_code, reason = "no caller outside the tests"))]
     pub(crate) fn read_record(
         &self,
@@ -569,7 +571,7 @@ impl GgufExpertIndex {
 }
 
 /// An [`ExpertRecordStore`] over a GGUF checkpoint: one positioned read per slice, no pooling.
-/// Records are the layer's own size; [`ExpertRecordStore::record_bytes`] is the largest, which is
+/// Records are the layer's own size. [`ExpertRecordStore::record_bytes`] is the largest, which is
 /// what a slot that serves every layer holds.
 #[derive(Debug)]
 #[cfg_attr(not(test), expect(dead_code, reason = "no caller outside the tests"))]

@@ -41,8 +41,8 @@ pub(super) fn validate_header_json(json: &[u8], label: &str) -> Result<(), EngEr
 
 /// Parses header JSON into a value tree after `validate_header_json` accepts it.
 ///
-/// The tree costs memory in proportion to the header size. Use `validate_header_json` alone
-/// when the caller needs no tree.
+/// The tree costs memory in proportion to the header size. Use `validate_header_json` alone for a
+/// caller that needs no tree.
 pub(super) fn parse_header_json(json: &[u8], label: &str) -> Result<serde_json::Value, EngError> {
     validate_header_json(json, label)?;
     serde_json::from_slice(json)
@@ -210,7 +210,7 @@ fn next_unique_name<'de, A: MapAccess<'de>>(
     Ok(Some(is_metadata))
 }
 
-/// Reads a member name and borrows it from the input when it has no escapes.
+/// Reads a member name and borrows a name without escapes from the input.
 struct NameSeed;
 
 impl<'de> DeserializeSeed<'de> for NameSeed {

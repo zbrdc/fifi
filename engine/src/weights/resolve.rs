@@ -1,11 +1,11 @@
 //! Resolved checkpoint file accounting and host-portable device tensor sizing.
 //!
-//! Pre-spawn memory admission derives its storage inputs directly from the exact
-//! files resolved by each model loader. Every file reference must resolve to a local
-//! regular file, follow symbolic links cleanly, and deduplicate repeated paths,
-//! hard links, and symlinks by physical Unix `(dev, ino)` identity so each physical
-//! shard is charged once. Indexed safetensors checkpoints verify bounded index JSON
-//! and per-shard header extents without reading tensor payloads.
+//! Pre-spawn memory admission derives its storage inputs directly from the exact files resolved by
+//! each model loader. Every file reference must resolve to a local regular file and follow symbolic
+//! links cleanly. The admission must also deduplicate repeated paths, hard links, and symlinks by
+//! physical Unix `(dev, ino)` identity, so the admission charges each physical shard once. Indexed
+//! safetensors checkpoints verify bounded index JSON and per-shard header extents without reading
+//! tensor payloads.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -128,9 +128,9 @@ pub(crate) fn resolve_referenced_files(paths: &[PathBuf]) -> Result<ResolvedFile
     })
 }
 
-/// Validates and summarizes an indexed `.safetensors` directory from its
-/// `model.safetensors.index.json` weight map and individual shard headers without
-/// reading tensor payloads.
+/// Verifies and summarizes an indexed `.safetensors` directory from its
+/// `model.safetensors.index.json` weight map and individual shard headers without reading
+/// tensor payloads.
 pub(crate) fn resolve_indexed_safetensors(dir: &Path) -> Result<IndexedSafetensorsPlan, EngError> {
     let guard = LocalGuard::new()?;
     guard.check(dir, "model weights")?;
@@ -233,8 +233,8 @@ pub(crate) fn resolve_indexed_safetensors(dir: &Path) -> Result<IndexedSafetenso
     })
 }
 
-/// Validates and opens a single GGUF file or complete split GGUF set, returning the
-/// checked [`GgufWeights`] reader alongside its deduplicated physical shard files.
+/// Verifies and opens a single GGUF file or complete split GGUF set, returning the verified
+/// [`GgufWeights`] reader alongside its deduplicated physical shard files.
 pub(crate) fn resolve_single_or_split_gguf(
     path: &Path,
     limits: GgufLimits,
@@ -242,8 +242,9 @@ pub(crate) fn resolve_single_or_split_gguf(
     resolve_gguf_with_check(path, limits, false)
 }
 
-/// Validates and opens a single GGUF file or complete split GGUF set using [`GgufWeights::open_any_type`]
-/// (matching Flint/SenseNova loaders), returning the reader and its deduplicated physical shard files.
+/// Verifies and opens a single GGUF file or complete split GGUF set using
+/// [`GgufWeights::open_any_type`] (matching Flint/SenseNova loaders). The call returns the reader
+/// and its deduplicated physical shard files.
 pub(crate) fn resolve_single_or_split_gguf_any_type(
     path: &Path,
     limits: GgufLimits,
@@ -268,9 +269,9 @@ fn resolve_gguf_with_check(
 
 /// Host-portable device byte size of one tensor in native GGUF storage layout.
 ///
-/// Mirrors `kernels::cuda::plan::native_device_bytes`: plain F32 stays 4 bytes/elem,
-/// small 1D F16/BF16 vectors (< `SMALL_VECTOR_BYTES`) widen to F32, larger half tensors
-/// keep 2 bytes/elem, and quantized types keep their packed native block layout.
+/// Mirrors `kernels::cuda::plan::native_device_bytes`: plain F32 stays 4 bytes/elem, and small 1D
+/// F16/BF16 vectors (< `SMALL_VECTOR_BYTES`) widen to F32. Larger half tensors keep 2 bytes/elem,
+/// and quantized types keep their packed native block layout.
 pub(crate) fn gguf_tensor_native_bytes(
     name: &str,
     ty: GgufType,

@@ -1,19 +1,18 @@
 //! The CPU expert pool of the tiered offload, host only.
 //!
-//! The types staged here describe WHAT the pool consumes: shared mapped regions
-//! ([`MappedRegion`]), one routed expert's slices and router weight ([`ExpertJob`]),
-//! and the typed failures of a run ([`PoolError`]). The pool itself ([`CpuPool`])
-//! makes no CUDA calls and holds no device context (the CUDA context is
-//! thread-confined to the engine thread); its workers read only mapped bytes and the
-//! activation row they are given, block at most a caller-injected timeout, sum in
-//! fixed job order from +0.0, and return `None` for an empty job list (signed zeros
-//! survive). Each pool runs one expert kernel, chosen at construction
-//! ([`ExpertKernel`]): the safe f32 reference, the Q8_K integer kernel
+//! These staged types describe WHAT the pool consumes: shared mapped regions ([`MappedRegion`]),
+//! one routed expert's slices and router weight ([`ExpertJob`]) and the typed failures of a run
+//! ([`PoolError`]). The pool itself ([`CpuPool`]) makes no CUDA calls and holds no device
+//! context (the CUDA context is thread-confined to the engine thread). Its workers read only
+//! mapped bytes and the activation row they receive. These workers block at most a
+//! caller-injected timeout, sum in fixed job order from +0.0, and return `None` for an empty job
+//! list (signed zeros survive). Each pool runs one expert kernel, chosen at construction
+//! ([`ExpertKernel`]). The kernel is the safe f32 reference, the Q8_K integer kernel
 //! (`expert_cpu_q8k`, llama.cpp's activation grid) or the per-32 group integer kernel
-//! (`expert_cpu_q8g`, the kernel of the tier), dotted against the same mapped Q4_K bytes.
-//! Nothing about Qwen3.6 is hard-coded: all geometry comes from the kernel's
-//! [`ExpertShape`](crate::kernels::expert_cpu::ExpertShape). The tiered step
-//! drives it through `TieredHost`.
+//! (`expert_cpu_q8g`, the kernel of the tier). The kernel computes its dot product against the
+//! same mapped Q4_K bytes. Nothing about Qwen3.6 is hard-coded: all geometry comes from the
+//! kernel's [`ExpertShape`](crate::kernels::expert_cpu::ExpertShape). The tiered step drives it
+//! through `TieredHost`.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -43,19 +42,19 @@ use crate::weights::GgufType;
 pub enum ExpertKernel {
     /// The safe f32 reference kernel (what [`CpuPool::new`] uses).
     F32,
-    /// Q8_K activations (llama.cpp's CPU grid, 256 values per scale), integer dot; the backend
+    /// Q8_K activations (llama.cpp's CPU grid, 256 values per scale), integer dot. The backend
     /// decides scalar or AVX2. NOT the tier's kernel: its rounding noise is independent of the
     /// oracle's and failed the model-level accuracy gate at 80 percent CPU picks.
     Q8k(DotBackend),
-    /// Activations on the 32-value group grid of the device path, integer dot; the backend
-    /// decides scalar or AVX2, and [`Q8QuantPolicy`] selects legacy f32-scale rounding vs
-    /// CUDA's fp16-rounded scale (`store_q8_1_block_rounded`). The tier's kernel: it passed
-    /// that gate where Q8_K failed.
+    /// Activations on the 32-value group grid of the device path, integer dot. The backend
+    /// decides scalar or AVX2. [`Q8QuantPolicy`] selects legacy f32-scale rounding vs CUDA's
+    /// fp16-rounded scale (`store_q8_1_block_rounded`). The tier's kernel: it passed that gate
+    /// where Q8_K failed.
     Q8g(DotBackend, Q8QuantPolicy),
 }
 
-/// One worker's whole kernel state: the scratch of exactly the kernel its pool
-/// runs and nothing else, so a worker never carries buffers it cannot use.
+/// One worker's whole kernel state: the scratch of exactly the kernel its pool runs and nothing
+/// else. Thus a worker never carries buffers it cannot use.
 enum Worker {
     F32 {
         scratch: ExpertScratch,
@@ -120,8 +119,8 @@ impl Worker {
         }
     }
 
-    /// The split side pass of one half: Q8_G only (the other kernels have no split
-    /// entry; the pool refuses side runs for them before queueing).
+    /// The split side pass of one half: Q8_G only. The other kernels have no split entry, and the
+    /// pool refuses side runs for them before queueing.
     #[allow(clippy::too_many_arguments)]
     fn compute_side(
         &self,
@@ -182,8 +181,8 @@ impl Worker {
 }
 
 /// Any shared, immutable region holding expert weight bytes (an mmap of the GGUF, a
-/// `Vec<u8>`, ...): the pool only ever reads `bytes`, so every `AsRef<[u8]>` that
-/// can travel between threads is a region.
+/// `Vec<u8>`, ...). The pool only ever reads `bytes`, so every `AsRef<[u8]>` that can travel
+/// between threads is a region.
 pub trait MappedRegion: Send + Sync + 'static {
     /// The expert weight bytes, valid for as long as the region is alive.
     fn bytes(&self) -> &[u8];
@@ -200,8 +199,8 @@ impl<T: AsRef<[u8]> + Send + Sync + 'static> MappedRegion for T {
 /// against its shape before any work starts.
 pub struct ExpertJob {
     pub region: Arc<dyn MappedRegion>,
-    /// The file's record types of the gate, up and down slices. Q4_K throughout runs the pool's
-    /// own kernel; any other mix runs the decoding kernel of `expert_cpu_any`.
+    /// The file's record types of the gate, up and down slices. Q4_K throughout runs the pool's own
+    /// kernel. Any other mix runs the decoding kernel of `expert_cpu_any`.
     pub quant: [GgufType; 3],
     /// Gate projection bytes: `inter` rows over `hidden` inputs.
     pub gate: Range<usize>,
@@ -209,15 +208,14 @@ pub struct ExpertJob {
     pub up: Range<usize>,
     /// Down projection bytes: `hidden` rows over `inter` inputs.
     pub down: Range<usize>,
-    /// Router weight; the layer sum scales this expert's output by it.
+    /// Router weight. The layer sum scales this expert's output by it.
     pub weight: f32,
 }
 
-/// One HALF of a decode expert's side pass (the split-job lever): the gate/up slice
-/// offsets of the expert and the `inter`-row range this half computes — gate and up
-/// rows are independent integer dots, so halves run on two workers concurrently and
-/// the down pass runs as its own worker job ([`DownJob`]; the whole-forward
-/// kernels have no split entry — Q8_G pools only).
+/// One HALF of a decode expert's side pass (the split-job lever): the gate/up slice offsets of the
+/// expert and the `inter`-row range this half computes. Gate and up rows are independent integer
+/// dots, so halves run on two workers concurrently. The down pass runs as its own worker job
+/// ([`DownJob`]). The whole-forward kernels have no split entry — Q8_G pools only.
 pub struct SideJob {
     pub region: Arc<dyn MappedRegion>,
     pub gate: Range<usize>,
@@ -226,10 +224,9 @@ pub struct SideJob {
     pub rows: Range<usize>,
 }
 
-/// One HALF of a decode expert's down pass (the second split round): the down
-/// slice offsets, the `hidden`-row range this half computes, and the assembled
-/// `act` the whole expert's halves produced. Two halves cover the output; each
-/// quantizes `act` itself (duplicated, ~µs).
+/// One HALF of a decode expert's down pass (the second split round). The job holds the down slice
+/// offsets, the `hidden`-row range this half computes, and the assembled `act` the whole expert's
+/// halves produced. Two halves cover the output. Each quantizes `act` itself (duplicated, ~µs).
 pub struct DownJob {
     pub region: Arc<dyn MappedRegion>,
     pub down: Range<usize>,
@@ -239,9 +236,9 @@ pub struct DownJob {
     pub act: Arc<[f32]>,
 }
 
-/// One DISTINCT missed expert of one chunk layer: the same three slices as
-/// [`ExpertJob`] in the types its file stores, serving the rows that routed to it. The row indices index the chunk's
-/// shared `[m][hidden]` activation block; `rows.len() == row_weights.len()`.
+/// One DISTINCT missed expert of one chunk layer: the same three slices as [`ExpertJob`] in the
+/// types its file stores. This expert serves the rows that routed to it. The row indices index the
+/// chunk's shared `[m][hidden]` activation block. `rows.len() == row_weights.len()`.
 pub struct GroupedExpertJob {
     pub region: Arc<dyn MappedRegion>,
     pub gate: Range<usize>,
@@ -270,32 +267,33 @@ enum ChunkJobOutcome {
     Lost,
 }
 
-/// Typed failure of a pool run: every wait is bounded, so no call can hang and every
-/// failure of a run is one of these variants.
+/// Typed failure of a pool run. Every wait is bounded, so no call can hang and every failure of a
+/// run is one of these variants.
 #[derive(Debug, PartialEq)]
 pub enum PoolError {
-    /// Broken caller contract; the message names the job (for job-level violations)
-    /// and what was wrong. Nothing was computed.
+    /// Broken caller contract. The message names the job (for job-level violations) and what was
+    /// wrong. The pool computed nothing.
     BadInput(String),
-    /// [`expert_forward`](crate::kernels::expert_cpu::expert_forward) refused a job;
-    /// `job` is the run's lowest failing index, whatever order failures arrived in.
+    /// [`expert_forward`](crate::kernels::expert_cpu::expert_forward) refused a job. `job` is the
+    /// run's lowest failing index, whatever order failures arrived in.
     Expert { job: usize, error: ExpertCpuError },
-    /// No job answered for the timeout (a stall, not a long run: every answer renews it) and
-    /// `pending` jobs are still out; their late results are discarded, so the run had no outcome.
+    /// No job answered for the timeout (a stall, not a long run: every answer renews it)
+    /// and `pending` jobs are still out. The pool discards their late results, so the run has
+    /// no outcome.
     Timeout {
         /// Whole milliseconds actually waited before giving up.
         waited_ms: u64,
         pending: usize,
     },
-    /// A worker died on a panic, so its job can never answer; the pool keeps serving
-    /// with the surviving workers.
+    /// A worker died on a panic, so its job can never answer. The pool keeps serving with the
+    /// surviving workers.
     WorkerLost,
 }
 
-/// The watchdog of a join: it fires when no job has answered for `window`, never because a run
-/// as a whole took long. A job that answers resets it, so a cold first token that reads its
-/// pages slowly but keeps finishing jobs never trips it, and a hung worker fails the wait
-/// `window` after the last answer. One rule for every start, named or automatic.
+/// The watchdog of a join: it fires after `window` passes without an answer from any job, never
+/// because a run as a whole took long. A job that answers resets it, so a cold first token that
+/// reads its pages slowly but keeps finishing jobs never trips it. Thus a hung worker fails the
+/// wait `window` after the last answer. One rule for every start, named or automatic.
 struct Stall {
     window: Duration,
     last: Instant,
@@ -318,7 +316,7 @@ impl Stall {
         self.last = now;
     }
 
-    /// Time left before the watchdog fires; zero when it has.
+    /// Time left before the watchdog fires. The value is zero after it fires.
     fn left(&self) -> Duration {
         self.left_at(Instant::now())
     }
@@ -337,7 +335,7 @@ impl Stall {
 struct TaskItem(usize, ExpertJob, Arc<[f32]>, Sender<JobOutcome>);
 
 enum JobOutcome {
-    /// The unscaled `hidden`-long output; the ordered sum applies the weight.
+    /// The unscaled `hidden`-long output. The ordered sum applies the weight.
     Done(usize, Vec<f32>),
     Failed(usize, ExpertCpuError),
     /// A worker panicked while holding a job of this run.
@@ -358,7 +356,7 @@ enum SideOutcome {
     Lost,
 }
 
-/// Queue state under the lock; the zero value is a valid idle queue.
+/// Queue state under the lock. The zero value is a valid idle queue.
 #[derive(Default)]
 struct PoolQueue {
     jobs: VecDeque<TaskItem>,
@@ -368,7 +366,7 @@ struct PoolQueue {
     shutdown: bool,
 }
 
-/// Shared pool state; `gate` is `None` in real pools (gated tests hold workers).
+/// Shared pool state. `gate` is `None` in real pools (gated tests hold workers).
 struct PoolInner {
     queue: Mutex<PoolQueue>,
     ready: Condvar,
@@ -564,9 +562,8 @@ fn worker_loop(
     }
 }
 
-/// One item of work for the merged worker loop: a per-token expert job (the
-/// decode path), a grouped chunk job (the chunked prefill path) or a split
-/// half-job (the decode split-job lever).
+/// One item of work for the merged worker loop. It is a per-token expert job (the decode path), a
+/// grouped chunk job (the chunked prefill path) or a split half-job (the decode split-job lever).
 enum WorkItem {
     PerToken(TaskItem),
     Chunk(ChunkTaskItem),
@@ -585,8 +582,8 @@ pub struct CpuPool {
 }
 
 impl CpuPool {
-    /// `threads >= 1`; a shape the kernel refuses surfaces per run as
-    /// [`PoolError::Expert`], not at construction.
+    /// `threads >= 1`. A shape the kernel refuses surfaces per run as [`PoolError::Expert`], not
+    /// at construction.
     pub fn new(threads: usize, shape: ExpertShape) -> Result<CpuPool, PoolError> {
         Self::build(
             threads,
@@ -674,9 +671,9 @@ impl CpuPool {
         })
     }
 
-    /// The grouped twin of [`Self::start_layer`]: validates every job against the
-    /// shape and the shared activation block, queues one grouped job per DISTINCT
-    /// missed expert and returns at once with a [`PendingChunk`].
+    /// The grouped twin of [`Self::start_layer`]: checks every job against the shape and the shared
+    /// activation block. The twin queues one grouped job per DISTINCT missed expert and returns at
+    /// once with a [`PendingChunk`].
     pub fn start_chunk_layer(
         &self,
         jobs: Vec<GroupedExpertJob>,
@@ -760,17 +757,16 @@ impl CpuPool {
         }))
     }
 
-    /// Computes all jobs of ONE layer: the CPU half of its MoE output, or
-    /// `Ok(None)` for an empty job list (the caller adds nothing; signed zeros
-    /// survive). Every argument is validated before any work — ranges inside the
-    /// region and exactly the shape's slice lengths (gate/up `inter*hidden/256*144`
-    /// bytes, down `hidden*inter/256*144`), `hidden` exactly `shape.hidden` long,
-    /// finite weights; violations are [`PoolError::BadInput`] naming the job, and
-    /// nothing is queued before every job passes. The result is the sum over jobs
-    /// IN JOB ORDER of `weight_j * <pool kernel>(job_j)` (f32 `expert_forward`,
-    /// `expert_forward_q8k` or `expert_forward_q8g` through the pool's backend), f32 from +0.0, so the
-    /// bits never depend on which thread finished first; the wait is bounded by
-    /// `timeout`, and late results die with the run's channel (one per run).
+    /// Computes all jobs of ONE layer: the CPU half of its MoE output, or `Ok(None)` for an empty
+    /// job list. In that case, the caller adds nothing and signed zeros survive. The pool checks
+    /// every argument before any work: ranges inside the region and exactly the shape's slice
+    /// lengths (gate/up `inter*hidden/256*144` bytes, down `hidden*inter/256*144`), `hidden`
+    /// exactly `shape.hidden` long, finite weights. Violations are [`PoolError::BadInput`] naming
+    /// the job. The pool queues nothing before every job passes. The result is the sum over jobs IN
+    /// JOB ORDER of `weight_j * <pool kernel>(job_j)` (f32 `expert_forward`, `expert_forward_q8k`
+    /// or `expert_forward_q8g` through the pool's backend), f32 from +0.0. Thus the bits never
+    /// depend on which thread finished first. `timeout` bounds the wait. Late results die with the
+    /// run's channel (one per run).
     pub fn run_layer(
         &self,
         jobs: Vec<ExpertJob>,
@@ -783,12 +779,11 @@ impl CpuPool {
         }
     }
 
-    /// The first half of [`CpuPool::run_layer`]: validates every argument exactly
-    /// as `run_layer` does, queues all jobs and returns at once with a
-    /// [`PendingLayer`] (`Ok(None)` for an empty job list), so the caller can
-    /// enqueue GPU work while the workers run. [`PendingLayer::finish`] joins and
-    /// sums. Dropping a pending layer without finishing discards its results; the
-    /// queued jobs still run to completion.
+    /// The first half of [`CpuPool::run_layer`]: checks every argument exactly as `run_layer` does,
+    /// queues all jobs and returns at once with a [`PendingLayer`] (`Ok(None)` for an empty job
+    /// list). Thus the caller can enqueue GPU work while the workers run. [`PendingLayer::finish`]
+    /// joins and sums. Dropping a pending layer without finishing discards its results. The queued
+    /// jobs still run to completion.
     pub fn start_layer(
         &self,
         jobs: Vec<ExpertJob>,
@@ -855,11 +850,11 @@ impl CpuPool {
         }))
     }
 
-    /// The split twin of [`Self::start_layer`]: one half-job per [`SideJob`], each
-    /// computing its `rows` range of the expert's gate/up/swiglu pass on a worker.
-    /// Q8_G pools only (the other kernels have no split entry) — a refusal names
-    /// the kernel. `finish` returns the halves in job order; the caller assembles
-    /// each expert's `act` and runs the down pass on its own thread.
+    /// The split twin of [`Self::start_layer`]: one half-job per [`SideJob`], each computing
+    /// its `rows` range of the expert's gate/up/swiglu pass on a worker. Q8_G pools only (the
+    /// other kernels have no split entry) — a refusal names the kernel. `finish` returns the
+    /// halves in job order. The caller assembles each expert's `act` and runs the down pass on
+    /// its own thread.
     pub fn start_side_layer(
         &self,
         jobs: Vec<SideJob>,
@@ -917,9 +912,9 @@ impl CpuPool {
         Ok(Some(PendingSides { rx, count }))
     }
 
-    /// The second split round: one down half-job per [`DownJob`] (each carries its
-    /// expert's assembled `act`), Q8_G pools only. `finish` returns the output row
-    /// halves in job order; the caller concatenates the halves of each expert.
+    /// The second split round: one down half-job per [`DownJob`] (each carries its expert's
+    /// assembled `act`), Q8_G pools only. `finish` returns the output row halves in job order. The
+    /// caller concatenates the halves of each expert.
     pub fn start_down_layer(&self, jobs: Vec<DownJob>) -> Result<Option<PendingSides>, PoolError> {
         if jobs.is_empty() {
             return Ok(None);
@@ -972,16 +967,16 @@ impl CpuPool {
     }
 }
 
-/// The join half of a split side run: waits every half and returns the `act` halves
-/// in job order, unscaled and unsummed — the caller owns the down pass.
+/// The join half of a split side run: waits every half and returns the `act` halves in job order,
+/// unscaled and unsummed. The caller owns the down pass.
 pub struct PendingSides {
     rx: Receiver<SideOutcome>,
     count: usize,
 }
 
 impl PendingSides {
-    /// Waits for every half (failing only when none answers for `timeout`) and returns them in
-    /// job order. A failure fails the run exactly as `PendingLayer::finish` does.
+    /// Waits for every half (failing only after `timeout` passes without an answer) and returns
+    /// them in job order. A failure fails the run exactly as `PendingLayer::finish` does.
     pub fn finish(self, timeout: Duration) -> Result<Vec<Vec<f32>>, PoolError> {
         let PendingSides { rx, count } = self;
         let mut halves: Vec<Option<Vec<f32>>> = (0..count).map(|_| None).collect();
@@ -1042,9 +1037,9 @@ pub struct PendingLayer {
     hidden: usize,
 }
 
-/// The join half of a chunk layer: waits every grouped job and scatters the scaled
-/// outputs into the dense `[m][hidden]` partial, exactly the value the chunk arm's
-/// one M-row moe_combine adds to the block output.
+/// The join half of a chunk layer: waits every grouped job and scatters the scaled outputs into the
+/// dense `[m][hidden]` partial. The partial is exactly the value the chunk arm's one M-row
+/// moe_combine adds to the block output.
 pub struct PendingChunk {
     rx: Receiver<ChunkJobOutcome>,
     /// Per job: the router weights of the rows it serves, for the finish-time scatter.
@@ -1054,10 +1049,10 @@ pub struct PendingChunk {
 }
 
 impl PendingChunk {
-    /// Waits for every grouped job (failing only when none answers for `timeout`) and returns the
-    /// dense `[m][hidden]` sum: row `r` accumulates `weight * output` of every expert
-    /// that served it, f32 from +0.0. A job's failure fails the chunk exactly as
-    /// `PendingLayer::finish` fails a layer.
+    /// Waits for every grouped job (failing only after `timeout` passes without an answer)
+    /// and returns the dense `[m][hidden]` sum. Row `r` accumulates `weight * output` of every
+    /// expert that served it, f32 from +0.0. A job's failure fails the chunk exactly
+    /// as `PendingLayer::finish` fails a layer.
     pub fn finish(self, timeout: Duration) -> Result<Vec<f32>, PoolError> {
         let PendingChunk {
             rx,
@@ -1071,7 +1066,7 @@ impl PendingChunk {
         // in JOB order once every job answered, so a row served by two experts
         // always sees the same addition order run to run — the same contract
         // PendingLayer::finish documents for the per-token path.
-        /// One job's answered rows (`None` until it answers); failure slots are empty.
+        /// One job's answered rows (`None` until it answers). Failure slots are empty.
         type Slot = Option<Vec<(usize, Vec<f32>)>>;
         let mut slots: Vec<Slot> = (0..n).map(|_| None).collect();
         let mut first_err: Option<PoolError> = None;
@@ -1149,11 +1144,11 @@ impl PendingChunk {
 }
 
 impl PendingLayer {
-    /// Waits for every job (failing only when none answers for `timeout`) and returns the
-    /// job-order sum of `weight_j * output_j`, f32 from +0.0, exactly the value
-    /// `run_layer` returns. Errors are those of `run_layer`: the lowest failing
-    /// job as [`PoolError::Expert`], [`PoolError::Timeout`] (late results are
-    /// discarded with this layer's channel) or [`PoolError::WorkerLost`].
+    /// Waits for every job (failing only after `timeout` passes without an answer) and returns the
+    /// job-order sum of `weight_j * output_j`, f32 from +0.0, exactly the value `run_layer`
+    /// returns. Errors are those of `run_layer`: the lowest failing job as [`PoolError::Expert`],
+    /// [`PoolError::Timeout`] (the pool discards late results with this layer's channel)
+    /// or [`PoolError::WorkerLost`].
     pub fn finish(self, timeout: Duration) -> Result<Vec<f32>, PoolError> {
         let PendingLayer {
             rx,
@@ -1216,9 +1211,9 @@ impl PendingLayer {
 }
 
 impl Drop for CpuPool {
-    /// Closes the queue and joins every worker; a join error only means a worker
-    /// was killed by an abort, and dropping it keeps `drop` from ever panicking.
-    /// Open a gated pool first, or the join blocks forever.
+    /// Closes the queue and joins every worker. A join error only means an abort killed a worker,
+    /// and dropping it keeps `drop` from ever panicking. Open a gated pool first, or the join
+    /// blocks forever.
     fn drop(&mut self) {
         lock(&self.shared.queue).shutdown = true;
         self.shared.ready.notify_all();

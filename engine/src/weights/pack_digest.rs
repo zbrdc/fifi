@@ -10,20 +10,18 @@ pub(crate) enum Hidden {
     Skipped,
 }
 
-/// A SHA-256 over the loaded EXL3 pack's own metadata —
-/// `config.json` and the weight index read verbatim, then every other
-/// regular file of the pack by name and size in sorted order. The download
-/// manifest is deliberately not an input: it names what was downloaded, not
-/// what this loader opened, and two different packs can share one manifest.
-/// Constant for one loaded pack, so folding it into a path leaves live
-/// save/restore behaviour unchanged; a persisted store refuses entries
-/// another load wrote. The weights half is layout plus sampled content —
-/// file names and sizes, then the first and last 64 KiB of every weight
-/// file — not a full digest.
+/// A SHA-256 over the loaded EXL3 pack's own metadata. The digest covers `config.json` and the
+/// weight index read verbatim, then every other regular file of the pack by name and size in sorted
+/// order. The download manifest is deliberately not an input. The reason is that the manifest names
+/// what was downloaded, not what this loader opened, and two different packs can share one
+/// manifest. The digest is constant for one loaded pack, so folding it into a path leaves live
+/// save/restore behaviour unchanged. A persisted store refuses entries another load wrote. The
+/// weights half is not a full digest. It is layout plus sampled content: file names and sizes, then
+/// the first and last 64 KiB of every weight file.
 ///
-/// `Hidden::Skipped` leaves out files whose names start with a dot (a Finder's `.DS_Store`
-/// changes with a browse of the folder, and the identity must not); `Hidden::Counted` keeps the
-/// digest of every pack already named by it.
+/// `Hidden::Skipped` leaves out files whose names start with a dot (a Finder's `.DS_Store` changes
+/// with a browse of the folder, and the identity must not). `Hidden::Counted` keeps the digest of
+/// every pack already named by it.
 pub(crate) fn pack_digest(pack: &Path, hidden: Hidden) -> Result<[u8; 32], EngError> {
     pack_digest_with_manifests(
         pack,

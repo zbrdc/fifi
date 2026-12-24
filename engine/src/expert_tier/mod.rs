@@ -1,24 +1,24 @@
-//! The shared expert tier: routed experts split between VRAM, the host CPU and the page cache,
-//! each expert in exactly one place, for any large mixture-of-experts model.
+//! The shared expert tier for any large mixture-of-experts model: routed experts split between
+//! VRAM, the host CPU and the page cache. Each expert is in exactly one place.
 //!
 //! WHAT lives here, with no model family named anywhere:
-//! - [`Residency`]: which experts of which layer are device-resident (one assignment per expert) and how a
-//!   layer's picks split ([`Coverage`]). Whole-layer placement fills it today; a popularity-chosen
-//!   hot set can fill it later without touching the decode path.
-//! - [`place_gpu_layers`]: uploads the chosen experts once, fits the count to the free VRAM, and
-//!   drops the host page cache of what it uploaded so no expert counts twice.
-//! - [`CpuTier`]: the CPU worker pool plus the zero-copy read-only mapped views of the experts
-//!   that stay on the host, behind a format-specific [`CpuExpertKernel`].
-//! - [`run_overlapped`]: the hand-off that runs the CPU experts on a scoped thread while the
-//!   caller keeps the device busy with the shared expert.
+//! - [`Residency`]: which experts of which layer are device-resident (one assignment per expert)
+//!   and how a layer's picks split ([`Coverage`]). Whole-layer placement fills it today. A
+//!   popularity-chosen hot set can fill it later without touching the decode path.
+//! - [`place_gpu_layers`]: uploads the chosen experts once, fits the count to the free VRAM,
+//!   and drops the host page cache of what it uploaded. Thus no expert counts twice.
+//! - [`CpuTier`]: the CPU worker pool plus the zero-copy read-only mapped views of the experts that
+//!   stay on the host, behind a format-specific [`CpuExpertKernel`].
+//! - [`run_overlapped`]: the hand-off that runs the CPU experts on a scoped thread while the caller
+//!   keeps the device busy with the shared expert.
 //! - [`TokenSplit`] and [`TierReport`]: where each decoded token spent its time.
 //!
 //! WHAT a model family supplies, the whole narrow interface:
 //! 1. expert id to weight views: [`ExpertPayloadSource`] reads one expert's bytes for the device
-//!    upload, and the family maps the host-served layers read-only ([`map_read_only`]) into
-//!    whatever view type its CPU kernel takes;
-//! 2. a format-specific CPU kernel: [`CpuExpertKernel`] (Nemotron: NVFP4 on AVX-512/AVX2);
-//! 3. a GPU expert kernel: [`GpuExpertStore`] uploads an expert part and reports free VRAM; the
+//!    upload. The family maps the host-served layers read-only ([`map_read_only`]) into whatever
+//!    view type its CPU kernel takes.
+//! 2. a format-specific CPU kernel: [`CpuExpertKernel`] (Nemotron: NVFP4 on AVX-512/AVX2).
+//! 3. a GPU expert kernel: [`GpuExpertStore`] uploads an expert part and reports free VRAM. The
 //!    family's decode step calls its own device kernel on resident keys.
 //!
 //! The CPU pool (`cpu_pool`), expert locator (`locator`), layer server (`server`), router

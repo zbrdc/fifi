@@ -10,13 +10,13 @@
 //!
 //! Deliberate differences from the llama.cpp reader (`gguf.cpp`):
 //! - Metadata arrays may nest up to four levels deep. Deeper nesting fails.
-//! - Tensor data offsets may leave gaps and may appear in any table order.
-//!   Only overlap, misalignment, and out-of-file ranges fail.
-//! - The data start is the padded header end, even when the file has no tensors. A file
-//!   with no tensors may end short of it.
+//! - Tensor data offsets may leave gaps and may appear in any table order. Only overlap,
+//!   misalignment, and out-of-file ranges fail.
+//! - The data start is the padded header end, even for a file with no tensors. A file with no
+//!   tensors may end short of it.
 //! - A tensor dimension of zero fails.
-//! - Metadata keys may be up to 65,535 bytes. Tensor names follow the format
-//!   limit and must be shorter than 64 bytes.
+//! - Metadata keys may be up to 65,535 bytes. Tensor names follow the format limit and must be
+//!   shorter than 64 bytes.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -116,7 +116,7 @@ pub enum MoeQuantClass {
     DequantOnly,
     /// Microscaled FP4 (`MXFP4`): loop-only in CUDA routed MoE until a grouped kernel exists.
     Mxfp4,
-    /// Two-level FP4 (`NVFP4`): Ampere+ `gemm_q_mmid` capable when grouped-eligible.
+    /// Two-level FP4 (`NVFP4`): Ampere+ `gemm_q_mmid` capable where grouped-eligible.
     Nvfp4,
     /// Plain floating-point or non-native storage type (no grouped routed MoE kernel).
     Other,
@@ -146,7 +146,8 @@ impl GgufType {
         self.is_tiled_block_quant() || matches!(self, Self::Mxfp4)
     }
 
-    /// Returns the ggml CPU `mul_mat` activation block-quantization family for `self`, if any.
+    /// Returns the ggml CPU `mul_mat` activation block-quantization family of `self`, for the types
+    /// that have one.
     pub const fn vec_dot_quant(self) -> Option<VecDotQuant> {
         match self {
             Self::Q2K | Self::Q3K | Self::Q4K | Self::Q5K | Self::Q6K => Some(VecDotQuant::Q8K),
@@ -262,8 +263,8 @@ impl GgufType {
     }
 
     /// True for the quantized types the native CUDA kernels read as stored blocks (decode matvec,
-    /// expert matvec and dequantizing or vendored prefill GEMM). The one list every loader and
-    /// planner checks; `kernels::cuda::plan` pins its block geometry to it.
+    /// expert matvec and dequantizing or vendored prefill GEMM). The one list every loader
+    /// and planner checks. `kernels::cuda::plan` pins its block geometry to it.
     pub const fn has_native_kernel(self) -> bool {
         matches!(
             self,
@@ -383,7 +384,7 @@ impl GgufType {
     }
 }
 
-/// A metadata value. Arrays are validated in full but not retained.
+/// A metadata value. The parser checks arrays in full but does not retain them.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MetaValue {
     U8(u8),
@@ -416,7 +417,7 @@ pub struct SplitInfo {
     pub count: u64,
     /// `split.no`: this shard's zero-based index.
     pub no: u64,
-    /// `split.tensors.count`: the tensor total over all shards, when present.
+    /// `split.tensors.count`: the optional key for the tensor total over all shards.
     pub tensors_count: Option<u64>,
 }
 
@@ -432,14 +433,14 @@ pub struct GgufTensor {
     shard: usize,
 }
 
-/// The largest tensor, in stored bytes, that the loaders widen to F32 when a file keeps it as F16
-/// or BF16.
+/// The largest tensor, in stored bytes, that the loaders widen to F32 for a file that keeps it
+/// as F16 or BF16.
 pub const SMALL_VECTOR_BYTES: u64 = 1 << 20;
 
 impl GgufTensor {
-    /// Whether the tensor is a norm, bias or gate vector that a file stores in half precision:
-    /// one dimension, F16 or BF16, under [`SMALL_VECTOR_BYTES`]. Every loader reads such a tensor
-    /// as F32 values; the large matrices are not vectors of this kind.
+    /// Whether the tensor is a norm, bias or gate vector that a file stores in half precision: one
+    /// dimension, F16 or BF16, under [`SMALL_VECTOR_BYTES`]. Every loader reads such a tensor
+    /// as F32 values. The large matrices are not vectors of this kind.
     pub fn is_small_half_vector(&self) -> bool {
         self.dims.len() == 1
             && matches!(self.ggml_type, GgufType::F16 | GgufType::Bf16)
@@ -460,8 +461,8 @@ impl GgufTensor {
     pub fn data_offset(&self) -> u64 {
         self.data_offset
     }
-    /// Offset from the start of the file that holds the tensor. In a split set that is
-    /// the tensor's own shard file; see [`Self::shard`].
+    /// Offset from the start of the file that holds the tensor. In a split set that is the tensor's
+    /// own shard file. See [`Self::shard`].
     pub fn abs_offset(&self) -> u64 {
         self.abs_offset
     }
@@ -890,15 +891,15 @@ impl GgufHeader {
         })
     }
 
-    /// Joins the headers of one split set into a single view: the metadata of shard 1 and
-    /// every shard's tensors, in shard order. Each tensor keeps its own shard's absolute
-    /// offset and records the shard in [`GgufTensor::shard`]. `headers` must be ordered by
-    /// shard number and have passed [`check_split_set`]; the first header supplies the
-    /// version, data start, header length, file length and header digest of the result.
+    /// Joins the headers of one split set into a single view: the metadata of shard 1 and every
+    /// shard's tensors, in shard order. Each tensor keeps its own shard's absolute offset
+    /// and records the shard in [`GgufTensor::shard`]. `headers` must be ordered by shard number
+    /// and have passed [`check_split_set`]. The first header supplies the version, data start,
+    /// header length, file length and header digest of the result.
     ///
-    /// A later shard may carry only split keys. Any other key it holds must have the value
-    /// shard 1 has (arrays compare by element type and length, since their contents are not
-    /// kept), and its `general.alignment`, when present, must be a valid alignment.
+    /// A later shard may carry only split keys. Any other key it holds must have the value shard
+    /// 1 has. The parser retains no array contents, so arrays compare by element type and length. A
+    /// `general.alignment` key that the later shard carries must be a valid alignment.
     pub fn merge_split(headers: Vec<GgufHeader>) -> Result<Self, EngError> {
         let refs: Vec<&GgufHeader> = headers.iter().collect();
         check_split_set(&refs)?;
@@ -984,8 +985,8 @@ impl GgufHeader {
     pub fn meta(&self, key: &str) -> Option<&MetaValue> {
         find(&self.metadata, key)
     }
-    /// An unsigned integer key stored as u32 or u64; `None` when the key is absent or holds
-    /// another type.
+    /// An unsigned integer key stored as u32 or u64. The result is `None` for an absent key or a
+    /// key that holds another type.
     pub fn meta_u64(&self, key: &str) -> Option<u64> {
         match self.meta(key)? {
             MetaValue::U32(value) => Some(u64::from(*value)),
@@ -993,7 +994,8 @@ impl GgufHeader {
             _ => None,
         }
     }
-    /// An unsigned integer key that fits u32; `None` when absent, of another type or too large.
+    /// An unsigned integer key that fits u32. The result is `None` for an absent key, a key of
+    /// another type, or a key that is too large.
     pub fn meta_u32(&self, key: &str) -> Option<u32> {
         self.meta_u64(key)
             .and_then(|value| u32::try_from(value).ok())
@@ -1022,8 +1024,8 @@ impl GgufHeader {
     }
 }
 
-/// Whether a later shard's value for a key equals shard 1's. Array contents are not
-/// retained, so arrays agree when their element type and length do.
+/// Whether a later shard's value for a key equals shard 1's. The parser retains no array contents,
+/// so arrays agree by element type and length.
 fn meta_agrees(first: &MetaValue, other: &MetaValue) -> bool {
     match (first, other) {
         (MetaValue::Array(a), MetaValue::Array(b)) => a.elem_type == b.elem_type && a.len == b.len,
@@ -1098,12 +1100,11 @@ pub fn sha256_hex(digest: &[u8; 32]) -> String {
     })
 }
 
-/// Bounded content sample for load identities: the length of the file's data
-/// region, then its first and last 64 KiB, enter `hasher` — so a same-size
-/// replacement of the region cannot collide with (name, size) alone. A region
-/// under 128 KiB is covered end to end; a longer one leaves the middle
-/// unsampled. Load cost stays bounded at 128 KiB per weight file (a
-/// 200-shard pack reads about 25 MiB).
+/// Bounded content sample for load identities: the length of the file's data region, then its first
+/// and last 64 KiB, enter `hasher`. Thus a same-size replacement of the region cannot collide with
+/// (name, size) alone. The sample covers a region under 128 KiB end to end. A longer region leaves
+/// the middle unsampled. Load cost stays bounded at 128 KiB per weight file (a 200-shard pack reads
+/// about 25 MiB).
 pub(crate) fn hash_sampled_edges(
     hasher: &mut FastSha256,
     file: &std::path::Path,
@@ -1183,8 +1184,8 @@ pub fn verify_sha256<R: Read + ?Sized>(
     Ok(())
 }
 
-/// Files below this size are parsed on every call: a header cache is for model files, and a small
-/// file may be rewritten under the same size and modification time.
+/// Every call parses files below this size. The reason is that a header cache is for model files,
+/// and a small file may be rewritten under the same size and modification time.
 const SHARED_HEADER_MIN_FILE_BYTES: u64 = 1 << 20;
 
 /// Parsed headers kept at once.
@@ -1199,8 +1200,8 @@ type SharedHeaderEntry = (
 
 /// The parsed header of the GGUF at `path`, shared by every reader in the process. A start reads
 /// the architecture, the sampling defaults, the tokenizer and the capability facts from one header
-/// instead of parsing it again for each. An entry is keyed by path, length and modification time;
-/// `max_header_bytes` bounds a parse that is not served from the cache.
+/// instead of parsing it again for each. Each entry's key is its path, length and modification
+/// time. `max_header_bytes` bounds a parse that the cache does not serve.
 pub(crate) fn shared_header(
     path: &std::path::Path,
     max_header_bytes: u64,

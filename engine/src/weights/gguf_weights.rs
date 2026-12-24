@@ -1,23 +1,21 @@
 //! Per-tensor reader for a GGUF checkpoint of one file or one split set.
 //!
-//! `GgufWeights` is portable: it parses the header once, checks every tensor's
-//! type up front, and then reads tensors on request. By default it uses positioned
-//! file reads without mapping the file; when opt-in shared immutable host-weight
-//! backing is admitted, reads copy through a reclaimable read-only `MAP_SHARED`
-//! backing and fall back cleanly to positioned reads under pressure.
-//! `read_tensor` reads one tensor at a time into a transient owned buffer, so
-//! its peak host memory is the largest tensor, not the file. Device upload
-//! belongs to the CUDA adapter, not to this module.
+//! `GgufWeights` is portable: it parses the header once, checks every tensor's type up front,
+//! and then reads tensors on request. By default it uses positioned file reads without mapping the
+//! file. With admitted opt-in shared immutable host-weight backing, reads copy through a
+//! reclaimable read-only `MAP_SHARED` backing and fall back cleanly to positioned reads under
+//! pressure. `read_tensor` reads one tensor at a time into a transient owned buffer, so its peak
+//! host memory is the largest tensor, not the file. Device upload belongs to the CUDA adapter, not
+//! to this module.
 //!
-//! `read_range` reads any byte range of one tensor into the caller's buffer,
-//! so a caller that cannot hold a whole tensor streams it in chunks and holds
-//! only one chunk at a time.
+//! `read_range` reads any byte range of one tensor into the caller's buffer. Thus a caller that
+//! cannot hold a whole tensor streams it in chunks and holds only one chunk at a time.
 //!
-//! A split set (`<stem>-00001-of-0000N.gguf` and its siblings) opens from any one of its
-//! shard files. The reader finds the other shards by name in the same directory, checks
-//! that they form one consistent set, and indexes every tensor of every shard under its
-//! own name. `header()` is the joined view: the metadata of shard 1 and all tensors, each
-//! tensor with its shard number and its offset inside that shard's file.
+//! A split set (`<stem>-00001-of-0000N.gguf` and its siblings) opens from any one of its shard
+//! files. The reader finds the other shards by name in the same directory and checks that they form
+//! one consistent set. It indexes every tensor of every shard under its own name. `header()` is the
+//! joined view: the metadata of shard 1 and all tensors, each tensor with its shard number and its
+//! offset inside that shard's file.
 
 use std::{
     fs::File,
@@ -60,12 +58,12 @@ pub(crate) struct GgufLimits {
 /// been checked.
 #[derive(Debug)]
 pub(crate) struct GgufWeights {
-    /// One handle per shard, in shard order; one entry for a single file.
+    /// One handle per shard, in shard order. One entry for a single file.
     files: Vec<File>,
     paths: Vec<PathBuf>,
-    /// The length of each file when it was opened.
+    /// The length of each file at open.
     file_lens: Vec<u64>,
-    /// The modification timestamp of each file when it was opened.
+    /// The modification timestamp of each file at open.
     file_mtimes: Vec<SystemTime>,
     header: GgufHeader,
     /// The tensors a family's inventory names as dense projections (see [`Self::mark_dense`]).
@@ -77,12 +75,12 @@ pub(crate) struct GgufWeights {
     host_backing: Mutex<Option<Arc<SharedHostWeightBacking>>>,
 }
 
-/// A logical tensor over one stored tensor: the whole of it, or a contiguous range of its
-/// rows. A fused checkpoint layout stores matrices that read the same input side by side as
-/// one tensor, and a row of a quantized tensor is whole encoded blocks, so such a range is a
-/// byte span of the stored tensor. A reader goes through the span and sees the logical tensor
-/// whichever way the file stores it. A capability of the weight reader, not of a family: any
-/// loader whose checkpoint stores matrices side by side reads them through it.
+/// A logical tensor over one stored tensor: the whole of it, or a contiguous range of its rows. A
+/// fused checkpoint layout stores matrices that read the same input side by side as one tensor. A
+/// row of a quantized tensor is whole encoded blocks. For both reasons, such a range is a byte span
+/// of the stored tensor. A reader goes through the span and sees the logical tensor whichever way
+/// the file stores it. A capability of the weight reader, not of a family: any loader whose
+/// checkpoint stores matrices side by side reads them through it.
 #[cfg_attr(
     not(any(test, all(feature = "native-cuda", target_os = "linux"))),
     expect(dead_code, reason = "the Qwen loader is its first user")
@@ -131,8 +129,8 @@ impl GgufWeights {
     /// shard of a split set, or a hash mismatch fails with `EngError::Checkpoint`.
     /// A tensor above `limits.max_tensor_bytes` fails with `EngError::MemoryPlan`.
     ///
-    /// `path` may be any shard of a split set; the set opens as a whole and
-    /// `header_sha256` is compared with the header digest of shard 1.
+    /// `path` may be any shard of a split set. The set opens as a whole. The call compares
+    /// `header_sha256` with the header digest of shard 1.
     pub(crate) fn open(
         path: &Path,
         limits: GgufLimits,
@@ -276,7 +274,7 @@ impl GgufWeights {
     }
 
     /// Starts overlapped background `MADV_DONTNEED` PTE release on the currently attached host
-    /// weight backing so transient worker uploads keep `VmRSS` bounded and drop final `munmap`
+    /// weight backing. Thus transient worker uploads keep `VmRSS` bounded and drop final `munmap`
     /// latency to <1 ms without evicting OS page cache.
     #[cfg_attr(
         not(feature = "native-cuda"),
@@ -288,9 +286,9 @@ impl GgufWeights {
     }
 
     /// Detaches any attached shared host-weight backing and reverts subsequent reads to positioned
-    /// file I/O (`pread`). When `drop_page_cache` is true, also releases clean OS page cache via
-    /// [`SharedHostWeightBacking::reclaim_under_pressure`]; when false, drops only this process's
-    /// VMA so OS page cache stays warm while `VmRSS` drops back to baseline.
+    /// file I/O (`pread`). For a true `drop_page_cache`, the method also releases clean OS page
+    /// cache via [`SharedHostWeightBacking::reclaim_under_pressure`]. Otherwise, it drops only this
+    /// process's VMA, so OS page cache stays warm while `VmRSS` drops back to baseline.
     #[cfg_attr(
         not(any(test, feature = "native-cuda")),
         allow(
@@ -318,11 +316,11 @@ impl GgufWeights {
         self.detach_host_backing(true)
     }
 
-    /// Transactionally admits and attaches read-only shared host-weight backing when
-    /// `FIFI_HOST_WEIGHT_BACKING` is enabled and the host/device topology admits it.
+    /// Transactionally admits and attaches read-only shared host-weight backing with
+    /// `FIFI_HOST_WEIGHT_BACKING` enabled and a host/device topology that admits it.
     ///
-    /// Returns `(backing_class, fallback_reason, attached_here)` for loader telemetry and
-    /// transient VMA cleanup; never fails loading on refusal, falling back cleanly to positioned
+    /// Returns `(backing_class, fallback_reason, attached_here)` for loader telemetry and transient
+    /// VMA cleanup. On refusal, the method never fails loading and falls back cleanly to positioned
     /// file reads (`pread`).
     #[cfg_attr(
         not(any(test, feature = "native-cuda")),
@@ -378,7 +376,8 @@ impl GgufWeights {
     }
 
     /// Returns the lock-free attachment bit for a [`SharedHostWeightBacking`] (not a live
-    /// reclamation check; `copy_range` handles concurrent reclaim/detach by falling back to `pread`).
+    /// reclamation check). `copy_range` handles concurrent reclaim/detach by falling back
+    /// to `pread`.
     #[cfg_attr(
         not(feature = "native-cuda"),
         allow(dead_code, reason = "used by CompactedExpertStore")
@@ -397,7 +396,7 @@ impl GgufWeights {
             .clone()
     }
 
-    /// Stable logical identity of the attached shared host-weight backing, if any.
+    /// Stable logical identity of any attached shared host-weight backing.
     #[cfg_attr(
         not(test),
         allow(dead_code, reason = "queried by region-level telemetry and tests")
@@ -439,8 +438,8 @@ impl GgufWeights {
     }
 
     /// Independently stages one tensor, layer-group, or expert-block byte range through the
-    /// attached shared host-weight backing without requiring whole-checkpoint staging.
-    /// Returns `Ok(None)` when no active shared backing is attached (cold fallback).
+    /// attached shared host-weight backing without requiring whole-checkpoint staging. Returns
+    /// `Ok(None)` without an active shared backing (cold fallback).
     #[cfg_attr(
         not(test),
         allow(
@@ -466,11 +465,11 @@ impl GgufWeights {
         backing.stage_region(extent, cancel).map(Some)
     }
 
-    /// Records the tensors the family's inventory names as dense projections. A native load
-    /// encodes one of these that the file stores as F32, F16 or BF16 to Q8_0 blocks, the form its
-    /// matvec and GEMM read; a tensor not named loads as the file has it. The model opener sets
-    /// this from its plan, so every load of the model's weights, whole, partial or sliced, applies
-    /// the same set and no caller can leave it out.
+    /// Records the tensors the family's inventory names as dense projections. A native load encodes
+    /// one of these that the file stores as F32, F16 or BF16 to Q8_0 blocks. Its matvec and GEMM
+    /// read that form. A tensor not named loads as the file has it. The model opener sets this from
+    /// its plan. Thus every load of the model's weights, whole, partial or sliced, applies the same
+    /// set, and no caller can leave it out.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn mark_dense<'n>(&mut self, names: impl IntoIterator<Item = &'n str>) {
         self.dense = names.into_iter().map(str::to_owned).collect();
@@ -482,12 +481,12 @@ impl GgufWeights {
         self.dense.contains(name)
     }
 
-    /// The shard files in order; one path for a single file.
+    /// The shard files in order. One path for a single file.
     pub(crate) fn paths(&self) -> &[PathBuf] {
         &self.paths
     }
 
-    /// The length of each shard file when it was opened, in shard order.
+    /// The length of each shard file at open, in shard order.
     #[allow(
         dead_code,
         reason = "read by the expert index, which only the CUDA build's start reaches"
@@ -501,8 +500,8 @@ impl GgufWeights {
         self.files.len() > 1
     }
 
-    /// Fails for a split set. A caller that addresses tensor bytes by file offset through
-    /// its own handle on one path reads the wrong bytes of a set; it names itself in `what`.
+    /// Fails for a split set. A caller that addresses tensor bytes by file offset through its own
+    /// handle on one path reads the wrong bytes of a set. Such a caller names itself in `what`.
     pub(crate) fn require_single_file(&self, what: &str) -> Result<(), EngError> {
         if self.is_split() {
             return Err(checkpoint(format!(
@@ -519,8 +518,8 @@ impl GgufWeights {
         &self.header
     }
 
-    /// The open file of shard 1 (the whole file outside a split set). The CUDA loader
-    /// drops its page cache; the handle is read-only.
+    /// The open file of shard 1 (the whole file outside a split set). The CUDA loader drops its
+    /// page cache. The handle is read-only.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(crate) fn file(&self) -> &File {
         &self.files[0]
@@ -543,9 +542,9 @@ impl GgufWeights {
 
     /// Reads one tensor's raw payload into a new buffer of exactly its length.
     ///
-    /// The file length is checked against the parsed header before and after
-    /// the read, so a file replaced or truncated after `open` fails with
-    /// `EngError::Checkpoint` instead of returning mixed bytes.
+    /// The method checks the file length against the parsed header before and after the read.
+    /// Thus a file replaced or truncated after `open` fails with `EngError::Checkpoint` instead of
+    /// returning mixed bytes.
     pub(crate) fn read_tensor(&self, name: &str) -> Result<(GgufType, Vec<u8>), EngError> {
         let tensor = self.tensor(name)?;
         let len = usize::try_from(tensor.byte_len()).map_err(|_| {
@@ -559,14 +558,13 @@ impl GgufWeights {
     /// Fills `buf` with the payload bytes of tensor `name` that start `offset`
     /// bytes into the tensor, so a caller can stream a tensor in chunks.
     ///
-    /// The range must lie inside the tensor; one that does not (including an
-    /// offset that overflows) fails with `EngError::BadRequest` before any
-    /// read. An unknown name and a file length that differs from the parsed
-    /// header (checked after the read, and on read error before returning so
-    /// truncation preserves the `file length changed` diagnostic; host backing
-    /// checks shard size before copying), fail with `EngError::Checkpoint`.
-    /// On a length-change error after reading starts, `buf` may hold partial
-    /// bytes and must be discarded by the caller.
+    /// The range must lie inside the tensor. One that does not (including an offset that overflows)
+    /// fails with `EngError::BadRequest` before any read. An unknown name fails with
+    /// `EngError::Checkpoint`, and so does a file length that differs from the parsed header. The
+    /// method checks the file length after the read, and on read error before returning,
+    /// so truncation preserves the `file length changed` diagnostic. Host backing checks shard size
+    /// before copying. On a length-change error after reading starts, `buf` may hold partial bytes,
+    /// and the caller must discard it.
     pub(crate) fn read_range(
         &self,
         name: &str,
@@ -603,9 +601,9 @@ impl GgufWeights {
         self.check_len(tensor.shard())
     }
 
-    /// Fills `buf` with the bytes of `span` that start `begin` bytes into the span. The range
-    /// must lie inside the span and fails with `EngError::BadRequest` before any read; the
-    /// stored tensor's checks of [`Self::read_range`] then apply.
+    /// Fills `buf` with the bytes of `span` that start `begin` bytes into the span. The range must
+    /// lie inside the span and fails with `EngError::BadRequest` before any read. The stored
+    /// tensor's checks of [`Self::read_range`] then apply.
     #[cfg_attr(
         not(any(test, all(feature = "native-cuda", target_os = "linux"))),
         expect(dead_code, reason = "the Qwen loader is its first user")
@@ -699,7 +697,7 @@ impl GgufWeights {
     /// Like [`Self::read_range`], splitting large buffers across up to `threads` scoped workers
     /// issuing concurrent `pread` (`read_exact_at`) calls against the same open shard descriptor.
     ///
-    /// Falls back directly to [`Self::read_range`] when `threads <= 1` or `buf.len()` is below
+    /// Falls back directly to [`Self::read_range`] for `threads <= 1` or a `buf.len()` below
     /// `PARALLEL_READ_MIN_BYTES` (4 MiB). Preserves identical bounds checks and before/after
     /// file-length validation.
     #[cfg_attr(
@@ -801,10 +799,10 @@ impl GgufWeights {
     }
 
     /// Fills each buffer from its shard file at the given absolute offset, as `reads` lists
-    /// `(shard, file offset, buffer)`. Every range must lie inside its shard's length when
-    /// opened (`EngError::BadRequest` before any read otherwise). Each distinct shard's length
-    /// is checked once before and once after the reads, so a file changed since open fails the
-    /// whole call.
+    /// `(shard, file offset, buffer)`. Every range must lie inside its shard's length at open
+    /// (`EngError::BadRequest` before any read otherwise). The method checks each distinct
+    /// shard's length once before and once after the reads, so a file changed since open fails
+    /// the whole call.
     #[cfg_attr(
         not(any(test, feature = "native-cuda")),
         allow(dead_code, reason = "shared by tests and CUDA expert staging")
@@ -854,10 +852,10 @@ impl GgufWeights {
         Ok(())
     }
 
-    /// Reads fixed-width slices indexed by `ids` from tensor `name` directly into `dst`,
-    /// coalescing contiguous increasing runs (`id[i + 1] == id[i] + 1`) into a single positioned
-    /// read per run and delegating to [`Self::read_file_ranges`] so shard length is checked once
-    /// before and once after the batch rather than twice per slice.
+    /// Reads fixed-width slices indexed by `ids` from tensor `name` directly into `dst`. The method
+    /// coalesces contiguous increasing runs (`id[i + 1] == id[i] + 1`) into a single positioned
+    /// read per run. It delegates to [`Self::read_file_ranges`], so the call checks shard length
+    /// once before and once after the batch rather than twice per slice.
     #[cfg_attr(
         not(any(test, feature = "native-cuda")),
         allow(dead_code, reason = "called by CUDA expert_store::stage_into")

@@ -1,14 +1,13 @@
 //! Constant lookup tables for the GGUF lattice quantization types.
 //!
-//! These ten tables are format data (the IQ1_S grid was added later from the same header,
-//! each entry a row of eight signed bytes in {-1, 0, 1}). They are copied from
-//! `ggml/src/ggml-common.h` at llama.cpp commit
-//! `fb4b2737a808a3fb7c2117a498f43815dc9be53e`
-//! (file sha256 `0061131b615c5721fc88a78feeb22c1f8c450f1c2646a317d80796a653bf595c`).
-//! Each grid entry stores weights in little-endian order using one byte per weight,
-//! except IQ1S, which stores eight biased signed values in two bits each.
-//! The dequantization logic that uses them is original code in `gguf_dequant.rs`.
-//! The GGUF dequantization qualification harness (`gen_tables.py`) generated this file.
+//! These ten tables are format data. The IQ1_S grid was added later from the same header, each
+//! entry a row of eight signed bytes in {-1, 0, 1}. The generator copies the ten tables from
+//! `ggml/src/ggml-common.h` at llama.cpp commit `fb4b2737a808a3fb7c2117a498f43815dc9be53e` (file
+//! sha256 `0061131b615c5721fc88a78feeb22c1f8c450f1c2646a317d80796a653bf595c`). Each grid entry
+//! stores weights in little-endian order using one byte per weight, except IQ1S, which stores eight
+//! biased signed values in two bits each. The dequantization logic that uses them is original code
+//! in `gguf_dequant.rs`. The GGUF dequantization qualification harness (`gen_tables.py`) generated
+//! this file.
 //!
 //! llama.cpp and ggml are distributed under the MIT license:
 //!

@@ -1,11 +1,9 @@
 //! CPU reference dequantizer from GGUF blocks to `f32`.
 //!
-//! The decoders are written from the block layouts and from the reference
-//! behaviour observed through the ggml CPU oracle. Each function decodes one
-//! block into its `f32` weights. Float expressions keep a fixed evaluation
-//! order and never fuse a multiply with an add, so results are reproducible
-//! bit for bit. Block scales that are half-precision values decode exactly; a
-//! NaN scale becomes a quiet NaN.
+//! The decoders follow the block layouts and the reference behaviour observed through the ggml CPU
+//! oracle. Each function decodes one block into its `f32` weights. Float expressions keep a fixed
+//! evaluation order and never fuse a multiply with an add, so results are reproducible bit for bit.
+//! Block scales that are half-precision values decode exactly. A NaN scale becomes a quiet NaN.
 //!
 //! Oracle build effects. The fixtures come from the pinned oracle built with
 //! `clang -O2 -ffp-contract=off` on arm64. Two effects follow from that build,
@@ -60,7 +58,7 @@ fn rd_u32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
 }
 
-/// Applies sign bit `j` of `signs` to `v`: negates when the bit is set.
+/// Applies sign bit `j` of `signs` to `v`: negates for a set bit.
 ///
 /// The rule follows the pinned oracle build, not IEEE semantics. `clang -O2`
 /// turns the reference's multiply by `-1.0` into a negation, which also flips
@@ -100,9 +98,9 @@ pub(crate) fn dot_q8_0(weights: &[u8], input: &[f32]) -> f32 {
     result
 }
 
-/// Q5_0: `d`, the 32 high bits `qh` and 16 bytes of low nibbles. Element `j`
-/// (0..16) takes the low nibble of `qs[j]`, element `j + 16` the high nibble;
-/// bit `i` of `qh` is the fifth bit of element `i`. The quant is `(0..32) - 16`.
+/// Q5_0: `d`, the 32 high bits `qh` and 16 bytes of low nibbles. Element `j` (0..16) takes the low
+/// nibble of `qs[j]`, element `j + 16` the high nibble. Bit `i` of `qh` is the fifth bit of element
+/// `i`. The quant is `(0..32) - 16`.
 ///
 /// The product is `q * d` in that order, as the oracle writes `x0 * d`: with
 /// `d = +0.0` and `q = -16` the result is `-0.0`, and the order fixes the sign
@@ -122,11 +120,10 @@ fn q5_0(b: &[u8], y: &mut [f32]) {
     }
 }
 
-/// Q4_0: `d`, then 16 code bytes. Value `i` (0..32) is the `i / 16` nibble
-/// (low first) of code byte `i % 16`; the quant is `(0..16) - 8`, and the
-/// product is `q * d` in that order, matching the ggml reference
-/// `dequantize_row_q4_0` (`x0*d`). Each value's address comes from its
-/// index; no ggml loop nest is transcribed.
+/// Q4_0: `d`, then 16 code bytes. Value `i` (0..32) is the `i / 16` nibble (low first) of code byte
+/// `i % 16`. The quant is `(0..16) - 8`, and the product is `q * d` in that order, matching the
+/// ggml reference `dequantize_row_q4_0` (`x0*d`). Each value's address comes from its index. The
+/// decoder transcribes no ggml loop nest.
 fn q4_0(b: &[u8], y: &mut [f32]) {
     let d = rd_f16(b, 0);
     for (i, out) in y.iter_mut().enumerate() {
@@ -139,7 +136,7 @@ fn q4_0(b: &[u8], y: &mut [f32]) {
 /// its 12 packed scale bytes `q` (the block's bytes 4..16).
 ///
 /// The engine's one Rust statement of the layout: the expert CPU kernels and the CUDA tests'
-/// references call it, and `resident/k4_scales.cuh` is its form on the device.
+/// references call it. `resident/k4_scales.cuh` is its form on the device.
 pub(crate) fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     if j < 4 {
         (q[j] & 63, q[j + 4] & 63)
@@ -151,18 +148,16 @@ pub(crate) fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
     }
 }
 
-/// Q3_K, decoded per value index from the published block layout; no ggml
-/// loop nest or register shuffle is transcribed. The 110-byte block is 32
-/// `hmask` bytes at +0, 64 `qs` bytes at +32, 12 packed 6-bit sub-scale
-/// bytes at +96, and the f16 super-scale `d` LAST at +108.
+/// Q3_K, decoded per value index from the published block layout. The decoder transcribes no ggml
+/// loop nest or register shuffle. The 110-byte block is 32 `hmask` bytes at +0, 64 `qs` bytes at
+/// +32, and 12 packed 6-bit sub-scale bytes at +96. The f16 super-scale `d` is LAST at +108.
 ///
-/// Value `i` (0..256): `half = i / 128`, lane `j = (i % 128) / 32`, `r =
-/// i % 32`. Its code is bit pair `2 * j` of `qs[32 * half + r]`; its hmask
-/// bit is `1 << (4 * half + j)` of `hmask[r]` (set subtracts 0, clear 4).
-/// Sub-scale `s = 8 * half + 2 * j + r / 16` unpacks as column `s % 4`, row
-/// `s / 4` of the packed layout: the `s / 8` nibble of code byte
-/// `ks[(s % 4 + s / 4 * 4) % 8]` in the low four bits, the top two bits
-/// `2 * (s / 4)` of `ks[8 + s % 4]`. The value is `(d * (scale - 32)) * q`.
+/// Value `i` (0..256): `half = i / 128`, lane `j = (i % 128) / 32`, `r = i % 32`. Its code is bit
+/// pair `2 * j` of `qs[32 * half + r]`. Its hmask bit is `1 << (4 * half + j)` of `hmask[r]` (set
+/// subtracts 0, clear 4). Sub-scale `s = 8 * half + 2 * j + r / 16` unpacks as column `s % 4`, row
+/// `s / 4` of the packed layout: the `s / 8` nibble of code byte `ks[(s % 4 + s / 4 * 4) % 8]` in
+/// the low four bits, the top two bits `2 * (s / 4)` of `ks[8 + s % 4]`. The value is
+/// `(d * (scale - 32)) * q`.
 fn q3_k(b: &[u8], y: &mut [f32]) {
     let d = rd_f16(b, 108);
     let hm = &b[0..32];
@@ -403,11 +398,10 @@ fn iq4_xs(b: &[u8], y: &mut [f32]) {
 const IQ1_DELTA: f32 = 0.125;
 
 /// Q2_K: 84 bytes, 16 scale bytes (the low nibble scales the group, the high nibble is its
-/// minimum), 64 code bytes of 2-bit codes, then the f16 `d` at +80 and f16 `dmin` at +82.
-/// Value `i` (0..256): `half = i / 128`, `j = (i % 128) / 32`, `l = i % 32`; its code is bit
-/// pair `2 * j` of `qs[32 * half + l]`, its group is `scales[8 * half + 2 * j + l / 16]`, and
-/// the value is `d * (scale & 15) * code - dmin * (scale >> 4)` (the product rounded before
-/// the subtraction).
+/// minimum), and 64 code bytes of 2-bit codes. Then come the f16 `d` at +80 and f16 `dmin` at +82.
+/// Value `i` (0..256): `half = i / 128`, `j = (i % 128) / 32`, `l = i % 32`. Its code is bit pair
+/// `2 * j` of `qs[32 * half + l]`, its group is `scales[8 * half + 2 * j + l / 16]`, and the value
+/// is `d * (scale & 15) * code - dmin * (scale >> 4)` (the product rounded before the subtraction).
 fn q2_k(b: &[u8], y: &mut [f32]) {
     let d = rd_f16(b, 80);
     let dmin = rd_f16(b, 82);
@@ -421,10 +415,10 @@ fn q2_k(b: &[u8], y: &mut [f32]) {
     }
 }
 
-/// IQ1_S: 50 bytes, f16 `d`, 32 low grid-index bytes, and eight u16 `qh` words, one per
-/// 32-value sub-block. Sub-block `ib` has four groups of eight; group `l` takes grid index
-/// `qs[4 * ib + l] | ((qh >> 3l) & 7) << 8`; bits 12..15 of `qh` are the 3-bit scale (the
-/// scale is `2 * s + 1`) and the sign of the shift (bit 15 set gives `-delta`).
+/// IQ1_S: 50 bytes, f16 `d`, 32 low grid-index bytes, and eight u16 `qh` words, one per 32-value
+/// sub-block. Sub-block `ib` has four groups of eight. Group `l` takes grid index
+/// `qs[4 * ib + l] | ((qh >> 3l) & 7) << 8`. Bits 12..15 of `qh` are the 3-bit scale (the scale is
+/// `2 * s + 1`) and the sign of the shift (bit 15 set gives `-delta`).
 fn iq1_s(b: &[u8], y: &mut [f32]) {
     let d = rd_f16(b, 0);
     for ib in 0..8 {
@@ -445,13 +439,13 @@ fn iq1_s(b: &[u8], y: &mut [f32]) {
     }
 }
 
-/// IQ1_M: 56 bytes (no scale field up front), 32 low grid-index bytes, 16 `qh` bytes (two per sub-block: the low three
-/// bits of each nibble are the high index bits of one group, bit 3 of the nibble the sign of
-/// its shift) and four u16 scale words at +48. The f16 super scale has no field of its own:
-/// the top four bits of the four scale words, in order, are its bits 0..3, 4..7, 8..11 and
-/// 12..15. Each word holds four 3-bit sub-block scales (`2 * s + 1`) in its low 12 bits:
-/// sub-block `ib` reads word `ib / 2`, shifts `6 * (ib % 2)` (groups 0 and 1) and
-/// `6 * (ib % 2) + 3` (groups 2 and 3).
+/// IQ1_M: 56 bytes (no scale field up front), 32 low grid-index bytes and 16 `qh` bytes. Each
+/// sub-block has two of them: the low three bits of each nibble are the high index bits of one
+/// group. Bit 3 of the nibble is the sign of its shift. Four u16 scale words sit at +48. The f16
+/// super scale has no field of its own. The top four bits of the four scale words, in order, are
+/// the super scale's bits 0..3, 4..7, 8..11 and 12..15. Each word holds four 3-bit sub-block scales
+/// (`2 * s + 1`) in its low 12 bits: sub-block `ib` reads word `ib / 2`, shifts `6 * (ib % 2)`
+/// (groups 0 and 1) and `6 * (ib % 2) + 3` (groups 2 and 3).
 fn iq1_m(b: &[u8], y: &mut [f32]) {
     let sc: [u16; 4] = std::array::from_fn(|i| rd_u16(b, 48 + 2 * i));
     let d_bits =
@@ -513,8 +507,8 @@ fn nvfp4(b: &[u8], y: &mut [f32]) {
 
 type Decoder = fn(&[u8], &mut [f32]);
 
-/// Checks the type first, then the source length. Returns the decoder, the
-/// block size in bytes, the block size in values, and the number of values.
+/// Validates the type first, then the source length. Returns the decoder, the block size in bytes,
+/// the block size in values, and the number of values.
 fn plan(ty: GgufType, src_len: usize) -> Result<(Decoder, usize, usize, usize), EngError> {
     let decode: Decoder = match ty {
         GgufType::Q20 => q2_0,
@@ -558,7 +552,7 @@ fn plan(ty: GgufType, src_len: usize) -> Result<(Decoder, usize, usize, usize), 
     Ok((decode, block_bytes, block_elems, values))
 }
 
-/// Checks whether `ty` is present in the shared GGUF dequantization table.
+/// Tests whether `ty` is present in the shared GGUF dequantization table.
 pub fn check_dequantizable(ty: GgufType) -> Result<(), EngError> {
     plan(ty, ty.block_bytes() as usize).map(drop)
 }
@@ -610,10 +604,9 @@ pub(crate) fn project_f32_rows(src: &[u8], x: &[f32], rows: usize) -> Result<Vec
         .collect())
 }
 
-/// Decodes one NVFP4 expert and applies its little-endian F32 tensor scale.
-/// Each source expert has exactly `dst.len()` values. The scale count defines
-/// the expert count. No weight copy is allocated; on numeric error `dst` may
-/// already have been written.
+/// Decodes one NVFP4 expert and applies its little-endian F32 tensor scale. Each source expert has
+/// exactly `dst.len()` values. The scale count defines the expert count. The function allocates no
+/// weight copy. On numeric error the function may already have written to `dst`.
 pub fn dequantize_nvfp4_expert_into(
     src: &[u8],
     expert_scales: &[u8],
@@ -656,9 +649,9 @@ pub fn dequantize_nvfp4_expert_into(
     Ok(())
 }
 
-/// Re-layouts GGUF NVFP4 blocks into ModelOpt adjacent-nibble data and E4M3FN scales.
-/// Tensor multipliers remain separate. Unsigned scale 0xff decodes to 480,
-/// which E4M3FN cannot represent; refuse it before writing either output.
+/// Re-layouts GGUF NVFP4 blocks into ModelOpt adjacent-nibble data and E4M3FN scales. Tensor
+/// multipliers remain separate. Unsigned scale 0xff decodes to 480, which E4M3FN cannot represent.
+/// Refuse it before writing either output.
 pub fn repack_nvfp4_into(
     src: &[u8],
     packed: &mut [u8],
@@ -703,8 +696,8 @@ pub fn dequantize(ty: GgufType, src: &[u8]) -> Result<Vec<f32>, EngError> {
     Ok(out)
 }
 
-/// The F32 bytes (little endian) of a tensor stored as `ty`: how a small F16 or BF16 vector
-/// reaches a device buffer that every kernel reads as F32.
+/// The F32 bytes (little endian) of a tensor stored as `ty`. These bytes are how a small F16
+/// or BF16 vector reaches a device buffer that every kernel reads as F32.
 pub fn widen_to_f32_bytes(ty: GgufType, src: &[u8]) -> Result<Vec<u8>, EngError> {
     Ok(dequantize(ty, src)?
         .into_iter()
