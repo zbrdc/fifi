@@ -27,7 +27,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "the chunk form (gdn_scan_seq_chunk_form) waits for its production caller"
+        reason = "the chunk-geometry helpers (CpfDnGeometry, CpfDnChunkBytes, cpf_dn_chunk_bytes) wait for their production caller"
     )
 )]
 
