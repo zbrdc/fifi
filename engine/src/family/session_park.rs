@@ -2023,6 +2023,8 @@ impl SessionParkConfig {
             session_park,
             park_mode: Some(mode),
             semantic_anchors,
+            // TODO(park-raw-constructor-switch): read the switch here once a caller builds a
+            // store without the environment constructor.
             pressure_demote: true,
             max_entries,
             max_anchors_per_lineage: DEFAULT_MAX_ANCHORS_PER_LINEAGE,
@@ -10583,21 +10585,31 @@ impl SessionParkStore {
         .map(|(store, _)| store)
     }
 
-    /// Refuses a store for a packed KV pair. The block layout serves F16 and Int8G32 only. A
-    /// packed pair is therefore refused at load, with a diagnostic that names the conflict,
-    /// instead of a refusal at pressure time.
+    /// Refuses a store for a KV format its block layout cannot hold. The layout serves F16 and
+    /// Int8G32 only. A packed format is therefore refused at load, with a diagnostic that names
+    /// the conflict, instead of a refusal at pressure time.
     fn refuse_packed_kv(state: &State) -> Result<(), EngError> {
         for slot in 0..state.attention_slots() {
             let spec = state.visit_spec(slot)?;
-            for fmt in [Some(spec.k_format), spec.v_format].into_iter().flatten() {
-                if !fmt.is_float() && fmt != crate::family::step::layout::KV_INT8_G32 {
-                    return Err(bad_request(format!(
-                        "session parking does not support the packed KV format {fmt:?}; set FIFI_HONEYCOMB_SESSION_PARK=0 and FIFI_HONEYCOMB_PRESSURE_DEMOTE=0"
-                    )));
-                }
-            }
+            Self::refuse_packed_kv_formats(
+                [Some(spec.k_format), spec.v_format].into_iter().flatten(),
+            )?;
         }
         Ok(())
+    }
+
+    /// Refuses the first format in `formats` that is neither floating point nor `Int8G32`.
+    fn refuse_packed_kv_formats(
+        mut formats: impl Iterator<Item = crate::family::kv_format::KvFormat>,
+    ) -> Result<(), EngError> {
+        let packed =
+            formats.find(|fmt| !fmt.is_float() && *fmt != crate::family::step::layout::KV_INT8_G32);
+        match packed {
+            Some(fmt) => Err(bad_request(format!(
+                "session parking does not support the packed KV format {fmt:?}; set FIFI_HONEYCOMB_SESSION_PARK=0 and FIFI_HONEYCOMB_PRESSURE_DEMOTE=0"
+            ))),
+            None => Ok(()),
+        }
     }
 
     /// Opens a [`SessionParkStore`] from a GGUF-backed [`State`] using `default_mode` when
@@ -10618,9 +10630,6 @@ impl SessionParkStore {
         let host_budget = honeycomb_host_budget_bytes();
         let admitted_default = admit_default_park_mode_for_host(default_mode, host_budget);
         let mut cfg = SessionParkConfig::from_env_with_options(admitted_default, true)?;
-        if cfg.active() {
-            Self::refuse_packed_kv(state)?;
-        }
         if !cfg.any_armed() {
             if !cfg.pressure_demote {
                 return Ok((None, None));
@@ -10635,6 +10644,8 @@ impl SessionParkStore {
                 host_budget,
             );
         }
+        // A store is about to be built, so a format its blocks cannot hold fails startup here.
+        Self::refuse_packed_kv(state)?;
         apply_elastic_host_park_budget(&mut cfg, host_budget)?;
         let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
         let shared = cfg.apply_kv_cache_nvme_default(nvme_raw.as_deref(), kv_cache, true)?;
@@ -10670,6 +10681,9 @@ impl SessionParkStore {
         host_budget: Option<u64>,
     ) -> Result<OpenedSessionPark, EngError> {
         let prepared = (|| -> Result<(), EngError> {
+            // This store is an admission aid, so a format its blocks cannot hold disables
+            // demotion and leaves admission as it was.
+            Self::refuse_packed_kv(state)?;
             apply_elastic_host_park_budget(&mut cfg, host_budget)?;
             // Only an explicit directory opens the disk tier. An unset one would derive a spill
             // directory from the KV disk cache and create it at startup for every server.
@@ -15107,9 +15121,34 @@ mod tests {
         cfg.validate_demotion_only()
             .expect("the default budgets serve a demotion-only store");
         cfg.park_budget_bytes = 0;
+        let err = cfg
+            .validate_demotion_only()
+            .expect_err("a demotion-only store without a host budget is not built");
         assert!(
-            cfg.validate_demotion_only().is_err(),
-            "a demotion-only store without a host budget must not open"
+            err.describe().contains("PARK_BUDGET_MIB"),
+            "{}",
+            err.describe()
+        );
+    }
+
+    #[test]
+    fn a_park_store_refuses_a_kv_format_its_blocks_cannot_hold() {
+        use crate::family::kv_format::{KvFormat, KvPlanePair, KvTransformMeta};
+        let uniform = |format| KvPlanePair::uniform(format, KvTransformMeta::NONE);
+        let planes = |pair: KvPlanePair| [Some(pair.k), Some(pair.v)].into_iter().flatten();
+        for format in [KvFormat::F16, KvFormat::INT8_G32] {
+            assert!(
+                SessionParkStore::refuse_packed_kv_formats(planes(uniform(format))).is_ok(),
+                "{format:?} is a format the park blocks hold"
+            );
+        }
+        let packed = KvPlanePair::parse_spec("k8v4_sym").expect("packed pair");
+        let err = SessionParkStore::refuse_packed_kv_formats(planes(packed))
+            .expect_err("no park block holds a packed plane");
+        assert!(
+            err.describe().contains("packed KV format"),
+            "{}",
+            err.describe()
         );
     }
 
