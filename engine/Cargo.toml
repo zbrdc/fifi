@@ -30,6 +30,9 @@ ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
 # `env-filter`, so the line format and the level parse are the engine's own.
 tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "std"] }
+# Vulkan bindings for the `native-vulkan` tree (`kernels::vulkan`). The loader opens at run time,
+# so a build without the feature links nothing.
+ash = { version = "=0.38.0", optional = true }
 
 [dev-dependencies]
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
@@ -47,6 +50,7 @@ native-ane = []
 native-cuda = ["dep:libc"]
 native-mlx = ["dep:mlx-sys"]
 native-metal = []
+native-vulkan = ["dep:ash"]
 native-fault-qualification = ["native-mlx"]
 cuda-fault-qualification = ["native-cuda"]
 cuda-q8-reference = ["native-cuda"]

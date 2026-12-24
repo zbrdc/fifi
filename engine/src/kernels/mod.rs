@@ -130,6 +130,12 @@ pub(crate) mod ane;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) mod metal;
 
+// The Vulkan tree is gated on the feature alone. Its context runs on every host with a Vulkan
+// loader, software rasterizers included, so a target gate would hide it from the tools that
+// analyze this repository on Linux.
+#[cfg(feature = "native-vulkan")]
+pub mod vulkan;
+
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 pub use mlx::{
     BoundedIndices, GatedDeltaOutput, HostPages, MemoryStats, MlxKernels, PackedPages, PageRange,
