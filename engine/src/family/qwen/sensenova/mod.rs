@@ -16,6 +16,7 @@
 //! `qwen35.cpp`, `delta-net-base.cpp`, `ggml` rope/YaRN).
 
 pub(crate) mod cuda;
+pub(crate) mod decision;
 pub(crate) mod serve;
 pub(crate) mod step;
 #[cfg(test)]

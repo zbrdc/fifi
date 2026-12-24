@@ -137,6 +137,11 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
             .and_then(|action| crate::capability::cli::run(&action))
             .map_err(StartupError);
     }
+    // A SenseNova-Decision request is one-shot: no listener, no generation.
+    if args.first().map(String::as_str) == Some("decision") {
+        return sensenova::decision::run(&args[1..])
+            .map_err(|error| StartupError(error.describe()));
+    }
     // Validate opt-in NVML telemetry flag early before model loading or port binding.
     let _ =
         super::nvml::read_nvml_telemetry_env().map_err(|error| StartupError(error.describe()))?;
