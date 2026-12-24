@@ -621,6 +621,9 @@ impl<'a> LoopStep<'a> {
         Self::step_kv_request_from_raw(raw.as_deref())
     }
 
+    /// Only the test helpers plan with it. Production callers use `planned_spec`, which carries
+    /// the resolved pair.
+    #[cfg(test)]
     pub(crate) fn q8_kv(ctx: Option<&CudaContext>, model: &Model) -> Result<bool, EngError> {
         let resolution = Self::kv_precision_resolution(ctx, model, Self::env_step_kv_request()?)?;
         Ok(Self::q8_from_resolution(&resolution))

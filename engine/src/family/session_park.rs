@@ -15131,6 +15131,8 @@ mod tests {
         );
     }
 
+    // The store's format refusal lives in the CUDA-only impl block.
+    #[cfg(feature = "native-cuda")]
     #[test]
     fn a_park_store_refuses_a_kv_format_its_blocks_cannot_hold() {
         use crate::family::kv_format::{KvFormat, KvPlanePair, KvTransformMeta};

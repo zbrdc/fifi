@@ -2101,7 +2101,10 @@ mod tests {
             let rung = cfg.target_rung(populated);
             assert!(rung >= prev, "rung went backwards at {populated}");
             assert!(rung >= populated, "rung below populated at {populated}");
-            assert!(rung <= 262_144 && rung % 128 == 0, "bad rung {rung}");
+            assert!(
+                rung <= 262_144 && rung.is_multiple_of(128),
+                "bad rung {rung}"
+            );
             prev = rung;
         }
     }

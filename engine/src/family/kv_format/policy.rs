@@ -919,7 +919,7 @@ pub(crate) fn step_kv_resolution(
                 pair,
                 shape,
                 device,
-                &bytes_per_position,
+                bytes_per_position,
             )?);
             KvPrecisionPolicy::explicit_pinned(pair)
         }
