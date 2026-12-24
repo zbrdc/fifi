@@ -923,7 +923,7 @@ impl GgufTextWeights {
             return Ok(None);
         };
         // Leave the normal device reserve intact even during lazy admission.
-        if ctx.memory_info()?.free.saturating_sub(bytes.len()) < 256 * 1024 * 1024 {
+        if !crate::family::step::tail::embedding_fits(ctx, bytes.len() as u64, 0)? {
             return Ok(None);
         }
         let shape = (t.kind, t.rows, t.columns);

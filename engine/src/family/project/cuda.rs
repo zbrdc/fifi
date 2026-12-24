@@ -352,7 +352,10 @@ impl CudaWeights {
             let v = f(i, f32::from_le_bytes(*chunk))?;
             *chunk = v.to_le_bytes();
         }
-        *buffer = ctx.upload(&bytes)?;
+        // The load keeps the same byte count. Retire the extra credit only
+        // after replacing (and freeing) the old buffer, never before upload.
+        let replacement = ctx.upload_dense(&bytes)?;
+        *buffer = replacement.buffer;
         Ok(())
     }
 

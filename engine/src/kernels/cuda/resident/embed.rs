@@ -37,7 +37,7 @@ use crate::kernels::cuda::native::resident::matvec_gguf::{EmbedGgufRaw, embed_gg
 use crate::kernels::cuda::native::{TileVec, Tiled, TiledType};
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::cuda::{
-    CudaContext, DeviceBuffer, DeviceRange, DeviceStream, NativeWeight, TiledWeight,
+    ArenaBacking, CudaContext, DeviceRange, DeviceStream, NativeWeight, TiledWeight,
 };
 use crate::weights::GgufType;
 
@@ -382,7 +382,7 @@ mod tests;
 pub(crate) enum EmbedTable {
     Native(NativeWeight),
     Dense {
-        table: DeviceBuffer,
+        table: ArenaBacking,
         ty: DenseEmbed,
         rows: usize,
         k: usize,
@@ -412,7 +412,7 @@ impl EmbedTable {
         bytes: &[u8],
     ) -> Result<Self, EngError> {
         if let Some(ty) = Self::dense(kind) {
-            let table = ctx.upload(bytes)?;
+            let table = ctx.upload_dense(bytes)?;
             return Ok(Self::Dense { table, ty, rows, k });
         }
         ctx.upload_matrix_bytes(name, kind, k, rows, bytes)
@@ -441,7 +441,7 @@ impl EmbedTable {
             Self::Dense { table, ty, rows, k } => ctx.embed_dense(
                 stream,
                 EmbedDenseCall {
-                    table: table.range(0, rows * k * ty.width())?,
+                    table: table.buffer.range(0, rows * k * ty.width())?,
                     ty: *ty,
                     n_rows: *rows,
                     k: *k,

@@ -15,7 +15,9 @@
 //! after terminal failure. Admission behaviour is the tiled path's.
 
 use crate::EngError;
-use crate::family::mem::resource_ledger::{ResourceLedgerVmmHooks, worker_set::WorkerBacking};
+use crate::family::mem::resource_ledger::{
+    ResourceCategory, ResourceLedger, ResourceLedgerVmmHooks, worker_set::WorkerBacking,
+};
 use crate::kernels::cuda::native;
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::vmm_core::{VmmBackingLease, VmmChunkState};
@@ -100,6 +102,8 @@ impl UploadRing {
 /// decode matvec, and the native `embed` read it. The tiled readers refuse it with a typed error.
 pub(crate) struct NativeWeight {
     buffer: DeviceBuffer,
+    // Drop after the buffer. Planned, mapped and VMM weights have their own owners.
+    _funding: Option<Box<WorkerBacking>>,
     quant: QuantType,
     k: usize,
     n_rows: usize,
@@ -494,6 +498,37 @@ impl CudaContext {
         Ok(())
     }
 
+    /// A standalone dense matrix has no enclosing load plan. Reserve the
+    /// destination before the first read, and keep the credit on the weight.
+    pub(crate) fn upload_matrix(
+        &self,
+        tensor: QuantTensor<'_>,
+        read: BlockReader<'_>,
+    ) -> Result<NativeWeight, EngError> {
+        self.ensure_usable()?;
+        let quant = checked_native(tensor)?;
+        let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(self))?;
+        let mut credit = self.fixed_credit(
+            ResourceCategory::DenseWeights,
+            tensor.source_len,
+            worker.as_ref(),
+        )?;
+        let mut upload = || self.upload_native_blocks(tensor, quant, super::CHUNK_LIMIT, read);
+        let mut weight = if let Some(ledger) = worker {
+            let rows = tensor.n_rows;
+            let slot = Self::native_slot_bytes(rows, tensor.source_len / rows, super::CHUNK_LIMIT);
+            let slots = WorkerBacking::upload_slots(&ledger, slot)?;
+            self.with_worker_upload(slots, slot, upload)?.0
+        } else {
+            upload()?
+        };
+        if let Some(charge) = &mut credit {
+            charge.commit(weight.buffer.physical_device_bytes() as u64)?;
+        }
+        weight._funding = credit.map(Box::new);
+        Ok(weight)
+    }
+
     pub(crate) fn upload_matrix_bytes(
         &self,
         name: &str,
@@ -509,13 +544,21 @@ impl CudaContext {
             n_rows,
             source_len: bytes.len(),
         };
-        self.upload_native(tensor, super::CHUNK_LIMIT, &mut |at, dst| {
+        self.upload_matrix(tensor, &mut |at, dst| {
             let chunk = bytes.get(at..at + dst.len()).ok_or_else(|| {
                 EngError::BadRequest(format!("a chunk of {name} escapes the tensor"))
             })?;
             dst.copy_from_slice(chunk);
             Ok(())
         })
+    }
+
+    /// Unplanned raw weights and temporary replacements share the same budget.
+    pub(crate) fn upload_dense(&self, bytes: &[u8]) -> Result<super::ArenaBacking, EngError> {
+        let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(self))?;
+        let credit =
+            self.fixed_credit(ResourceCategory::DenseWeights, bytes.len(), worker.as_ref())?;
+        super::ArenaBacking::materialize(credit, || self.upload(bytes))
     }
 
     /// Reads a tensor of any type with a native kernel (`QuantType::from_gguf`) through `read`
@@ -695,6 +738,7 @@ impl NativeWeight {
         }
         Ok(Self {
             buffer,
+            _funding: None,
             quant,
             k,
             n_rows,

@@ -212,16 +212,24 @@ impl CudaContext {
     }
 
     pub(super) fn workspace_credit(&self, bytes: usize) -> Result<Option<WorkerBacking>, EngError> {
-        let category = ResourceCategory::ExecutionWorkspace;
-        if let Some(ledger) = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(self))? {
-            self.ensure_uncaptured("workspace allocation")?;
+        let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(self))?;
+        self.fixed_credit(ResourceCategory::ExecutionWorkspace, bytes, worker.as_ref())
+    }
+
+    pub(super) fn fixed_credit(
+        &self,
+        category: ResourceCategory,
+        bytes: usize,
+        worker: Option<&std::sync::Arc<ResourceLedger>>,
+    ) -> Result<Option<WorkerBacking>, EngError> {
+        self.ensure_uncaptured("fixed backing allocation")?;
+        if let Some(ledger) = worker {
             self.require_uncached_backing()?;
-            return WorkerBacking::device(&ledger, category, bytes as u64).map(Some);
+            return WorkerBacking::device(ledger, category, bytes as u64).map(Some);
         }
         let Some(ledger) = self.backing_ledger()? else {
             return Ok(None);
         };
-        self.ensure_uncaptured("workspace allocation")?;
         self.require_uncached_backing()?;
         let admission = VmmAdmission {
             ledger,

@@ -281,6 +281,69 @@ fn projection_credit_rolls_back_without_displacing_live_backing() {
 }
 
 #[test]
+fn direct_matrix_and_embedding_refuse_before_read_or_allocation() {
+    use crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice;
+    use crate::kernels::cuda::resident::embed::EmbedTable;
+    use std::sync::atomic::AtomicUsize;
+    static SLOTS: AtomicUsize = AtomicUsize::new(0);
+    let ctx = pending_context("test:direct", &SLOTS);
+    let (ledger, _loaded) = bind_dense(&ctx, 32);
+    let q = QuantTensor {
+        name: "table",
+        ty: GgufType::Q80,
+        k: 32,
+        n_rows: 1,
+        source_len: 34,
+    };
+    assert!(!crate::family::step::tail::embedding_fits(&ctx, 34, 0).unwrap());
+    let result = ctx.upload_matrix(q, &mut |_, _| panic!("read before admission"));
+    assert!(matches!(result, Err(EngError::MemoryPlan(_))));
+    for (kind, len) in [(GgufType::Q80, 34), (GgufType::F32, 128)] {
+        let table = EmbedTable::upload(&ctx, q.name, (kind, 1, q.k), &vec![0; len]);
+        assert!(matches!(table, Err(EngError::MemoryPlan(_))));
+    }
+    assert_eq!(ctx.successful_allocations(), 0);
+    assert_eq!(ledger.domain_headroom(DiscreteDevice), 32);
+}
+
+#[test]
+fn direct_tables_keep_one_charge_through_last_reader_and_failed_upload() {
+    use crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice;
+    use crate::kernels::cuda::resident::embed::EmbedTable;
+    if !device_present("direct_tables_keep_one_charge_through_last_reader_and_failed_upload") {
+        return;
+    }
+    let ctx = CudaContext::with_workspace(small_caps()).unwrap();
+    let (ledger, _loaded) = bind_dense(&ctx, 256);
+    let dense = || {
+        ledger
+            .snapshot()
+            .category(DiscreteDevice, ResourceCategory::DenseWeights)
+            .backed_bytes
+    };
+    let baseline = dense();
+    let q = QuantTensor {
+        name: "table",
+        ty: GgufType::Q80,
+        k: 32,
+        n_rows: 1,
+        source_len: 34,
+    };
+    let err = ctx.upload_matrix(q, &mut |_, _| Err(EngError::Checkpoint("read".into())));
+    assert!(matches!(err, Err(EngError::Checkpoint(_))));
+    assert_eq!(ledger.domain_headroom(DiscreteDevice), 256);
+    for (kind, len) in [(GgufType::Q80, 34), (GgufType::F32, 128)] {
+        let table =
+            Rc::new(EmbedTable::upload(&ctx, q.name, (kind, 1, q.k), &vec![0; len]).unwrap());
+        let reader = Rc::clone(&table);
+        drop(table);
+        assert_eq!(dense(), baseline + len as u64);
+        drop(reader);
+        assert_eq!(dense(), baseline);
+    }
+}
+
+#[test]
 fn dense_projection_grows_only_with_full_replacement_credit() {
     use crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice;
     if !device_present("dense_projection_grows_only_with_full_replacement_credit") {

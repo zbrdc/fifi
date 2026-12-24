@@ -28,6 +28,25 @@ use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream}
 use crate::tokenizer::lazy_grammar::LogitBitmask;
 use crate::weights::GgufWeights;
 
+/// Preserve the optional host gather for small physical margin or live device
+/// grant. The upload still reserves atomically.
+pub(crate) fn embedding_fits(ctx: &CudaContext, bytes: u64, extra: u64) -> Result<bool, EngError> {
+    use crate::family::mem::ResourceLedger;
+    let Some(reserve) = DEVICE.embedding_table_reserve.checked_add(extra) else {
+        return Ok(false);
+    };
+    let ledger = match ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(ctx))? {
+        Some(worker) => Some(worker),
+        None => ctx.backing_ledger()?,
+    };
+    if ledger.is_some_and(|l| l.domain_headroom(l.canonical_device_domain()) < bytes) {
+        return Ok(false);
+    }
+    Ok((ctx.memory_info()?.free as u64)
+        .checked_sub(bytes)
+        .is_some_and(|left| left >= reserve))
+}
+
 /// The tensor `name` of `file` as an embedding table of `rows` by `k` on the device. Returned
 /// where a device gather reads its stored type and the device has the room. `None` leaves the
 /// gather to the host.
@@ -56,11 +75,7 @@ pub(crate) fn device_table_with_reserve(
         return Ok(None);
     };
     let (kind, len_u64) = (tensor.ggml_type(), tensor.byte_len());
-    let Some(reserve) = DEVICE.embedding_table_reserve.checked_add(extra_reserve) else {
-        return Ok(None);
-    };
-    let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
-    if !EmbedTable::gathers(kind) || free.checked_sub(len_u64).is_none_or(|left| left < reserve) {
+    if !EmbedTable::gathers(kind) || !embedding_fits(ctx, len_u64, extra_reserve)? {
         return Ok(None);
     }
     let Ok(len) = usize::try_from(len_u64) else {
