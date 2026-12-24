@@ -2,9 +2,9 @@
 //!
 //! Every operation is applied to the production [`DiskLedger`] and to an
 //! independent arithmetic model. After each operation the campaign compares the
-//! ledger snapshot with the model, so a lost reservation, a double settlement, a
-//! premature release or a stale orphan count fails immediately. The campaign
-//! uses rotating seeds and emits a structured [`PropertyRun`] receipt.
+//! ledger snapshot with the model. A lost reservation, a double settlement, a
+//! premature release or a stale orphan count therefore fails immediately. The
+//! campaign uses rotating seeds and emits a structured [`PropertyRun`] receipt.
 
 use std::cell::Cell;
 use std::collections::HashSet;

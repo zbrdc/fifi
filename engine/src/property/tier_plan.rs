@@ -1,9 +1,10 @@
 //! Property campaign for the pure tier planner (`plan_vram` and joint tier fitting).
 //!
-//! The reference model recomputes the split by maximality loops (largest KV position count
-//! whose bytes fit beside the minimum bank, then largest whole-slot bank that fits beside the
-//! chosen KV bytes) instead of reusing the production division arithmetic. Structural budget
-//! invariants are checked independently of the reference plan.
+//! The reference model recomputes the split by maximality loops instead of reusing the
+//! production division arithmetic. The loops pick the largest KV position count whose bytes
+//! fit beside the minimum bank. Then they pick the largest whole-slot bank that fits beside
+//! the chosen KV bytes. Structural budget invariants are checked independently of the
+//! reference plan.
 
 use std::cell::RefCell;
 

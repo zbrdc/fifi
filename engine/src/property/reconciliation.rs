@@ -1,11 +1,12 @@
 //! Generated sequences over the reconciliation authorities.
 //!
-//! The campaign drives the production handles a reclamation depends on: the ledger's admission,
-//! the parent grant's category commitments and reservation version, the worker's accounting slot,
-//! and once-only settlement of an observation sequence. After every operation the production
-//! state is compared with an independent reference model. The per-category release bound itself
-//! stays covered by the residency production-caller demonstration; this campaign covers who may
-//! state what, versioning, ownership, cancellation, admission conservation and idempotence.
+//! The campaign drives the production handles a reclamation depends on. These are the ledger's
+//! admission, the parent grant's category commitments and reservation version, the worker's
+//! accounting slot, and the once-only settlement of an observation sequence. After every
+//! operation the production state is compared with an independent reference model. The
+//! per-category release bound itself stays covered by the residency production-caller
+//! demonstration. This campaign covers who may state what, versioning, ownership, cancellation,
+//! admission conservation and idempotence.
 
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;

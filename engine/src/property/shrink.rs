@@ -8,9 +8,10 @@ pub(crate) struct ShrinkResult<T> {
     pub attempts: usize,
 }
 
-/// Returns a 1-minimal subsequence for which `still_fails` remains true, or the input when
-/// it does not fail. Each candidate is replayed on a fresh model, so the predicate must be
-/// deterministic and side-effect free outside its own model.
+/// Returns a 1-minimal subsequence for which `still_fails` remains true. For an input that
+/// does not fail, the result is the input itself. Each candidate is replayed on a fresh
+/// model, so the predicate must be deterministic and side-effect free outside its own
+/// model.
 pub(crate) fn ddmin<T: Clone>(
     input: &[T],
     mut still_fails: impl FnMut(&[T]) -> bool,

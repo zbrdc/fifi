@@ -1,6 +1,6 @@
 //! Stateful property campaign for [`ResourceLedger`].
 //!
-//! The reference model is intentionally independent of the ledger's slot layout: it tracks
+//! The reference model is intentionally independent of the ledger's slot layout. It tracks
 //! per-category physical metrics and per-owner domain arrays, then compares both views after
 //! every operation. Failed admission and transfer operations must leave the entire snapshot
 //! untouched, which is checked by comparing `ResourceLedgerSnapshot` values directly.

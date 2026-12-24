@@ -1,29 +1,28 @@
-//! The fail-safe default-on environment switch shared by every default-on
-//! flag (tokenizer replay flags, the Flint family switches, the CPU Q8g
-//! kernel switches): an absent variable keeps the new default (on); once
-//! set, only the explicit enable words ("1"/"true"/"on", trimmed,
-//! case-folded) keep the feature on, and anything else — disable words,
-//! case games, whitespace, CRLF, typos, a value that is not UTF-8 — rolls
-//! back. A rollback can never silently fail.
+//! Every default-on flag (tokenizer replay flags, the Flint family switches,
+//! the CPU Q8g kernel switches) shares the fail-safe default-on environment
+//! switch. An absent variable keeps the new default (on). Once set, only the
+//! explicit enable words ("1"/"true"/"on", trimmed, case-folded) keep the
+//! feature on. Any other set value — disable words, case games, whitespace,
+//! CRLF, typos, a value that is not UTF-8 — rolls back. A rollback can never
+//! silently fail.
 
-/// The fail-safe default-on env switch shared by the tokenizer replay flags
-/// and the Flint family switches (`FIFI_FLINT_MLX_ASYNC_CHAIN`,
-/// `FIFI_FLINT_MLX_COALESCE_RESIDUAL`, `FIFI_FLINT_MLX_DECODE_ATTN`,
-/// `FIFI_FLINT_MLX_RING_VIEW`, `FIFI_FLINT_CUDA_ALLOC_CACHE`): an absent
-/// variable keeps the new default (on); once set, only the explicit enable
-/// words ("1"/"true"/"on", trimmed, case-folded) keep the feature on, and
-/// anything else — disable words, case games, whitespace, CRLF, typos, a
-/// value that is not UTF-8 — rolls back. A rollback can never silently
-/// fail.
+/// The tokenizer replay flags and the Flint family switches
+/// (`FIFI_FLINT_MLX_ASYNC_CHAIN`, `FIFI_FLINT_MLX_COALESCE_RESIDUAL`,
+/// `FIFI_FLINT_MLX_DECODE_ATTN`, `FIFI_FLINT_MLX_RING_VIEW`,
+/// `FIFI_FLINT_CUDA_ALLOC_CACHE`) share the fail-safe default-on env switch. An
+/// absent variable keeps the new default (on). Once set, only the explicit
+/// enable words ("1"/"true"/"on", trimmed, case-folded) keep the feature on.
+/// Any other set value — disable words, case games, whitespace, CRLF, typos, a
+/// value that is not UTF-8 — rolls back. A rollback can never silently fail.
 pub fn env_allows_default_on(name: &str) -> bool {
     env_result_allows_default_on(std::env::var(name))
 }
 
-/// The pure `Result`-shaped core of [`env_allows_default_on`]: absent keeps
-/// the default on; non-UTF-8 and any set value resolve through
-/// [`env_allows_value`]. Shared with switch helpers that receive an
-/// already-read env result (e.g. the ring-view flag) so the polarity match
-/// exists in exactly one place.
+/// The pure `Result`-shaped core of [`env_allows_default_on`] keeps the default
+/// on for an absent variable. Non-UTF-8 and any set value resolve through
+/// [`env_allows_value`]. Switch helpers that receive an already-read env result
+/// (e.g. the ring-view flag) share it. The polarity match therefore exists in
+/// exactly one place.
 pub fn env_result_allows_default_on(value: Result<String, std::env::VarError>) -> bool {
     match value {
         // Only a genuinely absent variable keeps the new default; a set
@@ -49,7 +48,7 @@ pub fn env_allows_value(value: Option<&str>) -> bool {
 /// Parses a recognized boolean configuration token (trimmed, ASCII case-insensitive).
 ///
 /// Accepts `"1"`, `"true"`, `"on"` -> `Some(true)`, and `"0"`, `"false"`, `"off"` (plus `"no"`
-/// when `accept_no` is true) -> `Some(false)`. Rejects `"yes"` and all other spellings (`None`).
+/// for a true `accept_no`) -> `Some(false)`. Rejects `"yes"` and all other spellings (`None`).
 pub fn parse_bool_word(raw: &str, accept_no: bool) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "on" => Some(true),
@@ -60,8 +59,8 @@ pub fn parse_bool_word(raw: &str, accept_no: bool) -> Option<bool> {
 }
 
 /// Resolves a tri-state boolean optimization switch through the capability hierarchy:
-/// 1. Non-empty environment override (`var_name`, parsed via [`parse_bool_word`]), returning a
-///    validation error naming `var_name` when an explicit value is unrecognized.
+/// 1. Non-empty environment override (`var_name`, parsed via [`parse_bool_word`]). An
+///    unrecognized explicit value gives a validation error that names `var_name`.
 /// 2. Optional config override (`config_override`).
 /// 3. Qualified automatic capability default (`qualified_default`).
 pub(crate) fn resolve_tri_state_override(
@@ -92,8 +91,8 @@ pub fn parse_bool_word_yes_no(raw: &str) -> Option<bool> {
     }
 }
 
-/// Converts a `std::env::var(name)` result into `Ok(None)` when absent, `Ok(Some(v))` when valid
-/// UTF-8, or a structured error naming `name` when non-UTF-8.
+/// Converts a `std::env::var(name)` result into `Ok(None)` for an absent variable, `Ok(Some(v))`
+/// for valid UTF-8, or a structured error naming `name` for non-UTF-8.
 pub fn read_env_opt(
     name: &str,
     value: Result<String, std::env::VarError>,
@@ -105,7 +104,8 @@ pub fn read_env_opt(
     }
 }
 
-/// Validates an optional `OsStr` environment value as UTF-8, preserving `Ok(None)` when absent.
+/// Validates an optional `OsStr` environment value as UTF-8, preserving `Ok(None)` for an
+/// absent value.
 pub fn parse_opt_utf8<'a>(
     name: &str,
     value: Option<&'a std::ffi::OsStr>,
@@ -138,7 +138,7 @@ pub fn parse_bool_with_default(
     parsed.ok_or_else(|| format!("invalid {name}={v:?}"))
 }
 
-/// Parses a tri-state boolean environment string (`None` when unset or blank, `Some(bool)` on an
+/// Parses a tri-state boolean environment string (`None` for unset or blank, `Some(bool)` on an
 /// explicit override, or an error on unrecognized spellings).
 pub fn parse_tri_state_bool(
     name: &str,
@@ -158,8 +158,9 @@ pub fn parse_tri_state_bool(
     })
 }
 
-/// Parses a three-way `auto`/boolean environment switch (`None` for unset, blank, or `"auto"`;
-/// `Some(true)` for `1|true|on|yes`; `Some(false)` for `0|false|off|no`; error otherwise).
+/// Parses a three-way `auto`/boolean environment switch. The result is `None` for unset,
+/// blank, or `"auto"`, `Some(true)` for `1|true|on|yes`, and `Some(false)` for
+/// `0|false|off|no`. Otherwise the result is an error.
 pub fn parse_auto_or_bool(name: &str, raw: Option<&str>) -> Result<Option<bool>, String> {
     let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -236,8 +237,8 @@ pub fn rollback_default_on(name: &'static str) -> bool {
 
 /// Evaluates a capability-scoped boolean switch from an optional `OsStr`:
 /// - `default_on = true` delegates to [`eval_rollback_default_on`] (fail-closed rollback).
-/// - `default_on = false` uses pure opt-in polarity (`1`/`true`/`on` -> `true`; absent,
-///   non-UTF-8, or any other value -> `false`).
+/// - `default_on = false` uses pure opt-in polarity. The values `1`/`true`/`on` give
+///   `true`. An absent value, a non-UTF-8 value, or any other value gives `false`.
 pub fn eval_scoped_switch(
     name: &'static str,
     value: Option<&std::ffi::OsStr>,

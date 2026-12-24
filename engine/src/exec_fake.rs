@@ -1,5 +1,5 @@
-//! The fake keeps the real prefix rules: its session holds a real `DecodeSession` for the token
-//! side, and `save_prefix` / `restore_prefix` run through `DecodeSession::save_prefix` /
+//! The fake keeps the real prefix rules. Its session holds a real `DecodeSession` for the token
+//! side. `save_prefix` / `restore_prefix` run through `DecodeSession::save_prefix` /
 //! `restore_prefix` and a real `PrefixStore`, the same code path the resident executors use.
 
 use crate::EngError;
@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 type Result<T> = std::result::Result<T, EngError>;
 
-/// A poisoned lock means a test thread panicked while saving; the store is still readable, so
-/// the poison is cleared like every other lock in this crate.
+/// A poisoned lock means that a test thread panicked during a save. The store is still
+/// readable, so the poison is cleared here as it is cleared for every other lock in this
+/// crate.
 fn lock_store(
     store: &Mutex<PrefixStore<FakeSnapshot, u32>>,
 ) -> MutexGuard<'_, PrefixStore<FakeSnapshot, u32>> {
@@ -24,16 +25,16 @@ fn lock_store(
 }
 
 /// The saved state of a fake prefix entry: it holds the entry's budget permit, like the resident
-/// executors' snapshots, so dropping an entry releases its charge.
+/// executors' snapshots. Dropping an entry therefore releases its charge.
 pub(crate) struct FakeSnapshot {
     #[allow(dead_code)]
     charge: Option<TestPermit>,
 }
 
-/// The fake's own test budget: unlike the production `SessionBudget`, whose `Rc` cells confine it
-/// to one thread from construction, this one is built with atomics so the fake can be created on
-/// the test thread and moved into the engine's worker thread. The worker drives it single-threaded,
-/// so the check-then-add of `acquire` sees no races.
+/// Unlike the production `SessionBudget`, the fake's own test budget is built with atomics. The
+/// `Rc` cells of the production budget confine it to one thread from construction. The atomics let
+/// the fake be created on the test thread and moved into the engine's worker thread. The worker
+/// drives the budget single-threaded, so the check-then-add of `acquire` sees no races.
 struct TestBudget {
     cap: u64,
     used: std::sync::Arc<std::sync::atomic::AtomicU64>,
@@ -93,7 +94,7 @@ impl Drop for TestPermit {
 }
 
 /// The fake's model side: it lives in the session, like the model state of the resident
-/// executors, so its positions reset with the session instead of surviving it.
+/// executors. Its positions therefore reset with the session instead of surviving it.
 #[derive(Default)]
 struct CountingStepper {
     fed: usize,
@@ -155,8 +156,8 @@ pub(crate) struct FakeExecutor {
     /// `save_prefix` itself: the denial surfaces as a `MemoryPlan` error, unlike
     /// `deny_saves`, which the store degrades to a skipped save.
     deny_save_charge: bool,
-    /// Denies the charge of the first `n` save calls only, so a test can deny one save point of a
-    /// job (a root) and let the later ones (the tip) run.
+    /// Denies the charge of the first `n` save calls only. A test can therefore deny one save
+    /// point of a job (a root) and let the later ones (the tip) run.
     deny_first_saves: usize,
     /// The number of save calls so far: one per `save_prefix` call, counted before the store
     /// decides whether a snapshot is needed. A save call that the store serves as a use of a
@@ -174,11 +175,11 @@ pub(crate) struct FakeExecutor {
     shadow_block_lcp: bool,
     /// The shadow observation of the last `restore_prefix` call, for `prefix_report`.
     prefix_shadow: Option<ShadowLcp>,
-    /// The block prefix-match spacing: `None` keeps the save lattice unchanged; `Some(tokens)` cuts
+    /// The block prefix-match spacing: `None` keeps the save lattice unchanged. `Some(tokens)` cuts
     /// one rolling intermediate entry per lineage. A test sets it with `with_block_match` before
     /// the conversation.
     block_spacing: Option<usize>,
-    /// The reported `max_seqs`: the default 1 keeps the single-worker path - a test that wants its
+    /// The reported `max_seqs`: the default 1 keeps the single-worker path. A test that wants its
     /// real store to run through the BATCH worker sets this above one before spawning the engine.
     max_seqs: usize,
     window_calls: Arc<std::sync::atomic::AtomicUsize>,
@@ -187,7 +188,8 @@ pub(crate) struct FakeExecutor {
     pub(crate) expert_placement: Option<crate::family::expert_placement::ExpertPlacement>,
     pub(crate) kv_dtype: Option<String>,
     pub(crate) kv_transform: crate::family::kv_format::KvTransformMeta,
-    /// What `residency_degradation` answers; `None` is the planned path.
+    /// This field holds what `residency_degradation` answers. `None` is the
+    /// planned path.
     degradation: Option<String>,
     /// Optional accounting publication point, for tests of the worker-to-parent seam.
     accounting: Option<crate::family::mem::accounting_report::AccountingSlot>,
@@ -240,15 +242,15 @@ impl FakeExecutor {
         self.mlx_plan = Some(plan);
     }
 
-    /// Runs the engine on the BATCH worker path with this fake's real store: any value above one
+    /// Runs the engine on the BATCH worker path with this fake's real store. Any value above one
     /// makes `spawn_engine` select `batch_worker::work`, so a real-store fixture exercises the
     /// batch pre-pass and restart wiring.
     pub(crate) fn with_max_seqs(&mut self, max_seqs: usize) {
         self.max_seqs = max_seqs;
     }
 
-    /// The shared `decode_window` counter, so a test can ASSERT the batch branch ran even after the
-    /// fake moves into the engine factory: the single worker never advances a window.
+    /// The shared `decode_window` counter lets a test ASSERT the batch branch ran even after the
+    /// fake moves into the engine factory. The single worker never advances a window.
     pub(crate) fn window_counter(&self) -> Arc<std::sync::atomic::AtomicUsize> {
         Arc::clone(&self.window_calls)
     }
@@ -260,7 +262,7 @@ impl FakeExecutor {
         self.deny_restore_once = true;
     }
 
-    /// Turns the block prefix-match on with the given spacing: the worker's save lattice then cuts
+    /// Turns the block prefix-match on with the given spacing. The worker's save lattice then cuts
     /// one rolling intermediate entry per lineage at the last block boundary below the tip. Runs
     /// before the conversation, like `with_prefix_limits`.
     pub(crate) fn with_block_match(&mut self, tokens: usize) {
@@ -318,8 +320,8 @@ impl FakeExecutor {
     }
 
     /// Makes every later snapshot report a denied memory charge (`MemoryPlan`). The real store
-    /// applies its own rules to the denial: it drops victims before each retry and skips the
-    /// save when none is left, as it does for the resident executors.
+    /// applies its own rules to the denial. It drops victims before each retry and skips the
+    /// save with none left, as it does for the resident executors.
     pub(crate) fn deny_saves(&mut self) {
         self.deny_saves = true;
     }
@@ -379,17 +381,17 @@ impl ExecutorOps for FakeExecutor {
     }
 
     /// One independent session per batch slot: the scripted steps live in the fake's `script`
-    /// queue, and a default `FakeSession` starts each new conversation empty - exactly what the
+    /// queue. A default `FakeSession` starts each new conversation empty, exactly what the
     /// batch worker needs to admit more slots.
     fn new_session(&mut self) -> Result<FakeSession> {
         Ok(FakeSession::default())
     }
 
-    /// Row-by-row window advance, with every error surfaced as an OUTER error: the window contract
-    /// permits an inner, row-local error only BEFORE that row feeds, and this fake cannot classify
-    /// where a row's decode failed - an inner wrap would claim a clean refusal for a row that had
-    /// already advanced. Outer is always contract-legal: it invalidates every affected session
-    /// instead of lying about one.
+    /// The fake advances the window row by row and surfaces every error as an OUTER error. The
+    /// window contract permits an inner, row-local error only BEFORE that row feeds. This fake
+    /// cannot classify where a row's decode failed. An inner wrap would claim a clean refusal for
+    /// a row that had already advanced. Outer is always contract-legal: it invalidates every
+    /// affected session instead of lying about one.
     fn decode_window(
         &mut self,
         sessions: &mut [&mut FakeSession],
@@ -518,7 +520,7 @@ impl ExecutorOps for FakeExecutor {
         self.degradation.clone()
     }
 
-    /// The test knob's spacing; the default reads the environment.
+    /// The spacing comes from the test knob. The default reads the environment.
     fn prefix_block_spacing(&self) -> Option<usize> {
         self.block_spacing
     }
@@ -542,7 +544,7 @@ impl ExecutorOps for FakeExecutor {
     }
 
     /// Evicts one LRU entry of the fake's real store per the incremental denial order and reports
-    /// the bytes its permits released. Without an installed budget the eviction still runs; it
+    /// the bytes its permits released. Without an installed budget, the eviction still runs. It
     /// frees nothing to report.
     fn evict_one_prefix_entry(&mut self, protect: Option<u64>) -> Option<u64> {
         let before = self
@@ -571,9 +573,9 @@ impl ExecutorOps for FakeExecutor {
         lock_store(&self.prefix).restore_candidate(prompt, &self.revision)
     }
 
-    /// The fake's pool-derived ceiling: the free budget plus the session's own permits - which its
-    /// next reset releases - over the per-token charge, minus the one token the first sampled step
-    /// needs. Without a budget there is no ceiling to report.
+    /// The fake's pool-derived ceiling is the free budget plus the session's own permits over
+    /// the per-token charge, minus one token. The session's next reset releases those permits.
+    /// The first sampled step needs that token. Without a budget there is no ceiling to report.
     fn pool_prompt_ceiling(&self, st: &FakeSession) -> Option<u64> {
         let budget = self.budget.as_ref()?;
         let session = st

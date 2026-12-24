@@ -1,12 +1,12 @@
 //! Stateful property campaign for C5 cross-owner attachment.
 //!
-//! A parent [`ResourceLedger`] issues a worker grant into a shared [`HostLedger`] directory; a
+//! A parent [`ResourceLedger`] issues a worker grant into a shared [`HostLedger`] directory. A
 //! child ledger claims that grant and reserves/commits physical bytes. The reference model is
-//! independent of the production headroom arithmetic: it tracks the parent's own backing, the
-//! grant's authorized and backed figures, the child's reserved and committed bytes, whether the
-//! child's claim still names a live grant, and derives both headrooms from those figures. It
-//! checks conservation and ownership after every operation, including orphaned workers and
-//! grant rollback.
+//! independent of the production headroom arithmetic. It tracks the parent's own backing and
+//! the grant's authorized and backed figures. It also tracks the child's reserved and committed
+//! bytes and whether the child's claim still names a live grant. It derives both headrooms from
+//! those figures. It checks conservation and ownership after every operation, including
+//! orphaned workers and grant rollback.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -57,8 +57,8 @@ enum Op {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Defect {
     None,
-    /// Models a coordinator that loses an orphaned worker's committed bytes when the parent
-    /// grant is dropped. The production ledger must keep counting them.
+    /// Models a coordinator that loses an orphaned worker's committed bytes after the
+    /// parent grant is dropped. The production ledger must keep counting them.
     ForgetOrphanChild,
 }
 
@@ -155,8 +155,9 @@ impl C5World {
         self.child_reserved.saturating_add(self.child_committed)
     }
 
-    /// Aggregate physical commitment visible to the parent: its own backing, plus the child's
-    /// bytes beyond the grant figure (or all of them once the child is orphaned).
+    /// Aggregate physical commitment visible to the parent: its own backing plus the child's
+    /// bytes beyond the grant figure. For an orphaned child, all of the child's bytes count
+    /// instead.
     fn expected_parent_headroom(&self) -> u64 {
         if self.defect == Defect::ForgetOrphanChild && !self.grant_live {
             return CAPACITY;

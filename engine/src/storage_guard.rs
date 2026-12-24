@@ -1,51 +1,51 @@
 //! Refuses model weights and runtime caches on network-backed filesystems.
 //!
-//! Weights and caches are read on the inference path, where network latency
-//! and availability are not acceptable, and a network filesystem is neither a
-//! storage tier nor a fallback. [`require_local`] checks one path;
+//! Weights and caches are read on the inference path, where network latency and
+//! availability are not acceptable. A network filesystem is neither a storage
+//! tier nor a fallback. The [`require_local`] function checks one path. A
 //! [`LocalGuard`] reads the platform's filesystem facts once and checks many,
 //! for a loader that opens a path per shard.
 //!
 //! Symlinks are resolved first, so a local shard that links into a network
-//! mount is refused, and a path that does not exist yet is judged by its
-//! nearest existing ancestor.
+//! mount is refused. A path that does not exist yet is judged by its nearest
+//! existing ancestor.
 //!
 //! On Linux the owner of a path comes from the kernel mount table
-//! (`/proc/self/mountinfo`): the mount point that is the longest prefix of the
-//! resolved path. Mounts stacked at one mount point (an automount placeholder
-//! under the real mount) resolve to the topmost one, the mount that no other
-//! mount at that point names as its parent. On macOS the owner is the
-//! filesystem `statfs` reports for the resolved path. Other platforms are not
-//! checked and every check returns `Ok`.
+//! (`/proc/self/mountinfo`). It is the mount point that is the longest prefix
+//! of the resolved path. Mounts stacked at one mount point (an automount
+//! placeholder under the real mount) resolve to the topmost one. The topmost
+//! one is the mount that no other mount at that point names as its parent. On
+//! macOS the owner is the filesystem `statfs` reports for the resolved path.
+//! Other platforms are not checked and every check returns `Ok`.
 //!
 //! A mount hidden under a later mount on one of its parent directories is not
-//! visible to a path walk, so it is skipped and the visible mount judges the
-//! path. An `autofs` placeholder may be a local disk that has not mounted yet:
-//! resolving the path is what triggers the mount, so the table is read again
-//! once after resolving, and a path that still sits on a placeholder is
-//! refused.
+//! visible to a path walk. The hidden mount is therefore skipped, and the
+//! visible mount judges the path. An `autofs` placeholder may be a local disk
+//! that has not mounted yet. Resolving the path is what triggers the mount. The
+//! table is therefore read again once after resolving. A path that still sits
+//! on a placeholder is refused.
 //!
-//! A path is judged by name and then opened, so a file replaced by a link to a network mount in
-//! between is not seen. The n-gram table closes that gap on Linux: after opening it, the guard judges
-//! `/proc/self/fd/<n>`, which resolves to the opened file. The shard, config and index opens still
-//! check and then open by name; swapping them in that interval takes a process that already owns the
-//! model directory, so it is documented and not closed.
+//! A path is judged by name and then opened. A file replaced by a link to a network mount in
+//! between is therefore not seen. The n-gram table closes that gap on Linux: after opening it, the
+//! guard judges `/proc/self/fd/<n>`, which resolves to the opened file. The shard, config and index
+//! opens still check and then open by name. Swapping them in that interval takes a process that
+//! already owns the model directory, so it is documented and not closed.
 //!
-//! What a filesystem type cannot reveal is not caught: a union filesystem
-//! such as mergerfs over network branches, and a FUSE mount whose source is
-//! a local-looking path. The tokenizer directory and the Flash-Next manifest
-//! hold small text files and are not checked.
+//! What a filesystem type cannot reveal is not caught. This includes a union
+//! filesystem such as mergerfs over network branches and a FUSE mount whose
+//! source is a local-looking path. The tokenizer directory and the Flash-Next
+//! manifest hold small text files and are not checked.
 //!
-//! Guarded entry points: the server start (the model directory of every
-//! family), the inspection, the EXL3 and Flint checkpoint opens (directory
-//! and each shard), the Flash-Next n-gram table file (`ngram_embedding.safetensors`, outside the
-//! weight index, opened by `weights::exl3::ngram_file::NgramFile::open`), the GGUF open, the Nemotron
-//! shard reader and the read-only expert mapping. The Flash-Next and Qwen3.6 resident executors open their
-//! shards the same way, but they are built only for macOS with the MLX
-//! backend, so their guarded form is compiled and checked on a Mac and has no
-//! Linux test. Other readers of weight files (the tiered file mapping, the
-//! optional GGUF identity hash) have no check of their own and rely on the
-//! entry point above that opened the same file first.
+//! Guarded entry points: the server start (the model directory of every family) and the inspection.
+//! The EXL3 and Flint checkpoint opens (directory and each shard) are guarded too. The Flash-Next
+//! n-gram table file (`ngram_embedding.safetensors`, outside the weight index, opened by
+//! `weights::exl3::ngram_file::NgramFile::open`) is also guarded. The GGUF open, the Nemotron shard
+//! reader and the read-only expert mapping are guarded as well. The Flash-Next and Qwen3.6 resident
+//! executors open their shards the same way. These executors, however, are built only for macOS
+//! with the MLX backend. Their guarded form is therefore compiled and checked on a Mac and has no
+//! Linux test. Other readers of weight files (the tiered file mapping, the optional GGUF identity
+//! hash) have no check of their own. They rely on the entry point above that opened the same file
+//! first.
 
 use std::path::Path;
 
@@ -63,8 +63,8 @@ pub struct LocalGuard {
 
 #[cfg(target_os = "linux")]
 impl LocalGuard {
-    /// Reads the mount table. An unreadable table is an error: without it no
-    /// path can be confirmed local.
+    /// Reads the mount table. An unreadable table is an error. Without the table, no path
+    /// receives a local check.
     pub fn new() -> Result<Self, EngError> {
         let table = linux::read_table()
             .map_err(|error| unresolved(Path::new(linux::MOUNTINFO), "the mount table", &error))?;
@@ -73,9 +73,8 @@ impl LocalGuard {
         })
     }
 
-    /// Refuses `path` when it lives on a network-backed filesystem. `what`
-    /// names the stored thing in the refusal ("model weights", "prefix
-    /// cache").
+    /// Refuses a `path` that lives on a network-backed filesystem. `what` names
+    /// the stored thing in the refusal ("model weights", "prefix cache").
     pub fn check(&self, path: &Path, what: &str) -> Result<(), EngError> {
         let resolved = resolve::resolve(path).map_err(|error| unresolved(path, what, &error))?;
         match mounts::owning_mount(&self.mounts, &resolved) {
@@ -114,9 +113,8 @@ impl LocalGuard {
         Ok(Self)
     }
 
-    /// Refuses `path` when it lives on a network-backed filesystem. `what`
-    /// names the stored thing in the refusal ("model weights", "prefix
-    /// cache").
+    /// Refuses a `path` that lives on a network-backed filesystem. `what` names
+    /// the stored thing in the refusal ("model weights", "prefix cache").
     pub fn check(&self, path: &Path, what: &str) -> Result<(), EngError> {
         let resolved = resolve::resolve(path).map_err(|error| unresolved(path, what, &error))?;
         let mount = macos::owner(&resolved).map_err(|error| unresolved(path, what, &error))?;
@@ -156,8 +154,9 @@ fn unresolved(path: &Path, what: &str, error: &std::io::Error) -> EngError {
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 use filesystem::{Mount, refuse};
 
-/// What a filesystem is and which types the check refuses; shared by the
-/// Linux and the macOS owner lookups, and pure so it is tested everywhere.
+/// This module defines what a filesystem is and which types the check refuses.
+/// The Linux and the macOS owner lookups share it. It is pure, so it is tested
+/// everywhere.
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
 mod filesystem {
     use std::path::{Path, PathBuf};
@@ -369,7 +368,7 @@ mod resolve {
     };
 
     /// A prefix that exists but cannot be canonicalized, such as a dangling
-    /// symlink, is an error naming it: its target is unknown, and creating
+    /// symlink, is an error naming it. Its target is unknown, and creating
     /// through it could land anywhere.
     pub(super) fn resolve(path: &Path) -> io::Result<PathBuf> {
         let absolute = std::env::current_dir()?.join(path);
@@ -407,7 +406,7 @@ mod resolve {
 }
 
 /// The macOS owner lookup: `statfs` of the resolved path, or of its nearest
-/// existing ancestor when the path does not exist yet.
+/// existing ancestor. The latter applies to a path that does not exist yet.
 #[cfg(target_os = "macos")]
 mod macos {
     use std::{ffi::c_char, io, path::Path};

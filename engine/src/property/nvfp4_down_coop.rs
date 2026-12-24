@@ -1,24 +1,25 @@
 //! Property campaign for the Inkling NVFP4 cooperative down projection.
 //!
-//! Invariant: `DenseGroupPolicy::nvfp4_down_coop` is a pure performance switch. For every
-//! generated expert call and every generated policy, the production `gguf_moe_scheduled` path
-//! returns bits identical to the same call with the cooperative bit clear, dispatches exactly
-//! the kernel the dispatch model predicts, stays inside a first-order rounding bound of an
-//! independent f64 reference, leaves its inputs unchanged, and the context reports the policy
-//! the model set.
+//! Invariant: `DenseGroupPolicy::nvfp4_down_coop` is a pure performance switch. The following
+//! holds for every generated expert call and every generated policy. The production
+//! `gguf_moe_scheduled` path returns bits identical to the same call with the cooperative bit
+//! clear. It dispatches exactly the kernel the dispatch model predicts. It stays inside a
+//! first-order rounding bound of an independent f64 reference. It leaves its inputs
+//! unchanged. The context reports the policy the model set.
 //!
 //! References, none of which shares code with the cooperative kernel:
-//! - the pre-existing split path without the cooperative kernel, run once per case (bit parity);
+//! - the pre-existing split path without the cooperative kernel, run once per case (bit parity).
 //! - an f64 host reference of the whole call, written from the NVFP4 layout and the expert
-//!   activation (numerical accuracy of both kernels, not only their equality);
+//!   activation. The reference measures the numerical accuracy of both kernels, and not only
+//!   their equality.
 //! - a dispatch model of the documented launch guard, checked against a kernel-launch witness
 //!   that records the registered kernel name and grid of every launch.
 //!
 //! The launch guard admits one geometry for the cooperative kernel (`m == 8`, `cols == 1152`,
-//! `rows == 2304`, `ld_x == 1152`), so the campaign varies what the guard does not fix and adds
-//! other geometries the production path serves, where the bit must change nothing and neither
-//! down-projection kernel may be launched. It is a production-method device campaign; it is not
-//! a served-path or a combined-stack campaign.
+//! `rows == 2304`, `ld_x == 1152`). The campaign therefore varies what the guard does not fix.
+//! It also adds other geometries the production path serves, where the bit must change nothing
+//! and neither down-projection kernel may be launched. It is a production-method device
+//! campaign. It is not a served-path or a combined-stack campaign.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -59,8 +60,9 @@ const LOADED_MAX: usize = 24;
 const OP_NAMES: [&str; 3] = ["set_policy", "run", "reset_optional_bits"];
 /// Unit roundoff of f32.
 const U: f64 = 1.0 / 16_777_216.0;
-/// Rounding allowance of the clipped activation itself, in units of the unit roundoff: two
-/// `tanhf` and one `expf` at two ulp, a division, an addition and three products.
+/// This is the rounding allowance of the clipped activation itself, in units of the unit
+/// roundoff. It is two `tanhf` and one `expf` at two ulp, a division, an addition and
+/// three products.
 const ACTIVATION_ROUNDING: f64 = 24.0;
 
 fn sentinel(bytes: usize) -> Vec<u8> {
@@ -115,9 +117,9 @@ impl CaseSpec {
     }
 }
 
-/// Half the cases use the served geometry, half other geometries the production path serves:
-/// dimensions that are multiples of 64 (one NVFP4 block), up to eight picks, at least as many
-/// experts as picks.
+/// Half the cases use the served geometry. Half use other geometries the production path
+/// serves. Their dimensions are multiples of 64 (one NVFP4 block), with up to eight picks and
+/// at least as many experts as picks.
 fn case_strategy() -> impl Strategy<Value = CaseSpec> {
     let geometry = (
         any::<bool>(),
@@ -257,8 +259,8 @@ fn activations(spec: &CaseSpec) -> Vec<f32> {
         .collect()
 }
 
-/// Device bytes between two sentinels; `extra` shifts the first data byte past the allocation
-/// start to test alignments.
+/// The struct holds device bytes between two sentinels. `extra` shifts the first data byte
+/// past the first byte of the allocation to test alignments.
 struct Padded {
     buf: DeviceBuffer,
     lead: usize,
@@ -289,7 +291,8 @@ impl Padded {
     }
 }
 
-/// A small input as uploaded; read back and compared after every call.
+/// This is a small input as uploaded. It is read back and compared after every
+/// call.
 struct Input {
     bytes: Vec<u8>,
     buf: Padded,
@@ -406,8 +409,8 @@ enum Dispatch {
 }
 
 /// The native launch guard as a model: `type == 40 && m == 8 && cols == 1152 && rows == 2304
-/// && ld_x == 1152` selects the cooperative kernel when the flag is set and the per-warp
-/// kernel otherwise; every other geometry falls through to the generic kernels.
+/// && ld_x == 1152` selects the cooperative kernel for a set flag. Otherwise the guard selects the
+/// per-warp kernel. Every other geometry falls through to the generic kernels.
 fn dispatch_model(spec: &CaseSpec, policy: &DenseGroupPolicy) -> Dispatch {
     if policy.decode_split && spec.served() {
         if policy.nvfp4_down_coop {
@@ -546,9 +549,9 @@ fn activation(gate: f64, up: f64, gate_cap: f64, up_cap: f64) -> (f64, f64, f64)
     (value, d_gate, d_up)
 }
 
-/// First-order rounding error of an f32 dot product of `cols` columns: a lane adds `cols / 32`
-/// terms, each a rounded product and a fused add, then five butterfly levels, at twice the
-/// unit roundoff.
+/// This is the first-order rounding error of an f32 dot product of `cols` columns. A lane adds
+/// `cols / 32` terms, each a rounded product and a fused add, then five butterfly levels, at
+/// twice the unit roundoff.
 fn dot_error(cols: usize, absolute: f64) -> f64 {
     2.0 * U * (cols as f64 / 32.0 + 5.0) * absolute
 }
@@ -802,7 +805,7 @@ fn op_strategy(cases: usize) -> impl Strategy<Value = Op> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Defect {
     None,
-    /// The call under test exchanges two picks: an altered dispatch geometry.
+    /// The call under test exchanges two picks: a changed dispatch geometry.
     SwappedPicks,
     /// The reference drifts by one unit in the last place in its first element.
     ReferenceUlp,
@@ -1197,7 +1200,8 @@ fn property_run(
     }
 }
 
-/// Distinct generated cases per campaign; `FIFI_PROPERTY_DEVICE_CASES` overrides it.
+/// This is the number of distinct generated cases per campaign.
+/// `FIFI_PROPERTY_DEVICE_CASES` overrides it.
 fn device_cases() -> u32 {
     std::env::var("FIFI_PROPERTY_DEVICE_CASES")
         .ok()

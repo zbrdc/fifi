@@ -1,9 +1,9 @@
 //! Property-based qualification harness (P0).
 //!
-//! Compiled only for `cfg(test)`. The harness drives production handles with generated
-//! operation sequences, compares the result after every operation with an independent
-//! reference model, and reduces any failure to a literal replayable sequence. Nothing here
-//! changes production policy, capacity arithmetic, or admission behavior.
+//! The harness is compiled only for `cfg(test)`. It drives production handles with
+//! generated operation sequences. It compares the result after every operation with an
+//! independent reference model and reduces any failure to a literal replayable sequence.
+//! Nothing here changes production policy, capacity arithmetic, or admission behavior.
 
 pub(crate) mod c5_attachment;
 pub(crate) mod digest;

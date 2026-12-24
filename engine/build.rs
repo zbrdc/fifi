@@ -1,4 +1,5 @@
-/// `git` in the package directory, trimmed, when it succeeds.
+/// The function runs `git` in the package directory and returns the trimmed
+/// output of a successful command.
 fn git(args: &[&str]) -> Option<String> {
     let output = std::process::Command::new("git").args(args).output().ok()?;
     output
@@ -513,10 +514,10 @@ const CUDA_HEADERS: &[&str] = &[
 /// Compiles the CUDA adapter for the `native-cuda` feature on Linux.
 ///
 /// Other targets return early, so the feature leaves macOS builds unchanged.
-/// `nvcc` and `cudart` come from one toolkit root, so a 12.x compiler can
-/// never link an older runtime. `cc` runs the `nvcc` named by `NVCC` (or a
-/// target-prefixed form), else the one on `PATH`; the build stops when that is
-/// not the selected toolkit's compiler.
+/// `nvcc` and `cudart` come from one toolkit root, so a 12.x compiler can never
+/// link an older runtime. `cc` runs the `nvcc` named by `NVCC` (or a
+/// target-prefixed form), else the one on `PATH`. The build stops for a
+/// compiler that is not the selected toolkit's compiler.
 fn build_cuda() {
     if std::env::var_os("CARGO_FEATURE_NATIVE_CUDA").is_none() {
         return;
@@ -618,11 +619,11 @@ fn build_cuda() {
 
 /// Whether to force legacy relocatable device code (`--device-c` + `--device-link`).
 ///
-/// Default off: every CUDA translation unit in this crate is self-contained (zero cross-TU
-/// `__device__` calls or symbols), so whole-program `nvcc -c` lets `ptxas` inline and optimize
-/// across the full TU without RDC register caps or spills, and skips the archive-wide
-/// `--device-link` pass. Set `FIFI_CUDA_RDC=1` (or `true`/`on`) to roll back to `cc`'s default
-/// multi-file `--device-c` + `--device-link` path.
+/// Default off: every CUDA translation unit in this crate is self-contained, with zero
+/// cross-TU `__device__` calls or symbols. Whole-program `nvcc -c` therefore lets `ptxas`
+/// inline and optimize across the full TU without RDC register caps or spills. It also skips
+/// the archive-wide `--device-link` pass. Set `FIFI_CUDA_RDC=1` (or `true`/`on`) to roll back
+/// to `cc`'s default multi-file `--device-c` + `--device-link` path.
 fn cuda_rdc_enabled() -> bool {
     matches!(
         std::env::var("FIFI_CUDA_RDC").as_deref(),
@@ -632,11 +633,12 @@ fn cuda_rdc_enabled() -> bool {
 
 /// Compiles `sources` into static archive `lib<lib_name>.a`.
 ///
-/// When `FIFI_CUDA_RDC` is unset/off, compiles each `.cu` translation unit in whole-program mode
-/// (`nvcc -c`, without `cc`'s automatic `--device-c` for multi-file builds) using the exact
-/// compiler, flags, defines, includes, and environment resolved by `cc::Build`, bounded by Cargo's
-/// `NUM_JOBS`, then archives the resulting objects in exact `sources` order through `cc::Build`
-/// without invoking `--device-link`.
+/// An unset or off `FIFI_CUDA_RDC` selects whole-program mode for each `.cu` translation unit. In
+/// this mode the function compiles each unit with `nvcc -c`, without `cc`'s automatic `--device-c`
+/// for multi-file builds. Each compile uses the exact compiler, flags, defines, includes, and
+/// environment resolved by `cc::Build`, and Cargo's `NUM_JOBS` bounds the number of concurrent
+/// compiles. Then the function archives the resulting objects in exact `sources` order through
+/// `cc::Build`, without invoking `--device-link`.
 fn compile_cuda_archive(build: &mut cc::Build, sources: &[&str], lib_name: &str) {
     if cuda_rdc_enabled() {
         build.files(sources);
@@ -754,10 +756,10 @@ fn compile_cuda_archive(build: &mut cc::Build, sources: &[&str], lib_name: &str)
 }
 
 /// Device code is compiled the same way in every cargo profile. `cc` adds nvcc's `-G` to a debug
-/// profile, which turns the device optimizer off: the kernels then run without the fused
-/// multiply-adds the optimizer forms, so two kernels that agree bit for bit in a release build
-/// differ in the last place in a test build. `FIFI_CUDA_DEVICE_DEBUG=1` keeps `-G` for a
-/// debugger session; the numerics of such a build are not those of a served build.
+/// profile, which turns the device optimizer off. The kernels then run without the fused
+/// multiply-adds the optimizer forms. Two kernels that agree bit for bit in a release build
+/// therefore differ in the last place in a test build. `FIFI_CUDA_DEVICE_DEBUG=1` keeps `-G` for
+/// a debugger session. The numerics of such a build are not those of a served build.
 fn device_code_profile(build: &mut cc::Build) {
     let debugger = matches!(
         std::env::var("FIFI_CUDA_DEVICE_DEBUG").as_deref(),
@@ -812,8 +814,9 @@ struct CudaToolkit {
 }
 
 impl CudaToolkit {
-    /// `CUDA_PATH` names the root, or `/usr/local/cuda` when unset. `NVCC`
-    /// overrides the compiler; without `CUDA_PATH`, its `bin/..` is the root.
+    /// `CUDA_PATH` names the root, or `/usr/local/cuda` for an unset variable.
+    /// `NVCC` overrides the compiler. Without `CUDA_PATH`, its `bin/..` is the
+    /// root.
     fn locate() -> Self {
         let cuda_path = std::env::var_os("CUDA_PATH").map(std::path::PathBuf::from);
         let nvcc = nvcc_override();
@@ -832,7 +835,7 @@ impl CudaToolkit {
         Self { root, nvcc }
     }
 
-    /// Stops the build unless `cc` will run this toolkit's `nvcc`.
+    /// Only `cc` running this toolkit's `nvcc` keeps the build running.
     ///
     /// With no `NVCC` override `cc` runs the `nvcc` on `PATH`, which on the
     /// Xavier is CUDA 11.4 while the 12.2 runtime would link.
@@ -952,10 +955,10 @@ impl CudaToolkit {
 /// Returns the SM numbers to compile for.
 ///
 /// `INFERENCE_CUDA_ARCHS` is a comma-separated list such as `86` or `72,86`, an override. The
-/// default follows the target: aarch64 builds for Jetson Xavier (sm_72); other targets for every
-/// card the engine runs on, RTX 20 (sm_75), RTX 30 (sm_86) and RTX 40 (sm_89) series, with PTX for
-/// the newest so a newer card compiles the kernels at load. Each kernel chooses its path from the
-/// card it runs on, not from the build.
+/// default follows the target: aarch64 builds for Jetson Xavier (sm_72). Other targets build for
+/// every card the engine runs on: the RTX 20 (sm_75), RTX 30 (sm_86) and RTX 40 (sm_89) series.
+/// These targets also include PTX for the newest, so a newer card compiles the kernels at load.
+/// Each kernel chooses its path from the card it runs on, not from the build.
 fn cuda_archs() -> Vec<String> {
     let requested = match std::env::var("INFERENCE_CUDA_ARCHS") {
         Ok(value) => value,
@@ -1109,14 +1112,15 @@ fn canonical(path: &std::path::Path) -> std::path::PathBuf {
 /// `emit_build_identity()` watches Git `HEAD`, its symbolic ref, and `index` so every binary
 /// records accurate commit provenance. Without a native-input fingerprint, Cargo re-running
 /// `build.rs` on an unrelated commit or rebase forces `cc::Build` to recompile all 104+ `.cu`
-/// sources even though zero native sources, headers, toolkits, or flags changed.
+/// sources. This recompile happens even though zero native sources, headers, toolkits, or
+/// flags changed.
 ///
-/// The fingerprint hashes every declared source/header, every file under the native include roots
-/// (protecting against unlisted transitive headers), the compiler/toolkit version strings, target
-/// architectures, feature flags, and compilation environment. Before skipping `cc::Build`, the
-/// existing static archives in `OUT_DIR` are verified by SHA-256 against the stored manifest.
-/// Set `FIFI_BUILD_FORCE_NATIVE_REBUILD=1` or `FIFI_BUILD_NATIVE_FINGERPRINT=0` to force full
-/// native recompilation.
+/// The fingerprint hashes every declared source/header and every file under the native include
+/// roots (protecting against unlisted transitive headers). It also hashes the compiler/toolkit
+/// version strings, target architectures, feature flags, and compilation environment. Before
+/// skipping `cc::Build`, the existing static archives in `OUT_DIR` are verified by SHA-256
+/// against the stored manifest. Set `FIFI_BUILD_FORCE_NATIVE_REBUILD=1` or
+/// `FIFI_BUILD_NATIVE_FINGERPRINT=0` to force full native recompilation.
 fn native_fingerprint_skip_enabled() -> bool {
     let forced = matches!(
         std::env::var("FIFI_BUILD_FORCE_NATIVE_REBUILD").as_deref(),

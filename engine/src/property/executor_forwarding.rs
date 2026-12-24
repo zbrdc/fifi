@@ -1,16 +1,16 @@
 //! Forwarding transparency of the shared contract's two-variant executor.
 //!
-//! [`EitherExecutor`] is the shared dispatcher's forwarder: the Qwen CUDA and Inkling2 serve
+//! [`EitherExecutor`] is the shared dispatcher's forwarder. The Qwen CUDA and Inkling2 serve
 //! paths hand the worker a serial or a speculative arm through it. The property is caller
-//! equivalence. For any operation sequence the arm behind the forwarder must answer exactly
-//! as the same arm answers directly, and must receive exactly the same calls in the same
-//! order. The reference model is independent of both: a plain record of the calls the
+//! equivalence. For any operation sequence, the arm behind the forwarder must answer exactly
+//! as the same arm answers directly. It must also receive exactly the same calls in the same
+//! order. The reference model is independent of both. It is a plain record of the calls the
 //! contract says an arm receives and of the answers a [`Probe`] gives.
 //!
 //! What is production here is the forwarder. The arm is a host probe that overrides every
-//! method the forwarder claims to forward, so a dropped, duplicated or redirected call shows
-//! as a log or answer difference. This is host-side implementation testing of the wrapper's
-//! routing; it establishes nothing about the device arms' numerics.
+//! method the forwarder claims to forward. A dropped, duplicated or redirected call
+//! therefore shows as a log or answer difference. This is host-side implementation testing
+//! of the wrapper's routing. It establishes nothing about the device arms' numerics.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -1728,7 +1728,7 @@ fn rotating_seed_exploration_is_opt_in() {
 }
 
 /// The methods of the contract `EitherExecutor` forwards. `history` is compared after every
-/// operation; the other 45 are the 17 mutating operations and the 28 questions above.
+/// operation. The other 45 are the 17 mutating operations and the 28 questions above.
 const FORWARDED: usize = 46;
 
 /// The methods of the contract `EitherExecutor` does not forward: the wrapper answers the
@@ -1761,10 +1761,10 @@ const NOT_FORWARDED: [&str; 25] = [
     "pool_prompt_ceiling",
 ];
 
-/// The methods the two production arms (`SerialDecode`, `SpeculativeDecode`) override that
-/// the forwarder does not forward, so through the wrapper those answers fall back to the
-/// trait default. No production caller observes a difference today because both arms answer
-/// the default on the wrapped serve paths; the gap is latent, not active.
+/// The two production arms (`SerialDecode`, `SpeculativeDecode`) override these methods,
+/// and the forwarder does not forward them. Through the wrapper, those answers therefore
+/// fall back to the trait default. No production caller observes a difference today because
+/// both arms answer the default on the wrapped serve paths. The gap is latent, not active.
 const LATENT_GAPS: [&str; 2] = ["expert_placement", "layer_visit_report"];
 
 fn directed_mutations(arm: Arm) -> Vec<Op> {
