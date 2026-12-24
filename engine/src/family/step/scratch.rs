@@ -282,7 +282,7 @@ impl<'a> ArenaOnDevice<'a> {
         let plan = plan_arena(&non_zero)?;
         // Only join an admission passed by this step. Taking a new snapshot here would
         // include the KV state that the stepper must later account for separately.
-        let mut credit = if let Some(admission) = admission.filter(|_| plan.total != 0) {
+        let credit = if let Some(admission) = admission.filter(|_| plan.total != 0) {
             ctx.require_uncached_backing()?;
             Some(WorkerBacking::step(
                 admission,
@@ -292,18 +292,13 @@ impl<'a> ArenaOnDevice<'a> {
         } else {
             None
         };
-        let buffer = if plan.total == 0 {
-            ctx.empty_buffer()?
-        } else {
-            ctx.allocate(plan.total)?
-        };
-        if let Some(charge) = &mut credit {
-            charge.commit(buffer.physical_device_bytes() as u64)?;
-        }
-        let backing = Rc::new(ArenaBacking {
-            buffer,
-            _credit: credit,
-        });
+        let backing = Rc::new(ArenaBacking::materialize(credit, || {
+            if plan.total == 0 {
+                ctx.empty_buffer()
+            } else {
+                ctx.allocate(plan.total)
+            }
+        })?);
         let mut offset_iter = plan.offsets.into_iter();
         let slots = entries
             .iter()

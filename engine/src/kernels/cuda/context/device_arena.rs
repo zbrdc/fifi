@@ -26,7 +26,7 @@
 
 use std::{cell::Cell, rc::Rc};
 
-use super::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
+use super::{ArenaBacking, CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
 use crate::EngError;
 use crate::family::mem::resource_ledger::{
     ResourceCategory, ResourceLedger, VmmAdmission, worker_set::WorkerBacking,
@@ -176,6 +176,23 @@ impl CardShard {
     }
 }
 
+impl ArenaBacking {
+    /// On a failed commit, the new buffer must drop before the pending credit.
+    pub(crate) fn materialize(
+        mut credit: Option<WorkerBacking>,
+        allocate: impl FnOnce() -> Result<DeviceBuffer, EngError>,
+    ) -> Result<Self, EngError> {
+        let buffer = allocate()?;
+        if let Some(charge) = &mut credit {
+            charge.commit(buffer.physical_device_bytes() as u64)?;
+        }
+        Ok(Self {
+            buffer,
+            _credit: credit,
+        })
+    }
+}
+
 impl CudaContext {
     pub(crate) fn bind_dense_backing(&self, charge: &WorkerBacking) {
         if let Some(bound) = charge.step_admission() {
@@ -192,6 +209,31 @@ impl CudaContext {
         Ok(ledger)
     }
 
+    pub(super) fn workspace_credit(&self, bytes: usize) -> Result<Option<WorkerBacking>, EngError> {
+        let category = ResourceCategory::ExecutionWorkspace;
+        if let Some(ledger) = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(self))? {
+            self.ensure_uncaptured("workspace allocation")?;
+            self.require_uncached_backing()?;
+            return WorkerBacking::device(&ledger, category, bytes as u64).map(Some);
+        }
+        let Some(ledger) = self.dense_ledger()? else {
+            return Ok(None);
+        };
+        self.ensure_uncaptured("workspace allocation")?;
+        self.require_uncached_backing()?;
+        let admission = VmmAdmission {
+            ledger,
+            snapshot_covers_experts: false,
+        };
+        WorkerBacking::step(&admission, category, bytes as u64).map(Some)
+    }
+
+    pub(super) fn projection_scratch(&self, bytes: usize) -> Result<ArenaBacking, EngError> {
+        ArenaBacking::materialize(self.workspace_credit(bytes)?, || {
+            DeviceBuffer::allocate(&self.lease, bytes)
+        })
+    }
+
     /// Plans `tensors` with [`plan_arena`] and allocates the arena that holds them.
     ///
     /// Returns `BadRequest` for no tensors, a tensor of 0 bytes, or a tensor that ends before it
@@ -203,40 +245,15 @@ impl CudaContext {
             return Err(EngError::BadRequest("cuda arena of no tensors".to_owned()));
         }
         let plan = plan_arena(tensors)?;
-        let mut funding = if let Some(ledger) =
-            ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(self))?
-        {
-            self.ensure_uncaptured("arena construction")?;
-            self.require_uncached_backing()?;
-            Some(WorkerBacking::device(
-                &ledger,
-                ResourceCategory::ExecutionWorkspace,
-                plan.total as u64,
-            )?)
-        } else if let Some(ledger) = self.dense_ledger()? {
-            self.ensure_uncaptured("arena construction")?;
-            self.require_uncached_backing()?;
-            Some(WorkerBacking::step(
-                &VmmAdmission {
-                    ledger,
-                    snapshot_covers_experts: false,
-                },
-                ResourceCategory::ExecutionWorkspace,
-                plan.total as u64,
-            )?)
-        } else {
-            None
-        };
-        let buffer = self.alloc(plan.total)?;
-        if let Some(charge) = &mut funding {
-            charge.commit(buffer.physical_device_bytes() as u64)?;
-        }
+        let backing = ArenaBacking::materialize(self.workspace_credit(plan.total)?, || {
+            self.alloc(plan.total)
+        })?;
         Ok(DeviceArena {
-            buffer,
+            buffer: backing.buffer,
             plan,
             tensors: tensors.to_vec(),
             holds: HoldCount::default(),
-            _funding: funding,
+            _funding: backing._credit,
         })
     }
 }

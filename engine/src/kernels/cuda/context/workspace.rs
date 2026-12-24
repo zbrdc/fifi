@@ -32,16 +32,14 @@
 //! every other context. Nothing between the borrow and its release calls back into the context. A
 //! nested borrow is still a typed error.
 
-use crate::family::mem::resource_ledger::{CommittedAllocation, LedgerReservation};
-use crate::family::mem::{
-    HostFacts, ResourceCategory, ResourceLedger, ResourceOwnerId, ResourceOwnerKind,
-};
+use crate::family::mem::resource_ledger::worker_set::WorkerBacking;
+use crate::family::mem::{HostFacts, ResourceCategory, ResourceLedger};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use super::device_arena::{ArenaHold, HoldCount};
 use super::graph::ensure_closed;
-use super::{CudaContext, DeviceBuffer, Lease, workspace_in_use};
+use super::{ArenaBacking, CudaContext, DeviceBuffer, Lease, workspace_in_use};
 use crate::EngError;
 use crate::kernels::cuda::arena::{ArenaTensor, plan_arena};
 use crate::kernels::cuda::native::{
@@ -66,18 +64,7 @@ pub(super) struct Workspace {
     /// Holds on this allocation. A grown workspace starts with none.
     holds: HoldCount,
     // Must retire after the buffer, including deferred CUDA frees.
-    charge: WorkspaceCharge,
-}
-
-#[derive(Default)]
-struct WorkspaceCharge(Option<CommittedAllocation>);
-
-impl Drop for WorkspaceCharge {
-    fn drop(&mut self) {
-        if let Some(charge) = self.0.take() {
-            CudaContext::retire_after_device_frees(charge);
-        }
-    }
+    charge: Option<WorkerBacking>,
 }
 
 /// How a workspace may change size after it is allocated.
@@ -196,57 +183,24 @@ pub(super) fn place(caps: Activations) -> Result<Placement, EngError> {
 
 impl Workspace {
     pub(super) fn allocate(lease: &Rc<Lease>, caps: Activations) -> Result<Self, EngError> {
-        let placement = place(caps)?;
-        let buffer = DeviceBuffer::allocate(lease, placement.total)?;
+        Self::provision(lease, caps, place(caps)?, None)
+    }
+
+    fn provision(
+        lease: &Rc<Lease>,
+        caps: Activations,
+        placement: Placement,
+        credit: Option<WorkerBacking>,
+    ) -> Result<Self, EngError> {
+        let backing =
+            ArenaBacking::materialize(credit, || DeviceBuffer::allocate(lease, placement.total))?;
         Ok(Self {
-            buffer,
+            buffer: backing.buffer,
             caps,
             placement,
             holds: HoldCount::default(),
-            charge: WorkspaceCharge::default(),
+            charge: backing._credit,
         })
-    }
-
-    fn reserve(
-        ledger: &Arc<ResourceLedger>,
-        owner: ResourceOwnerId,
-        bytes: usize,
-    ) -> Result<LedgerReservation, EngError> {
-        ledger
-            .try_reserve(
-                owner,
-                ledger.canonical_device_domain(),
-                ResourceCategory::ExecutionWorkspace,
-                bytes as u64,
-            )
-            .map_err(|e| EngError::MemoryPlan(format!("CUDA worker workspace: {e}")))
-    }
-
-    fn funded(
-        lease: &Rc<Lease>,
-        caps: Activations,
-        credit: LedgerReservation,
-    ) -> Result<Self, EngError> {
-        let mut workspace = Self::allocate(lease, caps)?;
-        let bytes = workspace.buffer.physical_device_bytes() as u64;
-        if bytes != credit.reserved_bytes() {
-            drop(workspace);
-            CudaContext::retire_after_device_frees(credit);
-            return Err(EngError::MemoryPlan(
-                "CUDA workspace backing mismatch".into(),
-            ));
-        }
-        match credit.commit_bytes(bytes, bytes, bytes) {
-            Ok(charge) => workspace.charge.0 = Some(charge),
-            Err((credit, err)) => {
-                drop(workspace);
-                CudaContext::retire_after_device_frees(credit);
-                return Err(EngError::MemoryPlan(format!(
-                    "CUDA workspace commit: {err}"
-                )));
-            }
-        }
-        Ok(workspace)
     }
 
     pub(super) fn hold(&self) -> ArenaHold {
@@ -283,7 +237,7 @@ impl CudaContext {
                 caps,
                 placement,
                 holds: HoldCount::default(),
-                charge: WorkspaceCharge::default(),
+                charge: None,
             };
             contexts.push(Self::from_workspace(lease, pending, admission.growth));
         }
@@ -292,13 +246,17 @@ impl CudaContext {
         let credits = ledgers
             .iter()
             .map(|ledger| {
-                let owner = ledger.register_owner(ResourceOwnerKind::Engine, "CUDA workspace");
-                Workspace::reserve(ledger, owner, placement.total)
+                WorkerBacking::device(
+                    ledger,
+                    ResourceCategory::ExecutionWorkspace,
+                    placement.total as u64,
+                )
             })
             .collect::<Result<Vec<_>, _>>()?;
         let group = provision(&contexts, ledgers)?;
         for (ctx, credit) in contexts.iter_mut().zip(credits) {
-            *ctx.workspace.get_mut() = Workspace::funded(&ctx.lease, caps, credit)?;
+            *ctx.workspace.get_mut() =
+                Workspace::provision(&ctx.lease, caps, placement, Some(credit))?;
         }
         Ok((contexts, group))
     }
@@ -334,14 +292,13 @@ impl CudaContext {
             ));
         }
         let caps = workspace.caps.union(need);
-        let next = if let Some(charge) = &workspace.charge.0 {
-            let ledger = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(self))?
-                .ok_or_else(|| EngError::MemoryPlan("missing CUDA workspace grant".into()))?;
-            let credit = Workspace::reserve(&ledger, charge.owner(), place(caps)?.total)?;
-            Workspace::funded(&self.lease, caps, credit)?
-        } else {
-            Workspace::allocate(&self.lease, caps)?
-        };
+        // Reserve the entire replacement while the old allocation is still live.
+        let placement = place(caps)?;
+        let credit = self.workspace_credit(placement.total)?;
+        if workspace.charge.is_some() && credit.is_none() {
+            return Err(EngError::MemoryPlan("missing CUDA workspace grant".into()));
+        }
+        let next = Workspace::provision(&self.lease, caps, placement, credit)?;
         #[cfg(test)]
         self.workspace_allocations
             .set(self.workspace_allocations.get() + 1);

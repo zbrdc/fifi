@@ -212,7 +212,7 @@ pub(crate) struct NativeUploadProfile {
 pub(crate) struct CudaContext {
     lease: Rc<Lease>,
     workspace: RefCell<Workspace>,
-    // Only a successful load on THIS context opts its arenas into fixed backing.
+    // Only a successful load on THIS context opts its scratch into fixed backing.
     dense_ledger: RefCell<std::sync::Weak<crate::family::mem::ResourceLedger>>,
     pinned_stage: RefCell<Option<pinned_stage::Stage>>,
     /// The page-locked double buffer of the native weight upload, kept for the next tensor.
@@ -233,14 +233,14 @@ pub(crate) struct CudaContext {
     /// This context's device capability record, built at most once from `device_attrs`.
     device_record: OnceCell<DeviceRef>,
     // Device region of one argmax reduction, allocated on first use.
-    argmax_scratch: RefCell<Option<DeviceBuffer>>,
+    argmax_scratch: RefCell<Option<ArenaBacking>>,
     // Lazy stream and 60-byte compact score buffer for workspace projections, allocated on first use.
-    row_score_lane: RefCell<Option<(DeviceStream, DeviceBuffer)>>,
+    row_score_lane: RefCell<Option<(DeviceStream, ArenaBacking)>>,
     // Lazy shortlist scratch and optional packed grammar-bitmask buffer sharing `row_score_lane`'s stream.
     row_shortlist_scratch: RefCell<Option<(DeviceBuffer, Option<DeviceBuffer>)>>,
     /// Read-only IQ lookup table buffer uploaded once on first use of an in-house IQ1_S/IQ2_*
     /// routed-expert kernel.
-    iq_expert_tables: RefCell<Option<DeviceBuffer>>,
+    iq_expert_tables: RefCell<Option<ArenaBacking>>,
     /// Optional auxiliary stream + fork/done events initialized lazily outside graph capture for
     /// independent multi-stream kernel overlap (`FIFI_CUDA_AUX_STREAM=0` disables).
     aux_lane: OnceCell<(DeviceStream, DeviceEvent, DeviceEvent)>,
@@ -1495,16 +1495,15 @@ impl CudaContext {
             .argmax_scratch
             .try_borrow_mut()
             .map_err(|_| workspace_in_use())?;
-        if scratch_slot
-            .as_ref()
-            .is_none_or(|buffer| buffer.bytes() < native::ARGMAX_SCRATCH_BYTES)
-        {
-            *scratch_slot = Some(DeviceBuffer::allocate(
-                &self.lease,
-                native::ARGMAX_SCRATCH_BYTES,
-            )?);
+        if scratch_slot.is_none() {
+            *scratch_slot = Some(self.projection_scratch(native::ARGMAX_SCRATCH_BYTES)?);
         }
-        let scratch = self.owned(scratch_slot.as_ref().expect("scratch was just ensured"))?;
+        let scratch = self.owned(
+            &scratch_slot
+                .as_ref()
+                .expect("scratch was just ensured")
+                .buffer,
+        )?;
         let _dispatch = self.enter()?;
         let mut workspace = self
             .workspace
@@ -1531,8 +1530,8 @@ impl CudaContext {
             .map_err(|_| workspace_in_use())?;
         if lane.is_none() {
             let stream = self.stream()?;
-            let out = DeviceBuffer::allocate(&self.lease, 64)?;
-            self.upload_at(&out, 0, &[0u8; 64])?;
+            let out = self.projection_scratch(64)?;
+            self.upload_at(&out.buffer, 0, &[0u8; 64])?;
             *lane = Some((stream, out));
         }
         Ok(())
@@ -1683,6 +1682,7 @@ impl CudaContext {
             .try_borrow()
             .map_err(|_| workspace_in_use())?;
         let (stream, out) = lane.as_ref().expect("row_score_lane just ensured");
+        let out = &out.buffer;
         let _ = out.range(0, 60)?;
         self.check_launch_stream(stream)?;
         let lane_ns = lane_started.elapsed().as_nanos() as u64;
@@ -2149,7 +2149,8 @@ impl CudaContext {
             return Ok(());
         }
         let bytes = native::resident::matvec_expert_q::build_iq_tables();
-        let buffer = self.upload(&bytes)?;
+        let buffer =
+            ArenaBacking::materialize(self.workspace_credit(bytes.len())?, || self.upload(&bytes))?;
         let mut slot = self
             .iq_expert_tables
             .try_borrow_mut()
@@ -2173,8 +2174,8 @@ impl CudaContext {
             .iq_expert_tables
             .try_borrow()
             .map_err(|_| workspace_in_use())?;
-        let buffer = slot.as_ref().expect("IQ tables were just ensured");
-        let raw = self.owned(buffer)?;
+        let tables = slot.as_ref().expect("IQ tables were just ensured");
+        let raw = self.owned(&tables.buffer)?;
         let range = native::resident::RawRange::new(raw, offset, bytes).ok_or_else(|| {
             EngError::BadRequest("CUDA IQ lookup table range out of bounds".to_owned())
         })?;

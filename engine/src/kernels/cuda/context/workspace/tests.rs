@@ -167,6 +167,96 @@ fn one_workspace_serves_every_token_count_without_allocating() {
     }
 }
 
+fn bind_dense(ctx: &CudaContext, budget: u64) -> (Arc<ResourceLedger>, WorkerBacking) {
+    use crate::family::mem::resource_ledger::VmmAdmission;
+    let admission = VmmAdmission {
+        ledger: Arc::new(ResourceLedger::discrete(budget + 128, 0)),
+        snapshot_covers_experts: false,
+    };
+    let mut dense = WorkerBacking::step(&admission, ResourceCategory::DenseWeights, 128).unwrap();
+    dense.commit(128).unwrap();
+    ctx.bind_dense_backing(&dense);
+    (admission.ledger, dense)
+}
+
+#[test]
+fn projection_credit_rolls_back_without_displacing_live_backing() {
+    use crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    // Empty buffer and cached facts: exercise real admission without a device query.
+    static SLOTS: AtomicUsize = AtomicUsize::new(0);
+    static FAILED: AtomicBool = AtomicBool::new(false);
+    let lease = Lease::acquire(&SLOTS, &FAILED).unwrap();
+    let caps = small_caps();
+    let workspace = Workspace {
+        buffer: DeviceBuffer::empty(&lease),
+        caps,
+        placement: place(caps).unwrap(),
+        holds: HoldCount::default(),
+        charge: None,
+    };
+    let ctx = CudaContext::from_workspace(lease, workspace, Growth::Unbounded);
+    ctx.device_attrs
+        .set(native::device_info::DeviceAttributes {
+            bus_id: "test:projection".into(),
+            sm_count: 1,
+            compute_capability: (8, 6),
+            l2_cache_bytes: 0,
+            max_persisting_l2_bytes: 0,
+        })
+        .unwrap();
+    assert!(ctx.workspace_credit(1).unwrap().is_none());
+    let (ledger, dense) = bind_dense(&ctx, 4096);
+    let free = || ledger.domain_headroom(DiscreteDevice);
+    let mut live = ctx.workspace_credit(1024).unwrap().unwrap();
+    live.commit(1024).unwrap();
+    assert!(ctx.workspace_credit(3073).is_err());
+    let credit = ctx.workspace_credit(3072).unwrap();
+    let result = ArenaBacking::materialize(credit, || {
+        assert_eq!(free(), 0);
+        Err(EngError::MemoryPlan("allocation refused".into()))
+    });
+    assert!(result.is_err());
+    assert_eq!(free(), 3072);
+    let credit = ctx.workspace_credit(3072).unwrap();
+    assert!(ArenaBacking::materialize(credit, || Ok(DeviceBuffer::empty(&ctx.lease))).is_err());
+    assert_eq!(free(), 3072);
+    drop(live);
+    assert_eq!(free(), 4096);
+    drop(dense);
+    assert_eq!(free(), 4224);
+}
+
+#[test]
+fn dense_projection_grows_only_with_full_replacement_credit() {
+    use crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice;
+    if !device_present("dense_projection_grows_only_with_full_replacement_credit") {
+        return;
+    }
+    let ctx = CudaContext::with_workspace(small_caps()).unwrap();
+    let wide = upload_q8(&ctx, 1024, K);
+    let need = native::activation_bytes(1024, K, 1).unwrap();
+    let budget = place(small_caps().union(need)).unwrap().total as u64;
+    let (ledger, dense) = bind_dense(&ctx, budget);
+    let scratch = ctx.projection_scratch(60).unwrap();
+    let x = input(1, K);
+    assert!(matches!(
+        ctx.linear(&wide, &x),
+        Err(EngError::MemoryPlan(_))
+    ));
+    assert_eq!(ctx.workspace_allocations(), 1);
+    assert_eq!(ledger.domain_headroom(DiscreteDevice), budget - 60);
+    drop(scratch);
+    assert_linear(&ctx, &wide, 1024, 1);
+    assert_linear(&ctx, &wide, 1024, 1);
+    assert_eq!(ctx.workspace_allocations(), 2);
+    assert_eq!(ledger.domain_headroom(DiscreteDevice), 0);
+    drop(ctx);
+    assert_eq!(ledger.domain_headroom(DiscreteDevice), budget);
+    drop(dense);
+}
+
 #[test]
 fn a_larger_call_grows_the_workspace_once_and_never_shrinks_it() {
     if !device_present("a_larger_call_grows_the_workspace_once_and_never_shrinks_it") {
