@@ -936,6 +936,44 @@ fn pooled_cell_pool_total(
     }
 }
 
+/// The reason text for a save that returned without an anchor.
+const NO_ANCHOR_REASON: &str = "the host tier wrote no anchor";
+
+/// Why the host tier wrote no anchor for a KV copy that admission pressure wanted to demote.
+#[derive(Clone, Copy)]
+enum PressureRefusal {
+    /// The save returned without an anchor.
+    NoAnchor,
+    /// The save failed.
+    SaveFailed,
+}
+
+/// Notes one pressure-demotion refusal. The bounded tracer carries every refusal. Standard error
+/// carries the first refusal of each kind, so a host tier that keeps refusing does not fill the
+/// log from every retry loop.
+fn note_pressure_refusal(label: &str, kind: PressureRefusal, reason: &str) {
+    static NOTED: [std::sync::atomic::AtomicBool; 2] = [
+        std::sync::atomic::AtomicBool::new(false),
+        std::sync::atomic::AtomicBool::new(false),
+    ];
+    let (noted, code) = match kind {
+        PressureRefusal::NoAnchor => (&NOTED[0], "no_anchor"),
+        PressureRefusal::SaveFailed => (&NOTED[1], "save_failed"),
+    };
+    tracing::warn!(
+        operation = "park_pressure_refusal",
+        family = label,
+        resource = "kv_cache",
+        outcome = "refused",
+        code,
+        reason,
+        "pressure demotion refused"
+    );
+    if !noted.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("{label}: pressure demotion refused: {reason}");
+    }
+}
+
 impl<E: PartHost> PooledSessions<E> {
     #[cfg(test)]
     pub(crate) fn step_supports_compact_scoring(&self) -> bool {
@@ -3547,7 +3585,8 @@ impl<E: PartHost> PooledSessions<E> {
         self.deactivate()?;
         let mut entry = self.warm_idle.remove(idx);
         self.step.swap_part(&mut entry.part);
-        // `true` when the host tier holds this entry's prefix, or when there was none to hold.
+        // `true` when the host tier holds this entry's prefix, or when no key describes the
+        // part's fed positions.
         let save_res = (|| -> Result<bool> {
             if PartHost::session_parking_armed(&self.step)
                 || PartHost::semantic_anchors_armed(&self.step)
@@ -3584,7 +3623,8 @@ impl<E: PartHost> PooledSessions<E> {
                 mat_res?;
                 Ok(anchor_saved)
             } else {
-                // No host tier is armed, so no anchor exists for this entry.
+                // No host tier is armed, so no anchor exists for this entry. The gate below
+                // cannot see this value: the switch is off in exactly this branch.
                 Ok(false)
             }
         })();
@@ -3593,27 +3633,31 @@ impl<E: PartHost> PooledSessions<E> {
         // host tier writing no anchor for this entry, keep the entry on the device and report
         // that nothing was reclaimed. With the switch off, and outside admission pressure, a
         // failed save drops the entry after the best-effort save, as before.
-        // TODO(park-refusal-bound): the refusal lasts as long as the entry lives; `=0` is the
-        // operator escape until the switch is qualified.
+        // TODO(park-refusal-bound): the refusal repeats on every pressure event for as long as
+        // the host tier writes no anchor; `=0` is the operator escape until the switch is
+        // qualified.
         let refuse_unsaved = reason == ParkReason::MemoryPressure
             && PartHost::pressure_demote_armed(&self.step)
             && !matches!(save_res, Ok(true));
         if refuse_unsaved {
             match &save_res {
-                Err(err) => eprintln!(
-                    "{}: pressure demotion refused: {}",
+                Err(err) => note_pressure_refusal(
                     E::LABEL,
-                    err.describe()
+                    PressureRefusal::SaveFailed,
+                    err.describe().as_str(),
                 ),
-                Ok(_) => eprintln!(
-                    "{}: pressure demotion refused: the host tier wrote no anchor",
-                    E::LABEL
-                ),
+                Ok(_) => {
+                    note_pressure_refusal(E::LABEL, PressureRefusal::NoAnchor, NO_ANCHOR_REASON)
+                }
             }
             let insert_at = idx.min(self.warm_idle.len());
             self.warm_idle.insert(insert_at, entry);
             self.sync_allocated_cells();
-            return Ok(false);
+            // A device fault stays an error: the entry is kept and the caller sees the fault.
+            return match save_res {
+                Err(err @ EngError::Backend { .. }) => Err(err),
+                _ => Ok(false),
+            };
         }
         let began = Instant::now();
         if let Err(err) = self.step.sync_for_reclaim() {
@@ -3757,41 +3801,50 @@ impl<E: PartHost> PooledSessions<E> {
         if self.single {
             return Ok(false);
         }
-        let mut candidate = None;
+        let mut candidates = Vec::new();
         self.idle_slots.retain(|weak| {
             let Some(slot) = weak.upgrade() else {
                 return false;
             };
-            if candidate.is_none() {
-                let inner = slot.inner.borrow();
-                if inner.idle && (inner.part.is_some() || inner.lease.cells() > 0) {
-                    candidate = Some(Rc::clone(&slot));
-                }
+            let inner = slot.inner.borrow();
+            if inner.idle && (inner.part.is_some() || inner.lease.cells() > 0) {
+                candidates.push(Rc::clone(&slot));
             }
             true
         });
-        if let Some(slot) = candidate {
+        for slot in candidates {
             let demote_only = PartHost::pressure_demote_armed(&self.step)
                 && !PartHost::session_parking_armed(&self.step)
                 && !PartHost::semantic_anchors_armed(&self.step);
             if demote_only {
                 match self.save_slot_pressure_anchor(&slot) {
                     // The host tier wrote no anchor for this slot's KV. Never destroy it to
-                    // admit a request: report that nothing was reclaimed.
-                    Err(err) => {
-                        eprintln!(
-                            "{}: pressure demotion refused: {}",
+                    // admit a request: try the next idle slot and then the warm entries, and
+                    // report that nothing was reclaimed after every candidate refused. A device
+                    // fault stays an error.
+                    Err(err @ EngError::Backend { .. }) => {
+                        note_pressure_refusal(
                             E::LABEL,
-                            err.describe()
+                            PressureRefusal::SaveFailed,
+                            err.describe().as_str(),
                         );
-                        return Ok(false);
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        note_pressure_refusal(
+                            E::LABEL,
+                            PressureRefusal::SaveFailed,
+                            err.describe().as_str(),
+                        );
+                        continue;
                     }
                     Ok(false) => {
-                        eprintln!(
-                            "{}: pressure demotion refused: the host tier wrote no anchor",
-                            E::LABEL
+                        note_pressure_refusal(
+                            E::LABEL,
+                            PressureRefusal::NoAnchor,
+                            NO_ANCHOR_REASON,
                         );
-                        return Ok(false);
+                        continue;
                     }
                     Ok(true) => {}
                 }
@@ -6484,7 +6537,10 @@ mod tests {
         disk_tier: bool,
         disk_entries: Vec<Vec<u32>>,
         fail_anchor_plan: bool,
+        fail_anchor_backend: bool,
         anchor_not_saved: bool,
+        /// The first token of a key the host tier writes no anchor for.
+        anchor_not_saved_first_token: Option<u32>,
         anchors: Vec<(Vec<u32>, AnchorKind)>,
         telemetry: Option<Arc<SessionParkTelemetry>>,
         evict_max_cells: usize,
@@ -6569,7 +6625,9 @@ mod tests {
                 disk_tier: false,
                 disk_entries: Vec::new(),
                 fail_anchor_plan: false,
+                fail_anchor_backend: false,
                 anchor_not_saved: false,
+                anchor_not_saved_first_token: None,
                 anchors: Vec::new(),
                 telemetry: None,
                 evict_max_cells: 0,
@@ -7262,10 +7320,22 @@ mod tests {
             if self.fail_anchor_plan {
                 return Err(EngError::MemoryPlan("simulated park storage full".into()));
             }
+            if self.fail_anchor_backend {
+                return Err(EngError::Backend {
+                    operation: "fake anchor save",
+                    message: "simulated device fault".to_owned(),
+                });
+            }
             if self.anchor_not_saved {
                 return Ok(false);
             }
             if cancel.load(std::sync::atomic::Ordering::Relaxed) || key.len() < 2 {
+                return Ok(false);
+            }
+            if let (Some(first), Some(refused)) =
+                (key.first().copied(), self.anchor_not_saved_first_token)
+                && first == refused
+            {
                 return Ok(false);
             }
             if let SaveHint::MaterializeBlocksOnly { .. } = hint {
@@ -8762,6 +8832,7 @@ mod tests {
         Saved,
         CapacityRefused,
         NotSaved,
+        BackendFault,
     }
 
     /// An idle session with parking and semantic anchors off: the turn that needs the larger
@@ -8777,6 +8848,7 @@ mod tests {
         let mut step = fake_with_progressive_kv(262_144, false);
         step.pressure_demote_armed = true;
         step.fail_anchor_plan = matches!(save, FakeAnchorSave::CapacityRefused);
+        step.fail_anchor_backend = matches!(save, FakeAnchorSave::BackendFault);
         step.anchor_not_saved = matches!(save, FakeAnchorSave::NotSaved);
         step.telemetry = Some(Arc::clone(&tel));
         // Turn 0 grows to the 131,072-token rung (enforcement 0); the growth to the
@@ -8934,6 +9006,7 @@ mod tests {
         step.anchoring_armed = true;
         step.pressure_demote_armed = pressure_demote_armed;
         step.fail_anchor_plan = matches!(save, FakeAnchorSave::CapacityRefused);
+        step.fail_anchor_backend = matches!(save, FakeAnchorSave::BackendFault);
         step.anchor_not_saved = matches!(save, FakeAnchorSave::NotSaved);
         step.telemetry = Some(Arc::clone(&tel));
         let (mut engine, mut s1) =
@@ -8963,8 +9036,8 @@ mod tests {
     }
 
     #[test]
-    // TODO(park-pressure-test-gaps): the part-less, short-key and Ok(false) branches, and the
-    // =0 parse, have no test.
+    // TODO(park-pressure-test-gaps): the part-less and short-key branches, and the =0 parse,
+    // have no test.
     fn pressure_keeps_a_warm_entry_the_host_tier_refuses_when_the_switch_is_on() {
         let (mut engine, _s1) =
             auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::CapacityRefused);
@@ -8981,11 +9054,97 @@ mod tests {
     fn pressure_keeps_a_warm_entry_the_host_tier_wrote_no_anchor_for() {
         let (mut engine, _s1) = auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::NotSaved);
         let mut s2 = engine.new_session().expect("s2");
-        engine
+        let err = engine
             .reset_for_request(&mut s2, 80_000, Some(4), false)
             .expect_err("refused because the host tier wrote no anchor for the warm KV");
+        assert!(matches!(err, EngError::MemoryPlan(_)), "{}", err.describe());
         assert!(engine.step.anchors.is_empty(), "no anchor was saved");
         assert_eq!(engine.warm_idle.len(), 1);
+    }
+
+    #[test]
+    fn pressure_keeps_a_warm_entry_and_surfaces_a_device_fault() {
+        let (mut engine, _s1) =
+            auto_mode_warm_entry_under_pressure(true, FakeAnchorSave::BackendFault);
+        let mut s2 = engine.new_session().expect("s2");
+        let err = engine
+            .reset_for_request(&mut s2, 80_000, Some(4), false)
+            .expect_err("the device fault surfaces");
+        assert!(
+            matches!(err, EngError::Backend { .. }),
+            "{}",
+            err.describe()
+        );
+        assert!(engine.step.anchors.is_empty(), "no anchor was saved");
+        assert_eq!(engine.warm_idle.len(), 1);
+    }
+
+    #[test]
+    fn pressure_keeps_an_idle_slot_and_surfaces_a_device_fault() {
+        let (mut engine, mut s1) = demote_only_engine(FakeAnchorSave::BackendFault);
+        let cancel = AtomicBool::new(false);
+
+        let prompt: Vec<u32> = (0..66_000).map(|i| (i % 7) + 1).collect();
+        engine
+            .reset_for_request(&mut s1, prompt.len() + 16, Some(4), true)
+            .expect("first turn");
+        engine.prefill(&mut s1, &prompt).expect("prefill");
+        let mut g1 = generation(2);
+        engine.decode(&mut s1, &mut g1).expect("decode");
+        let first_turn_history = engine.history(&s1).to_vec();
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("idle");
+
+        let mut continuation = first_turn_history.clone();
+        continuation.extend_from_slice(&[3, 4]);
+        let mut s2 = engine.new_session().expect("s2");
+        let err = engine
+            .reset_for_request(&mut s2, continuation.len() + 8, Some(4), true)
+            .expect_err("the device fault surfaces");
+        assert!(
+            matches!(err, EngError::Backend { .. }),
+            "{}",
+            err.describe()
+        );
+        assert!(engine.step.anchors.is_empty());
+        assert!(engine.session_has_part(&s1));
+    }
+
+    #[test]
+    fn a_refusing_idle_slot_does_not_shadow_the_next_reclaimable_slot() {
+        let mut step = Fake::new(false);
+        step.pressure_demote_armed = true;
+        step.anchor_not_saved_first_token = Some(1);
+        let (mut engine, mut a) =
+            PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine");
+        engine
+            .reset_for_request(&mut a, 100, None, false)
+            .expect("a");
+        let mut b = engine.new_session().expect("b");
+        engine
+            .reset_for_request(&mut b, 100, None, false)
+            .expect("b");
+        for (session, key) in [(&a, [1u32, 2, 3]), (&b, [4, 5, 6])] {
+            {
+                let mut inner = session.slot.inner.borrow_mut();
+                inner.idle = true;
+                inner.valid_prefix = Arc::from(key);
+            }
+            engine.track_idle_slot(&session.slot);
+        }
+        assert!(
+            engine
+                .reclaim_one_idle_or_warm_for_pressure()
+                .expect("reclaim")
+        );
+        assert!(
+            engine.session_has_part(&a),
+            "the refusing slot keeps its KV"
+        );
+        assert!(!engine.session_has_part(&b), "the next slot was demoted");
+        assert_eq!(engine.step.anchors.len(), 1);
+        assert_eq!(engine.step.anchors[0].0, vec![4, 5, 6]);
     }
 
     #[test]
