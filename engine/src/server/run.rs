@@ -3,10 +3,10 @@
 //! `SIGTERM` or `SIGINT` stops the listener, lets the running requests finish,
 //! stops the engine threads, and returns. The caller then exits with code 0.
 //!
-//! The engines load on their own threads after the listener is bound. If every engine ends
-//! its load in a failed state (for example a refused CUDA admission), the server stops by
-//! itself and returns the engine's own failure, so the process exits non-zero with that
-//! message on stderr. One live engine keeps the server up.
+//! The engines load on their own threads after the listener is bound. For a failed load of every
+//! engine (for example a refused CUDA admission), the server stops by itself and returns the
+//! engine's own failure. Thus the process exits non-zero with that message on stderr. One live
+//! engine keeps the server up.
 
 use std::io::Write as _;
 
@@ -117,12 +117,11 @@ fn purge_kv_caches(_config: &Config) -> Result<(), StartupError> {
 /// The call returns after a shutdown signal, the end of the running requests
 /// and the end of the supervised workers.
 ///
-/// Diagnostic commands (`doctor`, `check`, `config validate`, `--help`,
-/// `--version`) are dispatched first and never start the server; see
-/// `capability::cli`. The probing they do can latch the CUDA backend on
-/// failure, which is safe only because they run instead of serving. A
-/// leading `serve` is stripped, so `fifisrv serve --config <path>` and
-/// `fifisrv --config <path>` are the same invocation.
+/// Diagnostic commands (`doctor`, `check`, `config validate`, `--help`, `--version`) are
+/// dispatched first and never start the server. See `capability::cli`. The probing they do can
+/// latch the CUDA backend on failure, which is safe only because they run instead of serving. A
+/// leading `serve` is stripped, so `fifisrv serve --config <path>` and `fifisrv --config <path>`
+/// are the same invocation.
 pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
     // The diagnostic subscriber is installed first, so a start that fails still has levels,
     // timestamps and spans on its lines. It is off unless FIFI_TRACE says on.
@@ -358,11 +357,10 @@ fn shutdown_failure(id: &str, report: &ShutdownReport) -> Option<String> {
     })
 }
 
-/// Applies the per-entry replay opt-outs to a freshly built bundle and
-/// reports the effective state on stderr (the template's own load line
-/// shows the default resolution, before these overrides). Called while the
-/// bundle is still uniquely held: an opt-out that cannot be applied is a
-/// startup error, never a silent skip.
+/// Applies the per-entry replay opt-outs to a freshly built bundle and reports the effective state
+/// on stderr. The template's own load line shows the default resolution, before these overrides.
+/// Called while the bundle is still uniquely held: an opt-out that cannot be applied is a startup
+/// error, never a silent skip.
 fn apply_replay_overrides(
     id: &str,
     bundle: &mut Arc<TokenizerBundle>,
@@ -399,13 +397,13 @@ enum SpellCheck {
     Off,
     /// The dictionary with its word lists, as the route reports through.
     Loaded(Arc<crate::text::spellcheck::SpellChecker>),
-    /// The dictionary or one of its word lists failed to load. The engine starts without the
-    /// spell check and the route answers 400; inference is never withheld over a word list.
+    /// The dictionary or one of its word lists failed to load. The engine starts without the spell
+    /// check and the route answers 400. Inference is never withheld over a word list.
     Failed(crate::text::spellcheck::LoadError),
 }
 
 impl SpellCheck {
-    /// The dictionary the route reports through, if the spell check is on.
+    /// The dictionary the route reports through for a spell check that is on.
     fn checker(&self) -> Option<Arc<crate::text::spellcheck::SpellChecker>> {
         match self {
             SpellCheck::Loaded(checker) => Some(Arc::clone(checker)),
@@ -414,7 +412,7 @@ impl SpellCheck {
     }
 
     /// The effective `spell_check` row: the dictionary's file name, or `off` with the reason a
-    /// client may read (file names, never a host path; the paths are on stderr).
+    /// client may read. The reason holds file names, never a host path. The paths are on stderr.
     fn dictionary_value(&self) -> String {
         match self {
             SpellCheck::Loaded(checker) => checker.name().to_string(),
@@ -423,8 +421,8 @@ impl SpellCheck {
         }
     }
 
-    /// The effective `spell_check_terms` row: the word lists the dictionary loaded by file
-    /// name, `none` for the dictionary alone, `off` when the spell check is off.
+    /// The effective `spell_check_terms` row: the word lists the dictionary loaded by file name,
+    /// `none` for the dictionary alone, `off` for a spell check that is off.
     fn word_lists_value(&self) -> String {
         match self {
             SpellCheck::Loaded(checker) if checker.word_lists().is_empty() => "none".to_string(),
@@ -434,10 +432,10 @@ impl SpellCheck {
     }
 }
 
-/// The spell-check dictionary `POST /v1/spell-check` reports through for this entry. The word
-/// lists are the shipped ones when the entry omits `spell_check_terms`, else the named files.
-/// A dictionary that cannot load is an auxiliary failure: the engine starts without it, the
-/// route answers 400, and the reason is on stderr.
+/// The spell-check dictionary `POST /v1/spell-check` reports through for this entry. The word lists
+/// are the shipped ones for an entry that omits `spell_check_terms`, else the named files. A
+/// dictionary that cannot load is an auxiliary failure: the engine starts without it, the route
+/// answers 400, and the reason is on stderr.
 fn resolve_spell_check(id: &str, config: &EngineConfig) -> SpellCheck {
     let Some(dictionary) = config.spell_check.as_deref() else {
         return SpellCheck::Off;
@@ -468,14 +466,12 @@ fn resolve_spell_check(id: &str, config: &EngineConfig) -> SpellCheck {
     }
 }
 
-/// Renders engine loading stages on stderr while any engine is still
-/// loading: one line per real stage transition (the family's own start
-/// code announces them; nothing is invented here), then one ready line
-/// with the elapsed time. Failure lines are NOT printed here — the
-/// existing failure log owns them — so this thread only ever reports
-/// what is true at the moment it polls: a stage only after the engine
-/// announced it, ready only after the state is `Ready`. Exits by itself
-/// once every engine has settled.
+/// Renders engine loading stages on stderr while any engine is still loading. The thread writes one
+/// line per real stage transition, then one ready line with the elapsed time. The family's own
+/// start code announces the stages. Nothing is invented here. Failure lines are NOT printed here:
+/// the existing failure log owns them. Thus this thread only ever reports what is true at the
+/// moment it polls. It reports a stage only after the engine announced it, and ready only after the
+/// state is `Ready`. Exits by itself after every engine has settled.
 pub(crate) fn spawn_stage_reporter(entries: &[super::state::EngineEntry]) {
     let watched: Vec<(String, crate::sched::worker::EngineHandle)> = entries
         .iter()
@@ -533,10 +529,11 @@ fn load_sampling_defaults(
 }
 
 /// Starts every engine of the configuration. A failure names the engine. Every entry carries the
-/// `prefix_reuse` flag of the configuration file to the chat handler and to the Q36 engine
-/// start, whose session-cap rule reads it (`family::qwen::qwen36::settings::check_prefix_reuse_cap`),
-/// and the sampling defaults that its `generation_config.json` sets together with the flag of
-/// whether that file supplied them and the policy that read it (the start line quotes all three).
+/// `prefix_reuse` flag of the configuration file to the chat handler and to the Q36 engine start.
+/// The session-cap rule of that engine start reads the flag
+/// (`family::qwen::qwen36::settings::check_prefix_reuse_cap`). Every entry also carries the
+/// sampling defaults that its `generation_config.json` sets, the flag of whether that file supplied
+/// them, and the policy that read it. The start line quotes all three.
 fn start_engines(file: &Config) -> Result<(Vec<Engine>, Vec<EngineEntry>), StartupError> {
     #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
     if crate::family::mlx_budget::enabled_with_default(file.engines.iter().any(|entry| {
@@ -566,11 +563,10 @@ fn start_engines(file: &Config) -> Result<(Vec<Engine>, Vec<EngineEntry>), Start
     Ok((engines, entries))
 }
 
-/// Starts one configured engine: the exact body of the boot loop,
-/// lifted so the runtime add route (`POST /v1/engines`) starts
-/// engines through the same checks and notes as boot — one loader,
-/// one evidence trail. `file_prefix_reuse` is the configuration
-/// file's flag, the one input the loop body took from the document.
+/// Starts one configured engine: the exact body of the boot loop. The body is lifted so the runtime
+/// add route (`POST /v1/engines`) starts engines through the same checks and notes as boot — one
+/// loader, one evidence trail. `file_prefix_reuse` is the configuration file's flag, the one input
+/// the loop body took from the document.
 pub(crate) fn start_one(
     config: &crate::server::config::EngineConfig,
     file_prefix_reuse: Option<bool>,
@@ -851,9 +847,9 @@ pub(crate) fn start_one(
     Ok((engine, entry))
 }
 
-/// The start line of one engine: the effective sampling defaults, the file they came from, and
-/// whether the extensions policy (`FIFI_SAMPLING_FILE_EXTENSIONS`) governed the read. The line
-/// quotes the path of `generation_config.json` and the values in force, so a wrong default is
+/// The start line of one engine: the effective sampling defaults, the file they came from,
+/// and whether the extensions policy (`FIFI_SAMPLING_FILE_EXTENSIONS`) governed the read. The line
+/// quotes the path of `generation_config.json` and the values in force. Thus a wrong default is
 /// visible before the first request, and a receipt shows which policy applied.
 fn defaults_line(
     id: &str,
@@ -931,9 +927,9 @@ fn check_family_backend(config: &EngineConfig) -> Result<(), EngError> {
 }
 
 /// The sampling defaults that the weights file of a family carries in its header, with the file
-/// they came from. A Raon-1 entry reads its file; a lone GGUF file reads its own first shard
-/// without scanning siblings; any other GGUF directory without a `generation_config.json` reads
-/// the first GGUF that carries a vocabulary. `None` when there is no such file.
+/// they came from. A Raon-1 entry reads its file. A lone GGUF file reads its own first shard
+/// without scanning siblings. Any other GGUF directory without a `generation_config.json` reads the
+/// first GGUF that carries a vocabulary. `None` without such a file.
 fn header_defaults(
     config: &EngineConfig,
 ) -> Result<Option<(std::path::PathBuf, SamplingDefaults)>, EngError> {
@@ -959,10 +955,9 @@ fn header_defaults(
     Ok(Some((file, values)))
 }
 
-/// One family's start result: the uniform shape every factory already
-/// produces de facto (engine handle, tokenizer bundle, context limit),
-/// plus the resolved per-key configuration rows where a family composes
-/// them (empty otherwise).
+/// One family's start result: the uniform shape every factory already produces de facto (engine
+/// handle, tokenizer bundle, context limit). The result also holds the resolved per-key
+/// configuration rows for a family that composes them. The rows are empty otherwise.
 pub(crate) struct StartedEngine {
     pub(crate) engine: Engine,
     pub(crate) bundle: Arc<TokenizerBundle>,
@@ -1079,10 +1074,9 @@ fn prefix_reuse_origin_of(
     }
 }
 
-/// Origin for a family whose prefix reuse is gated behind a FIFI_* switch
-/// (flint's fail-closed rollback, inkling2_mini Metal's opt-in / hardware
-/// envelope): an explicit request the served decision turns off is
-/// IgnoredOnThisBackend, not ConfigFile. `resolved` is the served decision.
+/// Origin for a family whose prefix reuse is gated behind a FIFI_* switch (flint's fail-closed
+/// rollback, inkling2_mini Metal's opt-in / hardware envelope). An explicit request that the served
+/// decision turns off is IgnoredOnThisBackend, not ConfigFile. `resolved` is the served decision.
 fn gated_reuse_origin(
     config: &EngineConfig,
     resolved: bool,
@@ -1997,8 +1991,8 @@ fn start_sensenova(
     })
 }
 
-/// The Raon-1 row. The weights are one GGUF file of architecture `raon1` (a directory may also
-/// hold a draft model, which is skipped); the tokenizer comes from the same file.
+/// The Raon-1 row. The weights are one GGUF file of architecture `raon1`. A directory may also hold
+/// a draft model, which is skipped. The tokenizer comes from the same file.
 fn start_raon1(
     config: &EngineConfig,
     prefix_reuse: bool,
@@ -2060,8 +2054,8 @@ fn start_raon1(
     })
 }
 
-/// The MiniCPM5 row. The weights are one GGUF file of architecture `minicpm5_moe`; the
-/// tokenizer bundle and the chat template come from the same file.
+/// The MiniCPM5 row. The weights are one GGUF file of architecture `minicpm5_moe`. The tokenizer
+/// bundle and the chat template come from the same file.
 fn start_minicpm5(
     config: &EngineConfig,
     prefix_reuse: bool,
@@ -2260,22 +2254,19 @@ const FAMILY_STARTERS: &[(&str, Starter)] = &[
     (fake::FAMILY, start_fake),
 ];
 
-/// The families whose weights live for the whole process: the Qwen3.6 and
-/// Flash-Next starters allocate them once and never free them (their
-/// one-engine-per-process guard refuses a second start for the same
-/// reason). Stopping such an engine ends its jobs but returns no memory
-/// until the server process restarts.
+/// The families whose weights live for the whole process: the Qwen3.6 and Flash-Next starters
+/// allocate them once and never free them. For the same reason, their one-engine-per-process guard
+/// refuses a second start. Stopping such an engine ends its jobs but returns no memory until the
+/// server process restarts.
 pub(crate) fn holds_memory_until_restart(family: &str) -> bool {
     super::family_registry::holds_memory_until_restart(family)
 }
 
-/// The per-entry prefix-reuse decision, pure in its inputs so the family
-/// exclusion is testable without an engine. The engine's own key wins over the
-/// file flag; with both unset the flag resolves to the family default (on only
-/// for the qualified reuse paths, and only on the CUDA build). Either explicit
-/// flag overrides for every family. Flint additionally needs the env opt-in
-/// (FIFI_FLINT_PREFIX_REUSE, read once at load) because its snapshots are not
-/// qualified yet.
+/// The per-entry prefix-reuse decision, pure in its inputs so the family exclusion is testable
+/// without an engine. The engine's own key wins over the file flag. With both unset, the flag
+/// resolves to the family default (on only for the qualified reuse paths, and only on the CUDA
+/// build). Either explicit flag overrides for every family. Flint additionally needs the env opt-in
+/// (FIFI_FLINT_PREFIX_REUSE, read once at load) because its snapshots are not qualified yet.
 #[cfg(test)]
 fn entry_prefix_reuse(engine: &EngineConfig, file_flag: Option<bool>, flint_opt_in: bool) -> bool {
     entry_prefix_reuse_with(engine, file_flag, flint_opt_in, false)
@@ -2295,14 +2286,13 @@ fn entry_prefix_reuse_with(
         && (engine.family != flint::FAMILY || flint_opt_in)
 }
 
-/// The unset-key default: on only where reuse is qualified - Flash-Next CUDA,
-/// Qwen3.6 CUDA, Bolt (`gemma4`) CUDA, Inkling 2 Loop (`inkling2_loop`) CUDA,
-/// Raon-1 (`raon1`) CUDA, and Qwen3.6 Apple Silicon MLX when host memory fits -
-/// and off everywhere else. Two Qwen3.6 CUDA modes also resolve OFF when the
-/// key is omitted - the tiered experts and the P2P store (Q36_P2P_PREFIX=1) -
-/// because they mark a boundary nothing restores: PrefixMemory stays Disabled
-/// for them, so the worker would split the prefill and save a tip it can never
-/// reuse.
+/// The unset-key default is on only where reuse is qualified, and off everywhere else. The
+/// qualified paths are Flash-Next CUDA, Qwen3.6 CUDA, Bolt (`gemma4`) CUDA, and Inkling 2 Loop
+/// (`inkling2_loop`) CUDA. The other qualified paths are Raon-1 (`raon1`) CUDA and Qwen3.6 Apple
+/// Silicon MLX on a host whose memory fits. Two Qwen3.6 CUDA modes also resolve OFF for an omitted
+/// key, because they mark a boundary nothing restores. The two modes are the tiered experts and the
+/// P2P store (Q36_P2P_PREFIX=1). PrefixMemory stays Disabled for them, so the worker would split
+/// the prefill and save a tip it can never reuse.
 pub(crate) fn default_prefix_reuse(engine: &EngineConfig) -> bool {
     default_prefix_reuse_with(engine, std::env::var_os("Q36_P2P_PREFIX").as_deref())
 }
@@ -2430,15 +2420,13 @@ pub(crate) fn family_starter(family: &str) -> Option<Starter> {
         .map(|&(_, starter)| starter)
 }
 
-/// The startup line for the block prefix-match. The helper only formats:
-/// `None` when the config opted out of `prefix_reuse` or when the engine's
-/// ready note reported that the built executor's store cannot cut a rolling
-/// Block entry (the worker plans intermediate save points only for a store
-/// with at least two LRU entries; today that is the MLX Q36-style start with
-/// `prefix_reuse` - Qwen3.6 and dense Qwen3.8). Test suppression is the
-/// caller's job: the startup site passes no note under `cfg!(test)`. A
-/// rolled-back spacing prints the off line so a stray rollback stays
-/// visible.
+/// The startup line for the block prefix-match. The helper only formats. It returns `None` for a
+/// config that opted out of `prefix_reuse`. It also returns that value for an engine whose ready
+/// note reported that the built executor's store cannot cut a rolling Block entry. The worker plans
+/// intermediate save points only for a store with at least two LRU entries. Today that is the MLX
+/// Q36-style start with `prefix_reuse` - Qwen3.6 and dense Qwen3.8. Test suppression is the
+/// caller's job: the startup site passes no note under `cfg!(test)`. A rolled-back spacing prints
+/// the off line so a stray rollback stays visible.
 fn block_match_line(
     id: &str,
     prefix_reuse: bool,
@@ -2454,14 +2442,12 @@ fn block_match_line(
     })
 }
 
-/// The one-shot engine note that prints to `sink`: on [`EngineNote::Ready`]
-/// it prints [`block_match_line`] - the cuts flag AND the executor's own
-/// spacing, so the line can never disagree with the executor that will do
-/// the cutting - and on [`EngineNote::Failed`] it prints the failure line
-/// `/ready`'s log builds (`engine {id} failed: {cause}`), so a load that
-/// fails before anyone polls the server is no longer silent. The sink is a
-/// parameter so a test can capture the line (the production sink is
-/// stderr, where a broken pipe must not fail the engine).
+/// The one-shot engine note that prints to `sink`. On [`EngineNote::Ready`] it prints
+/// [`block_match_line`]: the cuts flag AND the executor's own spacing. Thus the line can never
+/// disagree with the executor that will do the cutting. On [`EngineNote::Failed`] it prints the
+/// failure line `/ready`'s log builds (`engine {id} failed: {cause}`). Thus a load that fails
+/// before anyone polls the server is no longer silent. The sink is a parameter so a test can
+/// capture the line. The production sink is stderr, where a broken pipe must not fail the engine.
 fn block_match_note<S>(id: &str, prefix_reuse: bool, sink: S) -> ReadyNote
 where
     S: FnOnce(&str) + Send + 'static,
@@ -2486,17 +2472,16 @@ fn describe(error: &EngError) -> String {
 /// How often the boot watch reads the engine states.
 const BOOT_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Resolves when startup has failed for good: every engine has left `Loading` and none of
-/// them can take a job. It never resolves once any engine is `Ready` or `Busy` (a server with
-/// one live engine keeps serving; `/ready` and `/v1/models` show the failed ones), and it
-/// never resolves for a server with no engines (which `Config` rejects; the guard is defensive).
-/// The watch samples every `BOOT_WATCH_INTERVAL`: an engine that is Ready for less than one
-/// sample and then fails natively is not seen as live. That needs a job queued during the
-/// load, and the cost is only an early exit of a server that was never useful.
+/// Resolves for a startup that has failed for good: every engine has left `Loading` and none of
+/// them can take a job. It never resolves after any engine is `Ready` or `Busy`. A server with one
+/// live engine keeps serving, and `/ready` and `/v1/models` show the failed ones. It also never
+/// resolves for a server with no engines. `Config` rejects such a server. The guard is defensive.
+/// The watch samples every `BOOT_WATCH_INTERVAL`: an engine that is Ready for less than one sample
+/// and then fails natively is not seen as live. That needs a job queued during the load, and the
+/// cost is only an early exit of a server that was never useful.
 ///
-/// The engine threads load in the background after the listener is bound, so without this
-/// watch a refused load (for example "cuda admission") leaves a process that is up and never
-/// ready.
+/// The engine threads load in the background after the listener is bound. Thus, without this watch,
+/// a refused load (for example "cuda admission") leaves a process that is up and never ready.
 async fn boot_failed(handles: &[crate::sched::worker::EngineHandle]) {
     use crate::sched::worker::EngineState;
     if handles.is_empty() {
@@ -2518,9 +2503,9 @@ async fn boot_failed(handles: &[crate::sched::worker::EngineHandle]) {
 }
 
 /// Resolves once an engine has failed natively and no engine can still serve, in a supervised
-/// worker only. Its exit hands the device memory back and the front replaces the worker, which
-/// also drops its host-ledger promise; the worker's own stop already refuses to flush a natively
-/// failed executor. Without the marker the future never resolves.
+/// worker only. Its exit hands the device memory back and the front replaces the worker, which also
+/// drops its host-ledger promise. The worker's own stop already refuses to flush a natively failed
+/// executor. Without the marker the future never resolves.
 async fn terminal_failure(handles: &[crate::sched::worker::EngineHandle], enabled: bool) {
     use crate::sched::worker::EngineState;
     if !enabled {
@@ -2544,18 +2529,18 @@ async fn terminal_failure(handles: &[crate::sched::worker::EngineHandle], enable
     }
 }
 
-/// Serves until `shutdown` resolves or every engine has failed to load. In the second case
-/// the server drains and returns `Ok`; the caller's engine shutdown reports the recorded
-/// causes, so the process exits non-zero with the engine's own message on stderr.
+/// Serves until `shutdown` resolves or every engine has failed to load. In the second case the
+/// server drains and returns `Ok`. The caller's engine shutdown reports the recorded causes, so the
+/// process exits non-zero with the engine's own message on stderr.
 ///
-/// In the second case the process is already ending with a failure, and the drain is short:
-/// no engine can take a job, so every in-flight request fails at once. A SIGTERM that arrives
-/// during that drain is absorbed by the installed handler and changes nothing, since the exit
-/// is already under way.
+/// In the second case the process is already ending with a failure, and the drain is short. No
+/// engine can take a job, so every in-flight request fails at once. A SIGTERM that arrives during
+/// that drain is absorbed by the installed handler and changes nothing, since the exit is already
+/// under way.
 ///
-/// A supervised worker (started by a front with `supervisor::SUPERVISED_ENV`) also ends when an
-/// engine has failed natively and none can serve: it exits the same way, and the front's
-/// residency manager replaces it. An operator-run server keeps answering the failure.
+/// A supervised worker (started by a front with `supervisor::SUPERVISED_ENV`) also ends after a
+/// native engine failure that leaves no engine able to serve. It exits the same way, and the
+/// front's residency manager replaces it. An operator-run server keeps answering the failure.
 pub(crate) async fn serve(
     listener: TcpListener,
     state: Arc<AppState>,
@@ -2608,9 +2593,9 @@ async fn serve_with_exit_policy(
     .map_err(|error| StartupError(format!("stopping the supervised workers: {error}")))
 }
 
-/// The call needs a running Tokio runtime. A signal that arrives before the first poll is not
-/// lost. A second signal after the first asks a waiting disk-cache flush to give up. When the process cannot install the handlers, the future waits for the interrupt
-/// signal alone.
+/// The call needs a running Tokio runtime. A signal that arrives before the first poll is not lost.
+/// A second signal after the first asks a waiting disk-cache flush to give up. For a process that
+/// cannot install the handlers, the future waits for the interrupt signal alone.
 fn shutdown_signal() -> impl Future<Output = ()> + Send + 'static {
     #[cfg(unix)]
     let streams = {

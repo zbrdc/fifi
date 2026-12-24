@@ -1,20 +1,19 @@
 //! Opt-in, read-only, low-frequency (1 Hz) native NVML GPU telemetry and
 //! serving energy-efficiency accounting.
 //!
-//! Activated by `FIFI_NVML_TELEMETRY=1` (default `0`). When disabled, no NVML
-//! library is loaded, no background thread is spawned, and `/metrics` / `/v1/slo`
-//! outputs remain unchanged.
+//! Activated by `FIFI_NVML_TELEMETRY=1` (default `0`). In the disabled state, the server
+//! loads no NVML library, spawns no background thread, and leaves the `/metrics` / `/v1/slo`
+//! outputs unchanged.
 //!
 //! Design properties:
-//! - **Off the hot path**: a dedicated `nvml-telemetry` thread wakes once per second
-//!   on a `Condvar`, updates an `RwLock<NvmlTelemetrySnapshot>`, and exits immediately
-//!   on `Drop`.
-//! - **Read-only & resilient**: dynamically loads `libnvidia-ml.so.1` with query-only
-//!   symbols. Missing libraries, driver/init failures, or per-metric permission errors
-//!   degrade gracefully without blocking serving.
-//! - **Honest efficiency accounting**: keeps request-level energy per token, active vs
-//!   idle GPU energy, phase-attributed prefill/decode estimates, and SLO-timely tokens/J
-//!   explicitly separated alongside raw cumulative counters for exact Prometheus `rate()`.
+//! - **Off the hot path**: a dedicated `nvml-telemetry` thread wakes once per second on a
+//!   `Condvar`, updates an `RwLock<NvmlTelemetrySnapshot>`, and exits immediately on `Drop`.
+//! - **Read-only & resilient**: dynamically loads `libnvidia-ml.so.1` with query-only symbols.
+//!   Missing libraries, driver/init failures, or per-metric permission errors degrade gracefully
+//!   without blocking serving.
+//! - **Honest efficiency accounting**: keeps request-level energy per token, active vs idle GPU
+//!   energy, phase-attributed prefill/decode estimates, and SLO-timely tokens/J explicitly
+//!   separated. These stay alongside the raw cumulative counters for exact Prometheus `rate()`.
 
 mod ffi;
 
@@ -52,8 +51,8 @@ const POWER_OR_THERMAL_MASK: u64 = REASON_SW_POWER_CAP
     | REASON_HW_THERMAL
     | REASON_HW_POWER_BRAKE;
 
-/// Parses [`NVML_TELEMETRY_VAR`]: unset or `"0"` disables NVML telemetry; `"1"` enables it;
-/// any other value is refused with `BadRequest`.
+/// Parses [`NVML_TELEMETRY_VAR`]: unset or `"0"` disables NVML telemetry. `"1"` enables it. The
+/// function refuses any other value with `BadRequest`.
 pub(crate) fn parse_nvml_telemetry_env(raw: Option<&str>) -> Result<bool, EngError> {
     match raw {
         None | Some("0") => Ok(false),
@@ -222,8 +221,8 @@ impl ServingTokenCounters {
     /// Records one completed inference request (lock-free relaxed atomics).
     ///
     /// - `prefill_tokens` counts freshly prefilled prompt tokens (`prompt_tokens - reused_tokens`).
-    /// - `timely_decode_tokens` counts `completion_tokens` when `slo` defines an explicit
-    ///   TTFT or TPOT contract and the request satisfied every configured budget.
+    /// - `timely_decode_tokens` counts `completion_tokens` for a request that satisfied every
+    ///   configured budget and whose `slo` defines an explicit TTFT or TPOT contract.
     pub(crate) fn record_completed(&self, req: CompletedRequestStats) {
         let freshly_prefilled = req.prompt_tokens.saturating_sub(req.reused_tokens);
         self.completed_requests.fetch_add(1, Ordering::Relaxed);
@@ -313,7 +312,7 @@ pub(crate) struct ServingEfficiency {
     /// Phase-attributed estimate: `active_gpu_energy * decode_time_share / decode_tokens`.
     pub(crate) joules_per_decode_token_phase_est: Option<f64>,
     pub(crate) decode_tokens_per_joule_phase_est: Option<f64>,
-    /// SLO-timely decode tokens per total GPU joule (populated when an SLO contract is active).
+    /// SLO-timely decode tokens per total GPU joule (populated for an active SLO contract).
     pub(crate) timely_decode_tokens_per_joule: Option<f64>,
     pub(crate) joules_per_timely_decode_token: Option<f64>,
 }
@@ -503,7 +502,8 @@ pub(crate) struct NvmlSampler {
 }
 
 impl NvmlSampler {
-    /// Starts NVML telemetry if `FIFI_NVML_TELEMETRY=1`, returning `Ok(None)` when disabled.
+    /// Starts NVML telemetry for `FIFI_NVML_TELEMETRY=1` and returns `Ok(None)` in the
+    /// disabled state.
     ///
     /// Never fails startup on missing NVML libraries, driver errors, or permissions:
     /// degrades gracefully to an `available = false` snapshot and logs once to stderr.

@@ -1,7 +1,7 @@
 //! Request parsing and reply rendering for `POST /v1/score`.
 //!
-//! The endpoint is a documented `fifi` extension. Text and token inputs are exclusive per
-//! region; sampling fields are refused because the score is always the raw model distribution.
+//! The endpoint is a documented `fifi` extension. Text and token inputs are exclusive per region.
+//! The endpoint refuses sampling fields because the score is always the raw model distribution.
 
 use super::error::ServerError;
 use super::messages::bad;
@@ -24,9 +24,9 @@ pub(super) struct ScoreInput {
     pub(super) include_prompt_logprobs: bool,
 }
 
-/// Fields that would make the result a sampling-transformed distribution. They are refused
-/// rather than ignored: a caller that asks for temperature must not receive an untransformed
-/// score labelled as if it had been applied.
+/// Fields that would make the result a sampling-transformed distribution. They are refused rather
+/// than ignored: a caller that asks for temperature must not receive an untransformed score
+/// labelled as sampling-transformed.
 const SAMPLING_FIELDS: [&str; 20] = [
     "temperature",
     "top_p",
@@ -50,9 +50,9 @@ const SAMPLING_FIELDS: [&str; 20] = [
     "stream_options",
 ];
 
-/// Fields that would constrain the token distribution through a grammar. The score is the raw
-/// model distribution, so these are refused rather than ignored: a grammar-shaped request must
-/// not receive an unconstrained score labelled as if the grammar had run.
+/// Fields that would constrain the token distribution through a grammar. The score is the raw model
+/// distribution, so these are refused rather than ignored. A grammar-shaped request must not
+/// receive an unconstrained score labelled as grammar-constrained.
 const GRAMMAR_FIELDS: [&str; 7] = [
     "grammar",
     "grammar_json",
@@ -143,8 +143,8 @@ fn token_ids(items: &[Value], field: &str) -> Result<Vec<u32>, ServerError> {
         .collect()
 }
 
-/// The wire reply. `nll`, `mean_logprob`, `perplexity`, and `entropy` are `null` when the
-/// continuation is empty; `prompt_logprobs[0]` is always `null`.
+/// The wire reply. `nll`, `mean_logprob`, `perplexity`, and `entropy` are `null` for an empty
+/// continuation. `prompt_logprobs[0]` is always `null`.
 pub(super) fn score_reply(model: &str, output: ScoreOutput) -> Value {
     let prompt_logprobs: Vec<Value> = output
         .prompt

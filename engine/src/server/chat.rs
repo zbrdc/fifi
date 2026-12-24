@@ -75,7 +75,7 @@ pub(super) async fn read_body(body: Body) -> Result<axum::body::Bytes, ServerErr
 }
 
 /// Adds this process's execution identity digest to a completion response while the switch
-/// (`FIFI_EXECUTION_FINGERPRINT`) is on; the response is unchanged while it is off.
+/// (`FIFI_EXECUTION_FINGERPRINT`) is on. The response is unchanged while the switch is off.
 pub(crate) fn with_execution_identity(response: Response) -> Response {
     match crate::family::execution_identity::process_identity() {
         Some(identity) => with_identity_digest(response, &identity.digest),
@@ -92,8 +92,8 @@ fn with_identity_digest(mut response: Response, digest: &str) -> Response {
     response
 }
 
-/// Adds the budget as admission planned it to a completion response while the same switch is
-/// on; the response is unchanged while it is off.
+/// Adds the budget as admission planned it to a completion response while the same switch is on.
+/// The response is unchanged while the switch is off.
 pub(crate) fn with_budget(response: Response, budget: &BudgetPlan) -> Response {
     if crate::family::execution_identity::process_identity().is_none() {
         return response;
@@ -863,11 +863,10 @@ fn failed(log: &mut RequestLog, error: impl Into<ServerError>) -> ServerError {
     error
 }
 
-/// `ENGINESRV_WARM_TURNS`: the repo's fail-safe default-on switch
-/// (`env_allows_default_on`). Absent keeps the new default ON; once set,
-/// only "1"/"true"/"on" (trimmed, case-folded) keep it on, and ANYTHING
-/// else — "0", "false", "off", "no", "0 ", empty, typos, non-UTF-8 —
-/// rolls back to the derived path. A rollback can never silently fail.
+/// `ENGINESRV_WARM_TURNS`: the repo's fail-safe default-on switch (`env_allows_default_on`). An
+/// absent switch keeps the new default ON. For a set switch, only "1"/"true"/"on" (trimmed,
+/// case-folded) keep it on. ANYTHING else — "0", "false", "off", "no", "0 ", empty, typos,
+/// non-UTF-8 — rolls back to the derived path. A rollback can never silently fail.
 const WARM_TURNS_VAR: &str = "ENGINESRV_WARM_TURNS";
 
 /// In test builds, lets the server tests force the branch without

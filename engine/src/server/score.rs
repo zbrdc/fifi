@@ -1,10 +1,10 @@
 //! `POST /v1/score`: conditional token and sequence scoring.
 //!
 //! This is an explicit `fifi` extension, not an OpenAI-compatible endpoint. It reports raw model
-//! probabilities: no temperature, top-p, min-p, grammar, or logit bias is applied, and a request
-//! that sets a sampling field is refused rather than silently scored under a different
-//! distribution. The prompt and continuation stay distinct: the first prompt token has no
-//! preceding row, and `nll`, `perplexity`, and `entropy` cover the continuation only.
+//! probabilities: no temperature, top-p, min-p, grammar, or logit bias is applied. The route
+//! refuses a request that sets a sampling field, rather than silently scoring it under a different
+//! distribution. The prompt and continuation stay distinct: the first prompt token has no preceding
+//! row, and `nll`, `perplexity`, and `entropy` cover the continuation only.
 //!
 //! The request runs through the same engine admission, queue, cancellation, session, and usage
 //! accounting as generation. It is a serialized job on the selected engine, never a second

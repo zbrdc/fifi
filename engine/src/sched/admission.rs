@@ -75,7 +75,7 @@ pub enum AdmitVerdict {
     Never { reason: String },
 }
 
-/// Validated whole-context admission policy with explicit graph-pool headroom accounting.
+/// Checked whole-context admission policy with explicit graph-pool headroom accounting.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg(test)]
 pub struct AdmissionPolicy {
@@ -302,8 +302,8 @@ impl ChunkBudget {
     }
 }
 
-/// Controls the prefill row budget per scheduler tick given active decode concurrency,
-/// bounding inter-token decode latency when cold prompts arrive alongside live streams.
+/// Controls the prefill row budget per scheduler tick given active decode concurrency. The policy
+/// bounds the inter-token decode latency for cold prompts that arrive alongside live streams.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg(test)]
 pub struct StepMixPolicy {
@@ -347,9 +347,9 @@ impl StepMixPolicy {
 /// Recovery strategy chosen for a preempted sequence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreemptAction {
-    /// Discard the sequence's KV blocks and recompute its prefix when resumed.
+    /// Discard the sequence's KV blocks and recompute its prefix on resumption.
     Recompute,
-    /// Offload the sequence's KV blocks to host memory and restore them when resumed.
+    /// Offload the sequence's KV blocks to host memory and restore them on resumption.
     Swap,
 }
 

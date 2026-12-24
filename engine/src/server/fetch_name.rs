@@ -1,11 +1,12 @@
-//! `serve --model org/repo[:QUANT]` for a model that is not on the disk yet: the GGUF files of one
+//! `serve --model org/repo[:QUANT]` for a model that is not on the disk yet. The GGUF files of one
 //! quantization are fetched into the hub cache, then served like any local path.
 //!
 //! The name is `org/repo`, optionally followed by `:` and a quantization label (`Q4_K_M`,
-//! `UD-Q4_K_XL`, `Q8_0`, `F16`). A repo holds many quantizations of one model; only the files of
-//! the chosen one are fetched. With no label the planner chooses: the largest quantization that it
-//! plans fully resident on this host's card at the default context, else the smallest, which
-//! serves on the lower rung. The choice, the reason and the `:QUANT` override are printed.
+//! `UD-Q4_K_XL`, `Q8_0`, `F16`). A repo holds many quantizations of one model. Only the files of
+//! the chosen one are fetched. With no label, the planner chooses the largest quantization that it
+//! plans fully resident on this host's card at the default context. With no such quantization, it
+//! chooses the smallest, which serves on the lower rung. The choice, the reason and the `:QUANT`
+//! override are printed.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,15 +15,16 @@ use std::sync::Arc;
 use super::config::StartupError;
 use super::hf::{HfHub, HubFile, JobState, valid_repo_id};
 
-/// A model name that asks for a fetch: the repo and the quantization label, when one was given.
+/// A model name that asks for a fetch: the repo, and the quantization label for a name that
+/// carries one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Wanted {
     pub(crate) repo: String,
     pub(crate) quant: Option<String>,
 }
 
-/// Reads `org/repo` or `org/repo:QUANT`. `None` when the text is not a repo name at all (a path,
-/// a plain name, an Ollama `name:tag`).
+/// Reads `org/repo` or `org/repo:QUANT`. The function returns `None` for a text that is not a repo
+/// name at all (a path, a plain name, an Ollama `name:tag`).
 pub(crate) fn parse_wanted(text: &str) -> Option<Wanted> {
     let (repo, quant) = match text.split_once(':') {
         Some((repo, quant)) => (repo, Some(quant)),
@@ -49,8 +51,8 @@ pub(crate) fn parse_wanted(text: &str) -> Option<Wanted> {
     })
 }
 
-/// One quantization of a repo: its label and the files that make it up (all shards of a split
-/// set), with the bytes they add up to.
+/// One quantization of a repo: its label and the files that make it up (all shards of a split set).
+/// The struct also holds the bytes they add up to.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Quant {
     pub(crate) label: String,
@@ -98,17 +100,17 @@ pub(crate) fn quant_label(path: &str) -> Option<String> {
 }
 
 /// A GGUF file that is not the model's own weights: a vision projector, or the multi-token
-/// prediction head some repos ship beside the model (in the root or an `MTP/` directory), whose
-/// header names another architecture.
+/// prediction head. Some repos ship the head beside the model, in the root or an `MTP/` directory.
+/// The header of such a file names another architecture.
 fn is_auxiliary(lower_path: &str) -> bool {
     lower_path
         .split('/')
         .any(|part| part.starts_with("mmproj") || part.starts_with("mtp"))
 }
 
-/// The quantizations a listing holds: every complete GGUF set, projector files and empty files
-/// left out, each with its label. A split set counts only when every shard of it is listed; two
-/// sets with one label (two directories) keep the larger.
+/// The quantizations a listing holds: every complete GGUF set, projector files and empty files left
+/// out, each with its label. A split set counts only with every shard of it listed. Of two sets
+/// with one label (two directories), the function keeps the larger.
 pub(crate) fn quants(files: &[HubFile]) -> Vec<Quant> {
     // (directory, stem, shard count; 0 for a single file)
     let mut sets: BTreeMap<(String, String, u32), Vec<(u32, HubFile)>> = BTreeMap::new();
@@ -166,12 +168,12 @@ pub(crate) fn quants(files: &[HubFile]) -> Vec<Quant> {
 pub(crate) enum Fit {
     /// Planned fully resident on the card at the default context.
     Resident,
-    /// Not resident; it serves on a lower rung, or the planner cannot say.
+    /// Not resident. It serves on a lower rung, or the planner cannot say.
     NotResident,
 }
 
-/// The quantization to serve and why. With a label asked for, that one or an error naming what
-/// the repo holds; without, the planner's choice.
+/// The quantization to serve and why. With a label asked for, the function returns that one or an
+/// error naming what the repo holds. Without a label, it returns the planner's choice.
 pub(crate) fn choose(
     quants: &[Quant],
     wanted: Option<&str>,
@@ -242,16 +244,16 @@ fn mib(bytes: u64) -> u64 {
     bytes >> 20
 }
 
-/// What the choice asks of the rest of the server: the family check that refuses a model the
-/// engine does not serve, and the planner's fit for a quantization. Both read a stub file that
-/// has the real header and the quantization's size.
+/// What the choice asks of the rest of the server: the family check that refuses a model the engine
+/// does not serve. The choice also asks for the planner's fit for a quantization. Both read a stub
+/// file. The stub has the real header and the quantization's size.
 pub(crate) struct Planner<'a> {
     pub(crate) accepts: &'a dyn Fn(&Path) -> Result<(), StartupError>,
     pub(crate) fit: &'a mut dyn FnMut(&Path) -> Result<Fit, StartupError>,
 }
 
 /// The one quantization rule, for a cached snapshot and a listing alike: the family check on the
-/// real header, then `choose` with the planner's fit read from stubs of each size.
+/// real header, then `choose`. The planner reads its fit from stubs of each size.
 fn pick(
     repo: &str,
     cache: &Path,
@@ -322,9 +324,10 @@ fn cached_files(snapshot: &Path) -> Vec<HubFile> {
     files
 }
 
-/// The path to serve for `wanted`: a quantization of the cached snapshot when the cache holds a
-/// complete one that fits the request, else one fetched into the hub cache first. The first shard
-/// of a split set, inside the snapshot.
+/// The path to serve for `wanted`: a quantization of the cached snapshot, for a cache that holds a
+/// complete one that fits the request. For a cache that holds no complete one that fits the
+/// request, the path is a quantization fetched into the hub cache first. The first shard of a split
+/// set, inside the snapshot.
 pub(crate) fn resolve(
     hub: &Arc<HfHub>,
     wanted: &Wanted,
@@ -474,10 +477,10 @@ fn try_lock(dir: &Path) -> Option<std::fs::File> {
         .map(|()| file)
 }
 
-/// Removes the planning stubs nobody is using: a `.fifi-plan-<pid>` directory is locked by the
-/// process that plans in it for as long as it plans, so one whose lock can be taken belongs to a
-/// process that is gone. The lock, unlike a process-table lookup, holds for processes in other
-/// containers that share the cache.
+/// Removes the planning stubs nobody is using. A `.fifi-plan-<pid>` directory is locked by the
+/// process that plans in it for as long as it plans. Thus a directory whose lock can be taken
+/// belongs to a process that is gone. The lock, unlike a process-table lookup, holds for processes
+/// in other containers that share the cache.
 fn sweep_stale_plans(cache: &Path) {
     for entry in std::fs::read_dir(cache).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -493,8 +496,8 @@ fn sweep_stale_plans(cache: &Path) {
     }
 }
 
-/// Stub weight files under the hub cache: each holds the real GGUF header and has the length of
-/// the quantization it stands for (a sparse file, no bytes written past the header).
+/// Stub weight files under the hub cache: each holds the real GGUF header and has the length of the
+/// quantization it stands for. Each is a sparse file, with no bytes written past the header.
 struct Stubs {
     dir: PathBuf,
     header: Vec<u8>,

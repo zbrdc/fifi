@@ -36,9 +36,8 @@ pub(super) fn bundle_with_pinned_template() -> Arc<TokenizerBundle> {
     bundle_with_template(include_str!("../../testdata/chat_template.jinja"))
 }
 
-/// A bundle on the fixture tokenizer whose template is the real Flint one:
-/// its grammar never strips reasoning at the template, so it is the honest
-/// probe for the serving-side rollback gate.
+/// A bundle on the fixture tokenizer whose template is the real Flint one. Its grammar never strips
+/// reasoning at the template, so it is the honest probe for the serving-side rollback gate.
 pub(super) fn bundle_with_flint_template() -> Arc<TokenizerBundle> {
     bundle_with_template(include_str!(
         "../../testdata/flint/tokenizer/chat_template.jinja"
@@ -123,8 +122,8 @@ pub(super) fn load_refused_engine(error: EngError) -> Engine {
     spawn_engine::<FakeExecutor, _>(512, move |_| Err(error)).expect("spawn engine")
 }
 
-/// An engine that fails its load, with the engine's own error, once the returned sender fires or
-/// is dropped: the failure arrives while the server is already listening and watching.
+/// An engine that fails its load with the engine's own error after the returned sender fires or is
+/// dropped. The failure arrives while the server is already listening and watching.
 pub(super) fn gated_failing_engine() -> (Engine, std::sync::mpsc::Sender<()>) {
     let (gate, wait) = std::sync::mpsc::channel::<()>();
     let engine = spawn_engine::<FakeExecutor, _>(512, move |_| {
@@ -166,10 +165,9 @@ pub(super) fn file_defaults(text: &str) -> crate::family::sampler::SamplingDefau
     file_defaults_with(text, Some("0"))
 }
 
-/// The defaults a model directory loads from a `generation_config.json` holding `text`, read
-/// under the policy that the raw `FIFI_SAMPLING_FILE_EXTENSIONS` word `switch` selects:
-/// `Some("1")` reads `do_sample` and `repetition_penalty`; `None` or `Some("0")` leaves them
-/// unread.
+/// The defaults a model directory loads from a `generation_config.json` holding `text`, read under
+/// the policy that the raw `FIFI_SAMPLING_FILE_EXTENSIONS` word `switch` selects: `Some("1")` reads
+/// `do_sample` and `repetition_penalty`. `None` or `Some("0")` leaves them unread.
 pub(super) fn file_defaults_with(
     text: &str,
     switch: Option<&str>,
@@ -304,8 +302,9 @@ pub(super) async fn send(
 }
 
 /// The `x-fifi-budget` header of a reply that asked for `max_tokens: 3`, read against the
-/// process's fingerprint switch: the plan as admission made it while the switch is on, absent
-/// while it is off. The switch is fixed per process, so a run with each state covers both.
+/// process's fingerprint switch. The header holds the plan as admission made it while the switch
+/// is on, and is absent while it is off. The switch is fixed per process, so a run with each state
+/// covers both.
 pub(super) fn assert_budget_header(headers: &HeaderMap, context_limit: u32, prompt_tokens: u32) {
     use crate::server::budget::BudgetPlan;
     match crate::family::execution_identity::process_identity() {
@@ -589,8 +588,8 @@ fn probes_with(
     }
 }
 
-/// An engine that stays `Busy` until the returned job handle is cancelled or dropped: a probe
-/// engine with a decode delay, given one job that has no output limit. Returns once the
+/// An engine that stays `Busy` until the returned job handle is cancelled or dropped. It is a probe
+/// engine with a decode delay, given one job that has no output limit. Returns as soon as the
 /// engine is `Busy`.
 pub(super) fn busy_engine() -> (Engine, crate::sched::job::JobHandle) {
     let probes = probes(Duration::from_millis(5));
@@ -727,13 +726,11 @@ pub(super) struct SseEvent {
     pub(super) data: String,
 }
 
-/// Runs one child-process environment check (the decoder.rs re-exec
-/// pattern): spawns this test binary with `--exact <selector>`, applies
-/// the cache-usage environment (None removes the variable), marks the
-/// child with `child_env`, and requires success, the given sentinel in
-/// the output, and the runner's own `1 passed` line — so a child that
-/// ran zero tests cannot pass. The CHILD env var selects the child body
-/// inside the named test.
+/// Runs one child-process environment check (the decoder.rs re-exec pattern). The function spawns
+/// this test binary with `--exact <selector>`, applies the cache-usage environment (None removes
+/// the variable), and marks the child with `child_env`. It requires success, the given sentinel in
+/// the output, and the runner's own `1 passed` line. Thus a child that ran zero tests cannot pass.
+/// The CHILD env var selects the child body inside the named test.
 pub(super) fn child_env_check(
     selector: &str,
     child_env: (&str, &str),
@@ -764,10 +761,9 @@ pub(super) fn child_env_check(
     assert!(text.contains("1 passed"), "{mode} ran zero tests: {text}");
 }
 
-/// The OsStr twin for one non-Unicode cache-usage value: the same
-/// re-exec pattern, with an environment value that is not valid UTF-8
-/// (b"\xff\xfe") — the one setting a `&str` cannot express. Only a
-/// Unix child can carry such a value, so the helper is Unix-only.
+/// The OsStr twin for one non-Unicode cache-usage value: the same re-exec pattern, with an
+/// environment value that is not valid UTF-8 (b"\xff\xfe"). This is the one setting a `&str` cannot
+/// express. Only a Unix child can carry such a value, so the helper is Unix-only.
 #[cfg(unix)]
 pub(super) fn child_env_check_raw(
     selector: &str,

@@ -2,13 +2,13 @@
 //!
 //! Safety and scope invariants:
 //! - Loaded dynamically at runtime via `dlopen("libnvidia-ml.so.1", RTLD_LAZY | RTLD_LOCAL)`
-//!   so builds carry no link-time dependency on `libnvidia-ml` and hosts without NVIDIA
-//!   drivers degrade gracefully to `Unavailable`.
-//! - Resolves **read-only** query symbols only — no power-limit, clock, persistence, or
-//!   fan-control symbols are loaded or exposed.
-//! - Every `nvmlDevice_t` handle is owned by the initialized NVML session and queried
-//!   only on the dedicated background sampler thread while `DynNvml` is alive; `Drop`
-//!   calls `nvmlShutdown()` before `dlclose()`.
+//!   so builds carry no link-time dependency on `libnvidia-ml` and hosts without NVIDIA drivers
+//!   degrade gracefully to `Unavailable`.
+//! - Resolves **read-only** query symbols only — no power-limit, clock, persistence, or fan-control
+//!   symbols are loaded or exposed.
+//! - The initialized NVML session owns every `nvmlDevice_t` handle. Only the dedicated background
+//!   sampler thread queries a handle, and only while `DynNvml` is alive. `Drop` calls
+//!   `nvmlShutdown()` before `dlclose()`.
 
 #![allow(unsafe_code)]
 
@@ -23,11 +23,11 @@ use super::RawGpuReading;
 /// Follows CUDA runtime parsing semantics:
 /// - Unset (`None`): all physical GPUs are visible in NVML index order.
 /// - Empty or whitespace-only: hides all GPUs (returns an empty `Vec`).
-/// - Comma-separated list parsed left-to-right; each token selects either a
-///   physical NVML device index (`0`, `1`, ...) or a GPU UUID / unique UUID
-///   prefix (`GPU-...`, matched case-insensitively).
-/// - A negative integer (`-1`) or unrecognized token terminates parsing (matching
-///   CUDA runtime behavior). Duplicate selections keep only the first occurrence.
+/// - Comma-separated list parsed left-to-right. Each token selects either a physical
+///   NVML device index (`0`, `1`, ...) or a GPU UUID / unique UUID prefix (`GPU-...`,
+///   matched case-insensitively).
+/// - A negative integer (`-1`) or unrecognized token terminates parsing (matching CUDA
+///   runtime behavior). Duplicate selections keep only the first occurrence.
 #[cfg(any(target_os = "linux", test))]
 fn filter_visible_devices<T>(
     devices: Vec<T>,

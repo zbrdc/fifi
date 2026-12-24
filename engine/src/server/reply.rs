@@ -32,9 +32,9 @@ pub(crate) enum Step {
     Aborted,
 }
 
-/// A submitted job and the output state of its reply. Dropping it drops the `JobHandle`,
-/// which cancels the job. It also owns the request log of the job: the pump writes the line of a
-/// finished reply and of a failed step, and the drop writes the line of an abandoned request.
+/// A submitted job and the output state of its reply. Dropping it drops the `JobHandle`, which
+/// cancels the job. It also owns the request log of the job. The pump writes the line of a finished
+/// reply and of a failed step. The drop writes the line of an abandoned request.
 pub(crate) struct RunningJob {
     handle: JobHandle,
     assembler: OutputAssembler,
@@ -46,20 +46,20 @@ pub(crate) struct RunningJob {
     /// stop string ended reports 0, because the pump does not wait for the cancelled job.
     reused: u32,
     /// The prefix-store report of the job, read from the same `Finished` event as `reused`, with
-    /// the same fallback: it stays `None` unless the pump read the event, so a cancelled, failed,
-    /// refused, or stop-string reply logs no prefix keys.
+    /// the same fallback. The report stays `None` for an event the pump did not read. Thus a
+    /// cancelled, failed, refused, or stop-string reply logs no prefix keys.
     prefix: Option<PrefixReport>,
-    /// The expert-bank counters of the job, read from the same `Finished` event: the
-    /// per-request delta of the counters (log-only `prefill_bank_*` keys); `None` keeps
-    /// them out.
+    /// The expert-bank counters of the job, read from the same `Finished` event: the per-request
+    /// delta of the counters (log-only `prefill_bank_*` keys). `None` keeps them out.
     prefill_bank: Option<PrefillBankReport>,
-    /// Cumulative dormant KV recall telemetry snapshot when armed (`None` when off).
+    /// Cumulative dormant KV recall telemetry snapshot for active dormant recall
+    /// (`None` otherwise).
     dormant: Option<crate::sched::job::DormantReport>,
-    /// The prefill piece shape read from the same `Finished` event, with the same fallback
-    /// as `reused`: zeros when the pump never read the event.
+    /// The prefill piece shape read from the same `Finished` event, with the same fallback as
+    /// `reused`: zeros for an event the pump never read.
     prefill_pieces: PrefillPieces,
-    /// The top-two logit margin at the first decode position, read from the same `Finished`
-    /// event (log-only); `None` when no draw happened or the pump never read the event.
+    /// The top-two logit margin at the first decode position, read from the same `Finished` event
+    /// (log-only). `None` for a job that had no draw, or for an event the pump never read.
     first_token_margin: Option<f32>,
     session_park: Option<SessionParkReport>,
     calls: u32,
@@ -120,8 +120,8 @@ impl RunningJob {
         self.assembler.matched_stop().map(str::to_string)
     }
 
-    /// The prompt token count of the request, known when the job was accepted.
-    /// The stream reports it in message_start, before any step arrives.
+    /// The prompt token count of the request, known at the acceptance of the job. The stream
+    /// reports it in message_start, before any step arrives.
     pub(crate) fn prompt_tokens(&self) -> u32 {
         self.prompt_tokens
     }
@@ -138,12 +138,12 @@ impl RunningJob {
         step
     }
 
-    /// The work a failed request had done: the accepted prompt and the tokens the job
-    /// committed before the failure. `produced` counts tokens generated, not tokens
-    /// delivered: a stop tail the assembler was still holding back is not subtracted.
-    /// The error payload of a reply reports this, so a client can account for the
-    /// compute a failed request consumed. `reused_tokens` is 0 unless the job's
-    /// `Finished` event was read before the failure, which a failing job rarely sends.
+    /// The work a failed request had done: the accepted prompt and the tokens the job committed
+    /// before the failure. `produced` counts tokens generated, not tokens delivered: a stop tail
+    /// the assembler was still holding back is not subtracted. The error payload of a reply reports
+    /// this, so a client can account for the compute a failed request consumed. `reused_tokens` is
+    /// 0 except for a job whose `Finished` event was read before the failure. A failing job rarely
+    /// sends that event.
     pub(crate) fn partial_usage(&self) -> Usage {
         Usage::new(self.prompt_tokens, self.produced, self.reused)
     }
@@ -257,9 +257,9 @@ impl RunningJob {
         Ok((!pieces.is_empty()).then_some(Step::Pieces(pieces)))
     }
 
-    /// Assembles the reply's final step: finishes the trace, counts the tool calls, logs the
-    /// request line (with the prefix and expert-bank reports when the pump read them) and
-    /// returns the pieces with the usage.
+    /// Assembles the reply's final step: it finishes the trace and counts the tool calls. It logs
+    /// the request line (with the prefix and expert-bank reports that the pump read). It returns
+    /// the pieces with the usage.
     fn done(&mut self, pieces: Vec<Piece>, finish: FinishReason) -> Step {
         if let Some(trace) = self.trace.as_mut() {
             trace.finish();
@@ -326,15 +326,14 @@ pub(crate) async fn collect_pieces(
     }
 }
 
-/// The boundary between the engine and the reply. Request validation happens before a
-/// job starts, so a `BadRequest` that arrives from a running job is an engine defect
-/// wearing the client's error code: rewrap it as the engine's own backend failure. The
-/// client sees the sanitized backend row (500 `backend_error`, no native text), while
-/// stderr and the request line keep the cause. The refusals that legitimately belong to
-/// the request (memory plan, context limit, over-length prompt) keep their rows. The
-/// match is exhaustive with no catch-all so a new error kind must decide its side here;
-/// `operation` is `engine job` to tell the rewrap apart in stderr from the
-/// engine-closed-without-result failure, and no client-visible text carries it.
+/// The boundary between the engine and the reply. Request validation happens before a job starts.
+/// Thus a `BadRequest` that arrives from a running job is an engine defect wearing the client's
+/// error code: rewrap it as the engine's own backend failure. The client sees the sanitized backend
+/// row (500 `backend_error`, no native text), while stderr and the request line keep the cause. The
+/// refusals that legitimately belong to the request (memory plan, context limit, over-length
+/// prompt) keep their rows. The match is exhaustive with no catch-all, so a new error kind must
+/// decide its side here. `operation` is `engine job` to tell the rewrap apart in stderr from the
+/// engine-closed-without-result failure. No client-visible text carries it.
 fn boundary_error(error: EngError) -> ServerError {
     match error {
         EngError::BadRequest(message) => ServerError::Eng(EngError::Backend {

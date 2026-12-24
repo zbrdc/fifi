@@ -68,21 +68,19 @@ pub(crate) const CACHE_USAGE_VAR: &str = "ENGINESRV_CACHE_USAGE";
 /// — empty and non-Unicode included — still forces the legacy shapes.
 pub(crate) const CACHE_USAGE_DEFAULT: bool = true;
 
-/// Whether the cache usage fields are enabled: the exact values
-/// `1`, `true`, or `on` enable (the family/session.rs shadow-switch
-/// matcher); the exact value `0` and every other setting disable, so
-/// ENGINESRV_CACHE_USAGE=0 forces the legacy shapes even though the
-/// shipped default is on.
+/// Whether the cache usage fields are enabled. The exact values `1`, `true`, or `on` enable them
+/// (the family/session.rs shadow-switch matcher). The exact value `0` and every other setting
+/// disable them. Thus ENGINESRV_CACHE_USAGE=0 forces the legacy shapes, even though the shipped
+/// default is on.
 pub(crate) fn cache_fields_enabled(value: &str) -> bool {
     matches!(value, "1" | "true" | "on")
 }
 
-/// Whether the cache usage fields are on: the on default, or the switch
-/// when it is set — a compose file whose `${VAR}` interpolates to empty
-/// silently yields legacy, not the default. The environment is read once
-/// per process (`OnceLock`, the same convention as `shadow_block_lcp_enabled`
-/// in family/session.rs) so a request cannot observe the switch flipping
-/// mid-run.
+/// Whether the cache usage fields are on: the on default, or the value of a set switch. A compose
+/// file whose `${VAR}` interpolates to empty silently yields legacy, not the default. The
+/// environment is read once per process (`OnceLock`, the same convention as
+/// `shadow_block_lcp_enabled` in family/session.rs) so a request cannot observe the switch
+/// flipping mid-run.
 pub(crate) fn cache_fields_on() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| match std::env::var(CACHE_USAGE_VAR) {
@@ -95,10 +93,9 @@ pub(crate) fn cache_fields_on() -> bool {
     })
 }
 
-/// The chat usage JSON: the flat fields always, plus the OpenAI-style
-/// cached-token details when the switch enables them. Readers that sum only
-/// `prompt_tokens` see the whole prompt either way (OpenAI semantics
-/// include cached tokens in `prompt_tokens`).
+/// The chat usage JSON: the flat fields always, plus the OpenAI-style cached-token details that the
+/// switch enables. Readers that sum only `prompt_tokens` see the whole prompt either way (OpenAI
+/// semantics include cached tokens in `prompt_tokens`).
 pub(crate) fn usage_json_with(usage: &Usage, cache_fields: bool) -> serde_json::Value {
     let flat = json!({
         "prompt_tokens": usage.prompt_tokens,
@@ -723,13 +720,11 @@ impl Completion {
     }
 }
 
-/// The `EngineError` schema: why an engine is in state `error` or
-/// `native-failed`. This travels only on the authenticated models
-/// surface; inference error responses keep their opaque form
-/// (`server::error::BACKEND_MESSAGE`), and the public `/ready` route
-/// still names states without causes. The text is engine-generated
-/// (paths, byte counts, backend statuses): it never carries request
-/// content or credentials, which no load path receives.
+/// The `EngineError` schema: why an engine is in state `error` or `native-failed`. This travels
+/// only on the authenticated models surface. Inference error responses keep their opaque form
+/// (`server::error::BACKEND_MESSAGE`), and the public `/ready` route still names states without
+/// causes. The text is engine-generated (paths, byte counts, backend statuses): it never carries
+/// request content or credentials, which no load path receives.
 #[derive(Serialize)]
 pub(crate) struct EngineErrorInfo {
     /// The stable code shared with HTTP error responses
@@ -753,14 +748,12 @@ pub(crate) struct EngineInfo {
     pub(crate) id: String,
     pub(crate) model: String,
     pub(crate) state: &'static str,
-    /// The phase the engine's start code last announced — present only
-    /// while `state` is `loading`; a ready or failed engine has no
-    /// stage. The names come from the family's own start phases (for
-    /// example `loading weights`); there is no percentage and no
-    /// invented sequence.
+    /// The phase the engine's start code last announced — present only while `state` is `loading`.
+    /// A ready or failed engine has no stage. The names come from the family's own start phases
+    /// (for example `loading weights`). There is no percentage and no invented sequence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) load_stage: Option<&'static str>,
-    /// Present only when a failure has been recorded for this engine.
+    /// Present only for an engine with a recorded failure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) error: Option<EngineErrorInfo>,
 }

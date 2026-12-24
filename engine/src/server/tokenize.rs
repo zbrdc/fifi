@@ -2,9 +2,9 @@
 //! `POST /v1/apply-template`, and the spell-check report `POST /v1/spell-check`.
 //!
 //! They answer from the tokenizer bundle of the resolved engine and queue no job, so they work in
-//! every engine state, as `count_tokens` does, and each served request writes one request-log
-//! line, as `count_tokens` does. A chat request renders through the same bundle call that the
-//! chat route uses, so its ids are the ids a completion would send to the engine.
+//! every engine state, as `count_tokens` does. Each served request also writes one request-log
+//! line, as `count_tokens` does. A chat request renders through the same bundle call that the chat
+//! route uses. Thus its ids are the ids a completion would send to the engine.
 
 use super::chat::read_body;
 use super::error::ServerError;
@@ -73,9 +73,9 @@ pub(super) fn entry_of(
     state.resolve(session.as_deref(), engine.as_deref(), model.as_deref())
 }
 
-/// Writes the request-log line of a served request that ran no job. `tokens` is the token count
-/// the request worked on, 0 when it tokenized nothing. Like `count_tokens`, the line has neither
-/// finish reason nor timings, and a failed request writes none.
+/// Writes the request-log line of a served request that ran no job. `tokens` is the token count the
+/// request worked on, 0 for a request that tokenized nothing. Like `count_tokens`, the line has
+/// neither finish reason nor timings, and a failed request writes none.
 pub(super) fn log_served(
     state: &AppState,
     entry: &EngineEntry,
@@ -194,14 +194,14 @@ pub(crate) async fn apply_template(
     Ok(Json(json!({"prompt": prompt})))
 }
 
-/// `POST /v1/spell-check`: the suspected misspellings of `text`, or of the user-role
-/// content of `messages`, each with the engine's nearest words. The engine never changes a
-/// prompt; the route only reports, so a client can show the list to the user or ask the
-/// model for a fix. An engine whose entry carries no `spell_check` dictionary gets 400.
+/// `POST /v1/spell-check`: the suspected misspellings of `text`, or of the user-role content of
+/// `messages`, each with the engine's nearest words. The engine never changes a prompt. The route
+/// only reports, so a client can show the list to the user or ask the model for a fix. An engine
+/// whose entry carries no `spell_check` dictionary gets 400.
 ///
-/// One request is served under one set of bounds ([`ScanLimits::request`]): the suggestion
-/// searches, the issues and the bytes examined are shared by every message of the request, and
-/// the reply says which bound stopped it. The work runs off the async threads, and at most
+/// One request is served under one set of bounds ([`ScanLimits::request`]). The suggestion
+/// searches, the issues and the bytes examined are shared by every message of the request. The
+/// reply says which bound stopped it. The work runs off the async threads, and at most
 /// `SPELL_CHECK_SLOTS` requests run at once, so a burst cannot crowd out inference.
 pub(crate) async fn spell_check(
     State(state): State<Arc<AppState>>,

@@ -1,13 +1,11 @@
-//! The runtime engine API: list, add, remove.
+//! The runtime engine API: list, add, delete.
 //!
-//! `POST /v1/engines` starts one engine in the running process
-//! through the exact boot path — discovery, preflight, admission on
-//! the engine thread — so a model the GUI downloaded to the hub
-//! cache is served without a restart. The load is asynchronous the
-//! way boot is: the answer carries the id, and the state surfaces
-//! (`/v1/models`, `/v1/engines`) report the loader's own stages and
-//! failures. Only engines this API added can be removed by it; the
-//! boot configuration's engines live and die with the process.
+//! `POST /v1/engines` starts one engine in the running process through the exact boot path:
+//! discovery, preflight, admission on the engine thread. Thus a model the GUI downloaded to the hub
+//! cache is served without a restart. The load is asynchronous the way boot is: the answer carries
+//! the id, and the state surfaces (`/v1/models`, `/v1/engines`) report the loader's own stages
+//! and failures. Only engines this API added can be deleted by it. The boot configuration's engines
+//! live and die with the process.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,9 +20,9 @@ use super::state::{AddRefused, AppState, MAX_RUNTIME_ENGINES, RemoveRefused, eng
 use super::wire::state_name;
 use crate::EngError;
 
-/// GET /v1/engines — every engine with the fields the GUI's model
-/// page needs: the directory the weights came from, so a cache
-/// snapshot can be matched to the engine serving it.
+/// GET /v1/engines — every engine with the fields the GUI's model page needs. These fields
+/// include the directory the weights came from, so a cache snapshot can be matched to the engine
+/// serving it.
 pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let mut engines: Vec<serde_json::Value> = state
         .entries()
@@ -180,9 +178,9 @@ pub(crate) fn valid_engine_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
 }
 
-/// The message of a refused derivation without the caller's paths: the
-/// cause stays, the directory names become `<model_dir>` and
-/// `<tokenizer_dir>`, so the answer does not map the host's filesystem.
+/// The message of a refused derivation without the caller's paths keeps the cause. The
+/// directory names become `<model_dir>` and `<tokenizer_dir>`, so the answer does not map the
+/// host's filesystem.
 fn scrub_paths(message: &str, model_dir: &Path, tokenizer_dir: Option<&Path>) -> String {
     let mut text = message.to_string();
     if let Some(dir) = tokenizer_dir {
@@ -193,9 +191,8 @@ fn scrub_paths(message: &str, model_dir: &Path, tokenizer_dir: Option<&Path>) ->
 
 /// POST /v1/engines — start one engine at runtime.
 ///
-/// The derivation runs on a blocking thread: `build_config` is the
-/// CLI's own path and reads the model directory, and the runtime's
-/// workers must not pay for that. `start_one` is the boot loop's
+/// The derivation runs on a blocking thread: `build_config` is the CLI's own path and reads the
+/// model directory. The runtime's workers must not pay for that. `start_one` is the boot loop's
 /// body, so every boot-time check and note applies unchanged.
 pub(crate) async fn add(
     State(state): State<Arc<AppState>>,
@@ -398,9 +395,9 @@ pub(crate) async fn add(
     ))
 }
 
-/// Refuses a start whose family keeps its memory for the life of the
-/// process once an engine of it ran: the answer names the engine and
-/// the way out, instead of contending for memory the family still holds.
+/// Refuses a start whose family keeps its memory for the life of the process after an engine of it
+/// ran. The answer names the engine and the way out, instead of contending for memory the family
+/// still holds.
 fn refuse_pinned_family(state: &AppState, family: &str) -> Result<(), EngError> {
     if !super::run::holds_memory_until_restart(family) {
         return Ok(());
@@ -422,12 +419,10 @@ fn refuse_pinned_family(state: &AppState, family: &str) -> Result<(), EngError> 
     }))
 }
 
-/// The engine id when the request carries none: the repo name of a hub
-/// cache snapshot (its path is `models--org--name/snapshots/<commit>`,
-/// so the commit directory is not a name), or the directory's own name,
-/// or the repo part of an `org/name` request. When that is taken, the
-/// first free `-2`, `-3`, … suffix; characters outside the id rule
-/// become `-`.
+/// The engine id for a request that carries none. The id is the repo name of a hub cache snapshot,
+/// the directory's own name, or the repo part of an `org/name` request. A hub cache snapshot has
+/// the path `models--org--name/snapshots/<commit>`, so the commit directory is not a name. A taken
+/// id gets the first free `-2`, `-3`, … suffix. Characters outside the id rule become `-`.
 fn default_id(model_dir: &Path, requested: &str, state: &AppState) -> String {
     let hub_repo = model_dir
         .parent()
@@ -473,10 +468,9 @@ fn default_id(model_dir: &Path, requested: &str, state: &AppState) -> String {
 pub(crate) const HELD_MEMORY_NOTE: &str =
     "stopped; card memory returns when the server process restarts";
 
-/// DELETE /v1/engines/{id} — stop and remove one runtime-added
-/// engine. In-flight and queued jobs on it are cancelled; sessions
-/// bound to it rebind on their next request. The answer says whether
-/// the stop returned the engine's memory.
+/// DELETE /v1/engines/{id} — stop and delete one runtime-added engine. The stop cancels the
+/// in-flight and queued jobs on it. Sessions bound to it rebind on their next request. The answer
+/// says whether the stop returned the engine's memory.
 pub(crate) async fn remove(
     State(state): State<Arc<AppState>>,
     UrlPath(id): UrlPath<String>,

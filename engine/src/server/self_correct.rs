@@ -1,34 +1,34 @@
-//! Raon-scoped serving implementation of the C2 self-correction step: research arm C2 of the
-//! collaborative-inference campaign, whose same-model correction recovered as many tasks as a
-//! fresh restart at lower cost. A finished reply that failed an observable check continues the
+//! Raon-scoped serving implementation of the C2 self-correction step. The step is research arm C2
+//! of the collaborative-inference campaign, whose same-model correction recovered as many tasks as
+//! a fresh restart at lower cost. A finished reply that failed an observable check continues the
 //! same conversation on the same model with the failure named.
 //!
 //! Experimental: `FIFI_RAON_SELF_CORRECT` is a tri-state switch
 //! (`env_override.unwrap_or(qualified_default)`) whose qualified default is off on every hardware
 //! profile and execution path until production qualification. It applies to non-streaming,
 //! single-choice `/v1/chat/completions` requests served by the `raon1` family. The server runs no
-//! code, so a compile or syntax error is not observable here; the explicit failure signals are the
-//! two the server sees: a reply cut by the output cap (`finish_reason: length`) and a reply that
-//! stopped with no content.
+//! code, so a compile or syntax error is not observable here. The server sees two explicit failure
+//! signals. One is a reply cut by the output cap (`finish_reason: length`). The other is a reply
+//! that stopped with no content.
 //!
 //! Budget: the request's generation budget is cumulative over the two passes, the first pass's cap
-//! plus `min(REPAIR_BUDGET, max_tokens)` for the repair; a cumulative cap equal to the request's
-//! `max_tokens` would leave a cut reply nothing to repair with, since a cut means the cap was spent.
-//! The response is the repair pass: its content, reasoning, tool calls, logprobs and sample trace,
-//! with `usage` summed over both passes (prompt, completion and reused tokens). The first pass's
-//! reasoning is neither carried into the repair turn (the Raon protocol strips reasoning from
-//! history turns) nor returned; its request line keeps its own id and counts, and the repair request
-//! writes its own line with the cap source `self_correct`, so logs and serving counters see two
-//! requests. A repair pass that is itself cut or empty is returned as it is, as in the research arm.
-//! A refused, context-limited or failed repair pass leaves the first reply as it is; a prompt that
-//! fails to encode leaves no request line, as for any request. The repair pass is a `RunningJob` of
-//! the same request future, so a client disconnect cancels it like any job.
+//! plus `min(REPAIR_BUDGET, max_tokens)` for the repair. A cumulative cap equal to the request's
+//! `max_tokens` would leave a cut reply nothing to repair with, since a cut means the cap was
+//! spent. The response is the repair pass: its content, reasoning, tool calls, logprobs and sample
+//! trace, with `usage` summed over both passes (prompt, completion and reused tokens). The first
+//! pass's reasoning is neither carried into the repair turn (the Raon protocol strips reasoning
+//! from history turns) nor returned. The first pass's request line keeps its own id and counts. The
+//! repair request writes its own line with the cap source `self_correct`, so logs and serving
+//! counters see two requests. A repair pass that is itself cut or empty is returned as it is, as in
+//! the research arm. A refused, context-limited or failed repair pass leaves the first reply as it
+//! is. A prompt that fails to encode leaves no request line, as for any request. The repair pass is
+//! a `RunningJob` of the same request future, so a client disconnect cancels it like any job.
 //!
-//! Policy and mechanism stay apart: `classify` is the intervention-selection policy (which finished
-//! replies count as failures and with what signal), `continue_with_signal` is the mechanism (continue
-//! the conversation with an explicit signal under an explicit cap and merge the usage). A future
-//! controller, such as the Adaptive Reasoning Control lane's streaming detectors, calls the mechanism
-//! with its own decision; `server/chat.rs` keeps one call site and holds no policy.
+//! Policy and mechanism stay apart. `classify` is the intervention-selection policy (which finished
+//! replies count as failures and with what signal). `continue_with_signal` is the mechanism
+//! (continue the conversation with an explicit signal under an explicit cap and merge the usage). A
+//! future controller, such as the Adaptive Reasoning Control lane's streaming detectors, calls the
+//! mechanism with its own decision. `server/chat.rs` keeps one call site and holds no policy.
 
 use super::auth::TenantId;
 use super::chat::submit_many_for_tenant;
@@ -53,7 +53,7 @@ pub(super) const CAP_SOURCE: &str = "self_correct";
 const REPAIR_USER: &str = "Your last reply failed an observable check:\n\n{failure}\n\nCorrect it and give the complete answer.";
 const NO_ANSWER_PLACEHOLDER: &str = "(the reply carried no answer text)";
 
-/// Tri-state parser for `FIFI_RAON_SELF_CORRECT` (`None` when unset or unrecognized).
+/// Tri-state parser for `FIFI_RAON_SELF_CORRECT` (`None` for an unset or unrecognized value).
 pub(super) fn env_override(value: Option<&str>) -> Option<bool> {
     value.and_then(|raw| crate::env_switch::parse_bool_word(raw, true))
 }
@@ -128,7 +128,7 @@ impl Failure {
     }
 }
 
-/// The observable failure of a finished first pass, if any.
+/// The observable failure of a finished first pass that has one.
 pub(super) fn classify(parts: &ReplyParts, finish: FinishReason) -> Option<Failure> {
     match finish {
         FinishReason::Length => Some(Failure::BudgetCut),
@@ -146,7 +146,7 @@ pub(super) fn repair_cap(requested_max_tokens: u32) -> u32 {
 
 /// The request of a continuation: the same conversation with the first reply and the signal
 /// appended, under the given cap. The first reply's reasoning is not carried (the Raon protocol
-/// strips reasoning from history turns); everything else, tools, thinking, stops, sampling and the
+/// strips reasoning from history turns). Everything else, tools, thinking, stops, sampling and the
 /// constraint, stays as the client set it.
 pub(super) fn repair_input(
     input: &ChatInput,
@@ -187,10 +187,11 @@ fn plain_message(role: Role, content: String) -> PromptMessage {
 pub(super) type Collected = (ReplyParts, FinishReason, Usage, Vec<TokenLogprob>);
 
 /// The mechanism: continue the finished first pass's conversation with an explicit signal under an
-/// explicit cap. `None` leaves the first reply as it is: a continuation request that was refused or
-/// failed to encode, a turn that does not fit the context, or a pass that failed (the refused and
-/// failed cases write their own request line). `Some` carries the head of the continuation request
-/// and its reply, with the usage summed over both passes and the continuation's logprobs.
+/// explicit cap. `None` leaves the first reply as it is. The reply stays for one of three causes. A
+/// continuation request was refused or failed to encode, a turn does not fit the context, or a pass
+/// failed. The refused and failed cases write their own request line. `Some` carries the head of
+/// the continuation request and its reply, with the usage summed over both passes and the
+/// continuation's logprobs.
 pub(super) async fn continue_with_signal(
     state: &AppState,
     tenant: &TenantId,
@@ -232,7 +233,7 @@ pub(super) async fn continue_with_signal(
     ))
 }
 
-/// The policy and the mechanism for the server's explicit signals: a finished first pass with an
+/// The policy and the mechanism for the server's explicit signals. A finished first pass with an
 /// observable failure continues with the failure named, under the repair cap.
 pub(super) async fn apply(
     state: &AppState,

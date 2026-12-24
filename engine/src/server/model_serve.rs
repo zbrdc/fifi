@@ -1,21 +1,17 @@
 //! `fifisrv serve --model <path>`: the simplified startup.
 //!
-//! A front end, not a second loader. Discovery reads the directory the
-//! way `capability::inspect` already does; the chosen settings go into
-//! a normal in-memory `Config` that enters the exact `--config` path,
-//! so validation, admission, and serving are the existing ones. The
-//! GPU is never probed here — a failed diagnostic CUDA query latches
-//! the backend terminal for the rest of the process
-//! (`capability::probe`), so device feasibility is left to the
-//! load-time admission ledger, which is authoritative anyway.
+//! A front end, not a second loader. Discovery reads the directory the way `capability::inspect`
+//! already does. The chosen settings go into a normal in-memory `Config` that enters the exact
+//! `--config` path, so validation, admission, and serving are the existing ones. The GPU is never
+//! probed here. A failed diagnostic CUDA query latches the backend terminal for the rest of the
+//! process (`capability::probe`). Thus device feasibility is left to the load-time admission
+//! ledger, which is authoritative anyway.
 //!
-//! Selection rules: the family comes from `config.json`'s `model_type`
-//! or a GGUF architecture (only the latter for a named file). An explicit
-//! `--family` can also select a supported family. The weight format is `gguf` when a GGUF is present
-//! (the qualified default — an EXL3-only directory serves `exl3` with
-//! its experimental acknowledgement printed, never silently). No
-//! experimental feature is armed by this path: every other option is
-//! the resolver's own documented default.
+//! Selection rules: the family comes from `config.json`'s `model_type` or a GGUF architecture (only
+//! the latter for a named file). An explicit `--family` can also select a supported family. The
+//! weight format is `gguf` with a GGUF present (the qualified default — an EXL3-only directory
+//! serves `exl3` with its experimental acknowledgement printed, never silently). No experimental
+//! feature is armed by this path: every other option is the resolver's own documented default.
 
 use std::path::{Path, PathBuf};
 
@@ -35,8 +31,8 @@ use crate::server::config::{
 #[cfg(test)]
 use crate::server::config::{MINICPM5_FAMILY, RAON1_FAMILY};
 
-/// Whether a family's engine entry carries the Qwen3.6 options block (the Qwen3.6 families);
-/// every other family starts from a bare entry.
+/// Whether a family's engine entry carries the Qwen3.6 options block (the Qwen3.6 families). Every
+/// other family starts from a bare entry.
 pub(crate) fn uses_qwen36_options(family: &str) -> bool {
     matches!(family, Q36_FAMILY | DENSE_FAMILY)
 }
@@ -51,17 +47,17 @@ pub(crate) fn supported_runtime_kv_dtypes(family: &str) -> &'static [&'static st
     super::family_registry::supported_runtime_kv_dtypes(family)
 }
 
-/// Authoritative runtime launch capabilities for every family `serve --model` / `POST /v1/engines`
+/// Authoritative runtime start capabilities for every family `serve --model` / `POST /v1/engines`
 /// can derive, keyed by family name for `GET /v1/system`.
 pub(crate) fn runtime_launch_families() -> Vec<(&'static str, bool, &'static [&'static str])> {
     super::family_registry::runtime_launch_families()
 }
 
-/// The listen address of a simplified startup, matching the shipped
-/// configurations (loopback; `listen_address` rejects anything else).
+/// The listen address of a simplified startup, matching the shipped configurations (loopback).
+/// `listen_address` rejects anything else.
 const DEFAULT_LISTEN: &str = "127.0.0.1:18791";
-/// The key variable of a simplified startup, matching the shipped
-/// configurations; the server refuses to serve without it set.
+/// The key variable of a simplified startup, matching the shipped configurations. The server
+/// refuses to serve without it set.
 const DEFAULT_API_KEY_ENV: &str = "ENGINESRV_API_KEY";
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -83,10 +79,9 @@ pub(crate) struct ModelServeArgs {
     pub(crate) slo_itl_target_ms: Option<f64>,
 }
 
-/// Parse the arguments of the simplified startup (`serve`, with or without `--model`).
-/// The flag set is the preflight candidate surface plus the serving
-/// address and `--print-config`; anything else is a usage error, not a
-/// guess.
+/// Parse the arguments of the simplified startup (`serve`, with or without `--model`). The flag set
+/// is the preflight candidate surface plus the serving address and `--print-config`. Anything else
+/// is a usage error, not a guess.
 pub(crate) fn parse_args(args: &[String]) -> Result<ModelServeArgs, StartupError> {
     let mut parsed = ModelServeArgs::default();
     let mut index = 0;
@@ -238,8 +233,9 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ModelServeArgs, StartupError
 }
 
 /// The argument values whose validity does not depend on the model: the KV format, the listen
-/// address (the configuration path's own rule) and a positive context. Family-specific support
-/// (`--kv` on a family that has no KV option) is refused later, once the family is known.
+/// address and a positive context. The listen address follows the configuration path's own rule.
+/// Family-specific support (`--kv` on a family that has no KV option) is refused later, after the
+/// family is known.
 fn validate_flag_values(args: &ModelServeArgs) -> Result<(), StartupError> {
     if let Some(kv) = args.kv_dtype.as_deref()
         && !matches!(kv, "f32" | "bf16" | "q8")
@@ -263,7 +259,7 @@ fn validate_flag_values(args: &ModelServeArgs) -> Result<(), StartupError> {
 
 pub(crate) const USAGE: &str = "usage: fifisrv serve [--model <dir|file.gguf|name|org/repo[:QUANT]>] [--tokenizer-dir <dir>] [--family <name>] [--context <n>] [--kv f32|q8|bf16] [--listen <addr>] [--slo-mode off|observe|enforce|auto] [--slo-ttft-ms <ms>] [--slo-tpot-ms <ms>] [--slo-prefill-chunk <n>] [--slo-adaptive-chunk] [--slo-itl-target-ms <ms>] [--web | --web-dir <dir>] [--print-config]";
 
-/// Locates a built `web/dist` directory relative to cwd or the running binary when `--web` is passed.
+/// For `--web`, locates a built `web/dist` directory relative to cwd or the running binary.
 fn discover_web_dir() -> Result<PathBuf, StartupError> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(cwd) = std::env::current_dir() {
@@ -322,8 +318,8 @@ pub(crate) struct Discovered {
     pub(crate) tokenizer_dir: PathBuf,
 }
 
-/// Inspect the model path and choose family, format, and options.
-/// Pure filesystem evidence; no preflight, no probing.
+/// Inspect the model path and choose family, format, and options. Pure filesystem evidence. No
+/// preflight, no probing.
 fn discover(args: &ModelServeArgs) -> Result<Discovered, StartupError> {
     let default_tokenizer = default_tokenizer_dir(&args.model_dir);
     // Discovery does not use tokenizer files. Leave any tokenizer override unread until
@@ -417,9 +413,8 @@ fn discover(args: &ModelServeArgs) -> Result<Discovered, StartupError> {
     })
 }
 
-/// A `--model` argument that names an existing path is that path;
-/// anything else shaped like `org/repo` resolves to the hub cache
-/// snapshot of its `main` ref, and anything else is left for
+/// A `--model` argument that names an existing path is that path. Anything else shaped like
+/// `org/repo` resolves to the hub cache snapshot of its `main` ref. Anything else is left for
 /// discovery to reject in its own words.
 fn resolve_model_dir(args: &ModelServeArgs) -> Result<ModelServeArgs, StartupError> {
     if args.model_dir.as_os_str().is_empty() {
@@ -474,7 +469,7 @@ fn resolve_model_dir(args: &ModelServeArgs) -> Result<ModelServeArgs, StartupErr
 }
 
 /// `serve` with no `--model`: the most recently written model of the local stores that a family
-/// serves. Models a family refuses are skipped, each with its reason; with none left the error
+/// serves. Models a family refuses are skipped, each with its reason. With none left, the error
 /// says where to get one. The choice and how to name another are printed.
 fn resolve_default_model(
     args: &ModelServeArgs,
@@ -529,8 +524,8 @@ fn resolve_default_model(
     )))
 }
 
-/// A hub repo name that is not a path: one quantization of its cached snapshot, or of the hub
-/// when the cache holds none that fits, chosen by the planner.
+/// A hub repo name that is not a path: one quantization, chosen by the planner. The quantization
+/// comes from the repo's cached snapshot, or from the hub for a cache with none that fits.
 fn resolve_hub_name(
     args: &ModelServeArgs,
     wanted: &super::fetch_name::Wanted,
@@ -586,7 +581,7 @@ fn args_for_path(path: &Path) -> ModelServeArgs {
 }
 
 /// Whether the shared planner plans the stub's weights fully resident on this host's card at the
-/// default context: the preflight estimate's own fit. A plan with no estimate is not resident; a
+/// default context: the preflight estimate's own fit. A plan with no estimate is not resident. A
 /// preflight that cannot run is an error.
 fn planned_fit(
     stub: &Path,
@@ -625,18 +620,17 @@ struct Vetted {
     args: ModelServeArgs,
     discovered: Discovered,
     report: preflight::PreflightReport,
-    /// The GGUF SenseNova serves, which is both its weights and its tokenizer; other
-    /// families have none.
+    /// The GGUF SenseNova serves, which is both its weights and its tokenizer. Other families
+    /// have none.
     embedded: Option<PathBuf>,
 }
 
-/// Discovery and the preflight of a serving process: every check that needs no device. CUDA
-/// facts stay deliberately unavailable (the module docs); host facts are a /proc read the
-/// system endpoint already does per request. An unsupported verdict is the error.
-/// The non-probing preflight of one model path: the same report `fifisrv check` prints, with
-/// the family the discovery named. `vet` runs it after resolution and the hub planner runs it on
-/// a header stub before any download, so both refuse a model this build cannot serve with the
-/// same text.
+/// Discovery and the preflight of a serving process: every check that needs no device. CUDA facts
+/// stay deliberately unavailable (the module docs). Host facts are a /proc read the system endpoint
+/// already does per request. An unsupported verdict is the error. The non-probing preflight of one
+/// model path: the same report `fifisrv check` prints, with the family the discovery named. `vet`
+/// runs it after resolution. The hub planner runs it on a header stub before any download. Thus
+/// both refuse a model this build cannot serve with the same text.
 fn preflight_report(
     model_path: &Path,
     tokenizer_path: &Path,
@@ -803,12 +797,10 @@ fn config_from(discovered: &Discovered, args: &ModelServeArgs) -> Config {
     config
 }
 
-/// The configuration a supervised worker reads for a family that has
-/// no simplified startup (Flash-Next): the bare entry a `--config`
-/// file carries, with the family named rather than detected and every
-/// option left to its default. `serve --model` still refuses such a
-/// family on its own, because a command line has nothing to name it
-/// by.
+/// The configuration a supervised worker reads for a family that has no simplified startup
+/// (Flash-Next): the bare entry a `--config` file carries. In the entry, the family is named rather
+/// than detected, and every option is left to its default. `serve --model` still refuses such a
+/// family on its own, because a command line has nothing to name it by.
 pub(crate) fn bare_config(args: &ModelServeArgs, family: &str) -> Config {
     Config {
         listen: args
@@ -983,10 +975,9 @@ pub(crate) fn servable_family(model_dir: &Path) -> Result<String, String> {
     select_family(&ModelServeArgs::default(), &inspection).map_err(|error| error.0)
 }
 
-/// The Flash-Next family when the directory holds one of its packs, else
-/// `None`. To every other test a pack is a Qwen3.8 snapshot, and
-/// `servable_family` finds no family of this build in it: the model type
-/// the spec table gives Flash-Next is what names it.
+/// The Flash-Next family for a directory that holds one of its packs, else `None`. To every other
+/// test a pack is a Qwen3.8 snapshot, and `servable_family` finds no family of this build in it.
+/// The model type the spec table gives Flash-Next is what names it.
 pub(crate) fn flash_next_family(model_dir: &Path) -> Option<&'static str> {
     let inspection = inspect::inspect(model_dir, model_dir).ok()?;
     let spec = &crate::family::spec::QWEN3_8_FLASH_NEXT;

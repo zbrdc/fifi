@@ -1,21 +1,17 @@
 //! Supervised worker engines.
 //!
-//! A runtime-added engine of a family that keeps its card memory for
-//! the process lifetime (`holds_memory_until_restart`) can be served
-//! by a supervised `fifisrv serve --config` child process instead of
-//! loading in the process: stopping such an engine ends the worker
-//! and the operating system frees its memory, where an in-process
-//! stop cannot. The front server routes requests to a ready worker
-//! and reports the worker's own loader state, so admission and load
-//! failures surface exactly as they would in-process.
+//! A runtime-added engine can be served by a supervised `fifisrv serve --config` child process
+//! instead of loading in the process. The child serves an engine of a family that keeps its card
+//! memory for the process lifetime (`holds_memory_until_restart`). Stopping such an engine ends the
+//! worker, and the operating system frees its memory, where an in-process stop cannot. The front
+//! server routes requests to a ready worker. It reports the worker's own loader state, so admission
+//! and load failures surface exactly as they would in-process.
 //!
-//! The worker is the same binary (`current_exe`), started from the
-//! configuration the front derived, written to a file the child reads
-//! once, on a loopback port the kernel picks; the first `fifisrv
-//! listening on <addr>` line on its
-//! stdout names the port. Its API key is generated per worker and set
-//! through the child environment, and the front replaces the caller's
-//! auth headers with it while proxying.
+//! The worker is the same binary (`current_exe`), started from the configuration the front derived,
+//! written to a file the child reads once. The kernel picks its loopback port, and the first
+//! `fifisrv listening on <addr>` line on its stdout names the port. Its API key is generated per
+//! worker and set through the child environment, and the front replaces the caller's auth headers
+//! with it while proxying.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
@@ -63,8 +59,8 @@ const MIB_BYTES: u64 = 1024 * 1024;
 /// The environment variable a worker reads its API key from: the one
 /// every configuration built here names.
 const WORKER_KEY_ENV: &str = "ENGINESRV_API_KEY";
-/// Marks a worker process as started by a front: when its engine fails natively the worker
-/// exits, and the front's residency manager replaces it.
+/// Marks a worker process as started by a front: the worker exits on a native engine failure,
+/// and the front's residency manager replaces it.
 pub(crate) const SUPERVISED_ENV: &str = "ENGINESRV_SUPERVISED";
 
 /// The line `run` prints once the listener is bound: the worker's
@@ -75,23 +71,22 @@ const LISTEN_PREFIX: &str = "fifisrv listening on ";
 /// on the listen line the front reads.
 const WORKER_LISTEN: &str = "127.0.0.1:0";
 
-/// How long the front waits for the listen line before calling the
-/// worker failed: a start that does not bind within this window is
-/// wedged (driver initialization included, which takes minutes on a
+/// How long the front waits for the listen line before calling the worker failed. A start that does
+/// not bind within this window is wedged (driver initialization included, which takes minutes on a
 /// cold card, so this stays generous).
 const BIND_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How often the health poll asks the worker for its engine state.
 const HEALTH_PERIOD: Duration = Duration::from_secs(2);
 
-/// How long a stop waits after SIGTERM before killing the worker: a
-/// graceful shutdown flushes what a family writes at exit (Flash-Next
-/// rewrites its expert popularity profile), so it is worth waiting for.
+/// How long a stop waits after SIGTERM before killing the worker. A graceful shutdown flushes what
+/// a family writes at exit (Flash-Next rewrites its expert popularity profile), so it is worth
+/// waiting for.
 const TERM_GRACE: Duration = Duration::from_secs(30);
 
-/// The largest request body the proxy buffers before the local
-/// handlers see it: generous enough for a full-context prompt, small
-/// enough that a stray upload cannot pin the front's memory.
+/// The largest request body the proxy buffers before the local handlers see it. It is generous
+/// enough for a full-context prompt and small enough that a stray upload cannot pin the
+/// front's memory.
 const PROXY_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// The observed state of one worker, as the engine API reports it.
@@ -101,14 +96,14 @@ pub(crate) struct WorkerStatus {
     pub(crate) load_stage: Option<String>,
     pub(crate) error: Option<String>,
     pub(crate) context_limit: Option<u32>,
-    /// The executor's account of what it serves without, when it does.
+    /// The executor's account of anything it serves without.
     pub(crate) degradation: Option<String>,
-    /// The worker's own instance identity, once its health poll reports one. It is kept when
-    /// the worker exits, so a failed row names the instance that failed; a restart makes a new
-    /// worker that starts with none.
+    /// The worker's own instance identity, after its health poll reports one. It is kept after the
+    /// worker exits, so a failed row names the instance that failed. A restart makes a new worker
+    /// that starts with none.
     pub(crate) instance_id: Option<String>,
     /// The latest accounting snapshot the worker's execution owner published. Absent while the
-    /// worker publishes none, or when a poll could not read one; the parent then keeps its
+    /// worker publishes none, or after a poll that could not read one. The parent then keeps its
     /// conservative commitment.
     pub(crate) accounting: Option<crate::family::mem::accounting_report::AccountingReport>,
 }
@@ -123,9 +118,8 @@ struct Worker {
     addr: Mutex<Option<String>>,
     process: Mutex<Option<WorkerProcess>>,
     status: Mutex<WorkerStatus>,
-    /// The configuration file the child was started from. The child
-    /// reads it once, so it goes when the last handle to the worker
-    /// does.
+    /// The configuration file the child was started from. The child reads it once, so it goes at
+    /// the same time as the last handle to the worker.
     config_path: Option<PathBuf>,
 }
 
@@ -279,7 +273,7 @@ fn terminate(worker: &Worker) {
 
 pub(crate) struct WorkerSupervisor {
     workers: Mutex<HashMap<String, Arc<Worker>>>,
-    /// The worker executable; `None` is this binary, `fifisrv`.
+    /// The worker executable. `None` is this binary, `fifisrv`.
     binary: Option<PathBuf>,
     ledger: Mutex<Option<Arc<ResourceLedger>>>,
     host_ledger_dir: Option<PathBuf>,
@@ -413,9 +407,8 @@ impl WorkerSupervisor {
         self.workers.lock().unwrap_or_else(poison).contains_key(id)
     }
 
-    /// The worker an unambiguous routing names, for the proxy path.
-    /// `engine` and `model` are the request's own routing fields; both
-    /// must agree when both are present.
+    /// The worker an unambiguous routing names, for the proxy path. `engine` and `model` are the
+    /// request's own routing fields. Both must agree for a request with both present.
     pub(crate) fn find(
         &self,
         engine: Option<&str>,
@@ -467,12 +460,10 @@ impl WorkerSupervisor {
             .collect()
     }
 
-    /// Start one worker. The id is the front's own engine id; the
-    /// worker's internal id stays whatever the derived configuration
-    /// carries, because the front routes by its id and never exposes
-    /// the worker's. The child starts from the configuration the front
-    /// derived, so nothing is derived twice and no family needs a
-    /// simplified startup of its own.
+    /// Start one worker. The id is the front's own engine id. The worker's internal id stays
+    /// whatever the derived configuration carries, because the front routes by its id and never
+    /// exposes the worker's. The child starts from the configuration the front derived, so nothing
+    /// is derived twice and no family needs a simplified startup of its own.
     pub(crate) fn spawn(
         &self,
         id: &str,
@@ -641,8 +632,7 @@ impl WorkerSupervisor {
         Ok(())
     }
 
-    /// Stop one worker and free its memory. Returns the worker's id
-    /// when it was there to stop.
+    /// Stop one worker and free its memory. Returns the id of a worker that was there to stop.
     pub(crate) fn stop(&self, id: &str) -> Option<String> {
         let worker = self.workers.lock().unwrap_or_else(poison).remove(id)?;
         {
@@ -656,9 +646,8 @@ impl WorkerSupervisor {
         Some(id.to_string())
     }
 
-    /// Ends every worker the way `stop` ends one, and returns once
-    /// their processes are gone. The server calls it as it stops:
-    /// otherwise its workers outlive it with their memory on the card,
+    /// Ends every worker the way `stop` ends one, and returns after their processes are gone. The
+    /// server calls it as it stops. Otherwise its workers outlive it with their memory on the card,
     /// and the next server has no record of them.
     // shortcut: a front that is killed outright (SIGKILL, out of memory) never
     // reaches this, until a worker exits on its own when its front goes away.
@@ -679,9 +668,8 @@ impl WorkerSupervisor {
         }
     }
 
-    /// A worker entry the tests insert directly, standing in for a
-    /// spawned child: the proxy, list and stop paths run unchanged,
-    /// while the real child-process path has its own test below.
+    /// A worker entry the tests insert directly, standing in for a spawned child. The proxy, list
+    /// and stop paths run unchanged, while the real child-process path has its own test below.
     #[cfg(test)]
     pub(crate) fn insert_for_test(&self, id: &str, model: &str, addr: &str, key: &str) {
         let worker = Arc::new(Worker {
@@ -709,9 +697,8 @@ impl WorkerSupervisor {
     }
 }
 
-/// A fresh key for one worker: two independently seeded hashers make
-/// a value no caller can predict, which is enough for a loopback-only
-/// child the front itself spawned.
+/// A fresh key for one worker: two independently seeded hashers make a value no caller can predict.
+/// This is enough for a loopback-only child the front itself spawned.
 fn worker_key(id: &str) -> String {
     use std::hash::{BuildHasher, Hasher};
     let mut first = std::collections::hash_map::RandomState::new().build_hasher();
@@ -798,7 +785,7 @@ async fn supervise(
     }
 }
 
-/// One health observation. Returns `false` when the worker is gone.
+/// One health observation. Returns `false` for a worker that is gone.
 fn observe(url: &str, key: &str, worker: &Worker, tail: &Mutex<Vec<String>>) -> bool {
     if worker.status.lock().unwrap_or_else(poison).state == "stopped" {
         return false;
@@ -934,11 +921,10 @@ fn route_fields(body: &[u8]) -> Routed {
     }
 }
 
-/// The worker a request routes to, with `resolve`'s own semantics: a
-/// session bound to a worker wins, unless an explicit field disagrees
-/// with it (the local answer for a disagreement is a 404, so the
-/// request falls through to the local path, which produces it); an
-/// unknown session binds to whatever its own routing picks.
+/// The worker a request routes to, with `resolve`'s own semantics. A session bound to a worker
+/// wins, except for an explicit field that disagrees with it. The local answer for a disagreement
+/// is a 404, so the request falls through to the local path, which produces it. An unknown session
+/// binds to whatever its own routing picks.
 fn proxy_target(state: &AppState, routed: &Routed) -> Option<Arc<WorkerView>> {
     if let Some(session) = routed.session.as_deref() {
         if let Some(bound) = state.session_binding(session) {
@@ -999,11 +985,10 @@ fn residency_target(
     residency.find_target(routed.engine.as_deref(), routed.model.as_deref())
 }
 
-/// The proxy middleware. A request whose routing names a residency-managed
-/// engine or a supervised worker is forwarded to it whole — its own admission,
-/// loader, sessions and sampler serve it — and the worker's answer streams
-/// back through the front. Every other request continues to the local
-/// handler with its body intact.
+/// The proxy middleware. It forwards a request whose routing names a residency-managed engine or a
+/// supervised worker to it whole. The engine's or worker's own admission, loader, sessions
+/// and sampler serve it. The worker's answer streams back through the front. Every other request
+/// continues to the local handler with its body intact.
 pub(crate) async fn proxy_to_worker(
     State(state): State<Arc<AppState>>,
     request: Request,
@@ -1045,17 +1030,17 @@ pub(crate) async fn proxy_to_worker(
     forward(&worker, &parts, body, None).await
 }
 
-/// The headers of a worker's answer that the front passes to its caller
-/// unchanged while the front's own switch (`FIFI_EXECUTION_FINGERPRINT`) is on:
-/// the receipt of the execution identity and of the budget plan. A client of a
-/// supervised front never speaks to the worker, so without this list the
-/// receipts would stop at the front. While the switch is off the front writes no
+/// The headers of a worker's answer that the front passes to its caller unchanged while the front's
+/// own switch (`FIFI_EXECUTION_FINGERPRINT`) is on. They are the receipt of the execution identity
+/// and of the budget plan. A client of a supervised front never speaks to the worker, so without
+/// this list the receipts would stop at the front. While the switch is off the front writes no
 /// receipt of its own, and a worker's receipt stops here as well.
 const PASSTHROUGH_HEADERS: [&str; 2] = ["x-fifi-execution-identity", "x-fifi-budget"];
 
-/// The receipt headers a front forwards from its worker's answer. The front's own switch is the only input: a
-/// worker with its switch on behind a front with it off yields nothing, and this is a pure function so a test
-/// can drive both states in one process, where the process-wide switch cannot be flipped.
+/// The receipt headers a front forwards from its worker's answer. The front's own switch is the
+/// only input: a worker with its switch on behind a front with it off yields nothing. This is a
+/// pure function, so a test can drive both states in one process, where the process-wide switch
+/// cannot be flipped.
 fn receipt_headers(
     headers: &axum::http::HeaderMap,
     switch_on: bool,
@@ -1235,9 +1220,10 @@ fn worker_error(status: StatusCode, message: &str) -> Response {
 }
 
 /// A managed engine that could not be made resident. A failed load leaves it not serviceable
-/// until a later request reloads it after the cooldown; that rest is the `Retry-After`.
+/// until a later request reloads it after the cooldown. That rest is the `Retry-After`.
 /// Pre-spawn co-resident admission refusals (`memory_plan: `) map to HTTP 409 Conflict with
-/// `"code": "memory_plan"` so callers distinguish admission capacity refusals from 503 worker faults.
+/// `"code": "memory_plan"` so callers distinguish admission capacity refusals from 503
+/// worker faults.
 impl IntoResponse for ResidencyRefusal {
     fn into_response(self) -> Response {
         if let Some(msg) = self.message.strip_prefix("memory_plan: ") {

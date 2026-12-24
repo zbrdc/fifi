@@ -81,9 +81,9 @@ impl KeyTable {
         self
     }
 
-    /// Attaches explicit `tenant_id -> shared_namespace` mappings.
-    /// Empty tenant ids or empty namespace labels are ignored cleanly here (validated at config
-    /// load time by `Config::collect_check_errors`).
+    /// Attaches explicit `tenant_id -> shared_namespace` mappings. Empty tenant ids
+    /// or empty namespace labels are ignored cleanly here (checked at config load time
+    /// by `Config::collect_check_errors`).
     pub(crate) fn with_trusted_namespaces<I, K, V>(mut self, mapping: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -100,8 +100,8 @@ impl KeyTable {
         self
     }
 
-    /// Resolves `tenant` into its canonical cache namespace label (`shared:<ns>` when mapped to an
-    /// explicit trusted namespace, otherwise `tenant:<id>`).
+    /// Resolves `tenant` into its canonical cache namespace label (`shared:<ns>` for a tenant
+    /// mapped to an explicit trusted namespace, otherwise `tenant:<id>`).
     pub(crate) fn resolve_namespace(&self, tenant: &TenantId) -> String {
         match self.trusted_namespaces.get(tenant.as_str()) {
             Some(ns) if !ns.is_empty() => canonical_shared_scope(ns),
@@ -123,7 +123,7 @@ impl KeyTable {
     }
 }
 
-/// Extracts and validates an `Authorization: Bearer <token>` credential against `keys`.
+/// Extracts and checks an `Authorization: Bearer <token>` credential against `keys`.
 pub(crate) fn authenticate_bearer(
     headers: &HeaderMap,
     keys: &KeyTable,
@@ -165,11 +165,10 @@ pub(crate) fn check_bearer(headers: &HeaderMap, key: &[u8]) -> Result<(), Server
     authenticate_bearer(headers, &KeyTable::single(key)).map(|_| ())
 }
 
-/// Accepts `/v1/messages`: `x-api-key: <key>` (the Anthropic client header) or the
-/// `Authorization` bearer form. A set `x-api-key` must match — including one that
-/// is not valid header text or one of several — with no fallback to the bearer
-/// form, because a client that sends both uses one credential. An empty key
-/// rejects every request.
+/// Accepts `/v1/messages`: `x-api-key: <key>` (the Anthropic client header) or the `Authorization`
+/// bearer form. A set `x-api-key` must match, including one that is not valid header text or one of
+/// several. A client that sends both uses one credential, so there is no fallback to the bearer
+/// form. An empty key rejects every request.
 #[cfg(test)]
 pub(crate) fn check_messages(headers: &HeaderMap, key: &[u8]) -> Result<(), ServerError> {
     authenticate_messages(headers, &KeyTable::single(key)).map(|_| ())

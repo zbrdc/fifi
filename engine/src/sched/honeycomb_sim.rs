@@ -1,6 +1,6 @@
-//! Deterministic discrete-event simulator for Honeycomb KV residency,
-//! dependency-aware GDN checkpoint retention, predictive prefetching,
-//! and tier-aware SLO scheduling across GPU, peer GPU, host RAM, and local NVMe.
+//! Deterministic discrete-event simulator for Honeycomb KV residency, dependency-aware GDN
+//! checkpoint retention, predictive prefetching, and tier-aware SLO scheduling. The scheduling
+//! spans GPU, peer GPU, host RAM, and local NVMe.
 //!
 //! All simulation clocks use integer nanoseconds (`u64`) and deterministic PRNG
 //! sequences so ablation comparisons across hardware profiles, policy arms,
@@ -62,7 +62,7 @@ pub enum SemanticAnchorKind {
 pub struct TenantCacheScope(pub [u8; 32]);
 
 impl TenantCacheScope {
-    /// Shared global scope used only when `tenant_isolation_enforced == false`.
+    /// Shared global scope used only with `tenant_isolation_enforced == false`.
     pub const GLOBAL: Self = Self([0u8; 32]);
 
     /// Derives a deterministic `TenantCacheScope` from a tenant or group label via SHA-256.
@@ -73,7 +73,7 @@ impl TenantCacheScope {
         Self(hasher.finalize().into())
     }
 
-    /// Returns `self` when isolation is enforced, or [`Self::GLOBAL`] when cross-tenant sharing is enabled.
+    /// Returns `self` for enforced isolation, or [`Self::GLOBAL`] for enabled cross-tenant sharing.
     pub fn effective(self, tenant_isolation_enforced: bool) -> Self {
         if tenant_isolation_enforced {
             self
@@ -397,7 +397,7 @@ impl HardwareProfile {
     }
 }
 
-/// Victim selection policy when a tier exceeds its capacity.
+/// Victim selection policy for a tier that exceeds its capacity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EvictionPolicy {
     /// Pure recency (`last_access_ns`), oblivious to GDN dependency chains and sharers.
@@ -414,9 +414,9 @@ pub enum EvictionPolicy {
 /// Predictive background promotion policy.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum PrefetchPolicy {
-    /// Reactive restoration only when a request starts executing.
+    /// Reactive restoration only for a request that starts executing.
     Off,
-    /// Enqueue-time storage prefetch only (begins on queue arrival, never prior to enqueue).
+    /// Enqueue-time storage prefetch only (starts on queue arrival, never prior to enqueue).
     EnqueueOnly,
     /// Causal engine telemetry only: queue lookahead + historical pause-duration hazard.
     CausalTelemetry { lead_time_ms: f64 },
@@ -439,8 +439,8 @@ pub enum RestoreMode {
 pub enum BranchSharing {
     /// Each branch duplicates its own prefix blocks and pays independent fork cost.
     Disabled,
-    /// Immutable full prefix blocks + fork GDN checkpoint are shared; only the partial
-    /// tail block (`fork_len % 128 != 0`) is copied per branch.
+    /// Branches share the immutable full prefix blocks + fork GDN checkpoint. Each branch copies
+    /// only the partial tail block (`fork_len % 128 != 0`).
     CopyOnWrite,
 }
 
@@ -473,9 +473,10 @@ pub enum TransferGranularity {
 /// Secondary Peer GPU retention strategy on multi-GPU configurations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PeerRetentionPolicy {
-    /// Populate Peer GPU only when Primary GPU evicts blocks.
+    /// Populate Peer GPU only on block eviction from Primary GPU.
     ReactiveDemote,
-    /// Keep warm paused/shared suffix & branch blocks cached in Peer GPU when spare room exists.
+    /// Keep warm paused/shared suffix & branch blocks cached in Peer GPU. The policy requires spare
+    /// room in Peer GPU.
     PredictiveWarmCache,
 }
 
@@ -910,7 +911,7 @@ pub struct SimRequest {
     /// Optional shared root/system prefix seed preceding session-specific tokens.
     #[serde(default)]
     pub shared_prefix_seed: Option<u64>,
-    /// Length in tokens of the shared root/system prefix (`0` when absent).
+    /// Length in tokens of the shared root/system prefix (`0` for an absent prefix).
     #[serde(default)]
     pub shared_prefix_tokens: usize,
 }
@@ -1974,8 +1975,8 @@ impl SessionPauseHistory {
         *epoch
     }
 
-    /// Returns a strictly causal lower-quartile/median pause prediction in ns, if enough
-    /// history exists for this session or globally.
+    /// For enough history of this session or globally, returns a strictly causal
+    /// lower-quartile/median pause prediction in ns.
     fn predict_pause_ns(&self, session_id: usize) -> Option<u64> {
         let samples = self
             .observed_pauses_ns_by_session
@@ -4320,9 +4321,9 @@ impl<'a> Simulator<'a> {
         true
     }
 
-    /// Implements `Pool::take` for `monolithic_prefix_store` and pressure-gated `idle_slots`:
-    /// reuses a matching retained idle slot in O(1) when present, and reclaims oldest idle slots
-    /// on demand when `cell_pool_free()` or `high_watermark` requires room.
+    /// Implements `Pool::take` for `monolithic_prefix_store` and pressure-gated `idle_slots`. It
+    /// reuses any matching retained idle slot in O(1). It reclaims oldest idle slots on demand for
+    /// the room that `cell_pool_free()` or `high_watermark` requires.
     fn try_lease_cells_for_admission(&mut self, req: &SimRequest) -> Option<(usize, usize)> {
         let cap = self.effective_cell_pool_cap();
         let initial = self.hw.initial_session_cells.min(cap);

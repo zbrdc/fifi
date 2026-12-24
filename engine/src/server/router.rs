@@ -1,15 +1,14 @@
 //! The router: the routes of the first server and the authentication layer.
 //!
-//! Routes: `GET /health`, `GET /ready`, `GET /metrics`, `GET /v1/models`, `POST /v1/chat/completions`,
-//! `POST /v1/completions`, `POST /v1/responses`, `POST /v1/messages`, `POST /v1/messages/count_tokens`, and the server
-//! extensions `POST /v1/token/encode`, `POST /v1/token/decode`, `POST /v1/apply-template`,
-//! `POST /v1/spell-check`, `POST /v1/score`, and
-//! `GET /v1/recent-requests` (the GUI's live speed panel) and `GET /v1/sampler-trace` (one
-//! reply's armed sampler-trace packet; see `sampler_trace.rs`) and `GET /v1/route-trace` (the
-//! engine-wide routing stage ring; see `route_trace.rs`). The extensions are part of the
-//! client contract.
-//! A route that the contract does not define, or that this server does not ship, gives a JSON 404.
-//! A method that a served path does not accept counts as an undefined route, because the contract
+//! Routes: `GET /health`, `GET /ready`, `GET /metrics`, `GET /v1/models`,
+//! `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/responses`, `POST /v1/messages`,
+//! `POST /v1/messages/count_tokens`. The server extensions are `POST /v1/token/encode`,
+//! `POST /v1/token/decode`, `POST /v1/apply-template`, `POST /v1/spell-check`, `POST /v1/score`,
+//! `GET /v1/recent-requests` (the GUI's live speed panel) and `GET /v1/sampler-trace` (one reply's
+//! armed sampler-trace packet, see `sampler_trace.rs`) and `GET /v1/route-trace` (the engine-wide
+//! routing stage ring, see `route_trace.rs`). The extensions are part of the client contract. A
+//! route that the contract does not define, or that this server does not ship, gives a JSON 404. A
+//! method that a served path does not accept counts as an undefined route, because the contract
 //! defines no 405. `HEAD` on a `GET` route stays as axum serves it.
 
 use super::anthropic::{count_tokens, messages};
@@ -131,11 +130,10 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .with_state(state)
 }
 
-/// One file of the built frontend, read from `web_dir`. The extension
-/// whitelist is what a Vite build emits; anything else is the JSON 404,
-/// so a stray file in the directory is never served by accident. The
-/// canonicalized path must stay inside the canonicalized directory:
-/// `..`, absolute paths, and symlink escapes all end at the 404.
+/// One file of the built frontend, read from `web_dir`. The extension whitelist is what a Vite
+/// build emits. Anything else is the JSON 404, so a stray file in the directory is never served by
+/// accident. The canonicalized path must stay inside the canonicalized directory: `..`, absolute
+/// paths, and symlink escapes all end at the 404.
 fn web_file(state: &AppState, relative: &std::path::Path) -> Option<(Vec<u8>, &'static str)> {
     let content_type = match relative.extension().and_then(|e| e.to_str()) {
         Some("html") => "text/html; charset=utf-8",
@@ -212,8 +210,8 @@ fn peer_addr(request: &Request) -> Option<std::net::SocketAddr> {
         .map(|info| info.0)
 }
 
-/// A refusal that is not a `ServerError` variant, in the error shape every other route uses, so
-/// a client never has to parse an empty body to learn why it was refused.
+/// A refusal that is not a `ServerError` variant, in the error shape every other route uses. A
+/// client thus never has to parse an empty body to learn why it was refused.
 fn json_refusal(status: StatusCode, code: &'static str, message: &str) -> Response {
     (
         status,
@@ -390,15 +388,15 @@ async fn require_messages_auth(
     }
 }
 
-/// The liveness answer plus inference readiness: the process can be alive while the loaded
-/// models cannot serve (a failed load). Ids and counts only; the route is public.
+/// The liveness answer plus inference readiness: the process can be alive while the loaded models
+/// cannot serve (a failed load). Ids and counts only. The route is public.
 async fn health(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     Json(json!({"status": "ok", "inference": state.inference_readiness()}))
 }
 
-/// Only this handler builds the `not_ready` body (the server design, "Error codes").
-/// It logs each new engine failure before the readiness check, so a failed engine is logged once
-/// even when another engine makes the answer 200.
+/// Only this handler builds the `not_ready` body (the server design, "Error codes"). It logs each
+/// new engine failure before the readiness check, so a failed engine is logged once even with
+/// another engine making the answer 200.
 async fn ready(State(state): State<Arc<AppState>>) -> Response {
     state.log_new_failures();
     if state.is_ready() {
@@ -409,13 +407,11 @@ async fn ready(State(state): State<Arc<AppState>>) -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
 }
 
-/// `GET /v1/system` (authenticated): what this build and process are,
-/// without probing devices. Device facts deliberately stay in the
-/// short-lived `fifisrv doctor` process: a CUDA query here could
-/// latch the serving backend terminal on failure, and a detected
-/// device says nothing about what the loaded executors use. So this
-/// reports compiled-in backends, host memory and threads, and the
-/// engines' settings and previously recorded startup decisions.
+/// `GET /v1/system` (authenticated): what this build and process are, without probing devices.
+/// Device facts deliberately stay in the short-lived `fifisrv doctor` process, for two reasons. A
+/// CUDA query here could latch the serving backend terminal on failure. A detected device says
+/// nothing about what the loaded executors use. So this reports compiled-in backends, host memory
+/// and threads, and the engines' settings and previously recorded startup decisions.
 async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     use crate::capability::Probe;
     let host = crate::capability::probe::probe_host();
@@ -622,9 +618,8 @@ fn effective_settings_with_kv<'a>(
 }
 
 /// `/proc/stat`'s aggregate CPU line as cumulative jiffy counts
-/// (`user nice system idle iowait irq softirq steal ...`). The
-/// monitor diffs two polls into a utilisation percentage; `None`
-/// off Linux, where the figure stays absent rather than wrong.
+/// (`user nice system idle iowait irq softirq steal ...`). The monitor diffs two polls into a
+/// utilisation percentage. `None` off Linux, where the figure stays absent rather than wrong.
 fn read_cpu_times() -> Option<Vec<u64>> {
     parse_cpu_times(std::fs::read_to_string("/proc/stat").ok()?.lines().next()?)
 }
@@ -673,15 +668,12 @@ async fn models(State(state): State<Arc<AppState>>) -> Json<ModelList> {
     Json(state.models())
 }
 
-/// The live speed panel's data: this server's recent request rows, newest
-/// first (see `reqlog` for the allowlist and the endpoint filter). Dumb by
-/// agreement: no filtering, no aggregation — the panel computes its own
-/// medians.
-/// GPU telemetry for the monitor. The probe runs `nvidia-smi` as a
-/// subprocess: a failed driver tool cannot latch the serving backend
-/// the way an in-process CUDA query could (the rule /v1/system
-/// states). No GPU tool, no rows — `error` says why, with status 200,
-/// because the absence is data for the panel, not a request failure.
+/// The live speed panel's data: this server's recent request rows, newest first (see `reqlog` for
+/// the allowlist and the endpoint filter). Dumb by agreement: no filtering, no aggregation — the
+/// panel computes its own medians. GPU telemetry for the monitor. The probe runs `nvidia-smi` as a
+/// subprocess. A failed driver tool thus cannot latch the serving backend the way an in-process
+/// CUDA query could (the rule /v1/system states). No GPU tool, no rows — `error` says why, with
+/// status 200, because the absence is data for the panel, not a request failure.
 async fn telemetry(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     if let Some(cached) = state.telemetry_cached() {
         return Json(cached);
@@ -719,8 +711,8 @@ fn probe_gpus() -> serde_json::Value {
     }
 }
 
-/// One JSON object per GPU line of `nvidia-smi` CSV output. Memory
-/// converts MiB to bytes; unparseable fields stay null, never zero.
+/// One JSON object per GPU line of `nvidia-smi` CSV output. Memory converts MiB to bytes.
+/// Unparseable fields stay null, never zero.
 fn parse_gpu_csv(text: &str) -> Vec<serde_json::Value> {
     let number = |field: Option<&str>| -> Option<f64> { field?.trim().parse::<f64>().ok() };
     let mib_bytes = |field: Option<&str>| -> Option<u64> {

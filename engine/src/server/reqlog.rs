@@ -1,9 +1,9 @@
 //! The request log: one JSON line on standard error for each chat request that has a prompt.
 //!
-//! Rules: the server design ("Request log"). The log shows counts, timings, and codes. It
-//! never shows prompt text, reply text, a key, or a header value. `RequestLog` follows one request.
-//! The line goes out once, when the request ends. A request that the client abandons ends when its
-//! `RunningJob` drops, and its line says `cancelled`.
+//! Rules: the server design ("Request log"). The log shows counts, timings, and codes. It never
+//! shows prompt text, reply text, a key, or a header value. `RequestLog` follows one request. The
+//! line goes out once, at the end of the request. A request that the client abandons ends with the
+//! drop of its `RunningJob`, and its line says `cancelled`.
 
 use super::error::ServerError;
 use super::wire::{FinishReason, Usage};
@@ -36,8 +36,8 @@ pub(crate) fn default_sink() -> Sink {
 
 pub(crate) type Clock = Box<dyn FnMut() -> Instant + Send>;
 
-/// The clock of a new request: the wall clock in a server, and in a test build a clock with fixed
-/// 2 ms steps, so that every span a test reads is exact and no test waits on the wall clock.
+/// The clock of a new request: the wall clock in a server, and in a test build a clock with fixed 2
+/// ms steps. Thus every span a test reads is exact, and no test waits on the wall clock.
 pub(crate) fn default_clock() -> Clock {
     if cfg!(test) {
         stepped_clock(Duration::from_millis(2))
@@ -79,21 +79,21 @@ struct Entry<'a> {
     digests: Option<&'a PromptDigest>,
     request_id: Option<&'a str>,
     model: &'a str,
-    /// The engine that took the job, when the handler routed to one.
+    /// The engine that took the job, for a handler that routed to one.
     engine: Option<&'a str>,
-    /// The named session the request carried, when it carried one.
+    /// The named session of a request that carried one.
     session: Option<&'a str>,
     /// Wall-clock start (Unix milliseconds) for monitor timelines.
     started_at_ms: u64,
-    /// Submit to engine-start, when the engine reported its start.
+    /// Submit to engine-start, for an engine that reported its start.
     queue_wait: Option<Duration>,
     /// Engine-start to first batch, on the same condition.
     prefill: Option<Duration>,
     stream: bool,
-    /// Which request field set the output cap; `None` when the log's builder
-    /// never said (a test-built log).
+    /// Which request field set the output cap. `None` for a log whose builder never said (a
+    /// test-built log).
     cap_source: Option<&'static str>,
-    /// The HTTP status that the client got. `None` when the client got no response.
+    /// The HTTP status that the client got. `None` for a client that got no response.
     status: Option<u16>,
     outcome: Outcome,
     error_code: Option<&'a str>,
@@ -105,27 +105,27 @@ struct Entry<'a> {
     /// The tokens after the first batch and the time from the first to the last batch.
     decode: Option<(u32, Duration)>,
     /// The prefix report of the job. It is `None` until the pump reads the `Finished` event of the
-    /// request's own job, and `None` keeps the `prefix_*` keys out of the line — a cancelled,
-    /// failed, refused, or stop-string request logs no prefix keys, and neither does an executor
-    /// without a prefix report.
+    /// request's own job. `None` keeps the `prefix_*` keys out of the line. A cancelled, failed,
+    /// refused, or stop-string request logs no prefix keys. Neither does an executor without a
+    /// prefix report.
     prefix: Option<PrefixReport>,
     /// The expert-bank counters of the job (log-only): the delta between the samples
     /// taken around the request. `None` keeps the `prefill_bank_*` keys out of the line.
     prefill_bank: Option<PrefillBankReport>,
     dormant: Option<crate::sched::job::DormantReport>,
-    /// The prefill piece shape of the job (log-only): pieces fed and the largest piece's
-    /// token count. Zeros when no piece ran, and also the pump's fallback when it never
-    /// read the `Finished` event (a dropped stream, an error, or a never-started job), so
-    /// zeros alone do not distinguish those cases.
+    /// The prefill piece shape of the job (log-only): pieces fed and the largest piece's token
+    /// count. The value is zeros for a job that ran no piece. The pump also falls back to zeros for
+    /// a job whose `Finished` event it never read (a dropped stream, an error, or a never-started
+    /// job). Thus zeros alone do not distinguish those cases.
     prefill_pieces: PrefillPieces,
-    /// The top-two logit margin at the request's first decode position (log-only): the
-    /// gap between the two largest logits of the row the first token came from. Null
-    /// (`None`) when no draw happened or the greedy device argmax returned only the
-    /// selected token (no runner-up logit); zero means the top two tied. A small value
-    /// flags the flip risk behind greedy divergence between serving paths.
+    /// The top-two logit margin at the request's first decode position (log-only). The margin is
+    /// the gap between the two largest logits of the row the first token came from. Null (`None`)
+    /// for a request with no draw, or for a greedy device argmax that returned only the selected
+    /// token (no runner-up logit). Zero means the top two tied. A small value flags the flip risk
+    /// behind greedy divergence between serving paths.
     first_token_margin: Option<f32>,
     session_park: Option<SessionParkReport>,
-    /// The receipt of this request, when the switch is on.
+    /// The receipt of this request, for a switch that is on.
     execution: Option<ExecutionReceipt>,
     /// The request's budget receipt, on every admitted request's line.
     budget: Option<BudgetReceipt>,
@@ -149,9 +149,9 @@ fn margin(value: f32) -> f64 {
     (f64::from(value) * 1_000_000.0).round() / 1_000_000.0
 }
 
-/// The log line without the final newline. `queue_wait_ms` and
-/// `prefill_ms` are null until the engine thread reports its start
-/// (`JobEvent::Started`); a refused or never-started job keeps null.
+/// The log line without the final newline. `queue_wait_ms` and `prefill_ms` are null until
+/// the engine thread reports its start (`JobEvent::Started`). A refused or never-started job
+/// keeps null.
 fn render(entry: &Entry<'_>) -> String {
     let mut line = json!({
         "request_id": entry.request_id,
@@ -494,18 +494,16 @@ fn render(entry: &Entry<'_>) -> String {
     line.to_string()
 }
 
-/// Fixed non-secret digest key. The prompt digests must stay stable across
-/// restarts so logs of different sessions compare, but they are obfuscation,
-/// not secrecy: anyone with the source can reproduce them from known text.
-/// Every digest is 16 hex characters.
+/// Fixed non-secret digest key. The prompt digests must stay stable across restarts, so logs of
+/// different sessions compare. They are only obfuscation, not secrecy: anyone with the source can
+/// reproduce them from known text. Every digest is 16 hex characters.
 const DIGEST_KEY: u64 = 0x5f1f_3a7c_d2e1_9b04;
 
-/// The keys a ring row exposes: an ALLOWLIST, so the digest keys,
-/// `prefix_*`, and `shadow_*` (prefix-overlap detail) never reach the
-/// panel, and a key a future `render` adds cannot leak automatically.
-/// `engine`, `started_at_ms`, `queue_wait_ms`, and `prefill_ms` are in:
-/// the panel groups rates by engine and splits queue from prefill.
-/// `reused_tokens` stays in, so reuse is visible on the panel.
+/// The keys a ring row exposes: an ALLOWLIST. Thus the digest keys, `prefix_*`, and `shadow_*`
+/// (prefix-overlap detail) never reach the panel. A key that a future `render` adds cannot leak
+/// automatically. `engine`, `started_at_ms`, `queue_wait_ms`, and `prefill_ms` are in: the panel
+/// groups rates by engine and splits queue from prefill. `reused_tokens` stays in, so reuse is
+/// visible on the panel.
 const RING_KEYS: [&str; 22] = [
     "request_id",
     "method",
@@ -533,9 +531,9 @@ const RING_KEYS: [&str; 22] = [
 
 pub(crate) const RING_CAP: usize = 64;
 
-/// The keys an active row exposes: the same ALLOWLIST discipline as the
-/// ring — counts, names, and clocks only, never prompt text. `request_id`
-/// keys the board's rows; the monitor uses it as a stable row id.
+/// The keys an active row exposes: the same ALLOWLIST discipline as the ring — counts, names,
+/// and clocks only, never prompt text. `request_id` keys the board's rows. The monitor uses it as a
+/// stable row id.
 const ACTIVE_KEYS: [&str; 8] = [
     "request_id",
     "model",
@@ -599,10 +597,9 @@ impl ActiveBoard {
     }
 }
 
-/// The monitor's recent-request ring, owned by `AppState` like the log
-/// sink: every server — and every test server — gets its own, so the
-/// parallel suite never shares rows. It holds the last `RING_CAP`
-/// written lines that passed the endpoint filter, newest last.
+/// The monitor's recent-request ring, owned by `AppState` like the log sink. Every server —
+/// and every test server — gets its own ring, so the parallel suite never shares rows. It holds the
+/// last `RING_CAP` written lines that passed the endpoint filter, newest last.
 #[derive(Clone, Default)]
 pub(crate) struct RecentRing(Arc<Mutex<VecDeque<Value>>>);
 
@@ -611,10 +608,9 @@ impl RecentRing {
         Self::default()
     }
 
-    /// Pushes one written line's row: only the allowlisted keys. A
-    /// count_tokens line never lands (Claude Code floods it, and it
-    /// would inflate the panel's finished-ok count); a line that fails
-    /// to parse as a JSON object is skipped, never fatal.
+    /// Pushes one written line's row: only the allowlisted keys. A count_tokens line never lands,
+    /// because Claude Code floods it and it would inflate the panel's finished-ok count. A line
+    /// that fails to parse as a JSON object is skipped, never fatal.
     fn push(&self, line: &str) {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             return;
@@ -644,9 +640,8 @@ impl RecentRing {
     }
 }
 
-/// The keyed digest of a token slice, truncated to 16 hex characters.
-/// The naive reference the pins compare against; kept independent of the
-/// single-walk implementation on purpose.
+/// The keyed digest of a token slice, truncated to 16 hex characters. The naive reference the pins
+/// compare against. The function is kept independent of the single-walk implementation on purpose.
 #[cfg(test)]
 fn digest(ids: &[u32]) -> String {
     let mut state = DIGEST_KEY;
@@ -664,11 +659,11 @@ fn finalize(state: u64) -> String {
     format!("{:016x}", z ^ (z >> 31))
 }
 
-/// The prompt digests of one request: the first-1024 and first-4096 token
-/// digests, the full-prompt digest, an anchor digest at every 2048-token
-/// boundary (prefix digests, so a shared anchor list pins the common prefix
-/// length), and the longest common token prefix with the previous request
-/// of the same model (the server's own memory, not the engine store).
+/// The prompt digests of one request: the first-1024 and first-4096 token digests, and the
+/// full-prompt digest. The struct also holds an anchor digest at every 2048-token boundary. The
+/// anchor digests are prefix digests, so a shared anchor list pins the common prefix length. It
+/// also holds the longest common token prefix with the previous request of the same model. That
+/// prefix comes from the server's own memory, not the engine store.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PromptDigest {
     first_1024: String,
@@ -735,14 +730,15 @@ pub(crate) struct RequestLog {
     /// Which request field set the output cap (`max_completion_tokens`,
     /// `max_tokens`, or `default`), recorded on the request line.
     cap_source: Option<&'static str>,
-    /// The budget as admission planned it; the line's receipt is completed when it is written.
+    /// The budget as admission planned it. The line's receipt is completed at the write of
+    /// the line.
     budget: Option<BudgetPlan>,
     request_id: Option<String>,
     prompt_tokens: u32,
-    /// Set when the queue admits the job. A stream sends its headers at that moment.
+    /// Set at the queue's admission of the job. A stream sends its headers at that moment.
     admitted: Option<Instant>,
-    /// Set when the engine thread reports it started the job
-    /// (`JobEvent::Started` read by the reply pump).
+    /// Set at the engine thread's report that it started the job (`JobEvent::Started` read by the
+    /// reply pump).
     started: Option<Instant>,
     engine: Option<String>,
     session: Option<String>,
@@ -760,22 +756,22 @@ pub(crate) struct RequestLog {
     first_token_margin: Option<f32>,
     session_park: Option<SessionParkReport>,
     kv_transform: crate::family::kv_format::KvTransformMeta,
-    /// The state kinds the worker reported for this request, absent when it reported none. It
-    /// rides on the receipt's existing `state` slot, so a request log and a continuation
+    /// The state kinds the worker reported for this request, absent for a worker that reported
+    /// none. It rides on the receipt's existing `state` slot, so a request log and a continuation
     /// receipt name the same kinds.
     job_state: Option<JobState>,
-    /// The HTTP method and path that produced this request, and the prompt
-    /// digests of the rendered prompt. Set by the handlers before any line
-    /// is written; a log built by a test may leave them unset.
+    /// The HTTP method and path that produced this request, and the prompt digests of the rendered
+    /// prompt. Set by the handlers before any line is written. A log built by a test may leave
+    /// them unset.
     method: Option<&'static str>,
     endpoint: Option<&'static str>,
     digests: Option<PromptDigest>,
-    /// The monitor's ring this request's line feeds, when the handler
-    /// wired one (the served routes do; a test-built log may skip it).
+    /// The monitor's ring this request's line feeds, for a handler that wired one (the served
+    /// routes do, a test-built log may skip it).
     ring: Option<RecentRing>,
-    /// The monitor's active board this request mirrors onto, when the
-    /// handler wired one. The row lives from admission to the written
-    /// line, so the panel sees queue, prefill, and decode as they happen.
+    /// The monitor's active board this request mirrors onto, for a handler that wired one. The row
+    /// lives from admission to the written line, so the panel sees queue, prefill, and decode as
+    /// they happen.
     active: Option<ActiveBoard>,
     /// Lock-free serving token/timing counters and active SLO contract snapshot.
     serving_counters: Option<(
@@ -881,9 +877,8 @@ impl RequestLog {
         self.push_active();
     }
 
-    /// Which request field set the output cap. Called by the serving routes
-    /// before any line is written; a test-built log leaves it unset and the
-    /// line omits the key entirely.
+    /// Which request field set the output cap. The serving routes call it before any line is
+    /// written. A test-built log leaves it unset, and the line omits the key entirely.
     pub(crate) fn set_cap_source(&mut self, source: &'static str) {
         self.cap_source = Some(source);
     }
@@ -924,8 +919,8 @@ impl RequestLog {
         }
     }
 
-    /// Mirrors this request onto the active board, when the handler wired
-    /// one. The row leaves the board when the line is written.
+    /// Mirrors this request onto the active board, for a handler that wired one. The row leaves the
+    /// board at the write of the line.
     fn push_active(&self) {
         let Some(board) = &self.active else {
             return;
@@ -942,9 +937,9 @@ impl RequestLog {
         }));
     }
 
-    /// Marks the request as one with a prefix boundary: its line then carries the
-    /// `prefix_*` keys with the prefix report of its job, when the job's `Finished` event is
-    /// read. A request without a boundary keeps the old line byte for byte.
+    /// Marks the request as one with a prefix boundary. The line then carries the `prefix_*` keys
+    /// with the prefix report of its job, for a job whose `Finished` event is read. A request
+    /// without a boundary keeps the old line byte for byte.
     pub(crate) fn set_prefix_boundary(&mut self) {
         self.prefix_boundary = true;
     }
@@ -963,8 +958,8 @@ impl RequestLog {
         self.job_state = state;
     }
 
-    /// The report lands in the line's `prefix_*` keys only when the request had a boundary and
-    /// the report arrived; `None` omits the keys.
+    /// The report lands in the line's `prefix_*` keys only for a request with a boundary and a
+    /// report that arrived. `None` omits the keys.
     pub(crate) fn done(
         &mut self,
         finish: FinishReason,
@@ -994,8 +989,8 @@ impl RequestLog {
         self.write(Some(200), Outcome::Ok, None, None, 0);
     }
 
-    /// The reused count is the one the job had already reported when it failed: 0 unless
-    /// a `Finished` event was read before the failure, matching the prefix keys.
+    /// The reused count is the one the job had already reported at its failure. It is 0 without a
+    /// `Finished` event read before the failure, matching the prefix keys.
     pub(crate) fn fail(&mut self, error: &ServerError, reused_tokens: u32) {
         let status = if self.headers_sent() {
             200

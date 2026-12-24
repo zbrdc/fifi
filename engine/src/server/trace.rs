@@ -1,31 +1,29 @@
-//! Opt-in structured diagnostics for `fifisrv`: levels, timestamps, spans and request
-//! correlation, off unless `FIFI_TRACE` says on.
+//! Opt-in structured diagnostics for `fifisrv`: levels, timestamps, spans and request correlation,
+//! off by default and on only through `FIFI_TRACE`.
 //!
-//! Rules: the request log's rule (`super::reqlog`) — counts, timings, codes, names and clocks
-//! only, never prompt text, reply text, a key or a header value. A field whose name is not on
-//! [`FIELD_ALLOWLIST`] is written as `"[redacted]"`, so an event a later slice adds cannot leak
-//! by accident. A line is one JSON object on standard error or in `FIFI_TRACE_FILE`. It never
-//! goes to standard output, whose first line is the listening banner, and it never carries a
-//! top-level `request_id`, which is what tells a request-log line from a trace line.
+//! Rules: the request log's rule (`super::reqlog`) — counts, timings, codes, names and clocks only,
+//! never prompt text, reply text, a key or a header value. A field whose name is not on
+//! [`FIELD_ALLOWLIST`] is written as `"[redacted]"`, so an event a later slice adds cannot leak by
+//! accident. A line is one JSON object on standard error or in `FIFI_TRACE_FILE`. It never goes to
+//! standard output, whose first line is the listening banner. It also never carries a top-level
+//! `request_id`, which is what tells a request-log line from a trace line.
 //!
-//! When it is on, a line is bounded: a value is cut at [`MAX_VALUE_BYTES`], an object carries
-//! at most [`MAX_FIELDS`] fields, and one process writes at most [`MAX_TRACE_BYTES`] before
-//! the one line that says the trace stopped. [`TRACE_TARGET`] narrows what is traced to the
-//! module paths it names, and a line is written with one call, so two sessions never share a
-//! line or a span.
+//! With tracing on, a line is bounded. A value is cut at [`MAX_VALUE_BYTES`]. An object carries at
+//! most [`MAX_FIELDS`] fields. One process writes at most [`MAX_TRACE_BYTES`] before the one line
+//! that says the trace stopped. [`TRACE_TARGET`] narrows what is traced to the module paths it
+//! names. A line is written with one call, so two sessions never share a line or a span.
 //!
-//! A destination that refuses a line gets that line's reservation back and ends the trace, so
-//! the count is the bytes on the destination and a failing sink is not retried once per event.
-//! The subscriber formats an event into a buffer of its own and writes that buffer to the
-//! destination afterwards, so the destination's writer is what accounts a refusal and the
-//! next event carries the stop line.
-//! A value that panics while it is formatted ends the trace instead of the thread that emitted
-//! the event: a diagnostic never takes its caller down. The one stop line is the only line
-//! past the bound, and it names why the trace stopped: `bound`, `write_refused` or
-//! `formatter_panic`.
+//! A destination that refuses a line gets that line's reservation back and ends the trace. That
+//! keeps the count at the bytes on the destination, and a failing sink is not retried once per
+//! event. The subscriber formats an event into a buffer of its own and writes that buffer to the
+//! destination afterwards. Thus the destination's writer is what accounts a refusal, and the next
+//! event carries the stop line. A value that panics while it is formatted ends the trace instead of
+//! the thread that emitted the event. A diagnostic never takes its caller down. The one stop line
+//! is the only line past the bound, and it names why the trace stopped: `bound`, `write_refused`
+//! or `formatter_panic`.
 //!
-//! The switch is read once, when the process starts. With no subscriber installed every
-//! `tracing` callsite is disabled, so the off path costs one atomic load per site.
+//! The switch is read once, at process start. With no subscriber installed every `tracing` callsite
+//! is disabled, so the off path costs one atomic load per site.
 
 use crate::env_switch::parse_bool_word;
 use serde_json::{Map, Value, json};
@@ -44,13 +42,13 @@ use tracing_subscriber::fmt::{FmtContext, FormattedFields, MakeWriter};
 use tracing_subscriber::layer::{Layer, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 
-/// The switch: `1`, `true` or `on` installs the subscriber; anything else keeps it off.
+/// The switch: `1`, `true` or `on` installs the subscriber. Anything else keeps it off.
 pub(crate) const TRACE: &str = "FIFI_TRACE";
-/// The level: `error`, `warn`, `info`, `debug` or `trace`; `info` otherwise.
+/// The level: `error`, `warn`, `info`, `debug` or `trace`. `info` otherwise.
 pub(crate) const TRACE_LEVEL: &str = "FIFI_TRACE_LEVEL";
-/// The destination: a file opened for append; standard error when unset.
+/// The destination: a file opened for append, or standard error for an unset value.
 pub(crate) const TRACE_FILE: &str = "FIFI_TRACE_FILE";
-/// The targets: a comma-separated list of module paths; every target when unset.
+/// The targets: a comma-separated list of module paths, or every target for an unset value.
 pub(crate) const TRACE_TARGET: &str = "FIFI_TRACE_TARGET";
 
 /// The `kind` of every trace line. A request-log line has none.
@@ -59,26 +57,25 @@ const KIND: &str = "fifi.trace";
 /// What a field whose name is not on the allowlist is written as.
 const REDACTED: &str = "[redacted]";
 
-/// The key an object carries when a bound cut a value or dropped a field, so a reader never
-/// mistakes a part for the whole. It is written after the caller's fields, so no field of
-/// that name can hide it.
+/// The key an object carries after a bound cut a value or dropped a field, so a reader never
+/// mistakes a part for the whole. It is written after the caller's fields, so no field of that name
+/// can hide it.
 const TRUNCATED: &str = "[truncated]";
 
-/// The longest a field value may be, in bytes; a longer one is cut at a character boundary.
+/// The longest a field value may be, in bytes. A longer one is cut at a character boundary.
 const MAX_VALUE_BYTES: usize = 256;
 
-/// The most fields one object — an event's or a span's — may carry; a later one is dropped,
-/// except the message, which is the diagnostic text itself.
+/// The most fields one object — an event's or a span's — may carry. A later one is dropped, except
+/// the message, which is the diagnostic text itself.
 const MAX_FIELDS: usize = 32;
 
 /// The most one process writes, in bytes, on any destination, before the one line that says
 /// the trace stopped. A diagnostic must not be able to fill a disk or a captured stream.
 const MAX_TRACE_BYTES: u64 = 64 * 1024 * 1024;
 
-/// The field names a line may carry. A name is here only when its value is a count, a
-/// duration, a code, an identifier or a name the engine itself authors; every other name is
-/// redacted, so a prompt, a reply, a key, a header value or a token id cannot reach a line
-/// under a name this list does not know.
+/// The field names a line may carry. A name is here only for a value that is a count, a duration, a
+/// code, an identifier or a name the engine itself authors. Every other name is redacted. Thus a
+/// prompt, a reply, a key, a header value or a token id cannot reach a line under an unknown name.
 const FIELD_ALLOWLIST: &[&str] = &[
     // Identity and routing.
     "request_id",
@@ -154,8 +151,8 @@ const FIELD_ALLOWLIST: &[&str] = &[
     "retry_after_secs",
 ];
 
-/// The polarity of the switch: absent is off, an explicit enable word is on, and every other
-/// value is off with the reason a line names. A rollback can never silently fail.
+/// The polarity of the switch: absent is off, an explicit enable word is on, and every other value
+/// is off. A line names the reason. A rollback can never silently fail.
 fn switch_from(value: Option<&OsStr>) -> (bool, Option<String>) {
     let Some(raw) = value else {
         return (false, None);
@@ -179,7 +176,7 @@ fn switch_from(value: Option<&OsStr>) -> (bool, Option<String>) {
     }
 }
 
-/// The level of the switch: `info` when unset, and `info` with a reason for a value that is
+/// The level of the switch: `info` for an unset value, and `info` with a reason for a value that is
 /// not one of the five words.
 fn level_from(value: Option<&OsStr>) -> (LevelFilter, Option<String>) {
     let Some(raw) = value else {
@@ -206,12 +203,11 @@ fn level_from(value: Option<&OsStr>) -> (LevelFilter, Option<String>) {
     }
 }
 
-/// The targets of the switch: every target when unset, and a list of crate-qualified module
-/// paths otherwise. An entry selects itself and the paths under it at a `::` boundary, so
-/// `fifi::server` selects `fifi::server` and `fifi::server::router` and never
-/// `fifi::serverless`. An entry that is empty or carries
-/// white space is an error: a filter that cannot be read must not widen the trace to
-/// everything.
+/// The targets of the switch: every target for an unset value, and a list of crate-qualified module
+/// paths otherwise. An entry selects itself and the paths under it at a `::` boundary,
+/// so `fifi::server` selects `fifi::server` and `fifi::server::router` and never
+/// `fifi::serverless`. An entry that is empty or carries white space is an error: a filter that
+/// cannot be read must not widen the trace to everything.
 fn targets_from(value: Option<&OsStr>) -> Result<Option<Vec<String>>, String> {
     let Some(raw) = value else {
         return Ok(None);
@@ -243,8 +239,8 @@ fn target_selected(targets: &[String], target: &str) -> bool {
     })
 }
 
-/// The destination: standard error when unset, and a file opened for append otherwise. A path
-/// that cannot be opened is an error, so tracing stays off instead of writing somewhere the
+/// The destination: standard error for an unset value, and a file opened for append otherwise. A
+/// path that cannot be opened is an error, so tracing stays off instead of writing somewhere the
 /// operator did not name.
 fn sink_from(value: Option<&OsStr>, budget: Arc<Budget>) -> Result<Sink, String> {
     let Some(raw) = value else {
@@ -264,7 +260,7 @@ fn sink_from(value: Option<&OsStr>, budget: Arc<Budget>) -> Result<Sink, String>
         })
 }
 
-/// The subscriber the environment asks for: `None` when the switch is off.
+/// The subscriber the environment asks for: `None` for an off switch.
 fn subscriber_from<F>(env: F) -> Result<Option<impl Subscriber + Send + Sync + 'static>, String>
 where
     F: Fn(&str) -> Option<OsString>,
@@ -313,7 +309,7 @@ pub(crate) fn install_from_env() {
     });
 }
 
-/// Why a trace stopped; the stop line names it, so a reader never has to guess.
+/// Why a trace stopped. The stop line names it, so a reader never has to guess.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum StopReason {
@@ -349,10 +345,9 @@ impl StopReason {
     }
 }
 
-/// What one process has written and whether it has stopped. The formatter asks before it
-/// builds a line, so a stopped trace costs no allocation and no formatting, and it reserves
-/// what it writes in one atomic step, so the bound holds on any destination and however many
-/// writers are in flight.
+/// What one process has written and whether it has stopped. The formatter asks before it builds a
+/// line, so a stopped trace costs no allocation and no formatting. It reserves what it writes in
+/// one atomic step, so the bound holds on any destination and however many writers are in flight.
 struct Budget {
     written: AtomicU64,
     stopped: AtomicBool,
@@ -368,7 +363,7 @@ impl Default for Budget {
 }
 
 impl Budget {
-    /// A budget of `limit` bytes; a process uses [`MAX_TRACE_BYTES`].
+    /// A budget of `limit` bytes. A process uses [`MAX_TRACE_BYTES`].
     fn with_limit(limit: u64) -> Self {
         Self {
             written: AtomicU64::new(0),
@@ -389,9 +384,9 @@ impl Budget {
         self.stopped.load(Ordering::Relaxed)
     }
 
-    /// Reserves `bytes` for one line in one atomic step, or refuses and stops the trace.
-    /// Writers that are in flight together cannot each pass a check and carry the trace past
-    /// the bound: the comparison and the count are the same step.
+    /// Reserves `bytes` for one line in one atomic step, or refuses and stops the trace. Writers
+    /// that are in flight together cannot each pass a check and carry the trace past the bound. The
+    /// comparison and the count are the same step.
     fn reserve(&self, bytes: usize) -> bool {
         let bytes = bytes as u64;
         let mut written = self.written.load(Ordering::Relaxed);
@@ -412,8 +407,8 @@ impl Budget {
         }
     }
 
-    /// Gives a reservation back when its line was not written, so the count stays the bytes
-    /// on the destination.
+    /// Gives a reservation back for a line that was not written, so the count stays the bytes on
+    /// the destination.
     fn release(&self, bytes: usize) {
         let bytes = bytes as u64;
         let _ = self
@@ -434,7 +429,7 @@ impl Budget {
         self.stop_because(StopReason::Bound);
     }
 
-    /// Stops the trace and records why; the first reason is the one the stop line names.
+    /// Stops the trace and records why. The first reason is the one the stop line names.
     fn stop_because(&self, reason: StopReason) {
         let _ = self.reason.compare_exchange(
             StopReason::Bound as u8,
@@ -465,9 +460,8 @@ impl Budget {
     }
 }
 
-/// Where the lines go. One writer per event, under one lock on either destination, so two
-/// events never interleave inside a line: a line of one session is never cut by a line of
-/// another.
+/// Where the lines go. One writer per event, under one lock on either destination. Thus two events
+/// never interleave inside a line: a line of one session is never cut by a line of another.
 enum Sink {
     Stderr(Mutex<io::Stderr>, Arc<Budget>),
     File(Mutex<std::fs::File>, Arc<Budget>),
@@ -512,9 +506,9 @@ impl io::Write for SinkWriter<'_> {
 }
 
 /// A destination that accounts what it could not take. The subscriber formats an event into a
-/// buffer and writes that buffer here afterwards, so a refused write is seen by the writer and
-/// never by the formatter: the reservation of the refused line goes back and the trace stops
-/// here, and the next event carries the one stop line.
+/// buffer and writes that buffer here afterwards. Thus a refused write is seen by the writer
+/// and never by the formatter. The reservation of the refused line goes back and the trace stops
+/// here. The next event carries the one stop line.
 struct Accounted<W> {
     inner: W,
     budget: Arc<Budget>,
@@ -536,9 +530,9 @@ impl<W: io::Write> io::Write for Accounted<W> {
     }
 }
 
-/// The span fields, as one JSON object. The subscriber keeps a span's formatted fields in a
-/// string, so a second recording merges into the first object instead of appending a second
-/// one the way the trait's default does.
+/// The span fields, as one JSON object. The subscriber keeps a span's formatted fields in a string.
+/// Thus a second recording merges into the first object instead of appending a second one the way
+/// the trait's default does.
 struct JsonSpanFields;
 
 impl<'writer> FormatFields<'writer> for JsonSpanFields {
@@ -693,10 +687,10 @@ where
     }
 }
 
-/// The visitor every event and span field passes through: an allowlisted name keeps its value,
-/// any other name is redacted, and no value or object outgrows its bound. The message is the
-/// diagnostic text and is kept; the rule is that no message interpolates a prompt, a reply, a
-/// key or a header value.
+/// The visitor every event and span field passes through. An allowlisted name keeps its value, any
+/// other name is redacted, and no value or object outgrows its bound. The message is the
+/// diagnostic text and is kept. The rule is that no message interpolates a prompt, a reply, a key
+/// or a header value.
 struct FieldVisitor<'a> {
     map: &'a mut Map<String, Value>,
     truncated: bool,
@@ -710,8 +704,7 @@ impl<'a> FieldVisitor<'a> {
         }
     }
 
-    /// Writes the marker when a bound cut something. It is written last, so no field can
-    /// hide it.
+    /// Writes the marker after a bound cut something. It is written last, so no field can hide it.
     fn finish(self) {
         if self.truncated {
             self.map.insert(TRUNCATED.to_string(), Value::Bool(true));
@@ -738,9 +731,9 @@ impl<'a> FieldVisitor<'a> {
         self.map.insert(name.to_string(), value);
     }
 
-    /// Records a redacted field and says so, for a value that is replaced without ever being
-    /// read: a name that is neither the message nor on the allowlist never reaches a formatter,
-    /// so a value that is expensive or panics to format cannot touch the trace at all.
+    /// Records a redacted field and says so, for a value that is replaced without ever being read.
+    /// A name that is neither the message nor on the allowlist never reaches a formatter. Thus a
+    /// value that is expensive or panics to format cannot touch the trace at all.
     fn redacted(&mut self, field: &Field) -> bool {
         let name = field.name();
         if name == "message" || FIELD_ALLOWLIST.contains(&name) {
@@ -807,10 +800,10 @@ fn unix_millis() -> u64 {
         })
 }
 
-/// Installs the process subscriber one test process needs: the same formatter, field
-/// allowlist and byte bound as the environment path, a file destination and one target.
-/// It is global, so the first caller owns it and a later caller reads what the first one
-/// wrote. The target keeps every other module's events disabled.
+/// Installs the process subscriber one test process needs. It has the same formatter, field
+/// allowlist and byte bound as the environment path, a file destination and one target. It is
+/// global, so the first caller owns it and a later caller reads what the first one wrote. The
+/// target keeps every other module's events disabled.
 #[cfg(test)]
 pub(crate) fn install_for_test(path: &std::path::Path, target: &str) -> bool {
     static ONCE: OnceLock<bool> = OnceLock::new();

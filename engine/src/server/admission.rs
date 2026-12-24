@@ -1,16 +1,15 @@
 //! Loader-derived checkpoint resolution and runtime memory admission.
 //!
-//! Co-resident worker admission resolves the active checkpoint files using each
-//! model family's own loader rules, validates quantization metadata and shard
-//! headers without creating a CUDA context in the coordinator, deduplicates
-//! hard links and symbolic links by physical file identity, and accounts for
-//! runtime weight expansion, persistent allocations, temporary loading/staging
-//! buffers, KV cache, recurrent state, execution workspace, and canonical
-//! device headroom from `family::mem::DEVICE`.
+//! Co-resident worker admission resolves the active checkpoint files using each model family's own
+//! loader rules. It validates quantization metadata and shard headers without creating a CUDA
+//! context in the coordinator. It deduplicates hard links and symbolic links by physical file
+//! identity. It accounts for runtime weight expansion, persistent allocations, temporary
+//! loading/staging buffers, KV cache, recurrent state, execution workspace, and canonical device
+//! headroom from `family::mem::DEVICE`.
 //!
-//! Whenever a supported checkpoint cannot be resolved reliably, or an entry
-//! names a format excluded from the active execution path, admission fails
-//! closed with a structured `memory_plan:` refusal.
+//! Admission fails closed with a structured `memory_plan:` refusal for a supported checkpoint that
+//! cannot be resolved reliably. It fails the same way for an entry that names a format excluded
+//! from the active execution path.
 
 use std::collections::HashSet;
 use std::fs;
@@ -215,9 +214,9 @@ impl RuntimeMemoryDemand {
     /// What the parent requires per category once the plan is materialized, without the
     /// provisional margin it reserved at admission.
     ///
-    /// The margin is the parent's own: it is not a commitment to anyone, so it is neither a
-    /// finalized requirement nor an outstanding commitment, and it is what a later reconciliation
-    /// may reclaim once an authoritative report establishes the category's state.
+    /// The margin is the parent's own: it is not a commitment to anyone. Thus it is neither a
+    /// finalized requirement nor an outstanding commitment. A later reconciliation may reclaim it
+    /// after an authoritative report establishes the category's state.
     pub(crate) fn device_finalized_requirements(
         &self,
     ) -> Vec<(crate::family::mem::resource_ledger::ResourceCategory, u64)> {
@@ -1028,8 +1027,9 @@ fn plan_q36_demand(
 
 /// Computes `(dense_bytes, expert_bytes, expansion_bytes, largest_tensor_bytes, routed_summary)` for a GGUF header.
 ///
-/// When `dense_set` is `Some(set)`, matrices in `set` are sized with Q8_0 promotion; when `None`,
-/// 2D plain-float matrices (except `output.weight` and excluded tensors) are promoted to Q8_0.
+/// With `dense_set` as `Some(set)`, the function sizes the matrices in `set` with Q8_0 promotion.
+/// With `None`, Q8_0 promotion applies to the 2D plain-float matrices (except `output.weight`
+/// and excluded tensors).
 fn account_gguf_split_tensors(
     header: &GgufHeader,
     dense_set: Option<&HashSet<&str>>,

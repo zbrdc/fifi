@@ -1,8 +1,8 @@
 //! The raw completion handler: `POST /v1/completions`.
 //!
 //! The prompt is one string that the tokenizer encodes as written: no chat template, no start
-//! token. The job, the stop strings, the usage, and the stream go through the same admission and
-//! reply pump as a chat completion; only the request fields and the reply shape differ.
+//! token. The job, the stop strings, the usage, and the stream go through the same admission
+//! and reply pump as a chat completion. Only the request fields and the reply shape differ.
 
 use super::auth::TenantId;
 use super::chat::{
@@ -31,7 +31,7 @@ use serde_json::{Map, Value};
 use std::sync::Arc;
 
 /// Fields of the OpenAI completions API that the server does not implement and that would change
-/// the reply or its shape: a request that sets one to a real value gets `400`.
+/// the reply or its shape. A request that sets one to a real value gets `400`.
 const UNSUPPORTED: [&str; 5] = [
     "suffix",
     "best_of",

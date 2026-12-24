@@ -1,18 +1,17 @@
 //! Loopback-only HttpOnly web session cookies for the built-in web UI.
 //!
 //! Security contract:
-//! - Session creation (`POST /v1/web-session`) and cookie authentication are active
-//!   only when `web_dir` is configured AND both the bound listener and the request
-//!   peer address are loopback (`127.0.0.1` or `::1`).
-//! - Session IDs are 256-bit OS-CSPRNG hex tokens stored in memory only as their
-//!   SHA-256 digests and compared in constant time. Restarting the server revokes
-//!   every session immediately.
-//! - Idle TTL is 2 hours and absolute TTL is 8 hours; expired entries are pruned.
-//! - Every cookie-authenticated request (and `/v1/web-session` mutation) validates
-//!   `Sec-Fetch-Site` and same-origin loopback `Origin` against `Host`. State-changing
-//!   requests require an explicit matching `Origin` header.
-//! - Bearer authentication stays authoritative whenever an `Authorization` header is
-//!   present; cookies never override or fall back from an `Authorization` header.
+//! - Session creation (`POST /v1/web-session`) and cookie authentication are active only for a
+//!   configured `web_dir` AND for a bound listener and a request peer address on loopback
+//!   (`127.0.0.1` or `::1`).
+//! - Session IDs are 256-bit OS-CSPRNG hex tokens stored in memory only as their SHA-256 digests
+//!   and compared in constant time. Restarting the server revokes every session immediately.
+//! - Idle TTL is 2 hours and absolute TTL is 8 hours. Expired entries are pruned.
+//! - Every cookie-authenticated request (and `/v1/web-session` mutation) validates `Sec-Fetch-Site`
+//!   and same-origin loopback `Origin` against `Host`. State-changing requests require an explicit
+//!   matching `Origin` header.
+//! - Bearer authentication stays authoritative with an `Authorization` header present. Cookies
+//!   never override or fall back from an `Authorization` header.
 
 use std::net::SocketAddr;
 use std::sync::Mutex;

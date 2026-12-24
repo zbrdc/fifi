@@ -1,14 +1,16 @@
 //! In-flight cold-prefix coalescing for the shared batching scheduler.
 //!
-//! When multiple cold requests arrive concurrently with a compatible shared prefix that is not yet
-//! present in `PrefixStore`, electing one active prefilling slot as the leader and holding
-//! compatible followers until the leader checkpoints the shared prefix eliminates redundant cold
-//! prefill computation (`N × L` -> `1 × L`) without requiring a separate GPU copy-on-write path.
+//! Multiple cold requests can arrive concurrently with a compatible shared prefix that is not yet
+//! present in `PrefixStore`. For that case, coalescing elects one active prefilling slot as the
+//! leader and holds the compatible followers until the leader checkpoints the shared prefix. This
+//! eliminates redundant cold prefill computation (`N × L` -> `1 × L`) without requiring a separate
+//! GPU copy-on-write path.
 //!
-//! Uses tri-state activation (`env_override.unwrap_or(qualified_default)`): qualified executors
-//! and hardware enable coalescing automatically when `FIFI_HONEYCOMB_COALESCE` is unset, while
-//! retaining `FIFI_HONEYCOMB_COALESCE=0|off|false` as an unconditional fail-safe rollback override
-//! and `FIFI_HONEYCOMB_COALESCE=1|on|true` as explicit opt-in on unqualified paths.
+//! Coalescing uses tri-state activation (`env_override.unwrap_or(qualified_default)`). Qualified
+//! executors and hardware enable coalescing automatically for an unset `FIFI_HONEYCOMB_COALESCE`.
+//! The activation retains `FIFI_HONEYCOMB_COALESCE=0|off|false` as an unconditional fail-safe
+//! rollback override. It also retains `FIFI_HONEYCOMB_COALESCE=1|on|true` as an explicit opt-in on
+//! unqualified paths.
 
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -50,8 +52,9 @@ impl CoalesceConfig {
     }
 
     /// Parses `FIFI_HONEYCOMB_COALESCE` with tri-state polarity
-    /// (`env_override.unwrap_or(qualified_default)`), failing closed to `false` with a diagnostic
-    /// warning when `qualified_default` is `true` and an unrecognized or non-UTF-8 override is set.
+    /// (`env_override.unwrap_or(qualified_default)`). The parse fails closed to `false` with
+    /// a diagnostic warning for a `true` `qualified_default` and an unrecognized
+    /// or non-UTF-8 override.
     pub(crate) fn from_env_with_default(qualified_default: bool) -> Self {
         let enabled_raw = std::env::var_os("FIFI_HONEYCOMB_COALESCE");
         let min_tokens_raw = std::env::var("FIFI_HONEYCOMB_COALESCE_MIN_TOKENS").ok();
@@ -163,13 +166,13 @@ pub(crate) fn best_warm_prefix_len(
 /// Picks the best in-flight prefilling leader for an incoming cold job.
 ///
 /// Guarantees:
-/// - Returns `None` when coalescing is disabled, prefix storage has `0` entries, or the follower
-///   has no reusable `prefix_boundary`.
-/// - Never coalesces if an existing warm entry in `PrefixStore` already covers within `min_tokens`
-///   of the leader's shared prefix.
+/// - Returns `None` for disabled coalescing, for prefix storage with `0` entries, or for a follower
+///   without a reusable `prefix_boundary`.
+/// - Never coalesces in the presence of an existing warm entry in `PrefixStore` that already covers
+///   within `min_tokens` of the leader's shared prefix.
 /// - Never coalesces behind a retried, cancelled, or already-past-checkpoint leader.
-/// - Guarantees `shared_len` lies strictly inside both prompts and both `prefix_boundary` limits so
-///   the leader's save and the follower's restore both satisfy the `q < prompt.len()` contract.
+/// - Guarantees `shared_len` lies strictly inside both prompts and both `prefix_boundary` limits
+///   so the leader's save and the follower's restore both satisfy the `q < prompt.len()` contract.
 pub(crate) fn pick_leader(
     leaders: &[LeaderView<'_>],
     follower_prompt: &[u32],
@@ -228,8 +231,9 @@ pub(crate) fn pick_leader(
     best.map(|(matched, _)| matched)
 }
 
-/// Inserts a `SaveKind::Block` checkpoint at `at` into a leader's sorted `points` queue if no save
-/// point already exists at `at`, preserving existing `Root`/`Tip` kinds and ascending order.
+/// For a leader's sorted `points` queue without a save point at `at`, inserts a
+/// `SaveKind::Block` checkpoint at `at`. The insert preserves the existing `Root`/`Tip` kinds
+/// and the ascending order.
 pub(crate) fn inject_save_point(points: &mut VecDeque<(usize, SaveKind)>, at: usize) {
     if at == 0 {
         return;

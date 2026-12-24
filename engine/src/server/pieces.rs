@@ -1,8 +1,8 @@
 //! Maps the events of the tool-call and think-block parser to the parts of a reply.
 //!
-//! Contract: the server design ("Streaming format"). The parser in `tokenizer::toolcall` owns
-//! the grammar: the think and call markers, the trimming of sections, the types of the
-//! arguments, and the check of a call body. This module owns only what the reply does with each
+//! Contract: the server design ("Streaming format"). The parser in `tokenizer::toolcall` owns the
+//! grammar: the think and call markers, the trimming of sections, and the types of the arguments.
+//! It also owns the check of a call body. This module owns only what the reply does with each
 //! parser event.
 
 use crate::tokenizer::toolcall::{
@@ -32,7 +32,7 @@ pub(crate) struct ReplyParser {
 }
 
 impl ReplyParser {
-    /// `start` is `Start::Reasoning` when the prompt ended inside a think block.
+    /// `start` is `Start::Reasoning` for a prompt that ended inside a think block.
     #[cfg(test)]
     pub(crate) fn new(start: Start, tools: &[ToolSpec], call_prefix: &str) -> Self {
         Self::for_protocol(start, tools, call_prefix, ChatProtocol::XML_THINK_DEFAULT)
@@ -78,7 +78,7 @@ impl ReplyParser {
         self.convert(events, false)
     }
 
-    /// `cut_by_length` is true when the output limit ended the reply.
+    /// `cut_by_length` is true for a reply that the output limit ended.
     pub(crate) fn finish(&mut self, cut_by_length: bool) -> Vec<Piece> {
         if self.raw {
             return Vec::new();

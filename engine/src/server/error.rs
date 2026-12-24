@@ -98,17 +98,17 @@ impl ServerError {
         json!({"error": {"message": self.message(), "code": self.code()}})
     }
 
-    /// The OpenAI-form error body of a request that had started running: the plain body
-    /// plus the work the job had done when it failed. Only the OpenAI-style routes carry
-    /// the member; the Anthropic error keeps its exact spec form.
+    /// The OpenAI-form error body of a request that had started running: the plain body plus the
+    /// work the job had done before it failed. Only the OpenAI-style routes carry the member. The
+    /// Anthropic error keeps its exact spec form.
     pub(crate) fn body_with_usage(&self, usage: &Usage) -> Value {
         let mut body = self.body();
         body["usage"] = serde_json::to_value(usage).expect("usage serializes");
         body
     }
 
-    /// Converts an error with partial usage into an HTTP response, preserving
-    /// `Retry-After` when present (e.g., queue-head SLO deadline expiration).
+    /// Converts an error with partial usage into an HTTP response, preserving any `Retry-After`
+    /// (e.g., queue-head SLO deadline expiration).
     pub(crate) fn into_response_with_usage(self, usage: &Usage) -> Response {
         self.log();
         let body = self.body_with_usage(usage);

@@ -1,18 +1,18 @@
 //! Authenticated runtime SLO control API (`GET /v1/slo`, `GET|PUT|PATCH /v1/engines/{id}/slo`).
 //!
 //! Security & operational contract:
-//! - Mounted behind the router's bearer/loopback-session authentication layer,
-//!   outside `proxy_to_worker`, so no crafted JSON body can bypass operator RBAC,
-//!   exceed the 8 KiB body cap, or hijack routing to a supervised worker.
-//! - Restricted strictly to the primary operator API key (`TenantId::DEFAULT_NAME`);
-//!   non-default tenant keys receive `403 Forbidden` so no tenant can alter global
-//!   scheduler admission policies or read cross-tenant SLO state.
-//! - All mutations validate the resulting [`SloConfig`] strictly before applying
-//!   via [`EngineHandle::configure_slo`] / [`EngineHandle::update_slo`] (immediate
-//!   when idle, generation-safe live snapshot reconciliation on the worker's next
-//!   tick when jobs are active, with a non-blocking wake signal).
-//! - Every response (including `400`/`401`/`403`/`404`) carries `Cache-Control: no-store`
-//!   via [`ensure_no_store`] and never echoes credentials or host filesystem paths.
+//! - The router mounts the API behind its bearer/loopback-session authentication layer, outside
+//!   `proxy_to_worker`. Thus no crafted JSON body can bypass operator RBAC, exceed the 8 KiB body
+//!   cap, or hijack routing to a supervised worker.
+//! - The API admits only requests with the primary operator API key (`TenantId::DEFAULT_NAME`).
+//!   Non-default tenant keys receive `403 Forbidden`, so no tenant can alter global scheduler
+//!   admission policies or read cross-tenant SLO state.
+//! - All mutations validate the resulting [`SloConfig`] strictly before applying via
+//!   [`EngineHandle::configure_slo`] / [`EngineHandle::update_slo`]. The update is immediate for an
+//!   idle engine. For an engine with active jobs, the result is a generation-safe live snapshot
+//!   reconciliation on the worker's next tick, with a non-blocking wake signal.
+//! - Every response (including `400`/`401`/`403`/`404`) carries `Cache-Control: no-store` via
+//!   [`ensure_no_store`] and never echoes credentials or host filesystem paths.
 
 use std::sync::Arc;
 

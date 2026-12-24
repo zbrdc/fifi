@@ -2,11 +2,11 @@
 //!
 //! Design: the scheduler design ("Threads and channels"). A job carries portable data only.
 //!
-//! Terminal events: the output channel holds `EVENT_CAPACITY` events. The engine sends a data
-//! event (a batch) only while at least two slots are free, so the last slot always remains for
-//! the one terminal event of the job (`Finished` or `Error`). A terminal event therefore never
-//! lacks room. A job whose batch does not fit is cancelled as a slow client and gets no
-//! terminal event; its channel closes with the cancel flag set.
+//! Terminal events: the output channel holds `EVENT_CAPACITY` events. The engine sends a data event
+//! (a batch) only while at least two slots are free. Thus the last slot always remains for the one
+//! terminal event of the job (`Finished` or `Error`). A terminal event therefore never lacks room.
+//! A job whose batch does not fit is cancelled as a slow client and gets no terminal event. Its
+//! channel closes with the cancel flag set.
 //!
 //! Disconnect: dropping the `JobHandle` cancels the job. A queued job never starts. A running
 //! job stops after its current pass.
@@ -38,61 +38,61 @@ pub(crate) struct JobUsage {
     pub(crate) prompt_tokens: u32,
     /// Tokens in the batches that the executor committed, including a final EOS token.
     pub(crate) completion_tokens: u32,
-    /// It is 0 unless the job carries a prefix boundary and the executor restored a saved
-    /// prefix.
+    /// It is 0 for a job that carries no prefix boundary or whose executor restored no
+    /// saved prefix.
     pub(crate) reused_tokens: u32,
-    /// The prefix-store report of the job (log-only): the store of a job with a
-    /// prefix boundary, or `None` when the executor keeps no prefix report (the default of
-    /// `ExecutorOps::prefix_report`).
+    /// The prefix-store report of the job (log-only). It is the store of a job with a
+    /// prefix boundary, or `None` for an executor that keeps no prefix report (the default
+    /// of `ExecutorOps::prefix_report`).
     pub(crate) prefix: Option<PrefixReport>,
-    /// The expert-bank counters of the prefill pass (log-only diagnostics; the delta
-    /// between the samples taken around the request, or `None` when the executor keeps
-    /// no report — the default of `ExecutorOps::prefill_bank_report`). Boxed, as the dormant
+    /// The expert-bank counters of the prefill pass (log-only diagnostics). They are the delta
+    /// between the samples taken around the request, or `None` for an executor that keeps no report
+    /// — the default of `ExecutorOps::prefill_bank_report`. The field is boxed, as the dormant
     /// report is, so `JobEvent` stays lean on the token channel.
     pub(crate) prefill_bank: Option<Box<PrefillBankReport>>,
-    /// Cumulative dormant KV recall and tiering snapshot when `FIFI_KV_DORMANT_RECALL=1`
-    /// is armed on this engine (`None` when dormant recall is inactive). Boxed so `JobEvent`
-    /// stays lean on the token channel when dormant recall is off.
+    /// Cumulative dormant KV recall and tiering snapshot for this engine with
+    /// `FIFI_KV_DORMANT_RECALL=1` armed (`None` for inactive dormant recall). The snapshot is boxed
+    /// so `JobEvent` stays lean on the token channel with dormant recall off.
     pub(crate) dormant: Option<Box<DormantReport>>,
-    /// The prefill piece shape of the request (log-only): how many pieces the worker fed
-    /// and the largest piece's token count. Zeros mean no piece ran (a refused, cancelled
-    /// before start, or never-started job); the request pump also falls back to zeros when
-    /// it never read the `Finished` event, so zeros alone do not distinguish those cases.
+    /// The prefill piece shape of the request (log-only): how many pieces the worker fed and the
+    /// largest piece's token count. Zeros mean no piece ran (a refused, cancelled before start,
+    /// or never-started job). The request pump that never read the `Finished` event also falls back
+    /// to zeros. Zeros alone therefore do not distinguish those cases.
     pub(crate) prefill_pieces: PrefillPieces,
-    /// The top-two logit margin at the request's first decode position (log-only): the gap
-    /// between the two largest logits of the row the first token came from, before
-    /// temperature, top-k and top-p. `None` when no draw happened (a refused or
-    /// cancelled-before-decode job), the row held one entry, or the CUDA device-greedy path
-    /// recorded only the selected token id (no runner-up logit). A small value is the flip
-    /// risk behind greedy divergence between serving paths.
+    /// The top-two logit margin at the request's first decode position (log-only). It is the gap
+    /// between the two largest logits of the row the first token came from, before temperature,
+    /// top-k and top-p. `None` for a job with no draw (a refused or cancelled-before-decode job)
+    /// or a row with one entry. A CUDA device-greedy path that recorded only the selected token id
+    /// (no runner-up logit) gives the same result. A small value is the flip risk behind greedy
+    /// divergence between serving paths.
     pub(crate) first_token_margin: Option<f32>,
-    /// Session parking and semantic GDN anchor facts for the request (log-only, `None` when
-    /// unarmed).
+    /// Session parking and semantic GDN anchor facts for the request (log-only, `None` in the
+    /// unarmed case).
     pub(crate) session_park: Option<Box<SessionParkReport>>,
-    /// The layer visits of the request on a looped-depth model (log-only; `None` when the
-    /// executor keeps no visit list, the default of `ExecutorOps::layer_visit_report`).
+    /// The layer visits of the request on a looped-depth model (log-only, `None` for an executor
+    /// that keeps no visit list, the default of `ExecutorOps::layer_visit_report`).
     pub(crate) layer_visits: Option<Box<LayerVisitReport>>,
 }
 
-/// The prefill piece shape of one request, for the request log's `prefill_pieces` and
-/// `prefill_max_piece` keys: the pieces the serving run fed, and the largest piece's token
-/// count. A restart of the prefill resets the count, so the keys carry the run that served
-/// the prompt; a job cancelled between pieces keeps what ran.
+/// The prefill piece shape of one request, for the request log's `prefill_pieces`
+/// and `prefill_max_piece` keys: the pieces the serving run fed, and the largest piece's token
+/// count. A restart of the prefill resets the count, so the keys carry the run that served the
+/// prompt. A job cancelled between pieces keeps what ran.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PrefillPieces {
     pub(crate) count: u32,
     pub(crate) max_rows: u32,
 }
 
-/// The layer visits of one request on a looped-depth model, for the Adaptive Reasoning
-/// Control lane: the operation classes of a visit list that walks a core range `passes` times
-/// over `physical_layers` weights. `logical_visits` counts every visit of the list, the
-/// prelude, the passes over the core and the coda; `replay_visits` counts the visits beyond the
-/// first pass over the core (the work a second pass adds); `replay_tokens` is that work in
-/// tokens (replay visits times the rows the request fed); `replay_state_bytes` is the device
-/// state the extra passes hold (fixed recurrent and convolution slots plus the attention
-/// planes of `cells` positions). A single-pass list reports zeros for every replay field.
-/// Executors that keep no visit list omit the report.
+/// The layer visits of one request on a looped-depth model, for the Adaptive Reasoning Control
+/// lane. They are the operation classes of a visit list that walks a core range `passes` times over
+/// `physical_layers` weights. `logical_visits` counts every visit of the list, the prelude, the
+/// passes over the core and the coda. `replay_visits` counts the visits beyond the first pass over
+/// the core (the work a second pass adds). `replay_tokens` is that work in tokens (replay visits
+/// times the rows the request fed). `replay_state_bytes` is the device state the extra passes hold
+/// (fixed recurrent and convolution slots plus the attention planes of `cells` positions). A
+/// single-pass list reports zeros for every replay field. Executors that keep no visit list omit
+/// the report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LayerVisitReport {
     pub(crate) passes: u8,
@@ -114,18 +114,17 @@ pub(crate) struct PrefillBankReport {
     pub(crate) passes: u64,
     /// Experts the admits moved in (not resident at admit), summed over passes.
     pub(crate) misses: u64,
-    /// Passes by their miss count, bucketed 1, 2, 3-4, 5-8, ..., 1025-2048, 2049+ (13
-    /// buckets). A zero-miss pass lands in no bucket; `passes` minus the histogram sum
-    /// carries it.
+    /// Passes by their miss count, bucketed 1, 2, 3-4, 5-8, ..., 1025-2048, 2049+ (13 buckets). A
+    /// zero-miss pass lands in no bucket. `passes` minus the histogram sum carries it.
     pub(crate) miss_histogram: Vec<u64>,
     /// Distinct experts per prefill resolve by their row count, the same 13 buckets.
     pub(crate) route_histogram: Vec<u64>,
     /// Bytes the prefill uploads queued: the admit copies (H2D plus any demotion D2H) and
     /// any streamed expert records the copy path enqueues.
     pub(crate) upload_bytes: u64,
-    /// Wall time of the admit copy spans, ending at the synchronization the copy path
-    /// already performs (no added wait); streamed records are counted in the bytes only,
-    /// because their wait is a GPU-side enqueue that returns at once.
+    /// Wall time of the admit copy spans, ending at the synchronization the copy path already
+    /// performs (no added wait). Streamed records are counted in the bytes only, because their wait
+    /// is a GPU-side enqueue that returns at once.
     pub(crate) upload_ns: u64,
 }
 
@@ -153,8 +152,8 @@ impl PeerTierReport {
 
 /// Portable production telemetry snapshot for 4-tier dormant KV recall.
 ///
-/// Exposed on Prometheus `GET /metrics` and stderr JSON request logs only when
-/// `FIFI_KV_DORMANT_RECALL=1` is armed on the engine.
+/// Exposed on Prometheus `GET /metrics` and stderr JSON request logs only for an engine with
+/// `FIFI_KV_DORMANT_RECALL=1` armed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DormantReport {
     pub(crate) mode: &'static str,
@@ -265,45 +264,42 @@ pub(crate) struct PrefixReport {
     /// The entries the store holds after the job's save points, pinned roots and LRU entries
     /// together.
     pub(crate) entries: u32,
-    /// The charged bytes of the stored snapshots (the measured cost, report M0): each entry
-    /// charges the KV bytes of its positions plus its fixed state bytes, and the executor sums
-    /// the charge of its own entries. The store never sizes a snapshot, and an executor
-    /// without a charge reports 0. It is a payload figure, not a footprint:
-    /// pinned slots are allocated at capacity, so the RAM the store holds is
-    /// larger than this sum.
+    /// The charged bytes of the stored snapshots (the measured cost, report M0). Each entry charges
+    /// the KV bytes of its positions plus its fixed state bytes. The executor sums the charge of
+    /// its own entries. The store never sizes a snapshot, and an executor without a charge
+    /// reports 0. It is a payload figure, not a footprint: pinned slots are allocated at capacity,
+    /// so the RAM the store holds is larger than this sum.
     pub(crate) bytes: u64,
     pub(crate) hit: PrefixHit,
-    /// Prompt tokens shared with the longest stored key beyond the restored prefix: tokens
-    /// that were shared with a stored key but not covered by a checkpoint. It is 0 when the
-    /// longest stored key equals the restored prefix.
+    /// Prompt tokens shared with the longest stored key beyond the restored prefix. These are
+    /// tokens that were shared with a stored key but not covered by a checkpoint. It is 0 for a
+    /// longest stored key that equals the restored prefix.
     pub(crate) uncached_shared: u32,
-    /// The shadow block-LCP observation of the job's lookup, or `None` when the shadow stayed
-    /// off. It rides beside the restore facts: what a block-granular restore could have used,
-    /// for the request log.
+    /// The shadow block-LCP observation of the job's lookup, or `None` for a shadow that stayed
+    /// off. It rides beside the restore facts: what a block-granular restore could have used, for
+    /// the request log.
     pub(crate) shadow: Option<crate::family::session::ShadowLcp>,
-    /// Restore attribution: candidates the store dropped after an adoption `MemoryPlan`
-    /// denial, and entries spent by the radix-order eviction. Zero on executors without
-    /// a store - and the CUDA path reports 0 by design: its store still runs the adoption
-    /// retry, but it does not surface the counters into its report. LIFETIME store totals, never
-    /// reset. Each request line carries ONE sample, taken right after the request's own (last)
-    /// restore on the batch worker and after its prefill on the single worker; lines are written
-    /// at completion, so attribute a request's own restore drops against the sample of the
-    /// restore that ran just before it (`restore_drops` rises only at restores, so ordering
-    /// samples by value recovers restore order) - never against the previous line. `evictions`
-    /// counts only `evict_lru_one` spends and also rises between samples through other slots'
-    /// denial evictions; a self-spend counts BOTH counters once, so drops + evictions over-counts
-    /// entries lost by the number of self-evictions.
-    /// A rise in `restore_drops` between a request's restore sample and the previous
-    /// RESTORE's sample points at the adoption denial, not at a store that never held
-    /// the anchor.
+    /// Restore attribution: candidates the store dropped after an adoption `MemoryPlan` denial,
+    /// and entries spent by the radix-order eviction. Zero on executors without a store. The CUDA
+    /// path also reports 0 by design. Its store still runs the adoption retry, but it does not
+    /// surface the counters into its report. LIFETIME store totals, never reset. Each request line
+    /// carries ONE sample. The sample is taken right after the request's own (last) restore on the
+    /// batch worker and after its prefill on the single worker. Lines are written at completion.
+    /// Thus attribute a request's own restore drops against the sample of the restore that ran just
+    /// before it. Never attribute them against the previous line. `restore_drops` rises only at
+    /// restores, so ordering samples by value recovers restore order. `evictions` counts only
+    /// `evict_lru_one` spends and also rises between samples through other slots' denial evictions.
+    /// A self-spend counts BOTH counters once, so drops + evictions over-counts entries lost by the
+    /// number of self-evictions. A rise in `restore_drops` between a request's restore sample
+    /// and the previous RESTORE's sample points at the adoption denial. It does not point at a
+    /// store that never held the anchor.
     pub(crate) restore_drops: u32,
     pub(crate) evictions: u32,
-    /// Save attribution: the store's save-side lifetime totals (room churn, refusals,
-    /// duplicate uses, block rolls, in-place replaces). Zero on executors without a
-    /// store. The same one-sample-per-request-line attribution rule as the restore pair;
-    /// `save_side.room_removals` is the churn `evictions` cannot see - a store can lose
-    /// every mark of a lineage to other saves' room pressure while reporting
-    /// `evictions` 0.
+    /// Save attribution: the store's save-side lifetime totals (room churn, refusals, duplicate
+    /// uses, block rolls, in-place replaces). Zero on executors without a store. The same
+    /// one-sample-per-request-line attribution rule as the restore pair. `save_side.room_removals`
+    /// is the churn `evictions` cannot see. A store can lose every mark of a lineage to other
+    /// saves' room pressure while reporting `evictions` 0.
     pub(crate) save_side: crate::family::session::SaveSideTotals,
     /// Where the restored state came from and what a disk read cost.
     pub(crate) tier: PrefixTier,
@@ -334,13 +330,13 @@ impl PrefixSource {
     }
 }
 
-/// The tier facts of one restore: the source, and for a disk restore the bytes read and the
-/// wall time of the read (verification included). The `disk_written_*`, `disk_dropped`,
-/// `disk_missed` and `disk_failed` fields are lifetime totals of the disk tier since the engine
-/// started: entries and bytes written (when pinned memory ran short or at a stop), spills dropped
-/// because their slot was needed, stored entries that served no restore (damaged, gone, without
-/// host memory to land in, or read but not kept by the store; the prompt was prefilled), and
-/// writes that failed.
+/// The tier facts of one restore: the source, and for a disk restore the bytes read and the wall
+/// time of the read (verification included). The `disk_written_*`, `disk_dropped`, `disk_missed`
+/// and `disk_failed` fields are lifetime totals of the disk tier since the engine started. They
+/// count the entries and bytes written for pinned memory that ran short, or at a stop. They count
+/// the spills dropped because their slot was needed. They count the stored entries that served no
+/// restore. Such an entry is damaged, gone, without host memory to land in, or read but not kept by
+/// the store (the prompt was prefilled). They count the writes that failed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PrefixTier {
     pub(crate) source: PrefixSource,
@@ -375,8 +371,8 @@ impl Default for PrefixReport {
 )]
 #[derive(Debug, PartialEq)]
 pub(crate) enum JobEvent {
-    /// The engine thread dequeued the job and started work on it. Lets
-    /// the server split queue wait from prefill; carries no payload.
+    /// The engine thread dequeued the job and started work on it. Lets the server split queue wait
+    /// from prefill. Carries no payload.
     Started,
     /// The batch with `finish` set is the last one.
     Batch(DecodeBatch),
@@ -389,9 +385,9 @@ pub(crate) enum JobEvent {
     Error(EngError),
 }
 
-/// One state kind of the elastic plan's section 7.2 at a boundary: the digest its owner reported,
-/// or the owner's record that it carries none and why. A dropped kind is a recorded decision,
-/// never an implicit loss.
+/// One state kind of the elastic plan's section 7.2 at a boundary. It is the digest its owner
+/// reported, or the owner's record that it carries none and why. A dropped kind is a recorded
+/// decision, never an implicit loss.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum KindState {
@@ -407,7 +403,7 @@ impl KindState {
         Self::Carried { digest }
     }
 
-    /// The kind as the boundary records it when its owner exposes no digest.
+    /// The kind as the boundary records it for an owner that exposes no digest.
     pub(crate) fn dropped(reason: &str) -> Self {
         Self::Dropped {
             reason: reason.to_string(),
@@ -427,9 +423,9 @@ pub(crate) enum BudgetState {
 }
 
 impl BudgetState {
-    /// The kind from E2's own terms. No second budget vocabulary is defined here: the budget
-    /// receipt and this entry carry the same two field names, so the two records join without a
-    /// translation.
+    /// The kind from E2's own terms. No second budget vocabulary is defined here. The budget
+    /// receipt and this entry carry the same two field names, so the two records join without
+    /// a translation.
     pub(crate) fn carried(terms: BudgetTerms) -> Self {
         Self::Carried {
             digest: digest_of("fifi-budget-v1", &terms),
@@ -437,7 +433,7 @@ impl BudgetState {
         }
     }
 
-    /// The kind as the boundary records it when no budget owner reported.
+    /// The kind as the boundary records it with no report from a budget owner.
     pub(crate) fn dropped(reason: &str) -> Self {
         Self::Dropped {
             reason: reason.to_string(),
@@ -460,14 +456,14 @@ struct PendingGeneration {
     finish: String,
 }
 
-/// Why the KV and recurrent kinds carry no digest of their own: the plan gives those two kinds
-/// the shared-execution lane's R2 boundary identity, and this lane defines no second digest.
+/// Why the KV and recurrent kinds carry no digest of their own. The plan gives those two kinds the
+/// shared-execution lane's R2 boundary identity. This lane defines no second digest.
 const AWAITING_R2: &str = "awaiting_r2_boundary_identity";
 
 /// The mutable state one job carries: one entry per kind of the elastic plan's section 7.2, beside
 /// `Job`. Every entry names its kind, the engine location that owns it, and the digest that names
-/// its state. A kind whose owner exposes no digest at this boundary is recorded as dropped with
-/// the reason, so a dropped kind is never read as a kind that carries nothing.
+/// its state. A kind whose owner exposes no digest at this boundary is recorded as dropped with the
+/// reason. A dropped kind is therefore never read as a kind that carries nothing.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct JobState {
     /// KV cache. Owner: `family/parking.rs` `ParkedPayload` and the disk tier of
@@ -507,7 +503,7 @@ impl JobState {
         digest_of("fifi-job-state-v1", self)
     }
 
-    /// Every kind recorded as dropped with one reason: a request whose worker reported nothing
+    /// Every kind recorded as dropped with one reason. A request whose worker reported nothing
     /// still gets one structure, and the receipt names what it does not carry.
     pub(crate) fn all_dropped(reason: &str) -> Self {
         Self {
@@ -528,12 +524,13 @@ impl JobState {
     }
 
     /// The kinds the worker reports at a job's end, while the sampler that owns two of them is
-    /// still alive: the sampler and RNG state, the grammar when the request carries one, the token
-    /// positions when the session exposes them, and the pending generation state, which at this
-    /// boundary has no step in flight and the last batch's finish status. The KV and recurrent
-    /// kinds wait for R2's boundary identity, and the budget and identity owners report on the
-    /// receipt. Every value is an identity for comparing two boundaries, not a serialized form:
-    /// restoring any of them uses its owner's own snapshot, never these digests.
+    /// still alive. They are the sampler and RNG state, the grammar for a request that carries one,
+    /// and the token positions for a session that exposes them. They also include the pending
+    /// generation state, which at this boundary has no step in flight and the last batch's finish
+    /// status. The KV and recurrent kinds wait for R2's boundary identity, and the budget
+    /// and identity owners report on the receipt. Every value is an identity for comparing two
+    /// boundaries, not a serialized form: restoring any of them uses its owner's own snapshot,
+    /// never these digests.
     pub(crate) fn at_job_end(
         sampler: &crate::family::sampler::Sampler,
         positions: Option<String>,
@@ -579,7 +576,7 @@ fn finish_name(finish: DecodeFinish) -> &'static str {
 pub(crate) struct Job {
     pub(super) prompt: Vec<u32>,
     pub(super) generation: GenerationState,
-    /// Present for a scoring job; `None` for a generation job.
+    /// Present for a scoring job. `None` for a generation job.
     pub(super) score: Option<ScoreJob>,
     pub(super) events: mpsc::Sender<JobEvent>,
     /// One-shot report of the state kinds this job's worker could name while their owner was
@@ -590,14 +587,14 @@ pub(crate) struct Job {
     /// The number of leading prompt tokens that end at the last message boundary. `None` turns
     /// prefix reuse off for this job.
     pub(super) prefix_boundary: Option<usize>,
-    /// The number of leading prompt tokens that end at the first system message, when the job
+    /// The number of leading prompt tokens that end at the first system message, for a job that
     /// carries one. It is set only beside a prefix boundary, and it lies inside it.
     pub(super) root_boundary: Option<usize>,
     /// Canonical tenant or trusted shared-namespace cache scope resolved at request auth.
     pub(super) tenant_scope: Option<Arc<str>>,
-    /// The job's tracing span. It carries `request_id` under `spans` once a caller names
-    /// the request with `set_request_id`; until then, and whenever tracing is off, it is a
-    /// disabled span whose `enter` is a no-op.
+    /// The job's tracing span. It carries `request_id` under `spans` after a caller names the
+    /// request with `set_request_id`. Until then, and with tracing off, it is a disabled span whose
+    /// `enter` is a no-op.
     pub(super) span: tracing::Span,
 }
 
@@ -664,7 +661,7 @@ impl Job {
     }
 
     /// Builds a scoring job. `prompt` is the full context (prompt plus continuation) so the
-    /// shared admission and context checks see the whole request; the score itself keeps the two
+    /// shared admission and context checks see the whole request. The score itself keeps the two
     /// regions apart.
     pub(crate) fn new_score(
         prompt: Vec<u32>,
@@ -677,8 +674,8 @@ impl Job {
         Ok((job, handle, received))
     }
 
-    /// Takes the one-shot state sender out of the job for the one report a worker sends, leaving a
-    /// disconnected sender in its place: `send` consumes the sender, and the job stays whole for
+    /// Takes the one-shot state sender out of the job for the one report a worker sends. It leaves
+    /// a disconnected sender in its place: `send` consumes the sender, and the job stays whole for
     /// the callers that borrow it afterwards. A second take yields that idle sender, whose send
     /// reaches nobody: the report of a job is sent exactly once.
     pub(super) fn take_state_sender(&mut self) -> oneshot::Sender<JobState> {
@@ -751,8 +748,9 @@ impl JobHandle {
         self.cancel.load(Ordering::SeqCst)
     }
 
-    /// The state kinds the worker reported for this job, taken once, or `None` when it reported
-    /// none. `None` is the worker's silence, never a claim that the job carries no such state.
+    /// The state kinds the worker reported for this job, taken once, or `None` for a worker
+    /// that reported none. `None` is the worker's silence, never a claim that the job carries
+    /// no such state.
     pub(crate) fn take_state(&mut self) -> Option<JobState> {
         self.state.try_recv().ok()
     }

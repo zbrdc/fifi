@@ -4,10 +4,9 @@
 //! Output uses the job channel's reserved terminal slot and never waits for a receiver.
 //!
 //! Sessions live in a pool. A session that leaves its slot normally (finished, cancelled, refused
-//! before its feed) goes back to the pool and is reset for the next job; `new_session` runs only
-//! when the pool is empty, and the slot count bounds the pool, so an engine holds at most
-//! `max_seqs` sessions. A session of a failed window is dropped, because its state cannot be
-//! trusted.
+//! before its feed) goes back to the pool. The setup of the next job resets it. `new_session` runs
+//! only for an empty pool. The slot count bounds the pool, so an engine holds at most `max_seqs`
+//! sessions. A session of a failed window is dropped, because its state cannot be trusted.
 
 use super::{
     ActiveJob, EngineState, Message, PromptPlan, QueueTicket, Shared, cancel_unstarted, classified,
@@ -35,8 +34,8 @@ struct Slot<S> {
     job: Job,
     cursor: usize,
     points: VecDeque<(usize, SaveKind)>,
-    /// Deferred prefix save point waiting for its own tick so synchronous D2H snapshot export
-    /// never stacks on top of a prefill piece while active decoders are waiting on ITL.
+    /// Deferred prefix save point waiting for its own tick. This keeps synchronous D2H snapshot
+    /// export from stacking on top of a prefill piece while active decoders are waiting on ITL.
     pending_save: Option<(usize, SaveKind)>,
     usage: JobUsage,
     ready: bool,
@@ -47,20 +46,20 @@ struct Slot<S> {
     slow: bool,
     /// Keep attempted work across prefill retries. Publish once the slot becomes ready.
     prefill_bank: Option<crate::sched::job::PrefillBankReport>,
-    /// Whether the eviction restart already ran for this slot: a restarted slot saves
-    /// nothing. Later denials are NOT final by that alone: they evict one more entry and
-    /// restart again - final only through `exhausted_restart` below, the classify gate, or
-    /// a failing rebuild.
+    /// Whether the eviction restart already ran for this slot: a restarted slot saves nothing.
+    /// Later denials are NOT final by that alone: they evict one more entry and restart again.
+    /// A denial is final only through `exhausted_restart` below, the classify gate, or a
+    /// failing rebuild.
     retried: bool,
-    /// Whether the store was already EXHAUSTED for this slot and the unclassified no-save
-    /// restart was taken anyway: a persistent denial that no eviction has relieved since
-    /// must not restart again - the next exhausted denial classifies regardless of the
-    /// ceiling, exactly one bounded recovery. Any successful eviction resets it, so
-    /// contention that frees entries keeps its sized restarts.
+    /// Whether the store was already EXHAUSTED for this slot and the unclassified no-save restart
+    /// was taken anyway. A persistent denial that no eviction has relieved since must not restart
+    /// again. The next exhausted denial classifies regardless of the ceiling, exactly one bounded
+    /// recovery. Any successful eviction resets it, so contention that frees entries keeps its
+    /// sized restarts.
     exhausted_restart: bool,
-    /// RAII SLO prefill/in-flight reservation; dropping the slot releases all reserved tokens.
+    /// RAII SLO prefill/in-flight reservation. Dropping the slot releases all reserved tokens.
     reserve: crate::sched::slo::PrefillReserve,
-    /// Ends the request's sampler lifetime when the slot leaves, however the request ended.
+    /// Ends the request's sampler lifetime at the departure of the slot, however the request ended.
     sampler: crate::family::mem::alloc_sampler::RequestScope,
 }
 
@@ -72,7 +71,7 @@ impl<S> Slot<S> {
     }
 }
 
-/// What the ticks of the batch worker did. The counters only grow; a reader takes a snapshot
+/// What the ticks of the batch worker did. The counters only grow. A reader takes a snapshot
 /// and subtracts.
 #[derive(Default)]
 pub(super) struct TickCounters {
@@ -157,8 +156,8 @@ impl TickCounters {
     }
 }
 
-/// Times one tick from the end of admission to the end of the loop body, however the body
-/// exits, and splits the time into executor calls and the rest.
+/// Times one tick from the end of admission to the end of the loop body, however the body exits. It
+/// splits the time into executor calls and the rest.
 struct TickTimer<'a> {
     counters: &'a TickCounters,
     started: Instant,
@@ -190,14 +189,14 @@ impl Drop for TickTimer<'_> {
     }
 }
 
-/// The sessions that no slot holds. Each is reset by `setup_slot` when a job takes it. A session
-/// that has served a job is `used`: the seed the executor built at start is not, so taking it is
-/// not counted as a reuse. Each carries the time it went idle, so the pool can release the
-/// sessions that have idled longest.
+/// The sessions that no slot holds. `setup_slot` resets each one as a job takes it. A session that
+/// has served a job is `used`. The seed the executor built at start is not, so taking it is not
+/// counted as a reuse. Each carries the time it went idle, so the pool can release the sessions
+/// that have idled longest.
 struct Pool<'a, S> {
     free: Vec<PooledSession<S>>,
     counters: &'a TickCounters,
-    /// How long a pooled session may idle before it is released; `None` keeps every session.
+    /// How long a pooled session may idle before it is released. `None` keeps every session.
     idle_trim: Option<Duration>,
 }
 
@@ -229,9 +228,9 @@ impl<'a, S> Pool<'a, S> {
     }
 
     /// Takes a finished session back. An executor that has not opted into the trim keeps one
-    /// session and releases every finished session beyond it at once, as the worker did before
-    /// it pooled sessions: a burst does not leave its sessions allocated for the life of the
-    /// engine.
+    /// session. It releases every finished session beyond it at once, as the worker did before
+    /// it pooled sessions. Thus a burst does not leave its sessions allocated for the life of
+    /// the engine.
     fn give(&mut self, session: S) {
         if self.idle_trim.is_none() && !self.free.is_empty() {
             TickCounters::add(&self.counters.sessions_dropped, 1);
@@ -249,9 +248,9 @@ impl<'a, S> Pool<'a, S> {
     }
 
     /// Releases the pooled sessions that have idled for the trim interval, longest idle first,
-    /// until `keep` pooled sessions would remain at most: an idle engine keeps one for its next
-    /// request, an engine with a live slot keeps none that has idled that long. A session that
-    /// has idled less than the interval stays.
+    /// until `keep` pooled sessions would remain at most. An idle engine keeps one for its next
+    /// request. An engine with a live slot keeps none that has idled that long. A session that has
+    /// idled less than the interval stays.
     fn trim(&mut self, now: Instant, keep: usize) {
         let Some(interval) = self.idle_trim else {
             return;
@@ -278,8 +277,8 @@ impl<'a, S> Pool<'a, S> {
     }
 }
 
-/// How long a job that capacity refused waits before it asks again while every slot stays live:
-/// memory can come back without a slot freeing (another process lets go), and a cancel by the
+/// How long a job that capacity refused waits before it asks again while every slot stays live.
+/// Memory can come back without a slot freeing (another process lets go), and a cancel by the
 /// client is noticed within the same interval.
 const WAIT_RETRY: Duration = Duration::from_secs(1);
 
@@ -289,14 +288,14 @@ struct Waiting {
     job: Job,
     ticket: QueueTicket,
     reserve: crate::sched::slo::PrefillReserve,
-    /// The live slots at the refusal: the job asks again when fewer are live.
+    /// The live slots at the refusal: the job asks again as soon as fewer are live.
     live: usize,
     /// The time of its next timed retry.
     retry_at: Instant,
 }
 
 /// A job whose NVMe prefix is being read and verified off-thread (or waiting for a bounded
-/// background disk reader slot), keeping disk I/O off the active decode loop without holding GPU
+/// background disk reader slot). This keeps disk I/O off the active decode loop without holding GPU
 /// VRAM yet.
 struct DiskPromoting {
     promote_id: u64,
@@ -306,7 +305,7 @@ struct DiskPromoting {
 }
 
 /// A job whose promoted prefix snapshot is streaming H2D into its inactive device buffers on a
-/// dedicated CUDA copy stream in bounded per-tick slices while other sessions keep decoding.
+/// dedicated CUDA copy stream in bounded per-tick slices. Other sessions keep decoding meanwhile.
 struct H2dRestoring<S> {
     slot: Slot<S>,
     ticket: QueueTicket,
@@ -317,8 +316,8 @@ struct H2dRestoring<S> {
 }
 
 /// An incoming cold job waiting for an active prefilling leader (`leader_id`) to checkpoint the
-/// common `shared_len`-token prefix into `PrefixStore` so this follower can restore it instead of
-/// redundantly prefilling those tokens.
+/// common `shared_len`-token prefix into `PrefixStore`. Thus this follower can restore it instead
+/// of redundantly prefilling those tokens.
 struct CoalesceWaiting {
     leader_id: u64,
     shared_len: usize,
@@ -327,7 +326,7 @@ struct CoalesceWaiting {
     reserve: crate::sched::slo::PrefillReserve,
 }
 
-/// A coalesced follower woken by its leader's checkpoint (or released early as a fallback when its
+/// A coalesced follower woken by its leader's checkpoint (or released early as a fallback after its
 /// leader cancelled/failed/retried/skipped saving) and ready for immediate admission.
 struct CoalesceReady {
     job: Job,
@@ -336,9 +335,9 @@ struct CoalesceReady {
     was_fallback: bool,
 }
 
-/// Wakes followers waiting on `leader_id` for checkpoints up to `saved_at`. If `saved_ok` is false
-/// (the store declined to save the checkpoint), followers are released immediately as fallbacks so
-/// they never stall.
+/// Wakes followers waiting on `leader_id` for checkpoints up to `saved_at`. For a false `saved_ok`
+/// (the store declined to save the checkpoint), the function releases followers immediately as
+/// fallbacks so they never stall.
 fn wake_coalesce_waiters(
     leader_id: u64,
     saved_at: usize,
@@ -410,8 +409,8 @@ fn reconcile_coalesce_waiters<S>(
 /// while other streams are actively decoding (`2 * 8 MiB = 16 MiB` ≈ `< 1.5 ms` CPU work).
 const CONCURRENT_H2D_CHUNKS_PER_TICK: usize = 2;
 
-/// Short idle poll interval when no slot is decoding yet but an off-thread disk promotion or
-/// async H2D transfer is in flight, keeping solo TTFT within `<= 1 ms` of completion.
+/// Short idle poll interval while no slot is decoding yet but an off-thread disk promotion or async
+/// H2D transfer is in flight. This keeps solo TTFT within `<= 1 ms` of completion.
 const ASYNC_RESTORE_IDLE_POLL: Duration = Duration::from_millis(1);
 
 /// Reports one job's failure under the job's span. The event names no prompt, reply or token
@@ -623,10 +622,10 @@ fn finish_slot_after_restore<E: ExecutorOps>(
     Ok(())
 }
 
-/// Rebuilds a slot's prefill state from a reset session: restore, boundary, save points,
-/// cursor, and usage. A prefill piece that was denied leaves the session partially fed -
-/// the pending token taken, earlier split parts published - so the eviction restart must
-/// rebuild the slot the way `admit` built it, never re-feed the failed piece.
+/// Rebuilds a slot's prefill state from a reset session: restore, boundary, save points, cursor,
+/// and usage. A prefill piece that was denied leaves the session partially fed (the pending token
+/// taken, earlier split parts published). For that reason the eviction restart must rebuild the
+/// slot the way `admit` built it, never re-feed the failed piece.
 fn setup_slot<E: ExecutorOps>(
     executor: &mut E,
     slot: &mut Slot<E::Session>,
@@ -637,9 +636,9 @@ fn setup_slot<E: ExecutorOps>(
     Ok(())
 }
 
-/// Returns `Ok(Some((restored, started)))` when an incremental copy-stream H2D restore has been
-/// started on `slot.session` (and `slot.usage.prefix` already holds the captured restore report),
-/// or `Ok(None)` when synchronous setup has completed.
+/// Returns `Ok(Some((restored, started)))` after an incremental copy-stream H2D restore has been
+/// started on `slot.session` (and `slot.usage.prefix` already holds the captured restore report).
+/// Returns `Ok(None)` after synchronous setup has completed.
 fn setup_slot_inner<E: ExecutorOps>(
     executor: &mut E,
     slot: &mut Slot<E::Session>,
@@ -843,10 +842,10 @@ fn refresh_report<E: ExecutorOps>(executor: &E, slot: &mut Slot<E::Session>) {
     }
 }
 
-/// The rows of one prefill piece of a slot: the executor's planned piece, cut to the request's
-/// own width and the engine's chunk, then to the next save point or the end of the prompt. It
-/// depends on that prompt and its session only, never on the other slots of the tick, so a prompt
-/// is fed the same pieces whatever shares its ticks.
+/// The rows of one prefill piece of a slot: the executor's planned piece, cut to the request's own
+/// width and the engine's chunk. The piece is then cut to the next save point or the end of the
+/// prompt. It depends on that prompt and its session only, never on the other slots of the tick.
+/// Thus a prompt is fed the same pieces whatever shares its ticks.
 fn piece_rows<E: ExecutorOps>(
     executor: &E,
     slot: &Slot<E::Session>,
@@ -869,10 +868,10 @@ fn piece_rows<E: ExecutorOps>(
     Ok(rows.min(target.saturating_sub(slot.cursor)))
 }
 
-/// Feeds one whole piece of the slot, respecting the executor's piece limit and save points.
-/// When `defer_save` is true (active decoders are running under adaptive ITL protection), a save
-/// point reached below `prompt.len()` is parked in `slot.pending_save` to run on the next tick
-/// instead of stacking a synchronous D2H snapshot export on top of this tick's prefill piece.
+/// Feeds one whole piece of the slot, respecting the executor's piece limit and save points. With
+/// `defer_save` true (active decoders are running under adaptive ITL protection), a save point
+/// reached below `prompt.len()` is parked in `slot.pending_save`. It runs on the next tick instead
+/// of stacking a synchronous D2H snapshot export on top of this tick's prefill piece.
 fn prefill<E: ExecutorOps>(
     executor: &mut E,
     slot: &mut Slot<E::Session>,
@@ -959,10 +958,10 @@ fn prefill<E: ExecutorOps>(
     Ok((pf_elapsed, completed_save))
 }
 
-/// Feeds up to `pieces` whole pieces of one slot's prompt. It stops when they are fed, the prompt
-/// is whole, the slot is cancelled, a deferred save point is parked, a coalesced-waiter save point
-/// just completed (so waiters wake on the next tick without waiting for the leader's suffix), or a
-/// piece feeds nothing.
+/// Feeds up to `pieces` whole pieces of one slot's prompt. It stops as soon as the pieces are fed,
+/// the prompt is whole, the slot is cancelled, or a deferred save point is parked. It also stops as
+/// soon as a coalesced-waiter save point just completed, so waiters wake on the next tick without
+/// waiting for the leader's suffix. A piece that feeds nothing also stops it.
 fn prefill_pieces<E: ExecutorOps>(
     executor: &mut E,
     slot: &mut Slot<E::Session>,
@@ -1004,9 +1003,9 @@ fn prefill_pieces<E: ExecutorOps>(
 }
 
 /// The whole pieces each cold slot feeds this tick, in slot order. `rows` is the tick's prompt row
-/// budget and `piece` the engine's piece width: the budget buys `rows / piece` pieces, at least
-/// one, dealt one at a time across the cold slots starting at `turn`, so slots take turns when
-/// the pieces are fewer than the slots and share them evenly otherwise. Without a prompt share
+/// budget and `piece` the engine's piece width. The budget buys `rows / piece` pieces, at least
+/// one. The pieces are dealt one at a time across the cold slots starting at `turn`. Thus slots
+/// take turns with fewer pieces than slots, and share them evenly otherwise. Without a prompt share
 /// (`several` false) a slot takes at most one piece a tick. A piece is never cut to the budget:
 /// what a prompt is fed does not depend on the other prompts of the tick.
 fn piece_grants(cold: usize, rows: usize, piece: usize, turn: usize, several: bool) -> Vec<usize> {
@@ -1036,9 +1035,9 @@ fn window_failed<S>(slots: &mut Vec<Slot<S>>, shared: &Shared, error: &EngError)
     });
 }
 
-/// Runs one scoring job on a pooled session. The caller guarantees that no decode slot is live.
-/// A session comes from the idle pool when possible; a reset failure drops it instead of
-/// returning an untrusted session to the pool.
+/// Runs one scoring job on a pooled session. The caller guarantees that no decode slot is live. A
+/// session comes from the idle pool where possible. A reset failure drops it instead of returning
+/// an untrusted session to the pool.
 fn dispatch_pooled_score<E: ExecutorOps>(
     executor: &mut E,
     pool: &mut Pool<'_, E::Session>,

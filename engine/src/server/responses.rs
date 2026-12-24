@@ -518,8 +518,8 @@ fn join_reasoning_parts(parts: &[Value], field_path: &str) -> Result<String, Ser
     Ok(out)
 }
 
-/// Folds `instructions` ahead of conversation messages as a leading system instruction, merging
-/// any consecutive leading `system` / `developer` messages into that leading system turn so chat
+/// Folds `instructions` ahead of conversation messages as a leading system instruction. It merges
+/// any consecutive leading `system` / `developer` messages into that leading system turn. Thus chat
 /// templates that only accept a single leading system message preserve every instruction without
 /// demoting developer prompts.
 fn fold_instructions_and_leading_system(

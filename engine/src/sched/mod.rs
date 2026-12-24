@@ -71,9 +71,9 @@ impl SessionBudget {
     }
 }
 
-/// The charge is SHAREABLE: `share` produces a co-owned permit that holds the
-/// SAME bytes, and the budget counts those bytes exactly once no matter how many
-/// co-owners live - only the last one's drop releases them.
+/// The charge is SHAREABLE: `share` produces a co-owned permit that holds the SAME bytes. The
+/// budget counts those bytes exactly once, no matter how many co-owners live. Only the last one's
+/// drop releases them.
 pub struct GrowthPermit {
     shared: SharedCharge,
 }

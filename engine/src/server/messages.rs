@@ -216,7 +216,7 @@ pub(super) fn parse_tools(value: Option<&Value>) -> Result<Vec<ToolSpec>, Server
         .collect()
 }
 
-/// Returns true when the choice is `none`, which disables the tools.
+/// Returns true for a `none` choice, which disables the tools.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ParsedToolChoice {
     Auto,

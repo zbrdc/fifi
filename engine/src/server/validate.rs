@@ -20,8 +20,8 @@ use crate::tokenizer::{
 };
 use serde_json::{Map, Value};
 
-/// Sentinel for an omitted output-token cap. Admission clamps it to the
-/// engine's remaining context; `max_tokens_source` stays `default`.
+/// Sentinel for an omitted output-token cap. Admission clamps it to the engine's remaining context.
+/// `max_tokens_source` stays `default`.
 pub(super) const UNBOUNDED_TOKENS: u32 = u32::MAX;
 
 /// Maximum independent choices generated per request (`n`).
@@ -31,8 +31,8 @@ pub(crate) const MAX_CHOICES: u32 = 8;
 const MAX_LOGIT_BIAS_ENTRIES: usize = 300;
 
 /// The sampling fields of one request before the engine defaults apply: `None` means the request
-/// omitted the field, and the values have passed the contract bounds check. The chat handler
-/// resolves them against the defaults of the engine that serves the request.
+/// omitted the field. The values have passed the contract bounds check. The chat handler resolves
+/// them against the defaults of the engine that serves the request.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct RequestedSampling {
     pub(crate) temperature: Option<f64>,
@@ -49,10 +49,10 @@ pub(crate) struct RequestedSampling {
 }
 
 impl RequestedSampling {
-    /// The request's fields over `defaults`, then the penalties and the extensions; an
-    /// absent field takes the engine default or the neutral value. `repetition_penalty` is the
-    /// one extension with an engine default: the file's value under
-    /// `FIFI_SAMPLING_FILE_EXTENSIONS=1`, else the neutral 1.0.
+    /// The request's fields over `defaults`, then the penalties and the extensions. An absent field
+    /// takes the engine default or the neutral value. `repetition_penalty` is the one extension
+    /// with an engine default: the file's value under `FIFI_SAMPLING_FILE_EXTENSIONS=1`, else the
+    /// neutral 1.0.
     pub(crate) fn resolve(&self, defaults: &SamplingDefaults) -> Result<SamplingParams, EngError> {
         SamplingParams::from_request(self.temperature, self.top_p, self.top_k, defaults)?
             .with_penalties(
@@ -88,9 +88,8 @@ pub(crate) struct ChatInput {
     pub(crate) stream_include_usage: bool,
     pub(crate) n: u32,
     pub(crate) constraint: Option<OutputConstraintKind>,
-    /// Arms sampler-trace capture for this reply (`x-sample-trace`). The
-    /// server refuses the field with 400 unless its `sample_trace` setting
-    /// permits capture — see `submit`.
+    /// Arms sampler-trace capture for this reply (`x-sample-trace`). The server refuses the field
+    /// with 400 except as its `sample_trace` setting permits capture — see `submit`.
     pub(crate) sample_trace: bool,
 }
 
@@ -104,7 +103,7 @@ pub(super) fn json_object(body: &[u8]) -> Result<Map<String, Value>, ServerError
     }
 }
 
-/// Parses and validates a request body. The caller has already checked the size cap.
+/// Parses and checks a request body. The caller has already checked the size cap.
 pub(crate) fn parse_chat(body: &[u8]) -> Result<ChatInput, ServerError> {
     let object = &json_object(body)?;
     let messages = parse_messages(object.get("messages"))?;
@@ -326,10 +325,9 @@ pub(super) fn completion_logprobs_field(
     }
 }
 
-/// Reads the completions route's output cap and the request field that set it.
-/// `max_tokens` is at least 1 and saturates at the `u32` limit; an omitted
-/// field returns [`UNBOUNDED_TOKENS`], which admission clamps to the remaining
-/// context.
+/// Reads the completions route's output cap and the request field that set it. `max_tokens` is at
+/// least 1 and saturates at the `u32` limit. An omitted field returns [`UNBOUNDED_TOKENS`], which
+/// admission clamps to the remaining context.
 pub(super) fn completion_output_cap(
     object: &Map<String, Value>,
 ) -> Result<(u32, &'static str), ServerError> {
@@ -339,18 +337,15 @@ pub(super) fn completion_output_cap(
     })
 }
 
-/// The chat route's output cap: `max_completion_tokens` (the current OpenAI
-/// field) or legacy `max_tokens`, each read with the same bounds as
-/// [`completion_output_cap`] and [`UNBOUNDED_TOKENS`] when both are absent, plus
-/// the name of the field that set it for the request line. When both are sent,
-/// `max_completion_tokens` wins - llama.cpp defines the same precedence:
-/// server-schema.h resolves a field's aliases "following the order they
-/// were added", and server-schema.cpp adds `max_completion_tokens` to
-/// `n_predict` before `max_tokens`, so it is the alias that wins. A null
-/// `max_completion_tokens` counts as absent, as llama.cpp treats it
-/// (server-schema.cpp:585-588: `has_value` treats a null value as absent so
-/// clients can send null to request the server default); a null
-/// `max_tokens` keeps its existing refusal.
+/// The chat route's output cap: `max_completion_tokens` (the current OpenAI field) or legacy
+/// `max_tokens`, each read with the same bounds as [`completion_output_cap`]. For both fields
+/// absent, the cap is [`UNBOUNDED_TOKENS`]. The cap comes with the name of the field that set it
+/// for the request line. With both sent, `max_completion_tokens` wins - llama.cpp defines the same
+/// precedence: server-schema.h resolves a field's aliases "following the order they were added",
+/// and server-schema.cpp adds `max_completion_tokens` to `n_predict` before `max_tokens`. Thus it
+/// is the alias that wins. A null `max_completion_tokens` counts as absent, as llama.cpp treats it
+/// (server-schema.cpp:585-588). There `has_value` treats a null value as absent, so clients can
+/// send null to request the server default. A null `max_tokens` keeps its existing refusal.
 pub(super) fn chat_output_cap(
     object: &Map<String, Value>,
 ) -> Result<(u32, &'static str), ServerError> {
@@ -432,7 +427,7 @@ pub(super) fn build_tool_constraint(
     }
 }
 
-/// Validates constrained output controls for tokenization/template endpoints (`tokenize.rs`).
+/// Checks constrained output controls for tokenization/template endpoints (`tokenize.rs`).
 pub(super) fn check_constrained_output(object: &Map<String, Value>) -> Result<(), ServerError> {
     let mut tools = parse_tools(object.get("tools"))?;
     let choice = parse_tool_choice_mode(object.get("tool_choice"))?;

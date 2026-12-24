@@ -42,9 +42,9 @@ struct TrieNode {
 
 /// Content-addressed in-VRAM prefix block cache coordinated with [`PagedBlockPool`].
 ///
-/// Uses an arena-indexed trie with `O(1)` physical-block lookup (`block_to_node`) and an
-/// ordered leaf LRU index (`leaf_lru`) so prefix matching, physical remapping, and long-context
-/// (`128K-1M`) LRU eviction avoid full-trie scans and per-node path cloning.
+/// Uses an arena-indexed trie with `O(1)` physical-block lookup (`block_to_node`) and an ordered
+/// leaf LRU index (`leaf_lru`). Prefix matching, physical remapping, and long-context (`128K-1M`)
+/// LRU eviction thus avoid full-trie scans and per-node path cloning.
 pub struct PrefixBlockCache {
     block_size: usize,
     namespace: [u8; 32],
@@ -473,9 +473,9 @@ impl PrefixBlockCache {
     }
 
     /// Atomically updates the cached trie node referencing `old_block` to point to `new_block`,
-    /// preserving shared-prefix identity across physical tail evacuation. Returns `Ok(true)` if
-    /// `old_block` was present in this cache, `Ok(false)` if not, and `Err` if `new_block` would
-    /// collide with an existing cached block.
+    /// preserving shared-prefix identity across physical tail evacuation. Returns `Ok(true)` for an
+    /// `old_block` present in this cache, `Ok(false)` for an absent one, and `Err` for a
+    /// `new_block` that would collide with an existing cached block.
     pub fn remap_physical_block(
         &mut self,
         old_block: u32,
@@ -588,9 +588,8 @@ impl PrefixBlockCache {
     }
 }
 
-/// Linear fence token returned by [`PagedBlockPool::fork_sequence`] when a
-/// partial tail block must be copied asynchronously before its parent block
-/// may be recycled.
+/// Linear fence token returned by [`PagedBlockPool::fork_sequence`] for a partial tail block that
+/// must be copied asynchronously before its parent block may be recycled.
 #[derive(Debug, PartialEq, Eq)]
 pub struct DeferredUnpin {
     id: u64,
@@ -621,7 +620,7 @@ pub struct ForkResult {
     pub child_blocks: Vec<u32>,
     /// Number of full parent blocks shared via reference-count pinning.
     pub shared_full_blocks: usize,
-    /// Present only when `parent_len % block_size != 0`.
+    /// Present only for `parent_len % block_size != 0`.
     pub tail_copy: Option<TailCopy>,
     /// Fence token pinning the parent's partial tail block until the async
     /// copy-done event completes and [`PagedBlockPool::complete_deferred_unpin`] runs.
@@ -630,9 +629,9 @@ pub struct ForkResult {
 
 /// Verified physical-block ownership over a shared KV slab.
 ///
-/// Every live block is classified by the owner sets that pin it. Physical blocks shared by
-/// active CoW handles, dormant-recall handles, or the prefix cache are counted once in
-/// [`Self::live_blocks`] and [`Self::cache_only_blocks`], so the slab's occupied backing can be
+/// Every live block is classified by the owner sets that pin it. Physical blocks shared by active
+/// CoW handles, dormant-recall handles, or the prefix cache are counted once in
+/// [`Self::live_blocks`] and [`Self::cache_only_blocks`]. The slab's occupied backing can thus be
 /// split into live and cache-only bytes without double-counting shared prefixes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SharedSlabOwnerPins {
@@ -726,7 +725,7 @@ impl PagedBlockPool {
         (self.in_use_blocks() as f64) / (usable as f64)
     }
 
-    /// Current reference count of `block`, or `None` if out of range.
+    /// Current reference count of `block`, or `None` for an out-of-range block.
     pub fn refcount(&self, block: u32) -> Option<u32> {
         self.refcounts.get(block as usize).copied()
     }
@@ -749,14 +748,14 @@ impl PagedBlockPool {
             .unwrap_or(0)
     }
 
-    /// Verifies that every live refcount on the slab is accounted for by exactly one of the
-    /// named owners (active handles, dormant-recall handles, transient owner blocks, prefix-cache
-    /// pins, or deferred-unpin fences) and returns the deduplicated block counts.
+    /// Verifies that each live refcount on the slab has exactly one of the named owners. The named
+    /// owners are active handles, dormant-recall handles, transient owner blocks, prefix-cache
+    /// pins, and deferred-unpin fences. The function returns the deduplicated block counts.
     ///
-    /// Returns `None` when any block carries an unknown pin, a handle names an invalid or
-    /// null-block reference, a refcount overflows the owner sum, or an owner names a block that
-    /// the pool does not hold. Callers must treat `None` as withholding liveness rather than
-    /// guessing that unaccounted pins are reclaimable.
+    /// Returns `None` for an unknown pin on any block or a handle that names an invalid
+    /// or null-block reference. A refcount that overflows the owner sum, or an owner that names a
+    /// block the pool does not hold, gives the same result. Callers must treat `None` as
+    /// withholding liveness rather than guessing that unaccounted pins are reclaimable.
     pub fn verify_shared_owner_pins(
         &self,
         active_blocks: &[u32],
@@ -865,8 +864,8 @@ impl PagedBlockPool {
         Ok(next)
     }
 
-    /// Decrements the reference count of a live non-null block, returning it to
-    /// the free list only when its reference count reaches `0`.
+    /// Decrements the reference count of a live non-null block, returning it to the free list only
+    /// at a reference count of `0`.
     pub fn release(&mut self, block: u32) -> Result<u32, EngError> {
         self.validate_live_block(block)?;
         let count = &mut self.refcounts[block as usize];
@@ -878,8 +877,8 @@ impl PagedBlockPool {
         Ok(remaining)
     }
 
-    /// Releases every block in `blocks`. Validates all entries before mutating so
-    /// an invalid block id cannot leave the pool partially updated.
+    /// Releases every block in `blocks`. Runs the validation of all entries before mutating so an
+    /// invalid block id cannot leave the pool partially updated.
     pub fn release_all(&mut self, blocks: &[u32]) -> Result<(), EngError> {
         let mut counts: HashMap<u32, u32> = HashMap::new();
         for &block in blocks {
@@ -898,8 +897,8 @@ impl PagedBlockPool {
         Ok(())
     }
 
-    /// Releases every non-null (`!= NULL_BLOCK`) entry in `blocks`. Validates all live entries
-    /// before mutating so an invalid block id cannot leave the pool partially updated.
+    /// Releases every non-null (`!= NULL_BLOCK`) entry in `blocks`. Runs the validation of all live
+    /// entries before mutating so an invalid block id cannot leave the pool partially updated.
     pub fn release_all_non_null(&mut self, blocks: &[u32]) -> Result<(), EngError> {
         let mut counts: HashMap<u32, u32> = HashMap::new();
         for &block in blocks {
@@ -926,9 +925,9 @@ impl PagedBlockPool {
     /// Copy-on-write forks a parent sequence of `parent_len` tokens across `parent_blocks`.
     ///
     /// - Pins every full block (`parent_len / block_size`) of the parent for shared read access.
-    /// - Allocates a fresh tail block **only** when `parent_len % block_size != 0`.
-    /// - Registers a [`DeferredUnpin`] token pinning the parent's partial tail block so it
-    ///   cannot be recycled before the caller's async copy-done fence completes.
+    /// - Allocates a fresh tail block **only** for `parent_len % block_size != 0`.
+    /// - Registers a [`DeferredUnpin`] token pinning the parent's partial tail block so it cannot
+    ///   be recycled before the caller's async copy-done fence completes.
     pub fn fork_sequence(
         &mut self,
         parent_blocks: &[u32],
@@ -1154,7 +1153,7 @@ impl PagedBlockPool {
         Ok(count)
     }
 
-    /// Returns true if `block` is currently pinned by any in-flight [`DeferredUnpin`] fence.
+    /// Returns true for a `block` currently pinned by any in-flight [`DeferredUnpin`] fence.
     pub fn has_pending_unpin_for(&self, block: u32) -> bool {
         self.pending_unpins
             .values()
@@ -1221,8 +1220,9 @@ impl PagedBlockPool {
         true
     }
 
-    /// Atomically allocates `n` free blocks with physical index strictly `< limit_block` (preferring
-    /// lowest free indices). Leaves the pool untouched if fewer than `n` low blocks are free.
+    /// Atomically allocates `n` free blocks with physical index strictly `< limit_block`
+    /// (preferring lowest free indices). Leaves the pool untouched with fewer than `n` low
+    /// blocks free.
     pub fn allocate_below(&mut self, n: usize, limit_block: u32) -> Result<Vec<u32>, EngError> {
         if n == 0 {
             return Ok(Vec::new());
@@ -1401,9 +1401,9 @@ pub struct StateHandle {
 /// Action required before executing a mutating recurrent-state step on a [`StateHandle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StateWriteAction {
-    /// Handle is the sole owner (`ref_count == 1`) of `slot_id`; mutate in place with zero copy.
+    /// Handle is the sole owner (`ref_count == 1`) of `slot_id`. Mutate in place with zero copy.
     InPlace { slot_id: u32 },
-    /// Handle shared `src_slot` (`ref_count > 1`); a private `dst_slot` has been allocated for the
+    /// Handle shared `src_slot` (`ref_count > 1`). A private `dst_slot` has been allocated for the
     /// caller to copy `src_slot -> dst_slot` before mutating this token step.
     CopyOnWrite { src_slot: u32, dst_slot: u32 },
 }
@@ -1412,9 +1412,9 @@ pub enum StateWriteAction {
 /// recurrent checkpoints under slot pressure (Marconi utility-density principle).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RecurrentCheckpointCost {
-    /// Total recomputation FLOPs saved when restoring from this checkpoint instead of re-prefilling.
+    /// Total recomputation FLOPs saved by restoring from this checkpoint instead of re-prefilling.
     pub flops_saved: f64,
-    /// Estimated net latency savings (`ms`) relative to cold recomputation, when calibrated.
+    /// Estimated net latency savings (`ms`) relative to cold recomputation, with calibration.
     pub net_ms_saved: f64,
     /// Physical recurrent-state bytes occupied by one contiguous state slot.
     pub recurrent_bytes: u64,
@@ -1458,7 +1458,7 @@ impl RecurrentCheckpointCost {
         }
     }
 
-    /// Utility density (`FLOPs_saved / recurrent_bytes`); lower values are evicted first.
+    /// Utility density (`FLOPs_saved / recurrent_bytes`). Lower values are evicted first.
     pub fn utility_per_byte(self) -> f64 {
         self.flops_saved.max(0.0) / (self.recurrent_bytes.max(1) as f64)
     }
@@ -1475,9 +1475,9 @@ struct StateHandleEntry {
     created_tick: u64,
 }
 
-/// Non-pageable per-sequence state slot allocator (for recurrent or convolutional
-/// layer states that must remain contiguous per live sequence) with reference-counted
-/// copy-on-write [`StateHandle`] aliasing, immutable checkpoints, and $O(1)$ rollback.
+/// Non-pageable per-sequence state slot allocator (for recurrent or convolutional layer states that
+/// must remain contiguous per live sequence). It provides reference-counted copy-on-write
+/// [`StateHandle`] aliasing, immutable checkpoints, and $O(1)$ rollback.
 pub struct StateSlotPool {
     capacity: usize,
     ref_counts: Vec<u32>,
@@ -1536,7 +1536,7 @@ impl StateSlotPool {
         self.capacity.saturating_sub(self.free.len())
     }
 
-    /// Current reference count of physical `slot`, or `None` if out of range.
+    /// Current reference count of physical `slot`, or `None` for an out-of-range slot.
     pub fn slot_refcount(&self, slot: u32) -> Option<u32> {
         self.ref_counts.get(slot as usize).copied()
     }
@@ -1551,7 +1551,8 @@ impl StateSlotPool {
         Ok(self.validate_handle(handle)?.slot_id)
     }
 
-    /// Acquires one raw unshared state slot (`ref_count = 1`) or returns `MemoryPlan` if exhausted.
+    /// Acquires one raw unshared state slot (`ref_count = 1`) or returns `MemoryPlan`
+    /// on exhaustion.
     pub fn acquire(&mut self) -> Result<u32, EngError> {
         let slot = self.alloc_physical_slot()?;
         self.direct_owned[slot as usize] = true;
@@ -1583,7 +1584,7 @@ impl StateSlotPool {
     }
 
     /// Allocates a private physical state slot (`ref_count = 1`) wrapped in a generation-safe
-    /// [`StateHandle`], evicting an unpinned checkpoint if needed.
+    /// [`StateHandle`], evicting an unpinned checkpoint as needed.
     pub fn acquire_handle(&mut self) -> Result<StateHandle, EngError> {
         let slot = self.alloc_physical_slot()?;
         self.alloc_handle_entry(slot, false, false, None)
@@ -1605,7 +1606,7 @@ impl StateSlotPool {
 
     /// Zero-copy $O(1)$ immutable checkpoint over `source` with Marconi recomputation-cost metadata.
     ///
-    /// Immutable checkpoints reject [`Self::prepare_write`]; while `pinned == true` they are also
+    /// Immutable checkpoints reject [`Self::prepare_write`]. While `pinned == true`, they are also
     /// protected from automatic slot-pressure eviction.
     pub fn pin_checkpoint(
         &mut self,
@@ -1642,8 +1643,9 @@ impl StateSlotPool {
     }
 
     /// Evicts unpinned immutable checkpoints in ascending Marconi `utility_per_byte()` order
-    /// (`FLOPs_saved / recurrent_bytes`, breaking ties by oldest creation tick) until at least
-    /// `needed_slots` physical slots are available or no eligible unpinned checkpoint remains.
+    /// (`FLOPs_saved / recurrent_bytes`, breaking ties by oldest creation tick). The eviction
+    /// continues until at least `needed_slots` physical slots are available or no eligible unpinned
+    /// checkpoint remains.
     pub fn evict_checkpoints_for_slots(
         &mut self,
         needed_slots: usize,
@@ -1660,9 +1662,9 @@ impl StateSlotPool {
     }
 
     /// Ensures `handle` owns a private writable physical slot before a mutating recurrent step:
-    /// - Returns [`StateWriteAction::InPlace`] when `ref_count == 1` (zero copy).
-    /// - Returns [`StateWriteAction::CopyOnWrite`] when `ref_count > 1`, allocating `dst_slot`
-    ///   only on the first mutating step and leaving all shared checkpoints/forks untouched.
+    /// - Returns [`StateWriteAction::InPlace`] for `ref_count == 1` (zero copy).
+    /// - Returns [`StateWriteAction::CopyOnWrite`] for `ref_count > 1`, allocating `dst_slot` only
+    ///   on the first mutating step and leaving all shared checkpoints/forks untouched.
     pub fn prepare_write(&mut self, handle: StateHandle) -> Result<StateWriteAction, EngError> {
         let (src_slot, immutable) = {
             let entry = self.validate_handle(handle)?;
@@ -1685,8 +1687,8 @@ impl StateSlotPool {
         Ok(StateWriteAction::CopyOnWrite { src_slot, dst_slot })
     }
 
-    /// Transactional $O(1)$ rollback: releases `branch`'s diverged physical slot (if different
-    /// from `checkpoint`) and re-aliases `branch` back onto `checkpoint`'s physical slot.
+    /// Transactional $O(1)$ rollback: releases the physical slot of a `branch` that diverged from
+    /// `checkpoint` and re-aliases `branch` back onto `checkpoint`'s physical slot.
     pub fn rollback_to(
         &mut self,
         branch: StateHandle,
@@ -1713,7 +1715,7 @@ impl StateSlotPool {
     }
 
     /// Commits a speculative `branch` past `checkpoint`, releasing `checkpoint`'s handle reference
-    /// (freeing the pre-speculation slot when unshared) and returning `branch`'s active `slot_id`.
+    /// (freeing an unshared pre-speculation slot) and returning `branch`'s active `slot_id`.
     pub fn commit_branch(
         &mut self,
         branch: StateHandle,
@@ -1739,8 +1741,8 @@ impl StateSlotPool {
         Ok(branch_slot)
     }
 
-    /// Releases a live [`StateHandle`], bumping its generation to invalidate stale copies and
-    /// returning the physical slot to the free list when its reference count reaches `0`.
+    /// Releases a live [`StateHandle`], bumping its generation to invalidate stale copies
+    /// and returning the physical slot to the free list at a reference count of `0`.
     pub fn release_handle(&mut self, handle: StateHandle) -> Result<u32, EngError> {
         let slot_id = {
             let entry = self.validate_handle_mut(handle)?;

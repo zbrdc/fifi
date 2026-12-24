@@ -1,11 +1,11 @@
 //! `serve --model <name>`: a model named instead of located.
 //!
-//! A name that is not a path is looked for in the local stores, in this order: the models
-//! directory (`~/models`, or `FIFI_MODELS_DIR`), the Ollama store (`OLLAMA_MODELS`, or
-//! `~/.ollama/models`; a tag is `name[:tag]`) and the hub cache. The first store with a match
-//! decides: one match is the model, several are refused with their paths so the user names more
-//! of it. A model in the Ollama store is a blob with no `.gguf` name: it is served by its path, and
-//! the start knows it by the GGUF magic.
+//! The start looks for a name that is not a path in the local stores. It tries them in this order:
+//! the models directory (`~/models`, or `FIFI_MODELS_DIR`), the Ollama store (`OLLAMA_MODELS`,
+//! or `~/.ollama/models`) and the hub cache. In the Ollama store, a tag is `name[:tag]`. The first
+//! store with a match decides: one match is the model. The start refuses several matches with their
+//! paths, so the user names more of it. A model in the Ollama store is a blob with no `.gguf` name.
+//! The start serves it by its path and knows it by the GGUF magic.
 
 use std::path::{Path, PathBuf};
 
@@ -33,8 +33,8 @@ impl Stores {
     }
 }
 
-/// A model found in a store: the path a start takes (a model directory, or one weights file when
-/// the name was a file's) and where it came from.
+/// A model found in a store: the path a start takes, and where it came from. The path is a model
+/// directory, or one weights file for a file's name.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Found {
     pub(crate) dir: PathBuf,
@@ -57,8 +57,8 @@ fn has_gguf(dir: &Path) -> bool {
     })
 }
 
-/// Which of `candidates` (name, directory) match `query`: the exact names when there are any,
-/// otherwise the names that contain it.
+/// Which of `candidates` (name, directory) match `query`: the exact names, or, in their absence,
+/// the names that contain it.
 fn best(query: &str, mut candidates: Vec<(String, PathBuf)>) -> Vec<PathBuf> {
     let query = query.to_lowercase();
     candidates.sort();
@@ -201,9 +201,9 @@ fn in_hub(root: &Path, query: &str) -> Vec<PathBuf> {
     best(query, candidates)
 }
 
-/// Whether the GGUF file at `path`, or every GGUF file of the directory, holds all its tensor
-/// data: the header parses and every tensor lies inside the file. A download that was killed
-/// leaves a file that does not.
+/// Whether the GGUF file at `path`, or every GGUF file of the directory, holds all its tensor data.
+/// In a file that does, the header parses and every tensor lies inside the file. A download that
+/// was killed leaves a file that does not.
 fn gguf_whole(path: &Path) -> bool {
     if path.is_dir() {
         return std::fs::read_dir(path)
@@ -226,7 +226,7 @@ fn gguf_whole(path: &Path) -> bool {
     crate::weights::GgufHeader::parse(&mut std::io::BufReader::new(file), length, 256 << 20).is_ok()
 }
 
-/// A model of a local store, for choosing one when none was named.
+/// A model of a local store, for choosing one with no model named.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Local {
     /// The path a start takes: a model directory, or one weights file.
@@ -327,7 +327,7 @@ pub(crate) fn all(stores: &Stores) -> Vec<Local> {
     found
 }
 
-/// Looks `name` up in the stores. `Ok(None)` when nothing local matches.
+/// Looks `name` up in the stores. The result is `Ok(None)` for a name with no local match.
 pub(crate) fn resolve(name: &str, stores: &Stores) -> Result<Option<Found>, StartupError> {
     let lookups: [(&'static str, Result<Vec<PathBuf>, StartupError>); 3] = [
         ("the models directory", Ok(in_models(&stores.models, name))),

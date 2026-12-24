@@ -1,11 +1,11 @@
 //! The address and API key of a simplified start.
 //!
-//! A simplified start (`serve`, with or without `--model`) listens on loopback only. When the key
-//! variable is unset or empty there, it uses a key it generated once and keeps in the user's
-//! config directory (a regular file, mode 0600, owned by the user), so the same key works across
-//! restarts and no setup step stands between the user and the first request. A start from a
-//! `--config` file, and any start whose address is not loopback, still refuses without the
-//! variable.
+//! A simplified start (`serve`, with or without `--model`) listens on loopback only. For an unset
+//! or empty key variable there, it uses a key it generated once. It keeps that key in the user's
+//! config directory (a regular file, mode 0600, owned by the user). The same key thus works across
+//! restarts, and no setup step stands between the user and the first request. A start from a
+//! `--config` file still refuses without the variable. The same holds for any start whose address
+//! is not loopback.
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -16,9 +16,9 @@ use super::config::{Config, StartupError};
 
 const FILE_NAME: &str = "loopback-key";
 const KEY_BYTES: usize = 32;
-/// The variable the getting-started configuration names. A simplified start reads it when its
-/// own variable (`ENGINESRV_API_KEY`) is unset, so a user who followed the tutorial and then ran
-/// `fifisrv serve` is not asked to export a second name.
+/// The variable the getting-started configuration names. With its own variable
+/// (`ENGINESRV_API_KEY`) unset, a simplified start reads it. A user who followed the tutorial
+/// and then ran `fifisrv serve` is thus not asked to export a second name.
 const COMPATIBILITY_KEY_ENV: &str = "FIFI_API_KEY";
 
 /// The file the key is kept in: `$XDG_CONFIG_HOME/fifi` or `~/.config/fifi`.
@@ -73,8 +73,8 @@ pub(crate) fn listen_and_key(
     Ok((address, key))
 }
 
-/// What the user is told about the generated key. The key itself appears only when it was just
-/// made and stderr is a terminal; a log never carries it.
+/// What the user is told about the generated key. The key itself appears only for a just-made key,
+/// and only on a terminal stderr. A log never carries it.
 fn announce(variable: &str, path: &Path, key: &str, created: bool, terminal: bool) -> Vec<String> {
     let mut lines = vec![format!(
         "api key: {variable} is not set; using the key {} {}",
@@ -94,7 +94,7 @@ fn announce(variable: &str, path: &Path, key: &str, created: bool, terminal: boo
     lines
 }
 
-/// The kept key, made first when there is none. `created` says whether this call made it.
+/// The kept key, with a missing key made first. `created` says whether this call made it.
 pub(crate) fn load_or_create(path: &Path) -> Result<(String, bool), StartupError> {
     if let Some(key) = read_existing(path)? {
         return Ok((key, false));
@@ -131,8 +131,9 @@ pub(crate) fn load_or_create(path: &Path) -> Result<(String, bool), StartupError
     }
 }
 
-/// The key in `path`, or `None` when there is no file. A file that is not a regular file, is
-/// owned by someone else, is readable by others, or holds no key is refused with what to do.
+/// The key in `path`, or `None` for a missing file. The call refuses a file that is not a regular
+/// file, is owned by someone else, is readable by others, or holds no key. The refusal says what
+/// to do.
 fn read_existing(path: &Path) -> Result<Option<String>, StartupError> {
     use std::os::unix::fs::MetadataExt;
     let meta = match std::fs::symlink_metadata(path) {

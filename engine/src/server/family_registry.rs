@@ -58,9 +58,9 @@ pub(crate) struct FamilyMeta {
     pub(crate) model_types: Option<&'static [&'static str]>,
     /// Whether `config.rs` accepts `context_limit` in a config file entry.
     pub(crate) accepts_context_limit: bool,
-    /// Whether `serve --model` / `POST /v1/engines` accepts an explicit `context_limit`.
-    /// Note: intentionally preserves the existing divergence from `accepts_context_limit`
-    /// (`qwen3_6_35b_a3b` / `qwen3_8_27b_dense` runtime-only; `fake` / `inkling2_mini` /
+    /// Whether `serve --model` / `POST /v1/engines` accepts an explicit `context_limit`. Note:
+    /// intentionally preserves the existing divergence from `accepts_context_limit`
+    /// (`qwen3_6_35b_a3b` / `qwen3_8_27b_dense` runtime-only, `fake` / `inkling2_mini` /
     /// `mellum2_1` config-only).
     pub(crate) runtime_context_limit: bool,
     /// `kv_dtype` values accepted by `serve --model` / `POST /v1/engines`.

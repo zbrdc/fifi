@@ -2,27 +2,26 @@
 //! deadline expiration, and adaptive time-budgeted prefill chunking.
 //!
 //! Operates in four explicit modes (default [`SloMode::Off`]):
-//! - [`SloMode::Off`]: zero-lock disabled fast-path (`AtomicBool`/`AtomicUsize`)
-//!   preserving existing queueing and scheduling behavior verbatim.
-//! - [`SloMode::Observe`]: maintains continuous lightweight telemetry (pending
-//!   prefill tokens, active decode sessions, EWMA prefill throughput, decode-step
-//!   latency by concurrency bucket, predicted queue wait, and shadow would-reject
-//!   counters) without ever rejecting requests.
-//! - [`SloMode::Enforce`]: everything in `Observe` plus always-on HTTP `503` ingress
-//!   admission shedding and queue-head deadline expiration against configured
-//!   `ttft_slo_ms` / `tpot_slo_ms` contracts.
-//! - [`SloMode::Auto`]: dynamic admission control requiring an explicit `ttft_slo_ms`
-//!   or `tpot_slo_ms` contract; starts in `Observe` behavior (absorbing momentary
-//!   single-request jitter with zero 503s), engages HTTP `503` enforcement only on
-//!   sustained or severe overload, and automatically disengages back to observing
-//!   after minimum dwell and load recovery.
+//! - [`SloMode::Off`]: zero-lock disabled fast-path (`AtomicBool`/`AtomicUsize`) preserving
+//!   existing queueing and scheduling behavior verbatim.
+//! - [`SloMode::Observe`]: maintains continuous lightweight telemetry without ever rejecting
+//!   requests. The telemetry covers pending prefill tokens, active decode sessions, EWMA prefill
+//!   throughput, decode-step latency by concurrency bucket, predicted queue wait, and shadow
+//!   would-reject counters.
+//! - [`SloMode::Enforce`]: everything in `Observe` plus always-on HTTP `503` ingress admission
+//!   shedding and queue-head deadline expiration against configured `ttft_slo_ms` /
+//!   `tpot_slo_ms` contracts.
+//! - [`SloMode::Auto`]: dynamic admission control that requires an explicit `ttft_slo_ms`
+//!   or `tpot_slo_ms` contract. The mode starts in `Observe` behavior (absorbing momentary
+//!   single-request jitter with zero 503s). It engages HTTP `503` enforcement only on sustained
+//!   or severe overload, and automatically disengages back to observing after minimum dwell
+//!   and load recovery.
 //!
-//! Adaptive prefill chunking (`adaptive_chunk: true`) runs independently of HTTP
-//! rejection: when decode streams are active (`decode_rows > 0`), it computes a
-//! time-budgeted chunk size from observed prefill throughput, applies engage/disengage
-//! hysteresis and minimum dwell times to prevent flapping, never penalizes uncontended
-//! prefill (`decode_rows == 0`), and relaxes the chunk size whenever tightening would
-//! violate an admitted cold slot's TTFT deadline.
+//! Adaptive prefill chunking (`adaptive_chunk: true`) runs independently of HTTP rejection. With
+//! active decode streams (`decode_rows > 0`), it computes a time-budgeted chunk size from observed
+//! prefill throughput. It applies engage/disengage hysteresis and minimum dwell times to prevent
+//! flapping, and never penalizes uncontended prefill (`decode_rows == 0`). A tightening that would
+//! violate an admitted cold slot's TTFT deadline makes it relax the chunk size.
 
 use crate::family::prefix_index::TokenPrefixIndex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -37,8 +36,8 @@ const WARMUP_PREFILL_TOK_PER_S: f64 = 3_500.0;
 /// at full concurrency before real decode windows have been timed.
 const WARMUP_DECODE_STEP_MS: f64 = 25.0;
 
-/// Conservative host-to-device prefix state restoration latency (ms) used before
-/// the first observed prefix restore completes when byte sizes are unavailable.
+/// Conservative host-to-device prefix state restoration latency (ms) used for unavailable byte
+/// sizes before the first observed prefix restore completes.
 const WARMUP_RESTORE_MS: f64 = 25.0;
 
 /// Base overhead (ms) added to byte-proportional host-to-device snapshot transfers.
@@ -57,9 +56,9 @@ const TIP_SAVE_D2H_BYTES_PER_MS: f64 = 3_000_000.0;
 /// Per-tick concurrent async H2D staging slice (`2 x 8 MiB` in `batch_worker`).
 const CONCURRENT_H2D_BYTES_PER_TICK: f64 = 16.0 * 1024.0 * 1024.0;
 
-/// Physical payload-byte and predicted copy-time ceiling for letting a RAM-resident prefix root
-/// burst H2D on the copy stream in one tick instead of 16 MiB/tick pacing. Bounded by physical
-/// transfer cost (not token count) so dense models and wider KV dtypes stay decode-safe.
+/// Physical payload-byte and predicted copy-time ceiling. It lets a RAM-resident prefix root burst
+/// H2D on the copy stream in one tick instead of 16 MiB/tick pacing. Physical transfer cost (not
+/// token count) bounds it, so dense models and wider KV dtypes stay decode-safe.
 pub(crate) const FAST_RAM_BURST_MAX_BYTES: u64 = 160 * 1024 * 1024;
 const FAST_RAM_BURST_MAX_H2D_MS: f64 = 35.0;
 
@@ -77,22 +76,24 @@ pub const DEFAULT_ADAPTIVE_ITL_TARGET_MS: f64 = 120.0;
 /// Minimum allowed `itl_target_ms` budget (ms).
 const MIN_ITL_TARGET_MS: f64 = 10.0;
 
-/// Reserved scheduling/stream headroom (ms) subtracted alongside active `decode_step_ms`
-/// when converting `itl_target_ms` into a per-tick prefill budget.
+/// Reserved scheduling/stream headroom (ms) subtracted alongside active `decode_step_ms` in the
+/// conversion of `itl_target_ms` into a per-tick prefill budget.
 const ADAPTIVE_ITL_HEADROOM_MS: f64 = 8.0;
 
-/// Minimum prefill time slice (ms) retained when sizing adaptive chunks.
+/// Minimum prefill time slice (ms) retained in the sizing of adaptive chunks.
 const MIN_ADAPTIVE_PREFILL_BUDGET_MS: f64 = 15.0;
 
 /// Lower bound on adaptive chunk size (tokens) so prefill GEMM stays on the 256-token lattice
-/// (preserving 100% greedy parity and prefill throughput) while protecting decode ITL.
+/// while protecting decode ITL. Staying on the lattice preserves 100% greedy parity
+/// and prefill throughput.
 const MIN_ADAPTIVE_CHUNK_TOKENS: usize = 256;
 
 /// Alignment quantum for adaptive prefill chunk widths (tokens).
 const ADAPTIVE_CHUNK_QUANTUM: usize = 64;
 
-/// Hysteresis ratios around `itl_target_ms`: engage tighter chunking when predicted tick ITL
-/// (`decode_step_ms + prefill_ms`) exceeds `1.15x` target; disengage after sustained `< 0.80x`.
+/// Hysteresis ratios around `itl_target_ms`: engage tighter chunking for a predicted tick ITL
+/// (`decode_step_ms + prefill_ms`) that exceeds `1.15x` target. Disengage after sustained
+/// `< 0.80x`.
 const ADAPTIVE_ENGAGE_RATIO: f64 = 1.15;
 const ADAPTIVE_DISENGAGE_RATIO: f64 = 0.80;
 
@@ -129,8 +130,7 @@ const AUTO_QUIET_RECOVERY: Duration = Duration::from_secs(2);
 const AUTO_DISENGAGE_TTFT_RATIO: f64 = 0.70;
 const AUTO_DISENGAGE_TPOT_RATIO: f64 = 0.80;
 
-/// Conservative remaining output-token assumption when a request has no explicit
-/// `max_tokens` cap.
+/// Conservative remaining output-token assumption for a request with no explicit `max_tokens` cap.
 const DEFAULT_EST_OUTPUT_TOKENS: usize = 128;
 
 /// Upper cap on assumed remaining output tokens per active request so a single
@@ -147,8 +147,8 @@ const MIN_MIXED_INFERRED_PREFILL_MS: f64 = 1.0;
 const MIN_MIXED_PREFILL_TOK_PER_S: f64 = 100.0;
 const MAX_MIXED_PREFILL_TOK_PER_S: f64 = 200_000.0;
 
-/// Minimum prefill piece length used to update the throughput EWMA so tiny tail
-/// or launch-bound pieces (e.g. short prefix-hit suffixes) do not distort the bulk prefill rate.
+/// Minimum prefill piece length used to update the throughput EWMA. Tiny tail or dispatch-bound
+/// pieces (e.g. short prefix-hit suffixes) thus do not distort the bulk prefill rate.
 const MIN_EWMA_PREFILL_TOKENS: usize = 128;
 
 /// EWMA smoothing factor for observed prefill throughput.
@@ -198,9 +198,9 @@ pub enum SloMode {
     /// Enforcement mode: full tracking plus always-on HTTP 503 ingress shedding and
     /// queue-head deadline expiration against configured TTFT/TPOT deadlines.
     Enforce = 2,
-    /// Dynamic admission mode (requires explicit TTFT/TPOT contract): starts in
-    /// observing behavior, engages HTTP 503 enforcement only on sustained/severe
-    /// overload, and disengages back to observing after minimum dwell and recovery.
+    /// Dynamic admission mode (requires explicit TTFT/TPOT contract). The mode starts in observing
+    /// behavior, engages HTTP 503 enforcement only on sustained/severe overload, and disengages
+    /// back to observing after minimum dwell and recovery.
     Auto = 3,
 }
 
@@ -263,29 +263,29 @@ impl SloConfig {
         }
     }
 
-    /// True when the tracker actively maintains live reservations and EWMA telemetry
-    /// (`Observe`, `Enforce`, `Auto`, or when adaptive chunking requires throughput estimates).
+    /// True for a tracker that actively maintains live reservations and EWMA telemetry (`Observe`,
+    /// `Enforce`, `Auto`, or adaptive chunking that requires throughput estimates).
     pub fn tracking_enabled(&self) -> bool {
         self.mode != SloMode::Off || self.adaptive_chunk
     }
 
-    /// True when an explicit TTFT or TPOT deadline contract is configured.
+    /// True with an explicit TTFT or TPOT deadline contract configured.
     pub fn has_deadline(&self) -> bool {
         self.ttft_slo_ms.is_some() || self.tpot_slo_ms.is_some()
     }
 
-    /// True when HTTP 503 admission shedding / queue-head expiration may trigger
-    /// (`Enforce` unconditionally, or `Auto` dynamically under sustained overload).
+    /// True for a configuration in which HTTP 503 admission shedding / queue-head expiration may
+    /// trigger (`Enforce` unconditionally, or `Auto` dynamically under sustained overload).
     pub fn admission_enabled(&self) -> bool {
         matches!(self.mode, SloMode::Enforce | SloMode::Auto) && self.has_deadline()
     }
 
-    /// True when any SLO feature (tracking, enforcement, static cap, or adaptive chunking) is on.
+    /// True with any SLO feature (tracking, enforcement, static cap, or adaptive chunking) on.
     pub fn any_enabled(&self) -> bool {
         self.tracking_enabled() || self.prefill_chunk_cap.is_some()
     }
 
-    /// Effective ITL pause target (ms) when adaptive chunking is active.
+    /// Effective ITL pause target (ms) for active adaptive chunking.
     pub fn resolved_itl_target_ms(&self) -> f64 {
         self.itl_target_ms.unwrap_or(DEFAULT_ADAPTIVE_ITL_TARGET_MS)
     }
@@ -384,12 +384,12 @@ impl SloReject {
 pub(crate) struct PrefixCatalogEntry {
     /// Committed prompt prefix token sequence currently resident in the store.
     pub(crate) key: Arc<[u32]>,
-    /// True when the snapshot is pinned (`SaveKind::Root`), false when LRU-evictable.
+    /// True for a pinned snapshot (`SaveKind::Root`), false for an LRU-evictable one.
     pub(crate) pinned: bool,
     /// Optional cache/tier-supplied estimated tier-read latency (ms), providing a
     /// direct integration seam for multi-tier (device / host-RAM / peer / NVMe) stores.
     pub(crate) restore_ms_hint: Option<f64>,
-    /// Snapshot payload bytes to transfer host-to-device when known (`0` falls back to
+    /// Snapshot payload bytes to transfer host-to-device for a known size (`0` falls back to
     /// `restore_ms_hint` or the scalar `ewma_restore_ms`).
     pub(crate) restore_bytes: u64,
 }
@@ -469,7 +469,7 @@ pub(crate) struct PrefixCalibrationReport {
 /// Prefix-aware admission hint resolved for an incoming or queued prompt.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PrefixAdmissionHint {
-    /// Confirmed reusable prompt tokens already covered by a cached prefix (`< prompt_tokens`).
+    /// Verified reusable prompt tokens already covered by a cached prefix (`< prompt_tokens`).
     pub(crate) reused_tokens: usize,
     /// Estimated state-restoration transfer latency in milliseconds (`T_restore`).
     pub(crate) restore_ms: f64,
@@ -512,8 +512,7 @@ impl LiveJobSnapshot {
     }
 }
 
-/// Context passed by the batch scheduler each tick when selecting the effective
-/// prefill chunk budget.
+/// Context the batch scheduler passes each tick to select the effective prefill chunk budget.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PrefillTickContext {
     pub decode_rows: usize,
@@ -528,8 +527,8 @@ pub(crate) struct PrefillTickContext {
 pub struct SloSnapshot {
     /// Active mode: `0` = off, `1` = observe, `2` = enforce, `3` = auto.
     pub mode: u64,
-    /// `1` when HTTP 503 admission enforcement is currently active (`Enforce`, or
-    /// `Auto` while engaged under overload), `0` otherwise.
+    /// `1` for currently active HTTP 503 admission enforcement (`Enforce`, or `Auto` while engaged
+    /// under overload), `0` otherwise.
     pub enforcing_active: u64,
     /// Total `Observing <-> Enforcing` state transitions in `Auto` mode.
     pub auto_transitions: u64,
@@ -537,8 +536,8 @@ pub struct SloSnapshot {
     pub config_generation: u64,
     pub rejected_ingress: u64,
     pub rejected_deadline: u64,
-    /// Requests that would have been shed if `Enforce` were active (populated in
-    /// `Observe` and while `Auto` is in its observing phase).
+    /// Requests that would have been shed under an active `Enforce` mode (populated in `Observe`
+    /// and while `Auto` is in its observing phase).
     pub shadow_would_reject: u64,
     pub pending_prefill_tokens: u64,
     pub in_flight_jobs: u64,
@@ -547,7 +546,7 @@ pub struct SloSnapshot {
     pub est_prefill_tok_per_s: u64,
     /// Estimated decode step latency in tenths of a millisecond (e.g. `198` = `19.8 ms`).
     pub est_decode_step_ms_x10: u64,
-    /// Active adaptive tight chunk width (`0` when normal/unchunked or disabled).
+    /// Active adaptive tight chunk width (`0` for normal/unchunked or disabled chunking).
     pub adaptive_chunk_tokens: u64,
     /// Total adaptive chunk state transitions / retunes.
     pub adaptive_chunk_transitions: u64,
@@ -569,13 +568,13 @@ struct TrackedJob {
     remaining_decode: usize,
     min_remaining_decode: usize,
     decoding: bool,
-    /// True while queued in the submission channel prior to worker dequeue.
-    /// Retained across live config snapshots so queued-in-channel jobs are
-    /// never dropped when active slots saturate `max_seqs`.
+    /// True while queued in the submission channel before worker dequeue. Retained across live
+    /// config snapshots so queued-in-channel jobs are never dropped with active slots at the
+    /// `max_seqs` limit.
     queued: bool,
-    /// True when this job already recorded an ingress SLO breach in `Observe` or
-    /// `Auto::Observing`, preventing queue-head checks on the same job from
-    /// double-counting `shadow_would_reject` or self-tripping `breach_streak`.
+    /// True for a job that already recorded an ingress SLO breach in `Observe`
+    /// or `Auto::Observing`, preventing queue-head tests on the same job from double-counting
+    /// `shadow_would_reject` or self-tripping `breach_streak`.
     ingress_breached: bool,
     /// Estimated prefix state-restoration latency (ms) still pending before prefill.
     /// Cleared to `0.0` once `reconcile_after_restore` or `mark_decoding` runs.
@@ -590,7 +589,8 @@ struct TrackedJob {
     arrived_at: Instant,
     /// Guards `predicted_hit -> actual_miss` so repeated eviction restarts never double-count.
     reconciled_miss_counted: bool,
-    /// Initial KV cell lease reserved by this job against `kv_capacity_cells` (`0` when unset).
+    /// Initial KV cell lease reserved by this job against `kv_capacity_cells` (`0` for an
+    /// unset lease).
     reserved_cells: usize,
 }
 
@@ -680,8 +680,8 @@ impl AutoAdmissionController {
         }
     }
 
-    /// Records an overload breach and returns `true` when enforcement should shed
-    /// this request (`503`), or `false` when still observing mild transient jitter.
+    /// Records an overload breach and returns `true` for a request that enforcement should shed
+    /// (`503`), or `false` while still observing mild transient jitter.
     fn on_breach(&mut self, now: Instant, est_ms: f64, budget_ms: f64) -> bool {
         if let Some(prev) = self.last_breach
             && now.saturating_duration_since(prev) > AUTO_BREACH_WINDOW
@@ -719,7 +719,7 @@ struct SloState {
     ewma_decode_rows: f64,
     /// Per-concurrency-bucket decode-step latency EWMA (ms).
     ewma_decode_by_bucket: [Option<f64>; DECODE_BUCKETS],
-    /// Observed prefix state-restoration latency EWMA (ms) when byte sizes are absent.
+    /// Observed prefix state-restoration latency EWMA (ms) for absent byte sizes.
     ewma_restore_ms: Option<f64>,
     /// Observed solo H2D snapshot transfer throughput EWMA (bytes/ms).
     ewma_h2d_bytes_per_ms: Option<f64>,
@@ -840,14 +840,15 @@ impl SloState {
             .sum()
     }
 
-    /// Resolves confirmed reusable prefix tokens and restoration cost for `prompt`.
+    /// Resolves verified reusable prefix tokens and restoration cost for `prompt`.
     ///
     /// Safeguards:
     /// - Only strict prefixes (`key.len() < prompt.len()`) present in the live catalog match.
     /// - Pinned (`Root`) entries are always eligible.
-    /// - Unpinned (`Lru`) entries are ONLY eligible when `allow_lru` is true (at ingress only
-    ///   when a GPU slot is immediately open, `entries.len() < max_seqs`, or at queue-head right
-    ///   before restore); under queue contention, LRU conservatively falls back to pinned/cold.
+    /// - Unpinned (`Lru`) entries are ONLY eligible for a true `allow_lru`. At ingress, eligibility
+    ///   needs an immediately open GPU slot (`entries.len() < max_seqs`). At queue-head, the
+    ///   entries are eligible right before restore. Under queue contention, LRU conservatively
+    ///   falls back to pinned/cold.
     /// - Unknown/unmatched prompts return `PrefixAdmissionHint::default()` (cold estimator).
     fn match_prefix(
         &self,
@@ -950,9 +951,9 @@ impl SloState {
             .max(100.0)
     }
 
-    /// Estimates decode-step latency (ms) at `active_rows`, preferring the exact
-    /// observed concurrency bucket EWMA when available, else scaling from the
-    /// nearest observed bucket (or global EWMA / conservative warmup).
+    /// Estimates decode-step latency (ms) at `active_rows`. The estimate prefers the exact observed
+    /// concurrency bucket EWMA and, without one, scales from the nearest observed bucket (or global
+    /// EWMA / conservative warmup).
     fn est_decode_step_ms(&self, active_rows: usize) -> f64 {
         let rows = active_rows.max(1);
         let target_bucket = decode_bucket(rows);
@@ -1283,9 +1284,9 @@ impl SloState {
 /// Shared, thread-safe SLO admission, observation, and adaptive chunking tracker
 /// owned by an engine's `Shared` state.
 ///
-/// Uses atomic fast-paths when disabled (zero mutex traffic on `SloMode::Off`) and
-/// short-lived O(N) (`N <= max_seqs + QUEUE_CAPACITY`) CPU-only arithmetic when
-/// active, never touching or synchronizing the GPU.
+/// Uses atomic fast-paths in the disabled state (zero mutex traffic on `SloMode::Off`)
+/// and short-lived O(N) (`N <= max_seqs + QUEUE_CAPACITY`) CPU-only arithmetic in the active state.
+/// The tracker never touches or synchronizes the GPU.
 pub(crate) struct SloTracker {
     tracking_enabled: AtomicBool,
     adaptive_enabled: AtomicBool,
@@ -1342,18 +1343,17 @@ impl SloTracker {
         self.publish_atomics(&config, false);
     }
 
-    /// Lock-free check for whether adaptive prefill chunking is currently enabled.
+    /// Lock-free test for whether adaptive prefill chunking is currently enabled.
     pub(crate) fn adaptive_enabled(&self) -> bool {
         self.adaptive_enabled.load(Ordering::Acquire)
     }
 
-    /// Configures SLO parameters before startup (or when idle).
+    /// Configures SLO parameters before startup (or with the engine idle).
     ///
-    /// Bumps the configuration generation and clears any entries from prior
-    /// generations so stale reservations become harmless no-ops. When the engine
-    /// has live or queued jobs, prefer [`Self::stage_live_config`] + worker
-    /// [`Self::apply_pending_config`] so live slots are snapshotted consistently
-    /// before enforcing a new policy.
+    /// Bumps the configuration generation and clears any entries from prior generations so stale
+    /// reservations become harmless no-ops. For an engine with live or queued jobs, prefer
+    /// [`Self::stage_live_config`] + worker [`Self::apply_pending_config`] so live slots are
+    /// snapshotted consistently before enforcing a new policy.
     #[cfg(test)]
     pub(crate) fn configure(&self, config: SloConfig) {
         let mut state = self.lock();
@@ -1363,9 +1363,9 @@ impl SloTracker {
     /// Stages a live configuration change to be reconciled atomically on the worker's
     /// next tick with a consistent snapshot of all live slots and waiting jobs.
     ///
-    /// Evaluates `state.entries.is_empty() && is_idle()` **while holding `SloState`'s
-    /// mutex** so concurrent submissions cannot slip between the idle check and
-    /// `apply_idle_locked`. Returns `(applied_immediately, inspect)` atomically.
+    /// Evaluates `state.entries.is_empty() && is_idle()` **while holding `SloState`'s mutex**
+    /// so concurrent submissions cannot slip between the idle test and `apply_idle_locked`. Returns
+    /// `(applied_immediately, inspect)` atomically.
     pub(crate) fn stage_live_config(
         &self,
         config: SloConfig,
@@ -1384,9 +1384,9 @@ impl SloTracker {
         (immediate, inspect)
     }
 
-    /// Atomically transforms the current effective SLO config (`pending_config` if
-    /// staged, else active `config`) under `SloState`'s mutex, validates it, and
-    /// applies immediately (`true`) when idle or stages (`false`) when busy.
+    /// Atomically transforms the current effective SLO config (`pending_config` for a staged
+    /// change, else the active `config`) under `SloState`'s mutex, and validates it. It applies
+    /// immediately (`true`) for an idle engine, or stages (`false`) for a busy one.
     pub(crate) fn update_live_config<F>(
         &self,
         is_idle: impl FnOnce() -> bool,
@@ -1411,7 +1411,7 @@ impl SloTracker {
         Ok((next, immediate, inspect))
     }
 
-    /// Lock-free check for whether a staged live config awaits worker reconciliation.
+    /// Lock-free test for whether a staged live config awaits worker reconciliation.
     pub(crate) fn has_pending_config(&self) -> bool {
         self.pending_reconcile.load(Ordering::Acquire)
     }
@@ -1510,9 +1510,9 @@ impl SloTracker {
         reserves
     }
 
-    /// Binds a dequeued job's reservation to the worker's live set (`queued = false`),
-    /// upgrading any retained queued entry to the current generation or registering
-    /// a fresh entry if the job was queued while tracking was off or cleared.
+    /// Binds a dequeued job's reservation to the worker's live set (`queued = false`). It upgrades
+    /// any retained queued entry to the current generation. For a job queued while tracking was off
+    /// or cleared, it registers a fresh entry.
     pub(crate) fn bind_dequeued_reserve(
         &self,
         reserve: &mut PrefillReserve,
@@ -1583,14 +1583,14 @@ impl SloTracker {
         self.lock().kv_capacity_cells = cells.filter(|&c| c > 0);
     }
 
-    /// Fast lock-free check for whether SLO tracking is active.
+    /// Fast lock-free test for whether SLO tracking is active.
     pub(crate) fn is_tracking_enabled(&self) -> bool {
         self.tracking_enabled.load(Ordering::Acquire)
     }
 
     /// Publishes the executor's current live prefix catalog and LRU capacity so ingress
-    /// and queue-head SLO checks discount only confirmed reusable prefixes.
-    /// Lock-free no-op when SLO tracking is disabled.
+    /// and queue-head SLO tests discount only verified reusable prefixes. Lock-free no-op for
+    /// disabled SLO tracking.
     pub(crate) fn sync_prefix_catalog(&self, catalog: Vec<PrefixCatalogEntry>, lru_cap: usize) {
         if !self.tracking_enabled.load(Ordering::Acquire) {
             return;
@@ -1618,10 +1618,10 @@ impl SloTracker {
         state.prefix_lru_cap = lru_cap;
     }
 
-    /// Returns true only when a RAM-resident prefix restore of `restored` tokens has a confirmed
-    /// physical payload size `<= FAST_RAM_BURST_MAX_BYTES` (`160 MiB`) and predicted solo H2D
-    /// copy time `<= 35 ms`, allowing one-tick copy-stream burst instead of `16 MiB/tick` pacing.
-    /// Disk-sourced, large, or unknown-size restores always stay decode-paced.
+    /// Returns true only for a RAM-resident prefix restore of `restored` tokens with a verified
+    /// physical payload size `<= FAST_RAM_BURST_MAX_BYTES` (`160 MiB`) and predicted solo H2D copy
+    /// time `<= 35 ms`. Such a restore allows one-tick copy-stream burst instead of `16 MiB/tick`
+    /// pacing. Disk-sourced, large, or unknown-size restores always stay decode-paced.
     pub(crate) fn allows_fast_ram_burst(
         &self,
         prompt: &[u32],
@@ -1662,7 +1662,8 @@ impl SloTracker {
         }
     }
 
-    /// Formats a one-line predicted-vs-actual TTFT calibration summary if any calibrated jobs ran.
+    /// For the calibrated jobs that ran, formats a one-line predicted-vs-actual TTFT
+    /// calibration summary.
     pub(crate) fn prefix_calibration_line(&self) -> Option<String> {
         if !self.tracking_enabled.load(Ordering::Acquire) {
             return None;
@@ -1685,7 +1686,7 @@ impl SloTracker {
         self.record_prefix_restore_sample_bytes(reused_tokens, 0, elapsed, false);
     }
 
-    /// Updates prefix restoration latency and, when `bytes > 0` on a solo (unpaced) H2D transfer,
+    /// Updates prefix restoration latency and, for `bytes > 0` on a solo (unpaced) H2D transfer,
     /// calibrates the byte-proportional H2D throughput EWMA (bytes/ms).
     pub(crate) fn record_prefix_restore_sample_bytes(
         &self,
@@ -1726,13 +1727,13 @@ impl SloTracker {
 
     /// Selects the effective prefill chunk cap for the current batch tick.
     ///
-    /// - Lock-free `None` when both static cap and adaptive chunking are off.
-    /// - Always `None` when `ctx.decode_rows == 0` (zero solo TTFT penalty), while
-    ///   still advancing disengage hysteresis when adaptive chunking is enabled.
-    /// - When `ctx.decode_rows > 0` and adaptive chunking is enabled:
-    ///   computes a time-budgeted chunk width from EWMA prefill throughput, applies
-    ///   engage/disengage hysteresis + minimum dwell time, and relaxes the cap if
-    ///   tightening would push the earliest admitted cold slot past `ttft_slo_ms`.
+    /// - Lock-free `None` with both static cap and adaptive chunking off.
+    /// - Always `None` for `ctx.decode_rows == 0` (zero solo TTFT penalty), with disengage
+    ///   hysteresis still advanced for enabled adaptive chunking.
+    /// - For `ctx.decode_rows > 0` with adaptive chunking enabled: computes a time-budgeted chunk
+    ///   width from EWMA prefill throughput and applies engage/disengage hysteresis + minimum dwell
+    ///   time. It also relaxes the cap for a tightening that would push the earliest admitted cold
+    ///   slot past the `ttft_slo_ms` deadline.
     pub(crate) fn effective_prefill_chunk_cap(&self, ctx: PrefillTickContext) -> Option<usize> {
         let adaptive_on = self.adaptive_enabled.load(Ordering::Acquire);
         let static_cap = self.prefill_chunk_cap();
@@ -1867,16 +1868,16 @@ impl SloTracker {
         }
     }
 
-    /// Evaluates ingress admission for a newly arriving request and, if tracking is
-    /// active, returns an RAII [`PrefillReserve`] bound to the current generation.
+    /// Evaluates ingress admission for a newly arriving request and, for active tracking, returns
+    /// an RAII [`PrefillReserve`] bound to the current generation.
     ///
     /// - `SloMode::Off`: lock-free no-op returning an inert reservation.
-    /// - `SloMode::Observe`: records reservation and increments shadow would-reject
-    ///   counters if deadlines would be violated, but ALWAYS returns `Ok(...)`.
-    /// - `SloMode::Enforce`: rejects with `Err(SloReject)` if deadlines are violated.
-    /// - `SloMode::Auto`: starts in observing behavior, engages HTTP 503 enforcement
-    ///   only on sustained or severe overload, and automatically disengages after
-    ///   minimum dwell and load recovery.
+    /// - `SloMode::Observe`: records reservation and increments shadow would-reject counters
+    ///   for deadlines that would be violated, but ALWAYS returns `Ok(...)`.
+    /// - `SloMode::Enforce`: rejects with `Err(SloReject)` for violated deadlines.
+    /// - `SloMode::Auto`: starts in observing behavior, engages HTTP 503 enforcement only on
+    ///   sustained or severe overload, and automatically disengages after minimum dwell
+    ///   and load recovery.
     #[cfg(test)]
     pub(crate) fn try_admit(
         &self,
@@ -1886,9 +1887,9 @@ impl SloTracker {
         self.try_admit_for_prompt(None, prompt_tokens, max_output_tokens)
     }
 
-    /// Prefix-aware ingress admission: when `prompt` is `Some(tokens)` (caller marked a
-    /// prefix boundary), discounts confirmed reusable cached prefix tokens and includes
-    /// estimated restoration latency `T_restore` in the TTFT estimate and reservation.
+    /// Prefix-aware ingress admission. With `prompt` as `Some(tokens)` (caller marked a prefix
+    /// boundary), it discounts verified reusable cached prefix tokens. In that case, it also
+    /// includes estimated restoration latency `T_restore` in the TTFT estimate and reservation.
     pub(crate) fn try_admit_for_prompt(
         &self,
         prompt: Option<&[u32]>,
@@ -2001,15 +2002,14 @@ impl SloTracker {
         })
     }
 
-    /// Queue-head deadline check run immediately before GPU admission (`admit()`).
+    /// Queue-head deadline test run immediately before GPU admission (`admit()`).
     ///
     /// - `Off`: lock-free `None`.
-    /// - `Observe`: increments `shadow_would_reject` (when `count_shadow` is true,
-    ///   avoiding double-counting retried `Waiting` jobs) if deadline already missed,
-    ///   returns `None`.
+    /// - `Observe`: increments `shadow_would_reject` (for a true `count_shadow`, avoiding
+    ///   double-counting retried `Waiting` jobs) for an already missed deadline, returns `None`.
     /// - `Enforce`: increments `rejected_deadline` and returns `Some(SloReject)`.
-    /// - `Auto`: records breach hysteresis and returns `Some(SloReject)` once
-    ///   enforcement is engaged; otherwise increments `shadow_would_reject`.
+    /// - `Auto`: records breach hysteresis and returns `Some(SloReject)` as soon as enforcement is
+    ///   engaged. Otherwise it increments `shadow_would_reject`.
     #[cfg(test)]
     pub(crate) fn check_queue_deadline(
         &self,
@@ -2345,9 +2345,9 @@ impl SloTracker {
 
 /// RAII reservation held by every tracked job from ingress until exit.
 ///
-/// Bound to the `config_gen` active when created: if a live configuration reload
-/// bumps `config_gen` and reconciles live jobs, dropping an old-generation guard
-/// is an explicit no-op and can never underflow or corrupt the new generation.
+/// Bound to the `config_gen` value active at creation. After a live configuration reload bumps
+/// `config_gen` and reconciles live jobs, dropping an old-generation guard is an explicit no-op.
+/// Such a drop can never underflow or corrupt the new generation.
 pub(crate) struct PrefillReserve {
     inner: Option<Arc<Mutex<SloState>>>,
     generation: u64,
@@ -2423,10 +2423,10 @@ impl PrefillReserve {
         }
     }
 
-    /// Reconciles this reservation after prefix restoration completes (or misses):
-    /// enforces the exact invariant `remaining_prefill = prompt_len - actual_reused`,
-    /// clears `remaining_restore_ms`, and counts `predicted_hit -> actual_miss` at most once
-    /// (idempotent across repeated eviction restarts and partial-prefix matches).
+    /// Reconciles this reservation after prefix restoration completes (or misses). It enforces the
+    /// exact invariant `remaining_prefill = prompt_len - actual_reused`, clears
+    /// `remaining_restore_ms`, and counts `predicted_hit -> actual_miss` at most once (idempotent
+    /// across repeated eviction restarts and partial-prefix matches).
     pub(crate) fn reconcile_after_restore(&mut self, prompt_len: usize, actual_reused: usize) {
         let Some(inner) = &self.inner else {
             return;

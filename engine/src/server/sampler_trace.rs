@@ -1,26 +1,21 @@
 //! The per-request sampler-trace ring, its wire packet, and the read route.
 //!
-//! Contract: capture is opt-in twice — the process setting `sample_trace`
-//! permits it, and a request arms it with the `x-sample-trace` request-BODY
-//! property (boolean, default false; not an HTTP header) before
-//! generation begins; nothing is recorded retroactively. Buffers register in
-//! the ring at submit with their reply's metadata, so in-progress captures
-//! count against the global budget. The ring keeps the last
-//! [`MAX_RETAINED_REPLIES`] replies under [`GLOBAL_POSITION_BUDGET`] positions
-//! (drop-oldest; a flooded ring may drop a running request's trace, and the
-//! route then reports not retained).
+//! Contract: capture is opt-in twice. The process setting `sample_trace` permits it. A request
+//! arms it with the `x-sample-trace` request-BODY property (boolean, default false, not an HTTP
+//! header) before generation begins. Nothing is recorded retroactively. Buffers register in the
+//! ring at submit with their reply's metadata, so in-progress captures count against the global
+//! budget. The ring keeps the last [`MAX_RETAINED_REPLIES`] replies under
+//! [`GLOBAL_POSITION_BUDGET`] positions (drop-oldest). A flooded ring may drop a running request's
+//! trace, and the route then reports not retained.
 //!
-//! Packet v2 carries, per position, the token id, rank, kept count,
-//! greedy flag, probabilities, and the reply's own generated piece text
-//! with its raw-text byte offset — reasoning and tool-call text included,
-//! since that is what the model emitted. The prompt is never copied.
-//! Every trace entry is bound to the authenticated [`TenantId`] that created
-//! it via a per-ring keyed scope digest: one tenant can never read another
-//! tenant's trace by guessing a sequential reply id (mismatched tenants
-//! receive 404). Single-key deployments authenticate under the default tenant
-//! with zero configuration change. The position budgets bound memory by the
-//! serialized worst case: a test-verified byte bound per position times the
-//! position counts.
+//! Packet v2 carries, per position, the token id, rank, kept count, greedy flag, probabilities,
+//! and the reply's own generated piece text. The piece text comes with its raw-text byte offset.
+//! Reasoning and tool-call text is included, since that is what the model emitted. The prompt is
+//! never copied. Every trace entry is bound to the authenticated [`TenantId`] that created it via a
+//! per-ring keyed scope digest. One tenant can never read another tenant's trace by guessing a
+//! sequential reply id (mismatched tenants receive 404). Single-key deployments authenticate under
+//! the default tenant with zero configuration change. The position budgets bound memory by the
+//! serialized worst case: a test-verified byte bound per position times the position counts.
 
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher};
@@ -53,8 +48,8 @@ const MAX_RETAINED_REPLIES: usize = 4;
 /// [`MAX_RETAINED_REPLIES`] full requests.
 const GLOBAL_POSITION_BUDGET: usize = MAX_RETAINED_REPLIES * PER_REQUEST_POSITION_LIMIT;
 
-/// What the packet needs about a reply besides its positions. Registered at
-/// submit, when the reply head and the resolved settings are at hand.
+/// What the packet needs about a reply besides its positions. Registered at submit, with the reply
+/// head and the resolved settings at hand.
 #[derive(Clone)]
 pub(crate) struct TraceMeta {
     pub(crate) model: String,
@@ -92,18 +87,16 @@ fn scope_digest(nonce: &[u8; 32], tenant: &TenantId, reply_id: &str) -> [u8; 32]
     hasher.finalize().into()
 }
 
-/// Replays the decode batches of one traced reply through an incremental
-/// decoder over the same tokenizer the engine used, attaching each token's
-/// piece and its byte offset in the raw generated text to the sampler's
-/// recorded position. The GUI maps raw offsets into the reply's fields by
-/// replaying the piece stream it already receives; the packet never guesses
-/// that mapping. Alignment is write-only telemetry: a disagreement latches
-/// `alignment_error` on the buffer and stops the feed — the reply itself is
-/// unaffected.
+/// Replays the decode batches of one traced reply through an incremental decoder over the same
+/// tokenizer the engine used. It attaches each token's piece and its byte offset in the raw
+/// generated text to the sampler's recorded position. The GUI maps raw offsets into the reply's
+/// fields by replaying the piece stream it already receives. The packet never guesses that mapping.
+/// Alignment is write-only telemetry: a disagreement latches `alignment_error` on the buffer
+/// and stops the feed — the reply itself is unaffected.
 pub(crate) struct TraceAligner {
     buffer: CaptureHandle,
     decoder: IncrementalDecoder,
-    /// Set once the feed stopped; further batches are ignored.
+    /// Set after the feed stopped. Further batches are ignored.
     stopped: bool,
 }
 
@@ -229,7 +222,8 @@ impl SamplerTraceRing {
         }
     }
 
-    /// The capture buffer and metadata of one reply id, when still retained and owned by `tenant`.
+    /// The capture buffer and metadata of one reply id, for a reply still retained and owned
+    /// by `tenant`.
     pub(crate) fn get(&self, id: &str, tenant: &TenantId) -> Option<(TraceMeta, CaptureHandle)> {
         let expected = scope_digest(&self.nonce, tenant, id);
         let entries = self
@@ -266,9 +260,9 @@ pub(crate) struct TraceQuery {
     id: Option<String>,
 }
 
-/// The trace packet of one reply: version 1, ids and probabilities only.
-/// Piece alignment (offset-based text mapping) is a later packet revision;
-/// this version stays joinable on `token_id`.
+/// The trace packet of one reply: version 1, ids and probabilities only. Piece alignment
+/// (offset-based text mapping) is a later packet revision. This version stays joinable
+/// on `token_id`.
 fn packet(reply_id: &str, meta: &TraceMeta, buffer: &CaptureBuffer) -> Value {
     let positions: Vec<Value> = buffer
         .positions

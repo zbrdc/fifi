@@ -1,10 +1,11 @@
 //! Bounded per-engine exact-response cache for deterministic chat completions.
 //!
-//! Opt-in via `FIFI_CHAT_RESPONSE_CACHE=1` (default off). A cached response is returned only
-//! for the same engine entry, tenant, and exact request body, after the request resolved to a
-//! greedy sampler and the engine produced a normal non-streaming completion without tool calls.
-//! The cached JSON is re-issued with a fresh completion id and timestamp, preserving the
-//! wire contract while avoiding repeated prompt prefill and decode for repeated workloads.
+//! Opt-in via `FIFI_CHAT_RESPONSE_CACHE=1` (default off). A cached response is returned only for
+//! the same engine entry, tenant, and exact request body. The cache stores a response only after
+//! the request resolved to a greedy sampler and the engine produced a normal non-streaming
+//! completion without tool calls. The cached JSON is re-issued with a fresh completion id
+//! and timestamp. This preserves the wire contract and avoids repeated prompt prefill and decode
+//! for repeated workloads.
 
 use super::auth::TenantId;
 use super::budget::BudgetPlan;
@@ -27,14 +28,14 @@ thread_local! {
     static TEST_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Test-only switch for route tests; the crate denies unsafe env mutation.
+/// Test-only switch for route tests. The crate denies unsafe env mutation.
 #[cfg(test)]
 pub(crate) fn set_test_enabled(enabled: bool) {
     TEST_ENABLED.with(|flag| flag.set(enabled));
 }
 
 /// Whether the chat response cache is explicitly enabled. Unset or any non-affirmative value is
-/// off; `0`/`false`/`off`/`no` keeps it off and is the rollback value.
+/// off. `0`/`false`/`off`/`no` keeps it off and is the rollback value.
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]
     if TEST_ENABLED.with(std::cell::Cell::get) {
@@ -110,8 +111,8 @@ pub(crate) fn eligible_input(input: &ChatInput) -> bool {
     !input.stream && !input.sample_trace && input.session.is_none()
 }
 
-/// Whether a serialized completion is cacheable: every choice must have no tool calls, whose ids
-/// derive from the original completion id and cannot be replayed verbatim.
+/// Whether a serialized completion is cacheable: every choice must have no tool calls. The ids of
+/// tool calls derive from the original completion id and cannot be replayed verbatim.
 pub(crate) fn cacheable(body: &Value) -> bool {
     body["choices"].as_array().is_some_and(|choices| {
         !choices.is_empty()

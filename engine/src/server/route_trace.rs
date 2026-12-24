@@ -1,17 +1,16 @@
 //! The engine-wide routing-trace packet and its read route.
 //!
-//! Contract: the stage is opt-in at process level only (`Q36_ROUTE_STAGE=1`, read by the CUDA
-//! decode step, which then D2D-stages every plain-MoE layer's router picks and reads them back
-//! once per token). There is no per-request arming, unlike the sampler trace: the staging copies
-//! run on every decode step of every session when the flag is on, so per-request gating would
-//! not change what the device does — the endpoint reports the shared last-16-step ring, and the
-//! GUI treats it as a live aggregate view, not a per-reply record. A step's picks are not
-//! correlated to a reply id; the reply correlation of the sampler trace is a different packet.
+//! Contract: the stage is opt-in at process level only. The CUDA decode step reads
+//! `Q36_ROUTE_STAGE=1`. With the flag on, the step D2D-stages every plain-MoE layer's router picks
+//! and reads them back once per token. There is no per-request arming, unlike the sampler trace.
+//! With the flag on, the staging copies run on every decode step of every session. Thus per-request
+//! gating would not change what the device does. The endpoint reports the shared last-16-step ring,
+//! and the GUI treats it as a live aggregate view, not a per-reply record. A step's picks are not
+//! correlated to a reply id. The reply correlation of the sampler trace is a different packet.
 //!
-//! The route is a contract route, exactly like `/v1/recent-requests` and
-//! `/v1/sampler-trace`, and carries the process API key. When the
-//! flag is off the route answers 404 with the enabling hint, never an empty packet, so the GUI
-//! cannot mistake "off" for "no activity".
+//! The route is a contract route, exactly like `/v1/recent-requests` and `/v1/sampler-trace`,
+//! and carries the process API key. With the flag off, the route answers 404 with the enabling
+//! hint, never an empty packet. Thus the GUI cannot mistake "off" for "no activity".
 
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -21,10 +20,10 @@ use super::error::ServerError;
 use crate::family::qwen::qwen36::route_capture::LayerPicks;
 use crate::family::qwen::qwen36::route_stage;
 
-/// The wire packet: version, the ring's step capacity, and the retained steps oldest-first,
-/// each with one layer entry per MoE layer in launch order (ids as u16: expert indices of the
-/// supported models are far below 65536, and the router-fault `-1` serializes as 65535;
-/// weights and the shared gate as f32).
+/// The wire packet: version, the ring's step capacity, and the retained steps oldest-first, each
+/// with one layer entry per MoE layer in launch order. The ids of each entry are u16: the expert
+/// indices of the supported models are far below 65536, and the router-fault `-1` serializes
+/// as 65535. The weights and the shared gate are f32.
 fn packet(steps: &[(u32, Vec<LayerPicks>)], facts: Option<(usize, usize, usize)>) -> Value {
     json!({
         "packet": 1,
@@ -43,8 +42,8 @@ fn packet(steps: &[(u32, Vec<LayerPicks>)], facts: Option<(usize, usize, usize)>
     })
 }
 
-/// `GET /v1/route-trace`: the routing stage's ring. 404 with the enabling hint when the stage
-/// is off; `no-store` because the ring moves with every decode step.
+/// `GET /v1/route-trace`: the routing stage's ring. With the stage off, the route answers 404 with
+/// the enabling hint. The route sets `no-store` because the ring moves with every decode step.
 pub(crate) async fn get_route_trace() -> Result<Response, ServerError> {
     let flag = std::env::var(route_stage::VAR).ok();
     if !route_stage::enabled(flag.as_deref()) {

@@ -17,8 +17,8 @@
 //! `backend_error`, `server.md` "Native failure is process-scoped"), because `EngError` has no
 //! `Overloaded` variant for an event and a failed engine does not recover by retry.
 //!
-//! Disconnect: `JobHandle` cancels its job when it drops. A queued job whose owner has gone
-//! never reaches the executor.
+//! Disconnect: the drop of a `JobHandle` cancels its job. A queued job whose owner has gone never
+//! reaches the executor.
 //!
 //! Stop: `Engine::shutdown` cancels the running job and every queued job and does not wait for
 //! other `EngineHandle` clones to drop (`scheduler.md`: a stopped engine cancels its jobs).
@@ -78,23 +78,21 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The state that the engine thread, its handles, and `shutdown` share.
-/// Whether retrying can succeed, as far as the recording site knows.
-/// `AfterCorrection`: the cause sits in files, configuration, or free
-/// resources, so fixing it and starting again is the retry (this build
-/// has no in-place engine restart). `Unknown`: no evidence either way;
-/// never presented as safely retryable.
+/// The state that the engine thread, its handles, and `shutdown` share. Whether retrying can
+/// succeed, as far as the recording site knows. `AfterCorrection`: the cause sits in files,
+/// configuration, or free resources, so fixing it and starting again is the retry (this build
+/// has no in-place engine restart). `Unknown`: no evidence either way, never presented as
+/// safely retryable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RetryClass {
     AfterCorrection,
     Unknown,
 }
 
-/// The structured form of the first recorded engine failure. `message`
-/// keeps the exact historical cause text (logs and shutdown reports are
-/// unchanged); `code` is the one vocabulary shared with HTTP errors
-/// (`EngError::code`, plus `internal_error` for panics and broken
-/// executor invariants, which no `EngError` describes).
+/// The structured form of the first recorded engine failure. `message` keeps the exact historical
+/// cause text (logs and shutdown reports are unchanged). `code` is the one vocabulary shared with
+/// HTTP errors (`EngError::code`, plus `internal_error` for panics and broken executor invariants,
+/// which no `EngError` describes).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EngineFailure {
     pub(crate) code: &'static str,
@@ -152,7 +150,7 @@ struct Shared {
     /// percentages, no invented sequence.
     load_stage: Mutex<Option<&'static str>>,
     /// What the built executor serves without because device memory was short at load
-    /// (`ExecutorOps::residency_degradation`); `None` on the planned resident path.
+    /// (`ExecutorOps::residency_degradation`). `None` on the planned resident path.
     degradation: Mutex<Option<String>>,
     mlx_execution: OnceLock<LoadedMlxExecution>,
     expert_placement: OnceLock<ExpertPlacement>,
@@ -161,17 +159,17 @@ struct Shared {
     kv_dtype: OnceLock<String>,
     kv_transform: OnceLock<crate::family::kv_format::KvTransformMeta>,
     /// The resolved KV plane pair and attached transform, published by the start before it
-    /// announces readiness so the served record and the ready line report the same identity.
+    /// announces readiness. Thus the served record and the ready line report the same identity.
     kv_identity: OnceLock<(
         crate::family::kv_format::KvPlanePair,
         crate::family::kv_format::KvTransformMeta,
     )>,
-    /// The identity of this started engine, named once by the server when it builds the entry
+    /// The identity of this started engine, named once by the server during the build of the entry
     /// (`EngineHandle::name_instance`). `None` for an engine no server named.
     instance: OnceLock<EngineInstance>,
-    /// Serializes naming the engine instance with installing the accounting slot. The server
-    /// names the engine as soon as the starter returns while the worker installs the slot after
-    /// a slow load, so both orders must bind the slot deterministically.
+    /// Serializes naming the engine instance with installing the accounting slot. The server names
+    /// the engine as soon as the starter returns. The worker installs the slot after a slow load.
+    /// Thus both orders must bind the slot deterministically.
     identity_binding: Mutex<()>,
     effective: OnceLock<Vec<crate::capability::effective::EffectiveSetting>>,
     /// Set by `shutdown`. The worker cancels every job that it has not finished.
@@ -180,19 +178,19 @@ struct Shared {
     running: Mutex<Option<Arc<AtomicBool>>>,
     /// Opt-in window jobs only. The legacy single-slot path never registers here.
     active: Mutex<Vec<ActiveJob>>,
-    /// Jobs being submitted or waiting to be dequeued. In-progress submissions
-    /// are included conservatively, even if the channel later refuses them.
+    /// Jobs being submitted or waiting to be dequeued. In-progress submissions are included
+    /// conservatively, also those that the channel later refuses.
     queued: AtomicUsize,
-    /// Set once the built executor reports a prefix store of no roots and no entries: a prompt
-    /// boundary sent to such an engine can neither be saved nor restored.
+    /// Set as soon as the built executor reports a prefix store of no roots and no entries. A
+    /// prompt boundary sent to such an engine can neither be saved nor restored.
     no_prefix_store: AtomicBool,
     /// Set once the built executor has reported whether it enforces output constraints. Until
     /// then the answer is the conservative one: a constrained request is refused.
     constraints_published: AtomicBool,
     /// Whether the built executor enforces output constraints
-    /// (`ExecutorOps::enforces_output_constraints`); read only after `constraints_published`.
+    /// (`ExecutorOps::enforces_output_constraints`). Read only after `constraints_published`.
     enforces_constraints: AtomicBool,
-    /// Whether the built executor implements `ExecutorOps::score`; published once at load.
+    /// Whether the built executor implements `ExecutorOps::score`. Published once at load.
     supports_score: AtomicBool,
     /// What the batch worker's ticks and session pool did, as counters a reader snapshots.
     ticks: batch_worker::TickCounters,
@@ -200,9 +198,10 @@ struct Shared {
     admission: crate::sched::admission::AdmissionCounters,
     /// Opt-in SLO admission predictor, queue-head deadline checker, and prefill chunk cap.
     slo: crate::sched::slo::SloTracker,
-    /// Opt-in dormant KV recall telemetry snapshot (`None` when dormant recall is inactive).
+    /// Opt-in dormant KV recall telemetry snapshot (`None` for inactive dormant recall).
     dormant: Mutex<Option<crate::sched::job::DormantReport>>,
-    /// Opt-in routed-MoE working-set heat and shadow eviction snapshot (`None` when off).
+    /// Opt-in routed-MoE working-set heat and shadow eviction snapshot (`None` for a
+    /// disabled opt-in).
     moe_heat: Mutex<Option<crate::family::mem::moe_heat::MoeHeatReport>>,
     moe_evict: Mutex<Option<crate::family::mem::moe_evict::MoeEvictReport>>,
     /// Optional telemetry for idle-session parking and semantic GDN anchors.
@@ -213,7 +212,7 @@ struct Shared {
     has_session_capacity: AtomicBool,
     /// Total KV cells in the executor's shared pool.
     total_kv_cells: AtomicUsize,
-    /// Maximum KV cells a single session can obtain on the device.
+    /// Maximum KV cells a single session can get on the device.
     max_session_cells: AtomicUsize,
     /// In-flight cold-prefix coalescing policy (`FIFI_HONEYCOMB_COALESCE`) plus whether a test
     /// explicitly pinned the value via `set_coalesce_config`.
@@ -268,9 +267,9 @@ impl Shared {
     }
 
     /// Install the execution owner's accounting publication point and bind it to the engine
-    /// identity when naming already ran. The identity-binding lock closes the race with
-    /// [`Self::bind_accounting_identity`] on the naming path, which may run either before or
-    /// after a slow load installs the slot.
+    /// identity for an engine already named. The identity-binding lock closes the race with
+    /// [`Self::bind_accounting_identity`] on the naming path, which may run either before or after
+    /// a slow load installs the slot.
     fn install_accounting_slot(&self, slot: crate::family::mem::accounting_report::AccountingSlot) {
         let _binding = lock(&self.identity_binding);
         let _ = self.accounting.set(slot);
@@ -367,7 +366,7 @@ impl Shared {
         EngineState::from_u8(self.state.load(Ordering::SeqCst))
     }
 
-    /// Withdraws the load-time scoring advertisement when the batch worker takes over: that
+    /// Withdraws the load-time scoring advertisement for the takeover by the batch worker: that
     /// worker has no `ExecutorOps::score` dispatch and refuses every scoring job.
     #[cfg(test)]
     pub(super) fn withdraw_score_capability(&self) {
@@ -444,8 +443,8 @@ impl Drop for QueueTicket {
 #[allow(clippy::large_enum_variant)]
 enum Message {
     Job(Job, QueueTicket, crate::sched::slo::PrefillReserve),
-    /// Non-blocking wake signal sent when a live SLO config change is staged so
-    /// an idle/just-finishing worker never strands `pending_config` in `recv()`.
+    /// Non-blocking wake signal sent with a staged live SLO config change, so an
+    /// idle/just-finishing worker never strands `pending_config` in `recv()`.
     ReconcileSlo,
     /// Ends the loop after the jobs ahead of it. `shutdown` sends it so that the thread stops
     /// while other handles are still alive.
@@ -476,15 +475,15 @@ impl EngineHandle {
     }
 
     /// Whether the engine keeps a prefix store a prompt boundary can use. True until a built
-    /// executor reports a store of no roots and no entries (a tiered Qwen3.6 start, for one):
-    /// the chat handler then marks no boundary, exactly as when the config turns the flag off.
+    /// executor reports a store of no roots and no entries (a tiered Qwen3.6 start, for one). The
+    /// chat handler then marks no boundary, exactly as for a config that turns the flag off.
     pub(crate) fn keeps_prefix_store(&self) -> bool {
         !self.shared.no_prefix_store.load(Ordering::SeqCst)
     }
 
-    /// Whether this engine enforces a request's output constraint. `false` while the engine
-    /// loads, and for an executor that does not draw through the sampler: a constrained request
-    /// is refused there rather than answered without the constraint.
+    /// Whether this engine enforces a request's output constraint. `false` while the engine loads,
+    /// and for an executor that does not draw through the sampler. A constrained request is refused
+    /// there rather than answered without the constraint.
     pub(crate) fn enforces_output_constraints(&self) -> bool {
         self.shared.constraints_published.load(Ordering::SeqCst)
             && self.shared.enforces_constraints.load(Ordering::SeqCst)
@@ -496,10 +495,11 @@ impl EngineHandle {
         matches!(self.state(), EngineState::Ready | EngineState::Busy)
             && self.shared.supports_score.load(Ordering::SeqCst)
     }
-    /// What the built executor has reported about output constraints: `None` until it has reported,
-    /// `Some(false)` only when a loaded executor affirmatively says it does not enforce them. A
-    /// constrained request is refused with `400` only for `Some(false)`; while the engine loads the
-    /// request is left to `submit()`, which answers with the loading outcome rather than a refusal.
+    /// What the built executor has reported about output constraints. `None` until it has
+    /// reported. `Some(false)` only for a loaded executor that affirmatively says it does not
+    /// enforce them. A constrained request is refused with `400` only for `Some(false)`. While the
+    /// engine loads, the request is left to `submit()`, which answers with the loading outcome
+    /// rather than a refusal.
     pub(crate) fn published_output_constraints(&self) -> Option<bool> {
         self.shared
             .constraints_published
@@ -564,8 +564,8 @@ impl EngineHandle {
         self.shared.kv_identity.get().copied()
     }
 
-    /// Name this engine's instance: the configured id and a runtime identity unique to this
-    /// start. The first call mints it; a later call returns the same record.
+    /// Name this engine's instance: the configured id and a runtime identity unique to this start.
+    /// The first call mints it. A later call returns the same record.
     pub(crate) fn name_instance(&self, configured_id: &str) -> EngineInstance {
         let instance = self
             .shared
@@ -597,7 +597,7 @@ impl EngineHandle {
         self.shared.accounting.get().cloned()
     }
 
-    /// This engine's instance identity, when it was named and `FIFI_ENGINE_IDENTITY` is on.
+    /// This engine's instance identity, for a named engine with `FIFI_ENGINE_IDENTITY` on.
     pub(crate) fn instance(&self) -> Option<&EngineInstance> {
         crate::family::engine_identity::EngineIdentity::Enabled
             .on()
@@ -629,9 +629,9 @@ impl EngineHandle {
 
     /// Configures opt-in SLO admission, observation, and prefill chunk bounding.
     ///
-    /// Evaluates idle status while holding `SloState`'s mutex; applies immediately
-    /// when idle (`true`) or stages for live worker reconciliation (`false`) and
-    /// sends a non-blocking wake signal so a sleeping worker never strands it.
+    /// Evaluates idle status while holding `SloState`'s mutex. The call applies immediately for an
+    /// idle engine (`true`). Otherwise (`false`) it stages for live worker reconciliation and sends
+    /// a non-blocking wake signal, so a sleeping worker never strands it.
     pub(crate) fn configure_slo(
         &self,
         config: crate::sched::slo::SloConfig,
@@ -791,8 +791,8 @@ impl EngineHandle {
         }
     }
 
-    /// Attaches a shared [`crate::family::mem::resource_ledger::ResourceLedger`] to this engine
-    /// if none has been registered yet.
+    /// Attaches a shared [`crate::family::mem::resource_ledger::ResourceLedger`] to this engine,
+    /// only for an engine with no ledger registered yet.
     #[cfg_attr(
         not(test),
         allow(
@@ -884,42 +884,40 @@ impl Engine {
     }
 }
 
-/// The prefix capability of a built executor, carried by the ready note:
-/// whether its store can ever cut a rolling Block entry, and the spacing
-/// the executor itself cuts with. Every field comes from the built executor
+/// The prefix capability of a built executor, carried by the ready note. It says whether its store
+/// can ever cut a rolling Block entry. It also gives the spacing the executor itself cuts with.
+/// Every field comes from the built executor
 /// - never a factory flag, never the process-wide parse.
 pub(crate) struct PrefixCapability {
     pub(crate) cuts_block: bool,
     pub(crate) spacing: Option<usize>,
 }
 
-/// The one predicate every store-capability decision shares: a store that
-/// cannot hold two entries (the rolling Block entry and the live session)
-/// can never cut an intermediate Block save point.
+/// The one predicate every store-capability decision shares. A store that cannot hold two entries
+/// (the rolling Block entry and the live session) can never cut an intermediate Block save point.
 fn cuts_intermediate(limits: StoreLimits) -> bool {
     limits.entries >= 2
 }
 
-/// What the engine thread reports through its one-shot note: either the
-/// built executor's prefix [`PrefixCapability`] once the engine becomes
-/// ready, or the failure cause at the moment the engine gives up loading.
+/// What the engine thread reports through its one-shot note. The note carries either the built
+/// executor's prefix [`PrefixCapability`] for the ready engine, or the failure cause at the moment
+/// the engine gives up loading.
 pub(crate) enum EngineNote {
     Ready(PrefixCapability),
     Failed(String),
 }
 
-/// A one-shot note the engine thread fires exactly once: [`EngineNote::Ready`]
-/// with the built executor's prefix [`PrefixCapability`] when the engine
-/// becomes ready, or [`EngineNote::Failed`] with the same cause string
-/// `record_failure` stores when `make` fails. `None` fires nothing.
+/// A one-shot note the engine thread fires exactly once. The thread fires [`EngineNote::Ready`]
+/// with the built executor's prefix [`PrefixCapability`] for the ready engine,
+/// or [`EngineNote::Failed`] with the same cause string `record_failure` stores for a failing
+/// `make`. `None` fires nothing.
 pub(crate) type ReadyNote = Option<Box<dyn FnOnce(EngineNote) + Send>>;
 
-/// The handle an engine's start closure uses to announce which of its
-/// own phases it is entering. Each announcement stores the stage for
-/// `/v1/models` (`load_stage`, present only while loading); nothing is
-/// printed here — presentation is the caller's poll (the CLI renders
-/// stage lines on stderr). A family that has no phase boundaries worth
-/// reporting simply never calls [`Stages::begin`].
+/// The handle an engine's start closure uses to announce which of its own phases it is
+/// entering. Each announcement stores the stage for `/v1/models` (`load_stage`, present only
+/// while loading). Nothing is printed here. Presentation is the caller's poll (the CLI renders
+/// stage lines on stderr). A family that has no phase boundaries worth reporting simply never
+/// calls [`Stages::begin`].
 pub(crate) struct Stages<'a> {
     shared: &'a Shared,
     pending_effective: OnceLock<Vec<crate::capability::effective::EffectiveSetting>>,
@@ -955,14 +953,13 @@ impl Stages<'_> {
     }
 }
 
-/// Starts the engine thread without a ready note; test callers only, so a
-/// new family cannot silently skip the note - production callers use
-/// [`spawn_engine_noted`]. `make` runs on that thread and builds the
-/// executor and its session, so thread-confined native values never cross a
-/// thread boundary. `prefill_chunk` is the largest prompt slice passed to
-/// one `prefill` call when the executor does not plan its own piece. An
-/// executor's initial `prefill_piece()` sets the maximum after `make`; the
-/// hint is refreshed between pieces within that maximum and any request-specific limit.
+/// Starts the engine thread without a ready note. Test callers only, so a new family cannot
+/// silently skip the note - production callers use [`spawn_engine_noted`]. `make` runs on that
+/// thread and builds the executor and its session, so thread-confined native values never cross a
+/// thread boundary. `prefill_chunk` is the largest prompt slice passed to one `prefill` call for an
+/// executor that does not plan its own piece. An executor's initial `prefill_piece()` sets the
+/// maximum after `make`. The hint is refreshed between pieces within that maximum and any
+/// request-specific limit.
 #[cfg(test)]
 pub(crate) fn spawn_engine<E, F>(prefill_chunk: usize, make: F) -> Result<Engine, EngError>
 where
@@ -972,11 +969,10 @@ where
     spawn_engine_noted(prefill_chunk, None, make)
 }
 
-/// Like [`spawn_engine`], plus the engine thread fires `ready_note` exactly
-/// once - [`EngineNote::Ready`] with the executor's own prefix capability
-/// when the engine becomes ready, or [`EngineNote::Failed`] with the load
-/// failure cause. The note is the ONLY capability reporting path:
-/// executor-derived, no per-family flags, no model-name branches.
+/// Like [`spawn_engine`], plus the engine thread fires `ready_note` exactly once -
+/// [`EngineNote::Ready`] with the executor's own prefix capability for the ready engine,
+/// or [`EngineNote::Failed`] with the load failure cause. The note is the ONLY capability reporting
+/// path: executor-derived, no per-family flags, no model-name branches.
 pub(crate) fn spawn_engine_noted<E, F>(
     prefill_chunk: usize,
     ready_note: ReadyNote,
@@ -991,9 +987,9 @@ where
     })
 }
 
-/// Starts the engine thread of a spawned load. If the current thread holds an open host-ledger
-/// load window (`family/mem/host_ledger.rs`), ownership transfers into an
-/// [`crate::family::mem::EngineWindowToken`] moved into the spawned thread so
+/// Starts the engine thread of a spawned load. For a current thread with an open host-ledger load
+/// window (`family/mem/host_ledger.rs`), ownership transfers into an
+/// [`crate::family::mem::EngineWindowToken`] moved into the spawned thread. Thus
 /// [`load_under_window`] closes only that window on return, error, cancellation, or unwind (and a
 /// spawn error drops the token immediately on the caller thread). Callers without an active window
 /// pass `None` and never disturb any other load's window.
@@ -1032,8 +1028,8 @@ where
     })
 }
 
-/// Runs the load with the host ledger's window token: when the starter handed a window to this
-/// thread, only that window is bound during `make` and closed when `make` returns or unwinds.
+/// Runs the load with the host ledger's window token. For a window that the starter handed to this
+/// thread, only that window is bound during `make` and closed at the return or unwind of `make`.
 fn load_under_window<T>(
     token: Option<crate::family::mem::EngineWindowToken>,
     make: impl FnOnce() -> T,
@@ -1041,9 +1037,9 @@ fn load_under_window<T>(
     crate::family::mem::EngineWindowToken::run_with(token, make)
 }
 
-/// One of two concrete [`ExecutorOps`] implementations built on the worker thread after
-/// post-weight admission (e.g. serial fallback vs pooled multi-session executor) without loading
-/// weights twice or adding a wrapper `ExecutorOps` implementation.
+/// One of two concrete [`ExecutorOps`] implementations built on the worker thread after post-weight
+/// admission (e.g. serial fallback vs pooled multi-session executor). The build loads no weights
+/// twice and adds no wrapper `ExecutorOps` implementation.
 #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
 pub(crate) enum BuiltExecutor<A: ExecutorOps, B: ExecutorOps> {
     First(A, A::Session),
@@ -1075,12 +1071,12 @@ fn engine_error(message: impl Into<String>) -> EngError {
     }
 }
 
-/// The span a job's transitions nest under. It is created here, in the module that emits
-/// them, so its target is the worker's: a target filter that selects the worker selects the
-/// span as well, and one that does not disables both.
-/// The target every job transition is reported under, whichever worker path served the job:
-/// one `FIFI_TRACE_TARGET` selects the whole stream together with the job spans that carry
-/// the request ids, so a narrower per-path target can never drop the span from its events.
+/// The span a job's transitions nest under. It is created here, in the module that emits them,
+/// so its target is the worker's. A target filter that selects the worker selects the span as well,
+/// and one that does not disables both. The target every job transition is reported under,
+/// whichever worker path served the job. One `FIFI_TRACE_TARGET` selects the whole stream together
+/// with the job spans that carry the request ids. Thus a narrower per-path target can never drop
+/// the span from its events.
 pub(crate) const JOB_TARGET: &str = "fifi::sched::worker";
 
 pub(crate) fn job_span(request_id: &str) -> tracing::Span {
@@ -1533,9 +1529,9 @@ fn work_loaded<E: ExecutorOps>(
     drain(jobs, cancel_unstarted);
 }
 
-/// Ends the executor's background work (a disk flush) at a stop, unless the engine failed
-/// natively: its device state cannot be trusted to be read, and a flush would hang or write a
-/// damaged entry.
+/// Ends the executor's background work (a disk flush) at a stop, for an engine that did not fail
+/// natively. The device state of an engine that failed natively cannot be trusted to be read, and a
+/// flush would hang or write a damaged entry.
 fn finish_background<E: ExecutorOps>(executor: &mut E, shared: &Shared) {
     if shared.state() != EngineState::NativeFailed {
         executor.background_drain();
@@ -1560,43 +1556,42 @@ const MIN_ROOT_TOKENS: usize = 2_048;
 /// counted from the start of the prompt.
 const PERIODIC_TOKENS: usize = 16_384;
 
-/// The ordered save points of a job: the root at the end of the first system message, one
-/// periodic entry at every multiple of `PERIODIC_TOKENS` positions counted from the start of
-/// the prompt, and the tip at the last message boundary.
-/// The root runs only when the store keeps roots (`limits.roots > 0`), it reaches
-/// `MIN_ROOT_TOKENS`, lies strictly inside the tip, and the restore covered none of it. Without
-/// roots a root point would only split the prefill and change its chunk grouping for a save
-/// the store refuses, so a job with a root boundary then runs exactly like a job without one.
-/// The periodic points run only when the store keeps at least two LRU entries
-/// (`limits.entries >= 2`): with one entry a periodic save would be replaced by the tip at
-/// once and spend a snapshot for nothing. Of the periodic points only the deepest
-/// `limits.entries - 1` are emitted, because the tip takes the last LRU place. The tip runs only
-/// when the restore covered none of it.
+/// The ordered save points of a job: the root, the periodic entries, and the tip. The root sits at
+/// the end of the first system message. One periodic entry stands at every multiple of
+/// `PERIODIC_TOKENS` positions counted from the start of the prompt. The tip sits at the last
+/// message boundary. The root runs only in a store that keeps roots (`limits.roots > 0`). It must
+/// also reach `MIN_ROOT_TOKENS` and lie strictly inside the tip. The restore must have covered none
+/// of it. Without roots, a root point would only split the prefill and change its chunk grouping
+/// for a save the store refuses. Thus a job with a root boundary runs exactly like a job without
+/// one. The periodic points run only in a store that keeps at least two LRU entries
+/// (`limits.entries >= 2`). With one entry, a periodic save would be replaced by the tip at once
+/// and spend a snapshot for nothing. Of the periodic points only the deepest `limits.entries - 1`
+/// are emitted, because the tip takes the last LRU place. The tip runs only for a restore that
+/// covered none of it.
 ///
-/// The prefill runs in chunks of `piece` tokens that start at the current cursor: the cursor
-/// starts at `restored`, moves to the root, and then to every point this function emits, so a
-/// root or a restore from an arbitrary position moves it off the piece lattice. A periodic
-/// target P counts only when it lies above the cursor. It moves to the end of the chunk that
-/// contains it, `cursor + ceil((P - cursor) / piece) * piece` (a P that is already a chunk end
-/// stays P), and the moved position must stay strictly below the tip, otherwise the target is
-/// dropped. The moved position is always above the cursor, so no position is emitted twice.
-/// The rolling block cut gets the same move-to-chunk-end and below-the-tip rules, except when
-/// the cut is not a chunk end of the cursor (`(cut - cursor) % piece != 0`, the common case
-/// after a root or a restore from an off-lattice position, and almost always when the piece
-/// does not divide the block spacing): it then emits at its true boundary instead, because a
-/// misaligned ride would push the cut to a chunk end at or above the tip and drop it, losing
-/// the mid-turn block match. `run_job` re-anchors after every emitted point, so the split
-/// costs one re-anchored chunk. The cut keeps its true position only while the ride rule kept
-/// no periodic entry deeper: a rolling block is replaced by the next job, a periodic entry
-/// persists, so when the old rule would have kept a deeper periodic the cut takes the old rule
-/// and rides the lattice. A periodic target that the ride rule dropped (its ride reached the
-/// tip) shares its position with no persistent entry, so when the true-position cut lands
-/// exactly on such a dropped target the entry takes the periodic kind, the truthful one. For
-/// the default spacings every periodic target is a block-spacing multiple, so the
-/// deeper-periodic guard never fires on the served families and only the tip's final partial
-/// chunk, at most the spacing in length, re-tiles.
-/// The block spacing of one prompt: the executor's configured spacing, sized to the prompt's tip
-/// when nothing sets it explicitly (see `session::block_spacing_for`).
+/// The prefill runs in chunks of `piece` tokens that start at the current cursor. The cursor starts
+/// at `restored`, moves to the root, and then to every point this function emits. Thus a root or a
+/// restore from an arbitrary position moves it off the piece lattice. A periodic target P counts
+/// only for a P above the cursor. It moves to the end of the chunk that contains it,
+/// `cursor + ceil((P - cursor) / piece) * piece` (a P that is already a chunk end stays P). The
+/// moved position must stay strictly below the tip. Otherwise the target is dropped. The moved
+/// position is always above the cursor, so no position is emitted twice. The rolling block cut gets
+/// the same move-to-chunk-end and below-the-tip rules. A cut that is not a chunk end of the cursor
+/// (`(cut - cursor) % piece != 0`) emits at its true boundary instead. This is the common case
+/// after a root or a restore from an off-lattice position. It is also almost always the case for a
+/// piece that does not divide the block spacing. The reason is that a misaligned ride would push
+/// the cut to a chunk end at or above the tip and drop it. That drop would lose the mid-turn block
+/// match. `run_job` re-anchors after every emitted point, so the split costs one re-anchored chunk.
+/// The cut keeps its true position only while the ride rule kept no periodic entry deeper. A
+/// rolling block is replaced by the next job, and a periodic entry persists. Thus, for a deeper
+/// periodic entry that the old rule would have kept, the cut takes the old rule and rides the
+/// lattice. A periodic target that the ride rule dropped (its ride reached the tip) shares its
+/// position with no persistent entry. Thus, for a true-position cut that lands exactly on such a
+/// dropped target, the entry takes the periodic kind, the truthful one. For the default spacings,
+/// every periodic target is a block-spacing multiple. Thus the deeper-periodic guard never fires on
+/// the served families. Only the tip's final partial chunk, at most the spacing in length,
+/// re-tiles. The block spacing of one prompt: the executor's configured spacing, sized to the
+/// prompt's tip without an explicit setting (see `session::block_spacing_for`).
 fn block_spacing(configured: Option<usize>, tip: Option<usize>) -> Option<usize> {
     configured
         .map(|configured| crate::family::session::block_spacing_for(tip.unwrap_or(0), configured))
@@ -1743,11 +1738,11 @@ fn save_points(
     points
 }
 
-/// Plans [`save_points`] and, when a lattice-aligned executor reports `tip_align = Some(align)`
-/// (`align > 1`) with `tip` between `align`-token boundaries, schedules or promotes the deepest
-/// `align`-aligned point below `tip` (strictly above `restored` and any saved root) as
-/// [`SaveKind::Tip`]. Committing at `aligned` persists the prefill prefix before the final
-/// remainder advances past the lattice.
+/// Plans [`save_points`]. For a lattice-aligned executor that reports `tip_align = Some(align)`
+/// (`align > 1`) with `tip` between `align`-token boundaries, the function also schedules
+/// or promotes the deepest `align`-aligned point below `tip` as [`SaveKind::Tip`]. This point lies
+/// strictly above `restored` and any saved root. Committing at `aligned` persists the prefill
+/// prefix before the final remainder advances past the lattice.
 fn prefill_save_points(
     plan: &PromptPlan<'_>,
     restored: usize,
@@ -1797,10 +1792,10 @@ fn evict_for_retry<E: ExecutorOps>(
     !cancel.load(Ordering::SeqCst) && executor.evict_one_prefix_entry(protect).is_some()
 }
 
-/// Runs one job and returns the state of the engine after it. The first call is the prompt
-/// check: a prompt that the executor refuses ends the job with the executor's error before any
-/// state changes, so the session stays as the last job left it, a saved prefix survives for the
-/// next job, and the engine stays `Ready`.
+/// Runs one job and returns the state of the engine after it. The first call is the prompt check: a
+/// prompt that the executor refuses ends the job with the executor's error before any state
+/// changes. Thus the session stays as the last job left it, a saved prefix survives for the next
+/// job, and the engine stays `Ready`.
 #[allow(clippy::too_many_arguments)]
 fn run_job<E: ExecutorOps>(
     executor: &mut E,
@@ -2091,10 +2086,10 @@ fn run_job<E: ExecutorOps>(
     }
 }
 
-/// Runs one scoring job through the same executor and worker that serve generation. The job
-/// already passed the prompt and context checks; the executor resets its own session and exposes
-/// its logits rows. The one-shot reply carries the score, while the ordinary `Finished` event
-/// carries usage, so cancellation and accounting stay shared.
+/// Runs one scoring job through the same executor and worker that serve generation. The job already
+/// passed the prompt and context checks. The executor resets its own session and exposes its logits
+/// rows. The one-shot reply carries the score, while the ordinary `Finished` event carries usage,
+/// so cancellation and accounting stay shared.
 fn run_score_job<E: ExecutorOps>(
     executor: &mut E,
     session: &mut E::Session,
@@ -2161,11 +2156,11 @@ fn run_score_job<E: ExecutorOps>(
     }
 }
 
-/// The final error for an admission the pool refused: the over-length form only when the pool's
-/// ceiling honestly explains the refusal - a ceiling that would admit this prompt is not why it
-/// failed, so the original refusal stands. A ceiling below the prompt names the largest prompt
-/// a fresh attempt could charge, which never exceeds the configured limit because
-/// `check_prompt` already refused prompts at or beyond it.
+/// The final error for an admission the pool refused: the over-length form only for a pool ceiling
+/// that honestly explains the refusal. A ceiling that would admit this prompt is not why it failed,
+/// so the original refusal stands. A ceiling below the prompt names the largest prompt a fresh
+/// attempt could charge, which never exceeds the configured limit. This holds
+/// because `check_prompt` already refused prompts at or beyond it.
 fn classified<E: ExecutorOps>(
     executor: &E,
     session: &E::Session,
@@ -2181,19 +2176,18 @@ fn classified<E: ExecutorOps>(
     }
 }
 
-/// Resets the session, restores a saved prefix when the job has a boundary, runs `boundary`,
-/// and prefills the rest of the prompt in chunks. It prefills up to every save point of the job
-/// in turn (the root, the periodic entries, then the tip) and saves the prefix state at each
-/// point. Each segment is chunked from its own start, which is the cursor that `save_points`
-/// moved to the previous point, so the chunk sequence of the prefill is the one that
-/// `save_points` assumed. Returns the number of prompt tokens that the restore covered,
-/// or breaks if a paired forward stopped mid-layer schedule and the session needs a reset.
+/// Resets the session, restores a saved prefix for a job with a boundary, runs `boundary`,
+/// and prefills the rest of the prompt in chunks. It prefills up to every save point of the job in
+/// turn (the root, the periodic entries, then the tip). It saves the prefix state at each point.
+/// Each segment is chunked from its own start, which is the cursor that `save_points` moved to the
+/// previous point. Thus the chunk sequence of the prefill is the one that `save_points` assumed.
+/// Returns the number of prompt tokens that the restore covered. The call breaks for a paired
+/// forward that stopped mid-layer schedule and a session that needs a reset.
 ///
-/// `retrying` marks the eviction retry, which runs with no save points at all: a snapshot that
-/// charges successfully at its own point can still starve the prefill tail that follows it, so
-/// the retry admits the prompt with no snapshots and the next job rebuilds its cache from
-/// scratch.
-/// Publishes the executor's current live prefix catalog to `shared.slo` when SLO tracking is on.
+/// `retrying` marks the eviction retry, which runs with no save points at all. A snapshot that
+/// charges successfully at its own point can still starve the prefill tail that follows it. Thus
+/// the retry admits the prompt with no snapshots, and the next job rebuilds its cache from scratch.
+/// Publishes the executor's current live prefix catalog to `shared.slo` with SLO tracking on.
 fn sync_prefix_catalog<E: ExecutorOps>(shared: &Shared, executor: &E) {
     if shared.slo.is_tracking_enabled() {
         shared
@@ -2209,7 +2203,7 @@ pub(super) fn block_anchors_enabled_from_raw(raw: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
-/// Default-off boolean opt-in (`FIFI_HONEYCOMB_BLOCK_ANCHORS`, default `false`;
+/// Default-off boolean opt-in (`FIFI_HONEYCOMB_BLOCK_ANCHORS`, default `false`,
 /// `0`/`false`/`off`/`no` rollback) that retains `SaveKind::Periodic` and `SaveKind::Block` save
 /// points as [`AnchorKind::Fork`] anchors under semantic-anchor session parking so prompts sharing
 /// a long prefix recover past divergence.
@@ -2604,11 +2598,11 @@ fn fail<E: ExecutorOps>(
 }
 
 /// The qualification seam of the supervised-worker recovery gate
-/// (qualification/native-failed-recovery): with `FIFI_TEST_NATIVE_FAULT=n`, the n-th job of
-/// this worker process fails before any executor call, as a `Backend` error through `fail` (the
-/// sequential worker) or `native_failed` (the batch worker), so the worker latches `NativeFailed`
-/// by the ordinary path and a supervised worker exits. Unset, or before and after the n-th job,
-/// nothing is touched.
+/// (qualification/native-failed-recovery). With `FIFI_TEST_NATIVE_FAULT=n`, the n-th job of this
+/// worker process fails before any executor call. The failure is a `Backend` error through `fail`
+/// (the sequential worker) or `native_failed` (the batch worker). Thus the worker latches
+/// `NativeFailed` by the ordinary path, and a supervised worker exits. Unset, or before and after
+/// the n-th job, nothing is touched.
 fn injected_fault() -> Option<EngError> {
     static JOBS: AtomicUsize = AtomicUsize::new(0);
     let due = std::env::var("FIFI_TEST_NATIVE_FAULT")
@@ -2621,8 +2615,8 @@ fn injected_fault() -> Option<EngError> {
     })
 }
 
-/// The ruled plan for the device suites: they drive their prefill pieces off this
-/// projection so the card run exercises the sequence the worker will emit.
+/// The ruled plan for the device suites: they drive their prefill pieces off this projection. Thus
+/// the card run exercises the sequence the worker will emit.
 #[cfg(test)]
 pub(crate) fn planned_points_for_tests(
     boundary: Option<usize>,

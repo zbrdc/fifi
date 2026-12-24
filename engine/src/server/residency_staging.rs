@@ -1,15 +1,15 @@
 //! Pressure-aware page-cache retention, advisory residency probes, worker storage-traffic
 //! telemetry, and opt-in in-process asynchronous predictive staging for [`super::residency`].
 //!
-//! All cached weight bytes managed here live strictly in the kernel's reclaimable OS page cache.
-//! Advisory readahead and warming are explicitly distinguished from guaranteed residency and
-//! committed physical allocations: no persistent host weight cache or second memory authority is
-//! created, and mandatory host/cgroup limits continue to be read exclusively through
-//! [`crate::family::mem::HostFacts`].
+//! All cached weight bytes managed here live strictly in the kernel's reclaimable OS page
+//! cache. Advisory readahead and warming are explicitly distinguished from guaranteed
+//! residency and committed physical allocations. No persistent host weight cache or second
+//! memory authority is created. Mandatory host/cgroup limits continue to be read exclusively
+//! through [`crate::family::mem::HostFacts`].
 //!
 //! `FIFI_RESIDENCY_PREDICTIVE_STAGE` follows tri-state resolution
-//! (`env_override.unwrap_or(qualified_default)` with `qualified_default = false` until qualified
-//! on device model-switch campaigns; explicit `0`/`false`/`off`/`no` retains rollback).
+//! (`env_override.unwrap_or(qualified_default)` with `qualified_default = false` until qualified on
+//! device model-switch campaigns). Explicit `0`/`false`/`off`/`no` retains rollback.
 
 use std::fs::File;
 use std::io::Read;
@@ -288,7 +288,7 @@ pub(crate) fn model_weight_files(model_path: &Path) -> Vec<(PathBuf, u64)> {
     files
 }
 
-/// Lists immutable model weight files only after verifying both `model_path` and every resolved
+/// Lists immutable model weight files only after checking both `model_path` and every resolved
 /// weight file reside on local storage (`storage_guard::LocalGuard`).
 pub(crate) fn local_model_weight_files(
     model_path: &Path,
@@ -340,7 +340,7 @@ pub(crate) fn parse_fincore_output(stdout: &str) -> Option<(u64, u64)> {
 
 /// Observes read-only OS page-cache residency of `model_path`'s local weight files via `fincore`.
 ///
-/// Returns `None` when `model_path` contains no regular weight files or resides on non-local
+/// Returns `None` for a `model_path` that contains no regular weight files or resides on non-local
 /// storage (refused by `storage_guard` before invoking `fincore`).
 pub(crate) fn probe_model_page_cache(model_path: &Path) -> Option<PageCacheResidency> {
     let files = local_model_weight_files(model_path).ok()?;
@@ -468,7 +468,7 @@ pub(crate) fn thread_physical_read_bytes() -> Option<u64> {
 /// Breakdown of a storage read window separating physical block-device I/O from OS page-cache hits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PhysicalVsPageCacheReadBytes {
-    /// Bytes satisfied by underlying storage I/O (`None` when thread I/O counters are unavailable).
+    /// Bytes satisfied by underlying storage I/O (`None` for unavailable thread I/O counters).
     pub(crate) physical_storage_read_bytes: Option<u64>,
     /// Requested bytes satisfied without physical storage I/O (`requested - physical`, or `0` for `O_DIRECT`).
     #[cfg_attr(
@@ -534,11 +534,11 @@ impl ThreadStorageReadWindow {
 
 /// Decides whether an unloaded victim model's OS page cache should be retained or reclaimed.
 ///
-/// Unlike an unconditional discard on bounded cgroups, clean immutable checkpoint pages are
-/// retained whenever both host payload spare headroom and enclosing cgroup payload room are
-/// positive and fit the incoming target model's uncached bytes, avoiding cold NVMe re-reads on
-/// back-and-forth switches. Zero headroom always reclaims so stale victim `active_file` pages
-/// never block the next worker's admission even when the target checkpoint is already warm.
+/// This decision is unlike an unconditional discard on bounded cgroups. Clean immutable checkpoint
+/// pages are retained for positive host payload spare headroom and enclosing cgroup payload room,
+/// both fitting the incoming target model's uncached bytes. The retention avoids cold NVMe re-reads
+/// on back-and-forth switches. Zero headroom always reclaims so stale victim `active_file` pages
+/// never block the next worker's admission even for an already warm target checkpoint.
 pub(crate) fn decide_victim_page_cache(input: VictimPageCacheInput) -> PageCacheDisposition {
     if input.victim_weight_bytes == 0 {
         return PageCacheDisposition::Retain("no_victim_weight_files");
@@ -559,8 +559,8 @@ pub(crate) fn decide_victim_page_cache(input: VictimPageCacheInput) -> PageCache
     }
 }
 
-/// Evaluates pressure-aware retention via [`HostFacts`] and advises `POSIX_FADV_DONTNEED` only
-/// when headroom pressure requires releasing the unloaded victim's clean file cache.
+/// Evaluates pressure-aware retention via [`HostFacts`] and advises `POSIX_FADV_DONTNEED` only for
+/// headroom pressure that requires releasing the unloaded victim's clean file cache.
 pub(crate) fn apply_victim_page_cache_policy(
     victim_dir: &Path,
     target_dir: &Path,
@@ -701,8 +701,8 @@ pub(crate) struct ActiveStageJob {
 impl ActiveStageJob {
     /// Starts an in-process cancellable advisory staging job for `target_id` / `model_dir`.
     ///
-    /// Never fails serving: skips cleanly if the checkpoint is non-local, already warm in OS
-    /// page cache, or if host/cgroup headroom does not admit warming.
+    /// Never fails serving: skips cleanly for a non-local checkpoint, one already warm in OS page
+    /// cache, or host/cgroup headroom that does not admit warming.
     #[cfg_attr(
         not(test),
         allow(

@@ -1,13 +1,13 @@
-//! The budget receipt of one request: which limits bounded the output cap, how the cap is shared
-//! between reasoning and the answer, whether a larger cap would fit the context, and how the
-//! request ended. Planned at admission and completed when the request's line is written
-//! (`docs/plans/elastic-adaptive-execution.md`, section 7, E2). The budget fields carry the
-//! continuation harness's receipt names, so the two records join without a translation.
+//! The budget receipt of one request names the limits that bounded the output cap. It records how
+//! the cap is shared between reasoning and the answer, whether a larger cap would fit the context,
+//! and how the request ended. Admission plans the receipt. The write of the request's line
+//! completes it (`docs/plans/elastic-adaptive-execution.md`, section 7, E2). The budget fields
+//! carry the continuation harness's receipt names, so the two records join without a translation.
 //!
-//! The plan attaches to the request's log after the prompt-length check: a refusal before it
-//! carries no `fifi_budget`, and a refusal after it carries the planned part with
-//! `termination: error`. The `x-fifi-budget` header carries the planned part on the chat and
-//! completion responses only.
+//! The plan attaches to the request's log after the prompt-length check. A refusal before the check
+//! carries no `fifi_budget`. A refusal after the check carries the planned part with
+//! `termination: error`. The `x-fifi-budget` header carries the planned part on the chat
+//! and completion responses only.
 
 use serde::Serialize;
 
@@ -32,9 +32,9 @@ pub(crate) struct ConstrainedBy {
     pub(crate) value: u32,
 }
 
-/// How a request ended. These are the classes of the continuation harness's termination
-/// list that the server observes; its other classes (stagnation, stall, resource and lease
-/// exhaustion) are the harness's own and never appear here.
+/// How a request ended. These are the classes of the continuation harness's termination list that
+/// the server observes. Its other classes (stagnation, stall, resource and lease exhaustion) are
+/// the harness's own and never appear here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Termination {
@@ -43,8 +43,8 @@ pub(crate) enum Termination {
     /// The cap that bounded the budget was reached.
     BudgetExhausted,
     /// The context limit, not the request's cap, was reached: a `length` finish under a clamped
-    /// cap. The cap then equals the context's room, and the job's context limit is the entry's
-    /// (`factory::start_engine` gives both one value), so the context ends the job with the cap.
+    /// cap. The cap then equals the context's room. The job's context limit is the entry's
+    /// (`factory::start_engine` gives both one value). Thus the context ends the job with the cap.
     /// A cap that equals the room without a clamp ends as `budget_exhausted`.
     ContextExhausted,
     Cancelled,
@@ -75,17 +75,18 @@ pub(crate) struct BudgetPlan {
     pub(crate) prompt_tokens: u32,
     /// The context limit less the prompt, at admission.
     pub(crate) available_context: u32,
-    /// The tokens reasoning may use. With thinking on, the whole budget unless reserved.
+    /// The tokens reasoning may use. With thinking on and no reservation, the whole budget.
     pub(crate) reasoning_capacity: u32,
-    /// The tokens reserved for phase transition + answer generation (`0` when unreserved).
+    /// The tokens reserved for phase transition + answer generation (`0` without a reservation).
     #[serde(skip_serializing_if = "is_zero")]
     pub(crate) reserved_answer_tokens: u32,
     /// The tokens the answer may use.
     pub(crate) answer_capacity: u32,
-    /// `shared` when thinking is on without reservation, `reserved_answer` when reserved,
-    /// `adaptive_early` when online causal intervention is armed, else `answer_only`.
+    /// `shared` for thinking on without reservation, `reserved_answer` with a reservation,
+    /// `adaptive_early` for an armed online causal intervention, else `answer_only`.
     pub(crate) capacity_policy: &'static str,
-    /// Machine-readable reason an armed reasoning-policy switch fell back cleanly (omitted when none).
+    /// Machine-readable reason an armed reasoning-policy switch fell back cleanly (omitted without
+    /// a fallback).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) policy_fallback_reason: Option<&'static str>,
     pub(crate) expansion_eligibility: ExpansionEligibility,
@@ -109,8 +110,8 @@ pub(crate) struct BudgetReceipt {
 }
 
 impl BudgetPlan {
-    /// `cap_source` names the request field that set the cap (`max_tokens`,
-    /// `max_completion_tokens` or `default`); `effective` is the cap after the context clamp.
+    /// `cap_source` names the request field that set the cap (`max_tokens`, `max_completion_tokens`
+    /// or `default`). `effective` is the cap after the context clamp.
     pub(crate) fn new(
         requested: u32,
         effective: u32,
@@ -203,8 +204,8 @@ impl BudgetPlan {
         }
     }
 
-    /// Reserves `transition_tokens + answer_gen_reserve` inside `effective_budget` and
-    /// `available_context` when thinking is enabled, preserving user `effective_budget`.
+    /// For enabled thinking, reserves `transition_tokens + answer_gen_reserve` inside
+    /// `effective_budget` and `available_context`, and preserves user `effective_budget`.
     pub(crate) fn with_answer_reserve(
         mut self,
         transition_tokens: u32,
@@ -283,7 +284,7 @@ impl BudgetPlan {
         self.context_bound_default || self.effective_budget < self.requested_budget
     }
 
-    /// The receipt when the line is written. `outcome` is the request log's (`ok`, `error`
+    /// The receipt produced by the write of the line. `outcome` is the request log's (`ok`, `error`
     /// or `cancelled`).
     pub(crate) fn receipt(
         &self,
@@ -316,7 +317,7 @@ impl BudgetPlan {
 }
 
 /// Fail-closed parser for opt-in R2 answer-capacity env switches (`0`/unset/`false`/`off`/`no` =>
-/// `0`; `1..=65_536` => `Some(n)`; invalid/non-UTF-8 => `0` with warning).
+/// `0`, `1..=65_536` => `Some(n)`, invalid/non-UTF-8 => `0` with warning).
 fn resolve_r2_token_cap_from_os(name: &str, raw: Option<&std::ffi::OsStr>) -> u32 {
     const MAX_R2_RESERVE: u32 = 65_536;
     let Some(raw) = raw else {

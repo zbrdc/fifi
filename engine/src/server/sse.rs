@@ -1,13 +1,13 @@
 //! Server-sent events for a streaming chat completion.
 //!
-//! Format: the server design ("Streaming format"). The response headers and the role chunk
-//! go out when the queue admits the job, before prefill starts. A keep-alive comment follows every
-//! quiet interval, so that a long prefill does not trip a client timeout. Think text goes to
-//! `reasoning_content`. A tool call goes out as two entries when it is complete. The last chunk
-//! carries the finish reason and the usage, and a successful stream ends with `[DONE]`.
-//! After the headers, an error sends one `event: error` — the last usage report of the
-//! stream, with the work the job had done — and closes with no `[DONE]`. A job that the
-//! engine aborted closes the stream with no event, as on a disconnect.
+//! Format: the server design ("Streaming format"). The response headers and the role chunk go out
+//! as the queue admits the job, before prefill starts. A keep-alive comment follows every quiet
+//! interval, so that a long prefill does not trip a client timeout. Think text goes to
+//! `reasoning_content`. A complete tool call goes out as two entries. The last chunk carries the
+//! finish reason and the usage, and a successful stream ends with `[DONE]`. After the headers, an
+//! error sends one `event: error` — the last usage report of the stream, with the work the job had
+//! done — and closes with no `[DONE]`. A job that the engine aborted closes the stream with no
+//! event, as on a disconnect.
 
 use super::error::ServerError;
 use super::pieces::Piece;
@@ -485,9 +485,9 @@ fn chunk_event(chunk: &impl Serialize) -> Event {
     })
 }
 
-/// The data of the event is the error body, with the job's partial usage beside it when a
-/// running job failed — the stream's last usage report, because no `usage` chunk follows an
-/// error.
+/// The data of the event is the error body, with the job's partial usage beside it for a running
+/// job that failed. That usage is the stream's last usage report, because no `usage` chunk follows
+/// an error.
 fn error_event(error: &ServerError, usage: Option<Usage>) -> Event {
     error.log();
     let body = match usage {

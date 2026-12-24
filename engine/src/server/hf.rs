@@ -1,20 +1,17 @@
 //! The Hugging Face hub bridge: search proxy, local-cache listing,
 //! and download jobs that write the standard hub cache layout.
 //!
-//! The engine never grew an HTTP client because nothing it serves
-//! needs one; the web GUI's model page is the first outbound
-//! consumer, so the surface stays deliberately small: read-only
-//! search and tree calls relayed behind the same bearer
-//! authentication as every other `/v1` route, plus download jobs
-//! that materialize `models--<org>--<repo>/{refs,blobs,snapshots}`
-//! exactly the way `hf download` does — blob per content hash,
-//! snapshot symlinks, `refs/<name>` pointing at the commit — so
-//! every other hub-aware tool reads what the GUI downloaded.
+//! The engine never grew an HTTP client, because nothing it serves needs one. The web GUI's model
+//! page is the first outbound consumer, so the surface stays deliberately small. One part is
+//! read-only search and tree calls, relayed behind the same bearer authentication as every other
+//! `/v1` route. The other part is download jobs that materialize
+//! `models--<org>--<repo>/{refs,blobs,snapshots}` exactly the way `hf download` does. The layout is
+//! blob per content hash, snapshot symlinks, and `refs/<name>` pointing at the commit. So every
+//! other hub-aware tool reads what the GUI downloaded.
 //!
-//! Downloads run on their own threads, not the tokio workers: a
-//! multi-gigabyte stream must never stall request handling, and the
-//! engine's own engine threads are plain OS threads for the same
-//! reason.
+//! Downloads run on their own threads, not the tokio workers: a multi-gigabyte stream must
+//! never stall request handling. The engine's own engine threads are plain OS threads for the
+//! same reason.
 
 use std::collections::HashMap;
 use std::io::Read as _;
@@ -34,10 +31,9 @@ use super::error::ServerError;
 use super::state::AppState;
 use crate::EngError;
 
-/// The hub this build talks to. `HF_ENDPOINT` is the standard mirror
-/// override; the engine-specific name wins when both are set, so an
-/// operator can point the engine at a mirror without dragging every
-/// other hub tool on the host along.
+/// The hub this build talks to. `HF_ENDPOINT` is the standard mirror override. With both names set,
+/// the engine-specific name wins. An operator can thus point the engine at a mirror without
+/// dragging every other hub tool on the host along.
 fn endpoint_from_env() -> String {
     std::env::var("FIFI_HF_ENDPOINT")
         .or_else(|_| std::env::var("HF_ENDPOINT"))
@@ -52,10 +48,9 @@ fn token_from_env() -> Option<String> {
         .filter(|value| !value.trim().is_empty())
 }
 
-/// The cache directory, resolved in the hub's own precedence order
-/// (`HF_HUB_CACHE` over `HF_HOME/hub` over the default) with one
-/// engine-local override (`FIFI_HF_HUB`) on top for deployments that
-/// keep model storage off the home volume.
+/// The cache directory, resolved in the hub's own precedence order (`HF_HUB_CACHE` over
+/// `HF_HOME/hub` over the default). One engine-local override (`FIFI_HF_HUB`) sits on top, for
+/// deployments that keep model storage off the home volume.
 pub(crate) fn hub_dir_from_env() -> PathBuf {
     if let Ok(dir) = std::env::var("FIFI_HF_HUB")
         && !dir.trim().is_empty()
@@ -79,10 +74,9 @@ pub(crate) fn hub_dir_from_env() -> PathBuf {
         .join("hub")
 }
 
-/// The cached snapshot of one repo's `main` ref, when the hub cache
-/// holds one: the directory `serve --model org/repo` and
-/// `POST /v1/engines` accept for a repo id. `None` when the repo is
-/// not cached (or has no ref), so callers keep their own error text.
+/// The cached snapshot of one repo's `main` ref in the hub cache: the directory
+/// `serve --model org/repo` and `POST /v1/engines` accept for a repo id. The function returns
+/// `None` for an uncached repo or a repo without a ref, so callers keep their own error text.
 pub(crate) fn cached_main_snapshot(repo: &str) -> Option<PathBuf> {
     cached_main_snapshot_in(&hub_dir_from_env(), repo)
 }
@@ -100,10 +94,9 @@ fn cached_main_snapshot_in(hub: &Path, repo: &str) -> Option<PathBuf> {
     snapshot.is_dir().then_some(snapshot)
 }
 
-/// A repo id is `org/name` (or a bare name for user-less repos) of
-/// `[A-Za-z0-9._-]` segments. The rule exists because the id becomes
-/// both a URL path and a cache directory name: everything the rule
-/// rejects is a traversal or injection attempt, not a naming quirk.
+/// A repo id is `org/name` (or a bare name for user-less repos) of `[A-Za-z0-9._-]` segments. The
+/// rule exists because the id becomes both a URL path and a cache directory name. Everything the
+/// rule rejects is a traversal or injection attempt, not a naming quirk.
 pub(crate) fn valid_repo_id(repo: &str) -> bool {
     fn segment(text: &str) -> bool {
         !text.is_empty()
@@ -144,12 +137,10 @@ pub(crate) fn valid_commit(commit: &str) -> bool {
     commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// A hub-supplied file path or commit id that becomes a path under
-/// the cache: one relative path of plain segments. This is the
-/// filesystem half of `valid_repo_id` — the hub (or a configured
-/// mirror) is external input, so absolute paths, backslashes, and
-/// empty or dotted segments are injection attempts, not naming
-/// quirks.
+/// A hub-supplied file path or commit id that becomes a path under the cache: one relative path of
+/// plain segments. This is the filesystem half of `valid_repo_id`. The hub (or a configured mirror)
+/// is external input, so absolute paths, backslashes, and empty or dotted segments are injection
+/// attempts, not naming quirks.
 pub(crate) fn safe_rel_path(text: &str) -> bool {
     !text.is_empty()
         && text.len() <= 512
@@ -176,9 +167,8 @@ fn blob_link_target(path: &str, blob: &str) -> PathBuf {
     target
 }
 
-/// One file of a revision as the hub lists it: the path, the byte
-/// size, and the content hash when the hub states one (LFS files carry
-/// their sha256 as the object id).
+/// One file of a revision as the hub lists it: the path, the byte size, and any content hash the
+/// hub states. LFS files carry their sha256 as the object id.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HubFile {
     pub(crate) path: String,
@@ -193,8 +183,8 @@ pub(crate) struct Tree {
     pub(crate) files: Vec<HubFile>,
 }
 
-/// The state of one download job. `Downloading` carries the live
-/// counters the GUI polls; the transitions are one-way.
+/// The state of one download job. `Downloading` carries the live counters the GUI polls. The
+/// transitions are one-way.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum JobState {
     Downloading {
@@ -239,8 +229,8 @@ pub(crate) struct Job {
     pub(crate) files: Vec<HubFile>,
     pub(crate) state: Mutex<JobState>,
     pub(crate) cancel: AtomicBool,
-    /// The bytes this job still had to fetch when it was admitted: its
-    /// claim on the disk, held until the job ends.
+    /// The bytes this job still had to fetch at its admission: its claim on the disk, held until
+    /// the job ends.
     reserved: u64,
     /// The bytes this job has written since admission.
     written: AtomicU64,
@@ -310,11 +300,10 @@ fn gguf_group(path: &str) -> String {
     }
 }
 
-/// The weight bytes one serve would load from a file listing: the
-/// largest single quantization (a GGUF split set counts as one), the
-/// order `gguf_select` serves them in, or the safetensors shards when
-/// the listing carries no GGUF. The other quantizations of a repo are
-/// not part of one engine's footprint.
+/// The weight bytes one serve would load from a file listing. These are the largest single
+/// quantization (a GGUF split set counts as one) or the order `gguf_select` serves them in. For a
+/// listing without GGUF, the answer is the safetensors shards. The other quantizations of a repo
+/// are not part of one engine's footprint.
 fn pack_weight_bytes(files: &[HubFile]) -> (u64, &'static str) {
     let mut groups: HashMap<String, u64> = HashMap::new();
     for file in files.iter().filter(|f| f.path.ends_with(".gguf")) {
@@ -349,9 +338,8 @@ pub(crate) fn pack_estimate(files: &[HubFile]) -> serde_json::Value {
 
 const ESTIMATE_MODE: &str = "auto: Fifi picks GPU-resident, host-streamed, or disk-streamed at serve time; the lower tiers hold only a working set on the GPU";
 
-/// The shared hub bridge. Held by `AppState` as an `Arc`; every
-/// mutable piece is a lock or an atomic, so clones share one job
-/// registry and one cache root.
+/// The shared hub bridge. `AppState` holds it as an `Arc`. Every mutable piece is a lock or an
+/// atomic, so clones share one job registry and one cache root.
 pub(crate) struct HfHub {
     endpoint: String,
     token: Option<String>,
@@ -360,9 +348,9 @@ pub(crate) struct HfHub {
     downloader: ureq::Agent,
     next_id: AtomicU64,
     jobs: Mutex<Vec<Arc<Job>>>,
-    /// Serializes admission: the free-space check and the registration
-    /// of the job that claims the space happen under this one lock, so
-    /// two downloads cannot both pass a check one of them must fail.
+    /// Serializes admission: the free-space check and the registration of the job that claims the
+    /// space happen under this one lock. Two downloads thus cannot both pass a check one of them
+    /// must fail.
     admission: Mutex<()>,
     chunk_bytes: u64,
     chunk_timeout: Duration,
@@ -383,23 +371,20 @@ type FreeSpaceFn = Box<dyn Fn(&Path) -> Option<u64> + Send + Sync>;
 /// dozen competing multi-gigabyte streams on one disk.
 const MAX_ACTIVE_JOBS: usize = 2;
 
-/// Finished jobs the registry keeps for the page to show; older
-/// ones are dropped when a new job registers.
+/// Finished jobs the registry keeps for the page to show. The registration of a new job drops the
+/// older ones.
 const MAX_FINISHED_JOBS: usize = 20;
 
-/// The hub API agents' request budget. Search and tree calls are
-/// small JSON answers; a stuck connection must fail, not hang the
-/// page's poll.
+/// The hub API agents' request budget. Search and tree calls are small JSON answers. A stuck
+/// connection must fail, not hang the page's poll.
 const API_TIMEOUT: Duration = Duration::from_secs(20);
 /// Connecting (DNS + TCP + TLS) costs the same for a download as for
 /// an API call.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// One ranged request moves this many bytes. A stalled connection can
-/// block a read for no longer than `CHUNK_TIMEOUT`, because the HTTP
-/// client bounds a whole call, not each read; a file is a sequence of
-/// bounded calls, so a stall, a cancel and a resume all act at a
-/// chunk boundary.
+/// One ranged request moves this many bytes. A stalled connection can block a read for no longer
+/// than `CHUNK_TIMEOUT`, because the HTTP client bounds a whole call, not each read. A file is a
+/// sequence of bounded calls, so a stall, a cancel and a resume all act at a chunk boundary.
 const CHUNK_BYTES: u64 = 32 << 20;
 /// The budget of one ranged request: a 32 MiB chunk at about 0.4 MB/s.
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(90);
@@ -410,16 +395,16 @@ const CHUNK_RETRIES: usize = 2;
 /// file and fetches it again.
 const FILE_ATTEMPTS: usize = 3;
 
-/// The most bytes read of one hub API answer: a repo listing with thousands of files is a few
-/// MiB; a larger answer is not one.
+/// The most bytes read of one hub API answer: a repo listing with thousands of files is a few MiB.
+/// A larger answer is not one.
 const API_BODY_LIMIT: u64 = 16 << 20;
 
-/// The first read of a GGUF header: most headers (metadata and tensor table) are inside it; a
+/// The first read of a GGUF header: most headers (metadata and tensor table) are inside it. A
 /// longer one is read again with four times the length, up to the cap.
 const HEADER_PROBE_BYTES: u64 = 8 << 20;
 const HEADER_CAP_BYTES: u64 = 256 << 20;
 
-/// The bytes at the start of a `size`-byte GGUF file that hold its complete header, from
+/// The bytes at the start of a `size`-byte GGUF file that hold its complete header. They come from
 /// `read(length)`, which returns the first `length` bytes: a read of growing length until the
 /// header parses.
 pub(crate) fn read_gguf_header(
@@ -444,14 +429,14 @@ pub(crate) fn read_gguf_header(
 /// xet bookkeeping, not model data.
 const SKIPPED_PREFIX: &str = ".cache/";
 
-/// A marker file in the repo directory while a snapshot is being
-/// filled: the snapshot is not servable until the job removes it.
+/// A marker file in the repo directory while a snapshot is being filled: the snapshot is not
+/// servable until the job deletes it.
 fn incomplete_marker(repo_dir: &Path, commit: &str) -> PathBuf {
     repo_dir.join(format!(".fifi-incomplete-{commit}"))
 }
 
-/// A name no other job of any process shares: job ids count from the process's start time, so
-/// two processes started in one millisecond would repeat them.
+/// A name no other job of any process shares. Job ids count from the process's start time, so two
+/// processes started in one millisecond would repeat them.
 fn job_tag(job: &Job) -> String {
     format!("{}-{}", std::process::id(), job.id)
 }
@@ -462,9 +447,8 @@ fn unix_millis() -> u64 {
         .map_or(1, |elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(1))
 }
 
-/// Removes the temporary files an interrupted process left behind:
-/// partial blobs, ref temporaries and placement links. None of them
-/// is a checkpoint a later run can trust.
+/// Deletes the temporary files an interrupted process left behind: partial blobs, ref temporaries
+/// and placement links. None of them is a checkpoint a later run can trust.
 pub(crate) fn sweep_partials(hub_dir: &Path) {
     let Ok(repos) = std::fs::read_dir(hub_dir) else {
         return;
@@ -589,7 +573,8 @@ impl HfHub {
         }
     }
 
-    /// The free bytes under the cache directory, as the downloads see them; `None` when unknown.
+    /// The free bytes under the cache directory, as the downloads see them. The value is `None` for
+    /// an unknown figure.
     pub(crate) fn free_bytes(&self) -> Option<u64> {
         (self.free_space)(&self.hub_dir)
     }
@@ -604,10 +589,8 @@ impl HfHub {
         cached_main_snapshot_in(&self.hub_dir, repo)
     }
 
-    /// One hub API call that returns JSON, with the token attached
-    /// when one exists. The status code in the error keeps the hub's
-    /// own refusal (rate limit, gated, unknown repo) visible in the
-    /// GUI.
+    /// One hub API call that returns JSON, with an existing token attached. The status code in the
+    /// error keeps the hub's own refusal (rate limit, gated, unknown repo) visible in the GUI.
     fn api_get(&self, path: &str) -> Result<serde_json::Value, String> {
         let url = format!("{}{path}", self.endpoint);
         let request = self.authorized(self.api.get(&url));
@@ -686,10 +669,9 @@ impl HfHub {
             .collect())
     }
 
-    /// The commit and file list of one revision. The info call names
-    /// the commit and the files; the recursive tree call adds sizes and
-    /// content hashes. A tree answer that fails or does not list every
-    /// file is an error: a size the hub did not state is never zero.
+    /// The commit and file list of one revision. The info call names the commit and the files. The
+    /// recursive tree call adds sizes and content hashes. A tree answer that fails or does not list
+    /// every file is an error: a size the hub did not state is never zero.
     pub(crate) fn tree(&self, repo: &str, revision: &str) -> Result<Tree, String> {
         let info = self.api_get(&format!(
             "/api/models/{}?revision={}",
@@ -771,9 +753,8 @@ impl HfHub {
         Ok(Tree { commit, files })
     }
 
-    /// The local cache as the GUI shows it: every `models--*`
-    /// directory with its refs, snapshot paths, blob bytes, and the
-    /// family each complete snapshot would start as.
+    /// The local cache as the GUI shows it. It lists every `models--*` directory with its refs,
+    /// snapshot paths, blob bytes, and the family each complete snapshot would start as.
     pub(crate) fn cache(&self, supervised: bool) -> serde_json::Value {
         let mut models: Vec<serde_json::Value> = Vec::new();
         let free_bytes = self.free_bytes();
@@ -816,9 +797,9 @@ impl HfHub {
         })
     }
 
-    /// Removes one cached repository directory (`models--<org>--<repo>`) from the hub cache,
-    /// returning the reclaimed blob bytes. Refuses while a download for `repo` is active or when
-    /// the target is missing or not a plain directory inside `self.hub_dir`.
+    /// Deletes one cached repository directory (`models--<org>--<repo>`) from the hub cache,
+    /// returning the reclaimed blob bytes. The call refuses during an active download for `repo`.
+    /// It also refuses a target that is missing or not a plain directory inside `self.hub_dir`.
     pub(crate) fn remove_cached_repo(&self, repo: &str) -> Result<u64, RemoveCacheError> {
         if !valid_repo_id(repo) {
             return Err(RemoveCacheError::BadRequest(format!(
@@ -908,11 +889,10 @@ impl HfHub {
         Ok(())
     }
 
-    /// Admits one download or refuses it before anything is written.
-    /// The revision is resolved first; a failed listing refuses with its
-    /// own error. The files still to fetch are checked against the free
-    /// space minus what the running jobs have yet to write, and the job
-    /// that passes registers its claim under the same lock.
+    /// Admits one download or refuses it before anything is written. The revision is resolved
+    /// first. A failed listing refuses with its own error. The files still to fetch are checked
+    /// against the free space minus what the running jobs have yet to write. The job that passes
+    /// registers its claim under the same lock.
     pub(crate) fn start_download(
         self: &Arc<Self>,
         repo: &str,
@@ -1081,9 +1061,9 @@ impl HfHub {
     }
 
     /// Runs one selected download to its end on the calling thread, handing the live state to
-    /// `progress` about once a second. Returns the snapshot directory when every selected file
-    /// is whole and linked; the cause when the job failed or was cancelled. An interrupted run
-    /// leaves resumable partials that the next call continues.
+    /// `progress` about once a second. With every selected file whole and linked, the call returns
+    /// the snapshot directory. For a failed or cancelled job, it returns the cause. An interrupted
+    /// run leaves resumable partials that the next call continues.
     pub(crate) fn download_and_wait(
         self: &Arc<Self>,
         repo: &str,
@@ -1110,8 +1090,8 @@ impl HfHub {
         }
     }
 
-    /// Asks a running job to stop; a finished job answers what it
-    /// finished as. The thread notices at its next chunk wait.
+    /// Asks a running job to stop. A finished job answers what it finished as. The thread notices
+    /// at its next chunk wait.
     pub(crate) fn cancel(&self, id: u64) -> CancelOutcome {
         let jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
         let Some(job) = jobs.iter().find(|job| job.id == id) else {
@@ -1206,11 +1186,10 @@ impl HfHub {
         Ok(())
     }
 
-    /// Makes one snapshot file exist, whole and verified: an existing
-    /// link that resolves to a blob of the stated size is kept; a blob
-    /// of the stated content hash (another revision of the repo, or an
-    /// earlier run) is linked without a transfer; anything else is
-    /// fetched, checked and then linked.
+    /// Makes one snapshot file exist, whole and verified: an existing link that resolves to a blob
+    /// of the stated size is kept. A blob of the stated content hash (another revision of the
+    /// repo, or an earlier run) is linked without a transfer. Anything else is fetched, checked
+    /// and then linked.
     fn ensure_file(
         &self,
         job: &Job,
@@ -1240,9 +1219,8 @@ impl HfHub {
         place_link(&link, &file.path, &blob, &job_tag(job))
     }
 
-    /// Fetches one file into `blobs/` and returns its blob name, the
-    /// sha256 of the bytes. The size and (for an LFS file) the hub's
-    /// hash are checked before the blob takes its name; a mismatch
+    /// Fetches one file into `blobs/` and returns its blob name, the sha256 of the bytes. The size
+    /// and (for an LFS file) the hub's hash are checked before the blob takes its name. A mismatch
     /// deletes the partial file and fetches again.
     fn fetch_verified(
         &self,
@@ -1376,9 +1354,8 @@ impl HfHub {
         Ok((crate::weights::sha256_hex(&hasher.finalize()), offset))
     }
 
-    /// One ranged request on its own thread, so a blocked read never
-    /// holds the job: the job thread polls for the answer, for a
-    /// cancel, and for the budget. The request thread ends by the
+    /// One ranged request on its own thread, so a blocked read never holds the job. The job thread
+    /// polls for the answer, for a cancel, and for the budget. The request thread ends by the
     /// client's own call budget at the latest.
     fn fetch_chunk(
         &self,
@@ -1433,7 +1410,7 @@ const CANCELLED: &str = "cancelled";
 pub(crate) enum CancelOutcome {
     Unknown,
     Requested,
-    /// The job had already ended; the state name it ended in.
+    /// The job had already ended. The value is the state name it ended in.
     Finished(&'static str),
 }
 
@@ -1471,9 +1448,8 @@ fn prune_finished(jobs: &mut Vec<Arc<Job>>) {
     });
 }
 
-/// One ranged GET, read whole: the body must be exactly the bytes
-/// asked for. A server that ignores the range may answer 200 only to
-/// a request for the entire file.
+/// One ranged `GET`, read whole: the body must be exactly the bytes asked for. A server that
+/// ignores the range may answer 200 only to a request for the entire file.
 fn chunk_request(
     agent: &ureq::Agent,
     token: Option<&str>,
@@ -1509,7 +1485,7 @@ fn chunk_request(
     Ok(body)
 }
 
-/// True when `link` resolves to a regular file of exactly `size` bytes.
+/// True for a `link` that resolves to a regular file of exactly `size` bytes.
 fn link_resolves_to(link: &Path, size: u64) -> bool {
     std::fs::metadata(link).is_ok_and(|meta| meta.is_file() && meta.len() == size)
 }
@@ -1545,9 +1521,8 @@ fn blob_has_size(blob: &Path, size: u64) -> bool {
     std::fs::metadata(blob).is_ok_and(|meta| meta.is_file() && meta.len() == size)
 }
 
-/// True when the snapshot needs nothing fetched for this file: its
-/// link resolves to a blob of the stated size, or the blob of the
-/// stated hash is already in the cache.
+/// True for a snapshot that needs nothing fetched for this file. Its link resolves to a blob of the
+/// stated size, or the blob of the stated hash is already in the cache.
 fn file_present(snapshot_dir: &Path, blobs_dir: &Path, file: &HubFile) -> bool {
     link_resolves_to(&snapshot_dir.join(&file.path), file.size)
         || file
@@ -1556,10 +1531,9 @@ fn file_present(snapshot_dir: &Path, blobs_dir: &Path, file: &HubFile) -> bool {
             .is_some_and(|sha| blob_has_size(&blobs_dir.join(sha), file.size))
 }
 
-/// Points `link` at the blob, atomically: the link is made under a
-/// temporary name beside it and renamed over the final name, so a
-/// reader sees the old state or the new one and two writers of the same
-/// file cannot leave a half state.
+/// Points `link` at the blob, atomically. The function makes the link under a temporary name beside
+/// it and renames it over the final name. A reader thus sees the old state or the new one, and two
+/// writers of the same file cannot leave a half state.
 fn place_link(link: &Path, path: &str, blob: &str, job_id: &str) -> Result<(), String> {
     let parent = link
         .parent()
@@ -1590,10 +1564,9 @@ fn place_link(link: &Path, path: &str, blob: &str, job_id: &str) -> Result<(), S
 /// machine keeps room for its own logs, caches and swap.
 const DISK_SPARE_BYTES: u64 = 1 << 30;
 
-/// Bytes an unprivileged writer can still allocate on the volume
-/// that holds `path`, read from its nearest existing ancestor (the
-/// cache directory is created by the first download). `None` when
-/// the platform offers no answer; the writes then fail on their own.
+/// Bytes an unprivileged writer can still allocate on the volume that holds `path`. The function
+/// reads them from its nearest existing ancestor (the first download creates the cache directory).
+/// A platform without an answer gives `None`. The writes then fail on their own.
 pub(crate) fn free_disk_bytes(path: &Path) -> Option<u64> {
     #[cfg(unix)]
     for candidate in path.ancestors() {
@@ -1669,8 +1642,8 @@ fn set_bytes(job: &Job, bytes: u64, current_file: &str) {
     }
 }
 
-/// A 64-hex etag or object id is the hub's content hash; anything else
-/// (a git blob hash, `W/"..."`) is not reusable as a blob name.
+/// A 64-hex etag or object id is the hub's content hash. Anything else (a git blob hash, `W/"..."`)
+/// is not reusable as a blob name.
 fn sha256_name(etag: &str) -> Option<&str> {
     let trimmed = etag.trim_matches('"');
     if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -1680,9 +1653,8 @@ fn sha256_name(etag: &str) -> Option<&str> {
     }
 }
 
-/// Sum of a directory's regular file sizes; symlinks count their own
-/// name, not their target, so a snapshot link never double-counts a
-/// blob.
+/// Sum of a directory's regular file sizes. Symlinks count their own name, not their target, so a
+/// snapshot link never double-counts a blob.
 fn dir_bytes(dir: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
@@ -1721,9 +1693,8 @@ fn ref_list(refs_dir: &Path) -> Vec<serde_json::Value> {
     rows
 }
 
-/// True when every link under `dir` resolves to a file.
-/// Whether a snapshot of a repo is whole: no marker of a fill in progress, and every link in it
-/// reaches a blob.
+/// True for a `dir` under which every link resolves to a file. Whether a snapshot of a repo is
+/// whole: no marker of a fill in progress, and every link in it reaches a blob.
 pub(crate) fn snapshot_complete(repo_dir: &Path, commit: &str, snapshot: &Path) -> bool {
     !incomplete_marker(repo_dir, commit).exists() && links_resolve(snapshot)
 }
@@ -1752,13 +1723,11 @@ fn links_resolve(dir: &Path) -> bool {
     true
 }
 
-/// Every snapshot of one repo: its GGUF files, whether it is
-/// complete, and, when it is, the family `serve --model` would start
-/// it as and the memory the planner estimates for it. A snapshot is
-/// complete when no job is still filling it and every link resolves.
-/// Under `supervised_engines` a Flash-Next pack, which `serve --model`
-/// cannot start, is servable as well; the planner makes no estimate
-/// for it.
+/// Every snapshot of one repo: its GGUF files, whether it is complete, and, for a complete one, the
+/// family `serve --model` would start it as. A complete snapshot also carries the memory the
+/// planner estimates for it. A snapshot with no job still filling it and with every link resolved
+/// is complete. Under `supervised_engines` a Flash-Next pack, which `serve --model` cannot start,
+/// is servable as well. The planner makes no estimate for it.
 fn snapshot_list(repo_dir: &Path, supervised: bool) -> Vec<serde_json::Value> {
     let Ok(entries) = std::fs::read_dir(repo_dir.join("snapshots")) else {
         return Vec::new();
@@ -1831,8 +1800,8 @@ fn gguf_files(dir: &Path) -> Vec<String> {
     names
 }
 
-/// Percent-encoding that keeps the query-side characters safe; the
-/// search box is user text and must never reparse as a URL.
+/// Percent-encoding that keeps the query-side characters safe. The search box is user text and must
+/// never reparse as a URL.
 fn urlencode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
@@ -1920,7 +1889,7 @@ fn is_non_weight_support_file(path: &str) -> bool {
         && !lower.ends_with(".exl3")
 }
 
-/// GET /v1/hf/search — the hub's model search, relayed.
+/// `GET /v1/hf/search` — the hub's model search, relayed.
 pub(crate) async fn search(
     State(state): State<Arc<AppState>>,
     Query(params): Query<SearchParams>,
@@ -1952,7 +1921,7 @@ pub(crate) struct SearchParams {
     limit: Option<u32>,
 }
 
-/// GET /v1/hf/cache — the local hub cache.
+/// `GET /v1/hf/cache` — the local hub cache.
 pub(crate) async fn cache(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     let hub = Arc::clone(state.hf());
     let supervised = state.supervised_engines();
@@ -1982,7 +1951,7 @@ fn engine_uses_repo_dir(model_dir: &Path, repo_dir: &Path) -> bool {
     }
 }
 
-/// DELETE /v1/hf/cache?repo=<org/name> — remove one cached repository from the local hub cache.
+/// DELETE /v1/hf/cache?repo=<org/name> — delete one cached repository from the local hub cache.
 pub(crate) async fn remove_cache(
     State(state): State<Arc<AppState>>,
     Query(params): Query<RemoveCacheParams>,
@@ -2028,7 +1997,7 @@ pub(crate) async fn remove_cache(
     })))
 }
 
-/// GET /v1/hf/tree — commit and files of one revision.
+/// `GET /v1/hf/tree` — commit and files of one revision.
 pub(crate) async fn tree(
     State(state): State<Arc<AppState>>,
     Query(params): Query<TreeParams>,
@@ -2076,7 +2045,7 @@ pub(crate) struct TreeParams {
     revision: Option<String>,
 }
 
-/// GET /v1/hf/downloads — every job's live status.
+/// `GET /v1/hf/downloads` — every job's live status.
 pub(crate) async fn downloads(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "downloads": state.hf().statuses() }))
 }

@@ -45,9 +45,9 @@ pub(crate) const RAON1_ARCHITECTURE: &str = "raon1";
 pub(crate) use crate::family::minicpm::minicpm5::serve::FAMILY as MINICPM5_FAMILY;
 pub(crate) const MINICPM5_ARCHITECTURE: &str = crate::family::minicpm::minicpm5::ARCHITECTURE;
 
-/// Why a GGUF architecture not registered with `gguf_architecture: Some(...)` in
-/// [`super::family_registry::FAMILY_METADATA`] is not served, for the refusal text; an
-/// architecture with no line is simply not a family of this engine.
+/// Why the engine does not serve a GGUF architecture not registered with
+/// `gguf_architecture: Some(...)` in [`super::family_registry::FAMILY_METADATA`], for the refusal
+/// text. An architecture with no line is simply not a family of this engine.
 pub(crate) fn gguf_architecture_note(architecture: &str) -> Option<&'static str> {
     Some(match architecture {
         "qwen4exp" => {
@@ -101,51 +101,49 @@ pub(crate) fn listen_address_of(text: &str) -> Result<SocketAddr, StartupError> 
 pub(crate) struct Config {
     pub(crate) listen: String,
     pub(crate) api_key_env: String,
-    /// Optional per-tenant API key environment variables (`tenant_id -> ENV_VAR`).
-    /// When omitted, the server operates with the single primary `api_key_env` key
-    /// under the default tenant identity.
+    /// Optional per-tenant API key environment variables (`tenant_id -> ENV_VAR`). For an omitted
+    /// field, the server operates with the single primary `api_key_env` key under the default
+    /// tenant identity.
     #[serde(default)]
     pub(crate) tenant_keys_env: BTreeMap<String, String>,
-    /// Optional explicit trusted shared-namespace mapping (`tenant_id -> namespace_label`).
-    /// When omitted, every tenant uses its own isolated namespace scope. Two tenants explicitly
+    /// Optional explicit trusted shared-namespace mapping (`tenant_id -> namespace_label`). For an
+    /// omitted mapping, every tenant uses its own isolated namespace scope. Two tenants explicitly
     /// mapped to the same non-empty label share warm-turn, prefix, and KV cache namespaces.
     #[serde(default)]
     pub(crate) tenant_namespaces: BTreeMap<String, String>,
-    /// True when the chat handler marks the last message boundary of each prompt, so that an
-    /// engine can save and restore a prefix state. Unset resolves per family at engine
-    /// construction: on for the two qualified reuse paths (the Flash-Next CUDA resume and
-    /// the Qwen3.6 CUDA serve, both default on since the 2026-11-13 qualification), off for
-    /// every other family - the marking would only split their prefill. Set true or false
-    /// explicitly to override the default for every engine; false serves every turn as a full
-    /// prefill. An engine's own `prefix_reuse` key overrides this value for that entry.
+    /// A true value makes the chat handler mark the last message boundary of each prompt. An engine
+    /// can then save and restore a prefix state. An unset value resolves per family at engine
+    /// construction. The default is on for the two qualified reuse paths (the Flash-Next CUDA
+    /// resume and the Qwen3.6 CUDA serve). Both are default on since the 2026-11-13 qualification.
+    /// The default is off for every other family, because the marking would only split their
+    /// prefill. Set true or false explicitly to override the default for every engine. False serves
+    /// every turn as a full prefill. An engine's own `prefix_reuse` key overrides this value for
+    /// that entry.
     #[serde(default)]
     pub(crate) prefix_reuse: Option<bool>,
-    /// True when requests may arm sampler-trace capture with the
-    /// `x-sample-trace` request-body property (boolean, default false).
-    /// The default is false: no request is traced, and the field is
-    /// refused (400) at submit unless this setting permits it. One value
-    /// serves every engine of the process; the trace route and budgets are
-    /// `sampler_trace.rs`'s contract.
+    /// A true value lets requests arm sampler-trace capture with the `x-sample-trace` request-body
+    /// property (boolean, default false). The default is false: no request is traced, and submit
+    /// refuses the field (400) while the setting is false. One value serves every engine of the
+    /// process. The trace route and budgets are `sampler_trace.rs`'s contract.
     #[serde(default)]
     pub(crate) sample_trace: bool,
-    /// True when a runtime-added engine of a family that keeps its card memory for the
-    /// process lifetime (Qwen3.6 dense/moe, Flash-Next) is served by a supervised
-    /// `fifisrv serve --model` worker process instead: stopping that engine ends the
-    /// worker and frees its memory, where the in-process start holds it until restart.
-    /// The default is false: such an add is refused exactly as before, and every other
-    /// family still loads in-process whatever this key says.
+    /// A true value makes a supervised `fifisrv serve --model` worker process serve a runtime-added
+    /// engine instead of the in-process start. This applies to an engine of a family that keeps its
+    /// card memory for the process lifetime (Qwen3.6 dense/moe, Flash-Next). Stopping that engine
+    /// ends the worker and frees its memory. The in-process start holds that memory until restart.
+    /// The default is false: such an add is refused exactly as before. Every other family still
+    /// loads in-process, whatever this key says.
     #[serde(default)]
     pub(crate) supervised_engines: bool,
-    /// Opt-in dynamic single-GPU model residency policy (default: absent / disabled).
-    /// When set, configured engines run in supervised worker processes with at most
-    /// `max_resident` models loaded on the GPU simultaneously, draining checkpoints to disk
-    /// and verifying VRAM release before loading the next model.
+    /// Opt-in dynamic single-GPU model residency policy (default: absent / disabled). A set policy
+    /// makes the configured engines run in supervised worker processes, draining checkpoints to
+    /// disk and checking VRAM release before loading the next model. At most `max_resident` models
+    /// are loaded on the GPU simultaneously.
     #[serde(default)]
     pub(crate) residency: Option<ResidencyOptions>,
-    /// The built web frontend to serve at `/` (`web/dist` after
-    /// `npm run build`). Absent: no frontend routes, as before. The
-    /// shell and its hashed assets are public like `/health`; every API
-    /// route keeps its authentication.
+    /// The built web frontend to serve at `/` (`web/dist` after `npm run build`). Absent: no
+    /// frontend routes, as before. The shell and its hashed assets are public like `/health`. Every
+    /// API route keeps its authentication.
     pub(crate) web_dir: Option<PathBuf>,
     pub(crate) engines: Vec<EngineConfig>,
     /// Original JSON objects for each entry in `engines`, preserved verbatim from `from_file`
@@ -166,10 +164,10 @@ const fn default_residency_vram_tolerance_mib() -> u64 {
     256
 }
 
-/// Opt-in tri-state resolver for `residency.co_resident_admission` and
-/// `FIFI_RESIDENCY_CO_RESIDENT` with strictly opt-in `qualified_default = false` until
-/// multi-model co-resident GPU campaigns qualify automatic activation:
-/// - `FIFI_RESIDENCY_CO_RESIDENT=1|true|on`: `Ok(true)` (explicit opt-in; pre-spawn
+/// Opt-in tri-state resolver for `residency.co_resident_admission` and `FIFI_RESIDENCY_CO_RESIDENT`
+/// with strictly opt-in `qualified_default = false` until multi-model co-resident GPU campaigns
+/// qualify automatic activation:
+/// - `FIFI_RESIDENCY_CO_RESIDENT=1|true|on`: `Ok(true)` (explicit opt-in, with pre-spawn
 ///   `RuntimeMemoryDemand` + `ResourceLedger` admission still strictly enforced).
 /// - `FIFI_RESIDENCY_CO_RESIDENT=0|false|off|no`: `Ok(false)` (explicit rollback).
 /// - Unrecognized non-empty `FIFI_RESIDENCY_CO_RESIDENT`: `Err` startup validation message.
@@ -190,12 +188,13 @@ pub(crate) fn resolve_co_resident_admission_allowed(
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ResidencyOptions {
-    /// Maximum models simultaneously resident on the GPU (`1` single-model swap; `2..=4`
-    /// requires explicit opt-in via `co_resident_admission: true` or `FIFI_RESIDENCY_CO_RESIDENT=1`).
+    /// Maximum models simultaneously resident on the GPU: `1` means a single-model swap,
+    /// and `2..=4` requires explicit opt-in via `co_resident_admission: true`
+    /// or `FIFI_RESIDENCY_CO_RESIDENT=1`.
     pub(crate) max_resident: usize,
-    /// Optional tri-state override for `max_resident > 1` co-resident admission (`None` stays
-    /// opt-in off `false`; `true` opts in with loader-derived VRAM + `ResourceLedger` admission;
-    /// `false` enforces single-resident mode).
+    /// Optional tri-state override for `max_resident > 1` co-resident admission: `None` stays
+    /// opt-in off `false`. `true` opts in with loader-derived VRAM + `ResourceLedger` admission.
+    /// `false` enforces single-resident mode.
     #[serde(default)]
     pub(crate) co_resident_admission: Option<bool>,
     /// Bounded wait for graceful durability drain and worker exit before forcing termination.
@@ -204,7 +203,8 @@ pub(crate) struct ResidencyOptions {
     /// Bounded wait for a newly spawned worker to report ready.
     #[serde(default = "default_residency_load_timeout_secs")]
     pub(crate) load_timeout_secs: u64,
-    /// Optional configured engine id to pre-load at startup; omitted starts all engines dormant.
+    /// Optional configured engine id to pre-load at startup. An omitted value starts all
+    /// engines dormant.
     #[serde(default)]
     pub(crate) initial_engine: Option<String>,
     /// Allowed VRAM drift above pre-load baseline after unload verification (MiB).
@@ -217,9 +217,9 @@ pub(crate) struct ResidencyOptions {
 pub(crate) struct EngineConfig {
     pub(crate) id: String,
     pub(crate) model_dir: PathBuf,
-    /// Directory or GGUF file holding the tokenizer. May be omitted (or `null`) when
-    /// `model_dir` is a `.gguf` file or a directory containing a GGUF with an embedded
-    /// vocabulary; an explicit empty string `""` is always refused.
+    /// Directory or GGUF file holding the tokenizer. The field may be omitted (or `null`) for a
+    /// `model_dir` that is a `.gguf` file or a directory containing a GGUF with an embedded
+    /// vocabulary. An explicit empty string `""` is always refused.
     #[serde(default, deserialize_with = "deserialize_tokenizer_dir")]
     pub(crate) tokenizer_dir: PathBuf,
     pub(crate) family: String,
@@ -233,23 +233,21 @@ pub(crate) struct EngineConfig {
     pub(crate) nemotron: Option<NemotronOptions>,
     /// Options of the `gemma4` family: the session count.
     pub(crate) gemma4: Option<Gemma4Options>,
-    /// Per-entry opt-out of resent-thinking replay (default: the template's
-    /// own resolution — on iff the pinned-template eligibility says so).
-    /// The flag can only turn replay off: `false` disables replay and the
-    /// notice wrap for this entry only, `true` is rejected, and an absent
-    /// flag means the default. `ENGINESRV_THINK_REPLAY=0` forces replay off
-    /// in every case, whatever this field says.
+    /// Per-entry opt-out of resent-thinking replay (default: the template's own resolution — on iff
+    /// the pinned-template eligibility says so). The flag can only turn replay off. `false`
+    /// disables replay and the notice wrap for this entry only. `true` is rejected. An absent flag
+    /// means the default. `ENGINESRV_THINK_REPLAY=0` forces replay off in every case, whatever this
+    /// field says.
     pub(crate) think_replay: Option<bool>,
-    /// Per-entry opt-out of the notice wrap alone. Requires replay to stay
-    /// on; `false` renders demoted notices plain for this entry only.
-    /// Like `think_replay`, the flag can only opt out: `true` is rejected.
+    /// Per-entry opt-out of the notice wrap alone. The flag requires replay to stay on. `false`
+    /// renders demoted notices plain for this entry only. Like `think_replay`, the flag can only
+    /// opt out: `true` is rejected.
     pub(crate) notice_toolwrap: Option<bool>,
-    /// Opt-in spell check reporting: the path of a Hunspell `.dic` word list, with
-    /// the `.aff` rules beside it (same stem) applied when present.
-    /// `POST /v1/spell-check` reports the unknown prose words of a text or of
-    /// USER-role message content with the dictionary's nearest words. The engine
-    /// never changes a prompt; whether to apply a suggestion is the client's
-    /// decision. Absent: the route refuses with 400.
+    /// Opt-in spell check reporting: the path of a Hunspell `.dic` word list. The `.aff` rules
+    /// beside it (same stem) are applied for an existing rules file. `POST /v1/spell-check` reports
+    /// the unknown prose words of a text or of USER-role message content with the dictionary's
+    /// nearest words. The engine never changes a prompt. Whether to apply a suggestion is the
+    /// client's decision. Absent: the route refuses with 400.
     pub(crate) spell_check: Option<PathBuf>,
     /// Word lists layered onto the engine's `spell_check` dictionary, whose words the dictionary
     /// then knows (`fifi`, `gguf`, `prefill`), so the report never carries them. Omitted: the
@@ -258,14 +256,15 @@ pub(crate) struct EngineConfig {
     /// `spell_check` is refused.
     #[serde(default)]
     pub(crate) spell_check_terms: Option<Vec<PathBuf>>,
-    /// This engine's prefix reuse, overriding the file's `prefix_reuse` for this entry
-    /// only: `true` marks the prompt boundary so the engine can save and restore a prefix
-    /// state, `false` serves every turn as a full prefill. Unset takes the file flag when
-    /// it is set, else the family default (`run::default_prefix_reuse`).
+    /// This engine's prefix reuse, overriding the file's `prefix_reuse` for this entry only.
+    /// `true` marks the prompt boundary so the engine can save and restore a prefix state. `false`
+    /// serves every turn as a full prefill. An unset value takes a set file flag, else the family
+    /// default (`run::default_prefix_reuse`).
     pub(crate) prefix_reuse: Option<bool>,
     /// The on-disk prefix cache of this engine: the one object every family that keeps saved
-    /// prefixes in memory takes (`dir`, `quota_bytes`, `enabled`). A family whose options object
-    /// also names it (`qwen36.kv_cache`, `gemma4.kv_cache`) is refused when both are set.
+    /// prefixes in memory takes (`dir`, `quota_bytes`, `enabled`). The server refuses a family
+    /// whose options object also names it (`qwen36.kv_cache`, `gemma4.kv_cache`) with both
+    /// keys set.
     pub(crate) kv_cache: Option<crate::family::kv_disk::KvCacheOptions>,
     /// Opt-in SLO-aware admission control and prefill chunk bounding (default: disabled).
     #[serde(default)]
@@ -336,11 +335,11 @@ where
     }
 }
 
-/// Where the tokenizer is read from when `tokenizer_dir` / `--tokenizer-dir` is omitted:
-/// for a GGUF file path (`.gguf` or GGUF magic), the first shard itself so its embedded header
-/// supplies the vocabulary and chat template without reading unrelated sibling files (except
-/// Inkling text checkpoints, which keep sidecars in their parent directory); for a directory,
-/// the directory itself.
+/// Where the tokenizer is read from for an omitted `tokenizer_dir` / `--tokenizer-dir`: for a GGUF
+/// file path (`.gguf` or GGUF magic), the first shard itself. Thus its embedded header supplies the
+/// vocabulary and chat template without reading unrelated sibling files. The exception is the
+/// Inkling text checkpoints, which keep sidecars in their parent directory. For a directory, the
+/// directory itself.
 pub(crate) fn default_tokenizer_dir(model: &Path) -> PathBuf {
     if crate::family::gguf_select::is_gguf_file(model) || crate::family::gguf_select::is_gguf(model)
     {
@@ -369,9 +368,9 @@ pub(crate) fn check_sensenova_tokenizer_path(
     )))
 }
 
-/// NemoChonk reads the official Tekken v15 `tekken.json` for both backends. A model path, its
-/// first shard, or a GGUF path resolves to its directory; any other tokenizer path must be a
-/// directory holding `tekken.json`. GGUF tokenizer metadata is compatibility metadata only.
+/// NemoChonk reads the official Tekken v15 `tekken.json` for both backends. A model path, its first
+/// shard, or a GGUF path resolves to its directory. Any other tokenizer path must be a directory
+/// holding `tekken.json`. GGUF tokenizer metadata is compatibility metadata only.
 pub(crate) fn check_nemochonk_tokenizer_path(
     model: &Path,
     tokenizer: &Path,
@@ -396,9 +395,9 @@ pub(crate) fn check_nemochonk_tokenizer_path(
 }
 
 impl EngineConfig {
-    /// Returns the resolved [`crate::sched::slo::SloConfig`] (disabled when `slo` is omitted).
-    /// An invalid `slo` block is an error, never a silent disable: a caller that skips the
-    /// startup gate must not serve without the configured admission contract.
+    /// Returns the resolved [`crate::sched::slo::SloConfig`], disabled for an omitted `slo`. An
+    /// invalid `slo` block is an error, never a silent disable: a caller that skips the startup
+    /// gate must not serve without the configured admission contract.
     pub(crate) fn slo_config(&self) -> Result<crate::sched::slo::SloConfig, String> {
         match self.slo.as_ref() {
             None => Ok(crate::sched::slo::SloConfig::disabled()),
@@ -406,9 +405,9 @@ impl EngineConfig {
         }
     }
 
-    /// The on-disk prefix cache object of this engine, whichever family's options carry it, and
-    /// the subdirectory of the default location that family keeps its cache in. `None` for a
-    /// family that has no such cache.
+    /// The on-disk prefix cache object of this engine, whichever family's options carry it. The
+    /// function also returns the subdirectory of the default location that family keeps its cache
+    /// in. The result is `None` for a family that has no such cache.
     pub(crate) fn kv_cache_options(
         &self,
     ) -> Option<(
@@ -458,10 +457,10 @@ impl Config {
     }
 
     /// Rewrites every `family: "qwen"` entry to the family of the shape of the model its directory
-    /// holds (the shape's representative; every model of a shape takes that starter), so the
-    /// starters, protocols, reuse defaults and option gates keep reading a family name this
-    /// build supports. Runs before anything reads the name; a directory that names no model of
-    /// the family, or contradicts itself, is refused here.
+    /// holds. The family is the shape's representative, and every model of a shape takes that
+    /// starter. Thus the starters, protocols, reuse defaults and option gates keep reading a family
+    /// name this build supports. The function runs before anything reads the name. A directory that
+    /// names no model of the family, or contradicts itself, is refused here.
     fn resolve_qwen_family(&mut self) -> Result<(), StartupError> {
         for (index, engine) in self.engines.iter_mut().enumerate() {
             if engine.family != crate::family::spec::QWEN_FAMILY {
@@ -494,10 +493,10 @@ impl Config {
         }
     }
 
-    /// Resolves omitted (`None`) `tokenizer_dir` entries to `model_dir` (or its first GGUF shard)
-    /// only when the entry is a GGUF file or a directory holding a GGUF with an embedded
-    /// vocabulary. Non-GGUF entries and the `fake` family still require an explicit
-    /// `tokenizer_dir`.
+    /// Resolves omitted (`None`) `tokenizer_dir` entries to `model_dir` (or its first GGUF shard).
+    /// This resolution applies only to an entry that is a GGUF file or a directory holding a GGUF
+    /// with an embedded vocabulary. Non-GGUF entries and the `fake` family still require an
+    /// explicit `tokenizer_dir`.
     fn resolve_tokenizer_dirs_collect(&mut self, errors: &mut Vec<String>) {
         for (index, engine) in self.engines.iter_mut().enumerate() {
             if !engine.tokenizer_dir.as_os_str().is_empty()
@@ -567,8 +566,8 @@ impl Config {
     }
 
     /// Moves each engine's `kv_cache` into the options object of its family, which is where the
-    /// family's start reads it, so every family takes one key at the engine. A family that keeps
-    /// no on-disk cache refuses the key, and a family whose options also carry it refuses both.
+    /// family's start reads it. Thus every family takes one key at the engine. A family that keeps
+    /// no on-disk cache refuses the key. A family whose options also carry it refuses both.
     fn fold_kv_cache(&mut self) -> Result<(), StartupError> {
         let mut errors = Vec::new();
         self.fold_kv_cache_collect(&mut errors);
@@ -883,9 +882,10 @@ impl Config {
     }
 }
 
-/// Resolves symlinks when `path` (or its closest existing ancestor) exists on disk and normalizes
-/// lexical `.` components so distinct aliases pointing to the same physical directory are caught
-/// during shared `kv_cache.dir` uniqueness validation.
+/// Resolves symlinks for a `path` that exists on disk, or for a path whose closest existing
+/// ancestor does. The function also normalizes lexical `.` components. Thus distinct aliases
+/// pointing to the same physical directory are caught during shared `kv_cache.dir`
+/// uniqueness validation.
 fn normalize_kv_dir(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -965,8 +965,8 @@ pub struct PreflightEngineSummary {
     pub tokenizer_dir: PathBuf,
 }
 
-/// Structured summary produced by [`preflight_config`] when a configuration passes all checks.
-/// Secret values are never included.
+/// The structured summary that [`preflight_config`] produces for a configuration that passes all
+/// checks. Secret values are never included.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PreflightSummary {
     pub status: &'static str,
@@ -991,13 +991,13 @@ impl PreflightSummary {
     }
 }
 
-/// Validates a configuration file in preflight mode (`fifisrv --check-config`) without
-/// allocating GPU/device memory or binding a TCP port.
+/// Checks a configuration file in preflight mode (`fifisrv --check-config`) without allocating
+/// GPU/device memory or binding a TCP port.
 ///
-/// Checks config JSON syntax and schema, loopback listen address, primary and per-tenant key
-/// environment variables (without revealing values), engine definitions, `web_dir` (when set),
-/// and that every configured local `model_dir` and `tokenizer_dir` exists on disk. Returns all
-/// accumulated validation errors on failure.
+/// Checks config JSON syntax and schema, the loopback listen address, and the primary
+/// and per-tenant key environment variables (without revealing values). The function also checks
+/// the engine definitions, a set `web_dir`, and that every configured local `model_dir`
+/// and `tokenizer_dir` exists on disk. It returns all accumulated validation errors on failure.
 pub fn preflight_config_errors(
     path: &Path,
     lookup: impl Fn(&str) -> Option<String>,
@@ -1089,7 +1089,7 @@ pub fn preflight_config_errors(
     })
 }
 
-/// Validates a configuration file in preflight mode, formatting every accumulated error into one
+/// Checks a configuration file in preflight mode, formatting every accumulated error into one
 /// [`StartupError`] on failure.
 pub fn preflight_config(
     path: &Path,
@@ -1110,8 +1110,8 @@ pub fn preflight_config(
 
 /// Parses `--check-config` CLI invocations.
 ///
-/// Returns `Ok(None)` when `--check-config` is absent so normal CLI dispatch proceeds unchanged.
-/// Accepts:
+/// The function returns `Ok(None)` for an absent `--check-config`, so normal CLI dispatch proceeds
+/// unchanged. Accepts:
 /// - `--check-config --config <path>`
 /// - `--config <path> --check-config`
 /// - `--check-config <path>`

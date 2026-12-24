@@ -1,12 +1,11 @@
 //! The Anthropic Messages endpoints: `POST /v1/messages` and
 //! `POST /v1/messages/count_tokens`.
 //!
-//! The handler implements both paths in `api/openapi.yaml`. The messages
-//! handler converts an Anthropic request body into the `ChatInput` of the
-//! chat pipeline, reuses the chat submit path unchanged, and writes the
-//! reply in the Messages shape. The count_tokens handler parses the same
-//! body and tokenizes the rendered prompt through the chat pipeline's
-//! tokenizer bundle; no engine job runs for it.
+//! The handler implements both paths in `api/openapi.yaml`. The messages handler converts an
+//! Anthropic request body into the `ChatInput` of the chat pipeline. It reuses the chat submit path
+//! unchanged and writes the reply in the Messages shape. The count_tokens handler parses the same
+//! body and tokenizes the rendered prompt through the chat pipeline's tokenizer bundle. No engine
+//! job runs for it.
 //!
 //! The module covers the non-streaming reply and the SSE event stream.
 
@@ -39,8 +38,8 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The route handler. Every pre-header failure is an Anthropic JSON error;
-/// after the headers, the stream sends `event: error`.
+/// The route handler. Every pre-header failure is an Anthropic JSON error. After the headers, the
+/// stream sends `event: error`.
 pub(crate) async fn messages(
     state: State<Arc<AppState>>,
     tenant: Option<Extension<TenantId>>,
@@ -114,8 +113,8 @@ async fn count_reply(
     Ok(Json(json!({"input_tokens": u64::from(prompt_tokens)})).into_response())
 }
 
-/// Walks the error chain for the body limit: `to_bytes` reports a body over the
-/// cap as a `LengthLimitError`; every other read failure is something else.
+/// Walks the error chain for the body limit: `to_bytes` reports a body over the cap as a
+/// `LengthLimitError`. Every other read failure is something else.
 fn is_length_limit(error: &axum::Error) -> bool {
     let mut source: Option<&dyn std::error::Error> = Some(error);
     while let Some(error) = source {
@@ -127,13 +126,11 @@ fn is_length_limit(error: &axum::Error) -> bool {
     false
 }
 
-/// The rollback gate shared by both routes: a serving template without
-/// think replay never sees resent reasoning, so every template — Qwen,
-/// Flint, legacy — keeps the exact bytes it rendered before the replay
-/// feature, whatever the env flags say. With replay on, the field passes
-/// and the template's own keep/drop rule decides which turns show it — and
-/// /v1/chat/completions reasoning_content also replays and wraps then, the
-/// same template serving both surfaces.
+/// The rollback gate shared by both routes: a serving template without think replay never sees
+/// resent reasoning. Thus every template — Qwen, Flint, legacy — keeps the exact bytes it rendered
+/// before the replay feature, whatever the env flags say. With replay on, the field passes and the
+/// template's own keep/drop rule decides which turns show it. In that case, /v1/chat/completions
+/// reasoning_content also replays and wraps, the same template serving both surfaces.
 fn gate_resent_reasoning(
     bundle: &crate::tokenizer::TokenizerBundle,
     messages: &mut [crate::tokenizer::PromptMessage],
@@ -174,8 +171,8 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
     Ok(Json(body).into_response())
 }
 
-/// The body-over-cap failure. `ServerError` has no 413; this writes the contract
-/// status and type directly, outside the shared error table.
+/// The body-over-cap failure. `ServerError` has no 413. This writes the contract status and type
+/// directly, outside the shared error table.
 fn too_large_response() -> Response {
     let body = json!({
         "type": "error",
@@ -263,9 +260,9 @@ fn stop_fields(finish: FinishReason, matched_stop: Option<&str>) -> (&'static st
     }
 }
 
-/// The parser builds the arguments as a JSON object; the fallback keeps a
-/// shape guarantee even if that ever changes. Both the non-streaming input
-/// and the stream's partial_json go through here, so both are valid JSON.
+/// The parser builds the arguments as a JSON object. The fallback keeps a shape guarantee even
+/// against a change of this build. Both the non-streaming input and the stream's partial_json go
+/// through here, so both are valid JSON.
 fn tool_input(arguments: &str) -> Value {
     serde_json::from_str(arguments).unwrap_or_else(|_| json!({}))
 }
@@ -334,9 +331,9 @@ pub(crate) fn parse_anthropic(body: &[u8]) -> Result<AnthropicRequest, ServerErr
     parse_body(body, ParseMode::Messages)
 }
 
-/// Where a parsed Anthropic body is headed. The routes share every field;
-/// only `max_tokens` (required on /v1/messages, accepted-and-ignored on
-/// count_tokens) and `stream` (count_tokens never streams) differ.
+/// Where a parsed Anthropic body is headed. The routes share every field. Only `max_tokens`
+/// (required on /v1/messages, accepted-and-ignored on count_tokens) and `stream` (count_tokens
+/// never streams) differ.
 #[derive(Clone, Copy)]
 enum ParseMode {
     Messages,
@@ -447,9 +444,9 @@ const TOP_LEVEL_FIELDS: &[&str] = &[
     "metadata",
 ];
 
-/// How many distinct unknown field names one process remembers. Past the cap, new
-/// names are dropped silently: a client that sends many unique names inside 16 MiB
-/// bodies must not grow process memory or the log without bound.
+/// How many distinct unknown field names one process remembers. Past the cap, new names are dropped
+/// silently. The reason is that a client that sends many unique names inside 16 MiB bodies must not
+/// grow process memory or the log without bound.
 const FIELD_WARN_CAP: usize = 128;
 /// How many characters of one field name the warning prints, so a crafted name
 /// cannot forge log lines with newlines or escape codes.
@@ -555,8 +552,8 @@ fn push_text(texts: &mut Vec<String>, text: String) {
     }
 }
 
-/// Joins text blocks with a blank line, as the conformance list requires. Media
-/// blocks become notes; nothing else exists in system content.
+/// Joins text blocks with a blank line, as the conformance list requires. Media blocks become
+/// notes. Nothing else exists in system content.
 fn text_blocks(blocks: &[Value], at: &str) -> Result<String, ServerError> {
     let mut texts = Vec::new();
     for block in blocks {
@@ -675,12 +672,11 @@ fn tool_result_message(
     })
 }
 
-/// Assistant content: a string, or an array of text, `thinking`, and `tool_use` blocks.
-/// Thinking blocks ride as `reasoning_content`; the serving template decides
-/// which turns replay them. A template without `think_replay` never sees the
-/// field — the route gate drops it before the render — and the Qwen grammar
-/// strips it at the template as a second layer (`ENGINESRV_THINK_REPLAY=0`
-/// rolls the replay default back to the old bytes).
+/// Assistant content: a string, or an array of text, `thinking`, and `tool_use` blocks. Thinking
+/// blocks ride as `reasoning_content`. The serving template decides which turns replay them. A
+/// template without `think_replay` never sees the field (the route gate drops it before the
+/// render). The Qwen grammar strips it at the template as a second layer
+/// (`ENGINESRV_THINK_REPLAY=0` rolls the replay default back to the old bytes).
 fn assistant_message(content: &Value, at: &str) -> Result<PromptMessage, ServerError> {
     let blocks = match content {
         Value::String(text) => {
@@ -778,8 +774,8 @@ fn plain_message(role: Role, content: String) -> PromptMessage {
     }
 }
 
-/// Anthropic tools wrap into the chat template shape: `input_schema` becomes
-/// `function.parameters`, and the description rides along when the client sent one.
+/// Anthropic tools wrap into the chat template shape: `input_schema` becomes `function.parameters`,
+/// and the description rides along for a client that sent one.
 fn anthropic_tools(value: Option<&Value>) -> Result<Vec<ToolSpec>, ServerError> {
     // Anthropic clients send explicit nulls for omitted optional fields.
     let value = value.filter(|value| !value.is_null());
@@ -859,9 +855,9 @@ fn anthropic_tool_choice(
     }
 }
 
-/// `thinking: {type: enabled|adaptive|disabled}`. Adaptive is Claude Code's
-/// default and maps to enabled. The budget is checked for shape only; the
-/// engine's own thinking control decides what the budget means.
+/// `thinking: {type: enabled|adaptive|disabled}`. Adaptive is Claude Code's default and maps to
+/// enabled. The budget is checked for shape only. The engine's own thinking control decides what
+/// the budget means.
 fn anthropic_thinking(value: Option<&Value>) -> Result<ThinkingControl, ServerError> {
     let value = value.filter(|value| !value.is_null());
     let Some(value) = value else {
@@ -1137,18 +1133,15 @@ fn block_stop(index: u64) -> Event {
     )
 }
 
-/// The Anthropic usage shape. `input_tokens` EXCLUDES the cache-read
-/// tokens (the Anthropic contract), and input + cache_read +
-/// cache_creation sums to the whole prompt whenever the engine reports
-/// reused <= prompt — which the workers guarantee (worker.rs and
-/// batch_worker.rs report reuse only from a prefix of the rendered
-/// prompt), so a client that sums the three (Claude Code does) sees the
-/// same context size as the legacy single field; a fabricated
-/// over-report is clamped, never let through to break the sum. A reader
-/// that consumes `input_tokens` ALONE now sees less than the whole
-/// prompt — that is the contract, not a bug. The split is the shipped
-/// default (wire::CACHE_USAGE_DEFAULT; the redone Claude Code receipts
-/// are recorded in this slice's flip commit message).
+/// The Anthropic usage shape. `input_tokens` EXCLUDES the cache-read tokens (the Anthropic
+/// contract). Input + cache_read + cache_creation sums to the whole prompt for every engine report
+/// of reused <= prompt. The workers guarantee this (worker.rs and batch_worker.rs report reuse only
+/// from a prefix of the rendered prompt). Thus a client that sums the three (Claude Code does) sees
+/// the same context size as the legacy single field. A fabricated over-report is clamped and never
+/// let through to break the sum. A reader that consumes `input_tokens` ALONE now sees less than the
+/// whole prompt — that is the contract, not a bug. The split is the shipped default
+/// (wire::CACHE_USAGE_DEFAULT). The redone Claude Code receipts are recorded in this slice's flip
+/// commit message.
 fn anthropic_usage(usage: &Usage, cache_fields: bool) -> serde_json::Value {
     let output_tokens = usage.completion_tokens();
     if !cache_fields {
@@ -1167,12 +1160,10 @@ fn anthropic_usage(usage: &Usage, cache_fields: bool) -> serde_json::Value {
     })
 }
 
-/// The message_start usage: the cache split is not known until the job
-/// finishes (reused arrives with the final usage), so the start event
-/// carries the full prompt with zero cache fields — input + 0 + 0 equals
-/// the legacy input exactly. The flag is a parameter (like
-/// `anthropic_usage`) so both shapes are testable without the process
-/// environment.
+/// The message_start usage: the cache split is not known until the job finishes (reused arrives
+/// with the final usage). The start event therefore carries the full prompt with zero cache fields
+/// — input + 0 + 0 equals the legacy input exactly. The flag is a parameter (like
+/// `anthropic_usage`) so both shapes are testable without the process environment.
 fn message_start_usage(input_tokens: u32, cache_fields: bool) -> serde_json::Value {
     if !cache_fields {
         return serde_json::json!({"input_tokens": input_tokens, "output_tokens": 0});
@@ -1185,8 +1176,8 @@ fn message_start_usage(input_tokens: u32, cache_fields: bool) -> serde_json::Val
     })
 }
 
-/// The input count is known when the job is accepted; the output count and the final
-/// totals arrive with message_delta.
+/// The input count is known at job acceptance. The output count and the final totals arrive
+/// with message_delta.
 fn message_start(head: &ReplyHead, input_tokens: u32) -> Value {
     json!({
         "type": "message_start",
@@ -1203,8 +1194,8 @@ fn message_start(head: &ReplyHead, input_tokens: u32) -> Value {
     })
 }
 
-/// The bodies are `json!` values, so serialization cannot fail in practice; the fallback
-/// keeps the event shape and logs like any other engine failure.
+/// The bodies are `json!` values, so serialization cannot fail in practice. The fallback keeps the
+/// event shape and logs like any other engine failure.
 fn named(name: &str, body: Value) -> Event {
     match Event::default().event(name).json_data(body) {
         Ok(event) => event,

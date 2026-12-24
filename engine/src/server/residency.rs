@@ -1,12 +1,12 @@
 //! Opt-in single-GPU dynamic model residency manager.
 //!
-//! When `residency` is configured, each configured engine runs inside a supervised
+//! With `residency` configured, each configured engine runs inside a supervised
 //! `fifisrv serve --config` worker process with at most `max_resident` models loaded
-//! simultaneously. On a switch to a dormant model, the manager waits for in-flight
-//! requests on the resident victim, triggers a bounded graceful durability drain
-//! (`SIGTERM`), inspects the worker's structured `DrainOutcome` telemetry, reaps the
-//! process, verifies GPU VRAM returned to baseline, and then loads the target worker
-//! with its exact original configuration (`LoadIdentity` preserved).
+//! simultaneously. On a switch to a dormant model, the manager waits for in-flight requests on the
+//! resident victim. It then triggers a bounded graceful durability drain (`SIGTERM`) and inspects
+//! the worker's structured `DrainOutcome` telemetry. It reaps the process and verifies GPU VRAM
+//! returned to baseline. It then loads the target worker with its exact original configuration
+//! (`LoadIdentity` preserved).
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader};
@@ -127,10 +127,10 @@ const STDERR_TAIL_CAP: usize = 24;
 const READY_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const VRAM_SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
 const VRAM_SETTLE_POLL: Duration = Duration::from_millis(100);
-/// How long a failed slot answers its failure before a request may load it again. A failed load
-/// costs a worker start and the model's recovery window; a client that retries a 503 at once
-/// would repeat it for every request, so the requests inside the cooldown get the failure with
-/// `Retry-After`.
+/// How long a failed slot answers its failure before a request may load it again. A failed
+/// load costs a worker start and the model's recovery window. A client that retries a 503 at
+/// once would repeat it for every request. So the requests inside the cooldown get the failure
+/// with `Retry-After`.
 const FAILED_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// GPU memory reading in MiB.
@@ -177,7 +177,7 @@ pub(crate) struct DrainOutcomeRecord {
     pub(crate) exit_code: Option<i32>,
 }
 
-/// Worker-side GGUF upload telemetry captured from `fifi: load_profile` when `FIFI_LOAD_PROFILE=1`.
+/// Worker-side GGUF upload telemetry captured from `fifi: load_profile` with `FIFI_LOAD_PROFILE=1`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LoadProfileRecord {
     #[serde(default)]
@@ -241,11 +241,11 @@ pub(crate) struct SwitchReceipt {
     pub(crate) predictive_stage: Option<PredictiveStageReceipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) host_weight_backing: Option<HostWeightBackingReceipt>,
-    /// Pre-spawn planned device memory requirement for the loaded worker (bytes), when
-    /// co-resident / multi-slot admission estimation is active (`max_resident > 1`).
+    /// Pre-spawn planned device memory requirement for the loaded worker (bytes), under active
+    /// co-resident / multi-slot admission estimation (`max_resident > 1`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) planned_device_bytes: Option<u64>,
-    /// Post-load observed device VRAM delta attributed to this load (bytes), when probed.
+    /// Post-load observed device VRAM delta attributed to this load (bytes), for a probed load.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) observed_device_delta_bytes: Option<u64>,
     /// Signed calibration difference `observed_device_delta_bytes - planned_device_bytes` (bytes).
@@ -258,7 +258,7 @@ pub(crate) struct SwitchReceipt {
 }
 
 /// Why a request could not reach its managed engine. A failed load leaves the engine not
-/// serviceable until a later request reloads it; the answer carries the rest of the cooldown as
+/// serviceable until a later request reloads it. The answer carries the rest of the cooldown as
 /// `Retry-After` (`supervisor.rs` builds the response).
 #[derive(Debug)]
 pub(crate) struct ResidencyRefusal {
@@ -282,8 +282,9 @@ pub(crate) struct ManagedEngineRow {
     pub(crate) instance_id: Option<String>,
     pub(crate) error: Option<String>,
     pub(crate) degradation: Option<String>,
-    /// The accounting snapshot the worker's execution owner published, when it carried one. It
-    /// is reported for diagnosis and cross-validation only; no reservation is released from it.
+    /// The accounting snapshot the worker's execution owner published, for a worker that carried
+    /// one. It is reported for diagnosis and cross-validation only. No reservation is released
+    /// from it.
     pub(crate) accounting: Option<crate::family::mem::accounting_report::AccountingReport>,
 }
 
@@ -330,7 +331,8 @@ struct LiveWorker {
     instance_id: Option<String>,
     /// What the worker's engine said it serves without, once it reported ready.
     degradation: Option<String>,
-    /// The accounting snapshot the worker's execution owner published, when it carried one.
+    /// The accounting snapshot the worker's execution owner published, for a worker that
+    /// carried one.
     accounting: Option<crate::family::mem::accounting_report::AccountingReport>,
     process: Mutex<Option<WorkerProcess>>,
     config_path: PathBuf,
@@ -358,8 +360,8 @@ impl LiveWorker {
     }
 
     /// Sends SIGTERM and waits synchronously up to `timeout` for graceful durability drain
-    /// and exit, returning the observed `DrainOutcomeRecord`. Only uses SIGKILL if `timeout`
-    /// expires.
+    /// and exit, returning the observed `DrainOutcomeRecord`. It uses SIGKILL only after
+    /// `timeout` expires.
     fn graceful_stop(&self, timeout: Duration) -> DrainOutcomeRecord {
         let mut process = self.process.lock().unwrap_or_else(poison).take();
         let mut forced_kill = false;
@@ -462,7 +464,7 @@ struct ManagedSlot {
     inflight: usize,
     load_count: u64,
     last_used_seq: u64,
-    /// When the phase became `Failed`; the cooldown starts there.
+    /// The moment the phase became `Failed`. The cooldown starts there.
     failed_at: Option<Instant>,
     owner_id: ResourceOwnerId,
     resident_allocs: Vec<CommittedAllocation>,
@@ -633,8 +635,8 @@ pub(crate) struct ResidencyManager {
     inflight_zero: Notify,
 }
 
-/// A test-only seam between the reconciliation's category decisions and its releases, so a
-/// regression can invalidate the commitment at exactly the point the original defect could.
+/// A test-only seam between the reconciliation's category decisions and its releases. A regression
+/// can thus invalidate the commitment at exactly the point where the original defect could.
 #[cfg(test)]
 type BeforeReleaseHook = Box<dyn Fn(&str) + Send + Sync>;
 
@@ -945,8 +947,8 @@ impl ResidencyManager {
     }
 
     /// Starts opt-in advisory in-process page-cache warming for a dormant managed engine ahead of
-    /// an expected model switch. Returns `false` when predictive staging is disabled, the target
-    /// is unknown, or the target is already resident.
+    /// an expected model switch. Returns `false` for disabled predictive staging, an unknown
+    /// target, or an already resident target.
     #[cfg_attr(
         not(test),
         allow(
@@ -1062,7 +1064,7 @@ impl ResidencyManager {
         self.policy.initial_engine.as_deref()
     }
 
-    /// True when at least one managed engine is configured.
+    /// True with at least one managed engine configured.
     pub(crate) fn has_engines(&self) -> bool {
         !self.inner.lock().unwrap_or_else(poison).slots.is_empty()
     }
@@ -1198,7 +1200,7 @@ impl ResidencyManager {
     }
 
     /// `/health`'s inference readiness: an alive worker set can hold a model that is not
-    /// serviceable after a failed load. Ids and counts only; the route is public.
+    /// serviceable after a failed load. Ids and counts only. The route is public.
     pub(crate) fn readiness(&self) -> Value {
         let inner = self.inner.lock().unwrap_or_else(poison);
         let mut ready = 0;
@@ -1216,9 +1218,8 @@ impl ResidencyManager {
 
     /// Ensures `target_id` is resident and returns an RAII [`ResidentLease`].
     ///
-    /// If a residency switch is needed, the unload + load runs inside a detached
-    /// coordinator task so cancelling an incoming HTTP request never strands a half-stopped
-    /// GPU worker.
+    /// A needed residency switch runs its unload + load inside a detached coordinator task.
+    /// Cancelling an incoming HTTP request thus never strands a half-stopped GPU worker.
     pub(crate) async fn ensure_resident(
         self: &Arc<Self>,
         target_id: &str,
@@ -1278,7 +1279,7 @@ impl ResidencyManager {
             .map_err(|message| self.failed_refusal(target_id, message))
     }
 
-    /// A failed switch as the request's refusal: a slot in its cooldown says when a retry can
+    /// A failed switch as the request's refusal: a slot in its cooldown says the time a retry can
     /// reload it.
     fn failed_refusal(&self, target_id: &str, message: String) -> ResidencyRefusal {
         let inner = self.inner.lock().unwrap_or_else(poison);
@@ -2653,7 +2654,7 @@ impl ResidencyManager {
     }
 
     /// Explicitly drains and unloads one resident worker cleanly inside the serialized residency
-    /// lock, returning `Ok(true)` if a resident (or crashed) slot was unloaded.
+    /// lock, returning `Ok(true)` for an unloaded resident (or crashed) slot.
     #[cfg(test)]
     pub(crate) async fn unload_engine(&self, target_id: &str) -> Result<bool, String> {
         let _switch_guard = self.switch_lock.lock().await;
@@ -7265,12 +7266,12 @@ mod resolved_excess_tests {
     }
 }
 
-/// What the parent holds for one reservation when a report arrives. The parent stays the
-/// reservation owner; a report only describes what the worker committed under this commitment.
+/// What the parent holds for one reservation at report time. The parent stays the reservation
+/// owner. A report only describes what the worker committed under this commitment.
 ///
-/// This and the reconciliation below are the bounded qualification fixture: they are qualified
-/// here, and they become a production path when reservation identity reaches the worker and the
-/// owners report occupancy, liveness and outstanding credit.
+/// This and the reconciliation below are the bounded qualification fixture. They are qualified
+/// here. They become a production path after reservation identity reaches the worker and the owners
+/// report occupancy, liveness and outstanding credit.
 #[cfg(test)]
 struct ParentCommitment {
     reservation_id: String,
@@ -7297,11 +7298,12 @@ enum Reconciliation {
 
 /// Reconciles one reservation against one authoritative report, inside the parent's transaction.
 ///
-/// A report never releases by itself: the amount released is bounded by what the admission owner
-/// explicitly relinquished, and by the credit that must stay for the finalized requirement and any
-/// outstanding commitment. Anything the report does not establish — worker identity, reservation
+/// A report never releases by itself. What the admission owner explicitly relinquished bounds the
+/// amount released. The credit that must stay for the finalized requirement and any outstanding
+/// commitment bounds it as well. Anything the report does not establish withholds the release
+/// and keeps the commitment. The report must establish each of worker identity, reservation
 /// identity, commitment version, the lifecycle invariant, occupancy, liveness, the finalized
-/// requirement or the outstanding credit — withholds the release and keeps the commitment.
+/// requirement and the outstanding credit.
 #[cfg(test)]
 fn reconcile_reservation_from_report(
     reservation: LedgerReservation,
@@ -7634,7 +7636,7 @@ mod report_reconciliation_tests {
 pub(crate) struct ReportReconciliation {
     /// Bytes released back to the ledger, summed over the categories that were eligible.
     pub(crate) released_bytes: u64,
-    /// Why nothing was released, when nothing was.
+    /// Why nothing was released, in a reconciliation that released nothing.
     pub(crate) withheld: Option<&'static str>,
 }
 
@@ -7678,7 +7680,8 @@ impl ResidencyManager {
         Some((instance_id, report))
     }
 
-    /// Refreshes one resident worker's observation and reconciles it when it is eligible.
+    /// Refreshes one resident worker's observation and reconciles that observation, for an
+    /// eligible worker.
     ///
     /// Residency owns the observation, the eligibility decision and the parent transaction. The
     /// report never releases capacity by itself: the parent supplies the requirement and the
@@ -7851,9 +7854,10 @@ impl ResidencyManager {
     }
 }
 
-/// Builds the category commitments carried by a worker grant: every device reservation, plus the
-/// parent's host persistent reservation when one was made, stated under `ExpertWeights` on its
-/// own physical domain so a host report can be reconciled against the promise the parent owes.
+/// Builds the category commitments carried by a worker grant. The commitments cover every device
+/// reservation, plus any host persistent reservation the parent made, stated under
+/// `ExpertWeights` on its own physical domain. So a host report can be reconciled against the
+/// promise the parent owes.
 fn grant_category_commitments(
     dev_reservations: &[(ResourceCategory, LedgerReservation)],
     host_persistent_reservation: Option<&LedgerReservation>,

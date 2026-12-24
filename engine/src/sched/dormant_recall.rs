@@ -1,9 +1,9 @@
 //! Shared dormant-block residency controller for sparse KV recall.
 //!
-//! Tracks per-block EMA attention utility across committed token blocks (`0..num_blocks`),
-//! protects prefix sink and trailing recent blocks, demotes cold blocks under watermark
-//! hysteresis into `CappedStub { chunk_id }` entries, and schedules promotion back to `Hot`
-//! when sparse top-K selection touches capped blocks.
+//! Tracks per-block EMA attention utility across committed token blocks (`0..num_blocks`). The
+//! controller protects the prefix sink and the trailing recent blocks. It demotes cold blocks under
+//! watermark hysteresis into `CappedStub { chunk_id }` entries. It schedules promotion back to
+//! `Hot` for a sparse top-K selection that touches capped blocks.
 
 use std::collections::BTreeSet;
 
@@ -90,7 +90,8 @@ pub(crate) struct RecallPlan {
     pub(crate) promotions: Vec<(usize, [u8; 32])>,
     /// Hot blocks demoted to `CappedStub` in lowest-EMA-utility order (ties by lowest index).
     pub(crate) demotions: Vec<(usize, [u8; 32])>,
-    /// True when at least one dormant block was promoted and dormant mass met the stall threshold.
+    /// True for a step with at least one promoted dormant block and a dormant mass that met the
+    /// stall threshold.
     pub(crate) stall_for_recall: bool,
     /// Fraction of observed attention mass landing on blocks that were `CappedStub` prior to recall.
     pub(crate) dormant_mass_share: f32,
@@ -158,12 +159,12 @@ impl DormantBlockTracker {
         self.residencies.len()
     }
 
-    /// Returns the residency state of `block`, if present.
+    /// For a tracked `block`, returns its residency state.
     pub(crate) fn residency(&self, block: usize) -> Option<BlockResidency> {
         self.residencies.get(block).copied()
     }
 
-    /// Returns the EMA attention utility of `block`, if present.
+    /// For a tracked `block`, returns its EMA attention utility.
     pub(crate) fn utility(&self, block: usize) -> Option<f32> {
         self.utilities.get(block).copied()
     }
@@ -188,8 +189,8 @@ impl DormantBlockTracker {
         self.utilities.clear();
     }
 
-    /// Rewinds tracked state to `committed_tokens` after a prefix restore, marking
-    /// remaining blocks `Hot` when requested.
+    /// Rewinds tracked state to `committed_tokens` after a prefix restore. On request, it also
+    /// marks the remaining blocks `Hot`.
     pub(crate) fn rewind_to(&mut self, committed_tokens: usize, all_hot_before: bool) {
         let num_blocks = committed_tokens.div_ceil(self.config.block_tokens);
         self.committed_tokens = committed_tokens;
@@ -240,8 +241,9 @@ impl DormantBlockTracker {
         self.committed_tokens = self.committed_tokens.max(committed_tokens);
     }
 
-    /// Validates step observations, updates EMA utilities, promotes recalled or protected stubs,
-    /// and demotes lowest-utility eligible blocks when hot count exceeds the high watermark.
+    /// Validates step observations, updates EMA utilities, and promotes recalled or protected
+    /// stubs. The tracker also demotes lowest-utility eligible blocks for a hot count above the
+    /// high watermark.
     pub(crate) fn observe_and_plan(
         &mut self,
         committed_tokens: usize,
@@ -260,8 +262,9 @@ impl DormantBlockTracker {
     }
 
     /// Like [`Self::observe_and_plan`], with explicit `update_ema` control (preventing synthetic
-    /// priors from diluting real attention EMA utilities) and a pre-mutation `admissible_limit`
-    /// callback bounding demotions to what the cold storage tiers can safely hold.
+    /// priors from diluting real attention EMA utilities). The function also takes a pre-mutation
+    /// `admissible_limit` callback. The callback bounds demotions to what the cold storage tiers
+    /// can safely hold.
     pub(crate) fn observe_and_plan_bounded(
         &mut self,
         committed_tokens: usize,

@@ -1,10 +1,9 @@
-//! Routing rules: the scheduler design ("Request flow") and the server design
-//! ("Session handling"). A named session (`x-session`) is an attribution
-//! binding: the first request that carries it binds it to the engine that
-//! serves it, and later requests with the same id return to that engine.
-//! It carries no conversation state of its own; the chat history is the
-//! client's. The registry is bounded and evicts the least recently used
-//! binding, after which the id binds again on its next request.
+//! Routing rules: the scheduler design ("Request flow") and the server design ("Session
+//! handling"). A named session (`x-session`) is an attribution binding. The first request that
+//! carries it binds it to the engine that serves it. Later requests with the same id return to
+//! that engine. It carries no conversation state of its own. The chat history is the client's. The
+//! registry is bounded and evicts the least recently used binding, after which the id binds again
+//! on its next request.
 
 use super::auth::{KeyTable, TenantId};
 use super::error::ServerError;
@@ -44,26 +43,24 @@ pub(crate) struct EngineEntry {
     pub(crate) handle: EngineHandle,
     pub(crate) bundle: Arc<TokenizerBundle>,
     /// The most tokens of prompt plus completion that the engine accepts. The family of the engine
-    /// reports it when it starts. The chat handler reads no other source for it.
+    /// reports it at the start. The chat handler reads no other source for it.
     pub(crate) context_limit: u32,
-    /// True when the chat handler sends the prompt boundary of each job to the engine
+    /// True for a chat handler that sends the prompt boundary of each job to the engine
     /// (`prefix_reuse` in the configuration file).
     pub(crate) prefix_reuse: bool,
-    /// Why prefix reuse is on or off for this engine: the family default's reason when neither
-    /// key is set, or the configuration key that decided it. `GET /v1/system` reports it.
+    /// Why prefix reuse is on or off for this engine: the family default's reason with neither key
+    /// set, or the configuration key that decided it. `GET /v1/system` reports it.
     pub(crate) prefix_reuse_reason: String,
-    /// The warm tokenizer keeps the active conversation's rendered head and IDs.
-    /// A proven turn can serve an exact retry when its inputs and tokenizer match.
-    /// With seeded retries and an extra byte budget, one displaced turn may also
-    /// retain its IDs for a retry after another conversation has used this engine.
-    /// An edited history goes through the normal append or full-encode checks.
-    /// The tokenizer reports its retained allocations through `accounted_bytes()`.
-    /// The cache is per engine, keyed by content and not per session:
-    /// one active slot plus one displaced slot. The first eligible
-    /// request initializes this cache.
+    /// The warm tokenizer keeps the active conversation's rendered head and IDs. A proven turn can
+    /// serve an exact retry with matching inputs and tokenizer. With seeded retries and an extra
+    /// byte budget, one displaced turn may also retain its IDs. A retry can then use them after
+    /// another conversation has used this engine. An edited history goes through the normal append
+    /// or full-encode checks. The tokenizer reports its retained allocations through
+    /// `accounted_bytes()`. The cache is per engine, keyed by content and not per session: one
+    /// active slot plus one displaced slot. The first eligible request initializes this cache.
     pub(crate) warm: std::sync::Arc<std::sync::Mutex<Option<crate::tokenizer::WarmTurnCache>>>,
-    /// Bounded exact deterministic chat response cache for this engine entry. Dropped when the
-    /// entry is replaced, so engine restarts never reuse stale responses.
+    /// Bounded exact deterministic chat response cache for this engine entry. The replacement of
+    /// the entry drops the cache, so engine restarts never reuse stale responses.
     pub(crate) chat_cache: std::sync::Arc<super::chat_cache::ChatResponseCache>,
     /// The sampling defaults of this engine: the `temperature`, `top_p`, `top_k` and
     /// `repetition_penalty` that its `model_dir/generation_config.json` sets, with the contract
@@ -72,10 +69,10 @@ pub(crate) struct EngineEntry {
     /// policy (`defaults_file_extensions`).
     pub(crate) defaults: SamplingDefaults,
     /// Whether the extensions policy (`FIFI_SAMPLING_FILE_EXTENSIONS`) governed the read of this
-    /// engine's defaults: `do_sample: false` then makes the default greedy and the file's
-    /// `repetition_penalty` is the default of a request that omits it. Recorded at start from the
-    /// loader's result, so the start line and `GET /v1/system` report the policy that applied
-    /// without a second read.
+    /// engine's defaults. Under that policy, `do_sample: false` makes the default greedy, and the
+    /// file's `repetition_penalty` is the default of a request that omits it. Recorded at start
+    /// from the loader's result, so the start line and `GET /v1/system` report the policy that
+    /// applied without a second read.
     pub(crate) defaults_file_extensions: bool,
     /// The resolved per-key configuration rows retained at start for
     /// `GET /v1/system` (the `config effective` view over the settings the
@@ -87,16 +84,15 @@ pub(crate) struct EngineEntry {
     pub(crate) model_dir: std::path::PathBuf,
     /// The family name the engine was started as.
     pub(crate) family: String,
-    /// The spell-check dictionary this engine reports through, shared with every engine
-    /// that names the same word list; `None` when the entry sets no `spell_check` key or
-    /// the dictionary could not be loaded. The tokenizer never reads it.
+    /// The spell-check dictionary this engine reports through, shared with every engine that names
+    /// the same word list. `None` for an entry with no `spell_check` key or with a dictionary that
+    /// could not be loaded. The tokenizer never reads it.
     pub(crate) spell_check: Option<Arc<crate::text::spellcheck::SpellChecker>>,
 }
 
 impl EngineEntry {
-    /// True when stopping this engine does not return its device or host
-    /// memory: the family allocates its weights for the life of the
-    /// process, so the memory returns when the server restarts.
+    /// True for a stop of this engine that returns no device or host memory. The family allocates
+    /// its weights for the life of the process. Thus a server restart returns the memory.
     pub(crate) fn memory_held_until_restart(&self) -> bool {
         super::run::holds_memory_until_restart(&self.family)
     }
@@ -106,25 +102,22 @@ type PromptMemoryMap = Arc<Mutex<HashMap<(String, String), Vec<u32>>>>;
 
 pub(crate) struct AppState {
     keys: KeyTable,
-    /// The engines this process serves, as one immutable snapshot:
-    /// a runtime add or removal swaps the whole list, so a reader
-    /// either sees the old set or the new one, never a half swap.
+    /// The engines this process serves, as one immutable snapshot. A runtime add or removal swaps
+    /// the whole list. Thus a reader either sees the old set or the new one, never a half swap.
     engines: RwLock<Arc<[Arc<EngineEntry>]>>,
-    /// Engines added through the runtime API, by id. The API may
-    /// remove only what it added; boot engines live and die with the
-    /// process, because their `Engine` owners sit on `run`'s stack.
+    /// Engines added through the runtime API, by id. The API may remove only what it added. Boot
+    /// engines live and die with the process, because their `Engine` owners sit on `run`'s stack.
     owned: Mutex<HashMap<String, crate::sched::worker::Engine>>,
     /// Runtime engines whose shutdown is still running, by id: a second
     /// stop of the same id answers "shutting down", not "unknown".
     stopping: Mutex<HashSet<String>>,
     /// Families whose weights live for the process (see
-    /// `EngineEntry::memory_held_until_restart`), each mapped to the
-    /// engine id that started it. A family stays here after its engine
-    /// stops: its memory is still held, so a new start is refused up
-    /// front.
+    /// `EngineEntry::memory_held_until_restart`), each mapped to the engine id
+    /// that started it. A family stays here after its engine stops: its memory
+    /// is still held, so a new start is refused up front.
     pinned: Mutex<HashMap<String, String>>,
-    /// Derives one engine configuration from a model directory:
-    /// `serve --model`'s own `build_config`; tests substitute one.
+    /// Derives one engine configuration from a model directory: `serve --model`'s own
+    /// `build_config`. Tests substitute one.
     derive: DeriveFn,
     /// The hub bridge: search, cache listing, download jobs. Shared
     /// state is all locks and atomics, so handlers clone the Arc.
@@ -133,9 +126,9 @@ pub(crate) struct AppState {
     requests: AtomicU64,
     keep_alive: Duration,
     log: Box<dyn Fn(&str) + Send + Sync>,
-    /// The monitor's event ring, fed by lifecycle calls and the hub's
-    /// download events, read by `GET /v1/logs`. Bounded by EVENT_CAP;
-    /// lines are server-authored lifecycle text, never request text.
+    /// The monitor's event ring, fed by lifecycle calls and the hub's download events, read by
+    /// `GET /v1/logs`. Bounded by EVENT_CAP. Lines are server-authored lifecycle text, never
+    /// request text.
     events: Arc<Mutex<VecDeque<EventLine>>>,
     request_log: Sink,
     /// The monitor's recent-request ring, fed by the served routes' log
@@ -155,23 +148,22 @@ pub(crate) struct AppState {
     /// workers instead of loading in-process: the config's
     /// `supervised_engines` setting, set once at boot.
     supervised_engines: std::sync::atomic::AtomicBool,
-    /// The sampler-trace ring, fed by submit when a request arms capture
-    /// and read by `GET /v1/sampler-trace`.
+    /// The sampler-trace ring, fed by submit for a request that arms capture, and read by
+    /// `GET /v1/sampler-trace`.
     traces: SamplerTraceRing,
     /// The previous prompt ids per `(tenant_scope, model)`, for the request log's LCP row.
     prompt_memory: PromptMemoryMap,
-    /// The built frontend directory served at `/`, when configured.
+    /// The built frontend directory served at `/` for a configuration that sets one.
     web_dir: Option<std::path::PathBuf>,
-    /// True when the listening socket is bound to a loopback address.
+    /// True for a listening socket that is bound to a loopback address.
     loopback_listener: bool,
     /// In-memory loopback web sessions (revoked automatically on restart).
     web_sessions: super::web_session::WebSessionStore,
     /// Named-session bindings: session id → engine id and last use
     /// (Unix milliseconds). Bounded by SESSION_CAP with LRU eviction.
     sessions: Mutex<HashMap<String, (String, u64)>>,
-    /// The last GPU telemetry snapshot and when it was taken. The
-    /// monitor polls every 5 s; the subprocess probe is cached so the
-    /// poll cannot spawn it more than once per TELEMETRY_TTL.
+    /// The last GPU telemetry snapshot and the time it was taken. The monitor polls every 5 s. The
+    /// subprocess probe is cached, so the poll cannot spawn it more than once per TELEMETRY_TTL.
     telemetry: Mutex<Option<(std::time::Instant, serde_json::Value)>>,
     /// Lock-free completed-request token & phase-time counters for serving energy efficiency.
     serving_counters: Arc<super::nvml::ServingTokenCounters>,
@@ -179,7 +171,7 @@ pub(crate) struct AppState {
     nvml: std::sync::OnceLock<Arc<super::nvml::NvmlSampler>>,
     /// Opt-in single-GPU dynamic model residency manager (`residency` config block).
     residency: Option<Arc<super::residency::ResidencyManager>>,
-    /// The spell-check requests served at once; see `SPELL_CHECK_SLOTS`.
+    /// The spell-check requests served at once. See `SPELL_CHECK_SLOTS`.
     spell_check_slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -218,9 +210,8 @@ fn push_event(ring: &mut VecDeque<EventLine>, line: &str) {
     });
 }
 
-/// Why `remove_engine` refused: the id names an engine the boot
-/// configuration owns (removable only by restart), or no engine at
-/// all.
+/// Why `remove_engine` refused: the id names an engine the boot configuration
+/// owns (removable only by restart), or no engine at all.
 #[derive(Debug, PartialEq)]
 pub(crate) enum RemoveRefused {
     BootEngine,
@@ -296,8 +287,8 @@ impl AppState {
         self.residency.as_ref()
     }
 
-    /// A permit for one spell-check request, or `None` when every slot is taken. The
-    /// permit is held for the whole scan and released when the request ends.
+    /// A permit for one spell-check request, or `None` with every slot taken. The permit is held
+    /// for the whole scan and released at the end of the request.
     pub(crate) fn spell_check_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         Arc::clone(&self.spell_check_slots).try_acquire_owned().ok()
     }
@@ -346,7 +337,8 @@ impl AppState {
         self.traces.register(id, tenant, meta, buffer);
     }
 
-    /// One reply's trace metadata and buffer, when still retained and owned by `tenant`.
+    /// One reply's trace metadata and buffer, for a trace that is still retained and owned
+    /// by `tenant`.
     pub(crate) fn sampler_trace(
         &self,
         id: &str,
@@ -369,7 +361,7 @@ impl AppState {
         self.web_dir.as_deref()
     }
 
-    /// Loopback web sessions are active only when `web_dir` is served on a loopback socket.
+    /// Loopback web sessions are active only for a `web_dir` that is served on a loopback socket.
     pub(crate) fn web_sessions_enabled(&self) -> bool {
         self.web_dir.is_some() && self.loopback_listener
     }
@@ -426,7 +418,7 @@ impl AppState {
         let _ = self.nvml.set(sampler);
     }
 
-    /// Returns the active opt-in NVML sampler, or `None` when `FIFI_NVML_TELEMETRY` is off.
+    /// Returns the active opt-in NVML sampler, or `None` with `FIFI_NVML_TELEMETRY` off.
     pub(crate) fn nvml_telemetry(&self) -> Option<&Arc<super::nvml::NvmlSampler>> {
         self.nvml.get()
     }
@@ -519,11 +511,10 @@ impl AppState {
         )))
     }
 
-    /// A known session returns to its bound engine; an explicit engine
-    /// or model that disagrees with the binding is a 404, because the
-    /// session does not exist there. An unknown session binds to the
-    /// engine the request's own routing picks, and a session with no
-    /// routing field at all stays a 404, as before sessions existed.
+    /// A known session returns to its bound engine. An explicit engine or model that disagrees with
+    /// the binding is a 404, because the session does not exist there. An unknown session binds to
+    /// the engine the request's own routing picks. A session with no routing field at all stays a
+    /// 404, as before sessions existed.
     fn resolve_session(
         &self,
         id: &str,
@@ -581,7 +572,7 @@ impl AppState {
         Ok(entry)
     }
 
-    /// A fresh-enough telemetry snapshot, when one is cached.
+    /// A cached telemetry snapshot that is still fresh enough.
     pub(crate) fn telemetry_cached(&self) -> Option<serde_json::Value> {
         let guard = self
             .telemetry
@@ -702,8 +693,8 @@ impl AppState {
         self.derive
     }
 
-    /// The engine that holds `family`'s process-lifetime memory, when
-    /// one was ever started in this process, and whether it still runs.
+    /// The engine that holds `family`'s process-lifetime memory, for a family ever started in this
+    /// process, and whether it still runs.
     pub(crate) fn pinned_holder(&self, family: &str) -> Option<(String, bool)> {
         let id = self
             .pinned
@@ -756,8 +747,8 @@ impl AppState {
             .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// The engine id a session is bound to, when it has one: the
-    /// proxy path's read side of `resolve_session`.
+    /// The engine id of a session that has a binding: the proxy path's read side
+    /// of `resolve_session`.
     pub(crate) fn session_binding(&self, id: &str) -> Option<String> {
         let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         sessions.get_mut(id).map(|(engine_id, used)| {
@@ -807,15 +798,16 @@ impl AppState {
         &self.hf
     }
 
-    /// True when `id` names a served engine, a supervised worker, or a residency-managed engine.
+    /// True for an `id` that names a served engine, a supervised worker, or a
+    /// residency-managed engine.
     pub(crate) fn engine_exists(&self, id: &str) -> bool {
         self.engines().iter().any(|entry| entry.id == id)
             || self.workers.contains(id)
             || self.residency.as_ref().is_some_and(|r| r.contains(id))
     }
 
-    /// True when the runtime API — not the boot configuration —
-    /// owns this engine id, and can therefore remove it.
+    /// True for an engine id that the runtime API — not the boot configuration — owns, and can
+    /// therefore remove.
     pub(crate) fn owns_engine(&self, id: &str) -> bool {
         self.owned
             .lock()
@@ -823,14 +815,12 @@ impl AppState {
             .contains_key(id)
     }
 
-    /// Registers one runtime-started engine, refusing an id the
-    /// list already carries: the collision check runs under the
-    /// list's write lock, so two concurrent adds cannot both pass
-    /// it and strand an `Engine` (which only `shutdown` joins).
-    /// The list is updated before `owned`, the order `remove_engine`
-    /// reads in reverse, so the two cannot interleave into a listed
-    /// but unremovable engine. On refusal the caller owns the
-    /// `Engine` and must shut it down itself.
+    /// Registers one runtime-started engine, refusing an id the list already carries. The
+    /// collision check runs under the list's write lock. Thus two concurrent adds cannot both pass
+    /// it and strand an `Engine` (which only `shutdown` joins). The list is updated before
+    /// `owned`, the order `remove_engine` reads in reverse, so the two cannot interleave into a
+    /// listed but unremovable engine. On refusal the caller owns the `Engine` and must shut it
+    /// down itself.
     #[cfg(test)]
     pub(crate) fn add_engine(
         &self,
@@ -882,11 +872,9 @@ impl AppState {
         Ok(shared)
     }
 
-    /// Removes one runtime-added engine: the id leaves the list
-    /// first (new requests 404 instead of submitting to a stopping
-    /// engine), then its session bindings drop so they rebind, then
-    /// the worker thread stops and joins. `Engine::shutdown` cancels
-    /// the running and every queued job.
+    /// Removes one runtime-added engine. First the id leaves the list (new requests 404 instead of
+    /// submitting to a stopping engine). Then its session bindings drop so they rebind. Then the
+    /// worker thread stops and joins. `Engine::shutdown` cancels the running and every queued job.
     pub(crate) fn remove_engine(
         &self,
         id: &str,
@@ -1011,9 +999,9 @@ impl AppState {
     }
 }
 
-/// The recorded failure of one engine in the wire form both the
-/// models list and the runtime engine list carry: the stage that
-/// refused it (for example `admission`) and the loader's own message.
+/// The recorded failure of one engine in the wire form that both the models list and the runtime
+/// engine list carry. The wire form holds the stage that refused the engine (for example
+/// `admission`) and the loader's own message.
 pub(crate) fn engine_error_info(entry: &EngineEntry) -> Option<EngineErrorInfo> {
     entry.handle.failure_info().map(|failure| EngineErrorInfo {
         code: failure.code,

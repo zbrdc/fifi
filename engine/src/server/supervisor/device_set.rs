@@ -1,6 +1,6 @@
-//! CUDA parent preflight. This does not route managed model loads. It requires
-//! an explicit lease in full UUIDs; neither NVML indices nor the first SMI row
-//! establish CUDA ordinal order. Discovery supplies planning identities only.
+//! CUDA parent preflight. This does not route managed model loads. It requires an explicit lease in
+//! full UUIDs. Neither NVML indices nor the first SMI row establish CUDA ordinal order. Discovery
+//! supplies planning identities only.
 use super::{
     HostFacts, HostLedger, IssuedWorkerGrantGuard, MIB_BYTES, Provenance, ResourceLedger,
     ResourceOwnerKind, WorkerProcess, is_integrated_uma_host,
