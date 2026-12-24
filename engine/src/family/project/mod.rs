@@ -100,6 +100,18 @@ pub(crate) trait Projector {
 
     fn linear(&mut self, weight: &Self::Weight, x: &[f32]) -> Result<Vec<f32>, EngError>;
 
+    /// Projects every row of `xs` through `weight`: `y[t] = xs[t] · Wᵀ`, in input order.
+    ///
+    /// The default calls [`Self::linear`] per row. A projector that streams a matrix from
+    /// storage reads each stored row once instead of once per row of `xs`.
+    fn linear_rows(
+        &mut self,
+        weight: &Self::Weight,
+        xs: &[Vec<f32>],
+    ) -> Result<Vec<Vec<f32>>, EngError> {
+        xs.iter().map(|x| self.linear(weight, x)).collect()
+    }
+
     /// Name-based compute on a device-resident weight (the handle path
     /// of the qwen36 CudaWeights pattern). The default refuses: only a
     /// backend that keeps the weight on its device under the given name

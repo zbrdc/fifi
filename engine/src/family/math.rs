@@ -34,6 +34,25 @@ pub(crate) fn dot64(a: &[f32], b: &[f32]) -> f64 {
         .sum()
 }
 
+/// `dot` over eight independent accumulators, so a vectorizer keeps the products in
+/// SIMD lanes. Each lane sums in index order. The lane sums fold left to right.
+pub(crate) fn dot_lanes(a: &[f32], b: &[f32]) -> Result<f32, EngError> {
+    const LANES: usize = 8;
+    expect_len(b, a.len(), "dot operand")?;
+    let (packed, tail) = a.as_chunks::<LANES>();
+    let mut lanes = [0f32; LANES];
+    for (x, y) in packed.iter().zip(b.as_chunks::<LANES>().0) {
+        for lane in 0..LANES {
+            lanes[lane] += x[lane] * y[lane];
+        }
+    }
+    let mut sum = 0f32;
+    for (x, y) in tail.iter().zip(&b[packed.len() * LANES..]) {
+        sum += x * y;
+    }
+    Ok(lanes.iter().fold(sum, |acc, lane| acc + lane))
+}
+
 /// `x / sqrt(mean(x^2) + eps)`.
 pub(crate) fn rms_unit(x: &[f32], eps: f32) -> Vec<f32> {
     let mean = x.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>() / x.len().max(1) as f64;

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::{
     EngError,
-    family::math::dot,
+    family::math::{dot, dot_lanes},
     weights::{GgufHeader, GgufType, GgufWeights, dequantize_into},
 };
 
@@ -163,6 +163,8 @@ pub(crate) struct GgufProjector {
     raw: Vec<u8>,
     row: Vec<f32>,
     row_cache: Option<EmbedRowCache>,
+    /// Threads of [`Projector::linear_rows`]. One projects on the calling thread.
+    workers: usize,
 }
 
 impl GgufProjector {
@@ -172,7 +174,14 @@ impl GgufProjector {
             raw: Vec::new(),
             row: Vec::new(),
             row_cache: None,
+            workers: 1,
         }
+    }
+
+    /// Splits every [`Projector::linear_rows`] projection over at most `workers` threads.
+    pub(crate) fn with_workers(mut self, workers: usize) -> Self {
+        self.workers = workers.max(1);
+        self
     }
 
     /// Enables a bounded host-RAM cache of up to `cap` dequantized embedding rows (`0 B` VRAM).
@@ -324,6 +333,57 @@ impl Projector for GgufProjector {
         Ok(result)
     }
 
+    fn linear_rows(
+        &mut self,
+        weight: &GgufMatrix,
+        xs: &[Vec<f32>],
+    ) -> Result<Vec<Vec<f32>>, EngError> {
+        if let Some(x) = xs.first()
+            && x.len() != weight.cols
+        {
+            return Err(EngError::BadRequest(format!(
+                "gguf projection: {} takes {} inputs, got {}",
+                weight.name,
+                weight.cols,
+                x.len()
+            )));
+        }
+        let weights = Arc::clone(&self.weights);
+        let spans = row_spans(weight.rows, self.workers);
+        let projected = if spans.len() == 1 {
+            vec![project_rows(&weights, weight, xs, 0, weight.rows)?]
+        } else {
+            std::thread::scope(|scope| {
+                let workers: Vec<_> = spans
+                    .iter()
+                    .map(|&(first, rows)| {
+                        let weights = Arc::clone(&weights);
+                        scope.spawn(move || project_rows(&weights, weight, xs, first, rows))
+                    })
+                    .collect();
+                workers
+                    .into_iter()
+                    .map(|worker| {
+                        worker.join().unwrap_or_else(|_| {
+                            Err(bad(format!(
+                                "tensor {}: a projection worker panicked",
+                                weight.name
+                            )))
+                        })
+                    })
+                    .collect::<Result<Vec<_>, EngError>>()
+            })?
+        };
+        // `[span][token][row]` becomes `[token][row]`.
+        let mut out = vec![vec![0f32; weight.rows]; xs.len()];
+        for (rows, &(first, _)) in projected.iter().zip(&spans) {
+            for (token, values) in rows.iter().enumerate() {
+                out[token][first..first + values.len()].copy_from_slice(values);
+            }
+        }
+        Ok(out)
+    }
+
     fn expert_linear(
         &mut self,
         _stack: &GgufMatrix,
@@ -375,6 +435,61 @@ fn bad(message: String) -> EngError {
     EngError::Checkpoint(format!("gguf projection: {message}"))
 }
 
+/// Contiguous row ranges of `rows` over `workers` threads, each one nonempty.
+fn row_spans(rows: usize, workers: usize) -> Vec<(usize, usize)> {
+    let workers = workers.min(rows);
+    (0..workers)
+        .map(|worker| {
+            let first = rows * worker / workers;
+            (first, rows * (worker + 1) / workers - first)
+        })
+        .collect()
+}
+
+/// `y[t][r] = xs[t] · W[first + r]`: `rows` stored rows, each read and dequantized once.
+/// Tokens are tiled so one tile of activations stays cached across the rows of a chunk.
+fn project_rows(
+    weights: &GgufWeights,
+    weight: &GgufMatrix,
+    xs: &[Vec<f32>],
+    first: usize,
+    rows: usize,
+) -> Result<Vec<Vec<f32>>, EngError> {
+    const TOKENS: usize = 16;
+    let cols = weight.cols;
+    let tile = TOKENS.min(xs.len());
+    let chunk_rows = (CHUNK_BYTES / weight.row_bytes).min(rows);
+    let mut out = vec![vec![0f32; rows]; xs.len()];
+    let mut packed = vec![0u8; chunk_rows * weight.row_bytes];
+    let mut wide = vec![0f32; chunk_rows * cols];
+    let mut start = 0;
+    while start < rows {
+        let count = chunk_rows.min(rows - start);
+        let packed = &mut packed[..count * weight.row_bytes];
+        weights.read_range(
+            &weight.name,
+            (first + start) as u64 * weight.row_bytes as u64,
+            packed,
+        )?;
+        for (wide, bytes) in wide[..count * cols]
+            .chunks_exact_mut(cols)
+            .zip(packed.chunks_exact(weight.row_bytes))
+        {
+            dequantize_into(weight.ty, bytes, wide)?;
+        }
+        let wide = &wide[..count * cols];
+        for (index, tokens) in xs.chunks(tile).enumerate() {
+            for (r, row) in wide.chunks_exact(cols).enumerate() {
+                for (x, out) in tokens.iter().zip(&mut out[index * tile..]) {
+                    out[start + r] = dot_lanes(x, row)?;
+                }
+            }
+        }
+        start += count;
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod cache_tests {
     use super::*;
@@ -405,5 +520,106 @@ mod cache_tests {
         assert!(cache.pinned.is_empty());
         assert!(cache.get(99).is_none());
         assert!(cache.get(9).is_none());
+    }
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::*;
+
+    /// A GGUF holding one F32 matrix `name` of `rows x cols`, row-major, 32-byte aligned.
+    fn gguf_with_matrix(
+        name: &str,
+        rows: usize,
+        cols: usize,
+    ) -> (tempfile::TempDir, Arc<GgufWeights>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.gguf");
+        let mut bytes = b"GGUF".to_vec();
+        bytes.extend_from_slice(&3_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_u64.to_le_bytes()); // tensor count
+        bytes.extend_from_slice(&0_u64.to_le_bytes()); // metadata count
+        bytes.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(&2_u32.to_le_bytes());
+        bytes.extend_from_slice(&(cols as u64).to_le_bytes());
+        bytes.extend_from_slice(&(rows as u64).to_le_bytes());
+        bytes.extend_from_slice(&0_u32.to_le_bytes()); // F32
+        bytes.extend_from_slice(&0_u64.to_le_bytes()); // tensor offset
+        bytes.resize(bytes.len().next_multiple_of(32) + 4 * rows * cols, 0);
+        let base = bytes.len() - 4 * rows * cols;
+        for r in 0..rows {
+            for c in 0..cols {
+                let value = (r * cols + c) as f32 / 8.0 - 3.0;
+                bytes[base + 4 * (r * cols + c)..base + 4 * (r * cols + c) + 4]
+                    .copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let weights = GgufWeights::open(
+            &path,
+            crate::weights::GgufLimits {
+                max_header_bytes: 1 << 20,
+                max_tensor_bytes: 1 << 20,
+            },
+            None,
+        )
+        .unwrap();
+        (dir, Arc::new(weights))
+    }
+
+    #[test]
+    fn row_spans_cover_every_row_once_without_empty_spans() {
+        for rows in 1..=13 {
+            for workers in 1..=6 {
+                let spans = row_spans(rows, workers);
+                assert_eq!(spans.iter().map(|&(_, len)| len).sum::<usize>(), rows);
+                assert!(
+                    spans.iter().all(|&(_, len)| len > 0),
+                    "{rows} rows, {workers} workers"
+                );
+                for pair in spans.windows(2) {
+                    assert_eq!(pair[0].0 + pair[0].1, pair[1].0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn linear_rows_matches_linear_for_every_token_on_one_and_many_threads() {
+        let (_dir, weights) = gguf_with_matrix("w", 7, 5);
+        let matrix = GgufMatrix::new(weights.header(), "w", 7, 5).unwrap();
+        // More than one 16-token tile.
+        let xs: Vec<Vec<f32>> = (0..35)
+            .map(|t| {
+                (0..5)
+                    .map(|c| ((t * 7 + c * 3) % 11) as f32 - 5.0)
+                    .collect()
+            })
+            .collect();
+        let mut projector = GgufProjector::new(Arc::clone(&weights));
+        let expected: Vec<Vec<f32>> = xs
+            .iter()
+            .map(|x| projector.linear(&matrix, x).unwrap())
+            .collect();
+        for workers in [1, 3, 8] {
+            let got = GgufProjector::new(Arc::clone(&weights))
+                .with_workers(workers)
+                .linear_rows(&matrix, &xs)
+                .unwrap();
+            for (got, expected) in got.iter().flatten().zip(expected.iter().flatten()) {
+                assert!(
+                    (got - expected).abs() <= 1e-5 * (1.0 + expected.abs()),
+                    "{workers} workers"
+                );
+            }
+        }
+        assert_eq!(
+            GgufProjector::new(weights)
+                .linear_rows(&matrix, &[vec![0.0; 4]])
+                .unwrap_err()
+                .describe(),
+            "gguf projection: w takes 5 inputs, got 4"
+        );
     }
 }
