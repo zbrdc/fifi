@@ -213,7 +213,8 @@ fn a_k_quant_merged_table_slices_uploads_and_gathers_each_layers_rows() {
     for layer in 0..layers {
         let bytes = ple_rows_from_merged(&merged, GgufType::Q4K, layer, ple, layers, vocab)
             .expect("the layer slice");
-        let weight = super::matrix_from_bytes(&ctx, "table", GgufType::Q4K, ple, vocab, &bytes)
+        let weight = ctx
+            .upload_matrix_bytes("table", GgufType::Q4K, ple, vocab, &bytes)
             .expect("native upload");
         let out = ctx.upload(&vec![0u8; ids.len() * ple * 4]).expect("out");
         ctx.embed_native(

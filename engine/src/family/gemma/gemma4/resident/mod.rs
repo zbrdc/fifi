@@ -35,9 +35,7 @@ mod window_tests;
 
 use crate::EngError;
 use crate::family::kv_ring::KvRing;
-use crate::family::project::cuda::matrix::{
-    upload_matrix as matrix, upload_matrix_bytes as matrix_from_bytes,
-};
+use crate::family::project::cuda::matrix::upload_matrix as matrix;
 use crate::kernels::cuda::prefill::attn_prefill::{WideAttention, WideGeometry};
 use crate::kernels::cuda::resident::kv8_append::{Kv8CodeScale, Kv8Shape};
 use crate::kernels::cuda::resident::matvec_q::MatvecCall;

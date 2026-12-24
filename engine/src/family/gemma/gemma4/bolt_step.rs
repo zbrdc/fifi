@@ -13,7 +13,7 @@ use super::FAMILY;
 use super::gguf::ple_rows_from_merged;
 use super::step::{Attention, GemmaStep, Geometry};
 use crate::EngError;
-use crate::family::project::cuda::matrix::{upload_matrix, upload_matrix_bytes};
+use crate::family::project::cuda::matrix::upload_matrix;
 use crate::family::project::cuda::{CudaWeight, CudaWeights};
 use crate::family::spec::{AttentionKind, NEMOTRON_BOLT_E4B};
 use crate::family::step::device_step::IdsDeviceStep;
@@ -357,8 +357,7 @@ pub(crate) fn open_bolt_step(
             None => {
                 let (bytes, ty) = merged.as_ref().expect("merged payload read above");
                 let slice = ple_rows_from_merged(bytes, *ty, layer, BOLT_PLE, layers_total, vocab)?;
-                upload_matrix_bytes(
-                    &ctx,
+                ctx.upload_matrix_bytes(
                     &format!("{base}ple_token_embd.weight"),
                     *ty,
                     BOLT_PLE,

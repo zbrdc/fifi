@@ -35,10 +35,7 @@ use super::bolt_graph::{
     parse_switch,
 };
 use super::step::layer_buffers;
-use super::{
-    Kv, Vector, epsilon, matrix, matrix_from_bytes, matvec, scalar, vector, vector_filled_on,
-    zero_on,
-};
+use super::{Kv, Vector, epsilon, matrix, matvec, scalar, vector, vector_filled_on, zero_on};
 use crate::EngError;
 use crate::family::card_fit::CellFigures;
 use crate::family::cell_pool::{CellLease, CellPool, fit_planes, fund_growth};
@@ -1045,8 +1042,7 @@ fn load_bolt_layers(
                     })?;
                     let bytes =
                         ple_rows_from_merged(merged, *merged_ty, layer, PLE, LAYERS, VOCAB)?;
-                    matrix_from_bytes(
-                        ctx,
+                    ctx.upload_matrix_bytes(
                         "per_layer_token_embd.weight",
                         *merged_ty,
                         PLE,
@@ -3671,8 +3667,7 @@ mod tests {
         let words = ctx.upload(&word_bytes).expect("words");
         let status = ctx.upload(&zero(4)).expect("status");
         let q8_matrix = |rows: usize, k: usize| {
-            super::matrix_from_bytes(
-                &ctx,
+            ctx.upload_matrix_bytes(
                 "zeros",
                 crate::weights::GgufType::Q80,
                 k,

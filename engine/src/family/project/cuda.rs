@@ -2404,12 +2404,6 @@ fn reserve_worker_load<'a, 'w>(
     })
 }
 
-fn upload_slot_bytes(slot: usize) -> Result<u64, EngError> {
-    (slot as u64)
-        .checked_mul(2)
-        .ok_or_else(|| EngError::MemoryPlan("upload slots overflow".into()))
-}
-
 fn transfer_workers(
     weights: &GgufWeights,
     pending: Vec<WorkerLoad<'_, '_>>,
@@ -2420,8 +2414,7 @@ fn transfer_workers(
         .map(|p| p.slot)
         .max()
         .expect("nonempty worker group");
-    let bytes = upload_slot_bytes(slot)?;
-    let mut slots = WorkerBacking::upload_slots(lead, bytes)?;
+    let mut slots = WorkerBacking::upload_slots(lead, slot)?;
     let mut completed = Vec::with_capacity(pending.len());
     for WorkerLoad {
         knobs,

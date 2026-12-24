@@ -239,13 +239,7 @@ impl CudaContext {
             _thread_confined: PhantomData,
             alloc_cache: None,
         };
-        Ok(NativeWeight {
-            buffer,
-            quant,
-            k: tensor.k,
-            n_rows: tensor.n_rows,
-            experts: None,
-        })
+        NativeWeight::from_buffer(buffer, quant, tensor.k, tensor.n_rows, None)
     }
 
     pub(crate) fn native_slot_bytes(rows: usize, row_bytes: usize, limit: usize) -> usize {
@@ -500,6 +494,30 @@ impl CudaContext {
         Ok(())
     }
 
+    pub(crate) fn upload_matrix_bytes(
+        &self,
+        name: &str,
+        ty: crate::weights::GgufType,
+        k: usize,
+        n_rows: usize,
+        bytes: &[u8],
+    ) -> Result<NativeWeight, EngError> {
+        let tensor = QuantTensor {
+            name,
+            ty,
+            k,
+            n_rows,
+            source_len: bytes.len(),
+        };
+        self.upload_native(tensor, super::CHUNK_LIMIT, &mut |at, dst| {
+            let chunk = bytes.get(at..at + dst.len()).ok_or_else(|| {
+                EngError::BadRequest(format!("a chunk of {name} escapes the tensor"))
+            })?;
+            dst.copy_from_slice(chunk);
+            Ok(())
+        })
+    }
+
     /// Reads a tensor of any type with a native kernel (`QuantType::from_gguf`) through `read`
     /// in chunks of whole rows. Uploads the file's own blocks into one device allocation made
     /// up front.
@@ -519,7 +537,16 @@ impl CudaContext {
     ) -> Result<NativeWeight, EngError> {
         self.ensure_usable()?;
         super::graph::ensure_closed("a native upload")?;
-        let quant = checked_native(tensor)?;
+        self.upload_native_blocks(tensor, checked_native(tensor)?, chunk_limit, read)
+    }
+
+    fn upload_native_blocks(
+        &self,
+        tensor: QuantTensor<'_>,
+        quant: QuantType,
+        chunk_limit: usize,
+        read: BlockReader<'_>,
+    ) -> Result<NativeWeight, EngError> {
         let name = tensor.name;
         // Unreachable in practice (`checked_native` proved k on the block grid), still a
         // typed error: the load path never panics.
@@ -554,13 +581,7 @@ impl CudaContext {
                 super::host_write(&buffer, raw, first * row_bytes, part)?;
             }
         }
-        Ok(NativeWeight {
-            buffer,
-            quant,
-            k: tensor.k,
-            n_rows: tensor.n_rows,
-            experts: None,
-        })
+        NativeWeight::from_buffer(buffer, quant, tensor.k, tensor.n_rows, None)
     }
 
     /// Uploads a native quantized weight tensor into an elastic stock-driver CUDA VMM buffer bound
@@ -603,13 +624,7 @@ impl CudaContext {
             }
             stream.synchronize()?;
         }
-        Ok(NativeWeight {
-            buffer,
-            quant,
-            k: tensor.k,
-            n_rows: tensor.n_rows,
-            experts: None,
-        })
+        NativeWeight::from_buffer(buffer, quant, tensor.k, tensor.n_rows, None)
     }
 }
 

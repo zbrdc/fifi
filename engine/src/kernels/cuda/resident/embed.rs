@@ -37,8 +37,7 @@ use crate::kernels::cuda::native::resident::matvec_gguf::{EmbedGgufRaw, embed_gg
 use crate::kernels::cuda::native::{TileVec, Tiled, TiledType};
 use crate::kernels::cuda::resident::matvec_q::QuantType;
 use crate::kernels::cuda::{
-    CHUNK_LIMIT, CudaContext, DeviceBuffer, DeviceRange, DeviceStream, NativeWeight, QuantTensor,
-    TiledWeight,
+    CudaContext, DeviceBuffer, DeviceRange, DeviceStream, NativeWeight, TiledWeight,
 };
 use crate::weights::GgufType;
 
@@ -416,21 +415,8 @@ impl EmbedTable {
             let table = ctx.upload(bytes)?;
             return Ok(Self::Dense { table, ty, rows, k });
         }
-        let tensor = QuantTensor {
-            name,
-            ty: kind,
-            n_rows: rows,
-            k,
-            source_len: bytes.len(),
-        };
-        let weight = ctx.upload_native(tensor, CHUNK_LIMIT, &mut |at, dst| {
-            let chunk = bytes.get(at..at + dst.len()).ok_or_else(|| {
-                EngError::BadRequest(format!("a chunk of {name} escapes the tensor"))
-            })?;
-            dst.copy_from_slice(chunk);
-            Ok(())
-        })?;
-        Ok(Self::Native(weight))
+        ctx.upload_matrix_bytes(name, kind, k, rows, bytes)
+            .map(Self::Native)
     }
 
     /// Queues the gather of the `m` rows named by the device `ids` into `x`.

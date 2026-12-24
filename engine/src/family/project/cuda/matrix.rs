@@ -5,7 +5,7 @@
 use crate::{
     EngError,
     kernels::cuda::{CHUNK_LIMIT, CudaContext, NativeWeight, QuantTensor},
-    weights::{GgufType, GgufWeights},
+    weights::GgufWeights,
 };
 
 /// Uploads the tensor `name`, which must be `[k, rows]` in file order.
@@ -37,30 +37,5 @@ pub(crate) fn upload_matrix(
     };
     ctx.upload_native(quant, CHUNK_LIMIT, &mut |at, buf| {
         weights.read_range(name, at as u64, buf)
-    })
-}
-
-/// Uploads a matrix whose blocks are already in host memory, `rows` rows of `k` values of `ty`.
-pub(crate) fn upload_matrix_bytes(
-    ctx: &CudaContext,
-    name: &str,
-    ty: GgufType,
-    k: usize,
-    rows: usize,
-    bytes: &[u8],
-) -> Result<NativeWeight, EngError> {
-    let quant = QuantTensor {
-        name,
-        ty,
-        n_rows: rows,
-        k,
-        source_len: bytes.len(),
-    };
-    ctx.upload_native(quant, CHUNK_LIMIT, &mut |at, buf| {
-        let end = at + buf.len();
-        buf.copy_from_slice(bytes.get(at..end).ok_or_else(|| {
-            EngError::BadRequest(format!("tensor {name}: the read ran past its blocks"))
-        })?);
-        Ok(())
     })
 }

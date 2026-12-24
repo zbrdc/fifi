@@ -65,7 +65,17 @@ impl WorkerBacking {
         })
     }
 
-    pub(crate) fn upload_slots(ledger: &Arc<ResourceLedger>, bytes: u64) -> Result<Self, EngError> {
+    pub(crate) fn upload_slot_bytes(slot: usize) -> Result<u64, EngError> {
+        (slot as u64)
+            .checked_mul(2)
+            .ok_or_else(|| EngError::MemoryPlan("upload slots overflow".into()))
+    }
+
+    pub(crate) fn upload_slots(
+        ledger: &Arc<ResourceLedger>,
+        slot: usize,
+    ) -> Result<Self, EngError> {
+        let bytes = Self::upload_slot_bytes(slot)?;
         let lead = ledger
             .lock_book()
             .worker_set

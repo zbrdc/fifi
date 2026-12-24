@@ -70,7 +70,7 @@ impl RotaryTables {
                 bytes as u64,
             )?);
         }
-        let mut slots = WorkerBacking::upload_slots(lead, upload_slot_bytes(bytes)?)?;
+        let mut slots = WorkerBacking::upload_slots(lead, bytes)?;
         for (ctx, charge) in contexts.iter().zip(&mut tables.funding) {
             if !tables.buffers.is_empty() {
                 slots.recycle_upload_slots()?;
@@ -211,7 +211,7 @@ impl StartupDemand {
         }
         let pinned = ring
             .pinned_bytes
-            .checked_add(upload_slot_bytes(slot)?)
+            .checked_add(WorkerBacking::upload_slot_bytes(slot)?)
             .ok_or_else(overflow)?;
         Ok(Self {
             devices,
