@@ -273,7 +273,7 @@ fn upload_mla_and_conv(
     let mut factors = Vec::with_capacity(spec.mla_layers.len());
     for &layer in &spec.mla_layers {
         let upload = |name: &str| -> Result<DeviceBuffer, EngError> {
-            ctx.upload(&f32_bytes(&model.read_f32(&format!("blk.{layer}.{name}"))?))
+            ctx.upload_weight(&f32_bytes(&model.read_f32(&format!("blk.{layer}.{name}"))?))
         };
         factors.push(latent::LatentFactors {
             wk_b: upload("attn_k_b.weight")?,
@@ -291,7 +291,7 @@ fn upload_mla_and_conv(
         conv.push(CudaWeight::Raw {
             name: format!("blk.{layer}.{CONV}"),
             ty: GgufType::F32,
-            buffer: ctx.upload(&f32_bytes(&taps))?,
+            buffer: ctx.upload_weight(&f32_bytes(&taps))?,
         });
     }
     Ok((factors, CudaWeights::from_weights(conv)?))

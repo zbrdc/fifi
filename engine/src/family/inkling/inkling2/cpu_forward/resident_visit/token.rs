@@ -108,7 +108,7 @@ impl Chain {
                 queries.push(CudaWeight::Raw {
                     name: format!("blk.{layer}.{half}_res_query.weight"),
                     ty: GgufType::F32,
-                    buffer: ctx.upload(&bytes)?,
+                    buffer: ctx.upload_weight(&bytes)?,
                 });
             }
         }

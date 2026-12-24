@@ -399,7 +399,11 @@ pub(in crate::family::qwen::flash_next) fn gguf_trunk(
                 let mut read = |offset: usize, buf: &mut [u8]| {
                     weights.read_span_range(&source, offset as u64, buf)
                 };
-                let native = ctx.upload_native(tensor, chunk_limit, &mut read)?;
+                let native = if expert_part.is_some() {
+                    ctx.upload_native(tensor, chunk_limit, &mut read)?
+                } else {
+                    ctx.upload_matrix(tensor, chunk_limit, &mut read)?
+                };
                 // The recorded depth is the tensor's own stack dimension, which the MoE block
                 // checks against its rows and the dims' expert count.
                 let native = match (expert_part, stack) {
@@ -429,7 +433,7 @@ pub(in crate::family::qwen::flash_next) fn gguf_trunk(
                 CudaWeight::Raw {
                     name,
                     ty: entry.ty,
-                    buffer: ctx.upload(&bytes)?,
+                    buffer: ctx.upload_weight(&bytes)?,
                 }
             }
             Upload::Half { minus_one } => {
@@ -437,7 +441,7 @@ pub(in crate::family::qwen::flash_next) fn gguf_trunk(
                 CudaWeight::Raw {
                     name,
                     ty: GgufType::F16,
-                    buffer: ctx.upload(&f16_le_bytes(&values))?,
+                    buffer: ctx.upload_weight(&f16_le_bytes(&values))?,
                 }
             }
             Upload::Float { minus_one } => {
@@ -445,7 +449,7 @@ pub(in crate::family::qwen::flash_next) fn gguf_trunk(
                 CudaWeight::Raw {
                     name,
                     ty: GgufType::F32,
-                    buffer: ctx.upload(&f32_le_bytes(&values))?,
+                    buffer: ctx.upload_weight(&f32_le_bytes(&values))?,
                 }
             }
         };

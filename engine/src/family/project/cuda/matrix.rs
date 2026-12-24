@@ -4,7 +4,7 @@
 //! that is also the tied head and a per-layer table.
 use crate::{
     EngError,
-    kernels::cuda::{CudaContext, NativeWeight, QuantTensor},
+    kernels::cuda::{CHUNK_LIMIT, CudaContext, NativeWeight, QuantTensor},
     weights::GgufWeights,
 };
 
@@ -35,7 +35,7 @@ pub(crate) fn upload_matrix(
         k,
         source_len,
     };
-    ctx.upload_matrix(quant, &mut |at, buf| {
+    ctx.upload_matrix(quant, CHUNK_LIMIT, &mut |at, buf| {
         weights.read_range(name, at as u64, buf)
     })
 }

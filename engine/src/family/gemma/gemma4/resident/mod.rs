@@ -391,7 +391,7 @@ fn vector(
         )));
     }
     Ok(Vector {
-        buf: ctx.upload(&bytes)?,
+        buf: ctx.upload_weight(&bytes)?,
         len,
     })
 }

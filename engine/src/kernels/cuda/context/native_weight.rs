@@ -102,8 +102,6 @@ impl UploadRing {
 /// decode matvec, and the native `embed` read it. The tiled readers refuse it with a typed error.
 pub(crate) struct NativeWeight {
     buffer: DeviceBuffer,
-    // Drop after the buffer. Planned, mapped and VMM weights have their own owners.
-    _funding: Option<Box<WorkerBacking>>,
     quant: QuantType,
     k: usize,
     n_rows: usize,
@@ -503,6 +501,7 @@ impl CudaContext {
     pub(crate) fn upload_matrix(
         &self,
         tensor: QuantTensor<'_>,
+        chunk_limit: usize,
         read: BlockReader<'_>,
     ) -> Result<NativeWeight, EngError> {
         self.ensure_usable()?;
@@ -513,19 +512,16 @@ impl CudaContext {
             tensor.source_len,
             worker.as_ref(),
         )?;
-        let mut upload = || self.upload_native_blocks(tensor, quant, super::CHUNK_LIMIT, read);
+        let mut upload = || self.upload_native_blocks(tensor, quant, chunk_limit, read);
         let mut weight = if let Some(ledger) = worker {
             let rows = tensor.n_rows;
-            let slot = Self::native_slot_bytes(rows, tensor.source_len / rows, super::CHUNK_LIMIT);
+            let slot = Self::native_slot_bytes(rows, tensor.source_len / rows, chunk_limit);
             let slots = WorkerBacking::upload_slots(&ledger, slot)?;
             self.with_worker_upload(slots, slot, upload)?.0
         } else {
             upload()?
         };
-        if let Some(charge) = &mut credit {
-            charge.commit(weight.buffer.physical_device_bytes() as u64)?;
-        }
-        weight._funding = credit.map(Box::new);
+        weight.buffer.commit_weight(&mut credit)?;
         Ok(weight)
     }
 
@@ -544,7 +540,7 @@ impl CudaContext {
             n_rows,
             source_len: bytes.len(),
         };
-        self.upload_matrix(tensor, &mut |at, dst| {
+        self.upload_matrix(tensor, super::CHUNK_LIMIT, &mut |at, dst| {
             let chunk = bytes.get(at..at + dst.len()).ok_or_else(|| {
                 EngError::BadRequest(format!("a chunk of {name} escapes the tensor"))
             })?;
@@ -553,12 +549,53 @@ impl CudaContext {
         })
     }
 
-    /// Unplanned raw weights and temporary replacements share the same budget.
-    pub(crate) fn upload_dense(&self, bytes: &[u8]) -> Result<super::ArenaBacking, EngError> {
+    /// Use the final encoded byte count, not the checkpoint's source length.
+    pub(super) fn dense_credit(&self, bytes: usize) -> Result<Option<WorkerBacking>, EngError> {
         let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(self))?;
-        let credit =
-            self.fixed_credit(ResourceCategory::DenseWeights, bytes.len(), worker.as_ref())?;
-        super::ArenaBacking::materialize(credit, || self.upload(bytes))
+        self.fixed_credit(ResourceCategory::DenseWeights, bytes, worker.as_ref())
+    }
+
+    fn weight_buffer(
+        &self,
+        bytes: usize,
+        create: impl FnOnce() -> Result<DeviceBuffer, EngError>,
+    ) -> Result<DeviceBuffer, EngError> {
+        let mut credit = self.dense_credit(bytes)?;
+        let mut buffer = create()?;
+        buffer.commit_weight(&mut credit)?;
+        Ok(buffer)
+    }
+
+    pub(crate) fn upload_weight(&self, bytes: &[u8]) -> Result<DeviceBuffer, EngError> {
+        self.weight_buffer(bytes.len(), || self.upload(bytes))
+    }
+
+    /// A planned load retains its group charge. A standalone replacement
+    /// needs a durable charge of its own. Both pay for the overlap.
+    pub(crate) fn replace_weight(
+        &self,
+        dst: &mut DeviceBuffer,
+        bytes: &[u8],
+    ) -> Result<(), EngError> {
+        if dst.bytes() != bytes.len() {
+            return Err(EngError::BadRequest(
+                "replacement changed weight size".into(),
+            ));
+        }
+        if matches!(dst.storage, super::BufferStorage::Device(_, Some(_))) {
+            *dst = self.upload_weight(bytes)?;
+        } else {
+            let replacement =
+                super::ArenaBacking::materialize(self.dense_credit(bytes.len())?, || {
+                    self.upload(bytes)
+                })?;
+            *dst = replacement.buffer;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn allocate_weight(&self, bytes: usize) -> Result<DeviceBuffer, EngError> {
+        self.weight_buffer(bytes, || self.allocate(bytes))
     }
 
     /// Reads a tensor of any type with a native kernel (`QuantType::from_gguf`) through `read`
@@ -718,6 +755,22 @@ impl Drop for MappedStaging {
     }
 }
 
+impl DeviceBuffer {
+    // Caller keeps the pending credit until after the buffer drops on error.
+    fn commit_weight(&mut self, credit: &mut Option<WorkerBacking>) -> Result<(), EngError> {
+        if let Some(charge) = credit {
+            let super::BufferStorage::Device(raw, slot @ None) = &mut self.storage else {
+                return Err(EngError::MemoryPlan(
+                    "expected fresh device weight backing".into(),
+                ));
+            };
+            charge.commit(raw.bytes() as u64)?;
+            *slot = credit.take().map(Box::new);
+        }
+        Ok(())
+    }
+}
+
 impl NativeWeight {
     /// A weight over a device buffer that the caller fills with the file's native blocks. This
     /// supports a stack staged into the buffer after the weight exists. The buffer must hold
@@ -738,7 +791,6 @@ impl NativeWeight {
         }
         Ok(Self {
             buffer,
-            _funding: None,
             quant,
             k,
             n_rows,

@@ -101,7 +101,7 @@ fn push_raw(
     out.push(CudaWeight::Raw {
         name: dst_name,
         ty,
-        buffer: ctx.upload(&bytes)?,
+        buffer: ctx.upload_weight(&bytes)?,
     });
     Ok(())
 }

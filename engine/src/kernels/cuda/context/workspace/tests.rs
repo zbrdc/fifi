@@ -296,7 +296,7 @@ fn direct_matrix_and_embedding_refuse_before_read_or_allocation() {
         source_len: 34,
     };
     assert!(!crate::family::step::tail::embedding_fits(&ctx, 34, 0).unwrap());
-    let result = ctx.upload_matrix(q, &mut |_, _| panic!("read before admission"));
+    let result = ctx.upload_matrix(q, CHUNK_LIMIT, &mut |_, _| panic!("read before admission"));
     assert!(matches!(result, Err(EngError::MemoryPlan(_))));
     for (kind, len) in [(GgufType::Q80, 34), (GgufType::F32, 128)] {
         let table = EmbedTable::upload(&ctx, q.name, (kind, 1, q.k), &vec![0; len]);
@@ -304,6 +304,31 @@ fn direct_matrix_and_embedding_refuse_before_read_or_allocation() {
     }
     assert_eq!(ctx.successful_allocations(), 0);
     assert_eq!(ledger.domain_headroom(DiscreteDevice), 32);
+}
+
+#[test]
+fn direct_raw_destinations_refuse_before_allocating_converted_bytes() {
+    use crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice;
+    use std::sync::atomic::AtomicUsize;
+    static SLOTS: AtomicUsize = AtomicUsize::new(0);
+    let ctx = pending_context("test:raw", &SLOTS);
+    let (ledger, _loaded) = bind_dense(&ctx, 64);
+    let input = [0u16; 32];
+    let output = input.map(f32::from);
+    let expanded = size_of_val(&output);
+    assert!(matches!(
+        ctx.allocate_weight(expanded),
+        Err(EngError::MemoryPlan(_))
+    ));
+    assert!(matches!(
+        ctx.upload_weight(&vec![0; expanded]),
+        Err(EngError::MemoryPlan(_))
+    ));
+    assert_eq!(ctx.successful_allocations(), 0);
+    let held = ctx.dense_credit(size_of_val(&input)).unwrap().unwrap();
+    assert_eq!(ledger.domain_headroom(DiscreteDevice), 0);
+    drop(held);
+    assert_eq!(ledger.domain_headroom(DiscreteDevice), 64);
 }
 
 #[test]
@@ -322,6 +347,22 @@ fn direct_tables_keep_one_charge_through_last_reader_and_failed_upload() {
             .backed_bytes
     };
     let baseline = dense();
+    let mut raw = ctx.allocate_weight(128).unwrap();
+    assert!(matches!(
+        ctx.replace_weight(&mut raw, &[1; 64]),
+        Err(EngError::BadRequest(_))
+    ));
+    let other = ctx.allocate_weight(128).unwrap();
+    assert!(matches!(
+        ctx.replace_weight(&mut raw, &[1; 128]),
+        Err(EngError::MemoryPlan(_))
+    ));
+    assert_eq!(dense(), baseline + 256);
+    drop(other);
+    ctx.replace_weight(&mut raw, &[1; 128]).unwrap();
+    assert_eq!(dense(), baseline + 128);
+    drop(raw);
+    assert_eq!(dense(), baseline);
     let q = QuantTensor {
         name: "table",
         ty: GgufType::Q80,
@@ -329,7 +370,7 @@ fn direct_tables_keep_one_charge_through_last_reader_and_failed_upload() {
         n_rows: 1,
         source_len: 34,
     };
-    let err = ctx.upload_matrix(q, &mut |_, _| Err(EngError::Checkpoint("read".into())));
+    let err = ctx.upload_matrix(q, 1, &mut |_, _| Err(EngError::Checkpoint("read".into())));
     assert!(matches!(err, Err(EngError::Checkpoint(_))));
     assert_eq!(ledger.domain_headroom(DiscreteDevice), 256);
     for (kind, len) in [(GgufType::Q80, 34), (GgufType::F32, 128)] {

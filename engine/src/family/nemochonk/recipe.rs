@@ -73,7 +73,7 @@ fn upload_raw(
     name: String,
     bytes: &[u8],
 ) -> Result<CudaWeight, EngError> {
-    let buf = ctx.allocate(bytes.len())?;
+    let buf = ctx.allocate_weight(bytes.len())?;
     buf.write_at(stream, 0, bytes)?;
     Ok(CudaWeight::Raw {
         name,

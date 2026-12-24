@@ -292,7 +292,8 @@ struct ArenaSlice {
 
 enum BufferStorage {
     Empty,
-    Device(RawDevice),
+    // Direct weights own their credit here, even when a loader returns a bare buffer.
+    Device(RawDevice, Option<Box<WorkerBacking>>),
     HostMapped(native::resident::mailbox::RawMapped),
     Vmm(Box<vmm::DeviceVmmBuffer>),
     ArenaSlice(Box<ArenaSlice>),
@@ -805,7 +806,7 @@ impl CudaContext {
         let _dispatch = self.enter()?;
         if self.alloc_cache.is_some() {
             let buffer = self.alloc(bytes.len())?;
-            let BufferStorage::Device(raw) = &buffer.storage else {
+            let BufferStorage::Device(raw, _) = &buffer.storage else {
                 unreachable!("newly owned cached buffer holds device backing");
             };
             if let Some(cache) = &buffer.alloc_cache {
@@ -2364,7 +2365,7 @@ impl DeviceBuffer {
     /// Physical backing domain of this GPU-addressable buffer.
     pub(crate) fn backing(&self) -> BufferBacking {
         match &self.storage {
-            BufferStorage::Device(_) => BufferBacking::Device,
+            BufferStorage::Device(..) => BufferBacking::Device,
             BufferStorage::HostMapped(_) => BufferBacking::HostMapped,
             BufferStorage::Vmm(_) => BufferBacking::Vmm,
             BufferStorage::ArenaSlice(slice) => slice.backing.buffer.backing(),
@@ -2380,7 +2381,7 @@ impl DeviceBuffer {
     /// Logical GPU-accessible byte length regardless of device, host-mapped, or VMM backing.
     pub(crate) fn bytes(&self) -> usize {
         match &self.storage {
-            BufferStorage::Device(raw) => raw.bytes(),
+            BufferStorage::Device(raw, _) => raw.bytes(),
             BufferStorage::HostMapped(mapped) => mapped.device().bytes(),
             BufferStorage::Vmm(vmm) => vmm.logical_bytes(),
             BufferStorage::ArenaSlice(slice) => slice.len,
@@ -2408,7 +2409,7 @@ impl DeviceBuffer {
     /// bytes for VMM-backed buffers, distinct from reserved virtual address space.
     pub(crate) fn physical_device_bytes(&self) -> usize {
         match &self.storage {
-            BufferStorage::Device(raw) => raw.bytes(),
+            BufferStorage::Device(raw, _) => raw.bytes(),
             BufferStorage::Vmm(vmm) => {
                 usize::try_from(vmm.accounting().committed_physical_bytes).unwrap_or(usize::MAX)
             }
@@ -2420,7 +2421,7 @@ impl DeviceBuffer {
     pub(crate) fn host_mapped_bytes(&self) -> usize {
         match &self.storage {
             BufferStorage::HostMapped(mapped) => mapped.device().bytes(),
-            BufferStorage::Device(_)
+            BufferStorage::Device(..)
             | BufferStorage::Vmm(_)
             | BufferStorage::ArenaSlice(_)
             | BufferStorage::Empty => 0,
@@ -2437,7 +2438,7 @@ impl DeviceBuffer {
         len: usize,
     ) -> Result<Self, EngError> {
         let backing = &root.buffer;
-        if !matches!(backing.storage, BufferStorage::Device(_)) {
+        if !matches!(backing.storage, BufferStorage::Device(..)) {
             return Err(EngError::BadRequest(
                 "CUDA arena slice requires a conventional device backing buffer".to_owned(),
             ));
@@ -2485,7 +2486,7 @@ impl DeviceBuffer {
         // VMM-backed and arena-sliced buffers intentionally return `None` here so callers cannot
         // bypass VMM backing leases or arena slice offsets.
         match &self.storage {
-            BufferStorage::Device(raw) => Some(raw),
+            BufferStorage::Device(raw, _) => Some(raw),
             BufferStorage::HostMapped(mapped) => Some(mapped.device()),
             BufferStorage::Vmm(_) | BufferStorage::ArenaSlice(_) | BufferStorage::Empty => None,
         }
@@ -2515,7 +2516,8 @@ impl DeviceBuffer {
     }
 
     fn free_after_capture(mut self) {
-        let BufferStorage::Device(raw) = std::mem::replace(&mut self.storage, BufferStorage::Empty)
+        let BufferStorage::Device(raw, None) =
+            std::mem::replace(&mut self.storage, BufferStorage::Empty)
         else {
             unreachable!("deferred cached buffer owns device backing");
         };
@@ -2531,7 +2533,7 @@ impl DeviceBuffer {
         #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
         allocation_probe::allocated(lease.device(), raw.bytes());
         Self {
-            storage: BufferStorage::Device(raw),
+            storage: BufferStorage::Device(raw, None),
             lease: Rc::clone(lease),
             _thread_confined: PhantomData,
             alloc_cache: None,
@@ -2584,7 +2586,8 @@ impl Drop for DeviceBuffer {
                     );
                 });
             }
-            BufferStorage::Device(raw) => {
+            // Bind the charge until after release_buffer has run or been queued.
+            BufferStorage::Device(raw, _credit) => {
                 if TERMINAL.load(Ordering::Acquire) {
                     if let Some(cache) = &self.alloc_cache {
                         cache.quarantine(raw);
@@ -2595,7 +2598,7 @@ impl Drop for DeviceBuffer {
                     if graph::window_open() {
                         // Abandoned closures must drop an owner that records quarantine.
                         let deferred = Self {
-                            storage: BufferStorage::Device(raw),
+                            storage: BufferStorage::Device(raw, None),
                             lease: Rc::clone(&self.lease),
                             _thread_confined: PhantomData,
                             alloc_cache: Some(cache),

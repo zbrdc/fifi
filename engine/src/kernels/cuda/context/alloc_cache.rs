@@ -261,7 +261,7 @@ impl AllocCache {
 
     fn wrap(self: &Rc<Self>, raw: RawDevice) -> DeviceBuffer {
         DeviceBuffer {
-            storage: super::BufferStorage::Device(raw),
+            storage: super::BufferStorage::Device(raw, None),
             lease: Rc::clone(&self.lease),
             _thread_confined: std::marker::PhantomData,
             alloc_cache: Some(Rc::clone(self)),

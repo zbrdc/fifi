@@ -120,7 +120,7 @@ fn upload_native_head(
         source_len: usize::try_from(head.bytes).map_err(|_| bad())?,
     };
     let span = head.span();
-    let weight = ctx.upload_native(tensor, CHUNK_LIMIT, &mut |offset, buf| {
+    let weight = ctx.upload_matrix(tensor, CHUNK_LIMIT, &mut |offset, buf| {
         weights.read_span_range(&span, offset as u64, buf)
     })?;
     Ok(crate::family::project::cuda::CudaWeight::Native { name, weight })
@@ -166,7 +166,7 @@ fn upload_indexer_pair(
     let total = sizes[0].checked_add(sizes[1]).ok_or_else(bad)?;
     let chunk = total.min(CHUNK_LIMIT);
     let mut staging = crate::alloc_zeroed_bytes("GGUF indexer staging", chunk)?;
-    let buffer = ctx.allocate(total)?;
+    let buffer = ctx.allocate_weight(total)?;
     let mut dst = 0;
     for (entry, size) in pair.into_iter().zip(sizes) {
         let span = entry.span();
@@ -383,7 +383,7 @@ impl GgufModel {
                 source_len,
             };
             let span = entry.span();
-            let weight = ctx.upload_native(tensor, CHUNK_LIMIT, &mut |offset, out| {
+            let weight = ctx.upload_matrix(tensor, CHUNK_LIMIT, &mut |offset, out| {
                 plan.read(offset, out, |src, dst| {
                     self.weights.read_span_range(&span, src as u64, dst)
                 })
@@ -441,7 +441,7 @@ impl GgufModel {
             let row_out = k.checked_mul(4).ok_or_else(bad)?;
             let output_bytes = rows.checked_mul(row_out).ok_or_else(bad)?;
             let mut raw = crate::alloc_zeroed_bytes("GGUF DeltaNet scalar staging", row_bytes)?;
-            let buffer = ctx.allocate(output_bytes)?;
+            let buffer = ctx.allocate_weight(output_bytes)?;
             let span = entry.span();
             for row in 0..rows {
                 plan.read(row * row_bytes, &mut raw, |src, dst| {
@@ -520,7 +520,7 @@ impl GgufModel {
             source_len,
         };
         let span = entry.span();
-        let weight = ctx.upload_native(tensor, CHUNK_LIMIT, &mut |offset, out| {
+        let weight = ctx.upload_matrix(tensor, CHUNK_LIMIT, &mut |offset, out| {
             plan.read(offset, out, |src, dst| {
                 self.weights.read_span_range(&span, src as u64, dst)
             })
@@ -638,7 +638,7 @@ impl GgufModel {
                 }
             }
             let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
-            let buffer = ctx.allocate(bytes.len())?;
+            let buffer = ctx.allocate_weight(bytes.len())?;
             buffer.write_at(stream, 0, &bytes)?;
             out.push(CudaWeight::Raw {
                 name: layer_name(layer, suffix),

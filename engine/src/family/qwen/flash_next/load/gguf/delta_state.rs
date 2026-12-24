@@ -111,7 +111,7 @@ impl<'a> StatePlan<'a> {
         raw.try_reserve_exact(capacity).map_err(|_| {
             EngError::MemoryPlan("GGUF DeltaNet state staging allocation failed".into())
         })?;
-        let buffer = ctx.allocate(output_bytes)?;
+        let buffer = ctx.allocate_weight(output_bytes)?;
         for first in (0..self.rows).step_by(chunk_rows) {
             let count = chunk_rows.min(self.rows - first);
             raw.resize(count * self.row_bytes, 0);

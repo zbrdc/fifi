@@ -61,7 +61,7 @@ impl<'a> FloatPlan<'a> {
         let chunk_elements = (CHUNK_LIMIT / size_of::<f32>()).min(self.elements);
         let mut raw =
             crate::alloc_zeroed_bytes("GGUF router staging", chunk_elements * self.scalar_bytes)?;
-        let buffer = ctx.allocate(output_bytes)?;
+        let buffer = ctx.allocate_weight(output_bytes)?;
         for first in (0..self.elements).step_by(chunk_elements) {
             let count = chunk_elements.min(self.elements - first);
             let slice = &mut raw[..count * self.scalar_bytes];

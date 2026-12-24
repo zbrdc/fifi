@@ -352,11 +352,7 @@ impl CudaWeights {
             let v = f(i, f32::from_le_bytes(*chunk))?;
             *chunk = v.to_le_bytes();
         }
-        // The load keeps the same byte count. Retire the extra credit only
-        // after replacing (and freeing) the old buffer, never before upload.
-        let replacement = ctx.upload_dense(&bytes)?;
-        *buffer = replacement.buffer;
-        Ok(())
+        ctx.replace_weight(buffer, &bytes)
     }
 
     /// Multiplies an uploaded raw F32 tensor by `scale` once on the host and re-uploads it. For

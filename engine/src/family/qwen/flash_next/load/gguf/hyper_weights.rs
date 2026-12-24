@@ -118,7 +118,7 @@ impl<'a> Staging<'a> {
         let chunk_blocks = (CHUNK_LIMIT / block_footprint).max(1).min(self.blocks);
         let mut raw =
             crate::alloc_zeroed_bytes("GGUF hyper staging", chunk_blocks * self.block_bytes)?;
-        let buffer = ctx.allocate(self.output_bytes)?;
+        let buffer = ctx.allocate_weight(self.output_bytes)?;
         for first in (0..self.blocks).step_by(chunk_blocks) {
             let count = chunk_blocks.min(self.blocks - first);
             let slice = &mut raw[..count * self.block_bytes];
@@ -159,7 +159,7 @@ impl<'a> Staging<'a> {
         let chunk_blocks = (CHUNK_LIMIT / self.block_bytes).max(1).min(self.blocks);
         let mut raw =
             crate::alloc_zeroed_bytes("GGUF hyper staging", chunk_blocks * self.block_bytes)?;
-        let buffer = ctx.allocate(self.output_bytes)?;
+        let buffer = ctx.allocate_weight(self.output_bytes)?;
         for first in (0..self.blocks).step_by(chunk_blocks) {
             let count = chunk_blocks.min(self.blocks - first);
             let slice = &mut raw[..count * self.block_bytes];
