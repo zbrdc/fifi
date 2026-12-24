@@ -12,7 +12,6 @@
 
 use crate::{
     EngError,
-    env_switch::parse_tri_state_bool,
     family::{
         project::{Projector, gguf::GgufMatrix},
         qwen::sensenova::decision::DecisionWeights,
@@ -42,23 +41,10 @@ use crate::{
 
 use super::weights::{Layer, Mixer};
 
-/// The environment switch of the device trunk: unset keeps the qualified default, `1` turns the
-/// trunk on and `0` off.
-pub(crate) const ENV_SWITCH: &str = "FIFI_SENSENOVA_DECISION_CUDA";
-
 /// The value of an unset switch. No target has a qualification record for the trunk, so the
 /// default is off everywhere.
 pub(crate) fn qualified_default() -> bool {
     false
-}
-
-/// Whether this process runs the trunk on a device: the environment switch over the qualified
-/// default. An unrecognized value is `BadRequest`.
-pub(crate) fn enabled_by_env() -> Result<bool, EngError> {
-    let raw = std::env::var(ENV_SWITCH).ok();
-    let set =
-        parse_tri_state_bool(ENV_SWITCH, raw.as_deref(), false).map_err(EngError::BadRequest)?;
-    Ok(set.unwrap_or_else(qualified_default))
 }
 
 /// Threads of the parallel file read of one staged tensor.
@@ -89,9 +75,9 @@ fn admission() -> Admission {
     }
 }
 
-/// Refuses a prompt above the row cap of the shared kernels. The refusal comes before any
-/// buffer allocation. The host pass takes the model's whole context. The device pass takes
-/// one row block.
+/// Refuses a prompt above the row cap of the shared kernels. The refusal comes before the
+/// trunk gathers the embedding rows or allocates a device buffer. The host pass takes the
+/// model's whole context. The device pass takes one row block.
 fn check_tokens(tokens: usize) -> Result<(), EngError> {
     if tokens > MAX_ROWS {
         return Err(EngError::BadRequest(format!(
@@ -384,7 +370,7 @@ impl DecisionDevice {
         }
         if shape.eps.to_bits() != GDN_SCAN_EPS.to_bits() {
             return Err(unsupported(&format!(
-                "its norm eps is {}; the scan takes 1e-6",
+                "its norm eps is {}; the scan takes {GDN_SCAN_EPS}",
                 shape.eps
             )));
         }
@@ -419,6 +405,7 @@ impl DecisionDevice {
         weights: &DecisionWeights,
         tokens: &[u32],
     ) -> Result<Vec<Vec<f32>>, EngError> {
+        check_tokens(tokens.len())?;
         let embedding = projector.rows(&weights.token_embd, tokens)?;
         let hidden = self.trunk(&embedding, tokens.len())?;
         Ok(hidden
@@ -437,7 +424,6 @@ impl DecisionDevice {
                 embedding.len()
             )));
         }
-        check_tokens(tokens)?;
         let work = Work::new(&self.ctx, tokens, &self.shape)?;
         let bytes: Vec<u8> = embedding
             .iter()

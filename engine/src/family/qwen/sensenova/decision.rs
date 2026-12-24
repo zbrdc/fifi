@@ -25,6 +25,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     EngError,
+    env_switch::parse_tri_state_bool,
     family::{
         QWEN_PROTOCOL,
         math::{dot, expect_len, rms_plain, sigmoid, silu},
@@ -747,7 +748,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), EngError> {
                     "Each question is one whole-sequence pass; the answer shape is the vendor's."
                 );
                 println!(
-                    "The trunk runs on the host by default; --device cuda or FIFI_SENSENOVA_DECISION_CUDA=1 puts it on a CUDA device."
+                    "The trunk runs on the host by default. A build with native CUDA puts it on a CUDA device for --device cuda or FIFI_SENSENOVA_DECISION_CUDA=1."
                 );
                 return Ok(());
             }
@@ -789,17 +790,32 @@ pub(crate) fn run(args: &[String]) -> Result<(), EngError> {
     Ok(())
 }
 
+/// The environment switch of the device trunk: unset keeps the qualified default, `1` turns the
+/// trunk on and `0` off.
+pub(super) const ENV_SWITCH: &str = "FIFI_SENSENOVA_DECISION_CUDA";
+
+/// The raw value of the environment switch. The result is `None` for an unset switch.
+fn switch_raw() -> Option<String> {
+    std::env::var(ENV_SWITCH).ok()
+}
+
+/// The setting of the environment switch for its raw value. The result is `None` for an unset
+/// or blank switch. An unknown word is `BadRequest`.
+fn switch_setting(raw: Option<&str>) -> Result<Option<bool>, EngError> {
+    parse_tri_state_bool(ENV_SWITCH, raw, false).map_err(|message| bad(&message))
+}
+
 /// Puts the trunk of `engine` on a CUDA device for `--device cuda`. An unset `device` follows
-/// the switch `FIFI_SENSENOVA_DECISION_CUDA`. Every other choice keeps the trunk on the host.
+/// the switch. Every other choice keeps the trunk on the host.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn with_device(
     mut engine: DecisionEngine,
     device: Option<bool>,
 ) -> Result<DecisionEngine, EngError> {
-    use super::decision_device::{DecisionDevice, enabled_by_env};
+    use super::decision_device::{DecisionDevice, qualified_default};
     let on = match device {
         Some(on) => on,
-        None => enabled_by_env()?,
+        None => switch_setting(switch_raw().as_deref())?.unwrap_or_else(qualified_default),
     };
     engine.device = on
         .then(|| DecisionDevice::open(&engine.weights))
@@ -807,16 +823,20 @@ fn with_device(
     Ok(engine)
 }
 
-/// The trunk of a build without the native CUDA feature on Linux. `--device cuda` is a
-/// refusal there. Every other choice keeps the trunk on the host.
+/// The trunk of a build without native CUDA on Linux. `--device cuda` is a refusal there, and so
+/// is a switch that asks for the device. Every other choice keeps the trunk on the host.
 #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
 fn with_device(engine: DecisionEngine, device: Option<bool>) -> Result<DecisionEngine, EngError> {
-    match device {
-        Some(true) => Err(bad(
-            "--device cuda needs a build with the native CUDA feature on Linux",
-        )),
-        _ => Ok(engine),
+    let on = match device {
+        Some(on) => on,
+        None => switch_setting(switch_raw().as_deref())?.unwrap_or(false),
+    };
+    if on {
+        return Err(bad(&format!(
+            "--device cuda and {ENV_SWITCH}=1 need a build with the native CUDA feature on Linux"
+        )));
     }
+    Ok(engine)
 }
 
 fn bad(message: &str) -> EngError {
@@ -830,6 +850,28 @@ fn model_error(message: &str) -> EngError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The environment switch of the device trunk: on words and off words set it, an unset or
+    /// blank switch leaves it open, and an unknown word is a refusal.
+    #[test]
+    fn switch_setting_reads_the_tri_state() {
+        for word in ["1", "true", "on"] {
+            assert!(
+                matches!(switch_setting(Some(word)), Ok(Some(true))),
+                "{word}"
+            );
+        }
+        for word in ["0", "false", "off"] {
+            assert!(
+                matches!(switch_setting(Some(word)), Ok(Some(false))),
+                "{word}"
+            );
+        }
+        for raw in [None, Some(""), Some("  ")] {
+            assert!(matches!(switch_setting(raw), Ok(None)), "{raw:?}");
+        }
+        assert!(switch_setting(Some("maybe")).is_err());
+    }
 
     fn codes() -> Vec<String> {
         ["A", "B", "C"]
