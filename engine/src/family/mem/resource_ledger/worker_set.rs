@@ -4,8 +4,6 @@ use super::*;
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 mod backing;
-#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
-mod physical;
 
 use PhysicalMemoryDomain::{DiscreteDevice, HostRam};
 use ResourceCategory::{ExecutionWorkspace, StagingBuffers};
@@ -80,7 +78,7 @@ pub(crate) struct HostSample {
 
 #[cfg(test)]
 impl HostSample {
-    fn empty(total: u64) -> Self {
+    pub(crate) fn empty(total: u64) -> Self {
         Self {
             total,
             free: total,
@@ -835,7 +833,13 @@ impl ResourceLedger {
 }
 
 #[cfg(test)]
-fn stage(dir: &std::path::Path, key: &str, capacity: u64, bytes: u64, host: u64) -> StageDemand {
+pub(crate) fn stage(
+    dir: &std::path::Path,
+    key: &str,
+    capacity: u64,
+    bytes: u64,
+    host: u64,
+) -> StageDemand {
     let ledger = Arc::new(ResourceLedger::discrete(capacity, host));
     ledger
         .attach_host_ledger(dir.into(), Some(key.into()), None)

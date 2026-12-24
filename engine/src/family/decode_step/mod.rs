@@ -145,7 +145,7 @@ pub(in crate::family) mod shapes;
 )]
 pub(crate) mod shard;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-pub(in crate::family) mod state;
+pub(crate) mod state;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[allow(
     dead_code,

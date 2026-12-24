@@ -1,5 +1,5 @@
 //! Two-card accounting witness, not a model worker. Run only under a two-UUID lease.
-use super::*;
+use crate::EngError;
 use crate::family::decode_step::{
     state::{
         ResidentState,
@@ -7,7 +7,18 @@ use crate::family::decode_step::{
     },
     state_layout::StateLayout,
 };
-use crate::family::mem::host_ledger::FAIL_PUBLICATION;
+use crate::family::mem::host_ledger::{
+    CrossProcessTopologyKind, FAIL_PUBLICATION, HostLedger, HostPhysicalBridge,
+};
+use crate::family::mem::resource_ledger::worker_set::{
+    DeviceSample, HostSample, StageDemand, stage,
+};
+use crate::family::mem::resource_ledger::{
+    LedgerReservation,
+    PhysicalMemoryDomain::{DiscreteDevice, HostRam},
+    ResourceCategory::{ExecutionWorkspace, StagingBuffers},
+    ResourceLedger, ResourceOwnerKind,
+};
 use crate::family::project::cuda::startup::RotaryTables;
 use crate::family::step_dims::KvMode;
 use crate::kernels::cuda::peer_ring::{MailboxLayout, PeerRing, RingTransport, uniform_routes};
@@ -18,6 +29,7 @@ use crate::kernels::cuda::{
 use crate::server::supervisor::{WorkerProcess, device_set::CudaWorkerSet};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 const MIB: u64 = 1 << 20;
 const PIN: u64 = 2 * MIB;
@@ -585,7 +597,7 @@ fn check_startup(keys: &[String; 2], parent: &CudaWorkerSet) {
             .contains("pin headroom")
     );
     for (book, _) in &books {
-        assert_eq!(book.lock_book().next_grant_id, 1);
+        assert_eq!(book.next_grant_id(), 1);
     }
     let grants = demand.reserve(&books, pin, sample_host, sample).unwrap();
     for (i, grant) in grants.iter().enumerate() {
@@ -1273,7 +1285,7 @@ fn physical_worker_set_lifecycle() {
         println!("SET_REFUSED {err:?}");
         assert_eq!(stages[0].ledger.domain_headroom(HostRam), HOST);
         for s in &stages {
-            assert_eq!(s.ledger.lock_book().next_grant_id, 1);
+            assert_eq!(s.ledger.next_grant_id(), 1);
         }
     }
     assert!(device_present(TEST));
@@ -1464,7 +1476,7 @@ fn physical_worker_set_lifecycle() {
             assert_eq!(s.ledger.domain_headroom(HostRam), HOST - PAGE - PIN);
             assert_eq!(
                 s.ledger.domain_headroom(DiscreteDevice),
-                s.ledger.topology.accelerator_budget_bytes() - s.bytes
+                s.ledger.accelerator_budget_bytes() - s.bytes
             );
             println!("SET_LIVE {:?}", record);
         }
@@ -1482,7 +1494,7 @@ fn physical_worker_set_lifecycle() {
             for s in &stages {
                 assert_eq!(
                     s.ledger.domain_headroom(DiscreteDevice),
-                    s.ledger.topology.accelerator_budget_bytes() - s.bytes
+                    s.ledger.accelerator_budget_bytes() - s.bytes
                 );
             }
             // The parent can disappear before its child drains. A new 1-byte pin
@@ -1523,7 +1535,7 @@ fn physical_worker_set_lifecycle() {
             assert_eq!(s.ledger.domain_headroom(HostRam), HOST);
             assert_eq!(
                 s.ledger.domain_headroom(DiscreteDevice),
-                s.ledger.topology.accelerator_budget_bytes()
+                s.ledger.accelerator_budget_bytes()
             );
         }
         println!("SET_SETTLED mode={mode}");

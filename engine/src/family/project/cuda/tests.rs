@@ -1930,7 +1930,7 @@ fn group_entries(mapped: u64) -> (Vec<Entry>, [CardUploadPlan; 2]) {
     (entries, plans)
 }
 
-pub(in crate::family) fn grant_manifest() -> (tempfile::TempDir, GgufWeights, [CardUploadPlan; 2]) {
+pub(crate) fn grant_manifest() -> (tempfile::TempDir, GgufWeights, [CardUploadPlan; 2]) {
     let (mut entries, mut plans) = group_entries(0);
     entries.push(Entry {
         name: "head",
@@ -1952,7 +1952,7 @@ pub(in crate::family) fn grant_manifest() -> (tempfile::TempDir, GgufWeights, [C
     (dir, weights, plans)
 }
 
-pub(in crate::family) fn startup_load(contexts: &[CudaContext]) -> Vec<CudaWeights> {
+pub(crate) fn startup_load(contexts: &[CudaContext]) -> Vec<CudaWeights> {
     let (_dir, weights, plans) = grant_manifest();
     let loaded = load_card_group(
         contexts,
@@ -1980,7 +1980,7 @@ pub(in crate::family) fn startup_load(contexts: &[CudaContext]) -> Vec<CudaWeigh
     loaded
 }
 
-pub(in crate::family) fn grant_group(
+pub(crate) fn grant_group(
     contexts: &[CudaContext],
     mapped: u64,
 ) -> Result<Vec<CudaWeights>, EngError> {
@@ -2028,10 +2028,7 @@ pub(in crate::family) fn grant_group(
     Ok(loaded)
 }
 
-pub(in crate::family) fn grant_load(
-    ctx: &CudaContext,
-    mapped: u64,
-) -> Result<CudaWeights, EngError> {
+pub(crate) fn grant_load(ctx: &CudaContext, mapped: u64) -> Result<CudaWeights, EngError> {
     let (entries, specs) = grant_entries();
     let (_dir, weights) = open_fixture(&entries);
     let loaded = BorrowedLoader::new(ctx)?.load_sliced(

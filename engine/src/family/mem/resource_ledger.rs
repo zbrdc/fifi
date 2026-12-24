@@ -4636,6 +4636,18 @@ impl ResourceLedger {
         self.set_category(domain, category, metrics);
     }
 
+    /// The next grant id the reservation book would issue.
+    #[cfg(test)]
+    pub(crate) fn next_grant_id(&self) -> u64 {
+        self.lock_book().next_grant_id
+    }
+
+    /// The accelerator budget of the ledger's topology.
+    #[cfg(test)]
+    pub(crate) fn accelerator_budget_bytes(&self) -> u64 {
+        self.topology.accelerator_budget_bytes()
+    }
+
     /// Resets `(domain, category)` including its `peak_live_bytes` high-water mark.
     #[cfg(test)]
     #[inline]

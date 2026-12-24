@@ -2998,6 +2998,6 @@ fn upload_quant_sliced(
 }
 
 #[cfg(test)]
-pub(in crate::family) use tests::{grant_group, grant_load, grant_manifest, startup_load};
+pub(crate) use tests::{grant_group, grant_load, grant_manifest, startup_load};
 #[cfg(test)]
 mod tests;

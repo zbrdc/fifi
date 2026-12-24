@@ -35,6 +35,8 @@ mod model_serve;
 mod nvml;
 #[cfg(all(test, feature = "native-cuda"))]
 pub(crate) use nvml::NvmlEnergyMeter;
+#[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+mod physical_worker_set;
 mod pieces;
 mod reply;
 mod reqlog;

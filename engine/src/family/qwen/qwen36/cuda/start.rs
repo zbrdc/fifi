@@ -1239,7 +1239,7 @@ fn p2p_host_expert_bytes(name: &str, value: Option<&std::ffi::OsStr>) -> Result<
 }
 
 #[cfg(test)]
-pub(in crate::family) fn check_worker_stack_refusal(admission: &crate::kernels::cuda::Admission) {
+pub(crate) fn check_worker_stack_refusal(admission: &crate::kernels::cuda::Admission) {
     use crate::kernels::cuda::peer_ring::{RingTransport, uniform_routes};
     let dims = super::common_tests::dims();
     let opts = step_options(16, WeightLayout::Native, KvMode::Fp16).unwrap();
