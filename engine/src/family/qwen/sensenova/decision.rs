@@ -38,6 +38,8 @@ use crate::{
 };
 
 const ARCHITECTURE: &str = "qwen35";
+/// `qwen35.decision.type`: the one checkpoint this module reads.
+pub(crate) const KIND: &str = "sensenova-decision";
 const BLOCKS: usize = 32;
 /// Decision 4B, in the field order of the Loop family's geometry pin.
 const DECISION_4B_GEOMETRY: [usize; 11] = [2560, 9216, 16, 4, 256, 16, 128, 32, 128, 4, 248_320];
@@ -386,7 +388,7 @@ impl DecisionWeights {
                 Some(MetaValue::String(architecture)),
                 Some(MetaValue::String(kind)),
                 Some(MetaValue::Bool(false)),
-            ) if architecture == ARCHITECTURE && kind == "sensenova-decision" => {}
+            ) if architecture == ARCHITECTURE && kind == KIND => {}
             _ => {
                 return Err(model_error(
                     "expected a qwen35 checkpoint of type sensenova-decision with non-causal attention",

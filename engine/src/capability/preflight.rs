@@ -755,6 +755,21 @@ fn identify_family(
         ));
         return Some(crate::family::nemochonk::FAMILY.to_string());
     }
+    // A decision checkpoint is read by `fifisrv decision`; the server never serves it.
+    if inspection.gguf_files.iter().any(|fact| {
+        fact.decision_type.as_deref() == Some(crate::family::qwen::sensenova::decision::KIND)
+    }) {
+        checks.push(Check::new(
+            "family",
+            CheckStatus::Fail,
+            format!(
+                "this is a SenseNova-Decision checkpoint: the server does not serve it; answer its \
+                 requests with `fifisrv decision --model {}`",
+                inspection.weights_path.display()
+            ),
+        ));
+        return None;
+    }
     checks.push(Check::new(
         "family",
         CheckStatus::Fail,
@@ -2421,6 +2436,57 @@ mod tests {
         let check = check_named(&report, "tokenizer files");
         assert_eq!(check.status, super::CheckStatus::Pass, "{}", check.detail);
         assert!(check.detail.contains("model.gguf"), "{}", check.detail);
+    }
+
+    /// A GGUF header of `architecture` that also declares `<architecture>.decision.type`.
+    fn decision_gguf(architecture: &str, decision_type: &str) -> Vec<u8> {
+        use crate::tokenizer::gguf::tests::{gguf_file, kv_string};
+        gguf_file(&[
+            kv_string("general.architecture", architecture),
+            kv_string(&format!("{architecture}.decision.type"), decision_type),
+        ])
+    }
+
+    #[test]
+    fn a_decision_checkpoint_is_refused_with_the_command_that_reads_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("decision.gguf"),
+            decision_gguf("qwen35", "sensenova-decision"),
+        )
+        .expect("write the weights file");
+        let candidate = super::Candidate {
+            family: None,
+            context_limit: None,
+            kv_dtype: None,
+            prefill_rows: None,
+        };
+        let report = super::preflight(dir.path(), dir.path(), &candidate, &cuda_facts(22 << 30))
+            .expect("report");
+        assert_eq!(report.family, None);
+        let check = check_named(&report, "family");
+        assert_eq!(check.status, super::CheckStatus::Fail);
+        assert!(
+            check.detail.contains("`fifisrv decision --model "),
+            "{}",
+            check.detail
+        );
+
+        // Any other decision type keeps the generic message.
+        std::fs::write(
+            dir.path().join("decision.gguf"),
+            decision_gguf("qwen35", "other"),
+        )
+        .expect("rewrite the weights file");
+        let report = super::preflight(dir.path(), dir.path(), &candidate, &cuda_facts(22 << 30))
+            .expect("report");
+        assert!(
+            check_named(&report, "family")
+                .detail
+                .starts_with("the family cannot be identified"),
+            "{}",
+            check_named(&report, "family").detail
+        );
     }
 
     #[test]

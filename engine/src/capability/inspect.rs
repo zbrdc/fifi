@@ -41,6 +41,10 @@ pub struct GgufFact {
     /// `general.architecture` from the header, when it is a string.
     pub architecture: Option<String>,
     pub tensor_count: usize,
+    /// `<architecture>.decision.type` from the header, `None` for a missing key or a
+    /// non-string value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inkling2_loop:
         Option<Result<crate::family::inkling::inkling2_mini::gguf_metadata::Geometry, String>>,
@@ -336,6 +340,12 @@ fn gguf_fact(path: &Path, file_bytes: u64) -> Result<GgufFact, EngError> {
         Some(MetaValue::String(value)) => Some(value.clone()),
         _ => None,
     };
+    let decision_type = architecture.as_deref().and_then(|architecture| {
+        match header.meta(&format!("{architecture}.decision.type")) {
+            Some(MetaValue::String(value)) => Some(value.clone()),
+            _ => None,
+        }
+    });
     let inkling2_loop =
         matches!(architecture.as_deref(), Some("inkling2_loop" | "inkling2")).then(|| {
             // main reads the header through shared_header, which keeps no reader; the
@@ -372,6 +382,7 @@ fn gguf_fact(path: &Path, file_bytes: u64) -> Result<GgufFact, EngError> {
         file_bytes,
         architecture,
         tensor_count: header.tensors().len(),
+        decision_type,
         inkling2_loop,
         inkling2_tensors,
     })
