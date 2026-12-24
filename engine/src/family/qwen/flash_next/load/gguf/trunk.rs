@@ -373,7 +373,9 @@ pub(in crate::family::qwen::flash_next) fn gguf_trunk(
     check_plan(model, &planned, resident_experts)?;
     let mut out: Vec<CudaWeight> = Vec::new();
     for Planned { entry, name, how } in &planned {
-        let (name, how) = (name.clone(), *how);
+        let (name, how, source) = (name.clone(), *how, entry.span());
+        let mut read =
+            |offset: usize, buf: &mut [u8]| weights.read_span_range(&source, offset as u64, buf);
         let expert_part = expert_part(entry.role);
         let upload = match how {
             Upload::Native => {
@@ -394,10 +396,6 @@ pub(in crate::family::qwen::flash_next) fn gguf_trunk(
                     n_rows: rows,
                     k,
                     source_len: entry.bytes as usize,
-                };
-                let source = entry.span();
-                let mut read = |offset: usize, buf: &mut [u8]| {
-                    weights.read_span_range(&source, offset as u64, buf)
                 };
                 let native = if expert_part.is_some() {
                     ctx.upload_native(tensor, chunk_limit, &mut read)?
@@ -429,11 +427,16 @@ pub(in crate::family::qwen::flash_next) fn gguf_trunk(
                         entry.ty.name()
                     )));
                 }
-                let (_, bytes) = entry.read(weights)?;
+                let buffer = if ctx.backing_ledger()?.is_some() {
+                    let len = usize::try_from(entry.bytes).map_err(|_| refuse("size overflow"))?;
+                    ctx.upload_weight_blocks(&name, len, 2, chunk_limit, &mut read)?
+                } else {
+                    ctx.upload_weight(&entry.read(weights)?.1)?
+                };
                 CudaWeight::Raw {
                     name,
                     ty: entry.ty,
-                    buffer: ctx.upload_weight(&bytes)?,
+                    buffer,
                 }
             }
             Upload::Half { minus_one } => {

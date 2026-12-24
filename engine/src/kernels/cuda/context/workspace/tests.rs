@@ -334,6 +334,10 @@ fn direct_matrix_and_embedding_refuse_before_read_or_allocation() {
             panic!("read malformed tensor")
         });
         assert!(matches!(result, Err(EngError::Checkpoint(_))));
+        let raw = ctx.upload_raw_blocks("bad", bytes, width, 5, &mut |_, _| {
+            panic!("read malformed raw tensor")
+        });
+        assert!(matches!(raw, Err(EngError::Checkpoint(_))));
     }
     for width in [2, 4] {
         let result = ctx.upload_weight_blocks("dense", 64, width, 5, &mut |_, _| {

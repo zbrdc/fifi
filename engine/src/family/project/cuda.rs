@@ -3045,6 +3045,26 @@ fn upload(
         (_, WeightLayout::Native) if encode => {
             plain_float::upload_as_q8_0(knobs, weights, tensor, slice)
         }
+        (ty @ (GgufType::F32 | GgufType::F16), _) if slice.is_none() => {
+            let bytes = usize::try_from(tensor.byte_len()).map_err(|_| {
+                EngError::MemoryPlan(format!("cuda allocate: tensor {name} does not fit"))
+            })?;
+            let width = if ty == GgufType::F32 { 4 } else { 2 };
+            let buffer = knobs.context.upload_raw_blocks(
+                name,
+                bytes,
+                width,
+                knobs.chunk_limit,
+                &mut |at, part| {
+                    weights.read_range_parallel(name, at as u64, part, knobs.read_threads)
+                },
+            )?;
+            Ok(CudaWeight::Raw {
+                name: name.to_owned(),
+                ty,
+                buffer,
+            })
+        }
         (ty @ (GgufType::F32 | GgufType::F16), _) => {
             let (_, bytes) = weights.read_tensor(name)?;
             let bytes = match slice {

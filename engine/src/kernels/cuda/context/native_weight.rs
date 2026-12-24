@@ -532,15 +532,10 @@ impl CudaContext {
         read: BlockReader<'_>,
     ) -> Result<DeviceBuffer, EngError> {
         self.ensure_usable()?;
-        if block_bytes == 0 || bytes == 0 || !bytes.is_multiple_of(block_bytes) {
-            return Err(EngError::Checkpoint(format!(
-                "tensor {name} cannot form whole {block_bytes}-byte blocks from {bytes} bytes"
-            )));
-        }
+        let plan = block_plan(name, bytes, block_bytes, chunk_limit)?;
         let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(self))?;
         let mut credit =
             self.fixed_credit(ResourceCategory::DenseWeights, bytes, worker.as_ref())?;
-        let plan = RowChunkPlan::new(bytes / block_bytes, block_bytes, chunk_limit);
         let mut upload = || self.upload_blocks(name, bytes, plan, read);
         let mut buffer = if let Some(ledger) = worker {
             let slot = plan.chunk_bytes();
@@ -551,6 +546,22 @@ impl CudaContext {
         };
         buffer.commit_weight(&mut credit)?;
         Ok(buffer)
+    }
+
+    /// Streams a raw weight when the caller already holds destination credit.
+    /// Refuses zero or misaligned lengths before reading or allocating.
+    pub(crate) fn upload_raw_blocks(
+        &self,
+        name: &str,
+        bytes: usize,
+        block_bytes: usize,
+        chunk_limit: usize,
+        read: BlockReader<'_>,
+    ) -> Result<DeviceBuffer, EngError> {
+        self.ensure_usable()?;
+        super::graph::ensure_closed("a raw block upload")?;
+        let plan = block_plan(name, bytes, block_bytes, chunk_limit)?;
+        self.upload_blocks(name, bytes, plan, read)
     }
 
     /// Streams `stripes` row-interleaved native matrices from one sequential source
@@ -1188,6 +1199,24 @@ impl NativeBlocks for BorrowedNativeWeight<'_> {
     fn offset(&self) -> usize {
         self.offset
     }
+}
+
+fn block_plan(
+    name: &str,
+    bytes: usize,
+    block_bytes: usize,
+    chunk_limit: usize,
+) -> Result<RowChunkPlan, EngError> {
+    if block_bytes == 0 || bytes == 0 || !bytes.is_multiple_of(block_bytes) {
+        return Err(EngError::Checkpoint(format!(
+            "tensor {name} cannot form whole {block_bytes}-byte blocks from {bytes} bytes"
+        )));
+    }
+    Ok(RowChunkPlan::new(
+        bytes / block_bytes,
+        block_bytes,
+        chunk_limit,
+    ))
 }
 
 /// Checks the tensor of a native upload. The type must have a native kernel
