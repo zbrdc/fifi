@@ -83,6 +83,7 @@ fn hardware_json(facts: &HardwareFacts) -> Value {
         "backends": {
             "cuda_compiled": facts.backends.cuda,
             "mlx_compiled": facts.backends.mlx,
+            "vulkan_compiled": facts.backends.vulkan,
             "none_compiled": facts.backends.none(),
         },
         "cuda": {
@@ -606,6 +607,7 @@ mod tests {
             backends: CompiledBackends {
                 cuda: false,
                 mlx: false,
+                vulkan: false,
             },
             cuda: CudaFacts {
                 device_count: Probe::Unavailable(

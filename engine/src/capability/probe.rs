@@ -17,6 +17,8 @@ use serde::Serialize;
 pub struct CompiledBackends {
     pub cuda: bool,
     pub mlx: bool,
+    /// The Vulkan kernel tree. No family selects it yet, so it serves nothing on its own.
+    pub vulkan: bool,
 }
 
 impl CompiledBackends {
@@ -28,11 +30,13 @@ impl CompiledBackends {
                 target_os = "macos",
                 target_arch = "aarch64"
             )),
+            vulkan: cfg!(feature = "native-vulkan"),
         }
     }
 
-    /// True with no GPU backend compiled in: this binary can serve only the
-    /// `fake` family, whatever the machine holds.
+    /// True when no family backend is compiled in: this binary can serve only
+    /// the `fake` family, whatever the machine holds. The Vulkan tree is not a
+    /// family backend.
     pub fn none(&self) -> bool {
         !self.cuda && !self.mlx
     }
@@ -479,6 +483,7 @@ mod tests {
                 target_arch = "aarch64"
             ))
         );
+        assert_eq!(backends.vulkan, cfg!(feature = "native-vulkan"));
         assert_eq!(backends.none(), !backends.cuda && !backends.mlx);
     }
 

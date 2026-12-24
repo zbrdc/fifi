@@ -623,8 +623,7 @@ fn build_cuda() {
 /// The tree is gated on the `native-vulkan` feature alone. The compiler is the one named by
 /// `FIFI_GLSLANG_VALIDATOR`, else `glslangValidator` on `PATH`. The build stops without either.
 /// Every `.comp` file under `src/kernels/vulkan/shaders` becomes
-/// `$OUT_DIR/vulkan-spirv/<name>.spv`, and `FIFI_VULKAN_SPIRV_DIR` names that directory for the
-/// crate.
+/// `$OUT_DIR/vulkan-spirv/<name>.spv`, and the crate reads it through Cargo's own `OUT_DIR`.
 fn build_vulkan() {
     std::env::var_os("CARGO_FEATURE_NATIVE_VULKAN")
         .is_some()
@@ -669,10 +668,6 @@ fn build_vulkan_shaders() {
             });
         assert!(status.success(), "{tool} failed on {}", shader.display());
     }
-    println!(
-        "cargo:rustc-env=FIFI_VULKAN_SPIRV_DIR={}",
-        out_dir.display()
-    );
 }
 
 /// Whether to force legacy relocatable device code (`--device-c` + `--device-link`).

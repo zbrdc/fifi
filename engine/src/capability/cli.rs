@@ -606,6 +606,7 @@ pub fn render_doctor(facts: &HardwareFacts) -> String {
     let backends: Vec<&str> = [
         (facts.backends.cuda, "CUDA"),
         (facts.backends.mlx, "MLX (Apple Silicon)"),
+        (facts.backends.vulkan, "Vulkan (kernel tree only)"),
     ]
     .into_iter()
     .filter_map(|(on, name)| on.then_some(name))
@@ -811,6 +812,7 @@ mod tests {
             backends: CompiledBackends {
                 cuda: false,
                 mlx: false,
+                vulkan: false,
             },
             cuda: CudaFacts {
                 device_count: Probe::Unavailable(reason.clone()),

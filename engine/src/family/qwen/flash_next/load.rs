@@ -1253,6 +1253,7 @@ mod tests {
             backends: CompiledBackends {
                 cuda: true,
                 mlx: false,
+                vulkan: false,
             },
             cuda: CudaFacts {
                 device_count: Probe::Measured(1),

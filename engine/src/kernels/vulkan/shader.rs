@@ -1,8 +1,9 @@
 //! The compute shaders of the Vulkan tree.
 //!
 //! The build script compiles every `.comp` file of the `shaders` directory to a bytecode
-//! module, and each constant here embeds one compiled module. The fields of [`Shader`] describe
-//! the layout that the pipeline builds for the module.
+//! module under `vulkan-spirv` of Cargo's output directory. Each constant here embeds one
+//! compiled module. The fields of [`Shader`] describe the layout that the pipeline builds
+//! for the module.
 
 /// One compiled compute shader with the layout of its resources.
 pub struct Shader {
@@ -18,7 +19,7 @@ pub struct Shader {
 
 /// `out = x + y` over `count` f32 values.
 pub const ROW_ADD_F32: Shader = Shader {
-    spirv: include_bytes!(concat!(env!("FIFI_VULKAN_SPIRV_DIR"), "/row_add_f32.spv")),
+    spirv: include_bytes!(concat!(env!("OUT_DIR"), "/vulkan-spirv/row_add_f32.spv")),
     bindings: 3,
     push_constant_bytes: 4,
     workgroup_size: 64,
@@ -27,8 +28,8 @@ pub const ROW_ADD_F32: Shader = Shader {
 /// `y = w * x` for a row-major f32 matrix of `rows` by `cols` values.
 pub const DENSE_MATVEC_F32: Shader = Shader {
     spirv: include_bytes!(concat!(
-        env!("FIFI_VULKAN_SPIRV_DIR"),
-        "/dense_matvec_f32.spv"
+        env!("OUT_DIR"),
+        "/vulkan-spirv/dense_matvec_f32.spv"
     )),
     bindings: 3,
     push_constant_bytes: 8,
