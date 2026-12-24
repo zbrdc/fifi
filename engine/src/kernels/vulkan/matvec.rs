@@ -3,9 +3,9 @@
 //! One invocation sums one row of the matrix, so the product is `rows` work items. Stage 0 keeps
 //! this shape. A reduction across columns belongs to a later stage with a measured cost model.
 
-use super::buffer::VulkanBuffer;
 use super::command::submit_once;
 use super::context::VulkanContext;
+use super::device::{VulkanRange, check_bindings};
 use super::pipeline::{DescriptorPool, PipelineId, record_dispatch, workgroups};
 use super::shader::DENSE_MATVEC_F32;
 use crate::EngError;
@@ -35,18 +35,18 @@ fn f32_bytes(count: usize) -> Option<u64> {
 
 /// `y = w * x` for a row-major f32 matrix of `rows` by `cols` values.
 ///
-/// The three buffers are device-local. The dispatch waits for the queue, so `y` holds the
-/// product on return. Zero rows touch no buffer.
+/// The ranges are device-local. The dispatch waits for the queue, so `y` holds the product on
+/// return. Zero rows touch no buffer.
 ///
 /// # Errors
 ///
-/// Returns [`EngError::BadRequest`] for a size overflow or a buffer smaller than its part, and
-/// [`EngError::Backend`] for a failed Vulkan call.
+/// Returns [`EngError::BadRequest`] for a size overflow or a range that does not bind its part,
+/// and [`EngError::Backend`] for a failed Vulkan call.
 pub fn dense_matvec_f32(
     context: &VulkanContext,
-    w: &VulkanBuffer,
-    x: &VulkanBuffer,
-    y: &VulkanBuffer,
+    w: VulkanRange<'_>,
+    x: VulkanRange<'_>,
+    y: VulkanRange<'_>,
     rows: usize,
     cols: usize,
 ) -> Result<(), EngError> {
@@ -58,45 +58,34 @@ pub fn dense_matvec_f32(
         .ok_or_else(|| EngError::BadRequest("the vector size overflows".to_owned()))?;
     let y_bytes = f32_bytes(rows)
         .ok_or_else(|| EngError::BadRequest("the output size overflows".to_owned()))?;
-    check_sizes([
-        ("w", w.size(), w_bytes),
-        ("x", x.size(), x_bytes),
-        ("y", y.size(), y_bytes),
-    ])?;
     let row_count =
         u32::try_from(rows).map_err(|_| fail(format!("{rows} rows exceed the dispatch range")))?;
     let col_count = u32::try_from(cols)
         .map_err(|_| fail(format!("{cols} columns exceed the dispatch range")))?;
     match row_count {
         0 => Ok(()),
-        _ => dispatch_matvec(context, w, x, y, row_count, col_count),
+        _ => {
+            check_bindings(
+                context,
+                [("w", w, w_bytes), ("x", x, x_bytes), ("y", y, y_bytes)],
+            )?;
+            dispatch_matvec(context, w, x, y, row_count, col_count)
+        }
     }
-}
-
-/// Checks that every buffer holds at least the bytes of its part.
-fn check_sizes(sizes: [(&str, u64, u64); 3]) -> Result<(), EngError> {
-    sizes
-        .iter()
-        .find(|(_, have, need)| have < need)
-        .map_or(Ok(()), |(name, have, need)| {
-            Err(EngError::BadRequest(format!(
-                "the {name} buffer holds {have} bytes, and the mat-vec needs {need}"
-            )))
-        })
 }
 
 /// Dispatches the product of `rows` by `cols` values.
 fn dispatch_matvec(
     context: &VulkanContext,
-    w: &VulkanBuffer,
-    x: &VulkanBuffer,
-    y: &VulkanBuffer,
+    w: VulkanRange<'_>,
+    x: VulkanRange<'_>,
+    y: VulkanRange<'_>,
     rows: u32,
     cols: u32,
 ) -> Result<(), EngError> {
     let pipeline = context.pipeline(PipelineId::DenseMatvecF32)?;
     let pool = DescriptorPool::new(context, 1, DENSE_MATVEC_F32.bindings)?;
-    let set = pool.allocate(pipeline.set_layout(), &[w.handle(), x.handle(), y.handle()])?;
+    let set = pool.allocate(pipeline.set_layout(), &[w, x, y])?;
     let mut push = [0u8; 8];
     push[..4].copy_from_slice(&rows.to_le_bytes());
     push[4..].copy_from_slice(&cols.to_le_bytes());
@@ -111,6 +100,7 @@ fn dispatch_matvec(
 mod tests {
     use ash::vk;
 
+    use super::super::buffer::VulkanBuffer;
     use super::*;
 
     /// The name that the Mesa software rasterizer reports.
@@ -172,7 +162,15 @@ mod tests {
         let y_buffer = device_buffer(&context, rows * 4);
         VulkanBuffer::upload(&context, &w_buffer, 0, &f32_bytes(&w)).expect("upload w");
         VulkanBuffer::upload(&context, &x_buffer, 0, &f32_bytes(&x)).expect("upload x");
-        dense_matvec_f32(&context, &w_buffer, &x_buffer, &y_buffer, rows, cols).expect("mat-vec");
+        dense_matvec_f32(
+            &context,
+            VulkanRange::whole(&w_buffer),
+            VulkanRange::whole(&x_buffer),
+            VulkanRange::whole(&y_buffer),
+            rows,
+            cols,
+        )
+        .expect("mat-vec");
         let mut bytes = vec![0u8; rows * 4];
         VulkanBuffer::download(&context, &y_buffer, 0, &mut bytes).expect("download");
         let got = f32_values(&bytes);
@@ -196,7 +194,15 @@ mod tests {
         let w = device_buffer(&context, 16);
         let x = device_buffer(&context, 16);
         let y = device_buffer(&context, 16);
-        let error = dense_matvec_f32(&context, &w, &x, &y, 2, 4).expect_err("w is too small");
+        let error = dense_matvec_f32(
+            &context,
+            VulkanRange::whole(&w),
+            VulkanRange::whole(&x),
+            VulkanRange::whole(&y),
+            2,
+            4,
+        )
+        .expect_err("w is too small");
         assert!(matches!(error, EngError::BadRequest(_)), "{error:?}");
     }
 }

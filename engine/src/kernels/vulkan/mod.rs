@@ -10,6 +10,9 @@
 pub mod buffer;
 pub mod command;
 pub mod context;
+#[cfg(all(test, feature = "native-cuda"))]
+mod contract_tests;
+pub mod device;
 pub mod elementwise;
 pub mod matvec;
 pub mod pipeline;
@@ -17,5 +20,7 @@ pub mod shader;
 
 pub use buffer::VulkanBuffer;
 pub use context::{VulkanCapabilities, VulkanContext};
+pub use device::{VulkanRange, VulkanStream, VulkanUnsupported};
+pub use matvec::VulkanDenseDtype;
 pub use pipeline::{ComputePipeline, DescriptorPool, PipelineId};
 pub use shader::Shader;

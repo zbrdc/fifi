@@ -17,6 +17,11 @@ use super::experts::{self, Picks};
 use super::ffn;
 use super::moe::{self, CombineDims, ExpertInput, ExpertStep, RouteShape};
 use crate::EngError;
+#[cfg(feature = "native-vulkan")]
+use crate::kernels::vulkan::{
+    VulkanBuffer, VulkanContext, VulkanDenseDtype, VulkanRange, VulkanStream, VulkanUnsupported,
+    elementwise as vulkan_elementwise, matvec as vulkan_matvec,
+};
 
 #[cfg(feature = "native-cuda")]
 use crate::family::project::cuda::{CudaWeight, CudaWeights};
@@ -1352,6 +1357,429 @@ impl StepIo<'_, DefaultDevice> {
         buffer: &'b DefaultBuffer,
     ) -> Result<<DefaultDevice as Device>::Range<'b>, EngError> {
         DefaultDevice::buffer_range(buffer, 0, DefaultDevice::buffer_bytes(buffer))
+    }
+}
+
+/// Vulkan backend marker implementing [`Device`].
+///
+/// Stage 0 compiles the contract implementation and its tests. No family runner constructs the
+/// marker before the runner stage.
+#[cfg(feature = "native-vulkan")]
+#[allow(
+    dead_code,
+    reason = "the first family runner that selects the Vulkan device constructs the marker, and that runner belongs to the stage after Stage 0"
+)]
+#[derive(Clone, Copy)]
+pub(crate) struct Vulkan;
+
+/// The refusal of an operation that the Vulkan tree of Stage 0 does not serve.
+#[cfg(feature = "native-vulkan")]
+#[allow(
+    dead_code,
+    reason = "the refused methods of the contract are its only callers, and the marker is not constructed before the runner stage"
+)]
+fn vulkan_unsupported(operation: &'static str) -> EngError {
+    EngError::Backend {
+        operation,
+        message: "the Vulkan tree of Stage 0 does not serve this operation".to_owned(),
+    }
+}
+
+/// The Vulkan implementation of [`Device`].
+///
+/// Stage 0 serves the buffer, range, copy, row add and f32 mat-vec operations. Every other
+/// operation of the contract returns a `Backend` error that names it. The three weight queries
+/// have no weight to describe and answer zero.
+#[cfg(feature = "native-vulkan")]
+#[allow(unused_variables)]
+impl Device for Vulkan {
+    type Context = VulkanContext;
+    type Stream = VulkanStream;
+    type Weights = VulkanUnsupported<'static>;
+    type Buffer = VulkanBuffer;
+    type Range<'b> = VulkanRange<'b>;
+    type Weight = VulkanUnsupported<'static>;
+    type DenseDtype = VulkanDenseDtype;
+    type ExpertPicks<'a> = VulkanUnsupported<'a>;
+    type PrepShape = VulkanUnsupported<'static>;
+    type PrepMath = VulkanUnsupported<'static>;
+    type PrepPos<'a> = VulkanUnsupported<'a>;
+    type RelativeAttentionShape = VulkanUnsupported<'static>;
+    type RelativeKvFormat = VulkanUnsupported<'static>;
+    type AnePending = VulkanUnsupported<'static>;
+
+    fn buffer_bytes(buffer: &Self::Buffer) -> usize {
+        buffer.size() as usize
+    }
+
+    fn range_bytes(range: Self::Range<'_>) -> usize {
+        range.bytes()
+    }
+
+    fn buffer_range<'b>(
+        buffer: &'b Self::Buffer,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<Self::Range<'b>, EngError> {
+        VulkanRange::whole(buffer)
+            .slice(offset, bytes)
+            .ok_or_else(|| {
+                EngError::BadRequest(format!(
+                    "the range of {bytes} bytes at offset {offset} is outside the buffer of {} bytes",
+                    buffer.size()
+                ))
+            })
+    }
+
+    fn range_slice<'b>(
+        range: Self::Range<'b>,
+        offset: usize,
+        bytes: usize,
+    ) -> Result<Self::Range<'b>, EngError> {
+        range.slice(offset, bytes).ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "the range of {bytes} bytes at offset {offset} is outside the range of {} bytes",
+                range.bytes()
+            ))
+        })
+    }
+
+    fn zero_buffer(buffer: &Self::Buffer, stream: &Self::Stream) -> Result<(), EngError> {
+        buffer.zero(stream)
+    }
+
+    fn weight_rows(weight: &Self::Weight) -> usize {
+        0
+    }
+
+    fn weight_k(weight: &Self::Weight) -> usize {
+        0
+    }
+
+    fn native<'a>(
+        weights: &'a Self::Weights,
+        family: &str,
+        name: &str,
+    ) -> Result<&'a Self::Weight, EngError> {
+        Err(vulkan_unsupported("native"))
+    }
+
+    fn raw_range<'a>(
+        weights: &'a Self::Weights,
+        derived: Option<&'a Self::Weights>,
+        family: &str,
+        name: &str,
+    ) -> Result<Self::Range<'a>, EngError> {
+        Err(vulkan_unsupported("raw_range"))
+    }
+
+    fn norm(
+        io: &StepIo<'_, Self>,
+        n: usize,
+        norm: Norm<'_, '_, Self>,
+        y: Self::Range<'_>,
+        q8_out: Self::Range<'_>,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("norm"))
+    }
+
+    fn project_into(
+        io: &StepIo<'_, Self>,
+        weight: &Self::Weight,
+        x: Rows<'_, Self>,
+        n: usize,
+        out: Out<'_, Self>,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("project_into"))
+    }
+
+    fn row_add(
+        io: &StepIo<'_, Self>,
+        out: Self::Range<'_>,
+        x: Self::Range<'_>,
+        y: Self::Range<'_>,
+        len: usize,
+    ) -> Result<(), EngError> {
+        vulkan_elementwise::row_add_f32(io.ctx, x, y, out, len)
+    }
+
+    fn swiglu_join(
+        io: &StepIo<'_, Self>,
+        n: usize,
+        width: usize,
+        scratch: ffn::Scratch<'_, Self>,
+        q8_rows: bool,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("swiglu_join"))
+    }
+
+    fn gelu_tanh_join(
+        io: &StepIo<'_, Self>,
+        n: usize,
+        width: usize,
+        scratch: ffn::Scratch<'_, Self>,
+        q8_rows: bool,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("gelu_tanh_join"))
+    }
+
+    fn situ_join(
+        io: &StepIo<'_, Self>,
+        n: usize,
+        width: usize,
+        beta: f32,
+        linear_beta: f32,
+        scratch: ffn::Scratch<'_, Self>,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("situ_join"))
+    }
+
+    fn dense_head(
+        io: &StepIo<'_, Self>,
+        codes: Self::Range<'_>,
+        dtype: Self::DenseDtype,
+        rows: usize,
+        cols: usize,
+        input: Self::Range<'_>,
+        logits: &Self::Buffer,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("dense_head"))
+    }
+
+    fn softcap_in_place(
+        io: &StepIo<'_, Self>,
+        logits: Self::Range<'_>,
+        vocab: usize,
+        cap: f32,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("softcap_in_place"))
+    }
+
+    fn copy_device(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        src: Self::Range<'_>,
+        dst: Self::Range<'_>,
+    ) -> Result<(), EngError> {
+        VulkanBuffer::copy(ctx, src, dst)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn depth_mix_states(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        state: Self::Range<'_>,
+        query: Option<Self::Range<'_>>,
+        gamma: Option<Self::Range<'_>>,
+        out: Self::Range<'_>,
+        health: Self::Range<'_>,
+        shape: DepthMixShape,
+        states: DepthStates,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("depth_mix_states"))
+    }
+
+    fn depth_mix_jobs(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        jobs: &[DepthMixJob<'_, '_, Self>],
+        health: Self::Range<'_>,
+        width: usize,
+        eps: f32,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("depth_mix_jobs"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn depth_seal_states(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        state: Self::Range<'_>,
+        next: Self::Range<'_>,
+        health: Self::Range<'_>,
+        shape: DepthStreamShape,
+        states: DepthStates,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("depth_seal_states"))
+    }
+
+    fn depth_add_states(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        state: Self::Range<'_>,
+        row: Self::Range<'_>,
+        health: Self::Range<'_>,
+        width: usize,
+        states: DepthStates,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("depth_add_states"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn short_conv_row(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        input: Self::Range<'_>,
+        taps: Self::Range<'_>,
+        history: Self::Range<'_>,
+        out: Self::Range<'_>,
+        add: Option<Self::Range<'_>>,
+        health: Self::Range<'_>,
+        width: usize,
+        taps_len: usize,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("short_conv_row"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn router_sigmoid(
+        io: &StepIo<'_, Self>,
+        shape: RouteShape,
+        x: Self::Range<'_>,
+        w: Self::Range<'_>,
+        bias: Option<Self::Range<'_>>,
+        rule: moe::SigmoidRule,
+        logits: Self::Range<'_>,
+        ids: Self::Range<'_>,
+        weights: Self::Range<'_>,
+        status: Self::Range<'_>,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("router_sigmoid"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn router_softmax(
+        io: &StepIo<'_, Self>,
+        shape: RouteShape,
+        x: Self::Range<'_>,
+        w: Self::Range<'_>,
+        w_shared: Option<Self::Range<'_>>,
+        logits: Self::Range<'_>,
+        ids: Self::Range<'_>,
+        weights: Self::Range<'_>,
+        shared_gate: Option<Self::Range<'_>>,
+        status: Self::Range<'_>,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("router_softmax"))
+    }
+
+    fn matvec_expert(
+        io: &StepIo<'_, Self>,
+        weight: &Self::Weight,
+        x: ExpertInput<'_, Self>,
+        ids: Self::Range<'_>,
+        y: Self::Range<'_>,
+        step: ExpertStep,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("matvec_expert"))
+    }
+
+    fn moe_combine(
+        io: &StepIo<'_, Self>,
+        shape: CombineDims,
+        res: Self::Range<'_>,
+        down: Self::Range<'_>,
+        weights: Self::Range<'_>,
+        shared: Option<(Self::Range<'_>, Self::Range<'_>)>,
+        out: Self::Range<'_>,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("moe_combine"))
+    }
+
+    fn relative_query_heads(shape: Self::RelativeAttentionShape) -> usize {
+        0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn relative_prep_row<'a>(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        ranges: [Self::Range<'a>; 15],
+        shape: Self::PrepShape,
+        history: usize,
+        math: Self::PrepMath,
+        pos: Self::PrepPos<'a>,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("relative_prep_row"))
+    }
+
+    fn relative_attention_row<'a>(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        shape: Self::RelativeAttentionShape,
+        kv_format: Self::RelativeKvFormat,
+        hadamard_sign_seed: Option<u64>,
+        ranges: [Self::Range<'a>; 12],
+        split: Option<(Self::Range<'a>, usize)>,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("relative_attention_row"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dense_matvec_row(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        dtype: Self::DenseDtype,
+        rows: usize,
+        cols: usize,
+        w: Self::Range<'_>,
+        x: Self::Range<'_>,
+        y: Self::Range<'_>,
+    ) -> Result<(), EngError> {
+        match dtype {
+            VulkanDenseDtype::F32 => vulkan_matvec::dense_matvec_f32(ctx, w, x, y, rows, cols),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_conv_strided(
+        ctx: &Self::Context,
+        stream: &Self::Stream,
+        m: usize,
+        channels: usize,
+        ld: usize,
+        proj: Self::Range<'_>,
+        weights: Self::Range<'_>,
+        state: Self::Range<'_>,
+        out: Self::Range<'_>,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("gdn_conv_strided"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_delta_heads(
+        io: &StepIo<'_, Self>,
+        shape: delta::HeadsShape,
+        conv: Self::Range<'_>,
+        proj: Self::Range<'_>,
+        a: Self::Range<'_>,
+        dt_bias: Self::Range<'_>,
+        norm_w: Self::Range<'_>,
+        state: Self::Range<'_>,
+        out: Self::Range<'_>,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("gdn_delta_heads"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rotary_attend(
+        io: &StepIo<'_, Self>,
+        dims: attend::Dims,
+        cache: attend::Cache<'_, Self>,
+        q8: Option<attend::Q8Attend<'_, Self>>,
+        ld: usize,
+        n: usize,
+        at: attend::At<'_, Self>,
+        has_gate: bool,
+        proj: Self::Range<'_>,
+        norms: Option<(Self::Range<'_>, Self::Range<'_>)>,
+        inv_freq: Option<Self::Range<'_>>,
+        sinks: Option<Self::Range<'_>>,
+        query: Self::Range<'_>,
+        part: &Self::Buffer,
+        attended: Self::Range<'_>,
+    ) -> Result<(), EngError> {
+        Err(vulkan_unsupported("rotary_attend"))
     }
 }
 

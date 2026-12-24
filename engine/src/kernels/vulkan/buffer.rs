@@ -9,8 +9,12 @@
 
 use ash::vk;
 
-use super::command::{record_compute_to_transfer, record_transfer_to_compute, submit_once};
+use super::command::{
+    record_compute_to_transfer, record_fill_zero, record_transfer_to_compute, submit_once,
+    submit_once_on,
+};
 use super::context::VulkanContext;
+use super::device::{VulkanRange, VulkanStream};
 use crate::EngError;
 
 /// The operation name of every failure of this module, so a `Backend` error names its stage.
@@ -159,7 +163,7 @@ impl VulkanBuffer {
                     .device()
                     .cmd_copy_buffer(command, staging.buffer, target.buffer, &region)
             };
-            record_transfer_to_compute(context, command, target);
+            record_transfer_to_compute(context.device(), command, target.buffer);
             Ok(())
         })
     }
@@ -184,7 +188,7 @@ impl VulkanBuffer {
         )?;
         let size = out.len() as u64;
         submit_once(context, |command| {
-            record_compute_to_transfer(context, command, source);
+            record_compute_to_transfer(context.device(), command, source.buffer);
             let region = [vk::BufferCopy::default()
                 .src_offset(offset)
                 .dst_offset(0)
@@ -198,6 +202,61 @@ impl VulkanBuffer {
             Ok(())
         })?;
         staging.read(0, out)
+    }
+
+    /// Fills the whole device-local buffer with zeros on the queue of `stream`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngError::Backend`] for a failed Vulkan call.
+    pub fn zero(&self, stream: &VulkanStream) -> Result<(), EngError> {
+        let device = &self.device;
+        submit_once_on(device, stream.queue_family(), stream.queue(), |command| {
+            record_fill_zero(device, command, self.buffer);
+            record_transfer_to_compute(device, command, self.buffer);
+            Ok(())
+        })
+    }
+
+    /// Copies the `source` range into the `destination` range on the device.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngError::BadRequest`] for ranges of different sizes or of one buffer with
+    /// shared bytes, and [`EngError::Backend`] for a failed Vulkan call.
+    pub fn copy(
+        context: &VulkanContext,
+        source: VulkanRange<'_>,
+        destination: VulkanRange<'_>,
+    ) -> Result<(), EngError> {
+        (source.bytes() == destination.bytes() && !source.overlaps(&destination))
+            .then_some(())
+            .ok_or_else(|| {
+                EngError::BadRequest(
+                    "device copies need equal and non-overlapping byte ranges".to_owned(),
+                )
+            })?;
+        let region = [vk::BufferCopy::default()
+            .src_offset(source.offset())
+            .dst_offset(destination.offset())
+            .size(source.bytes() as u64)];
+        submit_once(context, |command| {
+            record_compute_to_transfer(context.device(), command, source.buffer());
+            record_compute_to_transfer(context.device(), command, destination.buffer());
+            // SAFETY: the command buffer is recording, both buffers are valid, and the ranges
+            // do not overlap.
+            unsafe {
+                context.device().cmd_copy_buffer(
+                    command,
+                    source.buffer(),
+                    destination.buffer(),
+                    &region,
+                )
+            };
+            record_transfer_to_compute(context.device(), command, source.buffer());
+            record_transfer_to_compute(context.device(), command, destination.buffer());
+            Ok(())
+        })
     }
 
     /// Maps the whole buffer for the host.

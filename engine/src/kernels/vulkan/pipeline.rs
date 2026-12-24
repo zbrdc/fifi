@@ -8,6 +8,7 @@ use std::io::Cursor;
 use ash::vk;
 
 use super::context::VulkanContext;
+use super::device::VulkanRange;
 use super::shader::{DENSE_MATVEC_F32, ROW_ADD_F32, Shader};
 use crate::EngError;
 
@@ -195,7 +196,7 @@ impl DescriptorPool {
         Ok(Self { device, pool })
     }
 
-    /// Allocates one set of `layout` and binds `buffers` to its storage buffer bindings in order.
+    /// Allocates one set of `layout` and binds `ranges` to its storage buffer bindings in order.
     ///
     /// # Errors
     ///
@@ -203,7 +204,7 @@ impl DescriptorPool {
     pub fn allocate(
         &self,
         layout: vk::DescriptorSetLayout,
-        buffers: &[vk::Buffer],
+        ranges: &[VulkanRange<'_>],
     ) -> Result<vk::DescriptorSet, EngError> {
         let layouts = [layout];
         let allocate = vk::DescriptorSetAllocateInfo::default()
@@ -215,16 +216,16 @@ impl DescriptorPool {
             .into_iter()
             .next()
             .ok_or_else(|| fail("the pool allocated no descriptor set"))?;
-        let infos: Vec<[vk::DescriptorBufferInfo; 1]> = buffers
+        let infos: Vec<[vk::DescriptorBufferInfo; 1]> = ranges
             .iter()
-            .map(|buffer| {
+            .map(|range| {
                 [vk::DescriptorBufferInfo::default()
-                    .buffer(*buffer)
-                    .offset(0)
-                    .range(vk::WHOLE_SIZE)]
+                    .buffer(range.buffer())
+                    .offset(range.offset())
+                    .range(range.bytes() as u64)]
             })
             .collect();
-        let writes: Vec<vk::WriteDescriptorSet> = buffers
+        let writes: Vec<vk::WriteDescriptorSet> = ranges
             .iter()
             .zip(&infos)
             .enumerate()
