@@ -137,7 +137,8 @@ pub(crate) struct StepProgressiveKvEnv {
     pub(crate) initial_physical_tokens: usize,
     pub(crate) block_tokens: usize,
     pub(crate) growth_headroom_tokens: usize,
-    /// Additive rung increment in tokens (`FIFI_PROGRESSIVE_KV_STEP_TOKENS`); `None` doubles.
+    /// Additive rung increment in tokens (`FIFI_PROGRESSIVE_KV_STEP_TOKENS`). `None` doubles the
+    /// rung.
     pub(crate) growth_step_tokens: Option<usize>,
     pub(crate) cache_fraction: f64,
     pub(crate) phase_residency: PhaseResidencyConfig,
@@ -219,6 +220,7 @@ impl StepProgressiveKvEnv {
             phase_residency,
         )?;
         out.phase_override_enabled = phase_override.or(phase_residency.env_override);
+        // TODO(progressive-kv-step-reader): share one parse with phase_residency.rs.
         if let Some(raw) =
             read(crate::family::mem::phase_residency::ENV_PROGRESSIVE_KV_STEP_TOKENS)?
         {
