@@ -934,9 +934,9 @@ fn packed_kv_candidate(
     Ok(KvCandidateCapability {
         pair,
         caps: KvCapabilityTriad {
-            can_store: true,
+            can_store: runnable,
             can_convert_and_consume: runnable && device.is_some(),
-            has_native_arithmetic: true,
+            has_native_arithmetic: runnable,
         },
         qualification: if runnable {
             KvQualificationScope::Experimental
@@ -944,6 +944,7 @@ fn packed_kv_candidate(
             KvQualificationScope::Unsupported
         },
         bytes_per_position: bytes_per_position(pair)?,
+        // Only an explicit pin reaches this candidate, so the ranks never decide a selection.
         perf_rank: 0,
         quality_rank: 2,
         unavailable_reason: if runnable {
@@ -1315,6 +1316,36 @@ mod step_resolution_tests {
             )
             .is_err(),
             "no compiled kernel implements this pair"
+        );
+    }
+
+    #[test]
+    fn a_packed_pair_on_a_geometry_the_kernels_do_not_serve_is_refused() {
+        // Group 4 at head_dim 128 is outside the geometry both the q8 and the packed kernels
+        // serve, so the pin cannot execute.
+        let shape = LoopShape {
+            heads_q: 8,
+            heads_kv: 2,
+            head_dim: 128,
+            ..qwen36_shape()
+        };
+        let pair = KvPlanePair::parse_spec("k8v4_sym").unwrap();
+        let err = step_kv_resolution(
+            "step.kv_precision",
+            &shape,
+            &identity("qwen35moe"),
+            Some((256, 8)),
+            Some(&ampere_device_ref()),
+            40,
+            4096,
+            KvStepRequest::ExplicitPacked(pair),
+            true,
+        )
+        .expect_err("no packed kernel serves group 4 at head_dim 128");
+        assert!(
+            err.describe().contains("cannot execute"),
+            "{}",
+            err.describe()
         );
     }
 

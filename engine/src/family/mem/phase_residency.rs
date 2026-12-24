@@ -1364,10 +1364,10 @@ pub(crate) struct ProgressiveKvConfig {
     pub(crate) block_tokens: usize,
     /// Minimum free tokens before triggering the next physical rung growth.
     pub(crate) growth_headroom_tokens: usize,
-    /// Rung increment in tokens. `None` doubles (`16K -> 32K -> 64K -> 128K`); `Some(n)` grows in
-    /// fixed block-aligned steps (`16K -> 32K -> 48K`), so each growth gives back a smaller slice
-    /// of expert VRAM and a turn that only just exceeds a rung no longer needs the whole next
-    /// doubling. Mirrors [`ProgressiveKvRuntimePolicy::step_tokens`].
+    /// Rung increment in tokens. `None` doubles the rung (`16K -> 32K -> 64K -> 128K`). `Some(n)`
+    /// grows in fixed block-aligned steps (`16K -> 32K -> 48K`). Each step then gives back a
+    /// smaller slice of expert VRAM. A turn that only just exceeds a rung no longer needs the
+    /// whole next doubling. Mirrors [`ProgressiveKvRuntimePolicy::step_tokens`].
     pub(crate) growth_step_tokens: Option<usize>,
 }
 
@@ -1385,9 +1385,10 @@ impl ProgressiveKvConfig {
             .saturating_sub(self.kv_bytes_for(tokens))
     }
 
-    /// Next rung (aligned to `block_tokens`, clamped to `logical_max_tokens`) that satisfies
-    /// `populated_tokens + growth_headroom_tokens`: the next power-of-two rung, or the next
-    /// multiple of `growth_step_tokens` above the initial rung when a step is configured.
+    /// Next rung that satisfies `populated_tokens + growth_headroom_tokens`, aligned to
+    /// `block_tokens` and clamped to `logical_max_tokens`. Without a step it is the next
+    /// power-of-two rung. With a step it is the next multiple of `growth_step_tokens` above the
+    /// initial rung.
     pub(crate) fn target_rung(&self, populated_tokens: usize) -> usize {
         let required = populated_tokens
             .saturating_add(self.growth_headroom_tokens)
@@ -1398,6 +1399,8 @@ impl ProgressiveKvConfig {
         let floor = self.block_tokens.max(1);
         let mut rung = self.initial_physical_tokens.max(floor);
         match self.growth_step_tokens {
+            // A step of zero is reachable only from code: the environment reader maps `0` to
+            // `None`. It then grows by one block per rung.
             Some(step) => {
                 let inc = self.align_tokens(step).max(floor);
                 while rung < required && rung < self.logical_max_tokens {

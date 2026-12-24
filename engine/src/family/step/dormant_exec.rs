@@ -8307,6 +8307,12 @@ pub(crate) fn step_bytes_per_position(spec: &StepPlanSpec) -> Result<u64, EngErr
                     .into(),
             ));
         }
+        if super::is_packed_kv_pair(spec.resolved_kv_pair()?) {
+            return Err(EngError::BadRequest(
+                "FIFI_KV_DORMANT_RECALL=1 does not support a packed FIFI_STEP_KV_FORMAT pair"
+                    .into(),
+            ));
+        }
         spec.check_dormant_topology_support()?;
     }
     let sparse_per_pos = dormant.as_ref().map_or(0, |c| {

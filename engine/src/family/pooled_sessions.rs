@@ -3545,9 +3545,6 @@ impl<E: PartHost> PooledSessions<E> {
         self.deactivate()?;
         let mut entry = self.warm_idle.remove(idx);
         self.step.swap_part(&mut entry.part);
-        // An entry with no history never ran a turn: its part holds nothing worth preserving.
-        let has_history = entry.exact_history.as_ref().is_some_and(|h| h.len() >= 2);
-        let mut anchor_saved = !has_history;
         let save_res = (|| -> Result<()> {
             if PartHost::session_parking_armed(&self.step)
                 || PartHost::semantic_anchors_armed(&self.step)
@@ -3569,7 +3566,6 @@ impl<E: PartHost> PooledSessions<E> {
                 } else {
                     Ok(false)
                 };
-                let saved = matches!(post_res, Ok(true));
                 if let Err(err @ EngError::Backend { .. }) = post_res {
                     return Err(err);
                 }
@@ -3583,21 +3579,22 @@ impl<E: PartHost> PooledSessions<E> {
                 }
                 post_res?;
                 mat_res?;
-                anchor_saved |= saved;
             }
             Ok(())
         })();
         self.step.swap_part(&mut entry.part);
-        if reason == ParkReason::MemoryPressure && (!anchor_saved || save_res.is_err()) {
-            // The host tier could not take this entry's KV. Never destroy it to admit a
-            // request: keep the entry on the device and report that nothing was reclaimed.
+        // Pressure demotion never destroys KV to admit a request: with the switch armed and the
+        // host tier refusing this entry's KV for capacity, keep the entry on the device and
+        // report that nothing was reclaimed. Every other save outcome, and the switch off, keep
+        // the previous behaviour, which drops the entry after a best-effort save.
+        let refuse_unsaved = reason == ParkReason::MemoryPressure
+            && PartHost::pressure_demote_armed(&self.step)
+            && matches!(&save_res, Err(EngError::MemoryPlan(_)));
+        if refuse_unsaved {
             let insert_at = idx.min(self.warm_idle.len());
             self.warm_idle.insert(insert_at, entry);
             self.sync_allocated_cells();
-            return match save_res {
-                Err(err @ EngError::Backend { .. }) => Err(err),
-                _ => Ok(false),
-            };
+            return Ok(false);
         }
         let began = Instant::now();
         if let Err(err) = self.step.sync_for_reclaim() {
@@ -3758,10 +3755,15 @@ impl<E: PartHost> PooledSessions<E> {
             let demote_only = PartHost::pressure_demote_armed(&self.step)
                 && !PartHost::session_parking_armed(&self.step)
                 && !PartHost::semantic_anchors_armed(&self.step);
-            if demote_only && !self.save_slot_pressure_anchor(&slot)? {
-                // The host tier could not take this slot's KV. Never destroy it to admit a
-                // request: report that nothing was reclaimed.
-                return Ok(false);
+            if demote_only {
+                match self.save_slot_pressure_anchor(&slot) {
+                    // The host tier refused this slot's KV for capacity. Never destroy it to
+                    // admit a request: report that nothing was reclaimed.
+                    Err(EngError::MemoryPlan(_)) => return Ok(false),
+                    res => {
+                        res?;
+                    }
+                }
             }
             return self.reclaim_unparked_idle_slot(&slot);
         }
@@ -3775,9 +3777,9 @@ impl<E: PartHost> PooledSessions<E> {
     }
 
     /// Saves a `PostDecode` anchor of an idle slot's KV into the host tier, so admission
-    /// pressure can drop the device copy without losing the session's prefix. Returns `false`
-    /// when the slot holds KV the host tier could not take; `true` when nothing was left on
-    /// the device or the anchor is saved.
+    /// pressure can drop the device copy without losing the session's prefix. Returns `true`
+    /// after a saved anchor or an empty device. It returns `false` for a save that stopped short
+    /// of a capacity refusal. A capacity refusal is an `EngError::MemoryPlan`.
     fn save_slot_pressure_anchor(&mut self, slot: &Rc<SeqSlot<E::Part>>) -> Result<bool> {
         self.deactivate()?;
         let (key, part) = {
@@ -8800,6 +8802,97 @@ mod tests {
         assert!(matches!(err, EngError::MemoryPlan(_)));
         assert!(engine.step.anchors.is_empty());
         assert!(engine.session_has_part(&s1));
+    }
+
+    #[test]
+    fn a_demoted_idle_session_restores_its_prefix_from_the_host_tier() {
+        let (mut engine, mut s1) = demote_only_engine(false);
+        let cancel = AtomicBool::new(false);
+
+        let prompt: Vec<u32> = (0..66_000).map(|i| (i % 7) + 1).collect();
+        engine
+            .reset_for_request(&mut s1, prompt.len() + 16, Some(4), true)
+            .expect("first turn");
+        engine.prefill(&mut s1, &prompt).expect("prefill");
+        let mut g1 = generation(2);
+        engine.decode(&mut s1, &mut g1).expect("decode");
+        let first_turn_history = engine.history(&s1).to_vec();
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("idle");
+
+        let mut continuation = first_turn_history.clone();
+        continuation.extend_from_slice(&[3, 4]);
+        let mut s2 = engine.new_session().expect("s2");
+        engine
+            .reset_for_request(&mut s2, continuation.len() + 8, Some(4), true)
+            .expect("second turn sizing demotes the idle slot");
+        assert!(!engine.session_has_part(&s1));
+        assert_eq!(engine.step.anchors.len(), 1);
+
+        // The returning session takes its prefix from the host tier, not from a fresh prefill.
+        engine
+            .reset_for_request(&mut s1, continuation.len() + 8, Some(4), true)
+            .expect("sizing for the returning session");
+        let restored = engine
+            .restore_prefix_under(&mut s1, &continuation, continuation.len() - 1)
+            .expect("restore");
+        assert_eq!(restored, first_turn_history.len());
+        engine
+            .prefill(&mut s1, &continuation[restored..])
+            .expect("prefill tail");
+    }
+
+    /// Auto-mode parking with one warm entry whose PostDecode anchor save fails for capacity.
+    fn auto_mode_warm_entry_under_pressure(
+        pressure_demote_armed: bool,
+    ) -> (Engine, PooledSession<FakePart>) {
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 20,
+        });
+        let mut step = Fake::new(false);
+        step.parking_armed = true;
+        step.anchoring_armed = true;
+        step.pressure_demote_armed = pressure_demote_armed;
+        step.fail_anchor_plan = true;
+        step.telemetry = Some(Arc::clone(&tel));
+        let (mut engine, mut s1) =
+            PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine");
+        let cancel = AtomicBool::new(false);
+        engine
+            .reset_for_request(&mut s1, 50_000, Some(4), false)
+            .expect("grow s1");
+        engine.prefill(&mut s1, &[1, 2, 3, 4]).expect("prefill");
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("stash");
+        assert_eq!(engine.warm_idle.len(), 1);
+        (engine, s1)
+    }
+
+    #[test]
+    fn pressure_drops_a_warm_entry_after_a_failed_save_when_the_switch_is_off() {
+        let (mut engine, _s1) = auto_mode_warm_entry_under_pressure(false);
+        let mut s2 = engine.new_session().expect("s2");
+        // 80,000 cells fit the 112,640-cell pool only after the warm entry's 50,000 are dropped.
+        engine
+            .reset_for_request(&mut s2, 80_000, Some(4), false)
+            .expect("the request succeeds by dropping the warm KV, as before");
+        assert_eq!(engine.warm_idle.len(), 0);
+    }
+
+    #[test]
+    fn pressure_keeps_a_warm_entry_the_host_tier_refuses_when_the_switch_is_on() {
+        let (mut engine, _s1) = auto_mode_warm_entry_under_pressure(true);
+        let mut s2 = engine.new_session().expect("s2");
+        engine
+            .reset_for_request(&mut s2, 80_000, Some(4), false)
+            .expect_err("refused because the host tier cannot take the warm KV");
+        assert_eq!(engine.warm_idle.len(), 1);
     }
 
     #[test]

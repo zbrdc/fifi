@@ -2046,7 +2046,7 @@ impl SessionParkConfig {
         self.effective_mode().is_armed() || self.semantic_anchors
     }
 
-    /// True when the store must exist and serve `PostDecode` anchors: parking, semantic
+    /// True for a store that must exist and serve `PostDecode` anchors: parking, semantic
     /// anchors, or pressure demotion.
     pub(crate) fn active(&self) -> bool {
         self.any_armed() || self.pressure_demote
@@ -7712,7 +7712,7 @@ impl SessionParkStore {
         self.config.semantic_anchors
     }
 
-    /// True when the store exists only to demote idle KV under admission pressure.
+    /// True for a store that exists only to demote idle KV under admission pressure.
     pub(crate) fn pressure_demote_armed(&self) -> bool {
         self.config.pressure_demote
     }
@@ -10583,6 +10583,23 @@ impl SessionParkStore {
         .map(|(store, _)| store)
     }
 
+    /// Refuses a store for a packed KV pair. The block layout serves F16 and Int8G32 only. A
+    /// packed pair is therefore refused at load, with a diagnostic that names the conflict,
+    /// instead of a refusal at pressure time.
+    fn refuse_packed_kv(state: &State) -> Result<(), EngError> {
+        for slot in 0..state.attention_slots() {
+            let spec = state.visit_spec(slot)?;
+            for fmt in [Some(spec.k_format), spec.v_format].into_iter().flatten() {
+                if !fmt.is_float() && fmt != crate::family::step::layout::KV_INT8_G32 {
+                    return Err(bad_request(format!(
+                        "session parking does not support the packed KV format {fmt:?}; set FIFI_HONEYCOMB_SESSION_PARK=0 and FIFI_HONEYCOMB_PRESSURE_DEMOTE=0"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Opens a [`SessionParkStore`] from a GGUF-backed [`State`] using `default_mode` when
     /// `FIFI_HONEYCOMB_SESSION_PARK` is unset and auto-deriving `<kv_cache.dir>/honeycomb-park`
     /// with a shared physical disk budget when `--kv-cache` is enabled and `FIFI_HONEYCOMB_NVME_DIR`
@@ -10601,6 +10618,9 @@ impl SessionParkStore {
         let host_budget = honeycomb_host_budget_bytes();
         let admitted_default = admit_default_park_mode_for_host(default_mode, host_budget);
         let mut cfg = SessionParkConfig::from_env_with_options(admitted_default, true)?;
+        if cfg.active() {
+            Self::refuse_packed_kv(state)?;
+        }
         if !cfg.any_armed() {
             if !cfg.pressure_demote {
                 return Ok((None, None));
@@ -15078,6 +15098,19 @@ mod tests {
         #[cfg(not(unix))]
         std::fs::create_dir_all(&dir).expect("create test nvme dir");
         dir
+    }
+
+    #[test]
+    fn a_demotion_only_store_requires_a_host_budget() {
+        let mut cfg = SessionParkConfig::from_raw(None, None, None, None, None, None, None, None)
+            .expect("default config");
+        cfg.validate_demotion_only()
+            .expect("the default budgets serve a demotion-only store");
+        cfg.park_budget_bytes = 0;
+        assert!(
+            cfg.validate_demotion_only().is_err(),
+            "a demotion-only store without a host budget must not open"
+        );
     }
 
     #[test]
