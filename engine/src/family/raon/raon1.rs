@@ -579,5 +579,7 @@ pub(crate) mod serve;
 
 #[cfg(all(test, feature = "native-cuda"))]
 mod cuda_tests;
+#[cfg(all(test, feature = "native-cuda"))]
+mod pooled_host_tests;
 #[cfg(test)]
 mod tests;
