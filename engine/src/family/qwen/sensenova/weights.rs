@@ -77,7 +77,7 @@ impl LoopWeights {
                 ));
             }
         };
-        let shape = shape_from_header(header, arch)?;
+        let shape = shape_from_header(header, arch, &LOOP_9B_GEOMETRY)?;
         let plan = LoopPlan::from_header(&weights, header, arch)?;
         let rope = RopePlan::from_header(&weights, header, arch)?;
         if rope.dims > shape.head_dim {
@@ -128,7 +128,18 @@ impl LoopWeights {
     }
 }
 
-fn shape_from_header(header: &GgufHeader, arch: &str) -> Result<LoopShape, EngError> {
+/// The released SenseNova Loop 9B checkpoint, in the field order
+/// [`LoopShape::hidden`, `feed_forward`, `heads_q`, `heads_kv`, `head_dim`, `delta_key_heads`,
+/// `delta_key_dim`, `delta_value_heads`, `delta_value_dim`, `conv_kernel`, `vocab`].
+const LOOP_9B_GEOMETRY: [usize; 11] = [4096, 12288, 16, 4, 256, 16, 128, 32, 128, 4, 248_320];
+
+/// The shape of one checkpoint recipe, read under the `arch` key prefix. `expected` pins the
+/// checkpoint's dimensions in [`LOOP_9B_GEOMETRY`] order.
+pub(super) fn shape_from_header(
+    header: &GgufHeader,
+    arch: &str,
+    expected: &[usize; 11],
+) -> Result<LoopShape, EngError> {
     let u32_of = |key: &str| -> Result<usize, EngError> {
         match header.meta(key) {
             Some(MetaValue::U32(v)) => Ok(*v as usize),
@@ -180,9 +191,9 @@ fn shape_from_header(header: &GgufHeader, arch: &str) -> Result<LoopShape, EngEr
         context,
         eps: f32_of(&format!("{arch}.attention.layer_norm_rms_epsilon"))?,
     };
-    // This recipe is for the 9B checkpoint. Bound the recurrent and KV allocations
-    // before using header dimensions in products or as buffer sizes.
-    if [
+    // Bound the recurrent and KV allocations before using header dimensions in products or
+    // as buffer sizes: the file must be one of the checkpoints this family reads.
+    let geometry = [
         shape.hidden,
         shape.feed_forward,
         shape.heads_q,
@@ -194,12 +205,11 @@ fn shape_from_header(header: &GgufHeader, arch: &str) -> Result<LoopShape, EngEr
         shape.delta_value_dim,
         shape.conv_kernel,
         shape.vocab,
-    ] != [4096, 12288, 16, 4, 256, 16, 128, 32, 128, 4, 248_320]
-        || shape.context < 2
-        || !shape.eps.is_finite()
-        || shape.eps <= 0.0
-    {
-        return Err(reject("expected SenseNova Loop 9B geometry"));
+    ];
+    if geometry != *expected || shape.context < 2 || !shape.eps.is_finite() || shape.eps <= 0.0 {
+        return Err(reject(format!(
+            "unexpected geometry {geometry:?}, expected {expected:?}"
+        )));
     }
     if head_dim != u32_of(&format!("{arch}.attention.value_length"))? {
         return Err(reject("attention key and value lengths differ"));
@@ -214,7 +224,46 @@ fn layer(
     plan: &LoopPlan,
     p: usize,
 ) -> Result<Layer, EngError> {
-    let stem = format!("blk.{}", plan.block(p));
+    let block = plan.block(p);
+    let stem = format!("blk.{block}");
+    let mut layer = block_weights(weights, header, shape, &stem, plan.recurrent[block])?;
+    if (plan.mhc_start..plan.mhc_end).contains(&p) {
+        let routes = if plan.mhc_fixed_identity { 4 } else { 8 };
+        layer.mhc_attn = Some(router(weights, header, shape, &stem, "hc_attn_fn", routes)?);
+        layer.mhc_ffn = Some(router(weights, header, shape, &stem, "hc_ffn_fn", routes)?);
+    }
+    Ok(layer)
+}
+
+/// The mHC router of one block part: weights over `[a || b]` plus a bias.
+fn router(
+    weights: &GgufWeights,
+    header: &GgufHeader,
+    shape: &LoopShape,
+    stem: &str,
+    part: &str,
+    routes: usize,
+) -> Result<Router, EngError> {
+    Ok(Router {
+        weight: matrix(
+            weights,
+            &format!("{stem}.{part}.weight"),
+            routes,
+            2 * shape.hidden,
+        )?,
+        bias: f32_vector(weights, header, &format!("{stem}.{part}.bias"), routes)?,
+    })
+}
+
+/// One block's norms, mixer and FFN under the tensor-name stem `stem`. `recurrent` selects
+/// the gated delta net. Otherwise the block is a full-attention block. No mHC router is read.
+pub(super) fn block_weights(
+    weights: &GgufWeights,
+    header: &GgufHeader,
+    shape: &LoopShape,
+    stem: &str,
+    recurrent: bool,
+) -> Result<Layer, EngError> {
     let attn_norm = f32_vector(
         weights,
         header,
@@ -227,7 +276,7 @@ fn layer(
         &format!("{stem}.post_attention_norm.weight"),
         shape.hidden,
     )?;
-    let mixer = if plan.recurrent[plan.block(p)] {
+    let mixer = if recurrent {
         Mixer::Delta {
             qkvz: matrix(
                 weights,
@@ -304,21 +353,6 @@ fn layer(
             )?,
         }
     };
-    let mhc_router = |part: &str| -> Result<Option<Router>, EngError> {
-        if !(plan.mhc_start..plan.mhc_end).contains(&p) {
-            return Ok(None);
-        }
-        let routes = if plan.mhc_fixed_identity { 4 } else { 8 };
-        Ok(Some(Router {
-            weight: matrix(
-                weights,
-                &format!("{stem}.{part}.weight"),
-                routes,
-                2 * shape.hidden,
-            )?,
-            bias: f32_vector(weights, header, &format!("{stem}.{part}.bias"), routes)?,
-        }))
-    };
     Ok(Layer {
         attn_norm,
         post_norm,
@@ -341,12 +375,12 @@ fn layer(
             shape.hidden,
             shape.feed_forward,
         )?,
-        mhc_attn: mhc_router("hc_attn_fn")?,
-        mhc_ffn: mhc_router("hc_ffn_fn")?,
+        mhc_attn: None,
+        mhc_ffn: None,
     })
 }
 
-fn f32_vector(
+pub(super) fn f32_vector(
     weights: &GgufWeights,
     header: &GgufHeader,
     name: &str,
@@ -381,7 +415,7 @@ fn f32_tensor(
     Ok(out)
 }
 
-fn matrix(
+pub(super) fn matrix(
     weights: &GgufWeights,
     name: &str,
     rows: usize,

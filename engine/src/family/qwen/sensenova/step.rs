@@ -111,12 +111,17 @@ pub(crate) struct LoopState {
 
 impl LoopState {
     pub(crate) fn new(shape: &LoopShape, plan: &LoopPlan) -> Self {
+        Self::for_visits(shape, &plan.recurrent)
+    }
+
+    /// State for one visit per entry of `recurrent`. `true` is a gated delta net visit.
+    pub(crate) fn for_visits(shape: &LoopShape, recurrent: &[bool]) -> Self {
         let mut gdn_rec = Vec::new();
         let mut gdn_ring = Vec::new();
         let mut kv_k = Vec::new();
         let mut kv_v = Vec::new();
         // A logical visit owns its state even when it shares weights.
-        for &recurrent in &plan.recurrent {
+        for &recurrent in recurrent {
             if recurrent {
                 gdn_rec.push(vec![
                     0.0;
@@ -238,6 +243,23 @@ pub(crate) fn delta_step<P: Projector>(
     x: &[f32],
 ) -> Result<Vec<f32>, EngError> {
     expect_len(x, shape.hidden, "gdn input")?;
+    let qkvz = projector.linear(view.qkvz, x)?;
+    let ba = projector.linear(view.beta_alpha, x)?;
+    let core = delta_core(shape, view, state, il, &qkvz, &ba)?;
+    projector.linear(view.out, &core)
+}
+
+/// The recurrent part of one gated-delta-net step at `il`: causal conv, state update and
+/// gated norm. `qkvz` and `ba` are the token's rows of `attn_qkv_gate` and `ssm_beta_alpha`.
+/// Returns the output before `ssm_out`, so a whole-sequence pass can project every token first.
+pub(crate) fn delta_core<W>(
+    shape: &LoopShape,
+    view: &DeltaView<'_, W>,
+    state: &mut LoopState,
+    il: usize,
+    qkvz: &[f32],
+    ba: &[f32],
+) -> Result<Vec<f32>, EngError> {
     let kh = shape.delta_key_heads;
     let kd = shape.delta_key_dim;
     let vh = shape.delta_value_heads;
@@ -245,8 +267,6 @@ pub(crate) fn delta_step<P: Projector>(
     let ck = shape.conv_kernel;
     let conv_dim = shape.conv_dim();
 
-    let qkvz = projector.linear(view.qkvz, x)?;
-    let ba = projector.linear(view.beta_alpha, x)?;
     let mut y = vec![0f32; conv_dim];
     {
         let qkv = &qkvz[..conv_dim];
@@ -295,7 +315,7 @@ pub(crate) fn delta_step<P: Projector>(
             *o = g * silu(*z_i);
         }
     }
-    projector.linear(view.out, &core)
+    Ok(core)
 }
 
 /// One full-attention layer step with the packed `[query | gate]` q
@@ -359,7 +379,7 @@ pub(crate) fn attn_step<P: Projector>(
 }
 
 /// Softmax in place over `scores`.
-fn softmax_in_place(scores: &mut [f32]) {
+pub(super) fn softmax_in_place(scores: &mut [f32]) {
     let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     let mut sum = 0f32;
     for s in scores.iter_mut() {

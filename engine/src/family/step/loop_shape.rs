@@ -84,25 +84,38 @@ impl RopePlan {
             ));
         }
         let scaling = format!("{arch}.rope.scaling.type");
-        match scalar_meta(header, arch, &scaling)? {
-            MetaValue::String(kind) if kind == "yarn" => {}
-            _ => return Err(reject("only yarn rope scaling is supported".into())),
-        }
-        let factor = match scalar_meta(header, arch, &format!("{arch}.rope.scaling.factor"))? {
-            MetaValue::F32(v) => v,
-            _ => return Err(reject("rope.scaling.factor is not an f32".into())),
-        };
-        let original = match scalar_meta(
-            header,
-            arch,
-            &format!("{arch}.rope.scaling.original_context_length"),
-        )? {
-            MetaValue::U32(v) => v as usize,
-            _ => {
-                return Err(reject(
-                    "rope.scaling.original_context_length is not a u32".into(),
-                ));
+        let (factor, original) = if header.meta(&scaling).is_none() {
+            // No scaling block: the trained frequencies run unchanged over the model context.
+            let context = match scalar_meta(header, arch, &format!("{arch}.context_length"))? {
+                MetaValue::U32(v) => v as usize,
+                _ => return Err(reject("context_length is not a u32".into())),
+            };
+            (1.0, context)
+        } else {
+            match scalar_meta(header, arch, &scaling)? {
+                MetaValue::String(kind) if kind == "yarn" => {}
+                _ => return Err(reject("only yarn rope scaling is supported".into())),
             }
+            let factor = match scalar_meta(header, arch, &format!("{arch}.rope.scaling.factor"))? {
+                MetaValue::F32(v) => v,
+                _ => return Err(reject("rope.scaling.factor is not an f32".into())),
+            };
+            let original = match scalar_meta(
+                header,
+                arch,
+                &format!("{arch}.rope.scaling.original_context_length"),
+            )? {
+                MetaValue::U32(v) => v as usize,
+                _ => {
+                    return Err(reject(
+                        "rope.scaling.original_context_length is not a u32".into(),
+                    ));
+                }
+            };
+            if !(factor.is_finite() && factor > 1.0) || original == 0 {
+                return Err(reject("rope scaling parameters are out of range".into()));
+            }
+            (factor, original)
         };
         let freq_base = match scalar_meta(header, arch, &format!("{arch}.rope.freq_base"))? {
             MetaValue::F32(v) => v,
@@ -131,11 +144,8 @@ impl RopePlan {
                 "rope.dimension_sections must sum to half the rotary dimensions".into(),
             ));
         }
-        if !(factor.is_finite() && factor > 1.0 && freq_base.is_finite() && freq_base > 1.0) {
+        if !(factor.is_finite() && freq_base.is_finite() && freq_base > 1.0) {
             return Err(reject("rope scaling parameters are out of range".into()));
-        }
-        if original == 0 {
-            return Err(reject("rope original context must be positive".into()));
         }
         Ok(Self {
             dims,
@@ -211,4 +221,60 @@ pub(crate) fn yarn_inv_freq(rope: &RopePlan) -> Vec<f32> {
 /// `low` clamps at 0 and `high` at `dims - 1`, as in `ggml_rope_yarn_corr_dims`.
 pub(in crate::family) fn corr_dim(dims: usize, orig: f32, beta: f32, base: f32) -> f32 {
     dims as f32 * (orig / (beta * std::f32::consts::TAU)).ln() / (2.0 * base.ln())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::weights::GgufLimits;
+
+    /// A header with no `rope.scaling` block plans the trained frequencies unchanged: the
+    /// shape of a checkpoint trained without YaRN, such as the SenseNova Decision file.
+    #[test]
+    fn a_header_without_a_scaling_block_keeps_the_trained_frequencies() {
+        use crate::tokenizer::gguf::tests::{gguf_file, kv, kv_array};
+        let sections: Vec<Vec<u8>> = [2u32, 0, 0, 0]
+            .iter()
+            .map(|section| section.to_le_bytes().to_vec())
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rope.gguf");
+        std::fs::write(
+            &path,
+            gguf_file(&[
+                kv("t.rope.dimension_count", 4, &4u32.to_le_bytes()),
+                kv("t.context_length", 4, &4_096u32.to_le_bytes()),
+                kv("t.rope.freq_base", 6, &10_000f32.to_le_bytes()),
+                kv_array("t.rope.dimension_sections", 4, &sections),
+            ]),
+        )
+        .unwrap();
+        let limits = GgufLimits {
+            max_header_bytes: 1 << 20,
+            max_tensor_bytes: 1 << 20,
+        };
+        let weights = GgufWeights::open_any_type(&path, limits, None).unwrap();
+        let rope = RopePlan::from_header(&weights, weights.header(), "t").unwrap();
+        assert_eq!(
+            rope,
+            RopePlan {
+                dims: 4,
+                sections: [2, 0, 0, 0],
+                freq_base: 10_000.0,
+                factor: 1.0,
+                original_context: 4_096,
+            }
+        );
+        // With this plan a position turns each pair by its trained frequency, whatever the
+        // ramp: the factor is 1.
+        let mut head = vec![1.0f32, 1.0, 0.0, 0.0];
+        crate::family::qwen::sensenova::step::apply_yarn(&mut head, &rope, 3);
+        for (pair, theta) in [3.0f32, 3.0 * 10_000f32.powf(-2.0 / 4.0)]
+            .into_iter()
+            .enumerate()
+        {
+            assert!((head[pair] - theta.cos()).abs() < 1e-6, "pair {pair}");
+            assert!((head[pair + 2] - theta.sin()).abs() < 1e-6, "pair {pair}");
+        }
+    }
 }

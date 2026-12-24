@@ -249,7 +249,7 @@ fn meta_array_bytes(
     Ok(buf)
 }
 
-fn bool_array(
+pub(super) fn bool_array(
     weights: &GgufWeights,
     header: &GgufHeader,
     key: &str,

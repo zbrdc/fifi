@@ -955,14 +955,14 @@ pub(crate) mod tests {
         out
     }
 
-    fn kv(key: &str, ty: u32, value: &[u8]) -> Vec<u8> {
+    pub(crate) fn kv(key: &str, ty: u32, value: &[u8]) -> Vec<u8> {
         let mut out = string(key);
         out.extend_from_slice(&ty.to_le_bytes());
         out.extend_from_slice(value);
         out
     }
 
-    fn kv_string(key: &str, value: &str) -> Vec<u8> {
+    pub(crate) fn kv_string(key: &str, value: &str) -> Vec<u8> {
         kv(key, 8, &string(value))
     }
 
@@ -971,7 +971,7 @@ pub(crate) mod tests {
         kv(key, 4, &value.to_le_bytes())
     }
 
-    fn kv_array(key: &str, elem_type: u32, items: &[Vec<u8>]) -> Vec<u8> {
+    pub(crate) fn kv_array(key: &str, elem_type: u32, items: &[Vec<u8>]) -> Vec<u8> {
         let mut value = elem_type.to_le_bytes().to_vec();
         value.extend_from_slice(&(items.len() as u64).to_le_bytes());
         for item in items {
@@ -980,7 +980,7 @@ pub(crate) mod tests {
         kv(key, 9, &value)
     }
 
-    fn strings(items: &[&str]) -> Vec<Vec<u8>> {
+    pub(crate) fn strings(items: &[&str]) -> Vec<Vec<u8>> {
         items.iter().map(|item| string(item)).collect()
     }
 
