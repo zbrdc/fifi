@@ -1,31 +1,29 @@
 //! The diagnostic support bundle: `fifisrv doctor --bundle <file>`.
 //!
 //! One self-contained JSON document (`bundle_schema
-//! fifi-diagnostic-bundle/1`) with structured sections, a section
-//! manifest that says what was collected and what was not, and an
-//! embedded human-readable summary (also printed by the CLI). A single
-//! inspectable file over an archive: any editor or `jq` can review it
-//! before sharing, it writes atomically, and it needs no archive
-//! dependency.
+//! fifi-diagnostic-bundle/1`) with structured sections, a section manifest,
+//! and an embedded human-readable summary (also printed by the CLI). The
+//! section manifest says what was collected and what was not.
+//! A single inspectable file over an archive: any editor or `jq` can review it
+//! before sharing. It writes atomically and needs no archive dependency.
 //!
-//! Every fact comes from an existing source of truth — [`probe`] for
-//! hardware, [`preflight`] for model qualification, and
-//! `effective::q36_effective` for settings with origin — never a
-//! parallel resolution. Sanitization is by construction (no
-//! environment variable is read except `HOME` for path scrubbing and
-//! the allowlisted `Q36_CACHE_LIMIT` the effective rows already read;
-//! no request, log, or model content is an input) plus one recursive
-//! pass that replaces the home-directory prefix with `~` in every
-//! string of the finished document. One allowlist edge, by design:
-//! the *value* of `Q36_CACHE_LIMIT` appears in the settings rows (it
-//! is a memory size in every legitimate use), and an invalid value can
-//! be quoted by that setting's refusal text — a name that is
-//! allowlisted, not a credential.
+//! Every fact comes from an existing source of truth: [`probe`] for hardware,
+//! [`preflight`] for model qualification, and `effective::q36_effective` for
+//! settings with origin. No fact comes from a parallel resolution. Sanitization
+//! is by construction plus one recursive pass. By construction, no environment
+//! variable is read except `HOME` for path scrubbing and the allowlisted
+//! `Q36_CACHE_LIMIT` the effective rows already read. No request, log, or model
+//! content is an input. The recursive pass replaces the home-directory prefix
+//! with `~` in every string of the finished document. One allowlist edge exists
+//! by design. The *value* of `Q36_CACHE_LIMIT` appears in the settings rows (it
+//! is a memory size in every legitimate use). An invalid value can be quoted by
+//! that setting's refusal text — a name that is allowlisted, not a credential.
 //!
-//! Schema history: /1 added the per-engine `preflight.decisions` array
-//! (the execution-plan inventory; Flint on every estimate, Q36 on EXL3
-//! loads; empty for families and formats whose estimate does not compose
-//! decisions). Additive only — every earlier /1 field is unchanged.
+//! Schema history: /1 added the per-engine `preflight.decisions` array (the
+//! execution-plan inventory). The inventory holds Flint on every estimate and
+//! Q36 on EXL3 loads. The array is empty for families and formats whose
+//! estimate does not compose decisions. The change is additive only — every
+//! earlier /1 field is unchanged.
 
 use super::Probe;
 use super::preflight::{self, Candidate, PreflightReport};
@@ -36,10 +34,10 @@ use std::path::{Path, PathBuf};
 /// The schema identity, versioned independently of the application.
 pub(crate) const BUNDLE_SCHEMA: &str = "fifi-diagnostic-bundle/1";
 
-/// One engine's diagnostics, pre-collected: the collector has already
-/// run the preflight and the settings resolution, so `build` stays
-/// pure and a failed section degrades to its `unavailable` text
-/// without touching the others.
+/// One engine's diagnostics, pre-collected: the collector has already run the
+/// preflight and the settings resolution. For that reason, `build` stays pure,
+/// and a failed section degrades to its `unavailable` text without touching the
+/// others.
 pub(crate) struct EngineInput {
     pub(crate) id: String,
     pub(crate) family: String,
@@ -50,19 +48,20 @@ pub(crate) struct EngineInput {
     pub(crate) effective: Result<Vec<Value>, String>,
 }
 
-/// Everything `build` needs; every measured value arrives as an input
-/// and is labeled as measured in the document.
+/// Everything `build` needs. Every measured value arrives as an input and is
+/// labeled as measured in the document.
 pub(crate) struct BundleInputs {
     pub(crate) facts: HardwareFacts,
     pub(crate) engines: Vec<EngineInput>,
-    /// `/etc/os-release` `PRETTY_NAME`, when readable.
+    /// This is the `/etc/os-release` `PRETTY_NAME` value, which requires a
+    /// readable file.
     pub(crate) os_release: Option<String>,
     /// Collection time, unix seconds.
     pub(crate) generated_unix: u64,
     /// The home directory whose prefix becomes `~` in every string.
     pub(crate) home: String,
-    /// Why a requested config contributed no engines, when it could
-    /// not be parsed.
+    /// This is the reason a requested config contributed no engines, for a
+    /// config that could not be parsed.
     pub(crate) config_note: Option<String>,
 }
 
@@ -297,13 +296,13 @@ fn summary_of(bundle: &Value) -> String {
     out
 }
 
-/// Replaces the home directory with `~` in one string: as a whole
-/// path (`/home/user/models` → `~/models`) and as embedded
-/// occurrences inside free text such as check details and refusal
-/// messages (`under /home/user/models: refused` → `under ~/models:
-/// refused`). Usernames live in home paths; a bundle shows `~`
-/// instead. The only other absolute paths the bundle carries are
-/// system paths (preflight names none; the OS section names none).
+/// Replaces the home directory with `~` in one string: as a whole path
+/// (`/home/user/models` → `~/models`) and as embedded occurrences inside free
+/// text. The embedded occurrences appear in free text such as check details
+/// and refusal messages (`under /home/user/models: refused` → `under ~/models:
+/// refused`). Usernames live in home paths, so a bundle shows `~` instead. The
+/// only other absolute paths the bundle carries are system paths (preflight
+/// names none, and the OS section names none).
 pub(crate) fn sanitize_path(path: &str, home: &str) -> String {
     if home.is_empty() {
         return path.to_string();
@@ -321,10 +320,10 @@ pub(crate) fn sanitize_path(path: &str, home: &str) -> String {
     scrubbed
 }
 
-/// The same replacement over every string leaf of the finished
-/// document — one boundary, applied uniformly, so a path inside a
-/// check detail or a settings row is scrubbed exactly like a
-/// top-level directory field.
+/// The function applies the same replacement over every string leaf of the
+/// finished document — one boundary, applied uniformly. For that reason, a path
+/// inside a check detail or a settings row is scrubbed exactly like a top-level
+/// directory field.
 fn sanitize_value(value: &Value, home: &str) -> Value {
     match value {
         Value::String(text) => Value::String(sanitize_path(text, home)),
@@ -373,14 +372,15 @@ pub(crate) fn collect(config: Option<&crate::server::config::Config>) -> BundleI
     }
 }
 
-/// One engine's preflight and effective rows, degraded to text on
-/// failure. The candidate mirrors the config surface: the family and
-/// the context/KV/prefill-width members the entry carries — the
-/// `qwen36` object for the Qwen3.6 families, the `flash_next` object
-/// for Flash-Next, whose KV name here is the serde name the loader's
-/// own resolution parses back. Config refuses an options object on
-/// any other family (config.rs:195-206), so at most one of the two is
-/// set and the `or_else` never mixes members of both.
+/// One engine's preflight and effective rows, degraded to text on failure. The
+/// candidate mirrors the config surface: the family and the
+/// context/KV/prefill-width members the entry carries. The
+/// context/KV/prefill-width members sit in the `qwen36` object for the Qwen3.6
+/// families and the `flash_next` object for Flash-Next. For Flash-Next, the KV
+/// name here is the serde name the loader's own resolution parses back. Config
+/// refuses an options object on any other family (config.rs:195-206). Therefore
+/// at most one of the two is set, and the `or_else` never mixes members of
+/// both.
 fn engine_input(
     engine: &crate::server::config::EngineConfig,
     facts: &HardwareFacts,
@@ -512,13 +512,12 @@ fn os_release_pretty_name() -> Option<String> {
 }
 
 /// Writes the bundle atomically: a fresh `.part` sibling next to the
-/// destination, one rename, and the partial file removed on any
-/// failure. An existing destination is refused, never overwritten —
-/// including one that is only a symlink, live or dangling
-/// (`symlink_metadata`, which does not follow). The `.part` file is
-/// created with `create_new` (`O_EXCL`), so a symlink planted at that
-/// path is refused instead of written through: no file outside the
-/// destination directory is ever opened for writing.
+/// destination, one rename, and the partial file removed on any failure. An
+/// existing destination is refused, never overwritten, including one that is
+/// only a symlink, live or dangling (`symlink_metadata`, which does not
+/// follow). The `.part` file is created with `create_new` (`O_EXCL`). Therefore
+/// a symlink planted at that path is refused instead of written through. No
+/// file outside the destination directory is ever opened for writing.
 pub(crate) fn write_atomically(path: &Path, body: &str) -> Result<(), String> {
     if path.symlink_metadata().is_ok() {
         return Err(format!(

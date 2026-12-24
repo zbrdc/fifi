@@ -1,10 +1,10 @@
 //! The diagnostic command line: `doctor`, `check`, and `config validate`.
 //!
-//! Parsing produces an `Action`; execution renders the same report
-//! structs every other surface will consume, as text or `--json`. The
-//! server path is deliberately not here: `server::run_cli` owns argv
-//! dispatch and hands anything that is not a serve invocation to
-//! `dispatch` below, so `--config` keeps its exact current meaning.
+//! Parsing produces an `Action`. Execution renders the same report structs
+//! every other surface will consume, as text or `--json`. The server path is
+//! deliberately not here. `server::run_cli` owns argv dispatch and hands
+//! anything that is not a serve invocation to `dispatch` below. Therefore
+//! `--config` keeps its exact current meaning.
 
 use std::path::PathBuf;
 
@@ -92,9 +92,9 @@ pub enum Action {
     ConfigEffective(PathBuf, bool),
 }
 
-/// Parse the diagnostic commands. Returns `None` when argv is a serve
-/// invocation (`serve …`, `--config …`, or anything else): the caller
-/// keeps owning those, including their usage errors.
+/// Parse the diagnostic commands. Returns `None` for argv that is a serve
+/// invocation (`serve …`, `--config …`, or anything else). The caller keeps
+/// owning those, including their usage errors.
 pub fn parse(args: &[String]) -> Option<Result<Action, String>> {
     match args.first().map(String::as_str) {
         Some("--help" | "-h" | "help") => Some(Ok(Action::Help)),
@@ -386,10 +386,10 @@ pub fn summary_lines(summary: &PreflightSummary) -> Vec<String> {
     lines
 }
 
-/// The resolved configuration of one file, with origins. Resolution is
-/// the factories' own (`Q36Settings::new_for_family` for the Qwen3.6
-/// families), so what prints here is what the server would start with —
-/// and a file that would refuse to start reports that refusal.
+/// This function prints the resolved configuration of one file, with origins.
+/// Resolution is the factories' own (`Q36Settings::new_for_family` for the
+/// Qwen3.6 families), so what prints here is what the server would start with.
+/// A file that would refuse to start reports that refusal.
 fn run_config_effective(path: &std::path::Path, json: bool) -> Result<(), String> {
     use crate::server::config::Config;
     let config = Config::from_file(path).map_err(|error| error.to_string())?;

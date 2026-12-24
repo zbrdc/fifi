@@ -2,13 +2,14 @@
 //!
 //! The default remains Qwen. [`ToolGrammar::Flint`] uses
 //! `<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>...</tool_call>`.
-//! Only the call-body grammar differs; both share streaming framing and schema typing.
+//! Only the call-body grammar differs, and both share streaming framing and schema
+//! typing.
 //!
 //! The pinned chat templates render an assistant tool call as
 //! `<tool_call>\n<function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>\n</tool_call>`
 //! (`engine/testdata/chat_template.jinja`). A call without arguments has no parameter block.
-//! Reasoning sits between `<think>` and `</think>`. The generation prompt already ends with
-//! `<think>\n` when thinking is on, so the generated text then starts inside the reasoning
+//! Reasoning sits between `<think>` and `</think>`. With thinking on, the generation prompt
+//! already ends with `<think>\n`, so the generated text then starts inside the reasoning
 //! ([`Start::Reasoning`]).
 //!
 //! The parser works on decoded text, not on token ids. `<think>`, `</think>`, `<tool_call>`, and
@@ -21,13 +22,14 @@
 //! finishes, so both paths share one rule set.
 //!
 //! Rules:
-//! - Whitespace at the start and end of each reasoning or content section is dropped, as the
-//!   template does with `|trim` when it renders the same text back.
+//! - Whitespace at the start and end of each reasoning or content section is dropped. The
+//!   template does the same with `|trim` as it renders the same text back.
 //! - `Start::Reasoning` knows only `</think>`. `Start::Content` knows `<think>` and `<tool_call>`.
 //!   A marker of the other mode is plain text.
 //! - A parameter value is the text between `<parameter=KEY>\n` and `\n</parameter>`. The first
-//!   `</parameter>` ends it. A value that the tool schema declares as `"type": "string"` stays a
-//!   string. Any other value is parsed as JSON and falls back to a string when it is not JSON.
+//!   `</parameter>` ends it. A value that the tool schema declares as `"type": "string"`
+//!   stays a string. Any other value is parsed as JSON and falls back to a string for text that
+//!   is not JSON.
 //! - A body that does not follow the format becomes [`ToolEvent::Malformed`], never content. The
 //!   caller decides what to do with it.
 
@@ -132,7 +134,8 @@ pub enum ToolCallError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MalformedCall {
     pub error: ToolCallError,
-    /// The text between `<tool_call>` and `</tool_call>`, or after `<tool_call>` when unterminated.
+    /// This is the text between `<tool_call>` and `</tool_call>`, or after an unterminated
+    /// `<tool_call>`.
     pub raw: String,
 }
 
@@ -496,9 +499,9 @@ fn partial_marker_len(buffer: &str, markers: &[&str]) -> usize {
         .unwrap_or(0)
 }
 
-/// End byte of a complete `NAME[ARGS]{json}` call in `buffer`, when its balanced argument object
-/// has arrived. No closing marker exists in this grammar; the next call or end of generation ends
-/// the previous one.
+/// Returns the end byte of a complete `NAME[ARGS]{json}` call in `buffer` after its balanced
+/// argument object has arrived. No closing marker exists in this grammar. The next call or end of
+/// generation ends the previous one.
 fn mistral_call_end(buffer: &str) -> Option<usize> {
     let args_at = buffer.find("[ARGS]")?;
     let after = args_at + "[ARGS]".len();

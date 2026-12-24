@@ -7,8 +7,8 @@
 //!
 //! - The bootstrap resamples document deltas with replacement and reports percentile intervals.
 //! - The sign test is the exact two-sided binomial test on wins and losses.
-//! - The permutation test flips the sign of every document delta at random; its p-value is the
-//!   share of flipped means at least as extreme as the observed one.
+//! - The permutation test flips the sign of every document delta at random.
+//!   Its p-value is the share of flipped means at least as extreme as the observed one.
 //! - [`holm`] adjusts a family of p-values for multiple comparisons.
 
 use std::collections::BTreeMap;
@@ -18,8 +18,9 @@ use serde::{Deserialize, Serialize};
 use super::metrics::{DocumentMetrics, SourceSpan};
 use super::{EvalError, EvalResult};
 
-/// Upper bound (UTF-8 bytes) for a single unscored first token when verifying
-/// full-document source-span compatibility across different tokenizers.
+/// This is the upper bound (UTF-8 bytes) for a single unscored first token. The
+/// bound applies to verifying full-document source-span compatibility across
+/// different tokenizers.
 pub const MAX_UNSCORED_FIRST_TOKEN_BYTES: u64 = 64;
 
 /// A small deterministic generator (SplitMix64). No global state, no dependency.
@@ -78,9 +79,10 @@ pub struct PairedComparison {
     pub documents: usize,
     pub reference_mean: f64,
     pub candidate_mean: f64,
-    /// Mean of `candidate - reference`; negative is an improvement for a lower-is-better metric.
+    /// Mean of `candidate - reference`. Negative is an improvement for a lower-is-better metric.
     pub mean_delta: f64,
-    /// `mean_delta / |reference_mean|`, when the reference mean is not zero.
+    /// This is `mean_delta / |reference_mean|` for a reference mean that is not
+    /// zero.
     pub relative_delta: Option<f64>,
     pub standard_error: f64,
     pub bootstrap: Bootstrap,
@@ -101,7 +103,7 @@ pub struct DocumentDelta {
     pub delta: f64,
 }
 
-/// Pairs two runs on document id and checks that every pair scored identical document bytes.
+/// Pairs two runs on document id and verifies that every pair scored identical document bytes.
 /// `metric` selects the compared field: `bpb` (the default) or `bpb_scored`.
 pub fn paired_deltas(
     reference: &[DocumentMetrics],
@@ -190,15 +192,16 @@ pub fn paired_deltas(
     Ok(out)
 }
 
-/// Whether two runs share a tokenizer when verifying per-document scoring coverage.
+/// This states whether two runs share a tokenizer for the verification of
+/// per-document scoring coverage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoverageMode {
     /// Both runs share a tokenizer: every document must match in `document_bytes`,
     /// `scored_bytes`, and `scored_tokens`.
     SameTokenizer,
-    /// Runs use different tokenizers and compare full-document byte-normalized `bpb`:
-    /// every document must match in `document_bytes` (full UTF-8 source bytes) with valid
-    /// finite coverage, while `scored_tokens` and `scored_bytes` may differ across
+    /// Runs use different tokenizers and compare full-document byte-normalized `bpb`. Every
+    /// document must match in `document_bytes` (full UTF-8 source bytes) with valid finite
+    /// coverage. By contrast, `scored_tokens` and `scored_bytes` may differ across
     /// vocabularies and unscored first-token boundaries. Under `raw_representation`, each
     /// run must leave only the single first token unscored (`tokens - scored_tokens == 1`).
     CrossTokenizer { raw_representation: bool },
@@ -262,17 +265,17 @@ fn validate_source_span(
 
 /// The effective scoring coverage of two paired runs.
 ///
-/// Matching denominator strings or policy fields do not establish comparable coverage;
-/// per-document evidence does. A document present on one side only, a duplicated id within
-/// one run, invalid or non-finite document metrics, or a mismatch in `document_bytes` is
-/// always refused. Under [`CoverageMode::SameTokenizer`], `scored_bytes` and `scored_tokens`
-/// must also match identically (and any recorded `source_span` must match). Under
+/// Matching denominator strings or policy fields do not establish comparable coverage.
+/// Per-document evidence does. A document on one side only, a duplicated id in one run,
+/// invalid or non-finite document metrics, or a `document_bytes` mismatch is always refused.
+/// Under [`CoverageMode::SameTokenizer`], `scored_bytes` and `scored_tokens` must also match
+/// identically (and any recorded `source_span` must match). Under
 /// [`CoverageMode::CrossTokenizer`], different tokenizers are not required to produce
 /// identical `scored_tokens` or `scored_bytes`, but both sides must provide explicit
-/// `source_span` evidence proving contiguous full-tail coverage (`end_byte == document_bytes`,
-/// `end_byte - start_byte == scored_bytes`) with at most one unscored first token
-/// (`start_byte <= MAX_UNSCORED_FIRST_TOKEN_BYTES`, and `tokens - scored_tokens == 1` in
-/// `raw` representation).
+/// `source_span` evidence. The evidence proves contiguous full-tail coverage
+/// (`end_byte == document_bytes`, `end_byte - start_byte == scored_bytes`). That coverage
+/// comes with at most one unscored first token (`start_byte <= MAX_UNSCORED_FIRST_TOKEN_BYTES`,
+/// and `tokens - scored_tokens == 1` in `raw` representation).
 pub fn check_scoring_coverage(
     reference: &[DocumentMetrics],
     candidate: &[DocumentMetrics],

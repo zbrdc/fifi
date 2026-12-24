@@ -1020,13 +1020,13 @@ fn pinned_template() -> ChatTemplate {
     template
 }
 
-/// With replay on, a NEW real user message after a resent tool loop moves
-/// the last-query index to itself, and the template's own keep/drop rule
-/// then drops the PREVIOUS loop's reasoning (it is no longer reasoning about
-/// the current query). The prefix rewrites at the first dropped think — one
-/// full re-prefill per new user message, by design. Pinning the semantics
-/// so the cost is a documented tradeoff, not a surprise: loops (many turns)
-/// stay stable; new queries (few) pay one rewrite each.
+/// With replay on, a NEW real user message after a resent tool loop moves the
+/// last-query index to itself. The template's own keep/drop rule then drops the
+/// PREVIOUS loop's reasoning (it is no longer reasoning about the current
+/// query). The prefix rewrites at the first dropped think — one full re-prefill
+/// per new user message, by design. This test pins the semantics so the cost is
+/// a documented tradeoff, not a surprise. Loops (many turns) stay stable, and
+/// new queries (few) pay one rewrite each.
 #[test]
 fn a_new_user_message_rewrites_the_previous_loop_under_replay() {
     let mut template = pinned_template();
@@ -1074,14 +1074,13 @@ fn golden_renders(goldens: &serde_json::Value) -> &Vec<serde_json::Value> {
     renders
 }
 
-/// The pinned template is the real Qwen3.6 template byte-for-byte, and it
-/// raises when a system message appears after the first turn — exactly how
-/// Claude Code injects its environment and token-budget notices. The engine
-/// probes once at load and demotes such messages to marked user turns in
-/// place; the rendered prefix stays byte-identical across turns while the
-/// demoted rows stay in history with unchanged content (the one break, a
-/// demoted row appended after an open tool loop, is documented in
-/// template.rs).
+/// The pinned template is the real Qwen3.6 template byte-for-byte. It raises on
+/// a system message after the first turn — exactly how Claude Code injects its
+/// environment and token-budget notices. The engine probes once at load and
+/// demotes such messages to marked user turns in place. The rendered prefix
+/// stays byte-identical across turns while the demoted rows stay in history
+/// with unchanged content. The one break, a demoted row appended after an open
+/// tool loop, is documented in template.rs.
 #[test]
 fn a_template_rejecting_mid_list_system_demotes_it_in_place() {
     let template = pinned_template();
@@ -1135,9 +1134,9 @@ fn a_template_accepting_mid_list_system_keeps_the_role() {
     assert!(!text.contains("[system] "), "{text}");
 }
 
-/// The prefix-cache contract: appending a turn rewrites nothing before it,
-/// so the rendered turn-two prompt stays a byte-prefix of turn three even
-/// though the injected token-budget notices differ between turns.
+/// The prefix-cache contract: appending a turn rewrites nothing before it.
+/// Therefore the rendered turn-two prompt stays a byte-prefix of turn three
+/// even though the injected token-budget notices differ between turns.
 #[test]
 fn demotion_keeps_the_prefix_bytes_stable_across_turns() {
     let template = pinned_template();
@@ -1237,10 +1236,10 @@ fn a_contentless_mid_list_system_row_renders_marked() {
     );
 }
 
-/// A template that requires a leading system message but accepts mid-list
-/// ones rejects the probe shape for an unrelated reason; its demoted
-/// candidate fails the same leading-system check, so demotion stays off
-/// and mid-list system rows keep their role.
+/// A template that requires a leading system message but accepts mid-list ones
+/// rejects the probe shape for an unrelated reason. Its demoted candidate fails
+/// the same leading-system check, so demotion stays off and mid-list system
+/// rows keep their role.
 #[test]
 fn a_template_requiring_leading_system_keeps_mid_list_system() {
     let source = "{% if messages[0].role != 'system' %}{{ raise_exception('First message must be system.') }}{% endif %}{% for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor %}";
@@ -1258,10 +1257,10 @@ fn a_template_requiring_leading_system_keeps_mid_list_system() {
     assert!(!text.contains("[system] "), "{text}");
 }
 
-/// A template that enforces user/assistant alternation but skips system
-/// rows rejects the probe shape while accepting mid-list system messages;
-/// because the demoted candidate fails the same alternation, the probe
-/// must keep the demotion off.
+/// A template that enforces user/assistant alternation but skips system rows
+/// rejects the probe shape while accepting mid-list system messages. Because
+/// the demoted candidate fails the same alternation, the probe must keep the
+/// demotion off.
 #[test]
 fn an_alternation_template_skipping_system_rows_stays_untouched() {
     let source = "{% set ns = namespace(prev='') %}{% for m in messages %}{% if m.role != 'system' %}{% if ns.prev == m.role %}{{ raise_exception('roles must alternate') }}{% endif %}{% set ns.prev = m.role %}{% endif %}<{{ m.role }}>{% endfor %}";
@@ -1280,11 +1279,11 @@ fn an_alternation_template_skipping_system_rows_stays_untouched() {
 }
 
 /// Claude Code's stable tool-loop shape: every request ends with its
-/// token-budget notice, so appending the next tool turn ([assistant
-/// tool_call, tool result, notice]) changes nothing before it and the
-/// rendered prefix stays byte-identical. A notice appended after an open
-/// tool loop would move the template's last_query_index instead — see the
-/// demotion comment in template.rs and the pinned break below.
+/// token-budget notice. Therefore appending the next tool turn ([assistant
+/// tool_call, tool result, notice]) changes nothing before it and the rendered
+/// prefix stays byte-identical. A notice appended after an open tool loop would
+/// move the template's last_query_index instead. See the demotion comment in
+/// template.rs and the pinned break below.
 #[test]
 fn the_claude_code_tool_loop_shape_stays_prefix_stable() {
     let tool_rows = |call_id: &str, notice: &str| {
@@ -1335,9 +1334,10 @@ fn the_claude_code_tool_loop_shape_stays_prefix_stable() {
     );
 }
 
-/// The documented break, pinned: a notice appended to a request that left
-/// a tool loop open moves last_query_index, the loop's assistant loses its
-/// empty think wrapper, and the prefix is NOT stable across that append.
+/// This test pins the documented break with a notice appended to a request that
+/// left a tool loop open. That notice moves last_query_index, the loop's
+/// assistant loses its empty think wrapper, and the prefix is NOT stable across
+/// that append.
 #[test]
 fn a_notice_after_an_open_tool_loop_breaks_the_prefix() {
     let open_loop = vec![
@@ -1387,16 +1387,15 @@ fn a_notice_after_an_open_tool_loop_breaks_the_prefix() {
     );
 }
 
-/// A resent Claude Code tool loop must not shrink the previous request's
-/// saved stream: the engine decodes the turn with its thinking (`<think>\n`
-/// generation prompt + reasoning + `</think>\n\n` + the tool call the
-/// template itself formats), the client resends that turn as a thinking
-/// block plus tool call, and the next request's rendered prompt must extend
-/// the previous request's rendered stream plus the decoded bytes
-/// byte-for-byte. With replay off the resent turn loses its think block
-/// (the trailing demoted notice moves the template's last_query_index past
-/// the loop) — the mid-session prefix loss that showed as 7-11 s full
-/// re-prefills.
+/// A resent Claude Code tool loop must not shrink the previous request's saved
+/// stream. The engine decodes the turn with its thinking (`<think>\n`
+/// generation prompt + reasoning + `</think>\n\n` + the tool call the template
+/// itself formats). The client resends that turn as a thinking block plus tool
+/// call. The next request's rendered prompt must extend the previous request's
+/// rendered stream plus the decoded bytes byte-for-byte. With replay off the
+/// resent turn loses its think block (the trailing demoted notice moves the
+/// template's last_query_index past the loop). This is the mid-session prefix
+/// loss that showed as 7-11 s full re-prefills.
 #[test]
 fn a_resent_tool_loop_extends_the_previous_request_stream() {
     let mut template = pinned_template();
@@ -1453,10 +1452,10 @@ fn a_resent_tool_loop_extends_the_previous_request_stream() {
     );
 }
 
-/// The three-turn chain (#6 ask): each resend extends the previous
-/// REQUEST stream, not just the original save — the second resend starts
-/// with the first resent stream plus the turn-2 decoded bytes, so a
-/// checkpoint chain stays valid across the whole loop.
+/// The three-turn chain (#6 ask): each resend extends the previous REQUEST
+/// stream, not just the original save. The second resend starts with the first
+/// resent stream plus the turn-2 decoded bytes. Therefore a checkpoint chain
+/// stays valid across the whole loop.
 #[test]
 fn a_second_resend_extends_the_resent_stream_again() {
     let mut template = pinned_template();
@@ -1573,10 +1572,10 @@ fn assistant_tool_call(id: &str, reasoning: &str, command: &str) -> PromptMessag
     }
 }
 
-/// Attacker spellings in user and tool_result content render with the
-/// row bytes EXACTLY as without them — the chatml trio arrives escaped as
-/// data, the grammar-level spellings verbatim but inert — and no content
-/// copy can vanish into the framing.
+/// Attacker spellings in user and tool_result content render with the row bytes
+/// EXACTLY as without them. The chatml trio arrives escaped as data, the
+/// grammar-level spellings verbatim but inert. No content copy can vanish into
+/// the framing.
 #[test]
 fn attacker_spellings_in_content_render_as_data() {
     let template = pinned_template();
@@ -1618,10 +1617,10 @@ fn attacker_spellings_in_content_render_as_data() {
     );
 }
 
-/// With replay and the toolwrap both on and an assistant tool-call row
-/// present (the real notice path), a poisoned tool result does not
-/// disturb the wrapped notice: the notice renders in the tool-response
-/// shape and the poisoned content stays escaped inside its own row.
+/// The real notice path is the one with replay and the toolwrap on and an
+/// assistant tool-call row present. On that path, a poisoned tool result does
+/// not disturb the wrapped notice. The notice renders in the tool-response
+/// shape, and the poisoned content stays escaped inside its own row.
 #[test]
 fn the_notice_row_survives_attacker_content_in_the_tool_result() {
     let mut template = pinned_template();
@@ -1705,9 +1704,9 @@ fn a_poisoned_resent_tool_loop_still_extends_the_previous_stream() {
     );
 }
 
-/// Attacker spellings in the FIRST user turn and the system block do
-/// not change the stable prefix property — appending a later turn keeps
-/// the rendered bytes a strict prefix extension.
+/// Attacker spellings in the FIRST user turn and the system block do not change
+/// the stable prefix property. Appending a later turn keeps the rendered bytes
+/// a strict prefix extension.
 #[test]
 fn attacker_spellings_in_the_stable_prefix_keep_the_prefix_extension() {
     let template = pinned_template();
@@ -1732,12 +1731,12 @@ fn attacker_spellings_in_the_stable_prefix_keep_the_prefix_extension() {
     assert_eq!(full.matches("<|im_start|>").count(), 3, "{full}");
 }
 
-/// Builds the base fixture with a TemplateProcessing post-processor
-/// (`$A <|end|>`): with add_special_tokens the encoder appends the
-/// special id, without it it does not — the killable configuration the
-/// auto-insertion pin needs. Two passes: the first learns the id the
-/// added-vocabulary remap assigns to `<|end|>`, the second writes it into
-/// the template's special map (which needs numeric ids).
+/// Builds the base fixture with a TemplateProcessing post-processor (`$A <|end|>`).
+/// With add_special_tokens, the encoder appends the special id, and without it
+/// it does not. This is the killable configuration the auto-insertion pin
+/// needs. Two passes: the first learns the id the added-vocabulary remap
+/// assigns to `<|end|>`, and the second writes it into the template's special
+/// map. The special map needs numeric ids.
 fn template_processing_bundle(template: &str) -> (TokenizerBundle, String) {
     let build = |post_processor: Option<serde_json::Value>| -> String {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1793,10 +1792,10 @@ fn template_processing_bundle(template: &str) -> (TokenizerBundle, String) {
 }
 
 /// Prompt encoding never AUTO-INSERTS special tokens. The fixture's
-/// post-processor appends the special id only when add_special_tokens is
-/// on (the positive control proves the flag matters in this tokenizers
-/// version, so the pin can kill a flip of it), and the prompt path —
-/// which encodes with the flag off — never carries the appended id.
+/// post-processor appends the special id only with add_special_tokens on. The
+/// prompt path encodes with the flag off, so it never carries the appended id.
+/// The positive control proves the flag matters in this tokenizers version, so
+/// the pin can kill a flip of it.
 #[test]
 fn the_prompt_encode_never_auto_inserts_special_tokens() {
     let content_only = "{% for m in messages %}{{ m.content }}{% endfor %}";
@@ -1828,8 +1827,8 @@ fn the_prompt_encode_never_auto_inserts_special_tokens() {
 }
 
 /// The rollback pin: with replay off (the default until the A/B) the same
-/// resent transcript renders exactly the old bytes — the think block stays
-/// gone and the notices stay plain demoted user rows.
+/// resent transcript renders exactly the old bytes. The think block stays gone,
+/// and the notices stay plain demoted user rows.
 #[test]
 fn replay_off_keeps_the_old_resent_loop_bytes() {
     // The flags are set explicitly: this pin must not depend on the
@@ -1930,8 +1929,8 @@ fn replay_default_eligibility_is_the_pinned_qwen_template_only() {
 }
 
 /// The flag coupling is pure and testable without touching process-global
-/// environment: replay needs a demotion-capable template, and the notice
-/// wrap rides on replay and never enables it alone.
+/// environment. Replay needs a demotion-capable template, and the notice wrap
+/// rides on replay and never enables it alone.
 #[test]
 fn replay_flags_couple_purely() {
     use crate::tokenizer::template::ChatTemplate;
@@ -1958,15 +1957,15 @@ fn replay_flags_couple_purely() {
     );
 }
 
-/// The parser is the other half of the replay contract: what the engine
-/// decoded becomes the client's thinking text on the next request. The
-/// parser trims section edges exactly like the template's `|trim`, so the
-/// wire reasoning of an untrimmed decode (`" plan"`, `"plan "`, `"plan\n"`)
-/// is always the canonical `"plan"`. That makes every resend render the
-/// same bytes — the prefix-reuse contract. It also means decode identity
-/// (saved stream + decoded stream extends) holds only for already-trimmed
-/// reasoning; the edge below pins that divergence explicitly instead of
-/// hiding it behind a canonical example.
+/// The parser is the other half of the replay contract. What the engine decoded
+/// becomes the client's thinking text on the next request. The parser trims
+/// section edges exactly like the template's `|trim`. Therefore the wire
+/// reasoning of an untrimmed decode (`" plan"`, `"plan "`, `"plan\n"`) is
+/// always the canonical `"plan"`. That makes every resend render the same bytes
+/// — the prefix-reuse contract. It also means decode identity (saved stream +
+/// decoded stream extends) holds only for already-trimmed reasoning. The edge
+/// below pins that divergence explicitly instead of hiding it behind a
+/// canonical example.
 #[test]
 fn wire_trimmed_reasoning_renders_stable_across_resends() {
     use crate::tokenizer::toolcall::{Start, ToolSchemas, parse_complete};
@@ -2034,12 +2033,13 @@ fn wire_trimmed_reasoning_renders_stable_across_resends() {
     assert_eq!(render_of(untrimmed), render_of(trimmed));
 }
 
-/// The flags-on twin of the break pin: with the notice wrap, appending a
-/// notice to a request that left a tool loop open keeps last_query_index at
-/// the real user query, so the appended render extends the open-loop render
-/// byte-for-byte. This is the history-stability property the served prefix
-/// store relies on (it saves at the root, periodic points, and the tip — the
-/// prompt without its generation tail — never after decode).
+/// This test is the flags-on twin of the break pin. With the notice wrap,
+/// appending a notice to a request that left a tool loop open keeps
+/// last_query_index at the real user query. Therefore the appended render
+/// extends the open-loop render byte-for-byte. This is the history-stability
+/// property the served prefix store relies on. The store saves at the root,
+/// periodic points, and the tip (the prompt without its generation tail), never
+/// after decode.
 #[test]
 fn a_notice_after_an_open_tool_loop_keeps_the_prefix_with_replay() {
     let mut template = pinned_template();
@@ -2089,11 +2089,11 @@ fn a_notice_after_an_open_tool_loop_keeps_the_prefix_with_replay() {
     );
 }
 
-/// The demoted-candidate probe must require an actual successful render,
-/// not merely the absence of a template-authored rejection: a template
-/// that raises on the probe shape but fails the demoted candidate with a
-/// plain render defect (an unknown string method here) must stay off, so
-/// the original rejection is what callers keep seeing.
+/// The demoted-candidate probe must require an actual successful render, not
+/// merely the absence of a template-authored rejection. A template that raises
+/// on the probe shape but fails the demoted candidate with a plain render
+/// defect must stay off. Therefore the original rejection is what callers keep
+/// seeing. The plain render defect here is an unknown string method.
 #[test]
 fn a_defective_demoted_candidate_keeps_demotion_off() {
     let source = "{% for m in messages %}{% if m.role == 'system' and not loop.first %}{{ raise_exception('System message must be at the beginning.') }}{% elif m.content.startswith('[system]') %}{{ m.content.uppercase() }}{% endif %}{% endfor %}";
@@ -3624,9 +3624,9 @@ fn the_pinned_template_gives_a_root_that_covers_the_tools_block() {
     assert_eq!(ids[..system_ids.len()], system_ids[..], "root ids lead");
 }
 
-/// A system message with empty or whitespace-only content still gives a root: the pinned
-/// template trims the content of a system message (`render_content(...)|trim`), so every
-/// whitespace-only content renders as the empty system block
+/// A system message with empty or whitespace-only content still gives a root. The pinned
+/// template trims the content of a system message (`render_content(...)|trim`).
+/// Therefore every whitespace-only content renders as the empty system block
 /// `<|im_start|>system\n<|im_end|>\n`, and the root equals that text's encoded length.
 /// Hand-derived from the template text: the marker (1 id), "system\n" (7 bytes), the end
 /// marker (1 id), and the newline (1 byte).
@@ -3655,10 +3655,10 @@ fn the_pinned_template_gives_a_root_for_an_empty_system_message() {
     }
 }
 
-/// The root is identical for the three `Thinking` settings: the settings change only the
-/// generation prompt that the template appends (`<think>\n` with thinking on or default,
-/// `<think>\n\n</think>\n\n` with it off), never the head or the system block inside it, so
-/// the root cannot depend on them.
+/// The root is identical for the three `Thinking` settings. The settings change only the
+/// generation prompt that the template appends, never the head or the system block inside
+/// it. The appended prompt is `<think>\n` with thinking on or default and
+/// `<think>\n\n</think>\n\n` with it off. Therefore the root cannot depend on them.
 #[test]
 fn the_root_is_identical_for_the_three_thinking_settings() {
     let bundle = pinned_bundle();
@@ -3679,10 +3679,10 @@ fn the_root_is_identical_for_the_three_thinking_settings() {
     }
 }
 
-/// Tools with a non-system first message give no root: the template writes its tools block
-/// inside a system block even when the first message is a user message, but the root is the
-/// end of the first MESSAGE, and only a system message opens one, so the root stays `None`
-/// while the tip is set.
+/// Tools with a non-system first message give no root. The template writes its tools block
+/// inside a system block even with a user message as the first message. But the root is the
+/// end of the first MESSAGE, and only a system message opens one. Therefore the root stays
+/// `None` while the tip is set.
 #[test]
 fn tools_with_a_non_system_first_message_give_no_root() {
     let bundle = pinned_bundle();
@@ -3773,7 +3773,7 @@ fn the_pinned_template_keeps_a_trailing_assistant_message_inside_the_head() {
     );
 }
 
-/// A word list beside the tokenizer changes nothing about serving: every public entry point
+/// A word list beside the tokenizer changes nothing about serving. Every public entry point
 /// renders and encodes a prompt exactly as the bundle of a directory without one does, typo
 /// included. Spelling is reported beside inference, never inside tokenization.
 #[test]

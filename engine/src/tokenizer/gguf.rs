@@ -1,12 +1,12 @@
 //! A tokenizer bundle read from the metadata of a GGUF file.
 //!
 //! A GGUF that carries `tokenizer.ggml.*` keys needs no tokenizer files beside it. This module
-//! reads the vocabulary, the merges and the chat template from the header and writes the
+//! reads the vocabulary, the merges and the chat template from the header. The module writes the
 //! `tokenizer.json`, `tokenizer_config.json` and chat template bytes that
 //! [`TokenizerBundle::from_parts`] takes, so the bundle is the one every directory-based family
 //! already gets. Two vocabulary kinds are read: byte-level BPE (`tokenizer.ggml.model` = `gpt2`)
-//! with a known pre-tokenizer name, and the space-marker BPE with byte fallback of the Gemma 4
-//! family (`gemma4`). Any other file is refused by name, never guessed.
+//! with a known pre-tokenizer name, and the Gemma 4 (`gemma4`) space-marker BPE with byte
+//! fallback. Any other file is refused by name, never guessed.
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -40,8 +40,9 @@ const TYPE_CONTROL: i32 = 3;
 const TYPE_USER_DEFINED: i32 = 4;
 
 /// The texts of control tokens that end a turn or a sequence across the model families this
-/// reader serves. Every control-type token with one of these texts is a stop id, so a raw
-/// completion that emits `</s>` or `<|endoftext|>` ends instead of running to the token limit.
+/// reader serves. Every control-type token with one of these texts is a stop id. Therefore, a
+/// raw completion that emits `</s>` or `<|endoftext|>` ends instead of running to the token
+/// limit.
 const END_MARKERS: [&str; 7] = [
     "</s>",
     "<|endoftext|>",
@@ -52,11 +53,14 @@ const END_MARKERS: [&str; 7] = [
     "<|return|>",
 ];
 
-/// The stop set of a vocabulary with no `generation_config.json`: the eos id first, then the eot
-/// and eom ids when the file carries them, then any `tokenizer.ggml.eog_token_ids` array entries,
-/// then the token the chat template ends an assistant turn with, then the token it opens a tool
-/// response with (a model that calls a tool stops there and does not write the response itself),
-/// then every control-type token whose text is an end marker, in id order, without repeats.
+/// This is the stop set of a vocabulary with no `generation_config.json`:
+/// - the eos id first,
+/// - then the eot and eom ids for a file that carries them,
+/// - then any `tokenizer.ggml.eog_token_ids` array entries,
+/// - then the token the chat template ends an assistant turn with,
+/// - then the token it opens a tool response with (a model that calls a tool stops there and does
+///   not write the response itself),
+/// - then every control-type token whose text is an end marker, in id order, without repeats.
 #[allow(clippy::too_many_arguments)]
 fn stop_ids(
     tokens: &[String],
@@ -90,9 +94,9 @@ fn stop_ids(
 }
 
 /// The control or user-defined token that the chat template writes right after an assistant
-/// message: a fine-tune that ends its turns with a marker of its own stops on that marker even
-/// when the header names another eos. `None` when the template does not render the probe or the
-/// text after the message starts with no such token.
+/// message. A fine-tune that ends its turns with a marker of its own stops on that marker, even
+/// though the header names another eos. The result is `None` where the template does not render
+/// the probe or the text after the message starts with no such token.
 fn template_turn_end(tokens: &[String], types: &[i32], template: &str) -> Option<u32> {
     const PROBE: &str = "zq7xk";
     let message = |role, text: &str| PromptMessage {
@@ -128,9 +132,9 @@ fn template_turn_end(tokens: &[String], types: &[i32], template: &str) -> Option
         .map(|(id, _)| id as u32)
 }
 
-/// Whether a token's text has the shape of a chat delimiter, `<|name>`, `<name|>` or `<|name|>`:
-/// such a user-defined token marks structure and is special like a control token, so decoding
-/// that skips special tokens leaves it out. Ordinary markup such as `<think>` has no bar and stays
+/// Whether a token's text has the shape of a chat delimiter, `<|name>`, `<name|>` or `<|name|>`.
+/// Such a user-defined token marks structure and is special like a control token, so decoding that
+/// skips special tokens leaves it out. Ordinary markup such as `<think>` has no bar and stays
 /// plain text.
 fn delimiter_shaped(token: &str) -> bool {
     token.len() >= 3
@@ -139,12 +143,12 @@ fn delimiter_shaped(token: &str) -> bool {
         && (token.starts_with("<|") || token.ends_with("|>"))
 }
 
-/// The delimiter token that the chat template writes between an assistant tool call and the
-/// tool's answer: the point where a model that has called a tool must stop. Found by rendering a
-/// tool call and its response and taking the last delimiter-shaped special token before the
-/// response text that the plain generation prompt does not itself contain (a turn opener such as
-/// `<|im_start|>` is in the generation prompt, so it is never taken). `None` when the template has
-/// no tool support or writes no such token.
+/// The delimiter token that the chat template writes between an assistant tool call and the tool's
+/// answer. This token is the point where a model that has called a tool must stop. The token is
+/// found by rendering a tool call and its response. The taken token is the last delimiter-shaped
+/// special token before the response text that the plain generation prompt does not itself
+/// contain. A turn opener such as `<|im_start|>` is in the generation prompt, so it is never
+/// taken. The result is `None` for a template that has no tool support or writes no such token.
 fn template_tool_response_opener(tokens: &[String], types: &[i32], template: &str) -> Option<u32> {
     const PROBE: &str = "zq7xk";
     let message = |role: Role, content: Option<&str>| {
@@ -233,9 +237,10 @@ const RAON_CJK: &str = "\u{4e00}-\u{9fa5}\u{3040}-\u{309f}\u{30a0}-\u{30ff}";
 
 /// How a `tokenizer.ggml.pre` name splits text before the byte-level BPE merges.
 struct PreTokenizer {
-    /// Ordered split regex stages; each stage isolates its matches before the next runs.
+    /// Ordered split regex stages. Each stage isolates its matches before the next runs.
     patterns: Vec<String>,
-    /// Whether text is NFC-normalized first when the file carries no `normalizer.nfc` key.
+    /// This states whether text is NFC-normalized first for a file that carries no
+    /// `normalizer.nfc` key.
     nfc: bool,
     /// Whether a pre-token that is a whole vocabulary entry is emitted without merging.
     ignore_merges: bool,
@@ -244,31 +249,32 @@ struct PreTokenizer {
 /// The pre-tokenizer of a `tokenizer.ggml.pre` name, or `None` for a name this reader does not
 /// know. Each pattern describes the splitting rule of its family:
 /// - `qwen2`: contractions, a letter run with at most one leading non-letter, single digits,
-///   punctuation runs with trailing newlines, and whitespace runs that keep one space for the
-///   next word.
+///   punctuation runs with trailing newlines, and whitespace runs. The whitespace runs keep one
+///   space for the next word.
 /// - `qwen35`: the same, with combining marks counted as letters, and NFC normalization.
 /// - `qwen4`: the `qwen35` pattern, with a pre-token that is a whole vocabulary entry emitted
-///   without merging, as the HF reference, its `tokenizer-compat/tokenizer.json` and
-///   llama.cpp's `qwen4` do (always merging splits 201 CJK entries of the Qwen4 vocabulary).
-/// - `pixtral`: words split at case changes (an upper-case run then lower-case letters, or
-///   lower-case letters), single digits, punctuation runs that may end in newlines or a slash,
-///   and whitespace runs; whole vocabulary entries are emitted without merging.
+///   without merging. The HF reference, its `tokenizer-compat/tokenizer.json` and llama.cpp's
+///   `qwen4` do the same. Always merging splits 201 CJK entries of the Qwen4 vocabulary.
+/// - `pixtral`: words split at case changes, single digits, punctuation runs that may end in
+///   newlines or a slash, and whitespace runs. A word is an upper-case run then lower-case
+///   letters, or lower-case letters. Whole vocabulary entries are emitted without merging.
 /// - `raon`: CJK and kana runs apart, space-joined letter groups, digits in groups of three
 ///   counted from the right, punctuation runs, and whitespace runs.
 /// - `mellum2`: single-digit isolation followed by GPT-2 contractions, optional-space letters,
 ///   digits, punctuation, and whitespace runs.
-/// - `minicpm5`: digits isolated in groups of up to three counted from the left, then
-///   GPT-2 contractions, optional-space letters, digit runs, punctuation runs and
-///   whitespace runs; no normalization.
-/// - `flint`: digits isolated in groups of up to three counted from the left, CJK/kana runs
-///   isolated, letter/contraction runs, punctuation/symbol runs, and whitespace runs; no
-///   normalization.
+/// - `minicpm5`: digits isolated in groups of up to three counted from the left. Then come
+///   GPT-2 contractions, optional-space letters, digit runs, punctuation runs and whitespace
+///   runs. There is no normalization.
+/// - `flint`: digits isolated in groups of up to three, CJK/kana runs isolated,
+///   letter/contraction runs, punctuation/symbol runs, and whitespace runs. The digit groups
+///   are counted from the left. There is no normalization.
 /// - `pixtral` / `tekken`: Tekken byte-level pattern without normalization and with
 ///   `ignore_merges = true`.
-/// - `tekken-num3`: the Tekken v15 pattern: script/case-aware letter pieces, digit groups of
-///   up to three counted from the right (with a two-digit alternative), punctuation runs with
-///   trailing newlines or slashes, and whitespace runs; no normalization; a pre-token that is a
-///   whole vocabulary entry is emitted without merging, as llama.cpp's `tekken-num3` does.
+/// - `tekken-num3`: the Tekken v15 pattern. It has script/case-aware letter pieces and digit
+///   groups of up to three counted from the right. The digit groups have a two-digit
+///   alternative. It also has punctuation runs with trailing newlines or slashes, and
+///   whitespace runs. There is no normalization. A pre-token that is a whole vocabulary entry
+///   is emitted without merging, as llama.cpp's `tekken-num3` does.
 fn pre_tokenizer(pre: &str) -> Option<PreTokenizer> {
     let (patterns, nfc, ignore_merges) = match pre {
         "raon" => {
@@ -350,7 +356,8 @@ pub(crate) struct GgufTokenizer {
     types: Vec<i32>,
     merges: Vec<String>,
     pre: String,
-    /// `normalizer.nfc` when the file states it; otherwise the pre-tokenizer's default.
+    /// The value is `normalizer.nfc` for a file that states it, and the pre-tokenizer's
+    /// default otherwise.
     nfc: Option<bool>,
     eos_id: u32,
     bos_id: Option<u32>,
@@ -366,20 +373,21 @@ pub(crate) struct GgufTokenizer {
     tool_response: Option<u32>,
     /// The line that says a spec's template stands in for a header that carries none.
     template_note: Option<String>,
-    /// The bytes of a `generation_config.json` beside the weights file, when there is one.
+    /// These are the bytes of a `generation_config.json` beside the weights file, where
+    /// there is one.
     generation_config: Option<Vec<u8>>,
     add_bos: bool,
     chat_template: String,
 }
 
 impl GgufTokenizer {
-    /// Reads the tokenizer keys of the GGUF at `path`, and the `generation_config.json` beside it
-    /// when there is one. Only the header of the weights file is read.
+    /// Reads the tokenizer keys of the GGUF at `path`, and, where there is one, the
+    /// `generation_config.json` beside it. Only the header of the weights file is read.
     pub(crate) fn read(path: &Path) -> Result<Self, EngError> {
         Self::read_with(path, true)
     }
 
-    /// Reads the tokenizer keys of the GGUF at `path` and nothing beside it: a lone file's header
+    /// Reads the tokenizer keys of the GGUF at `path` and nothing beside it. A lone file's header
     /// is all it says, whatever else sits in its directory.
     pub(crate) fn read_alone(path: &Path) -> Result<Self, EngError> {
         Self::read_with(path, false)
@@ -512,9 +520,9 @@ impl GgufTokenizer {
         })
     }
 
-    /// Compares the GGUF tokenizer metadata with the official Tekken v15
-    /// asset. The official asset is authoritative; GGUF tokenizer metadata is
-    /// compatibility metadata and a discrepancy is refused by field.
+    /// Compares the GGUF tokenizer metadata with the official Tekken v15 asset.
+    /// The official asset is authoritative. GGUF tokenizer metadata is
+    /// compatibility metadata, and a discrepancy is refused by field.
     pub(crate) fn check_against_tekken(
         &self,
         tekken: &crate::tokenizer::tekken::TekkenTokenizer,
@@ -549,7 +557,8 @@ impl GgufTokenizer {
         ))
     }
 
-    /// The ids that end generation when no `generation_config.json` names them.
+    /// These are the ids that end generation where no `generation_config.json`
+    /// names them.
     pub(crate) fn stop_ids(&self) -> Vec<u32> {
         stop_ids(
             &self.tokens,
@@ -792,11 +801,11 @@ fn bundle_of_with_template(
     TokenizerBundle::from_parts_for(parts, None, notes, protocol)
 }
 
-/// The first GGUF file of `dir`, by name, whose header carries a vocabulary and a chat template (or
-/// whose architecture has a spec template to stand in for it):
-/// the file a start builds its tokenizer from when no `tokenizer.json` sits beside the weights.
-/// A draft model's file without a template is skipped; later shards of a split model hold no
-/// tokenizer keys and are never first. `None` when no file qualifies.
+/// The first GGUF file of `dir`, by name, that has a vocabulary and a chat template in its header.
+/// A spec template of the file's architecture stands in for a missing chat template. Without a
+/// `tokenizer.json` beside the weights, a start builds its tokenizer from this file. A draft
+/// model's file without a template is skipped. Later shards of a split model hold no tokenizer keys
+/// and are never first. The result is `None` where no file qualifies.
 pub(crate) fn vocabulary_gguf(dir: &Path) -> Result<Option<std::path::PathBuf>, EngError> {
     // A path to one weights file is its own candidate.
     if crate::family::gguf_select::is_gguf_file(dir) {
@@ -827,7 +836,7 @@ pub(crate) fn vocabulary_gguf(dir: &Path) -> Result<Option<std::path::PathBuf>, 
 }
 
 /// Whether the GGUF at `path` carries a vocabulary and a chat template (or an architecture whose
-/// spec names one); an unreadable file does not.
+/// spec names one). An unreadable file does not.
 fn has_vocabulary(path: &Path) -> bool {
     let Ok(header) = crate::weights::shared_header(path, HEADER_CAP_BYTES) else {
         return false;

@@ -1,16 +1,19 @@
-//! Spell-check reporting of prompt text, backed by `spellbook` (Hunspell `.aff`/`.dic`
-//! dictionaries). Off unless an engine's `spell_check` configuration key names a `.dic` file;
-//! then `POST /v1/spell-check` reports the suspected misspellings of a text, or of the USER-role
-//! content of chat messages, each with the dictionary's nearest words. The engine never changes a
+//! This module provides spell-check reporting of prompt text, backed by `spellbook` (Hunspell
+//! `.aff`/`.dic` dictionaries). The reporting is off without an engine's `spell_check`
+//! configuration key that names a `.dic` file. With such a key, `POST /v1/spell-check` reports
+//! the suspected misspellings of a text, or of the USER-role content of chat messages. Each
+//! suspected misspelling carries the dictionary's nearest words. The engine never changes a
 //! prompt: what a client sends is what the chat template renders and the tokenizer encodes.
-//! Whether to apply a suggestion is the client's decision, made where the user is: a composer or
-//! harness that shows the list, or asks the model for a context-aware fix. The request log keeps
-//! no prompt text, so the route is the only place a client learns what was flagged.
+//! Whether to apply a suggestion is the client's decision, made where the user is. The user is in
+//! a composer or harness that shows the list, or asks the model for a context-aware fix. The
+//! request log keeps no prompt text, so the route is the only place a client learns what was
+//! flagged.
 //!
 //! # Policy
 //!
 //! The policy is deliberately narrow, because a false alarm wastes the user's attention and a
-//! wrong suggestion can mislead them. A letter run is reported only when it
+//! wrong suggestion can mislead them. A letter run is reported only under all of these
+//! conditions:
 //!
 //! - has at least [`MIN_WORD_LEN`] letters and at most [`MAX_WORD_LEN`] characters,
 //! - is lowercase or has one leading capital (acronyms, ALL CAPS and CamelCase are never
@@ -19,7 +22,7 @@
 //!   glued to `_`, `-` or digits are never reported),
 //! - lies outside code and outside any token holding a path, a domain, a file name or a URL (see
 //!   [`non_prose_ranges`]),
-//! - is not an elision or a name with a one-letter prefix (`O'Brien`, `l'addition`), and
+//! - is not an elision or a name with a one-letter prefix (`O'Brien`, `l'addition`),
 //! - is unknown to the dictionary, both as written and without a trailing possessive.
 //!
 //! A dictionary cannot tell a typo from a domain term it does not know: with `en_US`, `numpy` is
@@ -30,36 +33,37 @@
 //!
 //! Every request is served under one [`ScanLimits`]: at most [`DEFAULT_MAX_ISSUES`] issues, at
 //! most [`DEFAULT_MAX_BYTES`] bytes of text examined, and at most [`DEFAULT_MAX_SEARCHES`]
-//! suggestion searches, shared across every message of the request. A suggestion search costs
-//! milliseconds per unknown word, so an unbounded list on a long prompt runs for seconds. When a
-//! bound is reached the scan stops and the report says which bound it was. Suggestions are
-//! memoized for the duration of one request, so a word that repeats costs one search; nothing is
-//! kept between requests.
+//! suggestion searches. The bounds are shared across every message of the request. A suggestion
+//! search costs milliseconds per unknown word, so an unbounded list on a long prompt runs for
+//! seconds. After a bound is reached, the scan stops and the report says which bound it was.
+//! Suggestions are memoized for the duration of one request, so a word that repeats costs one
+//! search. Nothing is kept between requests.
 //!
 //! # Ownership
 //!
-//! A dictionary is immutable and shared: every engine whose word list has the same file name and
-//! the same bytes reads one instance, held by the engines that name it and released when the
-//! last of them goes. The registry keeps only weak references, so it never owns a dictionary no
-//! engine holds. The bytes are host memory of the server process, outside the device and host
-//! admission ledgers: a word list is neither a device allocation nor an engine load window.
+//! A dictionary is immutable and shared. Every engine whose word list has the same file name and
+//! the same bytes reads one instance. The engines that name it hold that instance. After the
+//! last of them goes, the instance is released. The registry keeps only weak references, so it
+//! never owns a dictionary no engine holds. The bytes are host memory of the server process,
+//! outside the device and host admission ledgers. A word list is neither a device allocation nor
+//! an engine load window.
 //!
 //! # Word lists
 //!
 //! A language dictionary does not know a deployment's names: with `en_US`, `fifi`, `gguf` and
 //! `prefill` are reported beside `recieve`. An engine's `spell_check_terms` names word lists that
-//! are layered onto its dictionary before anything is checked: every line of every list becomes a
+//! are layered onto its dictionary before anything is checked. Every line of every list becomes a
 //! word the dictionary knows, so a word the report never carries. A line is one run of
 //! [`MIN_WORD_LEN`] to [`MAX_WORD_LEN`] lowercase letters, and the loader refuses anything else,
-//! naming the file and the line: a term the policy could never report (`exl3`, `.gguf`,
-//! `PyTorch`) or a flag that means something else to another dictionary is a mistake an operator
-//! wants to hear about, not a word they believe is covered. The shipped lists are in
-//! `engine/dictionaries/`, with the rule for a new line in the README beside them.
+//! naming the file and the line. A term the policy could never report (`exl3`, `.gguf`,
+//! `PyTorch`) or a flag that means something else to another dictionary is a mistake. An operator
+//! wants to hear about that mistake rather than believe the word is covered. The shipped lists
+//! are in `engine/dictionaries/`, with the rule for a new line in the README beside them.
 //!
 //! # Encodings
 //!
 //! The `.aff` `SET` line names the encoding of both files. UTF-8 and Latin-1 are supported, in
-//! whatever spelling and case the `SET` line uses; any other declared encoding is refused with a
+//! whatever spelling and case the `SET` line uses. Any other declared encoding is refused with a
 //! diagnostic that names it, because the bytes cannot be read as the dictionary intends. Without
 //! a `SET` line, valid UTF-8 is read as UTF-8 and anything else as Latin-1, the historical
 //! default.
@@ -71,13 +75,14 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-/// The shortest letter run reported. Three letters covers the most common English typos (`teh`,
-/// `adn`, `hte`) at the cost of flagging short domain terms a dictionary does not know: on
-/// technical prose most of the added reports are abbreviations such as `env`, `ctx` or `tok`. The
-/// shipped word lists carry those a prompt to this engine meets.
+/// This is the length of the shortest letter run reported. Three letters covers the most common
+/// English typos (`teh`, `adn`, `hte`) at the cost of flagging short domain terms a dictionary
+/// does not know. On technical prose most of the added reports are abbreviations such as `env`,
+/// `ctx` or `tok`. The shipped word lists carry those a prompt to this engine meets.
 pub const MIN_WORD_LEN: usize = 3;
-/// The longest run reported, in characters. A longer run is an identifier, a hash or a base64
-/// blob, not a word, and reporting it would let one issue carry an unbounded amount of text.
+/// This is the length, in characters, of the longest run reported. A longer run is an
+/// identifier, a hash or a base64 blob, not a word. Reporting a longer run would let one
+/// issue carry an unbounded amount of text.
 pub const MAX_WORD_LEN: usize = 64;
 /// The nearest words reported per issue.
 pub const MAX_SUGGESTIONS: usize = 3;
@@ -92,7 +97,8 @@ pub const DEFAULT_MAX_SEARCHES: usize = 32;
 /// One suspected misspelling: a letter run the dictionary does not know.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SpellingIssue {
-    /// The position of the message whose content holds the word; `None` for a bare text.
+    /// This field holds the position of the message whose content holds the word. The
+    /// value is `None` for a bare text.
     pub index: Option<usize>,
     /// Byte offset of the run's first byte in the text it was found in.
     pub start: usize,
@@ -100,8 +106,9 @@ pub struct SpellingIssue {
     pub end: usize,
     /// The run as written.
     pub word: String,
-    /// The dictionary's nearest words, best first; empty when none is near, when the request's
-    /// search budget is spent, or when the caller asked for detection only.
+    /// This field holds the dictionary's nearest words, best first. The field is empty because
+    /// no word is near, the request's search budget is spent, or the caller asked for
+    /// detection only.
     pub suggestions: Vec<String>,
 }
 
@@ -142,7 +149,8 @@ impl ScanLimits {
 pub struct ScanReport {
     /// The issues, in the order the text was scanned.
     pub issues: Vec<SpellingIssue>,
-    /// The bound that stopped the scan, if one did.
+    /// This field holds the bound that stopped the scan, for a scan stopped by
+    /// a bound.
     pub truncation: Option<Truncation>,
     /// The suggestion searches the request paid for.
     pub searches: usize,
@@ -167,15 +175,16 @@ pub const SHIPPED_WORD_LISTS: [(&str, &str); 3] = [
     ),
 ];
 
-/// Which word lists an engine layers onto its `spell_check` dictionary. An engine whose entry
-/// omits `spell_check_terms` gets the shipped lists; an explicit list, empty or not, is read
-/// from its files.
+/// This enum determines which word lists an engine layers onto its `spell_check` dictionary.
+/// An engine whose entry omits `spell_check_terms` gets the shipped lists. An explicit list,
+/// empty or not, is read from its files.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum WordLists {
     /// The lists the engine ships, in [`SHIPPED_WORD_LISTS`] order.
     #[default]
     Shipped,
-    /// The configured files, in the configured order; empty layers nothing.
+    /// This variant holds the configured files, in the configured order. An
+    /// empty list layers nothing.
     Files(Vec<PathBuf>),
 }
 
@@ -202,9 +211,10 @@ impl WordLists {
     }
 }
 
-/// Why a dictionary, or one of its word lists, could not be loaded. The engine starts and
-/// serves without the spell check; the reason reaches two readers: `reason` carries file names
-/// but no host path, for `GET /v1/system`; `detail` carries the paths, for the operator's stderr.
+/// This struct holds the reason a dictionary, or one of its word lists, could not be loaded. The
+/// engine starts and serves without the spell check. The reason reaches two readers: `reason`
+/// carries file names but no host path, for `GET /v1/system`, and `detail` carries the paths, for
+/// the operator's stderr.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadError {
     /// The failure as a client may read it: file names, never directories.
@@ -238,20 +248,21 @@ pub struct SpellChecker {
     /// The file name of the word list, the identifier a client sees. The directory it sits in is
     /// the operator's business and never leaves the process.
     name: String,
-    /// The file names of the word lists layered onto the dictionary, in the order they were read;
-    /// a client sees these as it sees `name`, never the directories.
+    /// This field holds the file names of the word lists layered onto the dictionary, in the
+    /// order they were read. A client sees these as it sees `name`, never the directories.
     word_lists: Vec<String>,
-    /// SHA-256 of the `.dic` bytes, then the `.aff` bytes, then the bytes of every word list in
-    /// order, so a client can record which words produced the suggestions it acted on.
+    /// This field holds the SHA-256 of the `.dic` bytes, then the `.aff` bytes, then the bytes
+    /// of every word list in order. Therefore a client can record which words produced the
+    /// suggestions it acted on.
     sha256: [u8; 32],
 }
 
 impl SpellChecker {
-    /// Loads the Hunspell word list at `dic`. The `.aff` rules beside it (same stem) apply when
-    /// present; without them the file is a bare word list. Every term of every word list in
+    /// Loads the Hunspell word list at `dic`. Existing `.aff` rules beside it (same stem)
+    /// apply. Without them the file is a bare word list. Every term of every word list in
     /// `word_lists` is then added to the dictionary (see [`add_terms`]). An unreadable file, an
     /// unsupported encoding, a malformed dictionary or a line that is not a term is a load
-    /// failure that names the file and the reason.
+    /// failure. The failure names the file and the reason.
     pub fn load(dic: &Path, word_lists: &WordLists) -> Result<Self, LoadError> {
         let words = std::fs::read(dic).map_err(|error| {
             LoadError::of_file(
@@ -336,8 +347,8 @@ impl SpellChecker {
         &self.name
     }
 
-    /// The file names of the word lists layered onto the dictionary, in load order; empty when
-    /// the engine asked for none.
+    /// Returns the file names of the word lists layered onto the dictionary, in load order.
+    /// The result is empty for an engine that asked for none.
     pub fn word_lists(&self) -> &[String] {
         &self.word_lists
     }
@@ -381,10 +392,10 @@ type Registry = HashMap<RegistryKey, Weak<SpellChecker>>;
 
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 
-/// The shared dictionary for `dic` with `word_lists` layered onto it: the instance this process
-/// already holds for the same dictionary, word lists and file names, or a new one. Loading reads
-/// the files; sharing is decided by content, so an engine that names the shipped lists and one
-/// that names the same files share one instance.
+/// Returns the shared dictionary for `dic` with `word_lists` layered onto it. The result is the
+/// instance this process already holds for the same dictionary, word lists and file names, or a
+/// new one. Loading reads the files. Sharing is decided by content, so an engine that names the
+/// shipped lists and one that names the same files share one instance.
 pub fn shared(dic: &Path, word_lists: &WordLists) -> Result<Arc<SpellChecker>, LoadError> {
     let loaded = Arc::new(SpellChecker::load(dic, word_lists)?);
     let key = (loaded.name().to_string(), loaded.sha256());
@@ -417,11 +428,11 @@ fn read_word_list(path: &Path) -> Result<Vec<u8>, LoadError> {
 }
 
 /// Adds every term of `text`, the contents of the word list `label` names, to `dictionary`. A
-/// term is one run of [`MIN_WORD_LEN`] to [`MAX_WORD_LEN`] lowercase letters; a blank line is
+/// term is one run of [`MIN_WORD_LEN`] to [`MAX_WORD_LEN`] lowercase letters. A blank line is
 /// skipped and any other line is refused, naming the list and the line. The policy could never
-/// report what a refused line describes, and the operator needs to hear that rather than believe
-/// the word is covered. A term carries no flag: the letters after a slash mean different things
-/// to different dictionaries, and the run the policy reports has no slash anyway.
+/// report what a refused line describes. The operator needs to hear that rather than believe the
+/// word is covered. A term carries no flag. The letters after a slash mean different things to
+/// different dictionaries, and the run the policy reports has no slash anyway.
 fn add_terms(dictionary: &mut Dictionary, text: &str, label: &str) -> Result<(), LoadError> {
     for (index, line) in text.lines().enumerate() {
         let term = line.trim();
@@ -480,8 +491,9 @@ enum Encoding {
     Latin1,
 }
 
-/// The encoding the `.aff` `SET` line declares, or `None` when it declares none. An encoding
-/// this module cannot read is refused here as the reason; the caller names the file.
+/// Returns the encoding the `.aff` `SET` line declares, or `None` for a line that declares
+/// none. An encoding this module cannot read is refused here as the reason. The caller names
+/// the file.
 fn declared_encoding(affix: &[u8]) -> Result<Option<Encoding>, String> {
     for line in affix.split(|byte| *byte == b'\n') {
         let Some(rest) = line.strip_prefix(b"SET ") else {
@@ -527,8 +539,8 @@ fn decode(bytes: &[u8], encoding: Encoding, path: &Path) -> Result<String, LoadE
     }
 }
 
-/// One request's scan: the bounds it is served under, the suggestion budget it has left, the
-/// words it already searched, and what it has found so far.
+/// This struct is one request's scan. It holds the bounds it is served under, the suggestion
+/// budget it has left, the words it already searched, what it has found so far.
 pub struct Scanner<'a> {
     checker: &'a SpellChecker,
     limits: ScanLimits,
@@ -541,7 +553,8 @@ pub struct Scanner<'a> {
 }
 
 impl Scanner<'_> {
-    /// True once a bound has stopped the scan; further text is not examined.
+    /// The result is true once a bound has stopped the scan. Further text is
+    /// not examined.
     pub fn is_truncated(&self) -> bool {
         self.truncation.is_some()
     }
@@ -602,9 +615,9 @@ impl Scanner<'_> {
         self.consumed = consumed;
     }
 
-    /// The nearest words of `candidate`, searched at most once per request per stem. A request
-    /// that asked for detection only, or whose budget is spent, gets none; a stem already
-    /// searched keeps its result, and each run gets it with its own suffix.
+    /// Returns the nearest words of `candidate`, searched at most once per request per stem. A
+    /// request that asked for detection only, or whose budget is spent, gets none. A stem
+    /// already searched keeps its result, and each run gets it with its own suffix.
     fn suggestions_for(&mut self, candidate: &Candidate<'_>) -> Vec<String> {
         if !self.with_suggestions {
             return Vec::new();
@@ -638,7 +651,8 @@ impl Scanner<'_> {
 }
 
 impl SpellChecker {
-    /// True when the dictionary knows the run as written or without its trailing possessive.
+    /// The result is true for a run that the dictionary knows as written or without its
+    /// trailing possessive.
     fn knows(&self, candidate: &Candidate<'_>) -> bool {
         self.dictionary.check(&candidate.lookup_word)
             || (candidate.lookup_stem != candidate.lookup_word
@@ -652,12 +666,14 @@ struct Candidate<'a> {
     lookup_word: String,
     /// The run without a trailing possessive, with a straight apostrophe.
     lookup_stem: String,
-    /// The possessive suffix to put back on a suggestion, empty when the run has none.
+    /// This field holds the possessive suffix to put back on a suggestion. The field
+    /// is empty for a run that has none.
     suffix: &'a str,
 }
 
 impl<'a> Candidate<'a> {
-    /// The run `word`, between `before` and `after`, when the policy admits it.
+    /// Returns a candidate for the run `word` that the policy admits, between
+    /// `before` and `after`.
     fn new(word: &'a str, before: Option<char>, after: Option<char>) -> Option<Self> {
         if !opens(before) || !closes(after) {
             return None;
@@ -711,12 +727,13 @@ fn straight_apostrophes(word: &str) -> String {
     }
 }
 
-/// The byte ranges of `text` that are never prose: fenced code blocks (three or more backticks),
-/// inline code spans (one or two backticks), and whitespace-delimited tokens holding a path, a
-/// domain, a file name or a URL: a `.`, `/` or `\` followed by more token text (`name.ext`,
-/// `host.tld`, `a/b`, `https://x.y/z`). A sentence-final period is not a separator: `wrold.` is a
-/// word, `wrold.rs` is a file. An unclosed fence or span runs to the end of the text, as a
-/// renderer would show it. Sorted and non-overlapping.
+/// The non-prose byte ranges of `text` are fenced code blocks, inline code spans, and
+/// whitespace-delimited tokens holding a path, domain, file name or URL. Such a token has a `.`,
+/// `/` or `\` followed by more token text (`name.ext`, `host.tld`, `a/b`, `https://x.y/z`). A
+/// fence is a run of three or more backticks, and an inline code span has one or two backticks.
+/// A sentence-final period is not a separator: `wrold.` is a word, `wrold.rs` is a file. An
+/// unclosed fence or span runs to the end of the text, as a renderer would show it. The ranges
+/// are sorted and non-overlapping.
 fn non_prose_ranges(text: &str) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let (mut fence, mut inline) = (None, None);
@@ -821,7 +838,7 @@ fn word_runs(text: &str) -> impl Iterator<Item = (usize, &str, Option<char>, Opt
 }
 
 /// A run may start at the text start, after whitespace, or after an opening quote, bracket or
-/// Markdown emphasis; the segment after a `.`, `/` or `_` never is.
+/// Markdown emphasis. The segment after a `.`, `/` or `_` never starts a run.
 fn opens(before: Option<char>) -> bool {
     match before {
         None | Some('"') | Some('\'') | Some('(') | Some('[') | Some('“') | Some('‘')
@@ -831,7 +848,7 @@ fn opens(before: Option<char>) -> bool {
 }
 
 /// A run may end at the text end, before whitespace, or before closing punctuation, `.` and `,`
-/// included: a sentence-final typo is a typo, and so is the stem before a `.` in `name.ext`. Runs
+/// included. A sentence-final typo is a typo, and so is the stem before a `.` in `name.ext`. Runs
 /// glued to `_`, `-` or a digit are parts of identifiers and paths, not words.
 fn closes(after: Option<char>) -> bool {
     match after {

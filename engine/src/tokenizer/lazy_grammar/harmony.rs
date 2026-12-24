@@ -2,7 +2,7 @@
 //!
 //! Muse Glimmer emits recipient-tagged assistant messages (`to=self`, `to=commentary`,
 //! `to=<tool>`, `to=user`) with `<|eom|>`/`<|eot|>` ends and ATEM function calls. The shared
-//! lazy grammar handles delimiter/section framing; this module adds the recipient framing
+//! lazy grammar handles delimiter/section framing. This module adds the recipient framing
 //! around the same `JsonEngineState` and schema compiler.
 
 use super::*;

@@ -3,18 +3,19 @@
 //!
 //! A corpus directory holds `manifest.json` and `documents.jsonl`. Every document carries its
 //! domain, language, split, source, license and text. The manifest carries the corpus id and
-//! version, the split policy, the decontamination policy, per-domain counts and byte totals,
-//! and a digest over every document record. `verify` recomputes all of it and fails closed.
+//! version, the split and decontamination policies, per-domain counts and byte totals, and a
+//! digest over every document record. `verify` recomputes all of it and fails closed.
 //!
-//! Decontamination follows the pretraining-validation convention: a document is contaminated
-//! when more than a threshold of its distinct 13-token shingles appear in a document of another
-//! split (or in an external corpus). Shingles are taken over lowercase whitespace-separated
-//! tokens of the normalized text. That is a deterministic proxy for tokenizer-specific token
-//! shingles: it needs no tokenizer, so one corpus can be decontaminated against another before
-//! any model is chosen, and the method is recorded in the manifest.
+//! Decontamination follows the pretraining-validation convention. A document is contaminated
+//! under one condition. More than a threshold of its distinct 13-token shingles appear in a
+//! document of another split (or in an external corpus). Shingles are taken over lowercase
+//! whitespace-separated tokens of the normalized text. That is a deterministic proxy for
+//! tokenizer-specific token shingles. It needs no tokenizer, so one corpus can be
+//! decontaminated against another before any model is chosen, and the method is recorded in the
+//! manifest.
 //!
 //! The check is exact set containment, not an approximation. It is intended for corpora of
-//! hundreds to a few thousand documents; a web-scale corpus needs a MinHash index and is out of
+//! hundreds to a few thousand documents. A web-scale corpus needs a MinHash index and is out of
 //! scope for this module.
 
 use std::collections::{HashMap, HashSet};
@@ -36,8 +37,8 @@ const DIGEST_TAG: &[u8] = b"fifi-eval-corpus-documents-v1";
 /// One document of a corpus.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DocumentRecord {
-    /// Stable id, unique inside the corpus and stable across corpus versions when the document
-    /// is unchanged.
+    /// This is a stable id, unique inside the corpus. The id is stable across corpus versions
+    /// for an unchanged document.
     pub id: String,
     pub domain: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,7 +49,8 @@ pub struct DocumentRecord {
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license: Option<String>,
-    /// The document's own date when known (publication or commit date), ISO 8601.
+    /// This field holds the document's own date (publication or commit date) in
+    /// ISO 8601, for a date that is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,7 +142,7 @@ pub struct CorpusManifest {
     pub documents_digest: String,
 }
 
-/// The result of verifying a corpus directory.
+/// The result of a check of a corpus directory.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CorpusVerification {
     pub corpus_id: String,

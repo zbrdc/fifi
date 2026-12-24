@@ -1,11 +1,11 @@
 //! Per-domain scorecards and quality/performance/memory/energy Pareto frontiers.
 //!
-//! A scorecard is the equal-weight domain summary of one run, labelled with the run identity.
-//! A Pareto point adds serving cost to quality: bpb (lower is better), tokens per second
-//! (higher is better), peak VRAM bytes (lower is better) and energy per token (lower is better).
-//! The frontier keeps every point that no other point dominates on the objectives both report.
-//! A point with a missing objective is kept apart from the frontier and counted, never silently
-//! treated as good or bad on the missing axis.
+//! A scorecard is the equal-weight domain summary of one run, labelled with the run identity. A
+//! Pareto point adds serving cost to quality: bpb, tokens per second, peak VRAM bytes and energy
+//! per token. Lower is better for bpb, peak VRAM bytes and energy per token, and higher is
+//! better for tokens per second. The frontier keeps every point that no other point dominates on
+//! the objectives both report. A point with a missing objective is kept apart from the frontier
+//! and counted, never silently treated as good or bad on the missing axis.
 
 use serde::{Deserialize, Serialize};
 
@@ -90,15 +90,15 @@ impl Scorecard {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ParetoPoint {
     pub label: String,
-    /// Bits per byte; lower is better.
+    /// This field holds bits per byte. Lower is better.
     pub quality_bpb: f64,
-    /// Scored tokens per second; higher is better.
+    /// This field holds scored tokens per second. Higher is better.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tokens_per_second: Option<f64>,
-    /// Peak device memory in bytes; lower is better.
+    /// This field holds peak device memory in bytes. Lower is better.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peak_memory_bytes: Option<u64>,
-    /// Joules per scored token; lower is better.
+    /// This field holds Joules per scored token. Lower is better.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub energy_joules_per_token: Option<f64>,
 }
@@ -114,9 +114,9 @@ pub struct ParetoResult {
 
 /// Returns the indices of the points that no other fully-specified point dominates.
 ///
-/// A point dominates another when it is at least as good on every shared objective and strictly
-/// better on at least one. Points with a missing objective are ineligible: comparing them on the
-/// remaining axes would invent a ranking on the missing axis.
+/// A point dominates another under this condition: it is at least as good on every shared
+/// objective and strictly better on at least one. Points with a missing objective are
+/// ineligible: comparing them on the remaining axes would invent a ranking on the missing axis.
 pub fn pareto_frontier(points: &[ParetoPoint]) -> ParetoResult {
     let complete = |point: &ParetoPoint| {
         point.tokens_per_second.is_some()
@@ -181,8 +181,9 @@ pub struct GpuSample {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GpuTelemetrySummary {
     pub energy_scope: EnergyScope,
-    /// Trapezoidal integral of GPU board power over the sampling window, in Joules.
-    /// `None` when fewer than two monotonic samples with positive elapsed duration were captured.
+    /// This is the trapezoidal integral of GPU board power over the sampling window, in Joules.
+    /// The value is `None` for fewer than two captured monotonic samples with positive elapsed
+    /// duration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub energy_joules: Option<f64>,
     /// GPU-only Joules divided by scored tokens.
@@ -344,17 +345,17 @@ pub struct RunPerformance {
     pub run_id: String,
     pub scored_tokens: u64,
     pub wall_seconds: f64,
-    /// Full-corpus scored tokens per second; `None` when the run resumed prior partial documents
-    /// or had zero elapsed duration.
+    /// This field holds full-corpus scored tokens per second. The value is `None` for a run that
+    /// resumed prior partial documents or had zero elapsed duration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scored_tokens_per_second: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_latency: Option<LatencySummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_telemetry: Option<GpuTelemetrySummary>,
-    /// True when the run resumed partial prior documents; resumed runs omit throughput and
-    /// energy-per-token from Pareto points so partial wall time is never misrepresented as
-    /// full-corpus performance.
+    /// This is true for a run that resumed partial prior documents. Resumed runs omit
+    /// throughput and energy-per-token from Pareto points, so partial wall time is never
+    /// misrepresented as full-corpus performance.
     #[serde(default)]
     pub resumed: bool,
 }

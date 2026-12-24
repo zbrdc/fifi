@@ -1,8 +1,8 @@
 //! Deterministic corpus sharding for resumable evaluation.
 //!
 //! Sorting before sharding makes the partition depend only on the corpus and the
-//! selection filters, so independently admitted jobs reproduce the same shards on
-//! any device.
+//! selection filters. Therefore, independently admitted jobs reproduce the same
+//! shards on any device.
 
 use super::corpus::DocumentRecord;
 use super::provenance::ShardRef;

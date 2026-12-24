@@ -21,7 +21,7 @@ pub struct OutputDelta {
 /// One committed publication of `Executor::decode`.
 ///
 /// `text` is the incremental detokenized text of `tokens`. It still contains any
-/// stop string. When `finish` is `Some`, `text` also carries the decoder tail.
+/// stop string. With `finish` as `Some`, `text` also carries the decoder tail.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodeBatch {
     pub tokens: Vec<u32>,
@@ -55,9 +55,9 @@ impl OutputAssembler {
 
     /// Matches stop strings on one batch of decoded text.
     ///
-    /// `decode` already checked EOS, the output limit, and the context limit.
-    /// A stop match wins over `batch.finish`, except that `Cancelled` keeps its
-    /// reason. When `batch.finish` is `Some`, the delta releases every held byte.
+    /// `decode` already checked EOS, the output limit, and the context limit. A
+    /// stop match wins over `batch.finish`, except that `Cancelled` keeps its
+    /// reason. With `batch.finish` as `Some`, the delta releases every held byte.
     /// A call after the end returns an empty delta with the final reason.
     pub fn push_batch(&mut self, batch: &DecodeBatch) -> Result<OutputDelta, EngError> {
         if let Some(done) = self.finished {

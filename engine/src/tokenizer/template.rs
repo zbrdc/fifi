@@ -12,7 +12,7 @@ use minijinja::{Error, ErrorKind, Value};
 const MID_SYSTEM_MARKER: &str = "[system] ";
 
 /// Private-use characters that bracket message data the bundle must encode as ordinary text
-/// (see `HistoryPolicy::data_ordinary`). They never appear in a template or in marked data;
+/// (see `HistoryPolicy::data_ordinary`). They never appear in a template or in marked data.
 /// `TokenizerBundle::render_prompt` strips them from the string it returns.
 pub(super) const DATA_OPEN: char = '\u{E000}';
 pub(super) const DATA_CLOSE: char = '\u{E001}';
@@ -46,7 +46,8 @@ impl OrdinaryData {
         self.present.iter().all(|present| !present)
     }
 
-    /// Whether `text` contains any added-token text; false when nothing is armed.
+    /// This states whether `text` contains any added-token text. The result is
+    /// false where nothing is armed.
     pub(super) fn contains(&self, text: &str) -> bool {
         !self.present.is_empty()
             && text.bytes().enumerate().any(|(index, byte)| {
@@ -57,8 +58,8 @@ impl OrdinaryData {
             })
     }
 
-    /// `text` wrapped in [`DATA_OPEN`]..[`DATA_CLOSE`] when it contains an added token and
-    /// carries no marker itself; otherwise a copy of `text`.
+    /// This is `text` wrapped in [`DATA_OPEN`]..[`DATA_CLOSE`] where it contains an added
+    /// token and carries no marker itself, and otherwise a copy of `text`.
     fn wrapped(&self, text: &str) -> String {
         if text.contains(DATA_OPEN) || text.contains(DATA_CLOSE) || !self.contains(text) {
             text.to_owned()
@@ -68,7 +69,7 @@ impl OrdinaryData {
     }
 }
 
-/// Escapes user/tool ChatML delimiters for ChatML protocols; other protocols keep their templates.
+/// Escapes user/tool ChatML delimiters for ChatML protocols. Other protocols keep their templates.
 pub struct ChatTemplate {
     env: minijinja::Environment<'static>,
     pub(super) protocol: ChatProtocol,
@@ -78,24 +79,23 @@ pub struct ChatTemplate {
     pub(super) demote_mid_system: bool,
     /// `ENGINESRV_THINK_REPLAY`: resent assistant reasoning reaches the
     /// template (the strip below stays off) and the template's own keep/drop
-    /// rule decides which turns replay it. On by default ONLY for the
-    /// pinned Qwen3.6 template bytes (the one template with an A/B);
+    /// rule decides which turns replay it. On by default ONLY for the pinned
+    /// Qwen3.6 template bytes (the one template with an A/B).
     /// `ENGINESRV_THINK_REPLAY=0` rolls back to the pre-feature bytes.
     pub(super) think_replay: bool,
     /// `ENGINESRV_NOTICE_TOOLWRAP`: demoted notices that follow an assistant
-    /// row render in the template's tool-response shape so its
-    /// last_query_index scan keeps the tool loop's think blocks. Requires
-    /// think replay. On by default with it; `=0` rolls back to plain
-    /// demoted notices.
+    /// row render in the template's tool-response shape so its last_query_index
+    /// scan keeps the tool loop's think blocks. Requires think replay. On by
+    /// default with it. `=0` rolls back to plain demoted notices.
     pub(super) notice_toolwrap: bool,
-    /// The added-token texts of the loaded tokenizer when the protocol's data is ordinary
-    /// (`HistoryPolicy::data_ordinary`); empty otherwise. A render wraps data that contains
-    /// one of them in [`DATA_OPEN`]..[`DATA_CLOSE`].
+    /// The added-token texts of the loaded tokenizer for a protocol whose data is ordinary
+    /// (`HistoryPolicy::data_ordinary`), and empty otherwise. A render wraps data that
+    /// contains one of them in [`DATA_OPEN`]..[`DATA_CLOSE`].
     ordinary_data: OrdinaryData,
 }
 
 /// The instructions one render of a chat template may execute. A real template needs a few
-/// thousand per message; the bound ends a template that loops over huge ranges, which a GGUF
+/// thousand per message. The bound ends a template that loops over huge ranges, which a GGUF
 /// header can carry from any publisher.
 const RENDER_FUEL: u64 = 20_000_000;
 
@@ -190,8 +190,8 @@ impl ChatTemplate {
     }
 
     /// The messages with every data string that contains an added token wrapped in
-    /// [`DATA_OPEN`]..[`DATA_CLOSE`]; `None` when no message qualifies, so the common render
-    /// borrows its messages.
+    /// [`DATA_OPEN`]..[`DATA_CLOSE`]. The result is `None` where no message qualifies, so
+    /// the common render borrows its messages.
     fn marked_messages(&self, msgs: &[PromptMessage]) -> Option<Vec<PromptMessage>> {
         if self.ordinary_data.is_empty()
             || !msgs
@@ -224,12 +224,12 @@ impl ChatTemplate {
         source == include_str!("../../testdata/chat_template.jinja")
     }
 
-    /// Pure resolution of the replay flags so the coupling is testable
-    /// without touching process-global environment: replay needs an
-    /// ELIGIBLE template (the caller passes demotion AND the pinned-template
-    /// eligibility check), and the notice wrap rides on replay and never
-    /// enables it alone. Probe-passing but ineligible templates (Flash-Next
-    /// among them) stay off until each carries its own evidence.
+    /// Pure resolution of the replay flags so the coupling is testable without
+    /// touching process-global environment. Replay needs an ELIGIBLE template
+    /// (the caller passes demotion AND the pinned-template eligibility check).
+    /// The notice wrap rides on replay and never enables it alone.
+    /// Probe-passing but ineligible templates (Flash-Next among them) stay off
+    /// until each carries its own evidence.
     pub(super) fn resolve_replay_flags(
         demote_mid_system: bool,
         think_env: bool,
@@ -288,8 +288,8 @@ impl ChatTemplate {
     }
 
     /// Renders without a generation prompt, with each tool call also given in the OpenAI shape
-    /// (`function` holding `name` and `arguments`) that some templates read. For probing a
-    /// template's own markers; serving renders through [`Self::render`].
+    /// (`function` holding `name` and `arguments`) that some templates read. This render is
+    /// for probing a template's own markers. Serving renders through [`Self::render`].
     pub(crate) fn render_openai_calls(
         &self,
         msgs: &[PromptMessage],
@@ -299,7 +299,7 @@ impl ChatTemplate {
         self.render_inner(msgs, tools, thinking.into(), false, true)
     }
 
-    /// Load-time behavioral probe helper used by [`ChatProtocol::validate_loaded`] to verify
+    /// Load-time behavioral probe helper used by [`ChatProtocol::validate_loaded`] to check
     /// whether a model-controlled template ignores `enable_thinking`.
     pub(super) fn render_load_probe(
         &self,
@@ -390,17 +390,16 @@ fn normalize_newlines(source: &str) -> String {
     source.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// Two probe renders at load decide whether demoting a mid-list system
-/// message to a marked user turn fixes this template: [user, system, user]
-/// must be rejected by the template itself, and the demoted candidate
-/// [user, user, user] — with the marked row in place — must render
-/// successfully. Demotion is enabled only when the rewrite makes the
-/// rejected shape render, so templates rejecting the probe for an
-/// unrelated reason (a required leading system message, user/assistant
-/// alternation that skips system rows) reject the demoted candidate too
-/// and stay untouched. Known limit: a template that requires a leading
-/// system message and also rejects mid-list ones stays off — no pinned
-/// template does both.
+/// Two probe renders at load decide whether demoting a mid-list system message
+/// to a marked user turn fixes this template. The template itself must reject
+/// [user, system, user], and the demoted candidate [user, user, user], with the
+/// marked row in place, must render successfully. Demotion is enabled only
+/// where the rewrite makes the rejected shape render. Templates rejecting the
+/// probe for an unrelated reason (a required leading system message,
+/// user/assistant alternation that skips system rows) therefore reject the
+/// demoted candidate too. Such templates stay untouched. Known limit: a
+/// template that requires a leading system message and also rejects mid-list
+/// ones stays off — no pinned template does both.
 fn demotion_fixes_mid_system(env: &minijinja::Environment<'static>) -> bool {
     let demoted = format!("{MID_SYSTEM_MARKER}b");
     probe_raises(env, &[("user", "a"), ("system", "b"), ("user", "c")])

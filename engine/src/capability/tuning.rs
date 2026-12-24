@@ -1,12 +1,11 @@
-//! The one load-time tuner: a pure decider over candidate values a
-//! family supplies from its own qualified machinery. It names no family
-//! and does no resource arithmetic of its own: the family builds each
-//! decision's candidates with the deciders already on main (the
-//! settings, the tier plan, the prefill byte cost), the tuner picks,
-//! names the source of every value, applies explicit overrides and the
-//! all-off mode, and prints the plan beside the values the start
-//! actually uses. No start reads a plan value yet; a decision commit
-//! adopts one value at a time.
+//! This module is the one load-time tuner: a pure decider over candidate values
+//! a family supplies from its own qualified machinery. The tuner names no
+//! family and does no resource arithmetic of its own. The family builds each
+//! decision's candidates with the deciders already on main (the settings, the
+//! tier plan, the prefill byte cost). The tuner picks and names the source of
+//! every value. It applies explicit overrides and the all-off mode, and prints
+//! the plan beside the values the start actually uses. No start reads a plan
+//! value yet. A decision commit adopts one value at a time.
 
 /// Per-device facts of one accelerator card.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -15,7 +14,8 @@ pub(crate) struct DeviceFacts {
     pub(crate) vram_total_bytes: u64,
     pub(crate) sm_count: u32,
     pub(crate) compute_capability: (u32, u32),
-    /// PCIe link (generation, width); (0, 0) when sysfs does not say.
+    /// This field holds the PCIe link (generation, width). The value is (0, 0)
+    /// for a sysfs that does not say.
     pub(crate) pcie_link: (u32, u32),
 }
 
@@ -52,27 +52,27 @@ pub(crate) struct HardwareFacts {
     pub(crate) topology: MemoryTopology,
     pub(crate) cpu_threads: u32,
     pub(crate) cpu_isa: String,
-    /// A short random-read probe of the pack file, bytes per second at
-    /// queue depth 1 and 16; `None` until a decision needs the figure.
+    /// This field holds a short random-read probe of the pack file. The value
+    /// is bytes per second at queue depth 1 and 16, or `None` until a decision
+    /// needs the figure.
     pub(crate) drive: Option<(u64, u64)>,
 }
 
 impl HardwareFacts {
-    /// The PCIe link of a device from sysfs, given a validated PCI bus
-    /// id ("0000:01:00.0") and the sysfs root, so a test can inject one.
-    /// Generation comes from `max_link_speed` — a card idles at Gen1
-    /// (ASPM), so the current speed understates the link; width is the
-    /// current width. An unreadable sysfs is (0, 0), a fact like any
-    /// other.
+    /// Returns the PCIe link of a device from sysfs. The function takes a
+    /// validated PCI bus id ("0000:01:00.0") and the sysfs root, so a test can
+    /// inject one. Generation comes from `max_link_speed` — a card idles at
+    /// Gen1 (ASPM), so the current speed understates the link. Width is the
+    /// current width. An unreadable sysfs is (0, 0), a fact like any other.
     pub(crate) fn pcie_link_of(bus_id: &str, sysfs_root: &std::path::Path) -> (u32, u32) {
         super::probe::pcie_max_link_of(bus_id, sysfs_root)
     }
 
-    /// A bounded random-read probe of one file: bytes per second at
-    /// queue depth 1 and 16. Bounded in bytes per depth (`byte_cap`) and
-    /// wall time (`budget_seconds`); zero when the file cannot be opened
-    /// or is smaller than one read. Test-only for now: the ring decision
-    /// will move it to the load path with the cache-bypass and thread
+    /// Returns a bounded random-read probe of one file: bytes per second at
+    /// queue depth 1 and 16. The bounds are bytes per depth (`byte_cap`) and
+    /// wall time (`budget_seconds`). The result is zero for a file that cannot
+    /// be opened or is smaller than one read. Test-only for now: the ring
+    /// decision will move it to the load path with the cache-bypass and thread
     /// caps that a start needs.
     #[cfg(test)]
     pub(crate) fn drive_probe(
@@ -143,18 +143,19 @@ impl HardwareFacts {
 )]
 pub(crate) const SPLIT_TUNED_SM_COUNT: u32 = 82;
 
-/// The kernels' ceiling on the splits of one attention launch.
+/// The kernels' ceiling on the splits of one attention kernel invocation.
 #[cfg_attr(
     not(feature = "native-cuda"),
     allow(dead_code, reason = "only the CUDA starts size their attention splits")
 )]
 pub(crate) const SPLIT_CEILING: usize = 128;
 
-/// The splits of a decode attention launch on a device of `sm_count` multiprocessors, from the
-/// count `tuned` on the 82-SM card: the blocks each multiprocessor runs stay what the tuning
-/// measured, so a smaller card does not over-split into partial rows it must combine and a larger
-/// one fills its multiprocessors. The tuned card keeps its count exactly. A device that reports
-/// no count keeps the tuned one. Never below one nor above [`SPLIT_CEILING`].
+/// Returns the splits of a decode attention kernel invocation on a device of `sm_count`
+/// multiprocessors, from the count `tuned` on the 82-SM card. The blocks each multiprocessor runs
+/// stay what the tuning measured, so a smaller card does not over-split into partial rows it must
+/// combine. A larger card therefore fills its multiprocessors. The tuned card keeps its count
+/// exactly. A device that reports no count keeps the tuned one. The result is never below one nor
+/// above [`SPLIT_CEILING`].
 #[cfg_attr(
     not(feature = "native-cuda"),
     allow(dead_code, reason = "only the CUDA starts size their attention splits")
@@ -169,8 +170,9 @@ pub(crate) fn attention_splits(tuned: usize, sm_count: u32) -> usize {
         .clamp(1, SPLIT_CEILING)
 }
 
-/// The default target blocks across query heads when scaling decode attention splits by head
-/// count (e.g. 8 heads x 32 splits = 256, 32 heads x 8 splits = 256 on 82 SMs).
+/// This constant gives the default target blocks across query heads for scaling decode
+/// attention splits by head count. For example, 8 heads x 32 splits = 256, and 32 heads x 8
+/// splits = 256 on 82 SMs.
 #[cfg_attr(
     not(feature = "native-cuda"),
     allow(dead_code, reason = "only the CUDA starts size their attention splits")
@@ -188,9 +190,9 @@ pub(crate) fn attention_splits_tuned_for_heads(max_heads: usize, ceiling: usize)
     (SPLIT_TARGET_BLOCKS / max_heads.max(1)).clamp(1, cap)
 }
 
-/// The decode attention split count scaled by both `max_heads` and `sm_count` multiprocessors.
-/// `ceiling` caps the tuned 82-SM count before SM scaling; on devices with more than 82 SMs the
-/// scaled count may exceed `ceiling` up to [`SPLIT_CEILING`].
+/// Returns the decode attention split count scaled by both `max_heads` and `sm_count`
+/// multiprocessors. `ceiling` caps the tuned 82-SM count before SM scaling. On devices with
+/// more than 82 SMs, however, the scaled count may exceed `ceiling` up to [`SPLIT_CEILING`].
 #[cfg_attr(
     not(test),
     allow(
@@ -206,7 +208,8 @@ pub(crate) fn attention_splits_for_heads(max_heads: usize, ceiling: usize, sm_co
 }
 
 /// The decode attention split count for `max_heads` query heads: `env`'s value (1 to
-/// [`SPLIT_CEILING`]) when set, else [`attention_splits_for_heads`]. A bad value is refused.
+/// [`SPLIT_CEILING`]) for a variable that is set, else [`attention_splits_for_heads`]. A bad
+/// value is refused.
 #[cfg_attr(
     not(feature = "native-cuda"),
     allow(dead_code, reason = "only the CUDA starts size their attention splits")
@@ -224,8 +227,8 @@ pub(crate) fn attention_splits_for_heads_or_env(
     )
 }
 
-/// The split count of a family's decode attention: `env`'s value (1 to [`SPLIT_CEILING`]) when the
-/// operator sets it, else `tuned` scaled to the device. A bad value is refused.
+/// The split count of a family's decode attention: `env`'s value (1 to [`SPLIT_CEILING`]) for a
+/// variable the operator sets, else `tuned` scaled to the device. A bad value is refused.
 #[cfg_attr(
     not(feature = "native-cuda"),
     allow(dead_code, reason = "only the CUDA starts size their attention splits")
@@ -256,8 +259,8 @@ fn attention_splits_from(
 }
 
 /// The numeric-path name of an attention split in a prefix entry's identity: off, the tuned count
-/// (the name entries were written under), or another count, which sums the softmax in another
-/// order and so names another path.
+/// (the name entries were written under), or another count. Another count sums the softmax in
+/// another order and so names another path.
 #[cfg_attr(
     not(feature = "native-cuda"),
     allow(dead_code, reason = "only the CUDA starts name their attention split")
@@ -271,9 +274,9 @@ pub(crate) fn split_path_name(prefix: &str, splits: Option<usize>, tuned: usize)
 }
 
 /// One decision the family puts to the tuner: named candidates ordered
-/// best-first (the family derives each with its own qualified machinery
-/// and says why in the source string), plus the value the start uses
-/// today and where that came from.
+/// best-first, plus the value the start uses today and where that came from.
+/// The family derives each candidate with its own qualified machinery and says
+/// why in the source string.
 #[cfg_attr(
     not(test),
     allow(
@@ -288,8 +291,8 @@ pub(crate) struct Decision {
     pub(crate) in_use: (u64, &'static str),
 }
 
-/// The one all-off switch: `Off` keeps every decision at its in-use
-/// value; the plan then states the start's own configuration.
+/// The one all-off switch: `Off` keeps every decision at its in-use value. The
+/// plan then states the start's own configuration.
 #[cfg_attr(
     not(test),
     allow(
@@ -349,8 +352,8 @@ pub(crate) struct Choice {
     pub(crate) source: String,
 }
 
-/// The pure decider. An override wins over every candidate and is named;
-/// mode off keeps the in-use value; an empty candidate list keeps the
+/// This is the pure decider. An override wins over every candidate and is
+/// named. Mode off keeps the in-use value. An empty candidate list keeps the
 /// in-use value rather than inventing one.
 #[cfg_attr(
     not(test),
@@ -400,12 +403,11 @@ pub(crate) fn decide(input: &TuningInput<'_>) -> Vec<Choice> {
         .collect()
 }
 
-/// The one `tuning plan` log line: every choice with its plan value and
-/// source beside the value in use, the facts, and the override state.
-/// It states the plan is NOT applied, because no start reads a plan
-/// value yet. `overrides_known` is false until the settings layer hands
-/// the tuner its explicit keys; the line says so instead of claiming
-/// "none".
+/// The one `tuning plan` log line holds every choice with its plan value and
+/// source beside the value in use, the facts, and the override state. It states
+/// the plan is NOT applied, because no start reads a plan value yet.
+/// `overrides_known` is false until the settings layer hands the tuner its
+/// explicit keys. The line says so instead of claiming "none".
 #[cfg_attr(
     not(test),
     allow(

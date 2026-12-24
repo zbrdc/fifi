@@ -2,9 +2,9 @@
 //!
 //! The reference stack renders templates with Python, so a template can call
 //! `startswith`, `endswith`, `split`, `strip`, `lstrip`, and `rstrip` on a string. This
-//! module ports those six methods with the Python argument rules: positional
-//! and keyword forms, `None` defaults, tuple prefixes, character-index slices,
-//! and the Unicode whitespace set of `str.isspace`. A call that raises a
+//! module ports those six methods with the Python argument rules. The rules are
+//! positional and keyword forms, `None` defaults, tuple prefixes, character-index
+//! slices, and the Unicode whitespace set of `str.isspace`. A call that raises a
 //! `TypeError` or `ValueError` in Python returns an error here.
 
 use minijinja::value::{Kwargs, Rest, Value, ValueKind, from_args};
@@ -24,7 +24,8 @@ enum Ends {
     Both,
 }
 
-/// Runs the named method, or returns `None` when the engine does not port it.
+/// Runs the named method, or returns `None` for a method the engine does not
+/// port.
 pub(super) fn call(text: &str, method: &str, args: &[Value]) -> Option<Result<Value, Error>> {
     let result = match method {
         "startswith" => affix(text, method, args, Side::Start),

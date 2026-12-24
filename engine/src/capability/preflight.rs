@@ -1,15 +1,16 @@
 //! The compatibility verdict for one model directory on this machine,
 //! computed before anything is loaded.
 //!
-//! Qwen3.6 gets the deep path because its validators are reusable as-is:
-//! option checking is `Q36Settings::new` (the exact function the factory
-//! runs at start), the tokenizer verdict is `TokenizerBundle::load` with
-//! the family's own pin, and the byte estimate uses
-//! `settings::cache_growth_per_position` and `settings::delta_state_bytes`
-//! — the authorities the session admission itself charges by. Other
-//! servable families get an honest shallow path (inventory, tokenizer
-//! presence, no invented estimate) until their validators are composed
-//! the same way.
+//! Qwen3.6 gets the deep path because its validators are reusable as-is. Its
+//! reusable validators are these: option checking is `Q36Settings::new`, the
+//! tokenizer verdict is `TokenizerBundle::load`, and the byte estimate uses
+//! `settings::cache_growth_per_position` and `settings::delta_state_bytes`. The
+//! option-checking validator is the exact function the factory runs at start.
+//! The validator for the tokenizer verdict runs with the family's own pin. The
+//! two settings functions are the authorities the session admission itself
+//! charges by. Other servable families get an honest shallow path (inventory,
+//! tokenizer presence, no invented estimate) until their validators are
+//! composed the same way.
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -44,8 +45,8 @@ impl Verdict {
         }
     }
 
-    /// Whether serving should be attempted with these settings. The CLI
-    /// exit code follows this; nothing is auto-adjusted either way.
+    /// Whether serving should be attempted with these settings. The CLI exit
+    /// code follows this. Nothing is auto-adjusted either way.
     pub fn servable(self) -> bool {
         matches!(
             self,
@@ -117,15 +118,14 @@ impl Check {
     }
 }
 
-/// The memory estimate: checkpoint **file** bytes plus closed-form cache
-/// and state bytes. File bytes are not promised to equal runtime-resident
-/// weight allocations — residency is each loader's decision (the CUDA
-/// GGUF arm uploads the pinned file's tensors; tiered and host-offload
-/// modes deliberately do not) — so the weight term is an upper-bound
-/// planning figure, labeled as file bytes wherever rendered. Workspace, activations, and driver overhead are **not**
-/// in `total_bytes`; on the CUDA path they enter through the runtime
-/// admission charges ([`Estimate::admission_charges_bytes`], modeled on the
-/// load-time ledger), and load-time admission remains the authority.
+/// The memory estimate: checkpoint **file** bytes plus closed-form cache and state bytes. File
+/// bytes are not promised to equal runtime-resident weight allocations. Residency is each loader's
+/// decision: the CUDA GGUF arm uploads the pinned file's tensors, and tiered and host-offload modes
+/// deliberately do not. For that reason, the weight term is an upper-bound planning figure, labeled
+/// as file bytes wherever rendered. Workspace, activations, and driver overhead are **not** in
+/// `total_bytes`. On the CUDA path they enter through the runtime admission charges
+/// ([`Estimate::admission_charges_bytes`], modeled on the load-time ledger). Load-time admission
+/// remains the authority.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Estimate {
     pub weight_bytes: u64,
@@ -138,35 +138,39 @@ pub struct Estimate {
     /// (for example "free VRAM of device 0, measured now").
     pub budget_kind: String,
     pub budget_free_bytes: Option<u64>,
-    /// The admission ceiling the demand was compared against: the measured
-    /// free bytes on the CUDA path (the margin is inside the demand), the
-    /// `MemoryPolicy` share of them on the MLX path.
+    /// The admission ceiling the demand was compared against is:
+    /// - on the CUDA path, the measured free bytes (the margin is inside the
+    ///   demand),
+    /// - on the MLX path, the `MemoryPolicy` share of them.
     pub budget_limit_bytes: Option<u64>,
     /// Whether `budget_limit_bytes` is the `MemoryPolicy` share of the free
     /// bytes (MLX) rather than the free bytes themselves (CUDA).
     pub budget_limit_is_policy_share: bool,
-    /// The largest context whose estimate fits the budget, when that is
-    /// smaller than the requested one. A proposal, never applied.
+    /// This is the largest context whose estimate fits the budget, for a case
+    /// where that context is smaller than the requested one. This value is a
+    /// proposal, never applied.
     pub largest_fitting_context: Option<u32>,
-    /// How many sequences at the requested context the budget could hold once the weights, the
-    /// fixed state and the admission charges are paid, when that is known. A proposal in the
-    /// same terms as `largest_fitting_context`, never applied: the family's own session
-    /// capacity and load-time admission decide.
+    /// This is the number of sequences at the requested context that the budget could hold,
+    /// for a case where that number is known. The budget for that count is what remains once
+    /// the weights, the fixed state and the admission charges are paid. This value is a
+    /// proposal in the same terms as `largest_fitting_context`, never applied: the family's
+    /// own session capacity and load-time admission decide.
     pub largest_fitting_sequences: Option<u32>,
-    /// The runtime admission demand charged after the weights on the CUDA
-    /// path: cache, fixed state, prefix device tip, staged KV8 rows, part
-    /// charge, spare minimum, admission margin, and the measured runtime
-    /// overhead floor. Zero on the MLX path, which the runtime budgets by
-    /// the memory policy share instead.
+    /// This is the runtime admission demand charged after the weights on the
+    /// CUDA path. Its terms are cache, fixed state, prefix device tip, staged
+    /// KV8 rows, part charge, spare minimum, admission margin, and the measured
+    /// runtime overhead floor. The value is zero on the MLX path, which the
+    /// runtime budgets by the memory policy share instead.
     pub admission_charges_bytes: u64,
-    /// The named terms behind `admission_charges_bytes`, for the rendered
-    /// breakdown. Empty when the estimate has no charge model.
+    /// These are the named terms behind `admission_charges_bytes`, for the
+    /// rendered breakdown. An estimate that has no charge model leaves these
+    /// empty.
     pub admission_charge_terms: Vec<(String, u64)>,
     /// The estimate's own fit call against the measured budget.
     pub fit: ResourceFit,
-    /// `true` when `fit` is `Unknown` because the demand lands inside the
-    /// measurement band around the budget boundary (±`ADMISSION_UNCERTAINTY_BAND_BYTES`):
-    /// load-time admission decides, not the estimate.
+    /// The value is `true` where `fit` is `Unknown` because the demand lands inside the
+    /// measurement band around the budget boundary (±`ADMISSION_UNCERTAINTY_BAND_BYTES`).
+    /// In that case, load-time admission decides, not the estimate.
     pub borderline: bool,
 }
 
@@ -179,11 +183,12 @@ pub struct PreflightReport {
     pub dimensions: Dimensions,
     pub checks: Vec<Check>,
     pub estimate: Option<Estimate>,
-    /// The planned decisions behind the estimate: what each choice landed
-    /// on, the alternatives the plan weighed, and whether the choice is
-    /// fixed at engine start or re-decided at load. Flint EXL3 fills these
-    /// from the same pure functions its loader runs; Qwen3.6 EXL3 from its
-    /// pack walk; empty for estimates that compose no decisions.
+    /// These are the planned decisions behind the estimate. Each records what
+    /// its choice landed on, the alternatives the plan weighed, and whether the
+    /// choice is fixed at engine start or re-decided at load. Flint EXL3 fills
+    /// these from the same pure functions its loader runs, and Qwen3.6 EXL3
+    /// fills them from its pack walk. Estimates that compose no decisions leave
+    /// these empty.
     pub decisions: Vec<PlanDecision>,
     /// The single most useful next action, in one sentence.
     pub next_step: String,
@@ -197,9 +202,9 @@ pub struct Candidate {
     pub family: Option<String>,
     pub context_limit: Option<u32>,
     pub kv_dtype: Option<String>,
-    /// The candidate's chunked-prefill width, when it names one; unset resolves
-    /// to the family's default exactly as at startup. Read only by families
-    /// whose settings resolve a prefill width.
+    /// This is the candidate's chunked-prefill width, for a candidate that
+    /// names one. An unset value resolves to the family's default exactly as at
+    /// startup. Only families whose settings resolve a prefill width read this.
     pub prefill_rows: Option<u32>,
 }
 
@@ -218,7 +223,7 @@ pub fn preflight(
     preflight_with_q36_options(model_dir, tokenizer_dir, candidate, facts, None)
 }
 
-/// Configured Qwen GGUF entries carry the actual options; a standalone check has only overrides.
+/// Configured Qwen GGUF entries carry the actual options. A standalone check has only overrides.
 pub(crate) fn preflight_with_q36_options(
     model_dir: &Path,
     tokenizer_dir: &Path,
@@ -468,11 +473,11 @@ fn flint_cuda_backend() -> bool {
 // shape itself lives with the shared trait, in family::plan_rows.
 use crate::family::plan_rows::{RowsFit, RowsRequest, RowsSource};
 
-/// The report every deep arm finishes with: the shared dimensions and
-/// verdict over the arm's checks, qualification and decisions. `estimate`
-/// is what the arm measured and the report stores; `fit_estimate`, when a
-/// rows family restates its context fit as the fields the shared verdict
-/// reads, feeds only the verdict and dimensions and is never stored.
+/// The report every deep arm finishes with: the shared dimensions and verdict
+/// over the arm's checks, qualification and decisions. `estimate` is what the
+/// arm measured and the report stores. `fit_estimate` is where a rows family
+/// restates its context fit as the fields the shared verdict reads. That
+/// parameter feeds only the verdict and dimensions and is never stored.
 #[allow(clippy::too_many_arguments)] // the report's identity, checks, estimate, rows and qualification are one composition, not a config object
 fn finish_report(
     model_dir: &Path,
@@ -507,12 +512,14 @@ fn finish_report(
     }
 }
 
-/// The report a `RowsSource` family gets: the source's rows as the
-/// decisions, its refusal as one failed check in the loader's own voice,
-/// a fact it could not probe as a warning (not the pack's fault), and the
-/// configured context's fit as data, a constrained verdict with a warning,
-/// not a pass. No byte estimate is composed for these families; load-time
-/// admission stays authoritative.
+/// This is the report a `RowsSource` family gets. No byte estimate is composed
+/// for these families, and load-time admission stays authoritative. The report
+/// holds:
+/// - the source's rows as the decisions,
+/// - its refusal as one failed check in the loader's own voice,
+/// - a fact it could not probe as a warning (not the pack's fault),
+/// - the configured context's fit as data, a constrained verdict with a
+///   warning, not a pass.
 #[allow(clippy::too_many_arguments)] // forwarding the arm's inputs; the family grouping lives in the source, not here
 fn rows_arm(
     model_dir: &Path,
@@ -609,10 +616,10 @@ fn rows_arm(
     )
 }
 
-/// The rows-or-shallow dispatch: the rows arm when this build carries the
-/// family's entry, the shallow report when it does not — a build without
-/// the load path must not call the family unsupported. The qualification
-/// comes from this caller, not the arm.
+/// The rows-or-shallow dispatch is the rows arm for a build that carries the
+/// family's entry and the shallow report for a build without it. A build
+/// without the load path must not call the family unsupported. The
+/// qualification comes from this caller, not the arm.
 #[allow(clippy::too_many_arguments)] // a router over the arm's inputs plus the build's entry
 fn rows_or_shallow(
     model_dir: &Path,
@@ -919,8 +926,8 @@ fn nemochonk_checks(
     checks.push(outcome);
 }
 
-/// Check embedded tokenizer metadata when side files are missing. An explicit GGUF supplies
-/// its own metadata; a directory uses the vocabulary-bearing file that the loader would find.
+/// Check embedded tokenizer metadata where side files are missing. An explicit GGUF supplies
+/// its own metadata. A directory uses the vocabulary-bearing file that the loader would find.
 fn gguf_tokenizer_check(inspection: &ModelInspection, checks: &mut Vec<Check>) {
     if inspection.tokenizer_missing.is_empty() {
         return;
@@ -1363,10 +1370,9 @@ struct Q36Inputs<'a> {
     configured: Option<&'a Q36Options>,
 }
 
-/// The settings a CUDA start serves once the card has chosen the cache form and context the
-/// config left open. The choice is the start's own (`cuda::start::planned_fit`), read from the
-/// card now; the note names it. A choice that cannot be made here leaves the resolved defaults and
-/// says so.
+/// The settings a CUDA start serves once the card has chosen the cache form and context the config
+/// left open. The choice is the start's own (`cuda::start::planned_fit`), read from the card now.
+/// The note names it. A choice that cannot be made here leaves the resolved defaults and says so.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn card_planned(
     settings: crate::family::qwen::qwen36::settings::Q36Settings,
@@ -1653,8 +1659,8 @@ fn q36_preflight(
     finish(checks, Some(estimate), Vec::new(), qualification)
 }
 
-/// Flint GGUF serves natively on Linux `native-cuda` and Apple Silicon `native-metal`;
-/// safetensors checkpoints require Apple Silicon `native-mlx` (outside this preflight).
+/// Flint GGUF serves natively on Linux `native-cuda` and Apple Silicon `native-metal`.
+/// Safetensors checkpoints require Apple Silicon `native-mlx` (outside this preflight).
 fn flint_preflight(
     model_dir: &Path,
     tokenizer_dir: &Path,
@@ -1841,7 +1847,7 @@ fn q36_verdict(
 
 /// How many sequences a limit holds once `fixed_bytes` (the weights and the admission terms that do
 /// not repeat per sequence) is paid. `sequence_bytes` is what one sequence costs beyond those
-/// terms, so the answer is 1 exactly when one sequence's own fit holds.
+/// terms, so the answer is 1 exactly where one sequence's own fit holds.
 fn sequences_within(limit: u64, fixed_bytes: u64, sequence_bytes: u64) -> Option<u32> {
     if sequence_bytes == 0 {
         return None;

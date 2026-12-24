@@ -30,34 +30,32 @@ pub struct VocabPieces {
 pub struct Tokenizer {
     inner: Arc<tokenizers::Tokenizer>,
     vocab_size: u32,
-    /// Boundary-derivation eligibility, computed once at load: no
-    /// truncation, no padding, a null-or-zero BPE `dropout` (deterministic
-    /// encoding), a load-time BEHAVIORAL probe of the deserialized
-    /// tokenizer (the loaded post-processor leaves a synthetic encoding's
-    /// ids untouched at add_special_tokens=false, and independently
-    /// encoding chunks at the seams the warm path actually cuts — right
-    /// chunk starting with a plain added token — concatenates to the
-    /// whole-string encoding), and every added token matches without
-    /// contextual or text-altering flags (lstrip/rstrip/single_word/
-    /// normalized all false). Under these conditions the added-token split
-    /// is byte-faithful — no matching rule can change text outside a
-    /// token's exact span, so independently encoding the chunks reproduces
-    /// the whole-string encoding. Any violation makes the bundle fall back
-    /// to the three-pass boundary everywhere.
+    /// Boundary-derivation eligibility, computed once at load: no truncation
+    /// and no padding. A null-or-zero BPE `dropout` (deterministic encoding). A
+    /// load-time BEHAVIORAL probe of the deserialized tokenizer: the loaded
+    /// post-processor leaves a synthetic encoding's ids untouched at
+    /// add_special_tokens=false. Independently encoding chunks at the seams the
+    /// warm path actually cuts concatenates to the whole-string encoding. At
+    /// such a seam the right chunk starts with a plain added token. Every added
+    /// token matches without contextual or text-altering flags
+    /// (lstrip/rstrip/single_word/normalized all false). Under these conditions
+    /// the added-token split is byte-faithful. No matching rule can alter text
+    /// outside a token's exact span, so independently encoding the chunks
+    /// reproduces the whole-string encoding. Any violation makes the bundle
+    /// fall back to the three-pass boundary everywhere.
     boundary_eligible: bool,
     vocab_pieces: OnceLock<Arc<VocabPieces>>,
     /// The same tokenizer without its added vocabulary, built on first use: it encodes marked
-    /// message data as ordinary text (`HistoryPolicy::data_ordinary`). `None` when the twin
+    /// message data as ordinary text (`HistoryPolicy::data_ordinary`). `None` for a twin that
     /// could not be built, in which case marked data encodes as it did before.
     ordinary: OnceLock<Option<Arc<tokenizers::Tokenizer>>>,
 }
 
 /// A synthetic encoding with distinct ids, used to observe the loaded
-/// post-processor's id rewriting DIRECTLY: any insert,
-/// drop, duplication, or reorder shows up as an ids change at
-/// add_special_tokens=false — regardless of vocabulary coverage, which
-/// finite probe strings can never guarantee (Sol9's vacuous-vocab
-/// duplication bypass).
+/// post-processor's id rewriting DIRECTLY. Any insert, drop, duplication, or
+/// reorder shows up as a difference in ids at add_special_tokens=false. That holds
+/// regardless of vocabulary coverage, which finite probe strings can never
+/// guarantee (Sol9's vacuous-vocab duplication bypass).
 // Soundness of this observation depends on the CLOSED five-variant
 // post-processor set of tokenizers 0.23.2 (Bert/Roberta/ByteLevel/
 // Template/Sequence): none of them reads ids or token content at
@@ -79,17 +77,17 @@ fn synthetic_encoding() -> tokenizers::Encoding {
 
 /// The load-time behavioral probe backing `boundary_eligible`:
 ///
-/// 1. The loaded post-processor must leave a synthetic encoding's ids
-///    untouched at add_special_tokens=false (byte-faithful concat
-///    requires an id-preserving post-processor; ByteLevel/Bert only trim
-///    offsets or add specials when specials are requested, so they pass).
-/// 2. At the seams the warm path ACTUALLY cuts — the right-hand chunk
-///    starting with a plain added token (template turn boundary) —
-///    independently encoding the parts at add_special_tokens=false must
-///    concatenate to the whole-string encoding. Plain-text seams are
-///    deliberately NOT probed: SentencePiece-style normalizers prepend a
-///    marker to any standalone encode, so they would be wrongly excluded
-///    even though the warm seam itself is exact.
+/// 1. The loaded post-processor must leave a synthetic encoding's ids untouched
+///    at add_special_tokens=false (byte-faithful concat requires an
+///    id-preserving post-processor). ByteLevel/Bert only trim offsets and add
+///    specials only on request, so they pass.
+/// 2. At the seams the warm path ACTUALLY cuts, independently encoding the
+///    parts at add_special_tokens=false must concatenate to the whole-string
+///    encoding. At these seams the right-hand chunk starts with a plain added
+///    token (template turn boundary). Plain-text seams are deliberately NOT
+///    probed. SentencePiece-style normalizers prepend a marker to any
+///    standalone encode, so they would be wrongly excluded even though the warm
+///    seam itself is exact.
 /// 3. Encoding must be deterministic run-to-run (stochastic models).
 ///
 /// Returns false on any mismatch — the tokenizer then always takes the
@@ -260,7 +258,7 @@ impl Tokenizer {
     }
 
     /// Encodes `text` with no token recognized as added: special-looking substrings stay
-    /// ordinary pieces. Falls back to [`Self::encode`] when the ordinary twin is unavailable.
+    /// ordinary pieces. Falls back to [`Self::encode`] for an unavailable ordinary twin.
     pub(crate) fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>, EngError> {
         match self.ordinary().as_ref() {
             Some(ordinary) => ordinary
@@ -339,8 +337,9 @@ impl Tokenizer {
             .contains_key(&id)
     }
 
-    /// Whether `id` is an added token marked `special: true` (skipped by
-    /// `decode(..., true)` unless preserved by the active chat protocol).
+    /// Returns whether `id` is an added token marked `special: true` (skipped
+    /// by `decode(..., true)` except where the active chat protocol preserves
+    /// it).
     pub(crate) fn is_special_token_id(&self, id: u32) -> bool {
         self.inner
             .get_added_vocabulary()
@@ -349,10 +348,10 @@ impl Tokenizer {
             .is_some_and(|token| token.special)
     }
 
-    /// Whether any added token's exact text sits at the start of `text`.
-    /// Under boundary eligibility (all matching flags false) an added first
-    /// token REQUIRES such a prefix, so a negative answer lets callers skip
-    /// the suffix encode on the fallback path.
+    /// Returns whether any added token's exact text sits at the start of
+    /// `text`. Under boundary eligibility (all matching flags false) an added
+    /// first token REQUIRES such a prefix. Therefore a negative answer lets
+    /// callers skip the suffix encode on the fallback path.
     pub(crate) fn any_added_text_starts(&self, text: &str) -> bool {
         self.inner
             .get_added_vocabulary()
@@ -361,11 +360,11 @@ impl Tokenizer {
             .any(|token| text.starts_with(token.content.as_str()))
     }
 
-    /// True when `text` ends with a proper nonempty prefix of some added
-    /// token — the warm-encoder's junction guard: an added token whose
-    /// text SPANS a head/delta seam (starting inside the head, ending in
-    /// the delta) would match in a full encode but not in the pieces, so
-    /// such a head must not be reused.
+    /// True for `text` ending with a proper nonempty prefix of some added token
+    /// — the warm-encoder's junction guard. An added token whose text SPANS a
+    /// head/delta seam starts inside the head and ends in the delta. Such a
+    /// token would match in a full encode but not in the pieces, so such a head
+    /// must not be reused.
     pub(crate) fn ends_inside_added_token(&self, text: &str) -> bool {
         self.inner
             .get_added_vocabulary()
@@ -414,7 +413,8 @@ impl Tokenizer {
         )
     }
 
-    /// Returns the display string and raw byte sequence of `id` for OpenAI `logprobs` output.
+    /// Returns the string that OpenAI `logprobs` output shows for `id`, and its raw byte
+    /// sequence.
     pub fn token_logprob_piece(&self, id: u32) -> (String, Vec<u8>) {
         let pieces = self.vocab_pieces();
         let idx = id as usize;

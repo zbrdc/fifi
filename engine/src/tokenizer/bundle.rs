@@ -29,13 +29,16 @@ pub struct TokenizerPin {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PromptBoundaries {
-    /// The number of prompt tokens that end at the last message boundary, when the prompt ids
+    /// The number of prompt tokens that end at the last message boundary, for prompt ids that
     /// extend them: the prompt without its generation tail. `None` turns prefix reuse off.
     pub tip: Option<usize>,
-    /// The number of prompt tokens that end at the first system message, when the prompt ids
-    /// extend them and a tip follows them. `None` when the first message is not a system
-    /// message, the render of the system block fails or does not end in the text of an empty
-    /// user turn, there is no tip, or the two boundaries meet.
+    /// The number of prompt tokens that end at the first system message, for prompt ids that
+    /// extend them and a tip that follows them. The value is `None` in each of these cases:
+    /// - the first message is not a system message,
+    /// - the render of the system block fails or does not end in the text of an empty user
+    ///   turn,
+    /// - there is no tip,
+    /// - or the two boundaries meet.
     pub root: Option<usize>,
 }
 
@@ -56,11 +59,11 @@ pub struct TokenizerBundle {
     template: ChatTemplate,
     preserved: PreservedMarkers,
     notes: Vec<String>,
-    /// Bundle-local render/encode counter for the work comparison between
-    /// the derived and three-pass boundary paths (the work tests pin
-    /// derived <= reference on the deriving, ineligible-fallback,
-    /// pre-screen-rejected, and forced-alignment legs). Instance-scoped so
-    /// parallel tests cannot cross-contaminate the counts.
+    /// Bundle-local render/encode counter for the work comparison between the
+    /// derived and three-pass boundary paths. The work tests pin derived <=
+    /// reference on the deriving, ineligible-fallback, pre-screen-rejected, and
+    /// forced-alignment legs. Instance-scoped so parallel tests cannot
+    /// cross-contaminate the counts.
     #[cfg(test)]
     counts: std::sync::Mutex<(usize, usize)>,
 }
@@ -178,10 +181,10 @@ struct WarmKey {
     tools: String,
     thinking: [u8; 2],
     /// Fold of the bundle's `TokenizerIdentity` digests AND its effective
-    /// render flags (replay, notice wrap): a cache filled by
-    /// one pinned tokenizer/template never serves another (conservative
-    /// miss on any bundle change, content-based — a reloaded identical
-    /// pin re-folds to the same value and keeps serving).
+    /// render flags (replay, notice wrap): a cache filled by one pinned
+    /// tokenizer/template never serves another. That is a conservative miss on
+    /// any bundle change, content-based — a reloaded identical pin re-folds to
+    /// the same value and keeps serving.
     identity: u64,
     /// Cryptographic digest of the canonical tenant or trusted shared-namespace scope
     /// (`[0u8; 32]` for unscoped unit callers). Ensures distinct tenants/namespaces never hit or
@@ -196,10 +199,9 @@ impl Default for WarmTurnCache {
 }
 
 /// How `warm_turn` refused, so the fallback can name a cause without
-/// re-rendering anything: `Prefix` carries where the cached head and the
-/// new head first differ (their common byte length); `Resend` and
-/// `Truncated` are the two prefix shapes a bare position cannot tell
-/// apart.
+/// re-rendering anything. `Prefix` carries where the cached head and the new
+/// head first differ (their common byte length). `Resend` and `Truncated` are
+/// the two prefix shapes a bare position cannot tell apart.
 enum WarmRefusal {
     Render,
     Prefix { diverge: usize },
@@ -210,7 +212,7 @@ enum WarmRefusal {
 }
 
 impl WarmTurnCache {
-    /// An empty cache; the first turn always takes the full path.
+    /// Returns an empty cache. The first turn always takes the full path.
     pub fn new() -> Self {
         #[cfg(test)]
         let digest_calls = 0;
@@ -300,10 +302,10 @@ impl WarmTurnCache {
         self.last_fallback
     }
 
-    /// Maps a warm refusal to its fixed cause string. A divergence before
-    /// the boundary render's end means the conversation itself differs —
-    /// an unrelated request, or a slot another conversation reseeded —
-    /// which the serving log must not count as a seam miss.
+    /// Maps a warm refusal to its fixed cause string. A divergence before the
+    /// boundary render's end means the conversation itself differs — an
+    /// unrelated request, or a slot another conversation reseeded. The serving
+    /// log must not count that divergence as a seam miss.
     fn cause_of(&self, refusal: &WarmRefusal) -> &'static str {
         match refusal {
             WarmRefusal::Render => "render",
@@ -328,8 +330,8 @@ impl WarmTurnCache {
         }
     }
 
-    /// How many turns reused the cache: appended turns reuse the head and
-    /// tokenize only the delta; an identical resend returns the stored
+    /// Reports how many turns reused the cache. Appended turns reuse the head
+    /// and tokenize only the delta. An identical resend returns the stored
     /// result with no work at all.
     pub fn reuses(&self) -> usize {
         self.reuses
@@ -340,9 +342,9 @@ impl WarmTurnCache {
         self.digest_calls
     }
 
-    /// Test-only: the EXACT `accounted_bytes` contribution of the stored
-    /// last turn (ids capacity + the 32-byte digest), so a test can pin
-    /// it apart from head and key allocations.
+    /// Test-only: the EXACT `accounted_bytes` contribution of the stored last
+    /// turn. The contribution is ids capacity + the 32-byte digest, so a test
+    /// can pin it apart from head and key allocations.
     #[cfg(test)]
     pub fn last_turn_bytes(&self) -> usize {
         self.last_turn
@@ -351,8 +353,8 @@ impl WarmTurnCache {
     }
 
     /// Test-only: the head-and-key part of the footprint, recomputed
-    /// INDEPENDENTLY of `accounted_bytes` so a test can assert the exact
-    /// split (an undercount in either half breaks the equality).
+    /// INDEPENDENTLY of `accounted_bytes`. A test can therefore assert the
+    /// exact split (an undercount in either half breaks the equality).
     #[cfg(test)]
     pub fn head_and_key_bytes(&self) -> usize {
         self.head_render.capacity()
@@ -362,11 +364,11 @@ impl WarmTurnCache {
             })
     }
 
-    /// The live cache footprint in bytes: the head render's and key
-    /// strings' CAPACITY plus four bytes per id CAPACITY — capacity, not
-    /// len, so a cleared-but-retained buffer cannot report zero while
-    /// holding its allocation. The optional displaced result is charged for
-    /// its box and for the capacity of every owned buffer.
+    /// The live cache footprint in bytes: the head render's and key strings'
+    /// CAPACITY plus four bytes per id CAPACITY — capacity, not len. For that
+    /// reason, a cleared-but-retained buffer cannot report zero while holding
+    /// its allocation. The optional displaced result is charged for its box and
+    /// for the capacity of every owned buffer.
     pub fn accounted_bytes(&self) -> usize {
         self.head_render.capacity()
             + 4 * self.head_ids.capacity()
@@ -388,11 +390,11 @@ fn empty_render() -> EngError {
 
 impl TokenizerBundle {
     /// Loads the tokenizer files of `dir`. The pin names the revision the engine was qualified on.
-    /// A file whose bytes differ from the pin, a vocabulary size that differs from the pinned
-    /// one, and a missing `chat_template.jinja` or `generation_config.json` each log one warning
-    /// line and load continues with the observed bytes, which become the bundle's identity. The
-    /// executors compare the vocabulary with the model's own head size and refuse a larger one.
-    /// `tokenizer.json` and `tokenizer_config.json` are required.
+    /// Three cases: a file whose bytes differ from the pin, a vocabulary size that differs from
+    /// the pinned one, and a missing `chat_template.jinja` or `generation_config.json`. Each logs
+    /// one warning line, and load continues with the observed bytes, which become the bundle's
+    /// identity. The executors compare the vocabulary with the model's own head size and refuse a
+    /// larger one. `tokenizer.json` and `tokenizer_config.json` are required.
     pub fn load(dir: &Path, pin: &TokenizerPin) -> Result<Self, EngError> {
         Self::load_for(dir, pin, ChatProtocol::GENERIC)
     }
@@ -405,10 +407,10 @@ impl TokenizerBundle {
         Self::load_checked(dir, Some(pin), protocol)
     }
 
-    /// Loads the tokenizer files of `dir` as they are: no pin, so no digest or vocabulary
-    /// comparison and no warning for a file that differs from some qualified revision. The
-    /// bundle's identity is the digests of the bytes it read. A directory of GGUF weights with no
-    /// `tokenizer.json` starts from the vocabulary in the GGUF header, as `load` does.
+    /// Loads the tokenizer files of `dir` as they are: no pin. Therefore there is no digest or
+    /// vocabulary comparison and no warning for a file that differs from some qualified revision.
+    /// The bundle's identity is the digests of the bytes it read. A directory of GGUF weights
+    /// with no `tokenizer.json` starts from the vocabulary in the GGUF header, as `load` does.
     pub fn load_observed(dir: &Path) -> Result<Self, EngError> {
         Self::load_observed_for(dir, ChatProtocol::GENERIC)
     }
@@ -515,8 +517,8 @@ impl TokenizerBundle {
 
     /// Builds the bundle from the four files' bytes, wherever they came from: a directory
     /// (`load`) or a model file that carries its own tokenizer. `pinned_vocab` is the vocabulary
-    /// size a pin names; a different observed size adds a note. `notes` are the warning lines
-    /// the caller collected; they print with the bundle's own and stay readable through
+    /// size a pin names. A different observed size adds a note. `notes` are the warning lines
+    /// the caller collected. They print with the bundle's own and stay readable through
     /// `load_notes`.
     pub fn from_parts(
         parts: TokenizerParts,
@@ -629,13 +631,12 @@ impl TokenizerBundle {
         &self.identity
     }
 
-    /// The bundle's pinned digests folded to one u64 for the warm key: a
-    /// cheap, content-based identity so a cache filled by one pinned
-    /// tokenizer/template never serves a different one. The effective
-    /// render flags (replay / notice wrap) fold in too: same pins with
-    /// different effective rendering must never share a slot — the
-    /// resend shortcut bypasses the render/prefix comparison that used
-    /// to catch this.
+    /// The bundle's pinned digests folded to one u64 for the warm key: a cheap,
+    /// content-based identity. A cache filled by one pinned tokenizer/template
+    /// therefore never serves a different one. The effective render flags
+    /// (replay / notice wrap) fold in too. Same pins with different effective
+    /// rendering must never share a slot — the resend shortcut bypasses the
+    /// render/prefix comparison that used to catch this.
     fn identity_fold(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -661,8 +662,8 @@ impl TokenizerBundle {
         &self.eos_token_ids
     }
 
-    /// Whether this bundle's template wraps demoted notices in the
-    /// tool-response shape (only meaningful when replay is on).
+    /// Reports whether this bundle's template wraps demoted notices in the
+    /// tool-response shape (only meaningful with replay on).
     pub fn notice_toolwrap(&self) -> bool {
         self.template.notice_toolwrap
     }
@@ -686,17 +687,18 @@ impl TokenizerBundle {
         self.template.force_flags_on();
     }
 
-    /// Per-entry config opt-out of replay: disables replay and the notice
-    /// wrap together (the wrap never rides without replay). `ENGINESRV_THINK_REPLAY=0`
-    /// forces both off in every case; config, too, can only turn these off —
-    /// never on, and never past template eligibility.
+    /// Per-entry config opt-out of replay: disables replay and the notice wrap
+    /// together (the wrap never rides without replay). `ENGINESRV_THINK_REPLAY=0`
+    /// forces both off in every case. Config, too, can only turn these off — never on,
+    /// and never past template eligibility.
     pub(crate) fn disable_replay(&mut self) {
         self.template.think_replay = false;
         self.template.notice_toolwrap = false;
     }
 
-    /// Per-entry config opt-out of the notice wrap alone, replay staying on.
-    /// A no-op when replay is already off (the wrap never rides without it).
+    /// Per-entry config opt-out of the notice wrap alone: disables the notice
+    /// wrap with replay staying on. It is a no-op for a replay that is already
+    /// off (the wrap never rides without it).
     pub(crate) fn disable_notice_wrap(&mut self) {
         if self.template.think_replay {
             self.template.notice_toolwrap = false;
@@ -836,10 +838,10 @@ impl TokenizerBundle {
         Ok((ids, start))
     }
 
-    /// Encodes the prompt like `encode_prompt` and also returns its message boundaries: the
+    /// Encodes the prompt like `encode_prompt` and also returns its message boundaries. The
     /// `tip` is the prompt length at the last message boundary, the prompt without its
-    /// generation tail, and the `root` is the prompt length at the end of the first system
-    /// message. A boundary is `None` unless the ids of its render are the first ids of the
+    /// generation tail. The `root` is the prompt length at the end of the first system
+    /// message. A boundary is `None` for a render whose ids are not the first ids of the
     /// prompt. A set boundary always has `0 < n < ids.len()`, and the root is always shorter
     /// than the tip.
     pub fn encode_prompt_with_boundary(
@@ -929,7 +931,7 @@ impl TokenizerBundle {
     }
 
     /// Same single encode as [`Self::counted_encode`], keeping the byte
-    /// offsets so the derived tip can verify its seam position.
+    /// offsets so the derived tip can check its seam position.
     fn counted_encode_with_offsets(&self, text: &str) -> Result<(Vec<u32>, ByteOffsets), EngError> {
         self.bump_counts(1);
         self.encode_marked_with_offsets(text)
@@ -937,23 +939,23 @@ impl TokenizerBundle {
 
     /// The single-pass boundary: derives the tip from the generation-prompt
     /// suffix of THIS request and NEVER approximates. Soundness: the
-    /// tokenizer-wide load-time eligibility (no truncation, no padding,
-    /// every added token with single_word/lstrip/rstrip/normalized all
-    /// false) guarantees that an added-token split is byte-faithful, so
-    /// `encode(full) == encode(head) ++ encode(suffix)` when the head is a
-    /// byte-prefix of the full render (`strip_prefix` proof) and the first
-    /// suffix token is an added token; the ids then end with the suffix ids
-    /// exactly and `len - k == head_ids.len()` — the three-pass tip derived
-    /// WITHOUT re-tokenizing the head (the head still renders once; a cheap
-    /// byte-offset check verifies the token at the candidate starts at
-    /// `head.len()`). Any violated precondition (ineligible tokenizer,
-    /// conditional template, wrapped generation prompt, plain-text suffix)
-    /// falls back to encoding the already-rendered head — the same renders
-    /// and the same head encode as the three-pass path — and reports
-    /// `tip_derived == false`. One exception: an added-text suffix that the
-    /// cheap pre-screen lets through but a guard refuses costs one extra
-    /// suffix encode before the fallback. The ids and root semantics are
-    /// identical to [`Self::encode_prompt_with_boundary`] on every path.
+    /// tokenizer-wide load-time eligibility (no truncation, no padding, every
+    /// added token with single_word/lstrip/rstrip/normalized all false)
+    /// guarantees that an added-token split is byte-faithful. For that reason,
+    /// `encode(full) == encode(head) ++ encode(suffix)` holds for a head that
+    /// is a byte-prefix of the full render (`strip_prefix` proof) and an added
+    /// first suffix token. The ids then end with the suffix ids exactly, and
+    /// `len - k == head_ids.len()` — the three-pass tip derived WITHOUT
+    /// re-tokenizing the head. The head still renders once. A cheap byte-offset
+    /// check verifies the token at the candidate starts at `head.len()`. Any
+    /// violated precondition (ineligible tokenizer, conditional template,
+    /// wrapped generation prompt, plain-text suffix) falls back to encoding the
+    /// already-rendered head. The fallback keeps the same renders and the same
+    /// head encode as the three-pass path, and reports `tip_derived == false`.
+    /// One exception: an added-text suffix that the cheap pre-screen lets
+    /// through but a guard refuses costs one extra suffix encode before the
+    /// fallback. The ids and root semantics are identical to
+    /// [`Self::encode_prompt_with_boundary`] on every path.
     pub fn encode_prompt_with_derived_boundary(
         &self,
         msgs: &[PromptMessage],
@@ -974,11 +976,11 @@ impl TokenizerBundle {
         self.derive_boundary(msgs, tools, thinking.into(), None)
     }
 
-    /// Incremental warm-turn encoding on a per-session cache: byte-exact
-    /// ids and boundaries, tokenizing only the appended delta and the
-    /// generation prompt when the previous turn's head is reusable, and
-    /// falling back to the full derived path (counted) on any doubt. See
-    /// [`WarmTurnCache`] for the exactness argument and the memory bound.
+    /// Incremental warm-turn encoding on a per-session cache: byte-exact ids
+    /// and boundaries. It tokenizes only the appended delta and the generation
+    /// prompt for a reusable head of the previous turn. On any doubt, it falls
+    /// back to the full derived path (counted). See [`WarmTurnCache`] for the
+    /// exactness argument and the memory bound.
     pub fn encode_prompt_warm(
         &self,
         cache: &mut WarmTurnCache,
@@ -1025,8 +1027,8 @@ impl TokenizerBundle {
         self.encode_prompt_warm_control(cache, tenant_scope, msgs, tools, thinking.into())
     }
 
-    /// Whether a render would mark data of these messages: the warm encoder's delta encodes
-    /// bypass the marked-span split, so such a turn takes the cold path.
+    /// Reports whether a render would mark data of these messages. The warm encoder's delta
+    /// encodes bypass the marked-span split, so such a turn takes the cold path.
     fn any_ordinary_data(&self, msgs: &[PromptMessage]) -> bool {
         msgs.iter()
             .any(|message| self.template.carries_ordinary_data(message))
@@ -1162,8 +1164,8 @@ impl TokenizerBundle {
         self.warm_fallback(cache, msgs, tools, thinking, key, digest)
     }
 
-    /// The warm attempt itself: renders full and head, proves both
-    /// junctions with the boundary machinery's own suffix proof, and
+    /// The warm attempt itself: renders full and head, and proves both
+    /// junctions with the boundary machinery's own suffix proof. The attempt
     /// stores the result on the cache for `last_result`.
     fn warm_turn(
         &self,
@@ -1288,8 +1290,8 @@ impl TokenizerBundle {
         Ok(())
     }
 
-    /// The full-path fallback: exact by construction, and it re-seeds the
-    /// cache when the head proof holds so the next warm turn can reuse.
+    /// The full-path fallback: exact by construction. It re-seeds the cache for
+    /// a head proof that holds, so the next warm turn can reuse.
     fn warm_fallback(
         &self,
         cache: &mut WarmTurnCache,
@@ -1458,10 +1460,11 @@ impl TokenizerBundle {
     }
 
     /// The per-request suffix ids with every derivation precondition:
-    /// the tokenizer is boundary-eligible (checked here as a fast exit),
-    /// the head is a byte-prefix of the full text (`strip_prefix`), the
-    /// suffix is non-empty, some added token's text starts it (cheap
-    /// pre-screen), and its first encoded token is that added token.
+    /// - the tokenizer is boundary-eligible (checked here as a fast exit),
+    /// - the head is a byte-prefix of the full text (`strip_prefix`),
+    /// - the suffix is non-empty,
+    /// - some added token's text starts it (cheap pre-screen),
+    /// - and its first encoded token is that added token.
     fn request_suffix_ids(&self, full: &str, head: &str) -> Option<Vec<u32>> {
         if !self.tokenizer.boundary_eligible() {
             return None;
@@ -1491,12 +1494,12 @@ impl TokenizerBundle {
     /// The token count at the end of the first system message. The pinned Qwen template raises
     /// `No user query found in messages.` for every render without a user turn, so the first
     /// message cannot be rendered alone. This renders the first message plus an empty user turn
-    /// (same tools and thinking setting, no generation prompt) and cuts the text of an empty user
+    /// (same tools and thinking setting, no generation prompt). It cuts the text of an empty user
     /// turn, which the template writes last, from the end. The system block (the tools block
-    /// included) comes first in the pinned template and does not depend on later messages, so
-    /// the rest is the text of the first system message. The ids of that text must be the first
-    /// ids of the prompt, shorter than the tip. When the tip is `None`, the root is dropped too.
-    /// Every error of the root render gives `None`: the root only helps reuse, and the full
+    /// included) comes first in the pinned template and does not depend on later messages.
+    /// Therefore the rest is the text of the first system message. The ids of that text must be
+    /// the first ids of the prompt, shorter than the tip. For a `None` tip, the root is dropped
+    /// too. Every error of the root render gives `None`: the root only helps reuse, and the full
     /// prompt rendered already.
     fn root_boundary(
         &self,
@@ -1580,21 +1583,22 @@ fn warm_key(
     }
 }
 
-/// When the resend shortcut re-verifies what it serves: opt-in
-/// diagnostic mode or test builds. Production defaults pay nothing —
-/// byte-exactness there rests on the deterministic tokenizer and the
-/// fingerprint arguments, not on a stored cross-check.
+/// The resend shortcut re-verifies what it serves in opt-in diagnostic mode or
+/// test builds. Production defaults pay nothing — byte-exactness there rests on
+/// the deterministic tokenizer and the fingerprint arguments, not on a stored
+/// cross-check.
 pub(crate) fn resend_verify_enabled(self_check: bool, test_build: bool) -> bool {
     self_check || test_build
 }
 
-/// The resend digest: SHA-256 over an UNAMBIGUOUS serialization of the
-/// exact render inputs — the message list as serde JSON (absent and
-/// empty strings stay distinct; tool-call id, name, and arguments stay
-/// framed by JSON structure, never concatenated), the key's tool-list
-/// JSON, then the 2-byte `(mode, effort)` thinking discriminant pair. Two
-/// requests with the same digest render to byte-identical prompt text, so the
-/// stored ids are the answer. Streams into the hasher: no intermediate buffer.
+/// The resend digest: SHA-256 over an UNAMBIGUOUS serialization of the exact
+/// render inputs. The exact render inputs are the message list as serde JSON,
+/// the key's tool-list JSON, then the 2-byte `(mode, effort)` thinking
+/// discriminant pair. In the JSON of the message list, absent and empty strings
+/// stay distinct. Tool-call id, name, and arguments stay framed by JSON
+/// structure, never concatenated. Two requests with the same digest render to
+/// byte-identical prompt text, so the stored ids are the answer. Streams into
+/// the hasher: no intermediate buffer.
 fn resend_digest(msgs: &[PromptMessage], tools_json: &str, thinking: ThinkingControl) -> [u8; 32] {
     use std::io::Write;
     let mut hasher = FastSha256::new();
@@ -1611,8 +1615,8 @@ fn resend_digest(msgs: &[PromptMessage], tools_json: &str, thinking: ThinkingCon
     hasher.finalize()
 }
 
-/// Reads one tokenizer file. `None` when it does not exist. A digest that differs from the pin
-/// adds a warning line to `notes` and the file is still returned.
+/// Reads one tokenizer file. The result is `None` for a file that does not exist. A digest
+/// that differs from the pin adds a warning line to `notes` and the file is still returned.
 fn read_observed(
     dir: &Path,
     name: &str,

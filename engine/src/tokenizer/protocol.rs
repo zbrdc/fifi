@@ -1,10 +1,10 @@
 //! Model-agnostic declarative chat protocol descriptors owned by [`super::TokenizerBundle`].
 //!
 //! A [`ChatProtocol`] specifies four orthogonal contracts as pure data:
-//! - [`ThinkingSchema`]: how [`ThinkingControl`] maps onto chat-template context variables and
-//!   which capabilities are advertised on `GET /v1/system`.
-//! - [`ReasoningFraming`]: how reasoning and content spans are delimited in rendered suffixes and
-//!   decoded token streams.
+//! - [`ThinkingSchema`]: how [`ThinkingControl`] maps onto chat-template context variables
+//!   and which capabilities are advertised on `GET /v1/system`.
+//! - [`ReasoningFraming`]: how reasoning and content spans are delimited in rendered suffixes
+//!   and decoded token streams.
 //! - [`CallGrammar`]: how structured tool invocations are framed and parsed in assistant output.
 //! - [`HistoryPolicy`]: how multi-turn message histories and tool calls normalize before rendering.
 //!
@@ -156,7 +156,7 @@ pub struct ThinkingCapability {
 /// How [`ThinkingControl`] maps onto chat-template context variables.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ThinkingSchema {
-    /// Sets `enable_thinking: bool` when `mode != Default`.
+    /// Sets `enable_thinking: bool` for `mode != Default`.
     BooleanFlag { default_on: bool },
     /// Sets `enable_thinking: bool` and optional `reasoning_effort` (`"low"`/`"medium"`/`"xhigh"`).
     FlagAndEffort { default_on: bool },
@@ -169,15 +169,15 @@ pub enum ThinkingSchema {
     /// Sets `enable_thinking: bool` and optional `medium_effort: bool`.
     FlagAndMediumBool { default_on: bool },
     /// Sets `reasoning_effort` (`"none"`/`"minimal"`/`"low"`/`"medium"`/`"high"`/`"xhigh"`) and
-    /// `enable_thinking: bool`. When `default_off` is true, `Default` renders `"none"`.
+    /// `enable_thinking: bool`. With `default_off` true, `Default` renders `"none"`.
     EffortSpectrum { default_off: bool },
     /// Sets only `reasoning_effort`, one of the protocol's own `efforts`, with no off switch.
-    /// `Default` and `ThinkingMode::On` select `default`; `ThinkingMode::Off` is refused.
+    /// `Default` and `ThinkingMode::On` select `default`, and `ThinkingMode::Off` is refused.
     EffortOnly {
         default: &'static str,
         efforts: &'static [&'static str],
     },
-    /// Template exposes no thinking toggle; reasoning is model-controlled.
+    /// Template exposes no thinking toggle, and reasoning is model-controlled.
     ModelControlled,
 }
 
@@ -240,7 +240,7 @@ impl ThinkingSchema {
 
     /// Validates `control` against this schema and inserts template context variables.
     ///
-    /// When `strict` is true (default; `ENGINESRV_STRICT_THINKING=0` opts out during migration),
+    /// With `strict` true (default, and `ENGINESRV_STRICT_THINKING=0` opts out during migration),
     /// explicitly unsupported toggles or effort levels fail with `EngError::BadRequest` (HTTP 400),
     /// matching [`Self::capability`] 1-to-1.
     pub fn apply_with_strictness(
@@ -433,7 +433,7 @@ impl ThinkingSchema {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReasoningFraming {
     /// Paired open/close tags (`<think>`...`</think>`, `<|channel>thought`...`<channel|>`, etc.).
-    /// When `generation_open_suffix` is `Some(s)`, a rendered prompt whose generation suffix ends
+    /// With `generation_open_suffix` as `Some(s)`, a rendered prompt whose generation suffix ends
     /// with `s` begins decoding in [`Start::Reasoning`].
     Delimited {
         open: &'static str,
@@ -451,7 +451,7 @@ pub enum ReasoningFraming {
     },
     /// Harmony/ATEM recipient-tagged assistant messages (`<|start|>assistant to=self<|message|>`,
     /// `to=commentary<|message|>`, `to=user<|message|>`, `<|eom|>`, `<|eot|>`). Recipient headers
-    /// up to the next marker are harness text and are never emitted; generation starts inside a
+    /// up to the next marker are harness text and are never emitted. Generation begins inside a
     /// recipient header.
     RecipientTagged {
         turn_header: &'static str,
@@ -537,8 +537,8 @@ pub enum CallGrammar {
         open: &'static str,
         close: &'static str,
     },
-    /// `[TOOL_CALLS]NAME[ARGS]{...}` with no closing marker; parallel calls concatenate and
-    /// the final call ends at end of generation.
+    /// `[TOOL_CALLS]NAME[ARGS]{...}` with no closing marker. Parallel calls concatenate,
+    /// and the final call ends at end of generation.
     MistralArgs,
     /// `<atem:function_calls><atem:invoke name="NAME"><atem:parameter name="K">V</atem:parameter></atem:invoke></atem:function_calls>`
     AtemFunction,
@@ -578,15 +578,16 @@ pub struct HistoryPolicy {
     pub allow_tools: bool,
     pub openai_tool_call_shape: bool,
     /// Message data that contains an added-token string is encoded as ordinary text, never
-    /// as a control token: only the template's own scaffolding yields added tokens. This is
-    /// the reference encoder's rule for the models that document it ("data cannot inject"),
-    /// and one model card's documented usage relies on it: a user turn ending in a text
+    /// as a control token. Only the template's own scaffolding yields added tokens. This is
+    /// the reference encoder's rule for the models that document it ("data cannot inject").
+    /// One model card's documented usage relies on it: a user turn ending in a text
     /// `<think>` prefills the thinking as text. The template marks such data and the bundle
     /// encodes the marked spans ordinarily.
     pub data_ordinary: bool,
 }
 
-/// Load-time vocabulary and behavioral template contract checked when a bundle opens.
+/// This is the load-time vocabulary and behavioral template contract, validated
+/// as a bundle opens.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct LoadVerification {
     pub enabled: bool,
@@ -681,8 +682,8 @@ impl ChatProtocol {
         },
     };
 
-    /// Standard `<think>`/`</think>` + `<tool_call><function=...>` protocol used as the default
-    /// standalone parser profile when no bundle is involved.
+    /// This constant is the standard `<think>`/`</think>` + `<tool_call><function=...>`
+    /// protocol used as the default standalone parser profile with no bundle involved.
     pub const XML_THINK_DEFAULT: Self = Self {
         name: "xml_think",
         thinking: ThinkingSchema::BooleanFlag { default_on: true },
@@ -717,9 +718,9 @@ impl ChatProtocol {
 
     /// Derives the initial parser state directly from the rendered prompt text.
     ///
-    /// When `head` (rendered without generation prompt) is provided and is a byte-prefix of `full`,
-    /// only the generation-prompt tail is inspected so literal markers inside user or assistant
-    /// messages can never trigger `Start::Reasoning`.
+    /// For a provided `head` (rendered without generation prompt) that is a byte-prefix of `full`,
+    /// only the generation-prompt tail is inspected. Therefore literal markers inside user or
+    /// assistant messages can never trigger `Start::Reasoning`.
     pub fn initial_start(self, full: &str, head: Option<&str>) -> Start {
         let Some(open_suffix) = self.framing.open_suffix() else {
             return Start::Content;
@@ -735,9 +736,9 @@ impl ChatProtocol {
         }
     }
 
-    /// Whether this protocol's framing and tool-call grammar can enforce output constraints.
-    /// Recipient-tagged Harmony framing is qualified with the ATEM tool grammar; either alone
-    /// remains refused so the engine capability reports the actual support.
+    /// Returns whether this protocol's framing and tool-call grammar can enforce output
+    /// constraints. Recipient-tagged Harmony framing is qualified with the ATEM tool grammar,
+    /// and either alone remains refused so the engine capability reports the actual support.
     pub const fn supports_output_constraints(self) -> bool {
         match (self.framing, self.calls) {
             (ReasoningFraming::RecipientTagged { .. }, CallGrammar::AtemFunction) => true,
@@ -963,8 +964,9 @@ impl ChatProtocol {
     }
 }
 
-/// Fallback when no `head` render is available: slices after the final turn-closing delimiter so
-/// literal markers inside message history cannot be mistaken for a generation-prompt suffix.
+/// Fallback with no `head` render available: slices after the final turn-closing delimiter.
+/// Literal markers inside message history therefore cannot be mistaken for a generation-prompt
+/// suffix.
 fn trailing_generation_segment(full: &str) -> &str {
     const TURN_CLOSERS: &[&str] = &[
         "<|im_end|>",

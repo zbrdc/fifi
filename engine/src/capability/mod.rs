@@ -2,11 +2,11 @@
 //! serve, on this machine, before any model is loaded.
 //!
 //! This module only composes facts the engine already measures or checks
-//! elsewhere (device queries in `kernels::cuda`, the family settings
-//! validators, the tokenizer pins, the KV sizing authority, the shared
-//! `MemoryPolicy`). It introduces no second memory planner and no second
-//! compatibility rule: where a load-time check exists, preflight calls the
-//! same function the loader calls, so the two cannot drift apart.
+//! elsewhere. The facts come from device queries in `kernels::cuda`, the family
+//! settings validators, the tokenizer pins, the KV sizing authority, the shared
+//! `MemoryPolicy`. The module introduces no second memory planner and no second
+//! compatibility rule. Where a load-time check exists, preflight calls the same
+//! function the loader calls, so the two cannot drift apart.
 //!
 //! Evidence classes, the rule of `family::qwen::qwen36::cuda::placement` applied
 //! here too: every reported number is labeled. `Measured` was read from the
@@ -17,10 +17,10 @@
 //! benchmark result, and nothing is presented as one.
 //!
 //! Probing is for short-lived diagnostic invocations (`fifisrv doctor`,
-//! `fifisrv check`). The CUDA queries latch the backend terminal on a
-//! native failure for the rest of the process (`kernels::cuda`), so a
-//! serving process must not call `probe`; it already reads the same facts
-//! through its own context at load time.
+//! `fifisrv check`). The CUDA queries latch the backend terminal on a native
+//! failure for the rest of the process (`kernels::cuda`). Therefore a serving
+//! process must not call `probe`: it already reads the same facts through its
+//! own context at load time.
 
 pub mod bundle;
 pub mod cli;
@@ -39,17 +39,16 @@ use serde::Serialize;
 /// One probed value, or why it could not be probed. Unavailable is a
 /// first-class answer: a report states it instead of guessing.
 ///
-/// The JSON shape is written by hand (`evidence` plus `value` or `reason`).
-/// A derived internally tagged enum cannot serialize either variant here:
-/// serde refuses a tagged newtype variant whose payload is a scalar, so
-/// `doctor --json` panicked on every build, and on a build with no backend
-/// every CUDA fact is `Unavailable`. The hand-written form is uniform for
-/// every `T`.
+/// The JSON shape is written by hand (`evidence` plus `value` or `reason`). A
+/// derived internally tagged enum cannot serialize either variant here. Serde
+/// refuses a tagged newtype variant whose payload is a scalar, so `doctor --json`
+/// panicked on every build. On a build with no backend, every CUDA fact is
+/// `Unavailable`. The hand-written form is uniform for every `T`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Probe<T> {
     /// Read from the machine during this probe.
     Measured(T),
-    /// The probe could not produce a value; the string says why.
+    /// The probe could not produce a value. The string says why.
     Unavailable(String),
 }
 
@@ -89,9 +88,9 @@ impl<T> Probe<T> {
     }
 }
 
-/// The one-line rendering of an engine error. `EngError` has no
-/// `Display` by design (each surface renders it its own way, e.g.
-/// `server::run::describe`); diagnostics use the message itself, with the
+/// This function returns the one-line rendering of an engine error. `EngError`
+/// has no `Display` by design (each surface renders it its own way, e.g.
+/// `server::run::describe`). Diagnostics use the message itself, with the
 /// backend operation kept because it names the failing subsystem.
 pub(crate) fn describe_error(error: &crate::EngError) -> String {
     error.describe()

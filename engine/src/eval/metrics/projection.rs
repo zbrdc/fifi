@@ -68,7 +68,7 @@ pub(crate) struct LogitError {
 }
 
 /// Compare one row, with a deterministic lower-index tie break. Retain individual rows for
-/// tail analysis; a matching expert set does not imply matching weights or rank order.
+/// tail analysis. A matching expert set does not imply matching weights or rank order.
 pub(crate) fn compare(reference: &[f64], candidate: &[f64], k: usize) -> LogitError {
     assert_eq!(reference.len(), candidate.len());
     assert!((1..reference.len()).contains(&k));

@@ -2,7 +2,7 @@
 //!
 //! `tekken.json` is authoritative. The adapter converts its canonical byte BPE
 //! vocabulary, special-token table, and pattern into the standard `tokenizer.json`
-//! representation consumed by the shared `tokenizers` implementation; it never
+//! representation consumed by the shared `tokenizers` implementation. It never
 //! runs its own BPE loop for serving.
 
 use std::{
@@ -25,7 +25,7 @@ pub(crate) const GGUF_PRE: &str = "tekken-num3";
 pub enum SpecialMode<'a> {
     /// Recognize every declared special token in the input.
     All,
-    /// Recognize only these declared special tokens; reject all others.
+    /// Recognize only these declared special tokens. Reject all others.
     Allowed(&'a [&'a str]),
     /// Treat special-token spelling as ordinary text.
     None,
@@ -40,7 +40,7 @@ pub struct TekkenTokenizer {
     special_count: u32,
     special: BTreeMap<String, u32>,
     /// Token texts in id order, used only to compare a GGUF's embedded metadata with the
-    /// official asset; the shared HF tokenizer remains the encoding engine.
+    /// official asset. The shared HF tokenizer remains the encoding engine.
     expected_tokens: Vec<String>,
     /// Derived byte-BPE merges, used only for the same compatibility comparison.
     expected_merges: Vec<String>,
@@ -331,8 +331,8 @@ impl TekkenTokenizer {
         }
     }
 
-    /// Encodes through the shared HF tokenizer. Special-token policy is
-    /// applied at the adapter boundary; the BPE itself stays in `tokenizers`.
+    /// Encodes through the shared HF tokenizer. Special-token policy is applied
+    /// at the adapter boundary. The BPE itself stays in `tokenizers`.
     pub fn encode(&self, text: &str, special_mode: SpecialMode<'_>) -> Result<Vec<u32>, EngError> {
         let tokenizer = self.tokenizer()?;
         let mut allowed: BTreeSet<&str> = BTreeSet::new();
@@ -521,8 +521,8 @@ pub(crate) fn bundle_from_tekken_dir_with_template(
 }
 
 /// Builds the shared tokenizer bundle from the official Tekken v15 asset for a
-/// GGUF checkpoint: the embedded GGUF tokenizer metadata is compared with the
-/// official asset and any discrepancy is refused, never silently preferred.
+/// GGUF checkpoint. The embedded GGUF tokenizer metadata is compared with the
+/// official asset, and any discrepancy is refused, never silently preferred.
 pub(crate) fn bundle_from_tekken_for_gguf(
     gguf: &Path,
     tokenizer_dir: &Path,

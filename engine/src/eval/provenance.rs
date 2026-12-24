@@ -1,14 +1,22 @@
 //! The identity and provenance of one evaluation run.
 //!
-//! A measurement is only reproducible when the run names everything that could change it: the
-//! exact corpus version and digest, the split, the model and tokenizer hashes, the engine
-//! commit, the hardware, the configuration, the numerical policy and the scoring policy. The
-//! record is written beside the per-document results and verified before a comparison accepts
-//! two runs as matched.
+//! A measurement is only reproducible with a run that names everything that could change it.
+//! Such a run names:
+//! - the exact corpus version and digest,
+//! - the split,
+//! - the model and tokenizer hashes,
+//! - the engine commit,
+//! - the hardware,
+//! - the configuration,
+//! - the numerical policy,
+//! - and the scoring policy.
 //!
-//! Fields the collector cannot know are left `None` rather than filled with a guess; `verify`
+//! The record is written beside the per-document results and verified before a comparison
+//! accepts two runs as matched.
+//!
+//! Fields the collector cannot know are left `None` rather than filled with a guess. `verify`
 //! refuses a record that is missing a required field, so an incomplete run cannot be compared as
-//! if it were complete.
+//! though it were complete.
 
 use std::collections::BTreeMap;
 
@@ -37,7 +45,8 @@ pub struct ModelRef {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
-    /// SHA-256 of the model weights file, when the collector hashed it.
+    /// This is the SHA-256 of the model weights file. The value is present for
+    /// a collector that hashed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -49,7 +58,8 @@ pub struct ModelRef {
 /// The tokenizer a run scored with.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TokenizerRef {
-    /// SHA-256 of the tokenizer file, when the collector hashed it.
+    /// This is the SHA-256 of the tokenizer file. The value is present for a
+    /// collector that hashed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,8 +101,9 @@ pub struct ScoringPolicy {
 
 /// One deterministic shard of an evaluation run.
 ///
-/// Sharding partitions the selected documents by their sorted id, so a shard is reproducible
-/// from the corpus alone and independent jobs on compatible devices can be merged later.
+/// Sharding partitions the selected documents by their sorted id. A shard is therefore
+/// reproducible from the corpus alone, and independent jobs on compatible devices can be
+/// merged later.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ShardRef {
     /// Zero-based index of this shard.
@@ -117,14 +128,15 @@ pub struct RunRecord {
     pub config: serde_json::Value,
     /// The numerical policy: precision, KV dtype, quantization and any execution switches.
     pub numerical_policy: serde_json::Value,
-    /// The physical placement, storage, restoration and execution policy (GPU vs host-backed KV,
-    /// RAM/NVMe restore, prefix reuse, progressive KV, CoW, graph capture, context capacity),
-    /// kept separate from `numerical_policy` so storage/placement effects can be qualified
-    /// independently from quantization effects.
+    /// This is the physical placement, storage, restoration and execution policy (GPU vs
+    /// host-backed KV, RAM/NVMe restore, prefix reuse, progressive KV, CoW, graph capture,
+    /// context capacity). The policy is kept separate from `numerical_policy`, so
+    /// storage/placement effects can be qualified independently from quantization effects.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub placement_policy: serde_json::Value,
     pub scoring_policy: ScoringPolicy,
-    /// The shard this run scored, when the selection was partitioned across jobs.
+    /// This is the shard this run scored. The value is present for a selection
+    /// that was partitioned across jobs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shard: Option<ShardRef>,
     /// The environment the collector can name without secrets.
@@ -238,22 +250,27 @@ pub struct RunResults {
 
 /// The declared comparison mode of the governed comparison entry point.
 ///
-/// - `SameModel` (`same-model`): strict engine/kernel comparison on the same checkpoint,
-///   same tokenizer, and identical `numerical_policy`; any undeclared precision or KV-cache
-///   difference is refused.
+/// - `SameModel` (`same-model`): strict engine/kernel comparison on the same checkpoint, same
+///   tokenizer, and identical `numerical_policy`. Any undeclared precision or KV-cache difference
+///   is refused.
 /// - `SameRepresentation` (`same-representation`): declared placement/storage/restoration
-///   comparison on the same checkpoint, same tokenizer, and identical precision/KV representation
-///   (e.g., GPU-resident vs host-backed KV, uninterrupted vs RAM/NVMe-restored, shared vs
-///   independent prefix, progressive KV growth/contraction, CoW concurrent, graph vs eager,
-///   or different context-capacity placement tiers); refuses any quantization/precision drift
-///   while allowing `placement_policy` and `context_limit` to differ.
-/// - `CrossPrecision` (`cross-precision`): declared precision comparison on the same
-///   checkpoint and tokenizer (e.g., Hadamard INT8 vs FP16 KV cache, or FP32 vs FP16
-///   activations), requiring explicit non-empty `numerical_policy` on both runs and exact
-///   same-tokenizer coverage.
-/// - `CrossModel` (`cross-model`): declared comparison across different checkpoints or
-///   quantization files; token-denominated metrics and `bpb_scored` are refused across
-///   different tokenizers.
+///   comparison on the same checkpoint, same tokenizer, and identical precision/KV
+///   representation. This mode refuses any quantization/precision drift while allowing
+///   `placement_policy` and `context_limit` to differ. Examples:
+///   - GPU-resident vs host-backed KV.
+///   - Uninterrupted vs RAM/NVMe-restored.
+///   - Shared vs independent prefix.
+///   - Progressive KV growth/contraction.
+///   - CoW concurrent.
+///   - Graph vs eager.
+///   - Different context-capacity placement tiers.
+/// - `CrossPrecision` (`cross-precision`): declared precision comparison on the same checkpoint
+///   and tokenizer. Examples are Hadamard INT8 vs FP16 KV cache, or FP32 vs FP16 activations. This
+///   mode requires explicit non-empty `numerical_policy` on both runs and exact same-tokenizer
+///   coverage.
+/// - `CrossModel` (`cross-model`): declared comparison across different checkpoints
+///   or quantization files. Token-denominated metrics and `bpb_scored` are refused across different
+///   tokenizers.
 ///
 /// There is no default mode: an undeclared comparison is not valid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,7 +282,7 @@ pub enum ComparisonMode {
 }
 
 impl ComparisonMode {
-    /// Parses the `--mode` value; there is no default.
+    /// Parses the `--mode` value. There is no default.
     pub fn parse(value: &str) -> Result<Self, String> {
         match value {
             "same-model" => Ok(Self::SameModel),
@@ -291,8 +308,9 @@ impl ComparisonMode {
 
 /// Projects a `numerical_policy` object onto its numerical-representation keys (precision,
 /// weight/activation/accumulation/KV/recurrent representation and transforms), excluding
-/// capacity/placement fields (`context_limit`) so storage/placement comparisons can enforce
-/// exact representation equality across different context limits or residency tiers.
+/// capacity/placement fields (`context_limit`). For that reason, storage/placement
+/// comparisons can enforce exact representation equality across different context limits or
+/// residency tiers.
 pub fn representation_policy_of(
     numerical_policy: &serde_json::Value,
 ) -> serde_json::Map<String, serde_json::Value> {
@@ -492,11 +510,12 @@ fn is_token_denominated(metric: &str) -> bool {
 
 /// The compatibility boundary of the governed comparison entry point.
 ///
-/// Every check here is a refusal, not a repair: two runs are comparable only
-/// when they scored the same corpus with the same scoring policy over the same
-/// effective per-document coverage, and their declared mode states what may
-/// differ. The policy's numeric fields and `include_prompt_logprobs` determine
-/// which bytes are scored, so they are compared and not merely reported.
+/// Every validation here is a refusal, not a repair. Two runs are comparable only
+/// where both scored the same corpus with the same scoring policy over the same
+/// effective per-document coverage. Their declared mode must also state what
+/// may differ. The policy's numeric fields and `include_prompt_logprobs`
+/// determine which bytes are scored, so they are compared and not merely
+/// reported.
 pub fn check_comparison_compatibility(
     reference: &RunResults,
     candidate: &RunResults,

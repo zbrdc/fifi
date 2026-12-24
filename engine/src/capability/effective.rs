@@ -1,24 +1,23 @@
 //! The effective configuration: every resolved value with where it came
 //! from.
 //!
-//! Resolution itself stays exactly where it always was —
-//! `Q36Settings::new` and its per-setting rules, with their current
-//! per-key precedence (a config member, else one named environment
-//! fallback where a setting has one, else a default). This module adds
-//! no rule of its own: given the options, the environment fallback, and
-//! the resolved settings, it names each principal value's origin. That
-//! keeps preflight, startup, and this view in agreement by construction
-//! — there is one resolver, and three renderers of its result.
+//! Resolution itself stays exactly where it always was: `Q36Settings::new` and
+//! its per-setting rules. Their current per-key precedence is: a config member,
+//! else one named environment fallback where a setting has one, else a default.
+//! This module adds no rule of its own. Given the options, the environment
+//! fallback, and the resolved settings, it names each principal value's origin.
+//! That keeps preflight, startup, and this view in agreement by construction —
+//! there is one resolver, and three renderers of its result.
 //!
-//! Origins are deliberately coarse and honest. `Derived` is only for
-//! values computed from other resolved settings by the resolver itself
-//! (today: the MLX prefill reserve and the dense session cap).
-//! `Ignored` is for members the active backend reads past, reported
-//! from the resolver's own `ignored_mlx_keys` list. One exception is
-//! computed here rather than disclosed by the resolver: `compile_program_limit`
-//! refuses an explicit CUDA value instead of ignoring it, so it can never
-//! appear in `ignored_mlx_keys`; its row reports `IgnoredOnThisBackend` on
-//! CUDA by construction (only the default is CUDA-reachable).
+//! Origins are deliberately coarse and honest. `Derived` is only for values
+//! computed from other resolved settings by the resolver itself. Today these
+//! values are the MLX prefill reserve and the dense session cap. `Ignored` is
+//! for members the active backend reads past, reported from the resolver's own
+//! `ignored_mlx_keys` list. One exception is computed here rather than
+//! disclosed by the resolver. `compile_program_limit` refuses an explicit CUDA
+//! value instead of ignoring it, so it can never appear in `ignored_mlx_keys`.
+//! Its row reports `IgnoredOnThisBackend` on CUDA by construction (only the
+//! default is CUDA-reachable).
 
 use serde::Serialize;
 
@@ -71,9 +70,9 @@ fn present<T>(value: &Option<T>) -> Origin {
     }
 }
 
-/// The principal Qwen3.6 settings with origins. `env_cache_limit` is the
-/// `Q36_CACHE_LIMIT` fallback exactly as the factory reads it; callers
-/// in a diagnostic process read the real environment, tests inject.
+/// Returns the principal Qwen3.6 settings with their origins. `env_cache_limit`
+/// is the `Q36_CACHE_LIMIT` fallback exactly as the factory reads it. Callers
+/// in a diagnostic process read the real environment, and tests inject.
 pub(crate) fn q36_effective(
     options: &Q36Options,
     env_cache_limit: Option<&str>,
@@ -269,8 +268,8 @@ fn mlx_switch(key: &'static str, name: &str) -> EffectiveSetting {
     row(key, mlx_switch_text(value.as_deref()), env_origin(&value))
 }
 
-/// The Qwen disk-experts override: automatic when unset, `on` for `1`, `off` for `0`, and a
-/// value that is neither is named as ignored.
+/// The Qwen disk-experts override is automatic for an unset value, `on` for `1`, `off` for
+/// `0`, and any other value is named as ignored.
 fn disk_experts_row() -> EffectiveSetting {
     use crate::family::qwen::qwen36::settings::DiskExperts;
     let value = std::env::var_os("FIFI_Q36_MLX_DISK_EXPERTS");
@@ -287,8 +286,9 @@ fn disk_experts_row() -> EffectiveSetting {
     row("mlx_disk_experts", text, env_origin(&value))
 }
 
-/// A switch that is on only for `1`, rendered with the first condition the executor also needs
-/// when it is not met, and with the value named when it is not `1`.
+/// The function renders the text of a switch that is on only for `1`. The text includes the
+/// first unmet condition the executor also needs, and names the value for anything other than
+/// `1`.
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -340,8 +340,9 @@ fn request_kv_text(
     )
 }
 
-/// The pair path needs request-sized prefill, the shared-page pipeline and disk-backed experts;
-/// the last is decided when the model opens, so a pair that meets the other two reports it.
+/// The pair path needs request-sized prefill, the shared-page pipeline and disk-backed experts.
+/// The last is decided at the time the model opens, so a pair that meets the other two reports
+/// it.
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -374,7 +375,8 @@ fn prefill_pair_text(
     }
 }
 
-/// The policy the executor will run: off whenever the pair path is off.
+/// The text gives the policy the executor will run. The policy is off for a
+/// pair path that is off.
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -387,9 +389,9 @@ fn prefill_pair_policy_text(parsed: &str, request_prefill: bool, pipeline: bool)
     }
 }
 
-/// The expert staging switches are automatic: unset, the start turns them on when its experts
-/// stream from disk. A set variable decides (`on` is the one enabling value, `0` is off) and
-/// any other value is named as ignored and counted off.
+/// The expert staging switches are automatic: unset, the start turns them on for a model
+/// whose experts stream from disk. A set variable decides (`on` is the one enabling value,
+/// `0` is off) and any other value is named as ignored and counted off.
 fn staging_switch_text(value: Option<&std::ffi::OsStr>, on: &str) -> String {
     match value {
         None => "auto (on when the experts stream from disk)".into(),
@@ -415,9 +417,9 @@ fn env_origin<T>(value: &Option<T>) -> Origin {
     }
 }
 
-/// The expert read-run policy. A value other than `prefill` is reported as off with the value
-/// named. For Flint, FIFI_FLINT_MLX_EXPERT_READ_RUNS (off, `prefill` or `1`) takes precedence
-/// when set, and the row says so.
+/// The row reports the expert read-run policy. A value other than `prefill` is reported as
+/// off with the value named. For Flint, a set FIFI_FLINT_MLX_EXPERT_READ_RUNS (off, `prefill`
+/// or `1`) takes precedence, and the row says so.
 fn read_runs_row(flint: bool) -> EffectiveSetting {
     let legacy = flint
         .then(|| std::env::var_os("FIFI_FLINT_MLX_EXPERT_READ_RUNS"))
@@ -454,8 +456,8 @@ fn legacy_read_runs_text(value: Option<&std::ffi::OsStr>) -> String {
     }
 }
 
-/// Whether the shared expert overlaps the CPU reads. For Flint, FIFI_FLINT_MLX_EXPERT_PIPELINE
-/// takes precedence when set.
+/// The row reports whether the shared expert overlaps the CPU reads. For Flint, a set
+/// FIFI_FLINT_MLX_EXPERT_PIPELINE takes precedence.
 fn overlap_row(flint: bool) -> EffectiveSetting {
     let legacy = flint
         .then(|| std::env::var_os("FIFI_FLINT_MLX_EXPERT_PIPELINE"))
@@ -650,8 +652,8 @@ pub(crate) fn flint_effective_for_build() -> Result<Vec<EffectiveSetting>, crate
 /// a family-specific `EffectiveSetting` view (`q36_effective`, `flash_mlx_effective`,
 /// `flint_effective_for_build`).
 ///
-/// Every populated field reflects a genuinely resolved value and its origin; optional fields stay
-/// `None` rather than guessing when a backend determines a property dynamically after load.
+/// Every populated field reflects a genuinely resolved value and its origin. Optional fields stay
+/// `None` rather than guessing for a property that a backend determines dynamically after load.
 #[derive(Clone, Debug)]
 pub(crate) struct ServedEffectiveInput {
     pub(crate) backend: &'static str,

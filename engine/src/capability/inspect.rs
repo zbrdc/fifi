@@ -1,11 +1,11 @@
 //! What is in a model directory, read without loading any weights.
 //!
 //! GGUF facts come from the shared `GgufHeader` parse, which stops at the end of
-//! the tensor table and never reads payloads; safetensors directories are
+//! the tensor table and never reads payloads. Safetensors directories are
 //! inventoried by file size only (the loaders stay the authority on shard
-//! contents). A directory that cannot be inventoried at all is an error;
-//! a directory whose files merely look wrong is a report the preflight
-//! verdict explains.
+//! contents). A directory that cannot be inventoried at all is an error. A
+//! directory whose files merely look wrong is a report the preflight verdict
+//! explains.
 
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -13,14 +13,14 @@ use std::path::{Path, PathBuf};
 use crate::EngError;
 use crate::weights::MetaValue;
 
-/// Header cap for a scanned GGUF file. The real Qwen3.6 header (metadata
-/// plus tensor table) is well under this; the cap exists so a hostile or
-/// truncated file cannot make inspection read unboundedly.
+/// This is the header cap for a scanned GGUF file. The real Qwen3.6 header
+/// (metadata plus tensor table) is well under this cap. The cap exists so a
+/// hostile or truncated file cannot make inspection read unboundedly.
 const GGUF_HEADER_CAP_BYTES: u64 = 64 << 20;
 
-/// The four files every engine entry reads from its `tokenizer_dir`
-/// (`doc/reference/models.md`); whether their contents match a family's
-/// pinned release is the tokenizer loader's check, not this inventory's.
+/// These are the four files every engine entry reads from its `tokenizer_dir`
+/// (`doc/reference/models.md`). Whether their contents match a family's pinned
+/// release is the tokenizer loader's check, not this inventory's.
 pub const TOKENIZER_FILES: [&str; 4] = [
     "tokenizer.json",
     "tokenizer_config.json",
@@ -38,7 +38,8 @@ pub struct FileFact {
 pub struct GgufFact {
     pub file: String,
     pub file_bytes: u64,
-    /// `general.architecture` from the header, when it is a string.
+    /// This field holds the header's `general.architecture`, for a header value
+    /// that is a string.
     pub architecture: Option<String>,
     pub tensor_count: usize,
     /// `<architecture>.decision.type` from the header, `None` for a missing key or a
@@ -76,9 +77,10 @@ pub struct ModelInspection {
 }
 
 impl ModelInspection {
-    /// Identifies a candidate family from `config.json` `model_type` metadata when exactly one
-    /// registered family matches. Conflicting evidence returns `None` rather than choosing by row
-    /// order; only that family's loader establishes compatibility or memory fit.
+    /// Identifies a candidate family from `config.json` `model_type` metadata, under the
+    /// condition that exactly one registered family matches. Conflicting evidence returns `None`
+    /// rather than choosing by row order. Only that family's loader establishes compatibility or
+    /// memory fit.
     pub(crate) fn detected_family(&self) -> Option<&'static str> {
         use crate::family::{QWEN3_6_35B_A3B, QWEN3_8_27B_DENSE, QWEN3_8_FLASH_NEXT};
         let families: &[(&str, &[&str])] = &[
@@ -179,12 +181,12 @@ fn checkpoint(message: String) -> EngError {
     EngError::Checkpoint(format!("model inspection: {message}"))
 }
 
-/// Inspect a model path: a directory of weights, or one GGUF file (a `.gguf` name, an Ollama
-/// blob that only starts with the GGUF magic, or any shard of a split set). A file names its own
-/// weights only: its siblings are not counted, and `config.json` and tokenizer files are looked
-/// for beside it. Tokenizer presence is read from `tokenizer_dir` (pass the same path twice for
-/// the usual one-directory layout). A symlink is judged by its own name: a link to one shard of a
-/// split set is that one file unless its name follows the split pattern.
+/// Inspect a model path: a directory of weights, or one GGUF file. Such a file is a `.gguf` name,
+/// an Ollama blob that only starts with the GGUF magic, or any shard of a split set. A file names
+/// its own weights only: its siblings are not counted, and `config.json` and tokenizer files are
+/// looked for beside it. Tokenizer presence is read from `tokenizer_dir` (pass the same path
+/// twice for the usual one-directory layout). A symlink is judged by its own name. A link to one
+/// shard of a split set is that one file, except for a name that follows the split pattern.
 pub fn inspect(model_path: &Path, tokenizer_dir: &Path) -> Result<ModelInspection, EngError> {
     crate::storage_guard::require_local(model_path, "model weights")?;
     let from_file = crate::family::gguf_select::is_gguf_file(model_path);
@@ -319,9 +321,9 @@ pub fn inspect(model_path: &Path, tokenizer_dir: &Path) -> Result<ModelInspectio
     })
 }
 
-/// Whether the GGUF at `path` declares an Inkling architecture: an Inkling text
-/// checkpoint reads its sidecar files from its parent directory, unlike other
-/// bare GGUFs, which are their own tokenizer.
+/// Returns whether the GGUF at `path` declares an Inkling architecture. An
+/// Inkling text checkpoint reads its sidecar files from its parent directory,
+/// unlike other bare GGUFs, which are their own tokenizer.
 pub(crate) fn gguf_is_inkling(path: &Path) -> bool {
     crate::weights::shared_header(path, GGUF_HEADER_CAP_BYTES)
         .ok()
@@ -388,10 +390,10 @@ fn gguf_fact(path: &Path, file_bytes: u64) -> Result<GgufFact, EngError> {
     })
 }
 
-/// The `model_type` strings of a `config.json`: root and `text_config`,
-/// the two places `FamilySpec::check_config` accepts them. A config that
-/// cannot be parsed yields none; the loader's own parse stays the
-/// authority and reports the real error at load time.
+/// Returns the `model_type` strings of a `config.json`: root and `text_config`,
+/// the two places `FamilySpec::check_config` accepts them. A config that cannot
+/// be parsed yields none. The loader's own parse stays the authority and
+/// reports the real error at load time.
 fn read_model_types(path: &Path) -> Option<Vec<String>> {
     let text = std::fs::read(path).ok()?;
     let root: serde_json::Value = serde_json::from_slice(&text).ok()?;

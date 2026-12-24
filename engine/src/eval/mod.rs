@@ -3,8 +3,8 @@
 //! One evaluation vocabulary for every model family and backend, so a quality claim means the
 //! same thing wherever it is made:
 //!
-//! - [`metrics`] turns a scored document into bits-per-byte, negative log-likelihood and
-//!   perplexity, and aggregates documents into equal-weight domain and corpus summaries.
+//! - [`metrics`] turns a scored document into bits-per-byte, negative log-likelihood
+//!   and perplexity, and aggregates documents into equal-weight domain and corpus summaries.
 //! - [`corpus`] reads and verifies versioned corpus manifests, document digests, split isolation
 //!   and 13-token-shingle decontamination.
 //! - [`stats`] makes document-level paired comparisons: paired bootstrap intervals, exact sign
@@ -13,14 +13,15 @@
 //!   frontiers.
 //! - [`provenance`] records and verifies the identity of one evaluation run: model and tokenizer
 //!   hashes, corpus version, engine commit, hardware, configuration and numerical policy.
-//! - [`resume`] persists per-document results and shard identity atomically for resumable and
-//!   cancellation-safe evaluation.
+//! - [`resume`] persists per-document results and shard identity atomically for resumable
+//!   and cancellation-safe evaluation.
 //!
 //! The primary cross-tokenizer measure is bits per byte (bpb): `(-sum log2 p(token)) /
-//! UTF-8 bytes of the scored text`. The byte count is a property of the text, not of the
-//! tokenizer, so two models with different vocabularies are compared on identical scored bytes.
-//! Per-token negative log-likelihood and perplexity are reported beside it; they depend on the
-//! tokenizer and are never used for a cross-model ranking.
+//! UTF-8 bytes of the scored text`.
+//! The byte count is a property of the text, not of the tokenizer, so two models with different
+//! vocabularies are compared on identical scored bytes. Per-token negative log-likelihood and
+//! perplexity are reported beside it. They depend on the tokenizer and are never used for a
+//! cross-model ranking.
 
 pub mod corpus;
 pub mod metrics;

@@ -7,8 +7,8 @@
 //!   tokens under the raw model distribution (no sampling transform).
 //! - `bpb = bits / document_bytes`. `document_bytes` is the UTF-8 length of the document text,
 //!   identical for every tokenizer. The first token of a document has no preceding row and is
-//!   not scored; its bytes stay in the denominator. The resulting bias is at most the first
-//!   token's byte length and shrinks with document length; documents shorter than the corpus
+//!   not scored. Its bytes stay in the denominator. The resulting bias is at most the first
+//!   token's byte length and shrinks with document length. Documents shorter than the corpus
 //!   minimum are refused by the corpus policy rather than silently biased.
 //! - `bpb_scored = bits / scored_bytes`, the denominator restricted to the bytes the scored
 //!   tokens emit. It is reported for transparency and is not used for cross-model ranking,
@@ -20,9 +20,10 @@
 //! would otherwise serialize as a JSON `null` and read as a missing value.
 //!
 //! Domain and corpus summaries weight every document equally. The overall score is the
-//! equal-weight mean of the domain scores, matching the pretraining-validation convention:
-//! a domain with longer documents must not dominate the corpus score. Pooled figures
-//! (`total bits / total bytes`) are reported beside the equal-weight ones as diagnostics.
+//! equal-weight mean of the domain scores. The equal-weight mean matches the
+//! pretraining-validation convention: a domain with longer documents must not dominate the
+//! corpus score. Pooled figures (`total bits / total bytes`) are reported beside the
+//! equal-weight ones as diagnostics.
 
 use serde::{Deserialize, Serialize};
 
@@ -37,9 +38,8 @@ pub const LN2: f64 = std::f64::consts::LN_2;
 /// The exact UTF-8 byte span `[start_byte, end_byte)` of the corpus document that was scored.
 ///
 /// Under full-document scoring (`plan_chunks`), every token after the single unscored first
-/// token is scored through the end of the document, so `start_byte` is the UTF-8 byte length
-/// of the unscored first token, `end_byte == document_bytes`, and
-/// `end_byte - start_byte == scored_bytes`.
+/// token is scored through the end of the document. Therefore `start_byte` is the UTF-8 byte
+/// length of the unscored first token, `end_byte == document_bytes`, and `end_byte - start_byte == scored_bytes`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceSpan {
     pub start_byte: u64,
@@ -64,8 +64,8 @@ pub struct DocumentMetrics {
     pub document_bytes: u64,
     /// UTF-8 bytes emitted by the scored tokens.
     pub scored_bytes: u64,
-    /// Exact UTF-8 byte span `[start_byte, end_byte)` of the source document that was scored,
-    /// when recorded by full-document scoring. Required for cross-tokenizer comparisons.
+    /// Under full-document scoring, this field holds the exact UTF-8 byte span `[start_byte, end_byte)`
+    /// of the source document that was scored. Cross-tokenizer comparisons require the span.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_span: Option<SourceSpan>,
     /// `nll_nats / ln 2`.
@@ -78,7 +78,8 @@ pub struct DocumentMetrics {
     pub mean_nll_nats: f64,
     /// `exp(mean_nll_nats)`.
     pub perplexity: f64,
-    /// Mean full-vocabulary entropy over the scored tokens, in nats, when the engine reported it.
+    /// This field holds the mean full-vocabulary entropy over the scored tokens, in nats, for a
+    /// case in which the engine reported it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entropy_nats: Option<f64>,
     /// How many scoring requests the document needed (one per context window).
@@ -88,7 +89,7 @@ pub struct DocumentMetrics {
 impl DocumentMetrics {
     /// Builds and validates the measures of one document. `bits` is the summed negative
     /// log-likelihood in bits and `entropy_nats` the token-weighted mean entropy over the scored
-    /// tokens; `entropy_nats` is weighted by the scored tokens of each chunk by the caller.
+    /// tokens. `entropy_nats` is weighted by the scored tokens of each chunk by the caller.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         document_id: impl Into<String>,
@@ -229,17 +230,21 @@ pub struct DomainSummary {
     pub documents: usize,
     /// Mean of the document `bpb` values: every document has the same weight.
     pub mean_bpb: f64,
-    /// Mean of the document `bpb_scored` values, present when every document has one.
+    /// This field holds the mean of the document `bpb_scored` values, for a
+    /// corpus in which every document has one.
     pub mean_bpb_scored: Option<f64>,
     /// Mean of the document mean negative log-likelihoods, in nats.
     pub mean_nll_nats: f64,
     /// `exp(mean_nll_nats)` over the document-equal mean.
     pub perplexity: f64,
-    /// Total bits over total document bytes; a token-weighted diagnostic, not the domain score.
+    /// This field holds the total bits over total document bytes. It is a token-weighted
+    /// diagnostic, not the domain score.
     pub pooled_bpb: f64,
-    /// Total bits over total scored bytes; a diagnostic.
+    /// This field holds the total bits over total scored bytes. It is a
+    /// diagnostic.
     pub pooled_bpb_scored: Option<f64>,
-    /// `exp(total nll_nats / total scored_tokens)`; a token-weighted diagnostic.
+    /// This field holds `exp(total nll_nats / total scored_tokens)`. It is a
+    /// token-weighted diagnostic.
     pub pooled_perplexity: f64,
     pub tokens: u64,
     pub scored_tokens: u64,
@@ -256,7 +261,8 @@ pub struct CorpusSummary {
     pub overall_bpb_scored: Option<f64>,
     pub overall_mean_nll_nats: f64,
     pub overall_perplexity: f64,
-    /// Total bits over total document bytes; a pooled diagnostic.
+    /// This field holds the total bits over total document bytes. It is a
+    /// pooled diagnostic.
     pub pooled_bpb: f64,
     pub pooled_bpb_scored: Option<f64>,
     pub pooled_perplexity: f64,
@@ -513,12 +519,12 @@ mod tests {
     }
 }
 
-/// Generated aggregation-conservation properties. The shared property harness
-/// has not landed on canonical main; the generator, reference model and
-/// predicate below are prepared to move into it unchanged. The reference uses
-/// deliberately different formulations: pooled BPB as a byte-weighted mean of
-/// document BPBs, macro BPB by explicit nested accumulation, and pooled
-/// perplexity through `exp2`.
+/// This module holds generated aggregation-conservation properties. The shared
+/// property harness has not landed on canonical main. The generator, reference
+/// model and predicate below are prepared to move into it unchanged. The
+/// reference uses deliberately different formulations. The formulations are
+/// pooled BPB as a byte-weighted mean of document BPBs, macro BPB by explicit
+/// nested accumulation, and pooled perplexity through `exp2`.
 #[cfg(test)]
 mod aggregation_property_tests {
     use super::*;

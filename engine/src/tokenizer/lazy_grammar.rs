@@ -1,11 +1,11 @@
 //! Model-agnostic lazy trigger/bound grammar controller for constrained generation spans.
 //!
 //! During unconstrained prose or reasoning (`GrammarPhase::Unconstrained`), the controller does
-//! zero bitmask work and only advances a KMP prefix-function matcher over the emitted token IDs.
-//! Once a configured trigger sequence matches (or a bound token locks forced completion of the
-//! remaining trigger tokens), the controller activates a `ConstraintMatcher` and produces
-//! GPU-ready packed `u32` logit bitmasks (`ceil(vocab / 32)` words, bit = 1 for allowed, 0 for
-//! disallowed).
+//! zero bitmask work. The controller only advances a KMP prefix-function matcher over the
+//! emitted token IDs. Once a configured trigger sequence matches (or a bound token locks forced
+//! completion of the remaining trigger tokens), the controller activates a `ConstraintMatcher`.
+//! The controller then produces GPU-ready packed `u32` logit bitmasks (`ceil(vocab / 32)` words,
+//! bit = 1 for allowed, 0 for disallowed).
 //!
 //! After the end-of-sequence token is emitted, all tokens except EOS are masked. Speculative
 //! verification can push checkpoints up to `max_drafts + 2` and roll back across partial draft
@@ -41,7 +41,7 @@ impl std::error::Error for ConstraintError {}
 pub enum GrammarPhase {
     /// Free generation: no logit bitmask is produced and the matcher is not invoked.
     Unconstrained,
-    /// A bound token locked the trigger transition; force `trigger_tokens[next_idx..]` one by one.
+    /// A bound token locked the trigger transition. Force `trigger_tokens[next_idx..]` one by one.
     ForcingTrigger { next_idx: usize },
     /// Inside a constrained span: the `ConstraintMatcher` supplies the allowed-token bitmask.
     Constrained,
@@ -66,8 +66,8 @@ impl GrammarPhase {
 
 /// GPU-ready packed logit bitmask (`ceil(vocab / 32)` `u32` words).
 ///
-/// Bit `i % 32` of `words[i / 32]` is `1` when token `i` is allowed and `0` when disallowed.
-/// Padding bits beyond `vocab` in the final word are always kept clear (`0`).
+/// Bit `i % 32` of `words[i / 32]` is `1` for an allowed token `i` and `0` for a disallowed
+/// token. Padding bits beyond `vocab` in the final word are always kept clear (`0`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogitBitmask {
     pub words: Vec<u32>,
@@ -101,7 +101,8 @@ impl LogitBitmask {
         Self { words, vocab }
     }
 
-    /// Creates a bitmask that allows only `token_id` (if within `0..vocab`).
+    /// Creates a bitmask that allows only `token_id` (for a token within
+    /// `0..vocab`).
     pub fn single(vocab: usize, token_id: u32) -> Self {
         let mut mask = Self::empty(vocab);
         mask.set(token_id, true);
@@ -194,15 +195,15 @@ pub trait ConstraintMatcher: Send {
 
     /// Advances the constraint state by `token_id`.
     ///
-    /// Returns `Ok(true)` when the constrained span has cleanly terminated, or `Ok(false)` to stay
-    /// in [`GrammarPhase::Constrained`].
+    /// Returns `Ok(true)` for a constrained span that has cleanly terminated, or `Ok(false)` to
+    /// stay in [`GrammarPhase::Constrained`].
     fn accept_token(&mut self, token_id: u32) -> Result<bool, ConstraintError>;
 
     /// Pushes a state snapshot for speculative verification rollback.
     fn checkpoint(&mut self) -> Result<(), ConstraintError>;
 
-    /// Rolls back `depth` pushed checkpoints (`depth == 0` is a no-op; `depth == 1` restores the
-    /// most recent checkpoint and pops it).
+    /// Rolls back `depth` pushed checkpoints. `depth == 0` is a no-op. `depth == 1` restores the
+    /// most recent checkpoint and pops it.
     fn rollback(&mut self, depth: usize) -> Result<(), ConstraintError>;
 
     /// Resets the matcher to its initial state for a subsequent constrained span.
@@ -244,18 +245,20 @@ pub struct LazyGrammarConfig {
     /// Optional trigger-start token that locks the transition immediately and forces any remaining
     /// `trigger_tokens` one by one before entering [`GrammarPhase::Constrained`].
     pub bound_token_id: Option<u32>,
-    /// Maximum speculative draft tokens per verification round; checkpoint stack capacity is
-    /// `max_drafts + 2`.
+    /// This field is the maximum number of speculative draft tokens per verification round.
+    /// Checkpoint stack capacity is `max_drafts + 2`.
     pub max_drafts: usize,
-    /// When true (default for trigger-driven spans), completing a constrained span returns to
-    /// [`GrammarPhase::Unconstrained`] so another trigger can activate later in the reply.
-    /// When false, completing a constrained span transitions to [`GrammarPhase::Finished`].
+    /// For a true value (default for trigger-driven spans), completing a constrained span
+    /// returns to [`GrammarPhase::Unconstrained`] so another trigger can activate later in
+    /// the reply. For a false value, completing a constrained span transitions to
+    /// [`GrammarPhase::Finished`].
     pub reenter_after_span: bool,
 }
 
 impl LazyGrammarConfig {
     /// Creates a trigger-driven configuration with sensible defaults (`max_drafts = 16`,
-    /// `reenter_after_span = true` when triggered or `false` when always-constrained).
+    /// `reenter_after_span = true` for a triggered configuration or `false` for an
+    /// always-constrained one).
     pub fn new(vocab: usize, eos_token_id: u32, trigger_tokens: Vec<u32>) -> Self {
         let reenter_after_span = !trigger_tokens.is_empty();
         Self {
@@ -327,8 +330,9 @@ pub struct LazyGrammarController<M: ConstraintMatcher = Box<dyn ConstraintMatche
 }
 
 impl<M: ConstraintMatcher> LazyGrammarController<M> {
-    /// Builds a new controller. Starts in [`GrammarPhase::Constrained`] if both `trigger_tokens`
-    /// and `bound_token_id` are empty, otherwise starts in [`GrammarPhase::Unconstrained`].
+    /// Builds a new controller. Starts in [`GrammarPhase::Constrained`] with both
+    /// `trigger_tokens` and `bound_token_id` empty. Otherwise it starts in
+    /// [`GrammarPhase::Unconstrained`].
     pub fn new(config: LazyGrammarConfig, matcher: M) -> Self {
         let initial_phase = if config.trigger_tokens.is_empty() && config.bound_token_id.is_none() {
             GrammarPhase::Constrained
@@ -378,11 +382,12 @@ impl<M: ConstraintMatcher> LazyGrammarController<M> {
         &self.phase
     }
 
-    /// The digest that names this controller: the active grammar (its vocabulary size, trigger
-    /// tokens, bound token, re-entry rule and checkpoint budget), its phase and its position in
-    /// the trigger match. The matcher itself is not named here, because a `ConstraintMatcher` has
-    /// no identity to hash. This is an identity for comparing two controllers, not a serialized
-    /// form: the controller's own snapshots keep the restorable state.
+    /// Returns the digest that names this controller: the active grammar, its phase and its
+    /// position in the trigger match. For the active grammar, the digest covers its vocabulary
+    /// size, trigger tokens, bound token, re-entry rule and checkpoint budget. The matcher itself
+    /// is not named here, because a `ConstraintMatcher` has no identity to hash. This is an
+    /// identity for comparing two controllers, not a serialized form: the controller's own
+    /// snapshots keep the restorable state.
     pub fn state_digest(&self) -> String {
         crate::family::execution_identity::digest_of(
             "fifi-grammar-v1",
@@ -409,12 +414,12 @@ impl<M: ConstraintMatcher> LazyGrammarController<M> {
         self.kmp_state
     }
 
-    /// Number of active checkpoints on the speculative verify stack.
+    /// Number of active checkpoints on the stack of speculative verification.
     pub fn checkpoint_depth(&self) -> usize {
         self.checkpoints.len()
     }
 
-    /// Maximum checkpoints allowed on the speculative verify stack (`max_drafts + 2`).
+    /// Maximum checkpoints allowed on the stack of speculative verification (`max_drafts + 2`).
     pub fn max_checkpoints(&self) -> usize {
         self.max_checkpoints
     }
@@ -424,7 +429,8 @@ impl<M: ConstraintMatcher> LazyGrammarController<M> {
         &self.matcher
     }
 
-    /// Produces the logit bitmask for the next decode step, or `Ok(None)` when unconstrained.
+    /// Produces the logit bitmask for the next decode step, or `Ok(None)` in the
+    /// unconstrained phase.
     ///
     /// Fast path: in [`GrammarPhase::Unconstrained`], returns `Ok(None)` immediately without
     /// allocating a bitmask or calling the underlying [`ConstraintMatcher`].
@@ -549,7 +555,7 @@ impl<M: ConstraintMatcher> LazyGrammarController<M> {
         }
     }
 
-    /// Pushes a rollback checkpoint onto the speculative verify stack (capacity `max_drafts + 2`).
+    /// Pushes a rollback checkpoint onto the stack of speculative verification (capacity `max_drafts + 2`).
     pub fn checkpoint(&mut self) -> Result<(), ConstraintError> {
         if let GrammarPhase::Failed(reason) = &self.phase {
             return Err(ConstraintError(reason.clone()));
@@ -573,8 +579,8 @@ impl<M: ConstraintMatcher> LazyGrammarController<M> {
         Ok(())
     }
 
-    /// Rolls back `depth` checkpoints (`depth == 0` is a no-op; `depth == 1` restores the most
-    /// recent checkpoint). Rolling back past a speculative failure restores the saved healthy state.
+    /// Rolls back `depth` checkpoints. `depth == 0` is a no-op. `depth == 1` restores the most
+    /// recent checkpoint. Rolling back past a speculative failure restores the saved healthy state.
     pub fn rollback(&mut self, depth: usize) -> Result<(), ConstraintError> {
         if depth == 0 {
             return Ok(());
@@ -600,7 +606,7 @@ impl<M: ConstraintMatcher> LazyGrammarController<M> {
     }
 
     /// Discards saved checkpoints while keeping the current accepted state (e.g. after a
-    /// speculative verify round commits).
+    /// speculative verification round commits).
     pub fn clear_checkpoints(&mut self) {
         self.checkpoints.clear();
     }
@@ -708,8 +714,9 @@ struct JsonEnvelopeState {
 }
 
 impl JsonEnvelopeState {
-    /// Tries to advance the JSON envelope state across the bytes of one token piece.
-    /// Returns `Some(next_state)` if valid, or `None` if the piece breaks envelope validity.
+    /// Tries to advance the JSON envelope state across the bytes of one token piece. Returns
+    /// `Some(next_state)` for a valid piece, or `None` for a piece that breaks envelope
+    /// validity.
     fn step_bytes(&self, bytes: &[u8]) -> Option<Self> {
         let mut next = self.clone();
         for &b in bytes {
@@ -902,7 +909,7 @@ impl ReasoningPreamble {
     }
 }
 
-/// Eagerly validates an [`OutputConstraintKind`] schema and tool specification at HTTP request parse time.
+/// Eagerly checks an [`OutputConstraintKind`] schema and tool specification at HTTP request parse time.
 pub fn validate_output_constraint(kind: &OutputConstraintKind) -> Result<(), ConstraintError> {
     match kind {
         OutputConstraintKind::JsonObject => Ok(()),
@@ -1072,7 +1079,7 @@ enum SchemaNode {
     },
 }
 
-/// Compiled JSON Schema arena validated eagerly at request parse/submit time.
+/// Compiled JSON Schema arena checked eagerly at request parse/submit time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SchemaProgram {
     nodes: Vec<SchemaNode>,
@@ -3615,7 +3622,7 @@ impl ToolCallEngine {
         })
     }
 
-    /// Whether a completed constraint must stop generation now. Mistral calls
+    /// Whether a completed constraint must terminate generation now. Mistral calls
     /// have no closing marker: a balanced argument object is a valid stopping
     /// point, but whitespace or another `[TOOL_CALLS]` call may still follow
     /// until EOS.
@@ -6310,7 +6317,7 @@ fn offset_schema_node(node: SchemaNode, offset: usize) -> SchemaNode {
     }
 }
 
-/// [`ConstraintMatcher`] forcing a valid model-protocol tool call with schema-validated arguments.
+/// [`ConstraintMatcher`] forcing a valid model-protocol tool call with schema-checked arguments.
 #[derive(Clone, Debug)]
 pub struct ToolCallConstraintMatcher {
     pieces: Arc<VocabPieces>,

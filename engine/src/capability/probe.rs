@@ -1,10 +1,10 @@
 //! The one hardware probe behind `doctor` and `check`.
 //!
-//! Device memory comes from `kernels::cuda` (the same queries the loaders
-//! use); host memory is parsed from `/proc/meminfo` on Linux. Families keep
-//! their own admission-time reads for now; this probe is the user-facing
-//! report, and consolidating the loaders onto it is follow-up work, not a
-//! silent side effect of adding a report.
+//! Device memory comes from `kernels::cuda` (the same queries the loaders use),
+//! and host memory is parsed from `/proc/meminfo` on Linux. Families keep their
+//! own admission-time reads for now. This probe is the user-facing report.
+//! Consolidating the loaders onto it is follow-up work, not a silent side
+//! effect of adding a report.
 
 use super::Probe;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
@@ -31,19 +31,18 @@ impl CompiledBackends {
         }
     }
 
-    /// True when no GPU backend is compiled in: this binary can serve only
-    /// the `fake` family, whatever the machine holds.
+    /// True with no GPU backend compiled in: this binary can serve only the
+    /// `fake` family, whatever the machine holds.
     pub fn none(&self) -> bool {
         !self.cuda && !self.mlx
     }
 }
 
-/// CUDA facts. Memory figures are for device 0, the default serving
-/// device. A Qwen3.6 engine can also span the devices its
-/// `cuda_devices` setting names; that placement has its own planner
-/// and receipt at load (`family::qwen::qwen36::cuda::placement`), and this
-/// probe does not reproduce it — multi-device figures are per-device
-/// budgets, not one sum.
+/// CUDA facts. Memory figures are for device 0, the default serving device. A
+/// Qwen3.6 engine can also span the devices its `cuda_devices` setting names.
+/// That placement has its own planner and receipt at load
+/// (`family::qwen::qwen36::cuda::placement`), and this probe does not reproduce
+/// it. Multi-device figures are per-device budgets, not one sum.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CudaFacts {
     pub device_count: Probe<usize>,
@@ -57,11 +56,13 @@ pub struct HostFacts {
     pub mem_total_bytes: Probe<u64>,
     pub mem_available_bytes: Probe<u64>,
     /// The bytes of the budget a host plan keeps back (the OS floor, less inside a binding
-    /// cgroup): read from the same host facts as the pair, so a report plans the host the way
-    /// a start does. Not part of the report; `None` plans with the whole OS floor.
+    /// cgroup). The value is read from the same host facts as the pair, so a report plans the
+    /// host the way a start does. The value is not part of the report. `None` plans with the
+    /// whole OS floor.
     #[serde(skip)]
     pub(crate) mem_floor_bytes: Option<u64>,
-    /// How the budget was read (`HostFacts::provenance_note`); not part of the report JSON.
+    /// This is how the budget was read (`HostFacts::provenance_note`). It is not part of
+    /// the report JSON.
     #[serde(skip)]
     pub(crate) mem_provenance: Option<String>,
     pub cpu_threads: usize,
@@ -150,15 +151,14 @@ fn probe_cuda() -> CudaFacts {
     }
 }
 
-/// Host facts only. Unlike `probe`, this is safe inside a serving
-/// process: it reads the host memory figures and the CPU count, and makes no
-/// CUDA call that could latch the backend. The memory pair comes from the
-/// one host reader of `family::mem` (the cgroup-aware budget the families'
-/// host guards admit against, so a preflight plan agrees with the start in a
-/// capped container, on every Linux build); when the cgroup tree cannot be
-/// verified, the pair is the bare `/proc/meminfo` figures with a logged
-/// `cgroup budget unknown` line, so nothing that worked inside a container
-/// goes dark.
+/// Host facts only. Unlike `probe`, this is safe inside a serving process. It
+/// reads the host memory figures and the CPU count, and makes no CUDA call that
+/// could latch the backend. The memory pair comes from the one host reader of
+/// `family::mem`. That reader reads the cgroup-aware budget the families' host
+/// guards admit against. Therefore a preflight plan agrees with the start in a
+/// capped container, on every Linux build. For a cgroup tree that cannot be
+/// verified, the pair is the bare `/proc/meminfo` figures with a logged `cgroup budget unknown`
+/// line. Therefore nothing that worked inside a container goes dark.
 pub(crate) fn probe_host() -> HostFacts {
     let (total, available, floor, provenance) = read_meminfo().map_or_else(
         |reason| {
@@ -209,7 +209,7 @@ fn read_meminfo() -> Result<(u64, u64, u64, String), String> {
 
 /// Resolves integrated vs discrete CUDA [`HardwareClass`] through the authoritative
 /// [`MemoryTopologyClass`](crate::family::hardware_capability::MemoryTopologyClass) contract,
-/// failing closed to [`HardwareClass::IntegratedCuda`] when the driver query is unavailable.
+/// failing closed to [`HardwareClass::IntegratedCuda`] for an unavailable driver query.
 #[cfg(test)]
 pub(crate) const fn resolve_cuda_hardware_class(integrated: Option<bool>) -> HardwareClass {
     HardwareClass::from_cuda_topology(
@@ -219,8 +219,8 @@ pub(crate) const fn resolve_cuda_hardware_class(integrated: Option<bool>) -> Har
 
 /// Resolves `(HardwareClass, Option<pci_bus_id>)` for an active serving CUDA context through
 /// [`MemoryTopologyClass::from_cuda_integrated`](crate::family::hardware_capability::MemoryTopologyClass::from_cuda_integrated)
-/// and the context's cached `cudaDevAttrIntegrated` attribute, which is queried once on first use
-/// (without switching active devices or latching the backend).
+/// and the context's cached `cudaDevAttrIntegrated` attribute. That attribute is queried once on
+/// first use, without switching active devices or latching the backend.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) fn cuda_hardware_profile_for_context(
     ctx: &crate::kernels::cuda::CudaContext,
@@ -336,7 +336,7 @@ pub(crate) fn active_nvidia_pcie_link_in(
 }
 
 /// Returns the live negotiated `(generation, width)` from `/sys/bus/pci/devices` using the
-/// bound `bus_id` when known, or the sole NVIDIA display device when unambiguous.
+/// bound `bus_id` where known, or the sole NVIDIA display device where unambiguous.
 #[cfg(target_os = "linux")]
 #[cfg_attr(
     not(any(test, all(feature = "native-cuda", target_os = "linux"))),
@@ -425,7 +425,8 @@ impl MeasuredTransportDesc {
         })
     }
 
-    /// Returns `true` only when populated from an empirical host measurement.
+    /// Returns `true` only for a value populated from an empirical host
+    /// measurement.
     pub const fn is_measured(self) -> bool {
         matches!(self.source, TransportSource::Measured)
     }
