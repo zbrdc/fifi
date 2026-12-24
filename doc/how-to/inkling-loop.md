@@ -36,7 +36,7 @@ For Apple Silicon, see [Run Inkling 2 Mini on Apple Silicon](inkling.md).
    }
    ```
 
-   Omit `context_limit` on CUDA to let startup plan the largest context that fits free device and host memory (up to the `1,048,576` model limit). On partial-fit GPUs (such as 6 GB laptop cards), progressive physical KV allocation (`FIFI_PROGRESSIVE_KV`, default-on) starts physical KV buffers at `16,384` tokens under the planned ceiling and doubles them on demand as conversations grow.
+   Omit `context_limit` on CUDA to let startup plan the largest context that fits free device and host memory (up to the `1,048,576` model limit). On partial-fit GPUs (such as 6 GB laptop cards), progressive physical KV allocation (`FIFI_PROGRESSIVE_KV`, default-on) starts physical KV buffers at `16,384` tokens under the planned ceiling. The buffers double on demand as conversations grow.
 
 4. Start the server:
 
@@ -45,20 +45,20 @@ For Apple Silicon, see [Run Inkling 2 Mini on Apple Silicon](inkling.md).
    target/release/fifisrv --config inkling-loop.json
    ```
 
-With no backend override set, a 64-bit Linux build with `native-cuda` runs on the first visible CUDA device (`CUDA_VISIBLE_DEVICES` selects a card); any other 64-bit build runs on the CPU.
+With no backend override set, a 64-bit Linux build with `native-cuda` runs on the first visible CUDA device (`CUDA_VISIBLE_DEVICES` selects a card). With no override, any other 64-bit build runs on the CPU.
 For `fifisrv check` on a GGUF directory, pass `--tokenizer-dir` explicitly.
 
 ## Common options
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `FIFI_INKLING_CONTEXT_TOKENS` | auto-planned on CUDA (`8192` on CPU / DSpark) | Context limit override (`1` to `1,048,576`; `context_limit` in the engine JSON entry sets the same bound). |
+| `FIFI_INKLING_CONTEXT_TOKENS` | auto-planned on CUDA (`8192` on CPU / DSpark) | Context limit override (`1` to `1,048,576`. `context_limit` in the engine JSON entry sets the same bound). |
 | `FIFI_INKLING_CPU_REFERENCE` | off | `1` forces CPU execution (`1` on both CPU and CUDA flags fails startup). |
 | `FIFI_INKLING_CUDA_REFERENCE` | off | `1` forces CUDA execution. |
 | `FIFI_INKLING_CUDA_RESIDENT_EXPERT_MIB` | unlimited | Caps VRAM budget for resident packed expert banks (`0` streams all experts). |
-| `FIFI_INKLING_CUDA_RAM_EXPERT_MIB` | auto | Unset or `auto` sizes host-RAM warming via authoritative host headroom when cold layers exist (`0` forces demand paging; positive MiB caps warming). |
-| `FIFI_INKLING_CUDA_PREFILL_ROWS` | auto (`512`–`2048`) | Prompt tokens grouped per prefill chunk (`1` runs single-token prefill; values above `4096` clamp to `4096`). |
+| `FIFI_INKLING_CUDA_RAM_EXPERT_MIB` | auto | Unset or `auto` sizes host-RAM warming via authoritative host headroom for cold layers (`0` forces demand paging. Positive MiB caps warming). |
+| `FIFI_INKLING_CUDA_PREFILL_ROWS` | auto (`512`–`2048`) | Prompt tokens grouped per prefill chunk (`1` runs single-token prefill. Values above `4096` clamp to `4096`). |
 | `FIFI_INKLING_DSPARK_GGUF` | unset | Path to the Inkling 2 Mini DSpark sidecar GGUF for speculative decoding. |
 
-To reuse conversation prefixes without holding four full sliding-window copies in host RAM at long context, configure an on-disk `kv_cache` directory alongside `"prefix_reuse": true` (or see [single-GPU residency](single-gpu-residency.md) for multi-model NVMe rotation).
-Send requests with `"model": "inkling2"`; see [Connect a client](clients.md).
+To reuse conversation prefixes without four full sliding-window copies in host RAM at long context, configure an on-disk `kv_cache` directory alongside `"prefix_reuse": true`. For multi-model NVMe rotation, see [single-GPU residency](single-gpu-residency.md).
+Send requests with `"model": "inkling2"`. See [Connect a client](clients.md).
