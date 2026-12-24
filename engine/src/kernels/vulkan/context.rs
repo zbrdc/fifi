@@ -8,14 +8,19 @@
 //! The declaration order makes the logical device drop first, then the instance, then the
 //! loader. A different order frees the function pointers that the device still uses.
 
-use std::ffi::CStr;
+use std::{ffi::CStr, sync::OnceLock};
 
 use ash::vk;
 
+use super::pipeline::{ComputePipeline, PipelineId};
 use crate::EngError;
 
 /// The operation name of every failure of this module, so a `Backend` error names its stage.
 const OPERATION: &str = "vulkan context";
+
+/// The number of pipeline slots of a context. It equals the number of [`PipelineId`] values.
+const PIPELINE_SLOTS: usize = 1;
+const _: () = assert!(PipelineId::ALL.len() == PIPELINE_SLOTS);
 
 /// Builds the `Backend` failure of this module.
 fn fail(message: impl Into<String>) -> EngError {
@@ -79,6 +84,7 @@ pub struct VulkanContext {
     queue: vk::Queue,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     capabilities: VulkanCapabilities,
+    pipelines: [OnceLock<ComputePipeline>; PIPELINE_SLOTS],
 }
 
 impl VulkanContext {
@@ -133,12 +139,31 @@ impl VulkanContext {
             queue,
             memory_properties,
             capabilities,
+            pipelines: [const { OnceLock::new() }; PIPELINE_SLOTS],
         })
     }
 
     /// The limits of the device.
     pub fn capabilities(&self) -> &VulkanCapabilities {
         &self.capabilities
+    }
+
+    /// The pipeline `id`, built on first use.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngError::Backend`] for a failed pipeline build.
+    pub fn pipeline(&self, id: PipelineId) -> Result<&ComputePipeline, EngError> {
+        let slot = &self.pipelines[id.index()];
+        match slot.get() {
+            Some(pipeline) => Ok(pipeline),
+            None => {
+                slot.set(ComputePipeline::new(self, id.shader(), &[])?)
+                    .map_err(|_| fail("the pipeline slot was filled during its build"))?;
+                slot.get()
+                    .ok_or_else(|| fail("the pipeline slot is empty after its build"))
+            }
+        }
     }
 
     /// The logical device of this context.

@@ -8,7 +8,7 @@ use std::io::Cursor;
 use ash::vk;
 
 use super::context::VulkanContext;
-use super::shader::Shader;
+use super::shader::{ROW_ADD_F32, Shader};
 use crate::EngError;
 
 /// The operation name of every failure of this module, so a `Backend` error names its stage.
@@ -247,6 +247,32 @@ impl Drop for DescriptorPool {
     fn drop(&mut self) {
         // SAFETY: no submission uses a set of the pool.
         unsafe { self.device.destroy_descriptor_pool(self.pool, None) };
+    }
+}
+
+/// The pipelines that a context keeps, each with the shader that builds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipelineId {
+    /// `out = x + y` over f32 values.
+    RowAddF32,
+}
+
+impl PipelineId {
+    /// Every pipeline of a context, in slot order.
+    pub const ALL: [Self; 1] = [Self::RowAddF32];
+
+    /// The shader that builds the pipeline.
+    pub fn shader(self) -> &'static Shader {
+        match self {
+            Self::RowAddF32 => &ROW_ADD_F32,
+        }
+    }
+
+    /// The slot of the pipeline in a context.
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::RowAddF32 => 0,
+        }
     }
 }
 
