@@ -2039,7 +2039,7 @@ fn load_inner(
     let mut loaded = transfer(knobs, weights, plan, false, uninterleave_qk)?;
     if let Some(credit) = &mut funding {
         credit.commit(loaded.backing_bytes(false))?;
-        knobs.context.bind_dense_backing(credit);
+        knobs.context.bind_step_backing(credit);
     }
     loaded.funding.extend(funding);
     Ok(loaded)

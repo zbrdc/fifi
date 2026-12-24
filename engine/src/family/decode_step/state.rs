@@ -453,7 +453,7 @@ impl ResidentState {
         &self,
         ctx: &CudaContext,
     ) -> Result<Arc<ResourceLedger>, EngError> {
-        if let Some(ledger) = ctx.dense_ledger()? {
+        if let Some(ledger) = ctx.backing_ledger()? {
             self.bind_post_allocation_ledger(&ledger);
             Ok(ledger)
         } else {

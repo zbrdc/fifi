@@ -14753,7 +14753,7 @@ mod tests {
         .expect("conv store");
         assert!(!conv_store.is_vmm_backed());
 
-        let ledger = Arc::new(ResourceLedger::discrete(24 << 30, 64 << 30));
+        let ledger = VmmAdmission::cuda(&ctx, None).unwrap().ledger;
         let mut vmm_store = CompactedExpertStore::from_gguf_with_options(
             &ctx,
             Arc::clone(&gguf),
@@ -15483,7 +15483,7 @@ mod tests {
             use_mailbox: false,
             ..MoeEvictConfig::default()
         };
-        let ledger = Arc::new(ResourceLedger::discrete(24 << 30, 64 << 30));
+        let ledger = VmmAdmission::cuda(&ctx, None).unwrap().ledger;
         let vmm_store = CompactedExpertStore::from_gguf_with_options(
             &ctx,
             Arc::clone(&gguf),

@@ -222,7 +222,7 @@ pub(super) fn open_ungated_store_and_ledger(
     label: &'static str,
 ) -> Result<(UngatedExpertStore, Arc<ResourceLedger>), EngError> {
     let info = ctx.memory_info()?;
-    let bound = ctx.dense_ledger()?;
+    let bound = ctx.backing_ledger()?;
     let adopt = bound.is_none();
     let ledger = bound.map_or_else(
         || ResourceLedger::cuda_device_snapshot(ctx.physical_device_key(), info),

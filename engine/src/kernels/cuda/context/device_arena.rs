@@ -194,15 +194,17 @@ impl ArenaBacking {
 }
 
 impl CudaContext {
-    pub(crate) fn bind_dense_backing(&self, charge: &WorkerBacking) {
+    pub(crate) fn bind_step_backing(&self, charge: &WorkerBacking) {
         if let Some(bound) = charge.step_admission() {
-            self.dense_ledger
+            self.backing_ledger
                 .replace(std::sync::Arc::downgrade(&bound.ledger));
         }
     }
 
-    pub(crate) fn dense_ledger(&self) -> Result<Option<std::sync::Arc<ResourceLedger>>, EngError> {
-        let ledger = self.dense_ledger.borrow().upgrade();
+    pub(crate) fn backing_ledger(
+        &self,
+    ) -> Result<Option<std::sync::Arc<ResourceLedger>>, EngError> {
+        let ledger = self.backing_ledger.borrow().upgrade();
         if let Some(ledger) = &ledger {
             ledger.check_stepper_worker_grant(&self.physical_device_key())?;
         }
@@ -216,7 +218,7 @@ impl CudaContext {
             self.require_uncached_backing()?;
             return WorkerBacking::device(&ledger, category, bytes as u64).map(Some);
         }
-        let Some(ledger) = self.dense_ledger()? else {
+        let Some(ledger) = self.backing_ledger()? else {
             return Ok(None);
         };
         self.ensure_uncaptured("workspace allocation")?;

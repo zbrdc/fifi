@@ -168,44 +168,96 @@ fn one_workspace_serves_every_token_count_without_allocating() {
 }
 
 fn bind_dense(ctx: &CudaContext, budget: u64) -> (Arc<ResourceLedger>, WorkerBacking) {
-    use crate::family::mem::resource_ledger::VmmAdmission;
-    let admission = VmmAdmission {
-        ledger: Arc::new(ResourceLedger::discrete(budget + 128, 0)),
-        snapshot_covers_experts: false,
-    };
-    let mut dense = WorkerBacking::step(&admission, ResourceCategory::DenseWeights, 128).unwrap();
-    dense.commit(128).unwrap();
-    ctx.bind_dense_backing(&dense);
+    use crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice;
+    let admission = ctx
+        .workspace
+        .borrow()
+        .charge
+        .as_ref()
+        .and_then(WorkerBacking::step_admission)
+        .unwrap_or_else(|| VmmAdmission {
+            ledger: Arc::new(ResourceLedger::discrete(budget + 128, 0)),
+            snapshot_covers_experts: false,
+        });
+    let fill = admission.ledger.domain_headroom(DiscreteDevice) - budget;
+    let mut dense = WorkerBacking::step(&admission, ResourceCategory::DenseWeights, fill).unwrap();
+    dense.commit(fill).unwrap();
+    ctx.bind_step_backing(&dense);
     (admission.ledger, dense)
 }
 
-#[test]
-fn projection_credit_rolls_back_without_displacing_live_backing() {
-    use crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
+fn pending_context(bus: &str, slots: &'static std::sync::atomic::AtomicUsize) -> CudaContext {
+    use std::sync::atomic::AtomicBool;
 
     // Empty buffer and cached facts: exercise real admission without a device query.
-    static SLOTS: AtomicUsize = AtomicUsize::new(0);
     static FAILED: AtomicBool = AtomicBool::new(false);
-    let lease = Lease::acquire(&SLOTS, &FAILED).unwrap();
+    let lease = Lease::acquire(slots, &FAILED).unwrap();
     let caps = small_caps();
-    let workspace = Workspace {
-        buffer: DeviceBuffer::empty(&lease),
-        caps,
-        placement: place(caps).unwrap(),
-        holds: HoldCount::default(),
-        charge: None,
-    };
-    let ctx = CudaContext::from_workspace(lease, workspace, Growth::Unbounded);
+    let ctx = CudaContext::pending_workspace(lease, caps, place(caps).unwrap(), Growth::Unbounded);
     ctx.device_attrs
         .set(native::device_info::DeviceAttributes {
-            bus_id: "test:projection".into(),
+            bus_id: bus.into(),
             sm_count: 1,
             compute_capability: (8, 6),
             l2_cache_bytes: 0,
             max_persisting_l2_bytes: 0,
         })
         .unwrap();
+    ctx
+}
+
+#[test]
+fn initial_workspaces_compete_before_allocation_and_keep_the_same_ledger() {
+    use crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice;
+    use std::sync::atomic::AtomicUsize;
+    static SLOTS: AtomicUsize = AtomicUsize::new(0);
+    let bus = "test:initial-workspace";
+    let key = crate::family::mem::canonical_gpu_device_key(Some(bus), 0);
+    let bytes = place(small_caps()).unwrap().total;
+    let budget = bytes as u64;
+    let (ledger, fresh) = ResourceLedger::shared_or_insert_for_device(&key, || {
+        Ok(Arc::new(ResourceLedger::discrete(budget, 0)))
+    })
+    .unwrap();
+    assert!(fresh);
+    let gate = std::sync::Barrier::new(2);
+    let open = || {
+        gate.wait();
+        let ctx = pending_context(bus, &SLOTS);
+        ctx.initial_workspace_credit(bytes)
+    };
+    let (a, b) = std::thread::scope(|scope| {
+        let peer = scope.spawn(open);
+        (open(), peer.join().unwrap())
+    });
+    let mut credit = match (a, b) {
+        (Ok(c), Err(EngError::MemoryPlan(_))) | (Err(EngError::MemoryPlan(_)), Ok(c)) => c,
+        _ => panic!("one full workspace must fit, never two"),
+    };
+    let free = || ledger.domain_headroom(DiscreteDevice);
+    assert_eq!(free(), 0);
+    credit.commit(budget).unwrap();
+    let ctx = pending_context(bus, &SLOTS);
+    let late = VmmAdmission::cuda(&ctx, None).unwrap();
+    assert!(!late.snapshot_covers_experts);
+    assert!(Arc::ptr_eq(&ledger, &late.ledger));
+    assert!(WorkerBacking::step(&late, ResourceCategory::DenseWeights, 1).is_err());
+    ctx.bind_step_backing(&credit);
+    assert!(ctx.workspace_credit(1).is_err());
+    drop(credit);
+    assert_eq!(free(), budget);
+    let retry = ctx.workspace_credit(bytes).unwrap().unwrap();
+    assert_eq!(free(), 0);
+    drop(retry);
+    assert_eq!(free(), budget);
+}
+
+#[test]
+fn projection_credit_rolls_back_without_displacing_live_backing() {
+    use crate::family::mem::resource_ledger::PhysicalMemoryDomain::DiscreteDevice;
+    use std::sync::atomic::AtomicUsize;
+    static SLOTS: AtomicUsize = AtomicUsize::new(0);
+    let ctx = pending_context("test:projection", &SLOTS);
     assert!(ctx.workspace_credit(1).unwrap().is_none());
     let (ledger, dense) = bind_dense(&ctx, 4096);
     let free = || ledger.domain_headroom(DiscreteDevice);
@@ -238,6 +290,11 @@ fn dense_projection_grows_only_with_full_replacement_credit() {
     let wide = upload_q8(&ctx, 1024, K);
     let need = native::activation_bytes(1024, K, 1).unwrap();
     let budget = place(small_caps().union(need)).unwrap().total as u64;
+    let initial = if ctx.workspace.borrow().charge.is_some() {
+        ctx.workspace_bytes() as u64
+    } else {
+        0
+    };
     let (ledger, dense) = bind_dense(&ctx, budget);
     let scratch = ctx.projection_scratch(60).unwrap();
     let x = input(1, K);
@@ -251,9 +308,9 @@ fn dense_projection_grows_only_with_full_replacement_credit() {
     assert_linear(&ctx, &wide, 1024, 1);
     assert_linear(&ctx, &wide, 1024, 1);
     assert_eq!(ctx.workspace_allocations(), 2);
-    assert_eq!(ledger.domain_headroom(DiscreteDevice), 0);
+    assert_eq!(ledger.domain_headroom(DiscreteDevice), initial);
     drop(ctx);
-    assert_eq!(ledger.domain_headroom(DiscreteDevice), budget);
+    assert_eq!(ledger.domain_headroom(DiscreteDevice), budget + initial);
     drop(dense);
 }
 
@@ -422,7 +479,12 @@ fn a_workspace_that_cannot_be_allocated_fails_the_context_and_frees_its_lease() 
     let EngError::MemoryPlan(message) = &error else {
         panic!("expected MemoryPlan, got {error:?}");
     };
-    assert!(message.starts_with("cuda allocate: "), "{message}");
+    let prefix = if first.workspace.borrow().charge.is_some() {
+        "worker device set: CUDA load:"
+    } else {
+        "cuda allocate: "
+    };
+    assert!(message.starts_with(prefix), "{message}");
     // Two leases are the process limit, so a leaked lease would fail here.
     let second = CudaContext::new().expect("a second lease after the failed attempt");
     drop(second);

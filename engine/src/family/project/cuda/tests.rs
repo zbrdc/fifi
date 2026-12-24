@@ -1857,6 +1857,8 @@ fn a_sliced_native_load_uploads_exactly_the_slice_bytes() {
                 .category(a.ledger.canonical_device_domain(), category)
                 .backed_bytes
         };
+        let initial = ctx.workspace_bytes() as u64;
+        assert_eq!(charged(ResourceCategory::ExecutionWorkspace), initial);
         assert_eq!(charged(ResourceCategory::DenseWeights), plan.bytes);
         let arena = ctx
             .arena(&[cuda::ArenaTensor {
@@ -1867,10 +1869,10 @@ fn a_sliced_native_load_uploads_exactly_the_slice_bytes() {
             .unwrap();
         assert_eq!(
             charged(ResourceCategory::ExecutionWorkspace),
-            arena.bytes() as u64
+            initial + arena.bytes() as u64
         );
         drop(arena);
-        assert_eq!(charged(ResourceCategory::ExecutionWorkspace), 0);
+        assert_eq!(charged(ResourceCategory::ExecutionWorkspace), initial);
         assert_eq!(charged(ResourceCategory::DenseWeights), plan.bytes);
     }
     let CudaWeight::Native { weight, .. } = weight_of(&sliced, "stack") else {

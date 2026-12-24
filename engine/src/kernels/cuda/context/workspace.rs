@@ -32,8 +32,9 @@
 //! every other context. Nothing between the borrow and its release calls back into the context. A
 //! nested borrow is still a typed error.
 
-use crate::family::mem::resource_ledger::worker_set::WorkerBacking;
-use crate::family::mem::{HostFacts, ResourceCategory, ResourceLedger};
+use crate::family::mem::resource_ledger::{VmmAdmission, worker_set::WorkerBacking};
+use crate::family::mem::{HostFacts, HostLedger, ResourceCategory, ResourceLedger};
+use crate::kernels::vmm_core::VmmSwitchConfig;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -219,6 +220,58 @@ impl Workspace {
 }
 
 impl CudaContext {
+    fn pending_workspace(
+        lease: Rc<Lease>,
+        caps: Activations,
+        placement: Placement,
+        growth: Growth,
+    ) -> Self {
+        let pending = Workspace {
+            buffer: DeviceBuffer::empty(&lease),
+            caps,
+            placement,
+            holds: HoldCount::default(),
+            charge: None,
+        };
+        Self::from_workspace(lease, pending, growth)
+    }
+
+    pub(super) fn open_workspace(
+        lease: Rc<Lease>,
+        caps: Activations,
+        growth: Growth,
+    ) -> Result<Self, EngError> {
+        ensure_closed("workspace construction")?;
+        let placement = place(caps)?;
+        let mut ctx = Self::pending_workspace(lease, caps, placement, growth);
+        // Array grants use the all-card claim below. A pre-claim probe must
+        // not register a scalar ledger on one of the group's devices.
+        let credit = if VmmSwitchConfig::from_env()?.enabled
+            && !HostLedger::worker_grant_raw()?.is_some_and(|v| v.trim_start().starts_with('['))
+            && ctx.probe_vmm().supported
+        {
+            Some(ctx.initial_workspace_credit(placement.total)?)
+        } else {
+            None
+        };
+        let workspace = Workspace::provision(&ctx.lease, caps, placement, credit)?;
+        if let Some(charge) = &workspace.charge {
+            ctx.bind_step_backing(charge);
+        }
+        *ctx.workspace.get_mut() = workspace;
+        Ok(ctx)
+    }
+
+    // The shared snapshot must precede this allocation, even on the first lease.
+    fn initial_workspace_credit(&self, bytes: usize) -> Result<WorkerBacking, EngError> {
+        let admission = VmmAdmission::cuda(self, None)?;
+        WorkerBacking::step(
+            &admission,
+            ResourceCategory::ExecutionWorkspace,
+            bytes as u64,
+        )
+    }
+
     // Probe with leases only. Reserve all workspaces before provisioning peer
     // buffers, then finish the contexts only after the whole group fits.
     pub(in crate::kernels::cuda) fn open_worker_group<T>(
@@ -231,15 +284,12 @@ impl CudaContext {
         let placement = place(caps)?;
         let mut contexts = Vec::with_capacity(devices.len());
         for &device in devices {
-            let lease = Self::acquire_on(device)?;
-            let pending = Workspace {
-                buffer: DeviceBuffer::empty(&lease),
+            contexts.push(Self::pending_workspace(
+                Self::acquire_on(device)?,
                 caps,
                 placement,
-                holds: HoldCount::default(),
-                charge: None,
-            };
-            contexts.push(Self::from_workspace(lease, pending, admission.growth));
+                admission.growth,
+            ));
         }
         let host = HostFacts::read("CUDA worker transport", "PeerTransportGroup")?;
         let (ledgers, _) = ResourceLedger::claim_cuda_worker_set(&contexts, host.budget())?;

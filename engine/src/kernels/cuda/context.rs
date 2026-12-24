@@ -212,8 +212,8 @@ pub(crate) struct NativeUploadProfile {
 pub(crate) struct CudaContext {
     lease: Rc<Lease>,
     workspace: RefCell<Workspace>,
-    // Only a successful load on THIS context opts its scratch into fixed backing.
-    dense_ledger: RefCell<std::sync::Weak<crate::family::mem::ResourceLedger>>,
+    // Only a committed workspace or load on this context can bind its scratch.
+    backing_ledger: RefCell<std::sync::Weak<crate::family::mem::ResourceLedger>>,
     pinned_stage: RefCell<Option<pinned_stage::Stage>>,
     /// The page-locked double buffer of the native weight upload, kept for the next tensor.
     upload_ring: RefCell<Option<native_weight::UploadRing>>,
@@ -496,15 +496,14 @@ impl CudaContext {
     fn build_on(device: usize, caps: Activations, growth: Growth) -> Result<Self, EngError> {
         let lease = Self::acquire_on(device)?;
         let _dispatch = enter_on(lease.device())?;
-        let workspace = Workspace::allocate(&lease, caps)?;
-        Ok(Self::from_workspace(lease, workspace, growth))
+        Self::open_workspace(lease, caps, growth)
     }
 
     fn from_workspace(lease: Rc<Lease>, workspace: Workspace, growth: Growth) -> Self {
         Self {
             lease,
             workspace: RefCell::new(workspace),
-            dense_ledger: RefCell::default(),
+            backing_ledger: RefCell::default(),
             growth,
             #[cfg(all(test, feature = "cuda-arms-qualification"))]
             q4k_partition_sms: Cell::new(None),
