@@ -553,6 +553,100 @@ impl CudaContext {
         Ok(buffer)
     }
 
+    /// Streams `stripes` row-interleaved native matrices from one sequential source
+    /// (`[k, stripes, n_rows]` in file order) into separate resident [`NativeWeight`]s.
+    /// Reserves all destinations (and worker ring slots) before reading or allocating.
+    pub(crate) fn upload_native_stripes(
+        &self,
+        tensor: QuantTensor<'_>,
+        stripes: usize,
+        chunk_limit: usize,
+        read: BlockReader<'_>,
+    ) -> Result<Vec<NativeWeight>, EngError> {
+        self.ensure_usable()?;
+        super::graph::ensure_closed("a striped native upload")?;
+        if stripes == 0 {
+            return Err(EngError::Checkpoint(format!(
+                "tensor {} has zero interleaved stripes",
+                tensor.name
+            )));
+        }
+        let quant = checked_native(tensor)?;
+        let row_bytes = tensor.source_len / tensor.n_rows;
+        let stride = row_bytes.checked_mul(stripes).ok_or_else(|| {
+            EngError::MemoryPlan(format!("tensor {} stripe stride overflows", tensor.name))
+        })?;
+        stride.checked_mul(tensor.n_rows).ok_or_else(|| {
+            EngError::MemoryPlan(format!("tensor {} striped length overflows", tensor.name))
+        })?;
+        let worker = ResourceLedger::cuda_worker_set_arc(std::slice::from_ref(self))?;
+        let mut credits: Vec<Option<WorkerBacking>> = (0..stripes)
+            .map(|_| {
+                self.fixed_credit(
+                    ResourceCategory::DenseWeights,
+                    tensor.source_len,
+                    worker.as_ref(),
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        let plan = RowChunkPlan::new(tensor.n_rows, stride, chunk_limit);
+        let stripe_chunk_bytes = plan.per_chunk * row_bytes;
+        let has_worker = worker.is_some();
+        let mut upload = || -> Result<Vec<DeviceBuffer>, EngError> {
+            let mut merged = host_source(tensor.name, plan.chunk_bytes())?;
+            let mut buffers = Vec::with_capacity(stripes);
+            for credit in &mut credits {
+                let mut buffer = self.alloc(tensor.source_len)?;
+                buffer.commit_weight(credit)?;
+                buffers.push(buffer);
+            }
+            let uploaded = self.with_upload_ring(stripe_chunk_bytes, |ring| {
+                for first in (0..plan.rows).step_by(plan.per_chunk) {
+                    let count = plan.count_of(first);
+                    let stripe_bytes = count * row_bytes;
+                    let chunk = &mut merged[..count * stride];
+                    read(first * stride, chunk)?;
+                    for (stripe, buffer) in buffers.iter().enumerate() {
+                        self.stage_chunk(ring, buffer, first * row_bytes, stripe_bytes, |part| {
+                            gather_stripe_rows(chunk, part, count, row_bytes, stride, stripe)
+                        })?;
+                    }
+                }
+                Ok::<(), EngError>(())
+            })?;
+            if uploaded.is_none() {
+                if has_worker {
+                    return Err(EngError::MemoryPlan("missing worker upload ring".into()));
+                }
+                let mut staging = host_source(tensor.name, stripe_chunk_bytes)?;
+                for first in (0..plan.rows).step_by(plan.per_chunk) {
+                    let count = plan.count_of(first);
+                    let stripe_bytes = count * row_bytes;
+                    let chunk = &mut merged[..count * stride];
+                    read(first * stride, chunk)?;
+                    for (stripe, buffer) in buffers.iter().enumerate() {
+                        let raw = self.owned(buffer)?;
+                        let part = &mut staging[..stripe_bytes];
+                        gather_stripe_rows(chunk, part, count, row_bytes, stride, stripe)?;
+                        super::host_write(buffer, raw, first * row_bytes, part)?;
+                    }
+                }
+            }
+            Ok(buffers)
+        };
+        let buffers = if let Some(ledger) = worker {
+            let slots = WorkerBacking::upload_slots(&ledger, stripe_chunk_bytes)?;
+            self.with_worker_upload(slots, stripe_chunk_bytes, upload)?
+                .0
+        } else {
+            upload()?
+        };
+        buffers
+            .into_iter()
+            .map(|buffer| NativeWeight::from_buffer(buffer, quant, tensor.k, tensor.n_rows, None))
+            .collect()
+    }
+
     pub(crate) fn upload_matrix_bytes(
         &self,
         name: &str,
@@ -1129,6 +1223,42 @@ fn checked_native(tensor: QuantTensor<'_>) -> Result<QuantType, EngError> {
         )));
     }
     Ok(quant)
+}
+
+/// Copies one stripe's contiguous row blocks out of a row-interleaved chunk.
+pub(super) fn gather_stripe_rows(
+    src: &[u8],
+    dst: &mut [u8],
+    rows: usize,
+    row_bytes: usize,
+    stride: usize,
+    stripe: usize,
+) -> Result<(), EngError> {
+    let offset = stripe
+        .checked_mul(row_bytes)
+        .ok_or_else(|| EngError::BadRequest("striped upload offset overflows".into()))?;
+    let need_src = rows
+        .checked_mul(stride)
+        .ok_or_else(|| EngError::BadRequest("striped upload source length overflows".into()))?;
+    let need_dst = rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| EngError::BadRequest("striped upload target length overflows".into()))?;
+    if src.len() != need_src
+        || dst.len() != need_dst
+        || offset.checked_add(row_bytes) > Some(stride)
+    {
+        return Err(EngError::BadRequest(format!(
+            "striped upload mismatch: src={} (want {need_src}), dst={} (want {need_dst}), offset={offset}, row={row_bytes}, stride={stride}",
+            src.len(),
+            dst.len()
+        )));
+    }
+    for row in 0..rows {
+        let from = row * stride + offset;
+        let to = row * row_bytes;
+        dst[to..to + row_bytes].copy_from_slice(&src[from..from + row_bytes]);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

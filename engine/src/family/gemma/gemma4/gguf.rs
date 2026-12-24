@@ -686,8 +686,8 @@ pub(crate) fn open_bolt_weights(path: &Path) -> Result<(GgufWeights, BoltSpellin
 
 /// Extracts one layer's PLE rows from the canonical merged per_layer_token_embd payload of type
 /// `ty`. The reference layout is token-major: each of the `vocab` rows carries every layer's PLE
-/// block contiguous. Thus a layer's slice is `ple` values' blocks at a per-row `stride` offset.
-#[cfg(any(test, feature = "native-cuda"))]
+/// block contiguous, so a layer's slice is `ple` values' blocks at a per-row `stride` offset.
+#[cfg(test)]
 pub(crate) fn ple_rows_from_merged(
     merged: &[u8],
     ty: GgufType,
@@ -720,8 +720,61 @@ pub(crate) fn ple_rows_from_merged(
     Ok(out)
 }
 
-/// Resolves which tensor spelling the file carries. A file with both spellings is ambiguous
-/// and refused. A file with neither is missing its per-layer machinery entirely.
+/// Streams the canonical merged `per_layer_token_embd` table in one sequential pass into
+/// `layers` separate resident native weight buffers instead of reading the full merged payload
+/// into host RAM.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn upload_merged_ple_tables(
+    weights: &GgufWeights,
+    ctx: &crate::kernels::cuda::CudaContext,
+    name: &str,
+    ple: usize,
+    layers: usize,
+    vocab: usize,
+) -> Result<Vec<crate::kernels::cuda::NativeWeight>, EngError> {
+    let tensor = weights
+        .header()
+        .tensor(name)
+        .ok_or_else(|| reject(format!("missing tensor {name}")))?;
+    let ty = tensor.ggml_type();
+    let (elems, bytes) = (ty.block_elems() as usize, ty.block_bytes() as usize);
+    if elems == 0 || !ple.is_multiple_of(elems) {
+        return Err(reject(format!(
+            "the per-layer table of {} has rows of {ple} values, not whole blocks",
+            ty.name()
+        )));
+    }
+    let width = ple / elems * bytes;
+    let layer_bytes = width
+        .checked_mul(vocab)
+        .ok_or_else(|| reject("the per-layer table size overflows".to_owned()))?;
+    let expected = layer_bytes
+        .checked_mul(layers)
+        .ok_or_else(|| reject("the merged per-layer table size overflows".to_owned()))?;
+    if layers == 0 || tensor.byte_len() != expected as u64 {
+        return Err(reject(format!(
+            "the merged per-layer table holds {} bytes, expected {expected} for {layers} layers",
+            tensor.byte_len()
+        )));
+    }
+    let quant = crate::kernels::cuda::QuantTensor {
+        name,
+        ty,
+        n_rows: vocab,
+        k: ple,
+        source_len: layer_bytes,
+    };
+    ctx.upload_native_stripes(
+        quant,
+        layers,
+        crate::kernels::CHUNK_LIMIT,
+        &mut |at, dst| weights.read_range(name, at as u64, dst),
+    )
+}
+
+/// Resolves which tensor spelling the file carries. A file with both
+/// spellings is ambiguous and refused; a file with neither is missing its
+/// per-layer machinery entirely.
 fn bolt_spelling(header: &crate::weights::GgufHeader) -> Result<BoltSpelling, EngError> {
     let canonical = header.tensor("per_layer_model_proj.weight").is_some();
     let legacy = header.tensor("per_layer_model_projection.weight").is_some();

@@ -39,7 +39,7 @@ use super::{Kv, Vector, epsilon, matrix, matvec, scalar, vector, vector_filled_o
 use crate::EngError;
 use crate::family::card_fit::CellFigures;
 use crate::family::cell_pool::{CellLease, CellPool, fit_planes, fund_growth};
-use crate::family::gemma::gemma4::gguf::ple_rows_from_merged;
+use crate::family::gemma::gemma4::gguf::upload_merged_ple_tables;
 use crate::family::kv_format::{KvFormat, KvTransformMeta};
 use crate::family::kv_ring::KvRing;
 use crate::family::spec::{AttentionKind, NEMOTRON_BOLT_E4B};
@@ -974,10 +974,9 @@ fn load_bolt_layers(
     ctx: &CudaContext,
 ) -> Result<Vec<BoltLayer>, EngError> {
     let mut layers = Vec::with_capacity(LAYERS);
-    // The canonical spelling's merged per_layer_token_embd is read once and
-    // sliced per layer below; the legacy spelling reads each layer's own
-    // table instead.
-    let merged = match spelling.ple_table(0) {
+    // The canonical spelling's merged per_layer_token_embd streams once into
+    // every layer's resident buffer; the legacy spelling reads each table.
+    let mut merged = match spelling.ple_table(0) {
         Some(_) => None,
         None => {
             let name = spelling.per_layer_token_embd().ok_or_else(|| {
@@ -985,8 +984,7 @@ fn load_bolt_layers(
                     "gguf model: the canonical spelling carries the merged table".to_string(),
                 )
             })?;
-            let (ty, bytes) = weights.read_tensor(name)?;
-            Some((bytes, ty))
+            Some(upload_merged_ple_tables(weights, ctx, name, PLE, LAYERS, VOCAB)?.into_iter())
         }
     };
     for layer in 0..LAYERS {
@@ -1033,23 +1031,20 @@ fn load_bolt_layers(
             post_ple_norm: v(spelling.ple_post_norm(), HIDDEN)?,
             table: match spelling.ple_table(layer) {
                 Some(name) => matrix(weights, ctx, &name, PLE, VOCAB)?,
-                None => {
-                    let (merged, merged_ty) = merged.as_ref().ok_or_else(|| {
+                None => merged
+                    .as_mut()
+                    .ok_or_else(|| {
                         EngError::Checkpoint(
                             "gguf model: the merged table was hoisted for the canonical spelling"
                                 .to_string(),
                         )
-                    })?;
-                    let bytes =
-                        ple_rows_from_merged(merged, *merged_ty, layer, PLE, LAYERS, VOCAB)?;
-                    ctx.upload_matrix_bytes(
-                        "per_layer_token_embd.weight",
-                        *merged_ty,
-                        PLE,
-                        VOCAB,
-                        &bytes,
-                    )?
-                }
+                    })?
+                    .next()
+                    .ok_or_else(|| {
+                        EngError::Checkpoint(
+                            "gguf model: merged per-layer table missed a layer".to_string(),
+                        )
+                    })?,
             },
             scale: scalar(weights, &format!("{base}layer_output_scale.weight"))?,
             global,

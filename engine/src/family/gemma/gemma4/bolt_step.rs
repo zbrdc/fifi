@@ -1,16 +1,16 @@
 //! Nemotron Bolt E4B loader over the shared [`GemmaStep`] and [`IdsDeviceStep`].
 //!
-//! Opens validated Bolt E4B GGUF files via [`super::open_bolt_weights`]. Normalizes legacy
-//! or canonical PLE tensor spellings (slicing merged `per_layer_token_embd.weight` via
-//! [`super::gguf::ple_rows_from_merged`]). Uploads weights with shared `project::cuda::matrix`.
-//! Drives inference directly on GPU through `embed_native` + `LoopStep`/`Walk` +
+//! Opens validated Bolt E4B GGUF files via [`super::open_bolt_weights`], normalizes legacy or
+//! canonical PLE tensor spellings (streaming merged `per_layer_token_embd.weight` via
+//! [`super::gguf::upload_merged_ple_tables`]), uploads weights with shared `project::cuda::matrix`,
+//! and drives inference directly on GPU through `embed_native` + `LoopStep`/`Walk` +
 //! `family::step::device_step::IdsDeviceStep`. Zero new kernels and zero duplicate serving code.
 
 use std::path::Path;
 use std::rc::Rc;
 
 use super::FAMILY;
-use super::gguf::ple_rows_from_merged;
+use super::gguf::upload_merged_ple_tables;
 use super::step::{Attention, GemmaStep, Geometry};
 use crate::EngError;
 use crate::family::project::cuda::matrix::upload_matrix;
@@ -187,7 +187,7 @@ pub(crate) fn open_bolt_step(
         BOLT_PLE,
     )?;
 
-    let merged = match spelling.ple_table(0) {
+    let mut merged = match spelling.ple_table(0) {
         Some(_) => None,
         None => {
             let name = spelling.per_layer_token_embd().ok_or_else(|| {
@@ -196,8 +196,10 @@ pub(crate) fn open_bolt_step(
                         .to_owned(),
                 )
             })?;
-            let (ty, bytes) = file.read_tensor(name)?;
-            Some((bytes, ty))
+            Some(
+                upload_merged_ple_tables(&file, &ctx, name, BOLT_PLE, layers_total, vocab)?
+                    .into_iter(),
+            )
         }
     };
 
@@ -354,17 +356,11 @@ pub(crate) fn open_bolt_step(
         )?;
         let table = match spelling.ple_table(layer) {
             Some(src_name) => upload_matrix(&file, &ctx, &src_name, BOLT_PLE, vocab)?,
-            None => {
-                let (bytes, ty) = merged.as_ref().expect("merged payload read above");
-                let slice = ple_rows_from_merged(bytes, *ty, layer, BOLT_PLE, layers_total, vocab)?;
-                ctx.upload_matrix_bytes(
-                    &format!("{base}ple_token_embd.weight"),
-                    *ty,
-                    BOLT_PLE,
-                    vocab,
-                    &slice,
-                )?
-            }
+            None => merged.as_mut().and_then(Iterator::next).ok_or_else(|| {
+                EngError::Checkpoint(
+                    "gguf model: canonical Bolt spelling missing streamed PLE table".to_owned(),
+                )
+            })?,
         };
         tensors.push(CudaWeight::Native {
             name: format!("{base}ple_token_embd.weight"),

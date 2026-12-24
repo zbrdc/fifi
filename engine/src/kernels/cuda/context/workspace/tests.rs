@@ -298,6 +298,37 @@ fn direct_matrix_and_embedding_refuse_before_read_or_allocation() {
     assert!(!crate::family::step::tail::embedding_fits(&ctx, 34, 0).unwrap());
     let result = ctx.upload_matrix(q, CHUNK_LIMIT, &mut |_, _| panic!("read before admission"));
     assert!(matches!(result, Err(EngError::MemoryPlan(_))));
+    let zero_stripes =
+        ctx.upload_native_stripes(q, 0, CHUNK_LIMIT, &mut |_, _| panic!("read zero stripes"));
+    assert!(matches!(zero_stripes, Err(EngError::Checkpoint(_))));
+    // A second context whose budget fits one of two stripes must roll back the
+    // first stripe's credit before reading or allocating.
+    static STRIPE_SLOTS: AtomicUsize = AtomicUsize::new(0);
+    let stripe_ctx = pending_context("test:striped", &STRIPE_SLOTS);
+    let (stripe_ledger, _stripe_loaded) = bind_dense(&stripe_ctx, 40);
+    let two = QuantTensor {
+        name: "striped",
+        ty: GgufType::Q80,
+        k: 32,
+        n_rows: 1,
+        source_len: 34,
+    };
+    assert!(matches!(
+        stripe_ctx.upload_native_stripes(two, 2, CHUNK_LIMIT, &mut |_, _| {
+            panic!("read before all stripe credits")
+        }),
+        Err(EngError::MemoryPlan(_))
+    ));
+    assert_eq!(stripe_ctx.successful_allocations(), 0);
+    assert_eq!(stripe_ledger.domain_headroom(DiscreteDevice), 40);
+    let src: Vec<u8> = (0..24u8).collect();
+    let mut dst = [0u8; 8];
+    super::super::native_weight::gather_stripe_rows(&src, &mut dst, 2, 4, 12, 1).unwrap();
+    assert_eq!(dst, [4, 5, 6, 7, 16, 17, 18, 19]);
+    assert!(super::super::native_weight::gather_stripe_rows(&src, &mut dst, 2, 4, 12, 3).is_err());
+    assert!(
+        super::super::native_weight::gather_stripe_rows(&src[..23], &mut dst, 2, 4, 12, 0).is_err()
+    );
     for (bytes, width) in [(0, 2), (16, 0), (15, 4)] {
         let result = ctx.upload_weight_blocks("bad", bytes, width, 5, &mut |_, _| {
             panic!("read malformed tensor")
@@ -397,6 +428,45 @@ fn direct_tables_keep_one_charge_through_last_reader_and_failed_upload() {
     assert_eq!(actual, [0, 0, 0, 0, 0, 0, 6, 6, 6, 6, 6, 6, 12, 12]);
     drop(streamed);
     assert_eq!(dense(), baseline);
+    // Striped upload reads each token-row band once sequentially, preserves
+    // non-aligned chunk boundaries, and releases all stripe credits on drop/error.
+    let q_stripe = QuantTensor {
+        name: "striped",
+        ty: GgufType::Q80,
+        k: 32,
+        n_rows: 3,
+        source_len: 102,
+    };
+    let merged: Vec<u8> = (0..(3 * 2 * 34)).map(|i| (i % 251) as u8).collect();
+    let mut reads = Vec::new();
+    let weights = ctx
+        .upload_native_stripes(q_stripe, 2, 140, &mut |at, dst| {
+            reads.push((at, dst.len()));
+            dst.copy_from_slice(&merged[at..at + dst.len()]);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(reads, [(0, 136), (136, 68)]);
+    assert_eq!(dense(), baseline + 204);
+    for (stripe, weight) in weights.iter().enumerate() {
+        let mut actual = vec![0u8; 102];
+        ctx.download(weight.buffer(), &mut actual).unwrap();
+        let mut want = vec![0u8; 102];
+        super::super::native_weight::gather_stripe_rows(&merged, &mut want, 3, 34, 68, stripe)
+            .unwrap();
+        assert_eq!(actual, want);
+    }
+    drop(weights);
+    assert_eq!(dense(), baseline);
+    let err = ctx.upload_native_stripes(q_stripe, 2, 140, &mut |at, dst| {
+        if at > 0 {
+            return Err(EngError::Checkpoint("read".into()));
+        }
+        dst.copy_from_slice(&merged[..dst.len()]);
+        Ok(())
+    });
+    assert!(matches!(err, Err(EngError::Checkpoint(_))));
+    assert_eq!(ledger.domain_headroom(DiscreteDevice), 256);
     let err = ctx.upload_matrix(q, 1, &mut |_, _| Err(EngError::Checkpoint("read".into())));
     assert!(matches!(err, Err(EngError::Checkpoint(_))));
     assert_eq!(ledger.domain_headroom(DiscreteDevice), 256);
