@@ -81,28 +81,30 @@ pub(crate) fn device_table_with_reserve(
     let Ok(len) = usize::try_from(len_u64) else {
         return Ok(None);
     };
-    // Compare with the ordinary full-table read under the same admission decision.
-    // Keep dense tables and non-matrix views on their original path. Once a native
-    // upload starts, propagate read or device errors rather than retrying the load.
-    #[cfg(all(test, feature = "cuda-arms-qualification"))]
+    // A context bound by the opt-in workspace or dense load already has a
+    // device budget. Reserve there before reading, without a full host copy.
     if streamable_embedding(kind, tensor.dims(), rows, k) {
-        match std::env::var("FIFI_TEST_STREAM_EMBED").as_deref() {
-            Ok("1") => {
-                let weight =
-                    crate::family::project::cuda::matrix::upload_matrix(file, ctx, name, k, rows)?;
-                eprintln!("streamed native embedding: {name} {rows}x{k} {len} bytes");
-                return Ok(Some(EmbedTable::Native(weight)));
-            }
-            Err(std::env::VarError::NotPresent) | Ok("0") => {}
+        let stream = ctx.backing_ledger()?.is_some();
+        #[cfg(all(test, feature = "cuda-arms-qualification"))]
+        let stream = match std::env::var("FIFI_TEST_STREAM_EMBED").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            Err(std::env::VarError::NotPresent) => stream,
             _ => panic!("FIFI_TEST_STREAM_EMBED must be 0 or 1"),
+        };
+        if stream {
+            let weight =
+                crate::family::project::cuda::matrix::upload_matrix(file, ctx, name, k, rows)?;
+            #[cfg(all(test, feature = "cuda-arms-qualification"))]
+            eprintln!("streamed native embedding: {name} {rows}x{k} {len} bytes");
+            return Ok(Some(EmbedTable::Native(weight)));
         }
     }
-    let mut bytes = vec![0u8; len];
+    let mut bytes = crate::alloc_zeroed_bytes(name, len)?;
     file.read_range(name, 0, &mut bytes)?;
     EmbedTable::upload(ctx, name, (kind, rows, k), &bytes).map(Some)
 }
 
-#[cfg(all(test, feature = "cuda-arms-qualification"))]
 fn streamable_embedding(
     kind: crate::weights::GgufType,
     dims: &[u64],
@@ -1135,7 +1137,6 @@ mod tests {
     use super::*;
     use crate::family::sampler::SamplingParams;
 
-    #[cfg(feature = "cuda-arms-qualification")]
     #[test]
     fn streaming_requires_native_embedding_matrix_in_file_order() {
         use crate::weights::GgufType;

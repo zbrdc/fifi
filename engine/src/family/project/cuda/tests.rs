@@ -1711,6 +1711,44 @@ fn marked_q80_payload(blocks: usize) -> Vec<u8> {
 }
 
 #[test]
+fn shared_embedding_preserves_checkpoint_bytes_and_returns_credit() {
+    use crate::family::step::tail::device_table;
+    use crate::kernels::cuda::resident::embed::EmbedTable;
+
+    if !device_present("shared_embedding_preserves_checkpoint_bytes_and_returns_credit") {
+        return;
+    }
+    let bytes = marked_q80_payload(N_ROWS * (K / 32));
+    let entry = weight_entry("w", GgufType::Q80, (N_ROWS, K), bytes.clone());
+    let (_dir, file) = open_fixture(&[entry]);
+    let ctx = CudaContext::new().unwrap();
+    let ledger = ctx.backing_ledger().unwrap();
+    let opted_in = crate::kernels::vmm_core::VmmSwitchConfig::from_env().unwrap();
+    assert_eq!(
+        ledger.is_some(),
+        opted_in.enabled && ctx.probe_vmm().supported
+    );
+    let headroom = || {
+        ledger
+            .as_ref()
+            .map(|l| l.domain_headroom(l.canonical_device_domain()))
+    };
+    let before = headroom();
+    let table = device_table(&ctx, &file, "w", (N_ROWS, K)).unwrap();
+    let Some(EmbedTable::Native(weight)) = table else {
+        panic!("expected a resident native embedding");
+    };
+    if let Some(free) = before {
+        assert_eq!(headroom(), Some(free - bytes.len() as u64));
+    }
+    let mut actual = vec![0; bytes.len()];
+    ctx.download(weight.buffer(), &mut actual).unwrap();
+    assert_eq!(actual, bytes);
+    drop(weight);
+    assert_eq!(headroom(), before);
+}
+
+#[test]
 fn the_slice_reader_serves_any_chunking_of_the_assembled_stream() {
     let dims = [128u64, 6, 3];
     let source = marked_q80_payload(72);
