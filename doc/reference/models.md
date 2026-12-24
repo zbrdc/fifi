@@ -13,6 +13,7 @@
 | `nemotron35` | Nemotron 3.5 Super, 120B total, 12B active | CPU reference | **yes** (device argmax fast path for greedy; shared `Sampler` + `LazyGrammar` on CUDA) | `nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4` (revision `8a115b9d`). |
 | `qwen3_8_flash_next` | Qwen3.8-Flash-Next (80B-A3B) | experimental (MLX) | opt-in (`FIFI_FLASH_NEXT_GGUF=1`) | GGUF checkpoint (`FIFI_FLASH_NEXT_GGUF=1` or `INFERENCE_FLASH_NEXT_GGUF_SERVE=1`) or MLX pack; EXL3 is not a supported weight format. |
 | `sensenova` | SenseNova-Loop-9B (text) | CPU (`<= 4,096` ctx) | opt-in (`FIFI_SENSENOVA_CUDA=1`) | `sensenova/SenseNova-Loop-9B-GGUF` (`--family sensenova`). |
+| — | SenseNova-Decision-4B (text decision model) | no | no (not served) | `sensenova/SenseNova-Decision-4B-GGUF` `model.gguf` (`general.architecture` = `qwen35`). `fifisrv serve` refuses it. Run `fifisrv decision` on the CPU (see [SenseNova-Decision](#sensenova-decision)). |
 | `qwen3_8_27b_dense` | Qwen3.8-27B (dense) | in source tree (MLX) | no | Not qualified end to end; single-sequence MLX only. |
 | `minicpm5` | MiniCPM5 | no | **yes** (GGUF; implemented, not qualified) | MiniCPM5 GGUF (`general.architecture` = `minicpm5_moe`). Implemented on CUDA over the shared step code; not qualified. No performance figures are published. |
 | `nemochonk` | Mistral NemoChonk Nano Preview (95B total, 7B active) | no | **yes** (GGUF on `native-cuda` Linux; implemented, not qualified) | Official consolidated safetensors checkpoint of `mistralai/NemoChonk-Nano-95B-A7B-Preview` (revision `734979ee6f2e51b194a223139ce58b00f7a6dde2`): `params.json`, `consolidated.safetensors.index.json`, four shards and official Tekken v15 assets; or the AtomicChat GGUF conversion of the same checkpoint (revision `33135485d074dfb14ae97e65f0c42b35b320fa89`): split `NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf` and `-00002-of-00002.gguf` (`general.architecture` = `nemochonk`). Both backends require the official Tekken v15 `tekken.json` as the tokenizer authority (`--tokenizer-dir` names its directory, defaulting to the model directory); embedded GGUF tokenizer metadata is compared against that asset and mismatches or a missing asset are refused. Serial decode over packed weights: the GGUF path keeps eligible `Q8_0` dense trunk matrices and `F32` projections resident on CUDA through the shared `CudaProjector`, places fitting MXFP4 routed-expert layers in VRAM through the shared expert-tier placement, pins the largest remaining layers admitted by the host budget in page-locked host RAM through the shared pinned reader and layer planner, and streams the rest through the shared `CudaStreamBanks`/`CudaContext::dense_gemv` path, with ineligible dense tensors falling back to the host projector; builds without `native-cuda` and the consolidated checkpoint backend stay on the host CPU. Checkpoint BF16 trunk masters with optional per-block F32 `qscale_weight` are explicitly converted on demand to E4M3FN/E8M0 and packed MXFP4 experts decode E2M1 with UE8M0 scales, without a hardware MXFP8 kernel claim. A real-weight CUDA text smoke was captured with the same reasoning prefix as one host-CPU sample (default sampling is stochastic); full real-weight qualification, performance, vision, MTP, hardware MXFP8-kernel, and long-context qualification are not complete. The checkpoint is under the Mistral 5 Ecosystem Open-Weight License (modified MIT, attribution `2026 - Mistral`); Model-as-a-Service or more than $1B revenue in 12 months requires a separate commercial license. |
@@ -34,6 +35,18 @@ fifisrv serve --model /path/to/SenseNova-Loop-9B-Q4_K_M.gguf --family sensenova
 ```
 
 Without `FIFI_SENSENOVA_CUDA=1`, the experimental CPU reference path serves text up to `4,096` tokens using the GGUF's embedded tokenizer and chat template. On a `native-cuda` Linux build, `FIFI_SENSENOVA_CUDA=1` serves from one GPU up to the checkpoint's trained context (admitted against free VRAM).
+
+## SenseNova-Decision
+
+SenseNova-Decision-4B is a decision model: it answers multiple-choice, yes-or-no and score questions. It does not generate text, and `fifisrv serve` does not serve it. `fifisrv check` names the command that reads it. Run one request from a JSON file on the CPU:
+
+```sh
+fifisrv decision --model /path/to/model.gguf < request.json
+```
+
+The request holds a `state` and a `questions` object. Each question has a `type` (`choice`, `noul` or `score`), optional `instructions`, and `criteria` in the vendor's format. The command prints the vendor's answer JSON: the selected option or score of each question with its probabilities and confidence. Each question is one whole-sequence pass. Images, videos, assets, and localization questions (`bbox`, `box`, `temporal_grounding`) are refused.
+
+`--workers N` sets the number of CPU threads (default: one per core). The path is implemented and is not qualified. On a Jetson AGX Xavier with 8 threads, the three vendor text examples take 48 s, 139 s, and 133 s. Their choices equal the choices of the vendor tool.
 
 ## Tokenizer files
 
