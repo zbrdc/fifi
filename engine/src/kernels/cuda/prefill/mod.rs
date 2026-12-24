@@ -26,6 +26,7 @@
 //! each child file carries its own.
 
 // One `pub(crate) mod <n>;` line per kernel, alphabetical, below this line.
+pub(crate) mod attn_full_rows;
 pub(crate) mod attn_prefill;
 pub(crate) mod attn_prep_chunk;
 pub(crate) mod dense_chunk_gemm;

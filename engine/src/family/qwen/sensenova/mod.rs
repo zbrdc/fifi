@@ -17,6 +17,10 @@
 
 pub(crate) mod cuda;
 pub(crate) mod decision;
+/// The decision trunk on a CUDA device. A build without the native CUDA feature keeps the
+/// trunk on the host.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(crate) mod decision_device;
 #[cfg(all(test, feature = "native-cuda"))]
 mod dense_blocks_tests;
 #[cfg(all(test, feature = "native-cuda"))]

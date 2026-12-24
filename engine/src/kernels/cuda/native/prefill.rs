@@ -37,6 +37,7 @@ use super::{DeviceFailure, STAGE_NONE, checked, invalid_argument};
 )]
 pub(crate) const PREFILL_STATUS_BOUND_VIOLATION: c_int = 0x8;
 
+pub(in crate::kernels::cuda) mod attn_full_rows;
 pub(in crate::kernels::cuda) mod attn_prefill;
 pub(in crate::kernels::cuda) mod attn_prep_chunk;
 pub(in crate::kernels::cuda) mod flint_qk;

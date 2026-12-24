@@ -317,6 +317,7 @@ const CUDA_SOURCES: &[&str] = &[
     "src/kernels/cuda/native/vmm.cu",
     "src/kernels/cuda/native/resident/sparse_block_sketch.cu",
     "src/kernels/cuda/native/resident/derived_k2v1_attn.cu",
+    "src/kernels/cuda/native/prefill/attn_full_rows.cu",
 ];
 
 /// Sparse decode kernels compiled with `-use_fast_math --extended-lambda` and warnings as errors.
@@ -343,6 +344,7 @@ const CUDA_HEADERS: &[&str] = &[
     "src/kernels/cuda/native/nvfp4_gemv_batch.h",
     "src/kernels/cuda/native/nvfp4_grouped_gemm.h",
     "src/kernels/cuda/native/peer_ring_policy.h",
+    "src/kernels/cuda/native/prefill/attn_full_rows.h",
     "src/kernels/cuda/native/prefill/attn_prep_chunk.h",
     "src/kernels/cuda/native/prefill/attn_prefill.h",
     "src/kernels/cuda/native/prefill/attn_prefill_d128.cuh",

@@ -1,0 +1,732 @@
+//! The SenseNova-Decision trunk on a CUDA device. One pass covers a whole prompt: the shared
+//! kernels run over the checkpoint's own floating-point weight blocks, with f32 activations,
+//! and nothing persists between passes. A pass takes the token embedding rows from the host and
+//! returns the hidden row of every token, the input of the host readout.
+//!
+//! `DecisionDevice::open` stages every weight once, with the bytes of the file as stored. The
+//! dense matvec reads `F32`, `F16` and `BF16` itself, so no quantization sits in between.
+//! A recurrent block runs the conv kernel and the sequential scan over zeroed states. An
+//! attention block runs the chunked-prefill preparation, the full-row attention over every
+//! key and its output gate. Each norm is the fused residual-add and RMSNorm kernel, so a
+//! block makes one pass over its rows.
+
+use crate::{
+    EngError,
+    env_switch::parse_tri_state_bool,
+    family::{
+        project::{Projector, gguf::GgufMatrix},
+        qwen::sensenova::decision::DecisionWeights,
+        step::loop_shape::LoopShape,
+    },
+    kernels::cuda::{
+        Admission, CudaContext, DeviceBuffer, DeviceRange, DeviceStream, Growth, WorkspaceShape,
+        plan::{TILE_COLS, TILE_ROWS},
+        prefill::{
+            attn_full_rows::{AttnFullRowsCall, AttnFullRowsShape},
+            attn_prep_chunk::{AttnPrepChunkCall, AttnPrepChunkShape, PrepChunkMode},
+            gdn_scan_seq::{
+                GDN_SCAN_HEAD_DIM, GdnForm, GdnGate, GdnKeyHeads, GdnL2, GdnScanSeqCall, ScanShape,
+                ScanWeights,
+            },
+            swiglu_rows::{SwigluRowsCall, SwigluRowsShape},
+        },
+        resident::{
+            add_norm_pack::AddNormCall,
+            attn_prep::{RopeParams, SlotMode},
+            dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape},
+            gdn_conv::{ConvCall, ConvShape},
+        },
+    },
+    weights::{GgufType, GgufWeights},
+};
+
+use super::weights::{Layer, Mixer};
+
+/// The environment switch of the device trunk: unset keeps the qualified default, `1` turns the
+/// trunk on and `0` off.
+pub(crate) const ENV_SWITCH: &str = "FIFI_SENSENOVA_DECISION_CUDA";
+
+/// The value of an unset switch. No target has a qualification record for the trunk, so the
+/// default is off everywhere.
+pub(crate) fn qualified_default() -> bool {
+    false
+}
+
+/// Whether this process runs the trunk on a device: the environment switch over the qualified
+/// default. An unrecognized value is `BadRequest`.
+pub(crate) fn enabled_by_env() -> Result<bool, EngError> {
+    let raw = std::env::var(ENV_SWITCH).ok();
+    let set =
+        parse_tri_state_bool(ENV_SWITCH, raw.as_deref(), false).map_err(EngError::BadRequest)?;
+    Ok(set.unwrap_or_else(qualified_default))
+}
+
+/// Threads of the parallel file read of one staged tensor.
+const READ_THREADS: usize = 4;
+/// Bytes of the pack scratch `add_norm_pack` writes below 17 rows.
+const PACK_BYTES: usize = 1_048_592;
+
+fn unsupported(detail: &str) -> EngError {
+    EngError::Checkpoint(format!(
+        "sensenova-decision: the device trunk refuses this checkpoint: {detail}"
+    ))
+}
+
+/// The smallest workspace the context accepts, one tile: this trunk keeps its own activations.
+fn admission() -> Admission {
+    Admission {
+        shapes: vec![WorkspaceShape {
+            n_rows: TILE_ROWS as usize,
+            k: TILE_COLS as usize,
+            tokens: 1,
+        }],
+        growth: Growth::Fixed,
+    }
+}
+
+/// Uploads `values` as f32.
+fn f32_buffer(ctx: &CudaContext, values: &[f32]) -> Result<DeviceBuffer, EngError> {
+    let bytes: Vec<u8> = values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    ctx.upload(&bytes)
+}
+
+/// A weight matrix on the device with the bytes of the file as stored.
+struct Matrix {
+    buffer: DeviceBuffer,
+    dtype: DenseDtype,
+    rows: usize,
+    cols: usize,
+}
+
+impl Matrix {
+    /// Reads tensor `matrix` and uploads it. The dense matvec reads `F32`, `F16` and `BF16` as
+    /// stored. Every other type is a refusal.
+    fn upload(
+        gguf: &GgufWeights,
+        ctx: &CudaContext,
+        matrix: &GgufMatrix,
+    ) -> Result<Self, EngError> {
+        let name = matrix.name();
+        let (rows, cols) = matrix.shape();
+        let tensor = gguf
+            .header()
+            .tensor(name)
+            .ok_or_else(|| unsupported(&format!("tensor {name} is missing")))?;
+        let dtype = match tensor.ggml_type() {
+            GgufType::F32 => DenseDtype::F32,
+            GgufType::F16 => DenseDtype::F16,
+            GgufType::Bf16 => DenseDtype::Bf16,
+            other => {
+                return Err(unsupported(&format!(
+                    "tensor {name} has type {other:?}; the trunk reads F32, F16 and BF16"
+                )));
+            }
+        };
+        let bytes = usize::try_from(tensor.byte_len())
+            .map_err(|_| unsupported(&format!("tensor {name} does not fit the address space")))?;
+        let mut host = vec![0u8; bytes];
+        gguf.read_range_parallel(name, 0, &mut host, READ_THREADS)?;
+        Ok(Self {
+            buffer: ctx.upload(&host)?,
+            dtype,
+            rows,
+            cols,
+        })
+    }
+
+    /// Queues `y[t][col..][..rows] = x[t][..cols] . W^T` for `m` rows. A row of `x` is `ld_x`
+    /// floats and a row of `y` is `ld_y` floats.
+    #[allow(clippy::too_many_arguments)]
+    fn project(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        x: DeviceRange<'_>,
+        y: DeviceRange<'_>,
+        m: usize,
+        ld_x: usize,
+        col: usize,
+        ld_y: usize,
+    ) -> Result<(), EngError> {
+        let at = y.offset() + col * 4;
+        let y = y.buffer().range(at, ((m - 1) * ld_y + self.rows) * 4)?;
+        ctx.dense_gemv(
+            stream,
+            DenseGemvCall {
+                shape: DenseGemvShape {
+                    m,
+                    rows: self.rows,
+                    cols: self.cols,
+                    ld_x,
+                    ld_y,
+                },
+                dtype: self.dtype,
+                w: self.buffer.range(0, self.buffer.bytes())?,
+                x,
+                y,
+            },
+        )
+    }
+}
+
+/// The mixer weights of one block on the device.
+enum MixerWeights {
+    Delta {
+        qkvz: Matrix,
+        beta_alpha: Matrix,
+        out: Matrix,
+        conv: DeviceBuffer,
+        a: DeviceBuffer,
+        dt_bias: DeviceBuffer,
+        norm: DeviceBuffer,
+    },
+    Attn {
+        q: Matrix,
+        k: Matrix,
+        v: Matrix,
+        o: Matrix,
+        q_norm: DeviceBuffer,
+        k_norm: DeviceBuffer,
+    },
+}
+
+/// The weights of one block on the device.
+struct Block {
+    attn_norm: DeviceBuffer,
+    post_norm: DeviceBuffer,
+    mixer: MixerWeights,
+    gate: Matrix,
+    up: Matrix,
+    down: Matrix,
+}
+
+impl Block {
+    /// Reads and uploads every weight of `layer`.
+    fn stage(gguf: &GgufWeights, ctx: &CudaContext, layer: &Layer) -> Result<Self, EngError> {
+        let matrix = |matrix: &GgufMatrix| Matrix::upload(gguf, ctx, matrix);
+        let mixer = match &layer.mixer {
+            Mixer::Delta {
+                qkvz,
+                beta_alpha,
+                out,
+                conv,
+                a,
+                dt_bias,
+                norm,
+            } => MixerWeights::Delta {
+                qkvz: matrix(qkvz)?,
+                beta_alpha: matrix(beta_alpha)?,
+                out: matrix(out)?,
+                conv: f32_buffer(ctx, conv)?,
+                a: f32_buffer(ctx, a)?,
+                dt_bias: f32_buffer(ctx, dt_bias)?,
+                norm: f32_buffer(ctx, norm)?,
+            },
+            Mixer::Attn {
+                q,
+                k,
+                v,
+                o,
+                q_norm,
+                k_norm,
+            } => MixerWeights::Attn {
+                q: matrix(q)?,
+                k: matrix(k)?,
+                v: matrix(v)?,
+                o: matrix(o)?,
+                q_norm: f32_buffer(ctx, q_norm)?,
+                k_norm: f32_buffer(ctx, k_norm)?,
+            },
+        };
+        Ok(Self {
+            attn_norm: f32_buffer(ctx, &layer.attn_norm)?,
+            post_norm: f32_buffer(ctx, &layer.post_norm)?,
+            mixer,
+            gate: matrix(&layer.ffn_gate)?,
+            up: matrix(&layer.ffn_up)?,
+            down: matrix(&layer.ffn_down)?,
+        })
+    }
+}
+
+/// The activations of one pass, `tokens` rows in every buffer.
+struct Work {
+    tokens: usize,
+    /// The residual rows. The pass writes the embedding here at its start.
+    residual: DeviceBuffer,
+    /// The normalized rows, the input of every projection.
+    normed: DeviceBuffer,
+    /// The mixer output of the current block, then its FFN output.
+    mixer: DeviceBuffer,
+    /// The scan rows of a recurrent block, or the attended rows of an attention block.
+    core: DeviceBuffer,
+    /// The recurrent projection rows `[qkvz | beta | alpha]`.
+    delta_proj: DeviceBuffer,
+    conv_rows: DeviceBuffer,
+    conv_state: DeviceBuffer,
+    scan_state: DeviceBuffer,
+    /// The attention projection rows `[q | gate] per head | k | v`.
+    attn_proj: DeviceBuffer,
+    q_rows: DeviceBuffer,
+    k_rows: DeviceBuffer,
+    v_rows: DeviceBuffer,
+    /// The FFN projection rows `[gate | up]`.
+    ffn: DeviceBuffer,
+    gated: DeviceBuffer,
+    /// The fp16 pack scratch of the norm kernel. No consumer reads it here.
+    pack: DeviceBuffer,
+}
+
+impl Work {
+    fn new(ctx: &CudaContext, tokens: usize, shape: &LoopShape) -> Result<Self, EngError> {
+        let rows = |width: usize| tokens * width * 4;
+        let pack = (tokens * shape.hidden * 2).max(PACK_BYTES);
+        let buffer = |bytes: usize| {
+            let round = |bytes: usize| bytes.div_ceil(16) * 16;
+            ctx.allocate(round(bytes))
+        };
+        Ok(Self {
+            tokens,
+            residual: buffer(rows(shape.hidden))?,
+            normed: buffer(rows(shape.hidden))?,
+            mixer: buffer(rows(shape.hidden))?,
+            core: buffer(rows(
+                shape.delta_inner().max(shape.heads_q * shape.head_dim),
+            ))?,
+            delta_proj: buffer(rows(shape.qkvz_dim() + 2 * shape.delta_value_heads))?,
+            conv_rows: buffer(rows(shape.conv_dim()))?,
+            conv_state: buffer(shape.conv_kernel * shape.conv_dim() * 4)?,
+            scan_state: buffer(
+                shape.delta_value_heads * shape.delta_key_dim * shape.delta_value_dim * 4,
+            )?,
+            attn_proj: buffer(rows(2 * (shape.heads_q + shape.heads_kv) * shape.head_dim))?,
+            q_rows: buffer(rows(shape.heads_q * shape.head_dim))?,
+            k_rows: buffer(rows(shape.heads_kv * shape.head_dim))?,
+            v_rows: buffer(rows(shape.heads_kv * shape.head_dim))?,
+            ffn: buffer(rows(2 * shape.feed_forward))?,
+            gated: buffer(rows(shape.feed_forward))?,
+            pack: buffer(pack)?,
+        })
+    }
+}
+
+/// Zero bytes for the two recurrent states of a block.
+struct Zeros {
+    conv: Vec<u8>,
+    scan: Vec<u8>,
+}
+
+impl Zeros {
+    fn new(shape: &LoopShape) -> Self {
+        Self {
+            conv: vec![0u8; shape.conv_kernel * shape.conv_dim() * 4],
+            scan: vec![
+                0u8;
+                shape.delta_value_heads * shape.delta_key_dim * shape.delta_value_dim * 4
+            ],
+        }
+    }
+}
+
+/// The trunk on one CUDA device: the staged blocks. Every pass allocates its own workspace
+/// with the row count of its prompt, so nothing of one question carries into the next. The
+/// context is the last field, so Rust drops it after every buffer that shares its lease.
+pub(crate) struct DecisionDevice {
+    stream: DeviceStream,
+    shape: LoopShape,
+    /// The rotary dimension count and base of the attention blocks.
+    rope: (usize, f32),
+    blocks: Vec<Block>,
+    output_norm: DeviceBuffer,
+    ctx: CudaContext,
+}
+
+impl DecisionDevice {
+    /// Takes an adapter lease and stages every block of `weights` on the device.
+    pub(crate) fn open(weights: &DecisionWeights) -> Result<Self, EngError> {
+        let shape = &weights.shape;
+        if weights.rope.factor != 1.0 {
+            return Err(unsupported(
+                "it scales the rope; the trunk takes the plain rope",
+            ));
+        }
+        let dims = (shape.delta_key_dim, shape.delta_value_dim);
+        if dims != (GDN_SCAN_HEAD_DIM, GDN_SCAN_HEAD_DIM) {
+            return Err(unsupported(&format!(
+                "its recurrent heads are {dims:?} lanes wide; the scan takes 128 by 128"
+            )));
+        }
+        let ctx = CudaContext::with_admission(&admission())?;
+        let stream = ctx.stream()?;
+        let started = std::time::Instant::now();
+        let blocks = weights
+            .layers
+            .iter()
+            .map(|layer| Block::stage(&weights.gguf, &ctx, layer))
+            .collect::<Result<Vec<_>, EngError>>()?;
+        eprintln!(
+            "sensenova-decision: {} blocks staged on the device in {:.1} s",
+            blocks.len(),
+            started.elapsed().as_secs_f32()
+        );
+        Ok(Self {
+            stream,
+            shape: *shape,
+            rope: (weights.rope.dims, weights.rope.freq_base),
+            blocks,
+            output_norm: f32_buffer(&ctx, &weights.output_norm)?,
+            ctx,
+        })
+    }
+
+    /// The hidden rows of `tokens` after the last block, one per token: the trunk on the
+    /// device over the token embedding that `projector` gathers on the host.
+    pub(crate) fn rows(
+        &self,
+        projector: &mut impl Projector<Weight = GgufMatrix>,
+        weights: &DecisionWeights,
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>, EngError> {
+        let embedding = projector.rows(&weights.token_embd, tokens)?;
+        let hidden = self.trunk(&embedding, tokens.len())?;
+        Ok(hidden
+            .chunks_exact(self.shape.hidden)
+            .map(<[f32]>::to_vec)
+            .collect())
+    }
+
+    /// Runs the trunk over the token embedding (`tokens` rows of `hidden` floats) and returns
+    /// the hidden rows, `tokens * hidden` floats.
+    fn trunk(&self, embedding: &[f32], tokens: usize) -> Result<Vec<f32>, EngError> {
+        let hidden = self.shape.hidden;
+        if embedding.len() != tokens * hidden {
+            return Err(EngError::BadRequest(format!(
+                "sensenova-decision: the embedding holds {} values for {tokens} tokens of {hidden} lanes",
+                embedding.len()
+            )));
+        }
+        let work = Work::new(&self.ctx, tokens, &self.shape)?;
+        let bytes: Vec<u8> = embedding
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        work.residual.write_at(&self.stream, 0, &bytes)?;
+        let zeros = Zeros::new(&self.shape);
+        for (at, block) in self.blocks.iter().enumerate() {
+            self.block(&work, at, block, &zeros)?;
+        }
+        // The last FFN output joins the residual. The kernel always writes a norm; the readout
+        // takes the residual, so no f32 norm output is asked for.
+        self.norm(
+            &work,
+            Some(work.mixer.range(0, tokens * hidden * 4)?),
+            &self.output_norm,
+            false,
+        )?;
+        self.stream.synchronize()?;
+        let mut out = vec![0u8; work.residual.bytes()];
+        self.ctx.download(&work.residual, &mut out)?;
+        out.truncate(tokens * hidden * 4);
+        Ok(out
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes))
+            .collect())
+    }
+
+    /// The fused residual add and RMSNorm. The kernel adds `delta` to `residual`. The optional
+    /// `out` buffer then receives `norm(residual) * weight`.
+    fn norm(
+        &self,
+        work: &Work,
+        delta: Option<DeviceRange<'_>>,
+        weight: &DeviceBuffer,
+        out: bool,
+    ) -> Result<(), EngError> {
+        let rows = work.tokens * self.shape.hidden * 4;
+        self.ctx.add_norm_pack(
+            &self.stream,
+            AddNormCall {
+                m: work.tokens,
+                n: self.shape.hidden,
+                eps: self.shape.eps,
+                h: work.residual.range(0, rows)?,
+                delta,
+                weight: weight.range(0, weight.bytes())?,
+                xf: work.pack.range(0, work.pack.bytes())?,
+                norm_out: out.then(|| work.normed.range(0, rows)).transpose()?,
+            },
+        )
+    }
+
+    /// One block: the attention norm, the mixer, the residual add with the post norm and the
+    /// FFN. The FFN output stays in `mixer` for the next residual add.
+    fn block(&self, work: &Work, at: usize, block: &Block, zeros: &Zeros) -> Result<(), EngError> {
+        let rows = work.tokens * self.shape.hidden * 4;
+        let delta = (at > 0).then(|| work.mixer.range(0, rows)).transpose()?;
+        self.norm(work, delta, &block.attn_norm, true)?;
+        let normed = work.normed.range(0, rows)?;
+        let mixer = work.mixer.range(0, rows)?;
+        match &block.mixer {
+            MixerWeights::Delta { .. } => self.delta(work, block, normed, mixer, zeros)?,
+            MixerWeights::Attn { .. } => self.attention(work, block, normed, mixer)?,
+        }
+        self.norm(work, Some(mixer), &block.post_norm, true)?;
+        self.ffn(work, block, normed, mixer)
+    }
+
+    /// The recurrent mixer of `block`: the projection, the conv, the scan and the out
+    /// projection. One pass has no history, so both states start at zero.
+    fn delta(
+        &self,
+        work: &Work,
+        block: &Block,
+        normed: DeviceRange<'_>,
+        mixer: DeviceRange<'_>,
+        zeros: &Zeros,
+    ) -> Result<(), EngError> {
+        let MixerWeights::Delta {
+            qkvz,
+            beta_alpha,
+            out,
+            conv,
+            a,
+            dt_bias,
+            norm,
+        } = &block.mixer
+        else {
+            unreachable!("a recurrent block");
+        };
+        let (ctx, stream) = (&self.ctx, &self.stream);
+        let (tokens, hidden) = (work.tokens, self.shape.hidden);
+        let rows = |width: usize| tokens * width * 4;
+        let (qkvz_dim, heads, key_heads) = (
+            self.shape.qkvz_dim(),
+            self.shape.delta_value_heads,
+            self.shape.delta_key_heads,
+        );
+        let conv_dim = self.shape.conv_dim();
+        // The projection row: `[qkvz | beta | alpha]`.
+        let ld = qkvz_dim + 2 * heads;
+        let proj = work.delta_proj.range(0, rows(ld))?;
+        qkvz.project(ctx, stream, normed, proj, tokens, hidden, 0, ld)?;
+        beta_alpha.project(ctx, stream, normed, proj, tokens, hidden, qkvz_dim, ld)?;
+        work.conv_state.write_at(stream, 0, &zeros.conv)?;
+        let conv_out = work.conv_rows.range(0, rows(conv_dim))?;
+        ctx.gdn_conv(
+            stream,
+            ConvCall {
+                shape: ConvShape {
+                    m: tokens,
+                    channels: conv_dim,
+                    ld,
+                },
+                proj,
+                weights: conv.range(0, conv.bytes())?,
+                state: work.conv_state.range(0, zeros.conv.len())?,
+                out: conv_out,
+            },
+        )?;
+        work.scan_state.write_at(stream, 0, &zeros.scan)?;
+        let core = work.core.range(0, rows(self.shape.delta_inner()))?;
+        let scan = ScanShape {
+            m: tokens,
+            p0: 0,
+            ctx_tokens: tokens,
+            n_k_heads: key_heads,
+            n_v_heads: heads,
+            head_dim: self.shape.delta_key_dim,
+            conv_ld: conv_dim,
+            ld,
+            z_off: conv_dim,
+            beta_off: qkvz_dim,
+            alpha_off: qkvz_dim + heads,
+        };
+        let form = GdnForm {
+            key_heads: GdnKeyHeads::Tiled,
+            l2: GdnL2::AddEps,
+            gate: GdnGate::Silu,
+        };
+        ctx.gdn_scan_seq_form(
+            stream,
+            GdnScanSeqCall {
+                shape: scan,
+                eps: self.shape.eps,
+                conv: conv_out,
+                proj,
+                weights: ScanWeights {
+                    a: a.range(0, a.bytes())?,
+                    dt_bias: dt_bias.range(0, dt_bias.bytes())?,
+                    norm_w: norm.range(0, norm.bytes())?,
+                },
+                state: work.scan_state.range(0, zeros.scan.len())?,
+                o_out: core,
+                status: None,
+            },
+            form,
+        )?;
+        out.project(
+            ctx,
+            stream,
+            core,
+            mixer,
+            tokens,
+            self.shape.delta_inner(),
+            0,
+            hidden,
+        )
+    }
+
+    /// The attention mixer of `block`. It runs the projection, the preparation (the q and k
+    /// norms and the rope), the full-row attention with its gate, and the out projection.
+    fn attention(
+        &self,
+        work: &Work,
+        block: &Block,
+        normed: DeviceRange<'_>,
+        mixer: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let MixerWeights::Attn {
+            q,
+            k,
+            v,
+            o,
+            q_norm,
+            k_norm,
+        } = &block.mixer
+        else {
+            unreachable!("an attention block");
+        };
+        let (ctx, stream) = (&self.ctx, &self.stream);
+        let (tokens, hidden) = (work.tokens, self.shape.hidden);
+        let rows = |width: usize| tokens * width * 4;
+        let (heads, kv_heads, head_dim) =
+            (self.shape.heads_q, self.shape.heads_kv, self.shape.head_dim);
+        let q_width = heads * head_dim;
+        let kv_width = kv_heads * head_dim;
+        // The projection row: `[q | gate]` per head, then k, then v.
+        let ld = 2 * q_width + 2 * kv_width;
+        let proj = work.attn_proj.range(0, rows(ld))?;
+        q.project(ctx, stream, normed, proj, tokens, hidden, 0, ld)?;
+        k.project(ctx, stream, normed, proj, tokens, hidden, 2 * q_width, ld)?;
+        v.project(
+            ctx,
+            stream,
+            normed,
+            proj,
+            tokens,
+            hidden,
+            2 * q_width + kv_width,
+            ld,
+        )?;
+        let (q_rows, k_rows, v_rows) = (
+            work.q_rows.range(0, rows(q_width))?,
+            work.k_rows.range(0, rows(kv_width))?,
+            work.v_rows.range(0, rows(kv_width))?,
+        );
+        let (n_rot, rope_base) = self.rope;
+        ctx.attn_prep_chunk(
+            stream,
+            AttnPrepChunkCall {
+                shape: AttnPrepChunkShape {
+                    m: tokens,
+                    n_head: heads,
+                    n_kv_head: kv_heads,
+                    head_dim,
+                    n_rot,
+                    has_gate: true,
+                    slot: SlotMode::Position,
+                    rows: tokens,
+                    ld,
+                    p0: 0,
+                },
+                rope: RopeParams {
+                    eps: self.shape.eps,
+                    rope_base,
+                },
+                proj,
+                norms: Some((
+                    q_norm.range(0, q_norm.bytes())?,
+                    k_norm.range(0, k_norm.bytes())?,
+                )),
+                q: q_rows,
+                mode: PrepChunkMode::RowsOut { k_rows, v_rows },
+                status: None,
+                inv_freq: None,
+            },
+        )?;
+        let core = work.core.range(0, rows(q_width))?;
+        ctx.attn_full_rows(
+            stream,
+            AttnFullRowsCall {
+                shape: AttnFullRowsShape {
+                    m: tokens,
+                    n_head: heads,
+                    n_kv_head: kv_heads,
+                    head_dim,
+                    q_off: 0,
+                    gate_off: head_dim,
+                    gate_step: 2 * head_dim,
+                    k_off: 0,
+                    v_off: 0,
+                    out_off: 0,
+                    ld_q: q_width,
+                    ld_gate: ld,
+                    ld_k: kv_width,
+                    ld_v: kv_width,
+                    ld_out: q_width,
+                },
+                scale: 1.0 / (head_dim as f32).sqrt(),
+                q: q_rows,
+                gate: Some(proj),
+                k: k_rows,
+                v: v_rows,
+                out: core,
+            },
+        )?;
+        o.project(ctx, stream, core, mixer, tokens, q_width, 0, hidden)
+    }
+
+    /// The FFN of `block`: the gate and up projections into one buffer, the SwiGLU and the
+    /// down projection.
+    fn ffn(
+        &self,
+        work: &Work,
+        block: &Block,
+        normed: DeviceRange<'_>,
+        mixer: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let (ctx, stream) = (&self.ctx, &self.stream);
+        let (tokens, hidden) = (work.tokens, self.shape.hidden);
+        let ff = self.shape.feed_forward;
+        let gu = work.ffn.range(0, tokens * 2 * ff * 4)?;
+        block
+            .gate
+            .project(ctx, stream, normed, gu, tokens, hidden, 0, 2 * ff)?;
+        block
+            .up
+            .project(ctx, stream, normed, gu, tokens, hidden, ff, 2 * ff)?;
+        let act = work.gated.range(0, tokens * ff * 4)?;
+        ctx.swiglu_rows(
+            stream,
+            SwigluRowsCall {
+                shape: SwigluRowsShape {
+                    rows: tokens,
+                    n_ff: ff,
+                    up_off: ff,
+                    ld_in: 2 * ff,
+                    ld_out: ff,
+                },
+                gu,
+                act,
+            },
+        )?;
+        block
+            .down
+            .project(ctx, stream, act, mixer, tokens, ff, 0, hidden)
+    }
+}

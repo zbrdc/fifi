@@ -31,6 +31,12 @@ impl GgufMatrix {
         &self.name
     }
 
+    /// `(rows, cols)` of the matrix, for a device loader that stages it as stored.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn shape(&self) -> (usize, usize) {
+        (self.rows, self.cols)
+    }
+
     pub(crate) fn new(
         header: &GgufHeader,
         name: &str,

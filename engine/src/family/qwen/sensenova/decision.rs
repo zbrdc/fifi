@@ -367,13 +367,13 @@ fn answer(question: &Question, weights: &[f64]) -> Result<Value, EngError> {
 
 /// The Decision 4B checkpoint: the Loop family's blocks in file order plus the classifier.
 pub(crate) struct DecisionWeights {
-    gguf: Arc<GgufWeights>,
-    shape: LoopShape,
-    rope: RopePlan,
-    layers: Vec<Layer>,
-    recurrent: Vec<bool>,
-    token_embd: GgufMatrix,
-    output_norm: Vec<f32>,
+    pub(super) gguf: Arc<GgufWeights>,
+    pub(super) shape: LoopShape,
+    pub(super) rope: RopePlan,
+    pub(super) layers: Vec<Layer>,
+    pub(super) recurrent: Vec<bool>,
+    pub(super) token_embd: GgufMatrix,
+    pub(super) output_norm: Vec<f32>,
     classes: GgufMatrix,
     /// `classifier.output_labels`: option `i` answers with `codes[i]`.
     codes: Vec<String>,
@@ -636,6 +636,9 @@ pub(crate) struct DecisionEngine {
     weights: DecisionWeights,
     tokenizer: TokenizerBundle,
     readout: u32,
+    /// The trunk on a CUDA device. `None` runs the trunk on the host.
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    device: Option<super::decision_device::DecisionDevice>,
 }
 
 impl DecisionEngine {
@@ -665,7 +668,23 @@ impl DecisionEngine {
             weights,
             tokenizer,
             readout,
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            device: None,
         })
+    }
+
+    /// The hidden rows of `tokens` after the last block: on the device the engine holds, else
+    /// on the host.
+    fn hidden_rows(
+        &self,
+        projector: &mut impl Projector<Weight = GgufMatrix>,
+        tokens: &[u32],
+    ) -> Result<Vec<Vec<f32>>, EngError> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if let Some(device) = &self.device {
+            return device.rows(projector, &self.weights, tokens);
+        }
+        trunk(projector, &self.weights, tokens)
     }
 
     /// Answers every question of `request` through `projector`, in input order.
@@ -693,7 +712,7 @@ impl DecisionEngine {
                 )));
             }
             input_tokens += tokens.len() as u64;
-            let rows = trunk(projector, &self.weights, &tokens)?;
+            let rows = self.hidden_rows(projector, &tokens)?;
             let last = rows.last().ok_or_else(|| bad("empty prompt"))?;
             let probabilities =
                 class_probabilities(projector, &self.weights, last, question.options.len())?;
@@ -707,24 +726,28 @@ impl DecisionEngine {
     }
 }
 
-/// `fifisrv decision --model <model.gguf> [--workers N] < request.json`: answers one
-/// SenseNova-Decision request on the host and prints the vendor's JSON.
+/// `fifisrv decision --model <model.gguf> [--workers N] [--device cpu|cuda] < request.json`:
+/// answers one SenseNova-Decision request and prints the vendor's JSON. The trunk runs on the
+/// host by default. `--device cuda` puts it on a CUDA device, and so does
+/// `FIFI_SENSENOVA_DECISION_CUDA=1`.
 pub(crate) fn run(args: &[String]) -> Result<(), EngError> {
     let mut model: Option<PathBuf> = None;
+    let mut device: Option<bool> = None;
     let mut workers = std::thread::available_parallelism().map_or(1, |count| count.get());
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "Usage: fifisrv decision --model <model.gguf> [--workers N] < request.json"
+                    "Usage: fifisrv decision --model <model.gguf> [--workers N] [--device cpu|cuda] < request.json"
                 );
                 println!();
-                println!(
-                    "Answers the SenseNova-Decision text questions of one JSON request on the host."
-                );
+                println!("Answers the SenseNova-Decision text questions of one JSON request.");
                 println!(
                     "Each question is one whole-sequence pass; the answer shape is the vendor's."
+                );
+                println!(
+                    "The trunk runs on the host by default; --device cuda puts it on a CUDA device."
                 );
                 return Ok(());
             }
@@ -733,6 +756,13 @@ pub(crate) fn run(args: &[String]) -> Result<(), EngError> {
                     Path::new(rest.next().ok_or_else(|| bad("--model needs a path"))?)
                         .to_path_buf(),
                 );
+            }
+            "--device" => {
+                device = Some(match rest.next().map(String::as_str) {
+                    Some("cpu") => false,
+                    Some("cuda") => true,
+                    _ => return Err(bad("--device needs cpu or cuda")),
+                });
             }
             "--workers" => {
                 workers = rest
@@ -745,6 +775,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), EngError> {
         }
     }
     let engine = DecisionEngine::open(&model.ok_or_else(|| bad("--model is required"))?)?;
+    let engine = with_device(engine, device)?;
     let mut request = String::new();
     std::io::stdin()
         .read_to_string(&mut request)
@@ -756,6 +787,36 @@ pub(crate) fn run(args: &[String]) -> Result<(), EngError> {
             .with_workers(workers);
     println!("{}", engine.infer(&mut projector, &request)?);
     Ok(())
+}
+
+/// Puts the trunk of `engine` on a CUDA device for `--device cuda`. An unset `device` follows
+/// the switch `FIFI_SENSENOVA_DECISION_CUDA`. Every other choice keeps the trunk on the host.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn with_device(
+    mut engine: DecisionEngine,
+    device: Option<bool>,
+) -> Result<DecisionEngine, EngError> {
+    use super::decision_device::{DecisionDevice, enabled_by_env};
+    let on = match device {
+        Some(on) => on,
+        None => enabled_by_env()?,
+    };
+    engine.device = on
+        .then(|| DecisionDevice::open(&engine.weights))
+        .transpose()?;
+    Ok(engine)
+}
+
+/// The trunk of a build without the native CUDA feature on Linux. `--device cuda` is a
+/// refusal there. Every other choice keeps the trunk on the host.
+#[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+fn with_device(engine: DecisionEngine, device: Option<bool>) -> Result<DecisionEngine, EngError> {
+    match device {
+        Some(true) => Err(bad(
+            "--device cuda needs a build with the native CUDA feature on Linux",
+        )),
+        _ => Ok(engine),
+    }
 }
 
 fn bad(message: &str) -> EngError {
@@ -1075,21 +1136,14 @@ mod tests {
         assert!(string_array(&gguf, gguf.header(), "qwen35.missing").is_err());
     }
 
-    /// Parity with the vendor tool on its bundled email example; the choice, the confidence
-    /// and the token count are the tool's printed values. The checkpoint is BF16, a storage
-    /// only the host dequantizer reads, so this is the one test that opens the real file.
-    ///
-    /// TODO(decision-trunk-test): `trunk`, `class_probabilities` and `DecisionWeights::open` run
-    /// only here. The score path of `attn_bidirectional` has no ungated test either. A fixture
-    /// with a stub projector covers all four without the checkpoint.
-    #[test]
-    #[ignore = "needs SENSENOVA_DECISION_GGUF, the released SenseNova-Decision-4B BF16 checkpoint"]
-    fn decides_the_vendor_email_example() {
-        let path = std::env::var("SENSENOVA_DECISION_GGUF").expect("set SENSENOVA_DECISION_GGUF");
-        let engine = DecisionEngine::open(std::path::Path::new(&path)).unwrap();
-        // Opening checked that every code is one token.
-        assert_eq!(engine.weights.codes.len(), 255);
-        let request = json!({
+    /// Worker threads of the host projector in the gated tests.
+    fn workers() -> usize {
+        std::thread::available_parallelism().map_or(1, |count| count.get())
+    }
+
+    /// The vendor tool's bundled email example, as the request this command reads.
+    fn vendor_email_request() -> Value {
+        json!({
             "state": "An email claiming to be from IT security says my account will be locked in two hours. \
                      It asks me to follow an external link and enter my employee ID, current password \
                      and SMS verification code.",
@@ -1105,9 +1159,27 @@ mod tests {
                     }
                 }
             }
-        });
+        })
+    }
+
+    /// Parity with the vendor tool on its bundled email example; the choice, the confidence
+    /// and the token count are the tool's printed values. The checkpoint is BF16, a storage
+    /// only the host dequantizer reads, so this is the one test that opens the real file.
+    ///
+    /// TODO(decision-trunk-test): `trunk`, `class_probabilities` and `DecisionWeights::open` run
+    /// only here. The score path of `attn_bidirectional` has no ungated test either. A fixture
+    /// with a stub projector covers all four without the checkpoint.
+    #[test]
+    #[ignore = "needs SENSENOVA_DECISION_GGUF, the released SenseNova-Decision-4B BF16 checkpoint"]
+    fn decides_the_vendor_email_example() {
+        let path = std::env::var("SENSENOVA_DECISION_GGUF").expect("set SENSENOVA_DECISION_GGUF");
+        let engine = DecisionEngine::open(std::path::Path::new(&path)).unwrap();
+        // Opening checked that every code is one token.
+        assert_eq!(engine.weights.codes.len(), 255);
+        let request = vendor_email_request();
         let mut projector =
-            crate::family::project::gguf::GgufProjector::new(Arc::clone(&engine.weights.gguf));
+            crate::family::project::gguf::GgufProjector::new(Arc::clone(&engine.weights.gguf))
+                .with_workers(workers());
         let out = engine.infer(&mut projector, &request).unwrap();
         let category = &out["answers"]["category"];
         assert_eq!(category["choice"], "phishing");
@@ -1117,5 +1189,106 @@ mod tests {
             "{confidence}"
         );
         assert_eq!(out["usage"]["input_tokens"], 242);
+    }
+
+    /// The vendor example through the device trunk: the tool's choice and token count, and its
+    /// confidence within 1e-4, the bound of the host test (measured 1.7e-6 on an RTX 3090).
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    #[ignore = "needs SENSENOVA_DECISION_GGUF, the released checkpoint, and a CUDA device"]
+    fn decides_the_vendor_email_example_on_the_device() {
+        let path = std::env::var("SENSENOVA_DECISION_GGUF").expect("set SENSENOVA_DECISION_GGUF");
+        let mut engine = DecisionEngine::open(std::path::Path::new(&path)).unwrap();
+        engine.device =
+            Some(super::super::decision_device::DecisionDevice::open(&engine.weights).unwrap());
+        let mut projector =
+            crate::family::project::gguf::GgufProjector::new(Arc::clone(&engine.weights.gguf))
+                .with_workers(workers());
+        let started = std::time::Instant::now();
+        let out = engine
+            .infer(&mut projector, &vendor_email_request())
+            .unwrap();
+        let category = &out["answers"]["category"];
+        assert_eq!(category["choice"], "phishing");
+        let confidence = category["confidence"].as_f64().unwrap();
+        eprintln!(
+            "device pass over {} tokens in {:.2} s: confidence {confidence}",
+            out["usage"]["input_tokens"],
+            started.elapsed().as_secs_f32()
+        );
+        assert!(
+            (confidence - 0.9999379096870625).abs() < 1e-4,
+            "{confidence}"
+        );
+        assert_eq!(out["usage"]["input_tokens"], 242);
+    }
+
+    /// Two questions in one request on the device, the longer one first. Every question is one
+    /// pass with its own workspace, so the second, shorter pass reads no row of the first. The
+    /// board showed the defect this guards. A workspace kept across passes took the row count of
+    /// the first question into the second. Its refusal read "the CUDA delta range holds 2334720
+    /// bytes but the call needs 2539520".
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    #[ignore = "needs SENSENOVA_DECISION_GGUF, the released checkpoint, and a CUDA device"]
+    fn answers_a_shorter_second_question_on_the_device() {
+        let path = std::env::var("SENSENOVA_DECISION_GGUF").expect("set SENSENOVA_DECISION_GGUF");
+        let mut engine = DecisionEngine::open(std::path::Path::new(&path)).unwrap();
+        engine.device =
+            Some(super::super::decision_device::DecisionDevice::open(&engine.weights).unwrap());
+        let mut projector =
+            crate::family::project::gguf::GgufProjector::new(Arc::clone(&engine.weights.gguf))
+                .with_workers(workers());
+        let mut request = vendor_email_request();
+        request["questions"]["short"] = json!({
+            "type": "choice",
+            "instructions": "Is it phishing?",
+            "criteria": {"no": "no", "yes": "yes"}
+        });
+        let out = engine.infer(&mut projector, &request).unwrap();
+        let answers = out["answers"].as_object().unwrap();
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers["category"]["choice"], "phishing");
+        let short = answers["short"]["choice"].as_str().unwrap();
+        eprintln!("the short question: choice {short}");
+        assert!(short == "no" || short == "yes", "{short}");
+    }
+
+    /// The readout row of the device trunk against the host trunk on the same prompt: every
+    /// lane within 2^-10 of the row's largest magnitude (measured 1.1e-4 on an RTX 3090).
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    #[ignore = "needs SENSENOVA_DECISION_GGUF, the released checkpoint, and a CUDA device"]
+    fn device_readout_row_matches_the_host() {
+        let path = std::env::var("SENSENOVA_DECISION_GGUF").expect("set SENSENOVA_DECISION_GGUF");
+        let host = DecisionEngine::open(std::path::Path::new(&path)).unwrap();
+        let mut device = DecisionEngine::open(std::path::Path::new(&path)).unwrap();
+        device.device =
+            Some(super::super::decision_device::DecisionDevice::open(&device.weights).unwrap());
+        let (state, questions) = questions(&vendor_email_request()).unwrap();
+        let (_, question) = &questions[0];
+        let prompt = render(&state, question, &device.weights.codes).unwrap();
+        let tokens = device.tokenizer.tokenizer().encode(&prompt).unwrap();
+        let mut projector =
+            crate::family::project::gguf::GgufProjector::new(Arc::clone(&device.weights.gguf))
+                .with_workers(workers());
+        let on_host = host.hidden_rows(&mut projector, &tokens).unwrap();
+        let on_device = device.hidden_rows(&mut projector, &tokens).unwrap();
+        let (host_row, device_row) = (on_host.last().unwrap(), on_device.last().unwrap());
+        let largest = |row: &[f32]| row.iter().fold(0.0f32, |max, value| max.max(value.abs()));
+        let worst = host_row
+            .iter()
+            .zip(device_row)
+            .fold(0.0f32, |worst, (a, b)| worst.max((a - b).abs()));
+        eprintln!(
+            "{} tokens: worst lane difference {worst:e} against a largest magnitude {} on the host and {} on the device",
+            tokens.len(),
+            largest(host_row),
+            largest(device_row)
+        );
+        assert!(
+            worst <= largest(host_row) / 1024.0,
+            "worst lane difference {worst:e}"
+        );
     }
 }
