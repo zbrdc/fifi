@@ -1,0 +1,314 @@
+//! Compute pipelines and their descriptor sets.
+//!
+//! A [`ComputePipeline`] owns the shader module, the descriptor set layout, the pipeline layout,
+//! the pipeline, and the pipeline cache that created it. A pipeline must not outlive its context.
+
+use std::io::Cursor;
+
+use ash::vk;
+
+use super::context::VulkanContext;
+use super::shader::Shader;
+use crate::EngError;
+
+/// The operation name of every failure of this module, so a `Backend` error names its stage.
+const OPERATION: &str = "vulkan pipeline";
+
+/// Builds the `Backend` failure of this module.
+fn fail(message: impl Into<String>) -> EngError {
+    EngError::Backend {
+        operation: OPERATION,
+        message: message.into(),
+    }
+}
+
+/// One compute pipeline with the layout and the cache that created it.
+pub struct ComputePipeline {
+    device: ash::Device,
+    module: vk::ShaderModule,
+    set_layout: vk::DescriptorSetLayout,
+    layout: vk::PipelineLayout,
+    pipeline: vk::Pipeline,
+    cache: vk::PipelineCache,
+}
+
+impl ComputePipeline {
+    /// Builds the pipeline of `shader`. An empty `cache_data` starts an empty pipeline cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngError::Backend`] for a malformed shader module or for a failed Vulkan call.
+    pub fn new(
+        context: &VulkanContext,
+        shader: &Shader,
+        cache_data: &[u8],
+    ) -> Result<Self, EngError> {
+        let mut pipeline = Self {
+            device: context.device().clone(),
+            module: vk::ShaderModule::null(),
+            set_layout: vk::DescriptorSetLayout::null(),
+            layout: vk::PipelineLayout::null(),
+            pipeline: vk::Pipeline::null(),
+            cache: vk::PipelineCache::null(),
+        };
+        let words = ash::util::read_spv(&mut Cursor::new(shader.spirv))
+            .map_err(|error| fail(format!("read the shader module: {error}")))?;
+        // SAFETY: the device is valid, and the words outlive the call.
+        pipeline.module = unsafe {
+            pipeline
+                .device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)
+        }
+        .map_err(|error| fail(format!("create the shader module: {error}")))?;
+        let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..shader.bindings)
+            .map(|binding| {
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(binding)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            })
+            .collect();
+        // SAFETY: the bindings outlive the call.
+        pipeline.set_layout = unsafe {
+            pipeline.device.create_descriptor_set_layout(
+                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )
+        }
+        .map_err(|error| fail(format!("create the descriptor set layout: {error}")))?;
+        let ranges = [vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)
+            .offset(0)
+            .size(shader.push_constant_bytes)];
+        // SAFETY: the ranges outlive the call.
+        pipeline.layout = unsafe {
+            pipeline.device.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&[pipeline.set_layout])
+                    .push_constant_ranges(&ranges),
+                None,
+            )
+        }
+        .map_err(|error| fail(format!("create the pipeline layout: {error}")))?;
+        // SAFETY: `cache_data` outlives the call.
+        pipeline.cache = unsafe {
+            pipeline.device.create_pipeline_cache(
+                &vk::PipelineCacheCreateInfo::default().initial_data(cache_data),
+                None,
+            )
+        }
+        .map_err(|error| fail(format!("create the pipeline cache: {error}")))?;
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .module(pipeline.module)
+            .name(c"main")
+            .stage(vk::ShaderStageFlags::COMPUTE);
+        let info = vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(pipeline.layout);
+        // SAFETY: the create info outlives the call.
+        pipeline.pipeline = unsafe {
+            pipeline
+                .device
+                .create_compute_pipelines(pipeline.cache, &[info], None)
+        }
+        .map_err(|(pipelines, result)| {
+            fail(format!(
+                "create the compute pipeline: {result:?} with {} built",
+                pipelines.len()
+            ))
+        })?
+        .into_iter()
+        .next()
+        .ok_or_else(|| fail("the device created no compute pipeline"))?;
+        Ok(pipeline)
+    }
+
+    /// The descriptor set layout of the pipeline.
+    pub fn set_layout(&self) -> vk::DescriptorSetLayout {
+        self.set_layout
+    }
+
+    /// The pipeline layout.
+    pub fn layout(&self) -> vk::PipelineLayout {
+        self.layout
+    }
+
+    /// The pipeline handle.
+    pub fn handle(&self) -> vk::Pipeline {
+        self.pipeline
+    }
+
+    /// The data of the pipeline cache, for a later [`ComputePipeline::new`] call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngError::Backend`] for a failed Vulkan call.
+    pub fn cache_data(&self) -> Result<Vec<u8>, EngError> {
+        // SAFETY: the cache is valid.
+        unsafe { self.device.get_pipeline_cache_data(self.cache) }
+            .map_err(|error| fail(format!("read the pipeline cache: {error}")))
+    }
+}
+
+impl Drop for ComputePipeline {
+    fn drop(&mut self) {
+        // SAFETY: no submission uses the pipeline, and a null handle is a no-op.
+        unsafe {
+            self.device.destroy_pipeline(self.pipeline, None);
+            self.device.destroy_pipeline_layout(self.layout, None);
+            self.device
+                .destroy_descriptor_set_layout(self.set_layout, None);
+            self.device.destroy_shader_module(self.module, None);
+            self.device.destroy_pipeline_cache(self.cache, None);
+        }
+    }
+}
+
+/// A descriptor pool for storage buffer sets.
+pub struct DescriptorPool {
+    device: ash::Device,
+    pool: vk::DescriptorPool,
+}
+
+impl DescriptorPool {
+    /// Creates a pool of `max_sets` sets with `max_descriptors` storage buffer descriptors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngError::Backend`] for a failed Vulkan call.
+    pub fn new(
+        context: &VulkanContext,
+        max_sets: u32,
+        max_descriptors: u32,
+    ) -> Result<Self, EngError> {
+        let device = context.device().clone();
+        let sizes = [vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(max_descriptors)];
+        let info = vk::DescriptorPoolCreateInfo::default()
+            .max_sets(max_sets)
+            .pool_sizes(&sizes);
+        // SAFETY: the device is valid, and the create info outlives the call.
+        let pool = unsafe { device.create_descriptor_pool(&info, None) }
+            .map_err(|error| fail(format!("create the descriptor pool: {error}")))?;
+        Ok(Self { device, pool })
+    }
+
+    /// Allocates one set of `layout` and binds `buffers` to its storage buffer bindings in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngError::Backend`] for a failed Vulkan call.
+    pub fn allocate(
+        &self,
+        layout: vk::DescriptorSetLayout,
+        buffers: &[vk::Buffer],
+    ) -> Result<vk::DescriptorSet, EngError> {
+        let layouts = [layout];
+        let allocate = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.pool)
+            .set_layouts(&layouts);
+        // SAFETY: the pool is valid, and the layouts outlive the call.
+        let set = unsafe { self.device.allocate_descriptor_sets(&allocate) }
+            .map_err(|error| fail(format!("allocate the descriptor set: {error}")))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| fail("the pool allocated no descriptor set"))?;
+        let infos: Vec<[vk::DescriptorBufferInfo; 1]> = buffers
+            .iter()
+            .map(|buffer| {
+                [vk::DescriptorBufferInfo::default()
+                    .buffer(*buffer)
+                    .offset(0)
+                    .range(vk::WHOLE_SIZE)]
+            })
+            .collect();
+        let writes: Vec<vk::WriteDescriptorSet> = buffers
+            .iter()
+            .zip(&infos)
+            .enumerate()
+            .map(|(binding, (_, info))| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(binding as u32)
+                    .descriptor_count(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(info)
+            })
+            .collect();
+        // SAFETY: the writes and the infos outlive the call, and the set belongs to this pool.
+        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        Ok(set)
+    }
+}
+
+impl Drop for DescriptorPool {
+    fn drop(&mut self) {
+        // SAFETY: no submission uses a set of the pool.
+        unsafe { self.device.destroy_descriptor_pool(self.pool, None) };
+    }
+}
+
+/// The workgroup count that covers `count` invocations with workgroups of `workgroup_size`.
+pub fn workgroups(count: u32, workgroup_size: u32) -> [u32; 3] {
+    [count.div_ceil(workgroup_size), 1, 1]
+}
+
+/// Records the bind of `pipeline` and `set`, the push constants `push`, and a dispatch of
+/// `groups` workgroups into `command`.
+pub fn record_dispatch(
+    command: vk::CommandBuffer,
+    pipeline: &ComputePipeline,
+    set: vk::DescriptorSet,
+    push: &[u8],
+    groups: [u32; 3],
+) {
+    let sets = [set];
+    // SAFETY: the command buffer is recording, and the pipeline and the set are valid.
+    unsafe {
+        pipeline.device.cmd_bind_pipeline(
+            command,
+            vk::PipelineBindPoint::COMPUTE,
+            pipeline.pipeline,
+        );
+        pipeline.device.cmd_bind_descriptor_sets(
+            command,
+            vk::PipelineBindPoint::COMPUTE,
+            pipeline.layout,
+            0,
+            &sets,
+            &[],
+        );
+        pipeline.device.cmd_push_constants(
+            command,
+            pipeline.layout,
+            vk::ShaderStageFlags::COMPUTE,
+            0,
+            push,
+        );
+        pipeline
+            .device
+            .cmd_dispatch(command, groups[0], groups[1], groups[2]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::shader::ROW_ADD_F32;
+    use super::*;
+
+    /// The name that the Mesa software rasterizer reports.
+    const LAVAPIPE: &str = "llvmpipe";
+
+    #[test]
+    #[ignore = "requires a Vulkan device (lavapipe or a GPU)"]
+    fn a_pipeline_cache_round_trips_its_data() {
+        let context = VulkanContext::new(Some(LAVAPIPE)).expect("lavapipe context");
+        let first = ComputePipeline::new(&context, &ROW_ADD_F32, &[]).expect("first pipeline");
+        let data = first.cache_data().expect("cache data");
+        assert!(!data.is_empty());
+        let second = ComputePipeline::new(&context, &ROW_ADD_F32, &data).expect("second pipeline");
+        assert!(!second.cache_data().expect("cache data").is_empty());
+    }
+}

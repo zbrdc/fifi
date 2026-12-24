@@ -10,6 +10,10 @@
 pub mod buffer;
 pub mod command;
 pub mod context;
+pub mod pipeline;
+pub mod shader;
 
 pub use buffer::VulkanBuffer;
 pub use context::{VulkanCapabilities, VulkanContext};
+pub use pipeline::{ComputePipeline, DescriptorPool};
+pub use shader::Shader;

@@ -80,6 +80,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/kernels/metal/bridge.mm");
     println!("cargo:rerun-if-env-changed=INFERENCE_NATIVE_COVERAGE");
     build_cuda();
+    build_vulkan();
     let macos_arm = matches!(
         (
             std::env::var("CARGO_CFG_TARGET_OS").as_deref(),
@@ -615,6 +616,63 @@ fn build_cuda() {
     }
     write_native_mode("fifi_cuda_native", "compiled");
     toolkit.link_static_cudart();
+}
+
+/// Compiles the Vulkan compute shaders to bytecode modules in `OUT_DIR`.
+///
+/// The tree is gated on the `native-vulkan` feature alone. The compiler is the one named by
+/// `FIFI_GLSLANG_VALIDATOR`, else `glslangValidator` on `PATH`. The build stops without either.
+/// Every `.comp` file under `src/kernels/vulkan/shaders` becomes
+/// `$OUT_DIR/vulkan-spirv/<name>.spv`, and `FIFI_VULKAN_SPIRV_DIR` names that directory for the
+/// crate.
+fn build_vulkan() {
+    std::env::var_os("CARGO_FEATURE_NATIVE_VULKAN")
+        .is_some()
+        .then(build_vulkan_shaders);
+}
+
+fn build_vulkan_shaders() {
+    println!("cargo:rerun-if-env-changed=FIFI_GLSLANG_VALIDATOR");
+    println!("cargo:rerun-if-env-changed=PATH");
+    let shader_dir = std::path::Path::new("src/kernels/vulkan/shaders");
+    println!("cargo:rerun-if-changed={}", shader_dir.display());
+    let tool =
+        std::env::var("FIFI_GLSLANG_VALIDATOR").unwrap_or_else(|_| "glslangValidator".to_owned());
+    let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"))
+        .join("vulkan-spirv");
+    std::fs::create_dir_all(&out_dir).expect("create the shader module directory");
+    let mut shaders: Vec<std::path::PathBuf> = std::fs::read_dir(shader_dir)
+        .expect("read the shader directory")
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "comp")
+        })
+        .collect();
+    shaders.sort();
+    for shader in shaders {
+        println!("cargo:rerun-if-changed={}", shader.display());
+        let name = shader
+            .file_stem()
+            .expect("shader name")
+            .to_string_lossy()
+            .into_owned();
+        let output = out_dir.join(format!("{name}.spv"));
+        let status = std::process::Command::new(&tool)
+            .args(["-V", "--target-env", "vulkan1.3", "-o"])
+            .arg(&output)
+            .arg(&shader)
+            .status()
+            .unwrap_or_else(|error| {
+                panic!("{tool} is required for the native-vulkan feature: {error}")
+            });
+        assert!(status.success(), "{tool} failed on {}", shader.display());
+    }
+    println!(
+        "cargo:rustc-env=FIFI_VULKAN_SPIRV_DIR={}",
+        out_dir.display()
+    );
 }
 
 /// Whether to force legacy relocatable device code (`--device-c` + `--device-link`).
