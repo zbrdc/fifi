@@ -350,6 +350,8 @@ fn open_minicpm5_planned_with_experts<'a>(
 ) -> Result<LoopStep<'a>, EngError> {
     let (q8_default_on, resolution) = minicpm5_q8_policy(&ctx, spec, requested.unwrap_or(trained))?;
     let init = minicpm5_step_spec(spec, false, q8_default_on)?;
+    // TODO(minicpm-resolved-pair-attach): the indexer rule for a resolved pair is Qwen-scoped.
+    // MiniCPM5 plans carry no indexer, so the rule has no effect here.
     let plan_spec = init.plan_spec.with_precision_resolution(&resolution);
     LoopStep::open_spec_planned(
         ctx,

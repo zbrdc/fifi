@@ -1273,6 +1273,8 @@ impl<'a> LoopStep<'a> {
         )
     }
 
+    // TODO(packed-nonplanned-open): opens with the dormant config without the LoopStep planning
+    // path, so a packed pair is not refused here.
     /// Like [`Self::open_model`] with an explicit KV cache format selection (`q8_kv = false`
     /// keeps exact `KVQ_EXACT` reference runs on `F16` regardless of the served default).
     #[cfg(test)]
@@ -1337,6 +1339,8 @@ impl<'a> LoopStep<'a> {
         )
     }
 
+    // TODO(packed-nonplanned-open): opens with the dormant config without the LoopStep planning
+    // path, so a packed pair is not refused here.
     #[cfg(test)]
     pub(crate) fn open_model_with_kv_transform(
         ctx: Rc<CudaContext>,

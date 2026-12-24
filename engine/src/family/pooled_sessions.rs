@@ -311,6 +311,8 @@ struct SlotInner<P> {
     idle: bool,
     pending_target_cells: Option<usize>,
     valid_prefix: Arc<[u32]>,
+    // TODO(pressure-mark-part-binding): the mark follows the slot, not the KV it protected, so
+    // a refill without `reset_for_request` or `activate` inherits it.
     /// The last time admission pressure found the host tier unwilling to anchor this slot's KV.
     pressure_refused_at: Option<Instant>,
 }
@@ -325,6 +327,8 @@ struct WarmIdleEntry<P> {
     valid_prefix: Arc<[u32]>,
     tenant_scope: [u8; 32],
     idle_since: Instant,
+    // TODO(pressure-mark-part-binding): the mark follows the entry, not the KV it protected, so
+    // a refill without `reset_for_request` or `activate` inherits it.
     /// The last time admission pressure found the host tier unwilling to anchor this entry's KV.
     pressure_refused_at: Option<Instant>,
 }
@@ -960,6 +964,8 @@ enum PressureRefusal {
 /// into the host tier before the tier answers. One pressure event therefore asks each candidate
 /// at most once. The interval bounds the copy cost of a host tier that refuses. It is a chosen
 /// bound, not a measured one.
+// TODO(pressure-cooldown-interval): replace the chosen interval when the save cost of a
+// refusing host tier is measured on a device.
 const PRESSURE_REFUSAL_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Whether a candidate that refused a pressure demotion at `refused_at` is still inside its
@@ -3642,6 +3648,8 @@ impl<E: PartHost> PooledSessions<E> {
             && !PartHost::semantic_anchors_armed(&self.step)
     }
 
+    // TODO(pressure-helper-preconditions): indexes `warm_idle[idx]` without a bounds check.
+    // Every caller guards with `idx < self.warm_idle.len()`.
     /// Whether the warm entry at `idx` is inside its refusal cooldown. Admission pressure
     /// leaves the entry alone while it is.
     fn warm_entry_is_cooling(&self, idx: usize) -> bool {
@@ -3769,6 +3777,8 @@ impl<E: PartHost> PooledSessions<E> {
         Ok(true)
     }
 
+    // TODO(park-armed-idle-slot): with session parking armed this drops an idle slot's device
+    // KV without an anchor. The pressure rule covers the demotion-only configuration.
     fn reclaim_slot_resources(
         &mut self,
         slot: &Rc<SeqSlot<E::Part>>,
@@ -3961,6 +3971,8 @@ impl<E: PartHost> PooledSessions<E> {
         res
     }
 
+    // TODO(pressure-helper-preconditions): the three callers test
+    // `pressure_demotes_idle_slots()`. The helper does not.
     /// Demotes one idle slot for admission pressure with the switch armed. It saves a
     /// `PostDecode` anchor of the slot's KV into the host tier and then reclaims the slot.
     /// Returns `false` after a refusal: the slot keeps its KV. A device fault is an error.
