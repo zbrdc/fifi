@@ -909,6 +909,8 @@ pub(crate) struct PooledSessions<E: PartHost> {
     /// watermark or an eviction commits so restoration requires sustained calm, never thrashing.
     moe_calm_since: std::cell::Cell<Option<Instant>>,
     moe_restore_cooldown: Duration,
+    /// How long admission pressure leaves a candidate that refused a demotion alone.
+    pressure_refusal_cooldown: Duration,
     /// Backoff deadline after a failed progressive KV contraction so `batch_worker` never
     /// busy-spins on `Duration::ZERO` when contraction returns an error.
     kv_contraction_backoff_until: std::cell::Cell<Option<Instant>>,
@@ -943,13 +945,15 @@ fn pooled_cell_pool_total(
 /// The reason text for a save that returned without an anchor.
 const NO_ANCHOR_REASON: &str = "the host tier wrote no anchor";
 
-/// Why the host tier held back a KV copy that admission pressure wanted to demote.
+/// Why a KV copy that admission pressure wanted to demote stayed on the device.
 #[derive(Clone, Copy)]
 enum PressureRefusal {
     /// The save returned without an anchor.
     NoAnchor,
     /// The host tier's step or store returned an error.
     HostTierError,
+    /// The step reported a device fault.
+    DeviceFault,
 }
 
 /// The time a candidate waits after it refuses a pressure demotion. A save copies the whole KV
@@ -959,9 +963,9 @@ enum PressureRefusal {
 const PRESSURE_REFUSAL_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Whether a candidate that refused a pressure demotion at `refused_at` is still inside its
-/// cooldown.
-fn pressure_refusal_cooling(refused_at: Option<Instant>) -> bool {
-    refused_at.is_some_and(|at| at.elapsed() < PRESSURE_REFUSAL_COOLDOWN)
+/// `cooldown`.
+fn pressure_refusal_cooling(refused_at: Option<Instant>, cooldown: Duration) -> bool {
+    refused_at.is_some_and(|at| at.elapsed() < cooldown)
 }
 
 /// Notes one pressure-demotion refusal. The bounded tracer carries every refusal up to its byte
@@ -970,13 +974,15 @@ fn pressure_refusal_cooling(refused_at: Option<Instant>) -> bool {
 /// tier's error. It is `None` for a save that returned without an anchor. The function builds
 /// the error text only for a line that it prints or traces.
 fn note_pressure_refusal(label: &str, kind: PressureRefusal, err: Option<&EngError>) {
-    static NOTED: [std::sync::atomic::AtomicBool; 2] = [
+    static NOTED: [std::sync::atomic::AtomicBool; 3] = [
+        std::sync::atomic::AtomicBool::new(false),
         std::sync::atomic::AtomicBool::new(false),
         std::sync::atomic::AtomicBool::new(false),
     ];
     let (noted, code) = match kind {
         PressureRefusal::NoAnchor => (&NOTED[0], "no_anchor"),
         PressureRefusal::HostTierError => (&NOTED[1], "host_tier_error"),
+        PressureRefusal::DeviceFault => (&NOTED[2], "device_fault"),
     };
     match err {
         Some(err) => tracing::warn!(
@@ -1124,6 +1130,7 @@ impl<E: PartHost> PooledSessions<E> {
                 last_restore_semantic: false,
                 moe_calm_since: std::cell::Cell::new(None),
                 moe_restore_cooldown: Duration::from_secs(5),
+                pressure_refusal_cooldown: PRESSURE_REFUSAL_COOLDOWN,
                 kv_contraction_backoff_until: std::cell::Cell::new(None),
                 current_tenant_scope: [0u8; 32],
                 accounting_backing_signature: std::cell::Cell::new(None),
@@ -1237,6 +1244,7 @@ impl<E: PartHost> PooledSessions<E> {
             last_restore_semantic: false,
             moe_calm_since: std::cell::Cell::new(None),
             moe_restore_cooldown: Duration::from_secs(5),
+            pressure_refusal_cooldown: PRESSURE_REFUSAL_COOLDOWN,
             kv_contraction_backoff_until: std::cell::Cell::new(None),
             current_tenant_scope: [0u8; 32],
             accounting_backing_signature: std::cell::Cell::new(None),
@@ -3617,6 +3625,43 @@ impl<E: PartHost> PooledSessions<E> {
         self.park_telemetry.record_arbitrage_shadow(decision);
     }
 
+    /// Whether the pooled step has any host tier armed: session parking, semantic anchors or
+    /// pressure demotion.
+    fn host_tier_armed(&self) -> bool {
+        PartHost::session_parking_armed(&self.step)
+            || PartHost::semantic_anchors_armed(&self.step)
+            || PartHost::pressure_demote_armed(&self.step)
+    }
+
+    /// Whether admission pressure must save an anchor of an idle slot's KV into the host tier
+    /// before it drops the device copy. This holds with the switch on, session parking off and
+    /// semantic anchors off.
+    fn pressure_demotes_idle_slots(&self) -> bool {
+        PartHost::pressure_demote_armed(&self.step)
+            && !PartHost::session_parking_armed(&self.step)
+            && !PartHost::semantic_anchors_armed(&self.step)
+    }
+
+    /// Whether the warm entry at `idx` is inside its refusal cooldown. Admission pressure
+    /// leaves the entry alone while it is.
+    fn warm_entry_is_cooling(&self, idx: usize) -> bool {
+        PartHost::pressure_demote_armed(&self.step)
+            && pressure_refusal_cooling(
+                self.warm_idle[idx].pressure_refused_at,
+                self.pressure_refusal_cooldown,
+            )
+    }
+
+    /// Evicts the warm entry at `idx` for admission pressure. With the switch on, pressure
+    /// skips an entry inside its refusal cooldown, and an entry whose KV the host tier holds
+    /// back. Returns `true` after an eviction.
+    fn evict_warm_entry_for_pressure(&mut self, idx: usize) -> Result<bool> {
+        if self.warm_entry_is_cooling(idx) {
+            return Ok(false);
+        }
+        self.evict_one_warm_idle(idx, ParkReason::MemoryPressure)
+    }
+
     fn evict_one_warm_idle(&mut self, idx: usize, reason: ParkReason) -> Result<bool> {
         if idx >= self.warm_idle.len() {
             return Ok(false);
@@ -3628,10 +3673,7 @@ impl<E: PartHost> PooledSessions<E> {
         // tokens, and one whose length differs from the part's fed positions, describe no
         // anchor the host tier can write: the entry is dropped as before, without one.
         let save_res = (|| -> Result<bool> {
-            if PartHost::session_parking_armed(&self.step)
-                || PartHost::semantic_anchors_armed(&self.step)
-                || PartHost::pressure_demote_armed(&self.step)
-            {
+            if self.host_tier_armed() {
                 let post_res = if let Some(hist) = &entry.exact_history
                     && hist.len() >= 2
                 {
@@ -3673,14 +3715,17 @@ impl<E: PartHost> PooledSessions<E> {
         // host tier writing no anchor for this entry, keep the entry on the device and report
         // that nothing was reclaimed. With the switch off, and outside admission pressure, a
         // failed save drops the entry after the best-effort save, as before.
-        // TODO(park-refusal-bound): the refusal repeats on every pressure event for as long as
-        // the host tier writes no anchor, at most once per cooldown for one entry; `=0` is the
-        // operator escape until the switch is qualified.
+        // TODO(park-refusal-bound): the refusal repeats for as long as the host tier writes no
+        // anchor, at most once per cooldown for one entry; `=0` is the operator escape until the
+        // switch is qualified.
         let refuse_unsaved = reason == ParkReason::MemoryPressure
             && PartHost::pressure_demote_armed(&self.step)
             && !matches!(save_res, Ok(true));
         if refuse_unsaved {
             match &save_res {
+                Err(err @ EngError::Backend { .. }) => {
+                    note_pressure_refusal(E::LABEL, PressureRefusal::DeviceFault, Some(err))
+                }
                 Err(err) => {
                     note_pressure_refusal(E::LABEL, PressureRefusal::HostTierError, Some(err))
                 }
@@ -3850,36 +3895,14 @@ impl<E: PartHost> PooledSessions<E> {
             true
         });
         for slot in candidates {
-            let demote_only = PartHost::pressure_demote_armed(&self.step)
-                && !PartHost::session_parking_armed(&self.step)
-                && !PartHost::semantic_anchors_armed(&self.step);
-            if demote_only {
-                // A save copies the whole KV before the host tier answers, so a slot that just
-                // refused is left alone for its cooldown.
-                if pressure_refusal_cooling(slot.inner.borrow().pressure_refused_at) {
+            if self.pressure_demotes_idle_slots() {
+                // The host tier held back this slot's KV. Never destroy it to admit a request:
+                // try the next idle slot and then the warm entries, and report that nothing was
+                // reclaimed after every candidate refused.
+                if !self.demote_idle_slot_for_pressure(&slot)? {
                     continue;
                 }
-                match self.save_slot_pressure_anchor(&slot) {
-                    // The host tier held back this slot's KV. Never destroy it to admit a
-                    // request: try the next idle slot and then the warm entries, and report
-                    // that nothing was reclaimed after every candidate refused. A device fault
-                    // stays an error.
-                    Err(err @ EngError::Backend { .. }) => {
-                        note_pressure_refusal(E::LABEL, PressureRefusal::HostTierError, Some(&err));
-                        return Err(err);
-                    }
-                    Err(err) => {
-                        note_pressure_refusal(E::LABEL, PressureRefusal::HostTierError, Some(&err));
-                        slot.inner.borrow_mut().pressure_refused_at = Some(Instant::now());
-                        continue;
-                    }
-                    Ok(false) => {
-                        note_pressure_refusal(E::LABEL, PressureRefusal::NoAnchor, None);
-                        slot.inner.borrow_mut().pressure_refused_at = Some(Instant::now());
-                        continue;
-                    }
-                    Ok(true) => {}
-                }
+                return Ok(true);
             }
             return self.reclaim_unparked_idle_slot(&slot);
         }
@@ -3892,13 +3915,7 @@ impl<E: PartHost> PooledSessions<E> {
             // entry is evicted, as before.
             let mut idx = 0;
             while idx < self.warm_idle.len() {
-                if PartHost::pressure_demote_armed(&self.step)
-                    && pressure_refusal_cooling(self.warm_idle[idx].pressure_refused_at)
-                {
-                    idx += 1;
-                    continue;
-                }
-                if self.evict_one_warm_idle(idx, ParkReason::MemoryPressure)? {
+                if self.evict_warm_entry_for_pressure(idx)? {
                     return Ok(true);
                 }
                 idx += 1;
@@ -3941,6 +3958,38 @@ impl<E: PartHost> PooledSessions<E> {
         self.step.swap_part(&mut part);
         slot.inner.borrow_mut().part = Some(part);
         res
+    }
+
+    /// Demotes one idle slot for admission pressure with the switch armed. It saves a
+    /// `PostDecode` anchor of the slot's KV into the host tier and then reclaims the slot.
+    /// Returns `false` after a refusal: the slot keeps its KV. A device fault is an error.
+    fn demote_idle_slot_for_pressure(&mut self, slot: &Rc<SeqSlot<E::Part>>) -> Result<bool> {
+        // A save copies the whole KV before the host tier answers, so a slot that just refused
+        // is left alone for its cooldown.
+        if pressure_refusal_cooling(
+            slot.inner.borrow().pressure_refused_at,
+            self.pressure_refusal_cooldown,
+        ) {
+            return Ok(false);
+        }
+        match self.save_slot_pressure_anchor(slot) {
+            Err(err @ EngError::Backend { .. }) => {
+                note_pressure_refusal(E::LABEL, PressureRefusal::DeviceFault, Some(&err));
+                return Err(err);
+            }
+            Err(err) => {
+                note_pressure_refusal(E::LABEL, PressureRefusal::HostTierError, Some(&err));
+                slot.inner.borrow_mut().pressure_refused_at = Some(Instant::now());
+                return Ok(false);
+            }
+            Ok(false) => {
+                note_pressure_refusal(E::LABEL, PressureRefusal::NoAnchor, None);
+                slot.inner.borrow_mut().pressure_refused_at = Some(Instant::now());
+                return Ok(false);
+            }
+            Ok(true) => {}
+        }
+        self.reclaim_unparked_idle_slot(slot)
     }
 
     /// Total unused cell slack across active backed parts (matching `backed_active_slack` in
@@ -4113,6 +4162,21 @@ impl<E: PartHost> PooledSessions<E> {
         self.reclaim_idle_for_cow_blocks(need_blocks)
     }
 
+    /// Whether the pool has fewer free cells than `needed_cells`. A request that needs no cell
+    /// is never short.
+    fn free_cells_short(&self, needed_cells: usize) -> bool {
+        needed_cells > 0 && self.pool.free() < needed_cells
+    }
+
+    /// Whether the device has fewer free bytes than `needed_bytes` plus `floor`. A host that
+    /// reports no free byte count is never short.
+    fn free_vram_short(&self, needed_bytes: u64, floor: u64) -> bool {
+        needed_bytes > 0
+            && self
+                .free_device_bytes()
+                .is_some_and(|free| free < needed_bytes.saturating_add(floor))
+    }
+
     fn reclaim_idle_kv_only_with_credit(
         &mut self,
         needed_cells: usize,
@@ -4135,17 +4199,21 @@ impl<E: PartHost> PooledSessions<E> {
             true
         });
         if !PartHost::session_parking_armed(&self.step) {
+            let demote_only = self.pressure_demotes_idle_slots();
             for slot in live_idle {
-                let free_cells_short = needed_cells > 0 && self.pool.free() < needed_cells;
-                let free_vram_short = needed_bytes > 0
-                    && self
-                        .free_device_bytes()
-                        .is_some_and(|free| free < needed_bytes);
+                let free_cells_short = self.free_cells_short(needed_cells);
+                let free_vram_short = self.free_vram_short(needed_bytes, 0);
                 let cow_blocks_short = self.is_cow_blocks_short(needed_cow_blocks);
                 if !free_cells_short && !free_vram_short && !cow_blocks_short {
                     break;
                 }
-                self.reclaim_unparked_idle_slot(&slot)?;
+                if demote_only {
+                    // Pressure never destroys KV to admit a request: it saves an anchor first
+                    // and keeps the KV on a refusal.
+                    self.demote_idle_slot_for_pressure(&slot)?;
+                } else {
+                    self.reclaim_unparked_idle_slot(&slot)?;
+                }
             }
         } else {
             for slot in live_idle {
@@ -4176,11 +4244,8 @@ impl<E: PartHost> PooledSessions<E> {
                 // entry.
                 let mut idx = 0;
                 while idx < self.warm_idle.len() {
-                    let free_cells_short = needed_cells > 0 && self.pool.free() < needed_cells;
-                    let free_vram_short = needed_bytes > 0
-                        && self.free_device_bytes().is_some_and(|free| {
-                            free < needed_bytes.saturating_add(effective_floor)
-                        });
+                    let free_cells_short = self.free_cells_short(needed_cells);
+                    let free_vram_short = self.free_vram_short(needed_bytes, effective_floor);
                     let cow_blocks_short = self.is_cow_blocks_short(needed_cow_blocks);
                     let gate_reclaim = check_cell_or_vram
                         && under_pressure
@@ -4195,14 +4260,13 @@ impl<E: PartHost> PooledSessions<E> {
                     if !free_cells_short && !free_vram_short && !cow_blocks_short && !gate_reclaim {
                         break;
                     }
-                    if PartHost::pressure_demote_armed(&self.step)
-                        && pressure_refusal_cooling(self.warm_idle[idx].pressure_refused_at)
-                    {
+                    // A cooling entry is skipped before it is scored as a shadow victim.
+                    if self.warm_entry_is_cooling(idx) {
                         idx += 1;
                         continue;
                     }
                     self.record_arbitrage_shadow_for_warm_idle(idx);
-                    if !self.evict_one_warm_idle(idx, ParkReason::MemoryPressure)? {
+                    if !self.evict_warm_entry_for_pressure(idx)? {
                         idx += 1;
                     }
                 }
@@ -4402,6 +4466,44 @@ impl<E: PartHost> PooledSessions<E> {
         res
     }
 
+    /// Parks a session while no host tier serves the step. A cancelled or pressure park
+    /// reclaims the slot, and a turn-end park leaves the session idle with its device part. A
+    /// turn-end park also remembers the key a later pressure demotion needs to anchor that
+    /// part.
+    fn park_without_host_tier(
+        &mut self,
+        st: &mut PooledSession<E::Part>,
+        reason: ParkReason,
+        cancel: &AtomicBool,
+    ) -> Result<bool> {
+        if self.single {
+            return Ok(false);
+        }
+        if matches!(reason, ParkReason::Cancelled | ParkReason::MemoryPressure)
+            || cancel.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            // A pressure park is admission pressure: with the switch armed it saves an anchor
+            // first and keeps the KV on a refusal. A cancelled park still drops it.
+            if matches!(reason, ParkReason::MemoryPressure)
+                && !cancel.load(std::sync::atomic::Ordering::Relaxed)
+                && self.pressure_demotes_idle_slots()
+            {
+                return self.demote_idle_slot_for_pressure(&st.slot);
+            }
+            return self.reclaim_unparked_idle_slot(&st.slot);
+        }
+        {
+            let mut inner = st.slot.inner.borrow_mut();
+            if PartHost::pressure_demote_armed(&self.step) && st.core.history().len() >= 2 {
+                // Keep the key a later pressure demotion needs to anchor this slot's KV.
+                inner.valid_prefix = Arc::from(st.core.history());
+            }
+            inner.idle = true;
+        }
+        self.track_idle_slot(&st.slot);
+        Ok(false)
+    }
+
     fn park_idle_session_impl(
         &mut self,
         st: &mut PooledSession<E::Part>,
@@ -4412,24 +4514,7 @@ impl<E: PartHost> PooledSessions<E> {
         let parking = mode.is_armed();
         let anchoring = PartHost::semantic_anchors_armed(&self.step);
         if !parking && !anchoring {
-            if self.single {
-                return Ok(false);
-            }
-            if matches!(reason, ParkReason::Cancelled | ParkReason::MemoryPressure)
-                || cancel.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                return self.reclaim_unparked_idle_slot(&st.slot);
-            }
-            {
-                let mut inner = st.slot.inner.borrow_mut();
-                if PartHost::pressure_demote_armed(&self.step) && st.core.history().len() >= 2 {
-                    // Keep the key a later pressure demotion needs to anchor this slot's KV.
-                    inner.valid_prefix = Arc::from(st.core.history());
-                }
-                inner.idle = true;
-            }
-            self.track_idle_slot(&st.slot);
-            return Ok(false);
+            return self.park_without_host_tier(st, reason, cancel);
         }
         if mode == SessionParkMode::Auto && !self.single {
             return self.park_idle_session_auto(st, reason, cancel);
@@ -4504,15 +4589,18 @@ impl<E: PartHost> PooledSessions<E> {
                 let under_pressure = self.refresh_pressure_gate(0, 0)
                     || matches!(reason, ParkReason::MemoryPressure);
                 if under_pressure {
-                    while !self.warm_idle.is_empty()
+                    // The oldest warm entry first, then the next: an entry that refuses does not
+                    // hide the others.
+                    let mut idx = 0;
+                    while idx < self.warm_idle.len()
                         && self.pressure_gate.should_continue_reclaim(
                             self.pool.total().saturating_sub(self.pool.free()),
                             self.pool.total(),
                             self.is_vram_short(0),
                         )
                     {
-                        if !self.evict_one_warm_idle(0, ParkReason::MemoryPressure)? {
-                            break;
+                        if !self.evict_warm_entry_for_pressure(idx)? {
+                            idx += 1;
                         }
                     }
                     let still_over = matches!(reason, ParkReason::MemoryPressure)
@@ -4706,9 +4794,7 @@ impl<E: PartHost> PooledSessions<E> {
         };
         let credit_id = st.slot.inner.borrow().credit_id;
         let pending_target = st.slot.inner.borrow_mut().pending_target_cells.take();
-        let park_store_armed = PartHost::session_parking_armed(&self.step)
-            || PartHost::semantic_anchors_armed(&self.step)
-            || PartHost::pressure_demote_armed(&self.step);
+        let park_store_armed = self.host_tier_armed();
 
         if self.effective_park_mode() == SessionParkMode::Auto
             && !self.single
@@ -9137,8 +9223,11 @@ mod tests {
         assert_eq!(engine.warm_idle.len(), 1);
     }
 
-    #[test]
-    fn a_refusing_warm_entry_does_not_shadow_the_next_reclaimable_warm_entry() {
+    /// Auto-mode parking with two warm entries: the first keyed `[1, 2, 3, 4]` with 50,000
+    /// cells, the second keyed `[5, 6, 7, 8]` with 20,000. The switch is armed and the host
+    /// tier writes no anchor for the first key.
+    fn two_warm_entries_one_refusing() -> (Engine, PooledSession<FakePart>, PooledSession<FakePart>)
+    {
         let tel = Arc::new(SessionParkTelemetry::default());
         tel.set_policy(crate::family::session_park::SessionParkPolicy {
             mode: Some(SessionParkMode::Auto),
@@ -9154,6 +9243,7 @@ mod tests {
         step.telemetry = Some(Arc::clone(&tel));
         let (mut engine, mut s1) =
             PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine");
+        engine.pressure_refusal_cooldown = Duration::from_secs(3600);
         let cancel = AtomicBool::new(false);
         let mut s1b = engine.new_session().expect("s1b");
         for (session, prompt, cells) in [
@@ -9169,6 +9259,12 @@ mod tests {
                 .expect("stash");
         }
         assert_eq!(engine.warm_idle.len(), 2);
+        (engine, s1, s1b)
+    }
+
+    #[test]
+    fn a_refusing_warm_entry_does_not_shadow_the_next_reclaimable_warm_entry() {
+        let (mut engine, _s1, _s1b) = two_warm_entries_one_refusing();
         let mut s2 = engine.new_session().expect("s2");
         // The pool holds 112,640 cells: 42,640 are free with both entries, 62,640 with the
         // 50,000-cell entry alone, and 70,000 needs both.
@@ -9179,6 +9275,45 @@ mod tests {
         assert_eq!(engine.warm_idle.len(), 1, "the next entry was demoted");
         assert_eq!(engine.step.anchors.len(), 1);
         assert_eq!(engine.step.anchors[0].0, vec![5, 6, 7, 8]);
+        assert_eq!(
+            engine
+                .step
+                .anchor_save_first_tokens
+                .iter()
+                .filter(|&&first| first == 1)
+                .count(),
+            1,
+            "the refusing entry was asked once"
+        );
+    }
+
+    #[test]
+    fn a_refusing_warm_entry_does_not_shadow_the_next_entry_in_the_auto_park_loop() {
+        let (mut engine, _s1, _s1b) = two_warm_entries_one_refusing();
+        let cancel = AtomicBool::new(false);
+        let mut s3 = engine.new_session().expect("s3");
+        engine
+            .reset_for_request(&mut s3, 20_000, Some(4), false)
+            .expect("grow s3");
+        engine.prefill(&mut s3, &[9, 10, 11, 12]).expect("prefill");
+        // Sizing the third session puts 90,000 of 112,640 cells to use, below the 85%
+        // watermark, so it reclaims nothing. A pressure park then reclaims warm entries: it
+        // still holds 70,000 cells after the 20,000-cell entry is demoted, so the third
+        // session is anchored and reclaimed itself.
+        engine
+            .park_idle_session(&mut s3, ParkReason::MemoryPressure, &cancel)
+            .expect("park s3");
+        assert_eq!(engine.warm_idle.len(), 1, "only the refusing entry remains");
+        assert_eq!(
+            engine
+                .step
+                .anchors
+                .iter()
+                .map(|(key, _)| key.clone())
+                .collect::<Vec<_>>(),
+            vec![vec![5, 6, 7, 8], vec![9, 10, 11, 12]],
+            "the next entry and the third session went to the host tier"
+        );
         assert_eq!(
             engine
                 .step
@@ -9240,6 +9375,79 @@ mod tests {
         assert!(engine.session_has_part(&s1));
     }
 
+    /// The demotion-only configuration on the plain fake: session parking and semantic anchors
+    /// are off and the switch is armed. Session `s1` is idle with a 50,000-cell device part
+    /// keyed `[1, 2, 3, 4]`. With `refuse` the host tier writes no anchor for that key.
+    fn idle_slot_under_pressure_demotion(refuse: bool) -> (Engine, PooledSession<FakePart>) {
+        let mut step = Fake::new(false);
+        step.pressure_demote_armed = true;
+        step.anchor_not_saved_first_token = refuse.then_some(1);
+        let (mut engine, mut s1) =
+            PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine");
+        engine.pressure_refusal_cooldown = Duration::from_secs(3600);
+        let cancel = AtomicBool::new(false);
+        engine
+            .reset_for_request(&mut s1, 50_000, Some(4), false)
+            .expect("grow s1");
+        engine.prefill(&mut s1, &[1, 2, 3, 4]).expect("prefill");
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("idle");
+        assert!(engine.session_has_part(&s1));
+        (engine, s1)
+    }
+
+    #[test]
+    fn demand_demotes_an_idle_slot_through_the_host_tier_when_the_switch_is_on() {
+        let (mut engine, s1) = idle_slot_under_pressure_demotion(false);
+        let mut s2 = engine.new_session().expect("s2");
+        // 80,000 cells fit the 112,640-cell pool only after the idle slot's 50,000 are demoted.
+        engine
+            .reset_for_request(&mut s2, 80_000, Some(4), false)
+            .expect("the request succeeds by demoting the idle KV");
+        assert_eq!(engine.step.anchors.len(), 1);
+        assert_eq!(engine.step.anchors[0].0, vec![1, 2, 3, 4]);
+        assert!(!engine.session_has_part(&s1));
+    }
+
+    #[test]
+    fn demand_keeps_an_idle_slot_the_host_tier_refuses_when_the_switch_is_on() {
+        let (mut engine, s1) = idle_slot_under_pressure_demotion(true);
+        let mut s2 = engine.new_session().expect("s2");
+        let err = engine
+            .reset_for_request(&mut s2, 80_000, Some(4), false)
+            .expect_err("refused because the host tier wrote no anchor for the idle KV");
+        assert!(matches!(err, EngError::MemoryPlan(_)), "{}", err.describe());
+        assert!(engine.step.anchors.is_empty(), "no anchor was saved");
+        assert!(engine.session_has_part(&s1), "the idle slot keeps its KV");
+        assert_eq!(
+            engine.step.anchor_save_first_tokens,
+            vec![1],
+            "the refusing slot was asked once"
+        );
+    }
+
+    #[test]
+    fn a_pressure_park_demotes_through_the_host_tier_and_keeps_the_kv_on_a_refusal() {
+        let cancel = AtomicBool::new(false);
+        let (mut engine, mut s1) = idle_slot_under_pressure_demotion(false);
+        engine
+            .park_idle_session(&mut s1, ParkReason::MemoryPressure, &cancel)
+            .expect("pressure park");
+        assert_eq!(engine.step.anchors.len(), 1, "the KV went to the host tier");
+        assert!(!engine.session_has_part(&s1));
+
+        let (mut engine, mut s1) = idle_slot_under_pressure_demotion(true);
+        engine
+            .park_idle_session(&mut s1, ParkReason::MemoryPressure, &cancel)
+            .expect("pressure park");
+        assert!(engine.step.anchors.is_empty(), "no anchor was saved");
+        assert!(
+            engine.session_has_part(&s1),
+            "the refused slot keeps its KV"
+        );
+    }
+
     /// Two idle slots that hold device parts under the armed switch: `a` keyed `[1, 2, 3]` and
     /// `b` keyed `[4, 5, 6]`. With `not_saved` the host tier writes no anchor for `a`'s key;
     /// otherwise it fails that save with a capacity error.
@@ -9276,6 +9484,7 @@ mod tests {
     #[test]
     fn a_refusing_idle_slot_does_not_shadow_the_next_reclaimable_slot() {
         let (mut engine, a, b) = two_idle_slots_under_pressure(true);
+        engine.pressure_refusal_cooldown = Duration::from_secs(3600);
         assert!(
             engine
                 .reclaim_one_idle_or_warm_for_pressure()
@@ -9304,6 +9513,7 @@ mod tests {
     #[test]
     fn a_failing_idle_slot_does_not_shadow_the_next_reclaimable_slot() {
         let (mut engine, a, b) = two_idle_slots_under_pressure(false);
+        engine.pressure_refusal_cooldown = Duration::from_secs(3600);
         assert!(
             engine
                 .reclaim_one_idle_or_warm_for_pressure()
