@@ -22,11 +22,11 @@ use crate::{
         Admission, CudaContext, DeviceBuffer, DeviceRange, DeviceStream, Growth, WorkspaceShape,
         plan::{TILE_COLS, TILE_ROWS},
         prefill::{
-            attn_full_rows::{AttnFullRowsCall, AttnFullRowsShape},
+            attn_full_rows::{AttnFullRowsCall, AttnFullRowsShape, MAX_ROWS},
             attn_prep_chunk::{AttnPrepChunkCall, AttnPrepChunkShape, PrepChunkMode},
             gdn_scan_seq::{
-                GDN_SCAN_HEAD_DIM, GdnForm, GdnGate, GdnKeyHeads, GdnL2, GdnScanSeqCall, ScanShape,
-                ScanWeights,
+                GDN_SCAN_EPS, GDN_SCAN_HEAD_DIM, GdnForm, GdnGate, GdnKeyHeads, GdnL2,
+                GdnScanSeqCall, ScanShape, ScanWeights,
             },
             swiglu_rows::{SwigluRowsCall, SwigluRowsShape},
         },
@@ -82,6 +82,19 @@ fn admission() -> Admission {
         }],
         growth: Growth::Fixed,
     }
+}
+
+/// Refuses a prompt above the row cap of the shared kernels. The refusal comes before any
+/// buffer allocation. The host pass takes the model's whole context. The device pass takes
+/// one row block.
+fn check_tokens(tokens: usize) -> Result<(), EngError> {
+    if tokens > MAX_ROWS {
+        return Err(EngError::BadRequest(format!(
+            "sensenova-decision: the device trunk takes at most {MAX_ROWS} tokens in one pass \
+             and this prompt has {tokens}. --device cpu takes the model's context"
+        )));
+    }
+    Ok(())
 }
 
 /// Uploads `values` as f32.
@@ -359,6 +372,12 @@ impl DecisionDevice {
                 "its recurrent heads are {dims:?} lanes wide; the scan takes 128 by 128"
             )));
         }
+        if shape.eps.to_bits() != GDN_SCAN_EPS.to_bits() {
+            return Err(unsupported(&format!(
+                "its norm eps is {}; the scan takes 1e-6",
+                shape.eps
+            )));
+        }
         let ctx = CudaContext::with_admission(&admission())?;
         let stream = ctx.stream()?;
         let started = std::time::Instant::now();
@@ -408,6 +427,7 @@ impl DecisionDevice {
                 embedding.len()
             )));
         }
+        check_tokens(tokens)?;
         let work = Work::new(&self.ctx, tokens, &self.shape)?;
         let bytes: Vec<u8> = embedding
             .iter()
@@ -728,5 +748,23 @@ impl DecisionDevice {
         block
             .down
             .project(ctx, stream, act, mixer, tokens, ff, 0, hidden)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EngError, MAX_ROWS, check_tokens};
+
+    /// The row cap is a refusal by name at the first count above it. The last count below passes.
+    #[test]
+    fn refuses_a_prompt_above_the_row_cap() {
+        assert!(check_tokens(MAX_ROWS).is_ok());
+        let EngError::BadRequest(text) = check_tokens(MAX_ROWS + 1).unwrap_err() else {
+            panic!("the row cap is a BadRequest");
+        };
+        assert!(
+            text.contains(&MAX_ROWS.to_string()) && text.contains("--device cpu"),
+            "{text}"
+        );
     }
 }
