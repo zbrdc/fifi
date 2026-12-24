@@ -5,8 +5,9 @@
 //! first device that has a compute queue. The context owns the loader, the instance, and the
 //! logical device, and it reports the device limits in a [`VulkanCapabilities`] record.
 //!
-//! The declaration order makes the logical device drop first, then the instance, then the
-//! loader. A different order frees the function pointers that the device still uses.
+//! The Vulkan bindings of `ash` 0.38 destroy nothing on drop. The drop of the context destroys
+//! the pipelines, then the logical device, then the instance. The loader handle is a field, so
+//! its library stays loaded until the instance is gone.
 
 use std::{ffi::CStr, sync::OnceLock};
 
@@ -72,19 +73,21 @@ pub struct VulkanCapabilities {
 }
 
 /// One Vulkan device with its compute queue.
+///
+/// Every object that the context hands out must be gone before the context drops.
 pub struct VulkanContext {
-    // Drop order is the declaration order: the logical device, then the instance, then the
-    // loader.
+    // The pipelines come first: the drop of the context takes them out and destroys them before
+    // the logical device.
+    pipelines: [OnceLock<ComputePipeline>; PIPELINE_SLOTS],
     device: ash::Device,
     instance: ash::Instance,
-    // The loader is never read. The field holds it until the instance is gone.
+    // The loader is never read. The field keeps its library loaded until the instance is gone.
     #[allow(dead_code)]
     entry: ash::Entry,
     physical_device: vk::PhysicalDevice,
     queue: vk::Queue,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     capabilities: VulkanCapabilities,
-    pipelines: [OnceLock<ComputePipeline>; PIPELINE_SLOTS],
 }
 
 impl VulkanContext {
@@ -132,6 +135,7 @@ impl VulkanContext {
             unsafe { instance.get_physical_device_memory_properties(physical_device) };
         let capabilities = read_capabilities(&instance, physical_device, name, queue_family);
         Ok(Self {
+            pipelines: [const { OnceLock::new() }; PIPELINE_SLOTS],
             device,
             instance,
             entry,
@@ -139,7 +143,6 @@ impl VulkanContext {
             queue,
             memory_properties,
             capabilities,
-            pipelines: [const { OnceLock::new() }; PIPELINE_SLOTS],
         })
     }
 
@@ -212,6 +215,22 @@ impl VulkanContext {
                 permitted != 0 && memory_type.property_flags.contains(flags)
             })
             .map(|(index, _)| index as u32)
+    }
+}
+
+impl Drop for VulkanContext {
+    /// Destroys the pipelines, then the logical device, then the instance.
+    fn drop(&mut self) {
+        let pipelines = std::mem::replace(
+            &mut self.pipelines,
+            [const { OnceLock::new() }; PIPELINE_SLOTS],
+        );
+        drop(pipelines);
+        // SAFETY: every pipeline of the context is gone, and every submission of the device has
+        // waited for its fence.
+        unsafe { self.device.destroy_device(None) };
+        // SAFETY: the logical device is gone, and no other object of the instance is in use.
+        unsafe { self.instance.destroy_instance(None) };
     }
 }
 
