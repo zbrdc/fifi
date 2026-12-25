@@ -18,14 +18,14 @@ pub(crate) const PREFILL_CANDIDATES: [u32; 11] = [
     1,
 ];
 
-/// A chunk temporarily sets the MLX retirement cap to 512 MiB. Leave 64 MiB
-/// available for other temporaries when sizing the DeltaNet recurrence.
+/// A chunk temporarily sets the MLX retirement cap to 512 MiB. For the sizing of the DeltaNet
+/// recurrence, leave 64 MiB available for other temporaries.
 pub(crate) const PREFILL_RETIRE_CAP: u64 = 512 << 20;
 pub(crate) const RETIRE_CAP_BASE: u64 = 64 << 20;
 
 /// The staging reads of one engine: whether it groups adjacent expert reads, overlaps the shared
 /// expert with them, and reads shard ranges at explicit offsets. They are part of the engine's
-/// placement, not of the process: two engines in one process, one streaming its experts and one
+/// placement, not of the process. Two engines in one process, one streaming its experts and one
 /// holding them resident, each carry their own value.
 #[cfg(any(
     test,
@@ -38,9 +38,9 @@ pub(crate) struct StagingReads {
     pub(crate) positioned: bool,
 }
 
-/// What the three variables say, when they are set: `FIFI_MLX_EXPERT_READ_RUNS` (`prefill` on, any
-/// other value off), `FIFI_MLX_OVERLAP_EXPERT_READS` and `FIFI_MLX_POSITIONED_READS` (`1` on, any
-/// other value off).
+/// What the three variables say, as set: `FIFI_MLX_EXPERT_READ_RUNS` (`prefill` on, any other
+/// value off), `FIFI_MLX_OVERLAP_EXPERT_READS` and `FIFI_MLX_POSITIONED_READS` (`1` on, any other
+/// value off).
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
@@ -77,11 +77,11 @@ impl StagingOverrides {
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
 impl StagingReads {
-    /// The reads of an engine whose experts `streams` from disk, under a device budget when
-    /// `budgeted`: grouped reads and the overlap follow the streaming (the A/B measured them as
-    /// the faster path whenever experts come from disk), positioned reads follow the budget (the
-    /// experts may stream and the shard files open before the placement is known). A variable that
-    /// is set decides its read.
+    /// The reads of an engine whose experts `streams` from disk, under a device budget in the
+    /// `budgeted` case. Grouped reads and the overlap follow the streaming (the A/B measured them
+    /// as the faster path for experts from disk). Positioned reads follow the budget (the experts
+    /// may stream and the shard files open before the placement is known). A variable that is set
+    /// decides its read.
     pub(crate) fn resolve(streams: bool, budgeted: bool, overrides: StagingOverrides) -> Self {
         Self {
             read_runs: overrides.read_runs.unwrap_or(streams),

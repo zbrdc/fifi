@@ -1,17 +1,18 @@
-//! The one chunk loop: how a prompt becomes pieces, and what one piece runs, for every family
-//! that prefills in chunks and for the resident and the tiered arm alike.
+//! The one chunk loop: how a prompt becomes pieces, and what one piece runs. The loop is for every
+//! family that prefills in chunks, and for the resident and the tiered arm alike.
 //!
 //! WHAT. [`plan_pieces`] turns the rows of a feed into the list of [`PrefillStep`]s. A piece has
 //! the most rows the memory plan admits (`max_rows`, the family's arena), cut by the piece-time
-//! model ([`piece_rows`]) at the depth it ends at. A one-row piece is a feed step. [`drive_prompt`] walks the list through
-//! [`drive_steps`]. [`drive_chunk`] is what a chunk runs: open the window, stage the inputs, clear
-//! the status word, queue the layers, read the status, commit; the family supplies the surface
-//! ([`ChunkFamily`]) and three hooks for the parts only it has (the head of a last row, a report).
+//! model ([`piece_rows`]) at the depth it ends at. A one-row piece is a feed step. [`drive_prompt`]
+//! walks the list through [`drive_steps`]. [`drive_chunk`] is what a chunk runs: open the window,
+//! stage the inputs, clear the status word, queue the layers, read the status, commit. The family
+//! supplies the surface ([`ChunkFamily`]) and three hooks for the parts only it has (the head of a
+//! last row, a report).
 //!
 //! WHY one loop. The resident and the tiered arm of Qwen3.6 and the chunked prefill of Flash-Next
-//! each carried a list builder and the same six calls in their own order. A streamed model wants
-//! the widest pieces the arena holds (each piece copies every streamed layer once), a resident
-//! one the same; the arena is the one input that differs.
+//! each carried a list builder. Each carried the same six calls in its own order. A streamed model
+//! wants the widest pieces the arena holds (each piece copies every streamed layer once). A
+//! resident model wants the same. The arena is the one input that differs.
 
 use super::{
     piece_rows::{Anchor, piece_rows},
@@ -84,10 +85,10 @@ pub(crate) struct ChunkOrder {
     pub(crate) clear_status: StatusClear,
 }
 
-/// Runs one chunk of `m` rows at `p0` through the family's surface and returns the status word it
-/// committed. `before_inputs` runs after the window opens and before the inputs are staged,
-/// `after_layers` after the layers are queued and before the status is read, and `after_health`
-/// receives the status once it is read and before the commit.
+/// Runs one chunk of `m` rows at `p0` through the family's surface and returns the committed status
+/// word. `before_inputs` runs after the window opens and before the family stages the inputs.
+/// `after_layers` runs after the family queues the layers and before the family reads the status.
+/// `after_health` receives the status after the family reads it and before the commit.
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) fn drive_chunk<F: super::chunk_family::ChunkFamily>(
     family: &mut F,

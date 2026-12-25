@@ -1,12 +1,12 @@
-//! The serving entry of the Raon-1 family: the engine start that `fifisrv` calls for a
-//! `raon1` entry. The weights are one GGUF file; the tokenizer bundle comes from the same file.
+//! The serving entry of the Raon-1 family: the engine start that `fifisrv` calls for a `raon1`
+//! entry. The weights are one GGUF file. The tokenizer bundle comes from the same file.
 //!
 //! One session per engine, driven by the shared [`SerialDecode`] executor with prompt reuse over
 //! [`DecodeSession`]. The model side is [`RaonStep`], the shared [`DeviceStepper`] over
-//! [`Raon1Device`]: prompt rows run as chunks without the head, greedy decode picks tokens on the
-//! device when the embedding table is resident, non-greedy requests with `top_k <= 20` or open
-//! vocabulary draw via the host-equal device shortlist and softmax-mass certificate, and other
-//! requests read the logits row back to the host sampler.
+//! [`Raon1Device`]. Prompt rows run as chunks without the head. Greedy decode picks tokens on the
+//! device for a resident embedding table. Non-greedy requests with `top_k <= 20` or open vocabulary
+//! draw via the host-equal device shortlist and softmax-mass certificate. Other requests read the
+//! logits row back to the host sampler.
 
 use std::path::Path;
 
@@ -21,17 +21,18 @@ pub(crate) const FAMILY: &str = "raon1";
 
 /// Switch for multi-session [`PooledSessions`] serving on Raon-1.
 ///
-/// When unset (or `auto`), Raon-1 applies the scoped hardware + post-weight VRAM admission check
-/// (discrete Ampere+ GPU with `>= 20 GiB` allocatable VRAM and sufficient post-weight headroom to
-/// preserve the full single-session ceiling plus `>= 2` concurrent sessions), enabling
-/// `Pooled + Auto + R5` on qualified cards (e.g. RTX 3090) and falling back cleanly to serial/`Off`
-/// on constrained cards (e.g. RTX 4050). Explicit `0|false|off|no` always rolls back to serial, and
-/// explicit `1|true|on|yes` forces pooled serving.
+/// For an unset switch (or `auto`), Raon-1 applies the scoped hardware + post-weight VRAM admission
+/// check. The check requires a discrete Ampere+ GPU with `>= 20 GiB` allocatable VRAM. The check
+/// also requires sufficient post-weight headroom to preserve the full single-session ceiling plus
+/// `>= 2` concurrent sessions. On qualified cards (e.g. RTX 3090), the family enables
+/// `Pooled + Auto + R5`. On constrained cards (e.g. RTX 4050), the family falls back cleanly to
+/// serial/`Off`. Explicit `0|false|off|no` always rolls back to serial, and explicit
+/// `1|true|on|yes` forces pooled serving.
 #[cfg(any(test, feature = "native-cuda"))]
 pub(crate) const RAON_POOLED_SESSIONS_VAR: &str = "FIFI_RAON_POOLED_SESSIONS";
 
-/// Optional session ceiling when pooled serving is active (default: the global memory-funded
-/// target; an explicit value is capped only by the device/context plan).
+/// Optional session ceiling for active pooled serving. The default is the global memory-funded
+/// target. Only the device/context plan caps an explicit value.
 #[cfg(any(test, feature = "native-cuda"))]
 pub(crate) const RAON_MAX_SEQS_VAR: &str = "FIFI_RAON_MAX_SEQS";
 
@@ -53,8 +54,8 @@ fn raon_pool_preference_from_env() -> Result<crate::family::session_park::PoolPr
     )
 }
 
-/// Starts the engine thread for the GGUF at `model_path` (the file, or a directory with one
-/// Raon-1 GGUF). `context_limit` is the configured limit; `None` derives it from device memory.
+/// Starts the engine thread for the GGUF at `model_path` (the file, or a directory with one Raon-1
+/// GGUF). `context_limit` is the configured limit. `None` derives it from device memory.
 #[cfg(not(feature = "native-cuda"))]
 pub(crate) fn start_raon1_engine(
     model_path: &Path,

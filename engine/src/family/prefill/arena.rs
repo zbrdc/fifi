@@ -1,8 +1,8 @@
 //! The CUDA arena-fill and chunk-driver primitives of the chunked prefill, shared by every family
 //! that arenas prompt chunks (promoted from the first chunked family).
 //!
-//! [`allocate_zeroed`] creates one arena, optionally scribbles `0xA5` when the golden capture
-//! arm asks for it, and zeroes the whole allocation with one stream-ordered `DeviceBuffer::zero_at`
+//! [`allocate_zeroed`] creates one arena and optionally scribbles `0xA5` at the golden capture
+//! arm's request. It zeroes the whole allocation with one stream-ordered `DeviceBuffer::zero_at`
 //! (`cudaMemsetAsync`, zero host staging and zero PCIe transfers). [`zero_spans`] and
 //! [`ZERO_CHUNK`] remain for chunked-fill planning tests and the `scribble` sentinel path. The
 //! family's test-only I/O counters ride along as [`ArenaHooks`] fn pointers, so no family name
@@ -19,8 +19,8 @@ use crate::{
 pub(crate) const ZERO_CHUNK: usize = 8 << 20;
 
 /// The spans that cover `[0, total)` exactly once, each `1..=chunk` bytes long, contiguous
-/// from 0: the zero fill of a whole arena (the fixup range included) runs through one reused
-/// host buffer of at most [`ZERO_CHUNK`] bytes. Refuses a zero-byte span.
+/// from 0. With these spans, the zero fill of a whole arena (the fixup range included) runs
+/// through one reused host buffer of at most [`ZERO_CHUNK`] bytes. Refuses a zero-byte span.
 #[cfg(test)]
 pub(crate) fn zero_spans(total: usize, chunk: usize) -> Result<Vec<(usize, usize)>, EngError> {
     if chunk == 0 {
@@ -39,7 +39,7 @@ pub(crate) fn zero_spans(total: usize, chunk: usize) -> Result<Vec<(usize, usize
 }
 
 /// The family's test-only I/O counters of the fill: fn pointers so the shared fill cannot name a
-/// family module. `NONE` in production; the family binds its own counters in test builds.
+/// family module. `NONE` in production. The family binds its own counters in test builds.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ArenaHooks {
     pub(crate) on_alloc: Option<fn()>,
@@ -48,11 +48,11 @@ pub(crate) struct ArenaHooks {
 }
 
 /// Builds ONE device arena for `tensors` and zero-fills the WHOLE arena (the fixup range included)
-/// with one stream-ordered async `DeviceBuffer::zero_at` (`cudaMemsetAsync`, zero host staging and
-/// zero PCIe transfers). `scribble` (the golden capture arm) writes a `0xA5` pattern over the whole
-/// fresh allocation first, so an unzeroed byte cannot hide behind the allocator. When
-/// `hooks.on_span_write` is set, it fires once for the single whole-arena fill so tests exercise
-/// the exact production path.
+/// with one stream-ordered async `DeviceBuffer::zero_at` (`cudaMemsetAsync`, zero host staging
+/// and zero PCIe transfers). `scribble` (the golden capture arm) writes a `0xA5` pattern over the
+/// whole fresh allocation first, so an unzeroed byte cannot hide behind the allocator. A set
+/// `hooks.on_span_write` fires once for the single whole-arena fill so tests exercise the exact
+/// production path.
 pub(crate) fn allocate_zeroed(
     ctx: &CudaContext,
     stream: &DeviceStream,

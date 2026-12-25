@@ -1,39 +1,39 @@
 //! The bookkeeping of the resident state, as pure host code.
 //!
-//! [`StateBook`] holds the numbers the device owner must never let drift apart: the committed row
-//! count `tokens`, the steps enqueued and not yet committed (`pending`), the [`Health`] of the
-//! state, the stream that owns it and whether a start block is still owed. `ResidentState` embeds
-//! one and routes every state change through it. Each device operation first calls ONE `begin_*`
-//! method of the book that holds all its guards, so the guard sequence of every operation is
-//! tested on the CPU without a `CudaContext`.
+//! [`StateBook`] holds the numbers the device owner must never let drift apart. The committed row
+//! count `tokens` and the steps enqueued and not yet committed (`pending`) are two of them. The
+//! others are the [`Health`] of the state, the stream that owns it and whether a start block is
+//! still owed. `ResidentState` embeds one book and routes every state change through it. Each
+//! device operation first calls ONE `begin_*` method of the book that holds all its guards.
+//! Thus the guard sequence of every operation is tested on the CPU without a `CudaContext`.
 //!
 //! # Rules
-//! 1. A step may be enqueued only while `tokens + pending + advance <= capacity` (`ensure_rows`),
-//!    the sum before the call is the host mirror `admit_pos` of the device `pos` word, and the
-//!    advance is at most `MAX_ADVANCE`. Only a `Valid` state enqueues, and not while a start block
-//!    is owed (after a reset, an import or a prefill).
+//! 1. A step may be enqueued only while `tokens + pending + advance <= capacity` (`ensure_rows`).
+//!    The sum before the call is the host mirror `admit_pos` of the device `pos` word. The advance
+//!    is at most `MAX_ADVANCE`. Only a `Valid` state enqueues, and not while a start block is owed
+//!    (after a reset, an import or a prefill).
 //! 2. `commit(accepted, status)` retires the oldest pending step after the host read its result
 //!    pair. **In stage 1 ANY non-zero status bit (1, 2, 4, 8 or an unknown bit, alone or in any
-//!    combination) poisons the state** and retires nothing (relaxing bits 1 and 2 needs a later
-//!    rule backed by evidence). The refusal keeps the status class of the wrapper:
-//!    `StepStatus::error()` (`Backend`, precedence 4 > 8 > 1 > 2), not `BadRequest` text.
-//!    `accepted` must equal the step's advance; a lower count means the step already ran and the
-//!    DeltaNet slot is ahead of `tokens` (the step keeps no per-row snapshot), so the typed
+//!    combination) poisons the state**. The commit then retires nothing (relaxing bits 1
+//!    and 2 needs a later rule backed by evidence). The refusal keeps the status class of the
+//!    wrapper: `StepStatus::error()` (`Backend`, precedence 4 > 8 > 1 > 2), not `BadRequest` text.
+//!    `accepted` must equal the step's advance. A lower count means the step already ran and the
+//!    DeltaNet slot is ahead of `tokens` (the step keeps no per-row snapshot). Thus the typed
 //!    `Partial` refusal POISONS too: the step cannot be undone.
 //! 3. Health is a tri-state. `Poisoned` is entered by a status report, a `Partial` commit, a failed
 //!    device operation, a reset or an import in progress, and by `allocate` before its first reset.
-//!    Only `finish_overwrite` leaves it, reached from `reset` and from `import_state`;
-//!    `import_state` may leave a poisoned state ONLY when it does all of reset's work (the words
-//!    block rewritten with `StepParams` and status zeroed, the other slots cleared, a full
-//!    overwrite from a snapshot `check_import` accepted); `begin_import` refuses a `Poisoned` state
-//!    otherwise, and a failure after `check_import` leaves it `Poisoned`, never a partly imported
-//!    `Valid` state. `PrefillOpen` is entered by `begin_prefill` from `Valid` and idle; only
-//!    `revalidate` leaves it, and only from there. A mask-4 defect therefore stays until reset:
-//!    `revalidate` cannot clear it.
+//!    Only `finish_overwrite` leaves it, reached from `reset` and from `import_state`.
+//!    `import_state` may leave a poisoned state ONLY by doing all of reset's work. This work is the
+//!    words block rewritten with `StepParams` and status zeroed, the other slots cleared, a full
+//!    overwrite from a snapshot `check_import` accepted. For an import that does not do all of this
+//!    work, `begin_import` refuses a `Poisoned` state. A failure after `check_import` leaves it
+//!    `Poisoned`, never a partly imported `Valid` state. `PrefillOpen` is entered by
+//!    `begin_prefill` from `Valid` and idle. Only `revalidate` leaves it, and only from there. A
+//!    mask-4 defect therefore stays until reset: `revalidate` cannot clear it.
 //! 4. Export, `revalidate`, `begin_prefill` and a start block need `pending == 0`: a state copied
 //!    with work in flight is ahead of `tokens`, imports cleanly and decodes plausible wrong text.
 //! 5. Every device copy and every block goes through the stream that owns the state
-//!    (`DeviceStream::id`); another stream races the work in flight. `join_branches` is the only
+//!    (`DeviceStream::id`). Another stream races the work in flight. `join_branches` is the only
 //!    cross-stream path.
 //!
 //! The accounting is strict per component, and the state is indexed by slot.
@@ -68,24 +68,25 @@ pub(in crate::family) struct Admitted {
     pub(in crate::family) admit_pos: usize,
 }
 
-/// Why a commit was refused. A status report and a `Partial` commit poison the book; the other
+/// Why a commit was refused. A status report and a `Partial` commit poison the book. The other
 /// variants change nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CommitRefusal {
     NotValid,
     NothingPending,
-    /// The result pair carried a non-zero status word; the state is now `Poisoned`.
+    /// The result pair carried a non-zero status word. The state is now `Poisoned`.
     Status(i32),
-    /// Stage 1 commits whole steps only (module doc, rule 2); the state is now `Poisoned`.
+    /// Stage 1 commits whole steps only (module doc, rule 2). The state is now `Poisoned`.
     Partial {
         advance: usize,
         accepted: usize,
     },
 }
 
-/// The error of a non-zero status word, with the class of the wrapper (`StepStatus::error`,
-/// `Backend`): mask 4 `step_params`, then mask 8 `prefill_chunk`, then mask 16 (an EXL3 arithmetic flag, a `ModelOutput`), then 1
-/// `route_experts`, then 2 `sample` (precedence 4 > 8 > 16 > 1 > 2); unknown bits alone are a `Backend` `step_status`.
+/// The error of a non-zero status word, with the wrapper's class (`StepStatus::error`, `Backend`).
+/// The order is mask 4 `step_params`, then mask 8 `prefill_chunk`, then mask 16 (an EXL3 arithmetic
+/// flag, a `ModelOutput`), then 1 `route_experts`, then 2 `sample`.
+/// The precedence is 4 > 8 > 16 > 1 > 2. Unknown bits alone are a `Backend` `step_status`.
 pub(crate) fn status_error(status: i32) -> EngError {
     let report = StepStatus(status);
     if report.invalid_step_state() {
@@ -187,7 +188,7 @@ pub(in crate::family) struct StateBook {
     pending: PendingWork,
     health: Health,
     owner: u64,
-    /// A reset, an import or a prefill leaves the device words without a valid start block; the
+    /// A reset, an import or a prefill leaves the device words without a valid start block. The
     /// host must write one (`write_step_params`) before the next step is enqueued.
     needs_start: bool,
 }
@@ -230,7 +231,7 @@ impl StateBook {
         self.pending.advances.iter().sum()
     }
 
-    /// `BadRequest` unless `stream_id` is the owning stream (rule 5).
+    /// `BadRequest` for a `stream_id` that is not the owning stream (rule 5).
     fn check_owner(&self, stream_id: u64, what: &str) -> Result<(), EngError> {
         if stream_id == self.owner {
             return Ok(());
@@ -257,7 +258,7 @@ impl StateBook {
         ))
     }
 
-    /// `BadRequest` unless nothing is pending (rule 4).
+    /// `BadRequest` for any pending step (rule 4).
     fn require_idle(&self, what: &str) -> Result<(), EngError> {
         if self.pending.advances.is_empty() {
             return Ok(());
@@ -297,12 +298,12 @@ impl StateBook {
         Ok(())
     }
 
-    /// Guards of `import_state` after `check_import` accepted the value: the owning stream, and
-    /// `rewrites_words` - whether the import does ALL of reset's work (the words block rewritten
-    /// with `StepParams` and status zeroed, the other slots cleared). The state is `Poisoned`
-    /// until `finish_overwrite`, so a failure after this call never leaves a partly imported
-    /// `Valid` state. `import_state` always passes `true` (`IMPORT_REWRITES_WORDS`), so the
-    /// `false` refusal below is unreachable in production: it is a guard for future callers
+    /// Guards of `import_state` after `check_import` accepted the value: the owning stream,
+    /// and `rewrites_words` - whether the import does ALL of reset's work. That work is the words
+    /// block rewritten with `StepParams` and status zeroed, the other slots cleared. The state is
+    /// `Poisoned` until `finish_overwrite`, so a failure after this call never leaves a partly
+    /// imported `Valid` state. `import_state` always passes `true` (`IMPORT_REWRITES_WORDS`),
+    /// so the `false` refusal below is unreachable in production: it is a guard for future callers
     /// that import without rewriting the words.
     pub(in crate::family) fn begin_import(
         &mut self,
@@ -377,7 +378,7 @@ impl StateBook {
     }
 
     /// Takes back the newest pending step, for a step whose enqueue is to be undone before any
-    /// launch was queued (a failure before `run_block`). After `run_block` returned an error the
+    /// kernel was queued (a failure before `run_block`). After `run_block` returned an error the
     /// caller poisons instead: queued kernels may have run.
     pub(in crate::family) fn cancel_last(&mut self) -> Result<(), EngError> {
         self.pending
@@ -388,8 +389,8 @@ impl StateBook {
     }
 
     /// Commits the oldest pending step after the host read its result pair, whose status word is
-    /// `status` (rule 2). Validates before it changes anything, except that a non-zero status and
-    /// a `Partial` commit poison.
+    /// `status` (rule 2). It runs its checks before it changes anything, except that a non-zero
+    /// status and a `Partial` commit poison.
     pub(in crate::family) fn commit(
         &mut self,
         accepted: usize,
@@ -436,8 +437,8 @@ impl StateBook {
     }
 
     /// Guards of the prefill status word copies (`what` names the caller): the owning stream and an
-    /// open prefill chunk, so the word is zeroed at chunk open and read at chunk close, inside the
-    /// chunk only.
+    /// open prefill chunk. Thus the word is zeroed at chunk open and read at chunk close, inside
+    /// the chunk only.
     pub(in crate::family) fn begin_prefill_word(
         &self,
         stream_id: u64,

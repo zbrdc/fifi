@@ -14,7 +14,7 @@ const MARGIN_SLACK: f64 = 1e-9;
 /// The reference's judgement of one generated token.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct TokenRecord {
-    /// The index of the token in the generated sequence; 0 is the first generated token.
+    /// The index of the token in the generated sequence. Index 0 is the first generated token.
     pub(crate) position: usize,
     pub(crate) generated: u32,
     /// The reference's greedy choice. A tie goes to the lower id, as in the greedy sampler.
@@ -34,8 +34,8 @@ impl TokenRecord {
         self.generated == self.argmax
     }
 
-    /// The log-probability gap from the generated token to the reference's argmax; zero for a
-    /// match.
+    /// The log-probability gap from the generated token to the reference's argmax. The gap is zero
+    /// for a match.
     pub(crate) fn margin(&self) -> f64 {
         self.argmax_logprob - self.logprob
     }
@@ -191,8 +191,8 @@ pub(crate) fn score_sequence(
 }
 
 /// Greedy generation of `tokens` ids through the model's own two paths: the prompt path for the
-/// prompt, the step path for every new token, ties to the lower id. Run on the scorer, this is
-/// the reference execution of the gate, whose rows the scorer reads again unchanged.
+/// prompt, and the step path for every new token. Ties go to the lower id. Run on the scorer, this
+/// is the reference execution of the gate, whose rows the scorer reads again unchanged.
 pub(crate) fn greedy_generate(
     model: &mut dyn ForcedModel,
     prompt: &[u32],
@@ -218,11 +218,11 @@ pub(crate) fn greedy_generate(
     }
 }
 
-/// SpecPilot's injected fault (section 6.2) around any model: from output position `from` on,
-/// every `stride`-th id gains `bias`. A harness self-test: a candidate that carries it must be
-/// rejected, and a task metric that reads only the start of each answer cannot see it.
+/// SpecPilot's injected fault (section 6.2) around any model: from output position `from` on, every
+/// `stride`-th id gains `bias`. A harness self-test: a candidate that carries the fault must be
+/// rejected. A task metric that reads only the start of each answer cannot see the fault.
 ///
-/// It generates; it is not an audit model. Every prefill counts as the prompt and restarts at
+/// It generates. It is not an audit model. Every prefill counts as the prompt and restarts at
 /// output position 0, so one prefill of a long context would be read without the fault.
 pub(crate) struct LogitBiasFault<M> {
     pub(crate) inner: M,
@@ -265,8 +265,8 @@ impl<M> LogitBiasFault<M> {
     }
 
     /// What the fault does to the unbiased `row` at output position `position`: the token it
-    /// chooses instead of the row's argmax, judged by that row, so the record's margin is the
-    /// margin a scorer reads. `None` when the bias leaves the argmax chosen.
+    /// chooses instead of the row's argmax, judged by that row. Thus the record's margin is the
+    /// margin a scorer reads. `None` for a bias that leaves the argmax chosen.
     pub(crate) fn departure_at(
         &self,
         position: usize,
@@ -303,9 +303,9 @@ impl<M: ForcedModel> ForcedModel for LogitBiasFault<M> {
     }
 }
 
-/// The model's judgement of `generated[position]` when the prompt and every earlier generated
-/// token go through the prompt path in one prefill: the same token in the same history as the
-/// step path judged it, read through another legal execution.
+/// The model's judgement of `generated[position]` from one prefill of the prompt and every earlier
+/// generated token through the prompt path. This is the same token in the same history as the step
+/// path judged it, read through another legal execution.
 pub(crate) fn prefill_record(
     model: &mut dyn ForcedModel,
     prompt: &[u32],

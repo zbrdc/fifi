@@ -1,5 +1,5 @@
-//! A qualification run: the reference and the baseline scored and calibrated once, each
-//! candidate judged against them, and the offline verdict from the files a run wrote.
+//! A qualification run scores and calibrates the reference and the baseline once. It judges each
+//! candidate against them. It also derives the offline verdict from the files a run wrote.
 
 use super::gate::{
     AuditPlan, Calibration, ExecutionIdentity, GateConfig, Generation, Report, ScoredSystem,
@@ -38,7 +38,7 @@ pub(crate) struct RunSettings {
     pub(crate) audit_cap: usize,
 }
 
-/// The scorer and, when the harness has one, a model of the baseline execution for the audits.
+/// The scorer and, for a harness that has one, a model of the baseline execution for the audits.
 pub(crate) type Models<'m> = (&'m mut dyn ForcedModel, Option<&'m mut dyn ForcedModel>);
 
 /// One execution under test.
@@ -103,10 +103,10 @@ impl Comparison {
         Self::from_scored(reference, baseline, &identities.scorer, settings)
     }
 
-    /// The comparison of an earlier run, rebuilt from its scored reference and baseline, so
-    /// that a later run judges more candidates without generating and scoring them again. The
-    /// audits are the ones the files carry. `scorer` is the scorer of the later run: it must be
-    /// the one that scored the files, because every candidate is scored under that identity.
+    /// The comparison of an earlier run, rebuilt from its scored reference and baseline. Thus a
+    /// later run judges more candidates without generating and scoring them again. The audits are
+    /// the ones the files carry. `scorer` is the scorer of the later run: it must be the one
+    /// that scored the files, because every candidate is scored under that identity.
     pub(crate) fn from_scored(
         reference: ScoredSystem,
         baseline: ScoredSystem,
@@ -197,8 +197,8 @@ pub(crate) fn read_scored(path: &Path) -> Result<(ScoredSystem, String)> {
     Ok((scored, format!("{:x}", Sha256::digest(&bytes))))
 }
 
-/// Writes `value` as pretty JSON to a new file, and returns the SHA-256 of the bytes written;
-/// an existing file is never replaced.
+/// Writes `value` as pretty JSON to a new file, and returns the SHA-256 of the bytes written. It
+/// never replaces an existing file.
 pub(crate) fn write_new_json<T: Serialize>(path: &Path, value: &T) -> Result<String> {
     use std::io::Write as _;
     let mut text =
@@ -219,7 +219,7 @@ fn io_error(path: &Path, message: &str) -> EngError {
 }
 
 /// The offline verdict: recomputes a device run's verdict from its scored files on any host,
-/// writes the report to a new file, and fails unless the verdict is a pass.
+/// and writes the report to a new file. It fails for a verdict that is not a pass.
 ///
 /// ```text
 /// TF_REFERENCE=<RUN_DIR>/reference.json TF_BASELINE=<RUN_DIR>/baseline.json \

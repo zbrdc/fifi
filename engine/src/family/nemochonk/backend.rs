@@ -34,8 +34,8 @@ pub(crate) fn weight_format(model: &Path) -> &'static str {
     }
 }
 
-/// Selects the GGUF set when the path carries one, otherwise the consolidated
-/// checkpoint directory. The checkpoint fallback is explicit and header-checked
+/// Selects the GGUF set for a path that carries one, otherwise the consolidated checkpoint
+/// directory. The checkpoint fallback is explicit and header-checked
 /// later by `CheckpointManifest::open`.
 pub(crate) fn select_backend(model: &Path) -> Result<Backend, EngError> {
     match select_gguf(model) {

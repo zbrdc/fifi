@@ -1,13 +1,11 @@
 //! Header-only validation for the separate AtomicChat NemoChonk GGUF conversion.
 //!
-//! This is deliberately not the consolidated-checkpoint loader and not an
-//! execution path. The shared GGUF reader checks file structure and split
-//! ownership; this module checks the converted model's exact geometry and
-//! inventory. Family checks read small metadata arrays on demand; the shared
-//! header parser streams larger arrays without retaining them. No tensor
-//! payload is read. The pinned header capture measured U32 architecture
-//! scalars, F32 floats, I32 geometry/tokenizer arrays, and U16/U16/I32
-//! shard-1 split fields; the checks below reject substitutions of those
+//! This is deliberately not the consolidated-checkpoint loader and not an execution path. The
+//! shared GGUF reader checks file structure and split ownership. This module checks the converted
+//! model's exact geometry and inventory. Family checks read small metadata arrays on demand. The
+//! shared header parser streams larger arrays without retaining them. No tensor payload is read.
+//! The pinned header capture measured U32 architecture scalars, F32 floats, I32 geometry/tokenizer
+//! arrays, and U16/U16/I32 shard-1 split fields. The checks below reject substitutions of those
 //! representations, while the shared reader checks split values across shards.
 
 use std::collections::BTreeMap;
@@ -30,8 +28,8 @@ const LIMITS: GgufLimits = GgufLimits {
     max_tensor_bytes: u64::MAX,
 };
 
-/// One validated stored tensor. Offsets are relative to its own shard's data
-/// section; `shard` is zero-based.
+/// One checked stored tensor. Offsets are relative to its own shard's data section.
+/// `shard` is zero-based.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GgufTensorFact {
     pub shard: usize,
@@ -51,8 +49,8 @@ impl HeaderRangeReader for GgufWeights {
     }
 }
 
-/// A validated GGUF header and tensor inventory. The open file handles are
-/// intentionally dropped before this value is returned.
+/// A checked GGUF header and tensor inventory. The open file handles are intentionally dropped
+/// before this value is returned.
 #[derive(Debug)]
 pub struct GgufManifest {
     pub tensors: BTreeMap<String, GgufTensorFact>,
@@ -262,10 +260,9 @@ fn add(
     Ok(())
 }
 
-/// Builds the converted inventory in GGUF dimension order (the contiguous
-/// row length is first). The block sequence comes from the same hybrid
-/// descriptor as the consolidated loader; no dense-attention substitution is
-/// permitted for a GDP or sparse-attention block.
+/// Builds the converted inventory in GGUF dimension order (the contiguous row length is first). The
+/// block sequence comes from the same hybrid descriptor as the consolidated loader. No
+/// dense-attention substitution is permitted for a GDP or sparse-attention block.
 fn expected_inventory(
     geometry: &GgufGeometry,
 ) -> Result<BTreeMap<String, ExpectedTensor>, EngError> {
@@ -869,9 +866,8 @@ fn check_array_shape(
     }
 }
 
-/// Reads only a small, fixed-width I32 array. The pinned conversion uses
-/// signed 32-bit elements for all three geometry arrays; negative values and
-/// every other element representation fail closed.
+/// Reads only a small, fixed-width I32 array. The pinned conversion uses signed 32-bit elements for
+/// all three geometry arrays. Negative values and every other element representation fail closed.
 fn check_int_array<R: HeaderRangeReader + ?Sized>(
     reader: &R,
     header: &GgufHeader,

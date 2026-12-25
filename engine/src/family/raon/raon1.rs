@@ -1,11 +1,11 @@
 //! GGUF model opener for Raon-1-mini-preview (`general.architecture` = `raon1`).
 //!
-//! The open is strict, like the Qwen3.6 one: a tensor of any type the role does not
-//! allow, an extra or missing tensor, or a wrong shape fails and names the tensor or
-//! key. There is no skip mode. This is the CPU host path: it builds the full
-//! 731-tensor inventory of the published Q4_K_M file and reads tensors back as host
-//! F32. The host reference (`reference.rs`) reads through this opener; the serving
-//! path is not written yet, no CUDA load path exists, so no tile rules apply.
+//! The open is strict, like the Qwen3.6 one. A tensor of any type the role does not allow fails
+//! and names the tensor or key. An extra or missing tensor, or a wrong shape, does the same. There
+//! is no skip mode. This is the CPU host path: it builds the full 731-tensor inventory of the
+//! published Q4_K_M file and reads tensors back as host F32. The host reference (`reference.rs`)
+//! reads through this opener. The serving path is not written yet, and no CUDA load path exists.
+//! Thus no tile rules apply.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,24 +16,23 @@ use crate::{
 };
 
 /// The Q4_K_M conversion's largest tensor is the untied head: Q6_K, 2560 by 259,840,
-/// 545,664,000 bytes of source data. One gibibyte bounds each raw tensor read; the
-/// dequantized f32 output can be larger (the embedding's read_f32 allocates about
-/// 2.66 GB).
+/// 545,664,000 bytes of source data. One gibibyte bounds each raw tensor read. The dequantized f32
+/// output can be larger (the embedding's read_f32 allocates about 2.66 GB).
 const LIMITS: GgufLimits = GgufLimits {
     max_header_bytes: 100_000_000,
     max_tensor_bytes: 1 << 30,
 };
 
-/// Which attention a layer uses. MLA layers sit at indexes 3, 7, 11, 15, 19, 23, 24
-/// (the stack ends with two of them); the other 18 are Raon Delta Attention.
+/// Which attention a layer uses. MLA layers sit at indexes 3, 7, 11, 15, 19, 23, 24 (the stack ends
+/// with two of them). The other 18 are Raon Delta Attention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RaonKind {
     Rda,
     Mla,
 }
 
-/// Geometry of one raon1 checkpoint. All dims in GGUF order: `dims[0]` is the row
-/// length. `RAON_1_MINI_PREVIEW` holds the published model; tests build tiny members.
+/// Geometry of one raon1 checkpoint. All dims in GGUF order: `dims[0]` is the row length.
+/// `RAON_1_MINI_PREVIEW` holds the published model. Tests build tiny members.
 #[derive(Debug, Clone, Copy)]
 pub struct Raon1Spec {
     pub layers: usize,
@@ -41,10 +40,10 @@ pub struct Raon1Spec {
     pub leading_dense: usize,
     pub hidden: u64,
     pub vocab: u64,
-    /// Attention head count: the MLA query heads and the RDA heads share it; the
-    /// per-head width is `head_dim`.
+    /// Attention head count: the MLA query heads and the RDA heads share it.
+    /// The per-head width is `head_dim`.
     pub heads: u64,
-    /// RDA q/k/v and gate width per head; also the MLA gate and output width.
+    /// RDA q/k/v and gate width per head, and also the MLA gate and output width.
     pub head_dim: u64,
     /// MLA query LoRA rank (attn_q_a / attn_q_b boundary).
     pub q_lora: u64,
@@ -55,8 +54,8 @@ pub struct Raon1Spec {
     /// The `attn_kv_a_mqa` output width: the key/value latent plus the rope dims
     /// (512 + 64 on the model).
     pub kv_a_width: u64,
-    /// MLA per-head key width after `attn_k_b`; on the model this is
-    /// `key_length_mla` minus the rope part (192 - 64).
+    /// MLA per-head key width after `attn_k_b`. On the model this is `key_length_mla` minus the
+    /// rope part (192 - 64).
     pub k_head: u64,
     /// MLA per-head value width after `attn_v_b`.
     pub v_head: u64,
@@ -70,8 +69,8 @@ pub struct Raon1Spec {
     /// Raon-mHC residual streams (`hyper_connection.count`).
     pub streams: u64,
     pub mla_layers: &'static [usize],
-    /// The MoE layers whose down experts are Q5_0 in the published Q4_K_M file;
-    /// every other MoE layer's down experts are Q8_0.
+    /// The MoE layers whose down experts are Q5_0 in the published Q4_K_M file. Every other MoE
+    /// layer's down experts are Q8_0.
     pub down_q5_0_layers: &'static [usize],
 }
 

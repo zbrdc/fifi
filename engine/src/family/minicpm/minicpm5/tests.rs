@@ -1,7 +1,6 @@
-//! Tests for the minicpm5 opener. A tiny spec with a distinct value in every field
-//! exercises every rejection path on synthetic files; an always-run golden table pins
-//! the real spec to the published Q4_K_M file role by role; the env-gated test opens
-//! the real artifact.
+//! Tests for the minicpm5 opener. A tiny spec with a distinct value in every field exercises every
+//! rejection path on synthetic files. An always-run golden table pins the real spec to the
+//! published Q4_K_M file role by role. The env-gated test opens the real artifact.
 
 use std::path::PathBuf;
 
@@ -157,8 +156,8 @@ fn file_tensors(spec: MiniCPM5Spec) -> Vec<FileTensor> {
         .collect()
 }
 
-/// One deterministic byte per position; the content is dequantizable junk, only the
-/// block structure must be valid.
+/// One deterministic byte per position. The content is dequantizable junk, so only the block
+/// structure must be valid.
 fn gguf_file(kvs: &[Vec<u8>], tensors: &[FileTensor]) -> Vec<u8> {
     gguf_file_with(kvs, tensors, |_, data| {
         for (index, byte) in data.iter_mut().enumerate() {
@@ -560,8 +559,8 @@ fn the_real_spec_matches_the_published_q4_km_role_table() {
     );
 }
 
-/// The sha256 of the published Q4_K_M header (the 5,150,218 bytes up to the tensor data,
-/// alignment padding excluded): the exact artifact the opener was written against.
+/// The sha256 of the published Q4_K_M header: the exact artifact the opener was written against.
+/// The header is the 5,150,218 bytes up to the tensor data, alignment padding excluded.
 const PUBLISHED_HEADER_SHA256: &str =
     "51501f38edaed27ead74b4d5ac5b861c696a69642812234bc00539b36556ea2c";
 
@@ -687,11 +686,10 @@ fn hf_routes_of(sequence: &HfSequence, spec: MiniCPM5Spec) -> Vec<Vec<Vec<usize>
         .collect()
 }
 
-/// The reference's incremental decode reproduces its full forward bit for bit on
-/// every stage, it emits the modeling code's stage order with finite values of the
-/// pinned widths, and the router keeps its invariants. The tiny member carries
-/// dequantizable junk, so this pins structure and self-consistency; the
-/// numerical oracle is the Hugging Face test below.
+/// The reference's incremental decode reproduces its full forward bit for bit on every stage. The
+/// decode emits the modeling code's stage order with finite values of the pinned widths. The router
+/// keeps its invariants. The tiny member carries dequantizable junk, so this pins structure
+/// and self-consistency. The numerical oracle is the Hugging Face test below.
 #[test]
 fn the_reference_decodes_bit_for_bit_against_its_full_forward() {
     let spec = tiny_spec();
@@ -780,14 +778,13 @@ fn the_reference_decodes_bit_for_bit_against_its_full_forward() {
     let _ = std::fs::remove_file(path);
 }
 
-/// Writes one layer's (or, for `global`, every non-layer, for `all`, every)
-/// tensors dequantized to `<MINICPM5_ORACLE_DUMP>/<name>.f32`: little-endian F32
-/// in GGUF order, the exact numbers the reference reads, so the Hugging Face
-/// oracle can run on them. `MINICPM5_ORACLE_ROLE` narrows this to `exps` (the
-/// routed experts, about 2 GB per layer) or `dense` (everything else), so the
-/// oracle can stream one layer's experts at a time. Skipped unless
-/// `MINICPM5_Q4_KM`, `MINICPM5_ORACLE_DUMP` and `MINICPM5_ORACLE_LAYER`
-/// (`<layer>`, `global` or `all`) are set.
+/// Writes one layer's tensors dequantized to `<MINICPM5_ORACLE_DUMP>/<name>.f32`: little-endian F32
+/// in GGUF order. For `global`, the test writes every non-layer tensor, and for `all`, every
+/// tensor. These dumped tensors are the exact numbers the reference reads, so the Hugging Face
+/// oracle can run on them. `MINICPM5_ORACLE_ROLE` narrows this to `exps` (the routed experts, about
+/// 2 GB per layer) or `dense` (everything else). Thus the oracle can stream one layer's experts at
+/// a time. This test needs `MINICPM5_Q4_KM`, `MINICPM5_ORACLE_DUMP` and `MINICPM5_ORACLE_LAYER`
+/// (`<layer>`, `global` or `all`). It skips for a missing variable.
 #[test]
 fn the_reference_dumps_tensors_for_the_hf_oracle() {
     let vars = (
@@ -897,9 +894,9 @@ fn rows_of(data: &[f32], width: usize) -> Vec<Vec<f32>> {
     data.chunks_exact(width).map(<[f32]>::to_vec).collect()
 }
 
-/// The arms a dump set can hold: `dequant` runs Hugging Face on the tensors the
-/// reference reads (the deltas are execution arithmetic alone); `bf16` runs it on
-/// the checkpoint's own bf16 weights (the deltas add the weight conversion).
+/// The arms a dump set can hold: `dequant` runs Hugging Face on the tensors the reference reads,
+/// so the deltas are execution arithmetic alone. The `bf16` arm runs it on the checkpoint's own
+/// bf16 weights, so the deltas add the weight conversion.
 fn hf_arm(root: &std::path::Path) -> String {
     std::fs::read_to_string(root.join("arm.txt"))
         .unwrap_or_else(|e| panic!("read {}/arm.txt: {e}", root.display()))
@@ -907,9 +904,8 @@ fn hf_arm(root: &std::path::Path) -> String {
         .to_owned()
 }
 
-/// Prints the worst difference as a fraction of the dump's range, and asserts
-/// on an arm that asserts values unless `MINICPM5_MEASURE` is set. Returns the
-/// fraction.
+/// Prints the worst difference as a fraction of the dump's range, and asserts on an arm
+/// that asserts values. A set `MINICPM5_MEASURE` drops the assertion. Returns the fraction.
 fn compare_stage(
     sequence: &str,
     name: &str,
@@ -949,11 +945,10 @@ fn compare_stage(
     worst / range
 }
 
-/// Fraction of positions where the two rows agree on the argmax, and the
-/// positions where they do not.
-/// The diagnostic arm's floor on the top-token agreement: the conversion's
-/// own disagreements between the two Hugging Face runs (`MINICPM5_HF_OTHER`
-/// names the other arm's root), plus one position. Without it, 0.90.
+/// Fraction of positions where the two rows agree on the argmax, and the positions where they do
+/// not. The diagnostic arm's floor on the top-token agreement: the conversion's own disagreements
+/// between the two Hugging Face runs, plus one position. `MINICPM5_HF_OTHER` names the other arm's
+/// root. Without the variable, the floor is 0.90.
 fn diagnostic_floor(sequence: &HfSequence, vocab: usize) -> f64 {
     let Ok(other) = std::env::var("MINICPM5_HF_OTHER") else {
         return 0.90;
@@ -1014,24 +1009,21 @@ fn router_disagreements(
 
 /// The published Q4_K_M file against the Hugging Face dumps in two stages.
 ///
-/// Stage A runs the whole graph unforced: every recorded stage at a loose
-/// fraction of its range, the router's kept sets, and the top token at every
-/// position. Stage B teacher-forces every layer from the dump's own input rows
-/// at a tight fraction, so one layer's arithmetic is measured alone. Then the
-/// incremental decoder is compared with the dump's logits at every position of
-/// the first sequence. The `dequant` arm asserts; the `bf16` arm measures and
-/// asserts only the top-token agreement, because it also carries the weight
-/// conversion. Skipped unless `MINICPM5_Q4_KM` and `MINICPM5_HF_DUMPS` are set.
-/// Every stage prints its measurement; `MINICPM5_MEASURE` drops the assertions.
-/// `MINICPM5_JOURNAL` names a directory: after a sequence's stages, the full
-/// forward's logits and the stage lines are written under `<arm>-<sequence>/`,
-/// and a rerun that finds them skips both stage passes and decodes against the
-/// file. The decode prints one line per position, so a runner cap leaves the
-/// positions verified so far in the log.
-/// The dump's kept set is adopted only when the differing experts tie exactly
-/// in f32; every other difference stands. The fixture is the published layer 8
-/// at chat row 24: biases 264.593933 and 264.526459 with sigmoids 0.145598 and
-/// 0.213062 differ by 1e-5 exactly and round to one f32 score, 264.739532.
+/// Stage A runs the whole graph unforced. It compares every recorded stage at a loose fraction of
+/// its range, the router's kept sets, and the top token at every position. Stage B teacher-forces
+/// every layer from the dump's own input rows at a tight fraction, so the measurement covers one
+/// layer's arithmetic alone. Then the test compares the incremental decoder with the dump's logits
+/// at every position of the first sequence. The `dequant` arm asserts. The `bf16` arm measures
+/// and asserts only the top-token agreement, because it also carries the weight conversion.
+/// The test needs `MINICPM5_Q4_KM` and `MINICPM5_HF_DUMPS`. It skips for a missing variable.
+/// Every stage prints its measurement. `MINICPM5_MEASURE` drops the assertions. `MINICPM5_JOURNAL`
+/// names a directory. With it set, the test writes the full forward's logits and the stage lines
+/// under `<arm>-<sequence>/` after a sequence's stages. A rerun that finds them skips both stage
+/// passes and decodes against the file. The decode prints one line per position, so a runner cap
+/// leaves the positions verified so far in the log. The router adopts the dump's kept set only for
+/// an exact f32 tie between the differing experts. Every other difference stands. The fixture is
+/// the published layer 8 at chat row 24. Biases 264.593933 and 264.526459 with sigmoids 0.145598
+/// and 0.213062 differ by 1e-5 exactly and round to one f32 score, 264.739532.
 #[test]
 fn route_adopts_the_dump_choice_only_within_an_exact_tie() {
     let spec = tiny_spec();
@@ -1557,7 +1549,7 @@ fn vocab_parity_rejects_non_finite_reference_or_candidate_logits() {
     );
 }
 
-/// The step on a CUDA device. Each test skips when no device is visible.
+/// The step on a CUDA device. Each test skips without a visible device.
 #[cfg(feature = "native-cuda")]
 mod device {
     use std::path::Path;
@@ -1995,10 +1987,11 @@ mod device {
     }
 
     /// The shared solo-start window-parity arm on the served MiniCPM5 step
-    /// (`family::step::window_parity`): the same hashed stream one row at a time to `start`, then
-    /// windows of `k` through the multi-row trunk and each row's decode head. With
-    /// `FIFI_WINDOW_PARITY_OUT` set, writes `<prefix>.k{k}` and `.ids` for the cross-family
-    /// matched-seed comparison; `FIFI_WINDOW_PARITY_SOLO_K` / `_SOLO_START` select the window.
+    /// (`family::step::window_parity`). The arm runs the same hashed stream one row at a time to
+    /// `start`. It then runs windows of `k` through the multi-row trunk and each row's decode
+    /// head. With `FIFI_WINDOW_PARITY_OUT` set, the arm writes `<prefix>.k{k}` and `.ids` for the
+    /// cross-family matched-seed comparison. `FIFI_WINDOW_PARITY_SOLO_K` / `_SOLO_START`
+    /// select the window.
     #[test]
     fn the_minicpm5_step_windows_from_a_solo_start() {
         use crate::family::step::card_device::CardDevice;
@@ -2043,10 +2036,10 @@ mod device {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// MiniCPM5's geometry (head_dim=128, GQA=16) is outside the head_dim==256 batched-window
-    /// class (`step_can_batch_window_caps`, `step/cow_kv.rs`), so `CardDevice::batched()` is false
+    /// MiniCPM5's geometry (head_dim=128, GQA=16) is outside the head_dim==256 batched-window class
+    /// (`step_can_batch_window_caps`, `step/cow_kv.rs`), so `CardDevice::batched()` is false
     /// and every decode takes the solo path. The pooled-window numerical divergence therefore
-    /// cannot apply to this family. Pins the capability boundary; extending the batched window to
+    /// cannot apply to this family. Pins the capability boundary. Extending the batched window to
     /// head_dim=128 (Phase C) must update this ratchet and add a pooled parity arm.
     #[test]
     fn minicpm5_geometry_stays_outside_the_batched_window_class() {
@@ -2076,8 +2069,9 @@ mod device {
     }
 
     /// Full-130,560-vocab F16 vs Int8G32 logit parity on the real `MiniCPM5-15B-A2.5B-Q4_K_M`
-    /// checkpoint across both short (`512` tok) and multi-chunk (`2048` tok) prompts + `16`
-    /// teacher-forced decode steps per span (`34` scored positions total). Requires `MINICPM5_Q4_KM`.
+    /// checkpoint. The test covers both short (`512` tok) and multi-chunk (`2048` tok)
+    /// prompts, plus `16` teacher-forced decode steps per span (`34` scored positions total).
+    /// The test requires `MINICPM5_Q4_KM`.
     #[test]
     #[ignore = "real 9.1 GB GGUF checkpoint test; run with MINICPM5_Q4_KM set"]
     fn real_checkpoint_full_vocab_f16_vs_q8_parity() {

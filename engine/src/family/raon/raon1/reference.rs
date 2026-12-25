@@ -1,18 +1,16 @@
 //! Host reference forward pass for Raon-1.
 //!
-//! The full 25-layer F32 graph in the fork's graph order (KRAFTON fork
-//! `fb895662`, `src/models/raon1.cpp`), reading dequantized tensors from the
-//! checkpoint opener. Every stage the fork's eval-callback names is emitted to
-//! a sink in ggml linear order (fastest dim first), so the fixture parity test
-//! can compare against the frozen `fixtures1` dumps.
+//! The full 25-layer F32 graph in the fork's graph order (KRAFTON fork `fb895662`,
+//! `src/models/raon1.cpp`), reading dequantized tensors from the checkpoint opener. Every stage the
+//! fork's eval-callback names is emitted to a sink in ggml linear order (fastest dim first).
+//! Thus the fixture parity test can compare against the frozen `fixtures1` dumps.
 //!
-//! Numeric scheme, stated exactly: dot products and the norm sums accumulate
-//! in F64 and store F32; every other elementwise fold stays F32. Before each
-//! quantized dot the activation is roundtrip-quantized to the weight's
-//! vec-dot type (Q8_K blocks for the K-quants, Q8_0 blocks for the plain
-//! quants, an F16 roundtrip for F16 weights, nothing for F32), reproducing
-//! the fork's CPU mul_mat. The F64 accumulation is a deliberate divergence:
-//! the fork's F32 dot carries ~1e-6-of-range noise, and the exact value is
+//! Numeric scheme, stated exactly: dot products and the norm sums accumulate in F64 and store F32.
+//! Every other elementwise fold stays F32. Before each quantized dot, the activation is
+//! roundtrip-quantized to the weight's vec-dot type, reproducing the fork's CPU mul_mat. The
+//! quantization is Q8_K blocks for the K-quants, Q8_0 blocks for the plain quants, an F16 roundtrip
+//! for F16 weights, nothing for F32. The F64 accumulation is a deliberate divergence.
+//! The reason is that the fork's F32 dot carries ~1e-6-of-range noise, and the exact value is
 //! the better oracle for the fixture tolerances in `tests.rs`.
 //!
 //! This is an oracle, not a serving path: plain scalar loops, no tiling, no
@@ -215,13 +213,12 @@ fn quantize_q8_1_blocks(x: &[f32]) -> Vec<f32> {
     out
 }
 
-/// Roundtrip-quantizes one contraction-length activation column the way the
-/// fork's CPU mul_mat does before a quantized dot: Q8_K blocks of 256 for the
-/// K-quants, Q8_0 blocks of 32 for the plain quants, an F16 roundtrip for F16
-/// weights (the CPU path's vec_dot_type for F16 is F16). Q8_K follows
-/// `quantize_row_q8_K_ref`; Q8_0 follows `quantize_row_q8_0_ref`, including
-/// its detail that the codes use the reciprocal of the unrounded scale while
-/// the stored (f16-rounded) scale dequantizes them.
+/// Roundtrip-quantizes one contraction-length activation column the way the fork's CPU mul_mat does
+/// before a quantized dot. The quantization is Q8_K blocks of 256 for the K-quants, Q8_0 blocks of
+/// 32 for the plain quants, an F16 roundtrip for F16 weights. The CPU path's vec_dot_type for F16
+/// is F16. Q8_K follows `quantize_row_q8_K_ref`. Q8_0 follows `quantize_row_q8_0_ref`, including
+/// its detail that the codes use the reciprocal of the unrounded scale while the stored
+/// (f16-rounded) scale dequantizes them.
 fn quantize_activation_column(ty: GgufType, x: &[f32]) -> Vec<f32> {
     #[cfg(test)]
     if ACTIVATION_RULE.with(std::cell::Cell::get) == ActivationRule::Exact {
@@ -334,8 +331,8 @@ fn softplus(x: f32) -> f32 {
     (1.0 + x.exp()).ln()
 }
 
-/// SiTU: `tanh(gate/beta)*beta * sigmoid(gate)`, then the up projection
-/// passes through `tanh(up/lb)*lb` when `lb > 0` (fork `build_situ`).
+/// SiTU: `tanh(gate/beta)*beta * sigmoid(gate)`, then the up projection passes through
+/// `tanh(up/lb)*lb` for `lb > 0` (fork `build_situ`).
 fn situ(gate: &[f32], up: &[f32], beta: f32, lb: f32) -> Vec<f32> {
     gate.iter()
         .zip(up)
@@ -540,8 +537,8 @@ fn hc_post_apply(
 }
 
 /// Causal conv1d over a `(conv_kernel - 1)`-tap state prefix, then SiLU: the fork's
-/// `build_rda_conv` for one q/k/v third. `x` is `[d_inner, nt]`; when `hist` is `Some`,
-/// reads and updates the channel-major `[d_inner, conv_kernel - 1]` ring in place.
+/// `build_rda_conv` for one q/k/v third. `x` is `[d_inner, nt]`. With `hist` as `Some`, reads
+/// and updates the channel-major `[d_inner, conv_kernel - 1]` ring in place.
 fn rda_conv(
     model: &Raon1Model,
     spec: Raon1Spec,

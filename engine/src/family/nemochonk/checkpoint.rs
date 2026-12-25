@@ -183,8 +183,8 @@ impl CheckpointManifest {
         self.tensors.get(name)
     }
 
-    /// Reads one explicitly requested tensor. Callers must budget its allocation;
-    /// opening and validating a manifest never calls this method.
+    /// Reads one explicitly requested tensor. Callers must budget its allocation. Opening
+    /// and validating a manifest never calls this method.
     pub fn read_tensor(&mut self, name: &str) -> Result<Vec<u8>, EngError> {
         let fact = self
             .tensors

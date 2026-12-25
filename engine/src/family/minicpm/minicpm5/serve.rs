@@ -1,11 +1,10 @@
-//! The serving entry of the MiniCPM5 family: the engine start that `fifisrv` calls for a
-//! `minicpm5` entry. The weights are one GGUF file; the tokenizer bundle comes from the same
-//! file.
+//! The serving entry of the MiniCPM5 family: the engine start that `fifisrv` calls for a `minicpm5`
+//! entry. The weights are one GGUF file. The tokenizer bundle comes from the same file.
 //!
 //! Serving delegates directly to `super::cuda::start_minicpm5` over the shared `LoopStep`,
-//! `CardDevice`, and `PooledSessions` / `SerialDecode` host so tensor-core multi-row prefill,
-//! `Int8G32` KV, CUDA graph replay, progressive KV, Honeycomb prefix reuse, session parking, and
-//! `TierPlan`/`ResourceLedger` accounting are inherited uniformly.
+//! `CardDevice`, and `PooledSessions` / `SerialDecode` host. Thus tensor-core multi-row prefill,
+//! `Int8G32` KV, CUDA graph replay, progressive KV, Honeycomb prefix reuse, session parking,
+//! and `TierPlan`/`ResourceLedger` accounting are inherited uniformly.
 
 use std::path::Path;
 

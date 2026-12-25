@@ -53,8 +53,8 @@ fn trained_context(file: &Path) -> Result<u32, EngError> {
 
 /// Resolve whether NemoChonk GGUF serving selects the CUDA path.
 ///
-/// `FIFI_NEMOCHONK_CUDA=0` (or `false`/`off`/`no`) forces the host CPU fallback
-/// for explicit rollback; unset keeps the build default (`native-cuda` on Linux).
+/// `FIFI_NEMOCHONK_CUDA=0` (or `false`/`off`/`no`) forces the host CPU fallback for explicit
+/// rollback. An unset value keeps the build default (`native-cuda` on Linux).
 pub(crate) fn resolve_cuda_enabled(env_override: Option<&str>, native_cuda: bool) -> bool {
     if !native_cuda {
         return false;

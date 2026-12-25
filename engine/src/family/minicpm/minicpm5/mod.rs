@@ -1,22 +1,21 @@
 //! GGUF model opener for MiniCPM5-15B-A2.5B (`general.architecture` = `minicpm5_moe`).
 //!
-//! The open is strict, like the Raon-1 one: a tensor of any type the role does not
-//! allow, an extra or missing tensor, or a wrong shape fails and names the tensor or
-//! key. There is no skip mode. This is the CPU host path: it builds the full
-//! 418-tensor inventory of the published Q4_K_M file and reads tensors back as host
-//! F32. On a native CUDA build the loader also opens the file's step in the shared
-//! stepper ([`MiniCPM5Model::device_step`]), served by `serve.rs` through the shared
-//! `SerialDecode` executor.
+//! The open is strict, like the Raon-1 one. The open fails and names the tensor or key for a tensor
+//! of a type that the role does not allow. The same holds for an extra or missing tensor, and for a
+//! wrong shape. There is no skip mode. This is the CPU host path: it builds the full 418-tensor
+//! inventory of the published Q4_K_M file and reads tensors back as host F32. On a native CUDA
+//! build the loader also opens the file's step in the shared stepper
+//! ([`MiniCPM5Model::device_step`]), served by `serve.rs`
+//! through the shared `SerialDecode` executor.
 //!
-//! The stack: 28 pre-norm layers with gated grouped-query attention (a fused
-//! `q_gate_proj` that the converter splits into `attn_q` and `attn_gate`; the
-//! attention output takes `sigmoid(gate)` before `attn_output`), rotate-half RoPE over
-//! the whole 128-wide head at theta 5e6, a dense feed-forward at layer 0, then 27
-//! routed blocks of 160 experts with top-16 choice, one shared expert and a router
-//! that scores by sigmoid plus the `exp_probs_b.bias` correction, normalizes the kept
-//! weights and scales them by `routed_scaling_factor` (3.66). The embeddings are
-//! untied. These are facts of the published file, checked by the tests against the
-//! real header; the opener itself reads only what the header pins.
+//! The stack has 28 pre-norm layers with gated grouped-query attention. The converter splits a
+//! fused `q_gate_proj` into `attn_q` and `attn_gate`. The attention output takes `sigmoid(gate)`
+//! before `attn_output`. Rotate-half RoPE covers the whole 128-wide head at theta 5e6. Layer 0 has
+//! a dense feed-forward. Then come 27 routed blocks of 160 experts with top-16 choice, one shared
+//! expert and a router. The router scores by sigmoid plus the `exp_probs_b.bias` correction,
+//! normalizes the kept weights and scales them by `routed_scaling_factor` (3.66). The embeddings
+//! are untied. These are facts of the published file, checked by the tests against the real header.
+//! The opener itself reads only what the header pins.
 
 use std::path::{Path, PathBuf};
 
@@ -31,15 +30,15 @@ use crate::{family::step::card_device::CardStep, kernels::cuda::CudaContext};
 pub const ARCHITECTURE: &str = "minicpm5_moe";
 
 /// The Q4_K_M conversion's largest tensor is the untied head: Q6_K, 2048 by 130,560,
-/// 219,750,400 bytes of source data. One gibibyte bounds each raw tensor read; the
-/// dequantized f32 output of the head is larger (about 1.07 GB).
+/// 219,750,400 bytes of source data. One gibibyte bounds each raw tensor read. The dequantized f32
+/// output of the head is larger (about 1.07 GB).
 const LIMITS: GgufLimits = GgufLimits {
     max_header_bytes: 100_000_000,
     max_tensor_bytes: 1 << 30,
 };
 
-/// Geometry of one minicpm5 checkpoint. All dims in GGUF order: `dims[0]` is the row
-/// length. [`MINICPM5_15B_A2B5`] holds the published model; tests build tiny members.
+/// Geometry of one minicpm5 checkpoint. All dims in GGUF order: `dims[0]` is the row length.
+/// [`MINICPM5_15B_A2B5`] holds the published model. Tests build tiny members.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MiniCPM5Spec {
     pub layers: usize,
@@ -56,17 +55,17 @@ pub struct MiniCPM5Spec {
     pub experts_used: u64,
     pub moe_inter: u64,
     pub dense_inter: u64,
-    /// Always-active shared experts; the shared MLP is `moe_inter` times this wide.
+    /// Always-active shared experts. The shared MLP is `moe_inter` times this wide.
     pub shared_experts: u64,
     /// The scale applied to the normalized kept weights (`expert_weights_scale`).
     pub routed_scale: f32,
     pub rope_theta: f32,
     pub rms_eps: f32,
-    /// The MoE layers whose `attn_v` is Q6_K in the published Q4_K_M file; every
-    /// other layer's `attn_v` is Q4_K.
+    /// The MoE layers whose `attn_v` is Q6_K in the published Q4_K_M file. Every other layer's
+    /// `attn_v` is Q4_K.
     pub v_q6k_layers: &'static [usize],
-    /// The MoE layers whose down experts and shared down are Q6_K in the published
-    /// Q4_K_M file; every other MoE layer's are Q4_K.
+    /// The MoE layers whose down experts and shared down are Q6_K in the published Q4_K_M file.
+    /// Every other MoE layer's are Q4_K.
     pub down_q6k_layers: &'static [usize],
 }
 
@@ -92,11 +91,10 @@ pub const MINICPM5_15B_A2B5: MiniCPM5Spec = MiniCPM5Spec {
     down_q6k_layers: &[1, 2, 5, 8, 11, 14, 17, 20, 23, 24, 25, 26, 27],
 };
 
-/// The floor under the sum of the kept router scores. The reference adds it to the sum; the
-/// shared step divides by the greater of the sum and it
-/// (`kernels/cuda/native/resident/router.cu`). The two forms agree for every kept sum above
-/// 6.7e-13 (`wa`: 1e-20 * 2^26). The reference reads it in every test build; the recipe reads
-/// it where the shared step is compiled.
+/// The floor under the sum of the kept router scores. The reference adds it to the sum. The shared
+/// step divides by the greater of the sum and it (`kernels/cuda/native/resident/router.cu`). The
+/// two forms agree for every kept sum above 6.7e-13 (`wa`: 1e-20 * 2^26). The reference reads it in
+/// every test build. The recipe reads it where the shared step is compiled.
 #[cfg(any(
     test,
     feature = "native-cuda",
@@ -275,10 +273,10 @@ fn reject(message: impl Into<String>) -> EngError {
     EngError::Checkpoint(format!("minicpm5 model: {}", message.into()))
 }
 
-/// The geometry and router keys the inventory is generated from. The router's two
-/// switches are pinned because they change the math, not the layout: a softmax or an
-/// unnormalized weighting would need a different block. The published header states no
-/// vocabulary size; the tensor dims pin it.
+/// The geometry and router keys the inventory is generated from. The router's two switches are
+/// pinned because they change the math, not the layout: a softmax or an unnormalized weighting
+/// would need a different block. The published header states no vocabulary size. The tensor dims
+/// pin it.
 fn check_metadata(header: &GgufHeader, spec: MiniCPM5Spec) -> Result<(), EngError> {
     match header.meta("general.architecture") {
         Some(MetaValue::String(found)) if found == ARCHITECTURE => {}

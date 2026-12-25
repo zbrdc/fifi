@@ -16,8 +16,8 @@ pub(in crate::family) enum Mode {
     Eager,
 }
 
-/// The dispatch rule: replay once a graph exists; attempt the capture only on a warmed step
-/// that asked for it and has not already refused one; otherwise run eagerly.
+/// The dispatch rule: replay as soon as a graph exists. Attempt the capture only on a warmed step
+/// that asked for it and has not already refused one. Otherwise run eagerly.
 pub(in crate::family) fn next_mode(
     graph_ready: bool,
     warmed: bool,

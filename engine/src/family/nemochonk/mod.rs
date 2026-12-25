@@ -1,9 +1,8 @@
 //! Native Mistral 5 Nano / NemoChonk architecture descriptors.
 //!
-//! `BlockSpec` describes checkpoint sublayers; it does not turn the preview
-//! into an ordinary transformer with 72 attention layers. The host F32 step
-//! and GGUF serving registration live in `backend`, `checkpoint`,
-//! `checkpoint_weights`, `gguf`, `step`, `weights`, and `serve`.
+//! `BlockSpec` describes checkpoint sublayers. It does not turn the preview into an ordinary
+//! transformer with 72 attention layers. The host F32 step and GGUF serving registration live in
+//! `backend`, `checkpoint`, `checkpoint_weights`, `gguf`, `step`, `weights`, and `serve`.
 
 pub(crate) mod backend;
 pub(crate) mod checkpoint;
@@ -89,7 +88,7 @@ pub struct BlockSpec {
     pub mixer: MixerKind,
     pub ffn: FfnKind,
     pub dsa: DsaSharing,
-    /// Block owning the indexer when `dsa == Shared`.
+    /// Block owning the indexer for `dsa == Shared`.
     pub dsa_source: Option<usize>,
 }
 
@@ -105,12 +104,11 @@ impl BlockSpec {
 
 /// Parse the checkpoint's hybrid pattern and DSA sharing declaration.
 ///
-/// `sublayer_count` is `params.json`'s `n_layers` (72 for the preview), not
-/// the number of decoder blocks (40).  A sharing list, when present, has one
-/// comma-separated entry per sublayer.  `full` owns an indexer, `shared`
-/// refers to the latest preceding `full` attention block, and `off` declares
-/// no DSA index.  The parser records `off` rather than silently substituting
-/// dense attention; execution policy must refuse that unsupported mode.
+/// `sublayer_count` is `params.json`'s `n_layers` (72 for the preview), not the number of decoder
+/// blocks (40). The optional sharing list has one comma-separated entry per sublayer. `full` owns
+/// an indexer, `shared` refers to the latest preceding `full` attention block, and `off` declares
+/// no DSA index. The parser records `off` rather than silently substituting dense attention.
+/// Execution policy must refuse that unsupported mode.
 pub fn parse_hybrid_pattern(
     pattern: &str,
     sublayer_count: usize,
@@ -880,8 +878,8 @@ impl ModelConfig {
         })
     }
 
-    /// Checks the exact preview geometry; other geometries remain available for
-    /// synthetic loader tests but are not advertised as the preview model.
+    /// Checks the exact preview geometry. Other geometries remain available for synthetic loader
+    /// tests but are not advertised as the preview model.
     pub fn validate_preview(&self) -> Result<(), EngError> {
         let expected = [
             3072, 12288, 72, 16, 1, 256, 262144, 1048576, 40, 512, 10, 4096, 768,
@@ -1020,9 +1018,9 @@ pub fn foundation_capabilities() -> Vec<Capability> {
     ]
 }
 
-/// Reads data-dependent reference input. Ordinary host tests may skip an
-/// absent optional reference; qualification sets FIFI_TEST_REQUIRE_DATA=1 and
-/// then every absence is a panic rather than a green early return.
+/// Reads data-dependent reference input. Ordinary host tests may skip an absent optional reference.
+/// Qualification sets FIFI_TEST_REQUIRE_DATA=1, and then every absence is a panic rather than a
+/// green early return.
 #[cfg(test)]
 pub(crate) fn pinned_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
     match std::fs::read(path) {

@@ -1,17 +1,18 @@
 //! The fault's reach on a reference output, measured before a qualification spends its leases.
 //!
-//! The fault self-test proves the gate only when the fault changes tokens: on a repetitive
+//! The fault self-test proves the gate only for a fault that changes tokens. On a repetitive
 //! output, where the top two logits lie far apart, a logit bias changes nothing and the test
-//! passes a faulty candidate. The probe generates each task's reference output on the
-//! reference's own path, as `greedy_generate` does, and reads every row of it from the fault's
-//! start up to the first id that would end the answer: the distinct ids, the positions whose
-//! top two logits lie closer than the bias, the positions where the bias changes the argmax
-//! (`fault_flips`), and those of them whose margin exceeds `EVENT_FLOOR` (`fault_events`).
+//! passes a faulty candidate. The probe generates each task's reference output on the reference's
+//! own path, as `greedy_generate` does. The probe reads every row of that output from the fault's
+//! start up to the first id that would end the answer. It counts the distinct ids and the positions
+//! whose top two logits lie closer than the bias.
+//! It also counts the positions where the bias changes the argmax (`fault_flips`), and those of
+//! them whose margin exceeds `EVENT_FLOOR` (`fault_events`).
 //!
-//! The counts read the reference's history; the faulty candidate leaves that history at its
-//! first flip, so they estimate the fault's reach rather than predict its mismatches. The probe
-//! file records what ran it and the SHA-256 of each generated output, and `check_probe` ties it
-//! to the scored reference of the qualification that relies on it.
+//! The counts read the reference's history. The faulty candidate leaves that history at its first
+//! flip, so the counts estimate the fault's reach rather than predict its mismatches. The probe
+//! file records what ran it and the SHA-256 of each generated output. `check_probe` ties the probe
+//! file to the scored reference of the qualification that relies on that file.
 
 use super::gate::{ExecutionIdentity, GateConfig, ScoredSystem, ids_sha256};
 use super::score::{ForcedModel, LogitBiasFault, TokenRecord};
@@ -34,7 +35,7 @@ pub(crate) struct ProbeRow {
     /// The SHA-256 of the generated ids (`ids_sha256`): the output the counts read.
     pub(crate) generated_sha256: String,
     /// The first output position whose argmax is an end id. A harness that runs past end ids
-    /// generates text after the answer; the counts stop here.
+    /// generates text after the answer. Thus the counts stop here.
     pub(crate) first_end: Option<usize>,
     /// Positions from the fault's start up to `first_end`.
     pub(crate) late_tokens: usize,
@@ -67,7 +68,7 @@ pub(crate) struct ProbeSettings<'a> {
 }
 
 /// Generates one task's output greedily through the model's prompt path and then its step path,
-/// ties to the lower id, and counts the fault's reach in it.
+/// with ties to the lower id. Counts the fault's reach in that output.
 pub(crate) fn probe_request(
     model: &mut dyn ForcedModel,
     (task, prompt): (&str, &[u32]),

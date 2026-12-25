@@ -20,8 +20,8 @@ pub(crate) fn check_chunk_start(p0: usize, committed: usize) -> Result<(), EngEr
 }
 
 /// Drives `steps` over the prompt rows of one feed_rows call: each step gets its own rows, a feed
-/// step exactly one. The list is the family's own; this walk only slices `tokens` at each step
-/// and runs it. The list that ran is returned.
+/// step exactly one. The list is the family's own. This walk only slices `tokens` at each step
+/// and runs it. The walk returns the list that ran.
 pub(crate) fn drive_steps(
     start: usize,
     tokens: &[u32],

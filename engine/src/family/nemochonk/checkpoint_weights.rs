@@ -1,9 +1,8 @@
 //! Typed NemoChonk weights from the consolidated safetensors checkpoint.
 //!
-//! This maps the checkpoint's tensor names and wide-residual logits onto the
-//! same typed `Weights` structure the GGUF path uses. Matrices stay in the
-//! checkpoint; only small vectors are read eagerly through the ranged shard
-//! reader.
+//! This maps the checkpoint's tensor names and wide-residual logits onto the same typed `Weights`
+//! structure the GGUF path uses. Matrices stay in the checkpoint. Only small vectors are read
+//! eagerly through the ranged shard reader.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 

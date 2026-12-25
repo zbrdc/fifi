@@ -1,8 +1,8 @@
 //! Pure planning helpers for chunked prefill.
 //!
 //! These functions hold no tensors and make no native call. The resident prefill step uses them to
-//! merge the expert choices of a chunk, to plan positioned reads, and to pick the chunk size that
-//! fits the memory plan.
+//! merge the expert choices of a chunk and to plan positioned reads. The step also uses them to
+//! pick the chunk size that fits the memory plan.
 
 use crate::EngError;
 #[cfg(test)]
@@ -165,9 +165,9 @@ pub(crate) fn delta_extra_syncs(delta_layers: u32, tokens: u32, sub: u32) -> Res
     Ok(u64::from(delta_layers) * u64::from(tokens.div_ceil(sub).saturating_sub(1)))
 }
 
-/// Experts that each prefill page set holds for a chunk of `tokens` tokens when the union runs in
-/// waves of at most `wave_cap` experts. The pool is sized from `ChunkCost` so that admission and
-/// the pool use one rule: `min(experts, wave_cap, tokens * top_k)`.
+/// Experts that each prefill page set holds for a chunk of `tokens` tokens, with the union in waves
+/// of at most `wave_cap` experts. The pool is sized from `ChunkCost` so that admission and the pool
+/// use one rule: `min(experts, wave_cap, tokens * top_k)`.
 pub(crate) fn prefill_set_experts(
     experts: u32,
     top_k: u32,
@@ -189,8 +189,8 @@ pub(crate) fn prefill_set_experts(
 /// The memory terms of one prefill chunk. All sizes are in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChunkCost {
-    /// Experts that one page set holds at most: the expert count of a MoE layer when the chunk runs
-    /// in one wave, or the wave cap `U_w` after `with_wave_cap`.
+    /// Experts that one page set holds at most: a MoE layer's expert count for a one-wave chunk,
+    /// or the wave cap `U_w` after `with_wave_cap`.
     pub(crate) experts: u32,
     pub(crate) top_k: u32,
     /// Bytes of one expert across the gate, up, and down stacks, including page rounding.
@@ -306,15 +306,16 @@ pub(crate) fn admission_cost(
     .with_route_pages(page)
 }
 
-/// The bytes left for a prefill chunk (`remaining` of the admission rule): the engine budget minus
-/// the resident weights, the decode pool, the S3 cache, and the session reserve. A negative result
-/// is zero.
+/// The bytes left for a prefill chunk (`remaining` of the admission rule). These bytes are the
+/// engine budget minus the resident weights, the decode pool, the S3 cache, and the session
+/// reserve. A negative result is zero.
 ///
-/// The admission rule is `B - resident weights - session state - S3 cache - MLX cache limit -
-/// pressure margin`. The session reserve holds the last three terms that the caller owns: the
-/// session state, the MLX cache limit, and the pressure margin (see `FlashExecutor::plan_prefill`).
-/// The decode pool is an extra term: the rule counts it as idle during prefill, and this function
-/// charges it anyway (conservative by 83,214,336 B on the real model).
+/// The admission rule is
+/// `B - resident weights - session state - S3 cache - MLX cache limit - pressure margin`. The
+/// session reserve holds the last three terms that the caller owns: the session state, the MLX
+/// cache limit, and the pressure margin (see `FlashExecutor::plan_prefill`). The decode pool is an
+/// extra term: the rule counts it as idle during prefill. This function charges it anyway
+/// (conservative by 83,214,336 B on the real model).
 pub(crate) fn prefill_remaining(
     budget: u64,
     weights: u64,
@@ -369,10 +370,10 @@ impl std::fmt::Display for PrefillTerms {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PrefillPlan {
-    /// The chunk size, or `None` when no size above one token fits.
+    /// The chunk size, or `None` for a plan with no size above one token that fits.
     pub(crate) chunk: Option<u32>,
     pub(crate) terms: PrefillTerms,
-    /// Workspace charged for the selected chunk, or zero when stepping token by token.
+    /// Workspace charged for the selected chunk, or zero in the token-by-token case.
     pub(crate) workspace_bytes: u64,
 }
 
@@ -418,13 +419,14 @@ pub(crate) fn wave_count(union: u32, wave_cap: u32) -> Result<u32, EngError> {
 
 /// Splits the experts of a chunk route into waves of at most `wave_cap` experts.
 ///
-/// Wave `i` takes ranks `i * wave_cap` to `(i + 1) * wave_cap - 1` of `route.distinct`. Each pair
-/// joins the wave of its rank, and the pairs of a wave are ordered by (local rank, pair index): a
-/// stable sort by rank keeps the pair index ascending inside one rank, so every wave lists
-/// non-decreasing local ranks and the concatenation of the wave pair lists holds the pairs in
-/// (rank, pair) order, the non-decreasing index order that `gather_qmm_sorted` requires. The route
-/// must come from `union_and_remap`: ascending distinct experts, ranks below their count, one gate
-/// per pair, a whole number of tokens, and every expert used by at least one pair.
+/// Wave `i` takes ranks `i * wave_cap` to `(i + 1) * wave_cap - 1` of `route.distinct`.
+/// Each pair joins the wave of its rank. A stable sort by rank orders the pairs of a wave by (local
+/// rank, pair index). It keeps the pair index ascending inside one rank. Thus every wave lists
+/// non-decreasing local ranks, and the concatenation of the wave pair lists holds the pairs in
+/// (rank, pair) order. This is the non-decreasing index order that `gather_qmm_sorted` requires.
+/// The route must come from `union_and_remap`, with ascending distinct experts, ranks below
+/// their count, and one gate per pair. It must have a whole number of tokens. Each expert must
+/// be the expert of at least one pair.
 pub(crate) fn split_waves(route: &ChunkRoute, wave_cap: u32) -> Result<WavePlan, EngError> {
     let union =
         u32::try_from(route.distinct.len()).map_err(|_| bad("prefill union exceeds u32"))?;
@@ -503,7 +505,7 @@ pub(crate) fn split_waves(route: &ChunkRoute, wave_cap: u32) -> Result<WavePlan,
 /// Proves on the host the order that `gather_qmm_sorted` requires of one wave: the wave-local ranks
 /// of its pairs must be non-decreasing. The wave import runs this check before it writes any page,
 /// because the method cannot read the device indices. An inversion returns a `BadRequest` whose
-/// text starts `flash-next prefill:`; an empty slice passes.
+/// text starts `flash-next prefill:`. An empty slice passes.
 pub(crate) fn require_sorted_ranks(ranks: &[u32]) -> Result<(), EngError> {
     if ranks.is_sorted() {
         Ok(())
@@ -512,7 +514,7 @@ pub(crate) fn require_sorted_ranks(ranks: &[u32]) -> Result<(), EngError> {
     }
 }
 
-/// `waves_per_layer` holds the wave count of each MoE layer; equal counts `w` over 48 layers give
+/// `waves_per_layer` holds the wave count of each MoE layer. Equal counts `w` over 48 layers give
 /// `48 * (w - 1)`.
 pub(crate) fn wave_syncs(waves_per_layer: &[u32]) -> Result<u64, EngError> {
     waves_per_layer.iter().try_fold(0u64, |total, &waves| {

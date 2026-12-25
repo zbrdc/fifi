@@ -1,11 +1,11 @@
 //! The layer list of MiniCPM5 for the shared step: one [`Layer`] per block of the checkpoint.
 //!
-//! Every block attends with rotary scoring and an output gate of its own, under no query or key
-//! norm. The leading block has a dense feed-forward; the routed blocks score their experts by
-//! sigmoid with a correction bias and scale the normalized kept weights. The tensor names are
-//! the GGUF file's, which the opener checks against the inventory.
+//! Every block attends with rotary scoring, an output gate of its own and no query or key norm. The
+//! leading block has a dense feed-forward. The routed blocks score their experts by sigmoid with a
+//! correction bias and scale the normalized kept weights. The tensor names are the GGUF file's,
+//! which the opener checks against the inventory.
 //!
-//! The device step that runs this list is the next slice; until it exists, the tests are its
+//! The device step that runs this list is the next slice. Until it exists, the tests are its
 //! only reader.
 
 use super::{MiniCPM5Spec, ROUTED_SUM_FLOOR};

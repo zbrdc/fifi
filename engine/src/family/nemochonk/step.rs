@@ -1,11 +1,9 @@
 //! Host F32 prefill/decode state for NemoChonk GGUF weights.
 //!
-//! One [`Step::advance`] consumes one token through the 40-block hybrid trunk
-//! and returns its final hidden state; [`Step::logits`] projects the vocabulary
-//! row. Packed trunk matrices stay behind
-//! [`GgufProjector`] and routed MXFP4 experts behind [`GgufExpertIndex`]; only
-//! activations, recurrent/Householder state, sparse KV/indexer rows and small
-//! norms live on the host.
+//! One [`Step::advance`] consumes one token through the 40-block hybrid trunk and returns its final
+//! hidden state. [`Step::logits`] projects the vocabulary row. Packed trunk matrices stay behind
+//! [`GgufProjector`] and routed MXFP4 experts behind [`GgufExpertIndex`]. Only activations,
+//! recurrent/Householder state, sparse KV/indexer rows and small norms live on the host.
 
 use crate::{
     EngError,
@@ -1163,12 +1161,11 @@ fn router_radix_key(value: f32) -> i32 {
     }
 }
 
-/// Rank experts the way `MistralLarge5` `sigmoid_bias_routing` /
-/// `_sigmoid_bias_topk_kernel` do. Keys are `logit + bias` or
-/// `sigmoid(logit) + bias`, NaN keys become `+inf`, the highest `top_k` keys
-/// win with ties going to the lower expert id, and the weights are the raw
-/// unbiased sigmoid scores divided by their plain sum and scaled by
-/// `routed_scale`. A zero or NaN sum therefore propagates NaN weights.
+/// Rank experts the way `MistralLarge5` `sigmoid_bias_routing` / `_sigmoid_bias_topk_kernel` do.
+/// Keys are `logit + bias` or `sigmoid(logit) + bias`. NaN keys become `+inf`. The highest `top_k`
+/// keys win, with ties going to the lower expert id. The weights are the raw unbiased sigmoid
+/// scores divided by their plain sum and scaled by `routed_scale`. A zero or NaN sum
+/// therefore propagates NaN weights.
 fn select_experts(
     logits: &[f32],
     bias: &[f32],

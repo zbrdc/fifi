@@ -46,9 +46,10 @@ use crate::sched::worker::{Engine, ReadyNote};
 use crate::weights::{GgufLimits, GgufWeights};
 
 const MINICPM5_FAMILY: &str = "minicpm5";
-/// Measured discrete RTX 3090 (`sm_86`) `Int8G32` context ceiling (`128K` + `512` headroom =
-/// `131,584` tokens, where all three needle depths passed parity; `256K` recovered 2/3 while
-/// `F16` recovered 3/3 and therefore requires explicit opt-in via `FIFI_STEP_KV_FORMAT=q8`).
+/// Measured discrete RTX 3090 (`sm_86`) `Int8G32` context ceiling: `128K` + `512` headroom =
+/// `131,584` tokens. At this ceiling all three needle depths passed parity. `256K` recovered 2/3,
+/// while `F16` recovered 3/3. `Int8G32` at that context therefore requires
+/// explicit opt-in via `FIFI_STEP_KV_FORMAT=q8`.
 const MINICPM5_Q8_QUALIFIED_MAX_CONTEXT: usize = 131_584;
 
 fn minicpm5_q8_policy_with(
@@ -163,10 +164,10 @@ fn minicpm5_q8_policy_with(
     Ok((q8_default_on, resolution))
 }
 
-/// Resolves the explicit `FIFI_STEP_KV_FORMAT` override to the policy boolean.
-/// MiniCPM5 step KV serves only uniform f16 (Reference) and int8_g32; any other
-/// packed pair is refused rather than silently folded to F16 (U-03, matches the
-/// Qwen LoopStep precision policy). `None` (unset) leaves the qualified default.
+/// Resolves the explicit `FIFI_STEP_KV_FORMAT` override to the policy boolean. MiniCPM5 step KV
+/// serves only uniform f16 (Reference) and int8_g32. Any other packed pair is refused rather
+/// than silently folded to F16 (U-03, matches the Qwen LoopStep precision policy). `None` (unset)
+/// leaves the qualified default.
 fn minicpm5_step_kv_override(pair: Option<KvPlanePair>) -> Result<Option<bool>, EngError> {
     let Some(pair) = pair else {
         return Ok(None);
@@ -554,8 +555,8 @@ fn minicpm5_fallback_list(step: &LoopStep<'_>) -> Vec<String> {
 
 /// Starts a MiniCPM5 GGUF engine on CUDA through the shared [`LoopStep`], [`CardDevice`],
 /// [`PooledSessions`] (`PooledStepHost` + Honeycomb prefix reuse + `SessionParkStore` + NVMe
-/// `HostStoreDisk` + `ProgressiveKv` + `TierPlan`/`ResourceLedger`), or `serial_reuse_gguf_disk`
-/// when `FIFI_STEP_POOLED_SESSIONS=0`.
+/// `HostStoreDisk` + `ProgressiveKv` + `TierPlan`/`ResourceLedger`),
+/// or `serial_reuse_gguf_disk` for `FIFI_STEP_POOLED_SESSIONS=0`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_minicpm5(
     path: PathBuf,

@@ -1,7 +1,6 @@
-//! Tests for the raon1 opener. A tiny spec with a distinct value in every field
-//! exercises every rejection path on synthetic files; an always-run golden table
-//! pins the real spec to the published Q4_K_M file role by role; the env-gated
-//! test opens the real artifact.
+//! Tests for the raon1 opener. A tiny spec with a distinct value in every field exercises every
+//! rejection path on synthetic files. An always-run golden table pins the real spec to the
+//! published Q4_K_M file role by role. The env-gated test opens the real artifact.
 
 use std::path::PathBuf;
 
@@ -9,11 +8,11 @@ use super::*;
 
 const ALIGN: usize = 32;
 
-/// All 18 scalar fields mutually distinct (streams and the derived mix count of 17
-/// and projection width of 480 included), so a generator that reads the wrong field
-/// fails some assertion. Block rules kept: 32 for Q8_0 and Q5_0 rows (the projection
-/// width 480, q_lora 288, k_head 64, moe_inter 352), 256 for Q4_K and Q6_K rows
-/// (hidden 512, kv_latent 768, dense_inter 1024).
+/// All 18 scalar fields mutually distinct (streams and the derived mix count of 17 and projection
+/// width of 480 included). Thus a generator that reads the wrong field fails some assertion. Block
+/// rules kept: 32 for Q8_0 and Q5_0 rows (the projection width 480, q_lora 288, k_head 64,
+/// moe_inter 352). The block rule is 256 for Q4_K and Q6_K rows (hidden 512, kv_latent 768,
+/// dense_inter 1024).
 fn tiny_spec() -> Raon1Spec {
     Raon1Spec {
         layers: 3,
@@ -151,8 +150,8 @@ fn file_tensors(spec: Raon1Spec) -> Vec<FileTensor> {
         .collect()
 }
 
-/// One deterministic byte per position; the content is dequantizable junk, only the
-/// block structure must be valid.
+/// One deterministic byte per position. The content is dequantizable junk: only the block structure
+/// must be valid.
 fn gguf_file(kvs: &[Vec<u8>], tensors: &[FileTensor]) -> Vec<u8> {
     let mut out = b"GGUF".to_vec();
     out.extend_from_slice(&3u32.to_le_bytes());
@@ -495,11 +494,10 @@ fn read_f32_dequantizes_every_quantized_type_of_the_file() {
     }
 }
 
-/// Dims of the roles whose fields alias on the real model, written as literals
-/// from the field table — NOT from spec.inventory(). These are the roles at
-/// stake: a generator that reads the wrong field (ssm_norm on time_step_rank
-/// instead of head_dim) still opens its own generated file, and only these
-/// hand-written rows catch it. RDA roles on layer 1, MLA roles on layer 2.
+/// Dims of the roles whose fields alias on the real model, written as literals from the field table
+/// — NOT from spec.inventory(). These are the roles at stake: a generator that reads the wrong
+/// field (ssm_norm on time_step_rank instead of head_dim) still opens its own generated file. Only
+/// these hand-written rows catch it. RDA roles on layer 1, MLA roles on layer 2.
 #[test]
 fn the_tiny_spec_pins_hand_written_dims_for_the_aliasing_roles() {
     let spec = tiny_spec();
@@ -729,8 +727,8 @@ fn the_real_spec_matches_the_published_q4_k_m_role_table() {
     assert_eq!(total, 19_674_383_528);
 }
 
-/// The published Q4_K_M file when RAON_Q4_KM points at it: the strict open of
-/// the real 19,686,434,240-byte artifact. Skipped when the variable is unset.
+/// The published Q4_K_M file that RAON_Q4_KM points at: the strict open of the real
+/// 19,686,434,240-byte artifact. An unset variable skips the test.
 #[test]
 fn the_published_q4_k_m_file_opens_strictly() {
     let Ok(path) = std::env::var("RAON_Q4_KM") else {
@@ -811,8 +809,8 @@ fn read_fixture_f32(path: &std::path::Path) -> Vec<f32> {
 /// The fork commit is printed with the run.
 const FIXTURE1_FORK_COMMIT: &str = "fb895662";
 
-/// Reads the fixture env pair in one go: both unset skips the test; a
-/// half-set pair fails loudly instead of silently skipping.
+/// Reads the fixture env pair in one go: both unset skips the test. A half-set pair fails loudly
+/// instead of silently skipping.
 fn fixture_env() -> Option<(String, String)> {
     let model = std::env::var("RAON_Q4_KM");
     let fixtures = std::env::var("RAON_FIXTURES1");
@@ -861,25 +859,23 @@ fn is_bound1(base: &str) -> bool {
     )
 }
 
-/// Tolerance for the UNFORCED whole-graph pass (stage A), as a fraction of
-/// the stage's value range. The reference's own layer outputs feed the next
-/// layer, so the fork-vs-reference f32/f64 accumulation difference rides the
-/// fold amplification chain: measured worst 1.8e-2 of range (rda_g1-2) in
-/// the pre-flip region, 1.2e-2 absolute on routing weights (layer 4). The
-/// chain table sits above that; the tight value oracle for every layer is
-/// stage B's `oracle_tolerance`.
+/// Tolerance for the UNFORCED whole-graph pass (stage A), as a fraction of the stage's value range.
+/// The reference's own layer outputs feed the next layer, so the fork-vs-reference f32/f64
+/// accumulation difference rides the fold amplification chain.
+/// The measured worst of that difference is 1.8e-2 of range (rda_g1-2) in the pre-flip region,
+/// 1.2e-2 absolute on routing weights (layer 4). The chain table sits above that. The tight value
+/// oracle for every layer is stage B's `oracle_tolerance`.
 fn chain_tolerance(base: &str) -> f32 {
     if is_bound1(base) { 3e-2 } else { 5e-2 }
 }
 
-/// Tolerance for the teacher-forced pass (stage B), ~10x above the worst
-/// measured diff/range per class over all of fixtures1 (the `measure ...`
-/// lines print when the test runs with the env pair set):
-/// - bound-1 stages: worst 2.7e-4 of range (rda_beta); the class is 37x
-///   above it and still <= ~1e-2 absolute, tight enough that a wrong
-///   constant or a gamma/rho slip in the mHC fold fails.
-/// - everything else: worst 6.3e-3 of range (ffn_moe_out); the class is 8x
-///   above it. A wrong formula moves O(range).
+/// Tolerance for the teacher-forced pass (stage B), ~10x above the worst measured diff/range per
+/// class over all of fixtures1. The `measure ...` lines print the measured diffs in a run of the
+/// test with the env pair set:
+/// - bound-1 stages: worst 2.7e-4 of range (rda_beta). The class is 37x above it and still <= ~1e-2
+///   absolute, tight enough that a wrong constant or a gamma/rho slip in the mHC fold fails.
+/// - everything else: worst 6.3e-3 of range (ffn_moe_out). The class is 8x above it. A wrong
+///   formula moves O(range).
 fn oracle_tolerance(base: &str) -> f32 {
     if is_bound1(base) { 1e-2 } else { 5e-2 }
 }
@@ -923,16 +919,14 @@ fn compare_stage(where_: &str, name: &str, mine: &[f32], fork: &[f32]) {
 /// The published Q4_K_M file against the fork's frozen fixtures1 stage dumps,
 /// in two stages.
 ///
-/// Stage A runs the whole graph unforced: it pins the embedding, layer 0
-/// completely, and layer 1 up to the known top-k boundary flip (t=35,
-/// experts 73/124, selection gap 1.2e-3); after the flip the rest is
-/// structure-only (names, lengths, finiteness).
+/// Stage A runs the whole graph unforced. It pins the embedding, layer 0 completely, and layer 1 up
+/// to the known top-k boundary flip (t=35, experts 73/124, selection gap 1.2e-3). After the flip
+/// the rest is structure-only (names, lengths, finiteness).
 ///
-/// Stage B teacher-forces: every layer runs from the fork's own boundary
-/// dumps (`l_out-{n-1}` / `hc_attn_out-{n}`), and each MoE layer's top-k is
-/// forced to the fork's own selection, so nothing can cascade and EVERY
-/// layer — all seven MLA layers included — plus the output head is
-/// value-compared. Skipped when RAON_Q4_KM or RAON_FIXTURES1 is unset.
+/// Stage B teacher-forces: every layer runs from the fork's own boundary dumps (`l_out-{n-1}` /
+/// `hc_attn_out-{n}`). Stage B also forces each MoE layer's top-k to the fork's own selection.
+/// Thus nothing can cascade, and Stage B value-compares EVERY layer — all seven MLA layers
+/// included — plus the output head. An unset RAON_Q4_KM or RAON_FIXTURES1 skips the test.
 #[test]
 fn the_host_reference_matches_the_fork_fixtures() {
     let Some((model_path, fixtures)) = fixture_env() else {
@@ -1342,10 +1336,10 @@ fn f16_roundtrip_pins_known_values() {
     assert_eq!(reference::f16_roundtrip(0.0), 0.0);
 }
 
-/// The layer-1 MoE expert-124 gate column against the fork's slot dump
-/// (`00074-ffn_moe_gate-1.f32`, token 35, slot 5): measured reference-vs-
-/// fork worst diff ~2e-2 absolute on the 1088-wide column, which pins the
-/// engine-side expert slice + quantized dot in isolation.
+/// The layer-1 MoE expert-124 gate column against the fork's slot dump (`00074-ffn_moe_gate-1.f32`,
+/// token 35, slot 5). The reference-vs-fork worst diff is a measured ~2e-2 absolute
+/// on the 1088-wide column. That comparison pins the engine-side expert slice + quantized dot
+/// in isolation.
 #[test]
 fn the_moe_expert_gate_column_pins_the_fork_slot() {
     let Some((model_path, fixtures)) = fixture_env() else {

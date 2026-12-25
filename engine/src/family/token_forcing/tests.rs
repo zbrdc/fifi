@@ -1,5 +1,5 @@
-//! Host tests of the whole gate on the toy model: a lossless candidate passes at 4,096 tokens,
-//! and each injected defect is rejected by the rule that should catch it.
+//! Host tests of the whole gate on the toy model: a lossless candidate passes at 4,096 tokens.
+//! For each injected defect, the rule that should catch it rejects it.
 
 use super::fixture::{Bug, LAG, RING, Toy, VOCAB, generate, prompt};
 use super::gate::{
@@ -87,7 +87,7 @@ impl Case {
     }
 
     /// The reference and the baseline scored, calibrated and audited, and the candidate judged
-    /// against them; both audits stop at `audit_cap`.
+    /// against them. Both audits stop at `audit_cap`.
     fn qualify(&self, config: GateConfig, audit_cap: usize) -> (Comparison, Run) {
         let mut scorer = StepperModel(Toy::exact());
         let mut baseline_model = StepperModel(Toy::rounded(1));
@@ -606,7 +606,7 @@ fn the_verdict_is_reproducible_from_the_written_files() {
 }
 
 /// Synthetic files of one request: delta 0.125 from a baseline departure at 1/16 nat, and one
-/// candidate event at position 2 (margin 3 nats) whose audit leaves it unexplained.
+/// candidate event at position 2 (margin 3 nats). The audit of that event leaves it unexplained.
 fn synthetic() -> (ScoredSystem, ScoredSystem, ScoredSystem) {
     let matched = |position| record(position, 1, 1, -0.5, -0.5);
     let reference = scored("reference", (0..4).map(matched).collect());

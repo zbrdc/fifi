@@ -1,6 +1,6 @@
 //! The statistics of the two rejection rules: score intervals for a mismatch rate and for the
-//! difference of two rates, a sequence-clustered interval as a diagnostic, and the exact
-//! conditional binomial test that compares two event rates.
+//! difference of two rates. A sequence-clustered interval serves as a diagnostic. The exact
+//! conditional binomial test compares two event rates.
 
 use crate::EngError;
 use serde::Serialize;
@@ -39,7 +39,7 @@ pub(crate) fn wilson(successes: u64, trials: u64, z: f64) -> Result<Interval, En
 
 /// Newcombe's hybrid score interval (his method 10) for `p1 - p2`, built from the two Wilson
 /// intervals at the same quantile. It keeps its coverage at rates near zero, where the Wald
-/// interval of a difference collapses, and mismatch rates of a sound system sit near zero.
+/// interval of a difference collapses. Mismatch rates of a sound system sit near zero.
 pub(crate) fn newcombe_difference(
     first: (u64, u64),
     second: (u64, u64),
@@ -56,7 +56,8 @@ pub(crate) fn newcombe_difference(
     })
 }
 
-/// The ratio estimate of a mismatch rate over sequences, with its cluster-robust variance.
+/// The ratio estimate of a mismatch rate over sequences, and its variance
+/// with each sequence as a cluster.
 ///
 /// Tokens of one sequence are not independent draws: a repetitive output repeats its near ties.
 /// Treating each sequence as one cluster gives the design-based variance
@@ -113,9 +114,9 @@ pub(crate) fn binomial_upper_tail(k: u64, n: u64, p: f64) -> Result<f64, EngErro
     Ok((top + sum.ln()).exp().min(1.0))
 }
 
-/// The one-sided p-value that the first event rate exceeds the second: conditional on the total
-/// number of events, the first count is `Binomial(e1 + e2, t1 / (t1 + t2))` when both rates are
-/// equal, where `t` is the number of tokens each rate is measured over.
+/// The one-sided p-value that the first event rate exceeds the second. Conditional on the total
+/// number of events, the first count is `Binomial(e1 + e2, t1 / (t1 + t2))` for two equal rates.
+/// `t` is the number of tokens each rate is measured over.
 pub(crate) fn rate_excess_p_value(first: (u64, u64), second: (u64, u64)) -> Result<f64, EngError> {
     let (e1, t1) = first;
     let (e2, t2) = second;

@@ -1,17 +1,17 @@
 //! The Raon-1 forward pass on one CUDA device.
 //!
-//! The stack is composed from the shared GGUF resident kernels (`matvec_q` and `matvec_expert`
-//! over the file's own blocks, the F16 `dense_gemv`, `moe_combine`) and the row operations of
-//! `kernels::cuda::resident::block_ops` (mixed residual, short convolution, delta-rule scan,
-//! latent attention, SiTU, biased router). Every operation works on a chunk of token rows, so
-//! prefill and decode share one path: a chunk of `n` tokens runs layer by layer, and decode is
-//! the chunk of one. Quantized dense projections take up to 8 activation rows per launch and
-//! larger chunks take the batched product; the routed experts run per token up to 8 rows and as
-//! grouped products, one per expert stack, above that.
+//! The stack consists of the shared GGUF resident kernels (`matvec_q` and `matvec_expert` over the
+//! file's own blocks, the F16 `dense_gemv`, `moe_combine`). The stack also consists of the row
+//! operations of `kernels::cuda::resident::block_ops` (mixed residual, short convolution,
+//! delta-rule scan, latent attention, SiTU, biased router). Every operation works on a chunk of
+//! token rows, so prefill and decode share one path. A chunk of `n` tokens runs layer by layer,
+//! and decode is the chunk of one. Quantized dense projections take up to 8 activation rows per
+//! launch, and larger chunks take the batched product. The routed experts run per token for up to
+//! 8 rows. Above that, they run as grouped products, one per expert stack.
 //!
-//! The embedding table is gathered on the device when free memory admits and broadcast into the
-//! four residual streams, falling back to host dequantization otherwise. The latent keys of the
-//! seven attention layers are kept as f16 rows of 576 values; the delta-rule state and the
+//! With enough free memory, the device gathers the embedding table and broadcasts it into the four
+//! residual streams. Otherwise the gather falls back to host dequantization. The seven attention
+//! layers keep their latent keys as f16 rows of 576 values. The delta-rule state and the
 //! convolution history of the other eighteen layers are f32.
 
 use std::cell::{Cell, RefCell};
@@ -134,7 +134,7 @@ fn kv_bytes_per_position(layers: &[Layer]) -> u64 {
         * MLA_ROW as u64
         * 2
 }
-/// Smallest context a start accepts.
+/// Smallest context a startup accepts.
 const MIN_CONTEXT: usize = 2048;
 /// The model's trained context.
 const MAX_CONTEXT: usize = 262_144;
@@ -317,7 +317,7 @@ pub(crate) struct Raon1Part {
     // Declaration order is drop order: recorded graphs drop before the state and params buffers
     // whose device addresses they bake in.
     replays: PairedReplay<Replay<usize>>,
-    /// Expert-store generation when this part's graphs were recorded.
+    /// Expert-store generation at the recording of this part's graphs.
     graph_generation: u64,
     state: State,
     params: DeviceBuffer,
@@ -357,13 +357,13 @@ impl Raon1Part {
 }
 
 pub(crate) struct Raon1Device {
-    /// This device's accounting publication point; see `AccountingSlot`.
+    /// This device's accounting publication point. See `AccountingSlot`.
     accounting: crate::family::mem::accounting_report::AccountingSlot,
     // Recorded graphs drop before any buffer or context they reference.
     replays: PairedReplay<Replay<usize>>,
-    /// Expert-store generation when the active part's graphs were recorded.
+    /// Expert-store generation at the recording of the active part's graphs.
     active_graph_generation: u64,
-    /// Monotonic generation bumped whenever `expert_store` compacts or restores any bank.
+    /// Monotonic generation bumped on each `expert_store` compaction or restore of any bank.
     expert_generation: u64,
     /// Boxed so the address the allocation sampler binds stays valid for this device's life.
     ctx: Box<CudaContext>,
@@ -372,10 +372,10 @@ pub(crate) struct Raon1Device {
     stage_owner: AsyncStageOwner,
     weights: CudaWeights,
     /// Whole-stack host-mapped routed expert residency recorded by [`DeviceStepper`] onto its
-    /// shared ledger when neither a tiered expert store nor VMM owns the same bytes.
+    /// shared ledger, with neither a tiered expert store nor VMM owning the same bytes.
     whole_stack_expert_residency: Option<WholeStackExpertResidency>,
-    /// Shared ledger bound by [`DeviceStepper`], read by the accounting emitter when whole-stack
-    /// host-mapped experts make the ledger's non-device rows authoritative for this device.
+    /// Shared ledger bound by [`DeviceStepper`], read by the accounting emitter with whole-stack
+    /// host-mapped experts making the ledger's non-device rows authoritative for this device.
     accounting_ledger: RefCell<Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>>>,
     model: Raon1Model,
     spec: Raon1Spec,
@@ -396,7 +396,7 @@ pub(crate) struct Raon1Device {
     cells: usize,
     /// Maximum positions one sequence may grow to (equals `cells` in single-session mode).
     ceiling: usize,
-    /// Upper bound on single-session ceiling when elastic MoE eviction expands the KV pool.
+    /// Upper bound on single-session ceiling for a KV pool that elastic MoE eviction expands.
     trained_ceiling: usize,
     vocab: usize,
     trace: RefCell<Option<Vec<Stage>>>,
@@ -417,9 +417,9 @@ pub(crate) struct Raon1Device {
     visit_to_routed: Vec<Option<usize>>,
     /// True while inside single-token decode so `moe_heat` separates decode from prefill heat.
     moe_heat_is_decode: Cell<bool>,
-    /// True when loaded for dynamic pooled multi-session serving (`initial_cells <= ceiling`).
+    /// True after a load for dynamic pooled multi-session serving (`initial_cells <= ceiling`).
     pooled: bool,
-    /// True when hardware and actual post-weight VRAM admission qualify Raon-1 for scoped
+    /// True for hardware and actual post-weight VRAM admission that qualify Raon-1 for scoped
     /// automatic `Pooled + Auto + R5` defaults without reducing the single-session ceiling.
     auto_park_qualified: bool,
     #[allow(dead_code, reason = "pending multi-tier Raon-1 KV reporting")]
@@ -470,10 +470,10 @@ impl Raon1Device {
     }
 
     /// Publish what this device can prove at an owner-thread lifecycle boundary: the bytes its
-    /// carried state backs, by category. Occupancy and liveness stay absent — this device does
-    /// not track materialized rows, and it cannot show that every row belongs to the running
-    /// execution — so the parent keeps its conservative commitment for them rather than reading
-    /// an absent figure as zero.
+    /// carried state backs, by category. Occupancy and liveness stay absent: this device does not
+    /// track materialized rows, and it cannot show that every row belongs to the running execution.
+    /// Thus the parent keeps its conservative commitment for them rather than reading an absent
+    /// figure as zero.
     pub(crate) fn publish_accounting(&self) -> bool {
         use crate::family::mem::resource_ledger::ResourceCategory;
         let (global_kv, sliding_window_kv, recurrent_state) = self.state.category_backed_bytes();
@@ -517,7 +517,7 @@ impl Raon1Device {
     }
 
     /// Opens the GGUF at `path` strictly and loads it onto the device. `context_limit` caps the
-    /// positions the cache holds; `None` takes what the free device memory admits, up to the
+    /// positions the cache holds. `None` takes what the free device memory admits, up to the
     /// model's trained context. `announce` receives the planned context before the weights upload.
     #[cfg(test)]
     pub(crate) fn load(
@@ -991,13 +991,13 @@ impl Raon1Device {
         })
     }
 
-    /// True when this device was loaded for pooled multi-session serving.
+    /// True after a load for pooled multi-session serving.
     pub(crate) fn is_pooled(&self) -> bool {
         self.pooled
     }
 
-    /// True when hardware and post-weight VRAM admission qualify Raon-1 for scoped automatic
-    /// Honeycomb `Auto` + R5 semantic anchors when env vars are unset.
+    /// True for hardware and post-weight VRAM admission that, with unset env vars, qualify Raon-1
+    /// for scoped automatic Honeycomb `Auto` + R5 semantic anchors.
     pub(crate) fn auto_park_qualified(&self) -> bool {
         self.auto_park_qualified
     }
@@ -1019,7 +1019,7 @@ impl Raon1Device {
         self.ceiling
     }
 
-    /// Upper bound on single-session ceiling when elastic MoE eviction grows the KV pool.
+    /// Upper bound on single-session ceiling for a KV pool that elastic MoE eviction grows.
     pub(crate) fn trained_ceiling_cells(&self) -> usize {
         self.trained_ceiling
     }
@@ -1191,7 +1191,7 @@ impl Raon1Device {
         Ok(())
     }
 
-    /// Starts a new sequence: clears the delta-rule state, the convolution history and the latent
+    /// Opens a new sequence: clears the delta-rule state, the convolution history and the latent
     /// cache, and resets the residual cursor.
     pub(crate) fn reset(&mut self) -> Result<(), EngError> {
         self.finish_moe_evict_mailbox_if_armed()?;
@@ -1200,9 +1200,9 @@ impl Raon1Device {
         self.stream.synchronize()
     }
 
-    /// Starts a new sequence on the rows the latent cache holds: the delta-rule records and the
-    /// convolution rings return to zeros and the latent cache stays. A step reads no cache row at
-    /// or above its position, so the new sequence has the bits it has after [`Self::reset`], and a
+    /// Opens a new sequence on the rows the latent cache holds. The delta-rule records and the
+    /// convolution rings return to zeros. The latent cache stays. A step reads no cache row at
+    /// or above its position, so the new sequence has the bits it has after [`Self::reset`]. Thus a
     /// sequence that returns to a kept state finds its rows below that position.
     pub(crate) fn reset_running(&mut self) -> Result<(), EngError> {
         self.finish_moe_evict_mailbox_if_armed()?;
@@ -1273,7 +1273,7 @@ impl Raon1Device {
             .saturating_add(STEP_PARAMS_BYTES as u64)
     }
 
-    /// Current free device VRAM bytes on the loaded CUDA card, when readable.
+    /// Current free device VRAM bytes on the loaded CUDA card, for a successful read.
     pub(crate) fn free_device_bytes(&self) -> Option<u64> {
         self.ctx
             .memory_info()
@@ -1314,7 +1314,7 @@ impl Raon1Device {
     }
 
     /// Exchanges the active sequence's carried device state and graphs with `part` (pure host
-    /// handle swap; zero device work).
+    /// handle swap, zero device work).
     pub(crate) fn swap_part(&mut self, part: &mut Raon1Part) {
         self.replays.swap_with(&mut part.replays);
         std::mem::swap(
@@ -1365,7 +1365,7 @@ impl Raon1Device {
     }
 
     /// Contracts an inactive private linear part toward `cells` (`>= part.fed`), preserving its
-    /// populated rows and recurrent state; returns the device bytes reclaimed.
+    /// populated rows and recurrent state. Returns the device bytes reclaimed.
     pub(crate) fn shrink_linear_part(
         &mut self,
         part: &mut Raon1Part,
@@ -1386,7 +1386,7 @@ impl Raon1Device {
     }
 
     /// Contracts the resident private linear state toward `cells` (`>= populated`), invalidating
-    /// recorded graphs before releasing the old buffers; returns the device bytes reclaimed.
+    /// recorded graphs before releasing the old buffers. Returns the device bytes reclaimed.
     pub(crate) fn shrink_resident_linear(
         &mut self,
         cells: usize,
@@ -1422,7 +1422,7 @@ impl Raon1Device {
         self.stage_owner.ensure_ready(&self.ctx, true)
     }
 
-    /// Starts an incremental copy-stream H2D restore of `snap` directly into an inactive
+    /// Launches an incremental copy-stream H2D restore of `snap` directly into an inactive
     /// [`Raon1Part`] while active sequences continue decoding on `self.stream`.
     pub(crate) fn begin_part_h2d_restore(
         &self,
@@ -1467,8 +1467,8 @@ impl Raon1Device {
     }
 
     /// Exports the 18 DeltaNet recurrent buffers and first `fed` positions of all 7 MLA latent
-    /// planes into a self-contained host [`StateSnapshot`], using bounded 16 MiB pinned staging
-    /// when available.
+    /// planes into a self-contained host [`StateSnapshot`]. With an available stage, the export
+    /// uses bounded 16 MiB pinned staging.
     pub(crate) fn export_snapshot(&self, fed: usize) -> Result<StateSnapshot, EngError> {
         if let Some(res) = self.with_snapshot_stage(|stage| {
             self.state
@@ -1521,8 +1521,8 @@ impl Raon1Device {
         Ok(())
     }
 
-    /// Fills every latent cache layer from row `from` on with the two bytes `word`, for the test
-    /// that shows a step reads no cache row at or above its position.
+    /// Fills every latent cache layer from row `from` on with the two bytes `word`. The fill is for
+    /// the test that shows a step reads no cache row at or above its position.
     #[cfg(test)]
     pub(crate) fn fill_cache(&self, from: usize, word: [u8; 2]) -> Result<(), EngError> {
         if from >= self.cells {
@@ -1740,8 +1740,8 @@ impl Raon1Device {
         Ok(())
     }
 
-    /// Runs one decode step at `pos`, leaving the logits row on the device (replaying the captured
-    /// graph when the embedding table is resident and neither exact nor trace is active).
+    /// Runs one decode step at `pos`, leaving the logits row on the device. For a resident
+    /// embedding table with neither exact nor trace active, the step replays the captured graph.
     pub(crate) fn step_decode(&mut self, token: u32, pos: usize) -> Result<(), EngError> {
         self.check_single_step(token, pos)?;
         if self.tail.is_some() && !self.exact.get() && self.trace.borrow().is_none() {
@@ -1809,7 +1809,7 @@ impl Raon1Device {
     }
 
     /// Queues the latent attention of `n` rows at `p0..` in every latent layer, over the current
-    /// contents of the latent query scratch, `rounds` times: the seconds one round took.
+    /// contents of the latent query scratch, `rounds` times. Returns the seconds one round took.
     #[cfg(test)]
     pub(crate) fn time_scores(&self, n: usize, p0: usize, rounds: usize) -> Result<f64, EngError> {
         self.stream.synchronize()?;
@@ -2188,7 +2188,7 @@ impl ChunkStep for Raon1Device {
 
 /// What the delta-rule layers carry, over a context of `cells` rows.
 impl Raon1Device {
-    /// The job record's layer-visit accounting of this device's walk (`None` when stock).
+    /// The job record's layer-visit accounting of this device's walk (`None` for a stock walk).
     pub(crate) fn layer_visit_report(&self) -> Option<LayerVisitReport> {
         layer_visit_report(
             &self.layers,
@@ -2236,10 +2236,10 @@ impl Raon1Device {
     }
 }
 
-/// The per-visit state layout of `layers`, derived by the shared step tree from the layer
-/// descriptors: one attention visit per `Attend` visit (a single F16 MLA latent plane) and one
-/// recurrent slot per `Delta` visit, so every pass over the core carries its own state.
-/// The block index of a `blk.{n}....` tensor name.
+/// The shared step tree derives the per-visit state layout of `layers` from the layer descriptors.
+/// The layout has one attention visit per `Attend` visit (a single F16 MLA latent plane) and one
+/// recurrent slot per `Delta` visit. Thus every pass over the core carries its own state. The block
+/// index of a `blk.{n}....` tensor name.
 #[cfg(test)]
 fn block_of(name: &str) -> usize {
     name.strip_prefix("blk.")

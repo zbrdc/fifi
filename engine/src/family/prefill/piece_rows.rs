@@ -2,12 +2,13 @@
 //!
 //! A deep prompt re-reads the prefix for every query tile, so the time of one row grows with the
 //! depth it attends over. A piece of rows is cancellable only between pieces, so its time is
-//! bounded: the rows of a piece shrink as the depth grows, until the piece takes about the same
-//! time at every depth. The rule is a model of the time of one row, linear in depth and inverse
-//! in the multiprocessor count, calibrated by two measured anchors: the depth at which a piece
-//! of `near.rows` rows reaches the target on the card that was measured, and the depth at which a
-//! piece of `far.rows` rows does. The rows at a depth are the largest power of two the model
-//! allows, so the pieces of one depth take the same shape on every run.
+//! bounded. The rows of a piece shrink as the depth grows, until the piece takes about the same
+//! time at every depth. The rule is a model of the time of one row. The model is linear in depth
+//! and inverse in the multiprocessor count. Two measured anchors calibrate the model. One anchor is
+//! the depth at which a piece of `near.rows` rows reaches the target on the card that was measured.
+//! The other anchor is the depth at which a piece of `far.rows` rows does. The rows at a depth are
+//! the largest power of two the model allows. Thus the pieces of one depth take the same shape on
+//! every run.
 
 /// The multiprocessor count of the card the anchors were measured on (an RTX 3090).
 pub(crate) const ANCHOR_SM_COUNT: usize = 82;
@@ -16,9 +17,9 @@ pub(crate) const ANCHOR_SM_COUNT: usize = 82;
 const MIN_PIECE_ROWS: usize = 128;
 
 /// The anchors measured on the 82-SM RTX 3090 with Qwen3.6's attention: a piece of 1,024 rows
-/// reaches 0.45 s at 73,728 positions of depth, and a piece of 512 rows at 155,648 (two runs keep
-/// 512-row pieces below 0.454 s through 152K). The rows at every depth and on every device
-/// follow from them.
+/// reaches 0.45 s at 73,728 positions of depth. A piece of 512 rows reaches the same time at
+/// 155,648 (two runs keep 512-row pieces below 0.454 s through 152K). The rows at every depth
+/// and on every device follow from them.
 pub(crate) const MEASURED_ANCHORS: (Anchor, Anchor) =
     (Anchor::at(73_728, 1024), Anchor::at(155_648, 512));
 
@@ -35,10 +36,10 @@ impl Anchor {
     }
 }
 
-/// The rows a piece may have when it ends at `depth` positions on a device of `sm_count`
-/// multiprocessors (the anchors' card when it is zero): the largest power of two of the model's
-/// rows, never under [`MIN_PIECE_ROWS`]. The depths between and beyond the anchors follow the
-/// line through them; a shallower depth allows more rows than either anchor.
+/// The rows a piece may have with its end at `depth` positions, on a device of `sm_count`
+/// multiprocessors (the anchors' card for a zero count). They are the largest power of two of the
+/// model's rows, never under [`MIN_PIECE_ROWS`]. The depths between and beyond the anchors follow
+/// the line through them. A shallower depth allows more rows than either anchor.
 pub(crate) fn allowed_rows(near: Anchor, far: Anchor, sm_count: usize, depth: usize) -> usize {
     let (near_depth, far_depth) = (near.depth as i128, far.depth as i128);
     let (near_rows, far_rows) = (near.rows as i128, far.rows as i128);

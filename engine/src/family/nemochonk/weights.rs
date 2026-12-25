@@ -1,10 +1,9 @@
 //! Typed GGUF weights for the NemoChonk preview.
 //!
-//! Every tensor role is checked against the parsed hybrid geometry before a
-//! byte reaches the forward pass: dense matrices stay packed as [`TensorRef`]
-//! handles projected on demand through the shared [`GgufProjector`], routed
-//! experts are indexed by the shared [`GgufExpertIndex`], and the small norm,
-//! residual-stream and convolution vectors load into host F32.
+//! This module checks every tensor role against the parsed hybrid geometry before a byte reaches
+//! the forward pass. Dense matrices stay packed as [`TensorRef`] handles projected on demand
+//! through the shared [`GgufProjector`]. The shared [`GgufExpertIndex`] indexes the routed experts.
+//! The small norm, residual-stream and convolution vectors load into host F32.
 
 use std::{
     collections::BTreeSet,
@@ -221,8 +220,8 @@ pub(crate) struct Weights {
 }
 
 impl Weights {
-    /// Validates the header metadata and every tensor role, retaining only
-    /// typed handles, packed expert placement and small host F32 vectors.
+    /// Checks the header metadata and every tensor role, retaining only typed handles, packed
+    /// expert placement and small host F32 vectors.
     pub(crate) fn open(gguf: Arc<GgufWeights>) -> Result<Self, EngError> {
         let geometry = validate_metadata(&gguf)?;
         let header = gguf.header();
@@ -479,8 +478,8 @@ impl Weights {
         })
     }
 
-    /// Validates the consolidated checkpoint manifest and builds the typed
-    /// host weights without reading matrix payloads.
+    /// Checks the consolidated checkpoint manifest and builds the typed host weights without
+    /// reading matrix payloads.
     pub(crate) fn open_checkpoint(manifest: CheckpointManifest) -> Result<Self, EngError> {
         super::checkpoint_weights::open(manifest)
     }
@@ -555,9 +554,9 @@ impl Weights {
     }
 }
 
-/// Validates everything admission needs without reading tensor payloads or
-/// building typed weights. The preview inventory is checked header-only by the
-/// strict manifest validator; full role validation happens once in [`Weights::open`].
+/// Checks everything admission needs without reading tensor payloads or building typed weights. The
+/// preview inventory is checked header-only by the strict manifest validator. Full role validation
+/// happens once in [`Weights::open`].
 pub(crate) fn validate_metadata(gguf: &GgufWeights) -> Result<Geometry, EngError> {
     let header = gguf.header();
     if !matches!(

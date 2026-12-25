@@ -1,24 +1,22 @@
 //! Host reference forward pass for MiniCPM5-15B-A2.5B.
 //!
 //! The F32 graph in the Hugging Face modeling order (transformers 5.25.0,
-//! `models/minicpm5_moe/modeling_minicpm5_moe.py`), reading tensors from the
-//! checkpoint opener. Every tensor but the routed experts is dequantized whole
-//! through `read_f32`; the routed experts stay in their GGUF bytes and only the
-//! selected planes are dequantized, so a decode step costs 16 experts per layer
-//! instead of a 2 GB layer. Every stage is emitted to a sink in position-major
-//! row order, so the parity test in `tests.rs` compares against the Hugging
-//! Face dumps stage by stage.
+//! `models/minicpm5_moe/modeling_minicpm5_moe.py`), reading tensors from the checkpoint opener.
+//! Every tensor but the routed experts is dequantized whole through `read_f32`. The routed experts
+//! stay in their GGUF bytes, and only the selected planes are dequantized. Thus a decode step
+//! costs 16 experts per layer instead of a 2 GB layer. Every stage is emitted to a sink in
+//! position-major row order, so the parity test in `tests.rs` compares against the Hugging Face
+//! dumps stage by stage.
 //!
-//! Numeric scheme, stated exactly: dot products, the norm sums and the softmax
-//! normalizer accumulate in F64 and store F32; the router logits, the RoPE
-//! angles and the sigmoid gates follow the modeling code's F32 paths; every
-//! other elementwise fold stays F32. One per-position attention function serves
-//! the full forward and the incremental decode, so the two agree bit for bit.
+//! Numeric scheme, stated exactly: dot products, the norm sums and the softmax normalizer
+//! accumulate in F64 and store F32. The router logits, the RoPE angles and the sigmoid gates
+//! follow the modeling code's F32 paths. Every other elementwise fold stays F32. One per-position
+//! attention function serves the full forward and the incremental decode, so the two agree bit
+//! for bit.
 //!
-//! This is an oracle, not a serving path: plain scalar loops, no tiling, no
-//! kernels, and a K/V store of its own that is not the shared step state.
-//! Production execution rides the shared step; the plan is in
-//! `doc/reference/minicpm5-reuse-matrix.md`.
+//! This is an oracle, not a serving path: plain scalar loops, no tiling, no kernels. It has a K/V
+//! store of its own that is not the shared step state. Production execution rides the shared step.
+//! The plan is in `doc/reference/minicpm5-reuse-matrix.md`.
 
 use crate::EngError;
 use crate::family::minicpm::minicpm5::{MiniCPM5Model, MiniCPM5Spec};
@@ -74,12 +72,10 @@ impl KV {
     }
 }
 
-/// The full prompt: every layer over every position, then the head. Emits
-/// `embd`, every layer stage and `final_norm` and `logits` (one row per
-/// position).
-/// The Hugging Face kept sets, one row per position and one slice per layer,
-/// resolve the router's exact ties (see [`route`]); `None` keeps every choice
-/// the reference makes.
+/// The full prompt: every layer over every position, then the head. Emits `embd`, every layer stage
+/// and `final_norm` and `logits` (one row per position). The Hugging Face kept sets, one row per
+/// position and one slice per layer, resolve the router's exact ties (see [`route`]). `None` keeps
+/// every choice the reference makes.
 pub type Routes<'a> = Option<&'a [Vec<Vec<usize>>]>;
 
 pub fn forward(
@@ -187,14 +183,13 @@ fn layers(
     Ok(rows)
 }
 
-/// One decoder layer over the given rows (pre-norm attention with the output
-/// gate, plain residual, pre-norm feed-forward, plain residual), appending the
-/// rows' K and V to `kv`. Emits, per layer: `attn_norm`, `q_gate` (the q and
-/// gate projections in the modeling code's per-head layout, before RoPE), `k`
-/// and `v` (before RoPE), `attn_out` (after the gate, before o_proj),
-/// `attn_proj`, `resid_attn`, `ffn_norm`, then `ffn_out` for a dense layer or
-/// `router_logits`, `topk_ids`, `topk_weights`, `experts_out`, `shexp_out` and
-/// `ffn_out` for a routed layer, and `out`.
+/// One decoder layer over the given rows, appending the rows' K and V to `kv`. The layer is
+/// pre-norm attention with the output gate, plain residual, pre-norm feed-forward, plain residual.
+/// Emits, per layer: `attn_norm`, `q_gate` (the q and gate projections in the modeling code's
+/// per-head layout, before RoPE), `k` and `v` (before RoPE), `attn_out` (after the gate,
+/// before o_proj), `attn_proj`, `resid_attn`, `ffn_norm`. Then come `ffn_out` for a dense layer,
+/// or `router_logits`, `topk_ids`, `topk_weights`, `experts_out`, `shexp_out` and `ffn_out` for a
+/// routed layer, and `out`.
 pub fn layer_forward(
     model: &MiniCPM5Model,
     spec: MiniCPM5Spec,
@@ -371,18 +366,16 @@ fn head_capture(
     Ok(())
 }
 
-/// The router: fp32 logits, sigmoid scores, the correction bias added only for
-/// the choice, the kept scores normalized and scaled. The kept expert ids come
-/// back ascending, each with its weight, so the expert outputs accumulate in
-/// expert order as the modeling code's `index_add_` does.
-/// The kept experts of one row in ascending order with their weights. The
-/// choice score `sigmoid(logit) + bias` is f32, and the published biases are
-/// about 200, where one ulp is 3e-5: two experts whose exact scores differ by
-/// less than that tie exactly, and which one is kept is then the tie-break's
-/// decision, not the model's (the modeling code's `torch.topk` and this sort
-/// differ on such rows). When `hf` carries the dump's kept set and the two sets
-/// differ only within one exact-tie class, the dump's set is used and the row
-/// counts as a forced tie; any other difference stands.
+/// The router: fp32 logits, sigmoid scores, the correction bias added only for the choice, the kept
+/// scores normalized and scaled. The kept expert ids come back ascending, each with its weight,
+/// so the expert outputs accumulate in expert order as the modeling code's `index_add_` does. The
+/// kept experts of one row in ascending order with their weights. The choice score
+/// `sigmoid(logit) + bias` is f32, and the published biases are about 200, where one ulp is 3e-5.
+/// Two experts whose exact scores differ by less than that amount tie exactly. Which one is kept is
+/// then the tie-break's decision, not the model's (the modeling code's `torch.topk` and this sort
+/// differ on such rows). For an `hf` that carries the dump's kept set, and for two sets that differ
+/// only within one exact-tie class, the dump's set is used. The row then counts as a forced tie.
+/// Any other difference stands.
 pub(super) fn route(
     spec: MiniCPM5Spec,
     router: &[f32],
@@ -579,7 +572,7 @@ fn emit(sink: Sink, name: &str, rows: &[Vec<f32>]) {
     sink(name, &rows.concat());
 }
 
-/// `x * sigmoid(x)`; the sigmoid in F64, rounded once.
+/// `x * sigmoid(x)`. The sigmoid in F64, rounded once.
 fn silu(x: f32) -> f32 {
     x * sigmoid(x)
 }

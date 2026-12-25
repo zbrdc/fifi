@@ -14,8 +14,8 @@ type Result<T> = std::result::Result<T, EngError>;
 
 /// The report format. A change to any field's meaning gets a new version.
 pub(crate) const REPORT_SCHEMA: &str = "fifi.token_forcing.v2";
-/// The rate rule: a candidate whose mismatch rate exceeds the baseline's by more than this,
-/// at one-sided 95% confidence, is rejected (SpecPilot, arXiv 2611.02501, section 3.3).
+/// The rate rule rejects a candidate whose mismatch rate exceeds the baseline's by more than this
+/// at one-sided 95% confidence (SpecPilot, arXiv 2611.02501, section 3.3).
 pub(crate) const RATE_EXCESS_LIMIT: f64 = 0.005;
 /// The significance level of the event rule.
 pub(crate) const EVENT_ALPHA: f64 = 0.05;
@@ -50,8 +50,8 @@ pub(crate) struct Generation {
 pub(crate) struct Reread {
     /// The re-executed row's argmax.
     pub(crate) argmax: u32,
-    /// `log p(argmax) - log p(generated)` in the re-executed row, in nats; zero when that row
-    /// chooses the generated token.
+    /// `log p(argmax) - log p(generated)` in the re-executed row, in nats. The margin is zero for a
+    /// row that chooses the generated token.
     pub(crate) margin: f64,
 }
 
@@ -70,18 +70,18 @@ pub(crate) struct Audit {
     pub(crate) position: usize,
     /// The scorer with the whole context up to `position` as one prefill.
     pub(crate) prefill: Reread,
-    /// The baseline execution on the same one-prefill context, when the harness has a model of
-    /// it.
+    /// The baseline execution on the same one-prefill context, for a harness that has a model
+    /// of it.
     pub(crate) baseline: Option<Reread>,
 }
 
 impl Audit {
-    /// An event is explained when a legal re-execution of the reference does not see it as an
-    /// event: the generated token is that execution's argmax, or within `threshold` of it.
+    /// A legal re-execution of the reference explains an event by not seeing it as an event. The
+    /// generated token is then that execution's argmax, or within `threshold` of it.
     ///
-    /// SpecPilot also excuses a position whose argmax merely changes with the prefill length.
-    /// This gate does not: such a change shows that the reference is undecided between its own
-    /// top tokens, not that the generated token is anywhere near them.
+    /// SpecPilot also excuses a position whose argmax merely changes with the prefill length. This
+    /// gate does not excuse such a position. Such a change shows that the reference is undecided
+    /// between its own top tokens, not that the generated token is anywhere near them.
     ///
     /// The re-executions run the scorer's build, so a defect that the one-prefill path shares
     /// with the candidate's path explains its own events. On a batch-invariant executor the
@@ -146,7 +146,7 @@ pub(crate) struct AuditPlan {
     /// Mismatches with a margin above this are audited: twice the calibrated delta.
     pub(crate) threshold: f64,
     pub(crate) vocab: usize,
-    /// Each audit is one prefill of up to the whole context; SpecPilot audited 200.
+    /// Each audit is one prefill of up to the whole context. SpecPilot audited 200.
     pub(crate) cap: usize,
 }
 
@@ -249,44 +249,45 @@ pub(crate) struct Calibration {
 }
 
 /// Sets the near-tie threshold from the reference's own behaviour. Two legal executions of the
-/// reference (two prefill chunk sizes) generate from the same prompts; where they first depart,
-/// their histories still agree, so the scorer judges both tokens in one context, and the gap
+/// reference (two prefill chunk sizes) generate from the same prompts, and at their first departure
+/// their histories still agree. Thus the scorer judges both tokens in one context, and the gap
 /// between their log-probabilities is a margin that reduction order alone produced.
 ///
 /// The contract:
 ///
-/// - Inputs: the scored reference and baseline, from one scorer, over the same prompts, both
-///   executions of the scorer's build and settings (`check_builds`): the reference's profile
-///   equals the scorer's except for the generation path, and the baseline's except for the
-///   generation path and the prefill chunk size. The reference must match its scorer at every
-///   token, and the scorer must give one row for one context.
-/// - Delta is the largest first-departure margin over the requests, rounded up to a multiple
-///   of `DELTA_GRID`, and never below one step: `max(1, ceil(margin / 1/8)) / 8` nats.
-/// - No departure in any request: the largest margin measured is 0 and delta is 1/8, its
-///   smallest and strictest value. More mismatches count as events, and the baseline brings no
-///   mismatches and no events to either rule. A calibration with departures can only set a
-///   delta at least as large, so the floor never loosens the gate.
-/// - Refused: a reference mismatch (generation and scoring did not run one deterministic path,
-///   so no margin measures reduction order alone), two scorer rows for one context, and a
-///   request whose executions agree token for token but differ in length (where one stopped and
-///   the other went on is a departure that the records cannot measure).
+/// - Inputs: the scored reference and baseline, from one scorer, over the same prompts. Both are
+///   executions of the scorer's build and settings (`check_builds`). The reference's profile equals
+///   the scorer's except for the generation path. The baseline's profile equals the scorer's except
+///   for the generation path and the prefill chunk size. The reference must match its scorer at
+///   every token, and the scorer must give one row for one context.
+/// - Delta is the largest first-departure margin over the requests, rounded up to a multiple of
+///   `DELTA_GRID`, and never below one step: `max(1, ceil(margin / 1/8)) / 8` nats.
+/// - No departure in any request: the largest margin measured is 0 and delta is 1/8, its smallest
+///   and strictest value. More mismatches count as events, and the baseline brings no mismatches
+///   and no events to either rule. A calibration with departures can only set a delta at least
+///   as large, so the floor never loosens the gate.
+/// - Refused: a reference mismatch, two scorer rows for one context, and a request whose executions
+///   agree token for token but differ in length. A reference mismatch shows that generation
+///   and scoring did not run one deterministic path, so no margin measures reduction order alone.
+///   For such a request, where one stopped and the other went on is a departure that the records
+///   cannot measure.
 /// - Inconclusive, decided by the verdict: delta above `GateConfig::max_delta`.
 ///
-/// What a calibration measures. Delta reads the scorer's log-probabilities at departure
-/// positions; it is a statement about tokens, not logits. No departure shows that the two
-/// executions chose the same token at every position; it does not show that their logits
-/// agree, nor how far apart they are. Delta then claims nothing about the logits and only takes
-/// its floor. Logit-level agreement is the subject of the executor's own bitwise tests; for
-/// Flint, `context_2048_same_pack_bitwise_golden` asserts that a chunk-1 and a chunk-8 prefill
-/// leave the same KV and give the same decode logits, by hash.
+/// What a calibration measures. Delta reads the scorer's log-probabilities at departure positions.
+/// Delta is a statement about tokens, not logits. No departure shows that the two executions chose
+/// the same token at every position. It does not show that their logits agree, nor how far apart
+/// they are. Delta then claims nothing about the logits and only takes its floor. Logit-level
+/// agreement is the subject of the executor's own bitwise tests. For Flint,
+/// `context_2048_same_pack_bitwise_golden` asserts that a chunk-1 and a chunk-8 prefill leave the
+/// same KV and give the same decode logits, by hash.
 ///
-/// The first version refused a calibration without departures (d53774b8e). Flint's legal
-/// executions agree bitwise, so that rule made every Flint run unqualifiable; the floor
-/// replaced it (039ac221c). On such an executor the gate holds a candidate to the scorer's own
-/// path: against a baseline without mismatches, the rate rule rejects from 98 mismatches in
-/// 16,384 tokens (0.60%), and the event rule from five unexplained events above 0.25 nats at
-/// equal exposure. A lossless change that flips more near ties than that needs a baseline whose
-/// legal variation shows them, not a larger delta.
+/// The first version refused a calibration without departures (d53774b8e). Flint's legal executions
+/// agree bitwise, so that rule made every Flint run unqualifiable. The floor replaced it
+/// (039ac221c). On such an executor the gate holds a candidate to the scorer's own path. Against a
+/// baseline without mismatches, the rate rule rejects from 98 mismatches in 16,384 tokens (0.60%).
+/// Against the same baseline, the event rule rejects from five unexplained events above 0.25 nats
+/// at equal exposure. A lossless change that flips more near ties than that needs a baseline
+/// whose legal variation shows them, not a larger delta.
 pub(crate) fn calibrate(reference: &ScoredSystem, baseline: &ScoredSystem) -> Result<Calibration> {
     validate(reference)?;
     validate(baseline)?;
@@ -648,8 +649,8 @@ impl EventRule {
     }
 }
 
-/// What a run must cover before a pass means anything. The gate rejects only on evidence, so
-/// a thin run passes more easily; a run below any of these is inconclusive instead.
+/// What a run must cover before a pass means anything. The gate rejects only on evidence, so a thin
+/// run passes more easily. A run below any of these is inconclusive instead.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub(crate) struct GateConfig {
     /// The fewest requests. With the length below, it also sets the fewest tokens per system.
@@ -657,9 +658,9 @@ pub(crate) struct GateConfig {
     /// Every request of the reference, the baseline and the candidate must score at least this
     /// many tokens.
     pub(crate) min_tokens_per_request: usize,
-    /// The largest near-tie threshold, in nats, that the calibration may set. A larger one
-    /// means that the baseline departs from the reference by more than reduction order
-    /// explains, and it would let large-margin events pass as near ties.
+    /// The largest near-tie threshold, in nats, that the calibration may set. A larger one means
+    /// that the baseline departs from the reference by more than reduction order explains. It would
+    /// also let large-margin events pass as near ties.
     pub(crate) max_delta: f64,
 }
 
@@ -667,7 +668,8 @@ impl GateConfig {
     /// The qualification setting.
     ///
     /// - Four requests of 4,096 generated tokens: twice SpecPilot's development length, so that
-    ///   a fault that starts after 2,048 tokens is inside every request; 16,384 tokens a system.
+    ///   a fault that starts after 2,048 tokens is inside every request. That is 16,384 tokens
+    ///   per system.
     /// - Delta at most 0.5 nats: twice the 0.25 that SpecPilot's own calibration set, from a
     ///   largest first-departure margin of 0.232 nats (arXiv 2611.02501, section 2.1).
     pub(crate) const QUALIFICATION: Self = Self {
@@ -704,13 +706,12 @@ pub(crate) struct Report {
 
 /// The gate. All three executions were scored by one scorer on the same weights.
 ///
-/// - `reference` runs the scorer's own numeric path (SpecPilot's autoregressive run). Its
-///   mismatch rate is near zero by construction, so it only calibrates delta.
-/// - `baseline` is a second legal execution of the accepted build that differs from the scorer
-///   in reduction order only: another prefill chunk size, the one setting it may change
-///   (`check_builds`; SpecPilot's stock system). It calibrates delta with the reference and is
-///   the baseline of both rules: a lossless candidate's mismatches are near ties of the same
-///   kind.
+/// - `reference` runs the scorer's own numeric path (SpecPilot's autoregressive run). Its mismatch
+///   rate is near zero by construction, so it only calibrates delta.
+/// - `baseline` is a second legal execution of the accepted build. It differs from the scorer in
+///   reduction order only: another prefill chunk size, the one setting it may change
+///   (`check_builds`, SpecPilot's stock system). It calibrates delta with the reference and is the
+///   baseline of both rules: a lossless candidate's mismatches are near ties of the same kind.
 /// - `candidate` is the execution under test.
 ///
 /// The three executions must carry distinct labels, so that one file cannot stand in for two
@@ -826,7 +827,7 @@ fn coverage_gaps(
     gaps
 }
 
-/// Two scored systems are comparable when one reference scored both, on the same weights as the
+/// Two scored systems are comparable for one reference that scored both, on the same weights as the
 /// systems themselves, over the same prompts.
 fn check_pair(first: &ScoredSystem, second: &ScoredSystem) -> Result<()> {
     if first.scorer != second.scorer {
@@ -865,27 +866,27 @@ fn check_pair(first: &ScoredSystem, second: &ScoredSystem) -> Result<()> {
     Ok(())
 }
 
-/// The profile entry that names how an execution generated; the reference's profile differs
-/// from its scorer's in this entry only.
+/// The profile entry that names how an execution generated. The reference's profile differs from
+/// its scorer's in this entry only.
 pub(crate) const GENERATION_PATH: &str = "generation_path";
 /// The profile entry that names the prompt rows of one prefill pass. Besides the generation
 /// path, it is the one entry in which the baseline's profile may differ from its scorer's.
 pub(crate) const PREFILL_CHUNK_SIZE: &str = "prefill_chunk_size";
-/// The profile entry that names the build, as the SHA-256 of the executable, when the harness
-/// records it.
+/// The profile entry that names the build, as the SHA-256 of the executable, for a harness
+/// that records it.
 pub(crate) const EXECUTABLE_SHA256: &str = "executable_sha256";
 
-/// The reference and the baseline are legal executions of the scorer's own build: the same
-/// family and the same executable. The reference also runs the scorer's numeric path, so its
-/// profile equals the scorer's except for the generation path. The baseline runs the scorer's
-/// settings with another prefill chunk size, so its profile equals the scorer's except for the
-/// generation path and the chunk size: a baseline on another KV profile (a q8 baseline beside
-/// an f16 scorer), another context limit or another numeric switch is refused. Such a baseline
-/// would calibrate delta on a lossy change, and so let a lossy candidate pass. The harness
-/// records each profile from the settings its executor was opened with, so the entries name
-/// what ran. Files that claim otherwise are refused even when their numbers agree, so a verdict
-/// never rests on files from two builds or two configurations. The candidate may come from
-/// another build or configuration: an A/B between them is what it is for.
+/// The reference and the baseline are legal executions of the scorer's own build: the same family
+/// and the same executable. The reference also runs the scorer's numeric path, so its profile
+/// equals the scorer's except for the generation path. The baseline runs the scorer's settings with
+/// another prefill chunk size. Its profile thus equals the scorer's except for the generation path
+/// and the chunk size. The gate thus refuses a baseline on another KV profile (a q8 baseline beside
+/// an f16 scorer), another context limit or another numeric switch. Such a baseline would calibrate
+/// delta on a lossy change, and so let a lossy candidate pass. The harness records each profile
+/// from the settings its executor was opened with, so the entries name what ran. The gate refuses
+/// files that claim otherwise, even those whose numbers agree. Thus a verdict never rests on files
+/// from two builds or two configurations. The candidate may come from another build
+/// or configuration: an A/B between them is what it is for.
 fn check_builds(reference: &ScoredSystem, baseline: &ScoredSystem) -> Result<()> {
     let scorer = &reference.scorer;
     let build = |identity: &ExecutionIdentity| {
@@ -942,10 +943,10 @@ fn check_roles(systems: [&ScoredSystem; 3]) -> Result<()> {
     Ok(())
 }
 
-/// Refuses a scored system whose records or audits contradict themselves, such as a file
-/// edited or damaged after the run: the verdict is recomputed from these numbers, so they are
-/// checked rather than trusted. Whether each audit names a large-margin event depends on delta
-/// and is checked when the system is summarised.
+/// Refuses a scored system whose records or audits contradict themselves, such as a file edited
+/// or damaged after the run. The reason is that the verdict is recomputed from these numbers,
+/// so this function checks them rather than trusts them. Whether each audit names a large-margin
+/// event depends on delta, and the system summary checks it.
 fn validate(scored: &ScoredSystem) -> Result<()> {
     let label = &scored.system.label;
     let mut prompts = std::collections::BTreeSet::new();

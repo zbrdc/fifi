@@ -1,10 +1,11 @@
 //! A deterministic toy language model for the host tests of token forcing.
 //!
-//! Its logits mix three terms, each from a fixed hash: a sliding window over the last `WINDOW`
-//! tokens, a long-range read of the token `LAG` positions back from a ring of `RING` slots, and a
-//! bucket of the context position. A rounding seed adds a perturbation of at most `ROUNDING`,
-//! which stands in for a legal change of reduction order: it can flip only near ties. A `Bug`
-//! stands in for a defect of the kind the gate must catch.
+//! Its logits mix three terms, each from a fixed hash. The first term is a sliding window over the
+//! last `WINDOW` tokens. The second term is a long-range read of the token that is `LAG` positions
+//! back from a ring of `RING` slots. The third term is a bucket of the context position. A
+//! rounding seed adds a perturbation of at most `ROUNDING`, which stands in for a legal change of
+//! reduction order: it can flip only near ties. A `Bug` stands in for a defect of the kind the
+//! gate must catch.
 
 use super::score::{ForcedModel, greedy_generate};
 use crate::EngError;
@@ -28,7 +29,7 @@ pub(super) enum Bug {
         stride: u32,
         bias: f32,
     },
-    /// Once the ring has wrapped, the long-range read takes the slot after the right one.
+    /// After the ring wraps, the long-range read takes the slot after the right one.
     RingWrap,
     /// From context position `from`, the sliding window drops its oldest token.
     ShortWindow {
@@ -48,8 +49,8 @@ pub(super) enum Bug {
         period: usize,
         boost: f32,
     },
-    /// Whenever the best id is a multiple of `modulus`, its logit and the runner-up's trade
-    /// places, so the model always emits the wrong one of the two.
+    /// For a best id that is a multiple of `modulus`, its own logit and the runner-up's trade
+    /// places. Thus the model always emits the wrong one of the two.
     PersistentSwap {
         modulus: u32,
     },

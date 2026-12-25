@@ -3,9 +3,9 @@
 //! it.
 //!
 //! The family values — the spare minimum, the flat part charge and the chunk ladder — are
-//! [`Admission`] fields set by the caller, never imports: the promoting family binds its own
-//! values (byte-identical to before the promotion), and a second family binds its own without
-//! this module naming either.
+//! [`Admission`] fields set by the caller, never imports. The promoting family binds its own values
+//! (byte-identical to before the promotion). A second family binds its own without this module
+//! naming either.
 
 use crate::EngError;
 
@@ -41,7 +41,7 @@ pub(crate) struct ChunkCost {
     pub(crate) arena: usize,
     /// Bytes of the attention `part` buffer of the `M_sess` split plan, reported for a decision on
     /// the flat charge. The driver allocates the buffer at the family's flat part cap, never at
-    /// this figure: a smaller chunk launched with its own split plan can need more than the
+    /// this figure. A smaller chunk launched with its own split plan can need more than the
     /// `M_sess` plan, and the flat cap covers both.
     pub(crate) part: usize,
 }
@@ -49,18 +49,19 @@ pub(crate) struct ChunkCost {
 /// The admission inputs that do not depend on the chunk size or the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Admission {
-    /// Device bytes for the resident state, the decode arena, the prefill arena and `part`: free
-    /// VRAM measured ONCE by the caller right after the weight load and BEFORE the resident state
-    /// and the decode-arena allocations, less the headroom (never a literal here); the state and
-    /// the decode arena are then charged as their own inputs. The snapshot must follow the loading
-    /// of every kernel module: until the start loads them eagerly, a lazily loaded module can take
-    /// VRAM after the snapshot, and the headroom has to cover it.
+    /// Device bytes for the resident state, the decode arena, the prefill arena and `part`. The
+    /// caller measures the free VRAM ONCE, right after the weight load and BEFORE the resident
+    /// state and the decode-arena allocations. The budget is that measurement less the headroom
+    /// (never a literal here). The state and the decode arena are then charged as their own inputs.
+    /// The snapshot must follow the loading of every kernel module. Until startup loads them
+    /// eagerly, a lazily loaded module can take VRAM after the snapshot, and the headroom must
+    /// cover that VRAM.
     pub(crate) device_budget: usize,
     /// `DeviceArena::bytes()` of the decode plan, read at run time.
     pub(crate) decode_arena: usize,
     /// The flat `part` charge in every row (the caller's part cap).
     pub(crate) part_charge: usize,
-    /// Fallback buffers when one is active; 0 while none is.
+    /// Fallback buffers for an active fallback, otherwise 0.
     pub(crate) fallback: usize,
     pub(crate) device_extras: Vec<Extra>,
     /// Pinned host bytes available, a separate budget: host extras never enter the device sum.
@@ -73,7 +74,7 @@ pub(crate) struct Admission {
 }
 
 impl Admission {
-    /// The rule with the flat `part` charge and no decode arena, fallback or extras; the spare
+    /// The rule with the flat `part` charge and no decode arena, fallback or extras. The spare
     /// minimum and the ladder are the caller's family constants.
     pub(crate) fn new(
         device_budget: usize,
@@ -94,10 +95,10 @@ impl Admission {
         }
     }
 
-    /// Whether chunk size `cost.m` is admitted with `state` bytes of resident state: the device
-    /// sum (the decode arena, the state, the arena, the larger of the flat and the real `part`,
-    /// the fallback and the device extras) leaves at least `spare_min` spare and the pinned host
-    /// rows fit the host budget.
+    /// Whether chunk size `cost.m` is admitted with `state` bytes of resident state. The device sum
+    /// leaves at least `spare_min` spare, and the pinned host rows fit the host budget. The device
+    /// sum includes the decode arena, the state, the arena, the larger of the flat and the real
+    /// `part`, the fallback and the device extras.
     pub(crate) fn passes(&self, state: usize, cost: &ChunkCost) -> Result<bool, EngError> {
         // The part term is the larger of the flat charge and the chunk's real part: the flat charge
         // is the floor, so a later lowering of `part_charge` cannot undercharge a chunk whose own
@@ -121,8 +122,8 @@ impl Admission {
         Ok(spare.is_some_and(|spare| spare >= self.spare_min) && host <= self.host_budget)
     }
 
-    /// `M_sess`: the largest of `costs` that is admitted and at most `cap` (the caller's
-    /// chunk-cap setting `setting_label`; `None` is no cap, the ladder's first rung). `None`
+    /// `M_sess`: the largest of `costs` that is admitted and at most `cap`, the caller's chunk-cap
+    /// setting `setting_label`. A `None` cap is no cap, the ladder's first rung. A `None` result
     /// means no size passes and the session keeps the per-token path. The budget is the caller's
     /// snapshot of free VRAM after the weight load and before the resident state and the
     /// decode-arena allocations, less the headroom.
@@ -150,9 +151,9 @@ impl Admission {
     }
 }
 
-/// The admission inputs the step reads at session build: the budget the caller measured, the decode
-/// arena, the state term in its two forms, and the cap of `M_sess`. Pure host values, so the host
-/// rows pin the rule without a device.
+/// The admission inputs the step reads at session build. These inputs are the budget the caller
+/// measured, the decode arena, the state term in its two forms, and the cap of `M_sess`. They are
+/// pure host values, so the host rows pin the rule without a device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AdmitFacts {
     /// The caller's free-VRAM snapshot after the weight load and before state/decode allocation,
@@ -169,11 +170,11 @@ pub(crate) struct AdmitFacts {
     pub(crate) cap: usize,
 }
 
-/// Feeds the [`Admission`] with the REAL resident state: the planned term must equal the allocated
-/// layout, so a figure from anywhere else — the KV bytes alone, about 62.8 MiB short at the 16K
-/// window — is a refusal BEFORE anything else. [`Admission::admit`] then picks the largest ladder
-/// size at most `cap` whose device sum leaves the spare minimum; `None` means no size fits and the
-/// session keeps the per-token path.
+/// Feeds the [`Admission`] with the REAL resident state. The planned term must equal the allocated
+/// layout, so a figure from anywhere else is a refusal BEFORE anything else. One such figure, the
+/// KV bytes alone, is about 62.8 MiB short at the 16K window. [`Admission::admit`] then picks the
+/// largest ladder size at most `cap` whose device sum leaves the spare minimum. `None` means no
+/// size fits and the session keeps the per-token path.
 pub(crate) fn admit_m_sess(
     facts: &AdmitFacts,
     extras: &[Extra],
