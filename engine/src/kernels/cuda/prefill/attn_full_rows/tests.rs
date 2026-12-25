@@ -328,6 +328,7 @@ fn report(what: &str, worst: &Worst) {
 }
 
 #[test]
+#[ignore = "needs a CUDA device; run by name with the device suites"]
 fn attn_full_rows_matches_the_f64_reference_within_full0() {
     let mut rng = Rng::new(0x4154544e);
     for (shape, gated, scale) in cases() {
@@ -355,6 +356,7 @@ fn attn_full_rows_matches_the_f64_reference_within_full0() {
 }
 
 #[test]
+#[ignore = "needs a CUDA device; run by name with the device suites"]
 fn attn_full_rows_is_deterministic() {
     let mut rng = Rng::new(0x4454524d);
     let rig = Rig::new(decision(37), 0.0625, true, &mut rng).unwrap();
@@ -482,6 +484,7 @@ fn attn_full_rows_refuses_shapes_the_kernel_refuses() {
 }
 
 #[test]
+#[ignore = "needs a CUDA device; run by name with the device suites"]
 fn attn_full_rows_refuses_short_misaligned_and_overlapping_ranges() {
     let mut rng = Rng::new(0x52465553);
     // Gate rows as wide as the out rows, so the out buffer can host an overlapping gate range.
