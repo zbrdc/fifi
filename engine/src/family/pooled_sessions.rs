@@ -1933,7 +1933,8 @@ impl<E: PartHost> PooledSessions<E> {
     ///
     /// Returns `true` with the lease at the target. Returns `false` after the coordinator
     /// refuses the target or the growth step answers a memory plan. In both cases the
-    /// coordinator is back at its pre-operation snapshot. Any other failure goes to the caller.
+    /// coordinator is back at its pre-operation snapshot. A step without a coordinator answers
+    /// `false`. Any other failure goes to the caller.
     fn try_progressive_lease_target(
         &mut self,
         credit_id: u64,
@@ -1953,6 +1954,9 @@ impl<E: PartHost> PooledSessions<E> {
                     // stage may already have given idle KV back, which the restored snapshot still
                     // counts as populated; that overstates what the device holds, so it can only
                     // refuse earlier.
+                    // TODO(lease-target-growth-step-stages): the three stages of the step answer
+                    // one error, so the caller cannot tell an expert-budget refusal from a later
+                    // stage that already gave idle KV back.
                     Err(EngError::MemoryPlan(reason)) => {
                         tracing::warn!(
                             operation = "progressive_kv_lease_target",
