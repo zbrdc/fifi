@@ -92,6 +92,8 @@ impl<'b> VulkanRange<'b> {
 }
 
 /// The type of a value that Stage 0 does not serve. No value of it exists in production code.
+// TODO(vulkan-unsupported-inhabited): the weight queries answer zero until a family runner
+// attaches weights.
 #[derive(Clone, Copy, Debug)]
 pub struct VulkanUnsupported<'a>(pub(crate) PhantomData<&'a ()>);
 

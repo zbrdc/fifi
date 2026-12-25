@@ -26,6 +26,7 @@ pub use matvec::VulkanDenseDtype;
 pub use pipeline::{ComputePipeline, DescriptorPool, PipelineId};
 pub use shader::Shader;
 
+// TODO(vulkan-lcg-helper-order): a shared test-data helper for the kernels replaces this one.
 /// `count` f32 values in `[-1.0, 1.0)` from a linear congruential generator that starts at
 /// `seed`. The two inputs of one operation use two seeds, so a kernel that reads one input twice
 /// differs from a host reference. Their sums and products round, so a kernel that loses precision

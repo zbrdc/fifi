@@ -624,6 +624,8 @@ fn build_cuda() {
 /// `FIFI_GLSLANG_VALIDATOR`, else `glslangValidator` on `PATH`. The build stops without either.
 /// Every `.comp` file under `src/kernels/vulkan/shaders` becomes
 /// `$OUT_DIR/vulkan-spirv/<name>.spv`, and the crate reads it through Cargo's own `OUT_DIR`.
+// TODO(vulkan-shader-build-compiler): the build stops without glslangValidator, and a packaged
+// shader set would remove the tool dependency.
 fn build_vulkan() {
     std::env::var_os("CARGO_FEATURE_NATIVE_VULKAN")
         .is_some()

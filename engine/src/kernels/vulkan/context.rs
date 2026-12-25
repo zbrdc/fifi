@@ -36,6 +36,7 @@ fn fail(message: impl Into<String>) -> EngError {
 /// The record holds the limits that the backend derives its own bounds from: buffer offsets,
 /// storage ranges, workgroup sizes, and the subgroup size. A kernel reads the subgroup size from
 /// here, because a software rasterizer can report a subgroup of four.
+// TODO(vulkan-limits-dump): no code prints or serializes the limits of one device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VulkanCapabilities {
     /// The device name that the driver reports.
@@ -232,6 +233,7 @@ impl Drop for VulkanContext {
 }
 
 /// Selects the compute device of `instance` that `selector` names and opens it with one queue.
+// TODO(vulkan-version-refusal-test): the refusal of a device below 1.3 has no test.
 fn open_device(
     instance: &ash::Instance,
     selector: Option<&str>,
@@ -267,6 +269,7 @@ fn open_device(
 
 /// Selects the first compute device whose name contains `selector`. It takes the first compute
 /// device for `None`.
+// TODO(vulkan-version-selection): a first compute device below 1.3 hides a later qualifying one.
 fn select_device(
     instance: &ash::Instance,
     selector: Option<&str>,

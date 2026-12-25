@@ -1,5 +1,9 @@
 //! Tests of the Vulkan tree through the shared device contract.
 
+// TODO(vulkan-latency-measures): no test measures the latency of a dispatch.
+// TODO(vulkan-validation-layer-run): no run under the Khronos validation layer exists.
+// TODO(vulkan-gpu-run): every device test ran on lavapipe with host-coherent memory.
+
 use std::marker::PhantomData;
 use std::sync::Mutex;
 

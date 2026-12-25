@@ -154,6 +154,8 @@ impl ComputePipeline {
     /// # Errors
     ///
     /// Returns [`EngError::Backend`] for a failed Vulkan call.
+    // TODO(vulkan-pipeline-cache-identity): gate the blob on vendorID, deviceID and
+    // pipelineCacheUUID before a later process persists it.
     pub fn cache_data(&self) -> Result<Vec<u8>, EngError> {
         // SAFETY: the cache is valid.
         unsafe { self.device.get_pipeline_cache_data(self.cache) }
@@ -298,6 +300,7 @@ impl PipelineId {
 }
 
 /// The workgroup count that covers `count` invocations with workgroups of `workgroup_size`.
+// TODO(vulkan-workgroups-clamp): clamp the count to max_compute_workgroup_count.
 pub fn workgroups(count: u32, workgroup_size: u32) -> [u32; 3] {
     [count.div_ceil(workgroup_size), 1, 1]
 }
