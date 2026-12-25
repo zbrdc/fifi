@@ -1916,8 +1916,17 @@ impl<E: PartHost> PooledSessions<E> {
             if let Some(coord) = self.step.progressive_kv_mut() {
                 match coord.ensure_lease_target(credit_id, target_cells) {
                     Ok(growth) => {
-                        return self
-                            .apply_progressive_growth_step_rolling_back(growth, saved_coordinator);
+                        match self
+                            .apply_progressive_growth_step_rolling_back(growth, saved_coordinator)
+                        {
+                            Ok(()) => return Ok(()),
+                            // The card cannot fund the growth the target needs. The coordinator
+                            // is back where it was, and the turn's own cells may still fit once
+                            // an idle or warm session gives its KV back, as they do when the
+                            // coordinator refuses the target.
+                            Err(EngError::MemoryPlan(_)) => {}
+                            Err(err) => return Err(err),
+                        }
                     }
                     Err(_) => {
                         if let (Some(prev), Some(coord)) =
@@ -6743,6 +6752,9 @@ mod tests {
         /// The index of the expert-budget enforcement that cannot be met, as a physical expert
         /// owner with no room to migrate would answer.
         fail_expert_enforce_at: Option<usize>,
+        /// The index from which every expert-budget enforcement cannot be met, as a physical
+        /// expert owner with no room to migrate answers for as long as the budget stays this low.
+        fail_expert_enforce_from: Option<usize>,
         fail_progressive_growth: bool,
         stepper_prefill_piece_override: Option<usize>,
         prefix_store_active_override: Option<bool>,
@@ -6829,6 +6841,7 @@ mod tests {
                 expert_budget_enforcements: Vec::new(),
                 expert_budget_protected: Vec::new(),
                 fail_expert_enforce_at: None,
+                fail_expert_enforce_from: None,
                 fail_progressive_growth: false,
                 stepper_prefill_piece_override: None,
                 prefix_store_active_override: None,
@@ -7168,7 +7181,11 @@ mod tests {
             let call = self.expert_budget_enforcements.len();
             self.expert_budget_enforcements.push(target_bytes);
             self.expert_budget_protected.push(protected_commitments);
-            if self.fail_expert_enforce_at == Some(call) {
+            if self.fail_expert_enforce_at == Some(call)
+                || self
+                    .fail_expert_enforce_from
+                    .is_some_and(|from| call >= from)
+            {
                 return Err(EngError::MemoryPlan(format!(
                     "expert budget {target_bytes} B cannot be met"
                 )));
@@ -8992,6 +9009,101 @@ mod tests {
         assert_eq!(coord.physical_tokens(), 131_072);
         assert_eq!(coord.populated_tokens(), continuation.len());
         assert!(coord.outstanding_credits() <= s2.slot.inner.borrow().lease.cells());
+    }
+
+    /// A lease target the coordinator grants but the card cannot fund must not end the turn
+    /// while the turn's own cells fit after an idle or warm session gives its KV back.
+    #[test]
+    fn a_lease_target_the_card_cannot_fund_falls_back_to_the_turn_cells() {
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 20,
+        });
+        let mut step = fake_with_progressive_kv(262_144, false);
+        step.parking_armed = true;
+        step.anchoring_armed = true;
+        step.telemetry = Some(Arc::clone(&tel));
+        // Turn 0 grows to the 131,072-token rung (enforcement 0). Every later enforcement is
+        // one the expert owner cannot meet: the card cannot fund the 262,144-token rung.
+        step.fail_expert_enforce_from = Some(1);
+        let (mut engine, mut s1) =
+            PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine");
+        let cancel = AtomicBool::new(false);
+
+        let prompt: Vec<u32> = (0..66_000).map(|i| (i % 7) + 1).collect();
+        engine
+            .reset_for_request(&mut s1, prompt.len() + 16, Some(4), true)
+            .expect("first turn");
+        engine.prefill(&mut s1, &prompt).expect("prefill");
+        let mut g1 = generation(2);
+        engine.decode(&mut s1, &mut g1).expect("decode");
+        engine
+            .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
+            .expect("park warm");
+        assert_eq!(engine.warm_idle.len(), 1);
+
+        // A second turn sizes for 66,560 cells beside the warm session and then asks for a
+        // 99,840-cell lease. The coordinator grants that target under the logical maximum, the
+        // card cannot fund its growth, and the turn's own cells fit the 131,072-token rung once
+        // the warm session gives its KV back.
+        let mut s2 = engine.new_session().expect("s2");
+        engine
+            .reset_for_request(&mut s2, 66_560, Some(4), true)
+            .expect("second turn sizing");
+        let credit_id = s2.slot.inner.borrow().credit_id;
+        engine
+            .ensure_progressive_lease_target(credit_id, 99_840, 66_560)
+            .expect("the turn's own cells after the warm session gives its KV back");
+
+        assert!(engine.warm_idle.is_empty());
+        let coord = engine.step.progressive_kv().expect("coordinator");
+        assert_eq!(coord.physical_tokens(), 131_072);
+        assert!(coord.outstanding_credits() <= 66_560);
+    }
+
+    /// With no session that can give its KV back, a turn whose own cells need the rung the card
+    /// cannot fund is refused as before.
+    #[test]
+    fn a_lease_target_the_card_cannot_fund_is_refused_when_nothing_can_be_reclaimed() {
+        let tel = Arc::new(SessionParkTelemetry::default());
+        tel.set_policy(crate::family::session_park::SessionParkPolicy {
+            mode: Some(SessionParkMode::Auto),
+            low_watermark_pct: 70,
+            high_watermark_pct: 85,
+            idle_timeout_ms: 20,
+        });
+        let mut step = fake_with_progressive_kv(262_144, false);
+        step.parking_armed = true;
+        step.anchoring_armed = true;
+        step.telemetry = Some(Arc::clone(&tel));
+        step.fail_expert_enforce_from = Some(1);
+        let (mut engine, mut s1) =
+            PooledSessions::new(step, DecodeSession::default(), 4, false).expect("engine");
+
+        let prompt: Vec<u32> = (0..66_000).map(|i| (i % 7) + 1).collect();
+        engine
+            .reset_for_request(&mut s1, prompt.len() + 16, Some(4), true)
+            .expect("first turn");
+        engine.prefill(&mut s1, &prompt).expect("prefill");
+        let mut g1 = generation(2);
+        engine.decode(&mut s1, &mut g1).expect("decode");
+
+        // The first session is still active, so nothing can be reclaimed: 90,000 cells of the
+        // second turn's own beside its 66,000 need the rung the card cannot fund.
+        let mut s2 = engine.new_session().expect("s2");
+        engine
+            .reset_for_request(&mut s2, 1_024, Some(4), true)
+            .expect("second turn sizing");
+        let credit_id = s2.slot.inner.borrow().credit_id;
+        let result = engine.ensure_progressive_lease_target(credit_id, 99_840, 90_000);
+        let Err(EngError::MemoryPlan(_)) = result else {
+            panic!("a memory-plan refusal, got {result:?}");
+        };
+        assert!(engine.warm_idle.is_empty());
+        assert!(engine.session_has_part(&s1));
     }
 
     /// How the fake host tier answers an anchor save.
