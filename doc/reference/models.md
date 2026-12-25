@@ -48,6 +48,8 @@ The request holds a `state` and a `questions` object. Each question has a `type`
 
 `--workers N` sets the number of CPU threads (default: one per core). The path is implemented and is not qualified. On a Jetson AGX Xavier with 8 threads, the three vendor text examples take 48 s, 139 s, and 133 s. Their choices equal the choices of the vendor tool.
 
+On a `native-cuda` Linux build, `--device cuda` or `FIFI_SENSENOVA_DECISION_CUDA=1` runs each question on one CUDA device. The switch is experimental and is off by default. A build without `native-cuda` refuses `--device cuda` and the value `1` of the switch. On the Jetson AGX Xavier, one binary answered the three vendor text examples in 14 s, 23 s, and 22 s on the device. The same binary took 53 s, 155 s, and 154 s on the CPU. The device answers agree with the CPU answers to within 5.2e-8.
+
 ## Tokenizer files
 
 - **Embedded GGUF tokenizers**: `raon1`, `sensenova`, `mellum2_1`, `gemma4`, and any GGUF engine entry whose `tokenizer_dir` is omitted. These read vocabulary and chat-template metadata directly from the `.gguf` header. NemoChonk is not in this set. Both its GGUF and consolidated checkpoint paths require the official Tekken v15 `tekken.json` asset, from `--tokenizer-dir` or the model directory. Both build the shared HF tokenizer adapter from it. For GGUF serving, the engine compares the embedded tokenizer metadata with the official tokens, merges, and special ids. It refuses a missing asset or any mismatch by field. The canonical Mistral v15 template is bundled in the engine in both cases. The GGUF header chat template and tokenizer metadata are never a separate tokenizer authority.
