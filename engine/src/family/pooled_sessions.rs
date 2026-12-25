@@ -1912,31 +1912,13 @@ impl<E: PartHost> PooledSessions<E> {
     ) -> Result<()> {
         self.sweep_dropped_progressive_credits();
         if min_cells < target_cells {
-            let saved_coordinator = self.step.progressive_kv().cloned();
-            if let Some(coord) = self.step.progressive_kv_mut() {
-                match coord.ensure_lease_target(credit_id, target_cells) {
-                    Ok(growth) => {
-                        match self
-                            .apply_progressive_growth_step_rolling_back(growth, saved_coordinator)
-                        {
-                            Ok(()) => return Ok(()),
-                            // The card cannot fund the growth the target needs. The coordinator
-                            // is back where it was, and the turn's own cells may still fit once
-                            // an idle or warm session gives its KV back, as they do when the
-                            // coordinator refuses the target.
-                            Err(EngError::MemoryPlan(_)) => {}
-                            Err(err) => return Err(err),
-                        }
-                    }
-                    Err(_) => {
-                        if let (Some(prev), Some(coord)) =
-                            (saved_coordinator, self.step.progressive_kv_mut())
-                        {
-                            *coord = prev;
-                        }
-                    }
-                }
+            if self.try_progressive_lease_target(credit_id, target_cells)? {
+                return Ok(());
             }
+            // TODO(lease-target-fallback-headroom): the turn then holds its own cells and not
+            // the half-again headroom of `grow_target`. While the pool cannot fund that much,
+            // every further token asks again, the growth step runs again, and its
+            // expert-budget enforcement reclaims routed experts before it refuses again.
             return self.run_progressive_with_reclaim(|coord| {
                 coord.ensure_lease_target(credit_id, min_cells)
             });
@@ -1944,6 +1926,46 @@ impl<E: PartHost> PooledSessions<E> {
         self.run_progressive_with_reclaim(|coord| {
             coord.ensure_lease_target(credit_id, target_cells)
         })
+    }
+
+    /// Asks the coordinator for the lease target `target_cells` of `credit_id` and applies the
+    /// growth it grants.
+    ///
+    /// Returns `true` with the lease at the target. Returns `false` after the coordinator
+    /// refuses the target or the growth step answers a memory plan. In both cases the
+    /// coordinator is back at its pre-operation snapshot. Any other failure goes to the caller.
+    fn try_progressive_lease_target(
+        &mut self,
+        credit_id: u64,
+        target_cells: usize,
+    ) -> Result<bool> {
+        let saved_coordinator = self.step.progressive_kv().cloned();
+        let growth = match self.step.progressive_kv_mut() {
+            Some(coord) => coord.ensure_lease_target(credit_id, target_cells),
+            None => return Ok(false),
+        };
+        match growth {
+            Ok(growth) => {
+                match self.apply_progressive_growth_step_rolling_back(growth, saved_coordinator) {
+                    Ok(()) => Ok(true),
+                    // Any memory-plan refusal of the growth step: the expert owner cannot meet the
+                    // budget of the next rung, or a later stage of the same step refuses. A later
+                    // stage may already have given idle KV back, which the restored snapshot still
+                    // counts as populated; that overstates what the device holds, so it can only
+                    // refuse earlier.
+                    Err(EngError::MemoryPlan(_)) => Ok(false),
+                    Err(err) => Err(err),
+                }
+            }
+            Err(_) => {
+                if let (Some(prev), Some(coord)) =
+                    (saved_coordinator, self.step.progressive_kv_mut())
+                {
+                    *coord = prev;
+                }
+                Ok(false)
+            }
+        }
     }
 
     fn advance_progressive_populated(&mut self, credit_id: u64, populated: usize) -> Result<()> {
