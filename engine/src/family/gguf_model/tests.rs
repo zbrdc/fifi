@@ -6,7 +6,7 @@ use crate::EngError;
 use crate::family::FamilySpec;
 use crate::weights::{GgufHeader, GgufType, sha256_hex};
 
-/// Data-section alignment of the fixture files; the header parser's default.
+/// The fixture files' data-section alignment is the header parser's default.
 const ALIGN: usize = 32;
 /// The four count keys the opener checks, in check order.
 const COUNT_KEYS: [&str; 4] = [
@@ -70,8 +70,8 @@ struct FileTensor {
 }
 
 impl FileTensor {
-    /// Zero payload sized for `dims` stored as `ty`; the division floors, so a
-    /// ragged row sizes short instead of panicking, like the header parser.
+    /// Zero payload sized for `dims` stored as `ty`. The division floors, so a ragged row sizes
+    /// short instead of panicking, like the header parser.
     fn new(name: &str, ty: GgufType, dims: Vec<u64>) -> Self {
         let elements = dims.iter().product::<u64>();
         let blocks = elements / ty.block_elems() * ty.block_bytes();

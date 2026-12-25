@@ -26,7 +26,7 @@ pub(crate) use worker::{AneTicket, AneWorker};
 /// Minimum ANE spatial dimension (`S >= 32`) required by Apple Neural Engine MIL compilation.
 pub(crate) const MIN_ANE_SPATIAL: usize = 32;
 
-/// Returns `true` when Apple Neural Engine private classes and required selectors are available.
+/// Returns `true` with Apple Neural Engine private classes and required selectors available.
 pub(crate) fn ane_available() -> bool {
     native::is_available()
 }

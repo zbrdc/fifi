@@ -6,17 +6,16 @@
 //! `HeadConfig` rejects zero classes, so one zero row is appended to `w2`,
 //! with one zero bias appended to `b2`, for a single unused class.
 //!
-//! The bridge converts inputs and weights to fp16 and executes fp16 operations.
-//! Its unit roundoff is 2^-11, approximately 4.9e-4. At the fixture's scale,
-//! the supplied tolerance rationale allows several such rounding units across
-//! the 2048-term dot products and the second layer. The 0.05 absolute threshold
-//! adds loose headroom; it is a fixture-scale sanity threshold, not a proven
-//! worst-case bound. Decision agreement additionally requires top-8 expert-set
-//! overlap of at least 7 per vector and a mean of at least 7.5 over 32 vectors.
+//! The bridge converts inputs and weights to fp16 and executes fp16 operations. Its unit roundoff
+//! is 2^-11, approximately 4.9e-4. At the fixture's scale, the supplied tolerance rationale allows
+//! several such rounding units across the 2048-term dot products and the second layer. The 0.05
+//! absolute threshold adds loose headroom. It is a fixture-scale sanity threshold, not a proven
+//! worst-case bound. Decision agreement additionally requires top-8 expert-set overlap of at least
+//! 7 per vector and a mean of at least 7.5 over 32 vectors.
 //!
-//! All 32 parity predictions warm each backend before 200 timed predictions.
-//! Construction is excluded. Sorted latency index `floor(N * q)` defines each
-//! reported percentile; timings include the public prediction call and readout.
+//! All 32 parity predictions warm each backend before 200 timed predictions. Construction is
+//! excluded. Sorted latency index `floor(N * q)` defines each reported percentile. Timings include
+//! the public prediction call and readout.
 //!
 //! `ane_head_dense_stage` prints all 255 selected hidden activations.
 //! Its CPU oracle rounds operands to fp16 and accumulates and evaluates SiLU

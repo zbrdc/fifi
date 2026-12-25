@@ -1,9 +1,9 @@
 use super::*;
 
 /// The thresholds of `rows_kernel_for` in `exl3.cu`: one row is the one-row body, 2 rows the
-/// `<2>` instantiation, 3 and 4 the `<4>` one (one masked row at 3), 5 to 8 the `<8>` one.
-/// Mutating a threshold fails here on the host; a device test compares the table with the native
-/// answer.
+/// `<2>` instantiation, 3 and 4 the `<4>` one (one masked row at 3). Rows 5 to 8 take the `<8>`
+/// one. Mutating a threshold fails here on the host. A device test compares the table with the
+/// native answer.
 #[test]
 fn the_row_counts_select_the_kernel_of_exl3_cu() {
     let table = [

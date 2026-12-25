@@ -1,7 +1,7 @@
 use super::*;
 
-/// Hand-computed golden rows: exps and sums small enough to verify by
-/// hand, checked against ln identities rather than restating the code.
+/// Hand-computed golden rows: exps and sums small enough to verify by hand, compared with ln
+/// identities rather than restating the code.
 #[test]
 fn golden_rows_match_hand_computed_probabilities() {
     // exps [1, 2, 1], sum 4: P(1) = 1/2, P(0) = 1/4.
@@ -80,9 +80,9 @@ fn word(bytes: &[u8], at: usize) -> [u8; 4] {
     bytes[at..at + 4].try_into().unwrap()
 }
 
-/// The record layout score.py reads: the header, then per position the true id, its
-/// log-probability, the argmax, the top ids in falling order with their log-probabilities, the
-/// divergence and the tail mass; a run against itself has no divergence.
+/// The record layout score.py reads: the header, then one record per position. A record holds the
+/// true id, its log-probability, the argmax, the top ids in falling order with their
+/// log-probabilities, the divergence and the tail mass. A run against itself has no divergence.
 #[test]
 fn a_sidecar_holds_the_records_score_py_reads() {
     let (rows, ids) = (logit_rows(3, 300, 1), [7u32, 0, 299]);

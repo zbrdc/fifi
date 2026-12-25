@@ -1,8 +1,8 @@
 //! Muse Glimmer 1.5 metadata and the shared execution recipe builder for CUDA and Metal.
 //!
-//! One authoritative GGUF-header parser feeds both `LoopStep` (CUDA) and future Metal serving, so
-//! the geometry, attention topology (mixed Full-NoPE and SWA RoPE), sliding-window rings, gated
-//! attention, sandwich post-norms and logit softcap/scale are parsed once with zero duplication.
+//! One authoritative GGUF-header parser feeds both `LoopStep` (CUDA) and future Metal serving.
+//! Thus it parses the geometry, attention topology (mixed Full-NoPE and SWA RoPE), sliding-window
+//! rings, gated attention, sandwich post-norms and logit softcap/scale once with zero duplication.
 
 #[cfg_attr(
     not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),

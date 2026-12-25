@@ -1,12 +1,12 @@
 //! The normalized structural facts a KV numerical qualification receipt is scoped to.
 //!
-//! Derived from the existing authoritative descriptors — [`FamilySpec`] and [`LoopShape`] — plus
-//! the checkpoint's own `general.architecture`; never a second model descriptor and never a
-//! family-name dispatch table. A key answers one question: may this receipt be compared against
-//! this loaded model at all?
+//! A key derives from the existing authoritative descriptors — [`FamilySpec`]
+//! and [`LoopShape`] — plus the checkpoint's own `general.architecture`. A key is never a
+//! second model descriptor and never a family-name dispatch table. A key answers one
+//! question: may this receipt be compared against this loaded model at all?
 //!
 //! Structural equality is **not** numerical qualification equivalence. A key carries no quality
-//! claim; [`super::policy::KvQualificationScope`] owns the numerical evidence, and the existing
+//! claim. [`super::policy::KvQualificationScope`] owns the numerical evidence, and the existing
 //! compatibility contracts keep owning weight quantization, the context envelope, attention
 //! topology and cached-state identity. An equal key is a precondition for reusing a receipt, never
 //! a sufficient proof of qualification.
@@ -73,10 +73,10 @@ fn nonzero(what: &str, value: u32) -> Result<u32, EngError> {
 impl KvStructuralKey {
     /// The key of a model described by a [`FamilySpec`], under the checkpoint's own architecture.
     ///
-    /// The full-attention geometry is resolved through [`FamilySpec::full_head_dim`] and
-    /// [`FamilySpec::full_heads_kv`], the single resolver of the zero-selects-the-base rule, so a
-    /// spec that inherits and a spec that states the same values explicitly normalize to one key.
-    /// A zero that survives the resolver is malformed, not an absent geometry.
+    /// This function resolves the full-attention geometry through [`FamilySpec::full_head_dim`]
+    /// and [`FamilySpec::full_heads_kv`], the single resolver of the zero-selects-the-base rule.
+    /// Thus a spec that inherits and a spec that states the same values explicitly normalize to one
+    /// key. A zero that survives the resolver is malformed, not an absent geometry.
     pub(crate) fn from_family_spec(
         spec: &FamilySpec,
         architecture: &str,
@@ -144,9 +144,9 @@ impl KvStructuralKey {
 
     /// The key of a model described by a [`LoopShape`], under the checkpoint's own architecture.
     ///
-    /// A loop shape states one attention geometry and one dense feed-forward width, and has no
-    /// separate full-attention geometry to inherit or declare: `full_attention` is `None` rather
-    /// than a copy of the base values, and no routed-expert field is invented for it.
+    /// A loop shape states one attention geometry and one dense feed-forward width. The shape has
+    /// no separate full-attention geometry to inherit or declare: `full_attention` is `None` rather
+    /// than a copy of the base values. No routed-expert field is invented for the shape.
     pub(crate) fn from_loop_shape(
         shape: &LoopShape,
         architecture: &str,

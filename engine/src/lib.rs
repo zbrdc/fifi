@@ -47,18 +47,16 @@ pub(crate) fn native_test_lock() -> std::sync::MutexGuard<'static, ()> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngError {
     Checkpoint(String),
-    /// Invalid model output fails one job; native backend/status failures remain terminal.
+    /// Invalid model output fails one job. Native backend/status failures remain terminal.
     ModelOutput(String),
     BadRequest(String),
     MemoryPlan(String),
     ContextLimit(String),
-    /// The request's prompt exceeds the token ceiling the engine can honor
-    /// right now: `limit_tokens` is the largest prompt admissible at this
-    /// instant, after eviction — the effective pool-derived ceiling, at most
-    /// the configured context limit. `prompt_tokens` is the request's total
-    /// prompt. The invariant is `prompt_tokens > limit_tokens`. The Anthropic
-    /// surface reports it in the exact over-length form Claude Code matches
-    /// to auto-compact.
+    /// The request's prompt exceeds the token ceiling the engine can honor right now. That ceiling
+    /// is `limit_tokens`, the largest prompt admissible at this instant, after eviction — the
+    /// effective pool-derived ceiling, at most the configured context limit. `prompt_tokens` is the
+    /// request's total prompt. The invariant is `prompt_tokens > limit_tokens`. The Anthropic
+    /// surface reports it in the exact over-length form Claude Code matches to auto-compact.
     PromptTooLong {
         prompt_tokens: u64,
         limit_tokens: u64,
@@ -70,10 +68,9 @@ pub enum EngError {
 }
 
 impl EngError {
-    /// The stable machine code of this failure. The server's HTTP error
-    /// codes for engine failures are these strings (`server::error`
-    /// delegates here), and structured load diagnostics carry the same
-    /// code, so a client sees one vocabulary on every surface.
+    /// The stable machine code of this failure. The server's HTTP error codes for engine failures
+    /// are these strings (`server::error` delegates here), and structured load diagnostics carry
+    /// the same code. Thus a client sees one vocabulary on every surface.
     pub fn code(&self) -> &'static str {
         match self {
             EngError::BadRequest(_) => "bad_request",
@@ -111,9 +108,9 @@ impl EngError {
     }
 }
 
-/// Allocates `total` zeroed host bytes via OS `alloc_zeroed` so large buffers skip eager
-/// user-space zero-fill before callers overwrite them, while keeping untouched pages unfaulted on
-/// early failure or cancellation and failing cleanly with [`EngError::MemoryPlan`] instead of
+/// Allocates `total` zeroed host bytes via OS `alloc_zeroed`, so large buffers skip eager
+/// user-space zero-fill before callers overwrite them. The function keeps untouched pages unfaulted
+/// on early failure or cancellation, and fails cleanly with [`EngError::MemoryPlan`] instead of
 /// aborting on overflow or OOM.
 pub(crate) fn alloc_zeroed_bytes(label: &str, total: usize) -> Result<Vec<u8>, EngError> {
     if total == 0 {

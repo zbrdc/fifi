@@ -4,15 +4,15 @@
 //! geometry, per-visit [`attend::Dims`] (mixed Full-NoPE and SWA RoPE), per-visit
 //! [`SlidingWindow`] rings, and the canonical [`PositionEncoding`].
 //!
-//! Verified against `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (llama.cpp PR #27149 export):
+//! Checked against `Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` (llama.cpp PR #27149 export):
 //! - Dense SwiGLU text model (52 blocks, hidden 6656, ffn 19968, 32 Q / 2 KV heads, head_dim 128).
-//! - Alternating `[sliding, sliding, sliding, full]` attention (`sliding_window == 2048`):
-//!   sliding layers apply RoPE (`rope.freq_base_swa`), full layers are NoPE (`rot_dims == 0`).
+//! - Alternating `[sliding, sliding, sliding, full]` attention (`sliding_window == 2048`): sliding
+//!   layers apply RoPE (`rope.freq_base_swa`), full layers are NoPE (`rot_dims == 0`).
 //! - Every block carries `attn_gate.weight`, `attn_q_norm.weight`, `attn_k_norm.weight`,
 //!   `post_attention_norm.weight`, and `post_ffw_norm.weight`.
 //! - The exporter folds `qk_scale_factor` (3.87) into `attn_q_norm.weight` (constant 3.87 vs.
-//!   1.0 in `attn_k_norm.weight`) and emits plain RMSNorm weights (not `1 + w`), so attention
-//!   uses the standard `1 / sqrt(head_dim)` scale.
+//!   1.0 in `attn_k_norm.weight`) and emits plain RMSNorm weights (not `1 + w`), so attention uses
+//!   the standard `1 / sqrt(head_dim)` scale.
 
 #![cfg_attr(
     not(any(
@@ -360,9 +360,9 @@ mod native_recipe {
     use crate::family::step::attend;
 
     impl MuseGlimmerGgufSpec {
-        /// Per-slot attention dimensions: sliding layers apply RoPE (`freq_base_swa`); full layers
-        /// are NoPE (`rot_dims == 0`). Uses `1 / sqrt(head_dim)` because the GGUF exporter folds
-        /// `qk_scale_factor` into `attn_q_norm.weight`.
+        /// Per-slot attention dimensions: sliding layers apply RoPE (`freq_base_swa`). Full layers
+        /// are NoPE (`rot_dims == 0`). Uses `1 / sqrt(head_dim)`. The reason is that the GGUF
+        /// exporter folds `qk_scale_factor` into `attn_q_norm.weight`.
         pub(crate) fn slot_dims(&self, row_splits: usize) -> Vec<attend::Dims> {
             let scale = (self.head_dim as f32).sqrt().recip();
             self.is_swa
@@ -452,7 +452,7 @@ mod native_recipe {
 }
 
 /// The shared step's dormant-KV plan for a Muse Glimmer GGUF specification with per-slot sliding
-/// windows and caller-selected `q8_kv`. The family owns this builder; the shared step keeps the
+/// windows and caller-selected `q8_kv`. The family owns this builder. The shared step keeps the
 /// generic parts it calls.
 #[cfg(feature = "native-cuda")]
 impl crate::family::step::dormant_exec::StepPlanSpec {

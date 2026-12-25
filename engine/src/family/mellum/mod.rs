@@ -22,7 +22,7 @@ pub(crate) const FAMILY: &str = "mellum2_1";
 )]
 pub(crate) const ARCH: &str = "mellum";
 
-/// Default context limit when serving Mellum 2.1 via native Metal without an explicit config value.
+/// Default context limit for serving Mellum 2.1 via native Metal without an explicit config value.
 pub(crate) const DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 
 /// Maximum context limit qualified for default-on Mellum 2.1 native Metal serving on M4 Max.
@@ -68,8 +68,8 @@ impl MellumMetalSelection {
 /// - Non-Metal builds are always refused regardless of `FIFI_MELLUM_METAL`.
 /// - `FIFI_MELLUM_METAL=1`: explicit opt-in on any Apple Silicon `native-metal` build/context.
 /// - `FIFI_MELLUM_METAL=0`: explicit rollback/disable on all hardware and contexts.
-/// - Unset/empty: promote to native Metal automatically when `effective_context_limit <= 32_768`
-///   and the host matches the qualified Apple M4 Max profile (`>= 28 GiB` working set).
+/// - Unset/empty: promote to native Metal automatically for `effective_context_limit <= 32_768`
+///   and a host that matches the qualified Apple M4 Max profile (`>= 28 GiB` working set).
 pub(crate) fn resolve_mellum_metal_selection(
     native_metal: bool,
     env_flag: Option<&str>,
@@ -123,8 +123,9 @@ pub(crate) fn check_mellum_selection(
     }
 }
 
-/// Validates that Mellum 2.1 native Metal serving is available on this build and either opted in
-/// via `FIFI_MELLUM_METAL=1` or automatically promoted on the qualified M4 Max profile (`<= 32K`).
+/// Validates that Mellum 2.1 native Metal serving is available on this build. The function also
+/// validates an opt-in via `FIFI_MELLUM_METAL=1` or an automatic promotion on the qualified M4 Max
+/// profile (`<= 32K`).
 pub(crate) fn check_mellum_backend(
     context_limit: Option<u32>,
 ) -> Result<MellumMetalSelection, EngError> {

@@ -28,8 +28,8 @@
 //!   - `vmm_backed_bytes` & `estimated_vmm_stranded_bytes`: per-region VMM granularity rounding
 //!     over `independent_vmm_regions`, leaving fixed conventional allocations unrounded.
 //!   - `physically_backed_bytes`: `vmm_backed_bytes` plus unrounded fixed conventional allocations.
-//!   - `occupied_bytes`: strictly `0` when `live_tokens == 0`; scales active rows (including QSA
-//!     `ratio` pooling) and active sink occupancy (`live_tokens.min(sink_tokens)`).
+//!   - `occupied_bytes`: strictly `0` for `live_tokens == 0`. The field scales active rows
+//!     (including QSA `ratio` pooling) and active sink occupancy `live_tokens.min(sink_tokens)`.
 
 use sha2::{Digest, Sha256};
 
@@ -74,9 +74,10 @@ fn u64_to_usize(v: u64) -> Result<usize, EngError> {
 pub(crate) enum KvBlockKind {
     /// Standard or asymmetric dual-plane attention K/V block (global, sliding-window, or relative).
     AttentionKv,
-    /// Single-plane compressed latent state for Multi-Head Latent Attention (MLA; `v_plane = None`).
+    /// Single-plane compressed latent state for Multi-Head Latent Attention
+    /// (MLA, `v_plane = None`).
     MlaLatent,
-    /// Single-plane sparse attention index keys (QSA `IndexKeys`; `v_plane = None`), storing one
+    /// Single-plane sparse attention index keys (QSA `IndexKeys`, `v_plane = None`), storing one
     /// pooled index row per `ratio` logical tokens (`ratio >= 1`).
     QsaIndex { ratio: u32 },
 }
@@ -271,7 +272,7 @@ impl KvReprProvenance {
         }
     }
 
-    /// Derives combined provenance for a K/V pair (`CanonicalExact` only when both planes are exact).
+    /// Derives combined provenance for a K/V pair (`CanonicalExact` only for two exact planes).
     pub(crate) const fn from_pair(pair: KvPlanePair) -> Self {
         match (Self::from_format(pair.k), Self::from_format(pair.v)) {
             (Self::CanonicalExact, Self::CanonicalExact) => Self::CanonicalExact,
@@ -546,7 +547,7 @@ impl KvSinkSidecarLayout {
         }))
     }
 
-    /// Occupied sink sidecar bytes for `live_tokens` active positions (`0` when `live_tokens == 0`,
+    /// Occupied sink sidecar bytes for `live_tokens` active positions (`0` for `live_tokens == 0`,
     /// scaling linearly up to `sink_tokens`).
     pub(crate) fn occupied_bytes(
         &self,
@@ -597,8 +598,8 @@ pub(crate) struct KvStorageFootprintReport {
     pub(crate) estimated_vmm_stranded_bytes: usize,
     /// Estimated total physical backing (`vmm_backed_bytes` + unrounded fixed conventional buffers).
     pub(crate) physically_backed_bytes: usize,
-    /// Occupied bytes for `live_tokens` active positions (`0` when `live_tokens == 0`, honoring
-    /// QSA `ratio` row pooling and active sink occupancy `live_tokens.min(sink_tokens)`).
+    /// Occupied bytes for `live_tokens` active positions (`0` for `live_tokens == 0`, honoring QSA
+    /// `ratio` row pooling and active sink occupancy `live_tokens.min(sink_tokens)`).
     pub(crate) occupied_bytes: usize,
     /// Transient workspace bytes estimated for conversion or split-KV scratch.
     pub(crate) workspace_bytes: usize,
@@ -640,7 +641,7 @@ pub(crate) struct KvBlockReprDesc {
 }
 
 impl KvBlockReprDesc {
-    /// Derives a checked dual-plane K/V physical block layout descriptor from authoritative
+    /// Derives a validated dual-plane K/V physical block layout descriptor from authoritative
     /// [`KvPlanePair`] semantics.
     pub(crate) fn derive(
         pair: KvPlanePair,
@@ -686,7 +687,7 @@ impl KvBlockReprDesc {
         })
     }
 
-    /// Derives a checked single-plane MLA compressed latent block descriptor (`v_format = None`,
+    /// Derives a validated single-plane MLA compressed latent block descriptor (`v_format = None`,
     /// `v_plane = None`).
     pub(crate) fn derive_mla_latent(
         format: KvFormat,
@@ -732,7 +733,7 @@ impl KvBlockReprDesc {
         })
     }
 
-    /// Derives a checked single-plane QSA sparse index key block descriptor (`v_format = None`,
+    /// Derives a validated single-plane QSA sparse index key block descriptor (`v_format = None`,
     /// `v_plane = None`) with explicit pooling `ratio >= 1` (`live_tokens.div_ceil(ratio)` rows).
     pub(crate) fn derive_qsa_index(
         format: KvFormat,
@@ -833,7 +834,7 @@ impl KvBlockReprDesc {
         self
     }
 
-    /// True when policy permits transactional representation conversion (`!precision_pinned`).
+    /// True for policies that permit transactional representation conversion (`!precision_pinned`).
     pub(crate) const fn is_convertible(&self) -> bool {
         !self.precision_pinned
     }
@@ -848,7 +849,7 @@ impl KvBlockReprDesc {
         u32::try_from(self.plane_align).unwrap_or(u32::MAX)
     }
 
-    /// Effective stored rows for `live_tokens` (`0` when `live_tokens == 0`; `div_ceil(ratio)`
+    /// Effective stored rows for `live_tokens` (`0` for `live_tokens == 0` and `div_ceil(ratio)`
     /// for `QsaIndex { ratio }`).
     pub(crate) const fn effective_live_rows(&self, live_tokens: usize) -> usize {
         if live_tokens == 0 {
@@ -861,8 +862,9 @@ impl KvBlockReprDesc {
     }
 
     /// Flat deterministic list of non-empty sub-planes for one attention visit within a logical
-    /// block (1 sub-plane for MLA F16, 2 for standard F16 or QSA Int8G32, 4 for standard Int8G32,
-    /// up to 6–8 for split-plane Int6/Int5/NVFP4 dual-plane K/V).
+    /// block. The list has 1 sub-plane for MLA F16, 2 for standard F16 or QSA Int8G32, and 4 for
+    /// standard Int8G32. The list has up to 6–8 sub-planes for split-plane Int6/Int5/NVFP4
+    /// dual-plane K/V.
     pub(crate) fn subplanes_per_visit(&self) -> Vec<KvBlockSubplane> {
         let mut out = Vec::with_capacity(8);
         let align = self.gpu_align_bytes();
@@ -920,7 +922,7 @@ impl KvBlockReprDesc {
     }
 
     /// Metadata bytes per logical block across all `attend_slots` (scales + zero-points +
-    /// block-amortized global scales; disjoint from block-table entries and sink sidecars).
+    /// block-amortized global scales, disjoint from block-table entries and sink sidecars).
     pub(crate) fn metadata_bytes_per_block(&self) -> Result<usize, EngError> {
         let v_meta = self.v_plane.map_or(0, |v| v.metadata_bytes);
         let per_visit = checked_add(self.k_plane.metadata_bytes, v_meta)?;
@@ -941,7 +943,7 @@ impl KvBlockReprDesc {
         checked_mul(per_visit, self.attend_slots)
     }
 
-    /// Total aligned bytes of the optional per-sequence sink sidecar (`0` if `KvSinkPolicy::None`).
+    /// Total aligned bytes of the optional per-sequence sink sidecar: `0` for `KvSinkPolicy::None`.
     pub(crate) fn sink_sidecar_bytes(&self) -> usize {
         self.sink_sidecar
             .map_or(0, |sidecar| sidecar.total_aligned_bytes)
@@ -1104,8 +1106,8 @@ impl KvBlockReprDesc {
     }
 
     /// Computes a planning estimate using the live runtime granularity queried by Group C's C1
-    /// [`VmmDeviceCapabilities`] substrate (`cuMemGetAllocationGranularity`). Fails closed when
-    /// VMM is unsupported or reports an invalid granularity.
+    /// [`VmmDeviceCapabilities`] substrate (`cuMemGetAllocationGranularity`). Fails closed for
+    /// unsupported VMM or an invalid granularity.
     pub(crate) fn footprint_report_for_vmm(
         &self,
         allocated_blocks: usize,
@@ -1207,7 +1209,7 @@ impl KvBlockReprDesc {
         out
     }
 
-    /// Computes the legacy `"fifi-kv-block-repr-v1"` digest when and only when this descriptor
+    /// Computes the legacy `"fifi-kv-block-repr-v1"` digest in exactly one case: this descriptor
     /// maps unambiguously to the Slice 1–2 dual-plane `AttentionKv` block-slab layout.
     pub(crate) fn legacy_v1_repr_digest(&self) -> Option<[u8; 32]> {
         let pair = self.plane_pair()?;
@@ -1239,7 +1241,7 @@ impl KvBlockReprDesc {
         Some(h.finalize().into())
     }
 
-    /// Verifies a persisted `(version, digest)` record against this descriptor, migrating
+    /// Validates a persisted `(version, digest)` record against this descriptor, migrating
     /// unambiguous `V1` records explicitly and failing closed on mismatch or unsupported layout.
     pub(crate) fn verify_persisted_repr_digest(
         &self,

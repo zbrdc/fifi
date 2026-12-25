@@ -159,7 +159,7 @@ impl Role {
     }
 
     /// The role decides the path, not the file type, so a Q8_0 file and a Q4_K file of the same
-    /// family yield the same inventory; the file type is checked against `allowed_types`.
+    /// family yield the same inventory. The file type is checked against `allowed_types`.
     fn path(self) -> TensorPath {
         if matches!(
             self,
@@ -201,7 +201,7 @@ impl Role {
         }
     }
 
-    /// Dims in GGUF order: `dims[0]` is the row length; the other dims count the rows.
+    /// Dims in GGUF order: `dims[0]` is the row length. The other dims count the rows.
     fn dims(self, spec: &FamilySpec) -> Result<Vec<u64>, EngError> {
         let hidden = u64::from(spec.hidden);
         let vocab = u64::from(spec.vocab);

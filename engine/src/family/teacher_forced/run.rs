@@ -76,10 +76,11 @@ pub(crate) struct Run {
     out: PathBuf,
     reference: Option<PathBuf>,
     write_rows: bool,
-    /// Optional BOS token id prepended at position 0 of each window when the window does not
-    /// already begin with it (for architectures with `tokenizer.ggml.add_bos_token = true`).
+    /// Optional BOS token id prepended at position 0 of each window that does not already start
+    /// with it (for architectures with `tokenizer.ggml.add_bos_token = true`).
     bos: Option<u32>,
-    /// The prompt depths of a timing run (`KVQ_TIMING`, comma separated); empty for a scoring run.
+    /// The prompt depths of a timing run (`KVQ_TIMING`, comma separated). The field is empty for a
+    /// scoring run.
     timing: Vec<usize>,
 }
 
@@ -155,7 +156,7 @@ impl Run {
         })
     }
 
-    /// The BOS token id prepended at position 0 of each window, when enabled.
+    /// For a run with BOS enabled, the BOS token id prepended at position 0 of each window.
     #[cfg_attr(not(all(test, feature = "native-cuda")), allow(dead_code))]
     pub(crate) fn bos(&self) -> Option<u32> {
         self.bos
@@ -191,7 +192,7 @@ impl Run {
         self.out.join(format!("w{w:02}.rows"))
     }
 
-    /// The windows of the range whose sidecar (and LLR1 rows when `KVQ_WRITE_ROWS=1`) is not
+    /// The windows of the range whose sidecar (and LLR1 rows for `KVQ_WRITE_ROWS=1`) is not
     /// complete yet.
     pub(crate) fn pending(&self) -> Vec<(usize, Window)> {
         (self.range.0..self.range.1)
@@ -211,8 +212,8 @@ impl Run {
             .collect()
     }
 
-    /// The scoring of window `w`, against the reference run's sidecar of the window when the
-    /// run names one.
+    /// The scoring of window `w`, against the reference run's sidecar of the window, for a run with
+    /// a named reference.
     pub(crate) fn start(&self, w: usize) -> Result<Sidecar, EngError> {
         let (_, score_lo, hi) = self.windows[w];
         let reference = self
@@ -235,8 +236,8 @@ impl Run {
 }
 
 /// Scores the pending windows of `run` on `stepper`: a reset, the window's unscored tokens fed in
-/// prompt chunks of `chunk` rows, then one forced token per scored position, each logits row
-/// narrowed to the first `vocab` ids. A run with `KVQ_TIMING` set times the stepper instead.
+/// prompt chunks of `chunk` rows, then one forced token per scored position. The function narrows
+/// each logits row to the first `vocab` ids. A run with `KVQ_TIMING` set times the stepper instead.
 pub(crate) fn score_windows(
     stepper: &mut impl TokenStepper,
     run: &Run,
@@ -281,9 +282,10 @@ pub(crate) fn score_windows(
 /// Forced one-token steps timed after each prompt of a timing run.
 const TIMED_STEPS: usize = 64;
 
-/// Times `stepper` at each prompt depth of the run, twice (the first pass pays one-time setup):
-/// the prompt fed in chunks of `chunk` rows up to the first logits row, which is the time to the
-/// first token, then [`TIMED_STEPS`] forced one-token steps, each with its logits row read back.
+/// Times `stepper` at each prompt depth of the run, twice (the first pass pays one-time setup). The
+/// function feeds the prompt in chunks of `chunk` rows up to the first logits row. This interval is
+/// the time to the first token. Then follow [`TIMED_STEPS`] forced one-token steps, each with its
+/// logits row read back.
 fn time_depths(stepper: &mut impl TokenStepper, run: &Run, chunk: usize) -> Result<(), EngError> {
     for &depth in &run.timing {
         if depth < 2 || depth + TIMED_STEPS > run.ids.len() || depth + TIMED_STEPS > run.context {

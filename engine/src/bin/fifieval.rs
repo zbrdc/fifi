@@ -1,27 +1,27 @@
 //! `fifieval`: shared model-quality evaluation.
 //!
-//! The commands are thin wrappers over `fifi::eval`; every measurement goes through the
-//! engine's production `POST /v1/score` path, so admission, session accounting, cancellation
-//! and the device-resident compact row reduction are the serving ones, not a second evaluator.
+//! The commands are thin wrappers over `fifi::eval`. Every measurement goes through the engine's
+//! production `POST /v1/score` path. Thus admission, session accounting, cancellation and the
+//! device-resident compact row reduction are the serving ones, not a second evaluator.
 //!
-//!   fifieval selftest
-//!   fifieval corpus verify DIR [--json]
-//!   fifieval corpus decontaminate TARGET_DIR --against DIR [--width N] [--threshold T]
-//!   fifieval run --base-url URL --model NAME --corpus DIR --out DIR [options]
-//!   fifieval compare REF_DIR CAND_DIR --out FILE --mode same-model|same-representation|cross-precision|cross-model
-//!                    [--margin X] [--alpha A] [--exact-parity] [--max-abs-delta TOL]
-//!                          [--draws N] [--seed N] [--metric bpb] [--margin X] [--alpha A]
-//!   fifieval scorecard RUN_DIR... --out FILE [--markdown FILE]
-//!   fifieval pareto POINTS_JSON --out FILE
-//!   fifieval pareto --from-runs RUN_DIR... --out FILE
-//!   fifieval hash FILE...
+//! - fifieval selftest
+//! - fifieval corpus verify DIR [--json]
+//! - fifieval corpus decontaminate TARGET_DIR --against DIR [--width N] [--threshold T]
+//! - fifieval run --base-url URL --model NAME --corpus DIR --out DIR [options]
+//! - fifieval compare REF_DIR CAND_DIR --out FILE --mode
+//!   same-model|same-representation|cross-precision|cross-model [--margin X] [--alpha A]
+//!   [--exact-parity] [--max-abs-delta TOL] [--draws N] [--seed N] [--metric bpb] [--margin X]
+//!   [--alpha A]
+//! - fifieval scorecard RUN_DIR... --out FILE [--markdown FILE]
+//! - fifieval pareto POINTS_JSON --out FILE
+//! - fifieval pareto --from-runs RUN_DIR... --out FILE
+//! - fifieval hash FILE...
 //!
-//! `run` writes `run.json` (provenance), `documents.jsonl` (per-document measures),
-//! `summary.json` (equal-weight domain and corpus summary), `performance.json` (wall time,
-//! throughput, request latencies and optional `--gpu-telemetry` GPU-only energy/VRAM) and
-//! `transport.json`. `compare` requires identical corpus id, version, document digest, split,
-//! representation and denominator, and exits nonzero when the requested non-inferiority gate
-//! fails.
+//! `run` writes `run.json` (provenance), `documents.jsonl` (per-document measures), `summary.json`
+//! (equal-weight domain and corpus summary), `performance.json` (wall time, throughput, request
+//! latencies and optional `--gpu-telemetry` GPU-only energy/VRAM) and `transport.json`. `compare`
+//! requires identical corpus id, version, document digest, split, representation and denominator,
+//! and exits nonzero on a failure of the requested non-inferiority gate.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write as _};
@@ -1161,7 +1161,7 @@ struct ScoredDocument {
 }
 
 /// RAII GPU-only power & memory sampler backed by a single `nvidia-smi --loop-ms` child process.
-/// Blocking pipe reads avoid busy-waiting; `Drop` kills and reaps the child on error or cancel.
+/// Blocking pipe reads avoid busy-waiting. `Drop` kills and reaps the child on error or cancel.
 struct GpuTelemetrySampler {
     child: Option<Child>,
     reader: Option<std::thread::JoinHandle<()>>,

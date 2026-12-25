@@ -1,6 +1,6 @@
-//! Test seam: a mount table installed for the current thread, so a test can
-//! make any directory look like an nfs4 mount without an NFS mount on the
-//! host. Production reads `/proc/self/mountinfo` and never reaches this.
+//! Test seam: a mount table installed for the current thread. Thus a test can make any directory
+//! look like an nfs4 mount without an NFS mount on the host. Production reads
+//! `/proc/self/mountinfo` and never reaches this.
 
 use std::{cell::RefCell, path::Path};
 
@@ -8,8 +8,8 @@ thread_local! {
     static TABLES: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The next fixture table, if one is installed: each read takes the next
-/// table of the sequence, and the last one repeats.
+/// The next fixture table of an installed sequence: each read takes the next table of the sequence,
+/// and the last one repeats.
 pub(super) fn installed() -> Option<Vec<u8>> {
     TABLES.with(|tables| {
         let mut tables = tables.borrow_mut();
@@ -29,8 +29,8 @@ impl Drop for Reset {
     }
 }
 
-/// Runs `run` with `table` as the mount table of this thread, restoring the
-/// real one afterwards even when `run` panics.
+/// Runs `run` with `table` as the mount table of this thread, restoring the real one afterwards,
+/// even after a panic in `run`.
 pub(crate) fn with_table<R>(table: &[u8], run: impl FnOnce() -> R) -> R {
     with_tables(&[table], run)
 }

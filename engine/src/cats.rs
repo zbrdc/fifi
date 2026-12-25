@@ -1,8 +1,8 @@
 //! Cats for an operator's terminal, and for nowhere else.
 //!
-//! No response body, header or event carries a cat. A captured standard error
-//! never carries one either: a worker's last stderr line is quoted into
-//! responses as the cause of a failure, so only a terminal gets a cat.
+//! No response body, header or event carries a cat. A captured standard error never carries one
+//! either: a worker's last stderr line is quoted into responses as the cause of a failure.
+//! Thus only a terminal gets a cat.
 
 /// One-line cats. A clock reading picks one.
 const CATS: [&str; 6] = [

@@ -7,8 +7,8 @@ use crate::weights::GgufType;
 /// Two layers (DeltaNet, then Full), all dims valid for the CUDA tile rules.
 ///
 /// Some dims coincide: `moe_inter` and the kv width (`heads_kv * head_dim`) are both 256,
-/// `shared_inter` and the query width (`heads_q * head_dim`) are both 768, `key_dim` and
-/// `value_head_dim` are both 160, and `key_heads` and `heads_kv` are both 2. A test that must
+/// and `shared_inter` and the query width (`heads_q * head_dim`) are both 768. `key_dim`
+/// and `value_head_dim` are both 160, and `key_heads` and `heads_kv` are both 2. A test that must
 /// tell two of these apart needs its own spec.
 pub(in crate::family::gguf_model) const TWO_LAYER_SPEC: FamilySpec = FamilySpec {
     name: "two-layer-test",

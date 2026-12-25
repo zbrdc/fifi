@@ -2,16 +2,17 @@
 //! extending `family::kv_format` (never a separate parallel precision controller).
 //!
 //! Enforces:
-//! - Objective-based presets (`MaxQuality`, `Quality`, `Balanced`, `Performance`, `Capacity`)
-//!   that resolve dynamically via backend/hardware capability descriptors rather than hardcoding
-//!   a single mandatory bit width.
-//! - Strict user pinning precedence: an explicitly pinned format or `allow_lossy_conversion=false`
-//!   request is never silently downgraded when physical VRAM is tight; admission fails with an
-//!   actionable explanation instead.
-//! - Qualification boundaries: automatic preset selection chooses only `Reference` or
-//!   `QualifiedAutomatic` candidates; `QualifiedOptIn` and `Experimental` require explicit user
-//!   opt-in.
-//! - Machine-readable fallback reasons for capability reporting and bounded tracing (`FIFI_TRACE`).
+//! - Objective-based presets (`MaxQuality`, `Quality`, `Balanced`, `Performance`,
+//!   `Capacity`) that resolve dynamically via backend/hardware capability
+//!   descriptors rather than hardcoding a single mandatory bit width.
+//! - Strict user pinning precedence: an explicitly pinned format
+//!   or `allow_lossy_conversion=false` request is never silently downgraded under
+//!   tight physical VRAM. Admission fails with an actionable explanation instead.
+//! - Qualification boundaries: automatic preset selection chooses only `Reference`
+//!   or `QualifiedAutomatic` candidates. `QualifiedOptIn` and `Experimental`
+//!   require explicit user opt-in.
+//! - Machine-readable fallback reasons for capability reporting and bounded
+//!   tracing (`FIFI_TRACE`).
 
 use std::borrow::Cow;
 
@@ -80,9 +81,10 @@ pub(crate) enum KvQualificationScope {
     Reference,
     /// Independently and combined-stack qualified for automatic selection on this target.
     QualifiedAutomatic,
-    /// Qualified for explicit operator/user selection; not selected automatically by presets.
+    /// Qualified for explicit operator/user selection. Presets do not select this
+    /// scope automatically.
     QualifiedOptIn,
-    /// Experimental packed/research path; requires explicit opt-in flag and direct selection.
+    /// Experimental packed/research path. Requires explicit opt-in flag and direct selection.
     Experimental,
     /// Not supported on this hardware/geometry/backend combination.
     Unsupported,
@@ -104,8 +106,8 @@ impl KvQualificationScope {
     }
 }
 
-/// Discoverable, machine-readable reason whenever execution selects a fallback format or rejects
-/// a higher-preference candidate.
+/// Discoverable, machine-readable reason for each case in which execution selects a fallback format
+/// or rejects a higher-preference candidate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(crate) enum KvFallbackReason {
     #[default]
@@ -144,7 +146,7 @@ pub(crate) struct KvCandidateCapability {
     pub(crate) pair: KvPlanePair,
     pub(crate) caps: KvCapabilityTriad,
     pub(crate) qualification: KvQualificationScope,
-    /// Bytes per context position across all attention visits (used for admission checks).
+    /// Bytes per context position across all attention visits (used for admission validation).
     pub(crate) bytes_per_position: u64,
     /// Relative decode speed rank (`0` = fastest measured on this hardware/geometry).
     pub(crate) perf_rank: u8,
@@ -172,11 +174,11 @@ pub(crate) struct KvPrecisionPolicy {
     pub(crate) explicit: Option<KvPlanePair>,
     /// Optional allowlist of permitted plane pairs (empty = all backend candidates permitted).
     pub(crate) allowed_formats: Vec<KvPlanePair>,
-    /// When `true`, explicit format cannot be downgraded under memory pressure.
+    /// With `true`, explicit format cannot be downgraded under memory pressure.
     pub(crate) pinned: bool,
-    /// User authorization for live adaptive precision conversion (Phase E; default `false`).
+    /// User authorization for live adaptive precision conversion (Phase E, default `false`).
     pub(crate) allow_adaptive: bool,
-    /// When `false`, refuses any lossy KV quantization or lossy tier conversion.
+    /// With `false`, refuses any lossy KV quantization or lossy tier conversion.
     pub(crate) allow_lossy_conversion: bool,
     /// Optional layer/head precision overrides (Phase D).
     pub(crate) overrides: Vec<KvPrecisionOverride>,
@@ -445,7 +447,7 @@ impl KvPrecisionPolicy {
     ///
     /// Precedence:
     /// 1. Explicit per-layer override in `self.overrides` (`layer == Some(idx) && head.is_none()`).
-    /// 2. When `is_sliding_window` is `true` and `default_global` is quantized/non-float, selects
+    /// 2. For `is_sliding_window` = `true` and a quantized/non-float `default_global`, selects
     ///    `ring_fallback` (keeping small fixed sliding-window rings on their qualified ring path
     ///    while global linear visits use compressed storage).
     /// 3. Otherwise returns `default_global`.
@@ -486,16 +488,16 @@ pub(crate) struct KvPrecisionResolution {
     pub(crate) estimated_kv_bytes: u64,
 }
 
-/// Helper verifying whether a single [`KvFormat`] is an uncompressed floating-point reference.
+/// Helper testing whether a single [`KvFormat`] is an uncompressed floating-point reference.
 pub(crate) const fn is_reference_float(fmt: KvFormat) -> bool {
     matches!(fmt, KvFormat::F16 | KvFormat::Bf16 | KvFormat::F32)
 }
 
-/// One numerical qualification receipt: the structural identity it was taken under, the plane
-/// pair it covers, and the scope it grants. A receipt is evidence, not a capability: the backend
-/// still advertises what it can store and consume, and a receipt only says what has been measured.
-/// The backend class a receipt's evidence was taken on. A receipt does not transfer across
-/// backends: the same numbers on another backend are another claim.
+/// One numerical qualification receipt: the structural identity it was taken under, the plane pair
+/// it covers, and the scope it grants. A receipt is evidence, not a capability: the backend still
+/// advertises what it can store and consume. A receipt only says what has been measured. The
+/// backend class a receipt's evidence was taken on. A receipt does not transfer across backends:
+/// the same numbers on another backend are another claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum KvBackendClass {
     /// Discrete CUDA on Ampere or newer. Measured on `sm_86` / `sm_89`.
@@ -525,8 +527,8 @@ impl KvBackendClass {
 pub(crate) struct KvQualificationConstraints {
     pub(crate) backend: KvBackendClass,
     /// The checkpoint's GGUF `general.file_type`, which names its weight quantization (`15` is
-    /// `Q4_K_M`). The declared number is the identity; a label would be a second mapping to keep
-    /// true.
+    /// `Q4_K_M`). The declared number is the identity. A label would be a second mapping to
+    /// keep true.
     pub(crate) weight_file_type: u32,
 }
 
@@ -536,13 +538,14 @@ pub(crate) struct KvQualificationReceipt {
     pub(crate) pair: KvPlanePair,
     pub(crate) scope: KvQualificationScope,
     /// What the evidence was taken under, beyond the structural identity. Structural equality is
-    /// not qualification equivalence: a receipt taken on one checkpoint's weight quantization does
-    /// not transfer to another checkpoint of the same architecture, geometry and topology.
+    /// not qualification equivalence. The reason is that a receipt taken on one checkpoint's weight
+    /// quantization does not transfer to another checkpoint of the same architecture, geometry
+    /// and topology.
     pub(crate) constraints: KvQualificationConstraints,
 }
 
 /// The KV numerical qualification receipts of this tree. An entry is a receipt taken on the model
-/// and hardware it names; adding one needs its own parity evidence, never a geometry alone.
+/// and hardware it names. Adding one needs its own parity evidence, never a geometry alone.
 pub(crate) const KV_QUALIFICATION_RECEIPTS: &[KvQualificationReceipt] = &[
     // Qwen3.6-35B-A3B `Q4_K_M` on discrete Ampere+ CUDA. Authorized by the KVQ owner's scope
     // ruling of 2026-12-10T04:55Z, which binds it strictly to this architecture, geometry,
@@ -816,11 +819,11 @@ impl KvStepRequest {
 /// The step's plane pair for a checkpoint its loop shape describes, resolved through the shared
 /// precision policy against the candidates this target advertises.
 ///
-/// Technical support and numerical qualification stay separate here, as the policy models them:
-/// the step kernels and an authoritative device record decide what can run, and a receipt decides
-/// what has been measured. An explicit compact form the target cannot run is refused with a
-/// diagnostic rather than downgraded; one that runs but carries no qualification is the
-/// experimental path and needs `research_opt_in`.
+/// Technical support and numerical qualification stay separate here, as the policy models them: the
+/// step kernels and an authoritative device record decide what can run. A receipt decides what has
+/// been measured. An explicit compact form the target cannot run is refused with a diagnostic
+/// rather than downgraded. One that runs but carries no qualification is the experimental path
+/// and needs `research_opt_in`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step_kv_resolution(
     gate: &str,
@@ -971,7 +974,8 @@ fn packed_kv_candidate(
 }
 
 /// The step's `Int8G32` answer for a checkpoint described by its loop shape: the automatic answer
-/// comes from the receipts, and an explicit `FIFI_STEP_KV_FORMAT` keeps its precedence over it.
+/// comes from the receipts. An explicit `FIFI_STEP_KV_FORMAT` keeps its precedence over the
+/// automatic answer.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn step_int8_kv(
     gate: &str,
@@ -1490,10 +1494,10 @@ mod granularity_tests {
     }
 }
 
-/// Whether a numerical qualification receipt covers this checkpoint's Int8G32 KV cache. A card
-/// may hold the compact form; only a receipt says the numbers were measured for it, so an
-/// automatic choice waits for one and names why it did not through a recorded refusal. An explicit
-/// operator form is not this function's decision: it keeps its precedence.
+/// Whether a numerical qualification receipt covers this checkpoint's Int8G32 KV cache. A card may
+/// hold the compact form. Only a receipt says the numbers were measured for it. Thus an automatic
+/// choice waits for one and names why it did not through a recorded refusal. An explicit operator
+/// form is not this function's decision: it keeps its precedence.
 pub(crate) fn int8_cache_qualified(
     spec: &crate::family::spec::FamilySpec,
     identity: Option<&crate::family::kv_format::policy::CheckpointIdentity>,

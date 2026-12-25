@@ -21,8 +21,8 @@ struct Job {
 
 /// Completion handle for an in-flight asynchronous ANE evaluation.
 ///
-/// If dropped without calling [`Self::wait`], blocks until the in-flight ANE job finishes so the
-/// caller's shared `IOSurface` buffers are never overwritten while ANE is still running.
+/// A ticket dropped without calling [`Self::wait`] blocks until the in-flight ANE job finishes.
+/// Thus nothing overwrites the caller's shared `IOSurface` buffers while ANE is still running.
 pub(crate) struct AneTicket {
     rx: Option<Receiver<Result<u64, EngError>>>,
 }

@@ -3,7 +3,7 @@ use crate::kernels::expert_cpu::{ExpertScratch, expert_forward};
 
 mod projection;
 
-/// Tiny deterministic LCG (Knuth MMIX constants); tests never touch the OS.
+/// Tiny deterministic LCG (Knuth MMIX constants). Tests never touch the OS.
 struct Lcg(u64);
 
 impl Lcg {
@@ -15,7 +15,7 @@ impl Lcg {
         self.0 >> 11
     }
 
-    /// Uniform in `[lo, hi)`; `next()` tops out at 2^53, so that is the scale.
+    /// Uniform in `[lo, hi)`. `next()` tops out at 2^53, so that is the scale.
     fn between(&mut self, lo: f32, hi: f32) -> f32 {
         lo + (hi - lo) * (self.next() as f32 / (1u64 << 53) as f32)
     }
@@ -222,8 +222,8 @@ fn extreme_rows(k: usize, rows: usize) -> (Vec<u8>, Vec<Vec<f32>>) {
     (w, vec![alternating, positive, negative])
 }
 
-/// On a host without AVX2 this prints "skipped" and passes, because then the scalar path is the
-/// only path there is; on a host with it, it compares every bit.
+/// On a host without AVX2, this test prints "skipped" and passes, because then the scalar path is
+/// the only path there is. On a host with AVX2, the test compares every bit.
 #[test]
 fn avx2_equals_scalar_bitwise() {
     if DotBackend::detect() == DotBackend::scalar() {
@@ -532,13 +532,12 @@ fn narrow_sum_preserves_each_group_at_signed_byte_extremes() {
     }
 }
 
-/// Bit-for-bit fast-vs-reference over the dense set. Every scale is a real
-/// float with a full mantissa (bit patterns drawn from the whole finite
-/// range), every half boundary k+0.5 is swept through each scale, and a
-/// million-value sweep draws full random mantissas across the whole finite
-/// range - the earlier version of this test multiplied a smallest-subnormal
-/// seed by sqrt(2), which collapsed to 2^-149 on every step, so its scales
-/// had no mantissa spread at all and compared the reference with itself.
+/// Bit-for-bit fast-vs-reference over the dense set. Every scale is a real float with a full
+/// mantissa (bit patterns drawn from the whole finite range). The test sweeps every half boundary
+/// k+0.5 through each scale. A sweep of a million values draws full random mantissas across the
+/// whole finite range. The earlier version of this test multiplied a smallest-subnormal seed by
+/// sqrt(2), which collapsed to 2^-149 on every step. Thus the earlier version's scales had no
+/// mantissa spread at all and compared the reference with itself.
 #[test]
 fn fast_quantization_is_bit_identical_dense() {
     use super::{Q8gRow, fill_groups};
@@ -636,14 +635,12 @@ fn fast_quantization_is_bit_identical_dense() {
     }
 }
 
-/// The default with the variable unset, pinned in a child process: the
-/// `OnceLock` is process-global, so a parent that has already quantized
-/// once cannot observe the unset arm. The child (fresh process, the
-/// variable removed) quantizes the fixed row through the public entry and
-/// prints its digest; the parent asserts it equals the forced fast digest
-/// on an AVX2 host and the forced reference digest everywhere else, and
-/// that every rollback spelling disables while the enable words keep the
-/// default.
+/// In a child process, this test pins the default with the variable unset, because the `OnceLock`
+/// is process-global. Thus a parent that has already quantized once cannot observe the unset arm.
+/// The child (fresh process, the variable removed) quantizes the fixed row through the public entry
+/// and prints its digest. The parent asserts that this digest equals the forced fast digest on an
+/// AVX2 host and the forced reference digest everywhere else. The parent also asserts that every
+/// rollback spelling disables while the enable words keep the default.
 #[test]
 fn fast_quantizer_default_matches_forced_path_in_a_child_process() {
     use super::{Q8gRow, fill_groups, quantize_q8g};
@@ -746,11 +743,11 @@ fn fast_quantizer_default_matches_forced_path_in_a_child_process() {
     }
 }
 
-/// Seeded random sweep: the narrow default against the forced-wide path over full-range
-/// quantized activations and full-range weight bytes, compared across two processes (the
-/// selector caches once per process): this process runs the default (narrow), a child
-/// with FIFI_CPU_Q8G_NARROW_SUM=0 runs the wide path, and both print the same digest of
-/// every result. Both are exact integer sums of the same products, so the digests match.
+/// This seeded random sweep compares the narrow default against the forced-wide path over
+/// full-range quantized activations and full-range weight bytes. The selector caches once per
+/// process, so the comparison spans two processes. This process runs the default (narrow), a child
+/// with FIFI_CPU_Q8G_NARROW_SUM=0 runs the wide path, and both print the same digest of every
+/// result. Both are exact integer sums of the same products, so the digests match.
 #[test]
 fn narrow_default_matches_forced_wide_over_random_sweep() {
     if DotBackend::detect() == DotBackend::scalar() {
@@ -830,11 +827,11 @@ fn narrow_default_matches_forced_wide_over_random_sweep() {
     }
 }
 
-/// Seeded random sweep comparing the default-on F16C scale conversion path against explicit
-/// `FIFI_CPU_Q8G_F16C=0` rollback and invalid-value fail-safe rollback across separate child
-/// processes (because the selector caches once per process). Both paths convert every binary16
-/// encoding identically and run the same integer dot and tree8 float reduction, so the digests
-/// must match bit for bit.
+/// This seeded random sweep compares the default-on F16C scale conversion path against explicit
+/// `FIFI_CPU_Q8G_F16C=0` rollback and invalid-value fail-safe rollback. The selector caches once
+/// per process, so the comparison spans separate child processes. Both paths convert every binary16
+/// encoding identically and run the same integer dot and tree8 float reduction, so the digests must
+/// match bit for bit.
 #[test]
 fn f16c_default_matches_rollback_over_random_sweep() {
     if DotBackend::detect() == DotBackend::scalar() {
@@ -968,14 +965,12 @@ fn q4k_q8g_row_dot_dispatch_test(row: &[u8], xq: &Q8gRow) -> f32 {
     }
 }
 
-/// Both dot paths FORCED and compared bit for bit: a vacuous comparison
-/// (wide with wide, which happens if the kernel default never flips) cannot
-/// pass here. Random full-range rows and quantized activations through
-/// `q4k_q8g_row_dot_forced::<true>` and `::<false>`, equal `to_bits`. Runs on
-/// every x86_64 host (the helper falls back to the scalar dot without AVX2,
-/// where both sides are the same scalar call by construction); the AVX2
-/// module compiles to an empty stub on other targets, where both paths are
-/// the scalar reference.
+/// This test FORCES both dot paths and compares them bit for bit. Thus a vacuous comparison (wide
+/// with wide, the outcome for a kernel default that never flips) cannot pass here. Random
+/// full-range rows and quantized activations through `q4k_q8g_row_dot_forced::<true>`
+/// and `::<false>`, equal `to_bits`. The test runs on every x86_64 host. Without AVX2, the helper
+/// falls back to the scalar dot, so both sides are the same scalar call by construction. On other
+/// targets, the AVX2 module compiles to an empty stub, so both paths are the scalar reference.
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn narrow_and_wide_forced_paths_are_bit_identical_over_random_rows() {
@@ -1008,9 +1003,10 @@ fn narrow_and_wide_forced_paths_are_bit_identical_over_random_rows() {
     }
 }
 
-/// Activation rows for the identity tests: real-sized random rows, and rows built to hit the
-/// corners of the quantizer (constants at the signed byte ends, zeros, negative zeros, one
-/// large outlier in every group, values on exact half boundaries under a unit scale).
+/// This function returns the activation rows for the identity tests: real-sized random rows,
+/// and rows built to hit the corners of the quantizer. The corner rows hold constants at the signed
+/// byte ends, zeros, negative zeros, and one large outlier in every group. The corner rows also
+/// hold values on exact half boundaries under a unit scale.
 fn identity_activation_rows(k: usize) -> Vec<Vec<f32>> {
     let mut rng = Lcg(0x1DE7_0000 ^ k as u64);
     let mut rows: Vec<Vec<f32>> = Vec::new();
@@ -1102,8 +1098,9 @@ fn identity_quantized_rows(k: usize) -> Vec<Q8gRow> {
     rows
 }
 
-/// Weight rows for the identity tests: random bytes with sane block scales, nibbles all 15
-/// with the largest sub-block scales and mins, and nibbles all 0.
+/// This function returns the weight rows for the identity tests: random bytes with sane block
+/// scales. Some rows have nibbles all 15 with the largest sub-block scales and mins, and others
+/// have nibbles all 0.
 fn identity_weight_rows(k: usize, rows: usize) -> Vec<Vec<u8>> {
     let mut rng = Lcg(0xB10C_0000 ^ k as u64);
     let blocks = rows * k / Q4K_BLOCK_VALUES;
@@ -1151,8 +1148,9 @@ fn identity_quantizer_fast_equals_reference_on_real_sized_and_extreme_rows() {
     }
 }
 
-/// The expert dot, three ways, on every identity weight row and activation row: the scalar
-/// reference, the AVX2 dot with wide sums, and the AVX2 dot with 16-bit sums, all bit-equal.
+/// This test computes the expert dot in three ways on every identity weight row and activation row.
+/// The three ways are the scalar reference, the AVX2 dot with wide sums, and the AVX2 dot with
+/// 16-bit sums. All three are bit-equal.
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn identity_dot_scalar_wide_and_narrow_agree_on_real_sized_and_extreme_rows() {
@@ -1184,9 +1182,10 @@ fn identity_dot_scalar_wide_and_narrow_agree_on_real_sized_and_extreme_rows() {
     assert!(compared > 10_000, "only {compared} rows compared");
 }
 
-/// Digest of the full public path on the identity inputs: the quantizer entry (`quantize_q8g`,
-/// which reads the fast-path switch), the matvec on the detected backend (which reads the
-/// narrow-sum switch), and a real-sized expert forward.
+/// This function returns a digest of the full public path on the identity inputs. The digest
+/// covers the quantizer entry (`quantize_q8g`, which reads the fast-path switch) and the matvec on
+/// the detected backend (which reads the narrow-sum switch). The digest also covers a real-sized
+/// expert forward.
 fn identity_pipeline_digest() -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let backend = DotBackend::detect();
@@ -1245,9 +1244,9 @@ fn identity_pipeline_digest() -> u64 {
     h
 }
 
-/// The two kernel switches through the public path, in child processes (each switch is read
-/// once per process): every combination of unset, rollback words and enable words yields the
-/// same digest as the child with both switches rolled back.
+/// This test runs the two kernel switches through the public path in child processes, because the
+/// kernel reads each switch once per process. Every combination of unset, rollback words and enable
+/// words yields the same digest as the child with both switches rolled back.
 #[test]
 fn identity_public_path_is_bit_equal_under_every_switch_setting() {
     const CHILD: &str = "kernels::expert_cpu_q8g::tests::identity_public_path_is_bit_equal_under_every_switch_setting";
@@ -1301,8 +1300,9 @@ fn identity_public_path_is_bit_equal_under_every_switch_setting() {
     let _ = std::fs::remove_file(&out_path);
 }
 
-/// The public quantizer and the detected dot against the path the switches fall back to
-/// (reference quantizer, scalar dot), on the identity rows, in this process.
+/// This test compares the public quantizer and the detected dot against the path the switches
+/// fall back to (reference quantizer, scalar dot). The comparison runs on the identity rows, in
+/// this process.
 #[test]
 fn identity_default_quantizer_and_matvec_equal_the_scalar_reference() {
     let k = 2048usize;
@@ -1326,10 +1326,10 @@ fn identity_default_quantizer_and_matvec_equal_the_scalar_reference() {
     }
 }
 
-/// The split shape is BIT-IDENTICAL to the whole forward: halves + the down pass
-/// on the joining thread reproduce `expert_forward_q8g`'s output exactly (gate and
-/// up rows are independent integer dots; the down pass is the same arithmetic on
-/// the same assembled act). The split-job lever's correctness floor.
+/// The split shape is BIT-IDENTICAL to the whole forward. Halves + the down pass on the joining
+/// thread reproduce `expert_forward_q8g`'s output exactly, because gate and up rows are independent
+/// integer dots. The down pass is the same arithmetic on the same assembled act. The split-job
+/// lever's correctness floor.
 #[test]
 fn split_halves_plus_down_match_the_whole_forward_bitwise() {
     let mut rng = Lcg(0x5B17);
