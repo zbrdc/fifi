@@ -1953,7 +1953,18 @@ impl<E: PartHost> PooledSessions<E> {
                     // stage may already have given idle KV back, which the restored snapshot still
                     // counts as populated; that overstates what the device holds, so it can only
                     // refuse earlier.
-                    Err(EngError::MemoryPlan(_)) => Ok(false),
+                    Err(EngError::MemoryPlan(reason)) => {
+                        tracing::warn!(
+                            operation = "progressive_kv_lease_target",
+                            family = E::LABEL,
+                            resource = "kv_cache",
+                            cells = target_cells,
+                            outcome = "fallback_to_turn_cells",
+                            reason = %reason,
+                            "progressive KV lease target refused by the growth step; trying the turn's own cells"
+                        );
+                        Ok(false)
+                    }
                     Err(err) => Err(err),
                 }
             }
@@ -9066,6 +9077,7 @@ mod tests {
             .park_idle_session(&mut s1, ParkReason::IdleTurnEnd, &cancel)
             .expect("park warm");
         assert_eq!(engine.warm_idle.len(), 1);
+        assert_eq!(engine.step.expert_budget_enforcements.len(), 1);
 
         // A second turn sizes for 66,560 cells beside the warm session and then asks for a
         // 99,840-cell lease. The coordinator grants that target under the logical maximum, the
@@ -9083,7 +9095,10 @@ mod tests {
         assert!(engine.warm_idle.is_empty());
         let coord = engine.step.progressive_kv().expect("coordinator");
         assert_eq!(coord.physical_tokens(), 131_072);
-        assert!(coord.outstanding_credits() <= 66_560);
+        assert_eq!(coord.outstanding_credits(), 66_560);
+        // The growth step for the target and the first one for the turn's own cells were both
+        // refused; the warm session's KV then made room without a third growth step.
+        assert_eq!(engine.step.expert_budget_enforcements.len(), 3);
     }
 
     /// With no session that can give its KV back, a turn whose own cells need the rung the card
@@ -9120,12 +9135,17 @@ mod tests {
             .reset_for_request(&mut s2, 1_024, Some(4), true)
             .expect("second turn sizing");
         let credit_id = s2.slot.inner.borrow().credit_id;
+        let before = engine.step.progressive_kv().cloned().expect("coordinator");
         let result = engine.ensure_progressive_lease_target(credit_id, 99_840, 90_000);
         let Err(EngError::MemoryPlan(_)) = result else {
             panic!("a memory-plan refusal, got {result:?}");
         };
         assert!(engine.warm_idle.is_empty());
         assert!(engine.session_has_part(&s1));
+        // The refusal left the coordinator as it was.
+        let coord = engine.step.progressive_kv().expect("coordinator");
+        assert_eq!(coord.physical_tokens(), before.physical_tokens());
+        assert_eq!(coord.outstanding_credits(), before.outstanding_credits());
     }
 
     /// How the fake host tier answers an anchor save.
