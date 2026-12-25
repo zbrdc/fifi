@@ -34,8 +34,8 @@ impl CompiledBackends {
         }
     }
 
-    /// True when no family backend is compiled in: this binary can serve only
-    /// the `fake` family, whatever the machine holds. The Vulkan tree is not a
+    /// True with no family backend compiled in: this binary can serve only the
+    /// `fake` family, whatever the machine holds. The Vulkan tree is not a
     /// family backend.
     pub fn none(&self) -> bool {
         !self.cuda && !self.mlx
