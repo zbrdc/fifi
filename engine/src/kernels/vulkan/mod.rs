@@ -26,11 +26,13 @@ pub use matvec::VulkanDenseDtype;
 pub use pipeline::{ComputePipeline, DescriptorPool, PipelineId};
 pub use shader::Shader;
 
-/// `count` f32 values in `[-1.0, 1.0)` from a linear congruential generator. Their sums and
-/// products round, so a kernel that loses precision differs from a host reference.
+/// `count` f32 values in `[-1.0, 1.0)` from a linear congruential generator that starts at
+/// `seed`. The two inputs of one operation use two seeds, so a kernel that reads one input twice
+/// differs from a host reference. Their sums and products round, so a kernel that loses precision
+/// differs as well.
 #[cfg(test)]
-pub(crate) fn lcg_values(count: usize) -> Vec<f32> {
-    let mut state = 0x2545_f491_4f6c_dd1du64;
+pub(crate) fn lcg_values(count: usize, seed: u64) -> Vec<f32> {
+    let mut state = 0x2545_f491_4f6c_dd1du64 ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     (0..count)
         .map(|_| {
             state = state

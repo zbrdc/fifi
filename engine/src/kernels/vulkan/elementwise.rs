@@ -125,8 +125,8 @@ mod tests {
         let context = context();
         // The length is not a multiple of the workgroup size, so the tail runs too.
         let len = 1000;
-        let x = lcg_values(len);
-        let y = lcg_values(len);
+        let x = lcg_values(len, 1);
+        let y = lcg_values(len, 2);
         let x_buffer = device_buffer(&context, len * 4);
         let y_buffer = device_buffer(&context, len * 4);
         let out_buffer = device_buffer(&context, len * 4);

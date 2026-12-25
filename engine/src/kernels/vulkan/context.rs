@@ -237,6 +237,16 @@ fn open_device(
     selector: Option<&str>,
 ) -> Result<(vk::PhysicalDevice, String, u32, ash::Device), EngError> {
     let (physical_device, name) = select_device(instance, selector)?;
+    // SAFETY: the physical device comes from the enumeration of `instance`, and the call only
+    // reads its properties.
+    let version = unsafe { instance.get_physical_device_properties(physical_device) }.api_version;
+    if version < vk::API_VERSION_1_3 {
+        return Err(fail(format!(
+            "device {name} supports Vulkan {}.{}, and the backend needs 1.3",
+            vk::api_version_major(version),
+            vk::api_version_minor(version),
+        )));
+    }
     let queue_family = compute_queue_family(instance, physical_device)
         .ok_or_else(|| fail(format!("device {name} has no compute queue family")))?;
     // SAFETY: the device comes from the instance, and the queue create info outlives the call.

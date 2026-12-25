@@ -95,8 +95,8 @@ fn row_add_through_the_contract_matches_the_cpu_pool() {
     let stream = VulkanStream::new(&context);
     let weights = VulkanUnsupported(PhantomData);
     let len = 1000;
-    let x = lcg_values(len);
-    let y = lcg_values(len);
+    let x = lcg_values(len, 1);
+    let y = lcg_values(len, 2);
     let x_buffer = device_buffer(&context, len * 4);
     let y_buffer = device_buffer(&context, len * 4);
     // The output buffer is larger than the row, so the row is one range of it.
@@ -154,8 +154,8 @@ fn dense_matvec_through_the_contract_matches_the_cpu_pool() {
     let stream = VulkanStream::new(&context);
     let rows = 37;
     let cols = 129;
-    let w = lcg_values(rows * cols);
-    let x = lcg_values(cols);
+    let w = lcg_values(rows * cols, 3);
+    let x = lcg_values(cols, 4);
     let w_buffer = device_buffer(&context, rows * cols * 4);
     let x_buffer = device_buffer(&context, cols * 4);
     let y_buffer = device_buffer(&context, rows * 4);

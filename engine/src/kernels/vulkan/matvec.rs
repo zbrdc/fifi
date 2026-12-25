@@ -154,8 +154,8 @@ mod tests {
         // Neither dimension is a multiple of the workgroup size.
         let rows = 37;
         let cols = 129;
-        let w = lcg_values(rows * cols);
-        let x = lcg_values(cols);
+        let w = lcg_values(rows * cols, 3);
+        let x = lcg_values(cols, 4);
         let w_buffer = device_buffer(&context, rows * cols * 4);
         let x_buffer = device_buffer(&context, cols * 4);
         let y_buffer = device_buffer(&context, rows * 4);
