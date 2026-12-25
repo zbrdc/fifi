@@ -31,10 +31,13 @@ pub struct ComputePipeline {
     layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     cache: vk::PipelineCache,
+    // The number of storage buffer bindings of `set_layout`.
+    bindings: u32,
 }
 
 impl ComputePipeline {
     /// Builds the pipeline of `shader`. An empty `cache_data` starts an empty pipeline cache.
+    /// Vulkan accepts non-empty data only for a device and driver that produced it.
     ///
     /// # Errors
     ///
@@ -51,6 +54,7 @@ impl ComputePipeline {
             layout: vk::PipelineLayout::null(),
             pipeline: vk::Pipeline::null(),
             cache: vk::PipelineCache::null(),
+            bindings: shader.bindings,
         };
         let words = ash::util::read_spv(&mut Cursor::new(shader.spirv))
             .map_err(|error| fail(format!("read the shader module: {error}")))?;
@@ -125,9 +129,9 @@ impl ComputePipeline {
         Ok(pipeline)
     }
 
-    /// The descriptor set layout of the pipeline.
-    pub fn set_layout(&self) -> vk::DescriptorSetLayout {
-        self.set_layout
+    /// The number of storage buffer bindings of the descriptor set layout.
+    fn bindings(&self) -> u32 {
+        self.bindings
     }
 
     /// The pipeline layout.
@@ -140,7 +144,12 @@ impl ComputePipeline {
         self.pipeline
     }
 
-    /// The data of the pipeline cache, for a later [`ComputePipeline::new`] call.
+    /// The data of the pipeline cache.
+    ///
+    /// Vulkan accepts this data in [`ComputePipeline::new`] only for a device and driver that
+    /// produced it. This tree does not carry that identity yet, so the data is for inspection
+    /// and for tests on one device. The open items of `doc/reference/vulkan-conventions.md` name
+    /// the work that gates it.
     ///
     /// # Errors
     ///
@@ -196,17 +205,26 @@ impl DescriptorPool {
         Ok(Self { device, pool })
     }
 
-    /// Allocates one set of `layout` and binds `ranges` to its storage buffer bindings in order.
+    /// Allocates one set of the layout of `pipeline` and binds `ranges` to its storage buffer
+    /// bindings in order.
     ///
     /// # Errors
     ///
-    /// Returns [`EngError::Backend`] for a failed Vulkan call.
+    /// Returns [`EngError::BadRequest`] for a number of ranges that differs from the number of
+    /// bindings of `pipeline`, and [`EngError::Backend`] for a failed Vulkan call.
     pub fn allocate(
         &self,
-        layout: vk::DescriptorSetLayout,
+        pipeline: &ComputePipeline,
         ranges: &[VulkanRange<'_>],
     ) -> Result<vk::DescriptorSet, EngError> {
-        let layouts = [layout];
+        if ranges.len() != pipeline.bindings() as usize {
+            return Err(EngError::BadRequest(format!(
+                "the set of {} bindings does not take {} ranges",
+                pipeline.bindings(),
+                ranges.len()
+            )));
+        }
+        let layouts = [pipeline.set_layout];
         let allocate = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(self.pool)
             .set_layouts(&layouts);
@@ -253,6 +271,7 @@ impl Drop for DescriptorPool {
 
 /// The pipelines that a context keeps, each with the shader that builds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
 pub enum PipelineId {
     /// `out = x + y` over f32 values.
     RowAddF32,
@@ -272,12 +291,9 @@ impl PipelineId {
         }
     }
 
-    /// The slot of the pipeline in a context.
+    /// The slot of the pipeline in a context: its position in [`Self::ALL`].
     pub(crate) fn index(self) -> usize {
-        match self {
-            Self::RowAddF32 => 0,
-            Self::DenseMatvecF32 => 1,
-        }
+        self as usize
     }
 }
 
@@ -331,6 +347,13 @@ mod tests {
 
     /// The name that the Mesa software rasterizer reports.
     const LAVAPIPE: &str = "llvmpipe";
+
+    #[test]
+    fn every_pipeline_id_names_its_slot() {
+        for (slot, id) in PipelineId::ALL.into_iter().enumerate() {
+            assert_eq!(id.index(), slot);
+        }
+    }
 
     #[test]
     #[ignore = "requires a Vulkan device (lavapipe or a GPU)"]

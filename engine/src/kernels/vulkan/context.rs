@@ -99,6 +99,9 @@ impl VulkanContext {
     /// Returns [`EngError::Backend`] for a missing loader, for a selector without a device, and
     /// for a failed Vulkan call. The message of a missing device lists the device names.
     pub fn new(selector: Option<&str>) -> Result<Self, EngError> {
+        // SAFETY: the call reads the Vulkan loader of the platform and returns an entry whose
+        // functions are valid until its library is unloaded. The context keeps the entry as a
+        // field until the instance is destroyed.
         let entry = unsafe { ash::Entry::load() }
             .map_err(|error| fail(format!("load the Vulkan loader: {error}")))?;
         let application = vk::ApplicationInfo::default()
@@ -112,22 +115,15 @@ impl VulkanContext {
             )
         }
         .map_err(|error| fail(format!("create the instance: {error}")))?;
-        let (physical_device, name) = select_device(&instance, selector)?;
-        let queue_family = compute_queue_family(&instance, physical_device)
-            .ok_or_else(|| fail(format!("device {name} has no compute queue family")))?;
-        // SAFETY: the device comes from the instance, and the queue create info outlives the call.
-        let device = unsafe {
-            instance.create_device(
-                physical_device,
-                &vk::DeviceCreateInfo::default().queue_create_infos(&[
-                    vk::DeviceQueueCreateInfo::default()
-                        .queue_family_index(queue_family)
-                        .queue_priorities(&[1.0]),
-                ]),
-                None,
-            )
-        }
-        .map_err(|error| fail(format!("create the device {name}: {error}")))?;
+        let (physical_device, name, queue_family, device) = match open_device(&instance, selector) {
+            Ok(opened) => opened,
+            Err(error) => {
+                // SAFETY: the instance is valid, the failed step created no device, and no
+                // object of the instance is in use.
+                unsafe { instance.destroy_instance(None) };
+                return Err(error);
+            }
+        };
         // SAFETY: the device was created with one queue at index zero of `queue_family`.
         let queue = unsafe { device.get_device_queue(queue_family, 0) };
         // SAFETY: the physical device comes from the instance.
@@ -161,8 +157,9 @@ impl VulkanContext {
         match slot.get() {
             Some(pipeline) => Ok(pipeline),
             None => {
-                slot.set(ComputePipeline::new(self, id.shader(), &[])?)
-                    .map_err(|_| fail("the pipeline slot was filled during its build"))?;
+                // A thread that fills the slot during this build builds the same pipeline, so
+                // the slot keeps that one.
+                let _ = slot.set(ComputePipeline::new(self, id.shader(), &[])?);
                 slot.get()
                     .ok_or_else(|| fail("the pipeline slot is empty after its build"))
             }
@@ -232,6 +229,30 @@ impl Drop for VulkanContext {
         // SAFETY: the logical device is gone, and no other object of the instance is in use.
         unsafe { self.instance.destroy_instance(None) };
     }
+}
+
+/// Selects the compute device of `instance` that `selector` names and opens it with one queue.
+fn open_device(
+    instance: &ash::Instance,
+    selector: Option<&str>,
+) -> Result<(vk::PhysicalDevice, String, u32, ash::Device), EngError> {
+    let (physical_device, name) = select_device(instance, selector)?;
+    let queue_family = compute_queue_family(instance, physical_device)
+        .ok_or_else(|| fail(format!("device {name} has no compute queue family")))?;
+    // SAFETY: the device comes from the instance, and the queue create info outlives the call.
+    let device = unsafe {
+        instance.create_device(
+            physical_device,
+            &vk::DeviceCreateInfo::default().queue_create_infos(&[
+                vk::DeviceQueueCreateInfo::default()
+                    .queue_family_index(queue_family)
+                    .queue_priorities(&[1.0]),
+            ]),
+            None,
+        )
+    }
+    .map_err(|error| fail(format!("create the device {name}: {error}")))?;
+    Ok((physical_device, name, queue_family, device))
 }
 
 /// Selects the first compute device whose name contains `selector`. It takes the first compute

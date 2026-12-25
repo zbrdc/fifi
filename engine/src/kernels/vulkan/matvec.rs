@@ -36,12 +36,12 @@ fn f32_bytes(count: usize) -> Option<u64> {
 /// `y = w * x` for a row-major f32 matrix of `rows` by `cols` values.
 ///
 /// The ranges are device-local. The dispatch waits for the queue, so `y` holds the product on
-/// return. Zero rows touch no buffer.
+/// return. Zero rows touch no buffer. A matrix without columns is refused.
 ///
 /// # Errors
 ///
-/// Returns [`EngError::BadRequest`] for a size overflow or a range that does not bind its part,
-/// and [`EngError::Backend`] for a failed Vulkan call.
+/// Returns [`EngError::BadRequest`] for a matrix without columns, a size overflow or a range
+/// that does not bind its part. Returns [`EngError::Backend`] for a failed Vulkan call.
 pub fn dense_matvec_f32(
     context: &VulkanContext,
     w: VulkanRange<'_>,
@@ -50,6 +50,11 @@ pub fn dense_matvec_f32(
     rows: usize,
     cols: usize,
 ) -> Result<(), EngError> {
+    if cols == 0 && rows != 0 {
+        return Err(EngError::BadRequest(format!(
+            "the matrix of {rows} rows has no columns"
+        )));
+    }
     let w_bytes = rows
         .checked_mul(cols)
         .and_then(f32_bytes)
@@ -85,7 +90,7 @@ fn dispatch_matvec(
 ) -> Result<(), EngError> {
     let pipeline = context.pipeline(PipelineId::DenseMatvecF32)?;
     let pool = DescriptorPool::new(context, 1, DENSE_MATVEC_F32.bindings)?;
-    let set = pool.allocate(pipeline.set_layout(), &[w, x, y])?;
+    let set = pool.allocate(pipeline, &[w, x, y])?;
     let mut push = [0u8; 8];
     push[..4].copy_from_slice(&rows.to_le_bytes());
     push[4..].copy_from_slice(&cols.to_le_bytes());
@@ -101,6 +106,7 @@ mod tests {
     use ash::vk;
 
     use super::super::buffer::VulkanBuffer;
+    use super::super::lcg_values;
     use super::*;
 
     /// The name that the Mesa software rasterizer reports.
@@ -148,15 +154,8 @@ mod tests {
         // Neither dimension is a multiple of the workgroup size.
         let rows = 37;
         let cols = 129;
-        let mut state = 0x2545_f491_4f6c_dd1du64;
-        let mut next = move || {
-            state = state
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            ((state >> 33) as f32) / ((1u64 << 31) as f32) - 1.0
-        };
-        let w: Vec<f32> = (0..rows * cols).map(|_| next()).collect();
-        let x: Vec<f32> = (0..cols).map(|_| next()).collect();
+        let w = lcg_values(rows * cols);
+        let x = lcg_values(cols);
         let w_buffer = device_buffer(&context, rows * cols * 4);
         let x_buffer = device_buffer(&context, cols * 4);
         let y_buffer = device_buffer(&context, rows * 4);

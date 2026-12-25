@@ -5,7 +5,9 @@ use std::sync::Mutex;
 
 use ash::vk;
 
-use super::{VulkanBuffer, VulkanContext, VulkanDenseDtype, VulkanStream, VulkanUnsupported};
+use super::{
+    VulkanBuffer, VulkanContext, VulkanDenseDtype, VulkanStream, VulkanUnsupported, lcg_values,
+};
 use crate::EngError;
 use crate::family::step::rows::{Device, StepIo, Vulkan};
 use crate::kernels::cpu_pool::CpuPool;
@@ -93,8 +95,8 @@ fn row_add_through_the_contract_matches_the_cpu_pool() {
     let stream = VulkanStream::new(&context);
     let weights = VulkanUnsupported(PhantomData);
     let len = 1000;
-    let x: Vec<f32> = (0..len).map(|index| index as f32 * 0.25 - 100.0).collect();
-    let y: Vec<f32> = (0..len).map(|index| 3.5 - index as f32 * 0.125).collect();
+    let x = lcg_values(len);
+    let y = lcg_values(len);
     let x_buffer = device_buffer(&context, len * 4);
     let y_buffer = device_buffer(&context, len * 4);
     // The output buffer is larger than the row, so the row is one range of it.
@@ -152,15 +154,8 @@ fn dense_matvec_through_the_contract_matches_the_cpu_pool() {
     let stream = VulkanStream::new(&context);
     let rows = 37;
     let cols = 129;
-    let mut state = 0x2545_f491_4f6c_dd1du64;
-    let mut next = move || {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        ((state >> 33) as f32) / ((1u64 << 31) as f32) - 1.0
-    };
-    let w: Vec<f32> = (0..rows * cols).map(|_| next()).collect();
-    let x: Vec<f32> = (0..cols).map(|_| next()).collect();
+    let w = lcg_values(rows * cols);
+    let x = lcg_values(cols);
     let w_buffer = device_buffer(&context, rows * cols * 4);
     let x_buffer = device_buffer(&context, cols * 4);
     let y_buffer = device_buffer(&context, rows * 4);

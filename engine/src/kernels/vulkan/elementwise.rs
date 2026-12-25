@@ -64,7 +64,7 @@ fn dispatch_row_add(
 ) -> Result<(), EngError> {
     let pipeline = context.pipeline(PipelineId::RowAddF32)?;
     let pool = DescriptorPool::new(context, 1, ROW_ADD_F32.bindings)?;
-    let set = pool.allocate(pipeline.set_layout(), &[x, y, out])?;
+    let set = pool.allocate(pipeline, &[x, y, out])?;
     let push = count.to_le_bytes();
     let groups = workgroups(count, ROW_ADD_F32.workgroup_size);
     submit_once(context, |command| {
@@ -78,6 +78,7 @@ mod tests {
     use ash::vk;
 
     use super::super::buffer::VulkanBuffer;
+    use super::super::lcg_values;
     use super::*;
 
     /// The name that the Mesa software rasterizer reports.
@@ -124,8 +125,8 @@ mod tests {
         let context = context();
         // The length is not a multiple of the workgroup size, so the tail runs too.
         let len = 1000;
-        let x: Vec<f32> = (0..len).map(|index| index as f32 * 0.25 - 100.0).collect();
-        let y: Vec<f32> = (0..len).map(|index| 3.5 - index as f32 * 0.125).collect();
+        let x = lcg_values(len);
+        let y = lcg_values(len);
         let x_buffer = device_buffer(&context, len * 4);
         let y_buffer = device_buffer(&context, len * 4);
         let out_buffer = device_buffer(&context, len * 4);
@@ -147,7 +148,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires a Vulkan device (lavapipe or a GPU)"]
-    fn row_add_of_zero_values_touches_no_buffer() {
+    fn row_add_of_zero_values_succeeds() {
         let context = context();
         let buffer = device_buffer(&context, 4);
         let range = VulkanRange::whole(&buffer);

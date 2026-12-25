@@ -47,13 +47,19 @@ impl VulkanBuffer {
     ///
     /// # Errors
     ///
-    /// Returns [`EngError::Backend`] for a missing memory type or for a failed Vulkan call.
+    /// Returns [`EngError::BadRequest`] for a size of zero, and [`EngError::Backend`] for a
+    /// missing memory type or for a failed Vulkan call.
     pub fn new(
         context: &VulkanContext,
         size: u64,
         usage: vk::BufferUsageFlags,
         properties: vk::MemoryPropertyFlags,
     ) -> Result<Self, EngError> {
+        if size == 0 {
+            return Err(EngError::BadRequest(
+                "a Vulkan buffer needs a size above zero".to_owned(),
+            ));
+        }
         let mut buffer = Self {
             device: context.device().clone(),
             buffer: vk::Buffer::null(),
@@ -102,11 +108,13 @@ impl VulkanBuffer {
     ///
     /// # Errors
     ///
-    /// Returns [`EngError::Backend`] for a failed map call.
+    /// Returns [`EngError::BadRequest`] for a range outside the buffer, and
+    /// [`EngError::Backend`] for a failed map call.
     pub fn write(&self, offset: u64, bytes: &[u8]) -> Result<(), EngError> {
-        debug_assert!(offset as usize + bytes.len() <= self.size as usize);
+        self.check_range(offset, bytes.len(), "a write")?;
         let pointer = self.map()?;
-        // SAFETY: the mapped range covers `bytes`, and `bytes` does not overlap device memory.
+        // SAFETY: `check_range` proved that the mapped range covers `bytes` at `offset`, and
+        // `bytes` does not overlap device memory.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.add(offset as usize), bytes.len())
         };
@@ -119,11 +127,13 @@ impl VulkanBuffer {
     ///
     /// # Errors
     ///
-    /// Returns [`EngError::Backend`] for a failed map call.
+    /// Returns [`EngError::BadRequest`] for a range outside the buffer, and
+    /// [`EngError::Backend`] for a failed map call.
     pub fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), EngError> {
-        debug_assert!(offset as usize + out.len() <= self.size as usize);
+        self.check_range(offset, out.len(), "a read")?;
         let pointer = self.map()?;
-        // SAFETY: the mapped range covers `out`, and `out` does not overlap device memory.
+        // SAFETY: `check_range` proved that the mapped range covers `out` at `offset`, and `out`
+        // does not overlap device memory.
         unsafe {
             std::ptr::copy_nonoverlapping(pointer.add(offset as usize), out.as_mut_ptr(), out.len())
         };
@@ -137,27 +147,35 @@ impl VulkanBuffer {
     ///
     /// # Errors
     ///
-    /// Returns [`EngError::Backend`] for a failed Vulkan call.
+    /// Returns [`EngError::BadRequest`] for an empty slice or a range outside `target`, and
+    /// [`EngError::Backend`] for a failed Vulkan call.
     pub fn upload(
         context: &VulkanContext,
         target: &Self,
         offset: u64,
         bytes: &[u8],
     ) -> Result<(), EngError> {
+        if bytes.is_empty() {
+            return Err(EngError::BadRequest(
+                "an upload needs at least one byte".to_owned(),
+            ));
+        }
+        target.check_range(offset, bytes.len(), "an upload")?;
         let staging = Self::new(
             context,
             bytes.len() as u64,
             vk::BufferUsageFlags::TRANSFER_SRC,
             staging_properties(),
         )?;
-        staging.write(0, bytes)?;
         let size = bytes.len() as u64;
+        staging.write(0, bytes)?;
         submit_once(context, |command| {
             let region = [vk::BufferCopy::default()
                 .src_offset(0)
                 .dst_offset(offset)
                 .size(size)];
-            // SAFETY: the command buffer is recording, and both buffers are valid.
+            // SAFETY: the command buffer is recording, both buffers are valid, and the region
+            // lies inside both.
             unsafe {
                 context
                     .device()
@@ -173,13 +191,20 @@ impl VulkanBuffer {
     ///
     /// # Errors
     ///
-    /// Returns [`EngError::Backend`] for a failed Vulkan call.
+    /// Returns [`EngError::BadRequest`] for an empty slice or a range outside `source`, and
+    /// [`EngError::Backend`] for a failed Vulkan call.
     pub fn download(
         context: &VulkanContext,
         source: &Self,
         offset: u64,
         out: &mut [u8],
     ) -> Result<(), EngError> {
+        if out.is_empty() {
+            return Err(EngError::BadRequest(
+                "a download needs at least one byte".to_owned(),
+            ));
+        }
+        source.check_range(offset, out.len(), "a download")?;
         let staging = Self::new(
             context,
             out.len() as u64,
@@ -193,7 +218,8 @@ impl VulkanBuffer {
                 .src_offset(offset)
                 .dst_offset(0)
                 .size(size)];
-            // SAFETY: the command buffer is recording, and both buffers are valid.
+            // SAFETY: the command buffer is recording, both buffers are valid, and the region
+            // lies inside both.
             unsafe {
                 context
                     .device()
@@ -222,20 +248,22 @@ impl VulkanBuffer {
     ///
     /// # Errors
     ///
-    /// Returns [`EngError::BadRequest`] for ranges of different sizes or of one buffer with
-    /// shared bytes, and [`EngError::Backend`] for a failed Vulkan call.
+    /// Returns [`EngError::BadRequest`] for empty ranges, for ranges of different sizes or of
+    /// one buffer with shared bytes, and [`EngError::Backend`] for a failed Vulkan call.
     pub fn copy(
         context: &VulkanContext,
         source: VulkanRange<'_>,
         destination: VulkanRange<'_>,
     ) -> Result<(), EngError> {
-        (source.bytes() == destination.bytes() && !source.overlaps(&destination))
-            .then_some(())
-            .ok_or_else(|| {
-                EngError::BadRequest(
-                    "device copies need equal and non-overlapping byte ranges".to_owned(),
-                )
-            })?;
+        (source.bytes() > 0
+            && source.bytes() == destination.bytes()
+            && !source.overlaps(&destination))
+        .then_some(())
+        .ok_or_else(|| {
+            EngError::BadRequest(
+                "device copies need non-empty, equal and non-overlapping byte ranges".to_owned(),
+            )
+        })?;
         let region = [vk::BufferCopy::default()
             .src_offset(source.offset())
             .dst_offset(destination.offset())
@@ -257,6 +285,17 @@ impl VulkanBuffer {
             record_transfer_to_compute(context.device(), command, destination.buffer());
             Ok(())
         })
+    }
+
+    /// Checks that `bytes` bytes at `offset` lie inside the buffer.
+    fn check_range(&self, offset: u64, bytes: usize, operation: &str) -> Result<(), EngError> {
+        match offset.checked_add(bytes as u64) {
+            Some(end) if end <= self.size => Ok(()),
+            _ => Err(EngError::BadRequest(format!(
+                "{operation} of {bytes} bytes at offset {offset} is outside the buffer of {} bytes",
+                self.size
+            ))),
+        }
     }
 
     /// Maps the whole buffer for the host.
@@ -308,6 +347,24 @@ mod tests {
         let mut read = vec![0u8; 256];
         buffer.read(0, &mut read).expect("read");
         assert_eq!(read, bytes);
+        // The bounds are checked in a release build too.
+        let outside = buffer.write(200, &[0u8; 100]);
+        assert!(
+            matches!(outside, Err(EngError::BadRequest(_))),
+            "{outside:?}"
+        );
+        let outside = buffer.read(256, &mut [0u8; 1]);
+        assert!(
+            matches!(outside, Err(EngError::BadRequest(_))),
+            "{outside:?}"
+        );
+        let empty = VulkanBuffer::new(
+            &context,
+            0,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            staging_properties(),
+        );
+        assert!(matches!(empty, Err(EngError::BadRequest(_))));
     }
 
     #[test]
