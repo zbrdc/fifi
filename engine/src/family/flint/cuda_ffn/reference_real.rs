@@ -1,4 +1,4 @@
-//! Independent real-layer scalar preparation; no backend operand-loss imitation.
+//! Independent real-layer scalar preparation, with no backend operand-loss imitation.
 
 use super::{Expected, Matrix, RealLayer, bf16, validate_matrix};
 use crate::family::flint::reference::{AttentionPartial, ChunkWindow};
@@ -233,8 +233,8 @@ fn prefix(
     Ok((residual, normalized))
 }
 
-/// Whole first chunk at absolute position zero, with the explicit opt-in physical F16 KV.
-/// Other Expected fields retain the FFN routing trace; output is the final layer residual.
+/// Whole first chunk at absolute position zero, with the explicit opt-in physical F16 KV. Other
+/// Expected fields retain the FFN routing trace. The output is the final layer residual.
 pub(in crate::family::flint::cuda_ffn) fn run(
     layer: &RealLayer<'_>,
     input: &[f32],

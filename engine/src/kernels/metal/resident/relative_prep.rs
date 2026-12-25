@@ -1,29 +1,29 @@
 //! The prep of one relative attention row, the contract of the CUDA adapter's resident relative
-//! prep (`kernels/cuda/resident/relative_prep.rs`, `relative_prep_direct`), which is the device
-//! op of `family/step/attend/relative.rs`'s `prep_row`. One threadgroup of 128 threads a head
-//! and plane. The query row is scaled channel by channel and clipped by head to `qk_limit`; the
-//! relative coefficients are scaled channel by channel and clipped by head to `rel_limit`; a
-//! head's scale is `min(1, limit / (sqrt(sum of squares) + 1e-6))`, the sum in the head's
-//! channel order. The raw key and value are convolved with their taps (the newest lag first,
-//! channel-major) and the newest history rows, the raw row is added, the norm `1 / sqrt(5)` is
-//! applied, and the two histories shift in place to the raw rows, dropping the oldest. The key
-//! is clipped by head to `qk_limit`; the value is normed by head, `1 / sqrt(sum / 128 + eps)`.
-//! The query and relative rows are rewritten in place, the key and value rows are written from
-//! the raw rows. Every operation is its own rounding. With a [`LogScale`] and the row's
-//! position, the clipped query and relative values take `1 + alpha * ln((pos + 1) / floor)` more
-//! at a position of at least the floor, and exactly 1 below it. The CUDA kernel computes that
-//! scale on the device, the logarithm in double; Metal has no `double` on Apple's GPUs (the
-//! compile probe of 2026-11-28 on an M4 Max), so the wrapper computes it here in f64, rounded
-//! once to f32, and the kernel takes it as a parameter. The shared status word is stored 0 and
-//! each head and plane its flag: 1 when a gate was not finite, a sink of a query head was not
-//! finite, or a sum, a value or a result of the head was not finite.
+//! prep (`kernels/cuda/resident/relative_prep.rs`, `relative_prep_direct`), which is the device op
+//! of `family/step/attend/relative.rs`'s `prep_row`. One threadgroup of 128 threads a head
+//! and plane. The query row is scaled channel by channel and clipped by head to `qk_limit`. The
+//! relative coefficients are scaled channel by channel and clipped by head to `rel_limit`. A head's
+//! scale is `min(1, limit / (sqrt(sum of squares) + 1e-6))`, the sum in the head's channel order.
+//! The raw key and value are convolved with their taps (the newest lag first, channel-major)
+//! and the newest history rows. The raw row is added, the norm `1 / sqrt(5)` is applied, and the
+//! two histories shift in place to the raw rows, dropping the oldest. The key is clipped by head to
+//! `qk_limit`. The value is normed by head, `1 / sqrt(sum / 128 + eps)`. The query and relative
+//! rows are rewritten in place, the key and value rows are written from the raw rows. Every
+//! operation is its own rounding. With a [`LogScale`] and the row's position, the clipped query
+//! and relative values take `1 + alpha * ln((pos + 1) / floor)` more at a position of at least the
+//! floor. They take exactly 1 below the floor. The CUDA kernel computes that scale on the device,
+//! the logarithm in double. Metal has no `double` on Apple's GPUs (the compile probe of 2026-11-28
+//! on an M4 Max). Thus the wrapper computes it here in f64, rounded once to f32. The kernel takes
+//! it as a parameter. The shared status word is stored 0, and each head and plane stores its flag.
+//! The flag is 1 for a gate that was not finite. It is the same for a sink of a query head that was
+//! not finite. It is the same for a sum, a value or a result of the head that was not finite.
 //!
 //! [`Frame::relative_prep`] encodes one kernel into the open command buffer of a frame. The call
 //! allocates nothing and copies nothing. The norm is computed here in f32, as the CUDA kernel
 //! does on the device: `taps + 1`, the square root, the reciprocal, each rounded.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call, because a status from
-//! the native layer other than a missing device latches the backend terminal. A refused call
+//! Every refusal is a `BadRequest` and happens before any native call. The reason is that a status
+//! from the native layer other than a missing device latches the backend terminal. A refused call
 //! changes nothing.
 
 use std::mem::size_of;
@@ -125,9 +125,9 @@ impl PrepShape {
 }
 
 /// The scale of the clipped query and relative coefficients by the row's position, for a visit
-/// that attends over the whole context: `1 + alpha * ln((pos + 1) / floor)` at a position of at
-/// least `floor`, exactly 1 below it. A mirror of the CUDA adapter's `LogScale`, which a Mac
-/// build cannot name; the same fields and the same rule.
+/// that attends over the whole context. The scale is `1 + alpha * ln((pos + 1) / floor)` at a
+/// position of at least `floor`, exactly 1 below it. A mirror of the CUDA adapter's `LogScale`,
+/// which a Mac build cannot name. The same fields and the same rule.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LogScale {
     pub(crate) floor: u32,
@@ -140,7 +140,7 @@ impl LogScale {
     }
 }
 
-/// The limits and the epsilon of the prep, and the position scale when the visit has one.
+/// The limits and the epsilon of the prep, and the position scale of a visit that has one.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PrepMath {
     pub(crate) qk_limit: f32,
@@ -149,9 +149,8 @@ pub(crate) struct PrepMath {
     pub(crate) log: Option<LogScale>,
 }
 
-/// One prep. The query and relative rows are rewritten in place; the key and value rows are
-/// written from the raw rows; the histories are shifted in place. Every pair of ranges shares
-/// no byte.
+/// One prep. The query and relative rows are rewritten in place. The key and value rows are written
+/// from the raw rows. The histories are shifted in place. Every pair of ranges shares no byte.
 #[derive(Clone, Copy)]
 pub(crate) struct PrepCall<'b> {
     pub(crate) q: DeviceRange<'b>,
@@ -169,7 +168,7 @@ pub(crate) struct PrepCall<'b> {
     pub(crate) key_history: DeviceRange<'b>,
     pub(crate) value_history: DeviceRange<'b>,
     pub(crate) status: DeviceRange<'b>,
-    /// The row's position, given exactly when `math.log` is present.
+    /// The row's position, given exactly for a call with `math.log`.
     pub(crate) position: Option<i32>,
     pub(crate) shape: PrepShape,
     /// The history rows the convolution reads: `history` lags, each of `kv * 128` words.
@@ -411,8 +410,8 @@ impl Frame {
     }
 }
 
-/// The rules of the CUDA adapter, in its order: the scale and its position, the shape, the
-/// limits, then the fifteen ranges, each of its bytes, and every pair apart.
+/// The rules of the CUDA adapter, in its order: the scale and its position, the shape. Then come
+/// the limits, the fifteen ranges, each of its bytes, and the rule that every pair is apart.
 fn plan_prep(shared: &Shared, call: &PrepCall<'_>) -> Result<PrepPlan, EngError> {
     let PrepCall {
         q,
@@ -531,8 +530,8 @@ fn norm() -> f32 {
     (PREP_TAPS as f32 + 1.0).sqrt().recip()
 }
 
-/// The position scale, the CUDA `log_query_scale` rule on the host: exactly 1 below the floor,
-/// else `1 + alpha * ln((pos + 1) / floor)`, the division, the product and the add each one
+/// The position scale, the CUDA `log_query_scale` rule on the host: exactly 1 below the floor, else
+/// `1 + alpha * ln((pos + 1) / floor)`. The division, the product and the add are each one
 /// rounding, the logarithm in double and rounded once.
 pub(crate) fn position_scale(position: i32, scale: LogScale) -> f32 {
     if position < scale.floor as i32 {

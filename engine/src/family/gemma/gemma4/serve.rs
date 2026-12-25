@@ -1,14 +1,13 @@
 //! The serving wrap of the resident Bolt executor.
 //!
-//! One session serves a request at a time; `max_seqs` above one (the default plans it from free
-//! memory) serves several sessions in one decode window. The token side is the shared `DecodeSession`
-//! (`family::session`): it owns the committed tokens, the pending token and
-//! the finish rules (cancel, length, end of sequence, context limit). The
-//! model side is a `TokenStepper` that feeds prompt rows cache-only and reads
-//! the capped logits of a decode step; host sampling draws from that row.
-//! Prompt rows run the cache-writing layer prefix only (the shared layers
-//! after the prefix write no cache cells and feed nothing but the final norm);
-//! the pending token's decode runs the head.
+//! One session serves a request at a time. `max_seqs` above one (the default plans it from free
+//! memory) serves several sessions in one decode window. The token side is the shared
+//! `DecodeSession` (`family::session`): it owns the committed tokens, the pending token and the
+//! finish rules (cancel, length, end of sequence, context limit). The model side is a
+//! `TokenStepper` that feeds prompt rows cache-only and reads the capped logits of a decode step.
+//! Host sampling draws from that row. Prompt rows run the cache-writing layer prefix only (the
+//! shared layers after the prefix write no cache cells and feed nothing but the final norm).
+//! The pending token's decode runs the head.
 
 use std::path::Path;
 
@@ -32,8 +31,8 @@ pub(crate) fn cuda_required(model: &Path) -> EngError {
 }
 
 /// Whether the weights file a model path names has the geometry the Bolt engine runs. The file's
-/// own header says so: no `config.json` or tokenizer file has to sit beside it. Serving and
-/// diagnostics share this gate; it is not a memory check.
+/// own header says so: no `config.json` or tokenizer file has to sit beside it. Serving
+/// and diagnostics share this gate. It is not a memory check.
 pub(crate) fn check_checkpoint(model_path: &Path) -> Result<(), EngError> {
     bolt_geometry(model_path).map_err(|cause| {
         EngError::BadRequest(format!(
@@ -46,8 +45,8 @@ pub(crate) fn check_checkpoint(model_path: &Path) -> Result<(), EngError> {
 }
 
 /// The weights files of a model path that the load's own opener (`open_bolt_weights`, called by
-/// `load_choosing`) accepts, largest first: the only files the load may choose among. When none
-/// is accepted, the error is the largest file's.
+/// `load_choosing`) accepts, largest first: the only files the load may choose among. For a model
+/// path without an accepted file, the error is the largest file's.
 pub(crate) fn bolt_files(
     model_path: &Path,
 ) -> Result<Vec<crate::family::gguf_select::GgufFile>, EngError> {
@@ -140,9 +139,9 @@ mod device {
         tokenizer::DecodeBatch,
     };
 
-    /// The token side is the shared `DecodeSession`; `pos` is the model cache
-    /// position (the number of tokens fed); `seq` holds the KV planes and position
-    /// words of this session. The finish rules live in `family::session`, not here.
+    /// The token side is the shared `DecodeSession`. `pos` is the model cache position (the number
+    /// of tokens fed). `seq` holds the KV planes and position words of this session. The finish
+    /// rules live in `family::session`, not here.
     pub(crate) struct BoltSession {
         core: DecodeSession,
         pos: usize,
@@ -152,26 +151,27 @@ mod device {
     pub(crate) struct BoltServe {
         model: Bolt,
         eos: Vec<u32>,
-        /// Prefix store with no roots and one entry for each session the host funds. An entry is a
-        /// copy of the saving session's cache below its position, held in host memory: every
-        /// position of the full-attention layers and the last window of the sliding layers. A
-        /// restore writes it into any session, so reuse works whatever the number of sessions and
-        /// whichever pooled session serves the next request. Host memory, not a device slab,
-        /// because the device memory belongs to the sessions' planes: an entry is at most one
-        /// session's kept cache (283 MiB at 32,768 positions: 8,704 bytes a position and the
-        /// 10.6 MiB window) and costs a transfer over the bus (about 46 MB for a 4,000-token
-        /// prefix), where recomputing the prefix costs its whole prefill.
+        /// Prefix store with no roots and one entry for each session the host funds. An entry is
+        /// a copy of the saving session's cache below its position, held in host memory. The copy
+        /// contains every position of the full-attention layers and the last window of the
+        /// sliding layers. A restore writes the entry into any session, so reuse works whatever
+        /// the number of sessions and whichever pooled session serves the next request.
+        /// The entries live in host memory, not a device slab, because the device memory
+        /// belongs to the sessions' planes. The reason is also the trade-off. An entry is at most
+        /// one session's kept cache (283 MiB at 32,768 positions: 8,704 bytes a position
+        /// and the 10.6 MiB window). An entry costs a transfer over the bus (about 46 MB for a
+        /// 4,000-token prefix), where recomputing the prefix costs its whole prefill.
         prefix: PrefixStore<BoltSnapshot, PrefixIdentity>,
-        /// The load-time identity half of the prefix path: constant for one loaded Bolt, so
-        /// live behaviour is unchanged; a persisted or cross-step store refuses entries another
-        /// load wrote. Empty for now: the Bolt loader reads the GGUF header digest at open
-        /// but does not retain it, and threading it means widening `bolt::load`'s return; this
-        /// seam takes it when that return widens.
+        /// The load-time identity half of the prefix path: constant for one loaded Bolt, so live
+        /// behaviour is unchanged. A persisted or cross-step store refuses entries another load
+        /// wrote. Empty for now: the Bolt loader reads the GGUF header digest at open but does not
+        /// retain it. Threading the digest means widening `bolt::load`'s return. This seam takes
+        /// the digest after that return widens.
         identity: PrefixIdentity,
-        /// The least free VRAM seen while serving, read at the first prefill and decode, at the
-        /// largest prefill piece and when more sessions are live (a throttled reading).
+        /// The least free VRAM seen while serving. The marks take a throttled reading at the
+        /// first prefill and decode, at the largest prefill piece, and with more sessions live.
         marks: crate::family::mem::fill::FreeMarks,
-        /// The sessions the engine serves at once; the worker reads it after start.
+        /// The sessions the engine serves at once. The worker reads it after start.
         max_seqs: usize,
         /// The even share of the pool among the sessions, for the start line: a session holds the
         /// cells of its tokens and grows from there.
@@ -183,7 +183,7 @@ mod device {
         prefix_hit: PrefixHit,
         prefix_uncached: u32,
         prefix_shadow: Option<ShadowLcp>,
-        /// The on-disk tier behind the host store, when it runs.
+        /// The on-disk tier behind the host store, for a host store that has one.
         disk: Option<HostStoreDisk>,
         /// The tier facts of the last restore, for `prefix_report`.
         prefix_tier: PrefixTier,
@@ -349,13 +349,12 @@ mod device {
             Ok(session)
         }
 
-        /// Sizes the session's cells to the request, leased from the pool: a request that names
-        /// its generation limit holds the prompt and the limit, one that names none holds the
-        /// even share, and a prompt above the share holds what it needs while the pool can
-        /// fund it. A pool that cannot fund the prompt yet refuses with a memory-plan error and
-        /// the worker queues the request until a session lets go. The planes are released
-        /// before the new ones are allocated and their contents are not kept: this runs before
-        /// any prefix restore.
+        /// Sizes the session's cells to the request, leased from the pool. A request that names its
+        /// generation limit holds the prompt and the limit. A request that names none holds the
+        /// even share. A prompt above the share holds what it needs while the pool can fund it.
+        /// A pool that cannot fund the prompt yet refuses with a memory-plan error and the worker
+        /// queues the request until a session lets go. The planes are released before the new ones
+        /// are allocated and their contents are not kept: this runs before any prefix restore.
         fn reset_for_request(
             &mut self,
             st: &mut Self::Session,
@@ -502,11 +501,10 @@ mod device {
 
         fn boundary(&mut self, _st: &mut Self::Session) {}
 
-        /// Saves a copy of the session's cache cells below its position as an entry of the
-        /// store. The session rules (the pending token, the strict key match) are
-        /// `DecodeSession`'s; the model state at the save point is the cells `0..pos`. A host
-        /// that cannot hold the copy refuses with a memory-plan error, which the store treats as
-        /// a denied save.
+        /// Saves a copy of the session's cache cells below its position as an entry of the store.
+        /// The session rules (the pending token, the strict key match) are `DecodeSession`'s.
+        /// The model state at the save point is the cells `0..pos`. A host that cannot hold the
+        /// copy refuses with a memory-plan error, which the store treats as a denied save.
         fn save_prefix(
             &mut self,
             st: &Self::Session,
@@ -539,7 +537,7 @@ mod device {
         }
 
         /// Writes the saved entry into the (reset) session and moves its position to the entry's.
-        /// The cells above stay as they are; every read is bounded by the position word and the
+        /// The cells above stay as they are. Every read is bounded by the position word and the
         /// tail prefill that follows overwrites them. Any session can take any entry.
         fn restore_prefix(
             &mut self,
@@ -585,8 +583,8 @@ mod device {
             Ok(covered)
         }
 
-        /// The entries the store holds, the host bytes of their copies, and the facts of the
-        /// last restore, for the request log and the usage report.
+        /// The entries the store holds, the host bytes of their copies, and the facts of the last
+        /// restore. The request log and the usage report use the result.
         fn prefix_report(&self) -> Option<PrefixReport> {
             let stored = self.prefix.roots_len() + self.prefix.entries_len();
             Some(PrefixReport {
@@ -616,7 +614,7 @@ mod device {
             DiskOwner::disk_pending(self)
         }
 
-        /// Advances pending spill writes at idle pace when no request is active.
+        /// Advances pending spill writes at idle pace with no active request.
         fn background_step(&mut self) {
             self.pump_disk_phase(PumpPhase::Idle);
         }
@@ -883,11 +881,11 @@ mod device {
         plan_seqs(inputs, seqs.explicit())
     }
 
-    /// The prefix store the start gives the executor, and the plan behind it. It holds host copies
-    /// of up to a whole session's cache, one entry for each conversation the engine serves at
-    /// once, as many as the host funds. A configuration that turns reuse off keeps nothing. No
-    /// roots: a prompt has no stable head to pin. `host` reads the host facts and runs only when
-    /// reuse is on.
+    /// The prefix store the start gives the executor, and the plan behind it. The store holds host
+    /// copies of up to a whole session's cache. It keeps one entry for each conversation the engine
+    /// serves at once, as many as the host funds. A configuration that turns reuse off keeps
+    /// nothing. No roots: a prompt has no stable head to pin. `host` reads the host facts and runs
+    /// only with reuse on.
     fn prefix_store(
         prefix_reuse: bool,
         budget: impl FnOnce() -> Option<u64>,
@@ -907,9 +905,9 @@ mod device {
     }
 
     /// `model_path` is the model directory or one `.gguf` file in it. A directory with several
-    /// `.gguf` files serves the highest-precision one that the device memory admits; `seqs`
-    /// is the explicit session count or the count the free memory funds. Several sessions turn
-    /// the decode graph off, and the start line says so; prefix reuse works at every count.
+    /// `.gguf` files serves the highest-precision one that the device memory admits. `seqs` is the
+    /// explicit session count or the count the free memory funds. Several sessions turn the decode
+    /// graph off, and the start line says so. Prefix reuse works at every count.
     pub(crate) fn start_bolt_engine(
         model_path: &Path,
         tokenizer_dir: &Path,

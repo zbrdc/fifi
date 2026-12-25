@@ -65,16 +65,14 @@ fn stage_fence(k: &mut MlxKernels, label: &str, tensor: &ExecutionTensor) -> Res
     Ok(())
 }
 
-/// Async chain: decode layers per evaluate group when the chain is on. 49 layers -> 13
-/// roots.
+/// Async chain: decode layers per evaluate group with the chain on. 49 layers -> 13 roots.
 pub(crate) const GROUP_LAYERS: usize = 4;
 
-/// Async-chain switch: one-row chunks (decode steps and single-row prefill pieces) are
-/// grouped into `GROUP_LAYERS`-layer evaluate chains. Default ON (an A/B run measured
-/// step 0.1038 -> 0.0774 s with bitwise-identical logits); the fail-safe rollback is
-/// `FIFI_FLINT_MLX_ASYNC_CHAIN=0` (or any non-enable value — see
-/// `env_switch::env_allows_default_on`). Read once per process, and the effective state
-/// is logged once at that read.
+/// Async-chain switch: one-row chunks (decode steps and single-row prefill pieces) are grouped into
+/// `GROUP_LAYERS`-layer evaluate chains. Default ON (an A/B run measured step 0.1038 -> 0.0774 s
+/// with bitwise-identical logits). The fail-safe rollback is `FIFI_FLINT_MLX_ASYNC_CHAIN=0` (or any
+/// non-enable value — see `env_switch::env_allows_default_on`). Read once per process, and the
+/// effective state is logged once at that read.
 pub(in crate::family::flint) fn async_chain_flagged() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| {
@@ -85,10 +83,9 @@ pub(in crate::family::flint) fn async_chain_flagged() -> bool {
     })
 }
 
-/// Residual-coalesce switch: same fail-safe default-on polarity and once-per-process
-/// read as the async chain. Default on (an A/B run measured 83.0 -> 72.1 ms/forward with
-/// bitwise-identical trajectories); the rollback is any non-enable value, `=0`
-/// documented.
+/// Residual-coalesce switch: same fail-safe default-on polarity and once-per-process read as the
+/// async chain. Default on (an A/B run measured 83.0 -> 72.1 ms/forward with bitwise-identical
+/// trajectories). The rollback is any non-enable value, `=0` documented.
 pub(in crate::family::flint) fn coalesce_residual_flagged() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| {
@@ -98,17 +95,16 @@ pub(in crate::family::flint) fn coalesce_residual_flagged() -> bool {
     })
 }
 
-/// FIFI_FLINT_MLX_RING_VIEW routes full-attention KV planes onto the shape of the
-/// Qwen3.6 KV path: the plane is appended in place and attention consumes the whole
-/// plane (the kernel receives len = p0+1 separately from the plane's row count), instead
-/// of materializing the chronological union per step (~227k KV rows/step measured at a
-/// 4k prefix; the history side of that union was already a view). SWA planes keep their
-/// bounded two-slice union; safety rests on MLX donating in place only when the handle
-/// is unique, never on any capacity change. Default ON; the fail-safe rollback (`=0`,
-/// any non-enable value, non-UTF-8) stays off so a mis-set rollback cannot fail
-/// silently. Pure mapping from the environment value to the flag, testable without
-/// poisoning the process-wide OnceLock: absent keeps the default ON; once set, only the
-/// explicit enable words stay on; non-UTF-8 and every other value roll back OFF (the
+/// FIFI_FLINT_MLX_RING_VIEW routes full-attention KV planes onto the shape of the Qwen3.6 KV path.
+/// The plane is appended in place, and attention consumes the whole plane instead of materializing
+/// the chronological union per step. The kernel receives len = p0+1 separately from the plane's row
+/// count. At a 4k prefix, the union measured ~227k KV rows/step. The history side of that union was
+/// already a view. SWA planes keep their bounded two-slice union. Safety rests on MLX donating in
+/// place only with a unique handle, never on any capacity change. Default ON. The fail-safe
+/// rollback (`=0`, any non-enable value, non-UTF-8) stays off, so a mis-set rollback cannot fail
+/// silently. Pure mapping from the environment value to the flag, testable without poisoning the
+/// process-wide OnceLock: absent keeps the default ON. For a set value, only the explicit enable
+/// words stay on. Non-UTF-8 and every other value roll back OFF (the
 /// `env_allows_default_on` polarity).
 pub(in crate::family::flint) fn ring_view_env_flag(
     value: std::result::Result<String, std::env::VarError>,
@@ -140,11 +136,10 @@ pub(in crate::family::flint) fn ring_view_flagged() -> bool {
     })
 }
 
-/// The geometry a chunk must have before the ring-view route may arm.
-/// Bundled (not five positional bools) because every field is part of one
-/// safety argument: `chained` comes from the CALLER's commit choice, never
-/// from the global chain flag, so a fenced caller cannot meet the route by
-/// accident and then hit the guarded-commit rejection.
+/// The geometry a chunk must have before the ring-view route may arm. Bundled (not five positional
+/// bools) because every field is part of one safety argument. In that argument, `chained` comes
+/// from the CALLER's commit choice, never from the global chain flag. Thus a fenced caller cannot
+/// meet the route by accident and then hit the guarded-commit rejection.
 pub(in crate::family::flint) struct RingViewGeometry {
     pub(in crate::family::flint) full: bool,
     pub(in crate::family::flint) wrapped: bool,
@@ -152,10 +147,9 @@ pub(in crate::family::flint) struct RingViewGeometry {
     pub(in crate::family::flint) chained: bool,
 }
 
-/// The pure routing predicate: arm only for a full-attention plane whose
-/// one-row chunk does not wrap the ring, committed by the chained commit,
-/// with the flag set. Pure in `flagged` so both polarities are unit-tested
-/// without poisoning the process-wide OnceLock.
+/// The pure routing predicate: arm only for a full-attention plane whose one-row chunk does not
+/// wrap the ring, committed by the chained commit. The flag must also be set. Pure in `flagged`
+/// so both polarities are unit-tested without poisoning the process-wide OnceLock.
 pub(in crate::family::flint) fn ring_view_routes_with(
     geo: RingViewGeometry,
     flagged: bool,
@@ -168,14 +162,12 @@ pub(in crate::family::flint) fn ring_view_routes(geo: RingViewGeometry) -> bool 
     ring_view_routes_with(geo, ring_view_flagged())
 }
 
-/// Prefill-group chaining switch (an attribution run measured the fenced
-/// `Plane::commit_chunk` costs 8.4 ms x 392 on pp4096 while the chained commit is
-/// graph-ordered and fence-free). Default OFF: multi-row chunks keep the reviewed
-/// per-layer-fence path until the A/B proves >=+10% pp4096 tok/s. Rollback is
-/// `FIFI_FLINT_MLX_PREFILL_CHAIN=0` (or any non-enable value). Memory note: a chained
-/// multi-row group holds up to GROUP_LAYERS layers of un-rooted graph (chunk-sized
-/// activations) before the boundary evaluate retires them — the retire cap still bounds
-/// it.
+/// Prefill-group chaining switch (an attribution run measured the fenced `Plane::commit_chunk`
+/// costs 8.4 ms x 392 on pp4096 while the chained commit is graph-ordered and fence-free). Default
+/// OFF: multi-row chunks keep the reviewed per-layer-fence path until the A/B proves >=+10% pp4096
+/// tok/s. Rollback is `FIFI_FLINT_MLX_PREFILL_CHAIN=0` (or any non-enable value). Memory note: a
+/// chained multi-row group holds up to GROUP_LAYERS layers of un-rooted graph (chunk-sized
+/// activations) before the boundary evaluate retires them. The retire cap still bounds that graph.
 pub(in crate::family::flint) fn prefill_chain_flagged() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| {
@@ -189,11 +181,10 @@ pub(in crate::family::flint) fn prefill_chain_flagged() -> bool {
     })
 }
 
-/// The chain routes one-row chunks (decode steps and single-row prefill
-/// pieces) on the async-chain flag alone, and multi-row prefill chunks
-/// only when the prefill-chain switch additionally arms them (default
-/// OFF; the fenced per-layer commit stays the reviewed default for
-/// prefill).
+/// The chain routes one-row chunks (decode steps and single-row prefill pieces) on the async-chain
+/// flag alone. The chain routes multi-row prefill chunks only with the prefill-chain switch
+/// additionally arming them. The switch is OFF by default. The fenced per-layer commit stays the
+/// reviewed default for prefill.
 fn chain_routes_with(rows: u32, prefill_armed: bool) -> bool {
     rows == 1 || (prefill_armed && rows > 1)
 }

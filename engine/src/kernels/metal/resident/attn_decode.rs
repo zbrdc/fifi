@@ -1,6 +1,6 @@
 //! Causal GQA attention over fp16 KV caches on Metal (single-token decode and causal chunk
-//! prefill), with optional output gate, optional per-head zero-value sink logits, and optional
-//! sliding window + ring cache layout.
+//! prefill). The options are an output gate, per-head zero-value sink logits, and a sliding
+//! window + ring cache layout.
 
 use crate::EngError;
 
@@ -38,9 +38,10 @@ fn prefill_tiled_kernel(head_dim: usize, bq: usize) -> &'static str {
     }
 }
 
-/// Selects the FlashAttention-2 query tile height for tiled prefill: `16` (2 simdgroups, 64
-/// threads) for short chunks `16..24` to avoid idle simdgroups, and `32` (4 simdgroups, 128
-/// threads) for `m >= 24` (measured +6.5% faster and -2.1% mJ/tok on M4 Max at 4K prefill).
+/// Selects the FlashAttention-2 query tile height for tiled prefill. The height is `16` (2
+/// simdgroups, 64 threads) for short chunks `16..24` to avoid idle simdgroups. The height is `32`
+/// (4 simdgroups, 128 threads) for `m >= 24`, measured +6.5% faster and -2.1% mJ/tok on M4 Max at
+/// 4K prefill.
 fn prefill_tile_bq(m: usize) -> usize {
     if m < 24 { 16 } else { 32 }
 }

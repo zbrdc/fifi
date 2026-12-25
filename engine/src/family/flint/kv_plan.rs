@@ -38,7 +38,7 @@ const FLINT_KV_ROW: KvRowShape = KvRowShape {
 )]
 impl KvStorage {
     /// The shared-format identity of this storage: the byte arithmetic lives in
-    /// `family::kv_format`; this mapping carries only the family vocabulary.
+    /// `family::kv_format`. This mapping carries only the family vocabulary.
     pub(crate) fn format(self) -> KvFormat {
         match self {
             Self::F16 => KvFormat::F16,
@@ -47,12 +47,11 @@ impl KvStorage {
         }
     }
 
-    /// Payload and scale bytes per row of one K or V plane, computed by the
-    /// shared format. This is the production path; Flint's fixed geometry
-    /// (128 divides into 32-wide groups, 4*128 elements) cannot trip the
-    /// shared refusals, so the error arm is unreachable and folds onto the
-    /// family's byte-error text. The literal test in `kv_plan_tests` keeps
-    /// the equality to the old numbers honest.
+    /// Payload and scale bytes per row of one K or V plane, computed by the shared format. This is
+    /// the production path. Flint's fixed geometry (128 divides into 32-wide groups, 4*128
+    /// elements) cannot trip the shared refusals. Thus the error arm is unreachable and folds onto
+    /// the family's byte-error text. The literal test in `kv_plan_tests` keeps the equality to the
+    /// old numbers honest.
     pub(crate) fn checked_plane_row_bytes(self) -> Result<(usize, usize), EngError> {
         let format = self.format();
         match (
@@ -80,29 +79,28 @@ impl KvStorage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvPlan {
     context_rows: usize,
-    /// Per-plane storage; K and V may differ (profile parameter: "q8k"
-    /// quantizes K and keeps V at F16). `with_storage` sets both together
-    /// and stays the default uniform path.
+    /// Per-plane storage. K and V may differ (profile parameter: "q8k" quantizes K and keeps V at
+    /// F16). `with_storage` sets both together and stays the default uniform path.
     k_storage: KvStorage,
     v_storage: KvStorage,
     cache_rows: [usize; LAYERS],
     snapshots: Option<SnapshotPlan>,
     /// Most rows one append may carry.
     chunk_rows: usize,
-    /// Ring attention window the capacities were computed with; production
-    /// [`Self::new`] always passes WINDOW, tests may substitute a smaller one.
+    /// Ring attention window the capacities were computed with. Production [`Self::new`] always
+    /// passes WINDOW. Tests may substitute a smaller window.
     window: usize,
 }
 
 impl KvPlan {
     /// The caller admits backend context/chunk limits first. False retains full capacities
-    /// and disables these checkpoints; no environment variable or native state is changed.
+    /// and disables these checkpoints. No environment variable or native state is changed.
     pub fn new(context: usize, chunk_rows: usize, ring_enabled: bool) -> Result<Self, EngError> {
         Self::new_with_window(context, chunk_rows, ring_enabled, WINDOW)
     }
 
-    /// Test-only variant of [`Self::new`] substituting the ring window so a short walk
-    /// still crosses the wrap boundary; absent from production builds.
+    /// Test-only variant of [`Self::new`] substituting the ring window so a short walk still
+    /// crosses the wrap boundary. Absent from production builds.
     #[cfg(test)]
     pub(crate) fn new_test_window(
         context: usize,
@@ -166,8 +164,8 @@ impl KvPlan {
         self
     }
 
-    /// Per-plane profile parameter; only an explicit mixed profile
-    /// (settings "q8k") reaches a non-uniform plan.
+    /// Per-plane profile parameter. Only an explicit mixed profile (settings "q8k") reaches a
+    /// non-uniform plan.
     #[cfg_attr(
         not(test),
         allow(
@@ -199,10 +197,9 @@ impl KvPlan {
         self.v_storage
     }
 
-    /// Encoded (K, V) row bytes for one cache position, each plane on its
-    /// own storage, computed by the shared format per plane. Returns the
-    /// shared refusal if either plane's geometry is rejected; Flint's fixed
-    /// geometry never trips it. Tests unwrap, production propagates.
+    /// Encoded (K, V) row bytes for one cache position, each plane on its own storage, computed by
+    /// the shared format per plane. Returns the shared refusal for a rejected geometry of either
+    /// plane. Flint's fixed geometry never trips that refusal. Tests unwrap, production propagates.
     #[cfg(test)]
     pub(crate) fn per_plane_row_bytes(&self) -> Result<(usize, usize), EngError> {
         let k = self.k_storage.checked_plane_row_bytes()?;

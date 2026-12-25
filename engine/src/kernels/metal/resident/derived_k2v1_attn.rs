@@ -78,9 +78,10 @@ pub(crate) fn recommended_tile_g(n_splits: usize) -> usize {
     if n_splits <= 24 { 2 } else { 4 }
 }
 
-/// Selects the measured optimal `tile_g` for full-layer (`256`-page) multi-page 3-D dispatch on
-/// Apple Silicon: `2` for `head_dim > 128` (cuts live registers from `u_acc`, measured `1.08x`
-/// faster bit-exact) and `4` for `head_dim <= 128` (uses the `kDimMax=128` specialization).
+/// Selects the measured optimal `tile_g` for full-layer (`256`-page) multi-page 3-D dispatch
+/// on Apple Silicon. The selection is `2` for `head_dim > 128` (cuts live registers from
+/// `u_acc`, measured `1.08x` faster bit-exact) and `4` for `head_dim <= 128` (uses the
+/// `kDimMax=128` specialization).
 pub(crate) fn recommended_multipage_tile_g(head_dim: usize) -> usize {
     if head_dim > 128 { 2 } else { 4 }
 }
@@ -125,7 +126,7 @@ pub(crate) struct DerivedExactTailShape {
     pub(crate) sealed_rows: usize,
     pub(crate) n_splits: usize,
     pub(crate) ring_mode: bool,
-    /// `-1` reads device `kv_len` (decode, `m_rows == 1`); `>= 0` computes causal `p0 + q_row + 1`.
+    /// `-1` reads device `kv_len` (decode, `m_rows == 1`). `>= 0` computes causal `p0 + q_row + 1`.
     pub(crate) p0: i32,
     pub(crate) m_rows: usize,
     pub(crate) scale: f32,
@@ -516,8 +517,9 @@ impl MetalContext {
         self.derived_k2v1_attn_gqa_pages_with_mode(call, tile_g, n_pages, table_shared, false)
     }
 
-    /// Dispatches `n_pages` contiguous `DerivedPage`s, selecting the specialized exact-`K2V1`
-    /// kernel when `exact_k2v1` is `true` (fails closed with `status |= 4` on non-exact pages).
+    /// Dispatches `n_pages` contiguous `DerivedPage`s. For `exact_k2v1` set to `true`, the function
+    /// selects the specialized exact-`K2V1` kernel, which fails closed with `status |= 4` on
+    /// non-exact pages.
     pub(crate) fn derived_k2v1_attn_gqa_pages_with_mode(
         &self,
         call: DerivedK2v1GqaCall<'_>,
@@ -977,8 +979,8 @@ impl Frame {
         self.encode(&kernel, &bindings, &bytes, grid, [THREADS, 1, 1], 1)
     }
 
-    /// Encodes FP16 K/V rows into packed `DerivedPage` `u32` code words (dispatches `_d128` when
-    /// `head_dim <= 128`).
+    /// Encodes FP16 K/V rows into packed `DerivedPage` `u32` code words. For `head_dim <= 128`, the
+    /// function dispatches `_d128`.
     pub(crate) fn derived_kv_encode_pack(
         &mut self,
         call: DerivedKvPackCall<'_>,

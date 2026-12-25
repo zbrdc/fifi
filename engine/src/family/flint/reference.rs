@@ -1,9 +1,9 @@
 //! Scalar, weight-free oracles and absolute-position window planning for Flint.
 //!
-//! The publisher's pinned `flint_sglang-0.1.4` model defines `softmax_offset`
-//! as a per-query-head *logit*, independent of the QK scale. Its FA4 sink fix
-//! rescales both the real-value accumulator and denominator when that logit
-//! exceeds the real-key maximum. A sink is not a token and has no V vector.
+//! The publisher's pinned `flint_sglang-0.1.4` model defines `softmax_offset` as a per-query-head
+//! *logit*, independent of the QK scale. Its FA4 sink fix rescales both the real-value accumulator
+//! and denominator for the per-query-head logit that exceeds the real-key maximum. A sink is not a
+//! token and has no V vector.
 
 use crate::EngError;
 
@@ -13,8 +13,8 @@ fn bad(message: &str) -> EngError {
 
 pub use crate::family::step::derived_attention::AttentionPartial;
 
-/// Inclusive-current-token local attention over a whole appended query chunk.
-/// Uses absolute positions; physical ring slots never determine causality.
+/// Inclusive-current-token local attention over a whole appended query chunk. Uses absolute
+/// positions. Physical ring slots never determine causality.
 #[derive(Clone, Copy, Debug)]
 pub struct ChunkWindow {
     window: usize,
@@ -33,7 +33,7 @@ impl ChunkWindow {
         Ok(Self { window, start, end })
     }
 
-    /// Union of all query windows; must survive until the earliest query runs.
+    /// Union of all query windows. Must survive until the earliest query runs.
     pub fn live_range(&self) -> std::ops::Range<usize> {
         self.start.saturating_sub(self.window - 1)..self.end
     }
@@ -82,8 +82,8 @@ pub fn swiglu(gate: &[f32], up: &[f32]) -> Result<Vec<f32>, EngError> {
         .collect())
 }
 
-/// One D128 Q/K head, direct gamma RMSNorm followed by optional half-split
-/// RoPE. Full layers pass None; local layers pass the absolute token position.
+/// One D128 Q/K head, direct gamma RMSNorm followed by optional half-split RoPE. Full layers pass
+/// None. Local layers pass the absolute token position.
 pub fn qk_head(
     values: &[f32],
     gamma: &[f32],

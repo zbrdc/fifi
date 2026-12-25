@@ -18,13 +18,12 @@ fn field(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update(bytes);
 }
 
-/// The pack fingerprint: sha256 of the pack's `SHA256SUMS` manifest
-/// (trusted unverified — a stale shard under a matching manifest keeps
-/// the fingerprint; the manifest is the publisher's own digest list), or
-/// — when the pack ships none — a streaming sha256 over `config.json`
-/// and every `*.safetensors` shard as (relative name, length, bytes),
-/// one 1 MiB read at a time. A requantized or re-sharded pack can never
-/// match another's parks.
+/// The pack fingerprint: sha256 of the pack's `SHA256SUMS` manifest (trusted unverified). A stale
+/// shard under a matching manifest keeps the fingerprint. The manifest is the publisher's own
+/// digest list. For a pack that ships none, the fingerprint is a streaming sha256 over
+/// `config.json` and every `*.safetensors` shard. The function hashes each file as (relative name,
+/// length, bytes), one 1 MiB read at a time. A requantized or re-sharded pack can never match
+/// another's parks.
 pub(super) fn pack_fingerprint(root: &Path) -> Result<[u8; 32], EngError> {
     let unreadable = |what: &str, e: std::io::Error| {
         EngError::Checkpoint(format!("pack fingerprint: {what}: {e}"))
@@ -94,14 +93,12 @@ pub(super) fn pack_fingerprint(root: &Path) -> Result<[u8; 32], EngError> {
     Ok(hasher.finalize().into())
 }
 
-/// The cache-configuration hash: sha256 over everything the payload
-/// encoding depends on beside the profile — the KV profile string, the
-/// prefill numeric path (steps vs chunked and the chunk size, taken
-/// from the engine's configuration), the serialized row-block size, the
-/// context limit, and the layer-major walk (0 token-major, 1 tiles, 2 jobs; the
-/// three are different numeric paths). Every field is
-/// length-prefixed. A change in any input means a park built under the
-/// old configuration can never restore.
+/// The cache-configuration hash: sha256 over everything the payload encoding depends on beside the
+/// profile. These inputs are the KV profile string and the prefill numeric path (steps vs chunked
+/// and the chunk size, taken from the engine's configuration). The inputs also include the
+/// serialized row-block size, the context limit, and the layer-major walk (0 token-major, 1 tiles,
+/// 2 jobs). These three walk values are different numeric paths. Every field is length-prefixed. A
+/// change in any input means a park built under the old configuration can never restore.
 pub(super) fn cache_config_hash(
     kv_profile: &str,
     chunked_prefill: bool,

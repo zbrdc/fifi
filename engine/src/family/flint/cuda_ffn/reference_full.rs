@@ -1,4 +1,4 @@
-//! Independent CPU trajectory for the eight frozen prefixes; no CUDA outputs enter it.
+//! Independent CPU trajectory for the eight frozen prefixes. No CUDA outputs enter it.
 
 use super::*;
 use crate::family::flint::cuda_ffn::{real_model, reference::real::run};

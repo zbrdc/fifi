@@ -1,4 +1,4 @@
-//! Staged mixed-residency Flint FFN; the serving factory is not wired here.
+//! Staged mixed-residency Flint FFN. The serving factory is not wired here.
 
 mod prepared;
 mod source;
@@ -28,8 +28,8 @@ fn block(rows: usize) -> Result<FfnBlock, EngError> {
     )
 }
 
-/// Reserve before hot placement; includes both banks and raw/repacked overlap in each slot.
-/// The row workspace is an upper bound, not a claim of measured peak memory.
+/// Reserve before hot placement. The reserve includes both banks and raw/repacked overlap in each
+/// slot. The row workspace is an upper bound, not a claim of measured peak memory.
 pub(super) fn plan(rows: usize) -> Result<StreamBankPlan, EngError> {
     let block = block(rows)?;
     let pair = (16 * HIDDEN + 32 * INTERMEDIATE) as u64 * 4 + 256;

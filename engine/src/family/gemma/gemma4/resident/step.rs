@@ -20,9 +20,9 @@ pub(crate) fn embed_scale() -> f32 {
     (HIDDEN as f32).sqrt()
 }
 
-/// Which residual buffers one layer reads and writes.
-/// `current` is the buffer holding the finished output of the previous layer; the layer
-/// writes `out`, and the next layer reads `out`, so the rotation is data, not arithmetic.
+/// Which residual buffers one layer reads and writes. `current` is the buffer holding the finished
+/// output of the previous layer. The layer writes `out`, and the next layer reads `out`, so the
+/// rotation is data, not arithmetic.
 pub(super) fn layer_buffers(current: usize) -> (usize, usize, usize, usize) {
     match current {
         1 => (1, 2, 3, 0),
@@ -35,8 +35,8 @@ pub(super) fn layer_buffers(current: usize) -> (usize, usize, usize, usize) {
 impl Gemma {
     pub(crate) const PREFILL_BATCH: usize = 8;
 
-    /// Runs a bounded prompt batch. Only its last row can produce logits.
-    /// Scratch grows once; each batch drains the stream exactly once after all layers.
+    /// Runs a bounded prompt batch. Only its last row can produce logits. Scratch grows once.
+    /// Each batch drains the stream exactly once after all layers.
     pub(crate) fn prefill_batch(
         &mut self,
         tokens: &[u32],

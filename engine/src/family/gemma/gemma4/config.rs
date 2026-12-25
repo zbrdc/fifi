@@ -6,10 +6,10 @@ use crate::{EngError, checkpoint_json::UniqueValue};
 const ARCHITECTURE: &str = "Gemma4UnifiedForConditionalGeneration";
 const BOLT_ARCHITECTURE: &str = "Gemma4ForConditionalGeneration";
 
-/// How many sessions the Bolt engine serves at once: an explicit positive count, or `auto`
-/// (the default), which asks the sequence planner for the count the free device memory funds
-/// after the first session. Sessions are allocated when requests need them, so a lone client
-/// holds one session and the window rows of the plan.
+/// How many sessions the Bolt engine serves at once: an explicit positive count, or `auto` (the
+/// default). The default asks the sequence planner for the count the free device memory funds
+/// after the first session. A session is allocated at the time a request needs one. Thus a lone
+/// client holds one session and the window rows of the plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RawMaxSeqs")]
 pub(crate) enum MaxSeqs {
@@ -84,14 +84,14 @@ impl TryFrom<RawMaxSeqs> for MaxSeqs {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Gemma4Options {
-    /// The sessions served at once; absent means the count the free memory funds.
+    /// The sessions served at once. Absent means the count the free memory funds.
     #[cfg_attr(
         not(feature = "native-cuda"),
         allow(dead_code, reason = "only the CUDA starter reads the count")
     )]
     pub(crate) max_seqs: Option<MaxSeqs>,
     /// The prompt rows fed per tick while several sessions are live, over all cold sessions
-    /// together; absent means the automatic share.
+    /// together. Absent means the automatic share.
     #[cfg_attr(
         not(feature = "native-cuda"),
         allow(dead_code, reason = "only the CUDA starter reads the share")
@@ -141,7 +141,7 @@ impl TryFrom<RawPromptRows> for PromptRows {
 }
 
 impl Gemma4Options {
-    /// The explicit prompt share, if the entry sets one.
+    /// The explicit prompt share for an entry that sets one.
     #[cfg_attr(
         not(feature = "native-cuda"),
         allow(dead_code, reason = "only the CUDA starter reads the share")
@@ -272,10 +272,9 @@ pub fn check_humanizer_config(json: &[u8]) -> Result<(), EngError> {
 }
 
 /// The strict configuration check for the Nemotron 3.5 Bolt E4B checkpoint
-/// (`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16`): the base Gemma 4 architecture
-/// with two KV heads and eighteen shared-K/V layers. The multimodal checkpoint
-/// carries vision and audio sections this family does not serve; the check
-/// reads only the root identity and the text stack.
+/// (`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16`): the base Gemma 4 architecture with two KV heads
+/// and eighteen shared-K/V layers. The multimodal checkpoint carries vision and audio sections this
+/// family does not serve. The check reads only the root identity and the text stack.
 pub fn check_bolt_config(json: &[u8]) -> Result<(), EngError> {
     let root = serde_json::from_slice::<UniqueValue>(json)
         .map_err(|error| EngError::Checkpoint(format!("configuration JSON: {error}")))?

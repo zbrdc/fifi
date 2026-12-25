@@ -8,8 +8,8 @@ use crate::{
     tensor::{Dtype, ExecutionTensor},
 };
 
-/// Dense weights are already transposed `[in, out]`; packed weights retain
-/// checkpoint `[out, in]` layout, as required by the existing `mm`/`qmm` seams.
+/// Dense weights are already transposed `[in, out]`. Packed weights retain checkpoint `[out, in]`
+/// layout, as required by the existing `mm`/`qmm` seams.
 pub enum Projection<'a> {
     Dense(&'a ExecutionTensor),
     Packed(&'a ResidentPackedWeight),
@@ -46,8 +46,8 @@ pub fn expert(
     project(k, &w.down, &hidden)
 }
 
-/// Reuse the weighted-combine primitive; shared always has coefficient one.
-/// `expert_rows` is `[K,H]`, `weights` is `[K,1,1]`, shared is `[1,H]`, all F32.
+/// Reuse the weighted-combine primitive. Shared always has coefficient one. `expert_rows` is
+/// `[K,H]`, `weights` is `[K,1,1]`, shared is `[1,H]`, all F32.
 pub fn combine(
     k: &mut MlxKernels,
     expert_rows: &ExecutionTensor,
@@ -62,10 +62,10 @@ fn bad(message: &str) -> EngError {
     EngError::BadRequest(message.into())
 }
 
-/// QK head RMSNorm uses gamma directly, not Gemma's 1+gamma or V normalization.
-/// Q `[32,T,128]`, K `[4,T,128]`, per-family gamma vectors `[128]`.
-/// `rope=None` is REQUIRED on full layers; local layers pass their absolute
-/// chunk start. The caller obtains that layer policy from validated metadata.
+/// QK head RMSNorm uses gamma directly, not Gemma's 1+gamma or V normalization. Q `[32,T,128]`,
+/// K `[4,T,128]`, per-family gamma vectors `[128]`. `rope=None` is REQUIRED on full layers.
+/// Local layers pass their absolute chunk start. The caller obtains that layer policy from
+/// validated metadata.
 pub fn normalize_qk(
     kernels: &mut MlxKernels,
     qk: (&ExecutionTensor, &ExecutionTensor),
@@ -134,14 +134,13 @@ pub fn qk_scores(
     k.binary(BinaryOp::Add, &scaled, mask)
 }
 
-/// Scores `[32,T,S]` are already QK-scaled and masked; V is `[4,S,128]`.
-/// Sink `[32]` is the raw checkpoint `softmax_offset`, NOT multiplied by the
-/// QK scale. Concatenate it once, softmax once, discard its probability before
-/// the value product. Thus the sink never contributes V, including all-masked
-/// rows. Pass the COMPLETE key window/prefix, never call this independently on
-/// partitions then combine outputs. Partitioned kernels must merge sink-free
-/// statistics before adding the sink, as `reference::AttentionPartial` does.
-/// This composition materializes scores and is NOT a memory/performance claim.
+/// Scores `[32,T,S]` are already QK-scaled and masked. V is `[4,S,128]`. Sink `[32]` is the raw
+/// checkpoint `softmax_offset`, NOT multiplied by the QK scale. Concatenate it once, softmax once,
+/// discard its probability before the value product. Thus the sink never contributes V, including
+/// all-masked rows. Pass the COMPLETE key window/prefix, never call this independently on
+/// partitions then combine outputs. Partitioned kernels must merge sink-free statistics
+/// before adding the sink, as `reference::AttentionPartial` does. This composition materializes
+/// scores and is NOT a memory/performance claim.
 pub fn sink_attention(
     k: &mut MlxKernels,
     scores: &ExecutionTensor,

@@ -2,8 +2,8 @@
 //!
 //! Translates a `general.architecture == "flint"` GGUF header into the shared [`Layer`] recipe,
 //! per-visit [`attend::Dims`] (mixed Full-NoPE and SWA RoPE), per-visit [`SlidingWindow`] rings,
-//! and unbiased sigmoid routing so both `LoopStep` (CUDA) and `MetalStepRunner` (Metal) share one
-//! authoritative specification with zero duplicated parsing.
+//! and unbiased sigmoid routing. Thus both `LoopStep` (CUDA) and `MetalStepRunner` (Metal) share
+//! one authoritative specification with zero duplicated parsing.
 
 #![cfg_attr(
     not(any(
@@ -499,9 +499,9 @@ mod native_recipe {
     }
 }
 
-/// The shared step's dormant-KV plan for a Flint GGUF specification (`sliding_per_slot` omitted
-/// when no attention slot uses sliding windows). The family owns this builder; the shared step
-/// keeps the generic parts it calls.
+/// The shared step's dormant-KV plan for a Flint GGUF specification (`sliding_per_slot` omitted for
+/// a specification in which no attention slot uses sliding windows). The family owns this builder.
+/// The shared step keeps the generic parts this builder calls.
 #[cfg(feature = "native-cuda")]
 impl crate::family::step::dormant_exec::StepPlanSpec {
     pub(crate) fn from_flint(

@@ -1,9 +1,9 @@
 //! Nemotron Bolt E4B loader over the shared [`GemmaStep`] and [`IdsDeviceStep`].
 //!
-//! Opens validated Bolt E4B GGUF files via [`super::open_bolt_weights`], normalizes legacy or
-//! canonical PLE tensor spellings (slicing merged `per_layer_token_embd.weight` via
-//! [`super::gguf::ple_rows_from_merged`]), uploads weights with shared `project::cuda::matrix`,
-//! and drives inference directly on GPU through `embed_native` + `LoopStep`/`Walk` +
+//! Opens validated Bolt E4B GGUF files via [`super::open_bolt_weights`]. Normalizes legacy
+//! or canonical PLE tensor spellings (slicing merged `per_layer_token_embd.weight` via
+//! [`super::gguf::ple_rows_from_merged`]). Uploads weights with shared `project::cuda::matrix`.
+//! Drives inference directly on GPU through `embed_native` + `LoopStep`/`Walk` +
 //! `family::step::device_step::IdsDeviceStep`. Zero new kernels and zero duplicate serving code.
 
 use std::path::Path;

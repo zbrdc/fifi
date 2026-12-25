@@ -4,7 +4,7 @@
 //! Keeps hot in-memory prefixes device-authoritative (`Rc`-shared `PrefixSnapshot` handles, zero
 //! permanent duplicate host copies). On spill or graceful shutdown, exports canonical chronological
 //! `StateSnapshot` bytes (`14` full + `35` SWA `WINDOW = 513` BF16 visits) through shared
-//! `kv_disk::HostStoreDisk`; on restart or cache miss, verifies and rewraps SWA rings back into
+//! `kv_disk::HostStoreDisk`. On restart or cache miss, verifies and rewraps SWA rings back into
 //! device planes via `PrefixSnapshot::from_canonical_snapshot`.
 
 use super::{
@@ -191,9 +191,9 @@ pub(super) fn load_identity(
 }
 
 impl FlintExecutor {
-    /// Opens the opt-in canonical `step-state-v2` disk tier when `FIFI_MLX_CANONICAL_SNAPSHOT=1`,
+    /// Opens the opt-in canonical `step-state-v2` disk tier with `FIFI_MLX_CANONICAL_SNAPSHOT=1`,
     /// `FIFI_FLINT_PREFIX_REUSE=1`, and an explicit KV cache setting (`FIFI_KV_CACHE=1` /
-    /// `FIFI_KV_CACHE_DIR`) are armed. Default stays completely off.
+    /// `FIFI_KV_CACHE_DIR`) armed. Default stays completely off.
     pub(super) fn enable_canonical_disk_tier(&mut self) -> Result<(), EngError> {
         if !mlx_canonical_snapshot_flagged() || !super::prefix_reuse_opt_in() {
             return Ok(());

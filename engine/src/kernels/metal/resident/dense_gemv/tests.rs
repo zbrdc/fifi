@@ -1,15 +1,15 @@
 //! Device tests (Mac) of the dense half-precision matvec: the Rust wrapper against the bridge
 //! against the shader of `native/dense_gemv.metal`, compared with an f64 host reference.
 //!
-//! Weights are drawn as f32 and rounded to binary16 or bfloat16 by the `half` crate; the reference
+//! Weights are drawn as f32 and rounded to binary16 or bfloat16 by the `half` crate. The reference
 //! widens the same bits, so a comparison measures the kernel and not the dtype. Each device value
-//! must lie within twice a first-order rounding bound of the f64 dot product, computed per value
-//! from the magnitudes of its terms (a lane adds `ceil(cols / 32)` terms, then five butterfly
-//! levels). Every buffer carries 1 KiB of sentinel bytes around the used bytes and every `y` is
-//! pre-filled with a NaN pattern: elements the call must not write (the stride padding, the row
-//! of a weight that is not finite) must keep it, and the inputs must be unchanged. A result must
-//! not depend on `m`: token `t` of a call of `m` rows has the bits of the same row run alone.
-//! Each refusal is checked by its error text and must leave the output untouched. The suite
+//! must lie within twice a first-order rounding bound of the f64 dot product. The bound is computed
+//! per value from the magnitudes of its terms: a lane adds `ceil(cols / 32)` terms, then five
+//! butterfly levels. Every buffer carries 1 KiB of sentinel bytes around the used bytes, and every
+//! `y` is pre-filled with a NaN pattern. Elements the call must not write (the stride padding, the
+//! row of a weight that is not finite) must keep the NaN pattern. The inputs must be unchanged. A
+//! result must not depend on `m`: token `t` of a call of `m` rows has the bits of the same row run
+//! alone. Each refusal is checked by its error text and must leave the output untouched. The suite
 //! runs with `--test-threads=1`, because two tests of it hold adapter leases.
 
 use std::time::{Duration, Instant};
@@ -58,8 +58,8 @@ struct Case {
     shape: DenseGemvShape,
     dtype: DenseDtype,
     codes: Vec<u16>,
-    /// `m` activation rows at stride `ld_x`; the padding between rows holds a NaN the call must
-    /// ignore.
+    /// `m` activation rows at stride `ld_x`. The padding between rows holds a NaN the call
+    /// must ignore.
     x: Vec<f32>,
 }
 
@@ -87,8 +87,8 @@ impl Case {
 }
 
 /// Token `t` against the f64 reference: the value and its bound, a row at a time. The bound is
-/// `SLACK` times the first-order error of an f32 accumulation: one rounding a term over
-/// `ceil(cols / 32)` terms a lane, five butterfly levels, one for the store.
+/// `SLACK` times the first-order error of an f32 accumulation. That error is one rounding a term
+/// over `ceil(cols / 32)` terms a lane, five butterfly levels, one for the store.
 fn reference(c: &Case, t: usize) -> Vec<(f64, f64)> {
     let DenseGemvShape {
         rows, cols, ld_x, ..
@@ -136,7 +136,7 @@ fn run(rig: &Rig, c: &Case, extra: (usize, usize, usize)) -> Vec<f32> {
     floats(&y.read("y"))
 }
 
-/// Every result lies in its bound; every element the call must not write keeps the NaN pattern.
+/// Every result lies in its bound. Every element the call must not write keeps the NaN pattern.
 fn check(c: &Case, got: &[f32]) {
     let DenseGemvShape { m, rows, ld_y, .. } = c.shape;
     // A call needs whole rows up to the last token's, which ends the buffer.
@@ -471,8 +471,8 @@ fn dense_gemv_is_timed() {
     time_shape(&rig, &mut rng, DenseGemvShape::packed(1, 200058, 2304));
 }
 
-/// Checks one BF16 shape against the reference, then prints its time: the median of 21 single
-/// launches and the mean of 16 launches back to back.
+/// Checks one BF16 shape against the reference, then prints its time. The time is the median of 21
+/// single dispatches and the mean of 16 dispatches back to back.
 fn time_shape(rig: &Rig, rng: &mut Rng, shape: DenseGemvShape) {
     let DenseGemvShape { m, rows, cols, .. } = shape;
     let case = Case::new(rng, shape, DenseDtype::Bf16);
@@ -625,9 +625,9 @@ fn a_second_frame_does_not_carry_the_flag_while_one_frame_has_it() {
     );
 }
 
-/// Prints, for 128 dispatches of the head's row and of a small projection, the wall time and the
-/// GPU time of one-dispatch frames (the waiting launch) and of a frame of 4 to 256 dispatches a
-/// command buffer. Every form must write the same bits over a sentinel.
+/// Prints the wall time and the GPU time for 128 dispatches of the head's row and of a small
+/// projection. The times are those of one-dispatch frames (the waiting dispatch) and of a frame of
+/// 4 to 256 dispatches a command buffer. Every form must write the same bits over a sentinel.
 #[test]
 #[ignore = "prints the dense matvec's time in a frame against the waiting launch"]
 fn dense_gemv_in_a_frame_is_timed() {

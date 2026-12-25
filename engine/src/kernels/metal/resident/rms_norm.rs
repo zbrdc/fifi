@@ -1,13 +1,13 @@
 //! The RMS norm of a step with its optional residual add, the contract of the CUDA adapter's
-//! `add_rmsnorm_q8` without its q8_1 row: over `rows` rows of `n` floats,
-//! `out = x * rsqrt(sum(x * x) / n + eps) * weight`, and with `delta`, `x` takes `x + delta`
-//! first, the new residual. The Metal projections read f32 rows, so no q8_1 row is written.
+//! `add_rmsnorm_q8` without its q8_1 row. Over `rows` rows of `n` floats,
+//! `out = x * rsqrt(sum(x * x) / n + eps) * weight`. With `delta`, `x` takes `x + delta` first, the
+//! new residual. The Metal projections read f32 rows, so the Metal kernels write no q8_1 row.
 //!
 //! [`Frame::rms_norm`] encodes one kernel into the open command buffer of a frame. The call
 //! allocates nothing and copies nothing.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call, because a status from
-//! the native layer other than a missing device latches the backend terminal. A refused call
+//! Every refusal is a `BadRequest` and happens before any native call. The reason is that a status
+//! from the native layer other than a missing device latches the backend terminal. A refused call
 //! changes nothing.
 
 use crate::EngError;
@@ -38,10 +38,10 @@ const THREADS: usize = 256;
 const VALUE_BYTES: usize = 4;
 
 /// One RMS norm over `rows` rows of `n` floats, consecutive rows and one weight. `x`: f32
-/// `[rows][n]`, read, and written in place with `x + delta` when `delta` is given. `delta`:
+/// `[rows][n]`, read, and written in place with `x + delta` for a given `delta`. `delta`:
 /// `None`, or f32 `[rows][n]`, read only. `weight`: f32 `[n]`, read only. `out`: f32
-/// `[rows][n]`, the normalized rows; it shares no byte with another range. Every range starts
-/// on a 16-byte grid.
+/// `[rows][n]`, the normalized rows. This range shares no byte with another range. Every range
+/// starts on a 16-byte grid.
 #[derive(Clone, Copy)]
 pub(crate) struct RmsNormCall<'b> {
     pub(crate) rows: usize,
@@ -118,8 +118,8 @@ impl Frame {
     }
 }
 
-/// The rules of the CUDA adapter, in its order: the counts, then `eps`, then the four ranges
-/// as far as the call gives them, then the overlaps of the ranges it writes.
+/// The rules of the CUDA adapter, in its order: the counts, then `eps`, then the four ranges as far
+/// as the call gives them. The overlaps of the ranges the call writes come last.
 fn plan_rms_norm(shared: &Shared, call: &RmsNormCall<'_>) -> Result<RmsNormPlan, EngError> {
     let RmsNormCall {
         rows,

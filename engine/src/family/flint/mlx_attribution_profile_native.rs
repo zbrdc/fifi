@@ -1,9 +1,9 @@
 //! Sixteen-step per-op-class host-wall attribution for one-row decode.
 //!
-//! Profile-build diagnostics only: a forced sync after each op class removes
-//! pipelining, so class sums are attribution, not latency. The layer loop is a
-//! test-only replica of `mlx_forward.rs` at this commit; it issues the same
-//! kernels in the same order with one extra evaluate at each class boundary.
+//! Profile-build diagnostics only: a forced sync after each op class removes pipelining, so class
+//! sums are attribution, not latency. The layer loop is a test-only replica of `mlx_forward.rs` at
+//! this commit. The replica issues the same kernels in the same order with one extra evaluate at
+//! each class boundary.
 use super::{Model, State, clean_observation, git, metadata, qualification_paths};
 use crate::family::flint::mlx_model::{Ffn, Routed};
 use crate::family::flint::mlx_route::{self, Route};
@@ -72,8 +72,8 @@ impl SyncOn for () {
     }
 }
 
-/// Carries a non-tensor passenger (a commit guard) through `hit` without
-/// syncing anything for it; its owner syncs inside its own class.
+/// Carries a non-tensor passenger (a commit guard) through `hit` without syncing anything for it.
+/// The owner of the passenger syncs inside its own class.
 struct Passenger<T>(T);
 
 impl<T> SyncOn for Passenger<T> {
@@ -160,9 +160,9 @@ fn achieved_read_bandwidth() -> io::Result<()> {
     result
 }
 
-/// Achieved device read bandwidth for the decode floor: one row scaled to
-/// 8 GiB of F32 with `repeat`, then timed full reductions. Each pass reads
-/// the whole buffer once; `bytes / time` is the achieved rate.
+/// Achieved device read bandwidth for the decode floor: one row scaled to 8 GiB of F32 with
+/// `repeat`, then timed full reductions. Each pass reads the whole buffer once. `bytes / time` is
+/// the achieved rate.
 fn bandwidth(out: &Path, info: &mut Value) -> io::Result<()> {
     let _serial = crate::native_test_lock();
     let mut kernels = MlxKernels::try_new().map_err(err)?;

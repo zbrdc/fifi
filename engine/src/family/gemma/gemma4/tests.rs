@@ -744,9 +744,9 @@ fn rejects_an_unsupported_gguf_rms_epsilon() {
     expect_rejection(open(&build_gguf(&base_kvs(&[KEY]), &globals())), KEY);
 }
 
-/// Writes a Bolt-shaped GGUF file with sparse zero payloads: the full
-/// inventory's Q8_0 matrices would otherwise occupy ~5 GiB of fixture bytes.
-/// `payloads` overrides tensor bytes by index; an empty entry stays zero.
+/// Writes a Bolt-shaped GGUF file with sparse zero payloads: the full inventory's Q8_0 matrices
+/// would otherwise occupy ~5 GiB of fixture bytes. `payloads` overrides tensor bytes by index. An
+/// empty entry stays zero.
 fn write_bolt_gguf_payload(
     kvs: &[Kv],
     tensors: &[(String, crate::weights::GgufType, Vec<u64>)],
@@ -847,9 +847,8 @@ fn bolt_base_kvs(exclude: &[&str]) -> Vec<Kv> {
         .collect()
 }
 
-/// The same metadata with the canonical all-twos KV head array: the
-/// reference spelling carries the two heads on every layer instead of
-/// zeros on the 18 shared layers.
+/// The same metadata with the canonical all-twos KV head array. The reference spelling carries the
+/// two heads on every layer instead of zeros on the 18 shared layers.
 fn bolt_base_kvs_canonical_heads(exclude: &[&str]) -> Vec<Kv> {
     let mut kvs = bolt_base_kvs(exclude);
     if let Some(at) = kvs
@@ -862,9 +861,9 @@ fn bolt_base_kvs_canonical_heads(exclude: &[&str]) -> Vec<Kv> {
     kvs
 }
 
-/// The canonical llama.cpp gemma4 spelling of the Bolt inventory: the six
-/// renamed per-layer tensors, no per-layer tables, and one merged
-/// [PLE * layers, vocab] per_layer_token_embd in their place.
+/// The canonical llama.cpp gemma4 spelling of the Bolt inventory: the six renamed per-layer tensors
+/// and no per-layer tables. One merged [PLE * layers, vocab] per_layer_token_embd takes the place
+/// of the per-layer tables.
 fn bolt_tensors_canonical() -> Vec<(String, crate::weights::GgufType, Vec<u64>)> {
     let mut out = Vec::new();
     for (name, ty, dims) in bolt_tensors() {
@@ -1005,11 +1004,9 @@ fn rejects_bolt_kv_heads_on_a_shared_layer() {
     );
 }
 
-/// Runs the converter's in-tree self-check so the battery exercises the
-/// Python layout code too. Skips (printed) when the repository has no
-/// development tooling directory, or when no python3 or no numpy is
-/// present;
-/// otherwise the self-check's exit code is the test's verdict.
+/// Runs the converter's in-tree self-check so the battery exercises the Python layout code too.
+/// Skips (printed) for a repository without a development tooling directory, or for a missing
+/// python3 or numpy. Otherwise the self-check's exit code is the test's verdict.
 #[test]
 fn the_bolt_converter_selfcheck_runs() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
@@ -1091,18 +1088,18 @@ fn accepts_a_canonical_bolt_q8_gguf() {
     .expect("opens");
 }
 
-/// The tensor spelling and the KV head spelling are independent: a stock
-/// reference-format file whose converter still writes legacy zeros opens
-/// too, because the sharing map derives from shared_kv_layers either way.
+/// The tensor spelling and the KV head spelling are independent. A stock reference-format file
+/// whose converter still writes legacy zeros opens too, because the sharing map derives from
+/// shared_kv_layers either way.
 #[test]
 fn accepts_canonical_tensors_with_legacy_kv_heads() {
     open_bolt(&bolt_base_kvs(&[]), &bolt_tensors_canonical()).expect("opens");
 }
 
-/// Both spellings describe one model: the KV head arrays differ (2 versus
-/// 0 on the shared layers) yet both files validate, and the sharing map the
-/// resident builds - physical layer count and each shared layer's source,
-/// from kv_shared_layers via the descriptor - is the same constant for both.
+/// Both spellings describe one model. The KV head arrays differ (2 versus 0 on the shared layers),
+/// yet both files pass validation. For both spellings, the resident builds the same sharing map.
+/// This map is a constant: the physical layer count and each shared layer's source, from
+/// kv_shared_layers via the descriptor.
 #[test]
 fn bolt_both_spellings_share_one_kv_map() {
     use crate::family::spec::NEMOTRON_BOLT_E4B;

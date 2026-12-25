@@ -1,7 +1,7 @@
 //! Bounded header-driven importer for the published Apple affine checkpoint.
 //!
-//! Opening reads headers only. Each projection read is bounded by its checked
-//! stored shape; no full checkpoint copy or expert-handle expansion is retained.
+//! Opening reads headers only. Each projection read is bounded by its checked stored shape. No full
+//! checkpoint copy or expert-handle expansion is retained.
 
 use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 
@@ -219,14 +219,12 @@ impl FlintCheckpoint {
         )
     }
 
-    /// Stage the requested experts' nine extents (three projections, each
-    /// with weight, scales and biases) into shared packed pages for
-    /// `MlxKernels::import_packed_pages`, with the compact ID list appended
-    /// as a local range. A Flint expert is nine extents, not one record: the
-    /// record store's `RecordSite` addresses whole experts (the Linux
-    /// O_DIRECT ring banks one record per site) and cannot name these
-    /// extents, so this reader stays separate from `weights::expert_store`
-    /// until the store's vocabulary grows per-extent addressing.
+    /// Stage the requested experts' nine extents (three projections, each with weight, scales
+    /// and biases) into shared packed pages for `MlxKernels::import_packed_pages`. The compact ID
+    /// list is appended as a local range. A Flint expert is nine extents, not one record. The
+    /// record store's `RecordSite` addresses whole experts (the Linux O_DIRECT ring banks one
+    /// record per site) and cannot name these extents. Thus this reader stays separate from
+    /// `weights::expert_store` until the store's vocabulary grows per-extent addressing.
     #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
     pub(super) fn expert_page_layout(
         &self,

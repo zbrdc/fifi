@@ -1,4 +1,4 @@
-//! Sequential pinned-GGUF oracle preparation; no backend state enters this trajectory.
+//! Sequential pinned-GGUF oracle preparation. No backend state enters this trajectory.
 
 use super::super::{Expected, HIDDEN};
 use super::layer_topology;

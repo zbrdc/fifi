@@ -229,9 +229,9 @@ fn observe(root: &Path, out: &Path, ids: &[u32], info: &mut Value) -> io::Result
 // ids (no frozen stimulus: no logits are asserted). Mac GPU allocation via
 // the parent-owned window protocol.
 
-/// The four_k `prefix` helper hardcodes the 4096-token stimulus; this generic
-/// version feeds any length in the same [511, 512, ..., pending-last] worker
-/// pattern so the copy-scale measurement can run at 4k and 8k.
+/// The four_k `prefix` helper hardcodes the 4096-token stimulus. This generic version feeds any
+/// length in the same [511, 512, ..., pending-last] worker pattern. Thus the copy-scale measurement
+/// can run at 4k and 8k.
 fn chunked_prefix(model: &mut Model, state: &mut State, ids: &[u32]) -> io::Result<()> {
     let last = ids.len().saturating_sub(1);
     let mut fed = 0usize;
@@ -313,11 +313,10 @@ fn kv_plane_copy_scale() -> io::Result<()> {
     metadata(&out, &info)
 }
 
-/// Ring-view gate: with FIFI_FLINT_MLX_RING_VIEW forced on, a 4k-prefix
-/// decode must not materialize ANY full-plane union copy (union_concat/full
-/// and union_head_tail/full rows/step == 0) while the SWA planes keep their
-/// bounded two-slice union (> 0 rows/step). The copy total without the ring
-/// view was 299,628 KiB/step at 4k.
+/// Ring-view gate: with FIFI_FLINT_MLX_RING_VIEW forced on, a 4k-prefix decode must not materialize
+/// ANY full-plane union copy (union_concat/full and union_head_tail/full rows/step == 0). In the
+/// same decode, the SWA planes keep their bounded two-slice union (> 0 rows/step). The copy total
+/// without the ring view was 299,628 KiB/step at 4k.
 #[test]
 #[ignore = "requires exclusive parent-owned Mac window and native-fault-qualification"]
 fn ring_view_eliminates_full_plane_union_copies() -> io::Result<()> {
@@ -387,14 +386,13 @@ fn ring_view_eliminates_full_plane_union_copies() -> io::Result<()> {
     Ok(())
 }
 
-/// Ring-view boundary sweep: one model load per arm; the run wrapper executes
-/// this once flag-off and once flag-on and the comparison is host-side.
-/// Covers: per-prefix greedy logits digests at the ring/chunk/context
-/// boundaries (p0 = 0, 511-514, 2048, 4095-4097, 8064 = the last 128 rows to
-/// 8191, 8191, and the legacy 8192 context limit (sweep coverage predates the
-/// 32768 default)); a continuation (4k prefix -> decode -> 256-row multi-row
-/// chunk -> decode); a 600-token token-by-token prefill; per-phase device
-/// peak memory and process retire/flush/sync stats; and one 128-decode timing
+/// Ring-view boundary sweep: one model load per arm. The run wrapper executes this once flag-off
+/// and once flag-on, and the comparison is host-side. The sweep covers per-prefix greedy logits
+/// digests at the ring/chunk/context boundaries. The boundaries are p0 = 0, 511-514, 2048,
+/// 4095-4097, 8064 = the last 128 rows to 8191, 8191, and the legacy 8192 context limit. The sweep
+/// coverage predates the 32768 default. The sweep also covers a continuation (4k prefix -> decode
+/// -> 256-row multi-row chunk -> decode) and a 600-token token-by-token prefill. It also covers
+/// per-phase device peak memory and process retire/flush/sync stats, and one 128-decode timing
 /// sample at 4k and at the 8k boundary.
 #[test]
 #[ignore = "requires exclusive parent-owned Mac window and native-fault-qualification"]

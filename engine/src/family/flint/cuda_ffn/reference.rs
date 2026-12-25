@@ -1,4 +1,4 @@
-//! Provisional parent-authored scalar reference; never a production prefill fallback.
+//! Provisional parent-authored scalar reference, never a production prefill fallback.
 
 #[derive(Clone, Debug)]
 pub(super) struct Matrix {

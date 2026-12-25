@@ -349,9 +349,8 @@ fn flint_prefix_retention_cap_math_admits_and_fails_closed() {
     }
 }
 
-/// The host half: the cap derivation is INERT unless the reuse opt-in is
-/// armed - a default-OFF engine loads unchanged with a garbage budget
-/// env, no PATH, and no physical-memory probe.
+/// The host half: the cap derivation is INERT without an armed reuse opt-in. A default-OFF engine
+/// loads unchanged with a garbage budget env, no PATH, and no physical-memory probe.
 #[test]
 fn flint_prefix_cap_is_inert_when_the_opt_in_is_off() {
     use crate::family::mlx_budget::retention_cap_for;
@@ -420,9 +419,8 @@ fn flint_prefix_cap_is_inert_when_the_opt_in_is_off() {
     assert!(retention_cap_for(VAR, true, None, || Some(mac(8)), || Ok(8 << 30)).is_err());
 }
 
-/// The native-CUDA arm of the same coverage: the env
-/// opt-in must ARM on the store target, in a fresh process, so the
-/// OnceLock freeze cannot be shadowed by a stale parent value.
+/// The native-CUDA arm of the same coverage: the env opt-in must ARM on the store target, in a
+/// fresh process. Thus a stale parent value cannot shadow the OnceLock freeze.
 #[test]
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn flint_prefix_reuse_opt_in_arms_on_native_cuda() {
@@ -445,9 +443,8 @@ fn flint_prefix_reuse_opt_in_arms_on_native_cuda() {
     );
 }
 
-/// The native-MLX arm of the same coverage: the env opt-in must ARM on
-/// the Mac store target too, in a fresh process, so the OnceLock freeze
-/// cannot be shadowed by a stale parent value there either.
+/// The native-MLX arm of the same coverage: the env opt-in must ARM on the Mac store target too, in
+/// a fresh process. Thus a stale parent value cannot shadow the OnceLock freeze there either.
 #[test]
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 fn flint_prefix_reuse_opt_in_arms_on_native_mlx() {
@@ -494,9 +491,8 @@ fn flint_prefix_reuse_opt_in_arms_on_native_metal() {
     );
 }
 
-/// The child half of the coverage: a FRESH process with
-/// FIFI_FLINT_PREFIX_REUSE=1, spawned by the parents above. A plain suite
-/// run (no env) returns at the guard; only the parent-driven run makes
+/// The child half of the coverage: a FRESH process with FIFI_FLINT_PREFIX_REUSE=1, spawned by the
+/// parents above. A plain suite run (no env) returns at the guard. Only the parent-driven run makes
 /// the assertion load-bearing.
 #[test]
 fn flint_prefix_reuse_child_env_set() {
@@ -524,13 +520,11 @@ fn flint_prefix_reuse_child_env_set() {
     }
 }
 
-/// One-off (owner ask, run-3ab follow-up): the tip boundary index of a
-/// real served prompt. Loads ONLY the tokenizer (no model, no GPU),
-/// renders one user message the way chat.rs turn 1 does, and prints
-/// ids.len(), the derived tip, and the implied suffix length
-/// (ids.len() - tip). Run with FLINT_QUAL_MODEL=<model dir> and
-/// FLINT_QUAL_PROMPT=<prompt text file>; the run-3ab turn-1 prompt is
-/// prefixwin3ab/prompt.txt on the Mac.
+/// One-off (owner ask, run-3ab follow-up): the tip boundary index of a real served prompt. The test
+/// loads ONLY the tokenizer (no model, no GPU). It renders one user message the way chat.rs turn
+/// 1 does. It prints ids.len(), the derived tip, and the implied suffix length (ids.len() - tip).
+/// Run with FLINT_QUAL_MODEL=<model dir> and FLINT_QUAL_PROMPT=<prompt text file>. The run-3ab
+/// turn-1 prompt is prefixwin3ab/prompt.txt on the Mac.
 #[test]
 #[ignore = "host-only one-off; real tokenizer; no GPU; run via FLINT_QUAL_MODEL + FLINT_QUAL_PROMPT"]
 fn a_derived_tip_index_of_a_served_prompt() {

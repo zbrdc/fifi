@@ -2,12 +2,12 @@
 //! `out = x + y` in f32 over `n` floats.
 //!
 //! [`Frame::row_add`] encodes one kernel into the open command buffer of a frame. The call
-//! allocates nothing and copies nothing. With `fused`, `out` holds the bf16 round trip of each
-//! sum, the publish contract: a sum whose round trip is not finite is written 0 with bit 0 of
-//! the flag set.
+//! allocates nothing and copies nothing. With `fused`, `out` holds the bf16 round trip of each sum,
+//! the publish contract. The fused kernel writes 0 for a sum whose round trip is not finite
+//! and sets bit 0 of the flag.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call, because a status from
-//! the native layer other than a missing device latches the backend terminal. A refused call
+//! Every refusal is a `BadRequest` and happens before any native call. The reason is that a status
+//! from the native layer other than a missing device latches the backend terminal. A refused call
 //! changes nothing.
 
 use crate::EngError;
@@ -29,13 +29,13 @@ const FUSED_KERNEL: &str = "row_add_fused";
 pub(crate) const ROW_ADD_MAX_N: usize = 4_194_304;
 /// `n` is a multiple of this, the rule of the CUDA adapter, so that a call is valid on both.
 const N_MULTIPLE: usize = 32;
-/// Threads a threadgroup; one thread a float.
+/// Threads a threadgroup. One thread a float.
 const THREADS: usize = 256;
 const VALUE_BYTES: usize = 4;
 
-/// One row add, `out = x + y` over `n` floats. With `fused`, `out` holds the bf16 round trip
-/// of each sum instead, a sum whose round trip is not finite is written 0 with bit 0 of `flag`
-/// set, and `flag` is required. `out` is not `x` or `y`.
+/// One row add, `out = x + y` over `n` floats. With `fused`, `out` holds the bf16 round trip of
+/// each sum instead. The fused kernel writes 0 for a sum whose round trip is not finite and sets
+/// bit 0 of `flag`. A fused call requires `flag`. `out` is not `x` or `y`.
 #[derive(Clone, Copy)]
 pub(crate) struct RowAddCall<'b> {
     pub(crate) out: DeviceRange<'b>,

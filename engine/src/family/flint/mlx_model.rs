@@ -14,8 +14,8 @@ use crate::{
 use std::{cell::RefCell, path::Path, rc::Rc, sync::OnceLock};
 
 /// The expert pipeline of an engine with these staging reads: an explicit
-/// `FIFI_FLINT_MLX_EXPERT_PIPELINE` decides (`1` on, anything else off); unset, it follows the
-/// engine's own staging reads, which are on whenever the engine streams its experts from disk.
+/// `FIFI_FLINT_MLX_EXPERT_PIPELINE` decides (`1` on, anything else off). Unset, it follows the
+/// engine's own staging reads, which are on for an engine that streams its experts from disk.
 pub(super) fn expert_pipeline_flagged(staging: StagingReads) -> bool {
     static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
     OVERRIDE
@@ -55,7 +55,7 @@ impl ExpertReadRuns {
 }
 
 /// The expert read runs of an engine with these staging reads: an explicit
-/// `FIFI_FLINT_MLX_EXPERT_READ_RUNS` decides; unset, they follow the engine's own staging reads.
+/// `FIFI_FLINT_MLX_EXPERT_READ_RUNS` decides. Unset, they follow the engine's own staging reads.
 pub(super) fn expert_read_runs(staging: StagingReads) -> ExpertReadRuns {
     static OVERRIDE: OnceLock<Option<ExpertReadRuns>> = OnceLock::new();
     OVERRIDE
@@ -87,12 +87,10 @@ fn expert_read_runs_preserve_legacy_and_allow_multi_row_only() {
     }
 }
 
-/// Mac MLX freed-buffer cache limit. Default 64 MiB: bounded reuse keeps
-/// per-step freed buffers on the device instead of paying a driver
-/// round-trip for every free/malloc pair. Rollback:
-/// FIFI_FLINT_MLX_CACHE_LIMIT=0 (read once per process at first use;
-/// changes require a restart); an unrecognized SET value fails safe to the
-/// previous 0 limit, not 64 MiB.
+/// Mac MLX freed-buffer cache limit. Default 64 MiB: bounded reuse keeps per-step freed buffers on
+/// the device instead of paying a driver round-trip for every free/malloc pair. Rollback:
+/// FIFI_FLINT_MLX_CACHE_LIMIT=0 (read once per process at first use, and changes require a
+/// restart). An unrecognized SET value fails safe to the previous 0 limit, not 64 MiB.
 pub(super) fn cache_limit_bytes() -> u64 {
     use std::sync::OnceLock;
     static LIMIT: OnceLock<u64> = OnceLock::new();

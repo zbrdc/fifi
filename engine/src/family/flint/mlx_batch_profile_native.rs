@@ -27,9 +27,8 @@ fn env_snapshot() -> Value {
     })
 }
 
-/// The probes' piece size: FLINT_QUAL_CHUNK_ROWS when set (64..=4096), else
-/// whatever the serving path would run, so the gates qualify the default the
-/// engine actually ships.
+/// The probes' piece size: a set FLINT_QUAL_CHUNK_ROWS (64..=4096), else whatever the serving path
+/// would run. Thus the gates qualify the default the engine actually ships.
 fn probe_chunk_rows() -> io::Result<usize> {
     let resolved = probe_chunk_rows_inner()?;
     let source = if std::env::var("FLINT_QUAL_CHUNK_ROWS").is_ok() {
@@ -69,12 +68,11 @@ fn probe_chunk_rows_inner() -> io::Result<usize> {
     }
 }
 
-/// Context-32K depth probe: mean decode ms/token and engine memory at
-/// 8K/16K/32K prefix depths on the tiled frozen corpus, plus the
-/// chunked-prefill last-row logits digest per depth as the ring/wrap
-/// fingerprint. BITWISE parity across the chain arms at deep prefixes is the
-/// multirow parity guard's job — run it with
-/// FLINT_QUAL_PROBE_PREFIXES=8704,16384,30720 in the same window.
+/// Context-32K depth probe: mean decode ms/token and engine memory at 8K/16K/32K prefix depths on
+/// the tiled frozen corpus. The probe also records the chunked-prefill last-row logits digest per
+/// depth as the ring/wrap fingerprint. BITWISE parity across the chain arms at deep prefixes is
+/// the multirow parity guard's job — run it with FLINT_QUAL_PROBE_PREFIXES=8704,16384,30720
+/// in the same window.
 #[test]
 #[ignore = "context-32K depth probe; loads Flint; exclusive parent-owned Mac window"]
 fn ctx32k_depth_probe() -> io::Result<()> {
@@ -475,16 +473,14 @@ fn warm_decode128(model: &mut Model, state: &mut State, first: Vec<f32>) -> io::
     }))
 }
 
-/// In-tree guard: the chained and fenced commits must produce
-/// BITWISE-identical one-row logits at long context. Re-execs the test binary
-/// as two children (the tokenizer child-process-table pattern): child A runs
-/// the probe with the chain default (flag unset), child B with
-/// FIFI_FLINT_MLX_ASYNC_CHAIN=0, both under the parent's GO, model, corpus
-/// and output root at prefix 2040. The parent compares every row digest and
-/// fails on any difference, so a future change to the chain cannot silently
-/// regress the long-context identity. Spawns one re-exec child of the test
-/// binary running the probe under the given flag state and returns its
-/// per-token row digests at prefix 2040.
+/// In-tree guard: the chained and fenced commits must produce BITWISE-identical one-row logits at
+/// long context. The guard re-execs the test binary as two children (the tokenizer
+/// child-process-table pattern). Child A runs the probe with the chain default (flag unset). Child
+/// B runs the probe with FIFI_FLINT_MLX_ASYNC_CHAIN=0. Both children run under the parent's GO,
+/// model, corpus and output root at prefix 2040. The parent compares every row digest and fails on
+/// any difference, so a future change to the chain cannot silently regress the long-context
+/// identity. Spawns one re-exec child of the test binary running the probe under the given flag
+/// state and returns its per-token row digests at prefix 2040.
 fn spawn_probe_child(
     binary: &Path,
     probe: &str,
@@ -571,14 +567,12 @@ fn chained_fenced_bitwise_identity_2040() -> io::Result<()> {
     Ok(())
 }
 
-/// Long-context parity probe: warm every prefix through the batched path
-/// path (identical code under both flags), run the trailing 12 ids one row
-/// at a time - the only code the flag changes - and record per-row
-/// digests for a controller (or the in-tree guard above) to compare
-/// between the chained and fenced arms. Windows 2-3 proved the two
-/// flags bitwise-identical at every position tested 98..2044 in both the
-/// hybrid and the full-2K structures; the prefix list is env-overridable
-/// so later bands reuse the same binary.
+/// Long-context parity probe: warms every prefix through the batched path (identical code under
+/// both flags). It then runs the trailing 12 ids one row at a time - the only code the flag
+/// changes - and records per-row digests. The digests let a controller (or the in-tree guard
+/// above) compare between the chained and fenced arms. Windows 2-3 proved the two flags
+/// bitwise-identical at every position tested 98..2044 in both the hybrid and the full-2K
+/// structures. The prefix list is env-overridable, so later bands reuse the same binary.
 #[test]
 #[ignore = "diagnostic bisect; loads Flint; exclusive parent-owned window; the controller runs the ASYNC_CHAIN=0 and unset arms and compares row digests"]
 fn prefix_parity_bisect_probe() -> io::Result<()> {
@@ -776,12 +770,11 @@ fn measured_rows(
     ))
 }
 
-/// Multi-row chunk parity probe (prefill-group chain slice): run each
-/// prefix as chunk_rows pieces through the REAL forward under whatever
-/// FIFI_FLINT_MLX_PREFILL_CHAIN state the controller armed, and record the
-/// last-row logits digest plus a per-layer KV-plane digest. The in-tree
-/// guard below compares armed vs default arms for bitwise identity; the
-/// A/B bench reuses the same probe shape for timing.
+/// Multi-row chunk parity probe (prefill-group chain slice): runs each prefix as chunk_rows pieces
+/// through the REAL forward under whatever FIFI_FLINT_MLX_PREFILL_CHAIN state the controller armed.
+/// The probe records the last-row logits digest plus a per-layer KV-plane digest. The in-tree guard
+/// below compares armed vs default arms for bitwise identity. The A/B bench reuses the same probe
+/// shape for timing.
 #[test]
 #[ignore = "diagnostic probe; loads Flint; exclusive parent-owned window; the controller runs the PREFILL_CHAIN armed/unset arms and compares digests"]
 fn multirow_parity_probe() -> io::Result<()> {
@@ -1067,11 +1060,10 @@ fn multirow_chained_fenced_parity_deep() -> io::Result<()> {
     Ok(())
 }
 
-/// Multi-row chain bench probe: warm one pp4096 pass, then run timed
-/// pp4096 reps on fresh states, reporting tokens_per_second per rep for
-/// the controller's counterbalanced armed/fenced arms. Uses the frozen
-/// 2049-ID identity corpus plus FLINT_QUAL_PP_TOKENS (the 4097-ID pp
-/// corpus).
+/// Multi-row chain bench probe: warms one pp4096 pass, then runs timed pp4096 reps on fresh
+/// states. The probe reports tokens_per_second per rep for the controller's counterbalanced
+/// armed/fenced arms. It uses the frozen 2049-ID identity corpus plus FLINT_QUAL_PP_TOKENS (the
+/// 4097-ID pp corpus).
 #[test]
 #[ignore = "bench probe; loads Flint; exclusive parent-owned window; the controller alternates PREFILL_CHAIN arms"]
 fn multirow_bench_probe() -> io::Result<()> {
@@ -1223,11 +1215,10 @@ fn spawn_multirow_child(
         .unwrap_or_default())
 }
 
-/// In-tree multi-row chain guard: the prefill-group chain must be BITWISE
-/// identical to the fenced default at every probed prefix — logits rows and
-/// every layer's KV-plane bytes — on the frozen 2049-ID corpus (prefixes
-/// 512/513/1024 cross the first chunk boundary, a 513-row odd remainder,
-/// and a multi-chunk sequence).
+/// In-tree multi-row chain guard: the prefill-group chain must be BITWISE identical to the fenced
+/// default at every probed prefix. The BITWISE identity covers the logits rows and every layer's
+/// KV-plane bytes on the frozen 2049-ID corpus. The prefixes 512/513/1024 cross the first chunk
+/// boundary, a 513-row odd remainder, and a multi-chunk sequence.
 #[test]
 #[ignore = "in-tree multirow chain guard; loads Flint twice through child processes; exclusive parent-owned window"]
 fn multirow_chained_fenced_bitwise_identity() -> io::Result<()> {
@@ -1258,13 +1249,13 @@ fn multirow_chained_fenced_bitwise_identity() -> io::Result<()> {
     Ok(())
 }
 
-/// Flag-off chunking calibration on real served prompt texts. The same prompts that
-/// produced the armed streams are tokenized with the checkpoint's own tokenizer (the
-/// production wrapper, so the id stream is the serving convention), prefilled twice at
-/// flag-off - chunk_rows=1 vs the serving piece size - and 256 greedy tokens are
-/// generated from each arm. The first divergence index per prompt is the engine-EXISTING
-/// chunking noise the armed streams must be judged against. Prefix cap keeps the
-/// per-token prefill inside the window budget.
+/// Flag-off chunking calibration on real served prompt texts. The calibration tokenizes the same
+/// prompts that produced the armed streams with the checkpoint's own tokenizer (the production
+/// wrapper). Thus the id stream is the serving convention. The calibration prefills each prompt
+/// twice at flag-off - chunk_rows=1 vs the serving piece size - and generates 256 greedy tokens
+/// from each arm. The first divergence index per prompt is the engine-EXISTING chunking noise
+/// the armed streams must be judged against. Prefix cap keeps the per-token prefill inside the
+/// window budget.
 #[test]
 #[ignore = "requires an exclusive parent-owned Mac model/timing window"]
 fn chunking_stream_calibration() -> io::Result<()> {

@@ -3,12 +3,12 @@
 //!
 //! The reference reads the ring the step reads: the rows before the position at their
 //! modulo-capacity slots and the current row from the call. Every output must lie within a
-//! first-order rounding bound of the f64 step, computed per value from the masses, the values
-//! and the magnitudes of the scores. After the step the current row is at its slot of both
-//! rings, every other slot and every input is unchanged, and the status is clear. An invalid
-//! position touches only the status; a result that is not finite marks it. Every refusal is
-//! checked by its error text and must change nothing. The suite runs with `--test-threads=1`,
-//! because two tests of it hold adapter leases.
+//! first-order rounding bound of the f64 step. The reference computes the bound per value from the
+//! masses, the values and the magnitudes of the scores. After the step the current row is at its
+//! slot of both rings. The step leaves every other slot and every input unchanged, and the status
+//! clear. An invalid position touches only the status. A result that is not finite marks it. The
+//! tests check every refusal by its error text. Every refusal must change nothing. The suite runs
+//! with `--test-threads=1`, because two tests of it hold adapter leases.
 
 use std::time::{Duration, Instant};
 
@@ -66,8 +66,8 @@ fn shape(
     }
 }
 
-/// The row of one K/V head at a distance from the current position: the current row from the
-/// call, an older one from the ring's slot.
+/// The row of one K/V head at a distance from the current position. The current row is from the
+/// call, and an older one from the ring's slot.
 fn row_of<'a>(
     ring: &'a [f32],
     current: &'a [f32],
@@ -98,8 +98,8 @@ struct Case {
 }
 
 impl Case {
-    /// The inputs of a step at `position`. The rows before it are at their slots; a slot that
-    /// no row holds keeps a NaN, which the step must not read.
+    /// The inputs of a step at `position`. The rows before it are at their slots. A slot that no
+    /// row holds keeps a NaN, which the step must not read.
     fn new(rng: &mut Rng, shape: RelativeAttentionShape, position: i32) -> Self {
         let row = shape.kv_heads * HEAD_DIM;
         let mut ring_k = vec![f32::NAN; shape.capacity * row];
@@ -132,9 +132,9 @@ impl Case {
         (self.position as usize - distance) % self.shape.capacity
     }
 
-    /// The f64 result of each output and its bound: `SLACK` times the first-order error of the
-    /// f32 step, one rounding a term a row, the score's 136 a row and a rescaling a row at the
-    /// most.
+    /// The f64 result of each output and its bound: `SLACK` times the first-order error of the f32
+    /// step. The first-order error is one rounding a term a row, the score's 136 a row and a
+    /// rescaling a row at the most.
     fn reference(&self) -> Vec<(f64, f64)> {
         let row = self.shape.kv_heads * HEAD_DIM;
         let count = self.count();
@@ -237,12 +237,12 @@ fn buffers_with_rings(rig: &Rig, c: &Case, extra: usize, rings: Option<(&[u8], &
     }
 }
 
-/// The range of a plane over `p`, four bytes short when `short`.
+/// The range of a plane over `p`, four bytes short with `short`.
 fn plane<'b>(p: &'b Padded, need: usize, short: bool) -> DeviceRange<'b> {
     if short { p.range(0, need - 4) } else { p.all() }
 }
 
-/// The call over `b`; the range `short` is four bytes short of its plane.
+/// The call over `b`. The range `short` is four bytes short of its plane.
 fn call<'b>(
     b: &'b Buffers,
     shape: RelativeAttentionShape,
@@ -282,9 +282,9 @@ fn waited(rig: &Rig, c: &Case, extra: usize) -> Vec<u8> {
     b.out.read("out")
 }
 
-/// Runs the step and checks it: every output finite and within its bound, the current row at
-/// its slot of both rings, every other slot and every input unchanged, the status clear. The
-/// worst error as a fraction of its bound.
+/// Runs the step and checks it: every output finite and within its bound, the current row at its
+/// slot of both rings. The function checks every other slot and every input unchanged, and the
+/// status clear. The worst error as a fraction of its bound.
 fn check(rig: &Rig, c: &Case, extra: usize) -> f64 {
     let s = c.shape;
     let row = s.kv_heads * HEAD_DIM;
@@ -591,9 +591,10 @@ fn relative_attention_is_timed() {
     }
 }
 
-/// Checks one shape against the reference, then prints its time: the median of 21 single steps
-/// and the mean of 16 steps back to back, with the rate of the K and V rows read, and the 21 single
-/// steps in their order, each with its host instant from the upload of the buffers.
+/// Checks one shape against the reference, then prints its time. The time is the median of 21
+/// single steps and the mean of 16 steps back to back. Both come with the rate of the K and V rows
+/// read. The 21 single steps also print in their order. Each comes with its host instant from the
+/// upload of the buffers.
 fn time_step(rig: &Rig, rng: &mut Rng, shape: RelativeAttentionShape, position: i32) {
     let c = Case::new(rng, shape, position);
     check(rig, &c, 0);
@@ -602,10 +603,11 @@ fn time_step(rig: &Rig, rng: &mut Rng, shape: RelativeAttentionShape, position: 
     time_buffers(rig, &b, shape, position, since);
 }
 
-/// The time of one step over the uploaded buffers `b`: the median of 21 single steps and the
-/// mean of 16 back to back, with the rate of the bytes of K and V the step reads. The 21 single
-/// steps also print in their order, each at its host instant from `since`, which the caller takes
-/// before it uploads the buffers: a single step's time moves between runs at the long ring.
+/// The time of one step over the uploaded buffers `b`: the median of 21 single steps and the mean
+/// of 16 back to back. Both come with the rate of the bytes of K and V the step reads. The 21
+/// single steps also print in their order, each at its host instant from `since`, which the caller
+/// takes before it uploads the buffers. The reason is that a single step's time moves between runs
+/// at the long ring.
 fn time_buffers(
     rig: &Rig,
     b: &Buffers,
@@ -661,9 +663,9 @@ fn time_buffers(
     );
 }
 
-/// Prints, for one token's attention of Inkling 2 Mini (40 local visits at position 5000 and 8
-/// full visits at position 8191), the wall time and the GPU time of the waiting steps and of
-/// the 48 steps in one frame.
+/// Prints the wall time and the GPU time of the waiting steps and of the 48 steps in one frame. The
+/// steps are one token's attention of Inkling 2 Mini: 40 local visits at position 5000 and 8 full
+/// visits at position 8191.
 #[test]
 #[ignore = "prints the time of one token's attention in a frame against the waiting launches"]
 fn relative_attention_in_a_frame_is_timed() {
@@ -731,10 +733,11 @@ fn relative_attention_in_a_frame_is_timed() {
     }
 }
 
-/// Prints, for a ring, the GPU time of a step among sixteen in a frame against the step with a
-/// dispatch left out and each dispatch alone, the median of seven frames. A dispatch alone
-/// among its own kind is pipelined, sixteen overlapping in a frame, so its figure is below its
-/// cost in the step, and the difference is not a gap between dispatches.
+/// Prints, for a ring, the GPU time of a step among sixteen in a frame. The comparison is
+/// against the step with a dispatch left out and each dispatch alone. Each figure is the median
+/// of seven frames. A dispatch alone among its own kind is pipelined, sixteen overlapping in a
+/// frame. Thus its figure is below its cost in the step, and the difference is not a gap
+/// between dispatches.
 #[test]
 #[ignore = "prints the step's dispatches' time in place and alone on this device"]
 fn relative_attention_dispatches_are_timed() {
@@ -787,10 +790,10 @@ fn half16(bytes: &[u8]) -> half::f16 {
 }
 
 /// One K/V head of a row as a ring of `format` stores it. The Int8 rule is the shader's commit,
-/// which is the CUDA adapter's, ported here value for value and sharing no code with it: the
-/// greatest magnitude of a group, a NaN over every value; that over 127, rounded to half and
-/// stored; the value over the stored half's value, rounded to the nearest even and clamped, 0
-/// when the scale's bits are 0 or the quotient is not a number.
+/// which is the CUDA adapter's, ported here value for value and sharing no code with it. First the
+/// greatest magnitude of a group, a NaN over every value. Then that over 127, rounded to half
+/// and stored. Last the value over the stored half's value, rounded to the nearest even
+/// and clamped. The code is 0 for a scale whose bits are 0 or a quotient that is not a number.
 fn ring_head(format: RelativeKvFormat, head: &[f32]) -> Vec<u8> {
     match format {
         RelativeKvFormat::F32 => f32_bytes(head),
@@ -867,8 +870,8 @@ fn ring_values(format: RelativeKvFormat, bytes: &[u8]) -> Vec<f32> {
     }
 }
 
-/// The case the step reads when its rings are in `format`: every ring row, and the current row
-/// at distance zero, are the values the ring's bytes decode to.
+/// The case the step reads for rings in `format`. Every ring row, and the current row at distance
+/// zero, are the values the ring's bytes decode to.
 fn decoded(mut c: Case, format: RelativeKvFormat, ring_k: &[u8], ring_v: &[u8]) -> Case {
     c.k = ring_values(format, &ring_bytes(format, &c.k));
     c.v = ring_values(format, &ring_bytes(format, &c.v));
@@ -907,10 +910,10 @@ fn assert_ring_eq(format: RelativeKvFormat, got: &[u8], want: &[u8], what: &str)
     }
 }
 
-/// A step over an F16 ring and over an Int8 ring: the slot the commit writes holds the rule's
-/// bytes of the call's row, every other slot keeps the bytes it had, the status stays clear,
-/// and the result lies within its bound of the f64 step over the values the ring decodes to,
-/// which are the values the step reads.
+/// A step over an F16 ring and over an Int8 ring: the slot the commit writes holds the rule's bytes
+/// of the call's row. Every other slot keeps the bytes it had, and the status stays clear. The
+/// result lies within its bound of the f64 step over the values the ring decodes to, which are the
+/// values the step reads.
 #[test]
 fn the_f16_and_int8_rings_match_the_rule_and_the_reference() {
     let rig = Rig::new();
@@ -976,12 +979,12 @@ fn the_f16_and_int8_rings_match_the_rule_and_the_reference() {
     }
 }
 
-/// An Int8 row with a group of zeros, a group with a NaN, a group with infinities and a group
-/// whose scale is a subnormal half, 5·2^-24, over which the greatest quotient is 127.84: the
-/// commit stores the rule's bytes. The value row gets a group of tiny values, whose scale
-/// rounds to zero: its codes are zero. A NaN group and an infinite group decode to values that
-/// are not finite, since a code of zero over an infinite scale is not a number, and mark the
-/// status, as they do on CUDA.
+/// An Int8 row with a group of zeros, a group with a NaN and a group with infinities. The row also
+/// has a group whose scale is a subnormal half, 5·2^-24. Over this group the greatest quotient is
+/// 127.84. The commit stores the rule's bytes. The value row gets a group of tiny values,
+/// whose scale rounds to zero: its codes are zero. A NaN group and an infinite group decode to
+/// values that are not finite. The reason is that a code of zero over an infinite scale is not a
+/// number. The two groups also mark the status, as they do on CUDA.
 #[test]
 fn the_int8_commit_stores_zero_nan_and_infinite_groups_by_the_rule() {
     let rig = Rig::new();
@@ -1047,8 +1050,8 @@ fn the_int8_commit_stores_zero_nan_and_infinite_groups_by_the_rule() {
         }
     }
 }
-/// Prints the step's time over each ring format at the context caps 8192 and 65536: from F32
-/// the bytes of the rings fall to a half in F16 and to a quarter in Int8.
+/// Prints the step's time over each ring format at the context caps 8192 and 65536. From F32 the
+/// bytes of the rings fall to a half in F16 and to a quarter in Int8.
 #[test]
 #[ignore = "prints the step's time on this device"]
 fn the_ring_formats_are_timed() {
@@ -1073,9 +1076,9 @@ fn the_ring_formats_are_timed() {
     }
 }
 
-/// Verifies Q-tiled batched relative attention (`BQ = 8` and `BQ = 16`, `n_splits == 1` fused
+/// Checks Q-tiled batched relative attention (`BQ = 8` and `BQ = 16`, `n_splits == 1` fused
 /// epilogue and `n_splits > 1` split-K + `finish_batch`, sliding-window wraparound, and the
-/// `relative_extent` bias-free / biased boundary) against sequential single-step
+/// `relative_extent` bias-free / biased boundary). The comparison is against sequential single-step
 /// `relative_attention` across F32, F16, and Int8 KV rings.
 #[test]
 fn relative_attention_batch_matches_sequential_across_formats_and_splits() {

@@ -1,4 +1,4 @@
-//! Routing attribution for the six sealed MoE miss cases; never a qualification oracle.
+//! Routing attribution for the six sealed MoE miss cases, never a qualification oracle.
 
 use super::*;
 use crate::family::flint::cuda_ffn::real_model;

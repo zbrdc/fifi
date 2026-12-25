@@ -68,12 +68,12 @@ fn permute_qk_rows(
     Ok(out)
 }
 
-/// The tensors of one mapped GGUF file. Whole pages are wrapped into one or more zero-copy
-/// page-aligned device buffers bounded by the device's `maxBufferLength`, and each tensor's bytes
-/// are a range of its covering slice. Tensors crossing the tail partial page (or too large for a
-/// single mapped slice) are uploaded as independent device copies. The GPU reads every page once
-/// at open: the first dispatch over them finds them mapped. Nothing here keeps the device from
-/// writing into the pages: a kernel binds them as input only.
+/// The tensors of one mapped GGUF file. The map wraps whole pages into one or more zero-copy
+/// page-aligned device buffers bounded by the device's `maxBufferLength`. Each tensor's bytes are a
+/// range of its covering slice. The map uploads tensors crossing the tail partial page (or too
+/// large for a single mapped slice) as independent device copies. The GPU reads every page once at
+/// open: the first dispatch over them finds them mapped. Nothing here keeps the device from writing
+/// into the pages: a kernel binds them as input only.
 pub(crate) struct WeightMap {
     /// Page-aligned zero-copy buffers over the file. Declared before the file: fields drop in
     /// order, and every buffer must be gone before the mapped pages are unmapped.
@@ -454,10 +454,10 @@ impl MetalWeights {
         Ok(())
     }
 
-    /// Merges the gate of each pair into its query per head, as
-    /// [`crate::weights::query_gate`] defines it: ONE resident matrix under the query name, and
-    /// the gate never becomes resident. The sources are read from the mapped file; the merged
-    /// matrix is the only copy that is held, and only for as long as its upload takes.
+    /// Merges the gate of each pair into its query per head, as [`crate::weights::query_gate`]
+    /// defines it: ONE resident matrix under the query name. The gate never becomes resident. The
+    /// function reads the sources from the mapped file. The only copy the function holds is the
+    /// merged matrix, and only for as long as its upload takes.
     pub(crate) fn fuse_gates(
         &mut self,
         ctx: &MetalContext,
@@ -467,8 +467,8 @@ impl MetalWeights {
     }
 
     /// Like [`Self::fuse_gates`] for checkpoints whose query rows are stored in interleaved-RoPE
-    /// order (`muse-glimmer`); each query head's rows are permuted to half-split order before
-    /// the gate rows merge behind them.
+    /// order (`muse-glimmer`). The function permutes each query head's rows to half-split order
+    /// before the gate rows merge behind them.
     pub(crate) fn fuse_gates_uninterleave_qk(
         &mut self,
         ctx: &MetalContext,

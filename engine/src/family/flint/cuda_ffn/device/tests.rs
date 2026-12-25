@@ -1,6 +1,6 @@
-//! Positive NVFP4 fixtures use FP16-exact weights; fault cases leave that domain.
-//! Approximate/non-FP16-exact accumulation and model quality need a separate gate;
-//! the scalar BF16 graph deliberately does not imitate the backend's FP16 losses.
+//! Positive NVFP4 fixtures use FP16-exact weights. Fault cases leave that domain.
+//! Approximate/non-FP16-exact accumulation and model quality need a separate gate. The scalar BF16
+//! graph deliberately does not imitate the backend's FP16 losses.
 
 mod first_light;
 pub(super) mod profile;

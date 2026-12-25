@@ -1,4 +1,4 @@
-//! Bounded GGUF re-layout for the shared transport; no retained payload or CPU evaluator.
+//! Bounded GGUF re-layout for the shared transport, with no retained payload or CPU evaluator.
 
 use std::{fs::File, os::unix::fs::FileExt};
 

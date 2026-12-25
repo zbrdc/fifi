@@ -1,16 +1,16 @@
 //! Device tests (Mac) of the RMS norm: the Rust wrapper against the bridge against the shaders
 //! of `native/rms_norm.metal`, compared with an f64 host reference.
 //!
-//! Every buffer carries sentinel bytes around the used bytes and `out` is pre-filled with a NaN
-//! pattern: a refused call must leave it untouched, `x` must hold its sums with `delta` and
-//! nothing else, and `delta` and `weight` must never change. The shaders take the correctly
-//! rounded division and reciprocal square root, so a result differs from the f64 reference by
-//! the order of the f32 sum of squares only: a thread adds at most `n / 256` rounded squares
-//! on a partial sum that never decreases, `2 · (n / 256) · 2^-24` at most, and thirty-two more
-//! roundings cover the reduction, the mean, the norm and the two products. A square is an f32 product on
-//! the device, an overflow to infinity and a subnormal flush included, so the reference squares
-//! in f32 too. Each refusal is checked by its error text. The suite runs with
-//! `--test-threads=1`, because two tests of it hold adapter leases.
+//! Every buffer carries sentinel bytes around the used bytes. The tests pre-fill `out` with a NaN
+//! pattern. A refused call must leave it untouched. `x` must hold its sums with `delta` and nothing
+//! else. `delta` and `weight` must never change. The shaders take the correctly rounded division
+//! and reciprocal square root. Thus a result differs from the f64 reference by the order of the f32
+//! sum of squares only. A thread adds at most `n / 256` rounded squares on a partial sum that never
+//! decreases, `2 · (n / 256) · 2^-24` at most. Thirty-two more roundings cover the reduction, the
+//! mean, the norm and the two products. A square is an f32 product on the device, an overflow to
+//! infinity and a subnormal flush included, so the reference squares in f32 too. The tests check
+//! each refusal by its error text. The suite runs with `--test-threads=1`, because two tests of it
+//! hold adapter leases.
 
 use super::{RMS_NORM_MAX_N, RMS_NORM_MAX_ROWS, RmsNormCall};
 use crate::EngError;
@@ -92,8 +92,8 @@ fn flush(v: f32) -> f32 {
     }
 }
 
-/// `out` and `x` after a call that must run; `extra` shifts the four ranges past the 16-byte
-/// grid they need. `delta` and `weight` are read back unchanged.
+/// `out` and `x` after a call that must run. `extra` shifts the four ranges past the 16-byte grid
+/// they need. The function reads `delta` and `weight` back unchanged.
 fn run(ctx: &MetalContext, c: &Case, extra: [usize; 4]) -> (Vec<f32>, Vec<f32>) {
     let bytes = c.bytes(c.rows);
     let x = Padded::new(ctx, &f32_bytes(&c.x), extra[0]);
@@ -124,8 +124,8 @@ fn run(ctx: &MetalContext, c: &Case, extra: [usize; 4]) -> (Vec<f32>, Vec<f32>) 
     (floats(&out.read("out")), x_after)
 }
 
-/// Every result lies in its bound, or is a NaN where the reference is one, and `x` holds the
-/// values the device squares: its sums with `delta`, or its own values.
+/// Every result lies in its bound, or is a NaN where the reference is one. `x` holds the values the
+/// device squares: its sums with `delta`, or its own values.
 fn check(c: &Case, got: &[f32], x_after: &[f32]) {
     let bound = 2.0 * (c.n as f64 / 256.0) * U + 32.0 * U;
     for r in 0..c.rows {

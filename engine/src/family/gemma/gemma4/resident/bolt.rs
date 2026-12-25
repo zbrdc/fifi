@@ -1,29 +1,26 @@
 //! The resident Nemotron Bolt E4B decode step on one CUDA device.
 //!
-//! This module composes the checked resident operations over the converted Bolt
-//! Q8_0 checkpoint. Each of the forty-two decoder layers runs three residual
-//! blocks: attention over the KV8 planes, the dense GeLU-tanh feed-forward and
-//! the per-layer-input block. The last eighteen layers hold no k/v projections
-//! and no cache planes; their attention reads the cache of the last physical
-//! layer of their own kind (layer 22 for sliding, 23 for full), so only the
-//! twenty-four physical layers consume cache memory.
+//! This module composes the checked resident operations over the converted Bolt Q8_0 checkpoint.
+//! Each of the forty-two decoder layers runs three residual blocks: attention over the KV8 planes,
+//! the dense GeLU-tanh feed-forward and the per-layer-input block. The last eighteen layers hold no
+//! k/v projections and no cache planes. Their attention reads the cache of the last physical layer
+//! of their own kind (layer 22 for sliding, 23 for full). Thus only the twenty-four physical layers
+//! consume cache memory.
 //!
-//! The per-layer inputs are computed once per step from the scaled embedding:
-//! the model projection times hidden^-0.5, one 256-wide RMSNorm slice per
-//! layer, plus sixteen times the token's per-layer embedding row, all scaled by
-//! 2^-0.5. The step ends with the final RMSNorm, the tied-embedding logit
-//! projection and the logit softcap.
+//! The step computes the per-layer inputs once from the scaled embedding and scales them all by
+//! 2^-0.5. Each input is the model projection times hidden^-0.5, one 256-wide RMSNorm slice per
+//! layer, plus sixteen times the token's per-layer embedding row. The step ends with the final
+//! RMSNorm, the tied-embedding logit projection and the logit softcap.
 //!
 //! Limits:
 //! - The four full-attention layers hold the planned number of cells (up to the model's 65,536
-//!   maximum positions), chosen from the free card at load; each sliding layer holds a ring of
-//!   the window plus one prefill chunk, whatever the context.
+//!   maximum positions), chosen from the free card at load. Each sliding layer holds a ring of the
+//!   window plus one prefill chunk, whatever the context.
 //! - Prefill runs bounded batches through the batched step.
 //! - The per-head RMSNorm runs one batched launch across heads.
-//! - Shared layers rotate one scratch k row, because the rope kernel requires
-//!   at least one; the row is never read.
-//! - A decode step's capped logits are read back to the host; host sampling
-//!   draws from that row.
+//! - Shared layers rotate one scratch k row, because the rope kernel requires at least one. The row
+//!   is never read.
+//! - A decode step's capped logits are read back to the host. Host sampling draws from that row.
 
 #![cfg_attr(
     not(test),
@@ -98,7 +95,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // the executor pins only the cache cell count and the checkpoint properties
 // the descriptor does not carry (PLE width, soft cap).
 pub(crate) const LAYERS: usize = NEMOTRON_BOLT_E4B.layers as usize;
-/// The physical k/v layers; the shared layers attend into their caches.
+/// The physical k/v layers. The shared layers attend into their caches.
 pub(crate) const PHYSICAL_LAYERS: usize =
     (NEMOTRON_BOLT_E4B.layers - NEMOTRON_BOLT_E4B.kv_shared_layers) as usize;
 /// Values per hidden row.
@@ -112,16 +109,18 @@ pub(crate) const GLOBAL_HEAD: usize = NEMOTRON_BOLT_E4B.global_head_dim as usize
 /// Width of one per-layer input and of the gated mixing inside every layer.
 pub(crate) const PLE: usize = 256;
 pub(crate) const FFN: usize = 10_240;
-/// The fewest prompt rows of a chunk that run on the tensor cores; a shorter chunk keeps the matvec.
+/// The fewest prompt rows of a chunk that run on the tensor cores. A shorter chunk keeps
+/// the matvec.
 const GEMM_MIN_ROWS: usize = 16;
 /// Fixed token block size used by Bolt's GPU CoW KV block table.
 pub(crate) const COW_BLOCK_TOKENS: usize = KV8_BT_BLOCK_TOKENS;
 /// The widest activation a chunk projects.
 const GEMM_K_MAX: usize = FFN;
 
-/// Whether a group of projections over one activation runs on the tensor cores: the chunk is wide
-/// enough and every weight of the group rests in a type `gemm_q` serves, since `DenseChunkGemm`
-/// quantizes one universal `Q8_1` activation layout shared across all supported weight types.
+/// Whether a group of projections over one activation runs on the tensor cores. The conditions: the
+/// chunk is wide enough, and every weight of the group rests in a type `gemm_q` serves. The reason
+/// for the type condition is that `DenseChunkGemm` quantizes one universal `Q8_1` activation layout
+/// shared across all supported weight types.
 fn on_tensor_cores(mut types: impl Iterator<Item = QuantType>, m: usize) -> bool {
     let Some(first) = types.next() else {
         return false;
@@ -133,22 +132,21 @@ pub(crate) const MAX_CELLS: usize = match NEMOTRON_BOLT_E4B.feed_forward {
     Some(dense) => dense.context_limit as usize,
     None => 0,
 };
-/// The cell count a refusal is worded for when the card carries no planned count.
+/// The cell count a refusal is worded for on a card that carries no planned count.
 const FALLBACK_CELLS: usize = 32_768;
 pub(crate) const SOFT_CAP: f32 = 30.0;
 /// The identity and mixing scales applied to the per-layer inputs.
 const PLE_IDENTITY_SCALE: f32 = 16.0;
 const PLE_COMBINED_SCALE: f32 = std::f32::consts::SQRT_2.recip();
 
-/// The device bytes the scratch can hold at once: every growable activation
-/// vector and q8 buffer sized for the planned prefill rows (the maximum
-/// `grow_scratch` allocates), plus the fixed ones/logits/head/qk buffers and
-/// the three input cells. The starter admits this against free memory before
-/// loading. `None` on overflow. Mirrors `grow_scratch` so the charge cannot
-/// undercount the prefill working set. The attention split's partial buffer
-/// is charged only when the split is armed, at the device's split count (the split is the default since it
-/// landed; the admission must refuse an armed load before allocating), and the wide
-/// prefill attention's only when `wide_prefill` (the device gate passed).
+/// The device bytes the scratch can hold at once: every growable activation vector and q8 buffer
+/// sized for the planned prefill rows. The planned prefill rows are the maximum `grow_scratch`
+/// allocates. The bytes also include the fixed ones/logits/head/qk buffers and the three input
+/// cells. The starter admits this against free memory before loading. `None` on overflow. Mirrors
+/// `grow_scratch` so the charge cannot undercount the prefill working set. The attention split's
+/// partial buffer is charged only for an armed split, at the device's split count. The split is the
+/// default since it landed. The admission must refuse an armed load before allocating. The wide
+/// prefill attention's partial buffer is charged only for `wide_prefill` (the device gate passed).
 pub(crate) fn scratch_bytes(splits: Option<usize>, wide: bool, rows: usize) -> Option<u64> {
     let rows64 = rows as u64;
     let growable_f32 = [
@@ -184,50 +182,48 @@ pub(crate) fn scratch_bytes(splits: Option<usize>, wide: bool, rows: usize) -> O
     total.checked_add(DenseChunkGemm::bytes(GEMM_K_MAX, rows)?)
 }
 
-/// The parity dump directory, read from BOLT_TRACE_DIR once. The trace hook
-/// runs per checkpoint per token; caching the environment read keeps the
-/// off-path free of repeated allocations.
+/// The parity dump directory, read from BOLT_TRACE_DIR once. The trace hook runs per checkpoint per
+/// token. Caching the environment read keeps the off-path free of repeated allocations.
 fn trace_dir() -> Option<&'static str> {
     static DIR: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     DIR.get_or_init(|| std::env::var("BOLT_TRACE_DIR").ok())
         .as_deref()
 }
 
-/// The environment variable that selects the split decode attention: one
-/// part+combine launch pair per attention instead of the single-pass kernel.
-/// The split changes the summation order, matches the f64 reference within
-/// its tolerance, and is bit-identical only between its eager and graphed
-/// runs (the KV8 combine lift is the bit-identical piece). Armed by default
-/// since it qualified (11.7x on the full-attention call at 30K depth);
-/// `0` or `off` is the rollback to the single-pass summation order.
+/// The environment variable that selects the split decode attention: one part+combine launch pair
+/// per attention instead of the single-pass kernel. The split changes the summation order
+/// and matches the f64 reference within its tolerance. The split is bit-identical only between its
+/// eager and graphed runs (the KV8 combine lift is the bit-identical piece). Armed by default
+/// since it qualified (11.7x on the full-attention call at 30K depth). `0` or `off` is the rollback
+/// to the single-pass summation order.
 pub(crate) const ATTN_SPLIT_VAR: &str = "FIFI_BOLT_ATTN_SPLIT";
 
-/// Split policy: at most `splits` over the visible range, at least 128 keys per split, so a short
+/// Split policy: at most `splits` over the visible range, at least 128 keys per split. Thus a short
 /// context keeps one split and a long one fills the device. The count is 32 on the 82-SM card it
-/// was tuned on (8 q heads x 32 splits = 256 blocks) and scales with the device's multiprocessor
-/// count ([`device_attn_splits`]).
+/// was tuned on (8 q heads x 32 splits = 256 blocks). The count scales with the device's
+/// multiprocessor count ([`device_attn_splits`]).
 pub(crate) const ATTN_SPLIT_MAX: usize = 32;
 pub(crate) const ATTN_SPLIT_MIN_KEYS: usize = 128;
 
-/// The split partial buffer of the resident's attention: stats (max, sum) plus
-/// the accumulator vector, per (token, q head, split). Sized on the 512-dim
-/// global head and the full prefill batch, because the eager step runs the
-/// same kernels for m = 1..=rows; the 256-dim local layers need less.
+/// The split partial buffer of the resident's attention: stats (max, sum) plus the accumulator
+/// vector, per (token, q head, split). Sized on the 512-dim global head and the full prefill
+/// batch, because the eager step runs the same kernels for m = 1..=rows. The 256-dim local layers
+/// need less.
 pub(crate) const fn attn_part_bytes(splits: usize, rows: usize) -> usize {
     rows * HEADS * splits * (2 + GLOBAL_HEAD) * 4
 }
 
 /// The split count on `ctx`'s device: the tuned count scaled by the device query's multiprocessor
 /// count. A driver that refuses the query fails through the refusing accessor, which records a
-/// `device.multiprocessors` refusal; the tuned count is no longer a silent fallback.
+/// `device.multiprocessors` refusal. The tuned count is no longer a silent fallback.
 ///
-/// [`ATTN_SPLITS_VAR`] overrides the count (1 to 128), for a comparison on one binary; a bad value
+/// [`ATTN_SPLITS_VAR`] overrides the count (1 to 128), for a comparison on one binary. A bad value
 /// fails the load.
 fn device_attn_splits(ctx: &CudaContext) -> Result<usize, EngError> {
     attn_splits_from_discovery(ctx.device_multiprocessors())
 }
 
-/// Bolt's split count from a multiprocessor discovery outcome. A refused query fails the load; the
+/// Bolt's split count from a multiprocessor discovery outcome. A refused query fails the load. The
 /// tuned count is not a silent fallback, so the refusal reaches the caller with its
 /// `device.multiprocessors` gate.
 fn attn_splits_from_discovery(d: Result<usize, EngError>) -> Result<usize, EngError> {
@@ -238,11 +234,11 @@ fn attn_splits_from_discovery(d: Result<usize, EngError>) -> Result<usize, EngEr
 /// device-derived one.
 pub(crate) const ATTN_SPLITS_VAR: &str = "FIFI_BOLT_ATTN_SPLITS";
 
-/// The armed state the environment text selects: unset arms the qualified
-/// split (the default); `0`/`off` disarms it, `1`/`on` arms it, and anything
-/// else is refused. Split from the env read so the default rule has a
-/// portable test: edition 2024 makes `std::env::set_var` unsafe and the crate
-/// denies `unsafe_code`, so a test cannot carry the variable into the read.
+/// The armed state the environment text selects: unset arms the qualified split (the default).
+/// `0`/`off` disarms it, `1`/`on` arms it, and anything else is refused. Split from the env read
+/// so the default rule has a portable test. The reason is that edition 2024 makes
+/// `std::env::set_var` unsafe and the crate denies `unsafe_code`. Thus a test cannot carry the
+/// variable into the read.
 pub(crate) fn split_armed_from(raw: Option<&str>) -> Result<bool, EngError> {
     match raw {
         None => Ok(true),
@@ -250,8 +246,8 @@ pub(crate) fn split_armed_from(raw: Option<&str>) -> Result<bool, EngError> {
     }
 }
 
-/// Whether the environment arms the attention split; a bad value fails the
-/// load instead of arming or disarming by accident.
+/// Whether the environment arms the attention split. A bad value fails the load instead of arming
+/// or disarming by accident.
 pub(crate) fn attn_split_wanted() -> Result<bool, EngError> {
     split_armed_from(std::env::var(ATTN_SPLIT_VAR).ok().as_deref())
 }
@@ -263,7 +259,7 @@ pub(crate) use crate::family::session_park::{
     is_honeycomb_gpu_cow_qualified_cc as is_honeycomb_qualified_cc,
 };
 
-/// Shared GPU CoW block pool state owned by [`Bolt`] when `FIFI_HONEYCOMB_GPU_COW=1`.
+/// Shared GPU CoW block pool state owned by [`Bolt`] under `FIFI_HONEYCOMB_GPU_COW=1`.
 struct BoltCow {
     pool: Rc<RefCell<GpuKvBlockPool>>,
     ns: ScopedCausalNamespace,
@@ -272,7 +268,7 @@ struct BoltCow {
     part: DeviceBuffer,
 }
 
-/// Per-sequence CoW handle attached to a [`BoltSeq`] when `FIFI_HONEYCOMB_GPU_COW=1`.
+/// Per-sequence CoW handle attached to a [`BoltSeq`] under `FIFI_HONEYCOMB_GPU_COW=1`.
 ///
 /// Drops all physical block pins back into `pool` automatically on session drop/cancel/error.
 struct BoltCowSeq {
@@ -330,31 +326,31 @@ impl BoltLayer {
     }
 }
 
-/// The device state of one sequence: its KV8 planes for the physical layers and the two words
-/// the position and attention kernels read. A session owns one; the model owns none, so any
-/// number of sequences can step through the same weights.
+/// The device state of one sequence: its KV8 planes for the physical layers and the two words the
+/// position and attention kernels read. A session owns one. The model owns none, so any number of
+/// sequences can step through the same weights.
 pub(crate) struct BoltSeq {
     pub(crate) id: u64,
     /// The cells of each head's plane: what this session's request was sized to.
     cells: usize,
-    /// The pool cells this session holds; they return when the session drops.
+    /// The pool cells this session holds. They return on the session's drop.
     lease: CellLease,
-    /// One entry per layer; `Some` for the physical layers.
+    /// One entry per layer. `Some` for the physical layers.
     pub(crate) kv: Vec<Option<Kv>>,
     /// The position of the first row of the step (`StepParams.pos`).
     pos: DeviceBuffer,
     /// The key count the first row attends over (`pos + 1`).
     kv_len: DeviceBuffer,
     /// The 32-byte step block a window's rows read: the position at byte 4 and the key count at
-    /// byte 8 (the layout of `StepParams`), so one launch can read the words of every row. A
-    /// window writes this block and not the two words above; a chunk or a lone token writes
-    /// those and not this block.
+    /// byte 8 (the layout of `StepParams`). Thus one launch can read the words of every row. A
+    /// window writes this block and not the two words above. A chunk or a lone token writes those
+    /// and not this block.
     step: DeviceBuffer,
-    /// Shared GPU CoW block-table handle for the 4 global attention layers, when
-    /// `FIFI_HONEYCOMB_GPU_COW=1`.
+    /// Shared GPU CoW block-table handle for the 4 global attention layers,
+    /// under `FIFI_HONEYCOMB_GPU_COW=1`.
     cow: Option<BoltCowSeq>,
-    /// Logical context ceiling when `cow` is active (shared physical blocks decouple logical
-    /// context from `CellPool`).
+    /// Logical context ceiling with `cow` active (shared physical blocks decouple logical context
+    /// from `CellPool`).
     cow_reachable: Option<usize>,
     /// Liveness witness paired with `Bolt::graph_seq_live` so dropping or evicting a sequence
     /// lets `Bolt::reclaim_stale_graph` immediately release any captured graph executable.
@@ -363,10 +359,10 @@ pub(crate) struct BoltSeq {
 
 /// A copy of the cache of one sequence below a position, in host memory. The planes of the 24
 /// physical layers are stored layer by layer, plane by plane (k codes, k scales, v codes, v
-/// scales) and kv head by kv head, each head's kept positions in position order: `0..fed` for a
-/// full-attention layer, the last window for a sliding layer. An entry holds `fed` times the cost
-/// of one full-attention position plus one window of the sliding layers. It restores into any
-/// sequence, whatever its ring.
+/// scales). They are stored kv head by kv head, each head's kept positions in position order. The
+/// kept positions are `0..fed` for a full-attention layer, the last window for a sliding layer. An
+/// entry holds `fed` times the cost of one full-attention position plus one window of the sliding
+/// layers. It restores into any sequence, whatever its ring.
 pub(crate) struct BoltSnapshot {
     fed: usize,
     /// Shared so the disk tier can read it in chunks while the store still owns the entry.
@@ -418,7 +414,7 @@ enum Rows<'a> {
     /// One token of each of several sequences, in window order.
     Window {
         seqs: &'a [&'a BoltSeq],
-        /// The row records of each layer's own planes, by layer; `None` for a layer that reads
+        /// The row records of each layer's own planes, by layer. `None` for a layer that reads
         /// another layer's cache or uses the shared CoW global pool.
         tables: &'a [Option<KvRows<'a>>],
         /// Batched CoW block-table descriptors shared by all global attention layers.
@@ -436,9 +432,9 @@ impl Rows<'_> {
     }
 }
 
-/// The columns of one head launch in a window. The vendored matvec keeps one summation order
-/// for up to four columns and switches to another above that, so a window of more rows runs the
-/// head in launches of at most this many columns and every row sees the order a lone row sees.
+/// The columns of one head launch in a window. The vendored matvec keeps one summation order for up
+/// to four columns and switches to another above that. Thus a window of more rows runs the head in
+/// launches of at most this many columns. As a result, every row sees the order a lone row sees.
 pub(crate) const HEAD_COLUMNS: usize = 4;
 
 static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -466,8 +462,8 @@ pub(crate) struct Scratch {
     pub(crate) ple_nrm: Vector,
     pub(crate) ple_tbl: Vector,
     pub(crate) ple_mixed: Vector,
-    /// Present only when the attention split is armed: the split partial
-    /// buffer, sized by [attn_part_bytes].
+    /// Present only for an armed attention split: the split partial buffer, sized
+    /// by [attn_part_bytes].
     pub(crate) attn_part: Option<DeviceBuffer>,
     pub(crate) q8_hidden: DeviceBuffer,
     pub(crate) q8_ctx: DeviceBuffer,
@@ -478,15 +474,14 @@ pub(crate) struct Scratch {
     /// full prefill batch of every q head at the wider head width.
     pub(crate) q8_qk: DeviceBuffer,
     pub(crate) ids: DeviceBuffer,
-    /// The KV8 decode-append status word. The launch contract requires it;
-    /// the caller's host range checks make the kernel's refuse path
-    /// unreachable, so nothing reads it back.
+    /// The KV8 decode-append status word. The launch contract requires it. The caller's host range
+    /// checks make the kernel's refuse path unreachable, so nothing reads it back.
     pub(crate) status: DeviceBuffer,
 }
 
 pub(crate) struct Bolt {
-    /// The most KV cells one session holds per physical layer: the model's context, or less when
-    /// the card carries less.
+    /// The most KV cells one session holds per physical layer: the model's context, or less on a
+    /// card that carries less.
     cells: usize,
     /// The splits of one decode attention launch on this device.
     attn_splits: usize,
@@ -501,19 +496,18 @@ pub(crate) struct Bolt {
     pub(crate) local_ring: KvRing,
     /// The cells every session of this load draws from: what the card carries beside the weights.
     pool: Arc<CellPool>,
-    /// The captured one-token decode body, armed by [`bolt_graph`]. Declared
-    /// FIRST so it drops first: fields drop in declaration order, and the
-    /// graph must be destroyed before any buffer whose address it baked (a
-    /// pin test holds the order). The graph pins nothing (`CapturePlan::pins`
-    /// is empty, the flash_next bench pattern): safety is by ownership
-    /// instead - no buffer the body touches is reallocated (the step words
-    /// are written in place, the scratch sits at its load-time capacity) and a
-    /// scratch grow drops the graph before any replacement.
+    /// The captured one-token decode body, armed by [`bolt_graph`]. Declared FIRST so it drops
+    /// first: fields drop in declaration order, and the graph must be destroyed before any buffer
+    /// whose address it baked. A pin test holds the order. The graph pins nothing
+    /// (`CapturePlan::pins` is empty, the flash_next bench pattern): safety is by ownership
+    /// instead. No buffer the body touches is reallocated (the step words are written in place, the
+    /// scratch sits at its load-time capacity). In addition, a scratch grow drops the graph
+    /// before any replacement.
     graph: Option<GraphExec<'static>>,
     /// The sequence whose planes and words the captured body baked.
     graph_seq: u64,
-    /// Weak liveness witness for `graph_seq`'s `BoltSeq`; when strong count drops to 0 the
-    /// captured graph executable is immediately eligible for reclamation.
+    /// Weak liveness witness for `graph_seq`'s `BoltSeq`. As soon as the strong count drops to
+    /// 0, the captured graph executable is eligible for reclamation.
     graph_seq_live: std::sync::Weak<()>,
     /// Shared per-device physical resource ledger (`ResourceLedger::cuda_contexts_arc`), bound at
     /// load and exposed through `ExecutorOps::resource_ledger_arc` without a separate graph manager.
@@ -532,11 +526,11 @@ pub(crate) struct Bolt {
     pub(crate) logits: Vector,
     pub(crate) logits_capped: Vector,
     pub(crate) eps: f32,
-    /// The sticky decode-graph mode: wanted from the load-time hardware gate,
-    /// refused on the first reason, always counted. Every capture refusal pins
-    /// the mode to eager; the eager body stays the reference.
+    /// The sticky decode-graph mode: wanted from the load-time hardware gate, refused on the first
+    /// reason, always counted. Every capture refusal pins the mode to eager. The eager body stays
+    /// the reference.
     pub(crate) graph_mode: DecodeGraphMode,
-    /// True when the load-time gate resolved to explicit single-session enable (`EnvOn`).
+    /// True for an explicit single-session enable (`EnvOn`) from the load-time gate.
     graph_explicit_single_session: bool,
     /// The logits rows of a window, present once `reserve_window` ran.
     window: Option<WindowBuffers>,
@@ -544,13 +538,13 @@ pub(crate) struct Bolt {
     /// What names the checkpoint to an entry kept outside this process: its header digest, a
     /// sample of every tensor and its length and modification time.
     pub(crate) weights_identity: String,
-    /// The wide prefill attention of the global layers, when the device runs it.
+    /// The wide prefill attention of the global layers, for a device that runs it.
     wide_prefill: Option<WideAttention>,
-    /// Shared GPU CoW KV8 block pool backing the 4 physical global attention layers when
+    /// Shared GPU CoW KV8 block pool backing the 4 physical global attention layers under
     /// `FIFI_HONEYCOMB_GPU_COW=1`. Declared after `graph` so any captured graph drops first.
     cow: Option<BoltCow>,
-    /// Maps each Bolt layer (`0..LAYERS`) to its slab index (`0..4`) in `cow.pool` if it is a
-    /// global layer (physical or KV-shared), or `None` for local sliding-window layers.
+    /// Maps each Bolt layer (`0..LAYERS`) to its slab index (`0..4`) in `cow.pool` for a global
+    /// layer (physical or KV-shared), or `None` for local sliding-window layers.
     global_cow_index: Vec<Option<usize>>,
     /// CUDA compute capability `(major, minor)` of `ctx`, used for capability-scoped Honeycomb
     /// automatic defaults.
@@ -561,10 +555,9 @@ fn embed_scale() -> f32 {
     (HIDDEN as f32).sqrt()
 }
 
-/// The device demand of a Bolt load: the weights file bytes, the KV8 cache of
-/// the physical layers at `cells` positions, the prefill scratch, and the
-/// shared headroom reserve. Pure arithmetic, so the admission refusal is
-/// testable on the host without a device.
+/// The device demand of a Bolt load: the weights file bytes and the KV8 cache of the physical
+/// layers at `cells` positions. The demand also covers the prefill scratch and the shared headroom
+/// reserve. Pure arithmetic, so the admission refusal is testable on the host without a device.
 pub(crate) fn bolt_demand(
     weights_bytes: u64,
     attn_splits: Option<usize>,
@@ -605,8 +598,8 @@ type Planned = (
     Option<usize>,
 );
 
-/// The working set shared by every session and the first session's sliding rings, which are
-/// charged with it: the rings do not grow with the context, so they are not part of the pool.
+/// The working set shared by every session and the first session's sliding rings, which are charged
+/// with the working set. The rings do not grow with the context, so they are not part of the pool.
 fn shared_bytes(splits: Option<usize>, wide: bool, rows: usize) -> Option<u64> {
     scratch_bytes(splits, wide, rows)?.checked_add(
         crate::family::mem::hybrid_kv::spec_ring_kv8_bytes(&NEMOTRON_BOLT_E4B, rows)?,
@@ -629,8 +622,8 @@ fn cell_figures(splits: Option<usize>, wide: bool, rows: usize) -> Result<CellFi
     .ok_or_else(|| EngError::MemoryPlan("the Bolt cell figures overflow".into()))
 }
 
-/// The positions a weights file's header gives as its context, at most the model maximum. `None`
-/// when the header cannot be read or gives no positive count.
+/// The positions a weights file's header gives as its context, at most the model maximum. The
+/// function returns `None` for a header that cannot be read or gives no positive count.
 fn header_context(path: &std::path::Path) -> Option<usize> {
     use crate::weights::MetaValue;
     let header = crate::weights::shared_header(path, 256 << 20).ok()?;
@@ -647,11 +640,12 @@ fn header_context(path: &std::path::Path) -> Option<usize> {
         .map(|value| value.min(MAX_CELLS))
 }
 
-/// The sessions a start reserves beside the first: the count the config names, or one when the
-/// load-time gate resolved to explicit single-session `FIFI_BOLT_DECODE_GRAPH=1`/`true`/`on` on
-/// qualified hardware. `None` is the global automatic target: the shared cell planner sizes the
-/// pool from the card for one session and the post-load sequence plan funds the live count from
-/// free memory, with no family session ceiling.
+/// The sessions a load reserves beside the first: the count the config names, or one. The function
+/// returns one for a load-time gate that resolved to explicit single-session
+/// `FIFI_BOLT_DECODE_GRAPH=1`/`true`/`on` on qualified hardware. `None` is the global automatic
+/// target. Under that target, the shared cell planner sizes the pool from the card for one
+/// session. The post-load sequence plan funds the live count from free memory, with no family
+/// session ceiling.
 fn planned_sessions(
     seqs: super::super::config::MaxSeqs,
     explicit_single_session: bool,
@@ -664,8 +658,8 @@ fn planned_sessions(
     }
 }
 
-/// Queries the device compute capability first — failing model load before graph resolution if
-/// the driver query fails — then resolves the load-time decode-graph gate once via `Ok(cc)`.
+/// Queries the device compute capability first and then resolves the load-time decode-graph gate
+/// once via `Ok(cc)`. With a failed driver query, the model load fails before graph resolution.
 fn resolve_bolt_load_gate<F>(
     query_cc: F,
 ) -> Result<((u32, u32), crate::kernels::cuda::CudaGraphDeviceGate), EngError>
@@ -707,9 +701,9 @@ pub(crate) fn load_with_gpu_cow(path: &std::path::Path, gpu_cow: bool) -> Result
     )
 }
 
-/// Loads the first of `files` (highest precision first) whose device demand the free memory
-/// admits, and prints which file it chose and why when there was a choice. `planned` is told the
-/// KV cells the load serves as soon as they are known, before any weight is uploaded.
+/// Loads the first of `files` (highest precision first) whose device demand the free memory admits.
+/// With a choice, the load prints which file it chose and why. `planned` is told the KV cells the
+/// load serves as soon as they are known, before any weight is uploaded.
 pub(crate) fn load_choosing(
     files: &[crate::family::gguf_select::GgufFile],
     seqs: super::super::config::MaxSeqs,
@@ -1217,9 +1211,9 @@ impl BoltSeq {
         self.cells
     }
 
-    /// The most cells this sequence can be resized to: its own and every free cell of the pool.
-    /// In Honeycomb GPU CoW mode, physical global blocks are shared across sequences while each
-    /// active sequence reserves private block credits (`reachable_blocks_for`), preventing
+    /// The most cells this sequence can be resized to: its own and every free cell of the pool. In
+    /// Honeycomb GPU CoW mode, physical global blocks are shared across sequences while each active
+    /// sequence reserves private block credits (`reachable_blocks_for`). That reservation prevents
     /// cold unshared bursts from over-admitting into mid-prefill exhaustion while allowing
     /// concurrent shared-prefix followers to share physical blocks.
     pub(crate) fn reachable(&self) -> usize {
@@ -1252,8 +1246,8 @@ impl Bolt {
     }
 
     /// Makes the sliding layers of sequences created from now on keep every position in a linear
-    /// plane, or a ring again: the control a ring must equal bit for bit. A test hook; the ring is
-    /// what every start uses.
+    /// plane, or in a ring again. The linear plane is the control a ring must equal bit for bit.
+    /// This hook is for tests. The ring is what every load uses.
     #[cfg(test)]
     pub(crate) fn set_linear_local_layers(&mut self, linear: bool) {
         self.local_ring = if linear {
@@ -1273,7 +1267,7 @@ impl Bolt {
         Arc::strong_count(&self.pool).saturating_sub(1)
     }
 
-    /// The free VRAM now, `None` when the card cannot be read.
+    /// The free VRAM now, `None` on a card that cannot be read.
     pub(crate) fn free_vram(&self) -> Option<u64> {
         self.ctx
             .memory_info()
@@ -1292,7 +1286,7 @@ impl Bolt {
         is_honeycomb_qualified_cc(self.cc)
     }
 
-    /// Current Honeycomb GPU CoW block pool telemetry, if enabled.
+    /// Current Honeycomb GPU CoW block pool telemetry, with Honeycomb GPU CoW enabled.
     pub(crate) fn gpu_cow_stats(&self) -> Option<GpuKvPoolStats> {
         self.cow.as_ref().map(|cow| cow.pool.borrow().stats())
     }
@@ -1325,7 +1319,8 @@ impl Bolt {
     }
 
     /// Publishes all full 128-token blocks of `seq` corresponding to `tokens` into the shared GPU
-    /// CoW radix trie so concurrent or later requests attach to them in O(1) with zero H2D bytes.
+    /// CoW radix trie. Thus concurrent or later requests attach to those blocks in O(1) with zero
+    /// H2D bytes.
     pub(crate) fn publish_seq_prefix(
         &self,
         seq: &BoltSeq,
@@ -1444,7 +1439,7 @@ impl Bolt {
         Arc::clone(&self.ledger)
     }
 
-    /// True when the single load-time gate read resolved to explicit single-session enable.
+    /// True for a single load-time gate read that resolved to explicit single-session enable.
     pub(crate) fn graph_explicit_single_session(&self) -> bool {
         self.graph_explicit_single_session
     }
@@ -1473,11 +1468,10 @@ impl Bolt {
         }
     }
 
-    /// Resizes `seq` to `cells` per head: its planes are released first and the new ones
-    /// allocated and zeroed, so the peak is one session's planes, not two. The contents are not
-    /// kept: a session is resized only at the start of a request, before any prefix restore. A
-    /// pool that cannot fund the growth refuses with a memory-plan error and leaves `seq` as it
-    /// was.
+    /// Resizes `seq` to `cells` per head: its planes are released first and the new ones allocated
+    /// and zeroed, so the peak is one session's planes, not two. The contents are not kept: a
+    /// session is resized only at the opening of a request, before any prefix restore. A pool
+    /// that cannot fund the growth refuses with a memory-plan error and leaves `seq` as it was.
     pub(crate) fn resize_seq(&mut self, seq: &mut BoltSeq, cells: usize) -> Result<(), EngError> {
         self.reclaim_stale_graph();
         if let (Some(cow), Some(seq_cow)) = (&self.cow, &seq.cow) {
@@ -1503,10 +1497,11 @@ impl Bolt {
         self.fill_seq(seq)
     }
 
-    /// Gives `seq` room for `positions` positions with the `fed` cells it has kept: leases the
-    /// cells from the pool (the one growth rule of `family::cell_pool`) and re-lays the planes in
-    /// larger ones. A pool or a card that cannot fund it refuses with a memory-plan error and
-    /// leaves `seq` as it was: its planes, its lease and its id. No other sequence is touched.
+    /// Gives `seq` room for `positions` positions with the `fed` cells it has kept. The method
+    /// leases the cells from the pool (the one growth rule of `family::cell_pool`) and re-lays the
+    /// planes in larger ones. A pool or a card that cannot fund the growth refuses with a
+    /// memory-plan error. The refusal leaves `seq` as it was: its planes, its lease and its id. No
+    /// other sequence is touched.
     pub(crate) fn make_room(
         &mut self,
         seq: &mut BoltSeq,
@@ -1630,9 +1625,9 @@ impl Bolt {
         Ok(())
     }
 
-    /// The cache geometry of one physical layer and the context its cells are counted for: a
-    /// full-attention layer keeps a plane of the session's cells, a sliding layer a ring whose
-    /// cells do not depend on the session (the linear control keeps the session's cells too).
+    /// The cache geometry of one physical layer and the context its cells are counted for. A
+    /// full-attention layer keeps a plane of the session's cells. A sliding layer keeps a ring
+    /// whose cells do not depend on the session. The linear control keeps the session's cells too.
     fn layer_geometry(&self, layer: &BoltLayer, seq_cells: usize) -> (KvRing, usize) {
         if layer.global || self.local_ring == KvRing::LINEAR {
             (KvRing::LINEAR, seq_cells)
@@ -1642,8 +1637,8 @@ impl Bolt {
     }
 
     /// The planes of every physical layer at `cells` cells for the full-attention layers. With the
-    /// planes a sequence already `holds`, the layers whose planes are rings are left out (`None`):
-    /// a ring has the same cells at any context, so the caller moves those across.
+    /// planes a sequence already `holds`, the layers whose planes are rings are left out (`None`).
+    /// A ring has the same cells at any context, so the caller moves the ring planes across.
     fn build_kv(
         &self,
         cells: usize,
@@ -1686,10 +1681,11 @@ impl Bolt {
     }
 
     /// The `(offset, bytes)` ranges of the positions a snapshot of `fed` tokens keeps, of every
-    /// plane of one layer's cache, in the order a snapshot stores them: plane by plane (k codes,
-    /// k scales, v codes, v scales), kv head by kv head, a head's cells in position order. A
-    /// full-attention layer keeps cells `0..fed`; a sliding layer keeps its last window, which
-    /// sits in ring cells (two runs when it wraps).
+    /// plane of one layer's cache. The ranges follow the order a snapshot stores them: plane by
+    /// plane (k codes, k scales, v codes, v scales). Within a plane, the order is kv head by kv
+    /// head, a head's cells in position order. A full-attention layer keeps cells `0..fed`. A
+    /// sliding layer keeps its last window, which sits in ring cells (two runs for a window
+    /// that wraps).
     fn snapshot_ranges(
         geometry: KvRing,
         context: usize,
@@ -1702,7 +1698,7 @@ impl Bolt {
     }
 
     /// The bytes of each physical layer's part of a snapshot of `fed` cells, in the order the
-    /// snapshot stores them. Their sum is the snapshot's size; each is one object of a disk entry.
+    /// snapshot stores them. Their sum is the snapshot's size. Each is one object of a disk entry.
     pub(crate) fn snapshot_layer_bytes(&self, fed: usize) -> Vec<usize> {
         self.layers
             .iter()
@@ -1717,11 +1713,12 @@ impl Bolt {
             .collect()
     }
 
-    /// Copies the kept positions of every plane of `seq` into host memory: `0..fed` of a
-    /// full-attention layer, the last window of a sliding layer (read out of its ring cells, in
-    /// position order). The copy is what a later request restores into any sequence, so it is
-    /// allocated only for the positions it covers; a host whose available memory (less the OS
-    /// floor) cannot hold it refuses with a memory-plan error and nothing is stored.
+    /// Copies the kept positions of every plane of `seq` into host memory. The kept positions of a
+    /// full-attention layer are `0..fed`, and those of a sliding layer are its last window. The
+    /// method reads a sliding layer's window out of the layer's ring cells, in position order. The
+    /// copy is what a later request restores into any sequence, so it is allocated only for the
+    /// positions it covers. A host whose available memory (less the OS floor) cannot hold the copy
+    /// refuses with a memory-plan error, and nothing is stored.
     pub(crate) fn snapshot_seq(&self, seq: &BoltSeq, fed: usize) -> Result<BoltSnapshot, EngError> {
         if fed > seq.cells {
             return Err(EngError::ContextLimit(
@@ -1797,9 +1794,9 @@ impl Bolt {
     }
 
     /// Writes a snapshot into `seq`: the positions `0..fed` of a full-attention layer and the last
-    /// window of a sliding layer, each into the cell its geometry gives (a ring cell is
-    /// `position % ring`). The cells above are left as they are, which is safe because the
-    /// position word bounds every read.
+    /// window of a sliding layer. Each position goes into the cell the geometry of its layer gives
+    /// (a ring cell is `position % ring`). The cells above are left as they are, which is safe
+    /// because the position word bounds every read.
     pub(crate) fn restore_seq(
         &self,
         seq: &BoltSeq,
@@ -1809,9 +1806,10 @@ impl Bolt {
         Ok(())
     }
 
-    /// Restores `snapshot` into `seq`, pinning any matching full 128-token prefix blocks directly
-    /// from the shared GPU CoW pool (zero H2D transfer and zero duplicate VRAM for matched global
-    /// blocks) when `FIFI_HONEYCOMB_GPU_COW=1`. Returns the number of prefix tokens pinned on GPU.
+    /// Restores `snapshot` into `seq`. Under `FIFI_HONEYCOMB_GPU_COW=1`, the restore pins any
+    /// matching full 128-token prefix blocks directly from the shared GPU CoW pool. For matched
+    /// global blocks, the pinning costs zero H2D transfer and zero duplicate VRAM. Returns the
+    /// number of prefix tokens pinned on GPU.
     pub(crate) fn restore_seq_prefix(
         &self,
         seq: &BoltSeq,
@@ -1885,7 +1883,7 @@ impl Bolt {
     }
 
     /// The direct multi-row body qualified for this model. The serving executor chunks larger
-    /// caller windows at this width; widening it requires composed row-parity evidence.
+    /// caller windows at this width. Widening it requires composed row-parity evidence.
     pub(crate) fn direct_window_rows(&self) -> usize {
         self.window
             .as_ref()
@@ -1922,10 +1920,9 @@ impl Bolt {
 
     /// Steps one token of each sequence together and returns the capped logits row of each, in
     /// order. The projections, norms, feed-forward and per-layer-input blocks run once over all
-    /// rows; rotation, cache append and attention run once per sequence against its own planes
-    /// and words, which is the launch a lone sequence makes. The head runs in launches of at
-    /// most [`HEAD_COLUMNS`] columns. `positions[i]` is the cell the token of `seqs[i]` is
-    /// written to.
+    /// rows. Rotation, cache append and attention run once per sequence against its own planes
+    /// and words, which is the launch a lone sequence makes. The head runs in launches of at most
+    /// [`HEAD_COLUMNS`] columns. `positions[i]` is the cell the token of `seqs[i]` is written to.
     pub(crate) fn decode_rows(
         &mut self,
         seqs: &[&BoltSeq],
@@ -1952,10 +1949,10 @@ impl Bolt {
             .collect())
     }
 
-    /// The row records of a window: for each physical layer, one record per sequence naming that
-    /// sequence's planes of the layer, their cells and its step block, written in one copy into the
-    /// window's table buffer. The cache append and the attention of every layer read them, so each
-    /// is one launch over all rows.
+    /// The row records of a window: for each physical layer, one record per sequence. A record
+    /// names that sequence's planes of the layer, their cells and its step block. The method writes
+    /// the records in one copy into the window's table buffer. The cache append and the attention
+    /// of every layer read them, so each is one launch over all rows.
     fn window_tables<'a>(
         &'a self,
         seqs: &'a [&'a BoltSeq],
@@ -2099,7 +2096,7 @@ impl Bolt {
     pub(crate) const DRAW_WIDTH: usize = shortlist::WIDE_K;
 
     /// Steps one token and draws the next on the device: the capped logits are ranked and drawn
-    /// where they are, and one word leaves the card instead of the row.
+    /// where they are. One word leaves the card instead of the row.
     pub(crate) fn decode_draw(
         &mut self,
         seq: &BoltSeq,
@@ -2115,8 +2112,9 @@ impl Bolt {
             .draw(&self.ctx, &self.stream, &self.logits_capped.buf, &[route])?[0])
     }
 
-    /// Steps one token of each sequence together, as [`Self::decode_rows`], and draws the next token
-    /// of each on the device, each from its own sampler at its own position.
+    /// Steps one token of each sequence together, as [`Self::decode_rows`], and draws the next
+    /// token of each on the device. The next token of each sequence comes from its own sampler at
+    /// its own position.
     pub(crate) fn decode_rows_draw(
         &mut self,
         seqs: &[&BoltSeq],
@@ -2148,8 +2146,8 @@ impl Bolt {
             .draw(&self.ctx, &self.stream, &window.capped.buf, &routes)
     }
 
-    /// Arms or disarms the decode graph for this model (the environment
-    /// sets the load-time default; the tests flip it between runs).
+    /// Arms or disarms the decode graph for this model (the environment sets the load-time default,
+    /// and the tests flip the decode graph between runs).
     pub(crate) fn use_decode_graph(&mut self, on: bool) {
         if !on {
             self.clear_graph();
@@ -2157,14 +2155,13 @@ impl Bolt {
         self.graph_mode.set_on(on);
     }
 
-    /// Arms or disarms the split decode attention for this model. The
-    /// environment sets the load-time default; the qualification tests flip
-    /// it between runs. Arming outside capture allocates the partial buffer
-    /// on first use (the env-armed load already counted it in the device
-    /// budget; this post-load path is test and qualification traffic). Any
-    /// captured decode graph is dropped: it was captured against the previous
-    /// split state, and its replay would read a freed partial buffer when the
-    /// split is disarmed (or never split at all when armed after capture).
+    /// Arms or disarms the split decode attention for this model. The environment sets the
+    /// load-time default, and the qualification tests flip the split decode attention between runs.
+    /// Arming outside capture allocates the partial buffer on first use (the env-armed load already
+    /// counted the buffer in the device budget). This post-load path is test and qualification
+    /// traffic. Any captured decode graph is dropped: it was captured against the previous split
+    /// state. Its replay would read a freed partial buffer for a disarmed split, or never split at
+    /// all for a split armed after capture.
     pub(crate) fn use_attn_split(&mut self, on: bool) -> Result<(), EngError> {
         self.ctx.ensure_usable()?;
         self.ctx.ensure_uncaptured("attn split partial buffer")?;
@@ -2209,9 +2206,9 @@ impl Bolt {
             .collect())
     }
 
-    /// Debug parity hook: with BOLT_TRACE_DIR set, one raw f32 vector lands per
-    /// checkpoint (embed, each layer's output) as p{pos}_{name}.f32. No-op
-    /// without the variable; a parity comparison reads the dumps.
+    /// Debug parity hook: with BOLT_TRACE_DIR set, one raw f32 vector lands per checkpoint (embed,
+    /// each layer's output) as p{pos}_{name}.f32. The hook is a no-op without the variable. A
+    /// parity comparison reads the dumps.
     fn trace(&self, pos: usize, name: &str, v: &Vector, bytes: usize) {
         let Some(dir) = trace_dir() else {
             return;
@@ -2225,9 +2222,8 @@ impl Bolt {
         }
     }
 
-    /// Runs a bounded prompt batch. Only its last row can produce logits.
-    /// Scratch grows once; each batch synchronizes once at the end when no
-    /// logits are drawn.
+    /// Runs a bounded prompt batch. Only its last row can produce logits. Scratch grows once. Each
+    /// batch that draws no logits synchronizes once at the end.
     pub(crate) fn prefill_batch(
         &mut self,
         seq: &BoltSeq,
@@ -2319,9 +2315,10 @@ impl Bolt {
     }
 
     /// The projections of one group over one activation, `x` as f32 rows and `x_q8` as q8_1 rows:
-    /// one `(weight, y)` per projection. A chunk of 16 rows or more runs the group on the tensor
-    /// cores when every weight independently satisfies `gemm_q` type, shape, and layout rules over
-    /// the shared activation width `k`; any other group stays on the existing matvec fallback.
+    /// one `(weight, y)` per projection. The group runs on the tensor cores under two conditions.
+    /// The chunk has 16 rows or more, and every weight independently satisfies `gemm_q` type,
+    /// shape, and layout rules over the shared activation width `k`. Any other group stays on the
+    /// existing matvec fallback.
     fn project_group(
         &self,
         group: &[(&str, &NativeWeight, &Vector)],
@@ -2372,7 +2369,7 @@ impl Bolt {
     }
 
     /// Keeps the existing norm reduction and quantization order for every activation row, skipping
-    /// dead `q8_1` packing when `skip_q8` is true (bit-exact on `norm_out`).
+    /// dead `q8_1` packing for a true `skip_q8` (bit-exact on `norm_out`).
     fn norm_rows<'b>(
         &self,
         h: DeviceRange<'b>,
@@ -2405,10 +2402,9 @@ impl Bolt {
     }
 
     /// Runs one step without the output norm and the logits projection, for prompt tokens
-    /// whose logits are never read. It queues the step and does not synchronize.
-    /// The shared-KV layers are skipped: they write no cache cells, and their
-    /// hidden state only feeds the final norm, so a token whose logits are
-    /// never read does not need them.
+    /// whose logits are never read. It queues the step and does not synchronize. The shared-KV
+    /// layers are skipped because they write no cache cells and because their hidden state only
+    /// feeds the final norm. Thus a token whose logits are never read does not need them.
     pub(crate) fn decode_hidden(
         &mut self,
         seq: &BoltSeq,
@@ -2495,11 +2491,10 @@ impl Bolt {
         self.stream.synchronize()
     }
 
-    /// The launches of one decode step, from the embedding to the capped
-    /// logits: everything a replay re-runs, and the body a capture records.
-    /// No per-step scalar but the trace label's position reaches the kernels
-    /// through arguments; the kernels that depend on the position or the KV
-    /// length read the step words.
+    /// The launches of one decode step, from the embedding to the capped logits: everything a
+    /// replay re-runs, and the body a capture records. No per-step scalar but the trace label's
+    /// position reaches the kernels through arguments. The kernels that depend on the position
+    /// or the KV length read the step words.
     fn decode_body(&self, rows: &Rows<'_>, logits: bool, m: usize) -> Result<(), EngError> {
         let pos = rows.trace_pos();
         let ctx = &self.ctx;
@@ -2606,10 +2601,9 @@ impl Bolt {
     #[rustfmt::skip]
     pub(crate) fn score_scratch(&self) -> (usize, Option<&DeviceBuffer>, Option<&DeviceBuffer>) { ((1 + LAYERS * 3) % 4, self.window.as_ref().map(|w| &w.logits.buf), self.gemm.as_ref().map(|g| g.fixup_buf())) }
 
-    /// Captures the one-token logits body and replays it once: a capture
-    /// records the work without running it, so this step's token is produced
-    /// by the first replay. A refusal propagates to the caller, which notes it
-    /// sticky and runs the body eagerly.
+    /// Captures the one-token logits body and replays it once. A capture records the work without
+    /// running it, so the first replay produces this step's token. A refusal propagates to the
+    /// caller, which notes it sticky and runs the body eagerly.
     fn capture_decode_graph(&mut self, seq: &BoltSeq, pos: usize) -> Result<(), EngError> {
         // Destroy any prior graph before capturing a replacement so old node addresses never linger.
         self.clear_graph();
@@ -2628,8 +2622,8 @@ impl Bolt {
         Ok(())
     }
 
-    /// The head of a window: the output norm over every row, the tied-embedding projection in
-    /// launches of at most [`HEAD_COLUMNS`] columns, and the softcap over all rows.
+    /// The head of a window: the output norm over every row, the tied-embedding projection, and the
+    /// softcap over all rows. The projection runs in launches of at most [`HEAD_COLUMNS`] columns.
     fn window_head(&self, input: &Vector, m: usize) -> Result<(), EngError> {
         let ctx = &self.ctx;
         let stream = &self.stream;
@@ -2676,9 +2670,8 @@ impl Bolt {
         )
     }
 
-    /// Projects the scaled embedding into the per-layer planes and scales by
-    /// hidden^-0.5; the per-layer 256-wide norms and table sums run inside each
-    /// layer, where the result is consumed.
+    /// Projects the scaled embedding into the per-layer planes and scales by hidden^-0.5. The
+    /// per-layer 256-wide norms and table sums run inside each layer, where the result is consumed.
     fn per_layer_inputs(&self, embed: &Vector, m: usize, ple_rows: usize) -> Result<(), EngError> {
         let ctx = &self.ctx;
         let stream = &self.stream;
@@ -2707,9 +2700,9 @@ impl Bolt {
 
     /// Rotation, cache append and attention of one layer. A chunk runs them once over its
     /// consecutive rows against its sequence. A window rotates each row against its own position
-    /// word, then runs the append and the attention once over all rows, each reading its own
-    /// planes, cells, position and key count from its record. Returns `true` when packed `q8_ctx`
-    /// rows were emitted directly by the attention launch.
+    /// word. The window then runs the append and the attention once over all rows. Each row reads
+    /// its own planes, cells, position and key count from its record. Returns `true` for packed
+    /// `q8_ctx` rows emitted directly by the attention launch.
     fn attend_layer(&self, index: usize, rows: &Rows<'_>, m: usize) -> Result<bool, EngError> {
         let layer = &self.layers[index];
         let emit_q8 = !on_tensor_cores(std::iter::once(layer.out.quant()), m);
@@ -3087,8 +3080,8 @@ impl Bolt {
         }
     }
 
-    /// Turns the wide prefill attention on or off for this model, for a comparison on one
-    /// load; returns whether the device has it at all.
+    /// Turns the wide prefill attention on or off for this model, for a comparison on one load.
+    /// Returns whether the device has it at all.
     #[cfg(test)]
     pub(crate) fn use_wide_prefill(&self, on: bool) -> bool {
         self.wide_prefill.as_ref().is_some_and(|wide| {

@@ -2,8 +2,9 @@
 //!
 //! Matches the contract of the CUDA adapter's `resident/depth_attention.rs`: a stream state packs
 //! the current row and then `blocks` sealed rows, `width` floats each. `health` is one float per
-//! dispatch: left alone when finite, or set to quiet NaN (`0x7fc0_0000`) when an input or output
-//! is non-finite. Every refusal happens before any native dispatch and leaves every buffer intact.
+//! dispatch. The kernel leaves the health float alone for finite inputs and outputs. For a
+//! non-finite input or output, the kernel sets the health float to quiet NaN (`0x7fc0_0000`). Every
+//! refusal happens before any native dispatch and leaves every buffer intact.
 
 #[cfg(test)]
 mod tests;
@@ -74,7 +75,7 @@ impl States {
     }
 }
 
-/// The ranges of a single-state mix launch.
+/// The ranges of a single-state mix dispatch.
 pub(crate) struct MixCall<'a> {
     pub(crate) state: DeviceRange<'a>,
     pub(crate) query: DeviceRange<'a>,
@@ -91,7 +92,7 @@ pub(crate) struct MixJob<'a> {
     pub(crate) blocks: usize,
 }
 
-/// The shape of a single-state mix launch.
+/// The shape of a single-state mix dispatch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MixShape {
     pub(crate) first_block: usize,
@@ -100,7 +101,7 @@ pub(crate) struct MixShape {
     pub(crate) eps: f32,
 }
 
-/// The shape of a seal launch.
+/// The shape of a seal dispatch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct StreamShape {
     pub(crate) blocks: usize,
@@ -108,21 +109,21 @@ pub(crate) struct StreamShape {
     pub(crate) eps: f32,
 }
 
-/// The ranges of a seal launch. `state` must hold `blocks + 2` rows per state.
+/// The ranges of a seal dispatch. `state` must hold `blocks + 2` rows per state.
 pub(crate) struct SealCall<'a> {
     pub(crate) state: DeviceRange<'a>,
     pub(crate) next: DeviceRange<'a>,
     pub(crate) health: DeviceRange<'a>,
 }
 
-/// The ranges of an add launch.
+/// The ranges of an add dispatch.
 pub(crate) struct AddCall<'a> {
     pub(crate) state: DeviceRange<'a>,
     pub(crate) row: DeviceRange<'a>,
     pub(crate) health: DeviceRange<'a>,
 }
 
-/// The ranges of a multi-state mix launch.
+/// The ranges of a multi-state mix dispatch.
 pub(crate) struct MixStatesCall<'a> {
     pub(crate) state: DeviceRange<'a>,
     pub(crate) query: Option<DeviceRange<'a>>,
@@ -131,7 +132,7 @@ pub(crate) struct MixStatesCall<'a> {
     pub(crate) health: DeviceRange<'a>,
 }
 
-/// The shape of a multi-state mix launch; output rows are `out_stride` floats apart.
+/// The shape of a multi-state mix dispatch. Output rows are `out_stride` floats apart.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MixStatesShape {
     pub(crate) first_block: usize,
@@ -142,7 +143,7 @@ pub(crate) struct MixStatesShape {
     pub(crate) norm_eps: f32,
 }
 
-/// The ranges of one row norm launch: `dst = src * rms_scale(src)`.
+/// The ranges of one row norm dispatch: `dst = src * rms_scale(src)`.
 pub(crate) struct NormCall<'a> {
     pub(crate) src: DeviceRange<'a>,
     pub(crate) dst: DeviceRange<'a>,

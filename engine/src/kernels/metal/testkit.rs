@@ -1,18 +1,18 @@
-//! Deterministic test data and the shared fixtures of the Metal kernels' device tests: the
-//! generator of the CUDA testkit, a context, and the padded buffers with their sentinels.
+//! Deterministic test data and the shared fixtures of the Metal kernels' device tests. The module
+//! holds the generator of the CUDA testkit, a context, and the padded buffers with their sentinels.
 
 use crate::kernels::metal::{DeviceBuffer, DeviceRange, MetalContext};
 
 /// The sentinel bytes around the used bytes of every buffer of a device test.
 const PAD: usize = 1024;
-/// A NaN with a payload: an element a call must not write keeps it, and no arithmetic of a
-/// kernel turns it into another pattern by accident.
+/// A NaN with a payload: an element a call must not write keeps it. No arithmetic of a kernel turns
+/// the NaN into another pattern by accident.
 pub(crate) const SENT_BITS: u32 = 0x7fc0_dead;
 const SENT: [u8; 4] = SENT_BITS.to_le_bytes();
 
-/// Deterministic xorshift64* generator for the test data of the kernels. The kernel test
-/// modules draw from it instead of keeping local copies; one seed always gives one sequence, so
-/// a failing case replays.
+/// Deterministic xorshift64* generator for the test data of the kernels. The kernel test modules
+/// draw from it instead of keeping local copies. One seed always gives one sequence, so a failing
+/// case replays.
 pub(crate) struct Rng(u64);
 
 impl Rng {
@@ -71,7 +71,7 @@ pub(crate) fn f32_bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
-/// The f32 values of little-endian bytes; a partial float at the end is left out.
+/// The f32 values of little-endian bytes. The function omits a partial float at the end.
 pub(crate) fn floats(bytes: &[u8]) -> Vec<f32> {
     bytes
         .as_chunks::<4>()
@@ -81,8 +81,8 @@ pub(crate) fn floats(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-/// Device bytes between two sentinels; `extra` shifts the first data byte past the allocation
-/// start to test alignments.
+/// Device bytes between two sentinels. `extra` shifts the first data byte past the allocation start
+/// to test alignments.
 pub(crate) struct Padded {
     buf: DeviceBuffer,
     lead: usize,
@@ -110,7 +110,7 @@ impl Padded {
         self.range(0, self.len)
     }
 
-    /// The data bytes; the sentinels around them must be intact.
+    /// The data bytes. The sentinels around them must be intact.
     pub(crate) fn read(&self, what: &str) -> Vec<u8> {
         let all = self
             .buf

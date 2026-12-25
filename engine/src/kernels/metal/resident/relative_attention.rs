@@ -1,20 +1,21 @@
-//! One F32 decode step for grouped attention with learned relative logits, the contract of the
-//! CUDA adapter's `relative_attention`. Q, K, V, the relative coefficients, the bias table, the
-//! sinks and the gates are F32 planes. The two rings hold their rows in the call's `format`: F32,
-//! F16, or Int8 by the CUDA adapter's rule, 128 codes then four half scales a K/V head. The step
-//! fills the current row's slot of the two rings the caller owns and orders, scores their rows,
-//! adds the learned bias by distance (distance zero is the current token), includes one
-//! zero-value sink a query head and applies a sigmoid gate to each output channel.
+//! One F32 decode step for grouped attention with learned relative logits, the contract of the CUDA
+//! adapter's `relative_attention`. Q, K, V, the relative coefficients, the bias table, the sinks
+//! and the gates are F32 planes. The two rings hold their rows in the call's `format`: F32, F16,
+//! or Int8 by the CUDA adapter's rule. Int8 rows hold 128 codes then four half scales a K/V head.
+//! The step fills the current row's slot of the two rings the caller owns and orders. The step
+//! scores the rings' rows and adds the learned bias by distance (distance zero is the current
+//! token). The step includes one zero-value sink a query head and applies a sigmoid gate to each
+//! output channel.
 //!
-//! [`Frame::relative_attention`] encodes three dispatches into the open command buffer of a
-//! frame: the commit of the current row, the partials of the splits and the finish. The partials
-//! live in one buffer the context makes at first use; a call allocates nothing else and copies
-//! nothing. Every dispatch reads the device position. A position below zero or at 2^30 ORs
-//! `STATUS_INVALID_STEP_STATE` into the status word and writes nothing else; the finish ORs the
-//! same bit when a result, a gate or a sink is not finite.
+//! [`Frame::relative_attention`] encodes three dispatches into the open command buffer of a frame.
+//! The three dispatches are the commit of the current row, the partials of the splits and the
+//! finish. The partials live in one buffer the context makes at first use. A call allocates nothing
+//! else and copies nothing. Every dispatch reads the device position. A position below zero or at
+//! 2^30 ORs `STATUS_INVALID_STEP_STATE` into the status word and writes nothing else. For a result,
+//! a gate or a sink that is not finite, the finish ORs the same bit.
 //!
-//! Every other refusal is a `BadRequest` and happens before any native call, because a status
-//! from the native layer other than a missing device latches the backend terminal. A refused
+//! Every other refusal is a `BadRequest` and happens before any native call. The reason is that a
+//! status from the native layer other than a missing device latches the backend terminal. A refused
 //! call changes nothing.
 
 use crate::EngError;
@@ -33,7 +34,7 @@ const FINISH_KERNEL: &str = "relative_attention_finish";
 const FINISH_BATCH_KERNEL: &str = "relative_attention_finish_batch";
 const MAX_BATCH_SPLITS: usize = 16;
 
-/// The commit and the partials entry points of a ring format; the F32 ones carry no suffix.
+/// The commit and the partials entry points of a ring format. The F32 ones carry no suffix.
 fn kernels(format: RelativeKvFormat) -> (&'static str, &'static str) {
     match format {
         RelativeKvFormat::F32 => ("relative_attention_commit", "relative_attention_partials"),
@@ -81,8 +82,8 @@ fn batch_kernels(format: RelativeKvFormat, bq16: bool) -> (&'static str, &'stati
 /// The one head dimension the step serves.
 pub(crate) const HEAD_DIM: usize = 128;
 
-/// The storage format of the relative-attention K and V rings. Staged inputs and outputs stay
-/// F32; only the ring cells narrow.
+/// The storage format of the relative-attention K and V rings. Staged inputs and outputs stay F32.
+/// Only the ring cells narrow.
 // shortcut: a mirror of `kernels::cuda::resident::relative_attention::RelativeKvFormat`, which
 // no Mac build compiles (`kernels::cuda` is a module only on a Linux CUDA build); one type
 // replaces both when the shared step's types leave the CUDA module.
@@ -107,10 +108,10 @@ impl RelativeKvFormat {
 }
 const MAX_HEADS: usize = 64;
 const MAX_WORD: usize = (1 << 30) - 1;
-/// The strips the partials are kept for, sixteen rows each up to 8192 rows and longer at a
-/// larger ring; a step over fewer rows uses fewer.
+/// The strips the partials are kept for, sixteen rows each up to 8192 rows and longer at a larger
+/// ring. A step over fewer rows uses fewer.
 pub(crate) const MAX_SPLITS: usize = 512;
-/// The query heads one SIMD group scores for its K/V head; a wider group takes more of the grid.
+/// The query heads one SIMD group scores for its K/V head. A wider group takes more of the grid.
 const SLICE_HEADS: usize = 3;
 /// The SIMD groups of a threadgroup, one a K/V head and a strip.
 const SIMDS: usize = 8;
@@ -121,7 +122,7 @@ const COMMIT_THREADS: usize = 2 * HEAD_DIM;
 /// The status bit of a step state that is not valid: the position, or a result, a gate or a
 /// sink that is not finite.
 pub(crate) const STATUS_INVALID_STEP_STATE: i32 = 4;
-/// The ranges of the ABI, in its order; the first [`WRITTEN`] are written.
+/// The ranges of the ABI, in its order. The first [`WRITTEN`] are written.
 pub(crate) const RANGES: usize = 12;
 pub(crate) const WRITTEN: usize = 4;
 
@@ -169,8 +170,8 @@ impl RelativeAttentionShape {
     }
 }
 
-/// One step. Every range is of the call's own context, holds the bytes of its plane and starts
-/// at a multiple of 4; the four written ranges share no byte with any other range.
+/// One step. Every range is of the call's own context, holds the bytes of its plane and starts at a
+/// multiple of 4. The four written ranges share no byte with any other range.
 #[derive(Clone, Copy)]
 pub(crate) struct RelativeAttentionCall<'b> {
     pub(crate) shape: RelativeAttentionShape,
@@ -291,8 +292,8 @@ impl MetalContext {
     }
 
     /// The same step `repeats` times in one frame, over as many of its command buffers as the
-    /// dispatches need, for a timing test: the GPU time of the whole frame in nanoseconds, as
-    /// `dense_gemv_timed` returns it.
+    /// dispatches need, for a timing test. The function returns the GPU time of the whole frame in
+    /// nanoseconds, as `dense_gemv_timed` returns it.
     #[cfg(test)]
     pub(crate) fn relative_attention_timed(
         &self,
@@ -318,8 +319,9 @@ impl Frame {
     }
 
     /// Encodes Q-tiled multi-query causal relative attention for `call.n_tokens` consecutive
-    /// positions starting at `call.first_pos` in 2 dispatches (`n_splits == 1`) or 3 dispatches
-    /// (`n_splits > 1`), reusing the context's existing `partials` buffer with zero extra VRAM.
+    /// positions starting at `call.first_pos`. The function encodes the attention in 2 dispatches
+    /// (`n_splits == 1`) or 3 dispatches (`n_splits > 1`). The function reuses the context's
+    /// existing `partials` buffer with zero extra VRAM.
     pub(crate) fn relative_attention_batch(
         &mut self,
         call: RelativeAttentionBatchCall<'_>,

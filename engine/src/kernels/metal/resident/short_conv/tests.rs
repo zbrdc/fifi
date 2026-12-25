@@ -1,15 +1,16 @@
 //! Device tests (Mac) of the short convolution: the Rust wrapper against the bridge against the
-//! shader of `native/short_conv.metal`, against an f32 host twin in the device's order.
+//! shader of `native/short_conv.metal`. The reference for them is an f32 host twin in the
+//! device's order.
 //!
-//! Every buffer carries sentinel bytes around the used bytes. The convolution is a fixed chain
-//! of f32 multiplies and adds with no contraction, so every result must have the bits of the
-//! twin under the device's rule, subnormals included: the device makes a subnormal operand and
-//! a subnormal result a zero of its sign, where the CUDA adapter keeps them. A sequence checks
-//! the history each launch leaves: the raw inputs, newest first, even when the output overwrote
-//! the input. A value that is not finite puts a quiet NaN of no payload into the health word and
-//! nothing else; a finite launch leaves the word alone. Each refusal is checked by its error
-//! text and changes nothing. The suite runs with `--test-threads=1`, because tests of it hold
-//! adapter leases.
+//! Every buffer carries sentinel bytes around the used bytes. The convolution is a fixed chain of
+//! f32 multiplies and adds with no contraction. Thus every result must have the bits of the twin
+//! under the device's rule, subnormals included. The device makes a subnormal operand and a
+//! subnormal result a zero of its sign, where the CUDA adapter keeps them. A sequence checks the
+//! history each launch leaves: the raw inputs, newest first, even for an output that overwrote the
+//! input. A value that is not finite puts a quiet NaN of no payload into the health word
+//! and nothing else. A finite launch leaves the word alone. The suite checks each refusal by its
+//! error text. A refused call changes nothing. The suite runs with `--test-threads=1`,
+//! because tests of it hold adapter leases.
 
 use super::{SHORT_CONV_MAX_TAPS, SHORT_CONV_MAX_WIDTH, ShortConvBatchCall, ShortConvCall};
 use crate::EngError;
@@ -199,8 +200,8 @@ fn the_state_row_takes_the_convolved_row() {
     check_sequence(&rig, 1, 2, 4, true, true, 0);
 }
 
-/// One launch over one input row, one history and an optional state row, the output apart from
-/// the input: the output row and the health word after it.
+/// One launch over one input row, one history and an optional state row, the output apart from the
+/// input. The function returns the output row and the health word after the launch.
 fn launch(
     rig: &Rig,
     input: &[f32],

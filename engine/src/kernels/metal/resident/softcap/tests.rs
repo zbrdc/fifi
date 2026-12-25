@@ -1,11 +1,11 @@
-//! Device tests (Mac) of the soft cap: the Rust wrapper against the bridge against the shader
-//! of `native/softcap.metal`, against the fixture the CUDA adapter's cap was frozen with and an
-//! f64 host reference.
+//! Device tests (Mac) of the soft cap: the Rust wrapper against the bridge against the shader of
+//! `native/softcap.metal`. The references are the fixture the CUDA adapter's cap was frozen with
+//! and an f64 host reference.
 //!
-//! Every buffer carries sentinel bytes around the used bytes, and the floats after the first
-//! `n` must come back with their bits: an in-place call writes the first `n` floats and nothing
-//! else. A zero keeps the sign of its bits, and a NaN or an infinity stays as it was. Each
-//! refusal is checked by its error text and leaves the row with its bits. The suite runs with
+//! Every buffer carries sentinel bytes around the used bytes. The floats after the first `n` must
+//! come back with their bits: an in-place call writes the first `n` floats and nothing else. A zero
+//! keeps the sign of its bits, and a NaN or an infinity stays as it was. The suite checks each
+//! refusal by its error text. A refused call leaves the row with its bits. The suite runs with
 //! `--test-threads=1`, because tests of it hold adapter leases.
 
 use super::{SOFTCAP_MAX_N, SoftcapCall};
@@ -130,8 +130,8 @@ fn refuses(ctx: &MetalContext, call: SoftcapCall<'_>, c: &Case, text: &str) {
     );
 }
 
-/// The whole row capped against the reference, `extra` bytes past the sentinel: on the 16-byte
-/// grid, then off it by 4, 8 and 12 bytes, the 4-byte grid the call needs.
+/// The whole row capped against the reference, `extra` bytes past the sentinel. Those bytes are on
+/// the 16-byte grid, then off it by 4, 8 and 12 bytes, the 4-byte grid the call needs.
 fn check(rig: &Rig, x: &[f32], cap: f32, extra: usize) {
     let c = Case::new(&rig.ctx, x.to_vec(), extra);
     let got = run(&rig.ctx, &c, x.len(), cap);

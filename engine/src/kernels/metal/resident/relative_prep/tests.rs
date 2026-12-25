@@ -1,16 +1,16 @@
-//! Device tests (Mac) of the relative prep: the Rust wrapper against the bridge against the
-//! shader of `native/relative_prep.metal`, against an f32 host twin in the CUDA kernel's order.
+//! Device tests (Mac) of the relative prep: the Rust wrapper against the bridge against the shader
+//! of `native/relative_prep.metal`. The tests also compare the Rust wrapper with an f32 host twin
+//! in the CUDA kernel's order.
 //!
 //! Every buffer carries sentinel bytes around the used bytes. The prep is a fixed chain of f32
-//! multiplies and adds with no contraction, a square root and a division per head, so every
-//! result must have the bits of the twin under the device's rule, subnormals included: the
-//! device makes a subnormal operand and a subnormal result a zero of its sign, where the CUDA
-//! adapter keeps them. The status words are uploaded as a sentinel, so a launch must write
-//! every one of them. A value that is not finite sets its head's flag and nothing else. The
-//! position scale is the CUDA `log_query_scale` rule: exactly 1 below the floor, and above it
-//! a logarithm in double rounded once to f32. Each refusal is checked by its error text and
-//! changes nothing. The suite runs with `--test-threads=1`, because tests of it hold adapter
-//! leases.
+//! multiplies and adds with no contraction, a square root and a division per head. Thus every
+//! result must have the bits of the twin under the device's rule, subnormals included. The device
+//! makes a subnormal operand and a subnormal result a zero of its sign, where the CUDA adapter
+//! keeps them. The tests upload the status words as a sentinel, so a launch must write every one of
+//! them. A value that is not finite sets its head's flag and nothing else. The position scale is
+//! the CUDA `log_query_scale` rule: exactly 1 below the floor, and above it a logarithm in double
+//! rounded once to f32. The tests check each refusal by its error text. A refusal changes nothing.
+//! The suite runs with `--test-threads=1`, because tests of it hold adapter leases.
 
 use super::{
     LogScale, PREP_MAX_HEADS, PREP_TAPS, PREP_WIDTH, PrepCall, PrepMath, PrepShape,
@@ -110,7 +110,7 @@ struct Left {
 }
 
 impl Fixture {
-    /// Normal sink, gate and tap rows; scales between 0.75 and 1; histories zero.
+    /// Normal sink, gate and tap rows. Scales between 0.75 and 1. Histories zero.
     fn new(rng: &mut Rng, shape: PrepShape) -> Self {
         let q = shape.queries * PREP_WIDTH;
         let rel = shape.queries * shape.dims;
@@ -148,9 +148,9 @@ impl Fixture {
     }
 }
 
-/// One head's scale in the CUDA order: the squares summed in channel order from zero, then the
-/// clip `min(1, limit / (sqrt(sum) + 1e-6))` or the norm `1 / sqrt(sum / width + eps)`; and
-/// whether the sum was finite, which the flag reads.
+/// One head's scale in the CUDA order: the squares summed in channel order from zero, then the clip
+/// `min(1, limit / (sqrt(sum) + 1e-6))` or the norm `1 / sqrt(sum / width + eps)`. The function
+/// also returns whether the sum was finite, which the flag reads.
 fn head_scale(xs: &[f32], limit: f32, eps: f32, rms: bool) -> (f32, bool) {
     let mut total = 0.0f32;
     for &value in xs {

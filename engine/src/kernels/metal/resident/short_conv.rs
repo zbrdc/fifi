@@ -1,19 +1,20 @@
 //! The short convolution of a step, the contract of the CUDA adapter's resident short conv
 //! (`kernels/cuda/resident/short_conv.rs`), which is the arithmetic of `family/step/conv.rs`'s
-//! `Variant::Residual`: for every channel `c`, `out[c] = (acc + input[c]) * (1 / sqrt(taps + 1))`
-//! where `acc` is `0 + k[taps - 1] * input[c] + k[taps - 2] * history[0][c] + .. + k[0] *
-//! history[taps - 2][c]` in that order, every operation rounded to nearest even. `history` holds
-//! `taps - 1` rows of `width` floats, the newest past input first; a launch advances it in place
-//! to the raw input, the old row 0, and so on. `health` is left alone, or set to a quiet NaN when
-//! an input, a tap, a history value or an output was not finite. With `state`, the current row of
-//! a depth stream takes `state[c] += out[c]`, one rounded add.
+//! `Variant::Residual`. For every channel `c`, `out[c] = (acc + input[c]) * (1 / sqrt(taps + 1))`,
+//! where `acc` is
+//! `0 + k[taps - 1] * input[c] + k[taps - 2] * history[0][c] + .. + k[0] * history[taps - 2][c]` in
+//! that order, every operation rounded to nearest even. `history` holds `taps - 1` rows of `width`
+//! floats, the newest past input first. A launch advances the history in place to the raw input,
+//! the old row 0, and so on. A launch leaves `health` alone, or sets it to a quiet NaN. The launch
+//! sets it for a value that was not finite: an input, a tap, a history value or an output. With
+//! `state`, the current row of a depth stream takes `state[c] += out[c]`, one rounded add.
 //!
 //! [`Frame::short_conv`] encodes one kernel into the open command buffer of a frame. The call
 //! allocates nothing and copies nothing. The norm is computed here in f32, as the CUDA kernel
 //! does on the device: `taps + 1`, the square root, the reciprocal, each rounded.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call, because a status from
-//! the native layer other than a missing device latches the backend terminal. A refused call
+//! Every refusal is a `BadRequest` and happens before any native call. The reason is that a status
+//! from the native layer other than a missing device latches the backend terminal. A refused call
 //! changes nothing.
 
 use crate::EngError;
@@ -36,7 +37,7 @@ const BATCH_STATE_KERNEL: &str = "short_conv_state_batch";
 pub(crate) const SHORT_CONV_MAX_WIDTH: usize = 8192;
 /// The most taps of one call, the CUDA adapter's maximum.
 pub(crate) const SHORT_CONV_MAX_TAPS: usize = 8;
-/// Threads a threadgroup; one thread a channel.
+/// Threads a threadgroup. One thread a channel.
 const THREADS: usize = 256;
 const VALUE_BYTES: usize = 4;
 
@@ -49,7 +50,7 @@ struct ShortConvParams {
 }
 const _: () = assert!(std::mem::size_of::<ShortConvParams>() == 12);
 
-/// One short convolution. `out` is either exactly `input` or shares no byte with it; `kernel`,
+/// One short convolution. `out` is either exactly `input` or shares no byte with it. `kernel`,
 /// `history`, `health` and `state` share no byte with any other range.
 #[derive(Clone, Copy)]
 pub(crate) struct ShortConvCall<'b> {
@@ -57,7 +58,7 @@ pub(crate) struct ShortConvCall<'b> {
     pub(crate) kernel: DeviceRange<'b>,
     pub(crate) history: DeviceRange<'b>,
     pub(crate) out: DeviceRange<'b>,
-    /// The current row of a depth stream, which takes `state[c] += out[c]` in the same launch;
+    /// The current row of a depth stream, which takes `state[c] += out[c]` in the same launch,
     /// or absent.
     pub(crate) state: Option<DeviceRange<'b>>,
     pub(crate) health: DeviceRange<'b>,
@@ -65,8 +66,8 @@ pub(crate) struct ShortConvCall<'b> {
     pub(crate) taps: usize,
 }
 
-/// Causal multi-row short convolution over `rows` sequential tokens in one dispatch.
-/// When `state` is present, row `r` adds into `state[r * state_stride * width + c]`.
+/// Causal multi-row short convolution over `rows` sequential tokens in one dispatch. With `state`
+/// present, row `r` adds into `state[r * state_stride * width + c]`.
 #[derive(Clone, Copy)]
 pub(crate) struct ShortConvBatchCall<'b> {
     pub(crate) input: DeviceRange<'b>,
@@ -248,8 +249,8 @@ impl Frame {
     }
 }
 
-/// The rules of the CUDA adapter, in its order: the shape, then the six ranges, then that `out`
-/// is `input` or apart from it, and that every other pair of ranges shares no byte.
+/// The rules of the CUDA adapter, in its order: the shape, then the six ranges, then that `out` is
+/// `input` or apart from it. The last rule is that every other pair of ranges shares no byte.
 fn plan_short_conv(shared: &Shared, call: &ShortConvCall<'_>) -> Result<ShortConvPlan, EngError> {
     let ShortConvCall {
         input,

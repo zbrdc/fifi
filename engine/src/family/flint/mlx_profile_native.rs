@@ -150,12 +150,11 @@ fn d1_residual_coalesce_counter_target() -> io::Result<()> {
     Ok(())
 }
 
-/// Async-chain target: the async chain evaluates layers N..N+3 as ONE graph, so
-/// `commit_chunk` loses its two host-ordered fences per layer (49x2 = 98 evaluates) and
-/// the route-health readbacks batch into the group roots (48 readbacks -> 1). Run once
-/// with FIFI_FLINT_MLX_ASYNC_CHAIN=0 (the rollback env; the default is ON) and once with
-/// =1 or unset; the harness compares the two metadata.json logits hashes for bitwise
-/// parity.
+/// Async-chain target: the async chain evaluates layers N..N+3 as ONE graph. Thus `commit_chunk`
+/// loses its two host-ordered fences per layer (49x2 = 98 evaluates). The route-health readbacks
+/// batch into the group roots (48 readbacks -> 1). Run once with FIFI_FLINT_MLX_ASYNC_CHAIN=0 (the
+/// rollback env) and once with =1 or unset. The default is ON. The harness compares the two
+/// metadata.json logits hashes for bitwise parity.
 #[test]
 #[ignore = "async-chain target; loads Flint and requires a separate parent-owned model window"]
 fn d2_async_chain_counter_target() -> io::Result<()> {
@@ -197,9 +196,9 @@ fn d2_async_chain_counter_target() -> io::Result<()> {
     Ok(())
 }
 
-/// The unchained profile measured 290 native synchronizations (98 evaluate fences + 48
-/// health readbacks + 144 imports). The chain removes the fence and readback syncs
-/// (98 + 47) and adds 13 group roots + 1 readback, leaving the import syncs untouched:
-/// 290 - 145 + 14 = 159. Calibrated against the per-class sync sums of a Mac run;
-/// revisit if a new run changes the 290 decomposition.
+/// The unchained profile measured 290 native synchronizations (98 evaluate fences + 48 health
+/// readbacks + 144 imports). The chain removes the fence and readback syncs (98 + 47) and adds
+/// 13 group roots + 1 readback, leaving the import syncs untouched. Thus 290 - 145 + 14 = 159.
+/// Calibrated against the per-class sync sums of a Mac run. Revisit this calibration for a new run
+/// that changes the 290 decomposition.
 const D2_SYNC_BOUND: u64 = 160;

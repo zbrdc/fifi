@@ -1,26 +1,27 @@
 //! The host rules of the Bolt decode graph, as pure code.
 //!
-//! The graph replays the one-token decode body (embed, the per-layer planes, every layer, the
-//! output norm, the logits projection and the softcap) as one captured CUDA graph instead of
-//! about a thousand single launches per token. This file holds what needs no device: whether
-//! the graph is wanted, the arming refusals, and the replay accounting. The eager path stays
-//! the reference and the fallback; every capture refusal or failure pins the mode to eager.
+//! The graph replays the one-token decode body as one captured CUDA graph instead of about a
+//! thousand single launches per token. The body consists of the embed, the per-layer planes, every
+//! layer, the output norm, the logits projection and the softcap. This file holds what needs no
+//! device: whether the graph is wanted, the arming refusals, and the replay accounting. The eager
+//! path stays the reference and the fallback. Every capture refusal or failure pins the mode
+//! to eager.
 //!
 //! Arming refusals, all sticky:
 //!
-//! * `BOLT_TRACE_DIR` set. The trace hook reads device vectors back inside the body, and a
-//!   capture refuses a synchronous copy; a traced step and a graphed step are different bodies.
-//! * A step with more than one token. Only the one-token decode body is captured: a prefill
-//!   batch is bandwidth-bound GEMV work that gains nothing from graph launch, and its row count
+//! * `BOLT_TRACE_DIR` set. The trace hook reads device vectors back inside the body, and a capture
+//!   refuses a synchronous copy. Thus a traced step and a graphed step are different bodies.
+//! * A step with more than one token. Only the one-token decode body is captured: a prefill batch
+//!   is bandwidth-bound GEMV work that gains nothing from graph launch. The batch's row count also
 //!   changes the shape of the body.
-//! * A hidden step (no logits). It skips the shared-KV layers, so it is a second body; it
-//!   always runs eagerly.
+//! * A hidden step (no logits). It skips the shared-KV layers, so it is a second body. It always
+//!   runs eagerly.
 //!
-//! The per-step inputs (the token id, the position, the KV length) stay host-written words: the
-//! body reads them from fixed device buffers (`Scratch::ids`, `Scratch::pos`,
-//! `Scratch::kv_len`), which the step fills in place between replays, never reallocating. The
-//! kernels that depend on the position or the length read device words, so the captured body
-//! needs no per-step kernel argument.
+//! The per-step inputs (the token id, the position, the KV length) stay host-written words.
+//! The body reads the inputs from fixed device buffers (`Scratch::ids`, `Scratch::pos`,
+//! `Scratch::kv_len`). The step fills these buffers in place between replays and never reallocates
+//! them. The kernels that depend on the position or the length read device words, so the captured
+//! body needs no per-step kernel argument.
 
 #![cfg_attr(
     not(test),
@@ -33,9 +34,9 @@
 use crate::EngError;
 
 /// The environment variable that controls the decode graph. Qualified default-on for `sm_86`
-/// single-active-session decode (`0`/`false`/`off`/`no` rolls back to eager; explicit
-/// `1`/`true`/`on` on `sm_86` also pins automatic session planning to one session; unqualified
-/// hardware always stays eager).
+/// single-active-session decode. `0`/`false`/`off`/`no` rolls back to eager. Explicit
+/// `1`/`true`/`on` on `sm_86` also pins automatic session planning to one session. Unqualified
+/// hardware always stays eager.
 pub(crate) const DECODE_GRAPH_VAR: &str = "FIFI_BOLT_DECODE_GRAPH";
 
 /// Physically qualified compute capability for Bolt decode-graph activation (`sm_86`).
@@ -62,8 +63,8 @@ fn refuse(why: &str) -> EngError {
     EngError::BadRequest(format!("bolt decode graph: {why}"))
 }
 
-/// Step-level arming facts checked per step; load-time hardware qualification is enforced once by
-/// [`decode_graph_gate`] into [`DecodeGraphMode`].
+/// Step-level arming facts checked per step. [`decode_graph_gate`] enforces the load-time hardware
+/// qualification once, into [`DecodeGraphMode`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DecodeGraphFacts {
     /// `BOLT_TRACE_DIR` is set: the body would read vectors back mid-step.
@@ -94,9 +95,9 @@ pub(crate) fn check_decode_graph(facts: DecodeGraphFacts) -> Result<(), EngError
     Ok(())
 }
 
-/// The sticky mode of the decode graph: wanted, refused (with the reason), and the accounting
-/// the pin tests and the receipt read. A refused mode never becomes armed again in this
-/// process; the eager path is the reference and the fallback.
+/// The sticky mode of the decode graph: wanted, refused (with the reason), and the accounting the
+/// pin tests and the receipt read. A refused mode never becomes armed again in this process.
+/// The eager path is the reference and the fallback.
 #[derive(Debug, Default)]
 pub(crate) struct DecodeGraphMode {
     wanted: bool,
@@ -107,7 +108,7 @@ pub(crate) struct DecodeGraphMode {
 }
 
 impl DecodeGraphMode {
-    /// A fresh mode for the process; `wanted` comes from the environment once.
+    /// A fresh mode for the process. `wanted` comes from the environment once.
     pub(crate) fn new(wanted: bool) -> Self {
         Self {
             wanted,
@@ -120,18 +121,18 @@ impl DecodeGraphMode {
         self.wanted && self.refusal.is_none()
     }
 
-    /// Arms or disarms the graph (the environment sets the load-time
-    /// default; a sticky refusal survives a later arming attempt).
+    /// Arms or disarms the graph (the environment sets the load-time default, and a sticky refusal
+    /// survives a later arming attempt).
     pub(crate) fn set_on(&mut self, on: bool) {
         self.wanted = on;
     }
 
-    /// The sticky refusal, if any.
+    /// The sticky refusal, or none.
     pub(crate) fn refusal(&self) -> Option<&str> {
         self.refusal.as_deref()
     }
 
-    /// Pins the mode to eager with `why`; a second refusal keeps the first reason.
+    /// Pins the mode to eager with `why`. A second refusal keeps the first reason.
     pub(crate) fn refuse(&mut self, why: &str) {
         if self.refusal.is_none() {
             self.refusal = Some(why.to_owned());
@@ -144,7 +145,7 @@ impl DecodeGraphMode {
         self.warm
     }
 
-    /// One clean eager step ran; the next clean step may capture.
+    /// One clean eager step ran. The next clean step may capture.
     pub(crate) fn note_warm(&mut self) {
         self.warm = true;
     }
@@ -159,7 +160,7 @@ impl DecodeGraphMode {
         self.eager_steps = self.eager_steps.saturating_add(1);
     }
 
-    /// Replays since load; the receipt prints this with the refusal.
+    /// Replays since load. The receipt prints this with the refusal.
     pub(crate) fn replays(&self) -> u64 {
         self.replays
     }

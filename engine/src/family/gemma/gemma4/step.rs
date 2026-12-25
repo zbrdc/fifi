@@ -1,18 +1,18 @@
 //! The Gemma 4 step over the shared walk (`family::step`).
 //!
-//! Every visit reads its pre-norm, branches, and joins its branch through a post-norm: the
-//! mixer's normed rows add onto the residual; the feed-forward's normed rows add and the sum
-//! takes the layer's output scale ([`Site::PostNorm`]). The mixer projects q, k and v, norms
-//! every head of q and k, turns q and k under the split-half Gemma RoPE, appends k and v to the
-//! layer's int8 KV plane and attends ([`Model::qknorm`]). A local layer keeps a ring of its
-//! window and one chunk, and attends to its window. A global layer keeps every position, takes
-//! the model's `rope_freqs.weight` divisor table, and reads its values off the raw key projection
-//! when `k_eq_v` is true (Gemma 4 31B-it) or its own `attn_v` tensor when `k_eq_v` is false (Bolt
-//! E4B). The feed-forward joins gate and up under `gelu_tanh`, and the embedding rows take
-//! `sqrt(hidden)` ([`Model::embed_scale`]).
+//! Every visit reads its pre-norm, branches, and joins its branch through a post-norm: the mixer's
+//! normed rows add onto the residual. The feed-forward's normed rows add. The sum takes the layer's
+//! output scale ([`Site::PostNorm`]). The mixer projects q, k and v, and norms every head of q
+//! and k. The mixer turns q and k under the split-half Gemma RoPE, appends k and v to the layer's
+//! int8 KV plane and attends ([`Model::qknorm`]). A local layer keeps a ring of its window and one
+//! chunk, and attends to its window. A global layer keeps every position and takes the model's
+//! `rope_freqs.weight` divisor table. A global layer reads its values off the raw key projection
+//! for a true `k_eq_v` (Gemma 4 31B-it). The layer reads its values off its own `attn_v` tensor for
+//! a false `k_eq_v` (Bolt E4B). The feed-forward joins gate and up under `gelu_tanh`. The embedding
+//! rows take `sqrt(hidden)` ([`Model::embed_scale`]).
 //!
 //! One row and a chunk run the same launches: the kernels read the position of row 0 from the
-//! step's device words, and row `t` sits at that position `+ t`.
+//! step's device words. Row `t` sits at that position `+ t`.
 
 // The Gemma 4 model wires this step into its executor in the follow-up slice; until then only
 // the synthetic gate reaches it.
@@ -83,10 +83,11 @@ pub(crate) struct Attention {
     /// uses `rope_freqs.weight`.
     pub(crate) window: Option<usize>,
     /// Earlier physical layer whose KV cache this layer attends into (e.g. Bolt E4B's
-    /// `kv_shared_layers`), or `None` when this layer owns its own KV plane.
+    /// `kv_shared_layers`), or `None` for a layer that owns its own KV plane.
     pub(crate) kv_source: Option<usize>,
-    /// True when global attention reads its values off the raw key projection (no `attn_v.weight`,
-    /// e.g. Gemma 4 31B-it); false when physical layers carry distinct `attn_v.weight` (Bolt E4B).
+    /// True for a model whose global attention reads its values off the raw key projection (no
+    /// `attn_v.weight`, e.g. Gemma 4 31B-it). False for a model whose physical layers carry
+    /// distinct `attn_v.weight` (Bolt E4B).
     pub(crate) k_eq_v: bool,
 }
 
@@ -109,9 +110,9 @@ pub(crate) struct Geometry {
     pub(crate) eps: f32,
     /// `cap * tanh(logit / cap)` on every logit.
     pub(crate) logit_softcap: Option<f32>,
-    /// Per-layer input width (e.g. `256` on Bolt E4B), or `None` when layers omit PLE.
+    /// Per-layer input width (e.g. `256` on Bolt E4B), or `None` for layers that omit PLE.
     pub(crate) ple_dim: Option<usize>,
-    /// One entry per layer. Physical layers allocate attention slots in order; layers with
+    /// One entry per layer. Physical layers allocate attention slots in order. Layers with
     /// `kv_source` set reuse their source layer's physical slot.
     pub(crate) layers: Vec<Attention>,
 }
@@ -161,11 +162,12 @@ impl Geometry {
         Ok((slots, physical))
     }
 
-    /// The recipe of this geometry: one visit per layer, sharing physical attention slots when
-    /// `kv_source` is set. Invalid `kv_source` topologies keep sequential placeholder slots here
-    /// and are rejected by `check()` and `layout_with_format()` via `physical_slots()`.
-    /// When `ple_dim` is `Some`, `Site::PostNorm` sets `scale: None` so `GemmaStep::input_rows`
-    /// applies `blk.{layer}.layer_output_scale.weight` after the PLE residual add; `GemmaStep::new`
+    /// The recipe of this geometry: one visit per layer, sharing physical attention slots for
+    /// layers with `kv_source` set. Invalid `kv_source` topologies keep sequential
+    /// placeholder slots here. `check()` and `layout_with_format()` reject such a topology
+    /// via `physical_slots()`. For `ple_dim` set to `Some`, `Site::PostNorm` sets
+    /// `scale: None`, so `GemmaStep::input_rows` applies
+    /// `blk.{layer}.layer_output_scale.weight` after the PLE residual add. `GemmaStep::new`
     /// loads those scales and validates the PLE tensors via `GemmaPle::new`.
     pub(crate) fn recipe(&self) -> Vec<Layer> {
         let slots = self
@@ -357,15 +359,15 @@ pub(crate) struct GemmaStep {
     /// Optional per-layer input block (Bolt E4B) executed inside `Model::enter` / `input_rows`.
     ple: Option<GemmaPle>,
     /// Split-KV partial buffer sized for `CHUNK * max_heads * attn_splits * (2 + max_head_dim)`,
-    /// allocated only when `cells > ATTN_SPLIT_MIN_KEYS` and splits are enabled.
+    /// allocated only for `cells > ATTN_SPLIT_MIN_KEYS` with splits enabled.
     attn_part: Option<DeviceBuffer>,
     /// Active maximum split count per query head (scaled by device multiprocessor count).
     attn_splits: usize,
-    /// Runtime gate for split-KV attention (defaults true when `attn_part` is allocated; disabled
-    /// automatically when `exact` is true or in matched-route parity checks).
+    /// Runtime gate for split-KV attention. The gate defaults to true for an allocated `attn_part`.
+    /// The gate is off automatically for a true `exact` or in matched-route parity tests.
     attn_split_on: Cell<bool>,
-    /// Shared head_dim=512 MMA prefill attention for global linear layers when geometry and
-    /// device qualify (`FIFI_WIDE_PREFILL` controls opt-out rollback).
+    /// Shared head_dim=512 MMA prefill attention for global linear layers with a qualifying
+    /// geometry and device (`FIFI_WIDE_PREFILL` controls opt-out rollback).
     wide_prefill: Option<WideAttention>,
     /// Runtime gate for single-token CUDA graph replay (`FIFI_BOLT_DECODE_GRAPH` via shared
     /// `resolve_graph_device_gate_env`: auto-enabled on `sm_86` for Bolt PLE geometry, `=1` opts
@@ -379,9 +381,10 @@ pub(crate) struct GemmaStep {
     trace: RefCell<Option<(usize, Vec<Vec<f32>>)>>,
 }
 
-/// Returns the shared [`WideGeometry`] when all global `head_dim == 512` layers share one
-/// `(heads, kv_heads)` pair, leaving [`WideLoad`] to apply device, override, and group checks
-/// (for example Gemma 4 31B-it `32q/4kv` falls back cleanly to split-KV decode attention).
+/// Returns the shared [`WideGeometry`] for a geometry whose global `head_dim == 512` layers all
+/// share one `(heads, kv_heads)` pair. This function leaves the device, override, and group
+/// validation to [`WideLoad`]. For example, Gemma 4 31B-it `32q/4kv` falls back cleanly to split-KV
+/// decode attention.
 pub(super) fn wide_geometry_for(
     family: &str,
     geometry: &Geometry,
@@ -674,7 +677,7 @@ impl GemmaStep {
         self.run_checked(rows, n, pos0, true)
     }
 
-    /// Runs `tokens` and their f32 embedding rows starting at `pos0` through every layer.
+    /// Runs `tokens` and their f32 embedding rows from `pos0` through every layer.
     pub(crate) fn run_tokens(
         &mut self,
         tokens: &[u32],
@@ -685,7 +688,7 @@ impl GemmaStep {
     }
 
     /// Runs `tokens` and their f32 embedding rows without emitting logits, skipping trailing
-    /// non-state-writing layers unless tracing is armed.
+    /// non-state-writing layers except with tracing armed.
     pub(crate) fn run_tokens_no_logits(
         &mut self,
         tokens: &[u32],
@@ -809,13 +812,13 @@ impl GemmaStep {
     }
 
     /// Runs `tokens` directly via on-device `embed_native` into `core.resid[0]` and walks every
-    /// layer starting at `pos0`. Requires a PLE step so the shared `ids` buffer is present.
+    /// layer from `pos0`. Requires a PLE step so the shared `ids` buffer is present.
     pub(crate) fn run_token_ids(&mut self, tokens: &[u32], pos0: usize) -> Result<(), EngError> {
         self.run_token_ids_mode(tokens, pos0, true)
     }
 
-    /// Runs `tokens` on device without emitting logits, skipping trailing non-state-writing
-    /// layers unless tracing is armed.
+    /// Runs `tokens` on device without emitting logits, skipping trailing non-state-writing layers
+    /// except with tracing armed.
     pub(crate) fn run_token_ids_no_logits(
         &mut self,
         tokens: &[u32],
@@ -924,10 +927,10 @@ impl GemmaStep {
         &self.core
     }
 
-    /// The logits of residual row `row` of the last full chunk (row 0: the decoded token).
-    /// Direct callers must only invoke this after a full chunk (`run`, `run_tokens`, or
-    /// `run_token_ids`), never after `run_*_no_logits`; `RowsDeviceStep` and `IdsDeviceStep`
-    /// enforce this by clearing `rows` to zero on no-logits chunks.
+    /// The logits of residual row `row` of the last full chunk (row 0: the decoded token). Direct
+    /// callers must only invoke this after a full chunk (`run`, `run_tokens`, or `run_token_ids`),
+    /// never after `run_*_no_logits`. `RowsDeviceStep` and `IdsDeviceStep` enforce this by clearing
+    /// `rows` to zero on no-logits chunks.
     pub(crate) fn head_row(&self, row: usize) -> Result<(), EngError> {
         let io = self.step_io(self.exact.get());
         let h = self.geometry.hidden;
@@ -1160,7 +1163,7 @@ impl GemmaStep {
         )
     }
 
-    /// The status word the kernels of the last chunk left (0: no fault); the gate reads it.
+    /// The status word the kernels of the last chunk left (0: no fault). The gate reads it.
     #[cfg(test)]
     pub(crate) fn status_word(&self) -> Result<u32, EngError> {
         let mut bytes = [0_u8; 4];

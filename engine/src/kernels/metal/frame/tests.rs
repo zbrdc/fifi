@@ -191,9 +191,9 @@ fn a_dropped_frame_keeps_the_work_it_encoded() {
     assert_eq!(rig.values(), vec![2.5f32; VALUES]);
 }
 
-/// Prints, for 128 dispatches of a 256 MiB read, the wall time and the GPU time of a frame of
-/// 64 dispatches a command buffer against one-call launches. A gate reads the lines. Each form
-/// must write its sums over a sentinel, so a dispatch that misses its buffer fails here.
+/// Prints, for 128 dispatches of a 256 MiB read, the wall time and the GPU time of a frame of 64
+/// dispatches a command buffer. The comparison is with one-call launches. A gate reads the lines.
+/// Each form must write its sums over a sentinel, so a dispatch that misses its buffer fails here.
 #[test]
 fn a_fill_of_a_frame_lands_between_the_dispatches_around_it() {
     let rig = Rig::new();

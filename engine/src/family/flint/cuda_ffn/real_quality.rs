@@ -1,4 +1,4 @@
-//! Real-weight qualification is approximate; synthetic BF16 equality is unchanged.
+//! Real-weight qualification is approximate. Synthetic BF16 equality is unchanged.
 
 pub(super) fn compare(expected: &[f32], actual: &[f32], width: usize) -> Result<(), String> {
     if width == 0

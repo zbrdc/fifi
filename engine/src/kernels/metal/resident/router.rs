@@ -1,6 +1,6 @@
-//! The device router of a resident MoE step on Metal: logits against the F32 router matrix,
-//! softmax or sigmoid top-k selection with renormalization, optional shared-expert gate, optional
-//! selection bias (`KernelRounded` or `HostRounded`) and atomic fault reporting.
+//! The device router of a resident MoE step on Metal: logits against the F32 router matrix, softmax
+//! or sigmoid top-k selection with renormalization. The router has an optional shared-expert gate
+//! and an optional selection bias (`KernelRounded` or `HostRounded`). Fault reporting is atomic.
 //!
 //! Mirrors CUDA's `resident/router.rs`: every refusal happens before any native dispatch and
 //! leaves every buffer intact.
@@ -33,7 +33,7 @@ const FLAG_SELECT_BIASED: u32 = 2;
 const FLAG_SELECT_HOST_ROUNDED: u32 = 4;
 const FLAG_SELECT_HAS_SHARED_GATE: u32 = 8;
 
-/// Fault bit OR-ed into `status` when any token row is faulty.
+/// Fault bit that the select kernel ORs into `status` for a faulty token row.
 pub(crate) const ROUTER_STATUS_BIT: i32 = 1;
 
 pub(crate) const MAX_ROWS: usize = 4096;
@@ -60,13 +60,13 @@ pub(crate) struct RouterWeights<'b> {
 
 /// Router outputs for [`RouterCall`].
 pub(crate) struct RouterOut<'b> {
-    /// i32 `[m][top_k]` in rank order; -1 on a faulty row.
+    /// i32 `[m][top_k]` in rank order. A faulty row holds -1.
     pub(crate) ids: DeviceRange<'b>,
-    /// f32 `[m][top_k]` renormalized weights; 0 on a faulty row.
+    /// f32 `[m][top_k]` renormalized weights. A faulty row holds 0.
     pub(crate) weights: DeviceRange<'b>,
     /// Optional f32 `[m]` shared gate (`Some` iff `w_shared` is `Some`).
     pub(crate) shared_gate: Option<DeviceRange<'b>>,
-    /// One i32 status word; [`ROUTER_STATUS_BIT`] is OR-ed on fault.
+    /// One i32 status word. On a fault, the select kernel ORs [`ROUTER_STATUS_BIT`] into it.
     pub(crate) status: DeviceRange<'b>,
 }
 

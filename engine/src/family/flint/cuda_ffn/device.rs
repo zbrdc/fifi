@@ -1,4 +1,4 @@
-//! One block-wide Flint FFN. BF16 values use F32 backing storage; no residual here.
+//! One block-wide Flint FFN. BF16 values use F32 backing storage. This module adds no residual.
 #[cfg(test)]
 pub(crate) mod mmq;
 #[cfg(test)]
@@ -537,8 +537,8 @@ struct Routed {
     ids: Vec<i32>,
     grouping: Grouping,
     gates: usize,
-    /// Frame buffer of the router's ids and status word when the picks stayed on the device
-    /// (`ids` then holds the placeholders 0..TOP_K and `grouping` is the identity).
+    /// Frame buffer of the router's ids and status word for picks that stayed on the device (`ids`
+    /// then holds the placeholders 0..TOP_K and `grouping` is the identity).
     device_ids: Option<usize>,
     #[cfg(test)]
     logits: Option<(usize, usize)>,

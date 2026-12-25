@@ -1,14 +1,14 @@
 //! Device tests (Mac) of the row add: the Rust wrapper against the bridge against the shader
 //! of `native/row_add.metal`, compared with an f64 host reference.
 //!
-//! Every buffer carries sentinel bytes around the used bytes and `out` is pre-filled with a
-//! NaN pattern: a refused call must leave it untouched, and the inputs must never change. The
-//! plain sum is one f32 add, so every result must have the bits of the host's sum under the
-//! device's rule, overflow, cancellation and subnormals included: the device makes a subnormal
-//! operand and a subnormal result a zero of its sign, where the CUDA adapter's add keeps them.
-//! The fused form is checked against the `half`
-//! crate's bf16 round trip and its flag. Each refusal is checked by its error text. The suite
-//! runs with `--test-threads=1`, because two tests of it hold adapter leases.
+//! Every buffer carries sentinel bytes around the used bytes. The suite pre-fills `out` with a NaN
+//! pattern: a refused call must leave the output untouched, and the inputs must never change. The
+//! plain sum is one f32 add. Thus every result must have the bits of the host's sum under the
+//! device's rule, overflow, cancellation and subnormals included. The device makes a subnormal
+//! operand and a subnormal result a zero of its sign, where the CUDA adapter's add keeps them. The
+//! suite checks the fused form against the `half` crate's bf16 round trip and its flag. The suite
+//! checks each refusal by its error text. The suite runs with `--test-threads=1`, because two tests
+//! of it hold adapter leases.
 
 use std::time::Instant;
 
@@ -58,7 +58,7 @@ impl Case {
     }
 }
 
-/// `out` after a call that must run; the inputs are read back unchanged.
+/// `out` after a call that must run. The function reads the inputs back unchanged.
 fn run(ctx: &MetalContext, c: &Case, n: usize, fused: bool) -> Vec<f32> {
     ctx.row_add(c.call(n, fused)).expect("a valid call");
     assert!(c.input_x.read("x") == f32_bytes(&c.x), "the call changed x");
@@ -66,8 +66,8 @@ fn run(ctx: &MetalContext, c: &Case, n: usize, fused: bool) -> Vec<f32> {
     floats(&c.out.read("out"))
 }
 
-/// The plain sum under the device's rule: a subnormal operand and a subnormal result are each
-/// a zero of its sign (M4 Max, 2026-11-27, under every math option the SDK names).
+/// The plain sum under the device's rule. A subnormal operand and a subnormal result are each a
+/// zero of its sign (M4 Max, 2026-11-27, under every math option the SDK names).
 fn sum(x: f32, y: f32) -> f32 {
     flush(flush(x) + flush(y))
 }
@@ -82,8 +82,8 @@ fn flush(v: f32) -> f32 {
     }
 }
 
-/// The fused result of one f32 sum: its bf16 round trip, or 0 with the flag's bit 0 set when
-/// that is not finite.
+/// The fused result of one f32 sum: its bf16 round trip. For a round trip that is not finite, the
+/// result is 0 with the flag's bit 0 set.
 fn published(sum: f32, flag: &mut u32) -> f32 {
     let round = bf16::from_f32(sum).to_f32();
     if round.is_finite() {
@@ -103,8 +103,8 @@ fn draw(rng: &mut Rng, n: usize, sd: f64) -> Vec<f32> {
     (0..n).map(|_| (rng.normal() * sd) as f32).collect()
 }
 
-/// Pads a list of special pairs to the 32 floats a call takes at least, with zero and
-/// negative zero, whose sum is a positive zero.
+/// Pads a list of special pairs to the 32 floats a call takes at least. The function adds pairs of
+/// zero and negative zero, whose sum is a positive zero.
 fn pad_to_32(mut x: Vec<f32>, mut y: Vec<f32>) -> (Vec<f32>, Vec<f32>) {
     x.extend(std::iter::repeat_n(0.0, 32 - x.len()));
     y.extend(std::iter::repeat_n(-0.0, 32 - y.len()));

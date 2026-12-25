@@ -5,12 +5,12 @@
 //! buffers stay on the creating thread: none of them is `Send`. Each native call runs inside the
 //! process dispatch guard.
 //!
-//! Memory is unified, so a buffer is host memory the GPU reads: [`MetalContext::upload`] fills
-//! a new buffer with no copy stage, and a [`DeviceBuffer`] reads and writes through the same
-//! storage. The host may touch a buffer only while no command buffer that uses it is in
-//! flight. A launch waits for its command buffer; a frame keeps one command buffer ahead of the
-//! one the GPU runs, and the context waits for the command buffers in flight before a host read
-//! or write of a buffer one of them binds.
+//! Memory is unified, so a buffer is host memory the GPU reads: [`MetalContext::upload`] fills a
+//! new buffer with no copy stage. A [`DeviceBuffer`] reads and writes through the same storage. The
+//! host may touch a buffer only while no command buffer that uses it is in flight. A launch waits
+//! for its command buffer. A frame keeps one command buffer ahead of the one the GPU runs. The
+//! context waits for the command buffers in flight before a host read or write of a buffer one of
+//! them binds.
 //!
 //! A failed free latches the backend terminal. Drop never panics. After a terminal failure no
 //! native call runs, so the remaining buffers are left to the process exit.
@@ -43,8 +43,8 @@ pub(crate) type Grid = [usize; 3];
 const FLAG_BYTES: usize = 4;
 /// The flag cleared: no weight marked.
 const FLAG_ZERO: [u8; 4] = [0; 4];
-/// The partials of the relative-attention step: a peak, a sum and 128 values for each of 64
-/// query heads over each of 512 strips, made at first use.
+/// The partials of the relative-attention step, made at first use. They hold a peak, a sum and 128
+/// values for each of 64 query heads over each of 512 strips.
 pub(super) const PARTIALS_BYTES: usize = 64 * 512 * (2 + 128) * 4;
 /// The shader of the first read of the pages of a mapped file.
 const PAGE_TOUCH_SOURCE: &str = include_str!("native/page_touch.metal");
@@ -150,7 +150,7 @@ impl MetalContext {
         Ok(Self { shared, lease })
     }
 
-    /// The identity of this context, for the check that a range belongs to it.
+    /// The identity of this context, for the validation that a range belongs to it.
     pub(super) fn id(&self) -> usize {
         self.shared.id()
     }
@@ -238,10 +238,10 @@ impl MetalContext {
         native::device_name(&self.shared.runtime).map_err(|_| terminal_failure(ALLOCATE_OPERATION))
     }
 
-    /// The first read of every page of `buffer`, the whole pages of a mapped file: one word
-    /// every 4 KiB, one thread each, a waited launch. A dispatch that comes after it finds the
-    /// pages mapped for the GPU. The GPU time of the pass in nanoseconds; `BadRequest` for a
-    /// buffer the host can write or an empty one, before any native call.
+    /// The first read of every page of `buffer`, the whole pages of a mapped file: one word every 4
+    /// KiB, one thread each, a waited launch. A dispatch that comes after it finds the pages mapped
+    /// for the GPU. The GPU time of the pass in nanoseconds. `BadRequest` for a buffer the host can
+    /// write or an empty one, before any native call.
     pub(crate) fn read_pages(&self, buffer: &DeviceBuffer) -> Result<u64, EngError> {
         ensure_usable(&TERMINAL)?;
         if !buffer.read_only {
@@ -271,10 +271,10 @@ impl MetalContext {
         )
     }
 
-    /// A buffer with no copy over the whole pages of `storage`, which the caller keeps mapped
-    /// and read-only until the buffer is released: the pages of a file `family::MappedFile`
-    /// maps. `BadRequest` for a storage without a whole page, which refused nothing: the
-    /// backend stays usable.
+    /// A buffer with no copy over the whole pages of `storage`: the pages of a file
+    /// `family::MappedFile` maps. The caller keeps the storage mapped and read-only until the
+    /// buffer is released. `BadRequest` for a storage without a whole page, which refused nothing:
+    /// the backend stays usable.
     pub(crate) fn wrap_mapped(&self, storage: &[u8]) -> Result<DeviceBuffer, EngError> {
         ensure_usable(&TERMINAL)?;
         let raw = {
@@ -336,9 +336,9 @@ impl MetalContext {
         self.shared.kernel(name, source)
     }
 
-    /// Encodes `repeats` dispatches of `kernel` back to back and waits for the command buffer:
-    /// its GPU time in nanoseconds, 0 when the device reports none. `bytes` are the kernel's
-    /// parameters, bound after `bindings`.
+    /// Encodes `repeats` dispatches of `kernel` back to back and waits for the command buffer.
+    /// Returns the GPU time of the command buffer in nanoseconds, 0 for a device that reports none.
+    /// `bytes` are the kernel's parameters, bound after `bindings`.
     pub(super) fn launch_repeated(
         &self,
         kernel: &RawKernel,
@@ -380,7 +380,7 @@ impl Shared {
         &self.runtime
     }
 
-    /// The identity of this context, for the check that a range belongs to it.
+    /// The identity of this context, for the validation that a range belongs to it.
     pub(super) fn id(&self) -> usize {
         self as *const Self as usize
     }
@@ -614,7 +614,7 @@ impl Drop for Shared {
     }
 }
 
-/// A refusal from inside this module, where the caller's input passed the checks: a bug of the
+/// A refusal from inside this module, where the caller's input passed the validation: a bug of the
 /// adapter, reported without making the backend terminal.
 pub(super) fn adapter_bug(what: &str) -> EngError {
     EngError::Backend {
@@ -703,10 +703,10 @@ impl DeviceBuffer {
             .map_err(|_| adapter_bug("the host storage of a Metal buffer"))
     }
 
-    /// Encodes a fill of the `bytes` bytes at `offset` with zero into `frame`, behind the work
-    /// the frame encoded before: the next work of the frame reads the zeros. The device fills;
-    /// the host neither waits nor copies. `BadRequest` for an empty range and for one past
-    /// the buffer; a refused call changes nothing.
+    /// Encodes a fill of the `bytes` bytes at `offset` with zero into `frame`, behind the work the
+    /// frame encoded before. Thus the next work of the frame reads the zeros. The device fills. The
+    /// host neither waits nor copies. `BadRequest` for an empty range and for one past the buffer.
+    /// A refused call changes nothing.
     pub(crate) fn zero_at(
         &self,
         frame: &mut Frame,
@@ -768,7 +768,7 @@ impl<'b> DeviceRange<'b> {
         self.buffer
     }
 
-    /// A sub-range of `bytes` bytes starting `offset` bytes into this range.
+    /// A sub-range of `bytes` bytes at `offset` bytes into this range.
     pub(crate) fn slice(&self, offset: usize, bytes: usize) -> Result<DeviceRange<'b>, EngError> {
         let inside = offset
             .checked_add(bytes)
@@ -803,7 +803,7 @@ impl<'b> DeviceRange<'b> {
         self.buffer.read(self.offset, self.bytes)
     }
 
-    /// Writes the whole range; `data` must have the range's length.
+    /// Writes the whole range. `data` must have the range's length.
     pub(crate) fn write(&self, data: &[u8]) -> Result<(), EngError> {
         if data.len() != self.bytes {
             return Err(EngError::BadRequest(format!(

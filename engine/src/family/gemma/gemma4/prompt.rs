@@ -1,10 +1,9 @@
 //! The pinned Humanizer completion prompt of the Gemma 4 Humanizer model.
 //!
-//! The model README defines the prompt as the instruction, a blank line, the draft
-//! without surrounding whitespace, and a fixed separator. The published template is
-//! a plain completion template: it carries no chat markers, and the BOS token is
-//! the tokenizer's beginning-of-sequence id, written as the literal text the pinned
-//! tokenizer maps to id 2.
+//! The model README defines the prompt as the instruction, a blank line, the draft without
+//! surrounding whitespace, and a fixed separator. The published template is a plain completion
+//! template. It carries no chat markers. The BOS token is the tokenizer's beginning-of-sequence id,
+//! written as the literal text the pinned tokenizer maps to id 2.
 //!
 //! The instruction and separator here are the pinned strings of
 //! testdata/gemma4/prompt-cases.json, whose prompt hashes are fixed.
@@ -34,8 +33,8 @@ pub(crate) fn render(draft: &str) -> String {
 
 /// Encodes one draft into the prompt tokens, beginning with the BOS id.
 ///
-/// The pressed template is unchanged; the BOS id comes from the literal BOS text, so
-/// the encoder stays unchanged and no special-token switch is enabled.
+/// The pressed template is unchanged. The BOS id comes from the literal BOS text, so the encoder
+/// stays unchanged and no special-token switch is enabled.
 pub(crate) fn encode(bundle: &TokenizerBundle, draft: &str) -> Result<Vec<u32>, EngError> {
     let text = format!("{BOS_TEXT}{}", render(draft));
     bundle.tokenizer().encode(&text)

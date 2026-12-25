@@ -822,11 +822,10 @@ mod tests {
     }
 }
 
-/// Test-only one-shot fault injection for the abort-provenance proofs:
-/// `compute` consults these at the token-start clear, at each layer's
-/// router boundary, after each FFN and after each residual, so the real
-/// decoder walks can drive the abort consult and the progress windows
-/// through the public step path. Absent from release builds.
+/// Test-only one-shot fault injection for the abort-provenance proofs: `compute` consults these at
+/// the token-start clear, at each layer's router boundary and after each FFN and residual. Thus the
+/// real decoder walks can drive the abort consult and the progress windows through the public step
+/// path. Absent from release builds.
 #[cfg(test)]
 pub(crate) mod inject {
     use std::cell::{Cell, RefCell};

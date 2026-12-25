@@ -1,4 +1,4 @@
-//! Single-sequence Flint cache. Absolute positions own visibility; slots only own storage.
+//! Single-sequence Flint cache. Absolute positions own visibility. Slots own storage only.
 
 use super::config::{FULL_LAYERS, LAYERS, PREFILL_FLASH_HEAD_DIM};
 #[cfg(test)]
@@ -23,10 +23,10 @@ const ROPE_THETA: f32 = 10_000.0;
 
 /// Builds the canonical [`StepStateLayout`] for Flint MLX at `full_capacity` full-attention rows.
 ///
-/// Maps all 49 layers in model order: the 14 [`FULL_LAYERS`] visits as full-context BF16 caches
-/// and the 35 local attention visits as BF16 [`SlidingWindow`] rings (`window = 513`,
-/// `ring_capacity = 513`, `slack = 0`), binding Flint's local RoPE parameters into
-/// [`PositionEncoding`].
+/// The function maps all 49 layers in model order: the 14 [`FULL_LAYERS`] visits as full-context
+/// BF16 caches. It also maps the 35 local attention visits as BF16 [`SlidingWindow`] rings
+/// (`window = 513`, `ring_capacity = 513`, `slack = 0`). It binds Flint's local RoPE parameters
+/// into [`PositionEncoding`].
 #[cfg_attr(
     not(test),
     allow(
@@ -71,10 +71,10 @@ pub(in crate::family::flint) fn mlx_canonical_snapshot_shape() -> Result<Snapsho
     SnapshotShape::from_layout(&layout, 0)
 }
 
-/// KV-plane copy accounting (test builds only): every potentially-copying
-/// plane op records its site, whether the layer is window-bounded (SWA), the
-/// rows it touches, and the prefix position. One recorded row of one plane is
-/// 4 heads x 128 x 2 bytes (BF16) = 1 KiB, so sum_rows is KiB moved.
+/// KV-plane copy accounting (test builds only): every potentially-copying plane op records its site
+/// and whether the layer is window-bounded (SWA). The op also records the rows it touches and the
+/// prefix position. One recorded row of one plane is 4 heads x 128 x 2 bytes (BF16) = 1 KiB,
+/// so sum_rows is KiB moved.
 #[cfg(all(
     test,
     feature = "native-fault-qualification",
@@ -126,8 +126,8 @@ pub(in crate::family::flint) fn plane_copy_samples() -> Vec<PlaneCopySample> {
         .unwrap_or_default()
 }
 
-/// The model-pinned context ceiling: no `with_limit` may exceed it, whatever the
-/// budget would allow (the budget check still refuses below it when memory is short).
+/// The model-pinned context ceiling: no `with_limit` may exceed it, whatever the budget would allow
+/// (for short memory, the budget check still refuses below it).
 pub(crate) const CONTEXT_CEILING: u32 = 262_144;
 
 #[derive(Clone, Debug)]
@@ -155,10 +155,9 @@ impl CacheStep {
         Self::with_limit(layer, pos, context_limit())
     }
 
-    /// The context-limit seam: the same step at a raised full-layer capacity. The
-    /// limit is a SESSION parameter (131,072 by default), set only after the
-    /// factory/budget gates; `new` keeps the 8,192 default unchanged. The hard
-    /// ceiling is the model's 262,144.
+    /// The context-limit seam: the same step at a raised full-layer capacity. The limit is a
+    /// SESSION parameter (131,072 by default), set only after the factory/budget gates. `new` keeps
+    /// the 8,192 default unchanged. The hard ceiling is the model's 262,144.
     #[cfg(test)]
     pub(super) fn with_limit(layer: usize, pos: u32, limit: u32) -> Result<Self, EngError> {
         if limit < WINDOW {
@@ -330,11 +329,10 @@ mod native {
             *self = Self::new();
         }
 
-        /// A frozen view of every plane for the prefix store. Every tensor is
-        /// an Rc share, so `kv_append` in the live session cannot donate these
-        /// buffers (the extra share keeps the refcount above one) and must
-        /// allocate fresh ones instead: the snapshot stays exact for as long
-        /// as the store holds it, at no copy cost.
+        /// A frozen view of every plane for the prefix store. Every tensor is an Rc share.
+        /// Thus `kv_append` in the live session cannot donate these buffers (the extra share keeps
+        /// the refcount above one) and must allocate fresh ones instead. For that reason the
+        /// snapshot stays exact for as long as the store holds it, at no copy cost.
         pub(in crate::family::flint) fn snapshot_prefix(&self) -> PrefixSnapshot {
             PrefixSnapshot {
                 planes: share_planes(&self.planes),
@@ -344,10 +342,9 @@ mod native {
             }
         }
 
-        /// Installs a snapshot as the live state, sharing again so the store's
-        /// entry stays valid after this session continues. The WORKER hands
-        /// over an already-reset session (it resets before invoking the
-        /// executor restore); `valid` is true because the snapshot rows are
+        /// Installs a snapshot as the live state, sharing again so the store's entry stays valid
+        /// after this session continues. The WORKER hands over an already-reset session (it resets
+        /// before invoking the executor restore). `valid` is true because the snapshot rows are
         /// exactly the rows the saved prefill produced.
         pub(in crate::family::flint) fn restore_prefix(&mut self, snapshot: &PrefixSnapshot) {
             self.planes = share_planes(&snapshot.planes);
@@ -357,9 +354,9 @@ mod native {
         }
     }
 
-    /// The saved model state of a Flint prefix: every plane as storage
-    /// shares plus the position bookkeeping that resumes growth and ring
-    /// wrapping where the saved prefill stopped.
+    /// The saved model state of a Flint prefix: every plane as storage shares plus the position
+    /// bookkeeping. The position bookkeeping resumes growth and ring wrapping where the saved
+    /// prefill stopped.
     pub(in crate::family::flint) struct PrefixSnapshot {
         planes: Vec<Option<Plane>>,
         pos: u32,
@@ -420,11 +417,12 @@ mod native {
             Ok(self.host.set_rc(snapshot.hold()))
         }
 
-        /// Incremental canonical host copy: when `skip_prefix_rows == 0`, returns the full
-        /// canonical host copy; when `skip_prefix_rows > 0`, slices only rows
-        /// `skip_prefix_rows..fed` for all 14 full-attention layers on device (skipping GPU
-        /// readback and host RAM for immutable persisted prefix frames) plus the small `WINDOW =
-        /// 513` rings for the 35 sliding-window layers, evaluated in one Metal batch.
+        /// Incremental canonical host copy: returns the full canonical host copy for
+        /// `skip_prefix_rows == 0`. For `skip_prefix_rows > 0`, slices only rows
+        /// `skip_prefix_rows..fed` for all 14 full-attention layers on device plus the small
+        /// `WINDOW = 513` rings for the 35 sliding-window layers. The function thus skips the GPU
+        /// readback and the host RAM for immutable persisted prefix frames. The function evaluates
+        /// the slices and the rings in one Metal batch.
         pub(in crate::family::flint) fn make_incremental_canonical_host_copy(
             &self,
             k: &mut MlxKernels,
@@ -927,9 +925,9 @@ mod native {
             Ok(Self { key, value })
         }
 
-        /// Moves a full-attention plane into a larger zero plane. The old
-        /// rows sit entirely below the new capacity, so one head append moves
-        /// them; the tail stays zero, exactly as a fresh allocation would be.
+        /// Moves a full-attention plane into a larger zero plane. The old rows sit entirely below
+        /// the new capacity, so one head append moves them. The tail stays zero, exactly as a fresh
+        /// allocation would be.
         pub(in crate::family::flint) fn grow(
             self,
             k: &mut MlxKernels,
@@ -966,12 +964,11 @@ mod native {
             Ok((keys, values))
         }
 
-        /// Stage what this chunk's attention will read. Two shapes: the
-        /// default stages an immutable chronological union (no cache row is
-        /// overwritten here); the ring-view route (full plane, unwrapped,
-        /// one-row, chained commit, flag set) APPENDS the chunk into the
-        /// plane in place and returns the whole capacity plane — a write
-        /// before the reader, not a write-free staging.
+        /// Stage what this chunk's attention will read. Two shapes: the default stages an immutable
+        /// chronological union (no cache row is overwritten here). The ring-view route (full plane,
+        /// unwrapped, one-row, chained commit, flag set) APPENDS the chunk into the plane in place
+        /// and returns the whole capacity plane. This route is a write before the reader, not a
+        /// write-free staging.
         pub(in crate::family::flint) fn prepare_chunk(
             k: &mut MlxKernels,
             held: &mut Option<Self>,
@@ -1110,12 +1107,11 @@ mod native {
             Ok(())
         }
 
-        /// Async chain: the one-row commit with no host-ordered fences. Instead of the
-        /// two evaluates above, each append carries a graph edge on this layer's union
-        /// views (`depended_update`), so MLX orders the in-place plane write after
-        /// every pending reader inside the graph; the forward loop roots the
-        /// accumulated graph at each group boundary. The donate semantics of
-        /// `kv_append` are unchanged.
+        /// Async chain: the one-row commit with no host-ordered fences. Instead of the two
+        /// evaluates above, each append carries a graph edge on this layer's union views
+        /// (`depended_update`). Thus MLX orders the in-place plane write after every pending reader
+        /// inside the graph. The forward loop roots the accumulated graph at each group boundary.
+        /// The donate semantics of `kv_append` are unchanged.
         pub(in crate::family::flint) fn commit_chunk_chained(
             k: &mut MlxKernels,
             held: &mut Option<Self>,
@@ -1165,9 +1161,8 @@ mod native {
         new_keys: ExecutionTensor,
         new_values: ExecutionTensor,
         plan: ChunkCachePlan,
-        /// The ring-view path appended this chunk into the plane inside
-        /// `prepare_chunk` (before the reader); the chained commit then only
-        /// re-arms the held plane instead of appending again.
+        /// The ring-view path appended this chunk into the plane inside `prepare_chunk` (before the
+        /// reader). The chained commit then only re-arms the held plane instead of appending again.
         prepended: bool,
     }
 
@@ -1217,15 +1212,14 @@ mod native {
         k.concatenate(&[&history, new], 1)
     }
 
-    /// Graph-ordered dependency for the chained commit: route the update rows
-    /// through a concatenate that also names a real one-row slice of `reader`
-    /// (the union view this layer's attention reads), then slice the update
-    /// rows back out. The pass-through concat+slice pair copies the update
-    /// bytes verbatim (bitwise identity), but every consumer of the result —
-    /// the plane append — now waits for the reader's graph, which is what the
-    /// two host-ordered fences in `commit_chunk` guaranteed. The adapter's
-    /// slice validator rejects empty ranges, so the edge must name a real
-    /// row; the union always has at least the update's own rows, so `end >= 1`.
+    /// Graph-ordered dependency for the chained commit: route the update rows through a
+    /// concatenate. The concatenate also names a real one-row slice of `reader` (the union view
+    /// this layer's attention reads). Then slice the update rows back out. The pass-through
+    /// concat+slice pair copies the update bytes verbatim (bitwise identity). However, every
+    /// consumer of the result — the plane append — now waits for the reader's graph, which is
+    /// what the two host-ordered fences in `commit_chunk` guaranteed. The adapter's slice validator
+    /// rejects empty ranges, so the edge must name a real row. The union always has at least the
+    /// update's own rows, so `end >= 1`.
     fn depended_update(
         k: &mut MlxKernels,
         rows: &ExecutionTensor,
@@ -1287,16 +1281,16 @@ mod native {
     }
 }
 
-/// Capacity that satisfies `need_end` rows: the need rounded up to 4096
-/// rows, at least a doubling of `current`, capped at `limit`. Callers must
-/// reject `need_end > limit` before use; `need_end <= current` never asks.
+/// Capacity that satisfies `need_end` rows: the need rounded up to 4096 rows, at least a doubling
+/// of `current`, capped at `limit`. Callers must reject `need_end > limit` before use.
+/// `need_end <= current` never asks.
 pub(in crate::family::flint) fn capacity_target(need_end: u32, current: u32, limit: u32) -> u32 {
     let rounded = need_end.div_ceil(4096) * 4096;
     rounded.max(current.max(1) * 2).min(limit)
 }
 
-/// Capacity for a fresh request with a known output limit. The final token is
-/// pending, so it never enters the KV planes unless a later request feeds it.
+/// Capacity for a fresh request with a known output limit. The final token is pending, so it enters
+/// the KV planes only through a later request that feeds it.
 pub(super) fn initial_request_capacity(
     prompt_tokens: usize,
     completion_limit: Option<u32>,
@@ -1331,13 +1325,12 @@ pub(super) fn compact_kv_flagged() -> bool {
     })
 }
 
-/// The prefix-slice row count vendor decode reads instead of the whole
-/// ring-view plane - the visible length INCLUDING the row just appended
-/// (p0 + rows) - or `None` to keep the whole-plane share. `None` also when the
-/// plane is exactly full (the slice would be the plane itself) and when the
-/// vendor flag does not arm for this process (flash must never meet the strided
-/// slice: it copies what the vendor kernel takes as a view). Pure so tests can
-/// pin the bounds without MLX arrays.
+/// The prefix-slice row count vendor decode reads instead of the whole ring-view plane. The count
+/// is the visible length INCLUDING the row just appended (p0 + rows), or `None` to keep the
+/// whole-plane share. The function also returns `None` for an exactly full plane (the slice would
+/// be the plane itself). The function does the same for a process without an armed vendor flag. The
+/// reason is that flash must never meet the strided slice: it copies what the vendor kernel takes
+/// as a view. Pure so tests can pin the bounds without MLX arrays.
 pub(in crate::family::flint) fn vendor_decode_slice_len(
     p0: u32,
     rows: u32,

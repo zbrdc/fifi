@@ -4,8 +4,8 @@
 //! [`Frame::swiglu_rows`] encodes one kernel into the open command buffer of a frame. The
 //! call allocates nothing and copies nothing.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call, because a status from
-//! the native layer other than a missing device latches the backend terminal. A refused call
+//! Every refusal is a `BadRequest` and happens before any native call. The reason is that a status
+//! from the native layer other than a missing device latches the backend terminal. A refused call
 //! changes nothing.
 
 use crate::EngError;
@@ -34,8 +34,8 @@ const LOAD_ALIGN: usize = 16;
 const THREADS: usize = 256;
 const VALUE_BYTES: usize = 4;
 
-/// Geometry of one call: `rows` rows of `n_ff` outputs; the up half starts at column `up_off`
-/// of a `gu` row of `ld_in` floats, and an `act` row holds `ld_out` floats.
+/// Geometry of one call: `rows` rows of `n_ff` outputs. The up half starts at column `up_off` of a
+/// `gu` row of `ld_in` floats, and an `act` row holds `ld_out` floats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SwigluRowsShape {
     pub(crate) rows: usize,
@@ -45,10 +45,10 @@ pub(crate) struct SwigluRowsShape {
     pub(crate) ld_out: usize,
 }
 
-/// One call. `gu`: f32 `[rows][ld_in]`, read only, the gate at columns `0..n_ff` and the up
-/// values at `up_off..up_off + n_ff`; other columns are not read. `act`: f32 `[rows][ld_out]`,
-/// written at columns `0..n_ff` and no other byte. Both start on a 16-byte grid and share no
-/// byte.
+/// One call. `gu`: f32 `[rows][ld_in]`, read only. The kernel reads only the gate at columns
+/// `0..n_ff` and the up values at `up_off..up_off + n_ff`. `act`: f32 `[rows][ld_out]`. The kernel
+/// writes that range at columns `0..n_ff` and no other byte. Both start on a 16-byte grid and share
+/// no byte.
 #[derive(Clone, Copy)]
 pub(crate) struct SwigluRowsCall<'b> {
     pub(crate) shape: SwigluRowsShape,
@@ -63,9 +63,9 @@ pub(crate) struct SwigluRowsBytes {
     pub(crate) act: usize,
 }
 
-/// The bytes of the two ranges of a call of this shape: `(rows - 1) * ld_in + up_off + n_ff`
-/// floats of `gu` and `(rows - 1) * ld_out + n_ff` floats of `act`. `None` when the shape
-/// breaks a rule of the CUDA adapter or on overflow.
+/// The bytes of the two ranges of a call of this shape: `(rows - 1) * ld_in + up_off + n_ff` floats
+/// of `gu` and `(rows - 1) * ld_out + n_ff` floats of `act`. `None` for a shape that breaks a rule
+/// of the CUDA adapter or on overflow.
 pub(crate) fn swiglu_rows_bytes(shape: SwigluRowsShape) -> Option<SwigluRowsBytes> {
     let SwigluRowsShape {
         rows,

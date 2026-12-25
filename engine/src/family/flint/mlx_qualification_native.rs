@@ -22,10 +22,9 @@ struct Trace {
     counter: u64,
     positions: u32,
 }
-/// Opens the per-stage span trace for the pp attribution probe
-/// (FLINT_QUAL_PP_TRACE): every `Span` inside the forward emits begin/end
-/// rows with `stage_elapsed_s` to `path`. Test builds only; production
-/// binaries contain no spans at all.
+/// Opens the per-stage span trace for the pp attribution probe (FLINT_QUAL_PP_TRACE): every `Span`
+/// inside the forward emits begin/end rows with `stage_elapsed_s` to `path`. Only test builds
+/// contain spans. Production binaries contain no spans at all.
 #[cfg(feature = "native-fault-qualification")]
 pub(in crate::family::flint) fn trace_open(path: &Path, positions: u32) -> io::Result<()> {
     TRACE.with(|slot| {
@@ -353,7 +352,8 @@ pub(crate) fn env_path(key: &str) -> io::Result<PathBuf> {
         .map(PathBuf::from)
         .ok_or_else(|| io::Error::other(format!("{key} is required")))
 }
-/// The scratch root is `FIFI_SCRATCH_ROOT`; test builds also read it from the host test-paths file.
+/// The scratch root is `FIFI_SCRATCH_ROOT`. Test builds also read the scratch root from the host
+/// test-paths file.
 pub(crate) fn scratch(path: &Path) -> bool {
     #[cfg(test)]
     let root = crate::test_paths::lookup("FIFI_SCRATCH_ROOT");

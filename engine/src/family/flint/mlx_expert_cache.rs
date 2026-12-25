@@ -42,8 +42,8 @@ enum Sizing {
     Off,
     /// The requested cache does not fit, and not even the smallest useful one does.
     Skip(String),
-    /// Slots to allocate inside `usable` bytes; `reduced` when the budget, not the
-    /// setting, set the size.
+    /// Slots to allocate inside `usable` bytes. `reduced` marks a size that the budget, not the
+    /// setting, set.
     Use {
         slots: usize,
         usable: u64,
@@ -55,10 +55,9 @@ fn minimum_cache_bytes(per_expert: u64, page: u64) -> u64 {
     per_expert * (ROUTED_LAYERS * ROUTES) as u64 + ROUTED_LAYERS as u64 * page
 }
 
-/// Read the MiB setting and fit it to the bytes available. A value that cannot
-/// hold the smallest useful cache, or a budget that cannot hold it, skips the
-/// cache; a budget below the setting shrinks the cache to fit. Only a value
-/// that is not a MiB count is refused.
+/// Read the MiB setting and fit it to the bytes available. A value that cannot hold the smallest
+/// useful cache, or a budget that cannot hold it, skips the cache. A budget below the setting
+/// shrinks the cache to fit. Only a value that is not a MiB count is refused.
 fn size_cache(
     setting: Option<&std::ffi::OsStr>,
     per_expert: u64,
@@ -174,11 +173,11 @@ pub(super) fn plan(
     }
 }
 
-/// Allocate `slots` with `build`, which returns the allocation and its byte
-/// size. Each layer's pages are page aligned, so the size can exceed the slot
-/// arithmetic: shrink the slot count in proportion until the allocation fits
-/// `usable`, and give up (`None`) when even `minimum` slots do not. The flag
-/// says whether the slot count shrank.
+/// Allocate `slots` with `build`, which returns the allocation and its byte size. Each layer's
+/// pages are page aligned, so the size can exceed the slot arithmetic. Thus the function shrinks
+/// the slot count in proportion until the allocation fits `usable`. The function gives up (`None`)
+/// for an allocation that does not fit even at `minimum` slots. The returned flag says whether the
+/// slot count shrank.
 fn fit_allocation<T>(
     mut slots: usize,
     usable: u64,
@@ -200,9 +199,9 @@ fn fit_allocation<T>(
     }
 }
 
-/// Publish `next` only after `read` has filled every written slot. A failed
-/// read can overwrite part of a victim, so the written slots are emptied
-/// before the read and stay empty when it fails.
+/// Publish `next` only after `read` has filled every written slot. A failed read can overwrite
+/// part of a victim, so the written slots are emptied before the read and stay empty after a
+/// failed read.
 fn commit_reads(
     slots: &mut Vec<Option<Entry>>,
     next: Vec<Option<Entry>>,

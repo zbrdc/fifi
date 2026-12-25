@@ -1,11 +1,11 @@
-//! Device tests (Mac) of the dense product of several rows against the one-row product: the
-//! bytes of the whole result buffer of a call equal the bytes of [`MetalContext::dense_gemv`]
-//! on the same inputs, bits and padding alike, for both dtypes, the vector and the scalar
-//! path, strides wider than the rows, rows and columns that are not multiples of a tile, and
-//! every tiling. The inputs must be unchanged. Each refusal is a `BadRequest` before any
-//! launch and leaves the output untouched; a weight that is not finite is refused and leaves
-//! its row unwritten for every row of the call. The suite runs with `--test-threads=1`, because
-//! two tests of it hold adapter leases.
+//! Device tests (Mac) of the dense product of several rows against the one-row product. The bytes
+//! of the whole result buffer of a call equal the bytes of [`MetalContext::dense_gemv`] on the same
+//! inputs, bits and padding alike. The equality holds for both dtypes, the vector and the scalar
+//! path, and strides wider than the rows. The equality also holds for rows and columns that are not
+//! multiples of a tile, and for every tiling. The inputs must be unchanged. Each refusal is a
+//! `BadRequest` before any launch and leaves the output untouched. A weight that is not finite is
+//! refused and leaves its row unwritten for every row of the call. The suite runs with
+//! `--test-threads=1`, because two tests of it hold adapter leases.
 
 use half::{bf16, f16};
 
@@ -38,7 +38,7 @@ struct Case {
     shape: DenseGemvShape,
     dtype: DenseDtype,
     codes: Vec<u16>,
-    /// The activation rows at stride `ld_x`; the padding between rows holds a NaN the call
+    /// The activation rows at stride `ld_x`. The padding between rows holds a NaN the call
     /// must ignore.
     x: Vec<f32>,
 }
@@ -311,9 +311,9 @@ fn dense_gemm_is_timed() {
     }
 }
 
-/// Checks one BF16 shape against the one-row product's bytes, then prints its time: the
-/// median of 21 single launches and the mean of 16 launches back to back, with the one-row
-/// product on the same rows for comparison.
+/// Checks one BF16 shape against the one-row product's bytes, then prints its time with the one-row
+/// product on the same rows for comparison. The time is the median of 21 single launches and the
+/// mean of 16 launches back to back.
 fn time_shape(rig: &Rig, rng: &mut Rng, shape: DenseGemvShape, tiling: Tiling) {
     let DenseGemvShape { m, rows, cols, .. } = shape;
     let case = Case::new(rng, shape, DenseDtype::Bf16);

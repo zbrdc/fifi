@@ -11,10 +11,10 @@
 //! and terminal for the process, because the failed call's completion is unknown. Later
 //! calls then return `Backend` with the operation `execute` and make no native call.
 //!
-//! Operation names: `metal initialize` for the device and its queue, `metal allocate` for a
-//! buffer, `metal compile` for a shader, `metal launch` for an encoded dispatch, `metal
-//! synchronize` for a command buffer that failed, and `metal adapter` for a failure inside the
-//! adapter itself (rejected argument, caught exception).
+//! Operation names: `metal initialize` for the device and its queue, `metal allocate` for a buffer,
+//! `metal compile` for a shader, and `metal launch` for an encoded dispatch. `metal synchronize` is
+//! the name for a command buffer that failed, and `metal adapter` for a failure inside the adapter
+//! itself (rejected argument, caught exception).
 //!
 //! Memory is unified: a buffer's storage is the same memory to the host and the GPU, so there
 //! is no copy stage. The host may touch a buffer only while no command buffer that uses it is

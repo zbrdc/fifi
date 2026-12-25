@@ -1,4 +1,4 @@
-//! Pin-bound sequential oracle transport; independent from the native execution path.
+//! Pin-bound sequential oracle transport, independent from the native execution path.
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};

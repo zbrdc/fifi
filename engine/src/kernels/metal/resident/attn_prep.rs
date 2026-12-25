@@ -1,6 +1,7 @@
-//! Rotary attention preparation on Metal: optional per-head RMSNorm of Q and K, NEOX RoPE over
-//! the first `n_rot` dimensions at device position `*pos + t`, f32 Q output, and fp16 K/V cache
-//! append in linear (`SlotMode::Position`) or sliding-window (`SlotMode::Ring`) layout.
+//! Rotary attention preparation on Metal: optional per-head RMSNorm of Q and K, and NEOX RoPE over
+//! the first `n_rot` dimensions at device position `*pos + t`. The preparation outputs f32 Q
+//! and appends fp16 K/V to the cache in linear (`SlotMode::Position`) or sliding-window
+//! (`SlotMode::Ring`) layout.
 
 use crate::EngError;
 

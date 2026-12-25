@@ -1,21 +1,21 @@
 //! The resident Gemma 4 Humanizer decode step on one CUDA device.
 //!
-//! This module composes the checked resident operations over a Q8_0
-//! checkpoint: a Q8_0 embedding gather, forty-eight decoder layers (attention over
-//! the KV8 planes, split-half RoPE, the GELU-tanh gated feed-forward, the residual
-//! sums and the layer scalar), the final RMSNorm, the tied-embedding logit
-//! projection and the logit softcap.
+//! This module composes the checked resident operations over a Q8_0 checkpoint. These operations
+//! are a Q8_0 embedding gather, forty-eight decoder layers, the final RMSNorm, the
+//! tied-embedding logit projection and the logit softcap. Each decoder layer consists of
+//! attention over the KV8 planes, split-half RoPE, the GELU-tanh gated feed-forward, the
+//! residual sums and the layer scalar.
 //!
 //! Every launch is checked by its wrapper before the native call. This module only
 //! orders the launches and owns the buffers. It uploads the id, position and cache-length
 //! words each step (so it does allocate per step, and that free synchronizes the device).
 //!
 //! Limits:
-//! - Prefill runs bounded batches through the batched step (single tokens take the m = 1
-//!   path of the same step).
+//! - Prefill runs bounded batches through the batched step (single tokens take the m = 1 path of
+//!   the same step).
 //! - The per-head RMSNorm still runs one launch per head.
-//! - The logits stay on the device; the device sampler draws from them and only the chosen
-//!   id, its logprob and the sampler status word come back.
+//! - The logits stay on the device. The device sampler draws from them, and only the chosen id, its
+//!   logprob and the sampler status word come back.
 
 #![cfg_attr(
     not(test),
@@ -138,14 +138,14 @@ pub(crate) struct Gemma {
     pub(crate) logits: Vector,
     pub(crate) logits_capped: Vector,
     pub(crate) eps: f32,
-    /// The wide prefill attention of the global layers, when the device runs it.
+    /// The wide prefill attention of the global layers, for a device that runs it.
     pub(crate) wide_prefill: Option<WideAttention>,
     /// The sliding window of the local layers, from the file's header.
     pub(crate) window: usize,
 }
 
-/// What the wide prefill attention sees of the global layers: one kv head of 512-wide planes
-/// read by every query head, at most one prefill batch of rows.
+/// What the wide prefill attention sees of the global layers: one kv head of 512-wide planes and at
+/// most one prefill batch of rows. Every query head reads the planes.
 fn wide_geometry() -> WideGeometry {
     WideGeometry::unscaled(HEADS, 1, CELLS)
 }
@@ -316,7 +316,7 @@ fn zero_on(
     Ok(buffer)
 }
 
-/// Allocates `len` f32s on device; positive zero (`+0.0`) clears asynchronously on `stream` via
+/// Allocates `len` f32s on device. Positive zero (`+0.0`) clears asynchronously on `stream` via
 /// [`zero_on`] without host allocation or PCIe upload, while non-zero values (including `-0.0`)
 /// upload the repeated bit pattern.
 fn vector_filled_on(
@@ -342,8 +342,9 @@ fn vector_filled_on(
 }
 
 /// The shared matvec of the first `rows` rows of `weight` over the `m` q8_1 rows `x_q8`, into the
-/// rows of `y`, in launches of up to 8 columns; the column-invariant entry makes a column the same
-/// bytes whatever launch it sits in, which the window and chunk equalities of the step rely on.
+/// rows of `y`, in launches of up to 8 columns. The column-invariant entry makes a column the
+/// same bytes whatever launch it sits in. The window and chunk equalities of the step rely on
+/// this property.
 fn matvec(
     ctx: &CudaContext,
     stream: &DeviceStream,

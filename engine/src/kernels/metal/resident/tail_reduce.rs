@@ -1,8 +1,8 @@
 //! Resident tail reductions on Metal (`argmax`, `logit_mask`, `shortlist_stage1_f32` /
-//! `shortlist_stage2_f32`, `shortlist_mass_f32`, and `row_score_batch_f32`).
-//! `argmax` (8 B), `shortlist` (176 B), and `row_score_batch` (60 B) match CUDA binary layouts;
-//! `shortlist_mass` emits 8 `(f32 hi, f32 lo)` double-single partials (64 B, widened to `f64` by
-//! `decode_mass_ds`) rather than CUDA's `f64[8]`.
+//! `shortlist_stage2_f32`, `shortlist_mass_f32`, and `row_score_batch_f32`). `argmax` (8 B),
+//! `shortlist` (176 B), and `row_score_batch` (60 B) match CUDA binary layouts. `shortlist_mass`
+//! emits 8 `(f32 hi, f32 lo)` double-single partials (64 B, widened to `f64` by `decode_mass_ds`)
+//! rather than CUDA's `f64[8]`.
 
 use crate::EngError;
 use crate::family::scoring::{CompactRow, TopLogprob};
@@ -179,9 +179,10 @@ fn check_disjoint(a: &DeviceRange<'_>, b: &DeviceRange<'_>, what: &str) -> Resul
 }
 
 impl Frame {
-    /// Applies packed `u32` grammar `bitmask` in place over the first `n` floats of `logits`.
-    /// Disallowed entries are set to `-INFINITY`, which poisons `argmax_f32` and `shortlist_f32`;
-    /// pass the bitmask directly to `shortlist_f32` / `shortlist_with_mass_f32` instead, or chain
+    /// Applies packed `u32` grammar `bitmask` in place over the first `n` floats of
+    /// `logits`. The function sets disallowed entries to `-INFINITY`, which poisons
+    /// `argmax_f32` and `shortlist_f32`. Pass the bitmask directly to
+    /// `shortlist_f32` / `shortlist_with_mass_f32` instead, or chain
     /// `logit_mask_f32` only into `row_score_batch_f32`.
     pub(crate) fn logit_mask_f32(
         &mut self,
@@ -368,7 +369,7 @@ impl Frame {
     }
 
     /// Batched compact `60 B/row` log-softmax reduction across `count` rows (`ld >= n`), with
-    /// optional fused `softcap` (`Some(cap)` matching `softcap.metal`; `None` disables it).
+    /// optional fused `softcap` (`Some(cap)` matching `softcap.metal`, and `None` disabling it).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn row_score_batch_f32(
         &mut self,
@@ -455,11 +456,11 @@ struct BatchScoreScratch {
     sel_host: Vec<u8>,
 }
 
-/// Reusable device scratch buffers for single-row Metal tail reductions (`12,604 B` base, plus
-/// lazily grown `ceil(vocab/32) * 4` B bitmask scratch for masked shortlist: `31,040 B` at
-/// `vocab = 248,320`, and lazily grown `<= 64 MiB` batched `row_score_batch` scratch), allowing
-/// step runners to chain `argmax`, `shortlist`, `shortlist_mass`, and `row_score_batch` into the
-/// same command buffer as the output head.
+/// Reusable device scratch buffers for single-row Metal tail reductions: a `12,604 B` base. The
+/// buffers also hold lazily grown `ceil(vocab/32) * 4` B bitmask scratch for masked shortlist
+/// (`31,040 B` at `vocab = 248,320`) and lazily grown `<= 64 MiB` batched `row_score_batch`
+/// scratch. The buffers allow step runners to chain `argmax`, `shortlist`, `shortlist_mass`,
+/// and `row_score_batch` into the same command buffer as the output head.
 pub(crate) struct TailScratch {
     argmax_parts: DeviceBuffer,
     argmax_out: DeviceBuffer,

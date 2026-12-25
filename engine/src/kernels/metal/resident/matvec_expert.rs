@@ -1,15 +1,15 @@
 //! Routed-expert half-precision matvec against a dense F16/BF16 expert stack.
 //!
-//! [`Frame::matvec_expert`] queues one dispatch for `n_used` expert slots, reading the per-slot
-//! expert ids on the device (`ids[s]`) when the kernel runs. `w_stack` holds `n_expert` experts
-//! of `rows x k` codes back to back; `x` holds one shared f32 row (`x_per_slot == false`, the
-//! gate/up view) or one row per used slot (`x_per_slot == true`, the down view); `y` is f32
+//! [`Frame::matvec_expert`] queues one dispatch for `n_used` expert slots. The kernel reads the
+//! per-slot expert ids on the device (`ids[s]`) at run time. `w_stack` holds `n_expert` experts of
+//! `rows x k` codes back to back. `x` holds one shared f32 row (`x_per_slot == false`, the gate/up
+//! view) or one row per used slot (`x_per_slot == true`, the down view). `y` is f32
 //! `[n_used][y_slot_stride]` with `y_slot_stride >= rows`.
 //!
-//! An id outside `[0, n_expert)` — the router writes `-1` on a faulted row — makes the kernel
-//! write the quiet NaN `0x7fc00000` to that slot's rows and read no weight. A non-finite weight
-//! read by an active slot marks the frame's nonfinite flag and leaves its row unwritten; the
-//! frame's drain refuses it.
+//! An id outside `[0, n_expert)` makes the kernel write the quiet NaN `0x7fc00000` to that slot's
+//! rows and read no weight. The router writes `-1` on a faulted row. A non-finite weight read by an
+//! active slot marks the frame's nonfinite flag and leaves its row unwritten. The frame's drain
+//! refuses it.
 //!
 //! Every other refusal is a `BadRequest` before any native call. A refused call changes nothing.
 

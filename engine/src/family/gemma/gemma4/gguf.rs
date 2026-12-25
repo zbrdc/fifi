@@ -26,7 +26,7 @@ const BOLT_LIMITS: GgufLimits = GgufLimits {
     // sits just above it (the legacy per-tensor ceiling was ~712 MiB).
     max_tensor_bytes: 3 << 30,
 };
-/// The positions the Humanizer keeps per head; a window is at most that many.
+/// The positions the Humanizer keeps per head. A window is at most that many.
 pub(super) const HUMANIZER_CELLS: u64 = 8192;
 const LAYERS: usize = 48;
 const HIDDEN: u64 = 3840;
@@ -95,11 +95,11 @@ pub(crate) struct HumanizerFile {
     pub(crate) window: usize,
 }
 
-/// Opens a Gemma 4 Humanizer-geometry checkpoint and returns the checked reader and the window
-/// its header names, for the resident loader. The file is accepted by what its header says, not by
-/// which file it is: the layer counts, widths, head shapes and the five-local, one-full pattern
-/// must be the ones the resident code is built for, and the window is read from the header.
-/// Applies exactly the checks of open_humanizer_q8.
+/// Opens a Gemma 4 Humanizer-geometry checkpoint and returns the checked reader and the window its
+/// header names, for the resident loader. The file is accepted by what its header says, not by
+/// which file it is. The layer counts, widths, head shapes and the five-local, one-full pattern
+/// must be the ones the resident code is built for. The window is read from the header. Applies
+/// exactly the checks of open_humanizer_q8.
 pub(crate) fn open_humanizer_weights(path: &Path) -> Result<HumanizerFile, EngError> {
     let weights = GgufWeights::open(path, LIMITS, None)?;
     weights.require_single_file("the Gemma 4 engine")?;
@@ -318,8 +318,9 @@ fn expected_inventory_for(kv: &[i32], shape: TextGeometry) -> Vec<Expected> {
     expected
 }
 
-/// Whether an unlisted tensor changes what the model computes if the recipe ignores it: an untied
-/// output head, any bias, or any further tensor of a layer the recipe runs.
+/// Whether an unlisted tensor changes what the model computes under a recipe that ignores it.
+/// The answer is yes for an untied output head, any bias, or any further tensor of a layer the
+/// recipe runs.
 fn changes_the_result(name: &str, layers: usize) -> bool {
     let in_a_layer = name
         .strip_prefix("blk.")
@@ -546,10 +547,9 @@ fn reject(message: impl Into<String>) -> EngError {
     EngError::Checkpoint(format!("gguf model: {}", message.into()))
 }
 
-/// Checked geometry of the Nemotron 3.5 Bolt E4B conversion: 42 layers of
-/// which the last 18 share the K/V of the last physical layer of their kind
-/// (source 22 sliding, 23 full), two KV heads everywhere, separate V
-/// projections on the 24 physical layers.
+/// Checked geometry of the Nemotron 3.5 Bolt E4B conversion: 42 layers. The last 18 of these layers
+/// share the K/V of the last physical layer of their kind (source 22 sliding, 23 full). The
+/// geometry has two KV heads everywhere and separate V projections on the 24 physical layers.
 const BOLT_LAYERS: usize = 42;
 const BOLT_SHARED: usize = 18;
 const BOLT_HIDDEN: u64 = 2560;
@@ -561,7 +561,8 @@ const BOLT_LOCAL_HEAD: u64 = 256;
 const BOLT_GLOBAL_HEAD: u64 = 512;
 /// Width of the per-layer input the E4B checkpoint feeds every decoder layer.
 const BOLT_PER_LAYER_INPUT: u64 = 256;
-/// The window the Bolt resident code is built for; it takes the header's window once bolt.rs does.
+/// The window the Bolt resident code is built for. The resident code takes the header's window
+/// as soon as bolt.rs does.
 pub(super) const BOLT_WINDOW: u64 = 512;
 const BOLT_PHYSICAL_LAYERS: usize = BOLT_LAYERS - BOLT_SHARED;
 
@@ -580,12 +581,11 @@ const BOLT_INT_SCALARS: [(&str, u64); 12] = [
     ("gemma4.rope.dimension_count_swa", BOLT_LOCAL_HEAD),
 ];
 
-/// Which of the two accepted Bolt GGUF spellings a file uses: the legacy
-/// engine-private names the in-house converter wrote, or the canonical
-/// llama.cpp gemma4 reference names. The sharing map never depends on the
-/// spelling: it derives from `gemma4.attention.shared_kv_layers` and the
-/// sliding pattern, so both spellings resolve to the same per-layer KV
-/// sources.
+/// Which of the two accepted Bolt GGUF spellings a file uses. The legacy spelling has the
+/// engine-private names the in-house converter wrote. The canonical spelling has the llama.cpp
+/// gemma4 reference names. The sharing map never depends on the spelling: it derives from
+/// `gemma4.attention.shared_kv_layers` and the sliding pattern, so both spellings resolve to the
+/// same per-layer KV sources.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum BoltSpelling {
     Canonical,
@@ -633,8 +633,8 @@ impl BoltSpelling {
         }
     }
 
-    /// The merged [PLE * layers, vocab] per-layer token table of the
-    /// canonical spelling; the legacy spelling has no model-level table.
+    /// The merged [PLE * layers, vocab] per-layer token table of the canonical spelling. The legacy
+    /// spelling has no model-level table.
     pub(crate) fn per_layer_token_embd(self) -> Option<&'static str> {
         match self {
             BoltSpelling::Canonical => Some("per_layer_token_embd.weight"),
@@ -642,9 +642,8 @@ impl BoltSpelling {
         }
     }
 
-    /// The per-layer slice of the per-layer token table: `None` when the
-    /// spelling carries one table per layer instead of the merged one.
-    /// Only the CUDA resident load path asks for it.
+    /// The per-layer slice of the per-layer token table: `None` for a spelling that carries one
+    /// table per layer instead of the merged one. Only the CUDA resident load path asks for it.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn ple_table(self, layer: usize) -> Option<String> {
         match self {
@@ -694,7 +693,7 @@ pub(crate) fn open_bolt_weights(path: &Path) -> Result<(GgufWeights, BoltSpellin
 
 /// Extracts one layer's PLE rows from the canonical merged per_layer_token_embd payload of type
 /// `ty`. The reference layout is token-major: each of the `vocab` rows carries every layer's PLE
-/// block contiguous, so a layer's slice is `ple` values' blocks at a per-row `stride` offset.
+/// block contiguous. Thus a layer's slice is `ple` values' blocks at a per-row `stride` offset.
 #[cfg(any(test, feature = "native-cuda"))]
 pub(crate) fn ple_rows_from_merged(
     merged: &[u8],
@@ -728,9 +727,8 @@ pub(crate) fn ple_rows_from_merged(
     Ok(out)
 }
 
-/// Resolves which tensor spelling the file carries. A file with both
-/// spellings is ambiguous and refused; a file with neither is missing its
-/// per-layer machinery entirely.
+/// Resolves which tensor spelling the file carries. A file with both spellings is ambiguous
+/// and refused. A file with neither is missing its per-layer machinery entirely.
 fn bolt_spelling(header: &crate::weights::GgufHeader) -> Result<BoltSpelling, EngError> {
     let canonical = header.tensor("per_layer_model_proj.weight").is_some();
     let legacy = header.tensor("per_layer_model_projection.weight").is_some();
@@ -755,15 +753,13 @@ fn bolt_spelling(header: &crate::weights::GgufHeader) -> Result<BoltSpelling, En
     }
 }
 
-/// Builds the exact Bolt inventory for one spelling: every layer carries
-/// its own query, output, norms, feed-forward, per-layer input gate,
-/// projection and post-norm, and the layer output scale; the 24 physical
-/// layers additionally carry K/V projections and the K norm; the 18 shared
-/// layers carry neither K nor V. The per-layer tables are per-layer tensors
-/// in the legacy spelling (707 tensors) and rows of one merged model-level
-/// per_layer_token_embd in the canonical spelling (666 tensors). The
-/// model-level per-layer machinery - the 10752-wide projection, its norm -
-/// sits at the top level.
+/// Builds the exact Bolt inventory for one spelling. Every layer carries its own query, output,
+/// norms, feed-forward, per-layer input gate, projection and post-norm, and the layer output scale.
+/// The 24 physical layers additionally carry K/V projections and the K norm. The 18 shared layers
+/// carry neither K nor V. The per-layer tables are per-layer tensors in the legacy spelling (707
+/// tensors) and rows of one merged model-level per_layer_token_embd in the canonical spelling (666
+/// tensors). The model-level per-layer machinery - the 10752-wide projection, its norm - sits at
+/// the top level.
 fn bolt_expected_inventory(spelling: BoltSpelling) -> Vec<Expected> {
     let mut expected = Vec::with_capacity(707);
     expected.push(Expected {
@@ -870,13 +866,12 @@ fn bolt_expected_inventory(spelling: BoltSpelling) -> Vec<Expected> {
     expected
 }
 
-/// Checks the five-sliding, one-full pattern and the KV head array. The
-/// canonical spelling writes the two KV heads on every layer (a zero head
-/// count made the reference fork SIGFPE in ggml_flash_attn_ext); the legacy
-/// spelling wrote zeros on the 18 shared layers. Both spellings resolve to
-/// the same sharing map because sharing derives from
-/// `gemma4.attention.shared_kv_layers`, never from this array: the array
-/// must simply be one of the two consistent spellings, not a per-layer mix.
+/// Checks the five-sliding, one-full pattern and the KV head array. The canonical spelling writes
+/// the two KV heads on every layer (a zero head count made the reference fork SIGFPE in
+/// ggml_flash_attn_ext). The legacy spelling wrote zeros on the 18 shared layers. Both spellings
+/// resolve to the same sharing map because sharing derives from
+/// `gemma4.attention.shared_kv_layers`, never from this array. Thus the array must simply be one of
+/// the two consistent spellings, not a per-layer mix.
 fn check_bolt_layer_pattern(kv: &[i32], pattern: &[u8]) -> Result<(), EngError> {
     let canonical = kv.iter().all(|heads| *heads == BOLT_KV_HEADS as i32);
     for (layer, (kv_heads, sliding)) in kv.iter().zip(pattern).enumerate() {

@@ -24,8 +24,8 @@ mod metal_selection_tests;
     )
 )]
 pub(crate) mod metal_serve;
-/// Park-identity construction (pack fingerprint, cache-config hash)
-/// for the host park store; pure CPU code, built wherever an executor is.
+/// The module constructs the park identity (pack fingerprint, cache-config hash) for the host park
+/// store. It is pure CPU code, built wherever an executor is.
 #[cfg(any(
     test,
     all(feature = "native-cuda", target_os = "linux"),
@@ -72,12 +72,11 @@ pub use config::check_config;
 
 pub(crate) const FAMILY: &str = "flint";
 
-/// Pure opt-in polarity for [`prefix_reuse_opt_in`]: ONLY the explicit
-/// enable words turn the knob on; an absent variable, non-UTF-8, and every
-/// other value stay off. Opt-in (not default-on): the server keeps Flint
-/// prefix reuse excluded from the config flag until qualification lifts it.
-/// Compiled only where a consumer exists (test binaries, MLX, Metal, and CUDA
-/// store targets) so portable lib builds stay warning-clean under -D warnings.
+/// Pure opt-in polarity for [`prefix_reuse_opt_in`]: ONLY the explicit enable words turn the knob
+/// on. An absent variable, non-UTF-8, and every other value stay off. Opt-in (not default-on): the
+/// server keeps Flint prefix reuse excluded from the config flag until qualification lifts it.
+/// Compiled only where a consumer exists (test binaries, MLX, Metal, and CUDA store targets)
+/// so portable lib builds stay warning-clean under -D warnings.
 #[cfg(test)]
 pub(crate) fn prefix_reuse_env(value: std::result::Result<String, std::env::VarError>) -> bool {
     match value {
@@ -86,8 +85,8 @@ pub(crate) fn prefix_reuse_env(value: std::result::Result<String, std::env::VarE
     }
 }
 
-/// Resolves `FIFI_FLINT_PREFIX_REUSE` for `default_on` (`true` on Flint GGUF CUDA/Metal;
-/// `false` on MLX safetensors). Always `false` on builds without a Flint prefix store.
+/// Resolves `FIFI_FLINT_PREFIX_REUSE` for `default_on` (`true` on Flint GGUF CUDA/Metal and `false`
+/// on MLX safetensors). Always `false` on builds without a Flint prefix store.
 pub(crate) fn prefix_reuse_for_default(default_on: bool) -> bool {
     if !cfg!(any(
         all(

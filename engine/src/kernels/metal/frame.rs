@@ -1,19 +1,19 @@
 //! One token's command structure on Metal: a frame.
 //!
-//! A [`Frame`] encodes each dispatch into one open command buffer, commits that buffer when it
-//! holds `DISPATCHES_PER_BUFFER` dispatches, keeps one committed command buffer ahead of the
-//! GPU, and waits once, in [`Frame::drain`]. The walk of a token encodes its device calls into
-//! a frame and drains it at the end.
+//! A [`Frame`] encodes each dispatch into one open command buffer and commits that buffer
+//! after `DISPATCHES_PER_BUFFER` dispatches. The frame keeps one committed command buffer ahead of
+//! the GPU. The frame waits once, in [`Frame::drain`]. The walk of a token encodes its device calls
+//! into a frame and drains it at the end.
 //!
 //! Host access. The host may touch a buffer only while no command buffer that binds it is in
-//! flight. A launch waits, so it keeps the rule. A frame does not wait, so the context keeps
-//! the buffers each committed command buffer binds, and a host read or write waits for them
-//! first. The dense matvec's non-finite flag is such host-side scratch: a frame keeps one flag,
-//! clears it before its first matvec and reads it in its drain, and one frame of a context
+//! flight. A launch waits, so it keeps the rule. A frame does not wait, so the context keeps the
+//! buffers each committed command buffer binds. For that reason, a host read or write waits for
+//! them first. The dense matvec's non-finite flag is such host-side scratch. A frame keeps one
+//! flag, clears it before its first matvec and reads it in its drain. One frame of a context
 //! carries the flag at a time.
 //!
-//! A fill with zero bytes ([`Frame::zero`]) is encoded into the same command buffer, between
-//! the dispatches around it: the reset of a state's buffers goes at the beginning of a frame,
+//! A frame encodes a fill with zero bytes ([`Frame::zero`]) into the same command buffer, between
+//! the dispatches around it. The reset of a state's buffers goes at the beginning of a frame,
 //! and neither waits nor copies through the host.
 
 use std::{
@@ -194,10 +194,10 @@ impl Frame {
         }
     }
 
-    /// Encodes `repeats` dispatches of `kernel` back to back into the open command buffer,
-    /// and commits that buffer when it is full. `bytes` are the kernel's parameters, bound
-    /// after `bindings`. A kernel with threadgroup memory goes through
-    /// [`Self::encode_with_threadgroup`].
+    /// Encodes `repeats` dispatches of `kernel` back to back into the open command
+    /// buffer, and commits that buffer after the dispatch that fills it. `bytes` are the
+    /// kernel's parameters, bound after `bindings`. A kernel with threadgroup memory goes
+    /// through [`Self::encode_with_threadgroup`].
     pub(super) fn encode(
         &mut self,
         kernel: &RawKernel,
@@ -211,8 +211,8 @@ impl Frame {
     }
 
     /// [`Self::encode`] with `threadgroup_bytes` of threadgroup memory at index 0 for every
-    /// dispatch. Metal gives a kernel none unless it is set: a dispatch without it runs and
-    /// reads zeros. The bridge refuses a length above the device's maximum.
+    /// dispatch. Metal gives a kernel none for an unset length: a dispatch without it runs
+    /// and reads zeros. The bridge refuses a length above the device's maximum.
     #[expect(
         clippy::too_many_arguments,
         reason = "a dispatch's parameters and its threadgroup memory"
@@ -273,9 +273,9 @@ impl Frame {
         self.note(bindings.iter().map(|binding| binding.pointer), repeats)
     }
 
-    /// Encodes a fill of `range` with zero bytes into the frame, behind the work it encoded
-    /// before: the next dispatch reads the zeros. The device fills; the host neither waits
-    /// nor copies. The reset of a state's buffers is this call at the beginning of a frame.
+    /// Encodes a fill of `range` with zero bytes into the frame, behind the work it encoded before:
+    /// the next dispatch reads the zeros. The device fills. The host neither waits nor copies. The
+    /// reset of a state's buffers is this call at the beginning of a frame.
     pub(crate) fn zero(&mut self, range: &DeviceRange<'_>) -> Result<(), EngError> {
         if range.owner() != self.shared.id() {
             return Err(EngError::BadRequest(format!(
@@ -347,7 +347,7 @@ impl Frame {
         )
     }
 
-    /// The open command buffer of the frame, made when the frame has none.
+    /// The open command buffer of the frame, made by a call that finds none.
     fn open(&mut self) -> Result<&mut Open, EngError> {
         if self.open.is_none() {
             let command = native::command_new(self.shared.runtime()).map_err(launch_failure)?;
@@ -360,8 +360,8 @@ impl Frame {
         Ok(self.open.as_mut().expect("opened above"))
     }
 
-    /// Notes `count` encoded operations that bind `pointers`, each once, and commits the
-    /// command buffer when it is full.
+    /// Notes `count` encoded operations that bind `pointers`, each once, and commits the command
+    /// buffer after the operation that fills it.
     fn note(
         &mut self,
         pointers: impl IntoIterator<Item = *mut c_void>,
@@ -382,9 +382,9 @@ impl Frame {
         Ok(())
     }
 
-    /// Encodes one dispatch of `kernel` with the context's non-finite weight flag bound after
-    /// `bindings`. The flag is cleared before the frame's first such dispatch and read in
-    /// [`Self::drain`]; one frame of a context carries it at a time. A kernel with
+    /// Encodes one dispatch of `kernel` with the context's non-finite weight flag bound
+    /// after `bindings`. The flag is cleared before the frame's first such dispatch and read in
+    /// [`Self::drain`]. One frame of a context carries the flag at a time. A kernel with
     /// threadgroup memory goes through [`Self::encode_flagged_with_threadgroup`].
     pub(super) fn encode_flagged(
         &mut self,
@@ -428,8 +428,9 @@ impl Frame {
         )
     }
 
-    /// Commits the open command buffer without waiting so the GPU begins executing encoded work
-    /// immediately (for example, to overlap Metal GPU execution with an in-flight ANE evaluation).
+    /// Commits the open command buffer without waiting, so the GPU executes encoded work
+    /// immediately after the commit. For example, the purpose is to overlap Metal GPU execution
+    /// with an in-flight ANE evaluation.
     #[cfg_attr(
         not(feature = "native-ane"),
         allow(dead_code, reason = "used by Metal+ANE co-execution")
@@ -441,9 +442,10 @@ impl Frame {
         Ok(())
     }
 
-    /// Commits the open command buffer, then waits for every command buffer of the frame: their
-    /// GPU time in nanoseconds, 0 when the device reports none or the frame encoded nothing. A
-    /// matvec of the frame that read a weight that is not finite refuses the drain.
+    /// Commits the open command buffer, then waits for every command buffer of the frame. Returns
+    /// the GPU time of these command buffers in nanoseconds, 0 for a device that reports none
+    /// or for a frame that encoded nothing. A matvec of the frame that read a weight that is not
+    /// finite refuses the drain.
     pub(crate) fn drain(&mut self) -> Result<u64, EngError> {
         if let Some(open) = self.open.take() {
             self.shared.commit_ahead(open.command, open.bound)?;

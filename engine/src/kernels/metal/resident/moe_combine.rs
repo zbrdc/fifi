@@ -2,8 +2,8 @@
 //! outputs plus optional gated shared-expert output in one dispatch.
 //!
 //! Mirrors CUDA's `resident/moe_combine.rs`: exact pick order `0..top_k`, starting from
-//! `w[t][0] * down[t][0]`, then `+ shared_gate[t] * shared[t]` when present, then `+ res[t]`.
-//! Every refusal happens before any native dispatch and leaves every buffer intact.
+//! `w[t][0] * down[t][0]`, then, for a present shared term, `+ shared_gate[t] * shared[t]`, then
+//! `+ res[t]`. Every refusal happens before any native dispatch and leaves every buffer intact.
 
 #[cfg(test)]
 mod tests;

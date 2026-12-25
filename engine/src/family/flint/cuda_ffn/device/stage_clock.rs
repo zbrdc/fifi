@@ -1,6 +1,6 @@
-//! A test-only clock for the stages of a layer-major piece. Each mark waits for the stream and
-//! adds the time since the previous mark to its stage, so the table says where a piece goes. The
-//! waits cost time themselves; the figures rank stages, they do not replace an unmarked run.
+//! A test-only clock for the stages of a layer-major piece. Each mark waits for the stream and adds
+//! the time since the previous mark to its stage, so the table says where a piece goes. The waits
+//! cost time themselves. The figures rank stages and do not replace an unmarked run.
 
 use crate::kernels::cuda::DeviceStream;
 use std::{cell::RefCell, collections::BTreeMap, time::Instant};
@@ -14,7 +14,7 @@ thread_local! {
     static CLOCK: RefCell<Option<Clock>> = const { RefCell::new(None) };
 }
 
-/// Starts a fresh table; marks before this are ignored.
+/// Starts a fresh table. Marks before this are ignored.
 pub(crate) fn arm() {
     CLOCK.with(|clock| {
         *clock.borrow_mut() = Some(Clock {

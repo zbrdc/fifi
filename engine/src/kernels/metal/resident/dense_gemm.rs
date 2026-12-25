@@ -1,14 +1,13 @@
-//! Dense half-precision product of several rows, the prefill blocks: `y[t][r]` is the sum
-//! over the columns of `w[r][c] * x[t][c]` for `t` below `m` and `r` below the weight rows,
-//! the contract of [`super::dense_gemv`] for every row. A lane's operations and the reduction
-//! are that kernel's, so the bits of a row equal the bits of the one-row product's; a column
-//! step of the rows stands in threadgroup memory, read once for the weight rows of a
-//! threadgroup. One row goes through [`MetalContext::dense_gemv`].
+//! Dense half-precision product of several rows, the prefill blocks. `y[t][r]` is the sum over the
+//! columns of `w[r][c] * x[t][c]` for `t` below `m` and `r` below the weight rows. This sum is the
+//! contract of [`super::dense_gemv`] for every row. A lane's operations and the reduction are
+//! that kernel's, so the bits of a row equal the bits of the one-row product's. A column step of
+//! the rows stands in threadgroup memory, read once for the weight rows of a threadgroup. One row
+//! goes through [`MetalContext::dense_gemv`].
 //!
-//! [`Frame::dense_gemm`] encodes one kernel into the open command buffer of a frame. The
-//! not-finite flag is the frame's, as for the matvec. A call allocates nothing and copies
-//! nothing. Every refusal is a `BadRequest` before any native call; a refused call changes
-//! nothing.
+//! [`Frame::dense_gemm`] encodes one kernel into the open command buffer of a frame. The not-finite
+//! flag is the frame's, as for the matvec. A call allocates nothing and copies nothing. Every
+//! refusal is a `BadRequest` before any native call. A refused call changes nothing.
 
 use std::sync::OnceLock;
 
@@ -37,8 +36,8 @@ const VECTOR_ALIGN: usize = 16;
 const LANE_COLUMNS: usize = 8;
 /// The columns of one step of the shader, `kColumns` there: the tile's width.
 const COLUMNS: usize = 256;
-/// The tile of a threadgroup, the rows of the largest tile over a column of the step: at most
-/// the 16 KiB of threadgroup memory that every Metal device has.
+/// The tile of a threadgroup, the rows of the largest tile over a column of the step. The tile is
+/// at most the 16 KiB of threadgroup memory that every Metal device has.
 const TILE_BYTES: usize = GEMM_MAX_M * COLUMNS * std::mem::size_of::<f32>();
 const _: () = assert!(TILE_BYTES <= 1 << 14);
 
@@ -66,14 +65,14 @@ impl MmaTiling {
     #[cfg(test)]
     pub(crate) const ALL: [Self; 3] = [Self::Mma32x32, Self::Mma64x32, Self::Mma64x64];
 
-    /// Shape-dependent automatic selection across the three MMA tiers, calibrated to measured
-    /// M4 Max crossover points (`dense_gemm_mma_is_timed`):
-    /// - `Mma64x64` wins on large grids where 256-thread TGs still saturate all 32 GPU cores
-    ///   (e.g. LM head `rows >= 4096, m >= 43` at 9.0 TFLOPS, or `rows >= 3072, m >= 96`).
-    /// - `Mma64x32` wins in the `m = 33..=47` window on `2048..4096`-row projections by
-    ///   avoiding a partially filled second `BM=32` wave while keeping `16x16`/SG register pressure.
-    /// - `Mma32x32` wins across all other MMA-admitted shapes due to 3 TGs/core occupancy
-    ///   (9.25 KiB TG SRAM; `[3072x2304] m=64`: 129.8 us / 4.17x, `[2304x3072] m=64`: 147.6 us / 4.33x).
+    /// Shape-dependent automatic selection across the three MMA tiers, calibrated to measured M4
+    /// Max crossover points (`dense_gemm_mma_is_timed`):
+    /// - `Mma64x64` wins on large grids where 256-thread TGs still saturate all 32 GPU cores (e.g.
+    ///   LM head `rows >= 4096, m >= 43` at 9.0 TFLOPS, or `rows >= 3072, m >= 96`).
+    /// - `Mma64x32` wins in the `m = 33..=47` window on `2048..4096`-row projections by avoiding a
+    ///   partially filled second `BM=32` wave while keeping `16x16`/SG register pressure.
+    /// - `Mma32x32` wins across all other MMA-admitted shapes due to 3 TGs/core occupancy (9.25 KiB
+    ///   TG SRAM, `[3072x2304] m=64`: 129.8 us / 4.17x, `[2304x3072] m=64`: 147.6 us / 4.33x).
     pub(crate) const fn for_shape(m: usize, rows: usize) -> Self {
         if (rows >= 4096 && m >= 43) || (rows >= 3072 && m >= 96) {
             Self::Mma64x64
@@ -84,7 +83,7 @@ impl MmaTiling {
         }
     }
 
-    /// Returns `true` when hardware FP32 MMA outperforms tiled scalar `dense_gemm` on M4 Max
+    /// Returns `true` where hardware FP32 MMA outperforms tiled scalar `dense_gemm` on M4 Max
     /// (`dense_gemm_mma_is_timed` empirical crossover curve).
     pub(crate) const fn should_use_mma(m: usize, rows: usize) -> bool {
         if m <= 8 {
@@ -147,12 +146,12 @@ impl Tiling {
     #[cfg(test)]
     const ALL: [Self; 3] = [Self::Rows1, Self::Rows2, Self::Rows4];
 
-    /// The tiling the device's timing test chose on the written-out form (M4 Max,
-    /// 2026-11-28, `dense_gemm_is_timed`): one weight row a group everywhere. At sixteen
-    /// rows it is the fastest on every shape of the battery (191 vs 230 us on 3072x2304,
-    /// 192 vs 253 us on 2304x3072, 40 vs 51 us on 1024x2304, 5955 vs 6752 us on the
-    /// 200058x2304 head, 10078 us at four); at four rows the tilings stay within 11 per
-    /// cent and `Rows1` wins on two of three shapes.
+    /// The tiling the device's timing test chose on the written-out form (M4 Max, 2026-11-28,
+    /// `dense_gemm_is_timed`): one weight row a group everywhere. At sixteen rows it is the fastest
+    /// on every shape of the battery. The times are 191 vs 230 us on 3072x2304, 192 vs 253 us on
+    /// 2304x3072 and 40 vs 51 us on 1024x2304. The times are 5955 vs 6752 us on the 200058x2304
+    /// head, and 10078 us at four. At four rows the tilings stay within 11 per cent and `Rows1`
+    /// wins on two of three shapes.
     const fn for_rows(_m: usize, _rows: usize) -> Self {
         Self::Rows1
     }
@@ -256,7 +255,7 @@ impl MetalContext {
         frame.drain().map(|_| ())
     }
 
-    /// The dispatch `repeats` times in one command buffer of a frame, for the timing test:
+    /// The dispatch `repeats` times in one command buffer of a frame, for the timing test. Returns
     /// the GPU time of the command buffer in nanoseconds, under one tiling.
     #[cfg(test)]
     pub(crate) fn dense_gemm_tiled(
@@ -297,18 +296,18 @@ impl MetalContext {
 }
 
 impl Frame {
-    /// Encodes the product of several rows into the frame, under the tiling of the weight's
-    /// rows. A weight that is not finite marks the frame's flag and leaves its row unwritten;
-    /// the frame's drain refuses it.
+    /// Encodes the product of several rows into the frame, under the tiling of the weight's rows. A
+    /// weight that is not finite marks the frame's flag and leaves its row unwritten, and the
+    /// frame's drain refuses it.
     pub(crate) fn dense_gemm(&mut self, call: DenseGemvCall<'_>) -> Result<(), EngError> {
         self.dense_gemm_tiled(call, Tiling::for_rows(call.shape.m, call.shape.rows))
     }
 
-    /// Encodes a dense F16/BF16 matrix product for arbitrary `m >= 2`: uses hardware
-    /// `simdgroup_float8x8` FP32 MMA (`32x32` / `64x32` / `64x64`) in a single dispatch whenever
-    /// [`MmaTiling::should_use_mma`] indicates MMA wins, and falls back to tiled scalar
-    /// `dense_gemm` (`<= 16` rows/tile) + `dense_gemv` for tiny `m` or skinny `rows` where
-    /// scalar occupancy beats MMA.
+    /// Encodes a dense F16/BF16 matrix product for arbitrary `m >= 2`. For a shape
+    /// where [`MmaTiling::should_use_mma`] indicates MMA wins, the call uses hardware
+    /// `simdgroup_float8x8` FP32 MMA (`32x32` / `64x32` / `64x64`) in a single dispatch. For tiny
+    /// `m` or skinny `rows` where scalar occupancy beats MMA, the call falls back to tiled scalar
+    /// `dense_gemm` (`<= 16` rows/tile) + `dense_gemv`.
     pub(crate) fn dense_gemm_mma(&mut self, call: DenseGemvCall<'_>) -> Result<(), EngError> {
         let shape = call.shape;
         if shape.m < 2 {

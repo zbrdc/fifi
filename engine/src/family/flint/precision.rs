@@ -1,4 +1,4 @@
-//! Flint's pinned BF16 embedding policy; no global precision setting.
+//! Flint's pinned BF16 embedding policy. The policy has no global precision setting.
 
 use crate::{
     EngError,

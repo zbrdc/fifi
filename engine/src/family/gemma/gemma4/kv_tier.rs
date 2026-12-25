@@ -1,10 +1,10 @@
 //! The Bolt engine's use of the shared on-disk prefix tier. A Bolt prefix is a host copy of the
-//! kept positions of every physical layer (`BoltSnapshot`): positions `0..fed` of a full-attention
-//! layer and the last window of a sliding layer, in position order; the family tells the shared
-//! host-store adapter (`kv_disk::VecFamily`) how many cells a snapshot covers, how an entry is
-//! cut into one object per physical layer and how a snapshot is rebuilt from a verified read.
-//! The policy (when to write, how long a stop may wait, how a damaged entry falls back) is the
-//! tier's.
+//! kept positions of every physical layer (`BoltSnapshot`). The kept positions are `0..fed` of a
+//! full-attention layer and the last window of a sliding layer, in position order. The family tells
+//! the shared host-store adapter (`kv_disk::VecFamily`) how many cells a snapshot covers and how an
+//! entry is cut into one object per physical layer. The family tells the adapter how a snapshot is
+//! rebuilt from a verified read. The policy (at what time to write, how long a stop may wait, how a
+//! damaged entry falls back) is the tier's.
 use super::resident::bolt::BoltSnapshot;
 use crate::{
     EngError,
@@ -14,9 +14,9 @@ use crate::{
 /// What the shared tier calls this engine in its log lines.
 pub(super) const TIER_LABEL: &str = "gemma4 bolt";
 
-/// Names the layout of a snapshot's bytes: bump it when `BoltSnapshot` stores them differently.
-/// Version 2 keeps only the last window of each sliding layer, in position order; an entry of
-/// version 1 holds every position of every layer and must never be read as one.
+/// Names the layout of a snapshot's bytes. Bump it for a `BoltSnapshot` that stores them
+/// differently. Version 2 keeps only the last window of each sliding layer, in position order. An
+/// entry of version 1 holds every position of every layer and must never be read as one.
 const LAYOUT_TAG: &str = "bolt-kv8-snapshot-v2";
 
 /// What a Bolt single-card CUDA load fixes about the entries it writes.
@@ -29,8 +29,8 @@ const CONTRACT: FamilyContract = FamilyContract {
     render_mode: "chat",
 };
 
-/// The layout of an entry: one object per physical layer, each the layer's part of the snapshot,
-/// back to back in the order the snapshot stores them.
+/// The layout of an entry: one object per physical layer, each the layer's part of the snapshot.
+/// The objects sit back to back in the order the snapshot stores them.
 #[cfg(test)]
 pub(super) fn entry_slab(layer_bytes: &[usize]) -> crate::family::kv_disk::SlabLayout {
     crate::family::kv_disk::object_per_part(layer_bytes)
@@ -70,7 +70,7 @@ impl VecFamily for BoltFamily<'_> {
     }
 }
 
-/// What names a Bolt load to an entry kept outside the process; its numeric path names the
+/// What names a Bolt load to an entry kept outside the process. Its numeric path names the
 /// attention split count (see `split_path_name`).
 pub(super) fn load_identity(
     weights: &str,

@@ -2,12 +2,12 @@
 //! dense matvec. Activations and results stay in device buffers between launches.
 //!
 //! [`Frame::dense_gemv`] encodes one kernel into the open command buffer of a frame. The kernel
-//! marks a weight that is not finite in a flag, one a frame: the frame clears it before its
-//! first matvec and reads it in its drain, so that refusal comes there. A call allocates
+//! marks a weight that is not finite in a flag, one a frame. The frame clears the flag before its
+//! first matvec and reads it in its drain, so that the refusal comes there. A call allocates
 //! nothing and copies nothing. `ld_y` lets the result land inside a wider row.
 //!
-//! Every other refusal is a `BadRequest` and happens before any native call, because a status
-//! from the native layer other than a missing device latches the backend terminal. A refused
+//! Every other refusal is a `BadRequest` and happens before any native call. The reason is that a
+//! status from the native layer other than a missing device latches the backend terminal. A refused
 //! call changes nothing.
 
 use crate::EngError;
@@ -69,9 +69,9 @@ pub(crate) struct DenseGemvShape {
     pub(crate) rows: usize,
     /// Weight columns, the input features.
     pub(crate) cols: usize,
-    /// Elements between two activation rows; at least `cols`.
+    /// Elements between two activation rows, at least `cols`.
     pub(crate) ld_x: usize,
-    /// Elements between two result rows; at least `rows`.
+    /// Elements between two result rows, at least `rows`.
     pub(crate) ld_y: usize,
 }
 
@@ -221,8 +221,8 @@ impl MetalContext {
 }
 
 impl Frame {
-    /// Encodes one dense matvec into the frame. A weight that is not finite marks the frame's
-    /// flag and leaves its row unwritten; the frame's drain refuses it.
+    /// Encodes one dense matvec into the frame. A weight that is not finite marks the frame's flag
+    /// and leaves its row unwritten. The frame's drain refuses it.
     pub(crate) fn dense_gemv(&mut self, call: DenseGemvCall<'_>) -> Result<(), EngError> {
         let shared = self.shared();
         let plan = plan_dense_gemv(shared, &call)?;

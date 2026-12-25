@@ -101,8 +101,8 @@ impl Grouping {
 
     /// Like [`Grouping::new`], but the pairs of experts flagged in `resident` come first (each
     /// group still in ascending expert id, rows in ascending pair order). A layer-major pass
-    /// that stages its experts in rounds then fills the first rounds with experts that are
-    /// already on the device and leaves the copies to the last round.
+    /// that stages its experts in rounds then fills the first rounds with experts that are already
+    /// on the device. The pass leaves the copies to the last round.
     pub(super) fn ranked(
         ids: &[i32],
         rows: usize,

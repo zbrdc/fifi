@@ -120,8 +120,8 @@ pub(crate) fn switch_conditions() -> SwitchConditions {
     }
 }
 
-/// MLX freed-buffer cache limit selection (the OnceLock reader lives in
-/// `mlx_model`, which is Mac-gated; see the rollback documentation there).
+/// MLX freed-buffer cache limit selection (the OnceLock reader lives in `mlx_model`, which is
+/// Mac-gated). See the rollback documentation there.
 #[cfg(any(
     test,
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"),

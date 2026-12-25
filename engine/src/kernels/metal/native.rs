@@ -5,16 +5,16 @@
 //! on for memory safety before the native call. Callers hold the dispatch guard
 //! (`super::guard`) around every call and have checked the terminal flag.
 //!
-//! A handle is an object the bridge retains for Rust under automatic reference counting, and
-//! each is released once by [`release`] unless the backend went terminal first. Safety
-//! invariants: the pointer of a [`RawBuffer`] is a live buffer of `bytes` bytes whose storage
-//! stays valid and host-visible until it is released (for one that [`buffer_wrap`] made, the
-//! storage is the caller's to keep mapped and read-only); the pointer of a [`RawKernel`] is a live
-//! compute pipeline state of `max_threads` threads a threadgroup at most; the pointer of a
-//! [`RawRuntime`] carries the device and the queue every launch is encoded on; the pointer of a
-//! [`RawCommand`] is a live command buffer of that queue. The host may touch a buffer only
-//! while no command buffer that binds it is in flight, so [`run`] waits for its command buffer
-//! before it returns.
+//! A handle is an object the bridge retains for Rust under automatic reference counting. Each
+//! handle is released once by [`release`]. The exception is a backend that went terminal first.
+//! Safety invariants: The pointer of a [`RawBuffer`] is a live buffer of `bytes` bytes
+//! whose storage stays valid and host-visible until it is released. For a buffer
+//! that [`buffer_wrap`] made, the storage is the caller's to keep mapped and read-only. The pointer
+//! of a [`RawKernel`] is a live compute pipeline state of `max_threads` threads a threadgroup at
+//! most. The pointer of a [`RawRuntime`] carries the device and the queue every launch is encoded
+//! on. The pointer of a [`RawCommand`] is a live command buffer of that queue. The host may touch a
+//! buffer only while no command buffer that binds it is in flight. Thus [`run`] waits for its
+//! command buffer before it returns.
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -297,10 +297,10 @@ pub(super) fn device_name(runtime: &RawRuntime) -> Result<String, c_int> {
 }
 
 /// A buffer with no copy over `storage`, which the caller keeps mapped and read-only until the
-/// buffer is released: the pages of a file `family::MappedFile` maps. Metal wants an address at
-/// a page boundary (any other is [`STATUS_INVALID`]) and a length that is a multiple of the page
-/// size: the buffer covers the whole pages of the storage and not the bytes of its last partial
-/// page. A storage shorter than a page is [`STATUS_INVALID`].
+/// buffer is released: the pages of a file `family::MappedFile` maps. Metal wants an address at a
+/// page boundary (any other is [`STATUS_INVALID`]) and a length that is a multiple of the page
+/// size. Thus the buffer covers the whole pages of the storage and not the bytes of its last
+/// partial page. A storage shorter than a page is [`STATUS_INVALID`].
 pub(super) fn buffer_wrap(runtime: &RawRuntime, storage: &[u8]) -> Result<RawBuffer, c_int> {
     let mut out: *mut c_void = std::ptr::null_mut();
     let mut wrapped = 0usize;
@@ -461,9 +461,9 @@ pub(super) fn command_new(runtime: &RawRuntime) -> Result<RawCommand, c_int> {
 }
 
 /// Encodes `repeats` dispatches of `kernel` back to back into the open command buffer, binds
-/// `bindings` and then `bytes` as the parameters, and ends the encoder. `grid` counts threads
-/// along each axis, `per_threadgroup` the threads of one threadgroup, and `threadgroup_bytes`
-/// the threadgroup memory at index 0 for every dispatch, 0 for a kernel without it.
+/// `bindings` and then `bytes` as the parameters, and ends the encoder. `grid` counts threads along
+/// each axis. `per_threadgroup` counts the threads of one threadgroup. `threadgroup_bytes` is the
+/// threadgroup memory at index 0 for every dispatch, 0 for a kernel without it.
 #[expect(
     clippy::too_many_arguments,
     reason = "a dispatch's parameters and its threadgroup memory"
@@ -589,8 +589,8 @@ pub(super) fn encoder_count(command: &RawCommand) -> Result<usize, c_int> {
     Ok(out)
 }
 
-/// Waits for the command buffer. Returns its GPU time in nanoseconds, 0 when the device
-/// reports none.
+/// Waits for the command buffer. Returns its GPU time in nanoseconds, 0 for a device
+/// that reports none.
 pub(super) fn wait(command: &RawCommand) -> Result<u64, c_int> {
     let mut gpu_ns = 0u64;
     let status = unsafe { bridge_command_wait(command.pointer, &mut gpu_ns) };
@@ -600,10 +600,10 @@ pub(super) fn wait(command: &RawCommand) -> Result<u64, c_int> {
     Ok(gpu_ns)
 }
 
-/// Opens a command buffer, encodes `repeats` dispatches of `kernel` back to back, binds
-/// `bindings` and then `bytes` as the parameters, commits the command buffer and waits for it.
-/// Returns the GPU time of the command buffer in nanoseconds, 0 when the device reports none.
-/// The handle is released on every path.
+/// Opens a command buffer, encodes `repeats` dispatches of `kernel` back to back, binds `bindings`
+/// and then `bytes` as the parameters, commits the command buffer and waits for it. Returns the GPU
+/// time of the command buffer in nanoseconds, 0 for a device that reports none. The handle is
+/// released on every path.
 pub(super) fn run(
     runtime: &RawRuntime,
     kernel: &RawKernel,

@@ -1,4 +1,4 @@
-//! Explicit F16/Q8G32 allocation adapter for the Flint CUDA caller; no default selection.
+//! Explicit F16/Q8G32 allocation adapter for the Flint CUDA caller, with no default selection.
 
 use super::{
     config::FULL_LAYERS,
@@ -10,8 +10,8 @@ use crate::EngError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LayerKvAllocation {
     storage: KvStorage,
-    /// V plane storage; equals `storage` unless a mixed profile ("q8k")
-    /// set the planes apart.
+    /// V plane storage. This field equals `storage`, except that a mixed profile ("q8k") sets the
+    /// planes apart.
     v_storage: KvStorage,
     cache_rows: usize,
     data_bytes: usize,
@@ -62,19 +62,17 @@ impl LayerKvAllocation {
         self.data_bytes + self.scale_bytes
     }
 
-    /// V-plane payload plus scales; equals [`Self::plane_bytes`] on every
-    /// uniform profile.
+    /// V-plane payload plus scales, equal to [`Self::plane_bytes`] on every uniform profile.
     #[cfg(test)]
     pub(crate) fn v_plane_bytes(&self) -> usize {
         self.v_data_bytes + self.v_scale_bytes
     }
 
-    /// Host bytes of one data plane covering the committed rows
-    /// `[0, committed)`: the prefix-snapshot copy bound.
-    /// Rows below the first wrap sit at slots `[0, committed)` (slot =
-    /// position % cache_rows), so they are a plane-prefix byte range; a
-    /// wrapped ring (committed >= cache_rows) needs the whole plane.
-    /// Scales are excluded: f16-only snapshots carry none.
+    /// Host bytes of one data plane covering the committed rows `[0, committed)`: the
+    /// prefix-snapshot copy bound. Rows below the first wrap sit at slots `[0, committed)` (slot =
+    /// position % cache_rows), so these rows are a plane-prefix byte range. A wrapped ring
+    /// (committed >= cache_rows) needs the whole plane. Scales are excluded: f16-only snapshots
+    /// carry none.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     pub(crate) fn committed_data_bytes(&self, committed: usize) -> usize {
         self.data_bytes * committed.min(self.cache_rows) / self.cache_rows
@@ -177,7 +175,7 @@ impl KvCursor {
     }
 }
 
-/// Exclusive append view; the integration owner accepts stream/status before commit.
+/// Exclusive append view. The integration owner accepts stream/status before commit.
 pub(crate) struct KvAppend<'a> {
     cursor: &'a mut KvCursor,
     window: ChunkWindow,
@@ -214,7 +212,7 @@ impl KvAppend<'_> {
             .slot(position, self.cursor.allocation.cache_rows)
     }
 
-    /// Physical cell start and source-row range; an empty second run means no wrap.
+    /// Physical cell start and source-row range. An empty second run means no wrap.
     pub(crate) fn runs(&self) -> Result<[(usize, std::ops::Range<usize>); 2], EngError> {
         let start = self.cursor.committed_prefix;
         let rows = self.window.live_range().end - start;

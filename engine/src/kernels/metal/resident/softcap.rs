@@ -1,7 +1,7 @@
-//! The soft cap of a head's logits, the contract of the CUDA adapter's cap in place:
-//! `x = cap * tanh(x / cap)` in f32 over the first `n` floats of a row. A NaN, an infinity or a
-//! zero of the row is left as it is: a caller that validates the raw projection reads the first
-//! two back, and a zero keeps its sign, as on CUDA.
+//! The soft cap of a head's logits, the contract of the CUDA adapter's cap in place.
+//! `x = cap * tanh(x / cap)` in f32 over the first `n` floats of a row. The cap leaves a NaN, an
+//! infinity or a zero of the row as it is. A caller that validates the raw projection reads the
+//! first two back, and a zero keeps its sign, as on CUDA.
 //!
 //! The shader computes `tanh` itself: the library's is not within the CUDA adapter's frozen
 //! bound on this device (`native/softcap.metal`).
@@ -9,8 +9,8 @@
 //! [`Frame::softcap_in_place`] encodes one kernel into the open command buffer of a frame. The
 //! call allocates nothing and copies nothing.
 //!
-//! Every refusal is a `BadRequest` and happens before any native call, because a status from
-//! the native layer other than a missing device latches the backend terminal. A refused call
+//! Every refusal is a `BadRequest` and happens before any native call. The reason is that a status
+//! from the native layer other than a missing device latches the backend terminal. A refused call
 //! changes nothing.
 
 use crate::EngError;
@@ -29,7 +29,7 @@ const KERNEL: &str = "softcap_in_place";
 
 /// The most floats of one call, the CUDA adapter's maximum.
 pub(crate) const SOFTCAP_MAX_N: usize = 4_194_304;
-/// Threads a threadgroup; one thread a float.
+/// Threads a threadgroup. One thread a float.
 const THREADS: usize = 256;
 const VALUE_BYTES: usize = 4;
 
@@ -49,7 +49,7 @@ pub(crate) struct SoftcapCall<'b> {
     pub(crate) cap: f32,
 }
 
-/// A call after its checks: its binding, the shader's parameters.
+/// A call after its validation: its binding, the shader's parameters.
 #[derive(Clone, Copy)]
 struct SoftcapPlan {
     x: Binding,

@@ -1,12 +1,12 @@
 //! Device tests (Mac) of the SwiGLU rows: the Rust wrapper against the bridge against the
 //! shader of `native/swiglu_rows.metal`, compared with an f64 host reference.
 //!
-//! Every buffer carries sentinel bytes around the used bytes and `act` is pre-filled with a NaN
-//! pattern: the stride padding must keep it, a refused call must leave everything untouched,
-//! and the inputs must never change. The shader takes the precise exp and division, so every
-//! result must lie within twice the CUDA adapter's bound (2^-18 relative, for its fast-math
-//! silu) of the f64 SwiGLU. Each refusal is checked by its error text. The suite runs with
-//! `--test-threads=1`, because two tests of it hold adapter leases.
+//! Every buffer carries sentinel bytes around the used bytes. The suite pre-fills `act` with a NaN
+//! pattern: the stride padding must keep the pattern. A refused call must leave everything
+//! untouched, and the inputs must never change. The shader takes the precise exp and division.
+//! Thus every result must lie within twice the CUDA adapter's bound (2^-18 relative, for its
+//! fast-math silu) of the f64 SwiGLU. The suite checks each refusal by its error text. The suite
+//! runs with `--test-threads=1`, because two tests of it hold adapter leases.
 
 use super::{SwigluRowsCall, SwigluRowsShape, swiglu_rows_bytes};
 use crate::EngError;
@@ -54,8 +54,8 @@ impl Case {
     }
 }
 
-/// `act` after a call that must run; the inputs are read back unchanged. `extra` shifts the
-/// ranges past the 16-byte grid they need.
+/// `act` after a call that must run. The function reads the inputs back unchanged. `extra` shifts
+/// the ranges past the 16-byte grid they need.
 fn run(ctx: &MetalContext, c: &Case, extra: (usize, usize)) -> Vec<f32> {
     let gu = Padded::new(ctx, &f32_bytes(&c.gu), extra.0);
     let need = swiglu_rows_bytes(c.shape).expect("the bytes of the call");
@@ -73,7 +73,7 @@ fn run(ctx: &MetalContext, c: &Case, extra: (usize, usize)) -> Vec<f32> {
     floats(&act.read("act"))
 }
 
-/// Every result lies in its bound; every element the call must not write keeps the NaN pattern.
+/// Every result lies in its bound. Every element the call must not write keeps the NaN pattern.
 fn check(c: &Case, got: &[f32]) {
     let SwigluRowsShape {
         rows, n_ff, ld_out, ..

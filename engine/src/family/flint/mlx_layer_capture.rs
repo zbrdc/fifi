@@ -1,4 +1,4 @@
-//! Test-only Flint hidden capture; no backend imports.
+//! Test-only Flint hidden capture. No backend imports.
 //!
 //! Records receive selected host F32LE rows, not the original device storage.
 //! The manifest retains the original dtype separately from that byte layout.

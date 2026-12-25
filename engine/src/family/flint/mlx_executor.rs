@@ -67,12 +67,11 @@ pub(super) struct FlintExecutor {
     /// The last restore's uncached-shared observation: set by
     /// `restore_prefix`, cleared with `prefix_hit` in `reset`.
     prefix_uncached_shared: u32,
-    /// Lifetime count of saves refused by the retention budget; rides
-    /// `save_refusals` in the report.
+    /// Lifetime count of saves refused by the retention budget. The count rides `save_refusals` in
+    /// the report.
     prefix_budget_refusals: u64,
-    /// The retention cap this executor admits saves against: the explicit
-    /// env value, or the derived one. Always finite - `open` refuses to
-    /// start when neither can be established.
+    /// The retention cap this executor admits saves against: the explicit env value, or the derived
+    /// one. Always finite - `open` refuses to start with neither value established.
     pub(super) prefix_retention_cap: u64,
     /// Capability-admitted context limit for this executor instance.
     pub(super) context_limit: u32,
@@ -93,9 +92,8 @@ impl FlintSession {
         self.core.pending()
     }
 
-    /// Takes a plane snapshot WITHOUT the prefix store: the save-then-
-    /// continue variant gate drops it immediately, isolating the refcount
-    /// effect of a stored snapshot from the capture itself.
+    /// Takes a plane snapshot WITHOUT the prefix store. The save-then-continue variant gate drops
+    /// it immediately, isolating the refcount effect of a stored snapshot from the capture itself.
     #[cfg(test)]
     pub(super) fn snapshot_prefix_now(&self) -> super::mlx_state::PrefixSnapshot {
         self.state.snapshot_prefix()
@@ -279,66 +277,52 @@ impl FlintExecutor {
     }
 }
 
-/// Ladder prefill widths for the device-budget path: the SHARED
-/// prefill::mlx::PREFILL_CANDIDATES ladder (2048 down to 1) capped by the
-/// switch ceiling, the same list Qwen3.6 and Flash-Next size their rows
-/// from, so the next rung change reaches all three with one edit. The
-/// [T, H] batch forward serves ANY width (its only bound is that a chunk
-/// plus its position fits the context), and the FlintPath fingerprint
-/// records the value the planner picks; the 512/1024 list the env switch
-/// recognizes is the QUALIFIED set for hand-rolled values, not a kernel
-/// constraint, and the switch's fail-safe (unrecognized -> 512) does not
-/// apply to planner results.
+/// Ladder prefill widths for the device-budget path: the SHARED prefill::mlx::PREFILL_CANDIDATES
+/// ladder (2048 down to 1) capped by the switch ceiling. Qwen3.6 and Flash-Next size their rows
+/// from the same list, so the next rung change reaches all three with one edit. The [T, H] batch
+/// forward serves ANY width (its only bound is that a chunk plus its position fits the context).
+/// The FlintPath fingerprint records the value the planner picks. The 512/1024 list the env switch
+/// recognizes is the QUALIFIED set for hand-rolled values, not a kernel constraint. The switch's
+/// fail-safe (unrecognized -> 512) does not apply to planner results.
 ///
-/// Flash prefill pricing, measured on one M3 Ultra host with 128 GB
-/// (medians of three fresh boots per width, 2026-11-19). At a 3,601-token
-/// prompt the allocator peak over the resident base grows a ~182 MB base
-/// plus ~260-264 KB per row, linear from 1 to 1,024 rows. At a 28,842-token
-/// prompt the same widths grow 1,224 MB (512 rows) and 1,350 MB (1,024
-/// rows), but ~864 MB of that is the KV planes the prefill materializes,
-/// which the session charges price (session_state_bytes), not this ladder;
-/// net of the planes the flash terms grow only +44 MB (512 rows) and
-/// +37 MB (1,024 rows) between the two depths (~316/449 MB shallow,
-/// ~360/486 MB deep), so the charge carries no context term. Both
-/// terms carry a 2x margin: the measurement is one device and the margin
-/// covers kernel and driver variance across widths and machines; even at 2x
-/// the flash charge stays ~24x below the composite per-row charge at 32K
-/// context.
+/// Flash prefill pricing, measured on one M3 Ultra host with 128 GB (medians of three fresh boots
+/// per width, 2026-11-19). At a 3,601-token prompt the allocator peak over the resident base
+/// grows a ~182 MB base plus ~260-264 KB per row. The growth is linear from 1 to 1,024 rows. At a
+/// 28,842-token prompt the same widths grow 1,224 MB (512 rows) and 1,350 MB (1,024 rows).
+/// But ~864 MB of that is the KV planes the prefill materializes, which the session charges price
+/// (session_state_bytes), not this ladder. Net of the planes the flash terms grow only +44 MB
+/// (512 rows) and +37 MB (1,024 rows) between the two depths. The flash terms are ~316/449 MB
+/// shallow and ~360/486 MB deep. Thus the charge carries no context term. Both terms carry a 2x
+/// margin: the measurement is one device and the margin covers kernel and driver variance across
+/// widths and machines. Even at 2x the flash charge stays ~24x below the composite per-row charge
+/// at 32K context.
 ///
-/// Chunked prefill is not bit-identical across row widths: greedy
-/// decoding is deterministic within a width (three runs per width,
-/// identical), and identical across widths for roughly the first 69
-/// tokens before the chunk-boundary numerics diverge — so a user's
-/// output can depend on the row width the budget selects. No
-/// teacher-forced quality arm (NLL, top-1) across widths exists on
-/// record yet; that comparison is a listed gap.
+/// Chunked prefill is not bit-identical across row widths. Greedy decoding is deterministic within
+/// a width (three runs per width, identical). It is identical across widths for roughly the first
+/// 69 tokens before the chunk-boundary numerics diverge. Thus a user's output can depend on the row
+/// width the budget selects. No teacher-forced quality arm (NLL, top-1) across widths exists on
+/// record yet. That comparison is a listed gap.
 ///
-/// Infeasible case: below the base term (~384 MiB charged, ~182 MB
-/// measured) no multi-row piece fits, and the ladder floors at one row —
-/// a one-row piece still materializes the base, so the tightest budgets
-/// overshoot their remainder by ~176 MB at the minimum rung. The base
-/// belongs in the resident plan; that move is deliberately not part of
-/// this commit.
-/// The query dtype of the sink-bearing float-flash prefill route; priced
-/// here with the head dim the checkpoint load check pins
-/// (config::PREFILL_FLASH_HEAD_DIM), so the ladder buys the route the
+/// Infeasible case: below the base term (~384 MiB charged, ~182 MB measured) no multi-row piece
+/// fits, and the ladder floors at one row. A one-row piece still materializes the base, so the
+/// tightest budgets overshoot their remainder by ~176 MB at the minimum rung. The base belongs
+/// in the resident plan. That move is deliberately not part of this commit. The query dtype of
+/// the sink-bearing float-flash prefill route. The route is priced here with the head dim the
+/// checkpoint load check pins (config::PREFILL_FLASH_HEAD_DIM), so the ladder buys the route the
 /// forward dispatches.
 pub(crate) const PREFILL_FLASH_DTYPE: crate::tensor::Dtype = crate::tensor::Dtype::Bf16;
 pub(crate) const FLASH_PREFILL_BASE_BYTES: u64 = 384 * 1024 * 1024;
 pub(crate) const FLASH_PREFILL_ROW_BYTES: u64 = 512 * 1024;
 
-/// Pricing: two routes price the ladder. The kernel that runs for a
-/// multi-row chunk on a device that can dispatch it is the sink-bearing
-/// float-flash prefill, charged by the measured base-plus-per-row terms
-/// above. The composite attention fallback (the explicit [T, S] additive
-/// mask tail in `shared_attention`, reached when the device refuses the
-/// flash threadgroup staging, and the small-block vendor SDPA route that
-/// serves chunks the flash predicate skips) materializes 3 x
-/// [rows*32, context] F32 score+mask+softmax workspaces and keeps the
-/// 3*32*context*4 per-row charge. Without the sub-512 rungs the composite
-/// charge cliffs to ONE row whenever under ~6.4 GiB remain at 32K context
-/// (the slowest path there is), which is why the ladder walks down to 4
-/// instead.
+/// Pricing: two routes price the ladder. The kernel that runs for a multi-row chunk on a device
+/// that can dispatch it is the sink-bearing float-flash prefill. The measured base-plus-per-row
+/// terms above charge this prefill. The composite attention fallback materializes 3 x [rows*32,
+/// context] F32 score+mask+softmax workspaces and keeps the 3*32*context*4 per-row charge.
+/// The fallback is the explicit [T, S] additive mask tail in `shared_attention` for a device
+/// that refuses the flash threadgroup staging. The fallback is also the small-block vendor
+/// SDPA route that serves chunks the flash predicate skips. Without the sub-512 rungs the
+/// composite charge cliffs to ONE row with under ~6.4 GiB remaining at 32K context (the slowest
+/// path there is). That is why the ladder walks down to 4 instead.
 fn fitting_prefill_piece(
     max_rows: usize,
     context: u32,
@@ -1035,10 +1019,9 @@ impl ExecutorOps for FlintExecutor {
         self.cancel_async_disk_promote_owner(None);
     }
 
-    /// The prefix-store facts of one job: entries and their charged KV bytes
-    /// after the job's save points, beside the job's own restore hit and its
-    /// uncached-shared observation (taken at the restore that saw the prompt,
-    /// not a stale 0).
+    /// The prefix-store facts of one job: entries and their charged KV bytes after the job's save
+    /// points. The facts also cover the job's own restore hit and its uncached-shared observation,
+    /// taken at the restore that saw the prompt, not a stale 0.
     fn prefix_report(&self) -> Option<PrefixReport> {
         let stored = self.prefix.roots_len() + self.prefix.entries_len();
         let entries = u32::try_from(stored).unwrap_or(u32::MAX);
@@ -1067,18 +1050,15 @@ impl ExecutorOps for FlintExecutor {
     }
 }
 
-/// The environment flags a [`FlintPath`] binds as their FROZEN EFFECTIVE
-/// values, not the raw env strings: the numerics depend only on the
-/// effective flag, so "1", "true", and "on" collapse to one fingerprint, and
-/// unset and garbage that resolve to the same default are the same path.
-/// Every flag that can move prefill or decode numerics is bound by its
-/// effective value; a future flag whose raw string matters beyond its
-/// effective value must not be added here as a raw string.
-/// `FIFI_FLINT_MLX_COMPILE_MOE` is deliberately NOT bound: nothing on the
-/// prefill/decode path reads it. `FIFI_FLINT_MLX_ASYNC_CHAIN` and
-/// `FIFI_FLINT_MLX_COALESCE_RESIDUAL` ARE bound (the chain flag gates the
-/// ring-view and prefill-chain routes, so it moves numerics). Grouped so the
-/// pure constructor stays at three arguments (clippy::too_many_arguments).
+/// The environment flags a [`FlintPath`] binds as their FROZEN EFFECTIVE values, not the raw env
+/// strings: the numerics depend only on the effective flag. Thus "1", "true", and "on" collapse to
+/// one fingerprint, and unset and garbage that resolve to the same default are the same path. Every
+/// flag that can move prefill or decode numerics is bound by its effective value. A future flag
+/// whose raw string matters beyond its effective value must not be added here as a raw string.
+/// `FIFI_FLINT_MLX_COMPILE_MOE` is deliberately NOT bound: nothing on the prefill/decode path reads
+/// it. `FIFI_FLINT_MLX_ASYNC_CHAIN` and `FIFI_FLINT_MLX_COALESCE_RESIDUAL` ARE bound (the chain
+/// flag gates the ring-view and prefill-chain routes, so it moves numerics). Grouped so the pure
+/// constructor stays at three arguments (clippy::too_many_arguments).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FlintEnv {
     pub(super) batch_prefill: usize,
@@ -1126,10 +1106,9 @@ impl FlintPath {
         )
     }
 
-    /// The pure half of [`FlintPath::of`] - every fingerprint input is an
-    /// explicit value, so the fingerprint contract is testable without
-    /// mutating the process environment (real-env coverage stays with the
-    /// per-arm test-bin processes of the qualification window).
+    /// The pure half of [`FlintPath::of`] - every fingerprint input is an explicit value. Thus the
+    /// fingerprint contract is testable without mutating the process environment (real-env coverage
+    /// stays with the per-arm test-bin processes of the qualification window).
     pub(super) fn from_env_values(root: &Path, limit: u32, env: FlintEnv) -> Self {
         Self {
             limit,

@@ -22,9 +22,9 @@ mod step_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
-/// The server-family key a config names to select this family. The starter
-/// serves the Nemotron Bolt E4B on the native-cuda build and refuses any
-/// other model in the family; see `start_gemma4` in the server factory.
+/// The server-family key a config names to select this family. The starter serves the Nemotron Bolt
+/// E4B on the native-cuda build and refuses any other model in the family. See `start_gemma4` in
+/// the server factory.
 pub(crate) const FAMILY: &str = "gemma4";
 
 pub(crate) use config::Gemma4Options;

@@ -1,4 +1,4 @@
-//! Resident sigmoid routing; numerical validation happens at the token boundary.
+//! Resident sigmoid routing. Numerical validation happens at the token boundary.
 use crate::{
     EngError,
     kernels::{BinaryOp, BoundedIndices, MlxKernels, ReduceOp, UnaryOp},

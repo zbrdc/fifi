@@ -1,6 +1,7 @@
 //! Device tests (Apple Silicon Metal) for `derived_k2v1_attn`: parity against `fast_linear`,
-//! empty splits, 32-bit word-boundary bit crossings, trailing zero-bit components, fail-closed
-//! status `4` checks, wrapper refusals, sentinel protection, and an ignored GPU microbench.
+//! empty splits, 32-bit word-boundary bit crossings, and trailing zero-bit components. The tests
+//! also cover fail-closed status `4` checks, wrapper refusals, sentinel protection, and an
+//! ignored GPU microbench.
 
 use std::sync::Arc;
 

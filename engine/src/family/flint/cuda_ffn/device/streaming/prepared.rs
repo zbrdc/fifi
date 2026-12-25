@@ -65,8 +65,8 @@ fn ordered_ids(ids: &[ExpertId]) -> Result<Vec<ExpertId>, EngError> {
 }
 
 impl PreparedSource {
-    /// The budget covers retained capacities/index only, not transient copies or file cache.
-    /// The caller must admit those separately; this is not a global host-memory permit.
+    /// The budget covers retained capacities/index only, not transient copies or file cache. The
+    /// caller must admit those separately. This budget is not a global host-memory permit.
     pub(crate) fn new(
         file: &File,
         header: &GgufHeader,

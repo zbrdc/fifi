@@ -1,14 +1,19 @@
 //! Test-only probe of what the F16 cast loses at the inputs of the tall single-matrix projections of the jobs pass.
 //!
-//! The rows entry rounds the rotated activations (`xh`, F32) to F16 before the tensor-core multiply. When armed, every tall
-//! projection (`tall::linear_rows`) hands its `xh` to [`observe`] after the call; the probe reads it back and measures, per layer and
-//! projection shape, how the cast treats it:
-//!   * range: elements that overflow F16 (|x| of 65520 or more rounds to infinity), elements in the F16 subnormal range
-//!     (2^-24 <= |x| < 2^-14, fewer mantissa bits) and elements that round to zero;
-//!   * mantissa: the relative L2 error of the cast, split by those classes, against the error that 10 mantissa bits alone predict
-//!     (sum over normal elements of ulp^2 / 12, round-to-nearest-even errors being uniform);
-//!   * candidates on the same values: BF16, F16 after a per-row power-of-two scale, a hi/lo F16 split (x = hi + lo), and the same
-//!     split with lo scaled by 2^11 (what a two-accumulator kernel would feed the tensor cores).
+//! The rows entry rounds the rotated activations (`xh`, F32) to F16 before the
+//! tensor-core multiply.
+//! With the probe armed, every tall projection (`tall::linear_rows`) hands its `xh` to
+//! [`observe`] after the call.
+//! The probe reads it back and measures, per layer and projection shape, how the cast treats it:
+//!   * range: elements that overflow F16 (|x| of 65520 or more rounds to infinity). The range item
+//!     also covers elements in the F16 subnormal range (2^-24 <= |x| < 2^-14, fewer mantissa
+//!     bits) and elements that round to zero.
+//!   * mantissa: the relative L2 error of the cast, split by those classes, against the error
+//!     that 10 mantissa bits alone predict. The predicted error is the sum over normal elements
+//!     of ulp^2 / 12, for uniform round-to-nearest-even errors.
+//!   * candidates on the same values: BF16, F16 after a per-row power-of-two scale, and a hi/lo F16
+//!     split (x = hi + lo). The fourth candidate is the same split with lo scaled by 2^11 (what a
+//!     two-accumulator kernel would feed the tensor cores).
 //!
 //! The routed experts of the jobs pass round their input rows inside the job-table kernel and are not observed here.
 //! Nothing in this module is compiled outside test builds.

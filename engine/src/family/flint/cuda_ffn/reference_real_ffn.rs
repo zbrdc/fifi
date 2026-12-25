@@ -1,4 +1,4 @@
-//! FP64 real-model reference; the strict synthetic F32 oracle stays separate.
+//! FP64 real-model reference. The strict synthetic F32 oracle stays separate.
 
 use super::super::{
     Expected, Expert, Fixture, Kind, Matrix, bf16, validate_expert, validate_matrix,

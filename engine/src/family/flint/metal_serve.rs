@@ -12,13 +12,13 @@ use crate::family::step::metal_profile::{is_qualified_m4_max_profile, probe_meta
 use crate::sched::worker::{Engine, ReadyNote};
 use crate::tokenizer::TokenizerBundle;
 
-/// Default context limit when serving Flint GGUF via native Metal without an explicit config value.
+/// Default context limit for serving Flint GGUF via native Metal without an explicit config value.
 pub(crate) const DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 
 /// Current qualification boundary for default-on Flint GGUF native Metal serving on Apple M4 Max
-/// (`>= 28 GiB` working set; not a permanent architectural limit). Contexts above `131_072` up to
+/// (`>= 28 GiB` working set, not a permanent architectural limit). Contexts above `131_072` up to
 /// [`MAX_CONTEXT_LIMIT`] remain explicit opt-in via `FIFI_FLINT_METAL=1` until larger
-/// unified-memory Apple Silicon hosts are qualified; `FIFI_FLINT_METAL=0` always disables.
+/// unified-memory Apple Silicon hosts are qualified. `FIFI_FLINT_METAL=0` always disables.
 pub(crate) const QUALIFIED_DEFAULT_CONTEXT_LIMIT: u32 = 131_072;
 
 /// Maximum native context limit admitted by the Flint GGUF native Metal serving launcher.
@@ -52,12 +52,13 @@ impl FlintMetalSelection {
 }
 
 /// Pure backend selection policy for Flint GGUF native Metal serving:
-/// - Non-Metal builds are refused unless `--features native-mlx` serves MLX safetensors instead.
+/// - The policy refuses Non-Metal builds, except for `--features native-mlx` serving MLX
+///   safetensors instead.
 /// - `FIFI_FLINT_METAL=1`: explicit opt-in on any Apple Silicon `native-metal` build/context.
 /// - `FIFI_FLINT_METAL=0`: explicit rollback/disable on all hardware and contexts.
 /// - Unset/empty: enables automatically on qualified M4 Max (`>= 28 GiB` working set) through
-///   [`QUALIFIED_DEFAULT_CONTEXT_LIMIT`] (`131_072`); higher contexts and other
-///   Apple Silicon SKUs stay explicit opt-in via `FIFI_FLINT_METAL=1`.
+///   [`QUALIFIED_DEFAULT_CONTEXT_LIMIT`] (`131_072`). Higher contexts and other Apple Silicon SKUs
+///   stay explicit opt-in via `FIFI_FLINT_METAL=1`.
 pub(crate) fn resolve_flint_metal_selection(
     native_metal: bool,
     env_flag: Option<&str>,
