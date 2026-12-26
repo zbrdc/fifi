@@ -8,7 +8,6 @@ use std::ops::Range;
 
 use super::super::driver::StateSlot;
 use super::{DriverShape, StartVectors, TokenDevice, TokenFeeds, chunk::ChunkDevice};
-use crate::family::qwen::flash_next::cuda::decode_misses::DecodeMisses;
 use crate::family::qwen::flash_next::cuda::ple_feed::PleKeyValue;
 use crate::{
     EngError,
@@ -65,10 +64,6 @@ pub(in super::super) struct FakeDevice {
     pub(in super::super) greedy_id: u32,
     /// Greedy vocab widths requested, in order.
     pub(in super::super) greedy_calls: Vec<usize>,
-    /// The rung's decode miss counter. When set, `layers` observes the
-    /// card device's pattern — one count per layer, misses equal to the
-    /// layer index — so driver-level tests see the turn line.
-    pub(in super::super) decode_misses: Option<DecodeMisses>,
 }
 
 impl FakeDevice {
@@ -112,9 +107,6 @@ impl TokenDevice for FakeDevice {
         for layer in range.clone() {
             for value in &mut self.stream {
                 *value += (layer + 1 + pos) as f32;
-            }
-            if let Some(misses) = &self.decode_misses {
-                misses.observe(pos as u64, layer, layer);
             }
         }
         self.step("layers", format!("{}..{} @{pos}", range.start, range.end))
@@ -192,21 +184,7 @@ impl TokenDevice for FakeDevice {
     fn reset(&mut self) -> Result<(), EngError> {
         self.resets += 1;
         self.stream.clear();
-        // The card device ends an open decode step on reset; so does the fake.
-        if let Some(misses) = &self.decode_misses {
-            misses.discard_open();
-        }
         self.step("reset", String::new())
-    }
-
-    fn rung_miss_line(&self) -> Option<String> {
-        self.decode_misses.as_ref()?.line(4)
-    }
-
-    fn discard_decode_step(&self) {
-        if let Some(misses) = &self.decode_misses {
-            misses.discard_open();
-        }
     }
 }
 
@@ -245,10 +223,6 @@ pub(in super::super) struct FakeChunkDevice {
     /// The last state the resume seam wrote back, as read.
     pub(in super::super) state: Vec<(StateSlot, Vec<u8>)>,
     pub(in super::super) track_windows: bool,
-    /// The rung's decode miss counter, as on the token fake.
-    pub(in super::super) decode_misses: Option<DecodeMisses>,
-    /// True inside the prefill window: the production prefill path never
-    /// observes (SplitMoe::run_prefill), so the fake does not either.
     pub(in super::super) in_prefill: bool,
     pub(in super::super) compact: bool,
     pub(in super::super) require_prefill_multi: bool,
@@ -350,9 +324,6 @@ impl ChunkDevice for FakeChunkDevice {
                     *cell += add;
                 }
             }
-            if let (true, Some(misses)) = (!self.in_prefill, &self.decode_misses) {
-                misses.observe(pos as u64, layer, layer);
-            }
         }
         self.step(
             "layers",
@@ -423,21 +394,7 @@ impl ChunkDevice for FakeChunkDevice {
     fn reset(&mut self) -> Result<(), EngError> {
         self.resets += 1;
         self.stream.clear();
-        // The card device ends an open decode step on reset; so does the fake.
-        if let Some(misses) = &self.decode_misses {
-            misses.discard_open();
-        }
         self.step("reset", String::new())
-    }
-
-    fn rung_miss_line(&self) -> Option<String> {
-        self.decode_misses.as_ref()?.line(4)
-    }
-
-    fn discard_decode_step(&self) {
-        if let Some(misses) = &self.decode_misses {
-            misses.discard_open();
-        }
     }
 }
 

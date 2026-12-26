@@ -3,7 +3,7 @@
 //! - Loading & feeds: `embedding`, `ple_feed`, `feeds`, `pack_feeds`, `load::gguf`.
 //! - State: `state` and `step_plan` (the device state and the decode arena plan).
 //! - The decode step: `step`, `mixer`, `staged_moe`, `gguf_moe`, `gguf_stream`, `gguf_device`,
-//!   `staged_device`, `gguf_start`, `driver`, `executor`, `decode_misses`.
+//!   `staged_device`, `gguf_start`, `driver`, `executor`.
 
 // The resume switch: INFERENCE_FLASH_NEXT_PREFIX_RESUME, read once, strict spelling. It rides
 // the driver's cfg: the switch only matters where a driver can be built.
@@ -12,10 +12,6 @@ pub(super) mod resume;
 
 #[cfg(test)]
 mod bank_pick_golden_host_tests;
-#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
-mod decode_misses;
-#[cfg(test)]
-mod driver_glue_tests;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(in crate::family::qwen::flash_next) mod gguf_device;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]

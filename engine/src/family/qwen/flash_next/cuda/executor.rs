@@ -57,8 +57,6 @@ fn resume_spacing(on: bool, spacing: usize) -> Option<usize> {
 pub(in super::super) struct FlashStepper<S> {
     driver: S,
     slot_tags: Vec<StateSlot>,
-    #[cfg(test)]
-    last_turn_line: Option<String>,
 }
 
 impl<S> FlashStepper<S> {
@@ -66,8 +64,6 @@ impl<S> FlashStepper<S> {
         Self {
             driver,
             slot_tags: Vec::new(),
-            #[cfg(test)]
-            last_turn_line: None,
         }
     }
 
@@ -208,25 +204,9 @@ impl<S: ResumesState> TokenStepper for FlashStepper<S> {
         ResumesState::bank_snapshot(&self.driver)
     }
 
-    fn on_turn_end(&mut self, aborted: bool) {
+    fn on_turn_end(&mut self, _aborted: bool) {
         // The turn boundary is the owner's committed transition: publish what changed.
         crate::family::mem::accounting_report::AccountingOwner::publish_accounting(&self.driver);
-        if aborted {
-            self.driver.discard_decode_step();
-        }
-        let Some(line) = self.driver.rung_miss_line() else {
-            return;
-        };
-        let line = if aborted {
-            format!("{line} (turn aborted)")
-        } else {
-            line
-        };
-        #[cfg(test)]
-        {
-            self.last_turn_line = Some(line.clone());
-        }
-        eprintln!("{line}");
     }
 }
 
@@ -336,11 +316,6 @@ impl<S: ResumesState> FlashCudaExecutor<S> {
     #[cfg(test)]
     pub(in super::super) fn stepper_ref(&self) -> &S {
         &self.step().driver
-    }
-
-    #[cfg(test)]
-    pub(in super::super) fn last_turn_line(&self) -> Option<&str> {
-        self.step().last_turn_line.as_deref()
     }
 
     #[cfg(test)]
