@@ -447,45 +447,32 @@ fn finite(values: &[f32]) -> Result<(), EngError> {
     }
 }
 
-fn read_f32(t: &Tensor, shape: &[u32]) -> Result<Vec<f32>, EngError> {
-    let bytes = validated_f32_bytes(t, shape)?;
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|b| f32::from_le_bytes(*b))
-        .collect())
-}
-
-thread_local! {
-    /// Data pointers already finiteness-validated: the first use of a weight
-    /// scans every f32; subsequent uses of the same tensor skip the scan.
-    /// This preserves the trust boundary (every NEW tensor is validated)
-    /// while eliminating the ~200 MiB/layer per-token re-scan of cached
-    /// weights that was 90% of the cpu_routed weight_load cost.
-    static VALIDATED_PTRS: std::cell::RefCell<std::collections::HashSet<usize>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
-}
-
-fn validated_f32_bytes<'a>(t: &'a Tensor, shape: &[u32]) -> Result<&'a [u8], EngError> {
+fn f32_bytes<'a>(t: &'a Tensor, shape: &[u32]) -> Result<&'a [u8], EngError> {
     if t.dtype() != Dtype::F32 || t.shape() != shape {
         return Err(invalid("unexpected dtype or shape"));
     }
-    let bytes = t
-        .host_bytes()
-        .ok_or_else(|| invalid("expected host-backed tensor"))?;
-    let pointer = bytes.as_ptr() as usize;
-    let already_validated = VALIDATED_PTRS.with(|set| set.borrow().contains(&pointer));
-    if !already_validated {
-        if bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .any(|b| !f32::from_le_bytes(*b).is_finite())
-        {
+    t.host_bytes()
+        .ok_or_else(|| invalid("expected host-backed tensor"))
+}
+
+fn read_f32(t: &Tensor, shape: &[u32]) -> Result<Vec<f32>, EngError> {
+    let bytes = f32_bytes(t, shape)?;
+    let (chunks, _) = bytes.as_chunks::<4>();
+    let mut values = Vec::with_capacity(chunks.len());
+    for chunk in chunks {
+        let value = f32::from_le_bytes(*chunk);
+        if !value.is_finite() {
             return Err(invalid("non-finite tensor value"));
         }
-        VALIDATED_PTRS.with(|set| set.borrow_mut().insert(pointer));
+        values.push(value);
+    }
+    Ok(values)
+}
+
+fn validated_f32_bytes<'a>(t: &'a Tensor, shape: &[u32]) -> Result<&'a [u8], EngError> {
+    let bytes = f32_bytes(t, shape)?;
+    if !t.is_f32_finite() {
+        return Err(invalid("non-finite tensor value"));
     }
     Ok(bytes)
 }
@@ -792,8 +779,8 @@ where
     let hidden_values = read_f32(hidden, &[tokens, width])?;
     let normalized = read_f32(normalized_hidden, &[tokens, width])?;
     let (latent, _) = matrix_shape(latent_up)?;
-    // validated_f32_bytes validates on first use and skips on subsequent
-    // calls (thread-local pointer set): no per-token 200 MiB re-scan.
+    // validated_f32_bytes caches positive scans on the immutable Tensor so
+    // repeated weight reads skip rescanning without a global pointer set.
     validated_f32_bytes(latent_up, &[latent, width])?;
     validated_f32_bytes(latent_down, &[width, latent])?;
     for (position, e) in selection[0].iter().enumerate() {
@@ -1217,6 +1204,32 @@ mod projector_tests {
                 Err(EngError::Backend { .. })
             ));
             assert_eq!(projector.calls.len(), malformed_call);
+        }
+    }
+
+    #[test]
+    fn validation_rejects_nan_after_drop_and_reuse() {
+        let len = 1024usize;
+        for _ in 0..32 {
+            let valid = tensor(&[1, len as u32], &vec![1.0; len]);
+            super::validated_f32_bytes(&valid, &[1, len as u32]).unwrap();
+            assert_eq!(
+                super::read_f32(&valid, &[1, len as u32]).unwrap().len(),
+                len
+            );
+            drop(valid);
+
+            let mut values = vec![1.0f32; len];
+            values[0] = f32::NAN;
+            let bad = tensor(&[1, len as u32], &values);
+            assert_eq!(
+                super::validated_f32_bytes(&bad, &[1, len as u32]).unwrap_err(),
+                super::invalid("non-finite tensor value")
+            );
+            assert_eq!(
+                super::read_f32(&bad, &[1, len as u32]).unwrap_err(),
+                super::invalid("non-finite tensor value")
+            );
         }
     }
 }

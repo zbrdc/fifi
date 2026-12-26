@@ -1,6 +1,9 @@
 use std::{
     ops::{Deref, Range},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
@@ -134,6 +137,8 @@ impl Deref for Backing {
     }
 }
 
+const FINITE_CACHE_MIN_BYTES: u64 = 4096;
+
 #[derive(Debug, Clone)]
 pub struct Tensor {
     dtype: Dtype,
@@ -141,6 +146,9 @@ pub struct Tensor {
     bytes: Backing,
     range: Range<usize>,
     byte_len: u64,
+    // Shared across clones of the same immutable tensor allocation and byte range.
+    // Prevents ABA reuse and thread-local leaks without pinning dropped weights.
+    verified_f32: Option<Arc<AtomicBool>>,
 }
 
 impl Tensor {
@@ -174,12 +182,15 @@ impl Tensor {
                 payload.len()
             )));
         }
+        let verified_f32 = (dtype == Dtype::F32 && byte_len >= FINITE_CACHE_MIN_BYTES)
+            .then(|| Arc::new(AtomicBool::new(false)));
         Ok(Self {
             dtype,
             shape,
             bytes,
             range,
             byte_len,
+            verified_f32,
         })
     }
 
@@ -197,6 +208,34 @@ impl Tensor {
 
     pub fn host_bytes(&self) -> Option<&[u8]> {
         Some(&self.bytes[self.range.clone()])
+    }
+
+    /// Checks that this tensor holds `Dtype::F32` data with only finite values.
+    ///
+    /// Caches a `true` result across clones for tensors of at least 4096 bytes.
+    pub(crate) fn is_f32_finite(&self) -> bool {
+        if self.dtype != Dtype::F32 {
+            return false;
+        }
+        let Some(flag) = &self.verified_f32 else {
+            return self.all_f32_values_finite();
+        };
+        if flag.load(Ordering::Acquire) {
+            return true;
+        }
+        let valid = self.all_f32_values_finite();
+        if valid {
+            flag.store(true, Ordering::Release);
+        }
+        valid
+    }
+
+    fn all_f32_values_finite(&self) -> bool {
+        self.bytes[self.range.clone()]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|b| f32::from_le_bytes(*b).is_finite())
     }
 }
 
@@ -218,5 +257,83 @@ mod tests {
         drop(bytes);
         assert_eq!(tensor.host_bytes().unwrap(), [1, 2, 3, 4]);
         assert_eq!(tensor.host_bytes().unwrap().as_ptr(), original);
+    }
+
+    fn f32_bytes(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn f32_finite_cache_shares_across_clones_and_never_poisons_nan() {
+        let len = (FINITE_CACHE_MIN_BYTES / 4) as usize;
+        let finite =
+            Tensor::try_from_host(Dtype::F32, vec![len as u32], f32_bytes(&vec![1.5; len]))
+                .unwrap();
+        let clone_before = finite.clone();
+        let flag = finite.verified_f32.as_ref().unwrap();
+        assert!(!flag.load(Ordering::Acquire));
+        assert!(finite.is_f32_finite());
+        assert!(flag.load(Ordering::Acquire));
+        assert!(
+            clone_before
+                .verified_f32
+                .as_ref()
+                .unwrap()
+                .load(Ordering::Acquire)
+        );
+        assert!(clone_before.is_f32_finite());
+
+        let mut bad_vals = vec![1.0f32; len];
+        bad_vals[len - 1] = f32::NAN;
+        let bad =
+            Tensor::try_from_host(Dtype::F32, vec![len as u32], f32_bytes(&bad_vals)).unwrap();
+        assert!(!bad.is_f32_finite());
+        assert!(!bad.verified_f32.as_ref().unwrap().load(Ordering::Acquire));
+        assert!(!bad.is_f32_finite());
+
+        let small = Tensor::try_from_host(Dtype::F32, vec![2], f32_bytes(&[1.0, 2.0])).unwrap();
+        assert!(small.verified_f32.is_none());
+        assert!(small.is_f32_finite());
+        let small_bad =
+            Tensor::try_from_host(Dtype::F32, vec![2], f32_bytes(&[1.0, f32::INFINITY])).unwrap();
+        assert!(!small_bad.is_f32_finite());
+        let small_neg_inf =
+            Tensor::try_from_host(Dtype::F32, vec![2], f32_bytes(&[1.0, f32::NEG_INFINITY]))
+                .unwrap();
+        assert!(!small_neg_inf.is_f32_finite());
+
+        let u8_tensor = Tensor::try_from_host(Dtype::U8, vec![4], vec![0; 4]).unwrap();
+        assert!(!u8_tensor.is_f32_finite());
+    }
+
+    #[test]
+    fn f32_finite_checks_only_tensor_range_and_resets_after_drop() {
+        let len = (FINITE_CACHE_MIN_BYTES / 4) as usize;
+        let mut raw = vec![1.0f32; len * 2];
+        raw[0] = f32::NAN;
+        let backing = Backing::SharedVec(Arc::new(f32_bytes(&raw)));
+        let mid = len * 4;
+        let clean =
+            Tensor::from_shared(Dtype::F32, vec![len as u32], backing.clone(), mid..mid * 2)
+                .unwrap();
+        let dirty = Tensor::from_shared(Dtype::F32, vec![len as u32], backing, 0..mid).unwrap();
+        assert!(clean.is_f32_finite());
+        assert!(!dirty.is_f32_finite());
+        drop(clean);
+        drop(dirty);
+
+        // Allocate fresh NaN tensors of identical size after dropping valid ones.
+        for _ in 0..32 {
+            let valid =
+                Tensor::try_from_host(Dtype::F32, vec![len as u32], f32_bytes(&vec![2.0; len]))
+                    .unwrap();
+            assert!(valid.is_f32_finite());
+            drop(valid);
+            let mut vals = vec![2.0f32; len];
+            vals[0] = f32::NAN;
+            let reused =
+                Tensor::try_from_host(Dtype::F32, vec![len as u32], f32_bytes(&vals)).unwrap();
+            assert!(!reused.is_f32_finite());
+        }
     }
 }
