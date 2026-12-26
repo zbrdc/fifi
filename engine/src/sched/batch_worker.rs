@@ -1079,7 +1079,8 @@ fn dispatch_pooled_score<E: ExecutorOps>(
     state
 }
 
-type ScoreWaiter = (Job, QueueTicket, crate::sched::slo::PrefillReserve);
+type QueuedJob = (Job, QueueTicket, crate::sched::slo::PrefillReserve);
+type ScoreWaiter = QueuedJob;
 
 fn cancel_score_waiter(shared: &Shared, (job, ticket, reserve): ScoreWaiter) {
     unregister(shared, &job);
@@ -1413,357 +1414,48 @@ fn work_loop<E: ExecutorOps>(
             };
             allow_decode_turn = more_scores;
         }
-        let now_tick = Instant::now();
-        if slots.is_empty()
-            || capacity_dirty
-            || slots.len() != prev_slots_len
-            || pool.free.len() != prev_pool_free
-            || now_tick.duration_since(last_capacity_sync) >= CAPACITY_REFRESH_INTERVAL
-        {
-            shared.sync_session_capacity(executor.session_capacity_bounds());
-            capacity_dirty = false;
-            last_capacity_sync = now_tick;
-        }
-        prev_pool_free = pool.free.len();
-        prev_slots_len = slots.len();
-        let async_in_flight = !disk_promoting.is_empty()
-            || !disk_wait_queue.is_empty()
-            || !promoted_ready.is_empty()
-            || !coalesce_waiting.is_empty()
-            || !coalesce_ready.is_empty()
-            || !score_waiting.is_empty()
-            || h2d_restoring.is_some();
-        // Pooled sessions that have idled for the trim interval go, even while other streams
-        // run; an idle engine keeps one.
-        pool.trim(
-            Instant::now(),
-            usize::from(slots.is_empty() && !async_in_flight),
-        );
-        // 1. Advance any active incremental copy-stream H2D restore (bounded per-tick slice
-        //    while decode streams are active; full blocking burst when solo so TTFT has zero
-        //    regression).
-        let mut tick_admit_wall = Duration::ZERO;
-        if let Some(h2d) = h2d_restoring.take() {
-            let Some((next_h2d, admit_wall)) = step_h2d_restore_turn(
-                executor,
-                &mut pool,
-                h2d,
-                &mut slots,
-                &mut next_slot_id,
-                prefill_chunk,
-                jobs,
-                shared,
-            ) else {
-                return;
-            };
-            h2d_restoring = next_h2d;
-            tick_admit_wall += admit_wall;
-        }
-        // 2. Poll all active off-thread NVMe promotions (non-blocking) and drain waiting disk
-        //    promotions into available bounded background reader slots.
-        advance_disk_promotes(
-            executor,
-            &mut disk_promoting,
-            &mut disk_wait_queue,
-            &mut promoted_ready,
-            shared,
-        );
-        // Background work (a disk write-behind) advances by one phase-appropriate step per tick
-        // while streams run; with none running the idle wait below drives it at idle pace.
-        if !slots.is_empty() && executor.background_pending() {
-            let phase = if slots.iter().any(|slot| slot.ready) {
-                crate::family::executor::BackgroundPhase::Decode
-            } else {
-                crate::family::executor::BackgroundPhase::Prefill
-            };
-            executor.background_step_phase(phase);
-            capacity_dirty = true;
-            if !executor.background_pending() {
-                sync_prefix_catalog(shared, executor);
-            }
-        }
-        sweep_cancelled_waiters(
-            &mut waiting,
-            &mut coalesce_waiting,
-            &mut coalesce_ready,
-            shared,
-        );
-        reconcile_coalesce_waiters(
-            &slots,
-            &mut coalesce_waiting,
-            &mut coalesce_ready,
-            &shared.ticks,
-        );
-        // If a live SLO config change was staged while jobs were active, build a
-        // consistent snapshot of every live slot and waiting/restoring job and swap in fresh
-        // generation-bound reservations before polling new jobs or enforcing deadlines.
-        if shared.slo.has_pending_config() {
-            let mut queues = SloQueues {
-                slots: &mut slots,
-                waiting: &mut waiting,
-                coalesce_waiting: &mut coalesce_waiting,
-                coalesce_ready: &mut coalesce_ready,
-                h2d_restoring: &mut h2d_restoring,
-                disk_promoting: &mut disk_promoting,
-                disk_wait_queue: &mut disk_wait_queue,
-                promoted_ready: &mut promoted_ready,
-            };
-            reconcile_pending_slo_config(executor, shared, &mut queues);
-        }
-        // Bound queue polling as well as live sessions. A stream of cancelled submissions
-        // must not starve the jobs already decoding.
-        let had_ready_decoders = slots.iter().any(|slot| slot.ready);
-        for _ in 0..QUEUE_CAPACITY {
-            let active_total = slots.len() + usize::from(h2d_restoring.is_some());
-            if active_total >= max_seqs {
-                break;
-            }
-            // While decoders are active and an incremental copy-stream H2D restore is already in
-            // flight, wait for it to finish before admitting another GPU session instead of
-            // falling back to blocking synchronous restore_prefix on the decode thread.
-            if had_ready_decoders && h2d_restoring.is_some() {
-                break;
-            }
-            // Priority order:
-            //   1. A promoted-from-disk job ready to enter H2D/admit (when H2D slot is free).
-            //   2. A woken coalesced follower ready to restore its leader's saved prefix (or
-            //      re-admit after leader fallback).
-            //   3. A capacity-deferred waiting job.
-            //   4. A fresh incoming job from `jobs`.
-            let defer_decode_for_score = !score_waiting.is_empty() && !allow_decode_turn;
-            let mut admit_queues = AdmissionQueues {
-                promoted_ready: &mut promoted_ready,
-                coalesce_ready: &mut coalesce_ready,
-                waiting: &mut waiting,
-                slots: &slots,
-                disk_promoting: &disk_promoting,
-                disk_wait_queue: &disk_wait_queue,
-                coalesce_waiting: &coalesce_waiting,
-                score_waiting: &score_waiting,
-                h2d_restoring: &h2d_restoring,
-                active_total,
-                defer_decode_for_score,
-                capacity_dirty: &mut capacity_dirty,
-            };
-            let dequeued = match select_next_admission_item(
-                executor,
-                &mut pool,
-                jobs,
-                &mut admit_queues,
-                shared,
-            ) {
-                DequeueOutcome::Item(item) => item,
-                DequeueOutcome::Break => break,
-                DequeueOutcome::Continue => continue,
-                DequeueOutcome::Shutdown => return,
-            };
-            let DequeuedJob {
-                mut job,
-                mut ticket,
-                mut reserve,
-                fresh,
-                already_promoted,
-                was_waiting,
-                from_coalesce,
-                coalesce_fallback,
-            } = dequeued;
-            if shared.stop.load(Ordering::SeqCst) || job.generation.cancel.load(Ordering::SeqCst) {
-                if !fresh {
-                    unregister(shared, &job);
-                }
-                cancel_unstarted(job);
-                drop(ticket);
-                drop(reserve);
-                continue;
-            }
-            // A score takes no decode slot. It runs immediately on an idle pool or waits for
-            // the live slots to drain; a refusal is still made before any session is touched.
-            if let Some(score) = job.score.take() {
-                let mut score_ctx = ScoreDispatchContext {
-                    slots_empty: slots.is_empty(),
-                    h2d_active: h2d_restoring.is_some(),
-                    fresh,
-                    score_waiting: &mut score_waiting,
-                    jobs,
-                    shared,
-                };
-                if !handle_dequeued_score_job(
-                    executor,
-                    &mut pool,
-                    (job, ticket, reserve),
-                    score,
-                    &mut score_ctx,
-                ) {
-                    return;
-                }
-                continue;
-            }
-            let screen_ctx = ScreenContext {
-                fresh,
-                active_total,
-                score_waiting: &score_waiting,
-                waiting: &mut waiting,
-                allow_decode_turn,
-                shared,
-            };
-            let Some((j, t, r)) = screen_dequeued_job(executor, (job, ticket, reserve), screen_ctx)
-            else {
-                continue;
-            };
-            job = j;
-            ticket = t;
-            reserve = r;
-            allow_decode_turn = false;
-            let coalesce_cfg = shared.coalesce_config();
-            if coalesce_cfg.enabled
-                && !already_promoted
-                && !(from_coalesce && !coalesce_fallback)
-                && let Some(tip) = job.prefix_boundary
-            {
-                match try_coalesce_follower(
-                    executor,
-                    &mut slots,
-                    &mut coalesce_waiting,
-                    tip,
-                    (job, ticket, reserve),
-                    coalesce_cfg,
-                ) {
-                    None => continue,
-                    Some((j, t, r)) => {
-                        job = j;
-                        ticket = t;
-                        reserve = r;
-                    }
-                }
-            }
-            // Offload NVMe read + SHA-256 verification onto the bounded background reader pool
-            // before touching GPU sessions or blocking active decode ticks.
-            if !already_promoted && job.prefix_boundary.is_some() {
-                executor.set_tenant_scope(job.tenant_scope.as_deref());
-                match executor.start_async_disk_promote(
-                    &job.prompt,
-                    job.prefix_boundary,
-                    Arc::clone(&job.generation.cancel),
-                ) {
-                    crate::family::executor::AsyncDiskPromoteStart::Started(promote_id) => {
-                        disk_promoting.push(DiskPromoting {
-                            promote_id,
-                            job,
-                            ticket,
-                            reserve,
-                        });
-                        continue;
-                    }
-                    crate::family::executor::AsyncDiskPromoteStart::Busy => {
-                        disk_wait_queue.push_back(DiskPromoting {
-                            promote_id: 0,
-                            job,
-                            ticket,
-                            reserve,
-                        });
-                        continue;
-                    }
-                    crate::family::executor::AsyncDiskPromoteStart::NotNeeded => {}
-                }
-            }
-            // The qualification fault fails this job before any executor call, the way a window's
-            // device error fails the worker.
-            if let Some(error) = injected_fault() {
-                job.generation.cancel.store(true, Ordering::SeqCst);
-                send_terminal(&job.events, JobEvent::Error(copy_error(&error)));
-                job_failed(&job.span, "fault");
-                drop(ticket);
-                drop(reserve);
-                native_failed(shared, jobs, &error);
-                return;
-            }
-            // Keep portable handles registered even if session allocation or restore panics.
-            let events = job.events.clone();
-            let span = job.span.clone();
-            let cancel = Arc::clone(&job.generation.cancel);
-            let prompt_len = prompt_tokens(&job.prompt);
-            let allow_async_h2d = h2d_restoring.is_none();
-            let admit_t0 = Instant::now();
-            match admit(
-                executor,
-                &mut pool,
-                job,
-                prefill_chunk,
-                shared,
-                allow_async_h2d,
-            ) {
-                Ok(BuiltSlot::Ready(mut slot)) => {
-                    tick_admit_wall += admit_t0.elapsed();
-                    shared.admission.record_admitted();
-                    drop(ticket);
-                    reserve.reconcile_after_restore(slot.job.prompt.len(), slot.cursor);
-                    slot.reserve = reserve;
-                    if from_coalesce && !coalesce_fallback && slot.cursor > 0 {
-                        TickCounters::add(&shared.ticks.coalesced_followers, 1);
-                        TickCounters::add(&shared.ticks.coalesced_tokens_saved, slot.cursor as u64);
-                    }
-                    slot.slot_id = next_slot_id;
-                    next_slot_id = next_slot_id.wrapping_add(1);
-                    slots.push(slot);
-                }
-                Ok(BuiltSlot::AsyncH2d {
-                    slot,
-                    restored,
-                    restore_started,
-                }) => {
-                    let mut ctx = AsyncH2dContext {
-                        slots: &mut slots,
-                        h2d_restoring: &mut h2d_restoring,
-                        next_slot_id: &mut next_slot_id,
-                        tick_admit_wall: &mut tick_admit_wall,
-                        prefill_chunk,
-                        had_ready_decoders,
-                        shared,
-                    };
-                    let pending = AsyncH2dPending {
-                        slot,
-                        ticket,
-                        reserve,
-                        restored,
-                        restore_started,
-                        admit_t0,
-                        from_coalesce: from_coalesce && !coalesce_fallback,
-                        events,
-                        span,
-                    };
-                    match handle_admit_async_h2d(executor, &mut ctx, pending) {
-                        AdmitOutcome::Continue => {}
-                        AdmitOutcome::Break => break,
-                        AdmitOutcome::NativeFailed(error) => {
-                            native_failed(shared, jobs, &error);
-                            return;
-                        }
-                    }
-                }
-                Err((error, job_back)) => {
-                    let active_now = slots.len() + usize::from(h2d_restoring.is_some());
-                    let failure = AdmitFailure {
-                        error,
-                        job_back,
-                        ticket,
-                        reserve,
-                        active_now,
-                        was_waiting,
-                        events,
-                        span,
-                        cancel,
-                        prompt_len,
-                    };
-                    match handle_admit_error(shared, &mut waiting, failure) {
-                        AdmitOutcome::Continue => {}
-                        AdmitOutcome::Break => break,
-                        AdmitOutcome::NativeFailed(error) => {
-                            native_failed(shared, jobs, &error);
-                            return;
-                        }
-                    }
-                }
-            }
+        let mut housekeeping = TickHousekeeping {
+            slots: &mut slots,
+            waiting: &mut waiting,
+            coalesce_waiting: &mut coalesce_waiting,
+            coalesce_ready: &mut coalesce_ready,
+            disk_promoting: &mut disk_promoting,
+            disk_wait_queue: &mut disk_wait_queue,
+            promoted_ready: &mut promoted_ready,
+            score_waiting: &score_waiting,
+            h2d_restoring: &mut h2d_restoring,
+            next_slot_id: &mut next_slot_id,
+            capacity_dirty: &mut capacity_dirty,
+            last_capacity_sync: &mut last_capacity_sync,
+            prev_pool_free: &mut prev_pool_free,
+            prev_slots_len: &mut prev_slots_len,
+            capacity_refresh_interval: CAPACITY_REFRESH_INTERVAL,
+            prefill_chunk,
+        };
+        let Some(mut tick_admit_wall) =
+            run_tick_housekeeping(executor, &mut pool, &mut housekeeping, jobs, shared)
+        else {
+            return;
+        };
+        let mut admit_loop = AdmissionLoopState {
+            slots: &mut slots,
+            waiting: &mut waiting,
+            coalesce_waiting: &mut coalesce_waiting,
+            coalesce_ready: &mut coalesce_ready,
+            disk_promoting: &mut disk_promoting,
+            disk_wait_queue: &mut disk_wait_queue,
+            promoted_ready: &mut promoted_ready,
+            score_waiting: &mut score_waiting,
+            h2d_restoring: &mut h2d_restoring,
+            next_slot_id: &mut next_slot_id,
+            tick_admit_wall: &mut tick_admit_wall,
+            allow_decode_turn: &mut allow_decode_turn,
+            capacity_dirty: &mut capacity_dirty,
+            prefill_chunk,
+            max_seqs,
+        };
+        if !run_admission_loop(executor, &mut pool, &mut admit_loop, jobs, shared) {
+            return;
         }
         if shared.stop.load(Ordering::SeqCst) {
             break;
@@ -1774,18 +1466,7 @@ fn work_loop<E: ExecutorOps>(
             continue;
         }
         let mut tick = TickTimer::new(&shared.ticks);
-        // A decode row advances one sequence. A prefill row feeds one prompt token.
-        // Reserve the ready rows first, then share the remaining rows among cold slots.
-        // One row per live slot is the minimum that guarantees progress in both phases.
-        let mut prompt_slots = 0;
-        for slot in &mut slots {
-            let was_ready = slot.ready;
-            slot.ready |= slot.can_start_decode();
-            if slot.ready && !was_ready {
-                slot.reserve.mark_decoding();
-            }
-            prompt_slots += usize::from(!slot.ready);
-        }
+        let prompt_slots = promote_ready_slots(&mut slots);
         // One decode row per ready slot: the budget counts every non-prefilling
         // slot as exactly one decode row this tick, so decode_rows is the number
         // of ready slots, never a per-slot row count a family could raise.
@@ -1870,17 +1551,7 @@ fn work_loop<E: ExecutorOps>(
         if shared.stop.load(Ordering::SeqCst) {
             break;
         }
-        // A prompt that finished this tick can join the same window if a row remains.
-        for slot in &mut slots {
-            if prompt_rows == 0 {
-                break;
-            }
-            if !slot.ready && slot.can_start_decode() {
-                slot.ready = true;
-                slot.reserve.mark_decoding();
-                prompt_rows -= 1;
-            }
-        }
+        join_finished_prefills(&mut slots, prompt_rows);
         if let Err(error) = run_decode_window_phase(
             executor,
             &mut pool,
@@ -3055,8 +2726,8 @@ fn has_async_work<S>(queues: &AdmissionQueues<'_, S>) -> bool {
 fn idle_poll_timeout<E: ExecutorOps>(
     executor: &E,
     idle_trim: Option<Duration>,
+    background: bool,
 ) -> Option<Duration> {
-    let background = executor.background_pending();
     let base_wait = match (idle_trim, background) {
         (Some(trim), true) => Some(trim.min(super::BACKGROUND_POLL)),
         (Some(trim), false) => Some(trim),
@@ -3084,8 +2755,10 @@ fn wait_for_idle_message<E: ExecutorOps>(
     shared: &Shared,
 ) -> IdleRecv {
     shared.set_state(EngineState::Ready);
+    // An executor with background work (a disk write-behind) wakes between jobs to advance it,
+    // as in the single-session worker.
     let background = executor.background_pending();
-    let Some(wait) = idle_poll_timeout(executor, pool.idle_trim) else {
+    let Some(wait) = idle_poll_timeout(executor, pool.idle_trim, background) else {
         return IdleRecv::Message(jobs.recv().ok());
     };
     match jobs.recv_timeout(wait) {
@@ -3227,9 +2900,9 @@ struct ScreenContext<'a> {
 
 fn screen_dequeued_job<E: ExecutorOps>(
     executor: &E,
-    incoming: ScoreWaiter,
+    incoming: QueuedJob,
     ctx: ScreenContext<'_>,
-) -> Option<ScoreWaiter> {
+) -> Option<QueuedJob> {
     let ScreenContext {
         fresh,
         active_total,
@@ -3291,6 +2964,8 @@ fn screen_dequeued_job<E: ExecutorOps>(
         drop(reserve);
         return None;
     }
+    // Every job the worker takes past the queue deadline reports one start, so a job's span reads
+    // queued, started, then its outcome. `JobEvent::Started` only fires for the fresh wake job.
     {
         let _guard = job.span.enter();
         tracing::info!(target: crate::sched::worker::JOB_TARGET, "job started");
@@ -3387,6 +3062,8 @@ fn run_prefill_pass<E: ExecutorOps>(
                     );
                 }
             }
+            // A denied call can already have fed rows. Charge its grant and retry on a later tick.
+            // Successful short pieces return unused rows immediately.
             *ctx.prompt_rows = ctx.prompt_rows.saturating_sub(if result.is_ok() {
                 slots[index].cursor - cursor
             } else {
@@ -3507,6 +3184,7 @@ fn run_decode_window_phase<E: ExecutorOps>(
             return Ok(());
         }
     };
+    // Even a row-scoped native failure poisons the window before any token is published.
     if let Some(pos) = batches
         .iter()
         .position(|row| matches!(row, Err(EngError::Backend { .. })))
@@ -3519,6 +3197,7 @@ fn run_decode_window_phase<E: ExecutorOps>(
     if !emitted {
         return Ok(());
     }
+    // Complete deferred work once per emitted window, before dropping finished rows.
     let called = Instant::now();
     let emitted_result = executor.after_emit();
     tick.executor_call(called);
@@ -3533,6 +3212,480 @@ fn run_decode_window_phase<E: ExecutorOps>(
         .extract_if(.., |slot| slot.slow || slot.finished)
         .collect();
     retire_finished_slots(executor, pool, done, dormant_snapshot, shared)
+}
+
+enum ProcessOutcome {
+    Continue,
+    Break,
+    Return,
+    NativeFailed(EngError),
+}
+
+struct TickHousekeeping<'a, S> {
+    slots: &'a mut Vec<Slot<S>>,
+    waiting: &'a mut VecDeque<Waiting>,
+    coalesce_waiting: &'a mut Vec<CoalesceWaiting>,
+    coalesce_ready: &'a mut VecDeque<CoalesceReady>,
+    disk_promoting: &'a mut Vec<DiskPromoting>,
+    disk_wait_queue: &'a mut VecDeque<DiskPromoting>,
+    promoted_ready: &'a mut VecDeque<DiskPromoting>,
+    score_waiting: &'a VecDeque<ScoreWaiter>,
+    h2d_restoring: &'a mut Option<H2dRestoring<S>>,
+    next_slot_id: &'a mut u64,
+    capacity_dirty: &'a mut bool,
+    last_capacity_sync: &'a mut Instant,
+    prev_pool_free: &'a mut usize,
+    prev_slots_len: &'a mut usize,
+    capacity_refresh_interval: Duration,
+    prefill_chunk: usize,
+}
+
+fn run_tick_housekeeping<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    state: &mut TickHousekeeping<'_, E::Session>,
+    jobs: &Receiver<Message>,
+    shared: &Shared,
+) -> Option<Duration> {
+    let now_tick = Instant::now();
+    if state.slots.is_empty()
+        || *state.capacity_dirty
+        || state.slots.len() != *state.prev_slots_len
+        || pool.free.len() != *state.prev_pool_free
+        || now_tick.duration_since(*state.last_capacity_sync) >= state.capacity_refresh_interval
+    {
+        shared.sync_session_capacity(executor.session_capacity_bounds());
+        *state.capacity_dirty = false;
+        *state.last_capacity_sync = now_tick;
+    }
+    *state.prev_pool_free = pool.free.len();
+    *state.prev_slots_len = state.slots.len();
+    let async_in_flight = !state.disk_promoting.is_empty()
+        || !state.disk_wait_queue.is_empty()
+        || !state.promoted_ready.is_empty()
+        || !state.coalesce_waiting.is_empty()
+        || !state.coalesce_ready.is_empty()
+        || !state.score_waiting.is_empty()
+        || state.h2d_restoring.is_some();
+    // Pooled sessions that have idled for the trim interval go, even while other streams run;
+    // an idle engine keeps one.
+    pool.trim(
+        Instant::now(),
+        usize::from(state.slots.is_empty() && !async_in_flight),
+    );
+    let mut tick_admit_wall = Duration::ZERO;
+    if let Some(h2d) = state.h2d_restoring.take() {
+        let Some((next_h2d, admit_wall)) = step_h2d_restore_turn(
+            executor,
+            pool,
+            h2d,
+            state.slots,
+            state.next_slot_id,
+            state.prefill_chunk,
+            jobs,
+            shared,
+        ) else {
+            return None;
+        };
+        *state.h2d_restoring = next_h2d;
+        tick_admit_wall += admit_wall;
+    }
+    advance_disk_promotes(
+        executor,
+        state.disk_promoting,
+        state.disk_wait_queue,
+        state.promoted_ready,
+        shared,
+    );
+    if !state.slots.is_empty() && executor.background_pending() {
+        let phase = if state.slots.iter().any(|slot| slot.ready) {
+            crate::family::executor::BackgroundPhase::Decode
+        } else {
+            crate::family::executor::BackgroundPhase::Prefill
+        };
+        executor.background_step_phase(phase);
+        *state.capacity_dirty = true;
+        if !executor.background_pending() {
+            sync_prefix_catalog(shared, executor);
+        }
+    }
+    sweep_cancelled_waiters(
+        state.waiting,
+        state.coalesce_waiting,
+        state.coalesce_ready,
+        shared,
+    );
+    reconcile_coalesce_waiters(
+        state.slots,
+        state.coalesce_waiting,
+        state.coalesce_ready,
+        &shared.ticks,
+    );
+    if shared.slo.has_pending_config() {
+        let mut queues = SloQueues {
+            slots: state.slots,
+            waiting: state.waiting,
+            coalesce_waiting: state.coalesce_waiting,
+            coalesce_ready: state.coalesce_ready,
+            h2d_restoring: state.h2d_restoring,
+            disk_promoting: state.disk_promoting,
+            disk_wait_queue: state.disk_wait_queue,
+            promoted_ready: state.promoted_ready,
+        };
+        reconcile_pending_slo_config(executor, shared, &mut queues);
+    }
+    Some(tick_admit_wall)
+}
+
+struct AdmitStepContext<'a, S> {
+    slots: &'a mut Vec<Slot<S>>,
+    waiting: &'a mut VecDeque<Waiting>,
+    coalesce_waiting: &'a mut Vec<CoalesceWaiting>,
+    disk_promoting: &'a mut Vec<DiskPromoting>,
+    disk_wait_queue: &'a mut VecDeque<DiskPromoting>,
+    score_waiting: &'a mut VecDeque<ScoreWaiter>,
+    h2d_restoring: &'a mut Option<H2dRestoring<S>>,
+    next_slot_id: &'a mut u64,
+    tick_admit_wall: &'a mut Duration,
+    allow_decode_turn: &'a mut bool,
+    active_total: usize,
+    prefill_chunk: usize,
+    had_ready_decoders: bool,
+}
+
+fn process_dequeued_job<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    dequeued: DequeuedJob,
+    ctx: &mut AdmitStepContext<'_, E::Session>,
+    jobs: &Receiver<Message>,
+    shared: &Shared,
+) -> ProcessOutcome {
+    let DequeuedJob {
+        mut job,
+        mut ticket,
+        mut reserve,
+        fresh,
+        already_promoted,
+        was_waiting,
+        from_coalesce,
+        coalesce_fallback,
+    } = dequeued;
+    if shared.stop.load(Ordering::SeqCst) || job.generation.cancel.load(Ordering::SeqCst) {
+        if !fresh {
+            unregister(shared, &job);
+        }
+        cancel_unstarted(job);
+        drop(ticket);
+        drop(reserve);
+        return ProcessOutcome::Continue;
+    }
+    if let Some(score) = job.score.take() {
+        let mut score_ctx = ScoreDispatchContext {
+            slots_empty: ctx.slots.is_empty(),
+            h2d_active: ctx.h2d_restoring.is_some(),
+            fresh,
+            score_waiting: ctx.score_waiting,
+            jobs,
+            shared,
+        };
+        if !handle_dequeued_score_job(
+            executor,
+            pool,
+            (job, ticket, reserve),
+            score,
+            &mut score_ctx,
+        ) {
+            return ProcessOutcome::Return;
+        }
+        return ProcessOutcome::Continue;
+    }
+    let screen_ctx = ScreenContext {
+        fresh,
+        active_total: ctx.active_total,
+        score_waiting: ctx.score_waiting,
+        waiting: ctx.waiting,
+        allow_decode_turn: *ctx.allow_decode_turn,
+        shared,
+    };
+    let Some((j, t, r)) = screen_dequeued_job(executor, (job, ticket, reserve), screen_ctx) else {
+        return ProcessOutcome::Continue;
+    };
+    job = j;
+    ticket = t;
+    reserve = r;
+    *ctx.allow_decode_turn = false;
+    let coalesce_cfg = shared.coalesce_config();
+    if coalesce_cfg.enabled
+        && !already_promoted
+        && !(from_coalesce && !coalesce_fallback)
+        && let Some(tip) = job.prefix_boundary
+    {
+        match try_coalesce_follower(
+            executor,
+            ctx.slots,
+            ctx.coalesce_waiting,
+            tip,
+            (job, ticket, reserve),
+            coalesce_cfg,
+        ) {
+            None => return ProcessOutcome::Continue,
+            Some((j, t, r)) => {
+                job = j;
+                ticket = t;
+                reserve = r;
+            }
+        }
+    }
+    if !already_promoted && job.prefix_boundary.is_some() {
+        executor.set_tenant_scope(job.tenant_scope.as_deref());
+        match executor.start_async_disk_promote(
+            &job.prompt,
+            job.prefix_boundary,
+            Arc::clone(&job.generation.cancel),
+        ) {
+            crate::family::executor::AsyncDiskPromoteStart::Started(promote_id) => {
+                ctx.disk_promoting.push(DiskPromoting {
+                    promote_id,
+                    job,
+                    ticket,
+                    reserve,
+                });
+                return ProcessOutcome::Continue;
+            }
+            crate::family::executor::AsyncDiskPromoteStart::Busy => {
+                ctx.disk_wait_queue.push_back(DiskPromoting {
+                    promote_id: 0,
+                    job,
+                    ticket,
+                    reserve,
+                });
+                return ProcessOutcome::Continue;
+            }
+            crate::family::executor::AsyncDiskPromoteStart::NotNeeded => {}
+        }
+    }
+    match admit_prepared_job(
+        executor,
+        pool,
+        (job, ticket, reserve),
+        ctx,
+        was_waiting,
+        from_coalesce && !coalesce_fallback,
+        shared,
+    ) {
+        AdmitOutcome::Continue => ProcessOutcome::Continue,
+        AdmitOutcome::Break => ProcessOutcome::Break,
+        AdmitOutcome::NativeFailed(error) => ProcessOutcome::NativeFailed(error),
+    }
+}
+
+fn admit_prepared_job<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    incoming: QueuedJob,
+    ctx: &mut AdmitStepContext<'_, E::Session>,
+    was_waiting: bool,
+    record_coalesce: bool,
+    shared: &Shared,
+) -> AdmitOutcome {
+    let (job, ticket, mut reserve) = incoming;
+    // The qualification fault fails this job before any executor call, the way a window's device
+    // error fails the worker.
+    if let Some(error) = injected_fault() {
+        job.generation.cancel.store(true, Ordering::SeqCst);
+        send_terminal(&job.events, JobEvent::Error(copy_error(&error)));
+        job_failed(&job.span, "fault");
+        drop(ticket);
+        drop(reserve);
+        return AdmitOutcome::NativeFailed(error);
+    }
+    let events = job.events.clone();
+    let span = job.span.clone();
+    let cancel = Arc::clone(&job.generation.cancel);
+    let prompt_len = prompt_tokens(&job.prompt);
+    let allow_async_h2d = ctx.h2d_restoring.is_none();
+    let admit_t0 = Instant::now();
+    match admit(
+        executor,
+        pool,
+        job,
+        ctx.prefill_chunk,
+        shared,
+        allow_async_h2d,
+    ) {
+        Ok(BuiltSlot::Ready(mut slot)) => {
+            *ctx.tick_admit_wall += admit_t0.elapsed();
+            shared.admission.record_admitted();
+            drop(ticket);
+            reserve.reconcile_after_restore(slot.job.prompt.len(), slot.cursor);
+            slot.reserve = reserve;
+            if record_coalesce && slot.cursor > 0 {
+                TickCounters::add(&shared.ticks.coalesced_followers, 1);
+                TickCounters::add(&shared.ticks.coalesced_tokens_saved, slot.cursor as u64);
+            }
+            slot.slot_id = *ctx.next_slot_id;
+            *ctx.next_slot_id = ctx.next_slot_id.wrapping_add(1);
+            ctx.slots.push(slot);
+            AdmitOutcome::Continue
+        }
+        Ok(BuiltSlot::AsyncH2d {
+            slot,
+            restored,
+            restore_started,
+        }) => {
+            let mut h2d_ctx = AsyncH2dContext {
+                slots: ctx.slots,
+                h2d_restoring: ctx.h2d_restoring,
+                next_slot_id: ctx.next_slot_id,
+                tick_admit_wall: ctx.tick_admit_wall,
+                prefill_chunk: ctx.prefill_chunk,
+                had_ready_decoders: ctx.had_ready_decoders,
+                shared,
+            };
+            let pending = AsyncH2dPending {
+                slot,
+                ticket,
+                reserve,
+                restored,
+                restore_started,
+                admit_t0,
+                from_coalesce: record_coalesce,
+                events,
+                span,
+            };
+            handle_admit_async_h2d(executor, &mut h2d_ctx, pending)
+        }
+        Err((error, job_back)) => {
+            let active_now = ctx.slots.len() + usize::from(ctx.h2d_restoring.is_some());
+            let failure = AdmitFailure {
+                error,
+                job_back,
+                ticket,
+                reserve,
+                active_now,
+                was_waiting,
+                events,
+                span,
+                cancel,
+                prompt_len,
+            };
+            handle_admit_error(shared, ctx.waiting, failure)
+        }
+    }
+}
+
+// A decode row advances one sequence. A prefill row feeds one prompt token.
+// Reserve the ready rows first, then share the remaining rows among cold slots.
+fn promote_ready_slots<S>(slots: &mut [Slot<S>]) -> usize {
+    let mut prompt_slots = 0;
+    for slot in slots {
+        let was_ready = slot.ready;
+        slot.ready |= slot.can_start_decode();
+        if slot.ready && !was_ready {
+            slot.reserve.mark_decoding();
+        }
+        prompt_slots += usize::from(!slot.ready);
+    }
+    prompt_slots
+}
+
+// A prompt that finished this tick can join the same window if a row remains.
+fn join_finished_prefills<S>(slots: &mut [Slot<S>], mut prompt_rows: usize) {
+    for slot in slots {
+        if prompt_rows == 0 {
+            break;
+        }
+        if !slot.ready && slot.can_start_decode() {
+            slot.ready = true;
+            slot.reserve.mark_decoding();
+            prompt_rows -= 1;
+        }
+    }
+}
+
+struct AdmissionLoopState<'a, S> {
+    slots: &'a mut Vec<Slot<S>>,
+    waiting: &'a mut VecDeque<Waiting>,
+    coalesce_waiting: &'a mut Vec<CoalesceWaiting>,
+    coalesce_ready: &'a mut VecDeque<CoalesceReady>,
+    disk_promoting: &'a mut Vec<DiskPromoting>,
+    disk_wait_queue: &'a mut VecDeque<DiskPromoting>,
+    promoted_ready: &'a mut VecDeque<DiskPromoting>,
+    score_waiting: &'a mut VecDeque<ScoreWaiter>,
+    h2d_restoring: &'a mut Option<H2dRestoring<S>>,
+    next_slot_id: &'a mut u64,
+    tick_admit_wall: &'a mut Duration,
+    allow_decode_turn: &'a mut bool,
+    capacity_dirty: &'a mut bool,
+    prefill_chunk: usize,
+    max_seqs: usize,
+}
+
+// Returns `false` when the worker must return immediately (shutdown or native failure).
+fn run_admission_loop<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    state: &mut AdmissionLoopState<'_, E::Session>,
+    jobs: &Receiver<Message>,
+    shared: &Shared,
+) -> bool {
+    // Bound queue polling as well as live sessions. A stream of cancelled submissions
+    // must not starve the jobs already decoding.
+    let had_ready_decoders = state.slots.iter().any(|slot| slot.ready);
+    for _ in 0..QUEUE_CAPACITY {
+        let active_total = state.slots.len() + usize::from(state.h2d_restoring.is_some());
+        if active_total >= state.max_seqs || (had_ready_decoders && state.h2d_restoring.is_some()) {
+            break;
+        }
+        let defer_decode_for_score = !state.score_waiting.is_empty() && !*state.allow_decode_turn;
+        let mut admit_queues = AdmissionQueues {
+            promoted_ready: state.promoted_ready,
+            coalesce_ready: state.coalesce_ready,
+            waiting: state.waiting,
+            slots: state.slots,
+            disk_promoting: state.disk_promoting,
+            disk_wait_queue: state.disk_wait_queue,
+            coalesce_waiting: state.coalesce_waiting,
+            score_waiting: state.score_waiting,
+            h2d_restoring: state.h2d_restoring,
+            active_total,
+            defer_decode_for_score,
+            capacity_dirty: state.capacity_dirty,
+        };
+        let dequeued =
+            match select_next_admission_item(executor, pool, jobs, &mut admit_queues, shared) {
+                DequeueOutcome::Item(item) => item,
+                DequeueOutcome::Break => break,
+                DequeueOutcome::Continue => continue,
+                DequeueOutcome::Shutdown => return false,
+            };
+        let mut admit_step = AdmitStepContext {
+            slots: state.slots,
+            waiting: state.waiting,
+            coalesce_waiting: state.coalesce_waiting,
+            disk_promoting: state.disk_promoting,
+            disk_wait_queue: state.disk_wait_queue,
+            score_waiting: state.score_waiting,
+            h2d_restoring: state.h2d_restoring,
+            next_slot_id: state.next_slot_id,
+            tick_admit_wall: state.tick_admit_wall,
+            allow_decode_turn: state.allow_decode_turn,
+            active_total,
+            prefill_chunk: state.prefill_chunk,
+            had_ready_decoders,
+        };
+        match process_dequeued_job(executor, pool, dequeued, &mut admit_step, jobs, shared) {
+            ProcessOutcome::Continue => {}
+            ProcessOutcome::Break => break,
+            ProcessOutcome::Return => return false,
+            ProcessOutcome::NativeFailed(error) => {
+                native_failed(shared, jobs, &error);
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
