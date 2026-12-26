@@ -6167,67 +6167,154 @@ fn abort_job_by_id(
     }
 }
 
-fn writer_loop(shared: &Arc<Shared>, commands: &Receiver<Command>, events: &Sender<WriteEvent>) {
-    let mut current: Option<Current> = None;
-    let mut pending_commits: Vec<Current> = Vec::new();
-    let mut finisher: Option<FinishPool> = None;
-    let mut verify_pool: Option<disk_store::WriteVerifyPool> = None;
-    let mut verify_pool_failed = false;
-    loop {
-        if pending_commits.len() >= GROUP_COMMIT_MAX_ENTRIES {
-            flush_pending_commits(shared, events, &mut pending_commits, &mut finisher);
+enum RecvStep {
+    Cmd(Command),
+    Retry,
+    Stop,
+}
+
+#[derive(Default)]
+struct WriterCtx {
+    current: Option<Current>,
+    pending_commits: Vec<Current>,
+    finisher: Option<FinishPool>,
+    verify_pool: Option<disk_store::WriteVerifyPool>,
+    verify_pool_failed: bool,
+}
+
+impl WriterCtx {
+    fn poll_awaiting_finisher(&mut self, shared: &Arc<Shared>, events: &Sender<WriteEvent>) {
+        sweep_aborted(
+            shared,
+            &mut self.current,
+            &mut self.pending_commits,
+            &mut self.finisher,
+        );
+        if let Some(job) = self.current.as_mut()
+            && job.submitted_to_finisher
+            && let Some(pool) = self.finisher.as_mut()
+            && let Err(reason) = pool.poll_ready(
+                &mut job.installed,
+                &mut job.newly_pinned,
+                &mut job.written_bytes,
+            )
+        {
+            let job = self.current.take().expect("current job exists");
+            let id = job.id;
+            release(shared, job, &mut self.finisher);
+            let _ = events.send(WriteEvent::Failed { id, reason });
         }
-        let command = if pending_commits.is_empty() {
-            let awaiting_finisher = current.as_ref().is_some_and(|j| j.submitted_to_finisher)
-                && finisher.as_ref().is_some_and(|p| p.in_flight > 0);
-            if awaiting_finisher {
-                match commands.recv_timeout(Duration::from_millis(5)) {
-                    Ok(cmd) => cmd,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        sweep_aborted(shared, &mut current, &mut pending_commits, &mut finisher);
-                        if let Some(job) = current.as_mut()
-                            && job.submitted_to_finisher
-                            && let Some(pool) = finisher.as_mut()
-                            && let Err(reason) = pool.poll_ready(
-                                &mut job.installed,
-                                &mut job.newly_pinned,
-                                &mut job.written_bytes,
-                            )
-                        {
-                            let job = current.take().expect("current job exists");
-                            let id = job.id;
-                            release(shared, job, &mut finisher);
-                            let _ = events.send(WriteEvent::Failed { id, reason });
-                        }
-                        continue;
-                    }
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            } else {
-                match commands.recv() {
-                    Ok(cmd) => cmd,
-                    Err(_) => break,
-                }
-            }
-        } else {
-            match commands.try_recv() {
-                Ok(cmd) => cmd,
+    }
+
+    fn next_command(
+        &mut self,
+        shared: &Arc<Shared>,
+        commands: &Receiver<Command>,
+        events: &Sender<WriteEvent>,
+    ) -> RecvStep {
+        if !self.pending_commits.is_empty() {
+            return match commands.try_recv() {
+                Ok(cmd) => RecvStep::Cmd(cmd),
                 Err(mpsc::TryRecvError::Empty) => {
-                    flush_pending_commits(shared, events, &mut pending_commits, &mut finisher);
-                    continue;
+                    flush_pending_commits(
+                        shared,
+                        events,
+                        &mut self.pending_commits,
+                        &mut self.finisher,
+                    );
+                    RecvStep::Retry
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    flush_pending_commits(shared, events, &mut pending_commits, &mut finisher);
-                    break;
+                    flush_pending_commits(
+                        shared,
+                        events,
+                        &mut self.pending_commits,
+                        &mut self.finisher,
+                    );
+                    RecvStep::Stop
                 }
+            };
+        }
+        let awaiting_finisher = self
+            .current
+            .as_ref()
+            .is_some_and(|j| j.submitted_to_finisher)
+            && self.finisher.as_ref().is_some_and(|p| p.in_flight > 0);
+        if awaiting_finisher {
+            return match commands.recv_timeout(Duration::from_millis(5)) {
+                Ok(cmd) => RecvStep::Cmd(cmd),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.poll_awaiting_finisher(shared, events);
+                    RecvStep::Retry
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => RecvStep::Stop,
+            };
+        }
+        commands.recv().map_or(RecvStep::Stop, RecvStep::Cmd)
+    }
+
+    fn feed_job(
+        &mut self,
+        shared: &Arc<Shared>,
+        events: &Sender<WriteEvent>,
+        mut job: Current,
+        chunk: Option<(&Arc<Vec<u8>>, usize, u64)>,
+    ) {
+        let id = job.id;
+        match feed(
+            shared,
+            &mut job,
+            chunk,
+            &mut self.finisher,
+            &mut self.verify_pool,
+            &mut self.verify_pool_failed,
+        ) {
+            Ok(false) => self.current = Some(job),
+            Ok(true) => self.pending_commits.push(job),
+            Err(reason) => {
+                let _ = events.send(WriteEvent::Failed { id, reason });
+                release(shared, job, &mut self.finisher);
             }
+        }
+    }
+
+    fn drain_on_exit(&mut self, shared: &Arc<Shared>, events: &Sender<WriteEvent>) {
+        if !self.pending_commits.is_empty() {
+            flush_pending_commits(
+                shared,
+                events,
+                &mut self.pending_commits,
+                &mut self.finisher,
+            );
+        }
+        if let Some(old) = self.current.take() {
+            release(shared, old, &mut self.finisher);
+        }
+    }
+}
+
+fn writer_loop(shared: &Arc<Shared>, commands: &Receiver<Command>, events: &Sender<WriteEvent>) {
+    let mut ctx = WriterCtx::default();
+    loop {
+        if ctx.pending_commits.len() >= GROUP_COMMIT_MAX_ENTRIES {
+            flush_pending_commits(shared, events, &mut ctx.pending_commits, &mut ctx.finisher);
+        }
+        let command = match ctx.next_command(shared, commands, events) {
+            RecvStep::Cmd(cmd) => cmd,
+            RecvStep::Retry => continue,
+            RecvStep::Stop => break,
         };
         // A cancel recorded in the shared state takes effect before the next command, even when
         // its own command found the queue full.
-        sweep_aborted(shared, &mut current, &mut pending_commits, &mut finisher);
+        sweep_aborted(
+            shared,
+            &mut ctx.current,
+            &mut ctx.pending_commits,
+            &mut ctx.finisher,
+        );
         match command {
             Command::Stop => {
-                flush_pending_commits(shared, events, &mut pending_commits, &mut finisher);
+                flush_pending_commits(shared, events, &mut ctx.pending_commits, &mut ctx.finisher);
                 break;
             }
             Command::Begin {
@@ -6239,11 +6326,11 @@ fn writer_loop(shared: &Arc<Shared>, commands: &Receiver<Command>, events: &Send
                 reused_pinned,
                 reservation,
             } => {
-                if let Some(old) = current.take() {
-                    release(shared, old, &mut finisher);
+                if let Some(old) = ctx.current.take() {
+                    release(shared, old, &mut ctx.finisher);
                 }
                 let object_count = spec.object_bytes.len();
-                let mut job = Current {
+                let job = Current {
                     id,
                     spec: *spec,
                     need,
@@ -6261,29 +6348,15 @@ fn writer_loop(shared: &Arc<Shared>, commands: &Receiver<Command>, events: &Send
                     began: Instant::now(),
                     reservation,
                 };
-                match feed(
-                    shared,
-                    &mut job,
-                    None,
-                    &mut finisher,
-                    &mut verify_pool,
-                    &mut verify_pool_failed,
-                ) {
-                    Ok(false) => current = Some(job),
-                    Ok(true) => pending_commits.push(job),
-                    Err(reason) => {
-                        let _ = events.send(WriteEvent::Failed { id, reason });
-                        release(shared, job, &mut finisher);
-                    }
-                }
+                ctx.feed_job(shared, events, job, None);
             }
             Command::Abort { id } => {
                 abort_job_by_id(
                     shared,
                     id,
-                    &mut current,
-                    &mut pending_commits,
-                    &mut finisher,
+                    &mut ctx.current,
+                    &mut ctx.pending_commits,
+                    &mut ctx.finisher,
                 );
             }
             Command::Data {
@@ -6292,36 +6365,17 @@ fn writer_loop(shared: &Arc<Shared>, commands: &Receiver<Command>, events: &Send
                 len,
                 recycle_gen,
             } => {
-                let Some(mut job) = current.take_if(|job| job.id == id) else {
+                let Some(job) = ctx.current.take_if(|job| job.id == id) else {
                     recycle_write_buf(&shared.write_recycle, recycle_gen, bytes);
                     continue;
                 };
                 let bytes = Arc::new(bytes);
-                match feed(
-                    shared,
-                    &mut job,
-                    Some((&bytes, len, recycle_gen)),
-                    &mut finisher,
-                    &mut verify_pool,
-                    &mut verify_pool_failed,
-                ) {
-                    Ok(false) => current = Some(job),
-                    Ok(true) => pending_commits.push(job),
-                    Err(reason) => {
-                        let _ = events.send(WriteEvent::Failed { id, reason });
-                        release(shared, job, &mut finisher);
-                    }
-                }
+                ctx.feed_job(shared, events, job, Some((&bytes, len, recycle_gen)));
                 recycle_write_arc(&shared.write_recycle, recycle_gen, bytes);
             }
         }
     }
-    if !pending_commits.is_empty() {
-        flush_pending_commits(shared, events, &mut pending_commits, &mut finisher);
-    }
-    if let Some(old) = current.take() {
-        release(shared, old, &mut finisher);
-    }
+    ctx.drain_on_exit(shared, events);
 }
 
 /// Drops any open staging file, drains in-flight object finishes so every completed install is
@@ -8634,12 +8688,14 @@ pub(crate) enum Plan {
 /// build's default. The environment wins over the config, except that `kv_cache.enabled: false`
 /// is not undone by `FIFI_KV_CACHE_DIR` alone (only `FIFI_KV_CACHE=1` does that). A malformed environment value is an
 /// error (a typo must not silently turn the cache off or point it elsewhere).
-pub(crate) fn plan(
-    config: Option<&KvCacheSettings>,
-    env: &KvEnv,
-    default_on: bool,
-    free: impl Fn(&Path) -> Option<u64>,
-) -> Result<Plan, String> {
+struct ParsedKvEnv {
+    switch: Option<bool>,
+    dir: Option<PathBuf>,
+    quota: Option<u64>,
+    host_bytes: Option<u64>,
+}
+
+fn parse_kv_env(env: &KvEnv) -> Result<ParsedKvEnv, String> {
     let switch = match env.switch.as_deref().map(str::trim) {
         None => None,
         Some("0" | "off" | "false") => Some(false),
@@ -8650,12 +8706,12 @@ pub(crate) fn plan(
             ));
         }
     };
-    let env_dir = match env.dir.as_deref() {
+    let dir = match env.dir.as_deref() {
         None => None,
         Some(dir) if Path::new(dir).is_absolute() => Some(PathBuf::from(dir)),
         Some(dir) => return Err(format!("{DIR_ENV} must be an absolute path, got {dir:?}")),
     };
-    let env_quota = match env.quota.as_deref() {
+    let quota = match env.quota.as_deref() {
         None => None,
         Some(text) => match text.trim().parse::<u64>() {
             Ok(quota) if quota >= QUOTA_EXPLICIT_MIN_BYTES => Some(quota),
@@ -8666,48 +8722,80 @@ pub(crate) fn plan(
             }
         },
     };
-    let env_host_bytes = match env.host_bytes.as_deref() {
+    let host_bytes = match env.host_bytes.as_deref() {
         None => None,
-        Some(text) => match text.trim().parse::<u64>() {
-            Ok(bytes) => Some(bytes),
-            Err(_) => {
-                return Err(format!(
-                    "{HOST_BYTES_ENV} must be a byte count, got {text:?}"
-                ));
-            }
-        },
+        Some(text) => text
+            .trim()
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| format!("{HOST_BYTES_ENV} must be a byte count, got {text:?}"))?,
     };
-    let config_enabled = config.and_then(|c| c.enabled);
-    let config_dir = config.and_then(|c| c.dir.clone());
-    let (wanted, origin) = if switch == Some(false) {
-        return Ok(Plan::Off(format!("{SWITCH_ENV} is off")));
-    } else if switch == Some(true) {
-        (true, "environment")
-    } else if config_enabled == Some(false) {
+    Ok(ParsedKvEnv {
+        switch,
+        dir,
+        quota,
+        host_bytes,
+    })
+}
+
+fn select_kv_origin(
+    switch: Option<bool>,
+    config_enabled: Option<bool>,
+    has_env_dir: bool,
+    has_config_dir: bool,
+    default_on: bool,
+) -> Result<&'static str, Plan> {
+    if switch == Some(false) {
+        return Err(Plan::Off(format!("{SWITCH_ENV} is off")));
+    }
+    if switch == Some(true) {
+        return Ok("environment");
+    }
+    if config_enabled == Some(false) {
         // An explicit off in the config wins over a directory named in the environment; only
         // `FIFI_KV_CACHE=1` overrides it.
-        return Ok(Plan::Off("kv_cache.enabled is false".into()));
-    } else if env_dir.is_some() {
-        (true, "environment")
-    } else if config_enabled == Some(true) || config_dir.is_some() {
-        (true, "config")
-    } else if default_on {
-        (true, "default")
-    } else {
-        (false, "")
-    };
-    if !wanted {
-        return Ok(Plan::Off(
-            "not configured: set kv_cache.dir in the engine's family object or FIFI_KV_CACHE_DIR"
-                .into(),
-        ));
+        return Err(Plan::Off("kv_cache.enabled is false".into()));
     }
+    if has_env_dir {
+        return Ok("environment");
+    }
+    if config_enabled == Some(true) || has_config_dir {
+        return Ok("config");
+    }
+    if default_on {
+        return Ok("default");
+    }
+    Err(Plan::Off(
+        "not configured: set kv_cache.dir in the engine's family object or FIFI_KV_CACHE_DIR"
+            .into(),
+    ))
+}
+
+pub(crate) fn plan(
+    config: Option<&KvCacheSettings>,
+    env: &KvEnv,
+    default_on: bool,
+    free: impl Fn(&Path) -> Option<u64>,
+) -> Result<Plan, String> {
+    let parsed = parse_kv_env(env)?;
+    let config_enabled = config.and_then(|c| c.enabled);
+    let config_dir = config.and_then(|c| c.dir.clone());
+    let origin = match select_kv_origin(
+        parsed.switch,
+        config_enabled,
+        parsed.dir.is_some(),
+        config_dir.is_some(),
+        default_on,
+    ) {
+        Ok(origin) => origin,
+        Err(off) => return Ok(off),
+    };
     let wanted = Wanted {
-        dir: env_dir.or(config_dir).or_else(|| {
+        dir: parsed.dir.or(config_dir).or_else(|| {
             default_dir(env.xdg_cache_home.as_deref(), env.home.as_deref())
                 .map(|dir| in_family(dir, env.family_dir))
         }),
-        quota_bytes: env_quota.or(config.and_then(|c| c.quota_bytes)),
+        quota_bytes: parsed.quota.or(config.and_then(|c| c.quota_bytes)),
     };
     match resolve(
         &wanted,
@@ -8718,7 +8806,7 @@ pub(crate) fn plan(
     ) {
         Ok(resolved) => Ok(Plan::On {
             resolved: Resolved {
-                host_bytes: env_host_bytes,
+                host_bytes: parsed.host_bytes,
                 ..resolved
             },
             origin,
