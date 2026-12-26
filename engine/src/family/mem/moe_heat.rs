@@ -819,6 +819,78 @@ pub(crate) struct MoeHeatTracker {
     compare: Option<CompareState>,
 }
 
+#[derive(Clone, Copy)]
+struct ReloadTarget {
+    base: usize,
+    experts: usize,
+    is_prefill: bool,
+}
+
+fn collect_shadow_misses(
+    tiers: &mut [ShadowTierState; 4],
+    unique_in_batch: &[usize],
+    base: usize,
+    is_prefill: bool,
+) -> [Vec<usize>; 4] {
+    let mut misses: [Vec<usize>; 4] = std::array::from_fn(|_| Vec::new());
+    for (ti, tier) in tiers.iter_mut().enumerate() {
+        if tier.evicted_per_layer == 0 {
+            continue;
+        }
+        for &e in unique_in_batch {
+            if tier.cold[base + e] {
+                if is_prefill {
+                    tier.prefill_misses += 1;
+                } else {
+                    tier.decode_misses += 1;
+                }
+                misses[ti].push(e);
+            }
+        }
+    }
+    misses
+}
+
+fn demand_reload_tiers(
+    tiers: &mut [ShadowTierState; 4],
+    missed_by_tier: &[Vec<usize>; 4],
+    seen_in_batch: &[bool],
+    target: ReloadTarget,
+    is_colder: impl Fn(usize, usize, usize) -> bool,
+) {
+    let ReloadTarget {
+        base,
+        experts,
+        is_prefill,
+    } = target;
+    for (ti, missed) in missed_by_tier.iter().enumerate() {
+        for &e in missed {
+            let mut victim_non_batch: Option<usize> = None;
+            let mut victim_any: Option<usize> = None;
+            for cand in 0..experts {
+                if tiers[ti].cold[base + cand] || cand == e {
+                    continue;
+                }
+                if !seen_in_batch[cand]
+                    && victim_non_batch.is_none_or(|cur| is_colder(base, cand, cur))
+                {
+                    victim_non_batch = Some(cand);
+                }
+                if victim_any.is_none_or(|cur| is_colder(base, cand, cur)) {
+                    victim_any = Some(cand);
+                }
+            }
+            if let Some(victim) = victim_non_batch.or(victim_any) {
+                if is_prefill && is_colder(base, e, victim) {
+                    continue;
+                }
+                tiers[ti].cold[base + victim] = true;
+                tiers[ti].cold[base + e] = false;
+            }
+        }
+    }
+}
+
 impl MoeHeatTracker {
     pub(crate) fn new(geom: MoeHeatGeometry, cfg: MoeHeatConfig) -> Result<Self, EngError> {
         geom.validate()?;
@@ -857,19 +929,6 @@ impl MoeHeatTracker {
         })
     }
 
-    /// Strict decode-dominant coldness ordering: smaller tuple = colder (evicted first).
-    fn is_colder(&self, base: usize, a: usize, b: usize) -> bool {
-        is_colder_slices(
-            &self.decode_ema,
-            &self.decode_counts,
-            &self.prefill_ema,
-            &self.prefill_counts,
-            base,
-            a,
-            b,
-        )
-    }
-
     /// Signals completion of one forward step (decode or prefill) so `compare` mode flushes
     /// epoch-aggregated counts into its epoch controller at the exact same cadence as `gpu` mode.
     pub(crate) fn on_step_end(&mut self, is_prefill: bool) {
@@ -893,21 +952,13 @@ impl MoeHeatTracker {
         }
     }
 
-    /// Observes routed expert IDs (`[n_tokens * top_k]`) for one routed layer pass.
-    pub(crate) fn observe_layer(
+    fn collect_batch_experts_and_hits(
         &mut self,
-        layer_idx: usize,
+        base: usize,
         is_prefill: bool,
-        n_tokens: usize,
         expert_ids: &[i32],
-    ) {
-        if layer_idx >= self.geom.layers || n_tokens == 0 || expert_ids.is_empty() {
-            return;
-        }
+    ) -> u64 {
         let experts = self.geom.experts_per_layer;
-        let base = layer_idx * experts;
-
-        // Collect valid lookups and batch-deduplicated unique experts for this layer pass.
         self.unique_in_batch.clear();
         let mut valid_lookups = 0u64;
         for &raw in expert_ids {
@@ -924,161 +975,146 @@ impl MoeHeatTracker {
                 self.unique_in_batch.push(e);
             }
             if !is_prefill {
-                let flat = base + e;
-                for tier in &mut self.shadow {
-                    if !tier.cold[flat] {
-                        tier.decode_lookup_hits += 1;
-                    }
-                }
-                if let Some(cmp) = self.compare.as_mut() {
-                    for ti in 0..4 {
-                        let epoch_cold = cmp.epoch_shadow[ti].cold[flat];
-                        if !epoch_cold {
-                            cmp.epoch_shadow[ti].decode_lookup_hits += 1;
-                        } else if !self.shadow[ti].cold[flat] {
-                            cmp.false_cold_decode_lookups[ti] += 1;
-                        }
-                    }
+                self.record_decode_hit(base + e);
+            }
+        }
+        valid_lookups
+    }
+
+    fn record_decode_hit(&mut self, flat: usize) {
+        for tier in &mut self.shadow {
+            if !tier.cold[flat] {
+                tier.decode_lookup_hits += 1;
+            }
+        }
+        if let Some(cmp) = self.compare.as_mut() {
+            for ti in 0..4 {
+                if !cmp.epoch_shadow[ti].cold[flat] {
+                    cmp.epoch_shadow[ti].decode_lookup_hits += 1;
+                } else if !self.shadow[ti].cold[flat] {
+                    cmp.false_cold_decode_lookups[ti] += 1;
                 }
             }
         }
+    }
+
+    fn update_heat_counters(
+        &mut self,
+        layer_idx: usize,
+        is_prefill: bool,
+        n_tokens: usize,
+        valid_lookups: u64,
+        expert_ids: &[i32],
+    ) {
+        let experts = self.geom.experts_per_layer;
+        let base = layer_idx * experts;
+        let decay = self.cfg.ema_decay;
+        let inc = 1.0 / (n_tokens as f32);
+        let (layer_tokens, total_lookups, ema, counts, pending) = if is_prefill {
+            (
+                &mut self.layer_prefill_tokens[layer_idx],
+                &mut self.prefill_lookups,
+                &mut self.prefill_ema[base..base + experts],
+                &mut self.prefill_counts[base..base + experts],
+                self.compare
+                    .as_mut()
+                    .map(|c| &mut c.pending_epoch_prefill[base..base + experts]),
+            )
+        } else {
+            (
+                &mut self.layer_decode_tokens[layer_idx],
+                &mut self.decode_lookups,
+                &mut self.decode_ema[base..base + experts],
+                &mut self.decode_counts[base..base + experts],
+                self.compare
+                    .as_mut()
+                    .map(|c| &mut c.pending_epoch_decode[base..base + experts]),
+            )
+        };
+        *layer_tokens += n_tokens as u64;
+        *total_lookups += valid_lookups;
+        for v in ema.iter_mut() {
+            *v *= decay;
+        }
+        let mut pending = pending;
+        for &raw in expert_ids {
+            if raw < 0 || (raw as usize) >= experts {
+                continue;
+            }
+            let e = raw as usize;
+            counts[e] += 1;
+            ema[e] += inc;
+            if let Some(buf) = pending.as_deref_mut() {
+                buf[e] = buf[e].wrapping_add(1);
+            }
+        }
+    }
+
+    /// Observes routed expert IDs (`[n_tokens * top_k]`) for one routed layer pass.
+    pub(crate) fn observe_layer(
+        &mut self,
+        layer_idx: usize,
+        is_prefill: bool,
+        n_tokens: usize,
+        expert_ids: &[i32],
+    ) {
+        if layer_idx >= self.geom.layers || n_tokens == 0 || expert_ids.is_empty() {
+            return;
+        }
+        let experts = self.geom.experts_per_layer;
+        let base = layer_idx * experts;
+        let valid_lookups = self.collect_batch_experts_and_hits(base, is_prefill, expert_ids);
         if valid_lookups == 0 {
             return;
         }
 
         // 1. Causal batch-deduplicated miss counting (before updating heat or shadow residency).
-        let mut exact_misses: [Vec<usize>; 4] = std::array::from_fn(|_| Vec::new());
-        for (ti, tier) in self.shadow.iter_mut().enumerate() {
-            if tier.evicted_per_layer == 0 {
-                continue;
-            }
-            for &e in &self.unique_in_batch {
-                if tier.cold[base + e] {
-                    if is_prefill {
-                        tier.prefill_misses += 1;
-                    } else {
-                        tier.decode_misses += 1;
-                    }
-                    exact_misses[ti].push(e);
-                }
-            }
-        }
-        let mut epoch_misses: [Vec<usize>; 4] = std::array::from_fn(|_| Vec::new());
-        if let Some(cmp) = self.compare.as_mut() {
-            for (ti, tier) in cmp.epoch_shadow.iter_mut().enumerate() {
-                if tier.evicted_per_layer == 0 {
-                    continue;
-                }
-                for &e in &self.unique_in_batch {
-                    if tier.cold[base + e] {
-                        if is_prefill {
-                            tier.prefill_misses += 1;
-                        } else {
-                            tier.decode_misses += 1;
-                        }
-                        epoch_misses[ti].push(e);
-                    }
-                }
-            }
-        }
+        let exact_misses =
+            collect_shadow_misses(&mut self.shadow, &self.unique_in_batch, base, is_prefill);
+        let epoch_misses = self.compare.as_mut().map(|cmp| {
+            collect_shadow_misses(
+                &mut cmp.epoch_shadow,
+                &self.unique_in_batch,
+                base,
+                is_prefill,
+            )
+        });
 
         // 2. Update separate decode vs. prefill heat profiles (exact per-step + pending epoch).
-        let decay = self.cfg.ema_decay;
-        let inc = 1.0 / (n_tokens as f32);
-        if is_prefill {
-            self.layer_prefill_tokens[layer_idx] += n_tokens as u64;
-            self.prefill_lookups += valid_lookups;
-            for v in &mut self.prefill_ema[base..base + experts] {
-                *v *= decay;
-            }
-            for &raw in expert_ids {
-                if raw >= 0 && (raw as usize) < experts {
-                    let flat = base + raw as usize;
-                    self.prefill_counts[flat] += 1;
-                    self.prefill_ema[flat] += inc;
-                    if let Some(cmp) = self.compare.as_mut() {
-                        cmp.pending_epoch_prefill[flat] =
-                            cmp.pending_epoch_prefill[flat].wrapping_add(1);
-                    }
-                }
-            }
-        } else {
-            self.layer_decode_tokens[layer_idx] += n_tokens as u64;
-            self.decode_lookups += valid_lookups;
-            for v in &mut self.decode_ema[base..base + experts] {
-                *v *= decay;
-            }
-            for &raw in expert_ids {
-                if raw >= 0 && (raw as usize) < experts {
-                    let flat = base + raw as usize;
-                    self.decode_counts[flat] += 1;
-                    self.decode_ema[flat] += inc;
-                    if let Some(cmp) = self.compare.as_mut() {
-                        cmp.pending_epoch_decode[flat] =
-                            cmp.pending_epoch_decode[flat].wrapping_add(1);
-                    }
-                }
-            }
-        }
+        self.update_heat_counters(layer_idx, is_prefill, n_tokens, valid_lookups, expert_ids);
 
-        // 3. Demand-reload missed experts into exact shadow tiers.
-        for (ti, missed) in exact_misses.iter().enumerate() {
-            for &e in missed {
-                let mut victim_non_batch: Option<usize> = None;
-                let mut victim_any: Option<usize> = None;
-                for cand in 0..experts {
-                    if self.shadow[ti].cold[base + cand] || cand == e {
-                        continue;
-                    }
-                    if !self.seen_in_batch[cand]
-                        && victim_non_batch.is_none_or(|cur| self.is_colder(base, cand, cur))
-                    {
-                        victim_non_batch = Some(cand);
-                    }
-                    if victim_any.is_none_or(|cur| self.is_colder(base, cand, cur)) {
-                        victim_any = Some(cand);
-                    }
-                }
-                if let Some(victim) = victim_non_batch.or(victim_any) {
-                    if is_prefill && self.is_colder(base, e, victim) {
-                        continue;
-                    }
-                    self.shadow[ti].cold[base + victim] = true;
-                    self.shadow[ti].cold[base + e] = false;
-                }
-            }
-        }
-
-        // 4. Demand-reload missed experts into epoch-driven shadow tiers (compare mode).
-        if let Some(cmp) = self.compare.as_mut() {
-            for (ti, missed) in epoch_misses.iter().enumerate() {
-                for &e in missed {
-                    let mut victim_non_batch: Option<usize> = None;
-                    let mut victim_any: Option<usize> = None;
-                    for cand in 0..experts {
-                        if cmp.epoch_shadow[ti].cold[base + cand] || cand == e {
-                            continue;
-                        }
-                        if !self.seen_in_batch[cand]
-                            && victim_non_batch
-                                .is_none_or(|cur| cmp.epoch_tracker.is_colder(base, cand, cur))
-                        {
-                            victim_non_batch = Some(cand);
-                        }
-                        if victim_any.is_none_or(|cur| cmp.epoch_tracker.is_colder(base, cand, cur))
-                        {
-                            victim_any = Some(cand);
-                        }
-                    }
-                    if let Some(victim) = victim_non_batch.or(victim_any) {
-                        if is_prefill && cmp.epoch_tracker.is_colder(base, e, victim) {
-                            continue;
-                        }
-                        cmp.epoch_shadow[ti].cold[base + victim] = true;
-                        cmp.epoch_shadow[ti].cold[base + e] = false;
-                    }
-                }
-            }
+        // 3. Demand-reload missed experts into exact and (in compare mode) epoch shadow tiers.
+        let target = ReloadTarget {
+            base,
+            experts,
+            is_prefill,
+        };
+        demand_reload_tiers(
+            &mut self.shadow,
+            &exact_misses,
+            &self.seen_in_batch,
+            target,
+            |b, a, c| {
+                is_colder_slices(
+                    &self.decode_ema,
+                    &self.decode_counts,
+                    &self.prefill_ema,
+                    &self.prefill_counts,
+                    b,
+                    a,
+                    c,
+                )
+            },
+        );
+        if let (Some(cmp), Some(misses)) = (self.compare.as_mut(), epoch_misses.as_ref()) {
+            let tracker = &cmp.epoch_tracker;
+            demand_reload_tiers(
+                &mut cmp.epoch_shadow,
+                misses,
+                &self.seen_in_batch,
+                target,
+                |b, a, c| tracker.is_colder(b, a, c),
+            );
         }
 
         for &e in &self.unique_in_batch {
