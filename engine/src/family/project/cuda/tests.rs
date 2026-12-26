@@ -4904,6 +4904,70 @@ fn head_order(query: &[u8], gate: &[u8], row_bytes: usize, head_dim: usize) -> V
 }
 
 #[test]
+fn sliced_gate_plans_count_only_matching_whole_heads() {
+    let (_dir, weights) = open_fixture(&[
+        weight_entry("q", GgufType::Q80, (8, 64), marked_q80_payload(16)),
+        weight_entry("g", GgufType::Q80, (8, 64), marked_q80_payload(16)),
+    ]);
+    let fuse = GateFuse {
+        query: "q".into(),
+        gate: "g".into(),
+        head_dim: 2,
+    };
+    let plan = |cuts: &[(&str, SliceSpec)], worker| {
+        plan_load(
+            false,
+            &weights,
+            &["q", "g"],
+            &[],
+            std::slice::from_ref(&fuse),
+            LoadOptions {
+                layout: WeightLayout::Native,
+                ..Default::default()
+            },
+            cuts,
+            0,
+            worker,
+        )
+    };
+    let cut = |rows| SliceSpec {
+        cols: 0..64,
+        rows: std::iter::once(rows).collect(),
+    };
+    let both = [("q", cut(4..8)), ("g", cut(4..8))];
+    let local = plan(&both, false).unwrap();
+    let [q, g] = local.tensors.as_slice() else {
+        panic!("lost source")
+    };
+    let bytes = (8 * Q8_0_BLOCK_BYTES) as u64;
+    assert_eq!((q.bytes, g.bytes), (bytes, bytes));
+    assert_eq!(gate_region(q, g, 2).unwrap(), (8, 64, bytes));
+    assert_eq!(local.index.len(), 1);
+    assert_eq!(local.index["q"], 0);
+    assert!(
+        plan(&both, true).is_err(),
+        "worker fusion remains unsupported"
+    );
+    assert!(plan(&both[..1], false).is_err());
+    assert!(plan(&both[1..], false).is_err());
+    assert!(plan(&[("q", cut(0..4)), ("g", cut(4..8))], false).is_err());
+    for bad in [
+        cut(1..5),
+        cut(0..3),
+        SliceSpec {
+            cols: 0..32,
+            ..cut(0..4)
+        },
+        SliceSpec {
+            rows: vec![0..2, 4..6],
+            ..cut(0..4)
+        },
+    ] {
+        assert!(plan(&[("q", bad.clone()), ("g", bad)], false).is_err());
+    }
+}
+
+#[test]
 fn a_query_and_its_gate_load_as_one_matrix_in_head_order() {
     const NAME: &str = "a_query_and_its_gate_load_as_one_matrix_in_head_order";
     if !device_present(NAME) {
@@ -4951,6 +5015,34 @@ fn a_query_and_its_gate_load_as_one_matrix_in_head_order() {
         "the fused rows are each head's query rows then its gate rows"
     );
     drop(loaded);
+
+    // Upload the second head only: a zero-based read would silently return head zero.
+    let cut = SliceSpec {
+        cols: 0..32,
+        rows: std::iter::once(2..4).collect(),
+    };
+    let local = BorrowedLoader::new(&ctx)
+        .unwrap()
+        .load_sliced_dense(
+            &weights,
+            &[QUERY, GATE],
+            &[],
+            &fuses,
+            LoadOptions {
+                layout: WeightLayout::Native,
+                ..Default::default()
+            },
+            &[(QUERY, cut.clone()), (GATE, cut)],
+            0,
+        )
+        .unwrap();
+    let CudaWeight::Native { weight, .. } = weight_of(&local, QUERY) else {
+        panic!("sliced query was not native");
+    };
+    assert_eq!((weight.n_rows(), weight.k()), (2 * HEAD_DIM, 32));
+    let mut part = vec![0; weight.buffer().bytes()];
+    ctx.download(weight.buffer(), &mut part).unwrap();
+    assert_eq!(part, device[2 * HEAD_DIM * row_bytes..]);
 
     // A gate of another type or a head size that does not divide the rows is refused.
     let (_dir, mixed) = open_fixture(&[

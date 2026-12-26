@@ -80,6 +80,61 @@ fn ranges_keep_absolute_visits_without_restarting_the_chunk() {
 }
 
 #[test]
+fn paired_walk_reduces_only_mixer_branches_before_either_apply() {
+    let calls = RefCell::new(Vec::new());
+    let driver = || Driver {
+        calls: &calls,
+        fail_branch: false,
+    };
+    let mut a = driver();
+    let mut b = driver();
+    let err = paired_attention([&mut a, &mut b], 1, 7, |visit| {
+        calls.borrow_mut().push(Call::HostUpdate);
+        if visit == 0 {
+            Ok(())
+        } else {
+            Err(EngError::BadRequest("sum failed".into()))
+        }
+    })
+    .unwrap_err();
+    assert!(matches!(err, EngError::BadRequest(message) if message == "sum failed"));
+    let mut expected = vec![Call::Begin(1), Call::Begin(1)];
+    for visit in 0..=1 {
+        for half in [Half::Mixer, Half::Forward] {
+            for _ in 0..2 {
+                expected.extend([Call::Read(visit, half, 1), Call::Branch(visit, half, 1, 7)]);
+            }
+            if half == Half::Mixer {
+                expected.push(Call::HostUpdate);
+            }
+            if visit == 1 {
+                break;
+            }
+            expected.extend([Call::Apply(visit, half, 1), Call::Apply(visit, half, 1)]);
+        }
+    }
+    assert_eq!(calls.into_inner(), expected);
+}
+
+#[test]
+fn paired_walk_does_not_publish_when_the_second_branch_fails() {
+    let calls = RefCell::new(Vec::new());
+    let mut a = Driver {
+        calls: &calls,
+        fail_branch: false,
+    };
+    let mut b = Driver {
+        calls: &calls,
+        fail_branch: true,
+    };
+    let result = paired_attention([&mut a, &mut b], 1, 0, |_| {
+        panic!("published a failed half")
+    });
+    assert!(result.is_err());
+    assert!(!calls.borrow().iter().any(|c| matches!(c, Call::Apply(..))));
+}
+
+#[test]
 fn full_walk_begins_once_and_stops_on_a_branch_error() {
     let calls = RefCell::new(Vec::new());
     let mut driver = Driver {

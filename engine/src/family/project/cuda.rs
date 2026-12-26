@@ -851,7 +851,8 @@ impl<'a> BorrowedLoader<'a> {
     /// Like [`Self::load_sliced`], with explicit `dense` tensor names whose plain-float
     /// (`F32`/`F16`/`BF16`) 2D matrices are encoded to `Q8_0` blocks under `WeightLayout::Native`,
     /// matching [`GgufWeights::mark_dense`]. Native quantized tensors in `dense` stay untouched.
-    /// `fuses` are the query/gate pairs the load merges per head; see [`GateFuse`].
+    /// `fuses` merge query/gate pairs per head. In a sliced load each such pair
+    /// must cover the same contiguous, full-width run of complete heads.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_sliced_dense(
         &self,
@@ -2246,11 +2247,8 @@ fn plan_load<'w>(
     } else {
         Vec::new()
     };
-    // The query/gate pairs of a checkpoint that keeps an attention output gate apart from its
-    // query. The shared attention kernels read the gate off the query's own rows, so the merge
-    // is the contract and not an option: a request that names a tensor outside the load, or one
-    // tensor in two requests, stops the load here.
-    let gated = gate_fuses(names, fuses, layout, slice_specs.is_empty())?;
+    // Gate rows live in the query: validate pair membership before compacting the index.
+    let gated = gate_fuses(names, fuses, layout)?;
     let gdn_slots: HashSet<usize> = fused
         .iter()
         .flat_map(|(qkv, sibs)| [*qkv].into_iter().chain(sibs.iter().copied()))
@@ -2273,6 +2271,7 @@ fn plan_load<'w>(
         &dense_set,
         &slice_specs,
     )?;
+    validate_gate_slices(&tensors, &gated, !slices.is_empty())?;
     let candidates: Vec<_> = tensors
         .iter()
         .map(|t| {
@@ -2432,19 +2431,72 @@ fn transfer_workers(
     Ok(completed)
 }
 
+// A sliced load may fuse only matched cuts. Check the actual file-relative byte plans
+// before admission, not just their lengths: equal shapes can select different heads.
+fn validate_gate_slices(
+    tensors: &[PlannedTensor<'_>],
+    gated: &[(usize, usize, usize)],
+    sliced: bool,
+) -> Result<(), EngError> {
+    if sliced {
+        for &(q, g, dim) in gated {
+            if tensors[q].slice.is_none() {
+                return Err(EngError::Checkpoint(
+                    "a sliced query/gate merge needs both slices".into(),
+                ));
+            }
+            gate_region(&tensors[q], &tensors[g], dim)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fused rows, input width and the common starting byte in the two source tensors.
+fn gate_region(
+    query: &PlannedTensor<'_>,
+    gate: &PlannedTensor<'_>,
+    head_dim: usize,
+) -> Result<(usize, usize, u64), EngError> {
+    let ty = query.tensor.ggml_type();
+    let (rows, k) = fused_shape(
+        (ty, query.tensor.dims()),
+        (gate.tensor.ggml_type(), gate.tensor.dims()),
+        head_dim,
+    )?;
+    match (&query.slice, &gate.slice) {
+        (None, None) => Ok((rows, k, 0)),
+        (Some(q), Some(g)) if q == g && q.dims[0] == k as u64 && ty.has_native_kernel() => {
+            let row_bytes = query.tensor.byte_len() / query.tensor.dims()[1];
+            let head_bytes = row_bytes * head_dim as u64;
+            if let &[(start, len)] = q.segments.as_slice()
+                && head_bytes != 0
+                && start.is_multiple_of(head_bytes)
+                && len.is_multiple_of(head_bytes)
+            {
+                return Ok((2 * q.dims[1] as usize, k, start));
+            }
+            Err(EngError::Checkpoint(
+                "a sliced query/gate merge needs one contiguous run of whole heads".into(),
+            ))
+        }
+        _ => Err(EngError::Checkpoint(
+            "a sliced query/gate merge needs matching full-width native slices".into(),
+        )),
+    }
+}
+
 /// The per-head query/gate merges of a load, as `(query position, gate position, head_dim)`.
 fn gate_fuses(
     names: &[&str],
     fuses: &[GateFuse],
     layout: WeightLayout,
-    whole: bool,
 ) -> Result<Vec<(usize, usize, usize)>, EngError> {
     let mut out = Vec::with_capacity(fuses.len());
     let mut taken: HashSet<usize> = HashSet::with_capacity(2 * fuses.len());
     for fuse in fuses {
-        if layout != WeightLayout::Native || !whole {
+        if layout != WeightLayout::Native {
             return Err(EngError::Checkpoint(
-                "a query/gate merge needs a whole native load".into(),
+                "a query/gate merge needs a native load".into(),
             ));
         }
         let position = |name: &str| {
@@ -2599,8 +2651,8 @@ fn transfer(
                     upload_fused_gate(
                         knobs,
                         weights,
-                        tensor,
-                        gate,
+                        planned_tensor,
+                        &tensors[gate_slot],
                         head_dim,
                         layout,
                         uninterleave_qk,
@@ -2823,12 +2875,14 @@ fn upload_fused_inproj(
 fn upload_fused_gate(
     knobs: &LoadKnobs<'_>,
     weights: &GgufWeights,
-    query: &GgufTensor,
-    gate: &GgufTensor,
+    query: &PlannedTensor<'_>,
+    gate: &PlannedTensor<'_>,
     head_dim: usize,
     layout: WeightLayout,
     uninterleave_qk: Option<usize>,
 ) -> Result<CudaWeight, EngError> {
+    let (rows, k, first_byte) = gate_region(query, gate, head_dim)?;
+    let (query, gate) = (query.tensor, gate.tensor);
     if layout != WeightLayout::Native {
         return Err(EngError::Checkpoint(format!(
             "tensor {}: the query/gate merge is native-only",
@@ -2842,11 +2896,6 @@ fn upload_fused_gate(
             query.name()
         )));
     }
-    let (rows, k) = fused_shape(
-        (ty, query.dims()),
-        (gate.ggml_type(), gate.dims()),
-        head_dim,
-    )?;
     let too_big = || {
         EngError::MemoryPlan(format!(
             "tensor {}: the fused query does not fit",
@@ -2902,7 +2951,7 @@ fn upload_fused_gate(
                     (gate, head * head_dim + local - head_dim)
                 };
                 let take = (buf.len() - filled).min(row_bytes as usize - within);
-                let offset = source_row as u64 * row_bytes_u64 + within as u64;
+                let offset = first_byte + source_row as u64 * row_bytes_u64 + within as u64;
                 weights.read_range_parallel(
                     source.name(),
                     offset,

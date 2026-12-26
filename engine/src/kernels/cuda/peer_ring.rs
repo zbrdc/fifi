@@ -748,17 +748,18 @@ impl PeerRing {
     /// this on `streams` it knows are ordered after earlier exchanges.
     pub(crate) fn reset(
         &self,
-        contexts: &[CudaContext],
-        streams: &[DeviceStream],
+        contexts: &[impl std::borrow::Borrow<CudaContext>],
+        streams: &[impl std::borrow::Borrow<DeviceStream>],
     ) -> Result<(), EngError> {
         self.check_members(contexts, streams.len())?;
-        contexts[0].ensure_uncaptured("peer ring reset")?;
+        contexts[0].borrow().ensure_uncaptured("peer ring reset")?;
         if let Some(staging) = &self.host_staging {
             staging.drain_pending()?;
         }
         for (context, (stream, mailbox)) in contexts.iter().zip(streams.iter().zip(&self.mailboxes))
         {
-            context.owned(mailbox)?;
+            context.borrow().owned(mailbox)?;
+            let stream = stream.borrow();
             mailbox.zero_at(stream, 0, self.layout.total_bytes())?;
             stream.synchronize()?;
         }
@@ -766,7 +767,11 @@ impl PeerRing {
         Ok(())
     }
 
-    fn check_members(&self, contexts: &[CudaContext], streams: usize) -> Result<(), EngError> {
+    fn check_members(
+        &self,
+        contexts: &[impl std::borrow::Borrow<CudaContext>],
+        streams: usize,
+    ) -> Result<(), EngError> {
         if contexts.len() != self.layout.cards || streams != self.layout.cards {
             return Err(bad(format!(
                 "the ring spans {} devices, got {} contexts and {streams} streams",
@@ -1046,8 +1051,8 @@ impl PeerRing {
 
     fn publish_batch(
         &self,
-        contexts: &[CudaContext],
-        streams: &[DeviceStream],
+        contexts: &[impl std::borrow::Borrow<CudaContext>],
+        streams: &[impl std::borrow::Borrow<DeviceStream>],
         items: &[PublishPayload<'_>],
         include_self: bool,
         seq: u32,
@@ -1059,7 +1064,8 @@ impl PeerRing {
         // Phase 1: enqueue DirectP2P/LocalSelf publishes and async D2H copies for HostStaged edges.
         for item in items {
             let source = item.source();
-            let context = &contexts[source];
+            let context = contexts[source].borrow();
+            let source_stream = streams[source].borrow();
             let mut has_host_staged = false;
             for owner in 0..cards {
                 if !include_self && owner == source {
@@ -1069,7 +1075,7 @@ impl PeerRing {
                     LinkTransport::LocalSelf | LinkTransport::DirectP2P => {
                         self.enqueue_direct_publish(
                             context,
-                            &streams[source],
+                            source_stream,
                             item,
                             owner,
                             seq,
@@ -1082,7 +1088,7 @@ impl PeerRing {
                 }
             }
             if has_host_staged {
-                self.enqueue_host_staged_d2h(context, &streams[source], item, slot, &mut staged)?;
+                self.enqueue_host_staged_d2h(context, source_stream, item, slot, &mut staged)?;
             }
         }
         if staged.is_empty() {
@@ -1106,6 +1112,8 @@ impl PeerRing {
             src_stage.wait_if_pending(slot)?;
             let (src_pinned, _) = src_stage.slot_pair_mut(slot);
             for (owner, owner_ctx) in contexts.iter().enumerate() {
+                let owner_ctx = owner_ctx.borrow();
+                let owner_stream = streams[owner].borrow();
                 if owner == source || self.routes[source][owner] != LinkTransport::HostStaged {
                     continue;
                 }
@@ -1125,7 +1133,7 @@ impl PeerRing {
                         count, total_bytes, ..
                     } => Self::publish_host_staged_single(
                         owner_ctx,
-                        &streams[owner],
+                        owner_stream,
                         src_pinned,
                         edge,
                         target,
@@ -1141,7 +1149,7 @@ impl PeerRing {
                         ..
                     } => Self::publish_host_staged_pair(
                         owner_ctx,
-                        &streams[owner],
+                        owner_stream,
                         src_pinned,
                         edge,
                         target,
@@ -1173,8 +1181,8 @@ impl PeerRing {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn exchange_sum(
         &self,
-        contexts: &[CudaContext],
-        streams: &[DeviceStream],
+        contexts: &[impl std::borrow::Borrow<CudaContext>],
+        streams: &[impl std::borrow::Borrow<DeviceStream>],
         partials: &[DeviceRange<'_>],
         outs: &[DeviceRange<'_>],
         statuses: &[DeviceRange<'_>],
@@ -1210,6 +1218,7 @@ impl PeerRing {
             .collect();
         self.publish_batch(contexts, streams, &batch, false, seq, mode.f32_payload())?;
         for (owner, context) in contexts.iter().enumerate() {
+            let context = context.borrow();
             let out = context.raw_range(&outs[owner])?;
             let own = context.raw_range(&partials[owner])?;
             let word = context.raw_range(&statuses[owner])?;
@@ -1219,7 +1228,7 @@ impl PeerRing {
                     slots.push(self.slot_address(owner, source, seq)?);
                 }
             }
-            context.launch_on(&streams[owner], |stream| {
+            context.launch_on(streams[owner].borrow(), |stream| {
                 native::peer_ring::wait_sum(
                     stream,
                     out,

@@ -80,6 +80,8 @@ mod dsa_step_tests;
 mod gated_ngram_tests;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod latent_mixed_tests;
+#[cfg(all(test, feature = "native-cuda"))]
+mod paired;
 mod prefill;
 mod sessions;
 

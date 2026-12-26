@@ -1556,6 +1556,8 @@ mod device {
     use std::rc::Rc;
     use std::sync::atomic::Ordering;
 
+    mod paired;
+
     use super::super::cuda::open_minicpm5_model;
     use super::*;
     use crate::family::executor::GenerationState;

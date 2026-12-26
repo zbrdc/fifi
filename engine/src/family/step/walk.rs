@@ -244,17 +244,59 @@ pub(crate) fn visits_in<V: Visits + ?Sized>(
     range: Range<usize>,
     n: usize,
     p0: usize,
+    tap: impl FnMut(usize, Half) -> Result<(), EngError>,
+) -> Result<(), EngError> {
+    walk_ranks([model], range, n, p0, |_| Ok(()), tap)
+}
+
+/// Two attention shards with replicated feed-forwards. A failed sum must stop
+/// both ranks before a site can fold a partial projection into its residual.
+#[cfg(test)]
+pub(crate) fn paired_attention<V: Visits>(
+    [a, b]: [&mut V; 2],
+    n: usize,
+    p0: usize,
+    sum: impl FnMut(usize) -> Result<(), EngError>,
+) -> Result<(), EngError> {
+    let range = a.range();
+    if range.is_empty() || range != b.range() {
+        return Err(EngError::BadRequest(
+            "attention ranks need matching visits".into(),
+        ));
+    }
+    a.begin(n)?;
+    b.begin(n)?;
+    walk_ranks([a, b], range, n, p0, sum, |_, _| Ok(()))
+}
+
+fn walk_ranks<V: Visits + ?Sized, const R: usize>(
+    mut ranks: [&mut V; R],
+    range: Range<usize>,
+    n: usize,
+    p0: usize,
+    mut sum: impl FnMut(usize) -> Result<(), EngError>,
     mut tap: impl FnMut(usize, Half) -> Result<(), EngError>,
 ) -> Result<(), EngError> {
     for visit in range {
-        model.enter(visit, n, p0)?;
+        for model in &mut ranks {
+            model.enter(visit, n, p0)?;
+        }
         for half in [Half::Mixer, Half::Forward] {
-            model.read(visit, half, n)?;
-            model.branch(visit, half, n, p0)?;
-            model.apply(visit, half, n)?;
+            for model in &mut ranks {
+                model.read(visit, half, n)?;
+                model.branch(visit, half, n, p0)?;
+            }
+            if half == Half::Mixer {
+                sum(visit)?;
+            }
+            for model in &mut ranks {
+                model.apply(visit, half, n)?;
+            }
             tap(visit, half)?;
         }
-        model.input_rows(visit, n, p0)?;
+        for model in &mut ranks {
+            model.input_rows(visit, n, p0)?;
+        }
     }
     Ok(())
 }
