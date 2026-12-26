@@ -1,8 +1,7 @@
 //! Flint Metal selection policy: qualified default, explicit rollback and opt-in.
 
-use crate::family::flint::metal_serve::{
-    FlintMetalSelection, check_flint_selection, resolve_flint_metal_selection,
-};
+use crate::family::flint::metal_serve::{check_flint_selection, resolve_flint_metal_selection};
+use crate::family::step::metal_profile::MetalSelection;
 
 #[test]
 fn flint_metal_selection_policy_and_rollback() {
@@ -26,12 +25,12 @@ fn flint_metal_selection_policy_and_rollback() {
         ("unset 128K M4 Max", None, 131_072),
     ] {
         let sel = resolve_flint_metal_selection(true, flag, ctx, m4_max).expect(label);
-        assert_eq!(sel, FlintMetalSelection::QualifiedM4MaxDefault, "{label}");
+        assert_eq!(sel, MetalSelection::QualifiedM4MaxDefault, "{label}");
         assert!(check_flint_selection(sel).is_ok(), "{label}");
     }
     assert_eq!(
         resolve_flint_metal_selection(true, Some("1"), 262_144, m4_mini).expect("opt-in"),
-        FlintMetalSelection::ExplicitOptIn
+        MetalSelection::ExplicitOptIn
     );
     for (label, ctx, dev) in [
         ("256K on M4 Max", 262_144, m4_max),
@@ -42,14 +41,14 @@ fn flint_metal_selection_policy_and_rollback() {
     ] {
         let sel = resolve_flint_metal_selection(true, None, ctx, dev).expect(label);
         assert!(
-            matches!(sel, FlintMetalSelection::RequiresOptIn(_)),
-            "expected RequiresOptIn for {label}, got {sel:?}"
+            matches!(sel, MetalSelection::Unavailable(_)),
+            "expected Unavailable for {label}, got {sel:?}"
         );
         assert!(check_flint_selection(sel).is_err(), "{label}");
     }
     let flint_rollback =
         resolve_flint_metal_selection(true, Some("0"), 32_768, m4_max).expect("rollback");
-    assert_eq!(flint_rollback, FlintMetalSelection::ExplicitRollback);
+    assert_eq!(flint_rollback, MetalSelection::ExplicitRollback);
     assert!(
         check_flint_selection(flint_rollback)
             .expect_err("rollback")

@@ -2,12 +2,13 @@
 
 use crate::EngError;
 use crate::family::inkling::inkling2_mini::metal_serve::{
-    InklingMetalKvFormat, InklingMetalSelection, check_inkling2_mini_metal_backend_with,
+    InklingMetalKvFormat, check_inkling2_mini_metal_backend_with,
     inkling2_mini_metal_working_set_estimate, inkling2_mini_metal_working_set_estimate_for,
     is_qualified_inkling2_mini_safetensors, resolve_inkling_metal_disk_tier_default,
     resolve_inkling_metal_global_kv_format, resolve_inkling2_mini_metal_prefix_reuse,
     resolve_inkling2_mini_metal_selection,
 };
+use crate::family::step::metal_profile::MetalSelection;
 use crate::family::step::metal_serve::check_metal_working_set_admission;
 
 #[test]
@@ -35,7 +36,7 @@ fn inkling_metal_default_selection_policy_and_rollback() {
         ("unset 256K M4 Max 28G", None, 262_144, m4_max_28g),
     ] {
         let sel = resolve_inkling2_mini_metal_selection(true, flag, true, ctx, dev).expect(label);
-        assert_eq!(sel, InklingMetalSelection::QualifiedM4MaxDefault, "{label}");
+        assert_eq!(sel, MetalSelection::QualifiedM4MaxDefault, "{label}");
         assert!(sel.use_metal(), "{label}");
     }
 
@@ -48,7 +49,7 @@ fn inkling_metal_default_selection_policy_and_rollback() {
     ] {
         let sel = resolve_inkling2_mini_metal_selection(native, Some("0"), true, ctx, dev)
             .expect("rollback");
-        assert_eq!(sel, InklingMetalSelection::ExplicitRollback);
+        assert_eq!(sel, MetalSelection::ExplicitRollback);
         assert!(!sel.use_metal());
     }
 
@@ -57,17 +58,17 @@ fn inkling_metal_default_selection_policy_and_rollback() {
     assert_eq!(
         resolve_inkling2_mini_metal_selection(true, Some("1"), true, 524_288, m4_max)
             .expect("opt-in 512K"),
-        InklingMetalSelection::ExplicitOptIn
+        MetalSelection::ExplicitOptIn
     );
     assert_eq!(
         resolve_inkling2_mini_metal_selection(true, Some("1"), true, 65_536, m4_mini)
             .expect("opt-in 64K non-M4-Max"),
-        InklingMetalSelection::ExplicitOptIn
+        MetalSelection::ExplicitOptIn
     );
     assert_eq!(
         resolve_inkling2_mini_metal_selection(true, Some("1"), false, 32_768, m3_max)
             .expect("opt-in explicit"),
-        InklingMetalSelection::ExplicitOptIn
+        MetalSelection::ExplicitOptIn
     );
     assert!(resolve_inkling2_mini_metal_selection(false, Some("1"), true, 32_768, None).is_err());
 
@@ -98,8 +99,8 @@ fn inkling_metal_default_selection_policy_and_rollback() {
         let sel = resolve_inkling2_mini_metal_selection(native, None, qualified_sf, ctx, dev)
             .expect(label);
         assert!(
-            matches!(sel, InklingMetalSelection::FallbackMlx(_)),
-            "expected FallbackMlx for {label}, got {sel:?}"
+            matches!(sel, MetalSelection::Unavailable(_)),
+            "expected Unavailable for {label}, got {sel:?}"
         );
         assert!(!sel.use_metal(), "{label}");
     }

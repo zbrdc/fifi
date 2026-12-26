@@ -9,7 +9,10 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::EngError;
-use crate::family::step::metal_profile::{is_qualified_m4_max_profile, probe_metal_device_profile};
+use crate::family::step::metal_profile::{
+    MetalSelection, MetalSelectionPolicy, is_qualified_m4_max_profile, probe_metal_device_profile,
+    resolve_metal_selection,
+};
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 use crate::family::step::metal_serve::{admit_metal_kept, metal_prefix_reuse_budget};
 use crate::family::step::metal_serve::{check_metal_working_set_admission, parse_opt_in_flag};
@@ -135,37 +138,18 @@ pub(crate) fn resolve_inkling_metal_global_kv_format(
     }
 }
 
-/// Backend selection result for Inkling 2 Mini (`inkling2_mini`) serving on Apple Silicon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InklingMetalSelection {
-    /// Explicit `FIFI_INKLING2_MINI_METAL=1` opt-in.
-    ExplicitOptIn,
-    /// Automatic default-on on qualified Apple M4 Max (`>= 28 GiB` working set, `<= 262,144`
-    /// context with F16 KV, qualified Inkling 2 Mini safetensors format and geometry).
-    QualifiedM4MaxDefault,
-    /// Explicit `FIFI_INKLING2_MINI_METAL=0` rollback to the existing MLX backend.
-    ExplicitRollback,
-    /// Retain the existing compatible backend (MLX) by default.
-    FallbackMlx(&'static str),
-}
+pub(crate) const METAL_ENV: &str = "FIFI_INKLING2_MINI_METAL";
 
-impl InklingMetalSelection {
-    pub(crate) fn use_metal(self) -> bool {
-        matches!(self, Self::ExplicitOptIn | Self::QualifiedM4MaxDefault)
-    }
-
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::ExplicitOptIn => "explicit FIFI_INKLING2_MINI_METAL=1",
-            Self::QualifiedM4MaxDefault => {
-                "default-on [qualified M4 Max; set FIFI_INKLING2_MINI_METAL=0 to roll back to MLX]"
-            }
-            Self::ExplicitRollback => "explicit rollback FIFI_INKLING2_MINI_METAL=0",
-            Self::FallbackMlx(why) => why,
-        }
-    }
-}
+const METAL_POLICY: MetalSelectionPolicy = MetalSelectionPolicy {
+    env_var: METAL_ENV,
+    qualified_default_context: METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT,
+    require_native_for_opt_in: true,
+    non_metal: "native-metal feature not compiled",
+    over_context: "context above 262,144 requires explicit FIFI_INKLING2_MINI_METAL=1",
+    no_device: "Metal device unavailable",
+    outside_profile: "device outside qualified M4 Max >= 28 GiB profile",
+    rollback: "explicit rollback FIFI_INKLING2_MINI_METAL=0",
+};
 
 #[derive(serde::Deserialize)]
 struct QualifiedConfig {
@@ -229,46 +213,20 @@ pub(crate) fn resolve_inkling2_mini_metal_selection(
     is_qualified_safetensors: bool,
     effective_context_limit: u32,
     device_profile: Option<(&str, usize)>,
-) -> Result<InklingMetalSelection, EngError> {
-    match env_flag.map(str::trim) {
-        Some("1") => {
-            check_inkling2_mini_metal_backend_with(native_metal)?;
-            Ok(InklingMetalSelection::ExplicitOptIn)
-        }
-        Some("0") => Ok(InklingMetalSelection::ExplicitRollback),
-        None | Some("") => {
-            if !native_metal {
-                return Ok(InklingMetalSelection::FallbackMlx(
-                    "native-metal feature not compiled",
-                ));
-            }
-            if effective_context_limit > METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT {
-                return Ok(InklingMetalSelection::FallbackMlx(
-                    "context above 262,144 requires explicit FIFI_INKLING2_MINI_METAL=1",
-                ));
-            }
-            if !is_qualified_safetensors {
-                return Ok(InklingMetalSelection::FallbackMlx(
-                    "checkpoint is not qualified Inkling 2 Mini safetensors geometry",
-                ));
-            }
-            let Some((device_name, working_set_bytes)) = device_profile else {
-                return Ok(InklingMetalSelection::FallbackMlx(
-                    "Metal device unavailable",
-                ));
-            };
-            if is_qualified_m4_max_profile(device_name, working_set_bytes) {
-                Ok(InklingMetalSelection::QualifiedM4MaxDefault)
-            } else {
-                Ok(InklingMetalSelection::FallbackMlx(
-                    "device outside qualified M4 Max >= 28 GiB profile",
-                ))
-            }
-        }
-        Some(other) => Err(EngError::BadRequest(format!(
-            "engine config: FIFI_INKLING2_MINI_METAL must be 0 or 1, got {other:?}"
-        ))),
+) -> Result<MetalSelection, EngError> {
+    if !native_metal && env_flag.map(str::trim) == Some("1") {
+        check_inkling2_mini_metal_backend_with(false)?;
     }
+    let blocker = (!is_qualified_safetensors)
+        .then_some("checkpoint is not qualified Inkling 2 Mini safetensors geometry");
+    resolve_metal_selection(
+        &METAL_POLICY,
+        native_metal,
+        env_flag,
+        effective_context_limit,
+        blocker,
+        device_profile,
+    )
 }
 
 /// Evaluates the Inkling 2 Mini native Metal selection policy for the live process, checkpoint
@@ -276,13 +234,13 @@ pub(crate) fn resolve_inkling2_mini_metal_selection(
 pub(crate) fn inkling2_mini_metal_selection(
     model_dir: &Path,
     context_limit: Option<u32>,
-) -> Result<InklingMetalSelection, EngError> {
+) -> Result<MetalSelection, EngError> {
     let native_metal = cfg!(all(
         feature = "native-metal",
         target_os = "macos",
         target_arch = "aarch64"
     ));
-    let raw = std::env::var("FIFI_INKLING2_MINI_METAL").ok();
+    let raw = std::env::var(METAL_ENV).ok();
     let trimmed = raw.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let effective_context = context_limit.unwrap_or(super::DEFAULT_CONTEXT);
     // Fast-path explicit env overrides, non-Metal builds, and contexts above 256K without probing disk or Metal.
@@ -424,7 +382,7 @@ pub(crate) fn start_inkling2_mini_entry(
     context: u32,
     prefix_reuse: bool,
     kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
-    selection: InklingMetalSelection,
+    selection: MetalSelection,
     ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     use crate::family::engine_announce::spawn_planned_engine;
@@ -473,7 +431,7 @@ pub(crate) fn start_inkling2_mini_entry(
     let eos = bundle.eos_token_ids().to_vec();
     let vocab_size = bundle.vocab_size();
     let root = model_dir.to_path_buf();
-    let selection_label = selection.label();
+    let selection_label = selection.label(METAL_ENV, Some("MLX"));
 
     let (engine, context) = spawn_planned_engine(
         INKLING_METAL_PREFILL_CHUNK,
@@ -604,7 +562,7 @@ pub(crate) fn start_inkling2_mini_entry(
     _context: u32,
     _prefix_reuse: bool,
     _kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
-    _selection: InklingMetalSelection,
+    _selection: MetalSelection,
     _ready_note: ReadyNote,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     check_inkling2_mini_metal_backend()?;

@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use crate::EngError;
 use crate::family::kv_disk::KvCacheSettings;
+use crate::family::step::metal_profile::{MetalSelectionPolicy, probe_metal_backend};
 use crate::sched::worker::{Engine, ReadyNote};
 use crate::tokenizer::TokenizerBundle;
 
@@ -17,37 +18,42 @@ pub(crate) const DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 /// Maximum native context limit admitted by the opt-in Muse Glimmer native Metal launcher.
 pub(crate) const MAX_CONTEXT_LIMIT: u32 = 131_072;
 
+const METAL_ENV: &str = "FIFI_MUSE_METAL";
+
+const METAL_POLICY: MetalSelectionPolicy = MetalSelectionPolicy {
+    env_var: METAL_ENV,
+    qualified_default_context: 0,
+    require_native_for_opt_in: false,
+    non_metal: "engine config: Muse Glimmer 1.5 Metal serving requires --features native-metal on Apple Silicon",
+    over_context: "engine config: Muse Glimmer 1.5 native Metal serving requires FIFI_MUSE_METAL=1 until Mac qualification completes",
+    no_device: "engine config: Muse Glimmer 1.5 native Metal serving requires FIFI_MUSE_METAL=1 until Mac qualification completes",
+    outside_profile: "engine config: Muse Glimmer 1.5 native Metal serving requires FIFI_MUSE_METAL=1 until Mac qualification completes",
+    rollback: "engine config: Muse Glimmer 1.5 native Metal serving disabled by FIFI_MUSE_METAL=0",
+};
+
 /// Validates that Muse Glimmer native Metal serving is available on this build and opted in.
 /// Native Metal qualification is pending on Apple Silicon, so `FIFI_MUSE_METAL=1` is required.
 pub(crate) fn check_muse_metal_backend(context_limit: Option<u32>) -> Result<(), EngError> {
-    let native_metal = cfg!(all(
+    if cfg!(all(
         feature = "native-metal",
         target_os = "macos",
         target_arch = "aarch64"
-    ));
-    if !native_metal {
-        return Err(EngError::BadRequest(
-            "engine config: Muse Glimmer 1.5 Metal serving requires --features native-metal on Apple Silicon".into(),
-        ));
+    )) {
+        let context = context_limit.unwrap_or(DEFAULT_CONTEXT_LIMIT);
+        if !(2..=MAX_CONTEXT_LIMIT).contains(&context) {
+            return Err(EngError::BadRequest(format!(
+                "engine config: Muse Glimmer Metal context_limit must be between 2 and {MAX_CONTEXT_LIMIT}, found {context}"
+            )));
+        }
     }
-    let context = context_limit.unwrap_or(DEFAULT_CONTEXT_LIMIT);
-    if !(2..=MAX_CONTEXT_LIMIT).contains(&context) {
-        return Err(EngError::BadRequest(format!(
-            "engine config: Muse Glimmer Metal context_limit must be between 2 and {MAX_CONTEXT_LIMIT}, found {context}"
-        )));
-    }
-    match std::env::var("FIFI_MUSE_METAL").ok().as_deref().map(str::trim) {
-        Some("1") => Ok(()),
-        Some("0") => Err(EngError::BadRequest(
-            "engine config: Muse Glimmer 1.5 native Metal serving disabled by FIFI_MUSE_METAL=0".into(),
-        )),
-        None | Some("") => Err(EngError::BadRequest(
-            "engine config: Muse Glimmer 1.5 native Metal serving requires FIFI_MUSE_METAL=1 until Mac qualification completes".into(),
-        )),
-        Some(other) => Err(EngError::BadRequest(format!(
-            "engine config: FIFI_MUSE_METAL must be 0 or 1, got {other:?}"
-        ))),
-    }
+    let raw = std::env::var(METAL_ENV).ok();
+    probe_metal_backend(
+        &METAL_POLICY,
+        raw.as_deref(),
+        context_limit,
+        DEFAULT_CONTEXT_LIMIT,
+    )
+    .map(|_| ())
 }
 
 /// Starts a Muse Glimmer 1.5 GGUF engine on native Metal (`MetalStepRunner` + shared

@@ -214,8 +214,8 @@ fn start_engine_with(
 ) -> Result<(StartedEngine, Q36Settings), EngError> {
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     match super::metal_serve::q36_metal_selection(model_dir, options, spec)? {
-        selection @ (super::metal_serve::Q36MetalSelection::ExplicitOptIn
-        | super::metal_serve::Q36MetalSelection::QualifiedM4MaxDefault) => {
+        selection @ (crate::family::step::metal_profile::MetalSelection::ExplicitOptIn
+        | crate::family::step::metal_profile::MetalSelection::QualifiedM4MaxDefault) => {
             return super::metal_serve::start_qwen36_entry(
                 model_dir,
                 tokenizer_dir,
@@ -226,10 +226,10 @@ fn start_engine_with(
                 ready_note,
             );
         }
-        super::metal_serve::Q36MetalSelection::ExplicitRollback => {
+        crate::family::step::metal_profile::MetalSelection::ExplicitRollback => {
             eprintln!("q36 metal: FIFI_Q36_METAL=0 explicit rollback; using MLX backend");
         }
-        super::metal_serve::Q36MetalSelection::FallbackMlx(_) => {}
+        crate::family::step::metal_profile::MetalSelection::Unavailable(_) => {}
     }
     let settings = settings_with_prefix_reuse(
         model_dir,

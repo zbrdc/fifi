@@ -122,7 +122,7 @@ pub(crate) fn start_engine(
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     eprintln!(
         "Inkling 2 Mini: native Metal not selected ({}); using MLX backend",
-        selection.label()
+        selection.label(super::metal_serve::METAL_ENV, Some("MLX"))
     );
     check_backend_with(NATIVE_MLX, std::env::var_os(ENABLE_MLX).as_deref())?;
     let context = context_limit(context)?;

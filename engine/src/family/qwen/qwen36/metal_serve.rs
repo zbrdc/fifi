@@ -10,9 +10,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use crate::EngError;
-use crate::family::step::metal_profile::is_qualified_m4_max_profile;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 use crate::family::step::metal_profile::probe_metal_device_profile;
+use crate::family::step::metal_profile::{
+    MetalSelection, MetalSelectionPolicy, resolve_metal_selection,
+};
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 use crate::family::step::metal_serve::{
     MetalDiskTierSpec, resolve_metal_prefill_chunk, select_gguf_for_arch,
@@ -34,32 +36,18 @@ pub(crate) fn resolve_metal_q36_max_context_limit(yarn_override: Option<RopeScal
     scaled_context_ceiling(METAL_Q36_MAX_CONTEXT_LIMIT, yarn_override)
 }
 
-/// Backend selection outcome for a Qwen3.6 entry on Apple Silicon builds with `native-metal`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Q36MetalSelection {
-    /// Explicit `FIFI_Q36_METAL=1` opt-in.
-    ExplicitOptIn,
-    /// Automatic default-on for qualified M4 Max GGUF configurations through 256K.
-    QualifiedM4MaxDefault,
-    /// Explicit `FIFI_Q36_METAL=0` rollback to MLX.
-    ExplicitRollback,
-    /// Retain MLX default because one or more qualified conditions were not met.
-    FallbackMlx(&'static str),
-}
+const METAL_ENV: &str = "FIFI_Q36_METAL";
 
-impl Q36MetalSelection {
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    fn label(self) -> &'static str {
-        match self {
-            Self::ExplicitOptIn => "explicit FIFI_Q36_METAL=1",
-            Self::QualifiedM4MaxDefault => {
-                "default-on [qualified M4 Max; set FIFI_Q36_METAL=0 to roll back to MLX]"
-            }
-            Self::ExplicitRollback => "rollback FIFI_Q36_METAL=0",
-            Self::FallbackMlx(why) => why,
-        }
-    }
-}
+const METAL_POLICY: MetalSelectionPolicy = MetalSelectionPolicy {
+    env_var: METAL_ENV,
+    qualified_default_context: METAL_Q36_MAX_CONTEXT_LIMIT,
+    require_native_for_opt_in: false,
+    non_metal: "native-metal feature not compiled",
+    over_context: "context above 262,144 or YaRN override requires explicit FIFI_Q36_METAL=1",
+    no_device: "Metal device unavailable",
+    outside_profile: "device outside qualified M4 Max >= 28 GiB profile",
+    rollback: "FIFI_Q36_METAL=0 explicit rollback; using MLX backend",
+};
 
 /// Pure backend selection policy for Qwen3.6 on Apple Silicon with `native-metal`:
 /// - `FIFI_Q36_METAL=1`: force native Metal (routed MoE only).
@@ -76,46 +64,27 @@ pub(crate) fn resolve_q36_metal_selection(
     effective_context_limit: u32,
     has_yarn_override: bool,
     device_profile: Option<(&str, usize)>,
-) -> Result<Q36MetalSelection, EngError> {
-    match env_flag.map(str::trim) {
-        Some("1") => {
-            if is_dense {
-                return Err(EngError::BadRequest(format!(
-                    "engine config: FIFI_Q36_METAL=1 supports routed MoE Qwen3.6 only, not dense {family_name}"
-                )));
-            }
-            Ok(Q36MetalSelection::ExplicitOptIn)
-        }
-        Some("0") => Ok(Q36MetalSelection::ExplicitRollback),
-        None | Some("") => {
-            if is_dense {
-                return Ok(Q36MetalSelection::FallbackMlx("dense family"));
-            }
-            if effective_context_limit > METAL_Q36_MAX_CONTEXT_LIMIT || has_yarn_override {
-                return Ok(Q36MetalSelection::FallbackMlx(
-                    "context above 262,144 or YaRN override requires explicit FIFI_Q36_METAL=1",
-                ));
-            }
-            if !has_gguf_qwen35moe {
-                return Ok(Q36MetalSelection::FallbackMlx(
-                    "model has no qwen35moe GGUF weights",
-                ));
-            }
-            let Some((device_name, working_set_bytes)) = device_profile else {
-                return Ok(Q36MetalSelection::FallbackMlx("Metal device unavailable"));
-            };
-            if is_qualified_m4_max_profile(device_name, working_set_bytes) {
-                Ok(Q36MetalSelection::QualifiedM4MaxDefault)
-            } else {
-                Ok(Q36MetalSelection::FallbackMlx(
-                    "device outside qualified M4 Max >= 28 GiB profile",
-                ))
-            }
-        }
-        Some(other) => Err(EngError::BadRequest(format!(
-            "engine config: FIFI_Q36_METAL must be 0 or 1, got {other:?}"
-        ))),
+) -> Result<MetalSelection, EngError> {
+    let trimmed = env_flag.map(str::trim);
+    if is_dense && trimmed == Some("1") {
+        return Err(EngError::BadRequest(format!(
+            "engine config: FIFI_Q36_METAL=1 supports routed MoE Qwen3.6 only, not dense {family_name}"
+        )));
     }
+    if is_dense && matches!(trimmed, None | Some("")) {
+        return Ok(MetalSelection::Unavailable("dense family"));
+    }
+    let blocker = has_yarn_override
+        .then_some(METAL_POLICY.over_context)
+        .or_else(|| (!has_gguf_qwen35moe).then_some("model has no qwen35moe GGUF weights"));
+    resolve_metal_selection(
+        &METAL_POLICY,
+        true,
+        env_flag,
+        effective_context_limit,
+        blocker,
+        device_profile,
+    )
 }
 
 /// Evaluates the Qwen3.6 native Metal selection policy for the live process and model path.
@@ -124,8 +93,8 @@ pub(crate) fn q36_metal_selection(
     model_dir: &Path,
     options: Option<&super::settings::Q36Options>,
     spec: crate::family::FamilySpec,
-) -> Result<Q36MetalSelection, EngError> {
-    let raw = std::env::var("FIFI_Q36_METAL").ok();
+) -> Result<MetalSelection, EngError> {
+    let raw = std::env::var(METAL_ENV).ok();
     let is_dense = spec.feed_forward.is_some();
     // Fast-path explicit env overrides (`1`, `0`, or invalid value) without probing disk or Metal.
     if let Some(trimmed) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -140,7 +109,7 @@ pub(crate) fn q36_metal_selection(
         );
     }
     if is_dense {
-        return Ok(Q36MetalSelection::FallbackMlx("dense family"));
+        return Ok(MetalSelection::Unavailable("dense family"));
     }
     let effective_context = options
         .and_then(|o| o.context_limit)
@@ -189,7 +158,7 @@ pub(crate) fn start_qwen36_entry(
     options: Option<&super::settings::Q36Options>,
     prefix_reuse: bool,
     spec: crate::family::FamilySpec,
-    selection: Q36MetalSelection,
+    selection: MetalSelection,
     ready_note: crate::sched::worker::ReadyNote,
 ) -> Result<
     (
@@ -302,7 +271,7 @@ pub(crate) fn start_qwen36_entry(
             eprintln!(
                 "q36 metal: loaded {} in {load_s:.2}s (selection={}, context_limit={context_limit}, yarn_factor={yarn_factor:.2}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
                 gguf_for_worker.display(),
-                selection.label(),
+                selection.label(METAL_ENV, Some("MLX")),
                 live_bytes as f64 / (1024.0 * 1024.0),
             );
             announce(context_limit);

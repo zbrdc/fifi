@@ -1,8 +1,7 @@
 //! Mellum Metal selection policy: qualified default, explicit rollback and opt-in.
 
-use crate::family::mellum::{
-    MellumMetalSelection, check_mellum_selection, resolve_mellum_metal_selection,
-};
+use crate::family::mellum::{check_mellum_selection, resolve_mellum_metal_selection};
+use crate::family::step::metal_profile::MetalSelection;
 
 #[test]
 fn mellum_metal_selection_policy_and_rollback() {
@@ -29,27 +28,27 @@ fn mellum_metal_selection_policy_and_rollback() {
     // Qualified M4 Max <= 32,768 promotes to default-on when unset or empty.
     assert_eq!(
         resolve_mellum_metal_selection(true, None, 32_768, m4_max).expect("m4 max 32k"),
-        MellumMetalSelection::QualifiedM4MaxDefault
+        MetalSelection::QualifiedM4MaxDefault
     );
     assert_eq!(
         resolve_mellum_metal_selection(true, Some(""), 4_096, m4_max).expect("m4 max 4k"),
-        MellumMetalSelection::QualifiedM4MaxDefault
+        MetalSelection::QualifiedM4MaxDefault
     );
-    assert!(check_mellum_selection(MellumMetalSelection::QualifiedM4MaxDefault).is_ok());
+    assert!(check_mellum_selection(MetalSelection::QualifiedM4MaxDefault).is_ok());
 
     // Explicit FIFI_MELLUM_METAL=0 rollback disables Metal even on qualified M4 Max.
     let rollback =
         resolve_mellum_metal_selection(true, Some("0"), 32_768, m4_max).expect("rollback");
-    assert_eq!(rollback, MellumMetalSelection::ExplicitRollback);
+    assert_eq!(rollback, MetalSelection::ExplicitRollback);
     let rollback_err = check_mellum_selection(rollback).expect_err("rollback refuses");
     assert!(rollback_err.describe().contains("FIFI_MELLUM_METAL=0"));
 
     // Explicit FIFI_MELLUM_METAL=1 opts in on >32K contexts and other Apple Silicon SKUs.
     assert_eq!(
         resolve_mellum_metal_selection(true, Some("1"), 65_536, m4_mini).expect("opt-in"),
-        MellumMetalSelection::ExplicitOptIn
+        MetalSelection::ExplicitOptIn
     );
-    assert!(check_mellum_selection(MellumMetalSelection::ExplicitOptIn).is_ok());
+    assert!(check_mellum_selection(MetalSelection::ExplicitOptIn).is_ok());
 
     // Invalid flag value is rejected.
     assert!(resolve_mellum_metal_selection(true, Some("yes"), 32_768, m4_max).is_err());
@@ -65,8 +64,8 @@ fn mellum_metal_selection_policy_and_rollback() {
     ] {
         let sel = resolve_mellum_metal_selection(true, None, ctx, dev).expect(label);
         assert!(
-            matches!(sel, MellumMetalSelection::RequiresOptIn(_)),
-            "expected RequiresOptIn for {label}, got {sel:?}"
+            matches!(sel, MetalSelection::Unavailable(_)),
+            "expected Unavailable for {label}, got {sel:?}"
         );
         assert!(
             check_mellum_selection(sel).is_err(),

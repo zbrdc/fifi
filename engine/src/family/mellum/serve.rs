@@ -34,7 +34,7 @@ pub(crate) fn start_mellum_entry(
     };
 
     let selection = check_mellum_backend(context_limit)?;
-    let selection_label = selection.label();
+    let selection_label = selection.label(super::METAL_ENV, None);
     let gguf_path = select_gguf_for_arch(model_dir, ARCH, "Mellum 2.1 Metal model")?;
     let context_limit = context_limit.unwrap_or(DEFAULT_CONTEXT_LIMIT);
     if !(2..=MAX_CONTEXT_LIMIT).contains(&context_limit) {

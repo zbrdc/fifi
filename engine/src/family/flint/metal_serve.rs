@@ -8,7 +8,11 @@ use std::time::Instant;
 
 use crate::EngError;
 use crate::family::kv_disk::KvCacheSettings;
-use crate::family::step::metal_profile::{is_qualified_m4_max_profile, probe_metal_device_profile};
+use crate::family::step::metal_profile::{
+    MetalSelection, MetalSelectionPolicy, probe_metal_backend,
+};
+#[cfg(test)]
+use crate::family::step::metal_profile::{check_metal_selection, resolve_metal_selection};
 use crate::sched::worker::{Engine, ReadyNote};
 use crate::tokenizer::TokenizerBundle;
 
@@ -24,32 +28,18 @@ pub(crate) const QUALIFIED_DEFAULT_CONTEXT_LIMIT: u32 = 131_072;
 /// Maximum native context limit admitted by the Flint GGUF native Metal serving launcher.
 pub(crate) const MAX_CONTEXT_LIMIT: u32 = 262_144;
 
-/// Backend selection outcome for Flint (`flint`) GGUF native Metal serving.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FlintMetalSelection {
-    /// Explicit `FIFI_FLINT_METAL=1` opt-in.
-    ExplicitOptIn,
-    /// Automatic default-on for qualified M4 Max configurations within the qualified ceiling.
-    QualifiedM4MaxDefault,
-    /// Explicit `FIFI_FLINT_METAL=0` rollback/disable.
-    ExplicitRollback,
-    /// Native Metal unavailable or outside the qualified automatic envelope.
-    RequiresOptIn(&'static str),
-}
+const METAL_ENV: &str = "FIFI_FLINT_METAL";
 
-impl FlintMetalSelection {
-    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-    fn label(self) -> &'static str {
-        match self {
-            Self::ExplicitOptIn => "explicit FIFI_FLINT_METAL=1",
-            Self::QualifiedM4MaxDefault => {
-                "default-on [qualified M4 Max; set FIFI_FLINT_METAL=0 to disable]"
-            }
-            Self::ExplicitRollback => "disabled FIFI_FLINT_METAL=0",
-            Self::RequiresOptIn(why) => why,
-        }
-    }
-}
+const METAL_POLICY: MetalSelectionPolicy = MetalSelectionPolicy {
+    env_var: METAL_ENV,
+    qualified_default_context: QUALIFIED_DEFAULT_CONTEXT_LIMIT,
+    require_native_for_opt_in: false,
+    non_metal: "flint GGUF native Metal serving requires --features native-metal on Apple Silicon (or set FIFI_FLINT_METAL=1 on a native-metal build)",
+    over_context: "flint GGUF native Metal serving requires FIFI_FLINT_METAL=1 until qualified for this context limit",
+    no_device: "flint GGUF native Metal serving requires FIFI_FLINT_METAL=1 (Metal device unavailable)",
+    outside_profile: "flint GGUF native Metal serving requires FIFI_FLINT_METAL=1 outside the qualified M4 Max >= 28 GiB profile",
+    rollback: "flint native Metal serving disabled by FIFI_FLINT_METAL=0; unset FIFI_FLINT_METAL after qualification or set FIFI_FLINT_METAL=1 to enable",
+};
 
 /// Pure backend selection policy for Flint GGUF native Metal serving:
 /// - The policy refuses Non-Metal builds, except for `--features native-mlx` serving MLX
@@ -59,94 +49,38 @@ impl FlintMetalSelection {
 /// - Unset/empty: enables automatically on qualified M4 Max (`>= 28 GiB` working set) through
 ///   [`QUALIFIED_DEFAULT_CONTEXT_LIMIT`] (`131_072`). Higher contexts and other Apple Silicon SKUs
 ///   stay explicit opt-in via `FIFI_FLINT_METAL=1`.
+#[cfg(test)]
 pub(crate) fn resolve_flint_metal_selection(
     native_metal: bool,
     env_flag: Option<&str>,
     effective_context_limit: u32,
     device_profile: Option<(&str, usize)>,
-) -> Result<FlintMetalSelection, EngError> {
-    if !native_metal {
-        return Ok(FlintMetalSelection::RequiresOptIn(
-            "flint GGUF native Metal serving requires --features native-metal on Apple Silicon (or set FIFI_FLINT_METAL=1 on a native-metal build)",
-        ));
-    }
-    match env_flag.map(str::trim) {
-        Some("1") => Ok(FlintMetalSelection::ExplicitOptIn),
-        Some("0") => Ok(FlintMetalSelection::ExplicitRollback),
-        None | Some("") => {
-            if QUALIFIED_DEFAULT_CONTEXT_LIMIT == 0
-                || effective_context_limit > QUALIFIED_DEFAULT_CONTEXT_LIMIT
-            {
-                return Ok(FlintMetalSelection::RequiresOptIn(
-                    "flint GGUF native Metal serving requires FIFI_FLINT_METAL=1 until qualified for this context limit",
-                ));
-            }
-            let Some((device_name, working_set_bytes)) = device_profile else {
-                return Ok(FlintMetalSelection::RequiresOptIn(
-                    "flint GGUF native Metal serving requires FIFI_FLINT_METAL=1 (Metal device unavailable)",
-                ));
-            };
-            if is_qualified_m4_max_profile(device_name, working_set_bytes) {
-                Ok(FlintMetalSelection::QualifiedM4MaxDefault)
-            } else {
-                Ok(FlintMetalSelection::RequiresOptIn(
-                    "flint GGUF native Metal serving requires FIFI_FLINT_METAL=1 outside the qualified M4 Max >= 28 GiB profile",
-                ))
-            }
-        }
-        Some(other) => Err(EngError::BadRequest(format!(
-            "engine config: FIFI_FLINT_METAL must be 0 or 1, got {other:?}"
-        ))),
-    }
+) -> Result<MetalSelection, EngError> {
+    resolve_metal_selection(
+        &METAL_POLICY,
+        native_metal,
+        env_flag,
+        effective_context_limit,
+        None,
+        device_profile,
+    )
 }
 
-pub(crate) fn check_flint_selection(
-    selection: FlintMetalSelection,
-) -> Result<FlintMetalSelection, EngError> {
-    match selection {
-        FlintMetalSelection::ExplicitOptIn | FlintMetalSelection::QualifiedM4MaxDefault => {
-            Ok(selection)
-        }
-        FlintMetalSelection::ExplicitRollback => Err(EngError::BadRequest(
-            "flint native Metal serving disabled by FIFI_FLINT_METAL=0; unset FIFI_FLINT_METAL after qualification or set FIFI_FLINT_METAL=1 to enable".to_owned(),
-        )),
-        FlintMetalSelection::RequiresOptIn(msg) => Err(EngError::BadRequest(msg.to_owned())),
-    }
+#[cfg(test)]
+pub(crate) fn check_flint_selection(selection: MetalSelection) -> Result<MetalSelection, EngError> {
+    check_metal_selection(selection, METAL_POLICY.rollback)
 }
 
 /// Validates that Flint GGUF native Metal serving is available on this build and permitted by
 /// `FIFI_FLINT_METAL` or the qualified M4 Max default ceiling.
-pub(crate) fn check_flint_backend(
-    context_limit: Option<u32>,
-) -> Result<FlintMetalSelection, EngError> {
-    let native_metal = cfg!(all(
-        feature = "native-metal",
-        target_os = "macos",
-        target_arch = "aarch64"
-    ));
-    let raw = std::env::var("FIFI_FLINT_METAL").ok();
-    let effective_context = context_limit.unwrap_or(DEFAULT_CONTEXT_LIMIT);
-    let trimmed = raw.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    if !native_metal
-        || trimmed.is_some()
-        || QUALIFIED_DEFAULT_CONTEXT_LIMIT == 0
-        || effective_context > QUALIFIED_DEFAULT_CONTEXT_LIMIT
-    {
-        return check_flint_selection(resolve_flint_metal_selection(
-            native_metal,
-            trimmed,
-            effective_context,
-            None,
-        )?);
-    }
-    let profile = probe_metal_device_profile();
-    let selection = resolve_flint_metal_selection(
-        native_metal,
-        None,
-        effective_context,
-        profile.as_ref().map(|(n, w)| (n.as_str(), *w)),
-    )?;
-    check_flint_selection(selection)
+pub(crate) fn check_flint_backend(context_limit: Option<u32>) -> Result<MetalSelection, EngError> {
+    let raw = std::env::var(METAL_ENV).ok();
+    probe_metal_backend(
+        &METAL_POLICY,
+        raw.as_deref(),
+        context_limit,
+        DEFAULT_CONTEXT_LIMIT,
+    )
 }
 
 /// Starts a Flint GGUF engine on native Metal (`MetalStepRunner` + shared `SerialDecode` with
@@ -171,7 +105,7 @@ pub(crate) fn start_flint_entry(
     };
 
     let selection = check_flint_backend(context_limit)?;
-    let selection_label = selection.label();
+    let selection_label = selection.label(METAL_ENV, None);
     let gguf_path = select_gguf_for_arch(model_dir, "flint", "Flint Metal model")?;
     let context_limit = context_limit.unwrap_or(DEFAULT_CONTEXT_LIMIT);
     if !(2..=MAX_CONTEXT_LIMIT).contains(&context_limit) {

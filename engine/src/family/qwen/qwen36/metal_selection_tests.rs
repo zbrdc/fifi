@@ -1,9 +1,10 @@
 //! Qwen3.6 Metal selection policy and context ceiling tests.
 
 use crate::family::qwen::qwen36::metal_serve::{
-    METAL_Q36_DEFAULT_CONTEXT_LIMIT, Q36MetalSelection, resolve_metal_q36_max_context_limit,
+    METAL_Q36_DEFAULT_CONTEXT_LIMIT, resolve_metal_q36_max_context_limit,
     resolve_q36_metal_selection,
 };
+use crate::family::step::metal_profile::MetalSelection;
 use crate::family::step::metal_serve::{METAL_AUTO_CHUNK_PREFERRED, resolve_metal_prefill_chunk};
 use crate::family::yarn_policy::RopeScaleOverride;
 
@@ -39,7 +40,7 @@ fn q36_metal_default_promotes_only_qualified_m4_max_through_256k_and_honors_mlx_
     assert_eq!(
         resolve_q36_metal_selection(None, false, "qwen3_6_35b_a3b", true, 32_768, false, m4_max,)
             .expect("default 32K"),
-        Q36MetalSelection::QualifiedM4MaxDefault
+        MetalSelection::QualifiedM4MaxDefault
     );
     assert_eq!(
         resolve_q36_metal_selection(
@@ -52,7 +53,7 @@ fn q36_metal_default_promotes_only_qualified_m4_max_through_256k_and_honors_mlx_
             m4_max,
         )
         .expect("default 256K"),
-        Q36MetalSelection::QualifiedM4MaxDefault
+        MetalSelection::QualifiedM4MaxDefault
     );
 
     // Explicit rollback `FIFI_Q36_METAL=0` always stays on MLX even on qualified M4 Max.
@@ -67,7 +68,7 @@ fn q36_metal_default_promotes_only_qualified_m4_max_through_256k_and_honors_mlx_
             m4_max,
         )
         .expect("rollback"),
-        Q36MetalSelection::ExplicitRollback
+        MetalSelection::ExplicitRollback
     );
 
     // Explicit opt-in `FIFI_Q36_METAL=1` forces Metal (even for 512K / non-M4-Max),
@@ -83,7 +84,25 @@ fn q36_metal_default_promotes_only_qualified_m4_max_through_256k_and_honors_mlx_
             m4_mini,
         )
         .expect("explicit opt-in"),
-        Q36MetalSelection::ExplicitOptIn
+        MetalSelection::ExplicitOptIn
+    );
+    assert_eq!(
+        resolve_q36_metal_selection(
+            Some(" 1 "),
+            false,
+            "qwen3_6_35b_a3b",
+            true,
+            524_288,
+            true,
+            m4_mini,
+        )
+        .expect("trimmed opt-in"),
+        MetalSelection::ExplicitOptIn
+    );
+    assert_eq!(
+        resolve_q36_metal_selection(None, true, "qwen3_8_27b_dense", true, 524_288, true, m4_max,)
+            .expect("dense precedence over context"),
+        MetalSelection::Unavailable("dense family")
     );
     assert!(
         resolve_q36_metal_selection(
@@ -114,12 +133,12 @@ fn q36_metal_default_promotes_only_qualified_m4_max_through_256k_and_honors_mlx_
     assert!(matches!(
         resolve_q36_metal_selection(None, false, "qwen3_6_35b_a3b", true, 524_288, false, m4_max,)
             .expect("512k unset"),
-        Q36MetalSelection::FallbackMlx(_)
+        MetalSelection::Unavailable(_)
     ));
     assert!(matches!(
         resolve_q36_metal_selection(None, false, "qwen3_6_35b_a3b", true, 262_144, true, m4_max,)
             .expect("yarn unset"),
-        Q36MetalSelection::FallbackMlx(_)
+        MetalSelection::Unavailable(_)
     ));
 
     // Non-GGUF MLX checkpoints, dense Qwen3.8, and other Apple Silicon SKUs retain MLX default.
@@ -143,7 +162,7 @@ fn q36_metal_default_promotes_only_qualified_m4_max_through_256k_and_honors_mlx_
                     dev,
                 )
                 .expect(label),
-                Q36MetalSelection::FallbackMlx(_)
+                MetalSelection::Unavailable(_)
             ),
             "expected MLX fallback for {label}"
         );
