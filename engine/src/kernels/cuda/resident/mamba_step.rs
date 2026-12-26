@@ -1,27 +1,19 @@
-//! Safe resident wrappers for the shared Mamba-2 decode-step kernels in `native/mamba_step.cu`:
-//! causal depthwise conv1d step, selective SSM update, SiLU-gated grouped RMSNorm, and residual add.
+//! Safe resident wrappers for the shared Mamba-2 decode-step and prefill kernels in
+//! `native/mamba_step.cu`: zero-memset causal depthwise conv1d, selective SSM update, SiLU-gated
+//! grouped RMSNorm, and batched prefill/SSD.
 //!
 //! Available to every Mamba-2 architecture (`nemotron35`, `nemotron_h_moe`, and future hybrid SSM
 //! families) through [`CudaContext`]. Every call is launch-only on the caller's [`DeviceStream`].
-
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "shared Mamba-2 device wrapper staged for Walk/LoopStep mixer wiring"
-    )
-)]
 
 use crate::EngError;
 use crate::kernels::cuda::context::{Claim, require_apart, require_fit};
 pub(crate) use crate::kernels::cuda::native::resident::mamba_step::MAMBA_SSD_CHUNK;
 use crate::kernels::cuda::native::resident::mamba_step::{
     MAMBA_SSD_MAX_CHUNKS, MambaConv1dPrefillRaw, MambaConv1dRaw, MambaGatedNormPrefillRaw,
-    MambaGatedNormRaw, MambaResidualRaw, MambaSsdPrefillRaw, MambaSsmPrefillRaw, MambaSsmRaw,
-    mamba_conv1d_prefill_launch, mamba_conv1d_step_fast_launch, mamba_conv1d_step_launch,
-    mamba_gated_norm_fast_launch, mamba_gated_norm_launch, mamba_gated_norm_prefill_launch,
-    mamba_residual_fast_launch, mamba_residual_launch, mamba_ssd_prefill_launch,
-    mamba_ssm_prefill_launch, mamba_ssm_step_fast_launch, mamba_ssm_step_launch,
+    MambaGatedNormRaw, MambaSsdPrefillRaw, MambaSsmPrefillRaw, MambaSsmRaw,
+    mamba_conv1d_prefill_launch, mamba_conv1d_step_fast_launch, mamba_gated_norm_fast_launch,
+    mamba_gated_norm_prefill_launch, mamba_ssd_prefill_launch, mamba_ssm_prefill_launch,
+    mamba_ssm_step_fast_launch,
 };
 use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
 
@@ -70,239 +62,11 @@ pub(crate) struct MambaSsmCall<'b> {
     pub(crate) time_step_min: f32,
 }
 
-pub(crate) struct MambaGatedNormCall<'b> {
-    pub(crate) scan: DeviceRange<'b>,
-    pub(crate) gate: DeviceRange<'b>,
-    pub(crate) weight: DeviceRange<'b>,
-    pub(crate) out: DeviceRange<'b>,
-    pub(crate) nonfinite: DeviceRange<'b>,
-    pub(crate) total: usize,
-    pub(crate) group_size: usize,
-    pub(crate) eps: f32,
-}
-
-pub(crate) struct MambaResidualCall<'b> {
-    pub(crate) y: DeviceRange<'b>,
-    pub(crate) residual: DeviceRange<'b>,
-    pub(crate) out: DeviceRange<'b>,
-    pub(crate) nonfinite: DeviceRange<'b>,
-    pub(crate) total: usize,
-}
-
 fn bad(msg: impl Into<String>) -> EngError {
     EngError::BadRequest(format!("mamba_step: {}", msg.into()))
 }
 
 impl CudaContext {
-    pub(crate) fn mamba_conv1d_step(
-        &self,
-        stream: &DeviceStream,
-        call: MambaConv1dCall<'_>,
-    ) -> Result<(), EngError> {
-        self.ensure_usable()?;
-        let state_bytes = call
-            .conv_dim
-            .checked_mul(call.conv_kernel)
-            .and_then(|n| n.checked_mul(FLOAT))
-            .ok_or_else(|| bad("conv state byte size overflow"))?;
-        let vec_bytes = call
-            .conv_dim
-            .checked_mul(FLOAT)
-            .ok_or_else(|| bad("conv vector byte size overflow"))?;
-        if call.conv_dim == 0 || call.conv_kernel == 0 {
-            return Err(bad("conv_dim and conv_kernel must be positive"));
-        }
-        require_fit("conv_state", &call.conv_state, state_bytes, FLOAT)?;
-        require_fit("xbc", &call.xbc, vec_bytes, FLOAT)?;
-        require_fit("weight", &call.weight, state_bytes, FLOAT)?;
-        require_fit("bias", &call.bias, vec_bytes, FLOAT)?;
-        require_fit("out", &call.out, vec_bytes, FLOAT)?;
-        require_fit("nonfinite", &call.nonfinite, FLOAT, FLOAT)?;
-        let st = Claim::of("conv_state", &call.conv_state, state_bytes);
-        let xbc = Claim::of("xbc", &call.xbc, vec_bytes);
-        let w = Claim::of("weight", &call.weight, state_bytes);
-        let b = Claim::of("bias", &call.bias, vec_bytes);
-        let out = Claim::of("out", &call.out, vec_bytes);
-        let nf = Claim::of("nonfinite", &call.nonfinite, FLOAT);
-        for other in [&xbc, &w, &b, &out, &nf] {
-            require_apart(&st, other)?;
-        }
-        for other in [&xbc, &w, &b, &nf] {
-            require_apart(&out, other)?;
-        }
-        let raw = MambaConv1dRaw {
-            conv_state: self.raw_range(&call.conv_state)?,
-            xbc: self.raw_range(&call.xbc)?,
-            weight: self.raw_range(&call.weight)?,
-            bias: self.raw_range(&call.bias)?,
-            out: self.raw_range(&call.out)?,
-            nonfinite: self.raw_range(&call.nonfinite)?,
-            conv_dim: call.conv_dim,
-            conv_kernel: call.conv_kernel,
-        };
-        self.launch_on(stream, move |raw_stream| {
-            mamba_conv1d_step_launch(raw_stream, &raw)
-        })
-    }
-
-    pub(crate) fn mamba_ssm_step(
-        &self,
-        stream: &DeviceStream,
-        call: MambaSsmCall<'_>,
-    ) -> Result<(), EngError> {
-        self.ensure_usable()?;
-        if call.num_heads == 0
-            || call.head_dim == 0
-            || call.state_size == 0
-            || call.n_groups == 0
-            || !call.num_heads.is_multiple_of(call.n_groups)
-            || !call.time_step_min.is_finite()
-        {
-            return Err(bad("invalid SSM geometry or time_step_min"));
-        }
-        let total = call
-            .num_heads
-            .checked_mul(call.head_dim)
-            .ok_or_else(|| bad("SSM total width overflow"))?;
-        let state_bytes = total
-            .checked_mul(call.state_size)
-            .and_then(|n| n.checked_mul(FLOAT))
-            .ok_or_else(|| bad("SSM state byte size overflow"))?;
-        let total_bytes = total
-            .checked_mul(FLOAT)
-            .ok_or_else(|| bad("SSM vector byte size overflow"))?;
-        let group_bytes = call
-            .n_groups
-            .checked_mul(call.state_size)
-            .and_then(|n| n.checked_mul(FLOAT))
-            .ok_or_else(|| bad("SSM group byte size overflow"))?;
-        let head_bytes = call
-            .num_heads
-            .checked_mul(FLOAT)
-            .ok_or_else(|| bad("SSM head byte size overflow"))?;
-        require_fit("ssm_state", &call.ssm_state, state_bytes, FLOAT)?;
-        require_fit("x", &call.x, total_bytes, FLOAT)?;
-        require_fit("b", &call.b, group_bytes, FLOAT)?;
-        require_fit("c", &call.c, group_bytes, FLOAT)?;
-        require_fit("dt", &call.dt, head_bytes, FLOAT)?;
-        require_fit("dt_bias", &call.dt_bias, head_bytes, FLOAT)?;
-        require_fit("a_log", &call.a_log, head_bytes, FLOAT)?;
-        require_fit("d", &call.d, head_bytes, FLOAT)?;
-        require_fit("out", &call.out, total_bytes, FLOAT)?;
-        require_fit("nonfinite", &call.nonfinite, FLOAT, FLOAT)?;
-        let st = Claim::of("ssm_state", &call.ssm_state, state_bytes);
-        let out = Claim::of("out", &call.out, total_bytes);
-        let nf = Claim::of("nonfinite", &call.nonfinite, FLOAT);
-        let inputs = [
-            Claim::of("x", &call.x, total_bytes),
-            Claim::of("b", &call.b, group_bytes),
-            Claim::of("c", &call.c, group_bytes),
-            Claim::of("dt", &call.dt, head_bytes),
-            Claim::of("dt_bias", &call.dt_bias, head_bytes),
-            Claim::of("a_log", &call.a_log, head_bytes),
-            Claim::of("d", &call.d, head_bytes),
-        ];
-        for input in &inputs {
-            require_apart(&st, input)?;
-        }
-        require_apart(&st, &out)?;
-        require_apart(&st, &nf)?;
-        require_apart(&out, &nf)?;
-        let raw = MambaSsmRaw {
-            ssm_state: self.raw_range(&call.ssm_state)?,
-            x: self.raw_range(&call.x)?,
-            b: self.raw_range(&call.b)?,
-            c: self.raw_range(&call.c)?,
-            dt: self.raw_range(&call.dt)?,
-            dt_bias: self.raw_range(&call.dt_bias)?,
-            a_log: self.raw_range(&call.a_log)?,
-            d: self.raw_range(&call.d)?,
-            gate: None,
-            out: self.raw_range(&call.out)?,
-            nonfinite: self.raw_range(&call.nonfinite)?,
-            num_heads: call.num_heads,
-            head_dim: call.head_dim,
-            state_size: call.state_size,
-            n_groups: call.n_groups,
-            time_step_min: call.time_step_min,
-        };
-        self.launch_on(stream, move |raw_stream| {
-            mamba_ssm_step_launch(raw_stream, &raw)
-        })
-    }
-
-    pub(crate) fn mamba_gated_norm(
-        &self,
-        stream: &DeviceStream,
-        call: MambaGatedNormCall<'_>,
-    ) -> Result<(), EngError> {
-        self.ensure_usable()?;
-        if call.total == 0
-            || call.group_size == 0
-            || !call.total.is_multiple_of(call.group_size)
-            || !call.eps.is_finite()
-        {
-            return Err(bad("invalid gated norm geometry or epsilon"));
-        }
-        let bytes = call
-            .total
-            .checked_mul(FLOAT)
-            .ok_or_else(|| bad("gated norm byte size overflow"))?;
-        require_fit("scan", &call.scan, bytes, FLOAT)?;
-        require_fit("gate", &call.gate, bytes, FLOAT)?;
-        require_fit("weight", &call.weight, bytes, FLOAT)?;
-        require_fit("out", &call.out, bytes, FLOAT)?;
-        require_fit("nonfinite", &call.nonfinite, FLOAT, FLOAT)?;
-        let out = Claim::of("out", &call.out, bytes);
-        let nf = Claim::of("nonfinite", &call.nonfinite, FLOAT);
-        require_apart(&out, &nf)?;
-        let raw = MambaGatedNormRaw {
-            scan: self.raw_range(&call.scan)?,
-            gate: Some(self.raw_range(&call.gate)?),
-            weight: self.raw_range(&call.weight)?,
-            out: self.raw_range(&call.out)?,
-            nonfinite: self.raw_range(&call.nonfinite)?,
-            total: call.total,
-            group_size: call.group_size,
-            eps: call.eps,
-        };
-        self.launch_on(stream, move |raw_stream| {
-            mamba_gated_norm_launch(raw_stream, &raw)
-        })
-    }
-
-    pub(crate) fn mamba_residual_add(
-        &self,
-        stream: &DeviceStream,
-        call: MambaResidualCall<'_>,
-    ) -> Result<(), EngError> {
-        self.ensure_usable()?;
-        if call.total == 0 {
-            return Err(bad("total must be positive"));
-        }
-        let bytes = call
-            .total
-            .checked_mul(FLOAT)
-            .ok_or_else(|| bad("residual byte size overflow"))?;
-        require_fit("y", &call.y, bytes, FLOAT)?;
-        require_fit("residual", &call.residual, bytes, FLOAT)?;
-        require_fit("out", &call.out, bytes, FLOAT)?;
-        require_fit("nonfinite", &call.nonfinite, FLOAT, FLOAT)?;
-        let out = Claim::of("out", &call.out, bytes);
-        let nf = Claim::of("nonfinite", &call.nonfinite, FLOAT);
-        require_apart(&out, &nf)?;
-        let raw = MambaResidualRaw {
-            y: self.raw_range(&call.y)?,
-            residual: self.raw_range(&call.residual)?,
-            out: self.raw_range(&call.out)?,
-            nonfinite: self.raw_range(&call.nonfinite)?,
-            total: call.total,
-        };
-        self.launch_on(stream, move |raw_stream| {
-            mamba_residual_launch(raw_stream, &raw)
-        })
-    }
-
     /// Fast zero-memset depthwise conv1d step (unrolled `conv_kernel == 4`). Caller clears
     /// `nonfinite` once per step.
     pub(crate) fn mamba_conv1d_step_fast(
@@ -515,48 +279,6 @@ impl CudaContext {
         };
         self.launch_on(stream, move |raw_stream| {
             mamba_gated_norm_fast_launch(raw_stream, &raw)
-        })
-    }
-
-    /// Fast zero-memset vectorized `float4` residual add. Caller clears `nonfinite` once per step.
-    pub(crate) fn mamba_residual_add_fast(
-        &self,
-        stream: &DeviceStream,
-        call: MambaResidualCall<'_>,
-    ) -> Result<(), EngError> {
-        self.ensure_usable()?;
-        if call.total == 0 {
-            return Err(bad("total must be positive"));
-        }
-        let bytes = call
-            .total
-            .checked_mul(FLOAT)
-            .ok_or_else(|| bad("residual byte size overflow"))?;
-        require_fit("y", &call.y, bytes, FLOAT)?;
-        require_fit("residual", &call.residual, bytes, FLOAT)?;
-        require_fit("out", &call.out, bytes, FLOAT)?;
-        require_fit("nonfinite", &call.nonfinite, FLOAT, FLOAT)?;
-        let out_claim = Claim::of("out", &call.out, bytes);
-        let nf_claim = Claim::of("nonfinite", &call.nonfinite, FLOAT);
-        require_apart(&out_claim, &nf_claim)?;
-        let y_raw = self.raw_range(&call.y)?;
-        let r_raw = self.raw_range(&call.residual)?;
-        let out_raw = self.raw_range(&call.out)?;
-        if out_raw.address() != y_raw.address() {
-            require_apart(&out_claim, &Claim::of("y", &call.y, bytes))?;
-        }
-        if out_raw.address() != r_raw.address() {
-            require_apart(&out_claim, &Claim::of("residual", &call.residual, bytes))?;
-        }
-        let raw = MambaResidualRaw {
-            y: y_raw,
-            residual: r_raw,
-            out: out_raw,
-            nonfinite: self.raw_range(&call.nonfinite)?,
-            total: call.total,
-        };
-        self.launch_on(stream, move |raw_stream| {
-            mamba_residual_fast_launch(raw_stream, &raw)
         })
     }
 
@@ -1023,30 +745,68 @@ mod tests {
     }
 
     #[test]
-    fn mamba_conv1d_step_matches_host_and_rejects_bad_calls() {
-        const NAME: &str = "mamba_conv1d_step_matches_host_and_rejects_bad_calls";
+    fn mamba_conv1d_step_fast_matches_host_and_rejects_bad_calls() {
+        const NAME: &str = "mamba_conv1d_step_fast_matches_host_and_rejects_bad_calls";
         if !testkit::device_present(NAME) {
             return;
         }
         let ctx = CudaContext::new().expect("context");
         let stream = ctx.stream().expect("stream");
-        let mut rng = Rng::new(0xC041_1D57);
-        let (conv_dim, conv_kernel) = (24usize, 4usize);
-        let mut st_ref = draw(&mut rng, conv_dim * conv_kernel, 0.7);
-        let xbc = draw(&mut rng, conv_dim, 2.0);
-        let weight = draw(&mut rng, conv_dim * conv_kernel, 0.5);
-        let bias = draw(&mut rng, conv_dim, 0.3);
-
-        let st_buf = testkit::upload_f32(&ctx, &st_ref);
-        let xbc_buf = testkit::upload_f32(&ctx, &xbc);
-        let w_buf = testkit::upload_f32(&ctx, &weight);
-        let b_buf = testkit::upload_f32(&ctx, &bias);
-        let out_buf = testkit::upload_f32(&ctx, &vec![0.0; conv_dim]);
         let nf_buf = testkit::upload_f32(&ctx, &[0.0]);
-
-        // Host refusals must not latch TERMINAL.
-        assert!(matches!(
-            ctx.mamba_conv1d_step(
+        for (conv_dim, conv_kernel) in [(24usize, 4usize), (13usize, 3usize)] {
+            let mut rng = Rng::new(0xC041_1D57 ^ conv_kernel as u64);
+            let mut st_ref = draw(&mut rng, conv_dim * conv_kernel, 0.7);
+            let xbc = draw(&mut rng, conv_dim, 2.0);
+            let weight = draw(&mut rng, conv_dim * conv_kernel, 0.5);
+            let bias = draw(&mut rng, conv_dim, 0.3);
+            let st_buf = testkit::upload_f32(&ctx, &st_ref);
+            let xbc_buf = testkit::upload_f32(&ctx, &xbc);
+            let w_buf = testkit::upload_f32(&ctx, &weight);
+            let b_buf = testkit::upload_f32(&ctx, &bias);
+            let out_buf = testkit::upload_f32(&ctx, &vec![0.0; conv_dim]);
+            assert!(matches!(
+                ctx.mamba_conv1d_step_fast(
+                    &stream,
+                    MambaConv1dCall {
+                        conv_state: st_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
+                        xbc: xbc_buf.range(0, conv_dim * 4).unwrap(),
+                        weight: w_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
+                        bias: b_buf.range(0, conv_dim * 4).unwrap(),
+                        out: out_buf.range(0, conv_dim * 4).unwrap(),
+                        nonfinite: nf_buf.range(0, 4).unwrap(),
+                        conv_dim: 0,
+                        conv_kernel,
+                    }
+                ),
+                Err(EngError::BadRequest(_))
+            ));
+            assert!(matches!(
+                ctx.mamba_conv1d_step_fast(
+                    &stream,
+                    MambaConv1dCall {
+                        conv_state: st_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
+                        xbc: xbc_buf.range(0, conv_dim * 4).unwrap(),
+                        weight: w_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
+                        bias: b_buf.range(0, conv_dim * 4).unwrap(),
+                        out: st_buf.range(0, conv_dim * 4).unwrap(),
+                        nonfinite: nf_buf.range(0, 4).unwrap(),
+                        conv_dim,
+                        conv_kernel,
+                    }
+                ),
+                Err(EngError::BadRequest(_))
+            ));
+            let mut want_out = Vec::with_capacity(conv_dim);
+            for ch in 0..conv_dim {
+                let s = &mut st_ref[ch * conv_kernel..(ch + 1) * conv_kernel];
+                s.rotate_left(1);
+                s[conv_kernel - 1] = xbc[ch];
+                let w = &weight[ch * conv_kernel..(ch + 1) * conv_kernel];
+                let sum = s.iter().zip(w).map(|(a, b)| a * b).sum::<f32>() + bias[ch];
+                want_out.push(silu_ref(sum));
+            }
+            nf_buf.zero_at(&stream, 0, 4).expect("zero nf");
+            ctx.mamba_conv1d_step_fast(
                 &stream,
                 MambaConv1dCall {
                     conv_state: st_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
@@ -1055,343 +815,79 @@ mod tests {
                     bias: b_buf.range(0, conv_dim * 4).unwrap(),
                     out: out_buf.range(0, conv_dim * 4).unwrap(),
                     nonfinite: nf_buf.range(0, 4).unwrap(),
-                    conv_dim: 0,
-                    conv_kernel,
-                }
-            ),
-            Err(EngError::BadRequest(_))
-        ));
-        assert!(matches!(
-            ctx.mamba_conv1d_step(
-                &stream,
-                MambaConv1dCall {
-                    conv_state: st_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
-                    xbc: xbc_buf.range(0, conv_dim * 4).unwrap(),
-                    weight: w_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
-                    bias: b_buf.range(0, conv_dim * 4).unwrap(),
-                    out: st_buf.range(0, conv_dim * 4).unwrap(),
-                    nonfinite: nf_buf.range(0, 4).unwrap(),
                     conv_dim,
                     conv_kernel,
-                }
-            ),
-            Err(EngError::BadRequest(_))
-        ));
-
-        let mut want_out = Vec::with_capacity(conv_dim);
-        for ch in 0..conv_dim {
-            let s = &mut st_ref[ch * conv_kernel..(ch + 1) * conv_kernel];
-            s.rotate_left(1);
-            s[conv_kernel - 1] = xbc[ch];
-            let w = &weight[ch * conv_kernel..(ch + 1) * conv_kernel];
-            let sum = s.iter().zip(w).map(|(a, b)| a * b).sum::<f32>() + bias[ch];
-            want_out.push(silu_ref(sum));
+                },
+            )
+            .expect("conv1d fast launch");
+            stream.synchronize().expect("sync");
+            assert_eq!(read_u32(&ctx, &nf_buf), 0);
+            assert_close(
+                "conv1d_out",
+                &testkit::floats(&testkit::read_bytes(&ctx, &out_buf, conv_dim * 4)),
+                &want_out,
+                1e-5,
+            );
+            assert_close(
+                "conv1d_state",
+                &testkit::floats(&testkit::read_bytes(
+                    &ctx,
+                    &st_buf,
+                    conv_dim * conv_kernel * 4,
+                )),
+                &st_ref,
+                0.0,
+            );
         }
-
-        ctx.mamba_conv1d_step(
-            &stream,
-            MambaConv1dCall {
-                conv_state: st_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
-                xbc: xbc_buf.range(0, conv_dim * 4).unwrap(),
-                weight: w_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
-                bias: b_buf.range(0, conv_dim * 4).unwrap(),
-                out: out_buf.range(0, conv_dim * 4).unwrap(),
-                nonfinite: nf_buf.range(0, 4).unwrap(),
-                conv_dim,
-                conv_kernel,
-            },
-        )
-        .expect("conv1d launch");
-        stream.synchronize().expect("sync");
-
-        assert_eq!(read_u32(&ctx, &nf_buf), 0);
-        let got_out = testkit::floats(&testkit::read_bytes(&ctx, &out_buf, conv_dim * 4));
-        let got_st = testkit::floats(&testkit::read_bytes(
-            &ctx,
-            &st_buf,
-            conv_dim * conv_kernel * 4,
-        ));
-        assert_close("conv1d_out", &got_out, &want_out, 1e-5);
-        assert_close("conv1d_state", &got_st, &st_ref, 0.0);
         testkit::record_gpu_passed(NAME);
     }
 
     #[test]
-    fn mamba_ssm_step_matches_host_and_rejects_bad_calls() {
-        const NAME: &str = "mamba_ssm_step_matches_host_and_rejects_bad_calls";
-        if !testkit::device_present(NAME) {
-            return;
-        }
-        let ctx = CudaContext::new().expect("context");
-        let stream = ctx.stream().expect("stream");
-        let mut rng = Rng::new(0x55AA_51E9);
-        let (num_heads, head_dim, state_size, n_groups) = (4usize, 8usize, 16usize, 2usize);
-        let total = num_heads * head_dim;
-        let time_step_min = 0.001f32;
-        let mut st_ref = draw(&mut rng, total * state_size, 0.4);
-        let x = draw(&mut rng, total, 0.8);
-        let b = draw(&mut rng, n_groups * state_size, 0.5);
-        let c = draw(&mut rng, n_groups * state_size, 0.5);
-        // Exercise threshold-20 softplus shortcut, normal range, and lower dt clamp.
-        let dt = vec![25.0, -10.0, 0.25, -1.5];
-        let dt_bias = vec![0.5, 0.0, -0.1, 0.2];
-        let a_log = vec![-2.0, 0.1, -0.7, 0.5];
-        let d = vec![0.25, -0.5, 1.0, 0.0];
-
-        let st_buf = testkit::upload_f32(&ctx, &st_ref);
-        let x_buf = testkit::upload_f32(&ctx, &x);
-        let b_buf = testkit::upload_f32(&ctx, &b);
-        let c_buf = testkit::upload_f32(&ctx, &c);
-        let dt_buf = testkit::upload_f32(&ctx, &dt);
-        let dtb_buf = testkit::upload_f32(&ctx, &dt_bias);
-        let al_buf = testkit::upload_f32(&ctx, &a_log);
-        let d_buf = testkit::upload_f32(&ctx, &d);
-        let out_buf = testkit::upload_f32(&ctx, &vec![0.0; total]);
-        let nf_buf = testkit::upload_f32(&ctx, &[0.0]);
-
-        assert!(matches!(
-            ctx.mamba_ssm_step(
-                &stream,
-                MambaSsmCall {
-                    ssm_state: st_buf.range(0, total * state_size * 4).unwrap(),
-                    x: x_buf.range(0, total * 4).unwrap(),
-                    b: b_buf.range(0, n_groups * state_size * 4).unwrap(),
-                    c: c_buf.range(0, n_groups * state_size * 4).unwrap(),
-                    dt: dt_buf.range(0, num_heads * 4).unwrap(),
-                    dt_bias: dtb_buf.range(0, num_heads * 4).unwrap(),
-                    a_log: al_buf.range(0, num_heads * 4).unwrap(),
-                    d: d_buf.range(0, num_heads * 4).unwrap(),
-                    out: out_buf.range(0, total * 4).unwrap(),
-                    nonfinite: nf_buf.range(0, 4).unwrap(),
-                    num_heads,
-                    head_dim,
-                    state_size,
-                    n_groups: 3,
-                    time_step_min,
-                }
-            ),
-            Err(EngError::BadRequest(_))
-        ));
-
-        let mut want_out = vec![0.0; total];
-        for h in 0..num_heads {
-            let step = softplus_ref(dt[h] + dt_bias[h]).max(time_step_min);
-            let a = -a_log[h].exp();
-            let decay = (step * a).exp();
-            let group = h / (num_heads / n_groups);
-            for dim in 0..head_dim {
-                let i = h * head_dim + dim;
-                let mut y = 0.0f32;
-                for n in 0..state_size {
-                    let s = &mut st_ref[i * state_size + n];
-                    let go = group * state_size + n;
-                    *s = *s * decay + (step * b[go]) * x[i];
-                    y += *s * c[go];
-                }
-                want_out[i] = y + d[h] * x[i];
-            }
-        }
-
-        ctx.mamba_ssm_step(
-            &stream,
-            MambaSsmCall {
-                ssm_state: st_buf.range(0, total * state_size * 4).unwrap(),
-                x: x_buf.range(0, total * 4).unwrap(),
-                b: b_buf.range(0, n_groups * state_size * 4).unwrap(),
-                c: c_buf.range(0, n_groups * state_size * 4).unwrap(),
-                dt: dt_buf.range(0, num_heads * 4).unwrap(),
-                dt_bias: dtb_buf.range(0, num_heads * 4).unwrap(),
-                a_log: al_buf.range(0, num_heads * 4).unwrap(),
-                d: d_buf.range(0, num_heads * 4).unwrap(),
-                out: out_buf.range(0, total * 4).unwrap(),
-                nonfinite: nf_buf.range(0, 4).unwrap(),
-                num_heads,
-                head_dim,
-                state_size,
-                n_groups,
-                time_step_min,
-            },
-        )
-        .expect("ssm launch");
-        stream.synchronize().expect("sync");
-
-        assert_eq!(read_u32(&ctx, &nf_buf), 0);
-        let got_out = testkit::floats(&testkit::read_bytes(&ctx, &out_buf, total * 4));
-        let got_st = testkit::floats(&testkit::read_bytes(&ctx, &st_buf, total * state_size * 4));
-        assert_close("ssm_out", &got_out, &want_out, 1e-5);
-        assert_close("ssm_state", &got_st, &st_ref, 1e-5);
-        testkit::record_gpu_passed(NAME);
-    }
-
-    #[test]
-    fn mamba_gated_norm_and_residual_match_host_and_reject_bad_calls() {
-        const NAME: &str = "mamba_gated_norm_and_residual_match_host_and_reject_bad_calls";
-        if !testkit::device_present(NAME) {
-            return;
-        }
-        let ctx = CudaContext::new().expect("context");
-        let stream = ctx.stream().expect("stream");
-        let mut rng = Rng::new(0x6A7E_D001);
-        let (total, group_size, eps) = (32usize, 16usize, 1e-5f32);
-        let scan = draw(&mut rng, total, 1.0);
-        let gate = draw(&mut rng, total, 1.5);
-        let weight = draw(&mut rng, total, 0.8);
-        let resid = draw(&mut rng, total, 0.6);
-
-        let scan_buf = testkit::upload_f32(&ctx, &scan);
-        let gate_buf = testkit::upload_f32(&ctx, &gate);
-        let w_buf = testkit::upload_f32(&ctx, &weight);
-        let norm_out_buf = testkit::upload_f32(&ctx, &vec![0.0; total]);
-        let resid_buf = testkit::upload_f32(&ctx, &resid);
-        let out_buf = testkit::upload_f32(&ctx, &vec![0.0; total]);
-        let nf_buf = testkit::upload_f32(&ctx, &[0.0]);
-
-        assert!(matches!(
-            ctx.mamba_gated_norm(
-                &stream,
-                MambaGatedNormCall {
-                    scan: scan_buf.range(0, total * 4).unwrap(),
-                    gate: gate_buf.range(0, total * 4).unwrap(),
-                    weight: w_buf.range(0, total * 4).unwrap(),
-                    out: norm_out_buf.range(0, total * 4).unwrap(),
-                    nonfinite: nf_buf.range(0, 4).unwrap(),
-                    total,
-                    group_size: 12,
-                    eps,
-                }
-            ),
-            Err(EngError::BadRequest(_))
-        ));
-
-        let mut want_norm = Vec::with_capacity(total);
-        for ((sc, gt), w) in scan
-            .chunks_exact(group_size)
-            .zip(gate.chunks_exact(group_size))
-            .zip(weight.chunks_exact(group_size))
-        {
-            let gated: Vec<f32> = sc.iter().zip(gt).map(|(&s, &g)| s * silu_ref(g)).collect();
-            let var = gated.iter().map(|v| v * v).sum::<f32>() / group_size as f32 + eps;
-            let inv = var.sqrt().recip();
-            for (&g, &wi) in gated.iter().zip(w) {
-                want_norm.push((g * inv) * wi);
-            }
-        }
-        let want_res: Vec<f32> = want_norm.iter().zip(&resid).map(|(&y, &r)| y + r).collect();
-
-        ctx.mamba_gated_norm(
-            &stream,
-            MambaGatedNormCall {
-                scan: scan_buf.range(0, total * 4).unwrap(),
-                gate: gate_buf.range(0, total * 4).unwrap(),
-                weight: w_buf.range(0, total * 4).unwrap(),
-                out: norm_out_buf.range(0, total * 4).unwrap(),
-                nonfinite: nf_buf.range(0, 4).unwrap(),
-                total,
-                group_size,
-                eps,
-            },
-        )
-        .expect("gated_norm launch");
-        ctx.mamba_residual_add(
-            &stream,
-            MambaResidualCall {
-                y: norm_out_buf.range(0, total * 4).unwrap(),
-                residual: resid_buf.range(0, total * 4).unwrap(),
-                out: out_buf.range(0, total * 4).unwrap(),
-                nonfinite: nf_buf.range(0, 4).unwrap(),
-                total,
-            },
-        )
-        .expect("residual launch");
-        stream.synchronize().expect("sync");
-
-        assert_eq!(read_u32(&ctx, &nf_buf), 0);
-        let got_norm = testkit::floats(&testkit::read_bytes(&ctx, &norm_out_buf, total * 4));
-        let got_res = testkit::floats(&testkit::read_bytes(&ctx, &out_buf, total * 4));
-        assert_close("gated_norm", &got_norm, &want_norm, 1e-5);
-        assert_close("residual", &got_res, &want_res, 1e-5);
-        testkit::record_gpu_passed(NAME);
-    }
-
-    #[test]
-    fn mamba_fast_kernels_match_reference_and_fused_gate() {
-        const NAME: &str = "mamba_fast_kernels_match_reference_and_fused_gate";
+    fn mamba_ssm_and_gated_norm_fast_match_host_and_reject_bad_calls() {
+        const NAME: &str = "mamba_ssm_and_gated_norm_fast_match_host_and_reject_bad_calls";
         if !testkit::device_present(NAME) {
             return;
         }
         let ctx = CudaContext::new().expect("context");
         let stream = ctx.stream().expect("stream");
         let nf_buf = testkit::upload_f32(&ctx, &[0.0]);
-
-        // Test both vec4 (state_size=128) and scalar warp fallback (state_size=18).
-        for &(num_heads, head_dim, state_size, n_groups, conv_kernel) in
-            &[(8usize, 8usize, 128usize, 2usize, 4usize), (4, 6, 18, 2, 3)]
+        for &(num_heads, head_dim, state_size, n_groups) in
+            &[(4usize, 8usize, 128usize, 2usize), (4, 6, 18, 2)]
         {
             let mut rng = Rng::new(0xFA57_0000 ^ state_size as u64);
             let total = num_heads * head_dim;
-            let conv_dim = total + 2 * n_groups * state_size;
             let group_size = total / n_groups;
-            let time_step_min = 0.001f32;
-            let eps = 1e-5f32;
-
-            let cs_init = draw(&mut rng, conv_dim * conv_kernel, 0.5);
-            let xbc = draw(&mut rng, conv_dim, 1.2);
-            let cw = draw(&mut rng, conv_dim * conv_kernel, 0.4);
-            let cb = draw(&mut rng, conv_dim, 0.2);
-
-            let ss_init = draw(&mut rng, total * state_size, 0.3);
-            let dt = draw(&mut rng, num_heads, 1.5);
-            let dtb = draw(&mut rng, num_heads, 0.2);
-            let al = draw(&mut rng, num_heads, 0.8);
+            let (time_step_min, eps) = (0.001f32, 1e-5f32);
+            let mut st_ref = draw(&mut rng, total * state_size, 0.3);
+            let x = draw(&mut rng, total, 0.8);
+            let b = draw(&mut rng, n_groups * state_size, 0.5);
+            let c = draw(&mut rng, n_groups * state_size, 0.5);
+            let dt = vec![25.0, -10.0, 0.25, -1.5];
+            let dt_bias = draw(&mut rng, num_heads, 0.2);
+            let a_log = draw(&mut rng, num_heads, 0.6);
             let d = draw(&mut rng, num_heads, 0.5);
             let gate = draw(&mut rng, total, 1.3);
             let nw = draw(&mut rng, total, 0.7);
-            let resid = draw(&mut rng, total, 0.6);
-
-            // Reference buffers.
-            let cs_ref = testkit::upload_f32(&ctx, &cs_init);
-            let ss_ref = testkit::upload_f32(&ctx, &ss_init);
-            let conv_out_ref = testkit::upload_f32(&ctx, &vec![0.0; conv_dim]);
-            let scan_ref = testkit::upload_f32(&ctx, &vec![0.0; total]);
-            let norm_ref = testkit::upload_f32(&ctx, &vec![0.0; total]);
-            let res_ref = testkit::upload_f32(&ctx, &vec![0.0; total]);
-
-            // Fast buffers.
-            let cs_fast = testkit::upload_f32(&ctx, &cs_init);
-            let ss_fast = testkit::upload_f32(&ctx, &ss_init);
-            let conv_out_fast = testkit::upload_f32(&ctx, &vec![0.0; conv_dim]);
-            let scan_fast = testkit::upload_f32(&ctx, &vec![0.0; total]);
-            let norm_fast = testkit::upload_f32(&ctx, &vec![0.0; total]);
-            let res_fast = testkit::upload_f32(&ctx, &vec![0.0; total]);
-
-            // Shared read-only buffers.
-            let xbc_b = testkit::upload_f32(&ctx, &xbc);
-            let cw_b = testkit::upload_f32(&ctx, &cw);
-            let cb_b = testkit::upload_f32(&ctx, &cb);
+            let ss_fast = testkit::upload_f32(&ctx, &st_ref);
+            let x_b = testkit::upload_f32(&ctx, &x);
+            let b_b = testkit::upload_f32(&ctx, &b);
+            let c_b = testkit::upload_f32(&ctx, &c);
             let dt_b = testkit::upload_f32(&ctx, &dt);
-            let dtb_b = testkit::upload_f32(&ctx, &dtb);
-            let al_b = testkit::upload_f32(&ctx, &al);
+            let dtb_b = testkit::upload_f32(&ctx, &dt_bias);
+            let al_b = testkit::upload_f32(&ctx, &a_log);
             let d_b = testkit::upload_f32(&ctx, &d);
             let gate_b = testkit::upload_f32(&ctx, &gate);
             let nw_b = testkit::upload_f32(&ctx, &nw);
-            let resid_b = testkit::upload_f32(&ctx, &resid);
-
-            // Host refusals must not latch TERMINAL.
+            let scan_fast = testkit::upload_f32(&ctx, &vec![0.0; total]);
+            let norm_fast = testkit::upload_f32(&ctx, &vec![0.0; total]);
             assert!(matches!(
                 ctx.mamba_ssm_step_fast(
                     &stream,
                     MambaSsmCall {
                         ssm_state: ss_fast.range(0, total * state_size * 4).unwrap(),
-                        x: conv_out_fast.range(0, total * 4).unwrap(),
-                        b: conv_out_fast
-                            .range(total * 4, n_groups * state_size * 4)
-                            .unwrap(),
-                        c: conv_out_fast
-                            .range(
-                                (total + n_groups * state_size) * 4,
-                                n_groups * state_size * 4
-                            )
-                            .unwrap(),
+                        x: x_b.range(0, total * 4).unwrap(),
+                        b: b_b.range(0, n_groups * state_size * 4).unwrap(),
+                        c: c_b.range(0, n_groups * state_size * 4).unwrap(),
                         dt: dt_b.range(0, num_heads * 4).unwrap(),
                         dt_bias: dtb_b.range(0, num_heads * 4).unwrap(),
                         a_log: al_b.range(0, num_heads * 4).unwrap(),
@@ -1422,101 +918,42 @@ mod tests {
                 ),
                 Err(EngError::BadRequest(_))
             ));
-
-            // Run reference chain.
-            let b_off = total * 4;
-            let c_off = (total + n_groups * state_size) * 4;
-            ctx.mamba_conv1d_step(
-                &stream,
-                MambaConv1dCall {
-                    conv_state: cs_ref.range(0, conv_dim * conv_kernel * 4).unwrap(),
-                    xbc: xbc_b.range(0, conv_dim * 4).unwrap(),
-                    weight: cw_b.range(0, conv_dim * conv_kernel * 4).unwrap(),
-                    bias: cb_b.range(0, conv_dim * 4).unwrap(),
-                    out: conv_out_ref.range(0, conv_dim * 4).unwrap(),
-                    nonfinite: nf_buf.range(0, 4).unwrap(),
-                    conv_dim,
-                    conv_kernel,
-                },
-            )
-            .expect("ref conv");
-            ctx.mamba_ssm_step(
-                &stream,
-                MambaSsmCall {
-                    ssm_state: ss_ref.range(0, total * state_size * 4).unwrap(),
-                    x: conv_out_ref.range(0, total * 4).unwrap(),
-                    b: conv_out_ref
-                        .range(b_off, n_groups * state_size * 4)
-                        .unwrap(),
-                    c: conv_out_ref
-                        .range(c_off, n_groups * state_size * 4)
-                        .unwrap(),
-                    dt: dt_b.range(0, num_heads * 4).unwrap(),
-                    dt_bias: dtb_b.range(0, num_heads * 4).unwrap(),
-                    a_log: al_b.range(0, num_heads * 4).unwrap(),
-                    d: d_b.range(0, num_heads * 4).unwrap(),
-                    out: scan_ref.range(0, total * 4).unwrap(),
-                    nonfinite: nf_buf.range(0, 4).unwrap(),
-                    num_heads,
-                    head_dim,
-                    state_size,
-                    n_groups,
-                    time_step_min,
-                },
-            )
-            .expect("ref ssm");
-            ctx.mamba_gated_norm(
-                &stream,
-                MambaGatedNormCall {
-                    scan: scan_ref.range(0, total * 4).unwrap(),
-                    gate: gate_b.range(0, total * 4).unwrap(),
-                    weight: nw_b.range(0, total * 4).unwrap(),
-                    out: norm_ref.range(0, total * 4).unwrap(),
-                    nonfinite: nf_buf.range(0, 4).unwrap(),
-                    total,
-                    group_size,
-                    eps,
-                },
-            )
-            .expect("ref norm");
-            ctx.mamba_residual_add(
-                &stream,
-                MambaResidualCall {
-                    y: norm_ref.range(0, total * 4).unwrap(),
-                    residual: resid_b.range(0, total * 4).unwrap(),
-                    out: res_ref.range(0, total * 4).unwrap(),
-                    nonfinite: nf_buf.range(0, 4).unwrap(),
-                    total,
-                },
-            )
-            .expect("ref res");
-
-            // Run fast chain (zero memsets, fused SiLU gate in ssm_step_fast).
-            ctx.mamba_conv1d_step_fast(
-                &stream,
-                MambaConv1dCall {
-                    conv_state: cs_fast.range(0, conv_dim * conv_kernel * 4).unwrap(),
-                    xbc: xbc_b.range(0, conv_dim * 4).unwrap(),
-                    weight: cw_b.range(0, conv_dim * conv_kernel * 4).unwrap(),
-                    bias: cb_b.range(0, conv_dim * 4).unwrap(),
-                    out: conv_out_fast.range(0, conv_dim * 4).unwrap(),
-                    nonfinite: nf_buf.range(0, 4).unwrap(),
-                    conv_dim,
-                    conv_kernel,
-                },
-            )
-            .expect("fast conv");
+            let mut want_scan = vec![0.0f32; total];
+            for h in 0..num_heads {
+                let step = softplus_ref(dt[h] + dt_bias[h]).max(time_step_min);
+                let decay = (step * (-a_log[h].exp())).exp();
+                let group = h / (num_heads / n_groups);
+                for dim in 0..head_dim {
+                    let i = h * head_dim + dim;
+                    let mut y = 0.0f32;
+                    for n in 0..state_size {
+                        let s = &mut st_ref[i * state_size + n];
+                        let go = group * state_size + n;
+                        *s = *s * decay + (step * b[go]) * x[i];
+                        y += *s * c[go];
+                    }
+                    want_scan[i] = (y + d[h] * x[i]) * silu_ref(gate[i]);
+                }
+            }
+            let mut want_norm = Vec::with_capacity(total);
+            for (sc, w) in want_scan
+                .chunks_exact(group_size)
+                .zip(nw.chunks_exact(group_size))
+            {
+                let var = sc.iter().map(|v| v * v).sum::<f32>() / group_size as f32 + eps;
+                let inv = var.sqrt().recip();
+                for (&g, &wi) in sc.iter().zip(w) {
+                    want_norm.push((g * inv) * wi);
+                }
+            }
+            nf_buf.zero_at(&stream, 0, 4).expect("zero nf");
             ctx.mamba_ssm_step_fast(
                 &stream,
                 MambaSsmCall {
                     ssm_state: ss_fast.range(0, total * state_size * 4).unwrap(),
-                    x: conv_out_fast.range(0, total * 4).unwrap(),
-                    b: conv_out_fast
-                        .range(b_off, n_groups * state_size * 4)
-                        .unwrap(),
-                    c: conv_out_fast
-                        .range(c_off, n_groups * state_size * 4)
-                        .unwrap(),
+                    x: x_b.range(0, total * 4).unwrap(),
+                    b: b_b.range(0, n_groups * state_size * 4).unwrap(),
+                    c: c_b.range(0, n_groups * state_size * 4).unwrap(),
                     dt: dt_b.range(0, num_heads * 4).unwrap(),
                     dt_bias: dtb_b.range(0, num_heads * 4).unwrap(),
                     a_log: al_b.range(0, num_heads * 4).unwrap(),
@@ -1544,395 +981,22 @@ mod tests {
                 eps,
             )
             .expect("fast norm");
-            ctx.mamba_residual_add_fast(
-                &stream,
-                MambaResidualCall {
-                    y: norm_fast.range(0, total * 4).unwrap(),
-                    residual: resid_b.range(0, total * 4).unwrap(),
-                    out: res_fast.range(0, total * 4).unwrap(),
-                    nonfinite: nf_buf.range(0, 4).unwrap(),
-                    total,
-                },
-            )
-            .expect("fast res");
             stream.synchronize().expect("sync");
-
             assert_eq!(read_u32(&ctx, &nf_buf), 0);
-            let r_cs = testkit::floats(&testkit::read_bytes(
-                &ctx,
-                &cs_ref,
-                conv_dim * conv_kernel * 4,
-            ));
-            let f_cs = testkit::floats(&testkit::read_bytes(
-                &ctx,
-                &cs_fast,
-                conv_dim * conv_kernel * 4,
-            ));
-            let r_ss = testkit::floats(&testkit::read_bytes(&ctx, &ss_ref, total * state_size * 4));
-            let f_ss =
-                testkit::floats(&testkit::read_bytes(&ctx, &ss_fast, total * state_size * 4));
-            let r_out = testkit::floats(&testkit::read_bytes(&ctx, &res_ref, total * 4));
-            let f_out = testkit::floats(&testkit::read_bytes(&ctx, &res_fast, total * 4));
-            assert_close("fast_conv_state", &f_cs, &r_cs, 0.0);
-            assert_close("fast_ssm_state", &f_ss, &r_ss, 1e-5);
-            assert_close("fast_final_out", &f_out, &r_out, 1e-4);
+            assert_close(
+                "fast_ssm_state",
+                &testkit::floats(&testkit::read_bytes(&ctx, &ss_fast, total * state_size * 4)),
+                &st_ref,
+                1e-5,
+            );
+            assert_close(
+                "fast_gated_norm",
+                &testkit::floats(&testkit::read_bytes(&ctx, &norm_fast, total * 4)),
+                &want_norm,
+                1e-4,
+            );
         }
         testkit::record_gpu_passed(NAME);
-    }
-
-    #[test]
-    #[ignore = "GPU microbenchmark: run explicitly via fifi-gpu-run -- --ignored --nocapture"]
-    fn bench_mamba_step_cascade3() {
-        const NAME: &str = "bench_mamba_step_cascade3";
-        if !testkit::device_present(NAME) {
-            return;
-        }
-        let ctx = CudaContext::new().expect("context");
-        let stream = ctx.stream().expect("stream");
-        let (num_heads, head_dim, state_size, n_groups, conv_kernel, layers) =
-            (64usize, 64usize, 128usize, 8usize, 4usize, 23usize);
-        let total = num_heads * head_dim; // 4096
-        let conv_dim = total + 2 * n_groups * state_size; // 6144
-        let group_size = total / n_groups; // 512
-        let b_off = total * 4;
-        let c_off = (total + n_groups * state_size) * 4;
-        let time_step_min = 0.001f32;
-        let eps = 1e-5f32;
-
-        let mut rng = Rng::new(0xCA5C_ADE3);
-        let cs_buf = testkit::upload_f32(&ctx, &draw(&mut rng, conv_dim * conv_kernel, 0.1));
-        let ss_buf = testkit::upload_f32(&ctx, &draw(&mut rng, total * state_size, 0.05));
-        let xbc_buf = testkit::upload_f32(&ctx, &draw(&mut rng, conv_dim, 0.2));
-        let cw_buf = testkit::upload_f32(&ctx, &draw(&mut rng, conv_dim * conv_kernel, 0.1));
-        let cb_buf = testkit::upload_f32(&ctx, &draw(&mut rng, conv_dim, 0.05));
-        let dt_buf = testkit::upload_f32(&ctx, &draw(&mut rng, num_heads, 0.5));
-        let dtb_buf = testkit::upload_f32(&ctx, &draw(&mut rng, num_heads, 0.1));
-        let al_buf = testkit::upload_f32(&ctx, &draw(&mut rng, num_heads, 0.3));
-        let d_buf = testkit::upload_f32(&ctx, &draw(&mut rng, num_heads, 0.2));
-        let gate_buf = testkit::upload_f32(&ctx, &draw(&mut rng, total, 0.3));
-        let nw_buf = testkit::upload_f32(&ctx, &draw(&mut rng, total, 0.3));
-        let resid_buf = testkit::upload_f32(&ctx, &draw(&mut rng, total, 0.2));
-        let conv_out = testkit::upload_f32(&ctx, &vec![0.0; conv_dim]);
-        let scan_buf = testkit::upload_f32(&ctx, &vec![0.0; total]);
-        let norm_buf = testkit::upload_f32(&ctx, &vec![0.0; total]);
-        let out_buf = testkit::upload_f32(&ctx, &vec![0.0; total]);
-        let nf_buf = testkit::upload_f32(&ctx, &[0.0]);
-
-        let run_ref = || {
-            for _ in 0..layers {
-                ctx.mamba_conv1d_step(
-                    &stream,
-                    MambaConv1dCall {
-                        conv_state: cs_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
-                        xbc: xbc_buf.range(0, conv_dim * 4).unwrap(),
-                        weight: cw_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
-                        bias: cb_buf.range(0, conv_dim * 4).unwrap(),
-                        out: conv_out.range(0, conv_dim * 4).unwrap(),
-                        nonfinite: nf_buf.range(0, 4).unwrap(),
-                        conv_dim,
-                        conv_kernel,
-                    },
-                )
-                .unwrap();
-                ctx.mamba_ssm_step(
-                    &stream,
-                    MambaSsmCall {
-                        ssm_state: ss_buf.range(0, total * state_size * 4).unwrap(),
-                        x: conv_out.range(0, total * 4).unwrap(),
-                        b: conv_out.range(b_off, n_groups * state_size * 4).unwrap(),
-                        c: conv_out.range(c_off, n_groups * state_size * 4).unwrap(),
-                        dt: dt_buf.range(0, num_heads * 4).unwrap(),
-                        dt_bias: dtb_buf.range(0, num_heads * 4).unwrap(),
-                        a_log: al_buf.range(0, num_heads * 4).unwrap(),
-                        d: d_buf.range(0, num_heads * 4).unwrap(),
-                        out: scan_buf.range(0, total * 4).unwrap(),
-                        nonfinite: nf_buf.range(0, 4).unwrap(),
-                        num_heads,
-                        head_dim,
-                        state_size,
-                        n_groups,
-                        time_step_min,
-                    },
-                )
-                .unwrap();
-                ctx.mamba_gated_norm(
-                    &stream,
-                    MambaGatedNormCall {
-                        scan: scan_buf.range(0, total * 4).unwrap(),
-                        gate: gate_buf.range(0, total * 4).unwrap(),
-                        weight: nw_buf.range(0, total * 4).unwrap(),
-                        out: norm_buf.range(0, total * 4).unwrap(),
-                        nonfinite: nf_buf.range(0, 4).unwrap(),
-                        total,
-                        group_size,
-                        eps,
-                    },
-                )
-                .unwrap();
-                ctx.mamba_residual_add(
-                    &stream,
-                    MambaResidualCall {
-                        y: norm_buf.range(0, total * 4).unwrap(),
-                        residual: resid_buf.range(0, total * 4).unwrap(),
-                        out: out_buf.range(0, total * 4).unwrap(),
-                        nonfinite: nf_buf.range(0, 4).unwrap(),
-                        total,
-                    },
-                )
-                .unwrap();
-            }
-        };
-
-        let run_fast = || {
-            for _ in 0..layers {
-                ctx.mamba_conv1d_step_fast(
-                    &stream,
-                    MambaConv1dCall {
-                        conv_state: cs_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
-                        xbc: xbc_buf.range(0, conv_dim * 4).unwrap(),
-                        weight: cw_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
-                        bias: cb_buf.range(0, conv_dim * 4).unwrap(),
-                        out: conv_out.range(0, conv_dim * 4).unwrap(),
-                        nonfinite: nf_buf.range(0, 4).unwrap(),
-                        conv_dim,
-                        conv_kernel,
-                    },
-                )
-                .unwrap();
-                ctx.mamba_ssm_step_fast(
-                    &stream,
-                    MambaSsmCall {
-                        ssm_state: ss_buf.range(0, total * state_size * 4).unwrap(),
-                        x: conv_out.range(0, total * 4).unwrap(),
-                        b: conv_out.range(b_off, n_groups * state_size * 4).unwrap(),
-                        c: conv_out.range(c_off, n_groups * state_size * 4).unwrap(),
-                        dt: dt_buf.range(0, num_heads * 4).unwrap(),
-                        dt_bias: dtb_buf.range(0, num_heads * 4).unwrap(),
-                        a_log: al_buf.range(0, num_heads * 4).unwrap(),
-                        d: d_buf.range(0, num_heads * 4).unwrap(),
-                        out: scan_buf.range(0, total * 4).unwrap(),
-                        nonfinite: nf_buf.range(0, 4).unwrap(),
-                        num_heads,
-                        head_dim,
-                        state_size,
-                        n_groups,
-                        time_step_min,
-                    },
-                    Some(gate_buf.range(0, total * 4).unwrap()),
-                )
-                .unwrap();
-                ctx.mamba_gated_norm_fast(
-                    &stream,
-                    scan_buf.range(0, total * 4).unwrap(),
-                    None,
-                    nw_buf.range(0, total * 4).unwrap(),
-                    norm_buf.range(0, total * 4).unwrap(),
-                    nf_buf.range(0, 4).unwrap(),
-                    total,
-                    group_size,
-                    eps,
-                )
-                .unwrap();
-                ctx.mamba_residual_add_fast(
-                    &stream,
-                    MambaResidualCall {
-                        y: norm_buf.range(0, total * 4).unwrap(),
-                        residual: resid_buf.range(0, total * 4).unwrap(),
-                        out: out_buf.range(0, total * 4).unwrap(),
-                        nonfinite: nf_buf.range(0, 4).unwrap(),
-                        total,
-                    },
-                )
-                .unwrap();
-            }
-        };
-
-        let (warmup, iters) = (5usize, 50usize);
-        for _ in 0..warmup {
-            run_ref();
-        }
-        stream.synchronize().unwrap();
-        let t0 = std::time::Instant::now();
-        for _ in 0..iters {
-            run_ref();
-        }
-        stream.synchronize().unwrap();
-        let ref_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
-
-        for _ in 0..warmup {
-            run_fast();
-        }
-        stream.synchronize().unwrap();
-        let t1 = std::time::Instant::now();
-        for _ in 0..iters {
-            run_fast();
-        }
-        stream.synchronize().unwrap();
-        let fast_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
-
-        println!(
-            "mamba_step_cascade3 (23 layers, 1-layer-buf L2-hot): ref={ref_us:.1} us/tok ({:.2} us/layer) fast={fast_us:.1} us/tok ({:.2} us/layer) speedup={:.2}x",
-            ref_us / layers as f64,
-            fast_us / layers as f64,
-            ref_us / fast_us
-        );
-        // Also measure HBM-cold realistic 23 distinct layer state buffers (46 MiB SSM state).
-        let ss_layers: Vec<_> = (0..layers)
-            .map(|_| testkit::upload_f32(&ctx, &vec![0.01f32; total * state_size]))
-            .collect();
-        let run_ref_cold = || {
-            for ss in &ss_layers {
-                ctx.mamba_conv1d_step(
-                    &stream,
-                    MambaConv1dCall {
-                        conv_state: cs_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
-                        xbc: xbc_buf.range(0, conv_dim * 4).unwrap(),
-                        weight: cw_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
-                        bias: cb_buf.range(0, conv_dim * 4).unwrap(),
-                        out: conv_out.range(0, conv_dim * 4).unwrap(),
-                        nonfinite: nf_buf.range(0, 4).unwrap(),
-                        conv_dim,
-                        conv_kernel,
-                    },
-                )
-                .unwrap();
-                ctx.mamba_ssm_step(
-                    &stream,
-                    MambaSsmCall {
-                        ssm_state: ss.range(0, total * state_size * 4).unwrap(),
-                        x: conv_out.range(0, total * 4).unwrap(),
-                        b: conv_out.range(b_off, n_groups * state_size * 4).unwrap(),
-                        c: conv_out.range(c_off, n_groups * state_size * 4).unwrap(),
-                        dt: dt_buf.range(0, num_heads * 4).unwrap(),
-                        dt_bias: dtb_buf.range(0, num_heads * 4).unwrap(),
-                        a_log: al_buf.range(0, num_heads * 4).unwrap(),
-                        d: d_buf.range(0, num_heads * 4).unwrap(),
-                        out: scan_buf.range(0, total * 4).unwrap(),
-                        nonfinite: nf_buf.range(0, 4).unwrap(),
-                        num_heads,
-                        head_dim,
-                        state_size,
-                        n_groups,
-                        time_step_min,
-                    },
-                )
-                .unwrap();
-                ctx.mamba_gated_norm(
-                    &stream,
-                    MambaGatedNormCall {
-                        scan: scan_buf.range(0, total * 4).unwrap(),
-                        gate: gate_buf.range(0, total * 4).unwrap(),
-                        weight: nw_buf.range(0, total * 4).unwrap(),
-                        out: norm_buf.range(0, total * 4).unwrap(),
-                        nonfinite: nf_buf.range(0, 4).unwrap(),
-                        total,
-                        group_size,
-                        eps,
-                    },
-                )
-                .unwrap();
-                ctx.mamba_residual_add(
-                    &stream,
-                    MambaResidualCall {
-                        y: norm_buf.range(0, total * 4).unwrap(),
-                        residual: resid_buf.range(0, total * 4).unwrap(),
-                        out: out_buf.range(0, total * 4).unwrap(),
-                        nonfinite: nf_buf.range(0, 4).unwrap(),
-                        total,
-                    },
-                )
-                .unwrap();
-            }
-        };
-        let run_fast_cold = || {
-            for ss in &ss_layers {
-                ctx.mamba_conv1d_step_fast(
-                    &stream,
-                    MambaConv1dCall {
-                        conv_state: cs_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
-                        xbc: xbc_buf.range(0, conv_dim * 4).unwrap(),
-                        weight: cw_buf.range(0, conv_dim * conv_kernel * 4).unwrap(),
-                        bias: cb_buf.range(0, conv_dim * 4).unwrap(),
-                        out: conv_out.range(0, conv_dim * 4).unwrap(),
-                        nonfinite: nf_buf.range(0, 4).unwrap(),
-                        conv_dim,
-                        conv_kernel,
-                    },
-                )
-                .unwrap();
-                ctx.mamba_ssm_step_fast(
-                    &stream,
-                    MambaSsmCall {
-                        ssm_state: ss.range(0, total * state_size * 4).unwrap(),
-                        x: conv_out.range(0, total * 4).unwrap(),
-                        b: conv_out.range(b_off, n_groups * state_size * 4).unwrap(),
-                        c: conv_out.range(c_off, n_groups * state_size * 4).unwrap(),
-                        dt: dt_buf.range(0, num_heads * 4).unwrap(),
-                        dt_bias: dtb_buf.range(0, num_heads * 4).unwrap(),
-                        a_log: al_buf.range(0, num_heads * 4).unwrap(),
-                        d: d_buf.range(0, num_heads * 4).unwrap(),
-                        out: scan_buf.range(0, total * 4).unwrap(),
-                        nonfinite: nf_buf.range(0, 4).unwrap(),
-                        num_heads,
-                        head_dim,
-                        state_size,
-                        n_groups,
-                        time_step_min,
-                    },
-                    Some(gate_buf.range(0, total * 4).unwrap()),
-                )
-                .unwrap();
-                ctx.mamba_gated_norm_fast(
-                    &stream,
-                    scan_buf.range(0, total * 4).unwrap(),
-                    None,
-                    nw_buf.range(0, total * 4).unwrap(),
-                    norm_buf.range(0, total * 4).unwrap(),
-                    nf_buf.range(0, 4).unwrap(),
-                    total,
-                    group_size,
-                    eps,
-                )
-                .unwrap();
-                ctx.mamba_residual_add_fast(
-                    &stream,
-                    MambaResidualCall {
-                        y: norm_buf.range(0, total * 4).unwrap(),
-                        residual: resid_buf.range(0, total * 4).unwrap(),
-                        out: out_buf.range(0, total * 4).unwrap(),
-                        nonfinite: nf_buf.range(0, 4).unwrap(),
-                        total,
-                    },
-                )
-                .unwrap();
-            }
-        };
-        for _ in 0..warmup {
-            run_ref_cold();
-        }
-        stream.synchronize().unwrap();
-        let t2 = std::time::Instant::now();
-        for _ in 0..iters {
-            run_ref_cold();
-        }
-        stream.synchronize().unwrap();
-        let ref_cold_us = t2.elapsed().as_secs_f64() * 1e6 / iters as f64;
-        for _ in 0..warmup {
-            run_fast_cold();
-        }
-        stream.synchronize().unwrap();
-        let t3 = std::time::Instant::now();
-        for _ in 0..iters {
-            run_fast_cold();
-        }
-        stream.synchronize().unwrap();
-        let fast_cold_us = t3.elapsed().as_secs_f64() * 1e6 / iters as f64;
-        println!(
-            "mamba_step_cascade3 (23 distinct layers, 46 MiB HBM-cold): ref={ref_cold_us:.1} us/tok ({:.2} us/layer) fast={fast_cold_us:.1} us/tok ({:.2} us/layer) speedup={:.2}x",
-            ref_cold_us / layers as f64,
-            fast_cold_us / layers as f64,
-            ref_cold_us / fast_cold_us
-        );
     }
 
     #[test]
