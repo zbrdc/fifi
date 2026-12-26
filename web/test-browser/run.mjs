@@ -5367,6 +5367,28 @@ try {
   check("Escape dismisses matches and returns to the composer", await evaluate(`
     !document.querySelector('.msg-match, .chat-find') && document.activeElement.id === 'composer-input'`));
 
+  // The user moved from the composer to the same chat's search controls during a file read.
+  const generations = await evaluate(`(() => {
+    window.__fakeChat = true;
+    const file = new File([], 'late.txt');
+    file.text = () => new Promise(resolve => { window.finishRead = resolve; });
+    const drop = new Event('drop', { bubbles: true });
+    drop.dataTransfer = { files: [file] };
+    document.querySelector('#composer-input').dispatchEvent(drop);
+    document.querySelector('.chat-open').click();
+    return window.__chatGen;
+  })()`);
+  await waitFor(() => evaluate("!!document.activeElement.closest('.chat-find')"), "search controls regain focus");
+  await evaluate("window.finishRead('do not submit'); true");
+  await waitFor(() => evaluate("document.querySelector('.paste-tray').textContent.includes('late.txt')"), "file read finished");
+  await send("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+  check("finishing a file read never redirects Enter from search to Send", await evaluate(`
+    window.__chatGen === ${generations} && !!document.querySelector('.msg-assistant.msg-match')
+    && document.querySelector('#composer-input').value === 'Unsent original'`));
+  await evaluate("window.__fakeChat = false; true");
+  await key("Escape", "Escape", 27);
+
   await evaluate(`(() => {
     const search = document.querySelector('.chat-search');
     search.value = 'fork only';
@@ -5379,6 +5401,49 @@ try {
   await waitFor(() => evaluate("document.querySelector('.chat-empty')?.textContent === 'No chats match the search.'"), "edited turns leave the search results");
   check("an edit removes stale matches without losing the new draft", await evaluate(`
     !document.querySelector('.msg-match, .chat-find, .chat-excerpt') && !window.searchReads && document.querySelector('#composer-input').value === 'Fork only.'`));
+
+  await evaluate(`(() => {
+    const getAll = IDBObjectStore.prototype.getAll;
+    IDBObjectStore.prototype.getAll = function () {
+      IDBObjectStore.prototype.getAll = getAll;
+      throw new Error('temporary outage');
+    };
+    document.querySelector('#new-chat').click();
+    return true;
+  })()`);
+  await waitFor(() => evaluate("document.querySelector('.chat-empty')?.textContent.startsWith('Saved chats could not be read')"), "temporary listing failure");
+  await evaluate(`(() => {
+    const search = document.querySelector('.chat-search');
+    search.focus();
+    search.value = 'Only in original';
+    search.dispatchEvent(new Event('input'));
+    return true;
+  })()`);
+  await waitFor(() => evaluate("!!document.querySelector('.chat-excerpt')"), "search recovers after the transient read failure", 3000);
+  const listReadsBefore = await evaluate("window.searchReads");
+  await evaluate("window.lastHit = document.querySelector('.chat-excerpt'); document.dispatchEvent(new Event('visibilitychange')); true");
+  await waitFor(() => evaluate("!window.lastHit.isConnected && !!document.querySelector('.chat-excerpt')"), "returning to the page refreshes chats");
+  check("a returning tab reads its chat list once", await evaluate(`window.searchReads === ${listReadsBefore + 1}`));
+
+  // A pending open can change the visible chat while the native picker is open.
+  await evaluate(`(() => {
+    const picker = document.querySelector('.composer input[type=file]');
+    picker.click = () => {};
+    document.querySelector('.attach-btn').click();
+    window.finishPick = () => {
+      const data = new DataTransfer();
+      data.items.add(new File(['private'], 'picked.txt'));
+      picker.files = data.files;
+      picker.dispatchEvent(new Event('change'));
+    };
+    document.querySelector('.chat-open').click();
+    return true;
+  })()`);
+  await waitFor(() => evaluate("!!document.querySelector('.msg-user.msg-match')"), "chat switched during selection");
+  await evaluate("window.finishPick(); document.querySelector('#new-chat').click(); true");
+  await waitFor(() => evaluate("document.querySelector('.paste-tray').textContent.includes('picked.txt')"), "file returns to the initially empty draft", 3000);
+  check("file selection belongs to the draft that opened the picker", await evaluate(`
+    document.querySelectorAll('.paste-chip').length === 1 && !document.querySelector('#composer-input').value`));
 
   // The page's egress, audited from the first request of the run until the page is navigated
   // away and the browser has gone quiet: every request the page and its other targets made went

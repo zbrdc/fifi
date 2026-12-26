@@ -851,6 +851,9 @@ function main(): void {
   searchInput.className = "chat-search";
   searchInput.placeholder = chat.chatTools ? "Search chats and messages" : "Search chats";
   searchInput.setAttribute("aria-label", searchInput.placeholder);
+  if (chat.chatTools) searchInput.addEventListener("focus", () => {
+    if (searchList?.stored === false) void renderChatList();
+  });
   searchInput.addEventListener("input", () => {
     searchQuery = searchInput.value;
     if (chat.chatTools) {
@@ -1239,7 +1242,9 @@ function main(): void {
   });
 
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) void triggerRefresh(false);
+    if (document.hidden) return;
+    if (chat.chatTools && !chatList.querySelector(".chat-rename")) void renderChatList();
+    void triggerRefresh(false);
   });
 
   metrics.start();

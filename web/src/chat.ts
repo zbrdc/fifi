@@ -150,7 +150,8 @@ export class ChatView {
    *  chat's storage operations, the chats being deleted, and what a late read may show. */
   private readonly state: ChatState;
   private draft = new Draft();
-  /** Only inactive, nonempty drafts. Null is the as-yet unsent new chat. */
+  private picking: Draft | null = null;
+  /** Inactive drafts with content or an open picker. Null is the unsent new chat. */
   private readonly drafts = new Map<string | null, Draft>();
   private pasteTray: HTMLElement | null = null;
   private paramBar: HTMLElement | null = null;
@@ -463,8 +464,11 @@ export class ChatView {
     picker.multiple = true;
     picker.hidden = true;
     picker.setAttribute("aria-label", "Attach files");
+    picker.addEventListener("cancel", () => { this.picking = null; });
     picker.addEventListener("change", () => {
-      if (picker.files !== null) void this.addFiles(picker.files);
+      const owner = this.picking;
+      this.picking = null;
+      if (owner && !owner.discarded && picker.files) void this.addFiles(picker.files, owner);
       picker.value = "";
     });
     const button = document.createElement("button");
@@ -472,7 +476,11 @@ export class ChatView {
     button.className = "attach-btn";
     button.textContent = "Attach";
     button.title = "Attach text files or images";
-    button.addEventListener("click", () => picker.click());
+    button.addEventListener("click", () => {
+      this.picking = this.draft;
+      this.input.focus();
+      picker.click();
+    });
     composer.insertBefore(button, this.input);
     composer.append(picker);
     wrap.addEventListener("dragover", (e) => e.preventDefault());
@@ -480,13 +488,13 @@ export class ChatView {
       e.preventDefault();
       const transfer = (e as DragEvent).dataTransfer;
       if (transfer !== null && transfer.files.length > 0) {
+        this.input.focus();
         void this.addFiles(transfer.files);
       }
     });
   }
 
-  private async addFiles(files: FileList): Promise<void> {
-    const draft = this.draft;
+  private async addFiles(files: FileList, draft = this.draft): Promise<void> {
     draft.reading++;
     this.updateSendEnabled();
     try {
@@ -508,7 +516,6 @@ export class ChatView {
       if (draft === this.draft) {
         this.renderPasteTray();
         this.updateSendEnabled();
-        this.input.focus();
       }
     }
   }
@@ -565,7 +572,9 @@ export class ChatView {
     this.detach();
     if (this.chatTools) {
       this.draft.text = this.input.value;
-      if (this.draft.text || this.draft.hasAttachments) this.drafts.set(this.currentChatId(), this.draft);
+      if (this.draft.text || this.draft.hasAttachments || this.draft === this.picking) {
+        this.drafts.set(this.currentChatId(), this.draft);
+      }
       const key = next?.id ?? null;
       this.draft = this.drafts.get(key) ?? new Draft();
       this.drafts.delete(key);
