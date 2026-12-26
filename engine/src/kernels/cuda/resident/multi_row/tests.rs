@@ -1088,6 +1088,9 @@ fn gemma_compare(
         matches!(err_out_rows, crate::EngError::BadRequest(_)),
         "{err_out_rows:?}"
     );
+    rig.ctx
+        .ensure_usable()
+        .expect("refused out-vs-rows call must not latch TERMINAL");
 }
 
 #[test]

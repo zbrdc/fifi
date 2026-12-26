@@ -676,6 +676,11 @@ impl CudaContext {
         let out = Claim::of("out", &call.out, need.out);
         require_apart(&out, &Claim::of("proj", &call.proj, need.proj))?;
         require_apart(&out, &Claim::of("weights", &call.weights, need.weights))?;
+        let states_range = call.states.range()?;
+        require_apart(
+            &out,
+            &Claim::of("states", &states_range, n * STATE_ENTRY_BYTES),
+        )?;
         states_apart(
             call.states,
             3 * call.shape.channels * 4,
@@ -728,6 +733,11 @@ impl CudaContext {
         for read in &reads {
             require_apart(&out, read)?;
         }
+        let states_range = call.states.range()?;
+        require_apart(
+            &out,
+            &Claim::of("states", &states_range, n * STATE_ENTRY_BYTES),
+        )?;
         let mut others = vec![out];
         others.extend(reads);
         states_apart(call.states, need.state, &others)?;
