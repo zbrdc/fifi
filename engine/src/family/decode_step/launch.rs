@@ -1,6 +1,13 @@
 //! Shared MoE launch scaffolding: dimensions, routing buffer views, and context/stream pair.
 
-use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
+use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream, NativeWeight, TiledWeight};
+
+/// Dense projection weight for a layer: tiles for the Tiled load or native blocks for `matvec_q`.
+#[derive(Clone, Copy)]
+pub(in crate::family) enum DenseWeight<'w> {
+    Tiled(&'w TiledWeight),
+    Native(&'w NativeWeight),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::family) struct MoeDims {

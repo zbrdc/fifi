@@ -1,5 +1,5 @@
-//! The MoE block of a Flash-Next GGUF on the card: the native block that serves Qwen3.6's GGUF
-//! (`qwen36::cuda::moe::run_moe_block`: the router, the merged expert matvecs over device ids,
+//! The MoE block of a Flash-Next GGUF on the card: the shared native block
+//! (`decode_step::moe_launch::run_moe_block`: the router, the merged expert matvecs over device ids,
 //! the batched SwiGLU and q8_1 quantize, the shared expert and the combine) over this family's
 //! buffers.
 //!
@@ -18,19 +18,16 @@ use crate::{
     EngError,
     family::{
         decode_step::{
-            launch::{Launch, MoeDims, RouteBufs},
+            launch::{DenseWeight, Launch, MoeDims, RouteBufs},
             moe_bufs::MoeBufs as Exl3MoeBufs,
-        },
-        hf_names::layer_name,
-        project::cuda::{CudaWeight, CudaWeights},
-        qwen::flash_next::load::gguf::trunk::expert_key,
-        qwen::qwen36::cuda::{
-            mixer_weights::DenseWeight,
-            moe::{
+            moe_launch::{
                 ExpertBufs, MoeBuffers, MoeLayerWeights, Packs, StackWeights, run_moe_block,
                 run_moe_ops,
             },
         },
+        hf_names::layer_name,
+        project::cuda::{CudaWeight, CudaWeights},
+        qwen::flash_next::load::gguf::trunk::expert_key,
         step::phase_clock::Marks,
     },
     kernels::cuda::{

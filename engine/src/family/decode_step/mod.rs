@@ -125,6 +125,8 @@ pub(crate) mod mixer_geometry;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(in crate::family) mod moe_bufs;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+pub(in crate::family) mod moe_launch;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(in crate::family) mod paging_store;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(in crate::family) mod prefix;

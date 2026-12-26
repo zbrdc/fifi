@@ -25,13 +25,7 @@ use crate::{
 
 const F32: usize = size_of::<f32>();
 
-/// One dense projection weight of a layer: the tiles of the Tiled load that `matmul` reads, or the
-/// file's own blocks of the Native load that `matvec_q` reads.
-#[derive(Clone, Copy)]
-pub(in crate::family) enum DenseWeight<'w> {
-    Tiled(&'w TiledWeight),
-    Native(&'w NativeWeight),
-}
+pub(in crate::family) use crate::family::decode_step::launch::DenseWeight;
 
 pub(super) struct LayerWeights<'w> {
     dense: Vec<(Role, DenseWeight<'w>)>,
