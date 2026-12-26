@@ -6,7 +6,7 @@
 //!   causal `QueryCov` metric) charged through the shared `Quota` and keyed by the caller's real
 //!   tenant scope digest (`optional_tenant_scope_digest`).
 //! - Accumulates causal `Q^T Q` on device with zero prefill D2H syncs; at each `chunk_rows` seal
-//!   boundary computes moments, Cholesky/Jacobi `fit_cov`, `V` shape reduction, `fit_bits`, table
+//!   boundary computes moments, blocked Cholesky/Householder `fit_cov`, `V` shape reduction, `fit_bits`, table
 //!   packing, and KV encode/pack directly into `[page_cap][hkv]` device buffers (`0 B` moment/table
 //!   PCIe round-trip, `0` D2D seal copies, `1` `4 B` status readback per seal call, `O(1)` D2D
 //!   page growth, zero host KV mirror or `Vec` allocs).

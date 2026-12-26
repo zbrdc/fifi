@@ -2949,81 +2949,141 @@ __global__ void derived_kv_mu_k(KvMuArgs a) {
     }
 }
 
-/* Deterministic 16x16 tiled f64 centered upper-triangle covariance sum((x - mu)(x - mu)^T).
- * Zero atomics; matches kvq_codec::fit covariance definition without E[xx^T] - mu*mu^T cancellation. */
+__device__ __forceinline__ void df_two_sum(float a, float b, float &s, float &e) {
+    s = __fadd_rn(a, b);
+    const float bb = __fsub_rn(s, a);
+    e = __fadd_rn(__fsub_rn(a, __fsub_rn(s, bb)), __fsub_rn(b, bb));
+}
+
+__device__ __forceinline__ float2 df_center(float fv, float mh, float ml) {
+    float s, e, s2, e2;
+    df_two_sum(fv, -mh, s, e);
+    df_two_sum(s, -ml, s2, e2);
+    return make_float2(s2, __fadd_rn(e, e2));
+}
+
+__device__ __forceinline__ void df_mac(float2 a, float2 b, float &acc_hi, float &acc_lo) {
+    const float p = __fmul_rn(a.x, b.x);
+    const float pe = fmaf(a.x, b.x, -p);
+    const float e = fmaf(a.x, b.y, fmaf(a.y, b.x, pe));
+    float s, te;
+    df_two_sum(acc_hi, p, s, te);
+    acc_lo = __fadd_rn(acc_lo, __fadd_rn(te, e));
+    acc_hi = s;
+}
+
+/* Deterministic 32x16 tiled double-float centered upper-triangle covariance
+ * sum((x - mu)(x - mu)^T), zero atomics, pure-f32 inner loop with per-32-row f64 flush.
+ * Matches kvq_codec::fit covariance definition without E[xx^T] - mu*mu^T cancellation.
+ * Caller guarantees head_dim >= 32 and (head_dim % 32) == 0. */
 __global__ void derived_kv_cov_k(KvCovArgs a) {
+    constexpr int kTile = 32;
     const int kvh = (int)blockIdx.y;
     const int hd = a.head_dim;
-    const int n_tiles = hd / 16;
+    const int n_ti = hd / 32;
+    const int n_tj = hd / 16;
     int rem = (int)blockIdx.x;
     int ti = 0;
-    while (ti < n_tiles && rem >= n_tiles - ti) {
-        rem -= (n_tiles - ti);
+    while (ti < n_ti) {
+        const int span = n_tj - 2 * ti;
+        if (rem < span) break;
+        rem -= span;
         ++ti;
     }
-    const int tj = ti + rem;
+    const int tj = 2 * ti + rem;
     const int tid = (int)threadIdx.x;
     const int ty = tid >> 4;
     const int tx = tid & 15;
-    const int i = ti * 16 + ty;
-    const int j = tj * 16 + tx;
     const size_t stride = (size_t)a.n_kv_head * (size_t)hd;
     const size_t mu_base = (size_t)kvh * (size_t)hd;
 
-    __shared__ double sm_mui[16];
-    __shared__ double sm_muj[16];
-    __shared__ double si[8][16];
-    __shared__ double sj[8][16];
+    __shared__ float2 sm_mi[32];
+    __shared__ float2 sm_mj[16];
+    __shared__ float2 si[kTile][32];
+    __shared__ float2 sj[kTile][16];
     int bad = 0;
-    if (tid < 16) {
-        const double mi = a.mu[mu_base + (size_t)(ti * 16 + tid)];
-        if (!isfinite(mi)) bad = 1;
-        sm_mui[tid] = mi;
-    } else if (tid < 32) {
-        const int c = tid - 16;
-        const double mj = a.mu[mu_base + (size_t)(tj * 16 + c)];
-        if (!isfinite(mj)) bad = 1;
-        sm_muj[c] = mj;
+    if (tid < 32) {
+        const double m = a.mu[mu_base + (size_t)(ti * 32 + tid)];
+        if (!isfinite(m)) bad = 1;
+        const float mh = (float)m;
+        sm_mi[tid] = make_float2(mh, (float)(m - (double)mh));
+    } else if (tid < 48) {
+        const int c = tid - 32;
+        const double m = a.mu[mu_base + (size_t)(tj * 16 + c)];
+        if (!isfinite(m)) bad = 1;
+        const float mh = (float)m;
+        sm_mj[c] = make_float2(mh, (float)(m - (double)mh));
     }
     if (__syncthreads_or(bad)) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
         return;
     }
 
-    const int is_j = tid >> 7;
-    const int p = (tid >> 4) & 7;
-    const int col = tid & 15;
-    const int load_dim = (is_j ? tj : ti) * 16 + col;
-    const double m_val = is_j ? sm_muj[col] : sm_mui[col];
-    double acc = 0.0;
+    const int coli = tid & 31;
+    const int pi0 = tid >> 5;
+    const int ldi = ti * 32 + coli;
+    const int is_j = tid >= 128;
+    const int pj0 = (tid - 128) >> 4;
+    const int colj = tid & 15;
+    const int ldj = tj * 16 + colj;
+    const float2 mi = sm_mi[coli];
+    const float2 mj = is_j ? sm_mj[colj] : make_float2(0.f, 0.f);
+    double d0 = 0.0;
+    double d1 = 0.0;
 
-    for (int base = 0; base < a.n_rows; base += 8) {
-        const int cnt = (a.n_rows - base) < 8 ? (a.n_rows - base) : 8;
-        if (p < cnt) {
+    for (int base = 0; base < a.n_rows; base += kTile) {
+        const int cnt = (a.n_rows - base) < kTile ? (a.n_rows - base) : kTile;
+        for (int p = pi0; p < cnt; p += 8) {
             const size_t row = ring_abs_row(a.first_row, base + p, a.cache_rows, a.ring_mode);
-            const size_t off = row * stride + mu_base + (size_t)load_dim;
-            const float fv = __half2float(a.kv_cache[off]);
+            const float fv = __half2float(a.kv_cache[row * stride + mu_base + (size_t)ldi]);
             if (!isfinite(fv)) bad = 1;
-            const double centered = (double)fv - m_val;
-            if (is_j)
-                sj[p][col] = centered;
-            else
-                si[p][col] = centered;
+            si[p][coli] = df_center(fv, mi.x, mi.y);
+        }
+        if (is_j) {
+            for (int p = pj0; p < cnt; p += 8) {
+                const size_t row = ring_abs_row(a.first_row, base + p, a.cache_rows, a.ring_mode);
+                const float fv = __half2float(a.kv_cache[row * stride + mu_base + (size_t)ldj]);
+                if (!isfinite(fv)) bad = 1;
+                sj[p][colj] = df_center(fv, mj.x, mj.y);
+            }
         }
         __syncthreads();
-        for (int k = 0; k < cnt; ++k) {
-            acc += si[k][ty] * sj[k][tx];
+        float h0 = 0.f, l0 = 0.f;
+        float h1 = 0.f, l1 = 0.f;
+        if (cnt == kTile) {
+#pragma unroll 8
+            for (int k = 0; k < kTile; ++k) {
+                const float2 jv = sj[k][tx];
+                df_mac(si[k][ty], jv, h0, l0);
+                df_mac(si[k][ty + 16], jv, h1, l1);
+            }
+        } else {
+            for (int k = 0; k < cnt; ++k) {
+                const float2 jv = sj[k][tx];
+                df_mac(si[k][ty], jv, h0, l0);
+                df_mac(si[k][ty + 16], jv, h1, l1);
+            }
         }
+        d0 += (double)h0 + (double)l0;
+        d1 += (double)h1 + (double)l1;
         __syncthreads();
     }
     if (__syncthreads_or(bad)) {
         if (tid == 0) atomicOr(a.status, kStatusInvalidStepState);
         return;
     }
-    if (i <= j) {
-        const size_t tri_len = (size_t)hd * (size_t)(hd + 1) / 2;
-        const size_t tri_idx = (size_t)i * (size_t)(2 * hd - i + 1) / 2 + (size_t)(j - i);
-        a.cov_out[(size_t)kvh * tri_len + tri_idx] = acc;
+    const int i0 = ti * 32 + ty;
+    const int i1 = i0 + 16;
+    const int j = tj * 16 + tx;
+    const size_t tri_len = (size_t)hd * (size_t)(hd + 1) / 2;
+    double *cov_head = a.cov_out + (size_t)kvh * tri_len;
+    if (i0 <= j) {
+        const size_t tri_idx = (size_t)i0 * (size_t)(2 * hd - i0 + 1) / 2 + (size_t)(j - i0);
+        cov_head[tri_idx] = d0;
+    }
+    if (i1 <= j) {
+        const size_t tri_idx = (size_t)i1 * (size_t)(2 * hd - i1 + 1) / 2 + (size_t)(j - i1);
+        cov_head[tri_idx] = d1;
     }
 }
 
@@ -3072,11 +3132,21 @@ __global__ void derived_v_shape_sigma_k(VShapeArgs a) {
 #pragma unroll
         for (int t = 0; t < kTile; ++t) yc[t] = 0.f;
         if (tid < hd) {
-            for (int i = 0; i < hd; ++i) {
-                const float w = fwd_h[(size_t)i * (size_t)hd + (size_t)tid];
+            if (cnt == kTile) {
+                for (int i = 0; i < hd; ++i) {
+                    const float w = fwd_h[(size_t)i * (size_t)hd + (size_t)tid];
 #pragma unroll
-                for (int t = 0; t < kTile; ++t) {
-                    if (t < cnt) yc[t] += sm_xc[t][i] * w;
+                    for (int t = 0; t < kTile; ++t) {
+                        yc[t] += sm_xc[t][i] * w;
+                    }
+                }
+            } else {
+                for (int i = 0; i < hd; ++i) {
+                    const float w = fwd_h[(size_t)i * (size_t)hd + (size_t)tid];
+#pragma unroll
+                    for (int t = 0; t < kTile; ++t) {
+                        if (t < cnt) yc[t] += sm_xc[t][i] * w;
+                    }
                 }
             }
             for (int t = 0; t < cnt; ++t) {
@@ -3412,8 +3482,8 @@ extern "C" int inference_cuda_derived_kv_cov_launch(
             in->head_dim > kMaxDim || (in->head_dim % kWarp) != 0) {
             return INFERENCE_CUDA_INVALID_ARGUMENT;
         }
-        const int n_tiles = in->head_dim / 16;
-        const int total_tiles = n_tiles * (n_tiles + 1) / 2;
+        const int n_ti = in->head_dim / 32;
+        const int total_tiles = n_ti * (n_ti + 1);
         KvCovArgs a = {};
         a.kv_cache = (const __half *)in->kv_cache;
         a.mu = (const double *)in->mu;
@@ -5261,7 +5331,6 @@ __global__ void derived_kv_finish_table_k(KvFinishTableArgs a) {
         if (tid < hd) {
             const double var = (double)sm_sig[tid] * (double)sm_sig[tid];
             id = 0.5 * log2(var > 1e-30 ? var : 1e-30);
-            sm_ideal[tid] = id;
             l_lo = id;
             l_hi = id;
         }
