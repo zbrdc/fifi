@@ -67,7 +67,7 @@ thread_local! {
     static WINDOW: RefCell<Window> = const { RefCell::new(Window::new()) };
 }
 
-pub(super) fn window_open() -> bool {
+pub(crate) fn window_open() -> bool {
     WINDOW.with(|window| window.borrow().open)
 }
 

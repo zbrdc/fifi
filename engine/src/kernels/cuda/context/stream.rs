@@ -509,6 +509,16 @@ impl CudaContext {
             _thread_confined: PhantomData,
         }))
     }
+
+    #[cfg(test)]
+    pub(crate) fn l2_persist_guard_state(&self) -> Option<(usize, usize)> {
+        let device = self.lease.device();
+        persist_guards()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&device)
+            .copied()
+    }
 }
 
 type PersistGuardState = std::collections::BTreeMap<std::ffi::c_int, (usize, usize)>;

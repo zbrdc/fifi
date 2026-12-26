@@ -3009,6 +3009,7 @@ pub(crate) use device_arena::{ArenaHold, CardShard, DeviceArena};
 pub(crate) use expert_bank::{ExpertBank, ExpertBankGeometry};
 #[cfg(test)]
 pub(crate) use graph::resolve_graph_device_gate;
+pub(crate) use graph::window_open as graph_window_open;
 pub(crate) use graph::{
     CapturePlan, CudaGraphDeviceGate, GraphExec, is_capture_refusal, parse_graph_override,
     resolve_graph_device_gate_env,

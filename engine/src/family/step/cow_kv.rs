@@ -1027,6 +1027,16 @@ mod cuda {
             self.active_host_stage.is_some()
         }
 
+        #[cfg(test)]
+        pub(super) fn l2_window_sets(&self) -> u64 {
+            self.l2_window_sets.get()
+        }
+
+        #[cfg(test)]
+        pub(super) fn has_l2_persist_guard(&self) -> bool {
+            self.l2_persist_guard.is_some()
+        }
+
         pub(crate) fn delta_bytes(&self, state: &State) -> u64 {
             state
                 .delta_buffers_opt()
@@ -1105,12 +1115,15 @@ mod cuda {
             let Some(ref guard) = self.l2_persist_guard else {
                 return Ok(());
             };
-            if slot != 0 {
+            if slot != 0 || crate::kernels::cuda::graph_window_open() {
                 return Ok(());
             }
             let pool = self.pool.borrow();
             let key = (stream.id(), pool.backing_generation());
             if self.l2_window_applied.get() == Some(key) {
+                return Ok(());
+            }
+            if stream.is_capturing().unwrap_or(true) {
                 return Ok(());
             }
             let applied = pool.with_leased_layer_slab(ctx, stream, 0, |slab| {
@@ -7404,6 +7417,158 @@ mod tests {
         assert!(
             ran_cases > 0,
             "at least one cascade TC geometry must be supported on this device"
+        );
+    }
+
+    #[test]
+    fn cuda_persisting_l2_guard_and_step_cow_window_lifecycle() {
+        use crate::family::mem::ResourceLedger;
+        use crate::family::session_park::GPU_COW_VAR;
+        use crate::kernels::cuda::{CudaContext, L2AccessProperty, device_present};
+        use crate::kernels::vmm_core::VmmSwitchConfig;
+        use std::sync::Arc;
+
+        if !device_present("cuda_persisting_l2_guard_and_step_cow_window_lifecycle") {
+            return;
+        }
+        const SUBPROC_VAR: &str = "FIFI_TEST_PERSISTING_L2_SUBPROC";
+        if std::env::var(SUBPROC_VAR).as_deref() == Ok("1") {
+            let ctx = CudaContext::new().expect("cuda ctx");
+            let stream = ctx.stream().expect("stream");
+            let geom = CowKvGeometry {
+                attend_slots: 2,
+                heads_q: 16,
+                heads_kv: 2,
+                head_dim: 256,
+                q8_kv: true,
+                kv_transform: KvTransformMeta::NONE,
+            };
+
+            // 1. Direct CudaContext carveout multi-guard non-shrink and last-release reset.
+            assert_eq!(ctx.l2_persist_guard_state(), None);
+            let big = ctx
+                .acquire_l2_persist_carveout(64 * 1024 * 1024)
+                .expect("acquire big")
+                .expect("sm_80+ persisting L2 guard");
+            let (big_count, big_carve) = ctx.l2_persist_guard_state().expect("big state");
+            assert_eq!(big_count, 1);
+            assert!(big_carve > 0);
+
+            let small = ctx
+                .acquire_l2_persist_carveout(256 * 1024)
+                .expect("acquire small")
+                .expect("small guard");
+            assert_eq!(ctx.l2_persist_guard_state(), Some((2, big_carve)));
+            drop(small);
+            assert_eq!(ctx.l2_persist_guard_state(), Some((1, big_carve)));
+
+            // 2. Direct stream window update and idle clear.
+            let kv = ctx.allocate(512 * 1024).expect("kv buf");
+            let range = kv.range(0, 512 * 1024).expect("kv range");
+            assert!(
+                stream
+                    .set_kv_l2_window(&ctx, &range, big.caps(), L2AccessProperty::Streaming)
+                    .expect("set_kv_l2_window")
+            );
+            assert!(stream.clear_l2_window_if_idle());
+            drop(big);
+            assert_eq!(ctx.l2_persist_guard_state(), None);
+
+            // 3. Conventional StepCowPool window caching, slot!=0 skip, and clear re-arm.
+            let pool = StepCowPool::open(
+                &ctx,
+                "l2-qual-conv",
+                geom,
+                512,
+                512,
+                2,
+                0,
+                0,
+                None,
+                None,
+                None,
+                VmmSwitchConfig::disabled(),
+            )
+            .expect("open conv")
+            .expect("cow pool");
+            assert!(pool.has_l2_persist_guard());
+            assert_eq!(pool.l2_window_sets(), 0);
+            pool.ensure_l2_window(&ctx, &stream, 1).expect("slot 1");
+            assert_eq!(pool.l2_window_sets(), 0);
+            pool.ensure_l2_window(&ctx, &stream, 0)
+                .expect("slot 0 first");
+            assert_eq!(pool.l2_window_sets(), 1);
+            pool.ensure_l2_window(&ctx, &stream, 0)
+                .expect("slot 0 cached");
+            assert_eq!(pool.l2_window_sets(), 1);
+            pool.clear_l2_window(&stream);
+            pool.ensure_l2_window(&ctx, &stream, 0)
+                .expect("slot 0 rearm");
+            assert_eq!(pool.l2_window_sets(), 2);
+            drop(pool);
+            assert_eq!(ctx.l2_persist_guard_state(), None);
+
+            // 4. VMM-backed StepCowPool window path (uses with_leased_layer_slab).
+            let vmm_ledger = Arc::new(ResourceLedger::discrete(
+                24 * 1024 * 1024 * 1024,
+                24 * 1024 * 1024 * 1024,
+            ));
+            let vmm_pool = StepCowPool::open(
+                &ctx,
+                "l2-qual-vmm",
+                geom,
+                4096,
+                4096,
+                2,
+                0,
+                0,
+                None,
+                None,
+                Some(&vmm_ledger),
+                VmmSwitchConfig::resolve(Some("1")).expect("vmm cfg"),
+            )
+            .expect("open vmm")
+            .expect("vmm cow pool");
+            assert!(
+                vmm_pool.pool_rc().borrow().is_vmm(),
+                "expected VMM-backed StepCowPool (got {})",
+                vmm_pool.pool_rc().borrow().backing_mode().label()
+            );
+            assert!(vmm_pool.has_l2_persist_guard());
+            vmm_pool
+                .ensure_l2_window(&ctx, &stream, 0)
+                .expect("vmm slot 0");
+            assert_eq!(vmm_pool.l2_window_sets(), 1);
+            vmm_pool
+                .ensure_l2_window(&ctx, &stream, 0)
+                .expect("vmm slot 0 cached");
+            assert_eq!(vmm_pool.l2_window_sets(), 1);
+            vmm_pool.clear_l2_window(&stream);
+            vmm_pool
+                .ensure_l2_window(&ctx, &stream, 0)
+                .expect("vmm slot 0 rearm");
+            assert_eq!(vmm_pool.l2_window_sets(), 2);
+            drop(vmm_pool);
+            assert_eq!(ctx.l2_persist_guard_state(), None);
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("current test binary");
+        let out = std::process::Command::new(&exe)
+            .arg("--exact")
+            .arg("family::step::cow_kv::tests::cuda_persisting_l2_guard_and_step_cow_window_lifecycle")
+            .arg("--nocapture")
+            .env(SUBPROC_VAR, "1")
+            .env("FIFI_CUDA_PERSISTING_L2", "1")
+            .env(GPU_COW_VAR, "1")
+            .output()
+            .expect("spawn persisting L2 subproc");
+        assert!(
+            out.status.success(),
+            "persisting L2 subproc failed ({:?})\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
         );
     }
 }

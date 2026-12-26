@@ -101,7 +101,7 @@ pub(crate) use context::{
     ArenaHold, CapturePlan, Claim, CudaGraphDeviceGate, DeviceArena, DeviceEvent, DeviceRange,
     DeviceStream, ExpertBank, ExpertBankGeometry, GraphExec, L2AccessProperty, L2PersistGuard,
     Mailbox, MailboxPort, MatmulIo, PackCall, PinnedWord, Projection, TimingEvent, WordValue,
-    is_capture_refusal, parse_graph_override, require_apart, require_fit,
+    graph_window_open, is_capture_refusal, parse_graph_override, require_apart, require_fit,
     resolve_graph_device_gate_env,
 };
 #[cfg(test)]
