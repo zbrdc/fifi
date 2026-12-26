@@ -54,8 +54,8 @@ pub struct FlashOptions {
     /// CUDA only: how the K/V is stored on the card. Default `f16`; `int8` has no attention
     /// kernel yet and the settings refuse it.
     pub(crate) kv_format: Option<KvFormatName>,
-    /// CUDA only: routed-expert slots per layer in video memory, from 11 to 512. Default: what the
-    /// load plan leaves at the context.
+    /// CUDA only: routed-expert slots per layer in video memory, from 11 to 512.
+    /// Staged GGUF builds this many slots (default: `top_k + 1`). Other paths plan a minimum.
     pub(crate) slots: Option<u32>,
     /// CUDA only: rows of one device step during prefill, 1 to 2,048. The unset default is
     /// 256, the qualified shared width; an explicit `1` selects the per-token prefill
@@ -113,7 +113,7 @@ impl KvFormatName {
 pub(crate) struct CudaSettings {
     pub(crate) context: u32,
     pub(crate) kv_format: KvFormatName,
-    /// `None`: the load plan decides.
+    /// `None`: use the path default.
     pub(crate) slots: Option<u32>,
     /// The popularity profile path of `flash_next.expert_stats`.
     pub(crate) expert_stats: Option<PathBuf>,

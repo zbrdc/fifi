@@ -11,8 +11,8 @@
 //! A second start is opt-in (`INFERENCE_FLASH_NEXT_GGUF_SERVE`, `settings.rs`): the factory
 //! calls [`start_staged`] with the switch on, which serves the file in place through the GGUF
 //! decode modules (`cuda/gguf_start.rs`). That path is not qualified. Its plan is preliminary
-//! and does not account for the executor's scratch buffers. It keeps the pack's tokenizer rule
-//! (`cuda/start.rs`): the tokenizer files are pinned through an artifact manifest, found by the
+//! and reserves the decode arena for explicit banks, not all scratch buffers. It keeps the pack's
+//! tokenizer rule: the tokenizer files are pinned through an artifact manifest, found by the
 //! pack's own lookup, and a GGUF directory that has none is refused by that lookup's own message.
 
 use std::{path::Path, sync::Arc, time::Instant};
@@ -45,8 +45,9 @@ use crate::{
                 gguf_start,
             },
             host_plan::{HOST_LABELS, HostMemory},
+            moe::load_plan::FlashLoadPlan,
             settings::{
-                DEFAULT_CUDA_CONTEXT, DEFAULT_PREFILL_CHUNK, FlashEnv, FlashOptions,
+                CudaSettings, DEFAULT_CUDA_CONTEXT, DEFAULT_PREFILL_CHUNK, FlashEnv, FlashOptions,
                 GgufStartSettings, MAX_CUDA_CONTEXT, cuda_settings, default_context,
                 ring_budget_bytes,
             },
@@ -82,12 +83,52 @@ pub(in crate::family::qwen::flash_next) fn start_staged(
     model: GgufModel,
     input: StartInput<'_>,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
-    let (context, load) = plan(&model, input.options)?;
+    let (context, load, slots) = plan(&model, input.options)?;
     let gaps = model.kernel_gaps();
     if !gaps.is_empty() {
         return Err(model.kernel_refusal(&gaps));
     }
-    serve_gguf(model, context, load, input)
+    serve_gguf(model, context, load, slots, input)
+}
+
+/// Both loaders choose the same context and bank floor. The staged loader builds
+/// exactly that floor. The other loader uses the plan's full capacity.
+fn bank_geometry(
+    model: &GgufModel,
+    options: &FlashOptions,
+    cuda: &CudaSettings,
+    plan: &FlashLoadPlan,
+    facts: &Facts,
+) -> Result<(u32, usize), EngError> {
+    let kv = cuda.kv_format.format();
+    let floor = model.expert_slot_floor(cuda.slots);
+    let context = if options.context.is_some() {
+        cuda.context
+    } else {
+        let yarn_ov = crate::family::yarn_policy::env_scale_override()?;
+        let cap = crate::family::yarn_policy::scaled_context_ceiling(
+            model.config().max_positions.min(MAX_CUDA_CONTEXT),
+            yarn_ov,
+        );
+        let slots_at = |context: u32| {
+            plan.at_context_with_facts(u64::from(context), kv, floor, facts)
+                .ok()
+                .map(|load| load.context.plan.slots_per_layer())
+        };
+        match default_context(&slots_at, floor, cap) {
+            Some(chosen) => {
+                eprintln!(
+                    "flash-next gguf: context {} chosen from the memory plan: {} expert slots \
+                     per layer at {}, {} at {DEFAULT_CUDA_CONTEXT}; set flash_next.context to \
+                     override",
+                    chosen.context, chosen.slots, chosen.context, chosen.baseline_slots
+                );
+                chosen.context
+            }
+            None => cuda.context,
+        }
+    };
+    Ok((context, floor))
 }
 
 /// Opens the card for its free memory and chooses the context; returns it with the settled
@@ -95,7 +136,7 @@ pub(in crate::family::qwen::flash_next) fn start_staged(
 fn plan(
     model: &GgufModel,
     options: Option<&FlashOptions>,
-) -> Result<(u32, crate::family::mem::moe_context::LoadPlan), EngError> {
+) -> Result<(u32, crate::family::mem::moe_context::LoadPlan, usize), EngError> {
     let mut options = options.cloned().unwrap_or_default();
     if options.cuda_decode == Some(false) {
         return Err(EngError::BadRequest(
@@ -123,46 +164,29 @@ fn plan(
     };
     let kv = cuda.kv_format.format();
     let index_format = crate::family::step::layout::QsaIndexFormat::from_env()?;
-    let min_slots = model.config().top_k() + 1;
     let plan = model
         .load_plan_staged(card)?
         .with_index_format(index_format);
-    let floor = min_slots.max(cuda.slots.map_or(0, |asked| asked as usize));
-    let context = if options.context.is_some() {
-        cuda.context
+    let (context, floor) = bank_geometry(model, &options, &cuda, &plan, &facts)?;
+    // An explicit expansion must also leave room for the real decode workspace.
+    let plan = if cuda.slots.is_some() {
+        let rows =
+            crate::family::step::qualified_direct_rows(options.max_seqs.unwrap_or(1) as usize);
+        let sms = projector.context().device_multiprocessors()? as u32;
+        let (sized, _) =
+            model.load_plan_with_decode_arena_rows(card, context as usize, sms, rows)?;
+        sized.with_index_format(index_format)
     } else {
-        let yarn_ov = crate::family::yarn_policy::env_scale_override()?;
-        let cap = crate::family::yarn_policy::scaled_context_ceiling(
-            model.config().max_positions.min(MAX_CUDA_CONTEXT),
-            yarn_ov,
-        );
-        let slots_at = |context: u32| {
-            plan.at_context_with_facts(u64::from(context), kv, floor, &facts)
-                .ok()
-                .map(|load| load.context.plan.slots_per_layer())
-        };
-        match default_context(&slots_at, floor, cap) {
-            Some(chosen) => {
-                eprintln!(
-                    "flash-next gguf: context {} chosen from the memory plan: {} expert slots \
-                     per layer at {}, {} at {DEFAULT_CUDA_CONTEXT}; set flash_next.context to \
-                     override",
-                    chosen.context, chosen.slots, chosen.context, chosen.baseline_slots
-                );
-                chosen.context
-            }
-            None => cuda.context,
-        }
+        plan
     };
     let load = plan.at_context_with_facts(u64::from(context), kv, floor, &facts)?;
-    verify_expert_stack_budget(model, load.context.plan.slots_per_layer())?;
+    verify_expert_stack_budget(model, floor)?;
     eprintln!(
-        "{load}; serving {} slots per layer; expert tier: {}; {}",
-        load.context.plan.slots_per_layer(),
+        "{load}; staged bank {floor} slots per layer; expert tier: {}; {}",
         tier_line(&load),
         facts.host.provenance_note()
     );
-    Ok((context, load))
+    Ok((context, load, floor))
 }
 
 /// The serving half, the pack's `start` (`cuda/start.rs`) over the GGUF modules: the tokenizer
@@ -173,6 +197,7 @@ fn serve_gguf(
     model: GgufModel,
     context: u32,
     load: crate::family::mem::moe_context::LoadPlan,
+    slots: usize,
     input: StartInput<'_>,
 ) -> Result<(Engine, TokenizerBundle, u32), EngError> {
     let settings = GgufStartSettings::new(
@@ -198,6 +223,7 @@ fn serve_gguf(
     // The engine thread builds the executor inside `cuda`, so no executor type leaves that module.
     let (engine, context_limit) = gguf_start::spawn(
         gguf_start::PlannedStart {
+            slots,
             model,
             positions,
             rules,
@@ -333,35 +359,8 @@ pub(in crate::family::qwen::flash_next) fn start(
     };
     let kv = cuda.kv_format.format();
     let index_format = crate::family::step::layout::QsaIndexFormat::from_env()?;
-    let min_slots = model.config().top_k() + 1;
     let plan = model.load_plan(card)?.with_index_format(index_format);
-    let floor = min_slots.max(cuda.slots.map_or(0, |asked| asked as usize));
-    let context = if options.context.is_some() {
-        cuda.context
-    } else {
-        let yarn_ov = crate::family::yarn_policy::env_scale_override()?;
-        let cap = crate::family::yarn_policy::scaled_context_ceiling(
-            model.config().max_positions.min(MAX_CUDA_CONTEXT),
-            yarn_ov,
-        );
-        let slots_at = |context: u32| {
-            plan.at_context_with_facts(u64::from(context), kv, floor, &facts)
-                .ok()
-                .map(|load| load.context.plan.slots_per_layer())
-        };
-        match default_context(&slots_at, floor, cap) {
-            Some(chosen) => {
-                eprintln!(
-                    "flash-next gguf: context {} chosen from the memory plan: {} expert slots \
-                     per layer at {}, {} at {DEFAULT_CUDA_CONTEXT}; set flash_next.context to \
-                     override",
-                    chosen.context, chosen.slots, chosen.context, chosen.baseline_slots
-                );
-                chosen.context
-            }
-            None => cuda.context,
-        }
-    };
+    let (context, floor) = bank_geometry(model, &options, &cuda, &plan, &facts)?;
     let load = plan.at_context_with_facts(u64::from(context), kv, floor, &facts)?;
     eprintln!(
         "{load}; serving {} slots per layer; expert tier: {}; {}",
@@ -628,6 +627,7 @@ mod tests {
             model,
             8192,
             load,
+            slots,
             StartInput {
                 model_dir: missing_dir.path(),
                 tokenizer_dir: missing_dir.path(),
@@ -710,7 +710,7 @@ mod profile_tests {
             .model_shape()
             .expect("the model's shape")
             .vocab;
-        let (context, load) = plan(&model, Some(&options)).expect("the plan on this card");
+        let (context, load, slots) = plan(&model, Some(&options)).expect("the plan on this card");
         let protocol = crate::family::qwen::identity::protocol_of_dims(&model.config().dims)
             .expect("the chat protocol of the model's dimensions");
         // The model's own tokenizer, from the metadata of the shard that carries it, and the
@@ -748,6 +748,7 @@ mod profile_tests {
             steps
         );
         let (mut exec, mut st) = build_for_test(PlannedStart {
+            slots,
             model,
             positions: context as usize,
             rules,

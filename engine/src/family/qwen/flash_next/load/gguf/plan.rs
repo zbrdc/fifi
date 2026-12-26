@@ -89,6 +89,12 @@ impl Card {
 }
 
 impl GgufModel {
+    /// Keep a filler slot beside the routed picks, even without an explicit bank size.
+    #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
+    pub(crate) fn expert_slot_floor(&self, requested: Option<u32>) -> usize {
+        (self.config().top_k() + 1).max(requested.unwrap_or_default() as usize)
+    }
+
     /// The sizes the memory plan needs: the trunk as the trunk loader uploads it.
     pub(in crate::family::qwen::flash_next) fn sizes(&self) -> Result<GgufSizes, EngError> {
         self.sizes_by(Mapped::device_bytes)

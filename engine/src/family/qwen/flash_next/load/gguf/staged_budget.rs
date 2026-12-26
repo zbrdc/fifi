@@ -40,8 +40,8 @@ fn add_layer(total: &mut RoutedBudget, stack: usize, record: usize) -> Result<()
 /// actual allocations of `gguf_start::make`:
 /// - `kv_bytes` is set once to `step_context_bytes` (the combined `QsaK + QsaV + QsaIndexKeys`
 ///   arena allocation, preventing double-counting of `IndexKeys`),
-/// - device experts record the actually built `top_k + 1` bank stacks (`device_expert_bytes`) with
-///   zero device prefill-ring staging,
+/// - device experts record the actual admitted bank stacks (`device_expert_bytes`) with zero
+///   device prefill-ring staging,
 /// - and beside the per-layer [`PinnedDiskRefill`](super::expert_layout::PinnedDiskRefill) staging
 ///   bytes (`host_staging_bytes`), host allocations record zero pinned cold-expert store.
 pub(crate) fn staged_load_args(

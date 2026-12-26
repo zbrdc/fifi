@@ -4,7 +4,7 @@
 //! Order, each stage announced to the engine state: the CUDA context and its stream; the GGUF
 //! trunk, every layer and the final mixer and head, uploaded from the one open model
 //! (`GgufTrunk::upload_with_final`); the single-token decode step over the planned context; the
-//! routed-expert owner (`top_k + 1` slots: the ten picks and the filler slot); the host feeds
+//! routed-expert owner (the admitted bank, including a filler slot); the host feeds
 //! (the embedding row and the PLE block); then the token driver over [`GgufCardDevice`] and the
 //! executor on top of it, built with prefix resume off.
 //!
@@ -81,6 +81,7 @@ pub(in super::super) struct PlannedStart {
     pub(in super::super) weights_hex: String,
     pub(in super::super) text_identity: TokenizerIdentity,
     pub(in super::super) load: LoadPlan,
+    pub(in super::super) slots: usize,
     pub(in super::super) max_seqs: usize,
     pub(in super::super) prefix_reuse: bool,
     pub(in super::super) kv_cache: Option<KvCacheSettings>,
@@ -176,6 +177,7 @@ fn make(
         weights_hex,
         text_identity,
         load,
+        slots,
         max_seqs,
         prefix_reuse,
         kv_cache,
@@ -209,15 +211,12 @@ fn make(
     step.step_mut().set_phase_clock(phases::clock(ctx, layers)?);
     let step_context_bytes = u64::try_from(step.step().state_plan.bytes()?.context_bytes())
         .map_err(|_| EngError::MemoryPlan("GGUF state context bytes overflow".into()))?;
-    let slots = shape.moe.top_k() + 1;
     let mut owner = GgufMoeOwner::new(&step, slots)?;
     owner.set_phase_clock(step.step().clock.clone());
     let (device_expert_bytes, host_expert_bytes, host_staging_bytes) =
         owner.bank_and_staging_bytes();
-    // The memory plan the calling thread printed sized `planned_slots` experts per layer; this
-    // executor builds fewer: an LRU bank of `slots`, refilled from the files on a miss.
     eprintln!(
-        "flash-next gguf cuda: {slots} expert slots per layer built (top_k + 1, an LRU bank; a \
+        "flash-next gguf cuda: {slots} expert slots per layer built (an LRU bank; a \
          routed expert outside it is refilled from the files at the step); the memory plan sized \
          {planned_slots}"
     );
@@ -331,10 +330,24 @@ mod tests {
     #[test]
     #[ignore = "needs a GPU (about 2 GiB)"]
     fn staged_gguf_executor_adopts_ledger_with_single_counted_index_keys() {
+        check_ledger(None);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU in a separate process (about 2 GiB)"]
+    fn staged_gguf_executor_accounts_requested_slots() {
+        check_ledger(Some(14));
+    }
+
+    fn check_ledger(requested: Option<u32>) {
         let small = write_small(7);
         let model = GgufModel::open(&small.first).unwrap().unwrap();
         let layers = model.config().layers();
-        let slots = model.config().top_k() + 1;
+        let slots = model.expert_slot_floor(requested);
+        assert_eq!(
+            slots,
+            requested.map_or(model.config().top_k() + 1, |n| n as usize)
+        );
         let positions = 128usize;
         let routed = routed_budget(&model, 0..layers, slots).unwrap();
         let max_rec = (0..layers)
@@ -368,6 +381,7 @@ mod tests {
         let (executor, _session) = make(
             &|_| {},
             PlannedStart {
+                slots,
                 model,
                 positions,
                 rules: CudaRules {
@@ -656,10 +670,12 @@ mod feed_tests {
         };
 
         let positions = POSITIONS;
+        let model = open();
         let (mut hinted_exec, mut hinted_st) = make(
             &|_| {},
             PlannedStart {
-                model: open(),
+                slots: model.expert_slot_floor(None),
+                model,
                 positions,
                 rules: rules(),
                 identity: identity(),

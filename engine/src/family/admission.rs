@@ -1310,7 +1310,7 @@ fn plan_flash_next_demand(
             .unwrap_or(INITIAL_CELLS as u32)
             .min(model.config().max_positions);
         let ctx = u64::from(ctx_u32);
-        let min_slots = model.config().top_k() + 1;
+        let min_slots = model.expert_slot_floor(engine.flash_next.as_ref().and_then(|o| o.slots));
         let host_avail = budget.host_available_bytes.unwrap_or(u64::MAX / 2);
         let host = HostMemory::with_floor(host_avail, host_avail, 0);
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -3824,6 +3824,20 @@ mod tests {
         )
         .expect_err("2 GiB budget must fail closed on Flash-Next GGUF");
         assert!(tiny.starts_with("memory_plan: "), "{tiny}");
+
+        let options = engine.flash_next.get_or_insert_default();
+        options.slots = Some(512);
+        let full = plan_runtime_memory_demand(&engine).expect("explicit bank");
+        assert!(full.weights_device_bytes > min_demand.weights_device_bytes);
+        let tight = plan_runtime_memory_demand_for_budget(
+            &engine,
+            PhysicalAdmissionBudget {
+                free_device_bytes: Some(dev_24g),
+                ..Default::default()
+            },
+        )
+        .expect_err("the full bank cannot fit the smaller grant");
+        assert!(tight.contains("512 slots"), "{tight}");
     }
 
     #[test]
