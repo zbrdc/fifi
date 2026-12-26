@@ -669,6 +669,8 @@ __global__ void layer_norm_f64_kernel(const float *x, const float *w, const floa
     double mean = 0.0;
     for (int i = 0; i < kWideWarps; ++i) mean += warp_buf[i];
     mean /= (double)dim;
+    // Wait until every warp has read `warp_buf` for `mean` before reusing it for `var`.
+    __syncthreads();
     double var = 0.0;
     for (int d = (int)threadIdx.x; d < dim; d += (int)blockDim.x) {
         const double delta = (double)x[d] - mean;
