@@ -1888,7 +1888,7 @@ inline cudaError_t typed_required_fixup_bytes(int rows, int k, int m, int nsm, i
             const int64_t slots64 = static_cast<int64_t>(slots);
             const int64_t waves = ceil_div_i64(ntiles64, slots64);
             const int64_t eff_pct = (100LL * ntiles64) / (slots64 * waves);
-            if (ntiles64 >= nsm64 && eff_pct < 90LL &&
+            if (ntiles64 >= nsm64 && streamk_candidate(eff_pct) &&
                 ntiles64 * static_cast<int64_t>(n_k256) >= slots64 * 2LL) {
                 *out_bytes = align256(static_cast<size_t>(slots) * sizeof(uint32_t)) +
                              static_cast<size_t>(slots) * 64u * 64u * sizeof(float);
@@ -1901,7 +1901,7 @@ inline cudaError_t typed_required_fixup_bytes(int rows, int k, int m, int nsm, i
         }
         const int64_t waves = ceil_div_i64(ntiles, nsm64);
         const int64_t eff_pct = (100LL * ntiles) / (nsm64 * waves);
-        if (eff_pct >= 90LL) {
+        if (!streamk_candidate(eff_pct)) {
             return cudaSuccess;
         }
         int slots = 0;
@@ -1983,7 +1983,7 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
             const int64_t slots64 = static_cast<int64_t>(slots);
             const int64_t waves = ceil_div_i64(ntiles64, slots64);
             const int64_t eff_pct = (100LL * ntiles64) / (slots64 * waves);
-            if (ntiles64 >= nsm64 && eff_pct < 90LL &&
+            if (ntiles64 >= nsm64 && streamk_candidate(eff_pct) &&
                 ntiles64 * static_cast<int64_t>(n_k256) >= slots64 * 2LL) {
                 return launch_typed_streamk<WTYPE, 64, 64, 4, 2, 2>(
                     wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, slots, device, stream);
@@ -1995,7 +1995,7 @@ inline cudaError_t launch_typed_dense(const void *w, const int8_t *x_qs, const f
         } else {
             const int64_t waves = ceil_div_i64(ntiles, nsm64);
             const int64_t eff_pct = (100LL * ntiles) / (nsm64 * waves);
-            if (eff_pct >= 90LL) {
+            if (!streamk_candidate(eff_pct)) {
                 return (tiles_n == 1)
                     ? launch_typed_single_tile_dp<WTYPE, BM, BN, 4, 2, 1>(
                         wb, x_qs, x_ds, dst, fixup, fixup_bytes, y_scale, rows, k, m, ld, 1, device, stream)

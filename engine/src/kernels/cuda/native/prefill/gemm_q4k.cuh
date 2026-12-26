@@ -718,7 +718,7 @@ inline cudaError_t q4k_required_fixup_bytes(int rows, int k, int m, int nsm, int
         }
         const int64_t waves = ceil_div_i64(ntiles, nsm64);
         const int64_t eff_pct = (100LL * ntiles) / (nsm64 * waves);
-        if (eff_pct >= 90LL) {
+        if (!streamk_candidate(eff_pct)) {
             return cudaSuccess;
         }
         *out_bytes = align256(static_cast<size_t>(nsm) * sizeof(uint32_t)) +
@@ -815,7 +815,7 @@ inline cudaError_t launch_q4k_dense(const void *w, const int8_t *x_qs, const flo
             const int64_t waves = ceil_div_i64(ntiles, nsm64);
             const int64_t eff_pct = (100LL * ntiles) / (nsm64 * waves);
             const bool single_tile_ef = (tiles_n == 1) && ef;
-            if (eff_pct >= 90LL) {
+            if (!streamk_candidate(eff_pct)) {
                 return single_tile_ef
                     ? launch_q4k_dp<BM, BN, 4, 2, 1, true, IS_Q5K>(
                         wb, x_qs, x_ds, dst, fixup, fixup_bytes, rows, k, m, ld, 1, device, stream)

@@ -774,11 +774,25 @@ pub(crate) fn check_greedy_replay(
     let (&pending, prefix) = prompt.split_last().unwrap();
     let mut card = open(n + WARM + STEPS)?;
     assert!(card.picks_on_device());
+    let fingerprint = |card: &CardStep| -> Result<_, EngError> {
+        let logits = card.last_logits()?;
+        let row = &logits[..vocab * 4];
+        assert!(
+            row.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&b| f32::from_le_bytes(b).is_finite())
+        );
+        Ok(Sha256::digest(row))
+    };
     let mut generate = || -> Result<_, EngError> {
         let mut sampler = Sampler::greedy();
         let mut token = pending;
         let mut drawn = [0u32; WARM + STEPS];
         card.feed_rows(prefix)?;
+        // Compare the same input on both cards before a different pick can feed back.
+        let prefill = fingerprint(&card)?;
+        eprintln!("PREFILL_REPLAY rows={} logits={prefill:x}", prefix.len());
         for id in &mut drawn[..WARM] {
             token = card.next_token(token, &mut sampler, vocab)?;
             *id = token;
@@ -792,26 +806,18 @@ pub(crate) fn check_greedy_replay(
         let ns = start.elapsed().as_nanos();
         assert!(card.token_step_replayed());
         assert!(drawn.iter().all(|&id| (id as usize) < vocab));
-        let logits = card.last_logits()?;
-        let row = &logits[..vocab * 4];
-        assert!(
-            row.as_chunks::<4>()
-                .0
-                .iter()
-                .all(|&b| f32::from_le_bytes(b).is_finite())
-        );
         let tokens = Sha256::digest(drawn.map(u32::to_le_bytes).as_flattened());
-        let scores = Sha256::digest(row);
+        let scores = fingerprint(&card)?;
         eprintln!(
             "GREEDY_REPLAY prompt={n} warm={WARM} steps={STEPS} ns={ns} tokens={tokens:x} logits={scores:x}"
         );
         card.reset()?;
-        Ok((drawn, scores))
+        Ok((prefill, drawn, scores))
     };
     let before_reset = generate()?;
     assert!(
         before_reset == generate()?,
-        "reset changed the continuation"
+        "reset changed prefill or the continuation"
     );
     record_device_test_passed(name);
     Ok(())

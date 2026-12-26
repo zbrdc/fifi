@@ -110,6 +110,12 @@ int inference_cuda_gemm_q_quantize(const inference_cuda_gemm_q_quantize_args *ar
 int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_args *args,
                                 void *stream, int *out_stage);
 
+#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
+/* Same guards and packing; each output tile reduces its entire K in one CTA. */
+int inference_cuda_gemm_q_dense_full_k(const inference_cuda_gemm_q_dense_args *args,
+                                       void *stream, int *out_stage);
+#endif
+
 typedef struct inference_cuda_gemm_q_build_ids_args {
     /* Router ids [m][top_k], read-only (4-byte aligned). */
     const int *ids;

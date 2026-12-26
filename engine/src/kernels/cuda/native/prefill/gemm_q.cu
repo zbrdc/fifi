@@ -231,6 +231,18 @@ extern "C" int inference_cuda_gemm_q_quantize(const inference_cuda_gemm_q_quanti
     }
 }
 
+#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
+extern "C" int inference_cuda_gemm_q_dense_full_k(const inference_cuda_gemm_q_dense_args *args,
+                                                  void *stream, int *out_stage) {
+    // The normal entry catches exceptions and selects all launches on this host thread.
+    const bool previous = gemm_q_ampere::dense_full_k;
+    gemm_q_ampere::dense_full_k = true;
+    const int status = inference_cuda_gemm_q_dense(args, stream, out_stage);
+    gemm_q_ampere::dense_full_k = previous;
+    return status;
+}
+#endif
+
 extern "C" int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_args *args,
                                            void *stream, int *out_stage) {
     try {

@@ -754,7 +754,7 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
-struct SingleTileDigest {
+struct DenseDigest {
     ty: GemmQType,
     k: usize,
     n: usize,
@@ -762,7 +762,7 @@ struct SingleTileDigest {
     hash: u64,
 }
 
-fn compute_single_tile_evict_first_digests() -> Option<Vec<SingleTileDigest>> {
+fn compute_single_tile_evict_first_digests() -> Option<Vec<DenseDigest>> {
     let (ctx, stream, fixup, fixup_bytes, nsm) =
         open_ampere("gemm_q_dense_weight_evict_first_matches_rollback_bitwise")?;
 
@@ -781,6 +781,24 @@ fn compute_single_tile_evict_first_digests() -> Option<Vec<SingleTileDigest>> {
         (2560, sk_n128, 128),
     ];
     let types = [GemmQType::Q4K, GemmQType::Q50, GemmQType::Q80];
+    Some(dense_digests(
+        ctx,
+        stream,
+        fixup,
+        fixup_bytes,
+        &shapes,
+        &types,
+    ))
+}
+
+fn dense_digests(
+    ctx: CudaContext,
+    stream: DeviceStream,
+    fixup: DeviceBuffer,
+    fixup_bytes: usize,
+    shapes: &[(usize, usize, usize)],
+    types: &[GemmQType],
+) -> Vec<DenseDigest> {
     let mut digests = Vec::with_capacity(shapes.len() * types.len());
 
     for (si, &(k, n, m)) in shapes.iter().enumerate() {
@@ -801,7 +819,7 @@ fn compute_single_tile_evict_first_digests() -> Option<Vec<SingleTileDigest>> {
         .expect("quantize");
 
         let dst_bytes = m * n * 4;
-        for ty in types {
+        for &ty in types {
             let w_host = make_weights(ty, n, k, 0xBEEF_1001 + si as u64 * 31 + ty.ggml() as u64);
             let w_buf = testkit::upload_bytes(&ctx, &w_host);
             let dst_buf = testkit::upload_filled(&ctx, POISON, dst_bytes);
@@ -828,10 +846,10 @@ fn compute_single_tile_evict_first_digests() -> Option<Vec<SingleTileDigest>> {
             assert!(rem.is_empty(), "gemm_q dst buffer must be 4-byte aligned");
             let out_f32: Vec<f32> = chunks.iter().map(|c| f32::from_le_bytes(*c)).collect();
             crate::test_parity::assert_all_finite(
-                &format!("gemm_q_dense_weight_evict_first {ty:?} k={k} n={n} m={m}"),
+                &format!("gemm_q_dense {ty:?} k={k} n={n} m={m}"),
                 &out_f32,
             );
-            digests.push(SingleTileDigest {
+            digests.push(DenseDigest {
                 ty,
                 k,
                 n,
@@ -840,7 +858,31 @@ fn compute_single_tile_evict_first_digests() -> Option<Vec<SingleTileDigest>> {
             });
         }
     }
-    Some(digests)
+    #[cfg(feature = "cuda-arms-qualification")]
+    if crate::kernels::cuda::native::prefill::gemm_q::full_k_requested() {
+        let scratch = testkit::read_bytes(&ctx, &fixup, fixup_bytes + CANARY);
+        assert!(scratch.iter().all(|&b| b == POISON), "full K touched fixup");
+    }
+    digests
+}
+
+#[cfg(feature = "cuda-arms-qualification")]
+#[test]
+#[ignore = "requires an Ampere or newer GPU; compare in separate processes on both cards"]
+fn gemm_q_dense_fixed_shapes() {
+    const NAME: &str = "gemm_q_dense_fixed_shapes";
+    let (ctx, stream, fixup, bytes, _) = open_ampere(NAME).expect("Ampere GPU");
+    // Unlike the occupancy sweep, keep both geometry and seeds independent of SM count.
+    // The last shape covers a K/V projection at a full prefill chunk.
+    let shapes = [(2048, 1792, 9), (2048, 2048, 63), (4096, 1024, 1024)];
+    let types = [GemmQType::Q4K, GemmQType::Q6K, GemmQType::Q40];
+    for d in dense_digests(ctx, stream, fixup, bytes, &shapes, &types) {
+        eprintln!(
+            "DENSE_FIXED {:?} k={} n={} m={} hash={:016x}",
+            d.ty, d.k, d.n, d.m, d.hash
+        );
+    }
+    testkit::record_gpu_passed(NAME);
 }
 
 #[test]

@@ -958,9 +958,21 @@ __global__ void splitk_reduce_kernel(
     }
 }
 
+/* One decision for scratch sizing and launch. The qualification entry keeps the real
+ * occupancy, tile and quantizer, but never combines independently rounded partials. */
+#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
+inline thread_local bool dense_full_k = false;
+#else
+inline constexpr bool dense_full_k = false;
+#endif
+
+inline bool streamk_candidate(int64_t eff_pct) {
+    return !dense_full_k && eff_pct < 90LL;
+}
+
 inline int choose_split_k(int64_t ntiles, int n_k_steps, int nsm, int max_split) {
     const int64_t nsm64 = static_cast<int64_t>(nsm);
-    if (ntiles >= nsm64) return 1;
+    if (dense_full_k || ntiles >= nsm64) return 1;
     int best_s = 1;
     for (int s = 2; s <= max_split; ++s) {
         if (n_k_steps < s * 2) break;
@@ -979,7 +991,7 @@ inline bool should_use_small_m_streamk(int64_t ntiles, int n_k_steps, int slots)
     const int64_t slots64 = static_cast<int64_t>(slots);
     const int64_t waves = ceil_div_i64(ntiles, slots64);
     const int64_t eff_pct = (100LL * ntiles) / (slots64 * waves);
-    return eff_pct < 90LL && (ntiles * static_cast<int64_t>(n_k_steps)) >= (slots64 * 2LL);
+    return streamk_candidate(eff_pct) && (ntiles * static_cast<int64_t>(n_k_steps)) >= (slots64 * 2LL);
 }
 
 inline cudaError_t launch_splitk_reduce(const float *scratch, float *dst, const float *y_scale,

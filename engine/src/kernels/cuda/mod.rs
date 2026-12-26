@@ -179,8 +179,15 @@ pub(crate) fn q8_quant_policy() -> crate::kernels::expert_cpu_q8g::Q8QuantPolicy
 }
 
 pub(crate) fn numeric_switches() -> String {
+    let suffix = "";
+    #[cfg(all(test, feature = "cuda-arms-qualification"))]
+    let suffix = if native::prefill::gemm_q::full_k_requested() {
+        "; prefill gemm_q full K"
+    } else {
+        suffix
+    };
     format!(
-        "exact transcendentals {}; rounded q8_1 sums {}; prefill q5k gemm_q {}; prefill codebook gemm_q {}; decode dq roles [{}]",
+        "exact transcendentals {}; rounded q8_1 sums {}; prefill q5k gemm_q {}; prefill codebook gemm_q {}; decode dq roles [{}]{suffix}",
         native::resident::exact_transcendentals(),
         native::resident::rounded_q8_1(),
         prefill::gemm_q::q5k_prefill_enabled(),

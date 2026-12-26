@@ -221,6 +221,12 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[cfg(all(test, feature = "cuda-arms-qualification"))]
+    fn inference_cuda_gemm_q_dense_full_k(
+        args: *const GemmQDenseArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
     #[link_name = "inference_cuda_gemm_q_build_ids"]
     fn gemm_q_build_ids_raw(
         args: *const GemmQBuildIdsArgsRaw,
@@ -434,6 +440,18 @@ fn table_for(ty: GemmQType) -> (*const c_void, usize) {
     }
 }
 
+#[cfg(all(test, feature = "cuda-arms-qualification"))]
+pub(in crate::kernels::cuda) fn full_k_requested() -> bool {
+    static FULL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FULL.get_or_init(
+        || match std::env::var("FIFI_TEST_GEMM_Q_FULL_K").as_deref() {
+            Ok("0") | Err(std::env::VarError::NotPresent) => false,
+            Ok("1") => true,
+            _ => panic!("FIFI_TEST_GEMM_Q_FULL_K must be 0 or 1"),
+        },
+    )
+}
+
 pub(in crate::kernels::cuda) fn gemm_q_dense_launch(
     stream: &RawStream,
     io: GemmQDenseRaw<'_>,
@@ -458,13 +476,26 @@ pub(in crate::kernels::cuda) fn gemm_q_dense_launch(
         ld: io.ints.ld,
         col_off: io.ints.col_off,
     };
+    let launch = gemm_q_dense_raw;
+    #[cfg(all(test, feature = "cuda-arms-qualification"))]
+    let launch = if full_k_requested() {
+        inference_cuda_gemm_q_dense_full_k
+    } else {
+        launch
+    };
     let mut stage = STAGE_NONE;
     // SAFETY: `check_dense` proved every range inside its live allocation, large enough for the
     // call, aligned, and written ranges (`dst`, `fixup`) disjoint from every other range. The C
     // entry repeats shape, alignment, overlap, and fixup-capacity checks before enqueueing any
     // kernel. `args` and `stream` are live across the call.
-    let status = unsafe { gemm_q_dense_raw(&args, stream.as_ptr(), &mut stage) };
-    checked(status, stage)
+    let status = unsafe { launch(&args, stream.as_ptr(), &mut stage) };
+    checked(status, stage)?;
+    #[cfg(all(test, feature = "cuda-arms-qualification"))]
+    {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| eprintln!("GEMM_Q dense: submitted full_k={}", full_k_requested()));
+    }
+    Ok(())
 }
 
 /// Converted integers of one grouped id-builder call.
