@@ -156,110 +156,64 @@ impl GgufType {
         }
     }
 
+    /// Single source of truth pairing every [`GgufType`] variant with its ggml id and name.
+    const TYPE_META: [(Self, u32, &'static str); 30] = [
+        (Self::F32, 0, "F32"),
+        (Self::F16, 1, "F16"),
+        (Self::Q40, 2, "Q4_0"),
+        (Self::Q41, 3, "Q4_1"),
+        (Self::Q50, 6, "Q5_0"),
+        (Self::Q51, 7, "Q5_1"),
+        (Self::Q80, 8, "Q8_0"),
+        (Self::Q2K, 10, "Q2_K"),
+        (Self::Q3K, 11, "Q3_K"),
+        (Self::Q4K, 12, "Q4_K"),
+        (Self::Q5K, 13, "Q5_K"),
+        (Self::Q6K, 14, "Q6_K"),
+        (Self::Iq2Xxs, 16, "IQ2_XXS"),
+        (Self::Iq2Xs, 17, "IQ2_XS"),
+        (Self::Iq3Xxs, 18, "IQ3_XXS"),
+        (Self::Iq1S, 19, "IQ1_S"),
+        (Self::Iq4Nl, 20, "IQ4_NL"),
+        (Self::Iq3S, 21, "IQ3_S"),
+        (Self::Iq2S, 22, "IQ2_S"),
+        (Self::Iq4Xs, 23, "IQ4_XS"),
+        (Self::I8, 24, "I8"),
+        (Self::I16, 25, "I16"),
+        (Self::I32, 26, "I32"),
+        (Self::I64, 27, "I64"),
+        (Self::F64, 28, "F64"),
+        (Self::Iq1M, 29, "IQ1_M"),
+        (Self::Bf16, 30, "BF16"),
+        (Self::Mxfp4, 39, "MXFP4"),
+        (Self::Nvfp4, 40, "NVFP4"),
+        (Self::Q20, 42, "Q2_0"),
+    ];
+
+    fn meta(self) -> (u32, &'static str) {
+        Self::TYPE_META
+            .iter()
+            .copied()
+            .find_map(|(ty, id, name)| (ty == self).then_some((id, name)))
+            .expect("every GgufType variant is listed in TYPE_META")
+    }
+
     pub fn from_id(id: u32) -> Result<Self, EngError> {
-        Ok(match id {
-            0 => Self::F32,
-            1 => Self::F16,
-            2 => Self::Q40,
-            3 => Self::Q41,
-            6 => Self::Q50,
-            7 => Self::Q51,
-            8 => Self::Q80,
-            10 => Self::Q2K,
-            11 => Self::Q3K,
-            12 => Self::Q4K,
-            13 => Self::Q5K,
-            14 => Self::Q6K,
-            16 => Self::Iq2Xxs,
-            17 => Self::Iq2Xs,
-            18 => Self::Iq3Xxs,
-            19 => Self::Iq1S,
-            20 => Self::Iq4Nl,
-            21 => Self::Iq3S,
-            22 => Self::Iq2S,
-            23 => Self::Iq4Xs,
-            24 => Self::I8,
-            25 => Self::I16,
-            26 => Self::I32,
-            27 => Self::I64,
-            28 => Self::F64,
-            29 => Self::Iq1M,
-            30 => Self::Bf16,
-            39 => Self::Mxfp4,
-            40 => Self::Nvfp4,
-            42 => Self::Q20,
-            _ => return bad(format!("unknown or unsupported tensor type id {id}")),
-        })
+        Self::TYPE_META
+            .iter()
+            .copied()
+            .find_map(|(ty, entry_id, _)| (entry_id == id).then_some(ty))
+            .ok_or_else(|| {
+                EngError::Checkpoint(format!("gguf: unknown or unsupported tensor type id {id}"))
+            })
     }
 
     pub fn id(self) -> u32 {
-        match self {
-            Self::F32 => 0,
-            Self::F16 => 1,
-            Self::Q40 => 2,
-            Self::Q41 => 3,
-            Self::Q50 => 6,
-            Self::Q51 => 7,
-            Self::Q80 => 8,
-            Self::Q2K => 10,
-            Self::Q3K => 11,
-            Self::Q4K => 12,
-            Self::Q5K => 13,
-            Self::Q6K => 14,
-            Self::Iq2Xxs => 16,
-            Self::Iq2Xs => 17,
-            Self::Iq3Xxs => 18,
-            Self::Iq1S => 19,
-            Self::Iq4Nl => 20,
-            Self::Iq3S => 21,
-            Self::Iq2S => 22,
-            Self::Iq4Xs => 23,
-            Self::I8 => 24,
-            Self::I16 => 25,
-            Self::I32 => 26,
-            Self::I64 => 27,
-            Self::F64 => 28,
-            Self::Iq1M => 29,
-            Self::Bf16 => 30,
-            Self::Mxfp4 => 39,
-            Self::Nvfp4 => 40,
-            Self::Q20 => 42,
-        }
+        self.meta().0
     }
 
     pub fn name(self) -> &'static str {
-        match self {
-            Self::F32 => "F32",
-            Self::F16 => "F16",
-            Self::Bf16 => "BF16",
-            Self::F64 => "F64",
-            Self::I8 => "I8",
-            Self::I16 => "I16",
-            Self::I32 => "I32",
-            Self::I64 => "I64",
-            Self::Q40 => "Q4_0",
-            Self::Q41 => "Q4_1",
-            Self::Q50 => "Q5_0",
-            Self::Q51 => "Q5_1",
-            Self::Q80 => "Q8_0",
-            Self::Mxfp4 => "MXFP4",
-            Self::Nvfp4 => "NVFP4",
-            Self::Q20 => "Q2_0",
-            Self::Q2K => "Q2_K",
-            Self::Q3K => "Q3_K",
-            Self::Q4K => "Q4_K",
-            Self::Q5K => "Q5_K",
-            Self::Q6K => "Q6_K",
-            Self::Iq2Xxs => "IQ2_XXS",
-            Self::Iq2Xs => "IQ2_XS",
-            Self::Iq2S => "IQ2_S",
-            Self::Iq3Xxs => "IQ3_XXS",
-            Self::Iq3S => "IQ3_S",
-            Self::Iq1S => "IQ1_S",
-            Self::Iq1M => "IQ1_M",
-            Self::Iq4Nl => "IQ4_NL",
-            Self::Iq4Xs => "IQ4_XS",
-        }
+        self.meta().1
     }
 
     /// True for the quantized types the native CUDA kernels read as stored blocks (decode matvec,
