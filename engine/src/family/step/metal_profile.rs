@@ -72,6 +72,27 @@ pub(crate) struct MetalSelectionPolicy {
     pub(crate) rollback: &'static str,
 }
 
+impl MetalSelectionPolicy {
+    /// Builds a policy that stays opt-in across all hardware and context limits.
+    pub(crate) const fn opt_in_only(
+        env_var: &'static str,
+        non_metal: &'static str,
+        opt_in_required: &'static str,
+        rollback: &'static str,
+    ) -> Self {
+        Self {
+            env_var,
+            qualified_default_context: 0,
+            require_native_for_opt_in: false,
+            non_metal,
+            over_context: opt_in_required,
+            no_device: opt_in_required,
+            outside_profile: opt_in_required,
+            rollback,
+        }
+    }
+}
+
 /// Evaluates the tri-state native Metal selection policy (`1`, `0`, or unset/empty default).
 /// `extra_default_blocker` carries any family-specific precondition that keeps the default off.
 pub(crate) fn resolve_metal_selection(

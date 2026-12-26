@@ -20,16 +20,12 @@ pub(crate) const MAX_CONTEXT_LIMIT: u32 = 131_072;
 
 const METAL_ENV: &str = "FIFI_MUSE_METAL";
 
-const METAL_POLICY: MetalSelectionPolicy = MetalSelectionPolicy {
-    env_var: METAL_ENV,
-    qualified_default_context: 0,
-    require_native_for_opt_in: false,
-    non_metal: "engine config: Muse Glimmer 1.5 Metal serving requires --features native-metal on Apple Silicon",
-    over_context: "engine config: Muse Glimmer 1.5 native Metal serving requires FIFI_MUSE_METAL=1 until Mac qualification completes",
-    no_device: "engine config: Muse Glimmer 1.5 native Metal serving requires FIFI_MUSE_METAL=1 until Mac qualification completes",
-    outside_profile: "engine config: Muse Glimmer 1.5 native Metal serving requires FIFI_MUSE_METAL=1 until Mac qualification completes",
-    rollback: "engine config: Muse Glimmer 1.5 native Metal serving disabled by FIFI_MUSE_METAL=0",
-};
+const METAL_POLICY: MetalSelectionPolicy = MetalSelectionPolicy::opt_in_only(
+    METAL_ENV,
+    "engine config: Muse Glimmer 1.5 Metal serving requires --features native-metal on Apple Silicon",
+    "engine config: Muse Glimmer 1.5 native Metal serving requires FIFI_MUSE_METAL=1 until Mac qualification completes",
+    "engine config: Muse Glimmer 1.5 native Metal serving disabled by FIFI_MUSE_METAL=0",
+);
 
 /// Validates that Muse Glimmer native Metal serving is available on this build and opted in.
 /// Native Metal qualification is pending on Apple Silicon, so `FIFI_MUSE_METAL=1` is required.
@@ -46,10 +42,10 @@ pub(crate) fn check_muse_metal_backend(context_limit: Option<u32>) -> Result<(),
             )));
         }
     }
-    let raw = std::env::var(METAL_ENV).ok();
+    let env = std::env::var(METAL_ENV).ok();
     probe_metal_backend(
         &METAL_POLICY,
-        raw.as_deref(),
+        env.as_deref(),
         context_limit,
         DEFAULT_CONTEXT_LIMIT,
     )
