@@ -1926,10 +1926,15 @@ impl<E: PartHost> PooledSessions<E> {
             if self.try_progressive_lease_target(credit_id, target_cells)? {
                 return Ok(());
             }
-            // TODO(lease-target-fallback-headroom): the turn then holds its own cells and not
-            // the half-again headroom of `grow_target`. While the pool cannot fund that much,
-            // every further token asks again, the growth step runs again, and its
-            // expert-budget enforcement reclaims routed experts before it refuses again.
+            // The coordinator is then asked for `min_cells` and not for `target_cells`. A decode
+            // step past the cells the session holds asks again, first for `target_cells` and
+            // then for the step's own positions, and the second ask can reclaim an idle or warm
+            // session. In three card runs of the incident ladder on 2026-12-26 UTC the trace
+            // held one `fallback_to_turn_cells` warning per run, at the start of the turn that
+            // needed the fallback, and no other. The runs do not record what the later asks
+            // answered.
+            // TODO(lease-target-ask-observability): only a growth-step refusal logs an event, so
+            // a repeated ask is invisible in the trace unless the growth step refuses it again.
             return self.run_progressive_with_reclaim(|coord| {
                 coord.ensure_lease_target(credit_id, min_cells)
             });
