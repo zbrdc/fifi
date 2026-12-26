@@ -729,12 +729,81 @@ impl GroupedPolicy {
         // grouped kernels inside the exact row width; adaptive/default policy must not.
         let explicit_diagnostic_override = matches!(*self, Self::AlwaysGrouped)
             || matches!(*self, Self::Fixed { grouped_from } if grouped_from <= EXACT_BATCH_ROWS);
+        let exact_allows_group = explicit_diagnostic_override || q.m > EXACT_BATCH_ROWS;
+        let m = DispatchMetrics::new(q, has_work);
+
+        if q.exact {
+            return m.build(
+                q,
+                false,
+                false,
+                MoeDispatchReason::ExactMode,
+                (m.cost_loop, m.cost_grouped),
+            );
+        }
+        if !has_work {
+            return m.build(q, false, false, MoeDispatchReason::ZeroWork, (0.0, 0.0));
+        }
+        if !m.gu_supported && !m.dn_supported {
+            return m.build(
+                q,
+                false,
+                false,
+                MoeDispatchReason::UnsupportedWeights,
+                (m.cost_loop, m.cost_grouped),
+            );
+        }
+
+        match *self {
+            Self::AlwaysLoop => m.build(
+                q,
+                false,
+                false,
+                MoeDispatchReason::ForcedLoop,
+                (m.cost_loop, m.cost_grouped),
+            ),
+            Self::AlwaysGrouped => m.build(
+                q,
+                m.gu_supported,
+                m.dn_supported,
+                MoeDispatchReason::ForcedGrouped,
+                (m.cost_loop, m.cost_grouped),
+            ),
+            Self::Fixed { grouped_from } => {
+                let over = q.m >= grouped_from;
+                m.build(
+                    q,
+                    over && m.gu_supported,
+                    over && m.dn_supported,
+                    MoeDispatchReason::FixedThreshold,
+                    (m.cost_loop, m.cost_grouped),
+                )
+            }
+            Self::Adaptive { min_rows, params } => {
+                m.decide_adaptive(q, min_rows, &params, exact_allows_group)
+            }
+        }
+    }
+}
+
+struct DispatchMetrics {
+    u: f64,
+    gu_eff: f64,
+    dn_eff: f64,
+    fused_cap_gu: bool,
+    gu_supported: bool,
+    dn_supported: bool,
+    cost_loop: f64,
+    cost_grouped: f64,
+}
+
+impl DispatchMetrics {
+    fn new(q: &MoeDispatchQuery, has_work: bool) -> Self {
         let grouped_shape_ok = has_work && !q.exact && q.n_experts >= q.used;
         // Support is a property of the weights and dispatch shape; the exact-row bound is an
         // execution-placement gate applied to the chosen regime, not a "weights unsupported" outcome.
         let gu_supported = grouped_shape_ok && q.gate.grouped_supported && q.up.grouped_supported;
         let dn_supported = grouped_shape_ok && q.down.grouped_supported;
-        let exact_allows_group = explicit_diagnostic_override || q.m > EXACT_BATCH_ROWS;
         let u = expected_unique_experts(q.m, q.used, q.n_experts, q.spread);
         let slots_per_exp = if u > 0.0 {
             ((q.m as f64) * (q.used as f64)) / u
@@ -762,101 +831,88 @@ impl GroupedPolicy {
         } else {
             f64::INFINITY
         };
+        Self {
+            u,
+            gu_eff,
+            dn_eff,
+            fused_cap_gu,
+            gu_supported,
+            dn_supported,
+            cost_loop,
+            cost_grouped,
+        }
+    }
 
-        let make = |gu: bool, dn: bool, reason: MoeDispatchReason, cl: f64, cg: f64| {
-            let uses_fused = can_use_fused_swiglu(q, fused_cap_gu, gu, dn);
-            MoeDispatchDecision {
-                gate_up: gu,
-                down: dn,
-                reason,
-                effective_unique_experts: u,
-                cost_loop_us: cl,
-                cost_grouped_us: cg,
-                gate_up_pad_efficiency: gu_eff,
-                down_pad_efficiency: dn_eff,
-                uses_fused_swiglu_in_loop: uses_fused,
-            }
-        };
+    fn build(
+        &self,
+        q: &MoeDispatchQuery,
+        gu: bool,
+        dn: bool,
+        reason: MoeDispatchReason,
+        costs: (f64, f64),
+    ) -> MoeDispatchDecision {
+        let uses_fused = can_use_fused_swiglu(q, self.fused_cap_gu, gu, dn);
+        MoeDispatchDecision {
+            gate_up: gu,
+            down: dn,
+            reason,
+            effective_unique_experts: self.u,
+            cost_loop_us: costs.0,
+            cost_grouped_us: costs.1,
+            gate_up_pad_efficiency: self.gu_eff,
+            down_pad_efficiency: self.dn_eff,
+            uses_fused_swiglu_in_loop: uses_fused,
+        }
+    }
 
-        if q.exact {
-            return make(
+    fn decide_adaptive(
+        &self,
+        q: &MoeDispatchQuery,
+        min_rows: usize,
+        params: &AdaptiveModelParams,
+        exact_allows_group: bool,
+    ) -> MoeDispatchDecision {
+        let cl = score_dispatch_regime(q, params, false, false, self.u, self.fused_cap_gu);
+        let cg_full = score_dispatch_regime(
+            q,
+            params,
+            self.gu_supported,
+            self.dn_supported,
+            self.u,
+            self.fused_cap_gu,
+        );
+        if q.m < min_rows {
+            return self.build(
+                q,
                 false,
                 false,
-                MoeDispatchReason::ExactMode,
-                cost_loop,
-                cost_grouped,
+                MoeDispatchReason::BelowMinRows,
+                (cl, cg_full),
             );
         }
-        if !has_work {
-            return make(false, false, MoeDispatchReason::ZeroWork, 0.0, 0.0);
-        }
-        if !gu_supported && !dn_supported {
-            return make(
-                false,
-                false,
-                MoeDispatchReason::UnsupportedWeights,
-                cost_loop,
-                cost_grouped,
-            );
-        }
-
-        match *self {
-            Self::AlwaysLoop => make(
-                false,
-                false,
-                MoeDispatchReason::ForcedLoop,
-                cost_loop,
-                cost_grouped,
-            ),
-            Self::AlwaysGrouped => make(
-                gu_supported,
-                dn_supported,
-                MoeDispatchReason::ForcedGrouped,
-                cost_loop,
-                cost_grouped,
-            ),
-            Self::Fixed { grouped_from } => {
-                let over = q.m >= grouped_from;
-                make(
-                    over && gu_supported,
-                    over && dn_supported,
-                    MoeDispatchReason::FixedThreshold,
-                    cost_loop,
-                    cost_grouped,
-                )
+        let mut best = (false, false, cl);
+        for (cand_gu, cand_dn) in [
+            (self.gu_supported, self.dn_supported),
+            (self.gu_supported, false),
+            (false, self.dn_supported),
+        ] {
+            if !cand_gu && !cand_dn {
+                continue;
             }
-            Self::Adaptive { min_rows, params } => {
-                let cl = score_dispatch_regime(q, &params, false, false, u, fused_cap_gu);
-                let cg_full =
-                    score_dispatch_regime(q, &params, gu_supported, dn_supported, u, fused_cap_gu);
-                if q.m < min_rows {
-                    return make(false, false, MoeDispatchReason::BelowMinRows, cl, cg_full);
-                }
-                let mut best = (false, false, cl);
-                for (cand_gu, cand_dn) in [
-                    (gu_supported, dn_supported),
-                    (gu_supported, false),
-                    (false, dn_supported),
-                ] {
-                    if !cand_gu && !cand_dn {
-                        continue;
-                    }
-                    let c = score_dispatch_regime(q, &params, cand_gu, cand_dn, u, fused_cap_gu);
-                    // Small tie-break (0.25 us) preserves deterministic Loop when equal.
-                    if c + 0.25 < best.2 {
-                        best = (cand_gu, cand_dn, c);
-                    }
-                }
-                let cg = if best.0 || best.1 { best.2 } else { cg_full };
-                make(
-                    best.0 && exact_allows_group,
-                    best.1 && exact_allows_group,
-                    MoeDispatchReason::AdaptiveCostModel,
-                    cl,
-                    cg,
-                )
+            let c = score_dispatch_regime(q, params, cand_gu, cand_dn, self.u, self.fused_cap_gu);
+            // Small tie-break (0.25 us) preserves deterministic Loop when equal.
+            if c + 0.25 < best.2 {
+                best = (cand_gu, cand_dn, c);
             }
         }
+        let cg = if best.0 || best.1 { best.2 } else { cg_full };
+        self.build(
+            q,
+            best.0 && exact_allows_group,
+            best.1 && exact_allows_group,
+            MoeDispatchReason::AdaptiveCostModel,
+            (cl, cg),
+        )
     }
 }
 
