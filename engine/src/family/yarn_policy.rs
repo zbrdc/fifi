@@ -375,243 +375,39 @@ impl YarnPolicy {
         if arch.is_empty() {
             return Err(bad_request("architecture prefix must be non-empty"));
         }
+        reject_rope_freq_override_tensors(header)?;
 
-        // Refuse unexpected per-dimension frequency override tensors loudly: YaRN scaling
-        // computes inverse frequencies analytically and must not silently ignore stored tables.
-        for tensor in header.tensors() {
-            let name = tensor.name();
-            if name == "rope_freqs.weight" || name.ends_with(".rope_freqs.weight") {
-                return Err(checkpoint_err(format!(
-                    "unsupported frequency-override tensor {name:?} is present in checkpoint"
-                )));
+        let (rotary_dim, freq_base, header_context_len) = read_header_core_params(header, arch)?;
+        let scaling = read_header_scaling_params(header, arch)?;
+        let base_orig_ctx = scaling.orig_ctx.or(header_context_len);
+        let ctx_keys = (
+            format!("{arch}.rope.scaling.original_context_length"),
+            format!("{arch}.context_length"),
+        );
+        let resolved = match scale_override {
+            Some(ov) => {
+                resolve_rope_override(ov, &scaling, base_orig_ctx, (&ctx_keys.0, &ctx_keys.1))?
             }
-        }
-
-        let dim_key = format!("{arch}.rope.dimension_count");
-        let rotary_dim = require_positive_usize(header, &dim_key)?;
-        if !rotary_dim.is_multiple_of(2) {
-            return Err(checkpoint_err(format!(
-                "metadata key {dim_key} is {rotary_dim}, which must be an even positive integer"
-            )));
-        }
-
-        let base_key = format!("{arch}.rope.freq_base");
-        let freq_base = match optional_float(header, &base_key)? {
-            Some(v) => v,
-            None => DEFAULT_ROPE_FREQ_BASE,
+            None => resolve_header_rope(&scaling, base_orig_ctx, (&ctx_keys.0, &ctx_keys.1))?,
         };
-        if !freq_base.is_finite() || freq_base <= 1.0 {
-            return Err(checkpoint_err(format!(
-                "metadata key {base_key} is {freq_base}, expected a finite value > 1.0"
-            )));
-        }
-
-        let ctx_key = format!("{arch}.context_length");
-        let header_context_len = optional_usize(header, &ctx_key)?;
-        if header_context_len == Some(0) {
-            return Err(checkpoint_err(format!(
-                "metadata key {ctx_key} is 0, expected a positive integer"
-            )));
-        }
-
-        let type_key = format!("{arch}.rope.scaling.type");
-        let header_kind = match header.meta(&type_key) {
-            None => RopeScalingKind::None,
-            Some(MetaValue::String(kind)) if kind == "none" => RopeScalingKind::None,
-            Some(MetaValue::String(kind)) if kind == "yarn" => RopeScalingKind::Yarn,
-            Some(MetaValue::String(other)) => {
-                return Err(checkpoint_err(format!(
-                    "unsupported metadata key {type_key} = {other:?}; only \"none\" and \"yarn\" are supported"
-                )));
-            }
-            Some(_) => {
-                return Err(checkpoint_err(format!(
-                    "metadata key {type_key} must be a string"
-                )));
-            }
-        };
-
-        let factor_key = format!("{arch}.rope.scaling.factor");
-        let header_factor = optional_float(header, &factor_key)?;
-        if let Some(f) = header_factor
-            && (!f.is_finite() || f < 1.0)
-        {
-            return Err(checkpoint_err(format!(
-                "metadata key {factor_key} is {f}, expected a finite value >= 1.0"
-            )));
-        }
-
-        let orig_ctx_key = format!("{arch}.rope.scaling.original_context_length");
-        let header_orig_ctx = optional_usize(header, &orig_ctx_key)?;
-        if header_orig_ctx == Some(0) {
-            return Err(checkpoint_err(format!(
-                "metadata key {orig_ctx_key} is 0, expected a positive integer"
-            )));
-        }
-
-        let beta_fast_key = format!("{arch}.rope.scaling.yarn_beta_fast");
-        let beta_fast_alt = format!("{arch}.rope.scaling.beta_fast");
-        let header_beta_fast = optional_float_pair(header, &beta_fast_key, &beta_fast_alt)?;
-        let beta_slow_key = format!("{arch}.rope.scaling.yarn_beta_slow");
-        let beta_slow_alt = format!("{arch}.rope.scaling.beta_slow");
-        let header_beta_slow = optional_float_pair(header, &beta_slow_key, &beta_slow_alt)?;
-
-        let attn_key = format!("{arch}.rope.scaling.attn_factor");
-        let header_attn_factor = optional_float(header, &attn_key)?;
-        if let Some(a) = header_attn_factor
-            && (!a.is_finite() || a <= 0.0)
-        {
-            return Err(checkpoint_err(format!(
-                "metadata key {attn_key} is {a}, expected a finite positive value"
-            )));
-        }
-
-        // Validate header-internal consistency before applying any caller override.
-        match header_kind {
-            RopeScalingKind::None => {
-                if let Some(f) = header_factor
-                    && (f - 1.0).abs() > f64::EPSILON
-                {
-                    return Err(checkpoint_err(format!(
-                        "metadata key {factor_key} is {f} without {type_key} = \"yarn\""
-                    )));
-                }
-            }
-            RopeScalingKind::Yarn => {
-                if header_factor.is_none() {
-                    return Err(checkpoint_err(format!(
-                        "metadata key {factor_key} is required when {type_key} = \"yarn\""
-                    )));
-                }
-            }
-        }
-
-        let header_bf = header_beta_fast.unwrap_or(DEFAULT_YARN_BETA_FAST);
-        let header_bs = header_beta_slow.unwrap_or(DEFAULT_YARN_BETA_SLOW);
-        if !header_bf.is_finite() || header_bf <= 0.0 {
-            return Err(checkpoint_err(format!(
-                "metadata key {beta_fast_key} is {header_bf}, expected a finite positive value"
-            )));
-        }
-        if !header_bs.is_finite() || header_bs <= 0.0 {
-            return Err(checkpoint_err(format!(
-                "metadata key {beta_slow_key} is {header_bs}, expected a finite positive value"
-            )));
-        }
-        if header_bf <= header_bs {
-            return Err(checkpoint_err(format!(
-                "metadata keys {beta_fast_key} ({header_bf}) must exceed {beta_slow_key} ({header_bs})"
-            )));
-        }
-
-        let base_orig_ctx = header_orig_ctx.or(header_context_len);
-
-        // Resolve final parameters, validating caller overrides with `BadRequest`.
-        let (kind, factor, orig_context_len, beta_fast, beta_slow, attn_factor) = if let Some(ov) =
-            scale_override
-        {
-            if !ov.factor.is_finite() || ov.factor < 1.0 {
-                return Err(bad_request(format!(
-                    "rope scale override factor {} must be finite and >= 1.0",
-                    ov.factor
-                )));
-            }
-            let orig = match ov.orig_context_len {
-                    Some(0) => {
-                        return Err(bad_request(
-                            "rope scale override orig_context_len must be >= 1",
-                        ));
-                    }
-                    Some(n) => n,
-                    None => base_orig_ctx.ok_or_else(|| {
-                        checkpoint_err(format!(
-                            "neither {orig_ctx_key} nor {ctx_key} is present to determine original context length"
-                        ))
-                    })?,
-                };
-            let bf = ov.beta_fast.unwrap_or(header_bf);
-            let bs = ov.beta_slow.unwrap_or(header_bs);
-            if !bf.is_finite() || bf <= 0.0 {
-                return Err(bad_request(format!(
-                    "rope scale override beta_fast {bf} must be finite and > 0.0"
-                )));
-            }
-            if !bs.is_finite() || bs <= 0.0 {
-                return Err(bad_request(format!(
-                    "rope scale override beta_slow {bs} must be finite and > 0.0"
-                )));
-            }
-            if bf <= bs {
-                return Err(bad_request(format!(
-                    "rope scale override beta_fast ({bf}) must exceed beta_slow ({bs})"
-                )));
-            }
-            let af = ov
-                .attn_factor
-                .or(header_attn_factor)
-                .unwrap_or(DEFAULT_YARN_ATTN_FACTOR);
-            if !af.is_finite() || af <= 0.0 {
-                return Err(bad_request(format!(
-                    "rope scale override attn_factor {af} must be finite and > 0.0"
-                )));
-            }
-            let resolved_kind = if ov.factor > 1.0 {
-                RopeScalingKind::Yarn
-            } else {
-                RopeScalingKind::None
-            };
-            (resolved_kind, ov.factor, orig, bf, bs, af)
-        } else {
-            let orig = base_orig_ctx.ok_or_else(|| {
-                    checkpoint_err(format!(
-                        "neither {orig_ctx_key} nor {ctx_key} is present to determine original context length"
-                    ))
-                })?;
-            let af = header_attn_factor.unwrap_or(DEFAULT_YARN_ATTN_FACTOR);
-            match header_kind {
-                RopeScalingKind::None => {
-                    (RopeScalingKind::None, 1.0, orig, header_bf, header_bs, af)
-                }
-                RopeScalingKind::Yarn => (
-                    RopeScalingKind::Yarn,
-                    header_factor.expect("validated above"),
-                    orig,
-                    header_bf,
-                    header_bs,
-                    af,
-                ),
-            }
-        };
-
-        let effective_context_len = match kind {
-            RopeScalingKind::None => orig_context_len,
-            RopeScalingKind::Yarn => {
-                let scaled = ((orig_context_len as f64) * factor).floor();
-                if !scaled.is_finite() || scaled < orig_context_len as f64 {
-                    return Err(bad_request(format!(
-                        "scaled context length ({orig_context_len} * {factor}) is invalid"
-                    )));
-                }
-                if scaled > usize::MAX as f64 {
-                    return Err(bad_request("scaled context length overflows usize"));
-                }
-                scaled as usize
-            }
-        };
-
-        let mscale = compute_mscale(kind, factor, attn_factor);
+        let effective_context_len = compute_effective_context_len(
+            resolved.kind,
+            resolved.orig_context_len,
+            resolved.factor,
+        )?;
+        let mscale = compute_mscale(resolved.kind, resolved.factor, resolved.attn_factor);
 
         Ok(Self {
             arch: arch.to_owned(),
-            kind,
+            kind: resolved.kind,
             rotary_dim,
             freq_base,
-            factor,
-            orig_context_len,
+            factor: resolved.factor,
+            orig_context_len: resolved.orig_context_len,
             effective_context_len,
-            beta_fast,
-            beta_slow,
-            attn_factor,
+            beta_fast: resolved.beta_fast,
+            beta_slow: resolved.beta_slow,
+            attn_factor: resolved.attn_factor,
             mscale,
         })
     }
@@ -915,6 +711,295 @@ fn compute_mscale(kind: RopeScalingKind, factor: f64, attn_factor: f64) -> f64 {
         RopeScalingKind::None => attn_factor,
         RopeScalingKind::Yarn if factor > 1.0 => attn_factor * (0.1 * factor.ln() + 1.0),
         RopeScalingKind::Yarn => attn_factor,
+    }
+}
+
+struct HeaderScalingParams {
+    kind: RopeScalingKind,
+    factor: Option<f64>,
+    orig_ctx: Option<usize>,
+    beta_fast: f64,
+    beta_slow: f64,
+    attn_factor: Option<f64>,
+}
+
+struct ResolvedRopeParams {
+    kind: RopeScalingKind,
+    factor: f64,
+    orig_context_len: usize,
+    beta_fast: f64,
+    beta_slow: f64,
+    attn_factor: f64,
+}
+
+fn reject_rope_freq_override_tensors(header: &GgufHeader) -> Result<(), EngError> {
+    // Refuse unexpected per-dimension frequency override tensors loudly: YaRN scaling
+    // computes inverse frequencies analytically and must not silently ignore stored tables.
+    for tensor in header.tensors() {
+        let name = tensor.name();
+        if name == "rope_freqs.weight" || name.ends_with(".rope_freqs.weight") {
+            return Err(checkpoint_err(format!(
+                "unsupported frequency-override tensor {name:?} is present in checkpoint"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn read_header_core_params(
+    header: &GgufHeader,
+    arch: &str,
+) -> Result<(usize, f64, Option<usize>), EngError> {
+    let dim_key = format!("{arch}.rope.dimension_count");
+    let rotary_dim = require_positive_usize(header, &dim_key)?;
+    if !rotary_dim.is_multiple_of(2) {
+        return Err(checkpoint_err(format!(
+            "metadata key {dim_key} is {rotary_dim}, which must be an even positive integer"
+        )));
+    }
+    let base_key = format!("{arch}.rope.freq_base");
+    let freq_base = optional_float(header, &base_key)?.unwrap_or(DEFAULT_ROPE_FREQ_BASE);
+    if !freq_base.is_finite() || freq_base <= 1.0 {
+        return Err(checkpoint_err(format!(
+            "metadata key {base_key} is {freq_base}, expected a finite value > 1.0"
+        )));
+    }
+    let ctx_key = format!("{arch}.context_length");
+    let header_context_len = optional_usize(header, &ctx_key)?;
+    if header_context_len == Some(0) {
+        return Err(checkpoint_err(format!(
+            "metadata key {ctx_key} is 0, expected a positive integer"
+        )));
+    }
+    Ok((rotary_dim, freq_base, header_context_len))
+}
+
+fn read_header_rope_kind(header: &GgufHeader, type_key: &str) -> Result<RopeScalingKind, EngError> {
+    match header.meta(type_key) {
+        None => Ok(RopeScalingKind::None),
+        Some(MetaValue::String(kind)) if kind == "none" => Ok(RopeScalingKind::None),
+        Some(MetaValue::String(kind)) if kind == "yarn" => Ok(RopeScalingKind::Yarn),
+        Some(MetaValue::String(other)) => Err(checkpoint_err(format!(
+            "unsupported metadata key {type_key} = {other:?}; only \"none\" and \"yarn\" are supported"
+        ))),
+        Some(_) => Err(checkpoint_err(format!(
+            "metadata key {type_key} must be a string"
+        ))),
+    }
+}
+
+fn read_header_scaling_params(
+    header: &GgufHeader,
+    arch: &str,
+) -> Result<HeaderScalingParams, EngError> {
+    let type_key = format!("{arch}.rope.scaling.type");
+    let kind = read_header_rope_kind(header, &type_key)?;
+
+    let factor_key = format!("{arch}.rope.scaling.factor");
+    let factor = optional_float(header, &factor_key)?;
+    if let Some(f) = factor
+        && (!f.is_finite() || f < 1.0)
+    {
+        return Err(checkpoint_err(format!(
+            "metadata key {factor_key} is {f}, expected a finite value >= 1.0"
+        )));
+    }
+
+    let orig_ctx_key = format!("{arch}.rope.scaling.original_context_length");
+    let orig_ctx = optional_usize(header, &orig_ctx_key)?;
+    if orig_ctx == Some(0) {
+        return Err(checkpoint_err(format!(
+            "metadata key {orig_ctx_key} is 0, expected a positive integer"
+        )));
+    }
+
+    let beta_fast_key = format!("{arch}.rope.scaling.yarn_beta_fast");
+    let beta_fast_alt = format!("{arch}.rope.scaling.beta_fast");
+    let header_beta_fast = optional_float_pair(header, &beta_fast_key, &beta_fast_alt)?;
+    let beta_slow_key = format!("{arch}.rope.scaling.yarn_beta_slow");
+    let beta_slow_alt = format!("{arch}.rope.scaling.beta_slow");
+    let header_beta_slow = optional_float_pair(header, &beta_slow_key, &beta_slow_alt)?;
+
+    let attn_key = format!("{arch}.rope.scaling.attn_factor");
+    let attn_factor = optional_float(header, &attn_key)?;
+    if let Some(a) = attn_factor
+        && (!a.is_finite() || a <= 0.0)
+    {
+        return Err(checkpoint_err(format!(
+            "metadata key {attn_key} is {a}, expected a finite positive value"
+        )));
+    }
+
+    validate_header_scaling_consistency(kind, factor, &type_key, &factor_key)?;
+    let beta_fast = header_beta_fast.unwrap_or(DEFAULT_YARN_BETA_FAST);
+    let beta_slow = header_beta_slow.unwrap_or(DEFAULT_YARN_BETA_SLOW);
+    if !beta_fast.is_finite() || beta_fast <= 0.0 {
+        return Err(checkpoint_err(format!(
+            "metadata key {beta_fast_key} is {beta_fast}, expected a finite positive value"
+        )));
+    }
+    if !beta_slow.is_finite() || beta_slow <= 0.0 {
+        return Err(checkpoint_err(format!(
+            "metadata key {beta_slow_key} is {beta_slow}, expected a finite positive value"
+        )));
+    }
+    if beta_fast <= beta_slow {
+        return Err(checkpoint_err(format!(
+            "metadata keys {beta_fast_key} ({beta_fast}) must exceed {beta_slow_key} ({beta_slow})"
+        )));
+    }
+
+    Ok(HeaderScalingParams {
+        kind,
+        factor,
+        orig_ctx,
+        beta_fast,
+        beta_slow,
+        attn_factor,
+    })
+}
+
+fn validate_header_scaling_consistency(
+    kind: RopeScalingKind,
+    factor: Option<f64>,
+    type_key: &str,
+    factor_key: &str,
+) -> Result<(), EngError> {
+    match kind {
+        RopeScalingKind::None => {
+            if let Some(f) = factor
+                && (f - 1.0).abs() > f64::EPSILON
+            {
+                return Err(checkpoint_err(format!(
+                    "metadata key {factor_key} is {f} without {type_key} = \"yarn\""
+                )));
+            }
+        }
+        RopeScalingKind::Yarn => {
+            if factor.is_none() {
+                return Err(checkpoint_err(format!(
+                    "metadata key {factor_key} is required when {type_key} = \"yarn\""
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn require_base_orig_ctx(
+    base_orig_ctx: Option<usize>,
+    ctx_keys: (&str, &str),
+) -> Result<usize, EngError> {
+    let (orig_ctx_key, ctx_key) = ctx_keys;
+    base_orig_ctx.ok_or_else(|| {
+        checkpoint_err(format!(
+            "neither {orig_ctx_key} nor {ctx_key} is present to determine original context length"
+        ))
+    })
+}
+
+fn resolve_rope_override(
+    ov: RopeScaleOverride,
+    header: &HeaderScalingParams,
+    base_orig_ctx: Option<usize>,
+    ctx_keys: (&str, &str),
+) -> Result<ResolvedRopeParams, EngError> {
+    if !ov.factor.is_finite() || ov.factor < 1.0 {
+        return Err(bad_request(format!(
+            "rope scale override factor {} must be finite and >= 1.0",
+            ov.factor
+        )));
+    }
+    let orig_context_len = match ov.orig_context_len {
+        Some(0) => {
+            return Err(bad_request(
+                "rope scale override orig_context_len must be >= 1",
+            ));
+        }
+        Some(n) => n,
+        None => require_base_orig_ctx(base_orig_ctx, ctx_keys)?,
+    };
+    let beta_fast = ov.beta_fast.unwrap_or(header.beta_fast);
+    let beta_slow = ov.beta_slow.unwrap_or(header.beta_slow);
+    if !beta_fast.is_finite() || beta_fast <= 0.0 {
+        return Err(bad_request(format!(
+            "rope scale override beta_fast {beta_fast} must be finite and > 0.0"
+        )));
+    }
+    if !beta_slow.is_finite() || beta_slow <= 0.0 {
+        return Err(bad_request(format!(
+            "rope scale override beta_slow {beta_slow} must be finite and > 0.0"
+        )));
+    }
+    if beta_fast <= beta_slow {
+        return Err(bad_request(format!(
+            "rope scale override beta_fast ({beta_fast}) must exceed beta_slow ({beta_slow})"
+        )));
+    }
+    let attn_factor = ov
+        .attn_factor
+        .or(header.attn_factor)
+        .unwrap_or(DEFAULT_YARN_ATTN_FACTOR);
+    if !attn_factor.is_finite() || attn_factor <= 0.0 {
+        return Err(bad_request(format!(
+            "rope scale override attn_factor {attn_factor} must be finite and > 0.0"
+        )));
+    }
+    let kind = if ov.factor > 1.0 {
+        RopeScalingKind::Yarn
+    } else {
+        RopeScalingKind::None
+    };
+    Ok(ResolvedRopeParams {
+        kind,
+        factor: ov.factor,
+        orig_context_len,
+        beta_fast,
+        beta_slow,
+        attn_factor,
+    })
+}
+
+fn resolve_header_rope(
+    header: &HeaderScalingParams,
+    base_orig_ctx: Option<usize>,
+    ctx_keys: (&str, &str),
+) -> Result<ResolvedRopeParams, EngError> {
+    let orig_context_len = require_base_orig_ctx(base_orig_ctx, ctx_keys)?;
+    let attn_factor = header.attn_factor.unwrap_or(DEFAULT_YARN_ATTN_FACTOR);
+    let factor = match header.kind {
+        RopeScalingKind::None => 1.0,
+        RopeScalingKind::Yarn => header.factor.expect("validated above"),
+    };
+    Ok(ResolvedRopeParams {
+        kind: header.kind,
+        factor,
+        orig_context_len,
+        beta_fast: header.beta_fast,
+        beta_slow: header.beta_slow,
+        attn_factor,
+    })
+}
+
+fn compute_effective_context_len(
+    kind: RopeScalingKind,
+    orig_context_len: usize,
+    factor: f64,
+) -> Result<usize, EngError> {
+    match kind {
+        RopeScalingKind::None => Ok(orig_context_len),
+        RopeScalingKind::Yarn => {
+            let scaled = ((orig_context_len as f64) * factor).floor();
+            if !scaled.is_finite() || scaled < orig_context_len as f64 {
+                return Err(bad_request(format!(
+                    "scaled context length ({orig_context_len} * {factor}) is invalid"
+                )));
+            }
+            if scaled > usize::MAX as f64 {
+                return Err(bad_request("scaled context length overflows usize"));
+            }
+            Ok(scaled as usize)
+        }
     }
 }
 
