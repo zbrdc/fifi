@@ -97,15 +97,6 @@ impl BlockExpertMask {
         (self.0 & other.0).count_ones() as f64 / union as f64
     }
 
-    /// Fraction of `self`'s experts already covered by `resident_mask`.
-    pub(crate) fn coverage_of_self(self, resident_mask: Self) -> f64 {
-        let total = self.active_count();
-        if total == 0 {
-            return 1.0;
-        }
-        self.intersection_count(resident_mask) as f64 / total as f64
-    }
-
     /// Number of experts in `self` missing from `resident_mask`.
     pub(crate) const fn missing_against(self, resident_mask: Self) -> u32 {
         (self.0 & !resident_mask.0).count_ones()

@@ -228,10 +228,6 @@ impl QwenResidentStep<'_> {
         self.log_host_budget();
     }
 
-    pub(crate) fn disk_tier_enabled(&self) -> bool {
-        self.disk.is_some()
-    }
-
     /// Before a save takes a slot: when none is free because spills hold them, drops the spills
     /// (counted) instead of making the save fail or wait.
     pub(super) fn free_slot_for_save(&mut self) {

@@ -37,12 +37,6 @@ impl<'a> Picks<'a> {
             .ok_or_else(|| EngError::BadRequest("ids_dst capacity overflows".to_owned()))
     }
 
-    /// The id tables of `n` token rows, regrouped by expert.
-    #[allow(dead_code)]
-    pub(crate) fn ids(&self, io: &StepIo<'_>, n: usize) -> Result<GemmQIds<'a>, EngError> {
-        self.ids_with_weights(io, n, None)
-    }
-
     /// The id tables of `n` token rows, regrouped by expert; when `weights` is `Some`, slots with
     /// zero weight are excluded as inactive dummy routes before range/duplicate checks and
     /// expert-bounds compaction.

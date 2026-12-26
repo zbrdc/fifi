@@ -150,18 +150,6 @@ pub(crate) fn direct_io_request_from_raw(
     }
 }
 
-/// Reads [`HONEYCOMB_NVME_DIRECT_IO_VAR`] from the process environment (fail-closed on invalid
-/// tokens).
-pub(crate) fn direct_io_request_from_env() -> Result<DirectIoRequest, crate::EngError> {
-    match std::env::var(HONEYCOMB_NVME_DIRECT_IO_VAR) {
-        Ok(v) => direct_io_request_from_raw(Some(&v)),
-        Err(std::env::VarError::NotPresent) => Ok(DirectIoRequest::DefaultOff),
-        Err(std::env::VarError::NotUnicode(_)) => Err(crate::EngError::BadRequest(format!(
-            "{HONEYCOMB_NVME_DIRECT_IO_VAR} contains invalid UTF-8"
-        ))),
-    }
-}
-
 /// Independently represented direct-I/O alignment constraints queried from the kernel/filesystem.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DirectIoAlignment {

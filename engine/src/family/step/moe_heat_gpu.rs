@@ -398,16 +398,6 @@ pub(crate) enum StepMoeHeat {
 }
 
 impl StepMoeHeat {
-    /// Initializes an observer from `FIFI_MOE_HEAT_TELEMETRY` if armed.
-    #[allow(dead_code)]
-    pub(crate) fn from_env(
-        ctx: &CudaContext,
-        family: &str,
-        geom: MoeHeatGeometry,
-    ) -> Result<Option<Self>, EngError> {
-        Self::from_env_or_gpu(ctx, family, geom, false)
-    }
-
     /// Initializes the routed-MoE heat observer from `FIFI_MOE_HEAT_TELEMETRY`, or automatically
     /// starts the non-blocking GPU counter observer when `force_gpu` is true (e.g. `FIFI_MOE_EVICT=1`).
     pub(crate) fn from_env_or_gpu(

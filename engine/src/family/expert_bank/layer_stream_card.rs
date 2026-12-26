@@ -136,7 +136,6 @@ pub(crate) struct CardTransport<'a> {
     slots: Vec<Slot>,
     extent: ExtentPlan,
     read_seconds: f64,
-    read_bytes: u64,
     stalls: Vec<StallPair>,
     spare_stalls: Vec<(TimingEvent, TimingEvent)>,
 }
@@ -341,7 +340,6 @@ impl<'a> CardTransport<'a> {
             slots: staged,
             extent: ExtentPlan::DEFAULT,
             read_seconds: 0.0,
-            read_bytes: 0,
             stalls: Vec::new(),
             spare_stalls: Vec::new(),
         })
@@ -400,18 +398,6 @@ impl<'a> CardTransport<'a> {
         self.read_seconds
     }
 
-    /// Replaces the plan of the direct extent reads (see
-    /// [`probe_plan`](super::extent_read::probe_plan)).
-    pub(crate) fn set_extent_plan(&mut self, plan: ExtentPlan) {
-        self.extent = plan;
-    }
-
-    /// Bytes the drive was asked for in direct extent reads, and the host seconds all file reads
-    /// took, over the transport's life: the rate of the file source.
-    pub(crate) fn read_totals(&self) -> (u64, f64) {
-        (self.read_bytes, self.read_seconds)
-    }
-
     /// Reads `bytes` from `file` at `offset` directly into pinned `bounce` at `at`; returns the
     /// host seconds it took (zero temporary heap buffer or extra memcpy).
     fn read_into(
@@ -459,7 +445,6 @@ impl ExpertTransport for CardTransport<'_> {
         // File sources are read into the slot's bounce buffer first, every stack before the
         // first copy: the buffer cannot be written while a copy of it is outstanding.
         let mut read_seconds = 0f64;
-        let mut read_bytes = 0u64;
         let bounce_row = &self.bounce_at[layer];
         for (index, span) in spans.iter().enumerate() {
             let StackHome::File {
@@ -487,7 +472,6 @@ impl ExpertTransport for CardTransport<'_> {
                     })?;
                     if let Some(stats) = stats {
                         read_seconds += stats.seconds;
-                        read_bytes += stats.bytes;
                     }
                 }
                 (None, None) => {
@@ -505,7 +489,6 @@ impl ExpertTransport for CardTransport<'_> {
                         })?;
                         if let Some(stats) = stats {
                             read_seconds += stats.seconds;
-                            read_bytes += stats.bytes;
                         }
                     }
                 }
@@ -566,7 +549,6 @@ impl ExpertTransport for CardTransport<'_> {
         self.copy.record_timing(&state.end)?;
         self.copy.record(&state.copied)?;
         self.read_seconds += read_seconds;
-        self.read_bytes += read_bytes;
         Ok(CardTicket {
             layer,
             slot,

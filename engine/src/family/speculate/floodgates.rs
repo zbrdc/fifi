@@ -242,12 +242,6 @@ impl ShallowPassPlan {
     pub(crate) fn visit_ratio(&self) -> f64 {
         self.visits.len() as f64 / self.topology.full_visits() as f64
     }
-
-    /// Minimum mean committed tokens `E[accepted + 1]` needed to beat `target_speedup` given
-    /// verify window cost `verify_cost_steps` (in solo steps).
-    pub(crate) fn break_even_tokens(&self, verify_cost_steps: f64, target_speedup: f64) -> f64 {
-        target_speedup * (verify_cost_steps + self.visit_ratio())
-    }
 }
 
 /// Low-rank adapter `(A, B)` for one linear projection (`delta_y = scale * B * (A * x)`).
