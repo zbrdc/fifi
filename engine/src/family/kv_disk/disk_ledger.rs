@@ -388,6 +388,90 @@ impl DiskLedger {
         Ok(())
     }
 
+    fn cleanup_stale_tmp_file(&self, name: &str, path: &Path) {
+        if let Some((pid_str, _)) = name.split_once('.')
+            && let Ok(tmp_pid) = pid_str.parse::<u32>()
+            && tmp_pid != self.pid
+            && !shared_process_alive(tmp_pid)
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn read_validated_peer_record(
+        &self,
+        path: &Path,
+    ) -> Result<Option<DiskLedgerRecord>, EngError> {
+        let Some(raw) = read_peer_record_checked(path)? else {
+            return Ok(None);
+        };
+        let record: DiskLedgerRecord = serde_json::from_slice(&raw).map_err(|err| {
+            EngError::MemoryPlan(format!(
+                "disk ledger: corrupted peer record {}: {err}",
+                path.display()
+            ))
+        })?;
+        if record.device != self.device || record.fsid != self.fsid {
+            return Err(EngError::MemoryPlan(format!(
+                "disk ledger: peer record {} belongs to a different filesystem (device {:#x}, fsid {:#x})",
+                path.display(),
+                record.device,
+                record.fsid
+            )));
+        }
+        if record.pid == self.pid && record.instance_id == self.instance_id {
+            return Ok(None);
+        }
+        Ok(Some(record))
+    }
+
+    fn accumulate_orphan_peer(
+        &self,
+        snap: &mut DiskLedgerSnapshot,
+        record: &DiskLedgerRecord,
+        path: &Path,
+        reconcile_orphans: bool,
+    ) {
+        // `retained_bytes` and `failed_deletion_bytes` are subsets of `committed_bytes`,
+        // so take their maximum rather than summing overlapping slices.
+        let record_orphaned = record
+            .committed_bytes
+            .max(record.retained_bytes)
+            .max(record.failed_deletion_bytes);
+        if record_orphaned == 0 && record.reserved_bytes == 0 && !record.degraded {
+            let _ = std::fs::remove_file(path);
+            return;
+        }
+        snap.orphaned_bytes = snap.orphaned_bytes.saturating_add(record_orphaned);
+        snap.orphaned_reserved_bytes = snap
+            .orphaned_reserved_bytes
+            .saturating_add(record.reserved_bytes);
+        if self.same_scope(record.scope_key) {
+            snap.scoped_orphaned_bytes = snap.scoped_orphaned_bytes.saturating_add(record_orphaned);
+            if reconcile_orphans {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    fn accumulate_live_peer(&self, snap: &mut DiskLedgerSnapshot, record: &DiskLedgerRecord) {
+        snap.reserved_bytes = snap.reserved_bytes.saturating_add(record.reserved_bytes);
+        snap.committed_bytes = snap.committed_bytes.saturating_add(record.committed_bytes);
+        snap.retained_bytes = snap.retained_bytes.saturating_add(record.retained_bytes);
+        snap.failed_deletion_bytes = snap
+            .failed_deletion_bytes
+            .saturating_add(record.failed_deletion_bytes);
+        if self.same_scope(record.scope_key) {
+            snap.scoped_committed_bytes = snap
+                .scoped_committed_bytes
+                .saturating_add(record.committed_bytes);
+            snap.scoped_failed_deletion_bytes = snap
+                .scoped_failed_deletion_bytes
+                .saturating_add(record.failed_deletion_bytes);
+        }
+        snap.live_peers = snap.live_peers.saturating_add(1);
+    }
+
     fn scan_or_reconcile_locked(
         &self,
         _lock: &DiskLedgerLock<'_>,
@@ -425,80 +509,20 @@ impl DiskLedger {
                 continue;
             };
             if name.ends_with(".tmp") && !name.ends_with(".phys.tmp") {
-                if let Some((pid_str, _)) = name.split_once('.')
-                    && let Ok(tmp_pid) = pid_str.parse::<u32>()
-                    && tmp_pid != self.pid
-                    && !shared_process_alive(tmp_pid)
-                {
-                    let _ = std::fs::remove_file(&path);
-                }
+                self.cleanup_stale_tmp_file(name, &path);
                 continue;
             }
-            if !name.ends_with(".json") || !name.contains(".disk.") {
+            if !name.ends_with(".json") || !name.contains(".disk.") || name == self_name {
                 continue;
             }
-            if name == self_name {
-                continue;
-            }
-            let Some(raw) = read_peer_record_checked(&path)? else {
+            let Some(record) = self.read_validated_peer_record(&path)? else {
                 continue;
             };
-            let record: DiskLedgerRecord = serde_json::from_slice(&raw).map_err(|err| {
-                EngError::MemoryPlan(format!(
-                    "disk ledger: corrupted peer record {}: {err}",
-                    path.display()
-                ))
-            })?;
-            if record.device != self.device || record.fsid != self.fsid {
-                return Err(EngError::MemoryPlan(format!(
-                    "disk ledger: peer record {} belongs to a different filesystem (device {:#x}, fsid {:#x})",
-                    path.display(),
-                    record.device,
-                    record.fsid
-                )));
-            }
-            if record.pid == self.pid && record.instance_id == self.instance_id {
-                continue;
-            }
             if record.dropped || is_dead_owner(&record, self.pid, self.start_time) {
-                // `retained_bytes` and `failed_deletion_bytes` are subsets of `committed_bytes`,
-                // so take their maximum rather than summing overlapping slices.
-                let record_orphaned = record
-                    .committed_bytes
-                    .max(record.retained_bytes)
-                    .max(record.failed_deletion_bytes);
-                if record_orphaned == 0 && record.reserved_bytes == 0 && !record.degraded {
-                    let _ = std::fs::remove_file(&path);
-                    continue;
-                }
-                snap.orphaned_bytes = snap.orphaned_bytes.saturating_add(record_orphaned);
-                snap.orphaned_reserved_bytes = snap
-                    .orphaned_reserved_bytes
-                    .saturating_add(record.reserved_bytes);
-                if self.same_scope(record.scope_key) {
-                    snap.scoped_orphaned_bytes =
-                        snap.scoped_orphaned_bytes.saturating_add(record_orphaned);
-                }
-                if reconcile_orphans && self.same_scope(record.scope_key) {
-                    let _ = std::fs::remove_file(&path);
-                }
-                continue;
+                self.accumulate_orphan_peer(&mut snap, &record, &path, reconcile_orphans);
+            } else {
+                self.accumulate_live_peer(&mut snap, &record);
             }
-            snap.reserved_bytes = snap.reserved_bytes.saturating_add(record.reserved_bytes);
-            snap.committed_bytes = snap.committed_bytes.saturating_add(record.committed_bytes);
-            snap.retained_bytes = snap.retained_bytes.saturating_add(record.retained_bytes);
-            snap.failed_deletion_bytes = snap
-                .failed_deletion_bytes
-                .saturating_add(record.failed_deletion_bytes);
-            if self.same_scope(record.scope_key) {
-                snap.scoped_committed_bytes = snap
-                    .scoped_committed_bytes
-                    .saturating_add(record.committed_bytes);
-                snap.scoped_failed_deletion_bytes = snap
-                    .scoped_failed_deletion_bytes
-                    .saturating_add(record.failed_deletion_bytes);
-            }
-            snap.live_peers = snap.live_peers.saturating_add(1);
         }
         Ok(snap)
     }
