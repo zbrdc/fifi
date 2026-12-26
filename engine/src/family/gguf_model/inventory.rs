@@ -124,38 +124,40 @@ impl Role {
         }
     }
 
+    const SUFFIXES: [&'static str; 28] = [
+        "token_embd.weight",
+        "output_norm.weight",
+        "output.weight",
+        "attn_norm.weight",
+        "post_attention_norm.weight",
+        "ffn_gate_inp.weight",
+        "ffn_gate_inp_shexp.weight",
+        "ffn_gate_exps.weight",
+        "ffn_up_exps.weight",
+        "ffn_down_exps.weight",
+        "ffn_gate_shexp.weight",
+        "ffn_up_shexp.weight",
+        "ffn_down_shexp.weight",
+        "attn_q.weight",
+        "attn_k.weight",
+        "attn_v.weight",
+        "attn_output.weight",
+        "attn_q_norm.weight",
+        "attn_k_norm.weight",
+        "attn_qkv.weight",
+        "attn_gate.weight",
+        "ssm_out.weight",
+        "ssm_alpha.weight",
+        "ssm_beta.weight",
+        "ssm_a",
+        "ssm_conv1d.weight",
+        "ssm_dt.bias",
+        "ssm_norm.weight",
+    ];
+
     /// Whole tensor name for the three global roles, else the part after `blk.N.`.
     fn suffix(self) -> &'static str {
-        match self {
-            Role::TokenEmbd => "token_embd.weight",
-            Role::OutputNorm => "output_norm.weight",
-            Role::Output => "output.weight",
-            Role::AttnNorm => "attn_norm.weight",
-            Role::PostAttentionNorm => "post_attention_norm.weight",
-            Role::FfnGateInp => "ffn_gate_inp.weight",
-            Role::FfnGateInpShexp => "ffn_gate_inp_shexp.weight",
-            Role::FfnGateExps => "ffn_gate_exps.weight",
-            Role::FfnUpExps => "ffn_up_exps.weight",
-            Role::FfnDownExps => "ffn_down_exps.weight",
-            Role::FfnGateShexp => "ffn_gate_shexp.weight",
-            Role::FfnUpShexp => "ffn_up_shexp.weight",
-            Role::FfnDownShexp => "ffn_down_shexp.weight",
-            Role::AttnQ => "attn_q.weight",
-            Role::AttnK => "attn_k.weight",
-            Role::AttnV => "attn_v.weight",
-            Role::AttnOutput => "attn_output.weight",
-            Role::AttnQNorm => "attn_q_norm.weight",
-            Role::AttnKNorm => "attn_k_norm.weight",
-            Role::AttnQkv => "attn_qkv.weight",
-            Role::AttnGate => "attn_gate.weight",
-            Role::SsmOut => "ssm_out.weight",
-            Role::SsmAlpha => "ssm_alpha.weight",
-            Role::SsmBeta => "ssm_beta.weight",
-            Role::SsmA => "ssm_a",
-            Role::SsmConv1d => "ssm_conv1d.weight",
-            Role::SsmDtBias => "ssm_dt.bias",
-            Role::SsmNorm => "ssm_norm.weight",
-        }
+        Self::SUFFIXES[self as usize]
     }
 
     /// The role decides the path, not the file type, so a Q8_0 file and a Q4_K file of the same
