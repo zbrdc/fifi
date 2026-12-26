@@ -4295,16 +4295,7 @@ impl<E: PartHost> PooledSessions<E> {
                 .is_some_and(|free| free < needed_bytes.saturating_add(floor))
     }
 
-    fn reclaim_idle_kv_only_with_credit(
-        &mut self,
-        needed_cells: usize,
-        needed_bytes: u64,
-        already_recorded_kv_bytes: u64,
-        needed_cow_blocks: usize,
-    ) -> Result<()> {
-        if self.single {
-            return Ok(());
-        }
+    fn collect_live_idle_slots(&mut self) -> Vec<Rc<SeqSlot<E::Part>>> {
         let mut live_idle = Vec::new();
         self.idle_slots.retain(|weak| {
             let Some(slot) = weak.upgrade() else {
@@ -4316,82 +4307,125 @@ impl<E: PartHost> PooledSessions<E> {
             }
             true
         });
-        if !PartHost::session_parking_armed(&self.step) {
-            let demote_only = self.pressure_demotes_idle_slots();
-            for slot in live_idle {
-                let free_cells_short = self.free_cells_short(needed_cells);
-                let free_vram_short = self.free_vram_short(needed_bytes, 0);
-                let cow_blocks_short = self.is_cow_blocks_short(needed_cow_blocks);
-                if !free_cells_short && !free_vram_short && !cow_blocks_short {
-                    break;
-                }
-                if demote_only {
-                    // Pressure never destroys KV to admit a request: it saves an anchor first
-                    // and keeps the KV on a refusal.
-                    self.demote_idle_slot_for_pressure(&slot)?;
-                } else {
-                    self.reclaim_unparked_idle_slot(&slot)?;
-                }
+        live_idle
+    }
+
+    fn reclaim_unparked_idle_slots(
+        &mut self,
+        live_idle: Vec<Rc<SeqSlot<E::Part>>>,
+        needed_cells: usize,
+        needed_bytes: u64,
+        needed_cow_blocks: usize,
+    ) -> Result<()> {
+        let demote_only = self.pressure_demotes_idle_slots();
+        for slot in live_idle {
+            let free_cells_short = self.free_cells_short(needed_cells);
+            let free_vram_short = self.free_vram_short(needed_bytes, 0);
+            let cow_blocks_short = self.is_cow_blocks_short(needed_cow_blocks);
+            if !free_cells_short && !free_vram_short && !cow_blocks_short {
+                break;
             }
+            if demote_only {
+                // Pressure never destroys KV to admit a request: it saves an anchor first
+                // and keeps the KV on a refusal.
+                self.demote_idle_slot_for_pressure(&slot)?;
+            } else {
+                self.reclaim_unparked_idle_slot(&slot)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reclaim_warm_idle_for_pressure(
+        &mut self,
+        needed_cells: usize,
+        needed_bytes: u64,
+        already_recorded_kv_bytes: u64,
+        needed_cow_blocks: usize,
+    ) -> Result<()> {
+        let check_cell_or_vram = needed_cells > 0 || needed_bytes > 0;
+        let under_pressure = if check_cell_or_vram {
+            self.refresh_pressure_gate(needed_cells, needed_bytes)
         } else {
-            for slot in live_idle {
-                self.reclaim_slot_resources(&slot, ParkReason::MemoryPressure)?;
+            false
+        };
+        let effective_floor = if needed_bytes > 0
+            && (self.step.moe_evict_reclaimable().1 > 0 || self.step.progressive_kv().is_some())
+        {
+            crate::family::mem::DEVICE
+                .runtime_overhead_floor
+                .saturating_add(self.protected_device_outstanding_commitments(
+                    needed_bytes,
+                    already_recorded_kv_bytes,
+                ))
+        } else {
+            0
+        };
+        // Oldest first, then the next: an entry that refuses does not hide the others.
+        // A refusal puts the entry back in place, so the next index is a different entry.
+        let mut idx = 0;
+        while idx < self.warm_idle.len() {
+            let free_cells_short = self.free_cells_short(needed_cells);
+            let free_vram_short = self.free_vram_short(needed_bytes, effective_floor);
+            let cow_blocks_short = self.is_cow_blocks_short(needed_cow_blocks);
+            let gate_reclaim = check_cell_or_vram
+                && under_pressure
+                && self.pressure_gate.should_continue_reclaim(
+                    self.pool
+                        .total()
+                        .saturating_sub(self.pool.free())
+                        .saturating_add(needed_cells),
+                    self.pool.total(),
+                    self.is_vram_short(needed_bytes),
+                );
+            if !free_cells_short && !free_vram_short && !cow_blocks_short && !gate_reclaim {
+                break;
             }
-            if self.effective_park_mode() == SessionParkMode::Auto && !self.warm_idle.is_empty() {
-                let check_cell_or_vram = needed_cells > 0 || needed_bytes > 0;
-                let under_pressure = if check_cell_or_vram {
-                    self.refresh_pressure_gate(needed_cells, needed_bytes)
-                } else {
-                    false
-                };
-                let effective_floor = if needed_bytes > 0
-                    && (self.step.moe_evict_reclaimable().1 > 0
-                        || self.step.progressive_kv().is_some())
-                {
-                    crate::family::mem::DEVICE
-                        .runtime_overhead_floor
-                        .saturating_add(self.protected_device_outstanding_commitments(
-                            needed_bytes,
-                            already_recorded_kv_bytes,
-                        ))
-                } else {
-                    0
-                };
-                // Oldest first, then the next: an entry that refuses does not hide the others.
-                // A refusal puts the entry back in place, so the next index is a different
-                // entry.
-                let mut idx = 0;
-                while idx < self.warm_idle.len() {
-                    let free_cells_short = self.free_cells_short(needed_cells);
-                    let free_vram_short = self.free_vram_short(needed_bytes, effective_floor);
-                    let cow_blocks_short = self.is_cow_blocks_short(needed_cow_blocks);
-                    let gate_reclaim = check_cell_or_vram
-                        && under_pressure
-                        && self.pressure_gate.should_continue_reclaim(
-                            self.pool
-                                .total()
-                                .saturating_sub(self.pool.free())
-                                .saturating_add(needed_cells),
-                            self.pool.total(),
-                            self.is_vram_short(needed_bytes),
-                        );
-                    if !free_cells_short && !free_vram_short && !cow_blocks_short && !gate_reclaim {
-                        break;
-                    }
-                    // A cooling entry is skipped before it is scored as a shadow victim.
-                    if self.warm_entry_is_cooling(idx) {
-                        idx += 1;
-                        continue;
-                    }
-                    self.record_arbitrage_shadow_for_warm_idle(idx);
-                    if !self.evict_warm_entry_for_pressure(idx)? {
-                        idx += 1;
-                    }
-                }
-                if check_cell_or_vram {
-                    let _ = self.refresh_pressure_gate(0, 0);
-                }
+            // A cooling entry is skipped before it is scored as a shadow victim.
+            if self.warm_entry_is_cooling(idx) {
+                idx += 1;
+                continue;
             }
+            self.record_arbitrage_shadow_for_warm_idle(idx);
+            if !self.evict_warm_entry_for_pressure(idx)? {
+                idx += 1;
+            }
+        }
+        if check_cell_or_vram {
+            let _ = self.refresh_pressure_gate(0, 0);
+        }
+        Ok(())
+    }
+
+    fn reclaim_idle_kv_only_with_credit(
+        &mut self,
+        needed_cells: usize,
+        needed_bytes: u64,
+        already_recorded_kv_bytes: u64,
+        needed_cow_blocks: usize,
+    ) -> Result<()> {
+        if self.single {
+            return Ok(());
+        }
+        let live_idle = self.collect_live_idle_slots();
+        if !PartHost::session_parking_armed(&self.step) {
+            return self.reclaim_unparked_idle_slots(
+                live_idle,
+                needed_cells,
+                needed_bytes,
+                needed_cow_blocks,
+            );
+        }
+        for slot in live_idle {
+            self.reclaim_slot_resources(&slot, ParkReason::MemoryPressure)?;
+        }
+        if self.effective_park_mode() == SessionParkMode::Auto && !self.warm_idle.is_empty() {
+            self.reclaim_warm_idle_for_pressure(
+                needed_cells,
+                needed_bytes,
+                already_recorded_kv_bytes,
+                needed_cow_blocks,
+            )?;
         }
         Ok(())
     }
