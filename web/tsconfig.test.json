@@ -55,8 +55,6 @@
     "src/paste.ts",
     "src/paste.test.ts",
     "src/panel.test.ts",
-    "src/queue.ts",
-    "src/queue.test.ts",
     "src/sendgate.ts",
     "src/sendgate.test.ts",
     "src/sparkstore.ts",
