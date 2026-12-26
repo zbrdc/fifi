@@ -1,35 +1,36 @@
 //! CUDA adapter of the projection seam.
 //!
-//! [`CudaProjector`] loads Q4_K, Q6_K and Q8_0 tensors of a GGUF file into the vendored tile layout
-//! and runs `linear` through the tiled matmul. With `LoadOptions::layout` set to `Native`, it
-//! uploads the file's own blocks for the MMVQ kernels instead. Each load uses one layout, never
+//! [`CudaProjector`] loads Q4_K, Q6_K and Q8_0 tensors of a GGUF file into the vendored tile
+//! layout and runs `linear` through the tiled matmul — or, when `LoadOptions::layout` says
+//! `Native`, uploads the file's own blocks for the MMVQ kernels: one layout per load, never
 //! both, and the default stays `Tiled`, so no existing caller changes behaviour. F32 and F16
-//! tensors load as raw device copies for later norms and tables, and `linear` rejects them. A
-//! rank-3 tensor is a stack of experts and loads as one tiled weight of `out * experts` rows. For
-//! that stack, `expert_linear` runs the matmul on the tiles of one expert in place, and `linear`
+//! tensors load as raw device copies for later norms and tables, and `linear` rejects them.
+//! A rank-3 tensor is a stack of experts: it loads as one tiled weight of `out * experts`
+//! rows, `expert_linear` runs the matmul on the tiles of one expert in place, and `linear`
 //! rejects the stack. Row gathers are not implemented, so `rows` returns `BadRequest`.
 //!
-//! A load checks every tensor and admits the whole device demand before the first upload. A tiled
-//! load also scans the fp16 scale range of every Q6_K, Q8_0 and Q5_0 tensor first. A native load
-//! scans nothing, because a native block keeps its exact scales. A load reads, repacks and uploads
-//! a quantized tensor in chunks of whole 8-row groups. The scale scan reads chunks of the same
-//! size. Thus host memory holds one chunk of source blocks plus one chunk of repacked tiles,
-//! whatever the tensor size. Each chunk holds at most [`CHUNK_LIMIT`] (64 MiB). The cap of
-//! `GgufWeights::open` (1 GiB) alone bounds the tensor size. A load stages an F32 or F16 tensor
-//! whole under that same cap. Uploaded weights are freed in reverse load order, including after a
-//! midway load failure.
+//! A load checks every tensor and admits the whole device demand before the first upload. A
+//! tiled load also scans the fp16 scale range of every Q6_K, Q8_0 and Q5_0 tensor first; a
+//! native load scans nothing, because a native block keeps its exact scales. A quantized
+//! tensor is read, repacked and uploaded in chunks of whole 8-row groups, and the scale scan
+//! reads in chunks of the same size, so host memory is one chunk of source blocks plus one
+//! chunk of repacked tiles (each at most [`CHUNK_LIMIT`], 64 MiB) however large the tensor
+//! is. The tensor size itself is bounded only by the cap of `GgufWeights::open` (1 GiB). An
+//! F32 or F16 tensor is staged whole, which that cap also bounds. Uploaded weights are freed
+//! in reverse load order, also when a load fails midway.
 //!
 //! [`CudaProjector::load_model`] loads a whole [`GgufModel`]: every tensor of its plan goes
 //! to the device, the tiled ones as tiles and the F32 ones as raw copies.
 //!
-//! On an integrated GPU (Jetson), device memory is system RAM. So a load evicts the model file
-//! before admission and after the scale scan. It also drops each tensor's pages after upload even
-//! without a caller-supplied file. It retries one tensor's upload at most twice after a device
-//! out-of-memory. A discrete GPU keeps the caller's options and never retries. See
+//! On an integrated GPU (Jetson) the device memory is system RAM, so a load
+//! also evicts the model file before admission and after the scale scan, drops
+//! each tensor's pages after its upload even when the caller passed no file,
+//! and retries one tensor's upload at most twice after a device out-of-memory.
+//! A discrete GPU keeps the caller's options and never retries. See
 //! `kernels::cuda::load_policy` for the rules and the ownership argument.
 //!
-//! Every operation first reports a terminal backend failure as `Backend` `execute`, then checks its
-//! input as `BadRequest`.
+//! Every operation first reports a terminal backend failure as `Backend`
+//! `execute`, then validates its input as `BadRequest`.
 
 use std::{
     cell::Cell,
@@ -66,11 +67,11 @@ pub(crate) struct Reserve {
     pub(crate) headroom: u64,
 }
 
-/// The device layout of the quantized tensors of one load. The choices are the vendored tiles
-/// (the default, which every merged reader reads) or the file's own native blocks. The MMVQ kernels
-/// and the native embedding gather read the native blocks. Each load uses one layout, never both.
-/// A load in one layout serves only readers of that layout. The default keeps every existing caller
-/// and test on the tiled path.
+/// The device layout of the quantized tensors of one load: the vendored tiles (the default;
+/// every merged reader) or the file's own native blocks, which the MMVQ kernels and the
+/// native embedding gather read. One layout per load, never both; a load in one layout
+/// serves only readers of that layout. The default keeps every existing caller and test on
+/// the tiled path.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum WeightLayout {
     #[default]
@@ -82,19 +83,20 @@ pub(crate) enum WeightLayout {
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct LoadOptions<'a> {
     pub(crate) reserve: Reserve,
-    /// The checkpoint file whose page cache the load drops for each uploaded range
-    /// (`posix_fadvise(DONTNEED)`), or `None` to keep the page cache. The call stays only on a
-    /// measured gain on the Xavier.
+    /// The checkpoint file whose page cache is dropped for each uploaded range
+    /// (`posix_fadvise(DONTNEED)`), or `None` to keep the page cache. The call stays only if
+    /// a measurement on the Xavier shows a gain.
     pub(crate) drop_page_cache: Option<&'a File>,
-    /// The device layout of the quantized tensors of this load. The default is `Tiled`. `Native`
-    /// applies to resident-step loads only. The host `Projector` oracle reads tiles and refuses a
-    /// native weight with a typed error.
+    /// The device layout of the quantized tensors of this load. `Tiled` by default; `Native`
+    /// applies to resident-step loads only — the host `Projector` oracle reads tiles and
+    /// refuses a native weight with a typed error.
     pub(crate) layout: WeightLayout,
 }
 
-/// One tensor's slice of a sliced load: the column range and row ranges (in values, GGUF order)
-/// this device uploads. Ranges must land on the tensor type's native block boundaries.
-/// `plan::plan_slice_rows` checks them. Several row ranges concatenate in order (a fused tensor's
+/// One tensor's slice of a sliced load: the column range and row ranges
+/// (in values, GGUF order) this device uploads. Ranges must land on the
+/// tensor type's native block boundaries; `plan::plan_slice_rows` checks
+/// them. Several row ranges concatenate in order (a fused tensor's
 /// logical row groups).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SliceSpec {
@@ -106,10 +108,11 @@ pub(crate) struct SliceSpec {
 /// of `GgufWeights::read_range` a sliced upload reads through.
 type RangeReader<'a> = dyn FnMut(u64, &mut [u8]) -> Result<(), EngError> + 'a;
 
-/// Serves an assembled slice byte stream from its source segments. Given an offset into the
-/// assembled stream, it fills the buffer by reading the corresponding file ranges. A sliced native
-/// upload hands this reader to `upload_native`. The chunk offsets of `upload_native` address the
-/// assembled (sliced) tensor exactly as they address a whole one today.
+/// Serves an assembled slice byte stream from its source segments: given an
+/// offset into the assembled stream, fill the buffer by reading the
+/// corresponding file ranges. This is the reader a sliced native upload
+/// hands to `upload_native`, whose chunk offsets address the assembled
+/// (sliced) tensor exactly as they address a whole one today.
 struct SliceReader<'s> {
     segments: &'s [(u64, u64)],
     /// Assembled-stream offset at which each segment starts.
@@ -161,8 +164,8 @@ impl<'s> SliceReader<'s> {
     }
 }
 
-/// One planned tensor of a load: its file record, its admitted device bytes, and for a sliced load
-/// the slice it uploads under.
+/// One planned tensor of a load: its file record, its admitted device
+/// bytes, and the slice it uploads under, if this is a sliced load.
 struct PlannedTensor<'w> {
     tensor: &'w GgufTensor,
     bytes: u64,
@@ -221,7 +224,7 @@ impl CudaWeight {
         }
     }
 
-    /// Physical bytes held in device memory (`0` for a host-mapped weight).
+    /// Physical bytes held in device memory (`0` when this weight is host-mapped).
     pub(crate) fn physical_device_bytes(&self) -> usize {
         self.buffers()
             .into_iter()
@@ -322,8 +325,8 @@ impl CudaWeights {
         }
     }
 
-    /// Applies an elementwise host transform to an uploaded raw F32 tensor and re-uploads it once
-    /// at load time (zero extra runtime kernel runs).
+    /// Applies an elementwise host transform to an uploaded raw F32 tensor and re-uploads it
+    /// once at load time (zero extra runtime kernel launches).
     pub(crate) fn map_raw_f32(
         &mut self,
         ctx: &CudaContext,
@@ -355,8 +358,8 @@ impl CudaWeights {
         ctx.replace_weight(buffer, &bytes)
     }
 
-    /// Multiplies an uploaded raw F32 tensor by `scale` once on the host and re-uploads it. For
-    /// example, this folds `logit_scale` into `output_norm.weight` with zero extra kernel runs.
+    /// Multiplies an uploaded raw F32 tensor by `scale` once on the host and re-uploads it
+    /// (e.g. folding `logit_scale` into `output_norm.weight` with zero extra kernel launches).
     pub(crate) fn scale_raw_f32(
         &mut self,
         ctx: &CudaContext,
@@ -461,8 +464,8 @@ impl CudaWeights {
     }
 
     /// Logical GPU-accessible bytes across all loaded weights (device-resident plus host-mapped).
-    /// For physical VRAM vs host RAM accounting, call [`Self::physical_device_bytes`],
-    /// [`Self::host_mapped_bytes`], or [`Self::physical_metrics`].
+    /// Call [`Self::physical_device_bytes`], [`Self::host_mapped_bytes`], or
+    /// [`Self::physical_metrics`] when accounting physical VRAM vs host RAM.
     pub(crate) fn device_bytes(&self) -> usize {
         self.weights.iter().map(CudaWeight::device_bytes).sum()
     }
@@ -520,8 +523,8 @@ impl CudaWeights {
         self.times
     }
 
-    /// The one device layout of this load's quantized tensors. The resident step derives its mode
-    /// from it, and a mixed load is a typed refusal naming the tensor.
+    /// The one device layout of this load's quantized tensors: the resident step derives its
+    /// mode from it, and a mixed load is a typed refusal naming the tensor.
     pub(crate) fn layout(&self) -> Result<WeightLayout, EngError> {
         // The tiled-head hybrid's overridden names do not make the load mixed: they are exempt
         // from the one-layout rule exactly like the fused in-projection's hidden siblings.
@@ -571,8 +574,8 @@ impl From<Rc<CudaWeights>> for WeightsBacking<'static> {
     }
 }
 
-/// The layout kind of one checkpoint tensor as a layout input. The choices are the vendored tiles,
-/// the file's own native blocks, or a raw F32/F16 copy (which no layout rule reads).
+/// The layout kind of one checkpoint tensor as a layout input: the vendored tiles, the
+/// file's own native blocks, or a raw F32/F16 copy, which no layout rule reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TensorKind {
     Tiled,
@@ -590,10 +593,10 @@ impl CudaWeight {
     }
 }
 
-/// The one device layout of a load's quantized tensors. Every quantized tensor of a load is `Tiled`
-/// or every one is `Native` — one layout per load, never both. A mix is a `Checkpoint` naming the
-/// tensor that broke it. A load of raw tensors only has no quantized reader and answers `Tiled`.
-/// Pure: no context, no device.
+/// The one device layout of a load's quantized tensors: every quantized tensor of a load is
+/// `Tiled` or every one is `Native` — one layout per load, never both. A mix is a
+/// `Checkpoint` naming the tensor that broke it; a load of raw tensors only has no quantized
+/// reader and answers `Tiled`. Pure: no context, no device.
 pub(crate) fn load_layout<'a>(
     tensors: impl Iterator<Item = (&'a str, TensorKind)>,
 ) -> Result<WeightLayout, EngError> {
@@ -617,8 +620,9 @@ pub(crate) fn load_layout<'a>(
 
 pub(crate) struct LoadedModel {
     pub(crate) device: CudaWeights,
-    /// The load layout of the quantized tensors, so the resident step can assert it: one layout per
-    /// load, never both. Staged: no production reader yet. The resident step asserts it.
+    /// The layout the quantized tensors were loaded in, so the resident step can assert it: one
+    /// layout per load, never both. Staged: no production reader yet; the resident step asserts
+    /// it.
     #[cfg_attr(
         not(test),
         expect(
@@ -637,11 +641,11 @@ struct LoadPlan<'a> {
     /// it and do not change this field.
     layout: WeightLayout,
     /// The names this load uploads in the `Tiled` layout beside the `Native` load
-    /// (`INFERENCE_CUDA_TILED_HEAD`). This list is empty with the hybrid off.
+    /// (`INFERENCE_CUDA_TILED_HEAD`); empty unless the hybrid is on.
     tiled_overrides: Vec<String>,
-    /// The fused GDN input-projection groups of this load,
-    /// as `(qkv position, [sibling positions in column order])`. This list is empty with the fusion
-    /// flag unset. The sibling positions still hold their admission bytes but never upload.
+    /// The fused GDN input-projection groups of this load, as `(qkv position, [sibling
+    /// positions in column order])`; empty unless the fusion flag is set. The sibling
+    /// positions still hold their admission bytes but never upload.
     fused: Vec<(usize, [usize; 3])>,
     /// The query/gate pairs this load merges per head, as `(query position, gate position,
     /// head_dim)`. The gate positions hold their admission bytes but never upload.
@@ -678,8 +682,8 @@ pub(crate) struct CudaProjector {
     context: std::rc::Rc<CudaContext>,
     /// Tile bytes per upload chunk, and the size of a scan chunk.
     chunk_limit: usize,
-    /// Whether the device shares memory with the host (a Jetson). It selects the [`LoadPolicy`] of
-    /// every load.
+    /// Whether the device shares memory with the host (a Jetson); it selects
+    /// the [`LoadPolicy`] of every load.
     integrated: bool,
     oom_retries: Cell<u32>,
 }
@@ -690,10 +694,11 @@ pub(crate) fn load_read_threads() -> usize {
     GgufWeights::env_read_threads_override().unwrap_or(GgufWeights::DEFAULT_READ_THREADS)
 }
 
-/// What the weight load path reads from its owner: the allocating context, the upload chunk limit,
-/// and the load policy flag. It also reads the out-of-memory retry budget and the parallel read
-/// thread count. [`CudaProjector`] supplies its own. A [`BorrowedLoader`] runs the same functions
-/// over a caller's context.
+/// What the weight load path reads from its owner: the context that
+/// allocates, the upload chunk limit, the device's load policy flag,
+/// the out-of-memory retry budget, and the parallel read thread count.
+/// [`CudaProjector`] supplies its own; a [`BorrowedLoader`] runs the same
+/// functions over a caller's context.
 pub(crate) struct LoadKnobs<'a> {
     context: &'a CudaContext,
     chunk_limit: usize,
@@ -702,9 +707,9 @@ pub(crate) struct LoadKnobs<'a> {
     read_threads: usize,
 }
 
-/// One sliced load over a borrowed context: the per-card loads of the two-device start. They run on
-/// the session's own card contexts and take no projector adapter lease of their own (the process
-/// admits two).
+/// One sliced load over a borrowed context: the per-card loads of the
+/// two-device start, which run on the session's own card contexts and take
+/// no projector adapter lease of their own (the process admits two).
 pub(crate) struct BorrowedLoader<'a> {
     context: &'a CudaContext,
     chunk_limit: usize,
@@ -765,8 +770,8 @@ fn card_upload_ledgers(
     Ok(ledgers)
 }
 
-/// Set workers reserve all destinations before the first upload. No partially uploaded group
-/// escapes on a later transfer or publication failure.
+/// Set workers reserve all destinations before the first upload. No partially
+/// uploaded group escapes if a later transfer or publication fails.
 pub(crate) fn load_card_group(
     contexts: &[CudaContext],
     weights: &GgufWeights,
@@ -859,10 +864,10 @@ impl<'a> BorrowedLoader<'a> {
         )
     }
 
-    /// Like [`Self::load_sliced`], with explicit `dense` tensor names. The load encodes their
-    /// plain-float (`F32`/`F16`/`BF16`) 2D matrices to `Q8_0` blocks under `WeightLayout::Native`,
+    /// Like [`Self::load_sliced`], with explicit `dense` tensor names whose plain-float
+    /// (`F32`/`F16`/`BF16`) 2D matrices are encoded to `Q8_0` blocks under `WeightLayout::Native`,
     /// matching [`GgufWeights::mark_dense`]. Native quantized tensors in `dense` stay untouched.
-    /// `fuses` merge query/gate pairs per head. In a sliced load, each such pair
+    /// `fuses` merge query/gate pairs per head. In a sliced load each such pair
     /// must cover the same contiguous, full-width run of complete heads.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_sliced_dense(
@@ -923,10 +928,11 @@ impl<'a> BorrowedLoader<'a> {
         )
     }
 
-    /// Like [`Self::load_native_dense_with_host_experts`], for a GGUF with attention query and key
-    /// rows in interleaved-RoPE rowwise order (`muse-glimmer`'s GGUF). The upload reorders each
-    /// head's query and key rows to the model's half-split order. This matches the shared
-    /// half-split rotary attention and the unpermuted output gate, value and output projections.
+    /// Like [`Self::load_native_dense_with_host_experts`], for a GGUF whose attention query and
+    /// key rows are stored in interleaved-RoPE rowwise order (`muse-glimmer`'s GGUF): each head's
+    /// query and key rows are reordered to the model's half-split order as they upload, matching
+    /// the shared half-split rotary attention and the unpermuted output gate, value and output
+    /// projections.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn load_native_dense_with_host_experts_uninterleave_qk(
         ctx: &'a std::rc::Rc<CudaContext>,
@@ -1062,16 +1068,17 @@ impl CudaProjector {
 
     /// Uploads the tensors `names` of `weights`.
     ///
-    /// The load checks every tensor and admits the whole demand against free device memory
-    /// before the first upload. A missing tensor, a repeated name, or an unsupported type or shape
-    /// fails without any upload. On the tiled layout only, a Q6_K, Q8_0 or Q5_0 scale outside the
-    /// fp16 range also fails without any upload. A demand above free memory (`MemoryPlan`) fails in
-    /// the same way. The scale error names the tensor and the block index from the start of the
+    /// Every tensor is checked and the whole demand admitted against free
+    /// device memory before the first upload. A missing tensor, a repeated
+    /// name, an unsupported type or shape, or - on the tiled layout only - a
+    /// Q6_K, Q8_0 or Q5_0 scale outside the fp16 range fails without any
+    /// upload, as does a demand above free memory (`MemoryPlan`). The scale
+    /// error names the tensor and the block index from the start of the
     /// tensor, wherever its chunk lies.
     ///
-    /// On an integrated GPU, the load also evicts the model file before admission. It forces the
-    /// per-tensor page-cache drop and retries a tensor's upload after a device out-of-memory.
-    /// See `load_policy`.
+    /// On an integrated GPU the load also evicts the model file before
+    /// admission, forces the per-tensor page-cache drop and retries a tensor's
+    /// upload after a device out-of-memory; see `load_policy`.
     fn knobs(&self) -> LoadKnobs<'_> {
         LoadKnobs {
             context: &self.context,
@@ -1137,12 +1144,14 @@ impl CudaProjector {
         )
     }
 
-    /// Like [`Self::load`], uploading only the named tensors' slices. Each tensor of `slices` lands
-    /// under its own name with the sliced shape (its `NativeWeight` rows and `k` are the slice's).
-    /// Every other named tensor loads whole. Admission counts slice bytes, so per-device demand is
-    /// this device's share alone. Sliced loads are Native-layout only and never fuse the GDN input
-    /// projections. They refuse a slice for a tensor the load did not name or a name sliced twice.
-    /// An empty `slices` is exactly [`Self::load`].
+    /// Like [`Self::load`], uploading only the named tensors' slices: each
+    /// tensor of `slices` lands under its own name with the sliced shape
+    /// (its `NativeWeight` rows and `k` are the slice's), every other named
+    /// tensor loads whole. Admission counts slice bytes, so per-device
+    /// demand is this device's share alone. Sliced loads are Native-layout
+    /// only, refuse a slice for a tensor the load did not name or a name
+    /// sliced twice, and never fuse the GDN input projections. An empty
+    /// `slices` is exactly [`Self::load`].
     #[cfg_attr(
         not(test),
         expect(
@@ -1173,9 +1182,10 @@ impl CudaProjector {
     /// Loads every tensor of `model` onto the device: the tiled tensors as
     /// tiles, the F32 tensors as raw copies.
     ///
-    /// This is one [`Self::load`] of the plan's names in inventory order. Thus the caller's
-    /// `options` carry the reserve and the file whose page cache the load drops. Admission counts
-    /// the F32 bytes with the tiles, and a failure after any upload frees the uploaded weights.
+    /// This is one [`Self::load`] of the plan's names in inventory order, so
+    /// the caller's `options` carry the reserve and the file whose page cache
+    /// is dropped, admission counts the F32 bytes with the tiles, and a
+    /// failure after any upload frees what was uploaded.
     pub(crate) fn load_model(
         &self,
         model: &GgufModel,
@@ -1186,190 +1196,13 @@ impl CudaProjector {
         let device = self.load(&model.weights, &names, options)?;
         Ok(LoadedModel { device, layout })
     }
-
-    /// Uploads the fused GDN input projection as ONE native matrix of `n_rows = sum` under the
-    /// `qkv` name. That matrix holds the `qkv` tensor's bytes followed by its three siblings'. The
-    /// function refuses a group whose four parts do not share the quant type and input width.
-    /// Callers invoke it only on the Native layout for a full four-name group
-    /// (`gdn_inproj_groups`). The device holds the exact bytes of the four separate uploads (VRAM
-    /// delta zero). Every output row keeps its dot, so the fused run is bitwise per segment
-    /// (pinned by an A/B run).
-    fn upload_fused_inproj(
-        &self,
-        weights: &GgufWeights,
-        qkv: &GgufTensor,
-        sibs: [&GgufTensor; 3],
-        layout: WeightLayout,
-    ) -> Result<CudaWeight, EngError> {
-        if layout != WeightLayout::Native {
-            return Err(EngError::Checkpoint(format!(
-                "tensor {}: the GDN input-projection fusion is native-only",
-                qkv.name()
-            )));
-        }
-        let parts = [qkv, sibs[0], sibs[1], sibs[2]];
-        let (rows, k) = fused_inproj_shape(qkv, [sibs[0], sibs[1], sibs[2]])?;
-        let sources: Vec<(&str, u64)> = parts
-            .iter()
-            .map(|part| (part.name(), part.byte_len()))
-            .collect();
-        let total: u64 = sources.iter().map(|&(_, len)| len).sum();
-        let quant = QuantTensor {
-            name: qkv.name(),
-            ty: qkv.ggml_type(),
-            n_rows: rows,
-            k,
-            source_len: usize::try_from(total).map_err(|_| {
-                EngError::MemoryPlan(format!(
-                    "tensor {}: the fused input projection does not fit",
-                    qkv.name()
-                ))
-            })?,
-        };
-        let weight = self
-            .context
-            .upload_native(quant, self.chunk_limit, &mut |at, buf| {
-                // One chunk can span several sources: walk to the source holding `at`, read
-                // its tail, then every later source from its start (offset 0).
-                let at64 = at as u64;
-                let mut filled = 0;
-                let mut base = 0u64;
-                let mut started = false;
-                for &(name, len) in &sources {
-                    let offset = if started {
-                        0
-                    } else {
-                        if at64 >= base + len {
-                            base += len;
-                            continue;
-                        }
-                        at64 - base
-                    };
-                    // take is bounded by the REMAINING destination, not buf.len(): a chunk
-                    // that crosses into a later source must not overrun the slice (F2).
-                    let take = (buf.len() - filled).min((len - offset) as usize);
-                    weights.read_range(name, offset, &mut buf[filled..filled + take])?;
-                    filled += take;
-                    if filled == buf.len() {
-                        return Ok(());
-                    }
-                    started = true;
-                    base += len;
-                }
-                Err(EngError::BadRequest(format!(
-                    "tensor {}: the fused input-projection read ran past its sources",
-                    qkv.name()
-                )))
-            })?;
-        Ok(CudaWeight::Native {
-            name: qkv.name().to_owned(),
-            weight,
-        })
-    }
-
-    fn upload(
-        &self,
-        weights: &GgufWeights,
-        tensor: &GgufTensor,
-        layout: WeightLayout,
-    ) -> Result<CudaWeight, EngError> {
-        let name = tensor.name();
-        match (tensor.ggml_type(), layout) {
-            (ty, layout) if ty.has_native_kernel() => {
-                self.upload_quant(weights, tensor, name, ty, layout)
-            }
-            (GgufType::F16 | GgufType::Bf16, _) if tensor.is_small_half_vector() => {
-                let (ty, bytes) = weights.read_tensor(name)?;
-                Ok(CudaWeight::Raw {
-                    name: name.to_owned(),
-                    ty: GgufType::F32,
-                    buffer: self
-                        .context
-                        .upload(&crate::weights::widen_to_f32_bytes(ty, &bytes)?)?,
-                })
-            }
-            (ty @ (GgufType::F32 | GgufType::F16), _) => {
-                let (_, bytes) = weights.read_tensor(name)?;
-                Ok(CudaWeight::Raw {
-                    name: name.to_owned(),
-                    ty,
-                    buffer: self.context.upload(&bytes)?,
-                })
-            }
-            (ty @ GgufType::Bf16, _) if weights.is_raw_bf16(name) => {
-                let (_, bytes) = weights.read_tensor(name)?;
-                Ok(CudaWeight::Raw {
-                    name: name.to_owned(),
-                    ty,
-                    buffer: self.context.upload(&bytes)?,
-                })
-            }
-            (other, WeightLayout::Native) => Err(EngError::Checkpoint(format!(
-                "tensor {name} has type {other:?}, which the CUDA native weights do not take"
-            ))),
-            (other, _) => Err(EngError::Checkpoint(format!(
-                "tensor {name} has type {other:?}, which the CUDA backend does not load"
-            ))),
-        }
-    }
-
-    /// Uploads one quantized tensor in `layout`. It sends repacked tiles through `upload_tiled`
-    /// (whose dequantisation the fp16 scale scans guard), or the file's own blocks through
-    /// `upload_native` (no repack, no scan). For a rank-3 tensor, the stack depth rides the weight.
-    fn upload_quant(
-        &self,
-        weights: &GgufWeights,
-        tensor: &GgufTensor,
-        name: &str,
-        ty: GgufType,
-        layout: WeightLayout,
-    ) -> Result<CudaWeight, EngError> {
-        let (n_rows, k) = matrix_shape(tensor)?;
-        let experts = stack_depth(tensor)?;
-        let source_len = usize::try_from(tensor.byte_len()).map_err(|_| {
-            EngError::MemoryPlan(format!("cuda allocate: tensor {name} does not fit"))
-        })?;
-        let quant = QuantTensor {
-            name,
-            ty,
-            n_rows,
-            k,
-            source_len,
-        };
-        match layout {
-            WeightLayout::Tiled => {
-                let weight =
-                    self.context
-                        .upload_tiled(quant, self.chunk_limit, &mut |at, buf| {
-                            weights.read_range(name, at as u64, buf)
-                        })?;
-                Ok(CudaWeight::Tiled {
-                    name: name.to_owned(),
-                    weight,
-                    experts,
-                })
-            }
-            WeightLayout::Native => {
-                // The file's own blocks, no repack and no scale scan.
-                let weight = self
-                    .context
-                    .upload_native(quant, self.chunk_limit, &mut |at, buf| {
-                        weights.read_range(name, at as u64, buf)
-                    })?
-                    .with_experts(experts);
-                Ok(CudaWeight::Native {
-                    name: name.to_owned(),
-                    weight,
-                })
-            }
-        }
-    }
 }
 
 impl CudaProjector {
-    /// Projects a raw F32 matrix already uploaded through this projector. The shared
-    /// `Projector::linear` contract keeps rejecting raw tensors. This entry exists for a family
-    /// that stores small routing matrices as F32 and executes them with the same CUDA context.
+    /// Projects a raw F32 matrix already uploaded through this projector. The
+    /// shared `Projector::linear` contract keeps rejecting raw tensors; this
+    /// entry exists for a family that stores small routing matrices as F32 and
+    /// executes them with the same CUDA context.
     pub(crate) fn linear_f32_raw(
         &mut self,
         weight: &CudaWeight,
@@ -1508,12 +1341,12 @@ fn expert_stack(stack: &CudaWeight) -> Result<(&str, &TiledWeight, usize), EngEr
     }
 }
 
-/// The opt-in GDN input-projection fusion (default OFF). The four Q8_0 siblings (`attn_qkv` |
-/// `attn_gate` | `ssm_beta` | `ssm_alpha`, in DeltaProj column order) read one q8_1 row. They
-/// upload as ONE row-concatenated matrix and run once. An exclusive A/B run
-/// (`matvec_q_gdn_sibling_fusion_ab_bench`) showed the fused run bitwise-identical per segment
-/// and ~20% faster on the sibling set. Read once per load and per step construction, like the
-/// `INFERENCE_CUDA_ATTN_Q8_MMA` precedent.
+/// The opt-in GDN input-projection fusion (default OFF). The four Q8_0 siblings that read one
+/// q8_1 row (`attn_qkv` | `attn_gate` | `ssm_beta` | `ssm_alpha`, in DeltaProj column order)
+/// upload as ONE row-concatenated matrix and launch once; an exclusive A/B run
+/// (`matvec_q_gdn_sibling_fusion_ab_bench`) showed the fused launch bitwise-identical per
+/// segment and ~20% faster on the sibling set. Read once per load and per step construction,
+/// like the `INFERENCE_CUDA_ATTN_Q8_MMA` precedent.
 pub(crate) fn gdn_fuse_inproj() -> bool {
     std::env::var("INFERENCE_CUDA_GDN_FUSE_INPROJ")
         .ok()
@@ -1521,18 +1354,19 @@ pub(crate) fn gdn_fuse_inproj() -> bool {
         == Some("1")
 }
 
-/// The opt-in fused MoE gate+up+SwiGLU matvec (default OFF). With this flag set, a Native qwen36
-/// load's expert gate and up matvecs run as ONE `matvec_expert` call. That kernel applies
-/// up*silu(gate) per element (`glu_gate`), and the expert swiglu then only quantizes that result
-/// (`glu_done`). Read per step construction, like the `INFERENCE_CUDA_GDN_FUSE_INPROJ` precedent.
+/// The opt-in fused MoE gate+up+SwiGLU matvec (default OFF). When set, a Native qwen36 load's
+/// expert gate and up matvecs launch as ONE `matvec_expert` call whose kernel applies
+/// up*silu(gate) per element (`glu_gate`), and the expert swiglu then only quantizes that
+/// result (`glu_done`). Read per step construction, like the `INFERENCE_CUDA_GDN_FUSE_INPROJ`
+/// precedent.
 pub(crate) fn moe_glu_fuse() -> bool {
     std::env::var("INFERENCE_CUDA_MOE_GLU_FUSE").ok().as_deref() == Some("1")
 }
 
-/// The decode-only tiled-head hybrid: comma-separated tensor names that a `Native` load uploads in
-/// the `Tiled` layout instead. The qwen36 step then runs the vendored tiled head matmul beside its
-/// native ops. Read per load and per `CudaWeights::layout()`, like the
-/// `INFERENCE_CUDA_GDN_FUSE_INPROJ` precedent. Empty or unset means no override (default).
+/// The decode-only tiled-head hybrid: tensor names (comma-separated) that a `Native` load
+/// uploads in the `Tiled` layout instead, so the qwen36 step runs the vendored tiled head
+/// matmul beside its native ops. Read per load and per `CudaWeights::layout()`, like the
+/// `INFERENCE_CUDA_GDN_FUSE_INPROJ` precedent; empty or unset = no override (default).
 pub(crate) fn tiled_head_overrides() -> Vec<String> {
     std::env::var("INFERENCE_CUDA_TILED_HEAD")
         .unwrap_or_default()
@@ -1543,9 +1377,9 @@ pub(crate) fn tiled_head_overrides() -> Vec<String> {
         .collect()
 }
 
-/// The tiled-head override admission: every override name must be part of this load, so a typo
-/// cannot silently load the head native. This admission is inert on the other layouts.
-/// Pure, so the CPU tests pin the refusal without a device load.
+/// The tiled-head override admission: every override name must be part of this load (a typo
+/// must not silently load the head native), inert on the other layouts. Pure so the CPU tests
+/// pin the refusal without a device load.
 pub(crate) fn tiled_override_admission(
     layout: WeightLayout,
     names: &[&str],
@@ -1564,9 +1398,9 @@ pub(crate) fn tiled_override_admission(
     Ok(overrides.to_vec())
 }
 
-/// A name that is both sliced and overridden to tiles refuses. A sliced tensor plans rows from the
-/// weight's own shape, and only the native readers take those shapes. Pure, so the CPU tests pin
-/// the refusal.
+/// A name that is both sliced and overridden to tiles refuses: a sliced tensor plans rows from
+/// the weight's own shape, and only the native readers take those shapes. Pure so the CPU tests
+/// pin the refusal.
 pub(crate) fn check_sliced_override(
     name: &str,
     tensor_layout: WeightLayout,
@@ -1619,10 +1453,10 @@ fn load_index(names: &[&str]) -> Result<HashMap<String, usize>, EngError> {
     Ok(index)
 }
 
-/// Looks up a tensor and returns its device bytes after upload, counted for `layout`. The tiles
-/// and the native blocks differ only for Q6_K. A tiled rank-3 stack whose experts do not start on
-/// 8-row tile groups fails here, before any upload. A native stack has no such rule, because the
-/// MMVQ expert kernel reads the device-side id.
+/// Looks up a tensor and returns its device bytes after upload, counted for `layout` (the
+/// tiles and the native blocks differ only for Q6_K). A tiled rank-3 stack whose experts do
+/// not start on 8-row tile groups fails here, before any upload; a native stack has no such
+/// rule (the MMVQ expert kernel reads the device-side id).
 fn planned<'w>(
     weights: &'w GgufWeights,
     name: &str,
@@ -1649,7 +1483,7 @@ fn planned<'w>(
     Ok((tensor, bytes))
 }
 
-/// Checks explicit `dense` promotion names against `names` and `layout`.
+/// Validates explicit `dense` promotion names against `names` and `layout`.
 fn validate_dense_names<'a>(
     names: &[&str],
     dense: &[&'a str],
@@ -1676,7 +1510,7 @@ fn validate_dense_names<'a>(
     Ok(dense_set)
 }
 
-/// Checks that a plain-float tensor promoted to `Q8_0` has a non-empty 2D dense matrix shape.
+/// Validates that a plain-float tensor promoted to `Q8_0` has a non-empty 2D dense matrix shape.
 fn validate_dense_plain_float(name: &str, dims: &[u64]) -> Result<(), EngError> {
     if dims.len() != 2 {
         return Err(EngError::Checkpoint(format!(
@@ -1692,9 +1526,9 @@ fn validate_dense_plain_float(name: &str, dims: &[u64]) -> Result<(), EngError> 
     Ok(())
 }
 
-/// The device bytes a Native-layout load of `names` admits. This is the sum of the per-tensor
-/// figures `load` compares to the free bytes, before the KV, work and headroom terms. Thus a start
-/// can ask the same question without uploading anything.
+/// The device bytes a Native-layout load of `names` admits: the sum of the per-tensor figures
+/// `load` compares to the free bytes (before the KV, work and headroom terms), so a start can ask
+/// the same question without uploading anything.
 pub(crate) fn native_load_bytes(weights: &GgufWeights, names: &[&str]) -> Result<u64, EngError> {
     native_load_bytes_with_dense(weights, names, &[])
 }
@@ -1790,9 +1624,10 @@ pub(crate) fn native_load_bytes_with_dense(
         })
 }
 
-/// Rejects a Q6_K, Q8_0 or Q5_0 tensor whose scales overflow fp16 before the first upload. This
-/// reads each such tensor once more than the upload does, one tensor and one chunk of whole blocks
-/// at a time. Thus host memory stays at one chunk of at most `chunk_limit` bytes.
+/// Rejects a Q6_K, Q8_0 or Q5_0 tensor whose scales overflow fp16 before the first
+/// upload. This reads each such tensor once more than the upload does, one
+/// tensor and one chunk of whole blocks at a time, so host memory stays at
+/// one chunk of at most `chunk_limit` bytes.
 fn check_scale_ranges(
     weights: &GgufWeights,
     tensors: &[&PlannedTensor<'_>],
@@ -1811,8 +1646,9 @@ fn check_scale_ranges(
     Ok(())
 }
 
-/// Reads `tensor` in chunks of whole blocks, each at most `chunk_limit` bytes (one block at least).
-/// It passes every chunk to `check` with the index of its first block.
+/// Reads `tensor` in chunks of whole blocks, each at most `chunk_limit`
+/// bytes (one block at least), and passes every chunk to `check` with the
+/// index of its first block.
 fn scan_blocks(
     weights: &GgufWeights,
     tensor: &GgufTensor,
@@ -1844,10 +1680,11 @@ fn scan_blocks(
     Ok(())
 }
 
-/// Returns the stack depth of a rank-3 tensor `[k, out, experts]`, or `None` for any other rank.
-/// Expert `e` owns rows `e * out..(e + 1) * out`. Those rows start on a tile group only with `out`
-/// a multiple of 8. `planned` rejects other stacks for a TILED load before any upload. A native
-/// stack has no tile groups and loads at any expert height.
+/// Returns the stack depth of a rank-3 tensor `[k, out, experts]`, or `None`
+/// for any other rank. Expert `e` owns rows `e * out..(e + 1) * out`, which
+/// start on a tile group only when `out` is a multiple of 8; `planned` rejects
+/// other stacks for a TILED load before any upload (a native stack has no tile
+/// groups and loads at any expert height).
 fn stack_depth(tensor: &GgufTensor) -> Result<Option<usize>, EngError> {
     let &[_, _, experts] = tensor.dims() else {
         return Ok(None);
@@ -1857,10 +1694,10 @@ fn stack_depth(tensor: &GgufTensor) -> Result<Option<usize>, EngError> {
     })
 }
 
-/// Returns `(rows, k)` of the fused in-projection: the qkv matrix's own shape plus one row count
-/// per sibling segment. Each sibling segment must share the qkv part's quant type and input width.
-/// A mixed-type group refuses here, naming the part. After fusion, the kernel decodes every segment
-/// with the qkv part's type.
+/// Returns `(rows, k)` of the fused in-projection: the qkv matrix's own shape plus
+/// one row count per sibling segment, which must share the qkv part's quant type and
+/// input width -- a mixed-type group refuses here, naming the part (once fused, every
+/// segment is decoded by the qkv part's type).
 fn fused_inproj_shape(
     qkv: &GgufTensor,
     parts: [&GgufTensor; 3],
@@ -1922,16 +1759,16 @@ fn select_host_experts(
     crate::family::step::expert_placement::select_whole_stack_spill(candidates, minimum)
 }
 
-/// `attn_q.weight` of `blk.3.attn_q.weight`. A name without a layer prefix stays as it is.
+/// `attn_q.weight` of `blk.3.attn_q.weight`; a name without a layer prefix as it is.
 fn role_suffix(name: &str) -> &str {
     name.strip_prefix("blk.")
         .and_then(|rest| rest.split_once('.'))
         .map_or(name, |(_, role)| role)
 }
 
-/// A query/key tensor row index in the model's half-split order, mapped to its source row in an
-/// interleaved-RoPE GGUF. Even source rows hold the first half, and odd source rows hold the
-/// second half.
+/// A query/key tensor row index in the model's half-split order, mapped to its source row in a
+/// GGUF stored in interleaved-RoPE order (even source rows hold the first half, odd source rows
+/// the second half).
 fn uninterleave_qk_row(row: usize, head_dim: usize) -> usize {
     let head = row / head_dim;
     let local = row % head_dim;
@@ -2100,7 +1937,7 @@ fn device_totals(tensors: &[PlannedTensor<'_>]) -> Result<[u64; 2], EngError> {
     Ok(totals)
 }
 
-/// Checks and indexes per-tensor slice requests against `names` and `layout`.
+/// Validates and indexes per-tensor slice requests against `names` and `layout`.
 fn collect_slice_specs<'a, 's>(
     names: &[&str],
     slices: &'s [(&'a str, SliceSpec)],
@@ -2796,12 +2633,12 @@ pub(crate) fn admit(knobs: &LoadKnobs<'_>, tensors: u64, reserve: Reserve) -> Re
     plan::admit(&demand, u64::try_from(free).unwrap_or(u64::MAX)).map(drop)
 }
 
-/// Uploads the fused GDN input projection as ONE native matrix of `n_rows = sum` under the `qkv`
-/// name. That matrix holds the `qkv` tensor's bytes followed by its three siblings'. The function
-/// refuses a group whose four parts do not share the quant type and input width. Callers invoke
-/// it only on the Native layout for a full four-name group (`gdn_inproj_groups`). The device holds
-/// the exact bytes of the four separate uploads (VRAM delta zero). Every output row keeps its dot,
-/// so the fused run is bitwise per segment (pinned by an A/B run).
+/// Uploads the fused GDN input projection: the `qkv` tensor's bytes followed by its three
+/// siblings', as ONE native matrix of `n_rows = sum` under the `qkv` name. Refuses unless
+/// all four parts share the quant type and input width, and is only called on the Native
+/// layout for a full four-name group (`gdn_inproj_groups`). The device holds exactly the
+/// same bytes the four separate uploads would hold - VRAM delta zero - and every output row
+/// keeps its dot, so the fused launch is bitwise per segment (pinned by an A/B run).
 fn upload_fused_inproj(
     knobs: &LoadKnobs<'_>,
     weights: &GgufWeights,
@@ -2880,12 +2717,12 @@ fn upload_fused_inproj(
     })
 }
 
-/// Uploads the query of a checkpoint that keeps its output gate apart. Each head's query rows
-/// precede its gate rows in ONE native matrix under the query name. The device holds the bytes
-/// [`crate::weights::query_gate::merge_per_head`] builds. The load reads both source ranges one
+/// Uploads the query of a checkpoint that keeps its output gate apart: each head's query rows
+/// followed by its gate rows, as ONE native matrix under the query name. The device holds the
+/// bytes [`crate::weights::query_gate::merge_per_head`] builds, read from both source ranges one
 /// chunk at a time, so no fused matrix exists in host memory. The sources must be one quantized
-/// type with a native kernel. A plain-float pair would need the Q8_0 encoding that the merged
-/// stream lacks.
+/// type with a native kernel; a plain-float pair would need the Q8_0 encoding the merged stream
+/// does not have.
 #[allow(clippy::too_many_arguments)]
 fn upload_fused_gate(
     knobs: &LoadKnobs<'_>,
@@ -3092,10 +2929,10 @@ fn upload(
     }
 }
 
-/// Native upload of one quantized tensor whose output rows per `head_dim` head use interleaved-RoPE
-/// rowwise order. The upload reads each whole source row for its corresponding row in the model's
-/// half-split order. Thus the device holds the model's row layout without any dequantization
-/// or copy of the whole matrix.
+/// Native upload of one quantized tensor whose output rows per `head_dim` head are stored in
+/// interleaved-RoPE rowwise order: each whole source row is read for the row it corresponds to
+/// in the model's half-split order, so the device holds the model's row layout without any
+/// dequantization or copy of the whole matrix.
 #[allow(clippy::too_many_arguments)]
 fn upload_quant_uninterleaved(
     knobs: &LoadKnobs<'_>,
@@ -3180,9 +3017,10 @@ fn upload_quant_uninterleaved(
     })
 }
 
-/// Uploads one quantized tensor in `layout`. It sends repacked tiles through `upload_tiled` (whose
-/// dequantisation the fp16 scale scans guard), or the file's own blocks through `upload_native` (no
-/// repack, no scan). For a rank-3 tensor, the stack depth rides the weight.
+/// Uploads one quantized tensor in `layout`: the repacked tiles through `upload_tiled`
+/// (whose dequantisation the fp16 scale scans guard) or the file's own blocks through
+/// `upload_native` (no repack, no scan), with the stack depth of a rank-3 tensor riding
+/// the weight.
 fn upload_quant(
     knobs: &LoadKnobs<'_>,
     weights: &GgufWeights,
@@ -3243,10 +3081,11 @@ fn upload_quant(
     }
 }
 
-/// Uploads one slice of a quantized tensor in the native layout. The sliced shape uses the same
-/// `upload_native` chunking as a whole tensor. A reader maps assembled offsets to the slice's file
-/// segments. The device then holds exactly the bytes a file containing only the sliced tensor
-/// would upload.
+/// Uploads one slice of a quantized tensor in the native layout: the
+/// sliced shape goes through the same `upload_native` chunking as a
+/// whole tensor, with a reader that maps assembled offsets to the
+/// slice's file segments. The device then holds exactly the bytes a
+/// file containing only the sliced tensor would upload.
 fn upload_quant_sliced(
     knobs: &LoadKnobs<'_>,
     weights: &GgufWeights,
