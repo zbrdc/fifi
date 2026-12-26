@@ -473,6 +473,16 @@ impl PooledDeviceStep for CardDevice {
         self.step.set_cow_tenant_scope(scope);
     }
 
+    fn open_session_park(
+        &self,
+        kv_cache: Option<&crate::family::kv_disk::Resolved>,
+        _header: &crate::weights::GgufHeader,
+        _text_identity: &crate::tokenizer::TokenizerIdentity,
+        _position_encoding: &crate::family::step::layout::PositionEncoding,
+    ) -> Result<crate::family::session_park::OpenedSessionPark, EngError> {
+        self.step.open_session_park(kv_cache)
+    }
+
     fn save_mixed_semantic_anchor(
         &mut self,
         park: &mut crate::family::session_park::SessionParkStore,

@@ -95,6 +95,32 @@ pub(crate) trait PooledDeviceStep: DeviceStep + 'static {
     fn coalesce_qualified_default(&self) -> bool {
         false
     }
+    /// Opens a Honeycomb [`SessionParkStore`] and optional shared disk budget for this device.
+    ///
+    /// Defaults to [`SessionParkStore::from_step_state_env_with_kv_cache`] for hot `step_state()`
+    /// and `shortlist_io()` handles. Devices backed by `StepCowPool`, dormant KV recall, or
+    /// derived rings override this hook because `step_state()` returns `None` for non-linear
+    /// layouts.
+    fn open_session_park(
+        &self,
+        kv_cache: Option<&crate::family::kv_disk::Resolved>,
+        header: &GgufHeader,
+        text_identity: &TokenizerIdentity,
+        position_encoding: &PositionEncoding,
+    ) -> Result<crate::family::session_park::OpenedSessionPark, EngError> {
+        match (self.step_state(), self.shortlist_io()) {
+            (Some((state, _)), Some(io)) => SessionParkStore::from_step_state_env_with_kv_cache(
+                io.ctx,
+                state,
+                header,
+                text_identity,
+                position_encoding,
+                self.default_session_park_mode(),
+                kv_cache,
+            ),
+            _ => Ok((None, None)),
+        }
+    }
     /// Drops any recorded single-token CUDA graphs owned by an inactive `part`.
     fn invalidate_part_graphs(_part: &mut Self::Part) {}
     /// Potential additional `(kv_cells, vram_bytes)` reclaimable by physical MoE eviction.
@@ -1858,19 +1884,12 @@ pub(crate) fn pooled_reuse_gguf_disk<D: PooledDeviceStep>(
     } else {
         None
     };
-    let default_park_mode = device.default_session_park_mode();
-    let (park, shared_disk) = match (device.step_state(), device.shortlist_io()) {
-        (Some((state, _)), Some(io)) => SessionParkStore::from_step_state_env_with_kv_cache(
-            io.ctx,
-            state,
-            header,
-            text_identity,
-            position_encoding,
-            default_park_mode,
-            planned_kv.as_ref().map(|(r, _)| r),
-        )?,
-        _ => (None, None),
-    };
+    let (park, shared_disk) = device.open_session_park(
+        planned_kv.as_ref().map(|(r, _)| r),
+        header,
+        text_identity,
+        position_encoding,
+    )?;
     let mut disk = if let Some((ref resolved, origin)) = planned_kv {
         let effective_resolved = shared_disk.as_ref().map_or(resolved, |(adj, _)| adj);
         crate::family::step::state_disk::open_gguf_host_store_disk_resolved(
@@ -3004,5 +3023,144 @@ mod tests {
             disk_ref.tier.cache.quota_bytes(),
             budget.kv_disk_quota_bytes()
         );
+    }
+
+    #[test]
+    fn pooled_reuse_gguf_disk_routes_through_open_session_park_without_step_state() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct ParkHookMock {
+            inner: CapMock,
+            calls: Arc<AtomicUsize>,
+        }
+        impl DeviceStep for ParkHookMock {
+            const OPERATION: &'static str = "park_hook_mock";
+            fn enforces_output_constraints(&self) -> bool {
+                self.inner.enforces_output_constraints()
+            }
+            fn feed_rows(&mut self, tokens: &[u32], pos: usize) -> Result<(), EngError> {
+                self.inner.feed_rows(tokens, pos)
+            }
+            fn takes_tokens(&self) -> bool {
+                self.inner.takes_tokens()
+            }
+            fn decode_token(
+                &mut self,
+                token: u32,
+                pos: usize,
+                sampler_vocab: usize,
+            ) -> Result<u32, EngError> {
+                self.inner.decode_token(token, pos, sampler_vocab)
+            }
+            fn reset(&mut self) -> Result<(), EngError> {
+                self.inner.reset()
+            }
+            fn reset_running(&mut self) -> Result<(), EngError> {
+                self.inner.reset_running()
+            }
+            fn kept_bytes(&self) -> u64 {
+                self.inner.kept_bytes()
+            }
+            fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+                self.inner.keep(rows)
+            }
+            fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+                self.inner.put_back(kept)
+            }
+        }
+        impl PooledDeviceStep for ParkHookMock {
+            type Part = CapPart;
+            type PrefixPath = u64;
+            const LABEL: &'static str = "park_hook_mock";
+            fn prefix_path(&self) -> u64 {
+                self.inner.prefix_path()
+            }
+            fn context_cells(&self) -> usize {
+                self.inner.context_cells()
+            }
+            fn ceiling_cells(&self) -> usize {
+                self.inner.ceiling_cells()
+            }
+            fn vocab_rows(&self) -> usize {
+                self.inner.vocab_rows()
+            }
+            fn new_part(&mut self, cells: usize) -> Result<CapPart, EngError> {
+                self.inner.new_part(cells)
+            }
+            fn swap_part(&mut self, part: &mut CapPart) {
+                self.inner.swap_part(part);
+            }
+            fn grow_part(&mut self, part: &mut CapPart, cells: usize) -> Result<(), EngError> {
+                self.inner.grow_part(part, cells)
+            }
+            fn part_cells(part: &CapPart) -> usize {
+                CapMock::part_cells(part)
+            }
+            fn part_fed(part: &CapPart) -> usize {
+                CapMock::part_fed(part)
+            }
+            fn part_cursor_mut(part: &mut CapPart) -> (&mut usize, &mut bool) {
+                CapMock::part_cursor_mut(part)
+            }
+            fn part_bytes_at(&self, cells: usize) -> u64 {
+                self.inner.part_bytes_at(cells)
+            }
+            fn free_device_bytes(&self) -> Option<u64> {
+                self.inner.free_device_bytes()
+            }
+            fn sync_for_reclaim(&mut self) -> Result<(), EngError> {
+                self.inner.sync_for_reclaim()
+            }
+            fn snapshot_bytes(&self, fed: usize) -> Result<usize, EngError> {
+                self.inner.snapshot_bytes(fed)
+            }
+            fn snapshot_shape(&self) -> SnapshotShape {
+                self.inner.snapshot_shape()
+            }
+            fn open_session_park(
+                &self,
+                _kv_cache: Option<&crate::family::kv_disk::Resolved>,
+                _header: &GgufHeader,
+                _text_identity: &TokenizerIdentity,
+                _position_encoding: &PositionEncoding,
+            ) -> Result<crate::family::session_park::OpenedSessionPark, EngError> {
+                assert!(self.step_state().is_none());
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Ok((None, None))
+            }
+        }
+        let mut hdr_bytes = [0u8; 24];
+        hdr_bytes[..4].copy_from_slice(b"GGUF");
+        hdr_bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
+        let header = GgufHeader::parse(&mut &hdr_bytes[..], hdr_bytes.len() as u64, 1024)
+            .expect("parse minimal GGUF header");
+        let text_id = TokenizerIdentity {
+            tokenizer_json: [1; 32],
+            tokenizer_config_json: [2; 32],
+            chat_template_jinja: [3; 32],
+            generation_config_json: [4; 32],
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (_exec, _s) = pooled_reuse_gguf_disk(
+            ParkHookMock {
+                inner: CapMock { enforces: false },
+                calls: Arc::clone(&calls),
+            },
+            vec![1],
+            16,
+            16,
+            1,
+            true,
+            "park_hook_mock",
+            "step.park_hook_mock",
+            None,
+            false,
+            Path::new("/nonexistent.gguf"),
+            &header,
+            &text_id,
+            &PositionEncoding::None,
+            "test-path".to_owned(),
+        )
+        .expect("pooled_reuse_gguf_disk");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 }

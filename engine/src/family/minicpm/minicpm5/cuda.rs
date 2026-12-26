@@ -17,7 +17,6 @@ use crate::EngError;
 use crate::family::step::{card_device::CardStep, stepper::DeviceStepper};
 use crate::family::{
     engine_announce::{bounded_context, spawn_planned_engine},
-    executor::KEPT_LIMITS,
     hardware_capability::record_refusal,
     kv_format::{
         KvCandidateCapability, KvCapabilityTriad, KvFallbackReason, KvFormat, KvPlanePair,
@@ -25,7 +24,6 @@ use crate::family::{
         KvTransformMeta,
     },
     project::cuda::{CudaWeights, served_admission},
-    session::StoreLimits,
     session_park::SingleEngineGuard,
     step::attend,
     step::card_device::{CardDevice, acquire_card_guard, embed_table_keep_free},
@@ -36,7 +34,7 @@ use crate::family::{
     step::loop_step::step::{
         LoopStep, MAX_SPLITS, Routing, StepSpec, step_pooled_sessions_from_env,
     },
-    step::pooled_host::{PooledDeviceStep, finish_pooled_step_host},
+    step::pooled_host::pooled_reuse_gguf_disk,
     step::prefill_geometry::PrefillGeometry,
     step::recipe::{dense_tensors, gate_fuses},
     yarn_policy::YarnPolicy,
@@ -618,17 +616,6 @@ pub(crate) fn start_minicpm5(
             let funded = step
                 .funded_sessions()
                 .unwrap_or(crate::family::seq_plan::GLOBAL_SESSION_TARGET);
-            let planned_kv = if prefix_reuse {
-                crate::family::kv_disk::plan_tier_explicit(
-                    kv_cache.as_ref(),
-                    MINICPM5_FAMILY,
-                    "step.minicpm5",
-                )?
-            } else {
-                None
-            };
-            let (park, shared_disk) =
-                step.open_session_park(planned_kv.as_ref().map(|(r, _)| r))?;
             let session_reserve = step.pooled_session_reserve(funded)?;
             let card = CardDevice::new_for_shape(
                 step,
@@ -637,47 +624,22 @@ pub(crate) fn start_minicpm5(
                 spec.hidden as usize,
                 session_reserve,
             )?;
-            let shape = card.snapshot_shape();
-            let mut disk = if let Some((ref resolved, origin)) = planned_kv {
-                let effective_resolved = shared_disk.as_ref().map_or(resolved, |(adj, _)| adj);
-                crate::family::step::state_disk::open_gguf_host_store_disk_resolved(
-                    MINICPM5_FAMILY,
-                    "step.minicpm5",
-                    effective_resolved,
-                    origin,
-                    &path,
-                    gguf.header(),
-                    &text_identity,
-                    &shape,
-                    &pos_enc,
-                    numeric_path,
-                    4,
-                )?
-            } else {
-                None
-            };
-            if let (Some(disk_tier), Some((_, budget))) = (disk.as_mut(), shared_disk) {
-                disk_tier.attach_shared_budget(budget);
-            }
-            let prefix_limits = if prefix_reuse {
-                KEPT_LIMITS
-            } else {
-                StoreLimits {
-                    roots: 0,
-                    entries: 0,
-                }
-            };
-            let (pooled, session) = finish_pooled_step_host(
+            let (pooled, session) = pooled_reuse_gguf_disk(
                 card,
                 eos,
                 vocab,
                 piece,
                 funded,
                 true,
-                shape,
-                prefix_limits,
-                disk,
-                park,
+                MINICPM5_FAMILY,
+                "step.minicpm5",
+                kv_cache.as_ref(),
+                prefix_reuse,
+                &path,
+                gguf.header(),
+                &text_identity,
+                &pos_enc,
+                numeric_path,
             )?;
             let admitted_seqs = crate::family::executor::ExecutorOps::max_seqs(&pooled);
             let advertised = pooled.advertised_cells().max(rows);
