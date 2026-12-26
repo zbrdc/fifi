@@ -1117,6 +1117,17 @@ const UNSUPPORTED_SCHEMA_KEYWORDS: &[&str] = &[
     "contentMediaType",
 ];
 
+fn reject_unsupported_keywords(obj: &Map<String, Value>) -> Result<(), ConstraintError> {
+    for kw in UNSUPPORTED_SCHEMA_KEYWORDS {
+        if obj.contains_key(*kw) {
+            return Err(ConstraintError(format!(
+                "unsupported JSON schema keyword `{kw}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl SchemaProgram {
     pub(crate) fn compile(schema: &Value) -> Result<Self, ConstraintError> {
         let mut nodes = Vec::new();
@@ -1188,35 +1199,9 @@ impl<'a> SchemaCompiler<'a> {
 
     fn compile_object(&mut self, obj: &Map<String, Value>) -> Result<usize, ConstraintError> {
         if let Some(ref_val) = obj.get("$ref") {
-            let ptr = ref_val
-                .as_str()
-                .ok_or_else(|| ConstraintError("$ref must be a string".to_string()))?;
-            if self.visiting.iter().any(|seen| seen == ptr) {
-                return Err(ConstraintError(format!(
-                    "cyclic JSON schema $ref `{ptr}` is not supported"
-                )));
-            }
-            for kw in UNSUPPORTED_SCHEMA_KEYWORDS {
-                if obj.contains_key(*kw) {
-                    return Err(ConstraintError(format!(
-                        "unsupported JSON schema keyword `{kw}`"
-                    )));
-                }
-            }
-            let target = self.resolve_pointer(ptr)?;
-            self.visiting.push(ptr.to_string());
-            let compiled = self.compile_value(target);
-            self.visiting.pop();
-            return compiled;
+            return self.compile_ref(obj, ref_val);
         }
-
-        for kw in UNSUPPORTED_SCHEMA_KEYWORDS {
-            if obj.contains_key(*kw) {
-                return Err(ConstraintError(format!(
-                    "unsupported JSON schema keyword `{kw}`"
-                )));
-            }
-        }
+        reject_unsupported_keywords(obj)?;
 
         // Validate container keywords even if ignored for primitives or combined cleanly.
         if let Some(defs) = obj.get("$defs").or_else(|| obj.get("definitions"))
@@ -1241,63 +1226,11 @@ impl<'a> SchemaCompiler<'a> {
         }
 
         if let Some(enum_val) = obj.get("enum") {
-            let items = enum_val.as_array().ok_or_else(|| {
-                ConstraintError("JSON schema `enum` must be an array".to_string())
-            })?;
-            if items.is_empty() {
-                return Err(ConstraintError(
-                    "JSON schema `enum` must not be empty".to_string(),
-                ));
-            }
-            let mut branches = Vec::new();
-            for item in items {
-                if let Some(types) = &declared_types
-                    && !types.iter().any(|ty| value_matches_type(item, *ty))
-                {
-                    continue;
-                }
-                branches.push(self.compile_literal(item)?);
-            }
-            if branches.is_empty() {
-                return Err(ConstraintError(
-                    "no `enum` variant satisfies the declared `type`".to_string(),
-                ));
-            }
-            if branches.len() == 1 {
-                return Ok(branches[0]);
-            }
-            return Ok(self.push(SchemaNode::Union {
-                branches,
-                exclusive: false,
-            }));
+            return self.compile_enum(enum_val, declared_types.as_deref());
         }
 
         if obj.contains_key("anyOf") || obj.contains_key("oneOf") {
-            if obj.contains_key("anyOf") && obj.contains_key("oneOf") {
-                return Err(ConstraintError(
-                    "combining `anyOf` and `oneOf` on the same schema node is unsupported"
-                        .to_string(),
-                ));
-            }
-            let exclusive = obj.contains_key("oneOf");
-            let key = if exclusive { "oneOf" } else { "anyOf" };
-            let arr = obj
-                .get(key)
-                .and_then(Value::as_array)
-                .ok_or_else(|| ConstraintError(format!("JSON schema `{key}` must be an array")))?;
-            if arr.is_empty() {
-                return Err(ConstraintError(format!(
-                    "JSON schema `{key}` must not be empty"
-                )));
-            }
-            let mut branches = Vec::with_capacity(arr.len());
-            for sub in arr {
-                branches.push(self.compile_value(sub)?);
-            }
-            return Ok(self.push(SchemaNode::Union {
-                branches,
-                exclusive,
-            }));
+            return self.compile_union(obj);
         }
 
         let has_obj_kw = obj.contains_key("properties")
@@ -1335,6 +1268,90 @@ impl<'a> SchemaCompiler<'a> {
         }
 
         Ok(self.push(SchemaNode::Any))
+    }
+
+    fn compile_ref(
+        &mut self,
+        obj: &Map<String, Value>,
+        ref_val: &Value,
+    ) -> Result<usize, ConstraintError> {
+        let ptr = ref_val
+            .as_str()
+            .ok_or_else(|| ConstraintError("$ref must be a string".to_string()))?;
+        if self.visiting.iter().any(|seen| seen == ptr) {
+            return Err(ConstraintError(format!(
+                "cyclic JSON schema $ref `{ptr}` is not supported"
+            )));
+        }
+        reject_unsupported_keywords(obj)?;
+        let target = self.resolve_pointer(ptr)?;
+        self.visiting.push(ptr.to_string());
+        let compiled = self.compile_value(target);
+        self.visiting.pop();
+        compiled
+    }
+
+    fn compile_enum(
+        &mut self,
+        enum_val: &Value,
+        declared_types: Option<&[JsonType]>,
+    ) -> Result<usize, ConstraintError> {
+        let items = enum_val
+            .as_array()
+            .ok_or_else(|| ConstraintError("JSON schema `enum` must be an array".to_string()))?;
+        if items.is_empty() {
+            return Err(ConstraintError(
+                "JSON schema `enum` must not be empty".to_string(),
+            ));
+        }
+        let mut branches = Vec::new();
+        for item in items {
+            if let Some(types) = declared_types
+                && !types.iter().any(|ty| value_matches_type(item, *ty))
+            {
+                continue;
+            }
+            branches.push(self.compile_literal(item)?);
+        }
+        if branches.is_empty() {
+            return Err(ConstraintError(
+                "no `enum` variant satisfies the declared `type`".to_string(),
+            ));
+        }
+        if branches.len() == 1 {
+            return Ok(branches[0]);
+        }
+        Ok(self.push(SchemaNode::Union {
+            branches,
+            exclusive: false,
+        }))
+    }
+
+    fn compile_union(&mut self, obj: &Map<String, Value>) -> Result<usize, ConstraintError> {
+        if obj.contains_key("anyOf") && obj.contains_key("oneOf") {
+            return Err(ConstraintError(
+                "combining `anyOf` and `oneOf` on the same schema node is unsupported".to_string(),
+            ));
+        }
+        let exclusive = obj.contains_key("oneOf");
+        let key = if exclusive { "oneOf" } else { "anyOf" };
+        let arr = obj
+            .get(key)
+            .and_then(Value::as_array)
+            .ok_or_else(|| ConstraintError(format!("JSON schema `{key}` must be an array")))?;
+        if arr.is_empty() {
+            return Err(ConstraintError(format!(
+                "JSON schema `{key}` must not be empty"
+            )));
+        }
+        let mut branches = Vec::with_capacity(arr.len());
+        for sub in arr {
+            branches.push(self.compile_value(sub)?);
+        }
+        Ok(self.push(SchemaNode::Union {
+            branches,
+            exclusive,
+        }))
     }
 
     fn compile_single_typed(
