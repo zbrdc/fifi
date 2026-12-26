@@ -1470,6 +1470,11 @@ mod tests {
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     #[test]
     fn f32_mamba_device_step_matches_cpu_and_rejects_nonfinite() {
+        if !crate::kernels::cuda::device_present(
+            "f32_mamba_device_step_matches_cpu_and_rejects_nonfinite",
+        ) {
+            return;
+        }
         let ctx = crate::kernels::cuda::CudaContext::new().expect("CUDA context");
         let mut runner = F32MambaDeviceStep::new(&ctx).unwrap();
         for (label, dims) in [
@@ -1661,6 +1666,9 @@ mod tests {
     #[test]
     #[ignore = "timing benchmark; run explicitly with --ignored --nocapture"]
     fn bench_f32_mamba_device_step_nemotron35_shape() {
+        if !crate::kernels::cuda::device_present("bench_f32_mamba_device_step_nemotron35_shape") {
+            return;
+        }
         let ctx = crate::kernels::cuda::CudaContext::new().expect("CUDA context");
         let dims = MambaDims {
             num_heads: 128,
@@ -1830,6 +1838,11 @@ mod tests {
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     #[test]
     fn f32_mamba_chained_bf16_and_f8_match_host_and_reject_bad_calls() {
+        if !crate::kernels::cuda::device_present(
+            "f32_mamba_chained_bf16_and_f8_match_host_and_reject_bad_calls",
+        ) {
+            return;
+        }
         let ctx = crate::kernels::cuda::CudaContext::new().expect("CUDA context");
         let dims = MambaDims {
             num_heads: 2,
