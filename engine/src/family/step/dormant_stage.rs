@@ -10715,6 +10715,16 @@ mod cuda_tests {
         )
         .expect("layout");
         let cfg_digest = park_key_cache_config_digest(&layout);
+        // Existing parked blocks must retain the pre-FastSha256 key.
+        use sha2::{Digest, Sha256};
+        let mut original = Sha256::new();
+        original.update(encode_kv_format_tag(layout.k_format()));
+        original.update(encode_optional_kv_format_tag(layout.v_format()));
+        original.update(layout.shape().heads_kv.to_le_bytes());
+        original.update(layout.shape().head_dim.to_le_bytes());
+        original.update((layout.capacity() as u64).to_le_bytes());
+        original.update((layout.block_tokens() as u64).to_le_bytes());
+        assert_eq!(cfg_digest, <[u8; 32]>::from(original.finalize()));
         let profile = profile_for(layout.k_format(), layout.v_format());
         let expected_len = block_park_key(1, 0, [0; 32], &layout, 128)
             .expect("base key")
