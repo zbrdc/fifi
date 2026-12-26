@@ -64,33 +64,88 @@ pub(crate) fn decode_logits_bytes(
     })
 }
 
-/// Branchless split-slice greedy scan over `values`.
+/// Two-level branchless chunk-max greedy scan over raw little-endian slices.
 ///
-/// Checks finiteness across every element in `values` and picks the lowest index among the
-/// maximum values within `0..sampler_vocab`.
+/// Uses integer exponent masks for finiteness and 8 independent accumulators per 64-element
+/// block. Runs the scalar lowest-index scan on a block whose maximum exceeds `best_v`.
 #[inline]
-fn scan_greedy_slice<T: Copy>(
+fn scan_greedy_block<T: Copy, const EXP_MASK: u32>(
     chunks: &[T],
     sampler_vocab: usize,
-    decode: impl Fn(T) -> f32,
+    decode_bits: impl Fn(T) -> u32,
     operation: &'static str,
 ) -> Result<u32> {
+    const BLOCK: usize = 64;
     let (visible, tail) = chunks.split_at(sampler_vocab);
     let mut best_i = 0u32;
     let mut best_v = f32::NEG_INFINITY;
-    let mut all_ok = true;
-    for (idx, &raw) in visible.iter().enumerate() {
-        let v = decode(raw);
-        all_ok &= v.is_finite();
-        if v > best_v {
-            best_v = v;
-            best_i = idx as u32;
+    let mut bad = false;
+
+    let (vis_blocks, vis_rem) = visible.as_chunks::<BLOCK>();
+    for (block_idx, block) in vis_blocks.iter().enumerate() {
+        let mut m0 = f32::NEG_INFINITY;
+        let mut m1 = f32::NEG_INFINITY;
+        let mut m2 = f32::NEG_INFINITY;
+        let mut m3 = f32::NEG_INFINITY;
+        let mut m4 = f32::NEG_INFINITY;
+        let mut m5 = f32::NEG_INFINITY;
+        let mut m6 = f32::NEG_INFINITY;
+        let mut m7 = f32::NEG_INFINITY;
+        let mut block_bad = 0u32;
+        for row in block.as_chunks::<8>().0 {
+            let b0 = decode_bits(row[0]);
+            let b1 = decode_bits(row[1]);
+            let b2 = decode_bits(row[2]);
+            let b3 = decode_bits(row[3]);
+            let b4 = decode_bits(row[4]);
+            let b5 = decode_bits(row[5]);
+            let b6 = decode_bits(row[6]);
+            let b7 = decode_bits(row[7]);
+            block_bad |= u32::from((b0 & EXP_MASK) == EXP_MASK)
+                | u32::from((b1 & EXP_MASK) == EXP_MASK)
+                | u32::from((b2 & EXP_MASK) == EXP_MASK)
+                | u32::from((b3 & EXP_MASK) == EXP_MASK)
+                | u32::from((b4 & EXP_MASK) == EXP_MASK)
+                | u32::from((b5 & EXP_MASK) == EXP_MASK)
+                | u32::from((b6 & EXP_MASK) == EXP_MASK)
+                | u32::from((b7 & EXP_MASK) == EXP_MASK);
+            m0 = m0.max(f32::from_bits(b0));
+            m1 = m1.max(f32::from_bits(b1));
+            m2 = m2.max(f32::from_bits(b2));
+            m3 = m3.max(f32::from_bits(b3));
+            m4 = m4.max(f32::from_bits(b4));
+            m5 = m5.max(f32::from_bits(b5));
+            m6 = m6.max(f32::from_bits(b6));
+            m7 = m7.max(f32::from_bits(b7));
+        }
+        bad |= block_bad != 0;
+        let cmax = m0.max(m1).max(m2.max(m3)).max(m4.max(m5).max(m6.max(m7)));
+        if cmax > best_v {
+            let base = block_idx * BLOCK;
+            for (j, &raw) in block.iter().enumerate() {
+                let v = f32::from_bits(decode_bits(raw));
+                if v > best_v {
+                    best_v = v;
+                    best_i = (base + j) as u32;
+                }
+            }
         }
     }
-    for &raw in tail {
-        all_ok &= decode(raw).is_finite();
+    let rem_base = vis_blocks.len() * BLOCK;
+    for (j, &raw) in vis_rem.iter().enumerate() {
+        let bits = decode_bits(raw);
+        bad |= (bits & EXP_MASK) == EXP_MASK;
+        let v = f32::from_bits(bits);
+        if v > best_v {
+            best_v = v;
+            best_i = (rem_base + j) as u32;
+        }
     }
-    if !all_ok {
+    let mut tail_bad = 0u32;
+    for &raw in tail {
+        tail_bad |= u32::from((decode_bits(raw) & EXP_MASK) == EXP_MASK);
+    }
+    if bad || tail_bad != 0 {
         return Err(invalid(operation, "logits hold a non-finite value"));
     }
     Ok(best_i)
@@ -121,10 +176,10 @@ pub(crate) fn scan_greedy_bytes(
                     "step returned an unexpected dtype or shape",
                 ));
             }
-            scan_greedy_slice(
+            scan_greedy_block::<[u8; 2], 0x7F80_0000>(
                 chunks,
                 sampler_vocab,
-                |c| f32::from_bits(u32::from(u16::from_le_bytes(c)) << 16),
+                |c| u32::from(u16::from_le_bytes(c)) << 16,
                 operation,
             )
         }
@@ -136,7 +191,12 @@ pub(crate) fn scan_greedy_bytes(
                     "step returned an unexpected dtype or shape",
                 ));
             }
-            scan_greedy_slice(chunks, sampler_vocab, f32::from_le_bytes, operation)
+            scan_greedy_block::<[u8; 4], 0x7F80_0000>(
+                chunks,
+                sampler_vocab,
+                u32::from_le_bytes,
+                operation,
+            )
         }
         _ => Err(invalid(
             operation,
@@ -197,6 +257,37 @@ mod tests {
         assert!(scan_greedy_bytes(&ok, Dtype::F32, 4, 0, "t").is_err());
         assert!(scan_greedy_bytes(&ok, Dtype::F32, 4, 5, "t").is_err());
         assert!(scan_greedy_bytes(&ok, Dtype::Bf16, 4, 4, "t").is_err());
+    }
+
+    #[test]
+    fn scan_greedy_bytes_block_boundaries_and_signed_zero() {
+        let mut vals = vec![-2.0f32; 131];
+        vals[63] = -0.0;
+        vals[64] = 0.0;
+        vals[128] = 0.0;
+        assert_eq!(
+            scan_greedy_bytes(&f32_tensor(&vals), Dtype::F32, 131, 131, "t").unwrap(),
+            63
+        );
+        assert_eq!(
+            scan_greedy_bytes(&bf16_tensor(&vals), Dtype::Bf16, 131, 131, "t").unwrap(),
+            63
+        );
+        vals[130] = 5.0;
+        assert_eq!(
+            scan_greedy_bytes(&f32_tensor(&vals), Dtype::F32, 131, 131, "t").unwrap(),
+            130
+        );
+        assert_eq!(
+            scan_greedy_bytes(&bf16_tensor(&vals), Dtype::Bf16, 131, 131, "t").unwrap(),
+            130
+        );
+        for pos in [0usize, 7, 8, 63, 64, 65, 127, 128, 130] {
+            let mut bad = vec![0.0f32; 131];
+            bad[pos] = f32::NAN;
+            assert!(scan_greedy_bytes(&f32_tensor(&bad), Dtype::F32, 131, 128, "t").is_err());
+            assert!(scan_greedy_bytes(&bf16_tensor(&bad), Dtype::Bf16, 131, 128, "t").is_err());
+        }
     }
 }
 
