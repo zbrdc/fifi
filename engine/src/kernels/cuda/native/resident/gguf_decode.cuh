@@ -234,15 +234,15 @@ __device__ __forceinline__ int lookup16(unsigned sel, unsigned t0, unsigned t1, 
     const unsigned low3 = sel & 0x7777u;
     const unsigned a = __byte_perm(t0, t1, low3);
     const unsigned b = __byte_perm(t2, t3, low3);
-    const unsigned pick = ((sel >> 1) & 0x4444u) | 0x3210u;
+    unsigned pick;
+    asm("lop3.b32 %0, %1, %2, %3, 0xEA;" : "=r"(pick) : "r"(sel >> 1), "r"(0x4444u), "r"(0x3210u));
     return (int)__byte_perm(a, b, pick);
 }
 
 /* The four low nibbles of the four bytes of q, as one 16-bit selector (byte i -> nibble i). */
 __device__ __forceinline__ unsigned low_nibbles(unsigned q) {
     const unsigned x = q & 0x0F0F0F0Fu;
-    const unsigned t = (x | (x >> 4)) & 0x00FF00FFu;
-    return (t | (t >> 8)) & 0xFFFFu;
+    return __byte_perm(x | (x >> 4), 0u, 0x4420u);
 }
 
 /* Windows of 16 code bytes holding two nibbles each (IQ4_NL, IQ4_XS): weight j (0..15) is
