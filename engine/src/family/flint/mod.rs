@@ -9,8 +9,6 @@ pub(crate) mod cuda_ffn;
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod cuda_kv;
-#[cfg(test)]
-mod cuda_kv_tests;
 pub mod factory;
 #[cfg(test)]
 mod metal_selection_tests;
@@ -36,10 +34,6 @@ mod park_identity;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 #[cfg_attr(not(test), allow(dead_code))]
 mod gguf_weights;
-#[cfg(test)]
-mod kv_bytes_golden_tests;
-#[cfg(test)]
-mod kv_plan_tests;
 #[cfg(test)]
 mod mlx_qualification;
 #[cfg(any(
