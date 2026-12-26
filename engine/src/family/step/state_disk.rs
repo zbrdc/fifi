@@ -470,38 +470,52 @@ pub(crate) fn framed_layout_rows(
 /// fixed-state objects first, then each full linear attention visit sliced into immutable
 /// `frame_rows`-row `PageChunk` objects (packing K + V sub-tensors across heads so full frames are
 /// content-identical across growing prefix lengths). Windowed/indexed visits emit whole `Pages`.
-#[allow(dead_code, reason = "used by MLX PageChunk snapshot persistence")]
-pub(crate) fn entry_layout_framed(
+#[allow(
+    dead_code,
+    reason = "shared builder for entry_layout_framed and entry_layout_framed_row_major"
+)]
+fn build_entry_layout_framed(
     shape: &SnapshotShape,
     positions: usize,
-    frame_rows: usize,
+    label: &str,
+    mut push_linear_visit: impl FnMut(
+        &mut SlabLayout,
+        &mut usize,
+        usize,
+        &super::snapshot::VisitSnapshotShape,
+        usize,
+        &dyn Fn() -> EngError,
+    ) -> Result<(), EngError>,
 ) -> Result<SlabLayout, EngError> {
-    let overflow = || EngError::MemoryPlan("a framed kv disk entry's size overflows".into());
+    let overflow = || EngError::MemoryPlan(format!("a {label} kv disk entry's size overflows"));
     let mut at = 0usize;
     let mut layout = SlabLayout {
         objects: Vec::new(),
         roles: Vec::new(),
     };
-    if let Some(bytes) = shape.ring.filter(|&n| n > 0) {
-        layout.objects.push(vec![Run { slab: at, bytes }]);
-        layout.roles.push(ObjectRole::FixedState {
-            kind: shape.ring_role_kind(),
-        });
-        at = at.checked_add(bytes).ok_or_else(overflow)?;
-    }
-    if let Some(bytes) = shape.record.filter(|&n| n > 0) {
-        layout.objects.push(vec![Run { slab: at, bytes }]);
-        layout.roles.push(ObjectRole::FixedState {
-            kind: shape.record_role_kind(),
-        });
-        at = at.checked_add(bytes).ok_or_else(overflow)?;
-    }
-    if let Some(bytes) = shape.extra_fixed.filter(|&n| n > 0) {
-        layout.objects.push(vec![Run { slab: at, bytes }]);
-        layout
-            .roles
-            .push(ObjectRole::FixedState { kind: "adapter" });
-        at = at.checked_add(bytes).ok_or_else(overflow)?;
+    for (bytes, role) in [
+        (
+            shape.ring,
+            ObjectRole::FixedState {
+                kind: shape.ring_role_kind(),
+            },
+        ),
+        (
+            shape.record,
+            ObjectRole::FixedState {
+                kind: shape.record_role_kind(),
+            },
+        ),
+        (
+            shape.extra_fixed,
+            ObjectRole::FixedState { kind: "adapter" },
+        ),
+    ] {
+        if let Some(bytes) = bytes.filter(|&n| n > 0) {
+            layout.objects.push(vec![Run { slab: at, bytes }]);
+            layout.roles.push(role);
+            at = at.checked_add(bytes).ok_or_else(overflow)?;
+        }
     }
     for (visit_idx, visit) in shape.visits.iter().enumerate() {
         let range = visit.stored_range(positions);
@@ -510,44 +524,7 @@ pub(crate) fn entry_layout_framed(
             if rows == 0 {
                 continue;
             }
-            let heads = usize::try_from(visit.row_shape.heads_kv).map_err(|_| overflow())?;
-            let mut tensors: Vec<(usize, usize, usize)> = Vec::new();
-            for row_bytes in plane_subtensor_row_bytes(visit.k_format, visit.row_shape)? {
-                let bytes = heads
-                    .checked_mul(rows)
-                    .and_then(|n| n.checked_mul(row_bytes))
-                    .ok_or_else(overflow)?;
-                tensors.push((at, heads, row_bytes));
-                at = at.checked_add(bytes).ok_or_else(overflow)?;
-            }
-            if let Some(vf) = visit.v_format {
-                for row_bytes in plane_subtensor_row_bytes(vf, visit.row_shape)? {
-                    let bytes = heads
-                        .checked_mul(rows)
-                        .and_then(|n| n.checked_mul(row_bytes))
-                        .ok_or_else(overflow)?;
-                    tensors.push((at, heads, row_bytes));
-                    at = at.checked_add(bytes).ok_or_else(overflow)?;
-                }
-            }
-            let layer = u32::try_from(visit_idx)
-                .map_err(|_| EngError::BadRequest("attention visit index overflows u32".into()))?;
-            layout.push_framed_linear_layer(layer, rows, frame_rows, |first_pos, valid_rows| {
-                let mut runs = Vec::with_capacity(tensors.len() * heads);
-                for &(base, h_count, row_bytes) in &tensors {
-                    let head_stride = rows.checked_mul(row_bytes).ok_or_else(overflow)?;
-                    let row_off = first_pos.checked_mul(row_bytes).ok_or_else(overflow)?;
-                    let span = valid_rows.checked_mul(row_bytes).ok_or_else(overflow)?;
-                    for h in 0..h_count {
-                        let slab = base
-                            .checked_add(h * head_stride)
-                            .and_then(|o| o.checked_add(row_off))
-                            .ok_or_else(overflow)?;
-                        runs.push(Run { slab, bytes: span });
-                    }
-                }
-                Ok(runs)
-            })?;
+            push_linear_visit(&mut layout, &mut at, visit_idx, visit, rows, &overflow)?;
         } else {
             let k_bytes = rows
                 .checked_mul(
@@ -595,11 +572,64 @@ pub(crate) fn entry_layout_framed(
     let expected = shape.bytes(positions)?;
     if at != expected {
         return Err(EngError::BadRequest(format!(
-            "framed layout bytes ({at}) differ from canonical snapshot bytes ({expected})"
+            "{label} layout bytes ({at}) differ from canonical snapshot bytes ({expected})"
         )));
     }
     layout.stripe_large_objects();
     Ok(layout)
+}
+
+#[allow(dead_code, reason = "used by MLX PageChunk snapshot persistence")]
+pub(crate) fn entry_layout_framed(
+    shape: &SnapshotShape,
+    positions: usize,
+    frame_rows: usize,
+) -> Result<SlabLayout, EngError> {
+    build_entry_layout_framed(
+        shape,
+        positions,
+        "framed",
+        |layout, at, visit_idx, visit, rows, overflow| {
+            let heads = usize::try_from(visit.row_shape.heads_kv).map_err(|_| overflow())?;
+            let mut tensors: Vec<(usize, usize, usize)> = Vec::new();
+            for row_bytes in plane_subtensor_row_bytes(visit.k_format, visit.row_shape)? {
+                let bytes = heads
+                    .checked_mul(rows)
+                    .and_then(|n| n.checked_mul(row_bytes))
+                    .ok_or_else(overflow)?;
+                tensors.push((*at, heads, row_bytes));
+                *at = at.checked_add(bytes).ok_or_else(overflow)?;
+            }
+            if let Some(vf) = visit.v_format {
+                for row_bytes in plane_subtensor_row_bytes(vf, visit.row_shape)? {
+                    let bytes = heads
+                        .checked_mul(rows)
+                        .and_then(|n| n.checked_mul(row_bytes))
+                        .ok_or_else(overflow)?;
+                    tensors.push((*at, heads, row_bytes));
+                    *at = at.checked_add(bytes).ok_or_else(overflow)?;
+                }
+            }
+            let layer = u32::try_from(visit_idx)
+                .map_err(|_| EngError::BadRequest("attention visit index overflows u32".into()))?;
+            layout.push_framed_linear_layer(layer, rows, frame_rows, |first_pos, valid_rows| {
+                let mut runs = Vec::with_capacity(tensors.len() * heads);
+                for &(base, h_count, row_bytes) in &tensors {
+                    let head_stride = rows.checked_mul(row_bytes).ok_or_else(overflow)?;
+                    let row_off = first_pos.checked_mul(row_bytes).ok_or_else(overflow)?;
+                    let span = valid_rows.checked_mul(row_bytes).ok_or_else(overflow)?;
+                    for h in 0..h_count {
+                        let slab = base
+                            .checked_add(h * head_stride)
+                            .and_then(|o| o.checked_add(row_off))
+                            .ok_or_else(overflow)?;
+                        runs.push(Run { slab, bytes: span });
+                    }
+                }
+                Ok(runs)
+            })
+        },
+    )
 }
 
 /// Incremental `ObjectRole::PageChunk` layout for a row-major canonical `StateSnapshot` (where
@@ -616,57 +646,23 @@ pub(crate) fn entry_layout_framed_row_major(
     positions: usize,
     frame_rows: usize,
 ) -> Result<SlabLayout, EngError> {
-    let overflow =
-        || EngError::MemoryPlan("a framed row-major kv disk entry's size overflows".into());
-    let mut at = 0usize;
-    let mut layout = SlabLayout {
-        objects: Vec::new(),
-        roles: Vec::new(),
-    };
-    if let Some(bytes) = shape.ring.filter(|&n| n > 0) {
-        layout.objects.push(vec![Run { slab: at, bytes }]);
-        layout.roles.push(ObjectRole::FixedState {
-            kind: shape.ring_role_kind(),
-        });
-        at = at.checked_add(bytes).ok_or_else(overflow)?;
-    }
-    if let Some(bytes) = shape.record.filter(|&n| n > 0) {
-        layout.objects.push(vec![Run { slab: at, bytes }]);
-        layout.roles.push(ObjectRole::FixedState {
-            kind: shape.record_role_kind(),
-        });
-        at = at.checked_add(bytes).ok_or_else(overflow)?;
-    }
-    if let Some(bytes) = shape.extra_fixed.filter(|&n| n > 0) {
-        layout.objects.push(vec![Run { slab: at, bytes }]);
-        layout
-            .roles
-            .push(ObjectRole::FixedState { kind: "adapter" });
-        at = at.checked_add(bytes).ok_or_else(overflow)?;
-    }
-    for (visit_idx, visit) in shape.visits.iter().enumerate() {
-        let range = visit.stored_range(positions);
-        let rows = range.end.saturating_sub(range.start);
-        let k_row_bytes = usize::try_from(visit.k_format.plane_position_bytes(visit.row_shape)?)
-            .map_err(|_| overflow())?;
-        let v_row_bytes = match visit.v_format {
-            Some(vf) => Some(
-                usize::try_from(vf.plane_position_bytes(visit.row_shape)?)
-                    .map_err(|_| overflow())?,
-            ),
-            None => None,
-        };
-        if visit.window.is_none() && visit.indexer.is_none() {
-            if rows == 0 {
-                continue;
-            }
-            let k_base = at;
+    build_entry_layout_framed(
+        shape,
+        positions,
+        "framed row-major",
+        |layout, at, visit_idx, visit, rows, overflow| {
+            let k_row_bytes =
+                usize::try_from(visit.k_format.plane_position_bytes(visit.row_shape)?)
+                    .map_err(|_| overflow())?;
+            let k_base = *at;
             let k_total = rows.checked_mul(k_row_bytes).ok_or_else(overflow)?;
-            at = at.checked_add(k_total).ok_or_else(overflow)?;
-            let v_info = if let Some(v_rb) = v_row_bytes {
-                let v_base = at;
+            *at = at.checked_add(k_total).ok_or_else(overflow)?;
+            let v_info = if let Some(vf) = visit.v_format {
+                let v_rb = usize::try_from(vf.plane_position_bytes(visit.row_shape)?)
+                    .map_err(|_| overflow())?;
+                let v_base = *at;
                 let v_total = rows.checked_mul(v_rb).ok_or_else(overflow)?;
-                at = at.checked_add(v_total).ok_or_else(overflow)?;
+                *at = at.checked_add(v_total).ok_or_else(overflow)?;
                 Some((v_base, v_rb))
             } else {
                 None
@@ -690,49 +686,9 @@ pub(crate) fn entry_layout_framed_row_major(
                     });
                 }
                 Ok(runs)
-            })?;
-        } else {
-            let k_bytes = rows.checked_mul(k_row_bytes).ok_or_else(overflow)?;
-            if k_bytes > 0 {
-                layout.objects.push(vec![Run {
-                    slab: at,
-                    bytes: k_bytes,
-                }]);
-                layout.roles.push(ObjectRole::Pages);
-                at = at.checked_add(k_bytes).ok_or_else(overflow)?;
-            }
-            if let Some(v_rb) = v_row_bytes {
-                let v_bytes = rows.checked_mul(v_rb).ok_or_else(overflow)?;
-                if v_bytes > 0 {
-                    layout.objects.push(vec![Run {
-                        slab: at,
-                        bytes: v_bytes,
-                    }]);
-                    layout.roles.push(ObjectRole::Pages);
-                    at = at.checked_add(v_bytes).ok_or_else(overflow)?;
-                }
-            }
-            if let Some(idx) = visit.indexer {
-                let idx_bytes = idx.index_key_bytes(positions)?;
-                if idx_bytes > 0 {
-                    layout.objects.push(vec![Run {
-                        slab: at,
-                        bytes: idx_bytes,
-                    }]);
-                    layout.roles.push(ObjectRole::Pages);
-                    at = at.checked_add(idx_bytes).ok_or_else(overflow)?;
-                }
-            }
-        }
-    }
-    let expected = shape.bytes(positions)?;
-    if at != expected {
-        return Err(EngError::BadRequest(format!(
-            "framed row-major layout bytes ({at}) differ from canonical snapshot bytes ({expected})"
-        )));
-    }
-    layout.stripe_large_objects();
-    Ok(layout)
+            })
+        },
+    )
 }
 
 /// What names a shared-step load to an entry kept outside the process: the checkpoint, the
