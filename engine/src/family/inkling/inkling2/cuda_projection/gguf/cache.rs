@@ -393,22 +393,32 @@ impl GgufCuda {
         let slots = slot_counts(&plan.layout, cap as usize, plan.n_routed_experts);
         let profile = Switch::Profile.on();
         let mut cache = self.cache.borrow_mut();
+        let mut running_bytes = 0u64;
         for (&(layer, parts), n) in plan.layout.iter().zip(slots).filter(|(_, n)| *n > 0) {
             let free = self.context.memory_info()?.free as u64;
-            let fit = free.saturating_sub(headroom) / (parts[0] + parts[1]) as u64;
+            let slot_bytes = (parts[0] + parts[1]) as u64;
+            let fit = free.saturating_sub(headroom) / slot_bytes;
             // The driver may round an allocation above the GGUF payload size.
             // Keep only banks whose measured allocation respects the shared floor.
             for n_slots in (1..=n.min(fit as usize)).rev() {
-                let bank = LayerCache::new(
-                    &self.context,
-                    plan.n_routed_experts,
-                    plan.num_experts_per_tok,
-                    n_slots,
-                    parts,
-                    profile,
-                )?;
-                if self.context.memory_info()?.free as u64 >= headroom {
+                let candidate_bytes = (n_slots as u64).saturating_mul(slot_bytes);
+                let (bank, free_after) = {
+                    let resident = self.resident.borrow();
+                    let _transient = resident.scoped_transient(candidate_bytes);
+                    let bank = LayerCache::new(
+                        &self.context,
+                        plan.n_routed_experts,
+                        plan.num_experts_per_tok,
+                        n_slots,
+                        parts,
+                        profile,
+                    )?;
+                    (bank, self.context.memory_info()?.free as u64)
+                };
+                if free_after >= headroom {
+                    running_bytes = running_bytes.saturating_add(bank.arena.bytes() as u64);
                     cache.insert(layer, bank);
+                    self.resident.borrow_mut().set_cache_bytes(running_bytes);
                     break;
                 }
             }

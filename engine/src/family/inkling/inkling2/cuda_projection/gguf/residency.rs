@@ -222,6 +222,13 @@ impl ResidentExperts {
         }
     }
 
+    pub(super) fn scoped_transient(
+        &self,
+        bytes: u64,
+    ) -> Option<crate::family::mem::ExpertTransientPeakGuard<'_>> {
+        self.ledger.scoped_transient(bytes)
+    }
+
     fn sync_ledger(&self) {
         self.ledger
             .sync_device_staging(self.total_occupancy_summary(), self.cache_bytes, false);
