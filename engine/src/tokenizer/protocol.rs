@@ -817,10 +817,43 @@ impl ChatProtocol {
         template: &ChatTemplate,
         tokenizer: &Tokenizer,
     ) -> Result<(), EngError> {
-        let check = self.verification;
-        if !check.enabled {
+        if !self.verification.enabled {
             return Ok(());
         }
+        self.validate_required_tokens(tokenizer)?;
+
+        let probe = [PromptMessage {
+            role: Role::User,
+            content: Some("probe".to_string()),
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }];
+
+        match self.thinking {
+            ThinkingSchema::EffortOnly { efforts, .. } => {
+                self.validate_effort_only_probe(template, &probe, efforts)?;
+            }
+            ThinkingSchema::ModelControlled => {
+                self.validate_model_controlled_probe(template, &probe)?;
+            }
+            _ => {
+                self.validate_toggle_thinking_probe(template, &probe)?;
+            }
+        }
+
+        if self.history.allow_tools
+            && let Some(call_open) = self.calls.open_marker()
+        {
+            self.validate_tool_call_probe(template, call_open)?;
+        }
+
+        Ok(())
+    }
+
+    fn validate_required_tokens(self, tokenizer: &Tokenizer) -> Result<(), EngError> {
+        let check = self.verification;
         let label = self.name;
         for &token in check.required_tokens {
             let Some(id) = tokenizer.token_id(token) else {
@@ -834,175 +867,195 @@ impl ChatProtocol {
                 )));
             }
         }
+        Ok(())
+    }
 
-        let probe = [PromptMessage {
-            role: Role::User,
-            content: Some("probe".to_string()),
-            reasoning_content: None,
-            name: None,
-            tool_call_id: None,
-            tool_calls: Vec::new(),
-        }];
-
-        if let ThinkingSchema::EffortOnly { efforts, .. } = self.thinking {
-            let probes: Vec<ThinkingControl> = efforts
-                .iter()
-                .filter_map(|raw| ReasoningEffort::parse(raw))
-                .map(ThinkingControl::with_effort)
-                .take(2)
-                .collect();
-            let rendered: Vec<String> = probes
-                .iter()
-                .map(|&control| {
-                    template.render(&probe, &[], control).map_err(|error| {
-                        EngError::Checkpoint(format!(
-                            "{label} protocol chat template failed effort load probe: {}",
-                            error.describe()
-                        ))
-                    })
+    fn validate_effort_only_probe(
+        self,
+        template: &ChatTemplate,
+        probe: &[PromptMessage],
+        efforts: &[&str],
+    ) -> Result<(), EngError> {
+        let check = self.verification;
+        let label = self.name;
+        let probes: Vec<ThinkingControl> = efforts
+            .iter()
+            .filter_map(|raw| ReasoningEffort::parse(raw))
+            .map(ThinkingControl::with_effort)
+            .take(2)
+            .collect();
+        let rendered: Vec<String> = probes
+            .iter()
+            .map(|&control| {
+                template.render(probe, &[], control).map_err(|error| {
+                    EngError::Checkpoint(format!(
+                        "{label} protocol chat template failed effort load probe: {}",
+                        error.describe()
+                    ))
                 })
-                .collect::<Result<_, _>>()?;
-            if rendered.len() == 2 && rendered[0] == rendered[1] {
-                return Err(EngError::Checkpoint(format!(
-                    "{label} protocol chat template produced identical output for reasoning_effort {} and {}",
-                    efforts[0], efforts[1]
-                )));
-            }
-            let rendered_default = template
-                .render(&probe, &[], ThinkingControl::DEFAULT)
-                .map_err(|error| {
-                    EngError::Checkpoint(format!(
-                        "{label} protocol chat template failed default effort probe: {}",
-                        error.describe()
-                    ))
-                })?;
-            if let Some(suffix) = check.expected_generation_suffix
-                && !rendered_default.ends_with(suffix)
-            {
-                return Err(EngError::Checkpoint(format!(
-                    "{label} protocol chat template must end generation prompts with {suffix:?}"
-                )));
-            }
-        } else if matches!(self.thinking, ThinkingSchema::ModelControlled) {
-            let on = template
-                .render_load_probe(&probe, Some(true))
-                .map_err(|error| {
-                    EngError::Checkpoint(format!(
-                        "{label} protocol chat template failed load probe: {}",
-                        error.describe()
-                    ))
-                })?;
-            let off = template
-                .render_load_probe(&probe, Some(false))
-                .map_err(|error| {
-                    EngError::Checkpoint(format!(
-                        "{label} protocol chat template failed load probe: {}",
-                        error.describe()
-                    ))
-                })?;
-            if on != off {
-                return Err(EngError::Checkpoint(format!(
-                    "{label} protocol declares model-controlled thinking, but its template varies on enable_thinking"
-                )));
-            }
-            if let Some(suffix) = check.expected_generation_suffix
-                && !on.ends_with(suffix)
-            {
-                return Err(EngError::Checkpoint(format!(
-                    "{label} protocol chat template must end generation prompts with {suffix:?}"
-                )));
-            }
-        } else {
-            let on = template
-                .render(&probe, &[], ThinkingControl::ON)
-                .map_err(|error| {
-                    EngError::Checkpoint(format!(
-                        "{label} protocol chat template failed thinking-on load probe: {}",
-                        error.describe()
-                    ))
-                })?;
-            let off = template
-                .render(&probe, &[], ThinkingControl::OFF)
-                .map_err(|error| {
-                    EngError::Checkpoint(format!(
-                        "{label} protocol chat template failed thinking-off load probe: {}",
-                        error.describe()
-                    ))
-                })?;
-            if on == off {
-                return Err(EngError::Checkpoint(format!(
-                    "{label} protocol chat template produced identical output for thinking on and off"
-                )));
-            }
-            if let Some(open_suffix) = self.framing.open_suffix()
-                && check.thinking_on_marker == Some(open_suffix)
-            {
-                if !on.ends_with(open_suffix) || off.ends_with(open_suffix) {
-                    return Err(EngError::Checkpoint(format!(
-                        "{label} protocol chat template does not honor open suffix {open_suffix:?} under thinking toggle"
-                    )));
-                }
-            } else if let Some(on_marker) = check.thinking_on_marker {
-                if !on.contains(on_marker) {
-                    return Err(EngError::Checkpoint(format!(
-                        "{label} protocol chat template does not emit {on_marker:?} when thinking is on"
-                    )));
-                }
-                if check.thinking_off_marker.is_none() && off.contains(on_marker) {
-                    return Err(EngError::Checkpoint(format!(
-                        "{label} protocol chat template still emits {on_marker:?} when thinking is off"
-                    )));
-                }
-            }
-            if let Some(off_marker) = check.thinking_off_marker
-                && !off.contains(off_marker)
-            {
-                return Err(EngError::Checkpoint(format!(
-                    "{label} protocol chat template does not emit {off_marker:?} when thinking is off"
-                )));
-            }
+            })
+            .collect::<Result<_, _>>()?;
+        if rendered.len() == 2 && rendered[0] == rendered[1] {
+            return Err(EngError::Checkpoint(format!(
+                "{label} protocol chat template produced identical output for reasoning_effort {} and {}",
+                efforts[0], efforts[1]
+            )));
         }
-
-        if self.history.allow_tools
-            && let Some(call_open) = self.calls.open_marker()
+        let rendered_default = template
+            .render(probe, &[], ThinkingControl::DEFAULT)
+            .map_err(|error| {
+                EngError::Checkpoint(format!(
+                    "{label} protocol chat template failed default effort probe: {}",
+                    error.describe()
+                ))
+            })?;
+        if let Some(suffix) = check.expected_generation_suffix
+            && !rendered_default.ends_with(suffix)
         {
-            let tool_probe = [
-                PromptMessage {
-                    role: Role::User,
-                    content: Some("probe".to_string()),
-                    reasoning_content: None,
-                    name: None,
-                    tool_call_id: None,
-                    tool_calls: Vec::new(),
-                },
-                PromptMessage {
-                    role: Role::Assistant,
-                    content: None,
-                    reasoning_content: None,
-                    name: None,
-                    tool_call_id: None,
-                    tool_calls: vec![ToolCallSpec {
-                        id: "call_probe0".to_string(),
-                        name: "probe_fn".to_string(),
-                        arguments: "{}".to_string(),
-                    }],
-                },
-            ];
-            let rendered = template
-                .render_without_generation_prompt(&tool_probe, &[], ThinkingControl::DEFAULT)
-                .map_err(|error| {
-                    EngError::Checkpoint(format!(
-                        "{label} protocol chat template failed tool-call history probe: {}",
-                        error.describe()
-                    ))
-                })?;
-            if !rendered.contains(call_open) {
+            return Err(EngError::Checkpoint(format!(
+                "{label} protocol chat template must end generation prompts with {suffix:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_model_controlled_probe(
+        self,
+        template: &ChatTemplate,
+        probe: &[PromptMessage],
+    ) -> Result<(), EngError> {
+        let check = self.verification;
+        let label = self.name;
+        let on = template
+            .render_load_probe(probe, Some(true))
+            .map_err(|error| {
+                EngError::Checkpoint(format!(
+                    "{label} protocol chat template failed load probe: {}",
+                    error.describe()
+                ))
+            })?;
+        let off = template
+            .render_load_probe(probe, Some(false))
+            .map_err(|error| {
+                EngError::Checkpoint(format!(
+                    "{label} protocol chat template failed load probe: {}",
+                    error.describe()
+                ))
+            })?;
+        if on != off {
+            return Err(EngError::Checkpoint(format!(
+                "{label} protocol declares model-controlled thinking, but its template varies on enable_thinking"
+            )));
+        }
+        if let Some(suffix) = check.expected_generation_suffix
+            && !on.ends_with(suffix)
+        {
+            return Err(EngError::Checkpoint(format!(
+                "{label} protocol chat template must end generation prompts with {suffix:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_toggle_thinking_probe(
+        self,
+        template: &ChatTemplate,
+        probe: &[PromptMessage],
+    ) -> Result<(), EngError> {
+        let check = self.verification;
+        let label = self.name;
+        let on = template
+            .render(probe, &[], ThinkingControl::ON)
+            .map_err(|error| {
+                EngError::Checkpoint(format!(
+                    "{label} protocol chat template failed thinking-on load probe: {}",
+                    error.describe()
+                ))
+            })?;
+        let off = template
+            .render(probe, &[], ThinkingControl::OFF)
+            .map_err(|error| {
+                EngError::Checkpoint(format!(
+                    "{label} protocol chat template failed thinking-off load probe: {}",
+                    error.describe()
+                ))
+            })?;
+        if on == off {
+            return Err(EngError::Checkpoint(format!(
+                "{label} protocol chat template produced identical output for thinking on and off"
+            )));
+        }
+        if let Some(open_suffix) = self.framing.open_suffix()
+            && check.thinking_on_marker == Some(open_suffix)
+        {
+            if !on.ends_with(open_suffix) || off.ends_with(open_suffix) {
                 return Err(EngError::Checkpoint(format!(
-                    "{label} protocol chat template did not emit expected tool-call opener {call_open:?}"
+                    "{label} protocol chat template does not honor open suffix {open_suffix:?} under thinking toggle"
+                )));
+            }
+        } else if let Some(on_marker) = check.thinking_on_marker {
+            if !on.contains(on_marker) {
+                return Err(EngError::Checkpoint(format!(
+                    "{label} protocol chat template does not emit {on_marker:?} when thinking is on"
+                )));
+            }
+            if check.thinking_off_marker.is_none() && off.contains(on_marker) {
+                return Err(EngError::Checkpoint(format!(
+                    "{label} protocol chat template still emits {on_marker:?} when thinking is off"
                 )));
             }
         }
+        if let Some(off_marker) = check.thinking_off_marker
+            && !off.contains(off_marker)
+        {
+            return Err(EngError::Checkpoint(format!(
+                "{label} protocol chat template does not emit {off_marker:?} when thinking is off"
+            )));
+        }
+        Ok(())
+    }
 
+    fn validate_tool_call_probe(
+        self,
+        template: &ChatTemplate,
+        call_open: &str,
+    ) -> Result<(), EngError> {
+        let label = self.name;
+        let tool_probe = [
+            PromptMessage {
+                role: Role::User,
+                content: Some("probe".to_string()),
+                reasoning_content: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            },
+            PromptMessage {
+                role: Role::Assistant,
+                content: None,
+                reasoning_content: None,
+                name: None,
+                tool_call_id: None,
+                tool_calls: vec![ToolCallSpec {
+                    id: "call_probe0".to_string(),
+                    name: "probe_fn".to_string(),
+                    arguments: "{}".to_string(),
+                }],
+            },
+        ];
+        let rendered = template
+            .render_without_generation_prompt(&tool_probe, &[], ThinkingControl::DEFAULT)
+            .map_err(|error| {
+                EngError::Checkpoint(format!(
+                    "{label} protocol chat template failed tool-call history probe: {}",
+                    error.describe()
+                ))
+            })?;
+        if !rendered.contains(call_open) {
+            return Err(EngError::Checkpoint(format!(
+                "{label} protocol chat template did not emit expected tool-call opener {call_open:?}"
+            )));
+        }
         Ok(())
     }
 }
