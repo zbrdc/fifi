@@ -12,8 +12,6 @@ pub(crate) mod bank_tier;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) mod cold_staging;
 pub(crate) mod cross_pass_pin;
-pub(crate) mod dense_stream;
-pub(crate) mod doorbell;
 pub(crate) mod extent_read;
 pub(crate) mod host_tier;
 pub(crate) mod layer_adaptive;

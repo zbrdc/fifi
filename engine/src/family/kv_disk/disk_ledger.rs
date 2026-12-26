@@ -308,11 +308,6 @@ impl DiskLedger {
         Ok(ledger)
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn directory(&self) -> &Path {
-        &self.directory
-    }
-
     fn record_path(&self) -> PathBuf {
         ledger_record_path(&self.directory, self.pid, self.instance_id)
     }

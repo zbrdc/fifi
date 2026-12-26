@@ -84,13 +84,6 @@ pub(crate) fn inkling2_mini_metal_working_set_estimate_for(
     )
 }
 
-/// Estimates Inkling 2 Mini's resident Metal FP16 KV ring and scratch/decode bytes for
-/// [`check_metal_working_set_admission`].
-#[allow(dead_code)]
-pub(crate) fn inkling2_mini_metal_working_set_estimate(context_limit: u32) -> (usize, usize) {
-    inkling2_mini_metal_working_set_estimate_for(context_limit, InklingMetalKvFormat::F16)
-}
-
 /// Resolves the global-visit KV format for Inkling 2 Mini on Metal from
 /// `FIFI_METAL_INKLING_KV_FORMAT`:
 /// - Unset / empty / `f16` / `fp16`: FP16 global KV (default during qualification).

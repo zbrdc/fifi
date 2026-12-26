@@ -3,10 +3,9 @@
 use crate::EngError;
 use crate::family::inkling::inkling2_mini::metal_serve::{
     InklingMetalKvFormat, check_inkling2_mini_metal_backend_with,
-    inkling2_mini_metal_working_set_estimate, inkling2_mini_metal_working_set_estimate_for,
-    is_qualified_inkling2_mini_safetensors, resolve_inkling_metal_disk_tier_default,
-    resolve_inkling_metal_global_kv_format, resolve_inkling2_mini_metal_prefix_reuse,
-    resolve_inkling2_mini_metal_selection,
+    inkling2_mini_metal_working_set_estimate_for, is_qualified_inkling2_mini_safetensors,
+    resolve_inkling_metal_disk_tier_default, resolve_inkling_metal_global_kv_format,
+    resolve_inkling2_mini_metal_prefix_reuse, resolve_inkling2_mini_metal_selection,
 };
 use crate::family::step::metal_profile::MetalSelection;
 use crate::family::step::metal_serve::check_metal_working_set_admission;
@@ -285,8 +284,10 @@ fn inkling_metal_kv_format_selection_and_working_set_math() {
 #[test]
 fn inkling_metal_working_set_admission_on_m4_max() {
     // Verify Inkling KV ring sizing matches 40 local (capped at 1024) + 8 global F16 visits.
-    let (kv_4k, scratch) = inkling2_mini_metal_working_set_estimate(4_096);
-    let (kv_32k, _) = inkling2_mini_metal_working_set_estimate(32_768);
+    let (kv_4k, scratch) =
+        inkling2_mini_metal_working_set_estimate_for(4_096, InklingMetalKvFormat::F16);
+    let (kv_32k, _) =
+        inkling2_mini_metal_working_set_estimate_for(32_768, InklingMetalKvFormat::F16);
     assert_eq!(kv_4k, 288usize << 20);
     assert_eq!(kv_32k, 1_184usize << 20);
     assert_eq!(kv_32k - kv_4k, 896usize << 20);
@@ -314,7 +315,8 @@ fn inkling_metal_working_set_admission_on_m4_max() {
         m4_max_ws,
     )
     .expect("32K fits M4 Max");
-    let (kv_256k, _) = inkling2_mini_metal_working_set_estimate(262_144);
+    let (kv_256k, _) =
+        inkling2_mini_metal_working_set_estimate_for(262_144, InklingMetalKvFormat::F16);
     check_metal_working_set_admission(
         "inkling2_mini",
         shard_bytes,
@@ -325,7 +327,8 @@ fn inkling_metal_working_set_admission_on_m4_max() {
     )
     .expect("256K fits M4 Max");
 
-    let (kv_512k, _) = inkling2_mini_metal_working_set_estimate(524_288);
+    let (kv_512k, _) =
+        inkling2_mini_metal_working_set_estimate_for(524_288, InklingMetalKvFormat::F16);
     let err_512k = check_metal_working_set_admission(
         "inkling2_mini",
         shard_bytes,

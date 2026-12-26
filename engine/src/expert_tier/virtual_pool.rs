@@ -16,7 +16,6 @@
 use crate::EngError;
 use crate::env_switch::parse_tri_state_bool;
 use crate::expert_tier::{BlockBacking, LayerBlockTable};
-use crate::family::expert_bank::dense_stream::amortized_pass_cost;
 use crate::family::expert_group_plan::{
     ExpertGroupPlan, ExpertGroupScratch, GroupPlanConfig, ResidencyTier,
 };
@@ -267,6 +266,63 @@ pub struct CoalescedTransferCost {
 }
 
 /// Prices a coalesced cold-staging batch across `active_rows` tokens at `pcie_bw_gb_s` GB/s.
+/// Effective per-token transfer cost across concurrent sequences and verification windows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(not(test), allow(dead_code))]
+struct AmortizedPassCost {
+    streamed_bytes: u64,
+    bw_gb_s: f64,
+    active_rows: usize,
+    verify_rows: usize,
+    effective_rows: usize,
+    pass_ms: f64,
+    bytes_per_token: f64,
+    ms_per_token: f64,
+    tokens_per_second: f64,
+}
+
+fn amortized_pass_cost(
+    streamed_bytes: u64,
+    bw_gb_s: f64,
+    active_rows: usize,
+    verify_rows: usize,
+) -> Result<AmortizedPassCost, EngError> {
+    if !bw_gb_s.is_finite() || bw_gb_s <= 0.0 {
+        return Err(EngError::BadRequest(format!(
+            "dense layer stream: bandwidth {bw_gb_s} GB/s must be finite and positive"
+        )));
+    }
+    if active_rows == 0 || verify_rows == 0 {
+        return Err(EngError::BadRequest(format!(
+            "dense layer stream: active_rows ({active_rows}) and verify_rows ({verify_rows}) must be positive"
+        )));
+    }
+    let effective_rows = active_rows.checked_mul(verify_rows).ok_or_else(|| {
+        EngError::BadRequest("dense layer stream: active_rows * verify_rows overflows usize".into())
+    })?;
+    let pass_seconds = streamed_bytes as f64 / (bw_gb_s * 1e9);
+    let pass_ms = pass_seconds * 1e3;
+    let denom = effective_rows as f64;
+    let bytes_per_token = streamed_bytes as f64 / denom;
+    let ms_per_token = pass_ms / denom;
+    let tokens_per_second = if pass_seconds > 0.0 {
+        denom / pass_seconds
+    } else {
+        f64::INFINITY
+    };
+    Ok(AmortizedPassCost {
+        streamed_bytes,
+        bw_gb_s,
+        active_rows,
+        verify_rows,
+        effective_rows,
+        pass_ms,
+        bytes_per_token,
+        ms_per_token,
+        tokens_per_second,
+    })
+}
+
 pub fn estimate_coalesced_transfer_cost(
     stats: CoalescedBatchStats,
     expert_bytes: u64,
@@ -685,5 +741,25 @@ mod tests {
         assert!(!parse_raw_stage_pool(None).unwrap());
         assert!(parse_raw_stage_pool(Some("true")).unwrap());
         assert!(parse_raw_stage_pool_override(Some("bogus")).is_err());
+    }
+
+    #[test]
+    fn amortized_pass_cost_scales_with_active_sequences_and_verify_windows() {
+        let solo = amortized_pass_cost(30_000_000_000, 30.0, 1, 1).unwrap();
+        assert_eq!(solo.effective_rows, 1);
+        assert!((solo.pass_ms - 1_000.0).abs() < 1e-6);
+        assert!((solo.ms_per_token - 1_000.0).abs() < 1e-6);
+        assert!((solo.tokens_per_second - 1.0).abs() < 1e-6);
+
+        let batched = amortized_pass_cost(30_000_000_000, 30.0, 4, 4).unwrap();
+        assert_eq!(batched.effective_rows, 16);
+        assert!((batched.bytes_per_token - 30_000_000_000.0 / 16.0).abs() < 1e-3);
+        assert!((batched.ms_per_token - 62.5).abs() < 1e-6);
+        assert!((batched.tokens_per_second - 16.0).abs() < 1e-6);
+
+        assert!(amortized_pass_cost(1_000, 0.0, 1, 1).is_err());
+        assert!(amortized_pass_cost(1_000, f64::NAN, 1, 1).is_err());
+        assert!(amortized_pass_cost(1_000, 10.0, 0, 1).is_err());
+        assert!(amortized_pass_cost(1_000, 10.0, 1, 0).is_err());
     }
 }

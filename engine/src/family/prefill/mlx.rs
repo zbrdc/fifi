@@ -196,9 +196,6 @@ pub(crate) struct RowBudgetChunkPlanner {
     max_rows: usize,
 }
 
-#[allow(dead_code)]
-pub(crate) type FlintChunkPlanner = RowBudgetChunkPlanner;
-
 #[allow(
     dead_code,
     reason = "wired by the per-chunk forward_piece loop; host builds run its unit tests"
