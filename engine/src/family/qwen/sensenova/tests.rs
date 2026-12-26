@@ -1,7 +1,7 @@
 //! SenseNova Loop family tests: plan mapping, step math against
 //! hand-computed values, and an env-gated open of the real checkpoint.
 
-use super::serve::LoopStep;
+use super::serve::HostLoopStep;
 use super::step::{
     AttnView, DeltaView, LoopState, RouterView, apply_yarn, attn_step, delta_step, merge, mhc_route,
 };
@@ -465,7 +465,7 @@ fn generates_from_the_real_prompt() {
         ],
     );
     let mut executor = SerialDecode::new(
-        LoopStep::open(file).unwrap(),
+        HostLoopStep::open(file).unwrap(),
         bundle.eos_token_ids().to_vec(),
         bundle.vocab_size() as usize,
         4096,

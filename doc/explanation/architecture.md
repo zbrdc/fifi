@@ -112,7 +112,7 @@ Table 5. Direct production `ExecutorOps` implementors. The `fake` family replays
 | `qwen` | `QwenResidentStep`, `CardSession` | `engine/src/family/qwen/qwen36/cuda/executor.rs:99`, `engine/src/family/qwen/qwen36/cuda/card_session.rs:830` |
 | `qwen` | `FlashStep`, `FlashStepper` | `engine/src/family/qwen/flash_next/resident/executor.rs:183`, `engine/src/family/qwen/flash_next/cuda/executor.rs:96` |
 | `qwen` | `TokenDriver<D, F>`, `ChunkDriver<D, F>` | `engine/src/family/qwen/flash_next/cuda/driver.rs:890`, `engine/src/family/qwen/flash_next/cuda/driver/chunk.rs:694` |
-| `qwen` | `LoopStep` | `engine/src/family/qwen/sensenova/serve.rs:195` |
+| `qwen` | `HostLoopStep` | `engine/src/family/qwen/sensenova/serve.rs:199` |
 | `nemotron` | `Step` | `engine/src/family/nemotron/nemotron_h_moe/step.rs:735` |
 | `nemotron` | `StackScoreStep<S>` | `engine/src/family/nemotron/nemotron35/stack_score.rs:13` |
 | `nemochonk` | `Step`, `ServeStep` | `engine/src/family/nemochonk/step.rs:504`, `engine/src/family/nemochonk/step.rs:674` |

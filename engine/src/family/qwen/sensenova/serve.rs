@@ -116,13 +116,17 @@ pub(crate) fn start_engine(
         }
     } else {
         let limit = bounded_context("sensenova", requested_context, trained.min(CONTEXT_LIMIT))?;
-        let (engine, limit) = spawn_planned_engine::<SerialDecode<LoopStep>, _>(
+        let (engine, limit) = spawn_planned_engine::<SerialDecode<HostLoopStep>, _>(
             PREFILL_PIECE,
             ready_note,
             "sensenova",
             move |_, announce| {
-                let exec =
-                    SerialDecode::new(LoopStep::open(&file)?, eos, sampler_vocab, limit as usize);
+                let exec = SerialDecode::new(
+                    HostLoopStep::open(&file)?,
+                    eos,
+                    sampler_vocab,
+                    limit as usize,
+                );
                 announce(limit);
                 Ok((exec, DecodeSession::default()))
             },
@@ -137,14 +141,14 @@ pub(crate) fn start_engine(
     Ok((started, cuda, kv_disk))
 }
 
-pub(super) struct LoopStep {
+pub(super) struct HostLoopStep {
     weights: LoopWeights,
     projector: GgufProjector,
     state: LoopState,
     pos: u32,
 }
 
-impl LoopStep {
+impl HostLoopStep {
     pub(super) fn open(file: &Path) -> Result<Self, EngError> {
         // Check each used matrix and vector in its host role, including BF16 matrices;
         // the GGUF reader's default admission list is for native CUDA kernels.
@@ -172,7 +176,7 @@ impl LoopStep {
     }
 }
 
-impl TokenStepper for LoopStep {
+impl TokenStepper for HostLoopStep {
     const OPERATION: &'static str = "sensenova_logits";
 
     fn feed(&mut self, token: u32) -> Result<(), EngError> {
