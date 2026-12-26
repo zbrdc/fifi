@@ -3678,9 +3678,7 @@ impl MoeEvictController {
         } else {
             self.remaining_evicted_costs(&candidates, &to_restore)
         };
-        let migrations: Vec<ExpertMigration> =
-            to_restore.into_iter().map(|(m, _, _, _)| m).collect();
-        let reason = if migrations.is_empty() {
+        let reason = if to_restore.is_empty() {
             EvictPlanReason::NoPressure
         } else if used_prefill_override {
             EvictPlanReason::PrefillRestore
@@ -3691,7 +3689,7 @@ impl MoeEvictController {
             reason,
             epoch,
             to_evict: Vec::new(),
-            to_restore: migrations,
+            to_restore,
             gross_evict_bytes: 0,
             restore_bytes,
             resulting_net_reclaimed_bytes: self.net_reclaimed_for(next_gross),
@@ -3752,9 +3750,8 @@ impl MoeEvictController {
         candidates: &[RestoreCandidate],
         demand: MemoryPressureDemand,
         cur_pre_bytes: u64,
-    ) -> (Vec<RestorePick>, u64, bool) {
-        let e = self.geom.experts_per_layer;
-        let mut to_restore: Vec<RestorePick> = Vec::new();
+    ) -> (Vec<ExpertMigration>, u64, bool) {
+        let mut to_restore = Vec::new();
         let mut remaining_slack = demand.slack_bytes;
         let mut restore_bytes = 0u64;
         let mut running_pre_bytes = cur_pre_bytes;
@@ -3780,17 +3777,12 @@ impl MoeEvictController {
             remaining_slack = remaining_slack.saturating_sub(*bytes);
             restore_bytes = restore_bytes.saturating_add(*bytes);
             running_pre_bytes = running_pre_bytes.saturating_sub(*p);
-            to_restore.push((
-                ExpertMigration {
-                    layer: *layer,
-                    expert: *expert,
-                    bytes: *bytes,
-                    marginal_decode_us_per_tok_x1000: (*d * 1_000.0).round() as u64,
-                },
-                *layer * e + *expert,
-                *d,
-                *p,
-            ));
+            to_restore.push(ExpertMigration {
+                layer: *layer,
+                expert: *expert,
+                bytes: *bytes,
+                marginal_decode_us_per_tok_x1000: (*d * 1_000.0).round() as u64,
+            });
         }
         (to_restore, restore_bytes, used_prefill_override)
     }
@@ -3798,39 +3790,34 @@ impl MoeEvictController {
     fn enforce_restore_reserve_floor(
         &self,
         candidates: &[(usize, usize, u64, f64, u64, bool)],
-        to_restore: &mut Vec<(ExpertMigration, usize, f64, u64)>,
+        to_restore: &mut Vec<ExpertMigration>,
         mut restore_bytes: u64,
         slack_bytes: u64,
     ) -> (u64, u64) {
         let e = self.geom.experts_per_layer;
         if slack_bytes >= self.gross_evicted_bytes {
             let mut chosen = vec![false; self.evicted.len()];
-            for (_, flat, _, _) in to_restore.iter() {
-                chosen[*flat] = true;
+            for m in to_restore.iter() {
+                chosen[m.layer * e + m.expert] = true;
             }
-            for (layer, expert, bytes, d, p, _) in candidates {
+            for (layer, expert, bytes, d, _, _) in candidates {
                 let flat = *layer * e + *expert;
                 if !chosen[flat] {
                     chosen[flat] = true;
                     restore_bytes = restore_bytes.saturating_add(*bytes);
-                    to_restore.push((
-                        ExpertMigration {
-                            layer: *layer,
-                            expert: *expert,
-                            bytes: *bytes,
-                            marginal_decode_us_per_tok_x1000: (*d * 1_000.0).round() as u64,
-                        },
-                        flat,
-                        *d,
-                        *p,
-                    ));
+                    to_restore.push(ExpertMigration {
+                        layer: *layer,
+                        expert: *expert,
+                        bytes: *bytes,
+                        marginal_decode_us_per_tok_x1000: (*d * 1_000.0).round() as u64,
+                    });
                 }
             }
             return (restore_bytes, 0);
         }
         let mut next_gross = self.gross_evicted_bytes.saturating_sub(restore_bytes);
         while next_gross > 0 && next_gross <= self.cfg.staging_reserve_bytes {
-            let Some((popped, _, _, _)) = to_restore.pop() else {
+            let Some(popped) = to_restore.pop() else {
                 break;
             };
             restore_bytes = restore_bytes.saturating_sub(popped.bytes);
@@ -3842,12 +3829,12 @@ impl MoeEvictController {
     fn remaining_evicted_costs(
         &self,
         candidates: &[(usize, usize, u64, f64, u64, bool)],
-        to_restore: &[(ExpertMigration, usize, f64, u64)],
+        to_restore: &[ExpertMigration],
     ) -> (f64, u64) {
         let experts_per_layer = self.geom.experts_per_layer;
         let mut restoring = vec![false; self.evicted.len()];
-        for (_, flat, _, _) in to_restore {
-            restoring[*flat] = true;
+        for m in to_restore {
+            restoring[m.layer * experts_per_layer + m.expert] = true;
         }
         let mut dec_sum = 0.0f64;
         let mut pre_sum = 0u64;
