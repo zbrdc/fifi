@@ -78,61 +78,11 @@ impl TekkenTokenizer {
         if declared != default_vocab {
             return Err(bad("Tekken num_vocab_tokens and default_vocab_size differ"));
         }
-        let rows = array(root.get("vocab"), "vocab")?;
-        let mut vocab: Vec<Option<Vec<u8>>> = vec![None; rows.len()];
-        let mut ranks: HashMap<Vec<u8>, u32> = HashMap::new();
-        for row in rows {
-            let row = object(Some(row), "vocab entry")?;
-            let rank = usize::try_from(integer(row.get("rank"), "vocab.rank")?)
-                .map_err(|_| bad("vocab rank exceeds host limits"))?;
-            let rank_id = u32::try_from(rank).map_err(|_| bad("vocab rank exceeds u32"))?;
-            let encoded = string(row.get("token_bytes"), "vocab.token_bytes")?;
-            let bytes = BASE64
-                .decode(encoded)
-                .map_err(|e| bad(format!("vocab rank {rank} base64: {e}")))?;
-            if bytes.is_empty() || rank >= rows.len() || vocab[rank].is_some() {
-                return Err(bad(format!("invalid or duplicate vocab rank {rank}")));
-            }
-            if ranks.insert(bytes.clone(), rank_id).is_some() {
-                return Err(bad(format!("duplicate vocab byte string at rank {rank}")));
-            }
-            vocab[rank] = Some(bytes);
-        }
-        let vocab = vocab
-            .into_iter()
-            .enumerate()
-            .map(|(rank, value)| value.ok_or_else(|| bad(format!("vocab rank {rank} is missing"))))
-            .collect::<Result<Vec<_>, _>>()?;
-        let special_rows = array(root.get("special_tokens"), "special_tokens")?;
-        let mut special = BTreeMap::new();
-        let mut special_by_id = BTreeMap::new();
-        let mut special_ranks = BTreeSet::new();
-        for row in special_rows {
-            let row = object(Some(row), "special token entry")?;
-            let rank = integer(row.get("rank"), "special_tokens.rank")?;
-            let text = string(row.get("token_str"), "special_tokens.token_str")?.to_owned();
-            if text.is_empty() || !special_ranks.insert(rank) || special.contains_key(&text) {
-                return Err(bad(format!(
-                    "duplicate or empty special token at rank {rank}"
-                )));
-            }
-            let id = u32::try_from(rank).map_err(|_| bad("special token ID exceeds u32"))?;
-            if u64::from(id) >= declared || special_by_id.insert(id, text.clone()).is_some() {
-                return Err(bad(format!("special token ID collision at rank {rank}")));
-            }
-            special.insert(text, id);
-        }
-        if special_ranks
-            .iter()
-            .copied()
-            .ne(0..u64::try_from(special_rows.len())
-                .map_err(|_| bad("special vocabulary exceeds u64"))?)
-        {
-            return Err(bad("special token ranks are not contiguous from zero"));
-        }
-        let regular_count =
-            u64::try_from(vocab.len()).map_err(|_| bad("Tekken regular vocabulary exceeds u64"))?;
-        let special_count = u64::try_from(special_rows.len())
+        let vocab = parse_tekken_vocab(&root)?;
+        let special = parse_tekken_special_tokens(&root, declared)?;
+        let regular_count = u64::try_from(vocab.tokens.len())
+            .map_err(|_| bad("Tekken regular vocabulary exceeds u64"))?;
+        let special_count = u64::try_from(special.raw_count)
             .map_err(|_| bad("Tekken special vocabulary exceeds u64"))?;
         if regular_count.checked_add(special_count) != Some(declared)
             || special_count != default_special
@@ -149,26 +99,14 @@ impl TekkenTokenizer {
         let token_count =
             usize::try_from(declared).map_err(|_| bad("Tekken vocabulary exceeds host limits"))?;
         let mut expected_tokens = vec![String::new(); token_count];
-        for (id, text) in &special_by_id {
+        for (id, text) in &special.by_id {
             expected_tokens[*id as usize] = text.clone();
         }
-        let builder = object(root.get("model_settings_builder"), "model_settings_builder")?;
-        let reasoning = object(builder.get("reasoning_effort"), "reasoning_effort")?;
-        let reasoning_default =
-            string(reasoning.get("default"), "reasoning_effort.default")?.to_owned();
-        let values = array(reasoning.get("values"), "reasoning_effort.values")?;
-        let reasoning_values = values
-            .iter()
-            .map(|v| string(Some(v), "reasoning effort value").map(str::to_owned))
-            .collect::<Result<BTreeSet<_>, _>>()?;
-        if !reasoning_values.contains(&reasoning_default) {
-            return Err(bad(
-                "default reasoning effort is not in its declared values",
-            ));
-        }
-        if vocab.len() < 256
+        let (reasoning_default, reasoning_values) = parse_tekken_reasoning(&root)?;
+        if vocab.tokens.len() < 256
             || !(0..256).all(|byte| {
                 vocab
+                    .tokens
                     .get(byte)
                     .is_some_and(|token| token.as_slice() == [byte as u8])
             })
@@ -177,117 +115,26 @@ impl TekkenTokenizer {
                 "Tekken regular vocabulary must start with the 256 single-byte tokens",
             ));
         }
-        let table = byte_to_unicode();
-        let mut vocab_json = serde_json::Map::with_capacity(vocab.len() + special_by_id.len());
-        for (id, text) in &special_by_id {
-            if vocab_json.insert(text.clone(), Value::from(*id)).is_some() {
-                return Err(bad(format!("duplicate tokenizer vocabulary key {text:?}")));
-            }
-        }
-        for (rank, token) in vocab.iter().enumerate() {
-            let key = byte_level_string(token, &table);
-            let id = special_count_u32
-                .checked_add(u32::try_from(rank).map_err(|_| bad("regular token ID exceeds u32"))?)
-                .ok_or_else(|| bad("regular token ID overflows u32"))?;
-            expected_tokens[special_count_u32 as usize + rank] = key.clone();
-            if vocab_json.insert(key, Value::from(id)).is_some() {
-                return Err(bad(format!(
-                    "duplicate tokenizer vocabulary key at rank {rank}"
-                )));
-            }
-        }
-        let merges = build_merges(&vocab, &ranks, &table)?;
-        let expected_merges = merges.clone();
-        let added: Vec<Value> = special_by_id
-            .iter()
-            .map(|(id, text)| {
-                serde_json::json!({
-                    "id": id,
-                    "content": text,
-                    "single_word": false,
-                    "lstrip": false,
-                    "rstrip": false,
-                    "normalized": false,
-                    "special": true,
-                })
-            })
-            .collect();
-        let byte_level = serde_json::json!({
-            "type": "ByteLevel",
-            "add_prefix_space": false,
-            "trim_offsets": false,
-            "use_regex": false,
-        });
-        let tokenizer = serde_json::json!({
-            "version": "1.0",
-            "truncation": null,
-            "padding": null,
-            "added_tokens": added,
-            "normalizer": null,
-            "pre_tokenizer": {
-                "type": "Sequence",
-                "pretokenizers": [
-                    {
-                        "type": "Split",
-                        "pattern": {"Regex": pattern},
-                        "behavior": "Isolated",
-                        "invert": false,
-                    },
-                    byte_level.clone(),
-                ],
-            },
-            "post_processor": null,
-            "decoder": byte_level,
-            "model": {
-                "type": "BPE",
-                "dropout": null,
-                "unk_token": null,
-                "continuing_subword_prefix": null,
-                "end_of_word_suffix": null,
-                "fuse_unk": false,
-                "byte_fallback": false,
-                "ignore_merges": true,
-                "vocab": Value::Object(vocab_json),
-                "merges": merges,
-            },
-        });
-        let tokenizer_json = serialize(&tokenizer)?;
-        let mut config = serde_json::Map::new();
-        config.insert("add_bos_token".into(), Value::Bool(false));
-        for (key, text) in [
-            ("eos_token", "</s>"),
-            ("bos_token", "<s>"),
-            ("unk_token", "<unk>"),
-            ("pad_token", "<pad>"),
-        ] {
-            if let Some(id) = special.get(text) {
-                config.insert(key.into(), Value::String(text.to_owned()));
-                let _ = id;
-            }
-        }
-        if !config.contains_key("eos_token") {
-            return Err(bad("Tekken special tokens lack the eos token </s>"));
-        }
-        let tokenizer_config_json = serialize(&Value::Object(config))?;
-        let eos_id = *special
-            .get("</s>")
-            .ok_or_else(|| bad("Tekken special tokens lack the eos token </s>"))?;
-        let generation_config_json = serialize(&serde_json::json!({
-            "eos_token_id": [eos_id],
-        }))?;
+        let artifacts = build_tekken_hf_artifacts(
+            &pattern,
+            &vocab,
+            &special,
+            special_count_u32,
+            &mut expected_tokens,
+        )?;
         Ok(Self {
             pattern,
             vocab_size: u32::try_from(declared)
                 .map_err(|_| bad("Tekken vocabulary exceeds u32"))?,
             special_count: special_count_u32,
-            special,
+            special: special.by_text,
             expected_tokens,
-            expected_merges,
+            expected_merges: artifacts.expected_merges,
             reasoning_default,
             reasoning_values,
-            tokenizer_json,
-            tokenizer_config_json,
-            generation_config_json,
+            tokenizer_json: artifacts.tokenizer_json,
+            tokenizer_config_json: artifacts.tokenizer_config_json,
+            generation_config_json: artifacts.generation_config_json,
         })
     }
 
@@ -549,6 +396,224 @@ pub(crate) fn bundle_from_tekken_for_gguf(
         notes,
         protocol,
     )
+}
+
+struct TekkenVocab {
+    tokens: Vec<Vec<u8>>,
+    ranks: HashMap<Vec<u8>, u32>,
+}
+
+struct TekkenSpecialTokens {
+    by_text: BTreeMap<String, u32>,
+    by_id: BTreeMap<u32, String>,
+    raw_count: usize,
+}
+
+struct TekkenHfArtifacts {
+    expected_merges: Vec<String>,
+    tokenizer_json: Vec<u8>,
+    tokenizer_config_json: Vec<u8>,
+    generation_config_json: Vec<u8>,
+}
+
+fn parse_tekken_vocab(root: &Value) -> Result<TekkenVocab, EngError> {
+    let rows = array(root.get("vocab"), "vocab")?;
+    let mut vocab: Vec<Option<Vec<u8>>> = vec![None; rows.len()];
+    let mut ranks: HashMap<Vec<u8>, u32> = HashMap::new();
+    for row in rows {
+        let row = object(Some(row), "vocab entry")?;
+        let rank = usize::try_from(integer(row.get("rank"), "vocab.rank")?)
+            .map_err(|_| bad("vocab rank exceeds host limits"))?;
+        let rank_id = u32::try_from(rank).map_err(|_| bad("vocab rank exceeds u32"))?;
+        let encoded = string(row.get("token_bytes"), "vocab.token_bytes")?;
+        let bytes = BASE64
+            .decode(encoded)
+            .map_err(|e| bad(format!("vocab rank {rank} base64: {e}")))?;
+        if bytes.is_empty() || rank >= rows.len() || vocab[rank].is_some() {
+            return Err(bad(format!("invalid or duplicate vocab rank {rank}")));
+        }
+        if ranks.insert(bytes.clone(), rank_id).is_some() {
+            return Err(bad(format!("duplicate vocab byte string at rank {rank}")));
+        }
+        vocab[rank] = Some(bytes);
+    }
+    let tokens = vocab
+        .into_iter()
+        .enumerate()
+        .map(|(rank, value)| value.ok_or_else(|| bad(format!("vocab rank {rank} is missing"))))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(TekkenVocab { tokens, ranks })
+}
+
+fn parse_tekken_special_tokens(
+    root: &Value,
+    declared: u64,
+) -> Result<TekkenSpecialTokens, EngError> {
+    let special_rows = array(root.get("special_tokens"), "special_tokens")?;
+    let mut by_text = BTreeMap::new();
+    let mut by_id = BTreeMap::new();
+    let mut special_ranks = BTreeSet::new();
+    for row in special_rows {
+        let row = object(Some(row), "special token entry")?;
+        let rank = integer(row.get("rank"), "special_tokens.rank")?;
+        let text = string(row.get("token_str"), "special_tokens.token_str")?.to_owned();
+        if text.is_empty() || !special_ranks.insert(rank) || by_text.contains_key(&text) {
+            return Err(bad(format!(
+                "duplicate or empty special token at rank {rank}"
+            )));
+        }
+        let id = u32::try_from(rank).map_err(|_| bad("special token ID exceeds u32"))?;
+        if u64::from(id) >= declared || by_id.insert(id, text.clone()).is_some() {
+            return Err(bad(format!("special token ID collision at rank {rank}")));
+        }
+        by_text.insert(text, id);
+    }
+    if special_ranks
+        .iter()
+        .copied()
+        .ne(0..u64::try_from(special_rows.len())
+            .map_err(|_| bad("special vocabulary exceeds u64"))?)
+    {
+        return Err(bad("special token ranks are not contiguous from zero"));
+    }
+    Ok(TekkenSpecialTokens {
+        by_text,
+        by_id,
+        raw_count: special_rows.len(),
+    })
+}
+
+fn parse_tekken_reasoning(root: &Value) -> Result<(String, BTreeSet<String>), EngError> {
+    let builder = object(root.get("model_settings_builder"), "model_settings_builder")?;
+    let reasoning = object(builder.get("reasoning_effort"), "reasoning_effort")?;
+    let reasoning_default =
+        string(reasoning.get("default"), "reasoning_effort.default")?.to_owned();
+    let values = array(reasoning.get("values"), "reasoning_effort.values")?;
+    let reasoning_values = values
+        .iter()
+        .map(|v| string(Some(v), "reasoning effort value").map(str::to_owned))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    if !reasoning_values.contains(&reasoning_default) {
+        return Err(bad(
+            "default reasoning effort is not in its declared values",
+        ));
+    }
+    Ok((reasoning_default, reasoning_values))
+}
+
+fn build_tekken_hf_artifacts(
+    pattern: &str,
+    vocab: &TekkenVocab,
+    special: &TekkenSpecialTokens,
+    special_count_u32: u32,
+    expected_tokens: &mut [String],
+) -> Result<TekkenHfArtifacts, EngError> {
+    let table = byte_to_unicode();
+    let mut vocab_json = serde_json::Map::with_capacity(vocab.tokens.len() + special.by_id.len());
+    for (id, text) in &special.by_id {
+        if vocab_json.insert(text.clone(), Value::from(*id)).is_some() {
+            return Err(bad(format!("duplicate tokenizer vocabulary key {text:?}")));
+        }
+    }
+    for (rank, token) in vocab.tokens.iter().enumerate() {
+        let key = byte_level_string(token, &table);
+        let id = special_count_u32
+            .checked_add(u32::try_from(rank).map_err(|_| bad("regular token ID exceeds u32"))?)
+            .ok_or_else(|| bad("regular token ID overflows u32"))?;
+        expected_tokens[special_count_u32 as usize + rank] = key.clone();
+        if vocab_json.insert(key, Value::from(id)).is_some() {
+            return Err(bad(format!(
+                "duplicate tokenizer vocabulary key at rank {rank}"
+            )));
+        }
+    }
+    let merges = build_merges(&vocab.tokens, &vocab.ranks, &table)?;
+    let expected_merges = merges.clone();
+    let added: Vec<Value> = special
+        .by_id
+        .iter()
+        .map(|(id, text)| {
+            serde_json::json!({
+                "id": id,
+                "content": text,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true,
+            })
+        })
+        .collect();
+    let byte_level = serde_json::json!({
+        "type": "ByteLevel",
+        "add_prefix_space": false,
+        "trim_offsets": false,
+        "use_regex": false,
+    });
+    let tokenizer = serde_json::json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added,
+        "normalizer": null,
+        "pre_tokenizer": {
+            "type": "Sequence",
+            "pretokenizers": [
+                {
+                    "type": "Split",
+                    "pattern": {"Regex": pattern},
+                    "behavior": "Isolated",
+                    "invert": false,
+                },
+                byte_level.clone(),
+            ],
+        },
+        "post_processor": null,
+        "decoder": byte_level,
+        "model": {
+            "type": "BPE",
+            "dropout": null,
+            "unk_token": null,
+            "continuing_subword_prefix": null,
+            "end_of_word_suffix": null,
+            "fuse_unk": false,
+            "byte_fallback": false,
+            "ignore_merges": true,
+            "vocab": Value::Object(vocab_json),
+            "merges": merges,
+        },
+    });
+    let tokenizer_json = serialize(&tokenizer)?;
+    let mut config = serde_json::Map::new();
+    config.insert("add_bos_token".into(), Value::Bool(false));
+    for (key, text) in [
+        ("eos_token", "</s>"),
+        ("bos_token", "<s>"),
+        ("unk_token", "<unk>"),
+        ("pad_token", "<pad>"),
+    ] {
+        if let Some(id) = special.by_text.get(text) {
+            config.insert(key.into(), Value::String(text.to_owned()));
+            let _ = id;
+        }
+    }
+    if !config.contains_key("eos_token") {
+        return Err(bad("Tekken special tokens lack the eos token </s>"));
+    }
+    let tokenizer_config_json = serialize(&Value::Object(config))?;
+    let eos_id = *special
+        .by_text
+        .get("</s>")
+        .ok_or_else(|| bad("Tekken special tokens lack the eos token </s>"))?;
+    let generation_config_json = serialize(&serde_json::json!({
+        "eos_token_id": [eos_id],
+    }))?;
+    Ok(TekkenHfArtifacts {
+        expected_merges,
+        tokenizer_json,
+        tokenizer_config_json,
+        generation_config_json,
+    })
 }
 
 fn bad(message: impl Into<String>) -> EngError {
