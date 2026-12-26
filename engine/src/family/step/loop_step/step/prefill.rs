@@ -513,11 +513,7 @@ impl LoopStep<'_> {
         mut trace: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<(), EngError> {
         self.trace_active.set(trace.is_some());
-        let trunk_eligible = trace.is_none()
-            && self.ngram.is_none()
-            && self.decode_pos_override.get().is_some()
-            && self.moe_heat_disables_graph()
-            && super::step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), p0);
+        let trunk_eligible = trace.is_none() && self.decode_trunk_graph.get();
         let res = if trunk_eligible && m == 1 {
             let key = u64::from(self.decode_bucket_for(p0) as u32);
             crate::family::step::replay::TrunkGraphSet::run_or_eager(

@@ -331,9 +331,8 @@ impl<T: Copy> Replay<T> {
             .map(|(left, _)| left)
     }
 
-    /// Runs one step on `stream` with caller-owned `holds`, invoking `on_retry` before retrying
-    /// after a graph capture refusal and returning `(left, replayed)` so callers can distinguish
-    /// a freshly launched graph replay (`body` skipped) from cold/captured/refused execution.
+    /// Runs one step on `stream` with `holds`. Calls `on_retry` after a capture refusal.
+    /// Returns `(left, replayed)` (`true` skips `body`).
     pub(crate) fn run_with_holds_hooked(
         &mut self,
         ctx: &CudaContext,
@@ -390,7 +389,7 @@ impl<T: Copy> Replay<T> {
             }
             State::Refused => {
                 self.state = State::Refused;
-                Ok((body()?, false))
+                Ok((body(state)?, false))
             }
         }
     }
@@ -479,20 +478,10 @@ impl LayerReplays {
     }
 }
 
-/// Shared per-layer CUDA Graph replay cache for single-token walks across shared model families
-/// (`LoopStep`, `Raon1Device`, `Inkling2`), capturing dense visits whole and MoE visits in static
-/// pre/post phases while leaving dynamic routed-MoE dispatch eager when `moe_heat_disables_graph`.
-///
-/// Keyed by caller-defined state (such as decode bucket) so position-bucketed attention grids
-/// never replay against stale kernels, and disarms all layers if capture is refused.
+/// Per-layer CUDA Graph replay cache for single-token walks (`LoopStep`, `Raon1Device`, `Inkling2`).
+/// Captures dense visits whole and MoE visits in static pre/post phases. Keeps routed-MoE dispatch eager.
+/// Keys entries by caller state and disarms every layer on capture refusal.
 #[cfg(feature = "native-cuda")]
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "consumed by LoopStep, Raon1Device, and Inkling2 trunk-graph wiring"
-    )
-)]
 #[derive(Default)]
 pub(crate) struct TrunkGraphSet {
     armed: bool,
@@ -505,7 +494,7 @@ pub(crate) struct TrunkGraphSet {
 impl TrunkGraphSet {
     pub(crate) const ENV_SWITCH: &'static str = "FIFI_STEP_TRUNK_GRAPH";
 
-    /// Creates a trunk-graph set; allocates no per-layer slots unless `armed` is true.
+    /// Creates a trunk-graph set. Allocates no layer slots for `armed == false`.
     pub(crate) fn new(armed: bool) -> Self {
         Self {
             armed,
@@ -539,8 +528,8 @@ impl TrunkGraphSet {
         self.post.clear();
     }
 
-    /// Swaps captured `(key, pre, post)` records with `other` while preserving each owner's
-    /// `armed` flag (clearing transferred records when the receiving owner is disarmed).
+    /// Swaps captured `(key, pre, post)` records with `other` and keeps each owner's `armed` flag.
+    /// Clears transferred records for a disarmed receiver.
     pub(crate) fn swap_records(&mut self, other: &mut Self) {
         std::mem::swap(&mut self.key, &mut other.key);
         std::mem::swap(&mut self.pre, &mut other.pre);
@@ -644,9 +633,8 @@ impl TrunkGraphSet {
         self.run_walk(model, range, n, p0, key, ctx, stream, holds)
     }
 
-    /// Runs `range` on `model` through [`super::walk::visits_in_trunk_graphed`] when `n == 1 && self.armed`,
-    /// falling back cleanly to eager `visits_in` otherwise. Returns `Ok(true)` if any captured
-    /// graph launched during the walk so the caller can arm VMM reader fences.
+    /// Runs `range` on `model` via [`super::walk::visits_in_trunk_graphed`] for `n == 1 && self.armed`.
+    /// Falls back to eager `visits_in` otherwise. Returns `Ok(true)` for a walk with a launched graph.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_walk<V: super::walk::Visits + ?Sized>(
         &mut self,
@@ -678,8 +666,8 @@ impl TrunkGraphSet {
         Ok(any_recorded)
     }
 
-    /// Runs `model` with per-layer trunk graphs when `enabled && n == 1 && set.borrow().armed()`,
-    /// falling back to eager [`super::walk::visits`] otherwise.
+    /// Runs `model` with per-layer trunk graphs for `enabled && n == 1 && set.borrow().armed()`.
+    /// Falls back to eager [`super::walk::visits`] otherwise.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_or_eager<V: super::walk::Visits + ?Sized>(
         enabled: bool,
@@ -763,9 +751,8 @@ impl<R: Default> StepGraphCache<R> {
     }
 }
 
-/// Per-context-bucket CUDA graph replay cache: separates short/medium/long decode grids
-/// (e.g. `max_splits = 1` direct single-pass below 256, `16` below 512, `32` below 2048,
-/// full `82` above) without allocating unused graphs until a bucket is reached.
+/// Per-context-bucket CUDA graph replay cache for decode grids (`max_splits`: 1, 16, 32, 82).
+/// Allocates each bucket lazily on first use.
 #[cfg(feature = "native-cuda")]
 #[derive(Default)]
 pub(crate) struct DecodeReplayBuckets {

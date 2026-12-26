@@ -121,6 +121,7 @@ pub(crate) struct LoopStep<'a> {
     tail: Option<Tail>,
     /// Active single-token decode position during capture/execution for bucketed split-KV sizing.
     decode_pos_override: Cell<Option<usize>>,
+    decode_trunk_graph: Cell<bool>,
     /// Opt-in multi-layout CUDA graph cache, per-row recurrent checkpoints, device-staged taps,
     /// and GPU argmax state for speculative verification (dropped before buffers).
     verify_spec: Option<VerifySpecState>,
@@ -1879,6 +1880,7 @@ impl<'a> LoopStep<'a> {
             ),
             tail: None,
             decode_pos_override: Cell::new(None),
+            decode_trunk_graph: Cell::new(false),
             verify_spec: None,
             verify_window_active: Cell::new(false),
             trace_active: Cell::new(false),
@@ -1979,14 +1981,20 @@ impl<'a> LoopStep<'a> {
         DecodeHeatGuard(&self.moe_heat_is_decode)
     }
 
-    pub(super) fn moe_heat_disables_graph(&self) -> bool {
-        self.moe_heat
-            .as_ref()
-            .is_some_and(StepMoeHeat::disables_graph)
-            || self
-                .expert_store
+    fn graph_disablers(&self) -> (bool, bool) {
+        (
+            self.moe_heat
                 .as_ref()
-                .is_some_and(CompactedExpertStore::disables_graph)
+                .is_some_and(StepMoeHeat::disables_graph),
+            self.expert_store
+                .as_ref()
+                .is_some_and(CompactedExpertStore::disables_graph),
+        )
+    }
+
+    pub(super) fn moe_heat_disables_graph(&self) -> bool {
+        let (h, s) = self.graph_disablers();
+        h || s
     }
 
     pub(crate) fn finish_moe_evict_mailbox_if_armed(&self) -> Result<(), EngError> {
@@ -2125,12 +2133,15 @@ impl<'a> LoopStep<'a> {
         if drv_forget {
             self.forget_records();
         }
-        let use_graph = !eval_active
+        let can_capture = !eval_active
             && !drv_seal
             && self.gated_site.is_none()
             && self.ngram.is_none()
-            && !self.moe_heat_disables_graph()
             && step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), pos);
+        let (heat_disables, store_disables) = self.graph_disablers();
+        let use_graph = can_capture && !(heat_disables || store_disables);
+        let use_trunk = can_capture && heat_disables && !store_disables;
+        self.decode_trunk_graph.set(use_trunk);
         if use_graph {
             let slot = if use_tail {
                 &mut self.graphs.paired.tail
@@ -2170,11 +2181,12 @@ impl<'a> LoopStep<'a> {
             if let Some(spec) = self.verify_spec.as_mut() {
                 spec.clear_graphs();
             }
-            if !self.moe_heat_disables_graph() {
+            if !use_trunk {
                 self.graphs.trunk.borrow_mut().clear();
             }
             let _guard = self.decode_heat_guard();
             let res = body(self);
+            self.decode_trunk_graph.set(false);
             self.decode_pos_override.set(None);
             res?;
         }
