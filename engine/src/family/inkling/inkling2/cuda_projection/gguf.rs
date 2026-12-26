@@ -1454,6 +1454,882 @@ pub(in crate::family::inkling::inkling2) struct Options {
     pub context_limit: usize,
 }
 
+struct LoadPlans<'a> {
+    hidden: usize,
+    ff: usize,
+    elements: usize,
+    stage: [usize; 2],
+    group_attention: bool,
+    attention_rows: usize,
+    batch_experts: bool,
+    route_plan: Option<router::RoutePlan>,
+    route_bytes: usize,
+    plan: DensePlan,
+    admission: crate::kernels::cuda::Admission,
+    tensors: u64,
+    required: Vec<GgufDenseUpload<'a>>,
+    optional: Vec<GgufDenseUpload<'a>>,
+}
+
+fn build_dense_and_route_plan<'a>(
+    dense: Vec<GgufDenseUpload<'a>>,
+    spec: &super::TextSpec,
+    layers: &[ExpertLayer<'_>],
+    packed: bool,
+    group_projections: bool,
+    allow_device_routing: bool,
+) -> Result<LoadPlans<'a>, EngError> {
+    let hidden = spec.hidden_size as usize;
+    let ff = spec.intermediate_size as usize;
+    let rows = hidden.max(2 * ff);
+    let shape = dense.iter().fold([rows, hidden.max(ff)], |[r, c], item| {
+        [r.max(item.matrix.shape[0]), c.max(item.matrix.shape[1])]
+    });
+    let elements = rows * hidden.max(ff);
+    let stage = [2 * elements, elements / 16];
+    let group_attention = Switch::GroupAttention.on();
+    let [rows, columns] = shape;
+    let attention_rows = dense
+        .iter()
+        .filter(|item| item.matrix.name.contains(".attn."))
+        .map(|item| item.matrix.shape[0])
+        .max()
+        .unwrap_or(0);
+    let packed_outputs = if group_attention {
+        rows.max(3 * hidden + 8 * attention_rows)
+    } else {
+        rows
+    };
+    let batch_experts = packed && Switch::BatchExperts.on();
+    let device_route =
+        allow_device_routing && group_projections && batch_experts && Switch::DeviceRouting.on();
+    let route_shape = device_route.then(|| router::route_shape(spec));
+    let route_plan = route_shape
+        .map(|shape| router::RoutePlan::new(shape, layers))
+        .transpose()?;
+    let route_bytes = route_plan.as_ref().map_or(0, router::RoutePlan::bytes);
+    let route_input = route_shape.map_or(0, |shape| hidden + shape.n_expert + 1);
+    let plan = DensePlan::new(
+        [packed_outputs, columns.max(route_input)],
+        hidden,
+        spec.core.gate_rank as usize,
+    )?;
+    let (required, optional): (Vec<_>, Vec<_>) = dense
+        .into_iter()
+        .partition(|item| item.dtype != DenseDtype::F32);
+    let tensors = projection_bytes(&required);
+    let (admission, _) = CudaContext::fixed_projection_plan(shape)?;
+    Ok(LoadPlans {
+        hidden,
+        ff,
+        elements,
+        stage,
+        group_attention,
+        attention_rows,
+        batch_experts,
+        route_plan,
+        route_bytes,
+        plan,
+        admission,
+        tensors,
+        required,
+        optional,
+    })
+}
+
+struct PreAdmitState {
+    partial_resident_attention: bool,
+    remaining_plan: Option<attention::Plan>,
+    pre_admitted: Option<attention::ResidentAttention>,
+    unadmitted: Option<attention::Plan>,
+    unadmitted_progressive: bool,
+    pre_attn_ms: f64,
+}
+
+struct LoadLayerStats {
+    layer_expert_bytes: Vec<u64>,
+    layer_visit_counts: Vec<usize>,
+    total_file_expert_bytes: u64,
+}
+
+struct StreamUpgrade<'a> {
+    batch_experts: bool,
+    stream_banks: &'a mut Option<crate::expert_tier::CudaStreamBanks>,
+    stream_plan: Option<crate::expert_tier::StreamBankPlan>,
+    device_headroom: u64,
+    batch_streamed: &'a mut bool,
+    stream_bytes: &'a mut u64,
+}
+
+struct AttentionLoadInput<'a> {
+    pre_admitted: Option<attention::ResidentAttention>,
+    plan: Option<attention::Plan>,
+    unadmitted: Option<attention::Plan>,
+    unadmitted_progressive: bool,
+    partial_resident_attention: bool,
+    evict_cfg: &'a MoeEvictConfig,
+    stats: &'a LoadLayerStats,
+    window: &'a mut RecoveryWindow,
+    stream: StreamUpgrade<'a>,
+}
+
+type AttentionLoadOutcome = (
+    Option<attention::ResidentAttention>,
+    Option<&'static str>,
+    Vec<u32>,
+);
+
+struct GgufLoad<'a, 'b> {
+    context: &'a CudaContext,
+    spec: &'a super::TextSpec,
+    opts: &'a Options,
+    layers: &'a [ExpertLayer<'b>],
+    file: &'a MappedFile,
+}
+
+impl GgufLoad<'_, '_> {
+    fn pre_admit_partial_attention(
+        &self,
+        full_expert_fit: bool,
+        mut resident_attention_plan: Option<attention::Plan>,
+    ) -> Result<PreAdmitState, EngError> {
+        // Qualified on constrained partial-fit packed CUDA (exact greedy parity, +48.5% prefill,
+        // +33.7% decode, 0 OOMs up to 128K): activate automatically when env is unset, while
+        // preserving explicit `FIFI_INKLING_CUDA_PARTIAL_RESIDENT_ATTENTION=0` rollback.
+        let partial_resident_attention =
+            if std::env::var_os("FIFI_INKLING_CUDA_PARTIAL_RESIDENT_ATTENTION").is_some() {
+                Switch::PartialResidentAttention.on()
+            } else {
+                self.opts.packed && !full_expert_fit
+            };
+        let t_pre_attn = Instant::now();
+        let mut pre_admitted = None;
+        let mut unadmitted = None;
+        let mut unadmitted_progressive = false;
+        if !full_expert_fit
+            && partial_resident_attention
+            && let Some(plan) = resident_attention_plan.take()
+        {
+            let charge_reserve = Switch::ResidentAttentionReserve.on();
+            // Qualified constrained partial-fit path: enable progressive physical KV by default
+            // unless explicitly disabled via `FIFI_PROGRESSIVE_KV=0`. A plan that this attempt
+            // does not admit goes to the recovery window, which retries it with the same default.
+            match plan.try_load_with_progressive_default(
+                self.context,
+                charge_reserve,
+                self.opts.packed,
+            )? {
+                Ok(attn) => pre_admitted = Some(attn),
+                Err(plan) => {
+                    unadmitted = Some(plan);
+                    unadmitted_progressive = true;
+                }
+            }
+        }
+        let pre_attn_ms = if pre_admitted.is_some() {
+            t_pre_attn.elapsed().as_secs_f64() * 1e3
+        } else {
+            0.0
+        };
+        Ok(PreAdmitState {
+            partial_resident_attention,
+            remaining_plan: resident_attention_plan,
+            pre_admitted,
+            unadmitted,
+            unadmitted_progressive,
+            pre_attn_ms,
+        })
+    }
+
+    fn summarize_expert_layers(&self, routed_layers: usize, experts: u32) -> LoadLayerStats {
+        let mut layer_expert_bytes = vec![0u64; routed_layers];
+        for layer in self.layers {
+            let idx = layer.layer as usize;
+            if idx < routed_layers && experts > 0 {
+                let bytes: u64 = layer.parts.iter().map(|p| p.bytes.len() as u64).sum();
+                layer_expert_bytes[idx] = (bytes / u64::from(experts)).max(1);
+            }
+        }
+        let mut layer_visit_counts = vec![0usize; routed_layers];
+        for visit in self.spec.visits() {
+            if visit.weight_layer < routed_layers {
+                layer_visit_counts[visit.weight_layer] += 1;
+            }
+        }
+        let total_file_expert_bytes = self
+            .layers
+            .iter()
+            .flat_map(|layer| layer.parts.iter())
+            .map(|part| part.bytes.len() as u64)
+            .sum();
+        LoadLayerStats {
+            layer_expert_bytes,
+            layer_visit_counts,
+            total_file_expert_bytes,
+        }
+    }
+
+    fn maybe_upgrade_stream_banks(
+        &self,
+        stream_banks: &mut Option<crate::expert_tier::CudaStreamBanks>,
+        stream_plan: Option<crate::expert_tier::StreamBankPlan>,
+        device_headroom: u64,
+    ) -> Result<Option<u64>, EngError> {
+        let (Some(banks), Some(original)) = (stream_banks.as_mut(), stream_plan) else {
+            return Ok(None);
+        };
+        let gplan = streaming::group_plan(
+            self.layers,
+            self.spec.n_routed_experts as usize,
+            self.spec.num_experts_per_tok as usize,
+            original,
+        )?;
+        let free = (self.context.memory_info()?.free as u64).saturating_sub(device_headroom);
+        if gplan.bank_bytes() <= free {
+            banks.replace_first(self.context, gplan)?;
+            Ok(Some(original.bank_bytes() + gplan.bank_bytes()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn try_evict_for_resident_attention(
+        &self,
+        resident: &mut ResidentExperts,
+        input: (
+            attention::Plan,
+            bool,
+            &mut AttentionLoadInput<'_>,
+            &mut Vec<u32>,
+        ),
+    ) -> Result<Result<attention::ResidentAttention, attention::Plan>, EngError> {
+        let (plan, charge_reserve, load_in, evicted_layers) = input;
+        let experts = self.spec.n_routed_experts as u32;
+        let free_before = self.context.memory_info()?.free as u64;
+        let required = plan.min_required_free_bytes(charge_reserve)?;
+        let deficit_bytes = required.saturating_sub(free_before).max(1);
+        let whole_layers = resident.placement().full_layers();
+        let layer_vram: Vec<u64> = (0..load_in.stats.layer_expert_bytes.len())
+            .map(|l| resident.layer_vram_bytes(l as u32))
+            .collect();
+        let Some(chosen) = select_whole_layers_for_deficit(
+            &whole_layers,
+            &layer_vram,
+            &load_in.stats.layer_visit_counts,
+            load_in.evict_cfg.max_evict_pct,
+            deficit_bytes,
+        ) else {
+            return Ok(Err(plan));
+        };
+        if chosen.is_empty() {
+            return Ok(Err(plan));
+        }
+        let mut freed_bytes = 0u64;
+        for &l in &chosen {
+            freed_bytes = freed_bytes.saturating_add(resident.evict_whole_layer(l));
+        }
+        match plan.try_load(self.context, charge_reserve)? {
+            Ok(attn) => {
+                if load_in.stream.batch_experts
+                    && !*load_in.stream.batch_streamed
+                    && batch_streamed_allowed(false, true)
+                    && let Some(new_bytes) = self.maybe_upgrade_stream_banks(
+                        load_in.stream.stream_banks,
+                        load_in.stream.stream_plan,
+                        load_in.stream.device_headroom,
+                    )?
+                {
+                    *load_in.stream.stream_bytes = new_bytes;
+                    *load_in.stream.batch_streamed = true;
+                }
+                let free_after = self.context.memory_info()?.free as u64;
+                let chosen_visits: Vec<usize> = chosen
+                    .iter()
+                    .map(|&l| {
+                        load_in
+                            .stats
+                            .layer_visit_counts
+                            .get(l as usize)
+                            .copied()
+                            .unwrap_or(0)
+                    })
+                    .collect();
+                let trigger = if load_in.evict_cfg.enabled {
+                    "explicit"
+                } else {
+                    "conditional-default; FIFI_MOE_EVICT=0 disables"
+                };
+                eprintln!(
+                    "Inkling cuda: moe_evict evicted {} experts across {} layers ({chosen:?}, visits={chosen_visits:?}, freed {:.1} MiB, trigger={trigger}) to unlock ResidentAttention (free {:.1} -> {:.1} MiB)",
+                    chosen.len() * experts as usize,
+                    chosen.len(),
+                    freed_bytes as f64 / (1024.0 * 1024.0),
+                    free_before as f64 / (1024.0 * 1024.0),
+                    free_after as f64 / (1024.0 * 1024.0),
+                );
+                *evicted_layers = chosen;
+                Ok(Ok(attn))
+            }
+            Err(plan) => {
+                for &l in &chosen {
+                    if let Some(layer_ref) = self.layers.iter().find(|entry| entry.layer == l) {
+                        resident.reload_whole_layer(self.context, experts, layer_ref, self.file)?;
+                    }
+                }
+                eprintln!(
+                    "Inkling cuda: moe_evict could not unlock ResidentAttention (free_before={:.1} MiB, need={:.1} MiB); rolled back cleanly",
+                    free_before as f64 / (1024.0 * 1024.0),
+                    required as f64 / (1024.0 * 1024.0),
+                );
+                Ok(Err(plan))
+            }
+        }
+    }
+
+    fn resolve_resident_attention(
+        &self,
+        resident: &mut ResidentExperts,
+        mut input: AttentionLoadInput<'_>,
+    ) -> Result<AttentionLoadOutcome, EngError> {
+        let mut evicted_layers: Vec<u32> = Vec::new();
+        let mut host_attention: Option<&'static str> = None;
+        let all_experts_at_attn =
+            resident.placement().full_layers().len() == self.spec.stored_layers();
+        let mut unadmitted = input.unadmitted.take();
+        let pre_admitted = input.pre_admitted.take();
+        let plan = input.plan.take();
+        let resident_attention = if let Some(attn) = pre_admitted {
+            let full = resident.placement().full_layers().len();
+            let free = self.context.memory_info()?.free;
+            eprintln!(
+                "Inkling CUDA relative attention admitted with partial expert residency ({full}/{} full expert layers, {free} free device bytes)",
+                self.spec.stored_layers(),
+            );
+            Some(attn)
+        } else {
+            match (
+                plan,
+                resident_attention_admission(all_experts_at_attn, input.partial_resident_attention),
+            ) {
+                (Some(plan), ResidentAttentionAdmission::Immediate) => {
+                    let charge_reserve = Switch::ResidentAttentionReserve.on();
+                    match plan.try_load(self.context, charge_reserve)? {
+                        Ok(attn) => Some(attn),
+                        Err(plan)
+                            if input.evict_cfg.allows_conditional_default()
+                                && self.opts.packed
+                                && input.stream.stream_banks.is_some() =>
+                        {
+                            match self.try_evict_for_resident_attention(
+                                resident,
+                                (plan, charge_reserve, &mut input, &mut evicted_layers),
+                            )? {
+                                Ok(attn) => Some(attn),
+                                Err(plan) => {
+                                    unadmitted = Some(plan);
+                                    None
+                                }
+                            }
+                        }
+                        Err(plan) => {
+                            if input.evict_cfg.explicitly_disabled
+                                && self.opts.packed
+                                && input.stream.stream_banks.is_some()
+                            {
+                                eprintln!(
+                                    "Inkling cuda: moe_evict skipped ResidentAttention fallback (explicitly disabled via FIFI_MOE_EVICT)"
+                                );
+                            }
+                            unadmitted = Some(plan);
+                            None
+                        }
+                    }
+                }
+                (Some(plan), ResidentAttentionAdmission::Partial) => {
+                    let charge_reserve = Switch::ResidentAttentionReserve.on();
+                    match plan.try_load(self.context, charge_reserve)? {
+                        Ok(attn) => {
+                            let full = resident.placement().full_layers().len();
+                            let free = self.context.memory_info()?.free;
+                            eprintln!(
+                                "Inkling CUDA relative attention admitted with partial expert residency ({full}/{} full expert layers, {free} free device bytes)",
+                                self.spec.stored_layers(),
+                            );
+                            Some(attn)
+                        }
+                        Err(plan) => {
+                            unadmitted = Some(plan);
+                            None
+                        }
+                    }
+                }
+                (Some(_), ResidentAttentionAdmission::Rejected) => {
+                    eprintln!("Inkling CUDA relative attention requires resident expert weights");
+                    host_attention = Some(
+                        "GPU relative attention is off: the expert weights are not all resident",
+                    );
+                    None
+                }
+                (None, _) => None,
+            }
+        };
+        let resident_attention = match unadmitted {
+            Some(plan) => recover_attention(
+                plan,
+                self.context,
+                Switch::ResidentAttentionReserve.on(),
+                input.unadmitted_progressive,
+                input.window,
+                &mut host_attention,
+            )?,
+            None => resident_attention,
+        };
+        Ok((resident_attention, host_attention, evicted_layers))
+    }
+
+    fn admit_optional_projections_post_experts(
+        &self,
+        optional: &[GgufDenseUpload<'_>],
+        dense: &mut Projections,
+        resident_attention: Option<&attention::ResidentAttention>,
+        window_and_flags: (&mut RecoveryWindow, u64, bool),
+    ) -> Result<(), EngError> {
+        let (window, device_headroom, device_prefill) = window_and_flags;
+        let headroom = resident_attention.map_or(
+            device_headroom,
+            attention::ResidentAttention::projection_headroom,
+        );
+        upload_optional_projections(self.context, optional, dense, headroom, window)?;
+        if self.opts.allow_device_routing
+            && self.opts.group_projections
+            && controller_residency::enabled()
+            && resident_attention.is_some()
+            && let Some(workspace) = controller_residency::expert_workspace(
+                self.spec,
+                self.opts.context_limit,
+                device_prefill,
+            )
+        {
+            controller_residency::admit(self.context, optional, dense, [headroom, workspace])?;
+        }
+        Ok(())
+    }
+
+    fn admit_token_controller_paths(
+        &self,
+        optional: &[GgufDenseUpload<'_>],
+        dense: &Projections,
+        state: (bool, bool, bool, bool, usize),
+    ) -> Result<
+        (
+            Option<cold_controller::Staging>,
+            Option<DenseStep>,
+            Projections,
+        ),
+        EngError,
+    > {
+        let (
+            full_expert_fit,
+            all_experts_resident,
+            device_prefill,
+            has_resident_attention,
+            attn_rows,
+        ) = state;
+        if !full_expert_fit || !self.opts.group_projections {
+            return Ok((None, None, Projections::new()));
+        }
+        let hidden = self.spec.hidden_size as usize;
+        let cold_controller = if self.spec.core.gate_rank != 0
+            && Switch::StagePrefillControllers.on()
+            && optional.iter().any(|item| {
+                item.matrix.name.contains(".controllers.") && !dense.contains_key(item.matrix.name)
+            }) {
+            cold_controller::Staging::admit(
+                self.context,
+                [self.spec.core.gate_rank as usize, hidden],
+            )?
+        } else {
+            None
+        };
+        let controlled_attention_step = if device_prefill
+            && has_resident_attention
+            && controller_workspace::enabled()
+            && let Some(max_output) = attn_rows.checked_mul(8)
+            && let Some(expert_bytes) =
+                controller_residency::expert_workspace(self.spec, self.opts.context_limit, true)
+        {
+            controller_workspace::admit(
+                self.context,
+                [self.spec.core.gate_rank as usize, hidden, max_output],
+                expert_bytes,
+            )?
+        } else {
+            None
+        };
+        let token_controllers =
+            if all_experts_resident && has_resident_attention && Switch::ResidentToken.on() {
+                token_controllers::load(
+                    self.context,
+                    optional,
+                    dense,
+                    controller_residency::expert_workspace(
+                        self.spec,
+                        self.opts.context_limit,
+                        device_prefill,
+                    ),
+                )?
+            } else {
+                Projections::new()
+            };
+        Ok((
+            cold_controller,
+            controlled_attention_step,
+            token_controllers,
+        ))
+    }
+
+    fn init_moe_heat_and_evict(
+        &self,
+        resident: &ResidentExperts,
+        resident_attention: Option<&attention::ResidentAttention>,
+        stats: &LoadLayerStats,
+        evict_cfg: &MoeEvictConfig,
+        evicted_layers: &[u32],
+    ) -> Result<(Option<StepMoeHeat>, Option<RefCell<MoeEvictController>>), EngError> {
+        let routed_layers = stats.layer_expert_bytes.len();
+        let routed_visits = self.spec.visits().len();
+        let experts_per_layer = self.spec.n_routed_experts as usize;
+        let top_k = self.spec.num_experts_per_tok as usize;
+        let total_experts = (routed_layers as u64)
+            .saturating_mul(experts_per_layer as u64)
+            .max(1);
+        let resident_experts = resident.placement().resident_experts() as u64;
+        let mean_expert_bytes = if resident_experts > 0 && resident.bytes() > 0 {
+            (resident.bytes() / resident_experts).max(1)
+        } else {
+            (stats.total_file_expert_bytes / total_experts).max(1)
+        };
+        let fallback_kv_bytes = {
+            let global_visits = self
+                .spec
+                .visits()
+                .iter()
+                .filter(|v| v.attention == super::super::Attention::Global)
+                .count()
+                .max(1) as u64;
+            global_visits
+                .saturating_mul(self.spec.num_key_value_heads)
+                .saturating_mul(self.spec.head_dim)
+                .saturating_mul(2 * size_of::<f32>() as u64)
+                .max(1)
+        };
+        let kv_bytes_per_cell = resident_attention
+            .map_or(fallback_kv_bytes, |attn| {
+                attn.kv_bytes_per_global_position(self.spec)
+            })
+            .max(1);
+        let geom = MoeHeatGeometry::with_default_granule(
+            routed_layers,
+            experts_per_layer,
+            top_k,
+            mean_expert_bytes,
+            kv_bytes_per_cell,
+        )
+        .with_routed_visits_per_token(routed_visits);
+        let evict_active = evict_cfg.enabled || !evicted_layers.is_empty();
+        let force_gpu_heat = evict_cfg.enabled
+            || (!evicted_layers.is_empty() && MoeHeatConfig::from_env()?.is_none());
+        let heat = StepMoeHeat::from_env_or_gpu(self.context, "inkling2", geom, force_gpu_heat)?;
+        let evict = if evict_active && routed_layers > 0 {
+            let per_layer: Vec<u64> = stats
+                .layer_expert_bytes
+                .iter()
+                .map(|&b| if b > 0 { b } else { mean_expert_bytes })
+                .collect();
+            let active_cfg = evict_cfg
+                .enabled_for_eviction()
+                .resolve_policy_for_packed_cuda(
+                    self.context,
+                    geom,
+                    self.opts.packed,
+                    !evict_cfg.enabled,
+                )?;
+            let mut ctrl =
+                MoeEvictController::with_cuda_context(self.context, geom, active_cfg, per_layer)?;
+            if !evicted_layers.is_empty() {
+                let mut migrations = Vec::with_capacity(evicted_layers.len() * experts_per_layer);
+                let (mut gross, mut dec_bytes, mut pre_bytes) = (0u64, 0u64, 0u64);
+                let nominal_bytes_per_us = (ctrl.report().observed_pcie_gb_s * 1e3).max(1.0);
+                for &l in evicted_layers {
+                    let li = l as usize;
+                    let eb = stats
+                        .layer_expert_bytes
+                        .get(li)
+                        .copied()
+                        .filter(|&b| b > 0)
+                        .unwrap_or(mean_expert_bytes);
+                    let visits = stats
+                        .layer_visit_counts
+                        .get(li)
+                        .copied()
+                        .unwrap_or(1)
+                        .max(1) as u64;
+                    let layer_dec = visits.saturating_mul(top_k as u64).saturating_mul(eb);
+                    dec_bytes = dec_bytes.saturating_add(layer_dec);
+                    pre_bytes = pre_bytes.saturating_add(
+                        visits.saturating_mul(eb.saturating_mul(experts_per_layer as u64)),
+                    );
+                    let per_exp_us = ((layer_dec as f64
+                        / (experts_per_layer.max(1) as f64 * nominal_bytes_per_us))
+                        * 1_000.0)
+                        .round()
+                        .max(0.0) as u64;
+                    for e in 0..experts_per_layer {
+                        migrations.push(ExpertMigration {
+                            layer: li,
+                            expert: e,
+                            bytes: eb,
+                            marginal_decode_us_per_tok_x1000: per_exp_us,
+                        });
+                        gross = gross.saturating_add(eb);
+                    }
+                }
+                ctrl.commit_plan(&EvictPlan {
+                    reason: EvictPlanReason::PressureEvict,
+                    epoch: 0,
+                    gross_evict_bytes: gross,
+                    restore_bytes: 0,
+                    to_evict: migrations,
+                    to_restore: Vec::new(),
+                    resulting_net_reclaimed_bytes: gross
+                        .saturating_sub(active_cfg.staging_reserve_bytes),
+                    projected_decode_reload_us_per_tok: dec_bytes as f64 / nominal_bytes_per_us,
+                    projected_prefill_bytes_per_k_tok: pre_bytes,
+                });
+            }
+            let mode = if evict_cfg.enabled {
+                "FIFI_MOE_EVICT=1"
+            } else {
+                "conditional-default"
+            };
+            eprintln!(
+                "inkling2 cuda: moe_evict armed ({mode}, policy={} [{}], layers={routed_layers}, visits={routed_visits}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%)",
+                active_cfg.policy.as_str(),
+                active_cfg.policy_resolution_source(),
+                active_cfg.decode_reload_budget_us_per_token,
+                active_cfg.prefill_pcie_budget_bytes_per_k_tokens >> 20,
+                active_cfg.max_evict_pct,
+            );
+            Some(RefCell::new(ctrl))
+        } else {
+            None
+        };
+        Ok((heat, evict))
+    }
+
+    fn init_phase_residency(
+        &self,
+        stats: &LoadLayerStats,
+        resident: &ResidentExperts,
+        device_headroom: u64,
+        mut phase_cfg: crate::family::mem::phase_residency::PhaseResidencyConfig,
+    ) -> Result<Option<RefCell<PhaseResidencyRuntime>>, EngError> {
+        use crate::family::mem::phase_residency::{
+            DEFAULT_MIN_NET_GAIN_MS, PhaseResidencyController, PhaseThroughput, ResidencyGeometry,
+            ResidencyMode, TransitionCostModel,
+        };
+        use crate::family::mem::resource_cost::warm_upload_prior_gib_s;
+        let routed_layers = stats.layer_expert_bytes.len();
+        let experts = self.spec.n_routed_experts;
+        if routed_layers == 0 || !phase_cfg.resolved_enabled(true) {
+            return Ok(None);
+        }
+        phase_cfg.enabled = true;
+        // Require at least ~1.5 s net savings by default when using pinned DMA so tiny
+        // short-chat prompts (~39 tokens) stay in Mode H without churning VRAM.
+        if (phase_cfg.min_net_gain_ms - DEFAULT_MIN_NET_GAIN_MS).abs() < 1e-6
+            && std::env::var_os("FIFI_PHASE_RESIDENCY_MIN_GAIN_MS").is_none()
+        {
+            phase_cfg.min_net_gain_ms = 1_500.0;
+        }
+        let mut per_layer_total = vec![0u64; routed_layers];
+        for layer in self.layers {
+            if let Some(slot) = per_layer_total.get_mut(layer.layer as usize) {
+                *slot = layer.parts.iter().map(|p| p.bytes.len() as u64).sum();
+            }
+        }
+        let fallback_layer = (stats.total_file_expert_bytes / routed_layers as u64).max(1);
+        for b in &mut per_layer_total {
+            if *b == 0 {
+                *b = fallback_layer;
+            }
+        }
+        let free_above_headroom =
+            (self.context.memory_info()?.free as u64).saturating_sub(device_headroom);
+        let expert_budget_bytes = resident
+            .bytes()
+            .saturating_add(free_above_headroom)
+            .min(self.opts.budget);
+        let geom = ResidencyGeometry::new(
+            per_layer_total,
+            stats.layer_visit_counts.clone(),
+            experts as usize,
+            expert_budget_bytes,
+        )?;
+        let (hardware, _, initial_pcie) = resolve_cuda_context_link(self.context);
+        let initial_warm_gb_s = warm_upload_prior_gib_s(initial_pcie, hardware);
+        let cost_model = TransitionCostModel {
+            // Prior from the negotiated link or the device class (refined online via EWMA).
+            warm_pcie_gb_s: initial_warm_gb_s,
+            cache_reuse_fraction: 0.0,
+            decode_preseed_fraction: phase_cfg.preseed_fraction,
+            slot_rebuild_ms: 150.0,
+            temp_headroom_bytes: device_headroom.min(256 << 20),
+            ..Default::default()
+        };
+        let mut ctrl = PhaseResidencyController::new(
+            geom,
+            phase_cfg,
+            cost_model,
+            PhaseThroughput {
+                prefill_tok_s: 13.2,
+                decode_tok_s: 8.5,
+            },
+            PhaseThroughput {
+                prefill_tok_s: 27.5,
+                decode_tok_s: 4.0,
+            },
+            ResidencyMode::DecodeAdaptiveCache,
+        )
+        .with_hardware(hardware);
+        ctrl.observe_pcie_link(initial_pcie);
+        eprintln!(
+            "Inkling Arm J phase residency armed {}",
+            serde_json::json!({
+                "activation": phase_cfg.activation_label(),
+                "expert_budget_bytes": expert_budget_bytes,
+                "breakeven_margin": phase_cfg.breakeven_margin,
+                "min_net_gain_ms": phase_cfg.min_net_gain_ms,
+                "min_dwell_turns": phase_cfg.min_dwell_turns,
+                "preseed_fraction": phase_cfg.preseed_fraction,
+                "pcie_link_gen": initial_pcie.map(|l| l.generation),
+                "pcie_link_width": initial_pcie.map(|l| l.width),
+                "initial_warm_pcie_gb_s": (initial_warm_gb_s * 1000.0).round() / 1000.0,
+                "initial_warm_prior_is_measured": false,
+                "hardware_class": format!("{hardware:?}"),
+                "initial_whole_layers": resident.placement().full_layers(),
+            })
+        );
+        Ok(Some(RefCell::new(PhaseResidencyRuntime {
+            transition: crate::family::mem::residency_transition::PhaseTransitionRuntime::new(ctrl),
+            aux: InklingPhaseAux {
+                uploader: None,
+                warm_history: BTreeMap::new(),
+                routing_counts: vec![vec![0.0; experts as usize]; routed_layers],
+            },
+        })))
+    }
+}
+
+struct LoadSummary<'a, 'b> {
+    spec: &'a super::TextSpec,
+    opts: &'a Options,
+    dense: &'a Projections,
+    optional: &'a [GgufDenseUpload<'b>],
+    resident: &'a ResidentExperts,
+    route_scratch: Option<&'a router::RouteScratch>,
+    has_moe_scratch: bool,
+    plan_device_bytes: usize,
+    stage: [usize; 2],
+    stream_bytes: u64,
+    q8_activations: bool,
+    batch_streamed: bool,
+    prefill_resident: bool,
+    profile: bool,
+    load_profile_on: bool,
+    t_start: Instant,
+    t_opt: Instant,
+    ms: [f64; 4],
+}
+
+fn log_gguf_cuda_load(s: &LoadSummary<'_, '_>) {
+    let sum_bytes = |kind: Option<DenseDtype>| {
+        s.dense
+            .values()
+            .filter(|(_, dtype)| kind.is_none_or(|kind| kind == *dtype))
+            .map(|(weight, _)| weight.codes.bytes() as u64)
+            .sum::<u64>()
+    };
+    if let Some(scratch) = s.route_scratch {
+        let layers: Vec<_> = s
+            .resident
+            .placement()
+            .full_layers()
+            .into_iter()
+            .filter(|&layer| {
+                scratch.has_layer(layer)
+                    && s.dense
+                        .get(&format!("model.llm.layers.{layer}.mlp.gate.weight"))
+                        .is_some_and(|(_, dtype)| *dtype == DenseDtype::F32)
+            })
+            .collect();
+        let visits = s
+            .spec
+            .visits()
+            .iter()
+            .filter(|visit| layers.contains(&(visit.weight_layer as u32)))
+            .count();
+        eprintln!(
+            "Inkling GGUF CUDA device routing {}",
+            serde_json::json!({"layers": layers, "visits": visits})
+        );
+    }
+    if s.load_profile_on {
+        let r = |v: f64| (v * 10.0).round() / 10.0;
+        let [
+            cuda_ctx_ms,
+            dense_and_scratch_ms,
+            expert_upload_ms,
+            resident_attn_ms,
+        ] = s.ms;
+        eprintln!(
+            "fifi: load_profile {}",
+            serde_json::json!({
+                "family": "inkling2",
+                "phase": "gguf_cuda",
+                "cuda_ctx_ms": r(cuda_ctx_ms),
+                "dense_and_scratch_ms": r(dense_and_scratch_ms),
+                "expert_upload_ms": r(expert_upload_ms),
+                "resident_attn_ms": r(resident_attn_ms),
+                "optional_proj_ms": r(s.t_opt.elapsed().as_secs_f64() * 1e3),
+                "resident_dense_bytes": sum_bytes(None),
+                "resident_expert_bytes": s.resident.bytes(),
+                "total_ms": r(s.t_start.elapsed().as_secs_f64() * 1e3),
+            })
+        );
+    }
+    eprintln!(
+        "Inkling GGUF CUDA projections {}",
+        serde_json::json!({"resident_projection_count": s.dense.len(), "resident_bf16_bytes": sum_bytes(Some(DenseDtype::Bf16)), "resident_f32_bytes": sum_bytes(Some(DenseDtype::F32)), "resident_dense_bytes": sum_bytes(None), "packed_gguf": s.opts.packed, "q8_1_projection_activations": s.q8_activations, "batched_resident_experts": s.has_moe_scratch, "batched_streamed_experts": s.batch_streamed, "batched_resident_prefill": s.prefill_resident,
+            "direct_resident_nvfp4": s.opts.direct || s.opts.packed, "cold_stream_device_bytes": s.stream_bytes, "packed_expert_staging_bytes": s.stage[0] + s.stage[1], "dense_stream_arena_bytes": s.plan_device_bytes,
+            "resident_expert_bytes": s.resident.bytes(),
+            "resident_expert_layers": s.resident.placement().full_layers(),
+            "resident_expert_count": s.resident.placement().resident_experts()})
+    );
+    if s.profile {
+        let admitted: Vec<_> = s
+            .optional
+            .iter()
+            .map(|item| item.matrix.name)
+            .filter(|name| s.dense.contains_key(*name))
+            .collect();
+        eprintln!(
+            "Inkling GGUF CUDA optional projections {}",
+            serde_json::json!(admitted)
+        );
+    }
+}
+
 struct ResidentMoe {
     shape: GgufMoeShape,
     scratch: DeviceBuffer,
@@ -2346,71 +3222,46 @@ impl GgufCuda {
         spec: &super::TextSpec,
         layers: Vec<ExpertLayer<'_>>,
         file: &MappedFile,
-        Options {
-            direct,
-            packed,
-            group_projections,
-            stream,
-            budget,
-            cache_reserve,
-            resident_attention,
-            allow_device_routing,
-            context_limit,
-        }: Options,
+        mut opts: Options,
     ) -> Result<Self, EngError> {
         let load_profile_on = std::env::var("FIFI_LOAD_PROFILE").as_deref() == Ok("1");
-        let t_gguf_cuda_start = std::time::Instant::now();
-        let hidden = spec.hidden_size as usize;
-        let ff = spec.intermediate_size as usize;
+        let t_start = std::time::Instant::now();
+        let resident_attention = opts.resident_attention.take();
         let mut window = RecoveryWindow::default();
-        let rows = hidden.max(2 * ff);
-        let shape = dense.iter().fold([rows, hidden.max(ff)], |[r, c], item| {
-            [r.max(item.matrix.shape[0]), c.max(item.matrix.shape[1])]
-        });
-        let elements = rows * hidden.max(ff);
-        let stage = [2 * elements, elements / 16];
-        let group_attention = Switch::GroupAttention.on();
-        let [rows, columns] = shape;
-        let attention_rows = dense
-            .iter()
-            .filter(|item| item.matrix.name.contains(".attn."))
-            .map(|item| item.matrix.shape[0])
-            .max()
-            .unwrap_or(0);
-        let packed_outputs = if group_attention {
-            rows.max(3 * hidden + 8 * attention_rows)
-        } else {
-            rows
-        };
-        let batch_experts = packed && Switch::BatchExperts.on();
-        let device_route = allow_device_routing
-            && group_projections
-            && batch_experts
-            && Switch::DeviceRouting.on();
-        let route_shape = device_route.then(|| router::route_shape(spec));
-        let route_plan = route_shape
-            .map(|shape| router::RoutePlan::new(shape, &layers))
-            .transpose()?;
-        let route_bytes = route_plan.as_ref().map_or(0, router::RoutePlan::bytes);
-        let route_input = route_shape.map_or(0, |shape| hidden + shape.n_expert + 1);
-        let plan = DensePlan::new(
-            [packed_outputs, columns.max(route_input)],
+        let LoadPlans {
             hidden,
-            spec.core.gate_rank as usize,
+            ff,
+            elements,
+            stage,
+            group_attention,
+            attention_rows,
+            batch_experts,
+            route_plan,
+            route_bytes,
+            plan,
+            admission,
+            tensors,
+            required,
+            mut optional,
+        } = build_dense_and_route_plan(
+            dense,
+            spec,
+            &layers,
+            opts.packed,
+            opts.group_projections,
+            opts.allow_device_routing,
         )?;
-        let (required, mut optional): (Vec<_>, Vec<_>) = dense
-            .into_iter()
-            .partition(|item| item.dtype != DenseDtype::F32);
-        let tensors = projection_bytes(&required);
-        let (admission, _) = CudaContext::fixed_projection_plan(shape)?;
         let t_ctx = std::time::Instant::now();
         let context = CudaContext::with_admission_cache(&admission, Switch::AllocCache.on())?;
         let cuda_ctx_ms = t_ctx.elapsed().as_secs_f64() * 1e3;
         let t_dense = std::time::Instant::now();
         context.set_dense_group_policy(super::dense_group_policy());
-        let prefill_resident = packed && Switch::ResidentPrefill.on();
-        let device_prefill = packed && Switch::DeviceExpertPrefill.on();
-        let stream_plan = stream.then(|| streaming::plan(hidden, ff)).transpose()?;
+        let prefill_resident = opts.packed && Switch::ResidentPrefill.on();
+        let device_prefill = opts.packed && Switch::DeviceExpertPrefill.on();
+        let stream_plan = opts
+            .stream
+            .then(|| streaming::plan(hidden, ff))
+            .transpose()?;
         let mut stream_bytes = stream_plan.map_or(0, |plan| plan.device_bytes());
         let moe_shape = GgufMoeShape {
             hidden,
@@ -2452,7 +3303,15 @@ impl GgufCuda {
         let experts = spec.n_routed_experts as u32;
         let evict_cfg = MoeEvictConfig::from_env()?;
         let device_headroom = residency::device_headroom(&context)?;
-        let full_expert_fit = packed && residency::packed_model_fits(&context, &layers, budget)?;
+        let full_expert_fit =
+            opts.packed && residency::packed_model_fits(&context, &layers, opts.budget)?;
+        let loader = GgufLoad {
+            context: &context,
+            spec,
+            opts: &opts,
+            layers: &layers,
+            file,
+        };
         let mut batch_streamed = false;
         // Keep the exact resident placement when the model fits with the original banks, unless
         // opt-in FIFI_MOE_EVICT=1 is armed so compacted layers execute through the same batched
@@ -2460,20 +3319,14 @@ impl GgufCuda {
         // A streamed group needs one larger slot; the second still serves serial prefill.
         if batch_experts
             && batch_streamed_allowed(full_expert_fit, evict_cfg.enabled)
-            && let (Some(banks), Some(original)) = (&mut stream_banks, stream_plan)
+            && let Some(new_bytes) = loader.maybe_upgrade_stream_banks(
+                &mut stream_banks,
+                stream_plan,
+                device_headroom,
+            )?
         {
-            let plan = streaming::group_plan(
-                &layers,
-                experts as usize,
-                spec.num_experts_per_tok as usize,
-                original,
-            )?;
-            let free = (context.memory_info()?.free as u64).saturating_sub(device_headroom);
-            if plan.bank_bytes() <= free {
-                banks.replace_first(&context, plan)?;
-                stream_bytes = original.bank_bytes() + plan.bank_bytes();
-                batch_streamed = true;
-            }
+            stream_bytes = new_bytes;
+            batch_streamed = true;
         }
         optional.sort_by_key(|item| !item.matrix.name.ends_with(".mlp.gate.weight"));
         if !full_expert_fit {
@@ -2486,614 +3339,110 @@ impl GgufCuda {
             )?;
         }
         let routed_layers = spec.stored_layers();
-        let mut layer_expert_bytes = vec![0u64; routed_layers];
-        for layer in &layers {
-            let idx = layer.layer as usize;
-            if idx < routed_layers && experts > 0 {
-                let bytes: u64 = layer.parts.iter().map(|p| p.bytes.len() as u64).sum();
-                layer_expert_bytes[idx] = (bytes / u64::from(experts)).max(1);
-            }
-        }
-        let mut layer_visit_counts = vec![0usize; routed_layers];
-        for visit in spec.visits() {
-            if visit.weight_layer < routed_layers {
-                layer_visit_counts[visit.weight_layer] += 1;
-            }
-        }
-        let total_file_expert_bytes: u64 = layers
-            .iter()
-            .flat_map(|layer| layer.parts.iter())
-            .map(|part| part.bytes.len() as u64)
-            .sum();
+        let stats = loader.summarize_expert_layers(routed_layers, experts);
         let dense_and_scratch_ms = t_dense.elapsed().as_secs_f64() * 1e3;
-        // Qualified on constrained partial-fit packed CUDA (exact greedy parity, +48.5% prefill,
-        // +33.7% decode, 0 OOMs up to 128K): activate automatically when env is unset, while
-        // preserving explicit `FIFI_INKLING_CUDA_PARTIAL_RESIDENT_ATTENTION=0` rollback.
-        let partial_resident_attention =
-            if std::env::var_os("FIFI_INKLING_CUDA_PARTIAL_RESIDENT_ATTENTION").is_some() {
-                Switch::PartialResidentAttention.on()
-            } else {
-                packed && !full_expert_fit
-            };
-        let mut resident_attention_plan = resident_attention;
-        let t_pre_attn = std::time::Instant::now();
-        let mut pre_admitted_attention = None;
-        // The plan when no attempt admitted the attention; the recovery window retries it.
-        let mut unadmitted: Option<attention::Plan> = None;
-        // The qualified progressive default of the attempt that left the plan unadmitted.
-        let mut unadmitted_progressive = false;
-        if !full_expert_fit
-            && partial_resident_attention
-            && let Some(plan) = resident_attention_plan.take()
-        {
-            let charge_reserve = Switch::ResidentAttentionReserve.on();
-            // Qualified constrained partial-fit path: enable progressive physical KV by default
-            // unless explicitly disabled via `FIFI_PROGRESSIVE_KV=0`. A plan that this attempt
-            // does not admit goes to the recovery window, which retries it with the same default.
-            match plan.try_load_with_progressive_default(&context, charge_reserve, packed)? {
-                Ok(attn) => pre_admitted_attention = Some(attn),
-                Err(plan) => {
-                    unadmitted = Some(plan);
-                    unadmitted_progressive = true;
-                }
-            }
-        }
-        let pre_attn_ms = if pre_admitted_attention.is_some() {
-            t_pre_attn.elapsed().as_secs_f64() * 1e3
-        } else {
-            0.0
-        };
+        let pre = loader.pre_admit_partial_attention(full_expert_fit, resident_attention)?;
         let t_experts = std::time::Instant::now();
-        let mut resident = if packed {
+        let mut resident = if opts.packed {
             ResidentExperts::load_packed(
                 &context,
                 experts,
                 &layers,
                 file,
                 PackedBudget {
-                    total: budget,
-                    cache: cache_reserve,
+                    total: opts.budget,
+                    cache: opts.cache_reserve,
                 },
             )?
         } else {
-            ResidentExperts::load_nvfp4(&context, experts, &layers, file, direct)?
+            ResidentExperts::load_nvfp4(&context, experts, &layers, file, opts.direct)?
         };
         let expert_upload_ms = t_experts.elapsed().as_secs_f64() * 1e3;
         let t_attn = std::time::Instant::now();
-        let mut evicted_layers: Vec<u32> = Vec::new();
-        let mut host_attention: Option<&'static str> = None;
-        let all_experts_at_attn = resident.placement().full_layers().len() == spec.stored_layers();
-        let resident_attention = if let Some(attn) = pre_admitted_attention {
-            let full = resident.placement().full_layers().len();
-            let free = context.memory_info()?.free;
-            eprintln!(
-                "Inkling CUDA relative attention admitted with partial expert residency ({full}/{} full expert layers, {free} free device bytes)",
-                spec.stored_layers(),
-            );
-            Some(attn)
-        } else {
-            match (
-                resident_attention_plan,
-                resident_attention_admission(all_experts_at_attn, partial_resident_attention),
-            ) {
-                (Some(plan), ResidentAttentionAdmission::Immediate) => {
-                    let charge_reserve = Switch::ResidentAttentionReserve.on();
-                    match plan.try_load(&context, charge_reserve)? {
-                        Ok(attn) => Some(attn),
-                        Err(plan)
-                            if evict_cfg.allows_conditional_default()
-                                && packed
-                                && stream_banks.is_some() =>
-                        {
-                            let free_before = context.memory_info()?.free as u64;
-                            let required = plan.min_required_free_bytes(charge_reserve)?;
-                            let deficit_bytes = required.saturating_sub(free_before).max(1);
-                            let whole_layers = resident.placement().full_layers();
-                            let layer_vram: Vec<u64> = (0..routed_layers)
-                                .map(|l| resident.layer_vram_bytes(l as u32))
-                                .collect();
-                            if let Some(chosen) = select_whole_layers_for_deficit(
-                                &whole_layers,
-                                &layer_vram,
-                                &layer_visit_counts,
-                                evict_cfg.max_evict_pct,
-                                deficit_bytes,
-                            ) && !chosen.is_empty()
-                            {
-                                let mut freed_bytes = 0u64;
-                                for &l in &chosen {
-                                    freed_bytes =
-                                        freed_bytes.saturating_add(resident.evict_whole_layer(l));
-                                }
-                                match plan.try_load(&context, charge_reserve)? {
-                                    Ok(attn) => {
-                                        // Upgrade stream_banks for fast batched streamed experts on
-                                        // the evicted layers when VRAM headroom admits.
-                                        if batch_experts
-                                            && !batch_streamed
-                                            && batch_streamed_allowed(false, true)
-                                            && let (Some(banks), Some(original)) =
-                                                (&mut stream_banks, stream_plan)
-                                        {
-                                            let gplan = streaming::group_plan(
-                                                &layers,
-                                                experts as usize,
-                                                spec.num_experts_per_tok as usize,
-                                                original,
-                                            )?;
-                                            let free_after_attn = (context.memory_info()?.free
-                                                as u64)
-                                                .saturating_sub(device_headroom);
-                                            if gplan.bank_bytes() <= free_after_attn {
-                                                banks.replace_first(&context, gplan)?;
-                                                stream_bytes =
-                                                    original.bank_bytes() + gplan.bank_bytes();
-                                                batch_streamed = true;
-                                            }
-                                        }
-                                        let free_after = context.memory_info()?.free as u64;
-                                        let chosen_visits: Vec<usize> = chosen
-                                            .iter()
-                                            .map(|&l| {
-                                                layer_visit_counts
-                                                    .get(l as usize)
-                                                    .copied()
-                                                    .unwrap_or(0)
-                                            })
-                                            .collect();
-                                        let trigger = if evict_cfg.enabled {
-                                            "explicit"
-                                        } else {
-                                            "conditional-default; FIFI_MOE_EVICT=0 disables"
-                                        };
-                                        eprintln!(
-                                            "Inkling cuda: moe_evict evicted {} experts across {} layers ({chosen:?}, visits={chosen_visits:?}, freed {:.1} MiB, trigger={trigger}) to unlock ResidentAttention (free {:.1} -> {:.1} MiB)",
-                                            chosen.len() * experts as usize,
-                                            chosen.len(),
-                                            freed_bytes as f64 / (1024.0 * 1024.0),
-                                            free_before as f64 / (1024.0 * 1024.0),
-                                            free_after as f64 / (1024.0 * 1024.0),
-                                        );
-                                        evicted_layers = chosen;
-                                        Some(attn)
-                                    }
-                                    Err(plan) => {
-                                        // Uncompensated eviction: reload dropped layers directly from
-                                        // the mapped file so zero experts remain evicted on failure.
-                                        for &l in &chosen {
-                                            if let Some(layer_ref) =
-                                                layers.iter().find(|entry| entry.layer == l)
-                                            {
-                                                resident.reload_whole_layer(
-                                                    &context, experts, layer_ref, file,
-                                                )?;
-                                            }
-                                        }
-                                        eprintln!(
-                                            "Inkling cuda: moe_evict could not unlock ResidentAttention (free_before={:.1} MiB, need={:.1} MiB); rolled back cleanly",
-                                            free_before as f64 / (1024.0 * 1024.0),
-                                            required as f64 / (1024.0 * 1024.0),
-                                        );
-                                        unadmitted = Some(plan);
-                                        None
-                                    }
-                                }
-                            } else {
-                                unadmitted = Some(plan);
-                                None
-                            }
-                        }
-                        Err(plan) => {
-                            if evict_cfg.explicitly_disabled && packed && stream_banks.is_some() {
-                                eprintln!(
-                                    "Inkling cuda: moe_evict skipped ResidentAttention fallback (explicitly disabled via FIFI_MOE_EVICT)"
-                                );
-                            }
-                            unadmitted = Some(plan);
-                            None
-                        }
-                    }
-                }
-                (Some(plan), ResidentAttentionAdmission::Partial) => {
-                    let charge_reserve = Switch::ResidentAttentionReserve.on();
-                    match plan.try_load(&context, charge_reserve)? {
-                        Ok(attn) => {
-                            let full = resident.placement().full_layers().len();
-                            let free = context.memory_info()?.free;
-                            eprintln!(
-                                "Inkling CUDA relative attention admitted with partial expert residency ({full}/{} full expert layers, {free} free device bytes)",
-                                spec.stored_layers(),
-                            );
-                            Some(attn)
-                        }
-                        Err(plan) => {
-                            unadmitted = Some(plan);
-                            None
-                        }
-                    }
-                }
-                (Some(_), ResidentAttentionAdmission::Rejected) => {
-                    eprintln!("Inkling CUDA relative attention requires resident expert weights");
-                    host_attention = Some(
-                        "GPU relative attention is off: the expert weights are not all resident",
-                    );
-                    None
-                }
-                (None, _) => None,
-            }
-        };
-        let resident_attention = match unadmitted {
-            Some(plan) => recover_attention(
-                plan,
-                &context,
-                Switch::ResidentAttentionReserve.on(),
-                unadmitted_progressive,
-                &mut window,
-                &mut host_attention,
-            )?,
-            None => resident_attention,
-        };
-        let resident_attn_ms = pre_attn_ms + t_attn.elapsed().as_secs_f64() * 1e3;
+        let (resident_attention, host_attention, evicted_layers) = loader
+            .resolve_resident_attention(
+                &mut resident,
+                AttentionLoadInput {
+                    pre_admitted: pre.pre_admitted,
+                    plan: pre.remaining_plan,
+                    unadmitted: pre.unadmitted,
+                    unadmitted_progressive: pre.unadmitted_progressive,
+                    partial_resident_attention: pre.partial_resident_attention,
+                    evict_cfg: &evict_cfg,
+                    stats: &stats,
+                    window: &mut window,
+                    stream: StreamUpgrade {
+                        batch_experts,
+                        stream_banks: &mut stream_banks,
+                        stream_plan,
+                        device_headroom,
+                        batch_streamed: &mut batch_streamed,
+                        stream_bytes: &mut stream_bytes,
+                    },
+                },
+            )?;
+        let resident_attn_ms = pre.pre_attn_ms + t_attn.elapsed().as_secs_f64() * 1e3;
         let t_opt = std::time::Instant::now();
         let all_experts_resident = resident.placement().full_layers().len() == spec.stored_layers();
         // Admit optional dense projections after persistent state and resident experts.
         if full_expert_fit {
-            let headroom = resident_attention.as_ref().map_or(
-                device_headroom,
-                attention::ResidentAttention::projection_headroom,
-            );
-            upload_optional_projections(&context, &optional, &mut dense, headroom, &mut window)?;
-            if allow_device_routing
-                && group_projections
-                && controller_residency::enabled()
-                && resident_attention.is_some()
-                && let Some(workspace) =
-                    controller_residency::expert_workspace(spec, context_limit, device_prefill)
-            {
-                controller_residency::admit(
-                    &context,
-                    &optional,
-                    &mut dense,
-                    [headroom, workspace],
-                )?;
-            }
+            loader.admit_optional_projections_post_experts(
+                &optional,
+                &mut dense,
+                resident_attention.as_ref(),
+                (&mut window, device_headroom, device_prefill),
+            )?;
         }
-        let sum_bytes = |kind: Option<DenseDtype>| {
-            dense
-                .values()
-                .filter(|(_, dtype)| kind.is_none_or(|kind| kind == *dtype))
-                .map(|(weight, _)| weight.codes.bytes() as u64)
-                .sum::<u64>()
-        };
-        if let Some(scratch) = &route_scratch {
-            let layers: Vec<_> = resident
-                .placement()
-                .full_layers()
-                .into_iter()
-                .filter(|&layer| {
-                    scratch.has_layer(layer)
-                        && dense
-                            .get(&format!("model.llm.layers.{layer}.mlp.gate.weight"))
-                            .is_some_and(|(_, dtype)| *dtype == DenseDtype::F32)
-                })
-                .collect();
-            let visits = spec
-                .visits()
-                .iter()
-                .filter(|visit| layers.contains(&(visit.weight_layer as u32)))
-                .count();
-            eprintln!(
-                "Inkling GGUF CUDA device routing {}",
-                serde_json::json!({"layers": layers, "visits": visits})
-            );
-        }
-        if load_profile_on {
-            let opt_proj_ms = t_opt.elapsed().as_secs_f64() * 1e3;
-            let r = |v: f64| (v * 10.0).round() / 10.0;
-            eprintln!(
-                "fifi: load_profile {}",
-                serde_json::json!({
-                    "family": "inkling2",
-                    "phase": "gguf_cuda",
-                    "cuda_ctx_ms": r(cuda_ctx_ms),
-                    "dense_and_scratch_ms": r(dense_and_scratch_ms),
-                    "expert_upload_ms": r(expert_upload_ms),
-                    "resident_attn_ms": r(resident_attn_ms),
-                    "optional_proj_ms": r(opt_proj_ms),
-                    "resident_dense_bytes": sum_bytes(None),
-                    "resident_expert_bytes": resident.bytes(),
-                    "total_ms": r(t_gguf_cuda_start.elapsed().as_secs_f64() * 1e3),
-                })
-            );
-        }
-        eprintln!(
-            "Inkling GGUF CUDA projections {}",
-            serde_json::json!({"resident_projection_count": dense.len(), "resident_bf16_bytes": sum_bytes(Some(DenseDtype::Bf16)), "resident_f32_bytes": sum_bytes(Some(DenseDtype::F32)), "resident_dense_bytes": sum_bytes(None), "packed_gguf": packed, "q8_1_projection_activations": q8_activations, "batched_resident_experts": moe_scratch.is_some(), "batched_streamed_experts": batch_streamed, "batched_resident_prefill": prefill_resident,
-                "direct_resident_nvfp4": direct || packed, "cold_stream_device_bytes": stream_bytes, "packed_expert_staging_bytes": stage[0] + stage[1], "dense_stream_arena_bytes": plan.device_bytes,
-                "resident_expert_bytes": resident.bytes(),
-                "resident_expert_layers": resident.placement().full_layers(),
-                "resident_expert_count": resident.placement().resident_experts()})
-        );
-        let profile = stream && Switch::Profile.on();
-        if profile {
-            let admitted: Vec<_> = optional
-                .iter()
-                .map(|item| item.matrix.name)
-                .filter(|name| dense.contains_key(*name))
-                .collect();
-            eprintln!(
-                "Inkling GGUF CUDA optional projections {}",
-                serde_json::json!(admitted)
-            );
-        }
-        let cold_controller = if full_expert_fit
-            && group_projections
-            && spec.core.gate_rank != 0
-            && Switch::StagePrefillControllers.on()
-            && optional.iter().any(|item| {
-                item.matrix.name.contains(".controllers.") && !dense.contains_key(item.matrix.name)
-            }) {
-            cold_controller::Staging::admit(&context, [spec.core.gate_rank as usize, hidden])?
-        } else {
-            None
-        };
-        // Allocate only after base placement and cold controller staging are final.
-        let controlled_attention_step = if full_expert_fit
-            && group_projections
-            && device_prefill
-            && resident_attention.is_some()
-            && controller_workspace::enabled()
-            && let Some(max_output) = attention_rows.checked_mul(8)
-            && let Some(expert_bytes) =
-                controller_residency::expert_workspace(spec, context_limit, true)
-        {
-            controller_workspace::admit(
-                &context,
-                [spec.core.gate_rank as usize, hidden, max_output],
-                expert_bytes,
-            )?
-        } else {
-            None
-        };
-        // Do not change prefill/host placement to qualify decode. The extra
-        // matrices, if admitted, belong exclusively to the token chain.
-        let token_controllers = if full_expert_fit
-            && all_experts_resident
-            && group_projections
-            && resident_attention.is_some()
-            && Switch::ResidentToken.on()
-        {
-            token_controllers::load(
-                &context,
+        let profile = opts.stream && Switch::Profile.on();
+        log_gguf_cuda_load(&LoadSummary {
+            spec,
+            opts: &opts,
+            dense: &dense,
+            optional: &optional,
+            resident: &resident,
+            route_scratch: route_scratch.as_ref(),
+            has_moe_scratch: moe_scratch.is_some(),
+            plan_device_bytes: plan.device_bytes,
+            stage,
+            stream_bytes,
+            q8_activations,
+            batch_streamed,
+            prefill_resident,
+            profile,
+            load_profile_on,
+            t_start,
+            t_opt,
+            ms: [
+                cuda_ctx_ms,
+                dense_and_scratch_ms,
+                expert_upload_ms,
+                resident_attn_ms,
+            ],
+        });
+        let (cold_controller, controlled_attention_step, token_controllers) = loader
+            .admit_token_controller_paths(
                 &optional,
                 &dense,
-                controller_residency::expert_workspace(spec, context_limit, device_prefill),
-            )?
+                (
+                    full_expert_fit,
+                    all_experts_resident,
+                    device_prefill,
+                    resident_attention.is_some(),
+                    attention_rows,
+                ),
+            )?;
+        let (moe_heat, moe_evict) = loader.init_moe_heat_and_evict(
+            &resident,
+            resident_attention.as_ref(),
+            &stats,
+            &evict_cfg,
+            &evicted_layers,
+        )?;
+        let phase_cfg = crate::family::mem::phase_residency::PhaseResidencyConfig::from_env()?;
+        let phase_residency = if opts.packed && !full_expert_fit {
+            loader.init_phase_residency(&stats, &resident, device_headroom, phase_cfg)?
         } else {
-            Projections::new()
-        };
-        let (moe_heat, moe_evict) = {
-            let routed_visits = spec.visits().len();
-            let experts_per_layer = spec.n_routed_experts as usize;
-            let top_k = spec.num_experts_per_tok as usize;
-            let total_experts = (routed_layers as u64)
-                .saturating_mul(experts_per_layer as u64)
-                .max(1);
-            let resident_experts = resident.placement().resident_experts() as u64;
-            let mean_expert_bytes = if resident_experts > 0 && resident.bytes() > 0 {
-                (resident.bytes() / resident_experts).max(1)
-            } else {
-                (total_file_expert_bytes / total_experts).max(1)
-            };
-            let fallback_kv_bytes = {
-                let global_visits = spec
-                    .visits()
-                    .iter()
-                    .filter(|v| v.attention == super::super::Attention::Global)
-                    .count()
-                    .max(1) as u64;
-                global_visits
-                    .saturating_mul(spec.num_key_value_heads)
-                    .saturating_mul(spec.head_dim)
-                    .saturating_mul(2 * size_of::<f32>() as u64)
-                    .max(1)
-            };
-            let kv_bytes_per_cell = resident_attention
-                .as_ref()
-                .map_or(fallback_kv_bytes, |attn| {
-                    attn.kv_bytes_per_global_position(spec)
-                })
-                .max(1);
-            let geom = MoeHeatGeometry::with_default_granule(
-                routed_layers,
-                experts_per_layer,
-                top_k,
-                mean_expert_bytes,
-                kv_bytes_per_cell,
-            )
-            .with_routed_visits_per_token(routed_visits);
-            let evict_active = evict_cfg.enabled || !evicted_layers.is_empty();
-            let force_gpu_heat = evict_cfg.enabled
-                || (!evicted_layers.is_empty() && MoeHeatConfig::from_env()?.is_none());
-            let heat = StepMoeHeat::from_env_or_gpu(&context, "inkling2", geom, force_gpu_heat)?;
-            let evict = if evict_active && routed_layers > 0 {
-                let per_layer: Vec<u64> = layer_expert_bytes
-                    .iter()
-                    .map(|&b| if b > 0 { b } else { mean_expert_bytes })
-                    .collect();
-                let active_cfg = evict_cfg
-                    .enabled_for_eviction()
-                    .resolve_policy_for_packed_cuda(&context, geom, packed, !evict_cfg.enabled)?;
-                let mut ctrl =
-                    MoeEvictController::with_cuda_context(&context, geom, active_cfg, per_layer)?;
-                if !evicted_layers.is_empty() {
-                    let mut migrations =
-                        Vec::with_capacity(evicted_layers.len() * experts_per_layer);
-                    let mut gross = 0u64;
-                    let mut projected_decode_bytes_per_tok = 0u64;
-                    let mut projected_prefill_bytes_per_k_tok = 0u64;
-                    let nominal_bytes_per_us = (ctrl.report().observed_pcie_gb_s * 1e3).max(1.0);
-                    for &l in &evicted_layers {
-                        let li = l as usize;
-                        let eb = layer_expert_bytes
-                            .get(li)
-                            .copied()
-                            .filter(|&b| b > 0)
-                            .unwrap_or(mean_expert_bytes);
-                        let visits = layer_visit_counts.get(li).copied().unwrap_or(1).max(1) as u64;
-                        let layer_decode_bytes =
-                            visits.saturating_mul(top_k as u64).saturating_mul(eb);
-                        projected_decode_bytes_per_tok =
-                            projected_decode_bytes_per_tok.saturating_add(layer_decode_bytes);
-                        let layer_bytes = eb.saturating_mul(experts_per_layer as u64);
-                        projected_prefill_bytes_per_k_tok = projected_prefill_bytes_per_k_tok
-                            .saturating_add(visits.saturating_mul(layer_bytes));
-                        let per_expert_us_x1000 = ((layer_decode_bytes as f64
-                            / (experts_per_layer.max(1) as f64 * nominal_bytes_per_us))
-                            * 1_000.0)
-                            .round()
-                            .max(0.0) as u64;
-                        for e in 0..experts_per_layer {
-                            migrations.push(ExpertMigration {
-                                layer: li,
-                                expert: e,
-                                bytes: eb,
-                                marginal_decode_us_per_tok_x1000: per_expert_us_x1000,
-                            });
-                            gross = gross.saturating_add(eb);
-                        }
-                    }
-                    let projected_decode_reload_us_per_tok =
-                        projected_decode_bytes_per_tok as f64 / nominal_bytes_per_us;
-                    let plan = EvictPlan {
-                        reason: EvictPlanReason::PressureEvict,
-                        epoch: 0,
-                        gross_evict_bytes: gross,
-                        restore_bytes: 0,
-                        to_evict: migrations,
-                        to_restore: Vec::new(),
-                        resulting_net_reclaimed_bytes: gross
-                            .saturating_sub(active_cfg.staging_reserve_bytes),
-                        projected_decode_reload_us_per_tok,
-                        projected_prefill_bytes_per_k_tok,
-                    };
-                    ctrl.commit_plan(&plan);
-                }
-                let mode = if evict_cfg.enabled {
-                    "FIFI_MOE_EVICT=1"
-                } else {
-                    "conditional-default"
-                };
-                eprintln!(
-                    "inkling2 cuda: moe_evict armed ({mode}, policy={} [{}], layers={routed_layers}, visits={routed_visits}, decode_budget={:.0} us/tok, prefill_budget={} MiB/1K, max_pct={}%)",
-                    active_cfg.policy.as_str(),
-                    active_cfg.policy_resolution_source(),
-                    active_cfg.decode_reload_budget_us_per_token,
-                    active_cfg.prefill_pcie_budget_bytes_per_k_tokens >> 20,
-                    active_cfg.max_evict_pct,
-                );
-                Some(RefCell::new(ctrl))
-            } else {
-                None
-            };
-            (heat, evict)
-        };
-        let phase_residency = {
-            use crate::family::mem::phase_residency::{
-                DEFAULT_MIN_NET_GAIN_MS, PhaseResidencyConfig, PhaseResidencyController,
-                PhaseThroughput, ResidencyGeometry, ResidencyMode, TransitionCostModel,
-            };
-            use crate::family::mem::resource_cost::warm_upload_prior_gib_s;
-            let mut phase_cfg = PhaseResidencyConfig::from_env()?;
-            if packed && !full_expert_fit && routed_layers > 0 && phase_cfg.resolved_enabled(true) {
-                phase_cfg.enabled = true;
-                // Require at least ~1.5 s net savings by default when using pinned DMA so tiny
-                // short-chat prompts (~39 tokens) stay in Mode H without churning VRAM.
-                if (phase_cfg.min_net_gain_ms - DEFAULT_MIN_NET_GAIN_MS).abs() < 1e-6
-                    && std::env::var_os("FIFI_PHASE_RESIDENCY_MIN_GAIN_MS").is_none()
-                {
-                    phase_cfg.min_net_gain_ms = 1_500.0;
-                }
-                let mut per_layer_total = vec![0u64; routed_layers];
-                for layer in &layers {
-                    if let Some(slot) = per_layer_total.get_mut(layer.layer as usize) {
-                        *slot = layer.parts.iter().map(|p| p.bytes.len() as u64).sum();
-                    }
-                }
-                let fallback_layer = (total_file_expert_bytes / routed_layers as u64).max(1);
-                for b in &mut per_layer_total {
-                    if *b == 0 {
-                        *b = fallback_layer;
-                    }
-                }
-                let free_above_headroom =
-                    (context.memory_info()?.free as u64).saturating_sub(device_headroom);
-                let expert_budget_bytes = resident
-                    .bytes()
-                    .saturating_add(free_above_headroom)
-                    .min(budget);
-                let geom = ResidencyGeometry::new(
-                    per_layer_total,
-                    layer_visit_counts.clone(),
-                    experts as usize,
-                    expert_budget_bytes,
-                )?;
-                let (hardware, _, initial_pcie) = resolve_cuda_context_link(&context);
-                let initial_warm_gb_s = warm_upload_prior_gib_s(initial_pcie, hardware);
-                let cost_model = TransitionCostModel {
-                    // Prior from the negotiated link or the device class (refined online via EWMA).
-                    warm_pcie_gb_s: initial_warm_gb_s,
-                    cache_reuse_fraction: 0.0,
-                    decode_preseed_fraction: phase_cfg.preseed_fraction,
-                    slot_rebuild_ms: 150.0,
-                    temp_headroom_bytes: device_headroom.min(256 << 20),
-                    ..Default::default()
-                };
-                let mut ctrl = PhaseResidencyController::new(
-                    geom,
-                    phase_cfg,
-                    cost_model,
-                    PhaseThroughput {
-                        prefill_tok_s: 13.2,
-                        decode_tok_s: 8.5,
-                    },
-                    PhaseThroughput {
-                        prefill_tok_s: 27.5,
-                        decode_tok_s: 4.0,
-                    },
-                    ResidencyMode::DecodeAdaptiveCache,
-                )
-                .with_hardware(hardware);
-                ctrl.observe_pcie_link(initial_pcie);
-                eprintln!(
-                    "Inkling Arm J phase residency armed {}",
-                    serde_json::json!({
-                        "activation": phase_cfg.activation_label(),
-                        "expert_budget_bytes": expert_budget_bytes,
-                        "breakeven_margin": phase_cfg.breakeven_margin,
-                        "min_net_gain_ms": phase_cfg.min_net_gain_ms,
-                        "min_dwell_turns": phase_cfg.min_dwell_turns,
-                        "preseed_fraction": phase_cfg.preseed_fraction,
-                        "pcie_link_gen": initial_pcie.map(|l| l.generation),
-                        "pcie_link_width": initial_pcie.map(|l| l.width),
-                        "initial_warm_pcie_gb_s": (initial_warm_gb_s * 1000.0).round() / 1000.0,
-                        "initial_warm_prior_is_measured": false,
-                        "hardware_class": format!("{hardware:?}"),
-                        "initial_whole_layers": resident.placement().full_layers(),
-                    })
-                );
-                Some(RefCell::new(PhaseResidencyRuntime {
-                    transition:
-                        crate::family::mem::residency_transition::PhaseTransitionRuntime::new(ctrl),
-                    aux: InklingPhaseAux {
-                        uploader: None,
-                        warm_history: BTreeMap::new(),
-                        routing_counts: vec![vec![0.0; experts as usize]; routed_layers],
-                    },
-                }))
-            } else {
-                None
-            }
+            None
         };
         let unresident = settle_projections(
             &optional,
@@ -3101,6 +3450,11 @@ impl GgufCuda {
             Switch::RequireResidentProjections.on(),
             Switch::WaitForProjections.on(),
         )?;
+        let supports_sm75 = || {
+            context
+                .device_attributes()
+                .is_ok_and(|attrs| attrs.compute_capability >= (7, 5))
+        };
         Ok(Self {
             step,
             token_controllers,
@@ -3109,8 +3463,8 @@ impl GgufCuda {
             dense,
             unresident,
             host_attention,
-            packed_gguf: packed,
-            group_projections,
+            packed_gguf: opts.packed,
+            group_projections: opts.group_projections,
             group_attention,
             batch_router: Switch::BatchRouter.on(),
             resident_attention,
@@ -3119,9 +3473,7 @@ impl GgufCuda {
             moe_scratch,
             decode_exact_q2_down: route_scratch.is_some()
                 && Switch::DecodeExactQ2Down.on()
-                && context
-                    .device_attributes()
-                    .is_ok_and(|attrs| attrs.compute_capability >= (7, 5)),
+                && supports_sm75(),
             route_scratch,
             batch_streamed,
             prefill_resident,
@@ -3130,21 +3482,17 @@ impl GgufCuda {
             device_prefill_wmma: device_prefill && Switch::DeviceExpertPrefillWmma.on(),
             device_prefill_grouped_dq: device_prefill
                 && Switch::DeviceExpertPrefillGroupedDq.on()
-                && context
-                    .device_attributes()
-                    .is_ok_and(|attrs| attrs.compute_capability >= (7, 5)),
+                && supports_sm75(),
             device_prompt_routing: device_prefill && Switch::DeviceRouting.on(),
             device_prefill_exact_tile: device_prefill
                 && Switch::DeviceExpertPrefillExactTile.on()
                 // The kernels use SM75 tensor-core instructions. A refused diagnostic keeps
                 // the baseline.
-                && context
-                    .device_attributes()
-                    .is_ok_and(|attrs| attrs.compute_capability >= (7, 5)),
+                && supports_sm75(),
             cold_controller,
             resident: RefCell::new(resident),
             routed_layers,
-            layer_visit_counts,
+            layer_visit_counts: stats.layer_visit_counts,
             experts_per_layer: experts,
             cache: RefCell::default(),
             cache_plan: RefCell::default(),
