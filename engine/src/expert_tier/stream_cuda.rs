@@ -118,7 +118,7 @@ impl CudaStreamBank {
 
     /// Stage only the NVMe subset. GPU/CPU assignments stay in their canonical tiers.
     /// The allocating context must be supplied; its typed copy API checks ownership.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn stage<'a, S: ExpertPayloadSource>(
         &'a mut self,
         ctx: &CudaContext,
@@ -222,7 +222,7 @@ impl CudaStreamBank {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn tail_ids(
     residency: &Residency,
     demand: &[ExpertId],
@@ -354,7 +354,6 @@ impl CudaBankLease<'_> {
         &self.bank.compute
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn bytes(&self) -> usize {
         self.bank.used
     }

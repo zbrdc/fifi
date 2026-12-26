@@ -5044,14 +5044,14 @@ impl DormantRecallStage {
     }
 
     #[cfg(unix)]
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn attach_shared_disk_budget(&mut self, budget: Arc<SharedDiskBudget>) {
         if let Some(spill) = self.nvme_spill.as_mut() {
             spill.attach_shared_budget(budget);
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
     pub(crate) fn nvme_physical_accounting(
         &self,
     ) -> Option<crate::family::expert_bank::host_tier::SlabPhysicalAccounting> {

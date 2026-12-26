@@ -95,7 +95,7 @@ pub(crate) enum Site {
     /// the branch output becomes the new current row, so a block starts at its first visit's
     /// attention. `repeat` places the visit in a range of layers the model visits more than
     /// once. A site with no query, no seal and no place in a repeat is [`Site::Plain`], and
-    /// [`Layer::check`] refuses it.
+    /// `Layer::check_with_external_routed` / `Layer::check_with` refuses it.
     DepthAttention {
         queries: [Option<String>; 2],
         seal: bool,
@@ -617,35 +617,23 @@ impl Layer {
         names
     }
 
-    /// Resolves every tensor the layer names, so a missing one stops a load and not a step.
-    #[cfg(feature = "native-cuda")]
-    #[allow(dead_code)]
-    pub(crate) fn check(
-        &self,
-        map: &Map<'_>,
-        delta: delta::Dims,
-        attend: Option<attend::Dims>,
-    ) -> Result<(), EngError> {
-        self.check_with_external_routed(map, delta, attend, false)
-    }
-
-    /// Like [`Self::check`], optionally skipping `Forward::Routed` stack validation in `CudaWeights`
-    /// when routed expert stacks are owned by an external [`crate::family::step::expert_store::CompactedExpertStore`].
-    #[cfg(feature = "native-cuda")]
-    pub(crate) fn check_with_external_routed(
-        &self,
-        map: &Map<'_>,
-        delta: delta::Dims,
-        attend: Option<attend::Dims>,
-        external_routed: bool,
-    ) -> Result<(), EngError> {
-        let site_norms = !matches!(self.site, Site::Plain | Site::Routed { .. });
+    fn check_norms_and_site<D: Device>(&self, map: &Map<'_, D>) -> Result<(), EngError> {
+        #[cfg(feature = "native-cuda")]
+        let (site_norms, missing_norm_msg) = (
+            !matches!(self.site, Site::Plain | Site::Routed { .. }),
+            "a plain or routed site needs the norm of both halves",
+        );
+        #[cfg(not(feature = "native-cuda"))]
+        let (site_norms, missing_norm_msg) = (
+            !matches!(self.site, Site::Plain),
+            "a plain site needs the norm of both halves",
+        );
         let single_half_ok = matches!(self.site, Site::Plain)
             && ((matches!(self.mixer, Mixer::None) && self.norms[1].is_some())
                 || (matches!(self.forward, Forward::None) && self.norms[0].is_some()));
         if !site_norms && !single_half_ok && self.norms.iter().any(Option::is_none) {
             return Err(EngError::BadRequest(format!(
-                "{}: a plain or routed site needs the norm of both halves",
+                "{}: {missing_norm_msg}",
                 map.family
             )));
         }
@@ -654,8 +642,11 @@ impl Layer {
         }
         let raws: Vec<&String> = match &self.site {
             Site::Plain => Vec::new(),
+            #[cfg(feature = "native-cuda")]
             Site::Routed { routers, .. } => routers.iter().flatten().collect(),
+            #[cfg(feature = "native-cuda")]
             Site::Mixed { halves } => halves.iter().flatten().collect(),
+            #[cfg(feature = "native-cuda")]
             Site::StaticHyper { halves } => {
                 if self.norms.iter().any(Option::is_some) {
                     return Err(EngError::BadRequest(format!(
@@ -689,27 +680,30 @@ impl Layer {
         for name in raws {
             map.raw(name)?;
         }
-        match &self.mixer {
-            Mixer::Delta { names, .. } => {
-                let _ = names.resolve(map, delta)?;
-            }
-            Mixer::Mamba { names, .. } => {
-                map.native(&names.in_proj)?;
-                map.native(&names.out_proj)?;
-                for n in [
-                    &names.conv_weight,
-                    &names.conv_bias,
-                    &names.dt_bias,
-                    &names.a,
-                    &names.d,
-                    &names.norm,
-                ] {
-                    map.raw(n)?;
-                }
-            }
-            Mixer::Attend { scoring, .. } => scoring.check(map, attend)?,
-            Mixer::None => {}
+        Ok(())
+    }
+
+    fn check_mamba<D: Device>(map: &Map<'_, D>, names: &MambaNames) -> Result<(), EngError> {
+        map.native(&names.in_proj)?;
+        map.native(&names.out_proj)?;
+        for n in [
+            &names.conv_weight,
+            &names.conv_bias,
+            &names.dt_bias,
+            &names.a,
+            &names.d,
+            &names.norm,
+        ] {
+            map.raw(n)?;
         }
+        Ok(())
+    }
+
+    fn check_forward<D: Device>(
+        &self,
+        map: &Map<'_, D>,
+        external_routed: bool,
+    ) -> Result<(), EngError> {
         match &self.forward {
             Forward::Dense(names) => names.iter().try_for_each(|n| map.native(n).map(drop)),
             Forward::DenseUngated { up, down, clamp } => {
@@ -763,6 +757,29 @@ impl Layer {
         }
     }
 
+    /// Resolves every tensor the layer names, stopping a load rather than a step if one is missing.
+    /// With `external_routed = true`, skips `Forward::Routed` stack validation because an external
+    /// [`crate::family::step::expert_store::CompactedExpertStore`] owns routed expert stacks.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn check_with_external_routed(
+        &self,
+        map: &Map<'_>,
+        delta: delta::Dims,
+        attend: Option<attend::Dims>,
+        external_routed: bool,
+    ) -> Result<(), EngError> {
+        self.check_norms_and_site(map)?;
+        match &self.mixer {
+            Mixer::Delta { names, .. } => {
+                let _ = names.resolve(map, delta)?;
+            }
+            Mixer::Mamba { names, .. } => Self::check_mamba(map, names)?,
+            Mixer::Attend { scoring, .. } => scoring.check(map, attend)?,
+            Mixer::None => {}
+        }
+        self.check_forward(map, external_routed)
+    }
+
     /// Resolves every tensor the layer names against a non-CUDA weight map.
     #[cfg(not(feature = "native-cuda"))]
     pub(crate) fn check<D: Device>(&self, map: &Map<'_, D>) -> Result<(), EngError> {
@@ -778,45 +795,7 @@ impl Layer {
         delta: Option<delta::Dims>,
         attend: Option<attend::Dims>,
     ) -> Result<(), EngError> {
-        let site_norms = !matches!(self.site, Site::Plain);
-        let single_half_ok = matches!(self.site, Site::Plain)
-            && ((matches!(self.mixer, Mixer::None) && self.norms[1].is_some())
-                || (matches!(self.forward, Forward::None) && self.norms[0].is_some()));
-        if !site_norms && !single_half_ok && self.norms.iter().any(Option::is_none) {
-            return Err(EngError::BadRequest(format!(
-                "{}: a plain site needs the norm of both halves",
-                map.family
-            )));
-        }
-        for name in self.norms.iter().flatten() {
-            map.raw(name)?;
-        }
-        let raws: Vec<&String> = match &self.site {
-            Site::Plain => Vec::new(),
-            Site::Gated { halves } => {
-                halves
-                    .iter()
-                    .flat_map(|half| &half[1..])
-                    .try_for_each(|matrix| map.native(matrix).map(drop))?;
-                halves.iter().map(|half| &half[0]).collect()
-            }
-            Site::PostNorm { post, scale, .. } => post.iter().chain(scale.iter()).collect(),
-            Site::DepthAttention {
-                queries: [None, None],
-                seal: false,
-                repeat: Repeat::Step,
-            } => {
-                return Err(EngError::BadRequest(format!(
-                    "{}: a depth-attention site with no query, no seal and no repeat is a plain \
-                     site",
-                    map.family
-                )));
-            }
-            Site::DepthAttention { queries, .. } => queries.iter().flatten().collect(),
-        };
-        for name in raws {
-            map.raw(name)?;
-        }
+        self.check_norms_and_site(map)?;
         match &self.mixer {
             Mixer::Delta { names, .. } => {
                 let Some(dims) = delta else {
@@ -827,70 +806,11 @@ impl Layer {
                 };
                 let _ = names.resolve_on(map, dims)?;
             }
-            Mixer::Mamba { names, .. } => {
-                map.native(&names.in_proj)?;
-                map.native(&names.out_proj)?;
-                for n in [
-                    &names.conv_weight,
-                    &names.conv_bias,
-                    &names.dt_bias,
-                    &names.a,
-                    &names.d,
-                    &names.norm,
-                ] {
-                    map.raw(n)?;
-                }
-            }
+            Mixer::Mamba { names, .. } => Self::check_mamba(map, names)?,
             Mixer::Attend { scoring, .. } => scoring.check_on(map, attend)?,
             Mixer::None => {}
         }
-        match &self.forward {
-            Forward::Dense(names) => names.iter().try_for_each(|n| map.native(n).map(drop)),
-            Forward::DenseUngated { up, down, clamp } => {
-                if !clamp.is_finite() {
-                    return Err(EngError::BadRequest(format!(
-                        "{}: ungated dense clamp must be finite",
-                        map.family
-                    )));
-                }
-                map.native(up)?;
-                map.native(down).map(drop)
-            }
-            Forward::Routed(names) => {
-                map.raw(&names.router)?;
-                if names.rule.has_shared() {
-                    if let Some(side) = names.rule.side() {
-                        map.raw(side)?;
-                    }
-                    names
-                        .stacks
-                        .iter()
-                        .chain(&names.shared)
-                        .try_for_each(|n| map.native(n).map(drop))
-                } else {
-                    names
-                        .stacks
-                        .iter()
-                        .try_for_each(|n| map.native(n).map(drop))
-                }
-            }
-            Forward::RoutedUngated {
-                router,
-                bias,
-                stacks,
-                shared,
-            } => {
-                map.raw(router)?;
-                if let Some(bias) = bias {
-                    map.raw(bias)?;
-                }
-                if let Some(shared) = shared {
-                    shared.iter().try_for_each(|n| map.native(n).map(drop))?;
-                }
-                stacks.iter().try_for_each(|n| map.native(n).map(drop))
-            }
-            Forward::StackedRouted | Forward::None => Ok(()),
-        }
+        self.check_forward(map, false)
     }
 }
 

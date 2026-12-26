@@ -1137,11 +1137,11 @@ impl PeerKvTier {
         victim: SlotHandle,
     ) -> Result<SpilledPeerBlock, EngError> {
         let src = self.slab.range(victim.byte_offset, victim.payload_bytes)?;
+        let mut payload =
+            crate::alloc_zeroed_bytes("peer_tier capture_slot_spill", victim.payload_bytes)?;
         peer_ctx.copy_to_pinned(&self.peer_stream, src, &mut self.spill_pinned, 0)?;
         self.peer_stream.record(&self.peer_done_event)?;
         self.spill_pinned.wait(&self.peer_done_event)?;
-        let mut payload =
-            crate::alloc_zeroed_bytes("peer_tier capture_slot_spill", victim.payload_bytes)?;
         self.spill_pinned.read(0, &mut payload)?;
         Ok(SpilledPeerBlock {
             chunk_id,
