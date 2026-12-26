@@ -479,6 +479,10 @@ pub(crate) fn mix_cuda(
 #[cfg(feature = "native-cuda")]
 pub(crate) type F32MambaStepOut = (Vec<f32>, Vec<u8>, Vec<u8>);
 
+/// Downloaded `(conv_layers, ssm_layers)` little-endian F32 byte vectors for a device mirror.
+#[cfg(feature = "native-cuda")]
+pub(crate) type F32MambaHostPair = (Vec<Vec<u8>>, Vec<Vec<u8>>);
+
 /// Device-resident F32 state pair (`conv`, `ssm`) for one Mamba-2 layer.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct F32MambaDeviceLayer {
@@ -975,7 +979,7 @@ impl F32MambaDeviceStep {
     pub(crate) fn download_mirror(
         &self,
         mirror: &F32MambaMirror,
-    ) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>), EngError> {
+    ) -> Result<F32MambaHostPair, EngError> {
         if !mirror.device_valid {
             return Err(EngError::BadRequest(
                 "step mamba: cannot read an invalid device mirror".into(),
@@ -2000,8 +2004,8 @@ mod tests {
             codes
                 .iter()
                 .map(|c| match c {
-                    0x38 => 1.0 * scale,
-                    0xb8 => -1.0 * scale,
+                    0x38 => scale,
+                    0xb8 => -scale,
                     0x30 => 0.5 * scale,
                     _ => unreachable!(),
                 })

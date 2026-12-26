@@ -1820,7 +1820,9 @@ impl<S: WeightSource> NemotronStack<S> {
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    fn download_dirty_mamba(&self) -> Result<Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)>, EngError> {
+    fn download_dirty_mamba(
+        &self,
+    ) -> Result<Option<crate::family::step::mamba::F32MambaHostPair>, EngError> {
         let guard = self.device_mamba.borrow();
         let Some(m) = guard.as_ref().filter(|m| m.is_dirty()) else {
             return Ok(None);

@@ -23,7 +23,8 @@ use crate::{
     family::{
         project::Projector,
         step::mamba::{
-            F32MambaDeviceStep, F32MambaLinear, F32MambaMirror, F32MambaWeights, MambaDims,
+            F32MambaDeviceStep, F32MambaHostPair, F32MambaLinear, F32MambaMirror, F32MambaWeights,
+            MambaDims,
         },
     },
     kernels::cuda::CudaContext,
@@ -526,7 +527,7 @@ impl CudaProjector {
     pub(crate) fn download_mamba_mirror(
         &self,
         mirror: &F32MambaMirror,
-    ) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>), EngError> {
+    ) -> Result<F32MambaHostPair, EngError> {
         let runner = self
             .mamba_runner
             .as_ref()
