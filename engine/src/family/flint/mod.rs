@@ -1,7 +1,5 @@
 //! Flint metadata, pinned startup, and the initial MLX execution path.
 
-#[allow(unused_imports)]
-pub(crate) use crate::family::prefill::mlx as chunk_plan;
 mod config;
 // Staged CUDA pieces of the GGUF path (the FFN frame, the K/V layout): tests run them; no
 // serving start calls them yet.

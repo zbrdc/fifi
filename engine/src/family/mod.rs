@@ -101,7 +101,25 @@ pub(crate) mod kv_ring;
 )]
 pub(crate) mod kvq_codec;
 pub(crate) mod mellum;
+pub(crate) mod mem;
 pub mod minicpm;
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) mod mlx_budget;
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) mod mlx_kv;
+pub(crate) mod mlx_report;
+#[cfg(all(
+    feature = "native-fault-qualification",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+mod mlx_stream_stats;
 pub(crate) mod muse_glimmer;
 pub mod nemochonk;
 pub mod nemotron;
@@ -136,30 +154,6 @@ pub(in crate::family) mod tensor_bytes;
     reason = "shared YaRN RoPE validation and scaling policy compiled and tested on host builds; family loaders adopt it incrementally"
 )]
 pub(crate) mod yarn_policy;
-// The memory facts and the numbers every host plan shares. The host reader inside is compiled
-// where it has a caller: every Linux build (the admission fits need the cgroup-aware probe)
-// and the test build.
-#[cfg(any(test, target_os = "linux"))]
-#[allow(dead_code, reason = "read only by the frozen EXL3 expert store")]
-pub(crate) mod host_admit;
-pub(crate) mod mem;
-#[cfg(any(
-    test,
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
-))]
-pub(crate) mod mlx_budget;
-#[cfg(any(
-    test,
-    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
-))]
-pub(crate) mod mlx_kv;
-pub(crate) mod mlx_report;
-#[cfg(all(
-    feature = "native-fault-qualification",
-    target_os = "macos",
-    target_arch = "aarch64"
-))]
-mod mlx_stream_stats;
 
 pub mod layer_weights;
 pub mod mapped_file;

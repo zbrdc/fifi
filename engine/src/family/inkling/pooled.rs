@@ -150,7 +150,6 @@ mod cuda {
     use crate::family::session_park::{AnchorKind, SessionParkStore};
     use crate::family::step::pooled_host::{
         BuiltPooledStep, POOLED_PREFIX_LIMITS, PooledDeviceStep, finish_pooled_step_host,
-        finish_pooled_step_host_with_ledger,
     };
     use crate::family::step::snapshot::{SnapshotShape, StateSnapshot};
     use crate::family::step::stepper::DeviceStep;
@@ -753,56 +752,6 @@ mod cuda {
     /// [`SessionParkStore`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_inkling_pooled_executor(
-        forward: CpuForward,
-        eos: Vec<u32>,
-        vocab: usize,
-        prefill_rows: usize,
-        prefix_reuse: bool,
-        prefix_path: String,
-        disk: Option<HostStoreDisk>,
-    ) -> Result<BuiltPooledStep<InklingPooledStep>, EngError> {
-        open_inkling_pooled_executor_inner(
-            forward,
-            eos,
-            vocab,
-            prefill_rows,
-            prefix_reuse,
-            prefix_path,
-            disk,
-            None,
-        )
-    }
-
-    /// Like [`open_inkling_pooled_executor`], attaching to an explicit shared [`ResourceLedger`].
-    #[allow(clippy::too_many_arguments)]
-    #[allow(
-        dead_code,
-        reason = "explicit ledger injection API for coordinators and multi-stepper consumers"
-    )]
-    pub(crate) fn open_inkling_pooled_executor_with_ledger(
-        forward: CpuForward,
-        eos: Vec<u32>,
-        vocab: usize,
-        prefill_rows: usize,
-        prefix_reuse: bool,
-        prefix_path: String,
-        disk: Option<HostStoreDisk>,
-        ledger: Arc<crate::family::mem::resource_ledger::ResourceLedger>,
-    ) -> Result<BuiltPooledStep<InklingPooledStep>, EngError> {
-        open_inkling_pooled_executor_inner(
-            forward,
-            eos,
-            vocab,
-            prefill_rows,
-            prefix_reuse,
-            prefix_path,
-            disk,
-            Some(ledger),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn open_inkling_pooled_executor_inner(
         mut forward: CpuForward,
         eos: Vec<u32>,
         vocab: usize,
@@ -810,7 +759,6 @@ mod cuda {
         prefix_reuse: bool,
         prefix_path: String,
         disk: Option<HostStoreDisk>,
-        ledger_override: Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
     ) -> Result<BuiltPooledStep<InklingPooledStep>, EngError> {
         let shape = forward.pooled_snapshot_shape()?;
         let park = forward.park.take();
@@ -824,44 +772,25 @@ mod cuda {
                 entries: 0,
             }
         };
-        match ledger_override {
-            Some(ledger) => finish_pooled_step_host_with_ledger(
-                device,
-                eos,
-                vocab,
-                prefill_rows.max(1),
-                max_seqs,
-                true,
-                shape,
-                prefix_limits,
-                disk,
-                park,
-                ledger,
-            ),
-            None => finish_pooled_step_host(
-                device,
-                eos,
-                vocab,
-                prefill_rows.max(1),
-                max_seqs,
-                true,
-                shape,
-                prefix_limits,
-                disk,
-                park,
-            ),
-        }
+        finish_pooled_step_host(
+            device,
+            eos,
+            vocab,
+            prefill_rows.max(1),
+            max_seqs,
+            true,
+            shape,
+            prefix_limits,
+            disk,
+            park,
+        )
     }
 }
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-#[allow(
-    unused_imports,
-    reason = "open_inkling_pooled_executor_with_ledger exported for coordinators and multi-stepper tests"
-)]
 pub(crate) use cuda::{
-    InklingPooledStep, arm_honeycomb_park, open_inkling_pooled_executor,
-    open_inkling_pooled_executor_with_ledger, restore_mixed_anchor, save_mixed_anchor,
+    InklingPooledStep, arm_honeycomb_park, open_inkling_pooled_executor, restore_mixed_anchor,
+    save_mixed_anchor,
 };
 
 /// Formats Inkling prefix save/restore I/O timing records with identical JSON telemetry across
