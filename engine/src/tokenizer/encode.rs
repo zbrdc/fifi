@@ -507,26 +507,14 @@ impl VocabPieces {
                 }
                 bytes[idx] = added_tok.content.as_bytes().to_vec();
             } else if let Some(raw_tok) = tok.id_to_token(id) {
-                if let Some(byte) = parse_byte_fallback(&raw_tok) {
-                    bytes[idx] = vec![byte];
-                } else if has_byte_level && let Some(raw_bytes) = decode_gpt2_byte_level(&raw_tok) {
-                    bytes[idx] = raw_bytes;
-                } else if let Ok(decoded) = tok.decode(&[id], false)
-                    && (!decoded.contains('\u{FFFD}') || raw_tok == "\u{FFFD}")
-                {
-                    let resolved = if has_metaspace
-                        && raw_tok.contains('▁')
-                        && !decoded.starts_with(' ')
-                        && let Some((anchor_id, ref anchor_str)) = metaspace_anchor
-                        && let Ok(pair) = tok.decode(&[anchor_id, id], false)
-                        && let Some(tail) = pair.strip_prefix(anchor_str)
-                        && tail.starts_with(' ')
-                    {
-                        tail.as_bytes().to_vec()
-                    } else {
-                        decoded.into_bytes()
-                    };
-                    bytes[idx] = resolved;
+                if let Some(piece) = decode_regular_piece(
+                    tok,
+                    id,
+                    &raw_tok,
+                    has_byte_level,
+                    metaspace_anchor.as_ref(),
+                ) {
+                    bytes[idx] = piece;
                 }
             } else {
                 is_special[idx] = true;
@@ -550,6 +538,35 @@ impl VocabPieces {
             plain_json_string_words,
         }
     }
+}
+
+fn decode_regular_piece(
+    tok: &tokenizers::Tokenizer,
+    id: u32,
+    raw_tok: &str,
+    has_byte_level: bool,
+    metaspace_anchor: Option<&(u32, String)>,
+) -> Option<Vec<u8>> {
+    if let Some(byte) = parse_byte_fallback(raw_tok) {
+        return Some(vec![byte]);
+    }
+    if has_byte_level && let Some(raw_bytes) = decode_gpt2_byte_level(raw_tok) {
+        return Some(raw_bytes);
+    }
+    let decoded = tok.decode(&[id], false).ok()?;
+    if decoded.contains('\u{FFFD}') && raw_tok != "\u{FFFD}" {
+        return None;
+    }
+    if raw_tok.contains('▁')
+        && !decoded.starts_with(' ')
+        && let Some((anchor_id, anchor_str)) = metaspace_anchor
+        && let Ok(pair) = tok.decode(&[*anchor_id, id], false)
+        && let Some(tail) = pair.strip_prefix(anchor_str.as_str())
+        && tail.starts_with(' ')
+    {
+        return Some(tail.as_bytes().to_vec());
+    }
+    Some(decoded.into_bytes())
 }
 
 fn decoder_has_byte_level(decoder: Option<&tokenizers::DecoderWrapper>) -> bool {
