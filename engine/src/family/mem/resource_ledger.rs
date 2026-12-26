@@ -13235,4 +13235,119 @@ mod tests {
             112 * MIB
         );
     }
+
+    #[test]
+    fn expert_ledger_binding_scoped_transient_isolates_snapshot_and_owner_overlays() {
+        let occ = crate::expert_tier::LayerOccupancySnapshot {
+            resident_bytes: 512 * MIB,
+            ..Default::default()
+        };
+
+        let ledger = Arc::new(ResourceLedger::discrete(4 * GIB, 8 * GIB));
+        let dev = PhysicalMemoryDomain::DiscreteDevice;
+        let mut binding = ExpertLedgerBinding::default();
+        binding.bind(&ledger, GIB, 64 * MIB, 16 * MIB, occ, false);
+
+        {
+            let _guard = binding
+                .scoped_transient(256 * MIB)
+                .expect("bound ledger returns transient peak guard");
+            assert_eq!(
+                ledger
+                    .snapshot()
+                    .category(dev, ResourceCategory::ExpertWeights)
+                    .transient_peak_bytes,
+                256 * MIB
+            );
+            binding.sync_device_staging(occ, 96 * MIB, false);
+            let during = ledger.snapshot();
+            assert_eq!(
+                during
+                    .category(dev, ResourceCategory::ExpertWeights)
+                    .transient_peak_bytes,
+                256 * MIB
+            );
+            assert_eq!(
+                during
+                    .category(dev, ResourceCategory::ExpertWeights)
+                    .occupied_bytes,
+                512 * MIB
+            );
+            assert_eq!(
+                during
+                    .category(dev, ResourceCategory::StagingBuffers)
+                    .occupied_bytes,
+                96 * MIB
+            );
+        }
+
+        let after = ledger.snapshot();
+        assert_eq!(
+            after
+                .category(dev, ResourceCategory::ExpertWeights)
+                .transient_peak_bytes,
+            0
+        );
+        assert_eq!(
+            after
+                .category(dev, ResourceCategory::ExpertWeights)
+                .occupied_bytes,
+            512 * MIB
+        );
+        assert_eq!(
+            after
+                .category(dev, ResourceCategory::StagingBuffers)
+                .occupied_bytes,
+            96 * MIB
+        );
+        assert_eq!(
+            after
+                .category(dev, ResourceCategory::StagingBuffers)
+                .peak_live_bytes,
+            96 * MIB
+        );
+
+        let unified = Arc::new(ResourceLedger::unified(8 * GIB, None));
+        let udev = PhysicalMemoryDomain::UnifiedMemory;
+        let mut ubinding = ExpertLedgerBinding::default();
+        ubinding.bind(&unified, GIB, 64 * MIB, 16 * MIB, occ, false);
+        {
+            let _guard = ubinding
+                .scoped_transient(192 * MIB)
+                .expect("bound unified ledger returns transient peak guard");
+            ubinding.sync_device_staging(occ, 80 * MIB, false);
+            let during = unified.snapshot();
+            assert_eq!(
+                during
+                    .category(udev, ResourceCategory::ExpertWeights)
+                    .transient_peak_bytes,
+                192 * MIB
+            );
+            assert_eq!(
+                during
+                    .category(udev, ResourceCategory::StagingBuffers)
+                    .occupied_bytes,
+                96 * MIB
+            );
+        }
+        let uafter = unified.snapshot();
+        assert_eq!(
+            uafter
+                .category(udev, ResourceCategory::ExpertWeights)
+                .transient_peak_bytes,
+            0
+        );
+        assert_eq!(
+            uafter
+                .category(udev, ResourceCategory::StagingBuffers)
+                .occupied_bytes,
+            96 * MIB
+        );
+        assert_eq!(
+            uafter
+                .category(udev, ResourceCategory::StagingBuffers)
+                .pinned_bytes,
+            16 * MIB
+        );
+    }
 }
