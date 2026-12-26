@@ -634,6 +634,26 @@ impl Config {
         if self.api_key_env.is_empty() {
             errors.push("api_key_env must name a variable".to_string());
         }
+        self.collect_tenant_errors(errors);
+        if self
+            .web_dir
+            .as_ref()
+            .is_some_and(|dir| dir.as_os_str().is_empty())
+        {
+            errors.push("web_dir must not be empty".to_string());
+        }
+        if self.engines.is_empty() {
+            errors.push("engines must list at least one engine".to_string());
+        }
+        if let Some(residency) = &self.residency {
+            self.collect_residency_errors(residency, errors);
+        }
+        for (index, engine) in self.engines.iter().enumerate() {
+            self.collect_engine_errors(index, engine, errors);
+        }
+    }
+
+    fn collect_tenant_errors(&self, errors: &mut Vec<String>) {
         for (tenant, env_var) in &self.tenant_keys_env {
             if tenant.is_empty() {
                 errors.push("tenant_keys_env tenant id must not be empty".to_string());
@@ -658,189 +678,113 @@ impl Config {
                 ));
             }
         }
-        if self
-            .web_dir
-            .as_ref()
-            .is_some_and(|dir| dir.as_os_str().is_empty())
-        {
-            errors.push("web_dir must not be empty".to_string());
-        }
-        if self.engines.is_empty() {
-            errors.push("engines must list at least one engine".to_string());
-        }
-        if let Some(residency) = &self.residency {
-            let env_raw = match std::env::var("FIFI_RESIDENCY_CO_RESIDENT") {
-                Ok(v) => Some(v),
-                Err(std::env::VarError::NotPresent) => None,
-                Err(std::env::VarError::NotUnicode(_)) => Some("\u{fffd}".to_string()),
-            };
-            match resolve_co_resident_admission_allowed(
-                residency.co_resident_admission,
-                env_raw.as_deref(),
-            ) {
-                Err(err) => errors.push(err),
-                Ok(true) => {
-                    if !(1..=4).contains(&residency.max_resident) {
-                        errors.push(
-                            "residency.max_resident must be between 1 and 4 when co_resident_admission is enabled"
-                                .to_string(),
-                        );
-                    }
-                }
-                Ok(false) => {
-                    if residency.max_resident != 1 {
-                        errors.push(
-                            "residency.max_resident must be 1 for single-GPU dynamic residency unless co_resident_admission is enabled"
-                                .to_string(),
-                        );
-                    }
-                }
-            }
-            if residency.max_resident > 1 {
-                if self.engines.len() < 2 {
+    }
+
+    fn collect_residency_errors(&self, residency: &ResidencyOptions, errors: &mut Vec<String>) {
+        let env_raw = match std::env::var("FIFI_RESIDENCY_CO_RESIDENT") {
+            Ok(v) => Some(v),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => Some("\u{fffd}".to_string()),
+        };
+        match resolve_co_resident_admission_allowed(
+            residency.co_resident_admission,
+            env_raw.as_deref(),
+        ) {
+            Err(err) => errors.push(err),
+            Ok(true) => {
+                if !(1..=4).contains(&residency.max_resident) {
                     errors.push(
-                        "residency.max_resident > 1 requires at least 2 configured engines"
+                        "residency.max_resident must be between 1 and 4 when co_resident_admission is enabled"
                             .to_string(),
                     );
                 }
-                collect_shared_kv_cache_dir_errors(&self.engines, errors);
             }
-            if !(1..=600).contains(&residency.drain_timeout_secs) {
-                errors.push("residency.drain_timeout_secs must be between 1 and 600".to_string());
-            }
-            if !(5..=900).contains(&residency.load_timeout_secs) {
-                errors.push("residency.load_timeout_secs must be between 5 and 900".to_string());
-            }
-            if residency.vram_tolerance_mib > 16384 {
-                errors.push("residency.vram_tolerance_mib must be at most 16384".to_string());
-            }
-            if let Some(initial) = &residency.initial_engine
-                && !self.engines.iter().any(|engine| &engine.id == initial)
-            {
-                errors.push(format!(
-                    "residency.initial_engine {initial} does not match any configured engine id"
-                ));
+            Ok(false) => {
+                if residency.max_resident != 1 {
+                    errors.push(
+                        "residency.max_resident must be 1 for single-GPU dynamic residency unless co_resident_admission is enabled"
+                            .to_string(),
+                    );
+                }
             }
         }
-        for (index, engine) in self.engines.iter().enumerate() {
-            if engine.id.is_empty() {
-                errors.push(format!("engines[{index}].id must not be empty"));
+        if residency.max_resident > 1 {
+            if self.engines.len() < 2 {
+                errors.push(
+                    "residency.max_resident > 1 requires at least 2 configured engines".to_string(),
+                );
             }
-            if engine.model.as_deref() == Some("") {
-                errors.push(format!("engines[{index}].model must not be empty"));
-            }
-            if engine.model_dir.as_os_str().is_empty() {
-                errors.push(format!("engines[{index}].model_dir must not be empty"));
-            }
-            if let Some(lists) = &engine.spell_check_terms {
-                if engine.spell_check.is_none() {
-                    errors.push(format!(
-                        "engines[{index}].spell_check_terms names word lists but spell_check names no dictionary to layer them onto"
-                    ));
-                }
-                for (position, list) in lists.iter().enumerate() {
-                    if list.as_os_str().is_empty() {
-                        errors.push(format!(
-                            "engines[{index}].spell_check_terms[{position}] must not be empty"
-                        ));
-                    }
-                }
-            }
-            if self.engines[..index]
-                .iter()
-                .any(|other| other.id == engine.id)
-            {
-                errors.push(format!("engine id {} is used twice", engine.id));
-            }
-            if engine.context_limit == Some(0) {
+            collect_shared_kv_cache_dir_errors(&self.engines, errors);
+        }
+        if !(1..=600).contains(&residency.drain_timeout_secs) {
+            errors.push("residency.drain_timeout_secs must be between 1 and 600".to_string());
+        }
+        if !(5..=900).contains(&residency.load_timeout_secs) {
+            errors.push("residency.load_timeout_secs must be between 5 and 900".to_string());
+        }
+        if residency.vram_tolerance_mib > 16384 {
+            errors.push("residency.vram_tolerance_mib must be at most 16384".to_string());
+        }
+        if let Some(initial) = &residency.initial_engine
+            && !self.engines.iter().any(|engine| &engine.id == initial)
+        {
+            errors.push(format!(
+                "residency.initial_engine {initial} does not match any configured engine id"
+            ));
+        }
+    }
+
+    fn collect_engine_errors(&self, index: usize, engine: &EngineConfig, errors: &mut Vec<String>) {
+        if engine.id.is_empty() {
+            errors.push(format!("engines[{index}].id must not be empty"));
+        }
+        if engine.model.as_deref() == Some("") {
+            errors.push(format!("engines[{index}].model must not be empty"));
+        }
+        if engine.model_dir.as_os_str().is_empty() {
+            errors.push(format!("engines[{index}].model_dir must not be empty"));
+        }
+        if let Some(lists) = &engine.spell_check_terms {
+            if engine.spell_check.is_none() {
                 errors.push(format!(
-                    "engines[{index}].context_limit must be greater than 0"
+                    "engines[{index}].spell_check_terms names word lists but spell_check names no dictionary to layer them onto"
                 ));
             }
-            if let Some(slo) = &engine.slo
-                && let Err(reason) = slo.try_to_slo_config()
-            {
-                errors.push(format!("engines[{index}].{reason}"));
-            }
-            for (field, value) in [
-                ("think_replay", engine.think_replay),
-                ("notice_toolwrap", engine.notice_toolwrap),
-            ] {
-                if value == Some(true) {
+            for (position, list) in lists.iter().enumerate() {
+                if list.as_os_str().is_empty() {
                     errors.push(format!(
-                        "engines[{index}].{field} can only opt out (false); omit it for the default"
+                        "engines[{index}].spell_check_terms[{position}] must not be empty"
                     ));
                 }
             }
-            if engine.fake.is_some() && engine.family != FAKE_FAMILY {
+        }
+        if self.engines[..index]
+            .iter()
+            .any(|other| other.id == engine.id)
+        {
+            errors.push(format!("engine id {} is used twice", engine.id));
+        }
+        if engine.context_limit == Some(0) {
+            errors.push(format!(
+                "engines[{index}].context_limit must be greater than 0"
+            ));
+        }
+        if let Some(slo) = &engine.slo
+            && let Err(reason) = slo.try_to_slo_config()
+        {
+            errors.push(format!("engines[{index}].{reason}"));
+        }
+        for (field, value) in [
+            ("think_replay", engine.think_replay),
+            ("notice_toolwrap", engine.notice_toolwrap),
+        ] {
+            if value == Some(true) {
                 errors.push(format!(
-                    "engines[{index}] sets fake, which only the {FAKE_FAMILY} family takes"
-                ));
-            }
-            if engine.context_limit.is_some()
-                && !super::family_registry::accepts_context_limit(engine.family.as_str())
-            {
-                errors.push(format!(
-                    "engines[{index}] sets context_limit, which only the {FAKE_FAMILY} family and the {INKLING_FAMILY}, {INKLING2_FAMILY}, {RAON1_FAMILY}, {MINICPM5_FAMILY}, {SENSENOVA_FAMILY}, {NEMOCHONK_FAMILY}, {MELLUM_FAMILY}, {FLINT_FAMILY}, and {} families take",
-                    crate::family::muse_glimmer::FAMILY
-                ));
-            }
-            if engine.family == INKLING_FAMILY
-                && let Err(error) = crate::family::inkling::inkling2_mini::factory::context_limit(
-                    engine.context_limit,
-                )
-            {
-                errors.push(format!(
-                    "engines[{index}].context_limit: {}",
-                    error.describe()
-                ));
-            }
-            if engine.family != FLASH_FAMILY && engine.flash_next.is_some() {
-                errors.push(format!(
-                    "engines[{index}] sets flash_next, which only the {FLASH_FAMILY} family takes"
-                ));
-            }
-            if engine.family != Q36_FAMILY
-                && engine.family != DENSE_FAMILY
-                && engine.qwen36.is_some()
-            {
-                errors.push(format!(
-                    "engines[{index}] sets qwen36, which only the {Q36_FAMILY} family or {DENSE_FAMILY} family takes"
-                ));
-            }
-            if engine.family != GEMMA4_FAMILY && engine.gemma4.is_some() {
-                errors.push(format!(
-                    "engines[{index}] sets gemma4, which only the {GEMMA4_FAMILY} family takes"
-                ));
-            }
-            if engine.family != NEMOTRON_FAMILY && engine.nemotron.is_some() {
-                errors.push(format!(
-                    "engines[{index}] sets nemotron, which only the {NEMOTRON_FAMILY} family takes"
-                ));
-            }
-            if engine.family == SENSENOVA_FAMILY
-                && !engine.tokenizer_dir.as_os_str().is_empty()
-                && let Err(error) =
-                    check_sensenova_tokenizer_path(&engine.model_dir, &engine.tokenizer_dir)
-            {
-                errors.push(format!("engines[{index}].tokenizer_dir: {error}"));
-            }
-            if engine.family == NEMOCHONK_FAMILY
-                && !engine.tokenizer_dir.as_os_str().is_empty()
-                && let Err(error) =
-                    check_nemochonk_tokenizer_path(&engine.model_dir, &engine.tokenizer_dir)
-            {
-                errors.push(format!("engines[{index}].tokenizer_dir: {error}"));
-            }
-            if !super::family_registry::is_known_family(&engine.family) {
-                errors.push(format!(
-                    "engine {} has family {}, which this build does not support (supported: {})",
-                    engine.id,
-                    engine.family,
-                    super::family_registry::family_names_joined()
+                    "engines[{index}].{field} can only opt out (false); omit it for the default"
                 ));
             }
         }
+        collect_engine_family_errors(index, engine, errors);
     }
 
     pub(crate) fn listen_address(&self) -> Result<SocketAddr, StartupError> {
@@ -918,6 +862,71 @@ impl KvCacheLockTarget {
             Self::ExplicitOrResolved(path) => path.display().to_string(),
             Self::DefaultFamily(subdir) => format!("default family cache dir ({subdir})"),
         }
+    }
+}
+
+fn collect_engine_family_errors(index: usize, engine: &EngineConfig, errors: &mut Vec<String>) {
+    if engine.fake.is_some() && engine.family != FAKE_FAMILY {
+        errors.push(format!(
+            "engines[{index}] sets fake, which only the {FAKE_FAMILY} family takes"
+        ));
+    }
+    if engine.context_limit.is_some()
+        && !super::family_registry::accepts_context_limit(engine.family.as_str())
+    {
+        errors.push(format!(
+            "engines[{index}] sets context_limit, which only the {FAKE_FAMILY} family and the {INKLING_FAMILY}, {INKLING2_FAMILY}, {RAON1_FAMILY}, {MINICPM5_FAMILY}, {SENSENOVA_FAMILY}, {NEMOCHONK_FAMILY}, {MELLUM_FAMILY}, {FLINT_FAMILY}, and {} families take",
+            crate::family::muse_glimmer::FAMILY
+        ));
+    }
+    if engine.family == INKLING_FAMILY
+        && let Err(error) =
+            crate::family::inkling::inkling2_mini::factory::context_limit(engine.context_limit)
+    {
+        errors.push(format!(
+            "engines[{index}].context_limit: {}",
+            error.describe()
+        ));
+    }
+    if engine.family != FLASH_FAMILY && engine.flash_next.is_some() {
+        errors.push(format!(
+            "engines[{index}] sets flash_next, which only the {FLASH_FAMILY} family takes"
+        ));
+    }
+    if engine.family != Q36_FAMILY && engine.family != DENSE_FAMILY && engine.qwen36.is_some() {
+        errors.push(format!(
+            "engines[{index}] sets qwen36, which only the {Q36_FAMILY} family or {DENSE_FAMILY} family takes"
+        ));
+    }
+    if engine.family != GEMMA4_FAMILY && engine.gemma4.is_some() {
+        errors.push(format!(
+            "engines[{index}] sets gemma4, which only the {GEMMA4_FAMILY} family takes"
+        ));
+    }
+    if engine.family != NEMOTRON_FAMILY && engine.nemotron.is_some() {
+        errors.push(format!(
+            "engines[{index}] sets nemotron, which only the {NEMOTRON_FAMILY} family takes"
+        ));
+    }
+    if engine.family == SENSENOVA_FAMILY
+        && !engine.tokenizer_dir.as_os_str().is_empty()
+        && let Err(error) = check_sensenova_tokenizer_path(&engine.model_dir, &engine.tokenizer_dir)
+    {
+        errors.push(format!("engines[{index}].tokenizer_dir: {error}"));
+    }
+    if engine.family == NEMOCHONK_FAMILY
+        && !engine.tokenizer_dir.as_os_str().is_empty()
+        && let Err(error) = check_nemochonk_tokenizer_path(&engine.model_dir, &engine.tokenizer_dir)
+    {
+        errors.push(format!("engines[{index}].tokenizer_dir: {error}"));
+    }
+    if !super::family_registry::is_known_family(&engine.family) {
+        errors.push(format!(
+            "engine {} has family {}, which this build does not support (supported: {})",
+            engine.id,
+            engine.family,
+            super::family_registry::family_names_joined()
+        ));
     }
 }
 
