@@ -78,100 +78,8 @@ impl CheckpointMatrix {
         kind: MatrixKind,
         permute: Option<RowPermutation>,
     ) -> Result<Self, EngError> {
-        if rows == 0 || cols == 0 {
-            return Err(bad(format!("tensor {name} has a zero dimension")));
-        }
-        let row_bytes = match kind {
-            MatrixKind::Bf16 | MatrixKind::Mxfp8 => cols
-                .checked_mul(2)
-                .ok_or_else(|| bad(format!("tensor {name} row byte size overflows")))?,
-            MatrixKind::Mxfp4 => {
-                if !cols.is_multiple_of(BLOCK) {
-                    return Err(bad(format!(
-                        "tensor {name} width {cols} is not a multiple of {BLOCK}"
-                    )));
-                }
-                cols / 2
-            }
-        };
-        if row_bytes > CHUNK_BYTES {
-            return Err(bad(format!(
-                "tensor {name} row of {row_bytes} bytes exceeds the host chunk"
-            )));
-        }
-        if let Some(perm) = permute {
-            let expected = perm
-                .groups
-                .checked_mul(perm.updates)
-                .and_then(|v| v.checked_mul(perm.width))
-                .ok_or_else(|| bad(format!("tensor {name} permutation overflows")))?;
-            if perm.groups == 0 || perm.updates == 0 || perm.width == 0 || expected != rows {
-                return Err(bad(format!(
-                    "tensor {name} permutation does not cover {rows} rows"
-                )));
-            }
-        }
-        let scale = match kind {
-            MatrixKind::Bf16 => None,
-            MatrixKind::Mxfp8 => {
-                if !cols.is_multiple_of(BLOCK) {
-                    return Err(bad(format!(
-                        "tensor {name} width {cols} is not a multiple of {BLOCK}"
-                    )));
-                }
-                Some(scale_name(&name, kind)?)
-            }
-            MatrixKind::Mxfp4 => {
-                if !cols.is_multiple_of(BLOCK) {
-                    return Err(bad(format!(
-                        "tensor {name} width {cols} is not a multiple of {BLOCK}"
-                    )));
-                }
-                Some(scale_name(&name, kind)?)
-            }
-        };
-        {
-            let guard = lock(&manifest)?;
-            let fact = guard
-                .tensor(&name)
-                .ok_or_else(|| bad(format!("tensor {name} is missing")))?;
-            let expected = match kind {
-                MatrixKind::Bf16 | MatrixKind::Mxfp8 => vec![rows as u64, cols as u64],
-                MatrixKind::Mxfp4 => vec![rows as u64, (cols / 2) as u64],
-            };
-            let expected_storage = match kind {
-                MatrixKind::Bf16 | MatrixKind::Mxfp8 => StorageClass::Bf16,
-                MatrixKind::Mxfp4 => StorageClass::PackedMxfp4,
-            };
-            if fact.shape != expected || fact.storage != expected_storage {
-                return Err(bad(format!(
-                    "tensor {name} has unexpected shape {:?} or storage {:?}",
-                    fact.shape, fact.storage
-                )));
-            }
-            if let Some(scale_name) = &scale {
-                let scale = guard
-                    .tensor(scale_name)
-                    .ok_or_else(|| bad(format!("scale tensor {scale_name} is missing")))?;
-                let (shape, storage) = match kind {
-                    MatrixKind::Mxfp8 => {
-                        (vec![rows as u64, (cols / BLOCK) as u64], StorageClass::F32)
-                    }
-                    MatrixKind::Mxfp4 => (
-                        vec![rows as u64, (cols / BLOCK) as u64],
-                        StorageClass::PackedMxfp4Scale,
-                    ),
-                    MatrixKind::Bf16 => unreachable!(),
-                };
-                if scale.shape != shape || scale.storage != storage {
-                    return Err(bad(format!(
-                        "scale tensor {scale_name} has unexpected shape {:?} or storage {:?}",
-                        scale.shape, scale.storage
-                    )));
-                }
-            }
-        }
-        Ok(Self {
+        let scale = validate_matrix_spec(&name, rows, cols, kind, permute)?;
+        let matrix = Self {
             manifest,
             name,
             scale,
@@ -179,7 +87,51 @@ impl CheckpointMatrix {
             rows,
             cols,
             permute,
-        })
+        };
+        matrix.validate_manifest()?;
+        Ok(matrix)
+    }
+
+    fn validate_manifest(&self) -> Result<(), EngError> {
+        let (name, rows, cols, kind) = (&self.name, self.rows, self.cols, self.kind);
+        let guard = lock(&self.manifest)?;
+        let fact = guard
+            .tensor(name)
+            .ok_or_else(|| bad(format!("tensor {name} is missing")))?;
+        let (shape, storage) = match kind {
+            MatrixKind::Bf16 | MatrixKind::Mxfp8 => {
+                (vec![rows as u64, cols as u64], StorageClass::Bf16)
+            }
+            MatrixKind::Mxfp4 => (
+                vec![rows as u64, (cols / 2) as u64],
+                StorageClass::PackedMxfp4,
+            ),
+        };
+        if fact.shape != shape || fact.storage != storage {
+            return Err(bad(format!(
+                "tensor {name} has unexpected shape {:?} or storage {:?}",
+                fact.shape, fact.storage
+            )));
+        }
+        let Some(scale_name) = self.scale.as_deref() else {
+            return Ok(());
+        };
+        let scale = guard
+            .tensor(scale_name)
+            .ok_or_else(|| bad(format!("scale tensor {scale_name} is missing")))?;
+        let storage = match kind {
+            MatrixKind::Mxfp8 => StorageClass::F32,
+            MatrixKind::Mxfp4 => StorageClass::PackedMxfp4Scale,
+            MatrixKind::Bf16 => unreachable!(),
+        };
+        let shape = vec![rows as u64, (cols / BLOCK) as u64];
+        if scale.shape != shape || scale.storage != storage {
+            return Err(bad(format!(
+                "scale tensor {scale_name} has unexpected shape {:?} or storage {:?}",
+                scale.shape, scale.storage
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -193,6 +145,59 @@ impl CheckpointMatrix {
     }
     fn scale_name(&self) -> Option<&str> {
         self.scale.as_deref()
+    }
+}
+
+fn validate_matrix_spec(
+    name: &str,
+    rows: usize,
+    cols: usize,
+    kind: MatrixKind,
+    permute: Option<RowPermutation>,
+) -> Result<Option<String>, EngError> {
+    if rows == 0 || cols == 0 {
+        return Err(bad(format!("tensor {name} has a zero dimension")));
+    }
+    let check_block = || {
+        if cols.is_multiple_of(BLOCK) {
+            return Ok(());
+        }
+        Err(bad(format!(
+            "tensor {name} width {cols} is not a multiple of {BLOCK}"
+        )))
+    };
+    let row_bytes = match kind {
+        MatrixKind::Bf16 | MatrixKind::Mxfp8 => cols
+            .checked_mul(2)
+            .ok_or_else(|| bad(format!("tensor {name} row byte size overflows")))?,
+        MatrixKind::Mxfp4 => {
+            check_block()?;
+            cols / 2
+        }
+    };
+    if row_bytes > CHUNK_BYTES {
+        return Err(bad(format!(
+            "tensor {name} row of {row_bytes} bytes exceeds the host chunk"
+        )));
+    }
+    if let Some(perm) = permute {
+        let expected = perm
+            .groups
+            .checked_mul(perm.updates)
+            .and_then(|v| v.checked_mul(perm.width))
+            .ok_or_else(|| bad(format!("tensor {name} permutation overflows")))?;
+        if perm.groups == 0 || perm.updates == 0 || perm.width == 0 || expected != rows {
+            return Err(bad(format!(
+                "tensor {name} permutation does not cover {rows} rows"
+            )));
+        }
+    }
+    match kind {
+        MatrixKind::Bf16 => Ok(None),
+        MatrixKind::Mxfp8 | MatrixKind::Mxfp4 => {
+            check_block()?;
+            scale_name(name, kind).map(Some)
+        }
     }
 }
 
