@@ -1,46 +1,43 @@
 //! Unified serving launcher for `nemotron_h_moe` GGUF models.
 //!
-//! - On CUDA Linux (`native-cuda`), launches directly onto Fifi's shared [`LoopStep`] +
-//!   [`CardDevice`] + [`serial_reuse_gguf_disk_with_lattice`] stack (`HostStoreDisk`
-//!   `step-state-v2`, `ResourceLedger`, `RecurrentKind::Mamba`, `PositionEncoding::None`) with
-//!   zero custom `ExecutorOps` implementation.
+//! - On CUDA Linux (`native-cuda`), launches directly onto Fifi's shared [`start_pure_attn_card`]
+//!   ([`LoopStep`] + [`CardDevice`] + pooled `PooledStepHost`/`SessionParkStore` on eligible
+//!   configs, or `serial_reuse_gguf_disk_with_lattice` on `FIFI_STEP_POOLED_SESSIONS=0` and on
+//!   configs rejected by `check_sessions()`), using `ResourceLedger`, `RecurrentKind::Mamba`, and
+//!   `PositionEncoding::None` with zero custom `ExecutorOps` implementation.
 //! - On non-CUDA hosts, serves through `SerialDecode<Step>` (CPU reference oracle).
 
 #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
 use std::path::Path;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-use std::{path::PathBuf, rc::Rc, sync::Arc, time::Instant};
+use std::path::PathBuf;
 
 #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) use crate::family::executor::StartedEngine;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 use crate::family::{
-    engine_announce::{bounded_context, spawn_planned_engine},
     kv_disk::KvCacheSettings,
-    project::cuda::{CudaWeights, served_admission},
     step::{
-        attend,
-        card_device::{CardDevice, acquire_card_guard, embed_table_keep_free},
-        delta,
+        attend, delta,
         dormant_exec::StepPlanSpec,
         expert_store,
         layout::{PositionEncoding, RecurrentKind},
         loop_shape::LoopShape,
-        loop_step::step::{LoopStep, MAX_SPLITS, Routing, StepSpec},
+        loop_step::{
+            serve::{PureAttnCardDesc, start_pure_attn_card},
+            step::{MAX_SPLITS, Routing, StepSpec},
+        },
         mamba, moe,
         prefill_geometry::PrefillGeometry,
         recipe::{dense_tensors, gate_fuses, tensors},
-        stepper::serial_reuse_gguf_disk_with_lattice,
     },
 };
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
-use crate::kernels::cuda::CudaContext;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 use crate::sched::worker::Engine;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 use crate::tokenizer::TokenizerIdentity;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-use crate::weights::{GgufLimits, GgufWeights};
+use crate::weights::GgufLimits;
 use crate::{EngError, sched::worker::ReadyNote};
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -154,9 +151,11 @@ fn step_spec_from_nemotron_h_moe(
     })
 }
 
-/// Starts a `nemotron_h_moe` hybrid Mamba-2 / NoPE GQA / ungated ReLU² MoE checkpoint on the
-/// unified CUDA [`LoopStep`] + [`CardDevice`] path with `HostStoreDisk` (`step-state-v2`) and
-/// `ResourceLedger`. Converts GGUF `blk.{i}.ssm_a` (`-exp(A_log)`) to `A_log` once at upload time.
+/// Starts a `nemotron_h_moe` checkpoint on CUDA via [`start_pure_attn_card`].
+/// Uses shared [`LoopStep`], [`CardDevice`], `HostStoreDisk`, and `ResourceLedger`.
+/// Uses `PooledStepHost` for configs accepted by `check_sessions()`, and `serial_reuse` for
+/// rejected configs or `FIFI_STEP_POOLED_SESSIONS=0`.
+/// Converts GGUF `blk.{i}.ssm_a` (`-exp(A_log)`) to `A_log` at upload time.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_cuda_engine(
@@ -173,100 +172,74 @@ pub(crate) fn start_cuda_engine(
 ) -> Result<(Engine, u32), EngError> {
     let header = crate::weights::shared_header(&file, limits.max_header_bytes)?;
     let spec = NemotronHMoeSpec::from_header_file(&header, &file)?;
-    bounded_context(FAMILY, context_limit, spec.context_length)?;
-    geometry.check_capacity(spec.hidden_size)?;
-    let mut guard = acquire_card_guard()?;
-    let requested = context_limit.map(|v| v as usize);
-    let piece = geometry.piece_rows;
-    let vocab = spec.vocab_size;
-    let hidden = spec.hidden_size;
-    let pos_enc = PositionEncoding::None;
-
-    spawn_planned_engine(piece, ready_note, "the card", move |stages, announce| {
-        let began = Instant::now();
-        let ctx = Rc::new(CudaContext::with_admission(&served_admission())?);
-        let gguf = Arc::new(GgufWeights::open_any_type(&file, limits, None)?);
-        let model_layers = spec.recipe_layers();
-        let all_names = tensors(&model_layers);
-        let dense = dense_tensors(&model_layers, Some("output.weight"));
-        let fuses = gate_fuses(&model_layers, spec.head_dim);
-        let (keep_free, _) = embed_table_keep_free(&gguf, true);
-        let (mut loaded, _plan) = expert_store::load_planned_native_dense(
-            ARCH,
-            &ctx,
-            &gguf,
-            &model_layers,
-            &all_names,
-            &dense,
-            &fuses,
-            keep_free,
-            &["FIFI_HOST_EXPERT_BYTES"],
-        )?;
-        // Convert GGUF ssm_a = -exp(A_log) -> A_log once on upload (zero runtime overhead).
-        for (i, kind) in spec.blocks.iter().enumerate() {
-            if *kind == BlockKind::Mamba {
-                let name = format!("blk.{i}.ssm_a");
-                loaded.map_raw_f32(&ctx, &name, |idx, a| {
-                    if !a.is_finite() || a >= 0.0 {
-                        return Err(EngError::Checkpoint(format!(
-                            "{FAMILY}: {name}[{idx}] = {a}; expected strictly negative finite -exp(A_log)"
-                        )));
-                    }
-                    Ok((-a).ln())
-                })?;
-            }
-        }
-        guard.commit();
-        let loaded: &'static CudaWeights = Box::leak(Box::new(loaded));
-        let mut expert_store = None;
-        let init = step_spec_from_nemotron_h_moe(&spec, false)?;
-        let mut step = LoopStep::open_spec_planned(
-            Rc::clone(&ctx),
-            loaded,
-            init.plan_spec,
-            spec.context_length as usize,
-            requested,
-            keep_free,
-            1,
-            true,
-            &mut expert_store,
-            piece,
-            |q8| step_spec_from_nemotron_h_moe(&spec, q8),
-        )?;
-        step.configure_dormant_identity(gguf.header(), true)?;
-        let numeric_path = step.numeric_path();
-        let rows = step.cache_rows();
-        let kv_fmt = step.kv_format_label();
-        let (kv_pair, kv_tx_id) = step.resolved_kv_identity();
-        stages.publish_kv_identity(kv_pair, kv_tx_id);
-        let device = CardDevice::new_for_shape(step, &gguf, vocab, hidden, 0)?;
-        announce(u32::try_from(rows).unwrap_or(u32::MAX));
-        let (plain, session) = serial_reuse_gguf_disk_with_lattice(
-            device,
-            eos,
-            sampler_vocab,
-            rows,
-            piece,
-            1,
-            FAMILY,
-            "step.nemotron_h_moe",
-            kv_cache.as_ref(),
-            prefix_reuse,
-            &file,
-            &header,
-            &text_identity,
-            &pos_enc,
-            numeric_path,
-        )?;
-        eprintln!(
-            "{ARCH} cuda: ready in {:.1} s; kv={kv_fmt} mamba={} moe={} attn={} (serial, prefix_reuse={prefix_reuse}) serves {rows} positions",
-            began.elapsed().as_secs_f64(),
+    let init = step_spec_from_nemotron_h_moe(&spec, false)?;
+    let desc = PureAttnCardDesc {
+        arch: ARCH,
+        family: FAMILY,
+        adapter: "step.nemotron_h_moe",
+        context: spec.context_length as usize,
+        vocab: spec.vocab_size,
+        hidden: spec.hidden_size,
+        gqa_group: spec.attention_heads / spec.kv_heads.max(1),
+        head_dim: spec.head_dim,
+        pos_enc: PositionEncoding::None,
+        ready_suffix: format!(
+            " mamba={} moe={} attn={}",
             spec.mamba_count(),
             spec.moe_count(),
             spec.attention_count(),
-        );
-        Ok((plain, session))
-    })
+        ),
+        serial_lattice: Some(1),
+        init_plan_spec: init.plan_spec,
+        dflash2: None,
+    };
+    let spec_for_load = spec.clone();
+    start_pure_attn_card(
+        file,
+        limits,
+        ready_note,
+        eos,
+        sampler_vocab,
+        text_identity,
+        kv_cache,
+        context_limit,
+        prefix_reuse,
+        geometry,
+        desc,
+        move |ctx, gguf, _file, _piece, _slack, _requested, keep_free| {
+            let model_layers = spec_for_load.recipe_layers();
+            let all_names = tensors(&model_layers);
+            let dense = dense_tensors(&model_layers, Some("output.weight"));
+            let fuses = gate_fuses(&model_layers, spec_for_load.head_dim);
+            let (mut loaded, _plan) = expert_store::load_planned_native_dense(
+                ARCH,
+                ctx,
+                gguf,
+                &model_layers,
+                &all_names,
+                &dense,
+                &fuses,
+                keep_free,
+                &["FIFI_HOST_EXPERT_BYTES"],
+            )?;
+            // Convert GGUF ssm_a = -exp(A_log) -> A_log once on upload (zero runtime overhead).
+            for (i, kind) in spec_for_load.blocks.iter().enumerate() {
+                if *kind == BlockKind::Mamba {
+                    let name = format!("blk.{i}.ssm_a");
+                    loaded.map_raw_f32(ctx, &name, |idx, a| {
+                        if !a.is_finite() || a >= 0.0 {
+                            return Err(EngError::Checkpoint(format!(
+                                "{FAMILY}: {name}[{idx}] = {a}; expected strictly negative finite -exp(A_log)"
+                            )));
+                        }
+                        Ok((-a).ln())
+                    })?;
+                }
+            }
+            Ok((loaded, None))
+        },
+        move |_slack, q8| step_spec_from_nemotron_h_moe(&spec, q8),
+    )
 }
 
 /// Non-CUDA reference host engine using shared `SerialDecode<Step>` directly (zero custom
@@ -457,7 +430,15 @@ mod tests {
     #[ignore = "real Cascade-3 IQ4_NL GPU benchmark: run explicitly via fifi-gpu-run -- --ignored --nocapture"]
     fn bench_cascade3_real_gguf_cuda() {
         use super::*;
+        use crate::family::project::cuda::{CudaWeights, served_admission};
+        use crate::family::step::card_device::{CardDevice, embed_table_keep_free};
+        use crate::family::step::loop_step::step::LoopStep;
         use crate::family::step::stepper::DeviceStep;
+        use crate::kernels::cuda::CudaContext;
+        use crate::weights::GgufWeights;
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use std::time::Instant;
 
         let Some(path) = std::env::var_os("FIFI_CASCADE3_GGUF").map(PathBuf::from) else {
             eprintln!("skipping bench_cascade3_real_gguf_cuda: set FIFI_CASCADE3_GGUF");
