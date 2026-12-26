@@ -87,7 +87,13 @@ mod tests {
         assert!(cut_rows(&mut Vec::new(), &[0; 24], 2, 4, 5, 3).is_err());
         assert!(pad_rows(&[0; 11], 2, 2, 4, 3).is_err());
         assert!(pad_rows(&[0; 12], 2, 5, 4, 3).is_err());
-        assert!(pad_rows(&[], usize::MAX, 1, 2, 1).is_err());
-        assert!(pad_rows(&[], 2, 0, usize::MAX, 1).is_err());
+        assert!(matches!(
+            pad_rows(&[], usize::MAX, 2, 2, 1),
+            Err(EngError::BadRequest(msg)) if msg.contains("too long")
+        ));
+        assert!(matches!(
+            pad_rows(&[], 2, 0, usize::MAX, 1),
+            Err(EngError::BadRequest(msg)) if msg.contains("too long")
+        ));
     }
 }
