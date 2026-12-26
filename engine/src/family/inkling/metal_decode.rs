@@ -331,6 +331,14 @@ impl InklingResidentDecode {
     }
 }
 
+struct ResidentLoad<'a, 'c> {
+    meta: &'a SafetensorsShardReader,
+    bytes: &'a [u8],
+    cfg: &'a InklingDecodeConfig<'c>,
+    load_vec: &'a mut dyn FnMut(&str, usize) -> Result<Vec<f32>, EngError>,
+    load_row: &'a mut dyn FnMut(&str, usize, usize) -> Result<Vec<f32>, EngError>,
+}
+
 impl MetalSafetensorsProjection {
     /// Marks GPU convolution histories unsynced (called on sequence reset or after host prefill).
     pub(crate) fn invalidate_resident_decode_convs(&self) {
@@ -383,6 +391,146 @@ impl MetalSafetensorsProjection {
         Ok(Some(out))
     }
 
+    fn ensure_bf16_resident(
+        &self,
+        meta: &SafetensorsShardReader,
+        bytes: &[u8],
+        name: &str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<bool, EngError> {
+        let Some(abs) = self.cached_bf16_start(meta, name, rows, cols)? else {
+            return Ok(false);
+        };
+        let len = checked_bf16_byte_len(rows, cols, "resident BF16 weight")?;
+        self.ensure_bf16_copy(bytes, abs, len)?;
+        Ok(true)
+    }
+
+    fn ensure_core_controllers(
+        &self,
+        rd: &mut InklingResidentDecode,
+        ld: &mut ResidentLoad<'_, '_>,
+        p: usize,
+    ) -> Result<bool, EngError> {
+        let (h, rank) = (ld.cfg.hidden, ld.cfg.gate_rank);
+        let base_row = 2 * (p - ld.cfg.core_start);
+        let mut ready = true;
+        for (kind, off, tag) in [
+            ("cross_pass_queries", 0usize, "attn"),
+            ("cross_pass_kv_queries", 0usize, "k"),
+            ("cross_pass_kv_queries", 1usize, "v"),
+            ("cross_pass_queries", 1usize, "mlp"),
+        ] {
+            let qname = format!("model.llm.middle_cycle_{kind}");
+            let key = format!("{qname}#{}", base_row + off);
+            rd.ensure_vec(&self.ctx, &key, || (ld.load_row)(&qname, base_row + off, h))?;
+            let ctrl = format!("model.llm.layers.{p}.controllers.{tag}");
+            for (part, r, c) in [
+                ("down", rank, 2 * h),
+                ("gain", h, rank),
+                ("forget", h, rank),
+            ] {
+                let nm = format!("{ctrl}.{part}_weight");
+                ready &= self.ensure_bf16_resident(ld.meta, ld.bytes, &nm, r, c)?;
+            }
+        }
+        Ok(ready)
+    }
+
+    fn ensure_layer_resident(
+        &self,
+        rd: &mut InklingResidentDecode,
+        ld: &mut ResidentLoad<'_, '_>,
+        visit: &LayerVisit,
+    ) -> Result<bool, EngError> {
+        let cfg = ld.cfg;
+        let (h, q_ch) = (cfg.hidden, cfg.q_heads * RELATIVE_HEAD_DIM);
+        let (kv_ch, rel_len) = (cfg.kv_heads * RELATIVE_HEAD_DIM, cfg.q_heads * cfg.d_rel);
+        let (p, local) = (visit.weight_layer, visit.attention == Attention::Local);
+        let layer = format!("model.llm.layers.{p}");
+        let attn = format!("{layer}.attn");
+        let mut ready = true;
+
+        let (n_q_rows, norms, ks_suf): (usize, &[&str], &str) = if local {
+            (1, &["attn_norm"], "weight")
+        } else {
+            (
+                3,
+                &["q_input_norm", "k_input_norm", "v_input_norm"],
+                "static_w",
+            )
+        };
+        if let Some(qidx) = p.checked_sub(1) {
+            let qname = format!("model.llm.attn_res.attn_queries.{qidx}");
+            for r in 0..n_q_rows {
+                let key = format!("{qname}#{r}");
+                rd.ensure_vec(&self.ctx, &key, || (ld.load_row)(&qname, r, h))?;
+            }
+        }
+        for an in norms {
+            let nn = format!("{layer}.{an}.weight");
+            rd.ensure_vec(&self.ctx, &nn, || (ld.load_vec)(&nn, h))?;
+        }
+        if p >= cfg.core_start && p < cfg.core_end {
+            ready &= self.ensure_core_controllers(rd, ld, p)?;
+        }
+        let kv_taps = cfg.kv_heads * SCONV_TAPS;
+        for (nm, r, c) in [
+            ("wq_du.weight", q_ch, h),
+            ("wk_dv.weight", kv_ch, h),
+            ("wv_dv.weight", kv_ch, h),
+            ("wr_du.weight", rel_len, h),
+            ("attn_sink_proj.weight", cfg.q_heads, h),
+            ("gate_attn.weight", q_ch, h),
+            ("wo_ud.weight", h, q_ch),
+        ] {
+            ready &= self.ensure_bf16_resident(ld.meta, ld.bytes, &format!("{attn}.{nm}"), r, c)?;
+        }
+        if !local {
+            for nm in ["k_sconv.weight_proj", "v_sconv.weight_proj"] {
+                let name = format!("{attn}.{nm}");
+                ready &= self.ensure_bf16_resident(ld.meta, ld.bytes, &name, kv_taps, h)?;
+            }
+        }
+        let table_name = format!("{attn}.rel_logits_proj.proj");
+        for (name, len) in [
+            (format!("{attn}.q_l2_clip.scale"), q_ch),
+            (format!("{attn}.rel_l2_clip.scale"), rel_len),
+            (format!("{attn}.k_sconv.{ks_suf}"), SCONV_TAPS * kv_ch),
+            (format!("{attn}.v_sconv.{ks_suf}"), SCONV_TAPS * kv_ch),
+        ] {
+            rd.ensure_vec(&self.ctx, &name, || (ld.load_vec)(&name, len))?;
+        }
+        if !self.rel_tables.borrow().contains_key(&table_name) {
+            let tbl = (ld.load_vec)(&table_name, cfg.d_rel * cfg.rel_extent)?;
+            self.ensure_rel_table(&table_name, &tbl)?;
+        }
+        for (name, len) in [
+            (format!("{layer}.attn_sconv.weight"), SCONV_TAPS * h),
+            (format!("{layer}.mlp_sconv.weight"), SCONV_TAPS * h),
+            (format!("model.llm.attn_res.mlp_queries.{p}"), h),
+            (format!("{layer}.mlp_norm.weight"), h),
+        ] {
+            rd.ensure_vec(&self.ctx, &name, || (ld.load_vec)(&name, len))?;
+        }
+        let gate = format!("{layer}.mlp.gate.weight");
+        ready &= self.ensure_bf16_resident(ld.meta, ld.bytes, &gate, cfg.n_routed_experts, h)?;
+        let r_bias = format!("{layer}.mlp.gate.bias");
+        rd.ensure_vec(&self.ctx, &r_bias, || {
+            (ld.load_vec)(&r_bias, cfg.n_routed_experts)
+        })?;
+        for suf in ["w13_weight", "w2_weight"] {
+            let name = format!("{layer}.mlp.experts.{suf}");
+            let stack = self.cached_moe_stack(ld.meta, ld.bytes, &name)?;
+            rd.ensure_moe_stack_resident(&self.ctx, &self.pages, ld.bytes, &stack)?;
+            rd.ensure_vec(&self.ctx, &format!("{name}#outer"), || {
+                Ok(stack.outer_scales.clone())
+            })?;
+        }
+        Ok(ready)
+    }
+
     /// Initializes shared GPU weight/conv caches (`resident_decode`) and syncs conv histories if
     /// needed. Returns `Ok(Some(n_pairs))` once all BF16 weights, 1D F32 weights, rel tables, and
     /// MoE stacks are resident on GPU, or `Ok(None)` if a required BF16 weight is unavailable.
@@ -398,10 +546,6 @@ impl MetalSafetensorsProjection {
         mut load_row: impl FnMut(&str, usize, usize) -> Result<Vec<f32>, EngError>,
     ) -> Result<Option<usize>, EngError> {
         let h = cfg.hidden;
-        let q_ch = cfg.q_heads * RELATIVE_HEAD_DIM;
-        let kv_ch = cfg.kv_heads * RELATIVE_HEAD_DIM;
-        let rel_len = cfg.q_heads * cfg.d_rel;
-
         if self.resident_decode.borrow().is_none() {
             let w2_0 = self.cached_moe_stack(
                 metadata,
@@ -413,6 +557,13 @@ impl MetalSafetensorsProjection {
         }
 
         let mut visit_bf16_ready = true;
+        let mut ld = ResidentLoad {
+            meta: metadata,
+            bytes: file_bytes,
+            cfg,
+            load_vec: &mut load_vec,
+            load_row: &mut load_row,
+        };
         let n_pairs;
         {
             let mut rd_opt = self.resident_decode.borrow_mut();
@@ -421,173 +572,27 @@ impl MetalSafetensorsProjection {
             if !rd.conv_synced {
                 rd.sync_convs_from_host(conv_tails)?;
             }
-
-            let ensure_bf16 = |name: &str, rows: usize, cols: usize| -> Result<bool, EngError> {
-                let Some(abs) = self.cached_bf16_start(metadata, name, rows, cols)? else {
-                    return Ok(false);
-                };
-                let weight_bytes = checked_bf16_byte_len(rows, cols, "resident BF16 weight")?;
-                self.ensure_bf16_copy(file_bytes, abs, weight_bytes)?;
-                Ok(true)
-            };
-
             if let Some(head_name) = output_head_name
-                && !ensure_bf16(head_name, cfg.vocab, h)?
+                && !self.ensure_bf16_resident(metadata, file_bytes, head_name, cfg.vocab, h)?
             {
                 visit_bf16_ready = false;
             }
             if rd.weights_cached {
                 return Ok(visit_bf16_ready.then_some(n_pairs));
             }
-
-            // Final query + final norm
-            rd.ensure_vec(&self.ctx, "model.llm.attn_res.output_query", || {
-                load_vec("model.llm.attn_res.output_query", h)
-            })?;
-            rd.ensure_vec(&self.ctx, "model.llm.norm.weight", || {
-                load_vec("model.llm.norm.weight", h)
-            })?;
-
-            // Visit-level & physical-layer weights
-            let roles = [("attn", 0usize), ("k", 1usize), ("v", 2usize)];
-            let attn_norm_names = ["q_input_norm", "k_input_norm", "v_input_norm"];
+            for name in ["model.llm.attn_res.output_query", "model.llm.norm.weight"] {
+                rd.ensure_vec(&self.ctx, name, || (ld.load_vec)(name, h))?;
+            }
             let mut seen_phys = [false; 64];
-            for &visit in cfg.visits {
+            for visit in cfg.visits {
                 let p = visit.weight_layer;
                 if seen_phys.get(p).copied().unwrap_or(false) {
                     continue;
                 }
-                if p < seen_phys.len() {
-                    seen_phys[p] = true;
+                if let Some(slot) = seen_phys.get_mut(p) {
+                    *slot = true;
                 }
-                let layer = format!("model.llm.layers.{p}");
-                let local = visit.attention == Attention::Local;
-                let attn = format!("{layer}.attn");
-
-                // Attn depth-res queries (for physical > 0)
-                if let Some(qidx) = p.checked_sub(1) {
-                    let qname = format!("model.llm.attn_res.attn_queries.{qidx}");
-                    let n_rows = if local { 1 } else { 3 };
-                    for r in 0..n_rows {
-                        let key = format!("{qname}#{r}");
-                        rd.ensure_vec(&self.ctx, &key, || load_row(&qname, r, h))?;
-                    }
-                }
-                // Attention input norms
-                if local {
-                    let nn = format!("{layer}.attn_norm.weight");
-                    rd.ensure_vec(&self.ctx, &nn, || load_vec(&nn, h))?;
-                } else {
-                    for an in attn_norm_names {
-                        let nn = format!("{layer}.{an}.weight");
-                        rd.ensure_vec(&self.ctx, &nn, || load_vec(&nn, h))?;
-                    }
-                }
-                // Cross-pass controllers (core layers)
-                if p >= cfg.core_start && p < cfg.core_end {
-                    let base_row = 2 * (p - cfg.core_start);
-                    for (kind, off, tag) in [
-                        ("cross_pass_queries", 0usize, "attn"),
-                        ("cross_pass_kv_queries", 0usize, "k"),
-                        ("cross_pass_kv_queries", 1usize, "v"),
-                        ("cross_pass_queries", 1usize, "mlp"),
-                    ] {
-                        let qname = format!("model.llm.middle_cycle_{kind}");
-                        let key = format!("{qname}#{}", base_row + off);
-                        rd.ensure_vec(&self.ctx, &key, || load_row(&qname, base_row + off, h))?;
-                        let ctrl = format!("{layer}.controllers.{tag}");
-                        for (part, r, c) in [
-                            ("down", cfg.gate_rank, 2 * h),
-                            ("gain", h, cfg.gate_rank),
-                            ("forget", h, cfg.gate_rank),
-                        ] {
-                            if !ensure_bf16(&format!("{ctrl}.{part}_weight"), r, c)? {
-                                visit_bf16_ready = false;
-                            }
-                        }
-                    }
-                }
-                // Attention projections
-                let mut proj_reqs: Vec<(String, usize, usize)> = vec![
-                    (format!("{attn}.wq_du.weight"), q_ch, h),
-                    (format!("{attn}.wk_dv.weight"), kv_ch, h),
-                    (format!("{attn}.wv_dv.weight"), kv_ch, h),
-                    (format!("{attn}.wr_du.weight"), rel_len, h),
-                    (format!("{attn}.attn_sink_proj.weight"), cfg.q_heads, h),
-                    (format!("{attn}.gate_attn.weight"), q_ch, h),
-                    (format!("{attn}.wo_ud.weight"), h, q_ch),
-                ];
-                if !local {
-                    proj_reqs.push((
-                        format!("{attn}.k_sconv.weight_proj"),
-                        cfg.kv_heads * SCONV_TAPS,
-                        h,
-                    ));
-                    proj_reqs.push((
-                        format!("{attn}.v_sconv.weight_proj"),
-                        cfg.kv_heads * SCONV_TAPS,
-                        h,
-                    ));
-                }
-                for (nm, r, c) in proj_reqs {
-                    if !ensure_bf16(&nm, r, c)? {
-                        visit_bf16_ready = false;
-                    }
-                }
-                // Relative prep scales & sconv kernels & rel table
-                let qs = format!("{attn}.q_l2_clip.scale");
-                rd.ensure_vec(&self.ctx, &qs, || load_vec(&qs, q_ch))?;
-                let rs = format!("{attn}.rel_l2_clip.scale");
-                rd.ensure_vec(&self.ctx, &rs, || load_vec(&rs, rel_len))?;
-                let ks_name = if local {
-                    format!("{attn}.k_sconv.weight")
-                } else {
-                    format!("{attn}.k_sconv.static_w")
-                };
-                let vs_name = if local {
-                    format!("{attn}.v_sconv.weight")
-                } else {
-                    format!("{attn}.v_sconv.static_w")
-                };
-                rd.ensure_vec(&self.ctx, &ks_name, || {
-                    load_vec(&ks_name, SCONV_TAPS * kv_ch)
-                })?;
-                rd.ensure_vec(&self.ctx, &vs_name, || {
-                    load_vec(&vs_name, SCONV_TAPS * kv_ch)
-                })?;
-                let table_name = format!("{attn}.rel_logits_proj.proj");
-                if !self.rel_tables.borrow().contains_key(&table_name) {
-                    let tbl = load_vec(&table_name, cfg.d_rel * cfg.rel_extent)?;
-                    self.ensure_rel_table(&table_name, &tbl)?;
-                }
-                // Output & MLP sconv kernels + MLP depth query + MLP norm + router + MoE
-                let asconv = format!("{layer}.attn_sconv.weight");
-                rd.ensure_vec(&self.ctx, &asconv, || load_vec(&asconv, SCONV_TAPS * h))?;
-                let msconv = format!("{layer}.mlp_sconv.weight");
-                rd.ensure_vec(&self.ctx, &msconv, || load_vec(&msconv, SCONV_TAPS * h))?;
-                let mq = format!("model.llm.attn_res.mlp_queries.{p}");
-                rd.ensure_vec(&self.ctx, &mq, || load_vec(&mq, h))?;
-                let mn = format!("{layer}.mlp_norm.weight");
-                rd.ensure_vec(&self.ctx, &mn, || load_vec(&mn, h))?;
-                let r_gate = format!("{layer}.mlp.gate.weight");
-                if !ensure_bf16(&r_gate, cfg.n_routed_experts, h)? {
-                    visit_bf16_ready = false;
-                }
-                let r_bias = format!("{layer}.mlp.gate.bias");
-                rd.ensure_vec(&self.ctx, &r_bias, || {
-                    load_vec(&r_bias, cfg.n_routed_experts)
-                })?;
-                let w13_name = format!("{layer}.mlp.experts.w13_weight");
-                let w2_name = format!("{layer}.mlp.experts.w2_weight");
-                let w13 = self.cached_moe_stack(metadata, file_bytes, &w13_name)?;
-                let w2 = self.cached_moe_stack(metadata, file_bytes, &w2_name)?;
-                rd.ensure_moe_stack_resident(&self.ctx, &self.pages, file_bytes, &w13)?;
-                rd.ensure_moe_stack_resident(&self.ctx, &self.pages, file_bytes, &w2)?;
-                let w13_ok = format!("{w13_name}#outer");
-                rd.ensure_vec(&self.ctx, &w13_ok, || Ok(w13.outer_scales.clone()))?;
-                let w2_ok = format!("{w2_name}#outer");
-                rd.ensure_vec(&self.ctx, &w2_ok, || Ok(w2.outer_scales.clone()))?;
-                let _ = roles;
+                visit_bf16_ready &= self.ensure_layer_resident(rd, &mut ld, visit)?;
             }
             if visit_bf16_ready {
                 rd.weights_cached = true;
