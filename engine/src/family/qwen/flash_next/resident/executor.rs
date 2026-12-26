@@ -83,9 +83,10 @@ use crate::{
         mlx_budget::{DeviceBudget, PRESSURE_MARGIN},
         mlx_report::{MlxExecutionPlan, MlxPrefillMemory, PrefillReason},
         prompt_feed::{FeedPiece, PrefillPath, feed_prompt_rows},
+        sampler::Sampler,
         session::{
             DecodeSession, Limits, PrefixSlot, SaveKind, SnapshotBudget, StoreLimits, TokenStepper,
-            check_prompt,
+            check_prompt, sample_logits,
         },
     },
     kernels::{HostPages, MlxKernels},
@@ -217,6 +218,27 @@ impl TokenStepper for FlashStep<'_> {
                 operation: Self::OPERATION,
                 message: "the logits step returned no logits".to_string(),
             })
+    }
+
+    fn next_token(
+        &mut self,
+        token: u32,
+        sampler: &mut Sampler,
+        sampler_vocab: usize,
+    ) -> Result<u32> {
+        let vocab = self.decoder.weights.shape.vocab;
+        if sampler.can_take_device_greedy_vocab(sampler_vocab, vocab) {
+            if self.use_decode_cache
+                && let Some(cache) = &mut self.decoder.decode_cache
+            {
+                cache.start()?;
+            }
+            let picked = self.decoder.step_greedy(self.state, token, sampler_vocab)?;
+            sampler.accept_device_greedy(picked)?;
+            return Ok(picked);
+        }
+        let logits = self.logits(token)?;
+        sample_logits(Self::OPERATION, &logits, sampler, sampler_vocab)
     }
 
     fn fed(&self) -> usize {

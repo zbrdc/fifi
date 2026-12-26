@@ -1103,6 +1103,19 @@ impl MlxKernels {
         })
     }
 
+    /// Evaluates `eval_outputs` in one synchronization and reads `read_outputs` with zero extra
+    /// synchronizations. Every tensor in `read_outputs` must appear in `eval_outputs`.
+    pub fn evaluate_and_readback(
+        &mut self,
+        eval_outputs: &[&ExecutionTensor],
+        read_outputs: &[&ExecutionTensor],
+    ) -> Result<Vec<Tensor>, EngError> {
+        timing::timed(timing::Kind::Readback, || {
+            self.context
+                .evaluate_and_readback(eval_outputs, read_outputs)
+        })
+    }
+
     /// Project one activation row through a packed `[out, in]` weight. Resident
     /// callers may supply any input shape with exactly `in` elements.
     pub(crate) fn qmm_row(

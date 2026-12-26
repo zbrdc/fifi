@@ -233,6 +233,16 @@ impl<'c> ResidentDecoder<'c> {
         step::step(self, state, token, mode)
     }
 
+    /// Runs one greedy decode token via shared raw BF16/F32 scanning. See `step::step_greedy`.
+    fn step_greedy(
+        &mut self,
+        state: &mut ResidentState,
+        token: u32,
+        sampler_vocab: usize,
+    ) -> Result<u32, EngError> {
+        step::step_greedy(self, state, token, sampler_vocab)
+    }
+
     /// Maps the prefill page sets for chunks of up to `max_tokens` tokens, in one wave per layer.
     /// Call it once per prompt, before its first `prefill`. See `prefill::step::open`.
     fn open_prefill(&mut self, max_tokens: u32) -> Result<(), EngError> {

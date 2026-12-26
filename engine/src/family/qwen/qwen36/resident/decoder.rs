@@ -896,6 +896,16 @@ impl<'c> ResidentDecoder<'c> {
         step::step(self, state, token, mode)
     }
 
+    /// Runs one greedy decode token via shared raw BF16/F32 scanning. See `step::step_greedy`.
+    pub(super) fn step_greedy(
+        &mut self,
+        state: &mut ResidentState,
+        token: u32,
+        sampler_vocab: usize,
+    ) -> Result<u32, EngError> {
+        step::step_greedy(self, state, token, sampler_vocab)
+    }
+
     /// Runs a prompt in chunks. See `prefill::step::prefill`.
     ///
     /// The chunks run in `Prompt` mode except the last, which runs in `mode`. The result is that of

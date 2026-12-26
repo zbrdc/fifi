@@ -53,7 +53,44 @@ pub(super) fn step(
     let growth = super::state::advance_charge(state, &decoder.weights, 1)?;
     let permit = decoder.budget.acquire_growth(growth)?;
     let old = state.begin();
-    run(decoder, state, old, permit, token, mode)
+    run_inner(decoder, state, old, permit, token, mode, None).map(|out| out.0)
+}
+
+/// Runs one greedy decode token directly on raw logits.
+///
+/// Uses one evaluate synchronization. Rejects non-finite router health and non-finite logits in
+/// `0..vocab`. Picks the lowest index in `0..sampler_vocab`.
+pub(super) fn step_greedy(
+    decoder: &mut ResidentDecoder<'_>,
+    state: &mut ResidentState,
+    token: u32,
+    sampler_vocab: usize,
+) -> Result<u32, EngError> {
+    let vocab = decoder.weights.shape.vocab;
+    if sampler_vocab == 0 || sampler_vocab > vocab || u32::try_from(vocab).is_err() {
+        return Err(EngError::BadRequest(
+            "sampler vocabulary out of range".into(),
+        ));
+    }
+    state.check_step(&decoder.weights, decoder.context_limit)?;
+    let growth = super::state::advance_charge(state, &decoder.weights, 1)?;
+    let permit = decoder.budget.acquire_growth(growth)?;
+    let old = state.begin();
+    run_inner(
+        decoder,
+        state,
+        old,
+        permit,
+        token,
+        StepMode::Logits,
+        Some(sampler_vocab),
+    )
+    .and_then(|(_, picked)| {
+        picked.ok_or_else(|| EngError::Backend {
+            operation: "qwen36",
+            message: "greedy step produced no token".into(),
+        })
+    })
 }
 
 /// Reads the embedding row of `token`, imports it packed, and dequantizes it to `[1, hidden]` in
@@ -156,7 +193,8 @@ fn build_head(
     health: &Option<ExecutionTensor>,
     head_routing: Routing,
     mode: StepMode,
-) -> Result<Option<(ExecutionTensor, ExecutionTensor)>, EngError> {
+    greedy_raw: bool,
+) -> Result<Option<(ExecutionTensor, Option<ExecutionTensor>)>, EngError> {
     if mode == StepMode::Prompt {
         return Ok(None);
     }
@@ -169,6 +207,19 @@ fn build_head(
         .kernels
         .rms_norm(h, &weights.final_norm, weights.shape.eps)?;
     let logits = linear(ctx, &weights.lm_head, &final_h)?;
+    if greedy_raw {
+        let out = match (head_routing, health) {
+            (Routing::Host, _) => None,
+            (Routing::Device, Some(sum)) => Some(sum.share()),
+            (Routing::Device, None) => {
+                return Err(EngError::Backend {
+                    operation: "qwen36",
+                    message: "device routing produced no router health".into(),
+                });
+            }
+        };
+        return Ok(Some((logits, out)));
+    }
     let next = ctx.kernels.argmax(&logits, 1, false)?;
     let out = match (head_routing, health) {
         (Routing::Host, _) => next,
@@ -183,7 +234,7 @@ fn build_head(
             });
         }
     };
-    Ok(Some((logits, out)))
+    Ok(Some((logits, Some(out))))
 }
 
 fn concat_f32(
@@ -206,7 +257,7 @@ fn concat_f32(
 
 fn read_step_outputs(
     kernels: &mut MlxKernels,
-    head: &Option<(ExecutionTensor, ExecutionTensor)>,
+    head: &Option<(ExecutionTensor, Option<ExecutionTensor>)>,
     rows: &Option<ExecutionTensor>,
     route_rows: &Option<ExecutionTensor>,
     acc: StepAcc,
@@ -215,7 +266,8 @@ fn read_step_outputs(
 ) -> Result<StepResult, EngError> {
     let token = head
         .as_ref()
-        .map(|(_, o)| read_head(kernels, o, head_routing, shape.0))
+        .and_then(|(_, o)| o.as_ref())
+        .map(|o| read_head(kernels, o, head_routing, shape.0))
         .transpose()?;
     let logits = match (head, acc.mode) {
         (Some((l, _)), StepMode::Logits | StepMode::Record) => Some(values(kernels, l)?),
@@ -246,6 +298,61 @@ fn read_step_outputs(
     })
 }
 
+fn read_greedy_raw(
+    kernels: &mut MlxKernels,
+    head: &Option<(ExecutionTensor, Option<ExecutionTensor>)>,
+    outputs: &[&ExecutionTensor],
+    vocab: usize,
+    sampler_vocab: usize,
+) -> Result<(StepResult, Option<u32>), EngError> {
+    let Some((logits, health_opt)) = head else {
+        return Err(EngError::Backend {
+            operation: "qwen36",
+            message: "greedy step produced no head".into(),
+        });
+    };
+    let mut read_list = vec![logits];
+    if let Some(health) = health_opt {
+        read_list.push(health);
+    }
+    let host = kernels.evaluate_and_readback(outputs, &read_list)?;
+    if let Some(h_tensor) = host.get(1) {
+        let h_val = h_tensor
+            .host_bytes()
+            .filter(|_| h_tensor.dtype() == Dtype::F32)
+            .and_then(|b| <[u8; 4]>::try_from(b).ok())
+            .map(f32::from_le_bytes)
+            .ok_or_else(|| EngError::Backend {
+                operation: "qwen36",
+                message: "the device head did not return a router health value".into(),
+            })?;
+        if !h_val.is_finite() {
+            return Err(EngError::Backend {
+                operation: "route_experts",
+                message: "router probabilities must be finite and non-negative".into(),
+            });
+        }
+    }
+    let id = crate::kernels::mlx::greedy::scan_greedy_bytes(
+        &host[0],
+        logits.dtype(),
+        vocab as u32,
+        sampler_vocab,
+        "qwen36",
+    )?;
+    Ok((
+        StepResult {
+            window_logits: None,
+            token: Some(id),
+            logits: None,
+            layer_out: None,
+            routes: None,
+            probs: None,
+        },
+        Some(id),
+    ))
+}
+
 /// Builds the token graph, evaluates it once, reads back, and commits. `permit` moves into the
 /// commit. Every earlier return drops it.
 pub(super) fn run(
@@ -256,6 +363,18 @@ pub(super) fn run(
     token: u32,
     mode: StepMode,
 ) -> Result<StepResult, EngError> {
+    run_inner(decoder, state, old, permit, token, mode, None).map(|out| out.0)
+}
+
+fn run_inner(
+    decoder: &mut ResidentDecoder<'_>,
+    state: &mut ResidentState,
+    old: Vec<LayerState>,
+    permit: GrowthPermit,
+    token: u32,
+    mode: StepMode,
+    greedy_vocab: Option<usize>,
+) -> Result<(StepResult, Option<u32>), EngError> {
     let (ckpt, routing, weights) = (decoder.ckpt, decoder.routing, &decoder.weights);
     let pos = state.pos();
     let mut timing = ForwardTiming::begin(&decoder.kernels, weights, pos);
@@ -306,7 +425,15 @@ pub(super) fn run(
     } else {
         routing
     };
-    let head = build_head(&mut ctx, weights, &h, &acc.health, head_routing, mode)?;
+    let head = build_head(
+        &mut ctx,
+        weights,
+        &h,
+        &acc.health,
+        head_routing,
+        mode,
+        greedy_vocab.is_some(),
+    )?;
     let route_rows =
         if mode == StepMode::Record && routing == Routing::Device && !acc.chosen.is_empty() {
             Some(concat_f32(&mut ctx, &acc.chosen, true)?)
@@ -325,7 +452,9 @@ pub(super) fn run(
         }
     }
     if let Some((logits, out)) = &head {
-        outputs.push(out);
+        if let Some(out) = out {
+            outputs.push(out);
+        }
         if matches!(mode, StepMode::Logits | StepMode::Record) {
             outputs.push(logits);
         }
@@ -340,21 +469,34 @@ pub(super) fn run(
     if let Some(probe) = graph_probe.as_mut() {
         probe(ctx.kernels, &outputs)?;
     }
-    ctx.kernels.evaluate(&outputs)?;
-    let result = read_step_outputs(
-        ctx.kernels,
-        &head,
-        &rows,
-        &route_rows,
-        acc,
-        head_routing,
-        (weights.shape.vocab, weights.shape.moe.experts),
-    )?;
+    let (result, picked) = if let Some(sampler_vocab) = greedy_vocab {
+        read_greedy_raw(
+            ctx.kernels,
+            &head,
+            &outputs,
+            weights.shape.vocab,
+            sampler_vocab,
+        )?
+    } else {
+        ctx.kernels.evaluate(&outputs)?;
+        (
+            read_step_outputs(
+                ctx.kernels,
+                &head,
+                &rows,
+                &route_rows,
+                acc,
+                head_routing,
+                (weights.shape.vocab, weights.shape.moe.experts),
+            )?,
+            None,
+        )
+    };
     state.commit(layers, permit)?;
     if let Some(timing) = timing {
         timing.finish(ctx.kernels, 1, mode);
     }
-    Ok(result)
+    Ok((result, picked))
 }
 
 /// Shared state guards for the solo and batched decode paths.
@@ -1053,6 +1195,43 @@ mod tests {
                     want,
                     "{routing:?} {mode:?}"
                 );
+            }
+        }
+        // Greedy raw skips argmax and combines evaluate + readback into one sync.
+        for (routing, want) in [(Routing::Device, 3), (Routing::Host, 10)] {
+            decoder.set_routing(routing);
+            let mut state = decoder.zero_state().unwrap();
+            let before = syncs(&decoder.kernels);
+            let _ = decoder.step_greedy(&mut state, 1, 8).unwrap();
+            assert_eq!(
+                syncs(&decoder.kernels) - before,
+                want,
+                "{routing:?} step_greedy"
+            );
+        }
+    }
+
+    #[test]
+    fn step_greedy_matches_logits_for_full_and_narrow_vocab() {
+        use crate::family::{sampler::Sampler, session::sample_logits};
+        let _serial = crate::native_test_lock();
+        let (ckpt, _) = setup();
+        let (mut decoder, _) = decoder_and_oracle(&ckpt, 1024);
+        let vocab = decoder.weights.shape.vocab;
+        for routing in [Routing::Device, Routing::Host] {
+            decoder.set_routing(routing);
+            for sv in [vocab, vocab / 2] {
+                let mut s_ref = decoder.zero_state().unwrap();
+                let logits = decoder
+                    .step(&mut s_ref, 2, StepMode::Logits)
+                    .unwrap()
+                    .logits
+                    .unwrap();
+                let mut sampler = Sampler::greedy();
+                let want = sample_logits("qwen36", &logits, &mut sampler, sv).unwrap();
+                let mut s_fast = decoder.zero_state().unwrap();
+                let got = decoder.step_greedy(&mut s_fast, 2, sv).unwrap();
+                assert_eq!(got, want, "{routing:?} sv={sv}");
             }
         }
     }

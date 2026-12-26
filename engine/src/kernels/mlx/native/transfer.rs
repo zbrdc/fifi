@@ -259,23 +259,53 @@ impl Context {
         first: &ExecutionTensor,
         second: &ExecutionTensor,
     ) -> Result<(Tensor, Tensor), EngError> {
+        let mut out = self.evaluate_and_readback(&[first, second], &[first, second])?;
+        let second = out.pop().expect("checked two outputs");
+        let first = out.pop().expect("checked two outputs");
+        Ok((first, second))
+    }
+
+    /// Evaluates `eval_outputs` in one synchronization and reads `read_outputs` without extra
+    /// synchronizations. Every tensor in `read_outputs` must appear in `eval_outputs`.
+    pub(in crate::kernels::mlx) fn evaluate_and_readback(
+        &mut self,
+        eval_outputs: &[&ExecutionTensor],
+        read_outputs: &[&ExecutionTensor],
+    ) -> Result<Vec<Tensor>, EngError> {
         let _dispatch = DispatchGuard::enter();
         self.check_ready()?;
         let state = self.state.as_ref().unwrap();
-        if first.owner_key() != state.owner || second.owner_key() != state.owner {
+        if eval_outputs.is_empty() || read_outputs.is_empty() {
+            return Err(EngError::BadRequest(
+                "evaluate_and_readback needs non-empty outputs".into(),
+            ));
+        }
+        if eval_outputs
+            .iter()
+            .chain(read_outputs.iter())
+            .any(|output| output.owner_key() != state.owner)
+        {
             return Err(EngError::BadRequest(
                 "execution tensor belongs to another native owner".into(),
             ));
         }
+        if read_outputs
+            .iter()
+            .any(|r| !eval_outputs.iter().any(|e| std::ptr::eq(*r, *e)))
+        {
+            return Err(EngError::BadRequest(
+                "every read output must be listed in eval_outputs".into(),
+            ));
+        }
         clear_message();
-        evaluate_raw(state, &[first, second])?;
-        let a = first.storage.readback(state.stream.0).inspect_err(|_| {
-            mark_failed();
-        })?;
-        let b = second.storage.readback(state.stream.0).inspect_err(|_| {
-            mark_failed();
-        })?;
-        Ok((a, b))
+        evaluate_raw(state, eval_outputs)?;
+        let mut out = Vec::with_capacity(read_outputs.len());
+        for source in read_outputs {
+            out.push(source.storage.readback(state.stream.0).inspect_err(|_| {
+                mark_failed();
+            })?);
+        }
+        Ok(out)
     }
 
     /// Evaluates several resident outputs with one synchronization.

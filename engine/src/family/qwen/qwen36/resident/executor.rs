@@ -264,6 +264,18 @@ impl TokenStepper for Q36Step<'_> {
             })
     }
 
+    fn next_token(&mut self, token: u32, sampler: &mut Sampler, sampler_vocab: usize) -> Result<u32> {
+        let vocab = self.decoder.weights.shape.vocab;
+        if self.first_logits.is_none() && sampler.can_take_device_greedy_vocab(sampler_vocab, vocab)
+        {
+            let picked = self.decoder.step_greedy(self.state, token, sampler_vocab)?;
+            sampler.accept_device_greedy(picked)?;
+            return Ok(picked);
+        }
+        let logits = self.logits(token)?;
+        sample_logits(Self::OPERATION, &logits, sampler, sampler_vocab)
+    }
+
     fn fed(&self) -> usize {
         // The token-side session consumes the prepared row through logits(), just like a solo
         // step. Until then it sees the pending position, including during cancellation.
@@ -414,6 +426,15 @@ impl TokenStepper for Q36WindowStep<'_> {
 
     fn logits(&mut self, token: u32) -> Result<Vec<f32>> {
         self.step.logits(token)
+    }
+
+    fn next_token(
+        &mut self,
+        token: u32,
+        sampler: &mut Sampler,
+        sampler_vocab: usize,
+    ) -> Result<u32> {
+        self.step.next_token(token, sampler, sampler_vocab)
     }
 
     fn fed(&self) -> usize {

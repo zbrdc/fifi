@@ -51,7 +51,7 @@ pub(super) fn step(
         cache.stats = super::decode_cache::CopyStats::default();
     }
     let old = state.begin();
-    let result = run(decoder, state, old, permit, token, mode);
+    let result = run(decoder, state, old, permit, token, mode, None).map(|out| out.0);
     decoder.slots.release_lent();
     #[cfg(feature = "native-fault-qualification")]
     if let (Ok(_), Some(timing)) = (&result, timing) {
@@ -63,6 +63,41 @@ pub(super) fn step(
     result
 }
 
+/// Runs one greedy decode token via shared raw BF16/F32 scanning without allocating a `Vec<f32>`.
+pub(super) fn step_greedy(
+    decoder: &mut ResidentDecoder<'_>,
+    state: &mut ResidentState,
+    token: u32,
+    sampler_vocab: usize,
+) -> Result<u32, EngError> {
+    let vocab = decoder.weights.shape.vocab;
+    if sampler_vocab == 0 || sampler_vocab > vocab || u32::try_from(vocab).is_err() {
+        return Err(EngError::BadRequest(
+            "sampler vocabulary out of range".into(),
+        ));
+    }
+    state.check_step(&decoder.weights)?;
+    let growth = qsa_append_growth(&decoder.weights, state.pos(), 1)?;
+    let permit = decoder.budget.acquire_growth(growth)?;
+    let old = state.begin();
+    let result = run(
+        decoder,
+        state,
+        old,
+        permit,
+        token,
+        StepMode::Logits,
+        Some(sampler_vocab),
+    );
+    decoder.slots.release_lent();
+    result.and_then(|(_, picked)| {
+        picked.ok_or_else(|| EngError::Backend {
+            operation: "flash_next",
+            message: "greedy step produced no token".into(),
+        })
+    })
+}
+
 /// Builds the token graph, evaluates it once, reads back, and commits (host step.rs:168-254).
 /// `permit` moves into the commit. Every earlier return drops it.
 fn run(
@@ -72,7 +107,8 @@ fn run(
     permit: GrowthPermit,
     token: u32,
     mode: StepMode,
-) -> Result<StepResult, EngError> {
+    greedy_vocab: Option<usize>,
+) -> Result<(StepResult, Option<u32>), EngError> {
     let ckpt = decoder.ckpt;
     let weights = &decoder.weights;
     let shape = &weights.shape;
@@ -176,16 +212,26 @@ fn run(
     }
     let ple_ring =
         ple_ring.ok_or_else(|| EngError::BadRequest("the PLE layer did not run".into()))?;
-    let result = evaluate_and_readback(&mut ctx, weights, &h, &layers, &ple_ring, &records, mode)?;
+    let (result, picked) = evaluate_and_readback(
+        &mut ctx,
+        weights,
+        &h,
+        &layers,
+        &ple_ring,
+        &records,
+        mode,
+        greedy_vocab,
+    )?;
     state.commit(layers, ple_ring, start.history, permit)?;
     #[cfg(feature = "native-fault-qualification")]
     if let Some(routes) = routes {
         super::stream_timing::record_decode_routes(pos, &routes);
     }
-    Ok(result)
+    Ok((result, picked))
 }
 
 /// Builds the head and optional record tensor, evaluates once, and reads back requested outputs.
+#[allow(clippy::too_many_arguments)]
 fn evaluate_and_readback(
     ctx: &mut Ctx<'_>,
     weights: &ResidentWeights,
@@ -194,7 +240,8 @@ fn evaluate_and_readback(
     ple_ring: &ExecutionTensor,
     records: &[ExecutionTensor],
     mode: StepMode,
-) -> Result<StepResult, EngError> {
+    greedy_vocab: Option<usize>,
+) -> Result<(StepResult, Option<u32>), EngError> {
     let shape = &weights.shape;
     let want_logits = matches!(mode, StepMode::Record | StepMode::Logits);
     // Plan 2.6 step 3: the head. `Prompt` skips the mixer and `lm_head`.
@@ -231,6 +278,30 @@ fn evaluate_and_readback(
         }
     }
     outputs.extend(rows.as_ref());
+    if let Some(sampler_vocab) = greedy_vocab {
+        let Some((logits, _)) = &head else {
+            return Err(EngError::Backend {
+                operation: "flash_next",
+                message: "greedy step produced no head".into(),
+            });
+        };
+        let host = ctx.kernels.evaluate_and_readback(&outputs, &[logits])?;
+        let id = crate::kernels::mlx::greedy::scan_greedy_bytes(
+            &host[0],
+            logits.dtype(),
+            shape.vocab as u32,
+            sampler_vocab,
+            "flash_next",
+        )?;
+        return Ok((
+            StepResult {
+                token: Some(id),
+                logits: None,
+                layer_out: None,
+            },
+            Some(id),
+        ));
+    }
     ctx.kernels.evaluate(&outputs)?;
     let next_ref = head.as_ref().and_then(|(_, n)| n.as_ref());
     let token = next_ref
@@ -248,11 +319,14 @@ fn evaluate_and_readback(
         .as_ref()
         .map(|r| values(ctx.kernels, r).and_then(|v| split_rows(v, records.len())))
         .transpose()?;
-    Ok(StepResult {
-        token,
-        logits,
-        layer_out,
-    })
+    Ok((
+        StepResult {
+            token,
+            logits,
+            layer_out,
+        },
+        None,
+    ))
 }
 
 /// Reads the U32 `[1]` argmax back as one token inside the vocabulary. One synchronization.
@@ -997,6 +1071,28 @@ mod tests {
                 "a_failed_token_readback_publishes_nothing",
                 "10",
             );
+        }
+    }
+
+    #[test]
+    fn step_greedy_matches_logits_for_full_and_narrow_vocab() {
+        use crate::family::{sampler::Sampler, session::sample_logits};
+        let (ckpt, flash) = load();
+        let mut decoder =
+            ResidentDecoder::new(MlxKernels::try_new().unwrap(), &ckpt, &flash).unwrap();
+        let vocab = decoder.weights.shape.vocab;
+        for sv in [vocab, vocab / 2] {
+            let mut s_ref = decoder.zero_state().unwrap();
+            let logits = decoder
+                .step(&mut s_ref, 1, StepMode::Logits)
+                .unwrap()
+                .logits
+                .unwrap();
+            let mut sampler = Sampler::greedy();
+            let want = sample_logits("flash_next", &logits, &mut sampler, sv).unwrap();
+            let mut s_fast = decoder.zero_state().unwrap();
+            let got = decoder.step_greedy(&mut s_fast, 1, sv).unwrap();
+            assert_eq!(got, want, "sv={sv}");
         }
     }
 }

@@ -1401,8 +1401,12 @@ impl Sampler {
     /// Post-margin, uncaptured device-greedy check bounded to a non-empty `u32` tokenizer
     /// vocabulary within `1..=session_vocab`.
     #[cfg_attr(
-        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
-        allow(dead_code, reason = "called by CardSession::next_token")
+        not(any(
+            test,
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(dead_code, reason = "called by CUDA and MLX next_token paths")
     )]
     pub(crate) fn can_take_device_greedy_vocab(&self, vocab: usize, session_vocab: usize) -> bool {
         self.can_take_device_greedy(true, false)
