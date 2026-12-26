@@ -1000,6 +1000,122 @@ impl GgufHeader {
         self.meta_u64(key)
             .and_then(|value| u32::try_from(value).ok())
     }
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(
+            dead_code,
+            reason = "called by flint and muse_glimmer GGUF recipe parsers"
+        )
+    )]
+    pub(crate) fn meta_arch_nonzero_usize(&self, arch: &str, key: &str) -> Result<usize, EngError> {
+        self.meta_u32(&format!("{arch}.{key}"))
+            .map(|v| v as usize)
+            .filter(|v| *v > 0)
+            .ok_or_else(|| {
+                EngError::Checkpoint(format!("{arch}: {key} is missing, zero or not a u32"))
+            })
+    }
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(
+            dead_code,
+            reason = "called by flint and muse_glimmer GGUF recipe parsers"
+        )
+    )]
+    pub(crate) fn meta_arch_usize_or(&self, arch: &str, key: &str, default: usize) -> usize {
+        self.meta_u32(&format!("{arch}.{key}"))
+            .map_or(default, |v| v as usize)
+    }
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(
+            dead_code,
+            reason = "called by flint and muse_glimmer GGUF recipe parsers"
+        )
+    )]
+    pub(crate) fn meta_arch_positive_f32(&self, arch: &str, key: &str) -> Result<f32, EngError> {
+        match self.meta(&format!("{arch}.{key}")) {
+            Some(MetaValue::F32(v)) if v.is_finite() && *v > 0.0 => Ok(*v),
+            _ => Err(EngError::Checkpoint(format!(
+                "{arch}: {key} is missing or not a positive f32"
+            ))),
+        }
+    }
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(
+            dead_code,
+            reason = "called by flint and muse_glimmer GGUF recipe parsers"
+        )
+    )]
+    pub(crate) fn meta_arch_opt_positive_f32(
+        &self,
+        arch: &str,
+        key: &str,
+    ) -> Result<Option<f32>, EngError> {
+        match self.meta(&format!("{arch}.{key}")) {
+            None => Ok(None),
+            Some(MetaValue::F32(v)) if v.is_finite() && *v > 0.0 => Ok(Some(*v)),
+            Some(_) => Err(EngError::Checkpoint(format!(
+                "{arch}: {key} is not a positive finite f32"
+            ))),
+        }
+    }
+    #[cfg_attr(
+        not(any(
+            test,
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        )),
+        allow(
+            dead_code,
+            reason = "called by flint and muse_glimmer GGUF recipe parsers"
+        )
+    )]
+    pub(crate) fn decode_bool_array(
+        &self,
+        arch: &str,
+        full_key: &str,
+        expected_len: usize,
+        read_array: &mut impl FnMut(&ArrayMeta, &mut [u8]) -> Result<(), EngError>,
+    ) -> Result<Vec<bool>, EngError> {
+        let reject = |msg: String| EngError::Checkpoint(format!("{arch}: {msg}"));
+        let Some(MetaValue::Array(arr)) = self.meta(full_key) else {
+            return Err(reject(format!("{full_key} is missing or not a GGUF array")));
+        };
+        if arr.elem_type != 7 || arr.len as usize != expected_len {
+            return Err(reject(format!(
+                "{full_key} must be a bool[{expected_len}] array (got elem_type={}, len={})",
+                arr.elem_type, arr.len
+            )));
+        }
+        let len = usize::try_from(arr.byte_range.end.saturating_sub(arr.byte_range.start))
+            .map_err(|_| reject(format!("{full_key} byte range overflows usize")))?;
+        if len != expected_len {
+            return Err(reject(format!(
+                "{full_key} encoded byte length {len} differs from {expected_len}"
+            )));
+        }
+        let mut bytes = vec![0u8; len];
+        read_array(arr, &mut bytes)?;
+        Ok(bytes.into_iter().map(|b| b != 0).collect())
+    }
     pub fn tensors(&self) -> &[GgufTensor] {
         &self.tensors
     }

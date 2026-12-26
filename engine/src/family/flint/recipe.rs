@@ -59,32 +59,21 @@ fn reject(what: impl AsRef<str>) -> EngError {
 }
 
 fn meta_usize(header: &GgufHeader, key: &str) -> Result<usize, EngError> {
-    header
-        .meta_u32(&format!("{ARCH}.{key}"))
-        .map(|v| v as usize)
-        .filter(|v| *v > 0)
-        .ok_or_else(|| reject(format!("{key} is missing, zero or not a u32")))
+    header.meta_arch_nonzero_usize(ARCH, key)
 }
 
 fn meta_usize_or(header: &GgufHeader, key: &str, default: usize) -> usize {
-    header
-        .meta_u32(&format!("{ARCH}.{key}"))
-        .map_or(default, |v| v as usize)
+    header.meta_arch_usize_or(ARCH, key, default)
 }
 
 fn meta_f32(header: &GgufHeader, key: &str) -> Result<f32, EngError> {
-    match header.meta(&format!("{ARCH}.{key}")) {
-        Some(MetaValue::F32(v)) if v.is_finite() && *v > 0.0 => Ok(*v),
-        _ => Err(reject(format!("{key} is missing or not a positive f32"))),
-    }
+    header.meta_arch_positive_f32(ARCH, key)
 }
 
 fn meta_opt_f32(header: &GgufHeader, key: &str, default: f32) -> Result<f32, EngError> {
-    match header.meta(&format!("{ARCH}.{key}")) {
-        None => Ok(default),
-        Some(MetaValue::F32(v)) if v.is_finite() && *v > 0.0 => Ok(*v),
-        Some(_) => Err(reject(format!("{key} is not a positive finite f32"))),
-    }
+    Ok(header
+        .meta_arch_opt_positive_f32(ARCH, key)?
+        .unwrap_or(default))
 }
 
 fn decode_bool_array(
@@ -93,25 +82,7 @@ fn decode_bool_array(
     expected_len: usize,
     read_array: &mut impl FnMut(&ArrayMeta, &mut [u8]) -> Result<(), EngError>,
 ) -> Result<Vec<bool>, EngError> {
-    let Some(MetaValue::Array(arr)) = header.meta(key) else {
-        return Err(reject(format!("{key} is missing or not a GGUF array")));
-    };
-    if arr.elem_type != 7 || arr.len as usize != expected_len {
-        return Err(reject(format!(
-            "{key} must be a bool[{}] array (got elem_type={}, len={})",
-            expected_len, arr.elem_type, arr.len
-        )));
-    }
-    let len = usize::try_from(arr.byte_range.end.saturating_sub(arr.byte_range.start))
-        .map_err(|_| reject(format!("{key} byte range overflows usize")))?;
-    if len != expected_len {
-        return Err(reject(format!(
-            "{key} encoded byte length {len} differs from {expected_len}"
-        )));
-    }
-    let mut bytes = vec![0u8; len];
-    read_array(arr, &mut bytes)?;
-    Ok(bytes.into_iter().map(|b| b != 0).collect())
+    header.decode_bool_array(ARCH, key, expected_len, read_array)
 }
 
 impl FlintGgufSpec {
