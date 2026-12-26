@@ -161,138 +161,150 @@ async fn advance(mut state: Streaming) -> Option<(Vec<Event>, Streaming)> {
                 .map(|i| chunk_event(&ChatCompletionChunk::role_at(&state.head, i)))
                 .collect()
         }
-        Phase::Running => {
-            if let Some(ref mut running) = state.single {
-                match running.next().await {
-                    Ok(Step::Pieces(pieces)) => {
-                        let raw_lps = running.take_logprobs();
-                        piece_events(&mut state, 0, pieces, raw_lps)
-                    }
-                    Ok(Step::Done {
-                        pieces,
-                        finish,
-                        usage,
-                    }) => {
-                        state.phase = Phase::Finished;
-                        let raw_lps = running.take_logprobs();
-                        let (mut events, rem_lps) =
-                            piece_events_with_tail(&mut state, 0, pieces, raw_lps);
-                        events.push(last_single_event(&state, finish, usage, rem_lps));
-                        events.push(Event::default().data("[DONE]"));
-                        events
-                    }
-                    Ok(Step::Aborted) => {
-                        state.phase = Phase::Finished;
-                        Vec::new()
-                    }
-                    Err(error) => {
-                        state.phase = Phase::Finished;
-                        vec![error_event(&error, Some(running.partial_usage()))]
-                    }
-                }
-            } else {
-                match state.pending.next().await {
-                    Some((idx, Ok(Step::Pieces(pieces)), mut job)) => {
-                        let raw_lps = job.take_logprobs();
-                        let events = piece_events(&mut state, idx, pieces, raw_lps);
-                        state.pending.push(next_choice_fut(idx, job));
-                        events
-                    }
-                    Some((
-                        idx,
-                        Ok(Step::Done {
-                            pieces,
-                            finish,
-                            usage,
-                        }),
-                        mut job,
-                    )) => {
-                        let raw_lps = job.take_logprobs();
-                        state.total_completion_tokens = state
-                            .total_completion_tokens
-                            .saturating_add(usage.completion_tokens());
-                        if idx == 0 {
-                            state.reused_tokens = usage.reused_tokens();
-                        }
-                        let (mut events, rem_lps) =
-                            piece_events_with_tail(&mut state, idx, pieces, raw_lps);
-                        let is_last = state.pending.is_empty();
-                        let total_usage = Usage::new(
-                            state.prompt_tokens,
-                            state.total_completion_tokens,
-                            state.reused_tokens,
-                        );
-                        match state.shape {
-                            Shape::Chat => {
-                                events.push(chunk_event(&ChatCompletionChunk::last_with(
-                                    &state.head,
-                                    idx,
-                                    finish,
-                                    None,
-                                    rem_lps.into_chat(),
-                                )));
-                                if is_last {
-                                    state.phase = Phase::Finished;
-                                    if state.include_usage {
-                                        events.push(chunk_event(
-                                            &ChatCompletionChunk::usage_chunk(
-                                                &state.head,
-                                                total_usage,
-                                            ),
-                                        ));
-                                    }
-                                    events.push(Event::default().data("[DONE]"));
-                                }
-                            }
-                            Shape::Text => {
-                                let final_usage =
-                                    (is_last && state.include_usage).then_some(total_usage);
-                                events.push(chunk_event(&Completion::last_with(
-                                    &state.head,
-                                    idx,
-                                    finish,
-                                    final_usage,
-                                    rem_lps.into_text(),
-                                )));
-                                if is_last {
-                                    state.phase = Phase::Finished;
-                                    events.push(Event::default().data("[DONE]"));
-                                }
-                            }
-                        }
-                        events
-                    }
-                    Some((_, Ok(Step::Aborted), _)) => {
-                        if state.pending.is_empty() {
-                            state.phase = Phase::Finished;
-                            vec![Event::default().data("[DONE]")]
-                        } else {
-                            Vec::new()
-                        }
-                    }
-                    Some((_, Err(error), job)) => {
-                        state.phase = Phase::Finished;
-                        state.pending.clear();
-                        let mut partial = job.partial_usage();
-                        let agg = Usage::new(
-                            state.prompt_tokens,
-                            state
-                                .total_completion_tokens
-                                .saturating_add(partial.completion_tokens()),
-                            partial.reused_tokens(),
-                        );
-                        let _ = &mut partial;
-                        vec![error_event(&error, Some(agg))]
-                    }
-                    None => {
-                        state.phase = Phase::Finished;
-                        vec![Event::default().data("[DONE]")]
-                    }
-                }
-            }
-        }
+        Phase::Running if state.single.is_some() => advance_single(&mut state).await,
+        Phase::Running => advance_pending(&mut state).await,
     };
     Some((events, state))
+}
+
+async fn advance_single(state: &mut Streaming) -> Vec<Event> {
+    let running = state
+        .single
+        .as_mut()
+        .expect("advance_single called with no single job");
+    match running.next().await {
+        Ok(Step::Pieces(pieces)) => {
+            let raw_lps = running.take_logprobs();
+            piece_events(state, 0, pieces, raw_lps)
+        }
+        Ok(Step::Done {
+            pieces,
+            finish,
+            usage,
+        }) => {
+            let raw_lps = running.take_logprobs();
+            state.phase = Phase::Finished;
+            let (mut events, rem_lps) = piece_events_with_tail(state, 0, pieces, raw_lps);
+            events.push(last_single_event(state, finish, usage, rem_lps));
+            events.push(Event::default().data("[DONE]"));
+            events
+        }
+        Ok(Step::Aborted) => {
+            state.phase = Phase::Finished;
+            Vec::new()
+        }
+        Err(error) => {
+            let partial = running.partial_usage();
+            state.phase = Phase::Finished;
+            vec![error_event(&error, Some(partial))]
+        }
+    }
+}
+
+async fn advance_pending(state: &mut Streaming) -> Vec<Event> {
+    match state.pending.next().await {
+        Some((idx, Ok(Step::Pieces(pieces)), mut job)) => {
+            let raw_lps = job.take_logprobs();
+            let events = piece_events(state, idx, pieces, raw_lps);
+            state.pending.push(next_choice_fut(idx, job));
+            events
+        }
+        Some((
+            idx,
+            Ok(Step::Done {
+                pieces,
+                finish,
+                usage,
+            }),
+            job,
+        )) => finish_pending_choice(state, idx, pieces, finish, usage, job),
+        Some((_, Ok(Step::Aborted), _)) => {
+            if state.pending.is_empty() {
+                state.phase = Phase::Finished;
+                vec![Event::default().data("[DONE]")]
+            } else {
+                Vec::new()
+            }
+        }
+        Some((_, Err(error), job)) => {
+            state.phase = Phase::Finished;
+            state.pending.clear();
+            let mut partial = job.partial_usage();
+            let agg = Usage::new(
+                state.prompt_tokens,
+                state
+                    .total_completion_tokens
+                    .saturating_add(partial.completion_tokens()),
+                partial.reused_tokens(),
+            );
+            let _ = &mut partial;
+            vec![error_event(&error, Some(agg))]
+        }
+        None => {
+            state.phase = Phase::Finished;
+            vec![Event::default().data("[DONE]")]
+        }
+    }
+}
+
+fn finish_pending_choice(
+    state: &mut Streaming,
+    idx: u32,
+    pieces: Vec<Piece>,
+    finish: FinishReason,
+    usage: Usage,
+    mut job: RunningJob,
+) -> Vec<Event> {
+    let raw_lps = job.take_logprobs();
+    state.total_completion_tokens = state
+        .total_completion_tokens
+        .saturating_add(usage.completion_tokens());
+    if idx == 0 {
+        state.reused_tokens = usage.reused_tokens();
+    }
+    let (mut events, rem_lps) = piece_events_with_tail(state, idx, pieces, raw_lps);
+    let is_last = state.pending.is_empty();
+    let total_usage = Usage::new(
+        state.prompt_tokens,
+        state.total_completion_tokens,
+        state.reused_tokens,
+    );
+    match state.shape {
+        Shape::Chat => {
+            events.push(chunk_event(&ChatCompletionChunk::last_with(
+                &state.head,
+                idx,
+                finish,
+                None,
+                rem_lps.into_chat(),
+            )));
+            if is_last {
+                state.phase = Phase::Finished;
+                if state.include_usage {
+                    events.push(chunk_event(&ChatCompletionChunk::usage_chunk(
+                        &state.head,
+                        total_usage,
+                    )));
+                }
+                events.push(Event::default().data("[DONE]"));
+            }
+        }
+        Shape::Text => {
+            let final_usage = (is_last && state.include_usage).then_some(total_usage);
+            events.push(chunk_event(&Completion::last_with(
+                &state.head,
+                idx,
+                finish,
+                final_usage,
+                rem_lps.into_text(),
+            )));
+            if is_last {
+                state.phase = Phase::Finished;
+                events.push(Event::default().data("[DONE]"));
+            }
+        }
+    }
+    events
 }
 
 enum FormattedStepLogprobs {
