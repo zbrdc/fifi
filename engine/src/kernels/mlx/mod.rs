@@ -1091,6 +1091,17 @@ impl MlxKernels {
         timing::timed(timing::Kind::Readback, || self.context.readback(source))
     }
 
+    /// Evaluates two resident outputs in one synchronization and reads both back.
+    pub fn readback_pair(
+        &mut self,
+        first: &ExecutionTensor,
+        second: &ExecutionTensor,
+    ) -> Result<(Tensor, Tensor), EngError> {
+        timing::timed(timing::Kind::Readback, || {
+            self.context.readback_pair(first, second)
+        })
+    }
+
     /// Project one activation row through a packed `[out, in]` weight. Resident
     /// callers may supply any input shape with exactly `in` elements.
     pub(crate) fn qmm_row(

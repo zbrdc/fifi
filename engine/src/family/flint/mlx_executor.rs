@@ -15,8 +15,10 @@ use crate::{
         kv_disk::{AsyncDiskOwner, DiskOwner, HostStoreDisk, PumpPhase, SharedDiskBudget},
         mlx_budget::{self, RetentionAdmission},
         mlx_report::MlxExecutionPlan,
+        sampler::Sampler,
         session::{
             DecodeSession, Limits, PrefixStore, SaveKind, StoreLimits, TokenStepper, check_prompt,
+            sample_logits,
         },
     },
     tokenizer::DecodeBatch,
@@ -131,6 +133,24 @@ impl TokenStepper for Step<'_> {
                 operation: Self::OPERATION,
                 message: "the logits step returned no logits".into(),
             })
+    }
+
+    fn next_token(
+        &mut self,
+        token: u32,
+        sampler: &mut Sampler,
+        sampler_vocab: usize,
+    ) -> Result<u32> {
+        let head_vocab = super::mlx_route::VOCAB as usize;
+        if sampler.can_take_device_greedy_vocab(sampler_vocab, head_vocab) {
+            let visible = u32::try_from(sampler_vocab)
+                .map_err(|_| EngError::BadRequest("Flint sampler vocabulary exceeds u32".into()))?;
+            let id = self.model.step_greedy(self.state, token, visible)?;
+            sampler.accept_device_greedy(id)?;
+            return Ok(id);
+        }
+        let logits = self.logits(token)?;
+        sample_logits(Self::OPERATION, &logits, sampler, sampler_vocab)
     }
 
     fn fed(&self) -> usize {

@@ -193,6 +193,19 @@ fn chain_routes(rows: u32) -> bool {
     async_chain_flagged() && chain_routes_with(rows, prefill_chain_flagged())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeadMode {
+    None,
+    Logits,
+    Greedy(u32),
+}
+
+enum HeadResult {
+    None,
+    Logits(Vec<f32>),
+    Greedy(u32),
+}
+
 impl Model {
     /// Family-private teacher-forcing seam. No sampling, template, or public debug API.
     pub(super) fn step(
@@ -204,12 +217,49 @@ impl Model {
         self.prefill_rows(state, &[token], logits)
     }
 
+    /// Runs one greedy step over `sampler_vocab` visible ids without reading back full logits.
+    pub(super) fn step_greedy(
+        &mut self,
+        state: &mut State,
+        token: u32,
+        sampler_vocab: u32,
+    ) -> Result<u32> {
+        match self.run_rows(state, &[token], HeadMode::Greedy(sampler_vocab))? {
+            HeadResult::Greedy(id) => Ok(id),
+            _ => Err(EngError::Backend {
+                operation: "flint step",
+                message: "greedy step returned no token id".into(),
+            }),
+        }
+    }
+
     pub(super) fn prefill_rows(
         &mut self,
         state: &mut State,
         tokens: &[u32],
         logits: bool,
     ) -> Result<Option<Vec<f32>>> {
+        let mode = if logits {
+            HeadMode::Logits
+        } else {
+            HeadMode::None
+        };
+        match self.run_rows(state, tokens, mode)? {
+            HeadResult::None => Ok(None),
+            HeadResult::Logits(row) => Ok(Some(row)),
+            HeadResult::Greedy(_) => Err(EngError::Backend {
+                operation: "flint step",
+                message: "logits step returned a greedy token id".into(),
+            }),
+        }
+    }
+
+    fn run_rows(
+        &mut self,
+        state: &mut State,
+        tokens: &[u32],
+        mode: HeadMode,
+    ) -> Result<HeadResult> {
         if !state.valid {
             return Err(EngError::BadRequest(
                 "Flint state needs reset after a failed forward".into(),
@@ -229,7 +279,7 @@ impl Model {
         let timing = (self.streamed_expert_bytes != 0)
             .then(|| super::mlx_expert_timing::ForwardTiming::begin(&self.kernels, state.pos))
             .flatten();
-        let result = self.forward(state, tokens, logits);
+        let result = self.forward(state, tokens, mode);
         if result.is_ok() {
             state.valid = true;
             #[cfg(feature = "native-fault-qualification")]
@@ -240,12 +290,8 @@ impl Model {
         result
     }
 
-    fn forward(
-        &mut self,
-        state: &mut State,
-        tokens: &[u32],
-        logits: bool,
-    ) -> Result<Option<Vec<f32>>> {
+    fn forward(&mut self, state: &mut State, tokens: &[u32], mode: HeadMode) -> Result<HeadResult> {
+        let logits = mode != HeadMode::None;
         let rows = tokens.len() as u32;
         // The async chain takes only one-row chunks (see `chain_routes`): multi-row
         // chunks run the flag-off per-layer-fence path.
@@ -466,7 +512,8 @@ impl Model {
         }
         state.pos += rows; // bounded by ChunkCachePlan before any layer write
         if !logits {
-            return mlx_route::read_step(&mut self.kernels, None, &health);
+            return mlx_route::read_step(&mut self.kernels, None, &health)
+                .map(|_| HeadResult::None);
         }
         #[cfg(test)]
         let span = Span::begin(
@@ -488,10 +535,31 @@ impl Model {
             None,
             Some((logits.dtype(), logits.shape())),
         );
-        let row = mlx_route::read_step(&mut self.kernels, Some(&logits), &health)?;
+        let result = match mode {
+            HeadMode::Greedy(sampler_vocab) => {
+                mlx_route::read_greedy_step(&mut self.kernels, &logits, &health, sampler_vocab)
+                    .map(HeadResult::Greedy)
+            }
+            HeadMode::Logits => mlx_route::read_step(&mut self.kernels, Some(&logits), &health)
+                .and_then(|opt| {
+                    opt.map(HeadResult::Logits)
+                        .ok_or_else(|| EngError::Backend {
+                            operation: "flint step",
+                            message: "head returned no logits".into(),
+                        })
+                }),
+            HeadMode::None => Ok(HeadResult::None),
+        };
         #[cfg(test)]
-        span.finish(Some((Dtype::F32, &[1, 150_144])));
-        Ok(row)
+        if result.is_ok() {
+            let shape: &[u32] = if matches!(mode, HeadMode::Greedy(_)) {
+                &[1, 1]
+            } else {
+                &[1, mlx_route::VOCAB]
+            };
+            span.finish(Some((Dtype::F32, shape)));
+        }
+        result
     }
 }
 

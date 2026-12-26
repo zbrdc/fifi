@@ -6,7 +6,7 @@ use crate::{
 };
 
 type Result<T> = std::result::Result<T, EngError>;
-const VOCAB: u32 = 150_144;
+pub(super) const VOCAB: u32 = 150_144;
 
 pub(super) struct Route {
     pub(super) ids: BoundedIndices,
@@ -51,11 +51,7 @@ pub(super) fn select(k: &mut MlxKernels, raw: &ExecutionTensor) -> Result<Route>
     })
 }
 
-pub(super) fn read_step(
-    k: &mut MlxKernels,
-    logits: Option<&ExecutionTensor>,
-    health: &[ExecutionTensor],
-) -> Result<Option<Vec<f32>>> {
+fn validate_health_width(health: &[ExecutionTensor]) -> Result<u32> {
     let health_width = health
         .first()
         .and_then(|h| h.shape().first())
@@ -70,51 +66,11 @@ pub(super) fn read_step(
             "Flint router health must be matching F32[1+T] rows".into(),
         ));
     }
-    let flat = if let Some(logits) = logits {
-        if logits.shape() != [1, VOCAB] {
-            return Err(invalid("head returned an unexpected shape"));
-        }
-        // Preserve the head's BF16 publication; only widen its already-rounded values.
-        let logits = k.cast(logits, Dtype::F32)?;
-        Some(k.reshape(&logits, &[VOCAB])?)
-    } else {
-        None
-    };
-    let mut parts: Vec<_> = flat.iter().collect();
-    parts.extend(health.iter());
-    if parts.is_empty() {
-        return Ok(None);
-    }
-    let expected = u32::try_from(health.len())
-        .ok()
-        .and_then(|n| n.checked_mul(health_width))
-        .and_then(|n| n.checked_add(if logits.is_some() { VOCAB } else { 0 }))
-        .ok_or_else(|| EngError::MemoryPlan("Flint health export size overflows".into()))?;
-    let combined = k.concatenate(&parts, 0)?;
-    let host = k.readback(&combined)?;
-    checked_export(&host, expected, logits.is_some(), health_width)
+    Ok(health_width)
 }
 
-fn checked_export(
-    host: &Tensor,
-    expected: u32,
-    logits: bool,
-    health_width: u32,
-) -> Result<Option<Vec<f32>>> {
-    if host.dtype() != Dtype::F32 || host.shape() != [expected] {
-        return Err(invalid("step returned an unexpected dtype or shape"));
-    }
-    let bytes = host
-        .host_bytes()
-        .ok_or_else(|| invalid("step readback has no host bytes"))?;
-    let mut values: Vec<_> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|v| f32::from_le_bytes(*v))
-        .collect();
-    let count = if logits { VOCAB as usize } else { 0 };
-    for row in values[count..].chunks_exact(health_width as usize) {
+fn validate_health_rows(rows: &[f32], health_width: u32) -> Result<()> {
+    for row in rows.chunks_exact(health_width as usize) {
         if row[0] != 1.0 {
             return Err(invalid("router logits must be finite before sigmoid"));
         }
@@ -125,12 +81,185 @@ fn checked_export(
             return Err(invalid("router selected mass must be finite and positive"));
         }
     }
-    if logits {
-        values.truncate(count);
-        Ok(Some(values))
-    } else {
-        Ok(None)
+    Ok(())
+}
+
+fn read_f32_values(host: &Tensor, expected: u32) -> Result<Vec<f32>> {
+    if host.dtype() != Dtype::F32 || host.shape() != [expected] {
+        return Err(invalid("step returned an unexpected dtype or shape"));
     }
+    let bytes = host
+        .host_bytes()
+        .ok_or_else(|| invalid("step readback has no host bytes"))?;
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|v| f32::from_le_bytes(*v))
+        .collect())
+}
+
+fn merge_health(
+    k: &mut MlxKernels,
+    health: &[ExecutionTensor],
+    health_width: u32,
+) -> Result<Option<(ExecutionTensor, u32)>> {
+    if health.is_empty() {
+        return Ok(None);
+    }
+    let expected = u32::try_from(health.len())
+        .ok()
+        .and_then(|n| n.checked_mul(health_width))
+        .ok_or_else(|| EngError::MemoryPlan("Flint health export size overflows".into()))?;
+    let merged = match health {
+        [single] => single.share(),
+        many => {
+            let refs: Vec<_> = many.iter().collect();
+            k.concatenate(&refs, 0)?
+        }
+    };
+    Ok(Some((merged, expected)))
+}
+
+fn read_logits_with_health(
+    k: &mut MlxKernels,
+    logits: &ExecutionTensor,
+    health: &[ExecutionTensor],
+    health_width: u32,
+) -> Result<Tensor> {
+    let Some((merged, expected)) = merge_health(k, health, health_width)? else {
+        return k.readback(logits);
+    };
+    let (host_logits, host_health) = k.readback_pair(logits, &merged)?;
+    let values = read_f32_values(&host_health, expected)?;
+    validate_health_rows(&values, health_width)?;
+    Ok(host_logits)
+}
+
+fn validate_logits(logits: &ExecutionTensor) -> Result<Dtype> {
+    if logits.shape() != [1, VOCAB] {
+        return Err(invalid("head returned an unexpected shape"));
+    }
+    if !matches!(logits.dtype(), Dtype::Bf16 | Dtype::F32) {
+        return Err(invalid("step returned an unexpected dtype or shape"));
+    }
+    Ok(logits.dtype())
+}
+
+fn decode_logits_bytes(host: &Tensor, dtype: Dtype) -> Result<Vec<f32>> {
+    if host.dtype() != dtype || host.shape() != [1, VOCAB] {
+        return Err(invalid("step returned an unexpected dtype or shape"));
+    }
+    let bytes = host
+        .host_bytes()
+        .ok_or_else(|| invalid("step readback has no host bytes"))?;
+    Ok(match dtype {
+        Dtype::Bf16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16))
+            .collect(),
+        Dtype::F32 => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect(),
+        _ => return Err(invalid("step returned an unexpected dtype or shape")),
+    })
+}
+
+fn scan_greedy_f32(values: impl Iterator<Item = f32> + Clone, sampler_vocab: usize) -> Result<u32> {
+    let mut best_i = 0u32;
+    let mut best_v = f32::NEG_INFINITY;
+    let mut all_ok = true;
+    for (idx, v) in values.clone().take(sampler_vocab).enumerate() {
+        all_ok &= v.is_finite();
+        if v > best_v {
+            best_v = v;
+            best_i = idx as u32;
+        }
+    }
+    for v in values.skip(sampler_vocab) {
+        all_ok &= v.is_finite();
+    }
+    if !all_ok {
+        return Err(invalid("logits hold a non-finite value"));
+    }
+    Ok(best_i)
+}
+
+fn scan_greedy_bytes(host: &Tensor, dtype: Dtype, sampler_vocab: usize) -> Result<u32> {
+    if host.dtype() != dtype || host.shape() != [1, VOCAB] {
+        return Err(invalid("step returned an unexpected dtype or shape"));
+    }
+    let bytes = host
+        .host_bytes()
+        .ok_or_else(|| invalid("step readback has no host bytes"))?;
+    match dtype {
+        Dtype::Bf16 => scan_greedy_f32(
+            bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16)),
+            sampler_vocab,
+        ),
+        Dtype::F32 => scan_greedy_f32(
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c)),
+            sampler_vocab,
+        ),
+        _ => Err(invalid("step returned an unexpected dtype or shape")),
+    }
+}
+
+/// Reads router health and optional logits directly in BF16 or F32 without a device cast.
+///
+/// Widens BF16 on the host with zero precision loss and skips concatenating the logits row
+/// with the health scalars.
+pub(super) fn read_step(
+    k: &mut MlxKernels,
+    logits: Option<&ExecutionTensor>,
+    health: &[ExecutionTensor],
+) -> Result<Option<Vec<f32>>> {
+    let health_width = validate_health_width(health)?;
+    let dtype = logits.map(validate_logits).transpose()?;
+    if let Some((logits, dtype)) = logits.zip(dtype) {
+        let host = read_logits_with_health(k, logits, health, health_width)?;
+        return decode_logits_bytes(&host, dtype).map(Some);
+    }
+    let Some((merged, expected)) = merge_health(k, health, health_width)? else {
+        return Ok(None);
+    };
+    let host = k.readback(&merged)?;
+    let values = read_f32_values(&host, expected)?;
+    validate_health_rows(&values, health_width)?;
+    Ok(None)
+}
+
+/// Reads the greedy token id directly from raw BF16 or F32 logits without a device cast.
+///
+/// Evaluates logits and router health in one readback scope, skips the 600,576-byte `Vec<f32>`
+/// allocation, checks finiteness across all `VOCAB` ids, and picks the lowest-index winner in
+/// `0..sampler_vocab`.
+pub(super) fn read_greedy_step(
+    k: &mut MlxKernels,
+    logits: &ExecutionTensor,
+    health: &[ExecutionTensor],
+    sampler_vocab: u32,
+) -> Result<u32> {
+    let health_width = validate_health_width(health)?;
+    let dtype = validate_logits(logits)?;
+    if sampler_vocab == 0 || sampler_vocab > VOCAB {
+        return Err(invalid("sampler vocabulary out of range"));
+    }
+    let host = read_logits_with_health(k, logits, health, health_width)?;
+    scan_greedy_bytes(&host, dtype, sampler_vocab as usize)
 }
 
 fn invalid(message: &str) -> EngError {

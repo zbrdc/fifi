@@ -253,6 +253,31 @@ impl Context {
         result
     }
 
+    /// Evaluates two resident outputs in one synchronization and reads both back.
+    pub(in crate::kernels::mlx) fn readback_pair(
+        &mut self,
+        first: &ExecutionTensor,
+        second: &ExecutionTensor,
+    ) -> Result<(Tensor, Tensor), EngError> {
+        let _dispatch = DispatchGuard::enter();
+        self.check_ready()?;
+        let state = self.state.as_ref().unwrap();
+        if first.owner_key() != state.owner || second.owner_key() != state.owner {
+            return Err(EngError::BadRequest(
+                "execution tensor belongs to another native owner".into(),
+            ));
+        }
+        clear_message();
+        evaluate_raw(state, &[first, second])?;
+        let a = first.storage.readback(state.stream.0).inspect_err(|_| {
+            mark_failed();
+        })?;
+        let b = second.storage.readback(state.stream.0).inspect_err(|_| {
+            mark_failed();
+        })?;
+        Ok((a, b))
+    }
+
     /// Evaluates several resident outputs with one synchronization.
     pub(in crate::kernels::mlx) fn evaluate(
         &mut self,
@@ -275,42 +300,7 @@ impl Context {
             ));
         }
         clear_message();
-        let vector = unsafe { ffi::mlx_vector_array_new() };
-        if vector.ctx.is_null() {
-            mark_failed();
-            return Err(failure("evaluate"));
-        }
-        let mut result = Ok(());
-        for output in outputs {
-            if result.is_ok() {
-                result = check(
-                    unsafe {
-                        ffi::mlx_vector_array_append_value(vector, output.storage.native_array())
-                    },
-                    "evaluate",
-                );
-            }
-        }
-        if result.is_ok() {
-            result = check(unsafe { ffi::mlx_eval(vector) }, "evaluate");
-        }
-        if let Err(error) = check(
-            unsafe { ffi::mlx_synchronize(state.stream.0) },
-            "synchronize",
-        ) {
-            mark_failed();
-            return Err(error);
-        }
-        if let Err(error) = result {
-            mark_failed();
-            return Err(error);
-        }
-        if unsafe { ffi::mlx_vector_array_free(vector) } != 0 {
-            mark_failed();
-            return Err(failure("evaluate"));
-        }
-        state.retire.flush_after_sync();
-        Ok(())
+        evaluate_raw(state, outputs)
     }
 
     /// Submits the graph of several resident outputs without waiting for the GPU: one
@@ -457,4 +447,45 @@ impl Context {
         }
         result
     }
+}
+
+fn evaluate_raw(state: &State, outputs: &[&ExecutionTensor]) -> Result<(), EngError> {
+    let vector = unsafe { ffi::mlx_vector_array_new() };
+    if vector.ctx.is_null() {
+        mark_failed();
+        return Err(failure("evaluate"));
+    }
+    let mut result = Ok(());
+    for output in outputs {
+        if result.is_ok() {
+            result = check(
+                unsafe {
+                    ffi::mlx_vector_array_append_value(vector, output.storage.native_array())
+                },
+                "evaluate",
+            );
+        }
+    }
+    if result.is_ok() {
+        result = check(unsafe { ffi::mlx_eval(vector) }, "evaluate");
+    }
+    if let Err(error) = check(
+        unsafe { ffi::mlx_synchronize(state.stream.0) },
+        "synchronize",
+    ) {
+        let _ = unsafe { ffi::mlx_vector_array_free(vector) };
+        mark_failed();
+        return Err(error);
+    }
+    if let Err(error) = result {
+        let _ = unsafe { ffi::mlx_vector_array_free(vector) };
+        mark_failed();
+        return Err(error);
+    }
+    if unsafe { ffi::mlx_vector_array_free(vector) } != 0 {
+        mark_failed();
+        return Err(failure("evaluate"));
+    }
+    state.retire.flush_after_sync();
+    Ok(())
 }

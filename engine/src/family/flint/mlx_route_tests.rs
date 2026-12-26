@@ -1,4 +1,4 @@
-use super::{read_step, select};
+use super::{read_greedy_step, read_step, select};
 use crate::{
     EngError,
     family::flint::math,
@@ -214,4 +214,171 @@ fn batch_health_rejects_a_bad_row_without_exporting_a_partial_block() {
         read_step(&mut k, None, &[route.health]),
         Err(EngError::Backend { .. })
     ));
+}
+
+#[test]
+fn greedy_raw_bf16_matches_ties_rejects_bad_inputs_and_times_paths() {
+    let _serial = crate::native_test_lock();
+    let mut k = MlxKernels::try_new().unwrap();
+    k.allow_bf16(true);
+    let health = input(&mut k, &[2], &[1.0, 3.0]);
+
+    // Tie at indices 42 and 149,999 must pick the lower index (42).
+    let mut values = vec![-1.0f32; 150_144];
+    values[42] = 7.5;
+    values[149_999] = 7.5;
+    let raw_tie = input(&mut k, &[1, 150_144], &values);
+    let logits = k.cast(&raw_tie, Dtype::Bf16).unwrap();
+    assert_eq!(
+        read_greedy_step(&mut k, &logits, &[health.share()], super::VOCAB).unwrap(),
+        42
+    );
+
+    // Padding logit beyond sampler_vocab must not beat a visible winner inside 0..sampler_vocab.
+    values[150_000] = 99.0;
+    let raw_padded = input(&mut k, &[1, 150_144], &values);
+    let padded = k.cast(&raw_padded, Dtype::Bf16).unwrap();
+    assert_eq!(
+        read_greedy_step(&mut k, &padded, &[health.share()], 150_000).unwrap(),
+        42
+    );
+    assert_eq!(
+        read_greedy_step(&mut k, &padded, &[health.share()], super::VOCAB).unwrap(),
+        150_000
+    );
+    values[150_000] = -1.0;
+
+    for bad_vocab in [0u32, super::VOCAB + 1] {
+        assert!(matches!(
+            read_greedy_step(&mut k, &logits, &[health.share()], bad_vocab),
+            Err(EngError::Backend { .. })
+        ));
+    }
+
+    values[149_999] = 9.0;
+    let raw_hi = input(&mut k, &[1, 150_144], &values);
+    let hi_logits = k.cast(&raw_hi, Dtype::Bf16).unwrap();
+    assert_eq!(
+        read_greedy_step(&mut k, &hi_logits, &[health.share()], super::VOCAB).unwrap(),
+        149_999
+    );
+    assert_eq!(
+        read_greedy_step(&mut k, &hi_logits, &[], super::VOCAB).unwrap(),
+        149_999
+    );
+    assert_eq!(
+        read_greedy_step(&mut k, &raw_hi, &[health.share()], super::VOCAB).unwrap(),
+        149_999
+    );
+
+    // IEEE-754 signed zeros compare equal, so lower index (0) wins over +0.0 at index 1.
+    let mut signed_zero = vec![-1.0f32; 150_144];
+    signed_zero[0] = -0.0;
+    signed_zero[1] = 0.0;
+    let sz_f32 = input(&mut k, &[1, 150_144], &signed_zero);
+    assert_eq!(
+        read_greedy_step(&mut k, &sz_f32, &[], super::VOCAB).unwrap(),
+        0
+    );
+
+    // F32 and BF16 non-finite logits in padding fail at the greedy boundary.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut bad_row = vec![0.0f32; 150_144];
+        bad_row[150_000] = bad;
+        let bad_f32 = input(&mut k, &[1, 150_144], &bad_row);
+        assert!(matches!(
+            read_greedy_step(&mut k, &bad_f32, &[health.share()], 150_000),
+            Err(EngError::Backend { .. })
+        ));
+        let bad_bf16 = k.cast(&bad_f32, Dtype::Bf16).unwrap();
+        assert!(matches!(
+            read_greedy_step(&mut k, &bad_bf16, &[], 150_000),
+            Err(EngError::Backend { .. })
+        ));
+    }
+
+    for (flag, mass) in [(0.0, 1.0), (1.0, 0.0), (1.0, f32::NAN)] {
+        let bad = input(&mut k, &[2], &[flag, mass]);
+        assert!(matches!(
+            read_greedy_step(&mut k, &hi_logits, &[bad], super::VOCAB),
+            Err(EngError::Backend { .. })
+        ));
+    }
+    let wrong_shape = input(&mut k, &[1, 32], &[0.0; 32]);
+    assert!(matches!(
+        read_greedy_step(&mut k, &wrong_shape, &[health.share()], super::VOCAB),
+        Err(EngError::Backend { .. })
+    ));
+
+    // Steady-state 3-way comparison with router health attached (200 iters, 10 warmups).
+    let old_path = |k: &mut MlxKernels, l: &ExecutionTensor, h: &ExecutionTensor| {
+        let f32_l = k.cast(l, Dtype::F32).unwrap();
+        let flat = k.reshape(&f32_l, &[super::VOCAB]).unwrap();
+        let combined = k.concatenate(&[&flat, h], 0).unwrap();
+        let host = k.readback(&combined).unwrap();
+        let bytes = host.host_bytes().unwrap();
+        let vals: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|v| f32::from_le_bytes(*v))
+            .collect();
+        let (mut bi, mut bv, mut ok) = (0u32, f32::NEG_INFINITY, true);
+        for (i, &v) in vals[..super::VOCAB as usize].iter().enumerate() {
+            ok &= v.is_finite();
+            if v > bv {
+                bv = v;
+                bi = i as u32;
+            }
+        }
+        (bi, ok, vals[super::VOCAB as usize])
+    };
+    let iters = 200u32;
+    for _ in 0..10 {
+        std::hint::black_box(old_path(&mut k, &hi_logits, &health));
+        std::hint::black_box(read_step(&mut k, Some(&hi_logits), &[health.share()]).unwrap());
+        std::hint::black_box(
+            read_greedy_step(&mut k, &hi_logits, &[health.share()], super::VOCAB).unwrap(),
+        );
+    }
+    let t_old = std::time::Instant::now();
+    for _ in 0..iters {
+        std::hint::black_box(old_path(&mut k, &hi_logits, &health));
+    }
+    let old_ms = t_old.elapsed().as_secs_f64() * 1000.0;
+    let t_step = std::time::Instant::now();
+    for _ in 0..iters {
+        let r = read_step(&mut k, Some(&hi_logits), &[health.share()])
+            .unwrap()
+            .unwrap();
+        let (mut bi, mut bv, mut ok) = (0u32, f32::NEG_INFINITY, true);
+        for (i, &v) in r.iter().enumerate() {
+            ok &= v.is_finite();
+            if v > bv {
+                bv = v;
+                bi = i as u32;
+            }
+        }
+        std::hint::black_box((bi, ok));
+    }
+    let step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
+    let t_greedy = std::time::Instant::now();
+    for _ in 0..iters {
+        std::hint::black_box(
+            read_greedy_step(&mut k, &hi_logits, &[health.share()], super::VOCAB).unwrap(),
+        );
+    }
+    let greedy_ms = t_greedy.elapsed().as_secs_f64() * 1000.0;
+    let t_greedy_no_h = std::time::Instant::now();
+    for _ in 0..iters {
+        std::hint::black_box(read_greedy_step(&mut k, &hi_logits, &[], super::VOCAB).unwrap());
+    }
+    let greedy_no_h_ms = t_greedy_no_h.elapsed().as_secs_f64() * 1000.0;
+    eprintln!(
+        "FLINT_RAW_BF16_BENCH iters={iters} old_cast_concat_us={:.2} new_read_step_us={:.2} new_greedy_health_us={:.2} new_greedy_no_health_us={:.2} (old_ms={old_ms:.3} step_ms={step_ms:.3} greedy_ms={greedy_ms:.3} no_h_ms={greedy_no_h_ms:.3})",
+        old_ms * 1000.0 / iters as f64,
+        step_ms * 1000.0 / iters as f64,
+        greedy_ms * 1000.0 / iters as f64,
+        greedy_no_h_ms * 1000.0 / iters as f64,
+    );
 }
