@@ -1,0 +1,441 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" width="960" height="560" role="img" aria-label="fifi terminal demo: preflight, Qwen3.6 Honeycomb prefix reuse, Rust code streaming, /v1/score, Nemotron Bolt E4B JSON schema, and Raon-1-mini on one RTX 3090">
+<title>fifi terminal demo (RTX 3090, 24 GB)</title>
+<desc>Captured real outputs from fifisrv on one RTX 3090 (24 GB): hardware preflight and fail-closed refusal, Qwen3.6-35B-A3B cold vs warm Honeycomb device prefix reuse (1064.8 ms to 84.4 ms, 12.6x faster TTFT), Rust streaming decode (171.19 tok/s) and /v1/score, Nemotron Bolt E4B strict JSON schema, and Raon-1-mini streaming.</desc>
+<defs>
+  <clipPath id="win">
+    <rect x="0.5" y="0.5" width="959" height="559" rx="14"/>
+  </clipPath>
+</defs>
+<style>
+text { font-family: "JetBrains Mono", "Fira Code", "SFMono-Regular", Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+.title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 600; fill: #CBD5E1; }
+.tab { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11.5px; font-weight: 600; fill: #64748B; }
+.pilltext { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10px; font-weight: 700; letter-spacing: 0.06em; }
+.tag { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.5px; font-weight: 700; letter-spacing: 0.05em; }
+.badge { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.5px; font-weight: 700; letter-spacing: 0.05em; }
+.speedup { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13px; font-weight: 700; }
+.mono { font-size: 13.5px; }
+.mono-sm { font-size: 11.5px; }
+.status { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; }
+@keyframes prog { 0% { transform: scaleX(0); } 100% { transform: scaleX(1); } }
+.progbar { transform-origin: 360.0px 538px; animation: prog 36.0s linear infinite; }
+@keyframes kr1{0%{opacity:0}0.417%{opacity:1}100%{opacity:1}}
+.r1{opacity:0;animation:kr1 36.0s steps(1,end) infinite;}
+@keyframes kr2{0%{opacity:0}0.639%{opacity:1}100%{opacity:1}}
+.r2{opacity:0;animation:kr2 36.0s steps(1,end) infinite;}
+@keyframes kr3{0%{opacity:0}3.056%{opacity:1}100%{opacity:1}}
+.r3{opacity:0;animation:kr3 36.0s steps(1,end) infinite;}
+@keyframes kr4{0%{opacity:0}4.167%{opacity:1}100%{opacity:1}}
+.r4{opacity:0;animation:kr4 36.0s steps(1,end) infinite;}
+@keyframes kr5{0%{opacity:0}4.389%{opacity:1}100%{opacity:1}}
+.r5{opacity:0;animation:kr5 36.0s steps(1,end) infinite;}
+@keyframes kr6{0%{opacity:0}4.698%{opacity:1}100%{opacity:1}}
+.r6{opacity:0;animation:kr6 36.0s steps(1,end) infinite;}
+@keyframes kr7{0%{opacity:0}5.006%{opacity:1}100%{opacity:1}}
+.r7{opacity:0;animation:kr7 36.0s steps(1,end) infinite;}
+@keyframes kr8{0%{opacity:0}5.315%{opacity:1}100%{opacity:1}}
+.r8{opacity:0;animation:kr8 36.0s steps(1,end) infinite;}
+@keyframes kr9{0%{opacity:0}5.623%{opacity:1}100%{opacity:1}}
+.r9{opacity:0;animation:kr9 36.0s steps(1,end) infinite;}
+@keyframes kr10{0%{opacity:0}5.932%{opacity:1}100%{opacity:1}}
+.r10{opacity:0;animation:kr10 36.0s steps(1,end) infinite;}
+@keyframes kr11{0%{opacity:0}6.241%{opacity:1}100%{opacity:1}}
+.r11{opacity:0;animation:kr11 36.0s steps(1,end) infinite;}
+@keyframes kr12{0%{opacity:0}6.549%{opacity:1}100%{opacity:1}}
+.r12{opacity:0;animation:kr12 36.0s steps(1,end) infinite;}
+@keyframes kr13{0%{opacity:0}6.858%{opacity:1}100%{opacity:1}}
+.r13{opacity:0;animation:kr13 36.0s steps(1,end) infinite;}
+@keyframes kr14{0%{opacity:0}7.500%{opacity:1}100%{opacity:1}}
+.r14{opacity:0;animation:kr14 36.0s steps(1,end) infinite;}
+@keyframes kr15{0%{opacity:0}8.194%{opacity:1}100%{opacity:1}}
+.r15{opacity:0;animation:kr15 36.0s steps(1,end) infinite;}
+@keyframes kr16{0%{opacity:0}8.750%{opacity:1}100%{opacity:1}}
+.r16{opacity:0;animation:kr16 36.0s steps(1,end) infinite;}
+@keyframes kr17{0%{opacity:0}9.306%{opacity:1}100%{opacity:1}}
+.r17{opacity:0;animation:kr17 36.0s steps(1,end) infinite;}
+@keyframes kr18{0%{opacity:0}10.139%{opacity:1}100%{opacity:1}}
+.r18{opacity:0;animation:kr18 36.0s steps(1,end) infinite;}
+@keyframes kr19{0%{opacity:0}10.000%{opacity:1}100%{opacity:1}}
+.r19{opacity:0;animation:kr19 36.0s steps(1,end) infinite;}
+@keyframes kr20{0%{opacity:0}11.528%{opacity:1}100%{opacity:1}}
+.r20{opacity:0;animation:kr20 36.0s steps(1,end) infinite;}
+@keyframes kr21{0%{opacity:0}11.750%{opacity:1}100%{opacity:1}}
+.r21{opacity:0;animation:kr21 36.0s steps(1,end) infinite;}
+@keyframes kr22{0%{opacity:0}12.097%{opacity:1}100%{opacity:1}}
+.r22{opacity:0;animation:kr22 36.0s steps(1,end) infinite;}
+@keyframes kr23{0%{opacity:0}12.444%{opacity:1}100%{opacity:1}}
+.r23{opacity:0;animation:kr23 36.0s steps(1,end) infinite;}
+@keyframes kr24{0%{opacity:0}12.792%{opacity:1}100%{opacity:1}}
+.r24{opacity:0;animation:kr24 36.0s steps(1,end) infinite;}
+@keyframes kr25{0%{opacity:0}13.139%{opacity:1}100%{opacity:1}}
+.r25{opacity:0;animation:kr25 36.0s steps(1,end) infinite;}
+@keyframes kr26{0%{opacity:0}13.486%{opacity:1}100%{opacity:1}}
+.r26{opacity:0;animation:kr26 36.0s steps(1,end) infinite;}
+@keyframes kr27{0%{opacity:0}13.833%{opacity:1}100%{opacity:1}}
+.r27{opacity:0;animation:kr27 36.0s steps(1,end) infinite;}
+@keyframes kr28{0%{opacity:0}14.181%{opacity:1}100%{opacity:1}}
+.r28{opacity:0;animation:kr28 36.0s steps(1,end) infinite;}
+@keyframes kr29{0%{opacity:0}14.528%{opacity:1}100%{opacity:1}}
+.r29{opacity:0;animation:kr29 36.0s steps(1,end) infinite;}
+@keyframes kr30{0%{opacity:0}14.875%{opacity:1}100%{opacity:1}}
+.r30{opacity:0;animation:kr30 36.0s steps(1,end) infinite;}
+@keyframes kr31{0%{opacity:0}15.556%{opacity:1}100%{opacity:1}}
+.r31{opacity:0;animation:kr31 36.0s steps(1,end) infinite;}
+@keyframes kr32{0%{opacity:0}16.250%{opacity:1}100%{opacity:1}}
+.r32{opacity:0;animation:kr32 36.0s steps(1,end) infinite;}
+@keyframes kr33{0%{opacity:0}16.944%{opacity:1}100%{opacity:1}}
+.r33{opacity:0;animation:kr33 36.0s steps(1,end) infinite;}
+@keyframes kr34{0%{opacity:0}17.222%{opacity:1}100%{opacity:1}}
+.r34{opacity:0;animation:kr34 36.0s steps(1,end) infinite;}
+@keyframes kr35{0.000%{opacity:1}25.000%{opacity:0}100%{opacity:0}}
+.r35{opacity:0;animation:kr35 36.0s steps(1,end) infinite;}
+@keyframes kr36{0%{opacity:0}25.417%{opacity:1}100%{opacity:1}}
+.r36{opacity:0;animation:kr36 36.0s steps(1,end) infinite;}
+@keyframes kr37{0%{opacity:0}25.639%{opacity:1}100%{opacity:1}}
+.r37{opacity:0;animation:kr37 36.0s steps(1,end) infinite;}
+@keyframes kr38{0%{opacity:0}27.778%{opacity:1}100%{opacity:1}}
+.r38{opacity:0;animation:kr38 36.0s steps(1,end) infinite;}
+@keyframes kr39{0%{opacity:0}28.472%{opacity:1}100%{opacity:1}}
+.r39{opacity:0;animation:kr39 36.0s steps(1,end) infinite;}
+@keyframes kr40{0%{opacity:0}29.583%{opacity:1}100%{opacity:1}}
+.r40{opacity:0;animation:kr40 36.0s steps(1,end) infinite;}
+@keyframes kr41{0%{opacity:0}30.139%{opacity:1}100%{opacity:1}}
+.r41{opacity:0;animation:kr41 36.0s steps(1,end) infinite;}
+@keyframes kr42{0%{opacity:0}32.778%{opacity:1}100%{opacity:1}}
+.r42{opacity:0;animation:kr42 36.0s steps(1,end) infinite;}
+@keyframes kr43{0%{opacity:0}32.917%{opacity:1}100%{opacity:1}}
+.r43{opacity:0;animation:kr43 36.0s steps(1,end) infinite;}
+@keyframes kr44{0%{opacity:0}33.069%{opacity:1}100%{opacity:1}}
+.r44{opacity:0;animation:kr44 36.0s steps(1,end) infinite;}
+@keyframes kr45{0%{opacity:0}33.222%{opacity:1}100%{opacity:1}}
+.r45{opacity:0;animation:kr45 36.0s steps(1,end) infinite;}
+@keyframes kr46{0%{opacity:0}33.375%{opacity:1}100%{opacity:1}}
+.r46{opacity:0;animation:kr46 36.0s steps(1,end) infinite;}
+@keyframes kr47{0%{opacity:0}33.528%{opacity:1}100%{opacity:1}}
+.r47{opacity:0;animation:kr47 36.0s steps(1,end) infinite;}
+@keyframes kr48{0%{opacity:0}33.681%{opacity:1}100%{opacity:1}}
+.r48{opacity:0;animation:kr48 36.0s steps(1,end) infinite;}
+@keyframes kr49{0%{opacity:0}33.833%{opacity:1}100%{opacity:1}}
+.r49{opacity:0;animation:kr49 36.0s steps(1,end) infinite;}
+@keyframes kr50{0%{opacity:0}33.986%{opacity:1}100%{opacity:1}}
+.r50{opacity:0;animation:kr50 36.0s steps(1,end) infinite;}
+@keyframes kr51{0%{opacity:0}34.139%{opacity:1}100%{opacity:1}}
+.r51{opacity:0;animation:kr51 36.0s steps(1,end) infinite;}
+@keyframes kr52{0%{opacity:0}34.292%{opacity:1}100%{opacity:1}}
+.r52{opacity:0;animation:kr52 36.0s steps(1,end) infinite;}
+@keyframes kr53{0%{opacity:0}34.444%{opacity:1}100%{opacity:1}}
+.r53{opacity:0;animation:kr53 36.0s steps(1,end) infinite;}
+@keyframes kr54{0%{opacity:0}34.597%{opacity:1}100%{opacity:1}}
+.r54{opacity:0;animation:kr54 36.0s steps(1,end) infinite;}
+@keyframes kr55{0%{opacity:0}35.139%{opacity:1}100%{opacity:1}}
+.r55{opacity:0;animation:kr55 36.0s steps(1,end) infinite;}
+@keyframes kr56{0%{opacity:0}36.944%{opacity:1}100%{opacity:1}}
+.r56{opacity:0;animation:kr56 36.0s steps(1,end) infinite;}
+@keyframes kr57{0%{opacity:0}37.639%{opacity:1}100%{opacity:1}}
+.r57{opacity:0;animation:kr57 36.0s steps(1,end) infinite;}
+@keyframes kr58{0%{opacity:0}38.194%{opacity:1}100%{opacity:1}}
+.r58{opacity:0;animation:kr58 36.0s steps(1,end) infinite;}
+@keyframes kr59{0%{opacity:0}38.333%{opacity:1}100%{opacity:1}}
+.r59{opacity:0;animation:kr59 36.0s steps(1,end) infinite;}
+@keyframes kr60{0%{opacity:0}38.486%{opacity:1}100%{opacity:1}}
+.r60{opacity:0;animation:kr60 36.0s steps(1,end) infinite;}
+@keyframes kr61{0%{opacity:0}38.639%{opacity:1}100%{opacity:1}}
+.r61{opacity:0;animation:kr61 36.0s steps(1,end) infinite;}
+@keyframes kr62{0%{opacity:0}38.792%{opacity:1}100%{opacity:1}}
+.r62{opacity:0;animation:kr62 36.0s steps(1,end) infinite;}
+@keyframes kr63{0%{opacity:0}38.944%{opacity:1}100%{opacity:1}}
+.r63{opacity:0;animation:kr63 36.0s steps(1,end) infinite;}
+@keyframes kr64{0%{opacity:0}39.097%{opacity:1}100%{opacity:1}}
+.r64{opacity:0;animation:kr64 36.0s steps(1,end) infinite;}
+@keyframes kr65{0%{opacity:0}39.250%{opacity:1}100%{opacity:1}}
+.r65{opacity:0;animation:kr65 36.0s steps(1,end) infinite;}
+@keyframes kr66{0%{opacity:0}39.403%{opacity:1}100%{opacity:1}}
+.r66{opacity:0;animation:kr66 36.0s steps(1,end) infinite;}
+@keyframes kr67{0%{opacity:0}39.556%{opacity:1}100%{opacity:1}}
+.r67{opacity:0;animation:kr67 36.0s steps(1,end) infinite;}
+@keyframes kr68{0%{opacity:0}39.708%{opacity:1}100%{opacity:1}}
+.r68{opacity:0;animation:kr68 36.0s steps(1,end) infinite;}
+@keyframes kr69{0%{opacity:0}39.861%{opacity:1}100%{opacity:1}}
+.r69{opacity:0;animation:kr69 36.0s steps(1,end) infinite;}
+@keyframes kr70{0%{opacity:0}40.694%{opacity:1}100%{opacity:1}}
+.r70{opacity:0;animation:kr70 36.0s steps(1,end) infinite;}
+@keyframes kr71{0%{opacity:0}41.389%{opacity:1}100%{opacity:1}}
+.r71{opacity:0;animation:kr71 36.0s steps(1,end) infinite;}
+@keyframes kr72{0%{opacity:0}25.000%{opacity:1}52.778%{opacity:0}100%{opacity:0}}
+.r72{opacity:0;animation:kr72 36.0s steps(1,end) infinite;}
+@keyframes kr73{0%{opacity:0}53.194%{opacity:1}100%{opacity:1}}
+.r73{opacity:0;animation:kr73 36.0s steps(1,end) infinite;}
+@keyframes kr74{0%{opacity:0}53.417%{opacity:1}100%{opacity:1}}
+.r74{opacity:0;animation:kr74 36.0s steps(1,end) infinite;}
+@keyframes kr75{0%{opacity:0}53.556%{opacity:1}100%{opacity:1}}
+.r75{opacity:0;animation:kr75 36.0s steps(1,end) infinite;}
+@keyframes kr76{0%{opacity:0}53.694%{opacity:1}100%{opacity:1}}
+.r76{opacity:0;animation:kr76 36.0s steps(1,end) infinite;}
+@keyframes kr77{0%{opacity:0}53.833%{opacity:1}100%{opacity:1}}
+.r77{opacity:0;animation:kr77 36.0s steps(1,end) infinite;}
+@keyframes kr78{0%{opacity:0}53.972%{opacity:1}100%{opacity:1}}
+.r78{opacity:0;animation:kr78 36.0s steps(1,end) infinite;}
+@keyframes kr79{0%{opacity:0}54.111%{opacity:1}100%{opacity:1}}
+.r79{opacity:0;animation:kr79 36.0s steps(1,end) infinite;}
+@keyframes kr80{0%{opacity:0}54.250%{opacity:1}100%{opacity:1}}
+.r80{opacity:0;animation:kr80 36.0s steps(1,end) infinite;}
+@keyframes kr81{0%{opacity:0}54.389%{opacity:1}100%{opacity:1}}
+.r81{opacity:0;animation:kr81 36.0s steps(1,end) infinite;}
+@keyframes kr82{0%{opacity:0}54.528%{opacity:1}100%{opacity:1}}
+.r82{opacity:0;animation:kr82 36.0s steps(1,end) infinite;}
+@keyframes kr83{0%{opacity:0}54.667%{opacity:1}100%{opacity:1}}
+.r83{opacity:0;animation:kr83 36.0s steps(1,end) infinite;}
+@keyframes kr84{0%{opacity:0}54.806%{opacity:1}100%{opacity:1}}
+.r84{opacity:0;animation:kr84 36.0s steps(1,end) infinite;}
+@keyframes kr85{0%{opacity:0}54.944%{opacity:1}100%{opacity:1}}
+.r85{opacity:0;animation:kr85 36.0s steps(1,end) infinite;}
+@keyframes kr86{0%{opacity:0}55.083%{opacity:1}100%{opacity:1}}
+.r86{opacity:0;animation:kr86 36.0s steps(1,end) infinite;}
+@keyframes kr87{0%{opacity:0}55.222%{opacity:1}100%{opacity:1}}
+.r87{opacity:0;animation:kr87 36.0s steps(1,end) infinite;}
+@keyframes kr88{0%{opacity:0}55.361%{opacity:1}100%{opacity:1}}
+.r88{opacity:0;animation:kr88 36.0s steps(1,end) infinite;}
+@keyframes kr89{0%{opacity:0}55.500%{opacity:1}100%{opacity:1}}
+.r89{opacity:0;animation:kr89 36.0s steps(1,end) infinite;}
+@keyframes kr90{0%{opacity:0}55.639%{opacity:1}100%{opacity:1}}
+.r90{opacity:0;animation:kr90 36.0s steps(1,end) infinite;}
+@keyframes kr91{0%{opacity:0}55.778%{opacity:1}100%{opacity:1}}
+.r91{opacity:0;animation:kr91 36.0s steps(1,end) infinite;}
+@keyframes kr92{0%{opacity:0}56.250%{opacity:1}100%{opacity:1}}
+.r92{opacity:0;animation:kr92 36.0s steps(1,end) infinite;}
+@keyframes kr93{0%{opacity:0}56.722%{opacity:1}100%{opacity:1}}
+.r93{opacity:0;animation:kr93 36.0s steps(1,end) infinite;}
+@keyframes kr94{0%{opacity:0}57.194%{opacity:1}100%{opacity:1}}
+.r94{opacity:0;animation:kr94 36.0s steps(1,end) infinite;}
+@keyframes kr95{0%{opacity:0}57.667%{opacity:1}100%{opacity:1}}
+.r95{opacity:0;animation:kr95 36.0s steps(1,end) infinite;}
+@keyframes kr96{0%{opacity:0}58.139%{opacity:1}100%{opacity:1}}
+.r96{opacity:0;animation:kr96 36.0s steps(1,end) infinite;}
+@keyframes kr97{0%{opacity:0}58.611%{opacity:1}100%{opacity:1}}
+.r97{opacity:0;animation:kr97 36.0s steps(1,end) infinite;}
+@keyframes kr98{0%{opacity:0}59.361%{opacity:1}100%{opacity:1}}
+.r98{opacity:0;animation:kr98 36.0s steps(1,end) infinite;}
+@keyframes kr99{0%{opacity:0}61.111%{opacity:1}100%{opacity:1}}
+.r99{opacity:0;animation:kr99 36.0s steps(1,end) infinite;}
+@keyframes kr100{0%{opacity:0}61.667%{opacity:1}100%{opacity:1}}
+.r100{opacity:0;animation:kr100 36.0s steps(1,end) infinite;}
+@keyframes kr101{0%{opacity:0}61.889%{opacity:1}100%{opacity:1}}
+.r101{opacity:0;animation:kr101 36.0s steps(1,end) infinite;}
+@keyframes kr102{0%{opacity:0}61.988%{opacity:1}100%{opacity:1}}
+.r102{opacity:0;animation:kr102 36.0s steps(1,end) infinite;}
+@keyframes kr103{0%{opacity:0}62.087%{opacity:1}100%{opacity:1}}
+.r103{opacity:0;animation:kr103 36.0s steps(1,end) infinite;}
+@keyframes kr104{0%{opacity:0}62.187%{opacity:1}100%{opacity:1}}
+.r104{opacity:0;animation:kr104 36.0s steps(1,end) infinite;}
+@keyframes kr105{0%{opacity:0}62.286%{opacity:1}100%{opacity:1}}
+.r105{opacity:0;animation:kr105 36.0s steps(1,end) infinite;}
+@keyframes kr106{0%{opacity:0}62.385%{opacity:1}100%{opacity:1}}
+.r106{opacity:0;animation:kr106 36.0s steps(1,end) infinite;}
+@keyframes kr107{0%{opacity:0}62.484%{opacity:1}100%{opacity:1}}
+.r107{opacity:0;animation:kr107 36.0s steps(1,end) infinite;}
+@keyframes kr108{0%{opacity:0}62.583%{opacity:1}100%{opacity:1}}
+.r108{opacity:0;animation:kr108 36.0s steps(1,end) infinite;}
+@keyframes kr109{0%{opacity:0}62.683%{opacity:1}100%{opacity:1}}
+.r109{opacity:0;animation:kr109 36.0s steps(1,end) infinite;}
+@keyframes kr110{0%{opacity:0}62.782%{opacity:1}100%{opacity:1}}
+.r110{opacity:0;animation:kr110 36.0s steps(1,end) infinite;}
+@keyframes kr111{0%{opacity:0}62.881%{opacity:1}100%{opacity:1}}
+.r111{opacity:0;animation:kr111 36.0s steps(1,end) infinite;}
+@keyframes kr112{0%{opacity:0}62.980%{opacity:1}100%{opacity:1}}
+.r112{opacity:0;animation:kr112 36.0s steps(1,end) infinite;}
+@keyframes kr113{0%{opacity:0}63.079%{opacity:1}100%{opacity:1}}
+.r113{opacity:0;animation:kr113 36.0s steps(1,end) infinite;}
+@keyframes kr114{0%{opacity:0}63.179%{opacity:1}100%{opacity:1}}
+.r114{opacity:0;animation:kr114 36.0s steps(1,end) infinite;}
+@keyframes kr115{0%{opacity:0}63.278%{opacity:1}100%{opacity:1}}
+.r115{opacity:0;animation:kr115 36.0s steps(1,end) infinite;}
+@keyframes kr116{0%{opacity:0}63.377%{opacity:1}100%{opacity:1}}
+.r116{opacity:0;animation:kr116 36.0s steps(1,end) infinite;}
+@keyframes kr117{0%{opacity:0}63.476%{opacity:1}100%{opacity:1}}
+.r117{opacity:0;animation:kr117 36.0s steps(1,end) infinite;}
+@keyframes kr118{0%{opacity:0}63.575%{opacity:1}100%{opacity:1}}
+.r118{opacity:0;animation:kr118 36.0s steps(1,end) infinite;}
+@keyframes kr119{0%{opacity:0}63.675%{opacity:1}100%{opacity:1}}
+.r119{opacity:0;animation:kr119 36.0s steps(1,end) infinite;}
+@keyframes kr120{0%{opacity:0}63.774%{opacity:1}100%{opacity:1}}
+.r120{opacity:0;animation:kr120 36.0s steps(1,end) infinite;}
+@keyframes kr121{0%{opacity:0}63.873%{opacity:1}100%{opacity:1}}
+.r121{opacity:0;animation:kr121 36.0s steps(1,end) infinite;}
+@keyframes kr122{0%{opacity:0}63.972%{opacity:1}100%{opacity:1}}
+.r122{opacity:0;animation:kr122 36.0s steps(1,end) infinite;}
+@keyframes kr123{0%{opacity:0}64.071%{opacity:1}100%{opacity:1}}
+.r123{opacity:0;animation:kr123 36.0s steps(1,end) infinite;}
+@keyframes kr124{0%{opacity:0}64.171%{opacity:1}100%{opacity:1}}
+.r124{opacity:0;animation:kr124 36.0s steps(1,end) infinite;}
+@keyframes kr125{0%{opacity:0}64.270%{opacity:1}100%{opacity:1}}
+.r125{opacity:0;animation:kr125 36.0s steps(1,end) infinite;}
+@keyframes kr126{0%{opacity:0}64.369%{opacity:1}100%{opacity:1}}
+.r126{opacity:0;animation:kr126 36.0s steps(1,end) infinite;}
+@keyframes kr127{0%{opacity:0}64.468%{opacity:1}100%{opacity:1}}
+.r127{opacity:0;animation:kr127 36.0s steps(1,end) infinite;}
+@keyframes kr128{0%{opacity:0}64.567%{opacity:1}100%{opacity:1}}
+.r128{opacity:0;animation:kr128 36.0s steps(1,end) infinite;}
+@keyframes kr129{0%{opacity:0}65.139%{opacity:1}100%{opacity:1}}
+.r129{opacity:0;animation:kr129 36.0s steps(1,end) infinite;}
+@keyframes kr130{0%{opacity:0}65.583%{opacity:1}100%{opacity:1}}
+.r130{opacity:0;animation:kr130 36.0s steps(1,end) infinite;}
+@keyframes kr131{0%{opacity:0}66.028%{opacity:1}100%{opacity:1}}
+.r131{opacity:0;animation:kr131 36.0s steps(1,end) infinite;}
+@keyframes kr132{0%{opacity:0}66.472%{opacity:1}100%{opacity:1}}
+.r132{opacity:0;animation:kr132 36.0s steps(1,end) infinite;}
+@keyframes kr133{0%{opacity:0}66.917%{opacity:1}100%{opacity:1}}
+.r133{opacity:0;animation:kr133 36.0s steps(1,end) infinite;}
+@keyframes kr134{0%{opacity:0}67.639%{opacity:1}100%{opacity:1}}
+.r134{opacity:0;animation:kr134 36.0s steps(1,end) infinite;}
+@keyframes kr135{0%{opacity:0}52.778%{opacity:1}75.000%{opacity:0}100%{opacity:0}}
+.r135{opacity:0;animation:kr135 36.0s steps(1,end) infinite;}
+@keyframes kr136{0%{opacity:0}75.278%{opacity:1}100%{opacity:1}}
+.r136{opacity:0;animation:kr136 36.0s steps(1,end) infinite;}
+@keyframes kr137{0%{opacity:0}75.972%{opacity:1}100%{opacity:1}}
+.r137{opacity:0;animation:kr137 36.0s steps(1,end) infinite;}
+@keyframes kr138{0%{opacity:0}77.361%{opacity:1}100%{opacity:1}}
+.r138{opacity:0;animation:kr138 36.0s steps(1,end) infinite;}
+@keyframes kr139{0%{opacity:0}77.806%{opacity:1}100%{opacity:1}}
+.r139{opacity:0;animation:kr139 36.0s steps(1,end) infinite;}
+@keyframes kr140{0%{opacity:0}78.250%{opacity:1}100%{opacity:1}}
+.r140{opacity:0;animation:kr140 36.0s steps(1,end) infinite;}
+@keyframes kr141{0%{opacity:0}78.694%{opacity:1}100%{opacity:1}}
+.r141{opacity:0;animation:kr141 36.0s steps(1,end) infinite;}
+@keyframes kr142{0%{opacity:0}79.139%{opacity:1}100%{opacity:1}}
+.r142{opacity:0;animation:kr142 36.0s steps(1,end) infinite;}
+@keyframes kr143{0%{opacity:0}79.583%{opacity:1}100%{opacity:1}}
+.r143{opacity:0;animation:kr143 36.0s steps(1,end) infinite;}
+@keyframes kr144{0%{opacity:0}80.361%{opacity:1}100%{opacity:1}}
+.r144{opacity:0;animation:kr144 36.0s steps(1,end) infinite;}
+@keyframes kr145{0%{opacity:0}83.333%{opacity:1}100%{opacity:1}}
+.r145{opacity:0;animation:kr145 36.0s steps(1,end) infinite;}
+@keyframes kr146{0%{opacity:0}84.167%{opacity:1}100%{opacity:1}}
+.r146{opacity:0;animation:kr146 36.0s steps(1,end) infinite;}
+@keyframes kr147{0%{opacity:0}85.694%{opacity:1}100%{opacity:1}}
+.r147{opacity:0;animation:kr147 36.0s steps(1,end) infinite;}
+@keyframes kr148{0%{opacity:0}85.833%{opacity:1}100%{opacity:1}}
+.r148{opacity:0;animation:kr148 36.0s steps(1,end) infinite;}
+@keyframes kr149{0%{opacity:0}86.042%{opacity:1}100%{opacity:1}}
+.r149{opacity:0;animation:kr149 36.0s steps(1,end) infinite;}
+@keyframes kr150{0%{opacity:0}86.250%{opacity:1}100%{opacity:1}}
+.r150{opacity:0;animation:kr150 36.0s steps(1,end) infinite;}
+@keyframes kr151{0%{opacity:0}86.458%{opacity:1}100%{opacity:1}}
+.r151{opacity:0;animation:kr151 36.0s steps(1,end) infinite;}
+@keyframes kr152{0%{opacity:0}86.667%{opacity:1}100%{opacity:1}}
+.r152{opacity:0;animation:kr152 36.0s steps(1,end) infinite;}
+@keyframes kr153{0%{opacity:0}86.875%{opacity:1}100%{opacity:1}}
+.r153{opacity:0;animation:kr153 36.0s steps(1,end) infinite;}
+@keyframes kr154{0%{opacity:0}87.083%{opacity:1}100%{opacity:1}}
+.r154{opacity:0;animation:kr154 36.0s steps(1,end) infinite;}
+@keyframes kr155{0%{opacity:0}87.292%{opacity:1}100%{opacity:1}}
+.r155{opacity:0;animation:kr155 36.0s steps(1,end) infinite;}
+@keyframes kr156{0%{opacity:0}87.500%{opacity:1}100%{opacity:1}}
+.r156{opacity:0;animation:kr156 36.0s steps(1,end) infinite;}
+@keyframes kr157{0%{opacity:0}87.708%{opacity:1}100%{opacity:1}}
+.r157{opacity:0;animation:kr157 36.0s steps(1,end) infinite;}
+@keyframes kr158{0%{opacity:0}87.917%{opacity:1}100%{opacity:1}}
+.r158{opacity:0;animation:kr158 36.0s steps(1,end) infinite;}
+@keyframes kr159{0%{opacity:0}88.125%{opacity:1}100%{opacity:1}}
+.r159{opacity:0;animation:kr159 36.0s steps(1,end) infinite;}
+@keyframes kr160{0%{opacity:0}88.333%{opacity:1}100%{opacity:1}}
+.r160{opacity:0;animation:kr160 36.0s steps(1,end) infinite;}
+@keyframes kr161{0%{opacity:0}88.542%{opacity:1}100%{opacity:1}}
+.r161{opacity:0;animation:kr161 36.0s steps(1,end) infinite;}
+@keyframes kr162{0%{opacity:0}88.542%{opacity:1}100%{opacity:1}}
+.r162{opacity:0;animation:kr162 36.0s steps(1,end) infinite;}
+@keyframes kr163{0%{opacity:0}88.750%{opacity:1}100%{opacity:1}}
+.r163{opacity:0;animation:kr163 36.0s steps(1,end) infinite;}
+@keyframes kr164{0%{opacity:0}88.958%{opacity:1}100%{opacity:1}}
+.r164{opacity:0;animation:kr164 36.0s steps(1,end) infinite;}
+@keyframes kr165{0%{opacity:0}89.167%{opacity:1}100%{opacity:1}}
+.r165{opacity:0;animation:kr165 36.0s steps(1,end) infinite;}
+@keyframes kr166{0%{opacity:0}89.375%{opacity:1}100%{opacity:1}}
+.r166{opacity:0;animation:kr166 36.0s steps(1,end) infinite;}
+@keyframes kr167{0%{opacity:0}89.583%{opacity:1}100%{opacity:1}}
+.r167{opacity:0;animation:kr167 36.0s steps(1,end) infinite;}
+@keyframes kr168{0%{opacity:0}89.792%{opacity:1}100%{opacity:1}}
+.r168{opacity:0;animation:kr168 36.0s steps(1,end) infinite;}
+@keyframes kr169{0%{opacity:0}90.000%{opacity:1}100%{opacity:1}}
+.r169{opacity:0;animation:kr169 36.0s steps(1,end) infinite;}
+@keyframes kr170{0%{opacity:0}90.208%{opacity:1}100%{opacity:1}}
+.r170{opacity:0;animation:kr170 36.0s steps(1,end) infinite;}
+@keyframes kr171{0%{opacity:0}90.417%{opacity:1}100%{opacity:1}}
+.r171{opacity:0;animation:kr171 36.0s steps(1,end) infinite;}
+@keyframes kr172{0%{opacity:0}90.625%{opacity:1}100%{opacity:1}}
+.r172{opacity:0;animation:kr172 36.0s steps(1,end) infinite;}
+@keyframes kr173{0%{opacity:0}90.833%{opacity:1}100%{opacity:1}}
+.r173{opacity:0;animation:kr173 36.0s steps(1,end) infinite;}
+@keyframes kr174{0%{opacity:0}91.042%{opacity:1}100%{opacity:1}}
+.r174{opacity:0;animation:kr174 36.0s steps(1,end) infinite;}
+@keyframes kr175{0%{opacity:0}91.250%{opacity:1}100%{opacity:1}}
+.r175{opacity:0;animation:kr175 36.0s steps(1,end) infinite;}
+@keyframes kr176{0%{opacity:0}91.875%{opacity:1}100%{opacity:1}}
+.r176{opacity:0;animation:kr176 36.0s steps(1,end) infinite;}
+@keyframes kr177{0%{opacity:0}75.000%{opacity:1}100.000%{opacity:0}}
+.r177{opacity:0;animation:kr177 36.0s steps(1,end) infinite;}
+@keyframes tab0{0.000%{fill:#F8FAFC}25.000%{fill:#64748B}100%{fill:#64748B}}.tablbl0{animation:tab0 36.0s steps(1,end) infinite;}@keyframes ind0{0.000%{opacity:1}25.000%{opacity:0}100%{opacity:0}}.tabind0{opacity:0;animation:ind0 36.0s steps(1,end) infinite;}@keyframes pill0{0.000%{opacity:1}25.000%{opacity:0}100%{opacity:0}}.pill0{opacity:0;animation:pill0 36.0s steps(1,end) infinite;}
+@keyframes tab1{0%{fill:#64748B}25.000%{fill:#F8FAFC}52.778%{fill:#64748B}100%{fill:#64748B}}.tablbl1{animation:tab1 36.0s steps(1,end) infinite;}@keyframes ind1{0%{opacity:0}25.000%{opacity:1}52.778%{opacity:0}100%{opacity:0}}.tabind1{opacity:0;animation:ind1 36.0s steps(1,end) infinite;}@keyframes pill1{0%{opacity:0}25.000%{opacity:1}52.778%{opacity:0}100%{opacity:0}}.pill1{opacity:0;animation:pill1 36.0s steps(1,end) infinite;}
+@keyframes tab2{0%{fill:#64748B}52.778%{fill:#F8FAFC}75.000%{fill:#64748B}100%{fill:#64748B}}.tablbl2{animation:tab2 36.0s steps(1,end) infinite;}@keyframes ind2{0%{opacity:0}52.778%{opacity:1}75.000%{opacity:0}100%{opacity:0}}.tabind2{opacity:0;animation:ind2 36.0s steps(1,end) infinite;}@keyframes pill2{0%{opacity:0}52.778%{opacity:1}75.000%{opacity:0}100%{opacity:0}}.pill2{opacity:0;animation:pill2 36.0s steps(1,end) infinite;}
+@keyframes tab3{0%{fill:#64748B}75.000%{fill:#F8FAFC}100.000%{fill:#64748B}}.tablbl3{animation:tab3 36.0s steps(1,end) infinite;}@keyframes ind3{0%{opacity:0}75.000%{opacity:1}100.000%{opacity:0}}.tabind3{opacity:0;animation:ind3 36.0s steps(1,end) infinite;}@keyframes pill3{0%{opacity:0}75.000%{opacity:1}100.000%{opacity:0}}.pill3{opacity:0;animation:pill3 36.0s steps(1,end) infinite;}
+@keyframes st0{0.000%{opacity:1}25.000%{opacity:0}100%{opacity:0}}.st0{opacity:0;animation:st0 36.0s steps(1,end) infinite;}
+@keyframes st1{0%{opacity:0}25.000%{opacity:1}52.778%{opacity:0}100%{opacity:0}}.st1{opacity:0;animation:st1 36.0s steps(1,end) infinite;}
+@keyframes st2{0%{opacity:0}52.778%{opacity:1}75.000%{opacity:0}100%{opacity:0}}.st2{opacity:0;animation:st2 36.0s steps(1,end) infinite;}
+@keyframes st3{0%{opacity:0}75.000%{opacity:1}100.000%{opacity:0}}.st3{opacity:0;animation:st3 36.0s steps(1,end) infinite;}
+@media (prefers-reduced-motion: reduce) {
+  .scene, .scene text, .scene tspan, .scene g, .progbar, .tablbl0, .tablbl1, .tablbl2, .tablbl3, .tabind0, .tabind1, .tabind2, .tabind3, .pill0, .pill1, .pill2, .pill3, .st0, .st1, .st2, .st3 { animation: none !important; }
+  .s2, .s2 text, .s2 tspan, .s2 g, .tabind1, .pill1, .st1 { opacity: 1 !important; }
+  .s1, .s3, .s4, .tabind0, .tabind2, .tabind3, .pill0, .pill2, .pill3, .st0, .st2, .st3 { opacity: 0 !important; }
+  .tablbl0, .tablbl2, .tablbl3 { fill: #64748B !important; }
+  .tablbl1 { fill: #F8FAFC !important; }
+  .progbar { transform: scaleX(0.5); }
+}
+</style>
+<g clip-path="url(#win)">
+  <!-- Outer window -->
+  <rect x="0.5" y="0.5" width="959" height="559" rx="14" fill="#0A101D" stroke="#1F2937"/>
+  <!-- Title bar -->
+  <rect x="0" y="0" width="960" height="46" fill="#0F172A"/>
+  <line x1="0" y1="46" x2="960" y2="46" stroke="#1F2937" stroke-width="1"/>
+  <circle cx="24" cy="23" r="6" fill="#FB7185"/>
+  <circle cx="44" cy="23" r="6" fill="#FBBF24"/>
+  <circle cx="64" cy="23" r="6" fill="#34D399"/>
+  <g transform="translate(82 10) scale(0.36)" fill="none" stroke="#EFE9DC" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round">
+<path d="M10 26L11 9L17 14.500Q20 13.500 23 14.500L29 9L30 26Q30 36 20 37Q10 36 10 26Z"/>
+<path d="M16 25H16.010M24 25H24.010"/>
+<path d="M13 36C10 46 12 52 12 58H40C47 58 50 54 50 47V20Q50 9 59 9"/>
+<path d="M28 34C40 36 43 48 40 56"/>
+<path d="M43 28H57"/>
+<path d="M71 28V58"/>
+<path d="M85 58V19Q85 9 95 9Q101 9 101 15"/>
+<path d="M78 28H95"/>
+<path d="M109 28V58"/>
+<path d="M71 19H71.01"/>
+<path d="M109 19H109.01"/>
+</g>
+  <text x="140" y="27.5" class="title">fifi · fifisrv live capture (RTX 3090, 24 GB · CUDA)</text>
+  <!-- Scene tabs -->
+  <rect x="0" y="46" width="960" height="44" fill="#0C1425"/>
+  <line x1="0" y1="90" x2="960" y2="90" stroke="#1F2937" stroke-width="1"/>
+  <text x="129.0" y="76" text-anchor="middle" class="tab tablbl0">01&#160;&#160;Preflight&#160;&amp;&#160;Refusal</text><rect x="28" y="88" width="202" height="2" rx="1" fill="#14B8A6" class="tabind0"/><g class="pill0"><rect x="804" y="12" width="132" height="22" rx="11" fill="#112A2E" stroke="#14B8A6" stroke-width="1"/><text x="870" y="27" text-anchor="middle" class="pilltext" fill="#14B8A6">PREFLIGHT</text></g><text x="355.0" y="76" text-anchor="middle" class="tab tablbl1">02&#160;&#160;Qwen3.6&#160;Prefix&#160;Reuse</text><rect x="240" y="88" width="230" height="2" rx="1" fill="#14B8A6" class="tabind1"/><g class="pill1"><rect x="804" y="12" width="132" height="22" rx="11" fill="#112A2E" stroke="#14B8A6" stroke-width="1"/><text x="870" y="27" text-anchor="middle" class="pilltext" fill="#14B8A6">HONEYCOMB</text></g><text x="595.0" y="76" text-anchor="middle" class="tab tablbl2">03&#160;&#160;Streaming&#160;&amp;&#160;/v1/score</text><rect x="480" y="88" width="230" height="2" rx="1" fill="#14B8A6" class="tabind2"/><g class="pill2"><rect x="804" y="12" width="132" height="22" rx="11" fill="#112A2E" stroke="#14B8A6" stroke-width="1"/><text x="870" y="27" text-anchor="middle" class="pilltext" fill="#14B8A6">CODE&#160;+&#160;SCORE</text></g><text x="826.0" y="76" text-anchor="middle" class="tab tablbl3">04&#160;&#160;Bolt&#160;E4B&#160;&amp;&#160;Raon-1</text><rect x="720" y="88" width="212" height="2" rx="1" fill="#14B8A6" class="tabind3"/><g class="pill3"><rect x="804" y="12" width="132" height="22" rx="11" fill="#112A2E" stroke="#14B8A6" stroke-width="1"/><text x="870" y="27" text-anchor="middle" class="pilltext" fill="#14B8A6">Multi-model</text></g>
+  <!-- Terminal scenes -->
+  <g class="scene s1 r35"><text x="28" y="134.0" class="mono"><tspan fill="#14B8A6" font-weight="700" class="r1">$</tspan><tspan fill="#E2E8F0" class="r1">&#160;</tspan><tspan fill="#F8FAFC" font-weight="500" class="r2">fifisrv&#160;doctor&#160;--json</tspan></text><text x="28" y="157.6" class="mono r3"><tspan fill="#94A3B8">backends.cuda:&#160;</tspan><tspan fill="#34D399" font-weight="700">true</tspan><tspan fill="#94A3B8">&#160;&#160;·&#160;&#160;vram:&#160;</tspan><tspan fill="#F8FAFC" font-weight="600">21.74&#160;GiB&#160;free</tspan><tspan fill="#94A3B8">&#160;/&#160;23.56&#160;GiB&#160;usable&#160;&#160;·&#160;&#160;cpu:&#160;</tspan><tspan fill="#E2E8F0">24&#160;threads</tspan></text><text x="28" y="191.4" class="mono"><tspan fill="#14B8A6" font-weight="700" class="r4">$</tspan><tspan fill="#E2E8F0" class="r4">&#160;</tspan><tspan fill="#F8FAFC" font-weight="500" class="r5">fif</tspan><tspan fill="#F8FAFC" font-weight="500" class="r6">isr</tspan><tspan fill="#F8FAFC" font-weight="500" class="r7">v&#160;c</tspan><tspan fill="#F8FAFC" font-weight="500" class="r8">hec</tspan><tspan fill="#F8FAFC" font-weight="500" class="r9">k&#160;~</tspan><tspan fill="#F8FAFC" font-weight="500" class="r10">/mo</tspan><tspan fill="#F8FAFC" font-weight="500" class="r11">del</tspan><tspan fill="#F8FAFC" font-weight="500" class="r12">s/</tspan><tspan fill="#F8FAFC" font-weight="500" class="r13">Qwen3.6-35B-A3B-Q4_K_M.gguf</tspan></text><text x="28" y="216.0" class="mono r14"><tspan fill="#94A3B8">family:&#160;</tspan><tspan fill="#60A5FA" font-weight="600">qwen3_6_35b_a3b</tspan><tspan fill="#94A3B8">&#160;&#160;·&#160;&#160;arch:&#160;qwen35moe&#160;&#160;·&#160;&#160;733&#160;tensors&#160;&#160;·&#160;&#160;19.02&#160;GiB</tspan></text><text x="28" y="236.5" class="mono r15"><tspan fill="#34D399" font-weight="700">[PASS]&#160;</tspan><tspan fill="#E2E8F0">settings:&#160;context&#160;162816,&#160;kv_dtype&#160;q8,&#160;activation&#160;bf16&#160;(auto-sized)</tspan></text><text x="28" y="257.0" class="mono r16"><tspan fill="#34D399" font-weight="700">[PASS]&#160;</tspan><tspan fill="#E2E8F0">tokenizer&#160;pin:&#160;all&#160;four&#160;tokenizer&#160;files&#160;match&#160;tested&#160;SHA-256</tspan></text><text x="28" y="277.5" class="mono r17"><tspan fill="#34D399" font-weight="700">[PASS]&#160;</tspan><tspan fill="#E2E8F0">memory&#160;estimate:&#160;21.60&#160;GiB&#160;fits&#160;21.74&#160;GiB&#160;measured&#160;free&#160;VRAM</tspan></text><g class="r18"><rect x="746.0" y="262.0" width="186.0" height="24" rx="6" fill="#0F2922" stroke="#15803D" stroke-width="1"/><text x="839.0" y="278.0" text-anchor="middle" class="badge" fill="#34D399">PREFLIGHT&#160;PASSED</text></g><text x="28" y="301.1" class="mono r19"><tspan fill="#94A3B8">verdict:&#160;</tspan><tspan fill="#34D399" font-weight="700">READY</tspan><tspan fill="#64748B">&#160;&#160;(no&#160;weights&#160;loaded)</tspan></text><text x="28" y="338.0" class="mono"><tspan fill="#14B8A6" font-weight="700" class="r20">$</tspan><tspan fill="#E2E8F0" class="r20">&#160;</tspan><tspan fill="#F8FAFC" font-weight="500" class="r21">fif</tspan><tspan fill="#F8FAFC" font-weight="500" class="r22">isr</tspan><tspan fill="#F8FAFC" font-weight="500" class="r23">v&#160;c</tspan><tspan fill="#F8FAFC" font-weight="500" class="r24">hec</tspan><tspan fill="#F8FAFC" font-weight="500" class="r25">k&#160;~</tspan><tspan fill="#F8FAFC" font-weight="500" class="r26">/mo</tspan><tspan fill="#F8FAFC" font-weight="500" class="r27">del</tspan><tspan fill="#F8FAFC" font-weight="500" class="r28">s/</tspan><tspan fill="#F8FAFC" font-weight="500" class="r29">Qwen3.6-35B-A3B-Q4_K_M.gguf</tspan><tspan fill="#F8FAFC" font-weight="500" class="r30">&#160;--context&#160;262144&#160;--kv&#160;f32</tspan></text><text x="28" y="362.6" class="mono r31"><tspan fill="#FB7185" font-weight="700">[FAIL]&#160;</tspan><tspan fill="#E2E8F0">memory&#160;estimate:&#160;24.89&#160;GiB&#160;demand&#160;exceeds&#160;21.74&#160;GiB&#160;free&#160;VRAM</tspan></text><text x="28" y="383.1" class="mono r32"><tspan fill="#94A3B8">largest&#160;fitting&#160;context&#160;(proposal&#160;only):&#160;</tspan><tspan fill="#FBBF24" font-weight="700">90112</tspan></text><text x="28" y="403.6" class="mono r33"><tspan fill="#94A3B8">verdict:&#160;</tspan><tspan fill="#FB7185" font-weight="700">RESOURCE-CONSTRAINED</tspan><tspan fill="#F8FAFC" font-weight="600">&#160;&#160;·&#160;&#160;"Nothing&#160;was&#160;changed&#160;for&#160;you."</tspan></text><g class="r34"><rect x="746.0" y="390.0" width="186.0" height="24" rx="6" fill="#2A1219" stroke="#7F1D3A" stroke-width="1"/><text x="839.0" y="406.0" text-anchor="middle" class="badge" fill="#FB7185">Fail-closed&#160;admission</text></g></g><g class="scene s2 r72"><text x="28" y="134.0" class="mono"><tspan fill="#14B8A6" font-weight="700" class="r36">$</tspan><tspan fill="#E2E8F0" class="r36">&#160;</tspan><tspan fill="#F8FAFC" font-weight="500" class="r37">fifisrv&#160;--config&#160;qwen36.json</tspan></text><text x="28" y="157.6" class="mono r38"><tspan fill="#14B8A6" font-weight="700">qwen&#160;cuda:&#160;</tspan><tspan fill="#E2E8F0">ready&#160;in&#160;8.1&#160;s;&#160;kv=int8-g32&#160;gqa_group=8&#160;head_dim=256</tspan></text><text x="28" y="178.1" class="mono r39"><tspan fill="#C084FC" font-weight="700">honeycomb:&#160;</tspan><tspan fill="#94A3B8">prefix_reuse=on&#160;·&#160;coalesce=on&#160;(min_tokens=256)&#160;·&#160;listening&#160;127.0.0.1:18799</tspan></text><g class="r40"><line x1="28" y1="210.9" x2="932" y2="210.9" stroke="#1F2937" stroke-width="1"/><text x="28" y="204.9" class="tag" fill="#94A3B8">TURN&#160;1&#160;·&#160;COLD&#160;PREFILL&#160;(5,708&#160;prompt&#160;tokens)</text></g><text x="28" y="232.4" class="mono r41"><tspan fill="#60A5FA" font-weight="600">POST&#160;/v1/chat/completions&#160;</tspan><tspan fill="#94A3B8">&#160;&#160;model=qwen36&#160;&#160;prefix_hit=</tspan><tspan fill="#FBBF24" font-weight="700">miss</tspan><tspan fill="#94A3B8">&#160;&#160;reused=</tspan><tspan fill="#E2E8F0">0</tspan></text><text x="28" y="252.9" class="mono"><tspan fill="#64748B" class="r42">▶&#160;</tspan><tspan fill="#F8FAFC" class="r43">Module&#160;</tspan><tspan fill="#F8FAFC" class="r44">runtime_77&#160;</tspan><tspan fill="#F8FAFC" class="r45">is&#160;</tspan><tspan fill="#F8FAFC" class="r46">numbered&#160;</tspan><tspan fill="#F8FAFC" class="r47">77&#160;</tspan><tspan fill="#F8FAFC" class="r48">and&#160;</tspan><tspan fill="#F8FAFC" class="r49">flushes&#160;</tspan><tspan fill="#F8FAFC" class="r50">pending&#160;</tspan><tspan fill="#F8FAFC" class="r51">checkpoints&#160;</tspan><tspan fill="#F8FAFC" class="r52">after&#160;</tspan><tspan fill="#F8FAFC" class="r53">436&#160;</tspan><tspan fill="#F8FAFC" class="r54">tokens.</tspan></text><text x="28" y="274.4" class="mono r55"><tspan fill="#94A3B8">TTFT&#160;</tspan><tspan fill="#FBBF24" font-weight="700">1064.8&#160;ms</tspan><tspan fill="#94A3B8">&#160;&#160;&#160;decode&#160;</tspan><tspan fill="#F8FAFC" font-weight="600">163.01&#160;tok/s</tspan><tspan fill="#64748B">&#160;&#160;&#160;completion&#160;23&#160;tokens</tspan></text><g class="r56"><line x1="28" y1="310.3" x2="932" y2="310.3" stroke="#1F2937" stroke-width="1"/><text x="28" y="304.3" class="tag" fill="#14B8A6">TURN&#160;2&#160;·&#160;HONEYCOMB&#160;DEVICE&#160;PREFIX&#160;REUSE&#160;(5,755&#160;prompt&#160;tokens)</text></g><text x="28" y="331.8" class="mono r57"><tspan fill="#60A5FA" font-weight="600">POST&#160;/v1/chat/completions&#160;</tspan><tspan fill="#94A3B8">&#160;&#160;model=qwen36&#160;&#160;prefix_hit=</tspan><tspan fill="#34D399" font-weight="700">tip&#160;(device)</tspan><tspan fill="#94A3B8">&#160;&#160;reused=</tspan><tspan fill="#34D399" font-weight="700">5,701&#160;(99.1%)</tspan></text><text x="28" y="352.3" class="mono"><tspan fill="#14B8A6" class="r58">▶&#160;</tspan><tspan fill="#F8FAFC" class="r59">Module&#160;</tspan><tspan fill="#F8FAFC" class="r60">103&#160;</tspan><tspan fill="#F8FAFC" class="r61">manages&#160;</tspan><tspan fill="#F8FAFC" class="r62">slab&#160;</tspan><tspan fill="#F8FAFC" class="r63">7&#160;</tspan><tspan fill="#F8FAFC" class="r64">and&#160;</tspan><tspan fill="#F8FAFC" class="r65">rejects&#160;</tspan><tspan fill="#F8FAFC" class="r66">requests&#160;</tspan><tspan fill="#F8FAFC" class="r67">that&#160;</tspan><tspan fill="#F8FAFC" class="r68">exceed&#160;</tspan><tspan fill="#F8FAFC" class="r69">quota_3.</tspan></text><text x="28" y="373.8" class="mono r70"><tspan fill="#94A3B8">TTFT&#160;</tspan><tspan fill="#34D399" font-weight="700">84.4&#160;ms</tspan><tspan fill="#94A3B8">&#160;&#160;&#160;decode&#160;</tspan><tspan fill="#F8FAFC" font-weight="600">170.83&#160;tok/s</tspan><tspan fill="#64748B">&#160;&#160;&#160;completion&#160;19&#160;tokens</tspan></text><g class="r71">
+      <rect x="28" y="404" width="904" height="82" rx="10" fill="#0F172A" stroke="#1F2937"/>
+      <text x="46" y="428" class="tag" fill="#94A3B8">TIME TO FIRST TOKEN · Qwen3.6-35B-A3B · Q4_K_M · RTX 3090</text>
+      <text x="914" y="429" text-anchor="end" class="speedup" fill="#14B8A6">12.6× faster TTFT</text>
+      <text x="46" y="450" class="mono-sm" fill="#94A3B8">Cold (5,708 tok)</text>
+      <rect x="206" y="439" width="500.0" height="13" rx="4" fill="#FBBF24"/>
+      <text x="716.0" y="450" class="mono-sm" fill="#FBBF24" font-weight="700">1064.8 ms</text>
+      <text x="46" y="472" class="mono-sm" fill="#94A3B8">Warm (5,701 reused)</text>
+      <rect x="206" y="461" width="39.6" height="13" rx="4" fill="#14B8A6"/>
+      <text x="255.6" y="472" class="mono-sm" fill="#14B8A6" font-weight="700">84.4 ms</text>
+    </g></g><g class="scene s3 r135"><text x="28" y="134.0" class="mono"><tspan fill="#14B8A6" font-weight="700" class="r73">$</tspan><tspan fill="#E2E8F0" class="r73">&#160;</tspan><tspan fill="#F8FAFC" font-weight="500" class="r74">cur</tspan><tspan fill="#F8FAFC" font-weight="500" class="r75">l&#160;-</tspan><tspan fill="#F8FAFC" font-weight="500" class="r76">N&#160;/</tspan><tspan fill="#F8FAFC" font-weight="500" class="r77">v1/</tspan><tspan fill="#F8FAFC" font-weight="500" class="r78">cha</tspan><tspan fill="#F8FAFC" font-weight="500" class="r79">t/c</tspan><tspan fill="#F8FAFC" font-weight="500" class="r80">omp</tspan><tspan fill="#F8FAFC" font-weight="500" class="r81">let</tspan><tspan fill="#F8FAFC" font-weight="500" class="r82">ion</tspan><tspan fill="#F8FAFC" font-weight="500" class="r83">s&#160;&#160;</tspan><tspan fill="#F8FAFC" font-weight="500" class="r84">#&#160;</tspan><tspan fill="#F8FAFC" font-weight="500" class="r85">Qwen3.6-35B-A3B</tspan><tspan fill="#F8FAFC" font-weight="500" class="r86">&#160;·&#160;</tspan><tspan fill="#F8FAFC" font-weight="500" class="r87">Rus</tspan><tspan fill="#F8FAFC" font-weight="500" class="r88">t&#160;f</tspan><tspan fill="#F8FAFC" font-weight="500" class="r89">unc</tspan><tspan fill="#F8FAFC" font-weight="500" class="r90">tio</tspan><tspan fill="#F8FAFC" font-weight="500" class="r91">n</tspan></text><text x="28" y="159.6" class="mono r92"><tspan fill="#64748B">```rust</tspan></text><text x="28" y="180.1" class="mono r93"><tspan fill="#34D399">///&#160;Checks&#160;if&#160;`n`&#160;is&#160;a&#160;power&#160;of&#160;two.</tspan></text><text x="28" y="200.6" class="mono r94"><tspan fill="#C084FC" font-weight="700">fn&#160;</tspan><tspan fill="#60A5FA" font-weight="600">is_power_of_two_u64</tspan><tspan fill="#E2E8F0">(n:&#160;</tspan><tspan fill="#FBBF24">u64</tspan><tspan fill="#E2E8F0">)&#160;-&gt;&#160;</tspan><tspan fill="#FBBF24">bool</tspan><tspan fill="#E2E8F0">&#160;{</tspan></text><text x="28" y="221.1" class="mono r95"><tspan fill="#E2E8F0">&#160;&#160;&#160;&#160;n&#160;!=&#160;</tspan><tspan fill="#FBBF24">0</tspan><tspan fill="#E2E8F0">&#160;&amp;&amp;&#160;(n&#160;&amp;&#160;(n&#160;-&#160;</tspan><tspan fill="#FBBF24">1</tspan><tspan fill="#E2E8F0">))&#160;==&#160;</tspan><tspan fill="#FBBF24">0</tspan></text><text x="28" y="241.6" class="mono r96"><tspan fill="#E2E8F0">}</tspan></text><text x="28" y="262.1" class="mono r97"><tspan fill="#64748B">```</tspan></text><text x="28" y="286.7" class="mono r98"><tspan fill="#94A3B8">TTFT&#160;</tspan><tspan fill="#14B8A6" font-weight="700">84.1&#160;ms</tspan><tspan fill="#94A3B8">&#160;&#160;&#160;decode&#160;</tspan><tspan fill="#34D399" font-weight="700">171.19&#160;tok/s</tspan><tspan fill="#64748B">&#160;&#160;&#160;48&#160;prompt&#160;·&#160;57&#160;completion&#160;·&#160;stop</tspan></text><g class="r99"><line x1="28" y1="321.6" x2="932" y2="321.6" stroke="#1F2937" stroke-width="1"/><text x="28" y="315.6" class="tag" fill="#60A5FA">TOKEN&#160;SCORING&#160;·&#160;POST&#160;/v1/score&#160;(RAW&#160;LOGITS,&#160;NO&#160;SAMPLING)</text></g><text x="28" y="345.2" class="mono"><tspan fill="#14B8A6" font-weight="700" class="r100">$</tspan><tspan fill="#E2E8F0" class="r100">&#160;</tspan><tspan fill="#F8FAFC" font-weight="500" class="r101">cur</tspan><tspan fill="#F8FAFC" font-weight="500" class="r102">l&#160;/</tspan><tspan fill="#F8FAFC" font-weight="500" class="r103">v1/</tspan><tspan fill="#F8FAFC" font-weight="500" class="r104">sco</tspan><tspan fill="#F8FAFC" font-weight="500" class="r105">re&#160;</tspan><tspan fill="#F8FAFC" font-weight="500" class="r106">-d&#160;</tspan><tspan fill="#F8FAFC" font-weight="500" class="r107">'{"</tspan><tspan fill="#F8FAFC" font-weight="500" class="r108">pro</tspan><tspan fill="#F8FAFC" font-weight="500" class="r109">mpt</tspan><tspan fill="#F8FAFC" font-weight="500" class="r110">":"</tspan><tspan fill="#F8FAFC" font-weight="500" class="r111">The</tspan><tspan fill="#F8FAFC" font-weight="500" class="r112">&#160;ca</tspan><tspan fill="#F8FAFC" font-weight="500" class="r113">pit</tspan><tspan fill="#F8FAFC" font-weight="500" class="r114">al&#160;</tspan><tspan fill="#F8FAFC" font-weight="500" class="r115">of&#160;</tspan><tspan fill="#F8FAFC" font-weight="500" class="r116">Fra</tspan><tspan fill="#F8FAFC" font-weight="500" class="r117">nce</tspan><tspan fill="#F8FAFC" font-weight="500" class="r118">&#160;is</tspan><tspan fill="#F8FAFC" font-weight="500" class="r119">","</tspan><tspan fill="#F8FAFC" font-weight="500" class="r120">con</tspan><tspan fill="#F8FAFC" font-weight="500" class="r121">tin</tspan><tspan fill="#F8FAFC" font-weight="500" class="r122">uat</tspan><tspan fill="#F8FAFC" font-weight="500" class="r123">ion</tspan><tspan fill="#F8FAFC" font-weight="500" class="r124">":"</tspan><tspan fill="#F8FAFC" font-weight="500" class="r125">&#160;Pa</tspan><tspan fill="#F8FAFC" font-weight="500" class="r126">ris</tspan><tspan fill="#F8FAFC" font-weight="500" class="r127">."}</tspan><tspan fill="#F8FAFC" font-weight="500" class="r128">'</tspan></text><text x="28" y="370.8" class="mono r129"><tspan fill="#64748B">{&#160;&#160;</tspan><tspan fill="#60A5FA">"prompt_tokens"</tspan><tspan fill="#E2E8F0">:&#160;5,&#160;&#160;</tspan><tspan fill="#60A5FA">"continuation_tokens"</tspan><tspan fill="#E2E8F0">:&#160;2,</tspan></text><text x="28" y="391.3" class="mono r130"><tspan fill="#60A5FA">&#160;&#160;&#160;"nll"</tspan><tspan fill="#F8FAFC" font-weight="600">:&#160;1.3598,&#160;&#160;</tspan><tspan fill="#60A5FA">"perplexity"</tspan><tspan fill="#14B8A6" font-weight="700">:&#160;1.9737,&#160;&#160;</tspan><tspan fill="#60A5FA">"entropy"</tspan><tspan fill="#E2E8F0">:&#160;1.8116,</tspan></text><text x="28" y="411.8" class="mono r131"><tspan fill="#60A5FA">&#160;&#160;&#160;"bits"</tspan><tspan fill="#E2E8F0">:&#160;1.9617,&#160;&#160;</tspan><tspan fill="#60A5FA">"continuation_bytes"</tspan><tspan fill="#E2E8F0">:&#160;7,&#160;&#160;</tspan><tspan fill="#60A5FA">"bpb"</tspan><tspan fill="#34D399" font-weight="700">:&#160;0.2802,</tspan></text><text x="28" y="432.3" class="mono r132"><tspan fill="#C084FC">&#160;&#160;&#160;"pos[0]"</tspan><tspan fill="#94A3B8">:&#160;token=11751&#160;logp=-0.5578&#160;argmax=11751&#160;runner_up=264</tspan></text><text x="28" y="452.8" class="mono r133"><tspan fill="#C084FC">&#160;&#160;&#160;"pos[1]"</tspan><tspan fill="#94A3B8">:&#160;token=13&#160;logp=-0.8020&#160;argmax=11&#160;margin=0.0365&#160;&#160;}</tspan></text><g class="r134"><rect x="752.0" y="446.0" width="180.0" height="24" rx="6" fill="#0F2438" stroke="#1D4ED8" stroke-width="1"/><text x="842.0" y="462.0" text-anchor="middle" class="badge" fill="#60A5FA">HTTP&#160;200&#160;·&#160;RAW&#160;PROBS</text></g></g><g class="scene s4 r177"><g class="r136"><line x1="28" y1="134.0" x2="932" y2="134.0" stroke="#1F2937" stroke-width="1"/><text x="28" y="128.0" class="tag" fill="#FBBF24">MODEL&#160;2&#160;·&#160;NEMOTRON&#160;BOLT&#160;E4B&#160;(gemma4,&#160;Q4_K_M)&#160;·&#160;STRICT&#160;JSON&#160;SCHEMA</text></g><text x="28" y="157.6" class="mono r137"><tspan fill="#FBBF24" font-weight="700">bolt&#160;cuda:&#160;</tspan><tspan fill="#94A3B8">/ready&#160;in&#160;8.7&#160;s&#160;&#160;·&#160;&#160;grammar_constrained=</tspan><tspan fill="#34D399" font-weight="700">true</tspan><tspan fill="#94A3B8">&#160;&#160;·&#160;&#160;response_format=json_schema</tspan></text><text x="28" y="181.1" class="mono r138"><tspan fill="#E2E8F0">{</tspan></text><text x="28" y="201.6" class="mono r139"><tspan fill="#60A5FA">&#160;&#160;"service"</tspan><tspan fill="#E2E8F0">:&#160;</tspan><tspan fill="#34D399">"checkout-api"</tspan><tspan fill="#E2E8F0">,</tspan></text><text x="28" y="222.1" class="mono r140"><tspan fill="#60A5FA">&#160;&#160;"status"</tspan><tspan fill="#E2E8F0">:&#160;</tspan><tspan fill="#FBBF24" font-weight="700">"degraded"</tspan><tspan fill="#E2E8F0">,</tspan></text><text x="28" y="242.6" class="mono r141"><tspan fill="#60A5FA">&#160;&#160;"latency_ms"</tspan><tspan fill="#E2E8F0">:&#160;</tspan><tspan fill="#C084FC">418.5</tspan><tspan fill="#E2E8F0">,</tspan></text><text x="28" y="263.1" class="mono r142"><tspan fill="#60A5FA">&#160;&#160;"action"</tspan><tspan fill="#E2E8F0">:&#160;</tspan><tspan fill="#34D399">"roll&#160;back&#160;canary&#160;build"</tspan></text><text x="28" y="283.6" class="mono r143"><tspan fill="#E2E8F0">}</tspan></text><text x="28" y="307.2" class="mono r144"><tspan fill="#94A3B8">engine&#160;prefill&#160;</tspan><tspan fill="#14B8A6" font-weight="700">30.0&#160;ms</tspan><tspan fill="#94A3B8">&#160;&#160;&#160;decode&#160;</tspan><tspan fill="#F8FAFC" font-weight="600">59.31&#160;tok/s</tspan><tspan fill="#64748B">&#160;&#160;&#160;48&#160;tokens&#160;·&#160;stop&#160;·&#160;json_schema&#160;enforced</tspan></text><g class="r145"><line x1="28" y1="341.0" x2="932" y2="341.0" stroke="#1F2937" stroke-width="1"/><text x="28" y="335.0" class="tag" fill="#C084FC">MODEL&#160;3&#160;·&#160;Raon-1-mini&#160;(raon1,&#160;28.8B&#160;MLA&#160;+&#160;DeltaNet,&#160;Q4_K_M)</text></g><text x="28" y="364.6" class="mono r146"><tspan fill="#C084FC" font-weight="700">raon1&#160;cuda:&#160;</tspan><tspan fill="#94A3B8">/ready&#160;in&#160;9.0&#160;s&#160;&#160;·&#160;&#160;embedded&#160;GGUF&#160;tokenizer&#160;&#160;·&#160;&#160;progressive_kv=on</tspan></text><text x="28" y="388.2" class="mono"><tspan fill="#C084FC" class="r147">▶&#160;</tspan><tspan fill="#F8FAFC" class="r148">KV&#160;</tspan><tspan fill="#F8FAFC" class="r149">cache&#160;</tspan><tspan fill="#F8FAFC" class="r150">quantization&#160;</tspan><tspan fill="#F8FAFC" class="r151">shrinks&#160;</tspan><tspan fill="#F8FAFC" class="r152">the&#160;</tspan><tspan fill="#F8FAFC" class="r153">stored&#160;</tspan><tspan fill="#F8FAFC" class="r154">key/value&#160;</tspan><tspan fill="#F8FAFC" class="r155">tensors&#160;</tspan><tspan fill="#F8FAFC" class="r156">for&#160;</tspan><tspan fill="#F8FAFC" class="r157">each&#160;</tspan><tspan fill="#F8FAFC" class="r158">token,&#160;</tspan><tspan fill="#F8FAFC" class="r159">so&#160;</tspan><tspan fill="#F8FAFC" class="r160">fewer</tspan></text><text x="28" y="408.7" class="mono"><tspan fill="#64748B" class="r161">&#160;&#160;</tspan><tspan fill="#F8FAFC" class="r162">bytes&#160;</tspan><tspan fill="#F8FAFC" class="r163">are&#160;</tspan><tspan fill="#F8FAFC" class="r164">needed&#160;</tspan><tspan fill="#F8FAFC" class="r165">per&#160;</tspan><tspan fill="#F8FAFC" class="r166">token,&#160;</tspan><tspan fill="#F8FAFC" class="r167">letting&#160;</tspan><tspan fill="#F8FAFC" class="r168">more&#160;</tspan><tspan fill="#F8FAFC" class="r169">tokens&#160;</tspan><tspan fill="#F8FAFC" class="r170">fit&#160;</tspan><tspan fill="#F8FAFC" class="r171">in&#160;</tspan><tspan fill="#F8FAFC" class="r172">the&#160;</tspan><tspan fill="#F8FAFC" class="r173">same&#160;</tspan><tspan fill="#F8FAFC" class="r174">GPU&#160;</tspan><tspan fill="#F8FAFC" class="r175">memory.</tspan></text><text x="28" y="432.3" class="mono r176"><tspan fill="#94A3B8">TTFT&#160;</tspan><tspan fill="#14B8A6" font-weight="700">96.7&#160;ms</tspan><tspan fill="#94A3B8">&#160;&#160;&#160;decode&#160;</tspan><tspan fill="#34D399" font-weight="700">107.12&#160;tok/s</tspan><tspan fill="#64748B">&#160;&#160;&#160;26&#160;prompt&#160;·&#160;29&#160;completion&#160;·&#160;stop</tspan></text></g>
+  <!-- Footer status bar -->
+  <rect x="0" y="518" width="960" height="42" fill="#0F172A"/>
+  <line x1="0" y1="518" x2="960" y2="518" stroke="#1F2937" stroke-width="1"/>
+  <text x="28" y="542" class="status" fill="#94A3B8">RTX 3090 (24 GB) · CUDA · real fifisrv output · 36 s loop</text>
+  <rect x="360.0" y="536" width="240.0" height="4" rx="2" fill="#1F2937"/>
+  <rect x="360.0" y="536" width="240.0" height="4" rx="2" fill="#14B8A6" class="progbar"/>
+  <text x="932" y="542" text-anchor="end" class="status st0" fill="#94A3B8">scene 01 / 04</text><text x="932" y="542" text-anchor="end" class="status st1" fill="#94A3B8">scene 02 / 04</text><text x="932" y="542" text-anchor="end" class="status st2" fill="#94A3B8">scene 03 / 04</text><text x="932" y="542" text-anchor="end" class="status st3" fill="#94A3B8">scene 04 / 04</text>
+</g>
+<rect x="0.5" y="0.5" width="959" height="559" rx="14" fill="none" stroke="#1F2937" stroke-width="1.2"/>
+</svg>
