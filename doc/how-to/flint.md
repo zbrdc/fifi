@@ -46,7 +46,7 @@ If you have not built fifi before, follow the [tutorial](../getting-started.md) 
 
 Notes for Flint GGUF:
 - Conversation prefix reuse is enabled automatically on qualified Linux CUDA and Apple Silicon Metal GGUF serving when `"prefix_reuse"` is omitted from config. Set `"prefix_reuse": false` or `FIFI_FLINT_PREFIX_REUSE=0` to roll back.
-- On discrete CUDA GPUs whose VRAM cannot hold all routed experts, shared host-pinned expert spillover activates automatically; tune the host spillover budget with `FIFI_HOST_EXPERT_BYTES` (`FIFI_FLINT_HOST_EXPERT_BYTES` is a deprecated alias).
+- On discrete CUDA GPUs whose VRAM cannot hold all routed experts, shared host-pinned expert spillover activates automatically; tune the host spillover budget with `FIFI_HOST_EXPERT_BYTES`.
 - On Apple Silicon Metal (`native-metal`), automatic serving is currently qualified for unified-memory working-set ceilings of at least `28 GiB` through `128K` context (qualification boundaries, not permanent architectural limits); set `FIFI_FLINT_METAL=1` to opt into larger contexts or other Apple Silicon SKUs, or `FIFI_FLINT_METAL=0` to roll back.
 
 ## Safetensors on Apple Silicon MLX (`native-mlx`)

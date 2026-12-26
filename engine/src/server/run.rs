@@ -1496,7 +1496,7 @@ fn start_flint(
                                     &dense,
                                     &fuses,
                                     reserve_bytes,
-                                    &["FIFI_HOST_EXPERT_BYTES", "FIFI_FLINT_HOST_EXPERT_BYTES"],
+                                    &["FIFI_HOST_EXPERT_BYTES"],
                                 )?;
                             Ok((loaded, None))
                         }

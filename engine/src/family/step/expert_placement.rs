@@ -72,7 +72,7 @@ pub(crate) fn parse_host_expert_bytes_override(
 
 /// Resolves an authoritative host-expert byte override (`override_env_vars[0]`, e.g.
 /// `FIFI_HOST_EXPERT_BYTES`) with bounded backwards-compatibility fallback for deprecated aliases
-/// (`override_env_vars[1..]`, e.g. `FIFI_FLINT_HOST_EXPERT_BYTES`).
+/// (`override_env_vars[1..]`).
 ///
 /// Precedence and diagnostics:
 /// - `override_env_vars[0]` always wins when set; if a deprecated alias is also set, returns a
@@ -1262,7 +1262,7 @@ mod tests {
 
     #[test]
     fn resolve_host_expert_bytes_override_enforces_precedence_and_deprecation() {
-        let vars = ["FIFI_HOST_EXPERT_BYTES", "FIFI_FLINT_HOST_EXPERT_BYTES"];
+        let vars = ["FIFI_HOST_EXPERT_BYTES", "FIFI_OLD_HOST_EXPERT_BYTES"];
         let lookup = |entries: &[(&str, &str)]| {
             let map: std::collections::HashMap<String, std::ffi::OsString> = entries
                 .iter()
@@ -1283,29 +1283,29 @@ mod tests {
             &vars,
             lookup(&[
                 ("FIFI_HOST_EXPERT_BYTES", "1024"),
-                ("FIFI_FLINT_HOST_EXPERT_BYTES", "2048"),
+                ("FIFI_OLD_HOST_EXPERT_BYTES", "2048"),
             ]),
         )
         .unwrap();
         assert_eq!(val, Some(1024));
         let warn = warn.expect("deprecation warning when both are set");
-        assert!(warn.contains("FIFI_FLINT_HOST_EXPERT_BYTES") && warn.contains("ignored"));
+        assert!(warn.contains("FIFI_OLD_HOST_EXPERT_BYTES") && warn.contains("ignored"));
         let (val, warn) = resolve_host_expert_bytes_override(
             &vars,
-            lookup(&[("FIFI_FLINT_HOST_EXPERT_BYTES", "4096")]),
+            lookup(&[("FIFI_OLD_HOST_EXPERT_BYTES", "4096")]),
         )
         .unwrap();
         assert_eq!(val, Some(4096));
         let warn = warn.expect("deprecation warning for alias fallback");
         assert!(
-            warn.contains("FIFI_FLINT_HOST_EXPERT_BYTES")
+            warn.contains("FIFI_OLD_HOST_EXPERT_BYTES")
                 && warn.contains("FIFI_HOST_EXPERT_BYTES")
                 && warn.contains("deprecated")
         );
         assert!(
             resolve_host_expert_bytes_override(
                 &vars,
-                lookup(&[("FIFI_FLINT_HOST_EXPERT_BYTES", "bad")])
+                lookup(&[("FIFI_OLD_HOST_EXPERT_BYTES", "bad")])
             )
             .is_err()
         );

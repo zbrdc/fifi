@@ -1699,7 +1699,7 @@ fn plan_flint_demand(
                 "flint",
                 &routed_summary,
                 spill_reserve,
-                &["FIFI_HOST_EXPERT_BYTES", "FIFI_FLINT_HOST_EXPERT_BYTES"],
+                &["FIFI_HOST_EXPERT_BYTES"],
                 budget,
             )
             .map_err(|e| map_eng_err(engine, e))?;

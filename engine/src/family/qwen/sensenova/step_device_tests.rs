@@ -11749,7 +11749,7 @@ fn flint_v1_1_residency_and_stage1_packed_kv_screening() {
         &dense,
         &fuses,
         reserve_bytes,
-        &["FIFI_HOST_EXPERT_BYTES", "FIFI_FLINT_HOST_EXPERT_BYTES"],
+        &["FIFI_HOST_EXPERT_BYTES"],
     )
     .expect("load_planned_native_dense");
     let post_load = ctx.memory_info().expect("post_load memory_info");
