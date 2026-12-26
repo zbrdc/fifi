@@ -41,7 +41,10 @@ use super::{
 use crate::EngError;
 use crate::kernels::cuda::guard::{DispatchGuard, Lease};
 use crate::kernels::cuda::native::DeviceFailure;
-use crate::kernels::cuda::native::resident::{self, RawEvent, RawStream};
+use crate::kernels::cuda::native::resident::{
+    self, RawEvent, RawStream,
+    l2_policy::{self, L2AccessProperty, L2PolicyCaps, L2WindowPlan},
+};
 use crate::kernels::cuda::{TERMINAL, ensure_usable};
 
 /// One non-blocking CUDA stream owned by a [`CudaContext`].
@@ -257,6 +260,279 @@ impl DeviceStream {
 
     pub(super) fn synced(&self) -> u64 {
         self.synced.get()
+    }
+
+    /// Returns hardware L2 persistence caps (`l2_bytes`, `max_persist_bytes`, `max_window_bytes`).
+    #[allow(
+        dead_code,
+        reason = "shared Ampere+ L2 residency API staged for opt-in callers"
+    )]
+    pub(crate) fn l2_policy_caps(&self) -> Result<L2PolicyCaps, EngError> {
+        ensure_usable(&TERMINAL)?;
+        ensure_closed("an L2 policy query")?;
+        let _dispatch = enter_on(self.lease.device())?;
+        l2_policy::l2_policy_query().map_err(|f| l2_policy::l2_policy_error("L2 policy query", f))
+    }
+
+    /// Sets the context-wide persisting-L2 carveout (clamped down to a 256-byte multiple
+    /// `<= max_persist_bytes`) and returns the applied byte count.
+    #[allow(
+        dead_code,
+        reason = "shared Ampere+ L2 residency API staged for opt-in callers"
+    )]
+    pub(crate) fn set_persisting_l2(&self, requested_bytes: usize) -> Result<usize, EngError> {
+        ensure_usable(&TERMINAL)?;
+        ensure_closed("a persisting-L2 limit change")?;
+        if (1..256).contains(&requested_bytes) {
+            return Err(EngError::BadRequest(
+                "persisting-L2 limit change requires 0 or at least 256 bytes".to_owned(),
+            ));
+        }
+        let _dispatch = enter_on(self.lease.device())?;
+        l2_policy::l2_persist_set(requested_bytes)
+            .map_err(|f| l2_policy::l2_policy_error("persisting-L2 limit change", f))
+    }
+
+    /// Resets persisting L2 lines and restores `cudaLimitPersistingL2CacheSize` to `0`.
+    #[allow(
+        dead_code,
+        reason = "shared Ampere+ L2 residency API staged for opt-in callers"
+    )]
+    pub(crate) fn reset_persisting_l2(&self) -> Result<(), EngError> {
+        ensure_usable(&TERMINAL)?;
+        ensure_closed("a persisting-L2 reset")?;
+        let _dispatch = enter_on(self.lease.device())?;
+        l2_policy::l2_persist_reset()
+            .map_err(|f| l2_policy::l2_policy_error("persisting-L2 reset", f))
+    }
+
+    /// Configures `cudaStreamAttributeAccessPolicyWindow` on this stream.
+    #[allow(
+        dead_code,
+        reason = "shared Ampere+ L2 residency API staged for opt-in callers"
+    )]
+    pub(crate) fn set_l2_window(
+        &self,
+        ctx: &CudaContext,
+        range: &super::DeviceRange<'_>,
+        num_bytes: usize,
+        hit_ratio: f32,
+        hit_prop: L2AccessProperty,
+        miss_prop: L2AccessProperty,
+    ) -> Result<(), EngError> {
+        ensure_usable(&TERMINAL)?;
+        ensure_closed("an L2 access-policy window update")?;
+        same_adapter(&self.lease, &ctx.lease, "context")?;
+        let max_window_bytes = self.l2_policy_caps()?.max_window_bytes;
+        self.set_l2_window_with_cap(
+            ctx,
+            range,
+            num_bytes,
+            max_window_bytes,
+            hit_ratio,
+            hit_prop,
+            miss_prop,
+        )
+    }
+
+    #[allow(
+        dead_code,
+        reason = "shared Ampere+ L2 residency API staged for opt-in callers"
+    )]
+    #[allow(clippy::too_many_arguments)]
+    fn set_l2_window_with_cap(
+        &self,
+        ctx: &CudaContext,
+        range: &super::DeviceRange<'_>,
+        num_bytes: usize,
+        max_window_bytes: usize,
+        hit_ratio: f32,
+        hit_prop: L2AccessProperty,
+        miss_prop: L2AccessProperty,
+    ) -> Result<(), EngError> {
+        if !hit_ratio.is_finite() || !(0.0..=1.0).contains(&hit_ratio) {
+            return Err(EngError::BadRequest(format!(
+                "L2 access-policy hit_ratio {hit_ratio} is outside 0.0..=1.0"
+            )));
+        }
+        if num_bytes > range.bytes() {
+            return Err(EngError::BadRequest(format!(
+                "L2 access-policy window {num_bytes} exceeds range length {}",
+                range.bytes()
+            )));
+        }
+        if max_window_bytes > 0 && num_bytes > max_window_bytes {
+            return Err(EngError::BadRequest(format!(
+                "L2 access-policy window {num_bytes} exceeds device max {max_window_bytes}"
+            )));
+        }
+        let raw_stream = self.raw()?;
+        let raw_range = ctx.raw_range(range)?;
+        let _dispatch = enter_on(self.lease.device())?;
+        l2_policy::stream_l2_window_set(
+            raw_stream,
+            &raw_range,
+            num_bytes,
+            max_window_bytes,
+            hit_ratio,
+            hit_prop,
+            miss_prop,
+        )
+        .map_err(|f| l2_policy::l2_policy_error("L2 access-policy window update", f))
+    }
+
+    /// Clears `cudaStreamAttributeAccessPolicyWindow` on this stream (`num_bytes = 0`).
+    #[allow(
+        dead_code,
+        reason = "shared Ampere+ L2 residency API staged for opt-in callers"
+    )]
+    pub(crate) fn clear_l2_window(&self) -> Result<(), EngError> {
+        ensure_usable(&TERMINAL)?;
+        ensure_closed("an L2 access-policy window clear")?;
+        let raw_stream = self.raw()?;
+        let _dispatch = enter_on(self.lease.device())?;
+        l2_policy::stream_l2_window_clear(raw_stream)
+            .map_err(|f| l2_policy::l2_policy_error("L2 access-policy window clear", f))
+    }
+
+    /// With `FIFI_CUDA_PERSISTING_L2=1` on a device that exposes Ampere+ L2 persistence,
+    /// pins `kv` with clamped `carve_bytes` and `hit_ratio = min(1.0, carve / window)`.
+    /// Uses `Persisting` for hits and `Streaming` for misses, and returns an RAII guard.
+    /// The guard clears the stream window and resets the context limit on the last active guard.
+    /// Returns `Ok(None)` while off or unsupported.
+    ///
+    /// Dropping [`L2WindowGuard`] inside a CUDA Graph capture defers cleanup via `run_or_defer`.
+    #[allow(
+        dead_code,
+        reason = "shared Ampere+ L2 residency API staged for opt-in callers"
+    )]
+    pub(crate) fn pin_kv_l2_window<'a>(
+        &'a self,
+        ctx: &CudaContext,
+        kv: &super::DeviceRange<'_>,
+    ) -> Result<Option<L2WindowGuard<'a>>, EngError> {
+        if !l2_policy::persisting_l2_enabled() {
+            return Ok(None);
+        }
+        same_adapter(&self.lease, &ctx.lease, "context")?;
+        let caps = self.l2_policy_caps()?;
+        let Some(plan) = l2_policy::compute_kv_l2_window_plan(caps, kv.bytes()) else {
+            return Ok(None);
+        };
+        let device = self.lease.device();
+        let active_before = persist_guard_count(device);
+        self.set_persisting_l2(plan.carve_bytes)?;
+        if let Err(err) = self.set_l2_window_with_cap(
+            ctx,
+            kv,
+            plan.window_bytes,
+            caps.max_window_bytes,
+            plan.hit_ratio,
+            L2AccessProperty::Persisting,
+            L2AccessProperty::Streaming,
+        ) {
+            if active_before == 0 {
+                let _ = self.reset_persisting_l2();
+            }
+            return Err(err);
+        }
+        persist_guard_acquire(device);
+        Ok(Some(L2WindowGuard { stream: self, plan }))
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "shared Ampere+ L2 residency API staged for opt-in callers"
+)]
+fn persist_guards() -> &'static std::sync::Mutex<std::collections::BTreeMap<std::ffi::c_int, usize>>
+{
+    static GUARDS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<std::ffi::c_int, usize>>,
+    > = std::sync::OnceLock::new();
+    GUARDS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+#[allow(
+    dead_code,
+    reason = "shared Ampere+ L2 residency API staged for opt-in callers"
+)]
+fn persist_guard_count(device: std::ffi::c_int) -> usize {
+    persist_guards()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&device)
+        .copied()
+        .unwrap_or(0)
+}
+
+#[allow(
+    dead_code,
+    reason = "shared Ampere+ L2 residency API staged for opt-in callers"
+)]
+fn persist_guard_acquire(device: std::ffi::c_int) {
+    let mut map = persist_guards().lock().unwrap_or_else(|e| e.into_inner());
+    *map.entry(device).or_insert(0) += 1;
+}
+
+#[allow(
+    dead_code,
+    reason = "shared Ampere+ L2 residency API staged for opt-in callers"
+)]
+fn persist_guard_release(device: std::ffi::c_int) -> bool {
+    let mut map = persist_guards().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = map.get_mut(&device) else {
+        return false;
+    };
+    *entry = entry.saturating_sub(1);
+    if *entry == 0 {
+        map.remove(&device);
+        true
+    } else {
+        false
+    }
+}
+
+/// Clears the stream access-policy window on drop and resets the context persisting-L2 limit
+/// on the last active guard for that device. Cleanup inside capture defers via `run_or_defer`.
+#[allow(
+    dead_code,
+    reason = "shared Ampere+ L2 residency API staged for opt-in callers"
+)]
+pub(crate) struct L2WindowGuard<'a> {
+    stream: &'a DeviceStream,
+    plan: L2WindowPlan,
+}
+
+impl L2WindowGuard<'_> {
+    #[allow(
+        dead_code,
+        reason = "shared Ampere+ L2 residency API staged for opt-in callers"
+    )]
+    pub(crate) fn plan(&self) -> L2WindowPlan {
+        self.plan
+    }
+}
+
+impl Drop for L2WindowGuard<'_> {
+    fn drop(&mut self) {
+        let device = self.stream.lease.device();
+        let Some(raw_stream) = self.stream.raw.as_ref() else {
+            persist_guard_release(device);
+            return;
+        };
+        let token = l2_policy::capture_clear_token(raw_stream);
+        run_or_defer(move || {
+            let reset_limit = persist_guard_release(device);
+            let _dispatch = DispatchGuard::enter(&TERMINAL);
+            if select_device(device).is_err() || TERMINAL.load(Ordering::Acquire) {
+                return;
+            }
+            let _ = l2_policy::stream_l2_window_clear_token(token);
+            if reset_limit {
+                let _ = l2_policy::l2_persist_reset();
+            }
+        });
     }
 }
 
