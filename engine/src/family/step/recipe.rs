@@ -2408,8 +2408,8 @@ pub(crate) fn state_writing_prefix(layers: &[Layer]) -> usize {
 mod dense_tensor_tests {
     use super::*;
     use crate::family::gguf_model::Inventory;
-    use crate::family::qwen::recipe::{Blocks, every_nth_attends, layers};
     use crate::family::spec::QWEN3_6_35B_A3B;
+    use crate::family::step::trunk_recipe::{Blocks, every_nth_attends, layers};
     use std::collections::BTreeSet;
 
     #[test]

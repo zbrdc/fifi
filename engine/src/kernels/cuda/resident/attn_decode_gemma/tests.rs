@@ -1,7 +1,11 @@
 //! Comparisons against references frozen before the candidate implementation.
 use super::*;
-use crate::family::gemma::gemma4::resident::bolt::{ATTN_SPLIT_MAX, ATTN_SPLIT_MIN_KEYS};
 use crate::kernels::cuda::{CudaContext, testkit};
+
+// Local split-plan parameters matching the 32-split, 128-key-floor decode test case;
+// keeps this shared kernel test free of family::gemma imports.
+const ATTN_SPLIT_MAX: usize = 32;
+const ATTN_SPLIT_MIN_KEYS: usize = 128;
 
 #[test]
 fn gemma_head_shapes_are_admitted_and_refused() {
