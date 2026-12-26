@@ -373,6 +373,38 @@ pub(crate) struct SlidingWindow {
 }
 
 impl SlidingWindow {
+    /// Logical window per attention slot, in recipe order. Full attention
+    /// slots carry `None`. The model default window applies only to local slots.
+    pub(crate) fn slot_windows(
+        sliding: &[bool],
+        window: usize,
+    ) -> impl Iterator<Item = Option<usize>> + '_ {
+        sliding.iter().map(move |&local| local.then_some(window))
+    }
+
+    /// Size the physical rings from the same mask used by attention.
+    /// Slack is additional storage, not an inclusive append width.
+    pub(crate) fn per_slot(
+        arch: &str,
+        sliding: &[bool],
+        window: usize,
+        slack: usize,
+    ) -> Result<Vec<Option<Self>>, EngError> {
+        Self::slot_windows(sliding, window)
+            .map(|slot| {
+                let Some(rows) = slot else {
+                    return Ok(None);
+                };
+                let capacity = rows.checked_add(slack).ok_or_else(|| {
+                    EngError::Checkpoint(format!(
+                        "{arch}: sliding window plus slack overflows usize"
+                    ))
+                })?;
+                Self::new(rows, slack, capacity).map(Some)
+            })
+            .collect()
+    }
+
     /// Constructs and validates sliding-window ring bounds.
     pub(crate) fn new(window: usize, slack: usize, ring_capacity: usize) -> Result<Self, EngError> {
         let spec = Self {
@@ -3075,6 +3107,27 @@ mod tests {
                 assert_eq!(visit.physical_rows, 4_096);
             }
         }
+    }
+
+    #[test]
+    fn slot_rings_validate_only_local_layers_and_preserve_recipe_order() {
+        let mask = [false, true, false, true];
+        let rings = SlidingWindow::per_slot("test", &mask, 513, 15).unwrap();
+        let local = Some(SlidingWindow::new(513, 15, 528).unwrap());
+        assert_eq!(rings, [None, local, None, local]);
+        assert_eq!(
+            SlidingWindow::per_slot("test", &[false], 1, usize::MAX).unwrap(),
+            [None]
+        );
+        assert!(matches!(
+            SlidingWindow::per_slot("test", &mask, 0, 0),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            SlidingWindow::per_slot("test", &mask, 1, usize::MAX),
+            Err(EngError::Checkpoint(message))
+                if message == "test: sliding window plus slack overflows usize"
+        ));
     }
 
     #[test]

@@ -9,15 +9,19 @@
 
 use crate::family::device_budget::KvPlan;
 use crate::family::executor::{BatchPolicy, DEFAULT_SESSION_IDLE_TRIM, IDLE_PIECES_PER_TICK};
+use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::seq_plan::SeqCost;
 use crate::family::spec::{AttentionKind, FamilySpec};
 
 /// KV8 bytes one context position costs on one layer: one int8 code byte per K and V value plus
 /// one fp16 scale per 32-value block of each plane.
 pub(crate) fn kv8_layer_bytes(heads: u32, head: u32) -> Option<u64> {
-    let codes = u64::from(heads).checked_mul(u64::from(head))? * 2;
-    let scales = u64::from(heads).checked_mul(u64::from(head / 32))? * 2 * 2;
-    codes.checked_add(scales)
+    KvFormat::INT8_G32
+        .layer_position_bytes(KvRowShape {
+            heads_kv: u64::from(heads),
+            head_dim: u64::from(head),
+        })
+        .ok()
 }
 
 fn physical_kinds(spec: &FamilySpec) -> &[AttentionKind] {
@@ -310,6 +314,9 @@ mod tests {
         assert_eq!(kv8_layer_bytes(2, 512), Some(2176));
         assert_eq!(kv8_layer_bytes(8, 256), Some(4352));
         assert_eq!(kv8_layer_bytes(1, 512), Some(1088));
+        // Neither truncate a partial scale group nor wrap the two-plane charge.
+        assert_eq!(kv8_layer_bytes(1, 33), None);
+        assert_eq!(kv8_layer_bytes(u32::MAX, u32::MAX - 31), None);
     }
 
     #[test]

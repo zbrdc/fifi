@@ -253,10 +253,7 @@ impl MuseGlimmerGgufSpec {
 
     /// Per-attention-slot logical sliding window (`None` on full-attention NoPE layers).
     pub(crate) fn slot_windows(&self) -> Vec<Option<usize>> {
-        self.is_swa
-            .iter()
-            .map(|&swa| swa.then_some(self.sliding_window))
-            .collect()
+        SlidingWindow::slot_windows(&self.is_swa, self.sliding_window).collect()
     }
 
     /// Per-attention-slot [`SlidingWindow`] bounds with write/rollback `slack`, for building a
@@ -265,20 +262,7 @@ impl MuseGlimmerGgufSpec {
         &self,
         slack: usize,
     ) -> Result<Vec<Option<SlidingWindow>>, EngError> {
-        let mut windows = Vec::with_capacity(self.block_count);
-        for &swa in &self.is_swa {
-            let entry = if swa {
-                let ring = self
-                    .sliding_window
-                    .checked_add(slack)
-                    .ok_or_else(|| reject("sliding window plus slack overflows usize"))?;
-                Some(SlidingWindow::new(self.sliding_window, slack, ring)?)
-            } else {
-                None
-            };
-            windows.push(entry);
-        }
-        Ok(windows)
+        SlidingWindow::per_slot(ARCH, &self.is_swa, self.sliding_window, slack)
     }
 
     /// Canonical positional encoding descriptor for state snapshot and disk tier identity checks.

@@ -315,10 +315,7 @@ impl FlintGgufSpec {
 
     /// Per-attention-slot logical sliding window (`None` on full attention layers).
     pub(crate) fn slot_windows(&self) -> Vec<Option<usize>> {
-        self.is_swa
-            .iter()
-            .map(|&swa| swa.then_some(self.sliding_window))
-            .collect()
+        SlidingWindow::slot_windows(&self.is_swa, self.sliding_window).collect()
     }
 
     /// Per-attention-slot [`SlidingWindow`] bounds with write/rollback `slack`, for building a
@@ -327,19 +324,7 @@ impl FlintGgufSpec {
         &self,
         slack: usize,
     ) -> Result<Vec<Option<SlidingWindow>>, EngError> {
-        let mut windows = Vec::with_capacity(self.block_count);
-        for &swa in &self.is_swa {
-            windows.push(if swa {
-                let ring = self
-                    .sliding_window
-                    .checked_add(slack)
-                    .ok_or_else(|| reject("sliding window plus slack overflows usize"))?;
-                Some(SlidingWindow::new(self.sliding_window, slack, ring)?)
-            } else {
-                None
-            });
-        }
-        Ok(windows)
+        SlidingWindow::per_slot(ARCH, &self.is_swa, self.sliding_window, slack)
     }
 
     /// Canonical positional encoding descriptor for state snapshot and disk tier identity checks.
@@ -562,16 +547,9 @@ pub(crate) fn dormant_flint_startup_gpu_reserve_bytes(
     )
 }
 
-#[cfg(all(
-    test,
-    any(
-        all(feature = "native-cuda", target_os = "linux"),
-        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
-    )
-))]
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::family::step::recipe::Forward;
 
     fn write_str(buf: &mut Vec<u8>, s: &str) {
         buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
@@ -702,13 +680,20 @@ mod tests {
         assert_eq!(spec.dense_ff, 6144);
         assert_eq!(spec.shared_ff, 1024);
         assert_eq!(spec.expert_ff, 512);
-        let layers = spec.layers();
-        assert_eq!(layers.len(), 3);
-        assert!(matches!(layers[0].forward, Forward::Dense(_)));
-        assert!(matches!(layers[1].forward, Forward::Routed(_)));
-        let dims = spec.slot_dims(16);
-        assert_eq!(dims[0].rot_dims, 0);
-        assert_eq!(dims[2].rot_dims, 128);
+        #[cfg(any(
+            all(feature = "native-cuda", target_os = "linux"),
+            all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        ))]
+        {
+            use crate::family::step::recipe::Forward;
+            let layers = spec.layers();
+            assert_eq!(layers.len(), 3);
+            assert!(matches!(layers[0].forward, Forward::Dense(_)));
+            assert!(matches!(layers[1].forward, Forward::Routed(_)));
+            let dims = spec.slot_dims(16);
+            assert_eq!(dims[0].rot_dims, 0);
+            assert_eq!(dims[2].rot_dims, 128);
+        }
         assert_eq!(spec.slot_windows(), vec![None, None, Some(513)]);
         let sliding = spec.sliding_per_slot(15).expect("sliding");
         assert!(sliding[0].is_none());
