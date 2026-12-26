@@ -112,6 +112,21 @@ pub(crate) fn device_table_with_reserve(
             &mut |at, dst| file.read_range(name, at as u64, dst),
         )?;
         return Ok(Some(EmbedTable::Dense { table, ty, rows, k }));
+    } else if ctx.backing_ledger()?.is_some()
+        && !streamable_embedding(kind, tensor.dims(), rows, k)
+        && crate::kernels::cuda::resident::matvec_q::QuantType::from_gguf(kind).is_some()
+    {
+        let quant = crate::kernels::cuda::QuantTensor {
+            name,
+            ty: kind,
+            n_rows: rows,
+            k,
+            source_len: len,
+        };
+        let weight = ctx.upload_matrix(quant, crate::kernels::CHUNK_LIMIT, &mut |at, dst| {
+            file.read_range(name, at as u64, dst)
+        })?;
+        return Ok(Some(EmbedTable::Native(weight)));
     }
     let (_, bytes) = file.read_tensor(name)?;
     EmbedTable::upload(ctx, name, (kind, rows, k), &bytes).map(Some)

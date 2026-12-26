@@ -1334,7 +1334,7 @@ impl Projector for CudaProjector {
             ));
         }
         self.limits.check_pageable(codes.len())?;
-        let buffer = self.context.upload(codes)?;
+        let buffer = self.context.upload_weight(codes)?;
         self.context.bf16_matvec(&buffer, [rows, columns], input)
     }
 
@@ -1362,7 +1362,7 @@ impl Projector for CudaProjector {
         // a cached entry could be confused with a different later allocation
         // at the same address. Device residency for F8 arrives with the loader
         // wiring, which supplies checkpoint-identity keys like the packed path.
-        let buffer = self.context.upload(codes)?;
+        let buffer = self.context.upload_weight(codes)?;
         self.context
             .f8_matvec(&buffer, weight_scale, [rows, columns], input)
     }

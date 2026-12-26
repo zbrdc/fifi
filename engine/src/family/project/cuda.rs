@@ -3045,36 +3045,30 @@ fn upload(
         (_, WeightLayout::Native) if encode => {
             plain_float::upload_as_q8_0(knobs, weights, tensor, slice)
         }
-        (ty @ (GgufType::F32 | GgufType::F16), _) if slice.is_none() => {
-            let bytes = usize::try_from(tensor.byte_len()).map_err(|_| {
+        (ty @ (GgufType::F32 | GgufType::F16), _) => {
+            let total = slice.map_or_else(|| tensor.byte_len(), |s| s.bytes);
+            let bytes = usize::try_from(total).map_err(|_| {
                 EngError::MemoryPlan(format!("cuda allocate: tensor {name} does not fit"))
             })?;
             let width = if ty == GgufType::F32 { 4 } else { 2 };
+            let reader = slice.map(|s| SliceReader::new(&s.segments));
+            let mut read = |at, part: &mut [u8]| {
+                weights.read_range_parallel(name, at, part, knobs.read_threads)
+            };
             let buffer = knobs.context.upload_raw_blocks(
                 name,
                 bytes,
                 width,
                 knobs.chunk_limit,
-                &mut |at, part| {
-                    weights.read_range_parallel(name, at as u64, part, knobs.read_threads)
+                &mut |at, part| match &reader {
+                    Some(reader) => reader.fill(at as u64, part, &mut read),
+                    None => read(at as u64, part),
                 },
             )?;
             Ok(CudaWeight::Raw {
                 name: name.to_owned(),
                 ty,
                 buffer,
-            })
-        }
-        (ty @ (GgufType::F32 | GgufType::F16), _) => {
-            let (_, bytes) = weights.read_tensor(name)?;
-            let bytes = match slice {
-                Some(slice) => plan::assemble_slice(&bytes, slice)?,
-                None => bytes,
-            };
-            Ok(CudaWeight::Raw {
-                name: name.to_owned(),
-                ty,
-                buffer: knobs.context.upload(&bytes)?,
             })
         }
         (ty @ GgufType::Bf16, _) if weights.is_raw_bf16(name) => {
