@@ -265,7 +265,6 @@ pub struct CoalescedTransferCost {
     pub ms_per_token: f64,
 }
 
-/// Prices a coalesced cold-staging batch across `active_rows` tokens at `pcie_bw_gb_s` GB/s.
 /// Effective per-token transfer cost across concurrent sequences and verification windows.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(not(test), allow(dead_code))]
@@ -323,6 +322,7 @@ fn amortized_pass_cost(
     })
 }
 
+/// Prices a coalesced cold-staging batch across `active_rows` tokens at `pcie_bw_gb_s` GB/s.
 pub fn estimate_coalesced_transfer_cost(
     stats: CoalescedBatchStats,
     expert_bytes: u64,
