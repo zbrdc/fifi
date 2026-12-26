@@ -1165,7 +1165,6 @@ mod tests {
     fn probed_facts_become_the_static_part_and_a_refused_query_stays_unknown() {
         let device =
             |compute_capability, sm_count, vram_total_bytes, pcie_link| tuning::DeviceFacts {
-                vram_free_bytes: 20 << 30,
                 vram_total_bytes,
                 sm_count,
                 compute_capability,
@@ -1176,9 +1175,7 @@ mod tests {
                 host_budget_bytes: 1 << 40,
                 devices,
             },
-            cpu_threads: 16,
             cpu_isa: "avx2".into(),
-            drive: None,
         };
         let reported = StaticCapability::from_hardware_facts(&facts(vec![device(
             (8, 6),

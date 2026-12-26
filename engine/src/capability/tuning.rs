@@ -5,7 +5,6 @@
 /// Per-device facts of one accelerator card.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct DeviceFacts {
-    pub(crate) vram_free_bytes: u64,
     pub(crate) vram_total_bytes: u64,
     pub(crate) sm_count: u32,
     pub(crate) compute_capability: (u32, u32),
@@ -45,12 +44,7 @@ pub(crate) enum MemoryTopology {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct HardwareFacts {
     pub(crate) topology: MemoryTopology,
-    pub(crate) cpu_threads: u32,
     pub(crate) cpu_isa: String,
-    /// This field holds a short random-read probe of the pack file. The value
-    /// is bytes per second at queue depth 1 and 16, or `None` until a decision
-    /// needs the figure.
-    pub(crate) drive: Option<(u64, u64)>,
 }
 
 impl HardwareFacts {
