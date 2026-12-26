@@ -25,9 +25,8 @@ impl CudaContext {
         let range = out.range(0, 44)?;
         let raw = self.raw_range(&range)?;
         self.launch_on(stream, |s| top_logits::launch(s, raw, x, n))?;
-        stream.synchronize()?;
         let mut bytes = [0u8; 44];
-        self.download(&out, &mut bytes)?;
+        out.read_at(stream, 0, &mut bytes)?;
         if bytes[40..] != [0; 4] {
             return Err(EngError::BadRequest(
                 "top-five trace found non-finite logits".to_owned(),
@@ -423,9 +422,8 @@ impl CudaContext {
                 "row score batch output buffer is too small".to_owned(),
             ));
         }
-        stream.synchronize()?;
         let mut bytes = vec![0u8; total];
-        self.download_range(out.slice(0, total)?, &mut bytes)?;
+        out.buffer().read_at(stream, out.offset(), &mut bytes)?;
         let mut scores = Vec::with_capacity(count);
         for slot in bytes.as_chunks::<60>().0 {
             scores.push(decode_row_score(slot, n)?);
@@ -558,9 +556,24 @@ mod tests {
             .expect("launch");
             bufs.push(buf);
         }
+        let total = rows.len() * 60;
+        let d2h_before = ctx
+            .buffer_requests()
+            .ranged_d2h
+            .get(&total)
+            .copied()
+            .unwrap_or(0);
         let batch = ctx
             .row_score_batch_readback(&stream, &out, rows.len(), n)
             .expect("batch readback");
+        assert_eq!(
+            ctx.buffer_requests()
+                .ranged_d2h
+                .get(&total)
+                .copied()
+                .unwrap_or(0),
+            d2h_before + 1
+        );
         assert_eq!(batch.len(), rows.len());
         for (idx, (&(vals, sel), got)) in rows.iter().zip(batch).enumerate() {
             assert_decoded_matches_host(got, vals, sel, &format!("batch row {idx}"));

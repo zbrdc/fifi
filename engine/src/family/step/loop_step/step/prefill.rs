@@ -386,9 +386,8 @@ impl LoopStep<'_> {
         let Some(trace) = trace.as_deref_mut() else {
             return Ok(());
         };
-        self.stream.synchronize()?;
         let mut bytes = vec![0u8; self.shape.hidden * F32];
-        self.ctx.download(buffer, &mut bytes)?;
+        buffer.read_at(&self.stream, 0, &mut bytes)?;
         let row = bytes.as_chunks::<4>().0.iter();
         trace.push(row.map(|c| f32::from_le_bytes(*c)).collect());
         Ok(())
