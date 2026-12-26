@@ -2258,6 +2258,220 @@ impl MetalSafetensorsProjection {
         Ok(Some(results))
     }
 
+    fn write_inputs_x(&self, inputs: &[&[f32]], total_floats: usize) -> Result<(), EngError> {
+        let mut st = self.scratch_bytes.borrow_mut();
+        st.clear();
+        st.reserve(total_floats * 4);
+        for inp in inputs {
+            for &v in *inp {
+                st.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        self.x_buf.borrow().write(0, &st)
+    }
+
+    fn stack_spans(s: &MultiMoeStacks, n: usize) -> Result<[usize; 4], EngError> {
+        let (w1, w2, d) = (&s.w13, &s.w2, s.strides);
+        let sp = checked_strided_aligned_span;
+        Ok([
+            sp(w1.codes_abs, n, d[0], "multi w13 codes")?.2,
+            sp(w1.scales_abs, n, d[1], "multi w13 scales")?.2,
+            sp(w2.codes_abs, n, d[2], "multi w2 codes")?.2,
+            sp(w2.scales_abs, n, d[3], "multi w2 scales")?.2,
+        ])
+    }
+
+    fn run_grouped_moe(
+        &self,
+        s: &MultiMoeStacks,
+        spans: [usize; 4],
+        inputs: &[&[f32]],
+        all_slots: &[Vec<FpQuantMoeSlot>],
+        fused_mask: &[bool],
+        dims: (usize, usize),
+    ) -> Result<Vec<u8>, EngError> {
+        let (max_used, max_fused_experts) = dims;
+        let m = inputs.len();
+        let (n_pairs, hidden) = (s.n_pairs, s.hidden);
+        // Expert-grouped multi-row MoE via shared `ExpertGroupPlan` (reusable scratch -> 0
+        // per-layer heap allocs): tiles up to FP_QUANT_MOE_GROUP_TILE_M (32) tokens in LPT order
+        // with contiguous `col_base..col_base+count` storage while preserving per-token reduction.
+        let mut active = self.moe_active_scratch.borrow_mut();
+        active.clear();
+        for (t, slots) in all_slots.iter().enumerate() {
+            if !fused_mask[t] {
+                continue;
+            }
+            for (slot_i, slot) in slots.iter().enumerate() {
+                if slot.w13_outer != 0.0 && slot.w2_outer != 0.0 && slot.route_weight != 0.0 {
+                    active.push((t as u32, slot_i as u32, slot.expert_id));
+                }
+            }
+        }
+        let mut plan_scratch = self.moe_group_scratch.borrow_mut();
+        let mut plan = self.moe_group_plan.borrow_mut();
+        plan.build_filtered(
+            &mut plan_scratch,
+            m,
+            max_used,
+            max_fused_experts,
+            &active,
+            GroupPlanConfig {
+                tile_m: Some(FP_QUANT_MOE_GROUP_TILE_M as u32),
+                order: TileOrder::LptDesc,
+                keep_tiers_contiguous: false,
+            },
+            |_| ResidencyTier::Card,
+        )?;
+        let (total_pairs, n_groups) = (plan.total_active, plan.tiles.len());
+        grouped_moe_stats::record(total_pairs, plan.unique_experts, n_groups);
+        let group_bytes = n_groups * std::mem::size_of::<FpQuantMoeGroup>();
+        let groups_padded = group_bytes.next_multiple_of(64).max(64);
+        let tok_bytes = (total_pairs * 4).max(4);
+        let slot_bytes = (m * max_used) * std::mem::size_of::<FpQuantMoeTokenSlot>();
+        self.ensure_scratch(m * hidden, total_pairs.max(1) * hidden)?;
+        self.ensure_aux(total_pairs.max(1) * n_pairs, m * hidden)?;
+        self.ensure_moe_meta(groups_padded + tok_bytes, slot_bytes)?;
+        self.write_inputs_x(inputs, m * hidden)?;
+        {
+            let mut st = self.scratch_bytes.borrow_mut();
+            if n_groups > 0 {
+                st.clear();
+                st.reserve(groups_padded + tok_bytes);
+                for tile in &plan.tiles {
+                    let eid = tile.expert_id as usize;
+                    FpQuantMoeGroup {
+                        expert_id: tile.expert_id,
+                        count: tile.count,
+                        pair_base: tile.col_base,
+                        _pad0: 0,
+                        w13_outer: s.w13.outer_scales[eid],
+                        w2_outer: s.w2.outer_scales[eid],
+                        _pad1: 0,
+                        _pad2: 0,
+                    }
+                    .write_le_bytes(&mut st);
+                }
+                st.resize(groups_padded, 0);
+                for &t in &plan.tok_of_col {
+                    st.extend_from_slice(&t.to_le_bytes());
+                }
+                self.moe_group_buf.borrow().write(0, &st)?;
+            }
+            st.clear();
+            st.reserve(slot_bytes);
+            for (t, slots) in all_slots.iter().enumerate() {
+                for (si, &col) in plan.col_of_pair[t * max_used..(t + 1) * max_used]
+                    .iter()
+                    .enumerate()
+                {
+                    let (pair_idx, route_weight) = if col == INACTIVE_COL {
+                        (FP_QUANT_MOE_INACTIVE_PAIR, 0.0)
+                    } else {
+                        (col, slots[si].route_weight)
+                    };
+                    FpQuantMoeTokenSlot {
+                        pair_idx,
+                        route_weight,
+                    }
+                    .write_le_bytes(&mut st);
+                }
+            }
+            self.moe_slot_buf.borrow().write(0, &st)?;
+        }
+        drop((plan, plan_scratch, active));
+        let (x_buf, y_buf, mid_buf, acc_buf) = (
+            self.x_buf.borrow(),
+            self.y_buf.borrow(),
+            self.mid_buf.borrow(),
+            self.acc_buf.borrow(),
+        );
+        let (grp_buf, ts_buf) = (self.moe_group_buf.borrow(), self.moe_slot_buf.borrow());
+        let mut frame = self.ctx.frame();
+        frame.fp_quant_moe_grouped(FpQuantMoeGroupedCall {
+            w13_mode: s.w13.mode,
+            w13_codes: self.pages.range(s.bases[0], spans[0])?,
+            w13_codes_off: s.offs[0],
+            w13_scales: self.pages.range(s.bases[1], spans[1])?,
+            w13_scales_off: s.offs[1],
+            w2_mode: s.w2.mode,
+            w2_codes: self.pages.range(s.bases[2], spans[2])?,
+            w2_codes_off: s.offs[2],
+            w2_scales: self.pages.range(s.bases[3], spans[3])?,
+            w2_scales_off: s.offs[3],
+            n_experts: max_fused_experts,
+            n_tokens: m,
+            max_used,
+            n_pairs,
+            hidden,
+            n_groups,
+            total_pairs,
+            caps: s.caps,
+            x: x_buf.range(0, m * hidden * 4)?,
+            mid: mid_buf.range(0, total_pairs.max(1) * n_pairs * 4)?,
+            y_slots: y_buf.range(0, total_pairs.max(1) * hidden * 4)?,
+            out: acc_buf.range(0, m * hidden * 4)?,
+            groups: grp_buf.range(0, group_bytes.max(std::mem::size_of::<FpQuantMoeGroup>()))?,
+            tile_toks: grp_buf.range(groups_padded, tok_bytes)?,
+            token_slots: ts_buf.range(0, slot_bytes)?,
+        })?;
+        frame.drain()?;
+        acc_buf.read(0, m * hidden * 4)
+    }
+
+    fn run_ungrouped_moe(
+        &self,
+        s: &MultiMoeStacks,
+        spans: [usize; 4],
+        inputs: &[&[f32]],
+        all_slots: &[Vec<FpQuantMoeSlot>],
+        fused_mask: &[bool],
+        dims: (usize, usize),
+    ) -> Result<Vec<u8>, EngError> {
+        let (max_used, max_fused_experts) = dims;
+        let m = inputs.len();
+        let (n_pairs, hidden) = (s.n_pairs, s.hidden);
+        self.ensure_scratch(m * hidden, max_used * hidden)?;
+        self.ensure_aux(max_used * n_pairs, m * hidden)?;
+        self.write_inputs_x(inputs, m * hidden)?;
+        let (x_buf, y_buf, mid_buf, acc_buf) = (
+            self.x_buf.borrow(),
+            self.y_buf.borrow(),
+            self.mid_buf.borrow(),
+            self.acc_buf.borrow(),
+        );
+        let mut frame = self.ctx.frame();
+        for (t, slots) in all_slots.iter().enumerate() {
+            if !fused_mask[t] {
+                continue;
+            }
+            let n_used = slots.len();
+            frame.fp_quant_moe(FpQuantMoeCall {
+                w13_mode: s.w13.mode,
+                w13_codes: self.pages.range(s.bases[0], spans[0])?,
+                w13_codes_off: s.offs[0],
+                w13_scales: self.pages.range(s.bases[1], spans[1])?,
+                w13_scales_off: s.offs[1],
+                w2_mode: s.w2.mode,
+                w2_codes: self.pages.range(s.bases[2], spans[2])?,
+                w2_codes_off: s.offs[2],
+                w2_scales: self.pages.range(s.bases[3], spans[3])?,
+                w2_scales_off: s.offs[3],
+                n_experts: max_fused_experts,
+                n_pairs,
+                hidden,
+                caps: s.caps,
+                slots,
+                x: x_buf.range(t * hidden * 4, hidden * 4)?,
+                mid: mid_buf.range(0, n_used * n_pairs * 4)?,
+                y_slots: y_buf.range(0, n_used * hidden * 4)?,
+                out: acc_buf.range(t * hidden * 4, hidden * 4)?,
+            })?;
+        }
+        frame.drain()?;
+        acc_buf.read(0, m * hidden * 4)
+    }
+
     /// Runs fused `fp_quant_moe` across `m` tokens in ONE `MetalFrame` (eliminating `m - 1` syncs).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn batched_experts_multi(
@@ -2296,44 +2510,35 @@ impl MetalSafetensorsProjection {
                 "invalid Inkling expert shapes for {gate_up}/{down}"
             )));
         }
-        let c13_stride = w13.code_bytes_total / w13.n_experts;
-        let s13_stride = w13.scale_bytes_total / w13.n_experts;
-        let c2_stride = w2.code_bytes_total / w2.n_experts;
-        let s2_stride = w2.scale_bytes_total / w2.n_experts;
-        let (c13_base, c13_off, _) = checked_aligned_span(w13.codes_abs, 0, "multi w13 codes")?;
-        let (s13_base, s13_off, _) = checked_aligned_span(w13.scales_abs, 0, "multi w13 scales")?;
-        let (c2_base, c2_off, _) = checked_aligned_span(w2.codes_abs, 0, "multi w2 codes")?;
-        let (s2_base, s2_off, _) = checked_aligned_span(w2.scales_abs, 0, "multi w2 scales")?;
-        let pb = self.pages.bytes();
-        // Largest expert count whose 4 weight/scale stacks all sit within the zero-copy pages.
-        let fits_experts = |n_exp: usize| -> bool {
-            let Ok((_, _, c13_span)) =
-                checked_strided_aligned_span(w13.codes_abs, n_exp, c13_stride, "multi w13 codes")
-            else {
-                return false;
-            };
-            let Ok((_, _, s13_span)) =
-                checked_strided_aligned_span(w13.scales_abs, n_exp, s13_stride, "multi w13 scales")
-            else {
-                return false;
-            };
-            let Ok((_, _, c2_span)) =
-                checked_strided_aligned_span(w2.codes_abs, n_exp, c2_stride, "multi w2 codes")
-            else {
-                return false;
-            };
-            let Ok((_, _, s2_span)) =
-                checked_strided_aligned_span(w2.scales_abs, n_exp, s2_stride, "multi w2 scales")
-            else {
-                return false;
-            };
-            c13_base + c13_span <= pb
-                && s13_base + s13_span <= pb
-                && c2_base + c2_span <= pb
-                && s2_base + s2_span <= pb
+        let (mut bases, mut offs) = ([0usize; 4], [0usize; 4]);
+        let abs = [w13.codes_abs, w13.scales_abs, w2.codes_abs, w2.scales_abs];
+        for (i, label) in [
+            "multi w13 codes",
+            "multi w13 scales",
+            "multi w2 codes",
+            "multi w2 scales",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            (bases[i], offs[i], _) = checked_aligned_span(abs[i], 0, label)?;
+        }
+        let stacks = MultiMoeStacks {
+            strides: [
+                w13.code_bytes_total / w13.n_experts,
+                w13.scale_bytes_total / w13.n_experts,
+                w2.code_bytes_total / w2.n_experts,
+                w2.scale_bytes_total / w2.n_experts,
+            ],
+            bases,
+            offs,
+            n_pairs: w2.cols,
+            hidden,
+            caps,
+            w13,
+            w2,
         };
-
-        let n_pairs = w2.cols;
+        let pb = self.pages.bytes();
         let mut all_slots: Vec<Vec<FpQuantMoeSlot>> = Vec::with_capacity(m);
         let mut fused_mask: Vec<bool> = Vec::with_capacity(m);
         let mut max_fused_experts = 0usize;
@@ -2341,7 +2546,7 @@ impl MetalSafetensorsProjection {
             let mut slots = Vec::with_capacity(sel.len());
             let mut row_max_id = 0usize;
             for &id in *sel {
-                if id >= w13.n_experts {
+                if id >= stacks.w13.n_experts {
                     return Err(EngError::BadRequest(format!(
                         "expert {id} escapes {gate_up}"
                     )));
@@ -2349,273 +2554,44 @@ impl MetalSafetensorsProjection {
                 row_max_id = row_max_id.max(id);
                 slots.push(FpQuantMoeSlot {
                     expert_id: id as u32,
-                    w13_outer: w13.outer_scales[id],
-                    w2_outer: w2.outer_scales[id],
+                    w13_outer: stacks.w13.outer_scales[id],
+                    w2_outer: stacks.w2.outer_scales[id],
                     route_weight: weight_of(t, id),
                 });
             }
-            let can_fuse = !slots.is_empty() && fits_experts(row_max_id + 1);
+            let fits = Self::stack_spans(&stacks, row_max_id + 1)
+                .is_ok_and(|sp| (0..4).all(|i| stacks.bases[i] + sp[i] <= pb));
+            let can_fuse = !slots.is_empty() && fits;
             if can_fuse {
                 max_fused_experts = max_fused_experts.max(row_max_id + 1);
             }
             fused_mask.push(can_fuse);
             all_slots.push(slots);
         }
-
         let mut results: Vec<Vec<f32>> = vec![vec![0.0; hidden]; m];
         if max_fused_experts > 0 {
-            let (_, _, c13_span) = checked_strided_aligned_span(
-                w13.codes_abs,
-                max_fused_experts,
-                c13_stride,
-                "multi w13 codes",
-            )?;
-            let (_, _, s13_span) = checked_strided_aligned_span(
-                w13.scales_abs,
-                max_fused_experts,
-                s13_stride,
-                "multi w13 scales",
-            )?;
-            let (_, _, c2_span) = checked_strided_aligned_span(
-                w2.codes_abs,
-                max_fused_experts,
-                c2_stride,
-                "multi w2 codes",
-            )?;
-            let (_, _, s2_span) = checked_strided_aligned_span(
-                w2.scales_abs,
-                max_fused_experts,
-                s2_stride,
-                "multi w2 scales",
-            )?;
-
-            if m >= 2 && grouped_moe_enabled() {
-                // Expert-grouped multi-row MoE via the shared backend-neutral `ExpertGroupPlan`
-                // (reusable scratch -> 0 per-layer heap allocs): groups active (token, slot)
-                // assignments into tiles of up to FP_QUANT_MOE_GROUP_TILE_M (32) tokens in LPT
-                // order with contiguous `col_base..col_base+count` storage in `mid`/`y_slots`,
-                // while preserving exact per-token slot order in the reduction pass.
-                let mut active = self.moe_active_scratch.borrow_mut();
-                active.clear();
-                for (t, slots) in all_slots.iter().enumerate() {
-                    if !fused_mask[t] {
-                        continue;
-                    }
-                    for (s, slot) in slots.iter().enumerate() {
-                        if slot.w13_outer == 0.0 || slot.w2_outer == 0.0 || slot.route_weight == 0.0
-                        {
-                            continue;
-                        }
-                        active.push((t as u32, s as u32, slot.expert_id));
-                    }
-                }
-                let mut plan_scratch = self.moe_group_scratch.borrow_mut();
-                let mut plan = self.moe_group_plan.borrow_mut();
-                plan.build_filtered(
-                    &mut plan_scratch,
-                    m,
-                    max_used,
-                    max_fused_experts,
-                    &active,
-                    GroupPlanConfig {
-                        tile_m: Some(FP_QUANT_MOE_GROUP_TILE_M as u32),
-                        order: TileOrder::LptDesc,
-                        keep_tiers_contiguous: false,
-                    },
-                    |_| ResidencyTier::Card,
-                )?;
-                let total_pairs = plan.total_active;
-                let n_groups = plan.tiles.len();
-                grouped_moe_stats::record(total_pairs, plan.unique_experts, n_groups);
-
-                let group_bytes = n_groups * std::mem::size_of::<FpQuantMoeGroup>();
-                let groups_padded = group_bytes.next_multiple_of(64).max(64);
-                let tok_bytes = (total_pairs * 4).max(4);
-                let slot_bytes = (m * max_used) * std::mem::size_of::<FpQuantMoeTokenSlot>();
-                self.ensure_scratch(m * hidden, total_pairs.max(1) * hidden)?;
-                self.ensure_aux(total_pairs.max(1) * n_pairs, m * hidden)?;
-                self.ensure_moe_meta(groups_padded + tok_bytes, slot_bytes)?;
-                {
-                    let mut st = self.scratch_bytes.borrow_mut();
-                    st.clear();
-                    st.reserve(m * hidden * 4);
-                    for inp in inputs {
-                        for &v in *inp {
-                            st.extend_from_slice(&v.to_le_bytes());
-                        }
-                    }
-                    self.x_buf.borrow().write(0, &st)?;
-
-                    if n_groups > 0 {
-                        st.clear();
-                        st.reserve(groups_padded + tok_bytes);
-                        for tile in &plan.tiles {
-                            let eid = tile.expert_id as usize;
-                            FpQuantMoeGroup {
-                                expert_id: tile.expert_id,
-                                count: tile.count,
-                                pair_base: tile.col_base,
-                                _pad0: 0,
-                                w13_outer: w13.outer_scales[eid],
-                                w2_outer: w2.outer_scales[eid],
-                                _pad1: 0,
-                                _pad2: 0,
-                            }
-                            .write_le_bytes(&mut st);
-                        }
-                        st.resize(groups_padded, 0);
-                        for &t in &plan.tok_of_col {
-                            st.extend_from_slice(&t.to_le_bytes());
-                        }
-                        self.moe_group_buf.borrow().write(0, &st)?;
-                    }
-                    st.clear();
-                    st.reserve(slot_bytes);
-                    for (t, slots) in all_slots.iter().enumerate() {
-                        for (s, &col) in plan.col_of_pair[t * max_used..(t + 1) * max_used]
-                            .iter()
-                            .enumerate()
-                        {
-                            let ts = if col == INACTIVE_COL {
-                                FpQuantMoeTokenSlot {
-                                    pair_idx: FP_QUANT_MOE_INACTIVE_PAIR,
-                                    route_weight: 0.0,
-                                }
-                            } else {
-                                FpQuantMoeTokenSlot {
-                                    pair_idx: col,
-                                    route_weight: slots[s].route_weight,
-                                }
-                            };
-                            ts.write_le_bytes(&mut st);
-                        }
-                    }
-                    self.moe_slot_buf.borrow().write(0, &st)?;
-                }
-                drop(plan);
-                drop(plan_scratch);
-                drop(active);
-
-                let x_buf = self.x_buf.borrow();
-                let y_buf = self.y_buf.borrow();
-                let mid_buf = self.mid_buf.borrow();
-                let acc_buf = self.acc_buf.borrow();
-                let grp_buf = self.moe_group_buf.borrow();
-                let ts_buf = self.moe_slot_buf.borrow();
-                let mut frame = self.ctx.frame();
-                frame.fp_quant_moe_grouped(FpQuantMoeGroupedCall {
-                    w13_mode: w13.mode,
-                    w13_codes: self.pages.range(c13_base, c13_span)?,
-                    w13_codes_off: c13_off,
-                    w13_scales: self.pages.range(s13_base, s13_span)?,
-                    w13_scales_off: s13_off,
-                    w2_mode: w2.mode,
-                    w2_codes: self.pages.range(c2_base, c2_span)?,
-                    w2_codes_off: c2_off,
-                    w2_scales: self.pages.range(s2_base, s2_span)?,
-                    w2_scales_off: s2_off,
-                    n_experts: max_fused_experts,
-                    n_tokens: m,
-                    max_used,
-                    n_pairs,
-                    hidden,
-                    n_groups,
-                    total_pairs,
-                    caps,
-                    x: x_buf.range(0, m * hidden * 4)?,
-                    mid: mid_buf.range(0, total_pairs.max(1) * n_pairs * 4)?,
-                    y_slots: y_buf.range(0, total_pairs.max(1) * hidden * 4)?,
-                    out: acc_buf.range(0, m * hidden * 4)?,
-                    groups: grp_buf
-                        .range(0, group_bytes.max(std::mem::size_of::<FpQuantMoeGroup>()))?,
-                    tile_toks: grp_buf.range(groups_padded, tok_bytes)?,
-                    token_slots: ts_buf.range(0, slot_bytes)?,
-                })?;
-                frame.drain()?;
-                let raw = acc_buf.read(0, m * hidden * 4)?;
-                drop(ts_buf);
-                drop(grp_buf);
-                drop(acc_buf);
-                drop(mid_buf);
-                drop(x_buf);
-                drop(y_buf);
-
-                let chunks = raw.as_chunks::<4>().0;
-                for t in 0..m {
-                    if fused_mask[t] {
-                        let dst = &mut results[t];
-                        for (d, c) in dst.iter_mut().zip(&chunks[t * hidden..(t + 1) * hidden]) {
-                            *d = f32::from_le_bytes(*c);
-                        }
-                    }
-                }
+            let (spans, dims) = (
+                Self::stack_spans(&stacks, max_fused_experts)?,
+                (max_used, max_fused_experts),
+            );
+            let raw = if m >= 2 && grouped_moe_enabled() {
+                self.run_grouped_moe(&stacks, spans, inputs, &all_slots, &fused_mask, dims)?
             } else {
-                self.ensure_scratch(m * hidden, max_used * hidden)?;
-                self.ensure_aux(max_used * n_pairs, m * hidden)?;
-                {
-                    let mut x_bytes = self.scratch_bytes.borrow_mut();
-                    x_bytes.clear();
-                    x_bytes.reserve(m * hidden * 4);
-                    for inp in inputs {
-                        for &v in *inp {
-                            x_bytes.extend_from_slice(&v.to_le_bytes());
-                        }
-                    }
-                    self.x_buf.borrow().write(0, &x_bytes)?;
-                }
-
-                let x_buf = self.x_buf.borrow();
-                let y_buf = self.y_buf.borrow();
-                let mid_buf = self.mid_buf.borrow();
-                let acc_buf = self.acc_buf.borrow();
-                let mut frame = self.ctx.frame();
-                for (t, slots) in all_slots.iter().enumerate() {
-                    if !fused_mask[t] {
-                        continue;
-                    }
-                    let n_used = slots.len();
-                    frame.fp_quant_moe(FpQuantMoeCall {
-                        w13_mode: w13.mode,
-                        w13_codes: self.pages.range(c13_base, c13_span)?,
-                        w13_codes_off: c13_off,
-                        w13_scales: self.pages.range(s13_base, s13_span)?,
-                        w13_scales_off: s13_off,
-                        w2_mode: w2.mode,
-                        w2_codes: self.pages.range(c2_base, c2_span)?,
-                        w2_codes_off: c2_off,
-                        w2_scales: self.pages.range(s2_base, s2_span)?,
-                        w2_scales_off: s2_off,
-                        n_experts: max_fused_experts,
-                        n_pairs,
-                        hidden,
-                        caps,
-                        slots,
-                        x: x_buf.range(t * hidden * 4, hidden * 4)?,
-                        mid: mid_buf.range(0, n_used * n_pairs * 4)?,
-                        y_slots: y_buf.range(0, n_used * hidden * 4)?,
-                        out: acc_buf.range(t * hidden * 4, hidden * 4)?,
-                    })?;
-                }
-                frame.drain()?;
-                let raw = acc_buf.read(0, m * hidden * 4)?;
-                drop(acc_buf);
-                drop(mid_buf);
-                drop(x_buf);
-                drop(y_buf);
-
-                let chunks = raw.as_chunks::<4>().0;
-                for t in 0..m {
-                    if fused_mask[t] {
-                        let dst = &mut results[t];
-                        for (d, c) in dst.iter_mut().zip(&chunks[t * hidden..(t + 1) * hidden]) {
-                            *d = f32::from_le_bytes(*c);
-                        }
-                    }
+                self.run_ungrouped_moe(&stacks, spans, inputs, &all_slots, &fused_mask, dims)?
+            };
+            let chunks = raw.as_chunks::<4>().0;
+            for (t, dst) in results
+                .iter_mut()
+                .enumerate()
+                .filter(|(t, _)| fused_mask[*t])
+            {
+                for (d, c) in dst.iter_mut().zip(&chunks[t * hidden..(t + 1) * hidden]) {
+                    *d = f32::from_le_bytes(*c);
                 }
             }
         }
-        // Any token that routed to an expert cut by the final partial page (e.g. expert 127 on
-        // the last safetensors tensor) runs on Metal via the cached-copy per-expert fallback.
+        // Any token routing to an expert cut by the final partial page runs via cached per-expert
+        // fallback on Metal.
         for t in 0..m {
             if !all_slots[t].is_empty() && !fused_mask[t] {
                 let Some(out) = self.batched_experts(
@@ -2636,6 +2612,17 @@ impl MetalSafetensorsProjection {
         }
         Ok(Some(results))
     }
+}
+
+struct MultiMoeStacks {
+    w13: MoeStackMeta,
+    w2: MoeStackMeta,
+    strides: [usize; 4],
+    bases: [usize; 4],
+    offs: [usize; 4],
+    n_pairs: usize,
+    hidden: usize,
+    caps: [f32; 2],
 }
 
 /// Encodes a multi-row BF16 projection using shared hardware MMA (`frame.dense_gemm_mma`,
