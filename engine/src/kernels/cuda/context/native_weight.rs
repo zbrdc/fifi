@@ -820,7 +820,19 @@ impl CudaContext {
         vmm.map_chunks(0..chunk_count, 0, &|| false)?;
         sync_vmm_occupied_bytes(&mut vmm, tensor.source_len)?;
         let buffer = DeviceBuffer::from_vmm(vmm);
-        if !self.upload_through_ring(&buffer, plan, read)? {
+        self.populate_vmm_buffer(&buffer, plan, name, read)?;
+        NativeWeight::from_buffer(buffer, quant, tensor.k, tensor.n_rows, None)
+    }
+
+    fn populate_vmm_buffer(
+        &self,
+        buffer: &DeviceBuffer,
+        plan: RowChunkPlan,
+        name: &str,
+        read: BlockReader<'_>,
+    ) -> Result<(), EngError> {
+        let row_bytes = plan.row_bytes;
+        if !self.upload_through_ring(buffer, plan, read)? {
             let mut source = host_source(name, plan.chunk_bytes())?;
             let stream = self.stream()?;
             for first in (0..plan.rows).step_by(plan.per_chunk) {
@@ -830,8 +842,49 @@ impl CudaContext {
             }
             stream.synchronize()?;
         }
-        NativeWeight::from_buffer(buffer, quant, tensor.k, tensor.n_rows, None)
+        Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VmmResidentPlan {
+    Resident,
+    Evicted,
+    Invalid(Option<VmmChunkState>),
+}
+
+/// Classifies the chunk state of a standalone whole-weight VMM buffer so
+/// surrender and restore refuse quarantined or partially mapped layouts.
+pub(super) fn classify_whole_weight_chunks(states: &[VmmChunkState]) -> VmmResidentPlan {
+    if states.is_empty() {
+        return VmmResidentPlan::Invalid(None);
+    }
+    if states.iter().all(|&s| s == VmmChunkState::Published) {
+        return VmmResidentPlan::Resident;
+    }
+    if states
+        .iter()
+        .all(|&s| matches!(s, VmmChunkState::Unallocated | VmmChunkState::Released))
+    {
+        return VmmResidentPlan::Evicted;
+    }
+    let bad = states
+        .iter()
+        .copied()
+        .find(|&s| {
+            !matches!(
+                s,
+                VmmChunkState::Published | VmmChunkState::Unallocated | VmmChunkState::Released
+            )
+        })
+        .unwrap_or(states[0]);
+    VmmResidentPlan::Invalid(Some(bad))
+}
+
+fn chunk_states(vmm: &DeviceVmmBuffer) -> Vec<VmmChunkState> {
+    (0..vmm.chunk_count())
+        .filter_map(|idx| vmm.chunk_state(idx))
+        .collect()
 }
 
 /// Synchronizes per-chunk `occupied_bytes` across all `Published` chunks of `vmm` to match the
@@ -971,6 +1024,121 @@ impl NativeWeight {
     /// Borrows the underlying [`DeviceVmmBuffer`] for a VMM-backed weight.
     pub(crate) fn vmm(&self) -> Option<&DeviceVmmBuffer> {
         self.buffer.vmm()
+    }
+
+    /// Returns `true` when this weight has full resident backing (always `true`
+    /// for conventional or host-mapped weights; all chunks `Published` for VMM).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "elastic dense-weight residency contract staged ahead of production callers"
+        )
+    )]
+    pub(crate) fn vmm_resident(&self) -> bool {
+        let Some(vmm) = self.buffer.vmm() else {
+            return true;
+        };
+        classify_whole_weight_chunks(&chunk_states(vmm)) == VmmResidentPlan::Resident
+    }
+
+    /// Releases all physical granules of a standalone VMM-backed dense weight
+    /// while preserving its virtual address reservation and bumping generation
+    /// to invalidate stale graphs. Idempotent when already surrendered.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "elastic dense-weight residency contract staged ahead of production callers"
+        )
+    )]
+    pub(crate) fn surrender_vmm_backing(
+        &mut self,
+        ctx: &CudaContext,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64, EngError> {
+        ctx.ensure_usable()?;
+        super::graph::ensure_closed("surrendering VMM weight backing")?;
+        if self.experts.is_some() {
+            return Err(EngError::MemoryPlan(
+                "dense_vmm_expert_stack: use CompactedExpertStore for rank-3 expert stacks".into(),
+            ));
+        }
+        let Some(vmm) = self.buffer.vmm_mut() else {
+            return Err(EngError::MemoryPlan(
+                "dense_vmm_not_backed: weight has conventional or host-mapped backing".into(),
+            ));
+        };
+        vmm.check_unmap_ready()?;
+        let states = chunk_states(vmm);
+        match classify_whole_weight_chunks(&states) {
+            VmmResidentPlan::Evicted => Ok(0),
+            VmmResidentPlan::Resident => vmm.unmap_chunks(0..states.len(), cancelled),
+            VmmResidentPlan::Invalid(state) => Err(EngError::MemoryPlan(format!(
+                "dense_vmm_chunk_state: cannot surrender chunk in state {state:?}"
+            ))),
+        }
+    }
+
+    /// Remaps physical backing into the preserved VA range of a surrendered
+    /// standalone dense weight and repopulates it via `read`. On any failure
+    /// after mapping, unmaps the chunks to return credit while keeping the VA.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "elastic dense-weight residency contract staged ahead of production callers"
+        )
+    )]
+    pub(crate) fn restore_vmm_backing(
+        &mut self,
+        ctx: &CudaContext,
+        chunk_limit: usize,
+        read: BlockReader<'_>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64, EngError> {
+        ctx.ensure_usable()?;
+        super::graph::ensure_closed("restoring VMM weight backing")?;
+        if self.experts.is_some() {
+            return Err(EngError::MemoryPlan(
+                "dense_vmm_expert_stack: use CompactedExpertStore for rank-3 expert stacks".into(),
+            ));
+        }
+        let row_bytes = self.quant.weight_bytes(1, self.k).ok_or_else(|| {
+            EngError::Checkpoint(format!(
+                "vmm weight has {} values, which the native block grid cannot hold",
+                self.k
+            ))
+        })?;
+        let active = self.active_bytes();
+        let plan = RowChunkPlan::new(self.n_rows, row_bytes, chunk_limit);
+        let Some(vmm) = self.buffer.vmm_mut() else {
+            return Err(EngError::MemoryPlan(
+                "dense_vmm_not_backed: weight has conventional or host-mapped backing".into(),
+            ));
+        };
+        let states = chunk_states(vmm);
+        let chunk_count = states.len();
+        match classify_whole_weight_chunks(&states) {
+            VmmResidentPlan::Resident => return Ok(0),
+            VmmResidentPlan::Evicted => {}
+            VmmResidentPlan::Invalid(state) => {
+                return Err(EngError::MemoryPlan(format!(
+                    "dense_vmm_chunk_state: cannot restore chunk in state {state:?}"
+                )));
+            }
+        }
+        let mapped = vmm.map_chunks(0..chunk_count, 0, cancelled)?;
+        let sync_res = sync_vmm_occupied_bytes(vmm, active);
+        let res = sync_res
+            .and_then(|()| ctx.populate_vmm_buffer(&self.buffer, plan, "vmm weight restore", read));
+        if let Err(err) = res {
+            if let Some(vmm) = self.buffer.vmm_mut() {
+                let _ = vmm.unmap_chunks(0..chunk_count, &|| false);
+            }
+            return Err(err);
+        }
+        Ok(mapped)
     }
 
     /// Mutably borrows the underlying [`DeviceVmmBuffer`] for a VMM-backed weight.

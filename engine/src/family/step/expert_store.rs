@@ -15238,6 +15238,87 @@ mod tests {
             &read_f32(&y_conv_q8),
         );
 
+        // Whole-weight surrender and restore cycle: non-VMM refusal, lease
+        // refusal, generation bump, idempotence, read-error rollback, and parity.
+        let mut conv_w = conv_w;
+        assert!(
+            conv_w
+                .surrender_vmm_backing(&ctx, &|| false)
+                .unwrap_err()
+                .describe()
+                .contains("dense_vmm_not_backed")
+        );
+        let mut vmm_w = vmm_w;
+        let va_before = vmm_w.vmm().unwrap().va_base();
+        let gen_before = vmm_w.vmm().unwrap().backing_generation();
+        let held_lease = vmm_w.acquire_active_vmm_lease().expect("active lease");
+        assert!(vmm_w.surrender_vmm_backing(&ctx, &|| false).is_err());
+        drop(held_lease);
+        let freed = vmm_w
+            .surrender_vmm_backing(&ctx, &|| false)
+            .expect("surrender dense VMM");
+        assert!(freed > 0 && !vmm_w.vmm_resident());
+        assert_eq!(vmm_w.surrender_vmm_backing(&ctx, &|| false).unwrap(), 0);
+        assert!(vmm_w.vmm().unwrap().backing_generation() > gen_before);
+        assert!(vmm_w.acquire_active_vmm_lease().is_err());
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::DenseWeights
+                )
+                .backed_bytes,
+            0
+        );
+        let mut fail_read = |_off: usize, _out: &mut [u8]| Err(EngError::Checkpoint("io".into()));
+        assert!(
+            vmm_w
+                .restore_vmm_backing(&ctx, CHUNK_LIMIT, &mut fail_read, &|| false)
+                .is_err()
+        );
+        assert!(!vmm_w.vmm_resident());
+        assert_eq!(vmm_w.vmm().unwrap().va_base(), va_before);
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::DenseWeights
+                )
+                .backed_bytes,
+            0
+        );
+        let mut ok_read = |off: usize, out: &mut [u8]| {
+            out.copy_from_slice(&weight_bytes[off..off + out.len()]);
+            Ok(())
+        };
+        let mapped = vmm_w
+            .restore_vmm_backing(&ctx, CHUNK_LIMIT, &mut ok_read, &|| false)
+            .expect("restore dense VMM");
+        assert_eq!(mapped, freed);
+        assert!(vmm_w.vmm_resident());
+        assert_eq!(
+            vmm_w
+                .restore_vmm_backing(&ctx, CHUNK_LIMIT, &mut ok_read, &|| false)
+                .unwrap(),
+            0
+        );
+        assert_eq!(vmm_w.vmm().unwrap().va_base(), va_before);
+        NativeRow {
+            weight: &vmm_w,
+            input: x_dev.range(0, k * 4).unwrap(),
+            output: y_vmm_exact.range(0, rows * 4).unwrap(),
+        }
+        .exact(&ctx, &stream)
+        .expect("restored vmm exact");
+        stream.synchronize().expect("sync restored");
+        crate::test_parity::assert_bits_eq_finite(
+            "Restored VMM dense NativeRow::exact matches conventional to 0 ULP",
+            &read_f32(&y_vmm_exact),
+            &read_f32(&y_conv_exact),
+        );
+
         // Verify `copy_device_nonoverlapping` refuses overlapping same-buffer ranges fail-closed
         // and succeeds bit-exact on disjoint same-buffer ranges under VMM leases.
         let vmm_buf = vmm_w.buffer();

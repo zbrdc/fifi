@@ -329,6 +329,32 @@ fn direct_matrix_and_embedding_refuse_before_read_or_allocation() {
     assert!(
         super::super::native_weight::gather_stripe_rows(&src[..23], &mut dst, 2, 4, 12, 0).is_err()
     );
+    {
+        use super::super::native_weight::{VmmResidentPlan, classify_whole_weight_chunks};
+        use crate::kernels::vmm_core::VmmChunkState::{
+            Published, Quarantined, Released, Unallocated,
+        };
+        assert_eq!(
+            classify_whole_weight_chunks(&[Published, Published]),
+            VmmResidentPlan::Resident
+        );
+        assert_eq!(
+            classify_whole_weight_chunks(&[Unallocated, Released]),
+            VmmResidentPlan::Evicted
+        );
+        assert_eq!(
+            classify_whole_weight_chunks(&[]),
+            VmmResidentPlan::Invalid(None)
+        );
+        assert_eq!(
+            classify_whole_weight_chunks(&[Published, Unallocated]),
+            VmmResidentPlan::Invalid(Some(Published))
+        );
+        assert_eq!(
+            classify_whole_weight_chunks(&[Published, Quarantined]),
+            VmmResidentPlan::Invalid(Some(Quarantined))
+        );
+    }
     for (bytes, width) in [(0, 2), (16, 0), (15, 4)] {
         let result = ctx.upload_weight_blocks("bad", bytes, width, 5, &mut |_, _| {
             panic!("read malformed tensor")
