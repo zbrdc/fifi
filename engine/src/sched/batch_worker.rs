@@ -1482,45 +1482,12 @@ fn work_loop<E: ExecutorOps>(
                 sync_prefix_catalog(shared, executor);
             }
         }
-        // Any waiting job whose client has gone is cancelled now, not at its next retry.
-        while let Some(pos) = waiting
-            .iter()
-            .position(|held| held.job.generation.cancel.load(Ordering::SeqCst))
-        {
-            let held = waiting.remove(pos).expect("index in bounds");
-            unregister(shared, &held.job);
-            cancel_unstarted(held.job);
-            drop(held.ticket);
-            drop(held.reserve);
-        }
-        // Cancel any coalesced follower whose client disconnected while waiting.
-        let mut cw_idx = 0;
-        while cw_idx < coalesce_waiting.len() {
-            if coalesce_waiting[cw_idx]
-                .job
-                .generation
-                .cancel
-                .load(Ordering::SeqCst)
-            {
-                let waiter = coalesce_waiting.remove(cw_idx);
-                unregister(shared, &waiter.job);
-                cancel_unstarted(waiter.job);
-                drop(waiter.ticket);
-                drop(waiter.reserve);
-            } else {
-                cw_idx += 1;
-            }
-        }
-        while let Some(pos) = coalesce_ready
-            .iter()
-            .position(|ready| ready.job.generation.cancel.load(Ordering::SeqCst))
-        {
-            let ready = coalesce_ready.remove(pos).expect("index in bounds");
-            unregister(shared, &ready.job);
-            cancel_unstarted(ready.job);
-            drop(ready.ticket);
-            drop(ready.reserve);
-        }
+        sweep_cancelled_waiters(
+            &mut waiting,
+            &mut coalesce_waiting,
+            &mut coalesce_ready,
+            shared,
+        );
         reconcile_coalesce_waiters(
             &slots,
             &mut coalesce_waiting,
@@ -1531,141 +1498,17 @@ fn work_loop<E: ExecutorOps>(
         // consistent snapshot of every live slot and waiting/restoring job and swap in fresh
         // generation-bound reservations before polling new jobs or enforcing deadlines.
         if shared.slo.has_pending_config() {
-            let mut snaps = Vec::with_capacity(
-                slots.len()
-                    + waiting.len()
-                    + coalesce_waiting.len()
-                    + coalesce_ready.len()
-                    + usize::from(h2d_restoring.is_some())
-                    + disk_promoting.len()
-                    + disk_wait_queue.len()
-                    + promoted_ready.len(),
-            );
-            for slot in &slots {
-                let rem = slot.job.prompt.len().saturating_sub(slot.cursor);
-                snaps.push(
-                    crate::sched::slo::LiveJobSnapshot::from_job_state(
-                        rem,
-                        slot.job.generation.remaining_tokens(),
-                        slot.ready,
-                    )
-                    .with_prompt(slot.job.prompt.len()),
-                );
-            }
-            for held in &waiting {
-                snaps.push(
-                    crate::sched::slo::LiveJobSnapshot::from_job_state(
-                        held.job.prompt.len(),
-                        held.job.generation.remaining_tokens(),
-                        false,
-                    )
-                    .with_prompt(held.job.prompt.len()),
-                );
-            }
-            for waiter in &coalesce_waiting {
-                snaps.push(
-                    crate::sched::slo::LiveJobSnapshot::from_job_state(
-                        waiter.job.prompt.len().saturating_sub(waiter.shared_len),
-                        waiter.job.generation.remaining_tokens(),
-                        false,
-                    )
-                    .with_prompt(waiter.job.prompt.len()),
-                );
-            }
-            for ready in &coalesce_ready {
-                snaps.push(
-                    crate::sched::slo::LiveJobSnapshot::from_job_state(
-                        ready.job.prompt.len(),
-                        ready.job.generation.remaining_tokens(),
-                        false,
-                    )
-                    .with_prompt(ready.job.prompt.len()),
-                );
-            }
-            if let Some(h2d) = &h2d_restoring {
-                snaps.push(
-                    crate::sched::slo::LiveJobSnapshot::from_job_state(
-                        h2d.slot.job.prompt.len().saturating_sub(h2d.restored),
-                        h2d.slot.job.generation.remaining_tokens(),
-                        false,
-                    )
-                    .with_prompt(h2d.slot.job.prompt.len()),
-                );
-            }
-            for dp in &disk_promoting {
-                snaps.push(
-                    crate::sched::slo::LiveJobSnapshot::from_job_state(
-                        dp.job.prompt.len(),
-                        dp.job.generation.remaining_tokens(),
-                        false,
-                    )
-                    .with_prompt(dp.job.prompt.len()),
-                );
-            }
-            for dp in &disk_wait_queue {
-                snaps.push(
-                    crate::sched::slo::LiveJobSnapshot::from_job_state(
-                        dp.job.prompt.len(),
-                        dp.job.generation.remaining_tokens(),
-                        false,
-                    )
-                    .with_prompt(dp.job.prompt.len()),
-                );
-            }
-            for dp in &promoted_ready {
-                snaps.push(
-                    crate::sched::slo::LiveJobSnapshot::from_job_state(
-                        dp.job.prompt.len(),
-                        dp.job.generation.remaining_tokens(),
-                        false,
-                    )
-                    .with_prompt(dp.job.prompt.len()),
-                );
-            }
-            if let Some(mut reserves) = shared.slo.apply_pending_config(&snaps) {
-                let mut it = reserves.drain(..);
-                for slot in &mut slots {
-                    if let Some(r) = it.next() {
-                        slot.reserve = r;
-                    }
-                }
-                for held in &mut waiting {
-                    if let Some(r) = it.next() {
-                        held.reserve = r;
-                    }
-                }
-                for waiter in &mut coalesce_waiting {
-                    if let Some(r) = it.next() {
-                        waiter.reserve = r;
-                    }
-                }
-                for ready in &mut coalesce_ready {
-                    if let Some(r) = it.next() {
-                        ready.reserve = r;
-                    }
-                }
-                if let Some(h2d) = &mut h2d_restoring
-                    && let Some(r) = it.next()
-                {
-                    h2d.reserve = r;
-                }
-                for dp in &mut disk_promoting {
-                    if let Some(r) = it.next() {
-                        dp.reserve = r;
-                    }
-                }
-                for dp in &mut disk_wait_queue {
-                    if let Some(r) = it.next() {
-                        dp.reserve = r;
-                    }
-                }
-                for dp in &mut promoted_ready {
-                    if let Some(r) = it.next() {
-                        dp.reserve = r;
-                    }
-                }
-            }
-            sync_prefix_catalog(shared, executor);
+            let mut queues = SloQueues {
+                slots: &mut slots,
+                waiting: &mut waiting,
+                coalesce_waiting: &mut coalesce_waiting,
+                coalesce_ready: &mut coalesce_ready,
+                h2d_restoring: &mut h2d_restoring,
+                disk_promoting: &mut disk_promoting,
+                disk_wait_queue: &mut disk_wait_queue,
+                promoted_ready: &mut promoted_ready,
+            };
+            reconcile_pending_slo_config(executor, shared, &mut queues);
         }
         // Bound queue polling as well as live sessions. A stream of cancelled submissions
         // must not starve the jobs already decoding.
@@ -2406,54 +2249,17 @@ fn work_loop<E: ExecutorOps>(
         let defer_save = decode_rows > 0 && shared.slo.adaptive_enabled();
         let grants = if prompt_slots == 0 || save_consumed_tick {
             Vec::new()
-        } else if fifo_cold {
-            // Shortest-Remaining-Prefill-First (SRPT) with starvation protection: let short
-            // prefix-hit suffixes (e.g., 5-250 fresh tokens) finish immediately instead of
-            // sitting behind a 5K+ cold prompt for seconds, while aging out any older cold
-            // slot that has waited >= 2,000 ms so long cold prompts never starve.
-            let now = Instant::now();
-            let mut order: Vec<(usize, usize, Duration)> = slots
-                .iter()
-                .filter(|s| !s.ready)
-                .enumerate()
-                .map(|(cold_idx, s)| {
-                    (
-                        cold_idx,
-                        s.job.prompt.len().saturating_sub(s.cursor),
-                        now.saturating_duration_since(s.job.arrived_at),
-                    )
-                })
-                .collect();
-            let aged_starved = order
-                .iter()
-                .any(|&(_, _, age)| age >= Duration::from_millis(2_000));
-            if !aged_starved {
-                order.sort_by_key(|&(idx, rem, _)| (rem, idx));
-            }
-            let mut g = vec![0usize; prompt_slots];
-            let mut budget_left = prompt_rows.max(1);
-            for (cold_idx, rem, _) in order {
-                if budget_left == 0 {
-                    break;
-                }
-                let need_pieces = rem.div_ceil(piece.max(1)).max(1);
-                let afford_pieces =
-                    (budget_left / piece.max(1)).max(usize::from(g.iter().all(|&x| x == 0)));
-                let give = need_pieces.min(afford_pieces);
-                if give > 0 {
-                    g[cold_idx] = give;
-                    let used_rows = rem.min(give * piece.max(1));
-                    budget_left = budget_left.saturating_sub(used_rows);
-                }
-            }
-            g
         } else {
-            piece_grants(
-                prompt_slots,
-                prompt_rows,
-                piece,
-                turn,
-                decoding_share.is_some(),
+            compute_cold_grants(
+                &slots,
+                ColdGrantPlan {
+                    prompt_slots,
+                    prompt_rows,
+                    piece,
+                    turn,
+                    has_share: decoding_share.is_some(),
+                    fifo_cold,
+                },
             )
         };
         let mut cold = 0;
@@ -2892,62 +2698,11 @@ fn work_loop<E: ExecutorOps>(
         let done: Vec<Slot<E::Session>> = slots
             .extract_if(.., |slot| slot.slow || slot.finished)
             .collect();
-        for mut slot in done {
-            executor.set_tenant_scope(slot.job.tenant_scope.as_deref());
-            if !slot.slow {
-                // The token positions at the end of the last decode step, read before the idle
-                // park changes the session; `None` when this executor's session keeps them inside
-                // itself.
-                let positions = executor
-                    .state_positions(&slot.session)
-                    .map(|(fed, pending)| {
-                        JobState::positions_digest(executor.history(&slot.session), fed, pending)
-                    });
-                slot.usage.dormant = dormant_snapshot.map(Box::new);
-                if let Err(error) = executor.park_idle_session(
-                    &mut slot.session,
-                    ParkReason::IdleTurnEnd,
-                    &slot.job.generation.cancel,
-                ) && matches!(error, EngError::Backend { .. })
-                {
-                    native_failed(shared, jobs, &error);
-                    return;
-                }
-                if executor.session_parking_armed() || executor.semantic_anchors_armed() {
-                    sync_prefix_catalog(shared, executor);
-                    refresh_report(executor, &mut slot);
-                    slot.usage.session_park = executor
-                        .session_park_telemetry_arc()
-                        .map(|tel| Box::new(SessionParkReport::from(tel.snapshot())));
-                }
-                // The one report of this job's state kinds, sent while the sampler that owns two
-                // of them is still alive. Every other exit drops the sender, which reads as no
-                // report.
-                let state = slot.job.take_state_sender();
-                let _ = state.send(JobState::at_job_end(
-                    &slot.job.generation.sampler,
-                    positions,
-                    slot.finish,
-                ));
-                send_terminal(&slot.job.events, JobEvent::Finished(slot.usage.clone()));
-                {
-                    let outcome = match slot.finish {
-                        Some(crate::tokenizer::DecodeFinish::Stop) => "stop",
-                        Some(crate::tokenizer::DecodeFinish::Length) => "length",
-                        Some(crate::tokenizer::DecodeFinish::Cancelled) => "cancelled",
-                        None => "unfinished",
-                    };
-                    job_finished(&slot.job.span, outcome);
-                }
-                unregister(shared, &slot.job);
-            } else {
-                let _ = executor.park_idle_session(
-                    &mut slot.session,
-                    ParkReason::Cancelled,
-                    &slot.job.generation.cancel,
-                );
-            }
-            pool.give(slot.session);
+        if let Err(error) =
+            retire_finished_slots(executor, &mut pool, done, dormant_snapshot, shared)
+        {
+            native_failed(shared, jobs, &error);
+            return;
         }
     }
     // Shutdown cancels any in-flight async promotion / H2D restore cleanly before draining.
@@ -2992,6 +2747,287 @@ fn work_loop<E: ExecutorOps>(
     }
     shared.set_state(EngineState::Stopped);
     drain(jobs, cancel_unstarted);
+}
+
+fn sweep_cancelled_waiters(
+    waiting: &mut VecDeque<Waiting>,
+    coalesce_waiting: &mut Vec<CoalesceWaiting>,
+    coalesce_ready: &mut VecDeque<CoalesceReady>,
+    shared: &Shared,
+) {
+    // Any waiting job whose client has gone is cancelled now, not at its next retry.
+    while let Some(pos) = waiting
+        .iter()
+        .position(|held| held.job.generation.cancel.load(Ordering::SeqCst))
+    {
+        let held = waiting.remove(pos).expect("index in bounds");
+        unregister(shared, &held.job);
+        cancel_unstarted(held.job);
+        drop(held.ticket);
+        drop(held.reserve);
+    }
+    // Cancel any coalesced follower whose client disconnected while waiting.
+    let mut cw_idx = 0;
+    while cw_idx < coalesce_waiting.len() {
+        if coalesce_waiting[cw_idx]
+            .job
+            .generation
+            .cancel
+            .load(Ordering::SeqCst)
+        {
+            let waiter = coalesce_waiting.remove(cw_idx);
+            unregister(shared, &waiter.job);
+            cancel_unstarted(waiter.job);
+            drop(waiter.ticket);
+            drop(waiter.reserve);
+        } else {
+            cw_idx += 1;
+        }
+    }
+    while let Some(pos) = coalesce_ready
+        .iter()
+        .position(|ready| ready.job.generation.cancel.load(Ordering::SeqCst))
+    {
+        let ready = coalesce_ready.remove(pos).expect("index in bounds");
+        unregister(shared, &ready.job);
+        cancel_unstarted(ready.job);
+        drop(ready.ticket);
+        drop(ready.reserve);
+    }
+}
+
+struct SloQueues<'a, S> {
+    slots: &'a mut Vec<Slot<S>>,
+    waiting: &'a mut VecDeque<Waiting>,
+    coalesce_waiting: &'a mut Vec<CoalesceWaiting>,
+    coalesce_ready: &'a mut VecDeque<CoalesceReady>,
+    h2d_restoring: &'a mut Option<H2dRestoring<S>>,
+    disk_promoting: &'a mut Vec<DiskPromoting>,
+    disk_wait_queue: &'a mut VecDeque<DiskPromoting>,
+    promoted_ready: &'a mut VecDeque<DiskPromoting>,
+}
+
+fn snap_for_job(
+    job: &Job,
+    remaining_prefill: usize,
+    ready: bool,
+) -> crate::sched::slo::LiveJobSnapshot {
+    let prompt_len = job.prompt.len();
+    crate::sched::slo::LiveJobSnapshot::from_job_state(
+        remaining_prefill,
+        job.generation.remaining_tokens(),
+        ready,
+    )
+    .with_prompt(prompt_len)
+}
+
+fn reconcile_pending_slo_config<E: ExecutorOps>(
+    executor: &mut E,
+    shared: &Shared,
+    queues: &mut SloQueues<'_, E::Session>,
+) {
+    let mut snaps = Vec::with_capacity(
+        queues.slots.len()
+            + queues.waiting.len()
+            + queues.coalesce_waiting.len()
+            + queues.coalesce_ready.len()
+            + usize::from(queues.h2d_restoring.is_some())
+            + queues.disk_promoting.len()
+            + queues.disk_wait_queue.len()
+            + queues.promoted_ready.len(),
+    );
+    for slot in queues.slots.iter() {
+        let rem = slot.job.prompt.len().saturating_sub(slot.cursor);
+        snaps.push(snap_for_job(&slot.job, rem, slot.ready));
+    }
+    for held in queues.waiting.iter() {
+        snaps.push(snap_for_job(&held.job, held.job.prompt.len(), false));
+    }
+    for waiter in queues.coalesce_waiting.iter() {
+        let rem = waiter.job.prompt.len().saturating_sub(waiter.shared_len);
+        snaps.push(snap_for_job(&waiter.job, rem, false));
+    }
+    for ready in queues.coalesce_ready.iter() {
+        snaps.push(snap_for_job(&ready.job, ready.job.prompt.len(), false));
+    }
+    if let Some(h2d) = queues.h2d_restoring.as_ref() {
+        let rem = h2d.slot.job.prompt.len().saturating_sub(h2d.restored);
+        snaps.push(snap_for_job(&h2d.slot.job, rem, false));
+    }
+    for dp in queues
+        .disk_promoting
+        .iter()
+        .chain(queues.disk_wait_queue.iter())
+        .chain(queues.promoted_ready.iter())
+    {
+        snaps.push(snap_for_job(&dp.job, dp.job.prompt.len(), false));
+    }
+    if let Some(mut reserves) = shared.slo.apply_pending_config(&snaps) {
+        let mut it = reserves.drain(..);
+        for slot in queues.slots.iter_mut() {
+            if let Some(r) = it.next() {
+                slot.reserve = r;
+            }
+        }
+        for held in queues.waiting.iter_mut() {
+            if let Some(r) = it.next() {
+                held.reserve = r;
+            }
+        }
+        for waiter in queues.coalesce_waiting.iter_mut() {
+            if let Some(r) = it.next() {
+                waiter.reserve = r;
+            }
+        }
+        for ready in queues.coalesce_ready.iter_mut() {
+            if let Some(r) = it.next() {
+                ready.reserve = r;
+            }
+        }
+        if let Some(h2d) = queues.h2d_restoring.as_mut()
+            && let Some(r) = it.next()
+        {
+            h2d.reserve = r;
+        }
+        for dp in queues
+            .disk_promoting
+            .iter_mut()
+            .chain(queues.disk_wait_queue.iter_mut())
+            .chain(queues.promoted_ready.iter_mut())
+        {
+            if let Some(r) = it.next() {
+                dp.reserve = r;
+            }
+        }
+    }
+    sync_prefix_catalog(shared, executor);
+}
+
+struct ColdGrantPlan {
+    prompt_slots: usize,
+    prompt_rows: usize,
+    piece: usize,
+    turn: usize,
+    has_share: bool,
+    fifo_cold: bool,
+}
+
+fn compute_cold_grants<S>(slots: &[Slot<S>], plan: ColdGrantPlan) -> Vec<usize> {
+    if !plan.fifo_cold {
+        return piece_grants(
+            plan.prompt_slots,
+            plan.prompt_rows,
+            plan.piece,
+            plan.turn,
+            plan.has_share,
+        );
+    }
+    // Shortest-Remaining-Prefill-First (SRPT) with starvation protection: let short
+    // prefix-hit suffixes (e.g., 5-250 fresh tokens) finish immediately instead of
+    // sitting behind a 5K+ cold prompt for seconds, while aging out any older cold
+    // slot that has waited >= 2,000 ms so long cold prompts never starve.
+    let now = Instant::now();
+    let mut order: Vec<(usize, usize, Duration)> = slots
+        .iter()
+        .filter(|s| !s.ready)
+        .enumerate()
+        .map(|(cold_idx, s)| {
+            (
+                cold_idx,
+                s.job.prompt.len().saturating_sub(s.cursor),
+                now.saturating_duration_since(s.job.arrived_at),
+            )
+        })
+        .collect();
+    let aged_starved = order
+        .iter()
+        .any(|&(_, _, age)| age >= Duration::from_millis(2_000));
+    if !aged_starved {
+        order.sort_by_key(|&(idx, rem, _)| (rem, idx));
+    }
+    let mut g = vec![0usize; plan.prompt_slots];
+    let mut budget_left = plan.prompt_rows.max(1);
+    for (cold_idx, rem, _) in order {
+        if budget_left == 0 {
+            break;
+        }
+        let need_pieces = rem.div_ceil(plan.piece.max(1)).max(1);
+        let afford_pieces =
+            (budget_left / plan.piece.max(1)).max(usize::from(g.iter().all(|&x| x == 0)));
+        let give = need_pieces.min(afford_pieces);
+        if give > 0 {
+            g[cold_idx] = give;
+            let used_rows = rem.min(give * plan.piece.max(1));
+            budget_left = budget_left.saturating_sub(used_rows);
+        }
+    }
+    g
+}
+
+fn retire_finished_slots<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    done: Vec<Slot<E::Session>>,
+    dormant_snapshot: Option<crate::sched::job::DormantReport>,
+    shared: &Shared,
+) -> Result<(), EngError> {
+    for mut slot in done {
+        executor.set_tenant_scope(slot.job.tenant_scope.as_deref());
+        if !slot.slow {
+            // The token positions at the end of the last decode step, read before the idle
+            // park changes the session; `None` when this executor's session keeps them inside
+            // itself.
+            let positions = executor
+                .state_positions(&slot.session)
+                .map(|(fed, pending)| {
+                    JobState::positions_digest(executor.history(&slot.session), fed, pending)
+                });
+            slot.usage.dormant = dormant_snapshot.map(Box::new);
+            if let Err(error) = executor.park_idle_session(
+                &mut slot.session,
+                ParkReason::IdleTurnEnd,
+                &slot.job.generation.cancel,
+            ) && matches!(error, EngError::Backend { .. })
+            {
+                return Err(error);
+            }
+            if executor.session_parking_armed() || executor.semantic_anchors_armed() {
+                sync_prefix_catalog(shared, executor);
+                refresh_report(executor, &mut slot);
+                slot.usage.session_park = executor
+                    .session_park_telemetry_arc()
+                    .map(|tel| Box::new(SessionParkReport::from(tel.snapshot())));
+            }
+            // The one report of this job's state kinds, sent while the sampler that owns two
+            // of them is still alive. Every other exit drops the sender, which reads as no
+            // report.
+            let state = slot.job.take_state_sender();
+            let _ = state.send(JobState::at_job_end(
+                &slot.job.generation.sampler,
+                positions,
+                slot.finish,
+            ));
+            send_terminal(&slot.job.events, JobEvent::Finished(slot.usage.clone()));
+            {
+                let outcome = match slot.finish {
+                    Some(crate::tokenizer::DecodeFinish::Stop) => "stop",
+                    Some(crate::tokenizer::DecodeFinish::Length) => "length",
+                    Some(crate::tokenizer::DecodeFinish::Cancelled) => "cancelled",
+                    None => "unfinished",
+                };
+                job_finished(&slot.job.span, outcome);
+            }
+            unregister(shared, &slot.job);
+        } else {
+            let _ = executor.park_idle_session(
+                &mut slot.session,
+                ParkReason::Cancelled,
+                &slot.job.generation.cancel,
+            );
+        }
+        pool.give(slot.session);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
