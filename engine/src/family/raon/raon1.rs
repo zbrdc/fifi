@@ -475,19 +475,7 @@ fn reject(message: impl Into<String>) -> EngError {
 /// epsilons, gating function) are read by the host reference's `hyper()`, not
 /// pinned here.
 fn check_metadata(header: &GgufHeader, spec: Raon1Spec) -> Result<(), EngError> {
-    match header.meta("general.architecture") {
-        Some(MetaValue::String(found)) if found == "raon1" => {}
-        Some(MetaValue::String(found)) => {
-            return Err(reject(format!(
-                "metadata key general.architecture is {found}, expected raon1"
-            )));
-        }
-        _ => {
-            return Err(reject(
-                "metadata key general.architecture is missing or not a string",
-            ));
-        }
-    }
+    crate::family::gguf_model::expect_architecture(header, "raon1", reject)?;
     let pinned: [(&str, u64); 20] = [
         ("raon1.block_count", spec.layers as u64),
         ("raon1.embedding_length", spec.hidden),

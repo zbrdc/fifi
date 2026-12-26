@@ -180,15 +180,7 @@ impl GgufConfig {
     }
 
     fn read_from(header: &GgufHeader, weights: Option<&GgufWeights>) -> Result<Self, EngError> {
-        match header.meta("general.architecture") {
-            Some(MetaValue::String(arch)) if arch == ARCHITECTURE => {}
-            Some(MetaValue::String(arch)) => {
-                return Err(refuse(format!(
-                    "general.architecture is {arch:?}, expected {ARCHITECTURE:?}"
-                )));
-            }
-            _ => return Err(refuse("general.architecture is missing or not a string")),
-        }
+        crate::family::gguf_model::expect_architecture(header, ARCHITECTURE, refuse)?;
         let meta = Meta { weights, header };
         crate::family::yarn_policy::check_gguf_override_allowed(header, ARCHITECTURE)?;
         let layers = meta.uint("block_count")?;

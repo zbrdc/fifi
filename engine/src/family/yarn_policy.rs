@@ -346,22 +346,7 @@ impl YarnPolicy {
         header: &GgufHeader,
         scale_override: Option<RopeScaleOverride>,
     ) -> Result<Self, EngError> {
-        let arch = match header.meta("general.architecture") {
-            Some(MetaValue::String(name)) if !name.is_empty() => name.as_str(),
-            Some(MetaValue::String(_)) => {
-                return Err(checkpoint_err("metadata key general.architecture is empty"));
-            }
-            Some(_) => {
-                return Err(checkpoint_err(
-                    "metadata key general.architecture is not a string",
-                ));
-            }
-            None => {
-                return Err(checkpoint_err(
-                    "metadata key general.architecture is missing",
-                ));
-            }
-        };
+        let arch = crate::family::gguf_model::read_architecture(header, checkpoint_err)?;
         Self::from_header_for_arch(header, arch, scale_override)
     }
 

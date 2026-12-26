@@ -421,14 +421,7 @@ fn check_layer_pattern_for(
 }
 
 fn check_architecture(header: &crate::weights::GgufHeader) -> Result<(), EngError> {
-    match header.meta("general.architecture") {
-        Some(MetaValue::String(found)) if found == ARCHITECTURE => Ok(()),
-        Some(MetaValue::String(found)) => Err(reject(format!(
-            "metadata key general.architecture is {found:?}, expected {ARCHITECTURE:?}"
-        ))),
-        Some(_) => Err(reject("metadata key general.architecture is not a string")),
-        None => Err(reject("metadata key general.architecture is missing")),
-    }
+    crate::family::gguf_model::expect_architecture(header, ARCHITECTURE, reject)
 }
 
 fn check_int_scalars(

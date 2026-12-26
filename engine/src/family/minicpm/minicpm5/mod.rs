@@ -278,19 +278,7 @@ fn reject(message: impl Into<String>) -> EngError {
 /// would need a different block. The published header states no vocabulary size. The tensor dims
 /// pin it.
 fn check_metadata(header: &GgufHeader, spec: MiniCPM5Spec) -> Result<(), EngError> {
-    match header.meta("general.architecture") {
-        Some(MetaValue::String(found)) if found == ARCHITECTURE => {}
-        Some(MetaValue::String(found)) => {
-            return Err(reject(format!(
-                "metadata key general.architecture is {found}, expected {ARCHITECTURE}"
-            )));
-        }
-        _ => {
-            return Err(reject(
-                "metadata key general.architecture is missing or not a string",
-            ));
-        }
-    }
+    crate::family::gguf_model::expect_architecture(header, ARCHITECTURE, reject)?;
     let pinned: [(&str, u64); 15] = [
         ("minicpm5_moe.block_count", spec.layers as u64),
         ("minicpm5_moe.context_length", spec.context),

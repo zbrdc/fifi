@@ -144,15 +144,7 @@ impl NemotronHMoeSpec {
         header: &GgufHeader,
         mut read_at: impl FnMut(u64, &mut [u8]) -> Result<(), EngError>,
     ) -> Result<Self, EngError> {
-        match header.meta("general.architecture") {
-            Some(MetaValue::String(arch)) if arch == ARCH => {}
-            Some(MetaValue::String(other)) => {
-                return Err(spec_err(format!(
-                    "general.architecture is {other:?}, expected {ARCH:?}"
-                )));
-            }
-            _ => return Err(spec_err("missing general.architecture string")),
-        }
+        crate::family::gguf_model::expect_architecture(header, ARCH, spec_err)?;
 
         let block_count = req_usize(header, "nemotron_h_moe.block_count")?;
         let context_length = req_u32(header, "nemotron_h_moe.context_length")?;

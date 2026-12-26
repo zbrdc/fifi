@@ -188,17 +188,43 @@ fn nextn_layers(header: &GgufHeader) -> Result<u32, EngError> {
         .map_err(|_| reject(format!("metadata key {key} is out of range")))
 }
 
-fn check_metadata(header: &GgufHeader, spec: &FamilySpec, nextn: u32) -> Result<(), EngError> {
+/// Reads the non-empty `general.architecture` string from `header`.
+pub(crate) fn read_architecture<'a>(
+    header: &'a GgufHeader,
+    reject: impl FnOnce(String) -> EngError,
+) -> Result<&'a str, EngError> {
     match header.meta("general.architecture") {
-        Some(MetaValue::String(found)) if found == ARCHITECTURE => {}
-        Some(MetaValue::String(found)) => {
-            return Err(reject(format!(
-                "metadata key general.architecture is {found:?}, expected {ARCHITECTURE:?}"
-            )));
+        Some(MetaValue::String(name)) if !name.is_empty() => Ok(name.as_str()),
+        Some(MetaValue::String(_)) => {
+            Err(reject("metadata key general.architecture is empty".into()))
         }
-        Some(_) => return Err(reject("metadata key general.architecture is not a string")),
-        None => return Err(reject("metadata key general.architecture is missing")),
+        Some(_) => Err(reject(
+            "metadata key general.architecture is not a string".into(),
+        )),
+        None => Err(reject(
+            "metadata key general.architecture is missing".into(),
+        )),
     }
+}
+
+/// Verifies that `header` declares `general.architecture == expected`.
+pub(crate) fn expect_architecture(
+    header: &GgufHeader,
+    expected: &str,
+    reject: impl FnOnce(String) -> EngError,
+) -> Result<(), EngError> {
+    let mut reject = Some(reject);
+    let found = read_architecture(header, |msg| reject.take().expect("called once")(msg))?;
+    if found == expected {
+        return Ok(());
+    }
+    Err(reject.take().expect("called once")(format!(
+        "metadata key general.architecture is {found:?}, expected {expected:?}"
+    )))
+}
+
+fn check_metadata(header: &GgufHeader, spec: &FamilySpec, nextn: u32) -> Result<(), EngError> {
+    expect_architecture(header, ARCHITECTURE, reject)?;
     let counts = [
         ("block_count", spec.layers + nextn),
         ("embedding_length", spec.hidden),

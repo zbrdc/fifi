@@ -676,14 +676,8 @@ pub(crate) fn ampere_device_ref() -> crate::family::execution_identity::DeviceRe
 pub(crate) fn checkpoint_identity(
     header: &crate::weights::GgufHeader,
 ) -> Result<CheckpointIdentity, EngError> {
-    let architecture = match header.meta("general.architecture") {
-        Some(crate::weights::MetaValue::String(name)) => name.clone(),
-        _ => {
-            return Err(EngError::Checkpoint(
-                "general.architecture is missing or not a string".to_owned(),
-            ));
-        }
-    };
+    let architecture =
+        crate::family::gguf_model::read_architecture(header, EngError::Checkpoint)?.to_owned();
     let weight_file_type = header.meta_u32("general.file_type").ok_or_else(|| {
         EngError::Checkpoint("general.file_type is missing or not a u32".to_owned())
     })?;
