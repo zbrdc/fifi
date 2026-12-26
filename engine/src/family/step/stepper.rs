@@ -1834,6 +1834,19 @@ pub(crate) trait DeviceStep {
         Ok(picked)
     }
 
+    /// Optional family hook for non-greedy or grammar-masked device draws backed by an internal
+    /// workspace rather than [`Self::shortlist_io`]. On `Ok(Some(token))`, advance device state by
+    /// one token. On `Ok(None)`, leave device state and grammar unchanged.
+    fn custom_next_token(
+        &mut self,
+        _token: u32,
+        _pos: usize,
+        _sampler: &mut Sampler,
+        _sampler_vocab: usize,
+    ) -> Result<Option<u32>, EngError> {
+        Ok(None)
+    }
+
     /// Full clear after a failed step: zeroes both running state and position-addressed cache.
     fn reset(&mut self) -> Result<(), EngError>;
 
@@ -2438,6 +2451,14 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
                 self.checked(observed)?;
                 return Ok(picked);
             }
+        }
+        let custom = self
+            .device
+            .custom_next_token(token, self.pos, sampler, sampler_vocab);
+        if let Some(picked) = self.checked(custom)? {
+            self.begin();
+            self.pos += 1;
+            return Ok(picked);
         }
         let logits = self.logits(token)?;
         let drawn = sample_logits(Self::OPERATION, &logits, sampler, sampler_vocab);
@@ -5084,5 +5105,91 @@ mod compact_device_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn custom_next_token_advances_on_some_falls_through_on_none_and_poisons_on_err() {
+        struct CustomDevice {
+            reply: Result<Option<u32>, &'static str>,
+            logits_calls: usize,
+        }
+        impl DeviceStep for CustomDevice {
+            const OPERATION: &'static str = "custom_fake";
+            fn feed_rows(&mut self, _tokens: &[u32], _pos: usize) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn logits(&mut self, _token: u32, _pos: usize) -> Result<Vec<f32>, EngError> {
+                self.logits_calls += 1;
+                Ok(vec![0.0, 5.0, 1.0])
+            }
+            fn takes_tokens(&self) -> bool {
+                false
+            }
+            fn decode_token(
+                &mut self,
+                _token: u32,
+                _pos: usize,
+                _vocab: usize,
+            ) -> Result<u32, EngError> {
+                unreachable!("takes_tokens is false")
+            }
+            fn custom_next_token(
+                &mut self,
+                _token: u32,
+                _pos: usize,
+                _sampler: &mut Sampler,
+                _sampler_vocab: usize,
+            ) -> Result<Option<u32>, EngError> {
+                self.reply.map_err(|m| EngError::BadRequest(m.into()))
+            }
+            fn reset(&mut self) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn reset_running(&mut self) -> Result<(), EngError> {
+                Ok(())
+            }
+            fn kept_bytes(&self) -> u64 {
+                0
+            }
+            fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+                Ok(Kept {
+                    rows,
+                    parts: Vec::new(),
+                })
+            }
+            fn put_back(&mut self, _kept: &Kept) -> Result<(), EngError> {
+                Ok(())
+            }
+        }
+
+        let mut s = Sampler::new(SamplingParams::new(0.8, 1.0, 4).unwrap(), 7);
+        let mut hit = DeviceStepper::over(CustomDevice {
+            reply: Ok(Some(2)),
+            logits_calls: 0,
+        })
+        .unwrap();
+        assert_eq!(hit.next_token(0, &mut s, 3).unwrap(), 2);
+        assert_eq!(hit.fed(), 1);
+        assert_eq!(hit.generation, 1);
+        assert_eq!(hit.device.logits_calls, 0);
+
+        let mut miss = DeviceStepper::over(CustomDevice {
+            reply: Ok(None),
+            logits_calls: 0,
+        })
+        .unwrap();
+        let _ = miss.next_token(0, &mut s, 3).unwrap();
+        assert_eq!(miss.fed(), 1);
+        assert_eq!(miss.generation, 1);
+        assert_eq!(miss.device.logits_calls, 1);
+
+        let mut fail = DeviceStepper::over(CustomDevice {
+            reply: Err("boom"),
+            logits_calls: 0,
+        })
+        .unwrap();
+        assert!(fail.next_token(0, &mut s, 3).is_err());
+        assert!(fail.failed);
+        assert_eq!(fail.fed(), 0);
     }
 }

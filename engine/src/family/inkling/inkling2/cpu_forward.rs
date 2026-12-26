@@ -2291,6 +2291,27 @@ impl CpuForward {
         self.greedy_resident_token(token, sampler_vocab)
     }
 
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(crate) fn pooled_custom_token(
+        &mut self,
+        token: u32,
+        sampler_vocab: usize,
+        sampler: &mut crate::family::sampler::Sampler,
+    ) -> Result<Option<u32>, EngError> {
+        let masked = sampler.can_shortlist_sample_masked(true);
+        let shortlist = !masked
+            && !sampler.is_constrained()
+            && crate::family::step::tail::can_shortlist_sample(sampler);
+        if !masked && !shortlist {
+            return Ok(None);
+        }
+        self.maybe_probe_decode_vram_pressure()?;
+        if masked {
+            return self.masked_resident_token(token, sampler_vocab, sampler);
+        }
+        self.shortlist_resident_token(token, sampler_vocab, sampler)
+    }
+
     #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
     pub(super) fn conv_histories_for_test(&self) -> Vec<[std::collections::VecDeque<Vec<f32>>; 4]> {
         self.state

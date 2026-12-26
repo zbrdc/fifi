@@ -332,6 +332,17 @@ mod cuda {
             )
         }
 
+        fn custom_next_token(
+            &mut self,
+            token: u32,
+            _pos: usize,
+            sampler: &mut crate::family::sampler::Sampler,
+            sampler_vocab: usize,
+        ) -> Result<Option<u32>, EngError> {
+            self.forward
+                .pooled_custom_token(token, sampler_vocab, sampler)
+        }
+
         fn reset(&mut self) -> Result<(), EngError> {
             <CpuForward as TokenStepper>::reset(&mut self.forward)
         }
