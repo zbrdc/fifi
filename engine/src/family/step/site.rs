@@ -403,8 +403,8 @@ impl Gated<'_> {
 
 /// Static multi-stream hyper-connection site for arbitrary `branches` in `1..=16`: collapses
 /// streams with constant `read` weights (optionally applying exact `f64` RMSNorm) via
-/// `BlockOp::hc_static_read`, and returns branch outputs via the existing `hyper_mix_apply` kernel
-/// using row-broadcast transposed `mix_t[src * branches + dst]` and `write` weights.
+/// `BlockOp::hc_static_read_rows`, and returns branch outputs via the existing `hyper_mix_apply`
+/// kernel using row-broadcast transposed `mix_t[src * branches + dst]` and `write` weights.
 #[cfg(feature = "native-cuda")]
 pub(crate) struct StaticHyper<'a> {
     pub(crate) branches: usize,
@@ -416,7 +416,7 @@ pub(crate) struct StaticHyper<'a> {
 
 #[cfg(feature = "native-cuda")]
 impl StaticHyper<'_> {
-    /// Collapses `n` stream rows into `self.input` (one launch per row; `norm_w` optional).
+    /// Collapses `n` stream rows into `self.input` in one batched launch (`norm_w` optional).
     pub(crate) fn read(
         &self,
         io: &StepIo<'_>,

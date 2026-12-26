@@ -297,19 +297,19 @@ pub(crate) fn mix(
         n,
         dims.hidden,
         dims.dsa_eps,
-        x_f32.range(0, n * h_one_bytes)?,
+        x_f32.range(0, hidden_bytes)?,
         qn_w,
         qn_b,
-        sc.q_in_norm.range(0, n * h_one_bytes)?,
+        sc.q_in_norm.range(0, hidden_bytes)?,
     )?)?;
     io.run(BlockOp::layer_norm_rows(
         n,
         dims.dsa_head_dim,
         dims.dsa_eps,
-        sc.k_raw.range(0, n * ik_one_bytes)?,
+        sc.k_raw.range(0, ik_bytes)?,
         kn_w,
         kn_b,
-        sc.k_idx.range(0, n * ik_one_bytes)?,
+        sc.k_idx.range(0, ik_bytes)?,
     )?)?;
 
     if let Some(y_bytes) = iq_q8_bytes {

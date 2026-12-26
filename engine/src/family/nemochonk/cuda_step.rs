@@ -4,7 +4,7 @@
 //! `CudaWeights` (via `BorrowedLoader::load_native_dense`), `UngatedExpertStore` (2-stack
 //! `ExpertBank::new_ungated`, `read_tensor_runs`, `ResourceLedger`), `StaticHyper`,
 //! `delta::mix_householder`, `attend::dsa::mix`, `ffn::ungated`, `embed_native`,
-//! `router_logits_rows`, and `BlockOp::{sigmoid_bias_route, rms_plain, vec_add}`.
+//! `router_logits_rows`, and `BlockOp::{sigmoid_bias_route_rows, rms_plain_rows, vec_add}`.
 
 use std::rc::Rc;
 use std::sync::Arc;
