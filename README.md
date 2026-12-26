@@ -10,11 +10,11 @@
 fifi is a Rust-native local inference engine and model server for modern language models. It shares execution across supported architectures, plans memory before weights load, reuses conversation state, and serves OpenAI- and Anthropic-compatible APIs locally.
 
 <p align="center">
-  <img alt="Animated terminal capture of fifisrv on one RTX 3090 showing preflight, refusal, prefix reuse, streaming, scoring, and JSON schema enforcement." src="assets/fifi-demo.svg" width="920">
+  <img alt="Verbatim asciinema terminal recording of fifisrv on one RTX 3090 showing doctor, check, refusal, prefix reuse, streaming, scoring, and JSON schema output." src="assets/fifi-demo.svg" width="804">
 </p>
 
 <p align="center">
-  <sub>Live capture of <code>fifisrv</code> on one RTX 3090 with CUDA. Shows preflight, fail-closed refusal, Qwen3.6-35B-A3B prefix reuse, code streaming, <code>/v1/score</code>, Bolt E4B JSON schema enforcement, and Raon-1-mini.</sub>
+  <sub>Verbatim <code>asciinema</code> recording of <code>fifisrv</code> with <code>grep</code>, <code>tail</code>, <code>jq</code>, and <code>curl</code> on one RTX 3090 with CUDA (pauses capped at 2.0 s). Shows <code>doctor</code>, <code>check</code>, fail-closed refusal, Qwen3.6-35B-A3B prefix reuse, Rust streaming, <code>/v1/score</code>, Bolt E4B JSON schema, and Raon-1-mini.</sub>
 </p>
 
 fifi serves Qwen3.6, Inkling 2 Mini, Raon-1-mini, Nemotron Bolt E4B, Mellum 2.1, and Flint. It also serves Muse Glimmer 1.5, Nemotron 3.5 Super, Qwen3.8 Flash-Next, SenseNova-Loop-9B, Qwen3.8-27B, MiniCPM5, and Mistral NemoChonk Nano Preview. The source tree also includes the CPU decision CLI for SenseNova-Decision-4B and Qwen4-35B-A3B recipe, tokenizer, and GGUF loading. Backends cover NVIDIA CUDA, Apple Silicon Metal, Apple MLX, and CPU.
