@@ -26,7 +26,7 @@
 //!   whole token);
 //! * both ring words read 0 - no exchange failed.
 use super::card_step::CardStack;
-use super::card_token::{merge_head_candidates, run_card_token};
+use super::card_token::{CardHeadMode, merge_head_candidates, run_card_token};
 use super::dims::{KvMode, StepDims, StepOptions};
 use super::mixer::{BlockIo, CardKindOps, MixerParts, MixerViews, Mixers};
 use super::mixer_ops::CardOp;
@@ -1093,7 +1093,7 @@ fn run_rig(spec: FamilySpec, tokens: usize, independent: bool) -> Result<Evidenc
             &heads,
             eps,
             t,
-            true,
+            CardHeadMode::Argmax,
         )?;
         let mut card_reads = Vec::with_capacity(2);
         let mut boundaries = Vec::with_capacity(2);

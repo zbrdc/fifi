@@ -2391,7 +2391,7 @@ fn check_logits_width(logits: &[f32]) -> Result<(), EngError> {
     Ok(())
 }
 
-fn check_logits(logits: &[f32]) -> Result<(), EngError> {
+pub(crate) fn check_logits(logits: &[f32]) -> Result<(), EngError> {
     check_logits_width(logits)?;
     if logits.iter().any(|logit| !logit.is_finite()) {
         return Err(invalid_logits("logits hold a non-finite value"));

@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use super::card_step::CardStack;
-use super::card_token::run_card_token;
+use super::card_token::{CardHeadMode, run_card_token};
 use super::dims::{StepDims, StepOptions};
 use super::mixer::{CardKindOps, MixerParts, MixerViews, Mixers};
 use super::mixer_ops::CardOp;
@@ -640,7 +640,11 @@ impl CardSession {
             &self.heads,
             self.eps,
             self.sequence.fed,
-            output != TokenOutput::Feed || !self.skip_prefill_head,
+            match output {
+                TokenOutput::Feed if self.skip_prefill_head => CardHeadMode::Skip,
+                TokenOutput::FullRow => CardHeadMode::LogitsOnly,
+                TokenOutput::Feed | TokenOutput::ShardWinners => CardHeadMode::Argmax,
+            },
         )?;
         // The read-back: every stream joined, then every status word folded
         // BEFORE anything is handed out.
@@ -754,8 +758,26 @@ impl CardSession {
                     .map(|chunk| f32::from_le_bytes(*chunk)),
             );
         }
+        crate::family::sampler::check_logits(&row)?;
         debug_assert_eq!(row.len(), self.vocab);
         Ok(row)
+    }
+}
+
+#[cfg(test)]
+mod card_head_mode_tests {
+    use super::CardHeadMode;
+    use crate::family::sampler::check_logits;
+
+    #[test]
+    fn non_finite_shard_logit_check_matches_argmax_contract() {
+        assert_ne!(CardHeadMode::LogitsOnly, CardHeadMode::Argmax);
+        assert_ne!(CardHeadMode::Skip, CardHeadMode::LogitsOnly);
+        assert!(check_logits(&[-1.0, 0.0, 3.5]).is_ok());
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = check_logits(&[0.0, bad]).unwrap_err();
+            assert!(err.describe().contains("non-finite"), "{err:?}");
+        }
     }
 }
 

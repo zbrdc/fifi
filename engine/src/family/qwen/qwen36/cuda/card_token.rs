@@ -75,6 +75,14 @@ pub(crate) fn merge_head_candidates(shards: &[&[f32]], starts: &[usize]) -> i32 
     best.map(|(id, _)| id as i32).unwrap_or(-1)
 }
 
+/// Selects head projection and argmax work for [`run_card_token`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CardHeadMode {
+    Skip,
+    LogitsOnly,
+    Argmax,
+}
+
 /// Runs one whole decode token on every card. `kinds`/`ordinals` are the
 /// layer table's kinds and state ordinals in layer order; `mixers[card]`
 /// holds that card's mixer parts for every layer; `moe[layer][card]` its
@@ -88,8 +96,7 @@ pub(crate) fn merge_head_candidates(shards: &[&[f32]], starts: &[usize]) -> i32 
 /// later token write the merged token id into card 0's `TokenId` word -
 /// each card's own argmax writes its LOCAL id, which is not the global
 /// one - and let `step_advance`, run at each token's end, keep `pos` and
-/// `kv_len` moving). When `project_head` is false, the host supplies the
-/// next token and neither the discarded logits nor their argmax are needed.
+/// `kv_len` moving). `head_mode` controls head projection and argmax.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_card_token(
     stack: &CardStack,
@@ -105,7 +112,7 @@ pub(crate) fn run_card_token(
     heads: &[&NativeWeight],
     eps: f32,
     admit_pos: usize,
-    project_head: bool,
+    head_mode: CardHeadMode,
 ) -> Result<(), EngError> {
     let cards = stack.shards().len();
     if kinds.len() != ordinals.len()
@@ -252,7 +259,7 @@ pub(crate) fn run_card_token(
         let ctx = &stack.contexts()[card];
         let stream = &stack.streams()[card];
         let params = states[card].word(Word::StepParams)?;
-        if project_head {
+        if head_mode != CardHeadMode::Skip {
             let norm = output_norms[card].range(0, output_norms[card].bytes())?;
             ctx.add_rmsnorm_q8(
                 stream,
@@ -276,16 +283,18 @@ pub(crate) fn run_card_token(
                 view(card, Slot::Logits)?,
                 1,
             )?;
-            ctx.argmax(
-                stream,
-                ArgmaxCall {
-                    n: rows,
-                    logits: view(card, Slot::Logits)?,
-                    part: view(card, Slot::ArgmaxPart)?,
-                    params,
-                    result: Some(states[card].word(Word::ResultPair)?),
-                },
-            )?;
+            if head_mode == CardHeadMode::Argmax {
+                ctx.argmax(
+                    stream,
+                    ArgmaxCall {
+                        n: rows,
+                        logits: view(card, Slot::Logits)?,
+                        part: view(card, Slot::ArgmaxPart)?,
+                        params,
+                        result: Some(states[card].word(Word::ResultPair)?),
+                    },
+                )?;
+            }
         }
         ctx.step_advance(stream, params, 1)?;
     }
