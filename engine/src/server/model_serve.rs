@@ -85,127 +85,150 @@ pub(crate) struct ModelServeArgs {
 pub(crate) fn parse_args(args: &[String]) -> Result<ModelServeArgs, StartupError> {
     let mut parsed = ModelServeArgs::default();
     let mut index = 0;
-    let value = |flag: &str, args: &[String], index: usize| -> Result<String, StartupError> {
-        args.get(index)
-            .cloned()
-            .ok_or_else(|| StartupError(format!("serve --model: {flag} needs a value\n{USAGE}")))
-    };
     while index < args.len() {
         let flag = args[index].as_str();
-        match flag {
-            "--model" => {
-                index += 1;
-                parsed.model_dir = PathBuf::from(value("--model", args, index)?);
-            }
-            "--tokenizer-dir" => {
-                index += 1;
-                parsed.tokenizer_dir = Some(PathBuf::from(value("--tokenizer-dir", args, index)?));
-            }
-            "--family" => {
-                index += 1;
-                parsed.family = Some(value("--family", args, index)?);
-            }
-            "--context" => {
-                index += 1;
-                let text = value("--context", args, index)?;
-                parsed.context_limit = Some(text.parse().map_err(|_| {
-                    StartupError(format!(
-                        "serve --model: --context needs a token count, got {text:?}"
-                    ))
-                })?);
-            }
-            "--kv" => {
-                index += 1;
-                parsed.kv_dtype = Some(value("--kv", args, index)?);
-            }
-            "--listen" => {
-                index += 1;
-                parsed.listen = Some(value("--listen", args, index)?);
-            }
-            "--web" => parsed.web_auto = true,
-            "--web-dir" => {
-                index += 1;
-                parsed.web_dir = Some(PathBuf::from(value("--web-dir", args, index)?));
-            }
-            "--print-config" => parsed.print_config = true,
-            "--slo-ttft-ms" => {
-                index += 1;
-                let text = value("--slo-ttft-ms", args, index)?;
-                let ms: f64 = text.parse().map_err(|_| {
-                    StartupError(format!(
-                        "serve --model: --slo-ttft-ms needs a positive number of ms, got {text:?}"
-                    ))
-                })?;
-                if !ms.is_finite() || ms <= 0.0 {
-                    return Err(StartupError(format!(
-                        "serve --model: --slo-ttft-ms must be positive and finite, got {text:?}"
-                    )));
-                }
-                parsed.slo_ttft_ms = Some(ms);
-            }
-            "--slo-tpot-ms" => {
-                index += 1;
-                let text = value("--slo-tpot-ms", args, index)?;
-                let ms: f64 = text.parse().map_err(|_| {
-                    StartupError(format!(
-                        "serve --model: --slo-tpot-ms needs a positive number of ms, got {text:?}"
-                    ))
-                })?;
-                if !ms.is_finite() || ms <= 0.0 {
-                    return Err(StartupError(format!(
-                        "serve --model: --slo-tpot-ms must be positive and finite, got {text:?}"
-                    )));
-                }
-                parsed.slo_tpot_ms = Some(ms);
-            }
-            "--slo-prefill-chunk" => {
-                index += 1;
-                let text = value("--slo-prefill-chunk", args, index)?;
-                let chunk: usize = text.parse().map_err(|_| {
-                    StartupError(format!(
-                        "serve --model: --slo-prefill-chunk needs a positive token count, got {text:?}"
-                    ))
-                })?;
-                if chunk == 0 {
-                    return Err(StartupError(
-                        "serve --model: --slo-prefill-chunk must be at least 1".to_string(),
-                    ));
-                }
-                parsed.slo_prefill_chunk = Some(chunk);
-            }
-            "--slo-mode" => {
-                index += 1;
-                let text = value("--slo-mode", args, index)?;
-                crate::sched::slo::SloMode::parse(&text)
-                    .map_err(|reason| StartupError(format!("serve --model: {reason}")))?;
-                parsed.slo_mode = Some(text);
-            }
-            "--slo-adaptive-chunk" => parsed.slo_adaptive_chunk = true,
-            "--slo-itl-target-ms" => {
-                index += 1;
-                let text = value("--slo-itl-target-ms", args, index)?;
-                let ms: f64 = text.parse().map_err(|_| {
-                    StartupError(format!(
-                        "serve --model: --slo-itl-target-ms needs a number of ms >= 10, got {text:?}"
-                    ))
-                })?;
-                if !ms.is_finite() || ms < 10.0 {
-                    return Err(StartupError(format!(
-                        "serve --model: --slo-itl-target-ms must be finite and >= 10, got {text:?}"
-                    )));
-                }
-                parsed.slo_itl_target_ms = Some(ms);
-                parsed.slo_adaptive_chunk = true;
-            }
-            other => {
-                return Err(StartupError(format!(
-                    "serve --model: unknown flag {other:?}\n{USAGE}"
-                )));
-            }
-        }
+        parse_flag(&mut parsed, flag, args, &mut index)?;
         index += 1;
     }
-    // Validate combined SLO flags up front (e.g., --slo-mode enforce without deadlines).
+    validate_combined_slo(&parsed)?;
+    // Flag values that need no model are refused here, before anything is resolved and long
+    // before a hub name could download: a bad `--kv`, `--listen` or `--context` is the user's
+    // typo, not a property of the model.
+    validate_flag_values(&parsed)?;
+    // No `--model` is the default start: `resolve_model_dir` chooses a local model.
+    Ok(parsed)
+}
+
+fn flag_value(flag: &str, args: &[String], index: usize) -> Result<String, StartupError> {
+    args.get(index)
+        .cloned()
+        .ok_or_else(|| StartupError(format!("serve --model: {flag} needs a value\n{USAGE}")))
+}
+
+fn parse_slo_ms_flag(
+    flag: &str,
+    text: &str,
+    min_value: f64,
+    inclusive: bool,
+) -> Result<f64, StartupError> {
+    let ms: f64 = text.parse().map_err(|_| {
+        let msg = if inclusive {
+            format!("serve --model: {flag} needs a number of ms >= {min_value}, got {text:?}")
+        } else {
+            format!("serve --model: {flag} needs a positive number of ms, got {text:?}")
+        };
+        StartupError(msg)
+    })?;
+    let valid = if inclusive {
+        ms.is_finite() && ms >= min_value
+    } else {
+        ms.is_finite() && ms > min_value
+    };
+    if !valid {
+        let msg = if inclusive {
+            format!("serve --model: {flag} must be finite and >= {min_value}, got {text:?}")
+        } else {
+            format!("serve --model: {flag} must be positive and finite, got {text:?}")
+        };
+        return Err(StartupError(msg));
+    }
+    Ok(ms)
+}
+
+fn parse_flag(
+    parsed: &mut ModelServeArgs,
+    flag: &str,
+    args: &[String],
+    index: &mut usize,
+) -> Result<(), StartupError> {
+    match flag {
+        "--model" => {
+            *index += 1;
+            parsed.model_dir = PathBuf::from(flag_value("--model", args, *index)?);
+        }
+        "--tokenizer-dir" => {
+            *index += 1;
+            parsed.tokenizer_dir =
+                Some(PathBuf::from(flag_value("--tokenizer-dir", args, *index)?));
+        }
+        "--family" => {
+            *index += 1;
+            parsed.family = Some(flag_value("--family", args, *index)?);
+        }
+        "--context" => {
+            *index += 1;
+            let text = flag_value("--context", args, *index)?;
+            parsed.context_limit = Some(text.parse().map_err(|_| {
+                StartupError(format!(
+                    "serve --model: --context needs a token count, got {text:?}"
+                ))
+            })?);
+        }
+        "--kv" => {
+            *index += 1;
+            parsed.kv_dtype = Some(flag_value("--kv", args, *index)?);
+        }
+        "--listen" => {
+            *index += 1;
+            parsed.listen = Some(flag_value("--listen", args, *index)?);
+        }
+        "--web" => parsed.web_auto = true,
+        "--web-dir" => {
+            *index += 1;
+            parsed.web_dir = Some(PathBuf::from(flag_value("--web-dir", args, *index)?));
+        }
+        "--print-config" => parsed.print_config = true,
+        "--slo-ttft-ms" => {
+            *index += 1;
+            let text = flag_value("--slo-ttft-ms", args, *index)?;
+            parsed.slo_ttft_ms = Some(parse_slo_ms_flag("--slo-ttft-ms", &text, 0.0, false)?);
+        }
+        "--slo-tpot-ms" => {
+            *index += 1;
+            let text = flag_value("--slo-tpot-ms", args, *index)?;
+            parsed.slo_tpot_ms = Some(parse_slo_ms_flag("--slo-tpot-ms", &text, 0.0, false)?);
+        }
+        "--slo-prefill-chunk" => {
+            *index += 1;
+            let text = flag_value("--slo-prefill-chunk", args, *index)?;
+            let chunk: usize = text.parse().map_err(|_| {
+                StartupError(format!(
+                    "serve --model: --slo-prefill-chunk needs a positive token count, got {text:?}"
+                ))
+            })?;
+            if chunk == 0 {
+                return Err(StartupError(
+                    "serve --model: --slo-prefill-chunk must be at least 1".to_string(),
+                ));
+            }
+            parsed.slo_prefill_chunk = Some(chunk);
+        }
+        "--slo-mode" => {
+            *index += 1;
+            let text = flag_value("--slo-mode", args, *index)?;
+            crate::sched::slo::SloMode::parse(&text)
+                .map_err(|reason| StartupError(format!("serve --model: {reason}")))?;
+            parsed.slo_mode = Some(text);
+        }
+        "--slo-adaptive-chunk" => parsed.slo_adaptive_chunk = true,
+        "--slo-itl-target-ms" => {
+            *index += 1;
+            let text = flag_value("--slo-itl-target-ms", args, *index)?;
+            parsed.slo_itl_target_ms =
+                Some(parse_slo_ms_flag("--slo-itl-target-ms", &text, 10.0, true)?);
+            parsed.slo_adaptive_chunk = true;
+        }
+        other => {
+            return Err(StartupError(format!(
+                "serve --model: unknown flag {other:?}\n{USAGE}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+// Validate combined SLO flags up front (e.g., --slo-mode enforce without deadlines).
+fn validate_combined_slo(parsed: &ModelServeArgs) -> Result<(), StartupError> {
     if parsed.slo_mode.is_some()
         || parsed.slo_ttft_ms.is_some()
         || parsed.slo_tpot_ms.is_some()
@@ -224,12 +247,7 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ModelServeArgs, StartupError
         opts.try_to_slo_config()
             .map_err(|reason| StartupError(format!("serve --model: {reason}")))?;
     }
-    // Flag values that need no model are refused here, before anything is resolved and long
-    // before a hub name could download: a bad `--kv`, `--listen` or `--context` is the user's
-    // typo, not a property of the model.
-    validate_flag_values(&parsed)?;
-    // No `--model` is the default start: `resolve_model_dir` chooses a local model.
-    Ok(parsed)
+    Ok(())
 }
 
 /// The argument values whose validity does not depend on the model: the KV format, the listen
