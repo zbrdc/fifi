@@ -290,7 +290,23 @@ fn prepare(
     }
     assert_pair_records(&grants, pid, true);
     let process = pending.publish().map_err(|e| e.describe())?;
-    let worker = Arc::new(LiveWorker {
+    let worker = paired_worker(spec, process, &identity, Some(receipt));
+    Ok(Candidate {
+        identity,
+        target: spec.worker_config_json.clone(),
+        worker,
+        replies,
+        grants,
+    })
+}
+
+fn paired_worker(
+    spec: &ManagedSpec,
+    process: WorkerProcess,
+    identity: &str,
+    receipt: Option<PathBuf>,
+) -> Arc<LiveWorker> {
+    Arc::new(LiveWorker {
         id: spec.id.clone(),
         model: spec.model.clone(),
         addr: String::new(),
@@ -301,15 +317,8 @@ fn prepare(
         accounting: None,
         process: Mutex::new(Some(process)),
         config_path: PathBuf::new(),
-        paired_receipt: Some(receipt),
+        paired_receipt: receipt,
         drain_outcome: Default::default(),
-    });
-    Ok(Candidate {
-        identity,
-        target: spec.worker_config_json.clone(),
-        worker,
-        replies,
-        grants,
     })
 }
 
@@ -341,14 +350,10 @@ fn commit(
             matches!(&s.phase,SlotPhase::Resident(w) if Arc::ptr_eq(w,victim)) && s.inflight == 0
         })
         .ok_or("victim changed or leased")?;
-    if !worker.instance_id.as_ref().is_some_and(|id| {
-        id.split_once(':')
-            .is_some_and(|(_, v)| v == candidate.identity)
-    }) {
+    let pid = worker.live_pid().ok_or("candidate exited")?;
+    let expected = format!("{pid}:{}", candidate.identity);
+    if candidate.identity.is_empty() || worker.instance_id.as_deref() != Some(expected.as_str()) {
         return Err("candidate admission changed".into());
-    }
-    if !worker.is_alive() {
-        return Err("candidate exited".into());
     }
     let slot = &mut inner.slots[old];
     slot.phase = SlotPhase::Dormant;
@@ -371,6 +376,120 @@ fn commit(
     })
 }
 
+fn paired_config(dir: &Path, checkpoint: &Path, order: [usize; 2]) -> Config {
+    let path = dir.join("front.json");
+    let config = json!({
+        "listen":"127.0.0.1:0", "api_key_env":"ENGINESRV_KEY",
+        "residency":{"max_resident":1},
+        "engines":[
+            {"id":"resident", "family":"fake", "model_dir":dir, "tokenizer_dir":dir},
+            {"id":"paired", "model":model::MODEL, "family":"qwen3_6_35b_a3b",
+             "model_dir":checkpoint, "tokenizer_dir":dir,
+             "qwen36":{"cuda_devices":order, "capture":false}}
+        ]
+    });
+    std::fs::write(&path, config.to_string()).unwrap();
+    Config::from_file(&path).unwrap()
+}
+
+// Exercise refusals only: the candidate owns real grants, not CUDA backing.
+#[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
+#[test]
+fn paired_publication_refuses_stale_candidates_without_releasing_live_grants() {
+    use crate::family::mem::resource_ledger::worker_set::stage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = paired_config(dir.path(), dir.path(), [0, 1]);
+    let manager = Arc::new(
+        ResidencyManager::from_config_with_host_ledger_dir(
+            &config,
+            config.residency.clone().unwrap(),
+            None,
+            Arc::new(|| None),
+            dir.path().join("manager"),
+        )
+        .unwrap(),
+    );
+    let switch = manager.switch_lock.blocking_lock();
+    let idle = |grants| {
+        WorkerProcess::spawn(
+            Command::new("/bin/sh")
+                .args(["-c", "read line"])
+                .stdin(Stdio::piped()),
+            grants,
+        )
+        .unwrap()
+    };
+    let (victim, target) = {
+        let mut inner = manager.inner.lock().unwrap();
+        let victim = paired_worker(&inner.slots[0].spec, idle(vec![]), "resident", None);
+        inner.slots[0].phase = SlotPhase::Resident(victim.clone());
+        (victim, inner.slots[1].spec.clone())
+    };
+    let stages = ["cuda:pci:0000:01:00.0", "cuda:pci:0000:02:00.0"]
+        .map(|key| stage(&dir.path().join("pair"), key, 32, 32, 32));
+    let issue = || ResourceLedger::try_reserve_worker_set(&stages, 0, 0, 0);
+    let grants = issue().unwrap();
+    let specs = grants
+        .iter()
+        .map(IssuedWorkerGrantGuard::worker_grant_spec)
+        .collect();
+    let process = idle(grants);
+    let pid = process.child.id();
+    let mut candidate = Candidate {
+        worker: paired_worker(&target, process, "plan", None),
+        identity: "plan".into(),
+        target: target.worker_config_json,
+        replies: mpsc::channel().1,
+        grants: specs,
+    };
+    let refuse = |candidate: &Candidate, reason: &str| {
+        assert_eq!(
+            commit(&manager, &victim, candidate, &switch)
+                .err()
+                .as_deref(),
+            Some(reason)
+        );
+        assert!(Arc::ptr_eq(
+            &manager.try_lease_resident("resident").unwrap().worker,
+            &victim
+        ));
+        assert!(manager.try_lease_resident("paired").is_none());
+        for stage in &stages {
+            assert_eq!(
+                stage
+                    .ledger
+                    .domain_headroom(PhysicalMemoryDomain::DiscreteDevice),
+                0
+            );
+        }
+    };
+    let stale = std::mem::take(&mut candidate.target);
+    refuse(&candidate, "target changed");
+    candidate.target = stale;
+    let lease = manager.try_lease_resident("resident").unwrap();
+    refuse(&candidate, "victim changed or leased");
+    drop(lease);
+    candidate.identity = "other".into();
+    refuse(&candidate, "candidate admission changed");
+    candidate.identity = "plan".into();
+    let worker = Arc::get_mut(&mut candidate.worker).unwrap();
+    let label = worker
+        .instance_id
+        .replace(format!("{}:plan", std::process::id()));
+    refuse(&candidate, "candidate admission changed");
+    let worker = Arc::get_mut(&mut candidate.worker).unwrap();
+    worker.instance_id = label;
+    let child = &mut worker.process.get_mut().unwrap().as_mut().unwrap().child;
+    child.kill().unwrap();
+    child.wait().unwrap();
+    refuse(&candidate, "candidate exited");
+    let Candidate { worker, grants, .. } = candidate;
+    drop(worker);
+    assert_pair_records(&grants, pid, false);
+    drop(issue().unwrap());
+}
+
 #[test]
 #[ignore = "needs a coordinated physical CUDA pair"]
 fn physical_paired_residency_handoff() {
@@ -391,12 +510,7 @@ fn physical_paired_residency_handoff() {
         let ledger = dir.path().join("ledger");
         let script =
             write_vram_tracked_mock_worker(dir.path(), &vram, r#"{"resident":512}"#, None, None);
-        let path = dir.path().join("front.json");
-        std::fs::write(&path,json!({"listen":"127.0.0.1:0","api_key_env":"ENGINESRV_KEY","residency":{"max_resident":1},"engines":[
-            {"id":"resident","family":"fake","model_dir":dir.path(),"tokenizer_dir":dir.path()},
-            {"id":"paired","model":model::MODEL,"family":"qwen3_6_35b_a3b","model_dir":checkpoint.path(),"tokenizer_dir":dir.path(),"qwen36":{"cuda_devices":order,"capture":false}}
-        ]}).to_string()).unwrap();
-        let config = Config::from_file(&path).unwrap();
+        let config = paired_config(dir.path(), checkpoint.path(), order);
         let manager = Arc::new(
             ResidencyManager::from_config_with_host_ledger_dir(
                 &config,

@@ -351,12 +351,14 @@ impl LiveWorker {
         }
     }
 
-    fn is_alive(&self) -> bool {
+    fn live_pid(&self) -> Option<u32> {
         let mut guard = self.process.lock().unwrap_or_else(poison);
-        match guard.as_mut() {
-            Some(process) => matches!(process.child.try_wait(), Ok(None)),
-            None => false,
-        }
+        let child = &mut guard.as_mut()?.child;
+        matches!(child.try_wait(), Ok(None)).then(|| child.id())
+    }
+
+    fn is_alive(&self) -> bool {
+        self.live_pid().is_some()
     }
 
     /// Sends SIGTERM and waits synchronously up to `timeout` for graceful durability drain
