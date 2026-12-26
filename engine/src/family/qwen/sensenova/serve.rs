@@ -121,12 +121,8 @@ pub(crate) fn start_engine(
             ready_note,
             "sensenova",
             move |_, announce| {
-                let exec = SerialDecode::new(
-                    HostLoopStep::open(&file)?,
-                    eos,
-                    sampler_vocab,
-                    limit as usize,
-                );
+                let step = HostLoopStep::open(&file)?;
+                let exec = SerialDecode::new(step, eos, sampler_vocab, limit as usize);
                 announce(limit);
                 Ok((exec, DecodeSession::default()))
             },
