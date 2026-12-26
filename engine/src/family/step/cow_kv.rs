@@ -7748,7 +7748,7 @@ mod tests {
         let fill = |len: usize, seed: f32| -> Vec<u8> {
             let mut out = Vec::with_capacity(len * 4);
             for i in 0..len {
-                let v = ((i as f32 * 0.017 + seed).sin() * 0.25) as f32;
+                let v = (i as f32 * 0.017 + seed).sin() * 0.25;
                 out.extend_from_slice(&v.to_le_bytes());
             }
             out
@@ -7756,8 +7756,10 @@ mod tests {
         let read_f32 = |buf: &crate::kernels::cuda::DeviceBuffer, len: usize| -> Vec<f32> {
             let mut raw = vec![0u8; len * 4];
             buf.read_at(&stream, 0, &mut raw).expect("read");
-            raw.chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            raw.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| f32::from_le_bytes(*b))
                 .collect()
         };
         let dims = attend::Dims {
