@@ -32,8 +32,6 @@ pub(crate) mod recipe_map;
     all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
 ))]
 pub(in crate::family) mod resident;
-pub(crate) mod route_capture;
-pub(crate) mod route_stage;
 
 /// The opt-in of the section timer's attention-core pair (`Q36_SECTION_CORE_MARKS=1`):
 /// those event nodes sit between the block's dependent kernels and cost real replay time

@@ -17,10 +17,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The env opt-in: `1` arms the capture, any other value (including unset) leaves it off.
-pub(super) const VAR: &str = "Q36_ROUTE_CAPTURE";
+pub(crate) const VAR: &str = "Q36_ROUTE_CAPTURE";
 
 /// The parse of [`VAR`], separate from the env read so tests can cover it.
-pub(super) fn enabled(value: Option<&str>) -> bool {
+pub(crate) fn enabled(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
@@ -40,7 +40,7 @@ static NEXT: AtomicU32 = AtomicU32::new(0);
 static STAGED: Mutex<Option<(u32, Vec<LayerPicks>)>> = Mutex::new(None);
 
 /// Claims the next step index and clears the staging slot for it.
-pub(super) fn begin_step() -> u32 {
+pub(crate) fn begin_step() -> u32 {
     let step = NEXT.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut staged) = STAGED.lock() {
         *staged = Some((step, Vec::new()));
@@ -52,7 +52,7 @@ pub(super) fn begin_step() -> u32 {
 /// check: `begin_step` and `record` run on the decode thread between two of its steps, so the
 /// appends cannot pass a later `begin_step`; concurrent sessions interleave in the one slot
 /// (a diagnostic measurement flag, not a serving feature).
-pub(super) fn record(picks: LayerPicks) {
+pub(crate) fn record(picks: LayerPicks) {
     if let Ok(mut staged) = STAGED.lock()
         && let Some((_, layers)) = staged.as_mut()
     {
@@ -62,7 +62,7 @@ pub(super) fn record(picks: LayerPicks) {
 
 /// A snapshot of the staged step (currently consumed only by the bench-side sanity log; a
 /// device test that asserts pick sanity would read it too).
-pub(super) fn staged() -> Option<(u32, Vec<LayerPicks>)> {
+pub(crate) fn staged() -> Option<(u32, Vec<LayerPicks>)> {
     STAGED.lock().ok().and_then(|guard| guard.clone())
 }
 

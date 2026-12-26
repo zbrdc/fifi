@@ -427,8 +427,8 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
         Probe::Measured(bytes) => serde_json::json!(bytes),
         Probe::Unavailable(reason) => serde_json::json!({"unavailable": reason}),
     };
-    let route_trace_enabled = crate::family::qwen::qwen36::route_stage::enabled(
-        std::env::var(crate::family::qwen::qwen36::route_stage::VAR)
+    let route_trace_enabled = crate::family::route_stage::enabled(
+        std::env::var(crate::family::route_stage::VAR)
             .ok()
             .as_deref(),
     );

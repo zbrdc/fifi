@@ -31,7 +31,7 @@ pub(crate) fn enabled(value: Option<&str>) -> bool {
 
 /// The stage's build-time facts (MoE layer count, top-k, expert count), set once when the stage
 /// is allocated: the server packet reports them so the view's color scale and summaries do not
-/// guess them from the ids. First engine wins; one process does not serve two qwen36 shapes.
+/// guess them from the ids. First engine wins; one process serves one shape through this ring.
 static FACTS: OnceLock<(usize, usize, usize)> = OnceLock::new();
 
 /// Records the facts alongside stage allocation.
@@ -50,12 +50,12 @@ static NEXT: AtomicU32 = AtomicU32::new(0);
 static RING: Mutex<VecDeque<(u32, Vec<LayerPicks>)>> = Mutex::new(VecDeque::new());
 
 /// Claims the next step index for a step about to stage its picks.
-pub(super) fn begin_step() -> u32 {
+pub(crate) fn begin_step() -> u32 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Stores one step's picks; the ring drops the oldest beyond [`RING_STEPS`].
-pub(super) fn store(step: u32, picks: Vec<LayerPicks>) {
+pub(crate) fn store(step: u32, picks: Vec<LayerPicks>) {
     if let Ok(mut ring) = RING.lock() {
         ring.push_back((step, picks));
         while ring.len() > RING_STEPS {

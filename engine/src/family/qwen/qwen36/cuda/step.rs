@@ -582,13 +582,13 @@ fn stage_route_layer(
 fn read_staged_route(
     stage: &mut RouteStage,
     stream: &DeviceStream,
-) -> Result<Vec<super::super::route_capture::LayerPicks>, EngError> {
+) -> Result<Vec<crate::family::route_capture::LayerPicks>, EngError> {
     stage.buffer.read_at(stream, 0, &mut stage.bytes)?;
     let layer = stage.bytes.chunks(stage.stride).map(|row| {
         let word = |at: usize| {
             u32::from_le_bytes(row[4 * at..4 * at + 4].try_into().expect("stage row word"))
         };
-        super::super::route_capture::LayerPicks {
+        crate::family::route_capture::LayerPicks {
             ids: (0..stage.top_k).map(|i| word(i) as i32).collect(),
             weights: (0..stage.top_k)
                 .map(|i| f32::from_bits(word(stage.top_k + i)))
@@ -718,8 +718,8 @@ impl<'a> QwenResidentStep<'a> {
             (moe, None)
         };
         let vocab = res.dims.shape.vocab;
-        let route_stage_on = super::super::route_stage::enabled(
-            std::env::var(super::super::route_stage::VAR)
+        let route_stage_on = crate::family::route_stage::enabled(
+            std::env::var(crate::family::route_stage::VAR)
                 .ok()
                 .as_deref(),
         );
@@ -728,7 +728,7 @@ impl<'a> QwenResidentStep<'a> {
         let route_stage = if route_stage_on && !tiered_mode {
             let dims = moe_dims(&res.dims);
             let stage = new_route_stage(context, layers.len(), dims.top_k)?;
-            super::super::route_stage::set_facts(layers.len(), dims.top_k, dims.n_expert);
+            crate::family::route_stage::set_facts(layers.len(), dims.top_k, dims.n_expert);
             Some(stage)
         } else {
             None
@@ -799,8 +799,8 @@ impl<'a> QwenResidentStep<'a> {
             m_sess_cap: DEFAULT_CUDA_PREFILL_CHUNK,
             logits_bytes: vec![0; f32_bytes(vocab)?],
             shortlist_on: device_shortlist_enabled(std::env::var(SHORTLIST_VAR).ok().as_deref()),
-            route_capture: super::super::route_capture::enabled(
-                std::env::var(super::super::route_capture::VAR)
+            route_capture: crate::family::route_capture::enabled(
+                std::env::var(crate::family::route_capture::VAR)
                     .ok()
                     .as_deref(),
             ),
@@ -1843,7 +1843,7 @@ impl<'a> QwenResidentStep<'a> {
             None
         };
         if self.route_capture {
-            super::super::route_capture::begin_step();
+            crate::family::route_capture::begin_step();
         }
         let mode = if trace_step.is_some() || self.route_capture {
             Mode::Eager
@@ -1870,7 +1870,7 @@ impl<'a> QwenResidentStep<'a> {
         // evidence that the readback held real picks (top-k ids below n_expert, no -1 fault,
         // renormalized weights) without any extra surface.
         if self.route_capture
-            && let Some((step, layers)) = super::super::route_capture::staged()
+            && let Some((step, layers)) = crate::family::route_capture::staged()
             && step < 2
             && let (Some(first), Some(last)) = (layers.first(), layers.last())
         {
@@ -1891,7 +1891,7 @@ impl<'a> QwenResidentStep<'a> {
             // after a successful read so the ring never shows a gap.
             let picks =
                 read_staged_route(stage, &self.stream).inspect_err(|_| self.state.poison())?;
-            let step = super::super::route_stage::begin_step();
+            let step = crate::family::route_stage::begin_step();
             if step < 2 {
                 let first = picks.first().expect("stage readback has layer 0");
                 let last = picks.last().expect("stage readback has the last layer");
@@ -1906,7 +1906,7 @@ impl<'a> QwenResidentStep<'a> {
                     last.ids
                 );
             }
-            super::super::route_stage::store(step, picks);
+            crate::family::route_stage::store(step, picks);
         }
         if let Some(marks) = self.marks.as_mut() {
             marks.readable = true;
@@ -2239,7 +2239,7 @@ impl<'a> QwenResidentStep<'a> {
                 .as_chunks::<4>()
                 .0[0],
         );
-        super::super::route_capture::record(super::super::route_capture::LayerPicks {
+        crate::family::route_capture::record(crate::family::route_capture::LayerPicks {
             ids,
             weights,
             shared_gate,
