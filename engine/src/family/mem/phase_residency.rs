@@ -1201,7 +1201,9 @@ pub(crate) const DEFAULT_PROGRESSIVE_KV_INIT_TOKENS: usize = 16_384;
 /// Default Honeycomb block alignment (`128` tokens).
 pub(crate) const DEFAULT_PROGRESSIVE_KV_BLOCK_TOKENS: usize = 128;
 
-/// Parses [`ENV_PROGRESSIVE_KV_STEP_TOKENS`] as a non-negative integer. Returns `None` for `0`.
+/// Parses [`ENV_PROGRESSIVE_KV_STEP_TOKENS`] after trimming whitespace.
+/// Returns `Ok(None)` for `0`, `Ok(Some(n))` for positive integers, and
+/// `Err(EngError::BadRequest)` for empty, negative, non-numeric, or overflowing inputs.
 pub(crate) fn parse_step_tokens(raw: &str) -> Result<Option<usize>, EngError> {
     let v: usize = raw.trim().parse().map_err(|_| {
         bad_request(format!(
@@ -2235,6 +2237,16 @@ mod tests {
             Some(131_072)
         );
         assert!(doubling.next_rung_for(131_072, 131_073, 131_072).is_err());
+
+        assert_eq!(parse_step_tokens("0").unwrap(), None);
+        assert_eq!(parse_step_tokens(" 0 ").unwrap(), None);
+        assert_eq!(parse_step_tokens(" 16384 ").unwrap(), Some(16_384));
+        for bad in ["", "   ", "-1", "abc", "9999999999999999999999999999999"] {
+            assert!(
+                matches!(parse_step_tokens(bad), Err(EngError::BadRequest(_))),
+                "expected BadRequest for {bad:?}"
+            );
+        }
 
         let fine = ProgressiveKvRuntimePolicy::from_lookup(|k| match k {
             ENV_PROGRESSIVE_KV => Some("true".into()),
