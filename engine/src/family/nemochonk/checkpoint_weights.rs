@@ -54,23 +54,26 @@ pub(crate) fn geometry_from_config(config: &ModelConfig) -> Result<Geometry, Eng
             config.moe.router_bias_space
         )));
     }
+    let required_nonzero = [
+        config.dim,
+        config.vocab_size,
+        config.moe.experts,
+        config.moe.top_k,
+        config.moe.latent_dim,
+        config.hidden_dim,
+        config.moe.expert_hidden_dim,
+        config.gdp.qk_heads,
+        config.gdp.qk_head_dim,
+        config.gdp.v_heads,
+        config.gdp.v_head_dim,
+        config.heads,
+        config.kv_heads,
+        config.head_dim,
+    ];
     if config.blocks.is_empty()
         || config.blocks.len() > 512
-        || config.dim == 0
-        || config.vocab_size == 0
-        || config.moe.experts == 0
-        || config.moe.top_k == 0
         || config.moe.top_k > config.moe.experts
-        || config.moe.latent_dim == 0
-        || config.hidden_dim == 0
-        || config.moe.expert_hidden_dim == 0
-        || config.gdp.qk_heads == 0
-        || config.gdp.qk_head_dim == 0
-        || config.gdp.v_heads == 0
-        || config.gdp.v_head_dim == 0
-        || config.heads == 0
-        || config.kv_heads == 0
-        || config.head_dim == 0
+        || required_nonzero.contains(&0)
     {
         return Err(reject("invalid hidden, vocabulary or expert geometry"));
     }
@@ -84,25 +87,6 @@ pub(crate) fn geometry_from_config(config: &ModelConfig) -> Result<Geometry, Eng
     {
         return Err(reject("geometry dimensions do not divide"));
     }
-    if config.dim > 65_536
-        || config.vocab_size > 4_194_304
-        || config.moe.experts > 65_536
-        || config.moe.latent_dim > 65_536
-        || config.hidden_dim > 262_144
-        || config.moe.expert_hidden_dim > 262_144
-        || config.heads > 1_024
-        || config.head_dim > 8_192
-        || config.kv_heads > 1_024
-        || config.dsa.heads > 1_024
-        || config.dsa.head_dim > 8_192
-        || config.gdp.qk_heads > 1_024
-        || config.gdp.qk_head_dim > 8_192
-        || config.gdp.v_heads > 1_024
-        || config.gdp.v_head_dim > 8_192
-        || config.residual.residuals > 128
-    {
-        return Err(reject("model geometry exceeds the supported host bounds"));
-    }
     let blocks: Vec<BlockPlan> = config
         .blocks
         .iter()
@@ -111,19 +95,6 @@ pub(crate) fn geometry_from_config(config: &ModelConfig) -> Result<Geometry, Eng
             ffn: block.ffn,
         })
         .collect();
-    if !blocks.iter().any(|b| b.mixer == MixerKind::SparseAttention) {
-        return Err(reject(
-            "the architecture requires at least one sparse-attention block",
-        ));
-    }
-    if !blocks.iter().any(|b| b.ffn == FfnKind::Dense) {
-        return Err(reject(
-            "the architecture requires at least one dense FFN block",
-        ));
-    }
-    if !blocks.iter().any(|b| b.ffn == FfnKind::Moe) {
-        return Err(reject("the architecture requires at least one MoE block"));
-    }
     let geometry = Geometry {
         dim: config.dim,
         dense_ff: config.hidden_dim,
@@ -151,6 +122,18 @@ pub(crate) fn geometry_from_config(config: &ModelConfig) -> Result<Geometry, Eng
         decay_min: config.gdp.decay_lower_bound.map(|v| v as f32),
         blocks,
     };
+    let extra_exceeded = [
+        (geometry.dense_ff, 262_144),
+        (geometry.expert_ff, 262_144),
+        (geometry.kv_heads, 1_024),
+        (geometry.v_head_dim, 8_192),
+    ]
+    .into_iter()
+    .any(|(value, max)| value > max);
+    if geometry.core_bounds_exceeded() || extra_exceeded {
+        return Err(reject("model geometry exceeds the supported host bounds"));
+    }
+    Geometry::validate_block_kinds(&geometry.blocks)?;
     if geometry.preview_like() {
         let preview = preview_blocks()?;
         if preview.len() != config.blocks.len()

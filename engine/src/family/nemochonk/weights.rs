@@ -107,6 +107,42 @@ impl Geometry {
             && self.hyper == 3
             && self.blocks.len() == 40
     }
+
+    pub(super) fn validate_block_kinds(blocks: &[BlockPlan]) -> Result<(), EngError> {
+        if !blocks.iter().any(|b| b.mixer == MixerKind::SparseAttention) {
+            return Err(reject(
+                "the architecture requires at least one sparse-attention block",
+            ));
+        }
+        if !blocks.iter().any(|b| b.ffn == FfnKind::Dense) {
+            return Err(reject(
+                "the architecture requires at least one dense FFN block",
+            ));
+        }
+        if !blocks.iter().any(|b| b.ffn == FfnKind::Moe) {
+            return Err(reject("the architecture requires at least one MoE block"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn core_bounds_exceeded(&self) -> bool {
+        [
+            (self.dim, 65_536),
+            (self.vocab, 4_194_304),
+            (self.experts, 65_536),
+            (self.latent, 65_536),
+            (self.heads, 1_024),
+            (self.head_dim, 8_192),
+            (self.dsa_heads, 1_024),
+            (self.dsa_head_dim, 8_192),
+            (self.qk_heads, 1_024),
+            (self.qk_head_dim, 8_192),
+            (self.v_heads, 1_024),
+            (self.hyper, 128),
+        ]
+        .into_iter()
+        .any(|(value, max)| value > max)
+    }
 }
 
 /// One wide-residual connection's pre-activated stream vectors and mixing matrix.
@@ -740,21 +776,6 @@ fn geometry_from_header(weights: &GgufWeights) -> Result<Geometry, EngError> {
         u32_of(header, "nemochonk.hyper_connection.count")?,
         "hyper_connection.count",
     )?;
-    if hyper > 128
-        || heads > 1024
-        || head_dim > 8192
-        || dsa_heads > 1024
-        || dsa_head_dim > 8192
-        || qk_heads > 1024
-        || qk_head_dim > 8192
-        || v_heads > 1024
-        || experts > 65_536
-        || dim > 65_536
-        || vocab > 4_194_304
-        || latent > 65_536
-    {
-        return Err(reject("model geometry exceeds the supported host bounds"));
-    }
     let _rope_theta = finite_positive(
         f32_of(header, "nemochonk.rope.freq_base")?,
         "rope.freq_base",
@@ -765,107 +786,8 @@ fn geometry_from_header(weights: &GgufWeights) -> Result<Geometry, EngError> {
         None => None,
     };
 
-    let ffn_arr = i32_array(
-        weights,
-        header,
-        "nemochonk.feed_forward_length",
-        block_count,
-    )?;
-    let exp_arr = i32_array(
-        weights,
-        header,
-        "nemochonk.expert_feed_forward_length",
-        block_count,
-    )?;
-    let kv_arr = i32_array(
-        weights,
-        header,
-        "nemochonk.attention.head_count_kv",
-        block_count,
-    )?;
-    let mut kv_heads = None;
-    let mut dense_ff = None;
-    let mut expert_ff = None;
-    let mut blocks = Vec::with_capacity(block_count);
-    for index in 0..block_count {
-        let kv = kv_arr[index];
-        let mixer = if kv == 0 {
-            MixerKind::Gdp
-        } else {
-            if kv > 1024 {
-                return Err(reject(format!("block {index} has invalid kv heads {kv}")));
-            }
-            match kv_heads {
-                Some(want) if want != kv => {
-                    return Err(reject(format!(
-                        "block {index} has {kv} kv heads, expected {want}"
-                    )));
-                }
-                None => kv_heads = Some(kv),
-                _ => {}
-            }
-            MixerKind::SparseAttention
-        };
-        let dense = ffn_arr[index];
-        let routed = exp_arr[index];
-        let ffn = if dense > 0 && routed > 0 {
-            return Err(reject(format!(
-                "block {index} carries both dense and routed FFN widths"
-            )));
-        } else if dense > 0 {
-            match dense_ff {
-                Some(want) if want != dense => {
-                    return Err(reject(format!(
-                        "block {index} dense width {dense} differs from {want}"
-                    )));
-                }
-                None => dense_ff = Some(dense),
-                _ => {}
-            }
-            FfnKind::Dense
-        } else if routed > 0 {
-            match expert_ff {
-                Some(want) if want != routed => {
-                    return Err(reject(format!(
-                        "block {index} expert width {routed} differs from {want}"
-                    )));
-                }
-                None => expert_ff = Some(routed),
-                _ => {}
-            }
-            FfnKind::Moe
-        } else {
-            FfnKind::None
-        };
-        blocks.push(BlockPlan { mixer, ffn });
-    }
-    if !blocks.iter().any(|b| b.mixer == MixerKind::SparseAttention) {
-        return Err(reject(
-            "the architecture requires at least one sparse-attention block",
-        ));
-    }
-    if !blocks.iter().any(|b| b.ffn == FfnKind::Dense) {
-        return Err(reject(
-            "the architecture requires at least one dense FFN block",
-        ));
-    }
-    if !blocks.iter().any(|b| b.ffn == FfnKind::Moe) {
-        return Err(reject("the architecture requires at least one MoE block"));
-    }
-    let dense_ff = dense_ff.expect("dense block checked");
-    let expert_ff = expert_ff.expect("MoE block checked");
-    if dense_ff > 262_144 || expert_ff > 262_144 {
-        return Err(reject(
-            "feed-forward width exceeds the supported host bounds",
-        ));
-    }
-    let kv_heads = kv_heads.expect("sparse block checked");
-    if heads % kv_heads != 0 {
-        return Err(reject(
-            "attention.head_count is not divisible by the sparse KV head count",
-        ));
-    }
-    Ok(Geometry {
+    let (blocks, kv_heads, dense_ff, expert_ff) = parse_block_plans(weights, header, block_count)?;
+    let geometry = Geometry {
         dim,
         dense_ff,
         expert_ff,
@@ -891,7 +813,105 @@ fn geometry_from_header(weights: &GgufWeights) -> Result<Geometry, EngError> {
         router_bias_on_logits,
         decay_min,
         blocks,
-    })
+    };
+    if geometry.core_bounds_exceeded() {
+        return Err(reject("model geometry exceeds the supported host bounds"));
+    }
+    if dense_ff > 262_144 || expert_ff > 262_144 {
+        return Err(reject(
+            "feed-forward width exceeds the supported host bounds",
+        ));
+    }
+    if heads % kv_heads != 0 {
+        return Err(reject(
+            "attention.head_count is not divisible by the sparse KV head count",
+        ));
+    }
+    Ok(geometry)
+}
+
+fn parse_block_plans(
+    weights: &GgufWeights,
+    header: &GgufHeader,
+    block_count: usize,
+) -> Result<(Vec<BlockPlan>, usize, usize, usize), EngError> {
+    let ffn_arr = i32_array(
+        weights,
+        header,
+        "nemochonk.feed_forward_length",
+        block_count,
+    )?;
+    let exp_arr = i32_array(
+        weights,
+        header,
+        "nemochonk.expert_feed_forward_length",
+        block_count,
+    )?;
+    let kv_arr = i32_array(
+        weights,
+        header,
+        "nemochonk.attention.head_count_kv",
+        block_count,
+    )?;
+    let (mut kv_heads, mut dense_ff, mut expert_ff) = (None, None, None);
+    let mut blocks = Vec::with_capacity(block_count);
+    for index in 0..block_count {
+        let kv = kv_arr[index];
+        let mixer = if kv == 0 {
+            MixerKind::Gdp
+        } else {
+            if kv > 1024 {
+                return Err(reject(format!("block {index} has invalid kv heads {kv}")));
+            }
+            record_uniform(&mut kv_heads, kv, index, "kv heads")?;
+            MixerKind::SparseAttention
+        };
+        let (dense, routed) = (ffn_arr[index], exp_arr[index]);
+        let ffn = if dense > 0 && routed > 0 {
+            return Err(reject(format!(
+                "block {index} carries both dense and routed FFN widths"
+            )));
+        } else if dense > 0 {
+            record_uniform(&mut dense_ff, dense, index, "dense width")?;
+            FfnKind::Dense
+        } else if routed > 0 {
+            record_uniform(&mut expert_ff, routed, index, "expert width")?;
+            FfnKind::Moe
+        } else {
+            FfnKind::None
+        };
+        blocks.push(BlockPlan { mixer, ffn });
+    }
+    Geometry::validate_block_kinds(&blocks)?;
+    Ok((
+        blocks,
+        kv_heads.expect("sparse block checked"),
+        dense_ff.expect("dense block checked"),
+        expert_ff.expect("MoE block checked"),
+    ))
+}
+
+fn record_uniform(
+    slot: &mut Option<usize>,
+    value: usize,
+    index: usize,
+    what: &str,
+) -> Result<(), EngError> {
+    match *slot {
+        Some(want) if want != value => {
+            let msg = if what == "kv heads" {
+                format!("block {index} has {value} kv heads, expected {want}")
+            } else {
+                format!("block {index} {what} {value} differs from {want}")
+            };
+            Err(reject(msg))
+        }
+        None => {
+            *slot = Some(value);
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn u32_of(header: &GgufHeader, key: &str) -> Result<usize, EngError> {
