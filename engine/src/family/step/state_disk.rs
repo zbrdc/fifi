@@ -841,6 +841,32 @@ struct EligiblePromotionCandidates {
     skipped_by_cost: bool,
 }
 
+fn evict_store_until_room<P: PartialEq + Clone>(
+    store: &mut PrefixStore<Kept, P>,
+    bytes: usize,
+    ram_budget: Option<u64>,
+    admit: fn(usize) -> Result<(), EngError>,
+) -> bool {
+    let need_u64 = bytes as u64;
+    if let Some(limit) = ram_budget {
+        if need_u64 > limit {
+            return false;
+        }
+        while store.snapshots().map(Kept::bytes).sum::<u64>() + need_u64 > limit {
+            if !store.evict_lru_one(None) {
+                return false;
+            }
+        }
+    }
+    // Evict cached RAM entries to free room before giving up on this candidate.
+    while admit(bytes).is_err() {
+        if !store.evict_lru_one(None) {
+            return false;
+        }
+    }
+    true
+}
+
 impl StepDiskTier {
     /// Builds a [`StepDiskTier`] directly from a validated [`StepStateLayout`] and its
     /// [`CheckpointPlan`].
@@ -1511,33 +1537,9 @@ impl StepDiskTier {
             let Ok(bytes) = self.shape.bytes(positions) else {
                 continue;
             };
-            let need_u64 = bytes as u64;
-            if let Some(limit) = ram_budget {
-                if need_u64 > limit {
-                    tried_longer = true;
-                    continue;
-                }
-                while store.snapshots().map(Kept::bytes).sum::<u64>() + need_u64 > limit {
-                    if !store.evict_lru_one(None) {
-                        break;
-                    }
-                }
-                if store.snapshots().map(Kept::bytes).sum::<u64>() + need_u64 > limit {
-                    tried_longer = true;
-                    continue;
-                }
-            }
-            if admit(bytes).is_err() {
-                // Evict cached RAM entries to free room before giving up on this candidate.
-                while admit(bytes).is_err() {
-                    if !store.evict_lru_one(None) {
-                        break;
-                    }
-                }
-                if admit(bytes).is_err() {
-                    tried_longer = true;
-                    continue;
-                }
+            if !evict_store_until_room(store, bytes, ram_budget, admit) {
+                tried_longer = true;
+                continue;
             }
             let shape = self.shape.clone();
             let mut family = StateFamily::<()>::new(&shape, self.longest)
