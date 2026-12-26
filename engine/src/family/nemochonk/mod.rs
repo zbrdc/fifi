@@ -128,120 +128,20 @@ pub fn parse_hybrid_pattern(
             symbols.len()
         )));
     }
-    let sharing = match sharing {
-        Some(raw) => {
-            if raw.len() > sublayer_count.saturating_mul(7).saturating_sub(1) {
-                return Err(EngError::Checkpoint(
-                    "dsa.sharing entries exceed their declared length".into(),
-                ));
-            }
-            let entries: Vec<&str> = raw.split(',').collect();
-            if entries.len() != sublayer_count {
-                return Err(EngError::Checkpoint(format!(
-                    "dsa.sharing has {} entries, expected {sublayer_count}",
-                    entries.len()
-                )));
-            }
-            Some(entries)
-        }
-        None => None,
-    };
-
+    let sharing = parse_sharing_entries(sharing, sublayer_count)?;
+    let sharing_ref = sharing.as_deref();
     let mut blocks: Vec<BlockSpec> = Vec::new();
     let mut latest_full_indexer = None;
     for (sublayer, symbol) in symbols.into_iter().enumerate() {
         match symbol {
-            'M' | '*' => {
-                let mixer = if symbol == 'M' {
-                    MixerKind::Gdp
-                } else {
-                    MixerKind::SparseAttention
-                };
-                let mode = sharing.as_ref().map_or_else(
-                    || {
-                        if mixer == MixerKind::SparseAttention {
-                            "full"
-                        } else {
-                            "off"
-                        }
-                    },
-                    |entries| entries[sublayer],
-                );
-                let dsa = match (mixer, mode) {
-                    (MixerKind::Gdp, "off") => DsaSharing::Off,
-                    (MixerKind::Gdp, _) => {
-                        return Err(EngError::Checkpoint(format!(
-                            "GDP sublayer {sublayer} declares DSA sharing {mode:?}"
-                        )));
-                    }
-                    (MixerKind::SparseAttention, "off") => DsaSharing::Off,
-                    (MixerKind::SparseAttention, "full") => DsaSharing::Full,
-                    (MixerKind::SparseAttention, "shared") => DsaSharing::Shared,
-                    (MixerKind::SparseAttention, _) => {
-                        return Err(EngError::Checkpoint(format!(
-                            "unknown DSA sharing mode {mode:?} at sublayer {sublayer}"
-                        )));
-                    }
-                };
-                let block = blocks.len();
-                let dsa_source = if dsa == DsaSharing::Shared {
-                    Some(latest_full_indexer.ok_or_else(|| {
-                        EngError::Checkpoint(format!(
-                            "shared DSA indexer at sublayer {sublayer} has no preceding full indexer"
-                        ))
-                    })?)
-                } else {
-                    None
-                };
-                if dsa == DsaSharing::Full {
-                    latest_full_indexer = Some(block);
-                }
-                blocks.push(BlockSpec {
-                    block,
-                    mixer_sublayer: sublayer,
-                    ffn_sublayer: None,
-                    mixer_tensor_layer: sublayer,
-                    ffn_tensor_layer: None,
-                    mixer,
-                    ffn: FfnKind::None,
-                    dsa,
-                    dsa_source,
-                });
-            }
-            '-' | 'E' => {
-                if let Some(entries) = sharing.as_ref()
-                    && entries[sublayer] != "off"
-                {
-                    return Err(EngError::Checkpoint(format!(
-                        "non-mixer sublayer {sublayer} declares DSA sharing {:?}",
-                        entries[sublayer]
-                    )));
-                }
-                let block = blocks.last_mut().ok_or_else(|| {
-                    EngError::Checkpoint(format!(
-                        "FFN symbol {symbol:?} at sublayer {sublayer} has no preceding mixer"
-                    ))
-                })?;
-                if block.ffn != FfnKind::None {
-                    return Err(EngError::Checkpoint(format!(
-                        "block {} has more than one FFN sublayer",
-                        block.block
-                    )));
-                }
-                block.ffn = if symbol == '-' {
-                    FfnKind::Dense
-                } else {
-                    FfnKind::Moe
-                };
-                block.ffn_sublayer = Some(sublayer);
-                // Consolidated MegaTron checkpoints keep routed/shared expert
-                // tensors beside the mixer; dense FFN tensors use the `-` row.
-                block.ffn_tensor_layer = Some(if symbol == 'E' {
-                    block.mixer_sublayer
-                } else {
-                    sublayer
-                });
-            }
+            'M' | '*' => push_mixer_block(
+                &mut blocks,
+                &mut latest_full_indexer,
+                sublayer,
+                symbol,
+                sharing_ref,
+            )?,
+            '-' | 'E' => attach_ffn_sublayer(&mut blocks, sublayer, symbol, sharing_ref)?,
             _ => {
                 return Err(EngError::Checkpoint(format!(
                     "unexpected hybrid pattern symbol {symbol:?} at sublayer {sublayer}"
@@ -250,6 +150,133 @@ pub fn parse_hybrid_pattern(
         }
     }
     Ok(blocks)
+}
+
+fn parse_sharing_entries(
+    sharing: Option<&str>,
+    sublayer_count: usize,
+) -> Result<Option<Vec<&str>>, EngError> {
+    let Some(raw) = sharing else {
+        return Ok(None);
+    };
+    if raw.len() > sublayer_count.saturating_mul(7).saturating_sub(1) {
+        return Err(EngError::Checkpoint(
+            "dsa.sharing entries exceed their declared length".into(),
+        ));
+    }
+    let entries: Vec<&str> = raw.split(',').collect();
+    if entries.len() != sublayer_count {
+        return Err(EngError::Checkpoint(format!(
+            "dsa.sharing has {} entries, expected {sublayer_count}",
+            entries.len()
+        )));
+    }
+    Ok(Some(entries))
+}
+
+fn push_mixer_block(
+    blocks: &mut Vec<BlockSpec>,
+    latest_full_indexer: &mut Option<usize>,
+    sublayer: usize,
+    symbol: char,
+    sharing: Option<&[&str]>,
+) -> Result<(), EngError> {
+    let mixer = if symbol == 'M' {
+        MixerKind::Gdp
+    } else {
+        MixerKind::SparseAttention
+    };
+    let mode = sharing.map_or_else(
+        || {
+            if mixer == MixerKind::SparseAttention {
+                "full"
+            } else {
+                "off"
+            }
+        },
+        |entries| entries[sublayer],
+    );
+    let dsa = match (mixer, mode) {
+        (MixerKind::Gdp, "off") | (MixerKind::SparseAttention, "off") => DsaSharing::Off,
+        (MixerKind::Gdp, _) => {
+            return Err(EngError::Checkpoint(format!(
+                "GDP sublayer {sublayer} declares DSA sharing {mode:?}"
+            )));
+        }
+        (MixerKind::SparseAttention, "full") => DsaSharing::Full,
+        (MixerKind::SparseAttention, "shared") => DsaSharing::Shared,
+        (MixerKind::SparseAttention, _) => {
+            return Err(EngError::Checkpoint(format!(
+                "unknown DSA sharing mode {mode:?} at sublayer {sublayer}"
+            )));
+        }
+    };
+    let block = blocks.len();
+    let dsa_source = if dsa == DsaSharing::Shared {
+        Some(latest_full_indexer.ok_or_else(|| {
+            EngError::Checkpoint(format!(
+                "shared DSA indexer at sublayer {sublayer} has no preceding full indexer"
+            ))
+        })?)
+    } else {
+        None
+    };
+    if dsa == DsaSharing::Full {
+        *latest_full_indexer = Some(block);
+    }
+    blocks.push(BlockSpec {
+        block,
+        mixer_sublayer: sublayer,
+        ffn_sublayer: None,
+        mixer_tensor_layer: sublayer,
+        ffn_tensor_layer: None,
+        mixer,
+        ffn: FfnKind::None,
+        dsa,
+        dsa_source,
+    });
+    Ok(())
+}
+
+fn attach_ffn_sublayer(
+    blocks: &mut [BlockSpec],
+    sublayer: usize,
+    symbol: char,
+    sharing: Option<&[&str]>,
+) -> Result<(), EngError> {
+    if let Some(entries) = sharing
+        && entries[sublayer] != "off"
+    {
+        return Err(EngError::Checkpoint(format!(
+            "non-mixer sublayer {sublayer} declares DSA sharing {:?}",
+            entries[sublayer]
+        )));
+    }
+    let block = blocks.last_mut().ok_or_else(|| {
+        EngError::Checkpoint(format!(
+            "FFN symbol {symbol:?} at sublayer {sublayer} has no preceding mixer"
+        ))
+    })?;
+    if block.ffn != FfnKind::None {
+        return Err(EngError::Checkpoint(format!(
+            "block {} has more than one FFN sublayer",
+            block.block
+        )));
+    }
+    block.ffn = if symbol == '-' {
+        FfnKind::Dense
+    } else {
+        FfnKind::Moe
+    };
+    block.ffn_sublayer = Some(sublayer);
+    // Consolidated MegaTron checkpoints keep routed/shared expert tensors beside the mixer; dense
+    // FFN tensors use the `-` row.
+    block.ffn_tensor_layer = Some(if symbol == 'E' {
+        block.mixer_sublayer
+    } else {
+        sublayer
+    });
+    Ok(())
 }
 
 /// Returns the preview's mixer-block descriptor in GGUF block order.
