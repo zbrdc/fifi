@@ -627,104 +627,9 @@ pub(crate) fn start_one(
             describe(&error)
         ))
     })?;
-    // A Raon-1 directory or GGUF without `generation_config.json` reads sampling defaults
-    // from the weights file's header, and the start line names that file directly.
-    let (loaded, defaults_source) = if let Some((file, values)) =
-        header_defaults(config).map_err(|error| {
-            StartupError(format!(
-                "engine {} failed to start: {}",
-                config.id,
-                describe(&error)
-            ))
-        })? {
-        // A GGUF header carries neither extension member, whatever the policy: the record
-        // still names the policy of the process, so every engine's start line and
-        // `/v1/system` row state it alike.
-        (
-            LoadedDefaults {
-                values,
-                from_file: true,
-                file_extensions: file_extensions_enabled(),
-            },
-            file,
-        )
-    } else if config.family == sensenova::FAMILY
-        || config.family == nemochonk::FAMILY
-        || config.family == nemotron_h_moe::FAMILY
-        || crate::family::gguf_select::is_gguf_file(&config.model_dir)
-    {
-        (
-            SamplingDefaults::of_lone_file(),
-            crate::family::gguf_select::directory_of(&config.model_dir)
-                .join("generation_config.json"),
-        )
-    } else {
-        let (loaded, directory) = load_sampling_defaults(config).map_err(|error| {
-            StartupError(format!(
-                "engine {} failed to start: {}",
-                config.id,
-                describe(&error)
-            ))
-        })?;
-        (loaded, directory.join("generation_config.json"))
-    };
-    // Resolve the flag once, before anything consumes it: qualified Flint
-    // GGUF paths (native-cuda Linux, native-metal Apple Silicon) promote
-    // prefix reuse to default-on with fail-closed `FIFI_FLINT_PREFIX_REUSE=0`
-    // rollback, while Flint MLX safetensors stays explicit opt-in (`=1`).
-    let flint_gguf_qualified = config.family == flint::FAMILY
-        && flint_is_gguf_checkpoint(&config.model_dir)
-        && cfg!(any(
-            all(feature = "native-cuda", target_os = "linux"),
-            all(
-                feature = "native-metal",
-                target_os = "macos",
-                target_arch = "aarch64"
-            ),
-        ));
-    let flint_opt_in = if flint_gguf_qualified {
-        flint::prefix_reuse_for_default(true)
-    } else {
-        config.family == flint::FAMILY && flint::prefix_reuse_entry_enabled()
-    };
-    let inkling_prefix_allowed = if config.family == inkling2_mini::FAMILY {
-        inkling2_mini::factory::prefix_reuse_allowed(&config.model_dir, config.context_limit)
-            .map_err(|error| StartupError(format!("engine {}: {}", config.id, describe(&error))))?
-    } else {
-        false
-    };
-    let prefix_reuse = entry_prefix_reuse_with(
-        config,
-        file_prefix_reuse,
-        flint_opt_in,
-        inkling_prefix_allowed,
-    );
-    // One structured note when neither key is set: what was decided, why, and how to roll it
-    // back. A key that is set is the operator's own decision and is not explained here.
-    let prefix_reuse_reason = if file_prefix_reuse.is_none() && config.prefix_reuse.is_none() {
-        let (_, mut reason) =
-            default_prefix_reuse_reason(config, std::env::var_os("Q36_P2P_PREFIX").as_deref());
-        if config.family == flint::FAMILY && !flint_opt_in {
-            reason = "Flint keeps prefix reuse opt-in: set FIFI_FLINT_PREFIX_REUSE=1 to enable it"
-                .to_string();
-        } else if config.family == inkling2_mini::FAMILY && !inkling_prefix_allowed {
-            reason =
-                "the Inkling Metal prefix envelope is not qualified for this model".to_string();
-        }
-        eprintln!(
-            "engine {}: prefix reuse {}: {reason} (set prefix_reuse in the configuration to override)",
-            config.id,
-            if prefix_reuse { "on" } else { "off" }
-        );
-        reason
-    } else {
-        let source = if config.prefix_reuse.is_some() {
-            "this engine's prefix_reuse"
-        } else {
-            "the file's prefix_reuse"
-        };
-        format!("set by the configuration ({source})")
-    };
+    let (loaded, defaults_source) = load_engine_defaults(config)?;
+    let (prefix_reuse, prefix_reuse_reason) =
+        resolve_engine_prefix_reuse(config, file_prefix_reuse)?;
     // The block prefix-match state is process-wide (the env parse) but only
     // matters for engines whose store can cut a rolling Block entry. The
     // engine thread fires this note with the BUILT executor's own
@@ -877,6 +782,115 @@ pub(crate) fn start_one(
         spell_check: spell_check.checker(),
     };
     Ok((engine, entry))
+}
+
+fn load_engine_defaults(
+    config: &crate::server::config::EngineConfig,
+) -> Result<(LoadedDefaults, std::path::PathBuf), StartupError> {
+    // A Raon-1 directory or GGUF without `generation_config.json` reads sampling defaults
+    // from the weights file's header, and the start line names that file directly.
+    if let Some((file, values)) = header_defaults(config).map_err(|error| {
+        StartupError(format!(
+            "engine {} failed to start: {}",
+            config.id,
+            describe(&error)
+        ))
+    })? {
+        // A GGUF header carries neither extension member, whatever the policy: the record
+        // still names the policy of the process, so every engine's start line and
+        // `/v1/system` row state it alike.
+        Ok((
+            LoadedDefaults {
+                values,
+                from_file: true,
+                file_extensions: file_extensions_enabled(),
+            },
+            file,
+        ))
+    } else if config.family == sensenova::FAMILY
+        || config.family == nemochonk::FAMILY
+        || config.family == nemotron_h_moe::FAMILY
+        || crate::family::gguf_select::is_gguf_file(&config.model_dir)
+    {
+        Ok((
+            SamplingDefaults::of_lone_file(),
+            crate::family::gguf_select::directory_of(&config.model_dir)
+                .join("generation_config.json"),
+        ))
+    } else {
+        let (loaded, directory) = load_sampling_defaults(config).map_err(|error| {
+            StartupError(format!(
+                "engine {} failed to start: {}",
+                config.id,
+                describe(&error)
+            ))
+        })?;
+        Ok((loaded, directory.join("generation_config.json")))
+    }
+}
+
+fn resolve_engine_prefix_reuse(
+    config: &crate::server::config::EngineConfig,
+    file_prefix_reuse: Option<bool>,
+) -> Result<(bool, String), StartupError> {
+    // Resolve the flag once, before anything consumes it: qualified Flint
+    // GGUF paths (native-cuda Linux, native-metal Apple Silicon) promote
+    // prefix reuse to default-on with fail-closed `FIFI_FLINT_PREFIX_REUSE=0`
+    // rollback, while Flint MLX safetensors stays explicit opt-in (`=1`).
+    let flint_gguf_qualified = config.family == flint::FAMILY
+        && flint_is_gguf_checkpoint(&config.model_dir)
+        && cfg!(any(
+            all(feature = "native-cuda", target_os = "linux"),
+            all(
+                feature = "native-metal",
+                target_os = "macos",
+                target_arch = "aarch64"
+            ),
+        ));
+    let flint_opt_in = if flint_gguf_qualified {
+        flint::prefix_reuse_for_default(true)
+    } else {
+        config.family == flint::FAMILY && flint::prefix_reuse_entry_enabled()
+    };
+    let inkling_prefix_allowed = if config.family == inkling2_mini::FAMILY {
+        inkling2_mini::factory::prefix_reuse_allowed(&config.model_dir, config.context_limit)
+            .map_err(|error| StartupError(format!("engine {}: {}", config.id, describe(&error))))?
+    } else {
+        false
+    };
+    let prefix_reuse = entry_prefix_reuse_with(
+        config,
+        file_prefix_reuse,
+        flint_opt_in,
+        inkling_prefix_allowed,
+    );
+    // One structured note when neither key is set: what was decided, why, and how to roll it
+    // back. A key that is set is the operator's own decision and is not explained here.
+    let prefix_reuse_reason = if file_prefix_reuse.is_none() && config.prefix_reuse.is_none() {
+        let (_, mut reason) =
+            default_prefix_reuse_reason(config, std::env::var_os("Q36_P2P_PREFIX").as_deref());
+        if config.family == flint::FAMILY && !flint_opt_in {
+            reason = "Flint keeps prefix reuse opt-in: set FIFI_FLINT_PREFIX_REUSE=1 to enable it"
+                .to_string();
+        } else if config.family == inkling2_mini::FAMILY && !inkling_prefix_allowed {
+            reason =
+                "the Inkling Metal prefix envelope is not qualified for this model".to_string();
+        }
+        eprintln!(
+            "engine {}: prefix reuse {}: {reason} (set prefix_reuse in the configuration to override)",
+            config.id,
+            if prefix_reuse { "on" } else { "off" }
+        );
+        reason
+    } else {
+        let source = if config.prefix_reuse.is_some() {
+            "this engine's prefix_reuse"
+        } else {
+            "the file's prefix_reuse"
+        };
+        format!("set by the configuration ({source})")
+    };
+    Ok((prefix_reuse, prefix_reuse_reason))
 }
 
 /// The start line of one engine: the effective sampling defaults, the file they came from,
