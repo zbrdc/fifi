@@ -848,3 +848,299 @@ fn nemochonk_serial_disk_tier_restarts_with_parity_and_isolates_tenants() {
     );
     assert_eq!(reopened.step_mut().logits(next_tok).unwrap(), expected);
 }
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+mod cuda_compact_decode_tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::{
+        Tensor, connection, f32_tensor, kv_bool, kv_f32, kv_i32s, kv_str, kv_u32, matrix,
+        mxfp4_stack, norm, values, vector, write_model_with_metadata,
+    };
+    use crate::family::{
+        nemochonk::{
+            step::ServeStep,
+            weights::{LIMITS, Weights},
+        },
+        sampler::{Sampler, SamplingParams},
+        scoring::{assert_token_scores_close, score_row},
+        session::{TokenStepper, sample_logits},
+    };
+    use crate::tokenizer::lazy_grammar::{
+        ConstraintError, ConstraintMatcher, LazyGrammarConfig, LazyGrammarController, LogitBitmask,
+    };
+    use crate::weights::{GgufType, GgufWeights, encode_q8_0};
+
+    fn q8_matrix(name: &str, rows: usize, cols: usize, seed: u64, scale: f32) -> Tensor {
+        assert_eq!(cols % 32, 0, "{name}");
+        let data = encode_q8_0(&values(seed, rows * cols, scale, 0.0)).expect("encode_q8_0");
+        Tensor {
+            name: name.into(),
+            dims: vec![cols as u64, rows as u64],
+            ty: GgufType::Q80,
+            data,
+        }
+    }
+
+    fn cuda_metadata() -> Vec<(String, Vec<u8>)> {
+        let mut metadata = Vec::new();
+        kv_str(&mut metadata, "general.architecture", "nemochonk");
+        kv_u32(&mut metadata, "nemochonk.block_count", 2);
+        kv_u32(&mut metadata, "nemochonk.context_length", 8);
+        kv_u32(&mut metadata, "nemochonk.embedding_length", 32);
+        kv_u32(&mut metadata, "nemochonk.vocab_size", 32);
+        kv_u32(&mut metadata, "nemochonk.attention.head_count", 4);
+        kv_u32(&mut metadata, "nemochonk.attention.key_length", 8);
+        kv_u32(&mut metadata, "nemochonk.attention.value_length", 8);
+        kv_f32(
+            &mut metadata,
+            "nemochonk.attention.layer_norm_rms_epsilon",
+            1e-5,
+        );
+        kv_f32(
+            &mut metadata,
+            "nemochonk.attention.layer_norm_epsilon",
+            1e-6,
+        );
+        kv_u32(&mut metadata, "nemochonk.attention.indexer.head_count", 2);
+        kv_u32(&mut metadata, "nemochonk.attention.indexer.key_length", 8);
+        kv_u32(&mut metadata, "nemochonk.attention.indexer.top_k", 2);
+        kv_u32(&mut metadata, "nemochonk.expert_count", 4);
+        kv_u32(&mut metadata, "nemochonk.expert_used_count", 2);
+        kv_u32(&mut metadata, "nemochonk.expert_shared_count", 1);
+        kv_f32(&mut metadata, "nemochonk.expert_weights_scale", 2.0);
+        kv_bool(&mut metadata, "nemochonk.expert_weights_norm", true);
+        kv_u32(&mut metadata, "nemochonk.expert_gating_func", 2);
+        kv_str(&mut metadata, "nemochonk.router_bias_space", "score");
+        kv_u32(&mut metadata, "nemochonk.moe_latent_size", 32);
+        kv_u32(&mut metadata, "nemochonk.ssm.group_count", 2);
+        kv_u32(&mut metadata, "nemochonk.ssm.state_size", 16);
+        kv_u32(&mut metadata, "nemochonk.ssm.time_step_rank", 2);
+        kv_u32(&mut metadata, "nemochonk.ssm.inner_size", 16);
+        kv_u32(&mut metadata, "nemochonk.ssm.conv_kernel", 4);
+        kv_u32(&mut metadata, "nemochonk.hyper_connection.count", 3);
+        kv_f32(&mut metadata, "nemochonk.rope.freq_base", 10_000.0);
+        kv_i32s(&mut metadata, "nemochonk.feed_forward_length", &[0, 32]);
+        kv_i32s(
+            &mut metadata,
+            "nemochonk.expert_feed_forward_length",
+            &[32, 0],
+        );
+        kv_i32s(&mut metadata, "nemochonk.attention.head_count_kv", &[1, 0]);
+        metadata
+    }
+
+    fn cuda_tensors() -> Vec<Tensor> {
+        let mut tensors = vec![
+            q8_matrix("token_embd.weight", 32, 32, 1, 0.2),
+            q8_matrix("output.weight", 32, 32, 2, 0.2),
+            norm("output_norm.weight", 32, 3),
+            f32_tensor("hc_head_read.weight", &[3], &[0.5, 0.3, 0.2]),
+        ];
+        // Block 0: sparse MQA + DSA indexer + latent MoE.
+        tensors.push(norm("blk.0.attn_norm.weight", 32, 4));
+        connection(&mut tensors, "blk.0", 8);
+        tensors.push(q8_matrix("blk.0.attn_q.weight", 32, 32, 5, 0.08));
+        tensors.push(q8_matrix("blk.0.attn_k.weight", 8, 32, 6, 0.08));
+        tensors.push(q8_matrix("blk.0.attn_v.weight", 8, 32, 7, 0.08));
+        tensors.push(q8_matrix("blk.0.attn_output.weight", 32, 32, 8, 0.08));
+        tensors.push(q8_matrix("blk.0.indexer.attn_k.weight", 8, 32, 9, 0.08));
+        tensors.push(q8_matrix("blk.0.indexer.attn_q_b.weight", 16, 32, 10, 0.08));
+        tensors.push(q8_matrix("blk.0.indexer.proj.weight", 2, 32, 11, 0.08));
+        tensors.push(norm("blk.0.indexer.q_norm.weight", 16, 12));
+        tensors.push(vector("blk.0.indexer.q_norm.bias", 16, 13, 0.02, 0.0));
+        tensors.push(norm("blk.0.indexer.k_norm.weight", 8, 14));
+        tensors.push(vector("blk.0.indexer.k_norm.bias", 8, 15, 0.02, 0.0));
+        tensors.push(norm("blk.0.ffn_norm.weight", 32, 16));
+        tensors.push(norm("blk.0.ffn_pre_exp_norm.weight", 32, 17));
+        tensors.push(f32_tensor(
+            "blk.0.hc_moe_read.weight",
+            &[3],
+            &[0.35, 0.35, 0.3],
+        ));
+        tensors.push(matrix("blk.0.ffn_gate_inp.weight", 4, 32, 18, 0.08));
+        tensors.push(vector("blk.0.exp_probs_b.bias", 4, 19, 0.02, 0.0));
+        tensors.push(q8_matrix("blk.0.ffn_latent_down.weight", 32, 32, 20, 0.05));
+        tensors.push(q8_matrix("blk.0.ffn_latent_up.weight", 32, 32, 21, 0.05));
+        tensors.push(norm("blk.0.ffn_routed_norm.weight", 32, 22));
+        tensors.push(q8_matrix("blk.0.ffn_up_shexp.weight", 32, 32, 23, 0.05));
+        tensors.push(q8_matrix("blk.0.ffn_down_shexp.weight", 32, 32, 24, 0.05));
+        tensors.push(mxfp4_stack(
+            "blk.0.ffn_up_exps.weight",
+            4,
+            32,
+            32,
+            |expert, _row, col| match expert {
+                1 => 2,
+                2 => 9,
+                3 => u8::from(col % 2 == 0),
+                _ => u8::from(col % 3 == 0),
+            },
+        ));
+        tensors.push(mxfp4_stack(
+            "blk.0.ffn_down_exps.weight",
+            4,
+            32,
+            32,
+            |expert, row, col| {
+                if (expert + row + col) % 5 == 0 {
+                    2
+                } else if expert == 0 && row == 0 {
+                    0
+                } else {
+                    1
+                }
+            },
+        ));
+        // Block 1: GDP + dense clamped-relu2 FFN.
+        tensors.push(norm("blk.1.attn_norm.weight", 32, 25));
+        connection(&mut tensors, "blk.1", 8);
+        tensors.push(q8_matrix("blk.1.attn_q.weight", 32, 32, 26, 0.06));
+        tensors.push(q8_matrix("blk.1.attn_k.weight", 96, 32, 27, 0.06));
+        tensors.push(q8_matrix("blk.1.attn_v.weight", 96, 32, 28, 0.06));
+        tensors.push(q8_matrix("blk.1.attn_output.weight", 32, 32, 29, 0.06));
+        tensors.push(q8_matrix("blk.1.attn_gate.weight", 32, 32, 30, 0.06));
+        tensors.push(q8_matrix("blk.1.ssm_alpha.weight", 2, 32, 31, 0.05));
+        tensors.push(q8_matrix("blk.1.ssm_beta.weight", 6, 32, 32, 0.05));
+        tensors.push(f32_tensor("blk.1.ssm_a.weight", &[2], &[-0.6, -0.8]));
+        tensors.push(f32_tensor("blk.1.ssm_dt.bias", &[2], &[0.1, -0.1]));
+        tensors.push(norm("blk.1.ssm_norm.weight", 32, 33));
+        tensors.push(f32_tensor(
+            "blk.1.ssm_conv1d.weight",
+            &[4, 224],
+            &values(34, 4 * 224, 0.03, 0.0),
+        ));
+        tensors.push(norm("blk.1.ffn_norm.weight", 32, 35));
+        tensors.push(q8_matrix("blk.1.ffn_up.weight", 32, 32, 36, 0.05));
+        tensors.push(q8_matrix("blk.1.ffn_down.weight", 32, 32, 37, 0.05));
+        tensors
+    }
+
+    struct SingleTokenMatcher {
+        allowed: u32,
+        accepted: Arc<AtomicUsize>,
+    }
+
+    impl ConstraintMatcher for SingleTokenMatcher {
+        fn fill_bitmask(&mut self, mask: &mut LogitBitmask) -> Result<(), ConstraintError> {
+            mask.set(self.allowed, true);
+            Ok(())
+        }
+        fn accept_token(&mut self, id: u32) -> Result<bool, ConstraintError> {
+            assert_eq!(id, self.allowed);
+            self.accepted.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        }
+        fn checkpoint(&mut self) -> Result<(), ConstraintError> {
+            Ok(())
+        }
+        fn rollback(&mut self, _: usize) -> Result<(), ConstraintError> {
+            Ok(())
+        }
+        fn reset(&mut self) {}
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device; run with --ignored --test-threads=1"]
+    fn nemochonk_cuda_compact_row_and_next_token_parity() {
+        if !crate::kernels::cuda::device_present("nemochonk_cuda_compact_row_and_next_token_parity")
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-nemochonk-cuda.gguf");
+        write_model_with_metadata(&path, &cuda_metadata(), &cuda_tensors());
+        let gguf = Arc::new(GgufWeights::open_any_type(&path, LIMITS, None).expect("open gguf"));
+        let weights = Weights::open(gguf).expect("weights");
+        let mut step = ServeStep::open(weights, true, 8).expect("open ServeStep::Cuda");
+        assert!(step.supports_compact_scoring());
+
+        // Reference full logits row after one prefix token.
+        step.reset().unwrap();
+        step.feed(1).unwrap();
+        let ref_logits = step.logits(3).unwrap();
+
+        // Full-vocab and narrowed compact_row parity.
+        for (sv, selected) in [(32usize, 5u32), (16usize, 3u32)] {
+            step.reset().unwrap();
+            step.feed(1).unwrap();
+            let row = step
+                .compact_row(3, selected, sv)
+                .unwrap()
+                .expect("compact row");
+            let got = row.into_token_score(0, selected, 5).unwrap();
+            let want = score_row(0, &ref_logits, sv, selected, 5).unwrap();
+            assert_token_scores_close(&[got], &[want]);
+        }
+
+        // Out-of-range input token fails before advancing cursor.
+        step.reset().unwrap();
+        step.feed(1).unwrap();
+        assert!(step.compact_row(32, 0, 32).is_err());
+        assert_eq!(step.fed(), 1);
+
+        // Device greedy matches host sample_logits for full and narrowed sampler_vocab.
+        let mut full_greedy = 0u32;
+        for sv in [32usize, 16usize] {
+            step.reset().unwrap();
+            step.feed(1).unwrap();
+            let mut s_dev = Sampler::greedy();
+            s_dev.sample(&ref_logits[..sv]).unwrap();
+            assert!(s_dev.first_top2_margin().is_some());
+            assert!(s_dev.can_take_device_greedy_vocab(sv, 32));
+            let got = step.next_token(3, &mut s_dev, sv).unwrap();
+            let mut s_ref = Sampler::greedy();
+            let want = sample_logits("nemochonk_ref", &ref_logits, &mut s_ref, sv).unwrap();
+            assert_eq!(got, want, "greedy sv={sv}");
+            if sv == 32 {
+                full_greedy = got;
+            }
+        }
+
+        // Unmasked shortlist draw returns an in-range token and advances cursor.
+        step.reset().unwrap();
+        step.feed(1).unwrap();
+        let params = SamplingParams::new(0.8, 0.9, 8).unwrap();
+        let mut s_short = Sampler::new(params, 42);
+        assert!(s_short.can_take_device_shortlist(8));
+        let picked = step.next_token(3, &mut s_short, 32).unwrap();
+        assert!(picked < 32);
+        assert_eq!(step.fed(), 2);
+
+        // Grammar-masked draw forces a non-argmax token and observes acceptance exactly once.
+        let allowed = (full_greedy + 1) % 31;
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let mut s_masked = Sampler::greedy().with_lazy_grammar(LazyGrammarController::new(
+            LazyGrammarConfig::new(32, 31, vec![]),
+            Box::new(SingleTokenMatcher {
+                allowed,
+                accepted: accepted.clone(),
+            }) as Box<dyn ConstraintMatcher>,
+        ));
+        let mut warm = [0.0_f32; 32];
+        warm[allowed as usize] = 10.0;
+        s_masked.sample(&warm).expect("latch grammar margin");
+        let before = accepted.load(Ordering::SeqCst);
+        step.reset().unwrap();
+        step.feed(1).unwrap();
+        let masked_pick = step.next_token(3, &mut s_masked, 32).unwrap();
+        assert_eq!(masked_pick, allowed);
+        assert_eq!(accepted.load(Ordering::SeqCst), before + 1);
+
+        // Host fallback paths (sampler_vocab == 0 rejects empty logits; wants_logprobs stays host).
+        step.reset().unwrap();
+        step.feed(1).unwrap();
+        let mut s_fb = Sampler::greedy();
+        assert!(step.next_token(3, &mut s_fb, 0).is_err());
+        let mut s_ref = Sampler::greedy();
+        assert!(sample_logits("nemochonk_ref", &ref_logits, &mut s_ref, 0).is_err());
+        step.reset().unwrap();
+        step.feed(1).unwrap();
+        let mut s_lp = Sampler::greedy().with_logprobs(Some(3)).unwrap();
+        let lp = step.next_token(3, &mut s_lp, 32).unwrap();
+        assert_eq!(lp, full_greedy);
+    }
+}
