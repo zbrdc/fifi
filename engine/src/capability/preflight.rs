@@ -285,96 +285,178 @@ fn evaluate(
     }
 
     let family = identify_family(inspection, candidate, &mut checks);
-    let family_name = family.as_deref();
-    if family_name == Some(crate::family::qwen::sensenova::FAMILY) {
-        // The general inventory above read every .gguf file in the directory; this family pins
-        // the one it serves (sensenova_checks below), so a sibling file's unreadable header must
-        // not fail a check whose serve path selects first and starts.
-        checks.retain(|check| check.name != "gguf header");
-        sensenova_checks(model_dir, tokenizer_dir, candidate, &mut checks);
-        return shallow_preflight(model_dir, tokenizer_dir, inspection, family, checks);
-    }
-    if family_name == Some(crate::family::nemochonk::FAMILY) {
-        checks.retain(|check| check.name != "gguf header");
-        nemochonk_checks(model_dir, tokenizer_dir, candidate, &mut checks);
-        return shallow_preflight(model_dir, tokenizer_dir, inspection, family, checks);
-    }
-    if family_name == Some(crate::family::raon::raon1::serve::FAMILY) && !facts.backends.cuda {
-        checks.push(Check::new(
-            "backend",
-            CheckStatus::Fail,
-            "this family serves on CUDA only and this build has no CUDA backend".to_string(),
-        ));
-    }
-    if family_name == Some(crate::family::gemma::gemma4::FAMILY)
-        && let Err(error) =
-            crate::family::gemma::gemma4::serve::check_backend(model_dir, &facts.backends)
-    {
-        checks.push(Check::new("backend", CheckStatus::Fail, error.describe()));
-        return shallow_preflight(model_dir, tokenizer_dir, inspection, family, checks);
-    }
-    if family_name == Some(crate::family::inkling::inkling2::FAMILY) {
-        return inkling2_preflight(model_dir, tokenizer_dir, candidate, checks);
-    }
-    // A GGUF directory with no tokenizer files starts from the vocabulary in the weights.
-    gguf_tokenizer_check(inspection, &mut checks);
-    if family_name == Some(crate::family::gemma::gemma4::FAMILY) {
-        checks.push(
-            match crate::family::gemma::gemma4::serve::check_checkpoint(model_dir) {
-                Ok(()) => Check::new(
-                    "Bolt checkpoint",
-                    CheckStatus::Pass,
-                    "header and tensor inventory match the Bolt geometry; memory admission runs at load"
+    let kind = family.as_deref().map_or(
+        crate::server::family_registry::PreflightKind::Shallow,
+        crate::server::family_registry::preflight_kind,
+    );
+    let ctx = PreflightCtx {
+        model_dir,
+        tokenizer_dir,
+        inspection,
+        family,
+        candidate,
+        facts,
+        q36_options,
+    };
+    dispatch_family_preflight(kind, ctx, checks)
+}
+
+struct PreflightCtx<'a> {
+    model_dir: &'a Path,
+    tokenizer_dir: &'a Path,
+    inspection: &'a ModelInspection,
+    family: Option<String>,
+    candidate: &'a Candidate,
+    facts: &'a HardwareFacts,
+    q36_options: Option<&'a Q36Options>,
+}
+
+fn dispatch_family_preflight(
+    kind: crate::server::family_registry::PreflightKind,
+    ctx: PreflightCtx<'_>,
+    mut checks: Vec<Check>,
+) -> PreflightReport {
+    use crate::server::family_registry::PreflightKind;
+    match kind {
+        PreflightKind::SenseNova => {
+            // The general inventory above read every .gguf file in the directory; this family
+            // pins the one it serves (sensenova_checks below), so a sibling file's unreadable
+            // header must not fail a check whose serve path selects first and starts.
+            checks.retain(|check| check.name != "gguf header");
+            sensenova_checks(ctx.model_dir, ctx.tokenizer_dir, ctx.candidate, &mut checks);
+            shallow_preflight(
+                ctx.model_dir,
+                ctx.tokenizer_dir,
+                ctx.inspection,
+                ctx.family,
+                checks,
+            )
+        }
+        PreflightKind::NemoChonk => {
+            checks.retain(|check| check.name != "gguf header");
+            nemochonk_checks(ctx.model_dir, ctx.tokenizer_dir, ctx.candidate, &mut checks);
+            shallow_preflight(
+                ctx.model_dir,
+                ctx.tokenizer_dir,
+                ctx.inspection,
+                ctx.family,
+                checks,
+            )
+        }
+        PreflightKind::Inkling2 => {
+            inkling2_preflight(ctx.model_dir, ctx.tokenizer_dir, ctx.candidate, checks)
+        }
+        PreflightKind::Gemma4 => {
+            if let Err(error) = crate::family::gemma::gemma4::serve::check_backend(
+                ctx.model_dir,
+                &ctx.facts.backends,
+            ) {
+                checks.push(Check::new("backend", CheckStatus::Fail, error.describe()));
+                return shallow_preflight(
+                    ctx.model_dir,
+                    ctx.tokenizer_dir,
+                    ctx.inspection,
+                    ctx.family,
+                    checks,
+                );
+            }
+            // A GGUF directory with no tokenizer files starts from the vocabulary in the weights.
+            gguf_tokenizer_check(ctx.inspection, &mut checks);
+            checks.push(
+                match crate::family::gemma::gemma4::serve::check_checkpoint(ctx.model_dir) {
+                    Ok(()) => Check::new(
+                        "Bolt checkpoint",
+                        CheckStatus::Pass,
+                        "header and tensor inventory match the Bolt geometry; memory admission runs at load"
+                            .to_string(),
+                    ),
+                    Err(error) => {
+                        Check::new("Bolt checkpoint", CheckStatus::Fail, error.describe())
+                    }
+                },
+            );
+            shallow_preflight(
+                ctx.model_dir,
+                ctx.tokenizer_dir,
+                ctx.inspection,
+                ctx.family,
+                checks,
+            )
+        }
+        PreflightKind::Raon1CudaOnly => {
+            if !ctx.facts.backends.cuda {
+                checks.push(Check::new(
+                    "backend",
+                    CheckStatus::Fail,
+                    "this family serves on CUDA only and this build has no CUDA backend"
                         .to_string(),
-                ),
-                Err(error) => Check::new("Bolt checkpoint", CheckStatus::Fail, error.describe()),
-            },
-        );
-        return shallow_preflight(model_dir, tokenizer_dir, inspection, family, checks);
+                ));
+            }
+            gguf_tokenizer_check(ctx.inspection, &mut checks);
+            shallow_preflight(
+                ctx.model_dir,
+                ctx.tokenizer_dir,
+                ctx.inspection,
+                ctx.family,
+                checks,
+            )
+        }
+        PreflightKind::Qwen36 => {
+            gguf_tokenizer_check(ctx.inspection, &mut checks);
+            let backend = if ctx.facts.backends.mlx {
+                Some(Q36Backend::Mlx)
+            } else {
+                ctx.facts.backends.cuda.then_some(Q36Backend::Cuda)
+            };
+            q36_preflight(
+                ctx.model_dir,
+                ctx.tokenizer_dir,
+                ctx.inspection,
+                Q36Inputs {
+                    candidate: ctx.candidate,
+                    configured: ctx.q36_options,
+                },
+                ctx.facts,
+                backend,
+                checks,
+            )
+        }
+        PreflightKind::FlashNext => {
+            gguf_tokenizer_check(ctx.inspection, &mut checks);
+            rows_or_shallow(
+                ctx.model_dir,
+                ctx.tokenizer_dir,
+                ctx.inspection,
+                ctx.family,
+                ctx.candidate,
+                ctx.facts,
+                checks,
+                crate::family::qwen::flash_next::preflight_rows_entry(),
+            )
+        }
+        PreflightKind::Flint => {
+            gguf_tokenizer_check(ctx.inspection, &mut checks);
+            flint_preflight(
+                ctx.model_dir,
+                ctx.tokenizer_dir,
+                ctx.inspection,
+                ctx.candidate,
+                ctx.facts,
+                flint_cuda_backend(),
+                checks,
+            )
+        }
+        PreflightKind::Shallow => {
+            gguf_tokenizer_check(ctx.inspection, &mut checks);
+            shallow_preflight(
+                ctx.model_dir,
+                ctx.tokenizer_dir,
+                ctx.inspection,
+                ctx.family,
+                checks,
+            )
+        }
     }
-    if family_name == Some(crate::family::qwen::qwen36::factory::FAMILY) {
-        let backend = if facts.backends.mlx {
-            Some(Q36Backend::Mlx)
-        } else {
-            facts.backends.cuda.then_some(Q36Backend::Cuda)
-        };
-        return q36_preflight(
-            model_dir,
-            tokenizer_dir,
-            inspection,
-            Q36Inputs {
-                candidate,
-                configured: q36_options,
-            },
-            facts,
-            backend,
-            checks,
-        );
-    }
-    if family_name == Some(crate::family::qwen::flash_next::factory::FAMILY) {
-        return rows_or_shallow(
-            model_dir,
-            tokenizer_dir,
-            inspection,
-            family,
-            candidate,
-            facts,
-            checks,
-            crate::family::qwen::flash_next::preflight_rows_entry(),
-        );
-    }
-    if family_name == Some(crate::family::flint::FAMILY) {
-        return flint_preflight(
-            model_dir,
-            tokenizer_dir,
-            inspection,
-            candidate,
-            facts,
-            flint_cuda_backend(),
-            checks,
-        );
-    }
-    shallow_preflight(model_dir, tokenizer_dir, inspection, family, checks)
 }
 
 fn inkling2_gguf_preflight(

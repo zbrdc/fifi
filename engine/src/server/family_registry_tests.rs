@@ -353,6 +353,41 @@ fn family_metadata_matches_all_server_and_protocol_tables() {
         family_registry::kv_cache_slot("unknown"),
         family_registry::KvCacheSlot::None
     );
+
+    let preflight_kinds: Vec<(&str, family_registry::PreflightKind)> =
+        family_registry::FAMILY_METADATA
+            .iter()
+            .map(|e| (e.name, e.preflight))
+            .collect();
+    assert_eq!(
+        preflight_kinds,
+        vec![
+            ("fake", family_registry::PreflightKind::Shallow),
+            (
+                "qwen3_8_flash_next",
+                family_registry::PreflightKind::FlashNext
+            ),
+            ("qwen3_6_35b_a3b", family_registry::PreflightKind::Qwen36),
+            ("qwen3_8_27b_dense", family_registry::PreflightKind::Shallow),
+            ("qwen", family_registry::PreflightKind::Shallow),
+            ("flint", family_registry::PreflightKind::Flint),
+            ("nemotron35", family_registry::PreflightKind::Shallow),
+            ("gemma4", family_registry::PreflightKind::Gemma4),
+            ("inkling2_mini", family_registry::PreflightKind::Shallow),
+            ("sensenova", family_registry::PreflightKind::SenseNova),
+            ("raon1", family_registry::PreflightKind::Raon1CudaOnly),
+            ("inkling2_loop", family_registry::PreflightKind::Inkling2),
+            ("mellum2_1", family_registry::PreflightKind::Shallow),
+            ("minicpm5", family_registry::PreflightKind::Shallow),
+            ("muse_glimmer", family_registry::PreflightKind::Shallow),
+            ("nemochonk", family_registry::PreflightKind::NemoChonk),
+            ("nemotron_h_moe", family_registry::PreflightKind::Shallow),
+        ]
+    );
+    assert_eq!(
+        family_registry::preflight_kind("unknown"),
+        family_registry::PreflightKind::Shallow
+    );
 }
 
 /// Every concrete family in `FAMILY_METADATA` (excluding the `qwen` alias resolved prior to

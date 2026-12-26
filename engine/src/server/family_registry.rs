@@ -36,11 +36,26 @@ pub(crate) enum KvCacheSlot {
     Gemma4,
 }
 
+/// Declarative preflight route selected by `capability::preflight::evaluate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreflightKind {
+    Shallow,
+    SenseNova,
+    NemoChonk,
+    Raon1CudaOnly,
+    Gemma4,
+    Inkling2,
+    Qwen36,
+    FlashNext,
+    Flint,
+}
+
 /// Declarative per-family registration metadata shared by config validation, runtime
-/// launch detection, and engine-starter policy.
+/// launch detection, engine-starter policy, and preflight dispatch.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FamilyMeta {
     pub(crate) name: &'static str,
+    pub(crate) preflight: PreflightKind,
     /// Builds a Metal-resident executor on a `native-mlx` build (auto-budget one-model rule).
     #[cfg_attr(
         not(any(
@@ -75,6 +90,7 @@ pub(crate) struct FamilyMeta {
 pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     FamilyMeta {
         name: super::fake::FAMILY,
+        preflight: PreflightKind::Shallow,
         metal_resident_on_mlx: false,
         holds_memory_until_restart: false,
         gguf_architecture: None,
@@ -87,6 +103,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     },
     FamilyMeta {
         name: flash_next::factory::FAMILY,
+        preflight: PreflightKind::FlashNext,
         metal_resident_on_mlx: true,
         holds_memory_until_restart: true,
         gguf_architecture: None,
@@ -99,6 +116,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     },
     FamilyMeta {
         name: qwen36::factory::FAMILY,
+        preflight: PreflightKind::Qwen36,
         metal_resident_on_mlx: true,
         holds_memory_until_restart: true,
         gguf_architecture: Some("qwen35moe"),
@@ -111,6 +129,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     },
     FamilyMeta {
         name: qwen36::factory::DENSE_FAMILY,
+        preflight: PreflightKind::Shallow,
         metal_resident_on_mlx: true,
         holds_memory_until_restart: true,
         gguf_architecture: None,
@@ -123,6 +142,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     },
     FamilyMeta {
         name: QWEN_FAMILY,
+        preflight: PreflightKind::Shallow,
         metal_resident_on_mlx: false,
         holds_memory_until_restart: false,
         gguf_architecture: None,
@@ -135,6 +155,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     },
     FamilyMeta {
         name: flint::FAMILY,
+        preflight: PreflightKind::Flint,
         metal_resident_on_mlx: true,
         holds_memory_until_restart: false,
         gguf_architecture: Some("flint"),
@@ -147,6 +168,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     },
     FamilyMeta {
         name: nemotron35::factory::FAMILY,
+        preflight: PreflightKind::Shallow,
         metal_resident_on_mlx: false,
         holds_memory_until_restart: false,
         gguf_architecture: None,
@@ -159,6 +181,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     },
     FamilyMeta {
         name: gemma4::FAMILY,
+        preflight: PreflightKind::Gemma4,
         metal_resident_on_mlx: false,
         holds_memory_until_restart: false,
         gguf_architecture: Some("gemma4"),
@@ -171,6 +194,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     },
     FamilyMeta {
         name: inkling2_mini::FAMILY,
+        preflight: PreflightKind::Shallow,
         metal_resident_on_mlx: true,
         holds_memory_until_restart: false,
         gguf_architecture: None,
@@ -183,6 +207,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     },
     FamilyMeta {
         name: sensenova::FAMILY,
+        preflight: PreflightKind::SenseNova,
         metal_resident_on_mlx: false,
         holds_memory_until_restart: false,
         gguf_architecture: None,
@@ -195,6 +220,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     },
     FamilyMeta {
         name: raon1::serve::FAMILY,
+        preflight: PreflightKind::Raon1CudaOnly,
         metal_resident_on_mlx: false,
         holds_memory_until_restart: false,
         gguf_architecture: Some("raon1"),
@@ -207,6 +233,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     },
     FamilyMeta {
         name: inkling2::FAMILY,
+        preflight: PreflightKind::Inkling2,
         metal_resident_on_mlx: false,
         holds_memory_until_restart: false,
         gguf_architecture: None,
@@ -219,6 +246,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     },
     FamilyMeta {
         name: mellum::FAMILY,
+        preflight: PreflightKind::Shallow,
         metal_resident_on_mlx: false,
         holds_memory_until_restart: false,
         gguf_architecture: None,
@@ -231,6 +259,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     },
     FamilyMeta {
         name: minicpm5::serve::FAMILY,
+        preflight: PreflightKind::Shallow,
         metal_resident_on_mlx: false,
         holds_memory_until_restart: false,
         gguf_architecture: Some(minicpm5::ARCHITECTURE),
@@ -243,6 +272,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     },
     FamilyMeta {
         name: muse_glimmer::FAMILY,
+        preflight: PreflightKind::Shallow,
         metal_resident_on_mlx: false,
         holds_memory_until_restart: false,
         gguf_architecture: Some(muse_glimmer::ARCH),
@@ -255,6 +285,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     },
     FamilyMeta {
         name: nemochonk::FAMILY,
+        preflight: PreflightKind::NemoChonk,
         metal_resident_on_mlx: false,
         holds_memory_until_restart: false,
         gguf_architecture: Some(nemochonk::ARCHITECTURE),
@@ -267,6 +298,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     },
     FamilyMeta {
         name: nemotron_h_moe::FAMILY,
+        preflight: PreflightKind::Shallow,
         metal_resident_on_mlx: false,
         holds_memory_until_restart: false,
         gguf_architecture: Some(nemotron_h_moe::ARCH),
@@ -338,6 +370,10 @@ pub(crate) fn supported_runtime_kv_dtypes(family: &str) -> &'static [&'static st
 
 pub(crate) fn kv_cache_slot(family: &str) -> KvCacheSlot {
     find(family).map_or(KvCacheSlot::None, |entry| entry.kv_cache_slot)
+}
+
+pub(crate) fn preflight_kind(family: &str) -> PreflightKind {
+    find(family).map_or(PreflightKind::Shallow, |entry| entry.preflight)
 }
 
 pub(crate) fn runtime_launch_families() -> Vec<(&'static str, bool, &'static [&'static str])> {
