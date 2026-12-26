@@ -213,20 +213,10 @@ impl Frame {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn plan_attn_prep(
-    shared: &Shared,
+fn validate_attn_prep_geometry(
     s: AttnPrepShape,
     rope: RopeParams,
-    proj: DeviceRange<'_>,
-    q_norm: Option<DeviceRange<'_>>,
-    k_norm: Option<DeviceRange<'_>>,
-    inv_freq: Option<DeviceRange<'_>>,
-    k_cache: DeviceRange<'_>,
-    v_cache: DeviceRange<'_>,
-    q: DeviceRange<'_>,
-    pos_source: PosSource<'_>,
-) -> Result<PrepPlan, EngError> {
+) -> Result<(u32, usize), EngError> {
     if !matches!(s.head_dim, 64 | 128 | 256) {
         return Err(EngError::BadRequest(format!(
             "Metal attn_prep requires head_dim in {{64, 128, 256}}, got {}",
@@ -257,6 +247,11 @@ fn plan_attn_prep(
             r
         }
     };
+    let row_w = validate_rope_and_row_width(s, rope)?;
+    Ok((ring, row_w))
+}
+
+fn validate_rope_and_row_width(s: AttnPrepShape, rope: RopeParams) -> Result<usize, EngError> {
     if !rope.eps.is_finite()
         || rope.eps <= 0.0
         || !rope.rope_base.is_finite()
@@ -282,6 +277,68 @@ fn plan_attn_prep(
             s.ld
         )));
     }
+    Ok(row_w)
+}
+
+fn require_optional_range<'a>(
+    shared: &Shared,
+    label: &str,
+    opt: Option<DeviceRange<'a>>,
+    bytes: usize,
+    fallback: DeviceRange<'a>,
+    flag: u32,
+    flags: &mut u32,
+) -> Result<DeviceRange<'a>, EngError> {
+    let Some(range) = opt else {
+        return Ok(fallback);
+    };
+    require_range(shared, label, &range, bytes, RANGE_ALIGN)?;
+    *flags |= flag;
+    Ok(range)
+}
+
+fn check_disjoint_ranges(
+    outputs: &[DeviceRange<'_>],
+    inputs: &[DeviceRange<'_>],
+    opts: [Option<DeviceRange<'_>>; 3],
+    prefix: &str,
+    input_label: &str,
+) -> Result<(), EngError> {
+    for (i, a) in outputs.iter().enumerate() {
+        if outputs[i + 1..].iter().any(|b| overlaps(a, b)) {
+            return Err(EngError::BadRequest(format!(
+                "{prefix} output ranges overlap"
+            )));
+        }
+        if inputs.iter().any(|inp| overlaps(a, inp)) {
+            return Err(EngError::BadRequest(format!(
+                "{prefix} output range overlaps {input_label}"
+            )));
+        }
+        if opts.into_iter().flatten().any(|opt| overlaps(a, &opt)) {
+            return Err(EngError::BadRequest(format!(
+                "{prefix} output range overlaps norm or inv_freq"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_attn_prep(
+    shared: &Shared,
+    s: AttnPrepShape,
+    rope: RopeParams,
+    proj: DeviceRange<'_>,
+    q_norm: Option<DeviceRange<'_>>,
+    k_norm: Option<DeviceRange<'_>>,
+    inv_freq: Option<DeviceRange<'_>>,
+    k_cache: DeviceRange<'_>,
+    v_cache: DeviceRange<'_>,
+    q: DeviceRange<'_>,
+    pos_source: PosSource<'_>,
+) -> Result<PrepPlan, EngError> {
+    let (ring, row_w) = validate_attn_prep_geometry(s, rope)?;
     let proj_need = (s.m - 1)
         .checked_mul(s.ld)
         .and_then(|v| v.checked_add(row_w))
@@ -305,60 +362,46 @@ fn plan_attn_prep(
     require_range(shared, "q", &q, q_need, RANGE_ALIGN)?;
 
     let mut flags = u32::from(s.has_gate) * FLAG_GATE;
-    let q_norm_range = match q_norm {
-        Some(r) => {
-            require_range(shared, "q_norm", &r, s.head_dim * 4, RANGE_ALIGN)?;
-            flags |= FLAG_Q_NORM;
-            r
-        }
-        None => proj,
-    };
-    let k_norm_range = match k_norm {
-        Some(r) => {
-            require_range(shared, "k_norm", &r, s.head_dim * 4, RANGE_ALIGN)?;
-            flags |= FLAG_K_NORM;
-            r
-        }
-        None => proj,
-    };
-    let inv_freq_range = match inv_freq {
-        Some(r) if s.n_rot > 0 => {
-            require_range(shared, "inv_freq", &r, (s.n_rot / 2) * 4, RANGE_ALIGN)?;
-            flags |= FLAG_INV_FREQ;
-            r
-        }
-        _ => proj,
-    };
+    let q_norm_range = require_optional_range(
+        shared,
+        "q_norm",
+        q_norm,
+        s.head_dim * 4,
+        proj,
+        FLAG_Q_NORM,
+        &mut flags,
+    )?;
+    let k_norm_range = require_optional_range(
+        shared,
+        "k_norm",
+        k_norm,
+        s.head_dim * 4,
+        proj,
+        FLAG_K_NORM,
+        &mut flags,
+    )?;
+    let inv_freq_range = require_optional_range(
+        shared,
+        "inv_freq",
+        inv_freq.filter(|_| s.n_rot > 0),
+        (s.n_rot / 2) * 4,
+        proj,
+        FLAG_INV_FREQ,
+        &mut flags,
+    )?;
 
+    let opts = [q_norm, k_norm, inv_freq];
     let (pos_binding, status_binding, imm_pos) = match pos_source {
         PosSource::Device { pos, status } => {
             require_range(shared, "pos", &pos, 4, RANGE_ALIGN)?;
             require_range(shared, "status", &status, 4, RANGE_ALIGN)?;
-            let outputs = [k_cache, v_cache, q, status];
-            let inputs = [proj, pos];
-            for (i, a) in outputs.iter().enumerate() {
-                for b in &outputs[i + 1..] {
-                    if overlaps(a, b) {
-                        return Err(EngError::BadRequest(
-                            "Metal attn_prep output ranges overlap".to_owned(),
-                        ));
-                    }
-                }
-                for inp in &inputs {
-                    if overlaps(a, inp) {
-                        return Err(EngError::BadRequest(
-                            "Metal attn_prep output range overlaps input".to_owned(),
-                        ));
-                    }
-                }
-                for opt in [q_norm, k_norm, inv_freq].into_iter().flatten() {
-                    if overlaps(a, &opt) {
-                        return Err(EngError::BadRequest(
-                            "Metal attn_prep output range overlaps norm or inv_freq".to_owned(),
-                        ));
-                    }
-                }
-            }
+            check_disjoint_ranges(
+                &[k_cache, v_cache, q, status],
+                &[proj, pos],
+                opts,
+                "Metal attn_prep",
+                "input",
+            )?;
             (pos.binding(), status.binding(), 0i32)
         }
         PosSource::Immediate(p0) => {
@@ -376,29 +419,13 @@ fn plan_attn_prep(
                     s.m, s.rows
                 )));
             }
-            let outputs = [k_cache, v_cache, q];
-            for (i, a) in outputs.iter().enumerate() {
-                for b in &outputs[i + 1..] {
-                    if overlaps(a, b) {
-                        return Err(EngError::BadRequest(
-                            "Metal attn_prep_chunk output ranges overlap".to_owned(),
-                        ));
-                    }
-                }
-                if overlaps(a, &proj) {
-                    return Err(EngError::BadRequest(
-                        "Metal attn_prep_chunk output range overlaps proj".to_owned(),
-                    ));
-                }
-                for opt in [q_norm, k_norm, inv_freq].into_iter().flatten() {
-                    if overlaps(a, &opt) {
-                        return Err(EngError::BadRequest(
-                            "Metal attn_prep_chunk output range overlaps norm or inv_freq"
-                                .to_owned(),
-                        ));
-                    }
-                }
-            }
+            check_disjoint_ranges(
+                &[k_cache, v_cache, q],
+                &[proj],
+                opts,
+                "Metal attn_prep_chunk",
+                "proj",
+            )?;
             flags |= FLAG_IMM_POS;
             (proj.binding(), q.binding(), p0_i32)
         }
