@@ -734,24 +734,14 @@ impl MetalStepRunner {
         if header.meta("general.architecture") != Some(&MetaValue::String(arch.to_owned())) {
             return Err(reject("general.architecture is not mellum".to_owned()));
         }
-        let count = |key: &str| -> Result<usize, EngError> {
+        let count = |key: &str| header.meta_arch_nonzero_usize(arch, key);
+        let real = |key: &str| header.meta_arch_positive_f32(arch, key);
+        let opt_real = |key: &str, default: f32| {
             header
-                .meta_u32(&format!("{arch}.{key}"))
-                .map(|v| v as usize)
-                .filter(|v| *v > 0)
-                .ok_or_else(|| reject(format!("{key} is missing, zero or not a u32")))
-        };
-        let real = |key: &str| -> Result<f32, EngError> {
-            match header.meta(&format!("{arch}.{key}")) {
-                Some(MetaValue::F32(v)) if v.is_finite() && *v > 0.0 => Ok(*v),
-                _ => Err(reject(format!("{key} is missing or not a positive f32"))),
-            }
-        };
-        let opt_real = |key: &str, default: f32| -> f32 {
-            match header.meta(&format!("{arch}.{key}")) {
-                Some(MetaValue::F32(v)) if v.is_finite() && *v > 0.0 => *v,
-                _ => default,
-            }
+                .meta_arch_opt_positive_f32(arch, key)
+                .ok()
+                .flatten()
+                .unwrap_or(default)
         };
 
         let block_count = count("block_count")?;

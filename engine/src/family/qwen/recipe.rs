@@ -28,19 +28,8 @@ pub(crate) fn routed_experts_with_override(
     if header.meta("general.architecture") != Some(&MetaValue::String(arch.to_owned())) {
         return Err(reject("general.architecture is another model's".to_owned()));
     }
-    let count = |key: &str| -> Result<usize, EngError> {
-        header
-            .meta_u32(&format!("{arch}.{key}"))
-            .map(|v| v as usize)
-            .filter(|v| *v > 0)
-            .ok_or_else(|| reject(format!("{key} is missing, zero or not a u32")))
-    };
-    let real = |key: &str| -> Result<f32, EngError> {
-        match header.meta(&format!("{arch}.{key}")) {
-            Some(MetaValue::F32(v)) if v.is_finite() && *v > 0.0 => Ok(*v),
-            _ => Err(reject(format!("{key} is missing or not a positive f32"))),
-        }
-    };
+    let count = |key: &str| header.meta_arch_nonzero_usize(arch, key);
+    let real = |key: &str| header.meta_arch_positive_f32(arch, key);
     let (value_heads, inner) = (count("ssm.time_step_rank")?, count("ssm.inner_size")?);
     let expert_width = count("expert_feed_forward_length")?;
     if expert_width != count("expert_shared_feed_forward_length")? {
