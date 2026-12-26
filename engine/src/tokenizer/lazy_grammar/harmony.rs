@@ -412,6 +412,20 @@ enum AtemStage {
     Complete,
 }
 
+// Returns Some(Some(next)) inside tag, Some(None) on completion, or None on mismatch.
+fn advance_literal_tag(tag: &[u8], pos: usize, b: u8) -> Option<Option<usize>> {
+    if pos == 0 && is_json_ws(b) {
+        return Some(Some(0));
+    }
+    if pos < tag.len() && b == tag[pos] {
+        if pos + 1 == tag.len() {
+            return Some(None);
+        }
+        return Some(Some(pos + 1));
+    }
+    None
+}
+
 impl AtemState {
     fn new(tool: CompiledTool) -> Self {
         let seen_props = vec![false; tool.prop_index.len()];
@@ -453,140 +467,33 @@ impl AtemState {
     fn step_byte(&mut self, b: u8) -> bool {
         let stage = self.stage.clone();
         match stage {
-            AtemStage::OuterOpen { pos } => {
-                if pos == 0 && is_json_ws(b) {
-                    return true;
+            AtemStage::OuterOpen { pos } => match advance_literal_tag(ATEM_OUTER_OPEN, pos, b) {
+                Some(Some(next)) => {
+                    self.stage = AtemStage::OuterOpen { pos: next };
+                    true
                 }
-                if pos < ATEM_OUTER_OPEN.len() && b == ATEM_OUTER_OPEN[pos] {
-                    if pos + 1 == ATEM_OUTER_OPEN.len() {
-                        self.stage = AtemStage::InvokeOpen { pos: 0 };
-                    } else {
-                        self.stage = AtemStage::OuterOpen { pos: pos + 1 };
-                    }
-                    return true;
+                Some(None) => {
+                    self.stage = AtemStage::InvokeOpen { pos: 0 };
+                    true
                 }
-                false
-            }
-            AtemStage::InvokeOpen { pos } => {
-                if pos == 0 && is_json_ws(b) {
-                    return true;
+                None => false,
+            },
+            AtemStage::InvokeOpen { pos } => match advance_literal_tag(&self.invoke_open, pos, b) {
+                Some(Some(next)) => {
+                    self.stage = AtemStage::InvokeOpen { pos: next };
+                    true
                 }
-                if pos < self.invoke_open.len() && b == self.invoke_open[pos] {
-                    if pos + 1 == self.invoke_open.len() {
-                        self.stage = AtemStage::Between {
-                            pending: Vec::new(),
-                        };
-                    } else {
-                        self.stage = AtemStage::InvokeOpen { pos: pos + 1 };
-                    }
-                    return true;
-                }
-                false
-            }
-            AtemStage::Between { mut pending } => {
-                if pending.is_empty() && is_json_ws(b) {
-                    self.stage = AtemStage::Between { pending };
-                    return true;
-                }
-                pending.push(b);
-                let close_ok = self.all_required_seen();
-                let param_ok = self.can_add_param();
-                if close_ok && pending.as_slice() == ATEM_CLOSE_INVOKE {
-                    self.stage = AtemStage::ClosingOuter { pos: 0 };
-                    return true;
-                }
-                if param_ok && pending.as_slice() == ATEM_PARAM_OPEN {
-                    self.stage = AtemStage::Key {
-                        key_buf: Vec::new(),
+                Some(None) => {
+                    self.stage = AtemStage::Between {
+                        pending: Vec::new(),
                     };
-                    return true;
+                    true
                 }
-                let close_prefix = close_ok && ATEM_CLOSE_INVOKE.starts_with(&pending);
-                let param_prefix = param_ok && ATEM_PARAM_OPEN.starts_with(&pending);
-                if close_prefix || param_prefix {
-                    self.stage = AtemStage::Between { pending };
-                    return true;
-                }
-                false
-            }
-            AtemStage::Key { mut key_buf } => {
-                if b == b'"' {
-                    let Ok(key) = String::from_utf8(key_buf) else {
-                        return false;
-                    };
-                    if key.is_empty() {
-                        return false;
-                    }
-                    if let Some(&idx) = self.tool.prop_index.get(&key) {
-                        if self.seen_props[idx] {
-                            return false;
-                        }
-                        self.seen_props[idx] = true;
-                        self.stage = AtemStage::KeyClose {
-                            param_idx: Some(idx),
-                        };
-                        return true;
-                    }
-                    if self.tool.additional != AdditionalProps::Forbid
-                        && !self.seen_extra.contains(&key)
-                    {
-                        self.seen_extra.insert(key);
-                        self.stage = AtemStage::KeyClose { param_idx: None };
-                        return true;
-                    }
-                    return false;
-                }
-                if b < 0x20 || matches!(b, b'<' | b'>' | b'&') || key_buf.len() >= 256 {
-                    return false;
-                }
-                key_buf.push(b);
-                if self.tool.additional == AdditionalProps::Forbid
-                    && !self.tool.prop_index.iter().any(|(key, &idx)| {
-                        !self.seen_props[idx] && key.as_bytes().starts_with(&key_buf)
-                    })
-                {
-                    return false;
-                }
-                self.stage = AtemStage::Key { key_buf };
-                true
-            }
-            AtemStage::KeyClose { param_idx } => {
-                if b != b'>' {
-                    return false;
-                }
-                let node = param_idx.and_then(|idx| self.property_node(idx));
-                let is_string = param_idx.is_some_and(|idx| self.tool.param_is_string[idx]);
-                if is_string {
-                    let exact = node.and_then(|idx| match self.tool.params_program.node(idx) {
-                        SchemaNode::String { exact: Some(value) } => {
-                            Some(value.as_bytes().to_vec())
-                        }
-                        _ => None,
-                    });
-                    self.stage = AtemStage::StringValue {
-                        exact,
-                        matched: 0,
-                        utf8: Utf8Step::Ready,
-                        close_matched: 0,
-                    };
-                } else {
-                    let program = match node {
-                        Some(root) => Arc::new(SchemaProgram {
-                            nodes: self.tool.params_program.nodes.clone(),
-                            root,
-                        }),
-                        None => Arc::new(SchemaProgram {
-                            nodes: vec![SchemaNode::Any],
-                            root: 0,
-                        }),
-                    };
-                    self.stage = AtemStage::JsonValue {
-                        engine: JsonEngineState::new(program, ReasoningPreamble::default()),
-                        closing: None,
-                    };
-                }
-                true
-            }
+                None => false,
+            },
+            AtemStage::Between { pending } => self.step_between(pending, b),
+            AtemStage::Key { key_buf } => self.step_key(key_buf, b),
+            AtemStage::KeyClose { param_idx } => self.step_key_close(param_idx, b),
             AtemStage::StringValue {
                 exact,
                 matched,
@@ -595,21 +502,125 @@ impl AtemState {
             } => self.step_string_value(exact, matched, utf8, close_matched, b),
             AtemStage::JsonValue { engine, closing } => self.step_json_value(engine, closing, b),
             AtemStage::ClosingOuter { pos } => {
-                if pos == 0 && is_json_ws(b) {
-                    return true;
-                }
-                if pos < ATEM_CLOSE_OUTER.len() && b == ATEM_CLOSE_OUTER[pos] {
-                    if pos + 1 == ATEM_CLOSE_OUTER.len() {
-                        self.stage = AtemStage::Complete;
-                    } else {
-                        self.stage = AtemStage::ClosingOuter { pos: pos + 1 };
+                match advance_literal_tag(ATEM_CLOSE_OUTER, pos, b) {
+                    Some(Some(next)) => {
+                        self.stage = AtemStage::ClosingOuter { pos: next };
+                        true
                     }
-                    return true;
+                    Some(None) => {
+                        self.stage = AtemStage::Complete;
+                        true
+                    }
+                    None => false,
                 }
-                false
             }
             AtemStage::Complete => false,
         }
+    }
+
+    fn step_between(&mut self, mut pending: Vec<u8>, b: u8) -> bool {
+        if pending.is_empty() && is_json_ws(b) {
+            self.stage = AtemStage::Between { pending };
+            return true;
+        }
+        pending.push(b);
+        let close_ok = self.all_required_seen();
+        let param_ok = self.can_add_param();
+        if close_ok && pending.as_slice() == ATEM_CLOSE_INVOKE {
+            self.stage = AtemStage::ClosingOuter { pos: 0 };
+            return true;
+        }
+        if param_ok && pending.as_slice() == ATEM_PARAM_OPEN {
+            self.stage = AtemStage::Key {
+                key_buf: Vec::new(),
+            };
+            return true;
+        }
+        let close_prefix = close_ok && ATEM_CLOSE_INVOKE.starts_with(&pending);
+        let param_prefix = param_ok && ATEM_PARAM_OPEN.starts_with(&pending);
+        if close_prefix || param_prefix {
+            self.stage = AtemStage::Between { pending };
+            return true;
+        }
+        false
+    }
+
+    fn step_key(&mut self, mut key_buf: Vec<u8>, b: u8) -> bool {
+        if b == b'"' {
+            let Ok(key) = String::from_utf8(key_buf) else {
+                return false;
+            };
+            if key.is_empty() {
+                return false;
+            }
+            if let Some(&idx) = self.tool.prop_index.get(&key) {
+                if self.seen_props[idx] {
+                    return false;
+                }
+                self.seen_props[idx] = true;
+                self.stage = AtemStage::KeyClose {
+                    param_idx: Some(idx),
+                };
+                return true;
+            }
+            if self.tool.additional != AdditionalProps::Forbid && !self.seen_extra.contains(&key) {
+                self.seen_extra.insert(key);
+                self.stage = AtemStage::KeyClose { param_idx: None };
+                return true;
+            }
+            return false;
+        }
+        if b < 0x20 || matches!(b, b'<' | b'>' | b'&') || key_buf.len() >= 256 {
+            return false;
+        }
+        key_buf.push(b);
+        if self.tool.additional == AdditionalProps::Forbid
+            && !self
+                .tool
+                .prop_index
+                .iter()
+                .any(|(key, &idx)| !self.seen_props[idx] && key.as_bytes().starts_with(&key_buf))
+        {
+            return false;
+        }
+        self.stage = AtemStage::Key { key_buf };
+        true
+    }
+
+    fn step_key_close(&mut self, param_idx: Option<usize>, b: u8) -> bool {
+        if b != b'>' {
+            return false;
+        }
+        let node = param_idx.and_then(|idx| self.property_node(idx));
+        let is_string = param_idx.is_some_and(|idx| self.tool.param_is_string[idx]);
+        if is_string {
+            let exact = node.and_then(|idx| match self.tool.params_program.node(idx) {
+                SchemaNode::String { exact: Some(value) } => Some(value.as_bytes().to_vec()),
+                _ => None,
+            });
+            self.stage = AtemStage::StringValue {
+                exact,
+                matched: 0,
+                utf8: Utf8Step::Ready,
+                close_matched: 0,
+            };
+        } else {
+            let program = match node {
+                Some(root) => Arc::new(SchemaProgram {
+                    nodes: self.tool.params_program.nodes.clone(),
+                    root,
+                }),
+                None => Arc::new(SchemaProgram {
+                    nodes: vec![SchemaNode::Any],
+                    root: 0,
+                }),
+            };
+            self.stage = AtemStage::JsonValue {
+                engine: JsonEngineState::new(program, ReasoningPreamble::default()),
+                closing: None,
+            };
+        }
+        true
     }
 
     fn step_string_value(
