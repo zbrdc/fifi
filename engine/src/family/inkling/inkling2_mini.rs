@@ -1743,4 +1743,40 @@ mod tests {
         assert!(source.plan(1, &[1], alignment).is_err());
         assert!(source.plan(0, &[1], 1usize << (usize::BITS - 1)).is_err());
     }
+
+    #[test]
+    fn validate_config_checks_gate_rank_and_rejects_duplicate_keys() {
+        let local_ids: Vec<usize> = (0..LAYERS).filter(|&l| is_local(l)).collect();
+        let make = |loop_extra: &str, text_extra: &str| {
+            format!(
+                r#"{{"model_type":"{MODEL_TYPE}","architectures":["{ARCHITECTURE}"],"text_config":{{"model_type":"{TEXT_MODEL_TYPE}","num_hidden_layers":{LAYERS},"hidden_size":{HIDDEN},"intermediate_size":{INTERMEDIATE},"num_attention_heads":{QUERY_HEADS},"num_key_value_heads":{KV_HEADS},"head_dim":{HEAD_DIM},"d_rel":{D_REL},"rel_extent":{WINDOW},"swa_num_attention_heads":{QUERY_HEADS},"swa_num_key_value_heads":{KV_HEADS},"swa_head_dim":{HEAD_DIM},"sliding_window_size":{WINDOW},"sconv_kernel_size":{CONV_TAPS},"n_routed_experts":{EXPERTS},"num_experts_per_tok":{TOP_K},"q_bias":false,"o_bias":false,"log_scaling_n_floor":8192,"log_scaling_alpha":0.1,"rms_norm_eps":1e-6,"use_value_norm_no_gamma":true,"qk_l2_clip_threshold":22.627417,"rel_l2_clip_threshold":8.0,"final_logit_softcapping":30.0,"attn_res_normalize_values":true,"vocab_size":201024,"unpadded_vocab_size":{UNPADDED_VOCAB},"model_max_length":{MAX_CONTEXT},"local_layer_ids":{local_ids:?},"n_layers_per_attn_res_block":6,"n_shared_experts":0,"mlp_gate_softcap":{GATE_CAP},"mlp_up_softcap":{UP_CAP},"route_scale":{ROUTE_SCALE},"use_gate_bias":true,{text_extra}"loop_config":{{"core_start":{CORE_START},"core_end":{CORE_END},"num_passes":{PASSES},"is_varloop":false{loop_extra}}}}},"quantization_config":{{"quant_method":"modelopt","quant_algo":"NVFP4"}}}}"#
+            )
+        };
+        assert!(validate_config(make(r#","gate_rank":64"#, "").as_bytes()).is_ok());
+        for (loop_extra, text_extra, needle) in [
+            ("", "", "expected the fixed three-pass Mini loop"),
+            (
+                r#","gate_rank":32"#,
+                "",
+                "expected the fixed three-pass Mini loop",
+            ),
+            (
+                r#","gate_rank":32,"gate_rank":64"#,
+                "",
+                r#"duplicate JSON member "gate_rank""#,
+            ),
+            (
+                r#","gate_rank":64"#,
+                r#""hidden_size":1,"#,
+                r#"duplicate JSON member "hidden_size""#,
+            ),
+        ] {
+            let err = validate_config(make(loop_extra, text_extra).as_bytes()).unwrap_err();
+            assert!(
+                err.describe().contains(needle),
+                "expected {needle:?}, got {}",
+                err.describe()
+            );
+        }
+    }
 }
