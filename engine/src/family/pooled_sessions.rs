@@ -2444,6 +2444,131 @@ impl<E: PartHost> PooledSessions<E> {
         self.map_alloc_err(res)
     }
 
+    fn acquire_recurrent_credit_for_resize(&mut self, slot: &SeqSlot<E::Part>) -> Result<()> {
+        let acquired_rec = loop {
+            self.rebalance_recurrent_credits();
+            match self.try_acquire_recurrent_credit() {
+                Ok(cred) => break cred,
+                Err(EngError::MemoryPlan(_)) if self.reclaim_one_idle_or_warm_for_pressure()? => {}
+                Err(error) => return Err(error),
+            }
+        };
+        slot.inner.borrow_mut().recurrent_credit = acquired_rec;
+        Ok(())
+    }
+
+    fn fit_resize_target_and_drop_part(
+        &mut self,
+        slot: &SeqSlot<E::Part>,
+        cells: usize,
+        min_cells: usize,
+        held_lease: usize,
+        needs_recurrent_credit: bool,
+    ) -> Result<usize> {
+        while self.pool.free().saturating_add(held_lease) < cells
+            && self.reclaim_one_idle_or_warm_for_pressure()?
+        {}
+        let mut target = cells;
+        let avail = self.pool.free().saturating_add(held_lease);
+        if avail < target && min_cells < target && avail >= min_cells {
+            target = avail;
+        }
+        let resized = slot
+            .inner
+            .borrow_mut()
+            .lease
+            .resize_for(target, self.ceiling);
+        if let Err(err) = resized {
+            if needs_recurrent_credit {
+                slot.inner.borrow_mut().recurrent_credit = None;
+                self.rebalance_recurrent_credits();
+            }
+            return Err(err);
+        }
+        if slot.inner.borrow().part.is_some() {
+            self.step.sync_for_reclaim()?;
+            let old_part = slot.inner.borrow_mut().part.take();
+            if let Some(mut old_part) = old_part {
+                E::invalidate_part_graphs(&mut old_part);
+                drop(old_part);
+            }
+        }
+        Ok(target)
+    }
+
+    fn clamp_target_to_device_bytes(
+        &mut self,
+        slot: &SeqSlot<E::Part>,
+        mut target: usize,
+        min_cells: usize,
+    ) -> Result<usize> {
+        while self
+            .free_device_bytes()
+            .is_some_and(|free| free < self.step.part_bytes_at(target))
+            && self.reclaim_one_idle_or_warm_for_pressure()?
+        {}
+        if let Some(free) = self.free_device_bytes()
+            && free < self.step.part_bytes_at(target)
+            && min_cells < target
+            && self.step.part_bytes_at(min_cells) <= free
+        {
+            let mut lo = min_cells;
+            let mut hi = target;
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if self.step.part_bytes_at(mid) <= free {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            target = lo;
+            slot.inner.borrow_mut().lease.resize(target);
+        }
+        Ok(target)
+    }
+
+    fn allocate_resized_part(
+        &mut self,
+        slot: &Rc<SeqSlot<E::Part>>,
+        mut target: usize,
+        min_cells: usize,
+    ) -> Result<()> {
+        loop {
+            match self.step.new_part(target) {
+                Ok(part) => {
+                    let mut inner = slot.inner.borrow_mut();
+                    inner.part_id = next_serial();
+                    inner.part = Some(part);
+                    inner.valid_prefix = Arc::from([]);
+                    return Ok(());
+                }
+                Err(EngError::MemoryPlan(_)) if self.reclaim_one_idle_or_warm_for_pressure()? => {}
+                Err(EngError::MemoryPlan(_)) if target > min_cells => {
+                    target = min_cells;
+                    slot.inner.borrow_mut().lease.resize(target);
+                }
+                Err(error) => {
+                    // Release both lease and part on failure so a rejected request leaves zero
+                    // leaked cells or VRAM on the slot.
+                    let credit_id = {
+                        let mut inner = slot.inner.borrow_mut();
+                        inner.lease.resize(0);
+                        inner.recurrent_credit = None;
+                        inner.part_id = next_serial();
+                        inner.valid_prefix = Arc::from([]);
+                        inner.idle = true;
+                        inner.credit_id
+                    };
+                    self.rebalance_recurrent_credits();
+                    self.release_progressive_credit(credit_id);
+                    self.track_idle_slot(slot);
+                    return Err(error);
+                }
+            }
+        }
+    }
+
     fn resize_inner(
         &mut self,
         session: &mut PooledSession<E::Part>,
@@ -2466,7 +2591,6 @@ impl<E: PartHost> PooledSessions<E> {
                 .lease
                 .resize_for(cells, self.ceiling);
         }
-        session.slot.inner.borrow_mut().idle = false;
         let resident = self
             .resident
             .as_ref()
@@ -2503,104 +2627,17 @@ impl<E: PartHost> PooledSessions<E> {
         self.materialize_slot_if_needed(&session.slot, 0)?;
         self.deactivate()?;
         if needs_recurrent_credit {
-            let acquired_rec = loop {
-                self.rebalance_recurrent_credits();
-                match self.try_acquire_recurrent_credit() {
-                    Ok(cred) => break cred,
-                    Err(EngError::MemoryPlan(_))
-                        if self.reclaim_one_idle_or_warm_for_pressure()? => {}
-                    Err(error) => return Err(error),
-                }
-            };
-            session.slot.inner.borrow_mut().recurrent_credit = acquired_rec;
+            self.acquire_recurrent_credit_for_resize(&session.slot)?;
         }
-        while self.pool.free().saturating_add(held_lease) < cells
-            && self.reclaim_one_idle_or_warm_for_pressure()?
-        {}
-        let mut target = cells;
-        if self.pool.free().saturating_add(held_lease) < target && min_cells < target {
-            let avail = self.pool.free().saturating_add(held_lease);
-            if avail >= min_cells {
-                target = avail;
-            }
-        }
-        let resized = session
-            .slot
-            .inner
-            .borrow_mut()
-            .lease
-            .resize_for(target, self.ceiling);
-        if let Err(err) = resized {
-            if needs_recurrent_credit {
-                session.slot.inner.borrow_mut().recurrent_credit = None;
-                self.rebalance_recurrent_credits();
-            }
-            return Err(err);
-        }
-        if session.slot.inner.borrow().part.is_some() {
-            self.step.sync_for_reclaim()?;
-            let old_part = session.slot.inner.borrow_mut().part.take();
-            if let Some(mut old_part) = old_part {
-                E::invalidate_part_graphs(&mut old_part);
-                drop(old_part);
-            }
-        }
-        while self
-            .free_device_bytes()
-            .is_some_and(|free| free < self.step.part_bytes_at(target))
-            && self.reclaim_one_idle_or_warm_for_pressure()?
-        {}
-        if let Some(free) = self.free_device_bytes()
-            && free < self.step.part_bytes_at(target)
-            && min_cells < target
-            && self.step.part_bytes_at(min_cells) <= free
-        {
-            let mut lo = min_cells;
-            let mut hi = target;
-            while lo < hi {
-                let mid = lo + (hi - lo).div_ceil(2);
-                if self.step.part_bytes_at(mid) <= free {
-                    lo = mid;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-            target = lo;
-            session.slot.inner.borrow_mut().lease.resize(target);
-        }
-        loop {
-            match self.step.new_part(target) {
-                Ok(part) => {
-                    let mut inner = session.slot.inner.borrow_mut();
-                    inner.part_id = next_serial();
-                    inner.part = Some(part);
-                    inner.valid_prefix = Arc::from([]);
-                    return Ok(());
-                }
-                Err(EngError::MemoryPlan(_)) if self.reclaim_one_idle_or_warm_for_pressure()? => {}
-                Err(EngError::MemoryPlan(_)) if target > min_cells => {
-                    target = min_cells;
-                    session.slot.inner.borrow_mut().lease.resize(target);
-                }
-                Err(error) => {
-                    // Release both lease and part on failure so a rejected request leaves zero
-                    // leaked cells or VRAM on the slot.
-                    let credit_id = {
-                        let mut inner = session.slot.inner.borrow_mut();
-                        inner.lease.resize(0);
-                        inner.recurrent_credit = None;
-                        inner.part_id = next_serial();
-                        inner.valid_prefix = Arc::from([]);
-                        inner.idle = true;
-                        inner.credit_id
-                    };
-                    self.rebalance_recurrent_credits();
-                    self.release_progressive_credit(credit_id);
-                    self.track_idle_slot(&session.slot);
-                    return Err(error);
-                }
-            }
-        }
+        let target = self.fit_resize_target_and_drop_part(
+            &session.slot,
+            cells,
+            min_cells,
+            held_lease,
+            needs_recurrent_credit,
+        )?;
+        let target = self.clamp_target_to_device_bytes(&session.slot, target, min_cells)?;
+        self.allocate_resized_part(&session.slot, target, min_cells)
     }
 
     /// Gives the session room for `positions` positions: the cells it holds are leased from the
