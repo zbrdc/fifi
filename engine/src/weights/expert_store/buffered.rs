@@ -124,7 +124,14 @@ mod tests {
         let n = pread_at_most(&reader, &mut buf, 2).expect("short eof");
         assert_eq!(n, 2);
         assert_eq!(&buf[..2], b"cd");
-        let err = pread_at_most(&reader, &mut buf, u64::MAX).expect_err("overflow");
+        struct OneByteReader;
+        impl PositionedReader for OneByteReader {
+            fn read_at_offset(&self, dst: &mut [u8], _: u64) -> io::Result<usize> {
+                dst[0] = 0x42;
+                Ok(1)
+            }
+        }
+        let err = pread_at_most(&OneByteReader, &mut buf, u64::MAX).expect_err("overflow");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 }
