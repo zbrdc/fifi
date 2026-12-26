@@ -153,7 +153,7 @@ Three facts follow from Table 7:
 
 - No model family imports another model family.
 - Every model family imports `engine/src/family/step/`.
-- The shared module `engine/src/family/project/` imports `engine/src/family/nemochonk/`. `engine/src/family/project/nemo.rs:6` holds the three imports.
+- `engine/src/family/project/` imports no model family (`nemo.rs` and `checkpoint.rs` moved to `engine/src/family/nemochonk/{project,checkpoint_projector}.rs`).
 
 | Shared module | Files | Lines | Module documentation |
 |---|---|---|---|

@@ -12,14 +12,18 @@ use std::{
 
 use crate::{
     EngError,
-    family::project::nemo::{NemoExpertIndex, NemoMatrix as TensorRef, NemoProjector},
     weights::{
         ExpertTensorNames, GgufExpertIndex, GgufHeader, GgufLimits, GgufType, GgufWeights,
         MetaValue, dequantize_into,
     },
 };
 
-use super::{ARCHITECTURE, FfnKind, MixerKind, checkpoint::CheckpointManifest, preview_blocks};
+use super::{
+    ARCHITECTURE, FfnKind, MixerKind,
+    checkpoint::CheckpointManifest,
+    preview_blocks,
+    project::{NemoExpertIndex, NemoMatrix as TensorRef, NemoProjector},
+};
 
 /// Maximum accepted GGUF header and single-tensor payload bounds.
 pub(crate) const LIMITS: GgufLimits = GgufLimits {

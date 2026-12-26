@@ -5,14 +5,18 @@ use std::sync::{Arc, Mutex};
 
 use crate::{
     EngError,
-    family::nemochonk::{FfnKind, MixerKind, checkpoint::CheckpointManifest, weights::Geometry},
+    family::project::{
+        Projector,
+        gguf::{GgufMatrix, GgufProjector},
+    },
     weights::{ExpertSlice, GgufExpertIndex, GgufHeader, GgufType, GgufWeights, LocatorError},
 };
 
 use super::{
-    Projector,
-    checkpoint::{CheckpointMatrix, CheckpointProjector, MatrixKind, RowPermutation},
-    gguf::{GgufMatrix, GgufProjector},
+    FfnKind, MixerKind,
+    checkpoint::CheckpointManifest,
+    checkpoint_projector::{CheckpointMatrix, CheckpointProjector, MatrixKind, RowPermutation},
+    weights::Geometry,
 };
 
 pub(crate) use crate::family::mem::CUDA_HOST_STAGING_RESERVE;
@@ -363,7 +367,7 @@ impl NemoExpertIndex {
 /// Chooses which non-resident MoE layers fit the admitted host budget as pinned layers.
 ///
 /// Resident MoE layers were already placed by `place_gpu_layers`. A virtual one-layer card
-/// room leaves every remaining layer to the shared layer rung: its `Streamed` answer assigns
+/// room leaves every remaining layer to the shared layer rung. Its `Streamed` answer assigns
 /// the largest layers that fit `host_spare` to pinned host RAM and the rest to disk.
 #[cfg(test)]
 pub(crate) fn choose_host_pinned_layers(

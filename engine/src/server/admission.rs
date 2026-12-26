@@ -26,7 +26,7 @@ use crate::family::mem::moe_evict::{HARD_MAX_EVICT_PCT, MoeEvictConfig};
 use crate::family::mem::resource_ledger::ResourceLedger;
 use crate::family::mem::{DEVICE, hybrid_kv};
 use crate::family::minicpm::minicpm5::{self, MiniCPM5Spec};
-use crate::family::project::nemo::{
+use crate::family::nemochonk::project::{
     CUDA_HOST_STAGING_RESERVE, cuda_demand_geometry, cuda_dense_device_bytes,
 };
 use crate::family::qwen::qwen36::settings::{
@@ -3690,7 +3690,7 @@ mod tests {
             .saturating_sub(state)
             .saturating_sub(plan_geometry.bank_plan.host_bytes())
             .saturating_sub(CUDA_HOST_STAGING_RESERVE);
-        let loader_pinned = crate::family::project::nemo::choose_host_pinned_layers(
+        let loader_pinned = crate::family::nemochonk::project::choose_host_pinned_layers(
             &[0, 1],
             layer_bytes,
             loader_spare,

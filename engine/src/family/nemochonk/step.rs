@@ -11,7 +11,7 @@ use crate::{
         kv_disk::RecurrenceDescriptor,
         kv_format::{KvFormat, KvRowShape},
         math::{delta_rule, dot, dot64, rms_plain, sigmoid, silu, softplus},
-        project::{Projector, nemo::NemoProjector},
+        project::Projector,
         session::{Kept, TokenStepper},
         step::{
             layout::{PositionEncoding, QsaIndexerSpec, RecurrentKind},
@@ -20,6 +20,7 @@ use crate::{
     },
 };
 
+use super::project::NemoProjector;
 use super::weights::{
     ACTIVATION_CLAMP, CONV_KERNEL, FfnWeights, GdpWeights, Geometry, HOUSEHOLDERS, MixerWeights,
     MoeFfn, SparseWeights, Weights, WideConnection,

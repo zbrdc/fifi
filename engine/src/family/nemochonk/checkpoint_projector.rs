@@ -1,10 +1,10 @@
 //! Ranged projection from the consolidated NemoChonk safetensors checkpoint.
 //!
 //! Owned matrix handles carry only tensor names and checked shapes. The
-//! manifest keeps shard headers and payloads are read in bounded ranges,
-//! projected on demand with host F32 activations. BF16 trunk weights with a
-//! block `qscale_weight` are explicitly quantized to E4M3FN with an E8M0
-//! exponent; packed MXFP4 experts decode E2M1 values with UE8M0 scales.
+//! manifest keeps shard headers, and the reader loads payloads in bounded ranges
+//! for on-demand projection with host F32 activations. The loader quantizes
+//! BF16 trunk weights with a block `qscale_weight` to E4M3FN with an E8M0
+//! exponent. Packed MXFP4 experts decode E2M1 values with UE8M0 scales.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -13,11 +13,10 @@ use crate::{
     family::{
         math::dot,
         nemochonk::checkpoint::{CheckpointManifest, StorageClass},
+        project::Projector,
     },
     kernels::nvfp4::{E2M1_VALUES, E4M3_VALUES},
 };
-
-use super::Projector;
 
 const CHUNK_BYTES: usize = 16 << 20;
 const BLOCK: usize = 32;
@@ -48,8 +47,8 @@ pub(crate) struct CheckpointMatrix {
 }
 
 impl CheckpointMatrix {
-    /// A BF16 matrix, or MXFP8 when its `qscale_weight` tensor exists. The
-    /// checkpoint header decides whether the block scale tensor is present.
+    /// A BF16 matrix, or MXFP8 with a `qscale_weight` tensor. The
+    /// checkpoint header records the block scale tensor.
     pub(crate) fn auto(
         manifest: Arc<Mutex<CheckpointManifest>>,
         name: String,

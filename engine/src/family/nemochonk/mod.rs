@@ -6,10 +6,12 @@
 
 pub(crate) mod backend;
 pub(crate) mod checkpoint;
+pub(crate) mod checkpoint_projector;
 pub(crate) mod checkpoint_weights;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) mod cuda_step;
 pub(crate) mod gguf;
+pub(crate) mod project;
 pub(crate) mod serve;
 pub(crate) mod step;
 pub(crate) mod weights;

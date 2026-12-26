@@ -12,16 +12,14 @@ use crate::{
         nemochonk::{
             FfnKind, MixerKind, ModelConfig,
             checkpoint::{CheckpointManifest, StorageClass},
+            checkpoint_projector::{RowPermutation, permuted_row},
             preview_blocks,
+            project::{CheckpointExpertIndex, NemoExpertIndex, NemoMatrix},
             weights::{
                 BlockPlan, CONV_KERNEL, DenseFfn, FfnWeights, GdpWeights, Geometry, HOUSEHOLDERS,
                 IndexerWeights, Layer, MixerWeights, MoeFfn, SparseWeights, Weights,
                 WideConnection,
             },
-        },
-        project::{
-            checkpoint::{RowPermutation, permuted_row},
-            nemo::{CheckpointExpertIndex, NemoExpertIndex, NemoMatrix},
         },
         sigmoid,
     },
