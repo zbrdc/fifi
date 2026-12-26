@@ -667,91 +667,19 @@ impl Context {
         self.check_ready()?;
         check_float(label, args.act)?;
         let adapter = self.state.as_mut().unwrap();
-        // The checked dimension set: every dimension, every product (vh * vd, kh * kd, 2 * kw),
-        // and the fused-projection identity cd == 2 * kw + vh * vd fit an i32, before any
-        // native call (the pure rule of `compile_key::checked_delta_dims`, Linux-tested).
-        let [kh, kd, vh, vd, cd, taps, kw, kw2] = compile_key::checked_delta_dims(args.dims)?;
-        // The fused middle (ONE delta_middle kernel) or the unfused op sequence: the mode
-        // marker is the empty shape of the two norm slots (the qk_eps and sqrt_kd scalars
-        // replace the [kd] weights), and the kernel hardcodes the three-tap ring.
-        let fused = args.consts[1].shape().is_empty();
-        if fused && taps != 3 {
-            return Err(EngError::BadRequest(
-                "compile seam fused delta requires a three-tap ring".into(),
-            ));
-        }
-        // The kernel tiles one head's channels across `yv[4]` per simdgroup; wider heads would
-        // write out of bounds, so the seam refuses them even though the resident callers gate
-        // on the same bound (`delta::fused_middle_applicable`).
-        if fused && (kd > 128 || vd > 128) {
-            return Err(EngError::BadRequest(
-                "compile seam fused delta requires head widths of at most 128".into(),
-            ));
-        }
-        let vh_vd = vh
-            .checked_mul(vd)
-            .ok_or_else(|| EngError::BadRequest("compile seam vh * vd exceeds u32".into()))?;
-        let batch = match (extra_states, args.x.shape()) {
-            (None, _) => 1,
-            (Some(extra), &[batch @ (2 | 4 | 8), hidden])
-                if hidden == args.hidden && extra.len() == batch as usize - 1 =>
-            {
-                batch
-            }
-            _ => {
-                return Err(EngError::BadRequest(
-                    "compile seam delta requires B1 or B in 2, 4, or 8 with B-1 extra states"
-                        .into(),
-                ));
-            }
-        };
-        // shortcut: one-tap rings may retain full B, keep solo until private copies are qualified.
-        if batch > 1 && taps <= 1 {
-            return Err(EngError::BadRequest(
-                "compile seam multirow delta requires taps > 1 for independent ring backing".into(),
-            ));
-        }
-        let states: Vec<_> = std::iter::once((args.rec, args.ring))
-            .chain(extra_states.unwrap_or(&[]).iter().copied())
-            .collect();
-        if (batch == 1 && args.x.shape() != [1, args.hidden])
-            || states
-                .iter()
-                .any(|(rec, ring)| rec.shape() != [vh, vd, kd] || ring.shape() != [cd, taps])
-        {
-            return Err(EngError::BadRequest(
-                "compile seam inputs differ from the delta block shapes".into(),
-            ));
-        }
-        // Keep the legacy B1 validation path. Multirow operands must match the full closure
-        // signature before admission, including the shared plain tensors and the norm weights.
-        if batch > 1
-            && (args.plain[0].shape() != [cd, taps]
-                || args.plain[1].shape() != [cd]
-                || args.plain[2].shape() != [vh]
-                || args.plain[3].shape() != [vh]
-                || args.plain[4].shape() != [vd]
-                || !args.consts[0].shape().is_empty()
-                || (if fused {
-                    !args.consts[1].shape().is_empty() || !args.consts[2].shape().is_empty()
-                } else {
-                    args.consts[1].shape() != [kd] || args.consts[2].shape() != [kd]
-                }))
-        {
-            return Err(EngError::BadRequest(
-                "compile seam inputs differ from the delta plain operand shapes".into(),
-            ));
-        }
+        let plan = validate_delta_plan(args, extra_states)?;
+        let [kh, kd, vh, vd, cd, taps, kw, kw2] = plan.dims_raw;
         for (what, weight, want) in [
             ("qkv", &args.packed[0], [cd, args.hidden]),
-            ("z", &args.packed[1], [vh_vd, args.hidden]),
+            ("z", &args.packed[1], [plan.vh_vd, args.hidden]),
             ("b", &args.packed[2], [vh, args.hidden]),
             ("a", &args.packed[3], [vh, args.hidden]),
-            ("out", &args.packed[4], [args.hidden, vh_vd]),
+            ("out", &args.packed[4], [args.hidden, plan.vh_vd]),
         ] {
             check_logical(label, what, weight, &want)?;
         }
-        let f32_operands: Vec<&ExecutionTensor> = states
+        let f32_operands: Vec<&ExecutionTensor> = plan
+            .states
             .iter()
             .flat_map(|&(rec, ring)| [rec, ring])
             .chain(args.plain.iter().copied())
@@ -776,14 +704,14 @@ impl Context {
             native_dim(label, taps)?,
             native_dim(label, kw)?,
             native_dim(label, kw2)?,
-            i32::from(fused),
+            i32::from(plan.fused),
         ];
         let triples = quant_triples(args.packed)?;
         let quant: Vec<i32> = triples.iter().flat_map(|t| t.iter().copied()).collect();
         let fun_id = compile_key::delta_fun_id(&compile_key::DeltaBaked {
             hidden: args.hidden,
-            dims: [kh, kd, vh, vd, cd, taps, kw, kw2],
-            fused: u32::from(fused),
+            dims: plan.dims_raw,
+            fused: u32::from(plan.fused),
             eps_bits: args.eps.to_bits(),
             act: compile_key::dtype_key(args.act),
             scale_keys: args
@@ -795,56 +723,18 @@ impl Context {
         // The per-adapter program registry decides before any native call: a sixth distinct key
         // of one adapter is a setting mistake, not a reason to grow the MLX compile cache.
         adapter.programs.admit(fun_id)?;
-        let mut keep: Vec<_> = [args.x, args.rec, args.ring]
-            .into_iter()
-            .chain(args.plain.iter().copied())
-            .chain(args.consts.iter().copied())
-            .chain(std::iter::once(args.in_norm))
-            .map(|tensor| tensor.share())
-            .collect();
-        for weight in args.packed {
-            keep.push(weight.payload().share());
-            keep.push(weight.scales().share());
-            if let Some(biases) = weight.biases() {
-                keep.push(biases.share());
-            }
-        }
-        let mut inputs: Vec<ffi::mlx_array> = Vec::with_capacity(27 + 2 * (batch as usize - 1));
-        inputs.push(args.x.storage.native_array());
-        inputs.push(args.rec.storage.native_array());
-        inputs.push(args.ring.storage.native_array());
-        for weight in args.packed {
-            inputs.push(weight.payload().storage.native_array());
-            inputs.push(weight.scales().storage.native_array());
-            inputs.push(
-                weight
-                    .biases()
-                    .map(|biases| biases.storage.native_array())
-                    .unwrap_or(ffi::NULL_ARRAY),
-            );
-        }
-        for tensor in args.plain.iter().chain(args.consts.iter()) {
-            inputs.push(tensor.storage.native_array());
-        }
-        // The folded input norm weight closes the 27-operand base; multirow states follow.
-        inputs.push(args.in_norm.storage.native_array());
-        for &(rec, ring) in &states[1..] {
-            inputs.push(rec.storage.native_array());
-            inputs.push(ring.storage.native_array());
-            keep.push(rec.share());
-            keep.push(ring.share());
-        }
+        let (_keep, inputs) = build_delta_inputs(args, &plan.states);
         clear_message();
         let stream = adapter.stream.0;
         let (mut out_a, mut rec_a, mut ring_a) = (Array::null(), Array::null(), Array::null());
-        let mut row_outputs = if batch == 1 {
+        let mut row_outputs = if plan.batch == 1 {
             Vec::new()
         } else {
-            vec![ffi::NULL_ARRAY; 1 + 2 * batch as usize]
+            vec![ffi::NULL_ARRAY; 1 + 2 * plan.batch as usize]
         };
         let started = std::time::Instant::now();
         let built = produce(&mut out_a, label, |slot| unsafe {
-            if batch == 1 {
+            if plan.batch == 1 {
                 ffi::mlx_compile_delta_block(
                     slot,
                     &mut rec_a.0,
@@ -885,57 +775,254 @@ impl Context {
             fun_id,
             started.elapsed().as_secs_f64(),
         );
-        // The layer output carries the activation dtype (the block ends in `to_act`); the
-        // recurrence state and the ring stay F32.
-        let hidden_bytes = u64::from(batch) * u64::from(args.hidden) * args.act.byte_width();
-        let state_bytes = u64::from(vh) * u64::from(vd) * u64::from(kd) * 4;
-        let ring_bytes = u64::from(cd) * u64::from(taps) * 4;
-        let state_arrays: Vec<_> = if batch == 1 {
-            vec![rec_a, ring_a]
-        } else {
-            row_outputs.into_iter().skip(1).map(Array).collect()
-        };
-        let checked = built.and_then(|()| {
-            if native_output_valid(out_a.0, &[batch, args.hidden], args.act, hidden_bytes)
-                && state_arrays.as_chunks::<2>().0.iter().all(|pair| {
-                    native_output_valid(pair[0].0, &[vh, vd, kd], Dtype::F32, state_bytes)
-                        && native_output_valid(pair[1].0, &[cd, taps], Dtype::F32, ring_bytes)
-                })
-            {
-                Ok(())
-            } else {
-                Err(failure(label))
-            }
-        });
-        if checked.is_err() {
-            mark_failed();
-        }
-        checked?;
-        let mut arrays = state_arrays.into_iter();
-        let states = (0..batch)
-            .map(|_| {
-                (
-                    adapter.resident(
-                        arrays.next().expect("validated rec count"),
-                        Dtype::F32,
-                        vec![vh, vd, kd],
-                        state_bytes,
-                    ),
-                    adapter.resident(
-                        arrays.next().expect("validated ring count"),
-                        Dtype::F32,
-                        vec![cd, taps],
-                        ring_bytes,
-                    ),
-                )
-            })
-            .collect();
-        Ok(CompiledDeltaRows {
-            out: adapter.resident(out_a, args.act, vec![batch, args.hidden], hidden_bytes),
-            states,
-        })
+        finish_delta_outputs(
+            label,
+            adapter,
+            args.hidden,
+            args.act,
+            &plan,
+            built,
+            out_a,
+            rec_a,
+            ring_a,
+            row_outputs,
+        )
     }
+}
 
+struct DeltaPlan<'a> {
+    dims_raw: [u32; 8],
+    fused: bool,
+    vh_vd: u32,
+    batch: u32,
+    states: Vec<(&'a ExecutionTensor, &'a ExecutionTensor)>,
+}
+
+fn validate_delta_plan<'a>(
+    args: &CompileDeltaArgs<'a>,
+    extra_states: Option<&[(&'a ExecutionTensor, &'a ExecutionTensor)]>,
+) -> Result<DeltaPlan<'a>, EngError> {
+    // The checked dimension set: every dimension, every product (vh * vd, kh * kd, 2 * kw),
+    // and the fused-projection identity cd == 2 * kw + vh * vd fit an i32, before any
+    // native call (the pure rule of `compile_key::checked_delta_dims`, Linux-tested).
+    let dims_raw @ [_kh, kd, vh, vd, cd, taps, _kw, _kw2] =
+        compile_key::checked_delta_dims(args.dims)?;
+    // The fused middle (ONE delta_middle kernel) or the unfused op sequence: the mode
+    // marker is the empty shape of the two norm slots (the qk_eps and sqrt_kd scalars
+    // replace the [kd] weights), and the kernel hardcodes the three-tap ring.
+    let fused = args.consts[1].shape().is_empty();
+    if fused && taps != 3 {
+        return Err(EngError::BadRequest(
+            "compile seam fused delta requires a three-tap ring".into(),
+        ));
+    }
+    // The kernel tiles one head's channels across `yv[4]` per simdgroup; wider heads would
+    // write out of bounds, so the seam refuses them even though the resident callers gate
+    // on the same bound (`delta::fused_middle_applicable`).
+    if fused && (kd > 128 || vd > 128) {
+        return Err(EngError::BadRequest(
+            "compile seam fused delta requires head widths of at most 128".into(),
+        ));
+    }
+    let vh_vd = vh
+        .checked_mul(vd)
+        .ok_or_else(|| EngError::BadRequest("compile seam vh * vd exceeds u32".into()))?;
+    let batch = checked_delta_batch(args, extra_states, taps)?;
+    let states: Vec<_> = std::iter::once((args.rec, args.ring))
+        .chain(extra_states.unwrap_or(&[]).iter().copied())
+        .collect();
+    if (batch == 1 && args.x.shape() != [1, args.hidden])
+        || states
+            .iter()
+            .any(|(rec, ring)| rec.shape() != [vh, vd, kd] || ring.shape() != [cd, taps])
+    {
+        return Err(EngError::BadRequest(
+            "compile seam inputs differ from the delta block shapes".into(),
+        ));
+    }
+    // Keep the legacy B1 validation path. Multirow operands must match the full closure
+    // signature before admission, including the shared plain tensors and the norm weights.
+    if batch > 1 {
+        check_multirow_plain_shapes(args, cd, taps, vh, vd, kd, fused)?;
+    }
+    Ok(DeltaPlan {
+        dims_raw,
+        fused,
+        vh_vd,
+        batch,
+        states,
+    })
+}
+
+fn checked_delta_batch(
+    args: &CompileDeltaArgs<'_>,
+    extra_states: Option<&[(&ExecutionTensor, &ExecutionTensor)]>,
+    taps: u32,
+) -> Result<u32, EngError> {
+    let batch = match (extra_states, args.x.shape()) {
+        (None, _) => 1,
+        (Some(extra), &[batch @ (2 | 4 | 8), hidden])
+            if hidden == args.hidden && extra.len() == batch as usize - 1 =>
+        {
+            batch
+        }
+        _ => {
+            return Err(EngError::BadRequest(
+                "compile seam delta requires B1 or B in 2, 4, or 8 with B-1 extra states".into(),
+            ));
+        }
+    };
+    // shortcut: one-tap rings may retain full B, keep solo until private copies are qualified.
+    if batch > 1 && taps <= 1 {
+        return Err(EngError::BadRequest(
+            "compile seam multirow delta requires taps > 1 for independent ring backing".into(),
+        ));
+    }
+    Ok(batch)
+}
+
+fn check_multirow_plain_shapes(
+    args: &CompileDeltaArgs<'_>,
+    cd: u32,
+    taps: u32,
+    vh: u32,
+    vd: u32,
+    kd: u32,
+    fused: bool,
+) -> Result<(), EngError> {
+    let norms_ok = if fused {
+        args.consts[1].shape().is_empty() && args.consts[2].shape().is_empty()
+    } else {
+        args.consts[1].shape() == [kd] && args.consts[2].shape() == [kd]
+    };
+    if args.plain[0].shape() != [cd, taps]
+        || args.plain[1].shape() != [cd]
+        || args.plain[2].shape() != [vh]
+        || args.plain[3].shape() != [vh]
+        || args.plain[4].shape() != [vd]
+        || !args.consts[0].shape().is_empty()
+        || !norms_ok
+    {
+        return Err(EngError::BadRequest(
+            "compile seam inputs differ from the delta plain operand shapes".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn build_delta_inputs(
+    args: &CompileDeltaArgs<'_>,
+    states: &[(&ExecutionTensor, &ExecutionTensor)],
+) -> (Vec<ExecutionTensor>, Vec<ffi::mlx_array>) {
+    let mut keep: Vec<_> = [args.x, args.rec, args.ring]
+        .into_iter()
+        .chain(args.plain.iter().copied())
+        .chain(args.consts.iter().copied())
+        .chain(std::iter::once(args.in_norm))
+        .map(|tensor| tensor.share())
+        .collect();
+    for weight in args.packed {
+        keep.push(weight.payload().share());
+        keep.push(weight.scales().share());
+        if let Some(biases) = weight.biases() {
+            keep.push(biases.share());
+        }
+    }
+    let mut inputs: Vec<ffi::mlx_array> =
+        Vec::with_capacity(27 + 2 * states.len().saturating_sub(1));
+    inputs.push(args.x.storage.native_array());
+    inputs.push(args.rec.storage.native_array());
+    inputs.push(args.ring.storage.native_array());
+    for weight in args.packed {
+        inputs.push(weight.payload().storage.native_array());
+        inputs.push(weight.scales().storage.native_array());
+        inputs.push(
+            weight
+                .biases()
+                .map(|biases| biases.storage.native_array())
+                .unwrap_or(ffi::NULL_ARRAY),
+        );
+    }
+    for tensor in args.plain.iter().chain(args.consts.iter()) {
+        inputs.push(tensor.storage.native_array());
+    }
+    // The folded input norm weight closes the 27-operand base; multirow states follow.
+    inputs.push(args.in_norm.storage.native_array());
+    for &(rec, ring) in &states[1..] {
+        inputs.push(rec.storage.native_array());
+        inputs.push(ring.storage.native_array());
+        keep.push(rec.share());
+        keep.push(ring.share());
+    }
+    (keep, inputs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_delta_outputs(
+    label: &'static str,
+    adapter: &super::State,
+    hidden: u32,
+    act: Dtype,
+    plan: &DeltaPlan<'_>,
+    built: Result<(), EngError>,
+    out_a: Array,
+    rec_a: Array,
+    ring_a: Array,
+    row_outputs: Vec<ffi::mlx_array>,
+) -> Result<CompiledDeltaRows, EngError> {
+    let [_kh, kd, vh, vd, cd, taps, _kw, _kw2] = plan.dims_raw;
+    // The layer output carries the activation dtype (the block ends in `to_act`); the
+    // recurrence state and the ring stay F32.
+    let hidden_bytes = u64::from(plan.batch) * u64::from(hidden) * act.byte_width();
+    let state_bytes = u64::from(vh) * u64::from(vd) * u64::from(kd) * 4;
+    let ring_bytes = u64::from(cd) * u64::from(taps) * 4;
+    let state_arrays: Vec<_> = if plan.batch == 1 {
+        vec![rec_a, ring_a]
+    } else {
+        row_outputs.into_iter().skip(1).map(Array).collect()
+    };
+    let checked = built.and_then(|()| {
+        if native_output_valid(out_a.0, &[plan.batch, hidden], act, hidden_bytes)
+            && state_arrays.as_chunks::<2>().0.iter().all(|pair| {
+                native_output_valid(pair[0].0, &[vh, vd, kd], Dtype::F32, state_bytes)
+                    && native_output_valid(pair[1].0, &[cd, taps], Dtype::F32, ring_bytes)
+            })
+        {
+            Ok(())
+        } else {
+            Err(failure(label))
+        }
+    });
+    if checked.is_err() {
+        mark_failed();
+    }
+    checked?;
+    let mut arrays = state_arrays.into_iter();
+    let states = (0..plan.batch)
+        .map(|_| {
+            (
+                adapter.resident(
+                    arrays.next().expect("validated rec count"),
+                    Dtype::F32,
+                    vec![vh, vd, kd],
+                    state_bytes,
+                ),
+                adapter.resident(
+                    arrays.next().expect("validated ring count"),
+                    Dtype::F32,
+                    vec![cd, taps],
+                    ring_bytes,
+                ),
+            )
+        })
+        .collect();
+    Ok(CompiledDeltaRows {
+        out: adapter.resident(out_a, act, vec![plan.batch, hidden], hidden_bytes),
+        states,
+    })
+}
+
+impl Context {
     /// Runs one device-routed MoE decode step (`moe.rs` `step_device`, `route_device`, and
     /// `combine`) through one `mlx_compile`d closure and returns the layer output with the route
     /// (ids, gates, health), all lazy. B=1 retains the uncompiled step's shapes and op sequence.
