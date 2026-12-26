@@ -205,22 +205,31 @@ impl CudaContext {
         upload_ns: u64,
         launch_ns: u64,
     ) -> Result<RowScore, EngError> {
-        let sync_started = std::time::Instant::now();
-        stream.synchronize()?;
-        let sync_ns = sync_started.elapsed().as_nanos() as u64;
-        let download_started = std::time::Instant::now();
-        if let Some((xf_buf, xf_offset)) = xf {
-            let mut flag = [0u8; 4];
-            self.download_range(xf_buf.range(xf_offset, 4)?, &mut flag)?;
-            if u32::from_ne_bytes(flag) != 0 {
-                return Err(EngError::BadRequest(
-                    "cuda compact head: weight matrix contains non-finite values".to_owned(),
-                ));
+        let (bytes, sync_ns) = match xf {
+            None => {
+                let started = std::time::Instant::now();
+                let mut bytes = [0u8; 60];
+                out.read_at(stream, 0, &mut bytes)?;
+                (bytes, started.elapsed().as_nanos() as u64)
             }
-        }
-        let mut bytes = [0u8; 60];
-        self.download(out, &mut bytes)?;
-        let download_ns = download_started.elapsed().as_nanos() as u64;
+            Some((xf_buf, xf_offset)) => {
+                self.copy_device_nonoverlapping(
+                    stream,
+                    xf_buf.range(xf_offset, 4)?,
+                    out.range(60, 4)?,
+                )?;
+                let started = std::time::Instant::now();
+                let mut combined = [0u8; 64];
+                out.read_at(stream, 0, &mut combined)?;
+                let sync_ns = started.elapsed().as_nanos() as u64;
+                if u32::from_ne_bytes(combined[60..64].try_into().expect("xf flag word")) != 0 {
+                    return Err(EngError::BadRequest(
+                        "cuda compact head: weight matrix contains non-finite values".to_owned(),
+                    ));
+                }
+                (combined[..60].try_into().expect("row score bytes"), sync_ns)
+            }
+        };
         let decode_started = std::time::Instant::now();
         let decoded = decode_row_score(&bytes, n);
         let decode_ns = decode_started.elapsed().as_nanos() as u64;
@@ -228,8 +237,8 @@ impl CudaContext {
             profile.rows += 1;
             profile.upload_ns += upload_ns;
             profile.launch_ns += launch_ns;
+            // `read_at` combines stream wait and D2H copy in one round trip.
             profile.sync_ns += sync_ns;
-            profile.download_ns += download_ns;
             profile.decode_ns += decode_ns;
         });
         decoded

@@ -1529,7 +1529,8 @@ impl CudaContext {
             .map_err(|_| workspace_in_use())?;
         if lane.is_none() {
             let stream = self.stream()?;
-            let out = DeviceBuffer::allocate(&self.lease, 60)?;
+            let out = DeviceBuffer::allocate(&self.lease, 64)?;
+            self.upload_at(&out, 0, &[0u8; 64])?;
             *lane = Some((stream, out));
         }
         Ok(())
@@ -3251,9 +3252,23 @@ mod f32_projection_tests {
         let w_f32 = upload_floats(&ctx, &f32_weights);
         let full_f32 = ctx.linear_f32(&w_f32, [5, 4], &x).unwrap();
         let want_f32 = compact_row_from_logits(&full_f32, 5, 4, 2).unwrap();
+        let d2h_60_before = ctx
+            .buffer_requests()
+            .ranged_d2h
+            .get(&60)
+            .copied()
+            .unwrap_or(0);
         let got_f32 =
             compact_row_from_score(ctx.linear_row_score_f32(&w_f32, [5, 4], &x, 2, 4).unwrap());
         assert_compact_row_close(&got_f32, &want_f32);
+        assert_eq!(
+            ctx.buffer_requests()
+                .ranged_d2h
+                .get(&60)
+                .copied()
+                .unwrap_or(0),
+            d2h_60_before + 1
+        );
         assert!(ctx.linear_row_score_f32(&w_f32, [5, 4], &x, 4, 4).is_err());
 
         // 2. BF16 row score + non-finite code xf check.
@@ -3297,11 +3312,27 @@ mod f32_projection_tests {
         let w_f8 = ctx.upload(&f8_codes).unwrap();
         let full_f8 = ctx.f8_matvec(&w_f8, 0.5, [4, 4], &x).unwrap();
         let want_f8 = compact_row_from_logits(&full_f8, 4, 4, 3).unwrap();
+        let d2h_64_before = ctx
+            .buffer_requests()
+            .ranged_d2h
+            .get(&64)
+            .copied()
+            .unwrap_or(0);
+        let scalar_before = ctx.scalar_read_requests();
         let got_f8 = compact_row_from_score(
             ctx.f8_matvec_row_score(&w_f8, 0.5, [4, 4], &x, 3, 4)
                 .unwrap(),
         );
         assert_compact_row_close(&got_f8, &want_f8);
+        assert_eq!(
+            ctx.buffer_requests()
+                .ranged_d2h
+                .get(&64)
+                .copied()
+                .unwrap_or(0),
+            d2h_64_before + 1
+        );
+        assert_eq!(ctx.scalar_read_requests(), scalar_before);
         assert!(
             ctx.f8_matvec_row_score(&w_f8, 0.0, [4, 4], &x, 3, 4)
                 .is_err()
