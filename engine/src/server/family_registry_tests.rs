@@ -354,3 +354,45 @@ fn family_metadata_matches_all_server_and_protocol_tables() {
         family_registry::KvCacheSlot::None
     );
 }
+
+/// Every concrete family in `FAMILY_METADATA` (excluding the `qwen` alias resolved prior to
+/// admission) must have a branch in `admission::plan_runtime_memory_demand_for_budget` rather
+/// than falling through to `"unrecognized family"`.
+#[test]
+fn all_registered_families_have_admission_planners() {
+    use super::family_registry;
+
+    let missing_dir = tempfile::tempdir().expect("tempdir");
+    for entry in family_registry::FAMILY_METADATA {
+        if entry.name == crate::family::QWEN_FAMILY {
+            continue;
+        }
+        let engine = EngineConfig {
+            id: entry.name.to_string(),
+            model_dir: missing_dir.path().to_path_buf(),
+            tokenizer_dir: missing_dir.path().to_path_buf(),
+            family: entry.name.to_string(),
+            model: Some(entry.name.to_string()),
+            context_limit: Some(4096),
+            fake: None,
+            flash_next: None,
+            qwen36: None,
+            nemotron: None,
+            gemma4: None,
+            think_replay: None,
+            notice_toolwrap: None,
+            spell_check: None,
+            spell_check_terms: None,
+            prefix_reuse: None,
+            kv_cache: None,
+            slo: None,
+        };
+        if let Err(err) = super::admission::plan_runtime_memory_demand(&engine) {
+            assert!(
+                !err.contains("unrecognized family"),
+                "family {} fell through admission dispatch: {err}",
+                entry.name
+            );
+        }
+    }
+}

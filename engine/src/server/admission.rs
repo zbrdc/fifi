@@ -59,7 +59,7 @@ use crate::family::{
     gemma::gemma4,
     gguf_model, gguf_select,
     inkling::{inkling2, inkling2_mini},
-    nemochonk,
+    muse_glimmer, nemochonk,
     nemotron::{nemotron_h_moe, nemotron35},
     qwen::flash_next,
     qwen::qwen36,
@@ -412,6 +412,7 @@ pub(crate) fn plan_runtime_memory_demand_for_budget(
         f if f == sensenova::FAMILY => plan_sensenova_demand(engine, budget),
         f if f == nemochonk::FAMILY => plan_nemochonk_demand(engine, budget),
         f if f == crate::family::mellum::FAMILY => plan_mellum_demand(engine),
+        f if f == muse_glimmer::FAMILY => plan_muse_glimmer_demand(engine),
         other => Err(refuse_plan(
             engine,
             format!("unrecognized family {other:?}"),
@@ -2372,6 +2373,104 @@ fn plan_mellum_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, Stri
         host_persistent_bytes: 0,
         headroom_bytes: DEVICE.load_headroom,
     })
+}
+
+fn plan_muse_glimmer_demand(engine: &EngineConfig) -> Result<RuntimeMemoryDemand, String> {
+    #[cfg(not(any(
+        test,
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )))]
+    {
+        Err(refuse_plan(
+            engine,
+            "Muse Glimmer GGUF requires --features native-cuda on Linux or --features native-metal on Apple Silicon",
+        ))
+    }
+    #[cfg(any(
+        test,
+        all(feature = "native-cuda", target_os = "linux"),
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    {
+        let candidates = gguf_select::of_architecture(&engine.model_dir, muse_glimmer::ARCH)
+            .map_err(|e| map_eng_err(engine, e))?;
+        let selected = candidates
+            .first()
+            .ok_or_else(|| refuse_plan(engine, "no valid Muse Glimmer GGUF checkpoint resolved"))?;
+        // Matches start_muse_glimmer in server/run.rs.
+        let limits = crate::weights::GgufLimits {
+            max_header_bytes: 128 << 20,
+            max_tensor_bytes: 8 << 30,
+        };
+        let (weights, files) = resolve_single_or_split_gguf_any_type(&selected.path, limits)
+            .map_err(|e| map_eng_err(engine, e))?;
+        require_nonempty_files(engine, &files)?;
+        let spec = muse_glimmer::recipe::MuseGlimmerGgufSpec::from_weights(&weights)
+            .map_err(|e| map_eng_err(engine, e))?;
+        let header = weights.header();
+        let (weights_device_bytes, expansion_bytes) = sum_non_expert_gguf_bytes(header);
+        let inference_state_bytes = muse_glimmer_kv_bytes(engine, &spec)?;
+        let keep_free = embed_table_keep_free_bytes(header);
+        Ok(RuntimeMemoryDemand {
+            family: engine.family.clone(),
+            referenced_files: files.unique_files,
+            unique_file_bytes: files.unique_bytes,
+            deduplicated_links: files.deduplicated_links,
+            weights_device_bytes,
+            expansion_and_repack_bytes: expansion_bytes,
+            inference_state_bytes,
+            workspace_and_peak_bytes: DEVICE.spare_min,
+            persistent_and_staging_bytes: keep_free.saturating_add(DEVICE.load_unplanned),
+            host_pinned_and_staging_bytes: files.unique_bytes.min(DEVICE.part_charge),
+            host_persistent_bytes: 0,
+            headroom_bytes: DEVICE.load_headroom,
+        })
+    }
+}
+
+#[cfg(any(
+    test,
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+fn muse_glimmer_kv_bytes(
+    engine: &EngineConfig,
+    spec: &muse_glimmer::recipe::MuseGlimmerGgufSpec,
+) -> Result<u64, String> {
+    const PIECE_ROWS: u64 = 512;
+    let swa_layers = spec.is_swa.iter().filter(|&&swa| swa).count() as u64;
+    let full_layers = (spec.block_count as u64).saturating_sub(swa_layers);
+    let row = KvRowShape {
+        heads_kv: spec.heads_kv as u64,
+        head_dim: spec.head_dim as u64,
+    };
+    let q8_kv = step_q8_kv_enabled_with_default(spec.heads_q, spec.heads_kv, spec.head_dim, false)
+        .map_err(|e| map_eng_err(engine, e))?;
+    let full_fmt = if q8_kv {
+        KvFormat::INT8_G32
+    } else {
+        KvFormat::F16
+    };
+    let full_per_pos = full_fmt
+        .layer_position_bytes(row)
+        .map_err(|e| map_eng_err(engine, e))?;
+    let swa_per_pos = KvFormat::F16
+        .layer_position_bytes(row)
+        .map_err(|e| map_eng_err(engine, e))?;
+    // Matches start_muse_glimmer default (`spec.context.min(32_768)`) in server/run.rs.
+    let target_ctx = match engine.context_limit {
+        Some(limit) => u64::from(limit).min(spec.context as u64),
+        None => (spec.context as u64).min(32_768),
+    };
+    let swa_slots = (spec.sliding_window as u64).saturating_add(PIECE_ROWS);
+    let swa_bytes = swa_layers
+        .saturating_mul(swa_slots)
+        .saturating_mul(swa_per_pos);
+    let full_bytes = full_layers
+        .saturating_mul(target_ctx)
+        .saturating_mul(full_per_pos);
+    Ok(swa_bytes.saturating_add(full_bytes))
 }
 
 #[cfg(test)]
