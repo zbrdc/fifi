@@ -1,5 +1,5 @@
 //! The per-step routing store of the capture-preserving telemetry stage
-//! (`Q36_ROUTE_STAGE=1`): the D2 successor of the eager `route_capture` spike. The CUDA step
+//! (`Q36_ROUTE_STAGE=1`). The CUDA step
 //! D2D-copies each MoE layer's router picks (ids, weights, shared gate) into a staging buffer as
 //! part of its ordinary enqueued work — launch-only copies, legal inside a graph capture, so a
 //! captured step refreshes the stage on every replay — and reads the whole buffer back once per
@@ -11,11 +11,19 @@
 //! advances [`NEXT`], and concurrent decode sessions interleave (one engine, one decode step in
 //! practice). When off, a step carries one env read at construction and `Option` checks.
 
-use super::route_capture::LayerPicks;
 use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+/// One layer's router picks: the pick ids (i32, `-1` is the router-fault value), the
+/// renormalized pick weights, and the shared-expert gate.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LayerPicks {
+    pub(crate) ids: Vec<i32>,
+    pub(crate) weights: Vec<f32>,
+    pub(crate) shared_gate: f32,
+}
 
 /// The env opt-in: `1` arms the stage, any other value (including unset) leaves it off.
 pub(crate) const VAR: &str = "Q36_ROUTE_STAGE";

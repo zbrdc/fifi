@@ -115,11 +115,6 @@ pub(crate) mod recipe;
     not(all(feature = "native-cuda", target_os = "linux")),
     allow(dead_code, reason = "CUDA decode step is the active producer")
 )]
-pub(crate) mod route_capture;
-#[cfg_attr(
-    not(all(feature = "native-cuda", target_os = "linux")),
-    allow(dead_code, reason = "CUDA decode step is the active producer")
-)]
 pub(crate) mod route_stage;
 pub(crate) mod session_park;
 pub(crate) mod slot_request;

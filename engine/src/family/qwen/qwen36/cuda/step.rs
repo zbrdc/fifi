@@ -417,10 +417,6 @@ pub(crate) struct QwenResidentStep<'a> {
     /// The bytes of the last logits row read back (little-endian f32).
     logits_bytes: Vec<u8>,
     shortlist_on: bool,
-    /// The routing readback spike (`Q36_ROUTE_CAPTURE=1`, `route_capture`): when on, each
-    /// decode step runs EAGER and reads the router picks back after every MoE block. A
-    /// diagnostic measurement opt-in, not a serving feature (see `route_capture`).
-    route_capture: bool,
     /// The env flag of the capture-preserving stage (Q36_ROUTE_STAGE=1): when on, the plain-MoE
     /// layers' router picks are D2D-staged inside the step's enqueued work (graph-capture legal)
     /// and read back once per token. EXL3 and tiered layouts are refused at step time.
@@ -582,13 +578,13 @@ fn stage_route_layer(
 fn read_staged_route(
     stage: &mut RouteStage,
     stream: &DeviceStream,
-) -> Result<Vec<crate::family::route_capture::LayerPicks>, EngError> {
+) -> Result<Vec<crate::family::route_stage::LayerPicks>, EngError> {
     stage.buffer.read_at(stream, 0, &mut stage.bytes)?;
     let layer = stage.bytes.chunks(stage.stride).map(|row| {
         let word = |at: usize| {
             u32::from_le_bytes(row[4 * at..4 * at + 4].try_into().expect("stage row word"))
         };
-        crate::family::route_capture::LayerPicks {
+        crate::family::route_stage::LayerPicks {
             ids: (0..stage.top_k).map(|i| word(i) as i32).collect(),
             weights: (0..stage.top_k)
                 .map(|i| f32::from_bits(word(stage.top_k + i)))
@@ -799,11 +795,6 @@ impl<'a> QwenResidentStep<'a> {
             m_sess_cap: DEFAULT_CUDA_PREFILL_CHUNK,
             logits_bytes: vec![0; f32_bytes(vocab)?],
             shortlist_on: device_shortlist_enabled(std::env::var(SHORTLIST_VAR).ok().as_deref()),
-            route_capture: crate::family::route_capture::enabled(
-                std::env::var(crate::family::route_capture::VAR)
-                    .ok()
-                    .as_deref(),
-            ),
             route_stage_on,
             route_stage,
             shortlist_bytes: [0; shortlist::RESULT_BYTES],
@@ -1804,14 +1795,11 @@ impl<'a> QwenResidentStep<'a> {
                 "step: a tiered step needs attach_tiered before its first token".to_owned(),
             ));
         }
-        // The spike instruments the plain gguf MoE arm only, so it refuses the layouts it
-        // cannot record (silently partial picks would poison the measurement). The stage is
-        // refused with it: it stages the same arm.
-        if (self.route_capture || self.route_stage_on) && self.tiered_mode {
+        // The stage instruments the plain gguf MoE arm only, so it refuses the layouts it
+        // cannot record (silently partial picks would poison the measurement).
+        if self.route_stage_on && self.tiered_mode {
             return Err(EngError::BadRequest(
-                "step: Q36_ROUTE_CAPTURE and Q36_ROUTE_STAGE cover the plain MoE arm only, not \
-                 tiered"
-                    .to_owned(),
+                "step: Q36_ROUTE_STAGE covers the plain MoE arm only, not tiered".to_owned(),
             ));
         }
         let mut plan = self.readback_plan(want_logits)?;
@@ -1835,17 +1823,13 @@ impl<'a> QwenResidentStep<'a> {
         let admitted = self.state.enqueue_rows(STEP_ROWS)?;
         let mut entered = 0;
         // The layer trace needs per-layer readbacks, which cannot live inside a captured
-        // graph: a traced run stays EAGER and claims one step index for its layers. The
-        // routing spike readback is eager for the same reason.
+        // graph: a traced run stays EAGER and claims one step index for its layers.
         let trace_step = if super::super::trace::trace_enabled() {
             super::super::trace::begin_step()
         } else {
             None
         };
-        if self.route_capture {
-            crate::family::route_capture::begin_step();
-        }
-        let mode = if trace_step.is_some() || self.route_capture {
+        let mode = if trace_step.is_some() {
             Mode::Eager
         } else {
             next_mode(
@@ -1866,23 +1850,6 @@ impl<'a> QwenResidentStep<'a> {
             Ok(how) => how,
             Err(error) => return Err(self.fail(entered, error)),
         };
-        // The first two staged steps log their picks once: a bench log then carries the sanity
-        // evidence that the readback held real picks (top-k ids below n_expert, no -1 fault,
-        // renormalized weights) without any extra surface.
-        if self.route_capture
-            && let Some((step, layers)) = crate::family::route_capture::staged()
-            && step < 2
-            && let (Some(first), Some(last)) = (layers.first(), layers.last())
-        {
-            eprintln!(
-                "q36 route capture: step {step} staged {} layers; first ids {:?} weights {:?} gate {:.4}; last ids {:?}",
-                layers.len(),
-                first.ids,
-                first.weights,
-                first.shared_gate,
-                last.ids
-            );
-        }
         let pair = self.read_back(&plan).inspect_err(|_| self.state.poison())?;
         if let Some(stage) = self.route_stage.as_mut() {
             // The one host readback of the stage (see `RouteStage`): the stream is drained by
@@ -2092,8 +2059,6 @@ impl<'a> QwenResidentStep<'a> {
     /// record. The start block is written before it and the read-back follows it. `entered` counts
     /// the ops that were entered, the failing one included. Opt-in research activation capture is
     /// another eager-only exception: one synchronous read after Moe(19), before arena reuse. The
-    /// routing readback spike (`Q36_ROUTE_CAPTURE`, `route_capture`) is the last one: three
-    /// synchronous reads after every plain-MoE block, so a step with it on stays EAGER. The
     /// capture-preserving stage (`Q36_ROUTE_STAGE`, `route_stage`) is launch-only like the rest
     /// of the body: its per-layer D2D staging copies enqueue on the owned stream and become
     /// memcpy nodes of a captured graph (the host readback runs after the body, beside
@@ -2207,46 +2172,6 @@ impl<'a> QwenResidentStep<'a> {
         super::super::trace::write_step_row(step, layer, &row)
     }
 
-    /// The routing spike readback of one MoE block: the pick ids, pick weights and shared gate
-    /// of `route`, each copied out with one stream-ordered `read_at` (so the first syncs the
-    /// block, the next two read final data). The caller gates on `route_capture` and a block
-    /// that ran clean; the picks land in the staged slot in launch order.
-    fn capture_route_picks(
-        &self,
-        stream: &DeviceStream,
-        route: &RouteBufs<'_>,
-        top_k: usize,
-    ) -> Result<(), EngError> {
-        let read = |range: &DeviceRange<'_>, bytes: usize| -> Result<Vec<u8>, EngError> {
-            let mut raw = vec![0u8; bytes];
-            range.buffer().read_at(stream, range.offset(), &mut raw)?;
-            Ok(raw)
-        };
-        let ids = read(&route.ids, top_k * size_of::<i32>())?
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|word| i32::from_le_bytes(*word))
-            .collect();
-        let weights = read(&route.weights, top_k * size_of::<f32>())?
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|word| f32::from_le_bytes(*word))
-            .collect();
-        let shared_gate = f32::from_le_bytes(
-            read(&route.shared_gate, size_of::<f32>())?
-                .as_chunks::<4>()
-                .0[0],
-        );
-        crate::family::route_capture::record(crate::family::route_capture::LayerPicks {
-            ids,
-            weights,
-            shared_gate,
-        });
-        Ok(())
-    }
-
     fn run_op(
         &self,
         op: StepOp,
@@ -2347,13 +2272,10 @@ impl<'a> QwenResidentStep<'a> {
                         Some((m, at)) => m.record_moe_sub(op, *at, s),
                         None => Ok(()),
                     });
-                if block.is_ok() {
-                    if let Some(stage) = &self.route_stage {
-                        stage_route_layer(ctx, s, stage, layer, &bufs.route)?;
-                    }
-                    if self.route_capture {
-                        self.capture_route_picks(s, &bufs.route, self.moe_dims.top_k)?;
-                    }
+                if block.is_ok()
+                    && let Some(stage) = &self.route_stage
+                {
+                    stage_route_layer(ctx, s, stage, layer, &bufs.route)?;
                 }
                 block
             }
@@ -2757,7 +2679,6 @@ impl<'a> QwenResidentStep<'a> {
             && self.shortlist_on
             && self.marks.is_none()
             && !self.sync_each
-            && !self.route_capture
             && !self.route_stage_on
             && !super::super::trace::trace_enabled()
     }
