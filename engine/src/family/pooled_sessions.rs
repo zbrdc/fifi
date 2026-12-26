@@ -5451,6 +5451,129 @@ impl<E: PartHost> PooledSessions<E> {
     fn session_lease_cells(&self, session: &PooledSession<E::Part>) -> usize {
         session.slot.inner.borrow().lease.cells()
     }
+
+    fn preserves_warm_for_prefix(&self, has_prefix_boundary: bool) -> bool {
+        self.effective_park_mode() == SessionParkMode::Auto
+            && !self.single
+            && !self.warm_idle.is_empty()
+            && has_prefix_boundary
+    }
+
+    fn compute_cell_room_for_slot(
+        &self,
+        slot: &Rc<SeqSlot<E::Part>>,
+        credit_id: u64,
+        slot_needs_rec: bool,
+    ) -> (CellRoom, usize) {
+        let warm_cells: usize = self
+            .warm_idle
+            .iter()
+            .map(|e| e.lease.cells().saturating_add(e.recurrent_credit_cells()))
+            .sum();
+        let idle_cells = self.idle_slot_cells_excluding(slot);
+        let rec_overhead = if slot_needs_rec {
+            self.next_recurrent_credit_cells_for_new_slot()
+        } else {
+            0
+        };
+        let mut room = CellRoom {
+            reachable: slot
+                .inner
+                .borrow()
+                .lease
+                .reachable()
+                .saturating_add(warm_cells)
+                .saturating_add(idle_cells)
+                .saturating_sub(rec_overhead),
+            ceiling: self.ceiling,
+            share: INITIAL_CELLS,
+        };
+        // Expand `room` against `StepProgressiveKvCoordinator` FIRST so bursts that fit in free
+        // VRAM + progressive KV (and Honeycomb warm_idle parking) do not prematurely trigger MoE
+        // expert eviction merely because `self.ceiling == base_pool_total`.
+        if let Some(coord) = self.step.progressive_kv() {
+            let logical = coord.logical_max_tokens().min(self.max_pool_ceiling);
+            let (cur_pop, cur_cred) = coord.session_state(credit_id);
+            let reclaimable_other = self.reclaimable_progressive_credits(credit_id);
+            let other_outstanding = coord
+                .outstanding_credits()
+                .saturating_sub(cur_pop.saturating_add(cur_cred))
+                .saturating_sub(reclaimable_other);
+            let prog_avail = logical.saturating_sub(other_outstanding);
+            let pool_expandable = logical.saturating_sub(self.pool.total());
+            room.reachable = room
+                .reachable
+                .saturating_add(pool_expandable)
+                .min(prog_avail);
+            room.ceiling = logical;
+        }
+        (room, rec_overhead)
+    }
+
+    fn prepare_progressive_turn_for_reset(
+        &mut self,
+        slot: &Rc<SeqSlot<E::Part>>,
+        credit_id: u64,
+        cells: usize,
+        prompt_tokens: usize,
+        completion_limit: Option<u32>,
+        has_prefix_boundary: bool,
+    ) -> Result<()> {
+        // Reclaim cheaper Honeycomb `warm_idle` / idle GPU parts BEFORE progressive KV growth
+        // checks physical VRAM, avoiding unnecessary expert eviction when idle KV reclamation
+        // already covers the request's physical KV planes + overhead floor. Preserve `warm_idle`
+        // intact when `has_prefix_boundary` is eligible for zero-copy adoption right below.
+        let preserve_warm_for_prefix = self.preserves_warm_for_prefix(has_prefix_boundary);
+        if !preserve_warm_for_prefix {
+            let held = slot.inner.borrow().lease.cells();
+            let part_bytes = self.step.part_bytes_at(cells);
+            let recorded_kv_credit = self.recorded_kv_credit_bytes_for_slot(slot);
+            let effective_floor = crate::family::mem::DEVICE
+                .runtime_overhead_floor
+                .saturating_add(
+                    self.protected_device_outstanding_commitments(part_bytes, recorded_kv_credit),
+                );
+            if self
+                .free_device_bytes()
+                .is_some_and(|free| free < part_bytes.saturating_add(effective_floor))
+            {
+                self.reclaim_idle_kv_only_with_credit(
+                    cells.saturating_sub(held),
+                    part_bytes,
+                    recorded_kv_credit,
+                    0,
+                )?;
+            }
+        }
+        // Reserve physical KV capacity and run expert cache contraction BEFORE committing
+        // cells from `CellPool`.
+        let res = self.reserve_progressive_turn(
+            credit_id,
+            0,
+            Self::sizing_turn_credit(preserve_warm_for_prefix, slot, cells),
+        );
+        self.map_alloc_err(res)?;
+        let est_decode = completion_limit.map_or(INITIAL_CELLS, |c| c as usize);
+        let _ = self.step_phase_turn(WorkloadTurn {
+            fresh_prefill_tokens: prompt_tokens,
+            decode_tokens: est_decode,
+            cold_storage: ExecutorOps::has_disk_tier(&self.step),
+        })?;
+        Ok(())
+    }
+
+    fn rollback_progressive_credit_after_failure(
+        &mut self,
+        slot: &Rc<SeqSlot<E::Part>>,
+        credit_id: u64,
+    ) {
+        if !self.slot_holds_physical_backing(slot) {
+            self.release_progressive_credit(credit_id);
+        } else {
+            let held = slot.inner.borrow().lease.cells();
+            let _ = self.reserve_progressive_turn(credit_id, 0, held);
+        }
+    }
 }
 
 impl<E: PartHost> ExecutorOps for PooledSessions<E> {
@@ -5662,12 +5785,6 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         if self.effective_park_mode() == SessionParkMode::Eager {
             self.reclaim_idle_for_demand(0, 0)?;
         }
-        let warm_cells: usize = self
-            .warm_idle
-            .iter()
-            .map(|e| e.lease.cells().saturating_add(e.recurrent_credit_cells()))
-            .sum();
-        let idle_cells = self.idle_slot_cells_excluding(&st.slot);
         let slot_needs_rec = !self.single
             && self.recurrent_backed_sessions.is_some()
             && st.slot.inner.borrow().recurrent_credit.is_none()
@@ -5676,48 +5793,13 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
                 .resident
                 .as_ref()
                 .is_some_and(|resident| Rc::ptr_eq(resident, &st.slot));
-        let rec_overhead = if slot_needs_rec {
-            self.next_recurrent_credit_cells_for_new_slot()
-        } else {
-            0
-        };
-        let mut room = CellRoom {
-            reachable: st
-                .slot
-                .inner
-                .borrow()
-                .lease
-                .reachable()
-                .saturating_add(warm_cells)
-                .saturating_add(idle_cells)
-                .saturating_sub(rec_overhead),
-            ceiling: self.ceiling,
-            share: INITIAL_CELLS,
-        };
         let request = CellRequest {
             prompt: prompt_tokens,
             completion: Some(admission_room(completion_limit)),
         };
         let credit_id = st.slot.inner.borrow().credit_id;
-        // Expand `room` against `StepProgressiveKvCoordinator` FIRST so bursts that fit in free
-        // VRAM + progressive KV (and Honeycomb warm_idle parking) do not prematurely trigger MoE
-        // expert eviction merely because `self.ceiling == base_pool_total`.
-        if let Some(coord) = self.step.progressive_kv() {
-            let logical = coord.logical_max_tokens().min(self.max_pool_ceiling);
-            let (cur_pop, cur_cred) = coord.session_state(credit_id);
-            let reclaimable_other = self.reclaimable_progressive_credits(credit_id);
-            let other_outstanding = coord
-                .outstanding_credits()
-                .saturating_sub(cur_pop.saturating_add(cur_cred))
-                .saturating_sub(reclaimable_other);
-            let prog_avail = logical.saturating_sub(other_outstanding);
-            let pool_expandable = logical.saturating_sub(self.pool.total());
-            room.reachable = room
-                .reachable
-                .saturating_add(pool_expandable)
-                .min(prog_avail);
-            room.ceiling = logical;
-        }
+        let (mut room, rec_overhead) =
+            self.compute_cell_room_for_slot(&st.slot, credit_id, slot_needs_rec);
         // If current reachable cells (or current ceiling) still cannot fit the request (e.g.
         // fixed-ceiling non-progressive mode or saturated progressive logical ceiling) and
         // physical MoE eviction can unlock additional KV cells, run demand-driven reclamation
@@ -5737,97 +5819,20 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             let recorded_kv_credit = self.recorded_kv_credit_bytes_for_slot(&st.slot);
             self.reclaim_idle_for_demand_with_credit(need_more, need_bytes, recorded_kv_credit)?;
             self.rebalance_recurrent_credits();
-            let rec_overhead_now = if slot_needs_rec {
-                self.next_recurrent_credit_cells_for_new_slot()
-            } else {
-                0
-            };
-            let warm_cells_now: usize = self
-                .warm_idle
-                .iter()
-                .map(|e| e.lease.cells().saturating_add(e.recurrent_credit_cells()))
-                .sum();
-            let idle_cells_now = self.idle_slot_cells_excluding(&st.slot);
-            room.reachable = st
-                .slot
-                .inner
-                .borrow()
-                .lease
-                .reachable()
-                .saturating_add(warm_cells_now)
-                .saturating_add(idle_cells_now)
-                .saturating_sub(rec_overhead_now);
-            room.ceiling = self.ceiling;
-            if let Some(coord) = self.step.progressive_kv() {
-                let logical = coord.logical_max_tokens().min(self.max_pool_ceiling);
-                let (cur_pop, cur_cred) = coord.session_state(credit_id);
-                let reclaimable_other = self.reclaimable_progressive_credits(credit_id);
-                let other_outstanding = coord
-                    .outstanding_credits()
-                    .saturating_sub(cur_pop.saturating_add(cur_cred))
-                    .saturating_sub(reclaimable_other);
-                let prog_avail = logical.saturating_sub(other_outstanding);
-                let pool_expandable = logical.saturating_sub(self.pool.total());
-                room.reachable = room
-                    .reachable
-                    .saturating_add(pool_expandable)
-                    .min(prog_avail);
-                room.ceiling = logical;
-            }
+            (room, _) = self.compute_cell_room_for_slot(&st.slot, credit_id, slot_needs_rec);
         }
         let cells = self.map_alloc_err(session_cells_or_queue(request, room))?;
         if self.step.progressive_kv().is_some() {
-            // Reclaim cheaper Honeycomb `warm_idle` / idle GPU parts BEFORE progressive KV growth
-            // checks physical VRAM, avoiding unnecessary expert eviction when idle KV reclamation
-            // already covers the request's physical KV planes + overhead floor. Preserve `warm_idle`
-            // intact when `has_prefix_boundary` is eligible for zero-copy adoption right below.
-            let preserve_warm_for_prefix = self.effective_park_mode() == SessionParkMode::Auto
-                && !self.single
-                && !self.warm_idle.is_empty()
-                && has_prefix_boundary;
-            if !preserve_warm_for_prefix {
-                let held = st.slot.inner.borrow().lease.cells();
-                let part_bytes = self.step.part_bytes_at(cells);
-                let recorded_kv_credit = self.recorded_kv_credit_bytes_for_slot(&st.slot);
-                let effective_floor =
-                    crate::family::mem::DEVICE
-                        .runtime_overhead_floor
-                        .saturating_add(self.protected_device_outstanding_commitments(
-                            part_bytes,
-                            recorded_kv_credit,
-                        ));
-                if self
-                    .free_device_bytes()
-                    .is_some_and(|free| free < part_bytes.saturating_add(effective_floor))
-                {
-                    self.reclaim_idle_kv_only_with_credit(
-                        cells.saturating_sub(held),
-                        part_bytes,
-                        recorded_kv_credit,
-                        0,
-                    )?;
-                }
-            }
-            // Reserve physical KV capacity and run expert cache contraction BEFORE committing
-            // cells from `CellPool`.
-            let res = self.reserve_progressive_turn(
+            self.prepare_progressive_turn_for_reset(
+                &st.slot,
                 credit_id,
-                0,
-                Self::sizing_turn_credit(preserve_warm_for_prefix, &st.slot, cells),
-            );
-            self.map_alloc_err(res)?;
-            let est_decode = completion_limit.map_or(INITIAL_CELLS, |c| c as usize);
-            let _ = self.step_phase_turn(WorkloadTurn {
-                fresh_prefill_tokens: prompt_tokens,
-                decode_tokens: est_decode,
-                cold_storage: ExecutorOps::has_disk_tier(&self.step),
-            })?;
+                cells,
+                prompt_tokens,
+                completion_limit,
+                has_prefix_boundary,
+            )?;
         }
-        if self.effective_park_mode() == SessionParkMode::Auto
-            && !self.single
-            && !self.warm_idle.is_empty()
-            && has_prefix_boundary
-        {
+        if self.preserves_warm_for_prefix(has_prefix_boundary) {
             st.core = DecodeSession::default();
             st.slot.inner.borrow_mut().pending_target_cells = Some(cells);
             self.sync_allocated_cells();
@@ -5840,12 +5845,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
         };
         let least = min_session_cells(prompt_tokens, completion_limit, least_cap).unwrap_or(cells);
         if let Err(err) = self.resize_for_request(st, cells, least) {
-            if !self.slot_holds_physical_backing(&st.slot) {
-                self.release_progressive_credit(credit_id);
-            } else {
-                let held = st.slot.inner.borrow().lease.cells();
-                let _ = self.reserve_progressive_turn(credit_id, 0, held);
-            }
+            self.rollback_progressive_credit_after_failure(&st.slot, credit_id);
             return Err(err);
         }
         let actual_leased = st.slot.inner.borrow().lease.cells();
@@ -5853,12 +5853,7 @@ impl<E: PartHost> ExecutorOps for PooledSessions<E> {
             let _ = self.reserve_progressive_turn(credit_id, 0, actual_leased);
         }
         if let Err(err) = self.reset(st) {
-            if !self.slot_holds_physical_backing(&st.slot) {
-                self.release_progressive_credit(credit_id);
-            } else {
-                let held = st.slot.inner.borrow().lease.cells();
-                let _ = self.reserve_progressive_turn(credit_id, 0, held);
-            }
+            self.rollback_progressive_credit_after_failure(&st.slot, credit_id);
             return Err(err);
         }
         Ok(())
