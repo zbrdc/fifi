@@ -1086,6 +1086,7 @@ where
 {
     driver: TokenDriver<D, F>,
     shape: SnapshotShape,
+    load_identity: Option<(String, crate::family::step::layout::QsaIndexFormat)>,
     slot_tags: std::cell::RefCell<Vec<StateSlot>>,
     /// True after `decode_to_logits` queues `HeadRequest::Resident` until drained.
     pending_health: std::cell::Cell<bool>,
@@ -1110,9 +1111,21 @@ where
         Ok(Self {
             driver,
             shape,
+            load_identity: None,
             slot_tags: std::cell::RefCell::new(Vec::new()),
             pending_health: std::cell::Cell::new(false),
         })
+    }
+
+    /// Retains the load-time weights digest and QSA index format for optional numerical reporting.
+    /// An empty weights digest clears the identity.
+    pub(in crate::family::qwen::flash_next) fn with_load_identity(
+        mut self,
+        weights_hex: String,
+        index_format: crate::family::step::layout::QsaIndexFormat,
+    ) -> Self {
+        self.load_identity = (!weights_hex.is_empty()).then_some((weights_hex, index_format));
+        self
     }
 
     /// Advances the driver to the stepper's position and mirrors the active part's poison.
@@ -1322,6 +1335,16 @@ where
 
     fn supports_full_snapshot(&self) -> bool {
         true
+    }
+
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        let (weights, index_format) = self.load_identity.as_ref()?;
+        Some(self.shape.numerical_terms(
+            weights.clone(),
+            "flash-next-cuda-qsa".to_string(),
+            crate::family::step::snapshot::StepEncoding::Canonical,
+            vec![format!("qsa_index={index_format:?}")],
+        ))
     }
 
     fn export_snapshot(&self, rows: usize) -> Result<Option<StateSnapshot>> {

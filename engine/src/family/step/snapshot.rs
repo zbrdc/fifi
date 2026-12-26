@@ -221,12 +221,13 @@ pub(crate) fn snapshot_plane_bytes_with_transform(
         .ok_or_else(|| EngError::MemoryPlan("step state snapshot sink sidecar overflows".into()))
 }
 
-#[cfg(any(test, feature = "native-cuda", feature = "native-metal"))]
 pub(crate) enum StepEncoding {
     #[cfg(any(test, feature = "native-metal"))]
     Metal,
     #[cfg(any(test, feature = "native-cuda"))]
     Cuda { rope_digest: [u8; 32] },
+    /// Position encoding already lives inside [`SnapshotShape::describe_canonical`].
+    Canonical,
 }
 
 impl SnapshotShape {
@@ -440,13 +441,6 @@ impl SnapshotShape {
     }
 
     /// Returns a copy with explicit `position_encoding`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "explicit position encoding builder for tests and layout callers"
-        )
-    )]
     pub(crate) fn with_position_encoding(mut self, encoding: PositionEncoding) -> Self {
         self.position_encoding = Some(encoding);
         self
@@ -582,7 +576,6 @@ impl SnapshotShape {
     /// Identity of a loaded step, independent of whether a disk tier is open.
     /// Metal embeds position encoding in the shape; CUDA's plan carries
     /// RoPE separately. Preserve the existing Metal digest stream.
-    #[cfg(any(test, feature = "native-cuda", feature = "native-metal"))]
     pub(crate) fn numerical_terms(
         &self,
         weights: String,
@@ -597,6 +590,7 @@ impl SnapshotShape {
             StepEncoding::Cuda { rope_digest } => digest_of("cuda-kv-v1", &(rope_digest, layout)),
             #[cfg(any(test, feature = "native-metal"))]
             StepEncoding::Metal => digest_of("metal-kv-v1", &layout),
+            StepEncoding::Canonical => digest_of("canonical-kv-v1", &layout),
         };
         NumericalTerms {
             weights: Some(weights),

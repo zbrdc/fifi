@@ -466,6 +466,10 @@ mod cuda {
             <CpuForward as TokenStepper>::kv_transform(&self.forward)
         }
 
+        fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+            <CpuForward as TokenStepper>::numerical_terms(&self.forward)
+        }
+
         fn bind_resource_ledger(
             &self,
             ledger: &Arc<crate::family::mem::resource_ledger::ResourceLedger>,

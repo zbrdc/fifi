@@ -1060,6 +1060,9 @@ mod test_harness {
         fn moe_heat_counts(&self) -> Option<crate::family::mem::moe_heat::MoeHeatCountsSnapshot> {
             self.card().moe_heat_counts()
         }
+        fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+            self.card().numerical_terms()
+        }
         fn moe_evict_report(&self) -> Option<MoeEvictReport> {
             self.card().moe_evict_report()
         }

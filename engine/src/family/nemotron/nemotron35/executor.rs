@@ -36,7 +36,6 @@ impl<S: WeightSource> NemotronSession<S> {
         self.tokens.clear_tokens();
     }
 
-    #[cfg(test)]
     pub(super) fn stack(&self) -> &NemotronStack<S> {
         &self.stack
     }
@@ -55,6 +54,7 @@ pub(crate) struct NemotronExecutor<S> {
     ledger: std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
     fork: NemotronFork<S>,
     reuse: Option<HostSnapshotReuse>,
+    numerical_terms: Option<crate::family::execution_identity::NumericalTerms>,
     source: PhantomData<fn() -> S>,
 }
 
@@ -110,6 +110,7 @@ impl<S: WeightSource> NemotronExecutor<S> {
                 ledger,
                 fork,
                 reuse,
+                numerical_terms: None,
                 source: PhantomData,
             },
             NemotronSession {
@@ -117,6 +118,28 @@ impl<S: WeightSource> NemotronExecutor<S> {
                 tokens: DecodeSession::default(),
             },
         ))
+    }
+
+    /// Captures load-time numerical identity once from the loaded stack and weights digest without
+    /// depending on prefix reuse or disk tiers. An empty weights digest clears the identity.
+    pub(crate) fn with_load_identity(
+        mut self,
+        stack: &NemotronStack<S>,
+        weights_hex: String,
+    ) -> Self {
+        use crate::family::step::snapshot::{SnapshotShape, StepEncoding};
+        self.numerical_terms = (!weights_hex.is_empty())
+            .then_some(())
+            .and_then(|()| SnapshotShape::from_layout(stack.state_layout(), 0).ok())
+            .map(|shape| {
+                shape.numerical_terms(
+                    weights_hex,
+                    stack.numeric_path(),
+                    StepEncoding::Canonical,
+                    Vec::new(),
+                )
+            });
+        self
     }
 
     #[cfg(test)]
@@ -386,6 +409,10 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
     /// logprobs, sample capture, and active grammar masks draw through `Sampler::sample`.
     fn enforces_output_constraints(&self) -> bool {
         true
+    }
+
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        self.numerical_terms.clone()
     }
 
     fn max_seqs(&self) -> usize {
@@ -1971,5 +1998,45 @@ mod tests {
             t_reopen.restore_prefix(&mut t_st2, &prompt).unwrap(),
             tip_key.len()
         );
+    }
+
+    #[test]
+    fn numerical_terms_bind_weights_and_ignore_prefix_reuse() {
+        use crate::family::execution_identity::EngineNumericalIdentity;
+        let control = Arc::new(Mutex::new(Control::default()));
+        let st_a = stack(8, control.clone(), false);
+        let (plain, _) = NemotronExecutor::new(st_a, vec![3]).unwrap();
+        assert!(plain.numerical_terms().is_none());
+
+        let st_empty = stack(8, control.clone(), false);
+        let (empty_exec, _) =
+            NemotronExecutor::new(stack(8, control.clone(), false), vec![3]).unwrap();
+        assert!(
+            empty_exec
+                .with_load_identity(&st_empty, String::new())
+                .numerical_terms()
+                .is_none()
+        );
+
+        let st_b = stack(8, control.clone(), false);
+        let (with_a, _) = NemotronExecutor::new(stack(8, control.clone(), false), vec![3]).unwrap();
+        let with_a = with_a.with_load_identity(&st_b, "weights-a".into());
+        let with_a_reuse = NemotronExecutor::new(stack(8, control.clone(), false), vec![3])
+            .unwrap()
+            .0
+            .with_prefix_reuse(true)
+            .unwrap()
+            .with_load_identity(&st_b, "weights-a".into());
+        let with_b = NemotronExecutor::new(stack(8, control, false), vec![3])
+            .unwrap()
+            .0
+            .with_load_identity(&st_b, "weights-b".into());
+
+        let id_a = EngineNumericalIdentity::new(with_a.numerical_terms().expect("terms a"));
+        let id_a_reuse =
+            EngineNumericalIdentity::new(with_a_reuse.numerical_terms().expect("terms a reuse"));
+        let id_b = EngineNumericalIdentity::new(with_b.numerical_terms().expect("terms b"));
+        assert_eq!(id_a.digest, id_a_reuse.digest);
+        assert_ne!(id_a.digest, id_b.digest);
     }
 }

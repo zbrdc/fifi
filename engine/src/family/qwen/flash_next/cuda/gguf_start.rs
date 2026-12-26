@@ -249,7 +249,8 @@ fn make(
         feeds,
         driver_shape(&shape, layers, positions, rules.sampler_vocab),
     )?;
-    let device = FlashDeviceStep::new(driver)?;
+    let device =
+        FlashDeviceStep::new(driver)?.with_load_identity(weights_hex.clone(), index_format);
     let shape = device.snapshot_shape();
     let (prefix_limits, disk, armed) = staged_disk_config(
         prefix_reuse,

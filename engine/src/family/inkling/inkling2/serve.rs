@@ -214,13 +214,28 @@ pub fn start_engine(
             );
         }
         let snapshot_shape = forward.snapshot_spec().shape()?;
+        let t_digest = std::time::Instant::now();
+        let weights_hex = CpuForward::weights_identity_digest(&model_dir)?;
+        let weights_digest_ms = t_digest.elapsed().as_secs_f64() * 1e3;
+        if !weights_hex.is_empty() {
+            let numeric_path =
+                forward.disk_numeric_path(backend, prefill_rows, draft_digest.as_deref());
+            let enc_shape = snapshot_shape
+                .clone()
+                .with_position_encoding(PositionEncoding::Relative);
+            forward.numerical_terms = Some(enc_shape.numerical_terms(
+                weights_hex.clone(),
+                numeric_path,
+                crate::family::step::snapshot::StepEncoding::Canonical,
+                Vec::new(),
+            ));
+        }
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if backend == TextBackend::Cuda
             && speculator.is_none()
             && settings.prefix_reuse
             && forward.has_resident_attention()
         {
-            let weights_hex = CpuForward::weights_identity_digest(&model_dir)?;
             let numeric_path = forward.disk_numeric_path(backend, prefill_rows, None);
             let armed = forward.arm_honeycomb_park(
                 &weights_hex,
@@ -252,9 +267,6 @@ pub fn start_engine(
                 );
                 None
             } else {
-                let t_digest = std::time::Instant::now();
-                let weights_hex = CpuForward::weights_identity_digest(&model_dir)?;
-                let weights_digest_ms = t_digest.elapsed().as_secs_f64() * 1e3;
                 let numeric_path =
                     forward.disk_numeric_path(backend, prefill_rows, draft_digest.as_deref());
                 let backend_tag = match backend {
@@ -1033,6 +1045,10 @@ impl TokenStepper for CpuForward {
 
     fn kv_transform(&self) -> crate::family::kv_format::KvTransformMeta {
         self.device_kv_formats_and_transform().2
+    }
+
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        self.numerical_terms.clone()
     }
 
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]

@@ -185,11 +185,11 @@ pub fn start_engine(
             let stack = build_stack(admitted, spec, source, state)?;
             let max_seqs = usize::try_from(owned.max_seqs.unwrap_or(1))
                 .map_err(|_| config_error("max_seqs exceeds host limits"))?;
+            let weights_hex = crate::weights::sha256_hex(&crate::weights::pack_digest(
+                &model,
+                crate::weights::Hidden::Skipped,
+            )?);
             let reuse = if prefix_reuse {
-                let weights_hex = crate::weights::sha256_hex(&crate::weights::pack_digest(
-                    &model,
-                    crate::weights::Hidden::Skipped,
-                )?);
                 let backend_tag = if owned.backend == "cuda" {
                     "cuda.single-card"
                 } else {
@@ -203,7 +203,7 @@ pub fn start_engine(
                         backend_tag,
                         kv_cache_owned.as_ref(),
                         true,
-                        weights_hex,
+                        weights_hex.clone(),
                         &text_identity,
                         stack.state_layout(),
                         stack.numeric_path(),
@@ -215,6 +215,7 @@ pub fn start_engine(
             };
             let (executor, session) =
                 NemotronExecutor::new_with_reuse(stack, eos, max_seqs, reuse)?;
+            let executor = executor.with_load_identity(session.stack(), weights_hex);
             announce(owned.context_limit);
             Ok((executor, session))
         },
