@@ -259,174 +259,217 @@ impl ThinkingSchema {
                 }
                 Ok(())
             }
-            Self::BooleanFlag { .. } => {
-                if let Some(effort) = control.effort
-                    && !matches!(effort, ReasoningEffort::None | ReasoningEffort::High)
-                    && strict
-                {
-                    return Err(EngError::BadRequest(format!(
-                        "{label} supports binary thinking (reasoning_effort none or high), not {}",
-                        effort.as_str()
-                    )));
-                }
-                if matches!(control.mode, ThinkingMode::Off)
-                    || control.effort == Some(ReasoningEffort::None)
-                {
-                    context.insert("enable_thinking".to_string(), json!(false));
-                } else if matches!(control.mode, ThinkingMode::On) || control.effort.is_some() {
-                    context.insert("enable_thinking".to_string(), json!(true));
-                }
-                Ok(())
-            }
-            Self::FlagAndEffort { .. } => {
-                if let Some(effort) = control.effort
-                    && matches!(effort, ReasoningEffort::Minimal | ReasoningEffort::Max)
-                    && strict
-                {
-                    return Err(EngError::BadRequest(format!(
-                        "{label} supports reasoning_effort none, low, medium, high, or xhigh, not {}",
-                        effort.as_str()
-                    )));
-                }
-                if matches!(control.mode, ThinkingMode::Off)
-                    || control.effort == Some(ReasoningEffort::None)
-                {
-                    context.insert("enable_thinking".to_string(), json!(false));
-                } else if matches!(control.mode, ThinkingMode::On) || control.effort.is_some() {
-                    context.insert("enable_thinking".to_string(), json!(true));
-                    if let Some(effort) = control.effort {
-                        let mapped = match effort {
-                            ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
-                            ReasoningEffort::Medium => "medium",
-                            ReasoningEffort::High
-                            | ReasoningEffort::XHigh
-                            | ReasoningEffort::Max => "xhigh",
-                            ReasoningEffort::None => unreachable!(),
-                        };
-                        context.insert("reasoning_effort".to_string(), json!(mapped));
-                    }
-                }
-                Ok(())
-            }
+            Self::BooleanFlag { .. } => apply_boolean_flag(label, control, strict, context),
+            Self::FlagAndEffort { .. } => apply_flag_and_effort(label, control, strict, context),
             Self::FlagAndNamedEfforts { efforts, .. } => {
-                if let Some(effort) = control.effort
-                    && !efforts.contains(&effort.as_str())
-                    && strict
-                {
-                    return Err(EngError::BadRequest(format!(
-                        "{label} supports reasoning_effort {}, not {}",
-                        efforts.join(", "),
-                        effort.as_str()
-                    )));
-                }
-                if matches!(control.mode, ThinkingMode::Off)
-                    || control.effort == Some(ReasoningEffort::None)
-                {
-                    context.insert("enable_thinking".to_string(), json!(false));
-                } else if matches!(control.mode, ThinkingMode::On) || control.effort.is_some() {
-                    context.insert("enable_thinking".to_string(), json!(true));
-                    if let Some(effort) = control.effort {
-                        context.insert("reasoning_effort".to_string(), json!(effort.as_str()));
-                    }
-                }
-                Ok(())
+                apply_flag_and_named_efforts(label, efforts, control, strict, context)
             }
             Self::FlagAndMediumBool { .. } => {
-                if let Some(effort) = control.effort
-                    && matches!(
-                        effort,
-                        ReasoningEffort::Minimal
-                            | ReasoningEffort::Low
-                            | ReasoningEffort::XHigh
-                            | ReasoningEffort::Max
-                    )
-                    && strict
-                {
-                    return Err(EngError::BadRequest(format!(
-                        "{label} supports reasoning_effort none, medium, or high, not {}",
-                        effort.as_str()
-                    )));
-                }
-                if matches!(control.mode, ThinkingMode::Off)
-                    || control.effort == Some(ReasoningEffort::None)
-                {
-                    context.insert("enable_thinking".to_string(), json!(false));
-                } else if matches!(control.mode, ThinkingMode::On) || control.effort.is_some() {
-                    context.insert("enable_thinking".to_string(), json!(true));
-                    if let Some(effort) = control.effort {
-                        let medium = matches!(
-                            effort,
-                            ReasoningEffort::Minimal
-                                | ReasoningEffort::Low
-                                | ReasoningEffort::Medium
-                        );
-                        context.insert("medium_effort".to_string(), json!(medium));
-                    }
-                }
-                Ok(())
+                apply_flag_and_medium_bool(label, control, strict, context)
             }
             Self::EffortOnly { default, efforts } => {
-                if matches!(control.mode, ThinkingMode::Off)
-                    || control.effort == Some(ReasoningEffort::None)
-                {
-                    if strict {
-                        return Err(EngError::BadRequest(format!(
-                            "{label} always reasons and does not accept thinking off"
-                        )));
-                    }
-                    context.insert("reasoning_effort".to_string(), json!(default));
-                    return Ok(());
-                }
-                if let Some(effort) = control.effort {
-                    if efforts.contains(&effort.as_str()) {
-                        context.insert("reasoning_effort".to_string(), json!(effort.as_str()));
-                    } else if strict {
-                        return Err(EngError::BadRequest(format!(
-                            "{label} supports reasoning_effort {}, not {}",
-                            efforts.join(", "),
-                            effort.as_str()
-                        )));
-                    } else {
-                        context.insert("reasoning_effort".to_string(), json!(default));
-                    }
-                } else {
-                    context.insert("reasoning_effort".to_string(), json!(default));
-                }
-                Ok(())
+                apply_effort_only(label, default, efforts, control, strict, context)
             }
             Self::EffortSpectrum { default_off } => {
-                if control.effort == Some(ReasoningEffort::Max) && strict {
-                    return Err(EngError::BadRequest(format!(
-                        "{label} supports reasoning_effort none, minimal, low, medium, high, or xhigh, not max"
-                    )));
-                }
-                match (control.mode, control.effort) {
-                    (ThinkingMode::Off, _) | (_, Some(ReasoningEffort::None)) => {
-                        context.insert("reasoning_effort".to_string(), json!("none"));
-                        context.insert("enable_thinking".to_string(), json!(false));
-                    }
-                    (_, Some(effort)) => {
-                        let mapped = match effort {
-                            ReasoningEffort::Max => "xhigh",
-                            other => other.as_str(),
-                        };
-                        context.insert("reasoning_effort".to_string(), json!(mapped));
-                        context.insert("enable_thinking".to_string(), json!(true));
-                    }
-                    (ThinkingMode::On, None) => {
-                        context.insert("reasoning_effort".to_string(), json!("high"));
-                        context.insert("enable_thinking".to_string(), json!(true));
-                    }
-                    (ThinkingMode::Default, None) => {
-                        if default_off {
-                            context.insert("reasoning_effort".to_string(), json!("none"));
-                        }
-                    }
-                }
-                Ok(())
+                apply_effort_spectrum(label, default_off, control, strict, context)
             }
         }
     }
+}
+
+fn is_thinking_off(control: ThinkingControl) -> bool {
+    matches!(control.mode, ThinkingMode::Off) || control.effort == Some(ReasoningEffort::None)
+}
+
+fn set_enable_thinking(control: ThinkingControl, context: &mut Map<String, Value>) -> bool {
+    if is_thinking_off(control) {
+        context.insert("enable_thinking".to_string(), json!(false));
+        false
+    } else if matches!(control.mode, ThinkingMode::On) || control.effort.is_some() {
+        context.insert("enable_thinking".to_string(), json!(true));
+        true
+    } else {
+        false
+    }
+}
+
+fn apply_boolean_flag(
+    label: &'static str,
+    control: ThinkingControl,
+    strict: bool,
+    context: &mut Map<String, Value>,
+) -> Result<(), EngError> {
+    if let Some(effort) = control.effort
+        && !matches!(effort, ReasoningEffort::None | ReasoningEffort::High)
+        && strict
+    {
+        return Err(EngError::BadRequest(format!(
+            "{label} supports binary thinking (reasoning_effort none or high), not {}",
+            effort.as_str()
+        )));
+    }
+    set_enable_thinking(control, context);
+    Ok(())
+}
+
+fn apply_flag_and_effort(
+    label: &'static str,
+    control: ThinkingControl,
+    strict: bool,
+    context: &mut Map<String, Value>,
+) -> Result<(), EngError> {
+    if let Some(effort) = control.effort
+        && matches!(effort, ReasoningEffort::Minimal | ReasoningEffort::Max)
+        && strict
+    {
+        return Err(EngError::BadRequest(format!(
+            "{label} supports reasoning_effort none, low, medium, high, or xhigh, not {}",
+            effort.as_str()
+        )));
+    }
+    if set_enable_thinking(control, context)
+        && let Some(effort) = control.effort
+    {
+        let mapped = match effort {
+            ReasoningEffort::Minimal | ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High | ReasoningEffort::XHigh | ReasoningEffort::Max => "xhigh",
+            ReasoningEffort::None => unreachable!(),
+        };
+        context.insert("reasoning_effort".to_string(), json!(mapped));
+    }
+    Ok(())
+}
+
+fn apply_flag_and_named_efforts(
+    label: &'static str,
+    efforts: &'static [&'static str],
+    control: ThinkingControl,
+    strict: bool,
+    context: &mut Map<String, Value>,
+) -> Result<(), EngError> {
+    if let Some(effort) = control.effort
+        && !efforts.contains(&effort.as_str())
+        && strict
+    {
+        return Err(EngError::BadRequest(format!(
+            "{label} supports reasoning_effort {}, not {}",
+            efforts.join(", "),
+            effort.as_str()
+        )));
+    }
+    if set_enable_thinking(control, context)
+        && let Some(effort) = control.effort
+    {
+        context.insert("reasoning_effort".to_string(), json!(effort.as_str()));
+    }
+    Ok(())
+}
+
+fn apply_flag_and_medium_bool(
+    label: &'static str,
+    control: ThinkingControl,
+    strict: bool,
+    context: &mut Map<String, Value>,
+) -> Result<(), EngError> {
+    if let Some(effort) = control.effort
+        && matches!(
+            effort,
+            ReasoningEffort::Minimal
+                | ReasoningEffort::Low
+                | ReasoningEffort::XHigh
+                | ReasoningEffort::Max
+        )
+        && strict
+    {
+        return Err(EngError::BadRequest(format!(
+            "{label} supports reasoning_effort none, medium, or high, not {}",
+            effort.as_str()
+        )));
+    }
+    if set_enable_thinking(control, context)
+        && let Some(effort) = control.effort
+    {
+        let medium = matches!(
+            effort,
+            ReasoningEffort::Minimal | ReasoningEffort::Low | ReasoningEffort::Medium
+        );
+        context.insert("medium_effort".to_string(), json!(medium));
+    }
+    Ok(())
+}
+
+fn apply_effort_only(
+    label: &'static str,
+    default: &'static str,
+    efforts: &'static [&'static str],
+    control: ThinkingControl,
+    strict: bool,
+    context: &mut Map<String, Value>,
+) -> Result<(), EngError> {
+    if is_thinking_off(control) {
+        if strict {
+            return Err(EngError::BadRequest(format!(
+                "{label} always reasons and does not accept thinking off"
+            )));
+        }
+        context.insert("reasoning_effort".to_string(), json!(default));
+        return Ok(());
+    }
+    if let Some(effort) = control.effort {
+        if efforts.contains(&effort.as_str()) {
+            context.insert("reasoning_effort".to_string(), json!(effort.as_str()));
+        } else if strict {
+            return Err(EngError::BadRequest(format!(
+                "{label} supports reasoning_effort {}, not {}",
+                efforts.join(", "),
+                effort.as_str()
+            )));
+        } else {
+            context.insert("reasoning_effort".to_string(), json!(default));
+        }
+    } else {
+        context.insert("reasoning_effort".to_string(), json!(default));
+    }
+    Ok(())
+}
+
+fn apply_effort_spectrum(
+    label: &'static str,
+    default_off: bool,
+    control: ThinkingControl,
+    strict: bool,
+    context: &mut Map<String, Value>,
+) -> Result<(), EngError> {
+    if control.effort == Some(ReasoningEffort::Max) && strict {
+        return Err(EngError::BadRequest(format!(
+            "{label} supports reasoning_effort none, minimal, low, medium, high, or xhigh, not max"
+        )));
+    }
+    match (control.mode, control.effort) {
+        (ThinkingMode::Off, _) | (_, Some(ReasoningEffort::None)) => {
+            context.insert("reasoning_effort".to_string(), json!("none"));
+            context.insert("enable_thinking".to_string(), json!(false));
+        }
+        (_, Some(effort)) => {
+            let mapped = match effort {
+                ReasoningEffort::Max => "xhigh",
+                other => other.as_str(),
+            };
+            context.insert("reasoning_effort".to_string(), json!(mapped));
+            context.insert("enable_thinking".to_string(), json!(true));
+        }
+        (ThinkingMode::On, None) => {
+            context.insert("reasoning_effort".to_string(), json!("high"));
+            context.insert("enable_thinking".to_string(), json!(true));
+        }
+        (ThinkingMode::Default, None) => {
+            if default_off {
+                context.insert("reasoning_effort".to_string(), json!("none"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// How reasoning spans are delimited in decoded text and generation suffixes.
