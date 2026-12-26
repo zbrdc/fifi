@@ -1022,7 +1022,7 @@ impl<'a> ExtraReadRingsGuard<'a> {
             match ODirectRing::new(
                 NonZeroUsize::MIN,
                 NonZeroU64::new((CHUNK_BYTES as u64) + SECTOR).expect("a nonzero span"),
-                aligned_buffer(CHUNK_BYTES + SECTOR as usize),
+                aligned_ring_buffer(),
             ) {
                 Ok(ring) => {
                     out.rings.push(ring);
@@ -1484,29 +1484,32 @@ pub(crate) struct KvDisk {
     _lock: std::fs::File,
 }
 
-/// Sector-aligned read buffers handed back by closed caches. The ring takes `'static` memory, so
-/// a buffer is allocated once and reused by every later open instead of leaking a new one.
+/// Sector-aligned read buffers handed back by closed caches. Every ring uses the same fixed
+/// `CHUNK_BYTES + SECTOR` span, so `SPARE_BUFFERS` only retains one buffer size instead of
+/// leaking distinct allocations across opens.
+const RING_BUFFER_BYTES: usize = CHUNK_BYTES + SECTOR as usize;
+
 static SPARE_BUFFERS: Mutex<Vec<&'static mut [u8]>> = Mutex::new(Vec::new());
 
-/// A sector-aligned buffer of `bytes`: a spare of that size, else a fresh allocation.
-fn aligned_buffer(bytes: usize) -> &'static mut [u8] {
+/// A sector-aligned ring buffer of `RING_BUFFER_BYTES`: a spare, else a fresh allocation.
+fn aligned_ring_buffer() -> &'static mut [u8] {
     let spare = {
         let mut spares = SPARE_BUFFERS
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         spares
             .iter()
-            .position(|buffer| buffer.len() == bytes)
+            .position(|buffer| buffer.len() == RING_BUFFER_BYTES)
             .map(|at| spares.swap_remove(at))
     };
     if let Some(buffer) = spare {
         return buffer;
     }
     let slop = SECTOR as usize;
-    let backing = Box::leak(vec![0u8; bytes + slop].into_boxed_slice());
+    let backing = Box::leak(vec![0u8; RING_BUFFER_BYTES + slop].into_boxed_slice());
     let base = backing.as_ptr() as usize;
     let skip = (slop - base % slop) % slop;
-    &mut backing[skip..skip + bytes]
+    &mut backing[skip..skip + RING_BUFFER_BYTES]
 }
 
 fn credential_scope() -> H32 {
@@ -2738,7 +2741,7 @@ impl KvDisk {
                 ODirectRing::new(
                     NonZeroUsize::MIN,
                     NonZeroU64::new((CHUNK_BYTES as u64) + SECTOR).expect("a nonzero span"),
-                    aligned_buffer(CHUNK_BYTES + SECTOR as usize),
+                    aligned_ring_buffer(),
                 )
                 .map_err(|e| format!("the read ring: {e}"))?,
             );
@@ -3242,7 +3245,7 @@ impl KvDisk {
             match ODirectRing::new(
                 NonZeroUsize::MIN,
                 NonZeroU64::new((CHUNK_BYTES as u64) + SECTOR).expect("a nonzero span"),
-                aligned_buffer(CHUNK_BYTES + SECTOR as usize),
+                aligned_ring_buffer(),
             ) {
                 Ok(ring) => self.rings.push(ring),
                 Err(_) => break,

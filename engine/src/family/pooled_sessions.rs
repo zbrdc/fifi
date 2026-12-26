@@ -2399,7 +2399,18 @@ impl<E: PartHost> PooledSessions<E> {
         let mut idle = self.idle.take().expect("the idle part is present");
         self.step.swap_part(&mut idle);
         if Rc::strong_count(&left) == 1 {
-            let _ = self.step.sync_for_reclaim();
+            if let Err(err) = self.step.sync_for_reclaim() {
+                tracing::warn!(
+                    operation = "deactivate_reclaim_fence",
+                    family = E::LABEL,
+                    outcome = "failed",
+                    "sync_for_reclaim failed during force_deactivate"
+                );
+                eprintln!(
+                    "{}: sync_for_reclaim failed during force_deactivate: {err:?}",
+                    E::LABEL
+                );
+            }
             E::invalidate_part_graphs(&mut idle);
         }
         left.inner.borrow_mut().part = Some(idle);
