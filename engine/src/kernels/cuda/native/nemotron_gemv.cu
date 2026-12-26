@@ -106,6 +106,7 @@ __global__ void argmax_row(const float *y, size_t rows, void *scratch) {
         float *values = static_cast<float *>(scratch);
         values[1] = best_value[0];
         words[2] = any_nonfinite[0] ? 1u : 0u;
+        words[3] = 0u;
     }
 }
 

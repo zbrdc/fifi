@@ -53,7 +53,8 @@ extern "C" {
  * scratch must be a device region of at least 16 bytes, 4-byte aligned, and
  * disjoint from weight and from the workspace regions. The adapter writes the
  * winning index (little-endian u32) to scratch + 0, its logit (f32) to
- * scratch + 4, and a non-finite flag (u32) to scratch + 8.
+ * scratch + 4, a non-finite flag (u32) to scratch + 8, and a reserved zero
+ * (u32) to scratch + 12.
  * out_host must have at least 8 bytes and receives the index and logit only.
  * The lowest index wins a tie. If any y value is not finite, the call returns
  * INFERENCE_CUDA_INVALID_ARGUMENT and leaves out_host unchanged.
