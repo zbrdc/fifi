@@ -29,6 +29,7 @@ unsafe extern "C" {
         out_bus_id: *mut u8,
         out_l2_cache_bytes: *mut c_int,
         out_max_persisting_l2_bytes: *mut c_int,
+        out_max_access_policy_window_bytes: *mut c_int,
     ) -> c_int;
 }
 
@@ -37,9 +38,10 @@ unsafe extern "C" {
 #[allow(dead_code)]
 pub(in crate::kernels::cuda) const BUS_ID_BYTES: usize = 16;
 
-/// The static device facts the tuner prices against: multiprocessor count,
-/// compute capability, PCI bus id (for the sysfs link read), total L2 cache
-/// bytes, and maximum persisting L2 carve-out bytes (`0` when unavailable).
+/// Static device facts priced against by tuning and policy checks: multiprocessor count,
+/// compute capability, PCI bus id (for the sysfs link read), total L2 cache bytes, maximum
+/// persisting L2 carve-out bytes (`0` for unsupported devices), and maximum access-policy window
+/// bytes (`0` for unsupported devices).
 // The production caller is the tuner line in the next commit.
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -49,6 +51,7 @@ pub(crate) struct DeviceAttributes {
     pub bus_id: String,
     pub l2_cache_bytes: u64,
     pub max_persisting_l2_bytes: u64,
+    pub max_access_policy_window_bytes: u64,
 }
 
 // The production caller is the tuner line in the next commit.
@@ -60,6 +63,7 @@ pub(crate) fn device_attributes() -> Result<DeviceAttributes, c_int> {
     let mut bus_id = [0u8; BUS_ID_BYTES];
     let mut l2_cache_bytes: c_int = 0;
     let mut max_persisting_l2_bytes: c_int = 0;
+    let mut max_access_policy_window_bytes: c_int = 0;
     // SAFETY: every out pointer is a live, writable buffer for the whole
     // call; the adapter keeps no pointer after it returns.
     let status = unsafe {
@@ -70,6 +74,7 @@ pub(crate) fn device_attributes() -> Result<DeviceAttributes, c_int> {
             bus_id.as_mut_ptr(),
             &mut l2_cache_bytes,
             &mut max_persisting_l2_bytes,
+            &mut max_access_policy_window_bytes,
         )
     };
     if status == STATUS_OK {
@@ -83,6 +88,7 @@ pub(crate) fn device_attributes() -> Result<DeviceAttributes, c_int> {
             bus_id: String::from_utf8_lossy(&bus_id[..end]).into_owned(),
             l2_cache_bytes: l2_cache_bytes.max(0) as u64,
             max_persisting_l2_bytes: max_persisting_l2_bytes.max(0) as u64,
+            max_access_policy_window_bytes: max_access_policy_window_bytes.max(0) as u64,
         })
     } else {
         Err(status)
@@ -151,13 +157,14 @@ mod tests {
             "a discrete card has a bus id"
         );
         eprintln!(
-            "device attributes: sm={} cc={}.{} bus={} l2={} max_persist={}",
+            "device attributes: sm={} cc={}.{} bus={} l2={} max_persist={} max_win={}",
             attributes.sm_count,
             attributes.compute_capability.0,
             attributes.compute_capability.1,
             attributes.bus_id,
             attributes.l2_cache_bytes,
             attributes.max_persisting_l2_bytes,
+            attributes.max_access_policy_window_bytes,
         );
     }
 
@@ -181,12 +188,14 @@ mod tests {
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
+                std::ptr::null_mut(),
             )
         };
         assert_eq!(status, STATUS_INVALID_ARGUMENT);
         let (mut sm, mut maj, mut min, mut bus) = (0, 0, 0, [0u8; BUS_ID_BYTES]);
         let mut l2 = 0;
         let mut persist = 0;
+        let mut max_win = 0;
         // SAFETY: non-null outs are live locals; null out must be rejected before any write.
         let status_l2 = unsafe {
             device_attributes_raw(
@@ -196,6 +205,7 @@ mod tests {
                 bus.as_mut_ptr(),
                 std::ptr::null_mut(),
                 &mut persist,
+                &mut max_win,
             )
         };
         assert_eq!(status_l2, STATUS_INVALID_ARGUMENT);
@@ -208,8 +218,22 @@ mod tests {
                 bus.as_mut_ptr(),
                 &mut l2,
                 std::ptr::null_mut(),
+                &mut max_win,
             )
         };
         assert_eq!(status_persist, STATUS_INVALID_ARGUMENT);
+        // SAFETY: same guard for max access-policy window out pointer.
+        let status_win = unsafe {
+            device_attributes_raw(
+                &mut sm,
+                &mut maj,
+                &mut min,
+                bus.as_mut_ptr(),
+                &mut l2,
+                &mut persist,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(status_win, STATUS_INVALID_ARGUMENT);
     }
 }

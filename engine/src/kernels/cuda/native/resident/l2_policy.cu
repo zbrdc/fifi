@@ -18,25 +18,8 @@ bool query_caps(inference_cuda_l2_policy_caps *out, Failure &failure) {
     if (!failure.ok()) {
         return false;
     }
-    int l2 = 0, max_persist = 0, max_win = 0;
-    if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess || l2 < 0) {
-        l2 = 0;
-    }
-    if (cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev) !=
-            cudaSuccess ||
-        max_persist < 0) {
-        max_persist = 0;
-    }
-    if (cudaDeviceGetAttribute(&max_win, cudaDevAttrMaxAccessPolicyWindowSize, dev) !=
-            cudaSuccess ||
-        max_win < 0) {
-        max_win = 0;
-    }
-    // Consume any benign unsupported-attribute error on older drivers.
-    (void)cudaGetLastError();
-    out->l2_bytes = l2;
-    out->max_persist_bytes = max_persist;
-    out->max_window_bytes = max_win;
+    query_device_l2_attributes(dev, &out->l2_bytes, &out->max_persist_bytes,
+                               &out->max_window_bytes);
     return true;
 }
 

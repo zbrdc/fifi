@@ -165,6 +165,52 @@ static inline int current_cuda_device() {
     return -1;
 }
 
+/* Queries total L2 cache bytes, maximum persisting L2 carve-out bytes, and
+ * maximum access-policy window bytes for `device`. Any non-null out pointer
+ * receives 0 when the driver declines the attribute or reports a negative
+ * value. Drains benign unsupported-attribute runtime errors before returning. */
+static inline void query_device_l2_attributes(int device, int *out_l2_bytes,
+                                              int *out_max_persist_bytes,
+                                              int *out_max_window_bytes) {
+    if (out_l2_bytes != NULL) {
+        int l2 = 0;
+        *out_l2_bytes =
+            (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device) == cudaSuccess &&
+             l2 > 0)
+                ? l2
+                : 0;
+    }
+    if (out_max_persist_bytes != NULL) {
+        int max_persist = 0;
+#if CUDART_VERSION >= 11000
+        *out_max_persist_bytes =
+            (cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize,
+                                    device) == cudaSuccess &&
+             max_persist > 0)
+                ? max_persist
+                : 0;
+#else
+        (void)max_persist;
+        *out_max_persist_bytes = 0;
+#endif
+    }
+    if (out_max_window_bytes != NULL) {
+        int max_win = 0;
+#if CUDART_VERSION >= 11000
+        *out_max_window_bytes =
+            (cudaDeviceGetAttribute(&max_win, cudaDevAttrMaxAccessPolicyWindowSize,
+                                    device) == cudaSuccess &&
+             max_win > 0)
+                ? max_win
+                : 0;
+#else
+        (void)max_win;
+        *out_max_window_bytes = 0;
+#endif
+    }
+    (void)cudaGetLastError();
+}
+
 /* Cached per-device maximum opt-in shared memory per block (0 if unavailable). */
 static inline int max_optin_shared_bytes(int device) {
     if (device < 0 || device >= 32) return 0;
