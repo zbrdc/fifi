@@ -12,10 +12,13 @@ use std::sync::Arc;
 use super::weights::{ACTIVATION_CLAMP, CONV_KERNEL, Geometry, HOUSEHOLDERS, Weights};
 use super::{FAMILY, FfnKind, MixerKind};
 use crate::EngError;
+use crate::family::decode_step::draw::{LazyMaskedDraw, try_draw_masked};
 use crate::family::mem::resource_ledger::ResourceLedger;
 use crate::family::mem::{DEVICE, require_discrete_cuda_host};
 use crate::family::project::cuda::{BorrowedLoader, CudaWeight, CudaWeights, served_admission};
-use crate::family::session::{Kept, TokenStepper};
+use crate::family::sampler::Sampler;
+use crate::family::scoring::{CompactRow, check_compact_row_token};
+use crate::family::session::{Kept, TokenStepper, sample_logits};
 use crate::family::step::attend::dsa;
 use crate::family::step::delta::{self, DeltaNames, DeltaRows, DeltaState, RuleNames};
 use crate::family::step::expert_store_ungated::{
@@ -25,11 +28,16 @@ use crate::family::step::expert_store_ungated::{
 use crate::family::step::ffn;
 use crate::family::step::rows::{Out, Rows, StepIo};
 use crate::family::step::site::StaticHyper;
+use crate::family::step::stepper::compact_row_from_device_range;
+use crate::family::step::tail::{can_shortlist_sample, read_logits_range};
 use crate::kernels::cuda::prefill::gemm_q::gemm_q_act_bytes;
 use crate::kernels::cuda::resident::block_ops::BlockOp;
 use crate::kernels::cuda::resident::embed::EmbedNativeCall;
 use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
 use crate::kernels::cuda::resident::router::{RouterLogitsCall, RouterShape};
+use crate::kernels::cuda::resident::step_params::{
+    ARGMAX_PART_BYTES, ArgmaxCall, MAX_LOGITS, RESULT_PAIR_BYTES, ResultPair, STEP_PARAMS_BYTES,
+};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
 use crate::weights::GgufType;
 
@@ -142,6 +150,10 @@ struct Scratch {
     product_q8: DeviceBuffer,
     fixup: DeviceBuffer,
     logits: DeviceBuffer,
+    argmax_params: DeviceBuffer,
+    argmax_part: DeviceBuffer,
+    argmax_result: DeviceBuffer,
+    masked_draw: LazyMaskedDraw,
 }
 
 pub(crate) struct CudaStep {
@@ -665,6 +677,10 @@ impl CudaStep {
             product_q8: ctx.allocate(gemm_q_act_bytes(max_k, MAX_PIECE)?)?,
             fixup: ctx.allocate(ctx.gemm_q_fixup_bytes()?)?,
             logits: alloc_f32(&ctx, "logits", 1, g.vocab)?,
+            argmax_params: ctx.allocate(STEP_PARAMS_BYTES)?,
+            argmax_part: ctx.allocate(ARGMAX_PART_BYTES)?,
+            argmax_result: ctx.allocate(RESULT_PAIR_BYTES)?,
+            masked_draw: LazyMaskedDraw::default(),
         };
 
         let mut gdp_rings = Vec::with_capacity(gdp_count);
@@ -715,6 +731,54 @@ impl CudaStep {
         tokens: &[u32],
         want_logits: bool,
     ) -> Result<Option<Vec<f32>>, EngError> {
+        self.run_piece_to_logits(tokens, want_logits)?;
+        want_logits.then(|| self.read_logits_checked()).transpose()
+    }
+
+    fn read_logits_checked(&self) -> Result<Vec<f32>, EngError> {
+        let logits = read_logits_range(
+            &self.stream,
+            self.sc.logits.range(0, self.geometry.vocab * F32)?,
+            self.geometry.vocab,
+        )?;
+        if logits.iter().any(|v| !v.is_finite()) {
+            return Err(EngError::Checkpoint(
+                "nemochonk cuda: forward pass produced non-finite logits".into(),
+            ));
+        }
+        Ok(logits)
+    }
+
+    fn pick_device_greedy(
+        &self,
+        sampler: &mut Sampler,
+        sampler_vocab: usize,
+    ) -> Result<u32, EngError> {
+        self.sc
+            .argmax_params
+            .zero_at(&self.stream, 0, STEP_PARAMS_BYTES)?;
+        self.ctx.argmax(
+            &self.stream,
+            ArgmaxCall {
+                n: sampler_vocab,
+                logits: self.sc.logits.range(0, sampler_vocab * F32)?,
+                part: self.sc.argmax_part.range(0, ARGMAX_PART_BYTES)?,
+                params: self.sc.argmax_params.range(0, STEP_PARAMS_BYTES)?,
+                result: Some(self.sc.argmax_result.range(0, RESULT_PAIR_BYTES)?),
+            },
+        )?;
+        let mut pair = [0u8; RESULT_PAIR_BYTES];
+        self.sc.argmax_result.read_at(&self.stream, 0, &mut pair)?;
+        let picked = ResultPair::from_bytes(pair).into_token()?;
+        let id = u32::try_from(picked).map_err(|_| EngError::Backend {
+            operation: "token_pick",
+            message: format!("nemochonk cuda: device picked invalid token {picked}"),
+        })?;
+        sampler.accept_device_greedy(id)?;
+        Ok(id)
+    }
+
+    fn run_piece_to_logits(&mut self, tokens: &[u32], want_logits: bool) -> Result<(), EngError> {
         let n = tokens.len();
         if n == 0 || n > MAX_PIECE {
             return Err(EngError::BadRequest(format!(
@@ -1122,7 +1186,7 @@ impl CudaStep {
 
         self.pos = end_pos;
         if !want_logits {
-            return Ok(None);
+            return Ok(());
         }
         sh_normed.read(
             &io,
@@ -1142,21 +1206,7 @@ impl CudaStep {
                 ncols: 1,
             },
         )?;
-        io.project(io.native("output.weight")?, normed_rows, &self.sc.logits, 1)?;
-        let mut raw_logits = vec![0u8; g.vocab * F32];
-        self.sc.logits.read_at(&self.stream, 0, &mut raw_logits)?;
-        let logits: Vec<f32> = raw_logits
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect();
-        if logits.iter().any(|v| !v.is_finite()) {
-            return Err(EngError::Checkpoint(
-                "nemochonk cuda: forward pass produced non-finite logits".into(),
-            ));
-        }
-        Ok(Some(logits))
+        io.project(io.native("output.weight")?, normed_rows, &self.sc.logits, 1)
     }
 }
 
@@ -1180,6 +1230,84 @@ impl TokenStepper for CudaStep {
                 operation: "nemochonk_logits",
                 message: "missing logits output".into(),
             })
+    }
+
+    fn supports_compact_scoring(&self) -> bool {
+        true
+    }
+
+    fn compact_row(
+        &mut self,
+        token: u32,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<CompactRow>, EngError> {
+        let vocab = self.geometry.vocab;
+        check_compact_row_token(vocab, sampler_vocab, selected)?;
+        if token as usize >= vocab {
+            return Err(EngError::BadRequest(format!(
+                "nemochonk cuda: token {token} outside vocab {vocab}"
+            )));
+        }
+        self.run_piece_to_logits(&[token], true)?;
+        compact_row_from_device_range(
+            &self.ctx,
+            &self.stream,
+            self.sc.logits.range(0, vocab * F32)?,
+            vocab,
+            sampler_vocab,
+            selected,
+        )
+        .map(Some)
+    }
+
+    fn next_token(
+        &mut self,
+        token: u32,
+        sampler: &mut Sampler,
+        sampler_vocab: usize,
+    ) -> Result<u32, EngError> {
+        let vocab = self.geometry.vocab;
+        self.run_piece_to_logits(&[token], true)?;
+        if (1..=vocab).contains(&sampler_vocab) {
+            if sampler.can_take_device_greedy_vocab(sampler_vocab, vocab)
+                && sampler_vocab <= MAX_LOGITS
+            {
+                return self.pick_device_greedy(sampler, sampler_vocab);
+            }
+            let logits = self.sc.logits.range(0, vocab * F32)?;
+            if !sampler.is_grammar_mask_active()
+                && !sampler.has_logits_modifiers()
+                && !sampler.wants_logprobs()
+                && can_shortlist_sample(sampler)
+            {
+                let picked = self.sc.masked_draw.draw_shortlist_range(
+                    &self.ctx,
+                    &self.stream,
+                    logits,
+                    sampler,
+                    sampler_vocab,
+                )?;
+                if sampler.is_constrained() {
+                    sampler.observe_external_token(picked)?;
+                }
+                return Ok(picked);
+            }
+            if let Some(picked) = try_draw_masked(sampler, sampler_vocab, |mask, s| {
+                self.sc.masked_draw.draw_range(
+                    &self.ctx,
+                    &self.stream,
+                    logits,
+                    mask,
+                    s,
+                    sampler_vocab,
+                )
+            })? {
+                return Ok(picked);
+            }
+        }
+        let logits = self.read_logits_checked()?;
+        sample_logits(Self::OPERATION, &logits, sampler, sampler_vocab)
     }
 
     fn fed(&self) -> usize {

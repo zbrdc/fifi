@@ -12,6 +12,8 @@ use crate::{
         kv_format::{KvFormat, KvRowShape},
         math::{delta_rule, dot, dot64, rms_plain, sigmoid, silu, softplus},
         project::Projector,
+        sampler::Sampler,
+        scoring::CompactRow,
         session::{Kept, TokenStepper},
         step::{
             layout::{PositionEncoding, QsaIndexerSpec, RecurrentKind},
@@ -621,6 +623,40 @@ impl TokenStepper for ServeStep {
             Self::Cpu(step) => step.logits(token),
             #[cfg(all(feature = "native-cuda", target_os = "linux"))]
             Self::Cuda(step) => step.logits(token),
+        }
+    }
+
+    fn supports_compact_scoring(&self) -> bool {
+        match self {
+            Self::Cpu(step) => step.supports_compact_scoring(),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::Cuda(step) => step.supports_compact_scoring(),
+        }
+    }
+
+    fn compact_row(
+        &mut self,
+        token: u32,
+        selected: u32,
+        sampler_vocab: usize,
+    ) -> Result<Option<CompactRow>, EngError> {
+        match self {
+            Self::Cpu(step) => step.compact_row(token, selected, sampler_vocab),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::Cuda(step) => step.compact_row(token, selected, sampler_vocab),
+        }
+    }
+
+    fn next_token(
+        &mut self,
+        token: u32,
+        sampler: &mut Sampler,
+        sampler_vocab: usize,
+    ) -> Result<u32, EngError> {
+        match self {
+            Self::Cpu(step) => step.next_token(token, sampler, sampler_vocab),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            Self::Cuda(step) => step.next_token(token, sampler, sampler_vocab),
         }
     }
 
