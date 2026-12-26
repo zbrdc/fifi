@@ -5661,15 +5661,16 @@ fn warm_crc_live_stamp_guards_fallback_and_catches_bit_flip() {
         if let Some(rep_res) = replaced {
             assert!(!rep_res.crc_only, "inode change must re-run full SHA-256");
             assert_eq!(dst, payload);
-            // Flip 1 byte in-place: CRC32C-only must still reject corruption.
+            // Flip 1 byte in-place and pass the post-write stamp so crc_only=true is exercised.
             let mut flipped = payload.clone();
             flipped[len / 3] ^= 0x40;
             std::fs::write(&obj_path, &flipped).unwrap();
+            let post_write_stamp = disk_store::file_stamp(&std::fs::metadata(&obj_path).unwrap());
             let err = disk_store::read_object_verified_direct_buffered_with_stamp(
                 &cache.shared.root,
                 &dep,
                 &mut dst,
-                Some(rep_res.stamp),
+                Some(post_write_stamp),
                 || false,
             );
             assert!(

@@ -875,10 +875,7 @@ impl DiskRoot {
             }
             let marker_path = path.join("CACHE.json");
             let marker = if marker_path.exists() {
-                let file = open_owned(&marker_path, owner_uid)?;
-                let meta = file
-                    .metadata()
-                    .map_err(|e| DiskMiss::Refused(format!("marker read: {e}")))?;
+                let (file, meta) = open_owned(&marker_path, owner_uid)?;
                 if meta.len() > 512 {
                     return Err(corrupt("CACHE.json exceeds 512 bytes"));
                 }
@@ -1009,10 +1006,7 @@ impl DiskRoot {
     /// envelope is not one this build implements.
     pub(crate) fn read_entry(&self, manifest_sha: &H64) -> Result<Manifest, DiskMiss> {
         let path = self.entry_path(manifest_sha);
-        let file = open_owned(&path, self.owner_uid)?;
-        let meta = file
-            .metadata()
-            .map_err(|e| DiskMiss::Refused(format!("entry read: {e}")))?;
+        let (file, meta) = open_owned(&path, self.owner_uid)?;
         if !meta.is_file() || meta.len() > MANIFEST_BYTE_CAP {
             return Err(corrupt(format!(
                 "manifest is {} bytes, over the {MANIFEST_BYTE_CAP} cap; rejected before parsing",
@@ -1308,12 +1302,12 @@ fn sweep_staging(
     Ok(unreclaimed)
 }
 
-/// Opens one file of the root with `O_NOFOLLOW` and validates it on the
-/// open descriptor: a symlink is refused by the open itself, and the uid,
-/// mode, link count and regularity are read from the same file the caller
-/// then reads bytes through. A path check cannot give this — a plain
-/// `File::open` follows a symlink swapped in after it.
-fn open_owned(path: &Path, owner_uid: u32) -> Result<std::fs::File, DiskMiss> {
+/// Opens one file of the root with `O_NOFOLLOW`, validates uid, mode, link
+/// count and regularity on the open descriptor, and returns both the file and
+/// that validated `Metadata` so callers avoid a redundant `fstat(2)` syscall.
+/// A path check cannot give this — a plain `File::open` follows a symlink
+/// swapped in after it.
+fn open_owned(path: &Path, owner_uid: u32) -> Result<(std::fs::File, std::fs::Metadata), DiskMiss> {
     open_owned_with(path, owner_uid, OFlags::NOFOLLOW)
 }
 
@@ -1322,7 +1316,7 @@ fn open_owned_read(
     path: &Path,
     owner_uid: u32,
     allow_page_cache: bool,
-) -> Result<std::fs::File, DiskMiss> {
+) -> Result<(std::fs::File, std::fs::Metadata), DiskMiss> {
     #[cfg(target_os = "linux")]
     let flags = {
         let _ = allow_page_cache;
@@ -1330,7 +1324,7 @@ fn open_owned_read(
     };
     #[cfg(not(target_os = "linux"))]
     let flags = OFlags::NOFOLLOW;
-    let file = open_owned_with(path, owner_uid, flags)?;
+    let (file, meta) = open_owned_with(path, owner_uid, flags)?;
     #[cfg(target_vendor = "apple")]
     if !allow_page_cache {
         rustix::fs::fcntl_nocache(&file, true)
@@ -1338,14 +1332,17 @@ fn open_owned_read(
     }
     #[cfg(not(target_vendor = "apple"))]
     let _ = allow_page_cache;
-    Ok(file)
+    Ok((file, meta))
 }
 
 /// `open_owned` with `O_DIRECT` added for the ring readers: the same
 /// descriptor rule, and the alignment the ring needs. The flag values come
 /// from rustix, which carries the per-arch Linux tables — the literal values
 /// differ between x86_64 and aarch64.
-fn open_owned_direct(path: &Path, owner_uid: u32) -> Result<std::fs::File, DiskMiss> {
+fn open_owned_direct(
+    path: &Path,
+    owner_uid: u32,
+) -> Result<(std::fs::File, std::fs::Metadata), DiskMiss> {
     open_owned_read(path, owner_uid, false)
 }
 
@@ -1446,7 +1443,11 @@ fn try_preadv2_nowait_exact(
     Ok(filled)
 }
 
-fn open_owned_with(path: &Path, owner_uid: u32, flags: OFlags) -> Result<std::fs::File, DiskMiss> {
+fn open_owned_with(
+    path: &Path,
+    owner_uid: u32,
+    flags: OFlags,
+) -> Result<(std::fs::File, std::fs::Metadata), DiskMiss> {
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -1469,7 +1470,7 @@ fn open_owned_with(path: &Path, owner_uid: u32, flags: OFlags) -> Result<std::fs
             "a file of the root is not a regular single-link owner-only file",
         )));
     }
-    Ok(file)
+    Ok((file, meta))
 }
 
 /// The file is a regular single-link owner-only file (`None` when absent)
@@ -1529,10 +1530,7 @@ fn verify_object_bytes(
     crc: H8,
     owner_uid: u32,
 ) -> Result<(), DiskMiss> {
-    let file = open_owned(path, owner_uid)?;
-    let meta = file
-        .metadata()
-        .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
+    let (file, meta) = open_owned(path, owner_uid)?;
     if meta.len() != file_bytes {
         return Err(corrupt(format!(
             "installed object {} is {} bytes on disk, the manifest says {file_bytes}",
@@ -1611,11 +1609,8 @@ pub(crate) fn read_unverified_span(
         )));
     }
     let path = root.object_path(&dep.id);
-    let file = open_owned_direct(&path, root.owner_uid)?;
-    let actual_len = file
-        .metadata()
-        .map_err(|e| DiskMiss::Refused(format!("descriptor stat: {e}")))?
-        .len();
+    let (file, meta) = open_owned_direct(&path, root.owner_uid)?;
+    let actual_len = meta.len();
     if actual_len < dep.file_bytes {
         return Err(corrupt(format!(
             "object {} is {actual_len} bytes on disk, the manifest says {} — truncated",
@@ -1681,99 +1676,6 @@ pub(crate) fn read_object_verified_pipelined(
     read_object_verified_pipelined_with_mode(root, dep, ring, slot, prefetch, false, sink)
 }
 
-/// Fast-path verified buffered read straight into a caller-owned full-object destination buffer,
-/// bypassing the staging `ODirectRing` copy and per-chunk `std::thread::scope` sink hop.
-///
-/// Opens with [`open_owned`] (keeps `O_NOFOLLOW`, regularity, single-link, and owner-only checks).
-/// On Linux, it skips `O_DIRECT`. On Apple, it skips `F_NOCACHE`.
-/// On Linux, it checks [`resident_prefix_bytes`] first and returns `Ok(false)` on a cold or partial
-/// miss so `preadv2(RWF_NOWAIT)` avoids kernel readahead. It reads resident bytes in L2-hot
-/// 256 KiB slices. On non-Linux targets, it reads directly via `pread_at_most`. It applies the same
-/// size bounds, stop check, and SHA-256 + CRC32C checks as
-/// [`read_object_verified_pipelined_with_mode`].
-pub(crate) fn read_object_verified_direct_buffered(
-    root: &DiskRoot,
-    dep: &Dependency,
-    dst: &mut [u8],
-    should_stop: impl Fn() -> bool,
-) -> Result<bool, DiskMiss> {
-    if dep.file_bytes == 0 || dep.file_bytes > OBJECT_BYTE_MAX {
-        return Err(corrupt(format!(
-            "dependency {} is {} bytes, outside 1..={OBJECT_BYTE_MAX}",
-            dep.id, dep.file_bytes
-        )));
-    }
-    if dst.len() as u64 != dep.file_bytes {
-        return Err(DiskMiss::Refused(format!(
-            "direct read buffer for {} is {} bytes, expected {}",
-            dep.id,
-            dst.len(),
-            dep.file_bytes
-        )));
-    }
-    let path = root.object_path(&dep.id);
-    let file = open_owned(&path, root.owner_uid)?;
-    let meta = file
-        .metadata()
-        .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
-    if meta.len() != dep.file_bytes {
-        return Err(corrupt(format!(
-            "object {} is {} bytes on disk, the manifest says {} — truncated or padded",
-            dep.id,
-            meta.len(),
-            dep.file_bytes
-        )));
-    }
-    if should_stop() {
-        return Err(DiskMiss::Refused("the read was stopped".into()));
-    }
-    #[cfg(all(target_os = "linux", not(target_os = "android")))]
-    if resident_prefix_bytes(&file, dep.file_bytes) < dep.file_bytes {
-        return Ok(false);
-    }
-    // Measured L2 sweet spot across Zen 4 (`1 MiB`/core: btrfs `+6.35%`, ext4 `+14.04%` vs 512 KiB)
-    // and M4 Max (`16 MiB` shared: `+0.48%` vs 512 KiB, `+7.94%` vs 8 MiB).
-    const DIRECT_VERIFY_CHUNK: usize = 256 << 10;
-    let mut hasher = crate::digest::FastSha256::new();
-    let mut crc_state = 0xffff_ffff;
-    let mut done = 0usize;
-    while done < dst.len() {
-        if should_stop() {
-            return Err(DiskMiss::Refused("the read was stopped".into()));
-        }
-        let end = (done + DIRECT_VERIFY_CHUNK).min(dst.len());
-        let slice = &mut dst[done..end];
-        #[cfg(all(target_os = "linux", not(target_os = "android")))]
-        let got = try_preadv2_nowait_exact(&file, slice, done as u64)
-            .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
-        #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
-        let got = crate::weights::expert_store::pread_at_most(&file, slice, done as u64)
-            .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
-        if got < slice.len() {
-            #[cfg(all(target_os = "linux", not(target_os = "android")))]
-            return Ok(false);
-            #[cfg(not(all(target_os = "linux", not(target_os = "android"))))]
-            return Err(corrupt(format!(
-                "object {} ended after {} bytes, the manifest says {} — truncated",
-                dep.id,
-                done + got,
-                dep.file_bytes
-            )));
-        }
-        hasher.update(slice);
-        crc_state = crc32c_resume(crc_state, slice);
-        done = end;
-    }
-    let crc_ok = (crc32c_resume(crc_state, &[]) ^ 0xffff_ffff) == u32::from_be_bytes(dep.crc32c.0);
-    if hasher.finalize()[..] != dep.id.0 || !crc_ok {
-        return Err(corrupt(format!(
-            "object {} fails its hash or CRC32C on read-back",
-            dep.id
-        )));
-    }
-    Ok(true)
-}
-
 /// Open-fd file identity used to guard opt-in live-process `CRC32C`-only re-reads.
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1809,18 +1711,10 @@ pub(crate) struct DirectReadStamp {
     pub(crate) crc_only: bool,
 }
 
-/// Opt-in stamp-guarded counterpart of [`read_object_verified_direct_buffered`].
-///
-/// Always enforces `open_owned` (`O_NOFOLLOW`, regular, single-link, owner-only), exact file
-/// length, cooperative stop checks, and full hardware `CRC32C`. On Linux this checks
-/// [`resident_prefix_bytes`] first and returns `Ok(None)` on any cold or partial miss so
-/// `preadv2(RWF_NOWAIT)` never triggers kernel readahead. Skips `SHA-256` solely when
-/// `expected_stamp` matches the open descriptor's
-/// `(dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec)`; any
-/// cold open, external touch, chmod, inode swap, or size change transparently falls back to full
-/// `SHA-256 + CRC32C`.
+/// Shared implementation behind [`read_object_verified_direct_buffered`] and
+/// [`read_object_verified_direct_buffered_with_stamp`].
 #[cfg(unix)]
-pub(crate) fn read_object_verified_direct_buffered_with_stamp(
+fn read_object_verified_direct_buffered_impl(
     root: &DiskRoot,
     dep: &Dependency,
     dst: &mut [u8],
@@ -1842,10 +1736,7 @@ pub(crate) fn read_object_verified_direct_buffered_with_stamp(
         )));
     }
     let path = root.object_path(&dep.id);
-    let file = open_owned(&path, root.owner_uid)?;
-    let meta = file
-        .metadata()
-        .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
+    let (file, meta) = open_owned(&path, root.owner_uid)?;
     if meta.len() != dep.file_bytes {
         return Err(corrupt(format!(
             "object {} is {} bytes on disk, the manifest says {} — truncated or padded",
@@ -1909,6 +1800,47 @@ pub(crate) fn read_object_verified_direct_buffered_with_stamp(
     Ok(Some(DirectReadStamp { stamp, crc_only }))
 }
 
+/// Fast-path verified buffered read straight into a caller-owned full-object destination buffer,
+/// bypassing the staging `ODirectRing` copy and per-chunk `std::thread::scope` sink hop.
+///
+/// Opens with [`open_owned`] (keeps `O_NOFOLLOW`, regularity, single-link, and owner-only checks).
+/// On Linux, it skips `O_DIRECT`. On Apple, it skips `F_NOCACHE`.
+/// On Linux, it checks [`resident_prefix_bytes`] first and returns `Ok(false)` on a cold or partial
+/// miss so `preadv2(RWF_NOWAIT)` avoids kernel readahead. It reads resident bytes in L2-hot
+/// 256 KiB slices. On non-Linux targets, it reads directly via `pread_at_most`. It applies the same
+/// size bounds, stop check, and SHA-256 + CRC32C checks as
+/// [`read_object_verified_pipelined_with_mode`].
+pub(crate) fn read_object_verified_direct_buffered(
+    root: &DiskRoot,
+    dep: &Dependency,
+    dst: &mut [u8],
+    should_stop: impl Fn() -> bool,
+) -> Result<bool, DiskMiss> {
+    read_object_verified_direct_buffered_impl(root, dep, dst, None, should_stop)
+        .map(|res| res.is_some())
+}
+
+/// Opt-in stamp-guarded counterpart of [`read_object_verified_direct_buffered`].
+///
+/// Always enforces `open_owned` (`O_NOFOLLOW`, regular, single-link, owner-only), exact file
+/// length, cooperative stop checks, and full hardware `CRC32C`. On Linux this checks
+/// [`resident_prefix_bytes`] first and returns `Ok(None)` on any cold or partial miss so
+/// `preadv2(RWF_NOWAIT)` never triggers kernel readahead. Skips `SHA-256` solely when
+/// `expected_stamp` matches the open descriptor's
+/// `(dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec)`; any
+/// cold open, external touch, chmod, inode swap, or size change transparently falls back to full
+/// `SHA-256 + CRC32C`.
+#[cfg(unix)]
+pub(crate) fn read_object_verified_direct_buffered_with_stamp(
+    root: &DiskRoot,
+    dep: &Dependency,
+    dst: &mut [u8],
+    expected_stamp: Option<LiveFileStamp>,
+    should_stop: impl Fn() -> bool,
+) -> Result<Option<DirectReadStamp>, DiskMiss> {
+    read_object_verified_direct_buffered_impl(root, dep, dst, expected_stamp, should_stop)
+}
+
 /// Reads any contiguous OS-page-cache-resident prefix of `path` on Linux using `mincore(2)` +
 /// `preadv2(RWF_NOWAIT)` into `ring[slot]`, feeding verified chunks to `verify_and_sink`. Returns
 /// `(bytes_done, Some((dev, ino)))` so the caller can resume via `O_DIRECT` after identity check.
@@ -1923,10 +1855,7 @@ fn read_warm_nowait_prefix(
     verify_and_sink: &mut impl FnMut(&[u8], u64) -> Result<(), DiskMiss>,
 ) -> Result<(u64, Option<(u64, u64)>), DiskMiss> {
     use std::os::unix::fs::MetadataExt;
-    let buf_file = open_owned(path, owner_uid)?;
-    let meta = buf_file
-        .metadata()
-        .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
+    let (buf_file, meta) = open_owned(path, owner_uid)?;
     if meta.len() != dep.file_bytes {
         return Err(corrupt(format!(
             "object {} is {} bytes on disk, the manifest says {} — truncated or padded",
@@ -2050,10 +1979,7 @@ pub(crate) fn read_object_verified_pipelined_with_mode(
     let (start_offset, expected_identity): (u64, Option<(u64, u64)>) = (0, None);
 
     if start_offset < dep.file_bytes {
-        let file = open_owned_read(&path, root.owner_uid, allow_page_cache)?;
-        let meta = file
-            .metadata()
-            .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
+        let (file, meta) = open_owned_read(&path, root.owner_uid, allow_page_cache)?;
         let len = meta.len();
         if len != dep.file_bytes {
             return Err(corrupt(format!(
