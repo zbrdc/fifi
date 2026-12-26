@@ -282,53 +282,13 @@ impl ResourceLedger {
         let host = pageable
             .checked_add(pinned)
             .ok_or_else(|| refuse("host demand overflow"))?;
-        if stages.len() < 2 {
-            return Err(refuse("expected at least two devices"));
-        }
-        let mut bridges: Vec<Arc<HostPhysicalBridge>> = Vec::new();
-        for stage in stages {
-            let bridge = stage
-                .ledger
-                .cross_process
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-                .ok_or_else(|| refuse("detached ledger"))?;
-            let pci = stage
-                .key
-                .strip_prefix("cuda:pci:")
-                .and_then(crate::capability::probe::pci_sysfs_address);
-            if stage.ledger.topology.is_unified()
-                || stage.bytes == 0
-                || pci.as_deref() != stage.key.strip_prefix("cuda:pci:")
-                || pci.is_none()
-                || bridge.device_key() != Some(&stage.key)
-                || bridge.pid() != std::process::id()
-                || bridges.iter().any(|b| {
-                    b.directory() != bridge.directory() || b.device_key() == bridge.device_key()
-                })
-            {
-                return Err(refuse(
-                    "expected distinct canonical PCI devices in one directory",
-                ));
-            }
-            bridges.push(bridge);
-        }
+        let bridges = collect_worker_set_bridges(stages)?;
 
         let lock = bridges[0].lock_exclusive()?;
         // Sample all cards under the same lock as peer reconciliation. Otherwise a
         // credit becoming backed could conceal external usage in a stale reading.
         let devices = sample()?;
-        if devices.len() != stages.len()
-            || devices.iter().zip(stages).any(|(d, s)| {
-                d.key != s.key
-                    || d.total == 0
-                    || d.free > d.total
-                    || d.total != s.ledger.domain_capacity(DiscreteDevice)
-            })
-        {
-            return Err(refuse("missing or changed physical device sample"));
-        }
+        validate_device_samples(stages, &devices)?;
         // Read RAM last, after the potentially slow device probe and before
         // taking any book lock. A peer cannot publish a credit-to-backing
         // transition between this observation and our peer reconciliation.
@@ -336,197 +296,25 @@ impl ResourceLedger {
         if ram.free > ram.total || ram.total != stages[0].ledger.domain_capacity(HostRam) {
             return Err(refuse("missing or changed host memory sample"));
         }
-        let mut books = Vec::new();
-        for (stage, bridge) in stages.iter().zip(&bridges) {
-            let book = stage.ledger.lock_book();
-            if stage.ledger.cross_process_instance_id() != Some(bridge.instance_id())
-                || book.claim_grant.is_some()
-                || !book.owners.contains_key(&stage.owner)
-                || book.next_grant_id == u64::MAX
-            {
-                return Err(refuse(
-                    "changed bridge, invalid owner or nested worker grant",
-                ));
-            }
-            books.push(book);
-        }
+        let mut books = lock_worker_set_books(stages, &bridges)?;
 
-        let lead = (bridges[0].instance_id(), books[0].next_grant_id);
-        let mut records = Vec::new();
-        for (i, stage) in stages.iter().enumerate() {
-            let ledger = &stage.ledger;
-            let bridge = &bridges[i];
-            let book = &books[i];
-            let mut state = ledger.local_physical_state_locked(book);
-            let peers = bridge.snapshot_peers_locked(&lock)?;
-            let check = |domain, category, requested_bytes| {
-                let available_bytes = ledger.separate_pool_headroom(
-                    bridge,
-                    book,
-                    &peers,
-                    &state,
-                    domain,
-                    stage.free_floor,
-                );
-                // Only healthy peer backing can overlap observed usage. Protect
-                // promises, quarantine and floors independently of the old book.
-                let key = bridge.device_key();
-                let (pool, free, total, reserve) = if domain == DiscreteDevice {
-                    (
-                        CrossProcessPool::DiscreteDevice,
-                        devices[i].free,
-                        devices[i].total,
-                        stage.free_floor.max(peers.device_free_floor(key, &state)),
-                    )
-                } else {
-                    (CrossProcessPool::HostRam, ram.free, ram.total, ram.reserve)
-                };
-                let backed = peers
-                    .initial_backed_for_reconcile(key, pool)
-                    .saturating_sub(peers.quarantine_total_for_pool(key, pool));
-                let live = free.saturating_add(backed).min(total);
-                let available_bytes = available_bytes.min(peers.headroom_for_self(
-                    bridge.instance_id(),
-                    key,
-                    &state,
-                    None,
-                    pool,
-                    live,
-                    reserve,
-                    0,
-                ));
-                if requested_bytes > available_bytes {
-                    let err = ResourceReserveError {
-                        owner: stage.owner,
-                        domain,
-                        category,
-                        requested_bytes,
-                        available_bytes,
-                        reason: "insufficient physical domain headroom",
-                    };
-                    return Err(refuse(&format!("{}: {err}", stage.key)));
-                }
-                Ok(())
-            };
-            check(DiscreteDevice, ExecutionWorkspace, stage.bytes)?;
-            if i == 0 {
-                check(HostRam, StagingBuffers, host)?;
-                let available = peers.headroom_for_self(
-                    bridge.instance_id(),
-                    bridge.device_key(),
-                    &state,
-                    None,
-                    CrossProcessPool::PinnedHost,
-                    pin_limit,
-                    0,
-                    0,
-                );
-                if pinned > available {
-                    return Err(refuse("insufficient shared pin headroom"));
-                }
-                state.pinned_host_bytes += pinned;
-            }
-            let bytes = [stage.bytes, if i == 0 { host } else { 0 }, 0, 0];
-            for (credit, amount) in state.outstanding_credits.iter_mut().zip(bytes) {
-                *credit = credit
-                    .checked_add(amount)
-                    .ok_or_else(|| refuse("credit overflow"))?;
-            }
-            state.issued_grants.push(IssuedGrantSpec {
-                grant_id: book.next_grant_id,
-                device_key: Some(stage.key.clone()),
-                strict_ceiling: true,
-                authorized_bytes: bytes,
-                parent_backed_bytes: bytes,
-                device_set: Some(super::super::host_ledger::DeviceSetMember {
-                    lead_instance: lead.0,
-                    lead_grant: lead.1,
-                    worker_pid: None,
-                    index: i,
-                    count: stages.len(),
-                    free_floor: stage.free_floor,
-                    pinned: if i == 0 { pinned } else { 0 },
-                }),
-                ..Default::default()
-            });
-            records.push(state);
-        }
-
-        // No capacity refusal can reach a write. Readers take the same flock. On an I/O
-        // error restore all earlier records from the still-unchanged books under that lock.
-        for (i, bridge) in bridges.iter().enumerate() {
-            if let Err(err) = bridge.publish_state_locked(&lock, &records[i]) {
-                let mut failures = Vec::new();
-                for j in 0..i {
-                    let old = stages[j].ledger.local_physical_state_locked(&books[j]);
-                    if let Err(e) = bridges[j].publish_state_locked(&lock, &old) {
-                        failures.push(e.describe());
-                    }
-                }
-                if !failures.is_empty() {
-                    return Err(refuse(&format!("{err:?}; rollback failed: {failures:?}")));
-                }
-                return Err(err);
-            }
-        }
-
-        let _publishing: Vec<_> = stages
-            .iter()
-            .zip(&books)
-            .map(|(s, b)| s.ledger.publish_guard(b))
-            .collect();
-        let mut grants = Vec::new();
-        for (i, stage) in stages.iter().enumerate() {
-            let ledger = &stage.ledger;
-            let book = &mut books[i];
-            let spec = records[i].issued_grants.pop().unwrap();
-            let mut backing = vec![ledger.reserve_credits_locked(
-                book,
-                stage.owner,
-                DiscreteDevice,
-                ExecutionWorkspace,
-                stage.bytes,
-            )];
-            if i == 0 && host > 0 {
-                backing.push(ledger.reserve_credits_locked(
-                    book,
-                    stage.owner,
-                    HostRam,
-                    StagingBuffers,
-                    host,
-                ));
-            }
-            book.next_grant_id += 1;
-            grants.push(IssuedWorkerGrantGuard {
-                ledger: Arc::clone(ledger),
-                grant_id: spec.grant_id,
-                parent_instance_id: bridges[i].instance_id(),
-                directory: bridges[i].directory().into(),
-                device_key: spec.device_key.clone(),
-                strict_ceiling: true,
-                commitment_version: 1,
-                category_commitments: Mutex::new(
-                    backing
-                        .iter()
-                        .map(|r| CategoryCommitment {
-                            domain: r.domain(),
-                            category: r.category(),
-                            requirement_bytes: r.reserved_bytes(),
-                            outstanding_credit_bytes: 0,
-                        })
-                        .collect(),
-                ),
-                settled_sequence: AtomicU64::new(0),
-                settled_allocation_generation: AtomicU64::new(0),
-                reservation_version: AtomicU64::new(0),
-                authorized_bytes: Mutex::new(spec.authorized_bytes),
-                unified_accel_authorized: AtomicU64::new(0),
-                backed_reservations: Mutex::new(backing),
-                active: AtomicBool::new(true),
-            });
-            book.issued_grants.insert(spec.grant_id, spec);
-        }
-        Ok(grants)
+        let ctx = SampledReserveCtx {
+            devices: &devices,
+            ram,
+            host,
+            pinned,
+            pin_limit,
+            lead: (bridges[0].instance_id(), books[0].next_grant_id),
+        };
+        let mut records = plan_worker_set_records(stages, &bridges, &books, &lock, &ctx)?;
+        publish_worker_set_records(stages, &bridges, &books, &lock, &records)?;
+        Ok(issue_worker_set_grants(
+            stages,
+            &bridges,
+            &mut books,
+            &mut records,
+            host,
+        ))
     }
 
     /// Read both sides under the same directory lock. Only for dedicated startup
@@ -549,70 +337,14 @@ impl ResourceLedger {
         );
         let lock = reader.lock_exclusive()?;
         let snapshot = reader.snapshot_peers_locked(&lock)?;
+        let ctx = StartupCheckCtx {
+            lead,
+            snapshot: &snapshot,
+            child,
+            count: stages.len(),
+        };
         for (index, (grant, stage)) in grants.iter().zip(stages).enumerate() {
-            if grant.directory != lead.directory
-                || !grant.active.load(Ordering::Acquire)
-                || grant.device_key.as_deref() != Some(stage.key)
-                || stages[..index].iter().any(|s| s.key == stage.key)
-            {
-                return Err(refuse("changed worker startup grant"));
-            }
-            let id = (grant.parent_instance_id, grant.grant_id);
-            let mut parents = snapshot.peers.iter().filter(|p| p.instance_id == id.0);
-            let mut claims = snapshot
-                .peers
-                .iter()
-                .filter(|p| p.state.claim_grant == Some(id));
-            let (Some(parent), Some(worker)) = (parents.next(), claims.next()) else {
-                return Err(refuse("missing startup parent or claim"));
-            };
-            let book = grant.ledger.lock_book();
-            let expected = grant.ledger.local_physical_state_locked(&book);
-            let [issued] = expected.issued_grants.as_slice() else {
-                return Err(refuse("expected one startup grant per parent"));
-            };
-            let member = issued
-                .device_set
-                .ok_or_else(|| refuse("not a device set"))?;
-            if parents.next().is_some()
-                || claims.next().is_some()
-                || parent.pid != std::process::id()
-                || parent.topology != CrossProcessTopologyKind::Discrete
-                || parent.device_key != grant.device_key
-                || parent.state != expected
-                || issued.grant_id != id.1
-                || (member.lead_instance, member.lead_grant)
-                    != (lead.parent_instance_id, lead.grant_id)
-                || member.count != stages.len()
-                || member.index != index
-                || member.worker_pid != (index == 0).then_some(child)
-                || member.free_floor != stage.floor
-                || stage.pin > member.pinned
-                || stage.device > issued.authorized_bytes[0]
-                || worker.pid != child
-                || worker.topology != CrossProcessTopologyKind::Discrete
-                || worker.device_key != grant.device_key
-                || snapshot
-                    .peers
-                    .iter()
-                    .filter(|p| p.instance_id == worker.instance_id)
-                    .count()
-                    != 1
-                || snapshot
-                    .quarantines
-                    .iter()
-                    .any(|q| q.instance_id == worker.instance_id)
-                || worker.state
-                    != (LocalPhysicalState {
-                        claim_grant: Some(id),
-                        claim_free_floor: stage.floor,
-                        pinned_host_bytes: stage.pin,
-                        healthy_backed_bytes: [stage.device, stage.pin, 0, 0],
-                        ..Default::default()
-                    })
-            {
-                return Err(refuse("startup grant or settled backing mismatch"));
-            }
+            verify_single_startup_stage(&ctx, stages, index, grant, stage)?;
         }
         Ok(())
     }
@@ -685,151 +417,711 @@ impl ResourceLedger {
         if lead.directory.as_os_str().is_empty() || lead.parent_pid == 0 {
             return Err(refuse("missing grant authority"));
         }
-        let bridges: Vec<_> = keys
-            .iter()
-            .map(|key| {
-                Arc::new(HostPhysicalBridge::new(
-                    lead.directory.clone(),
-                    std::process::id(),
-                    Some(key.clone()),
-                    CrossProcessTopologyKind::Discrete,
-                ))
-            })
-            .collect();
+        let bridges = build_claim_bridges(lead, keys);
         let lock = bridges[0].lock_exclusive()?;
         // A credit must not become published backing between sampling and reconciliation.
         let devices = (0..keys.len()).map(sample).collect::<Result<Vec<_>, _>>()?;
         let snapshot = bridges[0].snapshot_peers_locked(&lock)?;
-        let mut floors = Vec::with_capacity(devices.len());
-        let mut pinned = 0;
-        for (i, spec) in specs.iter().enumerate() {
-            if spec.directory != lead.directory
-                || spec.parent_pid != lead.parent_pid
-                || spec.device_key.as_ref() != Some(&keys[i])
-                || keys[..i].contains(&keys[i])
-                || spec.parent_instance_id == 0
-                || spec.grant_id == 0
-                || devices[i].free > devices[i].total
-                || spec.authorized_bytes[0] > devices[i].free
-                || spec.authorized_bytes[1] > host_capacity
-                || snapshot
-                    .peers
-                    .iter()
-                    .any(|p| p.state.claim_grant == Some((spec.parent_instance_id, spec.grant_id)))
-                || !spec.strict_ceiling
-                || spec.unified_accel_authorized != 0
-            {
-                return Err(refuse("grant identity mismatch"));
-            }
-            let issued = snapshot
-                .peers
-                .iter()
-                .find(|p| {
-                    p.instance_id == spec.parent_instance_id
-                        && p.pid == spec.parent_pid
-                        && p.device_key == spec.device_key
-                })
-                .and_then(|p| {
-                    p.state
-                        .issued_grants
-                        .iter()
-                        .find(|g| g.grant_id == spec.grant_id)
-                })
-                .ok_or_else(|| refuse("missing parent"))?;
-            let Some(member) = issued.device_set else {
-                return Err(refuse("scalar grant"));
-            };
-            if (
-                member.lead_instance,
-                member.lead_grant,
-                member.count,
-                member.index,
-            ) != (lead.parent_instance_id, lead.grant_id, specs.len(), i)
-                || (i == 0 && member.worker_pid != Some(std::process::id()))
-                || !issued.strict_ceiling
-                || issued.authorized_bytes != spec.authorized_bytes
-                || issued.device_key != spec.device_key
-                || issued.parent_backed_bytes != spec.authorized_bytes
-                || member.pinned > spec.authorized_bytes[1]
-                || (i != 0 && spec.authorized_bytes[1] != 0)
-            {
-                return Err(refuse("grant set or amount mismatch"));
-            }
-            if devices[i].free - spec.authorized_bytes[0] < member.free_floor {
-                return Err(refuse("insufficient free memory above the device floor"));
-            }
-            floors.push(member.free_floor);
-            pinned += member.pinned;
-        }
-
-        #[cfg(feature = "native-cuda")]
-        let payload: Arc<str> = Arc::from(raw);
-        let mut ledgers = Vec::with_capacity(devices.len());
-        for (i, (device, claim)) in devices.iter().zip(specs).enumerate() {
-            let ledger = Arc::new(Self::discrete_with_device_snapshot(
-                device.total,
-                device.free,
-                0,
-                host_capacity,
-            ));
-            let bridge = &bridges[i];
-            let required = claim.authorized_bytes[0];
-            let member = ClaimedMember {
-                free_floor: floors[i],
-                #[cfg(feature = "native-cuda")]
-                payload: Arc::clone(&payload),
-                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-                state_owner: ledger.register_owner(ResourceOwnerKind::PagedKv, "resident state"),
-                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-                staging_owner: ledger.register_owner(ResourceOwnerKind::Staging, "peer ring"),
-                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-                position: (i, devices.len()),
-                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-                load_owner: ledger.register_owner(ResourceOwnerKind::Engine, "CUDA load"),
-                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-                host_lead: ledgers.first().cloned(),
-            };
-            {
-                let mut book = ledger.lock_book();
-                book.claim_grant = Some(claim);
-                book.worker_set = Some(member);
-                ledger.reconcile_external_with_peers_locked(
-                    &mut book,
-                    &snapshot,
-                    bridge.device_key(),
-                );
-                let available = ledger.separate_pool_headroom(
-                    bridge,
-                    &book,
-                    &snapshot,
-                    &ledger.local_physical_state_locked(&book),
-                    DiscreteDevice,
-                    0,
-                );
-                if available < required {
-                    return Err(refuse("insufficient device headroom at claim"));
-                }
-            }
-            ledgers.push(ledger);
-        }
-        for (i, (ledger, bridge)) in ledgers.iter().zip(&bridges).enumerate() {
-            let state = ledger.local_physical_state_locked(&ledger.lock_book());
-            if let Err(err) = bridge.publish_state_locked(&lock, &state) {
-                for previous in &bridges[..i] {
-                    previous
-                        .remove_claim_locked(&lock)
-                        .map_err(|e| refuse(&format!("{err:?}; claim rollback: {e}")))?;
-                }
-                return Err(err);
-            }
-            *ledger
-                .cross_process
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(bridge));
-            ledger.cross_process_active.store(true, Ordering::Release);
-        }
+        let (floors, pinned) =
+            validate_claim_specs(&snapshot, lead, keys, host_capacity, &devices, &specs)?;
+        let ledgers = build_claimed_ledgers(
+            #[cfg(feature = "native-cuda")]
+            raw,
+            host_capacity,
+            &bridges,
+            &snapshot,
+            &devices,
+            specs,
+            &floors,
+        )?;
+        publish_claimed_ledgers(&bridges, &lock, &ledgers)?;
         Ok((ledgers, pinned))
     }
+}
+
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+struct SampledReserveCtx<'a> {
+    devices: &'a [DeviceSample],
+    ram: HostSample,
+    host: u64,
+    pinned: u64,
+    pin_limit: u64,
+    lead: (u64, u64),
+}
+
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+fn collect_worker_set_bridges(
+    stages: &[StageDemand],
+) -> Result<Vec<Arc<HostPhysicalBridge>>, EngError> {
+    if stages.len() < 2 {
+        return Err(refuse("expected at least two devices"));
+    }
+    let mut bridges: Vec<Arc<HostPhysicalBridge>> = Vec::new();
+    for stage in stages {
+        let bridge = stage
+            .ledger
+            .cross_process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| refuse("detached ledger"))?;
+        let pci = stage
+            .key
+            .strip_prefix("cuda:pci:")
+            .and_then(crate::capability::probe::pci_sysfs_address);
+        if stage.ledger.topology.is_unified()
+            || stage.bytes == 0
+            || pci.as_deref() != stage.key.strip_prefix("cuda:pci:")
+            || pci.is_none()
+            || bridge.device_key() != Some(&stage.key)
+            || bridge.pid() != std::process::id()
+            || bridges.iter().any(|b| {
+                b.directory() != bridge.directory() || b.device_key() == bridge.device_key()
+            })
+        {
+            return Err(refuse(
+                "expected distinct canonical PCI devices in one directory",
+            ));
+        }
+        bridges.push(bridge);
+    }
+    Ok(bridges)
+}
+
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+fn validate_device_samples(
+    stages: &[StageDemand],
+    devices: &[DeviceSample],
+) -> Result<(), EngError> {
+    if devices.len() != stages.len()
+        || devices.iter().zip(stages).any(|(d, s)| {
+            d.key != s.key
+                || d.total == 0
+                || d.free > d.total
+                || d.total != s.ledger.domain_capacity(DiscreteDevice)
+        })
+    {
+        return Err(refuse("missing or changed physical device sample"));
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+fn lock_worker_set_books<'a>(
+    stages: &'a [StageDemand],
+    bridges: &[Arc<HostPhysicalBridge>],
+) -> Result<Vec<MutexGuard<'a, ReservationBook>>, EngError> {
+    let mut books = Vec::new();
+    for (stage, bridge) in stages.iter().zip(bridges) {
+        let book = stage.ledger.lock_book();
+        if stage.ledger.cross_process_instance_id() != Some(bridge.instance_id())
+            || book.claim_grant.is_some()
+            || !book.owners.contains_key(&stage.owner)
+            || book.next_grant_id == u64::MAX
+        {
+            return Err(refuse(
+                "changed bridge, invalid owner or nested worker grant",
+            ));
+        }
+        books.push(book);
+    }
+    Ok(books)
+}
+
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+struct DomainHeadroomReq {
+    domain: PhysicalMemoryDomain,
+    category: ResourceCategory,
+    requested_bytes: u64,
+    free: u64,
+    total: u64,
+    reserve: u64,
+}
+
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+fn check_stage_domain_headroom(
+    stage: &StageDemand,
+    bridge: &HostPhysicalBridge,
+    book: &ReservationBook,
+    peers: &super::super::host_ledger::CrossProcessSnapshot,
+    state: &LocalPhysicalState,
+    req: DomainHeadroomReq,
+) -> Result<(), EngError> {
+    let DomainHeadroomReq {
+        domain,
+        category,
+        requested_bytes,
+        free,
+        total,
+        reserve,
+    } = req;
+    let available_bytes =
+        stage
+            .ledger
+            .separate_pool_headroom(bridge, book, peers, state, domain, stage.free_floor);
+    // Only healthy peer backing can overlap observed usage. Protect
+    // promises, quarantine and floors independently of the old book.
+    let key = bridge.device_key();
+    let pool = if domain == DiscreteDevice {
+        CrossProcessPool::DiscreteDevice
+    } else {
+        CrossProcessPool::HostRam
+    };
+    let backed = peers
+        .initial_backed_for_reconcile(key, pool)
+        .saturating_sub(peers.quarantine_total_for_pool(key, pool));
+    let live = free.saturating_add(backed).min(total);
+    let available_bytes = available_bytes.min(peers.headroom_for_self(
+        bridge.instance_id(),
+        key,
+        state,
+        None,
+        pool,
+        live,
+        reserve,
+        0,
+    ));
+    if requested_bytes > available_bytes {
+        let err = ResourceReserveError {
+            owner: stage.owner,
+            domain,
+            category,
+            requested_bytes,
+            available_bytes,
+            reason: "insufficient physical domain headroom",
+        };
+        return Err(refuse(&format!("{}: {err}", stage.key)));
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+fn plan_worker_set_records(
+    stages: &[StageDemand],
+    bridges: &[Arc<HostPhysicalBridge>],
+    books: &[MutexGuard<'_, ReservationBook>],
+    lock: &super::super::host_ledger::BridgeLockGuard<'_>,
+    ctx: &SampledReserveCtx<'_>,
+) -> Result<Vec<LocalPhysicalState>, EngError> {
+    let mut records = Vec::new();
+    for (i, stage) in stages.iter().enumerate() {
+        let ledger = &stage.ledger;
+        let bridge = &bridges[i];
+        let book = &books[i];
+        let mut state = ledger.local_physical_state_locked(book);
+        let peers = bridge.snapshot_peers_locked(lock)?;
+        let dev_reserve = stage
+            .free_floor
+            .max(peers.device_free_floor(bridge.device_key(), &state));
+        check_stage_domain_headroom(
+            stage,
+            bridge,
+            book,
+            &peers,
+            &state,
+            DomainHeadroomReq {
+                domain: DiscreteDevice,
+                category: ExecutionWorkspace,
+                requested_bytes: stage.bytes,
+                free: ctx.devices[i].free,
+                total: ctx.devices[i].total,
+                reserve: dev_reserve,
+            },
+        )?;
+        if i == 0 {
+            check_stage_domain_headroom(
+                stage,
+                bridge,
+                book,
+                &peers,
+                &state,
+                DomainHeadroomReq {
+                    domain: HostRam,
+                    category: StagingBuffers,
+                    requested_bytes: ctx.host,
+                    free: ctx.ram.free,
+                    total: ctx.ram.total,
+                    reserve: ctx.ram.reserve,
+                },
+            )?;
+            let available = peers.headroom_for_self(
+                bridge.instance_id(),
+                bridge.device_key(),
+                &state,
+                None,
+                CrossProcessPool::PinnedHost,
+                ctx.pin_limit,
+                0,
+                0,
+            );
+            if ctx.pinned > available {
+                return Err(refuse("insufficient shared pin headroom"));
+            }
+            state.pinned_host_bytes += ctx.pinned;
+        }
+        let bytes = [stage.bytes, if i == 0 { ctx.host } else { 0 }, 0, 0];
+        for (credit, amount) in state.outstanding_credits.iter_mut().zip(bytes) {
+            *credit = credit
+                .checked_add(amount)
+                .ok_or_else(|| refuse("credit overflow"))?;
+        }
+        state.issued_grants.push(IssuedGrantSpec {
+            grant_id: book.next_grant_id,
+            device_key: Some(stage.key.clone()),
+            strict_ceiling: true,
+            authorized_bytes: bytes,
+            parent_backed_bytes: bytes,
+            device_set: Some(super::super::host_ledger::DeviceSetMember {
+                lead_instance: ctx.lead.0,
+                lead_grant: ctx.lead.1,
+                worker_pid: None,
+                index: i,
+                count: stages.len(),
+                free_floor: stage.free_floor,
+                pinned: if i == 0 { ctx.pinned } else { 0 },
+            }),
+            ..Default::default()
+        });
+        records.push(state);
+    }
+    Ok(records)
+}
+
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+fn publish_worker_set_records(
+    stages: &[StageDemand],
+    bridges: &[Arc<HostPhysicalBridge>],
+    books: &[MutexGuard<'_, ReservationBook>],
+    lock: &super::super::host_ledger::BridgeLockGuard<'_>,
+    records: &[LocalPhysicalState],
+) -> Result<(), EngError> {
+    // No capacity refusal can reach a write. Readers take the same flock. On an I/O
+    // error restore all earlier records from the still-unchanged books under that lock.
+    for (i, bridge) in bridges.iter().enumerate() {
+        if let Err(err) = bridge.publish_state_locked(lock, &records[i]) {
+            let mut failures = Vec::new();
+            for j in 0..i {
+                let old = stages[j].ledger.local_physical_state_locked(&books[j]);
+                if let Err(e) = bridges[j].publish_state_locked(lock, &old) {
+                    failures.push(e.describe());
+                }
+            }
+            if !failures.is_empty() {
+                return Err(refuse(&format!("{err:?}; rollback failed: {failures:?}")));
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(feature = "native-cuda"), allow(dead_code))]
+fn issue_worker_set_grants(
+    stages: &[StageDemand],
+    bridges: &[Arc<HostPhysicalBridge>],
+    books: &mut [MutexGuard<'_, ReservationBook>],
+    records: &mut [LocalPhysicalState],
+    host: u64,
+) -> Vec<IssuedWorkerGrantGuard> {
+    let _publishing: Vec<_> = stages
+        .iter()
+        .zip(books.iter())
+        .map(|(s, b)| s.ledger.publish_guard(b))
+        .collect();
+    let mut grants = Vec::new();
+    for (i, stage) in stages.iter().enumerate() {
+        let ledger = &stage.ledger;
+        let book = &mut books[i];
+        let spec = records[i].issued_grants.pop().unwrap();
+        let mut backing = vec![ledger.reserve_credits_locked(
+            book,
+            stage.owner,
+            DiscreteDevice,
+            ExecutionWorkspace,
+            stage.bytes,
+        )];
+        if i == 0 && host > 0 {
+            backing.push(ledger.reserve_credits_locked(
+                book,
+                stage.owner,
+                HostRam,
+                StagingBuffers,
+                host,
+            ));
+        }
+        book.next_grant_id += 1;
+        grants.push(IssuedWorkerGrantGuard {
+            ledger: Arc::clone(ledger),
+            grant_id: spec.grant_id,
+            parent_instance_id: bridges[i].instance_id(),
+            directory: bridges[i].directory().into(),
+            device_key: spec.device_key.clone(),
+            strict_ceiling: true,
+            commitment_version: 1,
+            category_commitments: Mutex::new(
+                backing
+                    .iter()
+                    .map(|r| CategoryCommitment {
+                        domain: r.domain(),
+                        category: r.category(),
+                        requirement_bytes: r.reserved_bytes(),
+                        outstanding_credit_bytes: 0,
+                    })
+                    .collect(),
+            ),
+            settled_sequence: AtomicU64::new(0),
+            settled_allocation_generation: AtomicU64::new(0),
+            reservation_version: AtomicU64::new(0),
+            authorized_bytes: Mutex::new(spec.authorized_bytes),
+            unified_accel_authorized: AtomicU64::new(0),
+            backed_reservations: Mutex::new(backing),
+            active: AtomicBool::new(true),
+        });
+        book.issued_grants.insert(spec.grant_id, spec);
+    }
+    grants
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+struct StartupCheckCtx<'a> {
+    lead: &'a IssuedWorkerGrantGuard,
+    snapshot: &'a super::super::host_ledger::CrossProcessSnapshot,
+    child: u32,
+    count: usize,
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn startup_parent_matches(
+    ctx: &StartupCheckCtx<'_>,
+    index: usize,
+    grant: &IssuedWorkerGrantGuard,
+    stage: &StartupBacking<'_>,
+    parent: &super::super::host_ledger::PeerPhysicalRecord,
+    issued: &IssuedGrantSpec,
+    expected: &LocalPhysicalState,
+) -> bool {
+    let Ok(member) = issued.device_set.ok_or(()) else {
+        return false;
+    };
+    parent.pid == std::process::id()
+        && parent.topology == CrossProcessTopologyKind::Discrete
+        && parent.device_key == grant.device_key
+        && parent.state == *expected
+        && issued.grant_id == grant.grant_id
+        && (member.lead_instance, member.lead_grant)
+            == (ctx.lead.parent_instance_id, ctx.lead.grant_id)
+        && member.count == ctx.count
+        && member.index == index
+        && member.worker_pid == (index == 0).then_some(ctx.child)
+        && member.free_floor == stage.floor
+        && stage.pin <= member.pinned
+        && stage.device <= issued.authorized_bytes[0]
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn startup_worker_matches(
+    ctx: &StartupCheckCtx<'_>,
+    id: (u64, u64),
+    grant: &IssuedWorkerGrantGuard,
+    stage: &StartupBacking<'_>,
+    worker: &super::super::host_ledger::PeerPhysicalRecord,
+) -> bool {
+    worker.pid == ctx.child
+        && worker.topology == CrossProcessTopologyKind::Discrete
+        && worker.device_key == grant.device_key
+        && ctx
+            .snapshot
+            .peers
+            .iter()
+            .filter(|p| p.instance_id == worker.instance_id)
+            .count()
+            == 1
+        && !ctx
+            .snapshot
+            .quarantines
+            .iter()
+            .any(|q| q.instance_id == worker.instance_id)
+        && worker.state
+            == (LocalPhysicalState {
+                claim_grant: Some(id),
+                claim_free_floor: stage.floor,
+                pinned_host_bytes: stage.pin,
+                healthy_backed_bytes: [stage.device, stage.pin, 0, 0],
+                ..Default::default()
+            })
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn verify_single_startup_stage(
+    ctx: &StartupCheckCtx<'_>,
+    stages: &[StartupBacking<'_>],
+    index: usize,
+    grant: &IssuedWorkerGrantGuard,
+    stage: &StartupBacking<'_>,
+) -> Result<(), EngError> {
+    if grant.directory != ctx.lead.directory
+        || !grant.active.load(Ordering::Acquire)
+        || grant.device_key.as_deref() != Some(stage.key)
+        || stages[..index].iter().any(|s| s.key == stage.key)
+    {
+        return Err(refuse("changed worker startup grant"));
+    }
+    let id = (grant.parent_instance_id, grant.grant_id);
+    let mut parents = ctx.snapshot.peers.iter().filter(|p| p.instance_id == id.0);
+    let mut claims = ctx
+        .snapshot
+        .peers
+        .iter()
+        .filter(|p| p.state.claim_grant == Some(id));
+    let (Some(parent), Some(worker)) = (parents.next(), claims.next()) else {
+        return Err(refuse("missing startup parent or claim"));
+    };
+    let book = grant.ledger.lock_book();
+    let expected = grant.ledger.local_physical_state_locked(&book);
+    let [issued] = expected.issued_grants.as_slice() else {
+        return Err(refuse("expected one startup grant per parent"));
+    };
+    if issued.device_set.is_none() {
+        return Err(refuse("not a device set"));
+    }
+    if parents.next().is_some()
+        || claims.next().is_some()
+        || !startup_parent_matches(ctx, index, grant, stage, parent, issued, &expected)
+        || !startup_worker_matches(ctx, id, grant, stage, worker)
+    {
+        return Err(refuse("startup grant or settled backing mismatch"));
+    }
+    Ok(())
+}
+
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "serving still refuses unqualified multi-device plans"
+    )
+)]
+fn build_claim_bridges(lead: &WorkerGrantSpec, keys: &[String]) -> Vec<Arc<HostPhysicalBridge>> {
+    keys.iter()
+        .map(|key| {
+            Arc::new(HostPhysicalBridge::new(
+                lead.directory.clone(),
+                std::process::id(),
+                Some(key.clone()),
+                CrossProcessTopologyKind::Discrete,
+            ))
+        })
+        .collect()
+}
+
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "serving still refuses unqualified multi-device plans"
+    )
+)]
+fn claim_spec_identity_ok(
+    snapshot: &super::super::host_ledger::CrossProcessSnapshot,
+    lead: &WorkerGrantSpec,
+    keys: &[String],
+    host_capacity: u64,
+    device: &WorkerDevice,
+    pair: (usize, &WorkerGrantSpec),
+) -> bool {
+    let (i, spec) = pair;
+    spec.directory == lead.directory
+        && spec.parent_pid == lead.parent_pid
+        && spec.device_key.as_ref() == Some(&keys[i])
+        && !keys[..i].contains(&keys[i])
+        && spec.parent_instance_id != 0
+        && spec.grant_id != 0
+        && device.free <= device.total
+        && spec.authorized_bytes[0] <= device.free
+        && spec.authorized_bytes[1] <= host_capacity
+        && !snapshot
+            .peers
+            .iter()
+            .any(|p| p.state.claim_grant == Some((spec.parent_instance_id, spec.grant_id)))
+        && spec.strict_ceiling
+        && spec.unified_accel_authorized == 0
+}
+
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "serving still refuses unqualified multi-device plans"
+    )
+)]
+fn claim_member_ok(
+    lead: &WorkerGrantSpec,
+    count: usize,
+    i: usize,
+    spec: &WorkerGrantSpec,
+    issued: &IssuedGrantSpec,
+    member: super::super::host_ledger::DeviceSetMember,
+) -> bool {
+    (
+        member.lead_instance,
+        member.lead_grant,
+        member.count,
+        member.index,
+    ) == (lead.parent_instance_id, lead.grant_id, count, i)
+        && (i != 0 || member.worker_pid == Some(std::process::id()))
+        && issued.strict_ceiling
+        && issued.authorized_bytes == spec.authorized_bytes
+        && issued.device_key == spec.device_key
+        && issued.parent_backed_bytes == spec.authorized_bytes
+        && member.pinned <= spec.authorized_bytes[1]
+        && (i == 0 || spec.authorized_bytes[1] == 0)
+}
+
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "serving still refuses unqualified multi-device plans"
+    )
+)]
+fn validate_claim_specs(
+    snapshot: &super::super::host_ledger::CrossProcessSnapshot,
+    lead: &WorkerGrantSpec,
+    keys: &[String],
+    host_capacity: u64,
+    devices: &[WorkerDevice],
+    specs: &[WorkerGrantSpec],
+) -> Result<(Vec<u64>, u64), EngError> {
+    let mut floors = Vec::with_capacity(devices.len());
+    let mut pinned = 0;
+    for (i, spec) in specs.iter().enumerate() {
+        if !claim_spec_identity_ok(snapshot, lead, keys, host_capacity, &devices[i], (i, spec)) {
+            return Err(refuse("grant identity mismatch"));
+        }
+        let issued = snapshot
+            .peers
+            .iter()
+            .find(|p| {
+                p.instance_id == spec.parent_instance_id
+                    && p.pid == spec.parent_pid
+                    && p.device_key == spec.device_key
+            })
+            .and_then(|p| {
+                p.state
+                    .issued_grants
+                    .iter()
+                    .find(|g| g.grant_id == spec.grant_id)
+            })
+            .ok_or_else(|| refuse("missing parent"))?;
+        let Some(member) = issued.device_set else {
+            return Err(refuse("scalar grant"));
+        };
+        if !claim_member_ok(lead, specs.len(), i, spec, issued, member) {
+            return Err(refuse("grant set or amount mismatch"));
+        }
+        if devices[i].free - spec.authorized_bytes[0] < member.free_floor {
+            return Err(refuse("insufficient free memory above the device floor"));
+        }
+        floors.push(member.free_floor);
+        pinned += member.pinned;
+    }
+    Ok((floors, pinned))
+}
+
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "serving still refuses unqualified multi-device plans"
+    )
+)]
+fn build_claimed_ledgers(
+    #[cfg(feature = "native-cuda")] raw: &str,
+    host_capacity: u64,
+    bridges: &[Arc<HostPhysicalBridge>],
+    snapshot: &super::super::host_ledger::CrossProcessSnapshot,
+    devices: &[WorkerDevice],
+    specs: Vec<WorkerGrantSpec>,
+    floors: &[u64],
+) -> Result<Vec<Arc<ResourceLedger>>, EngError> {
+    #[cfg(feature = "native-cuda")]
+    let payload: Arc<str> = Arc::from(raw);
+    let mut ledgers = Vec::with_capacity(devices.len());
+    for (i, (device, claim)) in devices.iter().zip(specs).enumerate() {
+        let ledger = Arc::new(ResourceLedger::discrete_with_device_snapshot(
+            device.total,
+            device.free,
+            0,
+            host_capacity,
+        ));
+        let bridge = &bridges[i];
+        let required = claim.authorized_bytes[0];
+        let member = ClaimedMember {
+            free_floor: floors[i],
+            #[cfg(feature = "native-cuda")]
+            payload: Arc::clone(&payload),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            state_owner: ledger.register_owner(ResourceOwnerKind::PagedKv, "resident state"),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            staging_owner: ledger.register_owner(ResourceOwnerKind::Staging, "peer ring"),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            position: (i, devices.len()),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            load_owner: ledger.register_owner(ResourceOwnerKind::Engine, "CUDA load"),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            host_lead: ledgers.first().cloned(),
+        };
+        {
+            let mut book = ledger.lock_book();
+            book.claim_grant = Some(claim);
+            book.worker_set = Some(member);
+            ledger.reconcile_external_with_peers_locked(&mut book, snapshot, bridge.device_key());
+            let available = ledger.separate_pool_headroom(
+                bridge,
+                &book,
+                snapshot,
+                &ledger.local_physical_state_locked(&book),
+                DiscreteDevice,
+                0,
+            );
+            if available < required {
+                return Err(refuse("insufficient device headroom at claim"));
+            }
+        }
+        ledgers.push(ledger);
+    }
+    Ok(ledgers)
+}
+
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "serving still refuses unqualified multi-device plans"
+    )
+)]
+fn publish_claimed_ledgers(
+    bridges: &[Arc<HostPhysicalBridge>],
+    lock: &super::super::host_ledger::BridgeLockGuard<'_>,
+    ledgers: &[Arc<ResourceLedger>],
+) -> Result<(), EngError> {
+    for (i, (ledger, bridge)) in ledgers.iter().zip(bridges).enumerate() {
+        let state = ledger.local_physical_state_locked(&ledger.lock_book());
+        if let Err(err) = bridge.publish_state_locked(lock, &state) {
+            for previous in &bridges[..i] {
+                previous
+                    .remove_claim_locked(lock)
+                    .map_err(|e| refuse(&format!("{err:?}; claim rollback: {e}")))?;
+            }
+            return Err(err);
+        }
+        *ledger
+            .cross_process
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::clone(bridge));
+        ledger.cross_process_active.store(true, Ordering::Release);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
