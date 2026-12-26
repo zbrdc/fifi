@@ -264,92 +264,13 @@ fn evaluate(
         && !inspection.has_inkling_safetensors()
         && inspection.inkling_ggufs().next().is_some()
     {
-        for file in inspection.inkling_ggufs() {
-            let geometry = file.inkling2_loop.as_ref().expect("Inkling GGUF geometry");
-            let (status, detail) = match geometry {
-                Ok(g) => (
-                    CheckStatus::Pass,
-                    format!(
-                        "single-file checkpoint, {} physical layers, {} layer visits ({} global, {} sliding-window), loop {}..{} x{}, hidden {}, {} of {} experts, context {}, window {}",
-                        g.physical_layers,
-                        g.logical_layers,
-                        g.global_layers,
-                        g.local_layers,
-                        g.core_start,
-                        g.core_end,
-                        g.passes,
-                        g.hidden_size,
-                        g.experts_per_token,
-                        g.experts,
-                        g.context_length,
-                        g.sliding_window,
-                    ),
-                ),
-                Err(error) => (CheckStatus::Fail, error.clone()),
-            };
-            checks.push(Check::new(
-                "Inkling 2 Mini GGUF layout",
-                status,
-                format!("{}: {detail}", file.file),
-            ));
-            if let Some(tensors) = &file.inkling2_tensors {
-                let (status, detail) = match tensors {
-                    Ok(()) => (
-                        CheckStatus::Pass,
-                        "required tensor dimensions and encodings match",
-                    ),
-                    Err(error) => (CheckStatus::Fail, error.as_str()),
-                };
-                checks.push(Check::new(
-                    "Inkling 2 Mini GGUF tensors",
-                    status,
-                    format!("{}: {detail}", file.file),
-                ));
-            }
-        }
-        if inspection.inkling_ggufs().count() > 1 {
-            let error = inspection.inkling_gguf().unwrap_err();
-            checks.push(Check::new(
-                "Inkling 2 Mini GGUF model",
-                CheckStatus::Fail,
-                error.describe(),
-            ));
-        }
-        for sidecar in &inspection.gguf_files {
-            if matches!(sidecar.architecture.as_deref(), Some("clip" | "dflash")) {
-                checks.push(Check::new(
-                    "Inkling 2 Mini GGUF sidecar",
-                    CheckStatus::Info,
-                    format!("{} is outside text execution", sidecar.file),
-                ));
-            }
-        }
-        let plan = if candidate.kv_dtype.as_deref().is_some_and(|kv| kv != "bf16") {
-            Err(crate::EngError::BadRequest(
-                "Inkling 2 Mini GGUF text requires BF16 KV".into(),
-            ))
-        } else if candidate.prefill_rows.is_some_and(|rows| rows != 1) {
-            Err(crate::EngError::BadRequest(
-                "Inkling 2 Mini GGUF prefill uses one token per forward pass".into(),
-            ))
-        } else {
-            inkling2_mini::gguf::preflight_plan(candidate.context_limit)
-        };
-        let backend = if facts.backends.mlx {
-            inkling2_mini::factory::check_gguf_backend()
-        } else {
-            Err(crate::EngError::BadRequest(
-                "Inkling 2 Mini GGUF requires --features native-mlx on Apple Silicon".into(),
-            ))
-        };
-        return inkling2_text_report(
+        return inkling2_gguf_preflight(
             model_dir,
             tokenizer_dir,
+            inspection,
+            candidate,
+            facts,
             checks,
-            plan,
-            backend,
-            "Inkling 2 Mini GGUF text plan",
-            "experimental Apple Silicon GGUF expert projections on Metal with pinned publisher tokenizer sidecar",
         );
     }
     if candidate.family.as_deref() == Some(inkling2_mini::FAMILY)
@@ -453,6 +374,104 @@ fn evaluate(
         );
     }
     shallow_preflight(model_dir, tokenizer_dir, inspection, family, checks)
+}
+
+fn inkling2_gguf_preflight(
+    model_dir: &Path,
+    tokenizer_dir: &Path,
+    inspection: &ModelInspection,
+    candidate: &Candidate,
+    facts: &HardwareFacts,
+    mut checks: Vec<Check>,
+) -> PreflightReport {
+    use crate::family::inkling::inkling2_mini;
+    for file in inspection.inkling_ggufs() {
+        let geometry = file.inkling2_loop.as_ref().expect("Inkling GGUF geometry");
+        let (status, detail) = match geometry {
+            Ok(g) => (
+                CheckStatus::Pass,
+                format!(
+                    "single-file checkpoint, {} physical layers, {} layer visits ({} global, {} sliding-window), loop {}..{} x{}, hidden {}, {} of {} experts, context {}, window {}",
+                    g.physical_layers,
+                    g.logical_layers,
+                    g.global_layers,
+                    g.local_layers,
+                    g.core_start,
+                    g.core_end,
+                    g.passes,
+                    g.hidden_size,
+                    g.experts_per_token,
+                    g.experts,
+                    g.context_length,
+                    g.sliding_window,
+                ),
+            ),
+            Err(error) => (CheckStatus::Fail, error.clone()),
+        };
+        checks.push(Check::new(
+            "Inkling 2 Mini GGUF layout",
+            status,
+            format!("{}: {detail}", file.file),
+        ));
+        if let Some(tensors) = &file.inkling2_tensors {
+            let (status, detail) = match tensors {
+                Ok(()) => (
+                    CheckStatus::Pass,
+                    "required tensor dimensions and encodings match",
+                ),
+                Err(error) => (CheckStatus::Fail, error.as_str()),
+            };
+            checks.push(Check::new(
+                "Inkling 2 Mini GGUF tensors",
+                status,
+                format!("{}: {detail}", file.file),
+            ));
+        }
+    }
+    if inspection.inkling_ggufs().count() > 1 {
+        let error = inspection.inkling_gguf().unwrap_err();
+        checks.push(Check::new(
+            "Inkling 2 Mini GGUF model",
+            CheckStatus::Fail,
+            error.describe(),
+        ));
+    }
+    for sidecar in &inspection.gguf_files {
+        if matches!(sidecar.architecture.as_deref(), Some("clip" | "dflash")) {
+            checks.push(Check::new(
+                "Inkling 2 Mini GGUF sidecar",
+                CheckStatus::Info,
+                format!("{} is outside text execution", sidecar.file),
+            ));
+        }
+    }
+    let plan = if candidate.kv_dtype.as_deref().is_some_and(|kv| kv != "bf16") {
+        Err(crate::EngError::BadRequest(
+            "Inkling 2 Mini GGUF text requires BF16 KV".into(),
+        ))
+    } else if candidate.prefill_rows.is_some_and(|rows| rows != 1) {
+        Err(crate::EngError::BadRequest(
+            "Inkling 2 Mini GGUF prefill uses one token per forward pass".into(),
+        ))
+    } else {
+        inkling2_mini::gguf::preflight_plan(candidate.context_limit)
+    };
+    let backend = if facts.backends.mlx {
+        inkling2_mini::factory::check_gguf_backend()
+    } else {
+        Err(crate::EngError::BadRequest(
+            "Inkling 2 Mini GGUF requires --features native-mlx on Apple Silicon".into(),
+        ))
+    };
+    inkling2_text_report(
+        model_dir,
+        tokenizer_dir,
+        checks,
+        plan,
+        backend,
+        "Inkling 2 Mini GGUF text plan",
+        "experimental Apple Silicon GGUF expert projections on Metal with pinned publisher tokenizer sidecar",
+    )
 }
 
 /// Whether this build can serve Flint GGUF on a native backend (CUDA on Linux,
