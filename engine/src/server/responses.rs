@@ -320,111 +320,24 @@ fn parse_input_items(items: &[Value]) -> Result<Vec<PromptMessage>, ServerError>
         };
         match item_type.as_str() {
             "message" => {
-                let role = match required_string(object, "role", &at)?.as_str() {
-                    "system" => Role::System,
-                    "developer" => Role::Developer,
-                    "user" => Role::User,
-                    "assistant" => Role::Assistant,
-                    _ => {
-                        return Err(bad(format!(
-                            "{at}role must be system, developer, user, or assistant"
-                        )));
-                    }
-                };
-                let content = parse_message_content(object.get("content"), &at)?;
-                if !matches!(role, Role::Assistant) {
-                    flush_pending_reasoning(&mut messages, &mut pending_reasoning);
-                }
-                let reasoning_content = if matches!(role, Role::Assistant) {
-                    let direct = nullable_string(object, "reasoning_content", &at)?;
-                    match (pending_reasoning.take(), direct) {
-                        (Some(mut a), Some(b)) => {
-                            if !b.is_empty() {
-                                a.push_str(&b);
-                            }
-                            Some(a)
-                        }
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    }
-                } else {
-                    None
-                };
-                messages.push(PromptMessage {
-                    role,
-                    content: Some(content),
-                    reasoning_content,
-                    name: nullable_string(object, "name", &at)?,
-                    tool_call_id: None,
-                    tool_calls: Vec::new(),
-                });
+                parse_message_item(object, &at, &mut messages, &mut pending_reasoning)?;
             }
             "reasoning" => {
                 let text = extract_reasoning_text(object, &at)?;
                 if !text.is_empty() {
-                    match &mut pending_reasoning {
-                        Some(existing) => existing.push_str(&text),
-                        None => pending_reasoning = Some(text),
-                    }
+                    append_reasoning(&mut pending_reasoning, text);
                 }
             }
             "function_call" => {
-                let call_id = match nullable_string(object, "call_id", &at)? {
-                    Some(id) => id,
-                    None => required_string(object, "id", &at)
-                        .map_err(|_| bad(format!("{at}call_id is required")))?,
-                };
-                let name = required_string(object, "name", &at)?;
-                let arguments = required_string(object, "arguments", &at)?;
-                let call = ToolCallSpec {
-                    id: call_id,
-                    name,
-                    arguments,
-                };
-                // Merge consecutive assistant reasoning + message + function_call items into one
-                // assistant turn so the rendered prompt stays prefix-stable across tool loops.
-                if let Some(last) = messages
-                    .last_mut()
-                    .filter(|msg| matches!(msg.role, Role::Assistant))
-                {
-                    if let Some(reasoning) = pending_reasoning.take() {
-                        match &mut last.reasoning_content {
-                            Some(existing) => existing.push_str(&reasoning),
-                            None => last.reasoning_content = Some(reasoning),
-                        }
-                    }
-                    last.tool_calls.push(call);
-                } else {
-                    messages.push(PromptMessage {
-                        role: Role::Assistant,
-                        content: None,
-                        reasoning_content: pending_reasoning.take(),
-                        name: None,
-                        tool_call_id: None,
-                        tool_calls: vec![call],
-                    });
-                }
+                parse_function_call_item(object, &at, &mut messages, &mut pending_reasoning)?;
             }
             "function_call_output" => {
-                flush_pending_reasoning(&mut messages, &mut pending_reasoning);
-                let call_id = required_string(object, "call_id", &at)?;
-                let output = match object.get("output") {
-                    Some(Value::String(text)) => text.clone(),
-                    Some(Value::Array(parts)) => join_text_parts(parts, &format!("{at}output"))?,
-                    None => return Err(bad(format!("{at}output is required"))),
-                    Some(_) => {
-                        return Err(bad(format!("{at}output must be a string or an array")));
-                    }
-                };
-                messages.push(PromptMessage {
-                    role: Role::Tool,
-                    content: Some(output),
-                    reasoning_content: None,
-                    name: None,
-                    tool_call_id: Some(call_id),
-                    tool_calls: Vec::new(),
-                });
+                parse_function_call_output_item(
+                    object,
+                    &at,
+                    &mut messages,
+                    &mut pending_reasoning,
+                )?;
             }
             other => {
                 return Err(bad(format!(
@@ -436,6 +349,129 @@ fn parse_input_items(items: &[Value]) -> Result<Vec<PromptMessage>, ServerError>
 
     flush_pending_reasoning(&mut messages, &mut pending_reasoning);
     Ok(messages)
+}
+
+fn append_reasoning(target: &mut Option<String>, text: String) {
+    match target {
+        Some(existing) => existing.push_str(&text),
+        None => *target = Some(text),
+    }
+}
+
+fn parse_message_item(
+    object: &serde_json::Map<String, Value>,
+    at: &str,
+    messages: &mut Vec<PromptMessage>,
+    pending_reasoning: &mut Option<String>,
+) -> Result<(), ServerError> {
+    let role = match required_string(object, "role", at)?.as_str() {
+        "system" => Role::System,
+        "developer" => Role::Developer,
+        "user" => Role::User,
+        "assistant" => Role::Assistant,
+        _ => {
+            return Err(bad(format!(
+                "{at}role must be system, developer, user, or assistant"
+            )));
+        }
+    };
+    let content = parse_message_content(object.get("content"), at)?;
+    if !matches!(role, Role::Assistant) {
+        flush_pending_reasoning(messages, pending_reasoning);
+    }
+    let reasoning_content = if matches!(role, Role::Assistant) {
+        let direct = nullable_string(object, "reasoning_content", at)?;
+        match (pending_reasoning.take(), direct) {
+            (Some(mut a), Some(b)) => {
+                if !b.is_empty() {
+                    a.push_str(&b);
+                }
+                Some(a)
+            }
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    } else {
+        None
+    };
+    messages.push(PromptMessage {
+        role,
+        content: Some(content),
+        reasoning_content,
+        name: nullable_string(object, "name", at)?,
+        tool_call_id: None,
+        tool_calls: Vec::new(),
+    });
+    Ok(())
+}
+
+fn parse_function_call_item(
+    object: &serde_json::Map<String, Value>,
+    at: &str,
+    messages: &mut Vec<PromptMessage>,
+    pending_reasoning: &mut Option<String>,
+) -> Result<(), ServerError> {
+    let call_id = match nullable_string(object, "call_id", at)? {
+        Some(id) => id,
+        None => required_string(object, "id", at)
+            .map_err(|_| bad(format!("{at}call_id is required")))?,
+    };
+    let name = required_string(object, "name", at)?;
+    let arguments = required_string(object, "arguments", at)?;
+    let call = ToolCallSpec {
+        id: call_id,
+        name,
+        arguments,
+    };
+    // Merge consecutive assistant reasoning + message + function_call items into one
+    // assistant turn so the rendered prompt stays prefix-stable across tool loops.
+    if let Some(last) = messages
+        .last_mut()
+        .filter(|msg| matches!(msg.role, Role::Assistant))
+    {
+        if let Some(reasoning) = pending_reasoning.take() {
+            append_reasoning(&mut last.reasoning_content, reasoning);
+        }
+        last.tool_calls.push(call);
+    } else {
+        messages.push(PromptMessage {
+            role: Role::Assistant,
+            content: None,
+            reasoning_content: pending_reasoning.take(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: vec![call],
+        });
+    }
+    Ok(())
+}
+
+fn parse_function_call_output_item(
+    object: &serde_json::Map<String, Value>,
+    at: &str,
+    messages: &mut Vec<PromptMessage>,
+    pending_reasoning: &mut Option<String>,
+) -> Result<(), ServerError> {
+    flush_pending_reasoning(messages, pending_reasoning);
+    let call_id = required_string(object, "call_id", at)?;
+    let output = match object.get("output") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(parts)) => join_text_parts(parts, &format!("{at}output"))?,
+        None => return Err(bad(format!("{at}output is required"))),
+        Some(_) => {
+            return Err(bad(format!("{at}output must be a string or an array")));
+        }
+    };
+    messages.push(PromptMessage {
+        role: Role::Tool,
+        content: Some(output),
+        reasoning_content: None,
+        name: None,
+        tool_call_id: Some(call_id),
+        tool_calls: Vec::new(),
+    });
+    Ok(())
 }
 
 fn parse_message_content(value: Option<&Value>, at: &str) -> Result<String, ServerError> {
