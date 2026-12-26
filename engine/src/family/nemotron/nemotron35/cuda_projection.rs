@@ -398,7 +398,7 @@ impl CudaProjector {
 
     /// Runs one Mamba-2 conv1d/SSM/gated-norm step via shared `F32MambaDeviceStep`
     /// and increments `device_mamba_steps` only after GPU execution succeeds.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, reason = "forwards Mamba-2 step inputs")]
     pub(crate) fn mamba_step_device(
         &mut self,
         layer_key: &str,

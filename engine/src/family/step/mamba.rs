@@ -525,7 +525,10 @@ fn check_f32_bytes_finite(bytes: &[u8], label: &str) -> Result<(), EngError> {
 }
 
 #[cfg(feature = "native-cuda")]
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "device launch helper forwards validated Mamba-2 buffers and dims"
+)]
 fn launch_step_with(
     ctx: &crate::kernels::cuda::CudaContext,
     stream: &crate::kernels::cuda::DeviceStream,
@@ -643,6 +646,10 @@ impl F32MambaDeviceStep {
         })
     }
 
+    /// Uploads small F32 weights once per `layer_key`.
+    ///
+    /// Callers must not share one `F32MambaDeviceStep` across distinct models whose `layer_key`
+    /// strings collide.
     pub(crate) fn ensure_weights(
         &mut self,
         ctx: &crate::kernels::cuda::CudaContext,
@@ -705,7 +712,10 @@ impl F32MambaDeviceStep {
 
     /// Launch-only Mamba-2 decode step over device-resident buffers (zero host transfers).
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors Mamba-2 state and scratch device ranges"
+    )]
     pub(crate) fn launch_step_on(
         &self,
         ctx: &crate::kernels::cuda::CudaContext,
@@ -739,7 +749,13 @@ impl F32MambaDeviceStep {
 
     /// Runs one F32 Mamba-2 decode step for host-backed state tensors, returning
     /// `(normed_f32, next_conv_le_bytes, next_ssm_le_bytes)`.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// Precondition: `conv_state_bytes` and `ssm_state_bytes` must reside in pageable host memory
+    /// so `write_at_enqueue` consumes the source before returning.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "forwards layer key, geometry, weights, projection, and host state slices"
+    )]
     pub(crate) fn step_roundtrip(
         &mut self,
         ctx: &crate::kernels::cuda::CudaContext,
@@ -829,12 +845,12 @@ impl F32MambaDeviceStep {
             ));
         }
         let mut normed_bytes = vec![0u8; inner_b];
+        normed_buf.read_at(&self.stream, 0, &mut normed_bytes)?;
+        check_f32_bytes_finite(&normed_bytes, "normed output")?;
         let mut next_conv = vec![0u8; conv_b];
         let mut next_ssm = vec![0u8; ssm_b];
-        normed_buf.read_at(&self.stream, 0, &mut normed_bytes)?;
         conv_buf.read_at(&self.stream, 0, &mut next_conv)?;
         ssm_buf.read_at(&self.stream, 0, &mut next_ssm)?;
-        check_f32_bytes_finite(&normed_bytes, "normed output")?;
         check_f32_bytes_finite(&next_conv, "next conv state")?;
         check_f32_bytes_finite(&next_ssm, "next ssm state")?;
         let normed = normed_bytes
