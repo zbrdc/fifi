@@ -1741,7 +1741,7 @@ fn start_q36(
     let effective = crate::capability::effective::q36_effective(
         config.qwen36.as_ref().unwrap_or(&default_options),
         std::env::var("Q36_CACHE_LIMIT").ok().as_deref(),
-        q36_factory::backend_of_build(),
+        crate::family::settings_types::backend_of_build(),
         &settings,
     );
     Ok(StartedEngine {
@@ -4516,7 +4516,7 @@ mod tests {
                     cache_limit: Some("8589934592".to_string()),
                     ..Q36Env::default()
                 };
-                let backend = q36_factory::backend_of_build();
+                let backend = crate::family::settings_types::backend_of_build();
                 let render = |settings: &Q36Settings| {
                     q36_effective(
                         engine.qwen36.as_ref().unwrap_or(&Q36Options::default()),

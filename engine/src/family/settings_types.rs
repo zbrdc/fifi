@@ -11,6 +11,21 @@ pub(crate) enum Backend {
     Cuda,
 }
 
+/// Returns the target [`Backend`] selected by the active build features.
+pub(crate) fn backend_of_build() -> Backend {
+    if cfg!(all(
+        feature = "native-mlx",
+        target_os = "macos",
+        target_arch = "aarch64"
+    )) {
+        Backend::Mlx
+    } else if cfg!(all(feature = "native-cuda", target_os = "linux")) {
+        Backend::Cuda
+    } else {
+        Backend::Mlx
+    }
+}
+
 /// Decode activation and KV-scale dtype selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Activation {

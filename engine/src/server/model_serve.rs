@@ -762,7 +762,7 @@ pub(crate) fn build_config(args: &ModelServeArgs) -> Result<Config, StartupError
     } else if embedded.is_some() {
         "cpu"
     } else {
-        backend_name(crate::family::qwen::qwen36::factory::backend_of_build())
+        backend_name(crate::family::settings_types::backend_of_build())
     };
     eprintln!(
         "model: {} — family {}, {} weights, backend {backend}",

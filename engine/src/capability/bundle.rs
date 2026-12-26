@@ -448,8 +448,9 @@ fn effective_rows(
     engine: &crate::server::config::EngineConfig,
     env: &crate::family::qwen::qwen36::settings::Q36Env,
 ) -> Result<Vec<Value>, String> {
-    use crate::family::qwen::qwen36::factory::{DENSE_FAMILY, FAMILY, backend_of_build};
+    use crate::family::qwen::qwen36::factory::{DENSE_FAMILY, FAMILY};
     use crate::family::qwen::qwen36::settings::Q36Settings;
+    use crate::family::settings_types::backend_of_build;
     let rows = if engine.family == crate::family::flint::FAMILY {
         Some(super::effective::flint_effective_for_build())
     } else if engine.family == crate::family::qwen::flash_next::factory::FAMILY

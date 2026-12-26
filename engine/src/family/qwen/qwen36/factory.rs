@@ -10,6 +10,7 @@
 
 use super::settings::{Backend, Q36Env, Q36Options, Q36Settings};
 use crate::family::mem::EntryFit;
+use crate::family::settings_types::backend_of_build;
 use crate::{
     EngError,
     family::{FamilySpec, QWEN3_6_35B_A3B, QWEN3_8_27B_DENSE, executor::StartedEngine},
@@ -70,20 +71,6 @@ pub(crate) fn start_engine_for_family(
         spec,
         ready_note,
     )
-}
-
-pub(crate) fn backend_of_build() -> Backend {
-    if cfg!(all(
-        feature = "native-mlx",
-        target_os = "macos",
-        target_arch = "aarch64"
-    )) {
-        Backend::Mlx
-    } else if cfg!(all(feature = "native-cuda", target_os = "linux")) {
-        Backend::Cuda
-    } else {
-        Backend::Mlx
-    }
 }
 
 /// The settings of an entry with the process-wide `prefix_reuse` flag applied:

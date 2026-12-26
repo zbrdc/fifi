@@ -511,8 +511,8 @@ fn run_config_effective(path: &std::path::Path, json: bool) -> Result<(), String
             }));
             continue;
         }
-        use crate::family::qwen::qwen36::factory::backend_of_build;
         use crate::family::qwen::qwen36::settings::{Q36Env, Q36Settings};
+        use crate::family::settings_types::backend_of_build;
         let env = Q36Env::from_process(&engine.model_dir);
         let backend = backend_of_build();
         let spec = if engine.family == crate::family::qwen::qwen36::factory::DENSE_FAMILY {
