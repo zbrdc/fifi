@@ -1086,6 +1086,10 @@ impl<D: PooledDeviceStep> ExecutorOps for PooledStepHost<D> {
     fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
         TokenStepper::accounting_slot(&self.stepper)
     }
+
+    fn shared_disk_budget(&mut self) -> Option<Arc<crate::family::kv_disk::SharedDiskBudget>> {
+        PartHost::shared_disk_budget(self)
+    }
 }
 
 impl<D: PooledDeviceStep> PartHost for PooledStepHost<D> {
@@ -2013,6 +2017,13 @@ fn finish_pooled_step_host_inner<D: PooledDeviceStep>(
         Arc::new(crate::family::mem::resource_ledger::ResourceLedger::from_current_host(0, 0, 0))
     });
     stepper.bind_resource_ledger(&ledger);
+    if let (Some(disk_ref), Some(budget)) = (
+        disk.as_mut(),
+        park.as_ref().and_then(SessionParkStore::shared_disk_budget),
+    ) && !disk_ref.has_shared_budget()
+    {
+        disk_ref.attach_shared_budget(budget);
+    }
     if let Some(disk_ref) = disk.as_mut() {
         disk_ref.attach_resource_ledger(&ledger);
     }
@@ -2732,114 +2743,114 @@ mod tests {
         );
     }
 
+    struct CapMock {
+        enforces: bool,
+    }
+
+    struct CapPart {
+        cells: usize,
+        fed: usize,
+        failed: bool,
+    }
+
+    impl DeviceStep for CapMock {
+        const OPERATION: &'static str = "cap_mock";
+        fn enforces_output_constraints(&self) -> bool {
+            self.enforces
+        }
+        fn feed_rows(&mut self, _tokens: &[u32], _pos: usize) -> Result<(), EngError> {
+            Ok(())
+        }
+        fn takes_tokens(&self) -> bool {
+            false
+        }
+        fn decode_token(
+            &mut self,
+            _token: u32,
+            _pos: usize,
+            _sampler_vocab: usize,
+        ) -> Result<u32, EngError> {
+            Ok(0)
+        }
+        fn reset(&mut self) -> Result<(), EngError> {
+            Ok(())
+        }
+        fn reset_running(&mut self) -> Result<(), EngError> {
+            Ok(())
+        }
+        fn kept_bytes(&self) -> u64 {
+            0
+        }
+        fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+            Ok(Kept {
+                rows,
+                parts: Vec::new(),
+            })
+        }
+        fn put_back(&mut self, _kept: &Kept) -> Result<(), EngError> {
+            Ok(())
+        }
+    }
+
+    impl PooledDeviceStep for CapMock {
+        type Part = CapPart;
+        type PrefixPath = u64;
+        const LABEL: &'static str = "cap_mock";
+        fn prefix_path(&self) -> u64 {
+            1
+        }
+        fn context_cells(&self) -> usize {
+            64
+        }
+        fn ceiling_cells(&self) -> usize {
+            64
+        }
+        fn vocab_rows(&self) -> usize {
+            16
+        }
+        fn new_part(&mut self, cells: usize) -> Result<CapPart, EngError> {
+            Ok(CapPart {
+                cells,
+                fed: 0,
+                failed: false,
+            })
+        }
+        fn swap_part(&mut self, _part: &mut CapPart) {}
+        fn grow_part(&mut self, part: &mut CapPart, cells: usize) -> Result<(), EngError> {
+            part.cells = cells;
+            Ok(())
+        }
+        fn part_cells(part: &CapPart) -> usize {
+            part.cells
+        }
+        fn part_fed(part: &CapPart) -> usize {
+            part.fed
+        }
+        fn part_cursor_mut(part: &mut CapPart) -> (&mut usize, &mut bool) {
+            (&mut part.fed, &mut part.failed)
+        }
+        fn part_bytes_at(&self, _cells: usize) -> u64 {
+            0
+        }
+        fn free_device_bytes(&self) -> Option<u64> {
+            None
+        }
+        fn snapshot_shape(&self) -> SnapshotShape {
+            SnapshotShape::for_test(None, None, vec![true], 2, 64, false)
+        }
+        fn snapshot_bytes(&self, _fed: usize) -> Result<usize, EngError> {
+            Ok(0)
+        }
+        fn sync_for_reclaim(&mut self) -> Result<(), EngError> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn pooled_step_host_delegates_enforces_output_constraints_to_device_step() {
         use crate::family::mem::resource_ledger::ResourceLedger;
         use crate::family::pooled_sessions::PooledSessions;
         use crate::family::session::{StoreLimits, TokenStepper};
-
-        struct CapMock {
-            enforces: bool,
-        }
-
-        struct CapPart {
-            cells: usize,
-            fed: usize,
-            failed: bool,
-        }
-
-        impl DeviceStep for CapMock {
-            const OPERATION: &'static str = "cap_mock";
-            fn enforces_output_constraints(&self) -> bool {
-                self.enforces
-            }
-            fn feed_rows(&mut self, _tokens: &[u32], _pos: usize) -> Result<(), EngError> {
-                Ok(())
-            }
-            fn takes_tokens(&self) -> bool {
-                false
-            }
-            fn decode_token(
-                &mut self,
-                _token: u32,
-                _pos: usize,
-                _sampler_vocab: usize,
-            ) -> Result<u32, EngError> {
-                Ok(0)
-            }
-            fn reset(&mut self) -> Result<(), EngError> {
-                Ok(())
-            }
-            fn reset_running(&mut self) -> Result<(), EngError> {
-                Ok(())
-            }
-            fn kept_bytes(&self) -> u64 {
-                0
-            }
-            fn keep(&self, rows: usize) -> Result<Kept, EngError> {
-                Ok(Kept {
-                    rows,
-                    parts: Vec::new(),
-                })
-            }
-            fn put_back(&mut self, _kept: &Kept) -> Result<(), EngError> {
-                Ok(())
-            }
-        }
-
-        impl PooledDeviceStep for CapMock {
-            type Part = CapPart;
-            type PrefixPath = u64;
-            const LABEL: &'static str = "cap_mock";
-            fn prefix_path(&self) -> u64 {
-                1
-            }
-            fn context_cells(&self) -> usize {
-                64
-            }
-            fn ceiling_cells(&self) -> usize {
-                64
-            }
-            fn vocab_rows(&self) -> usize {
-                16
-            }
-            fn new_part(&mut self, cells: usize) -> Result<CapPart, EngError> {
-                Ok(CapPart {
-                    cells,
-                    fed: 0,
-                    failed: false,
-                })
-            }
-            fn swap_part(&mut self, _part: &mut CapPart) {}
-            fn grow_part(&mut self, part: &mut CapPart, cells: usize) -> Result<(), EngError> {
-                part.cells = cells;
-                Ok(())
-            }
-            fn part_cells(part: &CapPart) -> usize {
-                part.cells
-            }
-            fn part_fed(part: &CapPart) -> usize {
-                part.fed
-            }
-            fn part_cursor_mut(part: &mut CapPart) -> (&mut usize, &mut bool) {
-                (&mut part.fed, &mut part.failed)
-            }
-            fn part_bytes_at(&self, _cells: usize) -> u64 {
-                0
-            }
-            fn free_device_bytes(&self) -> Option<u64> {
-                None
-            }
-            fn snapshot_shape(&self) -> SnapshotShape {
-                SnapshotShape::for_test(None, None, vec![true], 2, 64, false)
-            }
-            fn snapshot_bytes(&self, _fed: usize) -> Result<usize, EngError> {
-                Ok(0)
-            }
-            fn sync_for_reclaim(&mut self) -> Result<(), EngError> {
-                Ok(())
-            }
-        }
 
         let no_prefix = StoreLimits {
             roots: 0,
@@ -2875,5 +2886,123 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn finish_pooled_step_host_attaches_park_shared_disk_budget_to_disk() {
+        use crate::family::kv_disk::{
+            FamilyContract, HEALTHY_TEST_PROBE_RATE_BPS, LoadIdentity, Resolved, SharedDiskBudget,
+            with_test_probe_rate,
+        };
+        use crate::family::mem::resource_ledger::ResourceLedger;
+        use crate::family::parking::{PARK_FORMAT_VERSION, ParkIdentity, ParkProfile};
+        use crate::family::session::StoreLimits;
+        use crate::family::session_park::{
+            AttentionVisitKind, AttentionVisitMeta, RecurrentKind, SessionParkConfig,
+            SessionParkStore,
+        };
+        use crate::family::step::chunk_identity::{CausalChunkNamespace, CausalNamespaceSpec};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let resolved = Resolved {
+            dir: dir.path().join("kv-cache"),
+            quota_bytes: 256 * 1024 * 1024,
+            host_bytes: None,
+        };
+        let load = LoadIdentity::unscoped(
+            "w-pooled",
+            "tok-pooled",
+            "tpl-pooled",
+            "q8",
+            "test-layout",
+            FamilyContract {
+                adapter: "test.pooled",
+                backend: "cpu",
+                snapshot_schema: "vec.v1",
+                payload_abi: "flat.v1",
+                position_policy: "abs",
+                render_mode: "raw",
+            },
+        );
+        let disk = with_test_probe_rate(HEALTHY_TEST_PROBE_RATE_BPS, || {
+            HostStoreDisk::open("pooled-budget-test", &resolved, "test", &load, 2)
+        })
+        .expect("open disk");
+        assert!(!disk.has_shared_budget());
+
+        let base_spec = CausalNamespaceSpec {
+            model_digest: [0x11; 32],
+            tokenizer_digest: [0x22; 32],
+            adapter_digest: [0x33; 32],
+            rope_and_layout_digest: [0x44; 32],
+            tenant_scope: [0x55; 32],
+        };
+        let ns = CausalChunkNamespace::from_spec(&base_spec);
+        let ident = ParkIdentity {
+            model: base_spec.model_digest,
+            template: base_spec.tokenizer_digest,
+            cache_config: base_spec.rope_and_layout_digest,
+            format: PARK_FORMAT_VERSION,
+            profile: ParkProfile::F16,
+            images: Vec::new(),
+        };
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 8,
+            block_tokens: 4,
+            gdn_budget_bytes: 4096,
+            park_budget_bytes: 4096,
+            nvme_dir: None,
+            ..SessionParkConfig::default()
+        };
+        let mut park = SessionParkStore::new_host_mixed(
+            cfg,
+            ns,
+            ident,
+            vec![AttentionVisitMeta {
+                kind: AttentionVisitKind::LocalWindow { window_rows: 16 },
+                row_bytes: 128,
+            }],
+            0,
+            RecurrentKind::ConvOnly,
+            1,
+            32,
+            false,
+            false,
+            64,
+        )
+        .expect("mixed host store")
+        .with_namespace_spec(base_spec);
+        let budget = SharedDiskBudget::partition(128 * 1024 * 1024, Some(32 * 1024 * 1024), true);
+        park.attach_shared_disk_budget(Arc::clone(&budget));
+
+        let shared = Arc::new(ResourceLedger::discrete(1 << 30, 1 << 30));
+        let (mut exec, _s) = finish_pooled_step_host_with_ledger(
+            CapMock { enforces: false },
+            vec![1],
+            16,
+            16,
+            1,
+            true,
+            SnapshotShape::for_test(None, None, vec![true], 2, 64, false),
+            StoreLimits {
+                roots: 0,
+                entries: 0,
+            },
+            Some(disk),
+            Some(park),
+            shared,
+        )
+        .expect("pooled host");
+        let attached =
+            ExecutorOps::shared_disk_budget(exec.step_mut()).expect("disk shares park budget");
+        assert!(Arc::ptr_eq(&attached, &budget));
+        let disk_ref = exec.step_ref().disk.as_ref().expect("disk present");
+        assert!(disk_ref.has_shared_budget());
+        assert_eq!(
+            disk_ref.tier.cache.quota_bytes(),
+            budget.kv_disk_quota_bytes()
+        );
     }
 }
