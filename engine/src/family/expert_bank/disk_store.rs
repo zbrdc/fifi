@@ -1349,7 +1349,71 @@ fn open_owned_direct(path: &Path, owner_uid: u32) -> Result<std::fs::File, DiskM
     open_owned_read(path, owner_uid, false)
 }
 
-/// Reads already-resident OS page-cache bytes into `dst` without triggering disk I/O or readahead.
+/// Returns the byte length of the contiguous OS-page-cache-resident prefix starting at offset `0`
+/// using `mincore(2)` without triggering disk I/O or kernel readahead. Failing closed to `0`
+/// avoids Linux `preadv2(RWF_NOWAIT)` phantom readahead observed on cold and partial misses
+/// (`131,072 B` on `ext4`, `1–2 MiB` on `btrfs` on Linux 6.17).
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+fn resident_prefix_bytes(file: &std::fs::File, file_len: u64) -> u64 {
+    const SC_PAGESIZE: core::ffi::c_int = 30;
+    #[allow(
+        unsafe_code,
+        reason = "Linux mincore queries page residency without RWF_NOWAIT phantom readahead"
+    )]
+    unsafe extern "C" {
+        fn sysconf(name: core::ffi::c_int) -> core::ffi::c_long;
+        fn mincore(addr: *mut core::ffi::c_void, length: usize, vec: *mut u8) -> core::ffi::c_int;
+    }
+    let Ok(len) = usize::try_from(file_len) else {
+        return 0;
+    };
+    if len == 0 {
+        return 0;
+    }
+    // SAFETY: `sysconf(_SC_PAGESIZE)` reads a process-static constant with no side effects.
+    #[allow(unsafe_code, reason = "queries OS page size for mincore vector sizing")]
+    let page_size = unsafe { sysconf(SC_PAGESIZE) };
+    let Some(page_size) = usize::try_from(page_size)
+        .ok()
+        .filter(|&n| n >= 4096 && n.is_power_of_two())
+    else {
+        return 0;
+    };
+    // SAFETY: `file` is an owned regular descriptor verified to have length `file_len`; the
+    // mapping is read-only and never dereferenced (passed strictly to `mincore`, then unmapped
+    // on drop), so concurrent truncation cannot fault.
+    #[allow(
+        unsafe_code,
+        reason = "read-only mapping never dereferenced; solely queried by mincore"
+    )]
+    let Ok(map) = (unsafe { memmap2::MmapOptions::new().len(len).map(file) }) else {
+        return 0;
+    };
+    let pages = len.div_ceil(page_size);
+    let mut vec = vec![0u8; pages];
+    // SAFETY: `map.as_ptr()` is page-aligned and spans `len` bytes, and `vec` holds
+    // `ceil(len / page_size)` writable bytes as required by Linux `mincore(2)`.
+    #[allow(
+        unsafe_code,
+        reason = "map spans len page-aligned bytes and vec holds ceil(len/page_size) bytes"
+    )]
+    let rc = unsafe {
+        mincore(
+            map.as_ptr() as *mut core::ffi::c_void,
+            len,
+            vec.as_mut_ptr(),
+        )
+    };
+    drop(map);
+    if rc != 0 {
+        return 0;
+    }
+    let first_missing = vec.iter().position(|&b| (b & 1) == 0).unwrap_or(pages);
+    ((first_missing as u64).saturating_mul(page_size as u64)).min(file_len)
+}
+
+/// Reads already-resident OS page-cache bytes into `dst` (callers on Linux guard offsets with
+/// [`resident_prefix_bytes`] first so cold/partial misses never trigger kernel readahead).
 /// Returns `Ok(n)` where `n < dst.len()` signals a cache miss (`EAGAIN`/`EWOULDBLOCK`/`EOPNOTSUPP`
 /// or `EINVAL`), letting the caller fall back seamlessly to `O_DIRECT` from `offset + n`.
 #[cfg(all(target_os = "linux", not(target_os = "android")))]
@@ -1620,12 +1684,13 @@ pub(crate) fn read_object_verified_pipelined(
 /// Fast-path verified buffered read straight into a caller-owned full-object destination buffer,
 /// bypassing the staging `ODirectRing` copy and per-chunk `std::thread::scope` sink hop.
 ///
-/// Opens with [`open_owned`] (preserving `O_NOFOLLOW`, regularity, single-link, owner-only checks
-/// without `O_DIRECT` on Linux or `F_NOCACHE` on Apple). On Linux this probes already-resident
-/// page-cache bytes via `preadv2(RWF_NOWAIT)` in L2-hot 256 KiB slices; any cache miss returns
-/// `Ok(false)` so the caller falls back to `O_DIRECT` from offset `0`. On non-Linux targets it
-/// reads directly via `pread_at_most`. Enforces the same size bounds, cooperative stop check, and
-/// whole-object SHA-256 + CRC32C verification as [`read_object_verified_pipelined_with_mode`].
+/// Opens with [`open_owned`] (keeps `O_NOFOLLOW`, regularity, single-link, and owner-only checks).
+/// On Linux, it skips `O_DIRECT`. On Apple, it skips `F_NOCACHE`.
+/// On Linux, it checks [`resident_prefix_bytes`] first and returns `Ok(false)` on a cold or partial
+/// miss so `preadv2(RWF_NOWAIT)` avoids kernel readahead. It reads resident bytes in L2-hot
+/// 256 KiB slices. On non-Linux targets, it reads directly via `pread_at_most`. It applies the same
+/// size bounds, stop check, and SHA-256 + CRC32C checks as
+/// [`read_object_verified_pipelined_with_mode`].
 pub(crate) fn read_object_verified_direct_buffered(
     root: &DiskRoot,
     dep: &Dependency,
@@ -1658,6 +1723,13 @@ pub(crate) fn read_object_verified_direct_buffered(
             meta.len(),
             dep.file_bytes
         )));
+    }
+    if should_stop() {
+        return Err(DiskMiss::Refused("the read was stopped".into()));
+    }
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    if resident_prefix_bytes(&file, dep.file_bytes) < dep.file_bytes {
+        return Ok(false);
     }
     // Measured L2 sweet spot across Zen 4 (`1 MiB`/core: btrfs `+6.35%`, ext4 `+14.04%` vs 512 KiB)
     // and M4 Max (`16 MiB` shared: `+0.48%` vs 512 KiB, `+7.94%` vs 8 MiB).
@@ -1740,7 +1812,9 @@ pub(crate) struct DirectReadStamp {
 /// Opt-in stamp-guarded counterpart of [`read_object_verified_direct_buffered`].
 ///
 /// Always enforces `open_owned` (`O_NOFOLLOW`, regular, single-link, owner-only), exact file
-/// length, cooperative stop checks, and full hardware `CRC32C`. Skips `SHA-256` solely when
+/// length, cooperative stop checks, and full hardware `CRC32C`. On Linux this checks
+/// [`resident_prefix_bytes`] first and returns `Ok(None)` on any cold or partial miss so
+/// `preadv2(RWF_NOWAIT)` never triggers kernel readahead. Skips `SHA-256` solely when
 /// `expected_stamp` matches the open descriptor's
 /// `(dev, ino, size, mtime_sec, mtime_nsec, ctime_sec, ctime_nsec)`; any
 /// cold open, external touch, chmod, inode swap, or size change transparently falls back to full
@@ -1779,6 +1853,13 @@ pub(crate) fn read_object_verified_direct_buffered_with_stamp(
             meta.len(),
             dep.file_bytes
         )));
+    }
+    if should_stop() {
+        return Err(DiskMiss::Refused("the read was stopped".into()));
+    }
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    if resident_prefix_bytes(&file, dep.file_bytes) < dep.file_bytes {
+        return Ok(None);
     }
     let stamp = file_stamp(&meta);
     let crc_only = expected_stamp.is_some_and(|exp| exp == stamp);
@@ -1826,6 +1907,64 @@ pub(crate) fn read_object_verified_direct_buffered_with_stamp(
         )));
     }
     Ok(Some(DirectReadStamp { stamp, crc_only }))
+}
+
+/// Reads any contiguous OS-page-cache-resident prefix of `path` on Linux using `mincore(2)` +
+/// `preadv2(RWF_NOWAIT)` into `ring[slot]`, feeding verified chunks to `verify_and_sink`. Returns
+/// `(bytes_done, Some((dev, ino)))` so the caller can resume via `O_DIRECT` after identity check.
+#[cfg(all(target_os = "linux", not(target_os = "android")))]
+fn read_warm_nowait_prefix(
+    path: &Path,
+    owner_uid: u32,
+    dep: &Dependency,
+    ring: &mut ODirectRing,
+    slot: Slot,
+    chunk: u64,
+    verify_and_sink: &mut impl FnMut(&[u8], u64) -> Result<(), DiskMiss>,
+) -> Result<(u64, Option<(u64, u64)>), DiskMiss> {
+    use std::os::unix::fs::MetadataExt;
+    let buf_file = open_owned(path, owner_uid)?;
+    let meta = buf_file
+        .metadata()
+        .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
+    if meta.len() != dep.file_bytes {
+        return Err(corrupt(format!(
+            "object {} is {} bytes on disk, the manifest says {} — truncated or padded",
+            dep.id,
+            meta.len(),
+            dep.file_bytes
+        )));
+    }
+    let warm_limit = resident_prefix_bytes(&buf_file, dep.file_bytes);
+    let done = if warm_limit == 0 {
+        0
+    } else {
+        let span = ring
+            .loan_span(slot)
+            .map_err(|e| DiskMiss::Refused(format!("ring loan: {e}")))?;
+        let nowait_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut done = 0u64;
+            while done < warm_limit {
+                let want = ((warm_limit - done).min(chunk)) as usize;
+                let got = try_preadv2_nowait_exact(&buf_file, &mut span[..want], done)
+                    .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
+                if got > 0 {
+                    verify_and_sink(&span[..got], done)?;
+                    done += got as u64;
+                }
+                if got < want {
+                    break;
+                }
+            }
+            Ok::<u64, DiskMiss>(done)
+        }));
+        let _ = ring.return_span(slot, span);
+        match nowait_res {
+            Ok(res) => res?,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    };
+    Ok((done, Some((meta.dev(), meta.ino()))))
 }
 
 /// Like [`read_object_verified_pipelined`], optionally reading through the OS page cache when
@@ -1900,44 +2039,10 @@ pub(crate) fn read_object_verified_pipelined_with_mode(
     };
     #[cfg(all(target_os = "linux", not(target_os = "android")))]
     let (start_offset, expected_identity): (u64, Option<(u64, u64)>) = if allow_page_cache {
-        use std::os::unix::fs::MetadataExt;
-        let buf_file = open_owned(&path, root.owner_uid)?;
-        let meta = buf_file
-            .metadata()
-            .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
-        if meta.len() != dep.file_bytes {
-            return Err(corrupt(format!(
-                "object {} is {} bytes on disk, the manifest says {} — truncated or padded",
-                dep.id,
-                meta.len(),
-                dep.file_bytes
-            )));
-        }
-        let span = ring
-            .loan_span(slot)
-            .map_err(|e| DiskMiss::Refused(format!("ring loan: {e}")))?;
-        let nowait_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut done = 0u64;
-            while done < dep.file_bytes {
-                let want = ((dep.file_bytes - done).min(chunk)) as usize;
-                let got = try_preadv2_nowait_exact(&buf_file, &mut span[..want], done)
-                    .map_err(|e| DiskMiss::Refused(format!("object read: {e}")))?;
-                if got > 0 {
-                    verify_and_sink(&mut hasher, &mut crc_state, done, &span[..got], sink)?;
-                    done += got as u64;
-                }
-                if got < want {
-                    break;
-                }
-            }
-            Ok::<u64, DiskMiss>(done)
-        }));
-        let _ = ring.return_span(slot, span);
-        let done = match nowait_res {
-            Ok(res) => res?,
-            Err(payload) => std::panic::resume_unwind(payload),
+        let mut on_chunk = |window: &[u8], done: u64| {
+            verify_and_sink(&mut hasher, &mut crc_state, done, window, sink)
         };
-        (done, Some((meta.dev(), meta.ino())))
+        read_warm_nowait_prefix(&path, root.owner_uid, dep, ring, slot, chunk, &mut on_chunk)?
     } else {
         (0, None)
     };
@@ -3890,6 +3995,63 @@ mod tests {
 
         let _ = r1.abandon(s1);
         let _ = r2.abandon(s2);
+    }
+
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    #[test]
+    fn resident_prefix_bytes_tracks_warm_and_empty_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("obj.bin");
+        let payload = vec![0x5Au8; 65_536 + 137];
+        std::fs::write(&path, &payload).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        assert_eq!(resident_prefix_bytes(&file, 0), 0);
+        assert_eq!(
+            resident_prefix_bytes(&file, payload.len() as u64),
+            payload.len() as u64
+        );
+    }
+
+    #[cfg(all(target_os = "linux", not(target_os = "android")))]
+    #[test]
+    fn direct_buffered_read_checks_mincore_and_stop_before_nowait() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = DiskRoot::open_or_create(&dir.path().join("kv"), scope(), engine()).unwrap();
+        let payload: Vec<u8> = (0..(65_536 + 137))
+            .map(|i| ((i * 29 + 7) & 0xff) as u8)
+            .collect();
+        let mut writer = root.begin_object().unwrap();
+        writer.write(&payload).unwrap();
+        let (dep, _) = writer.finish_inner(&root, false).unwrap();
+
+        let mut out = vec![0xA5u8; payload.len()];
+        assert!(read_object_verified_direct_buffered(&root, &dep, &mut out, || false).unwrap());
+        assert_eq!(out, payload);
+
+        assert!(matches!(
+            read_object_verified_direct_buffered(&root, &dep, &mut out, || true),
+            Err(DiskMiss::Refused(_))
+        ));
+
+        let file = std::fs::File::open(root.object_path(&dep.id)).unwrap();
+        file.sync_all().unwrap();
+        crate::weights::page_cache::drop_file_range(&file, 0, dep.file_bytes).unwrap();
+        if resident_prefix_bytes(&file, dep.file_bytes) < dep.file_bytes {
+            out.fill(0x5Au8);
+            assert!(
+                !read_object_verified_direct_buffered(&root, &dep, &mut out, || false).unwrap()
+            );
+            assert!(out.iter().all(|&b| b == 0x5A));
+            let mut head = [0u8; 4096];
+            std::os::unix::fs::FileExt::read_exact_at(&file, &mut head, 0).unwrap();
+            if resident_prefix_bytes(&file, dep.file_bytes) < dep.file_bytes {
+                out.fill(0x3Cu8);
+                assert!(
+                    !read_object_verified_direct_buffered(&root, &dep, &mut out, || false).unwrap()
+                );
+                assert!(out.iter().all(|&b| b == 0x3C));
+            }
+        }
     }
 
     #[test]
