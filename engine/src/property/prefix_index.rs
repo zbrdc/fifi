@@ -122,7 +122,7 @@ fn prefix_index_matches_reference_oracle_across_splits_and_removals() {
                             .filter(|(k, _)| k.len() <= limit && prompt.starts_with(k.as_slice()))
                             .flat_map(|(k, v)| v.iter().copied().map(move |val| (k.len(), val)))
                             .collect();
-                        expected.sort_by(|a, b| b.0.cmp(&a.0));
+                        expected.sort_by_key(|a| std::cmp::Reverse(a.0));
                         let actual: Vec<(usize, u64)> = index
                             .collect_prefixes_descending(&prompt, max_len)
                             .into_iter()
