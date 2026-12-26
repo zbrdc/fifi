@@ -7420,6 +7420,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "native-cuda")]
     #[test]
     fn cuda_persisting_l2_guard_and_step_cow_window_lifecycle() {
         use crate::family::mem::ResourceLedger;
