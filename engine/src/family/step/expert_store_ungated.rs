@@ -20,9 +20,7 @@ use std::sync::Arc;
 use crate::EngError;
 use crate::expert_tier::LayerOccupancySnapshot;
 use crate::family::expert_bank::pinned_region::read_pinned_buf;
-use crate::family::mem::layer_rung::{
-    self, Home as RungHome, Placement as RungPlacement, RungBudget, RungModel,
-};
+use crate::family::mem::layer_rung;
 use crate::family::mem::resource_ledger::{
     ExpertResidencyLedgerInput, ResourceLedger, ResourceOwnerId, ResourceOwnerKind,
     parse_tristate_switch, resolve_qualified_switch,
@@ -224,45 +222,6 @@ fn stage_host_ring_bytes(max_slice: usize) -> Result<(usize, u64), EngError> {
     Ok((slot_bytes, total))
 }
 
-/// Runs [`layer_rung::place`] against `host_spare` to select pinned cold layers.
-fn plan_host_pinned_with_spare(cold_bytes: &[u64], host_spare: u64) -> Vec<bool> {
-    let mut mask = vec![false; cold_bytes.len()];
-    if cold_bytes.is_empty() || host_spare == 0 {
-        return mask;
-    }
-    let Some(&max_layer) = cold_bytes.iter().max() else {
-        return mask;
-    };
-    let model = RungModel {
-        layers: cold_bytes.to_vec(),
-        card_fixed_bytes: 0,
-        host_table_bytes: 0,
-    };
-    let budget = RungBudget {
-        card_free: max_layer,
-        state_bytes: 0,
-        reserve_bytes: 0,
-        host_spare,
-    };
-    let Ok(placement) = layer_rung::place(&model, &budget) else {
-        return mask;
-    };
-    match placement {
-        RungPlacement::Resident => {
-            let room = host_spare.saturating_sub(layer_rung::STAGE_CHUNK_RING_BYTES);
-            if cold_bytes.len() == 1 && cold_bytes[0] <= room {
-                mask[0] = true;
-            }
-        }
-        RungPlacement::Streamed(rung) => {
-            for (slot, home) in mask.iter_mut().zip(rung.homes) {
-                *slot = home == RungHome::Pinned;
-            }
-        }
-    }
-    mask
-}
-
 /// Returns the minimum count of trailing pinned layers whose summed bytes reach `need_bytes`.
 /// Returns `0` for `need_bytes == 0` and `pinned_sizes.len()` for totals below `need_bytes`.
 fn trailing_unpins_for_disk_ring(pinned_sizes: &[u64], need_bytes: u64) -> usize {
@@ -281,20 +240,23 @@ fn trailing_unpins_for_disk_ring(pinned_sizes: &[u64], need_bytes: u64) -> usize
     count
 }
 
-/// Selects cold layer indices in `cold_bytes` to pin in host RAM via [`layer_rung::place`].
-/// Always reserves [`CUDA_HOST_STAGING_RESERVE`].
-/// Deducts `disk_ring_bytes` for any plan that leaves a cold layer on disk.
+/// Selects cold layer indices in `cold_bytes` to pin in host RAM via shared
+/// [`layer_rung::plan_host_pinned_with_spare`]. Always reserves [`CUDA_HOST_STAGING_RESERVE`] and
+/// deducts `disk_ring_bytes` for any plan that leaves a cold layer on disk.
 fn plan_host_pinned_layers(
     cold_bytes: &[u64],
     host_budget_bytes: u64,
     disk_ring_bytes: u64,
 ) -> Vec<bool> {
     let after_reserve = host_budget_bytes.saturating_sub(CUDA_HOST_STAGING_RESERVE);
-    let all_pinned = plan_host_pinned_with_spare(cold_bytes, after_reserve);
+    let all_pinned = layer_rung::plan_host_pinned_with_spare(cold_bytes, after_reserve);
     if all_pinned.iter().all(|&pinned| pinned) {
         return all_pinned;
     }
-    plan_host_pinned_with_spare(cold_bytes, after_reserve.saturating_sub(disk_ring_bytes))
+    layer_rung::plan_host_pinned_with_spare(
+        cold_bytes,
+        after_reserve.saturating_sub(disk_ring_bytes),
+    )
 }
 
 /// Advises the OS to drop clean page-cache pages for `name` after copying it to VRAM or pinned

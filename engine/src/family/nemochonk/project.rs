@@ -394,29 +394,6 @@ impl NemoExpertIndex {
     }
 }
 
-/// Chooses which non-resident MoE layers fit the admitted host budget as pinned layers.
-///
-/// Resident MoE layers were already placed by `place_gpu_layers`. A virtual one-layer card
-/// room leaves every remaining layer to the shared layer rung. Its `Streamed` answer assigns
-/// the largest layers that fit `host_spare` to pinned host RAM and the rest to disk.
-#[cfg(test)]
-pub(crate) fn choose_host_pinned_layers(
-    cold_layers: &[u32],
-    layer_bytes: u64,
-    host_spare: u64,
-) -> Result<Vec<u32>, EngError> {
-    let mask = crate::family::mem::layer_rung::plan_host_pinned_with_spare(
-        &vec![layer_bytes; cold_layers.len()],
-        host_spare,
-    );
-    Ok(cold_layers
-        .iter()
-        .copied()
-        .zip(mask)
-        .filter_map(|(layer, pinned)| pinned.then_some(layer))
-        .collect())
-}
-
 pub(crate) struct NemoProjector {
     gguf: Option<GgufProjector>,
     checkpoint: Option<CheckpointProjector>,
@@ -517,45 +494,7 @@ fn backend_missing(name: &str) -> EngError {
 
 #[cfg(test)]
 mod tests {
-    use super::{GgufType, choose_host_pinned_layers, gguf_slice_bytes};
-
-    #[test]
-    fn host_pinned_layers_follow_the_shared_rung_and_host_budget() {
-        let ring = 64 << 20;
-        let layer = 1000u64;
-        let cold: Vec<u32> = (0..19).collect();
-        let pinned = choose_host_pinned_layers(&cold, layer, ring + 3 * layer).unwrap();
-        assert_eq!(pinned, vec![0, 1, 2]);
-        assert!(
-            choose_host_pinned_layers(&cold, layer, ring)
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            choose_host_pinned_layers(&cold, layer, ring + 19 * layer).unwrap(),
-            cold
-        );
-        // Two cold layers with room for one: only one is pinned, never both.
-        assert_eq!(
-            choose_host_pinned_layers(&[4, 7], layer, ring + layer).unwrap(),
-            vec![4]
-        );
-        // One cold layer and one host with room.
-        assert_eq!(
-            choose_host_pinned_layers(&[9], layer, ring + layer).unwrap(),
-            vec![9]
-        );
-        assert!(
-            choose_host_pinned_layers(&[9], layer, ring + layer - 1)
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            choose_host_pinned_layers(&[], layer, u64::MAX)
-                .unwrap()
-                .is_empty()
-        );
-    }
+    use super::{GgufType, gguf_slice_bytes};
 
     fn error<T>(result: Result<T, crate::EngError>) -> String {
         format!("{:?}", result.err().expect("expected an error"))

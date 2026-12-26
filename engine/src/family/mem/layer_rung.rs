@@ -202,6 +202,58 @@ pub(crate) fn plan_host_pinned_with_spare(cold_bytes: &[u64], host_spare: u64) -
 mod tests {
     use super::*;
 
+    #[test]
+    fn plan_host_pinned_with_spare_uses_layer_rung_budget() {
+        let ring = STAGE_CHUNK_RING_BYTES;
+        assert_eq!(
+            plan_host_pinned_with_spare(&[50, 100, 50], ring + 100),
+            vec![false, true, false]
+        );
+        assert!(plan_host_pinned_with_spare(&[], u64::MAX).is_empty());
+        assert_eq!(
+            plan_host_pinned_with_spare(&[100, 100], 0),
+            vec![false, false]
+        );
+        assert_eq!(
+            plan_host_pinned_with_spare(&[100, 100], ring + 100),
+            vec![true, false]
+        );
+        assert_eq!(
+            plan_host_pinned_with_spare(&[100, 100], ring + 200),
+            vec![true, true]
+        );
+        assert_eq!(plan_host_pinned_with_spare(&[100], ring + 99), vec![false]);
+        assert_eq!(plan_host_pinned_with_spare(&[100], ring + 100), vec![true]);
+    }
+
+    #[test]
+    fn host_pinned_layers_follow_the_shared_rung_and_host_budget() {
+        let ring = STAGE_CHUNK_RING_BYTES;
+        let layer = 1000u64;
+        let count = |n: usize, budget: u64| {
+            plan_host_pinned_with_spare(&vec![layer; n], budget)
+                .into_iter()
+                .filter(|&pinned| pinned)
+                .count()
+        };
+        assert_eq!(count(19, ring + 3 * layer), 3);
+        assert_eq!(count(19, ring), 0);
+        assert_eq!(count(19, ring + 19 * layer), 19);
+        assert_eq!(
+            plan_host_pinned_with_spare(&[layer, layer], ring + layer),
+            vec![true, false]
+        );
+        assert_eq!(
+            plan_host_pinned_with_spare(&[layer], ring + layer),
+            vec![true]
+        );
+        assert_eq!(
+            plan_host_pinned_with_spare(&[layer], ring + layer - 1),
+            vec![false]
+        );
+        assert!(plan_host_pinned_with_spare(&[], u64::MAX).is_empty());
+    }
+
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
 

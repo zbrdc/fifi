@@ -4387,17 +4387,14 @@ mod tests {
         let loader_spare = loader_payload_spare
             .saturating_sub(plan_geometry.stage_host_ring_bytes)
             .saturating_sub(CUDA_HOST_STAGING_RESERVE);
-        let loader_pinned = crate::family::nemochonk::project::choose_host_pinned_layers(
-            &[0, 1, 2, 3],
-            layer_bytes,
+        let mask = crate::family::mem::layer_rung::plan_host_pinned_with_spare(
+            &[layer_bytes; 2],
             loader_spare,
-        )
-        .unwrap();
-        assert_eq!(loader_pinned.len() as u64, planned_pinned);
-        assert_eq!(
-            demand.host_persistent_bytes,
-            loader_pinned.len() as u64 * layer_bytes
         );
+        assert_eq!(mask, [true, false]);
+        let loader_pinned = mask.into_iter().filter(|&pinned| pinned).count() as u64;
+        assert_eq!(loader_pinned, planned_pinned);
+        assert_eq!(demand.host_persistent_bytes, loader_pinned * layer_bytes);
     }
 
     #[test]
