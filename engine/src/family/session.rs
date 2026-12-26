@@ -2132,22 +2132,9 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
             }
             return Ok(done);
         }
-        let mut tip_reserve: Option<TipReserve> = None;
-        if let Some(budget) = &budget {
-            if budget.incoming > budget.limit {
-                self.save_refusals += 1;
-                return Ok(false);
-            }
-            if kind == SaveKind::Tip {
-                match self.reserve_tip(key, budget) {
-                    TipReserve::Refused => {
-                        self.save_refusals += 1;
-                        return Ok(false);
-                    }
-                    reserved => tip_reserve = Some(reserved),
-                }
-            }
-        }
+        let Some(tip_reserve) = self.check_save_budget(key, kind, budget.as_ref()) else {
+            return Ok(false);
+        };
         // (b)+(c) Replacement and room. A non-tip save plans its whole cut
         // in make_checkpoint_room — same-key replacement, the capacity victim
         // and the byte budget alike — so a save that cannot fit refuses
@@ -2155,45 +2142,8 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         // entries it would have evicted to make room. Tips keep the staged
         // path; the reserve above already made their room.
         if kind == SaveKind::Tip {
-            let active_tenant = self.active_tenant;
-            let root_same_ids = self.index.exact_ids(true, active_tenant, key);
-            if !root_same_ids.is_empty() {
-                self.retain_roots(|stored| {
-                    !(root_same_ids.contains(&stored.id) && stored.saved.path != path)
-                });
-            }
-            let lru_same_ids = self.index.exact_ids(false, active_tenant, key);
-            if !lru_same_ids.is_empty() {
-                self.retain_lru(|stored| {
-                    !(lru_same_ids.contains(&stored.id) && stored.saved.path != path)
-                });
-            }
-            if self.limits.entries == 0 {
-                self.save_refusals += 1;
+            if !self.make_tip_room(key, &path) {
                 return Ok(false);
-            }
-            while self.lru.len() >= self.limits.entries {
-                // Keep a new boundary Block when its restored Tip is superseded.
-                if self.protect_recent_longer && self.drop_restored_ancestor(key) {
-                    self.restored_replaces += 1;
-                    continue;
-                }
-                match self.first_unprotected(key.len()) {
-                    Some(pos) => {
-                        self.remove_lru_at(pos);
-                        self.room_removals += 1;
-                    }
-                    None => {
-                        // Last resort: the restored entry goes, before the snapshot, when the
-                        // tip extends it.
-                        if self.drop_restored_ancestor(key) {
-                            self.restored_replaces += 1;
-                            continue;
-                        }
-                        self.save_refusals += 1; // every entry is protected
-                        return Ok(false);
-                    }
-                }
             }
         } else if !self.make_checkpoint_room(key, &path, kind, budget.as_ref()) {
             self.save_refusals += 1;
@@ -2204,66 +2154,158 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         loop {
             match snapshot() {
                 Ok(state) => {
-                    let path_id = self.acquire_path_id(&path);
-                    let stored = Stored {
-                        id: self.next_id,
-                        path_id,
-                        kind,
-                        requests_since_use: 0,
-                        saved: SavedPrefix {
-                            key: std::sync::Arc::from(key),
-                            pending,
-                            path,
-                            tenant: self.active_tenant,
-                            tenant_label: self.active_tenant_label.clone(),
-                            state,
-                        },
-                    };
-                    self.next_id += 1;
-                    match kind {
-                        SaveKind::Root => self.push_root(stored),
-                        SaveKind::Periodic | SaveKind::Block => self.push_lru(stored),
-                        SaveKind::Tip => {
-                            self.push_lru(stored);
-                            // (f) A tip that extends the restored entry replaces it.
-                            if self.drop_restored_ancestor(key) {
-                                self.restored_replaces += 1;
-                            }
-                            if let Some(TipReserve::Spent { ancestor, room }) = tip_reserve {
-                                self.restored_replaces += u64::from(ancestor);
-                                self.room_removals += room;
-                            }
-                        }
-                    }
+                    self.commit_stored((key, pending, path, kind), state, tip_reserve);
                     return Ok(true);
                 }
-                Err(EngError::MemoryPlan(_)) => match self.first_unprotected(key.len()) {
-                    Some(pos) => {
-                        self.remove_lru_at(pos);
-                        self.room_removals += 1;
-                    }
-                    None if kind == SaveKind::Root => {
-                        match self.first_unprotected_root(key.len()) {
-                            Some(pos) => {
-                                self.remove_root_at(pos);
-                                self.room_removals += 1;
-                            }
-                            None => {
-                                self.save_refusals += 1; // no victim is left
-                                return Ok(false);
-                            }
-                        }
-                    }
-                    None => {
-                        self.save_refusals += 1; // no victim is left
-                        self.account_failed_tip_reserve(tip_reserve);
+                Err(EngError::MemoryPlan(_)) => {
+                    if !self.evict_after_memory_plan_err(key.len(), kind, tip_reserve) {
                         return Ok(false);
                     }
-                },
+                }
                 Err(error) => {
                     self.account_failed_tip_reserve(tip_reserve);
                     return Err(error);
                 }
+            }
+        }
+    }
+
+    fn check_save_budget(
+        &mut self,
+        key: &[u32],
+        kind: SaveKind,
+        budget: Option<&SnapshotBudget<'_, S>>,
+    ) -> Option<Option<TipReserve>> {
+        let Some(budget) = budget else {
+            return Some(None);
+        };
+        if budget.incoming > budget.limit {
+            self.save_refusals += 1;
+            return None;
+        }
+        if kind == SaveKind::Tip {
+            match self.reserve_tip(key, budget) {
+                TipReserve::Refused => {
+                    self.save_refusals += 1;
+                    return None;
+                }
+                reserved => return Some(Some(reserved)),
+            }
+        }
+        Some(None)
+    }
+
+    fn make_tip_room(&mut self, key: &[u32], path: &P) -> bool {
+        let active_tenant = self.active_tenant;
+        let root_same_ids = self.index.exact_ids(true, active_tenant, key);
+        if !root_same_ids.is_empty() {
+            self.retain_roots(|stored| {
+                !(root_same_ids.contains(&stored.id) && stored.saved.path != *path)
+            });
+        }
+        let lru_same_ids = self.index.exact_ids(false, active_tenant, key);
+        if !lru_same_ids.is_empty() {
+            self.retain_lru(|stored| {
+                !(lru_same_ids.contains(&stored.id) && stored.saved.path != *path)
+            });
+        }
+        if self.limits.entries == 0 {
+            self.save_refusals += 1;
+            return false;
+        }
+        while self.lru.len() >= self.limits.entries {
+            // Keep a new boundary Block when its restored Tip is superseded.
+            if self.protect_recent_longer && self.drop_restored_ancestor(key) {
+                self.restored_replaces += 1;
+                continue;
+            }
+            match self.first_unprotected(key.len()) {
+                Some(pos) => {
+                    self.remove_lru_at(pos);
+                    self.room_removals += 1;
+                }
+                None => {
+                    // Last resort: the restored entry goes, before the snapshot, when the
+                    // tip extends it.
+                    if self.drop_restored_ancestor(key) {
+                        self.restored_replaces += 1;
+                        continue;
+                    }
+                    self.save_refusals += 1; // every entry is protected
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn commit_stored(
+        &mut self,
+        meta: (&[u32], u32, P, SaveKind),
+        state: S,
+        tip_reserve: Option<TipReserve>,
+    ) {
+        let (key, pending, path, kind) = meta;
+        let path_id = self.acquire_path_id(&path);
+        let stored = Stored {
+            id: self.next_id,
+            path_id,
+            kind,
+            requests_since_use: 0,
+            saved: SavedPrefix {
+                key: std::sync::Arc::from(key),
+                pending,
+                path,
+                tenant: self.active_tenant,
+                tenant_label: self.active_tenant_label.clone(),
+                state,
+            },
+        };
+        self.next_id += 1;
+        match kind {
+            SaveKind::Root => self.push_root(stored),
+            SaveKind::Periodic | SaveKind::Block => self.push_lru(stored),
+            SaveKind::Tip => {
+                self.push_lru(stored);
+                // (f) A tip that extends the restored entry replaces it.
+                if self.drop_restored_ancestor(key) {
+                    self.restored_replaces += 1;
+                }
+                if let Some(TipReserve::Spent { ancestor, room }) = tip_reserve {
+                    self.restored_replaces += u64::from(ancestor);
+                    self.room_removals += room;
+                }
+            }
+        }
+    }
+
+    fn evict_after_memory_plan_err(
+        &mut self,
+        key_len: usize,
+        kind: SaveKind,
+        tip_reserve: Option<TipReserve>,
+    ) -> bool {
+        match self.first_unprotected(key_len) {
+            Some(pos) => {
+                self.remove_lru_at(pos);
+                self.room_removals += 1;
+                true
+            }
+            None if kind == SaveKind::Root => match self.first_unprotected_root(key_len) {
+                Some(pos) => {
+                    self.remove_root_at(pos);
+                    self.room_removals += 1;
+                    true
+                }
+                None => {
+                    self.save_refusals += 1; // no victim is left
+                    false
+                }
+            },
+            None => {
+                self.save_refusals += 1; // no victim is left
+                self.account_failed_tip_reserve(tip_reserve);
+                false
             }
         }
     }
