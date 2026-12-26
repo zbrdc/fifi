@@ -6,10 +6,14 @@
 //! Nothing here changes production policy, capacity arithmetic, or admission behavior.
 
 pub(crate) mod c5_attachment;
+mod cow_kv_accounting;
 pub(crate) mod digest;
 mod executor_forwarding;
+mod kvq_pack;
 pub(crate) mod model;
+mod prefix_index;
 pub(crate) mod report;
+mod sampler_determinism;
 pub(crate) mod shrink;
 
 #[cfg(feature = "native-cuda")]
