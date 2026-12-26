@@ -5749,3 +5749,99 @@ fn striped_crc_live_and_w14_probe() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn write_path_populates_verified_live_stamps_and_guards_first_restore() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (cache, _) = KvDisk::open(&dir.path().join("kv"), 64 << 20, &load("ws")).unwrap();
+
+    // Exercise both writer finish helpers directly (pool worker path and inline path).
+    let payload_a: Vec<u8> = (0..(64 * 1024))
+        .map(|i| ((i * 29 + 7) & 0xff) as u8)
+        .collect();
+    let mut wa = cache.shared.root.begin_object().unwrap();
+    wa.write(&payload_a).unwrap();
+    let (dep_a, wrote_a) = finish_and_record_writer(&cache.shared, wa).unwrap();
+    assert!(wrote_a);
+
+    let payload_b: Vec<u8> = (0..(64 * 1024))
+        .map(|i| ((i * 37 + 13) & 0xff) as u8)
+        .collect();
+    let mut wb = cache.shared.root.begin_object().unwrap();
+    wb.write(&payload_b).unwrap();
+    let (dep_b, wrote_b, stamp_b) = wb
+        .finish_batched_status_stamped(&cache.shared.root)
+        .unwrap();
+    assert!(wrote_b);
+    assert!(stamp_b.is_some());
+    let mut installed = [None];
+    let mut newly_pinned = Vec::new();
+    let mut written_bytes = 0u64;
+    record_installed(
+        &cache.shared,
+        &mut installed,
+        &mut newly_pinned,
+        &mut written_bytes,
+        0,
+        (dep_b.clone(), wrote_b),
+        stamp_b,
+    );
+
+    let (live_stamp_a, live_stamp_b) = {
+        let state = cache.shared.lock();
+        (
+            state.verified_live_stamps.get(&dep_a.id.0).copied(),
+            state.verified_live_stamps.get(&dep_b.id.0).copied(),
+        )
+    };
+    let stamp_a = live_stamp_a.expect("finish_and_record_writer must record stamp");
+    let _ = live_stamp_b.expect("record_installed must record stamp");
+
+    // First warm read using the write-time stamp must take the crc_only fast path.
+    let mut dst = vec![0u8; payload_a.len()];
+    let first_read = disk_store::read_object_verified_direct_buffered_with_stamp(
+        &cache.shared.root,
+        &dep_a,
+        &mut dst,
+        Some(stamp_a),
+        || false,
+    )
+    .unwrap()
+    .expect("write-time stamp must succeed on first restore");
+    assert!(first_read.crc_only);
+    assert_eq!(dst, payload_a);
+
+    // Same-size external replacement must fail try_dedup_verified_live and clear both maps.
+    let obj_path = cache.shared.root.object_path(&dep_a.id);
+    let tmp_path = dir.path().join("swap-write-stamp.bin");
+    let mut bad = payload_a.clone();
+    bad[17] ^= 0x55;
+    std::fs::write(&tmp_path, &bad).unwrap();
+    std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(&tmp_path, &obj_path).unwrap();
+    let crc_a = disk_store::crc32c(&payload_a);
+    assert!(
+        try_dedup_verified_live(&cache.shared, dep_a.id.0, crc_a, payload_a.len() as u64).is_none()
+    );
+    {
+        let mut state = cache.shared.lock();
+        assert!(!state.verified_live.contains(&dep_a.id.0));
+        assert!(!state.verified_live_stamps.contains_key(&dep_a.id.0));
+        cache
+            .shared
+            .release_pinned_objects(&mut state, &[dep_a.id, dep_b.id]);
+    }
+
+    // Clearing stale stamp on wrote_new=true with stamp=None.
+    {
+        let mut state = cache.shared.lock();
+        state
+            .verified_live_stamps
+            .insert(dep_b.id.0, stamp_b.unwrap());
+        record_verified_object_state(&mut state, &dep_b, true, None);
+        assert!(!state.verified_live_stamps.contains_key(&dep_b.id.0));
+        cache.shared.release_pinned_objects(&mut state, &[dep_b.id]);
+    }
+}

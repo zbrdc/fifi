@@ -5545,25 +5545,56 @@ impl FinishTask {
     }
 }
 
+fn record_verified_object_state(
+    state: &mut State,
+    dep: &disk_store::Dependency,
+    wrote_new: bool,
+    #[cfg(unix)] stamp: Option<disk_store::LiveFileStamp>,
+) {
+    *state.pinned.entry(dep.id.0).or_insert(0) += 1;
+    state.pinned_bytes.entry(dep.id.0).or_insert(dep.file_bytes);
+    if wrote_new {
+        state.objects_dirty = true;
+    }
+    state.verified_live.insert(dep.id.0);
+    #[cfg(unix)]
+    if let Some(st) = stamp {
+        state.verified_live_stamps.insert(dep.id.0, st);
+    } else if wrote_new {
+        state.verified_live_stamps.remove(&dep.id.0);
+    }
+}
+
 fn finish_and_record_writer(
     shared: &Shared,
     writer: disk_store::ObjectWriter,
 ) -> Result<(disk_store::Dependency, bool), String> {
+    #[cfg(unix)]
+    let res = writer
+        .finish_batched_status_stamped(&shared.root)
+        .map_err(|e| e.to_string());
+    #[cfg(not(unix))]
     let res = writer
         .finish_batched_status(&shared.root)
         .map_err(|e| e.to_string());
-    if let Ok((ref dep, wrote_new)) = res {
-        // Pin, mark dirty if newly written, and mark verified under `shared.lock()` before the
-        // next Data chunk or dedup check.
-        let mut state = shared.lock();
-        *state.pinned.entry(dep.id.0).or_insert(0) += 1;
-        state.pinned_bytes.entry(dep.id.0).or_insert(dep.file_bytes);
-        if wrote_new {
-            state.objects_dirty = true;
-        }
-        state.verified_live.insert(dep.id.0);
+    #[cfg(unix)]
+    {
+        res.map(|(dep, wrote_new, stamp)| {
+            // Pin, mark dirty if newly written, and record verified state + stamp under
+            // `shared.lock()` before the next Data chunk or dedup check.
+            let mut state = shared.lock();
+            record_verified_object_state(&mut state, &dep, wrote_new, stamp);
+            (dep, wrote_new)
+        })
     }
-    res
+    #[cfg(not(unix))]
+    {
+        if let Ok((ref dep, wrote_new)) = res {
+            let mut state = shared.lock();
+            record_verified_object_state(&mut state, dep, wrote_new);
+        }
+        res
+    }
 }
 
 fn run_finish_task(shared: &Shared, task: FinishTask) -> FinishMsg {
@@ -5821,15 +5852,19 @@ fn record_installed(
     written_bytes: &mut u64,
     index: usize,
     (dep, wrote_new): (disk_store::Dependency, bool),
+    #[cfg(unix)] stamp: Option<disk_store::LiveFileStamp>,
 ) {
     let mut state = shared.lock();
-    *state.pinned.entry(dep.id.0).or_insert(0) += 1;
-    state.pinned_bytes.entry(dep.id.0).or_insert(dep.file_bytes);
     if wrote_new {
-        state.objects_dirty = true;
         *written_bytes = written_bytes.saturating_add(dep.file_bytes);
     }
-    state.verified_live.insert(dep.id.0);
+    record_verified_object_state(
+        &mut state,
+        &dep,
+        wrote_new,
+        #[cfg(unix)]
+        stamp,
+    );
     newly_pinned.push(dep.id);
     installed[index] = Some(dep);
 }
@@ -5991,7 +6026,12 @@ fn submit_finished_writer(
             FinishTask::Writer { index, writer },
         )
     } else {
-        let installed = writer
+        #[cfg(unix)]
+        let (dep, wrote_new, stamp) = writer
+            .finish_batched_status_stamped(&shared.root)
+            .map_err(|e| e.to_string())?;
+        #[cfg(not(unix))]
+        let (dep, wrote_new) = writer
             .finish_batched_status(&shared.root)
             .map_err(|e| e.to_string())?;
         record_installed(
@@ -6000,7 +6040,9 @@ fn submit_finished_writer(
             &mut job.newly_pinned,
             &mut job.written_bytes,
             index,
-            installed,
+            (dep, wrote_new),
+            #[cfg(unix)]
+            stamp,
         );
         Ok(())
     }

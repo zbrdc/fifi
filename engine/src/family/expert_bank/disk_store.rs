@@ -1640,6 +1640,74 @@ fn verify_object_bytes_parallel(
     Ok(())
 }
 
+#[cfg(unix)]
+type VerifyStamp = LiveFileStamp;
+#[cfg(not(unix))]
+type VerifyStamp = ();
+#[cfg(unix)]
+type FinishStamp = Option<LiveFileStamp>;
+#[cfg(not(unix))]
+type FinishStamp = ();
+
+#[cfg(unix)]
+fn installed_file_stamp(path: &Path, expected_len: u64) -> Option<LiveFileStamp> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.is_file() && m.len() == expected_len)
+        .map(|m| file_stamp(&m))
+}
+
+fn verify_stamp_to_finish(stamp: VerifyStamp) -> FinishStamp {
+    #[cfg(unix)]
+    {
+        Some(stamp)
+    }
+    #[cfg(not(unix))]
+    {
+        stamp
+    }
+}
+
+fn installed_stamp_after_write(path: &Path, expected_len: u64, capture_stamp: bool) -> FinishStamp {
+    #[cfg(unix)]
+    {
+        capture_stamp
+            .then(|| installed_file_stamp(path, expected_len))
+            .flatten()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, expected_len, capture_stamp);
+    }
+}
+
+fn verify_object_bytes_stamped(
+    path: &Path,
+    id: &H64,
+    file_bytes: u64,
+    crc: H8,
+    owner_uid: u32,
+) -> Result<VerifyStamp, DiskMiss> {
+    let (file, meta) = open_owned(path, owner_uid)?;
+    if meta.len() != file_bytes {
+        return Err(corrupt(format!(
+            "installed object {} is {} bytes on disk, the manifest says {file_bytes}",
+            id,
+            meta.len()
+        )));
+    }
+    #[cfg(unix)]
+    let stamp = file_stamp(&meta);
+    #[cfg(not(unix))]
+    let stamp = ();
+    if file_bytes >= VERIFY_PARALLEL_MIN_BYTES {
+        verify_object_bytes_parallel(&file, id, file_bytes, crc)?;
+    } else {
+        verify_object_bytes_serial(&file, id, file_bytes, crc)?;
+    }
+    Ok(stamp)
+}
+
 /// Checks exact length, SHA-256, and CRC32C of an installed object file in one pass.
 /// Objects at or above 1 MiB overlap `read` and CRC32C with a SHA-256 worker thread.
 fn verify_object_bytes(
@@ -1649,19 +1717,7 @@ fn verify_object_bytes(
     crc: H8,
     owner_uid: u32,
 ) -> Result<(), DiskMiss> {
-    let (file, meta) = open_owned(path, owner_uid)?;
-    if meta.len() != file_bytes {
-        return Err(corrupt(format!(
-            "installed object {} is {} bytes on disk, the manifest says {file_bytes}",
-            id,
-            meta.len()
-        )));
-    }
-    if file_bytes >= VERIFY_PARALLEL_MIN_BYTES {
-        verify_object_bytes_parallel(&file, id, file_bytes, crc)
-    } else {
-        verify_object_bytes_serial(&file, id, file_bytes, crc)
-    }
+    verify_object_bytes_stamped(path, id, file_bytes, crc, owner_uid).map(|_| ())
 }
 
 /// Stages the exact wanted bytes of one dependency into a ring slot via
@@ -2497,6 +2553,7 @@ impl ObjectWriter {
 
     /// Like [`Self::finish_batched`], also reporting `true` only when the object was newly
     /// installed or corrupt-repaired (`false` when an identical verified object already existed).
+    #[cfg_attr(unix, allow(dead_code))]
     pub(crate) fn finish_batched_status(
         self,
         root: &DiskRoot,
@@ -2504,11 +2561,31 @@ impl ObjectWriter {
         self.finish_inner(root, true)
     }
 
+    /// Like [`Self::finish_batched_status`], also returning the post-install [`LiveFileStamp`]
+    /// on Unix (`open_owned` `fstat` on dedup hits, `symlink_metadata` after install or repair).
+    #[cfg(unix)]
+    pub(crate) fn finish_batched_status_stamped(
+        self,
+        root: &DiskRoot,
+    ) -> Result<(Dependency, bool, Option<LiveFileStamp>), DiskMiss> {
+        self.finish_inner_with_stamp(root, true, true)
+    }
+
     fn finish_inner(
-        mut self,
+        self,
         root: &DiskRoot,
         defer_full_flush: bool,
     ) -> Result<(Dependency, bool), DiskMiss> {
+        self.finish_inner_with_stamp(root, defer_full_flush, false)
+            .map(|(dep, wrote_new, _)| (dep, wrote_new))
+    }
+
+    fn finish_inner_with_stamp(
+        mut self,
+        root: &DiskRoot,
+        defer_full_flush: bool,
+        capture_stamp: bool,
+    ) -> Result<(Dependency, bool, FinishStamp), DiskMiss> {
         let staged = self.path.clone();
         let byte_hint = self.attempted_len.max(self.len);
         let valid_len = self.len;
@@ -2544,7 +2621,7 @@ impl ObjectWriter {
                 regular_file(&installed, root.owner_uid)?.is_some()
             };
             if exists {
-                match verify_object_bytes(
+                match verify_object_bytes_stamped(
                     &installed,
                     &dep.id,
                     dep.file_bytes,
@@ -2552,9 +2629,9 @@ impl ObjectWriter {
                     root.owner_uid,
                 ) {
                     // Already durable and verified on disk: drop staging without fsync.
-                    Ok(()) => {
+                    Ok(stamp) => {
                         drop(file);
-                        return Ok((dep, false));
+                        return Ok((dep, false, verify_stamp_to_finish(stamp)));
                     }
                     Err(DiskMiss::Corrupt(_)) => {
                         // The existing file on disk is corrupt (e.g. unread bit-flip or
@@ -2565,7 +2642,9 @@ impl ObjectWriter {
                         drop(file);
                         std::fs::rename(&staged, &installed)
                             .map_err(|e| DiskMiss::Refused(format!("object repair rename: {e}")))?;
-                        return Ok((dep, true));
+                        let stamp =
+                            installed_stamp_after_write(&installed, dep.file_bytes, capture_stamp);
+                        return Ok((dep, true, stamp));
                     }
                     Err(other) => {
                         drop(file);
@@ -2588,31 +2667,38 @@ impl ObjectWriter {
                     .map_err(|e| DiskMiss::Refused(format!("staging sync: {e}")))?;
             }
             drop(file);
-            let link_res = {
+            let (link_res, installed_stamp) = {
                 let _guard = root.install_lock.lock().unwrap_or_else(|e| e.into_inner());
                 let res = std::fs::hard_link(&staged, &installed);
+                let mut stamp = FinishStamp::default();
                 if res.is_ok() {
                     let _ = root.record_or_unlink_staging(&staged, byte_hint);
                     cleaned = true;
+                    stamp = installed_stamp_after_write(&installed, dep.file_bytes, capture_stamp);
                 }
-                res
+                (res, stamp)
             };
             match link_res {
-                Ok(()) => Ok((dep, true)),
+                Ok(()) => Ok((dep, true, installed_stamp)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    match verify_object_bytes(
+                    match verify_object_bytes_stamped(
                         &installed,
                         &dep.id,
                         dep.file_bytes,
                         dep.crc32c,
                         root.owner_uid,
                     ) {
-                        Ok(()) => Ok((dep, false)),
+                        Ok(stamp) => Ok((dep, false, verify_stamp_to_finish(stamp))),
                         Err(DiskMiss::Corrupt(_)) => {
                             std::fs::rename(&staged, &installed).map_err(|re| {
                                 DiskMiss::Refused(format!("object repair rename: {re}"))
                             })?;
-                            Ok((dep, true))
+                            let stamp = installed_stamp_after_write(
+                                &installed,
+                                dep.file_bytes,
+                                capture_stamp,
+                            );
+                            Ok((dep, true, stamp))
                         }
                         Err(other) => Err(other),
                     }
