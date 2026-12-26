@@ -21,7 +21,8 @@
 
 use serde::Serialize;
 
-use crate::family::qwen::qwen36::settings::{Backend, Q36Options, Q36Settings};
+use crate::family::qwen::qwen36::settings::{Q36Options, Q36Settings};
+use crate::family::settings_types::Backend;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -79,7 +80,7 @@ pub(crate) fn q36_effective(
     backend: Backend,
     settings: &Q36Settings,
 ) -> Vec<EffectiveSetting> {
-    use crate::family::qwen::qwen36::settings::{activation_name, kv_dtype_name};
+    use crate::family::settings_types::{activation_name, kv_dtype_name};
     let ignored = |key: &str| settings.ignored_mlx_keys.contains(&key);
     let on_arm = |key: &str, origin: Origin| {
         if ignored(key) {
@@ -750,7 +751,8 @@ pub(crate) fn append_prefix_and_disk_rows(
 #[cfg(test)]
 mod tests {
     use super::{Origin, q36_effective};
-    use crate::family::qwen::qwen36::settings::{Backend, Q36Env, Q36Options, Q36Settings};
+    use crate::family::qwen::qwen36::settings::{Q36Env, Q36Options, Q36Settings};
+    use crate::family::settings_types::Backend;
     use std::path::Path;
 
     fn resolve(options: &Q36Options, backend: Backend) -> Q36Settings {

@@ -81,13 +81,13 @@ const CHAT_TEMPLATE_SHA256: &str =
 const GENERATION_CONFIG_SHA256: &str =
     "e70c136c1b78ddc1fb0905bac8e733a4dc448d4f852a5dd75143fffc70be550e";
 
-/// The backend a build serves Q36 from: MLX on Apple Silicon, CUDA on Linux with `native-cuda`; a
-/// build with neither keeps the MLX reading, as before.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Backend {
-    Mlx,
-    Cuda,
-}
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use crate::family::settings_types::Q8_BITS;
+pub(crate) use crate::family::settings_types::{
+    Activation, Backend, KvDtype, Q8_GROUP, parse_kv_dtype,
+};
+#[cfg(test)]
+pub(crate) use crate::family::settings_types::{activation_name, kv_dtype_name};
 
 /// The prefix-store limits of a `prefix_reuse` engine: two pinned roots and six LRU entries. An
 /// engine without the flag keeps the one-entry store.
@@ -575,56 +575,6 @@ fn geometric_checkpoint_window(env: &Q36Env) -> Result<(), EngError> {
     Ok(())
 }
 
-/// The dtype of the Q36 decode activations: the hidden state between blocks, the inputs of the
-/// quantized matmuls, and the converted layer norms. `bf16` is the serving default; `f32` is the
-/// qualification control. Scale storage follows the same setting, so the two are one lever.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Activation {
-    F32,
-    Bf16,
-}
-
-pub(crate) fn activation_name(activation: Activation) -> &'static str {
-    match activation {
-        Activation::F32 => "f32",
-        Activation::Bf16 => "bf16",
-    }
-}
-
-impl Activation {
-    /// The resident dtype of this activation: the value that `Consts::act` holds and that the
-    /// kernels take as operands.
-    pub(crate) fn dtype(self) -> Dtype {
-        match self {
-            Activation::F32 => Dtype::F32,
-            Activation::Bf16 => Dtype::Bf16,
-        }
-    }
-
-    /// The activation whose resident dtype is `dtype`, the inverse of `dtype`: the resident state
-    /// reads the activation back from `Consts::act` when it charges the cache. Any other dtype is
-    /// `None`.
-    pub(crate) fn of_dtype(dtype: Dtype) -> Option<Self> {
-        match dtype {
-            Dtype::F32 => Some(Self::F32),
-            Dtype::Bf16 => Some(Self::Bf16),
-            _ => None,
-        }
-    }
-}
-
-/// The group size of the Q8 cache form, along the head dimension: 64 lanes share one scale and one
-/// bias. `head_dim` must be a multiple of this; the decoder constructor refuses a Q8 engine whose
-/// head dimension is not. The one definition: the byte charge below, and the quantize, the append,
-/// and the attention of the Q8 form, all read it.
-pub(crate) const Q8_GROUP: u32 = 64;
-
-/// The bits of the Q8 cache form: 8-bit affine codes, four per U32 word. The code width also sits
-/// in the shapes of the cache buffers (`attn.rs` divides the head dimension by 4) and in the byte
-/// charge of `kv_growth_per_position` (one byte per code), so a change of this constant needs those
-/// places and the portable check of `quantize_rows`.
-pub(crate) const Q8_BITS: u32 = 8;
-
 /// Parses the `Q36_KV_GEOMETRIC` value: absent or `0` is the quantum law (false), `1`
 /// is the geometric law (true), anything else is an error naming the value. Pure, so a
 /// host test pins every arm; `state::geometric_growth` applies it once per process.
@@ -722,29 +672,6 @@ pub(crate) fn scale_pairing_error(
     })
 }
 
-/// The form of the attention KV cache of one engine: `F32` keeps the pair of F32 capacity buffers
-/// `[1, KVH, cap, D]` (4,096 bytes per layer and position on the real model, 40,960 over its 10
-/// attention layers); `Q8` keeps the 8-bit affine codes `[1, KVH, cap, D/4]` beside scales and
-/// biases `[1, KVH, cap, D/64]` of the ACTIVATION dtype (1,088 bytes per layer and position at BF16
-/// scales, 1,152 at F32 scales; 10,880 and 11,520 over the 10 attention layers). `F32` is the
-/// default and the control that the quality gate of the 8-bit form compares against; the shipped
-/// default flips to `Q8` only after that gate passes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum KvDtype {
-    /// The F32 capacity buffers, the control.
-    F32,
-    /// The 2-byte F16 LoopStep planes (the CUDA `KvFormat::F16` physical form; no scales).
-    F16,
-    /// The BF16 capacity buffers: the F32 path's shapes at half storage (KVH 2 x D 256 over
-    /// the 10 full-attention layers = ~20 KiB per position vs 40 for F32), appended with a
-    /// cast and read natively behind the adapter's existing `allow_bf16` - the same KV form
-    /// mlx-lm's default arm runs. The decode-gap probe; fits every depth inside the KV budget
-    /// (5.0 GB at 262,144).
-    Bf16,
-    /// The 8-bit affine codes, scales, and biases (group 64, bits 8).
-    Q8,
-}
-
 /// The served identity of a resolved LoopStep pair. The CUDA LoopStep never
 /// resolves BF16; the non-int8 arm is the 2-byte F16 plane, while any lossy pair is
 /// reported as `Q8` at the settings level with the exact pair tag and transform alongside.
@@ -757,48 +684,6 @@ pub(crate) fn served_kv_identity(
         KvDtype::F16
     };
     (kv, pair.spec_tag().to_owned(), pair.transform.tag())
-}
-
-pub(crate) fn kv_dtype_name(kv: KvDtype) -> &'static str {
-    match kv {
-        KvDtype::F32 => "f32",
-        KvDtype::F16 => "f16",
-        KvDtype::Bf16 => "bf16",
-        KvDtype::Q8 => "q8",
-    }
-}
-
-impl KvDtype {
-    /// The storage format in the shared byte arithmetic (`family::kv_format`): Q8 keeps its
-    /// group-64 affine codes with a scale AND a bias of the activation width each
-    /// (2 sides x 2 arrays x groups x scale bytes).
-    pub(crate) fn format(self, act: Activation) -> crate::family::kv_format::KvFormat {
-        match self {
-            Self::F32 => crate::family::kv_format::KvFormat::F32,
-            Self::F16 => crate::family::kv_format::KvFormat::F16,
-            Self::Bf16 => crate::family::kv_format::KvFormat::Bf16,
-            Self::Q8 => crate::family::kv_format::KvFormat::Affine8 {
-                group: Q8_GROUP,
-                param_bytes: u32::try_from(act.dtype().byte_width()).expect(
-                    "an activation width of more than 4 GiB per element is not a real dtype",
-                ),
-            },
-        }
-    }
-}
-
-/// Parses the `kv_dtype` member: `f32`, `bf16`, or `q8`. Any other text is refused in the style
-/// of the numeric members. `f16`/`fp16` stays out of the operator vocabulary: `KvDtype::F16` only
-/// records the CUDA LoopStep F16 plane in the served identity.
-pub(crate) fn parse_kv_dtype(text: &str) -> Result<KvDtype, EngError> {
-    match text {
-        "f32" => Ok(KvDtype::F32),
-        "bf16" => Ok(KvDtype::Bf16),
-        "q8" => Ok(KvDtype::Q8),
-        other => Err(bad(format!(
-            "kv_dtype must be f32, bf16, or q8, got {other:?}"
-        ))),
-    }
 }
 
 /// The MLX arm has no F16 KV cache form. `KvDtype::F16` is only the served identity marker for

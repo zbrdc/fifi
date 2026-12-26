@@ -30,9 +30,10 @@ use crate::family::nemochonk::project::{
     CUDA_HOST_STAGING_RESERVE, cuda_demand_geometry, cuda_dense_device_bytes,
 };
 use crate::family::qwen::qwen36::settings::{
-    Activation, KvDtype, ROTARY_DIM, SlotRequest, cache_growth_per_position, check_weight_format,
-    delta_state_bytes, parse_kv_dtype,
+    ROTARY_DIM, cache_growth_per_position, check_weight_format, delta_state_bytes,
 };
+use crate::family::settings_types::{Activation, KvDtype, parse_kv_dtype};
+use crate::family::slot_request::SlotRequest;
 use crate::family::spec::{NEMOTRON_BOLT_E4B, QWEN3_6_35B_A3B};
 #[cfg(any(
     test,
@@ -3199,7 +3200,8 @@ mod tests {
     /// The KV growth per position the executor reserves for `kv_dtype`: the typed reader the CUDA
     /// load calls, feeding the one growth authority.
     fn executor_kv_bytes_per_position(kv_dtype: &str) -> u64 {
-        use crate::family::qwen::qwen36::settings::{Backend, kv_dtype_of};
+        use crate::family::qwen::qwen36::settings::kv_dtype_of;
+        use crate::family::settings_types::Backend;
 
         let kv = kv_dtype_of(Some(kv_dtype), Backend::Cuda).expect("the executor accepts the form");
         cache_growth_per_position(&QWEN3_6_35B_A3B, kv, Activation::Bf16).unwrap()
@@ -3232,7 +3234,8 @@ mod tests {
 
     #[test]
     fn q36_fp16_and_unknown_kv_dtype_are_refused_by_admission_and_executor_alike() {
-        use crate::family::qwen::qwen36::settings::{Backend, kv_dtype_of};
+        use crate::family::qwen::qwen36::settings::kv_dtype_of;
+        use crate::family::settings_types::Backend;
 
         let dir = tempfile::tempdir().unwrap();
         write_sparse_q36_gguf(&dir.path().join("q36.gguf"));

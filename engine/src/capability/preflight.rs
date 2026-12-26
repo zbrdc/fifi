@@ -16,7 +16,8 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 
 use super::{Probe, inspect::ModelInspection, probe::HardwareFacts};
-use crate::family::qwen::qwen36::settings::{Backend as Q36Backend, Q36Options};
+use crate::family::qwen::qwen36::settings::Q36Options;
+use crate::family::settings_types::Backend as Q36Backend;
 use crate::memory::MemoryPolicy;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -1395,13 +1396,14 @@ struct Q36Inputs<'a> {
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn card_planned(
     settings: crate::family::qwen::qwen36::settings::Q36Settings,
-    backend: crate::family::qwen::qwen36::settings::Backend,
+    backend: crate::family::settings_types::Backend,
     facts: &HardwareFacts,
 ) -> (
     crate::family::qwen::qwen36::settings::Q36Settings,
     Option<String>,
 ) {
-    use crate::family::qwen::qwen36::settings::{Backend, Q36Settings};
+    use crate::family::qwen::qwen36::settings::Q36Settings;
+    use crate::family::settings_types::Backend;
     let device_present = facts.cuda.device_count.as_ref().is_some_and(|n| *n > 0);
     if backend != Backend::Cuda || !(settings.kv_auto || settings.context_auto) || !device_present {
         return (settings, None);
@@ -1429,7 +1431,7 @@ fn card_planned(
 #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
 fn card_planned(
     settings: crate::family::qwen::qwen36::settings::Q36Settings,
-    _backend: crate::family::qwen::qwen36::settings::Backend,
+    _backend: crate::family::settings_types::Backend,
     _facts: &HardwareFacts,
 ) -> (
     crate::family::qwen::qwen36::settings::Q36Settings,
@@ -1447,7 +1449,8 @@ fn q36_preflight(
     backend: Option<Q36Backend>,
     mut checks: Vec<Check>,
 ) -> PreflightReport {
-    use crate::family::qwen::qwen36::settings::{Backend, Q36Env, Q36Settings};
+    use crate::family::qwen::qwen36::settings::{Q36Env, Q36Settings};
+    use crate::family::settings_types::Backend;
 
     let family = Some(crate::family::qwen::qwen36::factory::FAMILY.to_string());
     let finish = |checks: Vec<Check>,
@@ -1524,8 +1527,8 @@ fn q36_preflight(
                 format!(
                     "context {}, kv_dtype {}, activation {} resolve under the {} rules{}",
                     settings.context_limit,
-                    crate::family::qwen::qwen36::settings::kv_dtype_name(settings.kv),
-                    crate::family::qwen::qwen36::settings::activation_name(settings.activation),
+                    crate::family::settings_types::kv_dtype_name(settings.kv),
+                    crate::family::settings_types::activation_name(settings.activation),
                     match backend {
                         Backend::Cuda => "CUDA",
                         Backend::Mlx => "MLX",
@@ -1879,14 +1882,14 @@ fn estimate_q36(
     spec: &crate::family::spec::FamilySpec,
     settings: &crate::family::qwen::qwen36::settings::Q36Settings,
     weight_bytes: u64,
-    backend: crate::family::qwen::qwen36::settings::Backend,
+    backend: crate::family::settings_types::Backend,
     facts: &HardwareFacts,
 ) -> Result<Estimate, crate::EngError> {
     use crate::family::admission_sketch::{
         ADMISSION_UNCERTAINTY_BAND_BYTES, cuda_verdict_and_proposal,
     };
     use crate::family::qwen::qwen36::settings as sketch;
-    use crate::family::qwen::qwen36::settings::Backend;
+    use crate::family::settings_types::Backend;
 
     // The one CUDA demand model: the same builder the family's preflight
     // rows call, so the estimate and the rows cannot drift apart.
@@ -2853,7 +2856,7 @@ mod tests {
 
     #[test]
     fn a_wrong_tokenizer_fails_the_pin_check() {
-        use crate::family::qwen::qwen36::settings::Backend;
+        use crate::family::settings_types::Backend;
         let dir = tempfile::tempdir().unwrap().keep();
         std::fs::write(dir.join("weights.safetensors"), vec![0u8; 8]).unwrap();
         for name in crate::capability::inspect::TOKENIZER_FILES {
@@ -2884,7 +2887,7 @@ mod tests {
     /// `.gguf` file there, and a directory without any weight file still fails the start.
     #[test]
     fn an_mlx_pack_passes_the_weight_format_check_without_a_gguf_file() {
-        use crate::family::qwen::qwen36::settings::Backend;
+        use crate::family::settings_types::Backend;
         let candidate = Candidate {
             context_limit: Some(4096),
             ..Candidate::default()
@@ -2927,7 +2930,7 @@ mod tests {
 
     #[test]
     fn a_refused_setting_fails_before_any_estimate() {
-        use crate::family::qwen::qwen36::settings::Backend;
+        use crate::family::settings_types::Backend;
         let dir = tempfile::tempdir().unwrap().keep();
         let inspection = crate::capability::inspect::inspect(&dir, &dir).unwrap();
         let candidate = Candidate {
@@ -3050,7 +3053,8 @@ mod tests {
 
     #[test]
     fn q36_estimate_uses_the_admission_authorities() {
-        use crate::family::qwen::qwen36::settings::{Backend, Q36Env, Q36Settings};
+        use crate::family::qwen::qwen36::settings::{Q36Env, Q36Settings};
+        use crate::family::settings_types::Backend;
         use std::path::Path;
 
         // Resolved exactly as the factory resolves a bare entry on CUDA.
@@ -3091,7 +3095,8 @@ mod tests {
 
     #[test]
     fn the_estimate_matches_the_gpu_qualification_receipts() {
-        use crate::family::qwen::qwen36::settings::{Backend, Q36Env, Q36Options, Q36Settings};
+        use crate::family::qwen::qwen36::settings::{Q36Env, Q36Options, Q36Settings};
+        use crate::family::settings_types::Backend;
         use std::path::Path;
 
         // The 2026-11-03 qualification host: a display-attached RTX 3090,

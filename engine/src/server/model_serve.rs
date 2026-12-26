@@ -1208,10 +1208,10 @@ fn detectable_names() -> String {
         .join(", ")
 }
 
-fn backend_name(backend: crate::family::qwen::qwen36::settings::Backend) -> &'static str {
+fn backend_name(backend: crate::family::settings_types::Backend) -> &'static str {
     match backend {
-        crate::family::qwen::qwen36::settings::Backend::Mlx => "mlx",
-        crate::family::qwen::qwen36::settings::Backend::Cuda => "cuda",
+        crate::family::settings_types::Backend::Mlx => "mlx",
+        crate::family::settings_types::Backend::Cuda => "cuda",
     }
 }
 

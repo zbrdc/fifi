@@ -117,6 +117,7 @@ pub(crate) mod recipe;
 )]
 pub(crate) mod route_stage;
 pub(crate) mod session_park;
+pub(crate) mod settings_types;
 pub(crate) mod slot_request;
 pub(crate) mod step;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
