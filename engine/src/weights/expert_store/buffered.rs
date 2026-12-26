@@ -66,3 +66,65 @@ pub(crate) mod tests_support {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct StubReader<'a> {
+        bytes: &'a [u8],
+        eintr_once: AtomicBool,
+        partial_bytes: Option<usize>,
+    }
+
+    impl PositionedReader for StubReader<'_> {
+        fn read_at_offset(&self, dst: &mut [u8], offset: u64) -> io::Result<usize> {
+            if self.eintr_once.swap(false, Ordering::SeqCst) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "retry"));
+            }
+            let start = offset as usize;
+            if start >= self.bytes.len() {
+                return Ok(0);
+            }
+            let rem = self.bytes.len() - start;
+            let give = self
+                .partial_bytes
+                .unwrap_or(dst.len())
+                .min(dst.len())
+                .min(rem);
+            dst[..give].copy_from_slice(&self.bytes[start..start + give]);
+            Ok(give)
+        }
+    }
+
+    #[test]
+    fn pread_at_most_retries_eintr_and_fills_short_reads() {
+        let data = b"abcdef0123456789";
+        let reader = StubReader {
+            bytes: data,
+            eintr_once: AtomicBool::new(true),
+            partial_bytes: Some(3),
+        };
+        let mut buf = [0u8; 10];
+        let n = pread_at_most(&reader, &mut buf, 2).expect("retries and fills");
+        assert_eq!(n, 10);
+        assert_eq!(&buf, &data[2..12]);
+    }
+
+    #[test]
+    fn pread_at_most_stops_at_eof_and_rejects_offset_overflow() {
+        let data = b"abcd";
+        let reader = StubReader {
+            bytes: data,
+            eintr_once: AtomicBool::new(false),
+            partial_bytes: None,
+        };
+        let mut buf = [0u8; 8];
+        let n = pread_at_most(&reader, &mut buf, 2).expect("short eof");
+        assert_eq!(n, 2);
+        assert_eq!(&buf[..2], b"cd");
+        let err = pread_at_most(&reader, &mut buf, u64::MAX).expect_err("overflow");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+}

@@ -27,7 +27,7 @@ pub(crate) enum MemoryTopology {
         not(test),
         allow(
             dead_code,
-            reason = "shared load-time tuner retained pending start wiring"
+            reason = "hardware fact descriptors retained for CUDA device reporting and tests"
         )
     )]
     Discrete {
