@@ -447,6 +447,52 @@ fn shortlist_fuse_mass_enabled() -> bool {
     })
 }
 
+fn read_shortlist_with_xf(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    scratch: DeviceRange<'_>,
+    buf: &mut [u8],
+    xf: Option<DeviceRange<'_>>,
+) -> Result<(), EngError> {
+    let Some(xf_range) = xf else {
+        return scratch
+            .buffer()
+            .read_at(stream, scratch.offset() + shortlist::RESULT_OFFSET, buf);
+    };
+    const _: () = assert!(shortlist::MASS_SCRATCH_BYTES > shortlist::RESULT_OFFSET);
+    const XF_REL: usize = shortlist::MASS_SCRATCH_BYTES - shortlist::RESULT_OFFSET;
+    const COMBINED_WITH_XF: usize = XF_REL + 4;
+    if buf.len() > XF_REL {
+        return Err(EngError::BadRequest(format!(
+            "device shortlist readback of {} bytes exceeds {XF_REL}-byte span",
+            buf.len()
+        )));
+    }
+    ctx.copy_device_nonoverlapping(
+        stream,
+        xf_range,
+        scratch.slice(shortlist::MASS_SCRATCH_BYTES, 4)?,
+    )?;
+    let mut combined = [0u8; COMBINED_WITH_XF];
+    scratch.buffer().read_at(
+        stream,
+        scratch.offset() + shortlist::RESULT_OFFSET,
+        &mut combined,
+    )?;
+    if u32::from_ne_bytes(
+        combined[XF_REL..COMBINED_WITH_XF]
+            .try_into()
+            .expect("xf flag word"),
+    ) != 0
+    {
+        return Err(EngError::BadRequest(
+            "cuda shortlist head: weight matrix contains non-finite values".to_owned(),
+        ));
+    }
+    buf.copy_from_slice(&combined[..buf.len()]);
+    Ok(())
+}
+
 /// Draws one token from a device logits range using the host-equal shortlist (`top_k` 1..=20,
 /// 176-byte readback) or shortlist plus softmax-mass certificate (`top_k == 0`, 240-byte readback
 /// unfused or 184-byte readback with `FIFI_CUDA_SHORTLIST_FUSE_MASS=1`, reading the full logits
@@ -458,6 +504,21 @@ pub(crate) fn sample_shortlist_range(
     scratch: DeviceRange<'_>,
     sampler: &mut Sampler,
     sampler_vocab: usize,
+) -> Result<u32, EngError> {
+    sample_shortlist_range_with_xf(ctx, stream, logits, scratch, sampler, sampler_vocab, None)
+}
+
+/// Same as [`sample_shortlist_range`], coalescing an optional 4-byte `xf` non-finite flag copy
+/// into the single shortlist D2H readback so callers skip a separate pre-shortlist sync.
+/// For `Some(xf)`, `scratch` holds at least `shortlist::MASS_SCRATCH_BYTES + 4` bytes.
+pub(crate) fn sample_shortlist_range_with_xf(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    logits: DeviceRange<'_>,
+    scratch: DeviceRange<'_>,
+    sampler: &mut Sampler,
+    sampler_vocab: usize,
+    xf: Option<DeviceRange<'_>>,
 ) -> Result<u32, EngError> {
     let logits_bytes = sampler_vocab
         .checked_mul(size_of::<f32>())
@@ -485,11 +546,7 @@ pub(crate) fn sample_shortlist_range(
             assert!(shortlist::RESULT_OFFSET + shortlist::RESULT_BYTES == shortlist::MASS_OFFSET);
         const COMBINED_FUSED: usize = shortlist::RESULT_BYTES + size_of::<f64>();
         let mut buf = [0u8; COMBINED_FUSED];
-        scratch.buffer().read_at(
-            stream,
-            scratch.offset() + shortlist::RESULT_OFFSET,
-            &mut buf,
-        )?;
+        read_shortlist_with_xf(ctx, stream, scratch, &mut buf, xf)?;
         let candidates = decode_shortlist(&buf[..shortlist::RESULT_BYTES], sampler_vocab)?;
         let mass = f64::from_le_bytes(
             buf[shortlist::RESULT_BYTES..]
@@ -526,11 +583,7 @@ pub(crate) fn sample_shortlist_range(
             assert!(shortlist::RESULT_OFFSET + shortlist::RESULT_BYTES == shortlist::MASS_OFFSET);
         const COMBINED: usize = shortlist::RESULT_BYTES + shortlist::MASS_PARTS * 8;
         let mut buf = [0u8; COMBINED];
-        scratch.buffer().read_at(
-            stream,
-            scratch.offset() + shortlist::RESULT_OFFSET,
-            &mut buf,
-        )?;
+        read_shortlist_with_xf(ctx, stream, scratch, &mut buf, xf)?;
         let candidates = decode_shortlist(&buf[..shortlist::RESULT_BYTES], sampler_vocab)?;
         let mass: f64 = buf[shortlist::RESULT_BYTES..]
             .as_chunks::<8>()
@@ -543,11 +596,7 @@ pub(crate) fn sample_shortlist_range(
         });
     }
     let mut buf = [0u8; shortlist::RESULT_BYTES];
-    scratch.buffer().read_at(
-        stream,
-        scratch.offset() + shortlist::RESULT_OFFSET,
-        &mut buf,
-    )?;
+    read_shortlist_with_xf(ctx, stream, scratch, &mut buf, xf)?;
     let candidates = decode_shortlist(&buf, sampler_vocab)?;
     sampler.sample_shortlist(&candidates, sampler_vocab)
 }
@@ -599,6 +648,34 @@ pub(crate) fn sample_shortlist_masked_range(
     sampler: &mut Sampler,
     sampler_vocab: usize,
 ) -> Result<u32, EngError> {
+    sample_shortlist_masked_range_with_xf(
+        ctx,
+        stream,
+        logits,
+        scratch,
+        mask_buf,
+        bitmask,
+        sampler,
+        sampler_vocab,
+        None,
+    )
+}
+
+/// Same as [`sample_shortlist_masked_range`], coalescing an optional 4-byte `xf` non-finite flag
+/// copy into the single masked shortlist D2H readback.
+/// For `Some(xf)`, `scratch` holds at least `shortlist::MASS_SCRATCH_BYTES + 4` bytes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sample_shortlist_masked_range_with_xf(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    logits: DeviceRange<'_>,
+    scratch: DeviceRange<'_>,
+    mask_buf: DeviceRange<'_>,
+    bitmask: &LogitBitmask,
+    sampler: &mut Sampler,
+    sampler_vocab: usize,
+    xf: Option<DeviceRange<'_>>,
+) -> Result<u32, EngError> {
     let geom = plan_geometry(1, sampler_vocab)?;
     if bitmask.vocab < sampler_vocab || bitmask.as_words().len() < geom.mask_words {
         return Err(EngError::BadRequest(format!(
@@ -637,11 +714,7 @@ pub(crate) fn sample_shortlist_masked_range(
             assert!(shortlist::RESULT_OFFSET + shortlist::RESULT_BYTES == shortlist::MASS_OFFSET);
         const COMBINED_FUSED: usize = shortlist::RESULT_BYTES + size_of::<f64>();
         let mut buf = [0u8; COMBINED_FUSED];
-        scratch.buffer().read_at(
-            stream,
-            scratch.offset() + shortlist::RESULT_OFFSET,
-            &mut buf,
-        )?;
+        read_shortlist_with_xf(ctx, stream, scratch, &mut buf, xf)?;
         let candidates = decode_shortlist_masked(&buf[..shortlist::RESULT_BYTES], sampler_vocab)?;
         let mass = f64::from_le_bytes(
             buf[shortlist::RESULT_BYTES..]
@@ -681,11 +754,7 @@ pub(crate) fn sample_shortlist_masked_range(
         )?;
         const COMBINED: usize = shortlist::RESULT_BYTES + shortlist::MASS_PARTS * 8;
         let mut buf = [0u8; COMBINED];
-        scratch.buffer().read_at(
-            stream,
-            scratch.offset() + shortlist::RESULT_OFFSET,
-            &mut buf,
-        )?;
+        read_shortlist_with_xf(ctx, stream, scratch, &mut buf, xf)?;
         let candidates = decode_shortlist_masked(&buf[..shortlist::RESULT_BYTES], sampler_vocab)?;
         let mass: f64 = buf[shortlist::RESULT_BYTES..]
             .as_chunks::<8>()
@@ -702,11 +771,7 @@ pub(crate) fn sample_shortlist_masked_range(
         );
     }
     let mut buf = [0u8; shortlist::RESULT_BYTES];
-    scratch.buffer().read_at(
-        stream,
-        scratch.offset() + shortlist::RESULT_OFFSET,
-        &mut buf,
-    )?;
+    read_shortlist_with_xf(ctx, stream, scratch, &mut buf, xf)?;
     let candidates = decode_shortlist_masked(&buf, sampler_vocab)?;
     sampler.sample_shortlist_masked(&candidates, sampler_vocab)
 }

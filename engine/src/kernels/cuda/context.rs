@@ -1725,8 +1725,8 @@ impl CudaContext {
     /// Reads back `176–240 B/tok`, or uses a bitmask-fused masked shortlist for `Some(bitmask)`.
     ///
     /// Checks sampler and bitmask preconditions before allocating scratch or launching.
-    /// With `check_xf`, checks `xf` finiteness before readback so non-finite BF16/F8 weights
-    /// never read stale `y` or mutate `sampler`.
+    /// With `check_xf`, coalesces the `xf` finiteness flag into the shortlist readback so
+    /// non-finite BF16/F8 weights fail before decoding `y` or mutating `sampler`.
     #[allow(clippy::too_many_arguments)]
     fn workspace_shortlist_sample(
         &self,
@@ -1801,7 +1801,9 @@ impl CudaContext {
                 .try_borrow_mut()
                 .map_err(|_| workspace_in_use())?;
             if slot.is_none() {
-                let scratch = DeviceBuffer::allocate(&self.lease, shortlist::MASS_SCRATCH_BYTES)?;
+                let scratch =
+                    DeviceBuffer::allocate(&self.lease, shortlist::MASS_SCRATCH_BYTES + 4)?;
+                self.upload_at(&scratch, 0, &vec![0u8; shortlist::MASS_SCRATCH_BYTES + 4])?;
                 *slot = Some((scratch, None));
             }
             if let Some(mask_bytes) = needed_mask_bytes {
@@ -1833,18 +1835,11 @@ impl CudaContext {
             .workspace
             .try_borrow()
             .map_err(|_| workspace_in_use())?;
-        // BF16/F8 kernels skip writing y[row] on non-finite weights, so verify xf before sampling
-        // to avoid reading stale workspace logits or mutating sampler state.
-        if check_xf {
-            stream.synchronize()?;
-            let mut flag = [0u8; 4];
-            self.download_range(workspace.buffer.range(place.xf.offset, 4)?, &mut flag)?;
-            if u32::from_ne_bytes(flag) != 0 {
-                return Err(EngError::BadRequest(
-                    "cuda shortlist head: weight matrix contains non-finite values".to_owned(),
-                ));
-            }
-        }
+        // BF16/F8 kernels skip writing y[row] on non-finite weights, so coalesce `xf` into the
+        // single shortlist D2H readback and check it before decoding `y` or mutating `sampler`.
+        let xf_range = check_xf
+            .then(|| workspace.buffer.range(place.xf.offset, 4))
+            .transpose()?;
         let scratch_ref = self
             .row_shortlist_scratch
             .try_borrow()
@@ -1857,7 +1852,7 @@ impl CudaContext {
         let picked = match bitmask {
             Some(mask) => {
                 let mask_buf = mask_slot.as_ref().expect("mask buffer just ensured");
-                tail::sample_shortlist_masked_range(
+                tail::sample_shortlist_masked_range_with_xf(
                     self,
                     stream,
                     logits_range,
@@ -1866,15 +1861,17 @@ impl CudaContext {
                     mask,
                     sampler,
                     sampler_vocab,
+                    xf_range,
                 )
             }
-            None => tail::sample_shortlist_range(
+            None => tail::sample_shortlist_range_with_xf(
                 self,
                 stream,
                 logits_range,
                 scratch_range,
                 sampler,
                 sampler_vocab,
+                xf_range,
             ),
         };
         if picked.is_err() {
@@ -3458,9 +3455,20 @@ mod f32_projection_tests {
             "got: {err:?}"
         );
         assert_eq!(bad_s.rng_state(), rng_before);
+        let mut bad_masked = mk_masked(params_open, 19, vec![1, 3], 4);
+        let masked_rng_before = bad_masked.rng_state();
+        let masked_err = ctx
+            .bf16_matvec_shortlist_sample(&bad_bf16, [4, 4], &x, &mut bad_masked, 4, Some(&mask))
+            .unwrap_err();
+        assert!(
+            matches!(masked_err, EngError::BadRequest(ref m) if m.contains("non-finite")),
+            "got: {masked_err:?}"
+        );
+        assert_eq!(bad_masked.rng_state(), masked_rng_before);
         ctx.ensure_usable().unwrap();
 
-        // F8_E4M3 resident shortlist matches host sampler and rejects non-positive scale.
+        // F8_E4M3 resident shortlist matches host sampler, coalesces xf into one 244 B D2H,
+        // and rejects non-positive scale.
         let f8_codes: Vec<u8> = vec![
             0x38, 0xb8, 0x30, 0x40, //
             0xb0, 0x3c, 0x44, 0x80, //
@@ -3472,11 +3480,27 @@ mod f32_projection_tests {
         let mut host_f8 = Sampler::new(params_k2, 23);
         let want_f8 = host_f8.sample(&full_f8).unwrap();
         let mut dev_f8 = Sampler::new(params_k2, 23);
+        let d2h_244_before = ctx
+            .buffer_requests()
+            .ranged_d2h
+            .get(&244)
+            .copied()
+            .unwrap_or(0);
+        let scalar_before = ctx.scalar_read_requests();
         let got_f8 = ctx
             .f8_matvec_shortlist_sample(&w_f8, 0.5, [4, 4], &x, &mut dev_f8, 4, None)
             .unwrap();
         assert_eq!(got_f8, want_f8);
         assert_eq!(dev_f8.rng_state(), host_f8.rng_state());
+        assert_eq!(
+            ctx.buffer_requests()
+                .ranged_d2h
+                .get(&244)
+                .copied()
+                .unwrap_or(0),
+            d2h_244_before + 1
+        );
+        assert_eq!(ctx.scalar_read_requests(), scalar_before);
         assert!(
             ctx.f8_matvec_shortlist_sample(&w_f8, 0.0, [4, 4], &x, &mut dev_f8, 4, None)
                 .is_err()
