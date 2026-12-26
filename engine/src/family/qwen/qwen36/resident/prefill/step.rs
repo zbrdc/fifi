@@ -300,6 +300,140 @@ fn last_row(
     ctx.kernels.slice(h, &[last, 0], &[rows, hidden])
 }
 
+fn compiled_layer_ok(mode: StepMode, i: usize, last: usize, r: Routing, rows: u32) -> bool {
+    mode != StepMode::Record
+        && !(mode == StepMode::Prompt && i == last)
+        && r == Routing::Device
+        && compiled_layer_on()
+        && fused_prefill_enabled()
+        && (2..16).contains(&rows)
+}
+
+fn check_layer_dtypes(layers: &[LayerState], act: Dtype) -> Result<(), EngError> {
+    for layer in layers {
+        match layer {
+            LayerState::Delta { rec, ring } => {
+                check_dtype("recurrent state", rec, Dtype::F32)?;
+                check_dtype("convolution ring", ring, Dtype::F32)?;
+            }
+            LayerState::Attn(cache) => match (cache.kv, &cache.buffers) {
+                (KvDtype::F32, Some(KvBuffers::F32 { k, v })) => {
+                    check_dtype("key-value cache", k, Dtype::F32)?;
+                    check_dtype("key-value cache", v, Dtype::F32)?;
+                }
+                (KvDtype::Bf16, Some(KvBuffers::Bf16 { k, v })) => {
+                    check_dtype("key-value cache", k, Dtype::Bf16)?;
+                    check_dtype("key-value cache", v, Dtype::Bf16)?;
+                }
+                (KvDtype::Q8, Some(KvBuffers::Q8 { k, v })) => {
+                    for (s, t) in [("key codes", &k.codes), ("value codes", &v.codes)] {
+                        check_dtype(s, t, Dtype::U32)?;
+                    }
+                    for t in [&k.scales, &k.biases, &v.scales, &v.biases] {
+                        check_dtype("key-value scales", t, act)?;
+                    }
+                }
+                (KvDtype::F16, _) => {
+                    return Err(crate::family::qwen::qwen36::settings::mlx_f16_refused());
+                }
+                _ => {}
+            },
+        }
+    }
+    Ok(())
+}
+
+type HeadOut = Option<(ExecutionTensor, Option<ExecutionTensor>)>;
+
+fn eval_head(
+    ctx: &mut Ctx<'_>,
+    weights: &super::super::weights::ResidentWeights,
+    h: &ExecutionTensor,
+    rows: u32,
+    hidden: u32,
+    mode: StepMode,
+) -> Result<HeadOut, EngError> {
+    let eps = weights.shape.eps;
+    Ok(match mode {
+        StepMode::Prompt => None,
+        StepMode::Window => {
+            let final_h = ctx.kernels.rms_norm(h, &weights.final_norm, eps)?;
+            Some((linear_rows(ctx, &weights.lm_head, &final_h)?, None))
+        }
+        StepMode::Generate | StepMode::Logits | StepMode::Record => {
+            let row = last_row(ctx, h, rows, hidden)?;
+            let final_h = ctx.kernels.rms_norm(&row, &weights.final_norm, eps)?;
+            let logits = linear(ctx, &weights.lm_head, &final_h)?;
+            let next = ctx.kernels.argmax(&logits, 1, false)?;
+            Some((logits, Some(next)))
+        }
+    })
+}
+
+fn eval_and_collect(
+    ctx: &mut Ctx<'_>,
+    layers: &[LayerState],
+    head: &HeadOut,
+    record_rows: &Option<ExecutionTensor>,
+    healths: &[ExecutionTensor],
+    meta: (StepMode, u32, usize, usize),
+) -> Result<StepResult, EngError> {
+    let (mode, rows, vocab, records_len) = meta;
+    let health_stack = (!healths.is_empty())
+        .then(|| {
+            let parts: Vec<&ExecutionTensor> = healths.iter().collect();
+            ctx.kernels.concatenate(&parts, 0)
+        })
+        .transpose()?;
+    let mut outputs: Vec<&ExecutionTensor> = layers
+        .iter()
+        .flat_map(|l| match l {
+            LayerState::Delta { rec, ring } => vec![rec, ring],
+            LayerState::Attn(cache) => cache.tensors(),
+        })
+        .collect();
+    if let Some((logits, next)) = head {
+        outputs.extend(next.iter());
+        if matches!(mode, StepMode::Logits | StepMode::Record | StepMode::Window) {
+            outputs.push(logits);
+        }
+    }
+    outputs.extend(record_rows.iter());
+    outputs.extend(health_stack.iter());
+    ctx.kernels.evaluate(&outputs)?;
+    if let Some(health) = &health_stack {
+        check_health(&values(ctx.kernels, health)?)?;
+    }
+    let token = match head {
+        Some((_, Some(next))) => Some(read_token(ctx.kernels, next, vocab)?),
+        _ => None,
+    };
+    let logits = match (head, mode) {
+        (Some((l, _)), StepMode::Logits | StepMode::Record) => Some(values(ctx.kernels, l)?),
+        _ => None,
+    };
+    let window_logits = match (head, mode) {
+        (Some((l, _)), StepMode::Window) => {
+            let n = usize::try_from(rows)
+                .map_err(|_| bad("the window row count exceeds the platform size"))?;
+            Some(split_rows(values(ctx.kernels, l)?, n)?)
+        }
+        _ => None,
+    };
+    let layer_out = record_rows
+        .as_ref()
+        .map(|r| split_rows(values(ctx.kernels, r)?, records_len))
+        .transpose()?;
+    Ok(StepResult {
+        window_logits,
+        token,
+        logits,
+        layer_out,
+        routes: None,
+        probs: None,
+    })
+}
+
 /// Builds the chunk graph, evaluates it once, reads back, and commits. `permit` moves into the
 /// commit. Every earlier return drops it.
 fn run(
@@ -333,35 +467,12 @@ fn run(
     let mut h = embed_rows(&mut ctx, ckpt, &weights.embed, tokens)?;
     let mut layers = Vec::with_capacity(old.len());
     let mut records = Vec::new();
-    // The device routing collects one health node per layer and checks
-    // the stacked vector once at the chunk end. The host path checks every row inside
-    // `route_experts` and holds no node.
     let mut healths: Vec<ExecutionTensor> = Vec::new();
     for (index, (layer, old_layer)) in weights.layers.iter().zip(old).enumerate() {
-        // (`Q36_COMPILED_LAYER=1`): one DELTA-mixer layer with a device-routed MoE runs as
-        // ONE compiled closure instead of ~395 eager native entries. The states the closure
-        // does not cover keep the eager body below: `Record` (its recorded rows), the last
-        // layer of a `Prompt` chunk (it skips its MoE), host routing, and any non-Delta or
-        // non-Moe layer.
-        if mode != StepMode::Record
-            && !(mode == StepMode::Prompt && index == last)
-            && decoder.routing == Routing::Device
-            && compiled_layer_on()
-            // The closure serves only the verify-window regime: it needs T >= 2 (a 1-row
-            // replay tail stays eager), stays under the T where the eager chunk switches to
-            // the WY `flash_delta` kernel (different numerics by design, and faster), and
-            // inside the native body's 1024-row bound - a 2048-row prompt chunk must keep
-            // the eager path rather than fail the adapter.
-            && (2..16).contains(&rows)
-            // The closure bakes the fused `gdn_prep`/`gdn_post` kernels and the production
-            // head layout, so it routes only when the eager fused prefill is on too; the
-            // kill switches stay effective.
-            && fused_prefill_enabled()
-            // (the same dims gate as the eager fused prefill); other dims stay eager.
-            && shape.delta.key_heads == 16
-            && shape.delta.key_dim == 128
-            && shape.delta.value_heads == 32
-            && shape.delta.value_dim == 128
+        let compiled_ok = compiled_layer_ok(mode, index, last, decoder.routing, rows);
+        let d = &shape.delta;
+        if compiled_ok
+            && (d.key_heads, d.key_dim, d.value_heads, d.value_dim) == (16, 128, 32, 128)
             && let (RMixer::Delta(w), LayerState::Delta { rec, ring }, RFeedForward::Moe(moe_w)) =
                 (&layer.mixer, &old_layer, &layer.feed_forward)
         {
@@ -410,33 +521,11 @@ fn run(
             check_dtype("compiled layer output", &h, ctx.consts.act)?;
             continue;
         }
-        // (`Q36_COMPILED_LAYER=1`): one ATTN-mixer layer runs as TWO compiled closures -
-        // PRE (the input norm, the q/k/v projections, the q/k head norms, the gate slice) and
-        // POST (the composite gate chain, the output projection, the mixer residual, and the
-        // folded device-routed MoE rows sequence) - with the eager window attention middle
-        // (`attn::chunk_core`: RoPE, the cache-form casts, the append, and the
-        // position-dependent prefix attention) between them. The regime gates mirror the
-        // delta closure (fused prefill included, so the fused-prefill kill switch also
-        // disarms these closures); the dims gate keeps the closures on the production
-        // attention layout of the 35B A3B (16 query heads, 2 KV heads, width 256 - also
-        // the fused attn_gate regime, whose kernel the POST body's composite chain
-        // replaces byte-equal, proven by the oracle), so the flag keeps changing nothing
-        // where the closure is unqualified. The query-slice block setting does not apply:
-        // the closure reads one attention call over the whole chunk.
-        if mode != StepMode::Record
-            && !(mode == StepMode::Prompt && index == last)
-            && decoder.routing == Routing::Device
-            && compiled_layer_on()
-            && fused_prefill_enabled()
-            && (2..16).contains(&rows)
-            && shape.attn.heads_q == 16
-            && shape.attn.heads_kv == 2
-            && shape.attn.head_dim == 256
+        let a = &shape.attn;
+        if compiled_ok
+            && (a.heads_q, a.heads_kv, a.head_dim) == (16, 2, 256)
             && let (RMixer::Attn(w), LayerState::Attn(cache), RFeedForward::Moe(moe_w)) =
                 (&layer.mixer, &old_layer, &layer.feed_forward)
-            // The acceptance oracle proves byte parity for the F32 and Q8 cache forms; the
-            // BF16 cache stays eager until an oracle arm covers it (its casts live in the
-            // shared eager middle, but the form stays unproven, so it does not enter).
             && !matches!(cache.kv, KvDtype::Bf16)
         {
             let a = &shape.attn;
@@ -454,16 +543,6 @@ fn run(
                     eps: shape.eps,
                     act: ctx.consts.act,
                 })?;
-            // The state is borrowed, so `chunk_core` receives a share and the old
-            // binding stays alive through the iteration. Measured on the two-fill
-            // probe (`compiled_layer_window_peak_at_large_cache`, 8-row Window steps
-            // on 65,536- and 65,520-token F32 fills, MLX on the 36 GB Mac Studio):
-            // cold - the first window after the flag flip - the closure arm peaked
-            // 0.25-0.48 GiB above the eager arm, but with a warm-up window absorbing
-            // the one-off compile work the steady transient is about 0.05 GiB at both
-            // fills, growth boundary or not. The by-value variant measured MORE cold
-            // (about 0.81 GiB at a plain append), so the borrow stays; what the
-            // remaining ~0.05 GiB is made of is not settled.
             let (att, cache) = attn::chunk_core(
                 &mut ctx,
                 shape,
@@ -503,12 +582,7 @@ fn run(
             continue;
         }
         let normed = ctx.kernels.rms_norm(&h, &layer.input_norm, shape.eps)?;
-        // The same dtype guard as the decode step. MLX promotes mixed operands,
-        // so a stray F32 operand would turn BF16 activations back to F32 without an error.
         check_dtype("input norm output", &normed, ctx.consts.act)?;
-        // The old layer state moves into its arm: an attention cache is consumed by `kv_append`
-        // (a growth replaces the buffer), and a DeltaNet state drops at the end of the arm, after
-        // the replacement graph exists. The next synchronization frees the dropped arrays.
         let (mixed, next) = match (&layer.mixer, old_layer) {
             (RMixer::Delta(w), LayerState::Delta { rec, ring }) => {
                 let s = delta::chunk(&mut ctx, shape, w, &rec, &ring, &normed, sub)?;
@@ -529,11 +603,6 @@ fn run(
         layers.push(next);
         let mid = ctx.kernels.binary(BinaryOp::Add, &h, &mixed)?;
         if mode == StepMode::Prompt && index == last {
-            // The last layer's MoE output feeds only the head, which `Prompt` skips, so no post
-            // norm runs after this `mid` and the recorded rows are gone: without this guard a
-            // dropped `to_act` at a mixer out-projection would pass unnoticed on the last layer
-            // of a Prompt chunk. Every other layer, and every other
-            // mode, is already covered: its `mid` meets the guarded post norm below.
             check_dtype("last layer mid", &mid, ctx.consts.act)?;
             h = mid;
             break;
@@ -543,7 +612,6 @@ fn run(
         let mut skip_add = false;
         let routed = match (&layer.feed_forward, decoder.routing) {
             (RFeedForward::Dense(w), _) => {
-                // dense_rows folds the post norm and the residual add itself.
                 skip_add = true;
                 super::super::moe::dense_rows(&mut ctx, shape, w, &mid, &layer.post_norm)?
             }
@@ -567,14 +635,9 @@ fn run(
         };
         check_dtype("layer output", &h, ctx.consts.act)?;
         if mode == StepMode::Record {
-            // The recorded last row reads back as F32.
             let row = last_row(&mut ctx, &h, rows, hidden)?;
             records.push(cast_to(&mut ctx, &row, Dtype::F32)?);
         }
-        // The evaluation cadence of the device path (see `EVAL_CADENCE`): evaluating the layer
-        // output frees the layer's retired temporaries at the next flush without reading anything
-        // back, so the lazy graph of the chunk stays bounded without the host routing
-        // synchronizations. The last layer feeds the final evaluate, so it needs no own evaluate.
         if decoder.routing == Routing::Device
             && index != last
             && (index + 1).is_multiple_of(EVAL_CADENCE)
@@ -582,139 +645,27 @@ fn run(
             ctx.kernels.evaluate(&[&h])?;
         }
     }
-    // The head runs on the last row only, except `Window`, which runs it on every row of the
-    // chunk. `Prompt` skips it.
-    let head = match mode {
-        StepMode::Prompt => None,
-        StepMode::Window => {
-            let final_h = ctx.kernels.rms_norm(&h, &weights.final_norm, shape.eps)?;
-            let logits = linear_rows(&mut ctx, &weights.lm_head, &final_h)?;
-            Some((logits, None))
-        }
-        StepMode::Generate | StepMode::Logits | StepMode::Record => {
-            let row = last_row(&mut ctx, &h, rows, hidden)?;
-            let final_h = ctx.kernels.rms_norm(&row, &weights.final_norm, shape.eps)?;
-            let logits = linear(&mut ctx, &weights.lm_head, &final_h)?;
-            let next = ctx.kernels.argmax(&logits, 1, false)?;
-            Some((logits, Some(next)))
-        }
-    };
+    let head = eval_head(&mut ctx, weights, &h, rows, hidden, mode)?;
     let record_rows = if mode == StepMode::Record {
         let parts: Vec<&ExecutionTensor> = records.iter().collect();
         Some(ctx.kernels.concatenate(&parts, 0)?)
     } else {
         None
     };
-    // The recurrent state and the convolution ring stay F32 whatever the activation dtype; the
-    // key-value cache keeps its form's dtypes, and the chunk refuses a graph that planned
-    // otherwise.
-    for layer in &layers {
-        match layer {
-            LayerState::Delta { rec, ring } => {
-                check_dtype("recurrent state", rec, Dtype::F32)?;
-                check_dtype("convolution ring", ring, Dtype::F32)?;
-            }
-            LayerState::Attn(cache) => match cache.kv {
-                KvDtype::F32 => {
-                    if let Some(KvBuffers::F32 { k, v }) = &cache.buffers {
-                        check_dtype("key-value cache", k, Dtype::F32)?;
-                        check_dtype("key-value cache", v, Dtype::F32)?;
-                    }
-                }
-                // The BF16 form's state check: both buffers at BF16.
-                KvDtype::Bf16 => {
-                    if let Some(KvBuffers::Bf16 { k, v }) = &cache.buffers {
-                        check_dtype("key-value cache", k, Dtype::Bf16)?;
-                        check_dtype("key-value cache", v, Dtype::Bf16)?;
-                    }
-                }
-                KvDtype::Q8 => {
-                    if let Some(KvBuffers::Q8 { k, v }) = &cache.buffers {
-                        for (side, tensor) in [("key codes", &k.codes), ("value codes", &v.codes)] {
-                            check_dtype(side, tensor, Dtype::U32)?;
-                        }
-                        for tensor in [&k.scales, &k.biases, &v.scales, &v.biases] {
-                            check_dtype("key-value scales", tensor, ctx.consts.act)?;
-                        }
-                    }
-                }
-                KvDtype::F16 => {
-                    return Err(crate::family::qwen::qwen36::settings::mlx_f16_refused());
-                }
-            },
-        }
-    }
-    // One evaluate of the new state and the head outputs. A device-routed chunk also evaluates
-    // the stacked health of its router blocks, so the readback of the stack that follows the
-    // evaluate is the one extra synchronization per chunk.
-    let health_stack = if healths.is_empty() {
-        None
-    } else {
-        let parts: Vec<&ExecutionTensor> = healths.iter().collect();
-        Some(ctx.kernels.concatenate(&parts, 0)?)
-    };
-    let mut outputs: Vec<&ExecutionTensor> = Vec::new();
-    for layer in &layers {
-        match layer {
-            LayerState::Delta { rec, ring } => outputs.extend([rec, ring]),
-            LayerState::Attn(cache) => outputs.extend(cache.tensors()),
-        }
-    }
-    if let Some((logits, next)) = &head {
-        if let Some(next) = next {
-            outputs.push(next);
-        }
-        if matches!(mode, StepMode::Logits | StepMode::Record | StepMode::Window) {
-            outputs.push(logits);
-        }
-    }
-    if let Some(rows) = &record_rows {
-        outputs.push(rows);
-    }
-    if let Some(health) = &health_stack {
-        outputs.push(health);
-    }
-    ctx.kernels.evaluate(&outputs)?;
-    // The health of every routed layer, read back once: a non-finite value is the same failure
-    // that `route_experts` reports per row under host routing, checked before any head output is
-    // used. This is after `begin`, so the failure poisons the state like a native failure.
-    if let Some(health) = &health_stack {
-        check_health(&values(ctx.kernels, health)?)?;
-    }
-    let token_out = match &head {
-        Some((_, Some(next))) => Some(read_token(ctx.kernels, next, shape.vocab)?),
-        _ => None,
-    };
-    let logits_out = match (&head, mode) {
-        (Some((logits, _)), StepMode::Logits | StepMode::Record) => {
-            Some(values(ctx.kernels, logits)?)
-        }
-        _ => None,
-    };
-    let window_logits = match (&head, mode) {
-        (Some((logits, _)), StepMode::Window) => {
-            let row_count = usize::try_from(rows)
-                .map_err(|_| bad("the window row count exceeds the platform size"))?;
-            Some(split_rows(values(ctx.kernels, logits)?, row_count)?)
-        }
-        _ => None,
-    };
-    let layer_out = match &record_rows {
-        Some(rows) => Some(split_rows(values(ctx.kernels, rows)?, records.len())?),
-        None => None,
-    };
+    check_layer_dtypes(&layers, ctx.consts.act)?;
+    let out = eval_and_collect(
+        &mut ctx,
+        &layers,
+        &head,
+        &record_rows,
+        &healths,
+        (mode, rows, shape.vocab, records.len()),
+    )?;
     state.commit_rows(rows, layers, permit)?;
     if let Some(timing) = timing {
         timing.finish(ctx.kernels, rows, mode);
     }
-    Ok(StepResult {
-        window_logits,
-        token: token_out,
-        logits: logits_out,
-        layer_out,
-        routes: None,
-        probs: None,
-    })
+    Ok(out)
 }
 
 /// The tiny affine embedding has a payload, scales and biases. The fused form
