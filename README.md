@@ -1,7 +1,3 @@
-
-
-https://github.com/user-attachments/assets/6fffbf72-1fb9-462d-9d1a-a92520aeadcc
-
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/fifi-logo-dark.svg">
