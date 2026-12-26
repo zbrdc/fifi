@@ -1533,7 +1533,7 @@ fn work_loop<E: ExecutorOps>(
             let defer_decode_for_score = !score_waiting.is_empty() && !allow_decode_turn;
             let (
                 mut job,
-                ticket,
+                mut ticket,
                 mut reserve,
                 fresh,
                 already_promoted,
@@ -1783,66 +1783,25 @@ fn work_loop<E: ExecutorOps>(
                 continue;
             }
             allow_decode_turn = false;
-            // Opt-in in-flight cold-prefix coalescing (`FIFI_HONEYCOMB_COALESCE=1`): if an active
-            // prefilling slot is computing a compatible cold prefix not yet covered by `PrefixStore`,
-            // inject a save point at the shared boundary and hold this follower until the leader
-            // checkpoints it into `PrefixStore`.
             let coalesce_cfg = shared.coalesce_config();
             if coalesce_cfg.enabled
                 && !already_promoted
                 && !(from_coalesce && !coalesce_fallback)
                 && let Some(tip) = job.prefix_boundary
             {
-                let leaders: Vec<crate::sched::coalesce::LeaderView<'_>> = slots
-                    .iter()
-                    .filter(|slot| !slot.ready)
-                    .map(|slot| crate::sched::coalesce::LeaderView {
-                        slot_id: slot.slot_id,
-                        prompt: &slot.job.prompt,
-                        prefix_boundary: slot.job.prefix_boundary,
-                        cursor: slot.cursor,
-                        pending_save_at: slot.pending_save.map(|(at, _)| at),
-                        retried: slot.retried,
-                        cancelled: slot.job.generation.cancel.load(Ordering::SeqCst),
-                        tenant_scope: slot.job.tenant_scope.as_deref(),
-                    })
-                    .collect();
-                if !leaders.is_empty() {
-                    executor.set_tenant_scope(job.tenant_scope.as_deref());
-                    let warm = crate::sched::coalesce::best_warm_prefix_len(
-                        &executor.prefix_catalog(),
-                        &job.prompt,
-                        tip,
-                    );
-                    let coalesce_entries = super::effective_prefix_limits(executor)
-                        .entries
-                        .max(usize::from(executor.semantic_anchors_armed()));
-                    if let Some(matched) = crate::sched::coalesce::pick_leader(
-                        &leaders,
-                        &job.prompt,
-                        Some(tip),
-                        job.tenant_scope.as_deref(),
-                        warm,
-                        coalesce_entries,
-                        coalesce_cfg,
-                    ) && let Some(leader) = slots
-                        .iter_mut()
-                        .find(|slot| slot.slot_id == matched.leader_id)
-                    {
-                        if leader.cursor < matched.shared_len {
-                            crate::sched::coalesce::inject_save_point(
-                                &mut leader.points,
-                                matched.shared_len,
-                            );
-                        }
-                        coalesce_waiting.push(CoalesceWaiting {
-                            leader_id: matched.leader_id,
-                            shared_len: matched.shared_len,
-                            job,
-                            ticket,
-                            reserve,
-                        });
-                        continue;
+                match try_coalesce_follower(
+                    executor,
+                    &mut slots,
+                    &mut coalesce_waiting,
+                    tip,
+                    (job, ticket, reserve),
+                    coalesce_cfg,
+                ) {
+                    None => continue,
+                    Some((j, t, r)) => {
+                        job = j;
+                        ticket = t;
+                        reserve = r;
                     }
                 }
             }
@@ -2000,155 +1959,42 @@ fn work_loop<E: ExecutorOps>(
         // slot as exactly one decode row this tick, so decode_rows is the number
         // of ready slots, never a per-slot row count a family could raise.
         let decode_rows = slots.len() - prompt_slots;
-        // With no stream decoding nothing waits on the tick, so an executor that opts in
-        // (`BatchPolicy::idle_pieces`) has each cold prompt take a whole piece, up to that many
-        // prompts per tick, which bounds the wait of a cancellation: a prompt that arrives alone
-        // prefills as fast as the single-sequence worker, and several cold prompts take turns at
-        // the full piece size. Without the opt-in the cold prompts share the one-piece budget.
-        let tick_rows = if decode_rows == 0 {
-            iteration_rows * prompt_slots.clamp(1, policy.idle_pieces.max(1))
-        } else {
-            iteration_rows
-        };
-        // Compute the natural (uncapped) per-tick prefill row budget first so adaptive
-        // chunking predicts the true unchunked pause even when `prefill_piece < prompt_share`.
-        let base_decoding_share = share
-            .filter(|_| decode_rows > 0)
-            .map(|rows| rows.max(prefill_chunk));
-        let base_prompt_rows = match base_decoding_share {
-            Some(rows) => rows.max(prompt_slots),
-            None => tick_rows.max(slots.len()) - decode_rows,
-        };
-        // Opt-in static or adaptive prefill chunk cap while decode streams are active
-        // bounds inter-token latency spikes without penalizing uncontended/solo TTFT.
-        let (max_slot_remaining, earliest_cold) =
-            if prompt_slots > 0 && shared.slo.adaptive_enabled() {
-                let mut max_rem = 0usize;
-                let mut earliest: Option<(Instant, usize)> = None;
-                for slot in &slots {
-                    if !slot.ready {
-                        let rem = slot.job.prompt.len().saturating_sub(slot.cursor);
-                        max_rem = max_rem.max(rem);
-                        if earliest.is_none_or(|(t, _)| slot.job.arrived_at < t) {
-                            earliest = Some((slot.job.arrived_at, rem));
-                        }
-                    }
-                }
-                (max_rem, earliest)
-            } else {
-                (0, None)
-            };
-        let chunk_cap =
-            shared
-                .slo
-                .effective_prefill_chunk_cap(crate::sched::slo::PrefillTickContext {
-                    decode_rows,
-                    base_chunk: base_prompt_rows.max(prefill_chunk),
-                    max_slot_remaining,
-                    earliest_cold,
-                });
-        let active_chunk = if decode_rows > 0 {
-            chunk_cap.map_or(prefill_chunk, |cap| prefill_chunk.min(cap.max(1)))
-        } else {
-            prefill_chunk
-        };
-        // While streams decode, an executor that sets a prompt share feeds that many rows per
-        // tick beside the decode rows, never fewer than one planned piece, in as many pieces as
-        // the rows need. Without a share the tick's budget is the iteration's rows less the
-        // decode rows: the cold prompts are dealt whole pieces from it, at least one a tick and
-        // at most one each, and they take turns.
-        let decoding_share = share
-            .filter(|_| decode_rows > 0)
-            .map(|rows| rows.max(active_chunk));
-        let mut prompt_rows = match decoding_share {
-            Some(rows) => rows.max(prompt_slots),
-            None => tick_rows.max(slots.len()) - decode_rows,
-        };
-        if decode_rows > 0
-            && let Some(cap) = chunk_cap
-        {
-            prompt_rows = prompt_rows.min(cap.max(1));
-        }
-        // Pieces are whole: the tick's budget only counts how many each cold slot is dealt, and
-        // the slots that get none this tick take the next turn. When a decode-protecting chunk
-        // cap is active, focus the limited tick budget on the oldest cold slot (FIFO) so cold
-        // prompts finish one-by-one instead of round-robin convoying every cold request's TTFT.
-        let piece = executor
-            .prefill_piece()
-            .unwrap_or(active_chunk)
-            .min(active_chunk);
-        let fifo_cold = decode_rows > 0 && chunk_cap.is_some();
-        // Flush any deferred prefix save point on its own tick before feeding new prefill pieces.
-        // When active decoders are waiting (`decode_rows > 0`), running one deferred save (or a
-        // heavy admission/H2D tick >= 25 ms) without stacking a prefill piece keeps tick ITL
-        // bounded while preserving every exact save point.
-        let mut save_consumed_tick = decode_rows > 0
-            && shared.slo.adaptive_enabled()
-            && tick_admit_wall >= Duration::from_millis(25);
-        let mut save_idx = 0;
-        while save_idx < slots.len() && !save_consumed_tick {
-            if !slots[save_idx].ready && slots[save_idx].pending_save.is_some() {
-                if remove_cancelled(executor, &mut slots, save_idx, shared, &mut pool) {
-                    continue;
-                }
-                let (at, kind) = slots[save_idx].pending_save.take().expect("pending_save");
-                let coalesce_save = coalesce_waiting
-                    .iter()
-                    .any(|w| w.leader_id == slots[save_idx].slot_id && w.shared_len <= at);
-                let called = Instant::now();
-                executor.set_tenant_scope(slots[save_idx].job.tenant_scope.as_deref());
-                let save_res = span(&slots[save_idx].job.prompt, 0, at).and_then(|span_toks| {
-                    super::run_save_point(
-                        executor,
-                        &slots[save_idx].session,
-                        span_toks,
-                        kind,
-                        slots[save_idx].retried,
-                        &slots[save_idx].job.generation.cancel,
-                        coalesce_save,
-                    )
-                });
-                tick.executor_call(called);
-                match save_res {
-                    Ok(saved) => {
-                        sync_prefix_catalog(shared, executor);
-                        refresh_report(executor, &mut slots[save_idx]);
-                        wake_coalesce_waiters(
-                            slots[save_idx].slot_id,
-                            at,
-                            saved,
-                            &mut coalesce_waiting,
-                            &mut coalesce_ready,
-                            &shared.ticks,
-                        );
-                        if decode_rows > 0 {
-                            save_consumed_tick = true;
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        if matches!(error, EngError::Backend { .. }) {
-                            native_failed(shared, jobs, &error);
-                            return;
-                        }
-                        let slot = slots.remove(save_idx);
-                        send_terminal(&slot.job.events, JobEvent::Error(error));
-                        job_failed(&slot.job.span, "save");
-                        unregister(shared, &slot.job);
-                        park_and_give(
-                            executor,
-                            &mut pool,
-                            slot.session,
-                            ParkReason::Cancelled,
-                            &slot.job.generation.cancel,
-                            slot.job.tenant_scope.as_deref(),
-                        );
-                        continue;
-                    }
-                }
+        let budget = compute_prefill_tick_budget(
+            executor,
+            &slots,
+            TickBudgetInput {
+                decode_rows,
+                prompt_slots,
+                iteration_rows,
+                idle_pieces: policy.idle_pieces,
+                share,
+                prefill_chunk,
+            },
+            shared,
+        );
+        let active_chunk = budget.active_chunk;
+        let mut prompt_rows = budget.prompt_rows;
+        let piece = budget.piece;
+        let fifo_cold = budget.fifo_cold;
+        let save_consumed_tick = match flush_deferred_save_points(
+            executor,
+            &mut pool,
+            &mut slots,
+            &mut coalesce_waiting,
+            &mut coalesce_ready,
+            SaveFlushContext {
+                decode_rows,
+                tick_admit_wall,
+                shared,
+            },
+            &mut tick,
+        ) {
+            Ok(consumed) => consumed,
+            Err(error) => {
+                native_failed(shared, jobs, &error);
+                return;
             }
-            save_idx += 1;
-        }
+        };
         let prompt_slots = slots.iter().filter(|s| !s.ready).count();
         let defer_save = decode_rows > 0 && shared.slo.adaptive_enabled();
         let grants = if prompt_slots == 0 || save_consumed_tick {
@@ -2161,7 +2007,7 @@ fn work_loop<E: ExecutorOps>(
                     prompt_rows,
                     piece,
                     turn,
-                    has_share: decoding_share.is_some(),
+                    has_share: budget.has_decoding_share,
                     fifo_cold,
                 },
             )
@@ -2234,198 +2080,39 @@ fn work_loop<E: ExecutorOps>(
                         return;
                     }
                     if let EngError::MemoryPlan(_) = error {
-                        // The eviction restart in the batched path: evict the LRU prefixes once
-                        // and rebuild the slot from a reset session - re-feeding the denied
-                        // piece would corrupt it, because the denial left it partially fed.
-                        // The eviction is INCREMENTAL: a retried slot's later denial evicts
-                        // one more entry and restarts again - the first denial freed one
-                        // entry, the next may need only one more - until an admission fits
-                        // or no entry remains; the refusal then reaches the client as the
-                        // over-length form only when the pool's ceiling honestly explains
-                        // it. The eviction protects THIS slot's restored anchor: the denial
-                        // belongs to it, not to whichever conversation restored last. The
-                        // restart saves nothing (retried). Recovery after EXHAUSTION is
-                        // once-only: the second denial that no eviction relieved
-                        // classifies, so a persistent denial the ceiling does not explain
-                        // can never restart forever. Only this slot leaves; the batch's
-                        // other slots keep decoding. A retry-time native failure fails the
-                        // engine exactly like a first-attempt one.
-                        slots[index].retried = true;
-                        // Size the eviction before the ONE restart, mirroring the single
-                        // worker's pre-pass: evict while the pool's honest ceiling still
-                        // cannot admit this whole prompt, so a k-entry deficit costs ONE
-                        // restart - not k partial prefills, each re-feeding every piece
-                        // since the restore point (multi-agent traffic runs this batch
-                        // path: at ~31K tokens of re-prefill each, k restarts cost more
-                        // than one clear-all from k ~ 3). The loop's first `None` is the
-                        // terminal check: no restart can ever admit, so the refusal
-                        // classifies now. A `None` ceiling sizes nothing: stop after ONE
-                        // eviction and let the residual one-at-a-time loop below spend more
-                        // as denials recur - never a clear-all.
-                        let mut terminal = false;
-                        // A store already exhausted for THIS slot whose no-save restart did
-                        // not admit the piece would spin forever on a persistent denial the
-                        // ceiling does not explain (a save charge, an invariant, a growth
-                        // overflow): the restart re-enters this branch, the empty store's
-                        // eviction returns None again, and the fitting ceiling defers
-                        // classification. Exhausted TWICE = final: classify now,
-                        // `classified` passing the raw MemoryPlan through when the ceiling
-                        // explains nothing - the single worker's fallback shape.
-                        let exhausted_once = slots[index].exhausted_restart;
-                        loop {
-                            let slot = &slots[index];
-                            if !evict_for_retry(
-                                executor,
-                                Some(&slot.session),
-                                &slot.job.prompt,
-                                &slot.job.generation.cancel,
-                            ) {
-                                terminal = true;
-                                break;
+                        match handle_prefill_memory_plan(
+                            executor,
+                            &mut pool,
+                            &mut slots,
+                            index,
+                            error,
+                            prefill_chunk,
+                            shared,
+                        ) {
+                            PrefillRetryOutcome::Restarted => {
+                                // Restarted cleanly: the next tick runs its first prefill piece, so
+                                // the loop's one-piece-per-slot-per-tick rule keeps holding.
+                                async_prefill_tokens = 0;
+                                async_prefill_wall = Duration::ZERO;
                             }
-                            // A successful eviction is progress this slot has not been
-                            // forgiven for yet: the recovery bound resets, so a
-                            // contention run that keeps freeing entries keeps its sized
-                            // restarts, one per freed entry - never a clear-all.
-                            slots[index].exhausted_restart = false;
-                            let Some(ceiling) = executor.pool_prompt_ceiling(&slots[index].session)
-                            else {
-                                break;
-                            };
-                            if ceiling >= u64::from(prompt_tokens(&slots[index].job.prompt)) {
-                                break;
-                            }
-                        }
-                        if terminal {
-                            if remove_cancelled(executor, &mut slots, index, shared, &mut pool) {
-                                continue;
-                            }
-                            // Classify only when the ceiling PROVES the piece cannot fit
-                            // (the honest over-length form); an exhausted store whose
-                            // denial was a save charge with room to grow still takes the
-                            // ONE no-save restart below, mirroring the single worker's
-                            // gated classify - but only ONCE: a second exhausted denial is
-                            // final even when the ceiling fits, or a persistent denial
-                            // restarts forever.
-                            let fits_not = executor
-                                .pool_prompt_ceiling(&slots[index].session)
-                                .is_some_and(|ceiling| {
-                                    ceiling < u64::from(prompt_tokens(&slots[index].job.prompt))
-                                });
-                            if fits_not || exhausted_once {
-                                let slot = slots.remove(index);
-                                let error = classified(
-                                    executor,
-                                    &slot.session,
-                                    prompt_tokens(&slot.job.prompt),
-                                    error,
-                                );
-                                send_terminal(&slot.job.events, JobEvent::Error(error));
-                                job_failed(&slot.job.span, "prefill");
-                                unregister(shared, &slot.job);
-                                park_and_give(
-                                    executor,
-                                    &mut pool,
-                                    slot.session,
-                                    ParkReason::Cancelled,
-                                    &slot.job.generation.cancel,
-                                    slot.job.tenant_scope.as_deref(),
-                                );
-                                continue;
-                            }
-                            // The ONE no-save recovery after exhaustion: record it, so the
-                            // next exhausted denial classifies above instead of
-                            // restarting again.
-                            slots[index].exhausted_restart = true;
-                        }
-                        if !terminal {
-                            sync_prefix_catalog(shared, executor);
-                        }
-                        let mut retried =
-                            setup_slot(executor, &mut slots[index], prefill_chunk, shared);
-                        while let Err(EngError::MemoryPlan(_)) = &retried {
-                            let slot = &slots[index];
-                            if !evict_for_retry(
-                                executor,
-                                Some(&slot.session),
-                                &slot.job.prompt,
-                                &slot.job.generation.cancel,
-                            ) {
-                                break;
-                            }
-                            sync_prefix_catalog(shared, executor);
-                            retried =
-                                setup_slot(executor, &mut slots[index], prefill_chunk, shared);
-                        }
-                        match retried {
-                            Ok(()) => {
-                                let prompt_len = slots[index].job.prompt.len();
-                                let cursor = slots[index].cursor;
-                                slots[index]
-                                    .reserve
-                                    .reconcile_after_restore(prompt_len, cursor);
-                            }
-                            Err(native @ EngError::Backend { .. }) => {
+                            PrefillRetryOutcome::Removed => continue,
+                            PrefillRetryOutcome::NativeFailed(native) => {
                                 native_failed(shared, jobs, &native);
                                 return;
                             }
-                            Err(EngError::MemoryPlan(message)) => {
-                                if remove_cancelled(executor, &mut slots, index, shared, &mut pool)
-                                {
-                                    continue;
-                                }
-                                let slot = slots.remove(index);
-                                let error = classified(
-                                    executor,
-                                    &slot.session,
-                                    prompt_tokens(&slot.job.prompt),
-                                    EngError::MemoryPlan(message),
-                                );
-                                send_terminal(&slot.job.events, JobEvent::Error(error));
-                                job_failed(&slot.job.span, "prefill");
-                                unregister(shared, &slot.job);
-                                park_and_give(
-                                    executor,
-                                    &mut pool,
-                                    slot.session,
-                                    ParkReason::Cancelled,
-                                    &slot.job.generation.cancel,
-                                    slot.job.tenant_scope.as_deref(),
-                                );
-                                continue;
-                            }
-                            Err(other) => {
-                                let slot = slots.remove(index);
-                                send_terminal(&slot.job.events, JobEvent::Error(other));
-                                job_failed(&slot.job.span, "prefill");
-                                unregister(shared, &slot.job);
-                                park_and_give(
-                                    executor,
-                                    &mut pool,
-                                    slot.session,
-                                    ParkReason::Cancelled,
-                                    &slot.job.generation.cancel,
-                                    slot.job.tenant_scope.as_deref(),
-                                );
-                                continue;
-                            }
                         }
-                        // Restarted cleanly: the next tick runs its first prefill piece, so
-                        // the loop's one-piece-per-slot-per-tick rule keeps holding.
-                        async_prefill_tokens = 0;
-                        async_prefill_wall = Duration::ZERO;
                     } else {
-                        let slot = slots.remove(index);
-                        send_terminal(&slot.job.events, JobEvent::Error(error));
-                        job_failed(&slot.job.span, "prefill");
-                        unregister(shared, &slot.job);
-                        park_and_give(
+                        fail_and_park_slot(
                             executor,
                             &mut pool,
-                            slot.session,
-                            ParkReason::Cancelled,
-                            &slot.job.generation.cancel,
-                            slot.job.tenant_scope.as_deref(),
+                            &mut slots,
+                            index,
+                            SlotError {
+                                error,
+                                stage: "prefill",
+                                classify: false,
+                            },
+                            shared,
                         );
                         continue;
                     }
@@ -3192,6 +2879,428 @@ fn drain_shutdown_queues<E: ExecutorOps>(
     for mut slot in queues.slots.drain(..) {
         cancelled(&mut slot);
         unregister(shared, &slot.job);
+    }
+}
+
+// Opt-in in-flight cold-prefix coalescing (`FIFI_HONEYCOMB_COALESCE=1`): if an active
+// prefilling slot is computing a compatible cold prefix not yet covered by `PrefixStore`,
+// inject a save point at the shared boundary and hold this follower until the leader
+// checkpoints it into `PrefixStore`.
+fn try_coalesce_follower<E: ExecutorOps>(
+    executor: &mut E,
+    slots: &mut [Slot<E::Session>],
+    coalesce_waiting: &mut Vec<CoalesceWaiting>,
+    tip: usize,
+    incoming: (Job, QueueTicket, crate::sched::slo::PrefillReserve),
+    coalesce_cfg: crate::sched::coalesce::CoalesceConfig,
+) -> Option<(Job, QueueTicket, crate::sched::slo::PrefillReserve)> {
+    let (job, ticket, reserve) = incoming;
+    let leaders: Vec<crate::sched::coalesce::LeaderView<'_>> = slots
+        .iter()
+        .filter(|slot| !slot.ready)
+        .map(|slot| crate::sched::coalesce::LeaderView {
+            slot_id: slot.slot_id,
+            prompt: &slot.job.prompt,
+            prefix_boundary: slot.job.prefix_boundary,
+            cursor: slot.cursor,
+            pending_save_at: slot.pending_save.map(|(at, _)| at),
+            retried: slot.retried,
+            cancelled: slot.job.generation.cancel.load(Ordering::SeqCst),
+            tenant_scope: slot.job.tenant_scope.as_deref(),
+        })
+        .collect();
+    if !leaders.is_empty() {
+        executor.set_tenant_scope(job.tenant_scope.as_deref());
+        let warm = crate::sched::coalesce::best_warm_prefix_len(
+            &executor.prefix_catalog(),
+            &job.prompt,
+            tip,
+        );
+        let coalesce_entries = super::effective_prefix_limits(executor)
+            .entries
+            .max(usize::from(executor.semantic_anchors_armed()));
+        if let Some(matched) = crate::sched::coalesce::pick_leader(
+            &leaders,
+            &job.prompt,
+            Some(tip),
+            job.tenant_scope.as_deref(),
+            warm,
+            coalesce_entries,
+            coalesce_cfg,
+        ) && let Some(leader) = slots
+            .iter_mut()
+            .find(|slot| slot.slot_id == matched.leader_id)
+        {
+            if leader.cursor < matched.shared_len {
+                crate::sched::coalesce::inject_save_point(&mut leader.points, matched.shared_len);
+            }
+            coalesce_waiting.push(CoalesceWaiting {
+                leader_id: matched.leader_id,
+                shared_len: matched.shared_len,
+                job,
+                ticket,
+                reserve,
+            });
+            return None;
+        }
+    }
+    Some((job, ticket, reserve))
+}
+
+struct TickBudgetInput {
+    decode_rows: usize,
+    prompt_slots: usize,
+    iteration_rows: usize,
+    idle_pieces: usize,
+    share: Option<usize>,
+    prefill_chunk: usize,
+}
+
+struct PrefillTickBudget {
+    active_chunk: usize,
+    prompt_rows: usize,
+    piece: usize,
+    has_decoding_share: bool,
+    fifo_cold: bool,
+}
+
+fn compute_prefill_tick_budget<E: ExecutorOps>(
+    executor: &E,
+    slots: &[Slot<E::Session>],
+    input: TickBudgetInput,
+    shared: &Shared,
+) -> PrefillTickBudget {
+    let TickBudgetInput {
+        decode_rows,
+        prompt_slots,
+        iteration_rows,
+        idle_pieces,
+        share,
+        prefill_chunk,
+    } = input;
+    // With no stream decoding nothing waits on the tick, so an executor that opts in
+    // (`BatchPolicy::idle_pieces`) has each cold prompt take a whole piece, up to that many
+    // prompts per tick, which bounds the wait of a cancellation. Without the opt-in the cold
+    // prompts share the one-piece budget.
+    let tick_rows = if decode_rows == 0 {
+        iteration_rows * prompt_slots.clamp(1, idle_pieces.max(1))
+    } else {
+        iteration_rows
+    };
+    let base_decoding_share = share
+        .filter(|_| decode_rows > 0)
+        .map(|rows| rows.max(prefill_chunk));
+    let base_prompt_rows = match base_decoding_share {
+        Some(rows) => rows.max(prompt_slots),
+        None => tick_rows.max(slots.len()) - decode_rows,
+    };
+    let (max_slot_remaining, earliest_cold) = if prompt_slots > 0 && shared.slo.adaptive_enabled() {
+        let mut max_rem = 0usize;
+        let mut earliest: Option<(Instant, usize)> = None;
+        for slot in slots {
+            if !slot.ready {
+                let rem = slot.job.prompt.len().saturating_sub(slot.cursor);
+                max_rem = max_rem.max(rem);
+                if earliest.is_none_or(|(t, _)| slot.job.arrived_at < t) {
+                    earliest = Some((slot.job.arrived_at, rem));
+                }
+            }
+        }
+        (max_rem, earliest)
+    } else {
+        (0, None)
+    };
+    let chunk_cap = shared
+        .slo
+        .effective_prefill_chunk_cap(crate::sched::slo::PrefillTickContext {
+            decode_rows,
+            base_chunk: base_prompt_rows.max(prefill_chunk),
+            max_slot_remaining,
+            earliest_cold,
+        });
+    let active_chunk = if decode_rows > 0 {
+        chunk_cap.map_or(prefill_chunk, |cap| prefill_chunk.min(cap.max(1)))
+    } else {
+        prefill_chunk
+    };
+    let decoding_share = share
+        .filter(|_| decode_rows > 0)
+        .map(|rows| rows.max(active_chunk));
+    let mut prompt_rows = match decoding_share {
+        Some(rows) => rows.max(prompt_slots),
+        None => tick_rows.max(slots.len()) - decode_rows,
+    };
+    if decode_rows > 0
+        && let Some(cap) = chunk_cap
+    {
+        prompt_rows = prompt_rows.min(cap.max(1));
+    }
+    let piece = executor
+        .prefill_piece()
+        .unwrap_or(active_chunk)
+        .min(active_chunk);
+    let fifo_cold = decode_rows > 0 && chunk_cap.is_some();
+    PrefillTickBudget {
+        active_chunk,
+        prompt_rows,
+        piece,
+        has_decoding_share: decoding_share.is_some(),
+        fifo_cold,
+    }
+}
+
+struct SaveFlushContext<'a> {
+    decode_rows: usize,
+    tick_admit_wall: Duration,
+    shared: &'a Shared,
+}
+
+// Flush any deferred prefix save point on its own tick before feeding new prefill pieces.
+// When active decoders are waiting (`decode_rows > 0`), running one deferred save (or a
+// heavy admission/H2D tick >= 25 ms) without stacking a prefill piece keeps tick ITL
+// bounded while preserving every exact save point.
+fn flush_deferred_save_points<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    slots: &mut Vec<Slot<E::Session>>,
+    coalesce_waiting: &mut Vec<CoalesceWaiting>,
+    coalesce_ready: &mut VecDeque<CoalesceReady>,
+    ctx: SaveFlushContext<'_>,
+    tick: &mut TickTimer<'_>,
+) -> Result<bool, EngError> {
+    let mut save_consumed_tick = ctx.decode_rows > 0
+        && ctx.shared.slo.adaptive_enabled()
+        && ctx.tick_admit_wall >= Duration::from_millis(25);
+    let mut save_idx = 0;
+    while save_idx < slots.len() && !save_consumed_tick {
+        if !slots[save_idx].ready && slots[save_idx].pending_save.is_some() {
+            if remove_cancelled(executor, slots, save_idx, ctx.shared, pool) {
+                continue;
+            }
+            let (at, kind) = slots[save_idx].pending_save.take().expect("pending_save");
+            let coalesce_save = coalesce_waiting
+                .iter()
+                .any(|w| w.leader_id == slots[save_idx].slot_id && w.shared_len <= at);
+            let called = Instant::now();
+            executor.set_tenant_scope(slots[save_idx].job.tenant_scope.as_deref());
+            let save_res = span(&slots[save_idx].job.prompt, 0, at).and_then(|span_toks| {
+                super::run_save_point(
+                    executor,
+                    &slots[save_idx].session,
+                    span_toks,
+                    kind,
+                    slots[save_idx].retried,
+                    &slots[save_idx].job.generation.cancel,
+                    coalesce_save,
+                )
+            });
+            tick.executor_call(called);
+            match save_res {
+                Ok(saved) => {
+                    sync_prefix_catalog(ctx.shared, executor);
+                    refresh_report(executor, &mut slots[save_idx]);
+                    wake_coalesce_waiters(
+                        slots[save_idx].slot_id,
+                        at,
+                        saved,
+                        coalesce_waiting,
+                        coalesce_ready,
+                        &ctx.shared.ticks,
+                    );
+                    if ctx.decode_rows > 0 {
+                        save_consumed_tick = true;
+                        break;
+                    }
+                }
+                Err(error) => {
+                    if matches!(error, EngError::Backend { .. }) {
+                        return Err(error);
+                    }
+                    fail_and_park_slot(
+                        executor,
+                        pool,
+                        slots,
+                        save_idx,
+                        SlotError {
+                            error,
+                            stage: "save",
+                            classify: false,
+                        },
+                        ctx.shared,
+                    );
+                    continue;
+                }
+            }
+        }
+        save_idx += 1;
+    }
+    Ok(save_consumed_tick)
+}
+
+struct SlotError {
+    error: EngError,
+    stage: &'static str,
+    classify: bool,
+}
+
+fn fail_and_park_slot<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    slots: &mut Vec<Slot<E::Session>>,
+    index: usize,
+    failure: SlotError,
+    shared: &Shared,
+) {
+    let slot = slots.remove(index);
+    let error = if failure.classify {
+        classified(
+            executor,
+            &slot.session,
+            prompt_tokens(&slot.job.prompt),
+            failure.error,
+        )
+    } else {
+        failure.error
+    };
+    send_terminal(&slot.job.events, JobEvent::Error(error));
+    job_failed(&slot.job.span, failure.stage);
+    unregister(shared, &slot.job);
+    park_and_give(
+        executor,
+        pool,
+        slot.session,
+        ParkReason::Cancelled,
+        &slot.job.generation.cancel,
+        slot.job.tenant_scope.as_deref(),
+    );
+}
+
+enum PrefillRetryOutcome {
+    Restarted,
+    Removed,
+    NativeFailed(EngError),
+}
+
+fn size_prefill_eviction<E: ExecutorOps>(executor: &mut E, slot: &mut Slot<E::Session>) -> bool {
+    loop {
+        if !evict_for_retry(
+            executor,
+            Some(&slot.session),
+            &slot.job.prompt,
+            &slot.job.generation.cancel,
+        ) {
+            return true;
+        }
+        // A successful eviction is progress this slot has not been forgiven for yet: the recovery
+        // bound resets, so a contention run that keeps freeing entries keeps its sized restarts,
+        // one per freed entry - never a clear-all.
+        slot.exhausted_restart = false;
+        let Some(ceiling) = executor.pool_prompt_ceiling(&slot.session) else {
+            return false;
+        };
+        if ceiling >= u64::from(prompt_tokens(&slot.job.prompt)) {
+            return false;
+        }
+    }
+}
+
+fn handle_prefill_memory_plan<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    slots: &mut Vec<Slot<E::Session>>,
+    index: usize,
+    error: EngError,
+    prefill_chunk: usize,
+    shared: &Shared,
+) -> PrefillRetryOutcome {
+    slots[index].retried = true;
+    let exhausted_once = slots[index].exhausted_restart;
+    let terminal = size_prefill_eviction(executor, &mut slots[index]);
+    if terminal {
+        if remove_cancelled(executor, slots, index, shared, pool) {
+            return PrefillRetryOutcome::Removed;
+        }
+        let fits_not = executor
+            .pool_prompt_ceiling(&slots[index].session)
+            .is_some_and(|ceiling| ceiling < u64::from(prompt_tokens(&slots[index].job.prompt)));
+        if fits_not || exhausted_once {
+            fail_and_park_slot(
+                executor,
+                pool,
+                slots,
+                index,
+                SlotError {
+                    error,
+                    stage: "prefill",
+                    classify: true,
+                },
+                shared,
+            );
+            return PrefillRetryOutcome::Removed;
+        }
+        // The ONE no-save recovery after exhaustion: record it, so the next exhausted denial
+        // classifies above instead of restarting again.
+        slots[index].exhausted_restart = true;
+    } else {
+        sync_prefix_catalog(shared, executor);
+    }
+    let mut retried = setup_slot(executor, &mut slots[index], prefill_chunk, shared);
+    while let Err(EngError::MemoryPlan(_)) = &retried {
+        let slot = &slots[index];
+        if !evict_for_retry(
+            executor,
+            Some(&slot.session),
+            &slot.job.prompt,
+            &slot.job.generation.cancel,
+        ) {
+            break;
+        }
+        sync_prefix_catalog(shared, executor);
+        retried = setup_slot(executor, &mut slots[index], prefill_chunk, shared);
+    }
+    match retried {
+        Ok(()) => {
+            let prompt_len = slots[index].job.prompt.len();
+            let cursor = slots[index].cursor;
+            slots[index]
+                .reserve
+                .reconcile_after_restore(prompt_len, cursor);
+            PrefillRetryOutcome::Restarted
+        }
+        Err(native @ EngError::Backend { .. }) => PrefillRetryOutcome::NativeFailed(native),
+        Err(EngError::MemoryPlan(message)) => {
+            if remove_cancelled(executor, slots, index, shared, pool) {
+                return PrefillRetryOutcome::Removed;
+            }
+            fail_and_park_slot(
+                executor,
+                pool,
+                slots,
+                index,
+                SlotError {
+                    error: EngError::MemoryPlan(message),
+                    stage: "prefill",
+                    classify: true,
+                },
+                shared,
+            );
+            PrefillRetryOutcome::Removed
+        }
+        Err(other) => {
+            fail_and_park_slot(
+                executor,
+                pool,
+                slots,
+                index,
+                SlotError {
+                    error: other,
+                    stage: "prefill",
+                    classify: false,
+                },
+                shared,
+            );
+            PrefillRetryOutcome::Removed
+        }
     }
 }
 
