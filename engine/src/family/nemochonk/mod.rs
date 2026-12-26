@@ -546,6 +546,234 @@ fn parse_dsa(value: &serde_json::Value, what: &str) -> Result<DsaConfig, EngErro
     })
 }
 
+type JsonObj = serde_json::Map<String, serde_json::Value>;
+
+fn reject_unsupported_params(o: &JsonObj) -> Result<(), EngError> {
+    for key in [
+        "ragged_attention",
+        "softmax_tanh_gating",
+        "llama_4_scaling",
+        "q_lora_rank",
+        "qk_rope_head_dim",
+        "qk_nope_head_dim",
+        "kv_lora_rank",
+        "v_head_dim",
+        "yarn",
+        "kv_sharing",
+    ] {
+        if o.get(key).is_some_and(|v| !v.is_null()) {
+            return checkpoint(format!("params.{key} must be null for this loader"));
+        }
+    }
+    for key in ["ssmax_scaling", "lerope"] {
+        if o.get(key).is_some_and(|v| v.as_bool() != Some(false)) {
+            return checkpoint(format!("params.{key} must be false for this loader"));
+        }
+    }
+    if o.get("nope").is_some_and(|v| v.as_str() != Some("nope")) {
+        return checkpoint("params.nope must be \"nope\" for this loader");
+    }
+    Ok(())
+}
+
+fn parse_moe(o: &JsonObj) -> Result<MoeConfig, EngError> {
+    let mo = nested(o, "moe", "params")?;
+    let moe = MoeConfig {
+        experts: usize_field(mo, "num_experts", "params.moe")?,
+        top_k: usize_field(mo, "num_experts_per_tok", "params.moe")?,
+        expert_hidden_dim: usize_field(mo, "expert_hidden_dim", "params.moe")?,
+        latent_dim: usize_field(mo, "expert_latent_dim", "params.moe")?,
+        shared_experts: usize_field(mo, "num_shared_experts", "params.moe")?,
+        routed_scale: f64_field(mo, "routed_scale", "params.moe")?,
+        renorm_strategy: expect_string(mo, "renorm_strategy", "params.moe", "NORMALIZED_SIGMOID")?,
+        load_balancing_bias: expect_bool(mo, "use_load_balancing_bias", "params.moe", true)?,
+        router_bias_space: expect_string(mo, "router_bias_space", "params.moe", "score")?,
+        latent_rms_norm: expect_bool(mo, "expert_latent_rms_norm", "params.moe", true)?,
+        shortcut_moe_pos1: expect_bool(mo, "shortcut_moe_pos1", "params.moe", true)?,
+        packed_experts: expect_string(mo, "experts_fake_quant", "params.moe", "mxfp4")?,
+    };
+    if moe.top_k > moe.experts || moe.routed_scale <= 0.0 {
+        return checkpoint("params.moe has invalid top-k or routed_scale");
+    }
+    for key in [
+        "expert_parallel",
+        "expert_model_parallel",
+        "route_every_n",
+        "num_expert_groups",
+        "num_expert_groups_per_tok",
+    ] {
+        if usize_field(mo, key, "params.moe")? != 1 {
+            return checkpoint(format!(
+                "unsupported params.moe.{key}; only 1 is implemented"
+            ));
+        }
+    }
+    if usize_field_allow_zero(mo, "first_k_dense_replace", "params.moe")? != 0 {
+        return checkpoint("unsupported nonzero first_k_dense_replace");
+    }
+    Ok(moe)
+}
+
+fn parse_gdp(o: &JsonObj) -> Result<GdpConfig, EngError> {
+    let go = nested(o, "gdp", "params")?;
+    let decay = nested(go, "decay", "params.gdp")?;
+    let decay_activation = expect_string(decay, "activation", "params.gdp.decay", "softplus")?;
+    let decay_lower_bound = match field(decay, "lower_bound", "params.gdp.decay")? {
+        serde_json::Value::Null => None,
+        serde_json::Value::Number(value) => {
+            let bound = value.as_f64().filter(|v| v.is_finite()).ok_or_else(|| {
+                EngError::Checkpoint("params.gdp.decay.lower_bound must be finite".into())
+            })?;
+            if bound > 0.0 {
+                return checkpoint("params.gdp.decay.lower_bound cannot be positive");
+            }
+            Some(bound)
+        }
+        _ => return checkpoint("params.gdp.decay.lower_bound must be null or numeric"),
+    };
+    let gdp = GdpConfig {
+        qk_heads: usize_field(go, "n_qk_heads", "params.gdp")?,
+        v_heads: usize_field(go, "n_v_heads", "params.gdp")?,
+        qk_head_dim: usize_field(go, "qk_head_dim", "params.gdp")?,
+        v_head_dim: usize_field(go, "v_head_dim", "params.gdp")?,
+        conv_kernel_size: usize_field(go, "conv_kernel_size", "params.gdp")?,
+        output_gate: expect_string(go, "output_gate", "params.gdp", "mamba2")?,
+        decay_activation,
+        decay_lower_bound,
+        householders: usize_field(go, "num_householder", "params.gdp")?,
+    };
+    if gdp.qk_heads != gdp.v_heads || gdp.conv_kernel_size != 4 || gdp.householders != 3 {
+        return checkpoint(
+            "this loader requires equal GDP head counts, conv kernel 4, and three Householder updates",
+        );
+    }
+    Ok(gdp)
+}
+
+fn parse_residual(o: &JsonObj) -> Result<ResidualConfig, EngError> {
+    let residual = nested(o, "residual", "params")?;
+    expect_null(residual, "residual_discount", "params.residual")?;
+    let wide = nested(residual, "wide_residual", "params.residual")?;
+    let retention = nested(wide, "retention", "params.residual.wide_residual")?;
+    let cfg = ResidualConfig {
+        residuals: usize_field(wide, "num_residuals", "params.residual.wide_residual")?,
+        wide_embedding: expect_bool(
+            wide,
+            "wide_embedding",
+            "params.residual.wide_residual",
+            false,
+        )?,
+        write_init_scale: f64_field(wide, "write_init_scale", "params.residual.wide_residual")?,
+        retention_init: f64_field(retention, "init", "params.residual.retention")?,
+        retention_max_forget: f64_field(retention, "max_forget", "params.residual.retention")?,
+    };
+    if cfg.residuals != 3
+        || cfg.write_init_scale <= 0.0
+        || cfg.retention_init <= 0.0
+        || cfg.retention_init > 1.0
+        || cfg.retention_max_forget < 0.0
+        || cfg.retention_max_forget > 1.0
+    {
+        return checkpoint("unsupported NemoChonk wide-residual geometry or retention range");
+    }
+    Ok(cfg)
+}
+
+fn parse_quantization(o: &JsonObj) -> Result<QuantizationConfig, EngError> {
+    let q = nested(o, "quantization", "params")?;
+    let cfg = QuantizationConfig {
+        activation_scheme: expect_string(q, "qscheme_act", "params.quantization", "BLOCK")?,
+        weight_scheme: expect_string(q, "qscheme_weight", "params.quantization", "BLOCK")?,
+        weight_format: expect_string(q, "qformat_weight", "params.quantization", "fp8_e4m3")?,
+        activation_format: expect_string(q, "qformat_act", "params.quantization", "fp8_e4m3")?,
+        dynamic_activation: expect_bool(q, "qdynamic_act", "params.quantization", true)?,
+        ue8m0_scales: expect_bool(q, "use_ue8m0_for_qscales", "params.quantization", true)?,
+        block_size_out: usize_field(q, "block_size_out", "params.quantization")?,
+        block_size_in: usize_field(q, "block_size_in", "params.quantization")?,
+        quantize_kv_a: bool_field(q, "quantize_kv_a", "params.quantization")?,
+        quantize_attention_projections: bool_field(
+            q,
+            "quantize_attn_projections",
+            "params.quantization",
+        )?,
+        quantize_indexer_q_projection: bool_field(
+            q,
+            "quantize_indexer_q_projection",
+            "params.quantization",
+        )?,
+        packed_routed_experts: nested(o, "converted", "params")
+            .and_then(|c| bool_field(c, "PackMxfp4RoutedExperts", "params.converted"))?,
+    };
+    if cfg.block_size_out != 1
+        || cfg.block_size_in != 32
+        || cfg.quantize_kv_a
+        || !cfg.quantize_attention_projections
+        || !cfg.quantize_indexer_q_projection
+        || !cfg.packed_routed_experts
+    {
+        return checkpoint(
+            "unsupported NemoChonk quantization block geometry, projection flags, or unpacked routed experts",
+        );
+    }
+    Ok(cfg)
+}
+
+fn parse_vision(o: &JsonObj) -> Result<Option<VisionConfig>, EngError> {
+    let Some(value) = o.get("vision_encoder").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let v = object(value, "params.vision_encoder")?;
+    let u32_tok = |k: &str| -> Result<u32, EngError> {
+        u32::try_from(usize_field(v, k, "params.vision_encoder")?)
+            .map_err(|_| EngError::Checkpoint(format!("vision {k} exceeds u32")))
+    };
+    Ok(Some(VisionConfig {
+        hidden_size: usize_field(v, "hidden_size", "params.vision_encoder")?,
+        intermediate_size: usize_field(v, "intermediate_size", "params.vision_encoder")?,
+        layers: usize_field(v, "num_hidden_layers", "params.vision_encoder")?,
+        heads: usize_field(v, "num_attention_heads", "params.vision_encoder")?,
+        channels: usize_field(v, "num_channels", "params.vision_encoder")?,
+        image_size: usize_field(v, "image_size", "params.vision_encoder")?,
+        max_image_size: usize_field(v, "max_image_size", "params.vision_encoder")?,
+        patch_size: usize_field(v, "patch_size", "params.vision_encoder")?,
+        spatial_merge_size: usize_field(v, "spatial_merge_size", "params.vision_encoder")?,
+        image_token_id: u32_tok("image_token_id")?,
+        image_break_token_id: u32_tok("image_break_token_id")?,
+        image_end_token_id: u32_tok("image_end_token_id")?,
+        projector: expect_string(v, "mm_projector_id", "params.vision_encoder", "patch_merge")?,
+        adapter_bias: bool_field(v, "adapter_bias", "params.vision_encoder")?,
+        rope_theta: f64_field(v, "rope_theta", "params.vision_encoder")?,
+        pre_projector_layer_norm: expect_bool(
+            v,
+            "add_pre_mm_projector_layer_norm",
+            "params.vision_encoder",
+            true,
+        )?,
+        projector_gelu_tanh_approximate: expect_bool(
+            v,
+            "projector_gelu_tanh_approximate",
+            "params.vision_encoder",
+            true,
+        )?,
+    }))
+}
+
+fn parse_mtp(o: &JsonObj) -> Result<Option<MtpConfig>, EngError> {
+    let Some(value) = o.get("mtp").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let m = object(value, "params.mtp")?;
+    Ok(Some(MtpConfig {
+        layers: usize_field(m, "n_layers", "params.mtp")?,
+        depth: usize_field(m, "depth", "params.mtp")?,
+        is_moe: bool_field(m, "is_moe", "params.mtp")?,
+        shortcut_moe: bool_field(m, "shortcut_moe", "params.mtp")?,
+        target_activation_layers: expect_string(m, "target_activation_layers", "params.mtp", "-1")?,
+        norm_strategy: expect_string(m, "norm_strategy", "params.mtp", "megatron")?,
+        dsa: parse_dsa(field(m, "dsa", "params.mtp")?, "params.mtp.dsa")?,
+    }))
+}
+
 impl ModelConfig {
     /// Parses the native consolidated-checkpoint configuration without accepting
     /// silent substitutions for unsupported operations or storage formats.
@@ -559,39 +787,7 @@ impl ModelConfig {
             .map_err(|e| EngError::Checkpoint(format!("params JSON: {e}")))?
             .0;
         let o = object(&value, "params")?;
-        for key in [
-            "ragged_attention",
-            "softmax_tanh_gating",
-            "llama_4_scaling",
-            "q_lora_rank",
-            "qk_rope_head_dim",
-            "qk_nope_head_dim",
-            "kv_lora_rank",
-            "v_head_dim",
-            "yarn",
-            "kv_sharing",
-        ] {
-            if let Some(value) = o.get(key)
-                && !value.is_null()
-            {
-                return checkpoint(format!("params.{key} must be null for this loader"));
-            }
-        }
-        if let Some(value) = o.get("ssmax_scaling")
-            && value.as_bool() != Some(false)
-        {
-            return checkpoint("params.ssmax_scaling must be false for this loader");
-        }
-        if let Some(value) = o.get("lerope")
-            && value.as_bool() != Some(false)
-        {
-            return checkpoint("params.lerope must be false for this loader");
-        }
-        if let Some(value) = o.get("nope")
-            && value.as_str() != Some("nope")
-        {
-            return checkpoint("params.nope must be \"nope\" for this loader");
-        }
+        reject_unsupported_params(o)?;
         let dim = usize_field(o, "dim", "params")?;
         let hidden_dim = usize_field(o, "hidden_dim", "params")?;
         let sublayers = usize_field(o, "n_layers", "params")?;
@@ -621,239 +817,18 @@ impl ModelConfig {
         }
         let pattern = string_field(o, "hybrid_layer_pattern", "params")?;
         let dsa = parse_dsa(field(o, "dsa", "params")?, "params.dsa")?;
-        // The pinned preview declares FP8 indexer and KV storage. The host path
-        // deliberately keeps F32 math, but refuses other declared layouts rather
-        // than guessing their storage contract. (MTP declares fp8_kv_cache=false,
-        // so only the main decoder is constrained here.)
+        // Pinned preview declares FP8 indexer and KV storage; host keeps F32 math and refuses
+        // other layouts (MTP declares fp8_kv_cache=false, so only the main decoder is checked).
         if !dsa.fp8_indexer || !dsa.fp8_kv_cache {
             return checkpoint("params.dsa requires fp8_indexer and fp8_kv_cache for this loader");
         }
         let blocks = parse_hybrid_pattern(&pattern, sublayers, dsa.sharing.as_deref())?;
-        let mo = nested(o, "moe", "params")?;
-        let moe = MoeConfig {
-            experts: usize_field(mo, "num_experts", "params.moe")?,
-            top_k: usize_field(mo, "num_experts_per_tok", "params.moe")?,
-            expert_hidden_dim: usize_field(mo, "expert_hidden_dim", "params.moe")?,
-            latent_dim: usize_field(mo, "expert_latent_dim", "params.moe")?,
-            shared_experts: usize_field(mo, "num_shared_experts", "params.moe")?,
-            routed_scale: f64_field(mo, "routed_scale", "params.moe")?,
-            renorm_strategy: expect_string(
-                mo,
-                "renorm_strategy",
-                "params.moe",
-                "NORMALIZED_SIGMOID",
-            )?,
-            load_balancing_bias: expect_bool(mo, "use_load_balancing_bias", "params.moe", true)?,
-            router_bias_space: expect_string(mo, "router_bias_space", "params.moe", "score")?,
-            latent_rms_norm: expect_bool(mo, "expert_latent_rms_norm", "params.moe", true)?,
-            shortcut_moe_pos1: expect_bool(mo, "shortcut_moe_pos1", "params.moe", true)?,
-            packed_experts: expect_string(mo, "experts_fake_quant", "params.moe", "mxfp4")?,
-        };
-        if moe.top_k > moe.experts || moe.routed_scale <= 0.0 {
-            return checkpoint("params.moe has invalid top-k or routed_scale");
-        }
-        for key in [
-            "expert_parallel",
-            "expert_model_parallel",
-            "route_every_n",
-            "num_expert_groups",
-            "num_expert_groups_per_tok",
-        ] {
-            if usize_field(mo, key, "params.moe")? != 1 {
-                return checkpoint(format!(
-                    "unsupported params.moe.{key}; only 1 is implemented"
-                ));
-            }
-        }
-        if usize_field_allow_zero(mo, "first_k_dense_replace", "params.moe")? != 0 {
-            return checkpoint("unsupported nonzero first_k_dense_replace");
-        }
-        let go = nested(o, "gdp", "params")?;
-        let decay = nested(go, "decay", "params.gdp")?;
-        let decay_activation = expect_string(decay, "activation", "params.gdp.decay", "softplus")?;
-        let decay_lower_bound = match field(decay, "lower_bound", "params.gdp.decay")? {
-            serde_json::Value::Null => None,
-            serde_json::Value::Number(value) => {
-                let bound = value
-                    .as_f64()
-                    .filter(|value| value.is_finite())
-                    .ok_or_else(|| {
-                        EngError::Checkpoint("params.gdp.decay.lower_bound must be finite".into())
-                    })?;
-                if bound > 0.0 {
-                    return checkpoint("params.gdp.decay.lower_bound cannot be positive");
-                }
-                Some(bound)
-            }
-            _ => {
-                return checkpoint("params.gdp.decay.lower_bound must be null or numeric");
-            }
-        };
-        let gdp = GdpConfig {
-            qk_heads: usize_field(go, "n_qk_heads", "params.gdp")?,
-            v_heads: usize_field(go, "n_v_heads", "params.gdp")?,
-            qk_head_dim: usize_field(go, "qk_head_dim", "params.gdp")?,
-            v_head_dim: usize_field(go, "v_head_dim", "params.gdp")?,
-            conv_kernel_size: usize_field(go, "conv_kernel_size", "params.gdp")?,
-            output_gate: expect_string(go, "output_gate", "params.gdp", "mamba2")?,
-            decay_activation,
-            decay_lower_bound,
-            householders: usize_field(go, "num_householder", "params.gdp")?,
-        };
-        if gdp.qk_heads != gdp.v_heads || gdp.conv_kernel_size != 4 || gdp.householders != 3 {
-            return checkpoint(
-                "this loader requires equal GDP head counts, conv kernel 4, and three Householder updates",
-            );
-        }
-        let residual = nested(o, "residual", "params")?;
-        expect_null(residual, "residual_discount", "params.residual")?;
-        let wide = nested(residual, "wide_residual", "params.residual")?;
-        let retention = nested(wide, "retention", "params.residual.wide_residual")?;
-        let residual = ResidualConfig {
-            residuals: usize_field(wide, "num_residuals", "params.residual.wide_residual")?,
-            wide_embedding: expect_bool(
-                wide,
-                "wide_embedding",
-                "params.residual.wide_residual",
-                false,
-            )?,
-            write_init_scale: f64_field(wide, "write_init_scale", "params.residual.wide_residual")?,
-            retention_init: f64_field(retention, "init", "params.residual.retention")?,
-            retention_max_forget: f64_field(retention, "max_forget", "params.residual.retention")?,
-        };
-        if residual.residuals != 3
-            || residual.write_init_scale <= 0.0
-            || residual.retention_init <= 0.0
-            || residual.retention_init > 1.0
-            || residual.retention_max_forget < 0.0
-            || residual.retention_max_forget > 1.0
-        {
-            return checkpoint("unsupported NemoChonk wide-residual geometry or retention range");
-        }
-        let q = nested(o, "quantization", "params")?;
-        let quantization = QuantizationConfig {
-            activation_scheme: expect_string(q, "qscheme_act", "params.quantization", "BLOCK")?,
-            weight_scheme: expect_string(q, "qscheme_weight", "params.quantization", "BLOCK")?,
-            weight_format: expect_string(q, "qformat_weight", "params.quantization", "fp8_e4m3")?,
-            activation_format: expect_string(q, "qformat_act", "params.quantization", "fp8_e4m3")?,
-            dynamic_activation: expect_bool(q, "qdynamic_act", "params.quantization", true)?,
-            ue8m0_scales: expect_bool(q, "use_ue8m0_for_qscales", "params.quantization", true)?,
-            block_size_out: usize_field(q, "block_size_out", "params.quantization")?,
-            block_size_in: usize_field(q, "block_size_in", "params.quantization")?,
-            quantize_kv_a: bool_field(q, "quantize_kv_a", "params.quantization")?,
-            quantize_attention_projections: bool_field(
-                q,
-                "quantize_attn_projections",
-                "params.quantization",
-            )?,
-            quantize_indexer_q_projection: bool_field(
-                q,
-                "quantize_indexer_q_projection",
-                "params.quantization",
-            )?,
-            packed_routed_experts: nested(o, "converted", "params")
-                .and_then(|c| bool_field(c, "PackMxfp4RoutedExperts", "params.converted"))?,
-        };
-        if quantization.block_size_out != 1
-            || quantization.block_size_in != 32
-            || quantization.quantize_kv_a
-            || !quantization.quantize_attention_projections
-            || !quantization.quantize_indexer_q_projection
-            || !quantization.packed_routed_experts
-        {
-            return checkpoint(
-                "unsupported NemoChonk quantization block geometry, projection flags, or unpacked routed experts",
-            );
-        }
-        let vision = match o.get("vision_encoder") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(value) => {
-                let v = object(value, "params.vision_encoder")?;
-                Some(VisionConfig {
-                    hidden_size: usize_field(v, "hidden_size", "params.vision_encoder")?,
-                    intermediate_size: usize_field(
-                        v,
-                        "intermediate_size",
-                        "params.vision_encoder",
-                    )?,
-                    layers: usize_field(v, "num_hidden_layers", "params.vision_encoder")?,
-                    heads: usize_field(v, "num_attention_heads", "params.vision_encoder")?,
-                    channels: usize_field(v, "num_channels", "params.vision_encoder")?,
-                    image_size: usize_field(v, "image_size", "params.vision_encoder")?,
-                    max_image_size: usize_field(v, "max_image_size", "params.vision_encoder")?,
-                    patch_size: usize_field(v, "patch_size", "params.vision_encoder")?,
-                    spatial_merge_size: usize_field(
-                        v,
-                        "spatial_merge_size",
-                        "params.vision_encoder",
-                    )?,
-                    image_token_id: u32::try_from(usize_field(
-                        v,
-                        "image_token_id",
-                        "params.vision_encoder",
-                    )?)
-                    .map_err(|_| {
-                        EngError::Checkpoint("vision image_token_id exceeds u32".into())
-                    })?,
-                    image_break_token_id: u32::try_from(usize_field(
-                        v,
-                        "image_break_token_id",
-                        "params.vision_encoder",
-                    )?)
-                    .map_err(|_| {
-                        EngError::Checkpoint("vision image_break_token_id exceeds u32".into())
-                    })?,
-                    image_end_token_id: u32::try_from(usize_field(
-                        v,
-                        "image_end_token_id",
-                        "params.vision_encoder",
-                    )?)
-                    .map_err(|_| {
-                        EngError::Checkpoint("vision image_end_token_id exceeds u32".into())
-                    })?,
-                    projector: expect_string(
-                        v,
-                        "mm_projector_id",
-                        "params.vision_encoder",
-                        "patch_merge",
-                    )?,
-                    adapter_bias: bool_field(v, "adapter_bias", "params.vision_encoder")?,
-                    rope_theta: f64_field(v, "rope_theta", "params.vision_encoder")?,
-                    pre_projector_layer_norm: expect_bool(
-                        v,
-                        "add_pre_mm_projector_layer_norm",
-                        "params.vision_encoder",
-                        true,
-                    )?,
-                    projector_gelu_tanh_approximate: expect_bool(
-                        v,
-                        "projector_gelu_tanh_approximate",
-                        "params.vision_encoder",
-                        true,
-                    )?,
-                })
-            }
-        };
-        let mtp = match o.get("mtp") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(value) => {
-                let m = object(value, "params.mtp")?;
-                Some(MtpConfig {
-                    layers: usize_field(m, "n_layers", "params.mtp")?,
-                    depth: usize_field(m, "depth", "params.mtp")?,
-                    is_moe: bool_field(m, "is_moe", "params.mtp")?,
-                    shortcut_moe: bool_field(m, "shortcut_moe", "params.mtp")?,
-                    target_activation_layers: expect_string(
-                        m,
-                        "target_activation_layers",
-                        "params.mtp",
-                        "-1",
-                    )?,
-                    norm_strategy: expect_string(m, "norm_strategy", "params.mtp", "megatron")?,
-                    dsa: parse_dsa(field(m, "dsa", "params.mtp")?, "params.mtp.dsa")?,
-                })
-            }
-        };
+        let moe = parse_moe(o)?;
+        let gdp = parse_gdp(o)?;
+        let residual = parse_residual(o)?;
+        let quantization = parse_quantization(o)?;
+        let vision = parse_vision(o)?;
+        let mtp = parse_mtp(o)?;
         Ok(Self {
             dim,
             hidden_dim,
