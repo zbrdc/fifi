@@ -145,7 +145,7 @@ pub(crate) fn rank_hot_experts_per_layer(
                 "static profile: layer {layer} slots {cap} exceed {experts} experts"
             ));
         }
-        let mut ids: Vec<u16> = (0..experts as u16).collect();
+        let mut ids: Vec<u16> = (0..experts).map(|id| id as u16).collect();
         ids.sort_by(|&a, &b| row[b as usize].cmp(&row[a as usize]).then(a.cmp(&b)));
         ids.truncate(cap);
         ids.sort_unstable();
@@ -578,7 +578,9 @@ impl ExpertPolicy {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExpertPolicy, PolicyMode, StaticProfile, Swap, TieredConfig};
+    use super::{
+        ExpertPolicy, PolicyMode, StaticProfile, Swap, TieredConfig, rank_hot_experts_per_layer,
+    };
     use std::collections::{HashMap, VecDeque};
 
     /// The tiny deterministic LCG of the offline tests (rule 5): fixed seeds, no
@@ -979,5 +981,15 @@ mod tests {
         policy.observe(&[vec![7u16], Vec::new()]);
         policy.boundary();
         assert_eq!(policy.advise(0, 7), None);
+    }
+
+    #[test]
+    fn rank_hot_experts_per_layer_supports_65536_u16_experts() {
+        let experts = usize::from(u16::MAX) + 1;
+        let mut row = vec![0u64; experts];
+        row[0] = 5;
+        row[usize::from(u16::MAX)] = 10;
+        let held = rank_hot_experts_per_layer(1, experts, &[2], &[row]).unwrap();
+        assert_eq!(held, vec![vec![0u16, u16::MAX]]);
     }
 }
