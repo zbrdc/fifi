@@ -202,13 +202,56 @@ pub fn inspect(model_path: &Path, tokenizer_dir: &Path) -> Result<ModelInspectio
     } else {
         (model_path.to_path_buf(), model_path.to_path_buf())
     };
+    let found = collect_model_files(from_file, &model_dir, &weights_path)?;
+    let files: Vec<FileFact> = found.iter().map(|(_, fact)| fact.clone()).collect();
+    let summary = classify_model_files(from_file, &found);
+
+    // A lone weights file is read for what its header says: a `config.json` beside it may belong
+    // to another model in the directory.
+    let config_path = model_dir.join("config.json");
+    let has_config_json = !from_file && config_path.is_file();
+    let config_model_types = if has_config_json {
+        read_model_types(&config_path).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let (tokenizer_present, tokenizer_missing) = partition_tokenizer_files(tokenizer_dir);
+
+    Ok(ModelInspection {
+        model_dir,
+        weights_path,
+        files,
+        gguf_files: summary.gguf_files,
+        gguf_errors: summary.gguf_errors,
+        safetensors_files: summary.safetensors_files,
+        safetensors_bytes: summary.safetensors_bytes,
+        has_config_json,
+        config_model_types,
+        tokenizer_present,
+        tokenizer_missing,
+    })
+}
+
+struct ModelFileSummary {
+    gguf_files: Vec<GgufFact>,
+    gguf_errors: Vec<String>,
+    safetensors_files: usize,
+    safetensors_bytes: u64,
+}
+
+fn collect_model_files(
+    from_file: bool,
+    model_dir: &Path,
+    weights_path: &Path,
+) -> Result<Vec<(PathBuf, FileFact)>, EngError> {
     let mut names: Vec<PathBuf> = Vec::new();
     if from_file {
         // The file, or every shard of its split set that is present.
-        match crate::weights::shard_name_of(&weights_path) {
+        match crate::weights::shard_name_of(weights_path) {
             Some(name) => {
                 for number in 1..=name.count {
-                    let shard = name.sibling(&weights_path, number);
+                    let shard = name.sibling(weights_path, number);
                     if !shard.is_file() {
                         return Err(checkpoint(format!(
                             "shard {number} of {} of the split GGUF set {} is missing",
@@ -218,10 +261,10 @@ pub fn inspect(model_path: &Path, tokenizer_dir: &Path) -> Result<ModelInspectio
                     names.push(shard);
                 }
             }
-            None => names.push(weights_path.clone()),
+            None => names.push(weights_path.to_path_buf()),
         }
     } else {
-        let entries = std::fs::read_dir(&model_dir)
+        let entries = std::fs::read_dir(model_dir)
             .map_err(|error| checkpoint(format!("cannot list {}: {error}", model_dir.display())))?;
         for entry in entries {
             let entry = entry.map_err(|error| {
@@ -262,13 +305,15 @@ pub fn inspect(model_path: &Path, tokenizer_dir: &Path) -> Result<ModelInspectio
         }
     }
     found.sort_by(|a, b| a.1.name.cmp(&b.1.name));
-    let files: Vec<FileFact> = found.iter().map(|(_, fact)| fact.clone()).collect();
+    Ok(found)
+}
 
+fn classify_model_files(from_file: bool, found: &[(PathBuf, FileFact)]) -> ModelFileSummary {
     let mut gguf_files = Vec::new();
     let mut gguf_errors = Vec::new();
     let mut safetensors_files = 0usize;
     let mut safetensors_bytes = 0u64;
-    for (path, file) in &found {
+    for (path, file) in found {
         // A file asked for by path is a GGUF whatever its name (an Ollama blob has none).
         if from_file || file.name.ends_with(".gguf") || file.name.ends_with(".gguf_file") {
             match gguf_fact(path, file.bytes) {
@@ -285,40 +330,25 @@ pub fn inspect(model_path: &Path, tokenizer_dir: &Path) -> Result<ModelInspectio
             safetensors_bytes += file.bytes;
         }
     }
-
-    // A lone weights file is read for what its header says: a `config.json` beside it may belong
-    // to another model in the directory.
-    let config_path = model_dir.join("config.json");
-    let has_config_json = !from_file && config_path.is_file();
-    let config_model_types = if has_config_json {
-        read_model_types(&config_path).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    let mut tokenizer_present = Vec::new();
-    let mut tokenizer_missing = Vec::new();
-    for name in TOKENIZER_FILES {
-        if tokenizer_dir.join(name).is_file() {
-            tokenizer_present.push(name.to_string());
-        } else {
-            tokenizer_missing.push(name.to_string());
-        }
-    }
-
-    Ok(ModelInspection {
-        model_dir,
-        weights_path,
-        files,
+    ModelFileSummary {
         gguf_files,
         gguf_errors,
         safetensors_files,
         safetensors_bytes,
-        has_config_json,
-        config_model_types,
-        tokenizer_present,
-        tokenizer_missing,
-    })
+    }
+}
+
+fn partition_tokenizer_files(tokenizer_dir: &Path) -> (Vec<String>, Vec<String>) {
+    let mut present = Vec::new();
+    let mut missing = Vec::new();
+    for name in TOKENIZER_FILES {
+        if tokenizer_dir.join(name).is_file() {
+            present.push(name.to_string());
+        } else {
+            missing.push(name.to_string());
+        }
+    }
+    (present, missing)
 }
 
 /// Returns whether the GGUF at `path` declares an Inkling architecture. An
