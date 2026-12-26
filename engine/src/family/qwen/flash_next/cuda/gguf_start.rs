@@ -242,8 +242,11 @@ fn make(
             "Flash-Next CUDA: the sampler vocabulary must be above 0".to_string(),
         ));
     }
+    let card = GgufCardDevice::new(step, owner);
+    let share_disk = prefix_reuse && super::resume::on();
+    let park = card.open_mixed_park(&weights_hex, &text_identity, kv_cache.as_ref(), share_disk)?;
     let driver = TokenDriver::new(
-        GgufCardDevice::new(step, owner),
+        card,
         feeds,
         driver_shape(&shape, layers, positions, rules.sampler_vocab),
     )?;
@@ -268,7 +271,7 @@ fn make(
         shape,
         prefix_limits,
         disk,
-        None,
+        park,
         ledger,
     )?;
     eprintln!(

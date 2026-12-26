@@ -923,6 +923,15 @@ impl<'a> FlashStep<'a> {
         Ok(out)
     }
 
+    pub(super) fn park_parts(&self) -> (&CudaContext, &DeviceStream, &DeviceArena, &StatePlan) {
+        (&self.ctx, &self.stream, &self.state, &self.state_plan)
+    }
+
+    pub(super) fn clear_after_restore(&mut self) {
+        self.prefill_window.set(false);
+        self.poisoned.set(false);
+    }
+
     // ------------------------------------------------------------------ weights
 
     /// An F32 tensor uploaded as such (a vector widened at load).

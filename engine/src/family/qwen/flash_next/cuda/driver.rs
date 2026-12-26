@@ -249,6 +249,28 @@ pub(crate) trait StateIo {
             "this device does not support full state snapshots".to_string(),
         ))
     }
+    /// Saves a Honeycomb mixed-visit anchor directly from device state.
+    #[cfg(feature = "native-cuda")]
+    fn save_mixed_park_anchor(
+        &self,
+        _park: &mut crate::family::session_park::SessionParkStore,
+        _key: &[u32],
+        _kind: crate::family::session_park::AnchorKind,
+        _tail: &[u8],
+        _cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    /// Restores a Honeycomb mixed-visit anchor directly into device state.
+    #[cfg(feature = "native-cuda")]
+    fn restore_mixed_park_anchor(
+        &mut self,
+        _park: &mut crate::family::session_park::SessionParkStore,
+        _prompt: &[u32],
+        _limit: usize,
+    ) -> Result<Option<(usize, Vec<u8>)>> {
+        Ok(None)
+    }
 }
 
 pub(super) fn driver_resume_host_bytes<D: StateIo, F: TokenFeeds>(device: &D, feeds: &F) -> u64 {
@@ -1437,6 +1459,60 @@ where
 
     fn snapshot_bytes(&self, fed: usize) -> Result<usize> {
         self.shape.bytes(fed)
+    }
+
+    fn save_mixed_semantic_anchor(
+        &mut self,
+        park: &mut crate::family::session_park::SessionParkStore,
+        key: &[u32],
+        kind: crate::family::session_park::AnchorKind,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool> {
+        // PooledStepHost::save_semantic_anchor validates stepper.fed() + 1 == key.len();
+        // self.driver.pos is not updated by swap_part.
+        let tail = match self.driver.feeds.ple_state() {
+            Some((history, ring)) => {
+                crate::family::step::snapshot::pack_host_ple_tail(history, ring)?
+            }
+            None => Vec::new(),
+        };
+        self.driver
+            .device
+            .save_mixed_park_anchor(park, key, kind, &tail, cancel)
+    }
+
+    fn restore_mixed_semantic_anchor(
+        &mut self,
+        park: &mut crate::family::session_park::SessionParkStore,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<usize> {
+        let Some((restored_len, tail)) = self
+            .driver
+            .device
+            .restore_mixed_park_anchor(park, prompt, limit)?
+        else {
+            return Ok(0);
+        };
+        let fed = restored_len
+            .checked_sub(1)
+            .ok_or_else(|| EngError::Checkpoint("restored park anchor length is 0".into()))?;
+        if let Some((_, ring)) = self.driver.feeds.ple_state() {
+            let len = ring.len();
+            let (history, ring) = crate::family::step::snapshot::unpack_host_ple_tail(&tail, len)?;
+            self.driver.feeds.ple_resume(&history, &ring)?;
+        } else if !tail.is_empty() {
+            return Err(EngError::Checkpoint(format!(
+                "unexpected {} host PLE tail bytes for feed without PLE state",
+                tail.len()
+            )));
+        }
+        self.pending_health.set(false);
+        self.slot_tags.get_mut().clear();
+        self.driver.pos = fed;
+        self.driver.generation += 1;
+        self.driver.poisoned = false;
+        Ok(restored_len)
     }
 
     fn batched(&self) -> bool {

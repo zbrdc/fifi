@@ -12,6 +12,11 @@ use crate::EngError;
 use crate::family::{
     AttentionKind,
     graph_state::book::StateBook,
+    kv_disk::KvCacheSettings,
+    session_park::{
+        AnchorKind, AttentionVisitKind, DeviceRingPlaneLayout, DeviceRingVisit, RecurrentKind,
+        SessionParkMode, SessionParkStore,
+    },
     step::{
         layout::StepStateLayout,
         snapshot::{SnapshotShape, StateSnapshot},
@@ -25,9 +30,13 @@ use crate::family::{
 };
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 use crate::kernels::cuda::{
-    ArenaPlan, ArenaTensor, DeviceArena, DeviceRange, DeviceStream, plan_arena,
+    ArenaPlan, ArenaTensor, CudaContext, DeviceArena, DeviceRange, DeviceStream, plan_arena,
     resident::step_params::POS_MAX,
 };
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+use crate::tokenizer::TokenizerIdentity;
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+use std::sync::atomic::AtomicBool;
 
 /// The words block: one 256-byte aligned slot per persistent control word.
 pub(crate) const WORDS_BYTES: usize = Word::PrefillStatus.offset() + STATE_ALIGN;
@@ -794,6 +803,350 @@ impl ArenaStatePlan {
         self.write_slot(arena, stream, ArenaStateSlot::Words, &[0u8; WORDS_BYTES])?;
         Ok((fed, tail))
     }
+
+    /// Builds direct `Global` two-plane [`DeviceRingVisit`] descriptors over `arena` for every
+    /// `Qsa` layer so Honeycomb can transfer K/V blocks directly from GPU memory.
+    pub(crate) fn mixed_ring_visits<'a>(
+        &self,
+        arena: &'a DeviceArena,
+    ) -> Result<Vec<DeviceRingVisit<'a>>, EngError> {
+        let mut visits = Vec::new();
+        let mut attn_idx = 0usize;
+        for (layer, kind) in self.layers.iter().enumerate() {
+            if *kind != AttentionKind::Qsa {
+                continue;
+            }
+            let visit = &self.layout.attention()[attn_idx];
+            attn_idx += 1;
+            let row_bytes = visit.k_payload_bytes_per_row;
+            if row_bytes == 0 || row_bytes != visit.v_payload_bytes_per_row {
+                return Err(refuse(format!(
+                    "QSA layer {layer} requires equal non-zero K/V row bytes for Honeycomb rings"
+                )));
+            }
+            let k = self.tensor_range(arena, ArenaStateSlot::QsaK(layer))?;
+            let v = self.tensor_range(arena, ArenaStateSlot::QsaV(layer))?;
+            visits.push(DeviceRingVisit {
+                kind: AttentionVisitKind::Global,
+                buf: arena.buffer(),
+                k_base: k.offset(),
+                v_base: v.offset(),
+                capacity: self.positions(),
+                layout: DeviceRingPlaneLayout::Contiguous { row_bytes },
+            });
+        }
+        Ok(visits)
+    }
+
+    /// Opens a Honeycomb [`SessionParkStore`] backed directly by this plan's QSA K/V rings.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_honeycomb_park(
+        &self,
+        ctx: &CudaContext,
+        arena: &DeviceArena,
+        family: &'static str,
+        context_label: &str,
+        weights_hex: &str,
+        text_identity: &TokenizerIdentity,
+        numeric_path: &str,
+        default_mode: SessionParkMode,
+        kv_cache: Option<&KvCacheSettings>,
+        share_with_kv_disk: bool,
+    ) -> Result<Option<SessionParkStore>, EngError> {
+        let rings = self.mixed_ring_visits(arena)?;
+        let Some(first) = self.layout.attention().first() else {
+            return Ok(None);
+        };
+        if self
+            .layout
+            .attention()
+            .iter()
+            .skip(1)
+            .any(|v| v.k_format != first.k_format)
+        {
+            return Err(refuse(
+                "QSA layers must share one K format for Honeycomb parking".into(),
+            ));
+        }
+        let idx_tag = match self.qsa_index_format() {
+            QsaIndexFormat::F32 => "f32",
+            QsaIndexFormat::Int8G32 => "i8g32",
+        };
+        let kv_tag = format!("{:?}_idx_{idx_tag}", first.k_format);
+        let eff_path = format!("{numeric_path}:kv={kv_tag}");
+        SessionParkStore::open_mixed_for_rings(
+            ctx,
+            family,
+            context_label,
+            weights_hex,
+            text_identity,
+            &eff_path,
+            &rings,
+            RecurrentKind::DeltaNet,
+            &kv_tag,
+            default_mode,
+            kv_cache,
+            share_with_kv_disk,
+            None,
+        )
+    }
+
+    fn park_fixed_slots(&self) -> Vec<ArenaStateSlot> {
+        let mut slots = Vec::new();
+        for (layer, kind) in self.layers.iter().enumerate() {
+            if *kind == AttentionKind::DeltaNet {
+                slots.push(ArenaStateSlot::DeltaConv(layer));
+                slots.push(ArenaStateSlot::DeltaRec(layer));
+            }
+        }
+        for (layer, kind) in self.layers.iter().enumerate() {
+            if *kind == AttentionKind::Qsa {
+                slots.push(ArenaStateSlot::QsaRawRing(layer));
+            }
+        }
+        if self.layout.extra_fixed().bytes > 0 {
+            slots.push(ArenaStateSlot::PleRing);
+        }
+        slots
+    }
+
+    fn park_fixed_bytes(&self) -> Result<usize, EngError> {
+        self.park_fixed_slots()
+            .into_iter()
+            .try_fold(0usize, |total, slot| {
+                let (_, bytes) = self
+                    .placement(slot)
+                    .ok_or_else(|| refuse(format!("missing park fixed slot {slot:?}")))?;
+                total.checked_add(bytes).ok_or_else(overflow)
+            })
+    }
+
+    fn park_index_ranges<'a>(
+        &self,
+        arena: &'a DeviceArena,
+        fed: usize,
+    ) -> Result<(usize, Vec<(DeviceRange<'a>, usize)>), EngError> {
+        let mut total = 0usize;
+        let mut out = Vec::new();
+        let mut attn_idx = 0usize;
+        for (layer, kind) in self.layers.iter().enumerate() {
+            if *kind != AttentionKind::Qsa {
+                continue;
+            }
+            let visit = &self.layout.attention()[attn_idx];
+            attn_idx += 1;
+            let bytes = visit
+                .indexer
+                .ok_or_else(|| refuse("missing QSA indexer".into()))?
+                .index_key_bytes(fed)?;
+            total = total.checked_add(bytes).ok_or_else(overflow)?;
+            if bytes > 0 {
+                out.push((
+                    self.tensor_range(arena, ArenaStateSlot::QsaIndexKeys(layer))?,
+                    bytes,
+                ));
+            }
+        }
+        Ok((total, out))
+    }
+
+    /// Exports fixed recurrent slots, pooled QSA index keys, and host `tail` into an opaque blob.
+    fn export_park_aux_blob(
+        &self,
+        arena: &DeviceArena,
+        stream: &DeviceStream,
+        fed: usize,
+        tail: &[u8],
+    ) -> Result<Vec<u8>, EngError> {
+        let fixed_len = self.park_fixed_bytes()?;
+        let (idx_len, idx_ranges) = self.park_index_ranges(arena, fed)?;
+        let total = PARK_AUX_HEADER_BYTES
+            .checked_add(fixed_len)
+            .and_then(|t| t.checked_add(idx_len))
+            .and_then(|t| t.checked_add(tail.len()))
+            .ok_or_else(overflow)?;
+        let mut out = vec![0u8; total];
+        out[..PARK_AUX_HEADER_BYTES].copy_from_slice(&park_aux_blob_header(
+            fed,
+            fixed_len,
+            idx_len,
+            tail.len(),
+        ));
+        let mut cur = PARK_AUX_HEADER_BYTES;
+        for slot in self.park_fixed_slots() {
+            let r = self.tensor_range(arena, slot)?;
+            r.buffer()
+                .read_at(stream, r.offset(), &mut out[cur..cur + r.bytes()])?;
+            cur += r.bytes();
+        }
+        for (r, bytes) in idx_ranges {
+            r.buffer()
+                .read_at(stream, r.offset(), &mut out[cur..cur + bytes])?;
+            cur += bytes;
+        }
+        out[cur..cur + tail.len()].copy_from_slice(tail);
+        debug_assert_eq!(cur + tail.len(), total);
+        Ok(out)
+    }
+
+    fn import_park_aux_blob(
+        &self,
+        arena: &DeviceArena,
+        stream: &DeviceStream,
+        fed: usize,
+        blob: &[u8],
+    ) -> Result<Vec<u8>, EngError> {
+        let fixed_len = self.park_fixed_bytes()?;
+        let (idx_len, idx_ranges) = self.park_index_ranges(arena, fed)?;
+        let ParkAuxSections { fixed, idx, tail } =
+            unpack_park_aux_blob(blob, fed, fixed_len, idx_len)?;
+        let mut cur = 0usize;
+        for slot in self.park_fixed_slots() {
+            let r = self.tensor_range(arena, slot)?;
+            r.buffer()
+                .write_at(stream, r.offset(), &fixed[cur..cur + r.bytes()])?;
+            cur += r.bytes();
+        }
+        debug_assert_eq!(cur, fixed_len);
+        let mut icur = 0usize;
+        for (r, bytes) in idx_ranges {
+            r.buffer()
+                .write_at(stream, r.offset(), &idx[icur..icur + bytes])?;
+            icur += bytes;
+        }
+        debug_assert_eq!(icur, idx_len);
+        self.write_slot(arena, stream, ArenaStateSlot::Words, &[0u8; WORDS_BYTES])?;
+        Ok(tail.to_vec())
+    }
+
+    /// Saves a GPU-resident Honeycomb anchor directly from `arena` without host K/V copies.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn save_mixed_park_anchor(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        arena: &DeviceArena,
+        park: &mut SessionParkStore,
+        key: &[u32],
+        kind: AnchorKind,
+        tail: &[u8],
+        cancel: &AtomicBool,
+    ) -> Result<bool, EngError> {
+        if !park.accepts_anchor_kind(kind)
+            || key.len() < 2
+            || cancel.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(false);
+        }
+        let fed = key.len() - 1;
+        if fed > self.positions() {
+            return Err(refuse(format!(
+                "park anchor fed {fed} exceeds capacity {}",
+                self.positions()
+            )));
+        }
+        let aux = self.export_park_aux_blob(arena, stream, fed, tail)?;
+        let rings = self.mixed_ring_visits(arena)?;
+        park.save_mixed_device_anchor(ctx, stream, &rings, key, kind, aux, cancel)
+    }
+
+    /// Restores the longest matching Honeycomb anchor into `arena`, returning `(key_len, tail)`.
+    pub(crate) fn restore_mixed_park_anchor(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        arena: &DeviceArena,
+        park: &mut SessionParkStore,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<Option<(usize, Vec<u8>)>, EngError> {
+        let rings = self.mixed_ring_visits(arena)?;
+        let Some((restored_len, aux)) =
+            park.restore_mixed_device_anchor(ctx, stream, &rings, prompt, limit)?
+        else {
+            return Ok(None);
+        };
+        let fed = restored_len
+            .checked_sub(1)
+            .ok_or_else(|| refuse("restored park anchor length is 0".into()))?;
+        let tail = self.import_park_aux_blob(arena, stream, fed, &aux)?;
+        Ok(Some((restored_len, tail)))
+    }
+}
+
+const PARK_AUX_MAGIC: &[u8; 4] = b"ARNP";
+const PARK_AUX_HEADER_BYTES: usize = 36;
+
+#[cfg_attr(
+    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+    allow(dead_code)
+)]
+pub(crate) fn park_aux_blob_header(
+    fed: usize,
+    fixed_len: usize,
+    idx_len: usize,
+    tail_len: usize,
+) -> [u8; PARK_AUX_HEADER_BYTES] {
+    let mut h = [0u8; PARK_AUX_HEADER_BYTES];
+    h[..4].copy_from_slice(PARK_AUX_MAGIC);
+    h[4..12].copy_from_slice(&(fed as u64).to_le_bytes());
+    h[12..20].copy_from_slice(&(fixed_len as u64).to_le_bytes());
+    h[20..28].copy_from_slice(&(idx_len as u64).to_le_bytes());
+    h[28..36].copy_from_slice(&(tail_len as u64).to_le_bytes());
+    h
+}
+
+#[cfg_attr(
+    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+    allow(dead_code)
+)]
+pub(crate) struct ParkAuxSections<'a> {
+    pub(crate) fixed: &'a [u8],
+    pub(crate) idx: &'a [u8],
+    pub(crate) tail: &'a [u8],
+}
+
+#[cfg_attr(
+    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+    allow(dead_code)
+)]
+pub(crate) fn unpack_park_aux_blob(
+    blob: &[u8],
+    expected_fed: usize,
+    expected_fixed: usize,
+    expected_idx: usize,
+) -> Result<ParkAuxSections<'_>, EngError> {
+    if blob.len() < PARK_AUX_HEADER_BYTES || &blob[..4] != PARK_AUX_MAGIC {
+        return Err(refuse("invalid park aux blob header".into()));
+    }
+    let rd = |at: usize| u64::from_le_bytes(blob[at..at + 8].try_into().expect("8 bytes"));
+    let (fed, fixed_len, idx_len, tail_len) = (rd(4), rd(12), rd(20), rd(28));
+    if fed != expected_fed as u64
+        || fixed_len != expected_fixed as u64
+        || idx_len != expected_idx as u64
+    {
+        return Err(refuse("park aux blob dimensions do not match state".into()));
+    }
+    let tail_usize = usize::try_from(tail_len).map_err(|_| overflow())?;
+    let total = PARK_AUX_HEADER_BYTES
+        .checked_add(expected_fixed)
+        .and_then(|t| t.checked_add(expected_idx))
+        .and_then(|t| t.checked_add(tail_usize))
+        .ok_or_else(overflow)?;
+    if blob.len() != total {
+        return Err(refuse(format!(
+            "park aux blob length {} != expected {total}",
+            blob.len()
+        )));
+    }
+    let s0 = PARK_AUX_HEADER_BYTES;
+    let s1 = s0 + expected_fixed;
+    let s2 = s1 + expected_idx;
+    Ok(ParkAuxSections {
+        fixed: &blob[s0..s1],
+        idx: &blob[s1..s2],
+        tail: &blob[s2..total],
+    })
 }
 
 fn coalesce_zero_ranges(
@@ -945,5 +1298,27 @@ mod zero_range_tests {
         );
         assert!(coalesce_zero_ranges([(usize::MAX - 4, 16)]).is_err());
         assert!(coalesce_zero_ranges([(usize::MAX, 1)]).is_err());
+    }
+
+    #[test]
+    fn park_aux_blob_round_trips_and_rejects_bad_header_or_lengths() {
+        let mut blob = park_aux_blob_header(129, 4, 3, 2).to_vec();
+        blob.extend_from_slice(&[1, 2, 3, 4, 10, 11, 12, 99, 100]);
+        let ParkAuxSections { fixed, idx, tail } =
+            unpack_park_aux_blob(&blob, 129, 4, 3).expect("valid");
+        assert_eq!(fixed, &[1, 2, 3, 4]);
+        assert_eq!(idx, &[10, 11, 12]);
+        assert_eq!(tail, &[99, 100]);
+
+        assert!(unpack_park_aux_blob(&blob[..10], 129, 4, 3).is_err());
+        let mut bad_magic = blob.clone();
+        bad_magic[0] = b'X';
+        assert!(unpack_park_aux_blob(&bad_magic, 129, 4, 3).is_err());
+        assert!(unpack_park_aux_blob(&blob, 130, 4, 3).is_err());
+        assert!(unpack_park_aux_blob(&blob, 129, 5, 3).is_err());
+        assert!(unpack_park_aux_blob(&blob, 129, 4, 2).is_err());
+        let mut extra = blob.clone();
+        extra.push(0);
+        assert!(unpack_park_aux_blob(&extra, 129, 4, 3).is_err());
     }
 }

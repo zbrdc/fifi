@@ -7720,6 +7720,10 @@ impl SessionParkStore {
         self.config.semantic_anchors
     }
 
+    pub(crate) fn accepts_anchor_kind(&self, kind: AnchorKind) -> bool {
+        self.config.accepts_anchor_kind(kind)
+    }
+
     /// True for a store that exists only to demote idle KV under admission pressure.
     pub(crate) fn pressure_demote_armed(&self) -> bool {
         self.config.pressure_demote

@@ -70,6 +70,29 @@ impl<'a> GgufCardDevice<'a> {
             window_draw: None,
         }
     }
+
+    /// Opens the optional Honeycomb store for this device (`SessionParkMode::Off` default).
+    pub(super) fn open_mixed_park(
+        &self,
+        weights_hex: &str,
+        text_identity: &crate::tokenizer::TokenizerIdentity,
+        kv_cache: Option<&crate::family::kv_disk::KvCacheSettings>,
+        share_with_kv_disk: bool,
+    ) -> Result<Option<crate::family::session_park::SessionParkStore>, EngError> {
+        let (ctx, _stream, arena, plan) = self.step.step().park_parts();
+        plan.open_honeycomb_park(
+            ctx,
+            arena,
+            "flash_next",
+            "flash-next gguf cuda",
+            weights_hex,
+            text_identity,
+            "flash-next-cuda-qsa",
+            crate::family::session_park::SessionParkMode::Off,
+            kv_cache,
+            share_with_kv_disk,
+        )
+    }
 }
 
 impl StartSink for GgufCardDevice<'_> {
@@ -473,6 +496,33 @@ impl StateIo for GgufCardDevice<'_> {
         self.step
             .step_mut()
             .import_snapshot_with_tail(snap, tail_bytes)
+    }
+
+    fn save_mixed_park_anchor(
+        &self,
+        park: &mut crate::family::session_park::SessionParkStore,
+        key: &[u32],
+        kind: crate::family::session_park::AnchorKind,
+        tail: &[u8],
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool, EngError> {
+        let (ctx, stream, arena, plan) = self.step.step().park_parts();
+        plan.save_mixed_park_anchor(ctx, stream, arena, park, key, kind, tail, cancel)
+    }
+
+    fn restore_mixed_park_anchor(
+        &mut self,
+        park: &mut crate::family::session_park::SessionParkStore,
+        prompt: &[u32],
+        limit: usize,
+    ) -> Result<Option<(usize, Vec<u8>)>, EngError> {
+        let step = self.step.step_mut();
+        let (ctx, stream, arena, plan) = step.park_parts();
+        let out = plan.restore_mixed_park_anchor(ctx, stream, arena, park, prompt, limit)?;
+        if out.is_some() {
+            step.clear_after_restore();
+        }
+        Ok(out)
     }
 }
 
