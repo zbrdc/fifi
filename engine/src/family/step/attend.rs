@@ -689,12 +689,8 @@ impl<'a, D: Device> Attend<'a, D> {
     }
 }
 
-/// Environment variable controlling Walsh-Hadamard KV rotation (`KvTransformMeta`) on shared
-/// [`LoopStep`]. It is opt-in everywhere: no receipt qualifies `FWHT_Q8_D256` for automatic
-/// promotion, so an unset variable or `auto` selects `NONE`, and an explicit value is admitted
-/// only against the geometry, mode and fused-arithmetic guards below. `0`/`none`/`off`/`false`
-/// roll back explicitly.
-pub(crate) const KV_HADAMARD_VAR: &str = "FIFI_KV_HADAMARD";
+/// Re-export of the single authoritative [`crate::family::kv_format::KV_HADAMARD_VAR`] definition.
+pub(crate) use crate::family::kv_format::KV_HADAMARD_VAR;
 
 /// Capability predicate governing automatic `FWHT_Q8_D256` enablement on shared [`LoopStep`]
 /// when [`KV_HADAMARD_VAR`] is unset or `auto`. Requires discrete Ampere+ CUDA hardware, active

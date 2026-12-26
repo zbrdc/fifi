@@ -1675,27 +1675,27 @@ fn hadamard_inkling_switch_and_admission_fail_closed() {
     use crate::family::kv_format::KvTransformMeta;
 
     assert_eq!(
-        KvTransformMeta::parse_for_geometry(KV_HADAMARD_ENV, None, HEAD_DIM as u64, false).unwrap(),
+        KvTransformMeta::parse_for_geometry(KV_HADAMARD_VAR, None, HEAD_DIM as u64, false).unwrap(),
         KvTransformMeta::NONE
     );
     assert_eq!(
-        KvTransformMeta::parse_for_geometry(KV_HADAMARD_ENV, Some("0"), HEAD_DIM as u64, false)
+        KvTransformMeta::parse_for_geometry(KV_HADAMARD_VAR, Some("0"), HEAD_DIM as u64, false)
             .unwrap(),
         KvTransformMeta::NONE
     );
     assert_eq!(
-        KvTransformMeta::parse_for_geometry(KV_HADAMARD_ENV, Some("none"), HEAD_DIM as u64, false)
+        KvTransformMeta::parse_for_geometry(KV_HADAMARD_VAR, Some("none"), HEAD_DIM as u64, false)
             .unwrap(),
         KvTransformMeta::NONE
     );
     assert_eq!(
-        KvTransformMeta::parse_for_geometry(KV_HADAMARD_ENV, Some("1"), HEAD_DIM as u64, false)
+        KvTransformMeta::parse_for_geometry(KV_HADAMARD_VAR, Some("1"), HEAD_DIM as u64, false)
             .unwrap(),
         KvTransformMeta::FWHT_Q8_D128
     );
     assert_eq!(
         KvTransformMeta::parse_for_geometry(
-            KV_HADAMARD_ENV,
+            KV_HADAMARD_VAR,
             Some("q8_dh128"),
             HEAD_DIM as u64,
             false
@@ -1705,7 +1705,7 @@ fn hadamard_inkling_switch_and_admission_fail_closed() {
     );
     assert!(
         KvTransformMeta::parse_for_geometry(
-            KV_HADAMARD_ENV,
+            KV_HADAMARD_VAR,
             Some("q8_dh256"),
             HEAD_DIM as u64,
             false
@@ -1714,7 +1714,7 @@ fn hadamard_inkling_switch_and_admission_fail_closed() {
     );
     assert!(
         KvTransformMeta::parse_for_geometry(
-            KV_HADAMARD_ENV,
+            KV_HADAMARD_VAR,
             Some("q4_sym_dh256"),
             HEAD_DIM as u64,
             false
@@ -1722,7 +1722,7 @@ fn hadamard_inkling_switch_and_admission_fail_closed() {
         .is_err()
     );
     assert!(
-        KvTransformMeta::parse_for_geometry(KV_HADAMARD_ENV, Some("bogus"), HEAD_DIM as u64, false)
+        KvTransformMeta::parse_for_geometry(KV_HADAMARD_VAR, Some("bogus"), HEAD_DIM as u64, false)
             .is_err()
     );
 

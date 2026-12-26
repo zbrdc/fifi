@@ -16,14 +16,14 @@ use crate::{
         Attention, LayerVisit, TextSpec, gguf_weights::GgufTextWeights,
         resident_history::upload_rows,
     },
-    family::kv_format::KvTransformMeta,
+    family::kv_format::{KV_HADAMARD_VAR, KvTransformMeta},
     kernels::cuda::{
         CudaContext, DeviceBuffer, DeviceRange, DeviceStream, PinnedBuf,
         resident::{
             dense_gemv::{DenseDtype, DenseGemvCall, DenseGemvShape},
             relative_attention::{
-                HEAD_DIM, KV_HADAMARD_ENV, RelativeAttentionCall, RelativeAttentionShape,
-                RelativeKvFormat, admit_relative_kv_hadamard, decode_splits, inkling_kv_candidates,
+                HEAD_DIM, RelativeAttentionCall, RelativeAttentionShape, RelativeKvFormat,
+                admit_relative_kv_hadamard, decode_splits, inkling_kv_candidates,
                 split_scratch_bytes,
             },
             step_params::POS_MAX,
@@ -241,7 +241,7 @@ impl Plan {
         let projected_rows = (Switch::ChainAttentionOutput.on()).then_some(hidden);
         let local_enabled = (1..=4096).contains(&hidden) && Switch::ChainLocalDecode.on();
         let kv_transform =
-            KvTransformMeta::parse_env_for_head_dim(KV_HADAMARD_ENV, HEAD_DIM as u64, false)?;
+            KvTransformMeta::parse_env_for_head_dim(KV_HADAMARD_VAR, HEAD_DIM as u64, false)?;
         let progressive_policy = ProgressiveKvRuntimePolicy::from_env()?;
         let mut local_workspace = None::<(usize, usize)>;
         let mut visits = Vec::new();

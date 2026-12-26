@@ -14,7 +14,7 @@
 use crate::EngError;
 #[cfg(test)]
 use crate::family::kv_format::KvRowShape;
-use crate::family::kv_format::{KvFormat, KvTransformMeta};
+use crate::family::kv_format::{KV_HADAMARD_VAR, KvFormat, KvTransformMeta};
 use crate::kernels::cuda::context::{
     Claim, CudaContext, DeviceBuffer, DeviceRange, DeviceStream, require_apart, require_fit,
 };
@@ -766,7 +766,6 @@ impl RelativeAttentionTile {
 }
 
 pub(crate) const KV_DTYPE_ENV: &str = "FIFI_INKLING_CUDA_KV_DTYPE";
-pub(crate) const KV_HADAMARD_ENV: &str = "FIFI_KV_HADAMARD";
 
 #[cfg(test)]
 thread_local! {
@@ -817,7 +816,7 @@ pub(crate) fn admit_relative_kv_hadamard(
     let expected = KvTransformMeta::for_head_dim(HEAD_DIM as u64);
     if Some(tx) != expected || kv_format != RelativeKvFormat::Int8 {
         return Err(EngError::BadRequest(format!(
-            "{KV_HADAMARD_ENV}={} requires Int8 KV for head_dim={HEAD_DIM} (got {})",
+            "{KV_HADAMARD_VAR}={} requires Int8 KV for head_dim={HEAD_DIM} (got {})",
             tx.tag(),
             kv_format.name()
         )));
@@ -855,7 +854,7 @@ pub(crate) fn f32_copy_equiv_for_prefix(
     if prefix_copies == 0 {
         return Ok(0);
     }
-    let tx = KvTransformMeta::parse_env_for_head_dim("FIFI_KV_HADAMARD", head_dim, false)?;
+    let tx = KvTransformMeta::parse_env_for_head_dim(KV_HADAMARD_VAR, head_dim, false)?;
     Ok(inkling_kv_candidates(tx)?
         .iter()
         .map(|cand| prefix_copies.div_ceil(cand.f32_copy_divisor()))
