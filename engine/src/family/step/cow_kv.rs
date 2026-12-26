@@ -1867,7 +1867,7 @@ mod cuda {
             fed: usize,
         ) -> Result<StateSnapshot, EngError> {
             let shape = state.snapshot_shape();
-            let mut data = vec![0u8; shape.bytes(fed)?];
+            let mut data = crate::alloc_zeroed_bytes("cow_kv export_snapshot", shape.bytes(fed)?)?;
             let mut at = state.export_cuda_fixed_into(stream, &mut data)?;
             let pool = self.pool.borrow();
             for slot in 0..state.attention_slots() {

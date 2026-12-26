@@ -468,7 +468,7 @@ impl ArenaStatePlan {
         let (_, bytes) = self
             .placement(slot)
             .ok_or_else(|| refuse(format!("the state has no slot {slot:?}")))?;
-        let mut out = vec![0u8; bytes];
+        let mut out = crate::alloc_zeroed_bytes("arena_state read_slot", bytes)?;
         range.buffer().read_at(stream, range.offset(), &mut out)?;
         Ok(out)
     }
@@ -581,7 +581,7 @@ impl ArenaStatePlan {
         }
         let shape = self.snapshot_shape_with_tail(tail.len())?;
         let total = shape.bytes(fed)?;
-        let mut buf = vec![0u8; total];
+        let mut buf = crate::alloc_zeroed_bytes("arena_state export_snapshot", total)?;
         let mut cursor = 0usize;
 
         // 1. DeltaConv rings in layer order (`PartKind::Ring`).
@@ -965,7 +965,7 @@ impl ArenaStatePlan {
             .and_then(|t| t.checked_add(idx_len))
             .and_then(|t| t.checked_add(tail.len()))
             .ok_or_else(overflow)?;
-        let mut out = vec![0u8; total];
+        let mut out = crate::alloc_zeroed_bytes("arena_state export_park_aux_blob", total)?;
         out[..PARK_AUX_HEADER_BYTES].copy_from_slice(&park_aux_blob_header(
             fed,
             fixed_len,
