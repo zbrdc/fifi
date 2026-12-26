@@ -1905,148 +1905,122 @@ impl ReclaimDisposition {
     }
 }
 
-/// Single authoritative per-layer migration feasibility & mode selector shared by both
-/// pre-disruption plan admission ([`assess_migration_plan_feasibility`]) and live execution
-/// (`CompactedExpertStore::migrate_layer`).
 #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
-pub(crate) fn decide_layer_migration_mode(
+fn decide_full_restore_mode(
+    cand: LayerMigrationCandidate,
+    vmm_target_mapped: Option<(VmmInPlaceLayerGeometry, u64)>,
+    avail_vram_bytes: u64,
+    mut host_admit: impl FnMut(u64) -> bool,
+) -> Result<LayerMigrationMode, MigrationInfeasibility> {
+    if cand.already_full {
+        return Ok(LayerMigrationMode::Noop);
+    }
+    if let Some((vmm, full_mapped)) = vmm_target_mapped {
+        let delta_bytes = full_mapped.saturating_sub(vmm.current_mapped_bank_bytes);
+        // A non-identity full permutation with 0 evicted slots (`current_slots >= n_experts`)
+        // requires 1 external expert scratch buffer during cycle breaking; compacted restores
+        // (`current_slots < n_experts`) reuse an evicted in-bank slot with zero extra scratch.
+        let scratch_bytes = if vmm.current_slots >= cand.n_experts {
+            cand.expert_bytes
+        } else {
+            0
+        };
+        let delta_req = delta_bytes
+            .saturating_add(scratch_bytes)
+            .saturating_add(D2D_COMPACT_HEADROOM_BYTES);
+        if avail_vram_bytes >= delta_req {
+            return Ok(LayerMigrationMode::VmmInPlaceFull);
+        }
+        return Err(MigrationInfeasibility::InsufficientVramForRestore {
+            layer: cand.layer,
+            available_bytes: avail_vram_bytes,
+            full_required_bytes: delta_req,
+            delta_required_bytes: delta_req,
+        });
+    }
+    let full_bytes = cand.expert_bytes.saturating_mul(cand.n_experts as u64);
+    let fast_req = full_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
+    if avail_vram_bytes >= fast_req {
+        return Ok(LayerMigrationMode::FastD2dFull);
+    }
+    let delta_bytes = full_bytes.saturating_sub(cand.old_vram_bytes);
+    let delta_req = delta_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
+    if avail_vram_bytes < delta_req {
+        return Err(MigrationInfeasibility::InsufficientVramForRestore {
+            layer: cand.layer,
+            available_bytes: avail_vram_bytes,
+            full_required_bytes: fast_req,
+            delta_required_bytes: delta_req,
+        });
+    }
+    if !host_admit(full_bytes) {
+        return Err(MigrationInfeasibility::InsufficientHostRamForMigration {
+            layer: cand.layer,
+            required_bytes: full_bytes,
+        });
+    }
+    Ok(LayerMigrationMode::HostStagedFullRestore)
+}
+
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+fn decide_vmm_compact_mode(
+    cand: LayerMigrationCandidate,
+    vmm: VmmInPlaceLayerGeometry,
+    new_mapped: u64,
+    avail_vram_bytes: u64,
+) -> Result<LayerMigrationMode, MigrationInfeasibility> {
+    let slot_row_extra = if cand.already_full {
+        cand.slot_row_bytes
+    } else {
+        0
+    };
+    if cand.target_slots < vmm.current_slots {
+        // Non-destructive VMM in-place shrink: refuses before graph invalidation whenever
+        // evicted experts stay inside the same physical granules and free <= `slot_row_extra`.
+        let gross_freed = vmm.current_mapped_bank_bytes.saturating_sub(new_mapped);
+        if gross_freed <= slot_row_extra {
+            let net_i64 = (i128::from(gross_freed) - i128::from(slot_row_extra))
+                .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+            return Err(MigrationInfeasibility::InsufficientNetRecovery {
+                gross_freed_bytes: gross_freed,
+                staging_bytes: slot_row_extra,
+                net_recovery_bytes: net_i64,
+            });
+        }
+        if avail_vram_bytes < slot_row_extra {
+            return Err(MigrationInfeasibility::InsufficientVramForShrinkMetadata {
+                layer: cand.layer,
+                available_bytes: avail_vram_bytes,
+                required_bytes: slot_row_extra,
+            });
+        }
+        return Ok(LayerMigrationMode::VmmInPlaceCompact);
+    }
+    // Compacted in-place growth / resize: only map newly crossed physical granules.
+    let delta_bytes = new_mapped
+        .saturating_sub(vmm.current_mapped_bank_bytes)
+        .saturating_add(slot_row_extra);
+    if delta_bytes == 0 {
+        return Ok(LayerMigrationMode::VmmInPlaceCompact);
+    }
+    let req = delta_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
+    if avail_vram_bytes >= req {
+        return Ok(LayerMigrationMode::VmmInPlaceCompact);
+    }
+    Err(MigrationInfeasibility::InsufficientVramForGrowth {
+        layer: cand.layer,
+        available_bytes: avail_vram_bytes,
+        required_bytes: req,
+    })
+}
+
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+fn decide_conventional_compact_mode(
     cand: LayerMigrationCandidate,
     avail_vram_bytes: u64,
     low_vram_shrink: bool,
     mut host_admit: impl FnMut(u64) -> bool,
 ) -> Result<LayerMigrationMode, MigrationInfeasibility> {
-    if cand.target_slots < cand.top_k {
-        return Err(MigrationInfeasibility::InvalidTargetSlots {
-            layer: cand.layer,
-            kept: cand.target_slots,
-            top_k: cand.top_k,
-        });
-    }
-    if cand.target_slots > cand.n_experts {
-        return Err(MigrationInfeasibility::TargetSlotsExceedExperts {
-            layer: cand.layer,
-            kept: cand.target_slots,
-            n_experts: cand.n_experts,
-        });
-    }
-    if cand.active_readers > 0 {
-        return Err(MigrationInfeasibility::ActiveReaders {
-            layer: cand.layer,
-            readers: cand.active_readers,
-        });
-    }
-    // Fail closed on any invalid or overflowing VMM geometry before choosing any path: never fall
-    // through silently to conventional FastD2d* / HostStaged* when VMM backing is declared.
-    let vmm_target_mapped = match cand.vmm_in_place {
-        Some(vmm) => Some((
-            vmm,
-            vmm.validate_and_mapped_bytes(
-                cand.layer,
-                cand.n_experts,
-                cand.expert_bytes,
-                cand.target_slots,
-            )?,
-        )),
-        None => None,
-    };
-    if cand.target_slots == cand.n_experts {
-        if cand.already_full {
-            return Ok(LayerMigrationMode::Noop);
-        }
-        if let Some((vmm, full_mapped)) = vmm_target_mapped {
-            let delta_bytes = full_mapped.saturating_sub(vmm.current_mapped_bank_bytes);
-            // A non-identity full permutation with 0 evicted slots (`current_slots >= n_experts`)
-            // requires 1 external expert scratch buffer during cycle breaking; compacted restores
-            // (`current_slots < n_experts`) reuse an evicted in-bank slot with zero extra scratch.
-            let scratch_bytes = if vmm.current_slots >= cand.n_experts {
-                cand.expert_bytes
-            } else {
-                0
-            };
-            let delta_req = delta_bytes
-                .saturating_add(scratch_bytes)
-                .saturating_add(D2D_COMPACT_HEADROOM_BYTES);
-            if avail_vram_bytes >= delta_req {
-                return Ok(LayerMigrationMode::VmmInPlaceFull);
-            }
-            return Err(MigrationInfeasibility::InsufficientVramForRestore {
-                layer: cand.layer,
-                available_bytes: avail_vram_bytes,
-                full_required_bytes: delta_req,
-                delta_required_bytes: delta_req,
-            });
-        }
-        let full_bytes = cand.expert_bytes.saturating_mul(cand.n_experts as u64);
-        let fast_req = full_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
-        if avail_vram_bytes >= fast_req {
-            return Ok(LayerMigrationMode::FastD2dFull);
-        }
-        let delta_bytes = full_bytes.saturating_sub(cand.old_vram_bytes);
-        let delta_req = delta_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
-        if avail_vram_bytes < delta_req {
-            return Err(MigrationInfeasibility::InsufficientVramForRestore {
-                layer: cand.layer,
-                available_bytes: avail_vram_bytes,
-                full_required_bytes: fast_req,
-                delta_required_bytes: delta_req,
-            });
-        }
-        if !host_admit(full_bytes) {
-            return Err(MigrationInfeasibility::InsufficientHostRamForMigration {
-                layer: cand.layer,
-                required_bytes: full_bytes,
-            });
-        }
-        return Ok(LayerMigrationMode::HostStagedFullRestore);
-    }
-
-    if let Some((vmm, new_mapped)) = vmm_target_mapped {
-        let slot_row_extra = if cand.already_full {
-            cand.slot_row_bytes
-        } else {
-            0
-        };
-        if cand.target_slots < vmm.current_slots {
-            // Non-destructive VMM in-place shrink: refuses before graph invalidation whenever
-            // evicted experts stay inside the same physical granules and free <= `slot_row_extra`.
-            let gross_freed = vmm.current_mapped_bank_bytes.saturating_sub(new_mapped);
-            if gross_freed <= slot_row_extra {
-                let net_i64 = (i128::from(gross_freed) - i128::from(slot_row_extra))
-                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
-                    as i64;
-                return Err(MigrationInfeasibility::InsufficientNetRecovery {
-                    gross_freed_bytes: gross_freed,
-                    staging_bytes: slot_row_extra,
-                    net_recovery_bytes: net_i64,
-                });
-            }
-            if avail_vram_bytes < slot_row_extra {
-                return Err(MigrationInfeasibility::InsufficientVramForShrinkMetadata {
-                    layer: cand.layer,
-                    available_bytes: avail_vram_bytes,
-                    required_bytes: slot_row_extra,
-                });
-            }
-            return Ok(LayerMigrationMode::VmmInPlaceCompact);
-        }
-        // Compacted in-place growth / resize: only map newly crossed physical granules.
-        let delta_bytes = new_mapped
-            .saturating_sub(vmm.current_mapped_bank_bytes)
-            .saturating_add(slot_row_extra);
-        if delta_bytes == 0 {
-            return Ok(LayerMigrationMode::VmmInPlaceCompact);
-        }
-        let req = delta_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
-        if avail_vram_bytes >= req {
-            return Ok(LayerMigrationMode::VmmInPlaceCompact);
-        }
-        return Err(MigrationInfeasibility::InsufficientVramForGrowth {
-            layer: cand.layer,
-            available_bytes: avail_vram_bytes,
-            required_bytes: req,
-        });
-    }
-
     let new_bytes = cand.expert_bytes.saturating_mul(cand.target_slots as u64);
     let dest_bytes = cand.destination_vram_bytes();
     let fast_req = dest_bytes.saturating_add(D2D_COMPACT_HEADROOM_BYTES);
@@ -2083,6 +2057,59 @@ pub(crate) fn decide_layer_migration_mode(
         });
     }
     Ok(LayerMigrationMode::HostStagedLowVramShrink)
+}
+
+/// Single authoritative per-layer migration feasibility & mode selector shared by both
+/// pre-disruption plan admission ([`assess_migration_plan_feasibility`]) and live execution
+/// (`CompactedExpertStore::migrate_layer`).
+#[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
+pub(crate) fn decide_layer_migration_mode(
+    cand: LayerMigrationCandidate,
+    avail_vram_bytes: u64,
+    low_vram_shrink: bool,
+    host_admit: impl FnMut(u64) -> bool,
+) -> Result<LayerMigrationMode, MigrationInfeasibility> {
+    if cand.target_slots < cand.top_k {
+        return Err(MigrationInfeasibility::InvalidTargetSlots {
+            layer: cand.layer,
+            kept: cand.target_slots,
+            top_k: cand.top_k,
+        });
+    }
+    if cand.target_slots > cand.n_experts {
+        return Err(MigrationInfeasibility::TargetSlotsExceedExperts {
+            layer: cand.layer,
+            kept: cand.target_slots,
+            n_experts: cand.n_experts,
+        });
+    }
+    if cand.active_readers > 0 {
+        return Err(MigrationInfeasibility::ActiveReaders {
+            layer: cand.layer,
+            readers: cand.active_readers,
+        });
+    }
+    // Fail closed on any invalid or overflowing VMM geometry before choosing any path: never fall
+    // through silently to conventional FastD2d* / HostStaged* when VMM backing is declared.
+    let vmm_target_mapped = match cand.vmm_in_place {
+        Some(vmm) => Some((
+            vmm,
+            vmm.validate_and_mapped_bytes(
+                cand.layer,
+                cand.n_experts,
+                cand.expert_bytes,
+                cand.target_slots,
+            )?,
+        )),
+        None => None,
+    };
+    if cand.target_slots == cand.n_experts {
+        return decide_full_restore_mode(cand, vmm_target_mapped, avail_vram_bytes, host_admit);
+    }
+    if let Some((vmm, new_mapped)) = vmm_target_mapped {
+        return decide_vmm_compact_mode(cand, vmm, new_mapped, avail_vram_bytes);
+    }
+    decide_conventional_compact_mode(cand, avail_vram_bytes, low_vram_shrink, host_admit)
 }
 
 /// Evaluates whether an ordered sequence of layer migrations can safely execute before graph
@@ -2577,6 +2604,132 @@ pub(crate) struct RebalanceShadowSummary {
     pub(crate) agreements: usize,
     pub(crate) disagreements: usize,
     pub(crate) total_unified_net_benefit_ms: f64,
+}
+
+fn swap_ratio_ok(hot_s: f64, cold_s: f64, hysteresis_ratio: f64) -> bool {
+    if cold_s > 0.0 {
+        hot_s >= cold_s * hysteresis_ratio
+    } else {
+        hot_s > 0.0
+    }
+}
+
+struct RebalanceScoring<'a> {
+    heat: &'a MoeHeatEpochTracker,
+    policy: MoeEvictPolicy,
+    is_prefill: bool,
+    decay_norm: f64,
+    decode_epoch_steps: f64,
+    dec_tokens: u64,
+}
+
+impl<'a> RebalanceScoring<'a> {
+    fn new(heat: &'a MoeHeatEpochTracker, policy: MoeEvictPolicy, is_prefill: bool) -> Self {
+        Self {
+            heat,
+            policy,
+            is_prefill,
+            decay_norm: f64::from(1.0 - heat.config().epoch_ema_decay).max(1e-6),
+            decode_epoch_steps: heat.config().epoch_steps.max(1) as f64,
+            dec_tokens: heat.decode_tokens(),
+        }
+    }
+
+    fn score_expert(&self, layer: usize, flat: usize) -> (f64, f64) {
+        let dec_ema = f64::from(self.heat.decode_ema()[flat]) * self.decay_norm;
+        let pre_ema = f64::from(self.heat.prefill_ema()[flat]) * self.decay_norm;
+        let pre_chunk = self.heat.empirical_prefill_chunk_prob(flat);
+        let layer_mult = if self.dec_tokens > 0 {
+            (self.heat.layer_decode_tokens()[layer] as f64 / self.dec_tokens as f64).max(1.0)
+        } else {
+            1.0
+        };
+        // Unclamped expected decode reloads per epoch (every decode hit reloads `expert_bytes`).
+        let dec_reloads_per_epoch = dec_ema * layer_mult * self.decode_epoch_steps;
+        match self.policy {
+            MoeEvictPolicy::Static | MoeEvictPolicy::Auto => (0.0, 0.0),
+            MoeEvictPolicy::Lru => (self.heat.last_seen_epoch(flat) as f64, dec_ema + pre_ema),
+            MoeEvictPolicy::DecayedLfu => (dec_ema + pre_ema, pre_chunk),
+            MoeEvictPolicy::PhaseAware => {
+                if self.is_prefill {
+                    (pre_chunk + 0.05 * pre_ema, dec_ema)
+                } else {
+                    (dec_ema * layer_mult + 0.1 * pre_chunk, pre_ema)
+                }
+            }
+            MoeEvictPolicy::CostAware => {
+                // Expected reloads per epoch in units of `expert_bytes`:
+                // - Prefill epoch: empirical chunk-hit probability + weighted decode contribution.
+                // - Decode epoch: unclamped expected decode reloads/epoch + weighted prefill contribution.
+                let expected_reloads_per_epoch = if self.is_prefill {
+                    pre_chunk + 0.25 * dec_reloads_per_epoch
+                } else {
+                    dec_reloads_per_epoch + 0.25 * pre_chunk
+                };
+                (expected_reloads_per_epoch, dec_ema + pre_ema)
+            }
+        }
+    }
+
+    fn prefill_entropy_gate_ok(
+        &self,
+        check_decode_ema: bool,
+        payback_epochs: f64,
+        cold_flat: usize,
+        hot_flat: usize,
+    ) -> bool {
+        if !self.is_prefill {
+            return true;
+        }
+        // During pure high-entropy uniform prefill where even the coldest resident victim is hit
+        // in >=75% of chunks (and decode reload savings do not dominate), swapping burns 1x H2D
+        // upload + WAR/RAW sync for minimal net reload reduction unless prefill payback is positive.
+        if check_decode_ema {
+            let hot_dec = f64::from(self.heat.decode_ema()[hot_flat]) * self.decay_norm;
+            let cold_dec = f64::from(self.heat.decode_ema()[cold_flat]) * self.decay_norm;
+            if hot_dec > cold_dec {
+                return true;
+            }
+        }
+        let cold_p = self.heat.empirical_prefill_chunk_prob(cold_flat);
+        let hot_p = self.heat.empirical_prefill_chunk_prob(hot_flat);
+        cold_p < 0.75 || (hot_p - cold_p) * payback_epochs > 1.0
+    }
+
+    fn swap_advantage_ok(
+        &self,
+        cfg: &MoeEvictConfig,
+        layer_base: usize,
+        cold: (usize, f64),
+        hot: (usize, f64),
+    ) -> bool {
+        let (cold_e, cold_s) = cold;
+        let (hot_e, hot_s) = hot;
+        match self.policy {
+            MoeEvictPolicy::Lru => hot_s >= cold_s + 1.0,
+            MoeEvictPolicy::CostAware => {
+                swap_ratio_ok(hot_s, cold_s, cfg.swap_hysteresis_ratio)
+                    && (hot_s - cold_s) * cfg.swap_payback_epochs > 1.0
+                    && self.prefill_entropy_gate_ok(
+                        true,
+                        cfg.swap_payback_epochs,
+                        layer_base + cold_e,
+                        layer_base + hot_e,
+                    )
+            }
+            MoeEvictPolicy::PhaseAware => {
+                swap_ratio_ok(hot_s, cold_s, cfg.swap_hysteresis_ratio)
+                    && self.prefill_entropy_gate_ok(
+                        false,
+                        cfg.swap_payback_epochs,
+                        layer_base + cold_e,
+                        layer_base + hot_e,
+                    )
+            }
+            MoeEvictPolicy::DecayedLfu => swap_ratio_ok(hot_s, cold_s, cfg.swap_hysteresis_ratio),
+            MoeEvictPolicy::Static | MoeEvictPolicy::Auto => false,
+        }
+    }
 }
 
 impl MoeEvictController {
@@ -4321,172 +4474,91 @@ impl MoeEvictController {
             };
         }
 
-        let e = self.geom.experts_per_layer;
-        let decay_norm = f64::from(1.0 - heat.config().epoch_ema_decay).max(1e-6);
-        let decode_epoch_steps = heat.config().epoch_steps.max(1) as f64;
-        let dec_tokens = heat.decode_tokens();
-        let score_of = |layer: usize, flat: usize| -> (f64, f64) {
-            let dec_ema = f64::from(heat.decode_ema()[flat]) * decay_norm;
-            let pre_ema = f64::from(heat.prefill_ema()[flat]) * decay_norm;
-            let pre_chunk = heat.empirical_prefill_chunk_prob(flat);
-            let layer_mult = if dec_tokens > 0 {
-                (heat.layer_decode_tokens()[layer] as f64 / dec_tokens as f64).max(1.0)
-            } else {
-                1.0
-            };
-            // Unclamped expected decode reloads per epoch (every decode hit reloads `expert_bytes`).
-            let dec_reloads_per_epoch = dec_ema * layer_mult * decode_epoch_steps;
-            match policy {
-                MoeEvictPolicy::Static | MoeEvictPolicy::Auto => (0.0, 0.0),
-                MoeEvictPolicy::Lru => {
-                    let last = heat.last_seen_epoch(flat) as f64;
-                    (last, dec_ema + pre_ema)
-                }
-                MoeEvictPolicy::DecayedLfu => (dec_ema + pre_ema, pre_chunk),
-                MoeEvictPolicy::PhaseAware => {
-                    if is_prefill {
-                        (pre_chunk + 0.05 * pre_ema, dec_ema)
-                    } else {
-                        (dec_ema * layer_mult + 0.1 * pre_chunk, pre_ema)
-                    }
-                }
-                MoeEvictPolicy::CostAware => {
-                    // Expected reloads per epoch in units of `expert_bytes`:
-                    // - Prefill epoch: empirical chunk-hit probability + weighted decode contribution.
-                    // - Decode epoch: unclamped expected decode reloads/epoch + weighted prefill contribution.
-                    let expected_reloads_per_epoch = if is_prefill {
-                        pre_chunk + 0.25 * dec_reloads_per_epoch
-                    } else {
-                        dec_reloads_per_epoch + 0.25 * pre_chunk
-                    };
-                    (expected_reloads_per_epoch, dec_ema + pre_ema)
-                }
-            }
-        };
-
+        let scoring = RebalanceScoring::new(heat, policy, is_prefill);
         let mut swaps = Vec::new();
         let mut total_swap_bytes = 0u64;
         for layer in 0..self.geom.layers {
-            let evicted_in_layer = self.layer_evicted_count[layer];
-            if evicted_in_layer == 0 || evicted_in_layer >= e {
-                continue;
-            }
-            let bytes = self.layer_expert_bytes[layer];
-            let mut resident: Vec<(usize, f64, f64)> = Vec::new();
-            let mut evicted: Vec<(usize, f64, f64)> = Vec::new();
-            for expert in 0..e {
-                let flat = layer * e + expert;
-                let dwell_ok = self.last_transition_epoch[flat].is_none_or(|prev| {
-                    epoch.saturating_sub(prev) >= self.cfg.min_swap_dwell_epochs
-                });
-                if !dwell_ok {
-                    continue;
-                }
-                let (primary, tie) = score_of(layer, flat);
-                if self.evicted[flat] {
-                    if primary > 0.0 {
-                        evicted.push((expert, primary, tie));
-                    }
-                } else {
-                    resident.push((expert, primary, tie));
-                }
-            }
-            if resident.is_empty() || evicted.is_empty() {
-                continue;
-            }
-            // Sort resident coldest-first, evicted hottest-first (deterministic tie-break by id).
-            resident.sort_by(|a, b| {
-                a.1.total_cmp(&b.1)
-                    .then_with(|| a.2.total_cmp(&b.2))
-                    .then_with(|| a.0.cmp(&b.0))
-            });
-            evicted.sort_by(|a, b| {
-                b.1.total_cmp(&a.1)
-                    .then_with(|| b.2.total_cmp(&a.2))
-                    .then_with(|| a.0.cmp(&b.0))
-            });
-            let cap = resident.len().min(evicted.len()).min(max_swaps);
-            for i in 0..cap {
-                let (cold_e, cold_s, _) = resident[i];
-                let (hot_e, hot_s, _) = evicted[i];
-                if hot_s <= cold_s {
-                    break;
-                }
-                let advantage_ok = match policy {
-                    MoeEvictPolicy::Lru => {
-                        // Require hot expert to be strictly more recent by at least 1 epoch.
-                        hot_s >= cold_s + 1.0
-                    }
-                    MoeEvictPolicy::CostAware => {
-                        let ratio_ok = if cold_s > 0.0 {
-                            hot_s >= cold_s * self.cfg.swap_hysteresis_ratio
-                        } else {
-                            hot_s > 0.0
-                        };
-                        let payback_ok = (hot_s - cold_s) * self.cfg.swap_payback_epochs > 1.0;
-                        // During pure high-entropy uniform prefill where even the coldest resident
-                        // victim is hit in >=75% of chunks (and decode reload savings do not
-                        // dominate), swapping burns 1x H2D upload + WAR/RAW sync for minimal net
-                        // reload reduction unless prefill payback is strictly positive.
-                        let prefill_entropy_ok = if is_prefill {
-                            let hot_dec =
-                                f64::from(heat.decode_ema()[layer * e + hot_e]) * decay_norm;
-                            let cold_dec =
-                                f64::from(heat.decode_ema()[layer * e + cold_e]) * decay_norm;
-                            if hot_dec > cold_dec {
-                                true
-                            } else {
-                                let cold_p = heat.empirical_prefill_chunk_prob(layer * e + cold_e);
-                                let hot_p = heat.empirical_prefill_chunk_prob(layer * e + hot_e);
-                                cold_p < 0.75
-                                    || (hot_p - cold_p) * self.cfg.swap_payback_epochs > 1.0
-                            }
-                        } else {
-                            true
-                        };
-                        ratio_ok && payback_ok && prefill_entropy_ok
-                    }
-                    MoeEvictPolicy::PhaseAware => {
-                        let ratio_ok = if cold_s > 0.0 {
-                            hot_s >= cold_s * self.cfg.swap_hysteresis_ratio
-                        } else {
-                            hot_s > 0.0
-                        };
-                        let prefill_entropy_ok = if is_prefill {
-                            let cold_p = heat.empirical_prefill_chunk_prob(layer * e + cold_e);
-                            let hot_p = heat.empirical_prefill_chunk_prob(layer * e + hot_e);
-                            cold_p < 0.75 || (hot_p - cold_p) * self.cfg.swap_payback_epochs > 1.0
-                        } else {
-                            true
-                        };
-                        ratio_ok && prefill_entropy_ok
-                    }
-                    MoeEvictPolicy::DecayedLfu => {
-                        if cold_s > 0.0 {
-                            hot_s >= cold_s * self.cfg.swap_hysteresis_ratio
-                        } else {
-                            hot_s > 0.0
-                        }
-                    }
-                    MoeEvictPolicy::Static | MoeEvictPolicy::Auto => false,
-                };
-                if !advantage_ok {
-                    break;
-                }
-                swaps.push(ExpertSwap {
-                    layer,
-                    evict_expert: cold_e,
-                    promote_expert: hot_e,
-                    bytes,
-                });
-                total_swap_bytes = total_swap_bytes.saturating_add(bytes);
-            }
+            total_swap_bytes = total_swap_bytes.saturating_add(
+                self.collect_layer_swaps(&scoring, epoch, layer, max_swaps, &mut swaps),
+            );
         }
         RebalancePlan {
             epoch,
             swaps,
             total_swap_bytes,
         }
+    }
+
+    fn collect_layer_swaps(
+        &self,
+        scoring: &RebalanceScoring<'_>,
+        epoch: u64,
+        layer: usize,
+        max_swaps: usize,
+        swaps: &mut Vec<ExpertSwap>,
+    ) -> u64 {
+        let e = self.geom.experts_per_layer;
+        let evicted_in_layer = self.layer_evicted_count[layer];
+        if evicted_in_layer == 0 || evicted_in_layer >= e {
+            return 0;
+        }
+        let layer_base = layer * e;
+        let (mut resident, mut evicted) = (Vec::new(), Vec::new());
+        for expert in 0..e {
+            let flat = layer_base + expert;
+            let dwell_ok = self.last_transition_epoch[flat]
+                .is_none_or(|prev| epoch.saturating_sub(prev) >= self.cfg.min_swap_dwell_epochs);
+            if !dwell_ok {
+                continue;
+            }
+            let (primary, tie) = scoring.score_expert(layer, flat);
+            if self.evicted[flat] {
+                if primary > 0.0 {
+                    evicted.push((expert, primary, tie));
+                }
+            } else {
+                resident.push((expert, primary, tie));
+            }
+        }
+        if resident.is_empty() || evicted.is_empty() {
+            return 0;
+        }
+        // Sort resident coldest-first, evicted hottest-first (deterministic tie-break by id).
+        resident.sort_by(|a, b| {
+            a.1.total_cmp(&b.1)
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        evicted.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let bytes = self.layer_expert_bytes[layer];
+        let mut layer_swap_bytes = 0u64;
+        let cap = resident.len().min(evicted.len()).min(max_swaps);
+        for i in 0..cap {
+            let (cold_e, cold_s, _) = resident[i];
+            let (hot_e, hot_s, _) = evicted[i];
+            if hot_s <= cold_s
+                || !scoring.swap_advantage_ok(
+                    &self.cfg,
+                    layer_base,
+                    (cold_e, cold_s),
+                    (hot_e, hot_s),
+                )
+            {
+                break;
+            }
+            swaps.push(ExpertSwap {
+                layer,
+                evict_expert: cold_e,
+                promote_expert: hot_e,
+                bytes,
+            });
+            layer_swap_bytes = layer_swap_bytes.saturating_add(bytes);
+        }
+        layer_swap_bytes
     }
 
     /// Shadow-mode comparison of `plan_rebalance` against [`ResourceCostEstimator`]'s unified
