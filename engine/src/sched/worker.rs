@@ -1892,116 +1892,24 @@ fn run_job<E: ExecutorOps>(
     ) {
         Ok(reused) => reused,
         Err(EngError::MemoryPlan(message)) => {
-            // A dead or idle conversation's cached prefixes must not pin the pool (six
-            // entries of ~395 MB once blocked a fresh 17,479-token session that needed
-            // 11,141,120 bytes with 7,696,432 available). Evict ONE entry at a time - a
-            // dead tip first, oldest first, the denied job's own anchor last (radix tiers)
-            // - and retry after each, so a denial with a one-entry deficit costs one
-            // anchor, not every live lineage (a clear-all once lost all sixteen entries to
-            // a ~3-6 entry deficit). Each retry admits the prompt with no snapshots at all,
-            // so caching cannot re-block a prompt the pool can grow. When the last entry is
-            // gone and the admission still denies, the refusal only becomes the over-length
-            // form when the pool's ceiling honestly explains it - a client then compacts to
-            // a size that fits instead of losing the session to repeated growth errors -
-            // and the session still resets either way.
-            //
-            // Size the eviction before the restart: evict while the pool's honest ceiling
-            // still cannot admit this prompt, so a k-entry deficit costs ONE restart, not k
-            // partial prefills. The ceiling covers the free budget plus this session's own
-            // permits, and every eviction keeps the denied job's own anchor for its last
-            // resort. A `None` ceiling sizes nothing: stop after the first eviction and let
-            // the residual one-at-a-time loop below spend more as denials recur. The loop's
-            // FIRST `None` is terminal: nothing can be freed, so no restart can ever admit
-            // this prompt - classify now instead of one dead restart (the batch worker's
-            // admission loop does the same).
-            let mut terminal = false;
-            loop {
-                if !evict_for_retry(executor, Some(session), plan.tokens, &generation.cancel) {
-                    if generation.cancel.load(Ordering::SeqCst) {
-                        tracing::info!(stage = "admission", "job cancelled");
-                        send_cancelled(events, prompt_tokens);
-                        return reset_state(executor, session, shared);
-                    }
-                    terminal = true;
-                    break;
-                }
-                let Some(ceiling) = executor.pool_prompt_ceiling(&*session) else {
-                    break;
-                };
-                if ceiling >= u64::from(prompt_tokens) {
-                    break;
-                }
-            }
-            if terminal {
-                // Classify only when the ceiling PROVES the prompt cannot fit (the honest
-                // over-length form); a save-denial recovery with room to grow still takes
-                // the one no-save retry below.
-                let fits_not = executor
-                    .pool_prompt_ceiling(&*session)
-                    .is_some_and(|ceiling| ceiling < u64::from(prompt_tokens));
-                if fits_not {
-                    tracing::warn!(stage = "admission", "job failed");
-                    let error = classified(
-                        executor,
-                        &*session,
-                        prompt_tokens,
-                        EngError::MemoryPlan(message),
-                    );
-                    send_terminal(events, JobEvent::Error(error));
-                    return reset_state(executor, session, shared);
-                }
-            }
-            let mut retried = start(
-                executor,
-                session,
-                plan,
-                prefill_chunk,
-                &generation,
-                &mut pieces,
-                true,
-                shared,
-                reserve,
-                &mut prefill_elapsed,
-            );
-            while let Err(EngError::MemoryPlan(_)) = retried {
-                if !evict_for_retry(executor, Some(session), plan.tokens, &generation.cancel) {
-                    if generation.cancel.load(Ordering::SeqCst) {
-                        tracing::info!(stage = "prefill", "job cancelled");
-                        send_cancelled(events, prompt_tokens);
-                        return reset_state(executor, session, shared);
-                    }
-                    break;
-                }
-                sync_prefix_catalog(shared, executor);
-                retried = start(
-                    executor,
-                    session,
+            match retry_prefill_with_eviction(
+                RetryPrefillCtx {
                     plan,
                     prefill_chunk,
-                    &generation,
-                    &mut pieces,
-                    true,
+                    generation: &generation,
+                    pieces: &mut pieces,
                     shared,
                     reserve,
-                    &mut prefill_elapsed,
-                );
-            }
-            match retried {
+                    prefill_elapsed: &mut prefill_elapsed,
+                    prompt_tokens,
+                    events,
+                },
+                executor,
+                session,
+                message,
+            ) {
                 Ok(reused) => reused,
-                Err(EngError::MemoryPlan(message)) => {
-                    // The retry's refusal names the post-eviction pool, so it - not the first
-                    // attempt's message with its pre-eviction availability - is what a client
-                    // sees when the ceiling does not explain the failure.
-                    let error = classified(
-                        executor,
-                        &*session,
-                        prompt_tokens,
-                        EngError::MemoryPlan(message),
-                    );
-                    send_terminal(events, JobEvent::Error(error));
-                    return reset_state(executor, session, shared);
-                }
-                Err(error) => return fail(executor, session, events, error, shared),
+                Err(next_state) => return next_state,
             }
         }
         Err(error) => return fail(executor, session, events, error, shared),
@@ -2020,7 +1928,7 @@ fn run_job<E: ExecutorOps>(
     // The report of the job's prefix store, taken after the prefill and before the first decode:
     // the entries and bytes then include this job's save points. `None` is the report of an
     // executor that keeps none.
-    let mut prefix = executor.prefix_report();
+    let prefix = executor.prefix_report();
     // The expert-bank counters after the prefill, for the request log's `prefill_bank_*` keys
     // (log-only; `None` is the report of an executor without an expert bank).
     let prefill_bank = match (executor.prefill_bank_report(), bank_before) {
@@ -2060,62 +1968,244 @@ fn run_job<E: ExecutorOps>(
             return fail(executor, session, events, error, shared);
         }
         if finished {
-            // The token positions at the end of the last decode step, read before the idle park
-            // changes the session; `None` when this executor's session keeps them inside itself.
-            let positions = executor.state_positions(session).map(|(fed, pending)| {
-                JobState::positions_digest(executor.history(session), fed, pending)
-            });
-            let dormant = executor.dormant_report();
-            shared.update_dormant(dormant);
-            shared.update_moe_heat(executor.moe_heat_report());
-            shared.update_moe_evict(executor.moe_evict_report());
-            if let Err(error) =
-                executor.park_idle_session(session, ParkReason::IdleTurnEnd, &generation.cancel)
-                && matches!(error, EngError::Backend { .. })
-            {
-                return fail(executor, session, events, error, shared);
-            }
-            let session_park =
-                if executor.session_parking_armed() || executor.semantic_anchors_armed() {
-                    sync_prefix_catalog(shared, executor);
-                    if let (Some(rep), Some(now)) = (&mut prefix, executor.prefix_report()) {
-                        rep.entries = now.entries;
-                        rep.bytes = now.bytes;
-                    }
-                    executor
-                        .session_park_telemetry_arc()
-                        .map(|tel| Box::new(SessionParkReport::from(tel.snapshot())))
-                } else {
-                    None
-                };
-            // The one report of this job's state kinds, sent while the sampler that owns two of
-            // them is still alive. Every other exit drops the sender, which reads as no report.
-            let _ = state.send(JobState::at_job_end(&generation.sampler, positions, finish));
-            let outcome = match finish {
-                Some(crate::tokenizer::DecodeFinish::Stop) => "stop",
-                Some(crate::tokenizer::DecodeFinish::Length) => "length",
-                Some(crate::tokenizer::DecodeFinish::Cancelled) => "cancelled",
-                None => "unfinished",
-            };
-            tracing::info!(outcome = outcome, "job finished");
-            send_terminal(
+            return finish_job(
+                executor,
+                session,
+                &generation,
                 events,
-                JobEvent::Finished(JobUsage {
+                state,
+                shared,
+                FinishMeta {
                     prompt_tokens,
                     completion_tokens,
                     reused_tokens,
                     prefix,
                     prefill_bank,
-                    dormant: dormant.map(Box::new),
-                    prefill_pieces: pieces,
-                    first_token_margin: generation.sampler.first_top2_margin(),
-                    session_park,
-                    layer_visits: None,
-                }),
+                    pieces,
+                    finish,
+                },
             );
-            return EngineState::Ready;
         }
     }
+}
+
+struct RetryPrefillCtx<'a> {
+    plan: &'a PromptPlan<'a>,
+    prefill_chunk: usize,
+    generation: &'a GenerationState,
+    pieces: &'a mut PrefillPieces,
+    shared: &'a Shared,
+    reserve: &'a mut crate::sched::slo::PrefillReserve,
+    prefill_elapsed: &'a mut Duration,
+    prompt_tokens: u32,
+    events: &'a mpsc::Sender<JobEvent>,
+}
+
+fn retry_prefill_with_eviction<E: ExecutorOps>(
+    ctx: RetryPrefillCtx<'_>,
+    executor: &mut E,
+    session: &mut E::Session,
+    message: String,
+) -> Result<ControlFlow<(), usize>, EngineState> {
+    // A dead or idle conversation's cached prefixes must not pin the pool (six
+    // entries of ~395 MB once blocked a fresh 17,479-token session that needed
+    // 11,141,120 bytes with 7,696,432 available). Evict ONE entry at a time - a
+    // dead tip first, oldest first, the denied job's own anchor last (radix tiers)
+    // - and retry after each, so a denial with a one-entry deficit costs one
+    // anchor, not every live lineage (a clear-all once lost all sixteen entries to
+    // a ~3-6 entry deficit). Each retry admits the prompt with no snapshots at all,
+    // so caching cannot re-block a prompt the pool can grow. When the last entry is
+    // gone and the admission still denies, the refusal only becomes the over-length
+    // form when the pool's ceiling honestly explains it - a client then compacts to
+    // a size that fits instead of losing the session to repeated growth errors -
+    // and the session still resets either way.
+    //
+    // Size the eviction before the restart: evict while the pool's honest ceiling
+    // still cannot admit this prompt, so a k-entry deficit costs ONE restart, not k
+    // partial prefills. The ceiling covers the free budget plus this session's own
+    // permits, and every eviction keeps the denied job's own anchor for its last
+    // resort. A `None` ceiling sizes nothing: stop after the first eviction and let
+    // the residual one-at-a-time loop below spend more as denials recur. The loop's
+    // FIRST `None` is terminal: nothing can be freed, so no restart can ever admit
+    // this prompt - classify now instead of one dead restart (the batch worker's
+    // admission loop does the same).
+    let mut terminal = false;
+    loop {
+        if !evict_for_retry(
+            executor,
+            Some(session),
+            ctx.plan.tokens,
+            &ctx.generation.cancel,
+        ) {
+            if ctx.generation.cancel.load(Ordering::SeqCst) {
+                tracing::info!(stage = "admission", "job cancelled");
+                send_cancelled(ctx.events, ctx.prompt_tokens);
+                return Err(reset_state(executor, session, ctx.shared));
+            }
+            terminal = true;
+            break;
+        }
+        let Some(ceiling) = executor.pool_prompt_ceiling(&*session) else {
+            break;
+        };
+        if ceiling >= u64::from(ctx.prompt_tokens) {
+            break;
+        }
+    }
+    if terminal {
+        // Classify only when the ceiling PROVES the prompt cannot fit (the honest
+        // over-length form); a save-denial recovery with room to grow still takes
+        // the one no-save retry below.
+        let fits_not = executor
+            .pool_prompt_ceiling(&*session)
+            .is_some_and(|ceiling| ceiling < u64::from(ctx.prompt_tokens));
+        if fits_not {
+            tracing::warn!(stage = "admission", "job failed");
+            let error = classified(
+                executor,
+                &*session,
+                ctx.prompt_tokens,
+                EngError::MemoryPlan(message),
+            );
+            send_terminal(ctx.events, JobEvent::Error(error));
+            return Err(reset_state(executor, session, ctx.shared));
+        }
+    }
+    let mut retried = start(
+        executor,
+        session,
+        ctx.plan,
+        ctx.prefill_chunk,
+        ctx.generation,
+        ctx.pieces,
+        true,
+        ctx.shared,
+        ctx.reserve,
+        ctx.prefill_elapsed,
+    );
+    while let Err(EngError::MemoryPlan(_)) = retried {
+        if !evict_for_retry(
+            executor,
+            Some(session),
+            ctx.plan.tokens,
+            &ctx.generation.cancel,
+        ) {
+            if ctx.generation.cancel.load(Ordering::SeqCst) {
+                tracing::info!(stage = "prefill", "job cancelled");
+                send_cancelled(ctx.events, ctx.prompt_tokens);
+                return Err(reset_state(executor, session, ctx.shared));
+            }
+            break;
+        }
+        sync_prefix_catalog(ctx.shared, executor);
+        retried = start(
+            executor,
+            session,
+            ctx.plan,
+            ctx.prefill_chunk,
+            ctx.generation,
+            ctx.pieces,
+            true,
+            ctx.shared,
+            ctx.reserve,
+            ctx.prefill_elapsed,
+        );
+    }
+    match retried {
+        Ok(reused) => Ok(reused),
+        Err(EngError::MemoryPlan(message)) => {
+            // The retry's refusal names the post-eviction pool, so it - not the first
+            // attempt's message with its pre-eviction availability - is what a client
+            // sees when the ceiling does not explain the failure.
+            let error = classified(
+                executor,
+                &*session,
+                ctx.prompt_tokens,
+                EngError::MemoryPlan(message),
+            );
+            send_terminal(ctx.events, JobEvent::Error(error));
+            Err(reset_state(executor, session, ctx.shared))
+        }
+        Err(error) => Err(fail(executor, session, ctx.events, error, ctx.shared)),
+    }
+}
+
+struct FinishMeta {
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    reused_tokens: u32,
+    prefix: Option<crate::sched::job::PrefixReport>,
+    prefill_bank: Option<Box<crate::sched::job::PrefillBankReport>>,
+    pieces: PrefillPieces,
+    finish: Option<crate::tokenizer::DecodeFinish>,
+}
+
+fn finish_job<E: ExecutorOps>(
+    executor: &mut E,
+    session: &mut E::Session,
+    generation: &GenerationState,
+    events: &mpsc::Sender<JobEvent>,
+    state: oneshot::Sender<JobState>,
+    shared: &Shared,
+    mut meta: FinishMeta,
+) -> EngineState {
+    // The token positions at the end of the last decode step, read before the idle park
+    // changes the session; `None` when this executor's session keeps them inside itself.
+    let positions = executor
+        .state_positions(session)
+        .map(|(fed, pending)| JobState::positions_digest(executor.history(session), fed, pending));
+    let dormant = executor.dormant_report();
+    shared.update_dormant(dormant);
+    shared.update_moe_heat(executor.moe_heat_report());
+    shared.update_moe_evict(executor.moe_evict_report());
+    if let Err(error) =
+        executor.park_idle_session(session, ParkReason::IdleTurnEnd, &generation.cancel)
+        && matches!(error, EngError::Backend { .. })
+    {
+        return fail(executor, session, events, error, shared);
+    }
+    let session_park = if executor.session_parking_armed() || executor.semantic_anchors_armed() {
+        sync_prefix_catalog(shared, executor);
+        if let (Some(rep), Some(now)) = (&mut meta.prefix, executor.prefix_report()) {
+            rep.entries = now.entries;
+            rep.bytes = now.bytes;
+        }
+        executor
+            .session_park_telemetry_arc()
+            .map(|tel| Box::new(SessionParkReport::from(tel.snapshot())))
+    } else {
+        None
+    };
+    // The one report of this job's state kinds, sent while the sampler that owns two of
+    // them is still alive. Every other exit drops the sender, which reads as no report.
+    let _ = state.send(JobState::at_job_end(
+        &generation.sampler,
+        positions,
+        meta.finish,
+    ));
+    let outcome = match meta.finish {
+        Some(crate::tokenizer::DecodeFinish::Stop) => "stop",
+        Some(crate::tokenizer::DecodeFinish::Length) => "length",
+        Some(crate::tokenizer::DecodeFinish::Cancelled) => "cancelled",
+        None => "unfinished",
+    };
+    tracing::info!(outcome = outcome, "job finished");
+    send_terminal(
+        events,
+        JobEvent::Finished(JobUsage {
+            prompt_tokens: meta.prompt_tokens,
+            completion_tokens: meta.completion_tokens,
+            reused_tokens: meta.reused_tokens,
+            prefix: meta.prefix,
+            prefill_bank: meta.prefill_bank,
+            dormant: dormant.map(Box::new),
+            prefill_pieces: meta.pieces,
+            first_token_margin: generation.sampler.first_top2_margin(),
+            session_park,
+            layer_visits: None,
+        }),
+    );
+    EngineState::Ready
 }
 
 /// Runs one scoring job through the same executor and worker that serve generation. The job already
