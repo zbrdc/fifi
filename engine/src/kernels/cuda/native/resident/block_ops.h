@@ -183,12 +183,9 @@ static_assert(sizeof(inference_cuda_block_ops_args) == 264 && offsetof(inference
 _Static_assert(sizeof(inference_cuda_block_ops_args) == 264 && offsetof(inference_cuda_block_ops_args, ints) == 4 && offsetof(inference_cuda_block_ops_args, floats) == 52 && offsetof(inference_cuda_block_ops_args, ptr) == 72 && offsetof(inference_cuda_block_ops_args, bytes) == 168, "layout");
 #endif
 
-/* One launch on stream (must not be NULL). Returns INFERENCE_CUDA_INVALID_ARGUMENT before
- * any CUDA call for a bad argument, else the launch status. */
-int inference_cuda_block_ops_launch(const inference_cuda_block_ops_args *args, void *stream,
-                                    int *out_stage);
-
-/* Mode-selectable block_ops launch: rounded_q8 (0 = legacy IEEE d, 1 = fp16-rounded d; ds.y is 0). */
+/* Mode-selectable block_ops launch on stream (must not be NULL). Returns
+ * INFERENCE_CUDA_INVALID_ARGUMENT before any CUDA call for a bad argument, else the launch status.
+ * rounded_q8: 0 = legacy IEEE d, 1 = fp16-rounded d; ds.y is 0. */
 int inference_cuda_block_ops_launch_mode(const inference_cuda_block_ops_args *args, void *stream,
                                          int *out_stage, int rounded_q8);
 

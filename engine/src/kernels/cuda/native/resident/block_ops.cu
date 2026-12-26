@@ -1783,8 +1783,3 @@ extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_o
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
 }
-
-extern "C" int inference_cuda_block_ops_launch(const inference_cuda_block_ops_args *args,
-                                               void *stream, int *out_stage) {
-    return inference_cuda_block_ops_launch_mode(args, stream, out_stage, 0);
-}

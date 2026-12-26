@@ -1491,7 +1491,6 @@ pub(crate) fn run_cuda_expert_residency_op(
     stream: &crate::kernels::cuda::DeviceStream,
     family: &str,
     prefill_chunk_tokens: usize,
-    cold_boot_reserved_bytes: u64,
     prefer_prefill_restore: bool,
     op: ExpertResidencyOp<'_>,
     mut invalidate: impl FnMut(),
@@ -1518,7 +1517,7 @@ pub(crate) fn run_cuda_expert_residency_op(
                 heat,
                 ctx,
                 stream,
-                headroom_bytes.saturating_add(cold_boot_reserved_bytes),
+                headroom_bytes,
                 invalidate,
             )?;
             Ok(ExpertResidencyOpResult {
@@ -1536,8 +1535,7 @@ pub(crate) fn run_cuda_expert_residency_op(
             })
         }
         ExpertResidencyOp::RefillCache { slack_bytes } => {
-            let usable = slack_bytes.saturating_sub(cold_boot_reserved_bytes);
-            if usable == 0 {
+            if slack_bytes == 0 {
                 return Ok(ExpertResidencyOpResult::default());
             }
             let ((slots, bytes), partial_err) = moe_run_demand(
@@ -1547,7 +1545,7 @@ pub(crate) fn run_cuda_expert_residency_op(
                 stream,
                 family,
                 None,
-                Some((usable, prefer_prefill_restore)),
+                Some((slack_bytes, prefer_prefill_restore)),
                 None,
                 false,
                 prefill_chunk_tokens,
@@ -1594,7 +1592,6 @@ pub(crate) fn run_cuda_expert_residency_op(
             slack_bytes,
             prefill_active,
         } => {
-            let usable = slack_bytes.saturating_sub(cold_boot_reserved_bytes);
             let ((slots, bytes), partial_err) = moe_run_demand(
                 store,
                 heat,
@@ -1602,7 +1599,7 @@ pub(crate) fn run_cuda_expert_residency_op(
                 stream,
                 family,
                 None,
-                Some((usable, prefer_prefill_restore)),
+                Some((slack_bytes, prefer_prefill_restore)),
                 None,
                 prefill_active,
                 prefill_chunk_tokens,

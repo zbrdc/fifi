@@ -6,7 +6,7 @@
 //! un-evicted resident step with zero staging VRAM and zero host synchronization.
 //!
 //! When [`MoeEvictController`] plans a cost-bounded eviction under KV/VRAM pressure,
-//! [`CompactedExpertStore::apply_plan`] physically replaces the affected layers' full stacks with
+//! [`CompactedExpertStore::apply_plan_with_protected`] physically replaces the affected layers' full stacks with
 //! smaller [`ExpertBank`] allocations (freeing real VRAM via `cuMemFree`), and serves rare cold
 //! misses via:
 //! - **Captured single-token decode (`n == 1`)**: lock-free `tiered_classify_lru_to_mailbox` +
@@ -100,7 +100,7 @@ pub(crate) const MAILBOX_WAIT_TIMEOUT_NS: u64 = 15_000_000_000;
 /// `ctrl[2..4]` (16 B at offset `0`) + `word` (4 B at offset `16`), padded to 8-byte alignment.
 pub(crate) const MAILBOX_STATUS_PINNED_BYTES: usize = 24;
 
-/// Summary of one physical migration applied by [`CompactedExpertStore::apply_plan`].
+/// Summary of one physical migration applied by [`CompactedExpertStore::apply_plan_with_protected`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct AppliedMigration {
     pub(crate) layers_changed: usize,
@@ -1075,8 +1075,6 @@ pub(crate) struct CompactedExpertStore {
     /// True when routed expert stacks were allocated through stock-driver CUDA VMM
     /// (`FIFI_CUDA_VMM=1` on a capable discrete GPU) with authoritative [`ResourceLedgerVmmHooks`].
     vmm_backed: bool,
-    /// Registered `ResourceOwnerKind::ExpertPool` owner ID bound to VMM expert stack hooks.
-    vmm_owner_id: Option<ResourceOwnerId>,
     /// Runtime-queried CUDA VMM allocation granularity (`0` when conventional).
     vmm_granule_bytes: u64,
     vmm_in_place_compacts: Cell<u64>,
@@ -2320,7 +2318,6 @@ impl CompactedExpertStore {
             })),
             ledger: RefCell::new(vmm_ledger_init),
             vmm_backed,
-            vmm_owner_id,
             vmm_granule_bytes,
             vmm_in_place_compacts: Cell::new(0),
             vmm_in_place_restores: Cell::new(0),
@@ -2655,7 +2652,7 @@ impl CompactedExpertStore {
     }
 
     /// Translates an authoritative [`HeterogeneousBankGeometry`] target into an [`EvictPlan`]
-    /// executable by [`Self::apply_plan`], reusing this store's existing physical compaction,
+    /// executable by [`Self::apply_plan_with_protected`], reusing this store's existing physical compaction,
     /// `LayerBlockTable`, `RawStagePool`, CUDA VMM, and `ResourceLedger` ownership.
     #[cfg_attr(
         not(test),
@@ -4898,6 +4895,7 @@ impl CompactedExpertStore {
     ///
     /// Returns `Ok((migration, partial_err))` after layer iteration so callers ALWAYS reconcile
     /// `CellPool` against any layers committed before a partial failure (`partial_err.is_some()`).
+    #[cfg(test)]
     pub(crate) fn apply_plan(
         &mut self,
         ctx: &CudaContext,
@@ -5134,143 +5132,6 @@ impl CompactedExpertStore {
         assess_migration_plan_feasibility(&geom.candidates, input, |bytes| {
             host_ram_admits(bytes, "expert migration pre-staging")
         })
-    }
-
-    /// Startup-only rollback after a cold-boot eviction fails to unlock its target (e.g.
-    /// `token_embd.weight` still did not fit). Drops compacted banks before re-uploading full
-    /// stacks directly from GGUF so rollback succeeds even when free VRAM is below dual-bank peak.
-    ///
-    /// CONTRACT: caller MUST only invoke at startup before any CUDA graphs or requests exist.
-    pub(crate) fn restore_all_from_gguf_for_startup_rollback(
-        &mut self,
-        ctx: &CudaContext,
-        stream: &DeviceStream,
-        heat: &MoeHeatEpochTracker,
-    ) -> Result<(), EngError> {
-        stream.synchronize()?;
-        self.finish_decode_after_sync(ctx, stream)?;
-        self.drain_cold_stages();
-        self.slot_row_sync_failed.set(false);
-        self.cold_stages.borrow_mut().clear();
-        *self.raw_pool.borrow_mut() = None;
-        let mut rolled_back = Vec::new();
-        let mut first_err: Option<EngError> = None;
-        for layer_idx in 0..self.layers.len() {
-            if !self.layers[layer_idx].is_compacted() {
-                continue;
-            }
-            let e_bytes = self.layers[layer_idx].expert_bytes();
-            let evicted_in_layer: Vec<usize> = match &self.layers[layer_idx].residency {
-                LayerResidency::Compacted { block_table, .. } => block_table
-                    .borrow()
-                    .block_to_slot()
-                    .unwrap_or(&[])
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(e, &slot)| (slot < 0).then_some(e))
-                    .collect(),
-                _ => Vec::new(),
-            };
-            let names = self.layers[layer_idx].names.clone();
-            let n_experts = self.layers[layer_idx].n_experts;
-            let (hidden, inner) = (self.dims.hidden, self.dims.inner);
-            for name in &names {
-                if self.gguf.header().tensor(name).is_none() {
-                    first_err = Some(EngError::Checkpoint(format!(
-                        "expert_store: missing tensor {name}"
-                    )));
-                    break;
-                }
-            }
-            if first_err.is_some() {
-                break;
-            }
-            let was_vmm = self.layers[layer_idx].is_vmm_backed();
-            self.layers[layer_idx].residency = LayerResidency::Empty;
-            let uploaded = (|| -> Result<[NativeWeight; 3], EngError> {
-                if was_vmm
-                    && let (Some(ledger), Some(owner_id)) =
-                        (self.ledger.borrow().as_ref(), self.vmm_owner_id)
-                {
-                    let mk = || ledger.device_vmm_hooks(owner_id, ResourceCategory::ExpertWeights);
-                    let g = upload_full_stack_vmm(
-                        ctx,
-                        &self.gguf,
-                        &names[0],
-                        inner,
-                        hidden,
-                        n_experts,
-                        mk(),
-                    )?;
-                    let u = upload_full_stack_vmm(
-                        ctx,
-                        &self.gguf,
-                        &names[1],
-                        inner,
-                        hidden,
-                        n_experts,
-                        mk(),
-                    )?;
-                    let d = upload_full_stack_vmm(
-                        ctx,
-                        &self.gguf,
-                        &names[2],
-                        hidden,
-                        inner,
-                        n_experts,
-                        mk(),
-                    )?;
-                    Ok([g, u, d])
-                } else {
-                    let g =
-                        upload_full_stack(ctx, &self.gguf, &names[0], inner, hidden, n_experts)?;
-                    let u =
-                        upload_full_stack(ctx, &self.gguf, &names[1], inner, hidden, n_experts)?;
-                    let d =
-                        upload_full_stack(ctx, &self.gguf, &names[2], hidden, inner, n_experts)?;
-                    Ok([g, u, d])
-                }
-            })();
-            match uploaded {
-                Ok(stacks) => {
-                    self.layers[layer_idx].residency = LayerResidency::Full(stacks);
-                    for expert in evicted_in_layer {
-                        rolled_back.push(crate::family::mem::moe_evict::ExpertMigration {
-                            layer: layer_idx,
-                            expert,
-                            bytes: e_bytes,
-                            marginal_decode_us_per_tok_x1000: 0,
-                        });
-                    }
-                }
-                Err(err) => {
-                    first_err = Some(err);
-                    break;
-                }
-            }
-        }
-        if !rolled_back.is_empty() {
-            let sub_plan = EvictPlan {
-                reason: crate::family::mem::moe_evict::EvictPlanReason::ForceRestoreAll,
-                epoch: heat.epochs_ingested(),
-                gross_evict_bytes: 0,
-                restore_bytes: rolled_back.iter().map(|m| m.bytes).sum(),
-                to_evict: Vec::new(),
-                to_restore: rolled_back,
-                resulting_net_reclaimed_bytes: 0,
-                projected_decode_reload_us_per_tok: 0.0,
-                projected_prefill_bytes_per_k_tok: 0,
-            };
-            self.controller
-                .borrow_mut()
-                .commit_plan_with_heat(&sub_plan, heat, self.max_rows);
-        }
-        self.compacted_layers = self.layers.iter().filter(|l| l.is_compacted()).count();
-        self.sync_resource_ledger(false);
-        if let Some(err) = first_err {
-            return Err(err);
-        }
-        Ok(())
     }
 
     /// Migrates one layer according to `decide_layer_migration_mode`.
@@ -8942,7 +8803,7 @@ mod tests {
         let ref_n4 = run_case(&store, 4, false);
         let ref_n12 = run_case(&store, 12, false);
 
-        // Cold-boot eviction (just like Raon-1 startup fit) keeping 0..16 hot and evicting 24, 25.
+        // Cold-boot eviction keeping 0..16 hot and evicting 24, 25.
         let geom = MoeHeatGeometry::with_default_granule(
             layers,
             n_experts,

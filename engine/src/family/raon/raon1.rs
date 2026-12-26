@@ -2,10 +2,9 @@
 //!
 //! The open is strict, like the Qwen3.6 one. A tensor of any type the role does not allow fails
 //! and names the tensor or key. An extra or missing tensor, or a wrong shape, does the same. There
-//! is no skip mode. This is the CPU host path: it builds the full 731-tensor inventory of the
-//! published Q4_K_M file and reads tensors back as host F32. The host reference (`reference.rs`)
-//! reads through this opener. The serving path is not written yet, and no CUDA load path exists.
-//! Thus no tile rules apply.
+//! is no skip mode. It builds the full 731-tensor inventory of the published Q4_K_M file.
+//! Both the host reference (`reference.rs`) and the CUDA serving device (`cuda.rs`) read through
+//! this opener.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

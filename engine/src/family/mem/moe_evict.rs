@@ -2117,7 +2117,7 @@ pub(crate) fn decide_layer_migration_mode(
 /// staging VRAM + host pinned admission, protected `ResourceLedger` commitments, active readers,
 /// expected net VRAM recovery, and minimum useful recovery threshold.
 ///
-/// Mirrors `CompactedExpertStore::apply_plan`: full-restore plans release existing staging before
+/// Mirrors `CompactedExpertStore::apply_plan_with_protected`: full-restore plans release existing staging before
 /// layer 0, whereas compaction plans compact layers first (releasing `old_vram - dest_vram`
 /// headroom immediately) and allocate any missing cold staging banks afterward.
 #[cfg_attr(not(any(feature = "native-cuda", test)), allow(dead_code))]
@@ -4198,7 +4198,7 @@ impl MoeEvictController {
     }
 
     /// Translates an authoritative [`HeterogeneousBankGeometry`] target into a transactional
-    /// [`EvictPlan`] for [`crate::family::step::expert_store::CompactedExpertStore::apply_plan`],
+    /// [`EvictPlan`] for [`crate::family::step::expert_store::CompactedExpertStore::apply_plan_with_protected`],
     /// reusing the existing shared eviction/restoration machinery without duplicating policy,
     /// allocation, or `ResourceLedger` ownership.
     ///

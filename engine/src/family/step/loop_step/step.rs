@@ -2532,7 +2532,6 @@ impl<'a> LoopStep<'a> {
             &self.stream,
             self.family,
             piece_rows,
-            0,
             true,
             op,
             || {

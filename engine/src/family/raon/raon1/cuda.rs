@@ -25,8 +25,7 @@ use crate::family::kv_disk::RecurrenceDescriptor;
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::mem::DEVICE;
 use crate::family::mem::moe_evict::{
-    MemoryPressureDemand, MoeEvictConfig, MoeEvictQualificationEnvelope, MoeEvictReport,
-    MoeEvictStructuralProfile,
+    MoeEvictConfig, MoeEvictQualificationEnvelope, MoeEvictReport, MoeEvictStructuralProfile,
 };
 use crate::family::mem::moe_heat::MoeHeatReport;
 use crate::family::project::cuda::{
@@ -59,7 +58,6 @@ use crate::family::step::tail::{Tail, f32_bytes, f32_values, read_logits_row};
 use crate::family::step::walk::{self, ChunkStep, Half};
 use crate::family::step::{delta, ffn, head, keep, moe, site};
 use crate::kernels::cuda::resident::block_ops::{BlockOp, MLA_GROUP};
-use crate::kernels::cuda::resident::embed::EmbedTable;
 use crate::kernels::cuda::resident::step_params::{OFFSET_POS, STEP_PARAMS_BYTES, StepParams};
 use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceStream};
 use crate::sched::job::LayerVisitReport;
@@ -166,29 +164,6 @@ fn planned_max_context() -> Result<usize, EngError> {
 }
 
 use super::{LOOP_CORE, planned_loop_passes};
-
-/// Diagnostic opt-in for unranked cold-boot expert eviction solely to fit `token_embd.weight`
-/// for CUDA Graph replay (`FIFI_RAON_MOE_EVICT_COLD_BOOT_EMBED=1`, default off).
-/// Disabled by default because RTX 3090 qualification proved unranked cold-boot misses (+6 ms/tok)
-/// outweigh CUDA Graph savings (~1 ms/tok) before heat information is available.
-const ENV_RAON_COLD_BOOT_EMBED: &str = "FIFI_RAON_MOE_EVICT_COLD_BOOT_EMBED";
-
-fn parse_cold_boot_embed_env(raw: Option<&str>) -> Result<bool, EngError> {
-    Ok(prog_kv::parse_tristate_switch(ENV_RAON_COLD_BOOT_EMBED, raw)?.unwrap_or(false))
-}
-
-fn raon_cold_boot_embed_enabled() -> Result<bool, EngError> {
-    let raw = match std::env::var(ENV_RAON_COLD_BOOT_EMBED) {
-        Ok(v) => Some(v),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(EngError::BadRequest(format!(
-                "{ENV_RAON_COLD_BOOT_EMBED} must be valid UTF-8"
-            )));
-        }
-    };
-    parse_cold_boot_embed_env(raw.as_deref())
-}
 
 /// The recipe entry of layer `layer`.
 fn layer_recipe(spec: Raon1Spec, hy: &Hyper, layer: usize) -> Layer {
@@ -410,9 +385,6 @@ pub(crate) struct Raon1Device {
     moe_heat: Option<StepMoeHeat>,
     /// Opt-in physical routed-MoE expert store & cost-bounded eviction controller (`FIFI_MOE_EVICT=1`).
     expert_store: Option<CompactedExpertStore>,
-    /// Net VRAM bytes reserved by cold-boot eviction to keep `token_embd.weight` resident (excluded
-    /// from pooled slack restoration so idle cycles never erode startup headroom or thrash).
-    cold_boot_reserved_bytes: u64,
     /// Maps layer index -> dense routed-layer index `[0..routed_layers)` for `moe_heat`/`expert_store`.
     visit_to_routed: Vec<Option<usize>>,
     /// True while inside single-token decode so `moe_heat` separates decode from prefill heat.
@@ -598,7 +570,6 @@ impl Raon1Device {
             &dense_refs,
         )?;
         let evict_cfg = MoeEvictConfig::from_env()?;
-        let cold_boot_embed = raon_cold_boot_embed_enabled()?;
         let target_kv = context_limit.unwrap_or(MIN_CONTEXT).max(MIN_CONTEXT) as u64;
         let free_boot = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
         let fits_boot = tensors
@@ -677,7 +648,7 @@ impl Raon1Device {
             host_expert_bytes,
         )?;
         crate::family::mem::alloc_sampler::sample("raon1_weights");
-        let mut expert_store = if evict_cfg.enabled {
+        let expert_store = if evict_cfg.enabled {
             let situ_join = ffn::Join::Situ {
                 beta: hy.situ_beta,
                 linear_beta: hy.situ_linear_beta,
@@ -825,7 +796,7 @@ impl Raon1Device {
         let params = ctx.allocate(STEP_PARAMS_BYTES)?;
         params.zero_at(&stream, 0, STEP_PARAMS_BYTES)?;
         crate::family::mem::alloc_sampler::sample("raon1_tail_before");
-        let mut tail = Tail::open_chunks(
+        let tail = Tail::open_chunks(
             &ctx,
             model.weights(),
             "token_embd.weight",
@@ -836,96 +807,6 @@ impl Raon1Device {
             "raon1_tail_after",
             &[("tail_resident", i64::from(tail.is_some()))],
         );
-        let mut cold_boot_reserved_bytes = 0u64;
-        // Unranked cold-boot eviction solely to fit `token_embd.weight` (356.8 MiB) for CUDA Graph
-        // replay is disabled by default: RTX 3090 qualification proved unranked cold decode misses
-        // (+6 ms/tok) outweigh CUDA Graph savings (~1 ms/tok).
-        if tail.is_none()
-            && !cold_boot_embed
-            && expert_store.is_some()
-            && model
-                .weights()
-                .header()
-                .tensor("token_embd.weight")
-                .is_some_and(|t| EmbedTable::gathers(t.ggml_type()))
-        {
-            eprintln!(
-                "raon1 cuda: moe_evict skipped unranked cold-boot eviction for token_embd.weight (CUDA Graph unlock alone regresses decode without heat; pooled={pooled})"
-            );
-        }
-        if tail.is_none()
-            && cold_boot_embed
-            && let (Some(store), Some(heat)) = (expert_store.as_mut(), moe_heat.as_ref())
-            && let Some(emb_tensor) = model.weights().header().tensor("token_embd.weight")
-            && EmbedTable::gathers(emb_tensor.ggml_type())
-        {
-            let emb_bytes = emb_tensor.byte_len();
-            let free_before = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
-            let need = emb_bytes
-                .saturating_add(DEVICE.embedding_table_reserve)
-                .saturating_add(32 << 20);
-            if free_before < need {
-                let deficit_bytes = need - free_before;
-                let boot_demand = MemoryPressureDemand {
-                    deficit_bytes,
-                    slack_bytes: 0,
-                    prefill_active: false,
-                    prefill_chunk_tokens: CHUNK,
-                    allow_cold_boot: true,
-                    force_restore_all: false,
-                    ..Default::default()
-                };
-                if let Some(plan) = heat
-                    .with_epoch_tracker(|tracker| store.plan(tracker, boot_demand))
-                    .filter(|p| !p.is_noop() && p.resulting_net_reclaimed_bytes >= deficit_bytes)
-                {
-                    let applied = heat.with_epoch_tracker(|tracker| {
-                        store.apply_plan(&ctx, &stream, tracker, &plan)
-                    });
-                    if let Some(Ok((mig, _partial))) = applied
-                        && mig.evicted_delta > 0
-                    {
-                        tail = Tail::open_chunks(
-                            &ctx,
-                            model.weights(),
-                            "token_embd.weight",
-                            (vocab, HIDDEN),
-                            CHUNK,
-                        )?;
-                        if tail.is_some() {
-                            let rep = store.report();
-                            cold_boot_reserved_bytes = rep.net_reclaimed_bytes;
-                            let free_after = u64::try_from(ctx.memory_info()?.free).unwrap_or(0);
-                            eprintln!(
-                                "raon1 cuda: moe_evict cold-boot unlocked resident token_embd.weight + CUDA Graph replay (evicted {}/{} across {} layers, net {:.1} MiB, free {:.1} -> {:.1} MiB)",
-                                rep.evicted_experts,
-                                rep.total_experts,
-                                mig.layers_changed,
-                                rep.net_reclaimed_bytes as f64 / (1024.0 * 1024.0),
-                                free_before as f64 / (1024.0 * 1024.0),
-                                free_after as f64 / (1024.0 * 1024.0),
-                            );
-                        } else {
-                            // Uncompensated eviction: drop compacted banks and reload full stacks
-                            // directly from GGUF so rollback succeeds even under tight VRAM.
-                            let rb_res = heat.with_epoch_tracker(|tracker| {
-                                store.restore_all_from_gguf_for_startup_rollback(
-                                    &ctx, &stream, tracker,
-                                )
-                            });
-                            if let Some(Err(err)) = rb_res {
-                                return Err(err);
-                            }
-                            eprintln!(
-                                "raon1 cuda: moe_evict cold-boot could not fit token_embd.weight (free_before={:.1} MiB, need={:.1} MiB); rolled back cleanly",
-                                free_before as f64 / (1024.0 * 1024.0),
-                                need as f64 / (1024.0 * 1024.0),
-                            );
-                        }
-                    }
-                }
-            }
-        }
         let trained_ceiling = if expert_store.is_some() || (prog_active && pooled) {
             logical_max.max(ceiling)
         } else {
@@ -982,7 +863,6 @@ impl Raon1Device {
             step_pos: Cell::new(false),
             moe_heat,
             expert_store,
-            cold_boot_reserved_bytes,
             visit_to_routed,
             moe_heat_is_decode: Cell::new(false),
             pooled,
@@ -1109,13 +989,12 @@ impl Raon1Device {
     }
 
     pub(crate) fn would_restore_on_slack(&self, slack_bytes: u64, prefill_active: bool) -> bool {
-        let usable = slack_bytes.saturating_sub(self.cold_boot_reserved_bytes);
         prog_kv::moe_would_demand(
             self.expert_store.as_ref(),
             self.moe_heat.as_ref(),
             &self.ctx,
             None,
-            Some((usable, true)),
+            Some((slack_bytes, true)),
             prefill_active,
             CHUNK,
         )
@@ -1148,7 +1027,6 @@ impl Raon1Device {
             &self.stream,
             "raon1",
             CHUNK,
-            self.cold_boot_reserved_bytes,
             true,
             op,
             || {
@@ -2364,17 +2242,6 @@ mod tests {
         assert!(parse_max_context("2049").is_err());
         assert!(parse_max_context("524544").is_err());
         assert!(parse_max_context("abc").is_err());
-    }
-
-    #[test]
-    fn parse_cold_boot_embed_env_defaults_off_and_fails_closed() {
-        assert!(!parse_cold_boot_embed_env(None).unwrap());
-        assert!(!parse_cold_boot_embed_env(Some("")).unwrap());
-        assert!(!parse_cold_boot_embed_env(Some("0")).unwrap());
-        assert!(!parse_cold_boot_embed_env(Some("false")).unwrap());
-        assert!(parse_cold_boot_embed_env(Some("1")).unwrap());
-        assert!(parse_cold_boot_embed_env(Some("true")).unwrap());
-        assert!(parse_cold_boot_embed_env(Some("maybe")).is_err());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Raw FFI to inference_cuda_block_ops_launch of native/resident/block_ops.cu (declared in
+//! Raw FFI to inference_cuda_block_ops_launch_mode of native/resident/block_ops.cu (declared in
 //! native/resident/block_ops.h). Child of native::resident.
 //!
 //! Safety invariants this module relies on:
