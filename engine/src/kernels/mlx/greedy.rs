@@ -440,9 +440,8 @@ mod qwen36_head_bench {
                 let h_val =
                     f32::from_le_bytes(h_health.host_bytes().unwrap()[..4].try_into().unwrap());
                 assert!(h_val.is_finite());
-                let tok =
-                    scan_greedy_bytes(&h_log, dtype, Q36_VOCAB, Q36_VOCAB as usize, "bench")
-                        .unwrap();
+                let tok = scan_greedy_bytes(&h_log, dtype, Q36_VOCAB, Q36_VOCAB as usize, "bench")
+                    .unwrap();
                 scan_ns += t1.elapsed().as_nanos();
                 std::hint::black_box(tok);
             }

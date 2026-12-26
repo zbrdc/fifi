@@ -264,7 +264,12 @@ impl TokenStepper for Q36Step<'_> {
             })
     }
 
-    fn next_token(&mut self, token: u32, sampler: &mut Sampler, sampler_vocab: usize) -> Result<u32> {
+    fn next_token(
+        &mut self,
+        token: u32,
+        sampler: &mut Sampler,
+        sampler_vocab: usize,
+    ) -> Result<u32> {
         let vocab = self.decoder.weights.shape.vocab;
         if self.first_logits.is_none() && sampler.can_take_device_greedy_vocab(sampler_vocab, vocab)
         {
