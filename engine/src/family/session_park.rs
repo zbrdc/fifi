@@ -10547,6 +10547,16 @@ impl SessionParkStore {
         let explicit_env = parse_env_opt("FIFI_HONEYCOMB_SESSION_PARK")?.is_some();
         let mut cfg = SessionParkConfig::from_env_with_default(default_mode)?;
         if !cfg.any_armed() {
+            if cfg.pressure_demote {
+                return Self::demotion_only_loop_step_store(
+                    ctx,
+                    spec,
+                    q8_kv,
+                    cfg,
+                    host_budget,
+                    admission.is_integrated,
+                );
+            }
             let decision = admission.plan_decision(
                 cfg.effective_mode(),
                 explicit_env,
@@ -10559,6 +10569,7 @@ impl SessionParkStore {
             );
             return Ok((None, None));
         }
+        Self::refuse_packed_kv_for_spec(spec)?;
         apply_elastic_host_park_budget(&mut cfg, host_budget)?;
         let decision = admission.plan_decision(
             cfg.effective_mode(),
@@ -10580,13 +10591,53 @@ impl SessionParkStore {
         Ok((Some(store), shared))
     }
 
+    fn demotion_only_loop_step_store(
+        ctx: &CudaContext,
+        spec: &StepPlanSpec,
+        q8_kv: bool,
+        mut cfg: SessionParkConfig,
+        host_budget: Option<u64>,
+        is_integrated: bool,
+    ) -> Result<OpenedSessionPark, EngError> {
+        let prepared = (|| -> Result<(), EngError> {
+            Self::refuse_packed_kv_for_spec(spec)?;
+            apply_elastic_host_park_budget(&mut cfg, host_budget)?;
+            let nvme_raw = parse_env_opt("FIFI_HONEYCOMB_NVME_DIR")?;
+            if let NvmeDirOverride::Explicit(path) = parse_nvme_dir_override(nvme_raw.as_deref()) {
+                cfg.nvme_dir = Some(path);
+            }
+            cfg.validate_demotion_only()?;
+            cfg.apply_env_direct_io_policy(host_budget, is_integrated, spec.family)
+        })();
+        if let Err(err) = prepared {
+            eprintln!(
+                "session park: pressure demotion disabled: {}",
+                err.describe()
+            );
+            return Ok((None, None));
+        }
+        match Self::from_loop_step_config(ctx, spec, q8_kv, cfg) {
+            Ok(store) => Ok((Some(store), None)),
+            Err(err) => {
+                eprintln!(
+                    "session park: pressure demotion disabled: {}",
+                    err.describe()
+                );
+                Ok((None, None))
+            }
+        }
+    }
+
     pub(crate) fn from_loop_step_config(
         ctx: &CudaContext,
         spec: &StepPlanSpec,
         q8_kv: bool,
         cfg: SessionParkConfig,
     ) -> Result<Self, EngError> {
-        let (ns_spec, ns, ident) = namespace_for_loop_step(spec, q8_kv, cfg.block_tokens);
+        let recurrent_kind =
+            park_recurrent_kind_from_step(spec.delta_slots, Some(spec.recurrent_kind))?;
+        let (ns_spec, ns, ident) =
+            namespace_for_loop_step_with_kind(spec, q8_kv, cfg.block_tokens, recurrent_kind);
         let mut store = Self::new_cuda(
             ctx,
             cfg,
@@ -10599,6 +10650,7 @@ impl SessionParkStore {
             q8_kv,
         )?
         .with_namespace_spec(ns_spec);
+        store.recurrent_kind = recurrent_kind;
         store.kv_transform = spec.kv_transform;
         Ok(store)
     }
@@ -10639,6 +10691,19 @@ impl SessionParkStore {
             )?;
         }
         Ok(())
+    }
+
+    fn refuse_packed_kv_for_spec(spec: &StepPlanSpec) -> Result<(), EngError> {
+        Self::refuse_packed_kv_formats(
+            spec.kv_pair
+                .into_iter()
+                .chain(
+                    spec.visit_kv_pairs
+                        .iter()
+                        .flat_map(|pairs| pairs.iter().copied()),
+                )
+                .flat_map(|pair| [pair.k, pair.v]),
+        )
     }
 
     /// Refuses the first format in `formats` that is neither floating point nor `Int8G32`.
@@ -10831,17 +10896,7 @@ impl SessionParkStore {
                 .map_err(|_| bad_request("head_dim overflows usize"))?;
             (single, hkv, hd, q8, first.transform)
         };
-        let recurrent_kind = match state.recurrent_kind() {
-            Some(StepRecurrentKind::DeltaNet) => RecurrentKind::DeltaNet,
-            Some(StepRecurrentKind::DeltaProduct) => {
-                return Err(bad_request(
-                    "SessionParkStore does not support RecurrentKind::DeltaProduct",
-                ));
-            }
-            Some(StepRecurrentKind::Conv) => RecurrentKind::ConvOnly,
-            Some(StepRecurrentKind::Mamba) => RecurrentKind::Mamba,
-            None => RecurrentKind::None,
-        };
+        let recurrent_kind = park_recurrent_kind_from_step(delta_slots, state.recurrent_kind())?;
         let instance_id = NEXT_STORE_INSTANCE.fetch_add(1, Ordering::Relaxed);
         let (ns_spec, ns, ident) = namespace_for_step_state(
             header,
@@ -10960,12 +11015,13 @@ impl SessionParkStore {
         self.set_identity(ns, ident);
     }
 
-    /// Validates every attention slot's KV transform AND stored format against the store's
-    /// identity. The format arm closes U-12: the park identity derives its format from a
-    /// `q8_kv` bool (`namespace_for_loop_step`/`namespace_for_step_state`), so a state whose
-    /// actual `k_format`/`v_format` diverges from that bool must fail closed rather than
-    /// restore wrong-format KV. Production construction already restricts park formats to
-    /// F16/Int8G32 (see `docs/reviews/2026-12-16-u12-park-format-check.md`); this makes the
+    /// Validates every attention slot's KV transform, stored format, and recurrent mixer kind
+    /// against the store's identity. The format arm closes U-12: the park identity derives its
+    /// format from a `q8_kv` bool (`namespace_for_loop_step_with_kind`/`namespace_for_step_state`),
+    /// so a state whose actual `k_format`/`v_format` diverges from that bool must fail closed
+    /// rather than restore wrong-format KV. For `delta_slots > 0`, `state.recurrent_kind()` must
+    /// also match `self.recurrent_kind`. Production construction already restricts park formats
+    /// to F16/Int8G32 (see `docs/reviews/2026-12-16-u12-park-format-check.md`); this makes the
     /// invariant machine-enforced.
     fn ensure_loop_step_kv_compatible(&self, state: &State) -> Result<(), EngError> {
         let expected = if self.q8_kv {
@@ -10994,6 +11050,16 @@ impl SessionParkStore {
                 return Err(bad_request(format!(
                     "loop step anchor KV format mismatch at slot {slot}: state has {:?}/{:?}, store expects {expected:?}/{expected_v:?}",
                     spec.k_format, spec.v_format
+                )));
+            }
+        }
+        if self.delta_slots > 0 {
+            let state_kind =
+                park_recurrent_kind_from_step(self.delta_slots, state.recurrent_kind())?;
+            if state_kind != self.recurrent_kind {
+                return Err(bad_request(format!(
+                    "loop step anchor recurrent kind mismatch: state has {state_kind:?}, store expects {:?}",
+                    self.recurrent_kind
                 )));
             }
         }
@@ -13147,6 +13213,27 @@ fn zero_loop_step_kv_from_row(
 }
 
 #[cfg(any(test, feature = "native-cuda"))]
+fn park_recurrent_kind_from_step(
+    delta_slots: usize,
+    kind: Option<StepRecurrentKind>,
+) -> Result<RecurrentKind, EngError> {
+    if delta_slots == 0 {
+        return Ok(RecurrentKind::None);
+    }
+    match kind {
+        Some(StepRecurrentKind::DeltaNet) => Ok(RecurrentKind::DeltaNet),
+        Some(StepRecurrentKind::DeltaProduct) => Err(bad_request(
+            "SessionParkStore does not support RecurrentKind::DeltaProduct",
+        )),
+        Some(StepRecurrentKind::Conv) => Ok(RecurrentKind::ConvOnly),
+        Some(StepRecurrentKind::Mamba) => Ok(RecurrentKind::Mamba),
+        None => Err(bad_request(
+            "SessionParkStore requires a recurrent kind when delta_slots > 0",
+        )),
+    }
+}
+
+#[cfg(any(test, feature = "native-cuda"))]
 fn mix_step_state_recurrent_digest(base: [u8; 32], kind: RecurrentKind) -> [u8; 32] {
     let tag: &[u8] = match kind {
         RecurrentKind::None | RecurrentKind::DeltaNet => return base,
@@ -13266,10 +13353,11 @@ fn qwen36_plane_offsets(kv: &KvPool, ordinal: usize) -> Result<Vec<usize>, EngEr
 }
 
 #[cfg(feature = "native-cuda")]
-fn namespace_for_loop_step(
+fn namespace_for_loop_step_with_kind(
     spec: &StepPlanSpec,
     q8_kv: bool,
     block_tokens: usize,
+    recurrent_kind: RecurrentKind,
 ) -> (CausalNamespaceSpec, CausalChunkNamespace, ParkIdentity) {
     let fmt = if q8_kv {
         KvFormat::Int8 {
@@ -13280,21 +13368,24 @@ fn namespace_for_loop_step(
         KvFormat::F16
     };
     let (rot_dims, rope_sections, freq_base, rope_factor, original_context) = spec.rope_params;
-    let layout_digest = RopeAndLayoutSpec {
-        k_format: fmt,
-        v_format: fmt,
-        heads_kv: spec.heads_kv,
-        head_dim: spec.head_dim,
-        block_tokens,
-        attend_slots: spec.attend_slots,
-        delta_slots: spec.delta_slots,
-        rot_dims,
-        rope_sections,
-        freq_base,
-        rope_factor,
-        original_context,
-    }
-    .digest_with_transform(true, spec.kv_transform);
+    let layout_digest = mix_step_state_recurrent_digest(
+        RopeAndLayoutSpec {
+            k_format: fmt,
+            v_format: fmt,
+            heads_kv: spec.heads_kv,
+            head_dim: spec.head_dim,
+            block_tokens,
+            attend_slots: spec.attend_slots,
+            delta_slots: spec.delta_slots,
+            rot_dims,
+            rope_sections,
+            freq_base,
+            rope_factor,
+            original_context,
+        }
+        .digest_with_transform(true, spec.kv_transform),
+        recurrent_kind,
+    );
     let ns_spec = CausalNamespaceSpec {
         model_digest: spec.model_digest,
         tokenizer_digest: spec.tokenizer_digest,
@@ -21863,9 +21954,20 @@ mod tests {
                 tokenizer_digest: tok_b,
                 ..spec_a.clone()
             };
-            let (_, _, id_a) = namespace_for_loop_step(&spec_a, true, 128);
-            let (_, _, id_adp) = namespace_for_loop_step(&spec_diff_adp, true, 128);
-            let (_, _, id_tok) = namespace_for_loop_step(&spec_diff_tok, true, 128);
+            let (_, _, id_a) =
+                namespace_for_loop_step_with_kind(&spec_a, true, 128, RecurrentKind::DeltaNet);
+            let (_, _, id_adp) = namespace_for_loop_step_with_kind(
+                &spec_diff_adp,
+                true,
+                128,
+                RecurrentKind::DeltaNet,
+            );
+            let (_, _, id_tok) = namespace_for_loop_step_with_kind(
+                &spec_diff_tok,
+                true,
+                128,
+                RecurrentKind::DeltaNet,
+            );
             assert_ne!(id_a.template, id_adp.template);
             assert_ne!(id_a.template, id_tok.template);
         }
@@ -24157,6 +24259,71 @@ mod tests {
         assert_ne!(
             s_mamba.rope_and_layout_digest,
             s_conv.rope_and_layout_digest
+        );
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn loop_step_park_recurrent_kind_namespace_and_packed_kv_refusal() {
+        use crate::family::kv_format::{KvPlanePair, KvTransformMeta};
+        assert_eq!(
+            park_recurrent_kind_from_step(0, Some(StepRecurrentKind::DeltaProduct)).unwrap(),
+            RecurrentKind::None
+        );
+        assert_eq!(
+            park_recurrent_kind_from_step(1, Some(StepRecurrentKind::Mamba)).unwrap(),
+            RecurrentKind::Mamba
+        );
+        assert!(park_recurrent_kind_from_step(1, Some(StepRecurrentKind::DeltaProduct)).is_err());
+        assert!(park_recurrent_kind_from_step(1, None).is_err());
+
+        let base_spec = StepPlanSpec::with_geometry(
+            "loop-park-parity",
+            1,
+            16,
+            32,
+            1,
+            32,
+            2,
+            128,
+            true,
+            (0, [0; 4], 10_000.0, 1.0, 4096),
+        );
+        let ns_delta =
+            namespace_for_loop_step_with_kind(&base_spec, true, 128, RecurrentKind::DeltaNet).0;
+        let ns_mamba =
+            namespace_for_loop_step_with_kind(&base_spec, true, 128, RecurrentKind::Mamba).0;
+        let ns_conv =
+            namespace_for_loop_step_with_kind(&base_spec, true, 128, RecurrentKind::ConvOnly).0;
+        assert_ne!(
+            ns_delta.rope_and_layout_digest,
+            ns_mamba.rope_and_layout_digest
+        );
+        assert_ne!(
+            ns_delta.rope_and_layout_digest,
+            ns_conv.rope_and_layout_digest
+        );
+        assert_ne!(
+            ns_mamba.rope_and_layout_digest,
+            ns_conv.rope_and_layout_digest
+        );
+
+        assert!(
+            SessionParkStore::refuse_packed_kv_for_spec(
+                &base_spec.clone().with_kv_pair(KvPlanePair::INT8_G32)
+            )
+            .is_ok()
+        );
+        let packed = KvPlanePair::uniform(KvFormat::INT4_G32, KvTransformMeta::NONE);
+        assert!(
+            SessionParkStore::refuse_packed_kv_for_spec(&base_spec.clone().with_kv_pair(packed))
+                .is_err()
+        );
+        assert!(
+            SessionParkStore::refuse_packed_kv_for_spec(
+                &base_spec.with_visit_kv_pairs(vec![packed]).unwrap()
+            )
+            .is_err()
         );
     }
 }
