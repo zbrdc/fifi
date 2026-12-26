@@ -21,6 +21,15 @@ fn settings(
 }
 
 fn draw(ctx: &CudaContext, stream: &DeviceStream, logits: &[f32], params: SampleParams) -> u32 {
+    draw_with_status(ctx, stream, logits, params).0
+}
+
+fn draw_with_status(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    logits: &[f32],
+    params: SampleParams,
+) -> (u32, u32) {
     let n = logits.len();
     let l = testkit::upload_f32(ctx, logits);
     let probs = testkit::upload_filled(ctx, 0, n * 4);
@@ -42,7 +51,29 @@ fn draw(ctx: &CudaContext, stream: &DeviceStream, logits: &[f32], params: Sample
     .expect("sample");
     stream.synchronize().expect("drain");
     let bytes = testkit::read_bytes(ctx, &token, 4);
-    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    let state = testkit::read_bytes(ctx, &status, 4);
+    (
+        u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        u32::from_le_bytes([state[0], state[1], state[2], state[3]]),
+    )
+}
+
+#[test]
+fn isolated_nan_logit_sets_status_bit_4() {
+    if !testkit::device_present("sampler isolated nan") {
+        return;
+    }
+    let ctx = CudaContext::new().expect("context");
+    let stream = ctx.stream().expect("stream");
+    let mut logits = vec![0.0f32; 64];
+    logits[9] = 5.0;
+    logits[37] = f32::NAN;
+    let (_, greedy_status) =
+        draw_with_status(&ctx, &stream, &logits, settings(0.0, 0, 1.0, 0.0, 7, 0));
+    assert_ne!(greedy_status & 4, 0, "greedy status={greedy_status:#x}");
+    let (_, sampled_status) =
+        draw_with_status(&ctx, &stream, &logits, settings(1.0, 0, 1.0, 0.0, 7, 0));
+    assert_ne!(sampled_status & 4, 0, "sampled status={sampled_status:#x}");
 }
 
 #[test]

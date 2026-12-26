@@ -41,6 +41,7 @@
 #include "device.h"
 #include "quant_blocks.h"
 #include "resident/attn_decode_q8.h"
+#include "resident/env_switch.cuh"
 #include "resident/multi_row.h"
 #include "resident/attn_split_reduce.cuh"
 #include "resident/hadamard_fwht.cuh"
@@ -1963,32 +1964,27 @@ bool valid(const inference_cuda_attn_decode_q8_args *a) {
 // set_arms): feature-disabled builds compile none of it.
 
 bool register_v_enabled() {
-    // Set INFERENCE_CUDA_KV8_ATTN_R1=0 before startup to restore the original kernel.
-    static const bool enabled = [] {
-        const char *value = std::getenv("INFERENCE_CUDA_KV8_ATTN_R1");
-        return value == nullptr || (value[0] == '1' && value[1] == '\0');
-    }();
+    // Set INFERENCE_CUDA_KV8_ATTN_R1=0/false/off before startup to restore the original kernel.
+    static const bool enabled = fifi_cuda_env::parse_default_on_named(
+        "INFERENCE_CUDA_KV8_ATTN_R1", std::getenv("INFERENCE_CUDA_KV8_ATTN_R1"));
     return enabled;
 }
 
 bool v_prefetch_enabled() {
-    // Enabled by default; set INFERENCE_CUDA_KV8_ATTN_V_PREFETCH=0 before startup to restore
-    // the legacy unbatched register-V kernel. Read ONCE per process, like register_v_enabled;
-    // qualification builds toggle arms per launch through t_force_prefetch below.
-    static const bool enabled = [] {
-        const char *value = std::getenv("INFERENCE_CUDA_KV8_ATTN_V_PREFETCH");
-        return value == nullptr || !(value[0] == '0' && value[1] == '\0');
-    }();
+    // Enabled by default; set INFERENCE_CUDA_KV8_ATTN_V_PREFETCH=0/false/off before startup to
+    // restore the legacy unbatched register-V kernel. Read ONCE per process, like
+    // register_v_enabled; qualification builds toggle arms per launch through t_force_prefetch.
+    static const bool enabled = fifi_cuda_env::parse_default_on_named(
+        "INFERENCE_CUDA_KV8_ATTN_V_PREFETCH",
+        std::getenv("INFERENCE_CUDA_KV8_ATTN_V_PREFETCH"));
     return enabled;
 }
 
 bool peak_enabled() {
-    // Enabled by default; set INFERENCE_CUDA_KV8_ATTN_PEAK=0 before startup to fall back to
-    // the bitwise-equal prefetch register-V kernel. Read ONCE per process.
-    static const bool enabled = [] {
-        const char *value = std::getenv("INFERENCE_CUDA_KV8_ATTN_PEAK");
-        return value == nullptr || !(value[0] == '0' && value[1] == '\0');
-    }();
+    // Enabled by default; set INFERENCE_CUDA_KV8_ATTN_PEAK=0/false/off before startup to fall
+    // back to the bitwise-equal prefetch register-V kernel. Read ONCE per process.
+    static const bool enabled = fifi_cuda_env::parse_default_on_named(
+        "INFERENCE_CUDA_KV8_ATTN_PEAK", std::getenv("INFERENCE_CUDA_KV8_ATTN_PEAK"));
     return enabled;
 }
 

@@ -24,6 +24,7 @@
 #include <type_traits>
 
 #include "prefill/gemm_q_common.cuh"
+#include "resident/env_switch.cuh"
 #include "resident/gguf_decode.cuh"
 
 namespace gemm_q_ampere {
@@ -154,24 +155,22 @@ enum CbMmidTileCode : int {
 
 /* Capability-aware tri-state policy for compact 2-CTA/SM grouped codebook tiles:
  *   cc_major < 8 -> always false (explicit opt-in never bypasses architecture compatibility)
- *   "0"          -> explicit rollback to legacy 64x16/64x32/64x64/128x128 tiles everywhere
- *   "1"          -> explicit opt-in on any Ampere+ card (sm_80+)
- *   unset/other  -> automatically enabled on qualified sm_86 hardware; other sm_80+ cards
- *                   keep legacy tiles until live serving performance is qualified.
+ *   "0"/"false"/"off" -> explicit rollback to legacy 64x16/64x32/64x64/128x128 tiles everywhere
+ *   "1"/"true"/"on"   -> explicit opt-in on any Ampere+ card (sm_80+)
+ *   unset             -> automatically enabled on qualified sm_86 hardware; other sm_80+ cards
+ *                        keep legacy tiles until live serving performance is qualified.
+ *   other set value   -> fails closed (false).
  * Read once per process per device. Bitwise identical to legacy tiles. */
 constexpr bool gemm_q_codebook_compact_selected(const char *value, int cc_major, int cc_minor) {
-    if (cc_major < 8) return false;
-    if (value != nullptr && value[0] == '0' && value[1] == '\0') return false;
-    if (value != nullptr && value[0] == '1' && value[1] == '\0') return true;
-    return cc_major == 8 && cc_minor == 6;
+    return fifi_cuda_env::tri_state_sm86_default_selected(value, cc_major, cc_minor);
 }
 
 static_assert(gemm_q_codebook_compact_selected(nullptr, 8, 6),
               "compact codebook default on qualified sm_86");
-static_assert(gemm_q_codebook_compact_selected("", 8, 6),
-              "compact codebook empty string keeps sm_86 default");
-static_assert(gemm_q_codebook_compact_selected("bogus", 8, 6),
-              "compact codebook unknown string keeps sm_86 default");
+static_assert(!gemm_q_codebook_compact_selected("", 8, 6),
+              "compact codebook empty string fails closed");
+static_assert(!gemm_q_codebook_compact_selected("bogus", 8, 6),
+              "compact codebook unknown string fails closed");
 static_assert(!gemm_q_codebook_compact_selected("0", 8, 6),
               "compact codebook explicit rollback on sm_86");
 static_assert(gemm_q_codebook_compact_selected("1", 8, 6),

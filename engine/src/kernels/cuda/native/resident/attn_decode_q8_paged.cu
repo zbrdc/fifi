@@ -10,6 +10,7 @@
 #include "abi.h"
 #include "device.h"
 #include "resident/attn_decode_q8.h"
+#include "resident/env_switch.cuh"
 #include "resident/kv_decode_primitives.cuh"
 
 namespace {
@@ -863,16 +864,14 @@ attn_q8_peak_paged_part_k(Args a, int first_key, int key_count, int output_group
 
 bool paged_peak_enabled() {
     static const bool enabled = [] {
-        const char *r1 = std::getenv("INFERENCE_CUDA_KV8_ATTN_R1");
-        if (r1 != nullptr && std::strcmp(r1, "1") != 0) {
-            return false;
-        }
-        const char *pref = std::getenv("INFERENCE_CUDA_KV8_ATTN_V_PREFETCH");
-        if (pref != nullptr && pref[0] == '0' && pref[1] == '\0') {
-            return false;
-        }
-        const char *peak = std::getenv("INFERENCE_CUDA_KV8_ATTN_PEAK");
-        return peak == nullptr || !(peak[0] == '0' && peak[1] == '\0');
+        const bool r1 = fifi_cuda_env::parse_default_on_named(
+            "INFERENCE_CUDA_KV8_ATTN_R1", std::getenv("INFERENCE_CUDA_KV8_ATTN_R1"));
+        const bool pref = fifi_cuda_env::parse_default_on_named(
+            "INFERENCE_CUDA_KV8_ATTN_V_PREFETCH",
+            std::getenv("INFERENCE_CUDA_KV8_ATTN_V_PREFETCH"));
+        const bool peak = fifi_cuda_env::parse_default_on_named(
+            "INFERENCE_CUDA_KV8_ATTN_PEAK", std::getenv("INFERENCE_CUDA_KV8_ATTN_PEAK"));
+        return r1 && pref && peak;
     }();
     return enabled;
 }

@@ -13,6 +13,7 @@
 
 #include <type_traits>
 #include "gemm_q_common.cuh"
+#include "resident/env_switch.cuh"
 
 namespace gemm_q_ampere {
 
@@ -2107,25 +2108,30 @@ inline cudaError_t launch_typed_mmid_tile(
 
 /* Policy for the 128x64 (2 CTAs/SM) cp.async.cg.16 raw-staged NVFP4 MMID path
  * on large MoE prefill chunks (mean > 64 tokens/expert):
- *   "0" -> explicit rollback to legacy 128x128/64x64 on every card
- *   "1" -> explicit opt-in on any Ampere+ card
- *   unset / other -> enabled by default on qualified sm_86 hardware; other
- *   compute capabilities keep legacy dispatch until qualified on hardware. */
+ *   cc_major < 8 -> always false (explicit opt-in never bypasses sm_80+ requirement)
+ *   "0"/"false"/"off" -> explicit rollback to legacy 128x128/64x64 on every card
+ *   "1"/"true"/"on" -> explicit opt-in on any Ampere+ card (sm_80+)
+ *   unset -> enabled by default on qualified sm_86 hardware; other compute
+ *   capabilities keep legacy dispatch until qualified on hardware.
+ *   any other set value (empty/unknown) -> fails closed (false). */
 constexpr bool nvfp4_mmid_fast_selected(const char *value, int cc_major, int cc_minor) {
-    if (value != nullptr && value[0] == '0' && value[1] == '\0') return false;
-    if (value != nullptr && value[0] == '1' && value[1] == '\0') return true;
-    return cc_major == 8 && cc_minor == 6;
+    return fifi_cuda_env::tri_state_sm86_default_selected(value, cc_major, cc_minor);
 }
 
 static_assert(nvfp4_mmid_fast_selected(nullptr, 8, 6), "nvfp4 mmid fast default on qualified sm_86");
-static_assert(nvfp4_mmid_fast_selected("", 8, 6), "nvfp4 mmid fast empty keeps sm_86 default");
+static_assert(!nvfp4_mmid_fast_selected("", 8, 6), "nvfp4 mmid fast empty fails closed");
+static_assert(!nvfp4_mmid_fast_selected("bogus", 8, 6), "nvfp4 mmid fast bogus fails closed");
 static_assert(!nvfp4_mmid_fast_selected("0", 8, 6), "nvfp4 mmid fast explicit rollback on sm_86");
+static_assert(!nvfp4_mmid_fast_selected("false", 8, 6), "nvfp4 mmid fast word rollback on sm_86");
 static_assert(nvfp4_mmid_fast_selected("1", 8, 6), "nvfp4 mmid fast explicit opt-in on sm_86");
+static_assert(nvfp4_mmid_fast_selected("true", 8, 6), "nvfp4 mmid fast word opt-in on sm_86");
 static_assert(!nvfp4_mmid_fast_selected(nullptr, 8, 9), "nvfp4 mmid fast stays opt-in on sm_89");
 static_assert(nvfp4_mmid_fast_selected("1", 8, 9), "nvfp4 mmid fast explicit opt-in on sm_89");
 static_assert(!nvfp4_mmid_fast_selected("0", 8, 9), "nvfp4 mmid fast rollback on sm_89");
 static_assert(!nvfp4_mmid_fast_selected(nullptr, 8, 0), "nvfp4 mmid fast stays opt-in on sm_80");
 static_assert(!nvfp4_mmid_fast_selected(nullptr, 7, 5), "nvfp4 mmid fast stays off on sm_75");
+static_assert(!nvfp4_mmid_fast_selected("1", 7, 5),
+              "nvfp4 mmid fast explicit =1 never bypasses sm_80+ requirement");
 
 inline bool nvfp4_mmid_fast_enabled(int device) {
     static std::atomic<int> cached[64]{};

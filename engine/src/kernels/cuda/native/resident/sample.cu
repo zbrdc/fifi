@@ -141,9 +141,15 @@ __global__ void sample_kernel(const float *logits, float *probs, int n, float te
     if (t == 0) status[0] = 0u;
     __syncthreads();
     float local_max = -INFINITY;
-    for (int i = t; i < n; i += kThreads) local_max = fmaxf(local_max, logits[i]);
+    bool local_nan = false;
+    for (int i = t; i < n; i += kThreads) {
+        const float v = logits[i];
+        local_nan |= isnan(v);
+        local_max = fmaxf(local_max, v);
+    }
+    const int any_nan = __syncthreads_or(local_nan ? 1 : 0);
     const float peak = block_max(local_max);
-    if (t == 0 && !isfinite(peak)) atomicOr(status, 4u);
+    if (t == 0 && (!isfinite(peak) || any_nan != 0)) atomicOr(status, 4u);
 
     if (!(temperature > 0.0f)) {
         /* Greedy: the lowest id among the maxima. The peak is already the block max of

@@ -9,6 +9,7 @@
 #include "device.h"
 #include "mma_f16.cuh"
 #include "resident/attn_split_reduce.cuh"
+#include "resident/env_switch.cuh"
 #include "resident/hadamard_fwht.cuh"
 #include "resident/log_query_scale.cuh"
 #include "resident/relative_attention.h"
@@ -2545,10 +2546,8 @@ void launch_split_format(const Args &a, float *split_scratch, int splits, cudaSt
 }
 
 inline bool rel_tile_v2_enabled() {
-    static const bool enabled = []() {
-        const char *env = std::getenv("FIFI_CUDA_REL_TILE_V2");
-        return env != nullptr && strcmp(env, "1") == 0;
-    }();
+    static const bool enabled = fifi_cuda_env::parse_default_off_named(
+        "FIFI_CUDA_REL_TILE_V2", std::getenv("FIFI_CUDA_REL_TILE_V2"));
     return enabled;
 }
 

@@ -1905,9 +1905,9 @@ fn attn_decode_q8_prefetch_arm_is_bit_equal() {
         return;
     }
     // The arms and the attrs below target the register-V kernels: production enables the
-    // arm only for R1 unset or exactly "1" and otherwise silently runs the original
-    // kernel, so a leg that resolved to the original kernel would fail the dispatch-tag
-    // assert below. Refuse here unless the arm is actually enabled.
+    // arm for R1 unset or trimmed ASCII 1/true/on and otherwise runs the original kernel,
+    // so a leg that resolved to the original kernel would fail the dispatch-tag assert below.
+    // Refuse here unless the arm is actually enabled.
     match std::env::var("INFERENCE_CUDA_KV8_ATTN_R1") {
         Err(std::env::VarError::NotPresent) => {}
         Ok(ref v) if v == "1" => {}
