@@ -1205,6 +1205,365 @@ fn kv_offload_of(options: &Q36Options, backend: Backend) -> Result<Option<u64>, 
     Ok(Some(bytes))
 }
 
+fn parse_gguf_sha256(options: &Q36Options, backend: Backend) -> Result<Option<String>, EngError> {
+    options
+        .gguf_sha256
+        .as_deref()
+        .map(|digest| {
+            if backend != Backend::Cuda {
+                return Err(bad("gguf_sha256 requires CUDA GGUF weights".into()));
+            }
+            if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(bad("gguf_sha256 must contain exactly 64 hex digits".into()));
+            }
+            Ok(digest.to_ascii_lowercase())
+        })
+        .transpose()
+}
+
+struct BackendMemory {
+    prefill_budget: Option<u64>,
+    budget_from_host: Option<u64>,
+    reserve: ReservePlan,
+    activation: Activation,
+    kv: KvDtype,
+    cache_limit: u64,
+    cache_source: Option<CacheSource>,
+    ignored_mlx_keys: Vec<&'static str>,
+}
+
+fn resolve_backend_memory(
+    options: &Q36Options,
+    env: &Q36Env,
+    backend: Backend,
+) -> Result<BackendMemory, EngError> {
+    // Keep MLX error order: budget, reserve, activation_dtype, kv_dtype, cache_limit.
+    // The CUDA arm refuses its keys first, reads no cache limit, and records ignored MLX keys.
+    let (prefill_budget, budget_from_host, reserve) = if backend == Backend::Mlx {
+        let explicit = at_least_one("prefill_budget_bytes", options.prefill_budget_bytes)?;
+        let from_host = explicit
+            .is_none()
+            .then(|| env.host.map(|h| h.defaults().prefill_budget_bytes))
+            .flatten();
+        let budget = explicit.or(from_host);
+        let reserve = reserve_plan(options, budget)?;
+        (budget, from_host, reserve)
+    } else {
+        refuse_cuda_key("prefill_budget_bytes", options.prefill_budget_bytes)?;
+        refuse_cuda_key(
+            "prefill_session_reserve_bytes",
+            options.prefill_session_reserve_bytes,
+        )?;
+        (None, None, ReservePlan::Explicit(0))
+    };
+    let activation = activation_of(options.activation_dtype.as_deref())?;
+    // Unlike MLX, CUDA accepts `q8` here and maps it onto the step's `KvMode` at start.
+    let kv = kv_dtype_of(options.kv_dtype.as_deref(), backend)?;
+    let (cache_limit, cache_source, ignored_mlx_keys) = if backend == Backend::Mlx {
+        let (l, s) = cache_limit(options, env)?;
+        (l, Some(s), Vec::new())
+    } else {
+        (0, None, ignored_mlx_keys_of(options))
+    };
+    Ok(BackendMemory {
+        prefill_budget,
+        budget_from_host,
+        reserve,
+        activation,
+        kv,
+        cache_limit,
+        cache_source,
+        ignored_mlx_keys,
+    })
+}
+
+struct ContextPlan {
+    context_limit: u32,
+    context_from_host: bool,
+    prefill_reserve: u64,
+    mlx_staged_cap: Option<u64>,
+    session_cap: u64,
+    prefill_chunk: u32,
+}
+
+fn resolve_context_and_reserve(
+    options: &Q36Options,
+    env: &Q36Env,
+    spec: &FamilySpec,
+    backend: Backend,
+    mem: &BackendMemory,
+) -> Result<ContextPlan, EngError> {
+    let default_ctx = spec.feed_forward.map_or(
+        if backend == Backend::Mlx {
+            MLX_DEFAULT_CONTEXT_LIMIT
+        } else {
+            DEFAULT_CONTEXT_LIMIT
+        },
+        |d| d.context_limit,
+    );
+    let max_ctx = spec.feed_forward.map_or(u32::MAX, |d| d.context_limit);
+    let mut context_limit = ranged(
+        "context_limit",
+        options.context_limit,
+        default_ctx,
+        2,
+        max_ctx,
+    )?;
+    let staged_host = (backend == Backend::Mlx
+        && spec.feed_forward.is_none()
+        && env.disk_experts != DiskExperts::Off)
+        .then(|| env.host.zip(env.experts).map(|(h, e)| h.staged(e)))
+        .flatten();
+    // A start that names no context and cannot hold the model plus reserve at the default takes
+    // the largest context fitting the derived budget (or the disk-streamed MoE fallback).
+    let mut context_from_host = false;
+    if options.context_limit.is_none()
+        && matches!(mem.reserve, ReservePlan::Derive)
+        && let (Some(budget), Some(host)) = (mem.budget_from_host, env.host)
+    {
+        let def_res =
+            derived_reserve(spec, mem.kv, mem.activation, context_limit, mem.cache_limit)?;
+        if host_plan::shortfall_text(host, budget, def_res, context_limit).is_some() {
+            let per_pos = cache_growth_per_position(spec, mem.kv, mem.activation)?;
+            let fixed = derived_reserve(spec, mem.kv, mem.activation, 0, mem.cache_limit)?;
+            let chosen = host_plan::largest_context(host, budget, per_pos, fixed).or_else(|| {
+                staged_host.and_then(|s| host_plan::largest_context(s, budget, per_pos, fixed))
+            });
+            if let Some(chosen) = chosen {
+                context_limit = chosen.min(context_limit);
+                context_from_host = true;
+            }
+        }
+    }
+    // Dense session floor: full cache growth plus DeltaNet state; `check_prefix_reuse_cap` adds
+    // the live-plus-entry rule on top when `prefix_reuse` is enabled.
+    let dense_required = if spec.feed_forward.is_some() {
+        let cache = cache_growth_per_position(spec, mem.kv, mem.activation)?
+            .checked_mul(u64::from(context_limit))
+            .ok_or_else(|| bad("the session cache bytes overflow u64".into()))?;
+        let fixed = delta_state_bytes(spec)?;
+        let req = cache
+            .checked_add(fixed)
+            .ok_or_else(|| bad("the session cap requirement overflows u64".into()))?;
+        if options.session_cap_bytes.is_some_and(|cap| cap < req) {
+            return Err(bad(format!(
+                "{} needs session_cap_bytes of at least {req} bytes for context limit {context_limit}: {cache} attention cache bytes plus {fixed} DeltaNet bytes; set or raise session_cap_bytes",
+                spec.name
+            )));
+        }
+        Some(req)
+    } else {
+        None
+    };
+    let prefill_reserve = match mem.reserve {
+        ReservePlan::Explicit(r) => r,
+        ReservePlan::Off => 0,
+        ReservePlan::Derive => {
+            derived_reserve(spec, mem.kv, mem.activation, context_limit, mem.cache_limit)?
+        }
+    };
+    let mut mlx_staged_cap = None;
+    if let (Some(budget), Some(host)) = (mem.budget_from_host, env.host)
+        && let Some(text) = host_plan::shortfall_text(host, budget, prefill_reserve, context_limit)
+    {
+        // A resident model that does not fit still starts when experts streamed from disk fit.
+        match staged_host {
+            Some(s)
+                if host_plan::shortfall_text(s, budget, prefill_reserve, context_limit)
+                    .is_none() =>
+            {
+                mlx_staged_cap = Some(budget);
+            }
+            _ => return Err(bad(text)),
+        }
+    }
+    let (session_cap, prefill_chunk) = if backend == Backend::Mlx {
+        let chunk_def = if mem.activation == Activation::Bf16 {
+            BF16_DEFAULT_PREFILL_CHUNK
+        } else {
+            DEFAULT_PREFILL_CHUNK
+        };
+        (
+            ranged(
+                "session_cap_bytes",
+                options.session_cap_bytes,
+                dense_required.unwrap_or(DEFAULT_SESSION_CAP),
+                1,
+                u64::MAX,
+            )?,
+            ranged(
+                "prefill_chunk",
+                options.prefill_chunk,
+                chunk_def,
+                1,
+                MAX_PREFILL_CHUNK,
+            )?,
+        )
+    } else {
+        (0, 0)
+    };
+    Ok(ContextPlan {
+        context_limit,
+        context_from_host,
+        prefill_reserve,
+        mlx_staged_cap,
+        session_cap,
+        prefill_chunk,
+    })
+}
+
+fn resolve_compile_and_max_seqs(
+    options: &Q36Options,
+    env: &Q36Env,
+    spec: &FamilySpec,
+    backend: Backend,
+    speculation: &SpecConfig,
+    mem: &BackendMemory,
+    ctx: &ContextPlan,
+) -> Result<(bool, bool, usize, bool), EngError> {
+    // Caller already rejected `options.max_seqs == Some(0)` and validated `prefix_store_entries`.
+    let max_seqs_given = options.max_seqs.unwrap_or(1);
+    // Host-derived MoE enables compiled decode except under speculation (unmeasured windows).
+    let mlx_moe = backend == Backend::Mlx
+        && env.host.is_some()
+        && spec.feed_forward.is_none()
+        && !speculation.enabled();
+    let compile_from_host = options.compile.is_none() && mlx_moe;
+    let compile = backend == Backend::Mlx && options.compile.unwrap_or(compile_from_host);
+    // Host-derived MoE targets global memory-funded concurrency when `max_seqs` is unset;
+    // CUDA sizes concurrent sessions from its cache pool.
+    let max_seqs_derived = options.max_seqs.is_none()
+        && mlx_moe
+        && compile
+        && ctx.prefill_chunk >= MIN_PREFILL_CHUNK_ROWS
+        && mem
+            .prefill_budget
+            .is_some_and(|b| ctx.prefill_reserve.max(ctx.session_cap) < b);
+    let max_seqs = if max_seqs_derived {
+        AUTO_MAX_SEQS
+    } else {
+        max_seqs_given
+    };
+    if max_seqs > 1 {
+        if spec.feed_forward.is_some() {
+            return Err(bad("max_seqs above 1 requires MoE device routing; the dense family runs one sequence at a time".into()));
+        }
+        if backend == Backend::Cuda && speculation.enabled() {
+            return Err(bad(
+                "max_seqs above 1 does not run with speculative decoding".into(),
+            ));
+        }
+        if backend == Backend::Mlx {
+            if !compile {
+                return Err(bad("max_seqs above 1 requires compile=true".into()));
+            }
+            if mem.prefill_budget.is_none() || ctx.prefill_chunk < MIN_PREFILL_CHUNK_ROWS {
+                return Err(bad(format!(
+                    "max_seqs above 1 requires prefill_budget_bytes and prefill_chunk at least {MIN_PREFILL_CHUNK_ROWS}"
+                )));
+            }
+            if mem
+                .prefill_budget
+                .is_some_and(|b| ctx.prefill_reserve.max(ctx.session_cap) >= b)
+            {
+                return Err(bad("max_seqs above 1 requires prefill_budget_bytes above both prefill_session_reserve_bytes and session_cap_bytes".into()));
+            }
+        }
+    }
+    Ok((compile, compile_from_host, max_seqs, max_seqs_derived))
+}
+
+fn build_host_note(
+    host: Option<HostFacts>,
+    options: &Q36Options,
+    derived: &[&'static str],
+    mem: &BackendMemory,
+    ctx: &ContextPlan,
+    compile: bool,
+    max_seqs: usize,
+) -> Option<String> {
+    let host = host.filter(|_| !derived.is_empty())?;
+    let src = |k: &'static str, set: bool, rule: &'static str| {
+        if derived.contains(&k) {
+            rule
+        } else if set {
+            "set"
+        } else {
+            "default"
+        }
+    };
+    let cache_src = match mem.cache_source {
+        Some(CacheSource::Member) => "set",
+        Some(CacheSource::Variable) => "Q36_CACHE_LIMIT",
+        _ => "derived: memory / 9, 1 to 8 GiB",
+    };
+    let res_src = if options.prefill_session_reserve_bytes.is_some() {
+        "set"
+    } else if mem.prefill_budget.is_some() {
+        "derived: cache at the context limit + DeltaNet state + cache limit + 1 GiB margin"
+    } else {
+        "default"
+    };
+    let b = mem
+        .prefill_budget
+        .map_or_else(|| "off".into(), |v| v.to_string());
+    let values = [
+        ("cache_limit_bytes", mem.cache_limit.to_string(), cache_src),
+        (
+            "prefill_budget_bytes",
+            b,
+            src(
+                "prefill_budget_bytes",
+                options.prefill_budget_bytes.is_some(),
+                "derived: memory minus the OS floor",
+            ),
+        ),
+        (
+            "prefill_session_reserve_bytes",
+            ctx.prefill_reserve.to_string(),
+            res_src,
+        ),
+        (
+            "context_limit",
+            ctx.context_limit.to_string(),
+            src(
+                "context_limit",
+                options.context_limit.is_some(),
+                "derived: largest that fits the budget",
+            ),
+        ),
+        (
+            "session_cap_bytes",
+            ctx.session_cap.to_string(),
+            src("session_cap_bytes", options.session_cap_bytes.is_some(), ""),
+        ),
+        (
+            "max_seqs",
+            max_seqs.to_string(),
+            src(
+                "max_seqs",
+                options.max_seqs.is_some(),
+                "derived: concurrent sessions of a compiled MoE start the prefill budget funds",
+            ),
+        ),
+        (
+            "compile",
+            compile.to_string(),
+            src(
+                "compile",
+                options.compile.is_some(),
+                "derived: on for the MoE family",
+            ),
+        ),
+    ]
+    .map(|(key, value, source)| NoteValue {
+        key,
+        value,
+        source: source.to_string(),
+    });
+    Some(host_plan::startup_line(host, &values))
+}
+
 impl Q36Settings {
     /// Whether the session count is the host plan's rather than the config's: the MLX arm with
     /// more than one session and no `max_seqs` named. A memory refusal of such a count starts one
@@ -1251,204 +1610,17 @@ impl Q36Settings {
         let default = Q36Options::default();
         let options = options.unwrap_or(&default);
         check_weight_format(options.weight_format.as_deref())?;
-        let gguf_sha256 = options
-            .gguf_sha256
-            .as_deref()
-            .map(|digest| {
-                if backend != Backend::Cuda {
-                    return Err(bad("gguf_sha256 requires CUDA GGUF weights".into()));
-                }
-                if digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                    return Err(bad("gguf_sha256 must contain exactly 64 hex digits".into()));
-                }
-                Ok(digest.to_ascii_lowercase())
-            })
-            .transpose()?;
+        let gguf_sha256 = parse_gguf_sha256(options, backend)?;
         let cuda_devices = cuda_devices_of(options, backend)?;
         let speculation = speculation_of(options, backend)?;
         let kv_offload_host_bytes = kv_offload_of(options, backend)?;
         check_draft_rollback(options)?;
         check_draft_verify(options)?;
-        let mut budget_from_host = None;
-        let mut cache_source = None;
-        let (prefill_budget, reserve, activation, kv, cache_limit, ignored_mlx_keys) = match backend
-        {
-            Backend::Mlx => {
-                let explicit_budget =
-                    at_least_one("prefill_budget_bytes", options.prefill_budget_bytes)?;
-                budget_from_host = match (explicit_budget, env.host) {
-                    (None, Some(host)) => Some(host.defaults().prefill_budget_bytes),
-                    _ => None,
-                };
-                let budget = explicit_budget.or(budget_from_host);
-                let reserve = reserve_plan(options, budget)?;
-                let activation = activation_of(options.activation_dtype.as_deref())?;
-                let kv = kv_dtype_of(options.kv_dtype.as_deref(), Backend::Mlx)?;
-                let (limit, source) = cache_limit(options, env)?;
-                cache_source = Some(source);
-                (budget, reserve, activation, kv, limit, Vec::new())
-            }
-            Backend::Cuda => {
-                refuse_cuda_key("prefill_budget_bytes", options.prefill_budget_bytes)?;
-                refuse_cuda_key(
-                    "prefill_session_reserve_bytes",
-                    options.prefill_session_reserve_bytes,
-                )?;
-                let activation = activation_of(options.activation_dtype.as_deref())?;
-                // Unlike the MLX arm, the CUDA arm does NOT refuse `q8` here — the CUDA start
-                // maps the parsed form onto the step's `KvMode` (F32 to the fp16 control cache,
-                // Q8 to Int8G32) and refuses the Tiled layout there.
-                let kv = kv_dtype_of(options.kv_dtype.as_deref(), Backend::Cuda)?;
-                (
-                    None,
-                    ReservePlan::Explicit(0),
-                    activation,
-                    kv,
-                    0,
-                    ignored_mlx_keys_of(options),
-                )
-            }
-        };
-        // The MLX error order of the base: budget, reserve, activation_dtype, kv_dtype,
-        // cache_limit, context_limit, session_cap, prefill_chunk. `cache_limit` is computed in the
-        // match above, BEFORE `context_limit` and the second match, so a config with both faults
-        // names the cache-limit fault first; the CUDA arm refuses its keys in the first match,
-        // reads no cache limit, and takes only `context_limit` below.
-        let mut context_limit = ranged(
-            "context_limit",
-            options.context_limit,
-            spec.feed_forward.map_or(
-                match backend {
-                    Backend::Mlx => MLX_DEFAULT_CONTEXT_LIMIT,
-                    Backend::Cuda => DEFAULT_CONTEXT_LIMIT,
-                },
-                |dense| dense.context_limit,
-            ),
-            2,
-            spec.feed_forward
-                .map_or(u32::MAX, |dense| dense.context_limit),
-        )?;
-        // A start that names no context and cannot hold the model plus the reserve at the default
-        // takes the largest context that fits the derived budget. The reserve is linear in the
-        // context (`derived_reserve`), so the fixed part is its value at zero positions.
-        // The host facts of a MoE start that streams its routed experts, when it may (the variable
-        // is not `0`) and the headers say how many expert bytes there are.
-        let staged_host = (backend == Backend::Mlx
-            && spec.feed_forward.is_none()
-            && env.disk_experts != DiskExperts::Off)
-            .then(|| {
-                env.host
-                    .zip(env.experts)
-                    .map(|(host, experts)| host.staged(experts))
-            })
-            .flatten();
-        let mut context_from_host = false;
-        if options.context_limit.is_none()
-            && matches!(reserve, ReservePlan::Derive)
-            && let (Some(budget), Some(host)) = (budget_from_host, env.host)
-        {
-            let default_reserve =
-                derived_reserve(&spec, kv, activation, context_limit, cache_limit)?;
-            if host_plan::shortfall_text(host, budget, default_reserve, context_limit).is_some() {
-                let per_position = cache_growth_per_position(&spec, kv, activation)?;
-                let fixed = derived_reserve(&spec, kv, activation, 0, cache_limit)?;
-                let chosen =
-                    host_plan::largest_context(host, budget, per_position, fixed).or_else(|| {
-                        // No context fits the resident model: size it for a start that streams
-                        // the routed experts from disk, which is what the start will do.
-                        staged_host.and_then(|staged| {
-                            host_plan::largest_context(staged, budget, per_position, fixed)
-                        })
-                    });
-                if let Some(chosen) = chosen {
-                    context_limit = chosen.min(context_limit);
-                    context_from_host = true;
-                }
-            }
-        }
-        // The dense spec's session floor: one full session of cache
-        // growth plus the fixed state. An absent cap derives exactly
-        // this (the MoE default would not admit the dense session);
-        // an explicit cap below it is refused with the requirement, as
-        // before. With prefix_reuse the live-plus-entry rule in
-        // `check_prefix_reuse_cap` still applies on top.
-        let dense_required = if spec.feed_forward.is_some() {
-            let cache = cache_growth_per_position(&spec, kv, activation)?
-                .checked_mul(u64::from(context_limit))
-                .ok_or_else(|| bad("the session cache bytes overflow u64".into()))?;
-            let fixed = delta_state_bytes(&spec)?;
-            let required = cache
-                .checked_add(fixed)
-                .ok_or_else(|| bad("the session cap requirement overflows u64".into()))?;
-            if options.session_cap_bytes.is_some_and(|cap| cap < required) {
-                return Err(bad(format!(
-                    "{} needs session_cap_bytes of at least {required} bytes for context limit {context_limit}: {cache} attention cache bytes plus {fixed} DeltaNet bytes; set or raise session_cap_bytes",
-                    spec.name
-                )));
-            }
-            Some(required)
-        } else {
-            None
-        };
-        let prefill_reserve = match reserve {
-            ReservePlan::Explicit(reserve) => reserve,
-            ReservePlan::Off => 0,
-            ReservePlan::Derive => {
-                derived_reserve(&spec, kv, activation, context_limit, cache_limit)?
-            }
-        };
-        let mut mlx_staged_cap = None;
-        if let (Some(budget), Some(host)) = (budget_from_host, env.host)
-            && let Some(text) =
-                host_plan::shortfall_text(host, budget, prefill_reserve, context_limit)
-        {
-            // A resident model that does not fit is not a refusal when its experts streamed from
-            // disk do fit: the start streams them under the host budget.
-            match staged_host {
-                Some(staged)
-                    if host_plan::shortfall_text(
-                        staged,
-                        budget,
-                        prefill_reserve,
-                        context_limit,
-                    )
-                    .is_none() =>
-                {
-                    mlx_staged_cap = Some(budget);
-                }
-                _ => return Err(bad(text)),
-            }
-        }
-        let (session_cap, prefill_chunk) = match backend {
-            Backend::Mlx => (
-                ranged(
-                    "session_cap_bytes",
-                    options.session_cap_bytes,
-                    dense_required.unwrap_or(DEFAULT_SESSION_CAP),
-                    1,
-                    u64::MAX,
-                )?,
-                ranged(
-                    "prefill_chunk",
-                    options.prefill_chunk,
-                    if activation == Activation::Bf16 {
-                        BF16_DEFAULT_PREFILL_CHUNK
-                    } else {
-                        DEFAULT_PREFILL_CHUNK
-                    },
-                    1,
-                    MAX_PREFILL_CHUNK,
-                )?,
-            ),
-            // Inert: the CUDA arm reads none of them (the KV is sized by `context_limit`, the
-            // worker piece is `NO_BUDGET_PIECE`, `prefill_chunk` is ignored with its start line
-            // until the chunked CUDA prefill accepts it).
-            Backend::Cuda => (0, 0),
-        };
+        let mem = resolve_backend_memory(options, env, backend)?;
+        let ctx = resolve_context_and_reserve(options, env, &spec, backend, &mem)?;
         let tiered = tiered_settings(options, backend)?;
         let kv_cache = kv_cache_settings(options, &cuda_devices)?;
-        // The card-driven choices apply to the single-device GGUF start that names neither
-        // tiered experts nor host-paged KV; every member the config names is taken as given.
+        // Card-driven choices apply only to single-device GGUF without tiered/offloaded KV.
         let card_chosen = backend == Backend::Cuda
             && cuda_devices == [0]
             && tiered.is_none()
@@ -1462,207 +1634,49 @@ impl Q36Settings {
             Some(value) => crate::kernels::ProgramLimit::new(value)?,
             None => crate::kernels::ProgramLimit::default(),
         };
-        let max_seqs_given = match options.max_seqs {
-            None => 1,
-            Some(0) => return Err(bad("max_seqs must be at least 1, found 0".into())),
-            Some(value) => value,
-        };
-        // The shipped Mac profile turns the compiled decode blocks on. A host-derived start does
-        // the same for the MoE family, except under speculation, whose windows the compiled
-        // blocks were not measured with.
-        let compile_from_host = backend == Backend::Mlx
-            && options.compile.is_none()
-            && env.host.is_some()
-            && spec.feed_forward.is_none()
-            && !speculation.enabled();
-        let compile = match backend {
-            Backend::Mlx => options.compile.unwrap_or(compile_from_host),
-            Backend::Cuda => false,
-        };
-        // The override validates at boot through `ranged` (the same message shape as every
-        // other member) so a typo cannot reach the store; the range keeps a fat finger from
-        // asking for a million live slots.
-        let prefix_store_entries = match options.prefix_store_entries {
-            None => None,
-            Some(value) => Some(ranged("prefix_store_entries", Some(value), value, 1, 4096)?),
-        };
-        // A host-derived MoE start whose compiled decode and prefill budget already fund sessions
-        // targets the global memory-funded session count when `max_seqs` is not named: the batch
-        // worker decodes several clients' rows in one window, and a lone client takes the
-        // single-row step as before. A named count wins. (The CUDA arm sizes its sessions from
-        // its cache pool.)
-        let max_seqs_derived = options.max_seqs.is_none()
-            && backend == Backend::Mlx
-            && env.host.is_some()
-            && spec.feed_forward.is_none()
-            && !speculation.enabled()
-            && compile
-            && prefill_chunk >= MIN_PREFILL_CHUNK_ROWS
-            && prefill_budget.is_some_and(|budget| prefill_reserve.max(session_cap) < budget);
-        let max_seqs = if max_seqs_derived {
-            AUTO_MAX_SEQS
-        } else {
-            max_seqs_given
-        };
-        if max_seqs > 1 && backend == Backend::Cuda {
-            if spec.feed_forward.is_some() {
-                return Err(bad(
-                    "max_seqs above 1 requires MoE device routing; the dense family runs one sequence at a time"
-                        .into(),
-                ));
-            }
-            if speculation.enabled() {
-                return Err(bad(
-                    "max_seqs above 1 does not run with speculative decoding".into(),
-                ));
-            }
+        if options.max_seqs == Some(0) {
+            return Err(bad("max_seqs must be at least 1, found 0".into()));
         }
-        if max_seqs > 1 && backend == Backend::Mlx {
-            if spec.feed_forward.is_some() {
-                return Err(bad(
-                    "max_seqs above 1 requires MoE device routing; the dense family runs one sequence at a time"
-                        .into(),
-                ));
-            }
-            if !compile {
-                return Err(bad("max_seqs above 1 requires compile=true".into()));
-            }
-            if prefill_budget.is_none() || prefill_chunk < MIN_PREFILL_CHUNK_ROWS {
-                return Err(bad(format!(
-                    "max_seqs above 1 requires prefill_budget_bytes and prefill_chunk at least {MIN_PREFILL_CHUNK_ROWS}"
-                )));
-            }
-            if prefill_budget.is_some_and(|budget| prefill_reserve.max(session_cap) >= budget) {
-                return Err(bad(
-                    "max_seqs above 1 requires prefill_budget_bytes above both prefill_session_reserve_bytes and session_cap_bytes"
-                        .into(),
-                ));
-            }
-        }
-        let mut derived = Vec::new();
-        if cache_source == Some(CacheSource::Host) {
-            derived.push("cache_limit_bytes");
-        }
-        if budget_from_host.is_some() {
-            derived.push("prefill_budget_bytes");
-        }
-        if compile_from_host {
-            derived.push("compile");
-        }
-        if max_seqs_derived {
-            derived.push("max_seqs");
-        }
-        if context_from_host {
-            derived.push("context_limit");
-        }
-        let host_note = env.host.filter(|_| !derived.is_empty()).map(|host| {
-            let source = |key: &'static str, member: bool, rule: String| {
-                if derived.contains(&key) {
-                    rule
-                } else if member {
-                    "set".to_string()
-                } else {
-                    "default".to_string()
-                }
-            };
-            let cache_origin = match cache_source {
-                Some(CacheSource::Member) => "set",
-                Some(CacheSource::Variable) => "Q36_CACHE_LIMIT",
-                _ => "derived: memory / 9, 1 to 8 GiB",
-            };
-            let values = [
-                NoteValue {
-                    key: "cache_limit_bytes",
-                    value: cache_limit.to_string(),
-                    source: cache_origin.to_string(),
-                },
-                NoteValue {
-                    key: "prefill_budget_bytes",
-                    value: prefill_budget.map_or_else(|| "off".into(), |b| b.to_string()),
-                    source: source(
-                        "prefill_budget_bytes",
-                        options.prefill_budget_bytes.is_some(),
-                        "derived: memory minus the OS floor".into(),
-                    ),
-                },
-                NoteValue {
-                    key: "prefill_session_reserve_bytes",
-                    value: prefill_reserve.to_string(),
-                    source: if options.prefill_session_reserve_bytes.is_some() {
-                        "set".to_string()
-                    } else if prefill_budget.is_some() {
-                        "derived: cache at the context limit + DeltaNet state + cache limit + 1 GiB margin"
-                            .to_string()
-                    } else {
-                        "default".to_string()
-                    },
-                },
-                NoteValue {
-                    key: "context_limit",
-                    value: context_limit.to_string(),
-                    source: source(
-                        "context_limit",
-                        options.context_limit.is_some(),
-                        "derived: largest that fits the budget".into(),
-                    ),
-                },
-                NoteValue {
-                    key: "session_cap_bytes",
-                    value: session_cap.to_string(),
-                    source: source(
-                        "session_cap_bytes",
-                        options.session_cap_bytes.is_some(),
-                        String::new(),
-                    ),
-                },
-                NoteValue {
-                    key: "max_seqs",
-                    value: max_seqs.to_string(),
-                    source: source(
-                        "max_seqs",
-                        options.max_seqs.is_some(),
-                        "derived: concurrent sessions of a compiled MoE start the prefill budget funds"
-                            .into(),
-                    ),
-                },
-                NoteValue {
-                    key: "compile",
-                    value: compile.to_string(),
-                    source: source(
-                        "compile",
-                        options.compile.is_some(),
-                        "derived: on for the MoE family".into(),
-                    ),
-                },
-            ];
-            host_plan::startup_line(host, &values)
-        });
+        // Validate `prefix_store_entries` before `max_seqs > 1` checks to preserve base error order.
+        let prefix_store_entries = options
+            .prefix_store_entries
+            .map(|value| ranged("prefix_store_entries", Some(value), value, 1, 4096))
+            .transpose()?;
+        let (compile, compile_from_host, max_seqs, max_seqs_derived) =
+            resolve_compile_and_max_seqs(options, env, &spec, backend, &speculation, &mem, &ctx)?;
+        let derived: Vec<&'static str> = [
+            (
+                mem.cache_source == Some(CacheSource::Host),
+                "cache_limit_bytes",
+            ),
+            (mem.budget_from_host.is_some(), "prefill_budget_bytes"),
+            (compile_from_host, "compile"),
+            (max_seqs_derived, "max_seqs"),
+            (ctx.context_from_host, "context_limit"),
+        ]
+        .into_iter()
+        .filter_map(|(on, k)| on.then_some(k))
+        .collect();
+        let host_note = build_host_note(env.host, options, &derived, &mem, &ctx, compile, max_seqs);
         Ok(Self {
             spec,
             artifact: model_dir.to_path_buf(),
             tokenizer_dir: tokenizer_dir.to_path_buf(),
-            cache_limit,
-            context_limit,
-            session_cap,
-            prefill_chunk,
-            prefill_budget,
-            prefill_reserve,
-            activation,
-            kv,
+            cache_limit: mem.cache_limit,
+            context_limit: ctx.context_limit,
+            session_cap: ctx.session_cap,
+            prefill_chunk: ctx.prefill_chunk,
+            prefill_budget: mem.prefill_budget,
+            prefill_reserve: ctx.prefill_reserve,
+            activation: mem.activation,
+            kv: mem.kv,
             kv_format: None,
             kv_transform: None,
             kv_auto,
             context_auto,
             kv_offload_host_bytes,
-            // The CUDA arm captures by default (EXL3 reads the picks on the device; a GGUF step
-            // saves its launch overhead — measured 5.3 percent of wall in the W3 bench, at a
-            // one-time first-request capture warmup); `"capture": false` rolls back to eager.
-            // A banked load stays eager: the slot resolver works on the host between the
-            // readback and the launches, which a graph cannot do (an explicit `"capture": true`
-            // was refused above).
+            // CUDA captures by default (5.3% W3 wall saving; banked loads stay eager, refused above).
             capture: options.capture.unwrap_or(backend == Backend::Cuda),
-            // The CUDA arm has no MLX compile seam: the key stays false there and
-            // `ignored_mlx_keys_of` records it for the start line instead.
             compile,
             compile_program_limit,
             max_seqs,
@@ -1675,10 +1689,10 @@ impl Q36Settings {
             speculation,
             cuda_devices,
             kv_cache,
-            ignored_mlx_keys,
+            ignored_mlx_keys: mem.ignored_mlx_keys,
             derived,
             host_note,
-            mlx_staged_cap,
+            mlx_staged_cap: ctx.mlx_staged_cap,
         })
     }
 
@@ -4229,6 +4243,36 @@ mod tests {
         assert_eq!(
             absent.prefix_store_entries, None,
             "absent stays the default cap"
+        );
+        // Dual-fault order: max_seqs == 0 fires before prefix_store_entries, and
+        // prefix_store_entries fires before max_seqs > 1 checks on both backends.
+        let mlx_dual = error_text(settings_for(
+            Some(&Q36Options {
+                cache_limit_bytes: Some(1024),
+                max_seqs: Some(2),
+                compile: Some(false),
+                prefix_store_entries: Some(0),
+                ..Q36Options::default()
+            }),
+            &Q36Env::default(),
+            Backend::Mlx,
+        ));
+        assert!(
+            mlx_dual.contains("prefix_store_entries"),
+            "mlx dual fault: {mlx_dual}"
+        );
+        let cuda_zero = error_text(settings_for(
+            Some(&Q36Options {
+                max_seqs: Some(0),
+                prefix_store_entries: Some(0),
+                ..Q36Options::default()
+            }),
+            &Q36Env::default(),
+            Backend::Cuda,
+        ));
+        assert!(
+            cuda_zero.contains("max_seqs must be at least 1"),
+            "cuda max_seqs=0 before prefix_store_entries: {cuda_zero}"
         );
     }
 }
