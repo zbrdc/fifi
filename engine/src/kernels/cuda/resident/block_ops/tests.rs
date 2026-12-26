@@ -2247,7 +2247,9 @@ fn wide_step_ops_match_host_formulas_on_device() {
 
 #[test]
 fn batched_block_ops_match_serial_rows_and_ties() {
-    let r = Runner::new();
+    let Some(r) = rig("batched_block_ops_match_serial_rows_and_ties") else {
+        return;
+    };
     let rows = 5usize;
     let hyper = 4usize;
     let dim = 32usize;
