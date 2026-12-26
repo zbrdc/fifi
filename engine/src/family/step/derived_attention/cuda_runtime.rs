@@ -1816,7 +1816,7 @@ pub(crate) fn decode_attend_one_if_active(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::family::flint::reference::AttentionPartial;
+    use crate::family::step::derived_attention::AttentionPartial;
     use crate::kernels::cuda::device_present;
     use half::f16;
 

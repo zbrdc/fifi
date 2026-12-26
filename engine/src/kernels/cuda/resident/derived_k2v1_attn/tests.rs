@@ -2133,7 +2133,8 @@ fn exact_sink_tail_combine_cpu(
     for g in 0..gqa {
         let h = kvh * gqa + g;
         let qh = &q[h * hd..(h + 1) * hd];
-        let mut part = crate::family::flint::reference::AttentionPartial::new(hd).expect("partial");
+        let mut part =
+            crate::family::step::derived_attention::AttentionPartial::new(hd).expect("partial");
         for r in (0..sink_end).chain(tail_start..kv_len) {
             let off = (r * hkv + kvh) * hd;
             let mut dot = 0.0f64;
