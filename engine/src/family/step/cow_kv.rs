@@ -572,7 +572,8 @@ mod cuda {
         OFFSET_STATUS, STEP_PARAMS_BYTES, StepParams,
     };
     use crate::kernels::cuda::{
-        CudaContext, DeviceBuffer, DeviceRange, DeviceStream, NativeWeight,
+        CudaContext, DeviceBuffer, DeviceRange, DeviceStream, L2AccessProperty, L2PersistGuard,
+        NativeWeight,
     };
     use crate::kernels::vmm_core::{VmmBackingLease, VmmSwitchConfig};
     use crate::tokenizer::TokenizerIdentity;
@@ -580,6 +581,27 @@ mod cuda {
 
     const _: () = assert!(COW_KV_BLOCK_TOKENS == KV8_BT_BLOCK_TOKENS);
     const ACTIVE_HOST_STAGE_PINNED_SLOT_BYTES: usize = 2 * 1024 * 1024;
+
+    /// Acquires the optional persisting-L2 carveout for a pool and logs its geometry once.
+    fn open_l2_persist_guard(
+        ctx: &CudaContext,
+        family: &'static str,
+        k_code_bytes: usize,
+    ) -> Result<Option<L2PersistGuard>, EngError> {
+        let guard = ctx.acquire_l2_persist_carveout(k_code_bytes)?;
+        if let Some(ref g) = guard {
+            let (caps, plan) = (g.caps(), g.plan());
+            eprintln!(
+                "{family} cuda: step cow persisting_l2 = on (l2={:.2} MiB, max_persist={:.2} MiB, carve={:.2} MiB, init_window={:.2} MiB, hit_ratio={:.3})",
+                caps.l2_bytes as f64 / (1024.0 * 1024.0),
+                caps.max_persist_bytes as f64 / (1024.0 * 1024.0),
+                plan.carve_bytes as f64 / (1024.0 * 1024.0),
+                plan.window_bytes as f64 / (1024.0 * 1024.0),
+                plan.hit_ratio,
+            );
+        }
+        Ok(guard)
+    }
 
     /// Pool-owned active-host snapshot stager. Reserves `2 * wave_blocks` physical blocks through
     /// the shared [`GpuKvBlockPool`], stages coalesced host snapshot waves on its own copy stream
@@ -622,6 +644,9 @@ mod cuda {
         active_host_stage: Option<Rc<RefCell<ActiveHostSnapshotStage>>>,
         /// Reusable physical-block list of the active-host stager's transient owners.
         stage_blocks_scratch: RefCell<Vec<u32>>,
+        l2_persist_guard: Option<L2PersistGuard>,
+        l2_window_applied: Cell<Option<(u64, u64)>>,
+        l2_window_sets: Cell<u64>,
     }
 
     impl Drop for StepCowPool {
@@ -633,6 +658,12 @@ mod cuda {
                     self.cascade_tc_dispatches.get(),
                     self.cascade_shared_tokens_total.get(),
                     self.cascade_hbm_bytes_saved_total.get() as f64 / (1024.0 * 1024.0),
+                );
+            }
+            if self.l2_persist_guard.is_some() {
+                eprintln!(
+                    "step cow: persisting_l2 summary (window_sets={})",
+                    self.l2_window_sets.get(),
                 );
             }
         }
@@ -960,6 +991,8 @@ mod cuda {
             } else {
                 None
             };
+            let l2_persist_guard =
+                open_l2_persist_guard(ctx, family, pool.borrow().shape().code_span_bytes())?;
             Ok(Some(Self {
                 pool,
                 ns: RefCell::new(ns),
@@ -979,6 +1012,9 @@ mod cuda {
                 cascade_prefix_part: RefCell::new(None),
                 active_host_stage,
                 stage_blocks_scratch: RefCell::new(Vec::new()),
+                l2_persist_guard,
+                l2_window_applied: Cell::new(None),
+                l2_window_sets: Cell::new(0),
             }))
         }
 
@@ -1058,6 +1094,76 @@ mod cuda {
             Ok(added > 0)
         }
 
+        /// Pins layer 0's `k_codes` window once per `(stream, backing_generation)` under `FIFI_CUDA_PERSISTING_L2`.
+        /// Skips CUDA calls off-mode, on later layers, or during graph capture.
+        pub(crate) fn ensure_l2_window(
+            &self,
+            ctx: &CudaContext,
+            stream: &DeviceStream,
+            slot: usize,
+        ) -> Result<(), EngError> {
+            let Some(ref guard) = self.l2_persist_guard else {
+                return Ok(());
+            };
+            if slot != 0 {
+                return Ok(());
+            }
+            let pool = self.pool.borrow();
+            let key = (stream.id(), pool.backing_generation());
+            if self.l2_window_applied.get() == Some(key) {
+                return Ok(());
+            }
+            let applied = pool.with_leased_layer_slab(ctx, stream, 0, |slab| {
+                stream.set_kv_l2_window(
+                    ctx,
+                    &slab.k_codes,
+                    guard.caps(),
+                    L2AccessProperty::Streaming,
+                )
+            })?;
+            if applied {
+                self.l2_window_applied.set(Some(key));
+                self.l2_window_sets.set(self.l2_window_sets.get() + 1);
+            }
+            Ok(())
+        }
+
+        /// Clears the active stream L2 window outside graph capture.
+        pub(crate) fn clear_l2_window(&self, stream: &DeviceStream) {
+            if self.l2_persist_guard.is_none() {
+                return;
+            }
+            if !self
+                .l2_window_applied
+                .get()
+                .is_some_and(|(id, _)| id == stream.id())
+            {
+                return;
+            }
+            if stream.clear_l2_window_if_idle() {
+                self.l2_window_applied.set(None);
+            }
+        }
+
+        pub(crate) fn ensure_l2_window_opt(
+            pool: Option<&Self>,
+            active: bool,
+            ctx: &CudaContext,
+            stream: &DeviceStream,
+            slot: usize,
+        ) -> Result<(), EngError> {
+            match pool.filter(|_| active) {
+                Some(p) => p.ensure_l2_window(ctx, stream, slot),
+                None => Ok(()),
+            }
+        }
+
+        pub(crate) fn clear_l2_window_opt(pool: Option<&Self>, stream: &DeviceStream) {
+            if let Some(p) = pool {
+                p.clear_l2_window(stream);
+            }
+        }
+
         /// Elastically contracts VMM tail chunks down to the aligned boundary covering
         /// `target_blocks`, evacuating any live/shared blocks while preserving prefix cache
         /// identities and updating every live sequence's device block table.
@@ -1068,6 +1174,7 @@ mod cuda {
             target_blocks: usize,
             live_parts: &mut [&mut StepCowPart],
         ) -> Result<GpuKvShrinkReport, EngError> {
+            self.clear_l2_window(stream);
             let transient = self.collect_stage_blocks();
             let mut pool = self.pool.borrow_mut();
             let mut handles: Vec<&mut GpuKvSequenceHandle> =
@@ -1469,6 +1576,9 @@ mod cuda {
                 cascade_prefix_part: RefCell::new(None),
                 active_host_stage: None,
                 stage_blocks_scratch: RefCell::new(Vec::new()),
+                l2_persist_guard: None,
+                l2_window_applied: Cell::new(None),
+                l2_window_sets: Cell::new(0),
             })
         }
 
@@ -2552,6 +2662,7 @@ mod cuda {
         cascade_prefix_bt: Option<AttnBlockTable<'_>>,
     ) -> Result<(), EngError> {
         hadamard::rotate_qkv_rows(ctx, stream, tx, slot, n, hq, hkv, hd, query, k_rows, v_rows)?;
+        cow_pool.ensure_l2_window(ctx, stream, slot)?;
         let pool_rc = cow_pool.pool_rc();
         let pool_guard = pool_rc.borrow();
         let gated_proj = (!tx.uses_hadamard()).then_some(proj);

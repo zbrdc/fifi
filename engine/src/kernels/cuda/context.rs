@@ -3045,7 +3045,7 @@ pub(crate) use pinned::{PinnedWord, WordValue};
 pub(crate) use pinned_buf::{PinnedBuf, PinnedPingPong, PinnedUploader};
 pub(crate) use pinned_stage::PINNED_STAGE_LIMIT_BYTES;
 pub(crate) use range::DeviceRange;
-pub(crate) use stream::{DeviceEvent, DeviceStream, TimingEvent};
+pub(crate) use stream::{DeviceEvent, DeviceStream, L2AccessProperty, L2PersistGuard, TimingEvent};
 pub(crate) use vmm::DeviceVmmBuffer;
 pub(crate) use workspace::{Admission, Growth, WorkspaceShape};
 

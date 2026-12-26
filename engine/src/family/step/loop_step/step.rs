@@ -2866,6 +2866,7 @@ impl<'a> LoopStep<'a> {
 
 impl Drop for LoopStep<'_> {
     fn drop(&mut self) {
+        StepCowPool::clear_l2_window_opt(self.cow_pool.as_ref(), &self.stream);
         // A cancelled or terminated step must not leave an actionable report behind.
         self.accounting.invalidate();
     }

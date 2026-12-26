@@ -41,9 +41,10 @@ use super::{
 use crate::EngError;
 use crate::kernels::cuda::guard::{DispatchGuard, Lease};
 use crate::kernels::cuda::native::DeviceFailure;
+pub(crate) use crate::kernels::cuda::native::resident::l2_policy::L2AccessProperty;
 use crate::kernels::cuda::native::resident::{
     self, RawEvent, RawStream,
-    l2_policy::{self, L2AccessProperty, L2PolicyCaps, L2WindowPlan},
+    l2_policy::{self, L2PolicyCaps, L2WindowPlan},
 };
 use crate::kernels::cuda::{TERMINAL, ensure_usable};
 
@@ -395,6 +396,46 @@ impl DeviceStream {
             .map_err(|f| l2_policy::l2_policy_error("L2 access-policy window clear", f))
     }
 
+    /// Updates this stream's L2 access-policy window for `kv` using `caps` without changing
+    /// the context carveout. Returns `Ok(false)` off-mode, on unsupported devices, or during capture.
+    pub(crate) fn set_kv_l2_window(
+        &self,
+        ctx: &CudaContext,
+        kv: &super::DeviceRange<'_>,
+        caps: L2PolicyCaps,
+        miss_prop: L2AccessProperty,
+    ) -> Result<bool, EngError> {
+        if !l2_policy::persisting_l2_enabled() || graph::window_open() {
+            return Ok(false);
+        }
+        ensure_usable(&TERMINAL)?;
+        same_adapter(&self.lease, &ctx.lease, "context")?;
+        if self.is_capturing()? {
+            return Ok(false);
+        }
+        let Some(plan) = l2_policy::compute_kv_l2_window_plan(caps, kv.bytes()) else {
+            return Ok(false);
+        };
+        self.set_l2_window_with_cap(
+            ctx,
+            kv,
+            plan.window_bytes,
+            caps.max_window_bytes,
+            plan.hit_ratio,
+            L2AccessProperty::Persisting,
+            miss_prop,
+        )?;
+        Ok(true)
+    }
+
+    /// Clears this stream's L2 window outside capture windows. Returns `false` on skip or error.
+    pub(crate) fn clear_l2_window_if_idle(&self) -> bool {
+        if graph::window_open() || self.is_capturing().unwrap_or(true) {
+            return false;
+        }
+        self.clear_l2_window().is_ok()
+    }
+
     /// With `FIFI_CUDA_PERSISTING_L2=1` on a device that exposes Ampere+ L2 persistence,
     /// pins `kv` with clamped `carve_bytes` and `hit_ratio = min(1.0, carve / window)`.
     /// Uses `Persisting` for hits and `Streaming` for misses, and returns an RAII guard.
@@ -414,14 +455,15 @@ impl DeviceStream {
         if !l2_policy::persisting_l2_enabled() {
             return Ok(None);
         }
+        ensure_usable(&TERMINAL)?;
+        ensure_closed("a persisting-L2 window pin")?;
         same_adapter(&self.lease, &ctx.lease, "context")?;
+        let device = self.lease.device();
         let caps = self.l2_policy_caps()?;
         let Some(plan) = l2_policy::compute_kv_l2_window_plan(caps, kv.bytes()) else {
             return Ok(None);
         };
-        let device = self.lease.device();
-        let active_before = persist_guard_count(device);
-        self.set_persisting_l2(plan.carve_bytes)?;
+        persist_acquire_under_dispatch(device, plan.carve_bytes)?;
         if let Err(err) = self.set_l2_window_with_cap(
             ctx,
             kv,
@@ -431,65 +473,139 @@ impl DeviceStream {
             L2AccessProperty::Persisting,
             L2AccessProperty::Streaming,
         ) {
-            if active_before == 0 {
-                let _ = self.reset_persisting_l2();
-            }
+            let dispatch = enter_on(device);
+            persist_release_locked(device, dispatch.is_ok());
             return Err(err);
         }
-        persist_guard_acquire(device);
         Ok(Some(L2WindowGuard { stream: self, plan }))
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "shared Ampere+ L2 residency API staged for opt-in callers"
-)]
-fn persist_guards() -> &'static std::sync::Mutex<std::collections::BTreeMap<std::ffi::c_int, usize>>
-{
-    static GUARDS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::BTreeMap<std::ffi::c_int, usize>>,
-    > = std::sync::OnceLock::new();
-    GUARDS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+impl CudaContext {
+    /// Acquires a context-wide persisting-L2 carveout for `buf_bytes` under
+    /// `FIFI_CUDA_PERSISTING_L2`. Returns `Ok(None)` off-mode or on unsupported devices.
+    /// Raising the carveout never shrinks an active guard on the same device.
+    pub(crate) fn acquire_l2_persist_carveout(
+        &self,
+        buf_bytes: usize,
+    ) -> Result<Option<L2PersistGuard>, EngError> {
+        if !l2_policy::persisting_l2_enabled() {
+            return Ok(None);
+        }
+        self.ensure_usable()?;
+        ensure_closed("a persisting-L2 carveout acquire")?;
+        let device = self.lease.device();
+        let _dispatch = enter_on(device)?;
+        let caps = l2_policy::l2_policy_query()
+            .map_err(|f| l2_policy::l2_policy_error("L2 policy query", f))?;
+        let Some(plan) = l2_policy::compute_kv_l2_window_plan(caps, buf_bytes) else {
+            return Ok(None);
+        };
+        persist_acquire_locked(device, plan.carve_bytes)?;
+        Ok(Some(L2PersistGuard {
+            device,
+            caps,
+            plan,
+            _thread_confined: PhantomData,
+        }))
+    }
 }
 
-#[allow(
-    dead_code,
-    reason = "shared Ampere+ L2 residency API staged for opt-in callers"
-)]
-fn persist_guard_count(device: std::ffi::c_int) -> usize {
-    persist_guards()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&device)
-        .copied()
-        .unwrap_or(0)
+type PersistGuardState = std::collections::BTreeMap<std::ffi::c_int, (usize, usize)>;
+
+fn persist_guards() -> &'static std::sync::Mutex<PersistGuardState> {
+    static GUARDS: std::sync::OnceLock<std::sync::Mutex<PersistGuardState>> =
+        std::sync::OnceLock::new();
+    GUARDS.get_or_init(|| std::sync::Mutex::new(PersistGuardState::new()))
 }
 
-#[allow(
-    dead_code,
-    reason = "shared Ampere+ L2 residency API staged for opt-in callers"
-)]
-fn persist_guard_acquire(device: std::ffi::c_int) {
-    let mut map = persist_guards().lock().unwrap_or_else(|e| e.into_inner());
-    *map.entry(device).or_insert(0) += 1;
+fn persist_state_acquire_plan(
+    map: &PersistGuardState,
+    device: std::ffi::c_int,
+    carve_bytes: usize,
+) -> (bool, usize) {
+    let (_, active_carve) = map.get(&device).copied().unwrap_or((0, 0));
+    (carve_bytes > active_carve, active_carve)
 }
 
-#[allow(
-    dead_code,
-    reason = "shared Ampere+ L2 residency API staged for opt-in callers"
-)]
-fn persist_guard_release(device: std::ffi::c_int) -> bool {
-    let mut map = persist_guards().lock().unwrap_or_else(|e| e.into_inner());
+fn persist_state_commit(map: &mut PersistGuardState, device: std::ffi::c_int, applied: usize) {
+    let entry = map.entry(device).or_insert((0, 0));
+    entry.0 += 1;
+    entry.1 = entry.1.max(applied);
+}
+
+fn persist_state_release(map: &mut PersistGuardState, device: std::ffi::c_int) -> bool {
     let Some(entry) = map.get_mut(&device) else {
         return false;
     };
-    *entry = entry.saturating_sub(1);
-    if *entry == 0 {
+    entry.0 = entry.0.saturating_sub(1);
+    if entry.0 == 0 {
         map.remove(&device);
         true
     } else {
         false
+    }
+}
+
+fn persist_acquire_locked(device: std::ffi::c_int, carve_bytes: usize) -> Result<(), EngError> {
+    let mut map = persist_guards().lock().unwrap_or_else(|e| e.into_inner());
+    let (should_raise, _prev) = persist_state_acquire_plan(&map, device, carve_bytes);
+    let applied = if should_raise {
+        l2_policy::l2_persist_set(carve_bytes)
+            .map_err(|f| l2_policy::l2_policy_error("persisting-L2 limit change", f))?
+    } else {
+        carve_bytes
+    };
+    persist_state_commit(&mut map, device, applied);
+    Ok(())
+}
+
+#[allow(
+    dead_code,
+    reason = "shared Ampere+ L2 residency API staged for opt-in callers"
+)]
+fn persist_acquire_under_dispatch(
+    device: std::ffi::c_int,
+    carve_bytes: usize,
+) -> Result<(), EngError> {
+    let _dispatch = enter_on(device)?;
+    persist_acquire_locked(device, carve_bytes)
+}
+
+fn persist_release_locked(device: std::ffi::c_int, can_cuda: bool) {
+    let mut map = persist_guards().lock().unwrap_or_else(|e| e.into_inner());
+    if persist_state_release(&mut map, device) && can_cuda {
+        let _ = l2_policy::l2_persist_reset();
+    }
+}
+
+/// Owned guard for the context-wide persisting-L2 carveout on one device.
+/// Resets the device limit after the last active guard drops.
+pub(crate) struct L2PersistGuard {
+    device: std::ffi::c_int,
+    caps: L2PolicyCaps,
+    plan: L2WindowPlan,
+    _thread_confined: PhantomData<*const ()>,
+}
+
+impl L2PersistGuard {
+    pub(crate) fn caps(&self) -> L2PolicyCaps {
+        self.caps
+    }
+
+    pub(crate) fn plan(&self) -> L2WindowPlan {
+        self.plan
+    }
+}
+
+impl Drop for L2PersistGuard {
+    fn drop(&mut self) {
+        let device = self.device;
+        run_or_defer(move || {
+            let _dispatch = DispatchGuard::enter(&TERMINAL);
+            let can_cuda = select_device(device).is_ok() && !TERMINAL.load(Ordering::Acquire);
+            persist_release_locked(device, can_cuda);
+        });
     }
 }
 
@@ -517,21 +633,14 @@ impl L2WindowGuard<'_> {
 impl Drop for L2WindowGuard<'_> {
     fn drop(&mut self) {
         let device = self.stream.lease.device();
-        let Some(raw_stream) = self.stream.raw.as_ref() else {
-            persist_guard_release(device);
-            return;
-        };
-        let token = l2_policy::capture_clear_token(raw_stream);
+        let token = self.stream.raw.as_ref().map(l2_policy::capture_clear_token);
         run_or_defer(move || {
-            let reset_limit = persist_guard_release(device);
             let _dispatch = DispatchGuard::enter(&TERMINAL);
-            if select_device(device).is_err() || TERMINAL.load(Ordering::Acquire) {
-                return;
+            let can_cuda = select_device(device).is_ok() && !TERMINAL.load(Ordering::Acquire);
+            if let (true, Some(t)) = (can_cuda, token) {
+                let _ = l2_policy::stream_l2_window_clear_token(t);
             }
-            let _ = l2_policy::stream_l2_window_clear_token(token);
-            if reset_limit {
-                let _ = l2_policy::l2_persist_reset();
-            }
+            persist_release_locked(device, can_cuda);
         });
     }
 }

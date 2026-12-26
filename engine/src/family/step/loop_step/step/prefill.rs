@@ -738,6 +738,8 @@ impl Model for LoopStep<'_> {
         } else {
             0
         };
+        let (cow_on, ctx, st) = (self.active_cow.is_some(), &self.ctx, &self.stream);
+        StepCowPool::ensure_l2_window_opt(self.cow_pool.as_ref(), cow_on, ctx, st, slot)?;
         let attend_rows = attend::AttendRows {
             input: rows.core.normed_rows(),
             proj: &rows.core.proj,

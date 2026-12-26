@@ -362,3 +362,37 @@ fn an_event_query_answers_the_record_order_and_refuses_an_unrecorded_event() {
         "the wait drained the copy, so the query must answer true"
     );
 }
+
+#[test]
+fn persist_guard_refcount_never_shrinks_and_resets_only_on_last_release() {
+    use super::{
+        PersistGuardState, persist_state_acquire_plan, persist_state_commit, persist_state_release,
+    };
+    let mut map = PersistGuardState::new();
+    let dev = 0;
+    let mib = 1024 * 1024;
+    assert_eq!(persist_state_acquire_plan(&map, dev, 16 * mib), (true, 0));
+    persist_state_commit(&mut map, dev, 16 * mib);
+
+    // A smaller concurrent guard does not lower the active context carveout.
+    assert_eq!(
+        persist_state_acquire_plan(&map, dev, 2 * mib),
+        (false, 16 * mib)
+    );
+    persist_state_commit(&mut map, dev, 2 * mib);
+    assert_eq!(map.get(&dev).copied(), Some((2, 16 * mib)));
+
+    // A larger guard raises the carveout and keeps all active guards counted.
+    assert_eq!(
+        persist_state_acquire_plan(&map, dev, 20 * mib),
+        (true, 16 * mib)
+    );
+    persist_state_commit(&mut map, dev, 20 * mib);
+    assert_eq!(map.get(&dev).copied(), Some((3, 20 * mib)));
+
+    assert!(!persist_state_release(&mut map, dev));
+    assert!(!persist_state_release(&mut map, dev));
+    assert!(persist_state_release(&mut map, dev));
+    assert!(!map.contains_key(&dev));
+    assert!(!persist_state_release(&mut map, dev));
+}
