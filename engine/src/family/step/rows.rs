@@ -3378,8 +3378,8 @@ impl Device for Cuda {
                     if let Some(cow) = q8_cfg.cow {
                         return cow
                             .rotary_row(
-                                io, dims, cache.slot, cache_rows, q8_cfg, ld, n, proj, norms,
-                                inv_freq, query, part, attended, pos, status,
+                                io, dims, cache.slot, cache_rows, q8_cfg, ld, n, has_gate, proj,
+                                norms, inv_freq, query, part, attended, pos, status,
                             )
                             .map(|()| false);
                     }
@@ -3958,8 +3958,8 @@ impl Device for Cuda {
                         Some(q8_cfg) => {
                             if let Some(cow) = q8_cfg.cow {
                                 return cow.rotary_chunk(
-                                    io, dims, cache.slot, cache_rows, q8_cfg, ld, n, p0, proj,
-                                    norms, inv_freq, query, part, attended, sm_count,
+                                    io, dims, cache.slot, cache_rows, q8_cfg, ld, n, p0, has_gate,
+                                    proj, norms, inv_freq, query, part, attended, sm_count,
                                 );
                             }
                             if let Some((exec, _)) = q8_cfg.dormant {

@@ -1574,10 +1574,8 @@ impl<'a> LoopStep<'a> {
         let params = ctx.upload(&[0u8; STEP_PARAMS_BYTES])?;
         let (d, a, ff) = (delta_dims, attn_dims, shape.feed_forward);
         let dg = [d.key_dim, d.value_dim, d.conv_kernel, h, ff, a.row_splits];
-        let cow_eligible = cache_rows > 1
-            && has_gate
-            && !is_packed
-            && !attn_slot_window.iter().any(Option::is_some);
+        let cow_eligible =
+            cache_rows > 1 && !is_packed && !attn_slot_window.iter().any(Option::is_some);
         let derived_ring_rows = (crate::family::step::derived_state::enabled()
             && !q8_kv
             && !is_packed

@@ -457,11 +457,6 @@ impl LoopStep<'_> {
                 ));
             }
         }
-        if !self.has_gate {
-            return Err(EngError::BadRequest(
-                "engine config: max_seqs above 1 requires rotary gated attention".into(),
-            ));
-        }
         for layer in &self.layers {
             if !matches!(
                 layer.site,
@@ -475,13 +470,15 @@ impl LoopStep<'_> {
             match &layer.mixer {
                 Mixer::Delta { names, .. }
                     if matches!(names.rule, DeltaRuleNames::Heads { .. }) => {}
+                Mixer::Mamba { .. } if self.mamba_dims.is_some() && self.mamba_scan.is_some() => {}
+                Mixer::None => {}
                 Mixer::Attend {
                     scoring: attend::Scoring::Rotary { sinks: None, .. },
                     ..
                 } => {}
                 _ => {
                     return Err(EngError::BadRequest(
-                        "engine config: max_seqs above 1 requires rotary attention and per-head DeltaNet"
+                        "engine config: max_seqs above 1 requires rotary/NoPE attention, per-head DeltaNet, or initialized Mamba-2"
                             .into(),
                     ));
                 }
@@ -1190,7 +1187,13 @@ impl LoopStep<'_> {
     pub(crate) fn can_batch_window(&self) -> bool {
         let (ad, dd) = (self.attn_dims, self.delta_dims);
         let dims = [ad.heads, ad.kv_heads, ad.head_dim, dd.key_dim, dd.value_dim];
-        let flags = [self.q8_kv, self.batched_window, self.dq, self.exact_chunks];
+        let flags = [
+            self.q8_kv,
+            self.batched_window,
+            self.dq,
+            self.exact_chunks,
+            self.has_gate,
+        ];
         self.direct_window_rows() >= 2
             && self.check_sessions().is_ok()
             && step_can_batch_window_caps(

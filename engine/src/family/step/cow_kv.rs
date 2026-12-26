@@ -2255,6 +2255,7 @@ mod cuda {
             q8_cfg: attend::Q8Attend<'_, Cuda>,
             ld: usize,
             n: usize,
+            has_gate: bool,
             proj: DeviceRange<'_>,
             norms: Option<(DeviceRange<'_>, DeviceRange<'_>)>,
             inv_freq: Option<DeviceRange<'_>>,
@@ -2264,6 +2265,12 @@ mod cuda {
             pos: DeviceRange<'_>,
             status: DeviceRange<'_>,
         ) -> Result<(), EngError> {
+            let tx = q8_cfg.kv_transform;
+            if !has_gate && tx.uses_hadamard() {
+                return Err(EngError::BadRequest(
+                    "step cow hadamard KV transform requires gated attention projections".into(),
+                ));
+            }
             let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
             let k_rows = q8_cfg.k_rows.range(0, n * hkv * hd * 4)?;
             let v_rows = q8_cfg.v_rows.range(0, n * hkv * hd * 4)?;
@@ -2276,7 +2283,7 @@ mod cuda {
                         n_kv_head: hkv,
                         head_dim: hd,
                         n_rot: dims.rot_dims,
-                        has_gate: true,
+                        has_gate,
                         slot: SlotMode::Position,
                         rows: cache_rows,
                         ld,
@@ -2296,12 +2303,11 @@ mod cuda {
                     inv_freq,
                 },
             )?;
-            let tx = q8_cfg.kv_transform;
             hadamard::rotate_qkv_rows(
                 io.ctx, io.stream, tx, cache_slot, n, hq, hkv, hd, query, k_rows, v_rows,
             )?;
             let pool = self.pool.borrow();
-            let gated_proj = (!tx.uses_hadamard()).then_some(proj);
+            let gated_proj = (has_gate && !tx.uses_hadamard()).then_some(proj);
             let has_cold = self.handle.has_cold_blocks();
             let sm_count = if n != 1 && !has_cold {
                 io.ctx.device_multiprocessors()?
@@ -2549,6 +2555,7 @@ mod cuda {
             ld: usize,
             n: usize,
             p0: usize,
+            has_gate: bool,
             proj: DeviceRange<'_>,
             norms: Option<(DeviceRange<'_>, DeviceRange<'_>)>,
             inv_freq: Option<DeviceRange<'_>>,
@@ -2557,6 +2564,12 @@ mod cuda {
             attended: DeviceRange<'_>,
             sm_count: usize,
         ) -> Result<(), EngError> {
+            let tx = q8_cfg.kv_transform;
+            if !has_gate && tx.uses_hadamard() {
+                return Err(EngError::BadRequest(
+                    "step cow hadamard KV transform requires gated attention projections".into(),
+                ));
+            }
             let (hq, hkv, hd) = (dims.heads, dims.kv_heads, dims.head_dim);
             let k_rows = q8_cfg.k_rows.range(0, n * hkv * hd * 4)?;
             let v_rows = q8_cfg.v_rows.range(0, n * hkv * hd * 4)?;
@@ -2569,7 +2582,7 @@ mod cuda {
                         n_kv_head: hkv,
                         head_dim: hd,
                         n_rot: dims.rot_dims,
-                        has_gate: true,
+                        has_gate,
                         slot: SlotMode::Position,
                         rows: cache_rows,
                         ld,
@@ -2587,14 +2600,13 @@ mod cuda {
                     inv_freq,
                 },
             )?;
-            let tx = q8_cfg.kv_transform;
             hadamard::rotate_qkv_rows(
                 io.ctx, io.stream, tx, cache_slot, n, hq, hkv, hd, query, k_rows, v_rows,
             )?;
             let pool = self.pool.borrow();
             let bt = self.handle.device_table_range()?;
             let status = self.params.range(OFFSET_STATUS, 4)?;
-            let gated_proj = (!tx.uses_hadamard()).then_some(proj);
+            let gated_proj = (has_gate && !tx.uses_hadamard()).then_some(proj);
             let has_cold = self.handle.has_cold_blocks();
             pool.with_leased_layer_slab(io.ctx, io.stream, cache_slot, |slab| {
                 io.ctx.kv8_bt_chunk(
@@ -3154,46 +3166,64 @@ mod cuda {
         cow.evict_watermark_if_needed(ctx, stream, visible_end, dormant)
     }
 
-    /// Shared batched-window eligibility predicate for `LoopStep` across layer mixers, geometry,
-    /// KV format, transform, GPU CoW, and dormant KV recall capabilities.
-    /// `dims = [heads, kv_heads, head_dim, delta_k_dim, delta_v_dim]`,
-    /// `flags = [q8_kv, batched_window, dq, exact_chunks]`.
-    pub(crate) fn step_can_batch_window_caps(
-        spec: &StepPlanSpec,
-        layers: &[crate::family::step::recipe::Layer],
-        dims: [usize; 5],
-        flags: [bool; 4],
-        kv_transform: KvTransformMeta,
-        cow_pool: Option<&StepCowPool>,
-        dormant: Option<&StepDormantExecutor>,
-    ) -> bool {
+    fn window_batch_layers_ok(layers: &[crate::family::step::recipe::Layer]) -> bool {
         use crate::family::step::attend;
         use crate::family::step::recipe::{Mixer, Site};
-        let layers_ok = layers.iter().all(|l| {
+        layers.iter().all(|l| {
             matches!(l.site, Site::Plain | Site::PostNorm { .. })
                 && match &l.mixer {
                     Mixer::Attend {
                         scoring: attend::Scoring::Rotary { norms, sinks, .. },
                         ..
                     } => *norms && sinks.is_none(),
-                    _ => true,
+                    Mixer::Delta { .. } | Mixer::None => true,
+                    Mixer::Mamba { .. } | Mixer::Attend { .. } => false,
                 }
-        });
+        })
+    }
+
+    fn window_batch_geometry_ok(
+        spec: &StepPlanSpec,
+        dims: [usize; 5],
+        q8_kv: bool,
+        packed: bool,
+    ) -> bool {
         let [heads, kv_heads, head_dim, delta_k_dim, delta_v_dim] = dims;
-        let [q8_kv, batched_window, dq, exact_chunks] = flags;
-        let packed = spec
-            .kv_pair
-            .is_some_and(crate::family::step::is_packed_kv_pair);
         let gqa_ok = heads == kv_heads * 8
             || (heads == kv_heads * 16 && head_dim == 128)
             || ((q8_kv || packed) && heads == kv_heads * 4);
+        (head_dim == 128 || head_dim == 256)
+            && gqa_ok
+            && (spec.delta_slots == 0 || (delta_k_dim == 128 && delta_v_dim == 128))
+    }
+
+    /// Shared batched-window eligibility predicate for `LoopStep` across layer mixers, geometry,
+    /// KV format, transform, GPU CoW, and dormant KV recall capabilities.
+    /// `dims = [heads, kv_heads, head_dim, delta_k_dim, delta_v_dim]`,
+    /// `flags = [q8_kv, batched_window, dq, exact_chunks, has_gate]`.
+    pub(crate) fn step_can_batch_window_caps(
+        spec: &StepPlanSpec,
+        layers: &[crate::family::step::recipe::Layer],
+        dims: [usize; 5],
+        flags: [bool; 5],
+        kv_transform: KvTransformMeta,
+        cow_pool: Option<&StepCowPool>,
+        dormant: Option<&StepDormantExecutor>,
+    ) -> bool {
+        let layers_ok = window_batch_layers_ok(layers);
+        let [q8_kv, batched_window, dq, exact_chunks, has_gate] = flags;
+        let packed = spec
+            .kv_pair
+            .is_some_and(crate::family::step::is_packed_kv_pair);
+        let geom_ok = window_batch_geometry_ok(spec, dims, q8_kv, packed);
         let tx_ok = if packed {
             cow_pool.is_none() && dormant.is_none()
         } else {
             kv_transform.is_none() || kv_transform.uses_fused_kv8()
         };
         let sliding = spec.has_sliding_windows();
-        layers_ok
+        has_gate
+            && layers_ok
             && batched_window
             && !dormant.is_some_and(StepDormantExecutor::is_cow_backed)
             && (!sliding || (cow_pool.is_none() && !packed && dormant.is_none()))
@@ -3201,9 +3231,7 @@ mod cuda {
             && !dq
             && !exact_chunks
             && tx_ok
-            && (head_dim == 128 || head_dim == 256)
-            && gqa_ok
-            && (spec.delta_slots == 0 || (delta_k_dim == 128 && delta_v_dim == 128))
+            && geom_ok
     }
 
     /// Binds GGUF identity into optional GPU CoW pool and dormant recall executor.
@@ -5746,6 +5774,7 @@ mod tests {
                 ld,
                 p0,
                 0,
+                true,
                 proj_prefix.range(0, p0 * ld * 4).unwrap(),
                 norms,
                 None,
@@ -5768,6 +5797,7 @@ mod tests {
                 ld,
                 n,
                 p0,
+                true,
                 proj_chunk.range(0, n * ld * 4).unwrap(),
                 norms,
                 None,
@@ -5845,6 +5875,7 @@ mod tests {
                 ld,
                 n,
                 p0,
+                true,
                 proj_chunk.range(0, n * ld * 4).unwrap(),
                 norms,
                 None,
@@ -6176,6 +6207,7 @@ mod tests {
                     ld,
                     p0,
                     0,
+                    true,
                     proj_prefix.range(0, p0 * ld * 4).unwrap(),
                     norms,
                     None,
@@ -6197,6 +6229,7 @@ mod tests {
                     ld,
                     n,
                     p0,
+                    true,
                     proj_chunk.range(0, n * ld * 4).unwrap(),
                     norms,
                     None,
@@ -6218,6 +6251,7 @@ mod tests {
                     ld,
                     n,
                     p0,
+                    true,
                     proj_chunk.range(0, n * ld * 4).unwrap(),
                     norms,
                     None,
@@ -6239,6 +6273,7 @@ mod tests {
                     ld,
                     n,
                     p0,
+                    true,
                     proj_chunk.range(0, n * ld * 4).unwrap(),
                     norms,
                     None,
@@ -6300,6 +6335,7 @@ mod tests {
                     ld,
                     small_n,
                     small_p0,
+                    true,
                     proj_chunk.range(0, small_n * ld * 4).unwrap(),
                     norms,
                     None,
@@ -6319,6 +6355,7 @@ mod tests {
                     ld,
                     small_n,
                     small_p0,
+                    true,
                     proj_chunk.range(0, small_n * ld * 4).unwrap(),
                     norms,
                     None,
@@ -6368,6 +6405,7 @@ mod tests {
                     make_q8_cfg(),
                     ld,
                     small_n,
+                    true,
                     proj_chunk.range(0, small_n * ld * 4).unwrap(),
                     norms,
                     None,
@@ -6387,6 +6425,7 @@ mod tests {
                     make_q8_cfg(),
                     ld,
                     small_n,
+                    true,
                     proj_chunk.range(0, small_n * ld * 4).unwrap(),
                     norms,
                     None,
@@ -6406,6 +6445,7 @@ mod tests {
                     make_q8_cfg(),
                     ld,
                     small_n,
+                    true,
                     proj_chunk.range(0, small_n * ld * 4).unwrap(),
                     norms,
                     None,
@@ -6532,6 +6572,7 @@ mod tests {
                 d_ld,
                 p0,
                 0,
+                true,
                 d_proj_pref.range(0, p0 * d_ld * 4).unwrap(),
                 d_norms,
                 None,
@@ -6573,6 +6614,7 @@ mod tests {
                 d_ld,
                 n,
                 p0,
+                true,
                 d_proj_chunk.range(0, n * d_ld * 4).unwrap(),
                 d_norms,
                 None,
@@ -6596,6 +6638,7 @@ mod tests {
                 d_ld,
                 n,
                 p0,
+                true,
                 d_proj_chunk.range(0, n * d_ld * 4).unwrap(),
                 d_norms,
                 None,
@@ -7570,6 +7613,483 @@ mod tests {
             out.status,
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn step_can_batch_window_caps_rejects_mamba_and_non_rotary_attend() {
+        use crate::family::step::attend;
+        use crate::family::step::dormant_exec::StepPlanSpec;
+        use crate::family::step::recipe::{Forward, Layer, MambaNames, Mixer, Site};
+        let rotary_spec = StepPlanSpec::with_geometry(
+            "rotary-caps",
+            0,
+            0,
+            0,
+            1,
+            32,
+            2,
+            128,
+            true,
+            (0, [0; 4], 10_000.0, 1.0, 4096),
+        );
+        let mamba_spec = StepPlanSpec::with_geometry(
+            "mamba-caps",
+            1,
+            16,
+            32,
+            1,
+            32,
+            2,
+            128,
+            true,
+            (0, [0; 4], 10_000.0, 1.0, 4096),
+        );
+        let dims = [32, 2, 128, 0, 0];
+        let mamba_dims = [32, 2, 128, 128, 128];
+        let flags = [true, true, false, false, true];
+        let ungated_flags = [true, true, false, false, false];
+        let rotary_layer = Layer {
+            norms: [Some("n".into()), None],
+            site: Site::Plain,
+            mixer: Mixer::Attend {
+                scoring: attend::Scoring::rotary("a".into(), None, true),
+                slot: 0,
+            },
+            forward: Forward::None,
+        };
+        assert!(step_can_batch_window_caps(
+            &rotary_spec,
+            std::slice::from_ref(&rotary_layer),
+            dims,
+            flags,
+            KvTransformMeta::NONE,
+            None,
+            None,
+        ));
+        assert!(!step_can_batch_window_caps(
+            &rotary_spec,
+            std::slice::from_ref(&rotary_layer),
+            dims,
+            ungated_flags,
+            KvTransformMeta::NONE,
+            None,
+            None,
+        ));
+        let mamba_layer = Layer {
+            norms: [Some("n".into()), None],
+            site: Site::Plain,
+            mixer: Mixer::Mamba {
+                names: Box::new(MambaNames {
+                    in_proj: "in".into(),
+                    out_proj: "o".into(),
+                    conv_weight: "c".into(),
+                    conv_bias: "cb".into(),
+                    dt_bias: "dt".into(),
+                    a: "a".into(),
+                    d: "d".into(),
+                    norm: "nm".into(),
+                }),
+                slot: 0,
+            },
+            forward: Forward::None,
+        };
+        assert!(!step_can_batch_window_caps(
+            &mamba_spec,
+            &[mamba_layer, rotary_layer],
+            mamba_dims,
+            flags,
+            KvTransformMeta::NONE,
+            None,
+            None,
+        ));
+        let relative_layer = Layer {
+            norms: [Some("n".into()), None],
+            site: Site::Plain,
+            mixer: Mixer::Attend {
+                scoring: attend::Scoring::Relative,
+                slot: 0,
+            },
+            forward: Forward::None,
+        };
+        assert!(!step_can_batch_window_caps(
+            &rotary_spec,
+            &[relative_layer],
+            dims,
+            flags,
+            KvTransformMeta::NONE,
+            None,
+            None,
+        ));
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn cuda_step_cow_ungated_nope_g16_d128_matches_fallback() {
+        use crate::family::step::attend::{self, Q8Attend};
+        use crate::family::step::rows::StepIo;
+        use crate::kernels::cuda::CudaContext;
+        use crate::kernels::cuda::prefill::attn_prefill::{
+            CPF_ATTN_Q_TILE, CpfAttnGeometry, cpf_attn_launch_plan, cpf_attn_part_bytes,
+        };
+        use crate::kernels::cuda::resident::attn_decode::AttnSplit;
+        use crate::kernels::cuda::resident::step_params::STEP_PARAMS_BYTES;
+        let Ok(ctx) = CudaContext::new() else {
+            eprintln!("SKIPPED (no CUDA device)");
+            return;
+        };
+        let stream = ctx.stream().expect("stream");
+        let sm_count = ctx.device_multiprocessors().expect("sm count");
+        let (hq, hkv, hd) = (32usize, 2usize, 128usize);
+        let ld = (hq + 2 * hkv) * hd;
+        let (p0, n, cache_rows) = (132usize, 4usize, 256usize);
+        let total = p0 + n;
+        let fill = |len: usize, seed: f32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(len * 4);
+            for i in 0..len {
+                let v = ((i as f32 * 0.017 + seed).sin() * 0.25) as f32;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+        let read_f32 = |buf: &crate::kernels::cuda::DeviceBuffer, len: usize| -> Vec<f32> {
+            let mut raw = vec![0u8; len * 4];
+            buf.read_at(&stream, 0, &mut raw).expect("read");
+            raw.chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect()
+        };
+        let dims = attend::Dims {
+            heads: hq,
+            kv_heads: hkv,
+            head_dim: hd,
+            scale: 1.0 / (hd as f32).sqrt(),
+            eps: 1e-5,
+            rot_dims: 0,
+            freq_base: 10_000.0,
+            row_splits: AttnSplit::Q8.max_splits,
+        };
+        let geom = CowKvGeometry {
+            attend_slots: 1,
+            heads_q: hq,
+            heads_kv: hkv,
+            head_dim: hd,
+            q8_kv: true,
+            kv_transform: KvTransformMeta::NONE,
+        };
+        let pool = StepCowPool::open_for_test(&ctx, geom, 4, 4).expect("open pool");
+        let params = ctx.upload(&[0u8; STEP_PARAMS_BYTES]).expect("params");
+        let mut cow = pool.new_part(&ctx, &stream, &params).expect("part");
+        cow.ensure_writable(&ctx, &stream, 0, total, pool.active_namespace())
+            .expect("ensure writable");
+        let proj_pref = ctx.upload(&fill(p0 * ld, 0.3)).expect("proj pref");
+        let proj_tail = ctx.upload(&fill(n * ld, 1.1)).expect("proj tail");
+        let k_rows = ctx.allocate(p0 * hkv * hd * 4).expect("k");
+        let v_rows = ctx.allocate(p0 * hkv * hd * 4).expect("v");
+        let q_pref = ctx.allocate(p0 * hq * hd * 4).expect("q pref");
+        let q_tail = ctx.allocate(n * hq * hd * 4).expect("q tail");
+        let out_pref = ctx.allocate(p0 * hq * hd * 4).expect("out pref");
+        let out_tc = ctx.allocate(n * hq * hd * 4).expect("out tc");
+        let out_fb = ctx.allocate(n * hq * hd * 4).expect("out fb");
+        let out_row_tc = ctx.allocate(n * hq * hd * 4).expect("out row tc");
+        let out_row_ex = ctx.allocate(n * hq * hd * 4).expect("out row ex");
+        let cpf_geom = CpfAttnGeometry {
+            m: p0.max(CPF_ATTN_Q_TILE),
+            n_head: hq,
+            n_kv_head: hkv,
+            head_dim: hd,
+        };
+        let plan = cpf_attn_launch_plan(cpf_geom, total, 0, sm_count).expect("plan");
+        let part_full = ctx
+            .allocate(cpf_attn_part_bytes(cpf_geom, plan).expect("part bytes"))
+            .expect("part full");
+        let part_small = ctx.allocate(4).expect("part small");
+        let view = StepCowAttend {
+            pool: cow.pool(),
+            handle: cow.handle(),
+            row_buf: cow.row_buf(),
+            params: &params,
+            p0: 0,
+        };
+        let make_cfg = |tx: KvTransformMeta| Q8Attend {
+            k_rows: &k_rows,
+            v_rows: &v_rows,
+            k_format: KvFormat::INT8_G32,
+            v_format: KvFormat::INT8_G32,
+            k_hi_offset: 0,
+            scales_offset: 0,
+            k_sink_offset: 0,
+            v_hi_offset: 0,
+            v_scales_offset: 0,
+            v_sink_offset: 0,
+            kv_transform: tx,
+            dormant: None,
+            cow: Some(view),
+        };
+        let empty_weights = crate::family::project::cuda::CudaWeights::from_weights(Vec::new())
+            .expect("empty weights");
+        let dummy = ctx.allocate(4096).expect("dummy");
+        let io = StepIo {
+            family: "nemotron_h_moe",
+            ctx: &ctx,
+            stream: &stream,
+            weights: &empty_weights,
+            derived: None,
+            product_q8: &dummy,
+            fixup: &dummy,
+            exact: false,
+        };
+        let io_exact = StepIo {
+            family: "nemotron_h_moe",
+            ctx: &ctx,
+            stream: &stream,
+            weights: &empty_weights,
+            derived: None,
+            product_q8: &dummy,
+            fixup: &dummy,
+            exact: true,
+        };
+        // Reject hadamard KV transform on ungated projections before any device launch.
+        assert!(
+            view.rotary_chunk(
+                &io,
+                dims,
+                0,
+                cache_rows,
+                make_cfg(KvTransformMeta::FWHT_Q8_D256),
+                ld,
+                n,
+                p0,
+                false,
+                proj_tail.range(0, n * ld * 4).unwrap(),
+                None,
+                None,
+                q_tail.range(0, n * hq * hd * 4).unwrap(),
+                &part_full,
+                out_tc.range(0, n * hq * hd * 4).unwrap(),
+                sm_count,
+            )
+            .is_err()
+        );
+        view.rotary_chunk(
+            &io,
+            dims,
+            0,
+            cache_rows,
+            make_cfg(KvTransformMeta::NONE),
+            ld,
+            p0,
+            0,
+            false,
+            proj_pref.range(0, p0 * ld * 4).unwrap(),
+            None,
+            None,
+            q_pref.range(0, p0 * hq * hd * 4).unwrap(),
+            &part_full,
+            out_pref.range(0, p0 * hq * hd * 4).unwrap(),
+            sm_count,
+        )
+        .expect("ungated prefix rotary_chunk");
+        view.rotary_chunk(
+            &io,
+            dims,
+            0,
+            cache_rows,
+            make_cfg(KvTransformMeta::NONE),
+            ld,
+            n,
+            p0,
+            false,
+            proj_tail.range(0, n * ld * 4).unwrap(),
+            None,
+            None,
+            q_tail.range(0, n * hq * hd * 4).unwrap(),
+            &part_full,
+            out_tc.range(0, n * hq * hd * 4).unwrap(),
+            sm_count,
+        )
+        .expect("ungated tc rotary_chunk");
+        view.rotary_chunk(
+            &io,
+            dims,
+            0,
+            cache_rows,
+            make_cfg(KvTransformMeta::NONE),
+            ld,
+            n,
+            p0,
+            false,
+            proj_tail.range(0, n * ld * 4).unwrap(),
+            None,
+            None,
+            q_tail.range(0, n * hq * hd * 4).unwrap(),
+            &part_small,
+            out_fb.range(0, n * hq * hd * 4).unwrap(),
+            sm_count,
+        )
+        .expect("ungated fallback rotary_chunk");
+        let a = read_f32(&out_tc, n * hq * hd);
+        let b = read_f32(&out_fb, n * hq * hd);
+        let max_chunk_diff = a
+            .iter()
+            .zip(b.iter())
+            .map(|(&x, &y)| {
+                assert!(x.is_finite() && y.is_finite());
+                (x - y).abs()
+            })
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_chunk_diff < 5e-3,
+            "ungated NoPE G=16 D=128 rotary_chunk max_diff={max_chunk_diff}"
+        );
+        let mut pos_bytes = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            pos_bytes.extend_from_slice(&((p0 + i) as i32).to_le_bytes());
+        }
+        let pos_buf = ctx.upload(&pos_bytes).expect("pos");
+        let caller_status = ctx.upload(&[0u8; 4]).expect("status");
+        let row_view = StepCowAttend { p0, ..view };
+        let row_cfg = Q8Attend {
+            cow: Some(row_view),
+            ..make_cfg(KvTransformMeta::NONE)
+        };
+        row_view
+            .rotary_row(
+                &io,
+                dims,
+                0,
+                cache_rows,
+                row_cfg,
+                ld,
+                n,
+                false,
+                proj_tail.range(0, n * ld * 4).unwrap(),
+                None,
+                None,
+                q_tail.range(0, n * hq * hd * 4).unwrap(),
+                &part_full,
+                out_row_tc.range(0, n * hq * hd * 4).unwrap(),
+                pos_buf.range(0, pos_bytes.len()).unwrap(),
+                caller_status.range(0, 4).unwrap(),
+            )
+            .expect("ungated rotary_row tc");
+        row_view
+            .rotary_row(
+                &io_exact,
+                dims,
+                0,
+                cache_rows,
+                row_cfg,
+                ld,
+                n,
+                false,
+                proj_tail.range(0, n * ld * 4).unwrap(),
+                None,
+                None,
+                q_tail.range(0, n * hq * hd * 4).unwrap(),
+                &part_full,
+                out_row_ex.range(0, n * hq * hd * 4).unwrap(),
+                pos_buf.range(0, pos_bytes.len()).unwrap(),
+                caller_status.range(0, 4).unwrap(),
+            )
+            .expect("ungated rotary_row exact");
+        let ra = read_f32(&out_row_tc, n * hq * hd);
+        let rb = read_f32(&out_row_ex, n * hq * hd);
+        let max_row_diff = ra
+            .iter()
+            .zip(rb.iter())
+            .map(|(&x, &y)| {
+                assert!(x.is_finite() && y.is_finite());
+                (x - y).abs()
+            })
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_row_diff < 5e-3,
+            "ungated NoPE G=16 D=128 rotary_row max_diff={max_row_diff}"
+        );
+        // Exercise the n == 1 kv8_bt_append_multi + kv8_bt_decode_multi path (proj: None, ld: 0)
+        // against rotary_chunk n == 1 at the same position.
+        use crate::kernels::cuda::resident::attn_decode_q8::attn_q8_part_bytes_for;
+        use crate::kernels::cuda::resident::step_params::StepParams;
+        // Update `params` in place because `cow.row_buf()` caches its device pointer.
+        stream.synchronize().expect("sync before row1 params");
+        ctx.upload_at(
+            &params,
+            0,
+            &StepParams {
+                token_id: 0,
+                pos: p0 as i32,
+                kv_len: (p0 + 1) as i32,
+                kv_slot: p0 as i32,
+                status: 0,
+                pad: [0; 3],
+            }
+            .to_bytes(),
+        )
+        .expect("row1 params");
+        let row1_part_bytes = attn_q8_part_bytes_for(1, hq, hd, dims.row_splits).expect("r1 part");
+        let row1_part = ctx
+            .allocate(row1_part_bytes.max(part_full.bytes()))
+            .expect("row1 part buf");
+        let row1_view = StepCowAttend { p0, ..view };
+        let row1_cfg = Q8Attend {
+            cow: Some(row1_view),
+            ..make_cfg(KvTransformMeta::NONE)
+        };
+        row1_view
+            .rotary_row(
+                &io,
+                dims,
+                0,
+                cache_rows,
+                row1_cfg,
+                ld,
+                1,
+                false,
+                proj_tail.range(0, ld * 4).unwrap(),
+                None,
+                None,
+                q_tail.range(0, hq * hd * 4).unwrap(),
+                &row1_part,
+                out_row_tc.range(0, hq * hd * 4).unwrap(),
+                pos_buf.range(0, 4).unwrap(),
+                caller_status.range(0, 4).unwrap(),
+            )
+            .expect("ungated n=1 rotary_row");
+        row1_view
+            .rotary_chunk(
+                &io_exact,
+                dims,
+                0,
+                cache_rows,
+                row1_cfg,
+                ld,
+                1,
+                p0,
+                false,
+                proj_tail.range(0, ld * 4).unwrap(),
+                None,
+                None,
+                q_tail.range(0, hq * hd * 4).unwrap(),
+                &row1_part,
+                out_row_ex.range(0, hq * hd * 4).unwrap(),
+                sm_count,
+            )
+            .expect("ungated n=1 rotary_chunk exact");
+        let r1a = read_f32(&out_row_tc, hq * hd);
+        let r1b = read_f32(&out_row_ex, hq * hd);
+        let max_r1_diff = r1a
+            .iter()
+            .zip(r1b.iter())
+            .map(|(&x, &y)| {
+                assert!(x.is_finite() && y.is_finite());
+                (x - y).abs()
+            })
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_r1_diff < 5e-3,
+            "ungated NoPE G=16 D=128 n=1 rotary_row max_diff={max_r1_diff}"
         );
     }
 }
