@@ -1520,8 +1520,6 @@ fn owned_dir(path: &Path, owner_uid: u32) -> Result<(), DiskMiss> {
     Ok(())
 }
 
-/// Full-identity validation of an installed object: streams its bytes through a
-/// fixed 64 KiB stack buffer (zero heap allocation regardless of object size)
 /// Minimum object size that overlaps `read` + CRC32C against a `FastSha256` worker.
 const VERIFY_PARALLEL_MIN_BYTES: u64 = 1 << 20;
 /// Stack buffer size for small objects and fallback serial verification.
