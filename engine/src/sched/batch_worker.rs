@@ -3275,7 +3275,7 @@ fn run_tick_housekeeping<E: ExecutorOps>(
     );
     let mut tick_admit_wall = Duration::ZERO;
     if let Some(h2d) = state.h2d_restoring.take() {
-        let Some((next_h2d, admit_wall)) = step_h2d_restore_turn(
+        let (next_h2d, admit_wall) = step_h2d_restore_turn(
             executor,
             pool,
             h2d,
@@ -3284,9 +3284,7 @@ fn run_tick_housekeeping<E: ExecutorOps>(
             state.prefill_chunk,
             jobs,
             shared,
-        ) else {
-            return None;
-        };
+        )?;
         *state.h2d_restoring = next_h2d;
         tick_admit_wall += admit_wall;
     }
