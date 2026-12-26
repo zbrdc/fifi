@@ -475,6 +475,378 @@ pub(crate) fn mix_cuda(
     )
 }
 
+/// Output of one F32 Mamba-2 round-trip step: `(normed_f32, next_conv_bytes, next_ssm_bytes)`.
+#[cfg(feature = "native-cuda")]
+pub(crate) type F32MambaStepOut = (Vec<f32>, Vec<u8>, Vec<u8>);
+
+/// Host little-endian F32 weight slices for one Mamba-2 layer uploaded once by [`F32MambaDeviceStep`].
+#[cfg(feature = "native-cuda")]
+pub(crate) struct F32MambaWeights<'a> {
+    pub(crate) conv_weight: &'a [u8],
+    pub(crate) conv_bias: &'a [u8],
+    pub(crate) dt_bias: &'a [u8],
+    pub(crate) a_log: &'a [u8],
+    pub(crate) d: &'a [u8],
+    pub(crate) norm: &'a [u8],
+}
+
+#[cfg(feature = "native-cuda")]
+struct SmallMambaWeights {
+    dims: MambaDims,
+    conv_weight: DeviceBuffer,
+    conv_bias: DeviceBuffer,
+    dt_bias: DeviceBuffer,
+    a_log: DeviceBuffer,
+    d: DeviceBuffer,
+    norm: DeviceBuffer,
+}
+
+#[cfg(feature = "native-cuda")]
+fn ensure_dev_buf<'a>(
+    slot: &'a mut Option<DeviceBuffer>,
+    ctx: &crate::kernels::cuda::CudaContext,
+    bytes: usize,
+) -> Result<&'a DeviceBuffer, EngError> {
+    if slot.as_ref().is_none_or(|buf| buf.bytes() < bytes) {
+        *slot = Some(ctx.allocate(bytes)?);
+    }
+    Ok(slot.as_ref().expect("device buffer allocated"))
+}
+
+#[cfg(feature = "native-cuda")]
+fn check_f32_bytes_finite(bytes: &[u8], label: &str) -> Result<(), EngError> {
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    if !rem.is_empty() || chunks.iter().any(|b| !f32::from_le_bytes(*b).is_finite()) {
+        return Err(EngError::BadRequest(format!(
+            "step mamba: {label} is not finite or not F32-aligned"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+fn launch_step_with(
+    ctx: &crate::kernels::cuda::CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    weights: &SmallMambaWeights,
+    nonfinite: &DeviceBuffer,
+    layer_key: &str,
+    dims: MambaDims,
+    conv_state: DeviceRange<'_>,
+    ssm_state: DeviceRange<'_>,
+    proj_row: DeviceRange<'_>,
+    conv_out: DeviceRange<'_>,
+    scan: DeviceRange<'_>,
+    normed: DeviceRange<'_>,
+) -> Result<(), EngError> {
+    dims.validate()?;
+    if weights.dims != dims {
+        return Err(EngError::BadRequest(format!(
+            "step mamba: layer {layer_key} geometry mismatch"
+        )));
+    }
+    let inner = dims.inner_size();
+    let grouped = dims.grouped_state();
+    let conv_dim = dims.conv_dim();
+    let group_size = inner / dims.n_groups;
+    let nf = nonfinite.range(0, F32)?;
+    let conv_w = weights.conv_weight.range(0, dims.ring_floats() * F32)?;
+    let conv_b = weights.conv_bias.range(0, conv_dim * F32)?;
+    let dt_b = weights.dt_bias.range(0, dims.num_heads * F32)?;
+    let a_log = weights.a_log.range(0, dims.num_heads * F32)?;
+    let skip_d = weights.d.range(0, dims.num_heads * F32)?;
+    let norm_w = weights.norm.range(0, inner * F32)?;
+    let gate = Cuda::range_slice(proj_row, 0, inner * F32)?;
+    let xbc = Cuda::range_slice(proj_row, inner * F32, conv_dim * F32)?;
+    let dt = Cuda::range_slice(proj_row, (inner + conv_dim) * F32, dims.num_heads * F32)?;
+    let x_slice = Cuda::range_slice(conv_out, 0, inner * F32)?;
+    let b_slice = Cuda::range_slice(conv_out, inner * F32, grouped * F32)?;
+    let c_slice = Cuda::range_slice(conv_out, (inner + grouped) * F32, grouped * F32)?;
+    ctx.mamba_conv1d_step_fast(
+        stream,
+        MambaConv1dCall {
+            conv_state,
+            xbc,
+            weight: conv_w,
+            bias: conv_b,
+            out: conv_out,
+            nonfinite: nf,
+            conv_dim,
+            conv_kernel: dims.conv_kernel,
+        },
+    )?;
+    ctx.mamba_ssm_step_fast(
+        stream,
+        MambaSsmCall {
+            ssm_state,
+            x: x_slice,
+            b: b_slice,
+            c: c_slice,
+            dt,
+            dt_bias: dt_b,
+            a_log,
+            d: skip_d,
+            out: scan,
+            nonfinite: nf,
+            num_heads: dims.num_heads,
+            head_dim: dims.head_dim,
+            state_size: dims.state_size,
+            n_groups: dims.n_groups,
+            time_step_min: dims.time_step_min,
+        },
+        Some(gate),
+    )?;
+    ctx.mamba_gated_norm_fast(
+        stream, scan, None, norm_w, normed, nf, inner, group_size, dims.eps,
+    )
+}
+
+/// Reusable CUDA runner for F32 host-orchestrated Mamba-2 layers (`nemotron35` and future hybrid
+/// SSM adapters outside `LoopStep`).
+///
+/// Reuses `mamba_conv1d_step_fast`, `mamba_ssm_step_fast(gate: Some(...))`, and
+/// `mamba_gated_norm_fast(gate: None)` with once-per-layer small-weight uploads, reusable device
+/// scratch buffers, and a single shared 4-byte `nonfinite` device flag. Callers that keep state
+/// resident on device can call [`Self::clear_nonfinite`] once per step and [`Self::launch_step_on`]
+/// directly. Host-state callers use [`Self::step_roundtrip`].
+#[cfg(feature = "native-cuda")]
+pub(crate) struct F32MambaDeviceStep {
+    stream: crate::kernels::cuda::DeviceStream,
+    small_weights: std::collections::HashMap<String, SmallMambaWeights>,
+    conv_state: Option<DeviceBuffer>,
+    ssm_state: Option<DeviceBuffer>,
+    proj: Option<DeviceBuffer>,
+    conv_out: Option<DeviceBuffer>,
+    scan: Option<DeviceBuffer>,
+    normed: Option<DeviceBuffer>,
+    nonfinite: DeviceBuffer,
+    proj_host_bytes: Vec<u8>,
+}
+
+#[cfg(feature = "native-cuda")]
+impl F32MambaDeviceStep {
+    pub(crate) fn new(ctx: &crate::kernels::cuda::CudaContext) -> Result<Self, EngError> {
+        let stream = ctx.stream()?;
+        let nonfinite = ctx.allocate(F32)?;
+        Ok(Self {
+            stream,
+            small_weights: std::collections::HashMap::new(),
+            conv_state: None,
+            ssm_state: None,
+            proj: None,
+            conv_out: None,
+            scan: None,
+            normed: None,
+            nonfinite,
+            proj_host_bytes: Vec::new(),
+        })
+    }
+
+    pub(crate) fn ensure_weights(
+        &mut self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        layer_key: &str,
+        dims: MambaDims,
+        w: F32MambaWeights<'_>,
+    ) -> Result<(), EngError> {
+        dims.validate()?;
+        let ring_b = dims.ring_floats().checked_mul(F32).ok_or_else(|| {
+            EngError::BadRequest("step mamba: conv weight byte size overflow".into())
+        })?;
+        let conv_b = dims.conv_dim().checked_mul(F32).ok_or_else(|| {
+            EngError::BadRequest("step mamba: conv bias byte size overflow".into())
+        })?;
+        let head_b = dims
+            .num_heads
+            .checked_mul(F32)
+            .ok_or_else(|| EngError::BadRequest("step mamba: head byte size overflow".into()))?;
+        let inner_b = dims
+            .inner_size()
+            .checked_mul(F32)
+            .ok_or_else(|| EngError::BadRequest("step mamba: norm byte size overflow".into()))?;
+        if w.conv_weight.len() != ring_b
+            || w.conv_bias.len() != conv_b
+            || w.dt_bias.len() != head_b
+            || w.a_log.len() != head_b
+            || w.d.len() != head_b
+            || w.norm.len() != inner_b
+        {
+            return Err(EngError::BadRequest(format!(
+                "step mamba: weight byte length mismatch for {layer_key}"
+            )));
+        }
+        if let Some(entry) = self.small_weights.get(layer_key) {
+            if entry.dims != dims {
+                return Err(EngError::BadRequest(format!(
+                    "step mamba: layer {layer_key} geometry changed"
+                )));
+            }
+            return Ok(());
+        }
+        self.small_weights.insert(
+            layer_key.to_owned(),
+            SmallMambaWeights {
+                dims,
+                conv_weight: ctx.upload(w.conv_weight)?,
+                conv_bias: ctx.upload(w.conv_bias)?,
+                dt_bias: ctx.upload(w.dt_bias)?,
+                a_log: ctx.upload(w.a_log)?,
+                d: ctx.upload(w.d)?,
+                norm: ctx.upload(w.norm)?,
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn clear_nonfinite(&self) -> Result<(), EngError> {
+        self.nonfinite.zero_at(&self.stream, 0, F32)
+    }
+
+    /// Launch-only Mamba-2 decode step over device-resident buffers (zero host transfers).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn launch_step_on(
+        &self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        layer_key: &str,
+        dims: MambaDims,
+        conv_state: DeviceRange<'_>,
+        ssm_state: DeviceRange<'_>,
+        proj_row: DeviceRange<'_>,
+        conv_out: DeviceRange<'_>,
+        scan: DeviceRange<'_>,
+        normed: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let weights = self.small_weights.get(layer_key).ok_or_else(|| {
+            EngError::BadRequest(format!("step mamba: weights not uploaded for {layer_key}"))
+        })?;
+        launch_step_with(
+            ctx,
+            &self.stream,
+            weights,
+            &self.nonfinite,
+            layer_key,
+            dims,
+            conv_state,
+            ssm_state,
+            proj_row,
+            conv_out,
+            scan,
+            normed,
+        )
+    }
+
+    /// Runs one F32 Mamba-2 decode step for host-backed state tensors, returning
+    /// `(normed_f32, next_conv_le_bytes, next_ssm_le_bytes)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_roundtrip(
+        &mut self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        layer_key: &str,
+        dims: MambaDims,
+        weights: F32MambaWeights<'_>,
+        proj_row: &[f32],
+        conv_state_bytes: &[u8],
+        ssm_state_bytes: &[u8],
+    ) -> Result<F32MambaStepOut, EngError> {
+        dims.validate()?;
+        let inner = dims.inner_size();
+        let conv_dim = dims.conv_dim();
+        let proj_dim = dims.proj_dim();
+        let conv_b = dims.ring_floats().checked_mul(F32).ok_or_else(|| {
+            EngError::BadRequest("step mamba: conv state byte size overflow".into())
+        })?;
+        let ssm_b = dims.record_floats().checked_mul(F32).ok_or_else(|| {
+            EngError::BadRequest("step mamba: ssm state byte size overflow".into())
+        })?;
+        let proj_b = proj_dim.checked_mul(F32).ok_or_else(|| {
+            EngError::BadRequest("step mamba: proj row byte size overflow".into())
+        })?;
+        let inner_b = inner.checked_mul(F32).ok_or_else(|| {
+            EngError::BadRequest("step mamba: inner vector byte size overflow".into())
+        })?;
+        let conv_out_b = conv_dim.checked_mul(F32).ok_or_else(|| {
+            EngError::BadRequest("step mamba: conv output byte size overflow".into())
+        })?;
+        if proj_row.len() != proj_dim
+            || conv_state_bytes.len() != conv_b
+            || ssm_state_bytes.len() != ssm_b
+        {
+            return Err(EngError::BadRequest(format!(
+                "step mamba: input length mismatch for {layer_key}"
+            )));
+        }
+        if proj_row.iter().any(|v| !v.is_finite()) {
+            return Err(EngError::BadRequest(
+                "step mamba: input projection is not finite".into(),
+            ));
+        }
+        self.ensure_weights(ctx, layer_key, dims, weights)?;
+        self.proj_host_bytes.clear();
+        self.proj_host_bytes.reserve(proj_b);
+        for v in proj_row {
+            self.proj_host_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let _ = ensure_dev_buf(&mut self.conv_state, ctx, conv_b)?;
+        let _ = ensure_dev_buf(&mut self.ssm_state, ctx, ssm_b)?;
+        let _ = ensure_dev_buf(&mut self.proj, ctx, proj_b)?;
+        let _ = ensure_dev_buf(&mut self.conv_out, ctx, conv_out_b)?;
+        let _ = ensure_dev_buf(&mut self.scan, ctx, inner_b)?;
+        let _ = ensure_dev_buf(&mut self.normed, ctx, inner_b)?;
+        let conv_buf = self.conv_state.as_ref().expect("conv allocated");
+        let ssm_buf = self.ssm_state.as_ref().expect("ssm allocated");
+        let proj_buf = self.proj.as_ref().expect("proj allocated");
+        let conv_out_buf = self.conv_out.as_ref().expect("conv_out allocated");
+        let scan_buf = self.scan.as_ref().expect("scan allocated");
+        let normed_buf = self.normed.as_ref().expect("normed allocated");
+        let dev_weights = self.small_weights.get(layer_key).ok_or_else(|| {
+            EngError::BadRequest(format!("step mamba: weights not uploaded for {layer_key}"))
+        })?;
+        conv_buf.write_at_enqueue(&self.stream, 0, conv_state_bytes)?;
+        ssm_buf.write_at_enqueue(&self.stream, 0, ssm_state_bytes)?;
+        proj_buf.write_at_enqueue(&self.stream, 0, &self.proj_host_bytes)?;
+        self.clear_nonfinite()?;
+        launch_step_with(
+            ctx,
+            &self.stream,
+            dev_weights,
+            &self.nonfinite,
+            layer_key,
+            dims,
+            conv_buf.range(0, conv_b)?,
+            ssm_buf.range(0, ssm_b)?,
+            proj_buf.range(0, proj_b)?,
+            conv_out_buf.range(0, conv_out_b)?,
+            scan_buf.range(0, inner_b)?,
+            normed_buf.range(0, inner_b)?,
+        )?;
+        let mut nf_bytes = [0u8; F32];
+        self.nonfinite.read_at(&self.stream, 0, &mut nf_bytes)?;
+        if u32::from_ne_bytes(nf_bytes) != 0 {
+            return Err(EngError::BadRequest(
+                "step mamba: non-finite value produced on device".into(),
+            ));
+        }
+        let mut normed_bytes = vec![0u8; inner_b];
+        let mut next_conv = vec![0u8; conv_b];
+        let mut next_ssm = vec![0u8; ssm_b];
+        normed_buf.read_at(&self.stream, 0, &mut normed_bytes)?;
+        conv_buf.read_at(&self.stream, 0, &mut next_conv)?;
+        ssm_buf.read_at(&self.stream, 0, &mut next_ssm)?;
+        check_f32_bytes_finite(&normed_bytes, "normed output")?;
+        check_f32_bytes_finite(&next_conv, "next conv state")?;
+        check_f32_bytes_finite(&next_ssm, "next ssm state")?;
+        let normed = normed_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        Ok((normed, next_conv, next_ssm))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,5 +868,339 @@ mod tests {
         assert_eq!(d.proj_dim(), 10304);
         assert_eq!(d.ring_floats(), 24576);
         assert_eq!(d.record_floats(), 524_288);
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn det_f32(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+        let mut s = seed;
+        (0..len)
+            .map(|_| {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let v = ((s >> 33) as f32) / (u32::MAX as f32 / 2.0) - 0.5;
+                v * scale
+            })
+            .collect()
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn f32_le(vals: &[f32]) -> Vec<u8> {
+        vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect()
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[allow(clippy::too_many_arguments)]
+    fn cpu_mamba_step_ref(
+        dims: MambaDims,
+        proj: &[f32],
+        conv_w: &[f32],
+        conv_b: &[f32],
+        dt_b: &[f32],
+        a_log: &[f32],
+        d_skip: &[f32],
+        norm_w: &[f32],
+        conv_state: &mut [f32],
+        ssm_state: &mut [f32],
+    ) -> Vec<f32> {
+        let silu = |x: f32| {
+            if x >= 0.0 {
+                x / (1.0 + (-x).exp())
+            } else {
+                let e = x.exp();
+                x * (e / (1.0 + e))
+            }
+        };
+        let inner = dims.inner_size();
+        let grouped = dims.grouped_state();
+        let conv_dim = dims.conv_dim();
+        let (gate, rest) = proj.split_at(inner);
+        let (xbc, dt) = rest.split_at(conv_dim);
+        let mut conv_out = vec![0.0f32; conv_dim];
+        for (ch, st) in conv_state.chunks_exact_mut(dims.conv_kernel).enumerate() {
+            st.rotate_left(1);
+            st[dims.conv_kernel - 1] = xbc[ch];
+            let w = &conv_w[ch * dims.conv_kernel..(ch + 1) * dims.conv_kernel];
+            let acc: f32 = st.iter().zip(w).map(|(s, wt)| s * wt).sum::<f32>() + conv_b[ch];
+            conv_out[ch] = silu(acc);
+        }
+        let (x, bc) = conv_out.split_at(inner);
+        let (b, c) = bc.split_at(grouped);
+        let mut scan = vec![0.0f32; inner];
+        let heads_per_group = dims.num_heads / dims.n_groups;
+        for h in 0..dims.num_heads {
+            let raw = dt[h] + dt_b[h];
+            let sp = if raw > 20.0 { raw } else { raw.exp().ln_1p() };
+            let step = sp.max(dims.time_step_min);
+            let decay = (step * (-a_log[h].exp())).exp();
+            let grp = h / heads_per_group;
+            for dim in 0..dims.head_dim {
+                let i = h * dims.head_dim + dim;
+                let mut y = 0.0f32;
+                for n in 0..dims.state_size {
+                    let s = &mut ssm_state[i * dims.state_size + n];
+                    let go = grp * dims.state_size + n;
+                    *s = *s * decay + (step * b[go]) * x[i];
+                    y += *s * c[go];
+                }
+                scan[i] = (y + d_skip[h] * x[i]) * silu(gate[i]);
+            }
+        }
+        let gs = inner / dims.n_groups;
+        let mut out = Vec::with_capacity(inner);
+        for (grp, wt) in scan.chunks_exact(gs).zip(norm_w.chunks_exact(gs)) {
+            let var = grp.iter().map(|v| v * v).sum::<f32>() / gs as f32 + dims.eps;
+            let inv = var.sqrt().recip();
+            out.extend(grp.iter().zip(wt).map(|(v, w)| w * (v * inv)));
+        }
+        out
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[test]
+    fn f32_mamba_device_step_matches_cpu_and_rejects_nonfinite() {
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("CUDA context");
+        let mut runner = F32MambaDeviceStep::new(&ctx).unwrap();
+        for (label, dims) in [
+            (
+                "tiny",
+                MambaDims {
+                    num_heads: 2,
+                    head_dim: 4,
+                    state_size: 1,
+                    n_groups: 1,
+                    conv_kernel: 2,
+                    eps: 2.0,
+                    time_step_min: 0.001,
+                },
+            ),
+            (
+                "nemotron35",
+                MambaDims {
+                    num_heads: 128,
+                    head_dim: 64,
+                    state_size: 128,
+                    n_groups: 8,
+                    conv_kernel: 4,
+                    eps: 1e-5,
+                    time_step_min: 0.001,
+                },
+            ),
+        ] {
+            let proj = det_f32(dims.proj_dim(), 1, 0.25);
+            let conv_w = det_f32(dims.ring_floats(), 2, 0.25);
+            let conv_b = det_f32(dims.conv_dim(), 3, 0.1);
+            let dt_b = det_f32(dims.num_heads, 4, 0.5);
+            let a_log = det_f32(dims.num_heads, 5, 0.5);
+            let d_skip = det_f32(dims.num_heads, 6, 0.5);
+            let norm_w = det_f32(dims.inner_size(), 7, 0.5);
+            let mut ref_conv = det_f32(dims.ring_floats(), 8, 0.1);
+            let mut ref_ssm = det_f32(dims.record_floats(), 9, 0.05);
+            let cw_b = f32_le(&conv_w);
+            let cb_b = f32_le(&conv_b);
+            let dt_b_b = f32_le(&dt_b);
+            let a_b = f32_le(&a_log);
+            let d_b = f32_le(&d_skip);
+            let n_b = f32_le(&norm_w);
+            let init_conv = f32_le(&ref_conv);
+            let init_ssm = f32_le(&ref_ssm);
+
+            let (got_out, got_conv_b, got_ssm_b) = runner
+                .step_roundtrip(
+                    &ctx,
+                    label,
+                    dims,
+                    F32MambaWeights {
+                        conv_weight: &cw_b,
+                        conv_bias: &cb_b,
+                        dt_bias: &dt_b_b,
+                        a_log: &a_b,
+                        d: &d_b,
+                        norm: &n_b,
+                    },
+                    &proj,
+                    &init_conv,
+                    &init_ssm,
+                )
+                .unwrap();
+            let want_out = cpu_mamba_step_ref(
+                dims,
+                &proj,
+                &conv_w,
+                &conv_b,
+                &dt_b,
+                &a_log,
+                &d_skip,
+                &norm_w,
+                &mut ref_conv,
+                &mut ref_ssm,
+            );
+            let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+                a.iter()
+                    .zip(b)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0f32, f32::max)
+            };
+            let out_diff = max_diff(&got_out, &want_out);
+            let conv_diff = max_diff(&bytes_to_f32(&got_conv_b), &ref_conv);
+            let ssm_diff = max_diff(&bytes_to_f32(&got_ssm_b), &ref_ssm);
+            assert!(out_diff < 1e-4, "{label} out_diff={out_diff}");
+            assert!(conv_diff < 1e-5, "{label} conv_diff={conv_diff}");
+            assert!(ssm_diff < 1e-5, "{label} ssm_diff={ssm_diff}");
+
+            // Non-finite projection rejected before launch.
+            let mut bad_proj = proj.clone();
+            bad_proj[0] = f32::NAN;
+            assert!(
+                runner
+                    .step_roundtrip(
+                        &ctx,
+                        label,
+                        dims,
+                        F32MambaWeights {
+                            conv_weight: &cw_b,
+                            conv_bias: &cb_b,
+                            dt_bias: &dt_b_b,
+                            a_log: &a_b,
+                            d: &d_b,
+                            norm: &n_b,
+                        },
+                        &bad_proj,
+                        &init_conv,
+                        &init_ssm,
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[test]
+    #[ignore = "timing benchmark; run explicitly with --ignored --nocapture"]
+    fn bench_f32_mamba_device_step_nemotron35_shape() {
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("CUDA context");
+        let dims = MambaDims {
+            num_heads: 128,
+            head_dim: 64,
+            state_size: 128,
+            n_groups: 8,
+            conv_kernel: 4,
+            eps: 1e-5,
+            time_step_min: 0.001,
+        };
+        let proj = det_f32(dims.proj_dim(), 1, 0.25);
+        let conv_w = det_f32(dims.ring_floats(), 2, 0.25);
+        let conv_b = det_f32(dims.conv_dim(), 3, 0.1);
+        let dt_b = det_f32(dims.num_heads, 4, 0.5);
+        let a_log = det_f32(dims.num_heads, 5, 0.5);
+        let d_skip = det_f32(dims.num_heads, 6, 0.5);
+        let norm_w = det_f32(dims.inner_size(), 7, 0.5);
+        let mut ref_conv = det_f32(dims.ring_floats(), 8, 0.1);
+        let mut ref_ssm = det_f32(dims.record_floats(), 9, 0.05);
+        let cw_b = f32_le(&conv_w);
+        let cb_b = f32_le(&conv_b);
+        let dt_b_b = f32_le(&dt_b);
+        let a_b = f32_le(&a_log);
+        let d_b = f32_le(&d_skip);
+        let n_b = f32_le(&norm_w);
+        let init_conv = f32_le(&ref_conv);
+        let init_ssm = f32_le(&ref_ssm);
+
+        let mut runner = F32MambaDeviceStep::new(&ctx).unwrap();
+        let weights = F32MambaWeights {
+            conv_weight: &cw_b,
+            conv_bias: &cb_b,
+            dt_bias: &dt_b_b,
+            a_log: &a_b,
+            d: &d_b,
+            norm: &n_b,
+        };
+        // Warmup.
+        runner
+            .step_roundtrip(&ctx, "bench", dims, weights, &proj, &init_conv, &init_ssm)
+            .unwrap();
+
+        let iters = 23u32;
+        let t_cpu = std::time::Instant::now();
+        for _ in 0..iters {
+            let _ = cpu_mamba_step_ref(
+                dims,
+                &proj,
+                &conv_w,
+                &conv_b,
+                &dt_b,
+                &a_log,
+                &d_skip,
+                &norm_w,
+                &mut ref_conv,
+                &mut ref_ssm,
+            );
+        }
+        let cpu_ms = t_cpu.elapsed().as_secs_f64() * 1e3;
+
+        let t_rt = std::time::Instant::now();
+        for _ in 0..iters {
+            let _ = runner
+                .step_roundtrip(
+                    &ctx,
+                    "bench",
+                    dims,
+                    F32MambaWeights {
+                        conv_weight: &cw_b,
+                        conv_bias: &cb_b,
+                        dt_bias: &dt_b_b,
+                        a_log: &a_b,
+                        d: &d_b,
+                        norm: &n_b,
+                    },
+                    &proj,
+                    &init_conv,
+                    &init_ssm,
+                )
+                .unwrap();
+        }
+        let rt_ms = t_rt.elapsed().as_secs_f64() * 1e3;
+
+        let conv_b_len = dims.ring_floats() * F32;
+        let ssm_b_len = dims.record_floats() * F32;
+        let proj_b_len = dims.proj_dim() * F32;
+        let conv_out_len = dims.conv_dim() * F32;
+        let inner_len = dims.inner_size() * F32;
+        let conv_dev = runner.conv_state.as_ref().unwrap();
+        let ssm_dev = runner.ssm_state.as_ref().unwrap();
+        let proj_dev = runner.proj.as_ref().unwrap();
+        let conv_out_dev = runner.conv_out.as_ref().unwrap();
+        let scan_dev = runner.scan.as_ref().unwrap();
+        let normed_dev = runner.normed.as_ref().unwrap();
+        let t_dev = std::time::Instant::now();
+        runner.clear_nonfinite().unwrap();
+        for _ in 0..iters {
+            runner
+                .launch_step_on(
+                    &ctx,
+                    "bench",
+                    dims,
+                    conv_dev.range(0, conv_b_len).unwrap(),
+                    ssm_dev.range(0, ssm_b_len).unwrap(),
+                    proj_dev.range(0, proj_b_len).unwrap(),
+                    conv_out_dev.range(0, conv_out_len).unwrap(),
+                    scan_dev.range(0, inner_len).unwrap(),
+                    normed_dev.range(0, inner_len).unwrap(),
+                )
+                .unwrap();
+        }
+        runner.stream.synchronize().unwrap();
+        let dev_ms = t_dev.elapsed().as_secs_f64() * 1e3;
+        eprintln!(
+            "nemotron35_mamba_23layers: cpu={cpu_ms:.3}ms roundtrip={rt_ms:.3}ms device_resident={dev_ms:.3}ms"
+        );
     }
 }

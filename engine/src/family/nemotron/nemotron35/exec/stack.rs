@@ -31,7 +31,7 @@ use crate::{
         },
         project::Projector,
     },
-    tensor::Tensor,
+    tensor::{Dtype, Tensor},
 };
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -876,31 +876,7 @@ impl<S: WeightSource> NemotronStack<S> {
                     parts[0].dense_weight(&format!("{prefix}norm.weight"), &[g.hidden_size])?;
                 match &next_states[0].blocks[block] {
                     BlockState::Mamba { .. } => {
-                        let m = spec.mamba;
-                        let conv_dim = spec.conv_dim()?;
-                        let projected = sum(sum(m.inner_size, conv_dim)?, m.heads)?;
-                        let mixer_norm =
-                            parts[0].mixer_weight(&prefix, "norm.weight", &[m.inner_size])?;
-                        let input = parts[0].mixer_weight(
-                            &prefix,
-                            "in_proj.weight",
-                            &[projected, g.hidden_size],
-                        )?;
-                        let output = parts[0].mixer_weight(
-                            &prefix,
-                            "out_proj.weight",
-                            &[g.hidden_size, m.inner_size],
-                        )?;
-                        let conv_weight = parts[0].mixer_weight(
-                            &prefix,
-                            "conv1d.weight",
-                            &[conv_dim, 1, m.conv_kernel],
-                        )?;
-                        let conv_bias =
-                            parts[0].mixer_weight(&prefix, "conv1d.bias", &[conv_dim])?;
-                        let dt_bias = parts[0].mixer_weight(&prefix, "dt_bias", &[m.heads])?;
-                        let a_log = parts[0].mixer_weight(&prefix, "A_log", &[m.heads])?;
-                        let d = parts[0].mixer_weight(&prefix, "D", &[m.heads])?;
+                        let weights = parts[0].load_mamba_weights(&prefix)?;
                         let values = read(&hidden, &[n as u32, g.hidden_size])?;
                         let mut outputs = Vec::with_capacity(values.len());
                         for (index, row) in values.chunks_exact(width).enumerate() {
@@ -910,41 +886,15 @@ impl<S: WeightSource> NemotronStack<S> {
                             else {
                                 unreachable!();
                             };
-                            let (out, new_conv, new_ssm) = mamba_block_forward_with_projector(
+                            let out = run_mamba_row(
+                                &mut shared.projector.borrow_mut(),
+                                &prefix,
                                 &norm,
-                                &mixer_norm,
                                 &input_row,
-                                &input,
-                                &output,
-                                &conv_weight,
-                                &conv_bias,
-                                &dt_bias,
-                                &a_log,
-                                &d,
+                                &weights,
                                 conv,
                                 ssm,
-                                MambaConfig {
-                                    num_heads: m.heads,
-                                    head_dim: m.head_dim,
-                                    state_size: m.state_size,
-                                    n_groups: m.groups,
-                                    conv_kernel: m.conv_kernel,
-                                    eps: g.layer_norm_epsilon as f32,
-                                    time_step_min: 0.001,
-                                },
-                                &mut *shared.projector.borrow_mut(),
-                                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-                                Some(&format!("{prefix}mixer.in_proj.weight")),
-                                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-                                Some(&format!("{prefix}mixer.out_proj.weight")),
-                                #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-                                None,
-                                #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-                                None,
-                            )
-                            .map_err(block_error)?;
-                            *conv = new_conv;
-                            *ssm = new_ssm;
+                            )?;
                             outputs.extend(read(&out, &[1, g.hidden_size])?);
                         }
                         hidden = tensor(&[n as u32, g.hidden_size], &outputs)?;
@@ -1247,9 +1197,7 @@ impl<S: WeightSource> NemotronStack<S> {
                      grouped_launches: {grouped}, device_mamba_steps: {mamba_steps} \
                      (expected {mamba_expected})",
                 );
-                if std::env::var_os("NEM35_DEVICE_CHAIN").is_some_and(|v| v == "1")
-                    && mamba_steps != mamba_expected
-                {
+                if cuda.mamba_device_chain_enabled() && mamba_steps != mamba_expected {
                     eprintln!(
                         "resident guard WARNING: device_mamba_steps {mamba_steps} \
                          != expected {mamba_expected} (some mamba blocks on host path!)"
@@ -1395,65 +1343,16 @@ impl<S: WeightSource> NemotronStack<S> {
         };
         let output = match state {
             BlockState::Mamba { conv, ssm } => {
-                // NEM35_DEVICE_CHAIN counter (gate guard): the mamba
-                // goes through the name-based device path (linear_by_name
-                // projections); count each layer.
-                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-                if std::env::var_os("NEM35_DEVICE_CHAIN").is_some_and(|v| v == "1")
-                    && let StackProjector::Cuda(cuda) = &*self.shared.projector.borrow()
-                {
-                    cuda.count_mamba_step();
-                }
-                let m = self.spec.mamba;
-                let conv_dim = self.spec.conv_dim()?;
-                let projected = sum(sum(m.inner_size, conv_dim)?, m.heads)?;
-                let mixer_norm = self.mixer_weight(&prefix, "norm.weight", &[m.inner_size])?;
-                let input =
-                    self.mixer_weight(&prefix, "in_proj.weight", &[projected, g.hidden_size])?;
-                let output =
-                    self.mixer_weight(&prefix, "out_proj.weight", &[g.hidden_size, m.inner_size])?;
-                let conv_weight =
-                    self.mixer_weight(&prefix, "conv1d.weight", &[conv_dim, 1, m.conv_kernel])?;
-                let conv_bias = self.mixer_weight(&prefix, "conv1d.bias", &[conv_dim])?;
-                let dt_bias = self.mixer_weight(&prefix, "dt_bias", &[m.heads])?;
-                let a_log = self.mixer_weight(&prefix, "A_log", &[m.heads])?;
-                let d = self.mixer_weight(&prefix, "D", &[m.heads])?;
-                let (output, new_conv, new_ssm) = mamba_block_forward_with_projector(
+                let weights = self.load_mamba_weights(&prefix)?;
+                run_mamba_row(
+                    &mut self.shared.projector.borrow_mut(),
+                    &prefix,
                     &norm,
-                    &mixer_norm,
                     hidden,
-                    &input,
-                    &output,
-                    &conv_weight,
-                    &conv_bias,
-                    &dt_bias,
-                    &a_log,
-                    &d,
+                    &weights,
                     conv,
                     ssm,
-                    MambaConfig {
-                        num_heads: m.heads,
-                        head_dim: m.head_dim,
-                        state_size: m.state_size,
-                        n_groups: m.groups,
-                        conv_kernel: m.conv_kernel,
-                        eps: g.layer_norm_epsilon as f32,
-                        time_step_min: 0.001,
-                    },
-                    &mut *self.shared.projector.borrow_mut(),
-                    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-                    Some(&format!("{prefix}mixer.in_proj.weight")),
-                    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-                    Some(&format!("{prefix}mixer.out_proj.weight")),
-                    #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-                    None,
-                    #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-                    None,
-                )
-                .map_err(block_error)?;
-                *conv = new_conv;
-                *ssm = new_ssm;
-                output
+                )?
             }
             BlockState::Attention => {
                 let kv_width = product(g.num_key_value_heads, g.head_dim)?;
@@ -1750,6 +1649,53 @@ impl<S: WeightSource> NemotronStack<S> {
         shape: &[u32],
     ) -> Result<Tensor, EngError> {
         self.dense_weight(&format!("{prefix}mixer.{name}"), shape)
+    }
+
+    fn load_mamba_weights(&mut self, prefix: &str) -> Result<MambaLayerWeights, EngError> {
+        let g = self.spec.geometry;
+        let m = self.spec.mamba;
+        let conv_dim = self.spec.conv_dim()?;
+        let projected = sum(sum(m.inner_size, conv_dim)?, m.heads)?;
+        Ok(MambaLayerWeights {
+            mixer_norm: self.mixer_weight(prefix, "norm.weight", &[m.inner_size])?,
+            input: self.mixer_weight(prefix, "in_proj.weight", &[projected, g.hidden_size])?,
+            output: self.mixer_weight(prefix, "out_proj.weight", &[g.hidden_size, m.inner_size])?,
+            conv_weight: self.mixer_weight(
+                prefix,
+                "conv1d.weight",
+                &[conv_dim, 1, m.conv_kernel],
+            )?,
+            conv_bias: self.mixer_weight(prefix, "conv1d.bias", &[conv_dim])?,
+            dt_bias: self.mixer_weight(prefix, "dt_bias", &[m.heads])?,
+            a_log: self.mixer_weight(prefix, "A_log", &[m.heads])?,
+            d: self.mixer_weight(prefix, "D", &[m.heads])?,
+            config: MambaConfig {
+                num_heads: m.heads,
+                head_dim: m.head_dim,
+                state_size: m.state_size,
+                n_groups: m.groups,
+                conv_kernel: m.conv_kernel,
+                eps: g.layer_norm_epsilon as f32,
+                time_step_min: 0.001,
+            },
+        })
+    }
+
+    #[cfg(test)]
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn set_mamba_device_chain(&mut self, on: bool) {
+        if let StackProjector::Cuda(cuda) = &mut *self.shared.projector.borrow_mut() {
+            cuda.set_mamba_device_chain_enabled(on);
+        }
+    }
+
+    #[cfg(test)]
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn device_mamba_count(&self) -> u64 {
+        match &*self.shared.projector.borrow() {
+            StackProjector::Cuda(cuda) => cuda.device_mamba_count(),
+            StackProjector::Host(_) => 0,
+        }
     }
 
     fn expert_weight(
@@ -2632,6 +2578,119 @@ mod expert_trust_tests {
         assert_eq!(part_b.attention_keys(1).unwrap(), keys_a);
         part_a.swap_part(&mut part_b).unwrap();
     }
+}
+
+struct MambaLayerWeights {
+    mixer_norm: Tensor,
+    input: Tensor,
+    output: Tensor,
+    conv_weight: Tensor,
+    conv_bias: Tensor,
+    dt_bias: Tensor,
+    a_log: Tensor,
+    d: Tensor,
+    config: MambaConfig,
+}
+
+fn run_mamba_row(
+    projector: &mut StackProjector,
+    prefix: &str,
+    norm: &Tensor,
+    hidden: &Tensor,
+    w: &MambaLayerWeights,
+    conv: &mut Tensor,
+    ssm: &mut Tensor,
+) -> Result<Tensor, EngError> {
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    let in_name = format!("{prefix}mixer.in_proj.weight");
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    let out_name = format!("{prefix}mixer.out_proj.weight");
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    let use_cuda = matches!(projector, StackProjector::Cuda(c) if c.mamba_device_chain_enabled());
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    if use_cuda {
+        use crate::family::step::mamba::{F32MambaWeights, MambaDims};
+        let &[1, width] = hidden.shape() else {
+            return Err(invalid("hidden must have shape [1, hidden_size]"));
+        };
+        let c = w.config;
+        let dims = MambaDims {
+            num_heads: c.num_heads as usize,
+            head_dim: c.head_dim as usize,
+            state_size: c.state_size as usize,
+            n_groups: c.n_groups as usize,
+            conv_kernel: c.conv_kernel as usize,
+            eps: c.eps,
+            time_step_min: c.time_step_min,
+        };
+        let hidden_vec = read(hidden, &[1, width])?;
+        let norm_vec = read(&rms_norm(hidden, norm, c.eps)?, &[1, width])?;
+        let projected = projector
+            .linear_by_name(&in_name, &norm_vec)
+            .unwrap_or_else(|| projector.linear(&w.input, &norm_vec))?;
+        fn host(t: &Tensor) -> Result<&[u8], EngError> {
+            t.host_bytes()
+                .ok_or_else(|| invalid("mamba tensor not host-backed"))
+        }
+        let fw = F32MambaWeights {
+            conv_weight: host(&w.conv_weight)?,
+            conv_bias: host(&w.conv_bias)?,
+            dt_bias: host(&w.dt_bias)?,
+            a_log: host(&w.a_log)?,
+            d: host(&w.d)?,
+            norm: host(&w.mixer_norm)?,
+        };
+        let conv_shape = conv.shape().to_vec();
+        let ssm_shape = ssm.shape().to_vec();
+        let (normed, next_conv, next_ssm) = match projector {
+            StackProjector::Cuda(cuda) => {
+                cuda.mamba_step_device(prefix, dims, fw, &projected, host(conv)?, host(ssm)?)?
+            }
+            StackProjector::Host(_) => unreachable!(),
+        };
+        let mut out = projector
+            .linear_by_name(&out_name, &normed)
+            .unwrap_or_else(|| projector.linear(&w.output, &normed))?;
+        if out.len() != width as usize {
+            return Err(invalid("mamba output projection length mismatch"));
+        }
+        for (y, r) in out.iter_mut().zip(&hidden_vec) {
+            *y += r;
+        }
+        *conv = Tensor::try_from_host(Dtype::F32, conv_shape, next_conv)?;
+        *ssm = Tensor::try_from_host(Dtype::F32, ssm_shape, next_ssm)?;
+        return tensor(&[1, width], &out);
+    }
+    #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+    let _ = prefix;
+    let (output, new_conv, new_ssm) = mamba_block_forward_with_projector(
+        norm,
+        &w.mixer_norm,
+        hidden,
+        &w.input,
+        &w.output,
+        &w.conv_weight,
+        &w.conv_bias,
+        &w.dt_bias,
+        &w.a_log,
+        &w.d,
+        conv,
+        ssm,
+        w.config,
+        projector,
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        Some(&in_name),
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        Some(&out_name),
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        None,
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        None,
+    )
+    .map_err(block_error)?;
+    *conv = new_conv;
+    *ssm = new_ssm;
+    Ok(output)
 }
 
 mod hybrid_load;

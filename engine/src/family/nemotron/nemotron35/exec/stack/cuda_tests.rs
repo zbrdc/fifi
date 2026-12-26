@@ -1333,3 +1333,56 @@ fn cuda_shortlist_decode_matches_cpu_with_lazy_grammar_and_eos_ban() {
         cpu_g.sampler.grammar_state_digest()
     );
 }
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn cuda_mamba_device_chain_matches_cpu_across_prefill_decode_and_parts() {
+    let _gpu = super::gpu_test_lock();
+    if !cuda_device_present() {
+        return;
+    }
+    let mut cpu = cpu_stack();
+    let mut cuda = cuda_stack();
+    cpu.prefill(&[0, 1]).unwrap();
+    cuda.prefill(&[0, 1]).unwrap();
+    assert_eq!(cuda.device_mamba_count(), 0);
+    cuda.set_mamba_device_chain(true);
+    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    for _ in 0..3 {
+        assert_eq!(cuda.next_token().unwrap(), cpu.next_token().unwrap());
+        let (cc, cs) = cpu.state().mamba_state(0).unwrap();
+        let (gc, gs) = cuda.state().mamba_state(0).unwrap();
+        assert!(max_diff(&values(gc), &values(cc)) < 1e-4);
+        assert!(max_diff(&values(gs), &values(cs)) < 1e-4);
+        assert!(
+            max_diff(
+                cuda.attention_keys(1).unwrap(),
+                cpu.attention_keys(1).unwrap()
+            ) < 1e-4
+        );
+    }
+    assert_eq!(cuda.device_mamba_count(), 3);
+    let mut part_a = cuda.new_part().unwrap();
+    let mut part_b = cuda.new_part().unwrap();
+    let mut cpu_a = cpu_stack();
+    let mut cpu_b = cpu_stack();
+    part_a.prefill(&[0, 1]).unwrap();
+    cpu_a.prefill(&[0, 1]).unwrap();
+    part_b.prefill(&[2, 0]).unwrap();
+    cpu_b.prefill(&[2, 0]).unwrap();
+    let before = cuda.device_mamba_count();
+    NemotronStack::step_parts(&mut [&mut part_a, &mut part_b], &[1, 0], &[false, false]).unwrap();
+    cpu_a.step_for_decode(1, false).unwrap();
+    cpu_b.step_for_decode(0, false).unwrap();
+    assert_eq!(cuda.device_mamba_count(), before + 2);
+    for (part, solo) in [(&part_a, &cpu_a), (&part_b, &cpu_b)] {
+        let (_, cs) = solo.state().mamba_state(0).unwrap();
+        let (_, gs) = part.state().mamba_state(0).unwrap();
+        assert!(max_diff(&values(gs), &values(cs)) < 1e-4);
+    }
+}

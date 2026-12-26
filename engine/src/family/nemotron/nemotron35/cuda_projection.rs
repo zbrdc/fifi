@@ -20,7 +20,10 @@ use std::{
 
 use crate::{
     EngError,
-    family::project::Projector,
+    family::{
+        project::Projector,
+        step::mamba::{F32MambaDeviceStep, F32MambaStepOut, F32MambaWeights, MambaDims},
+    },
     kernels::cuda::CudaContext,
     kernels::cuda::DeviceBuffer,
     kernels::cuda::PINNED_STAGE_LIMIT_BYTES,
@@ -143,11 +146,9 @@ pub(crate) struct CudaProjector {
     /// Maps a decoded F32 tensor's data pointer to its FP8-resident name,
     /// so `linear` can route to `f8_matvec` without a per-call upload.
     f8_pointer_map: HashMap<usize, String>,
-    /// Device-resident mamba conv/ssm state (NEM35_DEVICE_CHAIN).
-    mamba_conv_state: HashMap<u32, DeviceBuffer>,
-    mamba_ssm_state: HashMap<u32, DeviceBuffer>,
-    /// Small mamba weights (conv/bias/dt/A/D/norm) uploaded once.
-    mamba_small_weights: HashMap<String, DeviceBuffer>,
+    /// Shared CUDA Mamba-2 device runner (`NEM35_DEVICE_CHAIN`).
+    mamba_runner: Option<F32MambaDeviceStep>,
+    device_chain_enabled: bool,
     /// Per-token device path counters, read by the gate guard.
     pub(crate) device_mamba_steps: std::cell::Cell<u64>,
     pub(crate) grouped_launches: std::cell::Cell<u64>,
@@ -164,8 +165,6 @@ pub(crate) struct CudaProjector {
     clock: Rc<CallClock>,
 }
 
-/// Geometry for one mamba layer's device-chain execution.
-#[allow(clippy::too_many_arguments, reason = "mirrors MambaConfig")]
 /// A borrowed view of one device-resident packed expert (the #5 streaming
 /// tier seam: grouped callback reads these without owning them).
 pub(crate) struct PackedExpertView<'a> {
@@ -175,16 +174,15 @@ pub(crate) struct PackedExpertView<'a> {
     pub bytes: u64,
 }
 
-pub(crate) struct MambaDeviceChain {
-    pub num_heads: u32,
-    pub head_dim: u32,
-    pub state_size: u32,
-    pub n_groups: u32,
-    pub conv_kernel: u32,
-    pub conv_dim: u32,
-    pub intermediate: u32,
-    pub time_step_min: f32,
-    pub eps: f32,
+fn parse_device_chain_env() -> bool {
+    std::env::var("NEM35_DEVICE_CHAIN")
+        .ok()
+        .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(true),
+            "0" | "off" | "false" | "no" => Some(false),
+            _ => None,
+        })
+        .unwrap_or(false)
 }
 
 /// Admission and timing guard for one projection launched through the
@@ -389,12 +387,47 @@ impl CudaProjector {
     pub(crate) fn grouped_launch_count(&self) -> u64 {
         self.grouped_launches.get()
     }
+    pub(crate) fn mamba_device_chain_enabled(&self) -> bool {
+        self.device_chain_enabled
+    }
 
-    /// Increments the device mamba step counter (gate guard:
-    /// device_mamba_steps must be > 0 when NEM35_DEVICE_CHAIN is on).
-    pub(crate) fn count_mamba_step(&self) {
+    #[cfg(test)]
+    pub(crate) fn set_mamba_device_chain_enabled(&mut self, on: bool) {
+        self.device_chain_enabled = on;
+    }
+
+    /// Runs one Mamba-2 conv1d/SSM/gated-norm step via shared `F32MambaDeviceStep`
+    /// and increments `device_mamba_steps` only after GPU execution succeeds.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn mamba_step_device(
+        &mut self,
+        layer_key: &str,
+        dims: MambaDims,
+        weights: F32MambaWeights<'_>,
+        proj_row: &[f32],
+        conv_state: &[u8],
+        ssm_state: &[u8],
+    ) -> Result<F32MambaStepOut, EngError> {
+        let _timer = CallTimer::start(&self.clock);
+        if self.mamba_runner.is_none() {
+            self.mamba_runner = Some(F32MambaDeviceStep::new(&self.context)?);
+        }
+        let runner = self
+            .mamba_runner
+            .as_mut()
+            .expect("mamba runner initialized");
+        let out = runner.step_roundtrip(
+            &self.context,
+            layer_key,
+            dims,
+            weights,
+            proj_row,
+            conv_state,
+            ssm_state,
+        )?;
         self.device_mamba_steps
             .set(self.device_mamba_steps.get() + 1);
+        Ok(out)
     }
 
     pub(crate) fn packed_expert_view(&self, key: u64) -> Option<PackedExpertView<'_>> {
@@ -747,9 +780,8 @@ impl CudaProjector {
             resident_shared: HashMap::new(),
             resident_f8: HashMap::new(),
             f8_pointer_map: HashMap::new(),
-            mamba_conv_state: HashMap::new(),
-            mamba_ssm_state: HashMap::new(),
-            mamba_small_weights: HashMap::new(),
+            mamba_runner: None,
+            device_chain_enabled: parse_device_chain_env(),
             device_mamba_steps: std::cell::Cell::new(0),
             grouped_launches: std::cell::Cell::new(0),
             lru: VecDeque::new(),
