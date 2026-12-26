@@ -636,6 +636,60 @@ impl AdaptiveChunkController {
         self.last_transition
             .is_none_or(|prev| now.saturating_duration_since(prev) >= ADAPTIVE_MIN_DWELL)
     }
+
+    fn transition(&mut self, phase: AdaptivePhase, reset_streak: bool, now: Instant) {
+        self.phase = phase;
+        if reset_streak {
+            self.low_streak = 0;
+        }
+        self.last_transition = Some(now);
+        self.transitions = self.transitions.saturating_add(1);
+    }
+
+    fn step_low_streak_disengage(&mut self, now: Instant) {
+        self.low_streak = self.low_streak.saturating_add(1);
+        if self.low_streak >= ADAPTIVE_DISENGAGE_STREAK && self.dwell_satisfied(now) {
+            self.transition(AdaptivePhase::Normal, true, now);
+        }
+    }
+
+    fn update_phase(
+        &mut self,
+        candidate: usize,
+        base_chunk: usize,
+        pred_pause_ms: f64,
+        target_ms: f64,
+        now: Instant,
+    ) {
+        match self.phase {
+            AdaptivePhase::Normal => {
+                // Engage immediately when predicted unchunked prefill pause exceeds target so
+                // a sudden arrival never executes an uncapped spike.
+                if pred_pause_ms > target_ms * ADAPTIVE_ENGAGE_RATIO && candidate < base_chunk {
+                    self.transition(AdaptivePhase::Tight { chunk: candidate }, true, now);
+                }
+            }
+            AdaptivePhase::Tight { chunk } => {
+                if candidate >= base_chunk {
+                    if self.dwell_satisfied(now) {
+                        self.transition(AdaptivePhase::Normal, true, now);
+                    }
+                } else if pred_pause_ms < target_ms * ADAPTIVE_DISENGAGE_RATIO {
+                    self.step_low_streak_disengage(now);
+                } else {
+                    self.low_streak = 0;
+                    // Tighten immediately when prefill rate drops or decode concurrency grows;
+                    // apply dwell hysteresis only when relaxing upward to prevent flapping.
+                    let tighten_now = candidate < chunk;
+                    let relax_ready = candidate.abs_diff(chunk) >= ADAPTIVE_RETUNE_DELTA_TOKENS
+                        && self.dwell_satisfied(now);
+                    if tighten_now || relax_ready {
+                        self.transition(AdaptivePhase::Tight { chunk: candidate }, false, now);
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1756,15 +1810,7 @@ impl SloTracker {
         let base_chunk = ctx.base_chunk.max(1);
         if ctx.decode_rows == 0 {
             if matches!(state.adaptive.phase, AdaptivePhase::Tight { .. }) {
-                state.adaptive.low_streak = state.adaptive.low_streak.saturating_add(1);
-                if state.adaptive.low_streak >= ADAPTIVE_DISENGAGE_STREAK
-                    && state.adaptive.dwell_satisfied(now)
-                {
-                    state.adaptive.phase = AdaptivePhase::Normal;
-                    state.adaptive.low_streak = 0;
-                    state.adaptive.last_transition = Some(now);
-                    state.adaptive.transitions = state.adaptive.transitions.saturating_add(1);
-                }
+                state.adaptive.step_low_streak_disengage(now);
             }
             return None;
         }
@@ -1777,88 +1823,23 @@ impl SloTracker {
         let pred_pause_ms = (next_rows as f64 / prefill_rate) * 1_000.0;
         let candidate = quantize_adaptive_chunk(prefill_budget_ms, prefill_rate, base_chunk);
 
-        match state.adaptive.phase {
-            AdaptivePhase::Normal => {
-                // Engage immediately when predicted unchunked prefill pause exceeds target so
-                // a sudden arrival never executes an uncapped spike.
-                if pred_pause_ms > target_ms * ADAPTIVE_ENGAGE_RATIO && candidate < base_chunk {
-                    state.adaptive.phase = AdaptivePhase::Tight { chunk: candidate };
-                    state.adaptive.low_streak = 0;
-                    state.adaptive.last_transition = Some(now);
-                    state.adaptive.transitions = state.adaptive.transitions.saturating_add(1);
-                }
-            }
-            AdaptivePhase::Tight { chunk } => {
-                if candidate >= base_chunk {
-                    if state.adaptive.dwell_satisfied(now) {
-                        state.adaptive.phase = AdaptivePhase::Normal;
-                        state.adaptive.low_streak = 0;
-                        state.adaptive.last_transition = Some(now);
-                        state.adaptive.transitions = state.adaptive.transitions.saturating_add(1);
-                    }
-                } else if pred_pause_ms < target_ms * ADAPTIVE_DISENGAGE_RATIO {
-                    state.adaptive.low_streak = state.adaptive.low_streak.saturating_add(1);
-                    if state.adaptive.low_streak >= ADAPTIVE_DISENGAGE_STREAK
-                        && state.adaptive.dwell_satisfied(now)
-                    {
-                        state.adaptive.phase = AdaptivePhase::Normal;
-                        state.adaptive.low_streak = 0;
-                        state.adaptive.last_transition = Some(now);
-                        state.adaptive.transitions = state.adaptive.transitions.saturating_add(1);
-                    }
-                } else {
-                    state.adaptive.low_streak = 0;
-                    // Tighten immediately when prefill rate drops or decode concurrency grows;
-                    // apply dwell hysteresis only when relaxing upward to prevent flapping.
-                    let tighten_now = candidate < chunk;
-                    let relax_ready = candidate.abs_diff(chunk) >= ADAPTIVE_RETUNE_DELTA_TOKENS
-                        && state.adaptive.dwell_satisfied(now);
-                    if tighten_now || relax_ready {
-                        state.adaptive.phase = AdaptivePhase::Tight { chunk: candidate };
-                        state.adaptive.last_transition = Some(now);
-                        state.adaptive.transitions = state.adaptive.transitions.saturating_add(1);
-                    }
-                }
-            }
-        }
+        state
+            .adaptive
+            .update_phase(candidate, base_chunk, pred_pause_ms, target_ms, now);
 
-        let mut adaptive_cap = match state.adaptive.phase {
+        let initial_cap = match state.adaptive.phase {
             AdaptivePhase::Normal => None,
             AdaptivePhase::Tight { chunk } => Some(chunk),
         };
-
-        // Deadline protection: never force a tighter chunk if its interleaved decode
-        // overhead would push an admitted cold slot past a still-achievable TTFT
-        // budget. If the deadline is already impossible even unchunked
-        // (`proj_base > ttft_budget`), keep active-decode ITL protection intact.
-        // Under heavy concurrent decode (`decode_rows >= 5`), cap deadline relaxation to
-        // preserve bounded ITL across the active batch.
-        if let (Some(tight), Some(ttft_budget), Some((arrived_at, rem_tokens))) =
-            (adaptive_cap, state.config.ttft_slo_ms, ctx.earliest_cold)
-            && tight < base_chunk
-            && rem_tokens > tight
-        {
-            let elapsed_ms = now.saturating_duration_since(arrived_at).as_secs_f64() * 1_000.0;
-            let pf_ms = (rem_tokens as f64 / prefill_rate) * 1_000.0;
-            let step_ms = decode_step_ms;
-            let proj_base = elapsed_ms
-                + pf_ms
-                + (rem_tokens.div_ceil(base_chunk).saturating_sub(1) as f64) * step_ms;
-            let proj_tight = elapsed_ms
-                + pf_ms
-                + (rem_tokens.div_ceil(tight).saturating_sub(1) as f64) * step_ms;
-            if proj_base <= ttft_budget && proj_tight > ttft_budget {
-                let relaxed = relax_chunk_for_deadline(
-                    tight,
-                    base_chunk,
-                    rem_tokens,
-                    elapsed_ms + pf_ms,
-                    step_ms,
-                    ttft_budget,
-                );
-                adaptive_cap = (relaxed < base_chunk).then_some(relaxed);
-            }
-        }
+        let adaptive_cap = relax_adaptive_cap_for_deadline(
+            initial_cap,
+            state.config.ttft_slo_ms,
+            ctx.earliest_cold,
+            base_chunk,
+            prefill_rate,
+            decode_step_ms,
+            now,
+        );
 
         match (static_cap, adaptive_cap) {
             (Some(s), Some(a)) => Some(s.min(a).max(1)),
@@ -2565,6 +2546,49 @@ fn relax_chunk_for_deadline(
     let min_chunk = rem_tokens.div_ceil(max_chunks);
     let aligned = min_chunk.div_ceil(ADAPTIVE_CHUNK_QUANTUM) * ADAPTIVE_CHUNK_QUANTUM;
     aligned.clamp(tight, base_chunk)
+}
+
+fn relax_adaptive_cap_for_deadline(
+    adaptive_cap: Option<usize>,
+    ttft_slo_ms: Option<f64>,
+    earliest_cold: Option<(Instant, usize)>,
+    base_chunk: usize,
+    prefill_rate: f64,
+    decode_step_ms: f64,
+    now: Instant,
+) -> Option<usize> {
+    // Deadline protection: never force a tighter chunk if its interleaved decode
+    // overhead would push an admitted cold slot past a still-achievable TTFT
+    // budget. If the deadline is already impossible even unchunked
+    // (`proj_base > ttft_budget`), keep active-decode ITL protection intact.
+    // Under heavy concurrent decode (`decode_rows >= 5`), cap deadline relaxation to
+    // preserve bounded ITL across the active batch.
+    if let (Some(tight), Some(ttft_budget), Some((arrived_at, rem_tokens))) =
+        (adaptive_cap, ttft_slo_ms, earliest_cold)
+        && tight < base_chunk
+        && rem_tokens > tight
+    {
+        let elapsed_ms = now.saturating_duration_since(arrived_at).as_secs_f64() * 1_000.0;
+        let pf_ms = (rem_tokens as f64 / prefill_rate) * 1_000.0;
+        let step_ms = decode_step_ms;
+        let proj_base = elapsed_ms
+            + pf_ms
+            + (rem_tokens.div_ceil(base_chunk).saturating_sub(1) as f64) * step_ms;
+        let proj_tight =
+            elapsed_ms + pf_ms + (rem_tokens.div_ceil(tight).saturating_sub(1) as f64) * step_ms;
+        if proj_base <= ttft_budget && proj_tight > ttft_budget {
+            let relaxed = relax_chunk_for_deadline(
+                tight,
+                base_chunk,
+                rem_tokens,
+                elapsed_ms + pf_ms,
+                step_ms,
+                ttft_budget,
+            );
+            return (relaxed < base_chunk).then_some(relaxed);
+        }
+    }
+    adaptive_cap
 }
 
 fn clamp_retry_ms(raw: f64) -> u64 {
