@@ -1683,7 +1683,23 @@ impl MlxKernels {
         &mut self,
         req: SharedAttention<'_>,
     ) -> Result<ExecutionTensor, EngError> {
-        let _label = "shared attention";
+        let (hq, rows, d) = self.validate_shared_attention(&req)?;
+        match &req.kv {
+            KvBlock::Float { keys, values } => {
+                self.shared_attention_float(&req, keys, values, (hq, rows, d))
+            }
+            KvBlock::Q8Affine {
+                keys,
+                values,
+                group_size,
+            } => self.shared_attention_q8(&req, keys, values, *group_size, (hq, rows)),
+        }
+    }
+
+    fn validate_shared_attention(
+        &self,
+        req: &SharedAttention<'_>,
+    ) -> Result<(u32, u32, u32), EngError> {
         let [1, hq, rows, d] = req.q.shape() else {
             return Err(EngError::BadRequest(
                 "shared attention needs Q [1, Hq, T, D]".into(),
@@ -1717,260 +1733,268 @@ impl MlxKernels {
                     .into(),
             ));
         }
-        match &req.kv {
-            KvBlock::Float { keys, values } => {
-                let [1, hkv, s, d_kv] = keys.shape() else {
-                    return Err(EngError::BadRequest(
-                        "shared attention float KV needs [1, Hkv, S, D]".into(),
-                    ));
-                };
-                let (hkv, s, d_kv) = (*hkv, *s, *d_kv);
-                // hkv == 0 FIRST (the modulus), then the match checks; and the KV
-                // span must not overflow (the mask builder indexes key_origin + j).
-                if hkv == 0
-                    || s == 0
-                    || hq % hkv != 0
-                    || d_kv != d
-                    || values.shape() != keys.shape()
-                {
-                    return Err(EngError::BadRequest(
-                        "shared attention float KV needs positive Hkv/S, matching D and Hkv dividing Hq".into(),
-                    ));
-                }
-                let dtype = req.q.dtype();
-                if !matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::F16)
-                    || keys.dtype() != dtype
-                    || values.dtype() != dtype
-                {
-                    return Err(EngError::BadRequest(
-                        "shared attention float Q, K and V must have matching float dtypes".into(),
-                    ));
-                }
-                if req.key_origin.checked_add(s).is_none() {
-                    return Err(EngError::BadRequest(
-                        "shared attention: the key span overflows".into(),
-                    ));
-                }
-                // The T=1 decode arm behind FIFI_FLINT_MLX_DECODE_ATTN: the
-                // production decode shape (one row, BF16-stored sinks) goes
-                // to the VENDOR fused SDPA tail below. That tail takes
-                // additive masks, wants sinks in the output dtype (BF16
-                // storage at load time, or an API-side exactness-checked
-                // promotion for raw F32 publishers), applies windows via
-                // the mask, and parallelizes over keys at q_len=1. F16 stays
-                // OUT (Context::cast rejects F16 targets). CAPACITY planes
-                // stay OUT geometrically: a caller whose key plane exceeds
-                // the valid history (s > q_off + rows - the ring-view shape,
-                // which would build an 8192+-wide host mask per step) keeps
-                // flash; bounded SWA unions (s < len) and exact-len planes
-                // are safe and keep the vendor route. Everything else keeps
-                // the decision below unchanged.
-                let q_off = req.query_start - req.key_origin;
-                // The vendor arm demands sinks in the OUTPUT dtype. Sinks
-                // already stored BF16 (the Flint loader's load-cast after
-                // assert_sinks_bf16_exact) pass straight through; a generic
-                // raw-F32 publisher is PROMOTED only after an API-side
-                // readback proves every value BF16-exact - non-representable
-                // sinks refuse loudly here instead of rounding silently.
-                // This stays the only F32 entry: the one-row shape that
-                // flash cannot serve (the GQA != 8 geometries, as float
-                // flash serves only GQA 8) keeps an exact executable route.
-                let sink_arg_dtype_ok = req.sinks.is_some_and(|s| s.dtype() == Dtype::Bf16);
-                let decode_vendor = rows == 1
-                    && dtype == Dtype::Bf16
-                    && req.sinks.is_some()
-                    && s <= q_off + rows
-                    && decode_attn_flagged();
-                let promoted_sinks = if decode_vendor && !sink_arg_dtype_ok {
-                    let sinks = req.sinks.expect("checked is_some above");
-                    let host = self.readback(sinks)?;
-                    let bytes = host.host_bytes().ok_or_else(|| {
-                        EngError::BadRequest("shared attention: sink readback empty".into())
-                    })?;
-                    let values: Vec<f32> = bytes
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                        .collect();
-                    if values.len() != hq as usize {
-                        return Err(EngError::BadRequest(
-                            "shared attention: sink plane width mismatch".into(),
-                        ));
-                    }
-                    // The helper speaks Checkpoint (its load-time home);
-                    // this REQUEST-path refusal must be BadRequest - the
-                    // message keeps the helper's head, value and the
-                    // FIFI_FLINT_MLX_DECODE_ATTN=0 remedy verbatim.
-                    crate::kernels::mlx::assert_sinks_bf16_exact(
-                        &values,
-                        "shared_attention decode vendor (API-side check)",
-                    )
-                    .map_err(|e| match e {
-                        EngError::Checkpoint(message) => EngError::BadRequest(message),
-                        other => other,
-                    })?;
-                    let reshaped = self.reshape(sinks, &[hq])?;
-                    Some(self.cast(&reshaped, dtype)?)
-                } else {
-                    None
-                };
-                #[cfg(test)]
-                if decode_vendor {
-                    crate::kernels::mlx::native::attn_dispatch::note_decode_vendor();
-                }
-                // Vendor SDPA rejects raw F32 sinks for BF16/F16 output, so
-                // the UNFLAGGED path keeps every sink-bearing float call on
-                // float flash (the standing small_bf16_float_keeps_raw_f32_sinks
-                // rule); the flagged decode arm above is the one exception -
-                // its raw-F32 sinks pass an API-side exactness check first
-                // (promote or refuse; BF16-stored sinks skip it). Other small blocks use
-                // vendor SDPA; never chunk into tiny calls. The T1-flash
-                // clause (S3 drift fix) moves the one-row F32 sink-bearing
-                // shape onto the SAME float-flash kernel so the per-token
-                // arm matches the batched arm's numerics.
-                let prefer_flash = !decode_vendor
-                    && (rows * (hq / hkv) > 32
-                        || (dtype != Dtype::F32 && req.sinks.is_some())
-                        || t1_flash_routes(rows, dtype, req.sinks.is_some(), t1_flash_flagged()));
-                if prefer_flash && self.context.float_flash_fits(dtype, d)? {
-                    let q_off = req.query_start - req.key_origin;
-                    let len = q_off + rows;
-                    let default_sinks;
-                    let upcast_sinks;
-                    let sinks_arg = match req.sinks {
-                        // The flash kernel takes F32 sinks; BF16-stored sinks
-                        // (the flagged model's vendor-arm storage reaching a
-                        // flash route after all) up-cast exactly - the load
-                        // check guarantees the values are BF16-representable.
-                        Some(tensor) if tensor.dtype() == Dtype::F32 => tensor,
-                        Some(tensor) => {
-                            let f32 = self.cast(tensor, Dtype::F32)?;
-                            upcast_sinks = f32;
-                            &upcast_sinks
-                        }
-                        None => {
-                            let host = Tensor::try_from_host(
-                                Dtype::F32,
-                                vec![1, hq],
-                                vec![f32::NEG_INFINITY; hq as usize]
-                                    .iter()
-                                    .flat_map(|v| v.to_le_bytes())
-                                    .collect::<Vec<_>>(),
-                            )?;
-                            default_sinks = self.import_tensor(&host)?;
-                            &default_sinks
-                        }
-                    };
-                    return self.context.flash_prefill_float(
-                        req.q,
-                        keys,
-                        values,
-                        len,
-                        req.scale,
-                        sinks_arg,
-                        req.window.unwrap_or(0),
-                    );
-                }
-                let _ = s;
-                // The explicit [T, S] additive mask in EVERY case (0 keeps, -inf drops),
-                // built once host-side: no dependence on the vendor's accepted mask-mode
-                // literals (#4's warning - the C wrapper forwards the string opaquely).
-                // Causal keeps k_pos <= q_pos; a window W adds q_pos - k_pos < W.
-                let mask;
-                let mask_arg = {
-                    let mut data = Vec::with_capacity(rows as usize * s as usize);
-                    for i in 0..rows {
-                        let q_pos = req.query_start + i;
-                        for j in 0..s {
-                            let k_pos = req.key_origin + j;
-                            // Causality FIRST: the subtraction runs only when
-                            // k_pos <= q_pos holds, so u32 never underflows
-                            // (a future key at p0=0, k=1 panicked in debug).
-                            let causal_keep = k_pos <= q_pos;
-                            let keep = causal_keep && req.window.is_none_or(|w| q_pos - k_pos < w);
-                            data.push(if keep { 0.0f32 } else { f32::NEG_INFINITY });
-                        }
-                    }
-                    mask = if dtype == Dtype::F16 {
-                        // Context::cast excludes F16; encode this exact 0/-inf mask locally.
-                        let host = Tensor::try_from_host(
-                            Dtype::F16,
-                            vec![rows, s],
-                            data.iter()
-                                .flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes())
-                                .collect::<Vec<_>>(),
-                        )?;
-                        self.import_tensor(&host)?
-                    } else {
-                        let host = Tensor::try_from_host(
-                            Dtype::F32,
-                            vec![rows, s],
-                            data.iter()
-                                .flat_map(|v| v.to_le_bytes())
-                                .collect::<Vec<_>>(),
-                        )?;
-                        let mask_f32 = self.import_tensor(&host)?;
-                        self.cast(&mask_f32, dtype)?
-                    };
-                    Some(&mask)
-                };
-                // Sinks are per QUERY head already - the publication passes through
-                // UNCHANGED (a KV-head fold would lose learned parameters); the vendor
-                // wants the 1-D [Hq] form, so the [1, Hq] publication normalizes here.
-                let sinks_1d;
-                let sinks_arg = match promoted_sinks.as_ref().or(req.sinks) {
-                    Some(s) => {
-                        // The vendor fused kernel demands sinks in the OUTPUT
-                        // dtype; on the decode_vendor route both admitted
-                        // forms are BF16 (stored or promoted through the
-                        // API-side exactness check), so this reshape is
-                        // layout-only here (other small-block callers pass
-                        // their own output dtype).
-                        sinks_1d = self.reshape(s, &[hq])?;
-                        Some(&sinks_1d)
-                    }
-                    None => None,
-                };
-                self.context
-                    .fused_sdpa(req.q, keys, values, req.scale, "array", mask_arg, sinks_arg)
+        Ok((hq, rows, d))
+    }
+
+    fn promote_decode_sinks(
+        &mut self,
+        sinks: &ExecutionTensor,
+        hq: u32,
+        dtype: Dtype,
+    ) -> Result<ExecutionTensor, EngError> {
+        let host = self.readback(sinks)?;
+        let bytes = host
+            .host_bytes()
+            .ok_or_else(|| EngError::BadRequest("shared attention: sink readback empty".into()))?;
+        let values: Vec<f32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        if values.len() != hq as usize {
+            return Err(EngError::BadRequest(
+                "shared attention: sink plane width mismatch".into(),
+            ));
+        }
+        // The helper speaks Checkpoint (its load-time home); this REQUEST-path refusal must be
+        // BadRequest while keeping the helper's message and =0 remedy verbatim.
+        crate::kernels::mlx::assert_sinks_bf16_exact(
+            &values,
+            "shared_attention decode vendor (API-side check)",
+        )
+        .map_err(|e| match e {
+            EngError::Checkpoint(message) => EngError::BadRequest(message),
+            other => other,
+        })?;
+        let reshaped = self.reshape(sinks, &[hq])?;
+        self.cast(&reshaped, dtype)
+    }
+
+    fn flash_float_attention(
+        &mut self,
+        req: &SharedAttention<'_>,
+        keys: &ExecutionTensor,
+        values: &ExecutionTensor,
+        hq: u32,
+        rows: u32,
+    ) -> Result<ExecutionTensor, EngError> {
+        let len = (req.query_start - req.key_origin) + rows;
+        let default_sinks;
+        let upcast_sinks;
+        let sinks_arg = match req.sinks {
+            // The flash kernel takes F32 sinks; BF16-stored sinks (the flagged model's vendor-arm
+            // storage reaching a flash route after all) up-cast exactly - the load check
+            // guarantees the values are BF16-representable.
+            Some(tensor) if tensor.dtype() == Dtype::F32 => tensor,
+            Some(tensor) => {
+                let f32 = self.cast(tensor, Dtype::F32)?;
+                upcast_sinks = f32;
+                &upcast_sinks
             }
-            KvBlock::Q8Affine {
-                keys,
-                values,
-                group_size,
-            } => {
-                // Rank FIRST: indexing shape()[1] of a rank-deficient tensor
-                // would panic; then hkv == 0 before the modulus.
-                if keys.codes.shape().len() < 2 {
-                    return Err(EngError::BadRequest(
-                        "shared attention Q8 codes need rank >= 2".into(),
-                    ));
-                }
-                let hkv = keys.codes.shape()[1];
-                if hkv == 0 || hq % hkv != 0 {
-                    return Err(EngError::BadRequest(
-                        "shared attention needs a non-empty Hkv dividing Hq (GQA)".into(),
-                    ));
-                }
-                let q_off = req
-                    .query_start
-                    .checked_sub(req.key_origin)
-                    .ok_or_else(|| EngError::BadRequest("query before key origin".into()))?;
-                let len = q_off + rows;
-                self.q8_flash_prefill(
-                    req.q,
-                    keys,
-                    values,
-                    len,
-                    req.scale,
-                    *group_size,
-                    8,
-                    req.sinks,
-                    req.window.unwrap_or(0),
-                )
+            None => {
+                let host = Tensor::try_from_host(
+                    Dtype::F32,
+                    vec![1, hq],
+                    vec![f32::NEG_INFINITY; hq as usize]
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )?;
+                default_sinks = self.import_tensor(&host)?;
+                &default_sinks
+            }
+        };
+        self.context.flash_prefill_float(
+            req.q,
+            keys,
+            values,
+            len,
+            req.scale,
+            sinks_arg,
+            req.window.unwrap_or(0),
+        )
+    }
+
+    fn build_causal_mask(
+        &mut self,
+        req: &SharedAttention<'_>,
+        rows: u32,
+        s: u32,
+        dtype: Dtype,
+    ) -> Result<ExecutionTensor, EngError> {
+        let mut data = Vec::with_capacity(rows as usize * s as usize);
+        for i in 0..rows {
+            let q_pos = req.query_start + i;
+            for j in 0..s {
+                let k_pos = req.key_origin + j;
+                // Causality FIRST: the subtraction runs only when k_pos <= q_pos holds, so u32
+                // never underflows (a future key at p0=0, k=1 panicked in debug).
+                let causal_keep = k_pos <= q_pos;
+                let keep = causal_keep && req.window.is_none_or(|w| q_pos - k_pos < w);
+                data.push(if keep { 0.0f32 } else { f32::NEG_INFINITY });
             }
         }
+        if dtype == Dtype::F16 {
+            // Context::cast excludes F16; encode this exact 0/-inf mask locally.
+            let host = Tensor::try_from_host(
+                Dtype::F16,
+                vec![rows, s],
+                data.iter()
+                    .flat_map(|v| half::f16::from_f32(*v).to_bits().to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )?;
+            self.import_tensor(&host)
+        } else {
+            let host = Tensor::try_from_host(
+                Dtype::F32,
+                vec![rows, s],
+                data.iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )?;
+            let mask_f32 = self.import_tensor(&host)?;
+            self.cast(&mask_f32, dtype)
+        }
+    }
+
+    fn validate_float_kv(
+        &self,
+        req: &SharedAttention<'_>,
+        keys: &ExecutionTensor,
+        values: &ExecutionTensor,
+        hq: u32,
+        d: u32,
+    ) -> Result<(u32, u32, Dtype), EngError> {
+        let [1, hkv, s, d_kv] = keys.shape() else {
+            return Err(EngError::BadRequest(
+                "shared attention float KV needs [1, Hkv, S, D]".into(),
+            ));
+        };
+        let (hkv, s, d_kv) = (*hkv, *s, *d_kv);
+        // hkv == 0 FIRST (the modulus), then the match checks; and the KV span must not overflow
+        // (the mask builder indexes key_origin + j).
+        if hkv == 0 || s == 0 || hq % hkv != 0 || d_kv != d || values.shape() != keys.shape() {
+            return Err(EngError::BadRequest(
+                "shared attention float KV needs positive Hkv/S, matching D and Hkv dividing Hq"
+                    .into(),
+            ));
+        }
+        let dtype = req.q.dtype();
+        if !matches!(dtype, Dtype::F32 | Dtype::Bf16 | Dtype::F16)
+            || keys.dtype() != dtype
+            || values.dtype() != dtype
+        {
+            return Err(EngError::BadRequest(
+                "shared attention float Q, K and V must have matching float dtypes".into(),
+            ));
+        }
+        if req.key_origin.checked_add(s).is_none() {
+            return Err(EngError::BadRequest(
+                "shared attention: the key span overflows".into(),
+            ));
+        }
+        Ok((hkv, s, dtype))
+    }
+
+    fn shared_attention_float(
+        &mut self,
+        req: &SharedAttention<'_>,
+        keys: &ExecutionTensor,
+        values: &ExecutionTensor,
+        dims: (u32, u32, u32),
+    ) -> Result<ExecutionTensor, EngError> {
+        let (hq, rows, d) = dims;
+        let (hkv, s, dtype) = self.validate_float_kv(req, keys, values, hq, d)?;
+        // T=1 decode arm behind FIFI_FLINT_MLX_DECODE_ATTN: routes one-row BF16 calls with exact
+        // sinks and bounded key planes (s <= q_off + rows) to vendor fused SDPA; capacity planes
+        // and F16 stay out. Non-BF16 sinks pass an API-side BF16-exactness check before promotion.
+        let q_off = req.query_start - req.key_origin;
+        let sink_arg_dtype_ok = req.sinks.is_some_and(|s| s.dtype() == Dtype::Bf16);
+        let decode_vendor = rows == 1
+            && dtype == Dtype::Bf16
+            && req.sinks.is_some()
+            && s <= q_off + rows
+            && decode_attn_flagged();
+        let promoted_sinks = if decode_vendor && !sink_arg_dtype_ok {
+            let sinks = req.sinks.expect("checked is_some above");
+            Some(self.promote_decode_sinks(sinks, hq, dtype)?)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        if decode_vendor {
+            crate::kernels::mlx::native::attn_dispatch::note_decode_vendor();
+        }
+        // Unflagged sink-bearing BF16/F16 calls keep float flash; T1-flash routes one-row F32
+        // sink-bearing shapes onto the same float-flash kernel for batched parity.
+        let prefer_flash = !decode_vendor
+            && (rows * (hq / hkv) > 32
+                || (dtype != Dtype::F32 && req.sinks.is_some())
+                || t1_flash_routes(rows, dtype, req.sinks.is_some(), t1_flash_flagged()));
+        if prefer_flash && self.context.float_flash_fits(dtype, d)? {
+            return self.flash_float_attention(req, keys, values, hq, rows);
+        }
+        // Explicit [T, S] additive mask (0 keeps, -inf drops) avoids vendor mask-mode literals.
+        let mask = self.build_causal_mask(req, rows, s, dtype)?;
+        // Sinks are per QUERY head already; vendor fused SDPA expects 1-D [Hq].
+        let sinks_1d;
+        let sinks_arg = match promoted_sinks.as_ref().or(req.sinks) {
+            Some(s) => {
+                sinks_1d = self.reshape(s, &[hq])?;
+                Some(&sinks_1d)
+            }
+            None => None,
+        };
+        self.context.fused_sdpa(
+            req.q,
+            keys,
+            values,
+            req.scale,
+            "array",
+            Some(&mask),
+            sinks_arg,
+        )
+    }
+
+    fn shared_attention_q8(
+        &mut self,
+        req: &SharedAttention<'_>,
+        keys: &QuantizedKv<'_>,
+        values: &QuantizedKv<'_>,
+        group_size: u32,
+        dims: (u32, u32),
+    ) -> Result<ExecutionTensor, EngError> {
+        let (hq, rows) = dims;
+        // Rank FIRST: indexing shape()[1] of a rank-deficient tensor would panic; then hkv == 0
+        // before the modulus.
+        if keys.codes.shape().len() < 2 {
+            return Err(EngError::BadRequest(
+                "shared attention Q8 codes need rank >= 2".into(),
+            ));
+        }
+        let hkv = keys.codes.shape()[1];
+        if hkv == 0 || hq % hkv != 0 {
+            return Err(EngError::BadRequest(
+                "shared attention needs a non-empty Hkv dividing Hq (GQA)".into(),
+            ));
+        }
+        let q_off = req
+            .query_start
+            .checked_sub(req.key_origin)
+            .ok_or_else(|| EngError::BadRequest("query before key origin".into()))?;
+        let len = q_off + rows;
+        self.q8_flash_prefill(
+            req.q,
+            keys,
+            values,
+            len,
+            req.scale,
+            group_size,
+            8,
+            req.sinks,
+            req.window.unwrap_or(0),
+        )
     }
 
     /// `q8_flash_prefill`: the flash prefill attention as ONE fused Metal kernel (one
