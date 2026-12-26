@@ -386,19 +386,7 @@ __device__ __forceinline__ void unpack_w_cb_half(
         }
 
         if constexpr (T::kHasAdd) {
-            /* IQ1_S / IQ1_M: grid bytes are in {-1, 0, +1} and a[l] is +/-0.125 = +/-1/8.
-             * Scaling weights by 8 yields exact int8 values in {-9, -7, -1, +1, +7, +9}
-             * with scales s0 * 0.125f and s1 * 0.125f, eliminating kHasAdd entirely. */
-            #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                const uint32_t d4 = (wn.a[l] < 0.0f) ? 0xFFFFFFFFu : 0x01010101u;
-                const uint32_t w0 = (static_cast<uint32_t>(wn.w[2 * l]) << 3) & 0xF8F8F8F8u;
-                const uint32_t w1 = (static_cast<uint32_t>(wn.w[2 * l + 1]) << 3) & 0xF8F8F8F8u;
-                wn.w[2 * l]     = static_cast<int>(__vadd4(w0, d4));
-                wn.w[2 * l + 1] = static_cast<int>(__vadd4(w1, d4));
-            }
-            wn.s0 *= 0.125f;
-            wn.s1 *= 0.125f;
+            gguf::fold_add_shift(wn);
         }
 
         #pragma unroll

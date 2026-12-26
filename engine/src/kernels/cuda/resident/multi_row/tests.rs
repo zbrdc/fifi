@@ -1049,6 +1049,45 @@ fn gemma_compare(
         matches!(err_short, crate::EngError::BadRequest(_)),
         "{err_short:?}"
     );
+    // Refuse `out` overlapping the row table before launch (must not latch TERMINAL).
+    let out_tab = rig.filled(0, n * q_row + n * super::KV_ROW_BYTES);
+    let bt = rig
+        .ctx
+        .kv_rows_layers(
+            &rig.stream,
+            &out_tab,
+            &[rows
+                .iter()
+                .map(|r| gemma_kv_row(r, head_dim))
+                .collect::<Vec<_>>()],
+        )
+        .expect("out table");
+    let err_out_rows = rig
+        .ctx
+        .attn_decode_gemma_multi(
+            &rig.stream,
+            DecodeGemmaMultiCall {
+                n_q_head: N_Q,
+                n_kv_head: N_KV,
+                head_dim,
+                window,
+                ring,
+                scale: 1.0,
+                q: q.range(0, n * q_row).unwrap(),
+                rows: &bt[0],
+                split: split.map(|(max_splits, min_keys)| AttnDecodeGemmaSplit {
+                    part: part.range(0, part_floats(n, max_splits) * 4).unwrap(),
+                    max_splits,
+                    min_keys,
+                }),
+                out: out_tab.range(0, n * q_row).unwrap(),
+            },
+        )
+        .expect_err("out overlapping rows table refused");
+    assert!(
+        matches!(err_out_rows, crate::EngError::BadRequest(_)),
+        "{err_out_rows:?}"
+    );
 }
 
 #[test]

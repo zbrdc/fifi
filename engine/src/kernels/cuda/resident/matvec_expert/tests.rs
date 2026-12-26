@@ -1778,7 +1778,6 @@ fn check_rel_rms(label: &str, got: &[f32], want: &[f32], stride: usize, rows: us
 )]
 fn host_expert_reference(
     ty: QuantType,
-    _kernel: ExpertKernel,
     w_bytes: &[u8],
     g_bytes: Option<&[u8]>,
     x_q8_bytes: &[u8],
@@ -1892,7 +1891,6 @@ fn verify_expert_matvec_modes(
             }
             let want = host_expert_reference(
                 ty,
-                kernel,
                 &w_bytes,
                 has_gate.then_some(g_bytes.as_slice()),
                 x_host,
@@ -1983,7 +1981,6 @@ fn inhouse_expert_matvec_matches_reference_across_all_ten_types() {
         let ours = bytes_to_f32(&testkit::read_bytes(&ctx, &y, wy_bytes));
         let want = host_expert_reference(
             ty,
-            ExpertKernel::InHouse,
             &w_bytes,
             g_bytes.as_deref(),
             &wx_host,
@@ -2076,7 +2073,6 @@ fn window_expert_fused_swiglu_matches_reference_across_all_eight_types() {
         let valid_ids = &ids_vec[1..7];
         let want = host_expert_reference(
             ty,
-            ExpertKernel::Window,
             &w_bytes,
             Some(&g_bytes),
             &x_host,
@@ -2604,18 +2600,8 @@ fn inhouse_expert_covers_padded_stride_unaligned_q4k_and_graph_replay() {
             .unwrap_or_else(|err| panic!("padded {ty:?} InHouse: {err:?}"));
             stream.synchronize().expect("drain");
             let ours = bytes_to_f32(&testkit::read_bytes(&ctx, &y, y_bytes));
-            let want = host_expert_reference(
-                ty,
-                ExpertKernel::InHouse,
-                &w_bytes,
-                None,
-                &x_host,
-                &IDS,
-                true,
-                k,
-                rows,
-                rows,
-            );
+            let want =
+                host_expert_reference(ty, &w_bytes, None, &x_host, &IDS, true, k, rows, rows);
             check_rel_rms(
                 &format!("padded k=768 per_slot {ty:?}"),
                 &ours,

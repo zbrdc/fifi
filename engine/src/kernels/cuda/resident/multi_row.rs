@@ -517,6 +517,20 @@ fn apart_from_rows(
     Ok(())
 }
 
+/// `range` (`bytes` of it) shares no byte with the `KV_ROW_BYTES` device table itself.
+fn apart_from_table(
+    rows: &KvRows<'_>,
+    name: &'static str,
+    range: &DeviceRange<'_>,
+    bytes: usize,
+) -> Result<(), EngError> {
+    let table = rows.range()?;
+    require_apart(
+        &Claim::of(name, range, bytes),
+        &Claim::of("rows", &table, rows.len() * KV_ROW_BYTES),
+    )
+}
+
 /// As [`apart_from_rows`] with the plane sizes given per cell `(codes, scales)`: each row's planes
 /// hold its own cells.
 fn apart_from_rows_per_cell(
@@ -807,6 +821,7 @@ impl CudaContext {
             ("k_rows", &call.k_rows, kv_bytes),
             ("v_rows", &call.v_rows, kv_bytes),
         ] {
+            apart_from_table(call.rows, name, range, bytes)?;
             apart_from_rows_per_cell(call.rows, name, range, bytes, per_cell)?;
         }
         apart_from_rows(
@@ -982,6 +997,8 @@ impl CudaContext {
             shape.n_kv_head * shape.head_dim,
             shape.n_kv_head * (shape.head_dim / QUANT_GROUP) * 2,
         );
+        apart_from_table(call.rows, "out", &call.out, n * width * f)?;
+        apart_from_table(call.rows, "part", &call.part, part_bytes)?;
         apart_from_rows_per_cell(call.rows, "out", &call.out, n * width * f, per_cell)?;
         apart_from_rows_per_cell(call.rows, "part", &call.part, part_bytes, per_cell)?;
         let raw = DecodeMultiRaw {
@@ -1078,10 +1095,12 @@ impl CudaContext {
             call.n_kv_head * call.head_dim,
             call.n_kv_head * (call.head_dim / QUANT_GROUP) * 2,
         );
+        apart_from_table(call.rows, "out", &call.out, q_bytes)?;
         apart_from_rows_per_cell(call.rows, "out", &call.out, q_bytes, per_cell)?;
         apart_from_rows(call.rows, "q", &call.q, q_bytes, None)?;
         if let Some(plan) = &call.split {
             let part_bytes = n * call.n_q_head * plan.max_splits * (2 + call.head_dim) * f;
+            apart_from_table(call.rows, "part", &plan.part, part_bytes)?;
             apart_from_rows_per_cell(call.rows, "part", &plan.part, part_bytes, per_cell)?;
         }
         let q8_raw = match &out_q8 {
@@ -1093,8 +1112,7 @@ impl CudaContext {
                     .ok_or_else(|| rule("out_q8", "size overflows"))?;
                 require_fit("out_q8", q8, q8_bytes, 4)?;
                 let q8_claim = Claim::of("out_q8", q8, q8_bytes);
-                let rows_range = call.rows.range()?;
-                require_apart(&q8_claim, &Claim::of("rows", &rows_range, n * KV_ROW_BYTES))?;
+                apart_from_table(call.rows, "out_q8", q8, q8_bytes)?;
                 require_apart(&q8_claim, &out)?;
                 require_apart(&q8_claim, &Claim::of("q", &call.q, q_bytes))?;
                 if let Some(plan) = &call.split {
@@ -1293,6 +1311,8 @@ impl CudaContext {
             require_apart(&out, &claim)?;
             require_apart(&part, &claim)?;
         }
+        apart_from_table(call.rows, "out", &call.out, n * width * f)?;
+        apart_from_table(call.rows, "part", &call.part, part_bytes)?;
         apart_from_rows_per_cell(call.rows, "out", &call.out, n * width * f, (per_cell, 0))?;
         apart_from_rows_per_cell(call.rows, "part", &call.part, part_bytes, (per_cell, 0))?;
         let raw = DecodeMultiRaw {

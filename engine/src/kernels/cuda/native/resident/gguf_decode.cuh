@@ -96,6 +96,22 @@ __device__ __forceinline__ float window_value(const Win &wn, int j) {
     return x;
 }
 
+/* Fold kHasAdd shifts (+/-0.125) into exact signed int8 weights 8*g +/- 1 in
+ * {-9, -7, -1, +1, +7, +9} with scales * 0.125f. Shared by resident matvec_gguf
+ * and prefill gemm_q_codebook so IQ1_S and IQ1_M never diverge. */
+__device__ __forceinline__ void fold_add_shift(Win &wn) {
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        const uint32_t d4 = (wn.a[l] < 0.0f) ? 0xFFFFFFFFu : 0x01010101u;
+        const uint32_t w0 = (static_cast<uint32_t>(wn.w[2 * l]) << 3) & 0xF8F8F8F8u;
+        const uint32_t w1 = (static_cast<uint32_t>(wn.w[2 * l + 1]) << 3) & 0xF8F8F8F8u;
+        wn.w[2 * l] = static_cast<int>(__vadd4(w0, d4));
+        wn.w[2 * l + 1] = static_cast<int>(__vadd4(w1, d4));
+    }
+    wn.s0 *= 0.125f;
+    wn.s1 *= 0.125f;
+}
+
 /* The lookup table of a type as a by-value kernel argument (see the file comment). */
 template <int N>
 struct __align__(16) Tab {

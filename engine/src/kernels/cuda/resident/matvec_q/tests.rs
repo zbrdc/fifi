@@ -202,12 +202,11 @@ pub(in crate::kernels::cuda) mod reference {
         lane_part[0]
     }
 
-    /// One stored q8_1 block: (d, s, qs) of `values_per_block` 32.
-    pub(super) fn q8_1_block(bytes: &[u8], at: usize) -> (f32, f32, Vec<i8>) {
+    /// One stored `q8_1` block: `(d, qs)` of `values_per_block` 32 (`ds.y` is zeroed/unused).
+    pub(super) fn q8_1_block(bytes: &[u8], at: usize) -> (f32, Vec<i8>) {
         let d = half_at(bytes, at);
-        let s = half_at(bytes, at + 2);
         let qs = (0..32).map(|i| bytes[at + 4 + i] as i8).collect();
-        (d, s, qs)
+        (d, qs)
     }
 
     /// The reference dot of one output row against one activation row of q8_1 blocks, with the
@@ -221,14 +220,13 @@ pub(in crate::kernels::cuda) mod reference {
         let (qk, bb) = (ty.block_size(), ty.block_bytes());
         let blocks = k / qk;
         // One q8_1 block per 32 values: a 256-value K-quant block reads eight of them.
-        let x_all: Vec<(f32, f32, Vec<i8>)> =
-            (0..k / 32).map(|b| q8_1_block(x_q8, b * 36)).collect();
+        let x_all: Vec<(f32, Vec<i8>)> = (0..k / 32).map(|b| q8_1_block(x_q8, b * 36)).collect();
         let mut sum = 0.0f64;
         let mut abs = 0.0f64;
         for b in 0..blocks {
             let block = &w[b * bb..(b + 1) * bb];
             for i in 0..qk {
-                let (xd, _, xq) = &x_all[b * (qk / 32) + i / 32];
+                let (xd, xq) = &x_all[b * (qk / 32) + i / 32];
                 let term = weight_value(ty, block, i) * (*xd as f64 * xq[i % 32] as f64);
                 sum += term;
                 abs += term.abs();

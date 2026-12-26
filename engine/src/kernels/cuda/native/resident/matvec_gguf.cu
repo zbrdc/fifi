@@ -258,21 +258,6 @@ struct F32Act {
     }
 };
 
-/* Fold kHasAdd shifts (+/-0.125) into exact signed int8 weights 8*g +/- 1 in
- * {-9, -7, -1, +1, +7, +9} with scales * 0.125f, matching prefill gemm_q_codebook.cuh. */
-__device__ __forceinline__ void fold_add_shift(Win &wn) {
-#pragma unroll
-    for (int l = 0; l < 4; ++l) {
-        const uint32_t d4 = (wn.a[l] < 0.0f) ? 0xFFFFFFFFu : 0x01010101u;
-        const uint32_t w0 = (static_cast<uint32_t>(wn.w[2 * l]) << 3) & 0xF8F8F8F8u;
-        const uint32_t w1 = (static_cast<uint32_t>(wn.w[2 * l + 1]) << 3) & 0xF8F8F8F8u;
-        wn.w[2 * l] = static_cast<int>(__vadd4(w0, d4));
-        wn.w[2 * l + 1] = static_cast<int>(__vadd4(w1, d4));
-    }
-    wn.s0 *= 0.125f;
-    wn.s1 *= 0.125f;
-}
-
 /* Adds one decoded window's dot products against the first ncols columns into acc. */
 template <class T, bool Staged, int MaxCols>
 __device__ __forceinline__ void accumulate(const typename T::Raw &raw, int win,
@@ -281,7 +266,7 @@ __device__ __forceinline__ void accumulate(const typename T::Raw &raw, int win,
     Win wn;
     T::decode(raw, tab, wn);
     if constexpr (T::kHasAdd) {
-        fold_add_shift(wn);
+        gguf::fold_add_shift(wn);
     }
 #pragma unroll
     for (int c = 0; c < MaxCols; ++c) {
@@ -411,7 +396,7 @@ __device__ __forceinline__ void accumulate_pair(const typename T::Raw &raw_up,
         Win wn;
         T::decode(raw, tab, wn);
         if constexpr (T::kHasAdd) {
-            fold_add_shift(wn);
+            gguf::fold_add_shift(wn);
         }
         int s0 = 0;
         int s1 = 0;
