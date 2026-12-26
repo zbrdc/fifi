@@ -5,9 +5,9 @@
 
 use std::ops::Range;
 
-use super::{
-    ExpertId, ExpertPayloadSource, ExpertPayloadView, Placement, Residency, StreamBankPlan,
-};
+use super::{ExpertId, ExpertPayloadSource, ExpertPayloadView, StreamBankPlan};
+#[cfg(test)]
+use super::{Placement, Residency};
 use crate::EngError;
 use crate::kernels::cuda::{
     CudaContext, DeviceBuffer, DeviceEvent, DeviceRange, DeviceStream, PinnedBuf,
