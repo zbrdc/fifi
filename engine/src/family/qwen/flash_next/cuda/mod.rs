@@ -1,6 +1,6 @@
 //! The Qwen3.8 Flash-Next CUDA GGUF path.
 //!
-//! - Loading & feeds: `embedding`, `ple_feed`, `feeds`, `pack_feeds`, `stream_io`, `load::gguf`.
+//! - Loading & feeds: `embedding`, `ple_feed`, `feeds`, `pack_feeds`, `load::gguf`.
 //! - State: `state` and `step_plan` (the device state and the decode arena plan).
 //! - The decode step: `step`, `mixer`, `staged_moe`, `gguf_moe`, `gguf_stream`, `gguf_device`,
 //!   `staged_device`, `gguf_start`, `driver`, `executor`, `decode_misses`.
@@ -22,8 +22,6 @@ pub(in crate::family::qwen::flash_next) mod gguf_device;
 pub(in crate::family::qwen::flash_next) mod gguf_moe;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(in crate::family::qwen::flash_next) mod gguf_stream;
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
-mod router_proxy;
 // S3: the state and decode arena plans size device memory with the kernel wrappers, so they build
 // with the native CUDA backend only. Staged: the decode step (S4) is the first caller.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -88,8 +86,6 @@ mod embedding;
 mod feeds;
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(in crate::family::qwen::flash_next) mod ple_feed;
-#[cfg(all(feature = "native-cuda", target_os = "linux"))]
-mod stream_io;
 
 #[cfg(test)]
 mod testkit {
