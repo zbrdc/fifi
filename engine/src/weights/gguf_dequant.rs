@@ -507,37 +507,44 @@ fn nvfp4(b: &[u8], y: &mut [f32]) {
 
 type Decoder = fn(&[u8], &mut [f32]);
 
+const DECODERS: &[(GgufType, Decoder)] = &[
+    (GgufType::Q20, q2_0),
+    (GgufType::Q2K, q2_k),
+    (GgufType::Iq1S, iq1_s),
+    (GgufType::Iq1M, iq1_m),
+    (GgufType::Q40, q4_0),
+    (GgufType::Q3K, q3_k),
+    (GgufType::Q4K, q4_k),
+    (GgufType::Q50, q5_0),
+    (GgufType::Q5K, q5_k),
+    (GgufType::Q6K, q6_k),
+    (GgufType::Q80, q8_0),
+    (GgufType::Mxfp4, mxfp4),
+    (GgufType::Nvfp4, nvfp4),
+    (GgufType::Iq2Xxs, iq2_xxs),
+    (GgufType::Iq2Xs, iq2_xs),
+    (GgufType::Iq2S, iq2_s),
+    (GgufType::Iq3Xxs, iq3_xxs),
+    (GgufType::Iq3S, iq3_s),
+    (GgufType::Iq4Nl, iq4_nl),
+    (GgufType::Iq4Xs, iq4_xs),
+    (GgufType::F32, |b, y| {
+        y[0] = f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }),
+    (GgufType::F16, |b, y| y[0] = rd_f16(b, 0)),
+    (GgufType::Bf16, |b, y| {
+        y[0] = f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16);
+    }),
+];
+
 /// Validates the type first, then the source length. Returns the decoder, the block size in bytes,
 /// the block size in values, and the number of values.
 fn plan(ty: GgufType, src_len: usize) -> Result<(Decoder, usize, usize, usize), EngError> {
-    let decode: Decoder = match ty {
-        GgufType::Q20 => q2_0,
-        GgufType::Q2K => q2_k,
-        GgufType::Iq1S => iq1_s,
-        GgufType::Iq1M => iq1_m,
-        GgufType::Q40 => q4_0,
-        GgufType::Q3K => q3_k,
-        GgufType::Q4K => q4_k,
-        GgufType::Q50 => q5_0,
-        GgufType::Q5K => q5_k,
-        GgufType::Q6K => q6_k,
-        GgufType::Q80 => q8_0,
-        GgufType::Mxfp4 => mxfp4,
-        GgufType::Nvfp4 => nvfp4,
-        GgufType::Iq2Xxs => iq2_xxs,
-        GgufType::Iq2Xs => iq2_xs,
-        GgufType::Iq2S => iq2_s,
-        GgufType::Iq3Xxs => iq3_xxs,
-        GgufType::Iq3S => iq3_s,
-        GgufType::Iq4Nl => iq4_nl,
-        GgufType::Iq4Xs => iq4_xs,
-        GgufType::F32 => |b, y| y[0] = f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-        GgufType::F16 => |b, y| y[0] = rd_f16(b, 0),
-        GgufType::Bf16 => |b, y| {
-            y[0] = f32::from_bits(u32::from(u16::from_le_bytes([b[0], b[1]])) << 16);
-        },
-        other => return Err(bad(format!("unsupported type {}", other.name()))),
-    };
+    let decode = DECODERS
+        .iter()
+        .copied()
+        .find_map(|(entry_ty, f)| (entry_ty == ty).then_some(f))
+        .ok_or_else(|| bad(format!("unsupported type {}", ty.name())))?;
     let block_bytes = usize::try_from(ty.block_bytes()).map_err(|_| bad("block size"))?;
     let block_elems = usize::try_from(ty.block_elems()).map_err(|_| bad("block size"))?;
     if !src_len.is_multiple_of(block_bytes) {
