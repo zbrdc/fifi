@@ -181,6 +181,7 @@ fn run_request(
             }
             JobEvent::Finished(done) => assert!(usage.replace(done).is_none()),
             JobEvent::Error(error) => panic!("{error:?}"),
+            JobEvent::Overloaded { message, .. } => panic!("overloaded: {message}"),
         }
     }
     let usage = usage.expect("request reached Finished");

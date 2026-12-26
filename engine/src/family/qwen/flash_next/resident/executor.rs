@@ -3038,6 +3038,7 @@ pub(super) mod tests {
                     JobEvent::Batch(batch) => tokens.extend(batch.tokens),
                     JobEvent::Finished(_) => finished = true,
                     JobEvent::Error(err) => panic!("{err:?}"),
+                    JobEvent::Overloaded { message, .. } => panic!("overloaded: {message}"),
                     JobEvent::Started => {}
                 }
             }
