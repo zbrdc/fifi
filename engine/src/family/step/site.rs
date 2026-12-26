@@ -436,17 +436,16 @@ impl StaticHyper<'_> {
             Some(w) => Some(w.slice(0, self.hidden * F32)?),
             None => None,
         };
-        for row in 0..n {
-            io.run(BlockOp::hc_static_read(
-                self.branches,
-                self.hidden,
-                self.eps,
-                floats(resid, row * width, width)?,
-                read_s,
-                norm_s,
-                floats(self.input, row * self.hidden, self.hidden)?,
-            )?)?;
-        }
+        io.run(BlockOp::hc_static_read_rows(
+            n,
+            self.branches,
+            self.hidden,
+            self.eps,
+            floats(resid, 0, n * width)?,
+            read_s,
+            norm_s,
+            floats(self.input, 0, n * self.hidden)?,
+        )?)?;
         Ok(())
     }
 

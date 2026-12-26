@@ -293,26 +293,24 @@ pub(crate) fn mix(
     io.project_into(ip_w, x, n, Out::packed(sc.w_idx, n, dims.dsa_heads)?)?;
     io.project_into(ik_w, x, n, Out::packed(sc.k_raw, n, dims.dsa_head_dim)?)?;
 
-    for r in 0..n {
-        let h_off = r * h_one_bytes;
-        let ik_off = r * ik_one_bytes;
-        io.run(BlockOp::layer_norm(
-            dims.hidden,
-            dims.dsa_eps,
-            x_f32.range(h_off, h_one_bytes)?,
-            qn_w,
-            qn_b,
-            sc.q_in_norm.range(h_off, h_one_bytes)?,
-        )?)?;
-        io.run(BlockOp::layer_norm(
-            dims.dsa_head_dim,
-            dims.dsa_eps,
-            sc.k_raw.range(ik_off, ik_one_bytes)?,
-            kn_w,
-            kn_b,
-            sc.k_idx.range(ik_off, ik_one_bytes)?,
-        )?)?;
-    }
+    io.run(BlockOp::layer_norm_rows(
+        n,
+        dims.hidden,
+        dims.dsa_eps,
+        x_f32.range(0, n * h_one_bytes)?,
+        qn_w,
+        qn_b,
+        sc.q_in_norm.range(0, n * h_one_bytes)?,
+    )?)?;
+    io.run(BlockOp::layer_norm_rows(
+        n,
+        dims.dsa_head_dim,
+        dims.dsa_eps,
+        sc.k_raw.range(0, n * ik_one_bytes)?,
+        kn_w,
+        kn_b,
+        sc.k_idx.range(0, n * ik_one_bytes)?,
+    )?)?;
 
     if let Some(y_bytes) = iq_q8_bytes {
         io.ctx.quantize_q8_1_rows(

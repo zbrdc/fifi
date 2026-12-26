@@ -616,6 +616,9 @@ __device__ __forceinline__ int radix_key_f32(float value) {
 __global__ void hc_static_read_kernel(const float *streams, const float *read_w,
                                       const float *norm_w, float *out, int hyper, int dim,
                                       float eps) {
+    const size_t row = (size_t)blockIdx.x;
+    streams += row * (size_t)hyper * (size_t)dim;
+    out += row * (size_t)dim;
     __shared__ double warp_sq[kWideWarps];
     if (!norm_w) {
         for (int d = (int)threadIdx.x; d < dim; d += (int)blockDim.x) {
@@ -653,6 +656,9 @@ __global__ void clamped_relu2_kernel(const float *x, float *out, int count, floa
 
 __global__ void layer_norm_f64_kernel(const float *x, const float *w, const float *b, float *out,
                                       int dim, float eps) {
+    const size_t row = (size_t)blockIdx.x;
+    x += row * (size_t)dim;
+    out += row * (size_t)dim;
     __shared__ double warp_buf[kWideWarps];
     double s = 0.0;
     for (int d = (int)threadIdx.x; d < dim; d += (int)blockDim.x) s += (double)x[d];
@@ -679,6 +685,9 @@ __global__ void layer_norm_f64_kernel(const float *x, const float *w, const floa
 }
 
 __global__ void rms_plain_kernel(const float *x, const float *w, float *out, int dim, float eps) {
+    const size_t row = (size_t)blockIdx.x;
+    x += row * (size_t)dim;
+    out += row * (size_t)dim;
     __shared__ double warp_sq[kWideWarps];
     double sum = 0.0;
     for (int d = (int)threadIdx.x; d < dim; d += (int)blockDim.x) {
@@ -864,39 +873,91 @@ __global__ void dsa_gqa_kernel(const float *q, const float *k_cache, const float
     }
 }
 
+constexpr int kRouteThreads = 128;
+constexpr int kRouteWarps = kRouteThreads / 32;
+
+__device__ __forceinline__ bool better_route_pair(int ka, int ea, int kb, int eb) {
+    if (eb < 0) return ea >= 0;
+    if (ea < 0) return false;
+    return ka > kb || (ka == kb && ea < eb);
+}
+
 __global__ void sigmoid_bias_route_kernel(const float *logits, const float *bias, int *out_ids,
                                           float *out_weights, int experts, int top_k,
                                           int bias_on_logits, float routed_scale) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    const size_t row = (size_t)blockIdx.x;
+    const float *row_logits = logits + row * (size_t)experts;
+    int *row_ids = out_ids + row * (size_t)top_k;
+    float *row_weights = out_weights + row * (size_t)top_k;
+
+    __shared__ int chosen[64];
+    __shared__ float chosen_scores[64];
+    __shared__ int warp_k[kRouteWarps];
+    __shared__ int warp_e[kRouteWarps];
+    __shared__ float sh_mass;
+
+    const int tid = (int)threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
     float mass = 0.0f;
+
     for (int k = 0; k < top_k; ++k) {
         int best_key = 0;
         int best_e = -1;
-        for (int e = 0; e < experts; ++e) {
+        for (int e = tid; e < experts; e += kRouteThreads) {
             bool used = false;
             for (int p = 0; p < k; ++p) {
-                if (out_ids[p] == e) {
+                if (chosen[p] == e) {
                     used = true;
                     break;
                 }
             }
             if (used) continue;
-            const float l = logits[e];
+            const float l = row_logits[e];
             const float sc = sigmoid_f(l);
             float key_f = bias_on_logits ? (l + bias[e]) : (sc + bias[e]);
             if (isnan(key_f)) key_f = INFINITY;
             const int key = radix_key_f32(key_f);
-            if (best_e < 0 || key > best_key || (key == best_key && e < best_e)) {
+            if (better_route_pair(key, e, best_key, best_e)) {
                 best_key = key;
                 best_e = e;
             }
         }
-        out_ids[k] = best_e;
-        const float sc = sigmoid_f(logits[best_e]);
-        out_weights[k] = sc;
-        mass += sc;
+        for (int o = 16; o > 0; o >>= 1) {
+            const int ok = __shfl_down_sync(0xffffffffu, best_key, o);
+            const int oe = __shfl_down_sync(0xffffffffu, best_e, o);
+            if (better_route_pair(ok, oe, best_key, best_e)) {
+                best_key = ok;
+                best_e = oe;
+            }
+        }
+        if (lane == 0) {
+            warp_k[warp] = best_key;
+            warp_e[warp] = best_e;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int win_k = warp_k[0];
+            int win_e = warp_e[0];
+            for (int w = 1; w < kRouteWarps; ++w) {
+                if (better_route_pair(warp_k[w], warp_e[w], win_k, win_e)) {
+                    win_k = warp_k[w];
+                    win_e = warp_e[w];
+                }
+            }
+            chosen[k] = win_e;
+            const float sc = sigmoid_f(row_logits[win_e]);
+            chosen_scores[k] = sc;
+            mass += sc;
+        }
+        __syncthreads();
     }
-    for (int k = 0; k < top_k; ++k) out_weights[k] = out_weights[k] / mass * routed_scale;
+    if (tid == 0) sh_mass = mass;
+    __syncthreads();
+    if (tid < top_k) {
+        row_ids[tid] = chosen[tid];
+        row_weights[tid] = chosen_scores[tid] / sh_mass * routed_scale;
+    }
 }
 
 __global__ void weighted_sum_rows_kernel(const float *rows, const float *weights, float *out,
@@ -1529,16 +1590,16 @@ extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_o
             return launch_status(out_stage);
         }
         case INFERENCE_CUDA_BLOCK_OP_HC_STATIC_READ: {
-            const long long hyper = i[0], dim = i[1];
-            if (hyper < 1 || hyper > 16 || dim < 1 || dim > 65536 || !isfinite(f[0]) ||
-                f[0] <= 0.0f)
+            const long long hyper = i[0], dim = i[1], rows = i[2] == 0 ? 1 : i[2];
+            if (hyper < 1 || hyper > 16 || dim < 1 || dim > 65536 || rows < 1 || rows > 65535 ||
+                !isfinite(f[0]) || f[0] <= 0.0f)
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
-            slots.use(0, hyper * dim * 4, false);
+            slots.use(0, rows * hyper * dim * 4, false);
             slots.use(1, hyper * 4, false);
             slots.maybe(2, dim * 4, false);
-            slots.use(3, dim * 4, true);
+            slots.use(3, rows * dim * 4, true);
             if (!slots.valid()) return INFERENCE_CUDA_INVALID_ARGUMENT;
-            hc_static_read_kernel<<<1, kWideThreads, 0, s>>>(
+            hc_static_read_kernel<<<(unsigned)rows, kWideThreads, 0, s>>>(
                 (const float *)p[0], (const float *)p[1], (const float *)p[2], (float *)p[3],
                 (int)hyper, (int)dim, f[0]);
             return launch_status(out_stage);
@@ -1555,15 +1616,16 @@ extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_o
             return launch_status(out_stage);
         }
         case INFERENCE_CUDA_BLOCK_OP_LAYER_NORM: {
-            const long long dim = i[0];
-            if (dim < 1 || dim > 65536 || !isfinite(f[0]) || f[0] <= 0.0f)
+            const long long dim = i[0], rows = i[1] == 0 ? 1 : i[1];
+            if (dim < 1 || dim > 65536 || rows < 1 || rows > 65535 || !isfinite(f[0]) ||
+                f[0] <= 0.0f)
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
-            slots.use(0, dim * 4, false);
+            slots.use(0, rows * dim * 4, false);
             slots.use(1, dim * 4, false);
             slots.use(2, dim * 4, false);
-            slots.use(3, dim * 4, true);
+            slots.use(3, rows * dim * 4, true);
             if (!slots.valid()) return INFERENCE_CUDA_INVALID_ARGUMENT;
-            layer_norm_f64_kernel<<<1, kWideThreads, 0, s>>>(
+            layer_norm_f64_kernel<<<(unsigned)rows, kWideThreads, 0, s>>>(
                 (const float *)p[0], (const float *)p[1], (const float *)p[2], (float *)p[3],
                 (int)dim, f[0]);
             return launch_status(out_stage);
@@ -1660,18 +1722,20 @@ extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_o
             return launch_status(out_stage);
         }
         case INFERENCE_CUDA_BLOCK_OP_SIGMOID_BIAS_ROUTE: {
-            const long long experts = i[0], top_k = i[1], bias_on_logits = i[2];
+            const long long experts = i[0], top_k = i[1], bias_on_logits = i[2],
+                            rows = i[3] == 0 ? 1 : i[3];
             if (experts < 1 || experts > 2048 || top_k < 1 || top_k > 64 || top_k > experts ||
-                (bias_on_logits != 0 && bias_on_logits != 1) || !isfinite(f[0]))
+                rows < 1 || rows > 65535 || (bias_on_logits != 0 && bias_on_logits != 1) ||
+                !isfinite(f[0]))
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
-            slots.use(0, experts * 4, false);
+            slots.use(0, rows * experts * 4, false);
             slots.use(1, experts * 4, false);
-            slots.use(2, top_k * 4, true);
-            slots.use(3, top_k * 4, true);
+            slots.use(2, rows * top_k * 4, true);
+            slots.use(3, rows * top_k * 4, true);
             if (!slots.valid()) return INFERENCE_CUDA_INVALID_ARGUMENT;
-            sigmoid_bias_route_kernel<<<1, 1, 0, s>>>((const float *)p[0], (const float *)p[1],
-                                                      (int *)p[2], (float *)p[3], (int)experts,
-                                                      (int)top_k, (int)bias_on_logits, f[0]);
+            sigmoid_bias_route_kernel<<<(unsigned)rows, kRouteThreads, 0, s>>>(
+                (const float *)p[0], (const float *)p[1], (int *)p[2], (float *)p[3], (int)experts,
+                (int)top_k, (int)bias_on_logits, f[0]);
             return launch_status(out_stage);
         }
         case INFERENCE_CUDA_BLOCK_OP_WEIGHTED_SUM_ROWS: {
@@ -1698,15 +1762,16 @@ extern "C" int inference_cuda_block_ops_launch_mode(const inference_cuda_block_o
             return launch_status(out_stage);
         }
         case INFERENCE_CUDA_BLOCK_OP_RMS_PLAIN: {
-            const long long dim = i[0];
-            if (dim < 1 || dim > 65536 || !isfinite(f[0]) || f[0] <= 0.0f)
+            const long long dim = i[0], rows = i[1] == 0 ? 1 : i[1];
+            if (dim < 1 || dim > 65536 || rows < 1 || rows > 65535 || !isfinite(f[0]) ||
+                f[0] <= 0.0f)
                 return INFERENCE_CUDA_INVALID_ARGUMENT;
-            slots.use(0, dim * 4, false);
+            slots.use(0, rows * dim * 4, false);
             slots.use(1, dim * 4, false);
-            slots.use(2, dim * 4, true);
+            slots.use(2, rows * dim * 4, true);
             if (!slots.valid()) return INFERENCE_CUDA_INVALID_ARGUMENT;
-            rms_plain_kernel<<<1, kWideThreads, 0, s>>>((const float *)p[0], (const float *)p[1],
-                                                        (float *)p[2], (int)dim, f[0]);
+            rms_plain_kernel<<<(unsigned)rows, kWideThreads, 0, s>>>(
+                (const float *)p[0], (const float *)p[1], (float *)p[2], (int)dim, f[0]);
             return launch_status(out_stage);
         }
         default:

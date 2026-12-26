@@ -102,12 +102,12 @@ extern "C" {
  *             must remain constant across all tiles of a pass because ml stores log2-scaled
  *             maxes when fast_mode=1); f0 scale.
  * 25 HC_STATIC_READ static wide-residual stream collapse with optional RMSNorm. p0 streams
- *             f32 [hyper][dim]; p1 read_w f32 [hyper]; p2 norm_w f32 [dim] (optional); p3 out
- *             f32 [dim] (W). i0 hyper (1..=16); i1 dim (1..=65536). f0 eps.
+ *             f32 [rows][hyper][dim]; p1 read_w f32 [hyper]; p2 norm_w f32 [dim] (optional); p3 out
+ *             f32 [rows][dim] (W). i0 hyper (1..=16); i1 dim (1..=65536); i2 rows (0 -> 1, else 1..=65535). f0 eps.
  * 26 CLAMPED_RELU2 tanh-clamped squared ReLU (clamp <= 0 runs unclamped relu2). p0 x f32
  *             [count]; p1 out f32 [count] (W). i0 count (1..=2^30). f0 clamp.
- * 27 LAYER_NORM f64 mean/variance LayerNorm. p0 x f32 [dim]; p1 w f32 [dim]; p2 b f32 [dim];
- *             p3 out f32 [dim] (W). i0 dim (1..=65536). f0 eps.
+ * 27 LAYER_NORM f64 mean/variance LayerNorm. p0 x f32 [rows][dim]; p1 w f32 [dim]; p2 b f32 [dim];
+ *             p3 out f32 [rows][dim] (W). i0 dim (1..=65536); i1 rows (0 -> 1, else 1..=65535). f0 eps.
  * 28 GDP_STEP fused single-token Gated DeltaProduct step. p0 raw f32 [conv_dim] (q|k|v);
  *             p1 alpha f32 [qk_heads]; p2 beta_logits f32 [qk_heads * householders]; p3 gate f32
  *             [inner]; p4 conv_w f32 [conv_dim * 4]; p5 a f32 [v_heads]; p6 dt_bias f32 [v_heads];
@@ -121,15 +121,15 @@ extern "C" {
  *             p6 v_cache f32 [max_ctx * kv_heads * hd] (W); p7 idx_cache f32 [max_ctx * dsa_hd] (W);
  *             p8 scores f32 [max_ctx] (W). i0 pos; i1 max_ctx; i2 kv_heads; i3 hd; i4 dsa_heads;
  *             i5 dsa_hd; i6 dsa_topk. f0 weight_scale.
- * 30 SIGMOID_BIAS_ROUTE single-token sigmoid-bias radix top-k router. p0 logits f32 [experts];
- *             p1 bias f32 [experts]; p2 out_ids i32 [top_k] (W); p3 out_weights f32 [top_k] (W).
- *             i0 experts (1..=2048); i1 top_k (1..=64); i2 bias_on_logits (0 or 1). f0 scale.
+ * 30 SIGMOID_BIAS_ROUTE batched sigmoid-bias radix top-k router. p0 logits f32 [rows][experts];
+ *             p1 bias f32 [experts]; p2 out_ids i32 [rows][top_k] (W); p3 out_weights f32 [rows][top_k] (W).
+ *             i0 experts (1..=2048); i1 top_k (1..=64); i2 bias_on_logits (0 or 1); i3 rows (0 -> 1, else 1..=65535). f0 scale.
  * 31 WEIGHTED_SUM_ROWS out[d] = sum_r weights[r] * rows[r * dim + d]. p0 rows f32 [count * dim];
  *             p1 weights f32 [count]; p2 out f32 [dim] (W). i0 count (1..=64); i1 dim (1..=65536).
  * 32 VEC_ADD  out[i] = a[i] + b[i]. p0 a f32 [count]; p1 b f32 [count]; p2 out f32 [count] (W).
  *             i0 count (1..=2^30).
- * 33 RMS_PLAIN out[d] = x[d] * w[d] / sqrt(mean(x^2) + eps). p0 x f32 [dim]; p1 w f32 [dim];
- *             p2 out f32 [dim] (W). i0 dim (1..=65536). f0 eps.
+ * 33 RMS_PLAIN out[r][d] = x[r][d] * w[d] / sqrt(mean(x[r]^2) + eps). p0 x f32 [rows][dim];
+ *             p1 w f32 [dim]; p2 out f32 [rows][dim] (W). i0 dim (1..=65536); i1 rows (0 -> 1, else 1..=65535). f0 eps.
  * 34 DSA_GQA  single-token GQA softmax attention over dense [0..=pos] or pre-selected top-k rows
  *             (produced by qsa_select_signed). p0 q f32 [heads * hd]; p1 k_cache f32
  *             [max_ctx * kv_heads * hd]; p2 v_cache f32 [max_ctx * kv_heads * hd]; p3 selected i32

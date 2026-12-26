@@ -1016,22 +1016,17 @@ impl CudaStep {
                         },
                     )?;
                     let bias_r = io.raw(exp_bias)?.slice(0, g.experts * F32)?;
-                    for r in 0..n {
-                        io.run(BlockOp::sigmoid_bias_route(
-                            g.experts,
-                            g.top_k,
-                            g.router_bias_on_logits,
-                            g.routed_scale,
-                            self.sc
-                                .router_logits
-                                .range(r * g.experts * F32, g.experts * F32)?,
-                            bias_r,
-                            self.sc.router_ids.range(r * g.top_k * I32, g.top_k * I32)?,
-                            self.sc
-                                .router_weights
-                                .range(r * g.top_k * F32, g.top_k * F32)?,
-                        )?)?;
-                    }
+                    io.run(BlockOp::sigmoid_bias_route_rows(
+                        n,
+                        g.experts,
+                        g.top_k,
+                        g.router_bias_on_logits,
+                        g.routed_scale,
+                        self.sc.router_logits.range(0, n * g.experts * F32)?,
+                        bias_r,
+                        self.sc.router_ids.range(0, n * g.top_k * I32)?,
+                        self.sc.router_weights.range(0, n * g.top_k * F32)?,
+                    )?)?;
                     io.ctx.quantize_q8_1_rows(
                         &self.stream,
                         QuantizeCall {
@@ -1070,19 +1065,14 @@ impl CudaStep {
                         &self.sc.routed_out,
                     )?;
                     let rn_w = io.raw(routed_norm)?.slice(0, g.latent * F32)?;
-                    for r in 0..n {
-                        io.run(BlockOp::rms_plain(
-                            g.latent,
-                            g.eps,
-                            self.sc
-                                .routed_out
-                                .range(r * g.latent * F32, g.latent * F32)?,
-                            rn_w,
-                            self.sc
-                                .routed_normed
-                                .range(r * g.latent * F32, g.latent * F32)?,
-                        )?)?;
-                    }
+                    io.run(BlockOp::rms_plain_rows(
+                        n,
+                        g.latent,
+                        g.eps,
+                        self.sc.routed_out.range(0, n * g.latent * F32)?,
+                        rn_w,
+                        self.sc.routed_normed.range(0, n * g.latent * F32)?,
+                    )?)?;
                     io.ctx.quantize_q8_1_rows(
                         &self.stream,
                         QuantizeCall {

@@ -2244,3 +2244,223 @@ fn wide_step_ops_match_host_formulas_on_device() {
         "host-side BlockOp refusals must not latch TERMINAL"
     );
 }
+
+#[test]
+fn batched_block_ops_match_serial_rows_and_ties() {
+    let r = Runner::new();
+    let rows = 5usize;
+    let hyper = 4usize;
+    let dim = 32usize;
+    let eps = 1e-5f32;
+    let streams: Vec<f32> = (0..rows * hyper * dim)
+        .map(|i| ((i as f32) * 0.13).sin())
+        .collect();
+    let read_w: Vec<f32> = (0..hyper).map(|i| 0.1 + 0.2 * i as f32).collect();
+    let norm_w: Vec<f32> = (0..dim).map(|i| 0.5 + 0.02 * i as f32).collect();
+    let ln_b: Vec<f32> = (0..dim).map(|i| -0.1 + 0.01 * i as f32).collect();
+    let d_streams = r.up(&streams);
+    let d_read_w = r.up(&read_w);
+    let d_norm_w = r.up(&norm_w);
+    let d_ln_b = r.up(&ln_b);
+    let d_hc_batched = r.zeros(rows * dim);
+    let d_hc_serial = r.zeros(rows * dim);
+    r.run(
+        BlockOp::hc_static_read_rows(
+            rows,
+            hyper,
+            dim,
+            eps,
+            whole(&d_streams),
+            whole(&d_read_w),
+            Some(whole(&d_norm_w)),
+            whole(&d_hc_batched),
+        )
+        .unwrap(),
+    );
+    for row in 0..rows {
+        r.run(
+            BlockOp::hc_static_read(
+                hyper,
+                dim,
+                eps,
+                d_streams
+                    .range(row * hyper * dim * 4, hyper * dim * 4)
+                    .unwrap(),
+                whole(&d_read_w),
+                Some(whole(&d_norm_w)),
+                d_hc_serial.range(row * dim * 4, dim * 4).unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+    assert_eq!(
+        r.read(&d_hc_batched, rows * dim),
+        r.read(&d_hc_serial, rows * dim)
+    );
+
+    let d_ln_batched = r.zeros(rows * dim);
+    let d_ln_serial = r.zeros(rows * dim);
+    r.run(
+        BlockOp::layer_norm_rows(
+            rows,
+            dim,
+            eps,
+            whole(&d_hc_batched),
+            whole(&d_norm_w),
+            whole(&d_ln_b),
+            whole(&d_ln_batched),
+        )
+        .unwrap(),
+    );
+    for row in 0..rows {
+        r.run(
+            BlockOp::layer_norm(
+                dim,
+                eps,
+                d_hc_batched.range(row * dim * 4, dim * 4).unwrap(),
+                whole(&d_norm_w),
+                whole(&d_ln_b),
+                d_ln_serial.range(row * dim * 4, dim * 4).unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+    assert_eq!(
+        r.read(&d_ln_batched, rows * dim),
+        r.read(&d_ln_serial, rows * dim)
+    );
+
+    let d_rms_batched = r.zeros(rows * dim);
+    let d_rms_serial = r.zeros(rows * dim);
+    r.run(
+        BlockOp::rms_plain_rows(
+            rows,
+            dim,
+            eps,
+            whole(&d_ln_batched),
+            whole(&d_norm_w),
+            whole(&d_rms_batched),
+        )
+        .unwrap(),
+    );
+    for row in 0..rows {
+        r.run(
+            BlockOp::rms_plain(
+                dim,
+                eps,
+                d_ln_batched.range(row * dim * 4, dim * 4).unwrap(),
+                whole(&d_norm_w),
+                d_rms_serial.range(row * dim * 4, dim * 4).unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+    assert_eq!(
+        r.read(&d_rms_batched, rows * dim),
+        r.read(&d_rms_serial, rows * dim)
+    );
+
+    // Parallel sigmoid_bias_route_rows parity including ties, NaN, -0.0/+0.0, and 128-expert stride.
+    let experts = 128usize;
+    let top_k = 6usize;
+    let mut logits: Vec<f32> = (0..rows * experts)
+        .map(|i| ((i as f32) * 0.37).cos() * 2.0)
+        .collect();
+    logits[3] = f32::NAN;
+    logits[experts] = -0.0;
+    logits[experts + 1] = 0.0;
+    logits[2 * experts + 5] = 0.5;
+    logits[2 * experts + 7] = 0.5;
+    let mut bias: Vec<f32> = (0..experts)
+        .map(|i| ((i as f32) * 0.19).sin() * 0.4)
+        .collect();
+    bias[0] = -0.0;
+    bias[1] = 0.0;
+    let d_logits = r.up(&logits);
+    let d_bias = r.up(&bias);
+    let d_ids = r.zeros(rows * top_k);
+    let d_w = r.zeros(rows * top_k);
+    for bias_on_logits in [false, true] {
+        r.run(
+            BlockOp::sigmoid_bias_route_rows(
+                rows,
+                experts,
+                top_k,
+                bias_on_logits,
+                2.5,
+                whole(&d_logits),
+                whole(&d_bias),
+                whole(&d_ids),
+                whole(&d_w),
+            )
+            .unwrap(),
+        );
+        let got_ids: Vec<i32> = r
+            .read(&d_ids, rows * top_k)
+            .iter()
+            .map(|v| v.to_bits() as i32)
+            .collect();
+        let got_w = r.read(&d_w, rows * top_k);
+        for row in 0..rows {
+            let rl = &logits[row * experts..(row + 1) * experts];
+            let scores: Vec<f32> = rl
+                .iter()
+                .map(|&v| {
+                    let s = 1.0f32 / (1.0f32 + (-v).exp());
+                    s
+                })
+                .collect();
+            let mut rank: Vec<(i32, usize)> = (0..experts)
+                .map(|e| {
+                    let key_f = if bias_on_logits {
+                        rl[e] + bias[e]
+                    } else {
+                        scores[e] + bias[e]
+                    };
+                    let key_f = if key_f.is_nan() { f32::INFINITY } else { key_f };
+                    let bits = key_f.to_bits();
+                    let rk = if (bits & 0x8000_0000) != 0 {
+                        (bits ^ 0x7fff_ffff) as i32
+                    } else {
+                        bits as i32
+                    };
+                    (rk, e)
+                })
+                .collect();
+            rank.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            rank.truncate(top_k);
+            let exp_ids: Vec<i32> = rank.iter().map(|&(_, e)| e as i32).collect();
+            let mass: f32 = rank.iter().map(|&(_, e)| scores[e]).sum();
+            let exp_w: Vec<f32> = rank.iter().map(|&(_, e)| scores[e] / mass * 2.5).collect();
+            assert_eq!(
+                &got_ids[row * top_k..(row + 1) * top_k],
+                exp_ids.as_slice(),
+                "row={row} bias_on_logits={bias_on_logits}"
+            );
+            let row_w = &got_w[row * top_k..(row + 1) * top_k];
+            for k in 0..top_k {
+                if exp_w[k].is_nan() {
+                    assert!(row_w[k].is_nan(), "row={row} k={k}");
+                } else {
+                    assert!((row_w[k] - exp_w[k]).abs() <= 1e-6, "row={row} k={k}");
+                }
+            }
+        }
+    }
+    // Host validation rejects rows == 0 without latching TERMINAL.
+    assert!(matches!(
+        BlockOp::sigmoid_bias_route_rows(
+            0,
+            experts,
+            top_k,
+            false,
+            1.0,
+            whole(&d_logits),
+            whole(&d_bias),
+            whole(&d_ids),
+            whole(&d_w),
+        ),
+        Err(EngError::BadRequest(_))
+    ));
+    assert!(r.ctx.ensure_usable().is_ok());
+}

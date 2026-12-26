@@ -638,6 +638,13 @@ impl<'b> BlockOp<'b> {
 
     /// Static wide-residual stream collapse (`out[d] = sum_s read_w[s] * streams[s * dim + d]`),
     /// optionally followed by exact `f64` RMSNorm when `norm_w` is `Some`.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "single-row wrapper kept for tests and legacy callers"
+        )
+    )]
     pub(crate) fn hc_static_read(
         hyper: usize,
         dim: usize,
@@ -647,7 +654,23 @@ impl<'b> BlockOp<'b> {
         norm_w: Option<DeviceRange<'b>>,
         out: DeviceRange<'b>,
     ) -> Result<Self, EngError> {
-        if !(1..=16).contains(&hyper)
+        Self::hc_static_read_rows(1, hyper, dim, eps, streams, read_w, norm_w, out)
+    }
+
+    /// Batched [`Self::hc_static_read`] across `rows` rows in one `grid = rows` launch.
+    #[allow(clippy::too_many_arguments, reason = "mirrors HC_STATIC_READ slots")]
+    pub(crate) fn hc_static_read_rows(
+        rows: usize,
+        hyper: usize,
+        dim: usize,
+        eps: f32,
+        streams: DeviceRange<'b>,
+        read_w: DeviceRange<'b>,
+        norm_w: Option<DeviceRange<'b>>,
+        out: DeviceRange<'b>,
+    ) -> Result<Self, EngError> {
+        if !(1..=65535).contains(&rows)
+            || !(1..=16).contains(&hyper)
             || !(1..=65536).contains(&dim)
             || !eps.is_finite()
             || eps <= 0.0
@@ -656,10 +679,10 @@ impl<'b> BlockOp<'b> {
                 "hc_static_read parameter out of bounds".into(),
             ));
         }
-        let mut op = Self::new(25, &[hyper, dim], &[eps])?
-            .read(0, streams, bytes(&[hyper, dim, 4])?)
+        let mut op = Self::new(25, &[hyper, dim, rows], &[eps])?
+            .read(0, streams, bytes(&[rows, hyper, dim, 4])?)
             .read(1, read_w, bytes(&[hyper, 4])?)
-            .write(3, out, bytes(&[dim, 4])?);
+            .write(3, out, bytes(&[rows, dim, 4])?);
         if let Some(norm_w) = norm_w {
             op = op.read(2, norm_w, bytes(&[dim, 4])?);
         }
@@ -685,6 +708,13 @@ impl<'b> BlockOp<'b> {
     }
 
     /// Exact `f64` mean/variance LayerNorm.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "single-row wrapper kept for tests and legacy callers"
+        )
+    )]
     pub(crate) fn layer_norm(
         dim: usize,
         eps: f32,
@@ -693,16 +723,33 @@ impl<'b> BlockOp<'b> {
         b: DeviceRange<'b>,
         out: DeviceRange<'b>,
     ) -> Result<Self, EngError> {
-        if !(1..=65536).contains(&dim) || !eps.is_finite() || eps <= 0.0 {
+        Self::layer_norm_rows(1, dim, eps, x, w, b, out)
+    }
+
+    /// Batched [`Self::layer_norm`] across `rows` rows in one `grid = rows` launch.
+    pub(crate) fn layer_norm_rows(
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        x: DeviceRange<'b>,
+        w: DeviceRange<'b>,
+        b: DeviceRange<'b>,
+        out: DeviceRange<'b>,
+    ) -> Result<Self, EngError> {
+        if !(1..=65535).contains(&rows)
+            || !(1..=65536).contains(&dim)
+            || !eps.is_finite()
+            || eps <= 0.0
+        {
             return Err(EngError::BadRequest(
                 "layer_norm parameter out of bounds".into(),
             ));
         }
-        Ok(Self::new(27, &[dim], &[eps])?
-            .read(0, x, bytes(&[dim, 4])?)
+        Ok(Self::new(27, &[dim, rows], &[eps])?
+            .read(0, x, bytes(&[rows, dim, 4])?)
             .read(1, w, bytes(&[dim, 4])?)
             .read(2, b, bytes(&[dim, 4])?)
-            .write(3, out, bytes(&[dim, 4])?))
+            .write(3, out, bytes(&[rows, dim, 4])?))
     }
 
     /// Fused single-token Gated DeltaProduct step (conv1d ring + SiLU + Householder delta rule +
@@ -880,6 +927,13 @@ impl<'b> BlockOp<'b> {
     /// Single-token flat sigmoid-bias radix top-k router (matches `f32` radix key with
     /// `NaN -> +inf`, lower-id tiebreak, and raw unbiased mass division; distinct from Nemotron
     /// 3.5's grouped routing and Flash-Next's multi-warp `router.cu` path).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "single-row wrapper kept for tests and legacy callers"
+        )
+    )]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn sigmoid_bias_route(
         experts: usize,
@@ -891,7 +945,37 @@ impl<'b> BlockOp<'b> {
         out_ids: DeviceRange<'b>,
         out_weights: DeviceRange<'b>,
     ) -> Result<Self, EngError> {
-        if !(1..=2048).contains(&experts)
+        Self::sigmoid_bias_route_rows(
+            1,
+            experts,
+            top_k,
+            bias_on_logits,
+            routed_scale,
+            logits,
+            bias,
+            out_ids,
+            out_weights,
+        )
+    }
+
+    /// Batched [`Self::sigmoid_bias_route`] across `rows` rows in one parallel `<<<rows, 128>>>` launch.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors SIGMOID_BIAS_ROUTE slots"
+    )]
+    pub(crate) fn sigmoid_bias_route_rows(
+        rows: usize,
+        experts: usize,
+        top_k: usize,
+        bias_on_logits: bool,
+        routed_scale: f32,
+        logits: DeviceRange<'b>,
+        bias: DeviceRange<'b>,
+        out_ids: DeviceRange<'b>,
+        out_weights: DeviceRange<'b>,
+    ) -> Result<Self, EngError> {
+        if !(1..=65535).contains(&rows)
+            || !(1..=2048).contains(&experts)
             || !(1..=64).contains(&top_k)
             || top_k > experts
             || !routed_scale.is_finite()
@@ -902,13 +986,13 @@ impl<'b> BlockOp<'b> {
         }
         Ok(Self::new(
             30,
-            &[experts, top_k, usize::from(bias_on_logits)],
+            &[experts, top_k, usize::from(bias_on_logits), rows],
             &[routed_scale],
         )?
-        .read(0, logits, bytes(&[experts, 4])?)
+        .read(0, logits, bytes(&[rows, experts, 4])?)
         .read(1, bias, bytes(&[experts, 4])?)
-        .write(2, out_ids, bytes(&[top_k, 4])?)
-        .write(3, out_weights, bytes(&[top_k, 4])?))
+        .write(2, out_ids, bytes(&[rows, top_k, 4])?)
+        .write(3, out_weights, bytes(&[rows, top_k, 4])?))
     }
 
     /// Weighted reduction `out[d] = sum_r weights[r] * rows[r * dim + d]`.
@@ -949,6 +1033,13 @@ impl<'b> BlockOp<'b> {
     }
 
     /// Exact `f64` RMSNorm (`out[d] = x[d] * w[d] / sqrt(mean(x^2) + eps)`).
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "single-row wrapper kept for tests and legacy callers"
+        )
+    )]
     pub(crate) fn rms_plain(
         dim: usize,
         eps: f32,
@@ -956,15 +1047,31 @@ impl<'b> BlockOp<'b> {
         w: DeviceRange<'b>,
         out: DeviceRange<'b>,
     ) -> Result<Self, EngError> {
-        if !(1..=65536).contains(&dim) || !eps.is_finite() || eps <= 0.0 {
+        Self::rms_plain_rows(1, dim, eps, x, w, out)
+    }
+
+    /// Batched [`Self::rms_plain`] across `rows` rows in one `grid = rows` launch.
+    pub(crate) fn rms_plain_rows(
+        rows: usize,
+        dim: usize,
+        eps: f32,
+        x: DeviceRange<'b>,
+        w: DeviceRange<'b>,
+        out: DeviceRange<'b>,
+    ) -> Result<Self, EngError> {
+        if !(1..=65535).contains(&rows)
+            || !(1..=65536).contains(&dim)
+            || !eps.is_finite()
+            || eps <= 0.0
+        {
             return Err(EngError::BadRequest(
                 "rms_plain parameter out of bounds".into(),
             ));
         }
-        Ok(Self::new(33, &[dim], &[eps])?
-            .read(0, x, bytes(&[dim, 4])?)
+        Ok(Self::new(33, &[dim, rows], &[eps])?
+            .read(0, x, bytes(&[rows, dim, 4])?)
             .read(1, w, bytes(&[dim, 4])?)
-            .write(2, out, bytes(&[dim, 4])?))
+            .write(2, out, bytes(&[rows, dim, 4])?))
     }
 }
 
