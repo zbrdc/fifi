@@ -137,7 +137,8 @@ fn greedy_device_pick_and_graph_replay_match_host_argmax() {
             host.resident_token
                 .as_ref()
                 .unwrap()
-                .replays
+                .graphs
+                .paired
                 .trunk
                 .recorded(),
             "logits path should replay captured CUDA graph"
@@ -158,7 +159,13 @@ fn greedy_device_pick_and_graph_replay_match_host_argmax() {
         tok_d = next_d;
     }
     assert!(
-        dev.resident_token.as_ref().unwrap().replays.tail.recorded(),
+        dev.resident_token
+            .as_ref()
+            .unwrap()
+            .graphs
+            .paired
+            .tail
+            .recorded(),
         "greedy path should replay captured CUDA graph"
     );
     // Changing pick vocabulary resets the recorded tail graph cleanly and matches host argmax.
@@ -226,7 +233,8 @@ fn compact_row_resident_matches_host_logits_and_replays_graph() {
         dev.resident_token
             .as_ref()
             .unwrap()
-            .replays
+            .graphs
+            .paired
             .trunk
             .recorded(),
         "compact_row should replay the captured CUDA graph"

@@ -39,7 +39,6 @@ use crate::family::step::progressive_kv::{self as prog_kv, StepProgressiveKvCoor
 #[cfg(test)]
 use crate::family::step::recipe::Forward;
 use crate::family::step::recipe::{Layer, Mixer};
-use crate::family::step::replay::Replay;
 use crate::family::step::rows::Map;
 use crate::family::step::spec_host::VerifySpecState;
 use crate::family::step::state::{AsyncStageOwner, State};

@@ -19,7 +19,6 @@ use crate::family::step::rows::StepIo;
 use crate::family::step::scratch::{Core, OnDevice, Widths};
 use crate::family::step::state::State;
 use crate::family::step::tail::Tail;
-use crate::family::step::walk;
 use crate::family::step::walk::Half;
 use crate::kernels::cuda::resident::depth_attention::{MixCall, MixShape};
 use crate::kernels::cuda::resident::step_params::{
