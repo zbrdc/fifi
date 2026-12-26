@@ -70,12 +70,86 @@ pub(crate) fn adaptive_pump_enabled() -> bool {
     crate::env_switch::rollback_default_on(KV_DISK_ADAPTIVE_PUMP_VAR)
 }
 
+struct BulkPumpCaps {
+    max_bytes: usize,
+    mem_short_cap: usize,
+    degraded_cap: usize,
+}
+
+fn align_down_bytes(bytes: usize, unit: usize) -> usize {
+    (bytes / unit) * unit
+}
+
+fn decode_pump_budget(
+    write_bps: f64,
+    contention: crate::family::mem::resource_cost::ContentionState,
+    memory_short: bool,
+) -> usize {
+    use crate::family::mem::resource_cost::ContentionState;
+
+    // Strictly cap active decode pumping at <= 4 MiB/token to avoid ITL stalls while
+    // guaranteeing >= 1 MiB/token forward persistence progress on sustained decode.
+    let target = if write_bps >= super::CONCURRENT_READ_RATE_FLOOR {
+        PUMP_EMIT_BYTES
+    } else if write_bps >= 125.0 * 1024.0 * 1024.0 {
+        2 << 20
+    } else {
+        PUMP_EMIT_MIN_BYTES
+    };
+    let scaled = match contention {
+        ContentionState::Idle if !memory_short => target,
+        ContentionState::Idle | ContentionState::Moderate => (target / 2).max(PUMP_EMIT_MIN_BYTES),
+        ContentionState::Contended | ContentionState::Degraded => PUMP_EMIT_MIN_BYTES,
+    };
+    scaled.clamp(PUMP_EMIT_MIN_BYTES, PUMP_EMIT_BYTES)
+}
+
+fn bulk_pump_budget(
+    write_bps: f64,
+    contention: crate::family::mem::resource_cost::ContentionState,
+    memory_short: bool,
+    caps: BulkPumpCaps,
+) -> usize {
+    use crate::family::mem::resource_cost::ContentionState;
+
+    let step = 4 << 20;
+    let target = if write_bps >= super::CONCURRENT_READ_RATE_FLOOR {
+        caps.max_bytes
+    } else if write_bps >= 125.0 * 1024.0 * 1024.0 {
+        32 << 20
+    } else if write_bps >= SLOW_DISK_PERIODIC_FLOOR_BPS {
+        16 << 20
+    } else {
+        8 << 20
+    };
+    let scaled = match contention {
+        ContentionState::Idle if !memory_short => target,
+        ContentionState::Idle => {
+            align_down_bytes(target / 2, step).clamp(PUMP_EMIT_BYTES, caps.mem_short_cap)
+        }
+        ContentionState::Moderate => {
+            let cap = if memory_short {
+                caps.mem_short_cap
+            } else {
+                32 << 20
+            };
+            align_down_bytes(target / 2, step).clamp(PUMP_EMIT_BYTES, cap)
+        }
+        ContentionState::Contended => {
+            align_down_bytes(target / 4, step).clamp(PUMP_EMIT_BYTES, 16 << 20)
+        }
+        ContentionState::Degraded if memory_short => PUMP_EMIT_BYTES,
+        ContentionState::Degraded => {
+            align_down_bytes(target / 4, step).clamp(PUMP_EMIT_BYTES, caps.degraded_cap)
+        }
+    };
+    scaled.clamp(PUMP_EMIT_BYTES, caps.max_bytes)
+}
+
 /// Computes the byte emission budget for one `DiskTier::pump` call in `phase`, paced by
 /// calibrated storage write throughput and dynamically reduced under storage contention or host
 /// memory pressure.
 pub(crate) fn adaptive_pump_budget(phase: PumpPhase, inputs: AdaptivePumpInputs) -> usize {
-    use crate::family::mem::resource_cost::ContentionState;
-
     if !inputs.adaptive_enabled {
         return PUMP_EMIT_BYTES;
     }
@@ -84,115 +158,34 @@ pub(crate) fn adaptive_pump_budget(phase: PumpPhase, inputs: AdaptivePumpInputs)
     } else {
         500.0 * 1024.0 * 1024.0
     };
-    let align_down = |bytes: usize, unit: usize| -> usize { (bytes / unit) * unit };
-    let fast_nvme = super::CONCURRENT_READ_RATE_FLOOR; // 250 MiB/s healthy NVMe floor
-    let med_nvme = 125.0 * 1024.0 * 1024.0;
-    let slow_nvme = SLOW_DISK_PERIODIC_FLOOR_BPS; // 50 MiB/s
     match phase {
-        PumpPhase::Decode => {
-            // Strictly cap active decode pumping at <= 4 MiB/token to avoid ITL stalls while
-            // guaranteeing >= 1 MiB/token forward persistence progress on sustained decode.
-            let target = if write_bps >= fast_nvme {
-                PUMP_EMIT_BYTES
-            } else if write_bps >= med_nvme {
-                2 << 20
-            } else {
-                PUMP_EMIT_MIN_BYTES
-            };
-            let scaled = match inputs.contention {
-                ContentionState::Idle => {
-                    if inputs.memory_short {
-                        (target / 2).max(PUMP_EMIT_MIN_BYTES)
-                    } else {
-                        target
-                    }
-                }
-                ContentionState::Moderate => (target / 2).max(PUMP_EMIT_MIN_BYTES),
-                ContentionState::Contended | ContentionState::Degraded => PUMP_EMIT_MIN_BYTES,
-            };
-            scaled.clamp(PUMP_EMIT_MIN_BYTES, PUMP_EMIT_BYTES)
-        }
-        PumpPhase::Prefill => {
-            // `DiskTier::pump` performs a non-blocking RAM copy + try_send into WRITER_QUEUE
-            // (~3 ms for 64 MiB), overlapping NVMe writes with multi-second prefill chunks.
-            // Healthy NVMe (>= 250 MiB/s) uses the full 64 MiB upper bound; slower drives,
-            // concurrent reads, degradation, and host memory pressure step down dynamically.
-            let step = 4 << 20;
-            let target = if write_bps >= fast_nvme {
-                PUMP_PREFILL_BYTES
-            } else if write_bps >= med_nvme {
-                32 << 20
-            } else if write_bps >= slow_nvme {
-                16 << 20
-            } else {
-                8 << 20
-            };
-            let scaled = match inputs.contention {
-                ContentionState::Idle => {
-                    if inputs.memory_short {
-                        align_down(target / 2, step).clamp(PUMP_EMIT_BYTES, 16 << 20)
-                    } else {
-                        target
-                    }
-                }
-                ContentionState::Moderate => {
-                    let cap = if inputs.memory_short {
-                        16 << 20
-                    } else {
-                        32 << 20
-                    };
-                    align_down(target / 2, step).clamp(PUMP_EMIT_BYTES, cap)
-                }
-                ContentionState::Contended => {
-                    align_down(target / 4, step).clamp(PUMP_EMIT_BYTES, 16 << 20)
-                }
-                ContentionState::Degraded => {
-                    if inputs.memory_short {
-                        PUMP_EMIT_BYTES
-                    } else {
-                        align_down(target / 4, step).clamp(PUMP_EMIT_BYTES, 8 << 20)
-                    }
-                }
-            };
-            scaled.clamp(PUMP_EMIT_BYTES, PUMP_PREFILL_BYTES)
-        }
-        PumpPhase::Idle => {
-            // Drain pending backlog rapidly during idle polls (up to 64 MiB on healthy NVMe),
-            // yielding dynamically to concurrent async reads, degradation, or memory pressure.
-            let step = 4 << 20;
-            let target = if write_bps >= fast_nvme {
-                PUMP_IDLE_BYTES
-            } else if write_bps >= med_nvme {
-                32 << 20
-            } else if write_bps >= slow_nvme {
-                16 << 20
-            } else {
-                8 << 20
-            };
-            let scaled = match inputs.contention {
-                ContentionState::Idle => {
-                    if inputs.memory_short {
-                        align_down(target / 2, step).clamp(PUMP_EMIT_BYTES, 32 << 20)
-                    } else {
-                        target
-                    }
-                }
-                ContentionState::Moderate => {
-                    align_down(target / 2, step).clamp(PUMP_EMIT_BYTES, 32 << 20)
-                }
-                ContentionState::Contended => {
-                    align_down(target / 4, step).clamp(PUMP_EMIT_BYTES, 16 << 20)
-                }
-                ContentionState::Degraded => {
-                    if inputs.memory_short {
-                        PUMP_EMIT_BYTES
-                    } else {
-                        align_down(target / 4, step).clamp(PUMP_EMIT_BYTES, 16 << 20)
-                    }
-                }
-            };
-            scaled.clamp(PUMP_EMIT_BYTES, PUMP_IDLE_BYTES)
-        }
+        PumpPhase::Decode => decode_pump_budget(write_bps, inputs.contention, inputs.memory_short),
+        // `DiskTier::pump` performs a non-blocking RAM copy + try_send into WRITER_QUEUE
+        // (~3 ms for 64 MiB), overlapping NVMe writes with multi-second prefill chunks.
+        // Healthy NVMe (>= 250 MiB/s) uses the full 64 MiB upper bound; slower drives,
+        // concurrent reads, degradation, and host memory pressure step down dynamically.
+        PumpPhase::Prefill => bulk_pump_budget(
+            write_bps,
+            inputs.contention,
+            inputs.memory_short,
+            BulkPumpCaps {
+                max_bytes: PUMP_PREFILL_BYTES,
+                mem_short_cap: 16 << 20,
+                degraded_cap: 8 << 20,
+            },
+        ),
+        // Drain pending backlog rapidly during idle polls (up to 64 MiB on healthy NVMe),
+        // yielding dynamically to concurrent async reads, degradation, or memory pressure.
+        PumpPhase::Idle => bulk_pump_budget(
+            write_bps,
+            inputs.contention,
+            inputs.memory_short,
+            BulkPumpCaps {
+                max_bytes: PUMP_IDLE_BYTES,
+                mem_short_cap: 32 << 20,
+                degraded_cap: 16 << 20,
+            },
+        ),
     }
 }
 /// Saves that may wait behind the copy in progress. Each holds its pinned slot.
