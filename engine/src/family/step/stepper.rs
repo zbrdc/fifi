@@ -5162,7 +5162,10 @@ mod compact_device_tests {
             }
         }
 
-        let mut s = Sampler::new(SamplingParams::new(0.8, 1.0, 4).unwrap(), 7);
+        let mut s = Sampler::new(
+            crate::family::sampler::SamplingParams::new(0.8, 1.0, 4).unwrap(),
+            7,
+        );
         let mut hit = DeviceStepper::over(CustomDevice {
             reply: Ok(Some(2)),
             logits_calls: 0,
