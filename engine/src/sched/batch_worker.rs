@@ -1531,7 +1531,33 @@ fn work_loop<E: ExecutorOps>(
             //   3. A capacity-deferred waiting job.
             //   4. A fresh incoming job from `jobs`.
             let defer_decode_for_score = !score_waiting.is_empty() && !allow_decode_turn;
-            let (
+            let mut admit_queues = AdmissionQueues {
+                promoted_ready: &mut promoted_ready,
+                coalesce_ready: &mut coalesce_ready,
+                waiting: &mut waiting,
+                slots: &slots,
+                disk_promoting: &disk_promoting,
+                disk_wait_queue: &disk_wait_queue,
+                coalesce_waiting: &coalesce_waiting,
+                score_waiting: &score_waiting,
+                h2d_restoring: &h2d_restoring,
+                active_total,
+                defer_decode_for_score,
+                capacity_dirty: &mut capacity_dirty,
+            };
+            let dequeued = match select_next_admission_item(
+                executor,
+                &mut pool,
+                jobs,
+                &mut admit_queues,
+                shared,
+            ) {
+                DequeueOutcome::Item(item) => item,
+                DequeueOutcome::Break => break,
+                DequeueOutcome::Continue => continue,
+                DequeueOutcome::Shutdown => return,
+            };
+            let DequeuedJob {
                 mut job,
                 mut ticket,
                 mut reserve,
@@ -1540,121 +1566,7 @@ fn work_loop<E: ExecutorOps>(
                 was_waiting,
                 from_coalesce,
                 coalesce_fallback,
-            ) = if !defer_decode_for_score && h2d_restoring.is_none() && !promoted_ready.is_empty()
-            {
-                let dp = promoted_ready.pop_front().expect("non-empty");
-                (
-                    dp.job, dp.ticket, dp.reserve, false, true, false, false, false,
-                )
-            } else if !defer_decode_for_score && !coalesce_ready.is_empty() {
-                let ready = coalesce_ready.pop_front().expect("non-empty");
-                (
-                    ready.job,
-                    ready.ticket,
-                    ready.reserve,
-                    false,
-                    false,
-                    false,
-                    true,
-                    ready.was_fallback,
-                )
-            } else if !defer_decode_for_score && !waiting.is_empty() {
-                let mut held = waiting.pop_front().expect("non-empty");
-                if active_total < held.live
-                    || (Instant::now() >= held.retry_at
-                        && (!pool.free.is_empty() || executor.can_admit_session()))
-                {
-                    (
-                        held.job,
-                        held.ticket,
-                        held.reserve,
-                        false,
-                        false,
-                        true,
-                        false,
-                        false,
-                    )
-                } else {
-                    if Instant::now() >= held.retry_at {
-                        held.retry_at = Instant::now() + WAIT_RETRY;
-                    }
-                    waiting.push_front(held);
-                    break;
-                }
-            } else {
-                let has_async_pending = !disk_promoting.is_empty()
-                    || !disk_wait_queue.is_empty()
-                    || !promoted_ready.is_empty()
-                    || !coalesce_waiting.is_empty()
-                    || !coalesce_ready.is_empty()
-                    || !score_waiting.is_empty()
-                    || h2d_restoring.is_some();
-                let message = if slots.is_empty() && has_async_pending {
-                    match jobs.recv_timeout(ASYNC_RESTORE_IDLE_POLL) {
-                        Ok(message) => Some(message),
-                        Err(RecvTimeoutError::Timeout) => break,
-                        Err(RecvTimeoutError::Disconnected) => None,
-                    }
-                } else if slots.is_empty() {
-                    shared.set_state(EngineState::Ready);
-                    // An executor with background work (a disk write-behind) wakes between
-                    // jobs to advance it, as in the single-session worker.
-                    let background = executor.background_pending();
-                    let base_wait = match (pool.idle_trim, background) {
-                        (Some(trim), true) => Some(trim.min(super::BACKGROUND_POLL)),
-                        (Some(trim), false) => Some(trim),
-                        (None, true) => Some(super::BACKGROUND_POLL),
-                        (None, false) => None,
-                    };
-                    let wait = match (base_wait, executor.next_background_wait()) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
-                    };
-                    match wait {
-                        Some(wait) => match jobs.recv_timeout(wait) {
-                            Ok(message) => Some(message),
-                            Err(RecvTimeoutError::Timeout) => {
-                                if background || executor.background_pending() {
-                                    executor.background_step();
-                                    capacity_dirty = true;
-                                    shared.update_moe_heat(executor.moe_heat_report());
-                                    shared.update_moe_evict(executor.moe_evict_report());
-                                    if !executor.background_pending() {
-                                        sync_prefix_catalog(shared, executor);
-                                    }
-                                }
-                                pool.trim(Instant::now(), 1);
-                                continue;
-                            }
-                            Err(RecvTimeoutError::Disconnected) => None,
-                        },
-                        None => jobs.recv().ok(),
-                    }
-                } else {
-                    jobs.try_recv().ok()
-                };
-                let Some(message) = message else {
-                    if slots.is_empty() && !has_async_pending {
-                        if let Some(line) = shared.slo.prefix_calibration_line() {
-                            eprintln!("{line}");
-                        }
-                        shared.set_state(EngineState::Stopped);
-                        return;
-                    }
-                    break;
-                };
-                let (job, ticket, reserve) = match message {
-                    Message::Job(job, ticket, reserve) => (job, ticket, reserve),
-                    Message::ReconcileSlo => break,
-                    Message::Stop => {
-                        shared.stop.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                };
-                (job, ticket, reserve, true, false, false, false, false)
-            };
+            } = dequeued;
             if shared.stop.load(Ordering::SeqCst) || job.generation.cancel.load(Ordering::SeqCst) {
                 if !fresh {
                     unregister(shared, &job);
@@ -1667,121 +1579,40 @@ fn work_loop<E: ExecutorOps>(
             // A score takes no decode slot. It runs immediately on an idle pool or waits for
             // the live slots to drain; a refusal is still made before any session is touched.
             if let Some(score) = job.score.take() {
-                if !executor.supports_score() {
-                    let error = EngError::BadRequest(
-                        "score: this pooled executor does not support token scoring".to_string(),
-                    );
-                    if !fresh {
-                        unregister(shared, &job);
-                    }
-                    shared.admission.record_rejected();
-                    let _ = score.reply.send(Err(error.clone()));
-                    send_terminal(&job.events, JobEvent::Error(error));
-                    drop(ticket);
-                    drop(reserve);
-                    continue;
-                }
-                if fresh {
-                    register(shared, &job);
-                }
-                if slots.is_empty() && h2d_restoring.is_none() && score_waiting.is_empty() {
-                    let state = dispatch_pooled_score(executor, &mut pool, job, score, shared);
-                    drop(ticket);
-                    drop(reserve);
-                    if matches!(state, EngineState::NativeFailed) {
-                        shared.set_state(EngineState::NativeFailed);
-                        for (wjob, wticket, wreserve) in score_waiting.drain(..) {
-                            unregister(shared, &wjob);
-                            cancel_unstarted(wjob);
-                            drop(wticket);
-                            drop(wreserve);
-                        }
-                        drain(jobs, reject);
-                        return;
-                    }
-                } else {
-                    job.score = Some(score);
-                    score_waiting.push_back((job, ticket, reserve));
+                let mut score_ctx = ScoreDispatchContext {
+                    slots_empty: slots.is_empty(),
+                    h2d_active: h2d_restoring.is_some(),
+                    fresh,
+                    score_waiting: &mut score_waiting,
+                    jobs,
+                    shared,
+                };
+                if !handle_dequeued_score_job(
+                    executor,
+                    &mut pool,
+                    (job, ticket, reserve),
+                    score,
+                    &mut score_ctx,
+                ) {
+                    return;
                 }
                 continue;
             }
-            // A constraint this executor does not enforce is refused before the job takes a slot:
-            // the alternative is a reply that silently ignores the client's `response_format`.
-            if job.generation.sampler.is_constrained() && !executor.enforces_output_constraints() {
-                if !fresh {
-                    unregister(shared, &job);
-                }
-                send_terminal(
-                    &job.events,
-                    JobEvent::Error(EngError::BadRequest(
-                        crate::sched::worker::UNENFORCED_CONSTRAINT.to_owned(),
-                    )),
-                );
-                drop(ticket);
-                drop(reserve);
-                continue;
-            }
-            // Bind dequeued job to the worker's live reservation set (upgrading
-            // any retained queued entry or refreshing stale pre-reload reserves).
-            shared.slo.bind_dequeued_reserve(
-                &mut reserve,
-                job.prompt.len(),
-                job.generation.remaining_tokens(),
-            );
-            let prompt_for_prefix = job.prefix_boundary.map(|_| job.prompt.as_slice());
-            if let Some(reject) = shared.slo.check_queue_deadline_for_prompt(
-                job.arrived_at,
-                prompt_for_prefix,
-                job.prompt.len(),
-                reserve.job_id(),
+            let screen_ctx = ScreenContext {
                 fresh,
-            ) {
-                if !fresh {
-                    unregister(shared, &job);
-                }
-                shared.admission.record_rejected();
-                {
-                    let _guard = job.span.enter();
-                    tracing::warn!(
-                        target: crate::sched::worker::JOB_TARGET,
-                        retry_after_secs = reject.retry_after_secs(),
-                        "job shed"
-                    );
-                }
-                send_terminal(
-                    &job.events,
-                    JobEvent::Overloaded {
-                        message: reject.message(),
-                        retry_after_secs: reject.retry_after_secs(),
-                    },
-                );
-                drop(ticket);
-                drop(reserve);
+                active_total,
+                score_waiting: &score_waiting,
+                waiting: &mut waiting,
+                allow_decode_turn,
+                shared,
+            };
+            let Some((j, t, r)) = screen_dequeued_job(executor, (job, ticket, reserve), screen_ctx)
+            else {
                 continue;
-            }
-            // Every job the worker takes past the queue deadline reports one start, so a
-            // job's span reads queued, started, then its outcome. `JobEvent::Started` stays
-            // where it is: only the job that wakes the engine gets that stream event.
-            {
-                let _guard = job.span.enter();
-                tracing::info!(target: crate::sched::worker::JOB_TARGET, "job started");
-            }
-            if fresh {
-                shared.set_state(EngineState::Busy);
-                send_data(&job.events, JobEvent::Started);
-                register(shared, &job);
-            }
-            if !score_waiting.is_empty() && !allow_decode_turn {
-                shared.admission.record_deferred();
-                waiting.push_back(Waiting {
-                    job,
-                    ticket,
-                    reserve,
-                    live: active_total.max(1),
-                    retry_at: Instant::now(),
-                });
-                continue;
-            }
+            };
+            job = j;
+            ticket = t;
+            reserve = r;
             allow_decode_turn = false;
             let coalesce_cfg = shared.coalesce_config();
             if coalesce_cfg.enabled
@@ -2012,113 +1843,29 @@ fn work_loop<E: ExecutorOps>(
                 },
             )
         };
-        let mut cold = 0;
         if prompt_slots > 0 && !fifo_cold {
             turn = turn.wrapping_add(1);
         }
-        let mut index = 0;
-        while index < slots.len() && !save_consumed_tick {
-            if !slots[index].ready {
-                // A shutdown is seen between pieces; a cancelled slot is seen before its own.
-                if shared.stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                let pieces = grants[cold];
-                cold += 1;
-                if remove_cancelled(executor, &mut slots, index, shared, &mut pool) {
-                    continue;
-                }
-                if pieces == 0 {
-                    index += 1;
-                    continue;
-                }
-                let cursor = slots[index].cursor;
-                let leader_id = slots[index].slot_id;
-                let coalesce_min_waiter = coalesce_waiting
-                    .iter()
-                    .filter(|w| w.leader_id == leader_id)
-                    .map(|w| w.shared_len)
-                    .min();
-                let called = Instant::now();
-                let result = prefill_pieces(
-                    executor,
-                    &mut slots[index],
-                    active_chunk,
-                    pieces,
-                    shared,
-                    defer_save,
-                    coalesce_min_waiter,
-                );
-                tick.executor_call(called);
-                if let Ok((pf_elapsed, saves)) = &result {
-                    let fed = slots[index].cursor.saturating_sub(cursor);
-                    TickCounters::add(&shared.ticks.prefill_rows, fed as u64);
-                    slots[index].reserve.consume_prefill(fed);
-                    async_prefill_tokens = async_prefill_tokens.saturating_add(fed);
-                    async_prefill_wall += *pf_elapsed;
-                    for &(saved_at, saved_ok) in saves {
-                        wake_coalesce_waiters(
-                            leader_id,
-                            saved_at,
-                            saved_ok,
-                            &mut coalesce_waiting,
-                            &mut coalesce_ready,
-                            &shared.ticks,
-                        );
-                    }
-                }
-                // A denied call can already have fed rows. Charge its grant and retry
-                // on a later tick. Successful short pieces return unused rows immediately.
-                prompt_rows = prompt_rows.saturating_sub(if result.is_ok() {
-                    slots[index].cursor - cursor
-                } else {
-                    pieces * piece
-                });
-                if let Err(error) = result {
-                    if matches!(error, EngError::Backend { .. }) {
-                        native_failed(shared, jobs, &error);
-                        return;
-                    }
-                    if let EngError::MemoryPlan(_) = error {
-                        match handle_prefill_memory_plan(
-                            executor,
-                            &mut pool,
-                            &mut slots,
-                            index,
-                            error,
-                            prefill_chunk,
-                            shared,
-                        ) {
-                            PrefillRetryOutcome::Restarted => {
-                                // Restarted cleanly: the next tick runs its first prefill piece, so
-                                // the loop's one-piece-per-slot-per-tick rule keeps holding.
-                                async_prefill_tokens = 0;
-                                async_prefill_wall = Duration::ZERO;
-                            }
-                            PrefillRetryOutcome::Removed => continue,
-                            PrefillRetryOutcome::NativeFailed(native) => {
-                                native_failed(shared, jobs, &native);
-                                return;
-                            }
-                        }
-                    } else {
-                        fail_and_park_slot(
-                            executor,
-                            &mut pool,
-                            &mut slots,
-                            index,
-                            SlotError {
-                                error,
-                                stage: "prefill",
-                                classify: false,
-                            },
-                            shared,
-                        );
-                        continue;
-                    }
-                }
+        if !save_consumed_tick {
+            let mut pf_ctx = PrefillPassContext {
+                grants: &grants,
+                active_chunk,
+                piece,
+                prefill_chunk,
+                defer_save,
+                prompt_rows: &mut prompt_rows,
+                async_prefill_tokens: &mut async_prefill_tokens,
+                async_prefill_wall: &mut async_prefill_wall,
+                coalesce_waiting: &mut coalesce_waiting,
+                coalesce_ready: &mut coalesce_ready,
+                shared,
+            };
+            if let Err(error) =
+                run_prefill_pass(executor, &mut pool, &mut slots, &mut pf_ctx, &mut tick)
+            {
+                native_failed(shared, jobs, &error);
+                return;
             }
-            index += 1;
         }
         if shared.stop.load(Ordering::SeqCst) {
             break;
@@ -2134,119 +1881,15 @@ fn work_loop<E: ExecutorOps>(
                 prompt_rows -= 1;
             }
         }
-        let count = slots.iter().filter(|slot| slot.ready).count();
-        TickCounters::add(&shared.ticks.ticks, 1);
-        if count == 0 {
-            continue;
-        }
-        TickCounters::add(&shared.ticks.windows, 1);
-        TickCounters::add(&shared.ticks.decode_rows, count as u64);
-        shared
-            .ticks
-            .max_window
-            .fetch_max(count as u64, Ordering::Relaxed);
-        let called = Instant::now();
-        let entered = crate::family::mem::alloc_sampler::phase("decode");
-        let batches = {
-            let (mut sessions, mut generations): (Vec<_>, Vec<_>) = slots
-                .iter_mut()
-                .filter(|slot| slot.ready)
-                .map(|slot| (&mut slot.session, &mut slot.job.generation))
-                .unzip();
-            executor.decode_window(&mut sessions, &mut generations)
-        };
-        let dec_elapsed = called.elapsed();
-        let stepped = batches
-            .as_ref()
-            .is_ok_and(|rows| rows.iter().any(Result::is_ok));
-        if entered && stepped {
-            crate::family::mem::alloc_sampler::sample("decode_steady");
-        }
-        tick.executor_call(called);
-        let dormant_snapshot = if batches.is_ok() {
-            if async_prefill_tokens > 0 {
-                shared.slo.record_mixed_tick(
-                    async_prefill_tokens,
-                    async_prefill_wall,
-                    count,
-                    dec_elapsed,
-                );
-                async_prefill_tokens = 0;
-                async_prefill_wall = Duration::ZERO;
-            } else {
-                shared.slo.record_decode_window(count, dec_elapsed);
-            }
-            let snap = executor.dormant_report();
-            shared.update_dormant(snap);
-            shared.update_moe_heat(executor.moe_heat_report());
-            shared.update_moe_evict(executor.moe_evict_report());
-            snap
-        } else {
-            None
-        };
-        let batches = match batches {
-            Ok(batches) if batches.len() == count => batches,
-            Ok(_) => {
-                native_failed(
-                    shared,
-                    jobs,
-                    &engine_error("decode window result count mismatch"),
-                );
-                return;
-            }
-            Err(error) => {
-                if matches!(error, EngError::Backend { .. }) {
-                    native_failed(shared, jobs, &error);
-                    return;
-                }
-                async_prefill_tokens = 0;
-                async_prefill_wall = Duration::ZERO;
-                window_failed(&mut slots, shared, &error);
-                continue;
-            }
-        };
-        // Even a row-scoped native failure poisons the window before any token is published.
-        if let Some(error) = batches
-            .iter()
-            .filter_map(|row| row.as_ref().err())
-            .find(|error| matches!(error, EngError::Backend { .. }))
-        {
-            native_failed(shared, jobs, error);
-            return;
-        }
-        // A row whose growth was denied while another row of the window advanced waits: the
-        // memory may come back when a stream finishes. A row denied with no row advancing is
-        // refused, because nothing live can free memory for it.
-        let any_advanced = batches.iter().any(|row| row.is_ok());
-        let emitted = extract_refused_decode_slots(
+        if let Err(error) = run_decode_window_phase(
             executor,
             &mut pool,
             &mut slots,
-            batches,
-            any_advanced,
+            &mut async_prefill_tokens,
+            &mut async_prefill_wall,
+            &mut tick,
             shared,
-        );
-        if !emitted {
-            continue;
-        }
-        // Complete deferred work once per emitted window, before dropping finished rows.
-        let called = Instant::now();
-        let emitted_result = executor.after_emit();
-        tick.executor_call(called);
-        if let Err(error) = emitted_result {
-            if matches!(error, EngError::Backend { .. }) {
-                native_failed(shared, jobs, &error);
-                return;
-            }
-            window_failed(&mut slots, shared, &error);
-            continue;
-        }
-        let done: Vec<Slot<E::Session>> = slots
-            .extract_if(.., |slot| slot.slow || slot.finished)
-            .collect();
-        if let Err(error) =
-            retire_finished_slots(executor, &mut pool, done, dormant_snapshot, shared)
-        {
+        ) {
             native_failed(shared, jobs, &error);
             return;
         }
@@ -3302,6 +2945,594 @@ fn handle_prefill_memory_plan<E: ExecutorOps>(
             PrefillRetryOutcome::Removed
         }
     }
+}
+
+struct DequeuedJob {
+    job: Job,
+    ticket: QueueTicket,
+    reserve: crate::sched::slo::PrefillReserve,
+    fresh: bool,
+    already_promoted: bool,
+    was_waiting: bool,
+    from_coalesce: bool,
+    coalesce_fallback: bool,
+}
+
+enum DequeueOutcome {
+    Item(DequeuedJob),
+    Break,
+    Continue,
+    Shutdown,
+}
+
+struct AdmissionQueues<'a, S> {
+    promoted_ready: &'a mut VecDeque<DiskPromoting>,
+    coalesce_ready: &'a mut VecDeque<CoalesceReady>,
+    waiting: &'a mut VecDeque<Waiting>,
+    slots: &'a [Slot<S>],
+    disk_promoting: &'a [DiskPromoting],
+    disk_wait_queue: &'a VecDeque<DiskPromoting>,
+    coalesce_waiting: &'a [CoalesceWaiting],
+    score_waiting: &'a VecDeque<ScoreWaiter>,
+    h2d_restoring: &'a Option<H2dRestoring<S>>,
+    active_total: usize,
+    defer_decode_for_score: bool,
+    capacity_dirty: &'a mut bool,
+}
+
+fn select_next_admission_item<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    jobs: &Receiver<Message>,
+    queues: &mut AdmissionQueues<'_, E::Session>,
+    shared: &Shared,
+) -> DequeueOutcome {
+    if !queues.defer_decode_for_score
+        && queues.h2d_restoring.is_none()
+        && !queues.promoted_ready.is_empty()
+    {
+        let dp = queues.promoted_ready.pop_front().expect("non-empty");
+        return DequeueOutcome::Item(DequeuedJob {
+            job: dp.job,
+            ticket: dp.ticket,
+            reserve: dp.reserve,
+            fresh: false,
+            already_promoted: true,
+            was_waiting: false,
+            from_coalesce: false,
+            coalesce_fallback: false,
+        });
+    }
+    if !queues.defer_decode_for_score && !queues.coalesce_ready.is_empty() {
+        let ready = queues.coalesce_ready.pop_front().expect("non-empty");
+        return DequeueOutcome::Item(DequeuedJob {
+            job: ready.job,
+            ticket: ready.ticket,
+            reserve: ready.reserve,
+            fresh: false,
+            already_promoted: false,
+            was_waiting: false,
+            from_coalesce: true,
+            coalesce_fallback: ready.was_fallback,
+        });
+    }
+    if !queues.defer_decode_for_score && !queues.waiting.is_empty() {
+        let mut held = queues.waiting.pop_front().expect("non-empty");
+        if queues.active_total < held.live
+            || (Instant::now() >= held.retry_at
+                && (!pool.free.is_empty() || executor.can_admit_session()))
+        {
+            return DequeueOutcome::Item(DequeuedJob {
+                job: held.job,
+                ticket: held.ticket,
+                reserve: held.reserve,
+                fresh: false,
+                already_promoted: false,
+                was_waiting: true,
+                from_coalesce: false,
+                coalesce_fallback: false,
+            });
+        }
+        if Instant::now() >= held.retry_at {
+            held.retry_at = Instant::now() + WAIT_RETRY;
+        }
+        queues.waiting.push_front(held);
+        return DequeueOutcome::Break;
+    }
+    poll_idle_or_next_message(executor, pool, jobs, queues, shared)
+}
+
+fn has_async_work<S>(queues: &AdmissionQueues<'_, S>) -> bool {
+    !queues.disk_promoting.is_empty()
+        || !queues.disk_wait_queue.is_empty()
+        || !queues.promoted_ready.is_empty()
+        || !queues.coalesce_waiting.is_empty()
+        || !queues.coalesce_ready.is_empty()
+        || !queues.score_waiting.is_empty()
+        || queues.h2d_restoring.is_some()
+}
+
+fn idle_poll_timeout<E: ExecutorOps>(
+    executor: &E,
+    idle_trim: Option<Duration>,
+) -> Option<Duration> {
+    let background = executor.background_pending();
+    let base_wait = match (idle_trim, background) {
+        (Some(trim), true) => Some(trim.min(super::BACKGROUND_POLL)),
+        (Some(trim), false) => Some(trim),
+        (None, true) => Some(super::BACKGROUND_POLL),
+        (None, false) => None,
+    };
+    match (base_wait, executor.next_background_wait()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+enum IdleRecv {
+    Message(Option<Message>),
+    Continue,
+}
+
+fn wait_for_idle_message<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    jobs: &Receiver<Message>,
+    capacity_dirty: &mut bool,
+    shared: &Shared,
+) -> IdleRecv {
+    shared.set_state(EngineState::Ready);
+    let background = executor.background_pending();
+    let Some(wait) = idle_poll_timeout(executor, pool.idle_trim) else {
+        return IdleRecv::Message(jobs.recv().ok());
+    };
+    match jobs.recv_timeout(wait) {
+        Ok(message) => IdleRecv::Message(Some(message)),
+        Err(RecvTimeoutError::Timeout) => {
+            if background || executor.background_pending() {
+                executor.background_step();
+                *capacity_dirty = true;
+                shared.update_moe_heat(executor.moe_heat_report());
+                shared.update_moe_evict(executor.moe_evict_report());
+                if !executor.background_pending() {
+                    sync_prefix_catalog(shared, executor);
+                }
+            }
+            pool.trim(Instant::now(), 1);
+            IdleRecv::Continue
+        }
+        Err(RecvTimeoutError::Disconnected) => IdleRecv::Message(None),
+    }
+}
+
+fn poll_idle_or_next_message<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    jobs: &Receiver<Message>,
+    queues: &mut AdmissionQueues<'_, E::Session>,
+    shared: &Shared,
+) -> DequeueOutcome {
+    let has_async_pending = has_async_work(queues);
+    let message = if queues.slots.is_empty() && has_async_pending {
+        match jobs.recv_timeout(ASYNC_RESTORE_IDLE_POLL) {
+            Ok(message) => Some(message),
+            Err(RecvTimeoutError::Timeout) => return DequeueOutcome::Break,
+            Err(RecvTimeoutError::Disconnected) => None,
+        }
+    } else if queues.slots.is_empty() {
+        match wait_for_idle_message(executor, pool, jobs, queues.capacity_dirty, shared) {
+            IdleRecv::Message(message) => message,
+            IdleRecv::Continue => return DequeueOutcome::Continue,
+        }
+    } else {
+        jobs.try_recv().ok()
+    };
+    let Some(message) = message else {
+        if queues.slots.is_empty() && !has_async_pending {
+            if let Some(line) = shared.slo.prefix_calibration_line() {
+                eprintln!("{line}");
+            }
+            shared.set_state(EngineState::Stopped);
+            return DequeueOutcome::Shutdown;
+        }
+        return DequeueOutcome::Break;
+    };
+    let (job, ticket, reserve) = match message {
+        Message::Job(job, ticket, reserve) => (job, ticket, reserve),
+        Message::ReconcileSlo => return DequeueOutcome::Break,
+        Message::Stop => {
+            shared.stop.store(true, Ordering::SeqCst);
+            return DequeueOutcome::Break;
+        }
+    };
+    DequeueOutcome::Item(DequeuedJob {
+        job,
+        ticket,
+        reserve,
+        fresh: true,
+        already_promoted: false,
+        was_waiting: false,
+        from_coalesce: false,
+        coalesce_fallback: false,
+    })
+}
+
+struct ScoreDispatchContext<'a> {
+    slots_empty: bool,
+    h2d_active: bool,
+    fresh: bool,
+    score_waiting: &'a mut VecDeque<ScoreWaiter>,
+    jobs: &'a Receiver<Message>,
+    shared: &'a Shared,
+}
+
+// Returns `false` after draining and shutting down on `EngineState::NativeFailed`.
+fn handle_dequeued_score_job<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    incoming: ScoreWaiter,
+    score: ScoreJob,
+    ctx: &mut ScoreDispatchContext<'_>,
+) -> bool {
+    let (mut job, ticket, reserve) = incoming;
+    if !executor.supports_score() {
+        let error = EngError::BadRequest(
+            "score: this pooled executor does not support token scoring".to_string(),
+        );
+        if !ctx.fresh {
+            unregister(ctx.shared, &job);
+        }
+        ctx.shared.admission.record_rejected();
+        let _ = score.reply.send(Err(error.clone()));
+        send_terminal(&job.events, JobEvent::Error(error));
+        drop(ticket);
+        drop(reserve);
+        return true;
+    }
+    if ctx.fresh {
+        register(ctx.shared, &job);
+    }
+    if ctx.slots_empty && !ctx.h2d_active && ctx.score_waiting.is_empty() {
+        let state = dispatch_pooled_score(executor, pool, job, score, ctx.shared);
+        drop(ticket);
+        drop(reserve);
+        if matches!(state, EngineState::NativeFailed) {
+            ctx.shared.set_state(EngineState::NativeFailed);
+            for (wjob, wticket, wreserve) in ctx.score_waiting.drain(..) {
+                unregister(ctx.shared, &wjob);
+                cancel_unstarted(wjob);
+                drop(wticket);
+                drop(wreserve);
+            }
+            drain(ctx.jobs, reject);
+            return false;
+        }
+    } else {
+        job.score = Some(score);
+        ctx.score_waiting.push_back((job, ticket, reserve));
+    }
+    true
+}
+
+struct ScreenContext<'a> {
+    fresh: bool,
+    active_total: usize,
+    score_waiting: &'a VecDeque<ScoreWaiter>,
+    waiting: &'a mut VecDeque<Waiting>,
+    allow_decode_turn: bool,
+    shared: &'a Shared,
+}
+
+fn screen_dequeued_job<E: ExecutorOps>(
+    executor: &E,
+    incoming: ScoreWaiter,
+    ctx: ScreenContext<'_>,
+) -> Option<ScoreWaiter> {
+    let ScreenContext {
+        fresh,
+        active_total,
+        score_waiting,
+        waiting,
+        allow_decode_turn,
+        shared,
+    } = ctx;
+    let (job, ticket, mut reserve) = incoming;
+    // A constraint this executor does not enforce is refused before the job takes a slot:
+    // the alternative is a reply that silently ignores the client's `response_format`.
+    if job.generation.sampler.is_constrained() && !executor.enforces_output_constraints() {
+        if !fresh {
+            unregister(shared, &job);
+        }
+        send_terminal(
+            &job.events,
+            JobEvent::Error(EngError::BadRequest(
+                crate::sched::worker::UNENFORCED_CONSTRAINT.to_owned(),
+            )),
+        );
+        drop(ticket);
+        drop(reserve);
+        return None;
+    }
+    shared.slo.bind_dequeued_reserve(
+        &mut reserve,
+        job.prompt.len(),
+        job.generation.remaining_tokens(),
+    );
+    let prompt_for_prefix = job.prefix_boundary.map(|_| job.prompt.as_slice());
+    if let Some(reject) = shared.slo.check_queue_deadline_for_prompt(
+        job.arrived_at,
+        prompt_for_prefix,
+        job.prompt.len(),
+        reserve.job_id(),
+        fresh,
+    ) {
+        if !fresh {
+            unregister(shared, &job);
+        }
+        shared.admission.record_rejected();
+        {
+            let _guard = job.span.enter();
+            tracing::warn!(
+                target: crate::sched::worker::JOB_TARGET,
+                retry_after_secs = reject.retry_after_secs(),
+                "job shed"
+            );
+        }
+        send_terminal(
+            &job.events,
+            JobEvent::Overloaded {
+                message: reject.message(),
+                retry_after_secs: reject.retry_after_secs(),
+            },
+        );
+        drop(ticket);
+        drop(reserve);
+        return None;
+    }
+    {
+        let _guard = job.span.enter();
+        tracing::info!(target: crate::sched::worker::JOB_TARGET, "job started");
+    }
+    if fresh {
+        shared.set_state(EngineState::Busy);
+        send_data(&job.events, JobEvent::Started);
+        register(shared, &job);
+    }
+    if !score_waiting.is_empty() && !allow_decode_turn {
+        shared.admission.record_deferred();
+        waiting.push_back(Waiting {
+            job,
+            ticket,
+            reserve,
+            live: active_total.max(1),
+            retry_at: Instant::now(),
+        });
+        return None;
+    }
+    Some((job, ticket, reserve))
+}
+
+struct PrefillPassContext<'a> {
+    grants: &'a [usize],
+    active_chunk: usize,
+    piece: usize,
+    prefill_chunk: usize,
+    defer_save: bool,
+    prompt_rows: &'a mut usize,
+    async_prefill_tokens: &'a mut usize,
+    async_prefill_wall: &'a mut Duration,
+    coalesce_waiting: &'a mut Vec<CoalesceWaiting>,
+    coalesce_ready: &'a mut VecDeque<CoalesceReady>,
+    shared: &'a Shared,
+}
+
+fn run_prefill_pass<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    slots: &mut Vec<Slot<E::Session>>,
+    ctx: &mut PrefillPassContext<'_>,
+    tick: &mut TickTimer<'_>,
+) -> Result<(), EngError> {
+    let mut cold = 0;
+    let mut index = 0;
+    while index < slots.len() {
+        if !slots[index].ready {
+            if ctx.shared.stop.load(Ordering::SeqCst) {
+                break;
+            }
+            let pieces = ctx.grants[cold];
+            cold += 1;
+            if remove_cancelled(executor, slots, index, ctx.shared, pool) {
+                continue;
+            }
+            if pieces == 0 {
+                index += 1;
+                continue;
+            }
+            let cursor = slots[index].cursor;
+            let leader_id = slots[index].slot_id;
+            let coalesce_min_waiter = ctx
+                .coalesce_waiting
+                .iter()
+                .filter(|w| w.leader_id == leader_id)
+                .map(|w| w.shared_len)
+                .min();
+            let called = Instant::now();
+            let result = prefill_pieces(
+                executor,
+                &mut slots[index],
+                ctx.active_chunk,
+                pieces,
+                ctx.shared,
+                ctx.defer_save,
+                coalesce_min_waiter,
+            );
+            tick.executor_call(called);
+            if let Ok((pf_elapsed, saves)) = &result {
+                let fed = slots[index].cursor.saturating_sub(cursor);
+                TickCounters::add(&ctx.shared.ticks.prefill_rows, fed as u64);
+                slots[index].reserve.consume_prefill(fed);
+                *ctx.async_prefill_tokens = ctx.async_prefill_tokens.saturating_add(fed);
+                *ctx.async_prefill_wall += *pf_elapsed;
+                for &(saved_at, saved_ok) in saves {
+                    wake_coalesce_waiters(
+                        leader_id,
+                        saved_at,
+                        saved_ok,
+                        ctx.coalesce_waiting,
+                        ctx.coalesce_ready,
+                        &ctx.shared.ticks,
+                    );
+                }
+            }
+            *ctx.prompt_rows = ctx.prompt_rows.saturating_sub(if result.is_ok() {
+                slots[index].cursor - cursor
+            } else {
+                pieces * ctx.piece
+            });
+            if let Err(error) = result {
+                if matches!(error, EngError::Backend { .. }) {
+                    return Err(error);
+                }
+                if let EngError::MemoryPlan(_) = error {
+                    match handle_prefill_memory_plan(
+                        executor,
+                        pool,
+                        slots,
+                        index,
+                        error,
+                        ctx.prefill_chunk,
+                        ctx.shared,
+                    ) {
+                        PrefillRetryOutcome::Restarted => {
+                            *ctx.async_prefill_tokens = 0;
+                            *ctx.async_prefill_wall = Duration::ZERO;
+                        }
+                        PrefillRetryOutcome::Removed => continue,
+                        PrefillRetryOutcome::NativeFailed(native) => return Err(native),
+                    }
+                } else {
+                    fail_and_park_slot(
+                        executor,
+                        pool,
+                        slots,
+                        index,
+                        SlotError {
+                            error,
+                            stage: "prefill",
+                            classify: false,
+                        },
+                        ctx.shared,
+                    );
+                    continue;
+                }
+            }
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+fn run_decode_window_phase<E: ExecutorOps>(
+    executor: &mut E,
+    pool: &mut Pool<'_, E::Session>,
+    slots: &mut Vec<Slot<E::Session>>,
+    async_prefill_tokens: &mut usize,
+    async_prefill_wall: &mut Duration,
+    tick: &mut TickTimer<'_>,
+    shared: &Shared,
+) -> Result<(), EngError> {
+    let count = slots.iter().filter(|slot| slot.ready).count();
+    TickCounters::add(&shared.ticks.ticks, 1);
+    if count == 0 {
+        return Ok(());
+    }
+    TickCounters::add(&shared.ticks.windows, 1);
+    TickCounters::add(&shared.ticks.decode_rows, count as u64);
+    shared
+        .ticks
+        .max_window
+        .fetch_max(count as u64, Ordering::Relaxed);
+    let called = Instant::now();
+    let entered = crate::family::mem::alloc_sampler::phase("decode");
+    let batches = {
+        let (mut sessions, mut generations): (Vec<_>, Vec<_>) = slots
+            .iter_mut()
+            .filter(|slot| slot.ready)
+            .map(|slot| (&mut slot.session, &mut slot.job.generation))
+            .unzip();
+        executor.decode_window(&mut sessions, &mut generations)
+    };
+    let dec_elapsed = called.elapsed();
+    let stepped = batches
+        .as_ref()
+        .is_ok_and(|rows| rows.iter().any(Result::is_ok));
+    if entered && stepped {
+        crate::family::mem::alloc_sampler::sample("decode_steady");
+    }
+    tick.executor_call(called);
+    let dormant_snapshot = if batches.is_ok() {
+        if *async_prefill_tokens > 0 {
+            shared.slo.record_mixed_tick(
+                *async_prefill_tokens,
+                *async_prefill_wall,
+                count,
+                dec_elapsed,
+            );
+            *async_prefill_tokens = 0;
+            *async_prefill_wall = Duration::ZERO;
+        } else {
+            shared.slo.record_decode_window(count, dec_elapsed);
+        }
+        let snap = executor.dormant_report();
+        shared.update_dormant(snap);
+        shared.update_moe_heat(executor.moe_heat_report());
+        shared.update_moe_evict(executor.moe_evict_report());
+        snap
+    } else {
+        None
+    };
+    let mut batches = match batches {
+        Ok(batches) if batches.len() == count => batches,
+        Ok(_) => return Err(engine_error("decode window result count mismatch")),
+        Err(error) => {
+            if matches!(error, EngError::Backend { .. }) {
+                return Err(error);
+            }
+            *async_prefill_tokens = 0;
+            *async_prefill_wall = Duration::ZERO;
+            window_failed(slots, shared, &error);
+            return Ok(());
+        }
+    };
+    if let Some(pos) = batches
+        .iter()
+        .position(|row| matches!(row, Err(EngError::Backend { .. })))
+    {
+        return Err(batches.swap_remove(pos).expect_err("checked backend err"));
+    }
+    let any_advanced = batches.iter().any(|row| row.is_ok());
+    let emitted =
+        extract_refused_decode_slots(executor, pool, slots, batches, any_advanced, shared);
+    if !emitted {
+        return Ok(());
+    }
+    let called = Instant::now();
+    let emitted_result = executor.after_emit();
+    tick.executor_call(called);
+    if let Err(error) = emitted_result {
+        if matches!(error, EngError::Backend { .. }) {
+            return Err(error);
+        }
+        window_failed(slots, shared, &error);
+        return Ok(());
+    }
+    let done: Vec<Slot<E::Session>> = slots
+        .extract_if(.., |slot| slot.slow || slot.finished)
+        .collect();
+    retire_finished_slots(executor, pool, done, dormant_snapshot, shared)
 }
 
 #[cfg(test)]
