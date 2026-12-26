@@ -37,6 +37,7 @@ pub(crate) struct RowPermutation {
 
 #[derive(Debug, Clone)]
 pub(crate) struct CheckpointMatrix {
+    #[allow(dead_code, reason = "keeps shard manifest alive")]
     manifest: Arc<Mutex<CheckpointManifest>>,
     name: String,
     scale: Option<String>,
