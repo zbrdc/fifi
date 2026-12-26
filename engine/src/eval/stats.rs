@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::metrics::{DocumentMetrics, SourceSpan};
-use super::{EvalError, EvalResult};
+use super::types::{EvalError, EvalResult};
 
 /// This is the upper bound (UTF-8 bytes) for a single unscored first token. The
 /// bound applies to verifying full-document source-span compatibility across

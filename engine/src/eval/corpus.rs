@@ -25,7 +25,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{EvalError, EvalResult, SCHEMA_VERSION};
+use super::types::{EvalError, EvalResult, SCHEMA_VERSION};
 
 /// The name of the manifest file in a corpus directory.
 pub const MANIFEST_FILE: &str = "manifest.json";

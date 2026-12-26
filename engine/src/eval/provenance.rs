@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{EvalError, EvalResult, SCHEMA_VERSION};
+use super::types::{EvalError, EvalResult, SCHEMA_VERSION};
 
 /// The corpus a run scored.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

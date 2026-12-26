@@ -27,7 +27,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{EvalError, EvalResult};
+use super::types::{EvalError, EvalResult};
 
 #[cfg(test)]
 pub(crate) mod projection;

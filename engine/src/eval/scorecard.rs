@@ -9,8 +9,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::EvalResult;
 use super::metrics::{CorpusSummary, DocumentMetrics};
+use super::types::EvalResult;
 
 /// The scorecard of one run.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -3,6 +3,7 @@
 //! One evaluation vocabulary for every model family and backend, so a quality claim means the
 //! same thing wherever it is made:
 //!
+//! - [`types`] holds the shared error type, result alias and schema version.
 //! - [`metrics`] turns a scored document into bits-per-byte, negative log-likelihood
 //!   and perplexity, and aggregates documents into equal-weight domain and corpus summaries.
 //! - [`corpus`] reads and verifies versioned corpus manifests, document digests, split isolation
@@ -30,6 +31,7 @@ pub mod resume;
 pub mod scorecard;
 pub mod sharding;
 pub mod stats;
+pub mod types;
 
 pub use corpus::{
     CorpusManifest, DocumentRecord, containment, decontamination_report, load_corpus,
@@ -52,29 +54,7 @@ pub use scorecard::{
 };
 pub use sharding::select_shard;
 pub use stats::{bootstrap, compare, holm, paired_deltas, sign_test};
-
-/// An evaluation error. The message is the complete, actionable statement.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EvalError(pub String);
-
-impl std::fmt::Display for EvalError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for EvalError {}
-
-impl From<std::io::Error> for EvalError {
-    fn from(error: std::io::Error) -> Self {
-        Self(format!("i/o error: {error}"))
-    }
-}
-
-pub type EvalResult<T> = Result<T, EvalError>;
-
-/// The schema version of every record this module writes.
-pub const SCHEMA_VERSION: u32 = 1;
+pub use types::{EvalError, EvalResult, SCHEMA_VERSION};
 
 #[cfg(test)]
 mod tests {
