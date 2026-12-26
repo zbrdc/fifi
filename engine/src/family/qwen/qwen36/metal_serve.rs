@@ -6,8 +6,6 @@
 
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 use std::path::Path;
-#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
-use std::time::Instant;
 
 use crate::EngError;
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
@@ -17,8 +15,8 @@ use crate::family::step::metal_profile::{
 };
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 use crate::family::step::metal_serve::{
-    MetalDiskTierSpec, resolve_metal_prefill_chunk, select_gguf_for_arch,
-    warm_and_build_metal_step_executor,
+    MetalLaunchSpec, resolve_metal_prefill_chunk_from_env, select_gguf_for_arch,
+    spawn_metal_step_engine,
 };
 use crate::family::yarn_policy::{RopeScaleOverride, scaled_context_ceiling};
 
@@ -170,9 +168,7 @@ pub(crate) fn start_qwen36_entry(
     use super::settings::{
         Backend, Q36Env, Q36Options, Q36Settings, plain_prefix_limits_of, tokenizer_pin,
     };
-    use crate::family::engine_announce::spawn_planned_engine;
     use crate::family::executor::StartedEngine;
-    use crate::family::session::DecodeSession;
     use crate::family::step::metal_runner::MetalStepRunner;
     use crate::tokenizer::TokenizerBundle;
 
@@ -192,12 +188,8 @@ pub(crate) fn start_qwen36_entry(
             "engine config: context_limit must be between 2 and {max_context_limit}, found {context_limit}{hint}"
         )));
     }
-    let env_chunk = std::env::var("FIFI_METAL_PREFILL_CHUNK").ok();
-    let (max_chunk, chunk_source) = resolve_metal_prefill_chunk(
-        env_chunk.as_deref(),
-        options.and_then(|o| o.prefill_chunk),
-        context_limit,
-    )?;
+    let (max_chunk, chunk_source) =
+        resolve_metal_prefill_chunk_from_env(options.and_then(|o| o.prefill_chunk), context_limit)?;
 
     let bundle = if tokenizer_dir.as_os_str().is_empty() {
         crate::tokenizer::gguf::bundle_from_lone_gguf_for(&gguf_path, crate::family::QWEN_PROTOCOL)?
@@ -208,9 +200,6 @@ pub(crate) fn start_qwen36_entry(
             crate::family::QWEN_PROTOCOL,
         )?
     };
-    let eos = bundle.eos_token_ids().to_vec();
-    let sampler_vocab = usize::try_from(bundle.vocab_size())
-        .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".to_owned()))?;
 
     // Construct a minimal validated Q36Settings for server startup / effective-config reporting.
     let mut effective_opts = options.cloned().unwrap_or_else(Q36Options::default);
@@ -230,52 +219,37 @@ pub(crate) fn start_qwen36_entry(
     let reuse_limits =
         plain_prefix_limits_of(prefix_reuse, options.and_then(|o| o.prefix_store_entries));
 
-    let cache_rows = (context_limit as usize).saturating_add(1);
-    let gguf_for_worker = gguf_path.clone();
-    let text_identity = *bundle.identity();
     let kv_cache = settings.kv_cache.clone();
     let yarn_factor = yarn_override.map_or(1.0, |ov| ov.factor);
-    let (engine, context_limit) = spawn_planned_engine(
-        max_chunk,
-        ready_note,
-        "q36 metal",
-        move |stages, announce| {
-            stages.begin("opening Qwen3.6 Metal GGUF");
-            let t0 = Instant::now();
-            let runner = MetalStepRunner::open_gguf_routed(
-                &gguf_for_worker,
+    let (engine, context_limit) = spawn_metal_step_engine(
+        MetalLaunchSpec {
+            label: "q36 metal",
+            open_stage: "opening Qwen3.6 Metal GGUF",
+            family_dir: "qwen36",
+            adapter: "qwen36.metal",
+            selection_note: format!(
+                "selection={}, yarn_factor={yarn_factor:.2}",
+                selection.label(METAL_ENV, Some("MLX")),
+            ),
+            gguf_path,
+            context_limit,
+            max_chunk,
+            chunk_source,
+            bundle: &bundle,
+            kv_cache,
+            reuse_limits,
+            numeric_path: format!("metal;kv=f16;yarn={yarn_factor:.4};prefill={max_chunk}"),
+            default_on: false,
+            ready_note,
+        },
+        |path, cache_rows, max_chunk| {
+            MetalStepRunner::open_gguf_routed(
+                path,
                 cache_rows,
                 max_chunk,
                 crate::family::qwen::recipe::ROUTED_EXPERTS,
                 crate::family::qwen::recipe::routed_experts_with_override,
-            )?;
-            stages.begin("warming Metal pipelines");
-            let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
-                runner,
-                eos,
-                sampler_vocab,
-                context_limit,
-                max_chunk,
-                reuse_limits,
-                MetalDiskTierSpec {
-                    label: "q36 metal",
-                    family_dir: "qwen36",
-                    adapter: "qwen36.metal",
-                    kv_cache: kv_cache.as_ref(),
-                    text_identity: &text_identity,
-                    numeric_path: format!("metal;kv=f16;yarn={yarn_factor:.4};prefill={max_chunk}"),
-                    default_on: false,
-                },
-            )?;
-            let load_s = t0.elapsed().as_secs_f64();
-            eprintln!(
-                "q36 metal: loaded {} in {load_s:.2}s (selection={}, context_limit={context_limit}, yarn_factor={yarn_factor:.2}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
-                gguf_for_worker.display(),
-                selection.label(METAL_ENV, Some("MLX")),
-                live_bytes as f64 / (1024.0 * 1024.0),
-            );
-            announce(context_limit);
-            Ok((exec, DecodeSession::default()))
+            )
         },
     )?;
 

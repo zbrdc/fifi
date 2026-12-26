@@ -281,6 +281,108 @@ pub(crate) fn warm_and_build_metal_step_executor(
     Ok((exec, live_bytes, prefix_note))
 }
 
+/// Resolves the Metal prefill chunk size from `FIFI_METAL_PREFILL_CHUNK`, an explicit config
+/// value, or [`auto_metal_prefill_chunk`].
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn resolve_metal_prefill_chunk_from_env(
+    config_chunk: Option<u32>,
+    context_limit: u32,
+) -> Result<(usize, &'static str), EngError> {
+    let env_chunk = std::env::var("FIFI_METAL_PREFILL_CHUNK").ok();
+    resolve_metal_prefill_chunk(env_chunk.as_deref(), config_chunk, context_limit)
+}
+
+/// Family parameters for [`spawn_metal_step_engine`].
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) struct MetalLaunchSpec<'a> {
+    pub(crate) label: &'static str,
+    pub(crate) open_stage: &'static str,
+    pub(crate) family_dir: &'static str,
+    pub(crate) adapter: &'static str,
+    pub(crate) selection_note: String,
+    pub(crate) gguf_path: PathBuf,
+    pub(crate) context_limit: u32,
+    pub(crate) max_chunk: usize,
+    pub(crate) chunk_source: &'static str,
+    pub(crate) bundle: &'a crate::tokenizer::TokenizerBundle,
+    pub(crate) kv_cache: Option<crate::family::kv_disk::KvCacheSettings>,
+    pub(crate) reuse_limits: Option<crate::family::session::StoreLimits>,
+    pub(crate) numeric_path: String,
+    pub(crate) default_on: bool,
+    pub(crate) ready_note: crate::sched::worker::ReadyNote,
+}
+
+/// Opens a [`super::metal_runner::MetalStepRunner`] on the worker thread and warms its pipelines.
+/// It then attaches optional prefix reuse and disk persistence, logs the load summary, and
+/// announces readiness.
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn spawn_metal_step_engine<F>(
+    spec: MetalLaunchSpec<'_>,
+    open_runner: F,
+) -> Result<(crate::sched::worker::Engine, u32), EngError>
+where
+    F: FnOnce(&Path, usize, usize) -> Result<super::metal_runner::MetalStepRunner, EngError>
+        + Send
+        + 'static,
+{
+    use crate::family::engine_announce::spawn_planned_engine;
+    use crate::family::session::DecodeSession;
+
+    let MetalLaunchSpec {
+        label,
+        open_stage,
+        family_dir,
+        adapter,
+        selection_note,
+        gguf_path,
+        context_limit,
+        max_chunk,
+        chunk_source,
+        bundle,
+        kv_cache,
+        reuse_limits,
+        numeric_path,
+        default_on,
+        ready_note,
+    } = spec;
+    let text_identity = *bundle.identity();
+    let eos = bundle.eos_token_ids().to_vec();
+    let sampler_vocab = usize::try_from(bundle.vocab_size())
+        .map_err(|_| EngError::Checkpoint("tokenizer vocabulary exceeds usize".to_owned()))?;
+    let cache_rows = (context_limit as usize).saturating_add(1);
+    spawn_planned_engine(max_chunk, ready_note, label, move |stages, announce| {
+        stages.begin(open_stage);
+        let t0 = std::time::Instant::now();
+        let runner = open_runner(&gguf_path, cache_rows, max_chunk)?;
+        stages.begin("warming Metal pipelines");
+        let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
+            runner,
+            eos,
+            sampler_vocab,
+            context_limit,
+            max_chunk,
+            reuse_limits,
+            MetalDiskTierSpec {
+                label,
+                family_dir,
+                adapter,
+                kv_cache: kv_cache.as_ref(),
+                text_identity: &text_identity,
+                numeric_path,
+                default_on,
+            },
+        )?;
+        let load_s = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "{label}: loaded {} in {load_s:.2}s ({selection_note}, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
+            gguf_path.display(),
+            live_bytes as f64 / (1024.0 * 1024.0),
+        );
+        announce(context_limit);
+        Ok((exec, DecodeSession::default()))
+    })
+}
+
 /// Selects the GGUF file matching `expected_arch` from a direct file path or model directory.
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 pub(crate) fn select_gguf_for_arch(
