@@ -8684,10 +8684,6 @@ pub(crate) enum Plan {
     },
 }
 
-/// Decides whether the tier runs and where, from the config member, the environment and the
-/// build's default. The environment wins over the config, except that `kv_cache.enabled: false`
-/// is not undone by `FIFI_KV_CACHE_DIR` alone (only `FIFI_KV_CACHE=1` does that). A malformed environment value is an
-/// error (a typo must not silently turn the cache off or point it elsewhere).
 struct ParsedKvEnv {
     switch: Option<bool>,
     dir: Option<PathBuf>,
@@ -8771,6 +8767,10 @@ fn select_kv_origin(
     ))
 }
 
+/// Decides whether the tier runs and where, from the config member, the environment and the
+/// build's default. The environment wins over the config, except that `kv_cache.enabled: false`
+/// is not undone by `FIFI_KV_CACHE_DIR` alone (only `FIFI_KV_CACHE=1` does that). A malformed environment value is an
+/// error (a typo must not silently turn the cache off or point it elsewhere).
 pub(crate) fn plan(
     config: Option<&KvCacheSettings>,
     env: &KvEnv,
