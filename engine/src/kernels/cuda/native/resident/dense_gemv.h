@@ -76,10 +76,6 @@ int inference_cuda_gguf_q8_row_reuse_width_launch(const inference_cuda_dense_gem
                                                   void *stream, int *out_stage, int *out_width,
                                                   int prefer_four);
 
-/* Compatibility entry used by the standalone pair probe; out_pair is boolean. */
-int inference_cuda_gguf_q8_row_reuse_launch(const inference_cuda_dense_gemv_args *args,
-                                            void *stream, int *out_stage, int *out_pair);
-
 /* Opt-in: args describe one already-grouped expert matrix and
  * its F32 activation rows. Same layout, checks and per-row arithmetic as
  * packed GEMV. Tiles IQ2_XXS (16) and Q2_0 (42) only, for 2 <= m <= 512 and
