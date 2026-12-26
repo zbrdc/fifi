@@ -333,7 +333,7 @@ __device__ __forceinline__ void store_w_nvfp4(
 /* Aligned-down 16-byte cp.async.cg raw loader + SMEM unpacker for NVFP4 K=128 (72 B / row).
  * Each row's K=128 block is 8-byte aligned (align_off in {0, 8}), so 5 x 16 B = 80 B covers it
  * with coalesced L1-bypass copies and zero live prefetch registers across the MMA loop. */
-template <int BM>
+template <int BM, bool W_EVICT_FIRST = false>
 __device__ __forceinline__ void issue_w_nvfp4_raw(
         uint8_t *s_raw,
         const uint8_t * __restrict__ w,
@@ -358,7 +358,13 @@ __device__ __forceinline__ void issue_w_nvfp4_raw(
                 const uint8_t *bptr = w + static_cast<size_t>(grow) * row_bytes + k_off;
                 const uint32_t align_off =
                     static_cast<uint32_t>(reinterpret_cast<uintptr_t>(bptr) & 15u);
-                cp_async_cg_16(s_raw + r * RAW_ROW + c * 16, (bptr - align_off) + c * 16, true);
+                if constexpr (W_EVICT_FIRST) {
+                    cp_async_cg_16_evict_first(s_raw + r * RAW_ROW + c * 16,
+                                               (bptr - align_off) + c * 16, true,
+                                               l2_policy_evict_first());
+                } else {
+                    cp_async_cg_16(s_raw + r * RAW_ROW + c * 16, (bptr - align_off) + c * 16, true);
+                }
             }
             r += 51;
             c += 1;
@@ -376,7 +382,11 @@ __device__ __forceinline__ void issue_w_nvfp4_raw(
                 const uint8_t *src = (bptr - align_off) + c * 16;
                 uint8_t *dst = s_raw + r * RAW_ROW + c * 16;
                 if (c < 4 || grow < max_row || align_off != 0u) {
-                    cp_async_cg_16(dst, src, true);
+                    if constexpr (W_EVICT_FIRST) {
+                        cp_async_cg_16_evict_first(dst, src, true, l2_policy_evict_first());
+                    } else {
+                        cp_async_cg_16(dst, src, true);
+                    }
                 } else {
                     cp_async_ca_4(dst + 0, src + 0, true);
                     cp_async_ca_4(dst + 4, src + 4, true);
@@ -485,7 +495,7 @@ __device__ __forceinline__ void load_q5_0_row(
  * the exact (2 + align_off) / 2 valid uint16_t words.
  * ============================================================================ */
 
-template <int BM>
+template <int BM, bool W_EVICT_FIRST = false>
 __device__ __forceinline__ void issue_w_q6_k_raw(
         uint8_t *s_raw,
         const uint8_t * __restrict__ w,
@@ -507,7 +517,12 @@ __device__ __forceinline__ void issue_w_q6_k_raw(
                 const int grow = min(tile_m + r, max_row);
                 const uint8_t *bptr = w + static_cast<size_t>(grow) * row_bytes + k_off;
                 const uint32_t align_off = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(bptr) & 15u);
-                cp_async_cg_16(s_raw + r * 224 + c * 16, (bptr - align_off) + c * 16, true);
+                if constexpr (W_EVICT_FIRST) {
+                    cp_async_cg_16_evict_first(s_raw + r * 224 + c * 16, (bptr - align_off) + c * 16,
+                                               true, l2_policy_evict_first());
+                } else {
+                    cp_async_cg_16(s_raw + r * 224 + c * 16, (bptr - align_off) + c * 16, true);
+                }
                 r += 18;
                 c += 4;
                 if (c >= 14) { c -= 14; r += 1; }
@@ -519,7 +534,13 @@ __device__ __forceinline__ void issue_w_q6_k_raw(
                     const int grow = min(tile_m + r, max_row);
                     const uint8_t *bptr = w + static_cast<size_t>(grow) * row_bytes + k_off;
                     const uint32_t align_off = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(bptr) & 15u);
-                    cp_async_cg_16(s_raw + r * 224 + c * 16, (bptr - align_off) + c * 16, true);
+                    if constexpr (W_EVICT_FIRST) {
+                        cp_async_cg_16_evict_first(s_raw + r * 224 + c * 16,
+                                                   (bptr - align_off) + c * 16, true,
+                                                   l2_policy_evict_first());
+                    } else {
+                        cp_async_cg_16(s_raw + r * 224 + c * 16, (bptr - align_off) + c * 16, true);
+                    }
                 }
                 r += 18;
                 c += 4;
@@ -536,7 +557,11 @@ __device__ __forceinline__ void issue_w_q6_k_raw(
                 const uint8_t *src = (bptr - align_off) + c * 16;
                 uint8_t *dst = s_raw + r * 224 + c * 16;
                 if (c < 13 || grow < max_row) {
-                    cp_async_cg_16(dst, src, true);
+                    if constexpr (W_EVICT_FIRST) {
+                        cp_async_cg_16_evict_first(dst, src, true, l2_policy_evict_first());
+                    } else {
+                        cp_async_cg_16(dst, src, true);
+                    }
                 } else {
                     const int n_u16 = static_cast<int>((2u + align_off) >> 1);
                     const uint16_t *s16 = reinterpret_cast<const uint16_t *>(src);
@@ -1253,7 +1278,7 @@ __device__ __forceinline__ void process_typed_tile(
                 float   *swsc  = reinterpret_cast<float *>(smem + BM * 80 + BM * 128);
                 const uint32_t w_align = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(w) & 15u);
 
-                issue_w_nvfp4_raw<BM>(s_raw, w, kb_start, tile_m, rows, n_k128_total, tx);
+                issue_w_nvfp4_raw<BM, W_EVICT_FIRST>(s_raw, w, kb_start, tile_m, rows, n_k128_total, tx);
                 issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds,
                                                  kb_start, tile_n, col_end, x_cols, x_cols_pad, tx);
                 cp_async_commit();
@@ -1270,7 +1295,7 @@ __device__ __forceinline__ void process_typed_tile(
                     const bool has_next = (kh + 1) < kb_end;
 
                     if (has_next) {
-                        issue_w_nvfp4_raw<BM>(s_raw, w, kh + 1, tile_m, rows, n_k128_total, tx);
+                        issue_w_nvfp4_raw<BM, W_EVICT_FIRST>(s_raw, w, kh + 1, tile_m, rows, n_k128_total, tx);
                         issue_x_k128<BN, false, GROUPED>(sxq_ptr(nxt), sxd_ptr(nxt), nullptr,
                                                          x_qs, x_ds, kh + 1, tile_n, col_end,
                                                          x_cols, x_cols_pad, tx);
@@ -1334,7 +1359,7 @@ __device__ __forceinline__ void process_typed_tile(
             const uint32_t w_align = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(w) & 15u);
 
             if constexpr (BN <= 32) {
-                issue_w_q6_k_raw<BM>(sraw_ptr(0), w, kb_start, tile_m, rows, n_k256_total, tx);
+                issue_w_q6_k_raw<BM, W_EVICT_FIRST>(sraw_ptr(0), w, kb_start, tile_m, rows, n_k256_total, tx);
                 issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, kb_start * 2, tile_n, col_end, x_cols, x_cols_pad, tx);
                 cp_async_commit();
                 cp_async_wait<0>();
@@ -1349,7 +1374,7 @@ __device__ __forceinline__ void process_typed_tile(
                     issue_x_k128<BN, false, GROUPED>(sxq_ptr(1), sxd_ptr(1), nullptr, x_qs, x_ds, kb * 2 + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
                     cp_async_commit();
                     if (has_next) {
-                        issue_w_q6_k_raw<BM>(sraw_ptr(w_nxt), w, kb + 1, tile_m, rows, n_k256_total, tx);
+                        issue_w_q6_k_raw<BM, W_EVICT_FIRST>(sraw_ptr(w_nxt), w, kb + 1, tile_m, rows, n_k256_total, tx);
                         cp_async_commit();
                     }
 
@@ -1379,7 +1404,7 @@ __device__ __forceinline__ void process_typed_tile(
             } else {
                 const int kh_start = kb_start * 2;
                 const int kh_end   = kb_end * 2;
-                issue_w_q6_k_raw<BM>(sraw_ptr(0), w, kb_start, tile_m, rows, n_k256_total, tx);
+                issue_w_q6_k_raw<BM, W_EVICT_FIRST>(sraw_ptr(0), w, kb_start, tile_m, rows, n_k256_total, tx);
                 issue_x_k128<BN, false, GROUPED>(sxq_ptr(0), sxd_ptr(0), nullptr, x_qs, x_ds, kh_start, tile_n, col_end, x_cols, x_cols_pad, tx);
                 cp_async_commit();
                 cp_async_wait<0>();
@@ -1396,7 +1421,7 @@ __device__ __forceinline__ void process_typed_tile(
                     const bool has_next = kh_n < kh_end;
                     if (has_next) {
                         if ((kh_n & 1) == 0) {
-                            issue_w_q6_k_raw<BM>(sraw_ptr(0), w, kh_n >> 1, tile_m, rows, n_k256_total, tx);
+                            issue_w_q6_k_raw<BM, W_EVICT_FIRST>(sraw_ptr(0), w, kh_n >> 1, tile_m, rows, n_k256_total, tx);
                         }
                         issue_x_k128<BN, false, GROUPED>(sxq_ptr(nxt), sxd_ptr(nxt), nullptr, x_qs, x_ds, kh_n, tile_n, col_end, x_cols, x_cols_pad, tx);
                         cp_async_commit();
@@ -1556,7 +1581,10 @@ gemm_q_type_streamk_kernel(
                     ph = 3u;
                 }
                 /* Pack (tm, tn) into sk_st[8]: m <= 4096 => tn < 512 (9 bits), tm < 2^23. */
-                constexpr int SK_GROUP_M = (WTYPE == WeightType::Q8_0 || WTYPE == WeightType::Q6_K) ? 4 : 1;
+                constexpr int SK_GROUP_M =
+                    (WTYPE == WeightType::Q8_0 || WTYPE == WeightType::Q6_K) ? 8
+                    : (WTYPE == WeightType::Q5_0)                            ? 4
+                                                                             : 2;
                 const int tiles_n = (m + BN - 1) / BN;
                 int tm, tn;
                 swizzle_tile_2d<SK_GROUP_M>(static_cast<int>(t_cur), tiles_m, tiles_n, tm, tn);
@@ -1736,7 +1764,8 @@ inline cudaError_t launch_typed_streamk(const uint8_t *w, const int8_t *x_qs, co
 
 template <WeightType WTYPE>
 constexpr bool typed_supports_weight_evict_first() {
-    return WTYPE == WeightType::Q8_0 || WTYPE == WeightType::Q5_0;
+    return WTYPE == WeightType::Q8_0 || WTYPE == WeightType::Q5_0 ||
+           WTYPE == WeightType::Q6_K || WTYPE == WeightType::NVFP4;
 }
 
 template <WeightType WTYPE, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>

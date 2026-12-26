@@ -249,7 +249,7 @@ __device__ __forceinline__ int cb_swiz_word_idx(int row, int widx) {
 }
 
 /* Two-stage cp.async.cg.16 raw weight loader (boundary-safe for any even step size >= 32B). */
-template <class T, int BM, bool NO_UNROLL = false>
+template <class T, int BM, bool NO_UNROLL = false, bool W_EVICT_FIRST = false>
 __device__ __forceinline__ void issue_w_cb_raw(
         uint8_t *s_raw,
         const uint8_t * __restrict__ w,
@@ -286,7 +286,13 @@ __device__ __forceinline__ void issue_w_cb_raw(
                 const int grow = min(tile_m + r, max_row);
                 const uint8_t *bptr = w + static_cast<size_t>(grow) * row_bytes + k_off;
                 const uint32_t align_off = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(bptr) & 15u);
-                cp_async_cg_16(s_raw + r * STRIDE + c * 16, (bptr - align_off) + c * 16, true);
+                if constexpr (W_EVICT_FIRST) {
+                    cp_async_cg_16_evict_first(s_raw + r * STRIDE + c * 16,
+                                               (bptr - align_off) + c * 16, true,
+                                               l2_policy_evict_first());
+                } else {
+                    cp_async_cg_16(s_raw + r * STRIDE + c * 16, (bptr - align_off) + c * 16, true);
+                }
             }
             r += DR;
             c += DC;
@@ -321,7 +327,11 @@ __device__ __forceinline__ void issue_w_cb_raw(
                 const uint32_t valid_bytes = align_off + tail_bytes;
                 if ((!is_tail64 && grow < max_row) ||
                     (static_cast<uint32_t>(c + 1) * 16u) <= valid_bytes) {
-                    cp_async_cg_16(dst, src, true);
+                    if constexpr (W_EVICT_FIRST) {
+                        cp_async_cg_16_evict_first(dst, src, true, l2_policy_evict_first());
+                    } else {
+                        cp_async_cg_16(dst, src, true);
+                    }
                 } else if (static_cast<uint32_t>(c) * 16u < valid_bytes) {
                     const int n_u16 = static_cast<int>((valid_bytes - static_cast<uint32_t>(c) * 16u) >> 1);
                     const uint16_t *s16 = reinterpret_cast<const uint16_t *>(src);
@@ -430,7 +440,7 @@ __device__ __forceinline__ void unpack_w_cb_half(
 }
 
 template <class T, int BM, int BN, int WARPS_M, int WARPS_N, bool GROUPED,
-          int X_BUFS = 2, int RAW_BUFS_OVR = 0>
+          int X_BUFS = 2, int RAW_BUFS_OVR = 0, bool W_EVICT_FIRST = false>
 __device__ __forceinline__ void process_codebook_tile(
         uint8_t *smem,
         const uint8_t * __restrict__ w,
@@ -653,7 +663,7 @@ __device__ __forceinline__ void process_codebook_tile(
         static_assert(RAW_BUFS == 1, "single-buffered X path requires RAW_BUFS == 1");
         const int kh_start = cb_is_k128<T>() ? step_start : (step_start * 2);
         const int kh_end   = cb_is_k128<T>() ? step_end   : (step_end * 2);
-        issue_w_cb_raw<T, BM, COMPACT_64>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
+        issue_w_cb_raw<T, BM, COMPACT_64, W_EVICT_FIRST>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
         issue_x_cb(sxq_ptr(0), sxd_ptr(0), kh_start);
         cp_async_commit();
         cp_async_wait<0>();
@@ -669,7 +679,7 @@ __device__ __forceinline__ void process_codebook_tile(
             const bool need_raw = cb_is_k128<T>() || ((kh_n & 1) == 0);
             if (has_next && need_raw) {
                 const int w_step = cb_is_k128<T>() ? kh_n : (kh_n >> 1);
-                issue_w_cb_raw<T, BM, COMPACT_64>(sraw_ptr(0), w, w_step, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
+                issue_w_cb_raw<T, BM, COMPACT_64, W_EVICT_FIRST>(sraw_ptr(0), w, w_step, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
                 cp_async_commit();
             }
             run_half_active(swq, swsc, sxq_ptr(0), sxd_ptr(0));
@@ -692,7 +702,7 @@ __device__ __forceinline__ void process_codebook_tile(
             }
         }
     } else if constexpr (cb_is_k128<T>() && RAW_BUFS == 2) {
-        issue_w_cb_raw<T, BM, COMPACT_64>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
+        issue_w_cb_raw<T, BM, COMPACT_64, W_EVICT_FIRST>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
         issue_x_cb(sxq_ptr(0), sxd_ptr(0), step_start);
         cp_async_commit();
         cp_async_wait<0>();
@@ -708,7 +718,7 @@ __device__ __forceinline__ void process_codebook_tile(
             const int kh_n = kh + 1;
             const bool has_next = kh_n < step_end;
             if (has_next) {
-                issue_w_cb_raw<T, BM, COMPACT_64>(sraw_ptr(nxt), w, kh_n, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
+                issue_w_cb_raw<T, BM, COMPACT_64, W_EVICT_FIRST>(sraw_ptr(nxt), w, kh_n, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
                 issue_x_cb(sxq_ptr(nxt), sxd_ptr(nxt), kh_n);
                 cp_async_commit();
             }
@@ -722,7 +732,7 @@ __device__ __forceinline__ void process_codebook_tile(
             }
         }
     } else if constexpr (!cb_is_k128<T>() && BN <= 32 && RAW_BUFS == 2) {
-        issue_w_cb_raw<T, BM, COMPACT_64>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
+        issue_w_cb_raw<T, BM, COMPACT_64, W_EVICT_FIRST>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
         issue_x_cb(sxq_ptr(0), sxd_ptr(0), step_start * 2);
         cp_async_commit();
         cp_async_wait<0>();
@@ -737,7 +747,7 @@ __device__ __forceinline__ void process_codebook_tile(
             issue_x_cb(sxq_ptr(1), sxd_ptr(1), kb * 2 + 1);
             cp_async_commit();
             if (has_next) {
-                issue_w_cb_raw<T, BM, COMPACT_64>(sraw_ptr(w_nxt), w, kb + 1, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
+                issue_w_cb_raw<T, BM, COMPACT_64, W_EVICT_FIRST>(sraw_ptr(w_nxt), w, kb + 1, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
                 cp_async_commit();
             }
 
@@ -767,7 +777,7 @@ __device__ __forceinline__ void process_codebook_tile(
     } else {
         const int kh_start = cb_is_k128<T>() ? step_start : (step_start * 2);
         const int kh_end   = cb_is_k128<T>() ? step_end   : (step_end * 2);
-        issue_w_cb_raw<T, BM, COMPACT_64>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
+        issue_w_cb_raw<T, BM, COMPACT_64, W_EVICT_FIRST>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
         issue_x_cb(sxq_ptr(0), sxd_ptr(0), kh_start);
         cp_async_commit();
         cp_async_wait<0>();
@@ -785,7 +795,7 @@ __device__ __forceinline__ void process_codebook_tile(
             if (has_next) {
                 if (cb_is_k128<T>() || (kh_n & 1) == 0) {
                     const int w_step = cb_is_k128<T>() ? kh_n : (kh_n >> 1);
-                    issue_w_cb_raw<T, BM, COMPACT_64>(sraw_ptr(0), w, w_step, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
+                    issue_w_cb_raw<T, BM, COMPACT_64, W_EVICT_FIRST>(sraw_ptr(0), w, w_step, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
                 }
                 issue_x_cb(sxq_ptr(nxt), sxd_ptr(nxt), kh_n);
                 cp_async_commit();
@@ -823,7 +833,8 @@ inline bool copy_codebook_tab(const void *table, size_t table_bytes, gguf::Tab<T
 }
 
 #ifdef GEMM_Q_DEFINE_DENSE_HELPERS
-template <class T, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
+template <class T, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
+          bool W_EVICT_FIRST = false>
 __global__ void __launch_bounds__(256, MIN_BLOCKS)
 gemm_q_codebook_dp_kernel(
         const uint8_t * __restrict__ w,
@@ -855,7 +866,7 @@ gemm_q_codebook_dp_kernel(
     swizzle_tile_2d<4>(
         static_cast<int>(blockIdx.x) + static_cast<int>(blockIdx.y) * tiles_m,
         tiles_m, tiles_n, tm, tn);
-    process_codebook_tile<T, BM, BN, WARPS_M, WARPS_N, false>(
+    process_codebook_tile<T, BM, BN, WARPS_M, WARPS_N, false, 2, 0, W_EVICT_FIRST>(
         smem, w, x_qs, x_ds, out_base, nullptr, nullptr, tab,
         rows, m, m, m_pad, out_ld, n_steps, row_bytes, has_tail64,
         tm * BM, tn * BN, s_start, s_end);
@@ -865,7 +876,8 @@ gemm_q_codebook_dp_kernel(
 #endif
 }
 
-template <class T, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS>
+template <class T, int BM, int BN, int WARPS_M, int WARPS_N, int MIN_BLOCKS,
+          bool W_EVICT_FIRST = false>
 inline cudaError_t launch_cb_dp(
         const uint8_t *w, const int8_t *x_qs, const float *x_ds,
         float *dst, void *scratch, size_t scratch_bytes,
@@ -881,7 +893,8 @@ inline cudaError_t launch_cb_dp(
     constexpr size_t smem = cb_smem_bytes<T, BM, BN>();
     static std::atomic<uint64_t> done_mask{0ULL};
     cudaError_t err = ensure_kernel_attrs(
-        gemm_q_codebook_dp_kernel<T, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>, smem, device, done_mask);
+        gemm_q_codebook_dp_kernel<T, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST>,
+        smem, device, done_mask);
     if (err != cudaSuccess) {
         return err;
     }
@@ -890,7 +903,7 @@ inline cudaError_t launch_cb_dp(
                     static_cast<unsigned>(ceil_div_i64(m, BN)),
                     static_cast<unsigned>(split_k));
     float *target = (split_k == 1) ? dst : reinterpret_cast<float *>(scratch);
-    gemm_q_codebook_dp_kernel<T, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS>
+    gemm_q_codebook_dp_kernel<T, BM, BN, WARPS_M, WARPS_N, MIN_BLOCKS, W_EVICT_FIRST>
         <<<grid, 256u, smem, stream>>>(w, x_qs, x_ds, target, tab, rows, k, m, m_pad, ld, split_k);
     err = cudaGetLastError();
     if (err != cudaSuccess) {
@@ -940,22 +953,36 @@ inline cudaError_t launch_codebook_dense(
     }
     constexpr bool k128 = cb_is_k128<T>();
     const uint8_t *wb = reinterpret_cast<const uint8_t *>(w);
+    const bool ef = gemm_q_weight_evict_first_enabled();
     if (m <= 16) {
         const int sk = cb_dense_split_k(rows, k, m, 64, 16, nsm, k128);
-        return launch_cb_dp<T, 64, 16, 4, 2, 2>(wb, x_qs, x_ds, dst, fixup, fixup_bytes, tab,
-                                                rows, k, m, ld, sk, device, stream);
+        return ef
+            ? launch_cb_dp<T, 64, 16, 4, 2, 2, true>(wb, x_qs, x_ds, dst, fixup, fixup_bytes, tab,
+                                                     rows, k, m, ld, sk, device, stream)
+            : launch_cb_dp<T, 64, 16, 4, 2, 2, false>(wb, x_qs, x_ds, dst, fixup, fixup_bytes, tab,
+                                                      rows, k, m, ld, sk, device, stream);
     } else if (m <= 32) {
         const int sk = cb_dense_split_k(rows, k, m, 64, 32, nsm, k128);
-        return launch_cb_dp<T, 64, 32, 4, 2, 2>(wb, x_qs, x_ds, dst, fixup, fixup_bytes, tab,
-                                                rows, k, m, ld, sk, device, stream);
+        return ef
+            ? launch_cb_dp<T, 64, 32, 4, 2, 2, true>(wb, x_qs, x_ds, dst, fixup, fixup_bytes, tab,
+                                                     rows, k, m, ld, sk, device, stream)
+            : launch_cb_dp<T, 64, 32, 4, 2, 2, false>(wb, x_qs, x_ds, dst, fixup, fixup_bytes, tab,
+                                                      rows, k, m, ld, sk, device, stream);
     } else if (m <= 64) {
         const int sk = cb_dense_split_k(rows, k, m, 64, 64, nsm, k128);
-        return launch_cb_dp<T, 64, 64, 4, 2, 2>(wb, x_qs, x_ds, dst, fixup, fixup_bytes, tab,
-                                                rows, k, m, ld, sk, device, stream);
+        return ef
+            ? launch_cb_dp<T, 64, 64, 4, 2, 2, true>(wb, x_qs, x_ds, dst, fixup, fixup_bytes, tab,
+                                                     rows, k, m, ld, sk, device, stream)
+            : launch_cb_dp<T, 64, 64, 4, 2, 2, false>(wb, x_qs, x_ds, dst, fixup, fixup_bytes, tab,
+                                                      rows, k, m, ld, sk, device, stream);
     } else {
         const int sk = cb_dense_split_k(rows, k, m, 128, 128, nsm, k128);
-        return launch_cb_dp<T, 128, 128, 4, 2, 1>(wb, x_qs, x_ds, dst, fixup, fixup_bytes, tab,
-                                                  rows, k, m, ld, sk, device, stream);
+        const bool single_tile_ef = (m <= 128) && ef;
+        return single_tile_ef
+            ? launch_cb_dp<T, 128, 128, 4, 2, 1, true>(wb, x_qs, x_ds, dst, fixup, fixup_bytes, tab,
+                                                       rows, k, m, ld, sk, device, stream)
+            : launch_cb_dp<T, 128, 128, 4, 2, 1, false>(wb, x_qs, x_ds, dst, fixup, fixup_bytes, tab,
+                                                        rows, k, m, ld, sk, device, stream);
     }
 }
 #endif  // GEMM_Q_DEFINE_DENSE_HELPERS
