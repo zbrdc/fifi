@@ -1903,6 +1903,79 @@ impl CudaContext {
         )
     }
 
+    /// Enqueues one BF16 matvec over caller-owned device ranges on `stream` with no wait.
+    pub(crate) fn bf16_gemv_launch_on(
+        &self,
+        stream: &DeviceStream,
+        codes: &DeviceBuffer,
+        shape: [usize; 2],
+        x: DeviceRange<'_>,
+        y: DeviceRange<'_>,
+        flag: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let need = self.checked_bf16_head(codes, shape, "cuda bf16 gemv launch")?;
+        let codes_range = self.raw_range(&codes.range(0, codes.bytes())?)?;
+        let xr = self.raw_range(&x)?;
+        let yr = self.raw_range(&y)?;
+        let fr = self.raw_range(&flag)?;
+        native::validate_range_gemv_workspace(
+            codes_range,
+            codes_range.bytes(),
+            align_of::<u16>(),
+            xr,
+            yr,
+            fr,
+            need,
+        )
+        .map_err(|_| {
+            EngError::BadRequest(
+                "cuda bf16 gemv launch: misaligned, undersized, or overlapping ranges".into(),
+            )
+        })?;
+        self.launch_on(stream, |raw| {
+            native::bf16_gemv_launch_ranges(codes_range, shape, xr, yr, fr, raw)
+        })
+    }
+
+    /// Enqueues one F8_E4M3 matvec over caller-owned device ranges on `stream` with no wait.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "forwards scale, shape, and device ranges"
+    )]
+    pub(crate) fn f8_gemv_launch_on(
+        &self,
+        stream: &DeviceStream,
+        codes: &DeviceBuffer,
+        weight_scale: f32,
+        shape: [usize; 2],
+        x: DeviceRange<'_>,
+        y: DeviceRange<'_>,
+        flag: DeviceRange<'_>,
+    ) -> Result<(), EngError> {
+        let need = self.checked_f8_head(codes, weight_scale, shape, "cuda f8 gemv launch")?;
+        let codes_range = self.raw_range(&codes.range(0, codes.bytes())?)?;
+        let xr = self.raw_range(&x)?;
+        let yr = self.raw_range(&y)?;
+        let fr = self.raw_range(&flag)?;
+        native::validate_range_gemv_workspace(
+            codes_range,
+            codes_range.bytes(),
+            1,
+            xr,
+            yr,
+            fr,
+            need,
+        )
+        .map_err(|_| {
+            EngError::BadRequest(
+                "cuda f8 gemv launch: misaligned, undersized, or overlapping ranges".into(),
+            )
+        })?;
+        self.launch_on(stream, |raw| {
+            native::f8_gemv_launch_ranges(codes_range, weight_scale, shape, xr, yr, fr, raw)
+        })
+    }
+
     /// Projects one BF16 resident row on the device and returns the 60-byte compact row score.
     pub(crate) fn bf16_matvec_row_score(
         &self,

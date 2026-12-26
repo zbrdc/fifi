@@ -564,8 +564,19 @@ impl F32MambaMirror {
     }
 }
 
+/// Resident BF16 or F8_E4M3 linear weight view for stream-chained Mamba-2 projections.
+#[cfg(feature = "native-cuda")]
+#[derive(Clone, Copy)]
+pub(crate) struct F32MambaLinear<'a> {
+    pub(crate) codes: &'a DeviceBuffer,
+    pub(crate) shape: [usize; 2],
+    pub(crate) scale: f32,
+    pub(crate) is_bf16: bool,
+}
+
 /// Host little-endian F32 weight slices for one Mamba-2 layer uploaded once by [`F32MambaDeviceStep`].
 #[cfg(feature = "native-cuda")]
+#[derive(Clone, Copy)]
 pub(crate) struct F32MambaWeights<'a> {
     pub(crate) conv_weight: &'a [u8],
     pub(crate) conv_bias: &'a [u8],
@@ -610,6 +621,39 @@ fn check_f32_bytes_finite(bytes: &[u8], label: &str) -> Result<(), EngError> {
 }
 
 #[cfg(feature = "native-cuda")]
+fn validate_linear(w: F32MambaLinear<'_>, layer_key: &str, label: &str) -> Result<(), EngError> {
+    let elem_bytes = if w.is_bf16 { 2usize } else { 1usize };
+    let want_bytes = w.shape[0]
+        .checked_mul(w.shape[1])
+        .and_then(|n| n.checked_mul(elem_bytes))
+        .ok_or_else(|| {
+            EngError::BadRequest(format!("step mamba: {layer_key} {label} size overflow"))
+        })?;
+    if w.codes.bytes() != want_bytes || (!w.is_bf16 && (!w.scale.is_finite() || w.scale <= 0.0)) {
+        return Err(EngError::BadRequest(format!(
+            "step mamba: invalid {label} bytes or scale for {layer_key}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+fn launch_linear(
+    ctx: &crate::kernels::cuda::CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    w: F32MambaLinear<'_>,
+    x: DeviceRange<'_>,
+    y: DeviceRange<'_>,
+    flag: DeviceRange<'_>,
+) -> Result<(), EngError> {
+    if w.is_bf16 {
+        ctx.bf16_gemv_launch_on(stream, w.codes, w.shape, x, y, flag)
+    } else {
+        ctx.f8_gemv_launch_on(stream, w.codes, w.scale, w.shape, x, y, flag)
+    }
+}
+
+#[cfg(feature = "native-cuda")]
 #[allow(
     clippy::too_many_arguments,
     reason = "device launch helper forwards validated Mamba-2 buffers and dims"
@@ -619,6 +663,41 @@ fn launch_step_with(
     stream: &crate::kernels::cuda::DeviceStream,
     weights: &SmallMambaWeights,
     nonfinite: &DeviceBuffer,
+    layer_key: &str,
+    dims: MambaDims,
+    conv_state: DeviceRange<'_>,
+    ssm_state: DeviceRange<'_>,
+    proj_row: DeviceRange<'_>,
+    conv_out: DeviceRange<'_>,
+    scan: DeviceRange<'_>,
+    normed: DeviceRange<'_>,
+) -> Result<(), EngError> {
+    launch_step_with_flag(
+        ctx,
+        stream,
+        weights,
+        nonfinite.range(0, F32)?,
+        layer_key,
+        dims,
+        conv_state,
+        ssm_state,
+        proj_row,
+        conv_out,
+        scan,
+        normed,
+    )
+}
+
+#[cfg(feature = "native-cuda")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "device launch helper forwards validated Mamba-2 buffers, flag range, and dims"
+)]
+fn launch_step_with_flag(
+    ctx: &crate::kernels::cuda::CudaContext,
+    stream: &crate::kernels::cuda::DeviceStream,
+    weights: &SmallMambaWeights,
+    nf: DeviceRange<'_>,
     layer_key: &str,
     dims: MambaDims,
     conv_state: DeviceRange<'_>,
@@ -638,7 +717,6 @@ fn launch_step_with(
     let grouped = dims.grouped_state();
     let conv_dim = dims.conv_dim();
     let group_size = inner / dims.n_groups;
-    let nf = nonfinite.range(0, F32)?;
     let conv_w = weights.conv_weight.range(0, dims.ring_floats() * F32)?;
     let conv_b = weights.conv_bias.range(0, conv_dim * F32)?;
     let dt_b = weights.dt_bias.range(0, dims.num_heads * F32)?;
@@ -708,8 +786,13 @@ pub(crate) struct F32MambaDeviceStep {
     conv_out: Option<DeviceBuffer>,
     scan: Option<DeviceBuffer>,
     normed: Option<DeviceBuffer>,
+    norm_in: Option<DeviceBuffer>,
+    /// Contiguous `[out (hidden*4) | in_flag (4) | out_flag (4) | step_nf (4)]` for 1-sync D2H.
+    out_pack: Option<DeviceBuffer>,
     nonfinite: DeviceBuffer,
     proj_host_bytes: Vec<u8>,
+    norm_host_bytes: Vec<u8>,
+    out_pack_host_bytes: Vec<u8>,
 }
 
 #[cfg(feature = "native-cuda")]
@@ -726,8 +809,12 @@ impl F32MambaDeviceStep {
             conv_out: None,
             scan: None,
             normed: None,
+            norm_in: None,
+            out_pack: None,
             nonfinite,
             proj_host_bytes: Vec::new(),
+            norm_host_bytes: Vec::new(),
+            out_pack_host_bytes: Vec::new(),
         })
     }
 
@@ -991,6 +1078,155 @@ impl F32MambaDeviceStep {
         normed_buf.read_at(&self.stream, 0, &mut normed_bytes)?;
         check_f32_bytes_finite(&normed_bytes, "normed output")?;
         Ok(normed_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect())
+    }
+
+    /// Runs `in_proj`, Mamba-2 conv1d/SSM/norm, and `out_proj` on one stream with one sync.
+    ///
+    /// Copies `mirror.active[slot]` into `mirror.next[slot]` on the first touch of the step.
+    /// Call [`F32MambaMirror::abort`] on error after staging.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "forwards mirror slot, weights, resident projections, and input slice"
+    )]
+    pub(crate) fn step_mirror_chained(
+        &mut self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        mirror: &mut F32MambaMirror,
+        slot: usize,
+        layer_key: &str,
+        dims: MambaDims,
+        weights: F32MambaWeights<'_>,
+        in_proj: F32MambaLinear<'_>,
+        out_proj: F32MambaLinear<'_>,
+        norm_row: &[f32],
+    ) -> Result<Vec<f32>, EngError> {
+        dims.validate()?;
+        let inner = dims.inner_size();
+        let conv_dim = dims.conv_dim();
+        let proj_dim = dims.proj_dim();
+        let hidden = norm_row.len();
+        if !mirror.device_valid || slot >= mirror.active.len() || mirror.dims[slot] != dims {
+            return Err(EngError::BadRequest(format!(
+                "step mamba: device mirror not ready for {layer_key} slot {slot}"
+            )));
+        }
+        if hidden == 0
+            || in_proj.shape != [proj_dim, hidden]
+            || out_proj.shape != [hidden, inner]
+            || norm_row.iter().any(|v| !v.is_finite())
+        {
+            return Err(EngError::BadRequest(format!(
+                "step mamba: invalid chained input or projection shape for {layer_key}"
+            )));
+        }
+        validate_linear(in_proj, layer_key, "in_proj")?;
+        validate_linear(out_proj, layer_key, "out_proj")?;
+        let hidden_b = hidden.checked_mul(F32).ok_or_else(|| {
+            EngError::BadRequest("step mamba: hidden vector byte size overflow".into())
+        })?;
+        let pack_b = hidden_b.checked_add(3 * F32).ok_or_else(|| {
+            EngError::BadRequest("step mamba: chained output pack size overflow".into())
+        })?;
+        let proj_b = proj_dim.checked_mul(F32).ok_or_else(|| {
+            EngError::BadRequest("step mamba: proj row byte size overflow".into())
+        })?;
+        let inner_b = inner.checked_mul(F32).ok_or_else(|| {
+            EngError::BadRequest("step mamba: inner vector byte size overflow".into())
+        })?;
+        let conv_out_b = conv_dim.checked_mul(F32).ok_or_else(|| {
+            EngError::BadRequest("step mamba: conv output byte size overflow".into())
+        })?;
+        self.ensure_weights(ctx, layer_key, dims, weights)?;
+        if !mirror.staged[slot] {
+            let src = &mirror.active[slot];
+            let dst = &mirror.next[slot];
+            ctx.copy_device_nonoverlapping(
+                &self.stream,
+                src.conv.range(0, src.conv_bytes)?,
+                dst.conv.range(0, dst.conv_bytes)?,
+            )?;
+            ctx.copy_device_nonoverlapping(
+                &self.stream,
+                src.ssm.range(0, src.ssm_bytes)?,
+                dst.ssm.range(0, dst.ssm_bytes)?,
+            )?;
+            mirror.staged[slot] = true;
+        }
+        self.norm_host_bytes.clear();
+        self.norm_host_bytes.reserve(hidden_b);
+        for v in norm_row {
+            self.norm_host_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let _ = ensure_dev_buf(&mut self.norm_in, ctx, hidden_b)?;
+        let _ = ensure_dev_buf(&mut self.proj, ctx, proj_b)?;
+        let _ = ensure_dev_buf(&mut self.conv_out, ctx, conv_out_b)?;
+        let _ = ensure_dev_buf(&mut self.scan, ctx, inner_b)?;
+        let _ = ensure_dev_buf(&mut self.normed, ctx, inner_b)?;
+        let _ = ensure_dev_buf(&mut self.out_pack, ctx, pack_b)?;
+        let norm_in_buf = self.norm_in.as_ref().expect("norm_in allocated");
+        let proj_buf = self.proj.as_ref().expect("proj allocated");
+        let conv_out_buf = self.conv_out.as_ref().expect("conv_out allocated");
+        let scan_buf = self.scan.as_ref().expect("scan allocated");
+        let normed_buf = self.normed.as_ref().expect("normed allocated");
+        let pack_buf = self.out_pack.as_ref().expect("out_pack allocated");
+        let dev_weights = self.small_weights.get(layer_key).ok_or_else(|| {
+            EngError::BadRequest(format!("step mamba: weights not uploaded for {layer_key}"))
+        })?;
+        let target = &mirror.next[slot];
+        norm_in_buf.write_at_enqueue(&self.stream, 0, &self.norm_host_bytes)?;
+        launch_linear(
+            ctx,
+            &self.stream,
+            in_proj,
+            norm_in_buf.range(0, hidden_b)?,
+            proj_buf.range(0, proj_b)?,
+            pack_buf.range(hidden_b, F32)?,
+        )?;
+        let step_nf = pack_buf.range(hidden_b + 2 * F32, F32)?;
+        pack_buf.zero_at(&self.stream, hidden_b + 2 * F32, F32)?;
+        launch_step_with_flag(
+            ctx,
+            &self.stream,
+            dev_weights,
+            step_nf,
+            layer_key,
+            dims,
+            target.conv.range(0, target.conv_bytes)?,
+            target.ssm.range(0, target.ssm_bytes)?,
+            proj_buf.range(0, proj_b)?,
+            conv_out_buf.range(0, conv_out_b)?,
+            scan_buf.range(0, inner_b)?,
+            normed_buf.range(0, inner_b)?,
+        )?;
+        launch_linear(
+            ctx,
+            &self.stream,
+            out_proj,
+            normed_buf.range(0, inner_b)?,
+            pack_buf.range(0, hidden_b)?,
+            pack_buf.range(hidden_b + F32, F32)?,
+        )?;
+        // One blocking read drains the stream and transfers output plus all three flag words.
+        self.out_pack_host_bytes.resize(pack_b, 0);
+        pack_buf.read_at(&self.stream, 0, &mut self.out_pack_host_bytes)?;
+        let flags = &self.out_pack_host_bytes[hidden_b..pack_b];
+        let in_nf = u32::from_ne_bytes(flags[0..F32].try_into().expect("in flag"));
+        let out_nf = u32::from_ne_bytes(flags[F32..2 * F32].try_into().expect("out flag"));
+        let step_nf_val =
+            u32::from_ne_bytes(flags[2 * F32..3 * F32].try_into().expect("step flag"));
+        if in_nf != 0 || out_nf != 0 || step_nf_val != 0 {
+            return Err(EngError::BadRequest(
+                "step mamba: non-finite value produced on chained device path".into(),
+            ));
+        }
+        let out_bytes = &self.out_pack_host_bytes[..hidden_b];
+        check_f32_bytes_finite(out_bytes, "chained output")?;
+        Ok(out_bytes
             .as_chunks::<4>()
             .0
             .iter()
@@ -1585,5 +1821,348 @@ mod tests {
         eprintln!(
             "nemotron35_mamba_23layers: cpu={cpu_ms:.3}ms roundtrip={rt_ms:.3}ms mirror={mir_ms:.3}ms device_resident={dev_ms:.3}ms"
         );
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[test]
+    fn f32_mamba_chained_bf16_and_f8_match_host_and_reject_bad_calls() {
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("CUDA context");
+        let dims = MambaDims {
+            num_heads: 2,
+            head_dim: 4,
+            state_size: 4,
+            n_groups: 1,
+            conv_kernel: 4,
+            eps: 1e-5,
+            time_step_min: 0.001,
+        };
+        let hidden = 8usize;
+        let proj_dim = dims.proj_dim();
+        let inner = dims.inner_size();
+        let norm_row = det_f32(hidden, 10, 0.3);
+        let conv_w = det_f32(dims.ring_floats(), 11, 0.2);
+        let conv_b = det_f32(dims.conv_dim(), 12, 0.1);
+        let dt_b = det_f32(dims.num_heads, 13, 0.4);
+        let a_log = det_f32(dims.num_heads, 14, 0.4);
+        let d_skip = det_f32(dims.num_heads, 15, 0.4);
+        let norm_w = det_f32(inner, 16, 0.5);
+        let init_conv_f = det_f32(dims.ring_floats(), 17, 0.1);
+        let init_ssm_f = det_f32(dims.record_floats(), 18, 0.05);
+        let (cw_b, cb_b, dt_b_b, a_b, d_b, n_b) = (
+            f32_le(&conv_w),
+            f32_le(&conv_b),
+            f32_le(&dt_b),
+            f32_le(&a_log),
+            f32_le(&d_skip),
+            f32_le(&norm_w),
+        );
+        let (init_conv, init_ssm) = (f32_le(&init_conv_f), f32_le(&init_ssm_f));
+
+        let bf16_pack = |vals: &[f32]| -> (Vec<u8>, Vec<f32>) {
+            let mut bytes = Vec::with_capacity(vals.len() * 2);
+            let mut decoded = Vec::with_capacity(vals.len());
+            for v in vals {
+                let b = (v.to_bits() >> 16) as u16;
+                bytes.extend_from_slice(&b.to_le_bytes());
+                decoded.push(f32::from_bits(u32::from(b) << 16));
+            }
+            (bytes, decoded)
+        };
+        let host_mv = |w: &[f32], rows: usize, cols: usize, x: &[f32]| -> Vec<f32> {
+            (0..rows)
+                .map(|r| {
+                    let mut s = 0.0f32;
+                    for c in 0..cols {
+                        s += w[r * cols + c] * x[c];
+                    }
+                    s
+                })
+                .collect()
+        };
+
+        let (in_b, in_dec) = bf16_pack(&det_f32(proj_dim * hidden, 19, 0.2));
+        let (out_b, out_dec) = bf16_pack(&det_f32(hidden * inner, 20, 0.2));
+        let d_in_bf16 = ctx.upload(&in_b).unwrap();
+        let d_out_bf16 = ctx.upload(&out_b).unwrap();
+        let mut runner = F32MambaDeviceStep::new(&ctx).unwrap();
+        let mut mirror = F32MambaMirror::new(&ctx, &runner, &[dims]).unwrap();
+        runner
+            .upload_mirror(&mut mirror, &[init_conv.as_slice()], &[init_ssm.as_slice()])
+            .unwrap();
+        let fw = F32MambaWeights {
+            conv_weight: &cw_b,
+            conv_bias: &cb_b,
+            dt_bias: &dt_b_b,
+            a_log: &a_b,
+            d: &d_b,
+            norm: &n_b,
+        };
+        let in_l = F32MambaLinear {
+            codes: &d_in_bf16,
+            shape: [proj_dim, hidden],
+            scale: 1.0,
+            is_bf16: true,
+        };
+        let out_l = F32MambaLinear {
+            codes: &d_out_bf16,
+            shape: [hidden, inner],
+            scale: 1.0,
+            is_bf16: true,
+        };
+        let mut ref_c = init_conv_f.clone();
+        let mut ref_s = init_ssm_f.clone();
+        let ref_proj = host_mv(&in_dec, proj_dim, hidden, &norm_row);
+        let ref_normed = cpu_mamba_step_ref(
+            dims, &ref_proj, &conv_w, &conv_b, &dt_b, &a_log, &d_skip, &norm_w, &mut ref_c,
+            &mut ref_s,
+        );
+        let want_out = host_mv(&out_dec, hidden, inner, &ref_normed);
+
+        // Overlap rejection on stream-launch helper must return host error without latching device.
+        let tmp_flag = ctx.allocate(F32).unwrap();
+        let tmp_x = ctx.allocate(hidden * F32).unwrap();
+        let tmp_y = ctx.allocate(proj_dim * F32).unwrap();
+        let stream = ctx.stream().unwrap();
+        assert!(
+            ctx.bf16_gemv_launch_on(
+                &stream,
+                &d_in_bf16,
+                [proj_dim, hidden],
+                tmp_x.range(0, hidden * F32).unwrap(),
+                tmp_x.range(0, hidden * F32).unwrap(),
+                tmp_flag.range(0, F32).unwrap(),
+            )
+            .is_err()
+        );
+        // NaN norm_row rejected before staging mirror.
+        let mut bad_norm = norm_row.clone();
+        bad_norm[0] = f32::NAN;
+        assert!(
+            runner
+                .step_mirror_chained(
+                    &ctx,
+                    &mut mirror,
+                    0,
+                    "bf16",
+                    dims,
+                    fw,
+                    F32MambaLinear {
+                        codes: &d_in_bf16,
+                        shape: [proj_dim, hidden],
+                        scale: 1.0,
+                        is_bf16: true,
+                    },
+                    F32MambaLinear {
+                        codes: &d_out_bf16,
+                        shape: [hidden, inner],
+                        scale: 1.0,
+                        is_bf16: true,
+                    },
+                    &bad_norm,
+                )
+                .is_err()
+        );
+        assert!(!mirror.staged[0]);
+
+        let got = runner
+            .step_mirror_chained(
+                &ctx,
+                &mut mirror,
+                0,
+                "bf16",
+                dims,
+                fw,
+                in_l,
+                out_l,
+                &norm_row,
+            )
+            .unwrap();
+        mirror.commit();
+        let (gc, gs) = runner.download_mirror(&mirror).unwrap();
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max)
+        };
+        assert!(max_diff(&got, &want_out) < 1e-4);
+        assert!(max_diff(&bytes_to_f32(&gc[0]), &ref_c) < 1e-5);
+        assert!(max_diff(&bytes_to_f32(&gs[0]), &ref_s) < 1e-5);
+
+        // F8_E4M3 chained parity (0x38 = 1.0, 0xb8 = -1.0, 0x30 = 0.5).
+        let f8_in_codes: Vec<u8> = (0..proj_dim * hidden)
+            .map(|i| [0x38u8, 0xb8, 0x30][i % 3])
+            .collect();
+        let f8_out_codes: Vec<u8> = (0..hidden * inner)
+            .map(|i| [0x30u8, 0x38, 0xb8][i % 3])
+            .collect();
+        let f8_dec = |codes: &[u8], scale: f32| -> Vec<f32> {
+            codes
+                .iter()
+                .map(|c| match c {
+                    0x38 => 1.0 * scale,
+                    0xb8 => -1.0 * scale,
+                    0x30 => 0.5 * scale,
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+        let d_in_f8 = ctx.upload(&f8_in_codes).unwrap();
+        let d_out_f8 = ctx.upload(&f8_out_codes).unwrap();
+        assert!(
+            ctx.f8_gemv_launch_on(
+                &stream,
+                &d_in_f8,
+                0.25,
+                [proj_dim, hidden],
+                tmp_x.range(0, hidden * F32).unwrap(),
+                tmp_y.range(0, proj_dim * F32).unwrap(),
+                tmp_x.range(0, F32).unwrap(),
+            )
+            .is_err()
+        );
+        let mut f8_c = init_conv_f;
+        let mut f8_s = init_ssm_f;
+        let f8_proj = host_mv(&f8_dec(&f8_in_codes, 0.25), proj_dim, hidden, &norm_row);
+        let f8_normed = cpu_mamba_step_ref(
+            dims, &f8_proj, &conv_w, &conv_b, &dt_b, &a_log, &d_skip, &norm_w, &mut f8_c, &mut f8_s,
+        );
+        let f8_want = host_mv(&f8_dec(&f8_out_codes, 0.5), hidden, inner, &f8_normed);
+        runner
+            .upload_mirror(&mut mirror, &[init_conv.as_slice()], &[init_ssm.as_slice()])
+            .unwrap();
+        let f8_got = runner
+            .step_mirror_chained(
+                &ctx,
+                &mut mirror,
+                0,
+                "f8",
+                dims,
+                F32MambaWeights {
+                    conv_weight: &cw_b,
+                    conv_bias: &cb_b,
+                    dt_bias: &dt_b_b,
+                    a_log: &a_b,
+                    d: &d_b,
+                    norm: &n_b,
+                },
+                F32MambaLinear {
+                    codes: &d_in_f8,
+                    shape: [proj_dim, hidden],
+                    scale: 0.25,
+                    is_bf16: false,
+                },
+                F32MambaLinear {
+                    codes: &d_out_f8,
+                    shape: [hidden, inner],
+                    scale: 0.5,
+                    is_bf16: false,
+                },
+                &norm_row,
+            )
+            .unwrap();
+        assert!(max_diff(&f8_got, &f8_want) < 1e-4);
+        // Abort keeps active unchanged; commit matches host F8 conv/ssm state.
+        mirror.abort();
+        let (ac, _) = runner.download_mirror(&mirror).unwrap();
+        assert_eq!(ac[0], init_conv);
+        let f8_got2 = runner
+            .step_mirror_chained(
+                &ctx,
+                &mut mirror,
+                0,
+                "f8",
+                dims,
+                fw,
+                F32MambaLinear {
+                    codes: &d_in_f8,
+                    shape: [proj_dim, hidden],
+                    scale: 0.25,
+                    is_bf16: false,
+                },
+                F32MambaLinear {
+                    codes: &d_out_f8,
+                    shape: [hidden, inner],
+                    scale: 0.5,
+                    is_bf16: false,
+                },
+                &norm_row,
+            )
+            .unwrap();
+        mirror.commit();
+        let (fc, fs) = runner.download_mirror(&mirror).unwrap();
+        assert!(max_diff(&f8_got2, &f8_want) < 1e-4);
+        assert!(max_diff(&bytes_to_f32(&fc[0]), &f8_c) < 1e-5);
+        assert!(max_diff(&bytes_to_f32(&fs[0]), &f8_s) < 1e-5);
+
+        // Device-side non-finite rejection on BF16 (0x7fc0) and F8 (0x7f) weights + bad scale.
+        assert!(
+            ctx.f8_gemv_launch_on(
+                &stream,
+                &d_in_f8,
+                0.0,
+                [proj_dim, hidden],
+                tmp_x.range(0, hidden * F32).unwrap(),
+                tmp_y.range(0, proj_dim * F32).unwrap(),
+                tmp_flag.range(0, F32).unwrap(),
+            )
+            .is_err()
+        );
+        let mut nan_bf16 = in_b;
+        nan_bf16[0] = 0xc0;
+        nan_bf16[1] = 0x7f;
+        let d_nan_bf16 = ctx.upload(&nan_bf16).unwrap();
+        assert!(
+            runner
+                .step_mirror_chained(
+                    &ctx,
+                    &mut mirror,
+                    0,
+                    "bf16",
+                    dims,
+                    fw,
+                    F32MambaLinear {
+                        codes: &d_nan_bf16,
+                        shape: [proj_dim, hidden],
+                        scale: 1.0,
+                        is_bf16: true,
+                    },
+                    out_l,
+                    &norm_row,
+                )
+                .is_err()
+        );
+        mirror.abort();
+        let mut nan_f8 = f8_out_codes;
+        nan_f8[0] = 0x7f;
+        let d_nan_f8 = ctx.upload(&nan_f8).unwrap();
+        assert!(
+            runner
+                .step_mirror_chained(
+                    &ctx,
+                    &mut mirror,
+                    0,
+                    "f8",
+                    dims,
+                    fw,
+                    F32MambaLinear {
+                        codes: &d_in_f8,
+                        shape: [proj_dim, hidden],
+                        scale: 0.25,
+                        is_bf16: false,
+                    },
+                    F32MambaLinear {
+                        codes: &d_nan_f8,
+                        shape: [hidden, inner],
+                        scale: 0.5,
+                        is_bf16: false,
+                    },
+                    &norm_row,
+                )
+                .is_err()
+        );
+        mirror.abort();
+        // Verify rejected host/device errors never latched CUDA TERMINAL.
+        ctx.ensure_usable().expect("CUDA context remains usable");
     }
 }

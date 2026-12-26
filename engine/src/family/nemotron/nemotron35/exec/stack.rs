@@ -2842,9 +2842,6 @@ fn run_mamba_row(
         };
         let hidden_vec = read(hidden, &[1, width])?;
         let norm_vec = read(&rms_norm(hidden, norm, c.eps)?, &[1, width])?;
-        let projected = projector
-            .linear_by_name(&in_name, &norm_vec)
-            .unwrap_or_else(|| projector.linear(&w.input, &norm_vec))?;
         fn host(t: &Tensor) -> Result<&[u8], EngError> {
             t.host_bytes()
                 .ok_or_else(|| invalid("mamba tensor not host-backed"))
@@ -2864,15 +2861,26 @@ fn run_mamba_row(
         let mirror = mirror_guard
             .as_mut()
             .ok_or_else(|| invalid("mamba device mirror not prepared"))?;
-        let normed = match projector {
-            StackProjector::Cuda(cuda) => {
-                cuda.mamba_step_mirror(mirror, slot, prefix, dims, fw, &projected)?
-            }
-            StackProjector::Host(_) => unreachable!(),
+        let mut out = if let StackProjector::Cuda(cuda) = projector
+            && cuda.has_resident_mamba_projs(&in_name, &out_name)
+        {
+            cuda.mamba_step_mirror_chained(
+                mirror, slot, prefix, dims, fw, &in_name, &out_name, &norm_vec,
+            )?
+        } else {
+            let projected = projector
+                .linear_by_name(&in_name, &norm_vec)
+                .unwrap_or_else(|| projector.linear(&w.input, &norm_vec))?;
+            let normed = match projector {
+                StackProjector::Cuda(cuda) => {
+                    cuda.mamba_step_mirror(mirror, slot, prefix, dims, fw, &projected)?
+                }
+                StackProjector::Host(_) => unreachable!(),
+            };
+            projector
+                .linear_by_name(&out_name, &normed)
+                .unwrap_or_else(|| projector.linear(&w.output, &normed))?
         };
-        let mut out = projector
-            .linear_by_name(&out_name, &normed)
-            .unwrap_or_else(|| projector.linear(&w.output, &normed))?;
         if out.len() != width as usize {
             return Err(invalid("mamba output projection length mismatch"));
         }

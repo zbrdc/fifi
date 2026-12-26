@@ -1681,6 +1681,133 @@ pub(super) fn linear_f32_launch(
     checked(status, stage)
 }
 
+/// Validates extents, alignment, overflow, and pairwise disjointness for range-based GEMV launch.
+pub(super) fn validate_range_gemv_workspace(
+    codes: RawRange<'_>,
+    codes_bytes: usize,
+    codes_align: usize,
+    x: RawRange<'_>,
+    y: RawRange<'_>,
+    flag: RawRange<'_>,
+    need: Activations,
+) -> Result<(), DeviceFailure> {
+    let apart = |a: RawRange<'_>, a_bytes: usize, b: RawRange<'_>, b_bytes: usize| -> bool {
+        let aa = a.address() as usize;
+        let ba = b.address() as usize;
+        match (aa.checked_add(a_bytes), ba.checked_add(b_bytes)) {
+            (Some(ae), Some(be)) => ae <= ba || be <= aa,
+            _ => false,
+        }
+    };
+    let ok_align = |r: RawRange<'_>, align: usize| (r.address() as usize).is_multiple_of(align);
+    let f32_align = align_of::<f32>();
+    if codes.bytes() != codes_bytes
+        || !ok_align(codes, codes_align)
+        || !ok_align(x, f32_align)
+        || !ok_align(y, f32_align)
+        || !ok_align(flag, align_of::<u32>())
+        || x.bytes() < need.x
+        || y.bytes() < need.y
+        || flag.bytes() < need.xf
+        || !apart(codes, codes_bytes, x, need.x)
+        || !apart(codes, codes_bytes, y, need.y)
+        || !apart(codes, codes_bytes, flag, need.xf)
+        || !apart(x, need.x, y, need.y)
+        || !apart(x, need.x, flag, need.xf)
+        || !apart(y, need.y, flag, need.xf)
+    {
+        return Err(invalid_argument());
+    }
+    Ok(())
+}
+
+fn range_gemv_workspace(
+    codes: RawRange<'_>,
+    codes_bytes: usize,
+    codes_align: usize,
+    x: RawRange<'_>,
+    y: RawRange<'_>,
+    flag: RawRange<'_>,
+    need: Activations,
+) -> Result<(*const f32, WorkspaceRaw), DeviceFailure> {
+    validate_range_gemv_workspace(codes, codes_bytes, codes_align, x, y, flag, need)?;
+    let workspace = WorkspaceRaw {
+        x: x.address(),
+        x_bytes: x.bytes(),
+        xf: flag.address(),
+        xf_bytes: flag.bytes(),
+        y: y.address(),
+        y_bytes: y.bytes(),
+    };
+    Ok((x.address().cast::<f32>(), workspace))
+}
+
+/// Launches one BF16 matvec from caller-owned `x` into `y` (flag in `flag`) on `stream`.
+pub(super) fn bf16_gemv_launch_ranges(
+    codes: RawRange<'_>,
+    shape: [usize; 2],
+    x: RawRange<'_>,
+    y: RawRange<'_>,
+    flag: RawRange<'_>,
+    stream: &resident::RawStream,
+) -> Result<(), DeviceFailure> {
+    let (codes_bytes, need) = bf16_matvec_bytes(shape).ok_or_else(invalid_argument)?;
+    let (x_ptr, workspace) =
+        range_gemv_workspace(codes, codes_bytes, align_of::<u16>(), x, y, flag, need)?;
+    let mut stage = STAGE_NONE;
+    // SAFETY: `RawRange` guarantees `offset + bytes <= alloc`, and `validate_range_gemv_workspace`
+    // proved alignment, exact `codes_bytes`, minimum extents, and pairwise disjointness.
+    let status = unsafe {
+        bf16_gemv_launch_raw(
+            codes.address(),
+            codes.bytes(),
+            shape[0],
+            shape[1],
+            x_ptr,
+            need.x,
+            &workspace,
+            stream.as_ptr(),
+            &mut stage,
+        )
+    };
+    checked(status, stage)
+}
+
+/// Launches one F8_E4M3 matvec from caller-owned `x` into `y` (flag in `flag`) on `stream`.
+pub(super) fn f8_gemv_launch_ranges(
+    codes: RawRange<'_>,
+    weight_scale: f32,
+    shape: [usize; 2],
+    x: RawRange<'_>,
+    y: RawRange<'_>,
+    flag: RawRange<'_>,
+    stream: &resident::RawStream,
+) -> Result<(), DeviceFailure> {
+    let (codes_bytes, need) = f8_matvec_bytes(shape).ok_or_else(invalid_argument)?;
+    if !weight_scale.is_finite() || weight_scale <= 0.0 {
+        return Err(invalid_argument());
+    }
+    let (x_ptr, workspace) = range_gemv_workspace(codes, codes_bytes, 1, x, y, flag, need)?;
+    let mut stage = STAGE_NONE;
+    // SAFETY: `RawRange` guarantees `offset + bytes <= alloc`, and `validate_range_gemv_workspace`
+    // proved alignment, exact `codes_bytes`, minimum extents, and pairwise disjointness.
+    let status = unsafe {
+        f8_gemv_launch_raw(
+            codes.address(),
+            codes.bytes(),
+            weight_scale,
+            shape[0],
+            shape[1],
+            x_ptr,
+            need.x,
+            &workspace,
+            stream.as_ptr(),
+            &mut stage,
+        )
+    };
+    checked(status, stage)
+}
+
 /// Launches one BF16 matvec from `workspace.x` into `workspace.y` (flag in `workspace.xf`).
 pub(super) fn bf16_gemv_launch(
     codes: &RawDevice,

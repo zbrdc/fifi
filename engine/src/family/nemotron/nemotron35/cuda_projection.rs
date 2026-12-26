@@ -22,7 +22,9 @@ use crate::{
     EngError,
     family::{
         project::Projector,
-        step::mamba::{F32MambaDeviceStep, F32MambaMirror, F32MambaWeights, MambaDims},
+        step::mamba::{
+            F32MambaDeviceStep, F32MambaLinear, F32MambaMirror, F32MambaWeights, MambaDims,
+        },
     },
     kernels::cuda::CudaContext,
     kernels::cuda::DeviceBuffer,
@@ -420,6 +422,67 @@ impl CudaProjector {
             runner.upload_mirror(m, rings, records)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn has_resident_mamba_projs(&self, in_name: &str, out_name: &str) -> bool {
+        self.is_dense_resident(in_name) && self.is_dense_resident(out_name)
+    }
+
+    /// Runs `in_proj`, Mamba-2 conv1d/SSM/norm, and `out_proj` on one stream with one sync.
+    #[allow(clippy::too_many_arguments, reason = "forwards chained Mamba-2 inputs")]
+    pub(crate) fn mamba_step_mirror_chained(
+        &mut self,
+        mirror: &mut F32MambaMirror,
+        slot: usize,
+        layer_key: &str,
+        dims: MambaDims,
+        weights: F32MambaWeights<'_>,
+        in_name: &str,
+        out_name: &str,
+        norm_row: &[f32],
+    ) -> Result<Vec<f32>, EngError> {
+        let _timer = CallTimer::start(&self.clock);
+        let in_e = self
+            .resident_f8
+            .get(in_name)
+            .ok_or_else(|| invalid("mamba in_proj not device-resident"))?;
+        let out_e = self
+            .resident_f8
+            .get(out_name)
+            .ok_or_else(|| invalid("mamba out_proj not device-resident"))?;
+        if self.mamba_runner.is_none() {
+            self.mamba_runner = Some(F32MambaDeviceStep::new(&self.context)?);
+        }
+        let runner = self
+            .mamba_runner
+            .as_mut()
+            .expect("mamba runner initialized");
+        let in_w = F32MambaLinear {
+            codes: &in_e.codes,
+            shape: in_e.shape,
+            scale: in_e.scale,
+            is_bf16: in_e.is_bf16,
+        };
+        let out_w = F32MambaLinear {
+            codes: &out_e.codes,
+            shape: out_e.shape,
+            scale: out_e.scale,
+            is_bf16: out_e.is_bf16,
+        };
+        let out = runner.step_mirror_chained(
+            &self.context,
+            mirror,
+            slot,
+            layer_key,
+            dims,
+            weights,
+            in_w,
+            out_w,
+            norm_row,
+        )?;
+        self.device_mamba_steps
+            .set(self.device_mamba_steps.get() + 1);
+        Ok(out)
     }
 
     /// Runs one Mamba-2 conv1d/SSM/gated-norm step on `mirror` and increments
