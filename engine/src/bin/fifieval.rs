@@ -30,22 +30,18 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use fifi::eval::corpus::{self, DocumentRecord};
-use fifi::eval::metrics::{self, CorpusSummary, DocumentMetrics, SourceSpan};
-use fifi::eval::provenance::{
-    ComparisonMode, CorpusRef, EngineRef, ModelRef, RunRecord, RunResults, ScoringPolicy,
-    TokenizerRef, check_comparison_compatibility,
+use fifi::eval::{
+    ComparisonMode, CorpusManifest, CorpusRef, CorpusSummary, DOCUMENTS_DIR, DocumentMetrics,
+    DocumentRecord, EngineRef, GpuSample, LN2, ModelRef, ParetoPoint, RunPerformance, RunRecord,
+    RunResults, RunState, SCHEMA_VERSION, STATE_FILE, Scorecard, ScoringPolicy, SelectionRef,
+    ShardRef, SourceSpan, StoredDocument, TokenizerRef, bootstrap, check_comparison_compatibility,
+    compare, containment, decontamination_report, evaluate_parity_gate, holm,
+    integrate_gpu_samples, load_completed, load_corpus, numerical_policy_from_system_engine,
+    paired_deltas, pareto_frontier, parse_nvidia_smi_csv_line, placement_policy_from_system_engine,
+    read_json, record_digest, representation_policy_of, same_corpus, same_policy, select_shard,
+    shingles, sign_test, summarize, summarize_latencies_ms, validate_state, verify_corpus,
+    write_json_atomic,
 };
-use fifi::eval::resume::{
-    DOCUMENTS_DIR, RunState, STATE_FILE, SelectionRef, StoredDocument, load_completed, read_json,
-    same_corpus, same_policy, validate_state, write_json_atomic,
-};
-use fifi::eval::scorecard::{
-    self, GpuSample, ParetoPoint, RunPerformance, Scorecard, integrate_gpu_samples,
-    parse_nvidia_smi_csv_line, summarize_latencies_ms,
-};
-use fifi::eval::sharding::select_shard;
-use fifi::eval::stats;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -205,7 +201,7 @@ fn corpus_command(args: &[String]) -> Result<(), String> {
         "verify" => {
             let parsed = parse(&args[1..], &[], &["json"])?;
             let dir = positional_dir(&parsed, 0)?;
-            let verification = corpus::verify_corpus(&dir).map_err(|error| error.to_string())?;
+            let verification = verify_corpus(&dir).map_err(|error| error.to_string())?;
             if parsed.switches.contains("json") {
                 println!(
                     "{}",
@@ -249,11 +245,10 @@ fn corpus_command(args: &[String]) -> Result<(), String> {
             let width = optional_number(&parsed, "width", 13u32)?;
             let threshold = optional_number(&parsed, "threshold", 0.30f64)?;
             let (target_manifest, targets) =
-                corpus::load_corpus(&target_dir).map_err(|error| error.to_string())?;
+                load_corpus(&target_dir).map_err(|error| error.to_string())?;
             let (_, against_records) =
-                corpus::load_corpus(&against_dir).map_err(|error| error.to_string())?;
-            let report =
-                corpus::decontamination_report(&targets, &against_records, width, threshold);
+                load_corpus(&against_dir).map_err(|error| error.to_string())?;
+            let report = decontamination_report(&targets, &against_records, width, threshold);
             let value = json!({
                 "target_corpus": target_manifest.corpus_id,
                 "target_version": target_manifest.version,
@@ -687,9 +682,8 @@ fn validate_run_options(options: &RunOptions) -> Result<(), String> {
 }
 
 fn run_evaluation(options: &RunOptions) -> Result<(), String> {
-    let (manifest, records) =
-        corpus::load_corpus(&options.corpus).map_err(|error| error.to_string())?;
-    corpus::verify_corpus(&options.corpus).map_err(|error| error.to_string())?;
+    let (manifest, records) = load_corpus(&options.corpus).map_err(|error| error.to_string())?;
+    verify_corpus(&options.corpus).map_err(|error| error.to_string())?;
     let client = Client::new(&options.base_url, options.api_key.clone());
     let system = client.get("/v1/system")?;
     let engine = select_engine(&system, options)?;
@@ -731,7 +725,7 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
         shard: &shard,
     })?;
     let state = RunState {
-        schema_version: fifi::eval::SCHEMA_VERSION,
+        schema_version: SCHEMA_VERSION,
         run_id: run_record.run_id.clone(),
         corpus: run_record.corpus.clone(),
         model_sha256: run_record.model.sha256.clone(),
@@ -806,7 +800,7 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
     let latencies_ms = latencies_ms.into_inner().expect("latency lock");
     let (results, readback_bytes, synchronizations) =
         collect_completed_results(&selected, &mut completed)?;
-    let summary = metrics::summarize(&results).map_err(|error| error.to_string())?;
+    let summary = summarize(&results).map_err(|error| error.to_string())?;
     write_run(&options.out, &run_record, &results, &summary)?;
     if summary.scored_tokens == 0 {
         return Err("the run scored no tokens".to_string());
@@ -845,14 +839,7 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
 fn select_corpus_documents<'a>(
     records: &'a [DocumentRecord],
     options: &RunOptions,
-) -> Result<
-    (
-        Vec<&'a DocumentRecord>,
-        u64,
-        Option<fifi::eval::provenance::ShardRef>,
-    ),
-    String,
-> {
+) -> Result<(Vec<&'a DocumentRecord>, u64, Option<ShardRef>), String> {
     let mut selected: Vec<&DocumentRecord> = records
         .iter()
         .filter(|record| record.split == options.split)
@@ -879,13 +866,13 @@ fn select_corpus_documents<'a>(
 
 struct RunRecordInputs<'a> {
     options: &'a RunOptions,
-    manifest: &'a fifi::eval::corpus::CorpusManifest,
+    manifest: &'a CorpusManifest,
     system: &'a Value,
     engine: &'a Value,
     model: &'a str,
     corpus_documents: u64,
     window: usize,
-    shard: &'a Option<fifi::eval::provenance::ShardRef>,
+    shard: &'a Option<ShardRef>,
 }
 
 fn build_run_record(inputs: RunRecordInputs<'_>) -> Result<RunRecord, String> {
@@ -956,7 +943,7 @@ fn build_run_record(inputs: RunRecordInputs<'_>) -> Result<RunRecord, String> {
         },
     };
     let run_record = RunRecord {
-        schema_version: fifi::eval::SCHEMA_VERSION,
+        schema_version: SCHEMA_VERSION,
         run_id,
         created_at: iso8601_now(),
         corpus: CorpusRef {
@@ -997,8 +984,8 @@ fn build_run_record(inputs: RunRecordInputs<'_>) -> Result<RunRecord, String> {
         },
         hardware: hardware_of(system),
         config: engine.clone(),
-        numerical_policy: fifi::eval::provenance::numerical_policy_from_system_engine(engine),
-        placement_policy: fifi::eval::provenance::placement_policy_from_system_engine(
+        numerical_policy: numerical_policy_from_system_engine(engine),
+        placement_policy: placement_policy_from_system_engine(
             engine,
             options.placement_scenario.as_deref(),
         )?,
@@ -1145,7 +1132,7 @@ fn record_performance(inputs: PerfInputs<'_>) -> Result<RunPerformance, String> 
     let scored_tokens_per_second =
         (!is_resumed && wall_seconds > 0.0).then(|| scored_tokens as f64 / wall_seconds);
     let perf = RunPerformance {
-        schema_version: fifi::eval::SCHEMA_VERSION,
+        schema_version: SCHEMA_VERSION,
         run_id: run_id.to_string(),
         scored_tokens,
         wall_seconds,
@@ -1521,7 +1508,7 @@ fn score_document(
         scored_tokens,
         denominator_bytes,
         scored_bytes,
-        bits * metrics::LN2,
+        bits * LN2,
         entropy_nats,
         chunks.len() as u32,
     )
@@ -1588,7 +1575,7 @@ fn write_run(
     out: &Path,
     record: &RunRecord,
     documents: &[DocumentMetrics],
-    summary: &metrics::CorpusSummary,
+    summary: &CorpusSummary,
 ) -> Result<(), String> {
     std::fs::create_dir_all(out)
         .map_err(|error| format!("cannot create {}: {error}", out.display()))?;
@@ -1729,7 +1716,7 @@ fn merge_command(args: &[String]) -> Result<(), String> {
         synchronizations += document.synchronizations;
         results.push(document.metrics);
     }
-    let summary = metrics::summarize(&results).map_err(|error| error.to_string())?;
+    let summary = summarize(&results).map_err(|error| error.to_string())?;
     let mut record: RunRecord = read_json(&shard_dirs[0].join(RUN_FILE))?;
     record.run_id = parsed
         .flags
@@ -1806,18 +1793,14 @@ fn compare_command(args: &[String]) -> Result<(), String> {
     candidate.run.verify().map_err(|error| error.to_string())?;
     let mode = ComparisonMode::parse(required(&parsed, "mode")?)?;
     check_comparison_compatibility(&reference, &candidate, &metric, mode)?;
-    let deltas = stats::paired_deltas(&reference.documents, &candidate.documents, &metric)
+    let deltas = paired_deltas(&reference.documents, &candidate.documents, &metric)
         .map_err(|error| error.to_string())?;
     let parity_gate = if exact_parity || max_abs_delta.is_some() {
-        Some(fifi::eval::provenance::evaluate_parity_gate(
-            &deltas,
-            exact_parity,
-            max_abs_delta,
-        )?)
+        Some(evaluate_parity_gate(&deltas, exact_parity, max_abs_delta)?)
     } else {
         None
     };
-    let comparison = stats::compare(
+    let comparison = compare(
         &reference.documents,
         &candidate.documents,
         &metric,
@@ -1843,10 +1826,8 @@ fn compare_command(args: &[String]) -> Result<(), String> {
             "superior": upper < 0.0,
         }))
     };
-    let ref_repr =
-        fifi::eval::provenance::representation_policy_of(&reference.run.numerical_policy);
-    let cand_repr =
-        fifi::eval::provenance::representation_policy_of(&candidate.run.numerical_policy);
+    let ref_repr = representation_policy_of(&reference.run.numerical_policy);
+    let cand_repr = representation_policy_of(&candidate.run.numerical_policy);
     let value = json!({
         "reference": {
             "run_id": reference.run.run_id,
@@ -2001,12 +1982,12 @@ fn pareto_command(args: &[String]) -> Result<(), String> {
             let perf_path = dir_path.join(PERFORMANCE_FILE);
             let point = if perf_path.exists() {
                 let perf: RunPerformance = read_json(&perf_path)?;
-                if perf.schema_version != fifi::eval::SCHEMA_VERSION {
+                if perf.schema_version != SCHEMA_VERSION {
                     return Err(format!(
                         "{} has schema_version {}, expected {}",
                         perf_path.display(),
                         perf.schema_version,
-                        fifi::eval::SCHEMA_VERSION
+                        SCHEMA_VERSION
                     ));
                 }
                 if perf.run_id != run.run_id {
@@ -2051,7 +2032,7 @@ fn pareto_command(args: &[String]) -> Result<(), String> {
             serde_json::from_value(value).map_err(|error| error.to_string())?
         }
     };
-    let result = scorecard::pareto_frontier(&points);
+    let result = pareto_frontier(&points);
     let output = json!({
         "points": points,
         "frontier": result.frontier,
@@ -2169,29 +2150,25 @@ fn selftest() -> Result<(), String> {
         "bpb is bits over document bytes",
     )?;
     check(
-        (document.perplexity - (8.0 * metrics::LN2 / 9.0).exp()).abs() < 1e-12,
+        (document.perplexity - (8.0 * LN2 / 9.0).exp()).abs() < 1e-12,
         "perplexity",
     )?;
-    let summary =
-        metrics::summarize(std::slice::from_ref(&document)).map_err(|error| error.to_string())?;
+    let summary = summarize(std::slice::from_ref(&document)).map_err(|error| error.to_string())?;
     check((summary.overall_bpb - 0.5).abs() < 1e-12, "corpus summary")?;
-    let a = corpus::shingles("a b c d", 2);
-    let b = corpus::shingles("a b c d e", 2);
+    let a = shingles("a b c d", 2);
+    let b = shingles("a b c d e", 2);
     check(
-        a.len() == 3 && (corpus::containment(&a, &b) - 1.0).abs() < 1e-12,
+        a.len() == 3 && (containment(&a, &b) - 1.0).abs() < 1e-12,
         "shingles",
     )?;
-    let boot = stats::bootstrap(&[0.1, -0.2, 0.3], 100, 1).map_err(|error| error.to_string())?;
-    let again = stats::bootstrap(&[0.1, -0.2, 0.3], 100, 1).map_err(|error| error.to_string())?;
+    let boot = bootstrap(&[0.1, -0.2, 0.3], 100, 1).map_err(|error| error.to_string())?;
+    let again = bootstrap(&[0.1, -0.2, 0.3], 100, 1).map_err(|error| error.to_string())?;
     check(boot == again, "bootstrap determinism")?;
     check(
-        (stats::sign_test(&[-1.0; 5]).p_two_sided - 0.0625).abs() < 1e-12,
+        (sign_test(&[-1.0; 5]).p_two_sided - 0.0625).abs() < 1e-12,
         "sign test",
     )?;
-    check(
-        (stats::holm(&[0.01, 0.04, 0.03])[0] - 0.03).abs() < 1e-12,
-        "holm",
-    )?;
+    check((holm(&[0.01, 0.04, 0.03])[0] - 0.03).abs() < 1e-12, "holm")?;
     let points = vec![
         ParetoPoint {
             label: "a".to_string(),
@@ -2209,7 +2186,7 @@ fn selftest() -> Result<(), String> {
         },
     ];
     check(
-        scorecard::pareto_frontier(&points).frontier == vec![0],
+        pareto_frontier(&points).frontier == vec![0],
         "pareto frontier",
     )?;
     let record = DocumentRecord {
@@ -2223,7 +2200,7 @@ fn selftest() -> Result<(), String> {
         notes: None,
         text: "hello".to_string(),
     };
-    check(corpus::record_digest(&record).len() == 64, "record digest")?;
+    check(record_digest(&record).len() == 64, "record digest")?;
     println!("selftest: ok ({checks} checks)");
     Ok(())
 }
@@ -2297,8 +2274,7 @@ mod tests {
             );
             return;
         }
-        let verification =
-            fifi::eval::corpus::verify_corpus(&dir).expect("the committed seed corpus verifies");
+        let verification = super::verify_corpus(&dir).expect("the committed seed corpus verifies");
         assert!(
             verification.documents >= 200,
             "{} documents",
@@ -2312,8 +2288,6 @@ mod tests {
 #[cfg(test)]
 mod resume_tests {
     use super::*;
-    use fifi::eval::provenance::ShardRef;
-    use fifi::eval::sharding::select_shard;
 
     fn record(id: &str) -> DocumentRecord {
         DocumentRecord {
@@ -2345,7 +2319,7 @@ mod resume_tests {
 
     fn state(ids: &[&str]) -> RunState {
         RunState {
-            schema_version: fifi::eval::SCHEMA_VERSION,
+            schema_version: SCHEMA_VERSION,
             run_id: "run-1".to_string(),
             corpus: CorpusRef {
                 corpus_id: "corpus".to_string(),
@@ -2533,7 +2507,7 @@ mod resume_tests {
             .expect("a document write");
         }
         let run = json!({
-            "schema_version": fifi::eval::SCHEMA_VERSION,
+            "schema_version": SCHEMA_VERSION,
             "run_id": format!("shard-{index}"),
             "created_at": "2026-12-12T00:00:00Z",
             "corpus": shard_state.corpus,
@@ -2663,7 +2637,7 @@ mod resume_tests {
                          bpb2: f64| {
             std::fs::create_dir_all(dir).expect("mkdir");
             let run = json!({
-                "schema_version": fifi::eval::SCHEMA_VERSION,
+                "schema_version": SCHEMA_VERSION,
                 "run_id": run_id,
                 "created_at": "2026-12-14T00:00:00Z",
                 "corpus": {
@@ -2892,7 +2866,7 @@ mod resume_tests {
                 1,
             )
             .unwrap();
-            let summary = metrics::summarize(&[doc]).unwrap();
+            let summary = summarize(&[doc]).unwrap();
             std::fs::write(
                 dir.join(SUMMARY_FILE),
                 serde_json::to_string_pretty(&summary).unwrap(),
