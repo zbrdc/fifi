@@ -2305,7 +2305,8 @@ impl NvmeSpillFile {
             let file = self.file.as_ref().ok_or_else(|| {
                 EngError::Checkpoint("dormant_stage: NVMe spill file closed".to_owned())
             })?;
-            let mut backup = vec![0u8; reuse_slot.len];
+            let mut backup =
+                crate::alloc_zeroed_bytes("dormant_stage spill backup", reuse_slot.len)?;
             let backup_amp = read_slot_bytes(
                 file,
                 self.direct_file.as_ref(),
@@ -2481,7 +2482,7 @@ impl NvmeSpillFile {
             )
         });
         let offset = (slot.slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
-        let mut buf = vec![0u8; slot.len];
+        let mut buf = crate::alloc_zeroed_bytes("dormant_stage spill read", slot.len)?;
         let io_t0 = Instant::now();
         let read_amp = {
             let file = self.file.as_ref().ok_or_else(|| {

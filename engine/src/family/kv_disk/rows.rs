@@ -43,12 +43,19 @@ pub(crate) fn pad_rows(
     let cut = len
         .checked_mul(row)
         .ok_or_else(|| bad("a stored cache is too long"))?;
-    if len > cap || part.len() != heads * cut {
+    let expected = heads
+        .checked_mul(cut)
+        .ok_or_else(|| bad("a stored cache is too long"))?;
+    if len > cap || part.len() != expected {
         return Err(bad(
             "a stored cache does not have the shape it is padded by",
         ));
     }
-    let mut padded = vec![0u8; heads * cap * row];
+    let total = heads
+        .checked_mul(cap)
+        .and_then(|n| n.checked_mul(row))
+        .ok_or_else(|| bad("a stored cache is too long"))?;
+    let mut padded = crate::alloc_zeroed_bytes("kv disk pad_rows", total)?;
     for head in 0..heads {
         let to = head * cap * row;
         padded[to..to + cut].copy_from_slice(&part[head * cut..(head + 1) * cut]);
@@ -80,5 +87,7 @@ mod tests {
         assert!(cut_rows(&mut Vec::new(), &[0; 24], 2, 4, 5, 3).is_err());
         assert!(pad_rows(&[0; 11], 2, 2, 4, 3).is_err());
         assert!(pad_rows(&[0; 12], 2, 5, 4, 3).is_err());
+        assert!(pad_rows(&[], usize::MAX, 1, 2, 1).is_err());
+        assert!(pad_rows(&[], 2, 0, usize::MAX, 1).is_err());
     }
 }

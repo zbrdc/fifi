@@ -265,7 +265,7 @@ pub(crate) fn pack_staged_layer_block_payload(
         .ok_or_else(|| {
             crate::EngError::BadRequest("active_host_kv_stage: block payload overflows".into())
         })?;
-    let mut payload = vec![0u8; block_bytes];
+    let mut payload = crate::alloc_zeroed_bytes("active_host_kv_stage block", block_bytes)?;
     let mut plane_base = 0usize;
     let mut out_off = 0usize;
     for &unit in &units {
