@@ -4,20 +4,18 @@ use super::card_load::ModelWeights;
 use super::dims::{KvMode, StepDims};
 use crate::EngError;
 use crate::family::decode_step::shard::{
-    ATTN_Q_PER_KV_HEAD as SHARD_Q_GROUP, ShardLoad, ShardRuns, ShardTable,
-    VALUE_BLOCK as SHARD_VALUE_BLOCK, shard_loads,
+    ShardLoad, ShardRuns, ShardTable, VALUE_BLOCK as SHARD_VALUE_BLOCK, shard_loads,
 };
 use crate::family::decode_step::state_layout::{DeltaPool, KvPool};
 use crate::family::gguf_model::Role;
-use crate::family::mem::tp_placement::{ATTN_Q_PER_KV_HEAD, VALUE_BLOCK};
 pub(crate) use crate::family::mem::tp_placement::{
-    DealDim, DeviceProfile, PlacementPolicy, PlacementReceipt, TpPlacementBackend, TpRuns,
+    DeviceProfile, PlacementPolicy, PlacementReceipt, TpPlacementBackend, TpRuns,
     plan_tp_placement_with_options, profiles_from_facts, report_hierarchical_headroom_on_refusal,
     tp_dims,
 };
+use crate::family::mem::tp_placement::{TpDims, VALUE_BLOCK};
 
 const _: () = assert!(VALUE_BLOCK == SHARD_VALUE_BLOCK);
-const _: () = assert!(ATTN_Q_PER_KV_HEAD == SHARD_Q_GROUP);
 
 /// Model geometry, per-tensor checkpoint sizes, and observed device profiles at load.
 pub(crate) struct PlacementRequest<'a> {
@@ -99,7 +97,7 @@ impl TpPlacementBackend<ShardTable> for PlacementRequest<'_> {
         !self.dims.shape.kinds.is_empty()
     }
 
-    fn dims(&self) -> [DealDim; 6] {
+    fn dims(&self) -> Result<TpDims, String> {
         let s = &self.dims.shape;
         tp_dims(
             s.delta.value_heads,
@@ -113,10 +111,6 @@ impl TpPlacementBackend<ShardTable> for PlacementRequest<'_> {
             s.vocab,
             self.weights.column_block,
         )
-    }
-
-    fn head_dim(&self) -> usize {
-        self.dims.shape.attn.head_dim
     }
 
     fn delta_bytes(&self) -> Result<u64, EngError> {

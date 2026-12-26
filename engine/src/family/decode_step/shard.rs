@@ -24,7 +24,7 @@
 //!   decodes its query heads against its own K/V slice of the replicated
 //!   row, so runs keep whole 8-head groups: 16 query heads on 2 cards deal
 //!   8/8, each card owning the K/V head its group reads (the step
-//!   all-gathers each new K/V row, so the cache stays replicated).
+//!   gathers temporary rows, but appends only the card's K/V heads).
 //! - Experts are dealt by **intermediate width inside every expert**, in
 //!   32-value blocks, so every card holds a slice of every expert and routing
 //!   never moves activations between cards.
@@ -44,6 +44,7 @@ use std::ops::Range;
 use crate::EngError;
 use crate::family::gguf_model::{Inventory, Role};
 use crate::family::host_shape::HostShape;
+use crate::family::mem::tp_placement::AttentionGeometry;
 use crate::family::project::cuda::SliceSpec;
 
 /// Values per dealt block of an expert's intermediate width and of a K/V row.
@@ -58,6 +59,20 @@ pub(crate) const ATTN_Q_PER_KV_HEAD: usize = 8;
 
 fn refuse(message: String) -> EngError {
     EngError::BadRequest(format!("shard table: {message}"))
+}
+
+// The general planner supports other ratios; this particular decode kernel does not.
+fn card_attention(shape: &HostShape) -> Result<AttentionGeometry, EngError> {
+    let a = &shape.attn;
+    let geometry = AttentionGeometry::new(a.heads_q, a.heads_kv, a.head_dim).map_err(refuse)?;
+    if a.heads_q / a.heads_kv != ATTN_Q_PER_KV_HEAD {
+        return Err(refuse(format!(
+            "attention geometry {} query heads over {} K/V heads is not the decode \
+             kernel's 8-per-head grouping; per-card decode cannot run it",
+            a.heads_q, a.heads_kv
+        )));
+    }
+    Ok(geometry)
 }
 
 /// Deals `total` units of `block` values each over `cards` contiguous runs.
@@ -185,13 +200,7 @@ impl ShardTable {
             return Err(refuse("a shard table needs at least one card".to_owned()));
         }
         let (d, a, m) = (&shape.delta, &shape.attn, &shape.moe);
-        if a.heads_q != ATTN_Q_PER_KV_HEAD * a.heads_kv {
-            return Err(refuse(format!(
-                "attention geometry {} query heads over {} K/V heads is not the decode \
-                 kernel's 8-per-head grouping; per-card decode cannot run it",
-                a.heads_q, a.heads_kv
-            )));
-        }
+        let attention = card_attention(shape)?;
         // The delta kernel pairs value head h with key head h % TOTAL key
         // heads, so a card's value heads need keys from across the whole
         // model whenever the value/key ratio exceeds 1. Keys therefore
@@ -205,14 +214,13 @@ impl ShardTable {
             cards,
             "attention query heads",
         )?;
-        // K/V rows follow the query groups: the card holding group g
-        // stores, and decodes against, K/V head g's rows.
-        let kv_rows = query_heads
-            .iter()
-            .map(|q| {
-                q.start / ATTN_Q_PER_KV_HEAD * a.head_dim..q.end / ATTN_Q_PER_KV_HEAD * a.head_dim
-            })
-            .collect();
+        let mut kv_rows = Vec::with_capacity(cards);
+        let mut attn_o = Vec::with_capacity(cards);
+        for q in &query_heads {
+            let (cols, rows) = attention.projection_ranges(q.clone()).map_err(refuse)?;
+            attn_o.push(cols);
+            kv_rows.push(rows);
+        }
         let inter = deal(m.inter, VALUE_BLOCK, cards, "expert intermediate")?;
         let shared_inter = deal(m.shared_inter, VALUE_BLOCK, cards, "shared intermediate")?;
         let vocab = deal(shape.vocab, 1, cards, "vocabulary")?;
@@ -222,10 +230,6 @@ impl ShardTable {
             .map(|run| run.start * d.value_dim..run.end * d.value_dim)
             .collect();
         check_k_cuts(&delta_out, k_align, "DeltaNet out")?;
-        let attn_o: Vec<Range<usize>> = query_heads
-            .iter()
-            .map(|run| run.start * a.head_dim..run.end * a.head_dim)
-            .collect();
         check_k_cuts(&attn_o, k_align, "attention o")?;
         check_k_cuts(&inter, k_align, "expert down")?;
         check_k_cuts(&shared_inter, k_align, "shared down")?;
@@ -259,6 +263,7 @@ impl ShardTable {
         if cards == 0 {
             return Err(refuse("a shard table needs at least one card".to_owned()));
         }
+        let attention = card_attention(shape)?;
         let specs = [
             (
                 runs.value_heads.as_slice(),
@@ -315,13 +320,6 @@ impl ShardTable {
         check_k_cuts(&attn_o, k_align, "attention o")?;
         check_k_cuts(&runs.inter, k_align, "expert down")?;
         check_k_cuts(&runs.shared_inter, k_align, "shared down")?;
-        if shape.attn.heads_q != ATTN_Q_PER_KV_HEAD * shape.attn.heads_kv {
-            return Err(refuse(format!(
-                "attention geometry {} query heads over {} K/V heads is not the decode \
-                 kernel's 8-per-head grouping",
-                shape.attn.heads_q, shape.attn.heads_kv
-            )));
-        }
         for card in 0..cards {
             let q = &runs.query_heads[card];
             let kv = &runs.kv_rows[card];
@@ -333,9 +331,8 @@ impl ShardTable {
                 )));
             }
             let kv_heads_card = kv.len() / shape.attn.head_dim;
-            if q.len() != ATTN_Q_PER_KV_HEAD * kv_heads_card
-                || q.start != kv.start / shape.attn.head_dim * ATTN_Q_PER_KV_HEAD
-            {
+            let (_, expected) = attention.projection_ranges(q.clone()).map_err(refuse)?;
+            if *kv != expected {
                 return Err(refuse(format!(
                     "card {card} holds {} query heads over {} K/V heads; the decode kernel \
                      groups 8 query heads per K/V head, so runs must keep whole groups",

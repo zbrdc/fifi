@@ -10,7 +10,6 @@ use std::ops::Range;
 use crate::EngError;
 
 const MIB: u64 = 1024 * 1024;
-pub(crate) const ATTN_Q_PER_KV_HEAD: usize = 8;
 pub(crate) const VALUE_BLOCK: usize = 32;
 const NATIVE_ROWS_MULTIPLE: usize = 4;
 
@@ -283,6 +282,55 @@ fn json_f64(value: f64) -> String {
     }
 }
 
+/// Whole query groups and their K/V heads, independent of the execution kernel.
+#[derive(Clone, Copy)]
+pub(crate) struct AttentionGeometry {
+    heads_q: usize,
+    group: usize,
+    head_dim: usize,
+}
+
+impl AttentionGeometry {
+    pub(crate) fn new(heads_q: usize, heads_kv: usize, head_dim: usize) -> Result<Self, String> {
+        if heads_q == 0 || heads_kv == 0 || head_dim == 0 || !heads_q.is_multiple_of(heads_kv) {
+            return Err(format!(
+                "invalid attention geometry: {heads_q} Q, {heads_kv} KV, D{head_dim}"
+            ));
+        }
+        // The full query projection bounds every query and K/V range below.
+        heads_q
+            .checked_mul(head_dim)
+            .ok_or("attention width overflow")?;
+        Ok(Self {
+            heads_q,
+            group: heads_q / heads_kv,
+            head_dim,
+        })
+    }
+
+    /// Ungated Q and K/V projection rows for the same contiguous query heads.
+    pub(crate) fn projection_ranges(
+        self,
+        q: Range<usize>,
+    ) -> Result<(Range<usize>, Range<usize>), String> {
+        if q.is_empty()
+            || q.end > self.heads_q
+            || !q.start.is_multiple_of(self.group)
+            || !q.end.is_multiple_of(self.group)
+        {
+            return Err(format!(
+                "invalid query run {q:?} for {} heads in groups of {}",
+                self.heads_q, self.group
+            ));
+        }
+        let kv = |head| head / self.group * self.head_dim;
+        Ok((
+            q.start * self.head_dim..q.end * self.head_dim,
+            kv(q.start)..kv(q.end),
+        ))
+    }
+}
+
 /// Six dealt axis range lists: `[value_heads, query_heads, kv_rows, inter, shared_inter, vocab]`.
 pub(crate) type TpRuns = [Vec<Range<usize>>; 6];
 
@@ -298,6 +346,20 @@ fn gcd(a: usize, b: usize) -> usize {
     if b == 0 { a } else { gcd(b, a % b) }
 }
 
+pub(crate) struct TpDims {
+    axes: [DealDim; 6],
+    attention: AttentionGeometry,
+}
+
+fn lcm(a: usize, b: usize) -> Result<usize, String> {
+    if a == 0 || b == 0 {
+        return Err("zero sharding grain".into());
+    }
+    (a / gcd(a, b))
+        .checked_mul(b)
+        .ok_or_else(|| "sharding grain overflow".into())
+}
+
 /// Legal sharding grains across the six dealt hybrid-MoE axes given quantization K-block `k_align`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn tp_dims(
@@ -311,28 +373,15 @@ pub(crate) fn tp_dims(
     moe_shared_inter: usize,
     vocab: usize,
     k_align: usize,
-) -> [DealDim; 6] {
-    let head_grain = |width: usize| {
-        if k_align <= 1 {
-            1
-        } else {
-            (k_align / gcd(k_align, width)).max(1)
-        }
-    };
-    let col_grain = if k_align <= 1 {
-        VALUE_BLOCK
-    } else {
-        VALUE_BLOCK / gcd(VALUE_BLOCK, k_align) * k_align
-    };
-    let q_grain = head_grain(attn_head_dim);
-    let q_block = q_grain * ATTN_Q_PER_KV_HEAD / gcd(q_grain, ATTN_Q_PER_KV_HEAD);
-    let native_grain =
-        |grain: usize| grain * NATIVE_ROWS_MULTIPLE / gcd(grain, NATIVE_ROWS_MULTIPLE);
-    let v_head_block = {
-        let g = native_grain(head_grain(delta_value_dim));
-        g * delta_key_heads / gcd(g, delta_key_heads)
-    };
-    [
+) -> Result<TpDims, String> {
+    let attention = AttentionGeometry::new(attn_heads_q, attn_heads_kv, attn_head_dim)?;
+    let align = k_align.max(1);
+    let head_grain = |width| align / gcd(align, width);
+    let col_grain = lcm(VALUE_BLOCK, align)?;
+    let q_block = lcm(head_grain(attn_head_dim), attention.group)?;
+    let native = lcm(head_grain(delta_value_dim), NATIVE_ROWS_MULTIPLE)?;
+    let v_head_block = lcm(native, delta_key_heads)?;
+    let axes = [
         DealDim {
             total: delta_value_heads,
             block: v_head_block,
@@ -363,10 +412,14 @@ pub(crate) fn tp_dims(
             block: NATIVE_ROWS_MULTIPLE,
             what: "vocabulary",
         },
-    ]
+    ];
+    Ok(TpDims { axes, attention })
 }
 
-fn runs_from_counts(counts: [&[usize]; 6]) -> TpRuns {
+fn runs_from_counts(
+    counts: &[Vec<usize>; 6],
+    attention: AttentionGeometry,
+) -> Result<TpRuns, String> {
     let mut starts = [0usize; 6];
     let mut runs: TpRuns = Default::default();
     for (di, per_card) in counts.iter().enumerate() {
@@ -376,13 +429,12 @@ fn runs_from_counts(counts: [&[usize]; 6]) -> TpRuns {
             starts[di] = end;
         }
     }
-    runs
-}
-
-fn kv_counts_from_q(q: &[usize], head_dim: usize) -> Vec<usize> {
-    q.iter()
-        .map(|heads| heads / ATTN_Q_PER_KV_HEAD * head_dim)
-        .collect()
+    // Re-derive K/V from the current deal on every iteration, including budget repair.
+    runs[2] = runs[1]
+        .iter()
+        .map(|q| attention.projection_ranges(q.clone()).map(|(_, kv)| kv))
+        .collect::<Result<_, _>>()?;
+    Ok(runs)
 }
 
 /// Largest-remainder deal of `blocks` over `shares`, with every card keeping at least one block.
@@ -510,8 +562,7 @@ struct Candidate {
 /// Family-supplied exact byte accounting and shard-table validator for [`plan_tp_placement`].
 pub(crate) trait TpPlacementBackend<T> {
     fn has_layers(&self) -> bool;
-    fn dims(&self) -> [DealDim; 6];
-    fn head_dim(&self) -> usize;
+    fn dims(&self) -> Result<TpDims, String>;
     fn delta_bytes(&self) -> Result<u64, EngError>;
     fn minimum_kv_bytes(&self) -> Result<u64, EngError>;
     fn dim_masses(&self) -> Result<[u64; 6], EngError>;
@@ -527,12 +578,13 @@ fn realize<T>(
     caps: &[u64],
     dim_masses: &[u64; 6],
 ) -> Result<(T, TpRuns, Vec<u64>), String> {
-    let dims = backend.dims();
-    let head_dim = backend.head_dim();
-    let mut counts: Vec<Vec<usize>> = Vec::with_capacity(dims.len());
+    let TpDims {
+        axes: dims,
+        attention,
+    } = backend.dims()?;
+    let mut counts: [Vec<usize>; 6] = Default::default();
     for (di, dim) in dims.iter().enumerate() {
         if di == 2 {
-            counts.push(kv_counts_from_q(&counts[1], head_dim));
             continue;
         }
         let blocks = dim.total / dim.block;
@@ -549,13 +601,10 @@ fn realize<T>(
                 cand.shares.len()
             )
         })?;
-        counts.push(per_card.into_iter().map(|c| c * dim.block).collect());
+        counts[di] = per_card.into_iter().map(|c| c * dim.block).collect();
     }
     for _ in 0..4096 {
-        let refs: [&[usize]; 6] = [
-            &counts[0], &counts[1], &counts[2], &counts[3], &counts[4], &counts[5],
-        ];
-        let runs = runs_from_counts(refs);
+        let runs = runs_from_counts(&counts, attention)?;
         let table = backend.table_from_runs(&runs)?;
         let sliced: Vec<u64> = (0..cand.shares.len())
             .map(|card| backend.card_weight_bytes(&table, card).map(|(s, _, _)| s))
@@ -601,9 +650,6 @@ fn realize<T>(
             if counts[di][over] > dims[di].block {
                 counts[di][over] -= dims[di].block;
                 counts[di][recipient] += dims[di].block;
-                if di == 1 {
-                    counts[2] = kv_counts_from_q(&counts[1], head_dim);
-                }
                 moved = true;
                 break;
             }
@@ -881,7 +927,7 @@ fn finish<T>(
         })
         .collect::<Result<_, EngError>>()?;
 
-    let dims = backend.dims();
+    let dims = backend.dims().map_err(refuse)?.axes;
     let run_lens: [Vec<usize>; 6] =
         std::array::from_fn(|di| runs[di].iter().map(|r| r.len()).collect());
     let mut geometry_capped: Vec<String> = Vec::new();
@@ -1036,6 +1082,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn attention_ranges_keep_whole_query_groups() {
+        for (q, kv, d, group) in [(16, 4, 256, 4), (16, 2, 256, 8), (32, 2, 128, 16)] {
+            let attention = AttentionGeometry::new(q, kv, d).unwrap();
+            let rows = |range| attention.projection_ranges(range);
+            assert_eq!(rows(0..q).unwrap(), (0..q * d, 0..kv * d));
+            assert_eq!(rows(group..q).unwrap(), (group * d..q * d, d..kv * d));
+            assert!(rows(group..group).is_err());
+            assert!(rows(1..group).is_err());
+            assert!(rows(0..group - 1).is_err());
+            assert!(rows(q..q + group).is_err());
+        }
+        for (q, kv, d) in [
+            (0, 1, 128),
+            (4, 0, 128),
+            (4, 1, 0),
+            (5, 2, 128),
+            (usize::MAX, 1, 2),
+        ] {
+            assert!(AttentionGeometry::new(q, kv, d).is_err());
+        }
+    }
+
+    #[test]
     fn ddr_peak_bandwidth_and_zero_bus_facts_behave_as_documented() {
         assert_eq!(ddr_bandwidth_bytes(384, 9_500_000_000), 912_000_000_000);
         assert_eq!(ddr_bandwidth_bytes(0, 9_500_000_000), 0);
@@ -1080,10 +1149,7 @@ mod tests {
         delta: u64,
     }
 
-    impl TpPlacementBackend<()> for StubBackend {
-        fn head_dim(&self) -> usize {
-            256
-        }
+    impl TpPlacementBackend<Vec<usize>> for StubBackend {
         fn has_layers(&self) -> bool {
             true
         }
@@ -1091,31 +1157,71 @@ mod tests {
             Ok(self.delta)
         }
         fn minimum_kv_bytes(&self) -> Result<u64, EngError> {
-            Ok(self.kv_per_card)
+            Ok(self.kv_per_card / 2)
         }
-        fn dims(&self) -> [DealDim; 6] {
-            tp_dims(32, 128, 16, 16, 2, 256, 512, 512, 1024, 32)
+        fn dims(&self) -> Result<TpDims, String> {
+            tp_dims(32, 128, 16, 16, 4, 256, 512, 512, 1024, 32)
         }
         fn dim_masses(&self) -> Result<[u64; 6], EngError> {
             let each = (self.sliced_per_card * 2) / 6;
             Ok([each; 6])
         }
-        fn even_table(&self, _n_cards: usize) -> Result<(), EngError> {
-            Ok(())
+        fn even_table(&self, n_cards: usize) -> Result<Vec<usize>, EngError> {
+            assert_eq!(n_cards, 2);
+            Ok(vec![2, 2])
         }
-        fn table_from_runs(&self, _runs: &TpRuns) -> Result<(), String> {
-            Ok(())
+        fn table_from_runs(&self, runs: &TpRuns) -> Result<Vec<usize>, String> {
+            Ok(runs[2].iter().map(|kv| kv.len() / 256).collect())
         }
-        fn card_weight_bytes(&self, _: &(), card: usize) -> Result<(u64, u64, u64), EngError> {
+        fn card_weight_bytes(
+            &self,
+            _: &Vec<usize>,
+            card: usize,
+        ) -> Result<(u64, u64, u64), EngError> {
             Ok((
                 self.sliced_per_card,
                 self.replicated,
                 if card == 0 { self.embed } else { 0 },
             ))
         }
-        fn kv_bytes(&self, _: &(), _card: usize) -> Result<u64, EngError> {
-            Ok(self.kv_per_card)
+        fn kv_bytes(&self, heads: &Vec<usize>, card: usize) -> Result<u64, EngError> {
+            Ok(self.kv_per_card / 2 * heads[card] as u64)
         }
+    }
+
+    #[test]
+    fn attention_grain_respects_groups_and_column_alignment() {
+        for (q, kv, d, block) in [
+            (16, 4, 256, 4),
+            (16, 2, 256, 8),
+            (32, 2, 128, 16),
+            (24, 8, 128, 6),
+        ] {
+            let dims = tp_dims(32, 128, 16, q, kv, d, 512, 512, 1024, 256).unwrap();
+            assert_eq!(dims.axes[1].block, block);
+        }
+        assert!(lcm(usize::MAX, 2).is_err());
+        assert!(lcm(0, 1).is_err());
+    }
+
+    #[test]
+    fn budget_repair_moves_kv_with_the_query_group() {
+        let backend = StubBackend {
+            sliced_per_card: 0,
+            replicated: 0,
+            embed: 0,
+            kv_per_card: 2,
+            delta: 0,
+        };
+        let cand = Candidate {
+            name: "even",
+            shares: vec![0.5, 0.5],
+            clamped: vec![false; 2],
+        };
+        let (heads, runs, _) = realize(&backend, &cand, &[1, 3], &[0, 1, 0, 0, 0, 0]).unwrap();
+        assert_eq!(heads, [1, 3]);
+        assert_eq!(runs[1], [0..4, 4..16]);
+        assert_eq!(runs[2], [0..256, 256..1024]);
     }
 
     fn prof(device: usize, free_gib: u64, bw_gbps: u64, can_access: Vec<bool>) -> DeviceProfile {

@@ -687,6 +687,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn minicpm5_two_query_shards_reassemble_the_gated_projection() {
+        use crate::family::mem::tp_placement::AttentionGeometry;
+        use crate::family::minicpm::minicpm5::{MINICPM5_15B_A2B5, recipe};
+        use crate::kernels::cuda::plan::{assemble_slice, native_device_bytes, plan_slice};
+        use crate::weights::query_gate::merge_per_head;
+
+        let spec = MINICPM5_15B_A2B5;
+        let inventory = spec.inventory();
+        let tensor = |name: &str| inventory.iter().find(|t| t.name == name).unwrap();
+        let dim = spec.head_dim as usize;
+        let fuse = &gate_fuses(&recipe::layers(spec), dim)[0];
+        let query = tensor(&fuse.query);
+        let gate = tensor(&fuse.gate);
+        let bytes = native_device_bytes(&query.name, query.ty, &query.dims).unwrap();
+        let row_bytes = (bytes / spec.q_width()) as usize;
+        let q: Vec<_> = (0..bytes).map(|i| (i % 251) as u8).collect();
+        let g: Vec<_> = q.iter().map(|b| !b).collect();
+        let whole = merge_per_head(&q, &g, row_bytes, fuse.head_dim).unwrap();
+        let geometry =
+            AttentionGeometry::new(spec.heads as usize, spec.kv_heads as usize, dim).unwrap();
+        let mut rebuilt = Vec::new();
+        for run in [0..16, 16..32] {
+            let (cols, kv) = geometry.projection_ranges(run).unwrap();
+            let rows = cols.start as u64..cols.end as u64;
+            let cut = |t: &crate::family::gguf_inventory::Expected, source: &[u8]| {
+                let slice =
+                    plan_slice(&t.name, t.ty, &t.dims, 0..spec.hidden, rows.clone()).unwrap();
+                assemble_slice(source, &slice).unwrap()
+            };
+            let local_q = cut(query, &q);
+            let local_gate = cut(gate, &g);
+            rebuilt
+                .extend(merge_per_head(&local_q, &local_gate, row_bytes, fuse.head_dim).unwrap());
+
+            // The same cut must be legal for O columns and both published K/V formats.
+            let o = tensor("blk.0.attn_output.weight");
+            plan_slice(&o.name, o.ty, &o.dims, rows, 0..spec.hidden).unwrap();
+            for name in ["blk.0.attn_k.weight", "blk.0.attn_v.weight"] {
+                let t = tensor(name);
+                let rows = kv.start as u64..kv.end as u64;
+                let slice = plan_slice(name, t.ty, &t.dims, 0..spec.hidden, rows).unwrap();
+                assert_eq!(slice.dims, [spec.hidden, spec.head_dim]);
+            }
+        }
+        assert!(rebuilt == whole);
+    }
+
+    #[test]
     fn kv_precision_policy_bounds_minicpm5_auto_q8_to_measured_sm86_128k_scope() {
         let spec = crate::family::minicpm::minicpm5::MINICPM5_15B_A2B5;
         let (ok, res) =

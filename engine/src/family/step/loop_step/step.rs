@@ -691,25 +691,6 @@ fn decode_dq() -> bool {
 #[cfg(all(test, feature = "native-cuda"))]
 type ShapeSweep = (String, Vec<f64>, Vec<f64>);
 
-fn qkvz_row(shape: &LoopShape) -> usize {
-    2 * shape.delta_key_heads * shape.delta_key_dim
-        + 2 * shape.delta_value_heads * shape.delta_value_dim
-}
-
-fn attn_row_for(shape: &LoopShape, has_gate: bool) -> usize {
-    shape.heads_q * (1 + usize::from(has_gate)) * shape.head_dim
-        + 2 * shape.heads_kv * shape.head_dim
-}
-
-#[cfg(test)]
-#[expect(
-    dead_code,
-    reason = "used by Loop/prefill scratch sizing when attention carries output gates"
-)]
-fn attn_row(shape: &LoopShape) -> usize {
-    attn_row_for(shape, true)
-}
-
 /// The looped model of the lineage: `visits` over dense blocks with fused delta
 /// inputs.
 pub(crate) fn looped(

@@ -11,6 +11,7 @@
 //! last row.
 
 use super::*;
+use crate::family::mem::tp_placement::AttentionGeometry;
 use crate::family::speculate::taps::FeatureTapBuffer;
 use crate::family::step::layout::QsaIndexerSpec;
 use crate::family::step::recipe::{Layer, Mixer, Model, Walk};
@@ -152,14 +153,17 @@ fn build_scratch_spec(
                 if !matches!(scoring, attend::Scoring::Latent(_))
         )
     });
-    let q_width = if has_standard_attend {
-        shape.heads_q * shape.head_dim
-    } else {
-        0
-    };
+    let (q, kv) = AttentionGeometry::new(shape.heads_q, shape.heads_kv, shape.head_dim)
+        .and_then(|a| a.projection_ranges(0..shape.heads_q))
+        .map_err(EngError::BadRequest)?;
+    let q_width = if has_standard_attend { q.len() } else { 0 };
     let idx_cols = indexer.map_or(0, |i| i.heads * i.dim + i.dim);
+    let gate = if has_gate { q.len() } else { 0 };
     let attn_proj = if has_standard_attend {
-        attn_row_for(shape, has_gate) + idx_cols
+        [q.len(), gate, kv.len(), kv.len(), idx_cols]
+            .into_iter()
+            .try_fold(0usize, usize::checked_add)
+            .ok_or_else(|| EngError::BadRequest("LoopStep attention projection overflow".into()))?
     } else {
         0
     };
@@ -180,7 +184,7 @@ fn build_scratch_spec(
             .max(1),
         value_width: value_width.max(1),
         q_width,
-        kv_width: shape.heads_kv * shape.head_dim,
+        kv_width: kv.len(),
         vocab: shape.vocab,
         fixup,
         q8_kv,
