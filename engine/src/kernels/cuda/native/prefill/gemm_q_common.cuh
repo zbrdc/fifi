@@ -484,13 +484,15 @@ inline cudaError_t launch_quantize_q8_1(const float *x, void *y, int k, int row_
  * Shared Activation Async Loaders (Dense & Grouped Expert-Contiguous)
  * ============================================================================ */
 
-template <int BN, bool LOAD_SUM, bool GROUPED = false>
+template <int BN, bool LOAD_SUM, bool GROUPED = false, int ACTIVE_N = BN, bool NO_UNROLL = false>
 __device__ __forceinline__ void issue_x_k128(
         uint8_t *dst_xq, float *dst_xd, float *dst_xs,
         const int8_t * __restrict__ x_qs,
         const float * __restrict__ x_ds,
         int k128, int tile_n, int col_end, int x_cols, int x_cols_pad, int tx) {
-    constexpr int TOTAL_XQ_Q = BN * 8;
+    static_assert(ACTIVE_N > 0 && ACTIVE_N <= BN && (ACTIVE_N & 3) == 0,
+                  "ACTIVE_N must be a positive multiple of 4 <= BN");
+    constexpr int TOTAL_XQ_Q = ACTIVE_N * 8;
     constexpr int XQ_STEPS   = (TOTAL_XQ_Q + 255) / 256;
     constexpr int XD_STRIDE  = BN;
     constexpr int XS_STRIDE  = BN + 8;
@@ -498,8 +500,10 @@ __device__ __forceinline__ void issue_x_k128(
     const size_t base_blk = static_cast<size_t>(k128) * static_cast<size_t>(x_cols);
     const size_t ds_base  = static_cast<size_t>(k128) * 8u * static_cast<size_t>(x_cols_pad);
 
-    #pragma unroll
-    for (int s = 0; s < XQ_STEPS; ++s) {
+    auto copy_xq = [&](int s) {
+        if constexpr (NO_UNROLL) {
+            asm volatile("" : "+r"(s));
+        }
         const int idx = s * 256 + tx;
         if (TOTAL_XQ_Q % 256 == 0 || idx < TOTAL_XQ_Q) {
             const int c = idx >> 3;
@@ -512,14 +516,27 @@ __device__ __forceinline__ void issue_x_k128(
                 : static_cast<const void *>(x_qs);
             cp_async_cg_16(dst_xq + c * 128 + swiz_ch * 16, src, valid);
         }
+    };
+    if constexpr (NO_UNROLL) {
+        #pragma unroll 1
+        for (int s = 0; s < XQ_STEPS; ++s) {
+            copy_xq(s);
+        }
+    } else {
+        #pragma unroll
+        for (int s = 0; s < XQ_STEPS; ++s) {
+            copy_xq(s);
+        }
     }
 
     if constexpr (!GROUPED) {
-        constexpr int Q_PER_ROW  = BN / 4;
+        constexpr int Q_PER_ROW  = ACTIVE_N / 4;
         constexpr int TOTAL_DS_Q = 4 * Q_PER_ROW;
         constexpr int DS_STEPS   = (TOTAL_DS_Q + 255) / 256;
-        #pragma unroll
-        for (int s = 0; s < DS_STEPS; ++s) {
+        auto copy_ds = [&](int s) {
+            if constexpr (NO_UNROLL) {
+                asm volatile("" : "+r"(s));
+            }
             const int idx = s * 256 + tx;
             if (TOTAL_DS_Q % 256 == 0 || idx < TOTAL_DS_Q) {
                 const int g = idx / Q_PER_ROW;
@@ -538,17 +555,30 @@ __device__ __forceinline__ void issue_x_k128(
                     cp_async_cg_16(dst_xs + g * XS_STRIDE + c, src_s, valid);
                 }
             }
+        };
+        if constexpr (NO_UNROLL) {
+            #pragma unroll 1
+            for (int s = 0; s < DS_STEPS; ++s) {
+                copy_ds(s);
+            }
+        } else {
+            #pragma unroll
+            for (int s = 0; s < DS_STEPS; ++s) {
+                copy_ds(s);
+            }
         }
     } else {
         /* Grouped expert_bounds[e] can be arbitrary (not 4-aligned), so use 4-byte cp.async.ca. */
-        constexpr int TOTAL_DS = 4 * BN;
+        constexpr int TOTAL_DS = 4 * ACTIVE_N;
         constexpr int DS_STEPS = (TOTAL_DS + 255) / 256;
-        #pragma unroll
-        for (int s = 0; s < DS_STEPS; ++s) {
+        auto copy_ds_g = [&](int s) {
+            if constexpr (NO_UNROLL) {
+                asm volatile("" : "+r"(s));
+            }
             const int idx = s * 256 + tx;
             if (TOTAL_DS % 256 == 0 || idx < TOTAL_DS) {
-                const int g = idx / BN;
-                const int c = idx - g * BN;
+                const int g = idx / ACTIVE_N;
+                const int c = idx - g * ACTIVE_N;
                 const int gcol = tile_n + c;
                 const bool valid = gcol < col_end;
                 const void *src_d = valid
@@ -561,6 +591,17 @@ __device__ __forceinline__ void issue_x_k128(
                         : static_cast<const void *>(x_ds);
                     cp_async_ca_4(dst_xs + g * XS_STRIDE + c, src_s, valid);
                 }
+            }
+        };
+        if constexpr (NO_UNROLL) {
+            #pragma unroll 1
+            for (int s = 0; s < DS_STEPS; ++s) {
+                copy_ds_g(s);
+            }
+        } else {
+            #pragma unroll
+            for (int s = 0; s < DS_STEPS; ++s) {
+                copy_ds_g(s);
             }
         }
     }
@@ -745,7 +786,7 @@ __device__ __forceinline__ void store_epilogue(
 
     if (epi_mode == EpiMode::WriteFixup) {
         float *my_fixup = fixup_buf + static_cast<size_t>(blockIdx.x) * (BM * BN);
-        #pragma unroll
+        #pragma unroll 1
         for (int s = 0; s < F4_STEPS; ++s) {
             const int idx = s * 256 + tx;
             if (TOTAL_F4 % 256 == 0 || idx < TOTAL_F4) {
@@ -772,7 +813,7 @@ __device__ __forceinline__ void store_epilogue(
         __syncthreads();
         for (int p = pred_lo; p <= pred_hi; ++p) {
             const float *p_buf = fixup_buf + static_cast<size_t>(p) * (BM * BN);
-            #pragma unroll
+            #pragma unroll 1
             for (int s = 0; s < F4_STEPS; ++s) {
                 const int idx = s * 256 + tx;
                 if (TOTAL_F4 % 256 == 0 || idx < TOTAL_F4) {
@@ -789,7 +830,7 @@ __device__ __forceinline__ void store_epilogue(
     const bool dst_vec4_ok =
         ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) && ((ld & 3) == 0);
     if (dst_vec4_ok && tile_m + BM <= rows) {
-        #pragma unroll
+        #pragma unroll 1
         for (int s = 0; s < F4_STEPS; ++s) {
             const int idx = s * 256 + tx;
             if (TOTAL_F4 % 256 == 0 || idx < TOTAL_F4) {

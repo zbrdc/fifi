@@ -71,7 +71,7 @@ __device__ __forceinline__ void issue_w_q8_0_k256(
 
     int r = tx / CHUNKS;
     int q = tx - r * CHUNKS;
-    #pragma unroll
+    #pragma unroll 1
     for (int s = 0; s < STEPS; ++s) {
         const int idx = s * 256 + tx;
         if (TOTAL_Q % 256 == 0 || idx < TOTAL_Q) {
@@ -109,7 +109,7 @@ __device__ __forceinline__ void issue_w_q8_0_k256_k64(
 
     int r = tx / CHUNKS;
     int c = tx - r * CHUNKS;
-    #pragma unroll
+    #pragma unroll 1
     for (int s = 0; s < STEPS; ++s) {
         const int idx = s * 256 + tx;
         if (TOTAL_Q % 256 == 0 || idx < TOTAL_Q) {
@@ -161,7 +161,7 @@ __device__ __forceinline__ void issue_w_q5_0_k256(
 
     int r = tx / CHUNKS;
     int q = tx - r * CHUNKS;
-    #pragma unroll
+    #pragma unroll 1
     for (int s = 0; s < STEPS; ++s) {
         const int idx = s * 256 + tx;
         if (TOTAL_Q % 256 == 0 || idx < TOTAL_Q) {
@@ -781,13 +781,26 @@ __device__ __forceinline__ void process_typed_tile(
                 constexpr bool EVEN_G = decltype(even_tag)::value;
                 uint32_t a_frag[M_TILES][4];
                 float dA0[M_TILES], dA1[M_TILES];
+                if constexpr (BM == 128 && GROUPED) { asm volatile("" : "+r"(g256)); }
                 #pragma unroll
                 for (int mi = 0; mi < M_TILES; ++mi) {
                     if constexpr (SUB256_K) {
-                        load_q8_0_row<EVEN_G>(a_frag[mi][0], a_frag[mi][2], dA0[mi],
-                                              sw + q8_row_off0[mi] + g256 * 34, tid);
-                        load_q8_0_row<EVEN_G>(a_frag[mi][1], a_frag[mi][3], dA1[mi],
-                                              sw + q8_row_off1[mi] + g256 * 34, tid);
+                        if constexpr (!TRAILING_SYNC) {
+                            const int r0 = warp_m + mi * 16 + group_id;
+                            const int g0 = min(tile_m + r0, rows - 1);
+                            const int g1 = min(tile_m + r0 + 8, rows - 1);
+                            const uint32_t a0 = (static_cast<uint32_t>(g0) * static_cast<uint32_t>(n_k64_total) * 4u) & 15u;
+                            const uint32_t a1 = (static_cast<uint32_t>(g1) * static_cast<uint32_t>(n_k64_total) * 4u) & 15u;
+                            load_q8_0_row<EVEN_G>(a_frag[mi][0], a_frag[mi][2], dA0[mi],
+                                                  sw + r0 * kQ8SmemRowStride + static_cast<int>(a0) + g256 * 34, tid);
+                            load_q8_0_row<EVEN_G>(a_frag[mi][1], a_frag[mi][3], dA1[mi],
+                                                  sw + (r0 + 8) * kQ8SmemRowStride + static_cast<int>(a1) + g256 * 34, tid);
+                        } else {
+                            load_q8_0_row<EVEN_G>(a_frag[mi][0], a_frag[mi][2], dA0[mi],
+                                                  sw + q8_row_off0[mi] + g256 * 34, tid);
+                            load_q8_0_row<EVEN_G>(a_frag[mi][1], a_frag[mi][3], dA1[mi],
+                                                  sw + q8_row_off1[mi] + g256 * 34, tid);
+                        }
                     } else {
                         const int r0 = warp_m + mi * 16 + group_id;
                         load_q8_0_row<EVEN_G>(a_frag[mi][0], a_frag[mi][2], dA0[mi],
@@ -838,12 +851,14 @@ __device__ __forceinline__ void process_typed_tile(
                 }
             };
 
+            #pragma unroll 1
             for (int kb = kb_start; kb < kb_end; ++kb) {
                 const int w_cur = (kb - kb_start) & 1;
                 const int w_nxt = w_cur ^ 1;
                 const bool has_next = (kb + 1) < kb_end;
                 const bool has_hi = (kb * 4 + 2) < n_k64_total;
                 const uint8_t *sw = sw_ptr(w_cur);
+                if constexpr (BM == 128 && (SUB256_K || TRAILING_SYNC || GROUPED)) { asm volatile("" : "+r"(tile_m), "+r"(tile_n), "+l"(sw)); }
 
                 if (has_hi) {
                     issue_x_k128<BN, false, GROUPED>(sxq_ptr(1), sxd_ptr(1), nullptr, x_qs, x_ds, kb * 2 + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
@@ -895,13 +910,26 @@ __device__ __forceinline__ void process_typed_tile(
                 constexpr bool EVEN_G = decltype(even_tag)::value;
                 uint32_t a_frag[M_TILES][4];
                 float dA0[M_TILES], dA1[M_TILES];
+                if constexpr (BM == 128 && GROUPED) { asm volatile("" : "+r"(g256)); }
                 #pragma unroll
                 for (int mi = 0; mi < M_TILES; ++mi) {
                     if constexpr (SUB256_K) {
-                        load_q8_0_row<EVEN_G>(a_frag[mi][0], a_frag[mi][2], dA0[mi],
-                                              sw + q8_row_off0[mi] + g256 * 34, tid);
-                        load_q8_0_row<EVEN_G>(a_frag[mi][1], a_frag[mi][3], dA1[mi],
-                                              sw + q8_row_off1[mi] + g256 * 34, tid);
+                        if constexpr (!TRAILING_SYNC) {
+                            const int r0 = warp_m + mi * 16 + group_id;
+                            const int g0 = min(tile_m + r0, rows - 1);
+                            const int g1 = min(tile_m + r0 + 8, rows - 1);
+                            const uint32_t a0 = (static_cast<uint32_t>(g0) * static_cast<uint32_t>(n_k64_total) * 4u) & 15u;
+                            const uint32_t a1 = (static_cast<uint32_t>(g1) * static_cast<uint32_t>(n_k64_total) * 4u) & 15u;
+                            load_q8_0_row<EVEN_G>(a_frag[mi][0], a_frag[mi][2], dA0[mi],
+                                                  sw + r0 * kQ8SmemRowStride + static_cast<int>(a0) + g256 * 34, tid);
+                            load_q8_0_row<EVEN_G>(a_frag[mi][1], a_frag[mi][3], dA1[mi],
+                                                  sw + (r0 + 8) * kQ8SmemRowStride + static_cast<int>(a1) + g256 * 34, tid);
+                        } else {
+                            load_q8_0_row<EVEN_G>(a_frag[mi][0], a_frag[mi][2], dA0[mi],
+                                                  sw + q8_row_off0[mi] + g256 * 34, tid);
+                            load_q8_0_row<EVEN_G>(a_frag[mi][1], a_frag[mi][3], dA1[mi],
+                                                  sw + q8_row_off1[mi] + g256 * 34, tid);
+                        }
                     } else {
                         const int r0 = warp_m + mi * 16 + group_id;
                         load_q8_0_row<EVEN_G>(a_frag[mi][0], a_frag[mi][2], dA0[mi],
@@ -952,12 +980,14 @@ __device__ __forceinline__ void process_typed_tile(
                 }
             };
 
+            #pragma unroll 1
             for (int kb = kb_start; kb < kb_end; ++kb) {
                 const int w_cur = (kb - kb_start) & 1;
                 const int w_nxt = w_cur ^ 1;
                 const bool has_next = (kb + 1) < kb_end;
                 const bool has_hi = (kb * 4 + 2) < n_k64_total;
                 const uint8_t *sw = sw_ptr(w_cur);
+                if constexpr (BM == 128 && (SUB256_K || TRAILING_SYNC || GROUPED)) { asm volatile("" : "+r"(tile_m), "+r"(tile_n), "+l"(sw)); }
 
                 if (has_hi) {
                     issue_x_k64<BN, GROUPED>(sxq_ptr(1), sxd_ptr(1), x_qs, x_ds, kb * 4 + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
@@ -1247,6 +1277,7 @@ __device__ __forceinline__ void process_typed_tile(
                         cp_async_commit();
                     }
 
+                    if constexpr (BM == 128 && GROUPED) { asm volatile("" : "+r"(tile_m), "+r"(tile_n), "+l"(swq), "+l"(swsc)); }
                     run_k16_scaled_half(swq, swsc, sxq_ptr(cur), sxd_ptr(cur));
 
                     if (has_next) {
@@ -1370,6 +1401,7 @@ __device__ __forceinline__ void process_typed_tile(
                         issue_x_k128<BN, false, GROUPED>(sxq_ptr(nxt), sxd_ptr(nxt), nullptr, x_qs, x_ds, kh_n, tile_n, col_end, x_cols, x_cols_pad, tx);
                         cp_async_commit();
                     }
+                    if constexpr (BM == 128 && GROUPED) { asm volatile("" : "+r"(tile_m), "+r"(tile_n), "+l"(swq), "+l"(swsc)); }
                     run_k16_scaled_half(swq, swsc, sxq_ptr(cur), sxd_ptr(cur));
                     if (has_next) {
                         cp_async_wait<0>();

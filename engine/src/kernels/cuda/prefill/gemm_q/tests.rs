@@ -3932,3 +3932,154 @@ fn gemm_q_k64_codebook_dense_and_mmid_match_fp64() {
         );
     }
 }
+
+#[test]
+fn gemm_q_codebook_half_n_boundaries_match_fp64() {
+    use crate::kernels::cuda::native::prefill::gemm_q::gemm_q_codebook_mmid_tile;
+
+    let Some((ctx, stream, _fixup, _fixup_bytes, _nsm)) =
+        open_ampere("gemm_q_codebook_half_n_boundaries_match_fp64")
+    else {
+        return;
+    };
+    let cc = ctx
+        .device_attributes()
+        .expect("device attributes")
+        .compute_capability;
+    let cases: &[(GemmQType, usize, usize, &[usize], i32)] = &[
+        (GemmQType::Iq4Nl, 128, 128, &[1, 16, 17], 5),
+        (GemmQType::Iq4Nl, 128, 128, &[1, 32, 33, 62], 6),
+        (GemmQType::Iq3S, 128, 256, &[1, 64, 65, 256], 4),
+    ];
+    for (ci, &(ty, n, k, counts, want_sm86_tile)) in cases.iter().enumerate() {
+        let n_experts = counts.len();
+        let m: usize = counts.iter().sum();
+        let shape = GemmQIdsShape {
+            n_experts,
+            m,
+            top_k: 1,
+        };
+        let tc = shape.total_cols();
+        if cc == (8, 6) && std::env::var_os("FIFI_CUDA_GEMM_Q_CODEBOOK_COMPACT").is_none() {
+            assert_eq!(
+                gemm_q_codebook_mmid_tile(ty, n, n_experts, tc, m),
+                want_sm86_tile,
+                "unexpected tile for {ty:?} counts={counts:?}"
+            );
+        }
+        let mut ids_host = Vec::with_capacity(tc);
+        for (e, &cnt) in counts.iter().enumerate() {
+            ids_host.extend(std::iter::repeat_n(e as i32, cnt));
+        }
+        let ids_buf = testkit::upload_bytes(
+            &ctx,
+            &ids_host
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let ids_g_buf = ctx.allocate(tc * 4).expect("ids_g");
+        let ids_src1_buf = ctx.allocate(tc * 4).expect("ids_src1");
+        let ids_dst_buf = ctx.allocate(tc * 4).expect("ids_dst");
+        let bounds_buf = ctx.allocate((n_experts + 1) * 4).expect("bounds");
+        let built = ctx
+            .gemm_q_build_ids(
+                &stream,
+                GemmQBuildIdsCall {
+                    shape,
+                    ids: ids_buf.range(0, tc * 4).expect("ids"),
+                    ids_g: ids_g_buf.range(0, tc * 4).expect("ids_g"),
+                    ids_src1: ids_src1_buf.range(0, tc * 4).expect("ids_src1"),
+                    ids_dst: ids_dst_buf.range(0, tc * 4).expect("ids_dst"),
+                    expert_bounds: bounds_buf.range(0, (n_experts + 1) * 4).expect("bounds"),
+                    status: None,
+                },
+            )
+            .expect("half_n build_ids");
+
+        let row_stride = k + 4;
+        let col_off = 2usize;
+        let ld = n + 6;
+        let x = make_activations(tc, k, row_stride, 0x8100_0001 + ci as u64);
+        let x_buf = testkit::upload_f32(&ctx, &x);
+        let y_need = gemm_q_grouped_act_bytes(k, tc).expect("half_n grouped act");
+        let y_buf = testkit::upload_filled(&ctx, POISON, y_need + CANARY);
+        ctx.gemm_q_quantize_gather(
+            &stream,
+            &built,
+            GemmQQuantizeGatherCall {
+                k,
+                row_stride,
+                x_div: 1,
+                src_rows: tc,
+                x: x_buf.range(0, x_buf.bytes()).expect("x"),
+                y: y_buf.range(0, y_need).expect("y"),
+            },
+        )
+        .expect("half_n quantize_gather");
+
+        let one_e = ty.weight_bytes(n, k).expect("one expert");
+        let expert_stride = one_e.next_multiple_of(16) + 16;
+        let mut w_stack = vec![0u8; (n_experts - 1) * expert_stride + one_e];
+        for e in 0..n_experts {
+            let w_e = make_weights(ty, n, k, 0x8200_0001 + ci as u64 * 97 + e as u64 * 13);
+            let off = e * expert_stride;
+            w_stack[off..off + one_e].copy_from_slice(&w_e);
+        }
+        let w_buf = testkit::upload_bytes(&ctx, &w_stack);
+        let dst_total = tc * ld * 4;
+        let dst_buf = testkit::upload_filled(&ctx, POISON, dst_total + CANARY);
+        ctx.gemm_q_mmid(
+            &stream,
+            &built,
+            GemmQMmidCall {
+                ty,
+                k,
+                n,
+                expert_stride,
+                ld,
+                col_off,
+                w: w_buf.range(0, w_stack.len()).expect("w"),
+                y: y_buf.range(0, y_need).expect("y"),
+                dst: dst_buf.range(0, dst_total).expect("dst"),
+                y_scale: None,
+            },
+        )
+        .expect("half_n mmid");
+        stream.synchronize().expect("sync");
+
+        let dst_bytes = testkit::read_bytes(&ctx, &dst_buf, dst_total + CANARY);
+        assert!(dst_bytes[dst_total..].iter().all(|&b| b == POISON));
+        let dst_f32 = testkit::floats(&dst_bytes[..dst_total]);
+        let mut got = Vec::with_capacity(tc * n);
+        for slot in 0..tc {
+            for i in 0..ld {
+                let v = dst_f32[slot * ld + i];
+                if (col_off..col_off + n).contains(&i) {
+                    assert!(v.is_finite(), "half_n {ty:?} counts={counts:?}: non-finite");
+                    got.push(f64::from(v));
+                } else {
+                    assert_eq!(v.to_bits(), 0xffff_ffff);
+                }
+            }
+        }
+        let want = reference_mmid_fp64(
+            ty,
+            &w_stack,
+            expert_stride,
+            &x,
+            row_stride,
+            1,
+            &ids_host,
+            n,
+            k,
+            n_experts,
+            None,
+        );
+        let err = energy_nmse(&got, &want);
+        assert!(
+            err < 5e-4,
+            "half_n {ty:?} counts={counts:?}: NMSE {err:.3e} >= 5e-4"
+        );
+    }
+}

@@ -75,7 +75,7 @@ __device__ __forceinline__ void process_q4k_tile(
         uint8_t *dst_w = sw_ptr(buf);
         int r = tx / W_CHUNKS;
         int q = tx - r * W_CHUNKS;
-        #pragma unroll
+        #pragma unroll 1
         for (int s = 0; s < W_STEPS; ++s) {
             if constexpr (BM == 128) {
                 asm volatile("" : "+r"(r), "+r"(q));
@@ -123,7 +123,7 @@ __device__ __forceinline__ void process_q4k_tile(
                             const float dA0[M_TILES], const float dA1[M_TILES],
                             const uint8_t *sxq, const float *sxd,
                             int g_in_half) {
-        constexpr int N_GRP = (N_TILES >= 8) ? ((TRAILING_SYNC || GROUPED) ? 2 : 4) : N_TILES;
+        constexpr int N_GRP = (N_TILES >= 8) ? ((TRAILING_SYNC || GROUPED) ? 1 : 4) : N_TILES;
         const int ch_ld = g_in_half * 2 + ((lane >> 3) & 1);
 
         #pragma unroll
@@ -255,6 +255,7 @@ __device__ __forceinline__ void process_q4k_tile(
         }
     };
 
+    #pragma unroll 1
     for (int kb = kb_start; kb < kb_end; ++kb) {
         const int w_cur = (kb - kb_start) & 1;
         const int w_nxt = w_cur ^ 1;
@@ -262,7 +263,7 @@ __device__ __forceinline__ void process_q4k_tile(
         const uint8_t *sw = sw_ptr(w_cur);
 
         if constexpr ((TRAILING_SYNC || GROUPED) && BM == 128) {
-            asm volatile("" : "+r"(tile_m), "+r"(tile_n));
+            asm volatile("" : "+r"(tile_m), "+r"(tile_n), "+l"(sw));
         }
         issue_x_k128<BN, true, GROUPED>(sxq_ptr(1), sxd_ptr(1), sxs_ptr(w_cur * 2 + 1), x_qs, x_ds, kb * 2 + 1, tile_n, col_end, x_cols, x_cols_pad, tx);
         cp_async_commit();

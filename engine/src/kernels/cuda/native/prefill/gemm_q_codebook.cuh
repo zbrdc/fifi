@@ -52,6 +52,7 @@ __host__ __device__ constexpr int cb_step_bytes() {
         static_assert(4 % T::kWinPerBlock == 0, "K=128 types must divide 4 windows evenly");
         constexpr int bytes = (4 / T::kWinPerBlock) * T::kBlockBytes;
         static_assert((bytes & 1) == 0, "GGUF K=128 step bytes must be even");
+        static_assert(((bytes / 2) & 1) == 0, "GGUF K=64 half-step bytes must be even");
         static_assert(bytes >= 32, "bulk cp.async tail safety requires >= 32-byte steps");
         return bytes;
     } else {
@@ -248,7 +249,7 @@ __device__ __forceinline__ int cb_swiz_word_idx(int row, int widx) {
 }
 
 /* Two-stage cp.async.cg.16 raw weight loader (boundary-safe for any even step size >= 32B). */
-template <class T, int BM>
+template <class T, int BM, bool NO_UNROLL = false>
 __device__ __forceinline__ void issue_w_cb_raw(
         uint8_t *s_raw,
         const uint8_t * __restrict__ w,
@@ -277,8 +278,10 @@ __device__ __forceinline__ void issue_w_cb_raw(
     int c = tx - r * CHUNKS;
 
     if (safe_bulk) {
-        #pragma unroll
-        for (int s = 0; s < STEPS; ++s) {
+        auto load_step = [&](int s) {
+            if constexpr (NO_UNROLL) {
+                asm volatile("" : "+r"(r), "+r"(c));
+            }
             if (CHUNKS_TOTAL % 256 == 0 || s * 256 + tx < CHUNKS_TOTAL) {
                 const int grow = min(tile_m + r, max_row);
                 const uint8_t *bptr = w + static_cast<size_t>(grow) * row_bytes + k_off;
@@ -288,6 +291,17 @@ __device__ __forceinline__ void issue_w_cb_raw(
             r += DR;
             c += DC;
             if (c >= CHUNKS) { c -= CHUNKS; r += 1; }
+        };
+        if constexpr (NO_UNROLL) {
+            #pragma unroll 1
+            for (int s = 0; s < STEPS; ++s) {
+                load_step(s);
+            }
+        } else {
+            #pragma unroll
+            for (int s = 0; s < STEPS; ++s) {
+                load_step(s);
+            }
         }
     } else {
         const size_t rem_row = row_bytes - k_off;
@@ -327,7 +341,7 @@ __device__ __forceinline__ void issue_w_cb_raw(
 }
 
 /* All-256-thread CTA unpack of one K=128 tile (4 windows of 32 weights per row). */
-template <class T, int BM>
+template <class T, int BM, bool NO_UNROLL = false>
 __device__ __forceinline__ void unpack_w_cb_half(
         uint32_t *s_wq_u32,
         float *s_wsc,
@@ -340,14 +354,16 @@ __device__ __forceinline__ void unpack_w_cb_half(
     constexpr int STRIDE     = cb_raw_stride<T>();
     constexpr int STEPS      = BM / 64;
     constexpr uint32_t MOD   = static_cast<uint32_t>(STEP_BYTES & 15);
-    const int r_in           = tx >> 2;
+    int r_in                 = tx >> 2;
     const int wi             = tx & 3;
     const int max_row        = rows - 1;
     const uint32_t si_u      = static_cast<uint32_t>(step_idx) & 15u;
     const bool is_tail64     = cb_is_k128<T>() && has_tail64 && (step_idx + 1 == n_steps_total);
 
-    #pragma unroll
-    for (int s = 0; s < STEPS; ++s) {
+    auto unpack_step = [&](int s) {
+        if constexpr (NO_UNROLL) {
+            asm volatile("" : "+r"(r_in));
+        }
         const int r = s * 64 + r_in;
         if (cb_is_k128<T>() && is_tail64 && wi >= 2) {
             #pragma unroll
@@ -360,7 +376,7 @@ __device__ __forceinline__ void unpack_w_cb_half(
                 s_wsc[r * 8 + wi * 2 + 0] = 0.0f;
                 s_wsc[r * 8 + wi * 2 + 1] = 0.0f;
             }
-            continue;
+            return;
         }
         const int grow = min(tile_m + r, max_row);
         const uint32_t align_off = (w_align + (static_cast<uint32_t>(grow) & 15u) * row_mod + si_u * MOD) & 15u;
@@ -399,6 +415,17 @@ __device__ __forceinline__ void unpack_w_cb_half(
             s_wsc[r * 8 + wi * 2 + 0] = wn.s0;
             s_wsc[r * 8 + wi * 2 + 1] = wn.s1;
         }
+    };
+    if constexpr (NO_UNROLL) {
+        #pragma unroll 1
+        for (int s = 0; s < STEPS; ++s) {
+            unpack_step(s);
+        }
+    } else {
+        #pragma unroll
+        for (int s = 0; s < STEPS; ++s) {
+            unpack_step(s);
+        }
     }
 }
 
@@ -423,8 +450,9 @@ __device__ __forceinline__ void process_codebook_tile(
     constexpr int M_TILES   = WM / 16;
     constexpr int N_TILES   = WN / 8;
     constexpr bool COMPACT_TILE = (BM == 128 && BN <= 64);
+    constexpr bool COMPACT_64   = GROUPED && (BM == 128) && (BN == 64);
     constexpr int K32_N_GRP = COMPACT_TILE ? 1 : ((N_TILES >= 8) ? 4 : N_TILES);
-    constexpr int K16_N_GRP = COMPACT_TILE ? ((N_TILES >= 2) ? 2 : 1) : ((N_TILES >= 8) ? 2 : N_TILES);
+    constexpr int K16_N_GRP = COMPACT_64 ? 1 : (COMPACT_TILE ? ((N_TILES >= 2) ? 2 : 1) : ((N_TILES >= 8) ? 2 : N_TILES));
     static_assert(N_TILES % K32_N_GRP == 0 && N_TILES % K16_N_GRP == 0,
                   "MMA N-group size must divide N_TILES evenly");
 
@@ -600,36 +628,15 @@ __device__ __forceinline__ void process_codebook_tile(
     auto issue_x_cb = [&](uint8_t *dst_xq, float *dst_xd, int k128) {
         if constexpr (USE_HALF_N) {
             if (small_n) {
-                constexpr int HALF_BN = BN / 2;
-                const size_t base_blk = static_cast<size_t>(k128) * static_cast<size_t>(x_cols);
-                const size_t ds_base  = static_cast<size_t>(k128) * 8u * static_cast<size_t>(x_cols_pad);
-                #pragma unroll
-                for (int idx = tx; idx < HALF_BN * 8; idx += 256) {
-                    const int c = idx >> 3;
-                    const int ch = idx & 7;
-                    const int gcol = tile_n + c;
-                    const bool valid = gcol < col_end;
-                    const void *src = valid
-                        ? static_cast<const void *>(x_qs + (base_blk + gcol) * 128u + ch * 16)
-                        : static_cast<const void *>(x_qs);
-                    cp_async_cg_16(dst_xq + c * 128 + (ch ^ (c & 7)) * 16, src, valid);
-                }
-                #pragma unroll
-                for (int idx = tx; idx < 4 * HALF_BN; idx += 256) {
-                    const int g = idx / HALF_BN;
-                    const int c = idx - g * HALF_BN;
-                    const int gcol = tile_n + c;
-                    const bool valid = gcol < col_end;
-                    const void *src_d = valid
-                        ? static_cast<const void *>(x_ds + ds_base + static_cast<size_t>(g) * x_cols_pad + gcol)
-                        : static_cast<const void *>(x_ds);
-                    cp_async_ca_4(dst_xd + g * BN + c, src_d, valid);
-                }
+                issue_x_k128<BN, false, GROUPED, BN / 2, COMPACT_64>(
+                    dst_xq, dst_xd, nullptr, x_qs, x_ds,
+                    k128, tile_n, col_end, x_cols, x_cols_pad, tx);
                 return;
             }
         }
-        issue_x_k128<BN, false, GROUPED>(dst_xq, dst_xd, nullptr, x_qs, x_ds,
-                                         k128, tile_n, col_end, x_cols, x_cols_pad, tx);
+        issue_x_k128<BN, false, GROUPED, BN, COMPACT_64>(
+            dst_xq, dst_xd, nullptr, x_qs, x_ds,
+            k128, tile_n, col_end, x_cols, x_cols_pad, tx);
     };
 
     auto run_half_active = [&](const uint8_t *wq, const float *wsc,
@@ -646,13 +653,13 @@ __device__ __forceinline__ void process_codebook_tile(
         static_assert(RAW_BUFS == 1, "single-buffered X path requires RAW_BUFS == 1");
         const int kh_start = cb_is_k128<T>() ? step_start : (step_start * 2);
         const int kh_end   = cb_is_k128<T>() ? step_end   : (step_end * 2);
-        issue_w_cb_raw<T, BM>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
+        issue_w_cb_raw<T, BM, COMPACT_64>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
         issue_x_cb(sxq_ptr(0), sxd_ptr(0), kh_start);
         cp_async_commit();
         cp_async_wait<0>();
         __syncthreads();
-        unpack_w_cb_half<T, BM>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(0),
-                                stab, w_align, step_start, 0, tile_m, rows, n_steps_total, row_mod, has_tail64, tx);
+        unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(0),
+                                            stab, w_align, step_start, 0, tile_m, rows, n_steps_total, row_mod, has_tail64, tx);
         __syncthreads();
 
         #pragma unroll 1
@@ -662,7 +669,7 @@ __device__ __forceinline__ void process_codebook_tile(
             const bool need_raw = cb_is_k128<T>() || ((kh_n & 1) == 0);
             if (has_next && need_raw) {
                 const int w_step = cb_is_k128<T>() ? kh_n : (kh_n >> 1);
-                issue_w_cb_raw<T, BM>(sraw_ptr(0), w, w_step, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
+                issue_w_cb_raw<T, BM, COMPACT_64>(sraw_ptr(0), w, w_step, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
                 cp_async_commit();
             }
             run_half_active(swq, swsc, sxq_ptr(0), sxd_ptr(0));
@@ -677,21 +684,21 @@ __device__ __forceinline__ void process_codebook_tile(
                 }
                 const int w_step = cb_is_k128<T>() ? kh_n : (kh_n >> 1);
                 const int w_half = cb_is_k128<T>() ? 0 : (kh_n & 1);
-                unpack_w_cb_half<T, BM>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(0),
-                                        stab, w_align, w_step, w_half, tile_m, rows,
-                                        n_steps_total, row_mod, has_tail64, tx);
+                unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(0),
+                                                    stab, w_align, w_step, w_half, tile_m, rows,
+                                                    n_steps_total, row_mod, has_tail64, tx);
                 cp_async_wait<0>();
                 __syncthreads();
             }
         }
     } else if constexpr (cb_is_k128<T>() && RAW_BUFS == 2) {
-        issue_w_cb_raw<T, BM>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
+        issue_w_cb_raw<T, BM, COMPACT_64>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
         issue_x_cb(sxq_ptr(0), sxd_ptr(0), step_start);
         cp_async_commit();
         cp_async_wait<0>();
         __syncthreads();
-        unpack_w_cb_half<T, BM>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(0),
-                                stab, w_align, step_start, 0, tile_m, rows, n_steps_total, row_mod, has_tail64, tx);
+        unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(0),
+                                            stab, w_align, step_start, 0, tile_m, rows, n_steps_total, row_mod, has_tail64, tx);
         __syncthreads();
 
         #pragma unroll 1
@@ -701,7 +708,7 @@ __device__ __forceinline__ void process_codebook_tile(
             const int kh_n = kh + 1;
             const bool has_next = kh_n < step_end;
             if (has_next) {
-                issue_w_cb_raw<T, BM>(sraw_ptr(nxt), w, kh_n, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
+                issue_w_cb_raw<T, BM, COMPACT_64>(sraw_ptr(nxt), w, kh_n, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
                 issue_x_cb(sxq_ptr(nxt), sxd_ptr(nxt), kh_n);
                 cp_async_commit();
             }
@@ -709,13 +716,13 @@ __device__ __forceinline__ void process_codebook_tile(
             if (has_next) {
                 cp_async_wait<0>();
                 __syncthreads();
-                unpack_w_cb_half<T, BM>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(nxt),
-                                        stab, w_align, kh_n, 0, tile_m, rows, n_steps_total, row_mod, has_tail64, tx);
+                unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(nxt),
+                                                    stab, w_align, kh_n, 0, tile_m, rows, n_steps_total, row_mod, has_tail64, tx);
                 __syncthreads();
             }
         }
     } else if constexpr (!cb_is_k128<T>() && BN <= 32 && RAW_BUFS == 2) {
-        issue_w_cb_raw<T, BM>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
+        issue_w_cb_raw<T, BM, COMPACT_64>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
         issue_x_cb(sxq_ptr(0), sxd_ptr(0), step_start * 2);
         cp_async_commit();
         cp_async_wait<0>();
@@ -730,12 +737,12 @@ __device__ __forceinline__ void process_codebook_tile(
             issue_x_cb(sxq_ptr(1), sxd_ptr(1), kb * 2 + 1);
             cp_async_commit();
             if (has_next) {
-                issue_w_cb_raw<T, BM>(sraw_ptr(w_nxt), w, kb + 1, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
+                issue_w_cb_raw<T, BM, COMPACT_64>(sraw_ptr(w_nxt), w, kb + 1, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
                 cp_async_commit();
             }
 
-            unpack_w_cb_half<T, BM>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(w_cur),
-                                    stab, w_align, kb, 0, tile_m, rows, n_steps_total, row_mod, has_tail64, tx);
+            unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(w_cur),
+                                                stab, w_align, kb, 0, tile_m, rows, n_steps_total, row_mod, has_tail64, tx);
             __syncthreads();
             run_half_active(swq, swsc, sxq_ptr(0), sxd_ptr(0));
 
@@ -747,8 +754,8 @@ __device__ __forceinline__ void process_codebook_tile(
                 cp_async_commit();
             }
 
-            unpack_w_cb_half<T, BM>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(w_cur),
-                                    stab, w_align, kb, 1, tile_m, rows, n_steps_total, row_mod, has_tail64, tx);
+            unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(w_cur),
+                                                stab, w_align, kb, 1, tile_m, rows, n_steps_total, row_mod, has_tail64, tx);
             __syncthreads();
             run_half_active(swq, swsc, sxq_ptr(1), sxd_ptr(1));
 
@@ -760,13 +767,13 @@ __device__ __forceinline__ void process_codebook_tile(
     } else {
         const int kh_start = cb_is_k128<T>() ? step_start : (step_start * 2);
         const int kh_end   = cb_is_k128<T>() ? step_end   : (step_end * 2);
-        issue_w_cb_raw<T, BM>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
+        issue_w_cb_raw<T, BM, COMPACT_64>(sraw_ptr(0), w, step_start, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
         issue_x_cb(sxq_ptr(0), sxd_ptr(0), kh_start);
         cp_async_commit();
         cp_async_wait<0>();
         __syncthreads();
-        unpack_w_cb_half<T, BM>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(0),
-                                stab, w_align, step_start, 0, tile_m, rows, n_steps_total, row_mod, has_tail64, tx);
+        unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(0),
+                                            stab, w_align, step_start, 0, tile_m, rows, n_steps_total, row_mod, has_tail64, tx);
         __syncthreads();
 
         #pragma unroll 1
@@ -778,7 +785,7 @@ __device__ __forceinline__ void process_codebook_tile(
             if (has_next) {
                 if (cb_is_k128<T>() || (kh_n & 1) == 0) {
                     const int w_step = cb_is_k128<T>() ? kh_n : (kh_n >> 1);
-                    issue_w_cb_raw<T, BM>(sraw_ptr(0), w, w_step, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
+                    issue_w_cb_raw<T, BM, COMPACT_64>(sraw_ptr(0), w, w_step, tile_m, rows, n_steps_total, row_bytes, has_tail64, tx);
                 }
                 issue_x_cb(sxq_ptr(nxt), sxd_ptr(nxt), kh_n);
                 cp_async_commit();
@@ -789,9 +796,9 @@ __device__ __forceinline__ void process_codebook_tile(
                 __syncthreads();
                 const int w_step = cb_is_k128<T>() ? kh_n : (kh_n >> 1);
                 const int w_half = cb_is_k128<T>() ? 0 : (kh_n & 1);
-                unpack_w_cb_half<T, BM>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(0),
-                                        stab, w_align, w_step, w_half, tile_m, rows,
-                                        n_steps_total, row_mod, has_tail64, tx);
+                unpack_w_cb_half<T, BM, COMPACT_64>(reinterpret_cast<uint32_t *>(swq), swsc, sraw_ptr(0),
+                                                    stab, w_align, w_step, w_half, tile_m, rows,
+                                                    n_steps_total, row_mod, has_tail64, tx);
                 __syncthreads();
             }
         }
