@@ -1066,23 +1066,80 @@ pub(crate) fn run_moe_kv_coplacement_simulation() -> Result<Vec<CoPlacementArmRe
     Ok(reports)
 }
 
-fn simulate_arm(
-    arm_name: &str,
-    topology: &str,
+const SIM_EXPERT_BYTES: u64 = 1_881_600;
+const SIM_PAGE_BYTES: u64 = 2 * MIB;
+const SIM_TOTAL_STEPS: usize = 96;
+const SIM_DECODE_TOKENS_PER_STEP: usize = 4;
+const SIM_SLO_BUDGET_MS: f64 = 120.0;
+
+struct SimConfig {
     kind: SimArmKind,
-) -> Result<CoPlacementArmReport, EngError> {
-    const EXPERT_BYTES: u64 = 1_881_600;
-    const PAGE_BYTES: u64 = 2 * MIB;
-    const TOTAL_STEPS: usize = 96;
-    const DECODE_TOKENS_PER_STEP: usize = 4;
-    const SLO_BUDGET_MS: f64 = 120.0;
+    is_coordinated: bool,
+    is_dual: bool,
+    min_kv_pages: u64,
+    host_bw: f64,
+    peer_bw: f64,
+}
 
-    let energy_model = EnergyModel::default();
-    let arbitrator = VramBoundaryArbitrator::default();
+struct SimState {
+    cfg: SimConfig,
+    energy_model: EnergyModel,
+    arbitrator: VramBoundaryArbitrator,
+    experts: Vec<ExpertId>,
+    arena: ElasticArena,
+    arbiter: PeerLinkArbiter,
+    decode_stalls_us: Vec<u64>,
+    resumed_ttft_ms: Vec<f64>,
+    slo_met_count: usize,
+    slo_total_count: usize,
+    total_expert_misses: usize,
+    kv_writeback_bytes: u64,
+    energy: EnergyBreakdown,
+    total_sim_seconds: f64,
+    rng: u64,
+    parked_on_peer: Vec<(u64, BlockExpertMask)>,
+    parked_on_host: Vec<(u64, BlockExpertMask)>,
+}
 
+fn sim_arm_config(kind: SimArmKind) -> (SimConfig, u64) {
+    let (arena_bytes, min_kv_pages, host_bw, peer_bw) = match kind {
+        SimArmKind::SingleGpuUncoordinated | SimArmKind::SingleGpuCoordinated => {
+            // 24 GiB single card -> representative 180 MiB elastic slice (32 decode experts + KV).
+            (180 * MIB, 30u64, 4.0e9, 4.0e9)
+        }
+        SimArmKind::DualGpuActiveLockstep
+        | SimArmKind::DualGpuUncoordinated
+        | SimArmKind::DualGpuCoordinated => {
+            // 10 GiB Primary + 12 GiB Peer -> representative 140 MiB primary slice + peer ring.
+            (140 * MIB, 24u64, 4.0e9, DEFAULT_PEER_LINK_BYTES_PER_SEC)
+        }
+    };
+    let is_coordinated = matches!(
+        kind,
+        SimArmKind::SingleGpuCoordinated | SimArmKind::DualGpuCoordinated
+    );
+    let is_dual = matches!(
+        kind,
+        SimArmKind::DualGpuActiveLockstep
+            | SimArmKind::DualGpuUncoordinated
+            | SimArmKind::DualGpuCoordinated
+    );
+    (
+        SimConfig {
+            kind,
+            is_coordinated,
+            is_dual,
+            min_kv_pages,
+            host_bw,
+            peer_bw,
+        },
+        arena_bytes,
+    )
+}
+
+fn build_sim_profiles(experts: &[ExpertId]) -> (ExpertHeatProfile, ExpertHeatProfile) {
     // Build an AmortizedExpertHeat profile where 32 experts are decode-hot and 32 experts have
     // high raw prefill counts (amortized across group_tokens = 64).
-    let experts = ExpertId::grid(4, 16); // 64 representative hot/warm/cold experts in arena
     let mut amortized_heat = AmortizedExpertHeat::new();
     let mut naive_heat = ExpertHeatProfile::new();
     for (idx, &id) in experts.iter().enumerate() {
@@ -1096,33 +1153,330 @@ fn simulate_arm(
             naive_heat.record_prefill(id, 16_000 + idx as u64 * 64);
         }
     }
-    let coordinated_profile = amortized_heat.to_arena_profile();
+    (amortized_heat.to_arena_profile(), naive_heat)
+}
 
-    let (arena_bytes, min_kv_pages, host_bw, peer_bw) = match kind {
-        SimArmKind::SingleGpuUncoordinated | SimArmKind::SingleGpuCoordinated => {
-            // 24 GiB single card -> representative 180 MiB elastic slice (32 decode experts + KV).
-            (180 * MIB, 30u64, 4.0e9, 4.0e9)
+impl SimState {
+    fn handle_kv_burst(&mut self, step: usize, now: Instant) -> Result<(), EngError> {
+        let deficit_pages = 8u64;
+        let tool_wait_mask = BlockExpertMask::from_experts(&[32, 33, 34, 35, 36, 37, 38, 39]);
+        let recurrent_mask = BlockExpertMask::from_experts(&[40, 41, 42, 43, 44, 45, 46, 47]);
+        let candidates = [
+            KvArbitrationCandidate {
+                id: step as u64 * 10 + 1,
+                class: KvBlockClass::IdlePaused,
+                bytes: 8 * SIM_PAGE_BYTES,
+                pages: 8,
+                access_rate_hz: 0.0,
+                replay_ms: 10.0,
+                expert_mask: tool_wait_mask,
+                empirical_residency_confidence: 0.88,
+            },
+            KvArbitrationCandidate {
+                id: step as u64 * 10 + 2,
+                class: KvBlockClass::PinnedRecurrentCheckpoint,
+                bytes: 8 * SIM_PAGE_BYTES,
+                pages: 8,
+                access_rate_hz: 2.0,
+                replay_ms: 420.0,
+                expert_mask: recurrent_mask,
+                empirical_residency_confidence: 0.90,
+            },
+        ];
+
+        if self.cfg.is_coordinated {
+            let decision = self.arbitrator.arbitrate(
+                &mut self.arena,
+                deficit_pages,
+                &candidates,
+                0.05,
+                now,
+            )?;
+            for parked_id in decision.parked_kv_blocks {
+                let park_bytes = 8 * SIM_PAGE_BYTES;
+                self.kv_writeback_bytes = self.kv_writeback_bytes.saturating_add(park_bytes);
+                self.energy.dma_transfer_joules += self.energy_model.dma_joules(park_bytes);
+                if self.cfg.is_dual {
+                    self.parked_on_peer.push((parked_id, tool_wait_mask));
+                } else {
+                    self.parked_on_host.push((parked_id, tool_wait_mask));
+                }
+            }
+        } else if self.arena.gpu_expert_count() > 8 {
+            // Uncoordinated baseline keeps idle tool-wait KV pinned for 120s and lends experts
+            // instead, triggering CUDA-graph recapture and shrinking resident GPU experts.
+            let _ = self.arena.lend_for_kv(deficit_pages.min(4), now);
+            let recapture_s = 0.025;
+            self.energy.recompute_joules += self.energy_model.recompute_joules(recapture_s);
+            self.kv_writeback_bytes = self.kv_writeback_bytes.saturating_add(8 * SIM_PAGE_BYTES);
+            self.parked_on_host
+                .push((step as u64 * 10 + 1, tool_wait_mask));
         }
-        SimArmKind::DualGpuActiveLockstep
-        | SimArmKind::DualGpuUncoordinated
-        | SimArmKind::DualGpuCoordinated => {
-            // 10 GiB Primary + 12 GiB Peer -> representative 140 MiB primary slice + peer ring.
-            (140 * MIB, 24u64, 4.0e9, DEFAULT_PEER_LINK_BYTES_PER_SEC)
+        Ok(())
+    }
+
+    fn handle_background_prefetch(&mut self) {
+        let prefetch_bytes = 16 * MIB;
+        if self.cfg.is_coordinated {
+            // Chunked background KV prefetch yields at 2 MiB boundaries; speculative expert
+            // preloads are energy-gated by confidence.
+            self.arbiter
+                .enqueue(LinkTransferClass::BackgroundKvPrefetch, prefetch_bytes);
+            self.arbiter.step_chunk();
+            let low_conf_p = 0.05;
+            if !self.energy_model.should_allow_prefetch(
+                low_conf_p,
+                SIM_EXPERT_BYTES * 4,
+                0.00015,
+                0.65,
+            ) {
+                // Suppressed wasted speculative prefetch -> 0 wasted_prefetch_joules.
+            }
+        } else {
+            // Uncoordinated speculative prefetch fires blindly on low-confidence hints.
+            self.energy.wasted_prefetch_joules +=
+                self.energy_model.dma_joules(SIM_EXPERT_BYTES * 2);
         }
-    };
+    }
 
-    let is_coordinated = matches!(
-        kind,
-        SimArmKind::SingleGpuCoordinated | SimArmKind::DualGpuCoordinated
-    );
-    let is_dual = matches!(
-        kind,
-        SimArmKind::DualGpuActiveLockstep
-            | SimArmKind::DualGpuUncoordinated
-            | SimArmKind::DualGpuCoordinated
-    );
+    fn is_cobatched(&self) -> bool {
+        if !self.cfg.is_coordinated {
+            return false;
+        }
+        let req_a_mask = BlockExpertMask::from_experts(&[32, 33, 34, 35, 36, 37, 38, 39]);
+        let req_b_mask = BlockExpertMask::from_experts(&[32, 33, 34, 35, 36, 37, 40, 41]);
+        self.arbitrator
+            .consider_cobatch_delay(CoBatchProposal {
+                mask_a: req_a_mask,
+                mask_b: req_b_mask,
+                predicted_ms: 38.0,
+                step_delay_ms: 8.5,
+                slo_budget_ms: SIM_SLO_BUDGET_MS,
+                expert_slot_bytes: SIM_EXPERT_BYTES,
+                link_bw_bytes_per_sec: self.cfg.peer_bw,
+            })
+            .is_some()
+    }
 
-    let profile = if is_coordinated {
+    fn decode_miss_stall_us(&mut self, step: usize) -> u64 {
+        let host_bw = self.cfg.host_bw;
+        let peer_bw = self.cfg.peer_bw;
+        match self.cfg.kind {
+            SimArmKind::SingleGpuUncoordinated => {
+                // Uncoordinated host fetch + occasional unchunked background contention.
+                let extra = if step % 4 == 1 { 4200 } else { 0 };
+                ((SIM_EXPERT_BYTES as f64 / host_bw) * 1_000_000.0) as u64 + extra
+            }
+            SimArmKind::SingleGpuCoordinated => {
+                ((SIM_EXPERT_BYTES as f64 / host_bw) * 1_000_000.0) as u64
+            }
+            SimArmKind::DualGpuActiveLockstep => {
+                // Cross-card lockstep fetch + active sync penalty.
+                ((SIM_EXPERT_BYTES as f64 / peer_bw) * 1_000_000.0) as u64 + 650
+            }
+            SimArmKind::DualGpuUncoordinated => {
+                // Unchunked FIFO head-of-line blocking behind 16 MiB background KV job.
+                let hol = if step % 4 == 1 {
+                    ((16 * MIB) as f64 / peer_bw * 1_000_000.0) as u64
+                } else {
+                    0
+                };
+                ((SIM_EXPERT_BYTES as f64 / peer_bw) * 1_000_000.0) as u64 + hol
+            }
+            SimArmKind::DualGpuCoordinated => {
+                let job_id = self
+                    .arbiter
+                    .enqueue(LinkTransferClass::ForegroundDecodeExpert, SIM_EXPERT_BYTES);
+                while self.arbiter.pending_count() > 0 {
+                    let done = self.arbiter.step_chunk();
+                    if done.is_some_and(|d| d.id == job_id) {
+                        break;
+                    }
+                }
+                self.arbiter
+                    .completed()
+                    .iter()
+                    .rev()
+                    .find(|c| c.id == job_id)
+                    .map_or(151, |c| c.latency_us)
+            }
+        }
+    }
+
+    fn step_decode_tokens(&mut self, step: usize, cobatched: bool) {
+        for tok in 0..SIM_DECODE_TOKENS_PER_STEP {
+            self.rng ^= self.rng << 13;
+            self.rng ^= self.rng >> 7;
+            self.rng ^= self.rng << 17;
+            // Decode tokens concentrate on decode-critical experts 32..64 with ~10% warm-tail
+            // lookups into 0..12 (served from Peer GPU or Host).
+            let expert_idx = if self.rng.is_multiple_of(10) {
+                ((self.rng >> 4) as usize) % 12
+            } else {
+                32 + ((self.rng as usize) % 32)
+            };
+            let id = self.experts[expert_idx];
+            let resident =
+                self.arena.placement_of(id) == Some(super::elastic_arena::Placement::Device);
+
+            // Base per-token compute time (~8.0 ms active decode step).
+            let compute_s = 0.008;
+            self.total_sim_seconds += compute_s;
+            self.energy.compute_joules += self.energy_model.active_compute_watts * compute_s;
+
+            if matches!(self.cfg.kind, SimArmKind::DualGpuActiveLockstep) {
+                // Active dual-card lockstep keeps the second card in an active power state plus
+                // per-layer cross-card dispatch overhead.
+                let dispatch_overhead_s = 0.0012;
+                self.total_sim_seconds += dispatch_overhead_s;
+                self.energy.peer_device_joules += self.energy_model.peer_active_lockstep_watts
+                    * (compute_s + dispatch_overhead_s);
+                self.energy.gpu_stall_joules += self.energy_model.stall_watts * dispatch_overhead_s;
+            } else if matches!(
+                self.cfg.kind,
+                SimArmKind::DualGpuCoordinated | SimArmKind::DualGpuUncoordinated
+            ) {
+                self.energy.peer_device_joules += self.energy_model.peer_dormant_watts * compute_s;
+            }
+
+            if !resident
+                || (tok % 2 == 1
+                    && !cobatched
+                    && !self.cfg.is_coordinated
+                    && self.rng.is_multiple_of(5))
+            {
+                self.total_expert_misses += 1;
+                let stall_us = self.decode_miss_stall_us(step);
+                self.decode_stalls_us.push(stall_us);
+                let stall_s = stall_us as f64 / 1_000_000.0;
+                self.total_sim_seconds += stall_s;
+                let (stall_j, dma_j) = self
+                    .energy_model
+                    .sync_stall_joules(stall_s, SIM_EXPERT_BYTES);
+                self.energy.gpu_stall_joules += stall_j;
+                self.energy.dma_transfer_joules += dma_j;
+            } else {
+                self.decode_stalls_us.push(0);
+            }
+        }
+    }
+
+    fn handle_resume_paused(&mut self) {
+        let resume_bytes = 8 * SIM_PAGE_BYTES;
+        let (ttft_ms, was_peer, mask) = if let Some((_, m)) = self.parked_on_peer.pop() {
+            let job_id = self
+                .arbiter
+                .enqueue(LinkTransferClass::KvRestore, resume_bytes);
+            // Simulate concurrent foreground decode expert arrivals so aging_boost is exercised.
+            self.arbiter
+                .enqueue(LinkTransferClass::ForegroundDecodeExpert, SIM_EXPERT_BYTES);
+            self.arbiter.drain_all();
+            let xfer_us = self
+                .arbiter
+                .completed()
+                .iter()
+                .rev()
+                .find(|c| c.id == job_id)
+                .map_or(1400, |c| c.latency_us);
+            (8.0 + (xfer_us as f64 / 1000.0), true, m)
+        } else if let Some((_, m)) = self.parked_on_host.pop() {
+            let xfer_ms = (resume_bytes as f64 / self.cfg.host_bw) * 1000.0;
+            let replay_penalty = if self.cfg.is_coordinated { 0.0 } else { 18.0 };
+            (14.0 + xfer_ms + replay_penalty, false, m)
+        } else {
+            return;
+        };
+
+        // Verify BlockExpertMask gates resume prefetch cleanly.
+        let resident_mask = BlockExpertMask::from_experts(&[32, 33, 34, 35, 36, 37, 38, 39]);
+        if mask.should_prefetch(
+            resident_mask,
+            0.88,
+            self.arbitrator.config().min_prefetch_confidence,
+        ) {
+            let missing = u64::from(mask.missing_against(resident_mask));
+            self.energy.dma_transfer_joules +=
+                self.energy_model.dma_joules(missing * SIM_EXPERT_BYTES);
+        }
+        let xfer_s = ttft_ms / 1000.0;
+        let (_s_j, dma_j) = self.energy_model.sync_stall_joules(0.0, resume_bytes);
+        self.energy.dma_transfer_joules += dma_j;
+        if !was_peer {
+            let recompute_s = if self.cfg.is_coordinated { 0.0 } else { 0.018 };
+            self.energy.recompute_joules += self.energy_model.recompute_joules(recompute_s);
+        }
+        self.energy.gpu_stall_joules += self.energy_model.stall_watts * (xfer_s * 0.25);
+
+        self.resumed_ttft_ms.push(ttft_ms);
+        self.slo_total_count += 1;
+        if ttft_ms <= SIM_SLO_BUDGET_MS {
+            self.slo_met_count += 1;
+        }
+    }
+
+    fn into_report(mut self, arm_name: &str, topology: &str) -> CoPlacementArmReport {
+        let total_tokens = SIM_TOTAL_STEPS * SIM_DECODE_TOKENS_PER_STEP;
+        self.energy.finalize(total_tokens);
+        self.decode_stalls_us.sort_unstable();
+        let p50_decode_stall_us = percentile_u64(&self.decode_stalls_us, 50);
+        let p95_decode_stall_us = percentile_u64(&self.decode_stalls_us, 95);
+        let p99_decode_stall_us = percentile_u64(&self.decode_stalls_us, 99);
+
+        self.resumed_ttft_ms.sort_by(f64::total_cmp);
+        let mean_resumed_ttft_ms = if self.resumed_ttft_ms.is_empty() {
+            0.0
+        } else {
+            self.resumed_ttft_ms.iter().sum::<f64>() / self.resumed_ttft_ms.len() as f64
+        };
+        let p99_resumed_ttft_ms = if self.resumed_ttft_ms.is_empty() {
+            0.0
+        } else {
+            let idx = ((self.resumed_ttft_ms.len() - 1) * 99) / 100;
+            self.resumed_ttft_ms[idx]
+        };
+        let slo_goodput = if self.slo_total_count == 0 {
+            1.0
+        } else {
+            self.slo_met_count as f64 / self.slo_total_count as f64
+        };
+        let avg_system_watts = if self.total_sim_seconds <= 0.0 {
+            0.0
+        } else {
+            self.energy.total_joules / self.total_sim_seconds
+        };
+
+        CoPlacementArmReport {
+            arm: arm_name.to_string(),
+            topology: topology.to_string(),
+            total_decode_tokens: total_tokens,
+            total_expert_misses: self.total_expert_misses,
+            p50_decode_stall_us,
+            p95_decode_stall_us,
+            p99_decode_stall_us,
+            lent_generation_transitions: self.arena.lent_generation(),
+            resumed_sessions: self.resumed_ttft_ms.len(),
+            mean_resumed_ttft_ms,
+            p99_resumed_ttft_ms,
+            slo_goodput,
+            avg_system_watts,
+            energy: self.energy,
+            expert_writeback_bytes: 0,
+            kv_writeback_bytes: self.kv_writeback_bytes,
+            link_preemptions: self.arbiter.preemptions,
+            kv_aging_promotions: self.arbiter.aging_promotions,
+        }
+    }
+}
+
+fn simulate_arm(
+    arm_name: &str,
+    topology: &str,
+    kind: SimArmKind,
+) -> Result<CoPlacementArmReport, EngError> {
+    let experts = ExpertId::grid(4, 16); // 64 representative hot/warm/cold experts in arena
+    let (coordinated_profile, naive_heat) = build_sim_profiles(&experts);
+    let (cfg, arena_bytes) = sim_arm_config(kind);
+    let profile = if cfg.is_coordinated {
         &coordinated_profile
     } else {
         &naive_heat
@@ -1131,11 +1485,14 @@ fn simulate_arm(
         min_lend_pages: 4,
         reclaim_quiet_secs: 10,
         idle_park_secs: DEFAULT_IDLE_PARK_SECS,
-        ..super::elastic_arena::ElasticArenaConfig::new(PAGE_BYTES, min_kv_pages, EXPERT_BYTES)
+        ..super::elastic_arena::ElasticArenaConfig::new(
+            SIM_PAGE_BYTES,
+            cfg.min_kv_pages,
+            SIM_EXPERT_BYTES,
+        )
     };
-    let (mut arena, _startup) = ElasticArena::from_startup(arena_bytes, &experts, profile, config)?;
-
-    let peer_plan = if is_dual {
+    let (arena, _startup) = ElasticArena::from_startup(arena_bytes, &experts, profile, config)?;
+    let _peer_plan = if cfg.is_dual {
         Some(PeerGpuCoPlacementPlan::optimize(
             PeerCoPlacementConfig::default(),
             &[],
@@ -1144,311 +1501,52 @@ fn simulate_arm(
         None
     };
 
-    let mut arbiter = PeerLinkArbiter::new(peer_bw);
-    let mut decode_stalls_us = Vec::with_capacity(TOTAL_STEPS * DECODE_TOKENS_PER_STEP);
-    let mut resumed_ttft_ms = Vec::new();
-    let mut slo_met_count = 0usize;
-    let mut slo_total_count = 0usize;
-    let mut total_expert_misses = 0usize;
-    let mut kv_writeback_bytes = 0u64;
-    let mut energy = EnergyBreakdown::default();
-    let mut total_sim_seconds = 0.0f64;
+    let peer_bw = cfg.peer_bw;
+    let mut state = SimState {
+        cfg,
+        energy_model: EnergyModel::default(),
+        arbitrator: VramBoundaryArbitrator::default(),
+        experts,
+        arena,
+        arbiter: PeerLinkArbiter::new(peer_bw),
+        decode_stalls_us: Vec::with_capacity(SIM_TOTAL_STEPS * SIM_DECODE_TOKENS_PER_STEP),
+        resumed_ttft_ms: Vec::new(),
+        slo_met_count: 0,
+        slo_total_count: 0,
+        total_expert_misses: 0,
+        kv_writeback_bytes: 0,
+        energy: EnergyBreakdown::default(),
+        total_sim_seconds: 0.0,
+        rng: 0x517C_C1B7_2722_0A95_u64,
+        parked_on_peer: Vec::new(),
+        parked_on_host: Vec::new(),
+    };
 
     let t0 = Instant::now();
-    let mut rng = 0x517C_C1B7_2722_0A95_u64;
-    let mut parked_on_peer: Vec<(u64, BlockExpertMask)> = Vec::new();
-    let mut parked_on_host: Vec<(u64, BlockExpertMask)> = Vec::new();
-
-    for step in 0..TOTAL_STEPS {
+    for step in 0..SIM_TOTAL_STEPS {
         let now = t0 + std::time::Duration::from_secs((step as u64) * 2);
         // Reclaim lent experts once KV demand subsides after the quiet window.
         if step % 16 == 15 {
-            arena.try_reclaim(min_kv_pages, now);
+            state.arena.try_reclaim(state.cfg.min_kv_pages, now);
         }
-
         // Every 8 steps, a burst of KV growth arrives while 2 tool-wait sessions sit idle.
         if step % 8 == 2 {
-            let deficit_pages = 8u64;
-            let tool_wait_mask = BlockExpertMask::from_experts(&[32, 33, 34, 35, 36, 37, 38, 39]);
-            let recurrent_mask = BlockExpertMask::from_experts(&[40, 41, 42, 43, 44, 45, 46, 47]);
-            let candidates = [
-                KvArbitrationCandidate {
-                    id: step as u64 * 10 + 1,
-                    class: KvBlockClass::IdlePaused,
-                    bytes: 8 * PAGE_BYTES,
-                    pages: 8,
-                    access_rate_hz: 0.0,
-                    replay_ms: 10.0,
-                    expert_mask: tool_wait_mask,
-                    empirical_residency_confidence: 0.88,
-                },
-                KvArbitrationCandidate {
-                    id: step as u64 * 10 + 2,
-                    class: KvBlockClass::PinnedRecurrentCheckpoint,
-                    bytes: 8 * PAGE_BYTES,
-                    pages: 8,
-                    access_rate_hz: 2.0,
-                    replay_ms: 420.0,
-                    expert_mask: recurrent_mask,
-                    empirical_residency_confidence: 0.90,
-                },
-            ];
-
-            if is_coordinated {
-                let decision =
-                    arbitrator.arbitrate(&mut arena, deficit_pages, &candidates, 0.05, now)?;
-                for parked_id in decision.parked_kv_blocks {
-                    let park_bytes = 8 * PAGE_BYTES;
-                    kv_writeback_bytes = kv_writeback_bytes.saturating_add(park_bytes);
-                    energy.dma_transfer_joules += energy_model.dma_joules(park_bytes);
-                    if is_dual {
-                        parked_on_peer.push((parked_id, tool_wait_mask));
-                    } else {
-                        parked_on_host.push((parked_id, tool_wait_mask));
-                    }
-                }
-            } else {
-                // Uncoordinated baseline keeps idle tool-wait KV pinned for 120s and lends experts
-                // instead, triggering CUDA-graph recapture and shrinking resident GPU experts.
-                if arena.gpu_expert_count() > 8 {
-                    let _ = arena.lend_for_kv(deficit_pages.min(4), now);
-                    let recapture_s = 0.025;
-                    energy.recompute_joules += energy_model.recompute_joules(recapture_s);
-                    kv_writeback_bytes = kv_writeback_bytes.saturating_add(8 * PAGE_BYTES);
-                    parked_on_host.push((step as u64 * 10 + 1, tool_wait_mask));
-                }
-            }
+            state.handle_kv_burst(step, now)?;
         }
-
         // Background KV prefetch bursts share the link every 4 steps.
         if step % 4 == 1 {
-            let prefetch_bytes = 16 * MIB;
-            if is_coordinated {
-                // Chunked background KV prefetch yields at 2 MiB boundaries; speculative expert
-                // preloads are energy-gated by confidence.
-                arbiter.enqueue(LinkTransferClass::BackgroundKvPrefetch, prefetch_bytes);
-                arbiter.step_chunk();
-                let low_conf_p = 0.05;
-                if !energy_model.should_allow_prefetch(low_conf_p, EXPERT_BYTES * 4, 0.00015, 0.65)
-                {
-                    // Suppressed wasted speculative prefetch -> 0 wasted_prefetch_joules.
-                }
-            } else {
-                // Uncoordinated speculative prefetch fires blindly on low-confidence hints.
-                energy.wasted_prefetch_joules += energy_model.dma_joules(EXPERT_BYTES * 2);
-            }
+            state.handle_background_prefetch();
         }
-
-        // Co-batching check across two active decode requests sharing BlockExpertMask.
-        let req_a_mask = BlockExpertMask::from_experts(&[32, 33, 34, 35, 36, 37, 38, 39]);
-        let req_b_mask = BlockExpertMask::from_experts(&[32, 33, 34, 35, 36, 37, 40, 41]);
-        let cobatched = if is_coordinated {
-            arbitrator
-                .consider_cobatch_delay(CoBatchProposal {
-                    mask_a: req_a_mask,
-                    mask_b: req_b_mask,
-                    predicted_ms: 38.0,
-                    step_delay_ms: 8.5,
-                    slo_budget_ms: SLO_BUDGET_MS,
-                    expert_slot_bytes: EXPERT_BYTES,
-                    link_bw_bytes_per_sec: peer_bw,
-                })
-                .is_some()
-        } else {
-            false
-        };
-
-        // Simulate decode token expert lookups across the batch.
-        for tok in 0..DECODE_TOKENS_PER_STEP {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            // Decode tokens concentrate on decode-critical experts 32..64 with ~10% warm-tail
-            // lookups into 0..12 (served from Peer GPU or Host).
-            let expert_idx = if rng.is_multiple_of(10) {
-                ((rng >> 4) as usize) % 12
-            } else {
-                32 + ((rng as usize) % 32)
-            };
-            let id = experts[expert_idx];
-            let resident = arena.placement_of(id) == Some(super::elastic_arena::Placement::Device);
-
-            // Base per-token compute time (~8.0 ms active decode step).
-            let compute_s = 0.008;
-            total_sim_seconds += compute_s;
-            energy.compute_joules += energy_model.active_compute_watts * compute_s;
-
-            if matches!(kind, SimArmKind::DualGpuActiveLockstep) {
-                // Active dual-card lockstep keeps the second card in an active power state plus
-                // per-layer cross-card dispatch overhead.
-                let dispatch_overhead_s = 0.0012;
-                total_sim_seconds += dispatch_overhead_s;
-                energy.peer_device_joules +=
-                    energy_model.peer_active_lockstep_watts * (compute_s + dispatch_overhead_s);
-                energy.gpu_stall_joules += energy_model.stall_watts * dispatch_overhead_s;
-            } else if matches!(
-                kind,
-                SimArmKind::DualGpuCoordinated | SimArmKind::DualGpuUncoordinated
-            ) {
-                energy.peer_device_joules += energy_model.peer_dormant_watts * compute_s;
-            }
-
-            if !resident || (tok % 2 == 1 && !cobatched && !is_coordinated && rng.is_multiple_of(5))
-            {
-                total_expert_misses += 1;
-                let stall_us = match kind {
-                    SimArmKind::SingleGpuUncoordinated => {
-                        // Uncoordinated host fetch + occasional unchunked background contention.
-                        let extra = if step % 4 == 1 { 4200 } else { 0 };
-                        ((EXPERT_BYTES as f64 / host_bw) * 1_000_000.0) as u64 + extra
-                    }
-                    SimArmKind::SingleGpuCoordinated => {
-                        ((EXPERT_BYTES as f64 / host_bw) * 1_000_000.0) as u64
-                    }
-                    SimArmKind::DualGpuActiveLockstep => {
-                        // Cross-card lockstep fetch + active sync penalty.
-                        ((EXPERT_BYTES as f64 / peer_bw) * 1_000_000.0) as u64 + 650
-                    }
-                    SimArmKind::DualGpuUncoordinated => {
-                        // Unchunked FIFO head-of-line blocking behind 16 MiB background KV job.
-                        let hol = if step % 4 == 1 {
-                            ((16 * MIB) as f64 / peer_bw * 1_000_000.0) as u64
-                        } else {
-                            0
-                        };
-                        ((EXPERT_BYTES as f64 / peer_bw) * 1_000_000.0) as u64 + hol
-                    }
-                    SimArmKind::DualGpuCoordinated => {
-                        let job_id = arbiter
-                            .enqueue(LinkTransferClass::ForegroundDecodeExpert, EXPERT_BYTES);
-                        while arbiter.pending_count() > 0 {
-                            let done = arbiter.step_chunk();
-                            if done.is_some_and(|d| d.id == job_id) {
-                                break;
-                            }
-                        }
-                        arbiter
-                            .completed()
-                            .iter()
-                            .rev()
-                            .find(|c| c.id == job_id)
-                            .map_or(151, |c| c.latency_us)
-                    }
-                };
-                decode_stalls_us.push(stall_us);
-                let stall_s = stall_us as f64 / 1_000_000.0;
-                total_sim_seconds += stall_s;
-                let (stall_j, dma_j) = energy_model.sync_stall_joules(stall_s, EXPERT_BYTES);
-                energy.gpu_stall_joules += stall_j;
-                energy.dma_transfer_joules += dma_j;
-            } else {
-                decode_stalls_us.push(0);
-            }
-        }
-
+        let cobatched = state.is_cobatched();
+        state.step_decode_tokens(step, cobatched);
         // Resume paused sessions every 8 steps (after the tool call completes).
         if step % 8 == 6 {
-            let resume_bytes = 8 * PAGE_BYTES;
-            let (ttft_ms, was_peer, mask) = if let Some((_, m)) = parked_on_peer.pop() {
-                let job_id = arbiter.enqueue(LinkTransferClass::KvRestore, resume_bytes);
-                // Simulate concurrent foreground decode expert arrivals so aging_boost is exercised.
-                arbiter.enqueue(LinkTransferClass::ForegroundDecodeExpert, EXPERT_BYTES);
-                arbiter.drain_all();
-                let xfer_us = arbiter
-                    .completed()
-                    .iter()
-                    .rev()
-                    .find(|c| c.id == job_id)
-                    .map_or(1400, |c| c.latency_us);
-                (8.0 + (xfer_us as f64 / 1000.0), true, m)
-            } else if let Some((_, m)) = parked_on_host.pop() {
-                let xfer_ms = (resume_bytes as f64 / host_bw) * 1000.0;
-                let replay_penalty = if is_coordinated { 0.0 } else { 18.0 };
-                (14.0 + xfer_ms + replay_penalty, false, m)
-            } else {
-                continue;
-            };
-
-            // Verify BlockExpertMask gates resume prefetch cleanly.
-            let resident_mask = BlockExpertMask::from_experts(&[32, 33, 34, 35, 36, 37, 38, 39]);
-            if mask.should_prefetch(
-                resident_mask,
-                0.88,
-                arbitrator.config().min_prefetch_confidence,
-            ) {
-                let missing = u64::from(mask.missing_against(resident_mask));
-                energy.dma_transfer_joules += energy_model.dma_joules(missing * EXPERT_BYTES);
-            }
-            let xfer_s = ttft_ms / 1000.0;
-            let (_s_j, dma_j) = energy_model.sync_stall_joules(0.0, resume_bytes);
-            energy.dma_transfer_joules += dma_j;
-            if !was_peer {
-                energy.recompute_joules +=
-                    energy_model.recompute_joules(if is_coordinated { 0.0 } else { 0.018 });
-            }
-            energy.gpu_stall_joules += energy_model.stall_watts * (xfer_s * 0.25);
-
-            resumed_ttft_ms.push(ttft_ms);
-            slo_total_count += 1;
-            if ttft_ms <= SLO_BUDGET_MS {
-                slo_met_count += 1;
-            }
+            state.handle_resume_paused();
         }
-        arbiter.drain_all();
+        state.arbiter.drain_all();
     }
 
-    let total_tokens = TOTAL_STEPS * DECODE_TOKENS_PER_STEP;
-    energy.finalize(total_tokens);
-    let _ = peer_plan;
-
-    decode_stalls_us.sort_unstable();
-    let p50_decode_stall_us = percentile_u64(&decode_stalls_us, 50);
-    let p95_decode_stall_us = percentile_u64(&decode_stalls_us, 95);
-    let p99_decode_stall_us = percentile_u64(&decode_stalls_us, 99);
-
-    resumed_ttft_ms.sort_by(f64::total_cmp);
-    let mean_resumed_ttft_ms = if resumed_ttft_ms.is_empty() {
-        0.0
-    } else {
-        resumed_ttft_ms.iter().sum::<f64>() / resumed_ttft_ms.len() as f64
-    };
-    let p99_resumed_ttft_ms = if resumed_ttft_ms.is_empty() {
-        0.0
-    } else {
-        let idx = ((resumed_ttft_ms.len() - 1) * 99) / 100;
-        resumed_ttft_ms[idx]
-    };
-    let slo_goodput = if slo_total_count == 0 {
-        1.0
-    } else {
-        slo_met_count as f64 / slo_total_count as f64
-    };
-    let avg_system_watts = if total_sim_seconds <= 0.0 {
-        0.0
-    } else {
-        energy.total_joules / total_sim_seconds
-    };
-
-    Ok(CoPlacementArmReport {
-        arm: arm_name.to_string(),
-        topology: topology.to_string(),
-        total_decode_tokens: total_tokens,
-        total_expert_misses,
-        p50_decode_stall_us,
-        p95_decode_stall_us,
-        p99_decode_stall_us,
-        lent_generation_transitions: arena.lent_generation(),
-        resumed_sessions: resumed_ttft_ms.len(),
-        mean_resumed_ttft_ms,
-        p99_resumed_ttft_ms,
-        slo_goodput,
-        avg_system_watts,
-        energy,
-        expert_writeback_bytes: 0,
-        kv_writeback_bytes,
-        link_preemptions: arbiter.preemptions,
-        kv_aging_promotions: arbiter.aging_promotions,
-    })
+    Ok(state.into_report(arm_name, topology))
 }
 
 fn percentile_u64(sorted: &[u64], pct: usize) -> u64 {
