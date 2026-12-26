@@ -1168,31 +1168,8 @@ fn check_rw_overlap(writes: &[DeviceRange<'_>], reads: &[DeviceRange<'_>]) -> Re
     Ok(())
 }
 
-fn plan_exact_tail_call(
-    shared: &Shared,
-    call: &DerivedExactTailCall<'_>,
-) -> Result<([Binding; 10], DerivedExactTailParams), EngError> {
+fn validate_exact_tail_sinks_and_bounds(call: &DerivedExactTailCall<'_>) -> Result<(), EngError> {
     let s = call.shape;
-    if !s.head_dim.is_multiple_of(MIN_HEAD_DIM)
-        || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&s.head_dim)
-        || !(1..=MAX_GQA_GROUP).contains(&s.gqa_group)
-        || !(1..=MAX_GRID_DIM).contains(&s.n_kv_head)
-        || s.cache_rows == 0
-        || !(1..=MAX_EXACT_SPLITS).contains(&s.n_splits)
-        || s.p0 < -1
-        || !(1..=MAX_GRID_DIM).contains(&s.m_rows)
-        || !s.scale.is_finite()
-        || s.scale <= 0.0
-    {
-        return Err(rule("invalid derived_exact_tail shape"));
-    }
-    if s.p0 == -1 {
-        if s.m_rows != 1 || call.kv_len.is_none() {
-            return Err(rule("decode exact_tail requires m_rows == 1 and kv_len"));
-        }
-    } else if call.kv_len.is_some() {
-        return Err(rule("prefill exact_tail rejects kv_len when p0 >= 0"));
-    }
     if !s.ring_mode {
         if call.sink_k.is_some() || call.sink_v.is_some() {
             return Err(rule("non-ring exact_tail rejects sink_k/sink_v"));
@@ -1217,6 +1194,39 @@ fn plan_exact_tail_call(
         let _ = i32::try_from(i64::from(s.p0) + s.m_rows as i64)
             .map_err(|_| rule("p0 + m_rows exceeds i32::MAX"))?;
     }
+    Ok(())
+}
+
+fn validate_exact_tail_shape(call: &DerivedExactTailCall<'_>) -> Result<(), EngError> {
+    let s = call.shape;
+    if !s.head_dim.is_multiple_of(MIN_HEAD_DIM)
+        || !(MIN_HEAD_DIM..=MAX_HEAD_DIM).contains(&s.head_dim)
+        || !(1..=MAX_GQA_GROUP).contains(&s.gqa_group)
+        || !(1..=MAX_GRID_DIM).contains(&s.n_kv_head)
+        || s.cache_rows == 0
+        || !(1..=MAX_EXACT_SPLITS).contains(&s.n_splits)
+        || s.p0 < -1
+        || !(1..=MAX_GRID_DIM).contains(&s.m_rows)
+        || !s.scale.is_finite()
+        || s.scale <= 0.0
+    {
+        return Err(rule("invalid derived_exact_tail shape"));
+    }
+    if s.p0 == -1 {
+        if s.m_rows != 1 || call.kv_len.is_none() {
+            return Err(rule("decode exact_tail requires m_rows == 1 and kv_len"));
+        }
+    } else if call.kv_len.is_some() {
+        return Err(rule("prefill exact_tail rejects kv_len when p0 >= 0"));
+    }
+    validate_exact_tail_sinks_and_bounds(call)
+}
+
+fn validate_exact_tail_ranges(
+    shared: &Shared,
+    call: &DerivedExactTailCall<'_>,
+) -> Result<(u32, u32), EngError> {
+    let s = call.shape;
     let q_elems = s
         .m_rows
         .checked_mul(s.n_kv_head)
@@ -1276,6 +1286,16 @@ fn plan_exact_tail_call(
     };
     let writes = [call.out_m, call.out_l, call.out_v, call.status];
     check_rw_overlap(&writes, &reads)?;
+    Ok((has_sinks, has_kv_len))
+}
+
+fn plan_exact_tail_call(
+    shared: &Shared,
+    call: &DerivedExactTailCall<'_>,
+) -> Result<([Binding; 10], DerivedExactTailParams), EngError> {
+    let s = call.shape;
+    validate_exact_tail_shape(call)?;
+    let (has_sinks, has_kv_len) = validate_exact_tail_ranges(shared, call)?;
 
     let sink_k_b = call.sink_k.unwrap_or(call.k_cache).binding();
     let sink_v_b = call.sink_v.unwrap_or(call.v_cache).binding();
@@ -1543,16 +1563,14 @@ fn plan_gqa_call(
     plan_gqa_call_inner(shared, call, n_pages, n_kv_head, 1, table_shared, false)
 }
 
-fn plan_gqa_call_inner(
-    shared: &Shared,
-    call: &DerivedK2v1GqaCall<'_>,
+fn validate_gqa_shape(
+    s: DerivedK2v1GqaShape,
     n_pages: usize,
     n_kv_head: usize,
     m_rows: usize,
     table_shared: bool,
     accum_pages: bool,
-) -> Result<([Binding; 11], DerivedK2v1GqaParams), EngError> {
-    let s = call.shape;
+) -> Result<(usize, usize, usize), EngError> {
     let page_heads = n_pages
         .checked_mul(n_kv_head)
         .ok_or_else(|| rule("page_heads overflow"))?;
@@ -1593,6 +1611,19 @@ fn plan_gqa_call_inner(
             .ok_or_else(|| rule("split index overflow"))?,
     )?;
     let tbl_pages = if table_shared { n_kv_head } else { page_heads };
+    Ok((page_heads, tbl_pages, total_parts))
+}
+
+fn validate_gqa_ranges(
+    shared: &Shared,
+    call: &DerivedK2v1GqaCall<'_>,
+    n_kv_head: usize,
+    m_rows: usize,
+    page_heads: usize,
+    tbl_pages: usize,
+    total_parts: usize,
+) -> Result<(), EngError> {
+    let s = call.shape;
     let q_bytes = m_rows
         .checked_mul(n_kv_head)
         .and_then(|v| v.checked_mul(s.gqa_group))
@@ -1647,18 +1678,30 @@ fn plan_gqa_call_inner(
         call.v_inv8,
         call.v_aux,
     ];
-    for (wi, w) in writes.iter().enumerate() {
-        for r in &reads {
-            if overlaps(w, r) {
-                return Err(rule("written range overlaps an input range"));
-            }
-        }
-        for w2 in &writes[wi + 1..] {
-            if overlaps(w, w2) {
-                return Err(rule("written ranges overlap"));
-            }
-        }
-    }
+    check_rw_overlap(&writes, &reads)
+}
+
+fn plan_gqa_call_inner(
+    shared: &Shared,
+    call: &DerivedK2v1GqaCall<'_>,
+    n_pages: usize,
+    n_kv_head: usize,
+    m_rows: usize,
+    table_shared: bool,
+    accum_pages: bool,
+) -> Result<([Binding; 11], DerivedK2v1GqaParams), EngError> {
+    let s = call.shape;
+    let (page_heads, tbl_pages, total_parts) =
+        validate_gqa_shape(s, n_pages, n_kv_head, m_rows, table_shared, accum_pages)?;
+    validate_gqa_ranges(
+        shared,
+        call,
+        n_kv_head,
+        m_rows,
+        page_heads,
+        tbl_pages,
+        total_parts,
+    )?;
 
     Ok((
         [
