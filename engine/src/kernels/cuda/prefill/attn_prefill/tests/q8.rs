@@ -3,20 +3,20 @@ use super::*;
 use crate::kernels::attention_reference::oracle::sdpa_f64;
 use crate::tensor::Dtype;
 
-mod flint_rows;
+pub(crate) mod flint_rows;
 #[cfg(all(test, feature = "cuda-q8-reference"))]
 mod reference_hoist;
 
-const ORIGINS: [usize; 3] = [3, 8, 12];
+pub(crate) const ORIGINS: [usize; 3] = [3, 8, 12];
 
-struct Plane {
-    layout: AttnKvLayout,
+pub(crate) struct Plane {
+    pub(crate) layout: AttnKvLayout,
     extents: AttnKvExtents,
-    bytes: [Vec<u8>; 3],
-    values: Vec<f64>,
+    pub(crate) bytes: [Vec<u8>; 3],
+    pub(crate) values: Vec<f64>,
 }
 
-fn put_scalar(bytes: &mut [u8], offset: usize, dtype: Dtype, value: f32) {
+pub(crate) fn put_scalar(bytes: &mut [u8], offset: usize, dtype: Dtype, value: f32) {
     let encoded = match dtype {
         Dtype::F16 => f16_bits(value).to_le_bytes().to_vec(),
         Dtype::Bf16 => ((value.to_bits() >> 16) as u16).to_le_bytes().to_vec(),
@@ -47,7 +47,7 @@ fn scalar_layout(
 }
 
 // Exact binary fractions keep the independent decoded f64 values equal for all scalar dtypes.
-fn plane(
+pub(crate) fn plane(
     shape: AttnPrefillShape,
     storage: AttnKvStorage,
     scalar: (Dtype, Option<Dtype>),
@@ -125,7 +125,7 @@ fn plane(
 }
 
 impl Plane {
-    fn upload(&self, ctx: &CudaContext) -> Result<[DeviceBuffer; 3], EngError> {
+    pub(crate) fn upload(&self, ctx: &CudaContext) -> Result<[DeviceBuffer; 3], EngError> {
         Ok([
             ctx.upload(&self.bytes[0])?,
             ctx.upload(&self.bytes[1])?,
@@ -133,7 +133,10 @@ impl Plane {
         ])
     }
 
-    fn view<'a>(&self, buffers: &'a [DeviceBuffer; 3]) -> Result<AttnKvView<'a>, EngError> {
+    pub(crate) fn view<'a>(
+        &self,
+        buffers: &'a [DeviceBuffer; 3],
+    ) -> Result<AttnKvView<'a>, EngError> {
         Ok(AttnKvView {
             layout: self.layout,
             payload: buffers[0].range(ORIGINS[0], self.extents.payload_bytes)?,
@@ -150,7 +153,7 @@ impl Plane {
         })
     }
 
-    fn unchanged(&self, ctx: &CudaContext, buffers: &[DeviceBuffer; 3]) -> bool {
+    pub(crate) fn unchanged(&self, ctx: &CudaContext, buffers: &[DeviceBuffer; 3]) -> bool {
         self.bytes
             .iter()
             .zip(buffers)

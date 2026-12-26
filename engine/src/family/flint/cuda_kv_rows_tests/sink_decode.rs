@@ -1,5 +1,22 @@
-use super::*;
-use crate::family::flint::{cuda_kv::LayerKvAllocation, kv_plan::KvPlan};
+use super::super::{cuda_kv::LayerKvAllocation, kv_plan::KvPlan};
+use crate::EngError;
+use crate::kernels::attention_reference::oracle::sdpa_f64;
+use crate::kernels::cuda::prefill::attn_prefill::{
+    AttnKvStorage, AttnPrefillCall, AttnPrefillShape, CpfAttnSpan, CpfAttnSplit,
+    tests::{
+        Data, Fx, KC, OUT, OUT_FILL, PART, PART_FILL, PROJ, Q, STATUS, VC, le,
+        q8::{
+            ORIGINS, Plane,
+            flint_rows::{DIM, HEADS, KV_HEADS, WINDOW, staged_plane},
+            put_scalar,
+        },
+    },
+};
+use crate::kernels::cuda::{
+    CudaContext, DeviceStream,
+    testkit::{self, f16_bits, f16_to_f32},
+};
+use crate::tensor::Dtype;
 
 #[test]
 fn sink_decode_correctness_entry_accepts_prefill_call_type() {

@@ -69,7 +69,7 @@ pub(crate) mod prefill;
 pub(crate) mod resident;
 pub(crate) mod set_pool;
 #[cfg(test)]
-mod testkit;
+pub(crate) mod testkit;
 
 /// The planner lives in [`crate::kernels::arena`]; this alias keeps the in-tree
 /// `kernels::cuda::arena` paths of the resident step resolving, so the move

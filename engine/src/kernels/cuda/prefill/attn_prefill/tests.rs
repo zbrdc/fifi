@@ -11,7 +11,7 @@
 
 mod d128_g16;
 mod d512;
-mod q8;
+pub(crate) mod q8;
 mod q8_d256;
 mod segmented;
 mod shared_rows;
@@ -520,22 +520,22 @@ fn cpf_attn_launch_plan_keeps_the_split_plan_while_a_tile_cannot_use_more_splits
 /// The score scale of Qwen3.6 (1/sqrt(256)).
 const SCALE: f32 = 0.0625;
 /// The byte that fills `out` before a launch: not a NaN, so a NaN write is visible.
-const OUT_FILL: u8 = 0x55;
+pub(crate) const OUT_FILL: u8 = 0x55;
 /// The byte that fills `part` before a launch (canary of the inactive splits).
-const PART_FILL: u8 = 0xa7;
+pub(crate) const PART_FILL: u8 = 0xa7;
 /// Slack bytes after every range, so a "short", "shifted" or "moved" slot still builds a
 /// range inside its buffer and the case reaches its own guard, not the range boundary.
-const SLACK: usize = 1 << 20;
+pub(crate) const SLACK: usize = 1 << 20;
 const D: usize = 256;
 const GROUP: usize = 8;
 /// fp16 quiet NaN: the content of every cache cell no token may read (re-added with test 8).
-const F16_NAN: u16 = 0x7e00;
+pub(crate) const F16_NAN: u16 = 0x7e00;
 
-struct Data {
-    q: Vec<f32>,
-    k: Vec<u16>,
-    v: Vec<u16>,
-    proj: Vec<f32>,
+pub(crate) struct Data {
+    pub(crate) q: Vec<f32>,
+    pub(crate) k: Vec<u16>,
+    pub(crate) v: Vec<u16>,
+    pub(crate) proj: Vec<f32>,
 }
 
 fn data(m: usize, rows: usize, seed: u64, qsd: f64, csd: f64) -> Data {
@@ -589,39 +589,39 @@ fn plan_for(m: usize, n_kv_head: usize, kv_len: usize) -> CpfAttnSplit {
 /// One range of a call: buffer index, byte offset, bytes.
 type Slot = (usize, usize, usize);
 const NAMES: [&str; 7] = ["q", "proj", "k_cache", "v_cache", "part", "out", "status"];
-const Q: usize = 0;
-const PROJ: usize = 1;
-const KC: usize = 2;
-const VC: usize = 3;
-const PART: usize = 4;
-const OUT: usize = 5;
-const STATUS: usize = 6;
+pub(crate) const Q: usize = 0;
+pub(crate) const PROJ: usize = 1;
+pub(crate) const KC: usize = 2;
+pub(crate) const VC: usize = 3;
+pub(crate) const PART: usize = 4;
+pub(crate) const OUT: usize = 5;
+pub(crate) const STATUS: usize = 6;
 
 /// The fixture: one context and stream, the buffers of a call, the slots it reads them
 /// through, and the data the buffers hold.
-struct Fx {
-    ctx: CudaContext,
-    stream: DeviceStream,
-    bufs: Vec<DeviceBuffer>,
+pub(crate) struct Fx {
+    pub(crate) ctx: CudaContext,
+    pub(crate) stream: DeviceStream,
+    pub(crate) bufs: Vec<DeviceBuffer>,
     slots: [Slot; 7],
-    base: [Slot; 7],
+    pub(crate) base: [Slot; 7],
     shape: AttnPrefillShape,
-    span: CpfAttnSpan,
+    pub(crate) span: CpfAttnSpan,
     split: CpfAttnSplit,
     q_tile: usize,
-    scale: f32,
+    pub(crate) scale: f32,
     with_gate: bool,
     with_status: bool,
     data: Data,
     /// The optional sinks buffer (raw f32 `[n_head]`), `None` until a test sets it.
-    sink_buf: Option<DeviceBuffer>,
+    pub(crate) sink_buf: Option<DeviceBuffer>,
 }
 
-fn le16(bits: &[u16]) -> Vec<u8> {
+pub(crate) fn le16(bits: &[u16]) -> Vec<u8> {
     bits.iter().flat_map(|b| b.to_le_bytes()).collect()
 }
 
-fn le(values: &[f32]) -> Vec<u8> {
+pub(crate) fn le(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
 
@@ -637,7 +637,7 @@ impl Fx {
         Self::with_data(shape, split, with_gate, with_status, &data)
     }
 
-    fn with_data(
+    pub(crate) fn with_data(
         shape: AttnPrefillShape,
         split: CpfAttnSplit,
         with_gate: bool,
@@ -724,7 +724,7 @@ impl Fx {
         })
     }
 
-    fn call(&self) -> Result<AttnPrefillCall<'_>, EngError> {
+    pub(crate) fn call(&self) -> Result<AttnPrefillCall<'_>, EngError> {
         let r = |i: usize| {
             let (index, offset, bytes) = self.slots[i];
             self.bufs[index].range(offset, bytes)
@@ -761,18 +761,18 @@ impl Fx {
         Ok(())
     }
 
-    fn bytes(&self, buffer: usize) -> Vec<u8> {
+    pub(crate) fn bytes(&self, buffer: usize) -> Vec<u8> {
         let b = &self.bufs[buffer];
         testkit::read_bytes(&self.ctx, b, b.bytes())
     }
 
-    fn out_values(&self) -> Vec<f32> {
+    pub(crate) fn out_values(&self) -> Vec<f32> {
         testkit::floats(
             &self.bytes(OUT)[..self.shape.m * self.shape.n_head * self.shape.head_dim * 4],
         )
     }
 
-    fn status_word(&self) -> i32 {
+    pub(crate) fn status_word(&self) -> i32 {
         i32::from_le_bytes(self.bytes(STATUS)[..4].try_into().expect("the status word"))
     }
 
@@ -830,7 +830,7 @@ impl Fx {
         })
     }
 
-    fn reset_outputs(&self) -> Result<(), EngError> {
+    pub(crate) fn reset_outputs(&self) -> Result<(), EngError> {
         let out = vec![OUT_FILL; self.shape.m * self.shape.n_head * self.shape.head_dim * 4];
         let (index, offset, bytes) = self.base[PART];
         let part = vec![PART_FILL; bytes];

@@ -1,5 +1,19 @@
-use super::*;
-use crate::family::flint::{cuda_kv::LayerKvAllocation, kv_plan::KvPlan};
+use super::super::{cuda_kv::LayerKvAllocation, kv_plan::KvPlan};
+use crate::EngError;
+use crate::kernels::attention_reference::oracle::sdpa_f64;
+use crate::kernels::cuda::prefill::attn_prefill::{
+    AttnKvStorage, AttnPrefillShape, CPF_ATTN_PART_CAP, CPF_ATTN_Q_TILE, CpfAttnGeometry,
+    CpfAttnPlan, CpfAttnSpan, CpfAttnSplit, cpf_attn_part_bytes,
+    tests::{
+        Data, F16_NAN, Fx, KC, OUT, OUT_FILL, PART, PART_FILL, Q, SLACK, STATUS, VC, le, le16,
+        q8::{
+            flint_rows::{DIM, HEADS, KV_HEADS, WINDOW, zero_q_reference},
+            plane,
+        },
+    },
+};
+use crate::kernels::cuda::testkit::{self, f16_bits};
+use crate::tensor::Dtype;
 
 const CONTEXT: usize = 8192;
 

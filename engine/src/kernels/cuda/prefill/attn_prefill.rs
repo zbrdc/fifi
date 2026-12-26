@@ -2080,7 +2080,7 @@ mod wide;
 pub(crate) use wide::{WideAttention, WideBlockTable, WideCall, WideGeometry, WideLoad};
 
 #[cfg(all(test, feature = "native-cuda"))]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "attn_prefill/view_tests.rs"]

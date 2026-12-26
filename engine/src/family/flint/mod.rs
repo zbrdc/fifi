@@ -9,6 +9,8 @@ pub(crate) mod cuda_ffn;
 #[cfg(test)]
 #[allow(dead_code)]
 pub(crate) mod cuda_kv;
+#[cfg(all(test, feature = "native-cuda"))]
+mod cuda_kv_rows_tests;
 pub mod factory;
 #[cfg(test)]
 mod metal_selection_tests;

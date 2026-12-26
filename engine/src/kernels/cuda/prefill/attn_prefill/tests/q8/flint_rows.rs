@@ -1,15 +1,16 @@
 use super::*;
 
-mod allocation;
-mod sink_decode;
-
-const HEADS: usize = 32;
-const KV_HEADS: usize = 4;
-const DIM: usize = 128;
-const WINDOW: usize = 513;
+pub(crate) const HEADS: usize = 32;
+pub(crate) const KV_HEADS: usize = 4;
+pub(crate) const DIM: usize = 128;
+pub(crate) const WINDOW: usize = 513;
 
 // Stage chronological logical rows into a genuinely bounded physical allocation.
-fn staged_plane(shape: AttnPrefillShape, role: usize, origin: usize) -> (Plane, Vec<f64>) {
+pub(crate) fn staged_plane(
+    shape: AttnPrefillShape,
+    role: usize,
+    origin: usize,
+) -> (Plane, Vec<f64>) {
     let storage = AttnKvStorage::Q8Affine {
         group_size: 32,
         signed: true,
@@ -48,7 +49,7 @@ fn staged_plane(shape: AttnPrefillShape, role: usize, origin: usize) -> (Plane, 
 
 // With Q=0 every visible key has weight one. This independently checks masks and raw sinks,
 // not nonzero QK arithmetic or model projections (covered by the existing numerical tests).
-fn zero_q_reference(
+pub(crate) fn zero_q_reference(
     shape: AttnPrefillShape,
     span: CpfAttnSpan,
     values: &[f64],

@@ -162,7 +162,7 @@ impl Rng {
     dead_code,
     reason = "shared by the resident kernel tests; each test file draws with a subset"
 )]
-pub(super) fn f16_bits(value: f32) -> u16 {
+pub(crate) fn f16_bits(value: f32) -> u16 {
     let bits = value.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exponent = (bits >> 23) & 0xff;
@@ -227,7 +227,7 @@ fn f16_subnormal(sign: u16, e: i32, full: u32) -> u16 {
     dead_code,
     reason = "shared by the resident kernel tests; each test file draws with a subset"
 )]
-pub(super) fn f16_to_f32(bits: u16) -> f32 {
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
     super::context::f16_to_f32(bits)
 }
 
@@ -572,12 +572,12 @@ pub(super) fn upload_f32(ctx: &CudaContext, values: &[f32]) -> DeviceBuffer {
 
 /// A device buffer of `len` bytes that all equal `byte`, so a byte a launch did
 /// not write is visible afterwards.
-pub(super) fn upload_filled(ctx: &CudaContext, byte: u8, len: usize) -> DeviceBuffer {
+pub(crate) fn upload_filled(ctx: &CudaContext, byte: u8, len: usize) -> DeviceBuffer {
     upload_bytes(ctx, &vec![byte; len])
 }
 
 /// The little-endian f32 values of `bytes`.
-pub(super) fn floats(bytes: &[u8]) -> Vec<f32> {
+pub(crate) fn floats(bytes: &[u8]) -> Vec<f32> {
     let (chunks, _) = bytes.as_chunks::<4>();
     chunks
         .iter()
@@ -586,7 +586,7 @@ pub(super) fn floats(bytes: &[u8]) -> Vec<f32> {
 }
 
 /// The first `len` bytes of a device buffer. The download waits for the device.
-pub(super) fn read_bytes(ctx: &CudaContext, buffer: &DeviceBuffer, len: usize) -> Vec<u8> {
+pub(crate) fn read_bytes(ctx: &CudaContext, buffer: &DeviceBuffer, len: usize) -> Vec<u8> {
     let mut bytes = vec![0u8; len];
     ctx.download(buffer, &mut bytes).expect("download");
     bytes
