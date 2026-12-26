@@ -405,15 +405,14 @@ pub(crate) fn read_logits_row(
 pub(crate) struct ShortlistShard<'a> {
     pub(crate) ctx: &'a CudaContext,
     pub(crate) stream: &'a DeviceStream,
-    /// Global vocabulary row index where this shard's logits begin.
+    /// First global vocabulary id of this shard's logits.
     pub(crate) start: usize,
     pub(crate) logits: DeviceRange<'a>,
     pub(crate) scratch: DeviceRange<'a>,
 }
 
-/// Whether `sampler` can draw from a cross-shard top-`K` shortlist without pulling the full
-/// distributed logits row over PCIe. Excludes grammar masks, modifiers, logprobs, capture, and
-/// greedy draws (greedy uses the smaller argmax winner path).
+/// Checks whether `sampler` supports a cross-shard top-`K` shortlist draw.
+/// Excludes constraints (including pre-trigger lazy grammars), modifiers, logprobs, capture, and greedy draws.
 pub(crate) fn can_sharded_shortlist_sample(
     sampler: &Sampler,
     vocab: usize,
@@ -422,7 +421,7 @@ pub(crate) fn can_sharded_shortlist_sample(
     if vocab == 0
         || vocab > session_vocab
         || u32::try_from(vocab).is_err()
-        || sampler.is_grammar_mask_active()
+        || sampler.is_constrained()
         || sampler.capture_armed()
         || sampler.has_logits_modifiers()
         || sampler.wants_logprobs()
@@ -444,13 +443,6 @@ pub(crate) fn can_sharded_shortlist_sample(
 /// Merges per-shard top-`K` `(local_id, logit)` shortlists into the exact global top-`k`
 /// ordered by descending logit and ascending global token id (matching host `Sampler::sample`).
 /// Drops padded ids `>= vocab`, rejects non-finite logits, overflow, and duplicate global ids.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "staged for multi-card sharded-head sampling (e.g., qwen36 CardSession)"
-    )
-)]
 pub(crate) fn merge_sharded_shortlists(
     shards: impl IntoIterator<Item = (usize, Vec<(u32, f32)>)>,
     vocab: usize,
@@ -507,13 +499,6 @@ pub(crate) fn merge_sharded_shortlists(
 
 /// Rescales per-shard softmax masses (each anchored at its own shard maximum `max_c`) onto
 /// `global_max` in `f64`. Enforces `max_c <= global_max` so every exponent is non-positive.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "staged for multi-card sharded-head sampling (e.g., qwen36 CardSession)"
-    )
-)]
 pub(crate) fn combine_sharded_masses(
     shard_max_and_mass: &[(f32, f64)],
     global_max: f32,
@@ -548,10 +533,9 @@ pub(crate) fn combine_sharded_masses(
     Ok(total)
 }
 
-/// Runs `shortlist` (and `shortlist_mass` for open-vocabulary `top_k == 0`) in parallel across
-/// disjoint visible head shards covering `[0, vocab)`, reads back only `176 B` (or `240 B` with
-/// mass) per shard, merges them on the host, and invokes `sampler` (calling `fallback_row` only if
-/// the open certificate declines).
+/// Runs `shortlist` across visible head shards in parallel and merges them on the host.
+/// Also runs `shortlist_mass` for `top_k == 0`.
+/// Reads back `176 B` per shard (`240 B` with mass). Falls back to `fallback_row` on a declined open certificate.
 ///
 /// Final shortlist record (`RESULT_BYTES`) and `MASS_PARTS` `f64` partials sit contiguously.
 const MASS_COMBINED_BYTES: usize = shortlist::RESULT_BYTES + shortlist::MASS_PARTS * 8;
@@ -1356,5 +1340,25 @@ mod tests {
             combine_sharded_masses(&[(1.0, 1.0)], 1.0, 0.0),
             Err(EngError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn can_sharded_shortlist_sample_rejects_pre_trigger_lazy_grammar() {
+        use crate::family::sampler::SamplingParams;
+        use crate::tokenizer::lazy_grammar::{
+            AllowedTokenSet, LazyGrammarConfig, LazyGrammarController,
+        };
+        let params = SamplingParams::new(0.8, 1.0, 8).expect("top_k=8 params");
+        let unconstrained = Sampler::new(params, 1);
+        assert!(can_sharded_shortlist_sample(&unconstrained, 16, 16));
+        let ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(16, 16, vec![0, 1]),
+            AllowedTokenSet::new(vec![2], vec![]),
+        )
+        .into_boxed();
+        let constrained = Sampler::new(params, 1).with_lazy_grammar(ctrl);
+        assert!(constrained.is_constrained());
+        assert!(!constrained.is_grammar_mask_active());
+        assert!(!can_sharded_shortlist_sample(&constrained, 16, 16));
     }
 }
