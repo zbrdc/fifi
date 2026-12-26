@@ -9,9 +9,7 @@
 
 fifi is a Rust-native local inference engine and model server for modern language models. It shares execution across supported architectures, plans memory before weights load, reuses conversation state, and serves OpenAI- and Anthropic-compatible APIs locally.
 
-<p align="center">
-  <img alt="Verbatim asciinema terminal recording of fifisrv on one RTX 3090 showing doctor, check, refusal, prefix reuse, streaming, scoring, and JSON schema output." src="assets/fifi-demo.svg" width="804">
-</p>
+https://github.com/user-attachments/assets/6fffbf72-1fb9-462d-9d1a-a92520aeadcc
 
 <p align="center">
   <sub>Verbatim <code>asciinema</code> recording of <code>fifisrv</code> with <code>grep</code>, <code>tail</code>, <code>jq</code>, and <code>curl</code> on one RTX 3090 with CUDA (pauses capped at 2.0 s). Shows <code>doctor</code>, <code>check</code>, fail-closed refusal, Qwen3.6-35B-A3B prefix reuse, Rust streaming, <code>/v1/score</code>, Bolt E4B JSON schema, and Raon-1-mini.</sub>
