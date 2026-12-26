@@ -1618,6 +1618,54 @@ impl MetalSafetensorsProjection {
         Ok(())
     }
 
+    fn pack_rel_inputs(
+        &self,
+        rows: &[RelativeAttnInput<'_>],
+        use_tiled: bool,
+        [q_ch, kv_ch, rel_len, sinks_len]: [usize; 4],
+        row_floats: usize,
+    ) -> Result<(), EngError> {
+        fn planes<'a>(
+            r: &RelativeAttnInput<'a>,
+            [q, kv, rel, sinks]: [usize; 4],
+        ) -> [(&'a [f32], usize); 6] {
+            [
+                (r.q, q),
+                (r.k, kv),
+                (r.v, kv),
+                (r.relative, rel),
+                (r.sinks, sinks),
+                (r.gates, q),
+            ]
+        }
+        let lens = [q_ch, kv_ch, rel_len, sinks_len];
+        let mut in_bytes = self.scratch_bytes.borrow_mut();
+        in_bytes.clear();
+        in_bytes.reserve(rows.len() * row_floats * 4);
+        if use_tiled {
+            // Pack 6 contiguous per-plane buffers: Q, K, V, relative, sinks, gates.
+            for p in 0..6 {
+                for r in rows {
+                    let (src, want) = planes(r, lens)[p];
+                    debug_assert_eq!(src.len(), want);
+                    for &v in src {
+                        in_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        } else {
+            for r in rows {
+                for (src, want) in planes(r, lens) {
+                    debug_assert_eq!(src.len(), want);
+                    for &v in src {
+                        in_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        }
+        self.x_buf.borrow().write(0, &in_bytes)
+    }
+
     /// Runs causal resident Metal relative attention for `rows.len()` consecutive tokens starting
     /// at `first_pos` and chains the `wo_name` BF16 output projection in ONE `MetalFrame`.
     #[allow(clippy::too_many_arguments)]
@@ -1665,65 +1713,12 @@ impl MetalSafetensorsProjection {
 
         let first_pos_i32 = i32::try_from(first_pos)
             .map_err(|_| EngError::BadRequest("position overflows i32".to_owned()))?;
-        {
-            let mut in_bytes = self.scratch_bytes.borrow_mut();
-            in_bytes.clear();
-            in_bytes.reserve(m * row_floats * 4);
-            if use_tiled {
-                // Pack 6 contiguous per-plane buffers: Q, K, V, relative, sinks, gates.
-                for r in rows {
-                    debug_assert_eq!(r.q.len(), q_ch);
-                    for &v in r.q {
-                        in_bytes.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-                for r in rows {
-                    debug_assert_eq!(r.k.len(), kv_ch);
-                    for &v in r.k {
-                        in_bytes.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-                for r in rows {
-                    debug_assert_eq!(r.v.len(), kv_ch);
-                    for &v in r.v {
-                        in_bytes.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-                for r in rows {
-                    debug_assert_eq!(r.relative.len(), rel_len);
-                    for &v in r.relative {
-                        in_bytes.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-                for r in rows {
-                    debug_assert_eq!(r.sinks.len(), sinks_len);
-                    for &v in r.sinks {
-                        in_bytes.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-                for r in rows {
-                    debug_assert_eq!(r.gates.len(), q_ch);
-                    for &v in r.gates {
-                        in_bytes.extend_from_slice(&v.to_le_bytes());
-                    }
-                }
-            } else {
-                for r in rows {
-                    debug_assert_eq!(r.q.len(), q_ch);
-                    debug_assert_eq!(r.k.len(), kv_ch);
-                    debug_assert_eq!(r.v.len(), kv_ch);
-                    debug_assert_eq!(r.relative.len(), rel_len);
-                    debug_assert_eq!(r.sinks.len(), sinks_len);
-                    debug_assert_eq!(r.gates.len(), q_ch);
-                    for slice in [r.q, r.k, r.v, r.relative, r.sinks, r.gates] {
-                        for &v in slice {
-                            in_bytes.extend_from_slice(&v.to_le_bytes());
-                        }
-                    }
-                }
-            }
-            self.x_buf.borrow().write(0, &in_bytes)?;
-        }
+        self.pack_rel_inputs(
+            rows,
+            use_tiled,
+            [q_ch, kv_ch, rel_len, sinks_len],
+            row_floats,
+        )?;
         if !use_tiled {
             let mut pos_bytes = Vec::with_capacity(m * 4);
             for t in 0..m {
@@ -2889,6 +2884,31 @@ fn unpack_int8_ring_newest_first(
     rows
 }
 
+fn pack_int8_group(grp: &[f32], dst_codes: &mut [u8], dst_scale: &mut [u8]) {
+    let mut magnitude = 0.0f32;
+    for &x in grp {
+        let ax = x.abs();
+        magnitude = if magnitude.is_nan() || ax.is_nan() {
+            f32::NAN
+        } else {
+            magnitude.max(ax)
+        };
+    }
+    let stored = half::f16::from_f32(magnitude / 127.0);
+    let scale_f32 = stored.to_f32();
+    let zero_scale = stored.to_bits() == 0;
+    for (dst, &x) in dst_codes.iter_mut().zip(grp) {
+        let q = if zero_scale { f32::NAN } else { x / scale_f32 };
+        let code: i8 = if q.is_nan() {
+            0
+        } else {
+            q.round_ties_even().clamp(-127.0, 127.0) as i8
+        };
+        *dst = code as u8;
+    }
+    dst_scale.copy_from_slice(&stored.to_le_bytes());
+}
+
 /// Packs newest-first `f32` rows into Metal's `RelativeKvFormat::Int8` layout (128 `i8` codes
 /// followed by 4 `f16` per-32-group scales per K/V head), matching `relative_attention_commit_int8`.
 fn pack_int8_ring_newest_first(
@@ -2901,12 +2921,7 @@ fn pack_int8_ring_newest_first(
     const HEAD_DIM: usize = crate::kernels::metal::RELATIVE_HEAD_DIM;
     const GROUP: usize = 32;
     const HEAD_BYTES: usize = HEAD_DIM + (HEAD_DIM / GROUP) * 2;
-    let n_rows = position.min(capacity);
-    let write_slots = if position <= capacity {
-        n_rows
-    } else {
-        capacity
-    };
+    let write_slots = position.min(capacity);
     let row_bytes = kv_heads * HEAD_BYTES;
     let mut out = vec![0u8; write_slots * row_bytes];
     for (idx, row) in rows_newest_first.iter().enumerate() {
@@ -2916,41 +2931,18 @@ fn pack_int8_ring_newest_first(
                 row.len()
             )));
         }
-        let p = position - 1 - idx;
-        let slot = p % capacity;
+        let slot = (position - 1 - idx) % capacity;
         let dst_row = &mut out[slot * row_bytes..(slot + 1) * row_bytes];
         for h in 0..kv_heads {
             let src_head = &row[h * HEAD_DIM..(h + 1) * HEAD_DIM];
             let dst_head = &mut dst_row[h * HEAD_BYTES..(h + 1) * HEAD_BYTES];
+            let (codes_all, scales_all) = dst_head.split_at_mut(HEAD_DIM);
             for g in 0..(HEAD_DIM / GROUP) {
-                let grp = &src_head[g * GROUP..(g + 1) * GROUP];
-                let mut magnitude = 0.0f32;
-                for &x in grp {
-                    let ax = x.abs();
-                    magnitude = if magnitude.is_nan() || ax.is_nan() {
-                        f32::NAN
-                    } else {
-                        magnitude.max(ax)
-                    };
-                }
-                let stored = half::f16::from_f32(magnitude / 127.0);
-                let scale_f32 = stored.to_f32();
-                let zero_scale = stored.to_bits() == 0;
-                for (i, &x) in grp.iter().enumerate() {
-                    let code: i8 = if zero_scale {
-                        0
-                    } else {
-                        let q = x / scale_f32;
-                        if q.is_nan() {
-                            0
-                        } else {
-                            q.round_ties_even().clamp(-127.0, 127.0) as i8
-                        }
-                    };
-                    dst_head[g * GROUP + i] = code as u8;
-                }
-                dst_head[HEAD_DIM + g * 2..HEAD_DIM + g * 2 + 2]
-                    .copy_from_slice(&stored.to_le_bytes());
+                pack_int8_group(
+                    &src_head[g * GROUP..(g + 1) * GROUP],
+                    &mut codes_all[g * GROUP..(g + 1) * GROUP],
+                    &mut scales_all[g * 2..g * 2 + 2],
+                );
             }
         }
     }
