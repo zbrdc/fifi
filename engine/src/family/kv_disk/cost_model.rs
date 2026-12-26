@@ -618,6 +618,106 @@ pub(crate) struct RestoreCostEstimate {
     pub(crate) effective_read_bps: f64,
 }
 
+fn gc_damped_rate(rate_bps: f64, gc_ln_ratio: f64) -> f64 {
+    if gc_ln_ratio > 0.0 && rate_bps > GC_SUSTAINED_READ_CEILING_BPS {
+        GC_SUSTAINED_READ_CEILING_BPS
+            + (rate_bps - GC_SUSTAINED_READ_CEILING_BPS) / (1.0 + 2.0 * gc_ln_ratio)
+    } else {
+        rate_bps
+    }
+}
+
+struct RestoreUncertaintyInputs {
+    rel_dev: f64,
+    age_frac: f64,
+    scale_penalty_octaves: f64,
+    gc_ln_ratio: f64,
+    sector_ratio: f64,
+    has_competing_load: bool,
+}
+
+fn restore_confidence(profile: &StorageDeviceProfile, u: &RestoreUncertaintyInputs) -> f64 {
+    let sample_sat = (profile.seq_read_samples as f64) / ((profile.seq_read_samples as f64) + 4.0);
+    let freshness_factor = 1.0 / (1.0 + 0.5 * u.age_frac);
+    let extrapolation_factor = 1.0 / (1.0 + 0.22 * u.scale_penalty_octaves);
+    let workload_unseen_pen = if u.has_competing_load { 0.85 } else { 1.0 };
+    let trend_pen = match profile.recovery_trend {
+        RecoveryTrend::Improving | RecoveryTrend::Stable => 1.0,
+        RecoveryTrend::Worsening => 0.75,
+    };
+    let contention_pen = if profile.runtime_degraded {
+        0.55
+    } else if profile.gc_write_degraded() || u.sector_ratio > 3.0 {
+        0.75
+    } else {
+        1.0
+    };
+    (sample_sat
+        * (1.0 - 0.65 * u.rel_dev)
+        * freshness_factor
+        * extrapolation_factor
+        * workload_unseen_pen
+        * trend_pen
+        * contention_pen)
+        .clamp(0.05, 0.98)
+}
+
+fn restore_conservative_ms(
+    profile: &StorageDeviceProfile,
+    u: &RestoreUncertaintyInputs,
+    queue_wait_ms: f64,
+    body_ms: f64,
+    expected_ms: f64,
+    any_load: bool,
+    tail_body_ms: Option<f64>,
+) -> f64 {
+    let small_sample_boost = if profile.seq_read_samples == 0 {
+        0.45
+    } else {
+        0.35 / ((profile.seq_read_samples as f64) + 1.0)
+    };
+    let gc_severity_boost = if profile.gc_write_degraded() {
+        // Physical calibration on a 95%-full client NVMe SSD showed bimodal 3x-4.7x
+        // read stalls when durable write probes fall far below healthy (31-35 MiB/s vs 100 MiB/s).
+        // Scale conservative headroom smoothly with ln(healthy_floor / probe_write_bps).
+        0.75 + 1.15 * u.gc_ln_ratio
+    } else {
+        0.0
+    };
+    let state_boost = if profile.runtime_degraded {
+        0.55_f64.max(gc_severity_boost)
+    } else if profile.gc_write_degraded() {
+        gc_severity_boost
+    } else if u.sector_ratio > 3.0 {
+        0.25
+    } else {
+        0.0
+    };
+    let load_boost = if any_load { 0.20 } else { 0.0 };
+    let trend_boost = match profile.recovery_trend {
+        RecoveryTrend::Worsening => 0.20,
+        RecoveryTrend::Stable | RecoveryTrend::Improving => 0.0,
+    };
+    let age_boost = 0.25 * u.age_frac;
+    let scale_boost = (0.12 * u.scale_penalty_octaves).min(0.65);
+    let tail_uncertainty = 1.0 + scale_boost + age_boost + state_boost + trend_boost + load_boost;
+    let conservative_factor = 1.0
+        + 1.4 * u.rel_dev
+        + small_sample_boost
+        + state_boost
+        + load_boost
+        + trend_boost
+        + age_boost
+        + scale_boost;
+    let q_scaled = queue_wait_ms * (1.0 + state_boost + trend_boost);
+    let parametric_conservative_ms = q_scaled + body_ms * conservative_factor;
+    let tail_conservative_ms =
+        tail_body_ms.map_or(0.0, |p95_body_ms| q_scaled + p95_body_ms * tail_uncertainty);
+    parametric_conservative_ms
+        .max(tail_conservative_ms)
+        .max(expected_ms)
+}
+
 /// Estimates expected and conservative restoration latency for `bytes` under the given device
 /// profile, access pattern, pipeline mode, and concurrent workload load.
 pub(crate) fn estimate_restore_cost(
@@ -649,20 +749,10 @@ pub(crate) fn estimate_restore_cost(
     } else {
         0.0
     };
-    let gc_damp_rate = |rate_bps: f64| -> f64 {
-        if gc_ln_ratio > 0.0 && rate_bps > GC_SUSTAINED_READ_CEILING_BPS {
-            GC_SUSTAINED_READ_CEILING_BPS
-                + (rate_bps - GC_SUSTAINED_READ_CEILING_BPS) / (1.0 + 2.0 * gc_ln_ratio)
-        } else {
-            rate_bps
-        }
-    };
-
-    let raw_read_bps = gc_damp_rate(access_adjusted_rate(
-        profile.seq_read_bps,
-        profile.rand_read_bps,
-        access,
-    ));
+    let raw_read_bps = gc_damped_rate(
+        access_adjusted_rate(profile.seq_read_bps, profile.rand_read_bps, access),
+        gc_ln_ratio,
+    );
 
     // Account for concurrent restores, incremental background spills, and MoE expert streaming
     // sharing the same physical SSD.
@@ -722,7 +812,6 @@ pub(crate) fn estimate_restore_cost(
         .learned_overlap_ratio
         .filter(|r| r.is_finite())
         .map_or(DEFAULT_PIPELINE_OVERLAP_RATIO, |r| r.clamp(0.0, 1.0));
-
     let (body_ms, pipeline_overlap_savings_ms) = compose_pipeline_body(
         bytes_f,
         storage_read_ms,
@@ -733,125 +822,58 @@ pub(crate) fn estimate_restore_cost(
     );
     let expected_ms = queue_wait_ms + body_ms;
 
-    // 1. Variance, sample saturation, staleness, workload-scale extrapolation, and trend.
-    let rel_dev =
-        (profile.seq_read_dev_bps / profile.seq_read_bps.max(WRITE_RATE_FLOOR)).clamp(0.05, 0.80);
-    let sample_sat = (profile.seq_read_samples as f64) / ((profile.seq_read_samples as f64) + 4.0);
-    let age_frac = ((profile.read_age_secs as f64) / PROFILE_STALE_HORIZON_SECS).clamp(0.0, 2.0);
-    let freshness_factor = 1.0 / (1.0 + 0.5 * age_frac);
-
-    // Extrapolation penalty when predicting much larger payloads than observed (e.g. 8 GiB
-    // restore predicted from 100 MiB observations) or under heavy unseen competing workloads.
-    let scale_penalty_octaves =
-        if profile.max_calibrated_read_bytes > 0 && bytes > profile.max_calibrated_read_bytes {
+    let uncertainty = RestoreUncertaintyInputs {
+        rel_dev: (profile.seq_read_dev_bps / profile.seq_read_bps.max(WRITE_RATE_FLOOR))
+            .clamp(0.05, 0.80),
+        age_frac: ((profile.read_age_secs as f64) / PROFILE_STALE_HORIZON_SECS).clamp(0.0, 2.0),
+        scale_penalty_octaves: if profile.max_calibrated_read_bytes > 0
+            && bytes > profile.max_calibrated_read_bytes
+        {
             ((bytes as f64) / (profile.max_calibrated_read_bytes as f64))
                 .log2()
                 .max(0.0)
         } else {
             0.0
-        };
-    let extrapolation_factor = 1.0 / (1.0 + 0.22 * scale_penalty_octaves);
-    let workload_unseen_pen = if expert_load > 0.0 || load.active_restores > 0 {
-        0.85
-    } else {
-        1.0
+        },
+        gc_ln_ratio,
+        sector_ratio,
+        has_competing_load: expert_load > 0.0 || load.active_restores > 0,
     };
-    let trend_pen = match profile.recovery_trend {
-        RecoveryTrend::Improving | RecoveryTrend::Stable => 1.0,
-        RecoveryTrend::Worsening => 0.75,
-    };
-    let contention_pen = if profile.runtime_degraded {
-        0.55
-    } else if profile.gc_write_degraded() || sector_ratio > 3.0 {
-        0.75
-    } else {
-        1.0
-    };
-    let confidence = (sample_sat
-        * (1.0 - 0.65 * rel_dev)
-        * freshness_factor
-        * extrapolation_factor
-        * workload_unseen_pen
-        * trend_pen
-        * contention_pen)
-        .clamp(0.05, 0.98);
+    let confidence = restore_confidence(profile, &uncertainty);
 
-    // 2. Parametric conservative upper bound.
-    let small_sample_boost = if profile.seq_read_samples == 0 {
-        0.45
-    } else {
-        0.35 / ((profile.seq_read_samples as f64) + 1.0)
-    };
-    let gc_severity_boost = if profile.gc_write_degraded() {
-        // Physical calibration on a 95%-full client NVMe SSD showed bimodal 3x-4.7x
-        // read stalls when durable write probes fall far below healthy (31-35 MiB/s vs 100 MiB/s).
-        // Scale conservative headroom smoothly with ln(healthy_floor / probe_write_bps).
-        0.75 + 1.15 * gc_ln_ratio
-    } else {
-        0.0
-    };
-    let state_boost = if profile.runtime_degraded {
-        0.55_f64.max(gc_severity_boost)
-    } else if profile.gc_write_degraded() {
-        gc_severity_boost
-    } else if sector_ratio > 3.0 {
-        0.25
-    } else {
-        0.0
-    };
-    let load_boost = if load.active_restores > 0 || load.active_spills > 0 || expert_load > 0.0 {
-        0.20
-    } else {
-        0.0
-    };
-    let trend_boost = match profile.recovery_trend {
-        RecoveryTrend::Worsening => 0.20,
-        RecoveryTrend::Stable | RecoveryTrend::Improving => 0.0,
-    };
-    let age_boost = 0.25 * age_frac;
-    let scale_boost = (0.12 * scale_penalty_octaves).min(0.65);
-    let conservative_factor = 1.0
-        + 1.4 * rel_dev
-        + small_sample_boost
-        + state_boost
-        + load_boost
-        + trend_boost
-        + age_boost
-        + scale_boost;
-    let parametric_conservative_ms =
-        queue_wait_ms * (1.0 + state_boost + trend_boost) + body_ms * conservative_factor;
-
-    // 3. Asymmetric empirical slow-tail bound (P95 / P99 throughput): catches skewed GC/contention
-    //    spikes that symmetric mean+variance underestimates while propagating staleness, scale,
-    //    GC-degradation, and competing-load uncertainty cleanly without collapsing to floor rates.
-    let tail_rate = profile
+    let tail_body_ms = profile
         .seq_read_p95_bps
         .or(profile.seq_read_p99_bps)
-        .filter(|r| r.is_finite() && *r >= WRITE_RATE_FLOOR);
-    let tail_conservative_ms = if let Some(p95_raw) = tail_rate {
-        let p95_adj = gc_damp_rate(access_adjusted_rate(p95_raw, profile.rand_read_bps, access));
-        let p95_expert_ratio = (expert_load / p95_adj.max(MIN_EFFECTIVE_READ_BPS)).min(2.5);
-        let p95_eff =
-            (p95_adj / (ssd_concurrency + 0.85 * p95_expert_ratio)).max(MIN_EFFECTIVE_READ_BPS);
-        let p95_read_ms = (bytes_f / p95_eff) * 1_000.0;
-        let (p95_body_ms, _) = compose_pipeline_body(
-            bytes_f,
-            p95_read_ms,
-            verify_ms,
-            h2d_ms,
-            pipeline,
-            (overlap_coeff * 0.85).clamp(0.0, 1.0),
-        );
-        let tail_uncertainty =
-            1.0 + scale_boost + age_boost + state_boost + trend_boost + load_boost;
-        queue_wait_ms * (1.0 + state_boost + trend_boost) + p95_body_ms * tail_uncertainty
-    } else {
-        0.0
-    };
-
-    let conservative_ms = parametric_conservative_ms
-        .max(tail_conservative_ms)
-        .max(expected_ms);
+        .filter(|r| r.is_finite() && *r >= WRITE_RATE_FLOOR)
+        .map(|p95_raw| {
+            let p95_adj = gc_damped_rate(
+                access_adjusted_rate(p95_raw, profile.rand_read_bps, access),
+                gc_ln_ratio,
+            );
+            let p95_expert_ratio = (expert_load / p95_adj.max(MIN_EFFECTIVE_READ_BPS)).min(2.5);
+            let p95_eff =
+                (p95_adj / (ssd_concurrency + 0.85 * p95_expert_ratio)).max(MIN_EFFECTIVE_READ_BPS);
+            let p95_read_ms = (bytes_f / p95_eff) * 1_000.0;
+            compose_pipeline_body(
+                bytes_f,
+                p95_read_ms,
+                verify_ms,
+                h2d_ms,
+                pipeline,
+                (overlap_coeff * 0.85).clamp(0.0, 1.0),
+            )
+            .0
+        });
+    let any_load = uncertainty.has_competing_load || load.active_spills > 0;
+    let conservative_ms = restore_conservative_ms(
+        profile,
+        &uncertainty,
+        queue_wait_ms,
+        body_ms,
+        expected_ms,
+        any_load,
+        tail_body_ms,
+    );
 
     RestoreCostEstimate {
         expected_ms,
