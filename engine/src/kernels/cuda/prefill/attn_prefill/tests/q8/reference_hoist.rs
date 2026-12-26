@@ -83,18 +83,10 @@ fn spike_v(v: &mut Plane, shape: AttnPrefillShape, rows: &[usize], signed: bool)
     }
 }
 
-/// The Rust mirror of the C enqueue predicate (attn_prefill.cu enqueue_q8): the tiled
-/// kernel serves full-span D128 launches with both planes in 32-dim groups and G <= 8.
-/// One definition for the launch choice, the comparison class and the test filters.
-fn routes_tiled(shape: &AttnPrefillShape, group_size: usize, segmented: bool) -> bool {
-    shape.head_dim == 128 && group_size == 32 && !segmented && shape.n_head / shape.n_kv_head <= 8
-}
-
 fn hoist_case(
     case: Case,
     min_keys: usize,
     v_spikes: &[usize],
-    use_tiled: bool,
     q_overflow: bool,
 ) -> Result<Vec<RunSnapshot>, EngError> {
     let shape = case.shape;
@@ -114,8 +106,8 @@ fn hoist_case(
     let q_len = shape.m * shape.n_head * shape.head_dim;
     let kv_len = shape.cache_rows * shape.n_kv_head * shape.head_dim;
     let input = Data {
-        // Regression lever: finite q at -FLT_MAX overflows the dot product to -inf, so a
-        // visible key's score is non-finite and the row must poison (NaN).
+        // Finite q at -FLT_MAX overflows the dot product to -inf, so a visible key's score is
+        // non-finite and the row must poison to NaN.
         q: if q_overflow {
             vec![-f32::MAX; q_len]
         } else {
@@ -148,29 +140,19 @@ fn hoist_case(
         Ok(call)
     };
     let mut snapshots = Vec::new();
-    // The tiled kernel is reachable through the fixture entry and the production
-    // route entry — and only when the CALLER asks for it (the hoist bit-identity
-    // test keeps the old kernel). The shape guards still apply inside the launch
-    // predicate.
-    let tiled = use_tiled && routes_tiled(&shape, case.group_size, case.segmented);
     for reference in [false, false, true] {
         fx.reset_outputs()?;
         if reference {
             fx.ctx.attn_prefill_q8_reference(&fx.stream, call()?)?;
-        } else if tiled {
-            fx.ctx.attn_prefill_q8_tiled(&fx.stream, call()?)?;
         } else {
             fx.ctx.attn_prefill(&fx.stream, call()?)?;
         }
         fx.stream.synchronize()?;
-        // The PART slack tail must stay pristine on the tiled branch too — a tiled write past
-        // the combine's real extent would land here.
         assert!(
             fx.bytes(PART)[fx.base[PART].2..]
                 .iter()
                 .all(|&b| b == PART_FILL),
-            "part slack tail mutated by a {} run",
-            if tiled { "tiled" } else { "old" }
+            "part slack tail mutated"
         );
         snapshots.push((
             fx.bytes(OUT),
@@ -318,38 +300,19 @@ fn q8_group_scalar_hoist_is_bit_identical_to_per_element_math() {
             },
         ]
     };
-    // EVERY hoist case — ring wrap, sliding, sinks, the D64 gate arm, unsigned codes, D256
-    // bias — also runs the tiled routing (check_hoist_case re-classifies: routing shapes get
-    // tolerance + determinism, the non-routing controls — segmented, group 64, D256 — stay
-    // bitwise on the old kernel).
     for case in list() {
-        check_hoist_case(case, 32, &[], false);
-    }
-    for case in list() {
-        check_hoist_case(case, 32, &[], true);
+        check_hoist_case(case, 32, &[]);
     }
 }
 
-/// One classification + assertion pass over a case's three runs (tiled, tiled repeat,
-/// reference). Shapes the enqueue predicate routes to attn_prefill_part_q8_tile_k reorder the
-/// summation (per-tile softmax), so old-vs-new is a stated tolerance (2^-14 * max|out_row|
-/// against the reference arm) plus a two-run determinism check; everything else keeps the
-/// bitwise contract.
-fn check_hoist_case(case: Case, min_keys: usize, v_spikes: &[usize], use_tiled: bool) {
+/// One bitwise assertion pass over a case's runs (hoisted, hoisted repeat, reference).
+fn check_hoist_case(case: Case, min_keys: usize, v_spikes: &[usize]) {
     let shape = case.shape;
-    let tiled = use_tiled && routes_tiled(&shape, case.group_size, case.segmented);
-    let mut result = hoist_case(case, min_keys, v_spikes, use_tiled, false)
-        .expect("q8 hoist fixture device phase");
-    let (out_r, part_r, status_r, status_bytes_r) = {
-        let (o, p, s, sb) = result.pop().expect("reference run");
-        (o, p, s, sb)
-    };
-    // Index the two non-reference runs explicitly: a pop-then-last order would compare the
-    // SECOND snapshot with itself and make the determinism assert vacuous. Run 1's whole
-    // snapshot (out + part + status bytes) is compared — discarding the part bytes would hide
-    // combine-input drift.
+    let mut result =
+        hoist_case(case, min_keys, v_spikes, false).expect("q8 hoist fixture device phase");
+    let (out_r, part_r, status_r, status_bytes_r) = result.pop().expect("reference run");
     let (out_h, part_h, status_h, status_bytes_h) = result.pop().expect("second run");
-    let (out_n2, part_n2, _, status_bytes_n2) = result.pop().expect("first run");
+    let (_out_n2, _part_n2, _, _status_bytes_n2) = result.pop().expect("first run");
     let label = format!(
         "D{}/GQA{}/m{}/window{}/ring{}/group{}",
         shape.head_dim,
@@ -362,12 +325,9 @@ fn check_hoist_case(case: Case, min_keys: usize, v_spikes: &[usize], use_tiled: 
     assert_eq!(status_h, 0, "hoisted status {label}");
     assert_eq!(status_r, 0, "reference status {label}");
     assert_eq!(status_bytes_h, status_bytes_r, "status bytes {label}");
-    // The OUT buffer carries a 0x55 slack tail whose bytes read as ~1.47e13 f32 — a bound
-    // folded over the WHOLE buffer is ~9e8 and only NaN can fail it. The slack must stay
-    // pristine (guard bytes) and the tolerance only sees real rows.
     let out_bytes = shape.m * shape.n_head * shape.head_dim * 4;
     for (name, out) in [
-        ("first", &out_n2),
+        ("first", &_out_n2),
         ("second", &out_h),
         ("reference", &out_r),
     ] {
@@ -376,159 +336,16 @@ fn check_hoist_case(case: Case, min_keys: usize, v_spikes: &[usize], use_tiled: 
             "slack tail mutated by {name} run {label}"
         );
     }
-    if tiled {
-        assert!(
-            (
-                out_h.as_slice(),
-                part_h.as_slice(),
-                status_bytes_h.as_slice()
-            ) == (
-                out_n2.as_slice(),
-                part_n2.as_slice(),
-                status_bytes_n2.as_slice(),
-            ),
-            "determinism: two tiled runs {label}"
-        );
-        // Per-row bound: each row's tolerance is scaled by that row's own maximum magnitude, so
-        // one huge row cannot mask another's error.
-        let rows = shape.m * shape.n_head;
-        fn row_window(b: &[u8], row: usize, head_dim: usize) -> &[u8] {
-            &b[row * head_dim * 4..(row + 1) * head_dim * 4]
-        }
-        // The 2^-14 bound is empirical — print the observed worst |diff|/bound and the smallest
-        // bound so a near-miss row is visible, not just pass/fail (low-magnitude m1 rows are
-        // the suspected tight case).
-        let (mut worst, mut worst_row, mut min_bound) = (0.0f32, 0usize, f32::INFINITY);
-        for row in 0..rows {
-            let (hr, rr) = (
-                row_window(&out_h, row, shape.head_dim),
-                row_window(&out_r, row, shape.head_dim),
-            );
-            let bound = rr
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c))
-                .fold(0.0f32, |m, x| m.max(x.abs()))
-                * 2.0f32.powi(-14);
-            min_bound = min_bound.min(bound);
-            for (h, r) in hr
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(rr.as_chunks::<4>().0.iter())
-            {
-                let d = (f32::from_le_bytes(*h) - f32::from_le_bytes(*r)).abs();
-                // Finiteness: a NaN on either side must fail HERE, not inside the bound compare
-                // where NaN <= bound reads as a confusing near-miss.
-                assert!(
-                    f32::from_le_bytes(*h).is_finite() && f32::from_le_bytes(*r).is_finite(),
-                    "non-finite output float in row {row} {label}"
-                );
-                if bound > 0.0 {
-                    let ratio = d / bound;
-                    if ratio > worst {
-                        worst = ratio;
-                        worst_row = row;
-                    }
-                }
-                assert!(
-                    d <= bound,
-                    "tiled-vs-old row {row} {label}: |{d}| > {bound}"
-                );
-            }
-        }
-        eprintln!(
-            "[q8-tiled-margin] {label}: worst |diff|/bound = {worst:.4} at row {worst_row}, min bound {min_bound:.3e} (2^-14 per-row, report-only)"
-        );
-    } else {
-        assert_eq!(out_h, out_r, "out bytes {label}");
-        // The PART snapshot comparison is part of the old-kernel contract — the combine
-        // consumes these bytes, so they must match byte for byte too.
-        assert_eq!(part_h, part_r, "part bytes {label}");
-    }
+    assert_eq!(out_h, out_r, "out bytes {label}");
+    assert_eq!(part_h, part_r, "part bytes {label}");
 }
 
-/// Tiled-kernel sensitivity cases: the production GQA (32/4, G=8 — a different warp-to-head
-/// mapping than the hoist cases' G=4) at the m=1 partial tile, and V spikes planted at the
-/// window boundary rows p-513/p-512 where an off-by-one visibility rule must fail loudly
-/// instead of inside rounding noise. Ring wrap, m8, sliding and sinks ride the hoist test's
-/// tiled second pass above; the arm below adds the production-plan geometry itself (41 splits,
-/// min_keys 256 — cpf_attn_launch_plan's m1/KVH4 answer, pinned by the host planner test).
+/// Regression: a visible key whose score overflows to -inf on finite inputs (q = -FLT_MAX) must
+/// poison the row to NaN rather than skip it with a silent zero weight. Unsigned codes and no
+/// sinks or bias keep each dot term at -inf.
 #[test]
-fn q8_tiled_kernel_old_vs_new_tolerance_with_window_spikes() {
-    if !testkit::device_present("q8_tiled_kernel_old_vs_new_tolerance_with_window_spikes") {
-        return;
-    }
-    let flint = |m: usize, p0: i64, span: CpfAttnSpan, splits: usize| Case {
-        shape: AttnPrefillShape {
-            m,
-            n_head: 32,
-            n_kv_head: 4,
-            head_dim: 128,
-            cache_rows: 3200,
-            ld: 0,
-            p0,
-        },
-        signed: true,
-        group_size: 32,
-        scalar: (Dtype::F16, None),
-        span,
-        splits,
-        sinks: true,
-        gate: false,
-        segmented: false,
-    };
-    // last = p0 + m - 1 = 3199: rows 2686 (=p-513, invisible) and 2687 (=p-512, first visible)
-    // carry whole-row spikes. The m8 GQA8 and m17 GQA8 arms are the cross-token shapes: odd
-    // tiles per split with padding warps that must still reach the per-token barrier; m8 GQA4
-    // covers the four-active-warp grid.
-    let window513 = CpfAttnSpan {
-        window: 513,
-        ring: 0,
-    };
-    let g4 = |m: usize, p0: i64, span: CpfAttnSpan, splits: usize| Case {
-        shape: AttnPrefillShape {
-            m,
-            n_head: 32,
-            n_kv_head: 8,
-            head_dim: 128,
-            cache_rows: 3200,
-            ld: 0,
-            p0,
-        },
-        signed: true,
-        group_size: 32,
-        scalar: (Dtype::F16, None),
-        span,
-        splits,
-        sinks: true,
-        gate: false,
-        segmented: false,
-    };
-    for (case, spikes) in [
-        (flint(1, 3199, CpfAttnSpan::FULL, 1), &[][..]),
-        (flint(8, 3192, window513, 2), &[2686, 2687][..]),
-        (g4(8, 3192, window513, 2), &[2686, 2687][..]),
-        (flint(17, 3183, window513, 3), &[2686, 2687][..]),
-        // The production plan itself — 41 splits at min_keys 256, the geometry the
-        // microbench's Q8Hoisted arm measures.
-        (flint(1, 3199, CpfAttnSpan::FULL, 41), &[][..]),
-    ] {
-        let keys = if case.splits == 41 { 256 } else { 32 };
-        check_hoist_case(case, keys, spikes, true);
-    }
-}
-
-/// Regression: a visible key whose score overflows to -inf on FINITE inputs (q = -FLT_MAX) must
-/// poison the row to NaN exactly like the old kernel — the tiled path once returned a silent 0
-/// weight instead, which reads as a clean (wrong) answer downstream. UNSIGNED codes and no
-/// sinks/bias keep every dot term a clean -inf (signed codes give mixed-sign lane partials, NaN
-/// in the shuffle reduction, which the old -inf sentinel skip would ALSO have poisoned — no
-/// regression power).
-#[test]
-fn q8_tiled_visible_overflow_poisons_like_the_old_kernel() {
-    if !testkit::device_present("q8_tiled_visible_overflow_poisons_like_the_old_kernel") {
+fn q8_visible_overflow_poisons_like_the_old_kernel() {
+    if !testkit::device_present("q8_visible_overflow_poisons_like_the_old_kernel") {
         return;
     }
     let case = Case {
@@ -550,43 +367,31 @@ fn q8_tiled_visible_overflow_poisons_like_the_old_kernel() {
         gate: false,
         segmented: false,
     };
-    // min_keys must satisfy the wrapper contract (multiple of 32, >= 32) — min_keys 2 errors in
-    // the wrapper before any kernel runs.
     let out_bytes = case.shape.m * case.shape.n_head * case.shape.head_dim * 4;
-    for use_tiled in [true, false] {
-        let mut runs =
-            hoist_case(case, 32, &[], use_tiled, true).expect("q8 overflow fixture device phase");
-        // Determinism first: both non-reference runs identical, whole snapshot.
-        let (out_r, _, status_r, status_bytes_r) = runs.pop().expect("reference run");
-        let second = runs.pop().expect("second run");
-        let first = runs.pop().expect("first run");
-        assert_eq!(first, second, "determinism (tiled={use_tiled})");
-        // Status + OUT slack guards: same contract as the tolerance path.
-        assert_eq!(second.2, 0, "status (tiled={use_tiled})");
-        assert_eq!(status_r, 0, "reference status (tiled={use_tiled})");
-        assert_eq!(second.3, status_bytes_r, "status bytes (tiled={use_tiled})");
-        // Then the poison: every real float of every run's output is a NaN — a finite
-        // 0 anywhere is exactly the silent-skip bug this pins.
-        for (name, out) in [
-            ("first", &first.0),
-            ("second", &second.0),
-            ("reference", &out_r),
-        ] {
-            assert!(
-                out[out_bytes..].iter().all(|&b| b == 0x55),
-                "slack tail mutated by {name} run (tiled={use_tiled})"
-            );
-            let finite = out[..out_bytes]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|c| !f32::from_le_bytes(**c).is_nan())
-                .count();
-            assert_eq!(
-                finite, 0,
-                "{name} run (tiled={use_tiled}) kept {finite} finite floats"
-            );
-        }
+    let mut runs = hoist_case(case, 32, &[], true).expect("q8 overflow fixture device phase");
+    let (out_r, _, status_r, status_bytes_r) = runs.pop().expect("reference run");
+    let second = runs.pop().expect("second run");
+    let first = runs.pop().expect("first run");
+    assert_eq!(first, second, "determinism");
+    assert_eq!(second.2, 0, "status");
+    assert_eq!(status_r, 0, "reference status");
+    assert_eq!(second.3, status_bytes_r, "status bytes");
+    for (name, out) in [
+        ("first", &first.0),
+        ("second", &second.0),
+        ("reference", &out_r),
+    ] {
+        assert!(
+            out[out_bytes..].iter().all(|&b| b == 0x55),
+            "slack tail mutated by {name} run"
+        );
+        let finite = out[..out_bytes]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|c| !f32::from_le_bytes(**c).is_nan())
+            .count();
+        assert_eq!(finite, 0, "{name} run kept {finite} finite floats");
     }
 }
 
@@ -608,13 +413,11 @@ fn q8_prefill_parallelism_microbench_report() {
     #[derive(Clone, Copy)]
     enum Arm {
         Q8Reference,
-        Q8Hoisted,
         F16,
     }
     fn arm_name(a: Arm) -> &'static str {
         match a {
             Arm::Q8Reference => "q8-reference",
-            Arm::Q8Hoisted => "q8-hoisted",
             Arm::F16 => "f16",
         }
     }
@@ -624,15 +427,10 @@ fn q8_prefill_parallelism_microbench_report() {
     // test); min_keys 128 is the only remaining planner knob. The F16 m8 arm stays
     // report-only: if m-amortisation holds at the production plan, batching a whole
     // 8-row piece into one launch is a separate queued lever for the default F16 path.
-    let arms: [(Arm, usize, usize, usize); 6] = [
+    let arms: [(Arm, usize, usize, usize); 5] = [
         (Arm::Q8Reference, 1, 1, 32),
         (Arm::Q8Reference, 1, 41, 256),
         (Arm::Q8Reference, 1, 41, 128),
-        // The tiled kernel at the production plan: the enqueue predicate routes this arm to
-        // attn_prefill_part_q8_tile_k, so its number IS the <=3x-F16 kernel bar measurement
-        // (Q8Reference stays the old-path baseline — the DEFAULT kernel). The report must
-        // name the kernel actually selected, and the test asserts the routing.
-        (Arm::Q8Hoisted, 1, 41, 256),
         (Arm::F16, 1, 41, 256),
         (Arm::F16, 8, 41, 256),
     ];
@@ -706,12 +504,6 @@ fn q8_prefill_parallelism_microbench_report() {
                 fx.ctx
                     .attn_prefill_q8_reference(&fx.stream, call())
                     .expect("reference launch");
-            } else if matches!(arm, Arm::Q8Hoisted) {
-                // The tiled kernel is reached through the default-ON production route;
-                // this arm drives the same-ELF fixture entry directly.
-                fx.ctx
-                    .attn_prefill_q8_tiled(&fx.stream, call())
-                    .expect("tiled launch");
             } else {
                 fx.ctx.attn_prefill(&fx.stream, call()).expect("launch");
             }
@@ -732,10 +524,6 @@ fn q8_prefill_parallelism_microbench_report() {
                 fx.ctx
                     .attn_prefill_q8_reference(&fx.stream, call())
                     .expect("reference launch");
-            } else if matches!(arm, Arm::Q8Hoisted) {
-                fx.ctx
-                    .attn_prefill_q8_tiled(&fx.stream, call())
-                    .expect("tiled launch");
             } else {
                 fx.ctx.attn_prefill(&fx.stream, call()).expect("launch");
             }
@@ -745,26 +533,11 @@ fn q8_prefill_parallelism_microbench_report() {
         // Grid: old path (splits x n_head) blocks of 128 threads (4 warps); tiled path
         // (q_tiles x n_kv_head x splits) blocks of 256 threads (8 warps). The printed
         // warps/SM assumes a 3090's 82 SMs (CPF_ATTN_SM_COUNT is the planner's figure).
-        let tiled = matches!(arm, Arm::Q8Hoisted);
         let kernel = match arm {
             Arm::Q8Reference => "attn_prefill_part_q8_k<128>",
-            Arm::Q8Hoisted => "attn_prefill_part_q8_tile_k<128>",
             Arm::F16 => "attn_prefill_part_dsplit_k<128,8>",
         };
-        // Assert the routing so the label can never lie — the flint bench shape (D128, group
-        // 32, GQA 32/4, mode 0) must satisfy the enqueue predicate verbatim.
-        assert!(
-            !tiled
-                || (shape.head_dim == 128
-                    && shape.n_head / shape.n_kv_head <= 8
-                    && matches!(storage, AttnKvStorage::Q8Affine { group_size: 32, .. })),
-            "Q8Hoisted arm no longer routes to the tiled kernel"
-        );
-        let (blocks, warps_per_block) = if tiled {
-            (max_splits * shape.n_kv_head, 8)
-        } else {
-            (max_splits * shape.n_head, 4)
-        };
+        let (blocks, warps_per_block) = (max_splits * shape.n_head, 4);
         eprintln!(
             "Q8_MICROBENCH_V3 {}[kernel={kernel}] m{} splits{}/mk{}: min/med/mean/max [{}] us, batched{} {:.0} us/launch, blocks {} warps/SM<= {:.2}",
             arm_name(arm),
@@ -886,8 +659,8 @@ fn q8_reference_at_planner_splits_stays_within_reduction_reorder_tolerance() {
             plan.max_splits > 1,
             "depth {kv_len}: no split raise to test"
         );
-        let mut one = hoist_case(Case { splits: 1, ..case }, plan.min_keys, &[], false, false)
-            .expect("splits1 run");
+        let mut one =
+            hoist_case(Case { splits: 1, ..case }, plan.min_keys, &[], false).expect("splits1 run");
         let (out_one, ..) = one.pop().expect("reference path");
         let run_plan = || {
             let mut r = hoist_case(
@@ -897,7 +670,6 @@ fn q8_reference_at_planner_splits_stays_within_reduction_reorder_tolerance() {
                 },
                 plan.min_keys,
                 &[],
-                false,
                 false,
             )
             .expect("planner run");
@@ -925,212 +697,4 @@ fn q8_reference_at_planner_splits_stays_within_reduction_reorder_tolerance() {
             plan.max_splits
         );
     }
-}
-
-/// Production-route contract: the tiled entry routes the
-/// flint shape to the tiled kernel WITHOUT counting a fallback, is deterministic across
-/// runs, and a predicate-rejected shape (head_dim 64) falls back to the old kernel with
-/// byte-identical output plus exactly one counted fallback. The counter assert is the
-/// mutation target: forcing the predicate either way breaks exactly one leg.
-#[test]
-fn q8_tiled_route_counts_fallbacks_and_is_deterministic() {
-    if !testkit::device_present("q8_tiled_route_counts_fallbacks_and_is_deterministic") {
-        return;
-    }
-    // Which native entry `run` drives: the production tiled route, the fixture-only
-    // tiled entry, or the default (old-kernel) launch. Inputs are rebuilt identically
-    // per call (deterministic planes), so outputs across ways are comparable.
-    #[derive(Clone, Copy, PartialEq)]
-    enum Way {
-        Route,
-        RouteDisabled,
-        TiledFixture,
-        Default,
-    }
-    let run =
-        |shape: AttnPrefillShape, way: Way, with_sinks: bool| -> Result<(Vec<u8>, i64), EngError> {
-            let storage = AttnKvStorage::Q8Affine {
-                group_size: 32,
-                signed: true,
-            };
-            let mut k = plane(shape, storage, (Dtype::F16, None), 0);
-            let mut v = plane(shape, storage, (Dtype::F16, None), 1);
-            enrich_scales(&mut k, shape, true, 0);
-            enrich_scales(&mut v, shape, true, 1);
-            let kv_len = shape.cache_rows * shape.n_kv_head * shape.head_dim;
-            let input = Data {
-                q: vec![0.25; shape.m * shape.n_head * shape.head_dim],
-                k: vec![0; kv_len],
-                v: vec![0; kv_len],
-                proj: vec![0.25; shape.m * shape.ld],
-            };
-            let split = CpfAttnSplit {
-                max_splits: 41,
-                min_keys: 256,
-            };
-            let mut fx = Fx::with_data(shape, split, false, true, &input)
-                .expect("route fixture device phase");
-            fx.span = CpfAttnSpan::FULL;
-            let kb = k.upload(&fx.ctx)?;
-            let vb = v.upload(&fx.ctx)?;
-            let views = [k.view(&kb)?, v.view(&vb)?];
-            let before = CudaContext::q8_tiled_fallback_count() as i64;
-            // Production always passes sinks (runtime attention()): per-query-head
-            // logits folded by the combine kernel the tiled path shares. The
-            // buffer outlives `call` because DeviceRange borrows it (E0597).
-            let sink_buffer = if with_sinks {
-                let sinks: Vec<f32> = (0..shape.n_head)
-                    .map(|head| [-4.0, 0.5, 12.0][head % 3] + head as f32 / 64.0)
-                    .collect();
-                let sink_bytes: Vec<u8> = sinks.iter().flat_map(|x| x.to_ne_bytes()).collect();
-                Some(fx.ctx.upload(&sink_bytes)?)
-            } else {
-                None
-            };
-            let mut call = fx.call()?;
-            call.storage = storage;
-            call.k_cache = views[0].payload;
-            call.v_cache = views[1].payload;
-            call.kv_views = Some(views);
-            if let Some(buffer) = &sink_buffer {
-                call.sinks = Some(buffer.range(0, shape.n_head * 4)?);
-            }
-            fx.reset_outputs()?;
-            match way {
-                Way::Route => {
-                    fx.ctx
-                        .attn_prefill_q8_tiled_opt_in(&fx.stream, call)
-                        .expect("tiled route launch");
-                }
-                Way::RouteDisabled => {
-                    fx.ctx
-                        .attn_prefill_q8_tiled_disabled(&fx.stream, call)
-                        .expect("disabled route launch");
-                }
-                Way::TiledFixture => {
-                    fx.ctx
-                        .attn_prefill_q8_tiled(&fx.stream, call)
-                        .expect("fixture tiled launch");
-                }
-                Way::Default => {
-                    fx.ctx
-                        .attn_prefill(&fx.stream, call)
-                        .expect("default launch");
-                }
-            }
-            fx.stream.synchronize()?;
-            let status = u32::from_le_bytes(fx.bytes(STATUS)[..4].try_into().expect("status word"));
-            assert_eq!(status, 0, "route launch status");
-            let delta = CudaContext::q8_tiled_fallback_count() as i64 - before;
-            Ok((fx.bytes(OUT).to_vec(), delta))
-        };
-    let flint = AttnPrefillShape {
-        m: 1,
-        n_head: 32,
-        n_kv_head: 4,
-        head_dim: 128,
-        cache_rows: 3200,
-        ld: 0,
-        p0: 3199,
-    };
-    let (out_routed_1, delta_1) = run(flint, Way::Route, true).expect("route flint 1");
-    let (out_routed_2, delta_2) = run(flint, Way::Route, true).expect("route flint 2");
-    assert_eq!(delta_1, 0, "accepted shape must not count a fallback");
-    assert_eq!(delta_2, 0, "accepted shape must not count a fallback");
-    assert_eq!(out_routed_1, out_routed_2, "route must be deterministic");
-    // The accepted branch must actually run the tiled kernel: bitwise-equal to the
-    // fixture-only tiled entry on the same inputs, within the stated tolerance of the
-    // default kernel, different from the untouched fill bytes, and distinguishable from
-    // the legacy kernel's output (so a legacy enqueue cannot pass as tiled).
-    let (out_tiled_fixture, delta_fixture) =
-        run(flint, Way::TiledFixture, true).expect("fixture tiled");
-    assert_eq!(delta_fixture, 0, "fixture entry never counts fallbacks");
-    assert_eq!(
-        out_routed_1, out_tiled_fixture,
-        "accepted route output must equal the tiled fixture bitwise"
-    );
-    let out_fill = vec![0x55u8; out_routed_1.len()];
-    assert_ne!(
-        out_routed_1, out_fill,
-        "routed output must differ from the untouched fill bytes"
-    );
-    let (out_default_flint, delta_default_flint) =
-        run(flint, Way::Default, true).expect("default on flint shape");
-    assert_eq!(delta_default_flint, 0, "default path never counts");
-    let legacy_margin = out_routed_1
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(out_default_flint.as_chunks::<4>().0.iter())
-        .map(|(a, b)| (f32::from_le_bytes(*a) - f32::from_le_bytes(*b)).abs())
-        .fold(0.0f32, f32::max);
-    println!("tiled-vs-legacy max abs margin: {legacy_margin}");
-    assert_ne!(
-        out_routed_1, out_default_flint,
-        "fixture must distinguish tiled output from legacy output"
-    );
-    let rows = flint.m * flint.n_head;
-    // The same entry with use_tiled = false must keep the old kernel: output equal to
-    // the default launch bitwise, no fallback counted.
-    let (out_route_off, delta_route_off) =
-        run(flint, Way::RouteDisabled, true).expect("route with use_tiled = false");
-    assert_eq!(delta_route_off, 0, "disabled route never counts a fallback");
-    assert_eq!(
-        out_route_off, out_default_flint,
-        "use_tiled = false must equal the default kernel byte for byte"
-    );
-    for row in 0..rows {
-        let (routed, default) = (
-            &out_routed_1[row * flint.head_dim * 4..(row + 1) * flint.head_dim * 4],
-            &out_default_flint[row * flint.head_dim * 4..(row + 1) * flint.head_dim * 4],
-        );
-        let bound = default
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .fold(0.0f32, |m, x| m.max(x.abs()))
-            * 2.0f32.powi(-14);
-        assert!(
-            bound.is_finite(),
-            "bound must be finite (row {row}); an infinite bound accepts anything"
-        );
-        for (h, r) in routed
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(default.as_chunks::<4>().0.iter())
-        {
-            let (hv, rv) = (f32::from_le_bytes(*h), f32::from_le_bytes(*r));
-            assert!(
-                hv.is_finite() && rv.is_finite(),
-                "non-finite value at row {row}"
-            );
-            let diff = (hv - rv).abs();
-            assert!(
-                diff.is_finite() && diff <= bound,
-                "routed-vs-default row {row} exceeds the 2^-14 bound: {diff} > {bound}"
-            );
-        }
-    }
-    let rejected = AttnPrefillShape {
-        m: 1,
-        n_head: 32,
-        n_kv_head: 4,
-        head_dim: 64,
-        cache_rows: 3200,
-        ld: 0,
-        p0: 3199,
-    };
-    let (out_fallback, delta_fallback) = run(rejected, Way::Route, true).expect("route rejected");
-    let (out_default, delta_default) = run(rejected, Way::Default, true).expect("default rejected");
-    assert_eq!(
-        delta_fallback, 1,
-        "rejected shape counts exactly one fallback"
-    );
-    assert_eq!(delta_default, 0, "default path never counts");
-    assert_eq!(
-        out_fallback, out_default,
-        "fallback output must equal the default kernel byte for byte"
-    );
 }

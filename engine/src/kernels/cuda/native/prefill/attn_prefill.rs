@@ -18,7 +18,6 @@
 
 use core::mem::{align_of, offset_of, size_of};
 use std::ffi::{c_int, c_void};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{DeviceFailure, RawRange, RawStream, STAGE_NONE, Span, checked, invalid_argument};
 use crate::kernels::cuda::prefill::attn_prefill::{AttnKvLayout, AttnKvStorage, AttnScalarLayout};
@@ -303,23 +302,6 @@ pub(in crate::kernels::cuda) enum AttnPrefillLaunch {
     /// tests can compare it with the hoisted kernel byte for byte. Fixture builds only
     /// (feature `cuda-q8-reference`).
     Q8Reference,
-    #[cfg(all(test, feature = "cuda-q8-reference"))]
-    /// Same-ELF fixture path: identical admission and args, but the native entry passes
-    /// the tiled route — one of the two ways tests reach the tiled kernel (the
-    /// default-ON production route entry is the other). Fixture builds only
-    /// (feature `cuda-q8-reference`).
-    Q8Tiled,
-    /// Production route: the entry the Rust driver calls
-    /// when FIFI_FLINT_CUDA_Q8_TILED is armed; `use_tiled = false` is the same-entry
-    /// old-path form the route test exercises. Predicate rejects fall back inside the
-    /// entry and count into [`Q8_TILED_FALLBACKS`].
-    #[allow(
-        dead_code,
-        reason = "no caller since the Flint CUDA executor was removed"
-    )]
-    Q8TiledRoute {
-        use_tiled: bool,
-    },
     #[cfg(test)]
     D128G16Mode(c_int),
     Merge {
@@ -347,38 +329,7 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
-
-    #[link_name = "inference_cuda_attn_prefill_q8_tiled_launch"]
-    fn attn_prefill_q8_tiled_raw(
-        args: *const AttnPrefillArgsRaw,
-        stream: *mut c_void,
-        out_stage: *mut c_int,
-    ) -> c_int;
 }
-
-unsafe extern "C" {
-    #[link_name = "inference_cuda_attn_prefill_q8_tiled_route"]
-    fn attn_prefill_q8_tiled_route_raw(
-        args: *const AttnPrefillArgsRaw,
-        stream: *mut c_void,
-        out_stage: *mut c_int,
-        use_tiled: c_int,
-        out_route: *mut c_int,
-    ) -> c_int;
-}
-
-/// Fallbacks counted by the production route entry: tiled requested but the predicate
-/// rejected the shape, so the default old kernel ran. Test-visible for the
-/// mutation-checked route test; production code only increments, and the route logs
-/// the first fallback per process to stderr so silent fallbacks are visible
-/// without a fixture build.
-pub(in crate::kernels::cuda) static Q8_TILED_FALLBACKS: AtomicU64 = AtomicU64::new(0);
-
-/// Route-acceptance count: successful tile-kernel launches through the route entry.
-/// Test-visible; kept live in production builds as telemetry on the same pattern as
-/// the fallback counter above: one relaxed add per accepted call on the tiled
-/// route (default ON, rollback via a rejected knob value).
-pub(in crate::kernels::cuda) static Q8_TILED_ROUTES: AtomicU64 = AtomicU64::new(0);
 
 /// `proj`.
 #[derive(Debug, Clone, Copy)]
@@ -866,27 +817,6 @@ pub(in crate::kernels::cuda) fn attn_prefill_launch(
             #[cfg(all(test, feature = "cuda-q8-reference"))]
             AttnPrefillLaunch::Q8Reference => {
                 attn_prefill_q8_reference_raw(&args, stream.as_ptr(), &mut stage)
-            }
-            #[cfg(all(test, feature = "cuda-q8-reference"))]
-            AttnPrefillLaunch::Q8Tiled => {
-                attn_prefill_q8_tiled_raw(&args, stream.as_ptr(), &mut stage)
-            }
-            AttnPrefillLaunch::Q8TiledRoute { use_tiled } => {
-                let mut route: c_int = 0;
-                let status = attn_prefill_q8_tiled_route_raw(
-                    &args,
-                    stream.as_ptr(),
-                    &mut stage,
-                    c_int::from(use_tiled),
-                    &mut route,
-                );
-                if route == 1 && status == 0 {
-                    Q8_TILED_ROUTES.fetch_add(1, Ordering::Relaxed);
-                }
-                if route == 2 {
-                    Q8_TILED_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-                }
-                status
             }
             #[cfg(test)]
             AttnPrefillLaunch::D128G16Mode(mode) => {
