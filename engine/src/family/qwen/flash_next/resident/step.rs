@@ -278,18 +278,39 @@ fn evaluate_and_readback(
         }
     }
     outputs.extend(rows.as_ref());
+    read_step_outputs(
+        ctx.kernels,
+        &outputs,
+        head.as_ref(),
+        rows.as_ref().map(|r| (r, records.len())),
+        mode,
+        shape.vocab,
+        greedy_vocab,
+    )
+}
+
+/// Evaluates `outputs` and reads the requested head token, logits, and layer rows.
+fn read_step_outputs(
+    kernels: &mut MlxKernels,
+    outputs: &[&ExecutionTensor],
+    head: Option<&(ExecutionTensor, Option<ExecutionTensor>)>,
+    rows: Option<(&ExecutionTensor, usize)>,
+    mode: StepMode,
+    vocab: usize,
+    greedy_vocab: Option<usize>,
+) -> Result<(StepResult, Option<u32>), EngError> {
     if let Some(sampler_vocab) = greedy_vocab {
-        let Some((logits, _)) = &head else {
+        let Some((logits, _)) = head else {
             return Err(EngError::Backend {
                 operation: "flash_next",
                 message: "greedy step produced no head".into(),
             });
         };
-        let host = ctx.kernels.evaluate_and_readback(&outputs, &[logits])?;
+        let host = kernels.evaluate_and_readback(outputs, &[logits])?;
         let id = crate::kernels::mlx::greedy::scan_greedy_bytes(
             &host[0],
             logits.dtype(),
-            shape.vocab as u32,
+            vocab as u32,
             sampler_vocab,
             "flash_next",
         )?;
@@ -302,23 +323,25 @@ fn evaluate_and_readback(
             Some(id),
         ));
     }
-    ctx.kernels.evaluate(&outputs)?;
-    let next_ref = head.as_ref().and_then(|(_, n)| n.as_ref());
-    let token = next_ref
-        .map(|t| read_token(ctx.kernels, t, shape.vocab))
-        .transpose()?;
-    let logits_ref = head.as_ref().filter(|_| want_logits).map(|(l, _)| l);
-    let logits = logits_ref.map(|l| values(ctx.kernels, l)).transpose()?;
-    if mode == StepMode::Logits && logits.as_ref().map(Vec::len) != Some(shape.vocab) {
+    kernels.evaluate(outputs)?;
+    let token = match head {
+        Some((_, Some(next))) => Some(read_token(kernels, next, vocab)?),
+        _ => None,
+    };
+    let logits = match (head, mode) {
+        (Some((logits, _)), StepMode::Record | StepMode::Logits) => Some(values(kernels, logits)?),
+        _ => None,
+    };
+    if mode == StepMode::Logits && logits.as_ref().map(Vec::len) != Some(vocab) {
         return Err(EngError::Backend {
             operation: "flash_next",
             message: "logits length differs from the vocabulary".into(),
         });
     }
-    let layer_out = rows
-        .as_ref()
-        .map(|r| values(ctx.kernels, r).and_then(|v| split_rows(v, records.len())))
-        .transpose()?;
+    let layer_out = match rows {
+        Some((rows, count)) => Some(split_rows(values(kernels, rows)?, count)?),
+        None => None,
+    };
     Ok((
         StepResult {
             token,
