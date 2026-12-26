@@ -209,7 +209,12 @@ pub(crate) fn start_flint_entry(
         move |stages, announce| {
             stages.begin("opening Flint Metal GGUF");
             let t0 = Instant::now();
-            let runner = MetalStepRunner::open_gguf_flint(&gguf_for_worker, cache_rows, max_chunk)?;
+            let runner = MetalStepRunner::open_gguf_hybrid(
+                &gguf_for_worker,
+                cache_rows,
+                max_chunk,
+                hybrid_spec_from_mapped,
+            )?;
             stages.begin("warming Metal pipelines");
             let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
                 runner,
@@ -240,6 +245,58 @@ pub(crate) fn start_flint_entry(
     )?;
 
     Ok((engine, bundle, context_limit))
+}
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+fn hybrid_spec_from_mapped(
+    header: &crate::weights::GgufHeader,
+    file_bytes: &[u8],
+    row_splits: usize,
+    slack: usize,
+) -> Result<crate::family::step::metal_runner::HybridMetalSpec, EngError> {
+    use super::recipe::{ARCH, FlintGgufSpec};
+    use crate::family::step::{metal_runner::HybridMetalSpec, moe};
+    let spec = FlintGgufSpec::from_mapped_bytes(header, file_bytes)?;
+    let attn_slot_dims = spec.slot_dims(row_splits);
+    let attn_slot_window = spec.slot_windows();
+    let layers = spec.layers();
+    let sliding_slots = spec.sliding_per_slot(slack)?;
+    let position_encoding = spec.position_encoding();
+    Ok(HybridMetalSpec {
+        family: ARCH,
+        context: spec.context,
+        block_count: spec.block_count,
+        hidden: spec.hidden,
+        vocab: spec.vocab,
+        eps: spec.eps,
+        heads_q: spec.heads_q,
+        heads_kv: spec.heads_kv,
+        head_dim: spec.head_dim,
+        rot_dims: spec.rot_dims,
+        freq_base: spec.freq_base,
+        freq_base_swa: None,
+        gated_queries: false,
+        uninterleave_qk: false,
+        logit_scale: None,
+        embed_norm_eps: None,
+        final_softcap: None,
+        moe: Some(moe::Dims {
+            hidden: spec.hidden,
+            inner: spec.expert_ff,
+            experts: spec.experts,
+            used: spec.experts_used,
+            gated_shared: false,
+        }),
+        dense_ff: (spec.leading_dense > 0).then_some(spec.dense_ff),
+        shared_ff: (spec.shared_ff > 0).then_some(spec.shared_ff),
+        max_ff: spec.dense_ff.max(spec.shared_ff),
+        layers,
+        attn_slot_dims,
+        attn_slot_window,
+        attn_slot_swa: spec.is_swa,
+        sliding_slots,
+        position_encoding,
+    })
 }
 
 #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]

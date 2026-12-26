@@ -273,7 +273,13 @@ pub(crate) fn start_qwen36_entry(
         move |stages, announce| {
             stages.begin("opening Qwen3.6 Metal GGUF");
             let t0 = Instant::now();
-            let runner = MetalStepRunner::open_gguf_qwen(&gguf_for_worker, cache_rows, max_chunk)?;
+            let runner = MetalStepRunner::open_gguf_routed(
+                &gguf_for_worker,
+                cache_rows,
+                max_chunk,
+                crate::family::qwen::recipe::ROUTED_EXPERTS,
+                crate::family::qwen::recipe::routed_experts_with_override,
+            )?;
             stages.begin("warming Metal pipelines");
             let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
                 runner,

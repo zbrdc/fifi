@@ -93,7 +93,12 @@ pub(crate) fn start_muse_entry(
         move |stages, announce| {
             stages.begin("opening Muse Glimmer Metal GGUF");
             let t0 = Instant::now();
-            let runner = MetalStepRunner::open_gguf_muse(&gguf_for_worker, cache_rows, max_chunk)?;
+            let runner = MetalStepRunner::open_gguf_hybrid(
+                &gguf_for_worker,
+                cache_rows,
+                max_chunk,
+                hybrid_spec_from_mapped,
+            )?;
             stages.begin("warming Metal pipelines");
             let (exec, live_bytes, prefix_note) = warm_and_build_metal_step_executor(
                 runner,
@@ -123,6 +128,52 @@ pub(crate) fn start_muse_entry(
         },
     )?;
     Ok((engine, bundle, context_limit))
+}
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn hybrid_spec_from_mapped(
+    header: &crate::weights::GgufHeader,
+    file_bytes: &[u8],
+    row_splits: usize,
+    slack: usize,
+) -> Result<crate::family::step::metal_runner::HybridMetalSpec, EngError> {
+    use super::{ARCH, MuseGlimmerGgufSpec};
+    use crate::family::step::metal_runner::HybridMetalSpec;
+    let spec = MuseGlimmerGgufSpec::from_mapped_bytes(header, file_bytes)?;
+    let attn_slot_dims = spec.slot_dims(row_splits);
+    let attn_slot_window = spec.slot_windows();
+    let layers = spec.layers();
+    let sliding_slots = spec.sliding_per_slot(slack)?;
+    let position_encoding = spec.position_encoding();
+    Ok(HybridMetalSpec {
+        family: ARCH,
+        context: spec.context,
+        block_count: spec.block_count,
+        hidden: spec.hidden,
+        vocab: spec.vocab,
+        eps: spec.eps,
+        heads_q: spec.heads_q,
+        heads_kv: spec.heads_kv,
+        head_dim: spec.head_dim,
+        rot_dims: spec.rot_dims,
+        freq_base: spec.freq_base,
+        freq_base_swa: Some(spec.freq_base_swa),
+        gated_queries: true,
+        uninterleave_qk: true,
+        logit_scale: spec.logit_scale,
+        embed_norm_eps: Some(spec.eps),
+        final_softcap: spec.final_logit_softcapping,
+        moe: None,
+        dense_ff: Some(spec.ffn),
+        shared_ff: None,
+        max_ff: spec.ffn,
+        layers,
+        attn_slot_dims,
+        attn_slot_window,
+        attn_slot_swa: spec.is_swa,
+        sliding_slots,
+        position_encoding,
+    })
 }
 
 #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]

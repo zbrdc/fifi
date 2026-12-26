@@ -12,7 +12,9 @@ use super::attend::{self, At, AttendRows};
 use super::delta;
 use super::ffn::{self, Join};
 use super::head::{Head, HeadWeight};
-use super::layout::{AttentionSpec, PositionEncoding, RecurrentKind, StepStateLayout};
+use super::layout::{
+    AttentionSpec, PositionEncoding, RecurrentKind, SlidingWindow, StepStateLayout,
+};
 use super::moe;
 use super::recipe::{Forward, Layer, Mixer, Model, Scoring, Site, Walk, gate_fuses};
 use super::rows::{Metal, Out, Rows, StepIo, q8};
@@ -22,22 +24,47 @@ use super::state::State;
 use super::state_disk::{RowStreamingReassembler, SparseSlotParts, export_sparse_snapshot_slot};
 use super::walk;
 use crate::EngError;
-// TODO(boundary-metal-runner): open_gguf_qwen, open_gguf_flint and open_gguf_muse_glimmer are the
-// last upward family imports in the shared core; they move into the family trees (or take their
-// spec as a parameter) in a Metal lane with an onyx window.
-use crate::family::flint::recipe::{ARCH as FLINT_ARCH, FlintGgufSpec};
 use crate::family::kv_format::{KvFormat, KvRowShape};
-use crate::family::muse_glimmer::{ARCH as MUSE_GLIMMER_ARCH, MuseGlimmerGgufSpec};
-use crate::family::qwen::recipe as qwen_recipe;
 use crate::family::sampler::Sampler;
 use crate::family::scoring::CompactRow;
 use crate::family::session::{Kept, TokenStepper, sample_logits};
-use crate::family::yarn_policy::{self, YarnPolicy};
+use crate::family::yarn_policy::{self, RopeScaleOverride, YarnPolicy};
 use crate::kernels::metal::resident::tail_reduce::{SHORTLIST_K, TailScratch};
 use crate::kernels::metal::{
     DeviceBuffer as MetalBuffer, MetalContext, MetalFrame, MetalWeights, WeightMap,
 };
-use crate::weights::MetaValue;
+use crate::weights::{GgufHeader, MetaValue};
+
+/// Model-agnostic geometry passed by a hybrid-attention family into [`MetalStepRunner::open_gguf_hybrid`].
+pub(crate) struct HybridMetalSpec {
+    pub(crate) family: &'static str,
+    pub(crate) context: usize,
+    pub(crate) block_count: usize,
+    pub(crate) hidden: usize,
+    pub(crate) vocab: usize,
+    pub(crate) eps: f32,
+    pub(crate) heads_q: usize,
+    pub(crate) heads_kv: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) rot_dims: usize,
+    pub(crate) freq_base: f32,
+    pub(crate) freq_base_swa: Option<f32>,
+    pub(crate) gated_queries: bool,
+    pub(crate) uninterleave_qk: bool,
+    pub(crate) logit_scale: Option<f32>,
+    pub(crate) embed_norm_eps: Option<f32>,
+    pub(crate) final_softcap: Option<f32>,
+    pub(crate) moe: Option<moe::Dims>,
+    pub(crate) dense_ff: Option<usize>,
+    pub(crate) shared_ff: Option<usize>,
+    pub(crate) max_ff: usize,
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) attn_slot_dims: Vec<attend::Dims>,
+    pub(crate) attn_slot_window: Vec<Option<usize>>,
+    pub(crate) attn_slot_swa: Vec<bool>,
+    pub(crate) sliding_slots: Vec<Option<SlidingWindow>>,
+    pub(crate) position_encoding: PositionEncoding,
+}
 
 /// Maximum GGUF header bytes admitted when opening a mapped checkpoint (covers 250k+ vocab tables).
 const GGUF_MAX_HEADER_BYTES: u64 = 128 << 20;
@@ -200,11 +227,16 @@ fn open_metal_state<A: super::scratch::Alloc<Buf = MetalBuffer>>(
 }
 
 impl MetalStepRunner {
-    /// Opens a Qwen routed-expert GGUF (`qwen35moe`, e.g. Qwen 3.6 35B-A3B) zero-copy on Metal.
-    pub(crate) fn open_gguf_qwen(
+    /// Opens a routed-expert delta+attention GGUF zero-copy on Metal using a caller-supplied recipe parser.
+    pub(crate) fn open_gguf_routed(
         path: &Path,
         cache_rows: usize,
         max_chunk: usize,
+        arch: &str,
+        parse_model: impl FnOnce(
+            &GgufHeader,
+            Option<RopeScaleOverride>,
+        ) -> Result<super::trunk_recipe::Model, EngError>,
     ) -> Result<Self, EngError> {
         if cache_rows == 0 || max_chunk == 0 {
             return Err(EngError::BadRequest(format!(
@@ -215,18 +247,14 @@ impl MetalStepRunner {
         let map = WeightMap::open(&ctx, path, GGUF_MAX_HEADER_BYTES)?;
         let weights_bytes = ctx.live_bytes();
         let scale_override = yarn_policy::env_scale_override()?;
-        let model = qwen_recipe::routed_experts_with_override(map.header(), scale_override)?;
-        let yarn = YarnPolicy::from_header_for_arch(
-            map.header(),
-            qwen_recipe::ROUTED_EXPERTS,
-            scale_override,
-        )?;
+        let model = parse_model(map.header(), scale_override)?;
+        let yarn = YarnPolicy::from_header_for_arch(map.header(), arch, scale_override)?;
         let s = &model.shape;
         let (layers, slots) =
             crate::family::step::trunk_recipe::layers(&model.visits, model.blocks);
         let weights_hex = crate::weights::sha256_hex(
             &crate::weights::gguf_identity_digest(map.header(), path, None).map_err(|error| {
-                EngError::Checkpoint(format!("qwen36 metal prefix identity: {error}"))
+                EngError::Checkpoint(format!("{arch} metal prefix identity: {error}"))
             })?,
         );
         let mut weights = MetalWeights::from_map(map);
@@ -473,12 +501,12 @@ impl MetalStepRunner {
         Ok(self)
     }
 
-    /// Opens a Flint hybrid NoPE/SWA routed-MoE GGUF (`flint`) zero-copy on Metal through the
-    /// shared `Layer` recipe, mixed full/ring KV layout, optional sinks, and unbiased sigmoid MoE.
-    pub(crate) fn open_gguf_flint(
+    /// Opens a hybrid-attention GGUF zero-copy on Metal from a caller-supplied [`HybridMetalSpec`].
+    pub(crate) fn open_gguf_hybrid(
         path: &Path,
         cache_rows: usize,
         max_chunk: usize,
+        parse_spec: impl FnOnce(&GgufHeader, &[u8], usize, usize) -> Result<HybridMetalSpec, EngError>,
     ) -> Result<Self, EngError> {
         if cache_rows == 0 || max_chunk == 0 {
             return Err(EngError::BadRequest(format!(
@@ -488,193 +516,21 @@ impl MetalStepRunner {
         let ctx = MetalContext::new()?;
         let map = WeightMap::open(&ctx, path, GGUF_MAX_HEADER_BYTES)?;
         let weights_bytes = ctx.live_bytes();
-        let spec = FlintGgufSpec::from_mapped_bytes(map.header(), map.file_bytes())?;
+        let row_splits = if cache_rows > 65_536 { 64 } else { 32 };
+        let slack = max_chunk.max(16);
+        let spec = parse_spec(map.header(), map.file_bytes(), row_splits, slack)?;
         if cache_rows > spec.context.saturating_add(1) {
             return Err(EngError::BadRequest(format!(
                 "{}: requested cache_rows {cache_rows} exceeds model context {} + 1",
-                FLINT_ARCH, spec.context
+                spec.family, spec.context
             )));
         }
-
-        let row_splits = if cache_rows > 65_536 { 64 } else { 32 };
-        let attn_slot_dims = spec.slot_dims(row_splits);
-        let attn_slot_window = spec.slot_windows();
-        let attn_dims = attn_slot_dims.first().copied().ok_or_else(|| {
-            EngError::Checkpoint(format!("{FLINT_ARCH}: block_count must be positive"))
+        let attn_dims = spec.attn_slot_dims.first().copied().ok_or_else(|| {
+            EngError::Checkpoint(format!("{}: block_count must be positive", spec.family))
         })?;
-        let layers = spec.layers();
         let weights_hex = crate::weights::sha256_hex(
             &crate::weights::gguf_identity_digest(map.header(), path, None).map_err(|error| {
-                EngError::Checkpoint(format!("{FLINT_ARCH} metal prefix identity: {error}"))
-            })?,
-        );
-
-        let mut weights = MetalWeights::from_map(map);
-        weights.fuse_gates(&ctx, &gate_fuses(&layers, spec.head_dim))?;
-        let alloc = Zeroed(OnMetal(&ctx));
-        let proj_w = spec.heads_q * spec.head_dim + 2 * spec.heads_kv * spec.head_dim;
-        let read_w = spec.heads_q * spec.head_dim;
-        let core = Core::new(
-            &alloc,
-            Widths {
-                rows: max_chunk,
-                hidden: spec.hidden,
-                streams: 1,
-                proj: proj_w,
-                conv: 1,
-                read: read_w,
-                product: 0,
-                vocab: spec.vocab,
-                fixup: 4,
-            },
-        )?;
-
-        let moe_dims = moe::Dims {
-            hidden: spec.hidden,
-            inner: spec.expert_ff,
-            experts: spec.experts,
-            used: spec.experts_used,
-            gated_shared: false,
-        };
-        let moe_scratch = moe::Scratch::new(&alloc, moe_dims, max_chunk)?;
-        let max_ff = spec.dense_ff.max(spec.shared_ff);
-        let ffn_scratch = if max_ff > 0 {
-            Some((
-                ctx.allocate(max_chunk * 2 * max_ff * 4)?,
-                ctx.allocate(max_chunk * max_ff * 4)?,
-                ctx.allocate(q8(max_ff, max_chunk))?,
-            ))
-        } else {
-            None
-        };
-
-        let attn_query = ctx.allocate(max_chunk * spec.heads_q * spec.head_dim * 4)?;
-        let attn_part = ctx.allocate(attn_dims.row_part_bytes(max_chunk)?)?;
-        let rope_policy = YarnPolicy::unscaled(
-            FLINT_ARCH,
-            spec.rot_dims,
-            f64::from(spec.freq_base),
-            spec.context,
-        )?;
-        let inv_freq = ctx.upload(&f32_bytes(&rope_policy.inv_freqs_f32()))?;
-        let pos_buf = ctx.upload(&0i32.to_le_bytes())?;
-        let kv_len_buf = ctx.upload(&1i32.to_le_bytes())?;
-        let attn_status = ctx.upload(&0i32.to_le_bytes())?;
-
-        let scratch_bytes = ctx.live_bytes().saturating_sub(weights_bytes);
-        let slack = max_chunk.max(16);
-        let sliding_slots = spec.sliding_per_slot(slack)?;
-        let kv_shape = KvRowShape {
-            heads_kv: spec.heads_kv as u64,
-            head_dim: spec.head_dim as u64,
-        };
-        let position_encoding = spec.position_encoding();
-        let mut layout_builder =
-            StepStateLayout::builder(cache_rows).position_encoding(position_encoding.clone());
-        for sw in sliding_slots {
-            layout_builder =
-                layout_builder.push_attention(AttentionSpec::uniform(KvFormat::F16, kv_shape, sw));
-        }
-        let state_layout = layout_builder.finalize()?;
-        let snapshot_shape = SnapshotShape::from_layout(&state_layout, 0)?;
-        let derived_ring_rows = metal_derived_ring_rows(
-            &layers,
-            &attn_slot_window,
-            &attn_slot_dims,
-            Some(attn_dims),
-            cache_rows,
-            max_chunk,
-        );
-        let kv_bytes = metal_kv_admit_bytes(&state_layout, derived_ring_rows);
-        super::metal_serve::check_metal_working_set_admission(
-            FLINT_ARCH,
-            weights_bytes,
-            kv_bytes,
-            scratch_bytes,
-            cache_rows,
-            ctx.recommended_max_working_set_size()?,
-        )?;
-        let state = open_metal_state(&alloc, &state_layout, derived_ring_rows, FLINT_ARCH)?;
-
-        let frame = MetalFrame::new(ctx.frame());
-        let tail = TailScratch::new(&ctx)?;
-        let runner = Self {
-            ctx,
-            frame,
-            tail,
-            weights,
-            layers,
-            delta_dims: None,
-            attn_dims: Some(attn_dims),
-            attn_slot_dims,
-            attn_slot_window,
-            attn_slot_swa: spec.is_swa,
-            moe: Some((moe_dims, moe_scratch)),
-            dense_ff: (spec.leading_dense > 0).then_some(spec.dense_ff),
-            shared_ff: (spec.shared_ff > 0).then_some(spec.shared_ff),
-            ffn_scratch,
-            core,
-            state,
-            attn_query,
-            attn_part,
-            inv_freq,
-            inv_freq_swa: None,
-            pos_buf,
-            kv_len_buf,
-            attn_status,
-            hidden: spec.hidden,
-            vocab: spec.vocab,
-            eps: spec.eps,
-            embed_norm_eps: None,
-            final_softcap: None,
-            max_chunk,
-            cache_rows,
-            family: FLINT_ARCH,
-            snapshot_shape,
-            position_encoding,
-            weights_hex,
-            streaming_restore: None,
-            derived: super::derived_attention::metal_runtime::MetalStepDerived::disabled(),
-        };
-
-        runner.finish_open()
-    }
-
-    /// Opens a Muse Glimmer 1.5 GGUF (`muse-glimmer`) zero-copy on Metal through the shared
-    /// `Layer` recipe: mixed sliding-window/full NoPE attention, gated QK-normed queries, dense
-    /// SwiGLU FFN, sandwich post-norms, NormedEmbedding, and logit scale/softcap.
-    pub(crate) fn open_gguf_muse(
-        path: &Path,
-        cache_rows: usize,
-        max_chunk: usize,
-    ) -> Result<Self, EngError> {
-        if cache_rows == 0 || max_chunk == 0 {
-            return Err(EngError::BadRequest(format!(
-                "MetalStepRunner requires positive cache_rows ({cache_rows}) and max_chunk ({max_chunk})"
-            )));
-        }
-        let ctx = MetalContext::new()?;
-        let map = WeightMap::open(&ctx, path, GGUF_MAX_HEADER_BYTES)?;
-        let weights_bytes = ctx.live_bytes();
-        let spec = MuseGlimmerGgufSpec::from_mapped_bytes(map.header(), map.file_bytes())?;
-        if cache_rows > spec.context.saturating_add(1) {
-            return Err(EngError::BadRequest(format!(
-                "{MUSE_GLIMMER_ARCH}: requested cache_rows {cache_rows} exceeds model context {} + 1",
-                spec.context
-            )));
-        }
-        let row_splits = if cache_rows > 65_536 { 64 } else { 32 };
-        let attn_slot_dims = spec.slot_dims(row_splits);
-        let attn_slot_window = spec.slot_windows();
-        let attn_dims = attn_slot_dims.first().copied().ok_or_else(|| {
-            EngError::Checkpoint(format!("{MUSE_GLIMMER_ARCH}: block_count must be positive"))
-        })?;
-        let layers = spec.layers();
-        let weights_hex = crate::weights::sha256_hex(
-            &crate::weights::gguf_identity_digest(map.header(), path, None).map_err(|error| {
-                EngError::Checkpoint(format!(
-                    "{MUSE_GLIMMER_ARCH} metal prefix identity: {error}"
-                ))
+                EngError::Checkpoint(format!("{} metal prefix identity: {error}", spec.family))
             })?,
         );
 
@@ -682,16 +538,22 @@ impl MetalStepRunner {
         if let Some(scale) = spec.logit_scale
             && (scale - 1.0).abs() > f32::EPSILON
         {
-            weights.scale_raw_f32(&ctx, MUSE_GLIMMER_ARCH, "output_norm.weight", scale)?;
+            weights.scale_raw_f32(&ctx, spec.family, "output_norm.weight", scale)?;
         }
-        weights.fuse_gates_uninterleave_qk(&ctx, &gate_fuses(&layers, spec.head_dim))?;
-        let k_names: Vec<String> = (0..spec.block_count)
-            .map(|i| format!("blk.{i}.attn_k.weight"))
-            .collect();
-        weights.uninterleave_qk_rows(&ctx, &k_names, spec.head_dim)?;
+        let fuses = gate_fuses(&spec.layers, spec.head_dim);
+        if spec.uninterleave_qk {
+            weights.fuse_gates_uninterleave_qk(&ctx, &fuses)?;
+            let k_names: Vec<String> = (0..spec.block_count)
+                .map(|i| format!("blk.{i}.attn_k.weight"))
+                .collect();
+            weights.uninterleave_qk_rows(&ctx, &k_names, spec.head_dim)?;
+        } else {
+            weights.fuse_gates(&ctx, &fuses)?;
+        }
 
         let alloc = Zeroed(OnMetal(&ctx));
-        let proj_w = 2 * spec.heads_q * spec.head_dim + 2 * spec.heads_kv * spec.head_dim;
+        let q_mult = if spec.gated_queries { 2 } else { 1 };
+        let proj_w = q_mult * spec.heads_q * spec.head_dim + 2 * spec.heads_kv * spec.head_dim;
         let read_w = spec.heads_q * spec.head_dim;
         let core = Core::new(
             &alloc,
@@ -707,65 +569,76 @@ impl MetalStepRunner {
                 fixup: 4,
             },
         )?;
-        let ffn_scratch = Some((
-            ctx.allocate(max_chunk * 2 * spec.ffn * 4)?,
-            ctx.allocate(max_chunk * spec.ffn * 4)?,
-            ctx.allocate(q8(spec.ffn, max_chunk))?,
-        ));
+        let moe = match spec.moe {
+            Some(dims) => Some((dims, moe::Scratch::new(&alloc, dims, max_chunk)?)),
+            None => None,
+        };
+        let ffn_scratch = if spec.max_ff > 0 {
+            Some((
+                ctx.allocate(max_chunk * 2 * spec.max_ff * 4)?,
+                ctx.allocate(max_chunk * spec.max_ff * 4)?,
+                ctx.allocate(q8(spec.max_ff, max_chunk))?,
+            ))
+        } else {
+            None
+        };
+
         let attn_query = ctx.allocate(max_chunk * spec.heads_q * spec.head_dim * 4)?;
         let attn_part = ctx.allocate(attn_dims.row_part_bytes(max_chunk)?)?;
         let full_policy = YarnPolicy::unscaled(
-            MUSE_GLIMMER_ARCH,
+            spec.family,
             spec.rot_dims,
             f64::from(spec.freq_base),
             spec.context,
         )?;
-        let swa_policy = YarnPolicy::unscaled(
-            MUSE_GLIMMER_ARCH,
-            spec.rot_dims,
-            f64::from(spec.freq_base_swa),
-            spec.context,
-        )?;
         let inv_freq = ctx.upload(&f32_bytes(&full_policy.inv_freqs_f32()))?;
-        let inv_freq_swa = Some(ctx.upload(&f32_bytes(&swa_policy.inv_freqs_f32()))?);
+        let inv_freq_swa = match spec.freq_base_swa {
+            Some(freq_swa) => {
+                let swa_policy = YarnPolicy::unscaled(
+                    spec.family,
+                    spec.rot_dims,
+                    f64::from(freq_swa),
+                    spec.context,
+                )?;
+                Some(ctx.upload(&f32_bytes(&swa_policy.inv_freqs_f32()))?)
+            }
+            None => None,
+        };
         let pos_buf = ctx.upload(&0i32.to_le_bytes())?;
         let kv_len_buf = ctx.upload(&1i32.to_le_bytes())?;
         let attn_status = ctx.upload(&0i32.to_le_bytes())?;
 
         let scratch_bytes = ctx.live_bytes().saturating_sub(weights_bytes);
-        let slack = max_chunk.max(16);
-        let sliding_slots = spec.sliding_per_slot(slack)?;
         let kv_shape = KvRowShape {
             heads_kv: spec.heads_kv as u64,
             head_dim: spec.head_dim as u64,
         };
-        let position_encoding = spec.position_encoding();
         let mut layout_builder =
-            StepStateLayout::builder(cache_rows).position_encoding(position_encoding.clone());
-        for sw in sliding_slots {
+            StepStateLayout::builder(cache_rows).position_encoding(spec.position_encoding.clone());
+        for sw in spec.sliding_slots {
             layout_builder =
                 layout_builder.push_attention(AttentionSpec::uniform(KvFormat::F16, kv_shape, sw));
         }
         let state_layout = layout_builder.finalize()?;
         let snapshot_shape = SnapshotShape::from_layout(&state_layout, 0)?;
         let derived_ring_rows = metal_derived_ring_rows(
-            &layers,
-            &attn_slot_window,
-            &attn_slot_dims,
+            &spec.layers,
+            &spec.attn_slot_window,
+            &spec.attn_slot_dims,
             Some(attn_dims),
             cache_rows,
             max_chunk,
         );
         let kv_bytes = metal_kv_admit_bytes(&state_layout, derived_ring_rows);
         super::metal_serve::check_metal_working_set_admission(
-            MUSE_GLIMMER_ARCH,
+            spec.family,
             weights_bytes,
             kv_bytes,
             scratch_bytes,
             cache_rows,
             ctx.recommended_max_working_set_size()?,
         )?;
-        let state = open_metal_state(&alloc, &state_layout, derived_ring_rows, MUSE_GLIMMER_ARCH)?;
+        let state = open_metal_state(&alloc, &state_layout, derived_ring_rows, spec.family)?;
 
         let frame = MetalFrame::new(ctx.frame());
         let tail = TailScratch::new(&ctx)?;
@@ -774,15 +647,15 @@ impl MetalStepRunner {
             frame,
             tail,
             weights,
-            layers,
+            layers: spec.layers,
             delta_dims: None,
             attn_dims: Some(attn_dims),
-            attn_slot_dims,
-            attn_slot_window,
-            attn_slot_swa: spec.is_swa,
-            moe: None,
-            dense_ff: Some(spec.ffn),
-            shared_ff: None,
+            attn_slot_dims: spec.attn_slot_dims,
+            attn_slot_window: spec.attn_slot_window,
+            attn_slot_swa: spec.attn_slot_swa,
+            moe,
+            dense_ff: spec.dense_ff,
+            shared_ff: spec.shared_ff,
             ffn_scratch,
             core,
             state,
@@ -796,13 +669,13 @@ impl MetalStepRunner {
             hidden: spec.hidden,
             vocab: spec.vocab,
             eps: spec.eps,
-            embed_norm_eps: Some(spec.eps),
-            final_softcap: spec.final_logit_softcapping,
+            embed_norm_eps: spec.embed_norm_eps,
+            final_softcap: spec.final_softcap,
             max_chunk,
             cache_rows,
-            family: MUSE_GLIMMER_ARCH,
+            family: spec.family,
             snapshot_shape,
-            position_encoding,
+            position_encoding: spec.position_encoding,
             weights_hex,
             streaming_restore: None,
             derived: super::derived_attention::metal_runtime::MetalStepDerived::disabled(),
@@ -2570,6 +2443,36 @@ impl TokenStepper for MetalTokenStepper {
                 Err(removed)
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl MetalStepRunner {
+    pub(super) fn open_gguf_qwen(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+    ) -> Result<Self, EngError> {
+        Self::open_gguf_routed(
+            path,
+            cache_rows,
+            max_chunk,
+            crate::family::qwen::recipe::ROUTED_EXPERTS,
+            crate::family::qwen::recipe::routed_experts_with_override,
+        )
+    }
+
+    pub(super) fn open_gguf_muse(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+    ) -> Result<Self, EngError> {
+        Self::open_gguf_hybrid(
+            path,
+            cache_rows,
+            max_chunk,
+            crate::family::muse_glimmer::metal_serve::hybrid_spec_from_mapped,
+        )
     }
 }
 
