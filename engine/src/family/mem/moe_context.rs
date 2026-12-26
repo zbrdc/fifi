@@ -15,7 +15,7 @@ use std::fmt;
 
 use crate::{
     EngError,
-    expert_tier::{ExpertId, Placement, Residency},
+    expert_tier::{ExpertId, Placement, Residency, policy::rank_hot_experts_per_layer},
     family::{
         admission_sketch::{
             ADMISSION_UNCERTAINTY_BAND_BYTES, CONTEXT_SEARCH_STEP, FIXED_ADMISSION_MARGIN_BYTES,
@@ -28,7 +28,7 @@ use crate::{
             layer_adaptive::{
                 LayerCapacityPlan, LayerResponseCurves, solve_static_marginal_per_byte,
             },
-            plan_error, rank_hot_experts_per_layer,
+            plan_error,
         },
         expert_placement::{ExpertPlacement, ExpertPlacementMode},
         plan_decision::{PlanDecision, PlanFixity},

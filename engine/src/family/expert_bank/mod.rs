@@ -50,62 +50,6 @@ pub struct ChunkColdStage {
 
 pub(crate) const NO_PLACE: u32 = u32::MAX;
 
-/// Ranks per layer the `slots_per_layer` experts (`0..experts`, fitting `u16`) with the highest
-/// counts in `counts[layer][expert]`, ties broken by lowest expert id, returning sorted `u16` slot
-/// holders per layer.
-pub(crate) fn rank_hot_experts(
-    layers: usize,
-    experts: usize,
-    slots_per_layer: usize,
-    counts: &[Vec<u64>],
-) -> Result<Vec<Vec<u16>>, String> {
-    let per_layer = vec![slots_per_layer; layers];
-    rank_hot_experts_per_layer(layers, experts, &per_layer, counts)
-}
-
-/// Generalizes [`rank_hot_experts`] to heterogeneous per-layer slot counts `layer_slots[layer]`.
-pub(crate) fn rank_hot_experts_per_layer(
-    layers: usize,
-    experts: usize,
-    layer_slots: &[usize],
-    counts: &[Vec<u64>],
-) -> Result<Vec<Vec<u16>>, String> {
-    if counts.len() != layers || layer_slots.len() != layers {
-        return Err(format!(
-            "static profile: {} count rows / {} slot entries for {} layers",
-            counts.len(),
-            layer_slots.len(),
-            layers
-        ));
-    }
-    if experts > u16::MAX as usize + 1 {
-        return Err(format!(
-            "static profile: {} experts do not fit u16 ids",
-            experts
-        ));
-    }
-    let mut held = Vec::with_capacity(layers);
-    for (layer, (row, &cap)) in counts.iter().zip(layer_slots.iter()).enumerate() {
-        if row.len() != experts {
-            return Err(format!(
-                "static profile: layer {layer} has {} counts",
-                row.len()
-            ));
-        }
-        if cap > experts {
-            return Err(format!(
-                "static profile: layer {layer} slots {cap} exceed {experts} experts"
-            ));
-        }
-        let mut ids: Vec<u16> = (0..experts as u16).collect();
-        ids.sort_by(|&a, &b| row[b as usize].cmp(&row[a as usize]).then(a.cmp(&b)));
-        ids.truncate(cap);
-        ids.sort_unstable();
-        held.push(ids);
-    }
-    Ok(held)
-}
-
 pub(crate) fn plan_error(detail: String) -> EngError {
     EngError::MemoryPlan(format!("Flash-Next expert bank: {detail}"))
 }
