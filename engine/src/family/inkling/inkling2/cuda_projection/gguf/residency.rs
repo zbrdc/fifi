@@ -102,6 +102,8 @@ pub(super) struct ResidentExperts {
     policy: LoadPolicy,
     /// Shared authoritative [`ResourceLedger`] binding for block-granular expert residency.
     ledger: ExpertLedgerBinding,
+    /// Exact allocated bytes held by adaptive `LayerCache` banks beside whole/compacted layers.
+    cache_bytes: u64,
 }
 
 pub(super) fn device_headroom(ctx: &CudaContext) -> Result<u64, EngError> {
@@ -194,6 +196,7 @@ impl ResidentExperts {
             part_meta: BTreeMap::new(),
             policy,
             ledger: ExpertLedgerBinding::default(),
+            cache_bytes: 0,
         }
     }
 
@@ -206,13 +209,22 @@ impl ResidentExperts {
         self.ledger.bind_tables(
             ledger,
             self.layer_tables.values(),
+            self.cache_bytes,
             host_pinned_staging,
             adopt,
         );
     }
 
+    pub(super) fn set_cache_bytes(&mut self, bytes: u64) {
+        if self.cache_bytes != bytes {
+            self.cache_bytes = bytes;
+            self.sync_ledger();
+        }
+    }
+
     fn sync_ledger(&self) {
-        self.ledger.sync(self.total_occupancy_summary(), false);
+        self.ledger
+            .sync_device_staging(self.total_occupancy_summary(), self.cache_bytes, false);
     }
 
     fn record_whole_table(&mut self, layer: u32, experts: u32, layer_total_bytes: u64) {
@@ -1252,12 +1264,44 @@ mod compaction_tests {
             part_meta,
             policy: super::LoadPolicy::DISCRETE,
             ledger: crate::family::mem::ExpertLedgerBinding::default(),
+            cache_bytes: 0,
         };
         let ledger = std::sync::Arc::new(crate::family::mem::ResourceLedger::discrete(
             4 << 30,
             8 << 30,
         ));
-        resident.bind_resource_ledger(&ledger, 0, false);
+        // Mirror production order: cache bytes allocated before ledger bind are adopted.
+        resident.set_cache_bytes(4096);
+        resident.bind_resource_ledger(&ledger, 0, true);
+        assert_eq!(
+            ledger
+                .snapshot()
+                .domain(crate::family::mem::PhysicalMemoryDomain::DiscreteDevice)
+                .committed_physical_bytes(),
+            2 * block_bytes + 4096
+        );
+        resident.sync_ledger();
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    crate::family::mem::PhysicalMemoryDomain::DiscreteDevice,
+                    crate::family::mem::ResourceCategory::StagingBuffers
+                )
+                .occupied_bytes,
+            4096
+        );
+        resident.set_cache_bytes(0);
+        assert_eq!(
+            ledger
+                .snapshot()
+                .category(
+                    crate::family::mem::PhysicalMemoryDomain::DiscreteDevice,
+                    crate::family::mem::ResourceCategory::StagingBuffers
+                )
+                .peak_live_bytes,
+            4096
+        );
         assert_eq!(
             ledger
                 .snapshot()

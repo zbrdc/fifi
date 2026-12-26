@@ -256,13 +256,7 @@ impl crate::family::mem::residency_transition::ResidencyTransitionTarget
     }
 
     fn estimated_cache_bytes(&self) -> u64 {
-        self.cuda
-            .cache
-            .borrow()
-            .values()
-            .map(|c| c.slot_count() as u64)
-            .sum::<u64>()
-            .saturating_mul(2 << 20)
+        self.cuda.cache_bytes()
     }
 
     fn total_whole_layers(&self) -> usize {

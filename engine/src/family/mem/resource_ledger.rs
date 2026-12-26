@@ -7474,9 +7474,19 @@ impl ExpertLedgerBinding {
         occupancy: crate::expert_tier::LayerOccupancySnapshot,
         adopt_preallocated: bool,
     ) {
+        self.sync_device_staging(occupancy, 0, adopt_preallocated);
+    }
+
+    /// Updates expert occupancy and device staging bytes while preserving host commitments.
+    pub(crate) fn sync_device_staging(
+        &self,
+        occupancy: crate::expert_tier::LayerOccupancySnapshot,
+        device_staging_bytes: u64,
+        adopt_preallocated: bool,
+    ) {
         self.sync_with_host_pinned(
             occupancy,
-            0,
+            device_staging_bytes,
             self.host_pinned_expert_bytes,
             self.host_pinned_staging_bytes,
             adopt_preallocated,
@@ -7530,6 +7540,7 @@ impl ExpertLedgerBinding {
         &mut self,
         ledger: &Arc<ResourceLedger>,
         tables: impl IntoIterator<Item = &'a crate::expert_tier::LayerBlockTable>,
+        device_staging_bytes: u64,
         host_pinned_staging_bytes: u64,
         adopt_preallocated: bool,
     ) {
@@ -7542,7 +7553,7 @@ impl ExpertLedgerBinding {
         self.bind(
             ledger,
             logical,
-            0,
+            device_staging_bytes,
             host_pinned_staging_bytes,
             occ,
             adopt_preallocated,
@@ -13086,6 +13097,142 @@ mod tests {
                 .category(udev, ResourceCategory::ExpertWeights)
                 .peak_live_bytes,
             96 * MIB
+        );
+    }
+
+    #[test]
+    fn expert_ledger_binding_sync_device_staging_tracks_cache_and_preserves_host_staging() {
+        let ledger = Arc::new(ResourceLedger::discrete(4 * GIB, 8 * GIB));
+        let dev = PhysicalMemoryDomain::DiscreteDevice;
+        let host = PhysicalMemoryDomain::HostRam;
+        let mut binding = ExpertLedgerBinding::default();
+        let occ = crate::expert_tier::LayerOccupancySnapshot {
+            resident_bytes: 512 * MIB,
+            ..Default::default()
+        };
+        binding.bind_input(
+            &ledger,
+            ExpertResidencyLedgerInput {
+                logical_expert_bytes: GIB,
+                occupancy: occ,
+                device_staging_bytes: 64 * MIB,
+                host_pinned_expert_bytes: 32 * MIB,
+                host_pinned_staging_bytes: 16 * MIB,
+                host_pageable_staging_bytes: 8 * MIB,
+                transient_migration_bytes: 0,
+                adopt_preallocated: false,
+            },
+        );
+        let s0 = ledger.snapshot();
+        assert_eq!(
+            s0.category(dev, ResourceCategory::ExpertWeights)
+                .occupied_bytes,
+            512 * MIB
+        );
+        assert_eq!(
+            s0.category(dev, ResourceCategory::StagingBuffers)
+                .occupied_bytes,
+            64 * MIB
+        );
+        assert_eq!(
+            s0.category(host, ResourceCategory::ExpertWeights)
+                .pinned_bytes,
+            32 * MIB
+        );
+        assert_eq!(
+            s0.category(host, ResourceCategory::StagingBuffers)
+                .occupied_bytes,
+            24 * MIB
+        );
+        assert_eq!(
+            s0.category(host, ResourceCategory::StagingBuffers)
+                .pinned_bytes,
+            16 * MIB
+        );
+
+        binding.sync_device_staging(occ, 96 * MIB, false);
+        let s1 = ledger.snapshot();
+        assert_eq!(
+            s1.category(dev, ResourceCategory::StagingBuffers)
+                .occupied_bytes,
+            96 * MIB
+        );
+        assert_eq!(
+            s1.category(host, ResourceCategory::ExpertWeights)
+                .pinned_bytes,
+            32 * MIB
+        );
+        assert_eq!(
+            s1.category(host, ResourceCategory::StagingBuffers)
+                .occupied_bytes,
+            24 * MIB
+        );
+        assert_eq!(
+            s1.category(host, ResourceCategory::StagingBuffers)
+                .pinned_bytes,
+            16 * MIB
+        );
+
+        binding.sync_device_staging(occ, 0, false);
+        let s2 = ledger.snapshot();
+        assert_eq!(
+            s2.category(dev, ResourceCategory::StagingBuffers)
+                .occupied_bytes,
+            0
+        );
+        assert_eq!(
+            s2.category(dev, ResourceCategory::StagingBuffers)
+                .peak_live_bytes,
+            96 * MIB
+        );
+        assert_eq!(
+            s2.category(dev, ResourceCategory::ExpertWeights)
+                .occupied_bytes,
+            512 * MIB
+        );
+        assert_eq!(
+            s2.category(host, ResourceCategory::ExpertWeights)
+                .pinned_bytes,
+            32 * MIB
+        );
+        assert_eq!(
+            s2.category(host, ResourceCategory::StagingBuffers)
+                .occupied_bytes,
+            24 * MIB
+        );
+        assert_eq!(
+            s2.category(host, ResourceCategory::StagingBuffers)
+                .pinned_bytes,
+            16 * MIB
+        );
+
+        let unified = Arc::new(ResourceLedger::unified(8 * GIB, None));
+        let udev = PhysicalMemoryDomain::UnifiedMemory;
+        let mut ubinding = ExpertLedgerBinding::default();
+        ubinding.bind(&unified, GIB, 64 * MIB, 16 * MIB, occ, false);
+        ubinding.sync_device_staging(occ, 96 * MIB, false);
+        let us1 = unified.snapshot();
+        assert_eq!(
+            us1.category(udev, ResourceCategory::StagingBuffers)
+                .occupied_bytes,
+            112 * MIB
+        );
+        assert_eq!(
+            us1.category(udev, ResourceCategory::StagingBuffers)
+                .pinned_bytes,
+            16 * MIB
+        );
+        ubinding.sync_device_staging(occ, 0, false);
+        let us2 = unified.snapshot();
+        assert_eq!(
+            us2.category(udev, ResourceCategory::StagingBuffers)
+                .occupied_bytes,
+            16 * MIB
+        );
+        assert_eq!(
+            us2.category(udev, ResourceCategory::StagingBuffers)
+                .peak_live_bytes,
+            112 * MIB
         );
     }
 }

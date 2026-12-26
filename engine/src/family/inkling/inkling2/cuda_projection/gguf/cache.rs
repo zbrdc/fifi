@@ -332,6 +332,14 @@ impl GgufCuda {
         out
     }
 
+    pub(super) fn cache_bytes(&self) -> u64 {
+        self.cache
+            .borrow()
+            .values()
+            .map(|c| c.arena.bytes() as u64)
+            .sum()
+    }
+
     /// Drops every adaptive expert cache bank immediately (zero host writeback), returning
     /// `(reclaimed_bytes, reclaimed_slots)` so progressive KV growth can claim contiguous VRAM.
     pub(super) fn clear_cache(&self) -> (u64, usize) {
@@ -339,6 +347,8 @@ impl GgufCuda {
         let bytes: u64 = cache.values().map(|c| c.arena.bytes() as u64).sum();
         let slots: usize = cache.values().map(|c| c.slots.len()).sum();
         cache.clear();
+        drop(cache);
+        self.resident.borrow_mut().set_cache_bytes(0);
         (bytes, slots)
     }
 
@@ -346,11 +356,9 @@ impl GgufCuda {
     /// count, for the reset's profile line.
     pub(in crate::family::inkling::inkling2) fn residency_bytes(&self) -> (u64, u64, usize) {
         let resident = self.resident.borrow();
-        let cache = self.cache.borrow();
-        let cache_bytes = cache.values().map(|c| c.arena.bytes() as u64).sum();
         (
             resident.bytes(),
-            cache_bytes,
+            self.cache_bytes(),
             resident.placement().full_layers().len(),
         )
     }
@@ -359,6 +367,13 @@ impl GgufCuda {
     pub(in crate::family::inkling::inkling2) fn refill_cache(
         &self,
     ) -> Result<(u64, usize), EngError> {
+        struct CacheBytesGuard<'a>(&'a GgufCuda);
+        impl Drop for CacheBytesGuard<'_> {
+            fn drop(&mut self) {
+                let bytes = self.0.cache_bytes();
+                self.0.resident.borrow_mut().set_cache_bytes(bytes);
+            }
+        }
         let plan_guard = self.cache_plan.borrow();
         let Some(ref plan) = *plan_guard else {
             return Ok((0, 0));
@@ -366,6 +381,8 @@ impl GgufCuda {
         // Drop any existing cache banks BEFORE querying free VRAM so contraction/rebalance
         // measures the full reclaimed budget instead of only the marginal delta.
         self.cache.borrow_mut().clear();
+        self.resident.borrow_mut().set_cache_bytes(0);
+        let _sync = CacheBytesGuard(self);
         let headroom = super::residency::device_headroom(&self.context)?;
         let free_before = self.context.memory_info()?.free as u64;
         let spare = free_before.saturating_sub(headroom);
@@ -399,6 +416,7 @@ impl GgufCuda {
         let bytes: u64 = cache.values().map(|c| c.arena.bytes() as u64).sum();
         let count: usize = cache.values().map(|c| c.slots.len()).sum();
         drop(cache);
+        drop(_sync);
         if profile {
             // The load, demotion and reset paths all refill here; only the load printed its result.
             eprintln!(
