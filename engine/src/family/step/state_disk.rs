@@ -466,10 +466,7 @@ pub(crate) fn framed_layout_rows(
         .ok_or_else(|| EngError::MemoryPlan("framed layout rows overflow usize".into()))
 }
 
-/// Incremental `ObjectRole::PageChunk` layout for a canonical `StateSnapshot` of `positions`:
-/// fixed-state objects first, then each full linear attention visit sliced into immutable
-/// `frame_rows`-row `PageChunk` objects (packing K + V sub-tensors across heads so full frames are
-/// content-identical across growing prefix lengths). Windowed/indexed visits emit whole `Pages`.
+/// Builds fixed-state prefixes, whole-visit pages, and canonical byte checks for framed layouts.
 #[allow(
     dead_code,
     reason = "shared builder for entry_layout_framed and entry_layout_framed_row_major"
@@ -579,6 +576,10 @@ fn build_entry_layout_framed(
     Ok(layout)
 }
 
+/// Incremental `ObjectRole::PageChunk` layout for a canonical `StateSnapshot` of `positions`:
+/// fixed-state objects first, then each full linear attention visit sliced into immutable
+/// `frame_rows`-row `PageChunk` objects (packing K + V sub-tensors across heads so full frames are
+/// content-identical across growing prefix lengths). Windowed/indexed visits emit whole `Pages`.
 #[allow(dead_code, reason = "used by MLX PageChunk snapshot persistence")]
 pub(crate) fn entry_layout_framed(
     shape: &SnapshotShape,
