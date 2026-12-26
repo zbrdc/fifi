@@ -1617,48 +1617,20 @@ impl<'a> QwenResidentStep<'a> {
     pub(super) fn numerical_terms(
         &self,
     ) -> Option<crate::family::execution_identity::NumericalTerms> {
-        use crate::family::step::snapshot::{SnapshotShape, StepEncoding};
-        use crate::kernels::cuda::{
-            prefill::{gdn_scan_seq, gemm_q},
-            resident::{dense_gemv, gdn_conv},
-        };
-        if self.prefix_identity.weights.is_empty() {
-            return None;
-        }
-        let layout = self.state.layout();
-        let kv_transform = self.state.kv_transform();
-        let step_layout = layout.canonical_step_layout().ok()?;
-        let shape = SnapshotShape::from_layout(&step_layout, 0)
-            .ok()?
-            .with_visit_transforms(vec![kv_transform; layout.kv.layers])
-            .ok()?;
         let attn = &self.res.dims.shape.attn;
-        let rope_digest = crate::family::yarn_policy::YarnPolicy::rope_digest(
-            attn.rotary_dim,
-            attn.theta,
-            attn.head_dim,
+        qwen36_load_numerical_terms(
+            &self.prefix_identity.weights,
+            self.state.layout(),
+            self.state.kv_transform(),
+            (attn.rotary_dim, attn.theta, attn.head_dim),
             self.res.yarn.as_ref(),
-        );
-        let mut switches = vec![
-            format!("kv8_chunked={}", self.kv8_chunked_prefill),
-            format!("weight_layout={:?}", self.layout),
-            format!("sparse={}", self.res.sparse.is_some()),
-            format!("fp_tc={}", dense_gemv::fp_tc_enabled()),
-            format!("sub256={}", gemm_q::sub256_prefill_enabled(self.context)),
-        ];
-        if layout.delta.layers > 0 {
-            switches.extend([
-                format!("gdn_conv={:?}", gdn_conv::prefill_setting()),
-                format!("gdn_cols={:?}", gdn_scan_seq::scan_cols_setting()),
-                format!("gdn_chunk={}", gdn_scan_seq::scan_chunk_setting().is_some()),
-            ]);
-        }
-        Some(shape.numerical_terms(
-            self.prefix_identity.weights.to_string(),
-            super::prefix::qwen36_numeric_path(layout, kv_transform),
-            StepEncoding::Cuda { rope_digest },
-            switches,
-        ))
+            self.context,
+            vec![
+                format!("kv8_chunked={}", self.kv8_chunked_prefill),
+                format!("weight_layout={:?}", self.layout),
+                format!("sparse={}", self.res.sparse.is_some()),
+            ],
+        )
     }
 
     /// Zeroes the session state (see `ResidentState::reset`) and leaves it `Valid`; only a device
@@ -3096,4 +3068,40 @@ impl Drop for QwenResidentStep<'_> {
         // handling here and `drop` must not panic.
         let _synced = self.stream.synchronize();
     }
+}
+
+/// Shared load-time numerical identity for single-card [`QwenResidentStep`] and multi-card
+/// [`super::card_session::CardSession`] loads. Returns `None` when `weights` is empty.
+pub(super) fn qwen36_load_numerical_terms(
+    weights: &str,
+    layout: &StateLayout,
+    kv_transform: KvTransformMeta,
+    attn_rope: (usize, f32, usize),
+    yarn: Option<&crate::family::yarn_policy::YarnPolicy>,
+    ctx: &CudaContext,
+    mut switches: Vec<String>,
+) -> Option<crate::family::execution_identity::NumericalTerms> {
+    use crate::family::execution_identity::{push_cuda_delta_switches, push_cuda_gemm_switches};
+    use crate::family::step::snapshot::{SnapshotShape, StepEncoding};
+    if weights.is_empty() {
+        return None;
+    }
+    let step_layout = layout.canonical_step_layout().ok()?;
+    let shape = SnapshotShape::from_layout(&step_layout, 0)
+        .ok()?
+        .with_visit_transforms(vec![kv_transform; layout.kv.layers])
+        .ok()?;
+    let (rotary_dim, theta, head_dim) = attn_rope;
+    let rope_digest =
+        crate::family::yarn_policy::YarnPolicy::rope_digest(rotary_dim, theta, head_dim, yarn);
+    push_cuda_gemm_switches(&mut switches, ctx);
+    if layout.delta.layers > 0 {
+        push_cuda_delta_switches(&mut switches);
+    }
+    Some(shape.numerical_terms(
+        weights.to_string(),
+        super::prefix::qwen36_numeric_path(layout, kv_transform),
+        StepEncoding::Cuda { rope_digest },
+        switches,
+    ))
 }

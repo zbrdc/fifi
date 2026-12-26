@@ -668,6 +668,28 @@ pub(crate) fn split_kv_load_terms(
     })
 }
 
+/// Appends shared CUDA numerical switches (`fp_tc`, `sub256`, and optional DeltaNet scan flags).
+#[cfg(feature = "native-cuda")]
+pub(crate) fn push_cuda_gemm_switches(
+    switches: &mut Vec<String>,
+    ctx: &crate::kernels::cuda::CudaContext,
+) {
+    use crate::kernels::cuda::{prefill::gemm_q, resident::dense_gemv};
+    switches.push(format!("fp_tc={}", dense_gemv::fp_tc_enabled()));
+    switches.push(format!("sub256={}", gemm_q::sub256_prefill_enabled(ctx)));
+}
+
+/// Appends DeltaNet prefill scan switches when the loaded layout carries DeltaNet layers.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn push_cuda_delta_switches(switches: &mut Vec<String>) {
+    use crate::kernels::cuda::{prefill::gdn_scan_seq, resident::gdn_conv};
+    switches.extend([
+        format!("gdn_conv={:?}", gdn_conv::prefill_setting()),
+        format!("gdn_cols={:?}", gdn_scan_seq::scan_cols_setting()),
+        format!("gdn_chunk={}", gdn_scan_seq::scan_chunk_setting().is_some()),
+    ]);
+}
+
 /// Canonical R2b prepared term for a non-identity [`crate::family::kv_format::KvTransformMeta`].
 /// Returns `None` when [`KvTransformMeta::is_none`] so stock loads emit no extra term.
 #[cfg(any(feature = "server", test))]

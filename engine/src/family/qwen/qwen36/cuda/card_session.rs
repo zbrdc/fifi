@@ -100,6 +100,7 @@ pub(crate) struct CardSession {
     /// behaviour is unchanged; a persisted or cross-step store refuses entries another
     /// load wrote.
     identity: PrefixIdentity,
+    numerical_terms: Option<crate::family::execution_identity::NumericalTerms>,
     /// The chunk resources, built at start when Q36_P2P_CHUNK is set:
     /// the session is the stepper the worker drives, so the chunk
     /// dispatch lives here.
@@ -308,6 +309,34 @@ impl CardSession {
         for (card, state) in states.iter().enumerate() {
             state.bind_resource_ledger(stack.state_ledger(card));
         }
+        let skip_prefill_head =
+            std::env::var_os("Q36_P2P_SKIP_PREFILL_HEAD").is_some_and(|value| value == "1");
+        let compact_greedy =
+            std::env::var_os("Q36_P2P_GREEDY_READBACK").is_some_and(|value| value == "1");
+        let mut extra_switches = vec![
+            format!("cards={cards}"),
+            format!("chunk={}", chunk.is_some()),
+            format!("compact_greedy={compact_greedy}"),
+            format!("skip_prefill_head={skip_prefill_head}"),
+        ];
+        if cards > 1 {
+            let per_card: Vec<bool> = stack
+                .contexts()
+                .iter()
+                .map(crate::kernels::cuda::prefill::gemm_q::sub256_prefill_enabled)
+                .collect();
+            extra_switches.push(format!("sub256_cards={per_card:?}"));
+        }
+        let attn = &dims.shape.attn;
+        let numerical_terms = super::step::qwen36_load_numerical_terms(
+            &identity.weights,
+            states[0].layout(),
+            states[0].kv_transform(),
+            (attn.rotary_dim, attn.theta, attn.head_dim),
+            stack.rotary.policy(),
+            &stack.contexts()[0],
+            extra_switches,
+        );
         Ok(Self {
             stack,
             sequence: CardSequence::new(states),
@@ -326,10 +355,8 @@ impl CardSession {
             context_limit,
             poisoned: false,
             marks: crate::family::mem::fill::FreeMarks::default(),
-            skip_prefill_head: std::env::var_os("Q36_P2P_SKIP_PREFILL_HEAD")
-                .is_some_and(|value| value == "1"),
-            compact_greedy: std::env::var_os("Q36_P2P_GREEDY_READBACK")
-                .is_some_and(|value| value == "1"),
+            skip_prefill_head,
+            compact_greedy,
             #[cfg(test)]
             compact_draws: 0,
             #[cfg(all(test, target_os = "linux"))]
@@ -337,6 +364,7 @@ impl CardSession {
             prefix: PrefixSlot::with_limits(effective_limits),
             prefix_path: CudaPrefillPath::Steps(options.kv_mode),
             identity,
+            numerical_terms,
             chunk,
             prefix_lookup: PrefixReport::default(),
             eos,
@@ -986,6 +1014,10 @@ impl TokenStepper for CardSession {
         Ok(())
     }
 
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        self.numerical_terms.clone()
+    }
+
     fn resource_ledger_arc(
         &self,
     ) -> Option<Arc<crate::family::mem::resource_ledger::ResourceLedger>> {
@@ -995,6 +1027,10 @@ impl TokenStepper for CardSession {
 
 impl ExecutorOps for CardSession {
     type Session = DecodeSession;
+
+    fn numerical_terms(&self) -> Option<crate::family::execution_identity::NumericalTerms> {
+        self.numerical_terms.clone()
+    }
 
     fn check_prompt(&self, prompt_tokens: usize) -> Result<(), EngError> {
         check_prompt(prompt_tokens, self.context_limit)
