@@ -366,34 +366,37 @@ impl Dflash2Cuda {
 
         let mut matrices = HashMap::with_capacity(specs.len());
         for (name, gguf_ty, dtype, quant, rows, cols, chunk_ranges) in specs {
-            let (_, raw) = weights.read_tensor(&name)?;
+            let block_elems = gguf_ty.block_elems() as usize;
+            let block_bytes = gguf_ty.block_bytes() as usize;
+            let full_row_bytes = (cols / block_elems) * block_bytes;
             let mut chunks = Vec::with_capacity(chunk_ranges.len());
-            if chunk_ranges.len() == 1 {
-                let buffer = upload_buffer(cuda, &raw)?;
+            for (col_start, chunk_cols) in chunk_ranges {
+                let byte_off = (col_start / block_elems) * block_bytes;
+                let slice_bytes = (chunk_cols / block_elems) * block_bytes;
+                let total_bytes = rows.checked_mul(slice_bytes).ok_or_else(|| {
+                    EngError::MemoryPlan(format!("CUDA DFlash2 chunk size overflows for {name}"))
+                })?;
+                let buffer = cuda.upload_raw_blocks(
+                    &name,
+                    total_bytes,
+                    slice_bytes,
+                    CHUNK_LIMIT,
+                    &mut |at, dst| {
+                        read_col_chunk_range(
+                            at,
+                            dst,
+                            full_row_bytes,
+                            byte_off,
+                            slice_bytes,
+                            |off, part| weights.read_range(&name, off, part),
+                        )
+                    },
+                )?;
                 chunks.push(MatrixChunk {
-                    col_start: 0,
-                    cols,
+                    col_start,
+                    cols: chunk_cols,
                     weights: buffer,
                 });
-            } else {
-                let block_elems = gguf_ty.block_elems() as usize;
-                let block_bytes = gguf_ty.block_bytes() as usize;
-                let full_row_bytes = (cols / block_elems) * block_bytes;
-                for (col_start, chunk_cols) in chunk_ranges {
-                    let byte_off = (col_start / block_elems) * block_bytes;
-                    let slice_bytes = (chunk_cols / block_elems) * block_bytes;
-                    let mut packed = Vec::with_capacity(rows * slice_bytes);
-                    for r in 0..rows {
-                        let base = r * full_row_bytes + byte_off;
-                        packed.extend_from_slice(&raw[base..base + slice_bytes]);
-                    }
-                    let buffer = upload_buffer(cuda, &packed)?;
-                    chunks.push(MatrixChunk {
-                        col_start,
-                        cols: chunk_cols,
-                        weights: buffer,
-                    });
-                }
             }
             matrices.insert(
                 name,
@@ -1271,6 +1274,43 @@ impl Dflash2Cuda {
     }
 }
 
+fn read_col_chunk_range(
+    at: usize,
+    dst: &mut [u8],
+    full_row_bytes: usize,
+    byte_off: usize,
+    slice_bytes: usize,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> Result<(), EngError>,
+) -> Result<(), EngError> {
+    if slice_bytes == 0
+        || byte_off
+            .checked_add(slice_bytes)
+            .is_none_or(|end| end > full_row_bytes)
+    {
+        return Err(bad("CUDA DFlash2 column slice exceeds row bounds"));
+    }
+    if byte_off == 0 && slice_bytes == full_row_bytes {
+        return read_at(at as u64, dst);
+    }
+    let mut out = 0usize;
+    while out < dst.len() {
+        let pos = at
+            .checked_add(out)
+            .ok_or_else(|| bad("CUDA DFlash2 column chunk offset overflow"))?;
+        let row = pos / slice_bytes;
+        let col_off = pos % slice_bytes;
+        let take = (dst.len() - out).min(slice_bytes - col_off);
+        let src_off = row
+            .checked_mul(full_row_bytes)
+            .and_then(|base| base.checked_add(byte_off))
+            .and_then(|base| base.checked_add(col_off))
+            .ok_or_else(|| bad("CUDA DFlash2 column source offset overflow"))?;
+        read_at(src_off as u64, &mut dst[out..out + take])?;
+        out += take;
+    }
+    Ok(())
+}
+
 fn upload_buffer(cuda: &CudaContext, raw: &[u8]) -> Result<DeviceBuffer, EngError> {
     let buffer = cuda.allocate(raw.len())?;
     for (idx, chunk) in raw.chunks(CHUNK_LIMIT).enumerate() {
@@ -1342,4 +1382,44 @@ fn small_tensor_names(block_count: usize) -> Vec<String> {
         }
     }
     names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_col_chunk_range;
+    use crate::EngError;
+
+    #[test]
+    fn read_col_chunk_range_streams_single_and_sliced_rows() {
+        let matrix: Vec<u8> = (0u8..48).collect();
+        let mut calls = Vec::new();
+        let mut full = vec![0u8; 16];
+        read_col_chunk_range(16, &mut full, 8, 0, 8, |off, dst| {
+            calls.push((off, dst.len()));
+            dst.copy_from_slice(&matrix[off as usize..off as usize + dst.len()]);
+            Ok(())
+        })
+        .expect("single-chunk contiguous read");
+        assert_eq!(calls, vec![(16, 16)]);
+        assert_eq!(full, &matrix[16..32]);
+
+        // Slice columns [2..5) of a 6-row, 8-byte-wide matrix across an unaligned read window.
+        calls.clear();
+        let mut sliced = vec![0u8; 7];
+        read_col_chunk_range(4, &mut sliced, 8, 2, 3, |off, dst| {
+            calls.push((off, dst.len()));
+            dst.copy_from_slice(&matrix[off as usize..off as usize + dst.len()]);
+            Ok(())
+        })
+        .expect("sliced row read");
+        assert_eq!(calls, vec![(11, 2), (18, 3), (26, 2)]);
+        assert_eq!(sliced, vec![11, 12, 18, 19, 20, 26, 27]);
+
+        assert!(read_col_chunk_range(0, &mut sliced, 8, 0, 0, |_, _| Ok(())).is_err());
+        assert!(read_col_chunk_range(0, &mut sliced, 8, 6, 3, |_, _| Ok(())).is_err());
+        let err = read_col_chunk_range(0, &mut sliced, 8, 2, 3, |_, _| {
+            Err(EngError::Checkpoint("injected read failure".into()))
+        });
+        assert!(matches!(err, Err(EngError::Checkpoint(msg)) if msg == "injected read failure"));
+    }
 }
