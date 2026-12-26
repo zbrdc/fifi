@@ -75,6 +75,12 @@ unsafe extern "C" {
         out_stage: *mut c_int,
     ) -> c_int;
     #[cfg(all(test, feature = "cuda-arms-qualification"))]
+    fn inference_cuda_matvec_dq_stream_launch(
+        args: *const MatvecDqArgsRepr,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+    ) -> c_int;
+    #[cfg(all(test, feature = "cuda-arms-qualification"))]
     fn inference_cuda_matvec_dq_cols_pair_launch(
         args: *const MatvecDqColsArgsRepr,
         stream: *mut c_void,
@@ -270,6 +276,20 @@ fn check_matvec_dq(call: &MatvecDqRaw<'_>) -> Result<(), DeviceFailure> {
     Ok(())
 }
 
+#[cfg(all(test, feature = "cuda-arms-qualification"))]
+fn stream_requested() -> bool {
+    static REQUEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REQUEST.get_or_init(|| {
+        let enabled = match std::env::var("FIFI_TEST_DQ_L2_STREAM").as_deref() {
+            Ok("0") | Err(std::env::VarError::NotPresent) => false,
+            Ok("1") => true,
+            _ => panic!("FIFI_TEST_DQ_L2_STREAM must be 0 or 1"),
+        };
+        eprintln!("DQ L2 stream: requested={enabled}");
+        enabled
+    })
+}
+
 pub(in crate::kernels::cuda) fn matvec_dq_launch(
     stream: &RawStream,
     call: &MatvecDqRaw<'_>,
@@ -290,7 +310,15 @@ pub(in crate::kernels::cuda) fn matvec_dq_launch(
         rows: c_int::try_from(call.rows).map_err(|_| invalid_argument())?,
         ty: call.ty.ggml(),
     };
-    let status = unsafe { matvec_dq_launch_raw(&args, stream.0.as_ptr(), &mut stage) };
+    let launch = matvec_dq_launch_raw;
+    #[cfg(all(test, feature = "cuda-arms-qualification"))]
+    let launch = if call.ty == QuantType::Q4K && stream_requested() {
+        inference_cuda_matvec_dq_stream_launch
+    } else {
+        launch
+    };
+    // SAFETY: both entries have the same validated spans and stream contract above.
+    let status = unsafe { launch(&args, stream.0.as_ptr(), &mut stage) };
     checked(status, stage)
 }
 

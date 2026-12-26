@@ -653,8 +653,8 @@ bool apart(const void *a, size_t a_bytes, const void *b, size_t b_bytes) {
 
 }  // namespace
 
-extern "C" int inference_cuda_matvec_dq_launch(const inference_cuda_matvec_dq_args *args,
-                                                void *stream, int *out_stage) {
+template <bool StreamWeights>
+static int launch_one(const inference_cuda_matvec_dq_args *args, void *stream, int *out_stage) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         if (args == NULL || stream == NULL) {
@@ -690,6 +690,46 @@ extern "C" int inference_cuda_matvec_dq_launch(const inference_cuda_matvec_dq_ar
         if (q4k) {
             const unsigned int grid =
                 (unsigned int)(((size_t)rows + 2 * kWarps - 1) / (2 * kWarps));
+#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
+            if constexpr (StreamWeights) {
+                int dev = 0, cache = 0, limit = 0;
+                Failure f;
+                f.record(cudaGetDevice(&dev), INFERENCE_CUDA_STAGE_LAUNCH);
+                if (f.ok()) f.record(cudaDeviceGetAttribute(&cache, cudaDevAttrL2CacheSize, dev),
+                                     INFERENCE_CUDA_STAGE_LAUNCH);
+                if (f.ok()) f.record(cudaDeviceGetAttribute(&limit, cudaDevAttrMaxAccessPolicyWindowSize, dev),
+                                     INFERENCE_CUDA_STAGE_LAUNCH);
+                if (!f.ok()) {
+                    report_stage(out_stage, f.stage);
+                    return (int)f.err;
+                }
+                // Only a full, single-pass matrix larger than this device's L2. A launch
+                // attribute follows capture without modifying the stream or reserving cache.
+                if (cache > 0 && limit > 0 && w_bytes > (size_t)cache && w_bytes <= (size_t)limit) {
+                    cudaLaunchAttribute hint{};
+                    hint.id = cudaLaunchAttributeAccessPolicyWindow;
+                    hint.val.accessPolicyWindow = {const_cast<unsigned char *>(w), w_bytes, 1.f,
+                                                   cudaAccessPropertyStreaming, cudaAccessPropertyNormal};
+                    cudaLaunchConfig_t config{};
+                    config.gridDim = dim3(grid);
+                    config.blockDim = dim3(kWarps * 32);
+                    config.stream = cu_stream;
+                    config.attrs = &hint;
+                    config.numAttrs = 1;
+                    auto kernel = evict_first ? matvec_dq_q4k_kernel<true> : matvec_dq_q4k_kernel<false>;
+                    f.record(cudaLaunchKernelEx(&config, kernel, w, x, args->y, rows, (int)blocks),
+                             INFERENCE_CUDA_STAGE_LAUNCH);
+                    f.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
+                    report_stage(out_stage, f.stage);
+                    static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+                    if (f.ok() && !reported.test_and_set(std::memory_order_relaxed)) {
+                        std::fprintf(stderr, "DQ L2 stream: submitted device=%d bytes=%zu l2=%d\n",
+                                     dev, w_bytes, cache);
+                    }
+                    return (int)f.err;
+                }
+            }
+#endif
             if (evict_first) {
                 matvec_dq_q4k_kernel<true><<<grid, kWarps * 32, 0, cu_stream>>>(w, x, args->y, rows,
                                                                                 (int)blocks);
@@ -739,6 +779,18 @@ extern "C" int inference_cuda_matvec_dq_launch(const inference_cuda_matvec_dq_ar
         return INFERENCE_CUDA_NATIVE_EXCEPTION;
     }
 }
+
+extern "C" int inference_cuda_matvec_dq_launch(const inference_cuda_matvec_dq_args *args,
+                                                void *stream, int *out_stage) {
+    return launch_one<false>(args, stream, out_stage);
+}
+
+#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
+extern "C" int inference_cuda_matvec_dq_stream_launch(const inference_cuda_matvec_dq_args *args,
+                                                       void *stream, int *out_stage) {
+    return launch_one<true>(args, stream, out_stage);
+}
+#endif
 
 template <bool Pair>
 static int launch_cols(const inference_cuda_matvec_dq_cols_args *args, void *stream, int *out_stage) {

@@ -337,6 +337,63 @@ fn matvec_dq_native_refuses_a_weight_the_kernel_does_not_serve() {
     assert!(y.iter().all(|&v| v == 0.0), "a launch wrote y: {y:?}");
 }
 
+/// The one-column adapter always uses the ordinary launch, even in the streaming arm.
+#[cfg(feature = "cuda-arms-qualification")]
+#[test]
+fn dq_stream_window_preserves_eager_and_graph_rows() {
+    if !testkit::device_present("dq_stream_window_preserves_eager_and_graph_rows") {
+        return;
+    }
+    let ctx = CudaContext::new().unwrap();
+    let stream = ctx.stream().unwrap();
+    for (k, rows) in [(2048, 37), (4096, 12289)] {
+        let rig = rig(&ctx, QuantType::Q4K, k, rows, 0xD4_1100);
+        let bytes = rows * F32;
+        // Poison each row with NaN: both launches could miss the same odd tail.
+        let guard = vec![0xff; bytes + 8];
+        let out = ctx.upload(&guard).unwrap();
+        let w = rig.w.range(0, rig.w_bytes.len()).unwrap();
+        let x = rig.x_dev.range(0, k * F32).unwrap();
+        let y = out.range(4, bytes).unwrap();
+        ctx.matvec_dq_cols(
+            &stream,
+            MatvecDqColsCall {
+                ty: rig.ty,
+                w,
+                x,
+                y,
+                k,
+                rows,
+                ncols: 1,
+                y_ld: rows,
+            },
+        )
+        .unwrap();
+        stream.synchronize().unwrap();
+        let expected = testkit::read_bytes(&ctx, &out, guard.len());
+        for (row, got) in testkit::floats(&expected[4..4 + bytes]).iter().enumerate() {
+            assert!(got.is_finite(), "k={k} row {row} missing or non-finite");
+        }
+        assert_eq!(&expected[..4], &guard[..4]);
+        assert_eq!(&expected[4 + bytes..], &guard[4 + bytes..]);
+        let run = || ctx.matvec_dq(&stream, call(&rig, w, x, y));
+        out.write_at(&stream, 0, &guard).unwrap();
+        run().unwrap();
+        stream.synchronize().unwrap();
+        assert!(testkit::read_bytes(&ctx, &out, guard.len()) == expected);
+
+        let plan = crate::kernels::cuda::CapturePlan {
+            pins: &[&rig.w, &rig.x_dev, &out],
+            holds: Vec::new(),
+        };
+        let (graph, ()) = ctx.capture(&stream, plan, run).unwrap();
+        out.write_at(&stream, 0, &guard).unwrap();
+        graph.launch(&stream).unwrap();
+        stream.synchronize().unwrap();
+        assert!(testkit::read_bytes(&ctx, &out, guard.len()) == expected);
+    }
+}
+
 /// Multi-column `matvec_dq_cols` matches single-column `matvec_dq` bit-for-bit across all four
 /// served quant types and `ncols = 1..=8`, preserving strided `y_ld` gap sentinels.
 #[test]

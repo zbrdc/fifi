@@ -34,6 +34,12 @@ typedef struct inference_cuda_matvec_dq_args {
 int inference_cuda_matvec_dq_launch(const inference_cuda_matvec_dq_args *args,
                                     void *stream, int *out_stage);
 
+#ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
+/* Same validation and kernel; request a launch-local streaming window for eligible Q4_K. */
+int inference_cuda_matvec_dq_stream_launch(const inference_cuda_matvec_dq_args *args,
+                                           void *stream, int *out_stage);
+#endif
+
 typedef struct inference_cuda_matvec_dq_cols_args {
     const void *w; /* native blocks [rows][k / 256], 16-byte aligned */
     const void *x; /* f32 in [ncols][k], 16-byte aligned */
