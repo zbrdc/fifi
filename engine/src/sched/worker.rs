@@ -1306,67 +1306,12 @@ fn work_loaded<E: ExecutorOps>(
     shared
         .no_prefix_store
         .store(limits.roots == 0 && limits.entries == 0, Ordering::SeqCst);
-    shared
-        .enforces_constraints
-        .store(executor.enforces_output_constraints(), Ordering::SeqCst);
-    shared.constraints_published.store(true, Ordering::SeqCst);
-    shared
-        .supports_score
-        .store(executor.supports_score(), Ordering::SeqCst);
-    *lock(&shared.degradation) = executor.residency_degradation();
-    if let Some(plan) = executor.mlx_execution_plan() {
-        let _ = shared.mlx_execution.set(LoadedMlxExecution {
-            plan: plan.clone(),
-            worker_piece_rows: prefill_chunk,
-        });
-    }
-    if let Some(placement) = executor.expert_placement() {
-        let _ = shared.expert_placement.set(*placement);
-    }
-    if let Some(slot) = executor.accounting_slot() {
-        // The parent issued this worker's commitment; carry its identity so a report can bind.
-        // A worker with no parent grant reports none, and the parent then keeps its commitment.
-        if let Some(ledger) = executor.resource_ledger_arc()
-            && let Some((id, version)) = ledger.claim_grant_commitment()
-        {
-            slot.set_reservation(&id, version);
-        }
-        shared.install_accounting_slot(slot);
-    }
-    if let Some(dtype) = executor.kv_dtype_label() {
-        let _ = shared.kv_dtype.set(dtype);
-    }
-    let _ = shared.kv_transform.set(executor.kv_transform());
-    if let Some(rows) = stages.pending_effective.into_inner() {
-        let _ = shared.effective.set(rows);
-    }
-    shared.update_dormant(executor.dormant_report());
-    shared.update_moe_heat(executor.moe_heat_report());
-    shared.update_moe_evict(executor.moe_evict_report());
-    if let Some(tel) = executor.session_park_telemetry_arc() {
-        let _ = shared.session_park.set(tel);
-    }
-    let disk_budget = executor.shared_disk_budget();
-    let resolved_ledger = executor.resource_ledger_arc().or_else(|| {
-        (crate::family::mem::resource_ledger::resource_audit_enabled()
-            || shared.session_park.get().is_some()
-            || disk_budget.is_some())
-        .then(|| {
-            Arc::new(
-                crate::family::mem::resource_ledger::ResourceLedger::from_current_host(0, 0, 0),
-            )
-        })
-    });
-    if let Some(ledger) = resolved_ledger {
-        if let Some(budget) = disk_budget {
-            budget.attach_resource_ledger(&ledger);
-        }
-        if let Some(tel) = shared.session_park.get() {
-            tel.attach_resource_ledger(Arc::clone(&ledger));
-        }
-        let _ = ledger.maybe_emit_audit_receipt("worker", "engine_ready");
-        let _ = shared.resource_ledger.set(ledger);
-    }
+    publish_loaded_metadata(
+        shared,
+        &mut executor,
+        stages.pending_effective.into_inner(),
+        prefill_chunk,
+    );
     let max_seqs = executor.max_seqs();
     shared.slo.set_max_seqs(max_seqs);
     shared.sync_session_capacity(executor.session_capacity_bounds());
@@ -1400,27 +1345,10 @@ fn work_loaded<E: ExecutorOps>(
             let _ = shared.slo.apply_pending_config(&[]);
             sync_prefix_catalog(shared, &executor);
         }
-        // An executor with background work (a disk write-behind) wakes between jobs to advance
-        // it; one without blocks on the queue as before.
-        let message = if executor.background_pending() {
-            match jobs.recv_timeout(BACKGROUND_POLL) {
-                Ok(message) => message,
-                Err(RecvTimeoutError::Timeout) => {
-                    executor.background_step();
-                    shared.update_moe_heat(executor.moe_heat_report());
-                    shared.update_moe_evict(executor.moe_evict_report());
-                    if !executor.background_pending() {
-                        sync_prefix_catalog(shared, &executor);
-                    }
-                    continue;
-                }
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        } else {
-            match jobs.recv() {
-                Ok(message) => message,
-                Err(_) => break,
-            }
+        let message = match next_worker_message(jobs, &mut executor, shared) {
+            WorkerWait::Message(message) => message,
+            WorkerWait::Timeout => continue,
+            WorkerWait::Disconnected => break,
         };
         let (job, ticket, mut reserve) = match message {
             Message::Job(job, ticket, reserve) => (job, ticket, reserve),
@@ -1527,6 +1455,110 @@ fn work_loaded<E: ExecutorOps>(
         shared.set_state(EngineState::Stopped);
     }
     drain(jobs, cancel_unstarted);
+}
+
+fn publish_loaded_metadata<E: ExecutorOps>(
+    shared: &Shared,
+    executor: &mut E,
+    pending_effective: Option<Vec<crate::capability::effective::EffectiveSetting>>,
+    prefill_chunk: usize,
+) {
+    shared
+        .enforces_constraints
+        .store(executor.enforces_output_constraints(), Ordering::SeqCst);
+    shared.constraints_published.store(true, Ordering::SeqCst);
+    shared
+        .supports_score
+        .store(executor.supports_score(), Ordering::SeqCst);
+    *lock(&shared.degradation) = executor.residency_degradation();
+    if let Some(plan) = executor.mlx_execution_plan() {
+        let _ = shared.mlx_execution.set(LoadedMlxExecution {
+            plan: plan.clone(),
+            worker_piece_rows: prefill_chunk,
+        });
+    }
+    if let Some(placement) = executor.expert_placement() {
+        let _ = shared.expert_placement.set(*placement);
+    }
+    if let Some(slot) = executor.accounting_slot() {
+        // The parent issued this worker's commitment; carry its identity so a report can bind.
+        // A worker with no parent grant reports none, and the parent then keeps its commitment.
+        if let Some(ledger) = executor.resource_ledger_arc()
+            && let Some((id, version)) = ledger.claim_grant_commitment()
+        {
+            slot.set_reservation(&id, version);
+        }
+        shared.install_accounting_slot(slot);
+    }
+    if let Some(dtype) = executor.kv_dtype_label() {
+        let _ = shared.kv_dtype.set(dtype);
+    }
+    let _ = shared.kv_transform.set(executor.kv_transform());
+    if let Some(rows) = pending_effective {
+        let _ = shared.effective.set(rows);
+    }
+    shared.update_dormant(executor.dormant_report());
+    shared.update_moe_heat(executor.moe_heat_report());
+    shared.update_moe_evict(executor.moe_evict_report());
+    if let Some(tel) = executor.session_park_telemetry_arc() {
+        let _ = shared.session_park.set(tel);
+    }
+    let disk_budget = executor.shared_disk_budget();
+    let resolved_ledger = executor.resource_ledger_arc().or_else(|| {
+        (crate::family::mem::resource_ledger::resource_audit_enabled()
+            || shared.session_park.get().is_some()
+            || disk_budget.is_some())
+        .then(|| {
+            Arc::new(
+                crate::family::mem::resource_ledger::ResourceLedger::from_current_host(0, 0, 0),
+            )
+        })
+    });
+    if let Some(ledger) = resolved_ledger {
+        if let Some(budget) = disk_budget {
+            budget.attach_resource_ledger(&ledger);
+        }
+        if let Some(tel) = shared.session_park.get() {
+            tel.attach_resource_ledger(Arc::clone(&ledger));
+        }
+        let _ = ledger.maybe_emit_audit_receipt("worker", "engine_ready");
+        let _ = shared.resource_ledger.set(ledger);
+    }
+}
+
+enum WorkerWait {
+    Message(Message),
+    Timeout,
+    Disconnected,
+}
+
+// An executor with background work (a disk write-behind) wakes between jobs to advance it;
+// one without blocks on the queue as before. Returning on timeout keeps the outer loop's
+// pending SLO checks and transition back to blocking `recv` intact.
+fn next_worker_message<E: ExecutorOps>(
+    jobs: &Receiver<Message>,
+    executor: &mut E,
+    shared: &Shared,
+) -> WorkerWait {
+    if !executor.background_pending() {
+        return match jobs.recv() {
+            Ok(message) => WorkerWait::Message(message),
+            Err(_) => WorkerWait::Disconnected,
+        };
+    }
+    match jobs.recv_timeout(BACKGROUND_POLL) {
+        Ok(message) => WorkerWait::Message(message),
+        Err(RecvTimeoutError::Timeout) => {
+            executor.background_step();
+            shared.update_moe_heat(executor.moe_heat_report());
+            shared.update_moe_evict(executor.moe_evict_report());
+            if !executor.background_pending() {
+                sync_prefix_catalog(shared, executor);
+            }
+            WorkerWait::Timeout
+        }
+        Err(RecvTimeoutError::Disconnected) => WorkerWait::Disconnected,
+    }
 }
 
 /// Ends the executor's background work (a disk flush) at a stop, for an engine that did not fail
