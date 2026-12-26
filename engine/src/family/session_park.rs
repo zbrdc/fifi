@@ -24843,5 +24843,4 @@ mod tests {
         assert_eq!(after_unwind.in_flight_nvme_read, 0);
         crate::kernels::cuda::record_device_test_passed(test_name);
     }
-    }
 }
