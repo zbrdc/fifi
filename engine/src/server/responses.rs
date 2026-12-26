@@ -641,98 +641,123 @@ fn parse_one_tool(
         .ok_or_else(|| bad(format!("{at_item} must be an object")))?;
     let kind = required_string(object, "type", &at)?;
     match kind.as_str() {
-        "function" => {
-            // Support both Responses flat function shape and nested Chat Completions shape.
-            let (fn_obj, fn_at) = match object.get("function") {
-                Some(Value::Object(nested)) => (nested, format!("{at}function.")),
-                Some(_) => return Err(bad(format!("{at}function must be an object"))),
-                None => (object, at.clone()),
-            };
-            let raw_name = required_string(fn_obj, "name", &fn_at)?;
-            let name = match namespace {
-                Some(ns) => format!("{ns}.{raw_name}"),
-                None => raw_name,
-            };
-            let description = nullable_string(fn_obj, "description", &fn_at)?;
-            let parameters = match fn_obj.get("parameters") {
-                None | Some(Value::Null) => None,
-                Some(Value::Object(_)) => fn_obj.get("parameters").cloned(),
-                Some(_) => return Err(bad(format!("{fn_at}parameters must be an object"))),
-            };
-            let strict = match fn_obj.get("strict") {
-                None | Some(Value::Null) => None,
-                Some(Value::Bool(b)) => Some(*b),
-                Some(_) => return Err(bad(format!("{fn_at}strict must be a boolean"))),
-            };
-            out.push(build_function_tool_spec(
-                name,
-                description,
-                parameters,
-                strict,
-            ));
-        }
-        "custom" => {
-            let raw_name = required_string(object, "name", &at)?;
-            let name = match namespace {
-                Some(ns) => format!("{ns}.{raw_name}"),
-                None => raw_name,
-            };
-            let description = nullable_string(object, "description", &at)?;
-            if let Some(format_val) = object.get("format")
-                && !format_val.is_null()
-                && !format_val.is_object()
-            {
-                return Err(bad(format!("{at}format must be an object")));
-            }
-            let parameters = match object.get("parameters") {
-                None | Some(Value::Null) => Some(json!({
-                    "type": "object",
-                    "properties": {
-                        "input": { "type": "string" }
-                    },
-                    "required": ["input"]
-                })),
-                Some(Value::Object(_)) => object.get("parameters").cloned(),
-                Some(_) => return Err(bad(format!("{at}parameters must be an object"))),
-            };
-            out.push(build_function_tool_spec(
-                name,
-                description,
-                parameters,
-                None,
-            ));
-        }
-        "namespace" => {
-            if namespace.is_some() {
-                return Err(bad(format!(
-                    "{at}type nested namespace tools are not supported"
-                )));
-            }
-            let ns_name = required_string(object, "name", &at)?;
-            if ns_name.is_empty() {
-                return Err(bad(format!("{at}name must not be empty")));
-            }
-            let nested = object
-                .get("tools")
-                .and_then(Value::as_array)
-                .ok_or_else(|| bad(format!("{at}tools must be an array")))?;
-            if nested.is_empty() {
-                return Err(bad(format!("{at}tools must not be empty")));
-            }
-            for (child_idx, child) in nested.iter().enumerate() {
-                parse_one_tool(
-                    child,
-                    &format!("{at}tools[{child_idx}]"),
-                    Some(&ns_name),
-                    out,
-                )?;
-            }
-        }
+        "function" => out.push(parse_function_tool(object, &at, namespace)?),
+        "custom" => out.push(parse_custom_tool(object, &at, namespace)?),
+        "namespace" => parse_namespace_tools(object, &at, namespace, out)?,
         other => {
             return Err(bad(format!(
                 "{at}type must be function, custom, or namespace, not {other}"
             )));
         }
+    }
+    Ok(())
+}
+
+fn qualify_tool_name(raw_name: String, namespace: Option<&str>) -> String {
+    match namespace {
+        Some(ns) => format!("{ns}.{raw_name}"),
+        None => raw_name,
+    }
+}
+
+fn optional_object_field(
+    object: &Map<String, Value>,
+    field: &str,
+    at: &str,
+) -> Result<Option<Value>, ServerError> {
+    match object.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(_)) => Ok(object.get(field).cloned()),
+        Some(_) => Err(bad(format!("{at}{field} must be an object"))),
+    }
+}
+
+fn parse_function_tool(
+    object: &Map<String, Value>,
+    at: &str,
+    namespace: Option<&str>,
+) -> Result<ToolSpec, ServerError> {
+    // Support both Responses flat function shape and nested Chat Completions shape.
+    let (fn_obj, fn_at) = match object.get("function") {
+        Some(Value::Object(nested)) => (nested, format!("{at}function.")),
+        Some(_) => return Err(bad(format!("{at}function must be an object"))),
+        None => (object, at.to_string()),
+    };
+    let name = qualify_tool_name(required_string(fn_obj, "name", &fn_at)?, namespace);
+    let description = nullable_string(fn_obj, "description", &fn_at)?;
+    let parameters = optional_object_field(fn_obj, "parameters", &fn_at)?;
+    let strict = match fn_obj.get("strict") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(bad(format!("{fn_at}strict must be a boolean"))),
+    };
+    Ok(build_function_tool_spec(
+        name,
+        description,
+        parameters,
+        strict,
+    ))
+}
+
+fn parse_custom_tool(
+    object: &Map<String, Value>,
+    at: &str,
+    namespace: Option<&str>,
+) -> Result<ToolSpec, ServerError> {
+    let name = qualify_tool_name(required_string(object, "name", at)?, namespace);
+    let description = nullable_string(object, "description", at)?;
+    if let Some(format_val) = object.get("format")
+        && !format_val.is_null()
+        && !format_val.is_object()
+    {
+        return Err(bad(format!("{at}format must be an object")));
+    }
+    let parameters = optional_object_field(object, "parameters", at)?.or_else(|| {
+        Some(json!({
+            "type": "object",
+            "properties": {
+                "input": { "type": "string" }
+            },
+            "required": ["input"]
+        }))
+    });
+    Ok(build_function_tool_spec(
+        name,
+        description,
+        parameters,
+        None,
+    ))
+}
+
+fn parse_namespace_tools(
+    object: &Map<String, Value>,
+    at: &str,
+    namespace: Option<&str>,
+    out: &mut Vec<ToolSpec>,
+) -> Result<(), ServerError> {
+    if namespace.is_some() {
+        return Err(bad(format!(
+            "{at}type nested namespace tools are not supported"
+        )));
+    }
+    let ns_name = required_string(object, "name", at)?;
+    if ns_name.is_empty() {
+        return Err(bad(format!("{at}name must not be empty")));
+    }
+    let nested = object
+        .get("tools")
+        .and_then(Value::as_array)
+        .ok_or_else(|| bad(format!("{at}tools must be an array")))?;
+    if nested.is_empty() {
+        return Err(bad(format!("{at}tools must not be empty")));
+    }
+    for (child_idx, child) in nested.iter().enumerate() {
+        parse_one_tool(
+            child,
+            &format!("{at}tools[{child_idx}]"),
+            Some(&ns_name),
+            out,
+        )?;
     }
     Ok(())
 }
