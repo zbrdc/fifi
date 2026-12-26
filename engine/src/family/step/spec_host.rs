@@ -205,7 +205,7 @@ impl VerifySpecState {
     }
 
     /// Fences `stream` behind any cross-stream drafter copy currently reading `taps_dev`.
-    /// When `sync_for_realloc` is true, also drains `stream` before `taps_dev` is dropped.
+    /// Set `sync_for_realloc` to also drain `stream` before dropping `taps_dev`.
     pub(crate) fn wait_taps_consumed(
         &self,
         stream: &DeviceStream,

@@ -110,7 +110,7 @@ pub(crate) struct DeviceTaps<'a> {
     pub(crate) start_pos: usize,
     /// Row stride (`m`) between consecutive tap slabs in `buf`.
     pub(crate) window_rows: usize,
-    /// Accepted committed rows valid starting at `start_pos` (`<= window_rows`).
+    /// Number of accepted committed rows from `start_pos` (`<= window_rows`).
     pub(crate) valid_rows: usize,
     pub(crate) visits: &'a [usize],
     pub(crate) per_tap_width: usize,

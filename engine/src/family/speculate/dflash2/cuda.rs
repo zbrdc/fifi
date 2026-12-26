@@ -172,9 +172,9 @@ pub(crate) struct DraftProjection {
     pub(crate) selector_proj: Rows,
 }
 
-/// Whether `dt` covers the drafter's tap layout: the same tap visits (allowing one constant
-/// resolved-visit offset), the target hidden width, a non-empty valid window, and a buffer
-/// large enough for every tap slab.
+/// Reports whether `dt` matches the drafter's tap layout.
+/// Requires matching tap visits (with at most one constant offset), target width,
+/// a non-empty valid window, and enough buffer bytes for each tap slab.
 fn device_taps_usable(dt: &DeviceTaps<'_>, config: &Dflash2Config) -> bool {
     let visits_match = dt.visits.len() == config.target_visits.len() && {
         let mut offset: Option<usize> = None;
@@ -206,8 +206,8 @@ fn device_taps_usable(dt: &DeviceTaps<'_>, config: &Dflash2Config) -> bool {
             .is_some_and(|need| dt.buf.bytes() >= need)
 }
 
-/// Clamps a tile starting at `tile_start` (at most `tile_n` rows) so it lies entirely on one
-/// side of the device tap window, and reports whether it reads from `dt`.
+/// Bounds a tile from `tile_start` (at most `tile_n` rows) to one side of the device tap
+/// window. Returns the row count and whether `dt` supplies the tile.
 fn device_tap_span(dt: Option<&DeviceTaps<'_>>, tile_start: usize, tile_n: usize) -> (usize, bool) {
     let Some(dt) = dt else {
         return (tile_n, false);
