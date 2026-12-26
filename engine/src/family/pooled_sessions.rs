@@ -949,6 +949,17 @@ fn pooled_cell_pool_total(
 /// The reason text for a save that returned without an anchor.
 const NO_ANCHOR_REASON: &str = "the host tier wrote no anchor";
 
+struct RestoreQuery<'a> {
+    prompt: &'a [u32],
+    limit: usize,
+    limit_ceiling: usize,
+    credit_id: u64,
+    park_store_armed: bool,
+    legacy_len: usize,
+    sem_len: usize,
+    best_anchor: Option<&'a crate::family::session_park::AnchorSlotMeta>,
+}
+
 /// Why a KV copy that admission pressure wanted to demote stayed on the device.
 #[derive(Clone, Copy)]
 enum PressureRefusal {
@@ -4847,6 +4858,273 @@ impl<E: PartHost> PooledSessions<E> {
         Ok(())
     }
 
+    fn restore_prefix_match_candidates(
+        &self,
+        prompt: &[u32],
+        limit: usize,
+        park_store_armed: bool,
+    ) -> (usize, Option<crate::family::session_park::AnchorSlotMeta>) {
+        if limit == 0 {
+            return (0, None);
+        }
+        let legacy_len = self
+            .step
+            .prefix_store_match_len(prompt)
+            .max(self.step.disk_match_len(prompt))
+            .min(limit);
+        let best_anchor = park_store_armed
+            .then(|| self.park_telemetry.best_anchor_meta(prompt, limit))
+            .flatten();
+        (legacy_len, best_anchor)
+    }
+
+    fn find_warm_exact_match(&self, prompt: &[u32], limit: usize) -> Option<(usize, usize)> {
+        self.warm_idle
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                if e.tenant_scope != self.current_tenant_scope {
+                    return None;
+                }
+                let h = e.exact_history.as_deref()?;
+                (h.len() <= limit && prompt.starts_with(h)).then_some((i, h.len()))
+            })
+            .max_by_key(|&(_, len)| len)
+    }
+
+    fn find_warm_semantic_match(
+        &self,
+        anchor: &crate::family::session_park::AnchorSlotMeta,
+    ) -> Option<usize> {
+        let blk_prefix_len = anchor.full_blocks * BLOCK_TOKENS;
+        self.warm_idle
+            .iter()
+            .position(|e| {
+                e.tenant_scope == self.current_tenant_scope
+                    && Some(e.part_id) == anchor.vram_owner_slot
+            })
+            .or_else(|| {
+                (blk_prefix_len > 0).then(|| {
+                    self.warm_idle.iter().position(|e| {
+                        e.tenant_scope == self.current_tenant_scope
+                            && E::part_fed(&e.part) >= blk_prefix_len
+                            && e.valid_prefix.len() >= blk_prefix_len
+                            && e.valid_prefix[..blk_prefix_len] == anchor.key[..blk_prefix_len]
+                    })
+                })?
+            })
+    }
+
+    fn adopt_warm_target(
+        adopt_target: Option<usize>,
+        match_len: usize,
+        limit_ceiling: usize,
+    ) -> Option<usize> {
+        let need = match_len
+            .saturating_add(1)
+            .max(INITIAL_CELLS)
+            .min(limit_ceiling);
+        adopt_target.map_or(Some(need), |t| Some(t.max(need)))
+    }
+
+    fn adopt_warm_exact(
+        &mut self,
+        st: &mut PooledSession<E::Part>,
+        exact_idx: usize,
+        exact_len: usize,
+        adopt_target: Option<usize>,
+        limit_ceiling: usize,
+    ) -> Result<usize> {
+        let entry = self.warm_idle.remove(exact_idx);
+        let hist = entry.exact_history.clone().expect("checked");
+        let target = Self::adopt_warm_target(adopt_target, exact_len, limit_ceiling);
+        self.adopt_warm_entry(st, entry, target)?;
+        self.activate(&st.slot)?;
+        st.core.apply_restored_prefix(&hist);
+        let cid = st.slot.inner.borrow().credit_id;
+        self.advance_progressive_populated(cid, hist.len())?;
+        self.park_telemetry
+            .record_warm_device_hit(AnchorKind::PostDecode);
+        self.last_restore_semantic = true;
+        Ok(hist.len())
+    }
+
+    fn adopt_warm_semantic(
+        &mut self,
+        st: &mut PooledSession<E::Part>,
+        widx: usize,
+        anchor: &crate::family::session_park::AnchorSlotMeta,
+        adopt_target: Option<usize>,
+        query: &RestoreQuery<'_>,
+    ) -> Result<usize> {
+        let entry = self.warm_idle.remove(widx);
+        let entry_part_id = entry.part_id;
+        let entry_valid_prefix = Arc::clone(&entry.valid_prefix);
+        let target = Self::adopt_warm_target(adopt_target, query.sem_len, query.limit_ceiling);
+        self.adopt_warm_entry(st, entry, target)?;
+        self.activate(&st.slot)?;
+        let cid = st.slot.inner.borrow().credit_id;
+        self.materialize_resident_part(entry_part_id, &entry_valid_prefix, anchor.full_blocks)?;
+        self.park_telemetry
+            .set_restore_skip_blocks(Some(anchor.full_blocks));
+        let semantic_n = self
+            .step
+            .restore_semantic_anchor(&mut st.core, query.prompt, query.limit)
+            .inspect_err(|_| {
+                let _ = self.park_telemetry.take_restore_skip_blocks();
+            })
+            .inspect_err(|_| {
+                self.release_progressive_credit(cid);
+            })?;
+        let _ = self.park_telemetry.take_restore_skip_blocks();
+        if semantic_n > 0 {
+            st.slot.inner.borrow_mut().valid_prefix = Arc::from(&query.prompt[..semantic_n]);
+            self.advance_progressive_populated(cid, semantic_n)?;
+        } else {
+            self.reset(st)?;
+        }
+        self.last_restore_semantic = true;
+        Ok(semantic_n)
+    }
+
+    fn try_adopt_warm_prefix(
+        &mut self,
+        st: &mut PooledSession<E::Part>,
+        pending_target: Option<usize>,
+        query: &RestoreQuery<'_>,
+    ) -> Result<Option<usize>> {
+        if self.effective_park_mode() != SessionParkMode::Auto
+            || self.single
+            || self.warm_idle.is_empty()
+            || query.limit == 0
+        {
+            return Ok(None);
+        }
+        let best_exact = self.find_warm_exact_match(query.prompt, query.limit);
+        let adopt_target = pending_target.or_else(|| {
+            (!self.single)
+                .then(|| self.held_cells(st))
+                .filter(|&c| c > 0)
+        });
+        if let Some((exact_idx, exact_len)) = best_exact
+            && exact_len >= query.sem_len
+            && exact_len >= query.legacy_len
+        {
+            return self
+                .adopt_warm_exact(st, exact_idx, exact_len, adopt_target, query.limit_ceiling)
+                .map(Some);
+        }
+        if PartHost::semantic_anchors_armed(&self.step)
+            && query.sem_len > 0
+            && query.sem_len >= query.legacy_len
+            && let Some(anchor) = query.best_anchor
+            && let Some(widx) = self.find_warm_semantic_match(anchor)
+        {
+            return self
+                .adopt_warm_semantic(st, widx, anchor, adopt_target, query)
+                .map(Some);
+        }
+        Ok(None)
+    }
+
+    fn prepare_cold_restore_slot(
+        &mut self,
+        st: &mut PooledSession<E::Part>,
+        pending_target: Option<usize>,
+        query: &RestoreQuery<'_>,
+    ) -> Result<()> {
+        let target = if let Some(target) = pending_target {
+            Some(target)
+        } else if !self.single
+            && !self
+                .resident
+                .as_ref()
+                .is_some_and(|resident| Rc::ptr_eq(resident, &st.slot))
+            && st.slot.inner.borrow().part.is_none()
+        {
+            Some(
+                query
+                    .prompt
+                    .len()
+                    .max(query.sem_len)
+                    .max(query.legacy_len)
+                    .saturating_add(1)
+                    .max(INITIAL_CELLS)
+                    .min(query.limit_ceiling),
+            )
+        } else {
+            None
+        };
+        if let Some(target) = target {
+            if self.step.progressive_kv().is_some() {
+                self.ensure_progressive_lease_target(
+                    query.credit_id,
+                    target,
+                    query.prompt.len().min(target),
+                )?;
+            }
+            self.resize(st, target)?;
+            self.reset(st)?;
+        }
+        Ok(())
+    }
+
+    fn try_restore_semantic_or_skip(
+        &mut self,
+        st: &mut PooledSession<E::Part>,
+        query: &RestoreQuery<'_>,
+    ) -> Result<Option<usize>> {
+        let use_semantic = query.park_store_armed
+            && ((query.sem_len > 0 && query.sem_len >= query.legacy_len)
+                || (query.legacy_len == 0 && PartHost::session_parking_armed(&self.step)));
+        if use_semantic {
+            self.ensure_restore_capacity(st, query.sem_len, query.limit_ceiling)?;
+            self.reclaim_idle_for_cow_tokens(query.sem_len, 0)?;
+            self.activate(&st.slot)?;
+            if let Some(owner_id) = query.best_anchor.and_then(|a| a.vram_owner_slot) {
+                self.materialize_owner_anywhere(owner_id)?;
+                self.activate(&st.slot)?;
+            }
+            let semantic_n = self
+                .step
+                .restore_semantic_anchor(&mut st.core, query.prompt, query.limit)
+                .inspect_err(|_| {
+                    self.release_progressive_credit(query.credit_id);
+                })?;
+            if semantic_n > 0 {
+                st.slot.inner.borrow_mut().valid_prefix = Arc::from(&query.prompt[..semantic_n]);
+                self.advance_progressive_populated(query.credit_id, semantic_n)?;
+            }
+            if semantic_n > 0
+                || (PartHost::session_parking_armed(&self.step)
+                    && !ExecutorOps::has_disk_tier(&self.step)
+                    && query.legacy_len == 0)
+            {
+                self.last_restore_semantic = true;
+                return Ok(Some(semantic_n));
+            }
+            return Ok(None);
+        }
+        self.activate(&st.slot)?;
+        if query.park_store_armed {
+            if query.sem_len == 0 {
+                let _ = self.step.restore_semantic_anchor(
+                    &mut st.core,
+                    &query.prompt[..1.min(query.prompt.len())],
+                    0,
+                );
+            }
+            if query.legacy_len == 0
+                && !ExecutorOps::has_disk_tier(&self.step)
+                && ExecutorOps::prefix_report(&self.step).is_none()
+            {
+                self.last_restore_semantic = true;
+                return Ok(Some(0));
+            }
+        }
+        Ok(None)
+    }
+
     fn restore_prefix_with_limit(
         &mut self,
         st: &mut PooledSession<E::Part>,
@@ -4865,139 +5143,22 @@ impl<E: PartHost> PooledSessions<E> {
         let credit_id = st.slot.inner.borrow().credit_id;
         let pending_target = st.slot.inner.borrow_mut().pending_target_cells.take();
         let park_store_armed = self.host_tier_armed();
-
-        if self.effective_park_mode() == SessionParkMode::Auto
-            && !self.single
-            && !self.warm_idle.is_empty()
-            && limit > 0
-        {
-            let legacy_len = self
-                .step
-                .prefix_store_match_len(prompt)
-                .max(self.step.disk_match_len(prompt))
-                .min(limit);
-            let best_anchor = park_store_armed
-                .then(|| self.park_telemetry.best_anchor_meta(prompt, limit))
-                .flatten();
-            let sem_len = best_anchor.as_ref().map_or(0, |a| a.key.len());
-
-            let best_exact = self
-                .warm_idle
-                .iter()
-                .enumerate()
-                .filter_map(|(i, e)| {
-                    if e.tenant_scope != self.current_tenant_scope {
-                        return None;
-                    }
-                    let h = e.exact_history.as_deref()?;
-                    (h.len() <= limit && prompt.starts_with(h)).then_some((i, h.len()))
-                })
-                .max_by_key(|&(_, len)| len);
-
-            let adopt_target = pending_target.or_else(|| {
-                (!self.single)
-                    .then(|| self.held_cells(st))
-                    .filter(|&c| c > 0)
-            });
-
-            if let Some((exact_idx, exact_len)) = best_exact
-                && exact_len >= sem_len
-                && exact_len >= legacy_len
-            {
-                let entry = self.warm_idle.remove(exact_idx);
-                let hist = entry.exact_history.clone().expect("checked");
-                let need = exact_len
-                    .saturating_add(1)
-                    .max(INITIAL_CELLS)
-                    .min(limit_ceiling);
-                let target = adopt_target.map_or(Some(need), |t| Some(t.max(need)));
-                self.adopt_warm_entry(st, entry, target)?;
-                self.activate(&st.slot)?;
-                st.core.apply_restored_prefix(&hist);
-                let cid = st.slot.inner.borrow().credit_id;
-                self.advance_progressive_populated(cid, hist.len())?;
-                self.park_telemetry
-                    .record_warm_device_hit(AnchorKind::PostDecode);
-                self.last_restore_semantic = true;
-                return Ok(hist.len());
-            }
-
-            if PartHost::semantic_anchors_armed(&self.step)
-                && sem_len > 0
-                && sem_len >= legacy_len
-                && let Some(anchor) = &best_anchor
-            {
-                let blk_prefix_len = anchor.full_blocks * BLOCK_TOKENS;
-                let warm_match = self
-                    .warm_idle
-                    .iter()
-                    .position(|e| {
-                        e.tenant_scope == self.current_tenant_scope
-                            && Some(e.part_id) == anchor.vram_owner_slot
-                    })
-                    .or_else(|| {
-                        (blk_prefix_len > 0).then(|| {
-                            self.warm_idle.iter().position(|e| {
-                                e.tenant_scope == self.current_tenant_scope
-                                    && E::part_fed(&e.part) >= blk_prefix_len
-                                    && e.valid_prefix.len() >= blk_prefix_len
-                                    && e.valid_prefix[..blk_prefix_len]
-                                        == anchor.key[..blk_prefix_len]
-                            })
-                        })?
-                    });
-                if let Some(widx) = warm_match {
-                    let entry = self.warm_idle.remove(widx);
-                    let entry_part_id = entry.part_id;
-                    let entry_valid_prefix = Arc::clone(&entry.valid_prefix);
-                    let need = sem_len
-                        .saturating_add(1)
-                        .max(INITIAL_CELLS)
-                        .min(limit_ceiling);
-                    let target = adopt_target.map_or(Some(need), |t| Some(t.max(need)));
-                    self.adopt_warm_entry(st, entry, target)?;
-                    self.activate(&st.slot)?;
-                    let cid = st.slot.inner.borrow().credit_id;
-                    self.materialize_resident_part(
-                        entry_part_id,
-                        &entry_valid_prefix,
-                        anchor.full_blocks,
-                    )?;
-                    self.park_telemetry
-                        .set_restore_skip_blocks(Some(anchor.full_blocks));
-                    let semantic_n = self
-                        .step
-                        .restore_semantic_anchor(&mut st.core, prompt, limit)
-                        .inspect_err(|_| {
-                            let _ = self.park_telemetry.take_restore_skip_blocks();
-                        })
-                        .inspect_err(|_| {
-                            self.release_progressive_credit(cid);
-                        })?;
-                    let _ = self.park_telemetry.take_restore_skip_blocks();
-                    if semantic_n > 0 {
-                        st.slot.inner.borrow_mut().valid_prefix = Arc::from(&prompt[..semantic_n]);
-                        self.advance_progressive_populated(cid, semantic_n)?;
-                    } else {
-                        self.reset(st)?;
-                    }
-                    self.last_restore_semantic = true;
-                    return Ok(semantic_n);
-                }
-            }
-        }
-
-        let legacy_len = if limit > 0 {
-            self.step
-                .prefix_store_match_len(prompt)
-                .max(self.step.disk_match_len(prompt))
-                .min(limit)
-        } else {
-            0
+        let (legacy_len, best_anchor) =
+            self.restore_prefix_match_candidates(prompt, limit, park_store_armed);
+        let warm_sem_len = best_anchor.as_ref().map_or(0, |a| a.key.len());
+        let warm_query = RestoreQuery {
+            prompt,
+            limit,
+            limit_ceiling,
+            credit_id,
+            park_store_armed,
+            legacy_len,
+            sem_len: warm_sem_len,
+            best_anchor: best_anchor.as_ref(),
         };
-        let best_anchor = (park_store_armed && limit > 0)
-            .then(|| self.park_telemetry.best_anchor_meta(prompt, limit))
-            .flatten();
+        if let Some(restored) = self.try_adopt_warm_prefix(st, pending_target, &warm_query)? {
+            return Ok(restored);
+        }
         let sem_len = if park_store_armed && limit > 0 {
             best_anchor
                 .as_ref()
@@ -5006,81 +5167,13 @@ impl<E: PartHost> PooledSessions<E> {
         } else {
             0
         };
-
-        if let Some(target) = pending_target {
-            if self.step.progressive_kv().is_some() {
-                self.ensure_progressive_lease_target(credit_id, target, prompt.len().min(target))?;
-            }
-            self.resize(st, target)?;
-            self.reset(st)?;
-        } else if !self.single
-            && !self
-                .resident
-                .as_ref()
-                .is_some_and(|resident| Rc::ptr_eq(resident, &st.slot))
-            && st.slot.inner.borrow().part.is_none()
-        {
-            let needed = prompt
-                .len()
-                .max(sem_len)
-                .max(legacy_len)
-                .saturating_add(1)
-                .max(INITIAL_CELLS)
-                .min(limit_ceiling);
-            if self.step.progressive_kv().is_some() {
-                self.ensure_progressive_lease_target(credit_id, needed, prompt.len().min(needed))?;
-            }
-            self.resize(st, needed)?;
-            self.reset(st)?;
-        }
-
-        if park_store_armed
-            && ((sem_len > 0 && sem_len >= legacy_len)
-                || (legacy_len == 0 && PartHost::session_parking_armed(&self.step)))
-        {
-            self.ensure_restore_capacity(st, sem_len, limit_ceiling)?;
-            self.reclaim_idle_for_cow_tokens(sem_len, 0)?;
-            self.activate(&st.slot)?;
-            if let Some(owner_id) = best_anchor.as_ref().and_then(|a| a.vram_owner_slot) {
-                self.materialize_owner_anywhere(owner_id)?;
-                self.activate(&st.slot)?;
-            }
-            let semantic_n = self
-                .step
-                .restore_semantic_anchor(&mut st.core, prompt, limit)
-                .inspect_err(|_| {
-                    self.release_progressive_credit(credit_id);
-                })?;
-            if semantic_n > 0 {
-                st.slot.inner.borrow_mut().valid_prefix = Arc::from(&prompt[..semantic_n]);
-                self.advance_progressive_populated(credit_id, semantic_n)?;
-            }
-            if semantic_n > 0
-                || (PartHost::session_parking_armed(&self.step)
-                    && !ExecutorOps::has_disk_tier(&self.step)
-                    && legacy_len == 0)
-            {
-                self.last_restore_semantic = true;
-                return Ok(semantic_n);
-            }
-        } else {
-            self.activate(&st.slot)?;
-            if park_store_armed {
-                if sem_len == 0 {
-                    let _ = self.step.restore_semantic_anchor(
-                        &mut st.core,
-                        &prompt[..1.min(prompt.len())],
-                        0,
-                    );
-                }
-                if legacy_len == 0
-                    && !ExecutorOps::has_disk_tier(&self.step)
-                    && ExecutorOps::prefix_report(&self.step).is_none()
-                {
-                    self.last_restore_semantic = true;
-                    return Ok(0);
-                }
-            }
+        let query = RestoreQuery {
+            sem_len,
+            ..warm_query
+        };
+        self.prepare_cold_restore_slot(st, pending_target, &query)?;
+        if let Some(restored) = self.try_restore_semantic_or_skip(st, &query)? {
+            return Ok(restored);
         }
         if legacy_len > 0 {
             self.ensure_restore_capacity(st, legacy_len, limit_ceiling)?;
