@@ -1371,123 +1371,128 @@ impl<'a> SchemaCompiler<'a> {
                 exact_choices: None,
             })),
             JsonType::String => Ok(self.push(SchemaNode::String { exact: None })),
-            JsonType::Array => {
-                let min_items = parse_nonneg_usize(obj.get("minItems"), "minItems")?.unwrap_or(0);
-                let max_items = parse_nonneg_usize(obj.get("maxItems"), "maxItems")?;
-                if let Some(max) = max_items
-                    && min_items > max
-                {
-                    return Err(ConstraintError(format!(
-                        "JSON schema minItems ({min_items}) exceeds maxItems ({max})"
-                    )));
-                }
-                let mut prefix_items = Vec::new();
-                if let Some(prefix_val) = obj.get("prefixItems") {
-                    let arr = prefix_val.as_array().ok_or_else(|| {
-                        ConstraintError("JSON schema prefixItems must be an array".to_string())
-                    })?;
-                    for sub in arr {
-                        prefix_items.push(self.compile_value(sub)?);
-                    }
-                }
-                let (items, items_after_prefix) = match obj.get("items") {
-                    None => (None, true),
-                    Some(Value::Bool(true)) => (None, true),
-                    Some(Value::Bool(false)) => {
-                        if prefix_items.is_empty() {
-                            if min_items > 0 {
-                                return Err(ConstraintError(
-                                    "JSON schema `items: false` with empty prefix conflicts with `minItems > 0`"
-                                        .to_string(),
-                                ));
-                            }
-                            return Ok(self.push(SchemaNode::Array {
-                                items: None,
-                                prefix_items: Vec::new(),
-                                items_after_prefix: false,
-                                min_items,
-                                max_items: Some(0),
-                            }));
-                        }
-                        (None, false)
-                    }
-                    Some(Value::Array(arr)) => {
-                        if !prefix_items.is_empty() {
-                            return Err(ConstraintError(
-                                "cannot specify both array `items` and `prefixItems`".to_string(),
-                            ));
-                        }
-                        for sub in arr {
-                            prefix_items.push(self.compile_value(sub)?);
-                        }
-                        (None, true)
-                    }
-                    Some(sub) => (Some(self.compile_value(sub)?), true),
-                };
-                if !items_after_prefix && min_items > prefix_items.len() {
-                    return Err(ConstraintError(
-                        "JSON schema minItems exceeds allowed tuple prefix length".to_string(),
-                    ));
-                }
-                Ok(self.push(SchemaNode::Array {
-                    items,
-                    prefix_items,
-                    items_after_prefix,
-                    min_items,
-                    max_items,
-                }))
-            }
-            JsonType::Object => {
-                let mut properties = Vec::new();
-                let mut prop_names = BTreeSet::new();
-                if let Some(props_val) = obj.get("properties") {
-                    let props_map = props_val.as_object().ok_or_else(|| {
-                        ConstraintError("JSON schema `properties` must be an object".to_string())
-                    })?;
-                    for (k, v) in props_map {
-                        prop_names.insert(k.clone());
-                        let compiled = self.compile_value(v)?;
-                        properties.push((k.clone(), compiled));
-                    }
-                }
-                let mut required = Vec::new();
-                let mut req_seen = HashSet::new();
-                if let Some(req_val) = obj.get("required") {
-                    let req_arr = req_val.as_array().ok_or_else(|| {
-                        ConstraintError("JSON schema `required` must be an array".to_string())
-                    })?;
-                    for item in req_arr {
-                        let key = item.as_str().ok_or_else(|| {
-                            ConstraintError(
-                                "JSON schema `required` entries must be strings".to_string(),
-                            )
-                        })?;
-                        if req_seen.insert(key.to_string()) {
-                            required.push(key.to_string());
-                        }
-                    }
-                }
-                let additional = match obj.get("additionalProperties") {
-                    None | Some(Value::Bool(true)) => AdditionalProps::AllowAny,
-                    Some(Value::Bool(false)) => AdditionalProps::Forbid,
-                    Some(other) => AdditionalProps::Schema(self.compile_value(other)?),
-                };
-                if additional == AdditionalProps::Forbid {
-                    for req in &required {
-                        if !prop_names.contains(req) {
-                            return Err(ConstraintError(format!(
-                                "JSON schema requires `{req}` which is absent from `properties` while additionalProperties is false"
-                            )));
-                        }
-                    }
-                }
-                Ok(self.push(SchemaNode::Object {
-                    properties,
-                    required,
-                    additional,
-                }))
+            JsonType::Array => self.compile_array_schema(obj),
+            JsonType::Object => self.compile_object_schema(obj),
+        }
+    }
+
+    fn compile_array_schema(&mut self, obj: &Map<String, Value>) -> Result<usize, ConstraintError> {
+        let min_items = parse_nonneg_usize(obj.get("minItems"), "minItems")?.unwrap_or(0);
+        let max_items = parse_nonneg_usize(obj.get("maxItems"), "maxItems")?;
+        if let Some(max) = max_items
+            && min_items > max
+        {
+            return Err(ConstraintError(format!(
+                "JSON schema minItems ({min_items}) exceeds maxItems ({max})"
+            )));
+        }
+        let mut prefix_items = Vec::new();
+        if let Some(prefix_val) = obj.get("prefixItems") {
+            let arr = prefix_val.as_array().ok_or_else(|| {
+                ConstraintError("JSON schema prefixItems must be an array".to_string())
+            })?;
+            for sub in arr {
+                prefix_items.push(self.compile_value(sub)?);
             }
         }
+        let (items, items_after_prefix) = match obj.get("items") {
+            None => (None, true),
+            Some(Value::Bool(true)) => (None, true),
+            Some(Value::Bool(false)) => {
+                if prefix_items.is_empty() {
+                    if min_items > 0 {
+                        return Err(ConstraintError(
+                            "JSON schema `items: false` with empty prefix conflicts with `minItems > 0`"
+                                .to_string(),
+                        ));
+                    }
+                    return Ok(self.push(SchemaNode::Array {
+                        items: None,
+                        prefix_items: Vec::new(),
+                        items_after_prefix: false,
+                        min_items,
+                        max_items: Some(0),
+                    }));
+                }
+                (None, false)
+            }
+            Some(Value::Array(arr)) => {
+                if !prefix_items.is_empty() {
+                    return Err(ConstraintError(
+                        "cannot specify both array `items` and `prefixItems`".to_string(),
+                    ));
+                }
+                for sub in arr {
+                    prefix_items.push(self.compile_value(sub)?);
+                }
+                (None, true)
+            }
+            Some(sub) => (Some(self.compile_value(sub)?), true),
+        };
+        if !items_after_prefix && min_items > prefix_items.len() {
+            return Err(ConstraintError(
+                "JSON schema minItems exceeds allowed tuple prefix length".to_string(),
+            ));
+        }
+        Ok(self.push(SchemaNode::Array {
+            items,
+            prefix_items,
+            items_after_prefix,
+            min_items,
+            max_items,
+        }))
+    }
+
+    fn compile_object_schema(
+        &mut self,
+        obj: &Map<String, Value>,
+    ) -> Result<usize, ConstraintError> {
+        let mut properties = Vec::new();
+        let mut prop_names = BTreeSet::new();
+        if let Some(props_val) = obj.get("properties") {
+            let props_map = props_val.as_object().ok_or_else(|| {
+                ConstraintError("JSON schema `properties` must be an object".to_string())
+            })?;
+            for (k, v) in props_map {
+                prop_names.insert(k.clone());
+                let compiled = self.compile_value(v)?;
+                properties.push((k.clone(), compiled));
+            }
+        }
+        let mut required = Vec::new();
+        let mut req_seen = HashSet::new();
+        if let Some(req_val) = obj.get("required") {
+            let req_arr = req_val.as_array().ok_or_else(|| {
+                ConstraintError("JSON schema `required` must be an array".to_string())
+            })?;
+            for item in req_arr {
+                let key = item.as_str().ok_or_else(|| {
+                    ConstraintError("JSON schema `required` entries must be strings".to_string())
+                })?;
+                if req_seen.insert(key.to_string()) {
+                    required.push(key.to_string());
+                }
+            }
+        }
+        let additional = match obj.get("additionalProperties") {
+            None | Some(Value::Bool(true)) => AdditionalProps::AllowAny,
+            Some(Value::Bool(false)) => AdditionalProps::Forbid,
+            Some(other) => AdditionalProps::Schema(self.compile_value(other)?),
+        };
+        if additional == AdditionalProps::Forbid {
+            for req in &required {
+                if !prop_names.contains(req) {
+                    return Err(ConstraintError(format!(
+                        "JSON schema requires `{req}` which is absent from `properties` while additionalProperties is false"
+                    )));
+                }
+            }
+        }
+        Ok(self.push(SchemaNode::Object {
+            properties,
+            required,
+            additional,
+        }))
     }
 
     fn compile_literal(&mut self, value: &Value) -> Result<usize, ConstraintError> {
