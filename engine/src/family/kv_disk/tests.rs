@@ -5844,4 +5844,73 @@ fn write_path_populates_verified_live_stamps_and_guards_first_restore() {
         assert!(!state.verified_live_stamps.contains_key(&dep_b.id.0));
         cache.shared.release_pinned_objects(&mut state, &[dep_b.id]);
     }
+
+    // Dedup hit (wrote_new=false) and corrupt-repair rename arm both return valid stamps.
+    let payload_c: Vec<u8> = (0..(64 * 1024))
+        .map(|i| ((i * 41 + 19) & 0xff) as u8)
+        .collect();
+    let mut wc1 = cache.shared.root.begin_object().unwrap();
+    wc1.write(&payload_c).unwrap();
+    let (dep_c, wrote_c1, stamp_c1) = wc1
+        .finish_batched_status_stamped(&cache.shared.root)
+        .unwrap();
+    assert!(wrote_c1);
+    let stamp_c1 = stamp_c1.expect("new install must return stamp");
+
+    let mut wc2 = cache.shared.root.begin_object().unwrap();
+    wc2.write(&payload_c).unwrap();
+    let (dep_c2, wrote_c2, stamp_c2) = wc2
+        .finish_batched_status_stamped(&cache.shared.root)
+        .unwrap();
+    assert!(!wrote_c2);
+    assert_eq!(dep_c2.id, dep_c.id);
+    assert_eq!(stamp_c2, Some(stamp_c1));
+    {
+        let mut state = cache.shared.lock();
+        record_verified_object_state(&mut state, &dep_c2, false, stamp_c2);
+        assert_eq!(
+            state.verified_live_stamps.get(&dep_c.id.0).copied(),
+            Some(stamp_c1)
+        );
+    }
+
+    let obj_path_c = cache.shared.root.object_path(&dep_c.id);
+    let repair_tmp = dir.path().join("corrupt-before-repair.bin");
+    let mut corrupt_c = payload_c.clone();
+    corrupt_c[31] ^= 0xaa;
+    std::fs::write(&repair_tmp, &corrupt_c).unwrap();
+    std::fs::set_permissions(&repair_tmp, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::rename(&repair_tmp, &obj_path_c).unwrap();
+
+    let mut wc3 = cache.shared.root.begin_object().unwrap();
+    wc3.write(&payload_c).unwrap();
+    let (dep_c3, wrote_c3, stamp_c3) = wc3
+        .finish_batched_status_stamped(&cache.shared.root)
+        .unwrap();
+    assert!(wrote_c3);
+    assert_eq!(dep_c3.id, dep_c.id);
+    let stamp_c3 = stamp_c3.expect("corrupt repair must return refreshed stamp");
+    let mut repaired = vec![0u8; payload_c.len()];
+    let repair_read = disk_store::read_object_verified_direct_buffered_with_stamp(
+        &cache.shared.root,
+        &dep_c3,
+        &mut repaired,
+        Some(stamp_c3),
+        || false,
+    )
+    .unwrap()
+    .expect("repaired stamp must succeed on restore");
+    assert!(repair_read.crc_only);
+    assert_eq!(repaired, payload_c);
+    {
+        let mut state = cache.shared.lock();
+        record_verified_object_state(&mut state, &dep_c3, true, Some(stamp_c3));
+        assert_eq!(
+            state.verified_live_stamps.get(&dep_c.id.0).copied(),
+            Some(stamp_c3)
+        );
+        cache
+            .shared
+            .release_pinned_objects(&mut state, &[dep_c.id, dep_c.id]);
+    }
 }

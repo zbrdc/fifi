@@ -708,8 +708,9 @@ pub(crate) struct DiskRoot {
     entries_sync_count: std::sync::atomic::AtomicU64,
     #[cfg(test)]
     touch_entry_count: std::sync::atomic::AtomicU64,
-    /// Serializes the short `hard_link` + staging-unlink window so concurrent installers on the
-    /// same `DiskRoot` never observe a transient `nlink == 2` object during `regular_file`.
+    /// Serializes `hard_link` + staging-unlink and corrupt-repair `rename` + stamp capture so
+    /// concurrent installers on the same `DiskRoot` never observe a transient `nlink == 2` object
+    /// during `regular_file` or race stamp reads against replacement.
     install_lock: std::sync::Mutex<()>,
     unreclaimed_staging: std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>,
 }
@@ -1596,7 +1597,10 @@ fn verify_object_bytes_parallel(
             hasher.finalize()
         }) {
         Ok(handle) => handle,
-        Err(_) => return verify_object_bytes_serial(file, id, file_bytes, crc),
+        Err(_) => {
+            drop((buf, tx, ret_rx));
+            return verify_object_bytes_serial(file, id, file_bytes, crc);
+        }
     };
     let mut reader = file.take(file_bytes.saturating_add(1));
     let mut crc_state = 0xffff_ffff;
@@ -1625,9 +1629,10 @@ fn verify_object_bytes_parallel(
         };
     };
     drop(tx);
-    let join_res = worker.join();
+    let digest = worker
+        .join()
+        .map_err(|_| DiskMiss::Refused("sha256 verify worker panicked".into()))?;
     loop_res?;
-    let digest = join_res.map_err(|_| DiskMiss::Refused("sha256 verify worker panicked".into()))?;
     if seen != file_bytes
         || digest != id.0
         || H8::from_digest((crc32c_resume(crc_state, &[]) ^ 0xffff_ffff).to_be_bytes()) != crc
@@ -1666,6 +1671,23 @@ fn verify_stamp_to_finish(stamp: VerifyStamp) -> FinishStamp {
     {
         stamp
     }
+}
+
+fn repair_object_under_lock(
+    root: &DiskRoot,
+    staged: &Path,
+    installed: &Path,
+    expected_len: u64,
+    capture_stamp: bool,
+) -> Result<FinishStamp, DiskMiss> {
+    let _guard = root.install_lock.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::rename(staged, installed)
+        .map_err(|e| DiskMiss::Refused(format!("object repair rename: {e}")))?;
+    Ok(installed_stamp_after_write(
+        installed,
+        expected_len,
+        capture_stamp,
+    ))
 }
 
 fn installed_stamp_after_write(path: &Path, expected_len: u64, capture_stamp: bool) -> FinishStamp {
@@ -2640,10 +2662,14 @@ impl ObjectWriter {
                         file.sync_all()
                             .map_err(|e| DiskMiss::Refused(format!("staging sync: {e}")))?;
                         drop(file);
-                        std::fs::rename(&staged, &installed)
-                            .map_err(|e| DiskMiss::Refused(format!("object repair rename: {e}")))?;
-                        let stamp =
-                            installed_stamp_after_write(&installed, dep.file_bytes, capture_stamp);
+                        let stamp = repair_object_under_lock(
+                            root,
+                            &staged,
+                            &installed,
+                            dep.file_bytes,
+                            capture_stamp,
+                        )?;
+                        cleaned = true;
                         return Ok((dep, true, stamp));
                     }
                     Err(other) => {
@@ -2690,14 +2716,14 @@ impl ObjectWriter {
                     ) {
                         Ok(stamp) => Ok((dep, false, verify_stamp_to_finish(stamp))),
                         Err(DiskMiss::Corrupt(_)) => {
-                            std::fs::rename(&staged, &installed).map_err(|re| {
-                                DiskMiss::Refused(format!("object repair rename: {re}"))
-                            })?;
-                            let stamp = installed_stamp_after_write(
+                            let stamp = repair_object_under_lock(
+                                root,
+                                &staged,
                                 &installed,
                                 dep.file_bytes,
                                 capture_stamp,
-                            );
+                            )?;
+                            cleaned = true;
                             Ok((dep, true, stamp))
                         }
                         Err(other) => Err(other),
@@ -4292,6 +4318,41 @@ mod tests {
     #[test]
     fn verify_object_bytes_parallel_streams_exact_short_long_and_corrupt() {
         assert_verify_object_cases(1024 * 1024 + 256 * 1024 + 1234, 1024 * 1024 + 7);
+    }
+
+    #[test]
+    fn verify_object_bytes_parallel_boundary_and_crc_mismatch() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let len = VERIFY_PARALLEL_MIN_BYTES as usize;
+        assert_verify_object_cases(len, len - 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("obj-boundary");
+        let data: Vec<u8> = (0..len).map(|i| ((i * 71 + 3) & 0xff) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let id = H64::from_digest(sha256(&data));
+        let mut bad_crc = crc32c(&data).to_be_bytes();
+        bad_crc[3] ^= 0x01;
+        let bad_crc = H8::from_digest(bad_crc);
+        let good_crc = H8::from_digest(crc32c(&data).to_be_bytes());
+        let uid = std::fs::metadata(&path).unwrap().uid();
+
+        assert!(matches!(
+            verify_object_bytes(&path, &id, len as u64, bad_crc, uid),
+            Err(DiskMiss::Corrupt(_))
+        ));
+
+        let file = std::fs::File::open(&path).unwrap();
+        assert!(matches!(
+            verify_object_bytes_parallel(&file, &id, (len - 1) as u64, good_crc),
+            Err(DiskMiss::Corrupt(_))
+        ));
+        let file = std::fs::File::open(&path).unwrap();
+        assert!(matches!(
+            verify_object_bytes_parallel(&file, &id, (len + 1) as u64, good_crc),
+            Err(DiskMiss::Corrupt(_))
+        ));
     }
 
     #[test]
