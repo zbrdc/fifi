@@ -434,6 +434,16 @@ mod tests {
             .unwrap_or(0)
     }
 
+    #[cfg(all(
+        feature = "native-cuda",
+        target_os = "linux",
+        target_pointer_width = "64"
+    ))]
+    fn path_is_tmpfs(path: &std::path::Path) -> bool {
+        const TMPFS_MAGIC: rustix::fs::FsWord = 0x0102_1994_u32 as rustix::fs::FsWord;
+        rustix::fs::statfs(path).is_ok_and(|stat| stat.f_type == TMPFS_MAGIC)
+    }
+
     /// Rule 2 for a mapped checkpoint, as measured: the advice alone, which was every load's
     /// only drop, releases nothing that the process maps; under the integrated policy an uploaded
     /// range leaves the page tables and the page cache, and reads the same bytes again.
@@ -462,6 +472,14 @@ mod tests {
             "the mapped bytes equal a plain read"
         );
         // Control: tmpfs keeps its pages, so there the release cannot be told from a no-op.
+        if path_is_tmpfs(file.path()) {
+            assert!(
+                !page_cache_probe_required(),
+                "an_integrated_policy_releases: TMPDIR is tmpfs; point it at a disk filesystem"
+            );
+            println!("SKIPPED an_integrated_policy_releases: tmpfs keeps its pages");
+            return;
+        }
         if resident_bytes(file.path()) != Some(len) {
             assert!(
                 !page_cache_probe_required(),
