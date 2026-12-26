@@ -304,4 +304,61 @@ mod tests {
         policy.reset_cycle();
         assert_eq!(policy.pass_cursor(0), Some(0));
     }
+
+    #[test]
+    fn selective_cross_pass_lru_admit_respects_pass0_pins_and_capacity() {
+        let geom = BankGeometry::new(1, 32, 4, 10, 64).unwrap();
+        let mut policy = SelectiveCrossPassLru::new(geom, 3, vec![true]).unwrap();
+
+        let before = policy.slot_row(0).to_vec();
+        assert!(policy.admit(1, &[0]).is_err());
+        assert!(policy.admit(0, &[32]).is_err());
+        assert_eq!(policy.slot_row(0), before.as_slice());
+        assert_eq!(policy.pass_cursor(0), Some(0));
+
+        policy.plan_pass(0, &[0, 1, 2, 3]).unwrap();
+        assert_eq!(policy.pass_cursor(0), Some(1));
+
+        // Admitting 6 cold experts places pass 0 pins 0..=3 at the LRU end without advancing cursor.
+        let plan = policy.admit(0, &[10, 11, 12, 13, 14, 15]).unwrap();
+        assert_eq!(plan.moves.len(), 6);
+        assert_eq!(policy.pass_cursor(0), Some(1));
+        for expert in [0usize, 1, 2, 3, 10, 11, 12, 13, 14, 15] {
+            assert!(
+                policy.slot_row(0)[expert] >= 0,
+                "expected expert {expert} resident"
+            );
+        }
+
+        // Admitting 4 more cold experts forces pinning to override LRU order: 0..=3 stay while
+        // older unpinned admissions 10..=13 are evicted.
+        let pinned_plan = policy.admit(0, &[16, 17, 18, 19]).unwrap();
+        assert_eq!(pinned_plan.moves.len(), 4);
+        assert_eq!(policy.pass_cursor(0), Some(1));
+        for expert in [0usize, 1, 2, 3, 14, 15, 16, 17, 18, 19] {
+            assert!(
+                policy.slot_row(0)[expert] >= 0,
+                "expected expert {expert} resident"
+            );
+        }
+        for evicted in 10..=13usize {
+            assert_eq!(
+                policy.slot_row(0)[evicted],
+                -1,
+                "expected unpinned expert {evicted} evicted"
+            );
+        }
+
+        // Admitting more than slot capacity keeps the newest 10 and yields pass 0 pins cleanly.
+        let batch: Vec<u16> = (20..=30).collect();
+        let over = policy.admit(0, &batch).unwrap();
+        assert_eq!(over.moves.len(), 10);
+        assert_eq!(policy.slot_row(0)[20], -1);
+        for expert in 21..=30usize {
+            assert!(
+                policy.slot_row(0)[expert] >= 0,
+                "expected expert {expert} resident"
+            );
+        }
+    }
 }
