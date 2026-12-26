@@ -10,7 +10,7 @@
     all(not(test), not(feature = "native-cuda")),
     expect(
         dead_code,
-        reason = "the host build only reads the directory of a model path; the CUDA loaders choose"
+        reason = "the CUDA loaders choose candidates; non-CUDA builds use directory and architecture helpers"
     )
 )]
 
@@ -210,6 +210,50 @@ pub(crate) fn of_architecture(model: &Path, architecture: &str) -> Result<Vec<Gg
         )));
     }
     Ok(kept)
+}
+
+/// Selects the first local GGUF file matching `architecture` within `max_header_bytes`.
+pub(crate) fn select_by_architecture(
+    model: &Path,
+    architecture: &str,
+    model_label: &str,
+    file_label: &str,
+    max_header_bytes: u64,
+    header_tag: &str,
+) -> Result<PathBuf, EngError> {
+    crate::storage_guard::require_local(model, model_label)?;
+    let (_, files) = candidates(model)?;
+    let single = files.len() == 1;
+    for file in files {
+        let header = crate::storage_guard::require_local(&file.path, file_label)
+            .and_then(|()| crate::weights::shared_header(&file.path, max_header_bytes))
+            .and_then(|header| {
+                // Discovery may have cached a header with a larger cap.
+                if header.header_len() > max_header_bytes {
+                    let mib = max_header_bytes >> 20;
+                    return Err(EngError::Checkpoint(format!(
+                        "{header_tag}: GGUF header exceeds {mib} MiB"
+                    )));
+                }
+                Ok(header)
+            });
+        match header {
+            Ok(header)
+                if matches!(
+                    header.meta("general.architecture"),
+                    Some(crate::weights::MetaValue::String(s)) if s == architecture
+                ) =>
+            {
+                return Ok(file.path);
+            }
+            Err(error) if single => return Err(error),
+            _ => {}
+        }
+    }
+    Err(EngError::Checkpoint(format!(
+        "{} has no {architecture} GGUF weights",
+        model.display()
+    )))
 }
 
 /// The chosen file and the log line that names it and the other candidates.

@@ -288,29 +288,14 @@ pub(crate) fn select_gguf_for_arch(
     expected_arch: &str,
     label: &str,
 ) -> Result<PathBuf, EngError> {
-    crate::storage_guard::require_local(model, label)?;
-    let (_, files) = crate::family::gguf_select::candidates(model)?;
-    let single = files.len() == 1;
-    for file in files {
-        let header = crate::storage_guard::require_local(&file.path, label)
-            .and_then(|()| crate::weights::shared_header(&file.path, GGUF_MAX_HEADER_BYTES));
-        match header {
-            Ok(header)
-                if matches!(
-                    header.meta("general.architecture"),
-                    Some(crate::weights::MetaValue::String(s)) if s == expected_arch
-                ) =>
-            {
-                return Ok(file.path);
-            }
-            Err(error) if single => return Err(error),
-            _ => {}
-        }
-    }
-    Err(EngError::Checkpoint(format!(
-        "{} has no {expected_arch} GGUF weights",
-        model.display()
-    )))
+    crate::family::gguf_select::select_by_architecture(
+        model,
+        expected_arch,
+        label,
+        label,
+        GGUF_MAX_HEADER_BYTES,
+        expected_arch,
+    )
 }
 
 #[cfg(test)]

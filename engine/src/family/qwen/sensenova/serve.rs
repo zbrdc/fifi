@@ -37,34 +37,14 @@ pub(super) const LIMITS: GgufLimits = GgufLimits {
 
 /// An explicit file selects its own shard set. In a directory select only the text architecture.
 pub(crate) fn select_gguf(model: &Path) -> Result<PathBuf, EngError> {
-    crate::storage_guard::require_local(model, "SenseNova model")?;
-    let (_, files) = gguf_select::candidates(model)?;
-    let single = files.len() == 1;
-    for file in files {
-        let header = crate::storage_guard::require_local(&file.path, "SenseNova weights")
-            .and_then(|()| shared_header(&file.path, LIMITS.max_header_bytes))
-            .and_then(|header| {
-                // Discovery may have cached a header with a larger cap.
-                if header.header_len() > LIMITS.max_header_bytes {
-                    return Err(EngError::Checkpoint(
-                        "sensenova: GGUF header exceeds 32 MiB".into(),
-                    ));
-                }
-                Ok(header)
-            });
-        match header {
-            Ok(header) if matches!(header.meta("general.architecture"), Some(MetaValue::String(s)) if s == ARCHITECTURE) =>
-            {
-                return Ok(file.path);
-            }
-            Err(error) if single => return Err(error),
-            _ => {}
-        }
-    }
-    Err(EngError::Checkpoint(format!(
-        "{} has no {ARCHITECTURE} GGUF weights",
-        model.display()
-    )))
+    gguf_select::select_by_architecture(
+        model,
+        ARCHITECTURE,
+        "SenseNova model",
+        "SenseNova weights",
+        LIMITS.max_header_bytes,
+        "sensenova",
+    )
 }
 
 /// The context the model was trained for, from its header.

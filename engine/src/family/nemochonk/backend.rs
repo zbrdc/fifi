@@ -9,7 +9,6 @@ use crate::{
         gguf_select,
         nemochonk::{ARCHITECTURE, ModelConfig, PARAMS_JSON_MAX_BYTES, weights::LIMITS},
     },
-    weights::{MetaValue, shared_header},
 };
 
 /// Whether this directory carries the consolidated checkpoint marker files:
@@ -67,33 +66,14 @@ pub(crate) fn checkpoint_context(directory: &Path) -> Result<u32, EngError> {
 
 /// An explicit file selects its own shard set. In a directory select only the text architecture.
 pub(crate) fn select_gguf(model: &Path) -> Result<PathBuf, EngError> {
-    crate::storage_guard::require_local(model, "NemoChonk model")?;
-    let (_, files) = gguf_select::candidates(model)?;
-    let single = files.len() == 1;
-    for file in files {
-        let header = crate::storage_guard::require_local(&file.path, "NemoChonk weights")
-            .and_then(|()| shared_header(&file.path, LIMITS.max_header_bytes))
-            .and_then(|header| {
-                if header.header_len() > LIMITS.max_header_bytes {
-                    return Err(EngError::Checkpoint(
-                        "nemochonk: GGUF header exceeds 64 MiB".into(),
-                    ));
-                }
-                Ok(header)
-            });
-        match header {
-            Ok(header) if matches!(header.meta("general.architecture"), Some(MetaValue::String(s)) if s == ARCHITECTURE) =>
-            {
-                return Ok(file.path);
-            }
-            Err(error) if single => return Err(error),
-            _ => {}
-        }
-    }
-    Err(EngError::Checkpoint(format!(
-        "{} has no {ARCHITECTURE} GGUF weights",
-        model.display()
-    )))
+    gguf_select::select_by_architecture(
+        model,
+        ARCHITECTURE,
+        "NemoChonk model",
+        "NemoChonk weights",
+        LIMITS.max_header_bytes,
+        "nemochonk",
+    )
 }
 
 #[cfg(test)]

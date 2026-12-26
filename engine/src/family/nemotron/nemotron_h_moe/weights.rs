@@ -22,33 +22,11 @@ pub(crate) const LIMITS: GgufLimits = GgufLimits {
     max_tensor_bytes: 16 << 30,
 };
 
-/// Selects the single `.gguf` file in `model_dir` (or accepts `model_dir` if it is a `.gguf` file).
+/// Selects the single `.gguf` candidate in `model_dir` through `gguf_select::candidates`.
 pub(crate) fn select_gguf(model_dir: &Path) -> Result<PathBuf, EngError> {
-    if model_dir.is_file() {
-        return Ok(model_dir.to_path_buf());
-    }
-    let mut found = Vec::new();
-    let entries = std::fs::read_dir(model_dir)
-        .map_err(|e| err(format!("read {}: {e}", model_dir.display())))?;
-    for entry in entries {
-        let entry = entry.map_err(|e| err(format!("read dir entry: {e}")))?;
-        let path = entry.path();
-        if path.is_file()
-            && path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-        {
-            found.push(path);
-        }
-    }
-    found.sort();
-    match found.as_slice() {
-        [single] => Ok(single.clone()),
-        [] => Err(err(format!(
-            "no .gguf file found in {}",
-            model_dir.display()
-        ))),
+    let (_, files) = crate::family::gguf_select::candidates(model_dir)?;
+    match files.as_slice() {
+        [single] => Ok(single.path.clone()),
         many => Err(err(format!(
             "found {} .gguf files in {}; keep one model file per directory",
             many.len(),
