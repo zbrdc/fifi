@@ -29,8 +29,8 @@ pub(in crate::family::qwen::qwen36::resident) use snapshot_io::{
 use super::attn::KvCache;
 use super::kv_plan::{KV_STEP, next_capacity, session_bytes};
 use super::ops::{Bytes, dim, short_import, zeros};
-use super::prefix_pages::{Page, allowance_bytes, allowance_pages};
 use super::weights::{RMixer, ResidentWeights};
+use crate::family::prefix_index::{Page, allowance_bytes, allowance_pages};
 use crate::{
     EngError,
     kernels::MlxKernels,

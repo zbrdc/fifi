@@ -604,6 +604,43 @@ fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
+/// Positions per page-table row for state-only prefix entries.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) const PAGE_POSITIONS: u32 = 2_048;
+
+/// Page-table row unit charged by the state-only prefix allowance (16 bytes on 64-bit targets).
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Page {
+    pub start: u32,
+    pub len: u32,
+    refs: usize,
+}
+
+/// Returns the page-table row count that an alias of `pos` positions covers.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn allowance_pages(pos: u32) -> u64 {
+    (u64::from(pos) / PAGE_POSITIONS as u64 + 1).max(1)
+}
+
+/// Returns the page-table allowance in bytes for an alias of `pos` positions.
+#[cfg(any(
+    test,
+    all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+))]
+pub(crate) fn allowance_bytes(pos: u32) -> u64 {
+    allowance_pages(pos) * std::mem::size_of::<Page>() as u64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -864,5 +901,30 @@ mod tests {
             ranks.insert(id, r);
         });
         assert_eq!(ranks[&1], 1);
+    }
+
+    #[test]
+    fn the_allowance_rule_is_pinned_at_the_stride_boundaries() {
+        assert_eq!(PAGE_POSITIONS, 2_048, "the design-note stride");
+        assert_eq!(std::mem::size_of::<Page>(), 16, "the cost unit");
+        assert_eq!(
+            allowance_pages(0),
+            1,
+            "a zero-length alias still holds one row"
+        );
+        assert_eq!(allowance_pages(1), 1);
+        assert_eq!(
+            allowance_pages(PAGE_POSITIONS - 1),
+            1,
+            "the last row of page one"
+        );
+        assert_eq!(
+            allowance_pages(PAGE_POSITIONS),
+            2,
+            "the first row of page two"
+        );
+        assert_eq!(allowance_pages(2 * PAGE_POSITIONS), 3);
+        assert_eq!(allowance_bytes(0), 16);
+        assert_eq!(allowance_bytes(PAGE_POSITIONS), 32);
     }
 }

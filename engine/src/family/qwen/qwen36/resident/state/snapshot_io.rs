@@ -11,13 +11,13 @@ use super::super::{
     attn::{KvBuffers, KvCache, Q8Tensor},
     kv_plan::next_capacity,
     ops::{dim, short_import},
-    prefix_pages::{Page, allowance_pages},
     weights::{RMixer, ResidentWeights},
 };
 use super::{
     BUFFER_GENERATION, LayerState, ResidentSnapshot, ResidentState, fixed_bytes, kv_bytes,
 };
 use crate::family::host_store::HostCopy;
+use crate::family::prefix_index::{Page, allowance_pages};
 use crate::{
     EngError,
     family::{

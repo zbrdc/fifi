@@ -145,9 +145,6 @@ pub(super) mod ops;
 mod parity;
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
 mod prefill;
-/// Page bookkeeping for the state-only prefix entries. Pure logic with no tensor or
-/// platform dependency, so it builds and tests on every host; the Mac store integrates it.
-mod prefix_pages;
 #[cfg(all(
     test,
     feature = "native-mlx",
