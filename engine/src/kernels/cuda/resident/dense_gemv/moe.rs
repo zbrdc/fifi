@@ -92,11 +92,14 @@ impl CudaContext {
         })
     }
 
-    /// The q8_1 schedule of a checked `call`: the expert input quantized into the down rows,
-    /// the gate and up products of every pick into the start of the scratch, the activation
-    /// (fused into `middles` via `ActivateQ8` when the padded `block_q8_1` rows fit inside the
-    /// `f32` `middles` region; otherwise `Activate` followed by `quantize_q8_1` into the dead
-    /// `products`), the down products into the down rows, and the weighted sum.
+    /// Runs the `q8_1` schedule for a checked `call`.
+    ///
+    /// First it quantizes the expert input into the down rows. Then it writes the gate and up
+    /// products to the start of the scratch. Next it runs the activation. For padded
+    /// `block_q8_1` rows that fit inside the `f32` `middles` region, `ActivateQ8` fuses activation
+    /// and quantization into `middles`. For smaller `middles` regions, `Activate` runs first and
+    /// `quantize_q8_1` writes to the dead `products` region. Finally it computes the down products
+    /// and the weighted sum.
     ///
     /// Supports both device-routed resident stacks (`GgufMoePicks::Device` + `Stacks`) and
     /// host-routed resident/cached/streamed experts (`GgufMoePicks::Host` + `Stacks` or
@@ -291,9 +294,10 @@ impl CudaContext {
         }
     }
 
-    /// Launches one standalone phase of `call` on `stream`, validating `ActivateQ8` capacity on
-    /// the host before `launch_on` so an undersized `middle` returns `BadRequest` without latching
-    /// `TERMINAL`.
+    /// Runs one standalone phase of `call` on `stream`.
+    ///
+    /// It checks `ActivateQ8` capacity on the host before `launch_on`. An undersized `middle`
+    /// returns `BadRequest` and does not latch `TERMINAL`.
     fn gguf_moe_phase(
         &self,
         stream: &DeviceStream,
