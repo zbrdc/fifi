@@ -835,6 +835,12 @@ pub(crate) struct StepDiskTier {
     active_tenant: Option<std::sync::Arc<str>>,
 }
 
+struct EligiblePromotionCandidates {
+    eligible: Vec<(usize, crate::family::kv_disk::Candidate, Option<f64>)>,
+    skipped_longer: bool,
+    skipped_by_cost: bool,
+}
+
 impl StepDiskTier {
     /// Builds a [`StepDiskTier`] directly from a validated [`StepStateLayout`] and its
     /// [`CheckpointPlan`].
@@ -1071,24 +1077,15 @@ impl StepDiskTier {
         true
     }
 
-    /// Streams the best admissible `piece`-aligned verified disk checkpoint strictly longer than
-    /// `ram_best_len` directly into `stepper`'s device KV rings without allocating a monolithic
-    /// host `Vec<u8>` landing. Honors the shared F3d breakeven cost gate and rolls back cleanly
-    /// (`stepper.abort_streaming_restore()`) on any corrupt or unreadable object before trying
-    /// shorter candidates.
-    pub(crate) fn promote_streaming_for_prompt<S: crate::family::session::TokenStepper>(
-        &mut self,
-        stepper: &mut S,
+    fn collect_eligible_candidates(
+        &self,
+        candidates: Vec<crate::family::kv_disk::Candidate>,
         below: &[u32],
         total_prompt_tokens: usize,
         ram_best_len: usize,
         piece: usize,
-    ) -> Option<usize> {
-        self.last_tier = PrefixTier::default();
-        let candidates = self.disk.tier.cache.lookup_all(below);
-        if candidates.is_empty() {
-            return None;
-        }
+        tie_by_longest: bool,
+    ) -> EligiblePromotionCandidates {
         let check_cost = cost_gate_enabled() && self.has_prefill_calibration();
         let mut skipped_longer = false;
         let mut skipped_by_cost = false;
@@ -1123,21 +1120,81 @@ impl StepDiskTier {
             }
             eligible.push((idx, candidate, None));
         }
-        if eligible.is_empty() {
-            if skipped_by_cost {
+        if check_cost {
+            eligible.sort_by(|a, b| match (a.2, b.2) {
+                (Some(ca), Some(cb)) => ca.total_cmp(&cb).then_with(|| {
+                    if tie_by_longest {
+                        b.1.key_len.cmp(&a.1.key_len)
+                    } else {
+                        a.0.cmp(&b.0)
+                    }
+                }),
+                _ => a.0.cmp(&b.0),
+            });
+        }
+        EligiblePromotionCandidates {
+            eligible,
+            skipped_longer,
+            skipped_by_cost,
+        }
+    }
+
+    fn record_restore_hit(
+        &mut self,
+        key_len: usize,
+        stats: crate::family::kv_disk::ReadStats,
+        elapsed_ms: f64,
+        tried_longer: bool,
+    ) {
+        self.disk.tier.counters.restored += 1;
+        self.disk.tier.hit = Some(crate::family::kv_disk::Hit {
+            key_len,
+            bytes: stats.bytes,
+            ms: stats.ms,
+        });
+        self.last_tier = restore_tier(Some(&mut self.disk), key_len, None);
+        self.stats.promotions += 1;
+        if tried_longer {
+            self.stats.shortened_promotions += 1;
+        }
+        self.record_restore_sample(stats.bytes, elapsed_ms);
+    }
+
+    /// Streams the best admissible `piece`-aligned verified disk checkpoint strictly longer than
+    /// `ram_best_len` directly into `stepper`'s device KV rings without allocating a monolithic
+    /// host `Vec<u8>` landing. Honors the shared F3d breakeven cost gate and rolls back cleanly
+    /// (`stepper.abort_streaming_restore()`) on any corrupt or unreadable object before trying
+    /// shorter candidates.
+    pub(crate) fn promote_streaming_for_prompt<S: crate::family::session::TokenStepper>(
+        &mut self,
+        stepper: &mut S,
+        below: &[u32],
+        total_prompt_tokens: usize,
+        ram_best_len: usize,
+        piece: usize,
+    ) -> Option<usize> {
+        self.last_tier = PrefixTier::default();
+        let candidates = self.disk.tier.cache.lookup_all(below);
+        if candidates.is_empty() {
+            return None;
+        }
+        let filtered = self.collect_eligible_candidates(
+            candidates,
+            below,
+            total_prompt_tokens,
+            ram_best_len,
+            piece,
+            false,
+        );
+        if filtered.eligible.is_empty() {
+            if filtered.skipped_by_cost {
                 self.stats.cost_skipped_promotions += 1;
             }
             self.last_tier = restore_tier(Some(&mut self.disk), 0, None);
             return None;
         }
-        if check_cost {
-            eligible.sort_by(|a, b| match (a.2, b.2) {
-                (Some(ca), Some(cb)) => ca.total_cmp(&cb).then_with(|| a.0.cmp(&b.0)),
-                _ => a.0.cmp(&b.0),
-            });
-        }
-        let mut tried_longer = skipped_longer;
-        for (_, candidate, _) in eligible {
+        let mut tried_longer = filtered.skipped_longer;
+        for (_, candidate, _) in filtered.eligible {
             let positions = candidate.key_len - 1;
             let Ok(slab_layout) = self.family().layout(positions) else {
                 tried_longer = true;
@@ -1157,20 +1214,8 @@ impl StepDiskTier {
             match direct_outcome {
                 Ok(true) => {
                     if let Some(stats) = direct_stats {
-                        self.disk.tier.counters.restored += 1;
-                        self.disk.tier.hit = Some(crate::family::kv_disk::Hit {
-                            key_len: candidate.key_len,
-                            bytes: stats.bytes,
-                            ms: stats.ms,
-                        });
-                        self.last_tier =
-                            restore_tier(Some(&mut self.disk), candidate.key_len, None);
-                        self.stats.promotions += 1;
-                        if tried_longer {
-                            self.stats.shortened_promotions += 1;
-                        }
                         let elapsed_ms = began.elapsed().as_secs_f64() * 1_000.0;
-                        self.record_restore_sample(stats.bytes, elapsed_ms);
+                        self.record_restore_hit(candidate.key_len, stats, elapsed_ms, tried_longer);
                         return Some(candidate.key_len);
                     }
                     stepper.abort_streaming_restore();
@@ -1207,19 +1252,8 @@ impl StepDiskTier {
                         tried_longer = true;
                         continue;
                     }
-                    self.disk.tier.counters.restored += 1;
-                    self.disk.tier.hit = Some(crate::family::kv_disk::Hit {
-                        key_len: candidate.key_len,
-                        bytes: stats.bytes,
-                        ms: stats.ms,
-                    });
-                    self.last_tier = restore_tier(Some(&mut self.disk), candidate.key_len, None);
-                    self.stats.promotions += 1;
-                    if tried_longer {
-                        self.stats.shortened_promotions += 1;
-                    }
                     let elapsed_ms = began.elapsed().as_secs_f64() * 1_000.0;
-                    self.record_restore_sample(stats.bytes, elapsed_ms);
+                    self.record_restore_hit(candidate.key_len, stats, elapsed_ms, tried_longer);
                     return Some(candidate.key_len);
                 }
                 Err(removed) => {
@@ -1231,7 +1265,7 @@ impl StepDiskTier {
                 }
             }
         }
-        if skipped_by_cost {
+        if filtered.skipped_by_cost {
             self.stats.cost_skipped_promotions += 1;
         }
         self.last_tier = restore_tier(Some(&mut self.disk), 0, None);
@@ -1380,58 +1414,25 @@ impl StepDiskTier {
         if candidates.is_empty() {
             return None;
         }
-        let check_cost = cost_gate_enabled() && self.has_prefill_calibration();
-        let mut skipped_longer = false;
-        let mut skipped_by_cost = false;
-        let mut eligible = Vec::new();
-        for (idx, candidate) in candidates.into_iter().enumerate() {
-            if candidate.key_len <= ram_best_len || candidate.key_len < 2 {
-                break;
-            }
-            if piece > 1 && !candidate.key_len.is_multiple_of(piece) {
-                skipped_longer = true;
-                continue;
-            }
-            let positions = candidate.key_len - 1;
-            if positions > self.longest {
-                skipped_longer = true;
-                continue;
-            }
-            if check_cost {
-                let prompt_tokens = total_prompt_tokens.max(below.len());
-                if let Some(cost) =
-                    self.estimate_restore_cost(prompt_tokens, ram_best_len, candidate.key_len)
-                {
-                    #[cfg(test)]
-                    push_cost_decision_for_test(prompt_tokens, candidate.key_len, cost);
-                    if !cost.favors_restore() {
-                        skipped_by_cost = true;
-                        continue;
-                    }
-                    eligible.push((idx, candidate, Some(cost.total_restored_ms())));
-                    continue;
-                }
-            }
-            eligible.push((idx, candidate, None));
-        }
-        if eligible.is_empty() {
-            if skipped_by_cost {
+        // When cost estimates are available, prefer the candidate with the lowest total estimated
+        // completion time (`T_restore + T_delta_prefill`), breaking ties by longest `key_len`.
+        let filtered = self.collect_eligible_candidates(
+            candidates,
+            below,
+            total_prompt_tokens,
+            ram_best_len,
+            piece,
+            true,
+        );
+        if filtered.eligible.is_empty() {
+            if filtered.skipped_by_cost {
                 self.stats.cost_skipped_promotions += 1;
             }
             self.last_tier = restore_tier(Some(&mut self.disk), 0, None);
             return None;
         }
-        // When cost estimates are available, prefer the candidate with the lowest total estimated
-        // completion time (`T_restore + T_delta_prefill`), breaking ties by longest `key_len`.
-        if check_cost {
-            eligible.sort_by(|a, b| match (a.2, b.2) {
-                (Some(ca), Some(cb)) => ca
-                    .total_cmp(&cb)
-                    .then_with(|| b.1.key_len.cmp(&a.1.key_len)),
-                _ => a.0.cmp(&b.0),
-            });
-        }
-        for (orig_idx, candidate, _) in eligible {
+        let mut skipped_longer = filtered.skipped_longer;
+        for (orig_idx, candidate, _) in filtered.eligible {
             if orig_idx > 0 {
                 skipped_longer = true;
             }
@@ -1590,19 +1591,8 @@ impl StepDiskTier {
                 ),
                 Ok(true)
             ) {
-                self.disk.tier.counters.restored += 1;
-                self.disk.tier.hit = Some(crate::family::kv_disk::Hit {
-                    key_len: candidate.key_len,
-                    bytes: stats.bytes,
-                    ms: stats.ms,
-                });
-                self.last_tier = restore_tier(Some(&mut self.disk), candidate.key_len, None);
-                self.stats.promotions += 1;
-                if tried_longer {
-                    self.stats.shortened_promotions += 1;
-                }
                 let elapsed_ms = began.elapsed().as_secs_f64() * 1_000.0;
-                self.record_restore_sample(stats.bytes, elapsed_ms);
+                self.record_restore_hit(candidate.key_len, stats, elapsed_ms, tried_longer);
                 return true;
             }
         }
