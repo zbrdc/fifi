@@ -623,7 +623,9 @@ pub(crate) struct PhaseResidencyController {
     prefill_mode_perf: PhaseThroughput,
     current_mode: ResidencyMode,
     turns_in_mode: u64,
+    #[cfg(test)]
     total_transitions: u64,
+    #[cfg(test)]
     total_migrated_bytes: u64,
 }
 
@@ -659,7 +661,9 @@ impl PhaseResidencyController {
             prefill_mode_perf,
             current_mode: initial_mode,
             turns_in_mode: config.min_dwell_turns,
+            #[cfg(test)]
             total_transitions: 0,
+            #[cfg(test)]
             total_migrated_bytes: 0,
         }
     }
@@ -753,10 +757,12 @@ impl PhaseResidencyController {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn total_transitions(&self) -> u64 {
         self.total_transitions
     }
 
+    #[cfg(test)]
     pub(crate) fn total_migrated_bytes(&self) -> u64 {
         self.total_migrated_bytes
     }
@@ -1009,10 +1015,13 @@ impl PhaseResidencyController {
         if decision.switched {
             self.current_mode = decision.chosen_mode;
             self.turns_in_mode = 1;
-            self.total_transitions = self.total_transitions.saturating_add(1);
-            self.total_migrated_bytes = self
-                .total_migrated_bytes
-                .saturating_add(decision.transition_cost.bytes_migrated);
+            #[cfg(test)]
+            {
+                self.total_transitions = self.total_transitions.saturating_add(1);
+                self.total_migrated_bytes = self
+                    .total_migrated_bytes
+                    .saturating_add(decision.transition_cost.bytes_migrated);
+            }
         } else {
             self.turns_in_mode = self.turns_in_mode.saturating_add(1);
         }
@@ -1027,6 +1036,7 @@ impl PhaseResidencyController {
 }
 
 /// Aggregated session benchmark summary for comparing Static H, Static I, Dynamic J, and Oracle.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PolicySummary {
     pub(crate) total_ms: f64,
@@ -1037,6 +1047,7 @@ pub(crate) struct PolicySummary {
 }
 
 /// Complete four-way policy comparison over an identical workload trace and VRAM budget.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct FourWayComparison {
     /// Static Arm H (`DecodeAdaptiveCache` throughout).
@@ -1054,6 +1065,7 @@ pub(crate) struct FourWayComparison {
 /// For turn-internal split-phase sessions (where a turn has both large prefill AND large decode),
 /// callers may represent each turn as two sub-phases `[WorkloadTurn(prefill, 0), WorkloadTurn(0, decode)]`
 /// so the controller and oracle can also decide whether to switch *between* prefill and decode!
+#[cfg(test)]
 pub(crate) fn compare_four_policies(
     geometry: &ResidencyGeometry,
     config: PhaseResidencyConfig,

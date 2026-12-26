@@ -1103,6 +1103,7 @@ fn fresh_h32(seed: &[u8]) -> H32 {
 static STAGING_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The payloads one save wants to publish, keyed by dependency id.
+#[cfg(test)]
 pub(crate) struct PendingObject<'a> {
     pub(crate) id: H64,
     pub(crate) bytes: &'a [u8],
@@ -1117,6 +1118,7 @@ pub(crate) struct PendingObject<'a> {
 /// Test-only write path: no lease, no accounting, and the name says so.
 /// A production root is never written through this entry point; when the
 /// wiring lands, the accounted writer is a separate function.
+#[cfg(test)]
 pub(crate) fn write_entry_unaccounted(
     root: &DiskRoot,
     manifest: &Manifest,
@@ -1732,6 +1734,7 @@ fn verify_object_bytes_stamped(
 
 /// Checks exact length, SHA-256, and CRC32C of an installed object file in one pass.
 /// Objects at or above 1 MiB overlap `read` and CRC32C with a SHA-256 worker thread.
+#[cfg(test)]
 fn verify_object_bytes(
     path: &Path,
     id: &H64,
@@ -2863,6 +2866,7 @@ impl DiskRoot {
         Ok(entry_sha)
     }
 
+    #[cfg(test)]
     fn stage_and_rename(&self, bytes: &[u8]) -> Result<H64, DiskMiss> {
         let (entry_sha, bytes_len) = self.stage_and_rename_bytes_deferred(bytes)?;
         self.sync_published_manifests(&[(entry_sha, bytes_len)])?;
