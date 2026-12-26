@@ -1427,7 +1427,21 @@ impl EvictScratch {
         let mut ctrl_init = [0u8; CTRL_BYTES];
         // Seed `ctrl[3]` >= max slots so initial `last_seen[slot] = slot` entries sort older than hits.
         ctrl_init[24..32].copy_from_slice(&(dims.experts as u64).to_le_bytes());
-        let zero_sizes = [
+        let [
+            slot_ids,
+            out_slots,
+            weights,
+            log_out,
+            word,
+            dummy_mbox_req,
+            dummy_mbox_row,
+            bounds,
+            cold_ids,
+            cold_out_slots,
+            cold_act,
+            cold_act_q8,
+            cold_down,
+        ] = ctx.allocate_zeroed_array([
             ids_bytes,
             ids_bytes,
             weights_bytes,
@@ -1441,39 +1455,22 @@ impl EvictScratch {
             dims.used * dims.inner * size_of::<f32>(),
             q8(dims.inner, dims.used),
             dims.used * dims.hidden * size_of::<f32>(),
-        ];
-        // Zero all scratch buffers on one stream without allocating host zero vectors; sync even
-        // on partial error so no buffer drops or returns to AllocCache while memset is in flight.
-        let stream = ctx.stream()?;
-        let mut zeroed = Vec::with_capacity(zero_sizes.len());
-        let zero_res = (|| -> Result<(), EngError> {
-            for bytes in zero_sizes {
-                let buf = ctx.allocate(bytes)?;
-                buf.zero_at(&stream, 0, bytes)?;
-                zeroed.push(buf);
-            }
-            Ok(())
-        })();
-        let sync_res = stream.synchronize();
-        zero_res?;
-        sync_res?;
-        let mut bufs = zeroed.into_iter();
-        let mut next = || bufs.next().expect("zeroed scratch buffer count matches");
+        ])?;
         Ok(Self {
-            slot_ids: next(),
-            out_slots: next(),
-            weights: next(),
-            log_out: next(),
+            slot_ids,
+            out_slots,
+            weights,
+            log_out,
             ctrl: ctx.upload(&ctrl_init)?,
-            word: next(),
-            dummy_mbox_req: next(),
-            dummy_mbox_row: next(),
-            bounds: next(),
-            cold_ids: next(),
-            cold_out_slots: next(),
-            cold_act: next(),
-            cold_act_q8: next(),
-            cold_down: next(),
+            word,
+            dummy_mbox_req,
+            dummy_mbox_row,
+            bounds,
+            cold_ids,
+            cold_out_slots,
+            cold_act,
+            cold_act_q8,
+            cold_down,
             ids_pinned: RefCell::new(ctx.pinned_buf(ids_bytes.max(MAILBOX_STATUS_PINNED_BYTES))?),
             read_event: ctx.host_sync_event()?,
             host_ids_bytes: RefCell::new(vec![0u8; ids_bytes]),

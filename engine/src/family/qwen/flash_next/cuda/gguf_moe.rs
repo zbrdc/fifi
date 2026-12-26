@@ -52,7 +52,7 @@ pub(in crate::family::qwen::flash_next) struct GgufMoe<'w> {
 
 fn pack(ctx: &CudaContext, k: usize, rows: usize) -> Result<DeviceBuffer, EngError> {
     let bytes = q8_1_bytes(k, rows).ok_or_else(|| refuse("a q8_1 pack size overflows".into()))?;
-    ctx.upload(&vec![0u8; bytes])
+    ctx.allocate_zeroed(bytes)
 }
 
 impl<'w> GgufMoe<'w> {

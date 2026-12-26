@@ -47,6 +47,14 @@ fn request_counters_keep_size_direction_and_lease_separate_without_a_device() {
     });
 }
 
+#[test]
+fn zeroed_batch_size_validation_refuses_zero_without_a_device() {
+    assert!(!super::validate_zeroed_batch_sizes(&[]).unwrap());
+    assert!(super::validate_zeroed_batch_sizes(&[16, 64]).unwrap());
+    let err = super::validate_zeroed_batch_sizes(&[16, 0, 64]).unwrap_err();
+    assert!(matches!(err, EngError::BadRequest(msg) if msg.contains("zero bytes")));
+}
+
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[test]
 #[ignore = "requires leased CUDA; public request-hook qualification, not physical allocation stats"]

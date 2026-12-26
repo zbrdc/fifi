@@ -602,8 +602,10 @@ impl<'a> FlashStep<'a> {
         } else {
             ctx.arena(&tensors)?
         };
-        let zeros = ctx.upload(&vec![0u8; rows * geometry.hidden * F32])?;
-        let xq = ctx.upload(&vec![0u8; activation_pack_bytes(&geometry)?])?;
+        let [zeros, xq] = ctx.allocate_zeroed_array([
+            rows * geometry.hidden * F32,
+            activation_pack_bytes(&geometry)?,
+        ])?;
         let qsa_dims = model.qsa.dims();
         let yarn = crate::family::yarn_policy::env_policy_for(
             "qwen4exp",

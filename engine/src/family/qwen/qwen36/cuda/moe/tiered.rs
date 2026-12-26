@@ -120,11 +120,12 @@ impl TieredScratch {
                 "tiered scratch needs hidden {hidden} and top_k {top_k} above zero"
             )));
         }
-        let zeros = |bytes: usize| ctx.upload(&vec![0u8; bytes]);
+        let [slot_ids, slot_weights, cpu_partial] =
+            ctx.allocate_zeroed_array([top_k * I32, top_k * F32, hidden * F32])?;
         Ok(Self {
-            slot_ids: zeros(top_k * I32)?,
-            slot_weights: zeros(top_k * F32)?,
-            cpu_partial: zeros(hidden * F32)?,
+            slot_ids,
+            slot_weights,
+            cpu_partial,
             ones: ctx.upload(&1.0f32.to_le_bytes())?,
             host: ctx.pinned_buf((2 * hidden + 2 * top_k) * F32)?,
             event: ctx.host_sync_event()?,

@@ -343,6 +343,46 @@ impl CudaContext {
         Ok(buffer)
     }
 
+    /// Allocates and device-zeroes one buffer without staging host zeros.
+    pub(crate) fn allocate_zeroed(&self, bytes: usize) -> Result<DeviceBuffer, EngError> {
+        let [buf] = self.allocate_zeroed_array([bytes])?;
+        Ok(buf)
+    }
+
+    /// Allocates and zeroes a fixed-count batch on one temporary stream without host zero vectors,
+    /// synchronizing even on partial error so no buffer drops or recycles while memset is in
+    /// flight.
+    pub(crate) fn allocate_zeroed_array<const N: usize>(
+        &self,
+        sizes: [usize; N],
+    ) -> Result<[DeviceBuffer; N], EngError> {
+        let zeroed = self.allocate_zeroed_batch(&sizes)?;
+        Ok(zeroed
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("zeroed batch preserves requested length")))
+    }
+
+    fn allocate_zeroed_batch(&self, sizes: &[usize]) -> Result<Vec<DeviceBuffer>, EngError> {
+        self.ensure_usable()?;
+        if !validate_zeroed_batch_sizes(sizes)? {
+            return Ok(Vec::new());
+        }
+        let stream = self.stream()?;
+        let mut zeroed = Vec::with_capacity(sizes.len());
+        let zero_res = (|| -> Result<(), EngError> {
+            for &bytes in sizes {
+                let buf = self.allocate(bytes)?;
+                buf.zero_at(&stream, 0, bytes)?;
+                zeroed.push(buf);
+            }
+            Ok(())
+        })();
+        let sync_res = stream.synchronize();
+        zero_res?;
+        sync_res?;
+        Ok(zeroed)
+    }
+
     /// An allocation-free buffer of this context: the mixed profile's
     /// placeholder for a plane that carries nothing ("q8k" has no V scale
     /// plane). Distinct from [`Self::allocate`], which refuses zero bytes.
@@ -648,6 +688,18 @@ fn run_ordered(
     let completed = copy(raw).map_err(device_error)?;
     stream.note_enqueue();
     Ok(completed)
+}
+
+fn validate_zeroed_batch_sizes(sizes: &[usize]) -> Result<bool, EngError> {
+    if sizes.is_empty() {
+        return Ok(false);
+    }
+    if sizes.contains(&0) {
+        return Err(EngError::BadRequest(
+            "cuda allocate of zero bytes".to_owned(),
+        ));
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

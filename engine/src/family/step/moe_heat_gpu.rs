@@ -93,7 +93,7 @@ impl GpuMoeHeatObserver {
         let total_bytes = phase_bytes
             .checked_mul(2)
             .ok_or_else(|| EngError::BadRequest("moe_heat_gpu: total bytes overflow".to_owned()))?;
-        let dev_counters = ctx.upload(&vec![0u8; total_bytes])?;
+        let dev_counters = ctx.allocate_zeroed(total_bytes)?;
         let slot0 = EpochSlot {
             pinned: ctx.pinned_buf(total_bytes)?,
             event: ctx.event()?,
