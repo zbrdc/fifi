@@ -6,6 +6,7 @@
 use std::cell::Cell;
 use std::marker::PhantomData;
 
+#[cfg(test)]
 use crate::EngError;
 
 thread_local! {
