@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod attention_ab;
+pub(crate) mod greedy;
 
 #[cfg(all(
     test,

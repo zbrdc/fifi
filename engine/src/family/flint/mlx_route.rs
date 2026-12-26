@@ -146,78 +146,6 @@ fn validate_logits(logits: &ExecutionTensor) -> Result<Dtype> {
     Ok(logits.dtype())
 }
 
-fn decode_logits_bytes(host: &Tensor, dtype: Dtype) -> Result<Vec<f32>> {
-    if host.dtype() != dtype || host.shape() != [1, VOCAB] {
-        return Err(invalid("step returned an unexpected dtype or shape"));
-    }
-    let bytes = host
-        .host_bytes()
-        .ok_or_else(|| invalid("step readback has no host bytes"))?;
-    Ok(match dtype {
-        Dtype::Bf16 => bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16))
-            .collect(),
-        Dtype::F32 => bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect(),
-        _ => return Err(invalid("step returned an unexpected dtype or shape")),
-    })
-}
-
-fn scan_greedy_f32(values: impl Iterator<Item = f32> + Clone, sampler_vocab: usize) -> Result<u32> {
-    let mut best_i = 0u32;
-    let mut best_v = f32::NEG_INFINITY;
-    let mut all_ok = true;
-    for (idx, v) in values.clone().take(sampler_vocab).enumerate() {
-        all_ok &= v.is_finite();
-        if v > best_v {
-            best_v = v;
-            best_i = idx as u32;
-        }
-    }
-    for v in values.skip(sampler_vocab) {
-        all_ok &= v.is_finite();
-    }
-    if !all_ok {
-        return Err(invalid("logits hold a non-finite value"));
-    }
-    Ok(best_i)
-}
-
-fn scan_greedy_bytes(host: &Tensor, dtype: Dtype, sampler_vocab: usize) -> Result<u32> {
-    if host.dtype() != dtype || host.shape() != [1, VOCAB] {
-        return Err(invalid("step returned an unexpected dtype or shape"));
-    }
-    let bytes = host
-        .host_bytes()
-        .ok_or_else(|| invalid("step readback has no host bytes"))?;
-    match dtype {
-        Dtype::Bf16 => scan_greedy_f32(
-            bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| f32::from_bits(u32::from(u16::from_le_bytes(*c)) << 16)),
-            sampler_vocab,
-        ),
-        Dtype::F32 => scan_greedy_f32(
-            bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|c| f32::from_le_bytes(*c)),
-            sampler_vocab,
-        ),
-        _ => Err(invalid("step returned an unexpected dtype or shape")),
-    }
-}
-
 /// Reads router health and optional logits directly in BF16 or F32 without a device cast.
 ///
 /// Widens BF16 on the host with zero precision loss and skips concatenating the logits row
@@ -231,7 +159,8 @@ pub(super) fn read_step(
     let dtype = logits.map(validate_logits).transpose()?;
     if let Some((logits, dtype)) = logits.zip(dtype) {
         let host = read_logits_with_health(k, logits, health, health_width)?;
-        return decode_logits_bytes(&host, dtype).map(Some);
+        return crate::kernels::mlx::greedy::decode_logits_bytes(&host, dtype, VOCAB, "flint step")
+            .map(Some);
     }
     let Some((merged, expected)) = merge_health(k, health, health_width)? else {
         return Ok(None);
@@ -259,7 +188,13 @@ pub(super) fn read_greedy_step(
         return Err(invalid("sampler vocabulary out of range"));
     }
     let host = read_logits_with_health(k, logits, health, health_width)?;
-    scan_greedy_bytes(&host, dtype, sampler_vocab as usize)
+    crate::kernels::mlx::greedy::scan_greedy_bytes(
+        &host,
+        dtype,
+        VOCAB,
+        sampler_vocab as usize,
+        "flint step",
+    )
 }
 
 fn invalid(message: &str) -> EngError {
