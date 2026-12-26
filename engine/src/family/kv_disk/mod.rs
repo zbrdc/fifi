@@ -4901,7 +4901,7 @@ impl KvDisk {
     }
 
     /// Updates LRU metadata for an existing prefix entry.
-    /// Returns `Some(Some(sha))` for a due disk touch, `Some(None)` during cooldown, or `None` for a miss.
+    /// Returns `Some(Some(sha))` for a due disk touch, `Some(None)` during cooldown or missing record metadata, or `None` for a miss.
     fn touch_existing_entry(
         state: &mut State,
         namespace: [u8; 32],

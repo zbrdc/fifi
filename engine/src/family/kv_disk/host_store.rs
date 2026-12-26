@@ -3025,6 +3025,67 @@ mod async_promote_tests {
     }
 
     #[test]
+    fn adaptive_pump_budget_matches_oracle_across_all_96_cells() {
+        use crate::family::kv_disk::{AdaptivePumpInputs, PumpPhase, adaptive_pump_budget};
+        use crate::family::mem::resource_cost::ContentionState;
+
+        const MIB: f64 = 1024.0 * 1024.0;
+        let rates = [300.0 * MIB, 150.0 * MIB, 80.0 * MIB, 20.0 * MIB];
+        let states = [
+            ContentionState::Idle,
+            ContentionState::Moderate,
+            ContentionState::Contended,
+            ContentionState::Degraded,
+        ];
+        // Rows: (phase, rate_tier). Columns: [Idle/F, Idle/T, Mod/F, Mod/T, Cont/F, Cont/T, Deg/F, Deg/T] in MiB.
+        let oracle: [(PumpPhase, usize, [usize; 8]); 12] = [
+            (PumpPhase::Decode, 0, [4, 2, 2, 2, 1, 1, 1, 1]),
+            (PumpPhase::Prefill, 0, [64, 16, 32, 16, 16, 16, 8, 4]),
+            (PumpPhase::Idle, 0, [64, 32, 32, 32, 16, 16, 16, 4]),
+            (PumpPhase::Decode, 1, [2, 1, 1, 1, 1, 1, 1, 1]),
+            (PumpPhase::Prefill, 1, [32, 16, 16, 16, 8, 8, 8, 4]),
+            (PumpPhase::Idle, 1, [32, 16, 16, 16, 8, 8, 8, 4]),
+            (PumpPhase::Decode, 2, [1, 1, 1, 1, 1, 1, 1, 1]),
+            (PumpPhase::Prefill, 2, [16, 8, 8, 8, 4, 4, 4, 4]),
+            (PumpPhase::Idle, 2, [16, 8, 8, 8, 4, 4, 4, 4]),
+            (PumpPhase::Decode, 3, [1, 1, 1, 1, 1, 1, 1, 1]),
+            (PumpPhase::Prefill, 3, [8, 4, 4, 4, 4, 4, 4, 4]),
+            (PumpPhase::Idle, 3, [8, 4, 4, 4, 4, 4, 4, 4]),
+        ];
+        let mut checked = 0usize;
+        for (phase, rate_idx, expected_mib) in oracle {
+            for (s_idx, contention) in states.into_iter().enumerate() {
+                for (m_idx, memory_short) in [false, true].into_iter().enumerate() {
+                    let inputs = AdaptivePumpInputs {
+                        write_bps: rates[rate_idx],
+                        contention,
+                        memory_short,
+                        adaptive_enabled: true,
+                    };
+                    let got = adaptive_pump_budget(phase, inputs);
+                    let want = expected_mib[s_idx * 2 + m_idx] << 20;
+                    assert_eq!(
+                        got, want,
+                        "phase={phase:?} rate={} contention={contention:?} memory_short={memory_short}",
+                        rates[rate_idx]
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 96);
+        for bad_rate in [0.0, -10.0, f64::NAN, f64::INFINITY] {
+            let inputs = AdaptivePumpInputs {
+                write_bps: bad_rate,
+                contention: ContentionState::Idle,
+                memory_short: false,
+                adaptive_enabled: true,
+            };
+            assert_eq!(adaptive_pump_budget(PumpPhase::Prefill, inputs), 64 << 20);
+        }
+    }
+
+    #[test]
     fn adaptive_ring_checkout_scales_with_f3d_rate_contention_peer_reserve_and_rollback() {
         let dir = tempfile::tempdir().unwrap();
         let fast_dir = dir.path().join("fast");

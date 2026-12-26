@@ -70,6 +70,10 @@ pub(crate) fn adaptive_pump_enabled() -> bool {
     crate::env_switch::rollback_default_on(KV_DISK_ADAPTIVE_PUMP_VAR)
 }
 
+/// Medium NVMe write-rate floor (125 MiB/s) separating fast (`>= 250 MiB/s`) and slow
+/// (`< 125 MiB/s`) adaptive spill-pump tiers.
+const MED_NVME_RATE_FLOOR_BPS: f64 = 125.0 * 1024.0 * 1024.0;
+
 struct BulkPumpCaps {
     max_bytes: usize,
     mem_short_cap: usize,
@@ -77,6 +81,7 @@ struct BulkPumpCaps {
 }
 
 fn align_down_bytes(bytes: usize, unit: usize) -> usize {
+    debug_assert!(unit > 0);
     (bytes / unit) * unit
 }
 
@@ -91,7 +96,7 @@ fn decode_pump_budget(
     // guaranteeing >= 1 MiB/token forward persistence progress on sustained decode.
     let target = if write_bps >= super::CONCURRENT_READ_RATE_FLOOR {
         PUMP_EMIT_BYTES
-    } else if write_bps >= 125.0 * 1024.0 * 1024.0 {
+    } else if write_bps >= MED_NVME_RATE_FLOOR_BPS {
         2 << 20
     } else {
         PUMP_EMIT_MIN_BYTES
@@ -115,7 +120,7 @@ fn bulk_pump_budget(
     let step = 4 << 20;
     let target = if write_bps >= super::CONCURRENT_READ_RATE_FLOOR {
         caps.max_bytes
-    } else if write_bps >= 125.0 * 1024.0 * 1024.0 {
+    } else if write_bps >= MED_NVME_RATE_FLOOR_BPS {
         32 << 20
     } else if write_bps >= SLOW_DISK_PERIODIC_FLOOR_BPS {
         16 << 20
