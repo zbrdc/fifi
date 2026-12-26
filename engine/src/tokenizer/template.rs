@@ -583,91 +583,13 @@ fn build_context(
     let rows = messages
         .as_array_mut()
         .expect("message_context returns an array");
-    if history.developer_as_system
-        || (history.strip_reasoning_unless_replay && !template.think_replay)
-    {
-        for row in rows.iter_mut() {
-            if history.developer_as_system && row["role"] == "developer" {
-                row["role"] = serde_json::json!("system");
-            }
-            if history.strip_reasoning_unless_replay && !template.think_replay {
-                row.as_object_mut()
-                    .expect("message row")
-                    .remove("reasoning_content");
-            }
-        }
-    }
+    let strip_reasoning = history.strip_reasoning_unless_replay && !template.think_replay;
+    normalize_message_rows(rows, history.developer_as_system, strip_reasoning);
     if template.demote_mid_system {
-        // Some templates (the real Qwen3.6 one among them) reject a system
-        // message that is not first — and Claude Code injects its environment
-        // and token-budget notices exactly there. Demote in place to a marked
-        // user turn. The rendered prefix stays byte-identical across turns
-        // while the demoted rows stay in history with unchanged content. The
-        // one break: appending a demoted row to a request that left a tool
-        // loop open (assistant rows after its last user-role row) moves the
-        // Qwen template's last_query_index onto the new row, and those
-        // assistants re-render without their think wrapper — the same thing
-        // a new real user query does there — so the prefix cache falls back
-        // to an earlier boundary. Claude Code ends every request with a
-        // system row (environment context on turn 1, its token-budget
-        // notice after), so no assistant ever sits after its last user-role
-        // row and the stable shape holds.
-        let mut demoted: Vec<usize> = Vec::new();
-        for (index, row) in rows.iter_mut().enumerate() {
-            if index > 0 && row["role"] == "system" {
-                row["role"] = serde_json::json!("user");
-                row["content"] = serde_json::Value::String(match row["content"].as_str() {
-                    Some(text) => format!("{MID_SYSTEM_MARKER}{text}"),
-                    // A system row without text still renders as a marked,
-                    // visibly empty user turn.
-                    None => MID_SYSTEM_MARKER.trim_end().to_string(),
-                });
-                demoted.push(index);
-            }
-        }
-        if template.notice_toolwrap {
-            // The pinned template keeps an assistant turn's think block only
-            // while the turn sits after its `last_query_index` — the last
-            // user row that is not a tool response. Demoted notices are user
-            // rows, so un-wrapped they move that index past the tool-loop
-            // assistants and the resent turns lose the think block the engine
-            // decoded — the mid-session prefix loss the n9 dogfood session
-            // showed as full re-prefills. Wrapping a notice that follows an
-            // assistant row in the template's own tool-response shape keeps
-            // the scan at the real user query. The rule is position-stable:
-            // once an assistant row precedes the notice, every later request
-            // wraps it the same way, so the rendered prefix still extends
-            // byte-for-byte. Rollback: ENGINESRV_NOTICE_TOOLWRAP=0.
-            // Wrap only rows the demotion loop actually demoted, never
-            // user text that merely begins with the marker: a user string
-            // that happens to start with it is untrusted content, not a
-            // notice the server produced.
-            let mut saw_assistant = false;
-            for (index, row) in rows.iter_mut().enumerate() {
-                if row["role"] == "assistant" {
-                    saw_assistant = true;
-                } else if saw_assistant && demoted.contains(&index) {
-                    let text = row["content"].as_str().expect("demoted rows carry text");
-                    row["content"] = serde_json::Value::String(format!(
-                        "<tool_response>\n{text}\n</tool_response>"
-                    ));
-                }
-            }
-        }
+        demote_mid_system_rows(rows, template.notice_toolwrap);
     }
     if history.escape_chatml && template.chatml_delimiters {
-        for row in rows.iter_mut() {
-            if matches!(row["role"].as_str(), Some("user" | "tool"))
-                && let Some(text) = row["content"].as_str()
-            {
-                // Escape untrusted delimiters without touching trusted template headers.
-                row["content"] = serde_json::Value::String(
-                    text.replace("<|im_start|>", "&lt;|im_start|&gt;")
-                        .replace("<|im_end|>", "&lt;|im_end|&gt;")
-                        .replace("<|endoftext|>", "&lt;|endoftext|&gt;"),
-                );
-            }
-        }
+        escape_chatml_rows(rows);
     }
     context.insert("messages".to_string(), messages);
     context.insert("tools".to_string(), to_value(tools, "tools")?);
@@ -677,6 +599,100 @@ fn build_context(
     );
     template.protocol.apply_thinking(control, &mut context)?;
     Ok(Value::from_serialize(serde_json::Value::Object(context)))
+}
+
+fn normalize_message_rows(
+    rows: &mut [serde_json::Value],
+    developer_as_system: bool,
+    strip_reasoning: bool,
+) {
+    if !developer_as_system && !strip_reasoning {
+        return;
+    }
+    for row in rows {
+        if developer_as_system && row["role"] == "developer" {
+            row["role"] = serde_json::json!("system");
+        }
+        if strip_reasoning {
+            row.as_object_mut()
+                .expect("message row")
+                .remove("reasoning_content");
+        }
+    }
+}
+
+fn demote_mid_system_rows(rows: &mut [serde_json::Value], notice_toolwrap: bool) {
+    // Some templates (the real Qwen3.6 one among them) reject a system
+    // message that is not first — and Claude Code injects its environment
+    // and token-budget notices exactly there. Demote in place to a marked
+    // user turn. The rendered prefix stays byte-identical across turns
+    // while the demoted rows stay in history with unchanged content. The
+    // one break: appending a demoted row to a request that left a tool
+    // loop open (assistant rows after its last user-role row) moves the
+    // Qwen template's last_query_index onto the new row, and those
+    // assistants re-render without their think wrapper — the same thing
+    // a new real user query does there — so the prefix cache falls back
+    // to an earlier boundary. Claude Code ends every request with a
+    // system row (environment context on turn 1, its token-budget
+    // notice after), so no assistant ever sits after its last user-role
+    // row and the stable shape holds.
+    let mut demoted: Vec<usize> = Vec::new();
+    for (index, row) in rows.iter_mut().enumerate() {
+        if index > 0 && row["role"] == "system" {
+            row["role"] = serde_json::json!("user");
+            row["content"] = serde_json::Value::String(match row["content"].as_str() {
+                Some(text) => format!("{MID_SYSTEM_MARKER}{text}"),
+                // A system row without text still renders as a marked,
+                // visibly empty user turn.
+                None => MID_SYSTEM_MARKER.trim_end().to_string(),
+            });
+            demoted.push(index);
+        }
+    }
+    if !notice_toolwrap {
+        return;
+    }
+    // The pinned template keeps an assistant turn's think block only
+    // while the turn sits after its `last_query_index` — the last
+    // user row that is not a tool response. Demoted notices are user
+    // rows, so un-wrapped they move that index past the tool-loop
+    // assistants and the resent turns lose the think block the engine
+    // decoded — the mid-session prefix loss the n9 dogfood session
+    // showed as full re-prefills. Wrapping a notice that follows an
+    // assistant row in the template's own tool-response shape keeps
+    // the scan at the real user query. The rule is position-stable:
+    // once an assistant row precedes the notice, every later request
+    // wraps it the same way, so the rendered prefix still extends
+    // byte-for-byte. Rollback: ENGINESRV_NOTICE_TOOLWRAP=0.
+    // Wrap only rows the demotion loop actually demoted, never
+    // user text that merely begins with the marker: a user string
+    // that happens to start with it is untrusted content, not a
+    // notice the server produced.
+    let mut saw_assistant = false;
+    for (index, row) in rows.iter_mut().enumerate() {
+        if row["role"] == "assistant" {
+            saw_assistant = true;
+        } else if saw_assistant && demoted.contains(&index) {
+            let text = row["content"].as_str().expect("demoted rows carry text");
+            row["content"] =
+                serde_json::Value::String(format!("<tool_response>\n{text}\n</tool_response>"));
+        }
+    }
+}
+
+fn escape_chatml_rows(rows: &mut [serde_json::Value]) {
+    for row in rows {
+        if matches!(row["role"].as_str(), Some("user" | "tool"))
+            && let Some(text) = row["content"].as_str()
+        {
+            // Escape untrusted delimiters without touching trusted template headers.
+            row["content"] = serde_json::Value::String(
+                text.replace("<|im_start|>", "&lt;|im_start|&gt;")
+                    .replace("<|im_end|>", "&lt;|im_end|&gt;")
+                    .replace("<|endoftext|>", "&lt;|endoftext|&gt;"),
+            );
+        }
+    }
 }
 
 fn message_context(
