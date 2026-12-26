@@ -81,7 +81,7 @@ mod gated_ngram_tests;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod latent_mixed_tests;
 #[cfg(all(test, feature = "native-cuda"))]
-mod paired;
+pub(crate) mod paired;
 mod prefill;
 mod sessions;
 
@@ -800,7 +800,7 @@ impl StepSpec {
         )
     }
 
-    fn from_qwen(model: &Model, routing: Routing, q8_kv: bool) -> Result<Self, EngError> {
+    pub(super) fn trunk(model: &Model, routing: Routing, q8_kv: bool) -> Result<Self, EngError> {
         let (shape, rope, family) = (&model.shape, &model.rope, model.family);
         let (layers, _) = layers(&model.visits, model.blocks);
         let row_splits = if q8_kv {
@@ -1535,7 +1535,7 @@ impl<'a> LoopStep<'a> {
             expert_store,
             prefill_rows,
             |q8| {
-                let mut desc = StepSpec::from_qwen(model, routing, q8)?;
+                let mut desc = StepSpec::trunk(model, routing, q8)?;
                 // The executor reads the pair the policy resolved, not the q8 flag alone, so a
                 // packed request reaches the kernels that implement it.
                 desc.plan_spec = desc.plan_spec.with_resolved_pair(&resolution)?;
@@ -1756,7 +1756,7 @@ impl<'a> LoopStep<'a> {
         kv_transform: crate::family::kv_format::KvTransformMeta,
     ) -> Result<Self, EngError> {
         let q8_kv = !kv_pair.k.is_float();
-        let mut desc = StepSpec::from_qwen(model, routing, q8_kv)?;
+        let mut desc = StepSpec::trunk(model, routing, q8_kv)?;
         desc.plan_spec = desc.plan_spec.with_kv_pair(kv_pair);
         let mut none_store = None;
         Self::open_spec_with(
@@ -1850,7 +1850,7 @@ impl<'a> LoopStep<'a> {
         explicit_kv_transform: Option<crate::family::kv_format::KvTransformMeta>,
         (cow_sessions, cow_keep_free): (usize, u64),
     ) -> Result<Self, EngError> {
-        let desc = StepSpec::from_qwen(model, routing, q8_kv)?;
+        let desc = StepSpec::trunk(model, routing, q8_kv)?;
         Self::open_spec_with(
             ctx,
             weights,

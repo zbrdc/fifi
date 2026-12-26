@@ -710,7 +710,7 @@ pub(crate) struct CardUploadPlan {
 }
 
 impl CardUploadPlan {
-    fn refs(&self) -> (Vec<&str>, Vec<(&str, SliceSpec)>) {
+    pub(crate) fn refs(&self) -> (Vec<&str>, Vec<(&str, SliceSpec)>) {
         (
             self.names.iter().map(String::as_str).collect(),
             self.slices

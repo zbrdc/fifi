@@ -215,7 +215,7 @@ fn minicpm5_q8_default_on(
     Ok(q8_default_on)
 }
 
-fn minicpm5_step_spec(
+pub(super) fn minicpm5_step_spec(
     spec: MiniCPM5Spec,
     q8_kv: bool,
     q8_default_on: bool,

@@ -1,45 +1,9 @@
 //! Physical-device gates. No device or a missing checkpoint is a failure, not a skip.
 use super::*;
-use crate::family::mem::HostLedger;
-use crate::family::minicpm::minicpm5::recipe;
-use crate::family::project::cuda::{BorrowedLoader, LoadOptions, WeightLayout, served_admission};
-use crate::family::step::recipe::{Model, gate_fuses};
+use crate::family::step::loop_step::step::paired::open_pair;
+use crate::family::step::recipe::Model;
 use crate::family::step::spec_host::read_f32_rows;
-use crate::kernels::cuda::{peer, peer_ring::PeerTransportGroup, record_device_test_passed};
-
-fn open_pair(hidden: usize) -> Result<PeerTransportGroup, EngError> {
-    assert!(
-        HostLedger::worker_grant_raw()?.is_none(),
-        "standalone parity only"
-    );
-    let devices = [0, 1];
-    let facts = peer::probe_device_set(&devices)?;
-    let policy = peer::PeerTopologyPolicy {
-        allow_mixed_compute_capability: false,
-        allow_host_staged_fallback: true,
-        min_cc: peer::ComputeCapability::new(7, 0),
-    };
-    let profiles = peer::probe_peer_link_profiles(&facts);
-    let plan = peer::plan_peer_execution_with_links(&facts, policy, &profiles)
-        .map_err(EngError::BadRequest)?;
-    eprintln!(
-        "minicpm5_pair transport={} reason={}",
-        plan.transport.as_str(),
-        plan.fallback_reason.as_str()
-    );
-    if plan.has_direct_p2p() {
-        peer::enable_qualified_peer_links(&facts, &plan)?;
-    }
-    PeerTransportGroup::open(
-        &devices,
-        &served_admission(),
-        hidden,
-        plan.ring_routes(),
-        false,
-        false,
-        false,
-    )
-}
+use crate::kernels::cuda::record_device_test_passed;
 
 fn kv_row(step: &LoopStep<'_>, pos: usize) -> Result<Vec<Vec<u8>>, EngError> {
     let mut planes = Vec::new();
@@ -59,31 +23,14 @@ fn run(name: &str, model: &MiniCPM5Model) -> Result<(), EngError> {
         ..model.spec()
     };
     let (h, vocab) = (spec.hidden as usize, spec.vocab as usize);
-    let group = open_pair(h)?;
+    let group = open_pair("minicpm5", h)?;
     let contexts: Vec<_> = group.contexts.into_iter().map(Rc::new).collect();
     let file = &model.weights;
     let whole = load_device_weights(&contexts[0], file, spec);
     let mut oracle = open_minicpm5_model(contexts[0].clone(), &whole, spec, 8, false, 16)?;
     oracle.set_exact(true);
-    let layers = recipe::layers(spec);
-    let names = layers[0].tensors();
-    let mut refs: Vec<_> = names.iter().map(String::as_str).collect();
-    refs.extend(["output_norm.weight", "output.weight"]);
-    let fuses = gate_fuses(&layers, spec.head_dim as usize);
-    let load = |rank: usize| {
-        BorrowedLoader::new(&contexts[rank])?.load_sliced_dense(
-            file,
-            &refs,
-            &[],
-            &fuses,
-            LoadOptions {
-                layout: WeightLayout::Native,
-                ..Default::default()
-            },
-            &cuts(spec, rank),
-            0,
-        )
-    };
+    let desc = minicpm5_step_spec(spec, false, false)?;
+    let load = |rank: usize| desc.load_rank(&contexts[rank], file, rank);
     let weights = [load(0)?, load(1)?];
     let open =
         |i: usize| open_minicpm5_model(contexts[i].clone(), &weights[i], local(spec), 8, false, 16);

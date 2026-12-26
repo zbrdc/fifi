@@ -1,9 +1,165 @@
-//! Standalone parity path for two attention ranks. Only plain, dense blocks:
-//! no managed grants, graph replay, routed experts, pooled or dormant sessions.
+//! Standalone parity for sharded attention with replicated DeltaNet and dense FFNs.
+//! No managed grants, graph replay, routed experts, pooled or dormant sessions.
 use super::*;
-use crate::family::step::recipe::{Site, Walk};
+use crate::family::mem::HostLedger;
+use crate::family::mem::tp_placement::AttentionGeometry;
+use crate::family::project::cuda::{
+    BorrowedLoader, CardUploadPlan, LoadOptions, SliceSpec, WeightLayout, served_admission,
+};
+use crate::family::step::recipe::{Scoring, Site, Walk, dense_tensors, tensors};
 use crate::family::step::{spec_host::read_f32_rows, walk};
-use crate::kernels::cuda::peer_ring::{PeerRing, RingMode};
+use crate::kernels::cuda::peer;
+use crate::kernels::cuda::peer_ring::{PeerRing, PeerTransportGroup, RingMode};
+use crate::weights::{GgufWeights, query_gate::GateFuse};
+
+impl StepSpec {
+    /// Split gated rotary attention by whole KV groups. Weights belong to physical
+    /// blocks, not visits. Keep the recipe's per-visit cache slots.
+    pub(crate) fn paired_upload(
+        &self,
+        rank: usize,
+    ) -> Result<(CardUploadPlan, Vec<GateFuse>), EngError> {
+        let s = &self.shape;
+        if rank >= 2
+            || !s.heads_kv.is_multiple_of(2)
+            || !self.has_gate
+            || !self.attn_slot_dims.is_empty()
+            || self.experts.is_some()
+        {
+            return Err(EngError::BadRequest(
+                "paired upload requires two equal gated attention shards and dense FFNs".into(),
+            ));
+        }
+        let width = s.heads_q / 2;
+        let (q, kv) = AttentionGeometry::new(s.heads_q, s.heads_kv, s.head_dim)
+            .and_then(|a| a.projection_ranges(rank * width..(rank + 1) * width))
+            .map_err(EngError::BadRequest)?;
+        let q = q.start as u64..q.end as u64;
+        let kv = kv.start as u64..kv.end as u64;
+        let hidden = 0..s.hidden as u64;
+        let mut plan = CardUploadPlan {
+            names: tensors(&self.layers),
+            ..Default::default()
+        };
+        let mut seen = std::collections::HashMap::new();
+        let mut fuses = Vec::new();
+        for scoring in self.layers.iter().filter_map(|l| l.mixer.scoring()) {
+            let Scoring::Rotary {
+                stem,
+                gate,
+                sinks: None,
+                ..
+            } = scoring
+            else {
+                return Err(EngError::BadRequest(
+                    "unsupported paired attention scoring".into(),
+                ));
+            };
+            if let Some(previous) = seen.insert(stem, gate) {
+                if previous != gate {
+                    return Err(EngError::BadRequest(
+                        "inconsistent repeated attention gate".into(),
+                    ));
+                }
+                continue;
+            }
+            let mut cut = |name, cols, rows| {
+                plan.slices.push((
+                    name,
+                    SliceSpec {
+                        cols,
+                        rows: std::iter::once(rows).collect(),
+                    },
+                ));
+            };
+            let query = if let Some(name) = gate {
+                fuses.extend(scoring.fuses(s.head_dim));
+                cut(name.clone(), hidden.clone(), q.clone());
+                q.clone()
+            } else {
+                // Each stored head interleaves its query and its output gate.
+                let end = q.end.checked_mul(2).ok_or_else(|| {
+                    EngError::BadRequest("paired gated projection overflow".into())
+                })?;
+                2 * q.start..end
+            };
+            cut(format!("{stem}.attn_q.weight"), hidden.clone(), query);
+            for role in ["k", "v"] {
+                cut(
+                    format!("{stem}.attn_{role}.weight"),
+                    hidden.clone(),
+                    kv.clone(),
+                );
+            }
+            cut(
+                format!("{stem}.attn_output.weight"),
+                q.clone(),
+                hidden.clone(),
+            );
+        }
+        if seen.is_empty() {
+            return Err(EngError::BadRequest("no attention to shard".into()));
+        }
+        Ok((plan, fuses))
+    }
+
+    pub(crate) fn load_rank(
+        &self,
+        ctx: &CudaContext,
+        file: &GgufWeights,
+        rank: usize,
+    ) -> Result<CudaWeights, EngError> {
+        let (plan, fuses) = self.paired_upload(rank)?;
+        let (names, cuts) = plan.refs();
+        let dense = dense_tensors(&self.layers, Some("output.weight"));
+        BorrowedLoader::new(ctx)?.load_sliced_dense(
+            file,
+            &names,
+            &dense.iter().map(String::as_str).collect::<Vec<_>>(),
+            &fuses,
+            LoadOptions {
+                layout: WeightLayout::Native,
+                ..Default::default()
+            },
+            &cuts,
+            plan.host_expert_bytes,
+        )
+    }
+}
+
+pub(crate) fn open_pair(family: &str, hidden: usize) -> Result<PeerTransportGroup, EngError> {
+    assert!(
+        HostLedger::worker_grant_raw()?.is_none(),
+        "standalone parity only"
+    );
+    let devices = [0, 1];
+    let facts = peer::probe_device_set(&devices)?;
+    let policy = peer::PeerTopologyPolicy {
+        allow_mixed_compute_capability: false,
+        allow_host_staged_fallback: true,
+        min_cc: peer::ComputeCapability::new(7, 0),
+    };
+    let profiles = peer::probe_peer_link_profiles(&facts);
+    let plan = peer::plan_peer_execution_with_links(&facts, policy, &profiles)
+        .map_err(EngError::BadRequest)?;
+    eprintln!(
+        "{family}_pair transport={} reason={}",
+        plan.transport.as_str(),
+        plan.fallback_reason.as_str()
+    );
+    if plan.has_direct_p2p() {
+        peer::enable_qualified_peer_links(&facts, &plan)?;
+    }
+    PeerTransportGroup::open(
+        &devices,
+        &served_admission(),
+        hidden,
+        plan.ring_routes(),
+        false,
+        false,
+        false,
+    )
+}
 
 pub(crate) struct MixerTrace {
     pub(crate) partials: [Vec<f32>; 2],
@@ -15,6 +171,19 @@ fn check_words(words: [u32; 2]) -> Result<(), EngError> {
         return Err(EngError::ModelOutput(format!(
             "attention rank faults: {words:?}"
         )));
+    }
+    Ok(())
+}
+
+fn attends(layer: &Layer) -> bool {
+    matches!(layer.mixer, Mixer::Attend { .. })
+}
+
+fn check_mixers(a: &[Layer], b: &[Layer]) -> Result<(), EngError> {
+    if !a.iter().any(attends) || !a.iter().map(attends).eq(b.iter().map(attends)) {
+        return Err(EngError::BadRequest(
+            "mismatched or absent attention visits".into(),
+        ));
     }
     Ok(())
 }
@@ -43,17 +212,17 @@ impl LoopStep<'_> {
                 || step.dormant.is_some()
                 || step.active_cow.is_some()
                 || !step.layers.iter().all(|l| {
-                    matches!(l.site, Site::Plain)
-                        && matches!(l.mixer, Mixer::Attend { .. })
+                    matches!(l.site, Site::Plain | Site::Routed { .. })
                         && matches!(l.forward, Forward::Dense(_))
                 })
             {
                 return Err(EngError::BadRequest(
-                    "paired parity needs plain dense attention with exact F16 KV".into(),
+                    "paired parity needs dense FFNs and exact F16 KV".into(),
                 ));
             }
             ensure_rows(pos, 1, step.cache_rows)?;
         }
+        check_mixers(&ranks[0].layers, &ranks[1].layers)?;
         let embed = le_f32(row);
         for step in ranks.iter_mut() {
             step.ensure_cow_writable(pos, pos + 1)?;
@@ -63,7 +232,14 @@ impl LoopStep<'_> {
         }
         let [a, b] = &*ranks;
         let mut trace = Vec::new();
-        walk::paired_attention([&mut Walk(a), &mut Walk(b)], 1, pos, |_| {
+        // Match the traced oracle: don't defer a residual addition to the next visit.
+        a.trace_active.set(true);
+        b.trace_active.set(true);
+        let walked = walk::paired_attention([&mut Walk(a), &mut Walk(b)], 1, pos, |visit| {
+            if !attends(&a.layers[visit]) {
+                // DeltaNet is replicated. Adding the two outputs would double it.
+                return check_words([a.rank_status()?, b.rank_status()?]);
+            }
             let snap = |s: &Self| read_f32_rows(&s.stream, &s.rows.core.mix_out, h);
             let partials = [snap(a)?, snap(b)?];
             let rows = [
@@ -87,12 +263,30 @@ impl LoopStep<'_> {
                 merged: [snap(a)?, snap(b)?],
             });
             Ok(())
-        })?;
+        });
+        a.trace_active.set(false);
+        b.trace_active.set(false);
+        walked?;
         a.head_of_row(0)?;
         b.head_of_row(0)?;
         check_words([a.rank_status()?, b.rank_status()?])?;
         Ok(trace)
     }
+}
+
+#[test]
+fn ranks_must_agree_which_visits_reduce() {
+    use crate::family::step::trunk_recipe::every_nth_attends;
+    let blocks = Blocks {
+        split_delta_inputs: false,
+        experts: false,
+    };
+    let build = |interval| layers(&every_nth_attends(4, interval), blocks).0;
+    let mixed = build(2);
+    check_mixers(&mixed, &build(2)).unwrap();
+    assert!(check_mixers(&mixed, &build(4)).is_err());
+    assert!(check_mixers(&mixed, &mixed[..3]).is_err());
+    assert!(check_mixers(&build(0), &build(0)).is_err());
 }
 
 #[test]
