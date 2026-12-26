@@ -867,13 +867,11 @@ fn demand_reload_tiers(
         for &e in missed {
             let mut victim_non_batch: Option<usize> = None;
             let mut victim_any: Option<usize> = None;
-            for cand in 0..experts {
+            for (cand, &seen) in seen_in_batch.iter().enumerate().take(experts) {
                 if tiers[ti].cold[base + cand] || cand == e {
                     continue;
                 }
-                if !seen_in_batch[cand]
-                    && victim_non_batch.is_none_or(|cur| is_colder(base, cand, cur))
-                {
+                if !seen && victim_non_batch.is_none_or(|cur| is_colder(base, cand, cur)) {
                     victim_non_batch = Some(cand);
                 }
                 if victim_any.is_none_or(|cur| is_colder(base, cand, cur)) {
