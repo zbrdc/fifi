@@ -490,21 +490,7 @@ impl Frame {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn plan_attn_decode(
-    shared: &Shared,
-    s: AttnShape,
-    span: AttnSpan,
-    scale: f32,
-    q: DeviceRange<'_>,
-    proj: Option<DeviceRange<'_>>,
-    k_cache: DeviceRange<'_>,
-    v_cache: DeviceRange<'_>,
-    kv_len_source: KvLenSource<'_>,
-    sinks: Option<DeviceRange<'_>>,
-    out: DeviceRange<'_>,
-    n_splits: usize,
-) -> Result<DecodePlan, EngError> {
+fn validate_attn_decode_geometry(s: AttnShape, span: AttnSpan, scale: f32) -> Result<(), EngError> {
     if !matches!(s.head_dim, 64 | 128 | 256) {
         return Err(EngError::BadRequest(format!(
             "Metal attn_decode requires head_dim in {{64, 128, 256}}, got {}",
@@ -536,7 +522,17 @@ fn plan_attn_decode(
             "Metal attn_decode scale must be finite in (0, {SCALE_LIMIT}), got {scale}"
         )));
     }
+    Ok(())
+}
 
+fn validate_attn_decode_required_ranges(
+    shared: &Shared,
+    s: AttnShape,
+    q: &DeviceRange<'_>,
+    k_cache: &DeviceRange<'_>,
+    v_cache: &DeviceRange<'_>,
+    out: &DeviceRange<'_>,
+) -> Result<(), EngError> {
     let q_need =
         s.m.checked_mul(s.n_head)
             .and_then(|v| v.checked_mul(s.head_dim))
@@ -549,12 +545,21 @@ fn plan_attn_decode(
         .and_then(|v| v.checked_mul(2))
         .ok_or_else(|| EngError::BadRequest("Metal attn_decode cache size overflows".to_owned()))?;
 
-    require_range(shared, "q", &q, q_need, RANGE_ALIGN)?;
-    require_range(shared, "k_cache", &k_cache, cache_need, RANGE_ALIGN)?;
-    require_range(shared, "v_cache", &v_cache, cache_need, RANGE_ALIGN)?;
-    require_range(shared, "out", &out, q_need, RANGE_ALIGN)?;
+    require_range(shared, "q", q, q_need, RANGE_ALIGN)?;
+    require_range(shared, "k_cache", k_cache, cache_need, RANGE_ALIGN)?;
+    require_range(shared, "v_cache", v_cache, cache_need, RANGE_ALIGN)?;
+    require_range(shared, "out", out, q_need, RANGE_ALIGN)?;
+    Ok(())
+}
 
-    let mut flags = 0u32;
+fn resolve_attn_decode_optional<'a>(
+    shared: &Shared,
+    s: AttnShape,
+    fallback: DeviceRange<'a>,
+    proj: Option<DeviceRange<'a>>,
+    sinks: Option<DeviceRange<'a>>,
+    flags: &mut u32,
+) -> Result<(DeviceRange<'a>, usize, DeviceRange<'a>), EngError> {
     let (proj_range, ld) = match proj {
         Some(proj) => {
             let min_ld = s.n_head * 2 * s.head_dim;
@@ -572,21 +577,31 @@ fn plan_attn_decode(
                     EngError::BadRequest("Metal attn_decode proj size overflows".to_owned())
                 })?;
             require_range(shared, "proj", &proj, proj_need, RANGE_ALIGN)?;
-            flags |= FLAG_GATE;
+            *flags |= FLAG_GATE;
             (proj, s.ld)
         }
-        None => (q, 0),
+        None => (fallback, 0),
     };
     let sinks_range = match sinks {
         Some(sinks) => {
             require_range(shared, "sinks", &sinks, s.n_head * 4, RANGE_ALIGN)?;
-            flags |= FLAG_SINKS;
+            *flags |= FLAG_SINKS;
             sinks
         }
-        None => q,
+        None => fallback,
     };
+    Ok((proj_range, ld, sinks_range))
+}
 
-    let (kv_len_binding, imm_kv_len) = match kv_len_source {
+fn resolve_kv_len_source(
+    shared: &Shared,
+    s: AttnShape,
+    span: AttnSpan,
+    q: DeviceRange<'_>,
+    out: DeviceRange<'_>,
+    kv_len_source: KvLenSource<'_>,
+) -> Result<(Binding, i32, u32), EngError> {
+    match kv_len_source {
         KvLenSource::Device(kv_len) => {
             require_range(shared, "kv_len", &kv_len, 4, RANGE_ALIGN)?;
             if overlaps(&out, &kv_len) {
@@ -594,7 +609,7 @@ fn plan_attn_decode(
                     "Metal attn_decode out overlaps kv_len".to_owned(),
                 ));
             }
-            (kv_len.binding(), 0i32)
+            Ok((kv_len.binding(), 0i32, 0))
         }
         KvLenSource::Immediate(kv_len) => {
             let kv_len_i32 = i32::try_from(kv_len).map_err(|_| {
@@ -613,10 +628,35 @@ fn plan_attn_decode(
                     s.m, s.cache_rows
                 )));
             }
-            flags |= FLAG_IMM_KV_LEN;
-            (q.binding(), kv_len_i32)
+            Ok((q.binding(), kv_len_i32, FLAG_IMM_KV_LEN))
         }
-    };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_attn_decode(
+    shared: &Shared,
+    s: AttnShape,
+    span: AttnSpan,
+    scale: f32,
+    q: DeviceRange<'_>,
+    proj: Option<DeviceRange<'_>>,
+    k_cache: DeviceRange<'_>,
+    v_cache: DeviceRange<'_>,
+    kv_len_source: KvLenSource<'_>,
+    sinks: Option<DeviceRange<'_>>,
+    out: DeviceRange<'_>,
+    n_splits: usize,
+) -> Result<DecodePlan, EngError> {
+    validate_attn_decode_geometry(s, span, scale)?;
+    validate_attn_decode_required_ranges(shared, s, &q, &k_cache, &v_cache, &out)?;
+
+    let mut flags = 0u32;
+    let (proj_range, ld, sinks_range) =
+        resolve_attn_decode_optional(shared, s, q, proj, sinks, &mut flags)?;
+    let (kv_len_binding, imm_kv_len, kv_len_flag) =
+        resolve_kv_len_source(shared, s, span, q, out, kv_len_source)?;
+    flags |= kv_len_flag;
 
     for inp in [q, k_cache, v_cache] {
         if overlaps(&out, &inp) {
