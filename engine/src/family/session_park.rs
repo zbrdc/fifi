@@ -424,6 +424,10 @@ pub(crate) enum AnchorKind {
         allow(dead_code, reason = "constructed by branch fork callers and tests")
     )]
     Fork,
+    /// Speculative intermediate `Periodic`/`Block` checkpoint saved before reuse is proven.
+    /// Evicted before sole surviving `TurnPreThink`/`PostDecode` anchors and promoted to
+    /// [`Self::Fork`] on its first restore hit or diverging sibling.
+    Block,
 }
 
 impl AnchorKind {
@@ -2057,7 +2061,9 @@ impl SessionParkConfig {
     pub(crate) fn accepts_anchor_kind(&self, kind: AnchorKind) -> bool {
         match kind {
             AnchorKind::PostDecode => self.active(),
-            AnchorKind::Root | AnchorKind::TurnPreThink | AnchorKind::Fork => self.semantic_anchors,
+            AnchorKind::Root | AnchorKind::TurnPreThink | AnchorKind::Fork | AnchorKind::Block => {
+                self.semantic_anchors
+            }
         }
     }
 
@@ -2330,7 +2336,7 @@ impl SessionParkTelemetry {
     pub(crate) fn record_warm_device_hit(&self, kind: AnchorKind) {
         let hit = match kind {
             AnchorKind::Root => crate::sched::job::PrefixHit::Root,
-            AnchorKind::Fork => crate::sched::job::PrefixHit::Block,
+            AnchorKind::Fork | AnchorKind::Block => crate::sched::job::PrefixHit::Block,
             AnchorKind::TurnPreThink | AnchorKind::PostDecode => crate::sched::job::PrefixHit::Tip,
         };
         self.set_last_restore(hit, crate::sched::job::PrefixSource::Device, 0, 0);
@@ -2507,7 +2513,7 @@ impl SessionParkTelemetry {
             AnchorKind::Root => &self.anchor_hits_root,
             AnchorKind::TurnPreThink => &self.anchor_hits_turn_pre_think,
             AnchorKind::PostDecode => &self.anchor_hits_post_decode,
-            AnchorKind::Fork => &self.anchor_hits_fork,
+            AnchorKind::Fork | AnchorKind::Block => &self.anchor_hits_fork,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -8413,10 +8419,11 @@ impl SessionParkStore {
         existing + extra
     }
 
-    /// Promotes the deepest stored [`AnchorKind::TurnPreThink`] ancestor shared by two mutually
-    /// diverging non-`PostDecode` keys (`incoming_key` and an existing `TurnPreThink`/`Fork`
-    /// anchor) to [`AnchorKind::Fork`]. Sequential `<think>`-stripped turns never false-trigger
-    /// promotion because their `TurnPreThink` anchors remain on a single prefix chain.
+    /// Promotes the deepest stored [`AnchorKind::TurnPreThink`] or [`AnchorKind::Block`] ancestor
+    /// shared by two mutually diverging non-`PostDecode` keys (`incoming_key` and an existing
+    /// `TurnPreThink`/`Fork`/`Block` anchor) to [`AnchorKind::Fork`]. Sequential `<think>`-stripped
+    /// turns never false-trigger promotion because their `TurnPreThink` anchors remain on a single
+    /// prefix chain.
     fn promote_fork_ancestor_for_key(&mut self, incoming_key: &[u32]) -> bool {
         // Precompute namespace-local prefix anchors once (O(A * L)) and sort by (len, idx)
         // so each diverging anchor resolves its deepest shared ancestor in O(log A) instead
@@ -8441,7 +8448,10 @@ impl SessionParkStore {
         let mut promote_indices = Vec::new();
         for other in &self.anchors {
             if other.namespace != self.namespace
-                || !matches!(other.kind, AnchorKind::TurnPreThink | AnchorKind::Fork)
+                || !matches!(
+                    other.kind,
+                    AnchorKind::TurnPreThink | AnchorKind::Fork | AnchorKind::Block
+                )
             {
                 continue;
             }
@@ -8452,8 +8462,10 @@ impl SessionParkStore {
             let pos = prefixes.partition_point(|&(len, _)| len <= lcp);
             if pos > 0 {
                 let idx = prefixes[pos - 1].1;
-                if self.anchors[idx].kind == AnchorKind::TurnPreThink
-                    && !promote_indices.contains(&idx)
+                if matches!(
+                    self.anchors[idx].kind,
+                    AnchorKind::TurnPreThink | AnchorKind::Block
+                ) && !promote_indices.contains(&idx)
                 {
                     promote_indices.push(idx);
                 }
@@ -8498,7 +8510,12 @@ impl SessionParkStore {
             })
         })
         .or_else(|| {
-            // 4. Once every remaining chain holds a single leaf anchor, evict pure LRU across
+            // 4. Evict unshared speculative Block anchors before dropping any active user's sole
+            //    surviving TurnPreThink/PostDecode anchor; reused/diverged Blocks promote to Fork.
+            oldest_of(&|a| a.kind == AnchorKind::Block)
+        })
+        .or_else(|| {
+            // 5. Once every remaining chain holds a single leaf anchor, evict pure LRU across
             //    TurnPreThink and PostDecode so a freshly parked PostDecode is not evicted behind
             //    a stale TurnPreThink belonging to another user.
             oldest_of(&|a| matches!(a.kind, AnchorKind::TurnPreThink | AnchorKind::PostDecode))
@@ -8544,9 +8561,17 @@ impl SessionParkStore {
             if self.anchors[pos].kind == AnchorKind::Root {
                 anchor.kind = AnchorKind::Root;
             } else if self.anchors[pos].kind == AnchorKind::Fork
-                && anchor.kind == AnchorKind::TurnPreThink
+                && matches!(anchor.kind, AnchorKind::TurnPreThink | AnchorKind::Block)
             {
                 anchor.kind = AnchorKind::Fork;
+            } else if self.anchors[pos].kind == AnchorKind::TurnPreThink
+                && anchor.kind == AnchorKind::Block
+            {
+                anchor.kind = AnchorKind::TurnPreThink;
+            } else if self.anchors[pos].kind == AnchorKind::PostDecode
+                && anchor.kind == AnchorKind::Block
+            {
+                anchor.kind = AnchorKind::PostDecode;
             }
             let old = self.anchors.remove(pos);
             let old_id = self.anchor_ids.remove(pos);
@@ -8556,7 +8581,10 @@ impl SessionParkStore {
             recycle_gdn_snapshot_arc(&mut self.gdn_buf_pool, old.gdn);
         }
 
-        if matches!(anchor.kind, AnchorKind::TurnPreThink | AnchorKind::Fork) {
+        if matches!(
+            anchor.kind,
+            AnchorKind::TurnPreThink | AnchorKind::Fork | AnchorKind::Block
+        ) {
             self.promote_fork_ancestor_for_key(&anchor.key);
         }
 
@@ -8586,7 +8614,8 @@ impl SessionParkStore {
             }
         }
 
-        let inc_non_root = (anchor.kind != AnchorKind::Root).then_some(anchor.key.as_ref());
+        let inc_non_root = (!matches!(anchor.kind, AnchorKind::Root | AnchorKind::Block))
+            .then_some(anchor.key.as_ref());
         while self.anchors.len() >= self.config.max_entries
             || self.total_gdn_bytes().saturating_add(new_bytes) > self.config.gdn_budget_bytes
         {
@@ -8787,9 +8816,11 @@ impl SessionParkStore {
         // attention state is preserved without deferred partial-block state.
         let effective_hint = match (hint, kind, self.config.semantic_anchors) {
             (SaveHint::DeferBlocks { .. }, _, false)
-            | (SaveHint::DeferBlocks { .. }, AnchorKind::Root | AnchorKind::Fork, _) => {
-                SaveHint::Full
-            }
+            | (
+                SaveHint::DeferBlocks { .. },
+                AnchorKind::Root | AnchorKind::Fork | AnchorKind::Block,
+                _,
+            ) => SaveHint::Full,
             (h, _, _) => h,
         };
         let export_blocks = match effective_hint {
@@ -8871,7 +8902,9 @@ impl SessionParkStore {
                             block_chunks[(run_start + offset) * global_slots + global_ord];
                         if let Err(err) = self.insert_ram_block_in_tx(&mut tx, blk_cid, bytes) {
                             self.rollback_save(tx);
-                            let inc_non_root = (kind != AnchorKind::Root).then_some(key);
+                            let inc_non_root =
+                                (!matches!(kind, AnchorKind::Root | AnchorKind::Block))
+                                    .then_some(key);
                             // Preserve NVMe-pinned anchors under genuine NVMe quota exhaustion (pinned by
                             // `honeycomb_nvme_pinned_quota_exhaustion_and_orphan_slab_recovery`); only
                             // RAM-only stores evict existing anchors to admit new RAM blocks.
@@ -9217,6 +9250,9 @@ impl SessionParkStore {
         self.anchor_seq = self.anchor_seq.wrapping_add(1);
         if let Some(slot) = self.anchors.get_mut(idx) {
             slot.last_used_seq = self.anchor_seq;
+            if slot.kind == AnchorKind::Block {
+                slot.kind = AnchorKind::Fork;
+            }
         }
         let vram_only = anchor.full_blocks > 0 && timings.is_empty();
         let mut nvme_bytes = 0u64;
@@ -9257,7 +9293,7 @@ impl SessionParkStore {
         }
         let hit = match anchor.kind {
             AnchorKind::Root => crate::sched::job::PrefixHit::Root,
-            AnchorKind::Fork => crate::sched::job::PrefixHit::Block,
+            AnchorKind::Fork | AnchorKind::Block => crate::sched::job::PrefixHit::Block,
             AnchorKind::TurnPreThink | AnchorKind::PostDecode => crate::sched::job::PrefixHit::Tip,
         };
         let source = if nvme_bytes > 0 {
@@ -23852,5 +23888,117 @@ mod tests {
         assert_eq!(checks, 2);
         assert_eq!(stager.items.len(), 2);
         assert_eq!(stager.verified_budget_left, Some(0));
+    }
+
+    #[test]
+    fn speculative_block_anchor_evicts_before_leaf_and_promotes_to_fork_on_reuse_or_diverge() {
+        let (ns, ident) = test_ns_and_ident();
+        let cfg = SessionParkConfig {
+            session_park: true,
+            park_mode: Some(SessionParkMode::Auto),
+            semantic_anchors: true,
+            max_entries: 8,
+            gdn_budget_bytes: 64 * 1024,
+            park_budget_bytes: 64 * 1024,
+            block_tokens: 128,
+            ..SessionParkConfig::default()
+        };
+        let mut store =
+            SessionParkStore::new_host(cfg.clone(), ns, ident.clone(), 1, 1, 2, 32, true)
+                .expect("store");
+        let mk_anchor = |key: Vec<u32>, kind, seq| SemanticGdnAnchor {
+            namespace: ns,
+            key: Arc::from(key),
+            kind,
+            full_blocks: 0,
+            block_chunks: Arc::from(Vec::new()),
+            tail_rows: 0,
+            tail_kv: Arc::from(Vec::new()),
+            local_window_kv: Arc::from(Vec::new()),
+            gdn: Arc::new(GdnSnapshot {
+                buffers: Vec::new(),
+            }),
+            last_used_seq: seq,
+            vram_owner_slot: None,
+        };
+
+        // 4 sole surviving user TurnPreThink anchors + 4 speculative Block anchors (8/8 full).
+        for i in 0u32..4 {
+            store.push_anchor(mk_anchor(
+                vec![100 + i, 1, 2],
+                AnchorKind::TurnPreThink,
+                u64::from(i + 1),
+            ));
+        }
+        for i in 0u32..4 {
+            store.push_anchor(mk_anchor(
+                vec![200 + i, 1, 2],
+                AnchorKind::Block,
+                u64::from(10 + i),
+            ));
+        }
+        // Oldest speculative Block (idx 4) is evicted before older sole TurnPreThink (seq 1..4).
+        assert_eq!(store.pick_anchor_victim(None), Some(4));
+
+        // Restoring a speculative Block promotes it to Fork, protecting it above sole TurnPreThink.
+        let hit_anchor = store.anchors[4].clone();
+        store.commit_loaded_restore(4, &hit_anchor, Vec::new());
+        assert_eq!(store.anchors[4].kind, AnchorKind::Fork);
+        assert_eq!(store.pick_anchor_victim(None), Some(5));
+
+        // Committing a diverging sibling sharing a prefix covering a Block promotes it to Fork.
+        store.push_anchor(mk_anchor(vec![300, 1, 2, 3], AnchorKind::Block, 50));
+        store.push_anchor(mk_anchor(
+            vec![300, 1, 2, 3, 4, 99],
+            AnchorKind::TurnPreThink,
+            51,
+        ));
+        assert!(store.promote_fork_ancestor_for_key(&[300, 1, 2, 3, 4, 77]));
+        let promoted = store
+            .anchors
+            .iter()
+            .find(|a| a.key.as_ref() == [300, 1, 2, 3])
+            .expect("block anchor");
+        assert_eq!(promoted.kind, AnchorKind::Fork);
+
+        // Incoming speculative Block extending a sole PostDecode must evict a tier-4 Block,
+        // never its own chain's sole surviving leaf, and must not downgrade PostDecode on exact key.
+        let mut chain_store =
+            SessionParkStore::new_host(cfg, ns, ident, 1, 1, 2, 32, true).expect("store");
+        chain_store.push_anchor(mk_anchor(vec![400, 1, 2], AnchorKind::PostDecode, 1));
+        for i in 0u32..7 {
+            chain_store.push_anchor(mk_anchor(
+                vec![500 + i, 1, 2],
+                AnchorKind::Block,
+                u64::from(10 + i),
+            ));
+        }
+        assert!(
+            chain_store
+                .commit_anchor(
+                    mk_anchor(vec![400, 1, 2, 3, 4], AnchorKind::Block, 20),
+                    None
+                )
+                .expect("commit extending block")
+        );
+        assert!(
+            chain_store
+                .anchors
+                .iter()
+                .any(|a| a.key.as_ref() == [400, 1, 2] && a.kind == AnchorKind::PostDecode),
+            "sole PostDecode must survive speculative Block extending its chain"
+        );
+        assert!(
+            chain_store
+                .commit_anchor(mk_anchor(vec![400, 1, 2], AnchorKind::Block, 21), None)
+                .expect("commit duplicate key block")
+        );
+        assert!(
+            chain_store
+                .anchors
+                .iter()
+                .any(|a| a.key.as_ref() == [400, 1, 2] && a.kind == AnchorKind::PostDecode),
+            "duplicate-key Block must not downgrade PostDecode"
+        );
     }
 }

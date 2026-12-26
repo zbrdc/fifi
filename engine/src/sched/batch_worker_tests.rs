@@ -4455,15 +4455,67 @@ fn honeycomb_block_anchors_switch_retains_periodic_and_block_fork_anchors() {
         )
         .expect("periodic on")
     );
+    {
+        let tr = lock(&log);
+        assert!(
+            tr.saves.is_empty(),
+            "memory-only parking skips legacy save_prefix for uncoalesced Periodic/Block"
+        );
+        assert_eq!(
+            tr.semantic_saves,
+            vec![(128, AnchorKind::Block), (128, AnchorKind::Block)]
+        );
+    }
+    assert!(
+        crate::sched::worker::run_save_point_for(
+            &mut fake,
+            &row,
+            &span,
+            SaveKind::Block,
+            false,
+            &cancel,
+            true,
+            true,
+        )
+        .expect("coalesced block saves Fork")
+    );
+    assert_eq!(
+        lock(&log).semantic_saves,
+        vec![
+            (128, AnchorKind::Block),
+            (128, AnchorKind::Block),
+            (128, AnchorKind::Fork),
+        ]
+    );
+
+    // Disk-tier configs with entries < 2 lifted only for block_anchors skip legacy save_prefix on
+    // Periodic/Block cuts while still saving speculative AnchorKind::Block.
+    lock(&log).saves.clear();
+    lock(&log).semantic_saves.clear();
+    fake.has_disk_tier = true;
+    fake.prefix_limits_override = Some(StoreLimits {
+        roots: 1,
+        entries: 1,
+    });
+    assert!(
+        crate::sched::worker::run_save_point_for(
+            &mut fake,
+            &row,
+            &span,
+            SaveKind::Block,
+            false,
+            &cancel,
+            false,
+            true,
+        )
+        .expect("disk block on")
+    );
     let tr = lock(&log);
     assert!(
         tr.saves.is_empty(),
-        "memory-only parking skips legacy save_prefix"
+        "disk tier with entries<2 must not double-export speculative Block cuts"
     );
-    assert_eq!(
-        tr.semantic_saves,
-        vec![(128, AnchorKind::Fork), (128, AnchorKind::Fork)]
-    );
+    assert_eq!(tr.semantic_saves, vec![(128, AnchorKind::Block)]);
 }
 
 #[test]

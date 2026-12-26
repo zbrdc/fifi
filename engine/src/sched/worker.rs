@@ -2204,9 +2204,8 @@ pub(super) fn block_anchors_enabled_from_raw(raw: Option<&str>) -> bool {
 }
 
 /// Default-off boolean opt-in (`FIFI_HONEYCOMB_BLOCK_ANCHORS`, default `false`,
-/// `0`/`false`/`off`/`no` rollback) that retains `SaveKind::Periodic` and `SaveKind::Block` save
-/// points as [`AnchorKind::Fork`] anchors under semantic-anchor session parking so prompts sharing
-/// a long prefix recover past divergence.
+/// `0`/`false`/`off`/`no` roll back). Saves uncoalesced `SaveKind::Periodic` and `SaveKind::Block`
+/// cuts as speculative [`AnchorKind::Block`] anchors under semantic-anchor session parking.
 pub(super) fn block_anchors_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
@@ -2227,7 +2226,7 @@ pub(super) fn block_anchors_enabled() -> bool {
         if on {
             let shown = trimmed.unwrap_or("1");
             eprintln!(
-                "sched: honeycomb.block_anchors = on ({BLOCK_ANCHORS_VAR}={shown}, Periodic+Block saved as Fork anchors)"
+                "sched: honeycomb.block_anchors = on ({BLOCK_ANCHORS_VAR}={shown}, Periodic+Block saved as speculative Block anchors)"
             );
         }
         on
@@ -2298,18 +2297,22 @@ pub(super) fn run_save_point_for<E: ExecutorOps>(
     block_anchors: bool,
 ) -> Result<bool, EngError> {
     let mut saved = false;
+    let disk_allows_kind = !matches!(kind, SaveKind::Periodic | SaveKind::Block)
+        || executor.prefix_limits().entries >= 2
+        || coalesce_save;
     if ((!executor.semantic_anchors_armed() || executor.has_disk_tier())
         || (coalesce_save && executor.prefix_limits().entries > 0))
         && (kind != SaveKind::Root || executor.prefix_limits().roots > 0)
+        && disk_allows_kind
     {
         saved = executor.save_prefix(session, span_toks, kind)?;
     }
-    let intermediate_anchor = coalesce_save || block_anchors;
     if executor.semantic_anchors_armed() && !retried {
         let anchor_kind = match kind {
             SaveKind::Root => Some(AnchorKind::Root),
             SaveKind::Tip => Some(AnchorKind::TurnPreThink),
-            SaveKind::Periodic | SaveKind::Block if intermediate_anchor => Some(AnchorKind::Fork),
+            SaveKind::Periodic | SaveKind::Block if coalesce_save => Some(AnchorKind::Fork),
+            SaveKind::Periodic | SaveKind::Block if block_anchors => Some(AnchorKind::Block),
             SaveKind::Periodic | SaveKind::Block => None,
         };
         if let Some(anchor_kind) = anchor_kind
