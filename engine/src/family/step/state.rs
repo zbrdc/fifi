@@ -980,6 +980,12 @@ impl State<DefaultBuffer> {
         }
     }
 
+    /// Recurrent mixer flavor carried by this state.
+    #[cfg(feature = "native-cuda")]
+    pub(crate) fn recurrent_kind(&self) -> Option<RecurrentKind> {
+        self.recurrent_kind
+    }
+
     /// Returns actual physical device bytes allocated across `(global_kv, sliding_window_kv, recurrent_state)`.
     #[cfg(feature = "native-cuda")]
     pub(crate) fn category_backed_bytes(&self) -> (u64, u64, u64) {

@@ -6132,9 +6132,6 @@ impl AttentionVisitMeta {
 }
 
 /// Recurrent state flavor carried alongside attention visits in [`GdnSnapshot`].
-///
-/// Mamba/SSM state is intentionally omitted until its exact state semantics and restoration
-/// verification are implemented and qualified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RecurrentKind {
     /// No recurrent state (`buffers` empty).
@@ -6150,6 +6147,12 @@ pub(crate) enum RecurrentKind {
         )
     )]
     ConvOnly,
+    /// Mamba-2/SSM mixer (conv ring and SSM state buffers per recurrent slot). Served qualification remains pending.
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        allow(dead_code, reason = "used by Mamba-2 step-state Honeycomb integration")
+    )]
+    Mamba,
 }
 
 /// Physical row spans `(physical_start_row, count)` covering the live trailing
@@ -10828,6 +10831,17 @@ impl SessionParkStore {
                 .map_err(|_| bad_request("head_dim overflows usize"))?;
             (single, hkv, hd, q8, first.transform)
         };
+        let recurrent_kind = match state.recurrent_kind() {
+            Some(StepRecurrentKind::DeltaNet) => RecurrentKind::DeltaNet,
+            Some(StepRecurrentKind::DeltaProduct) => {
+                return Err(bad_request(
+                    "SessionParkStore does not support RecurrentKind::DeltaProduct",
+                ));
+            }
+            Some(StepRecurrentKind::Conv) => RecurrentKind::ConvOnly,
+            Some(StepRecurrentKind::Mamba) => RecurrentKind::Mamba,
+            None => RecurrentKind::None,
+        };
         let instance_id = NEXT_STORE_INSTANCE.fetch_add(1, Ordering::Relaxed);
         let (ns_spec, ns, ident) = namespace_for_step_state(
             header,
@@ -10836,6 +10850,7 @@ impl SessionParkStore {
             (attend_slots, delta_slots, heads_kv, head_dim),
             (q8_kv, single_plane),
             kv_transform,
+            recurrent_kind,
             cfg.block_tokens,
             instance_id,
         );
@@ -10852,6 +10867,9 @@ impl SessionParkStore {
             single_plane,
         )?
         .with_namespace_spec(ns_spec);
+        // `new_cuda_with_planes` defaults `recurrent_kind` to `DeltaNet`/`None` and does not
+        // validate by kind; override with the explicit state mixer kind hashed above.
+        store.recurrent_kind = recurrent_kind;
         store.kv_transform = kv_transform;
         store.instance_id = instance_id;
         Ok(store)
@@ -13129,6 +13147,19 @@ fn zero_loop_step_kv_from_row(
 }
 
 #[cfg(any(test, feature = "native-cuda"))]
+fn mix_step_state_recurrent_digest(base: [u8; 32], kind: RecurrentKind) -> [u8; 32] {
+    let tag: &[u8] = match kind {
+        RecurrentKind::None | RecurrentKind::DeltaNet => return base,
+        RecurrentKind::ConvOnly => b"fifi-step-state-recurrent-conv-v1:",
+        RecurrentKind::Mamba => b"fifi-step-state-recurrent-mamba-v1:",
+    };
+    let mut h = crate::digest::FastSha256::new();
+    h.update(tag);
+    h.update(&base);
+    h.finalize()
+}
+
+#[cfg(any(test, feature = "native-cuda"))]
 #[allow(clippy::too_many_arguments)]
 fn namespace_for_step_state(
     header: &GgufHeader,
@@ -13137,6 +13168,7 @@ fn namespace_for_step_state(
     geometry: (usize, usize, usize, usize),
     flags: (bool, bool),
     kv_transform: crate::family::kv_format::KvTransformMeta,
+    recurrent_kind: RecurrentKind,
     block_tokens: usize,
     instance_id: u64,
 ) -> (CausalNamespaceSpec, CausalChunkNamespace, ParkIdentity) {
@@ -13188,7 +13220,10 @@ fn namespace_for_step_state(
         rope_factor,
         original_context,
     };
-    let layout_digest = rope_spec.digest_with_transform(!single_plane, kv_transform);
+    let layout_digest = mix_step_state_recurrent_digest(
+        rope_spec.digest_with_transform(!single_plane, kv_transform),
+        recurrent_kind,
+    );
     let (model_digest, gguf_tok_digest) = gguf_model_and_tokenizer_digests(header);
     let (tokenizer_digest, adapter_digest) = step_text_digests(gguf_tok_digest, text_identity);
 
@@ -14087,6 +14122,7 @@ fn namespace_for_mixed_device(
         RecurrentKind::None => 0,
         RecurrentKind::DeltaNet => 1,
         RecurrentKind::ConvOnly => 2,
+        RecurrentKind::Mamba => 3,
     };
     layout_hasher.update(&[rec_tag]);
     for v in visit_meta {
@@ -20548,6 +20584,7 @@ mod tests {
                 (10, 30, 2, 256),
                 (true, false),
                 tx,
+                RecurrentKind::DeltaNet,
                 128,
                 7,
             )
@@ -24003,6 +24040,123 @@ mod tests {
                 .iter()
                 .any(|a| a.key.as_ref() == [400, 1, 2] && a.kind == AnchorKind::PostDecode),
             "duplicate-key Block must not downgrade PostDecode"
+        );
+    }
+
+    #[test]
+    fn mamba_recurrent_kind_isolates_namespaces_and_preserves_deltanet_digests() {
+        let base = [0x42u8; 32];
+        assert_eq!(
+            mix_step_state_recurrent_digest(base, RecurrentKind::None),
+            base
+        );
+        assert_eq!(
+            mix_step_state_recurrent_digest(base, RecurrentKind::DeltaNet),
+            base
+        );
+        let mamba_digest = mix_step_state_recurrent_digest(base, RecurrentKind::Mamba);
+        let conv_digest = mix_step_state_recurrent_digest(base, RecurrentKind::ConvOnly);
+        assert_ne!(mamba_digest, base);
+        assert_ne!(conv_digest, base);
+        assert_ne!(mamba_digest, conv_digest);
+
+        let text_id = TokenizerIdentity {
+            tokenizer_json: [1u8; 32],
+            tokenizer_config_json: [2u8; 32],
+            generation_config_json: [3u8; 32],
+            chat_template_jinja: [4u8; 32],
+        };
+        let meta = vec![AttentionVisitMeta {
+            kind: AttentionVisitKind::Global,
+            row_bytes: 512,
+        }];
+        let (_, _, spec_delta) = namespace_for_mixed_device(
+            "mamba-test",
+            "00",
+            &text_id,
+            "q8",
+            &meta,
+            RecurrentKind::DeltaNet,
+            "q8",
+            128,
+            1,
+        );
+        let (ns_mamba, ident_mamba, spec_mamba) = namespace_for_mixed_device(
+            "mamba-test",
+            "00",
+            &text_id,
+            "q8",
+            &meta,
+            RecurrentKind::Mamba,
+            "q8",
+            128,
+            1,
+        );
+        assert_ne!(
+            spec_delta.rope_and_layout_digest,
+            spec_mamba.rope_and_layout_digest
+        );
+        let cfg = SessionParkConfig {
+            session_park: true,
+            semantic_anchors: true,
+            max_entries: 4,
+            block_tokens: 128,
+            gdn_budget_bytes: 4096,
+            park_budget_bytes: 4096,
+            nvme_dir: None,
+            ..SessionParkConfig::default()
+        };
+        let store = SessionParkStore::new_host_mixed(
+            cfg,
+            ns_mamba,
+            ident_mamba,
+            meta,
+            1,
+            RecurrentKind::Mamba,
+            2,
+            128,
+            true,
+            false,
+            128 * 512 * 2,
+        )
+        .expect("mamba mixed host store");
+        assert_eq!(store.recurrent_kind(), RecurrentKind::Mamba);
+
+        let mut hdr_bytes = [0u8; 24];
+        hdr_bytes[..4].copy_from_slice(b"GGUF");
+        hdr_bytes[4..8].copy_from_slice(&3u32.to_le_bytes());
+        let header =
+            crate::weights::GgufHeader::parse(&mut &hdr_bytes[..], hdr_bytes.len() as u64, 1024)
+                .expect("parse minimal GGUF header");
+        let pos_enc = crate::family::step::layout::PositionEncoding::None;
+        let step_ns = |kind: RecurrentKind| {
+            namespace_for_step_state(
+                &header,
+                &text_id,
+                &pos_enc,
+                (6, 23, 2, 128),
+                (true, false),
+                crate::family::kv_format::KvTransformMeta::NONE,
+                kind,
+                128,
+                7,
+            )
+            .0
+        };
+        let s_delta = step_ns(RecurrentKind::DeltaNet);
+        let s_mamba = step_ns(RecurrentKind::Mamba);
+        let s_conv = step_ns(RecurrentKind::ConvOnly);
+        assert_ne!(
+            s_delta.rope_and_layout_digest,
+            s_mamba.rope_and_layout_digest
+        );
+        assert_ne!(
+            s_delta.rope_and_layout_digest,
+            s_conv.rope_and_layout_digest
+        );
+        assert_ne!(
+            s_mamba.rope_and_layout_digest,
+            s_conv.rope_and_layout_digest
         );
     }
 }
