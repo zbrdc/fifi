@@ -163,27 +163,8 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
     } else {
         &without_purge
     };
-    // The simplified startup is a front end to the same path: it builds
-    // a normal in-memory `Config` and everything downstream (key check,
-    // listen validation, engine start, serving) is the `--config` path.
-    let simplified = !args.iter().any(|arg| arg == "--config")
-        && (served || args.first().map(String::as_str) == Some("--model"));
-    let config = if simplified {
-        // `serve --help` (and `--model <path> --help`) prints the serve flags and stops, before
-        // any resolution: asking what a flag means must never start a download.
-        if args.iter().any(|arg| arg == "--help" || arg == "-h") {
-            println!("{}", crate::server::model_serve::USAGE);
-            return Ok(());
-        }
-        let parsed = crate::server::model_serve::parse_args(args)?;
-        let config = crate::server::model_serve::build_config(&parsed)?;
-        if parsed.print_config {
-            println!("{}", crate::server::model_serve::config_json(&config));
-            return Ok(());
-        }
-        config
-    } else {
-        Config::from_file(&config_path(args)?)?
+    let Some((config, simplified)) = load_cli_config(args, served)? else {
+        return Ok(());
     };
     // One hardware capability record per engine start, computed here - after the arguments and
     // the configuration are known good, so a failed invocation prints no record. It is written
@@ -221,24 +202,100 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
         let _inside_runtime = runtime.enter();
         shutdown_signal()
     };
-    let (engines, entries, residency) = if config.residency.is_some() {
-        let manager = Arc::new(super::residency::ResidencyManager::from_config(&config)?);
+    let (engines, entries, residency) = start_residency_or_engines(&runtime, &config)?;
+    let state = build_app_state(&config, &key, bound, entries, residency)?;
+    attach_nvml_telemetry(&state)?;
+    // Boot lines for the warm-turn and seeded-retry flips share polarity with request paths.
+    log_env_flip(
+        "warm turns",
+        "ENGINESRV_WARM_TURNS",
+        crate::server::chat::warm_flag_on(),
+        std::env::var("ENGINESRV_WARM_TURNS"),
+    );
+    log_env_flip(
+        "seeded retries",
+        "ENGINESRV_SEED_RESENDS",
+        crate::env_switch::env_allows_default_on("ENGINESRV_SEED_RESENDS"),
+        std::env::var("ENGINESRV_SEED_RESENDS"),
+    );
+    // A cat for the human at a terminal; a piped or redirected log never sees one
+    // (a launcher that allocates a pty still captures it).
+    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+        eprintln!("{}", crate::cats::AWAKE);
+    }
+    println!("fifisrv listening on {bound}");
+    let served = runtime.block_on(serve(listener, state, shutdown));
+    let mut failures = Vec::new();
+    for (config, engine) in config.engines.iter().zip(engines) {
+        failures.extend(shutdown_failure(&config.id, &engine.shutdown()));
+    }
+    outcome(served, failures)
+}
+
+fn load_cli_config(args: &[String], served: bool) -> Result<Option<(Config, bool)>, StartupError> {
+    // The simplified startup is a front end to the same path: it builds
+    // a normal in-memory `Config` and everything downstream (key check,
+    // listen validation, engine start, serving) is the `--config` path.
+    let simplified = !args.iter().any(|arg| arg == "--config")
+        && (served || args.first().map(String::as_str) == Some("--model"));
+    let config = if simplified {
+        // `serve --help` (and `--model <path> --help`) prints the serve flags and stops, before
+        // any resolution: asking what a flag means must never start a download.
+        if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+            println!("{}", crate::server::model_serve::USAGE);
+            return Ok(None);
+        }
+        let parsed = crate::server::model_serve::parse_args(args)?;
+        let config = crate::server::model_serve::build_config(&parsed)?;
+        if parsed.print_config {
+            println!("{}", crate::server::model_serve::config_json(&config));
+            return Ok(None);
+        }
+        config
+    } else {
+        Config::from_file(&config_path(args)?)?
+    };
+    Ok(Some((config, simplified)))
+}
+
+fn start_residency_or_engines(
+    runtime: &tokio::runtime::Runtime,
+    config: &Config,
+) -> Result<
+    (
+        Vec<Engine>,
+        Vec<EngineEntry>,
+        Option<Arc<super::residency::ResidencyManager>>,
+    ),
+    StartupError,
+> {
+    if config.residency.is_some() {
+        let manager = Arc::new(super::residency::ResidencyManager::from_config(config)?);
         if let Some(initial) = manager.initial_engine().map(str::to_string) {
             let mgr = Arc::clone(&manager);
             let _lease = runtime
                 .block_on(mgr.ensure_resident(&initial))
                 .map_err(|refusal| StartupError(refusal.message))?;
         }
-        (Vec::new(), Vec::new(), Some(manager))
+        Ok((Vec::new(), Vec::new(), Some(manager)))
     } else {
-        let (engines, entries) = start_engines(&config)?;
+        let (engines, entries) = start_engines(config)?;
         if !cfg!(test) {
             spawn_stage_reporter(&entries);
         }
-        (engines, entries, None)
-    };
+        Ok((engines, entries, None))
+    }
+}
+
+fn build_app_state(
+    config: &Config,
+    key: &str,
+    bound: std::net::SocketAddr,
+    entries: Vec<EngineEntry>,
+    residency: Option<Arc<super::residency::ResidencyManager>>,
+) -> Result<Arc<AppState>, StartupError> {
     let tenant_keys = config.tenant_keys(|name| std::env::var(name).ok())?;
-    let mut state = AppState::new(&key, entries)
+    let mut state = AppState::new(key, entries)
         .with_tenant_keys(tenant_keys)
         .with_tenant_namespaces(config.tenant_namespaces.clone());
     if let Some(manager) = residency {
@@ -280,63 +337,39 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
             ));
         }
     }
-    let state = Arc::new(state);
-    {
-        let weak = Arc::downgrade(&state);
-        let has_active_work = Arc::new(move || {
-            weak.upgrade().is_some_and(|st| {
-                st.entries().into_iter().any(|entry| {
-                    let snap = entry.handle.metrics_snapshot();
-                    snap.live > 0 || snap.queued > 0
-                })
+    Ok(Arc::new(state))
+}
+
+fn attach_nvml_telemetry(state: &Arc<AppState>) -> Result<(), StartupError> {
+    let weak = Arc::downgrade(state);
+    let has_active_work = Arc::new(move || {
+        weak.upgrade().is_some_and(|st| {
+            st.entries().into_iter().any(|entry| {
+                let snap = entry.handle.metrics_snapshot();
+                snap.live > 0 || snap.queued > 0
             })
-        });
-        if let Some(sampler) =
-            super::nvml::NvmlSampler::start_from_env(state.serving_counters(), has_active_work)
-                .map_err(|error| StartupError(error.describe()))?
-        {
-            state.attach_nvml_telemetry(sampler);
-        }
+        })
+    });
+    if let Some(sampler) =
+        super::nvml::NvmlSampler::start_from_env(state.serving_counters(), has_active_work)
+            .map_err(|error| StartupError(error.describe()))?
+    {
+        state.attach_nvml_telemetry(sampler);
     }
-    // One boot line for the warm-turn flip: the effective state and how to
-    // roll it back. The polarity comes from the SAME function the request
-    // path uses, so the banner can never disagree with the requests.
-    let warm_on = crate::server::chat::warm_flag_on();
-    let warm_state = if warm_on { "ON" } else { "OFF" };
-    match std::env::var("ENGINESRV_WARM_TURNS") {
-        Ok(value) => eprintln!("warm turns: {warm_state} (ENGINESRV_WARM_TURNS={value})"),
+    Ok(())
+}
+
+fn log_env_flip(label: &str, var: &str, enabled: bool, raw: Result<String, std::env::VarError>) {
+    let state = if enabled { "ON" } else { "OFF" };
+    match raw {
+        Ok(value) => eprintln!("{label}: {state} ({var}={value})"),
         Err(std::env::VarError::NotPresent) => {
-            eprintln!("warm turns: {warm_state} (default; ENGINESRV_WARM_TURNS=0 disables)");
+            eprintln!("{label}: {state} (default; {var}=0 disables)");
         }
         Err(std::env::VarError::NotUnicode(_)) => {
-            eprintln!("warm turns: {warm_state} (ENGINESRV_WARM_TURNS is not valid UTF-8)");
+            eprintln!("{label}: {state} ({var} is not valid UTF-8)");
         }
     }
-    // The seeded-retry flip reports next to it, from the SAME function the cache
-    // constructor uses, so the banner can never disagree with the requests.
-    let seed_on = crate::env_switch::env_allows_default_on("ENGINESRV_SEED_RESENDS");
-    let seed_state = if seed_on { "ON" } else { "OFF" };
-    match std::env::var("ENGINESRV_SEED_RESENDS") {
-        Ok(value) => eprintln!("seeded retries: {seed_state} (ENGINESRV_SEED_RESENDS={value})"),
-        Err(std::env::VarError::NotPresent) => {
-            eprintln!("seeded retries: {seed_state} (default; ENGINESRV_SEED_RESENDS=0 disables)");
-        }
-        Err(std::env::VarError::NotUnicode(_)) => {
-            eprintln!("seeded retries: {seed_state} (ENGINESRV_SEED_RESENDS is not valid UTF-8)");
-        }
-    }
-    // A cat for the human at a terminal; a piped or redirected log never sees one
-    // (a launcher that allocates a pty still captures it).
-    if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
-        eprintln!("{}", crate::cats::AWAKE);
-    }
-    println!("fifisrv listening on {bound}");
-    let served = runtime.block_on(serve(listener, state, shutdown));
-    let mut failures = Vec::new();
-    for (config, engine) in config.engines.iter().zip(engines) {
-        failures.extend(shutdown_failure(&config.id, &engine.shutdown()));
-    }
-    outcome(served, failures)
 }
 
 fn outcome(served: Result<(), StartupError>, failures: Vec<String>) -> Result<(), StartupError> {
