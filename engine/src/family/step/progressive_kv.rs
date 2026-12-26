@@ -220,17 +220,10 @@ impl StepProgressiveKvEnv {
             phase_residency,
         )?;
         out.phase_override_enabled = phase_override.or(phase_residency.env_override);
-        // TODO(progressive-kv-step-reader): share one parse with phase_residency.rs.
         if let Some(raw) =
             read(crate::family::mem::phase_residency::ENV_PROGRESSIVE_KV_STEP_TOKENS)?
         {
-            let v: usize = raw.trim().parse().map_err(|_| {
-                bad_request(format!(
-                    "{}={raw:?} is not a non-negative integer",
-                    crate::family::mem::phase_residency::ENV_PROGRESSIVE_KV_STEP_TOKENS
-                ))
-            })?;
-            out.growth_step_tokens = (v > 0).then_some(v);
+            out.growth_step_tokens = crate::family::mem::phase_residency::parse_step_tokens(&raw)?;
         }
         Ok(out)
     }

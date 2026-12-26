@@ -1201,6 +1201,16 @@ pub(crate) const DEFAULT_PROGRESSIVE_KV_INIT_TOKENS: usize = 16_384;
 /// Default Honeycomb block alignment (`128` tokens).
 pub(crate) const DEFAULT_PROGRESSIVE_KV_BLOCK_TOKENS: usize = 128;
 
+/// Parses [`ENV_PROGRESSIVE_KV_STEP_TOKENS`] as a non-negative integer. Returns `None` for `0`.
+pub(crate) fn parse_step_tokens(raw: &str) -> Result<Option<usize>, EngError> {
+    let v: usize = raw.trim().parse().map_err(|_| {
+        bad_request(format!(
+            "{ENV_PROGRESSIVE_KV_STEP_TOKENS}={raw:?} is not a non-negative integer"
+        ))
+    })?;
+    Ok((v > 0).then_some(v))
+}
+
 /// Shared runtime environment policy for progressive physical KV allocation.
 ///
 /// Uses a tri-state override (`env_override.unwrap_or(qualified_default)`):
@@ -1258,12 +1268,7 @@ impl ProgressiveKvRuntimePolicy {
             policy.initial_tokens = v;
         }
         if let Some(raw) = lookup(ENV_PROGRESSIVE_KV_STEP_TOKENS) {
-            let v: usize = raw.trim().parse().map_err(|_| {
-                bad_request(format!(
-                    "{ENV_PROGRESSIVE_KV_STEP_TOKENS}={raw:?} is not a non-negative integer"
-                ))
-            })?;
-            policy.step_tokens = (v > 0).then_some(v);
+            policy.step_tokens = parse_step_tokens(&raw)?;
         }
         if let Some(raw) = lookup(ENV_PROGRESSIVE_KV_CONTRACT_ON_RESET) {
             policy.contract_on_reset = parse_bool_env(ENV_PROGRESSIVE_KV_CONTRACT_ON_RESET, &raw)?;
