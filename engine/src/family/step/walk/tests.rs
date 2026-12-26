@@ -88,7 +88,10 @@ fn paired_walk_reduces_only_mixer_branches_before_either_apply() {
     };
     let mut a = driver();
     let mut b = driver();
-    let err = paired_attention([&mut a, &mut b], 1, 7, |visit| {
+    let err = paired_attention([&mut a, &mut b], 1, 7, |visit, half| {
+        if half == Half::Forward {
+            return Ok(());
+        }
         calls.borrow_mut().push(Call::HostUpdate);
         if visit == 0 {
             Ok(())
@@ -117,6 +120,34 @@ fn paired_walk_reduces_only_mixer_branches_before_either_apply() {
 }
 
 #[test]
+fn a_router_fault_stops_both_ranks_before_the_forward_residual() {
+    let calls = RefCell::new(Vec::new());
+    let mut a = Driver {
+        calls: &calls,
+        fail_branch: false,
+    };
+    let mut b = Driver {
+        calls: &calls,
+        fail_branch: false,
+    };
+    let result = paired_attention([&mut a, &mut b], 1, 0, |_, half| match half {
+        Half::Mixer => Ok(()),
+        Half::Forward => Err(EngError::BadRequest("router fault".into())),
+    });
+    assert!(result.is_err());
+    assert_eq!(
+        calls.borrow().last(),
+        Some(&Call::Branch(0, Half::Forward, 1, 0))
+    );
+    assert!(
+        !calls
+            .borrow()
+            .iter()
+            .any(|c| matches!(c, Call::Apply(_, Half::Forward, _)))
+    );
+}
+
+#[test]
 fn paired_walk_does_not_publish_when_the_second_branch_fails() {
     let calls = RefCell::new(Vec::new());
     let mut a = Driver {
@@ -127,7 +158,7 @@ fn paired_walk_does_not_publish_when_the_second_branch_fails() {
         calls: &calls,
         fail_branch: true,
     };
-    let result = paired_attention([&mut a, &mut b], 1, 0, |_| {
+    let result = paired_attention([&mut a, &mut b], 1, 0, |_, _| {
         panic!("published a failed half")
     });
     assert!(result.is_err());

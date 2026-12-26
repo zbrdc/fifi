@@ -1,4 +1,4 @@
-//! One dense block, with only attention sharded. Both paths cut the same source
+//! A dense or routed prefix, with only attention sharded. Both paths cut the same source
 //! tensors; generating fresh weights per rank would not exercise the split.
 
 use super::*;
@@ -24,7 +24,7 @@ fn fixture(dir: &Path) -> MiniCPM5Model {
 }
 
 fn local(spec: MiniCPM5Spec) -> MiniCPM5Spec {
-    assert_eq!((spec.layers, spec.leading_dense, spec.kv_heads), (1, 1, 2));
+    assert_eq!((spec.leading_dense, spec.kv_heads), (1, 2));
     MiniCPM5Spec {
         heads: spec.heads / 2,
         kv_heads: 1,
@@ -80,6 +80,30 @@ fn paired_upload_cuts_each_physical_gate_once() {
     assert_eq!(query(&merged), 2 * q.start..2 * q.end);
     assert!(desc.paired_upload(2).is_err());
     desc.shape.heads_kv = 1;
+    assert!(desc.paired_upload(0).is_err());
+}
+
+#[test]
+fn paired_upload_replicates_expert_stacks_and_requires_router_geometry() {
+    let spec = MiniCPM5Spec {
+        layers: 2,
+        ..pair_spec()
+    };
+    let mut desc = minicpm5_step_spec(spec, false, false).unwrap();
+    let (plan, _) = desc.paired_upload(0).unwrap();
+    assert_eq!(plan.host_expert_bytes, 0);
+    for name in desc.layers[1]
+        .tensors()
+        .iter()
+        .filter(|n| !n.contains("attn"))
+    {
+        assert!(plan.names.contains(name));
+        assert!(!plan.slices.iter().any(|(cut, _)| cut == name));
+    }
+    assert!(plan.names.iter().any(|n| n == "blk.1.ffn_down_exps.weight"));
+    desc.experts = None;
+    assert!(desc.paired_upload(0).is_err());
+    desc.experts = Some((2, 3));
     assert!(desc.paired_upload(0).is_err());
 }
 

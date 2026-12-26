@@ -246,17 +246,17 @@ pub(crate) fn visits_in<V: Visits + ?Sized>(
     p0: usize,
     tap: impl FnMut(usize, Half) -> Result<(), EngError>,
 ) -> Result<(), EngError> {
-    walk_ranks([model], range, n, p0, |_| Ok(()), tap)
+    walk_ranks([model], range, n, p0, |_, _| Ok(()), tap)
 }
 
-/// Two attention shards with replicated feed-forwards. A failed sum must stop
-/// both ranks before a site can fold a partial projection into its residual.
+/// Two attention shards with replicated feed-forwards. Fence reductions and
+/// router faults before either residual consumes the branch output.
 #[cfg(test)]
 pub(crate) fn paired_attention<V: Visits>(
     [a, b]: [&mut V; 2],
     n: usize,
     p0: usize,
-    sum: impl FnMut(usize) -> Result<(), EngError>,
+    before_apply: impl FnMut(usize, Half) -> Result<(), EngError>,
 ) -> Result<(), EngError> {
     let range = a.range();
     if range.is_empty() || range != b.range() {
@@ -266,7 +266,7 @@ pub(crate) fn paired_attention<V: Visits>(
     }
     a.begin(n)?;
     b.begin(n)?;
-    walk_ranks([a, b], range, n, p0, sum, |_, _| Ok(()))
+    walk_ranks([a, b], range, n, p0, before_apply, |_, _| Ok(()))
 }
 
 fn walk_ranks<V: Visits + ?Sized, const R: usize>(
@@ -274,7 +274,7 @@ fn walk_ranks<V: Visits + ?Sized, const R: usize>(
     range: Range<usize>,
     n: usize,
     p0: usize,
-    mut sum: impl FnMut(usize) -> Result<(), EngError>,
+    mut before_apply: impl FnMut(usize, Half) -> Result<(), EngError>,
     mut tap: impl FnMut(usize, Half) -> Result<(), EngError>,
 ) -> Result<(), EngError> {
     for visit in range {
@@ -286,9 +286,7 @@ fn walk_ranks<V: Visits + ?Sized, const R: usize>(
                 model.read(visit, half, n)?;
                 model.branch(visit, half, n, p0)?;
             }
-            if half == Half::Mixer {
-                sum(visit)?;
-            }
+            before_apply(visit, half)?;
             for model in &mut ranks {
                 model.apply(visit, half, n)?;
             }

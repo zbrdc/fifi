@@ -1,5 +1,5 @@
-//! Standalone parity for sharded attention with replicated DeltaNet and dense FFNs.
-//! No managed grants, graph replay, routed experts, pooled or dormant sessions.
+//! Standalone parity for sharded attention with replicated DeltaNet and resident FFNs.
+//! No managed grants, graph replay, expert sharding, pooled or dormant sessions.
 use super::*;
 use crate::family::mem::HostLedger;
 use crate::family::mem::tp_placement::AttentionGeometry;
@@ -24,10 +24,11 @@ impl StepSpec {
             || !s.heads_kv.is_multiple_of(2)
             || !self.has_gate
             || !self.attn_slot_dims.is_empty()
-            || self.experts.is_some()
+            || !supported_forwards(&self.layers, self.experts)
         {
             return Err(EngError::BadRequest(
-                "paired upload requires two equal gated attention shards and dense FFNs".into(),
+                "paired upload requires two equal gated attention shards and replicated FFNs"
+                    .into(),
             ));
         }
         let width = s.heads_q / 2;
@@ -179,10 +180,25 @@ fn attends(layer: &Layer) -> bool {
     matches!(layer.mixer, Mixer::Attend { .. })
 }
 
+fn routed(layer: &Layer) -> bool {
+    matches!(layer.forward, Forward::Routed(_))
+}
+
+fn supported_forwards(layers: &[Layer], experts: Option<(usize, usize)>) -> bool {
+    layers
+        .iter()
+        .all(|l| matches!(l.forward, Forward::Dense(_) | Forward::Routed(_)))
+        && match experts {
+            None => !layers.iter().any(routed),
+            Some((count, used)) => used > 0 && used <= count && layers.iter().any(routed),
+        }
+}
+
 fn check_mixers(a: &[Layer], b: &[Layer]) -> Result<(), EngError> {
-    if !a.iter().any(attends) || !a.iter().map(attends).eq(b.iter().map(attends)) {
+    let schedule = |l: &Layer| (attends(l), routed(l));
+    if !a.iter().any(attends) || !a.iter().map(schedule).eq(b.iter().map(schedule)) {
         return Err(EngError::BadRequest(
-            "mismatched or absent attention visits".into(),
+            "mismatched visits or absent attention".into(),
         ));
     }
     Ok(())
@@ -194,6 +210,59 @@ impl LoopStep<'_> {
         self.params
             .read_at(&self.stream, OFFSET_STATUS, &mut word)?;
         Ok(u32::from_le_bytes(word))
+    }
+
+    fn experts_shape(&self) -> Option<(usize, usize)> {
+        self.moe.as_ref().map(|(d, _)| (d.experts, d.used))
+    }
+
+    // MoE ids and weights can alias the next mixer's scratch. Read them here,
+    // not after the walk. The router's sticky fault word is not the ring status.
+    fn route(&self) -> Result<(Vec<u8>, Vec<f32>), EngError> {
+        let (dims, sc) = self.moe.as_ref().expect("validated routed visit");
+        let mut ids = vec![0u8; dims.used * size_of::<i32>()];
+        sc.ids.read_at(&self.stream, 0, &mut ids)?;
+        let weights = read_f32_rows(&self.stream, &sc.weights, dims.used)?;
+        if ids
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|&id| u32::from_le_bytes(id) as usize >= dims.experts)
+            || !weights.iter().all(|w| w.is_finite())
+        {
+            return Err(EngError::ModelOutput(
+                "invalid replicated expert selection".into(),
+            ));
+        }
+        Ok((ids, weights))
+    }
+
+    /// A rank-zero router fault must not leave rank one's sticky word for the next row.
+    pub(crate) fn check_paired_router_faults(
+        ranks: &mut [Self; 2],
+        ring: &PeerRing,
+        row: &[f32],
+        pos: usize,
+    ) -> Result<(), EngError> {
+        use crate::kernels::cuda::resident::step_params::STATUS_ROUTER_FAULT;
+        for rank in ranks.iter() {
+            let (_, scratch) = rank.moe.as_ref().expect("routed fixture");
+            scratch
+                .status
+                .write_at_enqueue(&rank.stream, 0, &STATUS_ROUTER_FAULT.to_le_bytes())?;
+        }
+        assert!(matches!(
+            Self::decode_pair_traced(ranks, ring, row, pos),
+            Err(EngError::Backend {
+                operation: "route_experts",
+                ..
+            })
+        ));
+        assert_eq!(
+            ranks.each_ref().map(Self::take_router_fault),
+            [Ok(()), Ok(())]
+        );
+        Ok(())
     }
 
     /// Use the steps' own leases and streams. No third context, host reduction
@@ -211,13 +280,18 @@ impl LoopStep<'_> {
                 || step.q8_kv
                 || step.dormant.is_some()
                 || step.active_cow.is_some()
-                || !step.layers.iter().all(|l| {
-                    matches!(l.site, Site::Plain | Site::Routed { .. })
-                        && matches!(l.forward, Forward::Dense(_))
-                })
+                || step.expert_store.is_some()
+                || step.whole_stack_host_mapped_experts().is_some()
+                || step.moe_heat.is_some()
+                || step.experts_shape() != ranks[0].experts_shape()
+                || !supported_forwards(&step.layers, step.experts_shape())
+                || !step
+                    .layers
+                    .iter()
+                    .all(|l| matches!(l.site, Site::Plain | Site::Routed { .. }))
             {
                 return Err(EngError::BadRequest(
-                    "paired parity needs dense FFNs and exact F16 KV".into(),
+                    "paired parity needs matching resident FFNs and exact F16 KV".into(),
                 ));
             }
             ensure_rows(pos, 1, step.cache_rows)?;
@@ -235,7 +309,19 @@ impl LoopStep<'_> {
         // Match the traced oracle: don't defer a residual addition to the next visit.
         a.trace_active.set(true);
         b.trace_active.set(true);
-        let walked = walk::paired_attention([&mut Walk(a), &mut Walk(b)], 1, pos, |visit| {
+        let walked = walk::paired_attention([&mut Walk(a), &mut Walk(b)], 1, pos, |visit, half| {
+            if half == walk::Half::Forward {
+                if routed(&a.layers[visit]) {
+                    // Eagerly drain both, including when rank zero reports a fault.
+                    a.take_router_fault().and(b.take_router_fault())?;
+                    if a.route()? != b.route()? {
+                        return Err(EngError::ModelOutput(
+                            "replicated expert routes differ".into(),
+                        ));
+                    }
+                }
+                return Ok(());
+            }
             if !attends(&a.layers[visit]) {
                 // DeltaNet is replicated. Adding the two outputs would double it.
                 return check_words([a.rank_status()?, b.rank_status()?]);
@@ -282,11 +368,25 @@ fn ranks_must_agree_which_visits_reduce() {
         experts: false,
     };
     let build = |interval| layers(&every_nth_attends(4, interval), blocks).0;
-    let mixed = build(2);
+    let mut mixed = build(2);
     check_mixers(&mixed, &build(2)).unwrap();
     assert!(check_mixers(&mixed, &build(4)).is_err());
     assert!(check_mixers(&mixed, &mixed[..3]).is_err());
     assert!(check_mixers(&build(0), &build(0)).is_err());
+
+    // Same attention schedule and routed count, different routed visits.
+    let mut other = build(2);
+    let mut experts = layers(
+        &every_nth_attends(4, 2),
+        Blocks {
+            experts: true,
+            ..blocks
+        },
+    )
+    .0;
+    std::mem::swap(&mut mixed[1].forward, &mut experts[1].forward);
+    std::mem::swap(&mut other[3].forward, &mut experts[3].forward);
+    assert!(check_mixers(&mixed, &other).is_err());
 }
 
 #[test]
