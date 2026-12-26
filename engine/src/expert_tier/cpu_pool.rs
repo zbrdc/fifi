@@ -385,179 +385,206 @@ fn wait_gate(gate: &Arc<(Mutex<bool>, Condvar)>) {
     }
 }
 
+struct WorkerState {
+    shape: ExpertShape,
+    worker: Worker,
+    activation: ExpertActivation,
+    any_scratch: Option<ExpertScratchAny>,
+}
+
+fn next_work_item(shared: &PoolInner) -> Option<WorkItem> {
+    let mut queue = lock(&shared.queue);
+    loop {
+        if let Some(item) = queue.jobs.pop_front() {
+            return Some(WorkItem::PerToken(item));
+        }
+        if let Some(item) = queue.chunk_jobs.pop_front() {
+            return Some(WorkItem::Chunk(item));
+        }
+        if let Some(item) = queue.side_jobs.pop_front() {
+            return Some(WorkItem::Side(item));
+        }
+        if let Some(item) = queue.down_jobs.pop_front() {
+            return Some(WorkItem::Down(item));
+        }
+        if queue.shutdown {
+            return None;
+        }
+        queue = shared
+            .ready
+            .wait(queue)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+impl WorkerState {
+    fn eval_row(
+        &mut self,
+        quant: [GgufType; 3],
+        slices: &ExpertSlices<'_>,
+        input: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), ExpertCpuError> {
+        if quant == [GgufType::Q4K; 3] {
+            self.worker
+                .compute(self.shape, slices, input, self.activation, out)
+        } else {
+            let raw = [slices.gate, slices.up, slices.down];
+            expert_forward_typed_with_activation(
+                self.shape,
+                quant,
+                raw,
+                input,
+                self.activation,
+                &mut self.any_scratch,
+                out,
+            )
+        }
+    }
+
+    fn run_per_token(&mut self, item: TaskItem) -> bool {
+        let job = item.1;
+        let bytes = job.region.bytes();
+        let slices = ExpertSlices {
+            gate: &bytes[job.gate],
+            up: &bytes[job.up],
+            down: &bytes[job.down],
+        };
+        let mut out = vec![0.0f32; self.shape.hidden];
+        match catch_unwind(AssertUnwindSafe(|| {
+            self.eval_row(job.quant, &slices, &item.2, &mut out)
+        })) {
+            Ok(Ok(())) => {
+                let _ = item.3.send(JobOutcome::Done(item.0, out));
+            }
+            Ok(Err(error)) => {
+                let _ = item.3.send(JobOutcome::Failed(item.0, error));
+            }
+            Err(_panic) => {
+                let _ = item.3.send(JobOutcome::Lost);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn run_chunk(&mut self, item: ChunkTaskItem) -> bool {
+        let (at, job, block, _m, sender) = (item.0, item.1, item.2, item.3, item.4);
+        let bytes = job.region.bytes();
+        let slices = ExpertSlices {
+            gate: &bytes[job.gate],
+            up: &bytes[job.up],
+            down: &bytes[job.down],
+        };
+        let mut outs = Vec::with_capacity(job.rows.len());
+        let mut failure: Option<ExpertCpuError> = None;
+        for &row in job.rows.iter() {
+            let input = &block[row * self.shape.hidden..(row + 1) * self.shape.hidden];
+            let mut out = vec![0.0f32; self.shape.hidden];
+            match catch_unwind(AssertUnwindSafe(|| {
+                self.eval_row(job.quant, &slices, input, &mut out)
+            })) {
+                Ok(Ok(())) => outs.push((row, out)),
+                Ok(Err(error)) => {
+                    failure = Some(error);
+                    break;
+                }
+                Err(_panic) => {
+                    let _ = sender.send(ChunkJobOutcome::Lost);
+                    return false;
+                }
+            }
+        }
+        match failure {
+            None => {
+                let _ = sender.send(ChunkJobOutcome::Done(at, outs));
+            }
+            Some(error) => {
+                let _ = sender.send(ChunkJobOutcome::Failed(at, error));
+            }
+        }
+        true
+    }
+
+    fn run_side(&mut self, item: SideTaskItem) -> bool {
+        let (at, job, x, sender) = (item.0, item.1, item.2, item.3);
+        let bytes = job.region.bytes();
+        match catch_unwind(AssertUnwindSafe(|| {
+            self.worker.compute_side(
+                self.shape,
+                &bytes[job.gate.clone()],
+                &bytes[job.up.clone()],
+                &bytes[..0],
+                &x,
+                self.activation,
+                job.rows.clone(),
+            )
+        })) {
+            Ok(Ok(act)) => {
+                let _ = sender.send(SideOutcome::Done(at, act));
+            }
+            Ok(Err(error)) => {
+                let _ = sender.send(SideOutcome::Failed(at, error));
+            }
+            Err(_panic) => {
+                let _ = sender.send(SideOutcome::Lost);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn run_down(&mut self, item: DownTaskItem) -> bool {
+        let (at, job, sender) = (item.0, item.1, item.2);
+        let bytes = job.region.bytes();
+        match catch_unwind(AssertUnwindSafe(|| {
+            self.worker.compute_down_half(
+                self.shape,
+                &bytes[job.down.clone()],
+                &job.act,
+                job.rows.clone(),
+            )
+        })) {
+            Ok(Ok(rows)) => {
+                let _ = sender.send(SideOutcome::Done(at, rows));
+            }
+            Ok(Err(error)) => {
+                let _ = sender.send(SideOutcome::Failed(at, error));
+            }
+            Err(_panic) => {
+                let _ = sender.send(SideOutcome::Lost);
+                return false;
+            }
+        }
+        true
+    }
+}
+
 fn worker_loop(
     shared: Arc<PoolInner>,
     shape: ExpertShape,
-    mut worker: Worker,
+    worker: Worker,
     activation: ExpertActivation,
 ) {
     // The decoding kernel's buffers, built on the first job that needs them.
-    let mut any_scratch: Option<ExpertScratchAny> = None;
-    loop {
-        let item = {
-            let mut queue = lock(&shared.queue);
-            loop {
-                if let Some(item) = queue.jobs.pop_front() {
-                    break Some(WorkItem::PerToken(item));
-                }
-                if let Some(item) = queue.chunk_jobs.pop_front() {
-                    break Some(WorkItem::Chunk(item));
-                }
-                if let Some(item) = queue.side_jobs.pop_front() {
-                    break Some(WorkItem::Side(item));
-                }
-                if let Some(item) = queue.down_jobs.pop_front() {
-                    break Some(WorkItem::Down(item));
-                }
-                if queue.shutdown {
-                    break None;
-                }
-                queue = shared
-                    .ready
-                    .wait(queue)
-                    .unwrap_or_else(PoisonError::into_inner);
-            }
-        };
-        let Some(item) = item else { return };
+    let mut state = WorkerState {
+        shape,
+        worker,
+        activation,
+        any_scratch: None,
+    };
+    while let Some(item) = next_work_item(&shared) {
         if let Some(gate) = &shared.gate {
             wait_gate(gate);
         }
-        match item {
-            WorkItem::PerToken(item) => {
-                let job = item.1;
-                let bytes = job.region.bytes();
-                let slices = ExpertSlices {
-                    gate: &bytes[job.gate],
-                    up: &bytes[job.up],
-                    down: &bytes[job.down],
-                };
-                let mut out = vec![0.0f32; shape.hidden];
-                match catch_unwind(AssertUnwindSafe(|| {
-                    if job.quant == [GgufType::Q4K; 3] {
-                        worker.compute(shape, &slices, &item.2, activation, &mut out)
-                    } else {
-                        let raw = [slices.gate, slices.up, slices.down];
-                        expert_forward_typed_with_activation(
-                            shape,
-                            job.quant,
-                            raw,
-                            &item.2,
-                            activation,
-                            &mut any_scratch,
-                            &mut out,
-                        )
-                    }
-                })) {
-                    Ok(Ok(())) => {
-                        let _ = item.3.send(JobOutcome::Done(item.0, out));
-                    }
-                    Ok(Err(error)) => {
-                        let _ = item.3.send(JobOutcome::Failed(item.0, error));
-                    }
-                    Err(_panic) => {
-                        let _ = item.3.send(JobOutcome::Lost);
-                        return;
-                    }
-                }
-            }
-            WorkItem::Chunk(item) => {
-                let (at, job, block, _m, sender) = (item.0, item.1, item.2, item.3, item.4);
-                let bytes = job.region.bytes();
-                let slices = ExpertSlices {
-                    gate: &bytes[job.gate],
-                    up: &bytes[job.up],
-                    down: &bytes[job.down],
-                };
-                let mut outs = Vec::with_capacity(job.rows.len());
-                let mut failure: Option<ExpertCpuError> = None;
-                for &row in job.rows.iter() {
-                    let input = &block[row * shape.hidden..(row + 1) * shape.hidden];
-                    let mut out = vec![0.0f32; shape.hidden];
-                    match catch_unwind(AssertUnwindSafe(|| {
-                        if job.quant == [GgufType::Q4K; 3] {
-                            worker.compute(shape, &slices, input, activation, &mut out)
-                        } else {
-                            let raw = [slices.gate, slices.up, slices.down];
-                            expert_forward_typed_with_activation(
-                                shape,
-                                job.quant,
-                                raw,
-                                input,
-                                activation,
-                                &mut any_scratch,
-                                &mut out,
-                            )
-                        }
-                    })) {
-                        Ok(Ok(())) => outs.push((row, out)),
-                        Ok(Err(error)) => {
-                            failure = Some(error);
-                            break;
-                        }
-                        Err(_panic) => {
-                            let _ = sender.send(ChunkJobOutcome::Lost);
-                            return;
-                        }
-                    }
-                }
-                match failure {
-                    None => {
-                        let _ = sender.send(ChunkJobOutcome::Done(at, outs));
-                    }
-                    Some(error) => {
-                        let _ = sender.send(ChunkJobOutcome::Failed(at, error));
-                    }
-                }
-            }
-            WorkItem::Side(item) => {
-                let (at, job, x, sender) = (item.0, item.1, item.2, item.3);
-                let bytes = job.region.bytes();
-                match catch_unwind(AssertUnwindSafe(|| {
-                    worker.compute_side(
-                        shape,
-                        &bytes[job.gate.clone()],
-                        &bytes[job.up.clone()],
-                        &bytes[..0],
-                        &x,
-                        activation,
-                        job.rows.clone(),
-                    )
-                })) {
-                    Ok(Ok(act)) => {
-                        let _ = sender.send(SideOutcome::Done(at, act));
-                    }
-                    Ok(Err(error)) => {
-                        let _ = sender.send(SideOutcome::Failed(at, error));
-                    }
-                    Err(_panic) => {
-                        let _ = sender.send(SideOutcome::Lost);
-                        return;
-                    }
-                }
-            }
-            WorkItem::Down(item) => {
-                let (at, job, sender) = (item.0, item.1, item.2);
-                let bytes = job.region.bytes();
-                match catch_unwind(AssertUnwindSafe(|| {
-                    worker.compute_down_half(
-                        shape,
-                        &bytes[job.down.clone()],
-                        &job.act,
-                        job.rows.clone(),
-                    )
-                })) {
-                    Ok(Ok(rows)) => {
-                        let _ = sender.send(SideOutcome::Done(at, rows));
-                    }
-                    Ok(Err(error)) => {
-                        let _ = sender.send(SideOutcome::Failed(at, error));
-                    }
-                    Err(_panic) => {
-                        let _ = sender.send(SideOutcome::Lost);
-                        return;
-                    }
-                }
-            }
+        let keep_going = match item {
+            WorkItem::PerToken(item) => state.run_per_token(item),
+            WorkItem::Chunk(item) => state.run_chunk(item),
+            WorkItem::Side(item) => state.run_side(item),
+            WorkItem::Down(item) => state.run_down(item),
+        };
+        if !keep_going {
+            return;
         }
     }
 }
