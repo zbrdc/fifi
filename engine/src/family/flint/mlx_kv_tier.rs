@@ -22,10 +22,11 @@ use crate::{
             DiskOwner, DiskParts, HostStoreDisk, LoadIdentity, SlabLayout, SlotBytes, SnapshotView,
             VecFamily, plan_tier_explicit,
         },
+        mlx_budget::{self, MlxDiskFormat},
         step::{
             layout::PositionEncoding,
             snapshot::StateSnapshot,
-            state_disk::{self, mlx_canonical_snapshot_flagged, mlx_incremental_snapshot_flagged},
+            state_disk::{self, mlx_canonical_snapshot_flagged},
         },
     },
     kernels::MlxKernels,
@@ -201,15 +202,10 @@ impl FlintExecutor {
         let Some((resolved, origin)) = plan_tier_explicit(None, "flint", TIER_LABEL)? else {
             return Ok(());
         };
-        let shape = mlx_canonical_snapshot_shape()?;
-        let frame_rows = if mlx_incremental_snapshot_flagged() {
-            Some(state_disk::framed_layout_rows(
-                &shape,
-                self.context_limit as usize,
-            )?)
-        } else {
-            None
-        };
+        let frame_rows = state_disk::mlx_framed_layout_rows(
+            mlx_canonical_snapshot_shape,
+            self.context_limit as usize,
+        )?;
         let path = FlintPath::of(&self.root, self.prefill_piece, self.context_limit);
         let load = match load_identity(&self.root, &self.template_sha, &path, frame_rows) {
             Ok(load) => load,
@@ -233,9 +229,11 @@ impl FlintExecutor {
             PREFIX_STORE_LIMITS.roots + PREFIX_STORE_LIMITS.entries,
         );
         if let Some(disk) = self.disk.as_mut() {
-            disk.attach_resource_ledger(&self.resource_ledger);
-            crate::family::mlx_budget::init_single_session_disk_mode(disk);
-            crate::family::mlx_budget::log_snapshot_format(TIER_LABEL, frame_rows);
+            let format = MlxDiskFormat::Canonical {
+                frame_rows,
+                migrates: frame_rows.map(|_| "whole-layer v2"),
+            };
+            mlx_budget::attach_disk_tier(TIER_LABEL, disk, &self.resource_ledger, true, format);
         }
         Ok(())
     }

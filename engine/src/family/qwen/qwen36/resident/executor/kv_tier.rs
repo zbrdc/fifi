@@ -13,6 +13,7 @@ use crate::{
             DiskOwner, DiskParts, FamilyContract, HostStoreDisk, LoadIdentity, SlabLayout,
             SlotBytes, SnapshotView, VecFamily, default_host_budget, plan_tier,
         },
+        mlx_budget::{self, MlxDiskFormat},
         prompt_feed::PrefillPath,
         qwen::qwen36::{
             resident::{
@@ -28,7 +29,7 @@ use crate::{
         step::{
             layout::PositionEncoding,
             snapshot::StateSnapshot,
-            state_disk::{self, mlx_canonical_snapshot_flagged, mlx_incremental_snapshot_flagged},
+            state_disk::{self, mlx_canonical_snapshot_flagged},
         },
     },
     kernels::MlxKernels,
@@ -344,9 +345,11 @@ impl Q36Executor {
             }
         };
         let canonical = mlx_canonical_snapshot_flagged();
-        let frame_rows = if canonical && mlx_incremental_snapshot_flagged() {
-            let shape = canonical_snapshot_shape(&self.decoder.weights)?;
-            Some(state_disk::framed_layout_rows(&shape, self.context_limit)?)
+        let frame_rows = if canonical {
+            state_disk::mlx_framed_layout_rows(
+                || canonical_snapshot_shape(&self.decoder.weights),
+                self.context_limit,
+            )?
         } else {
             None
         };
@@ -380,19 +383,21 @@ impl Q36Executor {
             limits.roots + limits.entries,
         );
         if let Some(disk) = self.disk.as_mut() {
-            disk.attach_resource_ledger(&self.resource_ledger);
-            disk.set_single_session_mode(self.max_seqs <= 1);
-            let format_desc = match (canonical, frame_rows) {
-                (true, Some(rows)) => format!(
-                    "step-state-v2 (canonical, incremental PageChunk frame_rows={rows}; auto-migrates compatible v1 entries)"
-                ),
-                (true, None) => {
-                    "step-state-v2 (canonical, whole-layer; auto-migrates compatible v1 entries)"
-                        .to_owned()
+            let format = if canonical {
+                MlxDiskFormat::Canonical {
+                    frame_rows,
+                    migrates: Some("compatible v1"),
                 }
-                (false, _) => "qwen36.resident-state.v1 (legacy)".to_owned(),
+            } else {
+                MlxDiskFormat::Legacy("qwen36.resident-state.v1")
             };
-            eprintln!("{TIER_LABEL}: kv disk snapshot format: {format_desc}");
+            mlx_budget::attach_disk_tier(
+                TIER_LABEL,
+                disk,
+                &self.resource_ledger,
+                self.max_seqs <= 1,
+                format,
+            );
         }
         self.log_host_budget();
         Ok(())

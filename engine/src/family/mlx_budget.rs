@@ -649,17 +649,73 @@ pub(crate) fn init_single_session_disk_mode(disk: &mut crate::family::kv_disk::H
     }
 }
 
-/// Logs the active canonical step-state-v2 snapshot format for an MLX disk tier.
+/// Snapshot format descriptor logged for an MLX `HostStoreDisk` tier.
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn log_snapshot_format(tier_label: &str, frame_rows: Option<usize>) {
-    match frame_rows {
-        Some(rows) => eprintln!(
-            "{tier_label}: kv disk snapshot format: step-state-v2 (canonical, incremental PageChunk frame_rows={rows}; auto-migrates whole-layer v2 entries)"
-        ),
-        None => eprintln!(
-            "{tier_label}: kv disk snapshot format: step-state-v2 (canonical, whole-layer)"
-        ),
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MlxDiskFormat<'a> {
+    Canonical {
+        frame_rows: Option<usize>,
+        migrates: Option<&'a str>,
+    },
+    Legacy(&'a str),
+}
+
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+impl MlxDiskFormat<'_> {
+    pub(crate) const WHOLE_LAYER: Self = Self::Canonical {
+        frame_rows: None,
+        migrates: None,
+    };
+}
+
+/// Applies `single_session` before `ledger` attachment, then logs the MLX snapshot format.
+/// With `single_session = true`, enables single-session mode without a pre-attached shared budget.
+/// With `single_session = false`, clears single-session mode.
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn attach_disk_tier(
+    tier_label: &str,
+    disk: &mut crate::family::kv_disk::HostStoreDisk,
+    ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    single_session: bool,
+    format: MlxDiskFormat<'_>,
+) {
+    if single_session {
+        init_single_session_disk_mode(disk);
+    } else {
+        disk.set_single_session_mode(false);
     }
+    disk.attach_resource_ledger(ledger);
+    match format {
+        MlxDiskFormat::Legacy(legacy) => {
+            eprintln!("{tier_label}: kv disk snapshot format: {legacy} (legacy)");
+        }
+        MlxDiskFormat::Canonical {
+            frame_rows,
+            migrates,
+        } => {
+            let suffix = migrates
+                .map(|note| format!("; auto-migrates {note} entries"))
+                .unwrap_or_default();
+            match frame_rows {
+                Some(rows) => eprintln!(
+                    "{tier_label}: kv disk snapshot format: step-state-v2 (canonical, incremental PageChunk frame_rows={rows}{suffix})"
+                ),
+                None => eprintln!(
+                    "{tier_label}: kv disk snapshot format: step-state-v2 (canonical, whole-layer{suffix})"
+                ),
+            }
+        }
+    }
+}
+
+/// Calls [`attach_disk_tier`] for a single-session whole-layer canonical MLX disk tier.
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn attach_whole_disk(
+    tier_label: &str,
+    disk: &mut crate::family::kv_disk::HostStoreDisk,
+    ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+) {
+    attach_disk_tier(tier_label, disk, ledger, true, MlxDiskFormat::WHOLE_LAYER);
 }
 
 /// Builds a standardized [`crate::family::mlx_report::MlxPrefillMemory`] receipt entry.
@@ -1219,5 +1275,71 @@ mod tests {
             self.0 = 0;
             Ok(())
         }
+    }
+
+    #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn attach_disk_tier_sets_single_session_before_resource_ledger_budget() {
+        use crate::family::kv_disk::{FamilyContract, HostStoreDisk, LoadIdentity, Resolved};
+        use crate::family::mem::resource_ledger::ResourceLedger;
+        let open_disk = |tag: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let resolved = Resolved {
+                dir: dir.path().join("kv"),
+                quota_bytes: 64 << 20,
+                host_bytes: None,
+            };
+            let load = LoadIdentity::unscoped(
+                tag,
+                "tok",
+                "tpl",
+                "mlx",
+                "layout",
+                FamilyContract {
+                    adapter: "test",
+                    backend: "mlx.apple-silicon",
+                    snapshot_schema: "test.v1",
+                    payload_abi: "test.v1",
+                    position_policy: "none",
+                    render_mode: "chat",
+                },
+            );
+            let disk = HostStoreDisk::open("test", &resolved, "test", &load, 2).unwrap();
+            (dir, disk)
+        };
+        let ledger = std::sync::Arc::new(ResourceLedger::unified(36 << 30, Some(28 << 30)));
+
+        let (_dir_a, mut disk_a) = open_disk("a");
+        attach_disk_tier(
+            "test",
+            &mut disk_a,
+            &ledger,
+            true,
+            MlxDiskFormat::WHOLE_LAYER,
+        );
+        assert!(disk_a.is_single_session_mode());
+
+        let (_dir_b, mut disk_b) = open_disk("b");
+        attach_disk_tier(
+            "test",
+            &mut disk_b,
+            &ledger,
+            false,
+            MlxDiskFormat::Legacy("legacy.v1"),
+        );
+        assert!(!disk_b.is_single_session_mode());
+
+        let (_dir_c, mut disk_c) = open_disk("c");
+        let shared =
+            crate::family::kv_disk::SharedDiskBudget::partition(64 << 20, Some(8 << 20), true);
+        disk_c.attach_shared_budget(shared);
+        attach_disk_tier(
+            "test",
+            &mut disk_c,
+            &ledger,
+            true,
+            MlxDiskFormat::WHOLE_LAYER,
+        );
+        assert!(!disk_c.is_single_session_mode());
     }
 }

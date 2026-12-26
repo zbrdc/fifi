@@ -21,6 +21,7 @@ use crate::{
             DiskOwner, DiskParts, HostStoreDisk, KvCacheSettings, SlabLayout, SlotBytes,
             SnapshotView, VecFamily, default_host_budget,
         },
+        mlx_budget::attach_whole_disk,
         prompt_feed::PrefillPath,
         step::{
             layout::PositionEncoding,
@@ -198,9 +199,7 @@ impl FlashExecutor {
             false,
         )?;
         if let Some(disk) = self.disk.as_mut() {
-            disk.attach_resource_ledger(&self.resource_ledger);
-            crate::family::mlx_budget::init_single_session_disk_mode(disk);
-            crate::family::mlx_budget::log_snapshot_format(TIER_LABEL, None);
+            attach_whole_disk(TIER_LABEL, disk, &self.resource_ledger);
             self.log_host_budget();
         }
         Ok(())

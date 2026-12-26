@@ -76,7 +76,7 @@ pub(crate) fn mlx_canonical_snapshot_flagged() -> bool {
     })
 }
 
-/// Pure policy resolver for [`mlx_incremental_snapshot_flagged`]: incremental `PageChunk` framed
+/// Pure policy resolver for `FIFI_MLX_INCREMENTAL_SNAPSHOT`: incremental `PageChunk` framed
 /// disk persistence is enabled by default for canonical MLX loads; explicit rollback values
 /// (`0`, `false`, `off`, `no`) restore whole-layer `Pages` objects.
 #[cfg(any(
@@ -93,12 +93,26 @@ pub(crate) fn mlx_incremental_snapshot_enabled(setting: Option<&str>) -> bool {
 /// Default-on gate for incremental `PageChunk` canonical MLX disk persistence.
 /// Rollback: `FIFI_MLX_INCREMENTAL_SNAPSHOT=0` (read once per process; restart to change).
 #[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
-pub(crate) fn mlx_incremental_snapshot_flagged() -> bool {
+fn mlx_incremental_snapshot_flagged() -> bool {
     static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FLAG.get_or_init(|| {
         let raw = std::env::var_os("FIFI_MLX_INCREMENTAL_SNAPSHOT");
         mlx_incremental_snapshot_enabled(raw.as_deref().and_then(std::ffi::OsStr::to_str))
     })
+}
+
+/// Computes incremental `PageChunk` frame rows for an enabled MLX load.
+/// Evaluates `shape` only for `FIFI_MLX_INCREMENTAL_SNAPSHOT` enabled loads.
+#[cfg(all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64"))]
+pub(crate) fn mlx_framed_layout_rows(
+    shape: impl FnOnce() -> Result<SnapshotShape, EngError>,
+    context_limit: usize,
+) -> Result<Option<usize>, EngError> {
+    if mlx_incremental_snapshot_flagged() {
+        Ok(Some(framed_layout_rows(&shape()?, context_limit)?))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Builds the dynamic [`FamilyContract`] for a load on the shared step, deriving `payload_abi`
