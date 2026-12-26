@@ -556,65 +556,23 @@ pub(super) fn admit_many_for_tenant(
     }
     let max_tokens = requested_tokens.min(entry.context_limit - prompt_tokens);
     let min_tokens = min_tokens.min(max_tokens);
-    let mut budget = if cap_source == "default" {
-        BudgetPlan::new_open_ended(
-            max_tokens,
-            entry.context_limit,
-            prompt_tokens,
-            thinking_enabled,
-        )
-    } else {
-        BudgetPlan::new(
+    let is_chat = matches!(reply, ReplyMode::Chat { .. });
+    let admission_budget = match plan_admission_budget(
+        entry,
+        BudgetInputs {
             requested_tokens,
             max_tokens,
-            cap_source,
-            entry.context_limit,
             prompt_tokens,
+            cap_source,
             thinking_enabled,
-        )
+            is_chat,
+            has_constraint: constraint.is_some(),
+        },
+    ) {
+        Ok(b) => b,
+        Err(error) => return Err(failed(&mut log, error)),
     };
-    let r2_reserve = super::budget::r2_answer_reserve();
-    let r2_adaptive = r2_reserve > 0 && super::budget::r2_adaptive_early();
-    let r2_exhaust = if r2_reserve == 0 {
-        super::budget::r2_exhaust_plus_answer()
-    } else {
-        0
-    };
-    let r2_trans_tokens = if matches!(reply, ReplyMode::Chat { .. })
-        && thinking_enabled
-        && (r2_reserve > 0 || r2_exhaust > 0)
-    {
-        match entry.bundle.transition_close_tokens(constraint.is_some()) {
-            Ok(toks) => toks,
-            Err(error) => return Err(failed(&mut log, error)),
-        }
-    } else {
-        if r2_reserve > 0 || r2_exhaust > 0 {
-            let reason = if !thinking_enabled {
-                "thinking_disabled"
-            } else {
-                "raw_reply_mode"
-            };
-            budget = budget.with_policy_fallback_reason(reason);
-        }
-        Vec::new()
-    };
-    if !r2_trans_tokens.is_empty() {
-        let trans_len = r2_trans_tokens.len() as u32;
-        budget = if r2_adaptive {
-            budget.with_adaptive_answer_reserve(trans_len, r2_reserve, thinking_enabled)
-        } else if r2_reserve > 0 {
-            budget.with_answer_reserve(trans_len, r2_reserve, thinking_enabled)
-        } else {
-            budget.with_exhaust_answer_extension(trans_len, r2_exhaust, thinking_enabled)
-        };
-    }
-    let exhaust_granted = if budget.capacity_policy == "exhaust_plus_answer" {
-        budget.answer_capacity
-    } else {
-        0
-    };
-    log.set_budget(budget.clone());
+    log.set_budget(admission_budget.budget.clone());
     let head = ReplyHead {
         id: state.next_completion_id(),
         created: unix_seconds(),
@@ -646,186 +604,37 @@ pub(super) fn admit_many_for_tenant(
         ReplyMode::Raw => Start::Content,
     };
 
+    let plan = ChoicePlan {
+        state,
+        entry,
+        head: &head,
+        tenant,
+        prompt: &prompt,
+        sampling,
+        logit_bias: &logit_bias,
+        seed,
+        logprobs_top_k,
+        stops: &stops,
+        max_tokens,
+        min_tokens,
+        stream,
+        constraint: constraint.as_ref(),
+        thinking_enabled,
+        sample_trace,
+        reply: &reply,
+        method,
+        endpoint,
+        arrived_at,
+        prompt_tokens,
+        tip,
+        root_boundary: boundaries.root,
+        chat_start,
+        admission_budget: &admission_budget,
+    };
     let mut primary_log = Some(log);
     let mut queued: Vec<(Job, RunningJob)> = Vec::with_capacity(n as usize);
     for choice_idx in 0..n {
-        let assembler = match OutputAssembler::new(stops.clone()) {
-            Ok(a) => a,
-            Err(error) => {
-                if let Some(mut l) = primary_log.take() {
-                    return Err(failed(&mut l, error));
-                }
-                return Err(error.into());
-            }
-        };
-        let (parser, decoder) = match &reply {
-            ReplyMode::Chat { start, tools } => (
-                ReplyParser::for_protocol(
-                    *start,
-                    tools,
-                    &head.call_prefix(),
-                    entry.bundle.protocol(),
-                ),
-                entry.bundle.chat_decoder(),
-            ),
-            ReplyMode::Raw => (
-                ReplyParser::raw(),
-                IncrementalDecoder::new(entry.bundle.tokenizer()),
-            ),
-        };
-        let mut sampler = match seed {
-            Some(base) => Sampler::new(sampling, choice_seed(base, choice_idx)),
-            None => Sampler::from_entropy(sampling),
-        };
-        if !logit_bias.is_empty() {
-            sampler = match sampler.with_logit_bias(logit_bias.clone()) {
-                Ok(s) => s,
-                Err(error) => {
-                    if let Some(mut l) = primary_log.take() {
-                        return Err(failed(&mut l, error));
-                    }
-                    return Err(error.into());
-                }
-            };
-        }
-        if logprobs_top_k.is_some() {
-            sampler = match sampler.with_logprobs(logprobs_top_k) {
-                Ok(s) => s,
-                Err(error) => {
-                    if let Some(mut l) = primary_log.take() {
-                        return Err(failed(&mut l, error));
-                    }
-                    return Err(error.into());
-                }
-            };
-        }
-        if let Some(ref c) = constraint {
-            let ctrl = compile_output_constraint(
-                c,
-                entry.bundle.protocol(),
-                chat_start,
-                thinking_enabled,
-                entry.bundle.tokenizer(),
-                entry.bundle.eos_token_ids(),
-            )
-            .map_err(|err| EngError::BadRequest(err.0));
-            let ctrl = match ctrl {
-                Ok(c) => c,
-                Err(error) => {
-                    if let Some(mut l) = primary_log.take() {
-                        return Err(failed(&mut l, error));
-                    }
-                    return Err(error.into());
-                }
-            };
-            sampler = sampler.with_lazy_grammar(ctrl);
-        }
-        let mut trace = None;
-        if sample_trace && choice_idx == 0 {
-            let params = sampler.params();
-            let buffer = sampler.arm_capture(super::sampler_trace::PER_REQUEST_POSITION_LIMIT);
-            state.register_trace(
-                &head.id,
-                tenant,
-                super::sampler_trace::TraceMeta {
-                    model: head.model.clone(),
-                    temperature: params.temperature(),
-                    top_p: params.top_p(),
-                    top_k: params.top_k(),
-                },
-                std::sync::Arc::clone(&buffer),
-            );
-            trace = Some(super::sampler_trace::TraceAligner::new(
-                entry.bundle.tokenizer(),
-                buffer,
-            ));
-        }
-        let mut generation = GenerationState::with_sampler(decoder, sampler)
-            .with_max_tokens(max_tokens)
-            .with_min_tokens(min_tokens);
-        if budget.capacity_policy == "adaptive_early"
-            && budget.reserved_answer_tokens > 0
-            && !r2_trans_tokens.is_empty()
-        {
-            generation = generation.with_answer_phase_adaptive(
-                chat_start,
-                entry.bundle.protocol(),
-                r2_trans_tokens.clone(),
-                budget.reserved_answer_tokens,
-            );
-        } else if budget.reserved_answer_tokens > 0 && !r2_trans_tokens.is_empty() {
-            generation = generation.with_answer_phase_transition(
-                chat_start,
-                entry.bundle.protocol(),
-                r2_trans_tokens.clone(),
-                budget.reserved_answer_tokens,
-            );
-        } else if exhaust_granted > 0 && !r2_trans_tokens.is_empty() {
-            generation = generation.with_answer_phase_extension(
-                chat_start,
-                entry.bundle.protocol(),
-                r2_trans_tokens.clone(),
-                exhaust_granted,
-            );
-        }
-        let (mut job, handle) = match Job::new(prompt.clone(), generation) {
-            Ok(pair) => pair,
-            Err(error) => {
-                if let Some(mut l) = primary_log.take() {
-                    return Err(failed(&mut l, error));
-                }
-                return Err(error.into());
-            }
-        };
-        // The worker reports this job's transitions under a span that carries the request
-        // id the request log's row carries; nothing else about the request crosses.
-        job.set_request_id(&head.id);
-        job = job
-            .with_arrived_at(arrived_at)
-            .with_tenant_scope(state.resolve_tenant_scope(tenant));
-        if let Some(boundary) = tip {
-            job = match job.with_prefix_boundary(boundary) {
-                Ok(j) => j,
-                Err(error) => {
-                    let wrapped = EngError::Backend {
-                        operation: "prefix_boundary",
-                        message: format!("{error:?}"),
-                    };
-                    if let Some(mut l) = primary_log.take() {
-                        return Err(failed(&mut l, wrapped));
-                    }
-                    return Err(wrapped.into());
-                }
-            };
-            if let Some(root) = boundaries.root {
-                job = match job.with_root_boundary(root) {
-                    Ok(j) => j,
-                    Err(error) => {
-                        let wrapped = EngError::Backend {
-                            operation: "root_boundary",
-                            message: format!("{error:?}"),
-                        };
-                        if let Some(mut l) = primary_log.take() {
-                            return Err(failed(&mut l, wrapped));
-                        }
-                        return Err(wrapped.into());
-                    }
-                };
-            }
-        }
-        let choice_log = primary_log.take().unwrap_or_else(|| {
-            RequestLog::new(
-                Arc::new(std::sync::Mutex::new(std::io::sink())),
-                default_clock(),
-                &entry.model,
-                stream,
-                prompt_tokens,
-                method,
-                endpoint,
-            )
-        });
-        let running = RunningJob::new(handle, assembler, parser, prompt_tokens, choice_log, trace);
-        queued.push((job, running));
+        queued.push(build_choice_job(&plan, choice_idx, &mut primary_log)?);
     }
 
     let mut choices = Vec::with_capacity(queued.len());
@@ -851,9 +660,308 @@ pub(super) fn admit_many_for_tenant(
         bundle: Arc::clone(&entry.bundle),
         logprobs_enabled: logprobs_top_k.is_some(),
         stream_include_usage,
-        budget,
+        budget: admission_budget.budget,
         prompt_digests,
     })
+}
+
+struct BudgetInputs {
+    requested_tokens: u32,
+    max_tokens: u32,
+    prompt_tokens: u32,
+    cap_source: &'static str,
+    thinking_enabled: bool,
+    is_chat: bool,
+    has_constraint: bool,
+}
+
+struct AdmissionBudget {
+    budget: BudgetPlan,
+    r2_trans_tokens: Vec<u32>,
+    exhaust_granted: u32,
+}
+
+fn plan_admission_budget(
+    entry: &EngineEntry,
+    inputs: BudgetInputs,
+) -> Result<AdmissionBudget, EngError> {
+    let mut budget = if inputs.cap_source == "default" {
+        BudgetPlan::new_open_ended(
+            inputs.max_tokens,
+            entry.context_limit,
+            inputs.prompt_tokens,
+            inputs.thinking_enabled,
+        )
+    } else {
+        BudgetPlan::new(
+            inputs.requested_tokens,
+            inputs.max_tokens,
+            inputs.cap_source,
+            entry.context_limit,
+            inputs.prompt_tokens,
+            inputs.thinking_enabled,
+        )
+    };
+    let r2_reserve = super::budget::r2_answer_reserve();
+    let r2_adaptive = r2_reserve > 0 && super::budget::r2_adaptive_early();
+    let r2_exhaust = if r2_reserve == 0 {
+        super::budget::r2_exhaust_plus_answer()
+    } else {
+        0
+    };
+    let r2_trans_tokens =
+        if inputs.is_chat && inputs.thinking_enabled && (r2_reserve > 0 || r2_exhaust > 0) {
+            entry
+                .bundle
+                .transition_close_tokens(inputs.has_constraint)?
+        } else {
+            if r2_reserve > 0 || r2_exhaust > 0 {
+                let reason = if !inputs.thinking_enabled {
+                    "thinking_disabled"
+                } else {
+                    "raw_reply_mode"
+                };
+                budget = budget.with_policy_fallback_reason(reason);
+            }
+            Vec::new()
+        };
+    if !r2_trans_tokens.is_empty() {
+        let trans_len = r2_trans_tokens.len() as u32;
+        budget = if r2_adaptive {
+            budget.with_adaptive_answer_reserve(trans_len, r2_reserve, inputs.thinking_enabled)
+        } else if r2_reserve > 0 {
+            budget.with_answer_reserve(trans_len, r2_reserve, inputs.thinking_enabled)
+        } else {
+            budget.with_exhaust_answer_extension(trans_len, r2_exhaust, inputs.thinking_enabled)
+        };
+    }
+    let exhaust_granted = if budget.capacity_policy == "exhaust_plus_answer" {
+        budget.answer_capacity
+    } else {
+        0
+    };
+    Ok(AdmissionBudget {
+        budget,
+        r2_trans_tokens,
+        exhaust_granted,
+    })
+}
+
+struct ChoicePlan<'a> {
+    state: &'a AppState,
+    entry: &'a EngineEntry,
+    head: &'a ReplyHead,
+    tenant: &'a TenantId,
+    prompt: &'a [u32],
+    sampling: SamplingParams,
+    logit_bias: &'a [(u32, f32)],
+    seed: Option<u64>,
+    logprobs_top_k: Option<u8>,
+    stops: &'a [String],
+    max_tokens: u32,
+    min_tokens: u32,
+    stream: bool,
+    constraint: Option<&'a OutputConstraintKind>,
+    thinking_enabled: bool,
+    sample_trace: bool,
+    reply: &'a ReplyMode,
+    method: &'static str,
+    endpoint: &'static str,
+    arrived_at: std::time::Instant,
+    prompt_tokens: u32,
+    tip: Option<usize>,
+    root_boundary: Option<usize>,
+    chat_start: Start,
+    admission_budget: &'a AdmissionBudget,
+}
+
+fn build_choice_job(
+    plan: &ChoicePlan<'_>,
+    choice_idx: u32,
+    primary_log: &mut Option<RequestLog>,
+) -> Result<(Job, RunningJob), ServerError> {
+    let assembler = match OutputAssembler::new(plan.stops.to_vec()) {
+        Ok(a) => a,
+        Err(error) => return Err(fail_primary(primary_log, error)),
+    };
+    let (parser, decoder) = match plan.reply {
+        ReplyMode::Chat { start, tools } => (
+            ReplyParser::for_protocol(
+                *start,
+                tools,
+                &plan.head.call_prefix(),
+                plan.entry.bundle.protocol(),
+            ),
+            plan.entry.bundle.chat_decoder(),
+        ),
+        ReplyMode::Raw => (
+            ReplyParser::raw(),
+            IncrementalDecoder::new(plan.entry.bundle.tokenizer()),
+        ),
+    };
+    let (sampler, trace) = build_choice_sampler(plan, choice_idx, primary_log)?;
+    let mut generation = GenerationState::with_sampler(decoder, sampler)
+        .with_max_tokens(plan.max_tokens)
+        .with_min_tokens(plan.min_tokens);
+    let ab = plan.admission_budget;
+    if ab.budget.capacity_policy == "adaptive_early"
+        && ab.budget.reserved_answer_tokens > 0
+        && !ab.r2_trans_tokens.is_empty()
+    {
+        generation = generation.with_answer_phase_adaptive(
+            plan.chat_start,
+            plan.entry.bundle.protocol(),
+            ab.r2_trans_tokens.clone(),
+            ab.budget.reserved_answer_tokens,
+        );
+    } else if ab.budget.reserved_answer_tokens > 0 && !ab.r2_trans_tokens.is_empty() {
+        generation = generation.with_answer_phase_transition(
+            plan.chat_start,
+            plan.entry.bundle.protocol(),
+            ab.r2_trans_tokens.clone(),
+            ab.budget.reserved_answer_tokens,
+        );
+    } else if ab.exhaust_granted > 0 && !ab.r2_trans_tokens.is_empty() {
+        generation = generation.with_answer_phase_extension(
+            plan.chat_start,
+            plan.entry.bundle.protocol(),
+            ab.r2_trans_tokens.clone(),
+            ab.exhaust_granted,
+        );
+    }
+    let (mut job, handle) = match Job::new(plan.prompt.to_vec(), generation) {
+        Ok(pair) => pair,
+        Err(error) => return Err(fail_primary(primary_log, error)),
+    };
+    // The worker reports this job's transitions under a span that carries the request
+    // id the request log's row carries; nothing else about the request crosses.
+    job.set_request_id(&plan.head.id);
+    job = job
+        .with_arrived_at(plan.arrived_at)
+        .with_tenant_scope(plan.state.resolve_tenant_scope(plan.tenant));
+    job = apply_job_boundaries(plan, job, primary_log)?;
+    let choice_log = primary_log.take().unwrap_or_else(|| {
+        RequestLog::new(
+            Arc::new(std::sync::Mutex::new(std::io::sink())),
+            default_clock(),
+            &plan.entry.model,
+            plan.stream,
+            plan.prompt_tokens,
+            plan.method,
+            plan.endpoint,
+        )
+    });
+    let running = RunningJob::new(
+        handle,
+        assembler,
+        parser,
+        plan.prompt_tokens,
+        choice_log,
+        trace,
+    );
+    Ok((job, running))
+}
+
+fn build_choice_sampler(
+    plan: &ChoicePlan<'_>,
+    choice_idx: u32,
+    primary_log: &mut Option<RequestLog>,
+) -> Result<(Sampler, Option<super::sampler_trace::TraceAligner>), ServerError> {
+    let mut sampler = match plan.seed {
+        Some(base) => Sampler::new(plan.sampling, choice_seed(base, choice_idx)),
+        None => Sampler::from_entropy(plan.sampling),
+    };
+    if !plan.logit_bias.is_empty() {
+        sampler = match sampler.with_logit_bias(plan.logit_bias.to_vec()) {
+            Ok(s) => s,
+            Err(error) => return Err(fail_primary(primary_log, error)),
+        };
+    }
+    if plan.logprobs_top_k.is_some() {
+        sampler = match sampler.with_logprobs(plan.logprobs_top_k) {
+            Ok(s) => s,
+            Err(error) => return Err(fail_primary(primary_log, error)),
+        };
+    }
+    if let Some(c) = plan.constraint {
+        let ctrl = compile_output_constraint(
+            c,
+            plan.entry.bundle.protocol(),
+            plan.chat_start,
+            plan.thinking_enabled,
+            plan.entry.bundle.tokenizer(),
+            plan.entry.bundle.eos_token_ids(),
+        )
+        .map_err(|err| EngError::BadRequest(err.0));
+        let ctrl = match ctrl {
+            Ok(c) => c,
+            Err(error) => return Err(fail_primary(primary_log, error)),
+        };
+        sampler = sampler.with_lazy_grammar(ctrl);
+    }
+    let mut trace = None;
+    if plan.sample_trace && choice_idx == 0 {
+        let params = sampler.params();
+        let buffer = sampler.arm_capture(super::sampler_trace::PER_REQUEST_POSITION_LIMIT);
+        plan.state.register_trace(
+            &plan.head.id,
+            plan.tenant,
+            super::sampler_trace::TraceMeta {
+                model: plan.head.model.clone(),
+                temperature: params.temperature(),
+                top_p: params.top_p(),
+                top_k: params.top_k(),
+            },
+            std::sync::Arc::clone(&buffer),
+        );
+        trace = Some(super::sampler_trace::TraceAligner::new(
+            plan.entry.bundle.tokenizer(),
+            buffer,
+        ));
+    }
+    Ok((sampler, trace))
+}
+
+fn apply_job_boundaries(
+    plan: &ChoicePlan<'_>,
+    mut job: Job,
+    primary_log: &mut Option<RequestLog>,
+) -> Result<Job, ServerError> {
+    if let Some(boundary) = plan.tip {
+        job = match job.with_prefix_boundary(boundary) {
+            Ok(j) => j,
+            Err(error) => {
+                let wrapped = EngError::Backend {
+                    operation: "prefix_boundary",
+                    message: format!("{error:?}"),
+                };
+                return Err(fail_primary(primary_log, wrapped));
+            }
+        };
+        if let Some(root) = plan.root_boundary {
+            job = match job.with_root_boundary(root) {
+                Ok(j) => j,
+                Err(error) => {
+                    let wrapped = EngError::Backend {
+                        operation: "root_boundary",
+                        message: format!("{error:?}"),
+                    };
+                    return Err(fail_primary(primary_log, wrapped));
+                }
+            };
+        }
+    }
+    Ok(job)
+}
+
+fn fail_primary(
+    primary_log: &mut Option<RequestLog>,
+    error: impl Into<ServerError>,
+) -> ServerError {
+    if let Some(mut l) = primary_log.take() {
+        return failed(&mut l, error);
+    }
+    error.into()
 }
 
 fn failed(log: &mut RequestLog, error: impl Into<ServerError>) -> ServerError {
