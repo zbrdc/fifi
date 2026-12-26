@@ -711,27 +711,7 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
         options.window_tokens_explicit,
         context_limit,
     )?;
-    let mut selected: Vec<&DocumentRecord> = records
-        .iter()
-        .filter(|record| record.split == options.split)
-        .filter(|record| {
-            options
-                .domains
-                .as_ref()
-                .is_none_or(|domains| domains.contains(&record.domain))
-        })
-        .collect();
-    if let Some(limit) = options.limit {
-        selected.truncate(limit);
-    }
-    let corpus_documents = selected.len() as u64;
-    let shard = select_shard(&mut selected, options.shard, &options.split)?;
-    if selected.is_empty() {
-        return Err(format!(
-            "the corpus has no documents in split '{}' after the domain filter",
-            options.split
-        ));
-    }
+    let (selected, corpus_documents, shard) = select_corpus_documents(&records, options)?;
     if options.verbose {
         eprintln!(
             "fifieval: scoring {} documents of {} on {model}, window {window}, representation {}",
@@ -740,123 +720,25 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
             options.representation
         );
     }
-    let model_sha256 = match (&options.model_sha256, &options.model_file) {
-        (Some(hash), _) => Some(hash.clone()),
-        (None, Some(path)) => Some(hash_file(path)?),
-        (None, None) => None,
-    };
-    let tokenizer_sha256 = match (&options.tokenizer_sha256, &options.tokenizer_file) {
-        (Some(hash), _) => Some(hash.clone()),
-        (None, Some(path)) => Some(hash_file(path)?),
-        (None, None) => None,
-    };
-    let engine_commit = system
-        .pointer("/execution_identity/build/commit")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .or_else(|| options.engine_commit.clone());
-    let vocabulary = engine
-        .pointer("/settings/vocab_size")
-        .and_then(Value::as_u64);
-    let mut environment = BTreeMap::new();
-    for name in [
-        "FIFI_EVAL_BACKENDS",
-        "FIFI_EVAL_CONTAINER",
-        "FIFI_EVAL_HOST",
-        "CUDA_VISIBLE_DEVICES",
-    ] {
-        if let Ok(value) = std::env::var(name)
-            && !value.is_empty()
-        {
-            environment.insert(name.to_string(), value);
-        }
-    }
-    let run_id = options.run_id.clone().unwrap_or_else(|| {
-        format!(
-            "{}-{}-{}-{}",
-            manifest.corpus_id,
-            manifest.version,
-            options.split,
-            iso8601_now()
-        )
-    });
-    let scoring_policy = ScoringPolicy {
-        representation: options.representation.clone(),
-        denominator: options.denominator.clone(),
-        window_tokens: window as u32,
-        carry_tokens: options.carry_tokens as u32,
-        top_n: options.top_n as u32,
-        include_prompt_logprobs: false,
-        split: options.split.clone(),
-        concurrency: options.concurrency as u32,
-        note: if options.note.is_empty() {
-            "compact device row path; contract: 60 bytes and one synchronization per scored token"
-                .to_string()
-        } else {
-            options.note.clone()
-        },
-    };
-    let mut run_record = RunRecord {
-        schema_version: fifi::eval::SCHEMA_VERSION,
-        run_id: run_id.clone(),
-        created_at: iso8601_now(),
-        corpus: CorpusRef {
-            corpus_id: manifest.corpus_id.clone(),
-            version: manifest.version.clone(),
-            documents_digest: manifest.documents_digest.clone(),
-            split: options.split.clone(),
-            documents: corpus_documents,
-        },
-        model: ModelRef {
-            name: model.clone(),
-            family: engine["family"].as_str().map(str::to_string),
-            sha256: model_sha256,
-            path: options
-                .model_file
-                .as_ref()
-                .map(|path| path.display().to_string()),
-            bytes: options
-                .model_file
-                .as_ref()
-                .and_then(|path| std::fs::metadata(path).ok())
-                .map(|metadata| metadata.len()),
-        },
-        tokenizer: TokenizerRef {
-            sha256: tokenizer_sha256,
-            path: options
-                .tokenizer_file
-                .as_ref()
-                .map(|path| path.display().to_string()),
-            vocab_size: vocabulary,
-        },
-        engine: EngineRef {
-            commit: engine_commit,
-            dirty: system
-                .pointer("/execution_identity/build/dirty")
-                .and_then(Value::as_bool),
-            version: system["version"].as_str().map(str::to_string),
-        },
-        hardware: hardware_of(&system),
-        config: engine.clone(),
-        numerical_policy: fifi::eval::provenance::numerical_policy_from_system_engine(engine),
-        placement_policy: fifi::eval::provenance::placement_policy_from_system_engine(
-            engine,
-            options.placement_scenario.as_deref(),
-        )?,
-        scoring_policy,
-        shard: shard.clone(),
-        environment,
-    };
-    run_record.verify().map_err(|error| error.to_string())?;
+    let mut run_record = build_run_record(RunRecordInputs {
+        options,
+        manifest: &manifest,
+        system: &system,
+        engine,
+        model: &model,
+        corpus_documents,
+        window,
+        shard: &shard,
+    })?;
     let state = RunState {
         schema_version: fifi::eval::SCHEMA_VERSION,
-        run_id: run_id.clone(),
+        run_id: run_record.run_id.clone(),
         corpus: run_record.corpus.clone(),
         model_sha256: run_record.model.sha256.clone(),
         tokenizer_sha256: run_record.tokenizer.sha256.clone(),
         engine_commit: run_record.engine.commit.clone(),
         policy: run_record.scoring_policy.clone(),
-        shard: shard.clone(),
+        shard,
         selection: SelectionRef {
             split: options.split.clone(),
             domains: options.domains.clone(),
@@ -864,44 +746,7 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
         },
         selected_ids: selected.iter().map(|record| record.id.clone()).collect(),
     };
-    let state_path = options.out.join(STATE_FILE);
-    let allowed: std::collections::HashSet<String> = state.selected_ids.iter().cloned().collect();
-    let mut completed: std::collections::BTreeMap<String, StoredDocument> = if options.resume {
-        if !state_path.exists() {
-            return Err(format!(
-                "--resume requires {}, which this directory does not hold",
-                state_path.display()
-            ));
-        }
-        let previous: RunState = read_json(&state_path)?;
-        validate_state(&previous, &state)?;
-        if options.run_id.is_none() && !previous.run_id.trim().is_empty() {
-            run_record.run_id = previous.run_id.clone();
-        }
-        let completed = load_completed(&options.out, &allowed)?;
-        if options.verbose {
-            eprintln!(
-                "fifieval: resuming with {} of {} documents already stored",
-                completed.len(),
-                selected.len()
-            );
-        }
-        completed
-    } else {
-        if state_path.exists() {
-            return Err(format!(
-                "{} already holds a run state; pass --resume to continue it or remove the directory",
-                state_path.display()
-            ));
-        }
-        std::fs::create_dir_all(options.out.join(DOCUMENTS_DIR))
-            .map_err(|error| format!("cannot create the document store: {error}"))?;
-        write_json_atomic(
-            &state_path,
-            &serde_json::to_value(&state).map_err(|error| error.to_string())?,
-        )?;
-        std::collections::BTreeMap::new()
-    };
+    let mut completed = init_or_resume_state(options, &state, &mut run_record, selected.len())?;
     let had_prior_completed = !completed.is_empty();
     let is_resumed = options.resume && had_prior_completed;
     let pending: Vec<&DocumentRecord> = selected
@@ -959,11 +804,267 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
     let gpu_samples = gpu_sampler.take().map(GpuTelemetrySampler::stop);
     completed.extend(stored.into_inner().expect("stored document lock"));
     let latencies_ms = latencies_ms.into_inner().expect("latency lock");
+    let (results, readback_bytes, synchronizations) =
+        collect_completed_results(&selected, &mut completed)?;
+    let summary = metrics::summarize(&results).map_err(|error| error.to_string())?;
+    write_run(&options.out, &run_record, &results, &summary)?;
+    if summary.scored_tokens == 0 {
+        return Err("the run scored no tokens".to_string());
+    }
+    let performance = record_performance(PerfInputs {
+        options,
+        run_id: &run_record.run_id,
+        scored_tokens: summary.scored_tokens,
+        has_pending: !pending.is_empty(),
+        is_resumed,
+        wall_seconds,
+        gpu_samples: gpu_samples.as_deref(),
+        latencies_ms: &latencies_ms,
+    })?;
+    let transport = json!({
+        "scored_tokens": summary.scored_tokens,
+        "readback_bytes": readback_bytes,
+        "synchronizations": synchronizations,
+        "readback_bytes_per_scored_token": readback_bytes as f64 / summary.scored_tokens as f64,
+        "synchronizations_per_scored_token": synchronizations as f64 / summary.scored_tokens as f64,
+        "source": "compact-path contract: one fixed 60-byte report and one synchronization per scored token; not a device measurement",
+        "policy": "compact device row path; one fixed report per scored token",
+    });
+    write_json(&options.out.join("transport.json"), &transport)?;
+    print_run_summary(
+        options,
+        &run_record,
+        &model,
+        &summary,
+        readback_bytes,
+        synchronizations,
+        &performance,
+    )
+}
+
+fn select_corpus_documents<'a>(
+    records: &'a [DocumentRecord],
+    options: &RunOptions,
+) -> Result<
+    (
+        Vec<&'a DocumentRecord>,
+        u64,
+        Option<fifi::eval::provenance::ShardRef>,
+    ),
+    String,
+> {
+    let mut selected: Vec<&DocumentRecord> = records
+        .iter()
+        .filter(|record| record.split == options.split)
+        .filter(|record| {
+            options
+                .domains
+                .as_ref()
+                .is_none_or(|domains| domains.contains(&record.domain))
+        })
+        .collect();
+    if let Some(limit) = options.limit {
+        selected.truncate(limit);
+    }
+    let corpus_documents = selected.len() as u64;
+    let shard = select_shard(&mut selected, options.shard, &options.split)?;
+    if selected.is_empty() {
+        return Err(format!(
+            "the corpus has no documents in split '{}' after the domain filter",
+            options.split
+        ));
+    }
+    Ok((selected, corpus_documents, shard))
+}
+
+struct RunRecordInputs<'a> {
+    options: &'a RunOptions,
+    manifest: &'a fifi::eval::corpus::CorpusManifest,
+    system: &'a Value,
+    engine: &'a Value,
+    model: &'a str,
+    corpus_documents: u64,
+    window: usize,
+    shard: &'a Option<fifi::eval::provenance::ShardRef>,
+}
+
+fn build_run_record(inputs: RunRecordInputs<'_>) -> Result<RunRecord, String> {
+    let RunRecordInputs {
+        options,
+        manifest,
+        system,
+        engine,
+        model,
+        corpus_documents,
+        window,
+        shard,
+    } = inputs;
+    let model_sha256 = match (&options.model_sha256, &options.model_file) {
+        (Some(hash), _) => Some(hash.clone()),
+        (None, Some(path)) => Some(hash_file(path)?),
+        (None, None) => None,
+    };
+    let tokenizer_sha256 = match (&options.tokenizer_sha256, &options.tokenizer_file) {
+        (Some(hash), _) => Some(hash.clone()),
+        (None, Some(path)) => Some(hash_file(path)?),
+        (None, None) => None,
+    };
+    let engine_commit = system
+        .pointer("/execution_identity/build/commit")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| options.engine_commit.clone());
+    let vocabulary = engine
+        .pointer("/settings/vocab_size")
+        .and_then(Value::as_u64);
+    let mut environment = BTreeMap::new();
+    for name in [
+        "FIFI_EVAL_BACKENDS",
+        "FIFI_EVAL_CONTAINER",
+        "FIFI_EVAL_HOST",
+        "CUDA_VISIBLE_DEVICES",
+    ] {
+        if let Ok(value) = std::env::var(name)
+            && !value.is_empty()
+        {
+            environment.insert(name.to_string(), value);
+        }
+    }
+    let run_id = options.run_id.clone().unwrap_or_else(|| {
+        format!(
+            "{}-{}-{}-{}",
+            manifest.corpus_id,
+            manifest.version,
+            options.split,
+            iso8601_now()
+        )
+    });
+    let scoring_policy = ScoringPolicy {
+        representation: options.representation.clone(),
+        denominator: options.denominator.clone(),
+        window_tokens: window as u32,
+        carry_tokens: options.carry_tokens as u32,
+        top_n: options.top_n as u32,
+        include_prompt_logprobs: false,
+        split: options.split.clone(),
+        concurrency: options.concurrency as u32,
+        note: if options.note.is_empty() {
+            "compact device row path; contract: 60 bytes and one synchronization per scored token"
+                .to_string()
+        } else {
+            options.note.clone()
+        },
+    };
+    let run_record = RunRecord {
+        schema_version: fifi::eval::SCHEMA_VERSION,
+        run_id,
+        created_at: iso8601_now(),
+        corpus: CorpusRef {
+            corpus_id: manifest.corpus_id.clone(),
+            version: manifest.version.clone(),
+            documents_digest: manifest.documents_digest.clone(),
+            split: options.split.clone(),
+            documents: corpus_documents,
+        },
+        model: ModelRef {
+            name: model.to_string(),
+            family: engine["family"].as_str().map(str::to_string),
+            sha256: model_sha256,
+            path: options
+                .model_file
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            bytes: options
+                .model_file
+                .as_ref()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .map(|metadata| metadata.len()),
+        },
+        tokenizer: TokenizerRef {
+            sha256: tokenizer_sha256,
+            path: options
+                .tokenizer_file
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            vocab_size: vocabulary,
+        },
+        engine: EngineRef {
+            commit: engine_commit,
+            dirty: system
+                .pointer("/execution_identity/build/dirty")
+                .and_then(Value::as_bool),
+            version: system["version"].as_str().map(str::to_string),
+        },
+        hardware: hardware_of(system),
+        config: engine.clone(),
+        numerical_policy: fifi::eval::provenance::numerical_policy_from_system_engine(engine),
+        placement_policy: fifi::eval::provenance::placement_policy_from_system_engine(
+            engine,
+            options.placement_scenario.as_deref(),
+        )?,
+        scoring_policy,
+        shard: shard.clone(),
+        environment,
+    };
+    run_record.verify().map_err(|error| error.to_string())?;
+    Ok(run_record)
+}
+
+fn init_or_resume_state(
+    options: &RunOptions,
+    state: &RunState,
+    run_record: &mut RunRecord,
+    selected_count: usize,
+) -> Result<std::collections::BTreeMap<String, StoredDocument>, String> {
+    let state_path = options.out.join(STATE_FILE);
+    let allowed: std::collections::HashSet<String> = state.selected_ids.iter().cloned().collect();
+    if options.resume {
+        if !state_path.exists() {
+            return Err(format!(
+                "--resume requires {}, which this directory does not hold",
+                state_path.display()
+            ));
+        }
+        let previous: RunState = read_json(&state_path)?;
+        validate_state(&previous, state)?;
+        if options.run_id.is_none() && !previous.run_id.trim().is_empty() {
+            run_record.run_id = previous.run_id.clone();
+        }
+        let completed = load_completed(&options.out, &allowed)?;
+        if options.verbose {
+            eprintln!(
+                "fifieval: resuming with {} of {} documents already stored",
+                completed.len(),
+                selected_count
+            );
+        }
+        Ok(completed)
+    } else {
+        if state_path.exists() {
+            return Err(format!(
+                "{} already holds a run state; pass --resume to continue it or remove the directory",
+                state_path.display()
+            ));
+        }
+        std::fs::create_dir_all(options.out.join(DOCUMENTS_DIR))
+            .map_err(|error| format!("cannot create the document store: {error}"))?;
+        write_json_atomic(
+            &state_path,
+            &serde_json::to_value(state).map_err(|error| error.to_string())?,
+        )?;
+        Ok(std::collections::BTreeMap::new())
+    }
+}
+
+fn collect_completed_results(
+    selected: &[&DocumentRecord],
+    completed: &mut std::collections::BTreeMap<String, StoredDocument>,
+) -> Result<(Vec<DocumentMetrics>, u64, u64), String> {
     let mut results = Vec::with_capacity(selected.len());
     let mut readback_bytes = 0u64;
     let mut synchronizations = 0u64;
     let mut missing = Vec::new();
-    for record in &selected {
+    for record in selected {
         match completed.remove(&record.id) {
             Some(document) => {
                 readback_bytes += document.readback_bytes;
@@ -990,66 +1091,85 @@ fn run_evaluation(options: &RunOptions) -> Result<(), String> {
             extra.join(", ")
         ));
     }
-    let summary = metrics::summarize(&results).map_err(|error| error.to_string())?;
-    write_run(&options.out, &run_record, &results, &summary)?;
-    if summary.scored_tokens == 0 {
-        return Err("the run scored no tokens".to_string());
-    }
+    Ok((results, readback_bytes, synchronizations))
+}
+
+struct PerfInputs<'a> {
+    options: &'a RunOptions,
+    run_id: &'a str,
+    scored_tokens: u64,
+    has_pending: bool,
+    is_resumed: bool,
+    wall_seconds: f64,
+    gpu_samples: Option<&'a [GpuSample]>,
+    latencies_ms: &'a [f64],
+}
+
+fn record_performance(inputs: PerfInputs<'_>) -> Result<RunPerformance, String> {
+    let PerfInputs {
+        options,
+        run_id,
+        scored_tokens,
+        has_pending,
+        is_resumed,
+        wall_seconds,
+        gpu_samples,
+        latencies_ms,
+    } = inputs;
     let perf_path = options.out.join(PERFORMANCE_FILE);
-    let performance = if pending.is_empty() && perf_path.exists() {
+    if !has_pending && perf_path.exists() {
         // Preserve previously recorded performance telemetry when resuming an already-complete run,
         // keeping `run_id` aligned with `run.json` if the caller passed a new `--run-id`.
         let mut prev = read_json::<RunPerformance>(&perf_path)?;
-        if prev.run_id != run_record.run_id {
-            prev.run_id = run_record.run_id.clone();
+        if prev.run_id != run_id {
+            prev.run_id = run_id.to_string();
             write_json(
                 &perf_path,
                 &serde_json::to_value(&prev).map_err(|error| error.to_string())?,
             )?;
         }
-        prev
-    } else {
-        // On a partial resume, pass 0 scored tokens to GPU integration so `energy_joules` and
-        // `peak_memory_bytes` remain truthful for the resumed leg without dividing partial energy
-        // by full-corpus tokens.
-        let energy_token_denom = if is_resumed { 0 } else { summary.scored_tokens };
-        let gpu_telemetry = gpu_samples
-            .as_deref()
-            .and_then(|samples| integrate_gpu_samples(samples, energy_token_denom));
-        if options.gpu_telemetry && !pending.is_empty() && gpu_telemetry.is_none() {
-            eprintln!(
-                "fifieval: warning: --gpu-telemetry collected no valid nvidia-smi samples on gpu {}",
-                options.gpu_index
-            );
-        }
-        let scored_tokens_per_second = (!is_resumed && wall_seconds > 0.0)
-            .then(|| summary.scored_tokens as f64 / wall_seconds);
-        let perf = RunPerformance {
-            schema_version: fifi::eval::SCHEMA_VERSION,
-            run_id: run_record.run_id.clone(),
-            scored_tokens: summary.scored_tokens,
-            wall_seconds,
-            scored_tokens_per_second,
-            request_latency: summarize_latencies_ms(&latencies_ms),
-            gpu_telemetry,
-            resumed: is_resumed,
-        };
-        write_json(
-            &perf_path,
-            &serde_json::to_value(&perf).map_err(|error| error.to_string())?,
-        )?;
-        perf
+        return Ok(prev);
+    }
+    // On a partial resume, pass 0 scored tokens to GPU integration so `energy_joules` and
+    // `peak_memory_bytes` remain truthful for the resumed leg without dividing partial energy
+    // by full-corpus tokens.
+    let energy_token_denom = if is_resumed { 0 } else { scored_tokens };
+    let gpu_telemetry =
+        gpu_samples.and_then(|samples| integrate_gpu_samples(samples, energy_token_denom));
+    if options.gpu_telemetry && has_pending && gpu_telemetry.is_none() {
+        eprintln!(
+            "fifieval: warning: --gpu-telemetry collected no valid nvidia-smi samples on gpu {}",
+            options.gpu_index
+        );
+    }
+    let scored_tokens_per_second =
+        (!is_resumed && wall_seconds > 0.0).then(|| scored_tokens as f64 / wall_seconds);
+    let perf = RunPerformance {
+        schema_version: fifi::eval::SCHEMA_VERSION,
+        run_id: run_id.to_string(),
+        scored_tokens,
+        wall_seconds,
+        scored_tokens_per_second,
+        request_latency: summarize_latencies_ms(latencies_ms),
+        gpu_telemetry,
+        resumed: is_resumed,
     };
-    let transport = json!({
-        "scored_tokens": summary.scored_tokens,
-        "readback_bytes": readback_bytes,
-        "synchronizations": synchronizations,
-        "readback_bytes_per_scored_token": readback_bytes as f64 / summary.scored_tokens as f64,
-        "synchronizations_per_scored_token": synchronizations as f64 / summary.scored_tokens as f64,
-        "source": "compact-path contract: one fixed 60-byte report and one synchronization per scored token; not a device measurement",
-        "policy": "compact device row path; one fixed report per scored token",
-    });
-    write_json(&options.out.join("transport.json"), &transport)?;
+    write_json(
+        &perf_path,
+        &serde_json::to_value(&perf).map_err(|error| error.to_string())?,
+    )?;
+    Ok(perf)
+}
+
+fn print_run_summary(
+    options: &RunOptions,
+    run_record: &RunRecord,
+    model: &str,
+    summary: &CorpusSummary,
+    readback_bytes: u64,
+    synchronizations: u64,
+    performance: &RunPerformance,
+) -> Result<(), String> {
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
