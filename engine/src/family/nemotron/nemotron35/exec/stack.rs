@@ -31,7 +31,7 @@ use crate::{
         },
         project::Projector,
     },
-    tensor::{Dtype, Tensor},
+    tensor::Tensor,
 };
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -2657,8 +2657,8 @@ fn run_mamba_row(
         for (y, r) in out.iter_mut().zip(&hidden_vec) {
             *y += r;
         }
-        *conv = Tensor::try_from_host(Dtype::F32, conv_shape, next_conv)?;
-        *ssm = Tensor::try_from_host(Dtype::F32, ssm_shape, next_ssm)?;
+        *conv = Tensor::try_from_host(crate::tensor::Dtype::F32, conv_shape, next_conv)?;
+        *ssm = Tensor::try_from_host(crate::tensor::Dtype::F32, ssm_shape, next_ssm)?;
         return tensor(&[1, width], &out);
     }
     #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]

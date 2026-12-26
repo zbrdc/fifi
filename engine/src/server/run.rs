@@ -258,17 +258,16 @@ fn load_cli_config(args: &[String], served: bool) -> Result<Option<(Config, bool
     Ok(Some((config, simplified)))
 }
 
+type StartedEngines = (
+    Vec<Engine>,
+    Vec<EngineEntry>,
+    Option<Arc<super::residency::ResidencyManager>>,
+);
+
 fn start_residency_or_engines(
     runtime: &tokio::runtime::Runtime,
     config: &Config,
-) -> Result<
-    (
-        Vec<Engine>,
-        Vec<EngineEntry>,
-        Option<Arc<super::residency::ResidencyManager>>,
-    ),
-    StartupError,
-> {
+) -> Result<StartedEngines, StartupError> {
     if config.residency.is_some() {
         let manager = Arc::new(super::residency::ResidencyManager::from_config(config)?);
         if let Some(initial) = manager.initial_engine().map(str::to_string) {

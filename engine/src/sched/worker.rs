@@ -1346,7 +1346,7 @@ fn work_loaded<E: ExecutorOps>(
             sync_prefix_catalog(shared, &executor);
         }
         let message = match next_worker_message(jobs, &mut executor, shared) {
-            WorkerWait::Message(message) => message,
+            WorkerWait::Message(message) => *message,
             WorkerWait::Timeout => continue,
             WorkerWait::Disconnected => break,
         };
@@ -1527,7 +1527,7 @@ fn publish_loaded_metadata<E: ExecutorOps>(
 }
 
 enum WorkerWait {
-    Message(Message),
+    Message(Box<Message>),
     Timeout,
     Disconnected,
 }
@@ -1542,12 +1542,12 @@ fn next_worker_message<E: ExecutorOps>(
 ) -> WorkerWait {
     if !executor.background_pending() {
         return match jobs.recv() {
-            Ok(message) => WorkerWait::Message(message),
+            Ok(message) => WorkerWait::Message(Box::new(message)),
             Err(_) => WorkerWait::Disconnected,
         };
     }
     match jobs.recv_timeout(BACKGROUND_POLL) {
-        Ok(message) => WorkerWait::Message(message),
+        Ok(message) => WorkerWait::Message(Box::new(message)),
         Err(RecvTimeoutError::Timeout) => {
             executor.background_step();
             shared.update_moe_heat(executor.moe_heat_report());

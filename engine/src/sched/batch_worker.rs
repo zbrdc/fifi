@@ -2630,7 +2630,7 @@ struct DequeuedJob {
 }
 
 enum DequeueOutcome {
-    Item(DequeuedJob),
+    Item(Box<DequeuedJob>),
     Break,
     Continue,
     Shutdown,
@@ -2663,7 +2663,7 @@ fn select_next_admission_item<E: ExecutorOps>(
         && !queues.promoted_ready.is_empty()
     {
         let dp = queues.promoted_ready.pop_front().expect("non-empty");
-        return DequeueOutcome::Item(DequeuedJob {
+        return DequeueOutcome::Item(Box::new(DequeuedJob {
             job: dp.job,
             ticket: dp.ticket,
             reserve: dp.reserve,
@@ -2672,11 +2672,11 @@ fn select_next_admission_item<E: ExecutorOps>(
             was_waiting: false,
             from_coalesce: false,
             coalesce_fallback: false,
-        });
+        }));
     }
     if !queues.defer_decode_for_score && !queues.coalesce_ready.is_empty() {
         let ready = queues.coalesce_ready.pop_front().expect("non-empty");
-        return DequeueOutcome::Item(DequeuedJob {
+        return DequeueOutcome::Item(Box::new(DequeuedJob {
             job: ready.job,
             ticket: ready.ticket,
             reserve: ready.reserve,
@@ -2685,7 +2685,7 @@ fn select_next_admission_item<E: ExecutorOps>(
             was_waiting: false,
             from_coalesce: true,
             coalesce_fallback: ready.was_fallback,
-        });
+        }));
     }
     if !queues.defer_decode_for_score && !queues.waiting.is_empty() {
         let mut held = queues.waiting.pop_front().expect("non-empty");
@@ -2693,7 +2693,7 @@ fn select_next_admission_item<E: ExecutorOps>(
             || (Instant::now() >= held.retry_at
                 && (!pool.free.is_empty() || executor.can_admit_session()))
         {
-            return DequeueOutcome::Item(DequeuedJob {
+            return DequeueOutcome::Item(Box::new(DequeuedJob {
                 job: held.job,
                 ticket: held.ticket,
                 reserve: held.reserve,
@@ -2702,7 +2702,7 @@ fn select_next_admission_item<E: ExecutorOps>(
                 was_waiting: true,
                 from_coalesce: false,
                 coalesce_fallback: false,
-            });
+            }));
         }
         if Instant::now() >= held.retry_at {
             held.retry_at = Instant::now() + WAIT_RETRY;
@@ -2743,7 +2743,7 @@ fn idle_poll_timeout<E: ExecutorOps>(
 }
 
 enum IdleRecv {
-    Message(Option<Message>),
+    Message(Option<Box<Message>>),
     Continue,
 }
 
@@ -2759,10 +2759,10 @@ fn wait_for_idle_message<E: ExecutorOps>(
     // as in the single-session worker.
     let background = executor.background_pending();
     let Some(wait) = idle_poll_timeout(executor, pool.idle_trim, background) else {
-        return IdleRecv::Message(jobs.recv().ok());
+        return IdleRecv::Message(jobs.recv().ok().map(Box::new));
     };
     match jobs.recv_timeout(wait) {
-        Ok(message) => IdleRecv::Message(Some(message)),
+        Ok(message) => IdleRecv::Message(Some(Box::new(message))),
         Err(RecvTimeoutError::Timeout) => {
             if background || executor.background_pending() {
                 executor.background_step();
@@ -2796,7 +2796,7 @@ fn poll_idle_or_next_message<E: ExecutorOps>(
         }
     } else if queues.slots.is_empty() {
         match wait_for_idle_message(executor, pool, jobs, queues.capacity_dirty, shared) {
-            IdleRecv::Message(message) => message,
+            IdleRecv::Message(message) => message.map(|m| *m),
             IdleRecv::Continue => return DequeueOutcome::Continue,
         }
     } else {
@@ -2820,7 +2820,7 @@ fn poll_idle_or_next_message<E: ExecutorOps>(
             return DequeueOutcome::Break;
         }
     };
-    DequeueOutcome::Item(DequeuedJob {
+    DequeueOutcome::Item(Box::new(DequeuedJob {
         job,
         ticket,
         reserve,
@@ -2829,7 +2829,7 @@ fn poll_idle_or_next_message<E: ExecutorOps>(
         was_waiting: false,
         from_coalesce: false,
         coalesce_fallback: false,
-    })
+    }))
 }
 
 struct ScoreDispatchContext<'a> {
@@ -3653,7 +3653,7 @@ fn run_admission_loop<E: ExecutorOps>(
         };
         let dequeued =
             match select_next_admission_item(executor, pool, jobs, &mut admit_queues, shared) {
-                DequeueOutcome::Item(item) => item,
+                DequeueOutcome::Item(item) => *item,
                 DequeueOutcome::Break => break,
                 DequeueOutcome::Continue => continue,
                 DequeueOutcome::Shutdown => return false,
