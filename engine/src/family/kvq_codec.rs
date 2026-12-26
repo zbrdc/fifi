@@ -714,6 +714,9 @@ pub(crate) fn pack_rows(t: &Table, codes: &[i8], gain: &[f32], rows: &mut [u32])
     let n_words = pack_words(t);
     let perm = pack_perm(t);
     let row_words = n_words + usize::from(t.is_v);
+    if row_words == 0 {
+        return;
+    }
     for (r, row) in rows.chunks_exact_mut(row_words).enumerate() {
         row.fill(0);
         let cr = &codes[r * t.n..r * t.n + t.n];
@@ -742,6 +745,10 @@ pub(crate) fn unpack_rows(t: &Table, rows: &[u32], codes: &mut [i8], gain: &mut 
     let n_words = pack_words(t);
     let perm = pack_perm(t);
     let row_words = n_words + usize::from(t.is_v);
+    if row_words == 0 {
+        codes.fill(0);
+        return;
+    }
     for (r, row) in rows.chunks_exact(row_words).enumerate() {
         let mut o = 0usize;
         for &c in &perm {

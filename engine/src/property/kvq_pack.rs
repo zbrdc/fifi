@@ -16,12 +16,7 @@ fn table_and_payload_strategy() -> impl Strategy<Value = (Table, Vec<i8>, Vec<f3
         let gains = proptest::collection::vec(-32.0f32..32.0f32, n_tok);
         let raw_codes = proptest::collection::vec(any::<u8>(), n * n_tok);
         (Just((n, is_v, n_tok)), bits, gains, raw_codes).prop_map(
-            |((n, is_v, n_tok), mut bits, gains, raw_codes)| {
-                // Keep row_words >= 1 until fifi-internal#92 handles all-zero K bit tables
-                // without panicking in chunks_exact(_mut)(0).
-                if !is_v && bits.iter().all(|&b| b == 0) {
-                    bits[0] = 1;
-                }
+            |((n, is_v, n_tok), bits, gains, raw_codes)| {
                 let mut table = Table::new(n, is_v);
                 table.bits = bits;
                 let mut codes = Vec::with_capacity(n * n_tok);
@@ -94,4 +89,21 @@ fn kvq_pack_unpack_round_trips_exact_codes_and_f16_gains() {
         vec![("rows", rows_checked.get())],
     )
     .finish();
+}
+
+#[test]
+fn kvq_pack_unpack_all_zero_k_table_does_not_panic() {
+    for (n, n_tok) in [(1usize, 1usize), (4, 3)] {
+        let mut table = Table::new(n, false);
+        table.bits = vec![0u8; n];
+        assert_eq!(pack_words(&table), 0);
+        let codes = vec![0i8; n * n_tok];
+        let gains = vec![0.0f32; n_tok];
+        let mut packed = Vec::<u32>::new();
+        pack_rows(&table, &codes, &gains, &mut packed);
+        let mut out_codes = vec![i8::MIN; n * n_tok];
+        let mut out_gains = Vec::<f32>::new();
+        unpack_rows(&table, &packed, &mut out_codes, &mut out_gains);
+        assert_eq!(out_codes, vec![0i8; n * n_tok]);
+    }
 }
