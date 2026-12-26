@@ -40,6 +40,9 @@ pub use routes::InklingRoutes;
 
 pub(crate) const FAMILY: &str = "inkling2_mini";
 pub(crate) const MODEL_TYPE: &str = "inkling2_loop";
+const ARCHITECTURE: &str = "Inkling2LoopForConditionalGeneration";
+const TEXT_MODEL_TYPE: &str = "inkling2_loop_text";
+const D_REL: u64 = 16;
 pub(crate) const DEFAULT_CONTEXT: u32 = 1024;
 const UNPADDED_VOCAB: usize = 200_058;
 const SHARD: &str = "model-00001-of-00001.safetensors";
@@ -96,7 +99,7 @@ struct ModelConfig {
 }
 
 #[derive(Deserialize)]
-struct TextConfig {
+struct CoreTextGeometry {
     model_type: String,
     num_hidden_layers: usize,
     hidden_size: usize,
@@ -106,6 +109,34 @@ struct TextConfig {
     head_dim: u64,
     d_rel: u64,
     rel_extent: u32,
+    swa_num_attention_heads: usize,
+    swa_num_key_value_heads: u64,
+    swa_head_dim: u64,
+    sliding_window_size: u32,
+    sconv_kernel_size: u64,
+    n_routed_experts: usize,
+    num_experts_per_tok: usize,
+}
+
+impl CoreTextGeometry {
+    fn matches(&self) -> bool {
+        let s = self;
+        s.model_type == TEXT_MODEL_TYPE
+            && [s.num_hidden_layers, s.hidden_size, s.intermediate_size]
+                == [LAYERS, HIDDEN, INTERMEDIATE]
+            && [s.num_attention_heads, s.swa_num_attention_heads] == [QUERY_HEADS, QUERY_HEADS]
+            && [s.n_routed_experts, s.num_experts_per_tok] == [EXPERTS, TOP_K]
+            && [s.num_key_value_heads, s.head_dim, s.d_rel] == [KV_HEADS, HEAD_DIM, D_REL]
+            && [s.swa_num_key_value_heads, s.swa_head_dim] == [KV_HEADS, HEAD_DIM]
+            && s.sconv_kernel_size == CONV_TAPS
+            && [s.rel_extent, s.sliding_window_size] == [WINDOW, WINDOW]
+    }
+}
+
+#[derive(Deserialize)]
+struct TextConfig {
+    #[serde(flatten)]
+    core: CoreTextGeometry,
     q_bias: bool,
     o_bias: bool,
     log_scaling_n_floor: u32,
@@ -116,18 +147,11 @@ struct TextConfig {
     rel_l2_clip_threshold: f32,
     final_logit_softcapping: f32,
     attn_res_normalize_values: bool,
-    swa_num_attention_heads: usize,
-    swa_num_key_value_heads: u64,
-    swa_head_dim: u64,
     vocab_size: usize,
     unpadded_vocab_size: usize,
     model_max_length: u32,
     local_layer_ids: Vec<usize>,
-    sliding_window_size: u32,
-    sconv_kernel_size: u64,
     n_layers_per_attn_res_block: usize,
-    n_routed_experts: usize,
-    num_experts_per_tok: usize,
     n_shared_experts: usize,
     mlp_gate_softcap: f32,
     mlp_up_softcap: f32,
@@ -141,8 +165,16 @@ struct LoopConfig {
     core_start: usize,
     core_end: usize,
     num_passes: usize,
-    gate_rank: usize,
+    #[serde(default)]
+    gate_rank: Option<usize>,
     is_varloop: bool,
+}
+
+impl LoopConfig {
+    fn matches_fixed(&self) -> bool {
+        [self.core_start, self.core_end, self.num_passes] == [CORE_START, CORE_END, PASSES]
+            && !self.is_varloop
+    }
 }
 
 #[derive(Deserialize)]
@@ -162,62 +194,35 @@ fn parse_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, EngErro
     serde_json::from_value(value).map_err(checkpoint_error)
 }
 
+fn matches_text_details(t: &TextConfig, q: &QuantizationConfig) -> bool {
+    [t.q_bias, t.o_bias, t.use_gate_bias] == [false, false, true]
+        && [t.use_value_norm_no_gamma, t.attn_res_normalize_values] == [true, true]
+        && [t.vocab_size, t.unpadded_vocab_size] == [201_024, UNPADDED_VOCAB]
+        && [t.n_layers_per_attn_res_block, t.n_shared_experts] == [6, 0]
+        && [t.log_scaling_n_floor, t.model_max_length] == [8192, MAX_CONTEXT]
+        && [t.log_scaling_alpha, t.rms_norm_eps] == [0.1, 1e-6]
+        && [t.qk_l2_clip_threshold, t.rel_l2_clip_threshold] == [22.627_417, 8.0]
+        && [t.final_logit_softcapping, t.route_scale] == [30.0, ROUTE_SCALE]
+        && [t.mlp_gate_softcap, t.mlp_up_softcap] == [GATE_CAP, UP_CAP]
+        && [q.quant_method.as_str(), q.quant_algo.as_str()] == ["modelopt", "NVFP4"]
+        && t.local_layer_ids
+            .iter()
+            .copied()
+            .eq((0..LAYERS).filter(|l| is_local(*l)))
+}
+
 fn validate_config(bytes: &[u8]) -> Result<(), EngError> {
     let config: ModelConfig = parse_json(bytes)?;
-    let text = config.text_config;
-    let loop_config = text.loop_config;
+    let (text, lc) = (&config.text_config, &config.text_config.loop_config);
     if config.model_type != MODEL_TYPE
-        || config.architectures != ["Inkling2LoopForConditionalGeneration"]
-        || text.model_type != "inkling2_loop_text"
-        || (
-            loop_config.core_start,
-            loop_config.core_end,
-            loop_config.num_passes,
-        ) != (CORE_START, CORE_END, PASSES)
-        || loop_config.gate_rank != 64
-        || loop_config.is_varloop
+        || config.architectures != [ARCHITECTURE]
+        || text.core.model_type != TEXT_MODEL_TYPE
+        || !lc.matches_fixed()
+        || lc.gate_rank != Some(64)
     {
         return Err(checkpoint_error("expected the fixed three-pass Mini loop"));
     }
-    let local = (0..LAYERS).filter(|layer| is_local(*layer));
-    if text.num_hidden_layers != LAYERS
-        || text.hidden_size != HIDDEN
-        || text.intermediate_size != INTERMEDIATE
-        || text.num_attention_heads != QUERY_HEADS
-        || text.num_key_value_heads != KV_HEADS
-        || text.head_dim != HEAD_DIM
-        || text.d_rel != 16
-        || text.rel_extent != WINDOW
-        || text.q_bias
-        || text.o_bias
-        || text.log_scaling_n_floor != 8192
-        || text.log_scaling_alpha != 0.1
-        || text.rms_norm_eps != 1e-6
-        || !text.use_value_norm_no_gamma
-        || text.qk_l2_clip_threshold != 22.627_417
-        || text.rel_l2_clip_threshold != 8.0
-        || text.final_logit_softcapping != 30.0
-        || !text.attn_res_normalize_values
-        || text.swa_num_attention_heads != QUERY_HEADS
-        || text.swa_num_key_value_heads != KV_HEADS
-        || text.swa_head_dim != HEAD_DIM
-        || text.vocab_size != 201_024
-        || text.unpadded_vocab_size != UNPADDED_VOCAB
-        || text.model_max_length != MAX_CONTEXT
-        || !text.local_layer_ids.into_iter().eq(local)
-        || text.sliding_window_size != WINDOW
-        || text.sconv_kernel_size != CONV_TAPS
-        || text.n_layers_per_attn_res_block != 6
-        || text.n_routed_experts != EXPERTS
-        || text.num_experts_per_tok != TOP_K
-        || text.n_shared_experts != 0
-        || text.mlp_gate_softcap != GATE_CAP
-        || text.mlp_up_softcap != UP_CAP
-        || text.route_scale != ROUTE_SCALE
-        || !text.use_gate_bias
-        || config.quantization_config.quant_method != "modelopt"
-        || config.quantization_config.quant_algo != "NVFP4"
-    {
+    if !text.core.matches() || !matches_text_details(text, &config.quantization_config) {
         return Err(checkpoint_error(
             "checkpoint geometry differs from the released Mini",
         ));

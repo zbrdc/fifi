@@ -167,6 +167,20 @@ impl InklingMetalSelection {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct QualifiedConfig {
+    model_type: String,
+    architectures: Vec<String>,
+    text_config: QualifiedTextConfig,
+}
+
+#[derive(serde::Deserialize)]
+struct QualifiedTextConfig {
+    #[serde(flatten)]
+    core: super::CoreTextGeometry,
+    loop_config: super::LoopConfig,
+}
+
 /// Verifies that `model_dir` holds a qualified Inkling 2 Mini safetensors checkpoint with the
 /// fixed-loop geometry supported by the native Metal resident path (NOT GGUF or an unsupported
 /// architecture/head geometry).
@@ -177,63 +191,26 @@ pub(crate) fn is_qualified_inkling2_mini_safetensors(model_dir: &Path) -> bool {
     let Ok(entries) = std::fs::read_dir(model_dir) else {
         return false;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path
+    let has_gguf = entries.flatten().any(|entry| {
+        entry
+            .path()
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-        {
-            return false;
-        }
-    }
-    if !model_dir.join("model-00001-of-00001.safetensors").is_file() {
+    });
+    if has_gguf || !model_dir.join(super::SHARD).is_file() {
         return false;
     }
     let Ok(raw) = std::fs::read_to_string(model_dir.join("config.json")) else {
         return false;
     };
-    let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&raw) else {
+    let Ok(cfg) = serde_json::from_str::<QualifiedConfig>(&raw) else {
         return false;
     };
-    let model_type_ok = cfg.get("model_type").and_then(|v| v.as_str()) == Some("inkling2_loop");
-    let arch_ok = cfg
-        .get("architectures")
-        .and_then(|v| v.as_array())
-        .is_some_and(|arr| {
-            arr.iter()
-                .any(|v| v.as_str() == Some("Inkling2LoopForConditionalGeneration"))
-        });
-    let Some(tc) = cfg.get("text_config").and_then(|v| v.as_object()) else {
-        return false;
-    };
-    let u64_eq = |key: &str, expected: u64| tc.get(key).and_then(|v| v.as_u64()) == Some(expected);
-    let Some(lc) = tc.get("loop_config").and_then(|v| v.as_object()) else {
-        return false;
-    };
-    let loop_ok = lc.get("core_start").and_then(|v| v.as_u64()) == Some(6)
-        && lc.get("core_end").and_then(|v| v.as_u64()) == Some(18)
-        && lc.get("num_passes").and_then(|v| v.as_u64()) == Some(3)
-        && lc.get("is_varloop").and_then(|v| v.as_bool()) == Some(false);
-    model_type_ok
-        && arch_ok
-        && tc.get("model_type").and_then(|v| v.as_str()) == Some("inkling2_loop_text")
-        && u64_eq("hidden_size", 2304)
-        && u64_eq("num_hidden_layers", 24)
-        && u64_eq("num_attention_heads", 24)
-        && u64_eq("num_key_value_heads", 8)
-        && u64_eq("head_dim", 128)
-        && u64_eq("swa_num_attention_heads", 24)
-        && u64_eq("swa_num_key_value_heads", 8)
-        && u64_eq("swa_head_dim", 128)
-        && u64_eq("d_rel", 16)
-        && u64_eq("rel_extent", 1024)
-        && u64_eq("sliding_window_size", 1024)
-        && u64_eq("sconv_kernel_size", 4)
-        && u64_eq("n_routed_experts", 128)
-        && u64_eq("num_experts_per_tok", 8)
-        && u64_eq("intermediate_size", 1152)
-        && loop_ok
+    cfg.model_type == super::MODEL_TYPE
+        && cfg.architectures.iter().any(|a| a == super::ARCHITECTURE)
+        && cfg.text_config.core.matches()
+        && cfg.text_config.loop_config.matches_fixed()
 }
 
 /// Pure backend selection policy for Inkling 2 Mini (`inkling2_mini`) native Metal serving:
