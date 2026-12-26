@@ -45,11 +45,6 @@ pub(crate) struct IndexedSafetensorsPlan {
     pub(crate) indexed_tensors: usize,
     pub(crate) payload_bytes: u64,
     pub(crate) largest_tensor_bytes: u64,
-    #[allow(
-        dead_code,
-        reason = "diagnostic extent exposed alongside largest_tensor_bytes"
-    )]
-    pub(crate) largest_shard_bytes: u64,
 }
 
 #[cfg(unix)]
@@ -164,7 +159,6 @@ pub(crate) fn resolve_indexed_safetensors(dir: &Path) -> Result<IndexedSafetenso
     let unique_shard_names: BTreeSet<String> = weight_map.values().cloned().collect();
     let mut shard_tensors: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     let mut shard_paths = Vec::with_capacity(unique_shard_names.len());
-    let mut largest_shard_bytes = 0u64;
 
     for shard_name in &unique_shard_names {
         let shard_path = dir.join(shard_name);
@@ -188,7 +182,6 @@ pub(crate) fn resolve_indexed_safetensors(dir: &Path) -> Result<IndexedSafetenso
             )));
         }
         let shard_len = meta.len();
-        largest_shard_bytes = largest_shard_bytes.max(shard_len);
         let (_, entries) = read_stored_header(&mut file, shard_len, SHARD_HEADER_LIMIT)?;
         let mut map = BTreeMap::new();
         for (tensor_name, info) in entries {
@@ -229,7 +222,6 @@ pub(crate) fn resolve_indexed_safetensors(dir: &Path) -> Result<IndexedSafetenso
         indexed_tensors: weight_map.len(),
         payload_bytes,
         largest_tensor_bytes,
-        largest_shard_bytes,
     })
 }
 

@@ -10,8 +10,7 @@ mod buffered;
 pub(crate) mod ring;
 
 // `pread_at_most` is the tree's one positioned-read retry loop; the
-// expert-bank host tier reads through it. The store types are re-exported
-// here when their first callers land.
+// expert-bank host tier reads through it.
 pub(crate) use buffered::pread_at_most;
 
 use std::ops::Deref;

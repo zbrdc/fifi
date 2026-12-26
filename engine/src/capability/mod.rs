@@ -106,20 +106,6 @@ pub fn mib(bytes: u64) -> String {
     format!("{:.0} MiB", bytes as f64 / (1u64 << 20) as f64)
 }
 
-/// Threads and best SIMD ISA of this host: shared host capabilities helper for tuner lines.
-#[allow(
-    dead_code,
-    reason = "shared host helper retained pending start tuner wiring"
-)]
-pub(crate) fn host_side() -> (u32, String) {
-    (
-        std::thread::available_parallelism()
-            .map(|n| n.get() as u32)
-            .unwrap_or(1),
-        cpu_isa(),
-    )
-}
-
 /// The best SIMD ISA of this host, a detection result on every architecture.
 pub(crate) fn cpu_isa() -> String {
     #[cfg(target_arch = "x86_64")]
