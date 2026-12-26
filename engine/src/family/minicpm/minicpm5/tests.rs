@@ -1572,6 +1572,20 @@ mod device {
     use crate::tokenizer::{DecodeBatch, DecodeFinish, IncrementalDecoder, Tokenizer};
     use crate::weights::GgufWeights;
 
+    #[test]
+    #[ignore = "requires a leased CUDA device and MINICPM5_Q4_KM"]
+    fn minicpm5_full_greedy_replay() -> Result<(), EngError> {
+        let path = PathBuf::from(std::env::var_os("MINICPM5_Q4_KM").unwrap());
+        crate::family::step::card_device::check_greedy_replay(
+            "minicpm5_full_greedy_replay",
+            &path,
+            |rows| {
+                let model = open_minicpm5_15b_a2b5(&path, Some(PUBLISHED_HEADER_SHA256))?;
+                model.device_step(Rc::new(CudaContext::new()?), rows)
+            },
+        )
+    }
+
     /// A logit row on exact f32 routes may differ from the reference by this fraction of its range.
     const EXACT_TOL: f32 = 1e-2;
     /// Quantized q8_1 / F16 & Int8G32 tensor-core routes tolerance across multi-row chunks.

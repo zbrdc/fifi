@@ -52,6 +52,24 @@ fn open_file(path: &std::path::Path) -> Arc<GgufWeights> {
     Arc::new(GgufWeights::open_any_type(path, limits, None).unwrap())
 }
 
+#[test]
+#[ignore = "requires a leased CUDA device and LINEAGE_STEP_GGUF"]
+fn lineage_full_greedy_replay() -> Result<(), EngError> {
+    let path = std::path::PathBuf::from(std::env::var_os("LINEAGE_STEP_GGUF").unwrap());
+    crate::family::step::card_device::check_greedy_replay(
+        "lineage_full_greedy_replay",
+        &path,
+        |rows| {
+            let file = open_file(&path);
+            let (model, routing) = model_of(&file)?;
+            let ctx = Rc::new(CudaContext::new()?);
+            let loaded = Box::leak(Box::new(load_model(&ctx, &file, &model)?));
+            let step = LoopStep::open_model(ctx, loaded, &model, routing, rows)?;
+            CardStep::new(step, &file, &model)
+        },
+    )
+}
+
 /// `count` ids below `vocab`, a different stream for each `salt`.
 fn ids(count: usize, salt: u32, vocab: usize) -> Vec<u32> {
     (0..count as u32)

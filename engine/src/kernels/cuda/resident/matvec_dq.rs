@@ -141,6 +141,12 @@ pub(crate) struct MatvecDqColsCall<'b> {
     pub(crate) y_ld: usize,
 }
 
+// For a single column the byte span is independent of the stride, but the
+// native adapter still takes it as a signed 32-bit argument.
+fn valid_stride(rows: usize, y_ld: usize) -> bool {
+    y_ld >= rows && i32::try_from(y_ld).is_ok()
+}
+
 impl CudaContext {
     /// `x` (k floats) through `w` (`rows` rows of native blocks) into `y` (rows floats).
     pub(crate) fn matvec_dq(
@@ -175,6 +181,16 @@ impl CudaContext {
         ncols: usize,
         y_ld: usize,
     ) -> Result<(), EngError> {
+        // Role-selected decode enters through the column adapter even for one row.
+        // Preserve invalid-stride refusals and leave raw matvec_dq_cols as the oracle.
+        #[cfg(all(test, feature = "cuda-arms-qualification"))]
+        if ncols == 1
+            && weight.quant() == QuantType::Q4K
+            && valid_stride(weight.n_rows(), y_ld)
+            && crate::kernels::cuda::native::resident::matvec_dq::stream_requested()
+        {
+            return self.matvec_dq_native(stream, weight, x, y);
+        }
         self.matvec_dq_cols(
             stream,
             MatvecDqColsCall {
@@ -331,7 +347,7 @@ impl CudaContext {
         let (k, rows, ncols, y_ld) = (call.k, call.rows, call.ncols, call.y_ld);
         let shape = || {
             EngError::BadRequest(
-                "matvec_dq_cols needs a Q4_K, Q5_K, Q6_K or Q8_0 weight, k a positive multiple of 256, rows > 0, ncols in 1..=8, and y_ld >= rows"
+                "matvec_dq_cols needs a Q4_K, Q5_K, Q6_K or Q8_0 weight, k a positive multiple of 256, rows > 0, ncols in 1..=8, and rows <= y_ld <= i32::MAX"
                     .to_owned(),
             )
         };
@@ -340,7 +356,7 @@ impl CudaContext {
             || !k.is_multiple_of(256)
             || rows == 0
             || !(1..=8).contains(&ncols)
-            || y_ld < rows
+            || !valid_stride(rows, y_ld)
         {
             return Err(shape());
         }

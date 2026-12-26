@@ -277,7 +277,7 @@ fn check_matvec_dq(call: &MatvecDqRaw<'_>) -> Result<(), DeviceFailure> {
 }
 
 #[cfg(all(test, feature = "cuda-arms-qualification"))]
-fn stream_requested() -> bool {
+pub(in crate::kernels::cuda) fn stream_requested() -> bool {
     static REQUEST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *REQUEST.get_or_init(|| {
         let enabled = match std::env::var("FIFI_TEST_DQ_L2_STREAM").as_deref() {

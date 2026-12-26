@@ -745,3 +745,75 @@ impl DeviceStep for CardDevice {
         self.step.dormant_executor()
     }
 }
+
+/// Time a fixed-length autoregressive continuation, not teacher-forced rows.
+/// Run each policy in a fresh process and compare receipts. Exclude load, prefill,
+/// capture, the first host pick, hashing and the final logits download.
+#[cfg(test)]
+pub(crate) fn check_greedy_replay(
+    name: &str,
+    path: &std::path::Path,
+    open: impl FnOnce(usize) -> Result<CardStep, EngError>,
+) -> Result<(), EngError> {
+    use crate::family::session::TokenStepper;
+    use crate::kernels::cuda::{device_present, record_device_test_passed};
+    use sha2::{Digest, Sha256};
+
+    const WARM: usize = 8;
+    const STEPS: usize = 64;
+    assert!(device_present(name));
+    let n: usize = std::env::var("LINEAGE_STEP_PROMPT").map_or(512, |v| v.parse().unwrap());
+    // Stay in one decode bucket from warm-up through the final pick.
+    assert!(matches!(n, 512 | 2048 | 8192));
+    let bundle = crate::tokenizer::gguf::bundle_from_lone_gguf(path)?;
+    let vocab = bundle.vocab_size() as usize;
+    let ids = bundle
+        .tokenizer()
+        .encode("A cache holds recent reads. Explain how reusing a row saves memory traffic. ")?;
+    let prompt: Vec<_> = ids.iter().copied().cycle().take(n).collect();
+    let (&pending, prefix) = prompt.split_last().unwrap();
+    let mut card = open(n + WARM + STEPS)?;
+    assert!(card.picks_on_device());
+    let mut generate = || -> Result<_, EngError> {
+        let mut sampler = Sampler::greedy();
+        let mut token = pending;
+        let mut drawn = [0u32; WARM + STEPS];
+        card.feed_rows(prefix)?;
+        for id in &mut drawn[..WARM] {
+            token = card.next_token(token, &mut sampler, vocab)?;
+            *id = token;
+        }
+        assert!(card.token_step_replayed());
+        let start = std::time::Instant::now();
+        for id in &mut drawn[WARM..] {
+            token = card.next_token(token, &mut sampler, vocab)?;
+            *id = token;
+        }
+        let ns = start.elapsed().as_nanos();
+        assert!(card.token_step_replayed());
+        assert!(drawn.iter().all(|&id| (id as usize) < vocab));
+        let logits = card.last_logits()?;
+        let row = &logits[..vocab * 4];
+        assert!(
+            row.as_chunks::<4>()
+                .0
+                .iter()
+                .all(|&b| f32::from_le_bytes(b).is_finite())
+        );
+        let tokens = Sha256::digest(drawn.map(u32::to_le_bytes).as_flattened());
+        let scores = Sha256::digest(row);
+        eprintln!(
+            "GREEDY_REPLAY prompt={n} warm={WARM} steps={STEPS} ns={ns} tokens={tokens:x} logits={scores:x}"
+        );
+        card.reset()?;
+        Ok((drawn, scores))
+    };
+    let before_reset = generate()?;
+    assert!(
+        before_reset == generate()?,
+        "reset changed the continuation"
+    );
+    record_device_test_passed(name);
+    Ok(())
+}
+

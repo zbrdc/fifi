@@ -228,6 +228,25 @@ fn matvec_dq_refuses_bad_arguments_before_the_adapter() {
     ctx.matvec_dq(&stream, call(&rig, w, x, y_ok))
         .expect("the base call launches");
     stream.synchronize().expect("drain");
+    let col = |y_ld| {
+        ctx.matvec_dq_cols(
+            &stream,
+            MatvecDqColsCall {
+                ty: rig.ty,
+                w,
+                x,
+                y: y_ok,
+                k: rig.k,
+                rows: rig.rows,
+                ncols: 1,
+                y_ld,
+            },
+        )
+    };
+    assert_bad_request(col(i32::MAX as usize + 1), "stride exceeds the ABI", "y_ld");
+    col(i32::MAX as usize).expect("valid stride after refusal");
+    stream.synchronize().expect("still usable");
+
     let refused = |call: MatvecDqCall<'_>, case: &str, needle: &str| {
         assert_bad_request(ctx.matvec_dq(&stream, call), case, needle)
     };
@@ -337,7 +356,7 @@ fn matvec_dq_native_refuses_a_weight_the_kernel_does_not_serve() {
     assert!(y.iter().all(|&v| v == 0.0), "a launch wrote y: {y:?}");
 }
 
-/// The one-column adapter always uses the ordinary launch, even in the streaming arm.
+/// Compare both resident entry points with the raw one-column adapter, which never requests streaming.
 #[cfg(feature = "cuda-arms-qualification")]
 #[test]
 fn dq_stream_window_preserves_eager_and_graph_rows() {
@@ -389,6 +408,22 @@ fn dq_stream_window_preserves_eager_and_graph_rows() {
         let (graph, ()) = ctx.capture(&stream, plan, run).unwrap();
         out.write_at(&stream, 0, &guard).unwrap();
         graph.launch(&stream).unwrap();
+        stream.synchronize().unwrap();
+        assert!(testkit::read_bytes(&ctx, &out, guard.len()) == expected);
+        drop(graph);
+
+        let weight = NativeWeight::from_buffer(rig.w, rig.ty, k, rows, None).unwrap();
+        let cols = |ld| ctx.matvec_dq_cols_native(&stream, &weight, x, y, 1, ld);
+        out.write_at(&stream, 0, &guard).unwrap();
+        assert_bad_request(cols(rows - 1), "short stride", "y_ld");
+        assert_bad_request(
+            cols(i32::MAX as usize + 1),
+            "stride exceeds the ABI",
+            "y_ld",
+        );
+        stream.synchronize().unwrap();
+        assert!(testkit::read_bytes(&ctx, &out, guard.len()) == guard);
+        cols(rows + 7).unwrap();
         stream.synchronize().unwrap();
         assert!(testkit::read_bytes(&ctx, &out, guard.len()) == expected);
     }
