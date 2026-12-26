@@ -1355,10 +1355,6 @@ fn cuda_mamba_device_chain_matches_cpu_across_prefill_decode_and_parts() {
     };
     for _ in 0..3 {
         assert_eq!(cuda.next_token().unwrap(), cpu.next_token().unwrap());
-        let (cc, cs) = cpu.state().mamba_state(0).unwrap();
-        let (gc, gs) = cuda.state().mamba_state(0).unwrap();
-        assert!(max_diff(&values(gc), &values(cc)) < 1e-4);
-        assert!(max_diff(&values(gs), &values(cs)) < 1e-4);
         assert!(
             max_diff(
                 cuda.attention_keys(1).unwrap(),
@@ -1367,6 +1363,53 @@ fn cuda_mamba_device_chain_matches_cpu_across_prefill_decode_and_parts() {
         );
     }
     assert_eq!(cuda.device_mamba_count(), 3);
+    // Export directly from dirty device mirror before flushing host tensors.
+    let snap = cuda.export_state_snapshot().unwrap();
+    let mut restored_cpu = cpu_stack();
+    restored_cpu.import_state_snapshot(&snap).unwrap();
+    let (rc, rs) = restored_cpu.state().mamba_state(0).unwrap();
+    let (cc, cs) = cpu.state().mamba_state(0).unwrap();
+    assert!(max_diff(&values(rc), &values(cc)) < 1e-4);
+    assert!(max_diff(&values(rs), &values(cs)) < 1e-4);
+    // Toggling off mid-session flushes dirty GPU state cleanly to host, and toggling back on
+    // without reset() re-uploads the post-CPU state instead of reusing stale GPU buffers.
+    cuda.set_mamba_device_chain(false);
+    assert_eq!(cuda.next_token().unwrap(), cpu.next_token().unwrap());
+    let (cc, cs) = cpu.state().mamba_state(0).unwrap();
+    let (gc, gs) = cuda.state().mamba_state(0).unwrap();
+    assert!(max_diff(&values(gc), &values(cc)) < 1e-4);
+    assert!(max_diff(&values(gs), &values(cs)) < 1e-4);
+    cuda.set_mamba_device_chain(true);
+    let before_re = cuda.device_mamba_count();
+    assert_eq!(cuda.next_token().unwrap(), cpu.next_token().unwrap());
+    assert_eq!(cuda.device_mamba_count(), before_re + 1);
+    let snap_re = cuda.export_state_snapshot().unwrap();
+    let mut check_re = cpu_stack();
+    check_re.import_state_snapshot(&snap_re).unwrap();
+    let (rc, rs) = check_re.state().mamba_state(0).unwrap();
+    let (cc, cs) = cpu.state().mamba_state(0).unwrap();
+    assert!(max_diff(&values(rc), &values(cc)) < 1e-4);
+    assert!(max_diff(&values(rs), &values(cs)) < 1e-4);
+    // import_state_snapshot invalidates a dirty mirror so the next GPU step sees restored state.
+    let mut fresh_cpu = cpu_stack();
+    fresh_cpu.prefill(&[2]).unwrap();
+    let fresh_snap = fresh_cpu.export_state_snapshot().unwrap();
+    cuda.import_state_snapshot(&fresh_snap).unwrap();
+    let next = fresh_cpu.last_prediction().unwrap();
+    assert_eq!(cuda.step(next).unwrap(), fresh_cpu.step(next).unwrap());
+    // Reset and chunked prefill with NEM35_DEVICE_CHAIN=1 match CPU.
+    cuda.reset();
+    cpu.reset();
+    cuda.prefill_chunked(&[0, 1, 2], 2).unwrap();
+    cpu.prefill(&[0, 1, 2]).unwrap();
+    let snap_ch = cuda.export_state_snapshot().unwrap();
+    let mut check_ch = cpu_stack();
+    check_ch.import_state_snapshot(&snap_ch).unwrap();
+    let (cc, cs) = cpu.state().mamba_state(0).unwrap();
+    let (gc, gs) = check_ch.state().mamba_state(0).unwrap();
+    assert!(max_diff(&values(gc), &values(cc)) < 1e-4);
+    assert!(max_diff(&values(gs), &values(cs)) < 1e-4);
+    // Independent parts + swap_part keep per-session device mirrors isolated.
     let mut part_a = cuda.new_part().unwrap();
     let mut part_b = cuda.new_part().unwrap();
     let mut cpu_a = cpu_stack();
@@ -1380,7 +1423,17 @@ fn cuda_mamba_device_chain_matches_cpu_across_prefill_decode_and_parts() {
     cpu_a.step_for_decode(1, false).unwrap();
     cpu_b.step_for_decode(0, false).unwrap();
     assert_eq!(cuda.device_mamba_count(), before + 2);
-    for (part, solo) in [(&part_a, &cpu_a), (&part_b, &cpu_b)] {
+    // Export directly from dirty part mirrors without flushing host state first.
+    let snap_a = part_a.export_state_snapshot().unwrap();
+    let mut check_a = cpu_stack();
+    check_a.import_state_snapshot(&snap_a).unwrap();
+    let (_, want_a) = cpu_a.state().mamba_state(0).unwrap();
+    let (_, got_a) = check_a.state().mamba_state(0).unwrap();
+    assert!(max_diff(&values(got_a), &values(want_a)) < 1e-4);
+    assert!(part_a.device_mamba.borrow().as_ref().unwrap().is_dirty());
+    part_a.swap_part(&mut part_b).unwrap();
+    for (part, solo) in [(&mut part_b, &cpu_a), (&mut part_a, &cpu_b)] {
+        part.flush_mamba_for_test().unwrap();
         let (_, cs) = solo.state().mamba_state(0).unwrap();
         let (_, gs) = part.state().mamba_state(0).unwrap();
         assert!(max_diff(&values(gs), &values(cs)) < 1e-4);

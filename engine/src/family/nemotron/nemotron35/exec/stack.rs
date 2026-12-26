@@ -364,7 +364,14 @@ impl<S: WeightSource> NemotronFork<S> {
             pristine: state,
             working: None,
             kv_state,
-            attn_visit_of_block: visit_slots(&self.spec),
+            attn_visit_of_block: visit_slots(
+                &self.spec,
+                super::super::NemotronBlockKind::Attention,
+            ),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            mamba_visit_of_block: visit_slots(&self.spec, super::super::NemotronBlockKind::Mamba),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            device_mamba: RefCell::new(None),
             logits: None,
             compact_row: None,
             head_hidden: None,
@@ -391,6 +398,10 @@ pub struct NemotronStack<S> {
     /// incremental attention K/V planes and `step-state-v2` snapshot serialization.
     kv_state: crate::family::step::host_state::HostStepState,
     attn_visit_of_block: Vec<Option<usize>>,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    mamba_visit_of_block: Vec<Option<usize>>,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    device_mamba: RefCell<Option<crate::family::step::mamba::F32MambaMirror>>,
     logits: Option<Vec<f32>>,
     #[cfg_attr(
         not(all(feature = "native-cuda", target_os = "linux")),
@@ -412,12 +423,15 @@ pub struct NemotronStack<S> {
     direct_window_rows: usize,
 }
 
-fn visit_slots(spec: &NemotronExecSpec) -> Vec<Option<usize>> {
+fn visit_slots(
+    spec: &NemotronExecSpec,
+    target: super::super::NemotronBlockKind,
+) -> Vec<Option<usize>> {
     let mut next_visit = 0usize;
     spec.blocks
         .iter()
         .map(|kind| {
-            if matches!(kind, super::super::NemotronBlockKind::Attention) {
+            if *kind == target {
                 let v = next_visit;
                 next_visit += 1;
                 Some(v)
@@ -426,6 +440,20 @@ fn visit_slots(spec: &NemotronExecSpec) -> Vec<Option<usize>> {
             }
         })
         .collect()
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn mamba_dims_for(spec: &NemotronExecSpec) -> crate::family::step::mamba::MambaDims {
+    let m = spec.mamba;
+    crate::family::step::mamba::MambaDims {
+        num_heads: m.heads as usize,
+        head_dim: m.head_dim as usize,
+        state_size: m.state_size as usize,
+        n_groups: m.groups as usize,
+        conv_kernel: m.conv_kernel as usize,
+        eps: spec.geometry.layer_norm_epsilon as f32,
+        time_step_min: 0.001,
+    }
 }
 
 impl<S: WeightSource> NemotronStack<S> {
@@ -503,7 +531,11 @@ impl<S: WeightSource> NemotronStack<S> {
             hybrid: RefCell::new(None),
         });
         Ok(Self {
-            attn_visit_of_block: visit_slots(&spec),
+            attn_visit_of_block: visit_slots(&spec, super::super::NemotronBlockKind::Attention),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            mamba_visit_of_block: visit_slots(&spec, super::super::NemotronBlockKind::Mamba),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            device_mamba: RefCell::new(None),
             spec,
             shared,
             pristine: state,
@@ -562,6 +594,8 @@ impl<S: WeightSource> NemotronStack<S> {
         std::mem::swap(&mut self.pristine, &mut other.pristine);
         std::mem::swap(&mut self.working, &mut other.working);
         std::mem::swap(&mut self.kv_state, &mut other.kv_state);
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        std::mem::swap(&mut self.device_mamba, &mut other.device_mamba);
         std::mem::swap(&mut self.logits, &mut other.logits);
         std::mem::swap(&mut self.compact_row, &mut other.compact_row);
         std::mem::swap(&mut self.head_hidden, &mut other.head_hidden);
@@ -569,6 +603,9 @@ impl<S: WeightSource> NemotronStack<S> {
         Ok(())
     }
 
+    /// Returns the live host state. While the CUDA Mamba device mirror is dirty, host Mamba
+    /// tensors can lag behind device state until flushed via `export_state_snapshot()` or
+    /// disabling `NEM35_DEVICE_CHAIN`.
     pub fn state(&self) -> &NemotronState {
         self.working.as_ref().unwrap_or(&self.pristine)
     }
@@ -585,6 +622,10 @@ impl<S: WeightSource> NemotronStack<S> {
 
     /// Drops live replacements without reallocating state or reloading the retained weights.
     pub fn reset(&mut self) {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if let Some(m) = self.device_mamba.borrow_mut().as_mut() {
+            m.invalidate();
+        }
         self.working = None;
         self.logits = None;
         self.head_hidden = None;
@@ -838,6 +879,20 @@ impl<S: WeightSource> NemotronStack<S> {
         }
         let g = spec.geometry;
         let width = g.hidden_size as usize;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            let use_cuda_mamba = matches!(
+                &*shared.projector.borrow(),
+                StackProjector::Cuda(c) if c.mamba_device_chain_enabled()
+            );
+            for part in parts.iter_mut() {
+                if use_cuda_mamba {
+                    part.prepare_device_mamba()?;
+                } else {
+                    part.flush_device_mamba()?;
+                }
+            }
+        }
         let mut next_states = Vec::with_capacity(n);
         for (index, part) in parts.iter().enumerate() {
             let state = part.state();
@@ -894,6 +949,10 @@ impl<S: WeightSource> NemotronStack<S> {
                                 &weights,
                                 conv,
                                 ssm,
+                                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                                Some(&parts[index].device_mamba),
+                                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                                parts[index].mamba_visit_of_block[block],
                             )?;
                             outputs.extend(read(&out, &[1, g.hidden_size])?);
                         }
@@ -1037,6 +1096,8 @@ impl<S: WeightSource> NemotronStack<S> {
                 }
             }
             for (index, part) in parts.iter_mut().enumerate() {
+                #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                part.commit_device_mamba();
                 part.working = Some(next_states[index].clone());
                 part.logits = logits[index].take();
                 part.head_hidden = hidden_rows[index].take();
@@ -1045,6 +1106,10 @@ impl<S: WeightSource> NemotronStack<S> {
             Ok(())
         })();
         if outcome.is_err() {
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            for part in parts.iter() {
+                part.abort_device_mamba();
+            }
             for entry in undo.into_iter().rev() {
                 if let Some((keys, Some(values))) =
                     parts[entry.part].kv_state.visit_kv_mut(entry.visit)
@@ -1280,10 +1345,15 @@ impl<S: WeightSource> NemotronStack<S> {
                 .collect()
         };
         let hidden = tensor(&[1, g.hidden_size], &embedding_row)?;
+        self.prepare_or_flush_device_mamba()?;
         // Tensor clones share immutable storage; replacement publishes only after the whole step succeeds.
         let mut next_state = self.state().clone();
-        let hidden = self.run_blocks(hidden, &mut next_state)?;
-        self.publish_last_row(hidden, next_state, 1, head_mode)
+        let outcome = (|| -> Result<Option<u32>, EngError> {
+            let hidden = self.run_blocks(hidden, &mut next_state)?;
+            self.publish_last_row(hidden, next_state, 1, head_mode)
+        })();
+        self.finish_device_mamba(outcome.is_ok());
+        outcome
     }
 
     fn run_blocks(
@@ -1352,6 +1422,10 @@ impl<S: WeightSource> NemotronStack<S> {
                     &weights,
                     conv,
                     ssm,
+                    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                    Some(&self.device_mamba),
+                    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+                    self.mamba_visit_of_block[block],
                 )?
             }
             BlockState::Attention => {
@@ -1524,6 +1598,16 @@ impl<S: WeightSource> NemotronStack<S> {
         &self,
     ) -> Result<crate::family::step::snapshot::StateSnapshot, EngError> {
         let active = self.working.as_ref().unwrap_or(&self.pristine);
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if let Some((rings_owned, records_owned)) = self.download_dirty_mamba()? {
+            let rings: Vec<&[u8]> = rings_owned.iter().map(Vec::as_slice).collect();
+            let records: Vec<&[u8]> = records_owned.iter().map(Vec::as_slice).collect();
+            return self.kv_state.export_snapshot_at(
+                active.position as usize,
+                Some(&rings),
+                Some(&records),
+            );
+        }
         let (rings, records) = active.mamba_byte_slices()?;
         self.kv_state
             .export_snapshot_at(active.position as usize, Some(&rings), Some(&records))
@@ -1538,6 +1622,10 @@ impl<S: WeightSource> NemotronStack<S> {
         self.kv_state.import_snapshot(snap)?;
         let mut restored = self.pristine.clone();
         restored.load_mamba_from(&self.kv_state)?;
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if let Some(m) = self.device_mamba.borrow_mut().as_mut() {
+            m.invalidate();
+        }
         self.working = (restored.position > 0).then_some(restored);
         self.logits = None;
         self.head_hidden = None;
@@ -1679,6 +1767,117 @@ impl<S: WeightSource> NemotronStack<S> {
                 time_step_min: 0.001,
             },
         })
+    }
+
+    fn prepare_or_flush_device_mamba(&mut self) -> Result<(), EngError> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            let use_cuda_mamba = matches!(
+                &*self.shared.projector.borrow(),
+                StackProjector::Cuda(c) if c.mamba_device_chain_enabled()
+            );
+            if use_cuda_mamba {
+                self.prepare_device_mamba()?;
+            } else {
+                self.flush_device_mamba()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_device_mamba(&self, ok: bool) {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if ok {
+            self.commit_device_mamba();
+        } else {
+            self.abort_device_mamba();
+        }
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        let _ = ok;
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn prepare_device_mamba(&self) -> Result<(), EngError> {
+        let count = self.mamba_visit_of_block.iter().flatten().count();
+        if count == 0 {
+            return Ok(());
+        }
+        let dims = vec![mamba_dims_for(&self.spec); count];
+        if self
+            .device_mamba
+            .borrow()
+            .as_ref()
+            .is_some_and(|m| m.is_valid() && m.matches_dims(&dims))
+        {
+            return Ok(());
+        }
+        let active = self.working.as_ref().unwrap_or(&self.pristine);
+        let (rings, records) = active.mamba_byte_slices()?;
+        if let StackProjector::Cuda(cuda) = &mut *self.shared.projector.borrow_mut() {
+            cuda.ensure_mamba_mirror(&mut self.device_mamba.borrow_mut(), &dims, &rings, &records)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn download_dirty_mamba(&self) -> Result<Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)>, EngError> {
+        let guard = self.device_mamba.borrow();
+        let Some(m) = guard.as_ref().filter(|m| m.is_dirty()) else {
+            return Ok(None);
+        };
+        let StackProjector::Cuda(cuda) = &*self.shared.projector.borrow() else {
+            return Err(invalid("dirty mamba device mirror without CUDA projector"));
+        };
+        cuda.download_mamba_mirror(m).map(Some)
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn flush_device_mamba(&mut self) -> Result<(), EngError> {
+        let Some((rings, records)) = self.download_dirty_mamba()? else {
+            return Ok(());
+        };
+        let state = self
+            .working
+            .as_mut()
+            .ok_or_else(|| invalid("dirty mamba device mirror without working state"))?;
+        let m = self.spec.mamba;
+        let conv_dim = self.spec.conv_dim()?;
+        let mut slot = 0usize;
+        for block in &mut state.blocks {
+            if let BlockState::Mamba { conv, ssm } = block {
+                *conv = tensor(&[conv_dim, m.conv_kernel], &f32_from_le(&rings[slot]))?;
+                *ssm = tensor(
+                    &[m.heads, m.head_dim, m.state_size],
+                    &f32_from_le(&records[slot]),
+                )?;
+                slot += 1;
+            }
+        }
+        // Invalidate because a subsequent CPU step can advance host state before GPU re-enables.
+        if let Some(mirror) = self.device_mamba.borrow_mut().as_mut() {
+            mirror.invalidate();
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn commit_device_mamba(&self) {
+        if let Some(m) = self.device_mamba.borrow_mut().as_mut() {
+            m.commit();
+        }
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn abort_device_mamba(&self) {
+        if let Some(m) = self.device_mamba.borrow_mut().as_mut() {
+            m.abort();
+        }
+    }
+
+    #[cfg(test)]
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    pub(super) fn flush_mamba_for_test(&mut self) -> Result<(), EngError> {
+        self.flush_device_mamba()
     }
 
     #[cfg(test)]
@@ -2592,6 +2791,20 @@ struct MambaLayerWeights {
     config: MambaConfig,
 }
 
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn f32_from_le(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect()
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "forwards Mamba-2 weights and optional device mirror"
+)]
 fn run_mamba_row(
     projector: &mut StackProjector,
     prefix: &str,
@@ -2600,6 +2813,10 @@ fn run_mamba_row(
     w: &MambaLayerWeights,
     conv: &mut Tensor,
     ssm: &mut Tensor,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))] device_mamba: Option<
+        &RefCell<Option<crate::family::step::mamba::F32MambaMirror>>,
+    >,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))] mamba_slot: Option<usize>,
 ) -> Result<Tensor, EngError> {
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     let in_name = format!("{prefix}mixer.in_proj.weight");
@@ -2640,11 +2857,16 @@ fn run_mamba_row(
             d: host(&w.d)?,
             norm: host(&w.mixer_norm)?,
         };
-        let conv_shape = conv.shape().to_vec();
-        let ssm_shape = ssm.shape().to_vec();
-        let (normed, next_conv, next_ssm) = match projector {
+        let mirror_cell =
+            device_mamba.ok_or_else(|| invalid("missing mamba device mirror cell"))?;
+        let slot = mamba_slot.ok_or_else(|| invalid("missing mamba visit slot"))?;
+        let mut mirror_guard = mirror_cell.borrow_mut();
+        let mirror = mirror_guard
+            .as_mut()
+            .ok_or_else(|| invalid("mamba device mirror not prepared"))?;
+        let normed = match projector {
             StackProjector::Cuda(cuda) => {
-                cuda.mamba_step_device(prefix, dims, fw, &projected, host(conv)?, host(ssm)?)?
+                cuda.mamba_step_mirror(mirror, slot, prefix, dims, fw, &projected)?
             }
             StackProjector::Host(_) => unreachable!(),
         };
@@ -2657,8 +2879,6 @@ fn run_mamba_row(
         for (y, r) in out.iter_mut().zip(&hidden_vec) {
             *y += r;
         }
-        *conv = Tensor::try_from_host(crate::tensor::Dtype::F32, conv_shape, next_conv)?;
-        *ssm = Tensor::try_from_host(crate::tensor::Dtype::F32, ssm_shape, next_ssm)?;
         return tensor(&[1, width], &out);
     }
     #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]

@@ -479,6 +479,91 @@ pub(crate) fn mix_cuda(
 #[cfg(feature = "native-cuda")]
 pub(crate) type F32MambaStepOut = (Vec<f32>, Vec<u8>, Vec<u8>);
 
+/// Device-resident F32 state pair (`conv`, `ssm`) for one Mamba-2 layer.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct F32MambaDeviceLayer {
+    conv: DeviceBuffer,
+    ssm: DeviceBuffer,
+    conv_bytes: usize,
+    ssm_bytes: usize,
+}
+
+/// Double-buffered per-session device mirror for F32 Mamba-2 state outside `LoopStep`.
+///
+/// Each layer runs against `next[slot]` after copying `active[slot]` once per step.
+/// [`Self::commit`] swaps touched slots into `active`. [`Self::abort`] drops staged work
+/// without changing `active`.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct F32MambaMirror {
+    active: Vec<F32MambaDeviceLayer>,
+    next: Vec<F32MambaDeviceLayer>,
+    staged: Vec<bool>,
+    dims: Vec<MambaDims>,
+    device_valid: bool,
+    device_dirty: bool,
+}
+
+#[cfg(feature = "native-cuda")]
+impl F32MambaMirror {
+    pub(crate) fn new(
+        ctx: &crate::kernels::cuda::CudaContext,
+        runner: &F32MambaDeviceStep,
+        dims: &[MambaDims],
+    ) -> Result<Self, EngError> {
+        let mut active = Vec::with_capacity(dims.len());
+        let mut next = Vec::with_capacity(dims.len());
+        for &d in dims {
+            active.push(runner.alloc_device_layer(ctx, d)?);
+            next.push(runner.alloc_device_layer(ctx, d)?);
+        }
+        Ok(Self {
+            active,
+            next,
+            staged: vec![false; dims.len()],
+            dims: dims.to_vec(),
+            device_valid: false,
+            device_dirty: false,
+        })
+    }
+
+    pub(crate) fn matches_dims(&self, dims: &[MambaDims]) -> bool {
+        self.dims.as_slice() == dims
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        self.device_valid
+    }
+
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.device_dirty
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.device_valid = false;
+        self.device_dirty = false;
+        self.staged.fill(false);
+    }
+
+    pub(crate) fn commit(&mut self) {
+        let mut touched = false;
+        for slot in 0..self.staged.len() {
+            if self.staged[slot] {
+                std::mem::swap(&mut self.active[slot], &mut self.next[slot]);
+                self.staged[slot] = false;
+                touched = true;
+            }
+        }
+        if touched {
+            self.device_valid = true;
+            self.device_dirty = true;
+        }
+    }
+
+    pub(crate) fn abort(&mut self) {
+        self.staged.fill(false);
+    }
+}
+
 /// Host little-endian F32 weight slices for one Mamba-2 layer uploaded once by [`F32MambaDeviceStep`].
 #[cfg(feature = "native-cuda")]
 pub(crate) struct F32MambaWeights<'a> {
@@ -711,7 +796,6 @@ impl F32MambaDeviceStep {
     }
 
     /// Launch-only Mamba-2 decode step over device-resident buffers (zero host transfers).
-    #[cfg(test)]
     #[allow(
         clippy::too_many_arguments,
         reason = "mirrors Mamba-2 state and scratch device ranges"
@@ -747,35 +831,103 @@ impl F32MambaDeviceStep {
         )
     }
 
-    /// Runs one F32 Mamba-2 decode step for host-backed state tensors, returning
-    /// `(normed_f32, next_conv_le_bytes, next_ssm_le_bytes)`.
+    /// Allocates one device-resident `(conv, ssm)` state pair matching `dims`.
+    pub(crate) fn alloc_device_layer(
+        &self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        dims: MambaDims,
+    ) -> Result<F32MambaDeviceLayer, EngError> {
+        dims.validate()?;
+        let conv_bytes = dims.ring_floats().checked_mul(F32).ok_or_else(|| {
+            EngError::BadRequest("step mamba: conv state byte size overflow".into())
+        })?;
+        let ssm_bytes = dims.record_floats().checked_mul(F32).ok_or_else(|| {
+            EngError::BadRequest("step mamba: ssm state byte size overflow".into())
+        })?;
+        Ok(F32MambaDeviceLayer {
+            conv: ctx.allocate(conv_bytes)?,
+            ssm: ctx.allocate(ssm_bytes)?,
+            conv_bytes,
+            ssm_bytes,
+        })
+    }
+
+    /// Uploads host F32 state slices into `mirror.active`.
     ///
-    /// Precondition: `conv_state_bytes` and `ssm_state_bytes` must reside in pageable host memory
-    /// so `write_at_enqueue` consumes the source before returning.
+    /// Precondition: `rings` and `records` must reside in pageable host memory so
+    /// `write_at_enqueue` consumes each slice before returning.
+    pub(crate) fn upload_mirror(
+        &self,
+        mirror: &mut F32MambaMirror,
+        rings: &[&[u8]],
+        records: &[&[u8]],
+    ) -> Result<(), EngError> {
+        if rings.len() != mirror.active.len() || records.len() != mirror.active.len() {
+            return Err(EngError::BadRequest(
+                "step mamba: mirror upload layer count mismatch".into(),
+            ));
+        }
+        for ((layer, ring), rec) in mirror.active.iter().zip(rings).zip(records) {
+            if ring.len() != layer.conv_bytes || rec.len() != layer.ssm_bytes {
+                return Err(EngError::BadRequest(
+                    "step mamba: mirror upload byte length mismatch".into(),
+                ));
+            }
+        }
+        // Invalidate before enqueueing so a mid-upload error never leaves `device_valid` true.
+        mirror.invalidate();
+        for ((layer, ring), rec) in mirror.active.iter().zip(rings).zip(records) {
+            layer.conv.write_at_enqueue(&self.stream, 0, ring)?;
+            layer.ssm.write_at_enqueue(&self.stream, 0, rec)?;
+        }
+        mirror.device_valid = true;
+        Ok(())
+    }
+
+    /// Copies `mirror.active` to the host as F32 bytes and rejects non-finite values.
+    pub(crate) fn download_mirror(
+        &self,
+        mirror: &F32MambaMirror,
+    ) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>), EngError> {
+        if !mirror.device_valid {
+            return Err(EngError::BadRequest(
+                "step mamba: cannot read an invalid device mirror".into(),
+            ));
+        }
+        let mut rings = Vec::with_capacity(mirror.active.len());
+        let mut records = Vec::with_capacity(mirror.active.len());
+        for layer in &mirror.active {
+            let mut conv = vec![0u8; layer.conv_bytes];
+            let mut ssm = vec![0u8; layer.ssm_bytes];
+            layer.conv.read_at(&self.stream, 0, &mut conv)?;
+            layer.ssm.read_at(&self.stream, 0, &mut ssm)?;
+            check_f32_bytes_finite(&conv, "conv state")?;
+            check_f32_bytes_finite(&ssm, "ssm state")?;
+            rings.push(conv);
+            records.push(ssm);
+        }
+        Ok((rings, records))
+    }
+
     #[allow(
         clippy::too_many_arguments,
-        reason = "forwards layer key, geometry, weights, projection, and host state slices"
+        reason = "shared launch helper executes one validated step on caller-owned state buffers"
     )]
-    pub(crate) fn step_roundtrip(
+    fn run_step_on_buffers(
         &mut self,
         ctx: &crate::kernels::cuda::CudaContext,
         layer_key: &str,
         dims: MambaDims,
         weights: F32MambaWeights<'_>,
         proj_row: &[f32],
-        conv_state_bytes: &[u8],
-        ssm_state_bytes: &[u8],
-    ) -> Result<F32MambaStepOut, EngError> {
-        dims.validate()?;
+        conv_buf: &DeviceBuffer,
+        ssm_buf: &DeviceBuffer,
+        conv_b: usize,
+        ssm_b: usize,
+    ) -> Result<Vec<f32>, EngError> {
         let inner = dims.inner_size();
         let conv_dim = dims.conv_dim();
         let proj_dim = dims.proj_dim();
-        let conv_b = dims.ring_floats().checked_mul(F32).ok_or_else(|| {
-            EngError::BadRequest("step mamba: conv state byte size overflow".into())
-        })?;
-        let ssm_b = dims.record_floats().checked_mul(F32).ok_or_else(|| {
-            EngError::BadRequest("step mamba: ssm state byte size overflow".into())
-        })?;
         let proj_b = proj_dim.checked_mul(F32).ok_or_else(|| {
             EngError::BadRequest("step mamba: proj row byte size overflow".into())
         })?;
@@ -785,12 +937,9 @@ impl F32MambaDeviceStep {
         let conv_out_b = conv_dim.checked_mul(F32).ok_or_else(|| {
             EngError::BadRequest("step mamba: conv output byte size overflow".into())
         })?;
-        if proj_row.len() != proj_dim
-            || conv_state_bytes.len() != conv_b
-            || ssm_state_bytes.len() != ssm_b
-        {
+        if proj_row.len() != proj_dim {
             return Err(EngError::BadRequest(format!(
-                "step mamba: input length mismatch for {layer_key}"
+                "step mamba: projection length mismatch for {layer_key}"
             )));
         }
         if proj_row.iter().any(|v| !v.is_finite()) {
@@ -804,14 +953,10 @@ impl F32MambaDeviceStep {
         for v in proj_row {
             self.proj_host_bytes.extend_from_slice(&v.to_le_bytes());
         }
-        let _ = ensure_dev_buf(&mut self.conv_state, ctx, conv_b)?;
-        let _ = ensure_dev_buf(&mut self.ssm_state, ctx, ssm_b)?;
         let _ = ensure_dev_buf(&mut self.proj, ctx, proj_b)?;
         let _ = ensure_dev_buf(&mut self.conv_out, ctx, conv_out_b)?;
         let _ = ensure_dev_buf(&mut self.scan, ctx, inner_b)?;
         let _ = ensure_dev_buf(&mut self.normed, ctx, inner_b)?;
-        let conv_buf = self.conv_state.as_ref().expect("conv allocated");
-        let ssm_buf = self.ssm_state.as_ref().expect("ssm allocated");
         let proj_buf = self.proj.as_ref().expect("proj allocated");
         let conv_out_buf = self.conv_out.as_ref().expect("conv_out allocated");
         let scan_buf = self.scan.as_ref().expect("scan allocated");
@@ -819,8 +964,6 @@ impl F32MambaDeviceStep {
         let dev_weights = self.small_weights.get(layer_key).ok_or_else(|| {
             EngError::BadRequest(format!("step mamba: weights not uploaded for {layer_key}"))
         })?;
-        conv_buf.write_at_enqueue(&self.stream, 0, conv_state_bytes)?;
-        ssm_buf.write_at_enqueue(&self.stream, 0, ssm_state_bytes)?;
         proj_buf.write_at_enqueue(&self.stream, 0, &self.proj_host_bytes)?;
         self.clear_nonfinite()?;
         launch_step_with(
@@ -847,19 +990,123 @@ impl F32MambaDeviceStep {
         let mut normed_bytes = vec![0u8; inner_b];
         normed_buf.read_at(&self.stream, 0, &mut normed_bytes)?;
         check_f32_bytes_finite(&normed_bytes, "normed output")?;
-        let mut next_conv = vec![0u8; conv_b];
-        let mut next_ssm = vec![0u8; ssm_b];
-        conv_buf.read_at(&self.stream, 0, &mut next_conv)?;
-        ssm_buf.read_at(&self.stream, 0, &mut next_ssm)?;
-        check_f32_bytes_finite(&next_conv, "next conv state")?;
-        check_f32_bytes_finite(&next_ssm, "next ssm state")?;
-        let normed = normed_bytes
+        Ok(normed_bytes
             .as_chunks::<4>()
             .0
             .iter()
             .map(|b| f32::from_le_bytes(*b))
-            .collect();
-        Ok((normed, next_conv, next_ssm))
+            .collect())
+    }
+
+    /// Runs one F32 Mamba-2 decode step against `mirror.next[slot]` with no host state transfers.
+    /// Copies `mirror.active[slot]` into `mirror.next[slot]` on the first touch of the step.
+    /// [`F32MambaMirror::abort`] restores the prior state atomically.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "forwards mirror slot, layer key, geometry, weights, and projection slice"
+    )]
+    pub(crate) fn step_mirror(
+        &mut self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        mirror: &mut F32MambaMirror,
+        slot: usize,
+        layer_key: &str,
+        dims: MambaDims,
+        weights: F32MambaWeights<'_>,
+        proj_row: &[f32],
+    ) -> Result<Vec<f32>, EngError> {
+        dims.validate()?;
+        if !mirror.device_valid || slot >= mirror.active.len() || mirror.dims[slot] != dims {
+            return Err(EngError::BadRequest(format!(
+                "step mamba: device mirror not ready for {layer_key} slot {slot}"
+            )));
+        }
+        if proj_row.len() != dims.proj_dim() || proj_row.iter().any(|v| !v.is_finite()) {
+            return Err(EngError::BadRequest(format!(
+                "step mamba: invalid projection input for {layer_key}"
+            )));
+        }
+        if !mirror.staged[slot] {
+            let src = &mirror.active[slot];
+            let dst = &mirror.next[slot];
+            ctx.copy_device_nonoverlapping(
+                &self.stream,
+                src.conv.range(0, src.conv_bytes)?,
+                dst.conv.range(0, dst.conv_bytes)?,
+            )?;
+            ctx.copy_device_nonoverlapping(
+                &self.stream,
+                src.ssm.range(0, src.ssm_bytes)?,
+                dst.ssm.range(0, dst.ssm_bytes)?,
+            )?;
+            mirror.staged[slot] = true;
+        }
+        let target = &mirror.next[slot];
+        self.run_step_on_buffers(
+            ctx,
+            layer_key,
+            dims,
+            weights,
+            proj_row,
+            &target.conv,
+            &target.ssm,
+            target.conv_bytes,
+            target.ssm_bytes,
+        )
+    }
+
+    /// Runs one F32 Mamba-2 decode step for host-backed state tensors, returning
+    /// `(normed_f32, next_conv_le_bytes, next_ssm_le_bytes)`.
+    ///
+    /// Precondition: `conv_state_bytes` and `ssm_state_bytes` must reside in pageable host memory
+    /// so `write_at_enqueue` consumes the source before returning.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "forwards layer key, geometry, weights, projection, and host state slices"
+    )]
+    pub(crate) fn step_roundtrip(
+        &mut self,
+        ctx: &crate::kernels::cuda::CudaContext,
+        layer_key: &str,
+        dims: MambaDims,
+        weights: F32MambaWeights<'_>,
+        proj_row: &[f32],
+        conv_state_bytes: &[u8],
+        ssm_state_bytes: &[u8],
+    ) -> Result<F32MambaStepOut, EngError> {
+        dims.validate()?;
+        let conv_b = dims.ring_floats().checked_mul(F32).ok_or_else(|| {
+            EngError::BadRequest("step mamba: conv state byte size overflow".into())
+        })?;
+        let ssm_b = dims.record_floats().checked_mul(F32).ok_or_else(|| {
+            EngError::BadRequest("step mamba: ssm state byte size overflow".into())
+        })?;
+        if conv_state_bytes.len() != conv_b || ssm_state_bytes.len() != ssm_b {
+            return Err(EngError::BadRequest(format!(
+                "step mamba: input length mismatch for {layer_key}"
+            )));
+        }
+        let _ = ensure_dev_buf(&mut self.conv_state, ctx, conv_b)?;
+        let _ = ensure_dev_buf(&mut self.ssm_state, ctx, ssm_b)?;
+        let conv_buf = self.conv_state.take().expect("conv allocated");
+        let ssm_buf = self.ssm_state.take().expect("ssm allocated");
+        let res = (|| -> Result<F32MambaStepOut, EngError> {
+            conv_buf.write_at_enqueue(&self.stream, 0, conv_state_bytes)?;
+            ssm_buf.write_at_enqueue(&self.stream, 0, ssm_state_bytes)?;
+            let normed = self.run_step_on_buffers(
+                ctx, layer_key, dims, weights, proj_row, &conv_buf, &ssm_buf, conv_b, ssm_b,
+            )?;
+            let mut next_conv = vec![0u8; conv_b];
+            let mut next_ssm = vec![0u8; ssm_b];
+            conv_buf.read_at(&self.stream, 0, &mut next_conv)?;
+            ssm_buf.read_at(&self.stream, 0, &mut next_ssm)?;
+            check_f32_bytes_finite(&next_conv, "next conv state")?;
+            check_f32_bytes_finite(&next_ssm, "next ssm state")?;
+            Ok((normed, next_conv, next_ssm))
+        })();
+        self.conv_state = Some(conv_buf);
+        self.ssm_state = Some(ssm_buf);
+        res
     }
 }
 
@@ -1072,9 +1319,81 @@ mod tests {
             assert!(conv_diff < 1e-5, "{label} conv_diff={conv_diff}");
             assert!(ssm_diff < 1e-5, "{label} ssm_diff={ssm_diff}");
 
-            // Non-finite projection rejected before launch.
+            // Double-buffered mirror: abort preserves active; commit matches roundtrip.
+            let mut mirror = F32MambaMirror::new(&ctx, &runner, &[dims]).unwrap();
+            runner
+                .upload_mirror(&mut mirror, &[init_conv.as_slice()], &[init_ssm.as_slice()])
+                .unwrap();
+            let fw = F32MambaWeights {
+                conv_weight: &cw_b,
+                conv_bias: &cb_b,
+                dt_bias: &dt_b_b,
+                a_log: &a_b,
+                d: &d_b,
+                norm: &n_b,
+            };
+            let _ = runner
+                .step_mirror(&ctx, &mut mirror, 0, label, dims, fw, &proj)
+                .unwrap();
+            mirror.abort();
+            let (ab_c, ab_s) = runner.download_mirror(&mirror).unwrap();
+            assert_eq!(ab_c[0], init_conv, "{label} abort conv mutated");
+            assert_eq!(ab_s[0], init_ssm, "{label} abort ssm mutated");
+            assert!(!mirror.is_dirty(), "{label} abort marked dirty");
+            let mir_out = runner
+                .step_mirror(
+                    &ctx,
+                    &mut mirror,
+                    0,
+                    label,
+                    dims,
+                    F32MambaWeights {
+                        conv_weight: &cw_b,
+                        conv_bias: &cb_b,
+                        dt_bias: &dt_b_b,
+                        a_log: &a_b,
+                        d: &d_b,
+                        norm: &n_b,
+                    },
+                    &proj,
+                )
+                .unwrap();
+            mirror.commit();
+            assert!(mirror.is_dirty(), "{label} commit must mark dirty");
+            let (cm_c, cm_s) = runner.download_mirror(&mirror).unwrap();
+            assert_eq!(mir_out, got_out, "{label} mirror out != roundtrip");
+            assert_eq!(cm_c[0], got_conv_b, "{label} mirror conv != roundtrip");
+            assert_eq!(cm_s[0], got_ssm_b, "{label} mirror ssm != roundtrip");
+
+            // Non-finite projection rejected before launch and without staging mirror.
             let mut bad_proj = proj.clone();
             bad_proj[0] = f32::NAN;
+            mirror.invalidate();
+            assert!(runner.download_mirror(&mirror).is_err());
+            runner
+                .upload_mirror(&mut mirror, &[init_conv.as_slice()], &[init_ssm.as_slice()])
+                .unwrap();
+            assert!(
+                runner
+                    .step_mirror(
+                        &ctx,
+                        &mut mirror,
+                        0,
+                        label,
+                        dims,
+                        F32MambaWeights {
+                            conv_weight: &cw_b,
+                            conv_bias: &cb_b,
+                            dt_bias: &dt_b_b,
+                            a_log: &a_b,
+                            d: &d_b,
+                            norm: &n_b,
+                        },
+                        &bad_proj,
+                    )
+                    .is_err()
+            );
+            assert!(!mirror.staged[0], "{label} bad proj must not stage");
             assert!(
                 runner
                     .step_roundtrip(
@@ -1215,8 +1534,56 @@ mod tests {
         }
         runner.stream.synchronize().unwrap();
         let dev_ms = t_dev.elapsed().as_secs_f64() * 1e3;
+
+        let mut mirror = F32MambaMirror::new(&ctx, &runner, &[dims]).unwrap();
+        runner
+            .upload_mirror(&mut mirror, &[init_conv.as_slice()], &[init_ssm.as_slice()])
+            .unwrap();
+        // Warmup mirror path.
+        runner
+            .step_mirror(
+                &ctx,
+                &mut mirror,
+                0,
+                "bench",
+                dims,
+                F32MambaWeights {
+                    conv_weight: &cw_b,
+                    conv_bias: &cb_b,
+                    dt_bias: &dt_b_b,
+                    a_log: &a_b,
+                    d: &d_b,
+                    norm: &n_b,
+                },
+                &proj,
+            )
+            .unwrap();
+        mirror.commit();
+        let t_mir = std::time::Instant::now();
+        for _ in 0..iters {
+            let _ = runner
+                .step_mirror(
+                    &ctx,
+                    &mut mirror,
+                    0,
+                    "bench",
+                    dims,
+                    F32MambaWeights {
+                        conv_weight: &cw_b,
+                        conv_bias: &cb_b,
+                        dt_bias: &dt_b_b,
+                        a_log: &a_b,
+                        d: &d_b,
+                        norm: &n_b,
+                    },
+                    &proj,
+                )
+                .unwrap();
+            mirror.commit();
+        }
+        let mir_ms = t_mir.elapsed().as_secs_f64() * 1e3;
         eprintln!(
-            "nemotron35_mamba_23layers: cpu={cpu_ms:.3}ms roundtrip={rt_ms:.3}ms device_resident={dev_ms:.3}ms"
+            "nemotron35_mamba_23layers: cpu={cpu_ms:.3}ms roundtrip={rt_ms:.3}ms mirror={mir_ms:.3}ms device_resident={dev_ms:.3}ms"
         );
     }
 }

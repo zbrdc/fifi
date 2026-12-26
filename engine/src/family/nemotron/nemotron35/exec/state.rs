@@ -75,6 +75,8 @@ impl NemotronState {
         self.bytes
     }
 
+    /// Returns host Mamba `(conv, ssm)` tensors for `block`. While the CUDA device mirror is
+    /// dirty, callers must flush via `export_state_snapshot()` before reading these tensors.
     pub fn mamba_state(&self, block: usize) -> Option<(&Tensor, &Tensor)> {
         match self.blocks.get(block)? {
             BlockState::Mamba { conv, ssm } => Some((conv, ssm)),

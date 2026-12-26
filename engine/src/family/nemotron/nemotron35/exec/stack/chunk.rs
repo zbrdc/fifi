@@ -57,14 +57,20 @@ impl<S: WeightSource> NemotronStack<S> {
             // Request validation bounds the chunk length by the u32 capacity.
             let count = tokens.len() as u32;
             let hidden = tensor(&[count, g.hidden_size], &values)?;
+            self.prepare_or_flush_device_mamba()?;
             let mut next_state = self.state().clone();
-            let hidden = self.run_blocks(hidden, &mut next_state)?;
-            let values = read(&hidden, &[count, g.hidden_size])?;
-            let last = tensor(&[1, g.hidden_size], &values[values.len() - width..])?;
-            // Every committed chunk leaves a usable prediction (the
-            // failure-atomicity contract); with large rows the intermediate
-            // heads are a ~1% cost.
-            self.publish_last_row(last, next_state, count, HeadMode::Greedy)?;
+            let outcome = (|| -> Result<(), EngError> {
+                let hidden = self.run_blocks(hidden, &mut next_state)?;
+                let values = read(&hidden, &[count, g.hidden_size])?;
+                let last = tensor(&[1, g.hidden_size], &values[values.len() - width..])?;
+                // Every committed chunk leaves a usable prediction (the
+                // failure-atomicity contract); with large rows the intermediate
+                // heads are a ~1% cost.
+                self.publish_last_row(last, next_state, count, HeadMode::Greedy)?;
+                Ok(())
+            })();
+            self.finish_device_mamba(outcome.is_ok());
+            outcome?;
         }
         Ok(())
     }

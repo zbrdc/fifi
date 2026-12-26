@@ -22,7 +22,7 @@ use crate::{
     EngError,
     family::{
         project::Projector,
-        step::mamba::{F32MambaDeviceStep, F32MambaStepOut, F32MambaWeights, MambaDims},
+        step::mamba::{F32MambaDeviceStep, F32MambaMirror, F32MambaWeights, MambaDims},
     },
     kernels::cuda::CudaContext,
     kernels::cuda::DeviceBuffer,
@@ -396,18 +396,47 @@ impl CudaProjector {
         self.device_chain_enabled = on;
     }
 
-    /// Runs one Mamba-2 conv1d/SSM/gated-norm step via shared `F32MambaDeviceStep`
-    /// and increments `device_mamba_steps` only after GPU execution succeeds.
-    #[allow(clippy::too_many_arguments, reason = "forwards Mamba-2 step inputs")]
-    pub(crate) fn mamba_step_device(
+    /// Ensures `mirror` holds valid device state matching `rings`/`records`.
+    pub(crate) fn ensure_mamba_mirror(
         &mut self,
+        mirror: &mut Option<F32MambaMirror>,
+        dims: &[MambaDims],
+        rings: &[&[u8]],
+        records: &[&[u8]],
+    ) -> Result<(), EngError> {
+        if self.mamba_runner.is_none() {
+            self.mamba_runner = Some(F32MambaDeviceStep::new(&self.context)?);
+        }
+        let runner = self
+            .mamba_runner
+            .as_ref()
+            .expect("mamba runner initialized");
+        let need_alloc = mirror.as_ref().is_none_or(|m| !m.matches_dims(dims));
+        if need_alloc {
+            *mirror = Some(F32MambaMirror::new(&self.context, runner, dims)?);
+        }
+        let m = mirror.as_mut().expect("mamba mirror allocated");
+        if !m.is_valid() {
+            runner.upload_mirror(m, rings, records)?;
+        }
+        Ok(())
+    }
+
+    /// Runs one Mamba-2 conv1d/SSM/gated-norm step on `mirror` and increments
+    /// `device_mamba_steps` only after GPU execution succeeds.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "forwards Mamba-2 mirror step inputs"
+    )]
+    pub(crate) fn mamba_step_mirror(
+        &mut self,
+        mirror: &mut F32MambaMirror,
+        slot: usize,
         layer_key: &str,
         dims: MambaDims,
         weights: F32MambaWeights<'_>,
         proj_row: &[f32],
-        conv_state: &[u8],
-        ssm_state: &[u8],
-    ) -> Result<F32MambaStepOut, EngError> {
+    ) -> Result<Vec<f32>, EngError> {
         let _timer = CallTimer::start(&self.clock);
         if self.mamba_runner.is_none() {
             self.mamba_runner = Some(F32MambaDeviceStep::new(&self.context)?);
@@ -416,18 +445,30 @@ impl CudaProjector {
             .mamba_runner
             .as_mut()
             .expect("mamba runner initialized");
-        let out = runner.step_roundtrip(
+        let out = runner.step_mirror(
             &self.context,
+            mirror,
+            slot,
             layer_key,
             dims,
             weights,
             proj_row,
-            conv_state,
-            ssm_state,
         )?;
         self.device_mamba_steps
             .set(self.device_mamba_steps.get() + 1);
         Ok(out)
+    }
+
+    /// Downloads all active Mamba-2 device mirror layers into finite-checked F32 LE byte buffers.
+    pub(crate) fn download_mamba_mirror(
+        &self,
+        mirror: &F32MambaMirror,
+    ) -> Result<(Vec<Vec<u8>>, Vec<Vec<u8>>), EngError> {
+        let runner = self
+            .mamba_runner
+            .as_ref()
+            .ok_or_else(|| invalid("mamba device runner missing for dirty mirror"))?;
+        runner.download_mirror(mirror)
     }
 
     pub(crate) fn packed_expert_view(&self, key: u64) -> Option<PackedExpertView<'_>> {
