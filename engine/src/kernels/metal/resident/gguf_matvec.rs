@@ -96,6 +96,15 @@ impl MatvecDecodeMode {
         )
     }
 
+    const fn index(self) -> usize {
+        match self {
+            Self::Scalar => 0,
+            Self::Vec1 => 1,
+            Self::Vec2 => 2,
+            Self::Vec4 => 3,
+        }
+    }
+
     const fn threadgroup_size(self) -> usize {
         match self {
             Self::Scalar | Self::Vec1 => 256,
@@ -104,6 +113,119 @@ impl MatvecDecodeMode {
         }
     }
 }
+
+struct QuantKernels {
+    dense_decode: [&'static str; 4],
+    gemm4: &'static str,
+    gemm8: &'static str,
+    gemm16: &'static str,
+    expert_decode: [&'static str; 4],
+}
+
+const QUANT_KERNELS: [QuantKernels; 6] = [
+    QuantKernels {
+        dense_decode: [
+            "gguf_matvec_q8_0",
+            "gguf_matvec_vec1_q8_0",
+            "gguf_matvec_vec2_q8_0",
+            "gguf_matvec_vec4_q8_0",
+        ],
+        gemm4: "gguf_gemm4_q8_0",
+        gemm8: "gguf_gemm8_q8_0",
+        gemm16: "gguf_gemm16_q8_0",
+        expert_decode: [
+            "gguf_matvec_expert_q8_0",
+            "gguf_matvec_expert_vec1_q8_0",
+            "gguf_matvec_expert_vec2_q8_0",
+            "gguf_matvec_expert_vec4_q8_0",
+        ],
+    },
+    QuantKernels {
+        dense_decode: [
+            "gguf_matvec_q4_0",
+            "gguf_matvec_vec1_q4_0",
+            "gguf_matvec_vec2_q4_0",
+            "gguf_matvec_vec4_q4_0",
+        ],
+        gemm4: "gguf_gemm4_q4_0",
+        gemm8: "gguf_gemm8_q4_0",
+        gemm16: "gguf_gemm16_q4_0",
+        expert_decode: [
+            "gguf_matvec_expert_q4_0",
+            "gguf_matvec_expert_vec1_q4_0",
+            "gguf_matvec_expert_vec2_q4_0",
+            "gguf_matvec_expert_vec4_q4_0",
+        ],
+    },
+    QuantKernels {
+        dense_decode: [
+            "gguf_matvec_q5_0",
+            "gguf_matvec_vec1_q5_0",
+            "gguf_matvec_vec2_q5_0",
+            "gguf_matvec_vec4_q5_0",
+        ],
+        gemm4: "gguf_gemm4_q5_0",
+        gemm8: "gguf_gemm8_q5_0",
+        gemm16: "gguf_gemm16_q5_0",
+        expert_decode: [
+            "gguf_matvec_expert_q5_0",
+            "gguf_matvec_expert_vec1_q5_0",
+            "gguf_matvec_expert_vec2_q5_0",
+            "gguf_matvec_expert_vec4_q5_0",
+        ],
+    },
+    QuantKernels {
+        dense_decode: [
+            "gguf_matvec_q4_k",
+            "gguf_matvec_vec1_q4_k",
+            "gguf_matvec_vec2_q4_k",
+            "gguf_matvec_vec4_q4_k",
+        ],
+        gemm4: "gguf_gemm4_q4_k",
+        gemm8: "gguf_gemm8_q4_k",
+        gemm16: "gguf_gemm16_q4_k",
+        expert_decode: [
+            "gguf_matvec_expert_q4_k",
+            "gguf_matvec_expert_vec1_q4_k",
+            "gguf_matvec_expert_vec2_q4_k",
+            "gguf_matvec_expert_vec4_q4_k",
+        ],
+    },
+    QuantKernels {
+        dense_decode: [
+            "gguf_matvec_q5_k",
+            "gguf_matvec_vec1_q5_k",
+            "gguf_matvec_vec2_q5_k",
+            "gguf_matvec_vec4_q5_k",
+        ],
+        gemm4: "gguf_gemm4_q5_k",
+        gemm8: "gguf_gemm8_q5_k",
+        gemm16: "gguf_gemm16_q5_k",
+        expert_decode: [
+            "gguf_matvec_expert_q5_k",
+            "gguf_matvec_expert_vec1_q5_k",
+            "gguf_matvec_expert_vec2_q5_k",
+            "gguf_matvec_expert_vec4_q5_k",
+        ],
+    },
+    QuantKernels {
+        dense_decode: [
+            "gguf_matvec_q6_k",
+            "gguf_matvec_vec1_q6_k",
+            "gguf_matvec_vec2_q6_k",
+            "gguf_matvec_vec4_q6_k",
+        ],
+        gemm4: "gguf_gemm4_q6_k",
+        gemm8: "gguf_gemm8_q6_k",
+        gemm16: "gguf_gemm16_q6_k",
+        expert_decode: [
+            "gguf_matvec_expert_q6_k",
+            "gguf_matvec_expert_vec1_q6_k",
+            "gguf_matvec_expert_vec2_q6_k",
+            "gguf_matvec_expert_vec4_q6_k",
+        ],
+    },
+];
 
 /// GGUF quantized formats served natively by the Metal dequantizing matvec kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,33 +291,19 @@ impl MetalQuantType {
         self.row_bytes(cols)?.checked_mul(rows)
     }
 
-    const fn dense_decode_kernel(self, mode: MatvecDecodeMode) -> &'static str {
-        match (self, mode) {
-            (Self::Q80, MatvecDecodeMode::Scalar) => "gguf_matvec_q8_0",
-            (Self::Q40, MatvecDecodeMode::Scalar) => "gguf_matvec_q4_0",
-            (Self::Q50, MatvecDecodeMode::Scalar) => "gguf_matvec_q5_0",
-            (Self::Q4K, MatvecDecodeMode::Scalar) => "gguf_matvec_q4_k",
-            (Self::Q5K, MatvecDecodeMode::Scalar) => "gguf_matvec_q5_k",
-            (Self::Q6K, MatvecDecodeMode::Scalar) => "gguf_matvec_q6_k",
-            (Self::Q80, MatvecDecodeMode::Vec1) => "gguf_matvec_vec1_q8_0",
-            (Self::Q40, MatvecDecodeMode::Vec1) => "gguf_matvec_vec1_q4_0",
-            (Self::Q50, MatvecDecodeMode::Vec1) => "gguf_matvec_vec1_q5_0",
-            (Self::Q4K, MatvecDecodeMode::Vec1) => "gguf_matvec_vec1_q4_k",
-            (Self::Q5K, MatvecDecodeMode::Vec1) => "gguf_matvec_vec1_q5_k",
-            (Self::Q6K, MatvecDecodeMode::Vec1) => "gguf_matvec_vec1_q6_k",
-            (Self::Q80, MatvecDecodeMode::Vec2) => "gguf_matvec_vec2_q8_0",
-            (Self::Q40, MatvecDecodeMode::Vec2) => "gguf_matvec_vec2_q4_0",
-            (Self::Q50, MatvecDecodeMode::Vec2) => "gguf_matvec_vec2_q5_0",
-            (Self::Q4K, MatvecDecodeMode::Vec2) => "gguf_matvec_vec2_q4_k",
-            (Self::Q5K, MatvecDecodeMode::Vec2) => "gguf_matvec_vec2_q5_k",
-            (Self::Q6K, MatvecDecodeMode::Vec2) => "gguf_matvec_vec2_q6_k",
-            (Self::Q80, MatvecDecodeMode::Vec4) => "gguf_matvec_vec4_q8_0",
-            (Self::Q40, MatvecDecodeMode::Vec4) => "gguf_matvec_vec4_q4_0",
-            (Self::Q50, MatvecDecodeMode::Vec4) => "gguf_matvec_vec4_q5_0",
-            (Self::Q4K, MatvecDecodeMode::Vec4) => "gguf_matvec_vec4_q4_k",
-            (Self::Q5K, MatvecDecodeMode::Vec4) => "gguf_matvec_vec4_q5_k",
-            (Self::Q6K, MatvecDecodeMode::Vec4) => "gguf_matvec_vec4_q6_k",
+    const fn kernels(self) -> &'static QuantKernels {
+        match self {
+            Self::Q80 => &QUANT_KERNELS[0],
+            Self::Q40 => &QUANT_KERNELS[1],
+            Self::Q50 => &QUANT_KERNELS[2],
+            Self::Q4K => &QUANT_KERNELS[3],
+            Self::Q5K => &QUANT_KERNELS[4],
+            Self::Q6K => &QUANT_KERNELS[5],
         }
+    }
+
+    const fn dense_decode_kernel(self, mode: MatvecDecodeMode) -> &'static str {
+        self.kernels().dense_decode[mode.index()]
     }
 
     const fn dense_mma_kernel(self) -> &'static str {
@@ -238,6 +346,7 @@ impl MetalQuantType {
         mode: MatvecDecodeMode,
         use_mma: bool,
     ) -> (&'static str, usize, usize, usize) {
+        let k = self.kernels();
         match m {
             0..=1 => (
                 self.dense_decode_kernel(mode),
@@ -245,32 +354,8 @@ impl MetalQuantType {
                 1,
                 mode.threadgroup_size(),
             ),
-            2..=4 => (
-                match self {
-                    Self::Q80 => "gguf_gemm4_q8_0",
-                    Self::Q40 => "gguf_gemm4_q4_0",
-                    Self::Q50 => "gguf_gemm4_q5_0",
-                    Self::Q4K => "gguf_gemm4_q4_k",
-                    Self::Q5K => "gguf_gemm4_q5_k",
-                    Self::Q6K => "gguf_gemm4_q6_k",
-                },
-                ROWS_PER_THREADGROUP,
-                4,
-                THREADGROUP,
-            ),
-            5..=8 => (
-                match self {
-                    Self::Q80 => "gguf_gemm8_q8_0",
-                    Self::Q40 => "gguf_gemm8_q4_0",
-                    Self::Q50 => "gguf_gemm8_q5_0",
-                    Self::Q4K => "gguf_gemm8_q4_k",
-                    Self::Q5K => "gguf_gemm8_q5_k",
-                    Self::Q6K => "gguf_gemm8_q6_k",
-                },
-                ROWS_PER_THREADGROUP,
-                8,
-                THREADGROUP,
-            ),
+            2..=4 => (k.gemm4, ROWS_PER_THREADGROUP, 4, THREADGROUP),
+            5..=8 => (k.gemm8, ROWS_PER_THREADGROUP, 8, THREADGROUP),
             48.. if use_mma
                 && rows.div_ceil(MMA64X64_ROWS_PER_THREADGROUP) * m.div_ceil(MMA64X64_TILE_M)
                     >= 40 =>
@@ -298,50 +383,15 @@ impl MetalQuantType {
                 MMA_TILE_M,
                 MMA_THREADGROUP,
             ),
-            _ => (
-                match self {
-                    Self::Q80 => "gguf_gemm16_q8_0",
-                    Self::Q40 => "gguf_gemm16_q4_0",
-                    Self::Q50 => "gguf_gemm16_q5_0",
-                    Self::Q4K => "gguf_gemm16_q4_k",
-                    Self::Q5K => "gguf_gemm16_q5_k",
-                    Self::Q6K => "gguf_gemm16_q6_k",
-                },
-                ROWS_PER_THREADGROUP,
-                16,
-                THREADGROUP,
-            ),
+            _ => (k.gemm16, ROWS_PER_THREADGROUP, 16, THREADGROUP),
         }
     }
 
     const fn expert_kernel(self, mode: MatvecDecodeMode) -> (&'static str, usize) {
-        let name = match (self, mode) {
-            (Self::Q80, MatvecDecodeMode::Scalar) => "gguf_matvec_expert_q8_0",
-            (Self::Q40, MatvecDecodeMode::Scalar) => "gguf_matvec_expert_q4_0",
-            (Self::Q50, MatvecDecodeMode::Scalar) => "gguf_matvec_expert_q5_0",
-            (Self::Q4K, MatvecDecodeMode::Scalar) => "gguf_matvec_expert_q4_k",
-            (Self::Q5K, MatvecDecodeMode::Scalar) => "gguf_matvec_expert_q5_k",
-            (Self::Q6K, MatvecDecodeMode::Scalar) => "gguf_matvec_expert_q6_k",
-            (Self::Q80, MatvecDecodeMode::Vec1) => "gguf_matvec_expert_vec1_q8_0",
-            (Self::Q40, MatvecDecodeMode::Vec1) => "gguf_matvec_expert_vec1_q4_0",
-            (Self::Q50, MatvecDecodeMode::Vec1) => "gguf_matvec_expert_vec1_q5_0",
-            (Self::Q4K, MatvecDecodeMode::Vec1) => "gguf_matvec_expert_vec1_q4_k",
-            (Self::Q5K, MatvecDecodeMode::Vec1) => "gguf_matvec_expert_vec1_q5_k",
-            (Self::Q6K, MatvecDecodeMode::Vec1) => "gguf_matvec_expert_vec1_q6_k",
-            (Self::Q80, MatvecDecodeMode::Vec2) => "gguf_matvec_expert_vec2_q8_0",
-            (Self::Q40, MatvecDecodeMode::Vec2) => "gguf_matvec_expert_vec2_q4_0",
-            (Self::Q50, MatvecDecodeMode::Vec2) => "gguf_matvec_expert_vec2_q5_0",
-            (Self::Q4K, MatvecDecodeMode::Vec2) => "gguf_matvec_expert_vec2_q4_k",
-            (Self::Q5K, MatvecDecodeMode::Vec2) => "gguf_matvec_expert_vec2_q5_k",
-            (Self::Q6K, MatvecDecodeMode::Vec2) => "gguf_matvec_expert_vec2_q6_k",
-            (Self::Q80, MatvecDecodeMode::Vec4) => "gguf_matvec_expert_vec4_q8_0",
-            (Self::Q40, MatvecDecodeMode::Vec4) => "gguf_matvec_expert_vec4_q4_0",
-            (Self::Q50, MatvecDecodeMode::Vec4) => "gguf_matvec_expert_vec4_q5_0",
-            (Self::Q4K, MatvecDecodeMode::Vec4) => "gguf_matvec_expert_vec4_q4_k",
-            (Self::Q5K, MatvecDecodeMode::Vec4) => "gguf_matvec_expert_vec4_q5_k",
-            (Self::Q6K, MatvecDecodeMode::Vec4) => "gguf_matvec_expert_vec4_q6_k",
-        };
-        (name, mode.threadgroup_size())
+        (
+            self.kernels().expert_decode[mode.index()],
+            mode.threadgroup_size(),
+        )
     }
 
     const fn expert_swiglu_kernel(self) -> &'static str {
