@@ -10359,6 +10359,29 @@ pub(crate) struct PlannedStepRows {
     pub(crate) tier_plan: Option<StepKvTierPlan>,
 }
 
+/// Restores the unclamped `(trained, requested, floor)` budget for single-session serial fallback
+/// after progressive KV clamps the startup budget and `probe.check_sessions()` rejects pooling.
+pub(crate) fn serial_fallback_budget(
+    trained: usize,
+    requested: Option<usize>,
+    floor: usize,
+    unclamped_budget: Option<(usize, Option<usize>)>,
+    prefill_chunk_rows: usize,
+    multi_session_supported: bool,
+    exact_sessions: bool,
+) -> (usize, Option<usize>, usize) {
+    match unclamped_budget {
+        Some((orig_trained, orig_requested)) if !multi_session_supported && !exact_sessions => (
+            orig_trained,
+            orig_requested,
+            orig_requested
+                .unwrap_or(orig_trained)
+                .min(prefill_chunk_rows),
+        ),
+        _ => (trained, requested, floor),
+    }
+}
+
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 pub(crate) fn open_device_state_with_tier_plan(
     ctx: &CudaContext,
@@ -10388,6 +10411,7 @@ pub(crate) fn plan_step_rows_for_store<P>(
     sessions: usize,
     exact_sessions: bool,
     expert_store: Option<&crate::family::step::expert_store::CompactedExpertStore>,
+    unclamped_budget: Option<(usize, Option<usize>)>,
     probe_open: impl FnOnce(bool) -> Result<(P, bool), EngError>,
 ) -> Result<PlannedStepRows, EngError> {
     let ledger = expert_store
@@ -10403,6 +10427,7 @@ pub(crate) fn plan_step_rows_for_store<P>(
         sessions,
         exact_sessions,
         ledger.as_deref(),
+        unclamped_budget,
         probe_open,
     )
 }
@@ -10420,6 +10445,7 @@ pub(crate) fn plan_step_rows_with_ledger<P>(
     sessions: usize,
     exact_sessions: bool,
     ledger: Option<&crate::family::mem::ResourceLedger>,
+    unclamped_budget: Option<(usize, Option<usize>)>,
     probe_open: impl FnOnce(bool) -> Result<(P, bool), EngError>,
 ) -> Result<PlannedStepRows, EngError> {
     plan_step_rows_with_tiers(
@@ -10435,6 +10461,7 @@ pub(crate) fn plan_step_rows_with_ledger<P>(
         ledger,
         false,
         false,
+        unclamped_budget,
         probe_open,
     )
 }
@@ -10453,6 +10480,7 @@ pub(crate) fn plan_step_rows_with_tiers<P>(
     ledger: Option<&crate::family::mem::ResourceLedger>,
     allow_host_kv: bool,
     allow_nvme_kv: bool,
+    unclamped_budget: Option<(usize, Option<usize>)>,
     probe_open: impl FnOnce(bool) -> Result<(P, bool), EngError>,
 ) -> Result<PlannedStepRows, EngError> {
     let per_position = step_bytes_per_position(spec)?;
@@ -10507,6 +10535,15 @@ pub(crate) fn plan_step_rows_with_tiers<P>(
     let free = u64::try_from(ctx.memory_info()?.free).unwrap_or(u64::MAX);
     drop(probe);
     let multi_session_supported = probe_supports_sessions && dormant_allows_sessions;
+    let (eff_trained, eff_requested, eff_floor) = serial_fallback_budget(
+        trained,
+        requested,
+        floor,
+        unclamped_budget,
+        prefill_chunk_rows,
+        multi_session_supported,
+        exact_sessions,
+    );
     let dormant_inputs = DormantPhysicalInputs::probe(dormant.as_ref(), prefill_chunk_rows)?;
     let tiers = ledger.map_or_else(
         || StepTierBudget::device_only(free),
@@ -10519,9 +10556,9 @@ pub(crate) fn plan_step_rows_with_tiers<P>(
         dormant_fixed,
         tiers,
         keep_free,
-        trained,
-        requested,
-        floor,
+        eff_trained,
+        eff_requested,
+        eff_floor,
         sessions,
         exact_sessions,
         multi_session_supported,
@@ -15615,5 +15652,86 @@ mod tests {
         cs.free_phys = saved_free;
         cs.linear_hot_prefix_blocks = saved_linear_prefix;
         check(&cs, full_blocks);
+    }
+
+    #[test]
+    fn serial_fallback_budget_restores_unclamped_context_only_when_pooling_rejected() {
+        let clamped_trained = 16_384;
+        let clamped_requested = None;
+        let clamped_floor = 512;
+        let orig = Some((131_072, Some(65_536)));
+
+        assert_eq!(
+            serial_fallback_budget(
+                clamped_trained,
+                clamped_requested,
+                clamped_floor,
+                orig,
+                512,
+                false,
+                false,
+            ),
+            (131_072, Some(65_536), 512)
+        );
+        assert_eq!(
+            serial_fallback_budget(
+                clamped_trained,
+                clamped_requested,
+                clamped_floor,
+                Some((131_072, None)),
+                512,
+                false,
+                false,
+            ),
+            (131_072, None, 512)
+        );
+        assert_eq!(
+            serial_fallback_budget(
+                clamped_trained,
+                clamped_requested,
+                clamped_floor,
+                Some((256, None)),
+                512,
+                false,
+                false,
+            ),
+            (256, None, 256)
+        );
+        assert_eq!(
+            serial_fallback_budget(
+                clamped_trained,
+                clamped_requested,
+                clamped_floor,
+                orig,
+                512,
+                true,
+                false,
+            ),
+            (clamped_trained, clamped_requested, clamped_floor)
+        );
+        assert_eq!(
+            serial_fallback_budget(
+                clamped_trained,
+                clamped_requested,
+                clamped_floor,
+                orig,
+                512,
+                false,
+                true,
+            ),
+            (clamped_trained, clamped_requested, clamped_floor)
+        );
+        assert_eq!(
+            serial_fallback_budget(
+                clamped_trained,
+                clamped_requested,
+                clamped_floor,
+                None,
+                512,
+                false,
+                false,
+            ),
+            (clamped_trained, clamped_requested, clamped_floor)
+        );
     }
 }

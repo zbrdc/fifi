@@ -1137,7 +1137,7 @@ impl<'a> LoopStep<'a> {
             free_now,
             keep_free,
         )?;
-        let (_prog_active, plan_trained, plan_requested) =
+        let (prog_active, plan_trained, plan_requested) =
             if (exact_sessions && sessions == 1) || dormant_bypass_prog {
                 (false, trained, requested)
             } else {
@@ -1155,6 +1155,7 @@ impl<'a> LoopStep<'a> {
             sessions,
             exact_sessions,
             expert_store.as_ref(),
+            prog_active.then_some((trained, requested)),
             |q8| {
                 let mut probe_none = None;
                 let desc = build_spec(q8)?;
