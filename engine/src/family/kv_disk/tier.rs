@@ -528,6 +528,19 @@ impl DiskTier {
         dropped
     }
 
+    fn missing_object_runs(shape: &SlabLayout, reused_objects: &[Option<Dependency>]) -> Vec<Run> {
+        if reused_objects.is_empty() {
+            return shape.flat();
+        }
+        shape
+            .objects
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| reused_objects[*idx].is_none())
+            .flat_map(|(_, runs)| runs.iter().copied())
+            .collect()
+    }
+
     /// Copies up to `budget` bytes of pending saves to the writer and logs what finished.
     /// `shape_of` names the objects of an entry of a given number of positions.
     pub(crate) fn pump(
@@ -535,10 +548,26 @@ impl DiskTier {
         shape_of: &dyn Fn(usize) -> Result<SlabLayout, EngError>,
         budget: usize,
     ) {
-        let label = self.label;
         // The writer sends a job's report before it releases the job, so an idle cache means
         // every report is already waiting: read the flag first, then the reports.
         let idle = self.cache.is_idle();
+        self.poll_write_events();
+        if idle && self.copying.is_none() {
+            self.finishing = 0;
+        }
+        let mut left = budget;
+        while left > 0 {
+            if self.copying.is_none() && !self.start_next_copy(shape_of) {
+                return;
+            }
+            if !self.pump_active_chunk(&mut left) {
+                return;
+            }
+        }
+    }
+
+    fn poll_write_events(&mut self) {
+        let label = self.label;
         for event in self.cache.poll() {
             self.finishing = self.finishing.saturating_sub(1);
             match event {
@@ -590,132 +619,133 @@ impl DiskTier {
                 }
             }
         }
-        if idle && self.copying.is_none() {
-            self.finishing = 0;
-        }
-        let mut left = budget;
-        while left > 0 {
-            if self.copying.is_none() {
-                if self.queued.is_empty() {
-                    return;
-                }
-                // Tips go before periodic and block entries, each oldest first.
-                let next = self
-                    .queued
-                    .iter()
-                    .position(|held| held.capture == Capture::Tip)
-                    .unwrap_or(0);
-                let held = self.queued.remove(next);
-                let shape = match shape_of(held.positions) {
-                    Ok(shape) => shape,
-                    Err(error) => {
-                        self.counters.skipped += 1;
-                        eprintln!("{label}: kv disk save skipped: {error:?}");
-                        continue;
-                    }
-                };
-                let reused_objects = if held.reused_objects.len() == shape.objects.len() {
-                    held.reused_objects.clone()
-                } else {
-                    Vec::new()
-                };
-                let runs: Vec<Run> = if reused_objects.is_empty() {
-                    shape.flat()
-                } else {
-                    shape
-                        .objects
-                        .iter()
-                        .enumerate()
-                        .filter(|(idx, _)| reused_objects[*idx].is_none())
-                        .flat_map(|(_, runs)| runs.iter().copied())
-                        .collect()
-                };
-                let spec = WriteSpec {
-                    tokens: held.key.clone(),
-                    capture: held.capture,
-                    object_bytes: shape.object_bytes(),
-                    object_roles: shape.roles.clone(),
-                    reused_objects,
-                };
-                let evicted_before = self.cache.evicted();
-                match self
-                    .cache
-                    .begin_write_for_tenant(spec, held.tenant_scope.as_deref())
-                {
-                    Ok(job) => {
-                        self.inflight.push((job.id(), held.reason));
-                        let evicted = self.cache.evicted() - evicted_before;
-                        if evicted > 0 {
-                            if held.reason != Reason::Stop {
-                                let quota = self.cache.quota_bytes();
-                                if self.thrash.record(Instant::now(), 0, evicted, quota) {
-                                    eprintln!(
-                                        "{label}: kv disk anti-thrash: pausing background spills for {} s after eviction storm",
-                                        THRASH_COOLDOWN.as_secs()
-                                    );
-                                }
-                            }
-                            eprintln!(
-                                "{label}: kv disk quota: {evicted} least recently used entries removed to make room for {} positions",
-                                held.positions
-                            );
-                        }
-                        if runs.is_empty() {
-                            self.finishing += 1;
-                        } else {
-                            self.copying = Some(Copying {
-                                job,
-                                runs,
-                                held,
-                                at: 0,
-                                within: 0,
-                            });
-                        }
-                    }
-                    Err(skip) => {
-                        self.counters.skipped += 1;
-                        eprintln!(
-                            "{label}: kv disk save skipped for {} positions: {skip}",
-                            held.positions
-                        );
-                        continue;
-                    }
-                }
+    }
+
+    fn start_next_copy(
+        &mut self,
+        shape_of: &dyn Fn(usize) -> Result<SlabLayout, EngError>,
+    ) -> bool {
+        let label = self.label;
+        loop {
+            if self.queued.is_empty() {
+                return false;
             }
-            let Some(copying) = self.copying.as_mut() else {
-                return;
-            };
-            match copy_chunk(&self.cache, copying, left.min(CHUNK_BYTES)) {
-                Ok((chunk, sent, done)) => {
-                    match self.cache.push_chunk(&copying.job, chunk, sent) {
-                        Push::Sent => left = left.saturating_sub(sent.max(1)),
-                        Push::Full(back) => {
-                            // Put the cursor back and return the pooled buffer for reuse.
-                            self.cache.return_write_chunk(&copying.job, back);
-                            rewind(copying, sent);
-                            return;
-                        }
-                        Push::Dead => {
-                            self.note_failure(Instant::now());
-                            eprintln!("{label}: kv disk save failed: the writer stopped");
-                            self.copying = None;
-                            return;
-                        }
-                    }
-                    if done {
-                        self.copying = None;
-                        self.finishing += 1;
-                    }
-                }
+            // Tips go before periodic and block entries, each oldest first.
+            let next = self
+                .queued
+                .iter()
+                .position(|held| held.capture == Capture::Tip)
+                .unwrap_or(0);
+            let held = self.queued.remove(next);
+            let shape = match shape_of(held.positions) {
+                Ok(shape) => shape,
                 Err(error) => {
-                    self.cache.abort(&copying.job);
-                    self.inflight.retain(|(id, _)| *id != copying.job.id());
-                    self.counters.failed += 1;
-                    eprintln!("{label}: kv disk save failed: {error:?}");
-                    self.copying = None;
+                    self.counters.skipped += 1;
+                    eprintln!("{label}: kv disk save skipped: {error:?}");
+                    continue;
                 }
+            };
+            let reused_objects = if held.reused_objects.len() == shape.objects.len() {
+                held.reused_objects.clone()
+            } else {
+                Vec::new()
+            };
+            let runs = Self::missing_object_runs(&shape, &reused_objects);
+            let spec = WriteSpec {
+                tokens: held.key.clone(),
+                capture: held.capture,
+                object_bytes: shape.object_bytes(),
+                object_roles: shape.roles.clone(),
+                reused_objects,
+            };
+            let evicted_before = self.cache.evicted();
+            let job = match self
+                .cache
+                .begin_write_for_tenant(spec, held.tenant_scope.as_deref())
+            {
+                Ok(job) => job,
+                Err(skip) => {
+                    self.counters.skipped += 1;
+                    eprintln!(
+                        "{label}: kv disk save skipped for {} positions: {skip}",
+                        held.positions
+                    );
+                    continue;
+                }
+            };
+            self.inflight.push((job.id(), held.reason));
+            self.record_evictions(held.reason, held.positions, evicted_before);
+            if runs.is_empty() {
+                self.finishing += 1;
+                return false;
+            }
+            self.copying = Some(Copying {
+                job,
+                runs,
+                held,
+                at: 0,
+                within: 0,
+            });
+            return true;
+        }
+    }
+
+    fn record_evictions(&mut self, reason: Reason, positions: usize, evicted_before: u64) {
+        let evicted = self.cache.evicted() - evicted_before;
+        if evicted == 0 {
+            return;
+        }
+        let label = self.label;
+        if reason != Reason::Stop {
+            let quota = self.cache.quota_bytes();
+            if self.thrash.record(Instant::now(), 0, evicted, quota) {
+                eprintln!(
+                    "{label}: kv disk anti-thrash: pausing background spills for {} s after eviction storm",
+                    THRASH_COOLDOWN.as_secs()
+                );
             }
         }
+        eprintln!(
+            "{label}: kv disk quota: {evicted} least recently used entries removed to make room for {positions} positions"
+        );
+    }
+
+    fn pump_active_chunk(&mut self, left: &mut usize) -> bool {
+        let label = self.label;
+        let Some(copying) = self.copying.as_mut() else {
+            return false;
+        };
+        match copy_chunk(&self.cache, copying, (*left).min(CHUNK_BYTES)) {
+            Ok((chunk, sent, done)) => {
+                match self.cache.push_chunk(&copying.job, chunk, sent) {
+                    Push::Sent => *left = left.saturating_sub(sent.max(1)),
+                    Push::Full(back) => {
+                        // Put the cursor back and return the pooled buffer for reuse.
+                        self.cache.return_write_chunk(&copying.job, back);
+                        rewind(copying, sent);
+                        return false;
+                    }
+                    Push::Dead => {
+                        self.note_failure(Instant::now());
+                        eprintln!("{label}: kv disk save failed: the writer stopped");
+                        self.copying = None;
+                        return false;
+                    }
+                }
+                if done {
+                    self.copying = None;
+                    self.finishing += 1;
+                }
+            }
+            Err(error) => {
+                self.cache.abort(&copying.job);
+                self.inflight.retain(|(id, _)| *id != copying.job.id());
+                self.counters.failed += 1;
+                eprintln!("{label}: kv disk save failed: {error:?}");
+                self.copying = None;
+            }
+        }
+        true
     }
 
     /// The disk half of a graceful stop: `tips` are the entries only in memory, newest first.
