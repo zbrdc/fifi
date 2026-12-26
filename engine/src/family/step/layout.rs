@@ -2001,8 +2001,47 @@ impl StepStateLayout {
     /// every region's offset, alignment, continuity and sum. Fails closed on any drift.
     pub(crate) fn verify_layout(&self) -> Result<(), EngError> {
         let mut cursor = 0usize;
+        let expected_rec_slab = self.verify_recurrent_layout(&mut cursor)?;
+        let expected_extra_aligned = self.verify_extra_fixed_layout(&mut cursor)?;
 
-        // Independent recurrent precomputation.
+        // Independent KV precomputation across all visits.
+        let mut expected_kv_exact = 0usize;
+        let mut expected_kv_slab = 0usize;
+        let mut expected_qsa_raw_rings = 0usize;
+        for (idx, visit) in self.attention.iter().enumerate() {
+            let (layer_exact, layer_slab, expected_raw_bytes) =
+                self.verify_attention_visit(idx, visit, &mut cursor)?;
+            expected_kv_exact = checked_add(expected_kv_exact, layer_exact, "verify kv exact")?;
+            expected_kv_slab = checked_add(expected_kv_slab, layer_slab, "verify kv slab")?;
+            expected_qsa_raw_rings = checked_add(
+                expected_qsa_raw_rings,
+                expected_raw_bytes,
+                "verify qsa raw rings",
+            )?;
+        }
+
+        let expected_fixed_slab = checked_add(
+            expected_rec_slab,
+            expected_extra_aligned,
+            "verify fixed slab",
+        )?;
+        let expected_total =
+            checked_add(expected_fixed_slab, expected_kv_slab, "verify total slab")?;
+        if self.kv_exact_bytes != expected_kv_exact
+            || self.kv_slab_bytes != expected_kv_slab
+            || self.qsa_raw_rings_bytes != expected_qsa_raw_rings
+            || self.total_slab_bytes != expected_total
+            || cursor != expected_total
+        {
+            return Err(EngError::MemoryPlan(format!(
+                "step state layout: total drift (cursor {cursor}, recorded {}, expected {expected_total})",
+                self.total_slab_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    fn verify_recurrent_layout(&self, cursor: &mut usize) -> Result<usize, EngError> {
         let expected_ring_bytes = if self.recurrent.slots == 0 {
             0
         } else {
@@ -2038,7 +2077,7 @@ impl StepStateLayout {
             "verify recurrent slab",
         )?;
 
-        if self.recurrent.rings.offset != cursor
+        if self.recurrent.rings.offset != *cursor
             || self.recurrent.rings.bytes != expected_ring_bytes
             || self.recurrent.rings.aligned_bytes != expected_ring_aligned
         {
@@ -2046,8 +2085,8 @@ impl StepStateLayout {
                 "step state layout: recurrent rings span drifted from expected bounds".to_owned(),
             ));
         }
-        cursor = self.recurrent.rings.aligned_end()?;
-        if self.recurrent.records.offset != cursor
+        *cursor = self.recurrent.rings.aligned_end()?;
+        if self.recurrent.records.offset != *cursor
             || self.recurrent.records.bytes != expected_record_bytes
             || self.recurrent.records.aligned_bytes != expected_record_aligned
         {
@@ -2055,10 +2094,10 @@ impl StepStateLayout {
                 "step state layout: recurrent records span drifted from expected bounds".to_owned(),
             ));
         }
-        cursor = self.recurrent.records.aligned_end()?;
+        *cursor = self.recurrent.records.aligned_end()?;
         if self.recurrent.total_bytes != expected_rec_exact
             || self.recurrent.aligned_total_bytes != expected_rec_slab
-            || cursor != expected_rec_slab
+            || *cursor != expected_rec_slab
         {
             return Err(EngError::MemoryPlan(format!(
                 "step state layout: recurrent totals drifted (exact {} vs {}, slab {} vs {})",
@@ -2068,184 +2107,92 @@ impl StepStateLayout {
                 expected_rec_slab
             )));
         }
+        Ok(expected_rec_slab)
+    }
 
+    fn verify_extra_fixed_layout(&self, cursor: &mut usize) -> Result<usize, EngError> {
         let expected_extra_aligned = align_up(self.extra_fixed.bytes, self.align)?;
-        if self.extra_fixed.offset != cursor
+        if self.extra_fixed.offset != *cursor
             || self.extra_fixed.aligned_bytes != expected_extra_aligned
         {
             return Err(EngError::MemoryPlan(
                 "step state layout: extra_fixed span drifted from expected bounds".to_owned(),
             ));
         }
-        cursor = self.extra_fixed.aligned_end()?;
+        *cursor = self.extra_fixed.aligned_end()?;
+        Ok(expected_extra_aligned)
+    }
 
-        // Independent KV precomputation across all visits.
-        let mut expected_kv_exact = 0usize;
-        let mut expected_kv_slab = 0usize;
-        let mut expected_qsa_raw_rings = 0usize;
-        for (idx, visit) in self.attention.iter().enumerate() {
-            if let Some(sliding) = visit.sliding {
-                sliding.validate()?;
-                if visit.indexer.is_some() {
-                    return Err(EngError::BadRequest(format!(
-                        "step state layout: sliding visit {idx} cannot carry a QSA block indexer"
-                    )));
-                }
-                if visit.physical_rows != sliding.ring_capacity {
-                    return Err(EngError::MemoryPlan(format!(
-                        "step state layout: sliding visit {idx} rows {} != ring capacity {}",
-                        visit.physical_rows, sliding.ring_capacity
-                    )));
-                }
-            } else if visit.physical_rows != self.rows {
-                return Err(EngError::MemoryPlan(format!(
-                    "step state layout: linear visit {idx} rows {} != layout rows {}",
-                    visit.physical_rows, self.rows
+    fn verify_visit_rows(&self, idx: usize, visit: &AttentionVisitLayout) -> Result<(), EngError> {
+        if let Some(sliding) = visit.sliding {
+            sliding.validate()?;
+            if visit.indexer.is_some() {
+                return Err(EngError::BadRequest(format!(
+                    "step state layout: sliding visit {idx} cannot carry a QSA block indexer"
                 )));
             }
+            if visit.physical_rows != sliding.ring_capacity {
+                return Err(EngError::MemoryPlan(format!(
+                    "step state layout: sliding visit {idx} rows {} != ring capacity {}",
+                    visit.physical_rows, sliding.ring_capacity
+                )));
+            }
+        } else if visit.physical_rows != self.rows {
+            return Err(EngError::MemoryPlan(format!(
+                "step state layout: linear visit {idx} rows {} != layout rows {}",
+                visit.physical_rows, self.rows
+            )));
+        }
+        Ok(())
+    }
 
-            let k_metrics = PlaneMetrics::compute(
-                visit.k_format,
+    fn verify_attention_visit(
+        &self,
+        idx: usize,
+        visit: &AttentionVisitLayout,
+        cursor: &mut usize,
+    ) -> Result<(usize, usize, usize), EngError> {
+        self.verify_visit_rows(idx, visit)?;
+
+        let k = PlaneMetrics::compute(
+            visit.k_format,
+            visit.transform,
+            visit.row_shape,
+            visit.physical_rows,
+            self.batch_slots,
+            self.align,
+            "verify k standalone plane bytes",
+        )?;
+        let v = match visit.v_format {
+            Some(vf) => PlaneMetrics::compute(
+                vf,
                 visit.transform,
                 visit.row_shape,
                 visit.physical_rows,
                 self.batch_slots,
                 self.align,
-                "verify k standalone plane bytes",
-            )?;
-            let v_metrics = match visit.v_format {
-                Some(vf) => PlaneMetrics::compute(
-                    vf,
-                    visit.transform,
-                    visit.row_shape,
-                    visit.physical_rows,
-                    self.batch_slots,
-                    self.align,
-                    "verify v standalone plane bytes",
-                )?,
-                None => PlaneMetrics::empty(),
-            };
-            let (expected_idx_bytes, expected_raw_bytes) = match visit.indexer {
-                Some(indexer) => (
-                    indexer.index_key_bytes(visit.physical_rows)?,
-                    indexer.raw_ring_bytes()?,
-                ),
-                None => (0, 0),
-            };
-            let expected_idx_aligned = align_up(expected_idx_bytes, self.align)?;
-
-            if visit.k_payload_bytes_per_row != k_metrics.payload_bytes_per_row
-                || visit.k_scale_bytes_per_row != k_metrics.scale_bytes_per_row
-                || visit.k_plane_scales_offset != k_metrics.plane_scales_offset
-                || visit.k_plane_bytes != k_metrics.plane_bytes
-                || visit.v_payload_bytes_per_row != v_metrics.payload_bytes_per_row
-                || visit.v_scale_bytes_per_row != v_metrics.scale_bytes_per_row
-                || visit.v_plane_scales_offset != v_metrics.plane_scales_offset
-                || visit.v_plane_bytes != v_metrics.plane_bytes
-                || visit.index_key_bytes != expected_idx_bytes
-                || visit.raw_ring_bytes != expected_raw_bytes
-            {
-                return Err(EngError::MemoryPlan(format!(
-                    "step state layout: visit {idx} per-plane metrics drifted from specs"
-                )));
-            }
-
-            let layer_exact = checked_add(
-                checked_add(
-                    k_metrics.exact_bytes,
-                    v_metrics.exact_bytes,
-                    "verify layer exact",
-                )?,
-                expected_idx_bytes,
-                "verify layer exact + idx",
-            )?;
-            let layer_slab = checked_add(
-                checked_add(
-                    k_metrics.slab_bytes,
-                    v_metrics.slab_bytes,
-                    "verify layer slab",
-                )?,
-                expected_idx_aligned,
-                "verify layer slab + idx",
-            )?;
-
-            for (span, expected_bytes, expected_aligned, name) in [
-                (
-                    visit.k_codes,
-                    k_metrics.codes_bytes,
-                    k_metrics.codes_aligned,
-                    "k_codes",
-                ),
-                (
-                    visit.k_scales,
-                    k_metrics.scales_bytes,
-                    k_metrics.scales_aligned,
-                    "k_scales",
-                ),
-                (
-                    visit.v_codes,
-                    v_metrics.codes_bytes,
-                    v_metrics.codes_aligned,
-                    "v_codes",
-                ),
-                (
-                    visit.v_scales,
-                    v_metrics.scales_bytes,
-                    v_metrics.scales_aligned,
-                    "v_scales",
-                ),
-                (
-                    visit.index_keys,
-                    expected_idx_bytes,
-                    expected_idx_aligned,
-                    "index_keys",
-                ),
-            ] {
-                if span.offset != cursor
-                    || span.bytes != expected_bytes
-                    || span.aligned_bytes != expected_aligned
-                {
-                    return Err(EngError::MemoryPlan(format!(
-                        "step state layout: visit {idx} {name} drifted (offset {} expected {cursor}, bytes {} expected {expected_bytes})",
-                        span.offset, span.bytes
-                    )));
-                }
-                cursor = span.aligned_end()?;
-            }
-            if visit.exact_layer_bytes != layer_exact || visit.slab_layer_bytes != layer_slab {
-                return Err(EngError::MemoryPlan(format!(
-                    "step state layout: visit {idx} totals drifted (exact {} vs {layer_exact}, slab {} vs {layer_slab})",
-                    visit.exact_layer_bytes, visit.slab_layer_bytes
-                )));
-            }
-            expected_kv_exact = checked_add(expected_kv_exact, layer_exact, "verify kv exact")?;
-            expected_kv_slab = checked_add(expected_kv_slab, layer_slab, "verify kv slab")?;
-            expected_qsa_raw_rings = checked_add(
-                expected_qsa_raw_rings,
-                expected_raw_bytes,
-                "verify qsa raw rings",
-            )?;
-        }
-
-        let expected_fixed_slab = checked_add(
-            expected_rec_slab,
-            expected_extra_aligned,
-            "verify fixed slab",
-        )?;
-        let expected_total =
-            checked_add(expected_fixed_slab, expected_kv_slab, "verify total slab")?;
-        if self.kv_exact_bytes != expected_kv_exact
-            || self.kv_slab_bytes != expected_kv_slab
-            || self.qsa_raw_rings_bytes != expected_qsa_raw_rings
-            || self.total_slab_bytes != expected_total
-            || cursor != expected_total
-        {
-            return Err(EngError::MemoryPlan(format!(
-                "step state layout: total drift (cursor {cursor}, recorded {}, expected {expected_total})",
-                self.total_slab_bytes
-            )));
-        }
-        Ok(())
+                "verify v standalone plane bytes",
+            )?,
+            None => PlaneMetrics::empty(),
+        };
+        let (idx_bytes, raw_bytes) = match visit.indexer {
+            Some(indexer) => (
+                indexer.index_key_bytes(visit.physical_rows)?,
+                indexer.raw_ring_bytes()?,
+            ),
+            None => (0, 0),
+        };
+        let idx_aligned = align_up(idx_bytes, self.align)?;
+        let expected = ExpectedVisitMetrics {
+            k,
+            v,
+            idx_bytes,
+            idx_aligned,
+            raw_bytes,
+        };
+        verify_visit_plane_metrics(idx, visit, &expected)?;
+        let (layer_exact, layer_slab) = verify_visit_spans(idx, visit, &expected, cursor)?;
+        Ok((layer_exact, layer_slab, expected.raw_bytes))
     }
 
     /// Converts `committed_rows` of this layout into a [`SlabLayout`] for `kv_disk::DiskTier`:
@@ -2684,6 +2631,116 @@ impl PoisonChecksum {
         }
         Ok(expected)
     }
+}
+
+struct ExpectedVisitMetrics {
+    k: PlaneMetrics,
+    v: PlaneMetrics,
+    idx_bytes: usize,
+    idx_aligned: usize,
+    raw_bytes: usize,
+}
+
+fn verify_visit_plane_metrics(
+    idx: usize,
+    visit: &AttentionVisitLayout,
+    expected: &ExpectedVisitMetrics,
+) -> Result<(), EngError> {
+    let k = &expected.k;
+    let v = &expected.v;
+    if visit.k_payload_bytes_per_row != k.payload_bytes_per_row
+        || visit.k_scale_bytes_per_row != k.scale_bytes_per_row
+        || visit.k_plane_scales_offset != k.plane_scales_offset
+        || visit.k_plane_bytes != k.plane_bytes
+        || visit.v_payload_bytes_per_row != v.payload_bytes_per_row
+        || visit.v_scale_bytes_per_row != v.scale_bytes_per_row
+        || visit.v_plane_scales_offset != v.plane_scales_offset
+        || visit.v_plane_bytes != v.plane_bytes
+        || visit.index_key_bytes != expected.idx_bytes
+        || visit.raw_ring_bytes != expected.raw_bytes
+    {
+        return Err(EngError::MemoryPlan(format!(
+            "step state layout: visit {idx} per-plane metrics drifted from specs"
+        )));
+    }
+    Ok(())
+}
+
+fn verify_visit_spans(
+    idx: usize,
+    visit: &AttentionVisitLayout,
+    expected: &ExpectedVisitMetrics,
+    cursor: &mut usize,
+) -> Result<(usize, usize), EngError> {
+    let layer_exact = checked_add(
+        checked_add(
+            expected.k.exact_bytes,
+            expected.v.exact_bytes,
+            "verify layer exact",
+        )?,
+        expected.idx_bytes,
+        "verify layer exact + idx",
+    )?;
+    let layer_slab = checked_add(
+        checked_add(
+            expected.k.slab_bytes,
+            expected.v.slab_bytes,
+            "verify layer slab",
+        )?,
+        expected.idx_aligned,
+        "verify layer slab + idx",
+    )?;
+
+    for (span, expected_bytes, expected_aligned, name) in [
+        (
+            visit.k_codes,
+            expected.k.codes_bytes,
+            expected.k.codes_aligned,
+            "k_codes",
+        ),
+        (
+            visit.k_scales,
+            expected.k.scales_bytes,
+            expected.k.scales_aligned,
+            "k_scales",
+        ),
+        (
+            visit.v_codes,
+            expected.v.codes_bytes,
+            expected.v.codes_aligned,
+            "v_codes",
+        ),
+        (
+            visit.v_scales,
+            expected.v.scales_bytes,
+            expected.v.scales_aligned,
+            "v_scales",
+        ),
+        (
+            visit.index_keys,
+            expected.idx_bytes,
+            expected.idx_aligned,
+            "index_keys",
+        ),
+    ] {
+        if span.offset != *cursor
+            || span.bytes != expected_bytes
+            || span.aligned_bytes != expected_aligned
+        {
+            return Err(EngError::MemoryPlan(format!(
+                "step state layout: visit {idx} {name} drifted (offset {} expected {}, bytes {} expected {expected_bytes})",
+                span.offset, *cursor, span.bytes
+            )));
+        }
+        *cursor = span.aligned_end()?;
+    }
+    if visit.exact_layer_bytes != layer_exact || visit.slab_layer_bytes != layer_slab {
+        return Err(EngError::MemoryPlan(format!(
+            "step state layout: visit {idx} totals drifted (exact {} vs {layer_exact}, slab {} vs {layer_slab})",
+            visit.exact_layer_bytes, visit.slab_layer_bytes
+        )));
+    }
+    Ok((layer_exact, layer_slab))
 }
 
 #[cfg(test)]
