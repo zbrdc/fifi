@@ -720,56 +720,76 @@ impl JsonEnvelopeState {
     fn step_bytes(&self, bytes: &[u8]) -> Option<Self> {
         let mut next = self.clone();
         for &b in bytes {
-            if next.complete {
-                // No trailing bytes allowed after the top-level JSON envelope closes.
+            if !next.step_byte(b) {
                 return None;
-            }
-            if !next.started {
-                if b.is_ascii_whitespace() {
-                    continue;
-                }
-                match b {
-                    b'{' => {
-                        next.started = true;
-                        next.stack.push(b'}');
-                    }
-                    b'[' => {
-                        next.started = true;
-                        next.stack.push(b']');
-                    }
-                    _ => return None,
-                }
-                continue;
-            }
-            if next.in_string {
-                if next.escape_next {
-                    next.escape_next = false;
-                } else if b == b'\\' {
-                    next.escape_next = true;
-                } else if b == b'"' {
-                    next.in_string = false;
-                } else if b < 0x20 {
-                    // Unescaped control characters are invalid in JSON strings.
-                    return None;
-                }
-                continue;
-            }
-            match b {
-                b'"' => next.in_string = true,
-                b'{' => next.stack.push(b'}'),
-                b'[' => next.stack.push(b']'),
-                b'}' | b']' => {
-                    if next.stack.pop() != Some(b) {
-                        return None;
-                    }
-                    if next.stack.is_empty() {
-                        next.complete = true;
-                    }
-                }
-                _ => {}
             }
         }
         Some(next)
+    }
+
+    fn step_byte(&mut self, b: u8) -> bool {
+        if self.complete {
+            // No trailing bytes allowed after the top-level JSON envelope closes.
+            return false;
+        }
+        if !self.started {
+            return self.step_before_start(b);
+        }
+        if self.in_string {
+            return self.step_in_string(b);
+        }
+        self.step_structural(b)
+    }
+
+    fn step_before_start(&mut self, b: u8) -> bool {
+        if b.is_ascii_whitespace() {
+            return true;
+        }
+        match b {
+            b'{' => {
+                self.started = true;
+                self.stack.push(b'}');
+                true
+            }
+            b'[' => {
+                self.started = true;
+                self.stack.push(b']');
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn step_in_string(&mut self, b: u8) -> bool {
+        if self.escape_next {
+            self.escape_next = false;
+        } else if b == b'\\' {
+            self.escape_next = true;
+        } else if b == b'"' {
+            self.in_string = false;
+        } else if b < 0x20 {
+            // Unescaped control characters are invalid in JSON strings.
+            return false;
+        }
+        true
+    }
+
+    fn step_structural(&mut self, b: u8) -> bool {
+        match b {
+            b'"' => self.in_string = true,
+            b'{' => self.stack.push(b'}'),
+            b'[' => self.stack.push(b']'),
+            b'}' | b']' => {
+                if self.stack.pop() != Some(b) {
+                    return false;
+                }
+                if self.stack.is_empty() {
+                    self.complete = true;
+                }
+            }
+            _ => {}
+        }
+        true
     }
 }
 
@@ -2708,6 +2728,36 @@ fn kmp_advance_byte(pattern: &[u8], mut matched: usize, byte: u8) -> usize {
     matched
 }
 
+fn step_number_int_stage(stage: NumStage, b: u8, integer_only: bool) -> Option<NumStage> {
+    match (stage, b) {
+        (NumStage::Start, b'-') => Some(NumStage::Minus),
+        (NumStage::Start | NumStage::Minus, b'0') => Some(NumStage::Zero),
+        (NumStage::Start | NumStage::Minus | NumStage::IntDigits, b'1'..=b'9') => {
+            Some(NumStage::IntDigits)
+        }
+        (NumStage::IntDigits, b'0') => Some(NumStage::IntDigits),
+        (NumStage::Zero | NumStage::IntDigits, b'.') if !integer_only => Some(NumStage::Dot),
+        (NumStage::Zero | NumStage::IntDigits, b'e' | b'E') if !integer_only => {
+            Some(NumStage::ExpSignOrDigit)
+        }
+        _ => None,
+    }
+}
+
+fn step_number_frac_or_exp_stage(stage: NumStage, b: u8) -> Option<NumStage> {
+    match (stage, b) {
+        (NumStage::Dot, b'0'..=b'9') => Some(NumStage::FracDigits),
+        (NumStage::FracDigits, b'0'..=b'9') => Some(NumStage::FracDigits),
+        (NumStage::FracDigits, b'e' | b'E') => Some(NumStage::ExpSignOrDigit),
+        (NumStage::ExpSignOrDigit, b'+' | b'-') => Some(NumStage::ExpDigitRequired),
+        (
+            NumStage::ExpSignOrDigit | NumStage::ExpDigitRequired | NumStage::ExpDigits,
+            b'0'..=b'9',
+        ) => Some(NumStage::ExpDigits),
+        _ => None,
+    }
+}
+
 fn step_number_byte(
     stage: NumStage,
     b: u8,
@@ -2716,51 +2766,11 @@ fn step_number_byte(
     exact_choices: Option<&[String]>,
 ) -> Option<NumStage> {
     let next = match stage {
-        NumStage::Start => match b {
-            b'-' => NumStage::Minus,
-            b'0' => NumStage::Zero,
-            b'1'..=b'9' => NumStage::IntDigits,
-            _ => return None,
-        },
-        NumStage::Minus => match b {
-            b'0' => NumStage::Zero,
-            b'1'..=b'9' => NumStage::IntDigits,
-            _ => return None,
-        },
-        NumStage::Zero => match b {
-            b'.' if !integer_only => NumStage::Dot,
-            b'e' | b'E' if !integer_only => NumStage::ExpSignOrDigit,
-            _ => return None,
-        },
-        NumStage::IntDigits => match b {
-            b'0'..=b'9' => NumStage::IntDigits,
-            b'.' if !integer_only => NumStage::Dot,
-            b'e' | b'E' if !integer_only => NumStage::ExpSignOrDigit,
-            _ => return None,
-        },
-        NumStage::Dot => match b {
-            b'0'..=b'9' => NumStage::FracDigits,
-            _ => return None,
-        },
-        NumStage::FracDigits => match b {
-            b'0'..=b'9' => NumStage::FracDigits,
-            b'e' | b'E' => NumStage::ExpSignOrDigit,
-            _ => return None,
-        },
-        NumStage::ExpSignOrDigit => match b {
-            b'+' | b'-' => NumStage::ExpDigitRequired,
-            b'0'..=b'9' => NumStage::ExpDigits,
-            _ => return None,
-        },
-        NumStage::ExpDigitRequired => match b {
-            b'0'..=b'9' => NumStage::ExpDigits,
-            _ => return None,
-        },
-        NumStage::ExpDigits => match b {
-            b'0'..=b'9' => NumStage::ExpDigits,
-            _ => return None,
-        },
-    };
+        NumStage::Start | NumStage::Minus | NumStage::Zero | NumStage::IntDigits => {
+            step_number_int_stage(stage, b, integer_only)
+        }
+        _ => step_number_frac_or_exp_stage(stage, b),
+    }?;
     if let Some(choices) = exact_choices {
         let mut candidate = Vec::with_capacity(buf.len() + 1);
         candidate.extend_from_slice(buf);
@@ -6156,6 +6166,87 @@ fn node_accepts_first_colon_byte(program: &SchemaProgram, idx: usize, b: u8) -> 
     }
 }
 
+fn delim_string_colon_frame(exact: Option<Vec<u8>>) -> ColonFrame {
+    ColonFrame::DelimString {
+        exact,
+        matched: 0,
+        utf8: Utf8Step::Ready,
+        raw_utf8_buf: [0; 4],
+        raw_utf8_len: 0,
+        close_pos: 1,
+        pending_buf: [0; 5],
+        pending_len: 0,
+    }
+}
+
+fn push_number_colon_frame(
+    stack: &mut Vec<ColonFrame>,
+    integer_only: bool,
+    exact_choices: Option<Vec<String>>,
+    b: u8,
+) -> ColonValStep {
+    let Some(stage) = step_number_byte(
+        NumStage::Start,
+        b,
+        integer_only,
+        &[],
+        exact_choices.as_deref(),
+    ) else {
+        return ColonValStep::Reject;
+    };
+    stack.push(ColonFrame::Number {
+        integer_only,
+        exact_choices,
+        stage,
+        buf: vec![b],
+    });
+    ColonValStep::Continue
+}
+
+fn start_any_colon_frame(stack: &mut Vec<ColonFrame>, b: u8) -> ColonValStep {
+    match b {
+        b'n' => stack.push(ColonFrame::Null { pos: 1 }),
+        b't' => stack.push(ColonFrame::Bool {
+            target_true: true,
+            pos: 1,
+        }),
+        b'f' => stack.push(ColonFrame::Bool {
+            target_true: false,
+            pos: 1,
+        }),
+        b'<' => stack.push(delim_string_colon_frame(None)),
+        b'-' | b'0'..=b'9' => return push_number_colon_frame(stack, false, None, b),
+        b'[' => stack.push(ColonFrame::Array {
+            node: None,
+            count: 0,
+            stage: ArrayStage::AfterOpen,
+        }),
+        b'{' => stack.push(ColonFrame::Object {
+            node: None,
+            seen_props: Vec::new(),
+            seen_extra_keys: BTreeSet::new(),
+            stage: ColonObjStage::AfterOpen,
+        }),
+        _ => return ColonValStep::Reject,
+    }
+    ColonValStep::Continue
+}
+
+fn start_bool_colon_frame(stack: &mut Vec<ColonFrame>, exact: Option<bool>, b: u8) -> ColonValStep {
+    match b {
+        b't' if exact != Some(false) => stack.push(ColonFrame::Bool {
+            target_true: true,
+            pos: 1,
+        }),
+        b'f' if exact != Some(true) => stack.push(ColonFrame::Bool {
+            target_true: false,
+            pos: 1,
+        }),
+        _ => return ColonValStep::Reject,
+    }
+    ColonValStep::Continue
+}
+
 fn start_colon_frame(
     program: &SchemaProgram,
     stack: &mut Vec<ColonFrame>,
@@ -6170,101 +6261,23 @@ fn start_colon_frame(
         Some(idx) => program.node(idx).clone(),
     };
     match resolved {
-        SchemaNode::Any => match b {
-            b'n' => stack.push(ColonFrame::Null { pos: 1 }),
-            b't' => stack.push(ColonFrame::Bool {
-                target_true: true,
-                pos: 1,
-            }),
-            b'f' => stack.push(ColonFrame::Bool {
-                target_true: false,
-                pos: 1,
-            }),
-            b'<' => stack.push(ColonFrame::DelimString {
-                exact: None,
-                matched: 0,
-                utf8: Utf8Step::Ready,
-                raw_utf8_buf: [0; 4],
-                raw_utf8_len: 0,
-                close_pos: 1,
-                pending_buf: [0; 5],
-                pending_len: 0,
-            }),
-            b'-' | b'0'..=b'9' => {
-                let Some(stage) = step_number_byte(NumStage::Start, b, false, &[], None) else {
-                    return ColonValStep::Reject;
-                };
-                stack.push(ColonFrame::Number {
-                    integer_only: false,
-                    exact_choices: None,
-                    stage,
-                    buf: vec![b],
-                });
-            }
-            b'[' => stack.push(ColonFrame::Array {
-                node: None,
-                count: 0,
-                stage: ArrayStage::AfterOpen,
-            }),
-            b'{' => stack.push(ColonFrame::Object {
-                node: None,
-                seen_props: Vec::new(),
-                seen_extra_keys: BTreeSet::new(),
-                stage: ColonObjStage::AfterOpen,
-            }),
-            _ => return ColonValStep::Reject,
-        },
+        SchemaNode::Any => return start_any_colon_frame(stack, b),
         SchemaNode::Null => {
             if b != b'n' {
                 return ColonValStep::Reject;
             }
             stack.push(ColonFrame::Null { pos: 1 });
         }
-        SchemaNode::Bool(exact) => match b {
-            b't' if exact != Some(false) => stack.push(ColonFrame::Bool {
-                target_true: true,
-                pos: 1,
-            }),
-            b'f' if exact != Some(true) => stack.push(ColonFrame::Bool {
-                target_true: false,
-                pos: 1,
-            }),
-            _ => return ColonValStep::Reject,
-        },
+        SchemaNode::Bool(exact) => return start_bool_colon_frame(stack, exact, b),
         SchemaNode::Number {
             integer_only,
             exact_choices,
-        } => {
-            let Some(stage) = step_number_byte(
-                NumStage::Start,
-                b,
-                integer_only,
-                &[],
-                exact_choices.as_deref(),
-            ) else {
-                return ColonValStep::Reject;
-            };
-            stack.push(ColonFrame::Number {
-                integer_only,
-                exact_choices,
-                stage,
-                buf: vec![b],
-            });
-        }
+        } => return push_number_colon_frame(stack, integer_only, exact_choices, b),
         SchemaNode::String { exact } => {
             if b != b'<' {
                 return ColonValStep::Reject;
             }
-            stack.push(ColonFrame::DelimString {
-                exact: exact.map(|s| s.into_bytes()),
-                matched: 0,
-                utf8: Utf8Step::Ready,
-                raw_utf8_buf: [0; 4],
-                raw_utf8_len: 0,
-                close_pos: 1,
-                pending_buf: [0; 5],
-                pending_len: 0,
-            });
+            stack.push(delim_string_colon_frame(exact.map(|s| s.into_bytes())));
         }
         SchemaNode::Array { .. } => {
             if b != b'[' {
