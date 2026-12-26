@@ -1569,8 +1569,7 @@ impl Sampler {
             self.first_top2_margin = Some(ranked[0].1 - ranked[1].1);
         }
         let ranked = &ranked[..vocab.min(self.params.top_k as usize)];
-        let top = f64::from(ranked[0].1);
-        let (weights, total) = ranked_weights(ranked, top, self.params.temperature);
+        let (weights, total) = ranked_weights(ranked, self.params.temperature);
         let rng = &mut self.rng;
         draw_kept(
             self.params,
@@ -1691,8 +1690,7 @@ impl Sampler {
             return Ok(ranked[0].0);
         }
         let ranked = &ranked[..ranked.len().min(self.params.top_k as usize)];
-        let top = f64::from(ranked[0].1);
-        let (weights, total) = ranked_weights(ranked, top, self.params.temperature);
+        let (weights, total) = ranked_weights(ranked, self.params.temperature);
         let rng = &mut self.rng;
         Ok(draw_kept(
             self.params,
@@ -1750,8 +1748,7 @@ impl Sampler {
         }
         if ranked.len() < 20 {
             open_draws::note(false);
-            let top = f64::from(ranked[0].1);
-            let (weights, total) = ranked_weights(ranked, top, self.params.temperature);
+            let (weights, total) = ranked_weights(ranked, self.params.temperature);
             let rng = &mut self.rng;
             return Ok(draw_kept(
                 self.params,
@@ -1994,7 +1991,6 @@ fn pick_row(
     }
     check_logits(logits)?;
     let temperature = params.temperature;
-    let top = top_logit(logits);
     let top_k = usize::try_from(params.top_k).unwrap_or(usize::MAX);
     // The open-vocabulary prefix path: with `top_k` off on a row longer than `PREFIX_ROWS`,
     // rank only the prefix first; when its weights provably vanish inside it (`closed`), the
@@ -2004,7 +2000,7 @@ fn pick_row(
     // never spends a second draw.
     if top_k == 0 && logits.len() > PREFIX_ROWS {
         let prefix = ranked_prefix(logits, PREFIX_ROWS);
-        let (weights, total, closed) = ranked_weights_prefix(&prefix, top, temperature);
+        let (weights, total, closed) = ranked_weights_prefix(&prefix, temperature);
         if closed {
             #[cfg(test)]
             sample_path::note_prefix();
@@ -2026,7 +2022,7 @@ fn pick_row(
         ranked.truncate(top_k);
         ranked
     };
-    let (weights, total) = ranked_weights(&ranked, top, temperature);
+    let (weights, total) = ranked_weights(&ranked, temperature);
     draw_kept(params, &ranked, &weights, total, draw, obs)
 }
 
@@ -2080,8 +2076,7 @@ fn pick_row_masked(
     if top_k > 0 && ranked.len() > top_k {
         ranked.truncate(top_k);
     }
-    let top = f64::from(ranked[0].1);
-    let (weights, total) = ranked_weights(&ranked, top, params.temperature);
+    let (weights, total) = ranked_weights(&ranked, params.temperature);
     draw_kept(params, &ranked, &weights, total, draw, obs)
 }
 
@@ -2540,7 +2535,8 @@ const HEAP_TOP_K: usize = 4096;
 /// temperature in use.
 const PREFIX_ROWS: usize = 1_024;
 
-/// The largest logit as the f64 shift `top` that makes the largest weight exactly 1.
+/// Independent reference for the maximum used to shift ranked weights.
+#[cfg(test)]
 fn top_logit(logits: &[f32]) -> f64 {
     let mut top = f32::NEG_INFINITY;
     for &logit in logits {
@@ -2699,8 +2695,8 @@ fn ranked_prefix(logits: &[f32], rows: usize) -> Vec<(u32, f32)> {
 /// of it), the reference's total can come out one ulp larger. Every cutoff comparison keeps the
 /// reference's direction for exactly-representable cases (`mass >= threshold` to keep,
 /// `cumulative > target` to return), so no other observable sampling behaviour changes.
-fn ranked_weights(ranked: &[(u32, f32)], top: f64, temperature: f64) -> (Vec<f64>, f64) {
-    let (weights, total, _) = ranked_weights_prefix(ranked, top, temperature);
+fn ranked_weights(ranked: &[(u32, f32)], temperature: f64) -> (Vec<f64>, f64) {
+    let (weights, total, _) = ranked_weights_prefix(ranked, temperature);
     (weights, total)
 }
 
@@ -2709,11 +2705,9 @@ fn ranked_weights(ranked: &[(u32, f32)], top: f64, temperature: f64) -> (Vec<f64
 /// longer ranked row stops at the same weight with the same total — and false when every entry
 /// of `ranked` was consumed, so a longer row may still change the total and only the full row
 /// can answer. This is the one loop `ranked_weights` runs.
-fn ranked_weights_prefix(
-    ranked: &[(u32, f32)],
-    top: f64,
-    temperature: f64,
-) -> (Vec<f64>, f64, bool) {
+fn ranked_weights_prefix(ranked: &[(u32, f32)], temperature: f64) -> (Vec<f64>, f64, bool) {
+    // Every validated row, prefix and shortlist is nonempty and ranks the maximum first.
+    let top = f64::from(ranked[0].1);
     let mut weights = Vec::with_capacity(ranked.len());
     let mut total = 0.0_f64;
     let mut stalled: Option<f64> = None;
@@ -4460,7 +4454,7 @@ mod tests {
     fn the_normalizer_adds_the_ranked_weights_left_to_right() {
         let v = -37.352_19_f32;
         for logits in [[0.0, v, v, v], [v, v, v, 0.0], [v, 0.0, v, v]] {
-            let (_, got) = ranked_weights(&ranked_row(&logits), 0.0, 1.0);
+            let (_, got) = ranked_weights(&ranked_row(&logits), 1.0);
             assert_eq!(
                 got.to_bits(),
                 1.0_f64.to_bits(),
@@ -4788,15 +4782,14 @@ mod tests {
         let logits = boundary_stall_row(1_021, 2, 248_077);
         let prefix = ranked_prefix(&logits, PREFIX_ROWS);
         assert_eq!(prefix.len(), PREFIX_ROWS, "the prefix must be full size");
-        let top = top_logit(&logits);
-        let (prefix_weights, prefix_total, closed) = ranked_weights_prefix(&prefix, top, 1.0);
+        let (prefix_weights, prefix_total, closed) = ranked_weights_prefix(&prefix, 1.0);
         assert!(closed, "a stall at 1,023 plus a break at 1,024 must close");
         assert_eq!(
             prefix_weights.len(),
             1_023,
             "weights must stop at the stall"
         );
-        let (full_weights, full_total) = ranked_weights(&ranked_row(&logits), top, 1.0);
+        let (full_weights, full_total) = ranked_weights(&ranked_row(&logits), 1.0);
         assert_eq!(
             full_weights.len(),
             1_023,
@@ -4825,15 +4818,14 @@ mod tests {
     fn a_stall_at_entry_1024_exhausts_the_prefix_and_the_fallback_answers() {
         let logits = boundary_stall_row(1_022, 1, 248_077);
         let prefix = ranked_prefix(&logits, PREFIX_ROWS);
-        let top = top_logit(&logits);
-        let (prefix_weights, prefix_total, closed) = ranked_weights_prefix(&prefix, top, 1.0);
+        let (prefix_weights, prefix_total, closed) = ranked_weights_prefix(&prefix, 1.0);
         assert!(!closed, "a stall at the last entry cannot break the loop");
         assert_eq!(
             prefix_weights.len(),
             PREFIX_ROWS,
             "every entry was consumed"
         );
-        let (full_weights, full_total) = ranked_weights(&ranked_row(&logits), top, 1.0);
+        let (full_weights, full_total) = ranked_weights(&ranked_row(&logits), 1.0);
         assert_eq!(
             full_weights.len(),
             PREFIX_ROWS,
@@ -5682,6 +5674,21 @@ mod tests {
             vec![0, 1]
         );
         assert_eq!(Sampler::greedy().sample(&[-0.0, 0.0]).unwrap(), 0);
+        // Even when both maxima lie beyond the prefix width, keep the first one's bits.
+        for first in [-0.0_f32, 0.0] {
+            let mut logits = vec![-1.0; PREFIX_ROWS];
+            logits.extend([first, -first]);
+            for ranked in [
+                ranked_row(&logits),
+                ranked_prefix(&logits, PREFIX_ROWS),
+                top_ranked(&logits, 1),
+            ] {
+                assert_eq!(
+                    f64::from(ranked[0].1).to_bits(),
+                    top_logit(&logits).to_bits()
+                );
+            }
+        }
         // NaN ranks below finite and infinite values without panicking.
         assert_eq!(
             compare_ranked(&(1, f32::NAN), &(2, 10.0)),
