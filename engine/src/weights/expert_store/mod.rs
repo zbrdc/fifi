@@ -36,8 +36,8 @@ pub(crate) struct RecordSite {
 ///   backend keeps the record's slot checked out for as long as the lease lives. Nothing
 ///   expires "on the next call". A caller that enqueues an async device upload FROM a lease
 ///   must hold that lease until its own completion event fires. No store checks that for it.
-/// - The store refuses a batch larger than [`max_batch`](Self::max_batch) with
-///   `EngError::BadRequest` before any I/O happens.
+/// - A pooled backend refuses a batch larger than its slot count with `EngError::BadRequest` before
+///   any I/O happens.
 /// - A site outside the store's index is `EngError::BadRequest`, also refused before any I/O.
 /// - On `Err`, the store returns no lease and leaves every site's bytes undefined. The store
 ///   releases everything the batch had acquired internally.
@@ -68,10 +68,6 @@ pub(crate) trait ExpertRecordStore: Send + Sync {
     fn record_bytes_at(&self, _layer: usize) -> Result<u64, EngError> {
         Ok(self.record_bytes())
     }
-
-    /// The largest batch this store accepts in one call. A bigger batch is a `BadRequest` refusal
-    /// before any I/O. Stores without a bound return `usize::MAX`.
-    fn max_batch(&self) -> usize;
 }
 
 /// An out-of-index site: the caller asked for a layer or expert the store's

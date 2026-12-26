@@ -667,10 +667,6 @@ impl ExpertRecordStore for RingRecords {
     fn record_bytes(&self) -> u64 {
         self.record_bytes
     }
-
-    fn max_batch(&self) -> usize {
-        self.slots
-    }
 }
 
 impl RingRecords {

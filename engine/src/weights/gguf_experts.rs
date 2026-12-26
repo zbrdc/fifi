@@ -633,10 +633,6 @@ impl ExpertRecordStore for GgufRecordStore {
             .record_bytes(layer)
             .map_err(|_| EngError::BadRequest(format!("layer {layer} is outside the store")))
     }
-
-    fn max_batch(&self) -> usize {
-        usize::MAX
-    }
 }
 
 /// A small GGUF writer for the tests of the index and of the readers built on it.
