@@ -28,15 +28,16 @@ use super::decoder::{ResidentDecoder, StepMode, StepResult};
 use super::moe::{self, Routing};
 use super::ops::{Ctx, cast_to, linear, short_import, to_act, values};
 use super::state::{LayerState, ResidentState};
-use super::weights::{RFeedForward, RMixer};
+use super::weights::{RFeedForward, RLayer, RMixer, ResidentWeights};
 use super::{attn, delta, stream_timing::ForwardTiming};
 use crate::family::qwen::qwen36::settings::KvDtype;
 use crate::{
     EngError,
     family::stored,
-    kernels::BinaryOp,
+    kernels::{BinaryOp, MlxKernels},
     sched::GrowthPermit,
     tensor::{Dtype, ExecutionTensor},
+    weights::StreamedCheckpoint,
 };
 
 /// Runs one token. The host checks and the growth permit run first and change nothing on error: a
@@ -75,6 +76,176 @@ fn embed_row(
     to_act(ctx, &row)
 }
 
+struct StepAcc {
+    mode: StepMode,
+    routing: Routing,
+    health: Option<ExecutionTensor>,
+    chosen: Vec<ExecutionTensor>,
+    records: Vec<ExecutionTensor>,
+    host_routes: Vec<Vec<u32>>,
+    host_probs: Vec<Vec<f32>>,
+}
+
+fn run_mixer(
+    ctx: &mut Ctx<'_>,
+    weights: &ResidentWeights,
+    layer: &RLayer,
+    old_layer: LayerState,
+    pos: u32,
+    h: &ExecutionTensor,
+) -> Result<(ExecutionTensor, LayerState), EngError> {
+    match (&layer.mixer, old_layer) {
+        (RMixer::Delta(w), LayerState::Delta { rec, ring }) => {
+            let s = delta::step(ctx, &weights.shape, w, &rec, &ring, h, &layer.input_norm)?;
+            let next = LayerState::Delta {
+                rec: s.rec,
+                ring: s.ring,
+            };
+            Ok((s.out, next))
+        }
+        (RMixer::Attn(w), LayerState::Attn(cache)) => {
+            let s = attn::step(ctx, &weights.shape, w, cache, pos, h, &layer.input_norm)?;
+            Ok((s.out, LayerState::Attn(s.cache)))
+        }
+        _ => Err(EngError::BadRequest(
+            "layer state kind does not match its weights".into(),
+        )),
+    }
+}
+
+fn run_ffn(
+    ctx: &mut Ctx<'_>,
+    ckpt: &StreamedCheckpoint,
+    weights: &ResidentWeights,
+    layer: &RLayer,
+    mid: &ExecutionTensor,
+    timing: &mut Option<ForwardTiming>,
+    acc: &mut StepAcc,
+) -> Result<ExecutionTensor, EngError> {
+    let (shape, post) = (&weights.shape, &layer.post_norm);
+    match (&layer.feed_forward, acc.routing) {
+        (RFeedForward::Dense(w), _) => moe::dense_rows(ctx, shape, w, mid, post),
+        (RFeedForward::StagedDense(s), _) => s.evaluate(ctx, ckpt, shape, mid, post),
+        (RFeedForward::Moe(w), Routing::Host) => {
+            let (out, (sel, probs)) =
+                moe::step_with_checkpoint(ctx, shape, w, mid, post, Some(ckpt), timing)?;
+            if acc.mode == StepMode::Record {
+                acc.host_routes.push(sel.iter().map(|p| p.0).collect());
+                acc.host_probs.push(probs);
+            }
+            Ok(out)
+        }
+        (RFeedForward::Moe(w), Routing::Device) => {
+            let (out, route) = moe::step_device(ctx, shape, w, mid, post)?;
+            acc.health = Some(match acc.health.take() {
+                Some(sum) => ctx.kernels.binary(BinaryOp::Add, &sum, &route.health)?,
+                None => route.health,
+            });
+            if acc.mode == StepMode::Record {
+                acc.chosen.push(route.ids.ids().share());
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn build_head(
+    ctx: &mut Ctx<'_>,
+    weights: &ResidentWeights,
+    h: &ExecutionTensor,
+    health: &Option<ExecutionTensor>,
+    head_routing: Routing,
+    mode: StepMode,
+) -> Result<Option<(ExecutionTensor, ExecutionTensor)>, EngError> {
+    if mode == StepMode::Prompt {
+        return Ok(None);
+    }
+    if mode == StepMode::Window {
+        return Err(EngError::BadRequest(
+            "a verify window needs the chunk path: a one-row step has no window".into(),
+        ));
+    }
+    let final_h = ctx
+        .kernels
+        .rms_norm(h, &weights.final_norm, weights.shape.eps)?;
+    let logits = linear(ctx, &weights.lm_head, &final_h)?;
+    let next = ctx.kernels.argmax(&logits, 1, false)?;
+    let out = match (head_routing, health) {
+        (Routing::Host, _) => next,
+        (Routing::Device, Some(sum)) => {
+            let token = ctx.kernels.u32_to_f32(&next)?;
+            ctx.kernels.concatenate(&[&token, sum], 0)?
+        }
+        (Routing::Device, None) => {
+            return Err(EngError::Backend {
+                operation: "qwen36",
+                message: "device routing produced no router health".into(),
+            });
+        }
+    };
+    Ok(Some((logits, out)))
+}
+
+fn concat_f32(
+    ctx: &mut Ctx<'_>,
+    tensors: &[ExecutionTensor],
+    cast_u32: bool,
+) -> Result<ExecutionTensor, EngError> {
+    let owned: Vec<ExecutionTensor>;
+    let parts: Vec<&ExecutionTensor> = if cast_u32 {
+        owned = tensors
+            .iter()
+            .map(|ids| ctx.kernels.u32_to_f32(ids))
+            .collect::<Result<Vec<_>, _>>()?;
+        owned.iter().collect()
+    } else {
+        tensors.iter().collect()
+    };
+    ctx.kernels.concatenate(&parts, 0)
+}
+
+fn read_step_outputs(
+    kernels: &mut MlxKernels,
+    head: &Option<(ExecutionTensor, ExecutionTensor)>,
+    rows: &Option<ExecutionTensor>,
+    route_rows: &Option<ExecutionTensor>,
+    acc: StepAcc,
+    head_routing: Routing,
+    shape: (usize, usize),
+) -> Result<StepResult, EngError> {
+    let token = head
+        .as_ref()
+        .map(|(_, o)| read_head(kernels, o, head_routing, shape.0))
+        .transpose()?;
+    let logits = match (head, acc.mode) {
+        (Some((l, _)), StepMode::Logits | StepMode::Record) => Some(values(kernels, l)?),
+        _ => None,
+    };
+    let layer_out = rows
+        .as_ref()
+        .map(|r| split_rows(values(kernels, r)?, acc.records.len()))
+        .transpose()?;
+    let routes = match route_rows {
+        Some(r) => Some(split_routes(
+            values(kernels, r)?,
+            acc.chosen.len(),
+            shape.1,
+        )?),
+        None if acc.mode == StepMode::Record => Some(acc.host_routes),
+        None => None,
+    };
+    let probs =
+        (acc.mode == StepMode::Record && acc.routing == Routing::Host).then_some(acc.host_probs);
+    Ok(StepResult {
+        window_logits: None,
+        token,
+        logits,
+        layer_out,
+        routes,
+        probs,
+    })
+}
+
 /// Builds the token graph, evaluates it once, reads back, and commits. `permit` moves into the
 /// commit. Every earlier return drops it.
 pub(super) fn run(
@@ -85,192 +256,67 @@ pub(super) fn run(
     token: u32,
     mode: StepMode,
 ) -> Result<StepResult, EngError> {
-    let ckpt = decoder.ckpt;
-    let routing = decoder.routing;
-    let weights = &decoder.weights;
-    let shape = &weights.shape;
+    let (ckpt, routing, weights) = (decoder.ckpt, decoder.routing, &decoder.weights);
     let pos = state.pos();
     let mut timing = ForwardTiming::begin(&decoder.kernels, weights, pos);
     let last = weights.layers.len().saturating_sub(1);
-    // The test-only graph probe leaves the decoder before `ctx` borrows its
-    // kernels. `None` in every run that sets no probe, so the step is what it was without this.
     #[cfg(test)]
     let mut graph_probe = decoder.graph_probe.take();
     let mut ctx = Ctx {
         kernels: &mut decoder.kernels,
         consts: &weights.consts,
-        // The `qwen36.compile` setting of the decoder: the one-token
-        // decode step is the only step that compiles its DeltaNet and MoE blocks.
         compile: decoder.compile,
     };
     let mut h = embed_row(&mut ctx, ckpt, &weights.embed, token)?;
     let mut layers = Vec::with_capacity(old.len());
-    let mut records = Vec::new();
-    // Device routing: the running sum of the row sums, and in `Record` the expert ids of each layer.
-    let mut health: Option<ExecutionTensor> = None;
-    let mut chosen: Vec<ExecutionTensor> = Vec::new();
-    // Host routing in `Record`: the expert ids of each layer.
-    let mut host_routes: Vec<Vec<u32>> = Vec::new();
-    // Host routing in `Record`: the router probability row that each selection read. The readback
-    // already exists, so recording it adds no synchronization.
-    let mut host_probs: Vec<Vec<f32>> = Vec::new();
-    // The optional layer trace: one index per non-prompt step, `None` when the trace is off or the
-    // step is a prompt row.
-    let trace_step = if mode == StepMode::Prompt {
-        None
-    } else {
-        trace::begin_step()
+    let mut acc = StepAcc {
+        mode,
+        routing,
+        health: None,
+        chosen: Vec::new(),
+        records: Vec::new(),
+        host_routes: Vec::new(),
+        host_probs: Vec::new(),
     };
+    let trace_step = (mode != StepMode::Prompt).then(trace::begin_step).flatten();
     for (index, (layer, old_layer)) in weights.layers.iter().zip(old).enumerate() {
         #[cfg(test)]
         super::layer_probe::enter(index);
-        // The folded glue: each block owns its input norm and its output residual add (the
-        // compiled closures bake them; the eager arms run the same ops in the same order), so
-        // the loop only sequences blocks and keeps the trace hook.
-        let (mixed, next) = match (&layer.mixer, old_layer) {
-            (RMixer::Delta(w), LayerState::Delta { rec, ring }) => {
-                let s = delta::step(&mut ctx, shape, w, &rec, &ring, &h, &layer.input_norm)?;
-                (
-                    s.out,
-                    LayerState::Delta {
-                        rec: s.rec,
-                        ring: s.ring,
-                    },
-                )
-            }
-            (RMixer::Attn(w), LayerState::Attn(cache)) => {
-                let s = attn::step(&mut ctx, shape, w, cache, pos, &h, &layer.input_norm)?;
-                (s.out, LayerState::Attn(s.cache))
-            }
-            _ => {
-                return Err(EngError::BadRequest(
-                    "layer state kind does not match its weights".into(),
-                ));
-            }
-        };
+        let (mid, next) = run_mixer(&mut ctx, weights, layer, old_layer, pos, &h)?;
         layers.push(next);
-        // `mixed` is the residual sum already: the mixer folded the `h + mixed` add.
-        let mid = mixed;
         #[cfg(test)]
         super::layer_probe::record(&mut ctx, index, "mixer", &mid)?;
         if let Some(trace_step) = trace_step {
             trace::hidden(&mut ctx, index, trace_step, &mid)?;
         }
         if mode == StepMode::Prompt && index == last {
-            // The last layer's MoE output feeds only the head, which `Prompt` skips.
             h = mid;
             break;
         }
-        let routed = match (&layer.feed_forward, routing) {
-            (RFeedForward::Dense(w), _) => {
-                moe::dense_rows(&mut ctx, shape, w, &mid, &layer.post_norm)?
-            }
-            (RFeedForward::StagedDense(stage), _) => {
-                stage.evaluate(&mut ctx, ckpt, shape, &mid, &layer.post_norm)?
-            }
-            (RFeedForward::Moe(w), Routing::Host) => {
-                let (out, (selection, probs)) = moe::step_with_checkpoint(
-                    &mut ctx,
-                    shape,
-                    w,
-                    &mid,
-                    &layer.post_norm,
-                    Some(ckpt),
-                    &mut timing,
-                )?;
-                if mode == StepMode::Record {
-                    host_routes.push(selection.iter().map(|pick| pick.0).collect());
-                    host_probs.push(probs);
-                }
-                out
-            }
-            (RFeedForward::Moe(w), Routing::Device) => {
-                let (out, route) = moe::step_device(&mut ctx, shape, w, &mid, &layer.post_norm)?;
-                health = Some(match health.take() {
-                    Some(sum) => ctx.kernels.binary(BinaryOp::Add, &sum, &route.health)?,
-                    None => route.health,
-                });
-                if mode == StepMode::Record {
-                    chosen.push(route.ids.ids().share());
-                }
-                out
-            }
-        };
-        // `routed` is the next residual stream already: the FFN folded the `mid + routed` add.
-        h = routed;
+        h = run_ffn(&mut ctx, ckpt, weights, layer, &mid, &mut timing, &mut acc)?;
         #[cfg(test)]
         super::layer_probe::record(&mut ctx, index, "block", &h)?;
-        // MLX promotes mixed operands, so a stray F32 operand would turn BF16 activations back to
-        // F32 without an error. The check keeps a BF16 run honest.
         check_dtype("layer output", &h, ctx.consts.act)?;
         if mode == StepMode::Record {
-            // The recorded rows read back as F32.
-            records.push(cast_to(&mut ctx, &h, Dtype::F32)?);
+            acc.records.push(cast_to(&mut ctx, &h, Dtype::F32)?);
         }
     }
-    // Dense layers have no router health, so their head reads only the token.
-    let head_routing = if weights
-        .layers
-        .iter()
-        .all(|layer| layer.feed_forward.is_dense())
-    {
+    let head_routing = if weights.layers.iter().all(|l| l.feed_forward.is_dense()) {
         Routing::Host
     } else {
         routing
     };
-    // The head. `Prompt` skips the norm, `lm_head`, and the argmax.
-    let head = match mode {
-        StepMode::Prompt => None,
-        StepMode::Window => {
-            return Err(EngError::BadRequest(
-                "a verify window needs the chunk path: a one-row step has no window".into(),
-            ));
-        }
-        StepMode::Generate | StepMode::Logits | StepMode::Record => {
-            let final_h = ctx.kernels.rms_norm(&h, &weights.final_norm, shape.eps)?;
-            let logits = linear(&mut ctx, &weights.lm_head, &final_h)?;
-            let next = ctx.kernels.argmax(&logits, 1, false)?;
-            // `Host`: the U32 token `[1]`. `Device`: the F32 pair `[token, router health]`.
-            let out = match (head_routing, &health) {
-                (Routing::Host, _) => next,
-                (Routing::Device, Some(sum)) => {
-                    let token = ctx.kernels.u32_to_f32(&next)?;
-                    ctx.kernels.concatenate(&[&token, sum], 0)?
-                }
-                (Routing::Device, None) => {
-                    return Err(EngError::Backend {
-                        operation: "qwen36",
-                        message: "device routing produced no router health".into(),
-                    });
-                }
-            };
-            Some((logits, out))
-        }
-    };
-    // `Record` with device routing: the expert ids of all layers as one F32 `[L * top_k]`.
-    let route_rows = if mode == StepMode::Record && routing == Routing::Device && !chosen.is_empty()
-    {
-        let parts = chosen
-            .iter()
-            .map(|ids| ctx.kernels.u32_to_f32(ids))
-            .collect::<Result<Vec<_>, _>>()?;
-        let refs: Vec<&ExecutionTensor> = parts.iter().collect();
-        Some(ctx.kernels.concatenate(&refs, 0)?)
-    } else {
-        None
-    };
-    let rows = if mode == StepMode::Record {
-        let parts: Vec<&ExecutionTensor> = records.iter().collect();
-        Some(ctx.kernels.concatenate(&parts, 0)?)
-    } else {
-        None
-    };
-    // The recurrent state and the convolution ring stay F32 whatever the activation dtype. The
-    // key-value cache keeps its form's dtypes: the F32 control holds F32 keys and values, and the
-    // Q8 form holds U32 codes beside scales and biases of the activation dtype. The step refuses a
-    // graph that planned otherwise.
+    let head = build_head(&mut ctx, weights, &h, &acc.health, head_routing, mode)?;
+    let route_rows =
+        if mode == StepMode::Record && routing == Routing::Device && !acc.chosen.is_empty() {
+            Some(concat_f32(&mut ctx, &acc.chosen, true)?)
+        } else {
+            None
+        };
+    let rows = (mode == StepMode::Record)
+        .then(|| concat_f32(&mut ctx, &acc.records, false))
+        .transpose()?;
     check_state_dtypes(&layers, ctx.consts.act)?;
-    // One evaluate of the new state and the head outputs.
     let mut outputs: Vec<&ExecutionTensor> = Vec::new();
     for layer in &layers {
         match layer {
@@ -290,56 +336,25 @@ pub(super) fn run(
     if let Some(route_rows) = &route_rows {
         outputs.push(route_rows);
     }
-    // The test-only probe runs with the lazy outputs before the one
-    // `evaluate` (it describes the graph, so it adds no synchronization and no counted fault).
-    // With no probe set — every build except `decode_graph_primitives` — the block is a no-op and
-    // the step is byte for byte what it is without it.
     #[cfg(test)]
     if let Some(probe) = graph_probe.as_mut() {
         probe(ctx.kernels, &outputs)?;
     }
     ctx.kernels.evaluate(&outputs)?;
-    let token_out = match &head {
-        Some((_, out)) => Some(read_head(ctx.kernels, out, head_routing, shape.vocab)?),
-        None => None,
-    };
-    let logits_out = match (&head, mode) {
-        (Some((logits, _)), StepMode::Logits | StepMode::Record) => {
-            Some(values(ctx.kernels, logits)?)
-        }
-        _ => None,
-    };
-    let layer_out = match &rows {
-        Some(rows) => Some(split_rows(values(ctx.kernels, rows)?, records.len())?),
-        None => None,
-    };
-    let routes_out = match &route_rows {
-        Some(rows) => Some(split_routes(
-            values(ctx.kernels, rows)?,
-            chosen.len(),
-            shape.moe.experts,
-        )?),
-        None if mode == StepMode::Record => Some(host_routes),
-        None => None,
-    };
-    // `Record` with host routing keeps the probability row of every layer: the near-tie rule of the
-    // route-parity gate reads its gaps from it.
-    let probs_out = match (mode, routing) {
-        (StepMode::Record, Routing::Host) => Some(host_probs),
-        _ => None,
-    };
+    let result = read_step_outputs(
+        ctx.kernels,
+        &head,
+        &rows,
+        &route_rows,
+        acc,
+        head_routing,
+        (weights.shape.vocab, weights.shape.moe.experts),
+    )?;
     state.commit(layers, permit)?;
     if let Some(timing) = timing {
         timing.finish(ctx.kernels, 1, mode);
     }
-    Ok(StepResult {
-        window_logits: None,
-        token: token_out,
-        logits: logits_out,
-        layer_out,
-        routes: routes_out,
-        probs: probs_out,
-    })
+    Ok(result)
 }
 
 /// Shared state guards for the solo and batched decode paths.
