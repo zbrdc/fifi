@@ -252,6 +252,16 @@ impl KvStoredRepr {
 
 /// Environment variable controlling Walsh-Hadamard KV rotation (`KvTransformMeta`).
 /// Single authoritative definition shared across `step::attend` and CUDA relative attention.
+#[cfg_attr(
+    not(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(
+        dead_code,
+        reason = "used by step::attend (CUDA and Apple Silicon Metal) and CUDA attention modules"
+    )
+)]
 pub(crate) const KV_HADAMARD_VAR: &str = "FIFI_KV_HADAMARD";
 
 /// Authoritative snapshot-compatibility metadata for a transformed or carrier-encoded KV plane:
