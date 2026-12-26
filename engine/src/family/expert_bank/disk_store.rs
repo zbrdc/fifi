@@ -1522,24 +1522,21 @@ fn owned_dir(path: &Path, owner_uid: u32) -> Result<(), DiskMiss> {
 
 /// Full-identity validation of an installed object: streams its bytes through a
 /// fixed 64 KiB stack buffer (zero heap allocation regardless of object size)
-/// and checks exact length, SHA-256, and CRC32C in one pass.
-fn verify_object_bytes(
-    path: &Path,
+/// Minimum object size that overlaps `read` + CRC32C against a `FastSha256` worker.
+const VERIFY_PARALLEL_MIN_BYTES: u64 = 1 << 20;
+/// Stack buffer size for small objects and fallback serial verification.
+const VERIFY_SERIAL_CHUNK_BYTES: usize = 64 * 1024;
+/// L2-resident ping-pong buffer size for parallel object verification.
+const VERIFY_PARALLEL_CHUNK_BYTES: usize = 256 << 10;
+
+fn verify_object_bytes_serial(
+    file: &std::fs::File,
     id: &H64,
     file_bytes: u64,
     crc: H8,
-    owner_uid: u32,
 ) -> Result<(), DiskMiss> {
-    let (file, meta) = open_owned(path, owner_uid)?;
-    if meta.len() != file_bytes {
-        return Err(corrupt(format!(
-            "installed object {} is {} bytes on disk, the manifest says {file_bytes}",
-            id,
-            meta.len()
-        )));
-    }
-    let mut reader = (&file).take(file_bytes.saturating_add(1));
-    let mut buf = [0u8; 64 * 1024];
+    let mut reader = file.take(file_bytes.saturating_add(1));
+    let mut buf = [0u8; VERIFY_SERIAL_CHUNK_BYTES];
     let mut hasher = crate::digest::FastSha256::new();
     let mut crc_state = 0xffff_ffff;
     let mut seen: u64 = 0;
@@ -1571,6 +1568,102 @@ fn verify_object_bytes(
         )));
     }
     Ok(())
+}
+
+fn verify_object_bytes_parallel(
+    file: &std::fs::File,
+    id: &H64,
+    file_bytes: u64,
+    crc: H8,
+) -> Result<(), DiskMiss> {
+    let (Ok(mut buf), Ok(spare)) = (
+        crate::alloc_zeroed_bytes("disk_store verify buffer A", VERIFY_PARALLEL_CHUNK_BYTES),
+        crate::alloc_zeroed_bytes("disk_store verify buffer B", VERIFY_PARALLEL_CHUNK_BYTES),
+    ) else {
+        return verify_object_bytes_serial(file, id, file_bytes, crc);
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize)>(1);
+    let (ret_tx, ret_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    let _ = ret_tx.send(spare);
+    let worker = match std::thread::Builder::new()
+        .name("disk-verify-sha".into())
+        .spawn(move || {
+            let mut hasher = crate::digest::FastSha256::new();
+            while let Ok((chunk, n)) = rx.recv() {
+                hasher.update(&chunk[..n]);
+                if ret_tx.send(chunk).is_err() {
+                    break;
+                }
+            }
+            hasher.finalize()
+        }) {
+        Ok(handle) => handle,
+        Err(_) => return verify_object_bytes_serial(file, id, file_bytes, crc),
+    };
+    let mut reader = file.take(file_bytes.saturating_add(1));
+    let mut crc_state = 0xffff_ffff;
+    let mut seen: u64 = 0;
+    let loop_res: Result<(), DiskMiss> = loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => break Err(DiskMiss::Refused(format!("object read: {e}"))),
+        };
+        seen = seen.saturating_add(n as u64);
+        if seen > file_bytes {
+            break Err(corrupt(format!(
+                "installed object {} fails its length, hash or CRC",
+                id
+            )));
+        }
+        crc_state = crc32c_resume(crc_state, &buf[..n]);
+        if tx.send((buf, n)).is_err() {
+            break Err(DiskMiss::Refused("sha256 verify worker closed".into()));
+        }
+        buf = match ret_rx.recv() {
+            Ok(next) => next,
+            Err(_) => break Err(DiskMiss::Refused("sha256 verify worker closed".into())),
+        };
+    };
+    drop(tx);
+    let join_res = worker.join();
+    loop_res?;
+    let digest = join_res.map_err(|_| DiskMiss::Refused("sha256 verify worker panicked".into()))?;
+    if seen != file_bytes
+        || digest != id.0
+        || H8::from_digest((crc32c_resume(crc_state, &[]) ^ 0xffff_ffff).to_be_bytes()) != crc
+    {
+        return Err(corrupt(format!(
+            "installed object {} fails its length, hash or CRC",
+            id
+        )));
+    }
+    Ok(())
+}
+
+/// Checks exact length, SHA-256, and CRC32C of an installed object file in one pass.
+/// Objects at or above 1 MiB overlap `read` and CRC32C with a SHA-256 worker thread.
+fn verify_object_bytes(
+    path: &Path,
+    id: &H64,
+    file_bytes: u64,
+    crc: H8,
+    owner_uid: u32,
+) -> Result<(), DiskMiss> {
+    let (file, meta) = open_owned(path, owner_uid)?;
+    if meta.len() != file_bytes {
+        return Err(corrupt(format!(
+            "installed object {} is {} bytes on disk, the manifest says {file_bytes}",
+            id,
+            meta.len()
+        )));
+    }
+    if file_bytes >= VERIFY_PARALLEL_MIN_BYTES {
+        verify_object_bytes_parallel(&file, id, file_bytes, crc)
+    } else {
+        verify_object_bytes_serial(&file, id, file_bytes, crc)
+    }
 }
 
 /// Stages the exact wanted bytes of one dependency into a ring slot via
@@ -4073,12 +4166,10 @@ mod tests {
         assert_eq!(dep.crc32c, H8::from_digest(crc32c(&all).to_be_bytes()));
     }
 
-    #[test]
-    fn verify_object_bytes_streams_exact_short_long_and_corrupt() {
+    fn assert_verify_object_cases(len: usize, flip_idx: usize) {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("obj");
-        let len = 64 * 1024 * 2 + 1234;
         let mut data: Vec<u8> = (0..len).map(|i| ((i * 53 + 11) & 0xff) as u8).collect();
         std::fs::write(&path, &data).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -4087,14 +4178,14 @@ mod tests {
         let uid = std::fs::metadata(&path).unwrap().uid();
         verify_object_bytes(&path, &id, len as u64, crc, uid).unwrap();
 
-        data[64 * 1024 * 2 + 7] ^= 0x01;
+        data[flip_idx] ^= 0x01;
         std::fs::write(&path, &data).unwrap();
         assert!(matches!(
             verify_object_bytes(&path, &id, len as u64, crc, uid),
             Err(DiskMiss::Corrupt(_))
         ));
 
-        data[64 * 1024 * 2 + 7] ^= 0x01;
+        data[flip_idx] ^= 0x01;
         std::fs::write(&path, &data[..len - 1]).unwrap();
         assert!(matches!(
             verify_object_bytes(&path, &id, len as u64, crc, uid),
@@ -4107,6 +4198,16 @@ mod tests {
             verify_object_bytes(&path, &id, len as u64, crc, uid),
             Err(DiskMiss::Corrupt(_))
         ));
+    }
+
+    #[test]
+    fn verify_object_bytes_streams_exact_short_long_and_corrupt() {
+        assert_verify_object_cases(64 * 1024 * 2 + 1234, 64 * 1024 * 2 + 7);
+    }
+
+    #[test]
+    fn verify_object_bytes_parallel_streams_exact_short_long_and_corrupt() {
+        assert_verify_object_cases(1024 * 1024 + 256 * 1024 + 1234, 1024 * 1024 + 7);
     }
 
     #[test]
