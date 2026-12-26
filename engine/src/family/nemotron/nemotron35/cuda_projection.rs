@@ -819,6 +819,60 @@ impl CudaProjector {
         )
     }
 
+    /// Projects one head row on the device and draws one token via the shared shortlist
+    /// (`176–240 B/tok` D2H), covering resident F32, BF16, and F8 weights. Returns `Ok(None)`
+    /// for small uncached pinned F32 heads without launching a projection so the caller can
+    /// fall back to full logits.
+    pub(crate) fn head_shortlist_sample(
+        &mut self,
+        weight: &Tensor,
+        input: &[f32],
+        sampler: &mut crate::family::sampler::Sampler,
+        sampler_vocab: usize,
+        bitmask: Option<&crate::tokenizer::lazy_grammar::LogitBitmask>,
+    ) -> Result<Option<u32>, EngError> {
+        let _timer = CallTimer::start(&self.clock);
+        if let Some(name) = self.f8_name_for(weight) {
+            let entry = self
+                .resident_f8
+                .get(name)
+                .ok_or_else(|| invalid("dense weight not resident"))?;
+            let picked = if entry.is_bf16 {
+                self.context.bf16_matvec_shortlist_sample(
+                    &entry.codes,
+                    entry.shape,
+                    input,
+                    sampler,
+                    sampler_vocab,
+                    bitmask,
+                )?
+            } else {
+                self.context.f8_matvec_shortlist_sample(
+                    &entry.codes,
+                    entry.scale,
+                    entry.shape,
+                    input,
+                    sampler,
+                    sampler_vocab,
+                    bitmask,
+                )?
+            };
+            return Ok(Some(picked));
+        }
+        let (shape, bytes) = checked_matrix(weight, input)?;
+        let _host_span = HostSpan::new("head_shortlist_projection");
+        self.project_f32(
+            weight,
+            bytes,
+            shape,
+            |_ctx, _bytes, _shape| Ok(None),
+            |ctx, buf, shape| {
+                ctx.linear_shortlist_sample_f32(buf, shape, input, sampler, sampler_vocab, bitmask)
+                    .map(Some)
+            },
+        )
+    }
+
     fn project_f32<R>(
         &mut self,
         weight: &Tensor,
@@ -1651,5 +1705,85 @@ mod tests {
         let got_f8 =
             compact_row_from_score(pinned.head_row_score(&f8_weight, &input, 0, 3).unwrap());
         assert_compact_row_close(&got_f8, &want_f8);
+    }
+
+    #[test]
+    fn cuda_head_shortlist_sample_covers_f32_bf16_and_f8_resident_paths() {
+        use crate::family::sampler::{Sampler, SamplingParams};
+
+        if !crate::kernels::cuda::device_present(
+            "cuda_head_shortlist_sample_covers_f32_bf16_and_f8_resident_paths",
+        ) {
+            return;
+        }
+        let f32_weight = tensor(&[3, 2], &[1.0, -0.5, 2.0, 0.25, -1.5, 3.0]);
+        let input = [2.0f32, -1.0];
+        let params = SamplingParams::new(0.8, 1.0, 2).unwrap();
+
+        // 1. budget=0 small F32 falls back cleanly (Ok(None)) without mutating sampler.
+        let mut pinned = admitted_projector([3, 2]);
+        let mut s_pin = Sampler::new(params, 7);
+        let rng0 = s_pin.rng_state();
+        assert_eq!(
+            pinned
+                .head_shortlist_sample(&f32_weight, &input, &mut s_pin, 3, None)
+                .unwrap(),
+            None
+        );
+        assert_eq!(s_pin.rng_state(), rng0);
+
+        // 2. BF16 resident shortlist matches host sampler.
+        let bf16_vals = [1.0f32, -2.0, 0.5, 4.0, 0.25, -0.5];
+        let bf16_codes: Vec<u8> = bf16_vals
+            .iter()
+            .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+            .collect();
+        let bf16_ptr = f32_weight.host_bytes().unwrap().as_ptr() as usize;
+        pinned
+            .ensure_f8_resident("lm_head_bf16_sl", &bf16_codes, 1.0, [3, 2], true)
+            .unwrap();
+        pinned.link_f8_pointer(bf16_ptr, "lm_head_bf16_sl");
+        let bf16_logits = pinned.f8_linear("lm_head_bf16_sl", &input).unwrap();
+        let mut host_b = Sampler::new(params, 11);
+        let mut dev_b = Sampler::new(params, 11);
+        assert_eq!(
+            pinned
+                .head_shortlist_sample(&f32_weight, &input, &mut dev_b, 3, None)
+                .unwrap(),
+            Some(host_b.sample(&bf16_logits).unwrap())
+        );
+        assert_eq!(dev_b.rng_state(), host_b.rng_state());
+
+        // 3. F8_E4M3 resident shortlist matches host sampler.
+        let f8_weight = tensor(&[3, 2], &[0.0; 6]);
+        let f8_codes = [0x38u8, 0x40, 0xb8, 0x30, 0x3c, 0xbc];
+        let f8_ptr = f8_weight.host_bytes().unwrap().as_ptr() as usize;
+        pinned
+            .ensure_f8_resident("lm_head_f8_sl", &f8_codes, 2.0, [3, 2], false)
+            .unwrap();
+        pinned.link_f8_pointer(f8_ptr, "lm_head_f8_sl");
+        let f8_logits = pinned.f8_linear("lm_head_f8_sl", &input).unwrap();
+        let mut host_f8 = Sampler::new(params, 13);
+        let mut dev_f8 = Sampler::new(params, 13);
+        assert_eq!(
+            pinned
+                .head_shortlist_sample(&f8_weight, &input, &mut dev_f8, 3, None)
+                .unwrap(),
+            Some(host_f8.sample(&f8_logits).unwrap())
+        );
+        assert_eq!(dev_f8.rng_state(), host_f8.rng_state());
+
+        // 4. Cached resident F32 shortlist matches host sampler.
+        let mut cached = cached_projector([3, 2], 4096);
+        let full = cached.linear(&f32_weight, &input).unwrap();
+        let mut host_f32 = Sampler::new(params, 17);
+        let mut dev_f32 = Sampler::new(params, 17);
+        assert_eq!(
+            cached
+                .head_shortlist_sample(&f32_weight, &input, &mut dev_f32, 3, None)
+                .unwrap(),
+            Some(host_f32.sample(&full).unwrap())
+        );
+        assert_eq!(dev_f32.rng_state(), host_f32.rng_state());
     }
 }

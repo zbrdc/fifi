@@ -235,6 +235,8 @@ pub(crate) struct CudaContext {
     argmax_scratch: RefCell<Option<DeviceBuffer>>,
     // Lazy stream and 60-byte compact score buffer for workspace projections, allocated on first use.
     row_score_lane: RefCell<Option<(DeviceStream, DeviceBuffer)>>,
+    // Lazy shortlist scratch and optional packed grammar-bitmask buffer sharing `row_score_lane`'s stream.
+    row_shortlist_scratch: RefCell<Option<(DeviceBuffer, Option<DeviceBuffer>)>>,
     /// Read-only IQ lookup table buffer uploaded once on first use of an in-house IQ1_S/IQ2_*
     /// routed-expert kernel.
     iq_expert_tables: RefCell<Option<DeviceBuffer>>,
@@ -502,6 +504,7 @@ impl CudaContext {
             device_record: OnceCell::new(),
             argmax_scratch: RefCell::new(None),
             row_score_lane: RefCell::new(None),
+            row_shortlist_scratch: RefCell::new(None),
             iq_expert_tables: RefCell::new(None),
             aux_lane: OnceCell::new(),
             pinned_stage: RefCell::new(None),
@@ -1519,6 +1522,117 @@ impl CudaContext {
         )
     }
 
+    fn ensure_row_score_lane(&self) -> Result<(), EngError> {
+        let mut lane = self
+            .row_score_lane
+            .try_borrow_mut()
+            .map_err(|_| workspace_in_use())?;
+        if lane.is_none() {
+            let stream = self.stream()?;
+            let out = DeviceBuffer::allocate(&self.lease, 60)?;
+            *lane = Some((stream, out));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_workspace_projection(
+        &self,
+        stream: &DeviceStream,
+        weight: &DeviceBuffer,
+        need: native::Activations,
+        x: &[f32],
+        row_bytes: usize,
+        op_label: &str,
+        launch: impl FnOnce(
+            &native::RawDevice,
+            native::Work<'_>,
+            &native::resident::RawStream,
+        ) -> Result<(), native::DeviceFailure>,
+    ) -> Result<(workspace::Placement, u64, std::time::Instant), EngError> {
+        let upload_started = std::time::Instant::now();
+        let mut workspace = self
+            .workspace
+            .try_borrow_mut()
+            .map_err(|_| workspace_in_use())?;
+        self.reserve_workspace(&mut workspace, need)?;
+        self.ensure_usable()?;
+        let place = workspace.placement;
+        let _ = workspace.buffer.range(place.y.offset, row_bytes)?;
+        let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        workspace
+            .buffer
+            .write_at_enqueue(stream, place.x.offset, &x_bytes)?;
+        let upload_ns = upload_started.elapsed().as_nanos() as u64;
+        let launch_started = std::time::Instant::now();
+        let _dispatch = self.enter()?;
+        let raw_weight = self.owned(weight)?;
+        let raw_work = self.owned(&workspace.buffer)?;
+        let raw_stream = stream.raw()?;
+        launch(raw_weight, workspace.work(raw_work), raw_stream).map_err(|failure| {
+            if failure.status == native::STATUS_INVALID_ARGUMENT {
+                EngError::BadRequest(format!("{op_label}: invalid projection arguments"))
+            } else {
+                device_error(failure)
+            }
+        })?;
+        stream.note_enqueue();
+        Ok((place, upload_ns, launch_started))
+    }
+
+    fn checked_f32_head(
+        &self,
+        weight: &DeviceBuffer,
+        shape: [usize; 2],
+        op_label: &str,
+    ) -> Result<native::Activations, EngError> {
+        let raw = self.owned(weight)?;
+        let (weight_bytes, need) = native::f32_projection_bytes(shape).ok_or_else(|| {
+            EngError::BadRequest(format!("{op_label}: projection needs positive dimensions"))
+        })?;
+        if raw.bytes() < weight_bytes {
+            return Err(EngError::BadRequest(format!(
+                "{op_label}: insufficient weight bytes"
+            )));
+        }
+        Ok(need)
+    }
+
+    fn checked_bf16_head(
+        &self,
+        codes: &DeviceBuffer,
+        shape: [usize; 2],
+        op_label: &str,
+    ) -> Result<native::Activations, EngError> {
+        let raw = self.owned(codes)?;
+        let (codes_bytes, need) = native::bf16_matvec_bytes(shape)
+            .ok_or_else(|| EngError::BadRequest(format!("{op_label}: invalid matrix shape")))?;
+        if raw.bytes() != codes_bytes {
+            return Err(EngError::BadRequest(format!(
+                "{op_label}: code byte count does not match shape"
+            )));
+        }
+        Ok(need)
+    }
+
+    fn checked_f8_head(
+        &self,
+        codes: &DeviceBuffer,
+        weight_scale: f32,
+        shape: [usize; 2],
+        op_label: &str,
+    ) -> Result<native::Activations, EngError> {
+        let raw = self.owned(codes)?;
+        let (codes_bytes, need) = native::f8_matvec_bytes(shape)
+            .ok_or_else(|| EngError::BadRequest(format!("{op_label}: invalid matrix shape")))?;
+        if raw.bytes() != codes_bytes || !weight_scale.is_finite() || weight_scale <= 0.0 {
+            return Err(EngError::BadRequest(format!(
+                "{op_label}: code bytes or scale mismatch"
+            )));
+        }
+        Ok(need)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn workspace_row_score(
         &self,
@@ -1559,18 +1673,8 @@ impl CudaContext {
         let row_bytes = sampler_vocab
             .checked_mul(4)
             .ok_or_else(|| EngError::BadRequest("score: vocabulary overflows bytes".to_owned()))?;
-        let upload_started = std::time::Instant::now();
-        {
-            let mut lane = self
-                .row_score_lane
-                .try_borrow_mut()
-                .map_err(|_| workspace_in_use())?;
-            if lane.is_none() {
-                let stream = self.stream()?;
-                let out = DeviceBuffer::allocate(&self.lease, 60)?;
-                *lane = Some((stream, out));
-            }
-        }
+        let lane_started = std::time::Instant::now();
+        self.ensure_row_score_lane()?;
         let lane = self
             .row_score_lane
             .try_borrow()
@@ -1578,37 +1682,22 @@ impl CudaContext {
         let (stream, out) = lane.as_ref().expect("row_score_lane just ensured");
         let _ = out.range(0, 60)?;
         self.check_launch_stream(stream)?;
-        let mut workspace = self
-            .workspace
-            .try_borrow_mut()
-            .map_err(|_| workspace_in_use())?;
-        self.reserve_workspace(&mut workspace, need)?;
-        self.ensure_usable()?;
-        let place = workspace.placement;
-        let _ = workspace.buffer.range(place.y.offset, row_bytes)?;
-        let x_bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
-        workspace
-            .buffer
-            .write_at_enqueue(stream, place.x.offset, &x_bytes)?;
-        let upload_ns = upload_started.elapsed().as_nanos() as u64;
+        let lane_ns = lane_started.elapsed().as_nanos() as u64;
 
-        let launch_started = std::time::Instant::now();
-        {
-            let _dispatch = self.enter()?;
-            let raw_weight = self.owned(weight)?;
-            let raw_work = self.owned(&workspace.buffer)?;
-            let raw_stream = stream.raw()?;
-            launch(raw_weight, workspace.work(raw_work), raw_stream).map_err(|failure| {
-                if failure.status == native::STATUS_INVALID_ARGUMENT {
-                    EngError::BadRequest(
-                        "cuda compact head: invalid projection arguments".to_owned(),
-                    )
-                } else {
-                    device_error(failure)
-                }
-            })?;
-            stream.note_enqueue();
-        }
+        let (place, proj_upload_ns, launch_started) = self.launch_workspace_projection(
+            stream,
+            weight,
+            need,
+            x,
+            row_bytes,
+            "cuda compact head",
+            launch,
+        )?;
+        let upload_ns = lane_ns.saturating_add(proj_upload_ns);
+        let workspace = self
+            .workspace
+            .try_borrow()
+            .map_err(|_| workspace_in_use())?;
         if let Err(err) = (|| -> Result<(), EngError> {
             self.row_score_launch(
                 stream,
@@ -1632,6 +1721,168 @@ impl CudaContext {
         )
     }
 
+    /// Projects one row into the workspace and draws one token via device shortlist.
+    /// Reads back `176–240 B/tok`, or uses a bitmask-fused masked shortlist for `Some(bitmask)`.
+    ///
+    /// Checks sampler and bitmask preconditions before allocating scratch or launching.
+    /// With `check_xf`, checks `xf` finiteness before readback so non-finite BF16/F8 weights
+    /// never read stale `y` or mutate `sampler`.
+    #[allow(clippy::too_many_arguments)]
+    fn workspace_shortlist_sample(
+        &self,
+        weight: &DeviceBuffer,
+        shape: [usize; 2],
+        need: native::Activations,
+        x: &[f32],
+        sampler: &mut crate::family::sampler::Sampler,
+        sampler_vocab: usize,
+        bitmask: Option<&crate::tokenizer::lazy_grammar::LogitBitmask>,
+        check_xf: bool,
+        launch: impl FnOnce(
+            &native::RawDevice,
+            native::Work<'_>,
+            &native::resident::RawStream,
+        ) -> Result<(), native::DeviceFailure>,
+    ) -> Result<u32, EngError> {
+        use crate::family::step::tail;
+        use crate::kernels::cuda::resident::{logit_mask, shortlist};
+
+        self.ensure_usable()?;
+        graph::ensure_closed("a shortlist row sample")?;
+        if !(1..=4_194_304).contains(&sampler_vocab) || sampler_vocab > shape[0] {
+            return Err(EngError::BadRequest(format!(
+                "cuda shortlist head: sampler_vocab {sampler_vocab} invalid for {} rows",
+                shape[0]
+            )));
+        }
+        if x.len() != shape[1] || !x.iter().all(|v| v.is_finite()) {
+            return Err(EngError::BadRequest(
+                "cuda shortlist head: expected finite input row matching columns".to_owned(),
+            ));
+        }
+        let needed_mask_bytes = match bitmask {
+            None => {
+                if sampler.is_grammar_mask_active()
+                    || !sampler.can_take_device_shortlist(shortlist::K as u32)
+                {
+                    return Err(EngError::BadRequest(
+                        "cuda shortlist head: sampler is ineligible for unmasked device shortlist"
+                            .to_owned(),
+                    ));
+                }
+                None
+            }
+            Some(mask) => {
+                if !sampler.can_shortlist_sample_masked(false) {
+                    return Err(EngError::BadRequest(
+                        "cuda shortlist head: sampler is ineligible for masked device shortlist"
+                            .to_owned(),
+                    ));
+                }
+                let geom = logit_mask::plan_geometry(1, sampler_vocab)?;
+                if mask.vocab < sampler_vocab || mask.as_words().len() < geom.mask_words {
+                    return Err(EngError::BadRequest(format!(
+                        "logit bitmask covers {} tokens ({} words), but vocab {sampler_vocab} needs {} words",
+                        mask.vocab,
+                        mask.as_words().len(),
+                        geom.mask_words
+                    )));
+                }
+                Some(geom.mask_bytes)
+            }
+        };
+        let row_bytes = sampler_vocab.checked_mul(4).ok_or_else(|| {
+            EngError::BadRequest("shortlist: vocabulary overflows bytes".to_owned())
+        })?;
+        self.ensure_row_score_lane()?;
+        {
+            let mut slot = self
+                .row_shortlist_scratch
+                .try_borrow_mut()
+                .map_err(|_| workspace_in_use())?;
+            if slot.is_none() {
+                let scratch = DeviceBuffer::allocate(&self.lease, shortlist::MASS_SCRATCH_BYTES)?;
+                *slot = Some((scratch, None));
+            }
+            if let Some(mask_bytes) = needed_mask_bytes {
+                let (_, mask_slot) = slot.as_mut().expect("row_shortlist_scratch just ensured");
+                if mask_slot
+                    .as_ref()
+                    .is_none_or(|buf| buf.bytes() < mask_bytes)
+                {
+                    *mask_slot = Some(DeviceBuffer::allocate(&self.lease, mask_bytes)?);
+                }
+            }
+        }
+        let lane = self
+            .row_score_lane
+            .try_borrow()
+            .map_err(|_| workspace_in_use())?;
+        let (stream, _) = lane.as_ref().expect("row_score_lane just ensured");
+        self.check_launch_stream(stream)?;
+        let (place, _, _) = self.launch_workspace_projection(
+            stream,
+            weight,
+            need,
+            x,
+            row_bytes,
+            "cuda shortlist head",
+            launch,
+        )?;
+        let workspace = self
+            .workspace
+            .try_borrow()
+            .map_err(|_| workspace_in_use())?;
+        // BF16/F8 kernels skip writing y[row] on non-finite weights, so verify xf before sampling
+        // to avoid reading stale workspace logits or mutating sampler state.
+        if check_xf {
+            stream.synchronize()?;
+            let mut flag = [0u8; 4];
+            self.download_range(workspace.buffer.range(place.xf.offset, 4)?, &mut flag)?;
+            if u32::from_ne_bytes(flag) != 0 {
+                return Err(EngError::BadRequest(
+                    "cuda shortlist head: weight matrix contains non-finite values".to_owned(),
+                ));
+            }
+        }
+        let scratch_ref = self
+            .row_shortlist_scratch
+            .try_borrow()
+            .map_err(|_| workspace_in_use())?;
+        let (scratch, mask_slot) = scratch_ref
+            .as_ref()
+            .expect("row_shortlist_scratch just ensured");
+        let logits_range = workspace.buffer.range(place.y.offset, row_bytes)?;
+        let scratch_range = scratch.range(0, scratch.bytes())?;
+        let picked = match bitmask {
+            Some(mask) => {
+                let mask_buf = mask_slot.as_ref().expect("mask buffer just ensured");
+                tail::sample_shortlist_masked_range(
+                    self,
+                    stream,
+                    logits_range,
+                    scratch_range,
+                    mask_buf.range(0, mask_buf.bytes())?,
+                    mask,
+                    sampler,
+                    sampler_vocab,
+                )
+            }
+            None => tail::sample_shortlist_range(
+                self,
+                stream,
+                logits_range,
+                scratch_range,
+                sampler,
+                sampler_vocab,
+            ),
+        };
+        if picked.is_err() {
+            let _ = stream.synchronize();
+        }
+        picked
+    }
+
     /// Projects one finite F32 row on the device and returns the 60-byte compact row score.
     pub(crate) fn linear_row_score_f32(
         &self,
@@ -1641,17 +1892,7 @@ impl CudaContext {
         selected: u32,
         sampler_vocab: usize,
     ) -> Result<super::resident::top_logits::RowScore, EngError> {
-        let raw = self.owned(weight)?;
-        let (weight_bytes, need) = native::f32_projection_bytes(shape).ok_or_else(|| {
-            EngError::BadRequest(
-                "cuda compact head: projection needs positive dimensions".to_owned(),
-            )
-        })?;
-        if raw.bytes() < weight_bytes {
-            return Err(EngError::BadRequest(
-                "cuda compact head: insufficient weight bytes".to_owned(),
-            ));
-        }
+        let need = self.checked_f32_head(weight, shape, "cuda compact head")?;
         self.workspace_row_score(
             weight,
             shape,
@@ -1673,15 +1914,7 @@ impl CudaContext {
         selected: u32,
         sampler_vocab: usize,
     ) -> Result<super::resident::top_logits::RowScore, EngError> {
-        let raw = self.owned(codes)?;
-        let (codes_bytes, need) = native::bf16_matvec_bytes(shape).ok_or_else(|| {
-            EngError::BadRequest("cuda bf16 compact head: invalid matrix shape".to_owned())
-        })?;
-        if raw.bytes() != codes_bytes {
-            return Err(EngError::BadRequest(
-                "cuda bf16 compact head: code byte count does not match shape".to_owned(),
-            ));
-        }
+        let need = self.checked_bf16_head(codes, shape, "cuda bf16 compact head")?;
         self.workspace_row_score(
             codes,
             shape,
@@ -1704,15 +1937,7 @@ impl CudaContext {
         selected: u32,
         sampler_vocab: usize,
     ) -> Result<super::resident::top_logits::RowScore, EngError> {
-        let raw = self.owned(codes)?;
-        let (codes_bytes, need) = native::f8_matvec_bytes(shape).ok_or_else(|| {
-            EngError::BadRequest("cuda f8 compact head: invalid matrix shape".to_owned())
-        })?;
-        if raw.bytes() != codes_bytes || !weight_scale.is_finite() || weight_scale <= 0.0 {
-            return Err(EngError::BadRequest(
-                "cuda f8 compact head: code bytes or scale mismatch".to_owned(),
-            ));
-        }
+        let need = self.checked_f8_head(codes, weight_scale, shape, "cuda f8 compact head")?;
         self.workspace_row_score(
             codes,
             shape,
@@ -1720,6 +1945,80 @@ impl CudaContext {
             x,
             selected,
             sampler_vocab,
+            true,
+            |w, work, s| native::f8_gemv_launch(w, weight_scale, shape, work, s),
+        )
+    }
+
+    /// Projects one finite F32 row on the device and draws one token via device shortlist.
+    pub(crate) fn linear_shortlist_sample_f32(
+        &self,
+        weight: &DeviceBuffer,
+        shape: [usize; 2],
+        x: &[f32],
+        sampler: &mut crate::family::sampler::Sampler,
+        sampler_vocab: usize,
+        bitmask: Option<&crate::tokenizer::lazy_grammar::LogitBitmask>,
+    ) -> Result<u32, EngError> {
+        let need = self.checked_f32_head(weight, shape, "cuda shortlist head")?;
+        self.workspace_shortlist_sample(
+            weight,
+            shape,
+            need,
+            x,
+            sampler,
+            sampler_vocab,
+            bitmask,
+            false,
+            |w, work, s| native::linear_f32_launch(w, shape, work, s),
+        )
+    }
+
+    /// Projects one BF16 resident row on the device and draws one token via device shortlist.
+    pub(crate) fn bf16_matvec_shortlist_sample(
+        &self,
+        codes: &DeviceBuffer,
+        shape: [usize; 2],
+        x: &[f32],
+        sampler: &mut crate::family::sampler::Sampler,
+        sampler_vocab: usize,
+        bitmask: Option<&crate::tokenizer::lazy_grammar::LogitBitmask>,
+    ) -> Result<u32, EngError> {
+        let need = self.checked_bf16_head(codes, shape, "cuda bf16 shortlist head")?;
+        self.workspace_shortlist_sample(
+            codes,
+            shape,
+            need,
+            x,
+            sampler,
+            sampler_vocab,
+            bitmask,
+            true,
+            |w, work, s| native::bf16_gemv_launch(w, shape, work, s),
+        )
+    }
+
+    /// Projects one F8_E4M3 resident row on the device and draws one token via device shortlist.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn f8_matvec_shortlist_sample(
+        &self,
+        codes: &DeviceBuffer,
+        weight_scale: f32,
+        shape: [usize; 2],
+        x: &[f32],
+        sampler: &mut crate::family::sampler::Sampler,
+        sampler_vocab: usize,
+        bitmask: Option<&crate::tokenizer::lazy_grammar::LogitBitmask>,
+    ) -> Result<u32, EngError> {
+        let need = self.checked_f8_head(codes, weight_scale, shape, "cuda f8 shortlist head")?;
+        self.workspace_shortlist_sample(
+            codes,
+            shape,
+            need,
+            x,
+            sampler,
+            sampler_vocab,
+            bitmask,
             true,
             |w, work, s| native::f8_gemv_launch(w, weight_scale, shape, work, s),
         )
@@ -3007,6 +3306,179 @@ mod f32_projection_tests {
         assert_compact_row_close(&got_f8, &want_f8);
         assert!(
             ctx.f8_matvec_row_score(&w_f8, 0.0, [4, 4], &x, 3, 4)
+                .is_err()
+        );
+        ctx.ensure_usable().unwrap();
+    }
+
+    #[test]
+    fn workspace_shortlist_sample_f32_bf16_and_f8_match_host_sampler() {
+        if !super::super::device_present(
+            "workspace_shortlist_sample_f32_bf16_and_f8_match_host_sampler",
+        ) {
+            return;
+        }
+        use crate::family::sampler::{Sampler, SamplingParams};
+        use crate::tokenizer::{
+            AllowedTokenSet, LazyGrammarConfig, LazyGrammarController, LogitBitmask,
+        };
+
+        let mk_masked = |params: SamplingParams, seed: u64, allowed: Vec<u32>, vocab: usize| {
+            let cfg = LazyGrammarConfig::new(vocab, (vocab - 1) as u32, vec![]);
+            let ctrl =
+                LazyGrammarController::new(cfg, AllowedTokenSet::new(allowed, vec![])).into_boxed();
+            Sampler::new(params, seed).with_lazy_grammar(ctrl)
+        };
+
+        let ctx = CudaContext::with_workspace(Activations {
+            x: 16,
+            xf: 4,
+            y: 20,
+        })
+        .expect("workspace sized in bytes");
+        let x = [0.75_f32, -0.5, 1.25, 0.25];
+        let f32_weights: Vec<f32> = vec![
+            0.5, -1.0, 0.25, 2.0, // row 0: 1.6875 (unmasked argmax)
+            -0.5, 0.75, 1.5, -0.25, // row 1: 1.0625
+            1.0, 0.5, -0.75, 0.5, // row 2: -0.3125
+            -1.25, -0.5, 0.25, 1.5, // row 3: 0.0
+            9.0, 9.0, 9.0, 9.0, // row 4: excluded by sampler_vocab=4
+        ];
+        let w_f32 = upload_floats(&ctx, &f32_weights);
+        let full_f32 = ctx.linear_f32(&w_f32, [5, 4], &x).unwrap();
+
+        let params_k2 = SamplingParams::new(0.8, 0.9, 2).unwrap();
+        let params_open = SamplingParams::new(0.8, 0.95, 0).unwrap();
+        for (params, seed) in [(params_k2, 7u64), (params_open, 13u64)] {
+            let mut host_s = Sampler::new(params, seed);
+            let want = host_s.sample(&full_f32[..4]).unwrap();
+            let mut dev_s = Sampler::new(params, seed);
+            let got = ctx
+                .linear_shortlist_sample_f32(&w_f32, [5, 4], &x, &mut dev_s, 4, None)
+                .unwrap();
+            assert_eq!(got, want);
+            assert_eq!(dev_s.rng_state(), host_s.rng_state());
+        }
+
+        // Validations refuse ineligible samplers / undersized bitmask / unmasked active grammar.
+        let mut greedy = Sampler::greedy();
+        assert!(matches!(
+            ctx.linear_shortlist_sample_f32(&w_f32, [5, 4], &x, &mut greedy, 4, None),
+            Err(EngError::BadRequest(_))
+        ));
+        let mut k21 = Sampler::new(SamplingParams::new(0.8, 0.9, 21).unwrap(), 1);
+        assert!(matches!(
+            ctx.linear_shortlist_sample_f32(&w_f32, [5, 4], &x, &mut k21, 4, None),
+            Err(EngError::BadRequest(_))
+        ));
+
+        // Masked GPU-bitmask shortlist excludes row 0 (unmasked argmax) and matches host sampler.
+        let allowed = vec![1u32, 3];
+        let mut mask = LogitBitmask::empty(4);
+        for &id in &allowed {
+            mask.set(id, true);
+        }
+        let mut host_masked = mk_masked(SamplingParams::greedy(), 0, allowed.clone(), 4);
+        let want_masked = host_masked.sample(&full_f32[..4]).unwrap();
+        let mut dev_masked = mk_masked(SamplingParams::greedy(), 0, allowed.clone(), 4);
+        let got_masked = ctx
+            .linear_shortlist_sample_f32(&w_f32, [5, 4], &x, &mut dev_masked, 4, Some(&mask))
+            .unwrap();
+        dev_masked.observe_external_token(got_masked).unwrap();
+        assert_eq!(got_masked, want_masked);
+        assert_eq!(dev_masked.rng_state(), host_masked.rng_state());
+        assert!(matches!(
+            ctx.linear_shortlist_sample_f32(&w_f32, [5, 4], &x, &mut dev_masked, 4, None),
+            Err(EngError::BadRequest(ref m)) if m.contains("ineligible")
+        ));
+        let short_mask = LogitBitmask::all_allowed(3);
+        assert!(matches!(
+            ctx.linear_shortlist_sample_f32(
+                &w_f32,
+                [5, 4],
+                &x,
+                &mut dev_masked,
+                4,
+                Some(&short_mask)
+            ),
+            Err(EngError::BadRequest(ref m)) if m.contains("bitmask")
+        ));
+
+        // Edge case: sampler_vocab == 1.
+        let mut host_v1 = Sampler::new(params_k2, 3);
+        let want_v1 = host_v1.sample(&full_f32[..1]).unwrap();
+        let mut dev_v1 = Sampler::new(params_k2, 3);
+        assert_eq!(
+            ctx.linear_shortlist_sample_f32(&w_f32, [5, 4], &x, &mut dev_v1, 1, None)
+                .unwrap(),
+            want_v1
+        );
+
+        // BF16 resident shortlist + masked open draw + non-finite xf refusal before sampling.
+        let bf16_codes: Vec<u16> = f32_weights[..16]
+            .iter()
+            .map(|&v| half::bf16::from_f32(v).to_bits())
+            .collect();
+        let w_bf16 = ctx
+            .upload(
+                &bf16_codes
+                    .iter()
+                    .flat_map(|c| c.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let full_bf16 = ctx.bf16_matvec(&w_bf16, [4, 4], &x).unwrap();
+        let mut host_b = mk_masked(params_open, 19, allowed.clone(), 4);
+        let want_b = host_b.sample(&full_bf16).unwrap();
+        let mut dev_b = mk_masked(params_open, 19, allowed, 4);
+        let got_b = ctx
+            .bf16_matvec_shortlist_sample(&w_bf16, [4, 4], &x, &mut dev_b, 4, Some(&mask))
+            .unwrap();
+        dev_b.observe_external_token(got_b).unwrap();
+        assert_eq!(got_b, want_b);
+        assert_eq!(dev_b.rng_state(), host_b.rng_state());
+
+        let mut bad_bf16_codes = bf16_codes;
+        bad_bf16_codes[5] = 0x7fc0;
+        let bad_bf16 = ctx
+            .upload(
+                &bad_bf16_codes
+                    .iter()
+                    .flat_map(|c| c.to_le_bytes())
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+        let mut bad_s = Sampler::new(params_k2, 19);
+        let rng_before = bad_s.rng_state();
+        let err = ctx
+            .bf16_matvec_shortlist_sample(&bad_bf16, [4, 4], &x, &mut bad_s, 4, None)
+            .unwrap_err();
+        assert!(
+            matches!(err, EngError::BadRequest(ref m) if m.contains("non-finite")),
+            "got: {err:?}"
+        );
+        assert_eq!(bad_s.rng_state(), rng_before);
+        ctx.ensure_usable().unwrap();
+
+        // F8_E4M3 resident shortlist matches host sampler and rejects non-positive scale.
+        let f8_codes: Vec<u8> = vec![
+            0x38, 0xb8, 0x30, 0x40, //
+            0xb0, 0x3c, 0x44, 0x80, //
+            0x34, 0x3a, 0xbc, 0x3e, //
+            0x42, 0xaa, 0x32, 0x36, //
+        ];
+        let w_f8 = ctx.upload(&f8_codes).unwrap();
+        let full_f8 = ctx.f8_matvec(&w_f8, 0.5, [4, 4], &x).unwrap();
+        let mut host_f8 = Sampler::new(params_k2, 23);
+        let want_f8 = host_f8.sample(&full_f8).unwrap();
+        let mut dev_f8 = Sampler::new(params_k2, 23);
+        let got_f8 = ctx
+            .f8_matvec_shortlist_sample(&w_f8, 0.5, [4, 4], &x, &mut dev_f8, 4, None)
+            .unwrap();
+        assert_eq!(got_f8, want_f8);
+        assert_eq!(dev_f8.rng_state(), host_f8.rng_state());
+        assert!(
+            ctx.f8_matvec_shortlist_sample(&w_f8, 0.0, [4, 4], &x, &mut dev_f8, 4, None)
                 .is_err()
         );
         ctx.ensure_usable().unwrap();

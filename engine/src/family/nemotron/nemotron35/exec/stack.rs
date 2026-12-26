@@ -204,6 +204,7 @@ impl StackProjector {
 #[derive(Clone, Copy)]
 pub(super) enum HeadMode {
     Skip,
+    Defer,
     Greedy,
     Logits,
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -647,6 +648,62 @@ impl<S: WeightSource> NemotronStack<S> {
         Ok(self.logits.as_deref().expect("logits just populated"))
     }
 
+    /// True for a CUDA projector that supports device shortlist sampling.
+    pub(in super::super) fn supports_device_shortlist(&self) -> bool {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            matches!(&*self.shared.projector.borrow(), StackProjector::Cuda(_))
+        }
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
+    /// Draws one token via the CUDA shortlist head (`176–240 B/tok` D2H) from saved
+    /// `head_hidden`. Restores `head_hidden` on `Ok(None)` or error.
+    pub(in super::super) fn try_sample_shortlist(
+        &mut self,
+        sampler: &mut crate::family::sampler::Sampler,
+        sampler_vocab: usize,
+        bitmask: Option<&crate::tokenizer::lazy_grammar::LogitBitmask>,
+    ) -> Result<Option<u32>, EngError> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            if self.logits.is_some() || !self.supports_device_shortlist() {
+                return Ok(None);
+            }
+            let Some(hidden_row) = self.head_hidden.take() else {
+                return Ok(None);
+            };
+            let res = self.with_lm_head(|projector, head, _, _| match projector {
+                StackProjector::Cuda(cuda) => {
+                    cuda.head_shortlist_sample(head, &hidden_row, sampler, sampler_vocab, bitmask)
+                }
+                StackProjector::Host(_) => Ok(None),
+            });
+            match res {
+                Ok(Some(token)) => {
+                    self.next_id = None;
+                    Ok(Some(token))
+                }
+                Ok(None) => {
+                    self.head_hidden = Some(hidden_row);
+                    Ok(None)
+                }
+                Err(err) => {
+                    self.head_hidden = Some(hidden_row);
+                    Err(err)
+                }
+            }
+        }
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        {
+            let _ = (sampler, sampler_vocab, bitmask);
+            Ok(None)
+        }
+    }
+
     fn with_lm_head<R>(
         &mut self,
         f: impl FnOnce(&mut StackProjector, &Tensor, u32, u32) -> Result<R, EngError>,
@@ -729,14 +786,39 @@ impl<S: WeightSource> NemotronStack<S> {
     /// Mamba and attention stay per-row over each part's own recurrent and key/value state; routed MoE
     /// runs its existing batched row path. Attention key and value writes are logged so a failed pass leaves
     /// every part untouched and the caller can retry the already-sampled rows sequentially.
+    #[cfg(test)]
     pub(crate) fn step_parts(
         parts: &mut [&mut Self],
         tokens: &[u32],
         need_logits: &[bool],
     ) -> Result<(), EngError> {
+        Self::step_parts_inner(parts, tokens, need_logits, None)
+    }
+
+    /// Batched step that skips LM head projection for rows where `defer_head[i]` is true.
+    pub(crate) fn step_parts_deferred(
+        parts: &mut [&mut Self],
+        tokens: &[u32],
+        need_logits: &[bool],
+        defer_head: &[bool],
+    ) -> Result<(), EngError> {
+        Self::step_parts_inner(parts, tokens, need_logits, Some(defer_head))
+    }
+
+    fn step_parts_inner(
+        parts: &mut [&mut Self],
+        tokens: &[u32],
+        need_logits: &[bool],
+        defer_head: Option<&[bool]>,
+    ) -> Result<(), EngError> {
         let n = parts.len();
         let direct = parts.first().map_or(0, |part| part.direct_window_rows);
-        if n == 0 || n > direct || tokens.len() != n || need_logits.len() != n {
+        if n == 0
+            || n > direct
+            || tokens.len() != n
+            || need_logits.len() != n
+            || defer_head.is_some_and(|d| d.len() != n)
+        {
             return Err(invalid(&format!(
                 "exact batch needs 1..={direct} parts with matching tokens and head modes"
             )));
@@ -975,17 +1057,24 @@ impl<S: WeightSource> NemotronStack<S> {
             let normalized =
                 rms_norm(&hidden, &final_norm, g.layer_norm_epsilon as f32).map_err(block_error)?;
             let rows = read(&normalized, &[n as u32, g.hidden_size])?;
-            let mut picks = Vec::with_capacity(n);
+            let mut picks: Vec<Option<u32>> = Vec::with_capacity(n);
             let mut logits: Vec<Option<Vec<f32>>> = Vec::with_capacity(n);
             let mut hidden_rows: Vec<Option<Vec<f32>>> = Vec::with_capacity(n);
             for (index, row) in rows.chunks_exact(width).enumerate() {
+                let defer = defer_head.is_some_and(|d| d[index]);
+                if defer {
+                    picks.push(None);
+                    logits.push(None);
+                    hidden_rows.push(Some(row.to_vec()));
+                    continue;
+                }
                 let want = need_logits[index];
                 let suppress = parts[index].greedy_head_control.suppresses();
                 let (pick, mut projected) = parts[0].run_head_projection(row, want)?;
                 if !want && suppress {
                     projected = None;
                 }
-                picks.push(pick);
+                picks.push(Some(pick));
                 match projected {
                     Some(row) => {
                         logits.push(Some(row));
@@ -1001,7 +1090,7 @@ impl<S: WeightSource> NemotronStack<S> {
                 part.working = Some(next_states[index].clone());
                 part.logits = logits[index].take();
                 part.head_hidden = hidden_rows[index].take();
-                part.next_id = Some(picks[index]);
+                part.next_id = picks[index];
             }
             Ok(())
         })();
@@ -1082,6 +1171,12 @@ impl<S: WeightSource> NemotronStack<S> {
         };
         self.step_inner(token, mode)?
             .ok_or_else(|| invalid("head was skipped for a decoding step"))
+    }
+
+    /// Consume one token and save post-`norm_f` `head_hidden` without running the LM head.
+    pub(crate) fn step_for_decode_deferred(&mut self, token: u32) -> Result<(), EngError> {
+        let _ = self.step_inner(token, HeadMode::Defer)?;
+        Ok(())
     }
 
     fn step_inner(&mut self, token: u32, head_mode: HeadMode) -> Result<Option<u32>, EngError> {
@@ -1450,6 +1545,10 @@ impl<S: WeightSource> NemotronStack<S> {
             let hidden_row = read(&hidden, &[1, g.hidden_size])?;
             match head_mode {
                 HeadMode::Skip => unreachable!(),
+                HeadMode::Defer => {
+                    head_hidden = Some(hidden_row);
+                    None
+                }
                 HeadMode::Greedy | HeadMode::Logits => {
                     let want_logits = matches!(head_mode, HeadMode::Logits);
                     let (pick, mut row) = self.run_head_projection(&hidden_row, want_logits)?;

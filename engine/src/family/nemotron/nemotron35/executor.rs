@@ -21,6 +21,7 @@ struct PendingDecode {
     eos: bool,
     finish: Option<DecodeFinish>,
     need_logits: bool,
+    defer_head: bool,
     tokens: Vec<u32>,
 }
 
@@ -217,6 +218,18 @@ impl<S: WeightSource> NemotronExecutor<S> {
                     .map(|()| token),
                 None => Err(bad("prefill prediction is missing")),
             }
+        } else if !banned && can_use_device_shortlist(&generation.sampler) {
+            match st.stack.try_sample_shortlist(
+                &mut generation.sampler,
+                self.vocab_size as usize,
+                None,
+            )? {
+                Some(token) => generation.sampler.accept_device_draw(token).map(|()| token),
+                None => st
+                    .stack
+                    .ensure_logits()
+                    .and_then(|logits| generation.sampler.sample(logits)),
+            }
         } else {
             st.stack
                 .ensure_logits()
@@ -248,13 +261,19 @@ impl<S: WeightSource> NemotronExecutor<S> {
             None
         };
         let eos_banned_next = !eos && generation.min_tokens_remaining() > 1;
-        let need_logits =
-            finish.is_none() && (eos_banned_next || !can_use_device_greedy(&generation.sampler));
+        let defer_head = finish.is_none()
+            && !eos_banned_next
+            && can_use_device_shortlist(&generation.sampler)
+            && st.stack.supports_device_shortlist();
+        let need_logits = finish.is_none()
+            && !defer_head
+            && (eos_banned_next || !can_use_device_greedy(&generation.sampler));
         Ok(PendingDecode {
             token,
             eos,
             finish,
             need_logits,
+            defer_head,
             tokens,
         })
     }
@@ -313,8 +332,12 @@ impl<S: WeightSource> NemotronExecutor<S> {
             });
         }
         let pending = self.prepare_decode(st, generation)?;
-        st.stack
-            .step_for_decode(pending.token, pending.need_logits)?;
+        if pending.defer_head {
+            st.stack.step_for_decode_deferred(pending.token)?;
+        } else {
+            st.stack
+                .step_for_decode(pending.token, pending.need_logits)?;
+        }
         Self::finish_decode(
             st,
             generation,
@@ -424,6 +447,7 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
             if chunk.len() >= 2 {
                 let tokens: Vec<u32> = chunk.iter().map(|(_, row)| row.token).collect();
                 let need_logits: Vec<bool> = chunk.iter().map(|(_, row)| row.need_logits).collect();
+                let defer_head: Vec<bool> = chunk.iter().map(|(_, row)| row.defer_head).collect();
                 let indices: Vec<usize> = chunk.iter().map(|(index, _)| *index).collect();
                 let mut stacks = Vec::with_capacity(chunk.len());
                 for (slot, session) in sessions.iter_mut().enumerate() {
@@ -431,12 +455,23 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
                         stacks.push(&mut session.stack);
                     }
                 }
-                let batch = NemotronStack::step_parts(&mut stacks, &tokens, &need_logits);
+                let batch = NemotronStack::step_parts_deferred(
+                    &mut stacks,
+                    &tokens,
+                    &need_logits,
+                    &defer_head,
+                );
                 drop(stacks);
                 if batch.is_err() {
                     for (slot, (index, row)) in chunk.iter().enumerate() {
                         let st = &mut *sessions[*index];
-                        let step = st.stack.step_for_decode(row.token, row.need_logits);
+                        let step = if row.defer_head {
+                            st.stack.step_for_decode_deferred(row.token)
+                        } else {
+                            st.stack
+                                .step_for_decode(row.token, row.need_logits)
+                                .map(|_| ())
+                        };
                         if let Err(error) = Self::clear_on_error(step, st) {
                             forward_errors[slot] = Some(error);
                         }
@@ -445,7 +480,13 @@ impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
             } else {
                 let (index, row) = &chunk[0];
                 let st = &mut *sessions[*index];
-                let step = st.stack.step_for_decode(row.token, row.need_logits);
+                let step = if row.defer_head {
+                    st.stack.step_for_decode_deferred(row.token)
+                } else {
+                    st.stack
+                        .step_for_decode(row.token, row.need_logits)
+                        .map(|_| ())
+                };
                 if let Err(error) = Self::clear_on_error(step, st) {
                     forward_errors[0] = Some(error);
                 }
@@ -539,6 +580,19 @@ fn can_use_device_greedy(sampler: &crate::family::sampler::Sampler) -> bool {
         && !sampler.has_logits_modifiers()
         && !sampler.wants_logprobs()
         && !sampler.params().has_distribution_truncation()
+}
+
+fn can_use_device_shortlist(sampler: &crate::family::sampler::Sampler) -> bool {
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    {
+        !sampler.is_grammar_mask_active()
+            && crate::family::step::tail::can_shortlist_sample(sampler)
+    }
+    #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+    {
+        let _ = sampler;
+        false
+    }
 }
 
 #[rustfmt::skip] fn bad(message: &str) -> EngError { EngError::BadRequest(format!("Nemotron executor: {message}")) }

@@ -79,6 +79,14 @@ fn spec(blocks: Vec<NemotronBlockKind>) -> NemotronExecSpec {
 }
 
 fn fixture_admission(source: &mut NonzeroMixedSource, spec: &NemotronExecSpec) -> CudaAdmission {
+    fixture_admission_with_cache(source, spec, 0)
+}
+
+fn fixture_admission_with_cache(
+    source: &mut NonzeroMixedSource,
+    spec: &NemotronExecSpec,
+    device_weight_cache_bytes: u64,
+) -> CudaAdmission {
     let mut tensors: Vec<_> = source.dense.values().cloned().collect();
     for expert in [ExpertIndex::Routed(2), ExpertIndex::Shared] {
         for projection in [ExpertProjection::Up, ExpertProjection::Down] {
@@ -106,6 +114,7 @@ fn fixture_admission(source: &mut NonzeroMixedSource, spec: &NemotronExecSpec) -
         .checked_add(source_bytes)
         .and_then(|bytes| bytes.checked_add(states))
         .and_then(|bytes| bytes.checked_add(copies))
+        .and_then(|bytes| bytes.checked_add(device_weight_cache_bytes))
         .unwrap();
     admit_cuda_plan(
         CudaPlanInput {
@@ -113,7 +122,7 @@ fn fixture_admission(source: &mut NonzeroMixedSource, spec: &NemotronExecSpec) -
             largest_tensor_bytes: largest,
             packed_pair_bytes: 0,
             max_shape,
-            device_weight_cache_bytes: 0,
+            device_weight_cache_bytes,
         },
         MemoryPolicy::default_share(),
         admission::host_available_bytes().expect("measured host memory"),
@@ -1227,4 +1236,100 @@ fn cuda_executor_compact_score_matches_full_logits() {
         .collect();
     crate::family::scoring::assert_token_scores_close(&got_prompt, &ref_prompt);
     crate::family::scoring::assert_token_scores_close(&scored_prompt.continuation, &reference);
+}
+
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+#[test]
+fn cuda_shortlist_decode_matches_cpu_with_lazy_grammar_and_eos_ban() {
+    use crate::family::executor::ExecutorOps;
+    use crate::family::nemotron::nemotron35::executor::NemotronExecutor;
+    use crate::family::sampler::{Sampler, SamplingParams};
+    use crate::tokenizer::{AllowedTokenSet, LazyGrammarConfig, LazyGrammarController};
+
+    let _gpu = super::gpu_test_lock();
+    if !cuda_device_present() {
+        return;
+    }
+
+    let g0 = {
+        let mut cpu = cpu_stack();
+        cpu.prefill(&[0, 1]).unwrap();
+        cpu.last_prediction().unwrap()
+    };
+    let alt0 = (g0 + 1) % 3;
+    let eos_tok = (g0 + 2) % 3;
+    let params = SamplingParams::new(0.8, 1.0, 2).unwrap();
+
+    // Cached-weight CUDA stack exercises linear_shortlist_sample_f32 (not pinned Ok(None)).
+    let cached_cuda = || {
+        let spec = cuda_fixture_spec();
+        let mut source = NonzeroMixedSource::new();
+        let state = NemotronState::new(&spec, 12).unwrap();
+        let admission = fixture_admission_with_cache(&mut source, &spec, 1 << 20);
+        NemotronStack::new_cuda(spec, source, state, admission).unwrap()
+    };
+
+    // 1. Direct deferred step + try_sample_shortlist parity & first_top2_margin.
+    let (mut cuda_exec, mut cuda_st) = NemotronExecutor::new(cached_cuda(), vec![eos_tok]).unwrap();
+    let (mut cpu_exec, mut cpu_st) = NemotronExecutor::new(cpu_stack(), vec![eos_tok]).unwrap();
+    cuda_exec.prefill(&mut cuda_st, &[0, 1]).unwrap();
+    cpu_exec.prefill(&mut cpu_st, &[0, 1]).unwrap();
+    let mut cuda_job = test_generation_with_sampler(Sampler::new(params, 41))
+        .with_max_tokens(3)
+        .with_min_tokens(1);
+    let mut cpu_job = test_generation_with_sampler(Sampler::new(params, 41))
+        .with_max_tokens(3)
+        .with_min_tokens(1);
+    for step in 0..3 {
+        let got = cuda_exec.decode(&mut cuda_st, &mut cuda_job).unwrap();
+        let want = cpu_exec.decode(&mut cpu_st, &mut cpu_job).unwrap();
+        assert_eq!(got, want, "shortlist decode step {step}");
+        if step == 0 {
+            assert!(cuda_st.stack().logits().is_none());
+            assert!(cuda_st.stack().has_head_hidden());
+        }
+        if got.finish.is_some() {
+            break;
+        }
+    }
+    assert_eq!(cuda_job.sampler.rng_state(), cpu_job.sampler.rng_state());
+    match (
+        cuda_job.sampler.first_top2_margin(),
+        cpu_job.sampler.first_top2_margin(),
+    ) {
+        (Some(got), Some(want)) => assert_cuda_logits_parity("first_top2_margin", &[got], &[want]),
+        (got, want) => assert_eq!(got, want),
+    }
+
+    // 2. Lazy grammar: pre-trigger shortlist draw observes trigger token; active mask falls back.
+    let make_ctrl = || {
+        LazyGrammarController::new(
+            LazyGrammarConfig::new(3, eos_tok, vec![g0]).with_reenter(true),
+            AllowedTokenSet::new(vec![alt0, eos_tok], vec![alt0]),
+        )
+        .into_boxed()
+    };
+    cuda_exec.reset(&mut cuda_st).unwrap();
+    cpu_exec.reset(&mut cpu_st).unwrap();
+    cuda_exec.prefill(&mut cuda_st, &[0, 1]).unwrap();
+    cpu_exec.prefill(&mut cpu_st, &[0, 1]).unwrap();
+    let mut cuda_g =
+        test_generation_with_sampler(Sampler::new(params, 99).with_lazy_grammar(make_ctrl()))
+            .with_max_tokens(3);
+    let mut cpu_g =
+        test_generation_with_sampler(Sampler::new(params, 99).with_lazy_grammar(make_ctrl()))
+            .with_max_tokens(3);
+    for step in 0..3 {
+        let got = cuda_exec.decode(&mut cuda_st, &mut cuda_g).unwrap();
+        let want = cpu_exec.decode(&mut cpu_st, &mut cpu_g).unwrap();
+        assert_eq!(got, want, "lazy grammar shortlist step {step}");
+        if got.finish.is_some() {
+            break;
+        }
+    }
+    assert_eq!(cuda_g.sampler.rng_state(), cpu_g.sampler.rng_state());
+    assert_eq!(
+        cuda_g.sampler.grammar_state_digest(),
+        cpu_g.sampler.grammar_state_digest()
+    );
 }
