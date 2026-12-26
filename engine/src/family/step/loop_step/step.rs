@@ -74,6 +74,8 @@ use crate::family::step::moe;
 use crate::family::step::trunk_recipe::{Blocks, Model, Visit, layers};
 use crate::family::yarn_policy::YarnPolicy;
 
+#[cfg(test)]
+pub(crate) mod dense_window;
 #[cfg(all(test, feature = "native-cuda"))]
 mod dsa_step_tests;
 #[cfg(all(test, feature = "native-cuda"))]
@@ -112,6 +114,13 @@ pub(crate) enum Carried {
 
 #[cfg(test)]
 type StageTrace = Vec<(String, Vec<f32>)>;
+
+#[cfg(test)]
+pub(crate) enum DenseStageEnd {
+    Transfer,
+    CacheOnly,
+    Logits,
+}
 
 /// The trunk executor: the resolved weights, the per-visit state and the scratch rows.
 /// Built once per engine; [`Self::reset`] starts a new session on the same buffers, and `decode`
@@ -2334,6 +2343,69 @@ impl<'a> LoopStep<'a> {
         self.dormant.as_ref().map_or(Ok(()), |d| {
             d.record_decode_token(&self.ctx, &self.stream, &mut self.state, pos, tok, row)
         })
+    }
+
+    /// Only the stage boundary needs a host copy. Cache-only chunks still run every visit.
+    #[cfg(test)]
+    pub(crate) fn run_dense_stage(
+        &mut self,
+        input: &[u8],
+        pos: usize,
+        end: DenseStageEnd,
+    ) -> Result<Vec<u8>, EngError> {
+        let width = self.shape.hidden * size_of::<f32>();
+        let n = input.len() / width;
+        if n == 0 || n > self.prefill_piece_rows()? || !input.len().is_multiple_of(width) {
+            return Err(EngError::BadRequest("invalid dense stage input".into()));
+        }
+        ensure_rows(pos, n, self.cache_rows)?;
+        self.walk(input, n, pos, None)?;
+        match end {
+            DenseStageEnd::Transfer => {}
+            DenseStageEnd::CacheOnly => return Ok(Vec::new()),
+            DenseStageEnd::Logits => {
+                self.head(n - 1, n == 1 && self.dq)?;
+                return Ok(Vec::new());
+            }
+        }
+        let core = &self.rows.core;
+        if core.pending_forward_delta.get() {
+            return Err(EngError::BadRequest("unfinished stage residual".into()));
+        }
+        let mut transfer = vec![0; input.len()];
+        core.resid[core.cur.get()].read_at(&self.stream, 0, &mut transfer)?;
+        Ok(transfer)
+    }
+
+    /// Unconstrained greedy audit after the dense head, independent of where embeddings live.
+    #[cfg(test)]
+    pub(crate) fn dense_stage_pick(&self) -> Result<u32, EngError> {
+        use crate::kernels::cuda::resident::argmax_rows::{ArgmaxRowsCall, argmax_rows_part_bytes};
+        use crate::kernels::cuda::resident::step_params::{RESULT_PAIR_BYTES, ResultPair};
+        let core = &self.rows.core;
+        let n = self.shape.vocab;
+        // Mixer output and shortlist scratch are idle after the head on this stream.
+        self.ctx.argmax_rows(
+            &self.stream,
+            ArgmaxRowsCall {
+                m: 1,
+                n,
+                ld: n,
+                logits: core.logits.range(0, n * size_of::<f32>())?,
+                part: core.mix_out.range(0, argmax_rows_part_bytes(1))?,
+                result: core.shortlist.range(0, RESULT_PAIR_BYTES)?,
+            },
+        )?;
+        let mut pair = [0; RESULT_PAIR_BYTES];
+        core.shortlist.read_at(&self.stream, 0, &mut pair)?;
+        let id = ResultPair::from_bytes(pair).into_token()?;
+        if id < 0 || id as usize >= n {
+            return Err(EngError::Backend {
+                operation: "dense_stage_pick",
+                message: format!("invalid greedy id {id} for vocabulary {n}"),
+            });
+        }
+        Ok(id as u32)
     }
 
     /// The parity rig's twin: also snapshots the residual row after every visit.

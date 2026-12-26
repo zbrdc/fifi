@@ -225,6 +225,9 @@ pub(crate) struct CudaContext {
     pub(crate) native_upload_profile: Cell<NativeUploadProfile>,
     /// Whether a call larger than the workspace may grow it.
     growth: Growth,
+    /// Test-only cross-device Q4_K reduction plan; never changes admission or hardware facts.
+    #[cfg(test)]
+    pub(crate) q4k_partition_sms: Cell<Option<i32>>,
     /// Static native device attributes of this context's device, read at most once.
     device_attrs: OnceCell<native::device_info::DeviceAttributes>,
     /// Integrated-GPU flag (`cudaDevAttrIntegrated`) for this context's device, read at most once.
@@ -499,6 +502,8 @@ impl CudaContext {
             lease,
             workspace: RefCell::new(workspace),
             growth,
+            #[cfg(test)]
+            q4k_partition_sms: Cell::new(None),
             device_attrs: OnceCell::new(),
             integrated: OnceCell::new(),
             device_record: OnceCell::new(),

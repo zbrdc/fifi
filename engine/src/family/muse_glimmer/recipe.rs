@@ -36,6 +36,8 @@ pub(crate) const DEFAULT_POST_NORM_EPS: f32 = 1e-8;
 /// Muse Glimmer 1.5 GGUF checkpoint.
 #[derive(Debug, Clone)]
 pub(crate) struct MuseGlimmerGgufSpec {
+    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+    first_block: usize,
     pub(crate) block_count: usize,
     pub(crate) hidden: usize,
     pub(crate) ffn: usize,
@@ -231,6 +233,8 @@ impl MuseGlimmerGgufSpec {
         }
 
         Ok(Self {
+            #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+            first_block: 0,
             block_count,
             hidden,
             ffn,
@@ -343,9 +347,15 @@ mod native_recipe {
                 recipe::{Forward, Layer, Mixer, Site},
             };
             (0..self.block_count)
-                .map(|i| {
-                    let stem = format!("blk.{i}");
-                    let blk = |name: &str| format!("blk.{i}.{name}.weight");
+                .map(|slot| {
+                    let stem = format!("blk.{slot}");
+                    // A staged test keeps global checkpoint names but owns local KV slots.
+                    #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
+                    let stem = match self.first_block {
+                        0 => stem,
+                        start => format!("blk.{}", start + slot),
+                    };
+                    let blk = |name: &str| format!("{stem}.{name}.weight");
                     Layer {
                         norms: [Some(blk("attn_norm")), Some(blk("ffn_norm"))],
                         site: Site::PostNorm {
@@ -353,16 +363,16 @@ mod native_recipe {
                             scale: None,
                             eps: Some(self.post_norm_eps),
                         },
+                        forward: Forward::Dense([blk("ffn_gate"), blk("ffn_up"), blk("ffn_down")]),
                         mixer: Mixer::Attend {
                             scoring: Scoring::Rotary {
-                                stem,
                                 gate: Some(blk("attn_gate")),
+                                stem,
                                 norms: true,
                                 sinks: None,
                             },
-                            slot: i,
+                            slot,
                         },
-                        forward: Forward::Dense([blk("ffn_gate"), blk("ffn_up"), blk("ffn_down")]),
                     }
                 })
                 .collect()
@@ -683,6 +693,25 @@ mod tests {
             assert_eq!(dims[2].rot_dims, 128);
             assert_eq!(dims[3].rot_dims, 0);
             assert!((dims[0].scale - (128.0f32).sqrt().recip()).abs() < 1e-7);
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            {
+                use crate::family::step::recipe::Mixer;
+                let mut part = spec.clone();
+                part.first_block = 2;
+                part.block_count = 2;
+                part.is_swa = spec.is_swa[2..].to_vec();
+                let layers = part.layers();
+                assert_eq!(
+                    layers[0].norms[0].as_deref(),
+                    Some("blk.2.attn_norm.weight")
+                );
+                assert_eq!(
+                    layers[1].norms[0].as_deref(),
+                    Some("blk.3.attn_norm.weight")
+                );
+                assert!(matches!(layers[0].mixer, Mixer::Attend { slot: 0, .. }));
+                assert!(matches!(layers[1].mixer, Mixer::Attend { slot: 1, .. }));
+            }
         }
 
         assert_eq!(
@@ -839,7 +868,7 @@ mod cuda_tests {
     use crate::family::step::expert_store::{
         load_planned_native_dense_uninterleave_qk, swa_kv_device_reserve,
     };
-    use crate::family::step::loop_step::step::LoopStep;
+    use crate::family::step::loop_step::step::{DenseStageEnd, LoopStep};
     use crate::family::step::recipe::{dense_tensors, gate_fuses};
     use crate::family::step::stepper::DeviceStep;
     use crate::family::step::trunk_recipe::tensors;
@@ -878,6 +907,387 @@ mod cuda_tests {
         let t5 = top5(logits);
         eprintln!("{label}: range=[{min_v:.4}, {max_v:.4}] top5={t5:?}");
         t5[0].0
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Trial {
+        Serial,
+        LastHead,
+        Pipeline,
+        Audit,
+        Compact,
+        Windows,
+    }
+
+    macro_rules! arm {
+        ($name:ident,$split:literal,$long:literal,$gemm:literal,$attn:literal,$piece:literal) => {
+            arm!($name, $split, $long, $gemm, $attn, $piece, Serial);
+        };
+        ($name:ident,$split:literal,$long:literal,$gemm:literal,$attn:literal,$piece:literal,$trial:ident) => {
+            #[test]
+            #[ignore = "requires admitted CUDA 3060,3080 and Muse UD4"]
+            fn $name() -> Result<(), crate::EngError> {
+                staged($split, $long, $gemm, $attn, $piece, Trial::$trial)
+            }
+        };
+    }
+    arm!(muse_base_stage_22, 22, false, 0, false, 128);
+    arm!(muse_lasthead_stage_23, 23, false, 0, false, 128, LastHead);
+    arm!(muse_lasthead_long_23, 23, true, 0, false, 128, LastHead);
+    arm!(muse_pipeline_stage_23, 23, false, 0, false, 128, Pipeline);
+    arm!(muse_pipeline_long_23, 23, true, 0, false, 128, Pipeline);
+    arm!(muse_audit_stage_23, 23, false, 0, false, 128, Audit);
+    arm!(muse_audit_long_23, 23, true, 0, false, 128, Audit);
+    arm!(muse_compact_stage_23, 23, false, 0, false, 128, Compact);
+    arm!(muse_compact_long_23, 23, true, 0, false, 128, Compact);
+    arm!(muse_windows_stage_23, 23, false, 0, false, 128, Windows);
+    arm!(muse_windows_long_23, 23, true, 0, false, 128, Windows);
+    arm!(muse_base_long_22, 22, true, 0, false, 128);
+    arm!(muse_base_stage_23, 23, false, 0, false, 128);
+    arm!(muse_base_long_23, 23, true, 0, false, 128);
+    arm!(muse_gemm_stage_22, 22, false, 1, false, 128);
+    arm!(muse_gemm_long_22, 22, true, 1, false, 128);
+    arm!(muse_gemm_stage_23, 23, false, 1, false, 128);
+    arm!(muse_gemm_long_23, 23, true, 1, false, 128);
+    arm!(muse_attn_stage_22, 22, false, 0, true, 128);
+    arm!(muse_attn_long_22, 22, true, 0, true, 128);
+    arm!(muse_attn_stage_23, 23, false, 0, true, 128);
+    arm!(muse_attn_long_23, 23, true, 0, true, 128);
+    arm!(muse_both_stage_22, 22, false, 1, true, 128);
+    arm!(muse_both_long_22, 22, true, 1, true, 128);
+    arm!(muse_both_stage_23, 23, false, 1, true, 128);
+    arm!(muse_both_long_23, 23, true, 1, true, 128);
+    arm!(muse_dp_stage_22, 22, false, 2, true, 128);
+    arm!(muse_dp_long_22, 22, true, 2, true, 128);
+    arm!(muse_dp_stage_23, 23, false, 2, true, 128);
+    arm!(muse_dp_long_23, 23, true, 2, true, 128);
+    arm!(muse_wide_stage_22, 22, false, 1, true, 512);
+    arm!(muse_wide_long_22, 22, true, 1, true, 512);
+    arm!(muse_wide_stage_23, 23, false, 1, true, 512);
+    arm!(muse_wide_long_23, 23, true, 1, true, 512);
+    arm!(muse_fast_stage_22, 22, false, 0, false, 512);
+    arm!(muse_fast_long_22, 22, true, 0, false, 512);
+    arm!(muse_fast_stage_23, 23, false, 0, false, 512);
+    arm!(muse_fast_long_23, 23, true, 0, false, 512);
+    arm!(muse_ref16_stage_22, 22, false, 1, true, 16);
+    arm!(muse_ref16_long_22, 22, true, 1, true, 16);
+    arm!(muse_ref16_stage_23, 23, false, 1, true, 16);
+    arm!(muse_ref16_long_23, 23, true, 1, true, 16);
+
+    fn staged(
+        split: usize,
+        long: bool,
+        gemm: u8,
+        align_attn: bool,
+        piece: usize,
+        trial: Trial,
+    ) -> Result<(), crate::EngError> {
+        use crate::family::project::{
+            Projector,
+            gguf::{GgufMatrix, GgufProjector},
+        };
+        use crate::family::step::{
+            dormant_exec::le_f32, embed_norm::norm_embed_rows, tail::read_logits_row,
+        };
+        use crate::tokenizer::{
+            IncrementalDecoder, PromptMessage, ReasoningEffort, Role, ThinkingControl,
+            TokenizerBundle,
+        };
+        use sha2::{Digest, Sha256};
+        use std::time::Instant;
+
+        crate::server::trace::install_from_env();
+        let path = PathBuf::from(std::env::var("MUSE_GLIMMER_GGUF_FILE").unwrap());
+        let dir = PathBuf::from(std::env::var("MUSE_GLIMMER_TOKENIZER_DIR").unwrap());
+        let bundle =
+            TokenizerBundle::load_observed_for(&dir, crate::family::MUSE_GLIMMER_PROTOCOL)?;
+        let gguf = Arc::new(GgufWeights::open_any_type(
+            &path,
+            GgufLimits {
+                max_header_bytes: 128 << 20,
+                max_tensor_bytes: 8 << 30,
+            },
+            None,
+        )?);
+        let spec = MuseGlimmerGgufSpec::from_weights(&gguf)?;
+        assert_eq!(spec.block_count, 52);
+        // Both stages take FP32 rows; the parameter-free embedding norm runs only at input.
+        let (keep, _) = embed_table_keep_free(&gguf, false);
+        let load = |device, blocks: std::ops::Range<usize>| -> Result<_, crate::EngError> {
+            let start = Instant::now();
+            let ctx = Rc::new(CudaContext::with_admission_on(device, &served_admission())?);
+            let part = MuseGlimmerGgufSpec {
+                first_block: blocks.start,
+                block_count: blocks.len(),
+                is_swa: spec.is_swa[blocks.clone()].to_vec(),
+                ..spec.clone()
+            };
+            let layers = part.layers();
+            let cell = LoopStep::swa_kv_bytes_per_cell_for(
+                &part.is_swa,
+                part.heads_q,
+                part.heads_kv,
+                part.head_dim,
+            )?;
+            let reserve = swa_kv_device_reserve(
+                ARCH,
+                keep,
+                part.is_swa.iter().filter(|&&s| s).count(),
+                part.sliding_window,
+                piece,
+                part.heads_kv,
+                part.head_dim,
+                cell,
+                4096,
+            )?;
+            let (mut weights, plan) = load_planned_native_dense_uninterleave_qk(
+                ARCH,
+                &ctx,
+                &gguf,
+                &layers,
+                &tensors(&layers),
+                &dense_tensors(&layers, Some("output.weight")),
+                &gate_fuses(&layers, part.head_dim),
+                reserve,
+                &[],
+                part.head_dim,
+            )?;
+            assert_eq!(plan.planned_host_bytes, 0);
+            assert_eq!(weights.host_mapped_bytes(), 0);
+            if blocks.end == spec.block_count {
+                weights.scale_raw_f32(&ctx, "output_norm.weight", spec.logit_scale.unwrap())?;
+            }
+            eprintln!(
+                "device={device} blocks={blocks:?} weights={} reserve={reserve} load_ns={}",
+                weights.device_bytes(),
+                start.elapsed().as_nanos()
+            );
+            Ok((ctx, weights, part))
+        };
+        let (a, wa, pa) = load(1, 0..split)?;
+        let (b, wb, pb) = load(0, split..spec.block_count)?;
+        let slack = piece.max(16);
+        let mut no_experts = None;
+        let mut first = LoopStep::open_spec_planned(
+            Rc::clone(&a),
+            &wa,
+            pa.step_spec(slack, false)?.plan_spec,
+            spec.context,
+            Some(4096),
+            keep,
+            1,
+            true,
+            &mut no_experts,
+            piece,
+            |q8| pa.step_spec(slack, q8),
+        )?;
+        let mut last = LoopStep::open_spec_planned(
+            Rc::clone(&b),
+            &wb,
+            pb.step_spec(slack, false)?.plan_spec,
+            spec.context,
+            Some(4096),
+            keep,
+            1,
+            true,
+            &mut no_experts,
+            piece,
+            |q8| pb.step_spec(slack, q8),
+        )?;
+        let width = a.device_multiprocessors()?.min(b.device_multiprocessors()?);
+        assert!(width > 0);
+        if align_attn {
+            first.set_prefill_attention_partition(width)?;
+            last.set_prefill_attention_partition(width)?;
+            assert!(last.set_prefill_attention_partition(0).is_err());
+        }
+        let partition = match gemm {
+            0 => None,
+            1 => Some(i32::try_from(width).unwrap()),
+            2 => Some(1),
+            _ => unreachable!(),
+        };
+        a.q4k_partition_sms.set(partition);
+        b.q4k_partition_sms.set(partition);
+        eprintln!("partition={partition:?} align_attn={align_attn} width={width} piece={piece}");
+        assert_eq!(first.visit_count() + last.visit_count(), spec.block_count);
+        let rows = first.cache_rows().min(last.cache_rows());
+        let chunk = first.prefill_piece_rows()?.min(last.prefill_piece_rows()?);
+        assert_eq!(first.kv_format_label(), last.kv_format_label());
+        eprintln!(
+            "ready rows={rows} piece={chunk} kv={} free_first={} free_last={}",
+            first.kv_format_label(),
+            a.memory_info()?.free,
+            b.memory_info()?.free
+        );
+        let content = if long {
+            format!(
+                "The passcode is JADE. {} What is the passcode? Reply with just the passcode.",
+                " The sky is blue.".repeat(460)
+            )
+        } else {
+            "What is the capital of France? Reply with just the city name.".into()
+        };
+        let message = PromptMessage {
+            role: Role::User,
+            content: Some(content),
+            reasoning_content: None,
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        };
+        let ids = bundle.encode_prompt(
+            &[message],
+            &[],
+            ThinkingControl::with_effort(ReasoningEffort::Low),
+        )?;
+        assert!(!long || ids.len() > spec.sliding_window);
+        let cap = 768;
+        assert!(ids.len() + cap <= rows);
+        eprintln!(
+            "prompt={} ids_sha256={:x}",
+            ids.len(),
+            Sha256::digest(
+                ids.iter()
+                    .flat_map(|id| id.to_le_bytes())
+                    .collect::<Vec<_>>()
+            )
+        );
+        if trial == Trial::Windows {
+            let embedding = crate::family::speculate::cuda_output::GgufEmbedding::new(
+                &gguf,
+                spec.vocab,
+                spec.hidden,
+            )?;
+            return crate::family::step::loop_step::step::dense_window::compare(
+                first, last, embedding, &bundle, &ids,
+            );
+        }
+        let matrix = GgufMatrix::new(gguf.header(), "token_embd.weight", spec.vocab, spec.hidden)?;
+        let mut proj = GgufProjector::new(Arc::clone(&gguf));
+        let mut decoder = IncrementalDecoder::including_special_tokens(bundle.tokenizer());
+        let mut text = String::new();
+        let mut token = 0;
+        let mut digest = Sha256::new();
+        let mut visible = false;
+        let mut pos = 0;
+        let pipeline = matches!(trial, Trial::Pipeline | Trial::Audit | Trial::Compact);
+        let pick = matches!(trial, Trial::Audit | Trial::Compact);
+        let read_full = trial != Trial::Compact;
+        let mut heads = 0;
+        let mut draws = 0;
+        let before = b.buffer_requests().ranged_d2h;
+        eprintln!("trial={trial:?} pipeline={pipeline} read_full={read_full}");
+        let begin = Instant::now();
+        for i in 0..cap {
+            let now = Instant::now();
+            let input = if i == 0 {
+                ids.as_slice()
+            } else {
+                std::slice::from_ref(&token)
+            };
+            let mut first_ns = 0;
+            let mut last_ns = 0;
+            let mut bytes = 0;
+            let batches = input.chunks(chunk);
+            let pieces = batches.len();
+            for (index, batch) in batches.enumerate() {
+                let mut x = proj.rows(&matrix, batch)?;
+                norm_embed_rows(&mut x, spec.hidden, spec.eps);
+                let src = le_f32(&x);
+                let t = Instant::now();
+                let residual = first.run_dense_stage(&src, pos, DenseStageEnd::Transfer)?;
+                first_ns += t.elapsed().as_nanos();
+                bytes += residual.len();
+                let t = Instant::now();
+                // Allow one downstream chunk while the upstream GPU computes the next.
+                if pipeline && index > 0 {
+                    last.stream().synchronize()?;
+                }
+                let final_piece = index + 1 == pieces;
+                let end = if final_piece || trial == Trial::Serial {
+                    heads += 1;
+                    DenseStageEnd::Logits
+                } else {
+                    DenseStageEnd::CacheOnly
+                };
+                last.run_dense_stage(&residual, pos, end)?;
+                if !pipeline || final_piece {
+                    last.stream().synchronize()?;
+                }
+                last_ns += t.elapsed().as_nanos();
+                pos += batch.len();
+            }
+            if i == 0 {
+                assert_eq!(heads, if trial == Trial::Serial { pieces } else { 1 });
+                eprintln!("pieces={pieces} prompt_heads={heads}");
+            }
+            let picked = pick.then(|| last.dense_stage_pick()).transpose()?;
+            let logits = read_full
+                .then(|| read_logits_row(last.stream(), last.logits_row(), spec.vocab))
+                .transpose()?;
+            token = if let Some(row) = &logits {
+                assert!(row.iter().all(|x| x.is_finite()));
+                let host = crate::family::scoring::argmax_low_id(row).expect("finite row");
+                if let Some(id) = picked {
+                    assert_eq!(host, id, "greedy mismatch at {i}");
+                }
+                host
+            } else {
+                picked.expect("compact result")
+            };
+            let elapsed = now.elapsed().as_nanos();
+            draws += 1;
+            text.push_str(&decoder.push(token)?);
+            if !visible
+                && text
+                    .split_once("to=user<|message|>")
+                    .is_some_and(|(_, s)| !s.trim().is_empty())
+            {
+                visible = true;
+                eprintln!("visible_ns={}", begin.elapsed().as_nanos());
+            }
+            if let Some(row) = logits {
+                digest.update(le_f32(&row));
+                if i == 0 {
+                    eprintln!("initial_sha256={:x}", digest.clone().finalize());
+                }
+            }
+            eprintln!(
+                "row={i} ns={elapsed} first_ns={first_ns} last_ns={last_ns} bytes={bytes} token={token}"
+            );
+            if bundle.eos_token_ids().contains(&token) {
+                break;
+            }
+        }
+        text.push_str(&decoder.finish()?);
+        let answer = text
+            .split_once("to=user<|message|>")
+            .map(|(_, s)| s.split("<|").next().unwrap().trim())
+            .unwrap_or_default();
+        let total_ns = begin.elapsed().as_nanos();
+        let hash = if read_full {
+            format!("{:x}", digest.finalize())
+        } else {
+            "omitted".into()
+        };
+        let after = b.buffer_requests().ranged_d2h;
+        let reads = |n| after.get(&n).copied().unwrap_or(0) - before.get(&n).copied().unwrap_or(0);
+        let full = reads(spec.vocab * size_of::<f32>());
+        let pairs = reads(crate::kernels::cuda::resident::step_params::RESULT_PAIR_BYTES);
+        eprintln!("draws={draws} heads={heads} full_reads={full} pair_reads={pairs}");
+        assert_eq!(full, if read_full { draws } else { 0 });
+        assert_eq!(pairs, if pick { draws } else { 0 });
+        eprintln!(
+            "total_ns={total_ns} logits_sha256={hash} eos={} answer={answer:?}",
+            bundle.eos_token_ids().contains(&token)
+        );
+        assert!(bundle.eos_token_ids().contains(&token));
+        assert_eq!(
+            answer.trim_end_matches('.'),
+            if long { "JADE" } else { "Paris" }
+        );
+        Ok(())
     }
 
     #[test]

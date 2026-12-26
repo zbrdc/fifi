@@ -575,7 +575,13 @@ fn gemm_q_all_five_types_match_fp64_reference_and_preserve_canaries() {
         let y_scale_host: Vec<f32> = (0..m).map(|j| 0.25 + 0.01 * (j % 17) as f32).collect();
         let y_scale_buf = testkit::upload_f32(&ctx, &y_scale_host);
 
-        for ty in GemmQType::ALL {
+        let widths = [1, nsm.div_ceil(2) as i32];
+        for (ty, partition) in GemmQType::ALL
+            .into_iter()
+            .map(|ty| (ty, None))
+            .chain(widths.into_iter().map(|sms| (GemmQType::Q4K, Some(sms))))
+        {
+            ctx.q4k_partition_sms.set(partition);
             let w_host = make_weights(ty, n, k, 0x2000_0001 + (ci as u64) * 17 + ty.ggml() as u64);
             let w_buf = testkit::upload_bytes(&ctx, &w_host);
             let dst_total = m * ld * 4;

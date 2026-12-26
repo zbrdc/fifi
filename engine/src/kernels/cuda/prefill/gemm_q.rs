@@ -733,6 +733,11 @@ impl CudaContext {
             None => None,
         };
         let raw = GemmQDenseRaw {
+            #[cfg(test)]
+            partition_sms: self
+                .q4k_partition_sms
+                .get()
+                .filter(|_| call.ty == GemmQType::Q4K),
             w: self.raw_range(&call.w)?,
             y: self.raw_range(&call.y)?,
             dst: self.raw_range(&call.dst)?,

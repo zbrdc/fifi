@@ -111,10 +111,17 @@ int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_args *args,
                                 void *stream, int *out_stage);
 
 #ifdef INFERENCE_CUDA_ARMS_QUALIFICATION
-/* Same guards and packing; each output tile reduces its entire K in one CTA. */
+/* Same guards and packing; each output tile reduces its entire K in one CTA.
+ * Mutually exclusive with a nonzero partition_sms override. */
 int inference_cuda_gemm_q_dense_full_k(const inference_cuda_gemm_q_dense_args *args,
                                        void *stream, int *out_stage);
 #endif
+
+/* Q4_K qualification control. 0 keeps the device plan; a positive width no
+ * larger than the physical SM count fixes the reduction schedule across cards.
+ * Mutually exclusive with inference_cuda_gemm_q_dense_full_k. */
+int inference_cuda_gemm_q_dense_partitioned(const inference_cuda_gemm_q_dense_args *args,
+                                            void *stream, int *out_stage, int partition_sms);
 
 typedef struct inference_cuda_gemm_q_build_ids_args {
     /* Router ids [m][top_k], read-only (4-byte aligned). */

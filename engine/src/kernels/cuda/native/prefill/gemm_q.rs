@@ -227,6 +227,13 @@ unsafe extern "C" {
         stream: *mut c_void,
         out_stage: *mut c_int,
     ) -> c_int;
+    #[cfg(test)]
+    fn inference_cuda_gemm_q_dense_partitioned(
+        args: *const GemmQDenseArgsRaw,
+        stream: *mut c_void,
+        out_stage: *mut c_int,
+        partition_sms: c_int,
+    ) -> c_int;
     #[link_name = "inference_cuda_gemm_q_build_ids"]
     fn gemm_q_build_ids_raw(
         args: *const GemmQBuildIdsArgsRaw,
@@ -294,6 +301,8 @@ pub(in crate::kernels::cuda) struct GemmQDenseRaw<'a> {
     pub(in crate::kernels::cuda) dst: RawRange<'a>,
     pub(in crate::kernels::cuda) fixup: RawRange<'a>,
     pub(in crate::kernels::cuda) y_scale: Option<RawRange<'a>>,
+    #[cfg(test)]
+    pub(in crate::kernels::cuda) partition_sms: Option<c_int>,
     pub(in crate::kernels::cuda) ints: GemmQDenseInts,
 }
 
@@ -488,6 +497,17 @@ pub(in crate::kernels::cuda) fn gemm_q_dense_launch(
     // call, aligned, and written ranges (`dst`, `fixup`) disjoint from every other range. The C
     // entry repeats shape, alignment, overlap, and fixup-capacity checks before enqueueing any
     // kernel. `args` and `stream` are live across the call.
+    #[cfg(all(test, feature = "cuda-arms-qualification"))]
+    if io.partition_sms.is_some() && full_k_requested() {
+        return Err(invalid_argument());
+    }
+    #[cfg(test)]
+    if let Some(sms) = io.partition_sms {
+        let status = unsafe {
+            inference_cuda_gemm_q_dense_partitioned(&args, stream.as_ptr(), &mut stage, sms)
+        };
+        return checked(status, stage);
+    }
     let status = unsafe { launch(&args, stream.as_ptr(), &mut stage) };
     checked(status, stage)?;
     #[cfg(all(test, feature = "cuda-arms-qualification"))]

@@ -325,6 +325,20 @@ impl LoopStep<'_> {
         )
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_prefill_attention_partition(
+        &mut self,
+        sm_count: usize,
+    ) -> Result<(), EngError> {
+        if sm_count == 0 || sm_count > self.ctx.device_multiprocessors()? {
+            return Err(EngError::BadRequest(
+                "invalid prefill partition width".into(),
+            ));
+        }
+        self.rows.nsm = sm_count;
+        Ok(())
+    }
+
     /// The prompt: `embed_rows` holds `[m][stream_width]`, token `t` at position `p0 + t`. Every
     /// chunk walks the visits; the head runs on the last row, so `logits_row` is the next
     /// token's row, as after a decode step.

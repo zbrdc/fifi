@@ -245,6 +245,11 @@ extern "C" int inference_cuda_gemm_q_dense_full_k(const inference_cuda_gemm_q_de
 
 extern "C" int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_args *args,
                                            void *stream, int *out_stage) {
+    return inference_cuda_gemm_q_dense_partitioned(args, stream, out_stage, 0);
+}
+
+extern "C" int inference_cuda_gemm_q_dense_partitioned(
+        const inference_cuda_gemm_q_dense_args *args, void *stream, int *out_stage, int partition_sms) {
     try {
         report_stage(out_stage, INFERENCE_CUDA_STAGE_NONE);
         const WeightSpec spec = (args != nullptr) ? weight_spec(args->type) : WeightSpec{0, 0, 0, 0u};
@@ -256,6 +261,14 @@ extern "C" int inference_cuda_gemm_q_dense(const inference_cuda_gemm_q_dense_arg
         failure.record(query_device_info(&dev), INFERENCE_CUDA_STAGE_LAUNCH);
         if (failure.ok() && (dev.cc_major < 8 || dev.nsm <= 0)) {
             failure.record(cudaErrorNotSupported, INFERENCE_CUDA_STAGE_LAUNCH);
+        }
+        // Keep the device query and all capacity checks. Only the reduction partition
+        // changes, and the Stream-K grid must still fit the actual device.
+        if (failure.ok() && partition_sms != 0) {
+            if (gemm_q_ampere::dense_full_k || args->type != INFERENCE_CUDA_TYPE_Q4_K || partition_sms < 1 || partition_sms > dev.nsm) {
+                return INFERENCE_CUDA_INVALID_ARGUMENT;
+            }
+            dev.nsm = partition_sms;
         }
         if (failure.ok()) {
             size_t required = 0u;
