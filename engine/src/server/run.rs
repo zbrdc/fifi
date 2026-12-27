@@ -1253,7 +1253,6 @@ fn start_muse_glimmer(
                 spec.final_logit_softcapping, spec.logit_scale
             ),
             serial_lattice: Some(1),
-            set_batched_window: true,
             init_plan_spec,
             dflash2,
         };
@@ -1439,7 +1438,6 @@ fn start_flint(
                 pos_enc: flint.position_encoding(),
                 ready_suffix: String::new(),
                 serial_lattice: None,
-                set_batched_window: false,
                 init_plan_spec,
                 dflash2: None,
             };

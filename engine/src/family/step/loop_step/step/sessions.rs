@@ -1176,8 +1176,7 @@ impl LoopStep<'_> {
         )
     }
 
-    /// Controls multi-sequence batching for a family whose served batched-window parity is
-    /// not yet qualified (Muse Glimmer defaults off until those gates pass).
+    /// Overrides multi-sequence batched decode window enablement for this step.
     pub(crate) fn set_batched_window(&mut self, enabled: bool) {
         self.batched_window = enabled;
     }

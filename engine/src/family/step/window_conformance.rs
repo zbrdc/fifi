@@ -76,10 +76,13 @@ pub(crate) enum WindowConformance {
 /// `doc/reference/window-parity-sweep.md` pooled section and the `EXACT_BATCH_ROWS` doc in
 /// `step/mod.rs`) found 5 to 8 of 8 rows differing per session, max absolute logit difference
 /// 0.164 to 1.025, and 4 of 160 greedy flips, while the dense synthetic per-operation proof
-/// stays exact for 1..=8. Muse Glimmer CUDA also runs on `LoopStep` (`family/step/loop_step/serve.rs`:
-/// `open_muse_glimmer_planned`, `set_batched_window`); its RTX 3090 four-session pooled
-/// measurement (2026-12-20, `doc/reference/window-parity-sweep.md`, `e2e-pooled-bench-evidence/`)
-/// changed greedy output in 2 of 4 sessions, so `LoopStepCard` remains `Unverified` above width 1.
+/// stays exact for 1..=8. Muse Glimmer CUDA also runs on `LoopStep`
+/// (`family/step/loop_step/serve.rs`). After fixing F16 split-KV `min_keys`
+/// (`multi_row_attend_min_keys`) and final RMSNorm dispatch (`launch_rmsnorm_q8`), the 2026-12-27
+/// four-session Muse Glimmer 1.5 RTX 3090 measurement (`doc/reference/window-parity-sweep.md`,
+/// `#172`) matched single-row decode bit-exact (`greedy_flips=0`, `max_abs_diff=0.000000`),
+/// replacing the 2026-12-20 2-of-4 greedy mismatch. `LoopStepCard` remains `Unverified` above
+/// width 1 because routed Qwen3.6 still lacks a qualified bound under the weakest-class rule.
 /// The resident `run_window_body`, Flash-Next, Nemotron35, Gemma4 Bolt and Qwen3.6 MLX pooled
 /// routes have no landed receipt at all.
 const TABLE: [(WindowPath, [WindowConformance; EXACT_BATCH_ROWS]); 6] = [

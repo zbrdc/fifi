@@ -544,7 +544,6 @@ pub(crate) struct PureAttnCardDesc {
     pub(crate) pos_enc: crate::family::step::layout::PositionEncoding,
     pub(crate) ready_suffix: String,
     pub(crate) serial_lattice: Option<usize>,
-    pub(crate) set_batched_window: bool,
     pub(crate) init_plan_spec: crate::family::step::dormant_exec::StepPlanSpec,
     pub(crate) dflash2: Option<crate::family::step::spec_host::Dflash2ServeOptions>,
 }
@@ -622,18 +621,6 @@ pub(crate) fn start_pure_attn_card(
             |q8| build_spec(slack, q8),
         )?;
         step.configure_dormant_identity(gguf.header(), true)?;
-        if desc.set_batched_window {
-            let explicit_batched =
-                std::env::var("FIFI_STEP_BATCHED_WINDOW")
-                    .ok()
-                    .is_some_and(|value| {
-                        matches!(
-                            value.trim().to_ascii_lowercase().as_str(),
-                            "1" | "true" | "on" | "yes"
-                        )
-                    });
-            step.set_batched_window(explicit_batched);
-        }
         let numeric_path = step.numeric_path();
         let rows = step.cache_rows();
         let kv_fmt = step.kv_format_label();

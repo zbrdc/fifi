@@ -1264,7 +1264,14 @@ mod cuda_tests {
         let ones_h = vec![1.0_f32; h];
         let ones_hd = vec![1.0_f32; hd];
         let scaled_out_norm = vec![spec.logit_scale.expect("logit_scale"); h];
-        weights_vec.push(synth_q4k_weight(&ctx, "output.weight", vocab, h, 101, 0.01));
+        weights_vec.push(synth_q4k_weight(
+            &ctx,
+            "output.weight",
+            vocab,
+            h,
+            101,
+            0.0005,
+        ));
         weights_vec.push(synth_raw_f32(&ctx, "output_norm.weight", &scaled_out_norm));
         for b in 0..spec.block_count {
             let s = format!("blk.{b}");
@@ -1449,7 +1456,23 @@ mod cuda_tests {
                             "width={width} session={s} win={w}: logit bit mismatch got={a} exp={b}"
                         );
                     }
-                    let exp_tok = top5(expected)[0].0 as u32;
+                    let mut best = 0usize;
+                    for i in 1..expected.len() {
+                        if expected[i] > expected[best] {
+                            best = i;
+                        }
+                    }
+                    let exp_tok = best as u32;
+                    if w == 0 && s == 0 {
+                        let (mut min_v, mut max_v) = (f32::INFINITY, f32::NEG_INFINITY);
+                        for &v in expected {
+                            min_v = min_v.min(v);
+                            max_v = max_v.max(v);
+                        }
+                        eprintln!(
+                            "synthetic_muse_window width={width} s=0 win=0 logit range=[{min_v:.4}, {max_v:.4}] top1={exp_tok}"
+                        );
+                    }
                     if drawn[s] != exp_tok {
                         greedy_flips += 1;
                     }
