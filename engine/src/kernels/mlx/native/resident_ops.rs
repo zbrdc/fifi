@@ -938,26 +938,16 @@ impl Context {
         Ok(state.resident(output, dtype, layout.shape, byte_len))
     }
 
-    /// `q8_flash_prefill`: the flash prefill attention as ONE fused Metal kernel - the
-    /// classic scalar FlashAttention form (one thread per query row and head, online
-    /// softmax state in registers, one causal pass over the Q8 KV cache with the dequant
-    /// fused into the loads). The query arrives UNSCALED and `scale` carries 1/sqrt(d);
-    /// `len` names the valid keys including this chunk (= q_offset + rows), so one compiled
-    /// program serves every length. The layout is the shared `quantized_attention_prefix`
-    /// validation with the causal bound; the output is [1, H, rows, D] in the query dtype.
-    /// The shim frees every handle on every path, as the decode shim
-    /// does.
+    /// The shared attention float path uses the vendor fused SDPA kernel
+    /// (`mask_arr`, `sinks`, `force_fused`, `fast.h`). `mask` is additive
+    /// `[T, S]` (`0` keeps, `-inf` drops) in a float dtype promotable to Q, or
+    /// `None` with a mode string. `sinks` are `[Hq]` raw logits per query head
+    /// without folding, in any float dtype promotable to the output dtype.
+    /// Output is `[1, Hq, T, D]` in Q dtype.
     #[allow(
         clippy::too_many_arguments,
-        reason = "the signature family of the decode attention: len, group_size, and bits \
-                 name the same quantities and q_offset names the chunk position"
+        reason = "native fused SDPA ABI mirrors Q, K, V, scale, mask mode, optional mask, and optional sinks"
     )]
-    /// The shared attention float path: the vendor fused SDPA (mask_arr + sinks +
-    /// force_fused, fast.h). `mask` is additive [T, S] (0 keeps, -inf drops) in a
-    /// float dtype promotable to Q, or None with a mode string. Sinks are [Hq]
-    /// logits per query head without folding, in a float dtype that promotes to
-    /// the output dtype (raw F32 sinks are accepted only for F32 output).
-    /// Output [1, Hq, T, D], in Q dtype.
     pub(in crate::kernels::mlx) fn fused_sdpa(
         &mut self,
         queries: &ExecutionTensor,
