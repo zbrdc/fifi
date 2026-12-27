@@ -971,6 +971,13 @@ pub(crate) struct VmmGraphBinding {
     pub(crate) backing_generation: u64,
 }
 
+#[derive(Default)]
+struct CloseChunkOutcome {
+    still_mapped: bool,
+    quarantined: bool,
+    err: Option<EngError>,
+}
+
 /// Portable VMM backing core owning one reserved VA range and its per-chunk transactional
 /// physical mapping state machine.
 pub(crate) struct VmmBackingCore<D: VmmDriverOps, A: VmmAccountingHooks> {
@@ -1957,6 +1964,151 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
         self.gate.mark_closed();
     }
 
+    fn quarantine_chunk(&mut self, idx: usize, reason: &'static str) {
+        let chunk = &mut self.chunks[idx];
+        if let Some(tok) = chunk.physical_token.as_ref() {
+            self.hooks.mark_quarantined(tok, reason);
+        }
+        chunk.state = VmmChunkState::Quarantined;
+        chunk.quarantine_reason = Some(reason);
+        self.quarantine_events += 1;
+    }
+
+    fn drain_close_fences(&mut self) -> Result<(), EngError> {
+        // Exclude new readers even if buffer was already poisoned.
+        let mut st = self.gate.inner.lock().expect("VmmLeaseGate lock poisoned");
+        if st.active_leases > 0 {
+            return Err(EngError::BadRequest(format!(
+                "VMM close refused: {} active backing lease(s) still held",
+                st.active_leases
+            )));
+        }
+        st.mutating = true;
+        st.backing_generation = st.backing_generation.saturating_add(1);
+        let pending = std::mem::take(&mut st.pending_fences);
+        drop(st);
+
+        for (i, fence_id) in pending.iter().copied().enumerate() {
+            if let Err(err) = self.driver.wait_fence(fence_id) {
+                let mut st = self.gate.inner.lock().expect("VmmLeaseGate lock poisoned");
+                st.pending_fences.extend_from_slice(&pending[i..]);
+                st.mutating = false;
+                st.poisoned = true;
+                return Err(err.into_eng_error("cuda vmm close drain"));
+            }
+        }
+        Ok(())
+    }
+
+    fn release_chunk_physical(
+        &mut self,
+        idx: usize,
+        quarantine_reason: &'static str,
+        err_op: &'static str,
+    ) -> Result<(), EngError> {
+        let Some(handle) = self.chunks[idx].handle else {
+            return Ok(());
+        };
+        match self.driver.release_physical(handle) {
+            Ok(()) => {
+                let chunk = &mut self.chunks[idx];
+                if let Some(tok) = chunk.physical_token.take() {
+                    self.hooks.release_physical(tok);
+                }
+                chunk.handle = None;
+                chunk.state = VmmChunkState::Unallocated;
+                chunk.occupied_bytes = 0;
+                chunk.tenant_epoch = 0;
+                self.confirmed_releases += 1;
+                Ok(())
+            }
+            Err(err) => {
+                self.quarantine_chunk(idx, quarantine_reason);
+                Err(err.into_eng_error(err_op))
+            }
+        }
+    }
+
+    fn close_chunk(&mut self, idx: usize) -> CloseChunkOutcome {
+        // Never retry unmap or release on an already-quarantined chunk. This preserves
+        // fail-closed physical commitments and prevents double-release hazards.
+        if self.chunks[idx].state == VmmChunkState::Quarantined {
+            return CloseChunkOutcome {
+                still_mapped: self.chunks[idx].mapping_count > 0,
+                quarantined: true,
+                err: None,
+            };
+        }
+        if self.driver.is_terminal() {
+            if self.chunks[idx].state.is_physically_committed() {
+                self.quarantine_chunk(idx, "close_backend_became_terminal");
+                return CloseChunkOutcome {
+                    still_mapped: self.chunks[idx].mapping_count > 0,
+                    quarantined: true,
+                    err: None,
+                };
+            }
+            return CloseChunkOutcome::default();
+        }
+        if self.chunks[idx].mapping_count > 0 {
+            let chunk_va = self.chunk_va(idx);
+            let _ = self.driver.set_access_none(chunk_va, self.chunk_bytes);
+            match self.driver.unmap_chunk(chunk_va, self.chunk_bytes) {
+                Ok(()) => {
+                    let chunk = &mut self.chunks[idx];
+                    chunk.mapping_count = chunk.mapping_count.saturating_sub(1);
+                }
+                Err(err) => {
+                    self.quarantine_chunk(idx, "close_cuMemUnmap_failed");
+                    return CloseChunkOutcome {
+                        still_mapped: true,
+                        quarantined: true,
+                        err: Some(err.into_eng_error("cuda vmm close unmap")),
+                    };
+                }
+            }
+        }
+        if self.chunks[idx].mapping_count == 0 && self.chunks[idx].external_ref_count == 0 {
+            if let Err(err) = self.release_chunk_physical(
+                idx,
+                "close_cuMemRelease_failed",
+                "cuda vmm close release",
+            ) {
+                return CloseChunkOutcome {
+                    still_mapped: false,
+                    quarantined: true,
+                    err: Some(err),
+                };
+            }
+        } else if self.chunks[idx].handle.is_some() {
+            // External references remain: keep physical commitment intact.
+            self.chunks[idx].state = VmmChunkState::AllocatedUnmapped;
+        }
+        CloseChunkOutcome::default()
+    }
+
+    fn finish_close_va(
+        &mut self,
+        any_still_mapped: bool,
+        any_quarantined: bool,
+        first_err: &mut Option<EngError>,
+    ) {
+        if !any_still_mapped && !any_quarantined && !self.va_released {
+            match self.driver.free_va(self.va_base, self.reserved_va_bytes) {
+                Ok(()) => {
+                    self.va_released = true;
+                    self.hooks
+                        .on_va_released(self.reserved_va_bytes as u64, self.logical_bytes as u64);
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        *first_err = Some(err.into_eng_error("cuda vmm free_va"));
+                    }
+                }
+            }
+        }
+    }
+
     /// Explicit, ordered asynchronous-safe teardown: excludes new readers, verifies zero active
     /// leases, drains all recorded completion fences, unmaps and releases non-quarantined physical
     /// handles (never retrying already-quarantined handles and conservatively quarantining any
@@ -1980,130 +2132,21 @@ impl<D: VmmDriverOps, A: VmmAccountingHooks> VmmBackingCore<D, A> {
             ));
         }
 
-        // Exclude new readers even if buffer was already poisoned.
-        let mut st = self.gate.inner.lock().expect("VmmLeaseGate lock poisoned");
-        if st.active_leases > 0 {
-            return Err(EngError::BadRequest(format!(
-                "VMM close refused: {} active backing lease(s) still held",
-                st.active_leases
-            )));
-        }
-        st.mutating = true;
-        st.backing_generation = st.backing_generation.saturating_add(1);
-        let pending = std::mem::take(&mut st.pending_fences);
-        drop(st);
-
-        for (i, fence_id) in pending.iter().copied().enumerate() {
-            if let Err(err) = self.driver.wait_fence(fence_id) {
-                let mut st = self.gate.inner.lock().expect("VmmLeaseGate lock poisoned");
-                st.pending_fences.extend_from_slice(&pending[i..]);
-                st.mutating = false;
-                st.poisoned = true;
-                return Err(err.into_eng_error("cuda vmm close drain"));
-            }
-        }
+        self.drain_close_fences()?;
 
         let mut first_err: Option<EngError> = None;
         let mut any_still_mapped = false;
         let mut any_quarantined = false;
         for idx in 0..self.chunks.len() {
-            let chunk_va = self.chunk_va(idx);
-            let chunk = &mut self.chunks[idx];
-            // Never retry unmap or release on an already-quarantined chunk: preserves fail-closed
-            // physical commitments and prevents double-release hazards on indeterminate handles.
-            if chunk.state == VmmChunkState::Quarantined {
-                any_quarantined = true;
-                if chunk.mapping_count > 0 {
-                    any_still_mapped = true;
-                }
-                continue;
-            }
-            if self.driver.is_terminal() {
-                if chunk.state.is_physically_committed() {
-                    if let Some(tok) = chunk.physical_token.as_ref() {
-                        self.hooks
-                            .mark_quarantined(tok, "close_backend_became_terminal");
-                    }
-                    chunk.state = VmmChunkState::Quarantined;
-                    chunk.quarantine_reason = Some("close_backend_became_terminal");
-                    self.quarantine_events += 1;
-                    any_quarantined = true;
-                    if chunk.mapping_count > 0 {
-                        any_still_mapped = true;
-                    }
-                }
-                continue;
-            }
-            if chunk.mapping_count > 0 {
-                let _ = self.driver.set_access_none(chunk_va, self.chunk_bytes);
-                match self.driver.unmap_chunk(chunk_va, self.chunk_bytes) {
-                    Ok(()) => {
-                        chunk.mapping_count = chunk.mapping_count.saturating_sub(1);
-                    }
-                    Err(err) => {
-                        any_still_mapped = true;
-                        any_quarantined = true;
-                        if let Some(tok) = chunk.physical_token.as_ref() {
-                            self.hooks.mark_quarantined(tok, "close_cuMemUnmap_failed");
-                        }
-                        chunk.state = VmmChunkState::Quarantined;
-                        chunk.quarantine_reason = Some("close_cuMemUnmap_failed");
-                        self.quarantine_events += 1;
-                        if first_err.is_none() {
-                            first_err = Some(err.into_eng_error("cuda vmm close unmap"));
-                        }
-                        continue;
-                    }
-                }
-            }
-            if chunk.mapping_count == 0 && chunk.external_ref_count == 0 {
-                if let Some(handle) = chunk.handle {
-                    match self.driver.release_physical(handle) {
-                        Ok(()) => {
-                            if let Some(tok) = chunk.physical_token.take() {
-                                self.hooks.release_physical(tok);
-                            }
-                            chunk.handle = None;
-                            chunk.state = VmmChunkState::Unallocated;
-                            chunk.occupied_bytes = 0;
-                            chunk.tenant_epoch = 0;
-                            self.confirmed_releases += 1;
-                        }
-                        Err(err) => {
-                            any_quarantined = true;
-                            if let Some(tok) = chunk.physical_token.as_ref() {
-                                self.hooks
-                                    .mark_quarantined(tok, "close_cuMemRelease_failed");
-                            }
-                            chunk.state = VmmChunkState::Quarantined;
-                            chunk.quarantine_reason = Some("close_cuMemRelease_failed");
-                            self.quarantine_events += 1;
-                            if first_err.is_none() {
-                                first_err = Some(err.into_eng_error("cuda vmm close release"));
-                            }
-                        }
-                    }
-                }
-            } else if chunk.handle.is_some() {
-                // External references remain: keep physical commitment intact.
-                chunk.state = VmmChunkState::AllocatedUnmapped;
+            let outcome = self.close_chunk(idx);
+            any_still_mapped |= outcome.still_mapped;
+            any_quarantined |= outcome.quarantined;
+            if first_err.is_none() {
+                first_err = outcome.err;
             }
         }
 
-        if !any_still_mapped && !any_quarantined && !self.va_released {
-            match self.driver.free_va(self.va_base, self.reserved_va_bytes) {
-                Ok(()) => {
-                    self.va_released = true;
-                    self.hooks
-                        .on_va_released(self.reserved_va_bytes as u64, self.logical_bytes as u64);
-                }
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err.into_eng_error("cuda vmm free_va"));
-                    }
-                }
-            }
-        }
+        self.finish_close_va(any_still_mapped, any_quarantined, &mut first_err);
 
         let mut st = self.gate.inner.lock().expect("VmmLeaseGate lock poisoned");
         st.mutating = false;
