@@ -5,13 +5,11 @@
 //! [`CudaContext::dsa_attend`] (`dsa_append_score` -> signed radix `qsa_select_signed` ->
 //! `dsa_gqa`) per row before projecting `out`.
 
-#![allow(dead_code, reason = "wired by NemoChonk LoopStep recipe in Slice 2C-3")]
-
-use super::super::rows::{Map, Out, Rows, StepIo};
+use super::super::rows::{Out, Rows, StepIo};
 use crate::EngError;
-use crate::kernels::cuda::DeviceBuffer;
 use crate::kernels::cuda::resident::block_ops::BlockOp;
 use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
+use crate::kernels::cuda::{DeviceBuffer, NativeWeight};
 
 const F32: usize = size_of::<f32>();
 
@@ -31,22 +29,6 @@ pub(crate) struct Names {
 }
 
 impl Names {
-    pub(crate) fn tensors(&self) -> [&str; 11] {
-        [
-            &self.q,
-            &self.k,
-            &self.v,
-            &self.out,
-            &self.idx_k,
-            &self.idx_q_b,
-            &self.idx_proj,
-            &self.idx_q_norm_w,
-            &self.idx_q_norm_b,
-            &self.idx_k_norm_w,
-            &self.idx_k_norm_b,
-        ]
-    }
-
     pub(crate) fn dense_tensors(&self) -> [&str; 7] {
         [
             &self.q,
@@ -57,21 +39,6 @@ impl Names {
             &self.idx_q_b,
             &self.idx_proj,
         ]
-    }
-
-    pub(crate) fn check(&self, map: &Map<'_>) -> Result<(), EngError> {
-        for name in self.dense_tensors() {
-            map.native(name)?;
-        }
-        for name in [
-            &self.idx_q_norm_w,
-            &self.idx_q_norm_b,
-            &self.idx_k_norm_w,
-            &self.idx_k_norm_b,
-        ] {
-            map.raw(name)?;
-        }
-        Ok(())
     }
 }
 
@@ -119,19 +86,22 @@ fn checked_f32_bytes(label: &str, a: usize, b: usize) -> Result<usize, EngError>
         .ok_or_else(|| EngError::BadRequest(format!("{label}: byte count overflows")))
 }
 
-/// Runs DSA sparse attention for `n` rows starting at cache position `p0` and writes `out`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn mix(
-    io: &StepIo<'_>,
-    names: &Names,
+struct CheckedWeights<'a> {
+    q: &'a NativeWeight,
+    k: &'a NativeWeight,
+    v: &'a NativeWeight,
+    o: &'a NativeWeight,
+    ik: &'a NativeWeight,
+    iq: &'a NativeWeight,
+    ip: &'a NativeWeight,
+}
+
+fn check_dims(
+    family: &str,
     dims: Dims,
-    x: Rows<'_>,
-    cache: Cache<'_>,
-    sc: &Scratch<'_>,
     n: usize,
     p0: usize,
-    out: &DeviceBuffer,
-) -> Result<(), EngError> {
+) -> Result<(usize, usize, usize), EngError> {
     let q_width = dims.heads.checked_mul(dims.head_dim);
     let kv_width = dims.kv_heads.checked_mul(dims.head_dim);
     let idx_q_width = dims.dsa_heads.checked_mul(dims.dsa_head_dim);
@@ -140,8 +110,7 @@ pub(crate) fn mix(
         (q_width, kv_width, idx_q_width, end_pos)
     else {
         return Err(EngError::BadRequest(format!(
-            "{}: DSA dimensions or position overflow",
-            io.family
+            "{family}: DSA dimensions or position overflow"
         )));
     };
     if n == 0
@@ -160,47 +129,71 @@ pub(crate) fn mix(
         || end_pos > dims.max_ctx
     {
         return Err(EngError::BadRequest(format!(
-            "{}: invalid DSA geometry or position range ({p0}..{end_pos} / {})",
-            io.family, dims.max_ctx
+            "{family}: invalid DSA geometry or position range ({p0}..{end_pos} / {})",
+            dims.max_ctx
         )));
     }
-    let x_f32 = x.f32.ok_or_else(|| {
-        EngError::BadRequest(format!(
-            "{}: DSA indexer requires f32 input rows",
-            io.family
-        ))
-    })?;
-    let (q_w, k_w, v_w, o_w) = (
-        io.native(&names.q)?,
-        io.native(&names.k)?,
-        io.native(&names.v)?,
-        io.native(&names.out)?,
-    );
-    let (ik_w, iq_w, ip_w) = (
-        io.native(&names.idx_k)?,
-        io.native(&names.idx_q_b)?,
-        io.native(&names.idx_proj)?,
-    );
-    if q_w.k() != dims.hidden
-        || k_w.k() != dims.hidden
-        || v_w.k() != dims.hidden
-        || iq_w.k() != dims.hidden
-        || ik_w.k() != dims.hidden
-        || ip_w.k() != dims.hidden
-        || q_w.n_rows() != q_width
-        || k_w.n_rows() != kv_width
-        || v_w.n_rows() != kv_width
-        || iq_w.n_rows() != idx_q_width
-        || ik_w.n_rows() != dims.dsa_head_dim
-        || ip_w.n_rows() != dims.dsa_heads
-        || o_w.k() != q_width
-        || o_w.n_rows() != dims.hidden
+    Ok((q_width, kv_width, idx_q_width))
+}
+
+fn load_checked_weights<'a>(
+    io: &StepIo<'a>,
+    names: &Names,
+    dims: Dims,
+    (q_width, kv_width, idx_q_width): (usize, usize, usize),
+) -> Result<CheckedWeights<'a>, EngError> {
+    let w = CheckedWeights {
+        q: io.native(&names.q)?,
+        k: io.native(&names.k)?,
+        v: io.native(&names.v)?,
+        o: io.native(&names.out)?,
+        ik: io.native(&names.idx_k)?,
+        iq: io.native(&names.idx_q_b)?,
+        ip: io.native(&names.idx_proj)?,
+    };
+    if [
+        (w.q, dims.hidden, q_width),
+        (w.k, dims.hidden, kv_width),
+        (w.v, dims.hidden, kv_width),
+        (w.iq, dims.hidden, idx_q_width),
+        (w.ik, dims.hidden, dims.dsa_head_dim),
+        (w.ip, dims.hidden, dims.dsa_heads),
+        (w.o, q_width, dims.hidden),
+    ]
+    .iter()
+    .any(|&(t, k, rows)| t.k() != k || t.n_rows() != rows)
     {
         return Err(EngError::BadRequest(format!(
             "{}: DSA weight shapes do not match geometry",
             io.family
         )));
     }
+    Ok(w)
+}
+
+/// Runs DSA sparse attention for `n` rows starting at cache position `p0` and writes `out`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mix(
+    io: &StepIo<'_>,
+    names: &Names,
+    dims: Dims,
+    x: Rows<'_>,
+    cache: Cache<'_>,
+    sc: &Scratch<'_>,
+    n: usize,
+    p0: usize,
+    out: &DeviceBuffer,
+) -> Result<(), EngError> {
+    let (q_width, kv_width, idx_q_width) = check_dims(io.family, dims, n, p0)?;
+    let x_f32 = x.f32.ok_or_else(|| {
+        EngError::BadRequest(format!(
+            "{}: DSA indexer requires f32 input rows",
+            io.family
+        ))
+    })?;
+    let w = load_checked_weights(io, names, dims, (q_width, kv_width, idx_q_width))?;
+    let (q_w, k_w, v_w, o_w) = (w.q, w.k, w.v, w.o);
+    let (ik_w, iq_w, ip_w) = (w.ik, w.iq, w.ip);
     let hidden_bytes = checked_f32_bytes("dsa hidden", n, dims.hidden)?;
     let h_one_bytes = checked_f32_bytes("dsa hidden row", 1, dims.hidden)?;
     let q_bytes = checked_f32_bytes("dsa q", n, q_width)?;
