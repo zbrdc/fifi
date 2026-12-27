@@ -942,75 +942,9 @@ impl CudaContext {
         same_rows("decode", shape.m, n)?;
         // Each row's planes hold its own cells; the call's `shape.cells` is not read.
         let cells = call.rows.min_cells();
-        let group_ok = shape.n_head == shape.n_kv_head * GROUP
-            || shape.n_head == shape.n_kv_head * 4
-            || (shape.head_dim == 128 && shape.n_head == shape.n_kv_head * 16);
-        let shape_ok = group_ok
-            && (1..=64).contains(&shape.n_kv_head)
-            && (shape.head_dim == 128 || shape.head_dim == 256)
-            && (1..(1 << 30)).contains(&cells)
-            && (1..=128).contains(&call.split.max_splits)
-            && call.split.min_keys >= 64
-            && call.split.min_keys.is_multiple_of(64)
-            && call.split.min_keys <= (1 << 20)
-            && call.scale > 0.0
-            && call.scale < 1e30;
-        let span_ok = call.span.window >= 0
-            && call.span.ring >= 0
-            && (call.span.ring == 0
-                || (call.span.window > 0
-                    && call.span.ring <= cells as i64
-                    && call.span.ring >= call.span.window));
-        if !(shape_ok && span_ok) {
-            return Err(rule(
-                "shape",
-                "the geometry, split plan or span is outside the limits",
-            ));
-        }
-        let f = size_of::<f32>();
-        let width = shape.n_head * shape.head_dim;
-        require_fit("q", &call.q, n * width * f, 16)?;
-        require_fit("out", &call.out, n * width * f, 4)?;
-        let part_bytes =
-            attn_q8_part_bytes_for(n, shape.n_head, shape.head_dim, call.split.max_splits)?;
-        require_fit("part", &call.part, part_bytes, 16)?;
-        let plane = Kv8Shape::linear(
-            n,
-            shape.n_kv_head,
-            shape.head_dim,
-            cells,
-            Kv8CodeScale::StoredHalf,
-        );
-        check_planes(call.rows, &plane, false)?;
-        let proj_bytes = match &call.proj {
-            Some(proj) => {
-                if shape.ld < shape.n_head * 2 * shape.head_dim {
-                    return Err(rule("shape", "ld does not hold the gate columns"));
-                }
-                let bytes = ((n - 1) * shape.ld + shape.n_head * 2 * shape.head_dim) * f;
-                require_fit("proj", proj, bytes, 4)?;
-                bytes
-            }
-            None => 0,
-        };
-        let out = Claim::of("out", &call.out, n * width * f);
-        let part = Claim::of("part", &call.part, part_bytes);
-        require_apart(&out, &part)?;
-        require_apart(&out, &Claim::of("q", &call.q, n * width * f))?;
-        require_apart(&part, &Claim::of("q", &call.q, n * width * f))?;
-        if let Some(proj) = &call.proj {
-            let claim = Claim::of("proj", proj, proj_bytes);
-            require_apart(&out, &claim)?;
-            require_apart(&part, &claim)?;
-        }
-        let per_cell = (
-            shape.n_kv_head * shape.head_dim,
-            shape.n_kv_head * (shape.head_dim / QUANT_GROUP) * 2,
-        );
-        apart_from_table(call.rows, "out", &call.out, n * width * f)?;
-        apart_from_table(call.rows, "part", &call.part, part_bytes)?;
-        apart_from_rows_per_cell(call.rows, "out", &call.out, n * width * f, per_cell)?;
-        apart_from_rows_per_cell(call.rows, "part", &call.part, part_bytes, per_cell)?;
+        check_decode_multi_geometry(shape, cells, call.scale)?;
+        check_decode_multi_split_span(&call, cells)?;
+        check_decode_multi_ranges(&call, n, cells)?;
         let raw = DecodeMultiRaw {
             q: self.raw_range(&call.q)?,
             proj: call.proj.as_ref().map(|p| self.raw_range(p)).transpose()?,
@@ -1030,6 +964,102 @@ impl CudaContext {
             attn_decode_q8_multi_launch(raw_stream, raw)
         })
     }
+}
+
+fn check_decode_multi_geometry(
+    shape: &AttnQ8Shape,
+    cells: usize,
+    scale: f32,
+) -> Result<(), EngError> {
+    let group_ok = shape.n_head == shape.n_kv_head * GROUP
+        || shape.n_head == shape.n_kv_head * 4
+        || (shape.head_dim == 128 && shape.n_head == shape.n_kv_head * 16);
+    let shape_ok = group_ok
+        && (1..=64).contains(&shape.n_kv_head)
+        && (shape.head_dim == 128 || shape.head_dim == 256)
+        && (1..(1 << 30)).contains(&cells)
+        && scale > 0.0
+        && scale < 1e30;
+    if !shape_ok {
+        return Err(rule(
+            "shape",
+            "the geometry, split plan or span is outside the limits",
+        ));
+    }
+    Ok(())
+}
+
+fn check_decode_multi_split_span(call: &DecodeMultiCall<'_>, cells: usize) -> Result<(), EngError> {
+    let split_ok = (1..=128).contains(&call.split.max_splits)
+        && call.split.min_keys >= 64
+        && call.split.min_keys.is_multiple_of(64)
+        && call.split.min_keys <= (1 << 20);
+    let span_ok = call.span.window >= 0
+        && call.span.ring >= 0
+        && (call.span.ring == 0
+            || (call.span.window > 0
+                && call.span.ring <= cells as i64
+                && call.span.ring >= call.span.window));
+    if !(split_ok && span_ok) {
+        return Err(rule(
+            "shape",
+            "the geometry, split plan or span is outside the limits",
+        ));
+    }
+    Ok(())
+}
+
+fn check_decode_multi_ranges(
+    call: &DecodeMultiCall<'_>,
+    n: usize,
+    cells: usize,
+) -> Result<(), EngError> {
+    let shape = &call.shape;
+    let f = size_of::<f32>();
+    let width = shape.n_head * shape.head_dim;
+    require_fit("q", &call.q, n * width * f, 16)?;
+    require_fit("out", &call.out, n * width * f, 4)?;
+    let part_bytes =
+        attn_q8_part_bytes_for(n, shape.n_head, shape.head_dim, call.split.max_splits)?;
+    require_fit("part", &call.part, part_bytes, 16)?;
+    let plane = Kv8Shape::linear(
+        n,
+        shape.n_kv_head,
+        shape.head_dim,
+        cells,
+        Kv8CodeScale::StoredHalf,
+    );
+    check_planes(call.rows, &plane, false)?;
+    let proj_bytes = match &call.proj {
+        Some(proj) => {
+            if shape.ld < shape.n_head * 2 * shape.head_dim {
+                return Err(rule("shape", "ld does not hold the gate columns"));
+            }
+            let bytes = ((n - 1) * shape.ld + shape.n_head * 2 * shape.head_dim) * f;
+            require_fit("proj", proj, bytes, 4)?;
+            bytes
+        }
+        None => 0,
+    };
+    let out = Claim::of("out", &call.out, n * width * f);
+    let part = Claim::of("part", &call.part, part_bytes);
+    require_apart(&out, &part)?;
+    require_apart(&out, &Claim::of("q", &call.q, n * width * f))?;
+    require_apart(&part, &Claim::of("q", &call.q, n * width * f))?;
+    if let Some(proj) = &call.proj {
+        let claim = Claim::of("proj", proj, proj_bytes);
+        require_apart(&out, &claim)?;
+        require_apart(&part, &claim)?;
+    }
+    let per_cell = (
+        shape.n_kv_head * shape.head_dim,
+        shape.n_kv_head * (shape.head_dim / QUANT_GROUP) * 2,
+    );
+    apart_from_table(call.rows, "out", &call.out, n * width * f)?;
+    apart_from_table(call.rows, "part", &call.part, part_bytes)?;
+    apart_from_rows_per_cell(call.rows, "out", &call.out, n * width * f, per_cell)?;
+    apart_from_rows_per_cell(call.rows, "part", &call.part, part_bytes, per_cell)?;
+    Ok(())
 }
 
 impl CudaContext {
