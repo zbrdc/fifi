@@ -78,12 +78,8 @@ constant constexpr float kMxfp4Values[16] = {
     0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f,
 };
 
-// Halved UE8M0 scale matching weights/gguf_dequant.rs::mxfp4 and CUDA gguf_decode.cuh::Mxfp4.
-static inline float mxfp4_scale(uchar e_byte) {
-  const uint e = uint(e_byte);
-  const uint bits = (e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23u);
-  return as_type<float>(bits);
-}
+// Exact power-of-two inverse of the 2^24 boost used for subnormal UE8M0 scales (e < 2).
+constant constexpr float kMxfp4SubInvBoost = 5.9604644775390625e-8f; // 2^-24
 
 static inline void scale_min_k4(device const uchar *scales, uint g, thread uint &sc,
                                 thread uint &mn) {
@@ -1241,6 +1237,9 @@ struct DotQ6K {
 };
 
 // MXFP4 (32 vals, 17 bytes/block): odd block stride requires byte-safe `uchar` loads throughout.
+// Subnormal UE8M0 exponents (e < 2 -> 2^-128, 2^-127) are accumulated with a 2^24 normal boost
+// into `acc_sub` and scaled down by 2^-24 on reduction so Apple Silicon GPU FP32 FTZ does not
+// zero out normal dot products.
 struct DotMxfp4 {
   static inline float dot(device const uchar *wrow, device const float *xrow, uint cols, uint lane,
                           thread bool &bad) {
@@ -1248,13 +1247,31 @@ struct DotMxfp4 {
     const uint byte_idx = lane & 15u;
     const uint shift = 4u * (lane >> 4u);
     float acc = 0.0f;
+    float acc_sub = 0.0f;
+    bool has_sub = false;
     for (uint b = 0u; b < n_blocks; ++b) {
       device const uchar *blk = wrow + size_t(b) * 17u;
-      const float d = mxfp4_scale(blk[0]);
-      bad |= !isfinite(d);
+      const uint e = uint(blk[0]);
       const uint nib = (uint(blk[1u + byte_idx]) >> shift) & 0x0Fu;
-      const float w = kMxfp4Values[nib] * d;
-      acc = fma(w, xrow[b * 32u + lane], acc);
+      const float kv = kMxfp4Values[nib];
+      const float xv = xrow[b * 32u + lane];
+      if (e >= 2u) {
+        const float d = as_type<float>((e - 1u) << 23u);
+        bad |= !isfinite(d);
+        acc = fma(kv * d, xv, acc);
+      } else {
+        has_sub = true;
+        const float d_hi = as_type<float>((e + 23u) << 23u);
+        acc_sub = fma(kv * d_hi, xv, acc_sub);
+      }
+    }
+    if (simd_any(has_sub)) {
+      for (uint mask = kLanes / 2u; mask > 0u; mask >>= 1u) {
+        acc_sub += simd_shuffle_xor(acc_sub, ushort(mask));
+      }
+      if (lane == 0u) {
+        acc += acc_sub * kMxfp4SubInvBoost;
+      }
     }
     return acc;
   }
@@ -1266,6 +1283,11 @@ struct DotMxfp4 {
     const uint n_blocks = cols / 32u;
     const uint blk_in_step = lane >> 3u;
     const uint k = lane & 7u;
+    float acc_sub[NR];
+    for (uint r = 0u; r < NR; ++r) {
+      acc_sub[r] = 0.0f;
+    }
+    bool has_sub = false;
     for (uint b = blk_in_step; b < n_blocks; b += 4u) {
       device const float *xb = xrow + b * 32u;
       const float2 x_lo = float2(*(device const packed_float2 *)(xb + 2u * k));
@@ -1273,15 +1295,33 @@ struct DotMxfp4 {
       const size_t blk_off = size_t(b) * 17u;
       for (uint r = 0u; r < NR; ++r) {
         device const uchar *blk = wrows[r] + blk_off;
-        const float d = mxfp4_scale(blk[0]);
-        bad[r] |= !isfinite(d);
+        const uint e = uint(blk[0]);
         const uint b0 = uint(blk[1u + 2u * k]);
         const uint b1 = uint(blk[2u + 2u * k]);
         float s = kMxfp4Values[b0 & 0x0Fu] * x_lo.x;
         s = fma(kMxfp4Values[b1 & 0x0Fu], x_lo.y, s);
         s = fma(kMxfp4Values[b0 >> 4u], x_hi.x, s);
         s = fma(kMxfp4Values[b1 >> 4u], x_hi.y, s);
-        acc[r] = fma(d, s, acc[r]);
+        if (e >= 2u) {
+          const float d = as_type<float>((e - 1u) << 23u);
+          bad[r] |= !isfinite(d);
+          acc[r] = fma(d, s, acc[r]);
+        } else {
+          has_sub = true;
+          const float d_hi = as_type<float>((e + 23u) << 23u);
+          acc_sub[r] = fma(d_hi, s, acc_sub[r]);
+        }
+      }
+    }
+    if (simd_any(has_sub)) {
+      for (uint r = 0u; r < NR; ++r) {
+        float sub_sum = acc_sub[r];
+        for (uint mask = kLanes / 2u; mask > 0u; mask >>= 1u) {
+          sub_sum += simd_shuffle_xor(sub_sum, ushort(mask));
+        }
+        if (lane == 0u) {
+          acc[r] += sub_sum * kMxfp4SubInvBoost;
+        }
       }
     }
   }
@@ -1294,10 +1334,14 @@ struct DotMxfp4 {
     const uint n_sub = col_rem / 32u;
     const uint blk_in_step = lane >> 3u;
     const uint k = lane & 7u;
+    float acc_sub[BM];
+    for (uint t = 0u; t < BM; ++t) {
+      acc_sub[t] = 0.0f;
+    }
+    bool has_sub = false;
     for (uint sb = blk_in_step; sb < n_sub; sb += 4u) {
       device const uchar *blk = wrow + size_t(b_base + sb) * 17u;
-      const float d = mxfp4_scale(blk[0]);
-      bad |= !isfinite(d);
+      const uint e = uint(blk[0]);
       const uint b0 = uint(blk[1u + 2u * k]);
       const uint b1 = uint(blk[2u + 2u * k]);
       const float w0 = kMxfp4Values[b0 & 0x0Fu];
@@ -1305,13 +1349,39 @@ struct DotMxfp4 {
       const float w2 = kMxfp4Values[b0 >> 4u];
       const float w3 = kMxfp4Values[b1 >> 4u];
       const uint x_base = sb * 32u + 2u * k;
+      if (e >= 2u) {
+        const float d = as_type<float>((e - 1u) << 23u);
+        bad |= !isfinite(d);
+        for (uint t = 0u; t < BM; ++t) {
+          threadgroup const float *xb = x_tile + t * kTileCols + x_base;
+          float s = w0 * xb[0];
+          s = fma(w1, xb[1], s);
+          s = fma(w2, xb[16], s);
+          s = fma(w3, xb[17], s);
+          acc[t] = fma(d, s, acc[t]);
+        }
+      } else {
+        has_sub = true;
+        const float d_hi = as_type<float>((e + 23u) << 23u);
+        for (uint t = 0u; t < BM; ++t) {
+          threadgroup const float *xb = x_tile + t * kTileCols + x_base;
+          float s = w0 * xb[0];
+          s = fma(w1, xb[1], s);
+          s = fma(w2, xb[16], s);
+          s = fma(w3, xb[17], s);
+          acc_sub[t] = fma(d_hi, s, acc_sub[t]);
+        }
+      }
+    }
+    if (simd_any(has_sub)) {
       for (uint t = 0u; t < BM; ++t) {
-        threadgroup const float *xb = x_tile + t * kTileCols + x_base;
-        float s = w0 * xb[0];
-        s = fma(w1, xb[1], s);
-        s = fma(w2, xb[16], s);
-        s = fma(w3, xb[17], s);
-        acc[t] = fma(d, s, acc[t]);
+        float sub_sum = acc_sub[t];
+        for (uint mask = kLanes / 2u; mask > 0u; mask >>= 1u) {
+          sub_sum += simd_shuffle_xor(sub_sum, ushort(mask));
+        }
+        if (lane == 0u) {
+          acc[t] += sub_sum * kMxfp4SubInvBoost;
+        }
       }
     }
   }
@@ -1320,14 +1390,22 @@ struct DotMxfp4 {
                               thread float (&out)[8], thread bool &bad) {
     const uint b = k_base >> 5u;
     device const uchar *blk = wrow + size_t(b) * 17u;
-    const float d = mxfp4_scale(blk[0]);
-    bad |= !isfinite(d);
+    const uint e = uint(blk[0]);
     const uint hi = sub >> 1u;
     const uint byte_off = (sub & 1u) * 8u;
     const uint shift = hi * 4u;
     device const uchar *qs = blk + 1u + byte_off;
-    for (uint i = 0u; i < 8u; ++i) {
-      out[i] = d * kMxfp4Values[(uint(qs[i]) >> shift) & 0x0Fu];
+    if (e >= 2u) {
+      const float d = as_type<float>((e - 1u) << 23u);
+      bad |= !isfinite(d);
+      for (uint i = 0u; i < 8u; ++i) {
+        out[i] = d * kMxfp4Values[(uint(qs[i]) >> shift) & 0x0Fu];
+      }
+    } else {
+      const float d_hi = as_type<float>((e + 1u) << 23u);
+      for (uint i = 0u; i < 8u; ++i) {
+        out[i] = (kMxfp4Values[(uint(qs[i]) >> shift) & 0x0Fu] * 0.25f) * d_hi;
+      }
     }
   }
 
