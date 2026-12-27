@@ -13,6 +13,69 @@ pub struct VocabTrieNode {
     pub token_len: u32,
 }
 
+/// Incremental UTF-8 validator tracking expected continuation bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Utf8Step {
+    Ready,
+    Cont1,
+    Cont2LowA0,  // lead E0: next 0xA0..=0xBF then Cont1
+    Cont2High9F, // lead ED: next 0x80..=0x9F then Cont1
+    Cont2Any,    // next 0x80..=0xBF then Cont1
+    Cont3Low90,  // lead F0: next 0x90..=0xBF then Cont2Any
+    Cont3High8F, // lead F4: next 0x80..=0x8F then Cont2Any
+    Cont3Any,    // next 0x80..=0xBF then Cont2Any
+}
+
+impl Utf8Step {
+    pub(crate) fn is_ready(self) -> bool {
+        self == Self::Ready
+    }
+
+    pub(crate) fn feed(self, byte: u8) -> Option<Self> {
+        match self {
+            Self::Ready => match byte {
+                0x00..=0x7F => Some(Self::Ready),
+                0xC2..=0xDF => Some(Self::Cont1),
+                0xE0 => Some(Self::Cont2LowA0),
+                0xE1..=0xEC | 0xEE..=0xEF => Some(Self::Cont2Any),
+                0xED => Some(Self::Cont2High9F),
+                0xF0 => Some(Self::Cont3Low90),
+                0xF1..=0xF3 => Some(Self::Cont3Any),
+                0xF4 => Some(Self::Cont3High8F),
+                _ => None,
+            },
+            Self::Cont1 => (0x80..=0xBF).contains(&byte).then_some(Self::Ready),
+            Self::Cont2LowA0 => (0xA0..=0xBF).contains(&byte).then_some(Self::Cont1),
+            Self::Cont2High9F => (0x80..=0x9F).contains(&byte).then_some(Self::Cont1),
+            Self::Cont2Any => (0x80..=0xBF).contains(&byte).then_some(Self::Cont1),
+            Self::Cont3Low90 => (0x90..=0xBF).contains(&byte).then_some(Self::Cont2Any),
+            Self::Cont3High8F => (0x80..=0x8F).contains(&byte).then_some(Self::Cont2Any),
+            Self::Cont3Any => (0x80..=0xBF).contains(&byte).then_some(Self::Cont2Any),
+        }
+    }
+}
+
+/// Returns whether `piece` is accepted byte-by-byte starting from [`Utf8Step::Ready`].
+/// Valid incomplete trailing UTF-8 prefixes return `true` because the next token may finish them.
+pub(crate) fn is_valid_utf8_prefix(piece: &[u8]) -> bool {
+    let mut step = Utf8Step::Ready;
+    for &byte in piece {
+        let Some(next) = step.feed(byte) else {
+            return false;
+        };
+        step = next;
+    }
+    true
+}
+
+/// Precomputed word-packed bitmasks and residual token list partitioned by a single delimiter byte.
+#[derive(Debug)]
+pub(crate) struct DelimiterPartition {
+    pub(crate) safe_all_words: Vec<u32>,
+    pub(crate) safe_utf8_words: Vec<u32>,
+    pub(crate) residual_tokens: Vec<u32>,
+}
+
 /// Precomputed byte representations and trie of a tokenizer's vocabulary.
 #[derive(Debug)]
 pub struct VocabPieces {
@@ -25,6 +88,12 @@ pub struct VocabPieces {
     /// Word-packed bitmask (`vocab.div_ceil(32)`) of non-special tokens containing only valid
     /// UTF-8 JSON string characters with no `"`, `\`, or control byte `< 0x20`.
     pub plain_json_string_words: Vec<u32>,
+    /// Non-special, non-empty token IDs whose bit in `plain_json_string_words` is `0`.
+    pub(crate) non_plain_json_tokens: Vec<u32>,
+    /// Word-packed bitmask (`vocab.div_ceil(32)`) of non-special, non-empty tokens passing
+    /// [`is_valid_utf8_prefix`].
+    pub(crate) valid_utf8_prefix_words: Vec<u32>,
+    delimiter_partitions: Box<[OnceLock<Arc<DelimiterPartition>>; 256]>,
 }
 
 pub struct Tokenizer {
@@ -446,6 +515,62 @@ impl Tokenizer {
 }
 
 impl VocabPieces {
+    fn empty_delimiter_partitions() -> Box<[OnceLock<Arc<DelimiterPartition>>; 256]> {
+        Box::new(std::array::from_fn(|_| OnceLock::new()))
+    }
+
+    fn record_piece_flags(
+        idx: usize,
+        piece: &[u8],
+        plain_json_string_words: &mut [u32],
+        non_plain_json_tokens: &mut Vec<u32>,
+        valid_utf8_prefix_words: &mut [u32],
+    ) {
+        if piece.is_empty() {
+            return;
+        }
+        let word = idx / 32;
+        let bit = 1u32 << (idx % 32);
+        if is_plain_safe_json_string(piece) {
+            plain_json_string_words[word] |= bit;
+        } else {
+            non_plain_json_tokens.push(idx as u32);
+        }
+        if is_valid_utf8_prefix(piece) {
+            valid_utf8_prefix_words[word] |= bit;
+        }
+    }
+
+    /// Returns the lazily cached vocabulary partition for `delimiter`.
+    pub(crate) fn delimiter_partition(&self, delimiter: u8) -> &Arc<DelimiterPartition> {
+        self.delimiter_partitions[delimiter as usize].get_or_init(|| {
+            let word_len = self.bytes.len().div_ceil(32);
+            let mut safe_all_words = vec![0u32; word_len];
+            let mut safe_utf8_words = vec![0u32; word_len];
+            let mut residual_tokens = Vec::new();
+            for (idx, piece) in self.bytes.iter().enumerate() {
+                if self.is_special[idx] || piece.is_empty() {
+                    continue;
+                }
+                if piece.contains(&delimiter) {
+                    residual_tokens.push(idx as u32);
+                    continue;
+                }
+                let word = idx / 32;
+                let bit = 1u32 << (idx % 32);
+                safe_all_words[word] |= bit;
+                if (self.valid_utf8_prefix_words[word] & bit) != 0 {
+                    safe_utf8_words[word] |= bit;
+                }
+            }
+            Arc::new(DelimiterPartition {
+                safe_all_words,
+                safe_utf8_words,
+                residual_tokens,
+            })
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn from_test_pieces(
         raw_pieces: &[&[u8]],
@@ -462,10 +587,19 @@ impl VocabPieces {
                 special_tokens.push((id, content.to_vec()));
             }
         }
-        let mut plain_json_string_words = vec![0u32; vocab.div_ceil(32)];
+        let word_len = vocab.div_ceil(32);
+        let mut plain_json_string_words = vec![0u32; word_len];
+        let mut non_plain_json_tokens = Vec::new();
+        let mut valid_utf8_prefix_words = vec![0u32; word_len];
         for (idx, piece) in bytes.iter().enumerate() {
-            if !is_special[idx] && !piece.is_empty() && is_plain_safe_json_string(piece) {
-                plain_json_string_words[idx / 32] |= 1u32 << (idx % 32);
+            if !is_special[idx] {
+                Self::record_piece_flags(
+                    idx,
+                    piece,
+                    &mut plain_json_string_words,
+                    &mut non_plain_json_tokens,
+                    &mut valid_utf8_prefix_words,
+                );
             }
         }
         let (trie_nodes, trie_edges, trie_terminals) = build_vocab_trie(&bytes, &is_special);
@@ -477,6 +611,9 @@ impl VocabPieces {
             trie_edges,
             trie_terminals,
             plain_json_string_words,
+            non_plain_json_tokens,
+            valid_utf8_prefix_words,
+            delimiter_partitions: Self::empty_delimiter_partitions(),
         })
     }
 
@@ -492,10 +629,13 @@ impl VocabPieces {
             None
         };
 
+        let word_len = vocab.div_ceil(32);
         let mut bytes = vec![Vec::new(); vocab];
         let mut is_special = vec![false; vocab];
         let mut special_tokens = Vec::new();
-        let mut plain_json_string_words = vec![0u32; vocab.div_ceil(32)];
+        let mut plain_json_string_words = vec![0u32; word_len];
+        let mut non_plain_json_tokens = Vec::new();
+        let mut valid_utf8_prefix_words = vec![0u32; word_len];
 
         for id in 0..vocab_size {
             let idx = id as usize;
@@ -521,10 +661,13 @@ impl VocabPieces {
                 continue;
             }
 
-            let piece = &bytes[idx];
-            if !piece.is_empty() && is_plain_safe_json_string(piece) {
-                plain_json_string_words[idx / 32] |= 1u32 << (idx % 32);
-            }
+            Self::record_piece_flags(
+                idx,
+                &bytes[idx],
+                &mut plain_json_string_words,
+                &mut non_plain_json_tokens,
+                &mut valid_utf8_prefix_words,
+            );
         }
 
         let (trie_nodes, trie_edges, trie_terminals) = build_vocab_trie(&bytes, &is_special);
@@ -536,6 +679,9 @@ impl VocabPieces {
             trie_edges,
             trie_terminals,
             plain_json_string_words,
+            non_plain_json_tokens,
+            valid_utf8_prefix_words,
+            delimiter_partitions: Self::empty_delimiter_partitions(),
         }
     }
 }
@@ -710,4 +856,85 @@ fn build_vocab_trie(
         });
     }
     (flat_nodes, flat_edges, flat_terminals)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_prefix_accepts_valid_and_partial_and_rejects_invalid_sequences() {
+        let valid: &[&[u8]] = &[
+            b"",
+            b"hello",
+            "é".as_bytes(),
+            "€".as_bytes(),
+            "😀".as_bytes(),
+            "aé€😀b".as_bytes(),
+            &[0xC3],
+            &[0xE2],
+            &[0xE2, 0x82],
+            &[0xF0],
+            &[0xF0, 0x9F],
+            &[0xF0, 0x9F, 0x98],
+            b"hi\xE2\x82",
+        ];
+        for piece in valid {
+            assert!(
+                is_valid_utf8_prefix(piece),
+                "expected valid prefix: {piece:?}"
+            );
+        }
+        let invalid: &[&[u8]] = &[
+            &[0x80],
+            &[0xC0, 0xAF],
+            &[0xC1, 0xBF],
+            &[0xE0, 0x9F, 0x80],
+            &[0xED, 0xA0, 0x80],
+            &[0xF0, 0x8F, 0x80, 0x80],
+            &[0xF4, 0x90, 0x80, 0x80],
+            &[0xFF],
+            b"ok\xFFbad",
+        ];
+        for piece in invalid {
+            assert!(
+                !is_valid_utf8_prefix(piece),
+                "expected invalid prefix: {piece:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn delimiter_partition_matches_piece_scan_and_excludes_special_and_empty() {
+        let raw: &[&[u8]] = &[
+            b"",
+            b"plain",
+            b"hi\xE2\x82",
+            b"bad\xFF",
+            b"a<b",
+            b"</think>",
+            b"[open",
+            b"close}",
+            b"special_slot",
+        ];
+        let pieces = VocabPieces::from_test_pieces(raw, &[(8, b"<|eos|>")]);
+        for delim in *b"<[}" {
+            let part = pieces.delimiter_partition(delim);
+            for (idx, piece) in raw.iter().enumerate() {
+                let word = idx / 32;
+                let bit = 1u32 << (idx % 32);
+                let in_safe_all = (part.safe_all_words[word] & bit) != 0;
+                let in_safe_utf8 = (part.safe_utf8_words[word] & bit) != 0;
+                let in_residual = part.residual_tokens.contains(&(idx as u32));
+                if idx == 8 || piece.is_empty() {
+                    assert!(!in_safe_all && !in_safe_utf8 && !in_residual);
+                } else if piece.contains(&delim) {
+                    assert!(!in_safe_all && !in_safe_utf8 && in_residual);
+                } else {
+                    assert!(in_safe_all && !in_residual);
+                    assert_eq!(in_safe_utf8, is_valid_utf8_prefix(piece));
+                }
+            }
+        }
+    }
 }

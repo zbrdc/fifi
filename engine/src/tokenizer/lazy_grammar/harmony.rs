@@ -58,10 +58,10 @@ enum RecipientKind {
 #[derive(Clone, Debug)]
 enum HarmonyTarget {
     Json(Arc<SchemaProgram>),
-    Tool(Vec<CompiledTool>),
+    Tool(Vec<Arc<CompiledTool>>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum HarmonyStage {
     BeforeRecipient { pending: Vec<u8> },
     Preamble { close_matched: usize },
@@ -82,6 +82,7 @@ struct HarmonyMatcher {
     initial: HarmonyStage,
     stage: HarmonyStage,
     checkpoints: Vec<HarmonyStage>,
+    mask_cache: BitmaskCache<HarmonyStage>,
 }
 
 impl HarmonyMatcher {
@@ -107,7 +108,12 @@ impl HarmonyMatcher {
                         "recipient-framed tool constraints require the ATEM grammar".to_string(),
                     ));
                 }
-                HarmonyTarget::Tool(super::compile_tools(tools, None)?)
+                HarmonyTarget::Tool(
+                    super::compile_tools(tools, None)?
+                        .into_iter()
+                        .map(Arc::new)
+                        .collect(),
+                )
             }
             OutputConstraintKind::ToolChoiceNamed { name, tools } => {
                 if !matches!(protocol.calls, CallGrammar::AtemFunction) {
@@ -115,7 +121,12 @@ impl HarmonyMatcher {
                         "recipient-framed tool constraints require the ATEM grammar".to_string(),
                     ));
                 }
-                HarmonyTarget::Tool(super::compile_tools(tools, Some(name))?)
+                HarmonyTarget::Tool(
+                    super::compile_tools(tools, Some(name))?
+                        .into_iter()
+                        .map(Arc::new)
+                        .collect(),
+                )
             }
         };
         let mut headers = vec![
@@ -147,6 +158,7 @@ impl HarmonyMatcher {
             initial: initial.clone(),
             stage: initial,
             checkpoints: Vec::new(),
+            mask_cache: BitmaskCache::default(),
         })
     }
 
@@ -176,7 +188,7 @@ impl HarmonyMatcher {
             },
             RecipientKind::Tool(idx) => match &self.target {
                 HarmonyTarget::Tool(tools) => {
-                    HarmonyStage::Atem(Box::new(AtemState::new(tools[idx].clone())))
+                    HarmonyStage::Atem(Box::new(AtemState::new(idx, Arc::clone(&tools[idx]))))
                 }
                 HarmonyTarget::Json(_) => unreachable!("tool header is not offered for JSON"),
             },
@@ -280,20 +292,109 @@ impl HarmonyMatcher {
             .find(|(id, _)| *id == token_id)
             .map(|(_, content)| content.as_slice())
     }
+    fn try_fill_fast_bitmask(&self, mask: &mut LogitBitmask) -> bool {
+        match &self.stage {
+            HarmonyStage::Preamble { close_matched: 0 } => {
+                let Some(&delim) = self.framing.end_message.first() else {
+                    return false;
+                };
+                let part = self.pieces.delimiter_partition(delim);
+                fill_words_and_residual(
+                    &self.pieces,
+                    &part.safe_all_words,
+                    &part.residual_tokens,
+                    mask,
+                    &self.stage,
+                    &mut |st, byte| self.step_stage_mut(st, byte),
+                );
+                true
+            }
+            HarmonyStage::Json { engine }
+                if !engine.is_complete() && engine.is_unconstrained_json_string() =>
+            {
+                fill_words_and_residual(
+                    &self.pieces,
+                    &self.pieces.plain_json_string_words,
+                    &self.pieces.non_plain_json_tokens,
+                    mask,
+                    &self.stage,
+                    &mut |st, byte| self.step_stage_mut(st, byte),
+                );
+                true
+            }
+            HarmonyStage::Atem(state)
+                if matches!(
+                    state.stage,
+                    AtemStage::StringValue {
+                        exact: None,
+                        utf8: Utf8Step::Ready,
+                        close_matched: 0,
+                        ..
+                    }
+                ) =>
+            {
+                let part = self.pieces.delimiter_partition(ATEM_PARAM_CLOSE[0]);
+                fill_words_and_residual(
+                    &self.pieces,
+                    &part.safe_utf8_words,
+                    &part.residual_tokens,
+                    mask,
+                    &self.stage,
+                    &mut |st, byte| self.step_stage_mut(st, byte),
+                );
+                true
+            }
+            HarmonyStage::Atem(state)
+                if matches!(
+                    &state.stage,
+                    AtemStage::JsonValue {
+                        engine,
+                        closing: None
+                    } if !engine.is_complete() && engine.is_unconstrained_json_string()
+                ) =>
+            {
+                fill_words_and_residual(
+                    &self.pieces,
+                    &self.pieces.plain_json_string_words,
+                    &self.pieces.non_plain_json_tokens,
+                    mask,
+                    &self.stage,
+                    &mut |st, byte| self.step_stage_mut(st, byte),
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn step_stage_mut(&self, st: &mut HarmonyStage, byte: u8) -> bool {
+        if let Some(next) = self.step_byte(st, byte) {
+            *st = next;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl ConstraintMatcher for HarmonyMatcher {
     fn fill_bitmask(&mut self, mask: &mut LogitBitmask) -> Result<(), ConstraintError> {
+        if self.mask_cache.copy_hit(&self.stage, mask) {
+            return Ok(());
+        }
         mask.clear();
-        let stage = self.stage.clone();
-        fill_trie_bitmask(&self.pieces, mask, stage, &mut |st, byte| {
-            self.step_byte(st, byte)
-        });
+        if !self.try_fill_fast_bitmask(mask) {
+            let stage = self.stage.clone();
+            fill_trie_bitmask(&self.pieces, mask, stage, &mut |st, byte| {
+                self.step_stage_mut(st, byte)
+            });
+        }
         for &(special_id, ref content) in &self.pieces.special_tokens {
             if self.special_allowed(content) {
                 mask.set(special_id, true);
             }
         }
+        self.mask_cache.insert(self.stage.clone(), mask);
         Ok(())
     }
 
@@ -372,14 +473,35 @@ impl ConstraintMatcher for HarmonyMatcher {
 
 #[derive(Clone, Debug)]
 struct AtemState {
-    tool: CompiledTool,
-    invoke_open: Vec<u8>,
+    tool_idx: usize,
+    tool: Arc<CompiledTool>,
+    invoke_open: Arc<[u8]>,
     seen_props: Vec<bool>,
     seen_extra: BTreeSet<String>,
     stage: AtemStage,
 }
 
-#[derive(Clone, Debug)]
+impl PartialEq for AtemState {
+    fn eq(&self, other: &Self) -> bool {
+        self.tool_idx == other.tool_idx
+            && self.seen_props == other.seen_props
+            && self.seen_extra == other.seen_extra
+            && self.stage == other.stage
+    }
+}
+
+impl Eq for AtemState {}
+
+impl Hash for AtemState {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.tool_idx.hash(state);
+        self.seen_props.hash(state);
+        self.seen_extra.hash(state);
+        self.stage.hash(state);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum AtemStage {
     OuterOpen {
         pos: usize,
@@ -427,10 +549,12 @@ fn advance_literal_tag(tag: &[u8], pos: usize, b: u8) -> Option<Option<usize>> {
 }
 
 impl AtemState {
-    fn new(tool: CompiledTool) -> Self {
+    fn new(tool_idx: usize, tool: Arc<CompiledTool>) -> Self {
         let seen_props = vec![false; tool.prop_index.len()];
-        let invoke_open = format!("<atem:invoke name=\"{}\">", tool.name).into_bytes();
+        let invoke_open: Arc<[u8]> =
+            Arc::from(format!("<atem:invoke name=\"{}\">", tool.name).into_bytes());
         Self {
+            tool_idx,
             tool,
             invoke_open,
             seen_props,
@@ -962,5 +1086,204 @@ mod tests {
         let mask = ctrl.next_bitmask().unwrap().unwrap();
         assert!(!mask.is_allowed(u32::from(b'/')), "close invoke blocked");
         assert!(mask.is_allowed(u32::from(b'a')), "parameter open continues");
+    }
+
+    fn adversarial_harmony_vocab() -> TestVocab {
+        let mut owned: Vec<Vec<u8>> = (0u8..128).map(|b| vec![b]).collect();
+        let extras: &[&[u8]] = &[
+            b"",
+            "é".as_bytes(),
+            "😀".as_bytes(),
+            &[0xC3],
+            &[0xE2, 0x82],
+            &[0xFF],
+            br#"a"b"#,
+            br#"a\b"#,
+            b"a\nb",
+            b"<",
+            b"<|eom|>",
+            b"<|eom|>x",
+            b"</atem:parameter>",
+            b"</atem:parameter>x",
+            b"to=self",
+            b"to=user",
+            b"to=weather",
+        ];
+        for extra in extras {
+            owned.push(extra.to_vec());
+        }
+        let base = owned.len() as u32;
+        let special = vec![
+            (base, "<|start|>"),
+            (base + 1, "<|message|>"),
+            (base + 2, "<|eom|>"),
+            (base + 3, "<|eot|>"),
+            (base + 4, "<|end_of_text|>"),
+        ];
+        for _ in 0..special.len() {
+            owned.push(b"special_slot".to_vec());
+        }
+        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let pieces = VocabPieces::from_test_pieces(
+            &refs,
+            &special
+                .iter()
+                .map(|(id, text)| (*id, text.as_bytes()))
+                .collect::<Vec<_>>(),
+        );
+        TestVocab { pieces, special }
+    }
+
+    fn assert_harmony_fast_matches_oracle(matcher: &mut HarmonyMatcher, label: &str) {
+        let vocab = matcher.pieces.bytes.len();
+        let mut fast = LogitBitmask::empty(vocab);
+        assert!(
+            matcher.try_fill_fast_bitmask(&mut fast),
+            "{label}: expected fast path to activate"
+        );
+        let mut oracle = LogitBitmask::empty(vocab);
+        let stage = matcher.stage.clone();
+        fill_trie_bitmask(&matcher.pieces, &mut oracle, stage, &mut |st, b| {
+            matcher.step_stage_mut(st, b)
+        });
+        assert_eq!(fast.words, oracle.words, "{label}: fast != oracle");
+        for &(special_id, ref content) in &matcher.pieces.special_tokens {
+            if matcher.special_allowed(content) {
+                fast.set(special_id, true);
+                oracle.set(special_id, true);
+            }
+        }
+        let misses_before = matcher.mask_cache.misses;
+        let hits_before = matcher.mask_cache.hits;
+        let mut cached = LogitBitmask::empty(vocab);
+        matcher.fill_bitmask(&mut cached).unwrap();
+        assert_eq!(
+            cached.words, oracle.words,
+            "{label}: fill_bitmask != oracle"
+        );
+        assert_eq!(matcher.mask_cache.misses, misses_before + 1);
+        matcher.fill_bitmask(&mut cached).unwrap();
+        assert_eq!(matcher.mask_cache.hits, hits_before + 1);
+    }
+
+    #[test]
+    fn harmony_fast_bitmask_and_cache_match_trie_oracle() {
+        let vocab = adversarial_harmony_vocab();
+        let eos = special_id(&vocab, "<|end_of_text|>");
+        let eot = special_id(&vocab, "<|eot|>");
+        let msg = special_id(&vocab, "<|message|>");
+        let eom = special_id(&vocab, "<|eom|>");
+        let start = special_id(&vocab, "<|start|>");
+        let eos_set = HashSet::from([eos, eot]);
+
+        let mut json_matcher = HarmonyMatcher::new(
+            &OutputConstraintKind::JsonSchema {
+                name: None,
+                schema: serde_json::json!({
+                    "type": "object",
+                    "properties": { "city": { "type": "string" } },
+                    "required": ["city"]
+                }),
+            },
+            MUSE_GLIMMER_PROTOCOL,
+            Arc::clone(&vocab.pieces),
+            eos_set.clone(),
+        )
+        .unwrap();
+        for &b in b"to=self" {
+            json_matcher.accept_token(u32::from(b)).unwrap();
+        }
+        json_matcher.accept_token(msg).unwrap();
+        assert_harmony_fast_matches_oracle(&mut json_matcher, "harmony_preamble");
+
+        json_matcher.accept_token(eom).unwrap();
+        json_matcher.accept_token(start).unwrap();
+        for &b in b"assistant to=user" {
+            json_matcher.accept_token(u32::from(b)).unwrap();
+        }
+        json_matcher.accept_token(msg).unwrap();
+        for &b in br#"{"city":""# {
+            json_matcher.accept_token(u32::from(b)).unwrap();
+        }
+        assert_harmony_fast_matches_oracle(&mut json_matcher, "harmony_json_string");
+
+        let tools = vec![
+            ToolSpec(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "city": { "type": "string" },
+                            "meta": {
+                                "type": "object",
+                                "properties": { "k": { "type": "string" } },
+                                "required": ["k"]
+                            }
+                        },
+                        "required": ["city", "meta"]
+                    }
+                }
+            })),
+            ToolSpec(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "status",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "ok": { "type": "boolean" } },
+                        "required": ["ok"],
+                        "additionalProperties": false
+                    }
+                }
+            })),
+        ];
+        let mut tool_matcher = HarmonyMatcher::new(
+            &OutputConstraintKind::ToolChoiceRequired {
+                tools: tools.clone(),
+            },
+            MUSE_GLIMMER_PROTOCOL,
+            Arc::clone(&vocab.pieces),
+            eos_set.clone(),
+        )
+        .unwrap();
+        for &b in b" to=weather" {
+            tool_matcher.accept_token(u32::from(b)).unwrap();
+        }
+        tool_matcher.accept_token(msg).unwrap();
+        let weather_outer_stage = tool_matcher.stage.clone();
+        for &b in
+            b"<atem:function_calls>\n<atem:invoke name=\"weather\">\n<atem:parameter name=\"city\">"
+        {
+            tool_matcher.accept_token(u32::from(b)).unwrap();
+        }
+        assert_harmony_fast_matches_oracle(&mut tool_matcher, "harmony_atem_string");
+
+        for &b in br#"</atem:parameter><atem:parameter name="meta">{"k":""# {
+            tool_matcher.accept_token(u32::from(b)).unwrap();
+        }
+        assert_harmony_fast_matches_oracle(&mut tool_matcher, "harmony_atem_json");
+
+        // Verify distinct tool_idx keys do not collide in AtemState Eq/Hash or mask_cache.
+        let mut status_matcher = HarmonyMatcher::new(
+            &OutputConstraintKind::ToolChoiceRequired { tools },
+            MUSE_GLIMMER_PROTOCOL,
+            Arc::clone(&vocab.pieces),
+            eos_set,
+        )
+        .unwrap();
+        for &b in b" to=status" {
+            status_matcher.accept_token(u32::from(b)).unwrap();
+        }
+        status_matcher.accept_token(msg).unwrap();
+        let status_stage = status_matcher.stage.clone();
+        assert_ne!(status_stage, weather_outer_stage);
+        let mut status_mask = LogitBitmask::empty(vocab.pieces.bytes.len());
+        status_matcher.fill_bitmask(&mut status_mask).unwrap();
+        assert!(status_mask.is_allowed(u32::from(b'<')));
+        assert!(!status_mask.is_allowed(u32::from(b'a')));
+        let mut probe = LogitBitmask::empty(vocab.pieces.bytes.len());
+        assert!(!tool_matcher.mask_cache.copy_hit(&status_stage, &mut probe));
     }
 }

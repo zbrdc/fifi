@@ -13,7 +13,7 @@
 //! `GrammarPhase::Failed(reason)` without panicking.
 
 use super::ToolSpec;
-use super::encode::VocabPieces;
+use super::encode::{Utf8Step, VocabPieces};
 use super::protocol::{CallGrammar, ChatProtocol, ReasoningFraming};
 use super::toolcall::{Start, ToolSchemas};
 use serde_json::{Map, Value};
@@ -183,6 +183,20 @@ impl LogitBitmask {
                     logits[base + offset] = f32::NEG_INFINITY;
                 }
             }
+        }
+    }
+
+    /// ORs packed words from `src` into `self`, masking padding bits beyond `self.vocab`.
+    pub(crate) fn or_words(&mut self, src: &[u32]) {
+        let n = self.words.len().min(src.len());
+        for (dst, &word) in self.words[..n].iter_mut().zip(&src[..n]) {
+            *dst |= word;
+        }
+        let tail = self.vocab % 32;
+        if tail != 0
+            && let Some(last) = self.words.last_mut()
+        {
+            *last &= (1u32 << tail) - 1;
         }
     }
 }
@@ -1647,47 +1661,6 @@ fn parse_nonneg_usize(val: Option<&Value>, field: &str) -> Result<Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Utf8Step {
-    Ready,
-    Cont1,
-    Cont2LowA0,  // lead E0: next 0xA0..=0xBF then Cont1
-    Cont2High9F, // lead ED: next 0x80..=0x9F then Cont1
-    Cont2Any,    // next 0x80..=0xBF then Cont1
-    Cont3Low90,  // lead F0: next 0x90..=0xBF then Cont2Any
-    Cont3High8F, // lead F4: next 0x80..=0x8F then Cont2Any
-    Cont3Any,    // next 0x80..=0xBF then Cont2Any
-}
-
-impl Utf8Step {
-    fn is_ready(self) -> bool {
-        self == Self::Ready
-    }
-
-    fn feed(self, byte: u8) -> Option<Self> {
-        match self {
-            Self::Ready => match byte {
-                0x00..=0x7F => Some(Self::Ready),
-                0xC2..=0xDF => Some(Self::Cont1),
-                0xE0 => Some(Self::Cont2LowA0),
-                0xE1..=0xEC | 0xEE..=0xEF => Some(Self::Cont2Any),
-                0xED => Some(Self::Cont2High9F),
-                0xF0 => Some(Self::Cont3Low90),
-                0xF1..=0xF3 => Some(Self::Cont3Any),
-                0xF4 => Some(Self::Cont3High8F),
-                _ => None,
-            },
-            Self::Cont1 => (0x80..=0xBF).contains(&byte).then_some(Self::Ready),
-            Self::Cont2LowA0 => (0xA0..=0xBF).contains(&byte).then_some(Self::Cont1),
-            Self::Cont2High9F => (0x80..=0x9F).contains(&byte).then_some(Self::Cont1),
-            Self::Cont2Any => (0x80..=0xBF).contains(&byte).then_some(Self::Cont1),
-            Self::Cont3Low90 => (0x90..=0xBF).contains(&byte).then_some(Self::Cont2Any),
-            Self::Cont3High8F => (0x80..=0x8F).contains(&byte).then_some(Self::Cont2Any),
-            Self::Cont3Any => (0x80..=0xBF).contains(&byte).then_some(Self::Cont2Any),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum StrEscape {
     None,
     Backslash,
@@ -1811,7 +1784,7 @@ struct SchemaThread {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct JsonEngineState {
     program: Arc<SchemaProgram>,
-    preamble_cfg: ReasoningPreamble,
+    preamble_cfg: Arc<ReasoningPreamble>,
     threads: Vec<SchemaThread>,
     next_group_id: u64,
 }
@@ -1839,7 +1812,7 @@ impl JsonEngineState {
 
         let mut base = Self {
             program,
-            preamble_cfg: preamble_cfg.clone(),
+            preamble_cfg: Arc::new(preamble_cfg),
             threads: Vec::new(),
             next_group_id: 1,
         };
@@ -1989,6 +1962,56 @@ impl JsonEngineState {
             .count()
     }
 
+    fn is_unconstrained_json_string(&self) -> bool {
+        let [t] = self.threads.as_slice() else {
+            return false;
+        };
+        t.preamble == PreambleStage::Body
+            && !t.complete
+            && t.expect_value_ws.is_none()
+            && matches!(
+                t.stack.last(),
+                Some(JsonFrame::String {
+                    exact: None,
+                    escape: StrEscape::None,
+                    utf8: Utf8Step::Ready,
+                    ..
+                })
+            )
+    }
+
+    fn try_fill_fast_bitmask(&self, pieces: &VocabPieces, mask: &mut LogitBitmask) -> bool {
+        let [t] = self.threads.as_slice() else {
+            return false;
+        };
+        if matches!(t.preamble, PreambleStage::WaitClose { matched: 0 })
+            && let Some(&delim) = self.preamble_cfg.close_marker.first()
+        {
+            let part = pieces.delimiter_partition(delim);
+            fill_words_and_residual(
+                pieces,
+                &part.safe_all_words,
+                &part.residual_tokens,
+                mask,
+                self,
+                &mut |st, byte| st.step_one_byte(byte),
+            );
+            return true;
+        }
+        if self.is_unconstrained_json_string() {
+            fill_words_and_residual(
+                pieces,
+                &pieces.plain_json_string_words,
+                &pieces.non_plain_json_tokens,
+                mask,
+                self,
+                &mut |st, byte| st.step_one_byte(byte),
+            );
+            return true;
+        }
+        false
+    }
+
     fn allows_reasoning_special(&self) -> bool {
         self.threads
             .iter()
@@ -2017,6 +2040,14 @@ impl JsonEngineState {
             return false;
         }
 
+        self.threads.clear();
+        if raw_next.iter().all(|(_, popped)| popped.is_empty()) {
+            for (thread, _) in raw_next {
+                self.push_dedup(thread);
+            }
+            return !self.threads.is_empty();
+        }
+
         // Enforce exclusive `oneOf` semantics for any marker popped during this byte transition.
         let mut popped_groups: BTreeMap<(u64, usize), BTreeSet<usize>> = BTreeMap::new();
         for (_, popped) in &raw_next {
@@ -2028,7 +2059,6 @@ impl JsonEngineState {
             }
         }
 
-        self.threads.clear();
         for (thread, popped) in raw_next {
             let valid_oneof = popped.iter().all(|m| {
                 popped_groups
@@ -3008,10 +3038,10 @@ fn fill_trie_bitmask<S: Clone>(
     pieces: &VocabPieces,
     mask: &mut LogitBitmask,
     init_state: S,
-    step_byte: &mut impl FnMut(&S, u8) -> Option<S>,
+    step_byte: &mut impl FnMut(&mut S, u8) -> bool,
 ) {
     let mut stack: Vec<(u32, S)> = vec![(0, init_state)];
-    while let Some((node_idx, state)) = stack.pop() {
+    while let Some((node_idx, mut state)) = stack.pop() {
         let node = &pieces.trie_nodes[node_idx as usize];
         if node.token_len > 0 && node_idx != 0 {
             let start = node.token_start as usize;
@@ -3022,10 +3052,38 @@ fn fill_trie_bitmask<S: Clone>(
         }
         let edge_start = node.child_start as usize;
         let edge_end = edge_start + node.child_len as usize;
-        for &(byte, next_node) in &pieces.trie_edges[edge_start..edge_end] {
-            if let Some(next_state) = step_byte(&state, byte) {
-                stack.push((next_node, next_state));
+        let edges = &pieces.trie_edges[edge_start..edge_end];
+        if let Some((&(last_byte, last_node), rest)) = edges.split_last() {
+            for &(byte, next_node) in rest {
+                let mut next_state = state.clone();
+                if step_byte(&mut next_state, byte) {
+                    stack.push((next_node, next_state));
+                }
             }
+            if step_byte(&mut state, last_byte) {
+                stack.push((last_node, state));
+            }
+        }
+    }
+}
+
+fn fill_words_and_residual<S: Clone>(
+    pieces: &VocabPieces,
+    words: &[u32],
+    tokens: &[u32],
+    mask: &mut LogitBitmask,
+    init_state: &S,
+    step_byte: &mut impl FnMut(&mut S, u8) -> bool,
+) {
+    mask.or_words(words);
+    for &tok_id in tokens {
+        let idx = tok_id as usize;
+        if idx >= mask.vocab {
+            continue;
+        }
+        let mut state = init_state.clone();
+        if pieces.bytes[idx].iter().all(|&b| step_byte(&mut state, b)) {
+            mask.set(tok_id, true);
         }
     }
 }
@@ -3197,9 +3255,11 @@ impl ConstraintMatcher for JsonSchemaMatcher {
                 mask.set(special_id, true);
             }
         }
-        fill_trie_bitmask(&self.pieces, mask, self.state.clone(), &mut |st, byte| {
-            st.step_bytes(&[byte])
-        });
+        if !self.state.try_fill_fast_bitmask(&self.pieces, mask) {
+            fill_trie_bitmask(&self.pieces, mask, self.state.clone(), &mut |st, byte| {
+                st.step_one_byte(byte)
+            });
+        }
         self.mask_cache.insert(key, mask);
         Ok(())
     }
@@ -3496,10 +3556,16 @@ enum XmlPairsStage {
 #[derive(Clone, Debug)]
 struct ToolCallEngine {
     grammar: CallGrammar,
-    preamble: ReasoningPreamble,
-    tools: Vec<CompiledTool>,
+    preamble: Arc<ReasoningPreamble>,
+    tools: Arc<[CompiledTool]>,
     threads: Vec<ToolCallThread>,
     next_group_id: u64,
+}
+
+enum FastMaskKind {
+    AllExcept(u8),
+    Utf8Except(u8),
+    PlainJsonString,
 }
 
 const COLON_QUOTE: &[u8] = b"<|\"|>";
@@ -3624,11 +3690,147 @@ impl ToolCallEngine {
 
         Ok(Self {
             grammar,
-            preamble,
-            tools: selected,
+            preamble: Arc::new(preamble),
+            tools: Arc::from(selected),
             threads,
             next_group_id: 1,
         })
+    }
+
+    fn fast_mask_kind(&self) -> Option<FastMaskKind> {
+        let [t] = self.threads.as_slice() else {
+            return None;
+        };
+        match t {
+            ToolCallThread::Preamble(PreambleStage::WaitClose { matched: 0 }) => self
+                .preamble
+                .close_marker
+                .first()
+                .copied()
+                .map(FastMaskKind::AllExcept),
+            ToolCallThread::MistralWait {
+                close_matched: 0,
+                call_matched: 0,
+            } => {
+                let close = self.preamble.close_marker.as_slice();
+                let open = self.call_open_bytes();
+                (!close.is_empty() && !open.is_empty() && close[0] == open[0])
+                    .then_some(FastMaskKind::AllExcept(close[0]))
+            }
+            ToolCallThread::XmlFuncParamValue {
+                mode:
+                    TagValueMode::RawString {
+                        exact: None,
+                        utf8: Utf8Step::Ready,
+                        close_tag,
+                        close_matched: 0,
+                        ..
+                    },
+                ..
+            }
+            | ToolCallThread::XmlPairsBody {
+                stage:
+                    XmlPairsStage::InValue {
+                        mode:
+                            TagValueMode::RawString {
+                                exact: None,
+                                utf8: Utf8Step::Ready,
+                                close_tag,
+                                close_matched: 0,
+                                ..
+                            },
+                    },
+                ..
+            } => close_tag.first().copied().map(FastMaskKind::Utf8Except),
+            ToolCallThread::ColonBody {
+                active_val:
+                    Some(TagValueMode::ColonBraceVal {
+                        stack,
+                        expect_value_ws: None,
+                        complete: false,
+                        ..
+                    }),
+                ..
+            } if matches!(
+                stack.last(),
+                Some(ColonFrame::DelimString {
+                    exact: None,
+                    utf8: Utf8Step::Ready,
+                    close_pos: 5,
+                    pending_len: 0,
+                    ..
+                })
+            ) =>
+            {
+                Some(FastMaskKind::Utf8Except(COLON_QUOTE[0]))
+            }
+            ToolCallThread::JsonEnvelopeBody {
+                engine,
+                closing: false,
+                ..
+            }
+            | ToolCallThread::MistralArgs {
+                engine,
+                next_open_matched: 0,
+            } if !engine.is_complete() && engine.is_unconstrained_json_string() => {
+                Some(FastMaskKind::PlainJsonString)
+            }
+            ToolCallThread::XmlFuncParamValue {
+                mode: TagValueMode::Json { engine },
+                ..
+            }
+            | ToolCallThread::XmlPairsBody {
+                stage:
+                    XmlPairsStage::InValue {
+                        mode: TagValueMode::Json { engine },
+                    },
+                ..
+            } if !engine.is_complete() && engine.is_unconstrained_json_string() => {
+                Some(FastMaskKind::PlainJsonString)
+            }
+            _ => None,
+        }
+    }
+
+    fn try_fill_fast_bitmask(&self, pieces: &VocabPieces, mask: &mut LogitBitmask) -> bool {
+        let Some(kind) = self.fast_mask_kind() else {
+            return false;
+        };
+        match kind {
+            FastMaskKind::AllExcept(delim) => {
+                let part = pieces.delimiter_partition(delim);
+                fill_words_and_residual(
+                    pieces,
+                    &part.safe_all_words,
+                    &part.residual_tokens,
+                    mask,
+                    self,
+                    &mut |eng, byte| eng.step_one_byte(byte),
+                );
+            }
+            FastMaskKind::Utf8Except(delim) => {
+                let part = pieces.delimiter_partition(delim);
+                fill_words_and_residual(
+                    pieces,
+                    &part.safe_utf8_words,
+                    &part.residual_tokens,
+                    mask,
+                    self,
+                    &mut |eng, byte| eng.step_one_byte(byte),
+                );
+            }
+            FastMaskKind::PlainJsonString => {
+                fill_words_and_residual(
+                    pieces,
+                    &pieces.plain_json_string_words,
+                    &pieces.non_plain_json_tokens,
+                    mask,
+                    self,
+                    &mut |eng, byte| eng.step_one_byte(byte),
+                );
+            }
+        }
+        true
     }
 
     fn is_complete(&self) -> bool {
@@ -3675,7 +3877,7 @@ impl ToolCallEngine {
 
     fn json_envelope_schema(&self) -> Result<Arc<SchemaProgram>, ConstraintError> {
         let mut variants = Vec::new();
-        for t in &self.tools {
+        for t in self.tools.iter() {
             let params_json = serde_json::json!({ "type": "object" });
             let _ = params_json;
             // Construct merged schema directly from compiled tool program nodes for speed & exactness.
@@ -3895,7 +4097,7 @@ impl ToolCallEngine {
                 name_buf.push(b);
                 const ARGS: &[u8] = b"[ARGS]";
                 let mut still_a_name = false;
-                for tool in &self.tools {
+                for tool in self.tools.iter() {
                     let name = tool.name.as_bytes();
                     if name_buf.len() <= name.len() {
                         if name.starts_with(&name_buf) {
@@ -6413,9 +6615,11 @@ impl ConstraintMatcher for ToolCallConstraintMatcher {
                 mask.set(special_id, true);
             }
         }
-        fill_trie_bitmask(&self.pieces, mask, self.engine.clone(), &mut |eng, byte| {
-            eng.step_bytes(&[byte])
-        });
+        if !self.engine.try_fill_fast_bitmask(&self.pieces, mask) {
+            fill_trie_bitmask(&self.pieces, mask, self.engine.clone(), &mut |eng, byte| {
+                eng.step_one_byte(byte)
+            });
+        }
         self.mask_cache.insert(self.engine.threads.clone(), mask);
         Ok(())
     }
@@ -7638,5 +7842,421 @@ mod tests {
         assert!(!cache.copy_hit(&0, &mut mask));
         assert!(cache.copy_hit(&(BITMASK_CACHE_CAP as u32 + 9), &mut mask));
         assert_eq!(mask.words[0], BITMASK_CACHE_CAP as u32 + 9);
+    }
+
+    fn adversarial_vocab() -> (Arc<VocabPieces>, u32) {
+        let mut owned: Vec<Vec<u8>> = (0u8..128).map(|b| vec![b]).collect();
+        let extras: &[&[u8]] = &[
+            b"",
+            "é".as_bytes(),
+            "€".as_bytes(),
+            "😀".as_bytes(),
+            "aé😀b".as_bytes(),
+            &[0xC3],
+            &[0xE2],
+            &[0xE2, 0x82],
+            &[0xF0],
+            &[0xF0, 0x9F],
+            &[0xF0, 0x9F, 0x98],
+            b"hi\xE2\x82",
+            &[0x80],
+            &[0xC0, 0xAF],
+            &[0xC1, 0xBF],
+            &[0xE0, 0x9F, 0x80],
+            &[0xED, 0xA0, 0x80],
+            &[0xF0, 0x8F, 0x80, 0x80],
+            &[0xF4, 0x90, 0x80, 0x80],
+            &[0xFF],
+            b"ok\xFFbad",
+            br#"a"b"#,
+            br#"a\b"#,
+            b"a\nb",
+            b"a\x00b",
+            b"a\x1fb",
+            br#"\""#,
+            b"<",
+            b"</",
+            b"</p",
+            b"</parameter>",
+            b"</parameter>bad",
+            b"</parameter>\n",
+            b"</arg_value>",
+            b"</arg_value>x",
+            b"<|",
+            b"<|\"|>",
+            b"<|\"|>}",
+            b"<|\"|>a",
+            b"</think>",
+            b"</think>x",
+            b"[/THINK]",
+            b"[/THINK]a",
+            b"[TOOL_CALLS]",
+            b"[TOOL_CALLS]a",
+            b"a<b",
+            b"a<",
+            b"plain_ascii",
+        ];
+        for extra in extras {
+            owned.push(extra.to_vec());
+        }
+        let eos_id = owned.len() as u32;
+        owned.push(b"eos_slot".to_vec());
+        owned.push(b"think_close_slot".to_vec());
+        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let specials = [(eos_id, b"<|eos|>".as_slice()), (eos_id + 1, b"</think>")];
+        (VocabPieces::from_test_pieces(&refs, &specials), eos_id)
+    }
+
+    fn feed_bytes_tool(matcher: &mut ToolCallConstraintMatcher, text: &[u8]) {
+        for &b in text {
+            matcher.accept_token(u32::from(b)).unwrap();
+        }
+    }
+
+    fn assert_tool_fast_matches_oracle(
+        matcher: &mut ToolCallConstraintMatcher,
+        pieces: &VocabPieces,
+        vocab: usize,
+        label: &str,
+    ) {
+        let mut fast = LogitBitmask::empty(vocab);
+        assert!(
+            matcher.engine.try_fill_fast_bitmask(pieces, &mut fast),
+            "{label}: expected fast path to activate"
+        );
+        let mut oracle = LogitBitmask::empty(vocab);
+        fill_trie_bitmask(pieces, &mut oracle, matcher.engine.clone(), &mut |e, b| {
+            e.step_one_byte(b)
+        });
+        assert_eq!(fast.words, oracle.words, "{label}: fast != oracle");
+        if vocab == pieces.bytes.len() {
+            let mut full_expected = oracle;
+            if matcher.engine.is_complete() {
+                full_expected.set(matcher.eos_token_id, true);
+            }
+            let in_reasoning = matcher.engine.allows_reasoning_special();
+            for &(special_id, ref content) in &pieces.special_tokens {
+                if matcher.eos_tokens.contains(&special_id) {
+                    continue;
+                }
+                if in_reasoning || matcher.engine.step_bytes(content).is_some() {
+                    full_expected.set(special_id, true);
+                }
+            }
+            let misses_before = matcher.mask_cache.misses;
+            let hits_before = matcher.mask_cache.hits;
+            let mut full = LogitBitmask::empty(vocab);
+            matcher.fill_bitmask(&mut full).unwrap();
+            assert_eq!(
+                full.words, full_expected.words,
+                "{label}: fill_bitmask != oracle+specials"
+            );
+            assert_eq!(matcher.mask_cache.misses, misses_before + 1);
+            matcher.fill_bitmask(&mut full).unwrap();
+            assert_eq!(matcher.mask_cache.hits, hits_before + 1);
+        }
+    }
+
+    fn assert_json_fast_matches_oracle(
+        matcher: &mut JsonSchemaMatcher,
+        pieces: &VocabPieces,
+        vocab: usize,
+        label: &str,
+    ) {
+        let mut fast = LogitBitmask::empty(vocab);
+        assert!(matcher.state.try_fill_fast_bitmask(pieces, &mut fast));
+        let mut oracle = LogitBitmask::empty(vocab);
+        fill_trie_bitmask(pieces, &mut oracle, matcher.state.clone(), &mut |s, b| {
+            s.step_one_byte(b)
+        });
+        assert_eq!(fast.words, oracle.words, "{label} vocab={vocab}");
+        if vocab == pieces.bytes.len() {
+            let mut full_expected = oracle;
+            if matcher.state.can_finish_eos() {
+                full_expected.set(matcher.eos_token_id, true);
+            }
+            let in_reasoning = matcher.state.allows_reasoning_special();
+            for &(special_id, ref content) in &pieces.special_tokens {
+                if matcher.eos_tokens.contains(&special_id) {
+                    continue;
+                }
+                if content == matcher.state.preamble_cfg.close_marker.as_slice()
+                    || content == matcher.state.preamble_cfg.open_marker.as_slice()
+                {
+                    if matcher.state.step_bytes(content).is_some() {
+                        full_expected.set(special_id, true);
+                    }
+                } else if in_reasoning {
+                    full_expected.set(special_id, true);
+                }
+            }
+            let misses_before = matcher.mask_cache.misses;
+            let hits_before = matcher.mask_cache.hits;
+            let mut full = LogitBitmask::empty(vocab);
+            matcher.fill_bitmask(&mut full).unwrap();
+            assert_eq!(
+                full.words, full_expected.words,
+                "{label}: fill_bitmask != oracle+specials"
+            );
+            assert_eq!(matcher.mask_cache.misses, misses_before + 1);
+            matcher.fill_bitmask(&mut full).unwrap();
+            assert_eq!(matcher.mask_cache.hits, hits_before + 1);
+        }
+    }
+
+    #[test]
+    fn fast_bitmask_matches_trie_oracle_for_json_schema() {
+        let (pieces, eos) = adversarial_vocab();
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": { "text": { "type": "string" } },
+            "required": ["text"],
+            "additionalProperties": false
+        });
+        let preamble = ReasoningPreamble {
+            start_in_reasoning: true,
+            allow_optional_open: false,
+            open_marker: b"<think>".to_vec(),
+            close_marker: b"</think>".to_vec(),
+        };
+        let mut matcher = JsonSchemaMatcher::new_with_preamble(
+            &schema,
+            Arc::clone(&pieces),
+            eos,
+            HashSet::from([eos]),
+            preamble,
+        )
+        .unwrap();
+
+        for vocab in [pieces.bytes.len(), 135] {
+            assert_json_fast_matches_oracle(&mut matcher, &pieces, vocab, "WaitClose");
+        }
+
+        for &b in br#"</think>{"text":""# {
+            matcher.accept_token(u32::from(b)).unwrap();
+        }
+        for vocab in [pieces.bytes.len(), 135] {
+            assert_json_fast_matches_oracle(&mut matcher, &pieces, vocab, "JsonString");
+        }
+    }
+
+    #[test]
+    fn fast_bitmask_matches_trie_oracle_for_all_tool_protocols() {
+        let (pieces, eos) = adversarial_vocab();
+        let tools = vec![
+            ToolSpec(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "echo",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "text": { "type": "string" } },
+                        "required": ["text"],
+                        "additionalProperties": false
+                    }
+                }
+            })),
+            ToolSpec(serde_json::json!({
+                "type": "function",
+                "function": {
+                    "name": "meta",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "obj": {
+                                "type": "object",
+                                "properties": { "k": { "type": "string" } },
+                                "required": ["k"]
+                            }
+                        },
+                        "required": ["obj"]
+                    }
+                }
+            })),
+        ];
+        let full_vocab = pieces.bytes.len();
+        let think_preamble = ReasoningPreamble {
+            start_in_reasoning: true,
+            allow_optional_open: false,
+            open_marker: b"<think>".to_vec(),
+            close_marker: b"</think>".to_vec(),
+        };
+        let mistral_preamble = ReasoningPreamble {
+            start_in_reasoning: true,
+            allow_optional_open: false,
+            open_marker: b"[THINK]".to_vec(),
+            close_marker: b"[/THINK]".to_vec(),
+        };
+
+        let cases: &[(&str, CallGrammar, ReasoningPreamble, &[u8])] = &[
+            (
+                "xml_func_wait",
+                CallGrammar::XmlFunction,
+                think_preamble.clone(),
+                b"",
+            ),
+            (
+                "xml_func_raw",
+                CallGrammar::XmlFunction,
+                ReasoningPreamble::default(),
+                b"<tool_call><function=echo><parameter=text>\n",
+            ),
+            (
+                "xml_func_json",
+                CallGrammar::XmlFunction,
+                ReasoningPreamble::default(),
+                b"<tool_call><function=meta><parameter=obj>\n{\"k\":\"",
+            ),
+            (
+                "xml_pairs_raw",
+                CallGrammar::XmlArgPairs,
+                ReasoningPreamble::default(),
+                b"<tool_call>echo<arg_key>text</arg_key><arg_value>",
+            ),
+            (
+                "xml_pairs_json",
+                CallGrammar::XmlArgPairs,
+                ReasoningPreamble::default(),
+                br#"<tool_call>meta<arg_key>obj</arg_key><arg_value>{"k":""#,
+            ),
+            (
+                "colon_delim",
+                CallGrammar::ColonBrace,
+                ReasoningPreamble::default(),
+                b"<|tool_call>call:echo{text:<|\"|>",
+            ),
+            (
+                "json_env_str",
+                CallGrammar::JsonEnvelope {
+                    open: "<tool_call>",
+                    close: "</tool_call>",
+                },
+                ReasoningPreamble::default(),
+                br#"<tool_call>{"name":"echo","arguments":{"text":""#,
+            ),
+            (
+                "mistral_wait",
+                CallGrammar::MistralArgs,
+                mistral_preamble,
+                b"",
+            ),
+            (
+                "mistral_str",
+                CallGrammar::MistralArgs,
+                ReasoningPreamble::default(),
+                br#"[TOOL_CALLS]echo[ARGS]{"text":""#,
+            ),
+        ];
+
+        for (label, grammar, preamble, prefix) in cases {
+            let mut matcher = ToolCallConstraintMatcher::new(
+                &tools,
+                None,
+                *grammar,
+                Arc::clone(&pieces),
+                eos,
+                HashSet::from([eos]),
+                preamble.clone(),
+            )
+            .unwrap();
+            feed_bytes_tool(&mut matcher, prefix);
+            assert_tool_fast_matches_oracle(&mut matcher, &pieces, full_vocab, label);
+            assert_tool_fast_matches_oracle(&mut matcher, &pieces, 135, &format!("{label}_narrow"));
+        }
+
+        // Mismatched MistralWait close/open lead bytes must fall back cleanly to the trie walk.
+        let mut mismatch = ToolCallConstraintMatcher::new(
+            &tools,
+            None,
+            CallGrammar::MistralArgs,
+            Arc::clone(&pieces),
+            eos,
+            HashSet::from([eos]),
+            think_preamble,
+        )
+        .unwrap();
+        let mut mask = LogitBitmask::empty(full_vocab);
+        assert!(
+            !mismatch.engine.try_fill_fast_bitmask(&pieces, &mut mask),
+            "mismatched MistralWait delimiters must fall back to trie"
+        );
+        mismatch.fill_bitmask(&mut mask).unwrap();
+        assert!(mask.is_allowed(u32::from(b'[')));
+    }
+
+    #[test]
+    #[ignore = "manual isolated 248K-vocab release timing benchmark"]
+    fn bench_fill_bitmask_248k_vocab() {
+        const VOCAB: usize = 248_320;
+        let mut owned: Vec<Vec<u8>> = (0u8..128).map(|b| vec![b]).collect();
+        for i in 128..VOCAB {
+            if i % 97 == 0 {
+                owned.push(format!("tok_{i}<").into_bytes());
+            } else if i % 53 == 0 {
+                owned.push(format!("tok_{i}\"").into_bytes());
+            } else {
+                owned.push(format!("piece_{i}").into_bytes());
+            }
+        }
+        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let eos = (VOCAB - 1) as u32;
+        let pieces = VocabPieces::from_test_pieces(&refs, &[(eos, b"<|eos|>")]);
+        let tools = vec![ToolSpec(serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "required": ["path"],
+                    "additionalProperties": false
+                }
+            }
+        }))];
+        let mut matcher = ToolCallConstraintMatcher::new(
+            &tools,
+            None,
+            CallGrammar::XmlFunction,
+            Arc::clone(&pieces),
+            eos,
+            HashSet::from([eos]),
+            ReasoningPreamble::default(),
+        )
+        .unwrap();
+        feed_bytes_tool(
+            &mut matcher,
+            b"<tool_call><function=read_file><parameter=path>\n",
+        );
+
+        // Warm lazy partition cache before measuring steady-state per-token cost.
+        let _ = pieces.delimiter_partition(b'<');
+        let mut fast = LogitBitmask::empty(VOCAB);
+        let t0 = std::time::Instant::now();
+        for _ in 0..20 {
+            fast.clear();
+            matcher.engine.try_fill_fast_bitmask(&pieces, &mut fast);
+            std::hint::black_box(&fast);
+        }
+        let uncached_fast_us = t0.elapsed().as_secs_f64() * 1e6 / 20.0;
+
+        matcher.fill_bitmask(&mut fast).unwrap();
+        let t1 = std::time::Instant::now();
+        for _ in 0..200 {
+            matcher.fill_bitmask(&mut fast).unwrap();
+            std::hint::black_box(&fast);
+        }
+        let cached_fast_us = t1.elapsed().as_secs_f64() * 1e6 / 200.0;
+
+        let mut oracle = LogitBitmask::empty(VOCAB);
+        let t2 = std::time::Instant::now();
+        fill_trie_bitmask(&pieces, &mut oracle, matcher.engine.clone(), &mut |e, b| {
+            e.step_one_byte(b)
+        });
+        std::hint::black_box(&oracle);
+        let trie_oracle_us = t2.elapsed().as_secs_f64() * 1e6;
+        assert_eq!(fast.words, oracle.words);
+        println!(
+            "248K RawString: uncached_fast_us={uncached_fast_us:.2} cached_fast_us={cached_fast_us:.2} trie_oracle_us={trie_oracle_us:.2}"
+        );
     }
 }
