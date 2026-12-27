@@ -4183,30 +4183,24 @@ __global__ __launch_bounds__(1024) void derived_kv_trid_panel_k(KvFitCovArgs a, 
     const int lane = tid & 31;
     const int warp = tid >> 5;
 
+    __shared__ float sm_V[kTridNb][kMaxDim + 1];
+    __shared__ float sm_W[kTridNb][kMaxDim + 1];
     __shared__ float sm_red_f[32];
     __shared__ float sm_v[kMaxDim];
     __shared__ float sm_p[kMaxDim];
     __shared__ float sm_u[kTridNb];
     __shared__ float sm_q[kTridNb];
-    __shared__ float sm_vk[kTridNb];
-    __shared__ float sm_wk[kTridNb];
     __shared__ float sm_scalar;
 
     for (int t = 0; t < nb_eff; ++t) {
         const int k = k0 + t;
         const int m = hd - 1 - k;
         const int base = k + 1;
-        if (tid < t) {
-            sm_vk[tid] = V[(size_t)tid * (size_t)hd + (size_t)k];
-            sm_wk[tid] = W[(size_t)tid * (size_t)hd + (size_t)k];
-        }
-        __syncthreads();
         if (tid <= m) {
             const int col = k + tid;
             float av = S[(size_t)k * (size_t)hd + (size_t)col];
             for (int s = 0; s < t; ++s) {
-                av = fmaf(-sm_vk[s], W[(size_t)s * (size_t)hd + (size_t)col],
-                          fmaf(-sm_wk[s], V[(size_t)s * (size_t)hd + (size_t)col], av));
+                av = fmaf(-sm_V[s][k], sm_W[s][col], fmaf(-sm_W[s][k], sm_V[s][col], av));
             }
             if (tid == 0) {
                 tmp[k] = (double)av;
@@ -4227,30 +4221,35 @@ __global__ __launch_bounds__(1024) void derived_kv_trid_panel_k(KvFitCovArgs a, 
         }
         if (lane == 0) sm_red_f[warp] = tail_sq;
         __syncthreads();
-        if (tid == 0) {
-            float tsq = 0.f;
-            for (int w = 0; w < 32; ++w) tsq += sm_red_f[w];
-            const float x0 = sm_v[0];
-            const float sum = x0 * x0 + tsq;
-            const float xnorm = sqrtf(sum);
-            if (xnorm == 0.f || tsq <= 1e-30f * sum) {
-                tmp[kMaxDim + k] = (double)x0;
-                tau_vec[k] = 0.0;
-                sm_scalar = 0.f;
-            } else {
-                const float alpha = (x0 >= 0.f) ? -xnorm : xnorm;
-                const float v0 = x0 - alpha;
-                const float denom = tsq + v0 * v0;
-                if (!(denom > 1e-36f) || !isfinite(denom)) {
+        if (warp == 0) {
+            float tsq = sm_red_f[lane];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                tsq += __shfl_down_sync(0xffffffffu, tsq, off);
+            }
+            if (lane == 0) {
+                const float x0 = sm_v[0];
+                const float sum = x0 * x0 + tsq;
+                const float xnorm = sqrtf(sum);
+                if (xnorm == 0.f || tsq <= 1e-30f * sum) {
                     tmp[kMaxDim + k] = (double)x0;
                     tau_vec[k] = 0.0;
                     sm_scalar = 0.f;
                 } else {
-                    const float tau = 2.f / denom;
-                    tmp[kMaxDim + k] = (double)alpha;
-                    sm_v[0] = v0;
-                    tau_vec[k] = (double)tau;
-                    sm_scalar = tau;
+                    const float alpha = (x0 >= 0.f) ? -xnorm : xnorm;
+                    const float v0 = x0 - alpha;
+                    const float denom = tsq + v0 * v0;
+                    if (!(denom > 1e-36f) || !isfinite(denom)) {
+                        tmp[kMaxDim + k] = (double)x0;
+                        tau_vec[k] = 0.0;
+                        sm_scalar = 0.f;
+                    } else {
+                        const float tau = 2.f / denom;
+                        tmp[kMaxDim + k] = (double)alpha;
+                        sm_v[0] = v0;
+                        tau_vec[k] = (double)tau;
+                        sm_scalar = tau;
+                    }
                 }
             }
         }
@@ -4258,8 +4257,8 @@ __global__ __launch_bounds__(1024) void derived_kv_trid_panel_k(KvFitCovArgs a, 
         const float tau = sm_scalar;
         if (tau == 0.f) {
             if (tid < hd) {
-                V[(size_t)t * (size_t)hd + (size_t)tid] = 0.f;
-                W[(size_t)t * (size_t)hd + (size_t)tid] = 0.f;
+                sm_V[t][tid] = 0.f;
+                sm_W[t][tid] = 0.f;
             }
             __syncthreads();
             continue;
@@ -4268,20 +4267,18 @@ __global__ __launch_bounds__(1024) void derived_kv_trid_panel_k(KvFitCovArgs a, 
             if (tid >= base) {
                 const float vv = sm_v[tid - base];
                 S[(size_t)k * (size_t)hd + (size_t)tid] = vv;
-                V[(size_t)t * (size_t)hd + (size_t)tid] = vv;
+                sm_V[t][tid] = vv;
             } else {
-                V[(size_t)t * (size_t)hd + (size_t)tid] = 0.f;
+                sm_V[t][tid] = 0.f;
             }
         }
         if (t > 0) {
             if (warp < t) {
-                const float *vs = V + (size_t)warp * (size_t)hd + (size_t)base;
-                const float *ws = W + (size_t)warp * (size_t)hd + (size_t)base;
                 float du = 0.f, dq = 0.f;
                 for (int j = lane; j < m; j += 32) {
                     const float vj = sm_v[j];
-                    du = fmaf(ws[j], vj, du);
-                    dq = fmaf(vs[j], vj, dq);
+                    du = fmaf(sm_W[warp][base + j], vj, du);
+                    dq = fmaf(sm_V[warp][base + j], vj, dq);
                 }
 #pragma unroll
                 for (int off = 16; off > 0; off >>= 1) {
@@ -4299,16 +4296,16 @@ __global__ __launch_bounds__(1024) void derived_kv_trid_panel_k(KvFitCovArgs a, 
             const float *srow = S + (size_t)(base + r) * (size_t)hd + (size_t)base;
             float acc = 0.f;
             for (int j = lane; j < m; j += 32) acc = fmaf(srow[j], sm_v[j], acc);
+            if (lane < t) {
+                const int gr = base + r;
+                acc = fmaf(-sm_V[lane][gr], sm_u[lane],
+                           fmaf(-sm_W[lane][gr], sm_q[lane], acc));
+            }
 #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
                 acc += __shfl_down_sync(0xffffffffu, acc, off);
             }
             if (lane == 0) {
-                const int gr = base + r;
-                for (int s = 0; s < t; ++s) {
-                    acc = fmaf(-V[(size_t)s * (size_t)hd + (size_t)gr], sm_u[s],
-                               fmaf(-W[(size_t)s * (size_t)hd + (size_t)gr], sm_q[s], acc));
-                }
                 sm_p[r] = tau * acc;
             }
         }
@@ -4318,18 +4315,30 @@ __global__ __launch_bounds__(1024) void derived_kv_trid_panel_k(KvFitCovArgs a, 
         for (int off = 16; off > 0; off >>= 1) pv += __shfl_down_sync(0xffffffffu, pv, off);
         if (lane == 0) sm_red_f[warp] = pv;
         __syncthreads();
-        if (tid == 0) {
-            float sum = 0.f;
-            for (int w = 0; w < 32; ++w) sum += sm_red_f[w];
-            sm_scalar = 0.5f * tau * sum;
+        if (warp == 0) {
+            float sum = sm_red_f[lane];
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sum += __shfl_down_sync(0xffffffffu, sum, off);
+            }
+            if (lane == 0) {
+                sm_scalar = 0.5f * tau * sum;
+            }
         }
         __syncthreads();
         const float coef = sm_scalar;
         if (tid < hd) {
-            W[(size_t)t * (size_t)hd + (size_t)tid] =
+            sm_W[t][tid] =
                 (tid >= base) ? fmaf(-coef, sm_v[tid - base], sm_p[tid - base]) : 0.f;
         }
         __syncthreads();
+    }
+    const int fc = tid & 255;
+    for (int t = tid >> 8; t < nb_eff; t += 4) {
+        if (fc < hd) {
+            V[(size_t)t * (size_t)hd + (size_t)fc] = sm_V[t][fc];
+            W[(size_t)t * (size_t)hd + (size_t)fc] = sm_W[t][fc];
+        }
     }
 }
 
