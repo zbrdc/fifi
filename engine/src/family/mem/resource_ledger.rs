@@ -13653,4 +13653,226 @@ mod tests {
         assert_eq!(mstage.occupied_bytes, 80 * MIB);
         assert_eq!(mstage.reclaimable_bytes, 64 * MIB);
     }
+
+    #[test]
+    fn try_reserve_and_issue_worker_grant_enforces_unified_pool_and_accel_ceilings() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ukey = Some("unified".to_owned());
+        let ledger = Arc::new(ResourceLedger::unified(16 * GIB, Some(10 * GIB)));
+        ledger.set_local_nvme_capacity(Some(4 * GIB));
+        ledger
+            .attach_host_ledger(dir.path().to_path_buf(), ukey.clone(), None)
+            .expect("attach unified ledger");
+        let owner = ledger.register_owner(ResourceOwnerKind::Engine, "parent");
+        let unified = PhysicalMemoryDomain::UnifiedMemory;
+        let accel = PhysicalMemoryDomain::DiscreteDevice;
+        let nvme = PhysicalMemoryDomain::LocalNvme;
+
+        // Cumulative unified_pool_sum (9G + 8G = 17G > 16G) must refuse even though each leg fits.
+        let over_pool = ledger.try_reserve_and_issue_worker_grant(
+            owner,
+            &[
+                (unified, ResourceCategory::DenseWeights, 9 * GIB),
+                (accel, ResourceCategory::DenseWeights, 8 * GIB),
+            ],
+            ukey.clone(),
+            true,
+            1,
+        );
+        assert!(over_pool.is_err(), "17G combined must exceed 16G pool");
+
+        // unified_accel_sum (11G > 10G) must refuse even though total pool demand (12G) fits.
+        let over_accel = ledger.try_reserve_and_issue_worker_grant(
+            owner,
+            &[
+                (unified, ResourceCategory::DenseWeights, GIB),
+                (accel, ResourceCategory::DenseWeights, 11 * GIB),
+            ],
+            ukey.clone(),
+            true,
+            1,
+        );
+        assert!(over_accel.is_err(), "11G accel must exceed 10G ceiling");
+
+        // LocalNvme demand stays on per_dom_sum instead of inflating unified_pool_sum
+        // (14G unified <= 16G and 3G nvme <= 4G, whereas 14G + 3G = 17G > 16G).
+        let with_nvme = ledger
+            .try_reserve_and_issue_worker_grant(
+                owner,
+                &[
+                    (unified, ResourceCategory::DenseWeights, 14 * GIB),
+                    (nvme, ResourceCategory::GlobalKv, 3 * GIB),
+                ],
+                ukey.clone(),
+                true,
+                1,
+            )
+            .expect("LocalNvme must not charge unified_pool_sum");
+        assert_eq!(ledger.domain_headroom(unified), 2 * GIB);
+        assert_eq!(ledger.domain_headroom(nvme), GIB);
+        drop(with_nvme);
+
+        // Valid unified + accel grant reserves both shared pool and accelerator ceiling.
+        let grant = ledger
+            .try_reserve_and_issue_worker_grant(
+                owner,
+                &[
+                    (unified, ResourceCategory::DenseWeights, 7 * GIB),
+                    (accel, ResourceCategory::DenseWeights, 5 * GIB),
+                ],
+                ukey,
+                true,
+                1,
+            )
+            .expect("12G pool and 5G accel fit");
+        assert_eq!(ledger.domain_headroom(unified), 4 * GIB);
+        assert_eq!(ledger.domain_headroom(accel), 4 * GIB);
+        assert_eq!(
+            ledger.unified_accel_reserved.load(Ordering::Relaxed),
+            5 * GIB
+        );
+        drop(grant);
+        assert_eq!(ledger.domain_headroom(unified), 16 * GIB);
+        assert_eq!(ledger.domain_headroom(accel), 10 * GIB);
+        assert_eq!(ledger.unified_accel_reserved.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn undo_and_commit_allocation_locked_preserve_unified_credits_and_owner_totals() {
+        let ledger = Arc::new(ResourceLedger::unified(16 * GIB, Some(10 * GIB)));
+        let owner = ledger.register_owner(ResourceOwnerKind::Engine, "rollback");
+        let accel = PhysicalMemoryDomain::DiscreteDevice;
+        let slot_dom = ledger.slot_domain(accel);
+        let cat = ResourceCategory::DenseWeights;
+
+        // 1. Roll back a credit-backed commit and verify slot, owner, and unified atomics restore.
+        let mut book = ledger.lock_book();
+        let _pub = ledger.publish_guard(&book);
+        let mut res = ledger.reserve_credits_locked(&mut book, owner, accel, cat, 6 * GIB);
+        res.active = false;
+        let mut alloc = ledger.commit_allocation_locked(
+            &mut book,
+            owner,
+            accel,
+            cat,
+            6 * GIB,
+            6 * GIB,
+            5 * GIB,
+            4 * GIB,
+        );
+        alloc.active = false;
+        let reserved_after_commit = ledger.unified_accel_reserved.load(Ordering::Relaxed);
+        let backed_after_commit = ledger.unified_accel_backed.load(Ordering::Relaxed);
+
+        ledger.undo_commit_allocation_locked(
+            &mut book,
+            owner,
+            accel,
+            cat,
+            6 * GIB,
+            6 * GIB,
+            5 * GIB,
+            4 * GIB,
+        );
+        drop(_pub);
+        let st = book.owners.get(&owner).cloned().expect("owner present");
+        drop(book);
+        assert_eq!(reserved_after_commit, 0);
+        assert_eq!(backed_after_commit, 6 * GIB);
+        let snap = ledger.snapshot().category(slot_dom, cat);
+        assert_eq!(snap.outstanding_credits, 6 * GIB);
+        assert_eq!(snap.backed_bytes, 0);
+        assert_eq!(snap.occupied_bytes, 0);
+        assert_eq!(snap.live_bytes, 0);
+        assert_eq!(
+            ledger.unified_accel_reserved.load(Ordering::Relaxed),
+            6 * GIB
+        );
+        assert_eq!(ledger.unified_accel_backed.load(Ordering::Relaxed), 0);
+        assert_eq!(st.reserved_credits_bytes, 6 * GIB);
+        assert_eq!(st.domain_reserved[accel.index()], 6 * GIB);
+        assert_eq!(st.backed_bytes, 0);
+        assert_eq!(st.domain_backed[accel.index()], 0);
+        assert_eq!(st.occupied_bytes, 0);
+        assert_eq!(st.live_bytes, 0);
+
+        // 2. Non-zero credit commit and undo on HostRam (is_unified_accel == false) must leave
+        //    unified_accel_reserved untouched (kills && -> || on commit:3704 and undo:3650).
+        let host = PhysicalMemoryDomain::HostRam;
+        let mut book2 = ledger.lock_book();
+        let _pub2 = ledger.publish_guard(&book2);
+        let mut hres = ledger.reserve_credits_locked(&mut book2, owner, host, cat, 2 * GIB);
+        hres.active = false;
+        let mut halloc = ledger.commit_allocation_locked(
+            &mut book2,
+            owner,
+            host,
+            cat,
+            2 * GIB,
+            2 * GIB,
+            2 * GIB,
+            2 * GIB,
+        );
+        halloc.active = false;
+        let accel_res_after_host_commit = ledger.unified_accel_reserved.load(Ordering::Relaxed);
+        ledger.undo_commit_allocation_locked(
+            &mut book2,
+            owner,
+            host,
+            cat,
+            2 * GIB,
+            2 * GIB,
+            2 * GIB,
+            2 * GIB,
+        );
+        drop(_pub2);
+        drop(book2);
+        let accel_res_after_host_undo = ledger.unified_accel_reserved.load(Ordering::Relaxed);
+        assert_eq!(accel_res_after_host_commit, 6 * GIB);
+        assert_eq!(accel_res_after_host_undo, 6 * GIB);
+
+        // 3. Zero-credit commit and undo on unified accel must leave held credits untouched.
+        let mut book3 = ledger.lock_book();
+        let _pub3 = ledger.publish_guard(&book3);
+        let mut zero_alloc = ledger.commit_allocation_locked(
+            &mut book3,
+            owner,
+            accel,
+            cat,
+            0,
+            3 * GIB,
+            3 * GIB,
+            2 * GIB,
+        );
+        zero_alloc.active = false;
+        let reserved_after_zero_commit = ledger.unified_accel_reserved.load(Ordering::Relaxed);
+        let backed_after_zero_commit = ledger.unified_accel_backed.load(Ordering::Relaxed);
+        ledger.undo_commit_allocation_locked(
+            &mut book3,
+            owner,
+            accel,
+            cat,
+            0,
+            3 * GIB,
+            3 * GIB,
+            2 * GIB,
+        );
+        drop(_pub3);
+        let st3 = book3.owners.get(&owner).cloned().expect("owner present");
+        drop(book3);
+        assert_eq!(reserved_after_zero_commit, 6 * GIB);
+        assert_eq!(backed_after_zero_commit, 3 * GIB);
+        let snap3 = ledger.snapshot().category(slot_dom, cat);
+        assert_eq!(snap3.outstanding_credits, 6 * GIB);
+        assert_eq!(snap3.backed_bytes, 0);
+        assert_eq!(
+            ledger.unified_accel_reserved.load(Ordering::Relaxed),
+            6 * GIB
+        );
+        assert_eq!(ledger.unified_accel_backed.load(Ordering::Relaxed), 0);
+        assert_eq!(st3.reserved_credits_bytes, 6 * GIB);
+        assert_eq!(st3.domain_reserved[accel.index()], 6 * GIB);
+        assert_eq!(st3.backed_bytes, 0);
+        assert_eq!(st3.domain_backed[accel.index()], 0);
+    }
 }
