@@ -26,6 +26,7 @@ pub(crate) mod gguf_matvec;
 pub(crate) mod hyper;
 pub(crate) mod matvec_expert;
 pub(crate) mod moe_combine;
+pub(crate) mod ple_block;
 pub(crate) mod relative_attention;
 pub(crate) mod relative_prep;
 pub(crate) mod rms_norm;
