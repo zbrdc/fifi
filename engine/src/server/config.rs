@@ -1693,6 +1693,41 @@ mod tests {
     }
 
     #[test]
+    fn a_nemochonk_entry_accepts_top_level_kv_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let model_dir = dir.path().join("model");
+        let cache_dir = dir.path().join("cache");
+        std::fs::create_dir(&model_dir).expect("mkdir model");
+        let file = model_dir.join("model.gguf");
+        std::fs::write(
+            &file,
+            crate::tokenizer::gguf::tests::tiny_gguf("nemochonk", "gpt2", "tekken-num3"),
+        )
+        .expect("write gguf");
+        std::fs::write(model_dir.join("tekken.json"), "{}").expect("write asset");
+        let config = serde_json::json!({
+            "listen": "127.0.0.1:8100",
+            "api_key_env": "ENGINESRV_KEY",
+            "engines": [{
+                "id": "nemochonk",
+                "family": "nemochonk",
+                "model_dir": file,
+                "kv_cache": { "dir": cache_dir },
+            }],
+        })
+        .to_string();
+        let parsed = load(&config).expect("nemochonk accepts top-level kv_cache");
+        let (kv, subdir) = parsed.engines[0]
+            .kv_cache_options()
+            .expect("nemochonk has a kv_cache slot");
+        assert_eq!(subdir, "nemochonk");
+        assert_eq!(
+            kv.and_then(|opts| opts.dir.as_deref()),
+            Some(cache_dir.as_path())
+        );
+    }
+
+    #[test]
     fn an_unsupported_family_names_the_family() {
         let text = VALID.replace(r#""family": "fake""#, r#""family": "flash-next""#);
         let error = message(load(&text));

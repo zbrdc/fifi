@@ -1018,7 +1018,7 @@ fn nemochonk_checks(
         checks.push(Check::new(
             "options",
             CheckStatus::Fail,
-            "NemoChonk uses fixed host KV storage and prefill width".to_string(),
+            "NemoChonk uses fixed F32 KV storage and prefill width".to_string(),
         ));
     }
     let built = check_nemochonk_tokenizer_path(model, tokenizer)

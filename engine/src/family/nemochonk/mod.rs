@@ -970,58 +970,6 @@ impl ModelConfig {
     }
 }
 
-/// Lifecycle evidence for a capability.  These states are intentionally
-/// separate: source presence never implies qualification or default enablement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CapabilityState {
-    Unsupported,
-    Implemented,
-    Wired,
-    Measured,
-    Qualified,
-    DefaultEnabled,
-}
-
-/// A machine-readable capability row for effective-settings and hand-backs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Capability {
-    pub name: &'static str,
-    pub state: CapabilityState,
-    pub reason: &'static str,
-}
-
-/// The preview's truthful status: host-F32 execution and the server starter are
-/// implemented and wired, but remain unmeasured and unqualified.
-pub fn foundation_capabilities() -> Vec<Capability> {
-    vec![
-        Capability {
-            name: "architecture_descriptor",
-            state: CapabilityState::Implemented,
-            reason: "strict hybrid pattern and checkpoint sublayer mapping",
-        },
-        Capability {
-            name: "native_execution",
-            state: CapabilityState::Implemented,
-            reason: "host-F32 GDP, DSA, dense FFN, latent MoE and wide-residual step via shared TokenStepper",
-        },
-        Capability {
-            name: "serving",
-            state: CapabilityState::Wired,
-            reason: "shared serial decode, admission, preflight and server starter use fixed host state",
-        },
-        Capability {
-            name: "vision",
-            state: CapabilityState::Unsupported,
-            reason: "vision tensors are described but no native vision path exists",
-        },
-        Capability {
-            name: "mtp",
-            state: CapabilityState::Unsupported,
-            reason: "the three-token head is not connected to speculative decoding",
-        },
-    ]
-}
-
 /// Reads data-dependent reference input. Ordinary host tests may skip an absent optional reference.
 /// Qualification sets FIFI_TEST_REQUIRE_DATA=1, and then every absence is a panic rather than a
 /// green early return.
@@ -1263,30 +1211,10 @@ mod tests {
     }
 
     #[test]
-    fn foundation_reports_wired_execution_without_qualification() {
-        let rows = foundation_capabilities();
-        assert_eq!(
-            rows.iter()
-                .find(|r| r.name == "native_execution")
-                .unwrap()
-                .state,
-            CapabilityState::Implemented
-        );
-        assert_eq!(
-            rows.iter().find(|r| r.name == "serving").unwrap().state,
-            CapabilityState::Wired
-        );
-        for name in ["vision", "mtp"] {
-            assert_eq!(
-                rows.iter().find(|r| r.name == name).unwrap().state,
-                CapabilityState::Unsupported
-            );
-        }
-        assert!(rows.iter().all(|row| !matches!(
-            row.state,
-            CapabilityState::Measured
-                | CapabilityState::Qualified
-                | CapabilityState::DefaultEnabled
-        )));
+    fn preview_config_keeps_vision_and_mtp_descriptors_pinned() {
+        let config =
+            ModelConfig::from_json(&serde_json::to_vec(&preview_params()).unwrap()).unwrap();
+        assert!(config.vision.is_none());
+        assert!(config.mtp.is_none());
     }
 }

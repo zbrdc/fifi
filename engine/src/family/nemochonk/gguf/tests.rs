@@ -305,6 +305,24 @@ pub(crate) fn write_admission_two_moe_fixture(dir: &Path) -> PathBuf {
     write_admission_fixture_with(dir, &geometry)
 }
 
+/// Writes a tiny GGUF with four MoE blocks (`experts=32`, `stage_slots=32`) so
+/// staging VRAM (`2 * layer_bytes`) leaves cold layers for pinned/disk tests.
+pub(crate) fn write_admission_four_moe_fixture(dir: &Path) -> PathBuf {
+    let mut geometry = tiny_geometry();
+    geometry.blocks = vec![
+        tiny_block(
+            0,
+            MixerKind::SparseAttention,
+            FfnKind::Moe,
+            DsaSharing::Full,
+        ),
+        tiny_block(1, MixerKind::Gdp, FfnKind::Moe, DsaSharing::Off),
+        tiny_block(2, MixerKind::Gdp, FfnKind::Moe, DsaSharing::Off),
+        tiny_block(3, MixerKind::Gdp, FfnKind::Moe, DsaSharing::Off),
+    ];
+    write_admission_fixture_with(dir, &geometry)
+}
+
 fn write_admission_fixture_with(dir: &Path, geometry: &GgufGeometry) -> PathBuf {
     let path = dir.join("tiny.gguf");
     write_gguf(

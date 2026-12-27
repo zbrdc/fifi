@@ -344,7 +344,10 @@ fn family_metadata_matches_all_server_and_protocol_tables() {
                 "muse_glimmer",
                 family_registry::KvCacheSlot::TopLevel("muse_glimmer")
             ),
-            ("nemochonk", family_registry::KvCacheSlot::None),
+            (
+                "nemochonk",
+                family_registry::KvCacheSlot::TopLevel("nemochonk")
+            ),
             (
                 "nemotron_h_moe",
                 family_registry::KvCacheSlot::TopLevel("nemotron_h_moe")
