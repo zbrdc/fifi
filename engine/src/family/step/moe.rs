@@ -2210,6 +2210,241 @@ pub(super) fn run_stacks_down_cuda_with_decision(
 }
 
 #[cfg(feature = "native-cuda")]
+#[derive(Clone, Copy)]
+struct StackRun<'a> {
+    n_expert: usize,
+    d: Dims,
+    sc: &'a Scratch,
+    ids_buf: &'a crate::kernels::cuda::DeviceBuffer,
+    n: usize,
+}
+
+#[cfg(feature = "native-cuda")]
+fn run_stacks_fused_swiglu(
+    io: &StepIo<'_>,
+    run: StackRun<'_>,
+    gate: &NativeWeight,
+    up: &NativeWeight,
+    x_q8: &crate::kernels::cuda::DeviceBuffer,
+) -> Result<(), EngError> {
+    use super::rows::Cuda as CudaDev;
+
+    let (hidden, inner, used) = (run.d.hidden, run.d.inner, run.d.used);
+    let (n, n_expert, sc, ids_buf) = (run.n, run.n_expert, run.sc, run.ids_buf);
+    let act_row = used * inner * 4;
+    let x_stride = q8(hidden, 1);
+    for t in 0..n {
+        let slot_ids = ids_buf.range(t * used * 4, used * 4)?;
+        let x_row = x_q8.range(t * x_stride, x_stride)?;
+        let act_out = sc.act.range(t * act_row, act_row)?;
+        CudaDev::matvec_expert_swiglu(
+            io,
+            gate,
+            up,
+            x_row,
+            slot_ids,
+            act_out,
+            ExpertStep {
+                x_per_slot: false,
+                y_slot_stride: inner,
+                rows: inner,
+                k: hidden,
+                n_expert,
+                n_used: used,
+            },
+        )?;
+    }
+    CudaDev::quantize_rows(
+        io,
+        sc.act.range(0, n * act_row)?,
+        sc.act_q8.range(0, q8(inner, n * used))?,
+        inner,
+        n * used,
+    )
+}
+
+#[cfg(feature = "native-cuda")]
+fn run_stacks_gate_up_grouped<'q>(
+    io: &StepIo<'_>,
+    run: StackRun<'_>,
+    gate: &NativeWeight,
+    up: &NativeWeight,
+    ids: &'q crate::kernels::cuda::prefill::gemm_q::GemmQIds<'q>,
+    x_f32: &crate::kernels::cuda::DeviceBuffer,
+) -> Result<(), EngError> {
+    use super::experts;
+    use crate::kernels::cuda::prefill::gemm_q::GemmQZeroInactiveCall;
+    use crate::kernels::cuda::prefill::grouped::routed_gemm;
+
+    let (hidden, inner, used) = (run.d.hidden, run.d.inner, run.d.used);
+    let (n, sc) = (run.n, run.sc);
+    let gu_row = used * 2 * inner * 4;
+    let stride = 2 * inner;
+    let slots = n * used;
+    let q8_bytes = product_q8_bytes(hidden, slots)?;
+    let x_routed = experts::token_rows(
+        ids,
+        x_f32.range(0, n * hidden * 4)?,
+        hidden,
+        sc.routed_q8.range(0, q8_bytes)?,
+    );
+    let gu_bytes = n * gu_row;
+    routed_gemm(
+        io.ctx,
+        io.stream,
+        gate,
+        ids,
+        &x_routed,
+        stride,
+        sc.gate_up.range(0, gu_bytes)?,
+    )?;
+    routed_gemm(
+        io.ctx,
+        io.stream,
+        up,
+        ids,
+        &x_routed,
+        stride,
+        sc.gate_up.range(inner * 4, gu_bytes - inner * 4)?,
+    )?;
+    if let Some(ids_g) = ids.inactive_ids_g() {
+        io.ctx.gemm_q_zero_inactive(
+            io.stream,
+            GemmQZeroInactiveCall {
+                total_cols: slots,
+                rows: stride,
+                ld: stride,
+                ids_g,
+                dst: sc.gate_up.range(0, gu_bytes)?,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+fn run_stacks_gate_up_loop(
+    io: &StepIo<'_>,
+    run: StackRun<'_>,
+    gate: &NativeWeight,
+    up: &NativeWeight,
+    x_q8: &crate::kernels::cuda::DeviceBuffer,
+    x_f32: &crate::kernels::cuda::DeviceBuffer,
+) -> Result<(), EngError> {
+    use super::rows::Cuda as CudaDev;
+
+    let (hidden, inner, used) = (run.d.hidden, run.d.inner, run.d.used);
+    let (n, n_expert, sc, ids_buf) = (run.n, run.n_expert, run.sc, run.ids_buf);
+    let expert_f32 = io.exact;
+    let gu_row = used * 2 * inner * 4;
+    let stride = 2 * inner;
+    let gu_span = ((used - 1) * stride + inner) * 4;
+    let x_stride = q8(hidden, 1);
+    for t in 0..n {
+        let slot_ids = ids_buf.range(t * used * 4, used * 4)?;
+        let row = if expert_f32 {
+            ExpertInput::F32(x_f32.range(t * hidden * 4, hidden * 4)?)
+        } else {
+            ExpertInput::Q8(x_q8.range(t * x_stride, x_stride)?)
+        };
+        for (w, offset) in [(gate, 0), (up, inner * 4)] {
+            let y = sc.gate_up.range(t * gu_row + offset, gu_span)?;
+            CudaDev::matvec_expert(
+                io,
+                w,
+                row,
+                slot_ids,
+                y,
+                ExpertStep {
+                    x_per_slot: false,
+                    y_slot_stride: stride,
+                    rows: inner,
+                    k: hidden,
+                    n_expert,
+                    n_used: used,
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+fn run_stacks_down_grouped<'q>(
+    io: &StepIo<'_>,
+    run: StackRun<'_>,
+    down: &NativeWeight,
+    ids: &'q crate::kernels::cuda::prefill::gemm_q::GemmQIds<'q>,
+) -> Result<(), EngError> {
+    use super::experts;
+    use crate::kernels::cuda::prefill::gemm_q::GemmQZeroInactiveCall;
+    use crate::kernels::cuda::prefill::grouped::routed_gemm;
+
+    let (hidden, inner, used) = (run.d.hidden, run.d.inner, run.d.used);
+    let (n, sc) = (run.n, run.sc);
+    let slots = n * used;
+    let q8_bytes = product_q8_bytes(inner, slots)?;
+    let x_routed = experts::slot_rows(
+        ids,
+        sc.act.range(0, slots * inner * 4)?,
+        inner,
+        sc.act_product_q8.range(0, q8_bytes)?,
+    );
+    let down_dst = sc.down.range(0, slots * hidden * 4)?;
+    routed_gemm(io.ctx, io.stream, down, ids, &x_routed, hidden, down_dst)?;
+    if let Some(ids_g) = ids.inactive_ids_g() {
+        io.ctx.gemm_q_zero_inactive(
+            io.stream,
+            GemmQZeroInactiveCall {
+                total_cols: slots,
+                rows: hidden,
+                ld: hidden,
+                ids_g,
+                dst: down_dst,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+fn run_stacks_down_loop(
+    io: &StepIo<'_>,
+    run: StackRun<'_>,
+    down: &NativeWeight,
+) -> Result<(), EngError> {
+    use super::rows::Cuda as CudaDev;
+
+    let (hidden, inner, used) = (run.d.hidden, run.d.inner, run.d.used);
+    let (n, n_expert, sc, ids_buf) = (run.n, run.n_expert, run.sc, run.ids_buf);
+    let expert_f32 = io.exact;
+    let e_stride = q8(inner, 1);
+    for t in 0..n {
+        let input = if expert_f32 {
+            ExpertInput::F32(sc.act.range(t * used * inner * 4, used * inner * 4)?)
+        } else {
+            ExpertInput::Q8(sc.act_q8.range(t * used * e_stride, used * e_stride)?)
+        };
+        CudaDev::matvec_expert(
+            io,
+            down,
+            input,
+            ids_buf.range(t * used * 4, used * 4)?,
+            sc.down.range(t * used * hidden * 4, used * hidden * 4)?,
+            ExpertStep {
+                x_per_slot: true,
+                y_slot_stride: hidden,
+                rows: hidden,
+                k: inner,
+                n_expert,
+                n_used: used,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
 fn run_stacks_down_cuda_with_decision_mode(
     io: &StepIo<'_>,
@@ -2224,12 +2459,7 @@ fn run_stacks_down_cuda_with_decision_mode(
     decision: MoeDispatchDecision,
     allow_fused_swiglu: bool,
 ) -> Result<(), EngError> {
-    use super::experts::{self, Picks};
-    use super::rows::Cuda as CudaDev;
-    use crate::kernels::cuda::prefill::gemm_q::GemmQZeroInactiveCall;
-    use crate::kernels::cuda::prefill::grouped::routed_gemm;
-
-    let (hidden, inner, used) = (d.hidden, d.inner, d.used);
+    let (_, inner, used) = (d.hidden, d.inner, d.used);
     let Some(x_f32) = x.f32 else {
         return Err(EngError::BadRequest(format!(
             "{}: the router needs f32 rows",
@@ -2274,6 +2504,13 @@ fn run_stacks_down_cuda_with_decision_mode(
     } else {
         None
     };
+    let run = StackRun {
+        n_expert,
+        d,
+        sc,
+        ids_buf,
+        n,
+    };
     let expert_f32 = io.exact;
     let fused_swiglu = allow_fused_swiglu
         && !gate_up
@@ -2286,106 +2523,12 @@ fn run_stacks_down_cuda_with_decision_mode(
         && inner.is_multiple_of(32)
         && fused_swiglu_serves_weights(gate, up);
     if fused_swiglu {
-        let act_row = used * inner * 4;
-        let x_stride = q8(hidden, 1);
-        for t in 0..n {
-            let slot_ids = ids_buf.range(t * used * 4, used * 4)?;
-            let x_row = x.q8.range(t * x_stride, x_stride)?;
-            let act_out = sc.act.range(t * act_row, act_row)?;
-            CudaDev::matvec_expert_swiglu(
-                io,
-                gate,
-                up,
-                x_row,
-                slot_ids,
-                act_out,
-                ExpertStep {
-                    x_per_slot: false,
-                    y_slot_stride: inner,
-                    rows: inner,
-                    k: hidden,
-                    n_expert,
-                    n_used: used,
-                },
-            )?;
-        }
-        CudaDev::quantize_rows(
-            io,
-            sc.act.range(0, n * act_row)?,
-            sc.act_q8.range(0, q8(inner, n * used))?,
-            inner,
-            n * used,
-        )?;
+        run_stacks_fused_swiglu(io, run, gate, up, x.q8)?;
     } else {
         if let Some(ids) = ids.as_ref().filter(|_| gate_up) {
-            let slots = n * used;
-            let q8_bytes = product_q8_bytes(hidden, slots)?;
-            let x_routed = experts::token_rows(
-                ids,
-                x_f32.range(0, n * hidden * 4)?,
-                hidden,
-                sc.routed_q8.range(0, q8_bytes)?,
-            );
-            let gu_bytes = n * gu_row;
-            routed_gemm(
-                io.ctx,
-                io.stream,
-                gate,
-                ids,
-                &x_routed,
-                stride,
-                sc.gate_up.range(0, gu_bytes)?,
-            )?;
-            routed_gemm(
-                io.ctx,
-                io.stream,
-                up,
-                ids,
-                &x_routed,
-                stride,
-                sc.gate_up.range(inner * 4, gu_bytes - inner * 4)?,
-            )?;
-            if let Some(ids_g) = ids.inactive_ids_g() {
-                io.ctx.gemm_q_zero_inactive(
-                    io.stream,
-                    GemmQZeroInactiveCall {
-                        total_cols: slots,
-                        rows: stride,
-                        ld: stride,
-                        ids_g,
-                        dst: sc.gate_up.range(0, gu_bytes)?,
-                    },
-                )?;
-            }
+            run_stacks_gate_up_grouped(io, run, gate, up, ids, x_f32)?;
         } else {
-            let gu_span = ((used - 1) * stride + inner) * 4;
-            let x_stride = q8(hidden, 1);
-            for t in 0..n {
-                let slot_ids = ids_buf.range(t * used * 4, used * 4)?;
-                let row = if expert_f32 {
-                    ExpertInput::F32(x_f32.range(t * hidden * 4, hidden * 4)?)
-                } else {
-                    ExpertInput::Q8(x.q8.range(t * x_stride, x_stride)?)
-                };
-                for (w, offset) in [(gate, 0), (up, inner * 4)] {
-                    let y = sc.gate_up.range(t * gu_row + offset, gu_span)?;
-                    CudaDev::matvec_expert(
-                        io,
-                        w,
-                        row,
-                        slot_ids,
-                        y,
-                        ExpertStep {
-                            x_per_slot: false,
-                            y_slot_stride: stride,
-                            rows: inner,
-                            k: hidden,
-                            n_expert,
-                            n_used: used,
-                        },
-                    )?;
-                }
-            }
+            run_stacks_gate_up_loop(io, run, gate, up, x.q8, x_f32)?;
         }
         let gu = sc.gate_up.range(0, n * gu_row)?;
         let scratch = ffn::Scratch {
@@ -2413,53 +2556,10 @@ fn run_stacks_down_cuda_with_decision_mode(
             !down_grouped && !expert_f32,
         )?;
     }
-    let e_stride = q8(inner, 1);
     if let Some(ids) = ids.as_ref().filter(|_| down_grouped) {
-        let slots = n * used;
-        let q8_bytes = product_q8_bytes(inner, slots)?;
-        let x_routed = experts::slot_rows(
-            ids,
-            sc.act.range(0, slots * inner * 4)?,
-            inner,
-            sc.act_product_q8.range(0, q8_bytes)?,
-        );
-        let down_dst = sc.down.range(0, slots * hidden * 4)?;
-        routed_gemm(io.ctx, io.stream, down, ids, &x_routed, hidden, down_dst)?;
-        if let Some(ids_g) = ids.inactive_ids_g() {
-            io.ctx.gemm_q_zero_inactive(
-                io.stream,
-                GemmQZeroInactiveCall {
-                    total_cols: slots,
-                    rows: hidden,
-                    ld: hidden,
-                    ids_g,
-                    dst: down_dst,
-                },
-            )?;
-        }
+        run_stacks_down_grouped(io, run, down, ids)?;
     } else {
-        for t in 0..n {
-            let input = if expert_f32 {
-                ExpertInput::F32(sc.act.range(t * used * inner * 4, used * inner * 4)?)
-            } else {
-                ExpertInput::Q8(sc.act_q8.range(t * used * e_stride, used * e_stride)?)
-            };
-            CudaDev::matvec_expert(
-                io,
-                down,
-                input,
-                ids_buf.range(t * used * 4, used * 4)?,
-                sc.down.range(t * used * hidden * 4, used * hidden * 4)?,
-                ExpertStep {
-                    x_per_slot: true,
-                    y_slot_stride: hidden,
-                    rows: hidden,
-                    k: inner,
-                    n_expert,
-                    n_used: used,
-                },
-            )?;
-        }
+        run_stacks_down_loop(io, run, down)?;
     }
     Ok(())
 }
