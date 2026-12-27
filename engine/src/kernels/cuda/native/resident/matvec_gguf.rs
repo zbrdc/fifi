@@ -487,49 +487,17 @@ fn expert_sizes(call: &ExpertView<'_, '_>, act: Activation) -> Option<ExpertSize
     })
 }
 
-/// The guard of both expert entries: as the dense guard, for the stack, the ids and the slots
-/// of the output; a gate stack, when given, has the stack's size and stays apart from the
-/// output, and only the shared-activation view may take it.
-fn check_expert(call: &ExpertView<'_, '_>, act: Activation) -> Result<(), DeviceFailure> {
-    gguf_type_id(call.ty).ok_or_else(invalid_argument)?;
-    let need = expert_sizes(call, act).ok_or_else(invalid_argument)?;
-    let ints = [
-        c_int::try_from(call.k).ok(),
-        c_int::try_from(call.rows).ok(),
-        c_int::try_from(call.n_expert).ok(),
-        c_int::try_from(call.n_used).ok(),
-        c_int::try_from(call.y_slot_stride).ok(),
-    ];
-    let y = Span::of(call.y, need.y);
-    let gate_ok = match call.glu_gate {
-        Some(gate) => {
-            !call.x_per_slot
-                && gate.bytes >= need.w_stack
-                && aligned4(gate)
-                && y.apart(&Span::of(gate, need.w_stack))
-        }
-        None => true,
-    };
-    let out_slots_ok = match call.out_slots {
-        Some(os) => os.bytes >= need.ids && aligned4(os) && y.apart(&Span::of(os, need.ids)),
-        None => true,
-    };
-    let apart = y.apart(&Span::of(call.w_stack, need.w_stack))
-        && y.apart(&Span::of(call.x, need.x))
-        && y.apart(&Span::of(call.ids, need.ids));
-    if ints.iter().any(|int| int.is_none())
-        || call.w_stack.bytes < need.w_stack
-        || call.ids.bytes < need.ids
-        || call.x.bytes < need.x
-        || call.y.bytes < need.y
-        || !aligned4(call.w_stack)
-        || !aligned4(call.ids)
-        || !call.x.offset.is_multiple_of(act.alignment())
-        || !aligned4(call.y)
-        || !apart
-        || !gate_ok
-        || !out_slots_ok
-        || call.k == 0
+fn check_expert_dims(call: &ExpertView<'_, '_>) -> Result<(), DeviceFailure> {
+    for dim in [
+        call.k,
+        call.rows,
+        call.n_expert,
+        call.n_used,
+        call.y_slot_stride,
+    ] {
+        c_int::try_from(dim).map_err(|_| invalid_argument())?;
+    }
+    if call.k == 0
         || call.rows < 1
         || call.n_expert < 1
         || !(1..=MAX_USED).contains(&call.n_used)
@@ -540,6 +508,60 @@ fn check_expert(call: &ExpertView<'_, '_>, act: Activation) -> Result<(), Device
         return Err(invalid_argument());
     }
     Ok(())
+}
+
+fn check_expert_ranges<'a>(
+    y: &Span<'a>,
+    reads: &[(&RawRange<'a>, usize, usize)],
+) -> Result<(), DeviceFailure> {
+    for &(range, bytes, align) in reads {
+        if range.bytes < bytes
+            || !range.offset.is_multiple_of(align)
+            || !y.apart(&Span::of(range, bytes))
+        {
+            return Err(invalid_argument());
+        }
+    }
+    Ok(())
+}
+
+fn check_expert_optional<'a>(
+    call: &ExpertView<'_, 'a>,
+    need: &ExpertSizes,
+    y: &Span<'a>,
+) -> Result<(), DeviceFailure> {
+    if let Some(gate) = call.glu_gate {
+        if call.x_per_slot {
+            return Err(invalid_argument());
+        }
+        check_expert_ranges(y, &[(gate, need.w_stack, 4)])?;
+    }
+    if let Some(os) = call.out_slots {
+        check_expert_ranges(y, &[(os, need.ids, 4)])?;
+    }
+    Ok(())
+}
+
+/// The guard of both expert entries: as the dense guard, for the stack, the ids and the slots
+/// of the output; a gate stack, when given, has the stack's size and stays apart from the
+/// output, and only the shared-activation view may take it.
+fn check_expert(call: &ExpertView<'_, '_>, act: Activation) -> Result<(), DeviceFailure> {
+    gguf_type_id(call.ty).ok_or_else(invalid_argument)?;
+    let need = expert_sizes(call, act).ok_or_else(invalid_argument)?;
+    check_expert_dims(call)?;
+    if call.y.bytes < need.y || !aligned4(call.y) {
+        return Err(invalid_argument());
+    }
+    let y = Span::of(call.y, need.y);
+    check_expert_ranges(
+        &y,
+        &[
+            (call.w_stack, need.w_stack, 4),
+            (call.ids, need.ids, 4),
+            (call.x, need.x, act.alignment()),
+        ],
+    )?;
+    check_expert_optional(call, &need, &y)
 }
 
 pub(in crate::kernels::cuda) fn matvec_gguf_expert_launch(

@@ -226,59 +226,17 @@ fn aligned4(range: &RawRange<'_>) -> bool {
     range.offset.is_multiple_of(4)
 }
 
-pub(in crate::kernels::cuda) fn check_matvec_expert_q(
-    call: &ExpertQRaw<'_>,
-    x_row_bytes: usize,
-) -> Result<(), DeviceFailure> {
-    if !supports(call.ty) {
-        return Err(invalid_argument());
+fn check_expert_dims(call: &ExpertQRaw<'_>) -> Result<(), DeviceFailure> {
+    for dim in [
+        call.k,
+        call.rows,
+        call.n_expert,
+        call.n_used,
+        call.y_slot_stride,
+    ] {
+        c_int::try_from(dim).map_err(|_| invalid_argument())?;
     }
-    let need = call_sizes(call, x_row_bytes).ok_or_else(invalid_argument)?;
-    let ints = [
-        c_int::try_from(call.k).ok(),
-        c_int::try_from(call.rows).ok(),
-        c_int::try_from(call.n_expert).ok(),
-        c_int::try_from(call.n_used).ok(),
-        c_int::try_from(call.y_slot_stride).ok(),
-    ];
-    let y = Span::of(&call.y, need.y);
-    let gate_ok = match &call.glu_gate {
-        Some(gate) => {
-            !call.x_per_slot
-                && gate.bytes >= need.w_stack
-                && aligned4(gate)
-                && y.apart(&Span::of(gate, need.w_stack))
-        }
-        None => true,
-    };
-    let table_ok = match (table_layout(call.ty), &call.table) {
-        (None, None) => true,
-        (Some((_, bytes, align)), Some(tab)) => {
-            tab.bytes == bytes && tab.offset.is_multiple_of(align) && y.apart(&Span::of(tab, bytes))
-        }
-        _ => false,
-    };
-    let out_slots_ok = match &call.out_slots {
-        Some(os) => os.bytes >= need.ids && aligned4(os) && y.apart(&Span::of(os, need.ids)),
-        None => true,
-    };
-    let apart = y.apart(&Span::of(&call.w_stack, need.w_stack))
-        && y.apart(&Span::of(&call.ids, need.ids))
-        && y.apart(&Span::of(&call.x_q8, need.x_q8));
-    if ints.iter().any(|int| int.is_none())
-        || call.w_stack.bytes < need.w_stack
-        || call.ids.bytes < need.ids
-        || call.x_q8.bytes < need.x_q8
-        || call.y.bytes < need.y
-        || !aligned4(&call.w_stack)
-        || !aligned4(&call.ids)
-        || !aligned4(&call.x_q8)
-        || !aligned4(&call.y)
-        || !apart
-        || !gate_ok
-        || !table_ok
-        || !out_slots_ok
-        || call.k == 0
+    if call.k == 0
         || call.rows < 1
         || call.n_expert < 1
         || !(1..=MAX_USED).contains(&call.n_used)
@@ -289,6 +247,67 @@ pub(in crate::kernels::cuda) fn check_matvec_expert_q(
         return Err(invalid_argument());
     }
     Ok(())
+}
+
+fn check_read_ranges<'a>(
+    y: &Span<'a>,
+    reads: &[(&RawRange<'a>, usize)],
+) -> Result<(), DeviceFailure> {
+    for &(range, bytes) in reads {
+        if range.bytes < bytes || !aligned4(range) || !y.apart(&Span::of(range, bytes)) {
+            return Err(invalid_argument());
+        }
+    }
+    Ok(())
+}
+
+fn check_optional_ranges<'a>(
+    call: &ExpertQRaw<'a>,
+    need: &Sizes,
+    y: &Span<'a>,
+) -> Result<(), DeviceFailure> {
+    if let Some(gate) = &call.glu_gate {
+        if call.x_per_slot {
+            return Err(invalid_argument());
+        }
+        check_read_ranges(y, &[(gate, need.w_stack)])?;
+    }
+    match (table_layout(call.ty), &call.table) {
+        (None, None) => {}
+        (Some((_, bytes, align)), Some(tab))
+            if tab.bytes == bytes
+                && tab.offset.is_multiple_of(align)
+                && y.apart(&Span::of(tab, bytes)) => {}
+        _ => return Err(invalid_argument()),
+    }
+    if let Some(os) = &call.out_slots {
+        check_read_ranges(y, &[(os, need.ids)])?;
+    }
+    Ok(())
+}
+
+pub(in crate::kernels::cuda) fn check_matvec_expert_q(
+    call: &ExpertQRaw<'_>,
+    x_row_bytes: usize,
+) -> Result<(), DeviceFailure> {
+    if !supports(call.ty) {
+        return Err(invalid_argument());
+    }
+    let need = call_sizes(call, x_row_bytes).ok_or_else(invalid_argument)?;
+    check_expert_dims(call)?;
+    if call.y.bytes < need.y || !aligned4(&call.y) {
+        return Err(invalid_argument());
+    }
+    let y = Span::of(&call.y, need.y);
+    check_read_ranges(
+        &y,
+        &[
+            (&call.w_stack, need.w_stack),
+            (&call.ids, need.ids),
+            (&call.x_q8, need.x_q8),
+        ],
+    )?;
+    check_optional_ranges(call, &need, &y)
 }
 
 pub(in crate::kernels::cuda) fn matvec_expert_q_launch(
