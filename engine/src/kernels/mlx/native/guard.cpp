@@ -3410,10 +3410,6 @@ static int compile_moe_body(
 // v [1, kv_heads, 1, width], gate [heads, width], all in the activation dtype.
 static std::atomic<std::uint64_t> attn_pre_body_entries_{0};
 
-extern "C" std::uint64_t inference_mlx_compile_attn_pre_body_entries() noexcept {
-  return attn_pre_body_entries_.load(std::memory_order_relaxed);
-}
-
 struct CompileAttnPrePayload {
   int hidden;
   int heads, kv_heads, width;
