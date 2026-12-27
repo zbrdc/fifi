@@ -1523,18 +1523,7 @@ fn plan_merge_call(
 
     let writes = [call.out, call.status];
     let reads = [call.in_m, call.in_l, call.in_v];
-    for (wi, w) in writes.iter().enumerate() {
-        for r in &reads {
-            if overlaps(w, r) {
-                return Err(rule("written range overlaps an input range"));
-            }
-        }
-        for w2 in &writes[wi + 1..] {
-            if overlaps(w, w2) {
-                return Err(rule("written ranges overlap"));
-            }
-        }
-    }
+    check_rw_overlap(&writes, &reads)?;
     Ok((
         [
             call.in_m.binding(),
@@ -1784,18 +1773,7 @@ fn plan_call(shared: &Shared, call: &DerivedK2v1Call<'_>) -> Result<Plan, EngErr
         call.v_inv8,
         call.v_aux,
     ];
-    for (wi, w) in writes.iter().enumerate() {
-        for r in &reads {
-            if overlaps(w, r) {
-                return Err(rule("written range overlaps an input range"));
-            }
-        }
-        for w2 in &writes[wi + 1..] {
-            if overlaps(w, w2) {
-                return Err(rule("written ranges overlap"));
-            }
-        }
-    }
+    check_rw_overlap(&writes, &reads)?;
 
     Ok(Plan {
         bindings: [
