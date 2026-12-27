@@ -21,7 +21,7 @@
 use super::ops::{Ctx, linear, values};
 use super::prefetch::TokenIdentity;
 use super::state::{LayerState, ResidentState, qsa_append_growth};
-use super::weights::RAttn;
+use super::weights::{RAttn, ResidentWeights};
 use super::{ResidentDecoder, StepMode, StepResult, deltanet, hyper, moe, ple, qsa};
 use crate::{
     EngError,
@@ -112,22 +112,19 @@ fn run(
         let (block, next) = match (&layer.attn, old_layer) {
             (RAttn::Delta(w), LayerState::Delta { rec, ring }) => {
                 let s = deltanet::step(&mut ctx, &shape.delta, w, &rec, &ring, &read.mixed)?;
-                (
-                    s.out,
-                    LayerState::Delta {
-                        rec: s.rec,
-                        ring: s.ring,
-                    },
-                )
+                let state = LayerState::Delta {
+                    rec: s.rec,
+                    ring: s.ring,
+                };
+                (s.out, state)
             }
             (RAttn::Qsa(w), cache @ LayerState::Qsa { .. }) => {
                 let s = qsa::step(&mut ctx, &shape.qsa, w, cache, pos, &read.mixed)?;
                 (s.out, s.state)
             }
             _ => {
-                return Err(EngError::BadRequest(
-                    "layer state kind does not match its weights".into(),
-                ));
+                let msg = "layer state kind does not match its weights";
+                return Err(EngError::BadRequest(msg.into()));
             }
         };
         layers.push(next);
@@ -136,6 +133,11 @@ fn run(
         let gate = read
             .gate
             .ok_or_else(|| EngError::BadRequest("mlp hyper-connection needs inject".into()))?;
+        let cache = decoder
+            .decode_cache
+            .as_mut()
+            .filter(|c| mode == StepMode::Logits && c.active())
+            .map(|c| (c, index));
         // The router readback, one synchronization.
         let (out, selection) = moe::step_paged(
             &mut ctx,
@@ -143,11 +145,7 @@ fn run(
             &shape.moe,
             &layer.moe,
             &mut decoder.slots,
-            decoder
-                .decode_cache
-                .as_mut()
-                .filter(|cache| mode == StepMode::Logits && cache.active())
-                .map(|cache| (cache, index)),
+            cache,
             &read.mixed,
         )?;
         #[cfg(feature = "native-fault-qualification")]
@@ -178,78 +176,81 @@ fn run(
     }
     let ple_ring =
         ple_ring.ok_or_else(|| EngError::BadRequest("the PLE layer did not run".into()))?;
-    // Plan 2.6 step 3: the head. `Prompt` skips the mixer and `lm_head`.
-    let head = match mode {
-        StepMode::Prompt => None,
-        StepMode::Generate | StepMode::Record | StepMode::Logits => {
-            let mixed = hyper::mixer_read(&mut ctx, &shape.hyper, &weights.mixer, &h)?;
-            let logits = linear(&mut ctx, &weights.lm_head, &mixed)?;
-            // `Logits` builds no `argmax`: the host sampler chooses the token.
-            let next = if mode == StepMode::Logits {
-                None
-            } else {
-                Some(ctx.kernels.argmax(&logits, 1, false)?)
-            };
-            Some((logits, next))
-        }
-    };
-    let rows = if mode == StepMode::Record {
-        let parts: Vec<&ExecutionTensor> = records.iter().collect();
-        Some(ctx.kernels.concatenate(&parts, 0)?)
-    } else {
-        None
-    };
-    // Plan 2.6 step 4: one evaluate of the new state and the head outputs.
-    let mut outputs: Vec<&ExecutionTensor> = Vec::new();
-    for layer in &layers {
-        match layer {
-            LayerState::Delta { rec, ring } => outputs.extend([rec, ring]),
-            LayerState::Qsa { k, v, ik, len: _ } => {
-                outputs.extend([k, v, ik].into_iter().flatten());
-            }
-        }
-    }
-    outputs.push(&ple_ring);
-    if let Some((logits, next)) = &head {
-        if let Some(next) = next {
-            outputs.push(next);
-        }
-        if matches!(mode, StepMode::Record | StepMode::Logits) {
-            outputs.push(logits);
-        }
-    }
-    if let Some(rows) = &rows {
-        outputs.push(rows);
-    }
-    ctx.kernels.evaluate(&outputs)?;
-    let token_out = match &head {
-        Some((_, Some(next))) => Some(read_token(ctx.kernels, next, shape.vocab)?),
-        _ => None,
-    };
-    let logits_out = match (&head, mode) {
-        (Some((logits, _)), StepMode::Record | StepMode::Logits) => {
-            Some(values(ctx.kernels, logits)?)
-        }
-        _ => None,
-    };
-    if mode == StepMode::Logits && logits_out.as_ref().map(Vec::len) != Some(shape.vocab) {
-        return Err(EngError::Backend {
-            operation: "flash_next",
-            message: "logits length differs from the vocabulary".into(),
-        });
-    }
-    let layer_out = match &rows {
-        Some(rows) => Some(split_rows(values(ctx.kernels, rows)?, records.len())?),
-        None => None,
-    };
+    let result = evaluate_and_readback(&mut ctx, weights, &h, &layers, &ple_ring, &records, mode)?;
     state.commit(layers, ple_ring, start.history, permit)?;
     #[cfg(feature = "native-fault-qualification")]
     if let Some(routes) = routes {
         super::stream_timing::record_decode_routes(pos, &routes);
     }
+    Ok(result)
+}
+
+/// Builds the head and optional record tensor, evaluates once, and reads back requested outputs.
+fn evaluate_and_readback(
+    ctx: &mut Ctx<'_>,
+    weights: &ResidentWeights,
+    h: &ExecutionTensor,
+    layers: &[LayerState],
+    ple_ring: &ExecutionTensor,
+    records: &[ExecutionTensor],
+    mode: StepMode,
+) -> Result<StepResult, EngError> {
+    let shape = &weights.shape;
+    let want_logits = matches!(mode, StepMode::Record | StepMode::Logits);
+    // Plan 2.6 step 3: the head. `Prompt` skips the mixer and `lm_head`.
+    let head = if mode == StepMode::Prompt {
+        None
+    } else {
+        let mixed = hyper::mixer_read(ctx, &shape.hyper, &weights.mixer, h)?;
+        let logits = linear(ctx, &weights.lm_head, &mixed)?;
+        // `Logits` builds no `argmax`: the host sampler chooses the token.
+        let next = (mode != StepMode::Logits)
+            .then(|| ctx.kernels.argmax(&logits, 1, false))
+            .transpose()?;
+        Some((logits, next))
+    };
+    let parts: Vec<&ExecutionTensor> = records.iter().collect();
+    let rows = (mode == StepMode::Record)
+        .then(|| ctx.kernels.concatenate(&parts, 0))
+        .transpose()?;
+    // Plan 2.6 step 4: one evaluate of the new state and the head outputs.
+    let mut outputs = Vec::new();
+    for layer in layers {
+        match layer {
+            LayerState::Delta { rec, ring } => outputs.extend([rec, ring]),
+            LayerState::Qsa { k, v, ik, len: _ } => {
+                outputs.extend([k, v, ik].into_iter().flatten())
+            }
+        }
+    }
+    outputs.push(ple_ring);
+    if let Some((logits, next)) = &head {
+        outputs.extend(next.as_ref());
+        if want_logits {
+            outputs.push(logits);
+        }
+    }
+    outputs.extend(rows.as_ref());
+    ctx.kernels.evaluate(&outputs)?;
+    let next_ref = head.as_ref().and_then(|(_, n)| n.as_ref());
+    let token = next_ref
+        .map(|t| read_token(ctx.kernels, t, shape.vocab))
+        .transpose()?;
+    let logits_ref = head.as_ref().filter(|_| want_logits).map(|(l, _)| l);
+    let logits = logits_ref.map(|l| values(ctx.kernels, l)).transpose()?;
+    if mode == StepMode::Logits && logits.as_ref().map(Vec::len) != Some(shape.vocab) {
+        return Err(EngError::Backend {
+            operation: "flash_next",
+            message: "logits length differs from the vocabulary".into(),
+        });
+    }
+    let layer_out = rows
+        .as_ref()
+        .map(|r| values(ctx.kernels, r).and_then(|v| split_rows(v, records.len())))
+        .transpose()?;
     Ok(StepResult {
-        token: token_out,
-        logits: logits_out,
+        token,
+        logits,
         layer_out,
     })
 }
