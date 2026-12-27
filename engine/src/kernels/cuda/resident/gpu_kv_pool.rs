@@ -159,6 +159,19 @@ pub(crate) struct GpuKvShrinkReport {
 type EvacuationTargets = (Vec<u32>, Vec<u32>);
 
 #[derive(Debug, Clone, Copy)]
+struct CowTarget {
+    logical_block: usize,
+    old_phys: u32,
+    preserve_tokens: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CowCopyStats {
+    copied_blocks: u64,
+    copied_tokens: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
 struct VmmSlabPlan {
     mode: GpuKvSlabBackingMode,
     chunk_bytes: usize,
@@ -2767,31 +2780,7 @@ impl GpuKvBlockPool {
         }
         let old_len = seq.host_blocks.len();
         let extend_count = need_blocks.saturating_sub(old_len);
-        let first_block = start_pos / KV8_BT_BLOCK_TOKENS;
-        let last_block = last_pos / KV8_BT_BLOCK_TOKENS;
-        // Identify every existing block in `[first_block, last_block]` that is either cold
-        // (`NULL_BLOCK`, requiring fresh private allocation if overwritten from offset 0) or
-        // shared (`refcount > 1`, requiring CoW privatization).
-        let mut cow_targets: Vec<(usize, u32, usize)> = Vec::new();
-        for b in first_block..old_len.min(last_block + 1) {
-            let old_phys = seq.host_blocks[b];
-            let preserve_tokens = if b == first_block {
-                start_pos % KV8_BT_BLOCK_TOKENS
-            } else {
-                0
-            };
-            if old_phys == NULL_BLOCK {
-                if preserve_tokens > 0 {
-                    return Err(EngError::BadRequest(format!(
-                        "gpu_kv_pool: logical block {b} is evicted (cold) and must be recalled \
-                         before partial write at position {start_pos}"
-                    )));
-                }
-                cow_targets.push((b, NULL_BLOCK, 0));
-            } else if self.pool.refcount(old_phys).unwrap_or(0) > 1 {
-                cow_targets.push((b, old_phys, preserve_tokens));
-            }
-        }
+        let cow_targets = self.collect_cow_targets(seq, start_pos, last_pos)?;
         let total_fresh = extend_count + cow_targets.len();
         if total_fresh == 0 {
             if seq.uploaded_len > old_len {
@@ -2810,14 +2799,11 @@ impl GpuKvBlockPool {
                 return Err(err);
             }
         };
-        let fresh_ext = &fresh_all[..extend_count];
-        let fresh_cow = &fresh_all[extend_count..];
 
         #[cfg(test)]
         if self.injected_fault == Some(CowFaultStage::AfterAllocBeforeCopy) {
             self.injected_fault = None;
-            let _ = self.pool.release_all(&fresh_all);
-            self.rollbacks_total = self.rollbacks_total.saturating_add(1);
+            self.rollback_cow_allocation(&fresh_all);
             return Err(EngError::Backend {
                 operation: "gpu_kv_pool::ensure_writable_range",
                 message: "injected fault after allocation before D2D copy".to_owned(),
@@ -2825,45 +2811,23 @@ impl GpuKvBlockPool {
         }
 
         // Queue any required D2D partial-block copies before mutating `seq` or releasing old pins.
-        let mut did_copy = 0u64;
-        let mut copied_tokens = 0usize;
-        for (&(_, old_phys, preserve_tokens), &dst_phys) in cow_targets.iter().zip(fresh_cow.iter())
-        {
-            if preserve_tokens > 0 {
-                for layer_idx in 0..self.layers.len() {
-                    if let Err(err) = self.with_leased_layer_slab(ctx, stream, layer_idx, |slab| {
-                        ctx.kv8_bt_copy_block(
-                            stream,
-                            Kv8BtCopyBlockCall {
-                                slab,
-                                src_block: old_phys,
-                                dst_block: dst_phys,
-                                valid_tokens: preserve_tokens,
-                            },
-                        )
-                    }) {
-                        let _ = self.pool.release_all(&fresh_all);
-                        self.rollbacks_total = self.rollbacks_total.saturating_add(1);
-                        return Err(err);
-                    }
-                }
-                did_copy += 1;
-                copied_tokens = copied_tokens.saturating_add(preserve_tokens);
+        let copy_stats = match self.copy_cow_partial_blocks(
+            ctx,
+            stream,
+            &cow_targets,
+            &fresh_all[extend_count..],
+        ) {
+            Ok(stats) => stats,
+            Err(err) => {
+                self.rollback_cow_allocation(&fresh_all);
+                return Err(err);
             }
-        }
-        if did_copy > 0
-            && let Err(err) = stream.synchronize()
-        {
-            let _ = self.pool.release_all(&fresh_all);
-            self.rollbacks_total = self.rollbacks_total.saturating_add(1);
-            return Err(err);
-        }
+        };
 
         #[cfg(test)]
         if self.injected_fault == Some(CowFaultStage::AfterCopyBeforeTablePublish) {
             self.injected_fault = None;
-            let _ = self.pool.release_all(&fresh_all);
-            self.rollbacks_total = self.rollbacks_total.saturating_add(1);
+            self.rollback_cow_allocation(&fresh_all);
             return Err(EngError::Backend {
                 operation: "gpu_kv_pool::ensure_writable_range",
                 message: "injected fault after D2D copy before device-table publication".to_owned(),
@@ -2872,10 +2836,112 @@ impl GpuKvBlockPool {
 
         // Upload table patches using reusable host staging (zero per-step Vec alloc);
         // roll back atomically if any H2D copy fails.
+        let new_host =
+            self.publish_writable_table(stream, seq, &cow_targets, &fresh_all, extend_count)?;
+        self.commit_writable_range(seq, new_host, &cow_targets, copy_stats, end_pos)
+    }
+
+    fn rollback_cow_allocation(&mut self, fresh_all: &[u32]) {
+        let _ = self.pool.release_all(fresh_all);
+        self.rollbacks_total = self.rollbacks_total.saturating_add(1);
+    }
+
+    // Identify every existing block in `[first_block, last_block]` that is either cold
+    // (`NULL_BLOCK`, requiring fresh private allocation if overwritten from offset 0) or
+    // shared (`refcount > 1`, requiring CoW privatization).
+    fn collect_cow_targets(
+        &self,
+        seq: &GpuKvSequenceHandle,
+        start_pos: usize,
+        last_pos: usize,
+    ) -> Result<Vec<CowTarget>, EngError> {
+        let old_len = seq.host_blocks.len();
+        let first_block = start_pos / KV8_BT_BLOCK_TOKENS;
+        let last_block = last_pos / KV8_BT_BLOCK_TOKENS;
+        let mut cow_targets = Vec::new();
+        for b in first_block..old_len.min(last_block + 1) {
+            let old_phys = seq.host_blocks[b];
+            let preserve_tokens = if b == first_block {
+                start_pos % KV8_BT_BLOCK_TOKENS
+            } else {
+                0
+            };
+            if old_phys == NULL_BLOCK {
+                if preserve_tokens > 0 {
+                    return Err(EngError::BadRequest(format!(
+                        "gpu_kv_pool: logical block {b} is evicted (cold) and must be recalled \
+                         before partial write at position {start_pos}"
+                    )));
+                }
+                cow_targets.push(CowTarget {
+                    logical_block: b,
+                    old_phys: NULL_BLOCK,
+                    preserve_tokens: 0,
+                });
+            } else if self.pool.refcount(old_phys).unwrap_or(0) > 1 {
+                cow_targets.push(CowTarget {
+                    logical_block: b,
+                    old_phys,
+                    preserve_tokens,
+                });
+            }
+        }
+        Ok(cow_targets)
+    }
+
+    fn copy_cow_partial_blocks(
+        &self,
+        ctx: &CudaContext,
+        stream: &DeviceStream,
+        cow_targets: &[CowTarget],
+        fresh_cow: &[u32],
+    ) -> Result<CowCopyStats, EngError> {
+        let mut copied_blocks = 0u64;
+        let mut copied_tokens = 0usize;
+        for (&target, &dst_phys) in cow_targets.iter().zip(fresh_cow.iter()) {
+            if target.preserve_tokens == 0 {
+                continue;
+            }
+            for layer_idx in 0..self.layers.len() {
+                self.with_leased_layer_slab(ctx, stream, layer_idx, |slab| {
+                    ctx.kv8_bt_copy_block(
+                        stream,
+                        Kv8BtCopyBlockCall {
+                            slab,
+                            src_block: target.old_phys,
+                            dst_block: dst_phys,
+                            valid_tokens: target.preserve_tokens,
+                        },
+                    )
+                })?;
+            }
+            copied_blocks += 1;
+            copied_tokens = copied_tokens.saturating_add(target.preserve_tokens);
+        }
+        if copied_blocks > 0 {
+            stream.synchronize()?;
+        }
+        Ok(CowCopyStats {
+            copied_blocks,
+            copied_tokens,
+        })
+    }
+
+    fn publish_writable_table(
+        &mut self,
+        stream: &DeviceStream,
+        seq: &mut GpuKvSequenceHandle,
+        cow_targets: &[CowTarget],
+        fresh_all: &[u32],
+        extend_count: usize,
+    ) -> Result<Vec<u32>, EngError> {
+        let old_len = seq.host_blocks.len();
+        let fresh_ext = &fresh_all[..extend_count];
+        let fresh_cow = &fresh_all[extend_count..];
         let mut new_host = seq.host_blocks.clone();
         new_host.extend_from_slice(fresh_ext);
-        for (&(b, _, _), &dst_phys) in cow_targets.iter().zip(fresh_cow.iter()) {
-            new_host[b] = dst_phys;
+        for (&target, &dst_phys) in cow_targets.iter().zip(fresh_cow.iter()) {
+            new_host[target.logical_block] = dst_phys;
         }
         let upload_res = if cow_targets.is_empty() {
             // Fast path (normal append): patch newly appended suffix entries and clear any stale tail.
@@ -2883,32 +2949,43 @@ impl GpuKvBlockPool {
         } else {
             // CoW privatization: upload the compact modified span `[min_b..new_host.len()]` and
             // clear any stale tail beyond `new_host.len()`.
-            let min_b = cow_targets[0].0;
+            let min_b = cow_targets[0].logical_block;
             seq.upload_dirty_patch(stream, min_b, &new_host[min_b..], new_host.len())
         };
         if let Err(err) = upload_res {
-            let _ = self.pool.release_all(&fresh_all);
-            self.rollbacks_total = self.rollbacks_total.saturating_add(1);
+            self.rollback_cow_allocation(fresh_all);
             return Err(err);
         }
+        Ok(new_host)
+    }
 
-        // Commit state and release replaced shared block pins (skipping cold `NULL_BLOCK` entries).
+    // Commit state and release replaced shared block pins (skipping cold `NULL_BLOCK` entries).
+    fn commit_writable_range(
+        &mut self,
+        seq: &mut GpuKvSequenceHandle,
+        new_host: Vec<u32>,
+        cow_targets: &[CowTarget],
+        copy_stats: CowCopyStats,
+        end_pos: usize,
+    ) -> Result<(), EngError> {
         seq.host_blocks = new_host;
-        for &(b, old_phys, _) in &cow_targets {
-            if old_phys == NULL_BLOCK {
+        for &target in cow_targets {
+            if target.old_phys == NULL_BLOCK {
                 seq.cold_block_count = seq.cold_block_count.saturating_sub(1);
             } else {
-                self.pool.release(old_phys)?;
+                self.pool.release(target.old_phys)?;
             }
-            if b < seq.shared_prefix_blocks {
-                seq.shared_prefix_blocks = b;
+            if target.logical_block < seq.shared_prefix_blocks {
+                seq.shared_prefix_blocks = target.logical_block;
             }
         }
         let per_pos_all_layers = self.bytes_per_block() / KV8_BT_BLOCK_TOKENS;
-        self.cow_copies_total = self.cow_copies_total.saturating_add(did_copy);
+        self.cow_copies_total = self
+            .cow_copies_total
+            .saturating_add(copy_stats.copied_blocks);
         self.cow_bytes_copied_total = self
             .cow_bytes_copied_total
-            .saturating_add((copied_tokens * per_pos_all_layers) as u64);
+            .saturating_add((copy_stats.copied_tokens * per_pos_all_layers) as u64);
         if end_pos > seq.token_len {
             seq.token_len = end_pos;
         }
