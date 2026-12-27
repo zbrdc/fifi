@@ -800,7 +800,7 @@ impl StepSpec {
         )
     }
 
-    pub(super) fn trunk(model: &Model, routing: Routing, q8_kv: bool) -> Result<Self, EngError> {
+    pub(crate) fn trunk(model: &Model, routing: Routing, q8_kv: bool) -> Result<Self, EngError> {
         let (shape, rope, family) = (&model.shape, &model.rope, model.family);
         let (layers, _) = layers(&model.visits, model.blocks);
         let row_splits = if q8_kv {
