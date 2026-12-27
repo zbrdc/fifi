@@ -8,10 +8,13 @@
 //! `decode_rows` batches uncompiled host routing and explicitly prepared compiled
 //! device routing for Generate/Logits. Other windows keep the solo path.
 
+use super::super::host::HostShape;
 use super::decoder::{ResidentDecoder, StepMode, StepResult};
-use super::state::ResidentState;
-use super::weights::RFeedForward;
+use super::ops::Ctx;
+use super::state::{LayerState, ResidentState};
+use super::weights::{RAttn, RDelta, RFeedForward, RMixer, ResidentWeights};
 use crate::EngError;
+use crate::tensor::ExecutionTensor;
 
 #[cfg(test)]
 #[path = "batch_real_tests.rs"]
@@ -112,314 +115,67 @@ impl ResidentDecoder<'_> {
         mode: StepMode,
         permits: Vec<crate::sched::GrowthPermit>,
     ) -> Result<Vec<StepResult>, EngError> {
-        use super::moe;
-        use super::state::LayerState;
-        use super::step::{check_dtype, check_state_dtypes};
-        use super::weights::{RMixer, ResidentWeights};
-        use crate::kernels::BinaryOp;
-        use crate::tensor::Dtype;
-        use crate::tensor::ExecutionTensor;
+        use super::step::check_dtype;
 
         #[cfg(test)]
         BATCH_CALLS.with(|count| count.set(count.get().saturating_add(1)));
         let rows = states.len();
         let compiled_rows = self.compiled_rows_ready(rows);
-        let ckpt = self.ckpt;
-        let weights: &ResidentWeights = &self.weights;
+        let weights = &self.weights;
         let shape = &weights.shape;
         // A later refusal must not consume an earlier slot's layer states.
         let positions: Vec<_> = states.iter().map(|state| state.pos()).collect();
-        let mut olds: Vec<_> = states
-            .iter_mut()
-            .map(|state| state.begin().into_iter())
-            .collect();
-        let mut ctx = super::ops::Ctx {
+        let mut slots = BatchSlots {
+            positions: &positions,
+            olds: states
+                .iter_mut()
+                .map(|state| state.begin().into_iter())
+                .collect(),
+            nexts: (0..rows).map(|_| Vec::new()).collect(),
+        };
+        let mut ctx = Ctx {
             kernels: &mut self.kernels,
             consts: &weights.consts,
             compile: compiled_rows,
         };
-        let mut h = super::prefill::step::embed_rows(&mut ctx, ckpt, &weights.embed, tokens)?;
+        let mut h = super::prefill::step::embed_rows(&mut ctx, self.ckpt, &weights.embed, tokens)?;
         check_dtype("embedding stack", &h, ctx.consts.act)?;
-        let mut nexts: Vec<Vec<LayerState>> = (0..rows).map(|_| Vec::new()).collect();
-        let mut health: Option<ExecutionTensor> = None;
+        let mut health = None;
         for (index, layer) in weights.layers.iter().enumerate() {
             let _ = index; // read by the test probe only
             #[cfg(test)]
             super::layer_probe::enter(index);
-            // The attention arm and the eager DeltaNet arm keep their external input norm (their
-            // projections batch over [B, H] here); the compiled DeltaNet arm folds the norm and
-            // the residual add into its closure, exactly like the solo step seam.
-            let mixed_stack = match &layer.mixer {
+            // Every mixer arm returns the residual sum `mid` directly.
+            let mid = match &layer.mixer {
                 RMixer::Attn(w) => {
-                    let normed = ctx.kernels.rms_norm(&h, &layer.input_norm, shape.eps)?;
-                    check_dtype("input norm", &normed, ctx.consts.act)?;
-                    let qp = super::ops::linear_rows(&mut ctx, &w.q, &normed)?;
-                    let kp = super::ops::linear_rows(&mut ctx, &w.k, &normed)?;
-                    let vp = super::ops::linear_rows(&mut ctx, &w.v, &normed)?;
-                    let (qw, kw, vw) = (qp.shape()[1], kp.shape()[1], vp.shape()[1]);
-                    let mut o_rows = Vec::with_capacity(rows);
-                    for slot in 0..rows {
-                        let old = olds[slot].next().ok_or_else(|| EngError::Backend {
-                            operation: "qwen36 step_rows",
-                            message: "a slot ran out of layer states".into(),
-                        })?;
-                        let LayerState::Attn(cache) = old else {
-                            return Err(EngError::BadRequest(
-                                "layer state kind does not match its weights".into(),
-                            ));
-                        };
-                        let s = slot as u32;
-                        let qp_s = ctx.kernels.slice(&qp, &[s, 0], &[s + 1, qw])?;
-                        let kp_s = ctx.kernels.slice(&kp, &[s, 0], &[s + 1, kw])?;
-                        let vp_s = ctx.kernels.slice(&vp, &[s, 0], &[s + 1, vw])?;
-                        let (o_row, cache) = super::attn::step_projected(
-                            &mut ctx,
-                            shape,
-                            w,
-                            cache,
-                            positions[slot],
-                            [&qp_s, &kp_s, &vp_s],
-                        )?;
-                        nexts[slot].push(LayerState::Attn(cache));
-                        o_rows.push(o_row);
-                    }
-                    let parts: Vec<&ExecutionTensor> = o_rows.iter().collect();
-                    let o_stack = ctx.kernels.concatenate(&parts, 0)?;
-                    let out = super::ops::linear_rows(&mut ctx, &w.o, &o_stack)?;
-                    // The residual add of the arm: the compiled DeltaNet arm folds it into its
-                    // closure, so every arm returns the residual sum `mid` directly.
-                    ctx.kernels.binary(BinaryOp::Add, &h, &out)?
-                }
-                RMixer::Delta(w) if compiled_rows => {
-                    let previous = olds
-                        .iter_mut()
-                        .map(|old| {
-                            old.next().ok_or_else(|| EngError::Backend {
-                                operation: "qwen36 step_rows",
-                                message: "a slot ran out of layer states".into(),
-                            })
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let delta_states = previous
-                        .iter()
-                        .map(|old| match old {
-                            LayerState::Delta { rec, ring } => Ok((rec, ring)),
-                            _ => Err(EngError::BadRequest(
-                                "layer state kind does not match its weights".into(),
-                            )),
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    let got = super::compiled::delta_rows(
-                        &mut ctx,
-                        shape,
-                        w,
-                        &delta_states,
-                        &h,
-                        &layer.input_norm,
-                    )?;
-                    if got.states.len() != rows {
-                        return Err(EngError::Backend {
-                            operation: "qwen36 step_rows",
-                            message: "compiled DeltaNet returned the wrong state count".into(),
-                        });
-                    }
-                    for (next, (rec, ring)) in nexts.iter_mut().zip(got.states) {
-                        next.push(LayerState::Delta { rec, ring });
-                    }
-                    got.out
+                    run_rows_attn_mixer(&mut ctx, shape, w, &layer.input_norm, &h, &mut slots)?
                 }
                 RMixer::Delta(w) => {
-                    // Slice 3: the FOUR dense projections (qkv, z, b, a) meet
-                    // their weights in ONE qmm each over all B rows; only the
-                    // per-slot recurrence (ring, decay, gated delta) stays per
-                    // slot, and `w.out` projects the stacked rows once.
-                    let normed = ctx.kernels.rms_norm(&h, &layer.input_norm, shape.eps)?;
-                    check_dtype("input norm", &normed, ctx.consts.act)?;
-                    let u = super::ops::linear_rows(&mut ctx, &w.qkv, &normed)?;
-                    let z = super::ops::linear_rows(&mut ctx, &w.z, &normed)?;
-                    let b = super::ops::linear_rows(&mut ctx, &w.b, &normed)?;
-                    let a = super::ops::linear_rows(&mut ctx, &w.a, &normed)?;
-                    #[cfg(test)]
-                    {
-                        super::layer_probe::record_here(&mut ctx, "proj_qkv", &u)?;
-                        super::layer_probe::record_here(&mut ctx, "proj_z", &z)?;
-                        super::layer_probe::record_here(&mut ctx, "proj_b", &b)?;
-                        super::layer_probe::record_here(&mut ctx, "proj_a", &a)?;
-                    }
-                    let (uw, zw, bw, aw) = (u.shape()[1], z.shape()[1], b.shape()[1], a.shape()[1]);
-                    let mut o_rows = Vec::with_capacity(rows);
-                    for slot in 0..rows {
-                        let old = olds[slot].next().ok_or_else(|| EngError::Backend {
-                            operation: "qwen36 step_rows",
-                            message: "a slot ran out of layer states".into(),
-                        })?;
-                        let LayerState::Delta { rec, ring } = old else {
-                            return Err(EngError::BadRequest(
-                                "layer state kind does not match its weights".into(),
-                            ));
-                        };
-                        let s = slot as u32;
-                        let u_s = ctx.kernels.slice(&u, &[s, 0], &[s + 1, uw])?;
-                        let z_s = ctx.kernels.slice(&z, &[s, 0], &[s + 1, zw])?;
-                        let b_s = ctx.kernels.slice(&b, &[s, 0], &[s + 1, bw])?;
-                        let a_s = ctx.kernels.slice(&a, &[s, 0], &[s + 1, aw])?;
-                        let (o_row, rec, ring) = super::delta::step_projected(
-                            &mut ctx,
-                            shape,
-                            w,
-                            &rec,
-                            &ring,
-                            [&u_s, &z_s, &b_s, &a_s],
-                        )?;
-                        nexts[slot].push(LayerState::Delta { rec, ring });
-                        o_rows.push(o_row);
-                    }
-                    let parts: Vec<&ExecutionTensor> = o_rows.iter().collect();
-                    let o_stack = ctx.kernels.concatenate(&parts, 0)?;
-                    #[cfg(test)]
-                    super::layer_probe::record_here(&mut ctx, "recurrence_out", &o_stack)?;
-                    let out = super::ops::linear_rows(&mut ctx, &w.out, &o_stack)?;
-                    #[cfg(test)]
-                    super::layer_probe::record_here(&mut ctx, "proj_out", &out)?;
-                    ctx.kernels.binary(BinaryOp::Add, &h, &out)?
+                    run_rows_delta_mixer(&mut ctx, shape, w, &layer.input_norm, &h, &mut slots)?
                 }
             };
-            // Every arm returns the residual sum already: `mixed_stack` IS `mid`.
-            let mid = mixed_stack;
             #[cfg(test)]
             super::layer_probe::record(&mut ctx, index, "mixer", &mid)?;
-            // The FFN blocks fold the post norm and the output residual add: the compiled
-            // closure bakes them, the eager arms run the same ops here.
-            let h_next = match (&layer.feed_forward, compiled_rows) {
-                // Dense layers carry no router: the plain SwiGLU path serves any row count.
-                (RFeedForward::Dense(w), _) => {
-                    moe::dense_rows(&mut ctx, shape, w, &mid, &layer.post_norm)?
-                }
-                (RFeedForward::StagedDense(_), _) => {
-                    return Err(EngError::BadRequest(
-                        "dense FFN staging requires a single session".into(),
-                    ));
-                }
-                (RFeedForward::Moe(w), true) => {
-                    let (out, route) = super::compiled::moe_step_device(
-                        &mut ctx,
-                        shape,
-                        w,
-                        &mid,
-                        &layer.post_norm,
-                    )?;
-                    health = Some(match health.take() {
-                        Some(sum) => ctx.kernels.binary(BinaryOp::Add, &sum, &route.health)?,
-                        None => route.health,
-                    });
-                    out
-                }
-                (RFeedForward::Moe(w), false) => {
-                    let normed = ctx.kernels.rms_norm(&mid, &layer.post_norm, shape.eps)?;
-                    check_dtype("post norm", &normed, ctx.consts.act)?;
-                    let shared_stack = moe::shared(&mut ctx, w, &normed)?;
-                    let (ids, gates, top_k) = moe::route_rows(&mut ctx, shape, w, &normed)?;
-                    let routed_stack =
-                        moe::combine_rows(&mut ctx, shape, w, &normed, &ids, &gates, top_k)?;
-                    let total = ctx
-                        .kernels
-                        .binary(BinaryOp::Add, &routed_stack, &shared_stack)?;
-                    let total = super::ops::to_act(&mut ctx, &total)?;
-                    ctx.kernels.binary(BinaryOp::Add, &mid, &total)?
-                }
-            };
-            h = h_next;
+            h = run_rows_ffn(
+                &mut ctx,
+                shape,
+                &layer.feed_forward,
+                &layer.post_norm,
+                &mid,
+                &mut health,
+            )?;
             #[cfg(test)]
             super::layer_probe::record(&mut ctx, index, "block", &h)?;
             check_dtype("layer output", &h, ctx.consts.act)?;
         }
-        // ONE head over all B rows: final norm, one lm_head matmul, one argmax.
-        let final_h = ctx.kernels.rms_norm(&h, &weights.final_norm, shape.eps)?;
-        let logits = super::ops::linear_rows(&mut ctx, &weights.lm_head, &final_h)?;
-        let next = ctx.kernels.argmax(&logits, 1, false)?;
-        let head = if compiled_rows {
-            let sum = health.ok_or_else(|| EngError::Backend {
-                operation: "qwen36 step_rows",
-                message: "device routing produced no router health".into(),
-            })?;
-            let tokens = ctx.kernels.u32_to_f32(&next)?;
-            ctx.kernels.concatenate(&[&tokens, &sum], 0)?
-        } else {
-            next
-        };
-        for layers in &nexts {
-            check_state_dtypes(layers, ctx.consts.act)?;
-        }
-        // One evaluate of every slot's new state and the head output.
-        let mut outputs: Vec<&ExecutionTensor> = Vec::new();
-        for layers in &nexts {
-            for layer in layers {
-                match layer {
-                    LayerState::Delta { rec, ring } => outputs.extend([rec, ring]),
-                    LayerState::Attn(cache) => outputs.extend(cache.tensors()),
-                }
-            }
-        }
-        outputs.push(&head);
-        if mode == StepMode::Logits {
-            outputs.push(&logits);
-        }
-        ctx.kernels.evaluate(&outputs)?;
-        // Validate every health row before any slot can publish its state.
-        let next_tokens = if compiled_rows {
-            device_head_tokens(&super::ops::values(ctx.kernels, &head)?, rows, shape.vocab)?
-        } else {
-            let host = ctx.kernels.readback(&head)?;
-            let bytes = host
-                .host_bytes()
-                .filter(|_| host.dtype() == Dtype::U32)
-                .ok_or_else(|| EngError::Backend {
-                    operation: "qwen36 step_rows",
-                    message: "the argmax readback is not U32".into(),
-                })?;
-            if bytes.len() != rows * 4 {
-                return Err(EngError::Backend {
-                    operation: "qwen36 step_rows",
-                    message: format!("expected {rows} tokens, read {}", bytes.len() / 4),
-                });
-            }
-            let next_tokens: Vec<_> = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|bytes| u32::from_le_bytes(*bytes))
-                .collect();
-            if next_tokens
-                .iter()
-                .any(|&token| token as usize >= shape.vocab)
-            {
-                return Err(EngError::Backend {
-                    operation: "qwen36 step_rows",
-                    message: "argmax returned a token outside the vocabulary".into(),
-                });
-            }
-            next_tokens
-        };
-        let mut logit_rows = if mode == StepMode::Logits {
-            let flat = super::ops::values(ctx.kernels, &logits)?;
-            if flat.len() != rows * shape.vocab {
-                return Err(EngError::Backend {
-                    operation: "qwen36 step_rows",
-                    message: "logits readback has the wrong row count".into(),
-                });
-            }
-            flat.chunks_exact(shape.vocab)
-                .map(|row| Some(row.to_vec()))
-                .collect::<Vec<_>>()
-        } else {
-            vec![None; rows]
-        };
-        for ((state, layers), permit) in states.iter().zip(&nexts).zip(&permits) {
+        let (next_tokens, mut logit_rows) =
+            evaluate_and_read_head(&mut ctx, weights, &h, health, &slots.nexts, mode)?;
+        for ((state, layers), permit) in states.iter().zip(&slots.nexts).zip(&permits) {
             state.check_commit_rows(1, layers, permit)?;
         }
         let mut results = Vec::with_capacity(rows);
         for (slot, (state, permit)) in states.iter_mut().zip(permits).enumerate() {
-            let layers = std::mem::take(&mut nexts[slot]);
+            let layers = std::mem::take(&mut slots.nexts[slot]);
             state.commit_rows(1, layers, permit)?;
             results.push(StepResult {
                 window_logits: None,
@@ -432,6 +188,280 @@ impl ResidentDecoder<'_> {
         }
         Ok(results)
     }
+}
+
+// Per-slot positions and layer-state iterators owned across one batched step.
+struct BatchSlots<'a> {
+    positions: &'a [u32],
+    olds: Vec<std::vec::IntoIter<LayerState>>,
+    nexts: Vec<Vec<LayerState>>,
+}
+
+impl BatchSlots<'_> {
+    fn next_old(&mut self, slot: usize) -> Result<LayerState, EngError> {
+        self.olds[slot].next().ok_or_else(|| EngError::Backend {
+            operation: "qwen36 step_rows",
+            message: "a slot ran out of layer states".into(),
+        })
+    }
+
+    fn next_attn(&mut self, slot: usize) -> Result<super::attn::KvCache, EngError> {
+        match self.next_old(slot)? {
+            LayerState::Attn(cache) => Ok(cache),
+            _ => Err(EngError::BadRequest(
+                "layer state kind does not match its weights".into(),
+            )),
+        }
+    }
+
+    fn next_delta(&mut self, slot: usize) -> Result<(ExecutionTensor, ExecutionTensor), EngError> {
+        match self.next_old(slot)? {
+            LayerState::Delta { rec, ring } => Ok((rec, ring)),
+            _ => Err(EngError::BadRequest(
+                "layer state kind does not match its weights".into(),
+            )),
+        }
+    }
+}
+
+fn run_rows_attn_mixer(
+    ctx: &mut Ctx<'_>,
+    shape: &HostShape,
+    w: &RAttn,
+    input_norm: &ExecutionTensor,
+    h: &ExecutionTensor,
+    slots: &mut BatchSlots<'_>,
+) -> Result<ExecutionTensor, EngError> {
+    let normed = ctx.kernels.rms_norm(h, input_norm, shape.eps)?;
+    super::step::check_dtype("input norm", &normed, ctx.consts.act)?;
+    let qp = super::ops::linear_rows(ctx, &w.q, &normed)?;
+    let kp = super::ops::linear_rows(ctx, &w.k, &normed)?;
+    let vp = super::ops::linear_rows(ctx, &w.v, &normed)?;
+    let (qw, kw, vw) = (qp.shape()[1], kp.shape()[1], vp.shape()[1]);
+    let rows = slots.positions.len();
+    let mut o_rows = Vec::with_capacity(rows);
+    for slot in 0..rows {
+        let cache = slots.next_attn(slot)?;
+        let s = slot as u32;
+        let qp_s = ctx.kernels.slice(&qp, &[s, 0], &[s + 1, qw])?;
+        let kp_s = ctx.kernels.slice(&kp, &[s, 0], &[s + 1, kw])?;
+        let vp_s = ctx.kernels.slice(&vp, &[s, 0], &[s + 1, vw])?;
+        let (o_row, cache) = super::attn::step_projected(
+            ctx,
+            shape,
+            w,
+            cache,
+            slots.positions[slot],
+            [&qp_s, &kp_s, &vp_s],
+        )?;
+        slots.nexts[slot].push(LayerState::Attn(cache));
+        o_rows.push(o_row);
+    }
+    let parts: Vec<_> = o_rows.iter().collect();
+    let o_stack = ctx.kernels.concatenate(&parts, 0)?;
+    let out = super::ops::linear_rows(ctx, &w.o, &o_stack)?;
+    ctx.kernels.binary(crate::kernels::BinaryOp::Add, h, &out)
+}
+
+fn run_rows_delta_mixer(
+    ctx: &mut Ctx<'_>,
+    shape: &HostShape,
+    w: &RDelta,
+    input_norm: &ExecutionTensor,
+    h: &ExecutionTensor,
+    slots: &mut BatchSlots<'_>,
+) -> Result<ExecutionTensor, EngError> {
+    let rows = slots.positions.len();
+    if ctx.compile {
+        let previous = (0..rows)
+            .map(|slot| slots.next_delta(slot))
+            .collect::<Result<Vec<_>, _>>()?;
+        let delta_states: Vec<_> = previous.iter().map(|(rec, ring)| (rec, ring)).collect();
+        let got = super::compiled::delta_rows(ctx, shape, w, &delta_states, h, input_norm)?;
+        if got.states.len() != rows {
+            return Err(EngError::Backend {
+                operation: "qwen36 step_rows",
+                message: "compiled DeltaNet returned the wrong state count".into(),
+            });
+        }
+        for (next, (rec, ring)) in slots.nexts.iter_mut().zip(got.states) {
+            next.push(LayerState::Delta { rec, ring });
+        }
+        return Ok(got.out);
+    }
+    let normed = ctx.kernels.rms_norm(h, input_norm, shape.eps)?;
+    super::step::check_dtype("input norm", &normed, ctx.consts.act)?;
+    let u = super::ops::linear_rows(ctx, &w.qkv, &normed)?;
+    let z = super::ops::linear_rows(ctx, &w.z, &normed)?;
+    let b = super::ops::linear_rows(ctx, &w.b, &normed)?;
+    let a = super::ops::linear_rows(ctx, &w.a, &normed)?;
+    #[cfg(test)]
+    {
+        super::layer_probe::record_here(ctx, "proj_qkv", &u)?;
+        super::layer_probe::record_here(ctx, "proj_z", &z)?;
+        super::layer_probe::record_here(ctx, "proj_b", &b)?;
+        super::layer_probe::record_here(ctx, "proj_a", &a)?;
+    }
+    let (uw, zw, bw, aw) = (u.shape()[1], z.shape()[1], b.shape()[1], a.shape()[1]);
+    let mut o_rows = Vec::with_capacity(rows);
+    for slot in 0..rows {
+        let (rec, ring) = slots.next_delta(slot)?;
+        let s = slot as u32;
+        let u_s = ctx.kernels.slice(&u, &[s, 0], &[s + 1, uw])?;
+        let z_s = ctx.kernels.slice(&z, &[s, 0], &[s + 1, zw])?;
+        let b_s = ctx.kernels.slice(&b, &[s, 0], &[s + 1, bw])?;
+        let a_s = ctx.kernels.slice(&a, &[s, 0], &[s + 1, aw])?;
+        let (o_row, rec, ring) =
+            super::delta::step_projected(ctx, shape, w, &rec, &ring, [&u_s, &z_s, &b_s, &a_s])?;
+        slots.nexts[slot].push(LayerState::Delta { rec, ring });
+        o_rows.push(o_row);
+    }
+    let parts: Vec<_> = o_rows.iter().collect();
+    let o_stack = ctx.kernels.concatenate(&parts, 0)?;
+    #[cfg(test)]
+    super::layer_probe::record_here(ctx, "recurrence_out", &o_stack)?;
+    let out = super::ops::linear_rows(ctx, &w.out, &o_stack)?;
+    #[cfg(test)]
+    super::layer_probe::record_here(ctx, "proj_out", &out)?;
+    ctx.kernels.binary(crate::kernels::BinaryOp::Add, h, &out)
+}
+
+fn run_rows_ffn(
+    ctx: &mut Ctx<'_>,
+    shape: &HostShape,
+    ff: &RFeedForward,
+    post_norm: &ExecutionTensor,
+    mid: &ExecutionTensor,
+    health: &mut Option<ExecutionTensor>,
+) -> Result<ExecutionTensor, EngError> {
+    use super::moe;
+    use crate::kernels::BinaryOp;
+    match (ff, ctx.compile) {
+        (RFeedForward::Dense(w), _) => moe::dense_rows(ctx, shape, w, mid, post_norm),
+        (RFeedForward::StagedDense(_), _) => Err(EngError::BadRequest(
+            "dense FFN staging requires a single session".into(),
+        )),
+        (RFeedForward::Moe(w), true) => {
+            let (out, route) = super::compiled::moe_step_device(ctx, shape, w, mid, post_norm)?;
+            *health = Some(match health.take() {
+                Some(sum) => ctx.kernels.binary(BinaryOp::Add, &sum, &route.health)?,
+                None => route.health,
+            });
+            Ok(out)
+        }
+        (RFeedForward::Moe(w), false) => {
+            let normed = ctx.kernels.rms_norm(mid, post_norm, shape.eps)?;
+            super::step::check_dtype("post norm", &normed, ctx.consts.act)?;
+            let shared_stack = moe::shared(ctx, w, &normed)?;
+            let (ids, gates, top_k) = moe::route_rows(ctx, shape, w, &normed)?;
+            let routed_stack = moe::combine_rows(ctx, shape, w, &normed, &ids, &gates, top_k)?;
+            let total = ctx
+                .kernels
+                .binary(BinaryOp::Add, &routed_stack, &shared_stack)?;
+            let total = super::ops::to_act(ctx, &total)?;
+            ctx.kernels.binary(BinaryOp::Add, mid, &total)
+        }
+    }
+}
+
+fn read_host_head_tokens(
+    kernels: &mut crate::kernels::MlxKernels,
+    head: &ExecutionTensor,
+    rows: usize,
+    vocab: usize,
+) -> Result<Vec<u32>, EngError> {
+    let host = kernels.readback(head)?;
+    let bytes = host
+        .host_bytes()
+        .filter(|_| host.dtype() == crate::tensor::Dtype::U32)
+        .ok_or_else(|| EngError::Backend {
+            operation: "qwen36 step_rows",
+            message: "the argmax readback is not U32".into(),
+        })?;
+    if bytes.len() != rows * 4 {
+        return Err(EngError::Backend {
+            operation: "qwen36 step_rows",
+            message: format!("expected {rows} tokens, read {}", bytes.len() / 4),
+        });
+    }
+    let next_tokens: Vec<_> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| u32::from_le_bytes(*bytes))
+        .collect();
+    if next_tokens.iter().any(|&token| token as usize >= vocab) {
+        return Err(EngError::Backend {
+            operation: "qwen36 step_rows",
+            message: "argmax returned a token outside the vocabulary".into(),
+        });
+    }
+    Ok(next_tokens)
+}
+
+type HeadOutputs = (Vec<u32>, Vec<Option<Vec<f32>>>);
+
+fn evaluate_and_read_head(
+    ctx: &mut Ctx<'_>,
+    weights: &ResidentWeights,
+    h: &ExecutionTensor,
+    health: Option<ExecutionTensor>,
+    nexts: &[Vec<LayerState>],
+    mode: StepMode,
+) -> Result<HeadOutputs, EngError> {
+    let rows = nexts.len();
+    let shape = &weights.shape;
+    let final_h = ctx.kernels.rms_norm(h, &weights.final_norm, shape.eps)?;
+    let logits = super::ops::linear_rows(ctx, &weights.lm_head, &final_h)?;
+    let next = ctx.kernels.argmax(&logits, 1, false)?;
+    let head = if ctx.compile {
+        let sum = health.ok_or_else(|| EngError::Backend {
+            operation: "qwen36 step_rows",
+            message: "device routing produced no router health".into(),
+        })?;
+        let tokens = ctx.kernels.u32_to_f32(&next)?;
+        ctx.kernels.concatenate(&[&tokens, &sum], 0)?
+    } else {
+        next
+    };
+    for layers in nexts {
+        super::step::check_state_dtypes(layers, ctx.consts.act)?;
+    }
+    let mut outputs = Vec::new();
+    for layers in nexts {
+        for layer in layers {
+            match layer {
+                LayerState::Delta { rec, ring } => outputs.extend([rec, ring]),
+                LayerState::Attn(cache) => outputs.extend(cache.tensors()),
+            }
+        }
+    }
+    outputs.push(&head);
+    if mode == StepMode::Logits {
+        outputs.push(&logits);
+    }
+    ctx.kernels.evaluate(&outputs)?;
+    // Validate every health row before any slot can publish its state.
+    let next_tokens = if ctx.compile {
+        device_head_tokens(&super::ops::values(ctx.kernels, &head)?, rows, shape.vocab)?
+    } else {
+        read_host_head_tokens(ctx.kernels, &head, rows, shape.vocab)?
+    };
+    let logit_rows = if mode == StepMode::Logits {
+        let flat = super::ops::values(ctx.kernels, &logits)?;
+        if flat.len() != rows * shape.vocab {
+            return Err(EngError::Backend {
+                operation: "qwen36 step_rows",
+                message: "logits readback has the wrong row count".into(),
+            });
+        }
+        flat.chunks_exact(shape.vocab)
+            .map(|row| Some(row.to_vec()))
+            .collect()
+    } else {
+        vec![None; rows]
+    };
+    Ok((next_tokens, logit_rows))
 }
 
 fn device_head_tokens(head: &[f32], rows: usize, vocab: usize) -> Result<Vec<u32>, EngError> {
