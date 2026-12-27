@@ -540,12 +540,21 @@ pub(crate) fn dormant_flint_startup_gpu_reserve_bytes(
         flint.heads_kv,
         flint.head_dim,
     );
-    let q8_kv = crate::family::step::step_q8_kv_enabled_with_default(
+    let kv_pair = crate::family::step::step_kv_plane_pair_with_default(
         flint.heads_q,
         flint.heads_kv,
         flint.head_dim,
         false,
     )?;
+    let q8_kv = kv_pair == crate::family::kv_format::KvPlanePair::INT8_G32;
+    if !q8_kv {
+        return crate::family::step::expert_placement::kv_device_reserve(
+            ARCH,
+            swa_base,
+            kv_per_cell,
+            u64::try_from(dense_fallback_kv).unwrap_or(u64::MAX),
+        );
+    }
     let plan_spec =
         crate::family::step::dormant_exec::StepPlanSpec::from_flint(flint, slack, q8_kv)?;
     crate::family::step::dormant_exec::dormant_startup_gpu_reserve_bytes(

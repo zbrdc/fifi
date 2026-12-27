@@ -21,7 +21,7 @@ use crate::EngError;
 use crate::family::cell_pool::INITIAL_CELLS;
 use crate::family::engine_announce::bounded_context;
 use crate::family::host_shape::HostShape;
-use crate::family::kv_format::{KvFormat, KvRowShape};
+use crate::family::kv_format::{KvFormat, KvPlanePair, KvRowShape};
 use crate::family::mem::moe_evict::{HARD_MAX_EVICT_PCT, MoeEvictConfig};
 use crate::family::mem::resource_ledger::ResourceLedger;
 use crate::family::mem::{DEVICE, hybrid_kv};
@@ -53,7 +53,7 @@ use crate::family::step::layout::{QsaIndexFormat, QsaIndexerSpec};
     all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
 ))]
 use crate::family::step::prefill_geometry::DEFAULT_CHUNK_ROWS;
-use crate::family::step::step_q8_kv_enabled_with_default;
+use crate::family::step::step_kv_plane_pair_with_default;
 use crate::family::{
     flint,
     gemma::gemma4,
@@ -1655,6 +1655,110 @@ fn embed_table_keep_free_bytes(header: &GgufHeader) -> u64 {
     base.saturating_add(table_bytes)
 }
 
+#[cfg(any(
+    test,
+    all(feature = "native-cuda", target_os = "linux"),
+    all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+))]
+fn plan_flint_gguf_demand_with_pair(
+    engine: &EngineConfig,
+    weights: &crate::weights::GgufWeights,
+    flint: &flint::recipe::FlintGgufSpec,
+    files: ResolvedFileSet,
+    budget: PhysicalAdmissionBudget,
+    full_pair: KvPlanePair,
+) -> Result<RuntimeMemoryDemand, String> {
+    let header = weights.header();
+    let (_, _, expansion_bytes, _, routed_summary) =
+        account_gguf_split_tensors(header, None, &[], false).map_err(|e| map_eng_err(engine, e))?;
+
+    let swa_layers = flint.is_swa.iter().filter(|&&f| f).count();
+    let full_layers = flint.block_count.saturating_sub(swa_layers) as u64;
+    let row = KvRowShape {
+        heads_kv: flint.heads_kv as u64,
+        head_dim: flint.head_dim as u64,
+    };
+    let layer_per_pos = full_pair
+        .layer_position_bytes(row)
+        .map_err(|e| map_eng_err(engine, e))?;
+    let swa_per_pos = KvFormat::F16
+        .layer_position_bytes(row)
+        .map_err(|e| map_eng_err(engine, e))?;
+    let target_ctx =
+        u64::from(engine.context_limit.unwrap_or(INITIAL_CELLS as u32)).min(flint.context as u64);
+    let full_kv_per_cell = full_layers.saturating_mul(layer_per_pos);
+    let slack = DEFAULT_CHUNK_ROWS as usize;
+    let swa_slots = (flint.sliding_window as u64).saturating_add(slack as u64);
+    let swa_bytes = (swa_layers as u64)
+        .saturating_mul(swa_slots)
+        .saturating_mul(swa_per_pos);
+    let dense_full_kv = full_kv_per_cell.saturating_mul(target_ctx);
+    let dormant_q8 = full_pair == KvPlanePair::INT8_G32;
+    let (_, full_kv_bytes, dormant_host_pinned, dormant_host_park) = resolve_dormant_kv_bytes(
+        engine,
+        dormant_q8,
+        DormantReserveSpec {
+            family: "flint",
+            counts: [0, 0, 0, flint.block_count],
+            heads: [flint.heads_q, flint.heads_kv, flint.head_dim],
+            q8_kv: dormant_q8,
+            rope: (flint.rot_dims, [0; 4], flint.freq_base, 1.0, flint.context),
+            target_kv: target_ctx as usize,
+            sessions: 1,
+            exact_sessions: false,
+            piece_rows: slack,
+            sliding: swa_layers > 0,
+            has_sinks: flint.has_sinks.iter().any(|&s| s),
+        },
+        dense_full_kv,
+    )?;
+    let keep_free = embed_table_keep_free_bytes(header);
+    let swa_base = swa_kv_base_reserve(
+        keep_free,
+        swa_layers,
+        flint.sliding_window,
+        slack,
+        flint.heads_kv,
+        flint.head_dim,
+    );
+    let swa_full_reserve = swa_base
+        .checked_add(full_kv_bytes)
+        .ok_or_else(|| refuse_plan(engine, "flint device reserve overflow"))?;
+    let headroom_bytes = DEVICE.flint_headroom.max(DEVICE.load_headroom);
+    let spill_reserve = swa_full_reserve
+        .saturating_add(headroom_bytes.saturating_sub(DEVICE.load_headroom))
+        .saturating_add(DEVICE.spare_min)
+        .saturating_add(expansion_bytes);
+    let (resident_weights, spilled_experts) = resolve_spill_for_budget(
+        "flint",
+        &routed_summary,
+        spill_reserve,
+        &["FIFI_HOST_EXPERT_BYTES"],
+        budget,
+    )
+    .map_err(|e| map_eng_err(engine, e))?;
+    let host_persistent = spilled_experts
+        .saturating_add(dormant_host_park)
+        .saturating_add(dormant_host_pinned);
+
+    Ok(RuntimeMemoryDemand {
+        family: engine.family.clone(),
+        referenced_files: files.unique_files,
+        unique_file_bytes: files.unique_bytes,
+        deduplicated_links: files.deduplicated_links,
+        weights_device_bytes: resident_weights,
+        expansion_and_repack_bytes: expansion_bytes,
+        inference_state_bytes: swa_bytes.saturating_add(full_kv_bytes),
+        workspace_and_peak_bytes: DEVICE.spare_min,
+        persistent_and_staging_bytes: keep_free
+            .saturating_add(DEVICE.load_unplanned)
+            .saturating_add(DEVICE.uncertainty_band),
+        host_pinned_and_staging_bytes: host_persistent.saturating_add(DEVICE.part_charge),
+        host_persistent_bytes: host_persistent,
+        headroom_bytes,
+    })
+}
+
 fn plan_flint_demand(
     engine: &EngineConfig,
     budget: PhysicalAdmissionBudget,
@@ -1691,108 +1795,25 @@ fn plan_flint_demand(
 
             let flint = flint::recipe::FlintGgufSpec::from_weights(&weights)
                 .map_err(|e| map_eng_err(engine, e))?;
-            let header = weights.header();
-            let (_, _, expansion_bytes, _, routed_summary) =
-                account_gguf_split_tensors(header, None, &[], false)
-                    .map_err(|e| map_eng_err(engine, e))?;
-
-            let swa_layers = flint.is_swa.iter().filter(|&&f| f).count();
-            let full_layers = flint.block_count.saturating_sub(swa_layers) as u64;
-            let row = KvRowShape {
-                heads_kv: flint.heads_kv as u64,
-                head_dim: flint.head_dim as u64,
-            };
-            let q8_kv = step_q8_kv_enabled_with_default(
-                flint.heads_q,
-                flint.heads_kv,
-                flint.head_dim,
-                false,
-            )
-            .map_err(|e| map_eng_err(engine, e))?;
-            let kv_fmt = if q8_kv {
-                KvFormat::INT8_G32
+            let is_metal = cfg!(all(
+                feature = "native-metal",
+                target_os = "macos",
+                target_arch = "aarch64"
+            ));
+            let full_pair = if is_metal {
+                KvPlanePair::F16
             } else {
-                KvFormat::F16
+                step_kv_plane_pair_with_default(
+                    flint.heads_q,
+                    flint.heads_kv,
+                    flint.head_dim,
+                    false,
+                )
+                .map_err(|e| map_eng_err(engine, e))?
             };
-            let layer_per_pos = kv_fmt
-                .layer_position_bytes(row)
-                .map_err(|e| map_eng_err(engine, e))?;
-            let swa_per_pos = KvFormat::F16
-                .layer_position_bytes(row)
-                .map_err(|e| map_eng_err(engine, e))?;
-            let target_ctx = u64::from(engine.context_limit.unwrap_or(INITIAL_CELLS as u32))
-                .min(flint.context as u64);
-            let full_kv_per_cell = full_layers.saturating_mul(layer_per_pos);
-            let slack = DEFAULT_CHUNK_ROWS as usize;
-            let swa_slots = (flint.sliding_window as u64).saturating_add(slack as u64);
-            let swa_bytes = (swa_layers as u64)
-                .saturating_mul(swa_slots)
-                .saturating_mul(swa_per_pos);
-            let dense_full_kv = full_kv_per_cell.saturating_mul(target_ctx);
-            let (_, full_kv_bytes, dormant_host_pinned, dormant_host_park) =
-                resolve_dormant_kv_bytes(
-                    engine,
-                    q8_kv,
-                    DormantReserveSpec {
-                        family: "flint",
-                        counts: [0, 0, 0, flint.block_count],
-                        heads: [flint.heads_q, flint.heads_kv, flint.head_dim],
-                        q8_kv,
-                        rope: (flint.rot_dims, [0; 4], flint.freq_base, 1.0, flint.context),
-                        target_kv: target_ctx as usize,
-                        sessions: 1,
-                        exact_sessions: false,
-                        piece_rows: slack,
-                        sliding: swa_layers > 0,
-                        has_sinks: flint.has_sinks.iter().any(|&s| s),
-                    },
-                    dense_full_kv,
-                )?;
-            let keep_free = embed_table_keep_free_bytes(header);
-            let swa_base = swa_kv_base_reserve(
-                keep_free,
-                swa_layers,
-                flint.sliding_window,
-                slack,
-                flint.heads_kv,
-                flint.head_dim,
+            return plan_flint_gguf_demand_with_pair(
+                engine, &weights, &flint, files, budget, full_pair,
             );
-            let swa_full_reserve = swa_base
-                .checked_add(full_kv_bytes)
-                .ok_or_else(|| refuse_plan(engine, "flint device reserve overflow"))?;
-            let headroom_bytes = DEVICE.flint_headroom.max(DEVICE.load_headroom);
-            let spill_reserve = swa_full_reserve
-                .saturating_add(headroom_bytes.saturating_sub(DEVICE.load_headroom))
-                .saturating_add(DEVICE.spare_min)
-                .saturating_add(expansion_bytes);
-            let (resident_weights, spilled_experts) = resolve_spill_for_budget(
-                "flint",
-                &routed_summary,
-                spill_reserve,
-                &["FIFI_HOST_EXPERT_BYTES"],
-                budget,
-            )
-            .map_err(|e| map_eng_err(engine, e))?;
-            let host_persistent = spilled_experts
-                .saturating_add(dormant_host_park)
-                .saturating_add(dormant_host_pinned);
-
-            return Ok(RuntimeMemoryDemand {
-                family: engine.family.clone(),
-                referenced_files: files.unique_files,
-                unique_file_bytes: files.unique_bytes,
-                deduplicated_links: files.deduplicated_links,
-                weights_device_bytes: resident_weights,
-                expansion_and_repack_bytes: expansion_bytes,
-                inference_state_bytes: swa_bytes.saturating_add(full_kv_bytes),
-                workspace_and_peak_bytes: DEVICE.spare_min,
-                persistent_and_staging_bytes: keep_free
-                    .saturating_add(DEVICE.load_unplanned)
-                    .saturating_add(DEVICE.uncertainty_band),
-                host_pinned_and_staging_bytes: host_persistent.saturating_add(DEVICE.part_charge),
-                host_persistent_bytes: host_persistent,
-                headroom_bytes,
-            });
         }
     }
 
@@ -1872,6 +1893,23 @@ fn plan_minicpm5_from_parts(
     spec: MiniCPM5Spec,
     files: ResolvedFileSet,
 ) -> Result<RuntimeMemoryDemand, String> {
+    let kv_pair = step_kv_plane_pair_with_default(
+        spec.heads as usize,
+        spec.kv_heads as usize,
+        spec.head_dim as usize,
+        false,
+    )
+    .map_err(|e| map_eng_err(engine, e))?;
+    plan_minicpm5_from_parts_with_pair(engine, header, spec, files, kv_pair)
+}
+
+fn plan_minicpm5_from_parts_with_pair(
+    engine: &EngineConfig,
+    header: &GgufHeader,
+    spec: MiniCPM5Spec,
+    files: ResolvedFileSet,
+    kv_pair: KvPlanePair,
+) -> Result<RuntimeMemoryDemand, String> {
     // MiniCPM5 streams `token_embd.weight` from host storage via `FileEmbedding` and uploads all
     // transformer layers + `output_norm.weight` + `output.weight` to CUDA via the shared `LoopStep` loader.
     let (dense_bytes, expert_bytes, expansion_bytes, _, _) =
@@ -1893,14 +1931,7 @@ fn plan_minicpm5_from_parts(
         spec.kv_heads as usize,
         spec.head_dim as usize,
     );
-    let q8_kv = step_q8_kv_enabled_with_default(heads_q, heads_kv, head_dim, false)
-        .map_err(|e| map_eng_err(engine, e))?;
-    let kv_fmt = if q8_kv {
-        KvFormat::INT8_G32
-    } else {
-        KvFormat::F16
-    };
-    let per_slot = kv_fmt
+    let per_slot = kv_pair
         .layer_position_bytes(KvRowShape {
             heads_kv: spec.kv_heads,
             head_dim: spec.head_dim,
@@ -1910,14 +1941,15 @@ fn plan_minicpm5_from_parts(
     let dense_kv = (spec.layers as u64)
         .saturating_mul(per_slot)
         .saturating_mul(ctx);
+    let dormant_q8 = kv_pair == KvPlanePair::INT8_G32;
     let (_, kv_bytes, dormant_host_pinned, dormant_host_park) = resolve_dormant_kv_bytes(
         engine,
-        q8_kv,
+        dormant_q8,
         DormantReserveSpec {
             family: MINICPM5_ARCHITECTURE,
             counts: [0, 0, 0, spec.layers],
             heads: [heads_q, heads_kv, head_dim],
-            q8_kv,
+            q8_kv: dormant_q8,
             rope: (
                 head_dim,
                 [0; 4],
@@ -2430,23 +2462,15 @@ fn sensenova_cuda_kv_and_recurrent(
     shape: &crate::family::step::loop_shape::LoopShape,
     plan: &sensenova::LoopPlan,
     ctx: u64,
-    q8_kv: bool,
+    kv_pair: KvPlanePair,
 ) -> Result<(u64, u64), EngError> {
     let delta_slots = plan.recurrent.iter().filter(|&&is_rec| is_rec).count() as u64;
     let attend_slots = plan.recurrent.iter().filter(|&&is_rec| !is_rec).count() as u64;
-    let kv_format = if q8_kv {
-        KvFormat::Int8 {
-            group: 32,
-            scale_bytes: 2,
-        }
-    } else {
-        KvFormat::F16
-    };
     let row = KvRowShape {
         heads_kv: shape.heads_kv as u64,
         head_dim: shape.head_dim as u64,
     };
-    let per_slot_per_pos = kv_format.layer_position_bytes(row)?;
+    let per_slot_per_pos = kv_pair.layer_position_bytes(row)?;
     let kv_bytes = attend_slots
         .saturating_mul(per_slot_per_pos)
         .saturating_mul(ctx);
@@ -2467,26 +2491,27 @@ fn sensenova_cuda_from_loop(
     let shape = loop_weights.shape();
     let plan = loop_weights.plan();
     // No device has been selected, so no receipt's backend class can be established here: the
-    // automatic default is F16 and only an explicit operator form reserves Int8G32.
+    // automatic default is F16 and only an explicit operator form reserves compact planes.
     let default_q8 = false;
-    let q8_kv =
-        step_q8_kv_enabled_with_default(shape.heads_q, shape.heads_kv, shape.head_dim, default_q8)
+    let kv_pair =
+        step_kv_plane_pair_with_default(shape.heads_q, shape.heads_kv, shape.head_dim, default_q8)
             .map_err(|e| map_eng_err(engine, e))?;
     let ctx =
         u64::from(engine.context_limit.unwrap_or(INITIAL_CELLS as u32)).min(shape.context as u64);
-    let (dense_kv, recurrent_bytes) = sensenova_cuda_kv_and_recurrent(shape, plan, ctx, q8_kv)
+    let (dense_kv, recurrent_bytes) = sensenova_cuda_kv_and_recurrent(shape, plan, ctx, kv_pair)
         .map_err(|e| map_eng_err(engine, e))?;
     let delta_slots = plan.recurrent.iter().filter(|&&r| r).count();
     let attend_slots = plan.recurrent.len().saturating_sub(delta_slots);
     let rope = loop_weights.rope();
+    let dormant_q8 = kv_pair == KvPlanePair::INT8_G32;
     let (_, kv_bytes, dormant_host_pinned, dormant_host_park) = resolve_dormant_kv_bytes(
         engine,
-        q8_kv,
+        dormant_q8,
         DormantReserveSpec {
             family: sensenova::ARCHITECTURE,
             counts: [delta_slots, 0, 0, attend_slots],
             heads: [shape.heads_q, shape.heads_kv, shape.head_dim],
-            q8_kv,
+            q8_kv: dormant_q8,
             rope: (
                 rope.dims,
                 rope.sections,
@@ -2631,15 +2656,10 @@ fn muse_glimmer_kv_bytes(
         target_arch = "aarch64"
     ));
     let full_pair = if is_metal {
-        crate::family::kv_format::KvPlanePair::F16
+        KvPlanePair::F16
     } else {
-        crate::family::step::step_kv_plane_pair_with_default(
-            spec.heads_q,
-            spec.heads_kv,
-            spec.head_dim,
-            false,
-        )
-        .map_err(|e| map_eng_err(engine, e))?
+        step_kv_plane_pair_with_default(spec.heads_q, spec.heads_kv, spec.head_dim, false)
+            .map_err(|e| map_eng_err(engine, e))?
     };
     muse_glimmer_kv_bytes_for_pair(engine, spec, full_pair, is_metal)
 }
@@ -2756,6 +2776,16 @@ mod tests {
         dense_cols: usize,
         expert_cols: usize,
     ) {
+        write_minimal_flint_gguf_with_heads(path, is_swa, dense_cols, expert_cols, 8);
+    }
+
+    fn write_minimal_flint_gguf_with_heads(
+        path: &Path,
+        is_swa: &[bool],
+        dense_cols: usize,
+        expert_cols: usize,
+        heads_q: u32,
+    ) {
         let mut out = b"GGUF".to_vec();
         let n_tensors = 2u64 + is_swa.len() as u64;
         out.extend_from_slice(&3u32.to_le_bytes()); // v3
@@ -2806,7 +2836,12 @@ mod tests {
             is_swa.len() as u32,
         );
         push_kv_u32(&mut out, &mut kv_count, "flint.embedding_length", 256);
-        push_kv_u32(&mut out, &mut kv_count, "flint.attention.head_count", 8);
+        push_kv_u32(
+            &mut out,
+            &mut kv_count,
+            "flint.attention.head_count",
+            heads_q,
+        );
         push_kv_u32(&mut out, &mut kv_count, "flint.attention.head_count_kv", 4);
         push_kv_u32(&mut out, &mut kv_count, "flint.attention.key_length", 128);
         push_kv_u32(&mut out, &mut kv_count, "flint.attention.value_length", 128);
@@ -3249,15 +3284,53 @@ mod tests {
             mhc_fixed_identity: false,
             recurrent,
         };
-        let (kv_q8, rec_q8) = sensenova_cuda_kv_and_recurrent(&shape, &plan, 4096, true).unwrap();
+        let (kv_q8, rec_q8) =
+            sensenova_cuda_kv_and_recurrent(&shape, &plan, 4096, KvPlanePair::INT8_G32).unwrap();
         let (kv_f16, rec_f16) =
-            sensenova_cuda_kv_and_recurrent(&shape, &plan, 4096, false).unwrap();
+            sensenova_cuda_kv_and_recurrent(&shape, &plan, 4096, KvPlanePair::F16).unwrap();
         assert_eq!(rec_q8, rec_f16);
         assert!(rec_q8 > 0 && delta_slots > 0);
         // Q8 Int8G32 per plane: 4*256 + 4*(256/32)*2 = 1088 B -> 2176 B/slot/pos.
         assert_eq!(kv_q8, attend_slots * 2176 * 4096);
         // F16 per plane: 4*256*2 = 2048 B -> 4096 B/slot/pos.
         assert_eq!(kv_f16, attend_slots * 4096 * 4096);
+        let int4_pair = crate::family::step::resolve_step_kv_plane_pair(
+            shape.heads_q,
+            shape.heads_kv,
+            shape.head_dim,
+            Some("int4_g32"),
+            false,
+        )
+        .unwrap();
+        let k8v4_pair = crate::family::step::resolve_step_kv_plane_pair(
+            shape.heads_q,
+            shape.heads_kv,
+            shape.head_dim,
+            Some("k8v4_sym"),
+            false,
+        )
+        .unwrap();
+        let int6_pair = crate::family::step::resolve_step_kv_plane_pair(
+            shape.heads_q,
+            shape.heads_kv,
+            shape.head_dim,
+            Some("int6_g32"),
+            false,
+        )
+        .unwrap();
+        let (kv_int4, rec_int4) =
+            sensenova_cuda_kv_and_recurrent(&shape, &plan, 4096, int4_pair).unwrap();
+        let (kv_k8v4, rec_k8v4) =
+            sensenova_cuda_kv_and_recurrent(&shape, &plan, 4096, k8v4_pair).unwrap();
+        let (kv_int6, rec_int6) =
+            sensenova_cuda_kv_and_recurrent(&shape, &plan, 4096, int6_pair).unwrap();
+        assert_eq!(rec_int4, rec_f16);
+        assert_eq!(rec_k8v4, rec_f16);
+        assert_eq!(rec_int6, rec_f16);
+        assert_eq!(kv_int4, attend_slots * 1152 * 4096);
+        assert_eq!(kv_k8v4, attend_slots * 1664 * 4096);
+        assert_eq!(kv_int6, attend_slots * 1664 * 4096);
+        assert!(kv_int4 < kv_k8v4 && kv_k8v4 < kv_q8 && kv_q8 < kv_f16);
     }
 
     #[test]
@@ -4307,6 +4380,153 @@ mod tests {
             assert!(demand.weights_device_bytes > 0);
             assert!(demand.inference_state_bytes > 0);
         }
+    }
+
+    #[test]
+    fn flint_gguf_admission_sizes_f16_q8_and_packed_kv_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("flint_packed.gguf");
+        // heads_q=32, heads_kv=4, head_dim=128 -> G=8, D=128 (admitted for packed Step KV pairs).
+        write_minimal_flint_gguf_with_heads(&gguf, &[true, true, true, false], 256, 2048, 32);
+        let (weights, files) =
+            resolve_single_or_split_gguf_any_type(&gguf, flint_gguf_limits()).unwrap();
+        let spec = flint::recipe::FlintGgufSpec::from_weights(&weights).unwrap();
+        let engine = test_engine("flint-kv", "flint", dir.path().to_path_buf());
+        let cases = [
+            (None, 17_825_792u64),
+            (Some("q8"), 13_893_632u64),
+            (Some("int4_g32"), 11_796_480u64),
+            (Some("k8v4_sym"), 12_845_056u64),
+        ];
+        let mut totals = Vec::new();
+        for (raw, expected_kv) in cases {
+            let pair = crate::family::step::resolve_step_kv_plane_pair(
+                spec.heads_q,
+                spec.heads_kv,
+                spec.head_dim,
+                raw,
+                false,
+            )
+            .expect("resolve flint kv pair");
+            let demand = plan_flint_gguf_demand_with_pair(
+                &engine,
+                &weights,
+                &spec,
+                files.clone(),
+                PhysicalAdmissionBudget::default(),
+                pair,
+            )
+            .expect("plan flint with pair");
+            assert_eq!(demand.inference_state_bytes, expected_kv, "raw={raw:?}");
+            totals.push(demand.total_device_bytes());
+        }
+        let [f16_total, q8_total, int4_total, k8v4_total] =
+            [totals[0], totals[1], totals[2], totals[3]];
+        assert!(int4_total < k8v4_total && k8v4_total < q8_total && q8_total < f16_total);
+        // Full-attention KV difference across 4096 cells matches (2048 - 576) * 4096 = 6,029,312 B.
+        assert_eq!(f16_total - int4_total, 6_029_312);
+        assert!(
+            crate::family::step::resolve_step_kv_plane_pair(
+                spec.heads_q,
+                spec.heads_kv,
+                spec.head_dim,
+                Some("bogus"),
+                false,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn minicpm5_gguf_admission_sizes_f16_q8_and_packed_kv_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("mini_packed.gguf");
+        write_minimal_sensenova_gguf(&gguf, 16_384);
+        let weights =
+            crate::weights::GgufWeights::open_any_type(&gguf, default_gguf_limits(), None).unwrap();
+        let files = resolve_referenced_files(&[gguf]).unwrap();
+        let spec = minicpm5::MINICPM5_15B_A2B5;
+        let engine = test_engine("mini-kv", "minicpm5", dir.path().to_path_buf());
+        let cases = [
+            (None, 28_672u64 * 4096),
+            (Some("q8"), 15_232u64 * 4096),
+            (Some("int4_g32"), 8_064u64 * 4096),
+            (Some("k8v4_sym"), 11_648u64 * 4096),
+        ];
+        let mut kvs = Vec::new();
+        for (raw, expected_kv) in cases {
+            let pair = crate::family::step::resolve_step_kv_plane_pair(
+                spec.heads as usize,
+                spec.kv_heads as usize,
+                spec.head_dim as usize,
+                raw,
+                false,
+            )
+            .expect("resolve minicpm5 kv pair");
+            let demand = plan_minicpm5_from_parts_with_pair(
+                &engine,
+                weights.header(),
+                spec,
+                files.clone(),
+                pair,
+            )
+            .expect("plan minicpm5 with pair");
+            assert_eq!(demand.inference_state_bytes, expected_kv, "raw={raw:?}");
+            kvs.push(demand.inference_state_bytes);
+        }
+        assert!(kvs[2] < kvs[3] && kvs[3] < kvs[1] && kvs[1] < kvs[0]);
+    }
+
+    #[test]
+    fn muse_glimmer_gguf_admission_sizes_f16_q8_and_packed_kv_pairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("muse_packed.gguf");
+        write_synthetic_muse_gguf(&gguf, &[true, true, true, false]);
+        let limits = crate::weights::GgufLimits {
+            max_header_bytes: 128 << 20,
+            max_tensor_bytes: 8 << 30,
+        };
+        let weights = crate::weights::GgufWeights::open_any_type(&gguf, limits, None).unwrap();
+        let spec = muse_glimmer::recipe::MuseGlimmerGgufSpec::from_weights(&weights).unwrap();
+        let mut engine = test_engine("muse-kv", muse_glimmer::FAMILY, dir.path().to_path_buf());
+        engine.context_limit = Some(4096);
+        let cases = [
+            (None, 12_058_624u64),
+            (Some("q8"), 10_092_544u64),
+            (Some("int4_g32"), 9_043_968u64),
+            (Some("k8v4_sym"), 9_568_256u64),
+        ];
+        let mut kvs = Vec::new();
+        for (raw, expected_kv) in cases {
+            let pair = crate::family::step::resolve_step_kv_plane_pair(
+                spec.heads_q,
+                spec.heads_kv,
+                spec.head_dim,
+                raw,
+                false,
+            )
+            .expect("resolve muse kv pair");
+            let kv = muse_glimmer_kv_bytes_for_pair(&engine, &spec, pair, false)
+                .expect("muse kv for pair");
+            assert_eq!(kv, expected_kv, "raw={raw:?}");
+            kvs.push(kv);
+        }
+        assert!(kvs[2] < kvs[3] && kvs[3] < kvs[1] && kvs[1] < kvs[0]);
+        assert_eq!(
+            muse_glimmer_kv_bytes_for_pair(&engine, &spec, KvPlanePair::F16, true)
+                .expect("muse metal f16 kv"),
+            12_058_624
+        );
+        assert!(
+            crate::family::step::resolve_step_kv_plane_pair(
+                spec.heads_q,
+                spec.heads_kv,
+                spec.head_dim,
+                Some("bogus"),
+                false,
+            )
+            .is_err()
+        );
     }
 
     #[test]

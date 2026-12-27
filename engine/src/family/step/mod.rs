@@ -637,10 +637,6 @@ pub(crate) fn resolve_step_kv_plane_pair(
 }
 
 /// Reads `FIFI_STEP_KV_FORMAT` and resolves the active [`KvPlanePair`] against `default_q8_on`.
-#[cfg_attr(
-    not(feature = "native-cuda"),
-    allow(dead_code, reason = "called by CUDA LoopStep")
-)]
 pub(crate) fn step_kv_plane_pair_with_default(
     heads: usize,
     kv_heads: usize,
@@ -692,23 +688,6 @@ pub(crate) fn check_spec_kv_experimental(
         "FIFI_STEP_KV_FORMAT={} is unqualified for this model/device; set FIFI_STEP_KV_EXPERIMENTAL=1 to opt in",
         resolved.spec_tag()
     )))
-}
-
-/// Resolves `Int8G32` KV cache activation on compatible attention layers (`(D=256, group in {4, 8})`
-/// or `(D=128, group in {8, 16})`) through the one authoritative [`KvPlanePair`] reader.
-///
-/// This reader deliberately does not parse the environment itself. The typed resolver
-/// refuses an unrecognized non-empty `FIFI_STEP_KV_FORMAT` value instead of treating it as
-/// unset, and the predicate is derived from the resolved physical pair. Callers propagate
-/// the refusal.
-pub(crate) fn step_q8_kv_enabled_with_default(
-    heads: usize,
-    kv_heads: usize,
-    head_dim: usize,
-    default_on: bool,
-) -> Result<bool, crate::EngError> {
-    let pair = step_kv_plane_pair_with_default(heads, kv_heads, head_dim, default_on)?;
-    Ok(pair.k == layout::KV_INT8_G32 && pair.v == layout::KV_INT8_G32)
 }
 
 #[cfg(test)]
