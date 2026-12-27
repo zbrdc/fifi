@@ -189,10 +189,10 @@ fn nextn_layers(header: &GgufHeader) -> Result<u32, EngError> {
 }
 
 /// Reads the non-empty `general.architecture` string from `header`.
-pub(crate) fn read_architecture<'a>(
-    header: &'a GgufHeader,
+pub(crate) fn read_architecture(
+    header: &GgufHeader,
     reject: impl FnOnce(String) -> EngError,
-) -> Result<&'a str, EngError> {
+) -> Result<&str, EngError> {
     match header.meta("general.architecture") {
         Some(MetaValue::String(name)) if !name.is_empty() => Ok(name.as_str()),
         Some(MetaValue::String(_)) => {
