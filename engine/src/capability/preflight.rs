@@ -1828,13 +1828,13 @@ fn muse_glimmer_preflight(ctx: PreflightCtx<'_>, mut checks: Vec<Check>) -> Pref
                 ),
             ));
             if let Some(requested) = ctx.candidate.context_limit
-                && u64::from(requested) > spec.context as u64
+                && (requested < 2 || u64::from(requested) > spec.context as u64)
             {
                 checks.push(Check::new(
                     "context limit",
                     CheckStatus::Fail,
                     format!(
-                        "requested context_limit {requested} exceeds checkpoint context_length {}",
+                        "requested context_limit {requested} must be in 2..={}",
                         spec.context
                     ),
                 ));
@@ -3605,6 +3605,24 @@ mod tests {
         );
         #[cfg(not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")))]
         assert_eq!(ok.verdict, Verdict::Experimental);
+
+        let too_small = super::preflight(
+            root,
+            root,
+            &super::Candidate {
+                context_limit: Some(1),
+                ..super::Candidate::default()
+            },
+            &facts,
+        )
+        .unwrap();
+        assert_eq!(too_small.verdict, Verdict::Unsupported);
+        assert!(
+            too_small
+                .checks
+                .iter()
+                .any(|c| c.name == "context limit" && c.status == CheckStatus::Fail)
+        );
 
         let too_long = super::preflight(
             root,

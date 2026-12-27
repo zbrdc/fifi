@@ -2387,12 +2387,12 @@ fn muse_glimmer_1_and_15_templates_map_effort_and_strength() {
     }];
 
     let v15 = ChatTemplate::for_protocol(
-        "effort={{ reasoning_effort }}|strength={{ reasoning_strength is defined }}<|start|>assistant",
+        "effort={{ reasoning_effort }}<|start|>assistant",
         MUSE_GLIMMER_PROTOCOL,
     )
     .expect("muse 1.5 template");
     let v10 = ChatTemplate::for_protocol(
-        "strength={{ reasoning_strength }}|effort={{ reasoning_effort is defined }}<|start|>assistant",
+        "strength={{ reasoning_strength }}<|start|>assistant",
         MUSE_GLIMMER_PROTOCOL,
     )
     .expect("muse 1.0 template");
@@ -2405,25 +2405,19 @@ fn muse_glimmer_1_and_15_templates_map_effort_and_strength() {
     ] {
         let control = ThinkingControl::with_effort(effort);
         let r15 = v15.render(&probe, &[], control).expect("render 1.5");
-        assert_eq!(
-            r15,
-            format!("effort={word}|strength=false<|start|>assistant")
-        );
+        assert_eq!(r15, format!("effort={word}<|start|>assistant"));
         let r10 = v10.render(&probe, &[], control).expect("render 1.0");
-        assert_eq!(
-            r10,
-            format!("strength={word}|effort=false<|start|>assistant")
-        );
+        assert_eq!(r10, format!("strength={word}<|start|>assistant"));
     }
 
     let r15_default = v15
         .render(&probe, &[], ThinkingControl::DEFAULT)
         .expect("default 1.5");
-    assert_eq!(r15_default, "effort=xhigh|strength=false<|start|>assistant");
+    assert_eq!(r15_default, "effort=xhigh<|start|>assistant");
     let r10_default = v10
         .render(&probe, &[], ThinkingControl::DEFAULT)
         .expect("default 1.0");
-    assert_eq!(r10_default, "strength=xhigh|effort=false<|start|>assistant");
+    assert_eq!(r10_default, "strength=xhigh<|start|>assistant");
     let r10_low = v10
         .render(
             &probe,

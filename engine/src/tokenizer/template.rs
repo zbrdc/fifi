@@ -160,8 +160,9 @@ impl ChatTemplate {
                 },
             );
         }
-        let uses_reasoning_strength =
-            normalized.contains("reasoning_strength") && !normalized.contains("reasoning_effort");
+        let uses_reasoning_strength = protocol.name == "muse_glimmer"
+            && normalized.contains("reasoning_strength")
+            && !normalized.contains("reasoning_effort");
         Ok(Self {
             env,
             protocol,
