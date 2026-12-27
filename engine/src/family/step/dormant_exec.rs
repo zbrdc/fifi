@@ -8176,6 +8176,15 @@ impl StepPlanSpec {
         Ok(!self.resolved_kv_pair()?.k.is_float())
     }
 
+    /// Returns `true` for an unindexed `Int8G32` KV plane pair, the sole representation
+    /// supported by bounded hot-pool dormant recall.
+    pub(crate) fn is_int8_g32_kv(&self) -> Result<bool, EngError> {
+        if self.indexer.is_some() {
+            return Ok(false);
+        }
+        Ok(self.resolved_kv_pair()? == crate::family::kv_format::KvPlanePair::INT8_G32)
+    }
+
     /// Binds this plan spec to an opened GGUF checkpoint/tokenizer, adapter, and tenant scope.
     pub(crate) fn apply_gguf_identity(
         &mut self,
@@ -9205,7 +9214,7 @@ pub(crate) fn dormant_startup_gpu_reserve_plan_with_cfg(
     if !cfg.compact_vram || cfg.peer.is_some() || (exact_sessions && sessions > 1) {
         return Ok(None);
     }
-    let q8_kv = spec.q8_kv()?;
+    let q8_kv = spec.is_int8_g32_kv()?;
     let bt = cfg.block_tokens.max(1);
     if !bounded_hot_geometry_ok(spec, q8_kv, bt)
         || !sparse_bounded_geometry_ok(spec, cfg, target_kv)
@@ -9356,7 +9365,7 @@ pub(crate) fn dormant_should_bypass_progressive_kv(
     if !cfg.compact_vram || cfg.peer.is_some() || (exact_sessions && sessions > 1) {
         return Ok(false);
     }
-    let q8_kv = spec.q8_kv()?;
+    let q8_kv = spec.is_int8_g32_kv()?;
     let bt = cfg.block_tokens.max(1);
     let target = requested.map_or(trained, |r| r.min(trained));
     if !bounded_hot_geometry_ok(spec, q8_kv, bt) || !sparse_bounded_geometry_ok(spec, &cfg, target)
@@ -13447,6 +13456,116 @@ mod tests {
         )
         .expect("dense fallback bytes");
         assert_eq!(dense_reserve, expected_dense);
+    }
+
+    #[test]
+    fn dormant_startup_reserve_rejects_packed_kv_pairs_and_keeps_dense_fallback() {
+        use crate::family::kv_format::KvPlanePair;
+
+        let base = StepPlanSpec::from_parts(
+            "minicpm5_moe",
+            [0, 0, 0, 40],
+            [32, 2, 128],
+            true,
+            (128, [0; 4], 10_000.0, 1.0, 131_072),
+        );
+        let mut sparse_cfg = DormantExecConfig::for_test();
+        sparse_cfg.mode = DormantMode::Sparse;
+        sparse_cfg.compact_vram = true;
+        sparse_cfg.sink_blocks = 2;
+        sparse_cfg.recent_blocks = 4;
+        sparse_cfg.low_watermark_blocks = 192;
+        sparse_cfg.high_watermark_blocks = 256;
+        sparse_cfg.park_budget_bytes = 4u64 << 30;
+        let keep_free = 256u64 << 20;
+        let full_ctx = 131_072usize;
+        let dense_cap = 32_768usize;
+
+        let int8_spec = base.clone().with_kv_pair(KvPlanePair::INT8_G32);
+        assert!(int8_spec.is_int8_g32_kv().expect("int8 check"));
+        assert!(int8_spec.q8_kv().expect("int8 q8_kv"));
+        assert!(
+            dormant_startup_gpu_reserve_plan_with_cfg(
+                &int8_spec,
+                &sparse_cfg,
+                full_ctx,
+                1,
+                false,
+                512,
+            )
+            .expect("int8 reserve plan")
+            .is_some()
+        );
+
+        for pair in [
+            KvPlanePair::INT4_SYM_G32,
+            KvPlanePair::K8V4_SYM_G32,
+            KvPlanePair::INT6_SYM_G32,
+            KvPlanePair::INT5_SYM_G32,
+        ] {
+            let spec = base.clone().with_kv_pair(pair);
+            assert!(
+                spec.q8_kv().expect("packed q8_kv"),
+                "row scratch keeps quantized flag for {pair:?}"
+            );
+            assert!(
+                !spec.is_int8_g32_kv().expect("packed int8 check"),
+                "packed pair {pair:?} must not qualify for Int8G32 dormant recall"
+            );
+            assert!(
+                dormant_startup_gpu_reserve_plan_with_cfg(
+                    &spec,
+                    &sparse_cfg,
+                    full_ctx,
+                    1,
+                    false,
+                    512,
+                )
+                .expect("packed reserve plan")
+                .is_none()
+            );
+            let kv_per_cell = attend::kv_pair_bytes_per_cell(40, 2, 128, pair).unwrap();
+            let reserve = dormant_startup_gpu_reserve_bytes_with_cfg(
+                &spec,
+                &sparse_cfg,
+                keep_free,
+                kv_per_cell,
+                full_ctx,
+                dense_cap,
+                1,
+                false,
+                512,
+            )
+            .expect("packed reserve bytes");
+            let expected = crate::family::step::expert_placement::kv_device_reserve(
+                "minicpm5_moe",
+                keep_free,
+                kv_per_cell,
+                dense_cap as u64,
+            )
+            .expect("packed dense fallback");
+            assert_eq!(reserve, expected, "dense fallback for {pair:?}");
+        }
+
+        let f16_spec = base.clone().with_kv_pair(KvPlanePair::F16);
+        assert!(!f16_spec.q8_kv().expect("f16 q8_kv"));
+        assert!(!f16_spec.is_int8_g32_kv().expect("f16 int8 check"));
+        assert!(
+            dormant_startup_gpu_reserve_plan_with_cfg(
+                &f16_spec,
+                &sparse_cfg,
+                full_ctx,
+                1,
+                false,
+                512,
+            )
+            .expect("f16 reserve plan")
+            .is_none()
+        );
+
+        let indexer = QsaIndexerSpec::new(4, 128).expect("indexer geometry");
+        let indexed_int8 = int8_spec.with_indexer(indexer);
+        assert!(!indexed_int8.is_int8_g32_kv().expect("indexed int8 check"));
     }
 
     #[cfg(feature = "native-cuda")]

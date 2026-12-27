@@ -705,7 +705,7 @@ struct DormantReserveSpec {
     family: &'static str,
     counts: [usize; 4],
     heads: [usize; 3],
-    q8_kv: bool,
+    kv_pair: KvPlanePair,
     rope: (usize, [usize; 4], f32, f32, usize),
     target_kv: usize,
     sessions: usize,
@@ -730,9 +730,10 @@ fn resolve_dormant_kv_bytes_with_cfg(
         desc.family,
         desc.counts,
         desc.heads,
-        desc.q8_kv,
+        desc.kv_pair == KvPlanePair::INT8_G32,
         desc.rope,
-    );
+    )
+    .with_kv_pair(desc.kv_pair);
     let plan = match cfg {
         Some(c) => crate::family::step::dormant_exec::dormant_startup_gpu_reserve_plan_with_cfg(
             &spec,
@@ -915,7 +916,11 @@ fn plan_q36_demand(
                 family: "qwen",
                 counts: [30, 0, 0, 10],
                 heads: [16, 2, 256],
-                q8_kv: matches!(kv_mode, KvDtype::Q8),
+                kv_pair: if matches!(kv_mode, KvDtype::Q8) {
+                    KvPlanePair::INT8_G32
+                } else {
+                    KvPlanePair::F16
+                },
                 rope: (ROTARY_DIM as usize, [0; 4], 10_000_000.0, 1.0, 262_144),
                 target_kv: ctx as usize,
                 sessions: max_seqs_opt.unwrap_or(1),
@@ -1701,7 +1706,7 @@ fn plan_flint_gguf_demand_with_pair(
             family: "flint",
             counts: [0, 0, 0, flint.block_count],
             heads: [flint.heads_q, flint.heads_kv, flint.head_dim],
-            q8_kv: dormant_q8,
+            kv_pair: full_pair,
             rope: (flint.rot_dims, [0; 4], flint.freq_base, 1.0, flint.context),
             target_kv: target_ctx as usize,
             sessions: 1,
@@ -1949,7 +1954,7 @@ fn plan_minicpm5_from_parts_with_pair(
             family: MINICPM5_ARCHITECTURE,
             counts: [0, 0, 0, spec.layers],
             heads: [heads_q, heads_kv, head_dim],
-            q8_kv: dormant_q8,
+            kv_pair,
             rope: (
                 head_dim,
                 [0; 4],
@@ -2511,7 +2516,7 @@ fn sensenova_cuda_from_loop(
             family: sensenova::ARCHITECTURE,
             counts: [delta_slots, 0, 0, attend_slots],
             heads: [shape.heads_q, shape.heads_kv, shape.head_dim],
-            q8_kv: dormant_q8,
+            kv_pair,
             rope: (
                 rope.dims,
                 rope.sections,
@@ -3762,7 +3767,7 @@ mod tests {
                     family: MINICPM5_ARCHITECTURE,
                     counts: [0, 0, 0, 40],
                     heads: [32, 2, 128],
-                    q8_kv: true,
+                    kv_pair: KvPlanePair::INT8_G32,
                     rope: (128, [0; 4], 10_000.0, 1.0, 262_144),
                     target_kv: 131_072,
                     sessions: 1,
@@ -3781,7 +3786,7 @@ mod tests {
                     family: sensenova::ARCHITECTURE,
                     counts: [42, 0, 0, 14],
                     heads: [16, 4, 256],
-                    q8_kv: true,
+                    kv_pair: KvPlanePair::INT8_G32,
                     rope: (64, [0; 4], 10_000_000.0, 1.0, 131_072),
                     target_kv: 131_072,
                     sessions: 1,
@@ -3798,7 +3803,7 @@ mod tests {
                     family: "flint",
                     counts: [0, 0, 0, 8],
                     heads: [32, 4, 128],
-                    q8_kv: true,
+                    kv_pair: KvPlanePair::INT8_G32,
                     rope: (64, [0; 4], 10_000.0, 1.0, 131_072),
                     target_kv: 131_072,
                     sessions: 1,
@@ -3824,7 +3829,7 @@ mod tests {
                 family: "flint",
                 counts: [0, 0, 0, 8],
                 heads: [32, 4, 128],
-                q8_kv: true,
+                kv_pair: KvPlanePair::INT8_G32,
                 rope: (64, [0; 4], 10_000.0, 1.0, 131_072),
                 target_kv: 131_072,
                 sessions: 1,
@@ -3847,7 +3852,7 @@ mod tests {
                 family: "flint",
                 counts: [0, 0, 0, 8],
                 heads: [32, 4, 128],
-                q8_kv: true,
+                kv_pair: KvPlanePair::INT8_G32,
                 rope: (64, [0; 4], 10_000.0, 1.0, 131_072),
                 target_kv: 131_072,
                 sessions: 1,
@@ -3862,6 +3867,64 @@ mod tests {
         .expect("flint sinks fallback");
         assert!(!bounded_sinks);
         assert_eq!((kv_sinks, pin_sinks, park_sinks), (654_321, 0, 0));
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn dormant_reserve_negative_control_excludes_packed_kv_pairs() {
+        use crate::family::step::dormant_exec::{DormantExecConfig, DormantMode};
+        let mut cfg = DormantExecConfig::for_test();
+        cfg.mode = DormantMode::Exact;
+        cfg.compact_vram = true;
+        cfg.high_watermark_blocks = 512;
+        cfg.low_watermark_blocks = 384;
+        cfg.park_budget_bytes = 4 << 30;
+        let engine = test_engine("neg", "minicpm5", PathBuf::from("/tmp"));
+        let dense_kv = 2_000_000_000u64;
+
+        let make_desc = |kv_pair| DormantReserveSpec {
+            family: MINICPM5_ARCHITECTURE,
+            counts: [0, 0, 0, 40],
+            heads: [32, 2, 128],
+            kv_pair,
+            rope: (128, [0; 4], 10_000.0, 1.0, 262_144),
+            target_kv: 131_072,
+            sessions: 1,
+            exact_sessions: false,
+            piece_rows: 256,
+            sliding: false,
+            has_sinks: false,
+        };
+
+        let (bounded_q8, kv_q8, pin_q8, park_q8) = resolve_dormant_kv_bytes_with_cfg(
+            &engine,
+            true,
+            make_desc(KvPlanePair::INT8_G32),
+            dense_kv,
+            Some(&cfg),
+        )
+        .expect("int8 control");
+        assert!(bounded_q8 && kv_q8 < dense_kv && pin_q8 > 0 && park_q8 > 0);
+
+        for pair in [
+            KvPlanePair::INT4_SYM_G32,
+            KvPlanePair::K8V4_SYM_G32,
+            KvPlanePair::INT6_SYM_G32,
+            KvPlanePair::F16,
+        ] {
+            let (bounded, kv, pin, park) = resolve_dormant_kv_bytes_with_cfg(
+                &engine,
+                true,
+                make_desc(pair),
+                dense_kv,
+                Some(&cfg),
+            )
+            .expect("non-int8 negative control");
+            assert!(
+                !bounded && (kv, pin, park) == (dense_kv, 0, 0),
+                "pair={pair:?} must not use Int8G32 dormant pool"
+            );
+        }
     }
 
     fn nemochonk_fixture_engine(dir: &Path) -> EngineConfig {
