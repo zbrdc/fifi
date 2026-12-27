@@ -5,15 +5,23 @@
 //! [`CudaContext::dsa_attend`] (`dsa_append_score` -> signed radix `qsa_select_signed` ->
 //! `dsa_gqa`) per row before projecting `out`.
 
+use super::super::layout::{QsaIndexFormat, QsaIndexerSpec};
+use super::super::rows::{Device, Map};
+#[cfg(feature = "native-cuda")]
 use super::super::rows::{Out, Rows, StepIo};
 use crate::EngError;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::block_ops::BlockOp;
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{DeviceBuffer, NativeWeight};
 
+#[cfg(feature = "native-cuda")]
 const F32: usize = size_of::<f32>();
 
 /// Tensor names of one DSA sparse-attention layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Names {
     pub(crate) q: String,
     pub(crate) k: String,
@@ -29,6 +37,23 @@ pub(crate) struct Names {
 }
 
 impl Names {
+    /// Returns every tensor name owned by this DSA layer in load order.
+    pub(crate) fn tensors(&self) -> [&str; 11] {
+        [
+            &self.q,
+            &self.k,
+            &self.v,
+            &self.out,
+            &self.idx_k,
+            &self.idx_q_b,
+            &self.idx_proj,
+            &self.idx_q_norm_w,
+            &self.idx_q_norm_b,
+            &self.idx_k_norm_w,
+            &self.idx_k_norm_b,
+        ]
+    }
+
     pub(crate) fn dense_tensors(&self) -> [&str; 7] {
         [
             &self.q,
@@ -40,10 +65,38 @@ impl Names {
             &self.idx_proj,
         ]
     }
+
+    /// Returns the four affine LayerNorm parameter names of the DSA indexer.
+    pub(crate) fn norm_tensors(&self) -> [&str; 4] {
+        [
+            &self.idx_q_norm_w,
+            &self.idx_q_norm_b,
+            &self.idx_k_norm_w,
+            &self.idx_k_norm_b,
+        ]
+    }
+
+    /// Resolves every dense projection and raw LayerNorm tensor of this DSA layer.
+    pub(crate) fn check_on<D: Device>(&self, map: &Map<'_, D>) -> Result<(), EngError> {
+        for name in self.dense_tensors() {
+            map.native(name)?;
+        }
+        for name in self.norm_tensors() {
+            map.raw(name)?;
+        }
+        Ok(())
+    }
 }
 
 /// Geometry of one DSA sparse-attention layer.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(
+        dead_code,
+        reason = "wired into Metal DSA step runner in Track 3 Slice 3.4B"
+    )
+)]
 pub(crate) struct Dims {
     pub(crate) hidden: usize,
     pub(crate) heads: usize,
@@ -56,7 +109,25 @@ pub(crate) struct Dims {
     pub(crate) max_ctx: usize,
 }
 
+impl Dims {
+    /// Builds the shared per-token F32 indexer descriptor for this DSA layer.
+    #[allow(
+        dead_code,
+        reason = "wired into LoopStep and MetalStepRunner DSA layout in Track 2 Slice 2.1B and Track 3 Slice 3.4B"
+    )]
+    pub(crate) fn indexer_spec(&self) -> Result<QsaIndexerSpec, EngError> {
+        let idx_dim = u32::try_from(self.dsa_head_dim).map_err(|_| {
+            EngError::BadRequest(format!(
+                "DSA indexer head dim {} overflows u32",
+                self.dsa_head_dim
+            ))
+        })?;
+        QsaIndexerSpec::with_format(1, idx_dim, QsaIndexFormat::F32)
+    }
+}
+
 /// Per-layer KV and indexer key caches (`[max_ctx, ...]`).
+#[cfg(feature = "native-cuda")]
 pub(crate) struct Cache<'a> {
     pub(crate) keys: &'a DeviceBuffer,
     pub(crate) values: &'a DeviceBuffer,
@@ -64,6 +135,7 @@ pub(crate) struct Cache<'a> {
 }
 
 /// Reusable workspace for one chunk of up to `n` rows.
+#[cfg(feature = "native-cuda")]
 pub(crate) struct Scratch<'a> {
     pub(crate) q: &'a DeviceBuffer,
     pub(crate) k: &'a DeviceBuffer,
@@ -80,12 +152,14 @@ pub(crate) struct Scratch<'a> {
     pub(crate) selected: &'a DeviceBuffer,
 }
 
+#[cfg(feature = "native-cuda")]
 fn checked_f32_bytes(label: &str, a: usize, b: usize) -> Result<usize, EngError> {
     a.checked_mul(b)
         .and_then(|v| v.checked_mul(F32))
         .ok_or_else(|| EngError::BadRequest(format!("{label}: byte count overflows")))
 }
 
+#[cfg(feature = "native-cuda")]
 struct CheckedWeights<'a> {
     q: &'a NativeWeight,
     k: &'a NativeWeight,
@@ -96,6 +170,13 @@ struct CheckedWeights<'a> {
     ip: &'a NativeWeight,
 }
 
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(
+        dead_code,
+        reason = "called by CUDA dsa::mix and Metal DSA step runner in Track 3 Slice 3.4B"
+    )
+)]
 fn check_dims(
     family: &str,
     dims: Dims,
@@ -136,6 +217,7 @@ fn check_dims(
     Ok((q_width, kv_width, idx_q_width))
 }
 
+#[cfg(feature = "native-cuda")]
 fn load_checked_weights<'a>(
     io: &StepIo<'a>,
     names: &Names,
@@ -172,6 +254,7 @@ fn load_checked_weights<'a>(
 }
 
 /// Runs DSA sparse attention for `n` rows starting at cache position `p0` and writes `out`.
+#[cfg(feature = "native-cuda")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mix(
     io: &StepIo<'_>,
@@ -360,4 +443,148 @@ pub(crate) fn mix(
         )?;
     }
     io.project(o_w, att_rows, out, n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::family::kv_format::{KvFormat, KvRowShape};
+    use crate::family::step::layout::{AttentionSpec, StepStateLayout};
+    use crate::family::step::recipe::{Forward, Layer, Mixer, Scoring, Site};
+
+    fn sample_names() -> Names {
+        Names {
+            q: "blk.0.attn_q.weight".into(),
+            k: "blk.0.attn_k.weight".into(),
+            v: "blk.0.attn_v.weight".into(),
+            out: "blk.0.attn_output.weight".into(),
+            idx_k: "blk.0.indexer.k.weight".into(),
+            idx_q_b: "blk.0.indexer.q_b.weight".into(),
+            idx_proj: "blk.0.indexer.weights_proj.weight".into(),
+            idx_q_norm_w: "blk.0.indexer.q_norm.weight".into(),
+            idx_q_norm_b: "blk.0.indexer.q_norm.bias".into(),
+            idx_k_norm_w: "blk.0.indexer.k_norm.weight".into(),
+            idx_k_norm_b: "blk.0.indexer.k_norm.bias".into(),
+        }
+    }
+
+    fn sample_dims() -> Dims {
+        Dims {
+            hidden: 4096,
+            heads: 32,
+            kv_heads: 8,
+            head_dim: 128,
+            dsa_heads: 64,
+            dsa_head_dim: 128,
+            dsa_topk: 2048,
+            dsa_eps: 1e-6,
+            max_ctx: 4096,
+        }
+    }
+
+    #[test]
+    fn dsa_names_scoring_and_layout_contract() {
+        let names = sample_names();
+        let dims = sample_dims();
+        assert_eq!(names.tensors().len(), 11);
+        assert_eq!(names.dense_tensors().len(), 7);
+        assert_eq!(names.norm_tensors().len(), 4);
+
+        let scoring = Scoring::Dsa(Box::new(names.clone()));
+        assert_eq!(scoring.tensors().len(), 11);
+        assert_eq!(scoring.dense_tensors().len(), 7);
+        assert!(scoring.fuses(128).is_empty());
+
+        let indexer = dims.indexer_spec().expect("indexer spec");
+        assert_eq!(indexer.ratio, 1);
+        assert_eq!(indexer.idx_dim, 128);
+        assert_eq!(indexer.format, QsaIndexFormat::F32);
+        assert_eq!(indexer.raw_ring_bytes().expect("raw ring bytes"), 0);
+
+        let layers = [Layer {
+            norms: [
+                Some("blk.0.attn_norm.weight".into()),
+                Some("blk.0.ffn_norm.weight".into()),
+            ],
+            site: Site::Plain,
+            mixer: Mixer::Attend { scoring, slot: 0 },
+            forward: Forward::None,
+        }];
+        assert_eq!(layers[0].tensors().len(), 13);
+        assert_eq!(layers[0].dense_tensors().len(), 7);
+
+        let layout = StepStateLayout::from_step_layers(128, &layers, None, |_slot, _sc| {
+            Ok(AttentionSpec::uniform(
+                KvFormat::F32,
+                KvRowShape {
+                    heads_kv: 2,
+                    head_dim: 128,
+                },
+                None,
+            )
+            .with_indexer(indexer))
+        })
+        .expect("DSA step state layout");
+        assert_eq!(layout.attention().len(), 1);
+        assert_eq!(layout.attention()[0].indexer, Some(indexer));
+        assert_eq!(layout.qsa_raw_rings_bytes(), 0);
+    }
+
+    #[test]
+    fn dsa_check_dims_validates_geometry_positions_and_eps() {
+        let base = sample_dims();
+        assert_eq!(
+            check_dims("test", base, 4, 0).expect("valid dims"),
+            (4096, 1024, 8192)
+        );
+        for bad in [
+            (base, 0, 0),
+            (Dims { heads: 31, ..base }, 1, 0),
+            (
+                Dims {
+                    dsa_topk: 4097,
+                    ..base
+                },
+                1,
+                0,
+            ),
+            (base, 1, 4096),
+            (base, 1, usize::MAX),
+            (
+                Dims {
+                    dsa_eps: 0.0,
+                    ..base
+                },
+                1,
+                0,
+            ),
+            (
+                Dims {
+                    dsa_eps: -1e-5,
+                    ..base
+                },
+                1,
+                0,
+            ),
+            (
+                Dims {
+                    dsa_eps: f32::NAN,
+                    ..base
+                },
+                1,
+                0,
+            ),
+            (
+                Dims {
+                    dsa_eps: f32::INFINITY,
+                    ..base
+                },
+                1,
+                0,
+            ),
+            (Dims { hidden: 0, ..base }, 1, 0),
+        ] {
+            assert!(check_dims("test", bad.0, bad.1, bad.2).is_err());
+        }
+    }
 }

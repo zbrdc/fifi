@@ -17,7 +17,6 @@ use crate::kernels::cuda::resident::attn_decode::attn_part_bytes;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::attn_decode_loop::attn_loop_part_bytes;
 
-#[cfg(feature = "native-cuda")]
 pub(crate) mod dsa;
 #[cfg(feature = "native-cuda")]
 pub(crate) mod latent;
@@ -79,6 +78,7 @@ impl Scoring {
             #[cfg(feature = "native-cuda")]
             (Self::Latent(names), _) => names.check(map),
             (Self::Relative, _) => Ok(()),
+            (Self::Dsa(names), _) => names.check_on(map),
             (Self::Sparse { attend, indexer }, dims) => {
                 Self::check_sparse_inner(attend)?;
                 Self::check_sparse_device::<DefaultDevice>(map.family)?;
@@ -143,6 +143,7 @@ impl Scoring {
                 map.family
             ))),
             (Self::Relative, _) => Ok(()),
+            (Self::Dsa(names), _) => names.check_on(map),
             (Self::Sparse { attend, indexer }, dims) => {
                 Self::check_sparse_inner(attend)?;
                 Self::check_sparse_device::<D>(map.family)?;
@@ -1619,6 +1620,21 @@ mod tests {
         };
         assert!(Scoring::check_sparse_inner(&rotary).is_ok());
         let error = Scoring::check_sparse_inner(&Scoring::Relative).unwrap_err();
+        assert!(format!("{error:?}").contains("scores the rotary gated attention only"));
+        let dsa = Scoring::Dsa(Box::new(dsa::Names {
+            q: "q".into(),
+            k: "k".into(),
+            v: "v".into(),
+            out: "o".into(),
+            idx_k: "ik".into(),
+            idx_q_b: "iq".into(),
+            idx_proj: "ip".into(),
+            idx_q_norm_w: "qnw".into(),
+            idx_q_norm_b: "qnb".into(),
+            idx_k_norm_w: "knw".into(),
+            idx_k_norm_b: "knb".into(),
+        }));
+        let error = Scoring::check_sparse_inner(&dsa).unwrap_err();
         assert!(format!("{error:?}").contains("scores the rotary gated attention only"));
     }
 

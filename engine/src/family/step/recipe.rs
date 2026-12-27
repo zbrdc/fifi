@@ -246,6 +246,12 @@ pub(crate) enum Scoring {
     /// Low-rank latent attention: one cached latent row per position.
     #[cfg(feature = "native-cuda")]
     Latent(Box<attend::latent::Names>),
+    /// Indexer-scored DeepSeek-style sparse attention without RoPE and with a dual LayerNorm indexer.
+    #[allow(
+        dead_code,
+        reason = "constructed by DSA family recipes in Track 2 Slice 2.3 and Track 3 Slice 3.4B"
+    )]
+    Dsa(Box<attend::dsa::Names>),
     /// Relative-position attention over K/V rings with learned distance bias, sinks, output
     /// gate and K/V/output short convolutions.
     Relative,
@@ -295,6 +301,7 @@ impl Scoring {
                 .collect(),
             #[cfg(feature = "native-cuda")]
             Self::Latent(latent) => latent.tensors().into_iter().map(str::to_owned).collect(),
+            Self::Dsa(dsa) => dsa.tensors().into_iter().map(str::to_owned).collect(),
             Self::Relative => Vec::new(),
             Self::Sparse { attend, indexer } => attend
                 .tensors()
@@ -330,6 +337,7 @@ impl Scoring {
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
+            Self::Dsa(dsa) => dsa.dense_tensors().into_iter().map(str::to_owned).collect(),
             Self::Relative => Vec::new(),
             Self::Sparse { attend, indexer } => attend
                 .dense_tensors()
@@ -788,7 +796,7 @@ impl Layer {
     }
 
     /// Resolves every tensor the layer names against a non-CUDA weight map, including delta-rule
-    /// and rotary attention layers when their widths are provided.
+    /// and rotary attention layers for provided widths.
     #[cfg(not(feature = "native-cuda"))]
     pub(crate) fn check_with<D: Device>(
         &self,
@@ -962,6 +970,17 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     /// reading the depth site's mixed inputs and writing `core.mix_out`.
     fn relative(&self, _visit: usize, _slot: usize, _n: usize, _p0: usize) -> Result<(), EngError> {
         unsupported(self.family(), "a relative-attention layer")
+    }
+    /// Runs a DSA sparse-attention visit (`slot`) over `n` rows at `p0`, writing `core.mix_out`.
+    fn dsa(
+        &self,
+        _visit: usize,
+        _names: &attend::dsa::Names,
+        _slot: usize,
+        _n: usize,
+        _p0: usize,
+    ) -> Result<(), EngError> {
+        unsupported(self.family(), "a DSA sparse-attention layer")
     }
     /// Extra bank and role mixes a depth-attention visit batches with its `half` read.
     fn depth_bank(&self, _visit: usize, _half: Half) -> Result<Option<BankRead<'_, D>>, EngError> {
@@ -1265,6 +1284,90 @@ fn begin_row_width(site: Option<&Site>, hidden: usize, branches: usize) -> Resul
 }
 
 #[cfg(feature = "native-cuda")]
+fn branch_attend<M: Model>(
+    m: &M,
+    io: &StepIo<'_>,
+    visit: usize,
+    scoring: &attend::Scoring,
+    slot: usize,
+    n: usize,
+    p0: usize,
+) -> Result<(), EngError> {
+    match scoring {
+        attend::Scoring::Rotary {
+            stem,
+            gate,
+            norms,
+            sinks,
+        } => {
+            let (dims, rows, at) = m.attend_slot(slot, n, p0)?;
+            let resolved = attend::resolve(
+                &io.map(),
+                stem,
+                dims,
+                gate.is_some(),
+                *norms,
+                sinks.as_deref(),
+            )?;
+            let mut cache = m.state().cache(slot)?;
+            if let Some(window) = m.attend_window(slot) {
+                cache.window = Some(window);
+            }
+            attend::mix(io, &resolved, &rows, cache, n, at)
+        }
+        attend::Scoring::Latent(names) => {
+            let (dims, rows) = m.latent(slot, n)?;
+            attend::latent::mix(io, names, dims, &rows, n, p0)
+        }
+        attend::Scoring::QkNorm { .. } => m.qknorm(visit, slot, n, p0),
+        attend::Scoring::Relative => m.relative(visit, slot, n, p0),
+        attend::Scoring::Dsa(names) => m.dsa(visit, names, slot, n, p0),
+        attend::Scoring::Sparse { attend, indexer } => {
+            let attend::Scoring::Rotary {
+                stem,
+                gate,
+                norms,
+                sinks,
+            } = attend.as_ref()
+            else {
+                return Err(EngError::BadRequest(format!(
+                    "{}: visit {visit} scores by an indexer over a read the step does not run",
+                    m.family()
+                )));
+            };
+            let (dims, rows, at) = m.attend_slot(slot, n, p0)?;
+            let resolved = attend::resolve(
+                &io.map(),
+                stem,
+                dims,
+                gate.is_some(),
+                *norms,
+                sinks.as_deref(),
+            )?;
+            let indexer_dims = super::indexer::IndexerDims::of(&indexer.geometry, dims)?;
+            let resolved_indexer = attend::resolve_indexer_on(&io.map(), indexer, indexer_dims)?;
+            let mut cache = m.state().cache(slot)?;
+            if let Some(window) = m.attend_window(slot) {
+                cache.window = Some(window);
+            }
+            let keys = m.state().indexer_cache(slot)?;
+            attend::sparse_geometry_ok(dims, indexer_dims, Some(cache.rows))?;
+            attend::mix_sparse(
+                io,
+                &resolved,
+                &resolved_indexer,
+                indexer_dims,
+                &rows,
+                cache,
+                keys,
+                n,
+                at,
+            )
+        }
+    }
+}
+
+#[cfg(feature = "native-cuda")]
 impl<M: Model> Visits for Walk<'_, M> {
     fn input_rows(&mut self, visit: usize, n: usize, p0: usize) -> Result<(), EngError> {
         self.0.input_rows(visit, n, p0)
@@ -1499,79 +1602,9 @@ impl<M: Model> Visits for Walk<'_, M> {
                 }
                 Mixer::Mamba { slot, .. } => m.mamba(visit, *slot, n, p0)?,
                 Mixer::None => {}
-                Mixer::Attend { scoring, slot } => match scoring {
-                    attend::Scoring::Rotary {
-                        stem,
-                        gate,
-                        norms,
-                        sinks,
-                    } => {
-                        let (dims, rows, at) = m.attend_slot(*slot, n, p0)?;
-                        let resolved = attend::resolve(
-                            &io.map(),
-                            stem,
-                            dims,
-                            gate.is_some(),
-                            *norms,
-                            sinks.as_deref(),
-                        )?;
-                        let mut cache = m.state().cache(*slot)?;
-                        if let Some(window) = m.attend_window(*slot) {
-                            cache.window = Some(window);
-                        }
-                        attend::mix(&io, &resolved, &rows, cache, n, at)?;
-                    }
-                    attend::Scoring::Latent(names) => {
-                        let (dims, rows) = m.latent(*slot, n)?;
-                        attend::latent::mix(&io, names, dims, &rows, n, p0)?;
-                    }
-                    attend::Scoring::QkNorm { .. } => m.qknorm(visit, *slot, n, p0)?,
-                    attend::Scoring::Relative => m.relative(visit, *slot, n, p0)?,
-                    attend::Scoring::Sparse { attend, indexer } => {
-                        let attend::Scoring::Rotary {
-                            stem,
-                            gate,
-                            norms,
-                            sinks,
-                        } = attend.as_ref()
-                        else {
-                            return Err(EngError::BadRequest(format!(
-                                "{}: visit {visit} scores by an indexer over a read the step does not run",
-                                m.family()
-                            )));
-                        };
-                        let (dims, rows, at) = m.attend_slot(*slot, n, p0)?;
-                        let resolved = attend::resolve(
-                            &io.map(),
-                            stem,
-                            dims,
-                            gate.is_some(),
-                            *norms,
-                            sinks.as_deref(),
-                        )?;
-                        let indexer_dims =
-                            super::indexer::IndexerDims::of(&indexer.geometry, dims)?;
-                        let resolved_indexer =
-                            attend::resolve_indexer_on(&io.map(), indexer, indexer_dims)?;
-                        let mut cache = m.state().cache(*slot)?;
-                        if let Some(window) = m.attend_window(*slot) {
-                            cache.window = Some(window);
-                        }
-                        let keys = m.state().indexer_cache(*slot)?;
-                        attend::sparse_geometry_ok(dims, indexer_dims, Some(cache.rows))?;
-                        attend::mix_sparse(
-                            &io,
-                            &resolved,
-                            &resolved_indexer,
-                            indexer_dims,
-                            &rows,
-                            cache,
-                            keys,
-                            n,
-                            at,
-                        )?;
-                    }
-                },
+                Mixer::Attend { scoring, slot } => {
+                    branch_attend(m, &io, visit, scoring, *slot, n, p0)?
+                }
             },
             Half::Forward => match &layer.forward {
                 Forward::Dense([gate, up, down]) => {
@@ -1899,6 +1932,7 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                         attend::mix(&io, &resolved, &rows, cache, n, at)?;
                     }
                     attend::Scoring::Relative => m.relative(visit, *slot, n, p0)?,
+                    attend::Scoring::Dsa(names) => m.dsa(visit, names, *slot, n, p0)?,
                     attend::Scoring::Sparse { .. } => return Err(attend::sparse_unrun(visit)),
                 },
             },
