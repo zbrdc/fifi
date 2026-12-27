@@ -1,8 +1,8 @@
 //! Physical attention sharding through the repeated trunk. DeltaNet, mHC,
 //! dense FFNs and the output head run in full on each rank.
-use super::super::step::{StepSpec, paired::open_pair};
 use super::PROMPT as SMOKE_TOKENS;
 use super::*;
+use crate::family::step::loop_step::step::{StepSpec, paired::open_pair};
 use crate::family::step::trunk_recipe::Streams;
 use crate::kernels::cuda::record_device_test_passed;
 use std::collections::BTreeSet;
@@ -61,7 +61,7 @@ fn two_gpu_sensenova_repeated_visits_match_unsplit() -> Result<(), EngError> {
     // Drop the reference load before the shards: one model per device.
     let mut oracle = Vec::new();
     {
-        let whole = super::super::serve::load_model(&ctx[0], &file, &model)?;
+        let whole = crate::family::step::loop_step::serve::load_model(&ctx[0], &file, &model)?;
         let mut step = open_card(&ctx[0], &whole, &host, CACHE_ROWS);
         step.set_exact(true);
         for request in input.chunks_exact(4 * h) {
