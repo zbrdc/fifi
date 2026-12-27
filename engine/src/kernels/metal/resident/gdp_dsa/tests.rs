@@ -14,8 +14,10 @@ fn upload_i32s(ctx: &MetalContext, values: &[i32]) -> DeviceBuffer {
 fn read_f32s(buf: &DeviceBuffer, count: usize) -> Vec<f32> {
     let bytes = buf.read(0, count * 4).expect("read f32s");
     bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
         .collect()
 }
 
