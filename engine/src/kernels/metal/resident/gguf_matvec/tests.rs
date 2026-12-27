@@ -1558,6 +1558,7 @@ fn gguf_matvec_mxfp4_e2m1_lut_subnormal_scales_and_refusals() {
     assert_eq!(q.gguf(), GgufType::Mxfp4);
     assert_eq!(q.block_size(), 32);
     assert_eq!(q.block_bytes(), 17);
+    assert_eq!(q.row_bytes(0), None);
     assert_eq!(q.row_bytes(32), Some(17));
     assert_eq!(q.row_bytes(16), None);
     assert_eq!(q.row_bytes(48), None);
@@ -1592,6 +1593,7 @@ fn gguf_matvec_mxfp4_e2m1_lut_subnormal_scales_and_refusals() {
         MatvecDecodeMode::Vec2,
         MatvecDecodeMode::Vec4,
     ] {
+        let y_mode = upload_f32s(&ctx, &vec![-33.0f32; rows]);
         let mut f = ctx.frame();
         f.gguf_matvec_mode(
             GgufMatvecCall {
@@ -1599,13 +1601,13 @@ fn gguf_matvec_mxfp4_e2m1_lut_subnormal_scales_and_refusals() {
                 quant: q,
                 w: w_buf.range(0, w_buf.bytes()).unwrap(),
                 x: x_buf.range(0, cols * 4).unwrap(),
-                y: y_buf.range(0, rows * 4).unwrap(),
+                y: y_mode.range(0, rows * 4).unwrap(),
             },
             mode,
         )
         .expect("mxfp4 decode");
         f.drain().expect("drain mxfp4 decode");
-        let got = read_f32s(&y_buf, rows);
+        let got = read_f32s(&y_mode, rows);
         for (r, &actual) in got.iter().enumerate() {
             let want: f32 = w_ref[r * cols..(r + 1) * cols]
                 .iter()
@@ -1622,7 +1624,8 @@ fn gguf_matvec_mxfp4_e2m1_lut_subnormal_scales_and_refusals() {
         }
     }
 
-    // Multi-row tiled gemm4 path against CPU oracle.
+    // Multi-row tiled gemm4 path against CPU oracle (freshly poisoned output buffer).
+    let y_gemm = upload_f32s(&ctx, &vec![-44.0f32; m * rows]);
     let mut f = ctx.frame();
     f.gguf_matvec_mode_with_mma(
         GgufMatvecCall {
@@ -1630,14 +1633,14 @@ fn gguf_matvec_mxfp4_e2m1_lut_subnormal_scales_and_refusals() {
             quant: q,
             w: w_buf.range(0, w_buf.bytes()).unwrap(),
             x: x_buf.range(0, x_buf.bytes()).unwrap(),
-            y: y_buf.range(0, y_buf.bytes()).unwrap(),
+            y: y_gemm.range(0, y_gemm.bytes()).unwrap(),
         },
         MatvecDecodeMode::Vec1,
         false,
     )
     .expect("mxfp4 gemm4");
     f.drain().expect("drain mxfp4 gemm4");
-    let got = read_f32s(&y_buf, m * rows);
+    let got = read_f32s(&y_gemm, m * rows);
     for t in 0..m {
         for r in 0..rows {
             let want: f32 = w_ref[r * cols..(r + 1) * cols]
@@ -1653,6 +1656,52 @@ fn gguf_matvec_mxfp4_e2m1_lut_subnormal_scales_and_refusals() {
                 exps[r]
             );
         }
+    }
+
+    // Upper UE8M0 boundary (254, 255 -> finite halved scales 2^126 and 2^127, not NaN).
+    // Use E2M1 codes 1 (+1) and 9 (-1) so CPU dequantize (val * scale) stays finite.
+    let mut max_w = vec![0u8; 2 * 17];
+    for (r, &e) in [254u8, 255u8].iter().enumerate() {
+        let blk = &mut max_w[r * 17..(r + 1) * 17];
+        blk[0] = e;
+        for j in 0..16 {
+            blk[1 + j] = if j % 2 == 0 { 0x91 } else { 0x19 };
+        }
+    }
+    let max_ref = dequant_matrix(q, &max_w, 2, cols);
+    let tiny_x: Vec<f32> = (0..cols)
+        .map(|i| (((i * 7 + 3) % 11) as f32 - 5.0) * f32::from_bits(0x3a80_0000)) // 2^-10
+        .collect();
+    let max_w_buf = ctx.upload(&max_w).unwrap();
+    let tiny_x_buf = upload_f32s(&ctx, &tiny_x);
+    let max_y_buf = upload_f32s(&ctx, &vec![-55.0f32; 2]);
+    let mut f = ctx.frame();
+    f.gguf_matvec_mode(
+        GgufMatvecCall {
+            shape: DenseGemvShape::packed(1, 2, cols),
+            quant: q,
+            w: max_w_buf.range(0, max_w_buf.bytes()).unwrap(),
+            x: tiny_x_buf.range(0, tiny_x_buf.bytes()).unwrap(),
+            y: max_y_buf.range(0, max_y_buf.bytes()).unwrap(),
+        },
+        MatvecDecodeMode::Vec1,
+    )
+    .expect("mxfp4 upper ue8m0");
+    f.drain().expect("drain mxfp4 upper ue8m0");
+    let got_max = read_f32s(&max_y_buf, 2);
+    for (r, &actual) in got_max.iter().enumerate() {
+        let want: f32 = max_ref[r * cols..(r + 1) * cols]
+            .iter()
+            .zip(&tiny_x)
+            .map(|(a, b)| a * b)
+            .sum();
+        assert!(actual.is_finite(), "exp={} must stay finite", 254 + r);
+        let tol = 1e-5 * want.abs().max(1.0);
+        assert!(
+            (actual - want).abs() <= tol,
+            "mxfp4 exp={}: got={actual:e} want={want:e}",
+            254 + r
+        );
     }
 
     // Refusals: non-multiple cols, short weight range, and overlapping output.
