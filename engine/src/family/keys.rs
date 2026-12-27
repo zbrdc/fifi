@@ -149,6 +149,12 @@ impl TierAssignment {
 }
 
 pub(crate) fn validate_family(spec: &FamilySpec) -> Result<(), EngError> {
+    validate_core_dims(spec)?;
+    validate_attention_layout(spec)?;
+    validate_linear_attention(spec)
+}
+
+fn validate_core_dims(spec: &FamilySpec) -> Result<(), EngError> {
     let invalid_feed_forward = match spec.feed_forward {
         Some(dense) => {
             dense.intermediate == 0
@@ -168,7 +174,6 @@ pub(crate) fn validate_family(spec: &FamilySpec) -> Result<(), EngError> {
             spec.name
         )));
     }
-    let declared = spec.layers_attention.len();
     if spec.leading_dense > spec.layers {
         return Err(EngError::Checkpoint(format!(
             "family {} declares {} leading dense layers over {} layers",
@@ -184,6 +189,11 @@ pub(crate) fn validate_family(spec: &FamilySpec) -> Result<(), EngError> {
             spec.name, spec.leading_dense, spec.leading_dense_inter
         )));
     }
+    Ok(())
+}
+
+fn validate_attention_layout(spec: &FamilySpec) -> Result<(), EngError> {
+    let declared = spec.layers_attention.len();
     if declared != spec.layers as usize {
         return Err(EngError::Checkpoint(format!(
             "family {} declares {} layers but {} attention kinds",
@@ -230,6 +240,10 @@ pub(crate) fn validate_family(spec: &FamilySpec) -> Result<(), EngError> {
         }
         spec.shared_kv_source(layer)?;
     }
+    Ok(())
+}
+
+fn validate_linear_attention(spec: &FamilySpec) -> Result<(), EngError> {
     let needs_linear = spec.layers_attention.contains(&AttentionKind::DeltaNet);
     match spec.linear {
         None if needs_linear => Err(EngError::Checkpoint(format!(
