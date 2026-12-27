@@ -2469,6 +2469,45 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         })
     }
 
+    fn fits_after_evicting(
+        &self,
+        planned: &[u64],
+        same_tenant_ids: &std::collections::HashSet<u64>,
+        budget: &SnapshotBudget<'_, S>,
+    ) -> bool {
+        let survivors = self
+            .roots
+            .iter()
+            .chain(&self.lru)
+            .filter(|stored| !planned.contains(&stored.id) && !same_tenant_ids.contains(&stored.id))
+            .map(|stored| &stored.saved.state);
+        budget.remaining_after(survivors).is_some()
+    }
+
+    fn collect_checkpoint_victims<F>(
+        &self,
+        planned: &mut Vec<u64>,
+        same_tenant_ids: &std::collections::HashSet<u64>,
+        budget: &SnapshotBudget<'_, S>,
+        eligible: F,
+    ) -> bool
+    where
+        F: Fn(&Stored<S, P>) -> bool,
+    {
+        for stored in &self.lru {
+            if planned.contains(&stored.id) || same_tenant_ids.contains(&stored.id) {
+                continue;
+            }
+            if matches!(stored.kind, SaveKind::Block | SaveKind::Periodic) && eligible(stored) {
+                planned.push(stored.id);
+                if self.fits_after_evicting(planned, same_tenant_ids, budget) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Choose space for a budgeted tip without evicting a warm conversation on a byte refusal.
     /// Plans removals atomically before mutating `self.lru`:
     /// 1. When a slot is required, retires the restored Tip ancestor or an unprotected LRU victim.
@@ -2486,9 +2525,11 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         // the normal path replacement will free its slot before the snapshot.
         let active_tenant = self.active_tenant;
         let same_tenant_ids = self.index.exact_ids_all(active_tenant, key);
-        let same_tenant_key = |stored: &Stored<S, P>| same_tenant_ids.contains(&stored.id);
-        let needs_slot =
-            self.lru.len() >= self.limits.entries && !self.lru.iter().any(same_tenant_key);
+        let needs_slot = self.lru.len() >= self.limits.entries
+            && !self
+                .lru
+                .iter()
+                .any(|stored| same_tenant_ids.contains(&stored.id));
         let primary_victim = if needs_slot {
             // The ancestor is spent first even without protect_recent_longer: spending the
             // superseded tip is the only choice that can never evict a warm conversation to
@@ -2503,65 +2544,38 @@ impl<S, P: PartialEq> PrefixStore<S, P> {
         };
 
         let mut planned: Vec<u64> = Vec::new();
-        let fits_with = |planned: &[u64]| -> bool {
-            let survivors = self
-                .roots
-                .iter()
-                .chain(&self.lru)
-                .filter(|stored| !planned.contains(&stored.id) && !same_tenant_key(stored))
-                .map(|stored| &stored.saved.state);
-            budget.remaining_after(survivors).is_some()
-        };
-
         if needs_slot && let Some(id) = primary_victim {
             planned.push(id);
         }
-        if !fits_with(&planned) {
-            if let Some(id) = primary_victim
-                && !planned.contains(&id)
-            {
-                planned.push(id);
-            }
-            // Same-lineage shorter Block/Periodic checkpoints superseded by this Tip go first.
-            if !fits_with(&planned) {
-                let lineage_ids = if key.is_empty() {
-                    std::collections::HashSet::new()
-                } else {
-                    self.index
-                        .prefix_ids_in_tenant(false, active_tenant, key, key.len() - 1)
-                };
-                for stored in &self.lru {
-                    if planned.contains(&stored.id) || same_tenant_key(stored) {
-                        continue;
-                    }
-                    if matches!(stored.kind, SaveKind::Block | SaveKind::Periodic)
-                        && lineage_ids.contains(&stored.id)
-                    {
-                        planned.push(stored.id);
-                        if fits_with(&planned) {
-                            break;
-                        }
-                    }
-                }
-            }
-            // Any remaining unprotected Block/Periodic checkpoints go oldest first.
-            if !fits_with(&planned) {
-                for stored in &self.lru {
-                    if planned.contains(&stored.id) || same_tenant_key(stored) {
-                        continue;
-                    }
-                    if matches!(stored.kind, SaveKind::Block | SaveKind::Periodic)
-                        && !self.protects_longer(stored, key.len())
-                    {
-                        planned.push(stored.id);
-                        if fits_with(&planned) {
-                            break;
-                        }
-                    }
-                }
-            }
+        let mut fits = self.fits_after_evicting(&planned, &same_tenant_ids, budget);
+        if !fits
+            && let Some(id) = primary_victim
+            && !planned.contains(&id)
+        {
+            planned.push(id);
+            fits = self.fits_after_evicting(&planned, &same_tenant_ids, budget);
         }
-        if !fits_with(&planned) {
+        // Same-lineage shorter Block/Periodic checkpoints superseded by this Tip go first.
+        if !fits {
+            let lineage_ids = if key.is_empty() {
+                std::collections::HashSet::new()
+            } else {
+                self.index
+                    .prefix_ids_in_tenant(false, active_tenant, key, key.len() - 1)
+            };
+            fits =
+                self.collect_checkpoint_victims(&mut planned, &same_tenant_ids, budget, |stored| {
+                    lineage_ids.contains(&stored.id)
+                });
+        }
+        // Any remaining unprotected Block/Periodic checkpoints go oldest first.
+        if !fits {
+            fits =
+                self.collect_checkpoint_victims(&mut planned, &same_tenant_ids, budget, |stored| {
+                    !self.protects_longer(stored, key.len())
+                });
+        }
+        if !fits {
             return TipReserve::Refused;
         }
         if planned.is_empty() {
