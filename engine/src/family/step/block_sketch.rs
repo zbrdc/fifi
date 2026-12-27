@@ -357,6 +357,93 @@ pub(crate) fn append_block_minmax_cpu(
     }
 }
 
+struct SketchScoreCtx<'a> {
+    basis: &'a [f32],
+    bounds: &'a [u16],
+    group: usize,
+    head_dim: usize,
+    rank: usize,
+    blocks: usize,
+    past_blocks: usize,
+    scale: f32,
+}
+
+impl SketchScoreCtx<'_> {
+    fn project_query_group(
+        &self,
+        q_base: &[f32],
+        s: usize,
+        kvh: usize,
+        qz: &mut [f32],
+    ) -> Result<(), EngError> {
+        for lane in 0..self.group {
+            let q_row = &q_base[(kvh * self.group + lane) * self.head_dim..][..self.head_dim];
+            for r in 0..self.rank {
+                let b_row = &self.basis[(kvh * self.rank + r) * self.head_dim..][..self.head_dim];
+                let mut acc = 0.0f32;
+                for d in 0..self.head_dim {
+                    acc = b_row[d].mul_add(q_row[d], acc);
+                }
+                if !acc.is_finite() {
+                    return Err(rule(format!(
+                        "non-finite projected query at s={s} kvh={kvh} lane={lane} r={r}"
+                    )));
+                }
+                qz[lane * self.rank + r] = acc;
+            }
+        }
+        Ok(())
+    }
+
+    fn accumulate_lane_softmax_mass(
+        &self,
+        s: usize,
+        kvh: usize,
+        lane: usize,
+        lane_qz: &[f32],
+        logits: &mut [f32],
+        sample_scores: &mut [f32],
+    ) -> Result<(), EngError> {
+        let mut m = f32::NEG_INFINITY;
+        for (b, logit) in logits.iter_mut().enumerate() {
+            let lo_base = ((kvh * self.blocks + b) * 2) * self.rank;
+            let hi_base = lo_base + self.rank;
+            let mut dot = 0.0f32;
+            for (r, &qz_r) in lane_qz.iter().enumerate().take(self.rank) {
+                let lo_v = f16_to_f32(self.bounds[lo_base + r]);
+                let hi_v = f16_to_f32(self.bounds[hi_base + r]);
+                if !lo_v.is_finite() || !hi_v.is_finite() {
+                    return Err(rule(format!(
+                        "non-finite block bound at kvh={kvh} block={b} r={r}"
+                    )));
+                }
+                dot += (qz_r * lo_v).max(qz_r * hi_v);
+            }
+            let l = dot * self.scale;
+            if !l.is_finite() {
+                return Err(rule(format!(
+                    "non-finite block logit at s={s} kvh={kvh} lane={lane} block={b}"
+                )));
+            }
+            *logit = l;
+            if l > m {
+                m = l;
+            }
+        }
+        let sum: f32 = logits.iter().map(|&l| (l - m).exp()).sum();
+        if !sum.is_finite() || sum <= 0.0 {
+            return Err(rule(format!(
+                "invalid softmax normalizer {sum} at s={s} kvh={kvh} lane={lane}"
+            )));
+        }
+        let inv_s = 1.0 / sum;
+        for b in 0..self.past_blocks {
+            sample_scores[b] = (logits[b] - m).exp().mul_add(inv_s, sample_scores[b]);
+        }
+        Ok(())
+    }
+}
+
 /// Host reference for `sparse_block_sketch_score`: computes exact Quest upper-bound softmax mass
 /// over `0..past_blocks` per query sample and takes element-wise `max` across samples.
 #[allow(clippy::too_many_arguments)]
@@ -384,70 +471,37 @@ pub(crate) fn score_blocks_minmax_cpu(
     if n_samples == 0 || past_blocks == 0 || past_blocks > blocks || stride < q_row_len {
         return Err(rule("invalid host block-score dimensions".into()));
     }
+    let ctx = SketchScoreCtx {
+        basis,
+        bounds,
+        group,
+        head_dim,
+        rank,
+        blocks,
+        past_blocks,
+        scale,
+    };
     let mut out = vec![0.0f32; n_kv_head * blocks];
     let mut qz = vec![0.0f32; group * rank];
     let mut logits = vec![0.0f32; past_blocks];
+    let mut sample_scores = vec![0.0f32; past_blocks];
     for s in 0..n_samples {
         let q_base = &q[s * stride..s * stride + q_row_len];
         for kvh in 0..n_kv_head {
-            for lane in 0..group {
-                let q_row = &q_base[(kvh * group + lane) * head_dim..][..head_dim];
-                for r in 0..rank {
-                    let b_row = &basis[(kvh * rank + r) * head_dim..][..head_dim];
-                    let mut acc = 0.0f32;
-                    for d in 0..head_dim {
-                        acc = b_row[d].mul_add(q_row[d], acc);
-                    }
-                    if !acc.is_finite() {
-                        return Err(rule(format!(
-                            "non-finite projected query at s={s} kvh={kvh} lane={lane} r={r}"
-                        )));
-                    }
-                    qz[lane * rank + r] = acc;
-                }
-            }
-            let mut sample_scores = vec![0.0f32; past_blocks];
+            ctx.project_query_group(q_base, s, kvh, &mut qz)?;
+            sample_scores.fill(0.0);
             for lane in 0..group {
                 let lane_qz = &qz[lane * rank..(lane + 1) * rank];
-                let mut m = f32::NEG_INFINITY;
-                for (b, logit) in logits.iter_mut().enumerate() {
-                    let lo_base = ((kvh * blocks + b) * 2) * rank;
-                    let hi_base = lo_base + rank;
-                    let mut dot = 0.0f32;
-                    for r in 0..rank {
-                        let lo_v = f16_to_f32(bounds[lo_base + r]);
-                        let hi_v = f16_to_f32(bounds[hi_base + r]);
-                        if !lo_v.is_finite() || !hi_v.is_finite() {
-                            return Err(rule(format!(
-                                "non-finite block bound at kvh={kvh} block={b} r={r}"
-                            )));
-                        }
-                        dot += (lane_qz[r] * lo_v).max(lane_qz[r] * hi_v);
-                    }
-                    let l = dot * scale;
-                    if !l.is_finite() {
-                        return Err(rule(format!(
-                            "non-finite block logit at s={s} kvh={kvh} lane={lane} block={b}"
-                        )));
-                    }
-                    *logit = l;
-                    if l > m {
-                        m = l;
-                    }
-                }
-                let sum: f32 = logits.iter().map(|&l| (l - m).exp()).sum();
-                if !sum.is_finite() || sum <= 0.0 {
-                    return Err(rule(format!(
-                        "invalid softmax normalizer {sum} at s={s} kvh={kvh} lane={lane}"
-                    )));
-                }
-                let inv_s = 1.0 / sum;
-                for b in 0..past_blocks {
-                    sample_scores[b] = (logits[b] - m).exp().mul_add(inv_s, sample_scores[b]);
-                }
+                ctx.accumulate_lane_softmax_mass(
+                    s,
+                    kvh,
+                    lane,
+                    lane_qz,
+                    &mut logits,
+                    &mut sample_scores,
+                )?;
             }
-            for b in 0..past_blocks {
-                let v = sample_scores[b];
+            for (b, &v) in sample_scores.iter().enumerate() {
                 if !v.is_finite() || v < 0.0 {
                     return Err(rule(format!(
                         "invalid block score {v} at s={s} kvh={kvh} block={b}"
