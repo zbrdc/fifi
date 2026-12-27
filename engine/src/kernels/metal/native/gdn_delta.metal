@@ -11,7 +11,8 @@
 //       S[i, j]   = S_decayed[i, j] + k[i] * delta[j]
 //       o[j]      = sum_i S[i, j] * q[i]
 //   - Gated RMSNorm output:
-//       out[t][h][j] = (o[j] * rsqrt(mean(o^2) + eps) * norm_w[j]) * silu(z[t][h][j]).
+//       out[t][h][j] = (o[j] * rsqrt(mean(o^2) + eps) * norm_w[j]) * gate(z[t][h][j]),
+//     where gate(z) is silu(z) by default and sigmoid(z) when kFlagSigmoidGate is set.
 //
 // One threadgroup of 128 threads serves one value head (thread j owns value column j).
 
@@ -27,7 +28,7 @@ struct GdnDeltaParams {
   uint z_off;
   uint beta_off;
   uint alpha_off;
-  uint flags; // bit 0: grouped key heads
+  uint flags; // bit 0: grouped key heads, bit 1: sigmoid output gate (default silu)
   float eps;
   uint _pad0;
   uint _pad1;
@@ -35,6 +36,7 @@ struct GdnDeltaParams {
 
 constant constexpr uint kDim = 128u;
 constant constexpr uint kFlagGrouped = 1u << 0u;
+constant constexpr uint kFlagSigmoidGate = 1u << 1u;
 
 static inline float reduce_sum_128(float val, uint tid, threadgroup float *partials) {
   const uint simd_lane = tid & 31u;
@@ -51,6 +53,11 @@ static inline float reduce_sum_128(float val, uint tid, threadgroup float *parti
 
 static inline float softplus_f32(float x) {
   return (x > 20.0f) ? x : precise::log(1.0f + precise::exp(x));
+}
+
+static inline float output_gate_f32(float z, uint flags) {
+  const float num = ((flags & kFlagSigmoidGate) != 0u) ? 1.0f : z;
+  return precise::divide(num, 1.0f + precise::exp(-z));
 }
 
 kernel void gdn_delta(device const float *conv [[buffer(0)]],
@@ -115,8 +122,8 @@ kernel void gdn_delta(device const float *conv [[buffer(0)]],
     const float o_ss = reduce_sum_128(o_j * o_j, j, partials);
     const float inv_rms = precise::rsqrt(precise::divide(o_ss, float(kDim)) + p.eps);
     const float z_j = proj[proj_row + size_t(p.z_off) + size_t(h) * kDim + j];
-    const float silu_z = precise::divide(z_j, 1.0f + precise::exp(-z_j));
-    out[(size_t(t) * size_t(p.n_v_heads) + size_t(h)) * kDim + j] = (o_j * inv_rms * nw_j) * silu_z;
+    const float gate_z = output_gate_f32(z_j, p.flags);
+    out[(size_t(t) * size_t(p.n_v_heads) + size_t(h)) * kDim + j] = (o_j * inv_rms * nw_j) * gate_z;
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
@@ -258,6 +265,6 @@ kernel void gdn_norm_gate(device const float *proj [[buffer(0)]],
   const float inv_rms = precise::rsqrt(precise::divide(o_ss, float(kDim)) + p.eps);
   const size_t proj_row = size_t(t) * size_t(p.ld);
   const float z_j = proj[proj_row + size_t(p.z_off) + size_t(h) * kDim + size_t(j)];
-  const float silu_z = precise::divide(z_j, 1.0f + precise::exp(-z_j));
-  out[o_idx] = (o_j * inv_rms * norm_w[j]) * silu_z;
+  const float gate_z = output_gate_f32(z_j, p.flags);
+  out[o_idx] = (o_j * inv_rms * norm_w[j]) * gate_z;
 }

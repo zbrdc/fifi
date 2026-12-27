@@ -3,7 +3,7 @@
 //! Matches CUDA's `resident/gdn_delta.rs` state layout (`f32 [n_v_heads][128 key i][128 value j]`,
 //! `j` fastest) and math: L2-normalized q (`* 1/sqrt(128)`) and k, `decay = exp(softplus(alpha +
 //! dt_bias) * a)`, `beta = sigmoid(beta_logit)`, in-place state decay + delta correction +
-//! rank-one update + query readout + gated RMSNorm (`* silu(z)`).
+//! rank-one update + query readout + gated RMSNorm (`* silu(z)` or `* sigmoid(z)`).
 
 use crate::EngError;
 
@@ -34,6 +34,22 @@ const MAX_V_HEADS: usize = 128;
 const MAX_CONV_LD: usize = 1 << 20;
 const MAX_LD: usize = 1 << 22;
 const FLAG_GROUPED: u32 = 1 << 0;
+const FLAG_SIGMOID_GATE: u32 = 1 << 1;
+
+/// Output gate activation applied after per-head RMS normalization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "wired by Metal::gdn_delta_heads AddEpsSigmoid in #166/#259"
+    )
+)]
+pub(crate) enum GdnDeltaGate {
+    #[default]
+    Silu,
+    Sigmoid,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GdnDeltaShape {
@@ -117,18 +133,57 @@ struct DeltaPlan {
 
 impl MetalContext {
     pub(crate) fn gdn_delta(&self, call: GdnDeltaCall<'_>) -> Result<(), EngError> {
+        self.gdn_delta_with_gate(call, GdnDeltaGate::Silu)
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "wired by Metal::gdn_delta_heads AddEpsSigmoid in #166/#259"
+        )
+    )]
+    pub(crate) fn gdn_delta_with_gate(
+        &self,
+        call: GdnDeltaCall<'_>,
+        gate: GdnDeltaGate,
+    ) -> Result<(), EngError> {
         let mut frame = self.frame();
-        frame.gdn_delta(call)?;
+        frame.gdn_delta_with_gate(call, gate)?;
         frame.drain().map(|_| ())
     }
 }
 
 impl Frame {
     pub(crate) fn gdn_delta(&mut self, call: GdnDeltaCall<'_>) -> Result<(), EngError> {
+        self.gdn_delta_with_gate(call, GdnDeltaGate::Silu)
+    }
+
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "wired by Metal::gdn_delta_heads AddEpsSigmoid in #166/#259"
+        )
+    )]
+    pub(crate) fn gdn_delta_with_gate(
+        &mut self,
+        call: GdnDeltaCall<'_>,
+        gate: GdnDeltaGate,
+    ) -> Result<(), EngError> {
+        self.encode_gdn_delta(call, gate, gdn_tiled_enabled())
+    }
+
+    fn encode_gdn_delta(
+        &mut self,
+        call: GdnDeltaCall<'_>,
+        gate: GdnDeltaGate,
+        tiled: bool,
+    ) -> Result<(), EngError> {
         let shared = self.shared();
-        let plan = plan_gdn_delta(shared, &call)?;
+        let plan = plan_gdn_delta(shared, &call, gate)?;
         let param_bytes = plan.params.bytes();
-        if gdn_tiled_enabled() {
+        if tiled {
             let k_tiled = shared.kernel(KERNEL_TILED, SOURCE)?;
             let k_norm = shared.kernel(KERNEL_NORM_GATE, SOURCE)?;
             // 4 TGs per value head x 256 threads/TG (32 value lanes x 8 key stripes).
@@ -166,7 +221,11 @@ impl Frame {
     }
 }
 
-fn plan_gdn_delta(shared: &Shared, call: &GdnDeltaCall<'_>) -> Result<DeltaPlan, EngError> {
+fn plan_gdn_delta(
+    shared: &Shared,
+    call: &GdnDeltaCall<'_>,
+    gate: GdnDeltaGate,
+) -> Result<DeltaPlan, EngError> {
     let s = call.shape;
     if !(1..=MAX_M).contains(&s.m)
         || !(1..=MAX_K_HEADS).contains(&s.n_k_heads)
@@ -278,7 +337,8 @@ fn plan_gdn_delta(shared: &Shared, call: &GdnDeltaCall<'_>) -> Result<DeltaPlan,
             z_off: s.z_off as u32,
             beta_off: s.beta_off as u32,
             alpha_off: s.alpha_off as u32,
-            flags: u32::from(s.grouped_key_heads) * FLAG_GROUPED,
+            flags: (u32::from(s.grouped_key_heads) * FLAG_GROUPED)
+                | (u32::from(gate == GdnDeltaGate::Sigmoid) * FLAG_SIGMOID_GATE),
             eps: call.eps,
             pad0: 0,
             pad1: 0,

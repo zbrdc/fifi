@@ -71,6 +71,14 @@ pub(crate) use resident::fp_quant_matvec::{
     FpQuantMoeRoutedCall, FpQuantMoeSlot, FpQuantMoeTokenSlot,
 };
 pub(crate) use resident::gdn_conv::{GdnConvCall, GdnConvShape};
+#[cfg_attr(
+    not(test),
+    allow(
+        unused_imports,
+        reason = "wired by Metal::gdn_delta_heads AddEpsSigmoid in #166/#259"
+    )
+)]
+pub(crate) use resident::gdn_delta::GdnDeltaGate;
 pub(crate) use resident::gdn_delta::{
     GDN_EPS, GDN_HEAD_DIM, GdnDeltaCall, GdnDeltaShape, GdnDeltaWeights,
 };
