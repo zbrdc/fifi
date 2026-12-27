@@ -73,6 +73,10 @@ pub(crate) struct GgufWeights {
     has_backing: AtomicBool,
     /// Optional admitted read-only shared host-weight backing over the open shard files.
     host_backing: Mutex<Option<Arc<SharedHostWeightBacking>>>,
+    /// Runtime-discovered rotational block device capability (Linux sysfs `queue/rotational == 1`).
+    is_rotational: bool,
+    /// Explicit `FIFI_LOAD_READ_THREADS` override state recorded at open.
+    explicit_read_threads: bool,
 }
 
 /// A logical tensor over one stored tensor: the whole of it, or a contiguous range of its rows. A
@@ -162,6 +166,8 @@ impl GgufWeights {
                 first.check_header_sha256(expected)?;
             }
             check_tensors(&first, limits, check_types)?;
+            let is_rotational = file_is_rotational(&first_file);
+            let explicit_read_threads = Self::env_read_threads_override().is_some();
             return Ok(Self {
                 files: vec![first_file],
                 paths: vec![path.to_path_buf()],
@@ -172,6 +178,8 @@ impl GgufWeights {
                 dense: Default::default(),
                 has_backing: AtomicBool::new(false),
                 host_backing: Mutex::new(None),
+                is_rotational,
+                explicit_read_threads,
             });
         };
         let name = shard_name_of(path).ok_or_else(|| {
@@ -252,6 +260,8 @@ impl GgufWeights {
             header.check_header_sha256(expected)?;
         }
         check_tensors(&header, limits, check_types)?;
+        let is_rotational = files.iter().any(file_is_rotational);
+        let explicit_read_threads = Self::env_read_threads_override().is_some();
         Ok(Self {
             files,
             paths,
@@ -262,6 +272,8 @@ impl GgufWeights {
             dense: Default::default(),
             has_backing: AtomicBool::new(false),
             host_backing: Mutex::new(None),
+            is_rotational,
+            explicit_read_threads,
         })
     }
 
@@ -674,11 +686,16 @@ impl GgufWeights {
     pub(crate) const DEFAULT_READ_THREADS: usize = 4;
 
     /// Upper bound on worker threads for [`Self::read_range_parallel`].
-    #[cfg_attr(
-        not(any(test, feature = "native-cuda")),
-        expect(dead_code, reason = "used by the CUDA loader and unit tests")
-    )]
     pub(crate) const MAX_READ_THREADS: usize = 8;
+
+    /// Parses `FIFI_LOAD_READ_THREADS` (`1..=MAX_READ_THREADS`), returning `None` for unset or invalid values.
+    /// Single authoritative production reader for `FIFI_LOAD_READ_THREADS`.
+    pub(crate) fn env_read_threads_override() -> Option<usize> {
+        std::env::var("FIFI_LOAD_READ_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|n| n.clamp(1, Self::MAX_READ_THREADS))
+    }
 
     /// Minimum chunk size before [`Self::read_range_parallel`] spawns scoped worker threads.
     #[cfg_attr(
@@ -726,9 +743,16 @@ impl GgufWeights {
         threads: usize,
         min_bytes: usize,
     ) -> Result<(), EngError> {
-        let workers = threads.min(Self::MAX_READ_THREADS);
-        let below_min = buf.len() < min_bytes
-            && (!self.has_backing.load(Ordering::Acquire) || buf.len() < PARALLEL_COPY_MIN_BYTES);
+        let has_backing = self.has_backing.load(Ordering::Acquire);
+        let workers = effective_parallel_workers(
+            threads,
+            Self::MAX_READ_THREADS,
+            self.is_rotational,
+            has_backing,
+            self.explicit_read_threads,
+        );
+        let below_min =
+            buf.len() < min_bytes && (!has_backing || buf.len() < PARALLEL_COPY_MIN_BYTES);
         if workers <= 1 || below_min {
             return self.read_range(name, offset, buf);
         }
@@ -1016,6 +1040,51 @@ fn current_len(file: &File) -> Result<u64, EngError> {
     file.metadata()
         .map(|meta| meta.len())
         .map_err(|e| checkpoint(format!("cannot read file metadata: {e}")))
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn linux_dev_major_minor(dev: u64) -> (u64, u64) {
+    let major = ((dev & 0x0000_0000_000f_ff00) >> 8) | ((dev & 0xffff_f000_0000_0000) >> 32);
+    let minor = (dev & 0x0000_0000_0000_00ff) | ((dev & 0x0000_0fff_fff0_0000) >> 12);
+    (major, minor)
+}
+
+#[cfg(target_os = "linux")]
+fn file_is_rotational(file: &File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    let (maj, min) = linux_dev_major_minor(meta.dev());
+    for rel in ["queue/rotational", "../queue/rotational"] {
+        let path = format!("/sys/dev/block/{maj}:{min}/{rel}");
+        if let Ok(text) = std::fs::read_to_string(path) {
+            return text.trim() == "1";
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn file_is_rotational(_file: &File) -> bool {
+    false
+}
+
+#[cfg_attr(
+    not(any(test, feature = "native-cuda")),
+    expect(dead_code, reason = "used by the CUDA loader and unit tests")
+)]
+fn effective_parallel_workers(
+    requested: usize,
+    max_workers: usize,
+    is_rotational: bool,
+    has_backing: bool,
+    explicit_override: bool,
+) -> usize {
+    if is_rotational && !has_backing && !explicit_override {
+        return 1;
+    }
+    requested.min(max_workers)
 }
 
 fn checkpoint(message: String) -> EngError {
@@ -2168,5 +2237,25 @@ mod tests {
             Err(EngError::BadRequest(_))
         ));
         assert!(sentinel.iter().all(|&b| b == 0xa5));
+    }
+
+    #[test]
+    fn rotational_storage_clamps_default_read_workers_without_blocking_override_or_backing() {
+        assert_eq!(linux_dev_major_minor(0x0801), (8, 1));
+        assert_eq!(linux_dev_major_minor((259u64 << 8) | 2), (259, 2));
+        // Exercise high-bit masks (major >= 4096, minor >= 256).
+        let dev_high = (1u64 << 44) | 1u64; // major = 4096, minor = 1
+        assert_eq!(linux_dev_major_minor(dev_high), (4096, 1));
+        let dev_big_minor = (259u64 << 8) | 0xffu64 | (0x0fffu64 << 20); // major = 259, minor = 1_048_575
+        assert_eq!(linux_dev_major_minor(dev_big_minor), (259, 1_048_575));
+        // Rotational disk without host backing or explicit override falls back to 1 worker.
+        assert_eq!(effective_parallel_workers(4, 8, true, false, false), 1);
+        // Explicit FIFI_LOAD_READ_THREADS override is respected even on rotational storage.
+        assert_eq!(effective_parallel_workers(4, 8, true, false, true), 4);
+        // Memory-backed shared host weights keep parallel copies even if the source file is rotational.
+        assert_eq!(effective_parallel_workers(4, 8, true, true, false), 4);
+        // Non-rotational storage (NVMe/SSD/non-Linux) keeps requested workers clamped to max.
+        assert_eq!(effective_parallel_workers(4, 8, false, false, false), 4);
+        assert_eq!(effective_parallel_workers(16, 8, false, false, false), 8);
     }
 }

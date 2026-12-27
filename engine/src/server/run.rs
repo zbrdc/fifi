@@ -197,14 +197,16 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
     let bound = listener
         .local_addr()
         .map_err(|error| StartupError(format!("cannot read the listen address: {error}")))?;
+    // Install signal handlers only after engine loading completes so SIGTERM/SIGINT
+    // terminates a slow or stalled startup immediately instead of buffering until serve().
+    let (engines, entries, residency) = start_residency_or_engines(&runtime, &config)?;
+    let state = build_app_state(&config, &key, bound, entries, residency)?;
+    attach_nvml_telemetry(&state)?;
     // The handlers exist before the banner, so a signal after the banner always drains the server.
     let shutdown = {
         let _inside_runtime = runtime.enter();
         shutdown_signal()
     };
-    let (engines, entries, residency) = start_residency_or_engines(&runtime, &config)?;
-    let state = build_app_state(&config, &key, bound, entries, residency)?;
-    attach_nvml_telemetry(&state)?;
     // Boot lines for the warm-turn and seeded-retry flips share polarity with request paths.
     log_env_flip(
         "warm turns",

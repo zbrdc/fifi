@@ -532,11 +532,7 @@ pub(crate) struct CudaProjector {
 /// Parallel `pread` worker count for large weight chunks (`FIFI_LOAD_READ_THREADS`, clamped
 /// `1..=8`, default `4`). `1` forces single-threaded `read_range`.
 pub(crate) fn load_read_threads() -> usize {
-    std::env::var("FIFI_LOAD_READ_THREADS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .map(|n| n.clamp(1, GgufWeights::MAX_READ_THREADS))
-        .unwrap_or(GgufWeights::DEFAULT_READ_THREADS)
+    GgufWeights::env_read_threads_override().unwrap_or(GgufWeights::DEFAULT_READ_THREADS)
 }
 
 /// What the weight load path reads from its owner: the context that
