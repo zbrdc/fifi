@@ -16,8 +16,8 @@ use crate::family::step::layout::QsaIndexerSpec;
 use crate::family::step::recipe::{Layer, Mixer, Model, Walk};
 use crate::family::step::rows::{FEW_ROWS, Out as StepOut, Rows as StepRows, StepIo};
 use crate::family::step::scratch::{
-    Core, LoopStepGatedDims, LoopStepIndexerDims as IndexerScratch, LoopStepNgramDims,
-    LoopStepScratch, LoopStepScratchSpec, open_loop_step_scratch,
+    Core, LoopStepDsaDims, LoopStepGatedDims, LoopStepIndexerDims as IndexerScratch,
+    LoopStepNgramDims, LoopStepScratch, LoopStepScratchSpec, open_loop_step_scratch,
 };
 use crate::family::step::spec_host::{
     StepModelHost, TappedStep, VerifySpecState, can_run_verify_spec_host,
@@ -130,6 +130,7 @@ pub(super) fn open_rows_and_moe(
     q8_kv: bool,
     piece_rows: usize,
     indexer: Option<IndexerScratch>,
+    dsa: Option<LoopStepDsaDims>,
     moe_dims: Option<moe::Dims>,
     mamba_dims: Option<crate::family::step::mamba::MambaDims>,
     ext: &super::StepExtensions,
@@ -165,6 +166,7 @@ pub(super) fn open_rows_and_moe(
         mixed_site: ext.mixed_site.is_some(),
         channel_delta: ext.channel_delta,
         indexer,
+        dsa,
         moe: moe_dims,
         gated,
         ngram,
@@ -970,6 +972,24 @@ impl Model for LoopStep<'_> {
         self.attn_slot_window.get(slot).copied().flatten()
     }
 
+    fn dsa(
+        &self,
+        _visit: usize,
+        names: &attend::dsa::Names,
+        slot: usize,
+        n: usize,
+        p0: usize,
+    ) -> Result<(), EngError> {
+        attend::dsa::run_step(
+            &self.io(self.exact(n)),
+            names,
+            self.dsa_dims,
+            &self.state,
+            &self.rows,
+            (slot, n, p0, self.cache_rows),
+        )
+    }
+
     /// The gate and up rows share one strided row for the swiglu.
     fn dense(&self, n: usize) -> Result<(ffn::Join, ffn::Scratch<'_>), EngError> {
         self.ffn_scratch(n, self.dense_ff)
@@ -1056,6 +1076,7 @@ impl StepModelHost for LoopStep<'static> {
     fn host_can_graph(&self, pos: usize) -> bool {
         self.gated_site.is_none()
             && self.ngram.is_none()
+            && self.dsa_dims.is_none()
             && !self.moe_heat_disables_graph()
             && super::step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), pos)
     }

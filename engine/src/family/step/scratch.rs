@@ -702,6 +702,32 @@ pub(crate) struct LoopStepIndexerDims {
     pub(crate) max_budget_blocks: usize,
 }
 
+/// Optional DSA sparse-attention scratch geometry for a shared `LoopStep` arena.
+#[cfg(feature = "native-cuda")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LoopStepDsaDims {
+    pub(crate) dsa_heads: usize,
+    pub(crate) dsa_head_dim: usize,
+    pub(crate) dsa_topk: usize,
+    pub(crate) max_ctx: usize,
+}
+
+#[cfg(feature = "native-cuda")]
+impl LoopStepDsaDims {
+    /// Builds DSA scratch dimensions for `cache_rows`, or `None` for non-DSA steps.
+    pub(crate) fn from_dsa(
+        dsa_dims: Option<super::attend::dsa::Dims>,
+        cache_rows: usize,
+    ) -> Option<Self> {
+        dsa_dims.map(|d| Self {
+            dsa_heads: d.dsa_heads,
+            dsa_head_dim: d.dsa_head_dim,
+            dsa_topk: d.dsa_topk,
+            max_ctx: cache_rows,
+        })
+    }
+}
+
 /// Optional channel-decay DeltaNet scratch geometry (`RuleNames::Channels`).
 #[cfg(feature = "native-cuda")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -748,6 +774,7 @@ pub(crate) struct LoopStepScratchSpec {
     pub(crate) mixed_site: bool,
     pub(crate) channel_delta: Option<ChannelDeltaScratchSpec>,
     pub(crate) indexer: Option<LoopStepIndexerDims>,
+    pub(crate) dsa: Option<LoopStepDsaDims>,
     pub(crate) moe: Option<super::moe::Dims>,
     pub(crate) gated: Option<LoopStepGatedDims>,
     pub(crate) ngram: Option<LoopStepNgramDims>,
@@ -802,6 +829,22 @@ pub(crate) struct LoopStepIndexerRows<B = DeviceBuffer> {
     pub(crate) chosen: B,
 }
 
+/// Optional DSA sparse-attention scratch buffers (`q`, `attended`, and `attended_q8` reuse
+/// `q_out`, `attn_out`, and `q8a` in the same mixer phase).
+#[cfg(feature = "native-cuda")]
+pub(crate) struct LoopStepDsaRows<B = DeviceBuffer> {
+    pub(crate) k: B,
+    pub(crate) v: B,
+    pub(crate) q_in_norm: B,
+    pub(crate) q_in_norm_q8: B,
+    pub(crate) q_idx: B,
+    pub(crate) w_idx: B,
+    pub(crate) k_raw: B,
+    pub(crate) k_idx: B,
+    pub(crate) scores: B,
+    pub(crate) selected: B,
+}
+
 /// Transient execution scratch buffers for a shared `LoopStep` CUDA runner.
 /// Covers base rows, optional mixed-site, channel-decay DeltaNet, QSA indexer, and MoE scratch.
 /// One lifetime-aliased `LoopArena` slab backs all buffers.
@@ -825,6 +868,7 @@ pub(crate) struct LoopStepScratch<B = DeviceBuffer> {
     pub(crate) mixed_site: Option<LoopStepMixedSiteRows<B>>,
     pub(crate) channel_delta: Option<LoopStepChannelDeltaRows<B>>,
     pub(crate) indexer: Option<LoopStepIndexerRows<B>>,
+    pub(crate) dsa: Option<LoopStepDsaRows<B>>,
     pub(crate) moe: Option<super::moe::Scratch<B>>,
     pub(crate) gated: Option<LoopStepGatedRows<B>>,
     pub(crate) ngram: Option<LoopStepNgramRows<B>>,
@@ -845,6 +889,46 @@ fn q8_act_or_gemm_bytes(width: usize, rows: usize) -> Result<usize, EngError> {
             width, rows,
         )?),
     )
+}
+
+#[cfg(feature = "native-cuda")]
+fn declare_dsa_rows<A: Alloc>(
+    a: &A,
+    dsa: Option<LoopStepDsaDims>,
+    rows: usize,
+    hidden: usize,
+    kv_width: usize,
+) -> Result<Option<LoopStepDsaRows<A::Buf>>, EngError> {
+    use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
+
+    let Some(d) = dsa else {
+        return Ok(None);
+    };
+    if d.dsa_heads == 0 || d.dsa_head_dim == 0 || d.dsa_topk == 0 || d.max_ctx == 0 {
+        return Err(EngError::BadRequest(
+            "loop_step scratch: dsa dims must all be non-zero".to_owned(),
+        ));
+    }
+    let idx_q_width = checked_scratch_elems("dsa idx_q_width", d.dsa_heads, d.dsa_head_dim)?;
+    let q_in_q8_bytes = q8_1_bytes(hidden, rows).ok_or_else(|| {
+        EngError::BadRequest("loop_step scratch dsa q_in_q8 overflows".to_owned())
+    })?;
+    Ok(Some(LoopStepDsaRows {
+        k: a.floats(checked_scratch_elems("dsa k", rows, kv_width)?)?,
+        v: a.floats(checked_scratch_elems("dsa v", rows, kv_width)?)?,
+        q_in_norm: a.floats(checked_scratch_elems("dsa q_in_norm", rows, hidden)?)?,
+        q_in_norm_q8: a.bytes(q_in_q8_bytes)?,
+        q_idx: a.floats(checked_scratch_elems("dsa q_idx", rows, idx_q_width)?)?,
+        w_idx: a.floats(checked_scratch_elems("dsa w_idx", rows, d.dsa_heads)?)?,
+        k_raw: a.floats(checked_scratch_elems("dsa k_raw", rows, d.dsa_head_dim)?)?,
+        k_idx: a.floats(checked_scratch_elems("dsa k_idx", rows, d.dsa_head_dim)?)?,
+        scores: a.floats(d.max_ctx)?,
+        selected: a.bytes(checked_scratch_elems(
+            "dsa selected",
+            d.dsa_topk,
+            size_of::<i32>(),
+        )?)?,
+    }))
 }
 
 /// Declares all shared `LoopStep` execution scratch buffers across four lifetime classes:
@@ -955,49 +1039,52 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
                 gated,
             ))
         })?;
-    let (attn_out, q_out, q8a, part, kv_q8, channel_delta, indexer) = a.in_phase(1, 1, |a| {
-        let kv_q8 = s
-            .q8_kv
-            .then(|| {
-                Ok::<_, EngError>((a.floats(rows * s.kv_width)?, a.floats(rows * s.kv_width)?))
-            })
-            .transpose()?;
-        let channel_delta = s
-            .channel_delta
-            .map(|d| {
-                Ok::<_, EngError>(LoopStepChannelDeltaRows {
-                    low: a.floats(rows * d.time_step_rank)?,
-                    decay_in: a.floats(rows * d.width)?,
-                    decay: a.floats(rows * d.width)?,
-                    gate_in: a.floats(rows * d.width)?,
-                    beta: a.floats(rows * d.heads)?,
-                    delta: a.floats(rows * d.heads)?,
-                    strengths: a.floats(rows * (d.width + d.heads))?,
+    let (attn_out, q_out, q8a, part, kv_q8, channel_delta, indexer, dsa) =
+        a.in_phase(1, 1, |a| {
+            let kv_q8 = s
+                .q8_kv
+                .then(|| {
+                    Ok::<_, EngError>((a.floats(rows * s.kv_width)?, a.floats(rows * s.kv_width)?))
                 })
-            })
-            .transpose()?;
-        let indexer = s
-            .indexer
-            .map(|d| {
-                let score_elems = (rows * d.cap_blocks).max(d.max_cap_blocks);
-                let chosen_elems = (rows * d.budget_blocks).max(d.max_budget_blocks);
-                Ok::<_, EngError>(LoopStepIndexerRows {
-                    queries: a.floats(rows * d.heads * d.dim)?,
-                    scores: a.floats(score_elems)?,
-                    chosen: a.bytes(chosen_elems * 4)?,
+                .transpose()?;
+            let channel_delta = s
+                .channel_delta
+                .map(|d| {
+                    Ok::<_, EngError>(LoopStepChannelDeltaRows {
+                        low: a.floats(rows * d.time_step_rank)?,
+                        decay_in: a.floats(rows * d.width)?,
+                        decay: a.floats(rows * d.width)?,
+                        gate_in: a.floats(rows * d.width)?,
+                        beta: a.floats(rows * d.heads)?,
+                        delta: a.floats(rows * d.heads)?,
+                        strengths: a.floats(rows * (d.width + d.heads))?,
+                    })
                 })
-            })
-            .transpose()?;
-        Ok((
-            a.floats(rows * s.q_width)?,
-            a.floats(rows * s.q_width)?,
-            a.bytes(q8_act_or_gemm_bytes(s.q_width, rows)?)?,
-            a.bytes(CPF_ATTN_PART_CAP)?,
-            kv_q8,
-            channel_delta,
-            indexer,
-        ))
-    })?;
+                .transpose()?;
+            let indexer = s
+                .indexer
+                .map(|d| {
+                    let score_elems = (rows * d.cap_blocks).max(d.max_cap_blocks);
+                    let chosen_elems = (rows * d.budget_blocks).max(d.max_budget_blocks);
+                    Ok::<_, EngError>(LoopStepIndexerRows {
+                        queries: a.floats(rows * d.heads * d.dim)?,
+                        scores: a.floats(score_elems)?,
+                        chosen: a.bytes(chosen_elems * 4)?,
+                    })
+                })
+                .transpose()?;
+            let dsa = declare_dsa_rows(a, s.dsa, rows, h, s.kv_width)?;
+            Ok((
+                a.floats(rows * s.q_width)?,
+                a.floats(rows * s.q_width)?,
+                a.bytes(q8_act_or_gemm_bytes(s.q_width, rows)?)?,
+                a.bytes(CPF_ATTN_PART_CAP)?,
+                kv_q8,
+                channel_delta,
+                indexer,
+                dsa,
+            ))
+        })?;
     let (gu, act, q8f, moe) = a.in_phase(2, 2, |a| {
         let moe = s
             .moe
@@ -1046,6 +1133,7 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
         mixed_site,
         channel_delta,
         indexer,
+        dsa,
         moe,
         gated,
         ngram,
@@ -1270,6 +1358,7 @@ mod tests {
                     mixed_site: false,
                     channel_delta: None,
                     indexer: None,
+                    dsa: None,
                     moe: Some(super::super::moe::Dims {
                         hidden: 2048,
                         inner: 768,
@@ -1307,6 +1396,7 @@ mod tests {
                         max_cap_blocks: 2048,
                         max_budget_blocks: 128,
                     }),
+                    dsa: None,
                     moe: Some(super::super::moe::Dims {
                         hidden: 2048,
                         inner: 512,
@@ -1345,6 +1435,7 @@ mod tests {
                     mixed_site: false,
                     channel_delta: None,
                     indexer: None,
+                    dsa: None,
                     moe: None,
                     gated: None,
                     ngram: None,
@@ -1409,6 +1500,7 @@ mod tests {
                 mixed_site: false,
                 channel_delta: None,
                 indexer: None,
+                dsa: None,
                 moe: None,
                 gated: None,
                 ngram: None,
@@ -1467,6 +1559,7 @@ mod tests {
                 max_cap_blocks: 256,
                 max_budget_blocks: 64,
             }),
+            dsa: None,
             moe: Some(super::super::moe::Dims {
                 hidden: 2048,
                 inner: 512,
@@ -1516,6 +1609,7 @@ mod tests {
             mixed_site: false,
             channel_delta: None,
             indexer: None,
+            dsa: None,
             moe: None,
             gated: None,
             ngram: None,
@@ -1533,12 +1627,27 @@ mod tests {
             }),
             ..mixed
         };
+        let with_dsa = LoopStepScratchSpec {
+            dsa: Some(LoopStepDsaDims {
+                dsa_heads: 4,
+                dsa_head_dim: 32,
+                dsa_topk: 16,
+                max_ctx: 128,
+            }),
+            ..base
+        };
         let b0 = plan_loop_step_scratch_bytes(&base).expect("base plan");
         let b1 = plan_loop_step_scratch_bytes(&mixed).expect("mixed plan");
         let b2 = plan_loop_step_scratch_bytes(&both).expect("mixed+channel plan");
+        let b_dsa = plan_loop_step_scratch_bytes(&with_dsa).expect("dsa plan");
         assert!(b1 > b0, "mixed 4-stream scratch must grow ({b1} <= {b0})");
         assert!(b2 > b1, "channel_delta scratch must grow ({b2} <= {b1})");
+        assert!(b_dsa > b0, "dsa scratch must grow ({b_dsa} <= {b0})");
         assert_eq!(b2, plan_loop_step_scratch_bytes(&both).expect("repeat"));
+        assert_eq!(
+            b_dsa,
+            plan_loop_step_scratch_bytes(&with_dsa).expect("repeat dsa")
+        );
     }
 
     #[test]
@@ -1559,6 +1668,7 @@ mod tests {
             mixed_site: false,
             channel_delta: None,
             indexer: None,
+            dsa: None,
             moe: None,
             gated: None,
             ngram: None,
@@ -1608,6 +1718,42 @@ mod tests {
                     time_step_rank: 8,
                     heads: 4,
                     width: 0,
+                }),
+                ..base
+            },
+            LoopStepScratchSpec {
+                dsa: Some(LoopStepDsaDims {
+                    dsa_heads: 0,
+                    dsa_head_dim: 32,
+                    dsa_topk: 4,
+                    max_ctx: 16,
+                }),
+                ..base
+            },
+            LoopStepScratchSpec {
+                dsa: Some(LoopStepDsaDims {
+                    dsa_heads: 4,
+                    dsa_head_dim: 0,
+                    dsa_topk: 4,
+                    max_ctx: 16,
+                }),
+                ..base
+            },
+            LoopStepScratchSpec {
+                dsa: Some(LoopStepDsaDims {
+                    dsa_heads: 4,
+                    dsa_head_dim: 32,
+                    dsa_topk: 0,
+                    max_ctx: 16,
+                }),
+                ..base
+            },
+            LoopStepScratchSpec {
+                dsa: Some(LoopStepDsaDims {
+                    dsa_heads: 4,
+                    dsa_head_dim: 32,
+                    dsa_topk: 4,
+                    max_ctx: 0,
                 }),
                 ..base
             },

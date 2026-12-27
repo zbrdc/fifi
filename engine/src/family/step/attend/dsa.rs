@@ -54,6 +54,7 @@ impl Names {
         ]
     }
 
+    /// Returns the seven dense projection tensor names of this DSA layer.
     pub(crate) fn dense_tensors(&self) -> [&str; 7] {
         [
             &self.q,
@@ -111,9 +112,12 @@ pub(crate) struct Dims {
 
 impl Dims {
     /// Builds the shared per-token F32 indexer descriptor for this DSA layer.
-    #[allow(
-        dead_code,
-        reason = "wired into LoopStep and MetalStepRunner DSA layout in Track 2 Slice 2.1B and Track 3 Slice 3.4B"
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        allow(
+            dead_code,
+            reason = "wired into Metal DSA step runner in Track 3 Slice 3.4B"
+        )
     )]
     pub(crate) fn indexer_spec(&self) -> Result<QsaIndexerSpec, EngError> {
         let idx_dim = u32::try_from(self.dsa_head_dim).map_err(|_| {
@@ -177,7 +181,7 @@ struct CheckedWeights<'a> {
         reason = "called by CUDA dsa::mix and Metal DSA step runner in Track 3 Slice 3.4B"
     )
 )]
-fn check_dims(
+pub(crate) fn check_dims(
     family: &str,
     dims: Dims,
     n: usize,
@@ -218,21 +222,12 @@ fn check_dims(
 }
 
 #[cfg(feature = "native-cuda")]
-fn load_checked_weights<'a>(
-    io: &StepIo<'a>,
-    names: &Names,
+fn check_dense_shapes(
+    family: &str,
+    w: &CheckedWeights<'_>,
     dims: Dims,
     (q_width, kv_width, idx_q_width): (usize, usize, usize),
-) -> Result<CheckedWeights<'a>, EngError> {
-    let w = CheckedWeights {
-        q: io.native(&names.q)?,
-        k: io.native(&names.k)?,
-        v: io.native(&names.v)?,
-        o: io.native(&names.out)?,
-        ik: io.native(&names.idx_k)?,
-        iq: io.native(&names.idx_q_b)?,
-        ip: io.native(&names.idx_proj)?,
-    };
+) -> Result<(), EngError> {
     if [
         (w.q, dims.hidden, q_width),
         (w.k, dims.hidden, kv_width),
@@ -246,11 +241,222 @@ fn load_checked_weights<'a>(
     .any(|&(t, k, rows)| t.k() != k || t.n_rows() != rows)
     {
         return Err(EngError::BadRequest(format!(
-            "{}: DSA weight shapes do not match geometry",
-            io.family
+            "{family}: DSA weight shapes do not match geometry"
         )));
     }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+fn load_checked_weights<'a>(
+    io: &StepIo<'a>,
+    names: &Names,
+    dims: Dims,
+    widths: (usize, usize, usize),
+) -> Result<CheckedWeights<'a>, EngError> {
+    let w = CheckedWeights {
+        q: io.native(&names.q)?,
+        k: io.native(&names.k)?,
+        v: io.native(&names.v)?,
+        o: io.native(&names.out)?,
+        ik: io.native(&names.idx_k)?,
+        iq: io.native(&names.idx_q_b)?,
+        ip: io.native(&names.idx_proj)?,
+    };
+    check_dense_shapes(io.family, &w, dims, widths)?;
     Ok(w)
+}
+
+/// Validates DSA geometry, all seven dense projection shapes, and all four raw LayerNorm byte
+/// lengths against `map` during model open.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn validate_layer(
+    map: &Map<'_, super::super::rows::Cuda>,
+    names: &Names,
+    dims: Dims,
+) -> Result<(), EngError> {
+    let widths = check_dims(map.family, dims, 1, 0)?;
+    let w = CheckedWeights {
+        q: map.native(&names.q)?,
+        k: map.native(&names.k)?,
+        v: map.native(&names.v)?,
+        o: map.native(&names.out)?,
+        ik: map.native(&names.idx_k)?,
+        iq: map.native(&names.idx_q_b)?,
+        ip: map.native(&names.idx_proj)?,
+    };
+    check_dense_shapes(map.family, &w, dims, widths)?;
+    let h_one_bytes = checked_f32_bytes("dsa hidden row", 1, dims.hidden)?;
+    let ik_one_bytes = checked_f32_bytes("dsa idx_k row", 1, dims.dsa_head_dim)?;
+    for (name, need) in [
+        (&names.idx_q_norm_w, h_one_bytes),
+        (&names.idx_q_norm_b, h_one_bytes),
+        (&names.idx_k_norm_w, ik_one_bytes),
+        (&names.idx_k_norm_b, ik_one_bytes),
+    ] {
+        let raw = map.raw(name)?;
+        if raw.bytes() != need {
+            return Err(EngError::BadRequest(format!(
+                "{}: norm tensor {name} has {} bytes, expected {need}",
+                map.family,
+                raw.bytes()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates DSA step geometry, F32 KV contract (including per-slot overrides), indexer
+/// descriptor, dormant exclusion, context limit, and every `Scoring::Dsa` layer's tensor shapes.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::type_complexity)]
+pub(crate) fn validate_step(
+    shape_dims: [usize; 4],
+    layers: &[super::super::recipe::Layer],
+    map: &Map<'_, super::super::rows::Cuda>,
+    kv: (
+        Option<crate::family::kv_format::KvPlanePair>,
+        Option<&[crate::family::kv_format::KvPlanePair]>,
+        crate::family::kv_format::KvTransformMeta,
+        Option<QsaIndexerSpec>,
+    ),
+    dsa_dims: Option<Dims>,
+    cache_rows: usize,
+    has_dormant: bool,
+) -> Result<(), EngError> {
+    use super::super::recipe::{Mixer, Scoring};
+    use crate::family::kv_format::{KvFormat, KvPlanePair, KvTransformMeta};
+
+    let family = map.family;
+    let [hidden, heads_q, heads_kv, head_dim] = shape_dims;
+    let (kv_pair, visit_kv_pairs, kv_transform, indexer) = kv;
+    let has_dsa_layer = layers.iter().any(|l| {
+        matches!(
+            l.mixer,
+            Mixer::Attend {
+                scoring: Scoring::Dsa(_),
+                ..
+            }
+        )
+    });
+    if has_dsa_layer && dsa_dims.is_none() {
+        return Err(EngError::BadRequest(format!(
+            "{family}: Scoring::Dsa layer requires StepExtensions::dsa_dims"
+        )));
+    }
+    let Some(d) = dsa_dims else {
+        return Ok(());
+    };
+    if d.hidden != hidden || d.heads != heads_q || d.kv_heads != heads_kv || d.head_dim != head_dim
+    {
+        return Err(EngError::BadRequest(format!(
+            "{family}: DSA dims ({}, {}, {}, {}) do not match shape ({hidden}, {heads_q}, {heads_kv}, {head_dim})",
+            d.hidden, d.heads, d.kv_heads, d.head_dim,
+        )));
+    }
+    let expected_kv = KvPlanePair::uniform(KvFormat::F32, KvTransformMeta::NONE);
+    let visit_pairs_ok = visit_kv_pairs.is_none_or(|pairs| {
+        layers.iter().all(|l| match &l.mixer {
+            Mixer::Attend {
+                scoring: Scoring::Dsa(_),
+                slot,
+            } => pairs.get(*slot).copied() == Some(expected_kv),
+            _ => true,
+        })
+    });
+    if kv_pair != Some(expected_kv) || !kv_transform.is_none() || !visit_pairs_ok {
+        return Err(EngError::BadRequest(format!(
+            "{family}: DSA attention requires F32 KV planes without KV transform"
+        )));
+    }
+    if indexer != Some(d.indexer_spec()?) {
+        return Err(EngError::BadRequest(format!(
+            "{family}: DSA StepPlanSpec indexer does not match Dims::indexer_spec()"
+        )));
+    }
+    if has_dormant {
+        return Err(EngError::BadRequest(format!(
+            "{family}: DSA attention does not support dormant KV recall"
+        )));
+    }
+    // `cache_rows == 1` is permitted for VRAM probes; runtime `dsa::mix` enforces `dsa_topk <= max_ctx`.
+    if cache_rows > 1_048_576 || (cache_rows != 1 && cache_rows < d.dsa_topk) {
+        return Err(EngError::BadRequest(format!(
+            "{family}: DSA cache_rows {cache_rows} outside supported range (dsa_topk={})",
+            d.dsa_topk
+        )));
+    }
+    for layer in layers {
+        if let Mixer::Attend {
+            scoring: Scoring::Dsa(names),
+            ..
+        } = &layer.mixer
+        {
+            validate_layer(map, names, d)?;
+        }
+    }
+    Ok(())
+}
+
+/// Binds shared `LoopStep` state and `LoopArena` Phase `(1, 1)` scratch rows and runs [`mix`].
+#[cfg(feature = "native-cuda")]
+pub(crate) fn run_step(
+    io: &StepIo<'_>,
+    names: &Names,
+    dsa_dims: Option<Dims>,
+    state: &super::super::state::State,
+    rows: &super::super::scratch::LoopStepScratch,
+    (slot, n, p0, cache_rows): (usize, usize, usize, usize),
+) -> Result<(), EngError> {
+    let mut dims = dsa_dims.ok_or_else(|| {
+        EngError::BadRequest(format!(
+            "{}: Scoring::Dsa layer requires StepExtensions::dsa_dims",
+            io.family
+        ))
+    })?;
+    let dsa_rows = rows.dsa.as_ref().ok_or_else(|| {
+        EngError::BadRequest(format!("{}: LoopStep has no DSA scratch rows", io.family))
+    })?;
+    dims.max_ctx = cache_rows;
+    let keys = state.key_buffer(slot)?;
+    let values = state.value_buffer(slot)?.ok_or_else(|| {
+        EngError::BadRequest(format!(
+            "{}: DSA attention slot {slot} has no value plane",
+            io.family
+        ))
+    })?;
+    let idx_keys = state.indexer_key_plane(slot)?;
+    let cache = Cache {
+        keys,
+        values,
+        idx_keys,
+    };
+    let sc = Scratch {
+        q: &rows.q_out,
+        k: &dsa_rows.k,
+        v: &dsa_rows.v,
+        q_in_norm: &dsa_rows.q_in_norm,
+        q_in_norm_q8: &dsa_rows.q_in_norm_q8,
+        q_idx: &dsa_rows.q_idx,
+        w_idx: &dsa_rows.w_idx,
+        k_raw: &dsa_rows.k_raw,
+        k_idx: &dsa_rows.k_idx,
+        attended: &rows.attn_out,
+        attended_q8: &rows.q8a,
+        scores: &dsa_rows.scores,
+        selected: &dsa_rows.selected,
+    };
+    mix(
+        io,
+        names,
+        dims,
+        rows.core.normed_rows(),
+        cache,
+        &sc,
+        n,
+        p0,
+        &rows.core.mix_out,
+    )
 }
 
 /// Runs DSA sparse attention for `n` rows starting at cache position `p0` and writes `out`.
@@ -517,7 +723,7 @@ mod tests {
             Ok(AttentionSpec::uniform(
                 KvFormat::F32,
                 KvRowShape {
-                    heads_kv: 2,
+                    heads_kv: 8,
                     head_dim: 128,
                 },
                 None,
@@ -583,8 +789,33 @@ mod tests {
                 0,
             ),
             (Dims { hidden: 0, ..base }, 1, 0),
+            (
+                Dims {
+                    dsa_topk: 512,
+                    max_ctx: 256,
+                    ..base
+                },
+                1,
+                0,
+            ),
         ] {
             assert!(check_dims("test", bad.0, bad.1, bad.2).is_err());
         }
+        assert!(
+            Dims {
+                dsa_head_dim: 0,
+                ..base
+            }
+            .indexer_spec()
+            .is_err()
+        );
+        assert!(
+            Dims {
+                dsa_head_dim: usize::MAX,
+                ..base
+            }
+            .indexer_spec()
+            .is_err()
+        );
     }
 }

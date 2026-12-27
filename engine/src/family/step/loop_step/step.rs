@@ -74,6 +74,8 @@ use crate::family::step::trunk_recipe::{Blocks, Model, Visit, layers};
 use crate::family::yarn_policy::YarnPolicy;
 
 #[cfg(all(test, feature = "native-cuda"))]
+mod dsa_step_tests;
+#[cfg(all(test, feature = "native-cuda"))]
 mod gated_ngram_tests;
 mod prefill;
 mod sessions;
@@ -160,6 +162,7 @@ pub(crate) struct LoopStep<'a> {
     mamba_dims: Option<mamba::MambaDims>,
     mamba_scan: Option<DeviceBuffer>,
     mamba_ssd: Option<DeviceBuffer>,
+    dsa_dims: Option<attend::dsa::Dims>,
     /// Optional sigmoid routing rule for `Forward::RoutedUngated` 2-matrix ReLU² MoE layers.
     ungated_moe_rule: Option<moe::SigmoidRule>,
     spec: StepPlanSpec,
@@ -280,6 +283,7 @@ pub(crate) struct StepExtensions {
     pub(crate) ngram: Option<crate::family::step::input_rows::LoopStepNgramSpec>,
     pub(crate) ffn_join: crate::family::step::ffn::Join,
     pub(crate) channel_delta: Option<crate::family::step::scratch::ChannelDeltaScratchSpec>,
+    pub(crate) dsa_dims: Option<attend::dsa::Dims>,
     pub(crate) derived_weights: Option<CudaWeights>,
 }
 
@@ -293,6 +297,7 @@ impl Default for StepExtensions {
             ngram: None,
             ffn_join: crate::family::step::ffn::Join::Swiglu,
             channel_delta: None,
+            dsa_dims: None,
             derived_weights: None,
         }
     }
@@ -347,6 +352,9 @@ impl StepExtensions {
             return Err(EngError::BadRequest(format!(
                 "{family}: channel_delta dims must all be non-zero"
             )));
+        }
+        if let Some(d) = self.dsa_dims {
+            attend::dsa::check_dims(family, d, 1, 0)?;
         }
         Ok(())
     }
@@ -1675,6 +1683,20 @@ impl<'a> LoopStep<'a> {
             dormant_cfg.is_some(),
         )?;
         spec = spec.with_kv_pair(kv_pair).with_kv_transform(kv_transform);
+        attend::dsa::validate_step(
+            [shape.hidden, shape.heads_q, shape.heads_kv, shape.head_dim],
+            &layers,
+            &map,
+            (
+                spec.kv_pair,
+                spec.visit_kv_pairs.as_deref(),
+                spec.kv_transform,
+                spec.indexer,
+            ),
+            extensions.dsa_dims,
+            cache_rows,
+            dormant_cfg.is_some(),
+        )?;
         let stream = ctx.stream()?;
         let params = ctx.upload(&[0u8; STEP_PARAMS_BYTES])?;
         let (d, a, ff) = (delta_dims, attn_dims, shape.feed_forward);
@@ -1810,6 +1832,10 @@ impl<'a> LoopStep<'a> {
                 cache_rows,
                 trained_ceiling_cells.max(ceiling_cells).max(cache_rows),
             ),
+            crate::family::step::scratch::LoopStepDsaDims::from_dsa(
+                extensions.dsa_dims,
+                cache_rows,
+            ),
             moe_dims,
             mamba_dims,
             &extensions,
@@ -1896,6 +1922,7 @@ impl<'a> LoopStep<'a> {
             mamba_dims,
             mamba_scan,
             mamba_ssd,
+            dsa_dims: extensions.dsa_dims,
             ungated_moe_rule,
             spec,
             cache_rows,
@@ -2137,6 +2164,7 @@ impl<'a> LoopStep<'a> {
             && !drv_seal
             && self.gated_site.is_none()
             && self.ngram.is_none()
+            && self.dsa_dims.is_none()
             && step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), pos);
         let (heat_disables, store_disables) = self.graph_disablers();
         let use_graph = can_capture && !(heat_disables || store_disables);
@@ -2315,6 +2343,12 @@ impl<'a> LoopStep<'a> {
     /// device tap staging, and batched verify logits/argmax scratch up to `max_drafts + 1` rows.
     pub(crate) fn enable_verify_spec(&mut self, max_drafts: usize) -> Result<(), EngError> {
         self.reject_gated_or_ngram("speculative verify")?;
+        if self.dsa_dims.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{}: speculative verify is unsupported on DSA steps",
+                self.family
+            )));
+        }
         let s = &self.shape;
         let v = VerifySpecState::allocate(&self.ctx, &self.state, max_drafts, s.hidden, s.vocab)?;
         self.verify_spec = Some(v);
