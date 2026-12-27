@@ -3853,36 +3853,69 @@ pub(super) fn run_window_body(
     Ok(())
 }
 
+/// Metadata for every [`Stage`] variant: `(stage, trace_name, phase_name, default_tag)`.
+/// `NormA` and `QuantA` override their class prefix to `attn:` on [`AttentionKind::Full`].
+const STAGE_META: [(Stage, &str, &str, &str); 26] = [
+    (Stage::NormA, "NormA", "norma", "gdn:norma"),
+    (Stage::QuantA, "QuantA", "quanta", "gdn:quanta"),
+    (Stage::DeltaProj, "DeltaProj", "deltaproj", "gdn:deltaproj"),
+    (Stage::Conv, "Conv", "conv", "gdn:conv"),
+    (Stage::Scan, "Scan", "scan", "gdn:scan"),
+    (Stage::QuantDOut, "QuantDOut", "quantdout", "gdn:quantdout"),
+    (Stage::SsmOut, "SsmOut", "ssmout", "gdn:ssmout"),
+    (Stage::AttnProj, "AttnProj", "attnproj", "attn:attnproj"),
+    (Stage::Prep, "Prep", "prep", "attn:prep"),
+    (Stage::Flash, "Flash", "flash", "attn:flash"),
+    (Stage::QuantAOut, "QuantAOut", "quantaout", "attn:quantaout"),
+    (Stage::AttnOut, "AttnOut", "attnout", "attn:attnout"),
+    (Stage::NormF, "NormF", "normf", "moe:normf"),
+    (Stage::Route, "Route", "route", "moe:route"),
+    (Stage::Moe, "Moe", "moe", "moe:moe"),
+    (Stage::MoeStart, "MoeStart", "moestart", "moe:moestart"),
+    (Stage::MoeShared, "MoeShared", "moeshared", "moe:moeshared"),
+    (Stage::MoeStage, "MoeStage", "moestage", "moe:moestage"),
+    (
+        Stage::MoeScatter,
+        "MoeScatter",
+        "moescatter",
+        "moe:moescatter",
+    ),
+    (Stage::MoeBankUp, "MoeBankUp", "moebankup", "moe:moebankup"),
+    (Stage::MoeColdUp, "MoeColdUp", "moecoldup", "moe:moecoldup"),
+    (Stage::MoeSwiglu, "MoeSwiglu", "moeswiglu", "moe:moeswiglu"),
+    (Stage::MoeGather, "MoeGather", "moegather", "moe:moegather"),
+    (
+        Stage::MoeBankDown,
+        "MoeBankDown",
+        "moebankdown",
+        "moe:moebankdown",
+    ),
+    (
+        Stage::MoeColdDown,
+        "MoeColdDown",
+        "moecolddown",
+        "moe:moecolddown",
+    ),
+    (
+        Stage::MoeCombine,
+        "MoeCombine",
+        "moecombine",
+        "moe:moecombine",
+    ),
+];
+
+fn stage_meta(stage: Stage) -> (Stage, &'static str, &'static str, &'static str) {
+    for &entry in &STAGE_META {
+        if entry.0 == stage {
+            return entry;
+        }
+    }
+    unreachable!("every Stage variant is in STAGE_META")
+}
+
 /// The name of a stage for the trace profile (a static label per variant).
 fn stage_name(stage: Stage) -> &'static str {
-    match stage {
-        Stage::NormA => "NormA",
-        Stage::QuantA => "QuantA",
-        Stage::DeltaProj => "DeltaProj",
-        Stage::Conv => "Conv",
-        Stage::Scan => "Scan",
-        Stage::QuantDOut => "QuantDOut",
-        Stage::SsmOut => "SsmOut",
-        Stage::AttnProj => "AttnProj",
-        Stage::Prep => "Prep",
-        Stage::Flash => "Flash",
-        Stage::QuantAOut => "QuantAOut",
-        Stage::AttnOut => "AttnOut",
-        Stage::NormF => "NormF",
-        Stage::Route => "Route",
-        Stage::Moe => "Moe",
-        Stage::MoeStart => "MoeStart",
-        Stage::MoeShared => "MoeShared",
-        Stage::MoeStage => "MoeStage",
-        Stage::MoeScatter => "MoeScatter",
-        Stage::MoeBankUp => "MoeBankUp",
-        Stage::MoeColdUp => "MoeColdUp",
-        Stage::MoeSwiglu => "MoeSwiglu",
-        Stage::MoeGather => "MoeGather",
-        Stage::MoeBankDown => "MoeBankDown",
-        Stage::MoeColdDown => "MoeColdDown",
-        Stage::MoeCombine => "MoeCombine",
-    }
+    stage_meta(stage).1
 }
 
 /// Phase attribution of one chunk body: [`run_chunk_body`] with a timing event after
@@ -3935,34 +3968,7 @@ pub(super) mod phase_timing {
     }
 
     pub(super) fn stage_name(stage: Stage) -> &'static str {
-        match stage {
-            Stage::NormA => "norma",
-            Stage::QuantA => "quanta",
-            Stage::DeltaProj => "deltaproj",
-            Stage::Conv => "conv",
-            Stage::Scan => "scan",
-            Stage::QuantDOut => "quantdout",
-            Stage::SsmOut => "ssmout",
-            Stage::AttnProj => "attnproj",
-            Stage::Prep => "prep",
-            Stage::Flash => "flash",
-            Stage::QuantAOut => "quantaout",
-            Stage::AttnOut => "attnout",
-            Stage::NormF => "normf",
-            Stage::Route => "route",
-            Stage::Moe => "moe",
-            Stage::MoeStart => "moestart",
-            Stage::MoeShared => "moeshared",
-            Stage::MoeStage => "moestage",
-            Stage::MoeScatter => "moescatter",
-            Stage::MoeBankUp => "moebankup",
-            Stage::MoeColdUp => "moecoldup",
-            Stage::MoeSwiglu => "moeswiglu",
-            Stage::MoeGather => "moegather",
-            Stage::MoeBankDown => "moebankdown",
-            Stage::MoeColdDown => "moecolddown",
-            Stage::MoeCombine => "moecombine",
-        }
+        stage_meta(stage).2
     }
 
     /// [`run_chunk_layer`] with a mark after every stage.
@@ -4232,32 +4238,7 @@ pub(super) mod phase_timing {
             match (stage, kind) {
                 (Stage::NormA, AttentionKind::Full) => "attn:norma",
                 (Stage::QuantA, AttentionKind::Full) => "attn:quanta",
-                (Stage::NormA, _) => "gdn:norma",
-                (Stage::QuantA, _) => "gdn:quanta",
-                (Stage::AttnProj, _) => "attn:attnproj",
-                (Stage::Prep, _) => "attn:prep",
-                (Stage::Flash, _) => "attn:flash",
-                (Stage::QuantAOut, _) => "attn:quantaout",
-                (Stage::AttnOut, _) => "attn:attnout",
-                (Stage::DeltaProj, _) => "gdn:deltaproj",
-                (Stage::Conv, _) => "gdn:conv",
-                (Stage::Scan, _) => "gdn:scan",
-                (Stage::QuantDOut, _) => "gdn:quantdout",
-                (Stage::SsmOut, _) => "gdn:ssmout",
-                (Stage::NormF, _) => "moe:normf",
-                (Stage::Route, _) => "moe:route",
-                (Stage::Moe, _) => "moe:moe",
-                (Stage::MoeStart, _) => "moe:moestart",
-                (Stage::MoeShared, _) => "moe:moeshared",
-                (Stage::MoeStage, _) => "moe:moestage",
-                (Stage::MoeScatter, _) => "moe:moescatter",
-                (Stage::MoeBankUp, _) => "moe:moebankup",
-                (Stage::MoeColdUp, _) => "moe:moecoldup",
-                (Stage::MoeSwiglu, _) => "moe:moeswiglu",
-                (Stage::MoeGather, _) => "moe:moegather",
-                (Stage::MoeBankDown, _) => "moe:moebankdown",
-                (Stage::MoeColdDown, _) => "moe:moecolddown",
-                (Stage::MoeCombine, _) => "moe:moecombine",
+                _ => super::super::stage_meta(stage).3,
             }
         }
 
@@ -4474,43 +4455,88 @@ pub(super) mod phase_timing {
 
         #[test]
         fn every_recorded_tag_is_pinned_by_table() {
-            // The expected literal for every stage of both layer kinds: a wrong
-            // class prefix or stage spelling in the stage_tag match fails here.
-            // (NormA and QuantA are the only kind-dependent arms; the trailing
-            // norm/route/moe stages are moe on both kinds.)
-            let full = [
-                (Stage::NormA, "attn:norma"),
-                (Stage::QuantA, "attn:quanta"),
-                (Stage::AttnProj, "attn:attnproj"),
-                (Stage::Prep, "attn:prep"),
-                (Stage::Flash, "attn:flash"),
-                (Stage::QuantAOut, "attn:quantaout"),
-                (Stage::AttnOut, "attn:attnout"),
-                (Stage::NormF, "moe:normf"),
-                (Stage::Route, "moe:route"),
-                (Stage::Moe, "moe:moe"),
+            // The expected literals for every stage of both layer kinds: a wrong
+            // name, class prefix, or stage spelling in STAGE_META or stage_tag
+            // fails here. (NormA and QuantA are the only kind-dependent arms;
+            // the trailing norm/route/moe stages are moe on both kinds.)
+            let expected = [
+                (Stage::NormA, "NormA", "norma", "gdn:norma"),
+                (Stage::QuantA, "QuantA", "quanta", "gdn:quanta"),
+                (Stage::DeltaProj, "DeltaProj", "deltaproj", "gdn:deltaproj"),
+                (Stage::Conv, "Conv", "conv", "gdn:conv"),
+                (Stage::Scan, "Scan", "scan", "gdn:scan"),
+                (Stage::QuantDOut, "QuantDOut", "quantdout", "gdn:quantdout"),
+                (Stage::SsmOut, "SsmOut", "ssmout", "gdn:ssmout"),
+                (Stage::AttnProj, "AttnProj", "attnproj", "attn:attnproj"),
+                (Stage::Prep, "Prep", "prep", "attn:prep"),
+                (Stage::Flash, "Flash", "flash", "attn:flash"),
+                (Stage::QuantAOut, "QuantAOut", "quantaout", "attn:quantaout"),
+                (Stage::AttnOut, "AttnOut", "attnout", "attn:attnout"),
+                (Stage::NormF, "NormF", "normf", "moe:normf"),
+                (Stage::Route, "Route", "route", "moe:route"),
+                (Stage::Moe, "Moe", "moe", "moe:moe"),
+                (Stage::MoeStart, "MoeStart", "moestart", "moe:moestart"),
+                (Stage::MoeShared, "MoeShared", "moeshared", "moe:moeshared"),
+                (Stage::MoeStage, "MoeStage", "moestage", "moe:moestage"),
+                (
+                    Stage::MoeScatter,
+                    "MoeScatter",
+                    "moescatter",
+                    "moe:moescatter",
+                ),
+                (Stage::MoeBankUp, "MoeBankUp", "moebankup", "moe:moebankup"),
+                (Stage::MoeColdUp, "MoeColdUp", "moecoldup", "moe:moecoldup"),
+                (Stage::MoeSwiglu, "MoeSwiglu", "moeswiglu", "moe:moeswiglu"),
+                (Stage::MoeGather, "MoeGather", "moegather", "moe:moegather"),
+                (
+                    Stage::MoeBankDown,
+                    "MoeBankDown",
+                    "moebankdown",
+                    "moe:moebankdown",
+                ),
+                (
+                    Stage::MoeColdDown,
+                    "MoeColdDown",
+                    "moecolddown",
+                    "moe:moecolddown",
+                ),
+                (
+                    Stage::MoeCombine,
+                    "MoeCombine",
+                    "moecombine",
+                    "moe:moecombine",
+                ),
             ];
-            let delta = [
-                (Stage::NormA, "gdn:norma"),
-                (Stage::QuantA, "gdn:quanta"),
-                (Stage::DeltaProj, "gdn:deltaproj"),
-                (Stage::Conv, "gdn:conv"),
-                (Stage::Scan, "gdn:scan"),
-                (Stage::QuantDOut, "gdn:quantdout"),
-                (Stage::SsmOut, "gdn:ssmout"),
-                (Stage::NormF, "moe:normf"),
-                (Stage::Route, "moe:route"),
-                (Stage::Moe, "moe:moe"),
-            ];
-            let check = |kind: AttentionKind, expected: &[(Stage, &str)]| {
-                for &(stage, want) in expected {
-                    let tag = stage_tag(stage, kind);
-                    assert_eq!(tag, want, "{kind:?} {stage:?}");
-                    assert_eq!(tag_class(tag), stage_class(stage, kind), "{tag}");
+            let meta = super::super::STAGE_META;
+            assert_eq!(meta, expected);
+            for (idx, &(stage, ..)) in meta.iter().enumerate() {
+                for &(other, ..) in &meta[idx + 1..] {
+                    assert_ne!(stage, other, "duplicate Stage in STAGE_META: {stage:?}");
                 }
-            };
-            check(AttentionKind::Full, &full);
-            check(AttentionKind::DeltaNet, &delta);
+            }
+            for &(stage, camel, lower, default_tag) in &expected {
+                assert_eq!(super::super::stage_name(stage), camel, "{stage:?}");
+                assert_eq!(stage_name(stage), lower, "{stage:?}");
+                let delta_tag = stage_tag(stage, AttentionKind::DeltaNet);
+                assert_eq!(delta_tag, default_tag, "DeltaNet {stage:?}");
+                assert_eq!(
+                    tag_class(delta_tag),
+                    stage_class(stage, AttentionKind::DeltaNet),
+                    "{delta_tag}"
+                );
+                let full_want = match stage {
+                    Stage::NormA => "attn:norma",
+                    Stage::QuantA => "attn:quanta",
+                    _ => default_tag,
+                };
+                let full_tag = stage_tag(stage, AttentionKind::Full);
+                assert_eq!(full_tag, full_want, "Full {stage:?}");
+                assert_eq!(
+                    tag_class(full_tag),
+                    stage_class(stage, AttentionKind::Full),
+                    "{full_tag}"
+                );
+            }
         }
 
         #[test]
