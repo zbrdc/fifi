@@ -195,14 +195,6 @@ impl KvAppend<'_> {
         self.cursor.allocation.storage
     }
 
-    #[allow(
-        dead_code,
-        reason = "Portable builds never query the V plane; the mixed profile is CUDA-only"
-    )]
-    pub(crate) fn v_storage(&self) -> KvStorage {
-        self.cursor.allocation.v_storage
-    }
-
     pub(crate) fn cache_rows(&self) -> usize {
         self.cursor.allocation.cache_rows
     }
