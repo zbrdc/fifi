@@ -1006,39 +1006,46 @@ const fn block_kind_tag(kind: LogicalBlockKind) -> u8 {
     }
 }
 
-const fn ggml_type_tag(ty: GgufType) -> u8 {
-    match ty {
-        GgufType::F32 => 0,
-        GgufType::F16 => 1,
-        GgufType::Bf16 => 2,
-        GgufType::F64 => 3,
-        GgufType::I8 => 4,
-        GgufType::I16 => 5,
-        GgufType::I32 => 6,
-        GgufType::I64 => 7,
-        GgufType::Q40 => 8,
-        GgufType::Q41 => 9,
-        GgufType::Q50 => 10,
-        GgufType::Q51 => 11,
-        GgufType::Q80 => 12,
-        GgufType::Mxfp4 => 13,
-        GgufType::Nvfp4 => 14,
-        GgufType::Q20 => 15,
-        GgufType::Q2K => 16,
-        GgufType::Q3K => 17,
-        GgufType::Q4K => 18,
-        GgufType::Q5K => 19,
-        GgufType::Q6K => 20,
-        GgufType::Iq2Xxs => 21,
-        GgufType::Iq2Xs => 22,
-        GgufType::Iq2S => 23,
-        GgufType::Iq3Xxs => 24,
-        GgufType::Iq3S => 25,
-        GgufType::Iq1S => 26,
-        GgufType::Iq1M => 27,
-        GgufType::Iq4Nl => 28,
-        GgufType::Iq4Xs => 29,
-    }
+/// Single source of truth mapping every [`GgufType`] variant to its SHA-256 identity tag byte.
+const GGML_TYPE_TAGS: [(GgufType, u8); 30] = [
+    (GgufType::F32, 0),
+    (GgufType::F16, 1),
+    (GgufType::Bf16, 2),
+    (GgufType::F64, 3),
+    (GgufType::I8, 4),
+    (GgufType::I16, 5),
+    (GgufType::I32, 6),
+    (GgufType::I64, 7),
+    (GgufType::Q40, 8),
+    (GgufType::Q41, 9),
+    (GgufType::Q50, 10),
+    (GgufType::Q51, 11),
+    (GgufType::Q80, 12),
+    (GgufType::Mxfp4, 13),
+    (GgufType::Nvfp4, 14),
+    (GgufType::Q20, 15),
+    (GgufType::Q2K, 16),
+    (GgufType::Q3K, 17),
+    (GgufType::Q4K, 18),
+    (GgufType::Q5K, 19),
+    (GgufType::Q6K, 20),
+    (GgufType::Iq2Xxs, 21),
+    (GgufType::Iq2Xs, 22),
+    (GgufType::Iq2S, 23),
+    (GgufType::Iq3Xxs, 24),
+    (GgufType::Iq3S, 25),
+    (GgufType::Iq1S, 26),
+    (GgufType::Iq1M, 27),
+    (GgufType::Iq4Nl, 28),
+    (GgufType::Iq4Xs, 29),
+];
+
+fn ggml_type_tag(ty: GgufType) -> u8 {
+    GGML_TYPE_TAGS
+        .iter()
+        .copied()
+        .find_map(|(entry, tag)| (entry == ty).then_some(tag))
+        .expect("every GgufType variant is listed in GGML_TYPE_TAGS")
 }
 
 #[cfg(test)]
