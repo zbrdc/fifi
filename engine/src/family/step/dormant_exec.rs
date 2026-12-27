@@ -85,6 +85,8 @@ use crate::sched::paged_pool::NULL_BLOCK;
 use crate::weights::GgufHeader;
 
 const BLOCK_TOKENS_DEFAULT: usize = 128;
+const BLOCK_TOKENS_MIN: usize = 16;
+const BLOCK_TOKENS_MAX: usize = 256;
 const SINK_BLOCKS_DEFAULT: usize = 2;
 const RECENT_BLOCKS_DEFAULT: usize = 17;
 const HOT_BLOCKS_DEFAULT: usize = 128;
@@ -124,6 +126,32 @@ fn parse_usize_env(name: &str, default: usize) -> Result<usize, EngError> {
         Ok(v) => v
             .parse::<usize>()
             .map_err(|e| bad_request(format!("invalid {name}={v:?}: {e}"))),
+    }
+}
+
+fn parse_block_tokens_value(raw: Option<&str>) -> Result<usize, EngError> {
+    let Some(v) = raw else {
+        return Ok(BLOCK_TOKENS_DEFAULT);
+    };
+    let parsed = v
+        .parse::<usize>()
+        .map_err(|e| bad_request(format!("invalid FIFI_KV_DORMANT_BLOCK_TOKENS={v:?}: {e}")))?;
+    if parsed == 0 {
+        return Ok(BLOCK_TOKENS_DEFAULT);
+    }
+    if !parsed.is_power_of_two() || !(BLOCK_TOKENS_MIN..=BLOCK_TOKENS_MAX).contains(&parsed) {
+        return Err(bad_request(format!(
+            "FIFI_KV_DORMANT_BLOCK_TOKENS ({parsed}) must be 0 or a power of two in {BLOCK_TOKENS_MIN}..={BLOCK_TOKENS_MAX}"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn parse_block_tokens_env() -> Result<usize, EngError> {
+    match std::env::var("FIFI_KV_DORMANT_BLOCK_TOKENS") {
+        Err(std::env::VarError::NotPresent) => parse_block_tokens_value(None),
+        Err(e) => Err(bad_request(format!("FIFI_KV_DORMANT_BLOCK_TOKENS: {e}"))),
+        Ok(v) => parse_block_tokens_value(Some(&v)),
     }
 }
 
@@ -222,7 +250,7 @@ impl DormantExecConfig {
                 "FIFI_KV_DORMANT_HOT_BLOCKS ({high_watermark_blocks}) must be >= 6"
             )));
         }
-        let bt = BLOCK_TOKENS_DEFAULT;
+        let bt = parse_block_tokens_env()?;
         let max_prot = (high_watermark_blocks * 3 / 4).saturating_sub(2).max(2);
         let sink_blocks = SINK_BLOCKS_DEFAULT.min(max_prot / 2).max(1);
         let recent_blocks = RECENT_BLOCKS_DEFAULT.min(max_prot - sink_blocks).max(1);
@@ -6207,7 +6235,7 @@ impl StepDormantExecutor {
                 }
             };
 
-            // Expand all 128 cells of the top `expand_hot_blocks` highest-relevance hot blocks so
+            // Expand all cells of the top `expand_hot_blocks` highest-relevance hot blocks so
             // full semantic/induction blocks in VRAM are attended with exact Q8 KV.
             let mut hot_cands: Vec<(usize, f32)> = cs
                 .phys_to_logical
@@ -15733,5 +15761,56 @@ mod tests {
             ),
             (clamped_trained, clamped_requested, clamped_floor)
         );
+    }
+
+    #[test]
+    fn parse_block_tokens_value_accepts_default_and_bounded_pow2() {
+        assert_eq!(parse_block_tokens_value(None).unwrap(), 128);
+        assert_eq!(parse_block_tokens_value(Some("0")).unwrap(), 128);
+        for valid in ["16", "32", "64", "128", "256"] {
+            assert_eq!(
+                parse_block_tokens_value(Some(valid)).unwrap(),
+                valid.parse::<usize>().unwrap()
+            );
+        }
+        for invalid in ["8", "96", "512", "bad", "-1", ""] {
+            assert!(
+                matches!(
+                    parse_block_tokens_value(Some(invalid)),
+                    Err(EngError::BadRequest(_))
+                ),
+                "expected BadRequest for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dormant_exec_config_validates_block_sketch_sub_tokens_against_block_tokens() {
+        let base = |block_tokens: usize, sub_tokens: usize| DormantExecConfig {
+            mode: DormantMode::Sparse,
+            block_tokens,
+            sink_blocks: 2,
+            recent_blocks: 4,
+            low_watermark_blocks: 8,
+            high_watermark_blocks: 12,
+            top_k: 128,
+            adaptive_every: 8,
+            min_top_k: 128,
+            max_top_k: 512,
+            target_mass: 0.97,
+            sink: 16,
+            recent: 16,
+            sparse_prefill: true,
+            block_sketch: true,
+            block_sketch_sub_tokens: sub_tokens,
+            prefill_cold_blocks: 8,
+            ..DormantExecConfig::for_test()
+        };
+        assert!(matches!(
+            base(16, 32).validate(),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(base(64, 32).validate().is_ok());
+        assert!(base(64, 0).validate().is_ok());
     }
 }

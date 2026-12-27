@@ -40,8 +40,8 @@ pub(crate) mod structural_key;
 )]
 pub(crate) use block_repr::{
     BLOCK_TABLE_ENTRY_BYTES, DEFAULT_PLANE_ALIGN, KvAddressingLayout, KvAxisOrder, KvBlockKind,
-    KvBlockReprDesc, KvBlockSubplane, KvCapacityBounds, KvPlaneLayout, KvPlaneRole,
-    KvReprDigestVersion, KvReprProvenance, KvSidecarPlacement, KvSinkSidecarLayout,
+    KvBlockReprDesc, KvBlockSubplane, KvCapacityBounds, KvPageAlignedBlockPlan, KvPlaneLayout,
+    KvPlaneRole, KvReprDigestVersion, KvReprProvenance, KvSidecarPlacement, KvSinkSidecarLayout,
     KvStorageFootprintReport, parse_versioned_repr_digest,
 };
 #[allow(
@@ -2025,5 +2025,154 @@ mod tests {
         let exp_ok = exp_q4.resolve(&cands, 100, Some(700_000), true).unwrap();
         assert_eq!(exp_ok.effective, q4_pair);
         assert_eq!(exp_ok.qualification, KvQualificationScope::Experimental);
+    }
+
+    #[test]
+    fn page_aligned_block_token_selection_and_digests() {
+        let single_f16 = KvRowShape {
+            heads_kv: 1,
+            head_dim: 128,
+        };
+        let p_f16 = KvBlockReprDesc::select_page_aligned_single_block_tokens(
+            KvFormat::F16,
+            single_f16,
+            1,
+            4096,
+            16,
+            128,
+        )
+        .unwrap();
+        assert_eq!(p_f16.block_tokens, 16);
+        assert_eq!(p_f16.payload_bytes, 4096);
+        assert_eq!(p_f16.disk_extent_bytes, 4096);
+        assert_eq!(p_f16.storage_pages, 1);
+        assert_eq!(p_f16.padding_bytes, 0);
+        assert!(p_f16.is_page_exact());
+
+        let single_fp8 = KvRowShape {
+            heads_kv: 1,
+            head_dim: 256,
+        };
+        let p_fp8 = KvBlockReprDesc::select_page_aligned_single_block_tokens(
+            KvFormat::Fp8E4m3 {
+                group: 256,
+                scale_bytes: 0,
+            },
+            single_fp8,
+            1,
+            4096,
+            16,
+            128,
+        )
+        .unwrap();
+        assert_eq!(p_fp8.block_tokens, 16);
+        assert_eq!(p_fp8.payload_bytes, 4096);
+        assert_eq!(p_fp8.storage_pages, 1);
+        assert!(p_fp8.is_page_exact());
+
+        let q36_row = KvRowShape {
+            heads_kv: 2,
+            head_dim: 256,
+        };
+        let p_q8 = KvBlockReprDesc::select_page_aligned_dual_block_tokens(
+            KvPlanePair::INT8_G32,
+            q36_row,
+            1,
+            4096,
+            16,
+            128,
+        )
+        .unwrap();
+        assert_eq!(p_q8.block_tokens, 64);
+        assert_eq!(p_q8.payload_bytes, 69_632);
+        assert_eq!(p_q8.disk_extent_bytes, 69_632);
+        assert_eq!(p_q8.storage_pages, 17);
+        assert_eq!(p_q8.padding_bytes, 0);
+        assert!(p_q8.is_page_exact());
+
+        // Non-exact fallback picks 32 (2048/36864 = 5.56% padding) over 16 (3072/20480 = 15%).
+        let p_fallback = KvBlockReprDesc::select_page_aligned_dual_block_tokens(
+            KvPlanePair::INT8_G32,
+            q36_row,
+            1,
+            4096,
+            16,
+            32,
+        )
+        .unwrap();
+        assert_eq!(p_fallback.block_tokens, 32);
+        assert_eq!(p_fallback.payload_bytes, 34_816);
+        assert_eq!(p_fallback.disk_extent_bytes, 36_864);
+        assert_eq!(p_fallback.storage_pages, 9);
+        assert_eq!(p_fallback.padding_bytes, 2_048);
+        assert!(!p_fallback.is_page_exact());
+
+        let d128_row = KvRowShape {
+            heads_kv: 2,
+            head_dim: 128,
+        };
+        let p_dual_f16 = KvBlockReprDesc::select_page_aligned_dual_block_tokens(
+            KvPlanePair::F16,
+            d128_row,
+            1,
+            4096,
+            16,
+            128,
+        )
+        .unwrap();
+        assert_eq!(p_dual_f16.block_tokens, 16);
+        assert_eq!(p_dual_f16.payload_bytes, 16_384);
+        assert_eq!(p_dual_f16.storage_pages, 4);
+        assert!(p_dual_f16.is_page_exact());
+
+        // Reject invalid alignment bounds and attend_slots.
+        for (page, min_bt, max_bt, slots) in [
+            (0, 16, 128, 1),
+            (3000, 16, 128, 1),
+            (4096, 0, 128, 1),
+            (4096, 32, 16, 1),
+            (4096, 24, 128, 1),
+            (4096, 16, 128, 0),
+        ] {
+            assert!(
+                KvBlockReprDesc::select_page_aligned_dual_block_tokens(
+                    KvPlanePair::INT8_G32,
+                    q36_row,
+                    slots,
+                    page,
+                    min_bt,
+                    max_bt,
+                )
+                .is_err()
+            );
+        }
+
+        // Numerical identity stays invariant across block sizes; binary layout digest changes.
+        let r16 = KvBlockReprDesc::derive(KvPlanePair::INT8_G32, q36_row, 1, 16, 1).unwrap();
+        let r64 = KvBlockReprDesc::derive(KvPlanePair::INT8_G32, q36_row, 1, 64, 1).unwrap();
+        let r128 = KvBlockReprDesc::derive(KvPlanePair::INT8_G32, q36_row, 1, 128, 1).unwrap();
+        assert_eq!(r16.numerical_repr_digest(), r64.numerical_repr_digest());
+        assert_eq!(r64.numerical_repr_digest(), r128.numerical_repr_digest());
+        assert_ne!(r16.binary_layout_digest(), r64.binary_layout_digest());
+        assert_ne!(r64.binary_layout_digest(), r128.binary_layout_digest());
+        assert_eq!(r16.storage_padding_bytes(4096).unwrap(), 3_072);
+        assert!(!r16.is_storage_page_aligned(4096).unwrap());
+        assert!(r64.is_storage_page_aligned(4096).unwrap());
+        assert!(r128.is_storage_page_aligned(4096).unwrap());
+
+        // Block-amortized global scales (NvFp4 global_scale_bytes=0) must be included in extent math.
+        let nvfp4_blk_pair = KvPlanePair::uniform(KvFormat::NVFP4_G16_BLOCK, KvTransformMeta::NONE);
+        let p_nvfp4 = KvBlockReprDesc::select_page_aligned_dual_block_tokens(
+            nvfp4_blk_pair,
+            q36_row,
+            1,
+            4096,
+            16,
+            16,
+        )
+        .unwrap();
+        assert_eq!(p_nvfp4.payload_bytes, 9_232);
+        assert_eq!(p_nvfp4.padding_bytes, 3_056);
+        assert!(!p_nvfp4.is_page_exact());
     }
 }

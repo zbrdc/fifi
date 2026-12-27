@@ -37,7 +37,9 @@ use crate::family::kv_disk::{
     DiskReservationErr, DiskWriteReservation, SLAB_SWEEP_LOCK_FILE, SLAB_UNLINK_LEDGER_FILE,
     SharedDiskBudget, SharedDiskResource, SharedDiskTier,
 };
-use crate::family::kv_format::{KvFormat, KvRowShape};
+use crate::family::kv_format::{
+    KvBlockReprDesc, KvFormat, KvPageAlignedBlockPlan, KvPlanePair, KvRowShape, KvTransformMeta,
+};
 use crate::family::parking::ParkedPayload;
 #[cfg(feature = "native-cuda")]
 use crate::family::parking::{
@@ -445,6 +447,51 @@ impl BlockPlaneLayout {
             )));
         }
         checked_mul_usize(valid_tokens, self.token_bytes(), "block payload bytes")
+    }
+
+    /// Computes storage-page alignment metrics for one packed block at `page_bytes`.
+    pub(crate) fn page_alignment_plan(
+        &self,
+        page_bytes: usize,
+    ) -> Result<KvPageAlignedBlockPlan, EngError> {
+        let has_block_global_scale = |fmt: KvFormat| {
+            matches!(
+                fmt,
+                KvFormat::NvFp4 {
+                    global_scale_bytes: 0,
+                    ..
+                }
+            )
+        };
+        if has_block_global_scale(self.k_format)
+            || self.v_format.is_some_and(has_block_global_scale)
+        {
+            return Err(bad_request(
+                "page_alignment_plan does not model block-amortized NvFp4 global scales in BlockPlaneLayout",
+            ));
+        }
+        let desc = match self.v_format {
+            Some(v_format) => KvBlockReprDesc::derive(
+                KvPlanePair {
+                    k: self.k_format,
+                    v: v_format,
+                    transform: KvTransformMeta::NONE,
+                },
+                self.shape,
+                1,
+                self.block_tokens,
+                1,
+            )?,
+            None => KvBlockReprDesc::derive_mla_latent(
+                self.k_format,
+                KvTransformMeta::NONE,
+                self.shape,
+                1,
+                self.block_tokens,
+                1,
+            )?,
+        };
+        desc.page_alignment_plan(page_bytes)
     }
 
     /// Computes exact `(plane_idx, head_idx, byte_offset, byte_len)` spans for `block_idx`.
@@ -6222,6 +6269,75 @@ mod tests {
             !spill_path.exists(),
             "NvmeSpillFile must unlink its slab file on Drop"
         );
+    }
+
+    #[test]
+    fn block_plane_layout_page_alignment_plan_matches_nvme_spill_stride() {
+        let single_row = KvRowShape {
+            heads_kv: 1,
+            head_dim: 128,
+        };
+        let single_16 = BlockPlaneLayout::single_plane(KvFormat::F16, single_row, 256, 16).unwrap();
+        let p_single = single_16.page_alignment_plan(4_096).unwrap();
+        assert_eq!(
+            p_single.payload_bytes,
+            single_16.block_payload_bytes(16).unwrap()
+        );
+        assert_eq!(p_single.payload_bytes, 4_096);
+        assert_eq!(p_single.disk_extent_bytes, 4_096);
+        assert_eq!(p_single.storage_pages, 1);
+        assert_eq!(p_single.padding_bytes, 0);
+        assert!(p_single.is_page_exact());
+
+        let dual_row = KvRowShape {
+            heads_kv: 2,
+            head_dim: 256,
+        };
+        let nvfp4_blk =
+            BlockPlaneLayout::symmetric(KvFormat::NVFP4_G16_BLOCK, dual_row, 256, 16).unwrap();
+        assert!(matches!(
+            nvfp4_blk.page_alignment_plan(4_096),
+            Err(EngError::BadRequest(_))
+        ));
+        for (bt, want_payload, want_extent, want_pages, want_pad) in [
+            (16usize, 17_408usize, 20_480usize, 5usize, 3_072usize),
+            (64usize, 69_632usize, 69_632usize, 17usize, 0usize),
+            (128usize, 139_264usize, 139_264usize, 34usize, 0usize),
+        ] {
+            let layout =
+                BlockPlaneLayout::symmetric(KvFormat::INT8_G32, dual_row, 512, bt).unwrap();
+            let plan = layout.page_alignment_plan(4_096).unwrap();
+            assert_eq!(plan.block_tokens, bt);
+            assert_eq!(plan.payload_bytes, layout.block_payload_bytes(bt).unwrap());
+            assert_eq!(plan.payload_bytes, want_payload);
+            assert_eq!(plan.disk_extent_bytes, want_extent);
+            assert_eq!(plan.storage_pages, want_pages);
+            assert_eq!(plan.padding_bytes, want_pad);
+            assert_eq!(plan.is_page_exact(), want_pad == 0);
+        }
+
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let spill_root = dir.path().join("spill-aligned");
+            for (layer, bt) in [(0u64, 16usize), (1u64, 64usize)] {
+                let layout =
+                    BlockPlaneLayout::symmetric(KvFormat::INT8_G32, dual_row, 256, bt).unwrap();
+                let plan = layout.page_alignment_plan(4_096).unwrap();
+                let mut spill =
+                    NvmeSpillFile::open(&spill_root, layer, plan.disk_extent_bytes).unwrap();
+                assert_eq!(spill.aligned_slot_stride_bytes(), plan.disk_extent_bytes);
+                let payload = vec![0x5A_u8; plan.payload_bytes];
+                let digest: [u8; 32] = Sha256::digest(&payload).into();
+                spill
+                    .write_block(0, [bt as u8; 32], bt, &payload, &digest)
+                    .unwrap();
+                let (got_tokens, got_payload) =
+                    spill.read_block(0, [bt as u8; 32]).unwrap().unwrap();
+                assert_eq!(got_tokens, bt);
+                assert_eq!(got_payload.kv_rows, payload);
+            }
+        }
     }
 
     #[cfg(unix)]

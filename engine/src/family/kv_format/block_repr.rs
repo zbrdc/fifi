@@ -614,6 +614,75 @@ impl KvStorageFootprintReport {
     }
 }
 
+/// Storage-page alignment summary for one logical KV block at a queried direct-I/O page size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct KvPageAlignedBlockPlan {
+    pub(crate) block_tokens: usize,
+    pub(crate) payload_bytes: usize,
+    pub(crate) disk_extent_bytes: usize,
+    pub(crate) storage_pages: usize,
+    pub(crate) padding_bytes: usize,
+}
+
+impl KvPageAlignedBlockPlan {
+    /// Reports whether one logical block fills an exact integer count of storage pages.
+    pub(crate) const fn is_page_exact(&self) -> bool {
+        self.padding_bytes == 0
+    }
+}
+
+fn select_page_aligned_with<F>(
+    page_bytes: usize,
+    min_block_tokens: usize,
+    max_block_tokens: usize,
+    mut build_plan: F,
+) -> Result<KvPageAlignedBlockPlan, EngError>
+where
+    F: FnMut(usize) -> Result<KvPageAlignedBlockPlan, EngError>,
+{
+    if page_bytes == 0 || !page_bytes.is_power_of_two() {
+        return Err(EngError::BadRequest(format!(
+            "kv block repr: storage page size {page_bytes} must be a power of two"
+        )));
+    }
+    if min_block_tokens == 0 || !min_block_tokens.is_power_of_two() {
+        return Err(EngError::BadRequest(format!(
+            "kv block repr: min_block_tokens {min_block_tokens} must be a power of two"
+        )));
+    }
+    if max_block_tokens == 0 || !max_block_tokens.is_power_of_two() {
+        return Err(EngError::BadRequest(format!(
+            "kv block repr: max_block_tokens {max_block_tokens} must be a power of two"
+        )));
+    }
+    if min_block_tokens > max_block_tokens {
+        return Err(EngError::BadRequest(format!(
+            "kv block repr: min_block_tokens {min_block_tokens} exceeds max_block_tokens {max_block_tokens}"
+        )));
+    }
+    let mut best: Option<KvPageAlignedBlockPlan> = None;
+    let mut bt = min_block_tokens;
+    loop {
+        let cand = build_plan(bt)?;
+        if cand.is_page_exact() {
+            return Ok(cand);
+        }
+        best = Some(match best {
+            None => cand,
+            Some(prev) => {
+                let cand_num = (cand.padding_bytes as u128) * (prev.disk_extent_bytes as u128);
+                let prev_num = (prev.padding_bytes as u128) * (cand.disk_extent_bytes as u128);
+                if cand_num < prev_num { cand } else { prev }
+            }
+        });
+        if bt == max_block_tokens {
+            break;
+        }
+        bt = checked_mul(bt, 2)?;
+    }
+    Ok(best.expect("non-empty power-of-two candidate range"))
+}
+
 /// Authoritative physical block descriptor (Contract B) derived from [`KvFormat`] / [`KvPlanePair`]
 /// and geometry for Group C physical backing (`GpuKvBlockPool`, `StepProgressiveKvCoordinator`,
 /// CUDA VMM, and `Honeycomb`).
@@ -966,6 +1035,79 @@ impl KvBlockReprDesc {
     pub(crate) fn disk_extent_bytes(&self, page_bytes: usize) -> Result<usize, EngError> {
         let pages = self.storage_pages_per_block(page_bytes)?;
         checked_mul(pages, page_bytes)
+    }
+
+    /// Computes trailing alignment padding bytes for one persisted block at `page_bytes`.
+    pub(crate) fn storage_padding_bytes(&self, page_bytes: usize) -> Result<usize, EngError> {
+        let extent = self.disk_extent_bytes(page_bytes)?;
+        let alloc = self.allocated_bytes_per_block()?;
+        Ok(extent.saturating_sub(alloc))
+    }
+
+    /// Reports whether one logical block fills an exact integer count of `page_bytes` pages.
+    pub(crate) fn is_storage_page_aligned(&self, page_bytes: usize) -> Result<bool, EngError> {
+        Ok(self.storage_padding_bytes(page_bytes)? == 0)
+    }
+
+    /// Builds the storage-page alignment summary for this block descriptor at `page_bytes`.
+    pub(crate) fn page_alignment_plan(
+        &self,
+        page_bytes: usize,
+    ) -> Result<KvPageAlignedBlockPlan, EngError> {
+        if page_bytes == 0 || !page_bytes.is_power_of_two() {
+            return Err(EngError::BadRequest(format!(
+                "kv block repr: storage page size {page_bytes} must be a power of two"
+            )));
+        }
+        let payload_bytes = self.allocated_bytes_per_block()?;
+        let storage_pages = payload_bytes.div_ceil(page_bytes);
+        let disk_extent_bytes = checked_mul(storage_pages, page_bytes)?;
+        Ok(KvPageAlignedBlockPlan {
+            block_tokens: self.block_tokens,
+            payload_bytes,
+            disk_extent_bytes,
+            storage_pages,
+            padding_bytes: disk_extent_bytes.saturating_sub(payload_bytes),
+        })
+    }
+
+    /// Selects a power-of-two `block_tokens` value for dual-plane K/V at `page_bytes`.
+    ///
+    /// Computes each candidate via [`Self::derive`] with `plane_align = 1` to include
+    /// block-amortized scales (such as `NvFp4` with `global_scale_bytes = 0`).
+    /// Returns the smallest page-exact candidate in `min_block_tokens..=max_block_tokens`.
+    /// Falls back to the candidate with the lowest padding ratio, keeping the smaller count on ties.
+    pub(crate) fn select_page_aligned_dual_block_tokens(
+        pair: KvPlanePair,
+        row: KvRowShape,
+        attend_slots: usize,
+        page_bytes: usize,
+        min_block_tokens: usize,
+        max_block_tokens: usize,
+    ) -> Result<KvPageAlignedBlockPlan, EngError> {
+        select_page_aligned_with(page_bytes, min_block_tokens, max_block_tokens, |bt| {
+            Self::derive(pair, row, attend_slots, bt, 1)?.page_alignment_plan(page_bytes)
+        })
+    }
+
+    /// Selects a power-of-two `block_tokens` value for a single-plane cache at `page_bytes`.
+    ///
+    /// Computes each candidate via [`Self::derive_mla_latent`] with `plane_align = 1` to include
+    /// block-amortized scales.
+    /// Returns the smallest page-exact candidate in `min_block_tokens..=max_block_tokens`.
+    /// Falls back to the candidate with the lowest padding ratio, keeping the smaller count on ties.
+    pub(crate) fn select_page_aligned_single_block_tokens(
+        format: KvFormat,
+        row: KvRowShape,
+        attend_slots: usize,
+        page_bytes: usize,
+        min_block_tokens: usize,
+        max_block_tokens: usize,
+    ) -> Result<KvPageAlignedBlockPlan, EngError> {
+        select_page_aligned_with(page_bytes, min_block_tokens, max_block_tokens, |bt| {
+            Self::derive_mla_latent(format, KvTransformMeta::NONE, row, attend_slots, bt, 1)?
+                .page_alignment_plan(page_bytes)
+        })
     }
 
     /// Computes a mutually exclusive storage planning estimate assuming a single unified VMM
