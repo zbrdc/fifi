@@ -599,14 +599,7 @@ impl Weights {
 /// happens once in [`Weights::open`].
 pub(crate) fn validate_metadata(gguf: &GgufWeights) -> Result<Geometry, EngError> {
     let header = gguf.header();
-    if !matches!(
-        header.meta("general.architecture"),
-        Some(MetaValue::String(value)) if value == ARCHITECTURE
-    ) {
-        return Err(reject(format!(
-            "general.architecture must be {ARCHITECTURE}"
-        )));
-    }
+    crate::family::gguf_model::expect_architecture(header, ARCHITECTURE, reject)?;
     let geometry = geometry_from_header(gguf)?;
     if geometry.preview_like() {
         // The released conversion has one exact metadata and tensor inventory;

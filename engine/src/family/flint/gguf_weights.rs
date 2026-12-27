@@ -5,10 +5,7 @@ use std::ops::Range;
 
 use crate::{
     EngError,
-    weights::{
-        ExpertSlice, ExpertTensorNames, GgufExpertIndex, GgufHeader, GgufTensor, GgufType,
-        MetaValue,
-    },
+    weights::{ExpertSlice, ExpertTensorNames, GgufExpertIndex, GgufHeader, GgufTensor, GgufType},
 };
 
 pub(super) struct MatrixSource {
@@ -125,11 +122,7 @@ pub(super) fn embedding_row(header: &GgufHeader, token: u32) -> Result<Range<u64
 }
 
 fn check_architecture(header: &GgufHeader) -> Result<(), EngError> {
-    if !matches!(header.meta("general.architecture"), Some(MetaValue::String(value)) if value == "flint")
-    {
-        return Err(invalid("general.architecture must be flint"));
-    }
-    Ok(())
+    crate::family::gguf_model::expect_architecture(header, "flint", |m| invalid(&m))
 }
 
 pub(super) fn required<'a>(

@@ -567,6 +567,18 @@ fn a_non_string_architecture_fails_the_open_naming_the_key() {
 }
 
 #[test]
+fn an_empty_architecture_fails_the_open_naming_the_key() {
+    let spec = TWO_LAYER_SPEC;
+    let kvs = metadata("", spec_counts(&spec));
+    let tensors = file_tensors(&spec);
+    let message = rejection(open(&kvs, &tensors, &spec));
+    assert_eq!(
+        message,
+        "gguf model: metadata key general.architecture is empty"
+    );
+}
+
+#[test]
 fn a_count_stored_as_u64_is_accepted_and_a_wrong_one_is_rejected() {
     let spec = TWO_LAYER_SPEC;
     let tensors = file_tensors(&spec);
