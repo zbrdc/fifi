@@ -2565,6 +2565,9 @@ mod tests {
                     MetalQuantType::Q6K => {
                         blk[208..210].copy_from_slice(&d.to_bits().to_le_bytes());
                     }
+                    MetalQuantType::Mxfp4 => {
+                        blk[0] = (120 + ((r * 13 + b * 7 + seed as usize) % 11)) as u8;
+                    }
                 }
             }
         }
@@ -2615,6 +2618,7 @@ mod tests {
                 MetalQuantType::Q4K => 12,
                 MetalQuantType::Q5K => 13,
                 MetalQuantType::Q6K => 14,
+                MetalQuantType::Mxfp4 => 39,
             };
             ts.push(TensorSpec {
                 name,

@@ -1,12 +1,13 @@
 // Native GGUF quantized dense and routed-expert matvec/GEMM kernels over f32 activations.
 //
-// Supports six GGUF block formats without an intermediate q8_1 activation quantize pass:
-//   - Q8_0 (32 vals,  34 bytes/block)
-//   - Q4_0 (32 vals,  18 bytes/block)
-//   - Q5_0 (32 vals,  22 bytes/block)
-//   - Q4_K (256 vals, 144 bytes/block)
-//   - Q5_K (256 vals, 176 bytes/block)
-//   - Q6_K (256 vals, 210 bytes/block)
+// Supports seven GGUF block formats without an intermediate q8_1 activation quantize pass:
+//   - Q8_0  (32 vals,  34 bytes/block)
+//   - Q4_0  (32 vals,  18 bytes/block)
+//   - Q5_0  (32 vals,  22 bytes/block)
+//   - MXFP4 (32 vals,  17 bytes/block)
+//   - Q4_K  (256 vals, 144 bytes/block)
+//   - Q5_K  (256 vals, 176 bytes/block)
+//   - Q6_K  (256 vals, 210 bytes/block)
 //
 // Single-row decode (`gguf_matvec_*`) uses one SIMD group (32 lanes) per weight row. Multi-row
 // prefill (`gguf_gemm{4,8,16}_*`) caches a BM x 256 activation tile in threadgroup memory and
@@ -69,6 +70,19 @@ static inline float rd_half(device const uchar *p) {
 
 static inline uint rd_u32(device const uchar *p) {
   return uint(p[0]) | (uint(p[1]) << 8u) | (uint(p[2]) << 16u) | (uint(p[3]) << 24u);
+}
+
+// Doubled E2M1 integer lookup table matching GGML KVALUES_FP4 and weights/gguf_dequant.rs::mxfp4.
+constant constexpr float kMxfp4Values[16] = {
+    0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
+    0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f,
+};
+
+// Halved UE8M0 scale matching weights/gguf_dequant.rs::mxfp4 and CUDA gguf_decode.cuh::Mxfp4.
+static inline float mxfp4_scale(uchar e_byte) {
+  const uint e = uint(e_byte);
+  const uint bits = (e < 2u) ? (0x00200000u << e) : ((e - 1u) << 23u);
+  return as_type<float>(bits);
 }
 
 static inline void scale_min_k4(device const uchar *scales, uint g, thread uint &sc,
@@ -1198,6 +1212,125 @@ struct DotQ6K {
     out[6] = scale * float(int(lo1.z | hi1.z) - 32);
     out[7] = scale * float(int(lo1.w | hi1.w) - 32);
   }
+  struct MmaCache {
+    uint _unused;
+  };
+
+  static inline void dequant8_cached(device const uchar *wrow, uint k_base, uint /*cols*/, uint sub,
+                                     thread MmaCache &, thread float (&out)[8], thread bool &bad) {
+    dequant8(wrow, k_base, sub, out, bad);
+  }
+
+  static inline void accum_small_tile(device const uchar *wrow, uint col_base, uint col_rem,
+                                      uint sub, uint count, threadgroup const float *x_tile,
+                                      thread float (&acc)[4], thread bool &bad) {
+    const uint n_sub = col_rem >> 5u;
+    for (uint sb = 0u; sb < n_sub; ++sb) {
+      float wv[8];
+      dequant8(wrow, col_base + sb * 32u, sub, wv, bad);
+      const uint x_off = sb * 32u + sub * 8u;
+      const float4 w0 = float4(wv[0], wv[1], wv[2], wv[3]);
+      const float4 w1 = float4(wv[4], wv[5], wv[6], wv[7]);
+      for (uint t = 0u; t < count; ++t) {
+        threadgroup const float *xp = x_tile + t * 256u + x_off;
+        acc[t] += metal::dot(w0, float4(xp[0], xp[1], xp[2], xp[3])) +
+                  metal::dot(w1, float4(xp[4], xp[5], xp[6], xp[7]));
+      }
+    }
+  }
+};
+
+// MXFP4 (32 vals, 17 bytes/block): odd block stride requires byte-safe `uchar` loads throughout.
+struct DotMxfp4 {
+  static inline float dot(device const uchar *wrow, device const float *xrow, uint cols, uint lane,
+                          thread bool &bad) {
+    const uint n_blocks = cols / 32u;
+    const uint byte_idx = lane & 15u;
+    const uint shift = 4u * (lane >> 4u);
+    float acc = 0.0f;
+    for (uint b = 0u; b < n_blocks; ++b) {
+      device const uchar *blk = wrow + size_t(b) * 17u;
+      const float d = mxfp4_scale(blk[0]);
+      bad |= !isfinite(d);
+      const uint nib = (uint(blk[1u + byte_idx]) >> shift) & 0x0Fu;
+      const float w = kMxfp4Values[nib] * d;
+      acc = fma(w, xrow[b * 32u + lane], acc);
+    }
+    return acc;
+  }
+
+  template <uint NR>
+  static inline void dot_vec(thread device const uchar *(&wrows)[NR], device const float *xrow,
+                             uint cols, uint lane, thread float (&acc)[NR],
+                             thread bool (&bad)[NR]) {
+    const uint n_blocks = cols / 32u;
+    const uint blk_in_step = lane >> 3u;
+    const uint k = lane & 7u;
+    for (uint b = blk_in_step; b < n_blocks; b += 4u) {
+      device const float *xb = xrow + b * 32u;
+      const float2 x_lo = float2(*(device const packed_float2 *)(xb + 2u * k));
+      const float2 x_hi = float2(*(device const packed_float2 *)(xb + 16u + 2u * k));
+      const size_t blk_off = size_t(b) * 17u;
+      for (uint r = 0u; r < NR; ++r) {
+        device const uchar *blk = wrows[r] + blk_off;
+        const float d = mxfp4_scale(blk[0]);
+        bad[r] |= !isfinite(d);
+        const uint b0 = uint(blk[1u + 2u * k]);
+        const uint b1 = uint(blk[2u + 2u * k]);
+        float s = kMxfp4Values[b0 & 0x0Fu] * x_lo.x;
+        s = fma(kMxfp4Values[b1 & 0x0Fu], x_lo.y, s);
+        s = fma(kMxfp4Values[b0 >> 4u], x_hi.x, s);
+        s = fma(kMxfp4Values[b1 >> 4u], x_hi.y, s);
+        acc[r] = fma(d, s, acc[r]);
+      }
+    }
+  }
+
+  template <uint BM>
+  static inline void accum_tile(device const uchar *wrow, uint col_base, uint col_rem, uint lane,
+                                threadgroup const float *x_tile, thread float (&acc)[BM],
+                                thread bool &bad) {
+    const uint b_base = col_base / 32u;
+    const uint n_sub = col_rem / 32u;
+    const uint blk_in_step = lane >> 3u;
+    const uint k = lane & 7u;
+    for (uint sb = blk_in_step; sb < n_sub; sb += 4u) {
+      device const uchar *blk = wrow + size_t(b_base + sb) * 17u;
+      const float d = mxfp4_scale(blk[0]);
+      bad |= !isfinite(d);
+      const uint b0 = uint(blk[1u + 2u * k]);
+      const uint b1 = uint(blk[2u + 2u * k]);
+      const float w0 = kMxfp4Values[b0 & 0x0Fu];
+      const float w1 = kMxfp4Values[b1 & 0x0Fu];
+      const float w2 = kMxfp4Values[b0 >> 4u];
+      const float w3 = kMxfp4Values[b1 >> 4u];
+      const uint x_base = sb * 32u + 2u * k;
+      for (uint t = 0u; t < BM; ++t) {
+        threadgroup const float *xb = x_tile + t * kTileCols + x_base;
+        float s = w0 * xb[0];
+        s = fma(w1, xb[1], s);
+        s = fma(w2, xb[16], s);
+        s = fma(w3, xb[17], s);
+        acc[t] = fma(d, s, acc[t]);
+      }
+    }
+  }
+
+  static inline void dequant8(device const uchar *wrow, uint k_base, uint sub,
+                              thread float (&out)[8], thread bool &bad) {
+    const uint b = k_base >> 5u;
+    device const uchar *blk = wrow + size_t(b) * 17u;
+    const float d = mxfp4_scale(blk[0]);
+    bad |= !isfinite(d);
+    const uint hi = sub >> 1u;
+    const uint byte_off = (sub & 1u) * 8u;
+    const uint shift = hi * 4u;
+    device const uchar *qs = blk + 1u + byte_off;
+    for (uint i = 0u; i < 8u; ++i) {
+      out[i] = d * kMxfp4Values[(uint(qs[i]) >> shift) & 0x0Fu];
+    }
+  }
+
   struct MmaCache {
     uint _unused;
   };
@@ -2604,3 +2737,4 @@ DEFINE_GGUF_KERNELS(q5_0, DotQ50)
 DEFINE_GGUF_KERNELS(q4_k, DotQ4K)
 DEFINE_GGUF_KERNELS(q5_k, DotQ5K)
 DEFINE_GGUF_KERNELS(q6_k, DotQ6K)
+DEFINE_GGUF_KERNELS(mxfp4, DotMxfp4)

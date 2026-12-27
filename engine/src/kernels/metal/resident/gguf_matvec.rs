@@ -1,5 +1,6 @@
 //! Native GGUF quantized dense and routed-expert matvec kernels on Metal (`Q8_0`, `Q4_0`, `Q5_0`,
-//! `Q4_K`, `Q5_K`, `Q6_K`), reading native file-layout blocks directly over f32 activation rows.
+//! `MXFP4`, `Q4_K`, `Q5_K`, `Q6_K`), reading native file-layout blocks directly over f32 activation
+//! rows.
 //!
 //! [`Frame::gguf_matvec`] encodes a dense projection `y[t][r] = W[r] . x[t]`, and
 //! [`Frame::gguf_matvec_expert`] encodes an indexed routed-expert projection over `n_used` slots
@@ -122,7 +123,7 @@ struct QuantKernels {
     expert_decode: [&'static str; 4],
 }
 
-const QUANT_KERNELS: [QuantKernels; 6] = [
+const QUANT_KERNELS: [QuantKernels; 7] = [
     QuantKernels {
         dense_decode: [
             "gguf_matvec_q8_0",
@@ -225,6 +226,23 @@ const QUANT_KERNELS: [QuantKernels; 6] = [
             "gguf_matvec_expert_vec4_q6_k",
         ],
     },
+    QuantKernels {
+        dense_decode: [
+            "gguf_matvec_mxfp4",
+            "gguf_matvec_vec1_mxfp4",
+            "gguf_matvec_vec2_mxfp4",
+            "gguf_matvec_vec4_mxfp4",
+        ],
+        gemm4: "gguf_gemm4_mxfp4",
+        gemm8: "gguf_gemm8_mxfp4",
+        gemm16: "gguf_gemm16_mxfp4",
+        expert_decode: [
+            "gguf_matvec_expert_mxfp4",
+            "gguf_matvec_expert_vec1_mxfp4",
+            "gguf_matvec_expert_vec2_mxfp4",
+            "gguf_matvec_expert_vec4_mxfp4",
+        ],
+    },
 ];
 
 /// GGUF quantized formats served natively by the Metal dequantizing matvec kernels.
@@ -236,6 +254,7 @@ pub(crate) enum MetalQuantType {
     Q4K,
     Q5K,
     Q6K,
+    Mxfp4,
 }
 
 impl MetalQuantType {
@@ -247,6 +266,7 @@ impl MetalQuantType {
             GgufType::Q4K => Some(Self::Q4K),
             GgufType::Q5K => Some(Self::Q5K),
             GgufType::Q6K => Some(Self::Q6K),
+            GgufType::Mxfp4 => Some(Self::Mxfp4),
             _ => None,
         }
     }
@@ -259,12 +279,13 @@ impl MetalQuantType {
             Self::Q4K => GgufType::Q4K,
             Self::Q5K => GgufType::Q5K,
             Self::Q6K => GgufType::Q6K,
+            Self::Mxfp4 => GgufType::Mxfp4,
         }
     }
 
     pub(crate) const fn block_size(self) -> usize {
         match self {
-            Self::Q80 | Self::Q40 | Self::Q50 => 32,
+            Self::Q80 | Self::Q40 | Self::Q50 | Self::Mxfp4 => 32,
             Self::Q4K | Self::Q5K | Self::Q6K => 256,
         }
     }
@@ -277,6 +298,7 @@ impl MetalQuantType {
             Self::Q4K => 144,
             Self::Q5K => 176,
             Self::Q6K => 210,
+            Self::Mxfp4 => 17,
         }
     }
 
@@ -299,6 +321,7 @@ impl MetalQuantType {
             Self::Q4K => &QUANT_KERNELS[3],
             Self::Q5K => &QUANT_KERNELS[4],
             Self::Q6K => &QUANT_KERNELS[5],
+            Self::Mxfp4 => &QUANT_KERNELS[6],
         }
     }
 
@@ -314,6 +337,7 @@ impl MetalQuantType {
             Self::Q4K => "gguf_gemm_mma_q4_k",
             Self::Q5K => "gguf_gemm_mma_q5_k",
             Self::Q6K => "gguf_gemm_mma_q6_k",
+            Self::Mxfp4 => "gguf_gemm_mma_mxfp4",
         }
     }
 
@@ -325,6 +349,7 @@ impl MetalQuantType {
             Self::Q4K => "gguf_gemm_mma64_q4_k",
             Self::Q5K => "gguf_gemm_mma64_q5_k",
             Self::Q6K => "gguf_gemm_mma64_q6_k",
+            Self::Mxfp4 => "gguf_gemm_mma64_mxfp4",
         }
     }
 
@@ -336,6 +361,7 @@ impl MetalQuantType {
             Self::Q4K => "gguf_gemm_mma64x64_q4_k",
             Self::Q5K => "gguf_gemm_mma64x64_q5_k",
             Self::Q6K => "gguf_gemm_mma64x64_q6_k",
+            Self::Mxfp4 => "gguf_gemm_mma64x64_mxfp4",
         }
     }
 
@@ -402,6 +428,7 @@ impl MetalQuantType {
             Self::Q4K => "gguf_matvec_expert_swiglu_q4_k",
             Self::Q5K => "gguf_matvec_expert_swiglu_q5_k",
             Self::Q6K => "gguf_matvec_expert_swiglu_q6_k",
+            Self::Mxfp4 => "gguf_matvec_expert_swiglu_mxfp4",
         }
     }
 
@@ -413,6 +440,7 @@ impl MetalQuantType {
             Self::Q4K => "gguf_gemm_expert_grouped_q4_k",
             Self::Q5K => "gguf_gemm_expert_grouped_q5_k",
             Self::Q6K => "gguf_gemm_expert_grouped_q6_k",
+            Self::Mxfp4 => "gguf_gemm_expert_grouped_mxfp4",
         }
     }
 
@@ -424,6 +452,7 @@ impl MetalQuantType {
             Self::Q4K => "gguf_gemm_expert_grouped_mma_q4_k",
             Self::Q5K => "gguf_gemm_expert_grouped_mma_q5_k",
             Self::Q6K => "gguf_gemm_expert_grouped_mma_q6_k",
+            Self::Mxfp4 => "gguf_gemm_expert_grouped_mma_mxfp4",
         }
     }
 }

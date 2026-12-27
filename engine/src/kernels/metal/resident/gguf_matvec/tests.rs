@@ -7,15 +7,16 @@ use super::{
     moe_bounds_u32_len, moe_max_work_tiles,
 };
 use crate::EngError;
-use crate::weights::dequantize;
+use crate::weights::{GgufType, dequantize};
 
-const ALL_FORMATS: [MetalQuantType; 6] = [
+const ALL_FORMATS: [MetalQuantType; 7] = [
     MetalQuantType::Q80,
     MetalQuantType::Q40,
     MetalQuantType::Q50,
     MetalQuantType::Q4K,
     MetalQuantType::Q5K,
     MetalQuantType::Q6K,
+    MetalQuantType::Mxfp4,
 ];
 
 fn make_blocks(quant: MetalQuantType, rows: usize, cols: usize, seed: u64) -> Vec<u8> {
@@ -50,6 +51,10 @@ fn make_blocks(quant: MetalQuantType, rows: usize, cols: usize, seed: u64) -> Ve
                 }
                 MetalQuantType::Q6K => {
                     blk[208..210].copy_from_slice(&d.to_bits().to_le_bytes());
+                }
+                MetalQuantType::Mxfp4 => {
+                    // Moderate UE8M0 exponents (120..=130 -> halved scales 2^-8..2^2).
+                    blk[0] = (120 + ((r * 13 + b * 7) % 11)) as u8;
                 }
             }
         }
@@ -1544,4 +1549,137 @@ fn gguf_gemm_mma64x64_256t_matches_cpu_for_all_six_formats() {
             .expect_err("nonfinite scale in dense MMA64x64 must fail drain");
         assert!(matches!(err, EngError::BadRequest(_)), "got {err:?}");
     }
+}
+
+#[test]
+fn gguf_matvec_mxfp4_e2m1_lut_subnormal_scales_and_refusals() {
+    let q = MetalQuantType::Mxfp4;
+    assert_eq!(MetalQuantType::from_gguf(GgufType::Mxfp4), Some(q));
+    assert_eq!(q.gguf(), GgufType::Mxfp4);
+    assert_eq!(q.block_size(), 32);
+    assert_eq!(q.block_bytes(), 17);
+    assert_eq!(q.row_bytes(32), Some(17));
+    assert_eq!(q.row_bytes(16), None);
+    assert_eq!(q.row_bytes(48), None);
+
+    // Cover subnormal (0, 1), minimum normal (2), fractional (127), unit (128), and large (134)
+    // UE8M0 exponents while packing all 16 E2M1 codes in both low and high halves of each block.
+    let exps = [0u8, 1, 2, 127, 128, 134];
+    let rows = exps.len();
+    let cols = 32usize;
+    let mut w_bytes = vec![0u8; rows * 17];
+    for (r, &e) in exps.iter().enumerate() {
+        let blk = &mut w_bytes[r * 17..(r + 1) * 17];
+        blk[0] = e;
+        for j in 0..16 {
+            blk[1 + j] = (j as u8) | (((15 - j) as u8) << 4);
+        }
+    }
+    let w_ref = dequant_matrix(q, &w_bytes, rows, cols);
+    let m = 3usize;
+    let x: Vec<f32> = (0..m * cols)
+        .map(|i| (((i * 17 + 5) % 23) as f32 - 11.0) * 0.125)
+        .collect();
+
+    let ctx = MetalContext::new().expect("Metal context");
+    let w_buf = ctx.upload(&w_bytes).unwrap();
+    let x_buf = upload_f32s(&ctx, &x);
+    let y_buf = upload_f32s(&ctx, &vec![-33.0f32; m * rows]);
+
+    for &mode in &[
+        MatvecDecodeMode::Scalar,
+        MatvecDecodeMode::Vec1,
+        MatvecDecodeMode::Vec2,
+        MatvecDecodeMode::Vec4,
+    ] {
+        let mut f = ctx.frame();
+        f.gguf_matvec_mode(
+            GgufMatvecCall {
+                shape: DenseGemvShape::packed(1, rows, cols),
+                quant: q,
+                w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                x: x_buf.range(0, cols * 4).unwrap(),
+                y: y_buf.range(0, rows * 4).unwrap(),
+            },
+            mode,
+        )
+        .expect("mxfp4 decode");
+        f.drain().expect("drain mxfp4 decode");
+        let got = read_f32s(&y_buf, rows);
+        for (r, &actual) in got.iter().enumerate() {
+            let want: f32 = w_ref[r * cols..(r + 1) * cols]
+                .iter()
+                .zip(&x[..cols])
+                .map(|(a, b)| a * b)
+                .sum();
+            let tol = 1e-5 * want.abs().max(f32::MIN_POSITIVE);
+            assert!(
+                (actual - want).abs() <= tol,
+                "mxfp4 {mode:?} exp={} r={r}: got={actual:e} want={want:e} diff={:e}",
+                exps[r],
+                (actual - want).abs()
+            );
+        }
+    }
+
+    // Multi-row tiled gemm4 path against CPU oracle.
+    let mut f = ctx.frame();
+    f.gguf_matvec_mode_with_mma(
+        GgufMatvecCall {
+            shape: DenseGemvShape::packed(m, rows, cols),
+            quant: q,
+            w: w_buf.range(0, w_buf.bytes()).unwrap(),
+            x: x_buf.range(0, x_buf.bytes()).unwrap(),
+            y: y_buf.range(0, y_buf.bytes()).unwrap(),
+        },
+        MatvecDecodeMode::Vec1,
+        false,
+    )
+    .expect("mxfp4 gemm4");
+    f.drain().expect("drain mxfp4 gemm4");
+    let got = read_f32s(&y_buf, m * rows);
+    for t in 0..m {
+        for r in 0..rows {
+            let want: f32 = w_ref[r * cols..(r + 1) * cols]
+                .iter()
+                .zip(&x[t * cols..(t + 1) * cols])
+                .map(|(a, b)| a * b)
+                .sum();
+            let actual = got[t * rows + r];
+            let tol = 1e-5 * want.abs().max(f32::MIN_POSITIVE);
+            assert!(
+                (actual - want).abs() <= tol,
+                "mxfp4 gemm4 t={t} r={r} exp={}: got={actual:e} want={want:e}",
+                exps[r]
+            );
+        }
+    }
+
+    // Refusals: non-multiple cols, short weight range, and overlapping output.
+    let bad_cols = ctx.gguf_matvec(GgufMatvecCall {
+        shape: DenseGemvShape::packed(1, rows, 48),
+        quant: q,
+        w: w_buf.range(0, w_buf.bytes()).unwrap(),
+        x: x_buf.range(0, 48 * 4).unwrap(),
+        y: y_buf.range(0, rows * 4).unwrap(),
+    });
+    assert!(matches!(bad_cols, Err(EngError::BadRequest(_))));
+
+    let short_w = ctx.gguf_matvec(GgufMatvecCall {
+        shape: DenseGemvShape::packed(1, rows, cols),
+        quant: q,
+        w: w_buf.range(0, w_buf.bytes() - 1).unwrap(),
+        x: x_buf.range(0, cols * 4).unwrap(),
+        y: y_buf.range(0, rows * 4).unwrap(),
+    });
+    assert!(matches!(short_w, Err(EngError::BadRequest(_))));
+
+    let overlap = ctx.gguf_matvec(GgufMatvecCall {
+        shape: DenseGemvShape::packed(1, rows, cols),
+        quant: q,
+        w: w_buf.range(0, w_buf.bytes()).unwrap(),
+        x: x_buf.range(0, cols * 4).unwrap(),
+        y: w_buf.range(0, rows * 4).unwrap(),
+    });
+    assert!(matches!(overlap, Err(EngError::BadRequest(_))));
 }
