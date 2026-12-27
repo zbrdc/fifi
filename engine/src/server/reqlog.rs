@@ -775,7 +775,7 @@ pub(crate) struct RequestLog {
     active: Option<ActiveBoard>,
     /// Lock-free serving token/timing counters and active SLO contract snapshot.
     serving_counters: Option<(
-        std::sync::Arc<super::nvml::ServingTokenCounters>,
+        std::sync::Arc<crate::capability::nvml::ServingTokenCounters>,
         Option<crate::sched::slo::SloConfig>,
     )>,
 }
@@ -840,7 +840,7 @@ impl RequestLog {
 
     pub(crate) fn set_serving_counters(
         &mut self,
-        counters: std::sync::Arc<super::nvml::ServingTokenCounters>,
+        counters: std::sync::Arc<crate::capability::nvml::ServingTokenCounters>,
         slo: Option<crate::sched::slo::SloConfig>,
     ) {
         self.serving_counters = Some((counters, slo));
@@ -1134,7 +1134,7 @@ impl RequestLog {
             && finish_reason.is_some()
             && let Some((counters, slo)) = &self.serving_counters
         {
-            counters.record_completed(super::nvml::CompletedRequestStats {
+            counters.record_completed(crate::capability::nvml::CompletedRequestStats {
                 prompt_tokens: self.prompt_tokens,
                 reused_tokens,
                 completion_tokens: self.completion_tokens,

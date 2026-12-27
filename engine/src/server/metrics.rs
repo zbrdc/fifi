@@ -12,9 +12,9 @@ use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
-use super::nvml::{GpuIdentity, NvmlTelemetrySnapshot};
 use super::state::AppState;
 use super::wire::state_name;
+use crate::capability::nvml::{GpuIdentity, NvmlTelemetrySnapshot};
 use crate::sched::worker::{EngineMetricsSnapshot, EngineState};
 
 /// Content type for Prometheus text exposition format 0.0.4.
@@ -1958,7 +1958,7 @@ fn write_opt_gpu_f64(
     help: &str,
     kind: &str,
     snap: &NvmlTelemetrySnapshot,
-    value: impl Fn(&super::nvml::GpuSnapshot) -> Option<f64>,
+    value: impl Fn(&crate::capability::nvml::GpuSnapshot) -> Option<f64>,
 ) {
     let items: Vec<(&GpuIdentity, f64)> = snap
         .gpus
@@ -1981,7 +1981,7 @@ fn write_opt_gpu_u64(
     help: &str,
     kind: &str,
     snap: &NvmlTelemetrySnapshot,
-    value: impl Fn(&super::nvml::GpuSnapshot) -> Option<u64>,
+    value: impl Fn(&crate::capability::nvml::GpuSnapshot) -> Option<u64>,
 ) {
     let items: Vec<(&GpuIdentity, u64)> = snap
         .gpus
@@ -2050,7 +2050,7 @@ fn render_nvml_metrics(out: &mut String, snap: &NvmlTelemetrySnapshot) {
         let energy_gpus: Vec<_> = snap
             .gpus
             .iter()
-            .filter(|g| g.energy_source != super::nvml::EnergySource::Unavailable)
+            .filter(|g| g.energy_source != crate::capability::nvml::EnergySource::Unavailable)
             .collect();
         if !energy_gpus.is_empty() {
             let _ = writeln!(
@@ -2074,7 +2074,7 @@ fn render_nvml_metrics(out: &mut String, snap: &NvmlTelemetrySnapshot) {
                 "counter",
                 snap,
                 |g| {
-                    (g.energy_source != super::nvml::EnergySource::Unavailable)
+                    (g.energy_source != crate::capability::nvml::EnergySource::Unavailable)
                         .then_some(g.active_energy_joules_total)
                 },
             );
@@ -2085,7 +2085,7 @@ fn render_nvml_metrics(out: &mut String, snap: &NvmlTelemetrySnapshot) {
                 "counter",
                 snap,
                 |g| {
-                    (g.energy_source != super::nvml::EnergySource::Unavailable)
+                    (g.energy_source != crate::capability::nvml::EnergySource::Unavailable)
                         .then_some(g.idle_energy_joules_total)
                 },
             );
@@ -2545,7 +2545,7 @@ mod tests {
 
     #[tokio::test]
     async fn nvml_metrics_render_when_attached_and_slo_list_exposes_gpu_telemetry() {
-        use crate::server::nvml::{DEFAULT_SAMPLE_INTERVAL, NvmlSampler};
+        use crate::capability::nvml::{DEFAULT_SAMPLE_INTERVAL, NvmlSampler};
 
         let engine = testkit::engine(testkit::script("hello"));
         testkit::wait_for_state(&engine.handle(), EngineState::Ready);
@@ -2592,7 +2592,7 @@ mod tests {
 
     #[tokio::test]
     async fn nvml_metrics_render_per_gpu_uuid_labels_and_efficiency_families() {
-        use crate::server::nvml::{
+        use crate::capability::nvml::{
             EnergySource, GpuIdentity, GpuSnapshot, NvmlSampler, decode_throttle_reasons,
         };
 
@@ -2668,7 +2668,7 @@ mod tests {
 
     #[tokio::test]
     async fn nvml_metrics_omit_unavailable_energy_source_and_idle_zero_token_ratios() {
-        use crate::server::nvml::{EnergySource, GpuIdentity, GpuSnapshot, NvmlSampler};
+        use crate::capability::nvml::{EnergySource, GpuIdentity, GpuSnapshot, NvmlSampler};
 
         let engine = testkit::engine(testkit::script("ok"));
         testkit::wait_for_state(&engine.handle(), EngineState::Ready);

@@ -2560,8 +2560,8 @@ fn dir_bytes_recursive(path: &Path) -> u64 {
 #[test]
 #[ignore = "needs RAON_Q4_KM and an RTX 3090-class CUDA device; run with --ignored"]
 fn cuda_raon1_r5_256k_soak_qual() {
+    use crate::capability::nvml::NvmlEnergyMeter;
     use crate::sched::job::PrefixSource;
-    use crate::server::NvmlEnergyMeter;
     use std::time::Instant;
 
     let path = PathBuf::from(
@@ -3359,10 +3359,10 @@ fn cuda_raon1_r5_256k_soak_qual() {
 #[test]
 #[ignore = "needs RAON_Q4_KM and an RTX 3090-class CUDA device; run with --ignored"]
 fn cuda_raon1_r5_256k_below_wm_and_restart_qual() {
+    use crate::capability::nvml::NvmlEnergyMeter;
     use crate::family::kv_disk::KvCacheSettings;
     use crate::family::session::SaveKind;
     use crate::sched::job::PrefixSource;
-    use crate::server::NvmlEnergyMeter;
     use std::time::Instant;
 
     let path = PathBuf::from(
@@ -3788,8 +3788,8 @@ fn cuda_raon1_r5_256k_below_wm_and_restart_qual() {
 #[test]
 #[ignore = "needs RAON_Q4_KM and an RTX 3090-class CUDA device; run with --ignored"]
 fn cuda_raon1_r5_pipelined_restore_stage_profile() {
+    use crate::capability::nvml::NvmlEnergyMeter;
     use crate::sched::job::PrefixSource;
-    use crate::server::NvmlEnergyMeter;
     use std::time::Instant;
 
     let path = PathBuf::from(

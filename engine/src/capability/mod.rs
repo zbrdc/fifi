@@ -21,11 +21,17 @@
 //! failure for the rest of the process (`kernels::cuda`). Therefore a serving
 //! process must not call `probe`: it already reads the same facts through its
 //! own context at load time.
+//!
+//! `nvml` is the opt-in, read-only 1 Hz NVML telemetry sampler with serving
+//! energy-efficiency accounting. It measures hardware rather than a serving
+//! route, so the engine owns it: a caller feeds completed-request counters and
+//! reads snapshots.
 
 pub mod bundle;
 pub mod cli;
 pub mod effective;
 pub mod inspect;
+pub(crate) mod nvml;
 pub mod preflight;
 pub mod probe;
 // Gates with its caller: shared hardware fact descriptors and attention-split helpers used on

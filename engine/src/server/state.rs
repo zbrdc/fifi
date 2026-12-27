@@ -166,9 +166,9 @@ pub(crate) struct AppState {
     /// subprocess probe is cached, so the poll cannot spawn it more than once per TELEMETRY_TTL.
     telemetry: Mutex<Option<(std::time::Instant, serde_json::Value)>>,
     /// Lock-free completed-request token & phase-time counters for serving energy efficiency.
-    serving_counters: Arc<super::nvml::ServingTokenCounters>,
+    serving_counters: Arc<crate::capability::nvml::ServingTokenCounters>,
     /// Opt-in 1 Hz read-only NVML sampler (`FIFI_NVML_TELEMETRY=1`), set once at startup.
-    nvml: std::sync::OnceLock<Arc<super::nvml::NvmlSampler>>,
+    nvml: std::sync::OnceLock<Arc<crate::capability::nvml::NvmlSampler>>,
     /// Opt-in single-GPU dynamic model residency manager (`residency` config block).
     residency: Option<Arc<super::residency::ResidencyManager>>,
     /// The spell-check requests served at once. See `SPELL_CHECK_SLOTS`.
@@ -268,7 +268,7 @@ impl AppState {
             workers: Arc::new(super::supervisor::WorkerSupervisor::new()),
             supervised_engines: std::sync::atomic::AtomicBool::new(false),
             telemetry: Mutex::new(None),
-            serving_counters: Arc::new(super::nvml::ServingTokenCounters::new()),
+            serving_counters: Arc::new(crate::capability::nvml::ServingTokenCounters::new()),
             nvml: std::sync::OnceLock::new(),
             residency: None,
             spell_check_slots: Arc::new(tokio::sync::Semaphore::new(SPELL_CHECK_SLOTS)),
@@ -409,17 +409,17 @@ impl AppState {
     }
 
     /// Lock-free serving token & phase-time counters shared across all served routes.
-    pub(crate) fn serving_counters(&self) -> Arc<super::nvml::ServingTokenCounters> {
+    pub(crate) fn serving_counters(&self) -> Arc<crate::capability::nvml::ServingTokenCounters> {
         Arc::clone(&self.serving_counters)
     }
 
     /// Attaches the opt-in 1 Hz NVML telemetry sampler once at startup.
-    pub(crate) fn attach_nvml_telemetry(&self, sampler: Arc<super::nvml::NvmlSampler>) {
+    pub(crate) fn attach_nvml_telemetry(&self, sampler: Arc<crate::capability::nvml::NvmlSampler>) {
         let _ = self.nvml.set(sampler);
     }
 
     /// Returns the active opt-in NVML sampler, or `None` with `FIFI_NVML_TELEMETRY` off.
-    pub(crate) fn nvml_telemetry(&self) -> Option<&Arc<super::nvml::NvmlSampler>> {
+    pub(crate) fn nvml_telemetry(&self) -> Option<&Arc<crate::capability::nvml::NvmlSampler>> {
         self.nvml.get()
     }
 

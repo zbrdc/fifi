@@ -1,9 +1,9 @@
 //! Opt-in, read-only, low-frequency (1 Hz) native NVML GPU telemetry and
 //! serving energy-efficiency accounting.
 //!
-//! Activated by `FIFI_NVML_TELEMETRY=1` (default `0`). In the disabled state, the server
-//! loads no NVML library, spawns no background thread, and leaves the `/metrics` / `/v1/slo`
-//! outputs unchanged.
+//! Activated by `FIFI_NVML_TELEMETRY=1` (default `0`). In the disabled state, the process
+//! loads no NVML library, spawns no background thread, and leaves the server's `/metrics` and
+//! `/v1/slo` outputs unchanged.
 //!
 //! Design properties:
 //! - **Off the hot path**: a dedicated `nvml-telemetry` thread wakes once per second on a

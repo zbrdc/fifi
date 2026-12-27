@@ -142,8 +142,8 @@ pub fn run_cli(args: &[String]) -> Result<(), StartupError> {
             .map_err(|error| StartupError(error.describe()));
     }
     // Validate opt-in NVML telemetry flag early before model loading or port binding.
-    let _ =
-        super::nvml::read_nvml_telemetry_env().map_err(|error| StartupError(error.describe()))?;
+    let _ = crate::capability::nvml::read_nvml_telemetry_env()
+        .map_err(|error| StartupError(error.describe()))?;
     // Configure CUDA device scheduling before `build_config` (which can probe CUDA memory
     // for hub model selection) or `start_engines` initializes any primary context.
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
@@ -351,9 +351,11 @@ fn attach_nvml_telemetry(state: &Arc<AppState>) -> Result<(), StartupError> {
             })
         })
     });
-    if let Some(sampler) =
-        super::nvml::NvmlSampler::start_from_env(state.serving_counters(), has_active_work)
-            .map_err(|error| StartupError(error.describe()))?
+    if let Some(sampler) = crate::capability::nvml::NvmlSampler::start_from_env(
+        state.serving_counters(),
+        has_active_work,
+    )
+    .map_err(|error| StartupError(error.describe()))?
     {
         state.attach_nvml_telemetry(sampler);
     }
