@@ -808,10 +808,17 @@ pub(in crate::kernels::cuda) struct MambaSsdPrefillRaw<'b> {
     pub(in crate::kernels::cuda) fuse_gate: bool,
 }
 
-pub(in crate::kernels::cuda) fn mamba_ssd_prefill_launch(
-    stream: &RawStream,
-    call: &MambaSsdPrefillRaw<'_>,
-) -> Result<(), DeviceFailure> {
+struct SsdPrefillExtents {
+    state_bytes: usize,
+    conv_bytes: usize,
+    proj_bytes: usize,
+    out_bytes: usize,
+    head_bytes: usize,
+    s_scr_bytes: usize,
+    g_scr_bytes: usize,
+}
+
+fn check_ssd_prefill_scalars(call: &MambaSsdPrefillRaw<'_>) -> Result<(), DeviceFailure> {
     if call.n_rows == 0
         || call.num_heads == 0
         || call.num_heads > 65535
@@ -824,6 +831,10 @@ pub(in crate::kernels::cuda) fn mamba_ssd_prefill_launch(
     {
         return Err(invalid_argument());
     }
+    Ok(())
+}
+
+fn check_ssd_prefill_layout(call: &MambaSsdPrefillRaw<'_>) -> Result<usize, DeviceFailure> {
     let inner_size = call
         .num_heads
         .checked_mul(call.head_dim)
@@ -845,105 +856,150 @@ pub(in crate::kernels::cuda) fn mamba_ssd_prefill_launch(
     {
         return Err(invalid_argument());
     }
-    let state_bytes = inner_size
-        .checked_mul(call.state_size)
-        .and_then(|n| n.checked_mul(WORD_ALIGN))
-        .ok_or_else(invalid_argument)?;
-    let conv_bytes = call
-        .n_rows
-        .checked_mul(call.conv_dim)
-        .and_then(|n| n.checked_mul(WORD_ALIGN))
-        .ok_or_else(invalid_argument)?;
-    let proj_bytes = call
-        .n_rows
-        .checked_mul(call.proj_dim)
-        .and_then(|n| n.checked_mul(WORD_ALIGN))
-        .ok_or_else(invalid_argument)?;
-    let out_bytes = call
-        .n_rows
-        .checked_mul(inner_size)
-        .and_then(|n| n.checked_mul(WORD_ALIGN))
-        .ok_or_else(invalid_argument)?;
-    let head_bytes = call
-        .num_heads
-        .checked_mul(WORD_ALIGN)
-        .ok_or_else(invalid_argument)?;
-    let g_scr_bytes = MAMBA_SSD_MAX_CHUNKS
-        .checked_mul(call.num_heads)
-        .and_then(|n| n.checked_mul(MAMBA_SSD_CHUNK))
-        .and_then(|n| n.checked_mul(WORD_ALIGN))
-        .ok_or_else(invalid_argument)?;
-    let s_scr_bytes = g_scr_bytes
-        .checked_mul(call.state_size)
-        .ok_or_else(invalid_argument)?;
-    if !call.ssm_state.address().addr().is_multiple_of(16)
-        || !call.conv_out.address().addr().is_multiple_of(16)
-        || !call.s_scratch.address().addr().is_multiple_of(16)
-        || !call.g_scratch.address().addr().is_multiple_of(16)
-    {
+    Ok(inner_size)
+}
+
+impl SsdPrefillExtents {
+    fn from_call(call: &MambaSsdPrefillRaw<'_>) -> Result<Self, DeviceFailure> {
+        check_ssd_prefill_scalars(call)?;
+        let inner_size = check_ssd_prefill_layout(call)?;
+        let state_bytes = inner_size
+            .checked_mul(call.state_size)
+            .and_then(|n| n.checked_mul(WORD_ALIGN))
+            .ok_or_else(invalid_argument)?;
+        let conv_bytes = call
+            .n_rows
+            .checked_mul(call.conv_dim)
+            .and_then(|n| n.checked_mul(WORD_ALIGN))
+            .ok_or_else(invalid_argument)?;
+        let proj_bytes = call
+            .n_rows
+            .checked_mul(call.proj_dim)
+            .and_then(|n| n.checked_mul(WORD_ALIGN))
+            .ok_or_else(invalid_argument)?;
+        let out_bytes = call
+            .n_rows
+            .checked_mul(inner_size)
+            .and_then(|n| n.checked_mul(WORD_ALIGN))
+            .ok_or_else(invalid_argument)?;
+        let head_bytes = call
+            .num_heads
+            .checked_mul(WORD_ALIGN)
+            .ok_or_else(invalid_argument)?;
+        let g_scr_bytes = MAMBA_SSD_MAX_CHUNKS
+            .checked_mul(call.num_heads)
+            .and_then(|n| n.checked_mul(MAMBA_SSD_CHUNK))
+            .and_then(|n| n.checked_mul(WORD_ALIGN))
+            .ok_or_else(invalid_argument)?;
+        let s_scr_bytes = g_scr_bytes
+            .checked_mul(call.state_size)
+            .ok_or_else(invalid_argument)?;
+        Ok(Self {
+            state_bytes,
+            conv_bytes,
+            proj_bytes,
+            out_bytes,
+            head_bytes,
+            s_scr_bytes,
+            g_scr_bytes,
+        })
+    }
+}
+
+struct SsdPrefillSpans<'a> {
+    st: Span<'a>,
+    co: Span<'a>,
+    pr: Span<'a>,
+    db: Span<'a>,
+    al: Span<'a>,
+    dv: Span<'a>,
+    out: Span<'a>,
+    ss: Span<'a>,
+    gs: Span<'a>,
+    nf: Span<'a>,
+}
+
+fn span_apart_from(span: &Span<'_>, others: &[&Span<'_>]) -> bool {
+    for other in others {
+        if !span.apart(other) {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_ssd_prefill_disjoint(s: &SsdPrefillSpans<'_>) -> Result<(), DeviceFailure> {
+    let io = [&s.out, &s.co, &s.pr, &s.db, &s.al, &s.dv];
+    let ok = s.st.apart(&s.ss)
+        && s.st.apart(&s.gs)
+        && s.ss.apart(&s.gs)
+        && span_apart_from(&s.st, &io)
+        && span_apart_from(&s.ss, &io)
+        && span_apart_from(&s.gs, &io)
+        && s.out.apart(&s.co)
+        && s.out.apart(&s.pr)
+        && span_apart_from(&s.nf, &[&s.st, &s.out, &s.ss, &s.gs]);
+    if !ok {
         return Err(invalid_argument());
     }
-    let st = check_range(&call.ssm_state, state_bytes).ok_or_else(invalid_argument)?;
-    let co = check_range(&call.conv_out, conv_bytes).ok_or_else(invalid_argument)?;
-    let pr = check_range(&call.proj, proj_bytes).ok_or_else(invalid_argument)?;
-    let db = check_range(&call.dt_bias, head_bytes).ok_or_else(invalid_argument)?;
-    let al = check_range(&call.a_log, head_bytes).ok_or_else(invalid_argument)?;
-    let dv = check_range(&call.d, head_bytes).ok_or_else(invalid_argument)?;
-    let out = check_range(&call.out, out_bytes).ok_or_else(invalid_argument)?;
-    let ss = check_range(&call.s_scratch, s_scr_bytes).ok_or_else(invalid_argument)?;
-    let gs = check_range(&call.g_scratch, g_scr_bytes).ok_or_else(invalid_argument)?;
-    let nf = check_range(&call.nonfinite, WORD_ALIGN).ok_or_else(invalid_argument)?;
-    let apart = st.apart(&out)
-        && st.apart(&co)
-        && st.apart(&pr)
-        && st.apart(&db)
-        && st.apart(&al)
-        && st.apart(&dv)
-        && st.apart(&ss)
-        && st.apart(&gs)
-        && ss.apart(&gs)
-        && ss.apart(&out)
-        && ss.apart(&co)
-        && ss.apart(&pr)
-        && ss.apart(&db)
-        && ss.apart(&al)
-        && ss.apart(&dv)
-        && gs.apart(&out)
-        && gs.apart(&co)
-        && gs.apart(&pr)
-        && gs.apart(&db)
-        && gs.apart(&al)
-        && gs.apart(&dv)
-        && out.apart(&co)
-        && out.apart(&pr)
-        && nf.apart(&st)
-        && nf.apart(&out)
-        && nf.apart(&ss)
-        && nf.apart(&gs);
-    if !apart {
-        return Err(invalid_argument());
+    Ok(())
+}
+
+impl<'a> SsdPrefillSpans<'a> {
+    fn validate(
+        call: &MambaSsdPrefillRaw<'a>,
+        ext: &SsdPrefillExtents,
+    ) -> Result<(), DeviceFailure> {
+        if !call.ssm_state.address().addr().is_multiple_of(16)
+            || !call.conv_out.address().addr().is_multiple_of(16)
+            || !call.s_scratch.address().addr().is_multiple_of(16)
+            || !call.g_scratch.address().addr().is_multiple_of(16)
+        {
+            return Err(invalid_argument());
+        }
+        let spans = Self {
+            st: check_range(&call.ssm_state, ext.state_bytes).ok_or_else(invalid_argument)?,
+            co: check_range(&call.conv_out, ext.conv_bytes).ok_or_else(invalid_argument)?,
+            pr: check_range(&call.proj, ext.proj_bytes).ok_or_else(invalid_argument)?,
+            db: check_range(&call.dt_bias, ext.head_bytes).ok_or_else(invalid_argument)?,
+            al: check_range(&call.a_log, ext.head_bytes).ok_or_else(invalid_argument)?,
+            dv: check_range(&call.d, ext.head_bytes).ok_or_else(invalid_argument)?,
+            out: check_range(&call.out, ext.out_bytes).ok_or_else(invalid_argument)?,
+            ss: check_range(&call.s_scratch, ext.s_scr_bytes).ok_or_else(invalid_argument)?,
+            gs: check_range(&call.g_scratch, ext.g_scr_bytes).ok_or_else(invalid_argument)?,
+            nf: check_range(&call.nonfinite, WORD_ALIGN).ok_or_else(invalid_argument)?,
+        };
+        check_ssd_prefill_disjoint(&spans)
     }
+}
+
+pub(in crate::kernels::cuda) fn mamba_ssd_prefill_launch(
+    stream: &RawStream,
+    call: &MambaSsdPrefillRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let ext = SsdPrefillExtents::from_call(call)?;
+    SsdPrefillSpans::validate(call, &ext)?;
     let mut stage = STAGE_NONE;
     let code = unsafe {
         mamba_ssd_prefill_raw(
             call.ssm_state.address().cast(),
-            state_bytes,
+            ext.state_bytes,
             call.conv_out.address().cast(),
-            conv_bytes,
+            ext.conv_bytes,
             call.proj.address().cast(),
-            proj_bytes,
+            ext.proj_bytes,
             call.dt_bias.address().cast(),
-            head_bytes,
+            ext.head_bytes,
             call.a_log.address().cast(),
-            head_bytes,
+            ext.head_bytes,
             call.d.address().cast(),
-            head_bytes,
+            ext.head_bytes,
             call.out.address().cast(),
-            out_bytes,
+            ext.out_bytes,
             call.s_scratch.address().cast(),
-            s_scr_bytes,
+            ext.s_scr_bytes,
             call.g_scratch.address().cast(),
-            g_scr_bytes,
+            ext.g_scr_bytes,
             call.nonfinite.address().cast(),
             call.n_rows,
             call.num_heads,
