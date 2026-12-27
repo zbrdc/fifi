@@ -1518,16 +1518,16 @@ fn plan_nemotron_h_moe_demand_with(
         host_persistent_bytes,
     ) = if cuda_route {
         // Matches nemotron_h_moe::serve::start_cuda_engine (token_embd stays in embed reserve).
-        #[cfg(any(test, feature = "native-cuda"))]
+        #[cfg(feature = "native-cuda")]
         let dense_owned = crate::family::step::recipe::dense_tensors(
             &spec.recipe_layers(),
             Some("output.weight"),
         );
-        #[cfg(any(test, feature = "native-cuda"))]
+        #[cfg(feature = "native-cuda")]
         let dense_set_owned: HashSet<&str> = dense_owned.iter().map(String::as_str).collect();
-        #[cfg(any(test, feature = "native-cuda"))]
+        #[cfg(feature = "native-cuda")]
         let dense_set = Some(&dense_set_owned);
-        #[cfg(not(any(test, feature = "native-cuda")))]
+        #[cfg(not(feature = "native-cuda"))]
         let dense_set: Option<&HashSet<&str>> = None;
         let (dense_bytes, expert_bytes, expansion_bytes, _, summary) =
             account_gguf_split_tensors(&header, dense_set, &["token_embd.weight"], true)
