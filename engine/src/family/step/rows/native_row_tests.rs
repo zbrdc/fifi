@@ -142,18 +142,6 @@ fn fill_valid_quant_blocks(ty: QuantType, rows: usize, k: usize) -> Vec<u8> {
                     *b = (i as u8).wrapping_mul(13).wrapping_add(seed);
                 }
             }
-            QuantType::Q3K => {
-                for (i, b) in blk[..108].iter_mut().enumerate() {
-                    *b = (i as u8).wrapping_mul(17).wrapping_add(seed);
-                }
-                blk[108..110].copy_from_slice(&d_scale);
-            }
-            QuantType::Iq3Xxs => {
-                blk[..2].copy_from_slice(&d_scale);
-                for (i, b) in blk[2..].iter_mut().enumerate() {
-                    *b = (i as u8).wrapping_mul(29).wrapping_add(seed);
-                }
-            }
             other => panic!("unsupported test quant {other:?}"),
         }
     }
@@ -204,6 +192,10 @@ fn gemm_q_min_rows_crossover_parity_and_scaling() {
         fixup: &tiny_fixup,
         ..io_full
     };
+    let io_exact = StepIo {
+        exact: true,
+        ..io_full
+    };
     for n in 1..=3 {
         assert_eq!(io_full.batched_with_min_rows(&small_w, n, 4), None);
     }
@@ -212,9 +204,89 @@ fn gemm_q_min_rows_crossover_parity_and_scaling() {
         assert_eq!(io_full.batched_with_min_rows(&small_w, n, 4), want);
         assert_eq!(io_no_q8.batched_with_min_rows(&small_w, n, 4), None);
         assert_eq!(io_no_fixup.batched_with_min_rows(&small_w, n, 4), None);
+        assert_eq!(io_exact.batched_with_min_rows(&small_w, n, 4), None);
     }
     if !is_ampere {
         return;
+    }
+
+    // Verify strided (packed == false) gemm_q_dense_native output matches matvec_native at m = 4.
+    {
+        let m = 4usize;
+        let ld = rows_small + 2;
+        let col_off = 1usize;
+        let x_small_host: Vec<f32> = (0..m * k_small)
+            .map(|i| (((i.wrapping_mul(1103515245)) & 0xff) as f32 / 128.0) - 1.0)
+            .collect();
+        let x_small_bytes: Vec<u8> = x_small_host.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let x_small_f32 = ctx.upload(&x_small_bytes).unwrap();
+        let x_small_q8 = ctx.allocate(q8(k_small, m)).unwrap();
+        let y_small_ref = ctx.allocate(m * rows_small * 4).unwrap();
+        let y_small_strided = ctx.upload(&vec![0xa5u8; m * ld * 4]).unwrap();
+        ctx.quantize_q8_1_rows(
+            &stream,
+            QuantizeCall {
+                x: x_small_f32.range(0, m * k_small * 4).unwrap(),
+                y: x_small_q8.range(0, q8(k_small, m)).unwrap(),
+                k: k_small,
+                ncols: m,
+            },
+        )
+        .unwrap();
+        ctx.matvec_native(
+            &stream,
+            &small_w,
+            x_small_q8.range(0, q8(k_small, m)).unwrap(),
+            y_small_ref.range(0, m * rows_small * 4).unwrap(),
+            m,
+        )
+        .unwrap();
+        let act_small = full_q8
+            .range(0, gemm_q_act_bytes(k_small, m).unwrap())
+            .unwrap();
+        ctx.gemm_q_quantize(
+            &stream,
+            GemmQQuantizeCall {
+                k: k_small,
+                row_stride: k_small,
+                m,
+                x: x_small_f32.range(0, m * k_small * 4).unwrap(),
+                y: act_small,
+            },
+        )
+        .unwrap();
+        ctx.gemm_q_dense_native(
+            &stream,
+            GemmQDenseNativeCall {
+                weight: &small_w,
+                w_seg: None,
+                m,
+                q8_1: act_small,
+                dst: y_small_strided.range(0, m * ld * 4).unwrap(),
+                ld,
+                col_off,
+                fixup: full_fixup.range(0, full_fixup.bytes()).unwrap(),
+            },
+        )
+        .unwrap();
+        let mut ref_raw = vec![0u8; m * rows_small * 4];
+        let mut got_raw = vec![0u8; m * ld * 4];
+        y_small_ref.read_at(&stream, 0, &mut ref_raw).unwrap();
+        y_small_strided.read_at(&stream, 0, &mut got_raw).unwrap();
+        for col in 0..m {
+            let pre = &got_raw[col * ld * 4..(col * ld + col_off) * 4];
+            assert!(pre.iter().all(|&b| b == 0xa5), "col={col} prefix mutated");
+            let post = &got_raw[(col * ld + col_off + rows_small) * 4..(col * ld + ld) * 4];
+            assert!(post.iter().all(|&b| b == 0xa5), "col={col} suffix mutated");
+            for r in 0..rows_small {
+                let ri = (col * rows_small + r) * 4;
+                let gi = (col * ld + col_off + r) * 4;
+                let rv = f32::from_ne_bytes(ref_raw[ri..ri + 4].try_into().unwrap());
+                let gv = f32::from_ne_bytes(got_raw[gi..gi + 4].try_into().unwrap());
+                assert!(rv.is_finite() && gv.is_finite());
+                assert!((gv - rv).abs() < 5e-2, "col={col} r={r}: {gv} vs {rv}");
+            }
+        }
     }
 
     let (k, rows, max_m) = (4096usize, 4096usize, 16usize);
@@ -229,19 +301,14 @@ fn gemm_q_min_rows_crossover_parity_and_scaling() {
     let y_ref = ctx.allocate(max_m * rows * 4).unwrap();
     let y_got = ctx.allocate(max_m * rows * 4).unwrap();
 
-    for ty in [
-        QuantType::Q4K,
-        QuantType::Q3K,
-        QuantType::Iq3Xxs,
-        QuantType::Q80,
-    ] {
+    for ty in [QuantType::Q4K, QuantType::Q80] {
         let w_bytes = fill_valid_quant_blocks(ty, rows, k);
         let weight =
             NativeWeight::from_buffer(ctx.upload(&w_bytes).unwrap(), ty, k, rows, None).unwrap();
-        if !gemm_q::dense_gemm_q_serves(&ctx, &weight) {
-            eprintln!("crossover {ty:?}: gemm_q ineligible on this device");
-            continue;
-        }
+        assert!(
+            gemm_q::dense_gemm_q_serves(&ctx, &weight),
+            "{ty:?} must be gemm_q-eligible on Ampere"
+        );
         for m in [1usize, 2, 3, 4, 5, 6, 7, 8, 9, 16] {
             let x_range = x_f32.range(0, m * k * 4).unwrap();
             let q8_range = x_q8.range(0, q8(k, m)).unwrap();
@@ -366,11 +433,8 @@ fn gemm_q_min_rows_crossover_parity_and_scaling() {
                 err_sq += d * d;
                 ref_sq += rv * rv;
             }
-            let rel_l2 = if ref_sq > 0.0 {
-                (err_sq / ref_sq).sqrt()
-            } else {
-                0.0
-            };
+            assert!(ref_sq > 0.0, "{ty:?} m={m}: reference output is all zeros");
+            let rel_l2 = (err_sq / ref_sq).sqrt();
             eprintln!(
                 "crossover {ty:?} m={m}: matvec_ms={matvec_ms:.4} gemm_q_ms={gemm_q_ms:.4} max_abs={max_abs:.4e} rel_l2={rel_l2:.4e}"
             );

@@ -1290,6 +1290,7 @@ pub(crate) fn parse_gemm_q_min_rows(
     if text.eq_ignore_ascii_case("0")
         || text.eq_ignore_ascii_case("off")
         || text.eq_ignore_ascii_case("false")
+        || text.eq_ignore_ascii_case("no")
     {
         return Ok(GEMM_Q_MIN_ROWS_DEFAULT);
     }
@@ -1304,18 +1305,6 @@ pub(crate) fn parse_gemm_q_min_rows(
         ));
     }
     Ok(parsed)
-}
-
-/// Resolve `FIFI_CUDA_GEMM_Q_MIN_ROWS`, failing closed to `GEMM_Q_MIN_ROWS_DEFAULT`.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "pure fail-closed resolver exercised by host tests"
-    )
-)]
-pub(crate) fn resolve_gemm_q_min_rows(raw: Option<&str>, qualified_default: usize) -> usize {
-    parse_gemm_q_min_rows(raw, qualified_default).unwrap_or(GEMM_Q_MIN_ROWS_DEFAULT)
 }
 
 /// Decide whether a non-exact dense projection uses `gemm_q` below `matvec_rows`.
@@ -1337,8 +1326,10 @@ pub(crate) fn admits_gemm_q_below_matvec(
 fn gemm_q_min_rows() -> usize {
     static CACHED: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
-        let raw = std::env::var(GEMM_Q_MIN_ROWS_ENV).ok();
-        match parse_gemm_q_min_rows(raw.as_deref(), GEMM_Q_MIN_ROWS_DEFAULT) {
+        let raw = std::env::var_os(GEMM_Q_MIN_ROWS_ENV);
+        let parsed = crate::env_switch::parse_opt_utf8(GEMM_Q_MIN_ROWS_ENV, raw.as_deref())
+            .and_then(|opt| parse_gemm_q_min_rows(opt, GEMM_Q_MIN_ROWS_DEFAULT));
+        match parsed {
             Ok(v) => v,
             Err(msg) => {
                 eprintln!("fifi: {msg}; falling back to {GEMM_Q_MIN_ROWS_DEFAULT}");
@@ -5926,6 +5917,9 @@ impl StepIo<'_, Cuda> {
         if n > MATVEC_ROWS {
             return gemm_q::dense_product(self.ctx, weight);
         }
+        if self.exact || n < min_rows {
+            return None;
+        }
         let capable = gemm_q::dense_gemm_q_serves(self.ctx, weight);
         let fits = self.has_gemm_q_scratch(weight.k(), n);
         if admits_gemm_q_below_matvec(n, min_rows, MATVEC_ROWS, capable, fits) {
@@ -9494,7 +9488,7 @@ mod gemm_q_min_rows_tests {
         assert_eq!(parse_gemm_q_min_rows(None, 9), Ok(9));
         assert_eq!(parse_gemm_q_min_rows(Some(""), 4), Ok(4));
         assert_eq!(parse_gemm_q_min_rows(Some("   "), 4), Ok(4));
-        for rollback in ["0", "off", "OFF", "false", "False"] {
+        for rollback in ["0", "off", "OFF", "false", "False", "no", "NO"] {
             assert_eq!(parse_gemm_q_min_rows(Some(rollback), 4), Ok(9));
         }
         for valid in 2..=9 {
@@ -9502,8 +9496,9 @@ mod gemm_q_min_rows_tests {
             assert_eq!(parse_gemm_q_min_rows(Some(&text), 9), Ok(valid));
         }
         for bad in ["1", "10", "-1", "abc"] {
-            assert!(parse_gemm_q_min_rows(Some(bad), 4).is_err(), "{bad:?}");
-            assert_eq!(resolve_gemm_q_min_rows(Some(bad), 4), 9);
+            let parsed = parse_gemm_q_min_rows(Some(bad), 4);
+            assert!(parsed.is_err(), "{bad:?}");
+            assert_eq!(parsed.unwrap_or(GEMM_Q_MIN_ROWS_DEFAULT), 9);
         }
     }
 
