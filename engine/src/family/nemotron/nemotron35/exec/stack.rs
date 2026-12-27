@@ -615,12 +615,26 @@ impl<S: WeightSource> NemotronStack<S> {
         self.working.as_ref().unwrap_or(&self.pristine)
     }
 
-    pub(in super::super) fn device_memory_bytes(&self) -> Result<Option<(u64, u64)>, EngError> {
+    pub(in super::super) fn resolve_resource_ledger(
+        &self,
+    ) -> Result<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>, EngError> {
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         if let StackProjector::Cuda(cuda) = &*self.shared.projector.borrow() {
-            return cuda.device_memory_info().map(Some);
+            let ctx = cuda.context();
+            let dev_key = if ctx.is_integrated().unwrap_or(false) {
+                "unified".to_owned()
+            } else {
+                ctx.physical_device_key()
+            };
+            let (ledger, _) =
+                crate::family::mem::resource_ledger::ResourceLedger::shared_or_insert_for_device(
+                    &dev_key,
+                    || crate::family::mem::resource_ledger::ResourceLedger::cuda_arc(ctx),
+                )?;
+            ledger.check_stepper_worker_grant(&dev_key)?;
+            return Ok(ledger);
         }
-        Ok(None)
+        Ok(crate::family::mem::resource_ledger::ResourceLedger::host_arc())
     }
 
     pub(in super::super) fn bind_resource_ledger(
@@ -646,13 +660,16 @@ impl<S: WeightSource> NemotronStack<S> {
                     None => {
                         let owner = ledger.register_owner(
                             crate::family::mem::resource_ledger::ResourceOwnerKind::Engine,
-                            "f32_mamba_mirror",
+                            "nemotron35_cuda",
                         );
                         *slot = Some((std::sync::Arc::clone(ledger), owner));
                         owner
                     }
                 }
             };
+            if let StackProjector::Cuda(cuda) = &mut *self.shared.projector.borrow_mut() {
+                cuda.bind_resource_ledger(ledger, owner);
+            }
             if let Some(m) = self.device_mamba.borrow_mut().as_mut() {
                 m.bind_resource_ledger(ledger, owner);
             }

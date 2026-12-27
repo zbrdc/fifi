@@ -21,6 +21,10 @@ use std::{
 use crate::{
     EngError,
     family::{
+        mem::resource_ledger::{
+            CommittedAllocation, LedgerReservation, PhysicalMemoryDomain, ResourceCategory,
+            ResourceLedger, ResourceOwnerId,
+        },
         project::Projector,
         step::mamba::{
             F32MambaDeviceStep, F32MambaHostPair, F32MambaLinear, F32MambaMirror, F32MambaWeights,
@@ -40,6 +44,7 @@ struct CachedWeight {
     tensor: Tensor,
     buffer: DeviceBuffer,
     bytes: u64,
+    ledger_hold: Option<CommittedAllocation>,
 }
 
 /// One admitted device-resident packed pair. The key is a caller-assigned
@@ -53,6 +58,7 @@ struct CachedPacked {
     device_packed: DeviceBuffer,
     device_scale: DeviceBuffer,
     bytes: u64,
+    ledger_hold: Option<CommittedAllocation>,
 }
 
 /// One packed expert pair that stays on the device for the whole run (a GPU-resident MoE layer
@@ -62,6 +68,7 @@ struct ResidentPacked {
     device_scale: DeviceBuffer,
     weight_scale_2: f32,
     bytes: u64,
+    ledger_hold: Option<CommittedAllocation>,
 }
 
 /// Cumulative wall time of the device entry points, for the per-token split of the hybrid.
@@ -118,6 +125,8 @@ struct ResidentShared {
     scale_down: DeviceBuffer,
     ws_down: f32,
     shape_down: [u32; 2],
+    bytes: u64,
+    ledger_hold: Option<CommittedAllocation>,
 }
 
 /// One dense weight, device-resident in stored code form (FP8 or BF16).
@@ -127,6 +136,7 @@ struct ResidentF8 {
     shape: [usize; 2],
     /// True when the codes are BF16 (bf16_matvec computes; scale unused).
     is_bf16: bool,
+    ledger_hold: Option<CommittedAllocation>,
 }
 
 /// One LRU identity across both cache maps.
@@ -165,6 +175,7 @@ pub(crate) struct CudaProjector {
     resident_experts_only: bool,
     /// Device bytes the pinned staging slot of the admitted maximum payload can take.
     stage_bytes: u64,
+    ledger: Option<(std::sync::Arc<ResourceLedger>, ResourceOwnerId)>,
     clock: Rc<CallClock>,
 }
 
@@ -177,15 +188,18 @@ pub(crate) struct PackedExpertView<'a> {
     pub bytes: u64,
 }
 
-fn parse_device_chain_env() -> bool {
-    std::env::var("NEM35_DEVICE_CHAIN")
-        .ok()
-        .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
-            "1" | "on" | "true" | "yes" => Some(true),
-            "0" | "off" | "false" | "no" => Some(false),
-            _ => None,
-        })
-        .unwrap_or(false)
+pub(crate) const DEVICE_CHAIN_ENV: &str = "NEM35_DEVICE_CHAIN";
+
+fn parse_device_chain_value(raw: Option<&std::ffi::OsStr>) -> Result<bool, EngError> {
+    let text =
+        crate::env_switch::parse_opt_utf8(DEVICE_CHAIN_ENV, raw).map_err(EngError::BadRequest)?;
+    let parsed = crate::env_switch::parse_tri_state_bool(DEVICE_CHAIN_ENV, text, true)
+        .map_err(EngError::BadRequest)?;
+    Ok(parsed.unwrap_or(false))
+}
+
+fn parse_device_chain_env() -> Result<bool, EngError> {
+    parse_device_chain_value(std::env::var_os(DEVICE_CHAIN_ENV).as_deref())
 }
 
 /// Admission and timing guard for one projection launched through the
@@ -228,15 +242,21 @@ impl CudaProjector {
         if !weight_scale_2.is_finite() || weight_scale_2 <= 0.0 {
             return Err(invalid("weight_scale_2 must be finite and positive"));
         }
-        let pair_bytes = u64::try_from(packed.len().saturating_add(scale.len()))
-            .map_err(|_| invalid("packed pair exceeds u64"))?;
+        let pair_bytes = u64::try_from(
+            packed
+                .len()
+                .checked_add(scale.len())
+                .ok_or_else(|| invalid("packed pair size overflow"))?,
+        )
+        .map_err(|_| invalid("packed pair exceeds u64"))?;
         if pair_bytes > self.cache_budget {
             return Err(invalid("packed pair exceeds the admitted cache budget"));
         }
+        self.evict_for(pair_bytes);
+        let reservation = self.try_reserve_device(ResourceCategory::ExpertWeights, pair_bytes)?;
         accounting::record_upload(Category::Routed, packed.len() + scale.len());
         let device_packed = self.timed_upload(packed)?;
         let device_scale = self.timed_upload(scale)?;
-        self.evict_for(pair_bytes);
         self.cached_bytes += pair_bytes;
         self.lru.push_back(CacheKey::Packed(key));
         self.packed_cache.insert(
@@ -248,6 +268,7 @@ impl CudaProjector {
                 device_packed,
                 device_scale,
                 bytes: pair_bytes,
+                ledger_hold: reservation.map(LedgerReservation::commit),
             },
         );
         Ok(())
@@ -276,6 +297,14 @@ impl CudaProjector {
         let up_cols = usize::try_from(shape_up[1]).map_err(|_| invalid("col count"))?;
         self.limits.check_shape([up_rows, up_cols])?;
         self.limits.check_packed(packed_up.len(), scale_up.len())?;
+        let bytes = packed_up
+            .len()
+            .checked_add(scale_up.len())
+            .and_then(|n| n.checked_add(packed_down.len()))
+            .and_then(|n| n.checked_add(scale_down.len()))
+            .ok_or_else(|| invalid("shared expert size overflow"))?;
+        let bytes = u64::try_from(bytes).map_err(|_| invalid("shared expert size exceeds u64"))?;
+        let reservation = self.try_reserve_device(ResourceCategory::DenseWeights, bytes)?;
         let d_pu = self.context.upload(packed_up)?;
         let d_su = self.context.upload(scale_up)?;
         let d_pd = self.context.upload(packed_down)?;
@@ -291,6 +320,8 @@ impl CudaProjector {
                 scale_down: d_sd,
                 ws_down,
                 shape_down,
+                bytes,
+                ledger_hold: reservation.map(LedgerReservation::commit),
             },
         );
         Ok(())
@@ -579,6 +610,79 @@ impl CudaProjector {
         Ok(ProjectionGuard { _timer })
     }
 
+    fn try_reserve_device(
+        &self,
+        category: ResourceCategory,
+        bytes: u64,
+    ) -> Result<Option<LedgerReservation>, EngError> {
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let Some((ledger, owner)) = &self.ledger else {
+            return Ok(None);
+        };
+        // Pass DiscreteDevice directly so unified ledgers enforce accelerator_budget_bytes.
+        ledger
+            .try_reserve(
+                *owner,
+                PhysicalMemoryDomain::DiscreteDevice,
+                category,
+                bytes,
+            )
+            .map(Some)
+            .map_err(|e| {
+                EngError::BadRequest(format!(
+                    "nemotron35 cuda projector: VRAM ledger reserve failed ({bytes} B): {e}"
+                ))
+            })
+    }
+
+    /// Binds this projector to `ledger` under `owner` and adopts already-resident entries.
+    pub(crate) fn bind_resource_ledger(
+        &mut self,
+        ledger: &std::sync::Arc<ResourceLedger>,
+        owner: ResourceOwnerId,
+    ) {
+        if let Some((existing, _)) = &self.ledger {
+            assert!(
+                std::sync::Arc::ptr_eq(existing, ledger),
+                "CudaProjector already bound to a different ResourceLedger"
+            );
+            return;
+        }
+        self.ledger = Some((std::sync::Arc::clone(ledger), owner));
+        // Adopt pre-existing allocations using DiscreteDevice so unified ledgers track accelerator usage.
+        let adopt = |hold: &mut Option<CommittedAllocation>, cat, bytes| {
+            if hold.is_none() {
+                *hold = Some(ledger.adopt_preallocated(
+                    owner,
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    cat,
+                    bytes,
+                ));
+            }
+        };
+        for e in self.resident_f8.values_mut() {
+            adopt(
+                &mut e.ledger_hold,
+                ResourceCategory::DenseWeights,
+                e.codes.bytes() as u64,
+            );
+        }
+        for e in self.resident_shared.values_mut() {
+            adopt(&mut e.ledger_hold, ResourceCategory::DenseWeights, e.bytes);
+        }
+        for e in self.weight_cache.values_mut() {
+            adopt(&mut e.ledger_hold, ResourceCategory::DenseWeights, e.bytes);
+        }
+        for e in self.resident_packed.values_mut() {
+            adopt(&mut e.ledger_hold, ResourceCategory::ExpertWeights, e.bytes);
+        }
+        for e in self.packed_cache.values_mut() {
+            adopt(&mut e.ledger_hold, ResourceCategory::ExpertWeights, e.bytes);
+        }
+    }
+
     /// Loads one dense weight as device-resident codes (FP8 or BF16).
     /// Uploads once; `is_bf16` dispatches the compute kernel.
     #[allow(clippy::too_many_arguments, reason = "mirrors the weight shape")]
@@ -594,6 +698,8 @@ impl CudaProjector {
             return Ok(());
         }
         self.context.ensure_usable()?;
+        let bytes = u64::try_from(codes.len()).map_err(|_| invalid("dense weight exceeds u64"))?;
+        let reservation = self.try_reserve_device(ResourceCategory::DenseWeights, bytes)?;
         let buffer = self.context.upload(codes)?;
         self.resident_f8.insert(
             name.to_owned(),
@@ -602,6 +708,7 @@ impl CudaProjector {
                 scale,
                 shape,
                 is_bf16,
+                ledger_hold: reservation.map(LedgerReservation::commit),
             },
         );
         Ok(())
@@ -761,16 +868,25 @@ impl CudaProjector {
         if self.resident_packed.contains_key(&key) {
             return Err(invalid("resident expert key loaded twice"));
         }
+        let pair_bytes = u64::try_from(
+            packed
+                .len()
+                .checked_add(scale.len())
+                .ok_or_else(|| invalid("resident expert size overflow"))?,
+        )
+        .map_err(|_| invalid("resident expert size exceeds u64"))?;
+        let reservation = self.try_reserve_device(ResourceCategory::ExpertWeights, pair_bytes)?;
         let device_packed = self.timed_upload(packed)?;
         let device_scale = self.timed_upload(scale)?;
-        self.resident_bytes += (packed.len() + scale.len()) as u64;
+        self.resident_bytes = self.resident_bytes.saturating_add(pair_bytes);
         self.resident_packed.insert(
             key,
             ResidentPacked {
                 device_packed,
                 device_scale,
                 weight_scale_2,
-                bytes: u64::try_from(packed.len().saturating_add(scale.len())).unwrap_or(u64::MAX),
+                bytes: pair_bytes,
+                ledger_hold: reservation.map(LedgerReservation::commit),
             },
         );
         Ok(())
@@ -815,15 +931,6 @@ impl CudaProjector {
     pub(crate) fn free_device_bytes(&self) -> Result<u64, EngError> {
         let info = self.context.memory_info()?;
         u64::try_from(info.free).map_err(|_| invalid("free device memory exceeds u64"))
-    }
-
-    /// Total and free device memory in bytes as the driver reports it.
-    pub(crate) fn device_memory_info(&self) -> Result<(u64, u64), EngError> {
-        let info = self.context.memory_info()?;
-        let total = u64::try_from(info.total).map_err(|_| invalid("device memory exceeds u64"))?;
-        let free =
-            u64::try_from(info.free).map_err(|_| invalid("free device memory exceeds u64"))?;
-        Ok((total, free))
     }
 
     pub(crate) fn stage_bytes(&self) -> u64 {
@@ -891,6 +998,7 @@ impl CudaProjector {
     }
 
     pub(crate) fn new(admission: CudaAdmission) -> Result<Self, EngError> {
+        let device_chain_enabled = parse_device_chain_env()?;
         let limits = admission.transfer_limits();
         let max_payload = admission.max_payload();
         let workspace = admission.workspace().clone();
@@ -909,7 +1017,7 @@ impl CudaProjector {
             resident_f8: HashMap::new(),
             f8_pointer_map: HashMap::new(),
             mamba_runner: None,
-            device_chain_enabled: parse_device_chain_env(),
+            device_chain_enabled,
             device_mamba_steps: std::cell::Cell::new(0),
             grouped_launches: std::cell::Cell::new(0),
             lru: VecDeque::new(),
@@ -920,6 +1028,7 @@ impl CudaProjector {
             resident_bytes: 0,
             resident_experts_only: false,
             stage_bytes: u64::try_from(max_payload).unwrap_or(u64::MAX),
+            ledger: None,
             clock: Rc::new(CallClock::default()),
         })
     }
@@ -1075,16 +1184,21 @@ impl CudaProjector {
         let result = resident(&self.context, &buffer, shape);
         if result.is_ok() && byte_len <= self.cache_budget {
             self.evict_for(byte_len);
-            self.cached_bytes += byte_len;
-            self.lru.push_back(CacheKey::F32(key));
-            self.weight_cache.insert(
-                key,
-                CachedWeight {
-                    tensor: weight.clone(),
-                    buffer,
-                    bytes: byte_len,
-                },
-            );
+            if let Ok(reservation) =
+                self.try_reserve_device(ResourceCategory::DenseWeights, byte_len)
+            {
+                self.cached_bytes += byte_len;
+                self.lru.push_back(CacheKey::F32(key));
+                self.weight_cache.insert(
+                    key,
+                    CachedWeight {
+                        tensor: weight.clone(),
+                        buffer,
+                        bytes: byte_len,
+                        ledger_hold: reservation.map(LedgerReservation::commit),
+                    },
+                );
+            }
         }
         result
     }
@@ -1166,19 +1280,24 @@ impl Projector for CudaProjector {
             && !std::env::var_os("NEM35_NO_PACKED_CACHE").is_some_and(|v| v == "1");
         if result.is_ok() && cache_enabled && pair_bytes <= self.cache_budget {
             self.evict_for(pair_bytes);
-            self.cached_bytes += pair_bytes;
-            self.lru.push_back(CacheKey::Packed(key));
-            self.packed_cache.insert(
-                key,
-                CachedPacked {
-                    packed: packed.to_vec(),
-                    scale: scale.to_vec(),
-                    weight_scale_2,
-                    device_packed,
-                    device_scale,
-                    bytes: pair_bytes,
-                },
-            );
+            if let Ok(reservation) =
+                self.try_reserve_device(ResourceCategory::ExpertWeights, pair_bytes)
+            {
+                self.cached_bytes += pair_bytes;
+                self.lru.push_back(CacheKey::Packed(key));
+                self.packed_cache.insert(
+                    key,
+                    CachedPacked {
+                        packed: packed.to_vec(),
+                        scale: scale.to_vec(),
+                        weight_scale_2,
+                        device_packed,
+                        device_scale,
+                        bytes: pair_bytes,
+                        ledger_hold: reservation.map(LedgerReservation::commit),
+                    },
+                );
+            }
         }
         result
     }
@@ -1945,5 +2064,182 @@ mod tests {
             Some(host_f32.sample(&full).unwrap())
         );
         assert_eq!(dev_f32.rng_state(), host_f32.rng_state());
+    }
+
+    #[test]
+    fn parse_device_chain_value_validates_tri_state_and_fails_closed() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        assert!(!super::parse_device_chain_value(None).unwrap());
+        assert!(!super::parse_device_chain_value(Some(OsStr::new(""))).unwrap());
+        assert!(!super::parse_device_chain_value(Some(OsStr::new("   "))).unwrap());
+        for truthy in ["1", "on", "TRUE", " Yes "] {
+            assert!(
+                super::parse_device_chain_value(Some(OsStr::new(truthy))).unwrap(),
+                "expected true for {truthy:?}"
+            );
+        }
+        for falsy in ["0", "off", "FALSE", " No "] {
+            assert!(
+                !super::parse_device_chain_value(Some(OsStr::new(falsy))).unwrap(),
+                "expected false for {falsy:?}"
+            );
+        }
+        for invalid in ["ture", "2", "auto"] {
+            let err = super::parse_device_chain_value(Some(OsStr::new(invalid))).unwrap_err();
+            match err {
+                EngError::BadRequest(msg) => assert!(
+                    msg.contains(super::DEVICE_CHAIN_ENV),
+                    "missing switch name in {msg}"
+                ),
+                other => panic!("expected BadRequest for {invalid:?}, got {other:?}"),
+            }
+        }
+        let non_utf8 = OsStr::from_bytes(b"\xff");
+        let err = super::parse_device_chain_value(Some(non_utf8)).unwrap_err();
+        match err {
+            EngError::BadRequest(msg) => assert!(
+                msg.contains(super::DEVICE_CHAIN_ENV),
+                "missing switch name in {msg}"
+            ),
+            other => panic!("expected BadRequest for non-UTF-8, got {other:?}"),
+        }
+    }
+
+    fn packed_cached_projector(
+        max_shape: [u64; 2],
+        cache_bytes: u64,
+        packed_pair_bytes: u64,
+    ) -> CudaProjector {
+        use crate::{
+            family::nemotron::nemotron35::admission::{
+                self, ACTIVATION_WORKSPACE_BYTES,
+                cuda::{CudaPlanInput, admit_cuda_plan},
+            },
+            memory::MemoryPolicy,
+        };
+        let largest = max_shape[0]
+            .checked_mul(max_shape[1])
+            .and_then(|elements| elements.checked_mul(4))
+            .unwrap();
+        let host_base_bytes = largest
+            .checked_mul(4)
+            .and_then(|copies| copies.checked_add(ACTIVATION_WORKSPACE_BYTES))
+            .unwrap()
+            .saturating_add(cache_bytes)
+            .saturating_add(packed_pair_bytes);
+        let admission = admit_cuda_plan(
+            CudaPlanInput {
+                host_base_bytes,
+                largest_tensor_bytes: largest,
+                packed_pair_bytes,
+                max_shape,
+                device_weight_cache_bytes: cache_bytes,
+            },
+            MemoryPolicy::default_share(),
+            admission::host_available_bytes().expect("measured host memory"),
+        )
+        .unwrap();
+        CudaProjector::new(admission).unwrap()
+    }
+
+    #[test]
+    fn cuda_projector_resource_ledger_adopts_tracks_evicts_and_releases() {
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerKind,
+        };
+        use std::sync::Arc;
+
+        if !crate::kernels::cuda::device_present(
+            "cuda_projector_resource_ledger_adopts_tracks_evicts_and_releases",
+        ) {
+            return;
+        }
+        let mut projector = packed_cached_projector([16, 32], 4096, 512);
+        let f8_codes = [0x38u8; 16 * 32];
+        projector
+            .ensure_f8_resident("pre_f8", &f8_codes, 1.0, [16, 32], false)
+            .unwrap();
+        let (packed, scale, ws2) = (
+            vec![0x10u8; 16 * 32 / 2],
+            vec![0x40u8; 16 * 32 / 16],
+            1.0f32,
+        );
+        projector
+            .load_resident_expert(1, &packed, &scale, ws2, [16, 32])
+            .unwrap();
+
+        let ledger = Arc::new(ResourceLedger::from_current_host(1 << 28, 1 << 28, 0));
+        let owner = ledger.register_owner(ResourceOwnerKind::Engine, "nem35_proj_test");
+        let backed = |cat| {
+            ledger
+                .snapshot()
+                .category(PhysicalMemoryDomain::DiscreteDevice, cat)
+                .backed_bytes
+        };
+        projector.bind_resource_ledger(&ledger, owner);
+        let pre_dense = f8_codes.len() as u64;
+        let pre_expert = (packed.len() + scale.len()) as u64;
+        assert_eq!(backed(ResourceCategory::DenseWeights), pre_dense);
+        assert_eq!(backed(ResourceCategory::ExpertWeights), pre_expert);
+        // Re-binding the same Arc is idempotent (zero double-count).
+        projector.bind_resource_ledger(&ledger, owner);
+        assert_eq!(backed(ResourceCategory::DenseWeights), pre_dense);
+        assert_eq!(backed(ResourceCategory::ExpertWeights), pre_expert);
+
+        // Post-bind shared dense and cached packed uploads reserve exact bytes.
+        projector
+            .ensure_shared_resident(
+                0,
+                &packed,
+                &scale,
+                ws2,
+                [16, 32],
+                &packed,
+                &scale,
+                ws2,
+                [16, 32],
+            )
+            .unwrap();
+        let shared_bytes = pre_expert * 2;
+        assert_eq!(
+            backed(ResourceCategory::DenseWeights),
+            pre_dense + shared_bytes
+        );
+        projector
+            .ensure_packed_resident(2, &packed, &scale, ws2, [16, 32])
+            .unwrap();
+        assert_eq!(backed(ResourceCategory::ExpertWeights), pre_expert * 2);
+
+        // close_packed_uploads frees cached packed bytes cleanly while retaining resident entries.
+        projector.close_packed_uploads();
+        assert_eq!(backed(ResourceCategory::ExpertWeights), pre_expert);
+
+        // Dropping projector releases every remaining dense and expert byte back to 0.
+        drop(projector);
+        assert_eq!(backed(ResourceCategory::DenseWeights), 0);
+        assert_eq!(backed(ResourceCategory::ExpertWeights), 0);
+
+        // Tight ledger refuses new post-bind resident upload before allocating.
+        let mut tight_proj = packed_cached_projector([16, 32], 4096, 512);
+        let tight = Arc::new(ResourceLedger::from_current_host(128, 128, 0));
+        let tight_owner = tight.register_owner(ResourceOwnerKind::Engine, "nem35_proj_tight");
+        tight_proj.bind_resource_ledger(&tight, tight_owner);
+        let err = tight_proj
+            .ensure_f8_resident("too_big", &f8_codes, 1.0, [16, 32], false)
+            .unwrap_err();
+        assert!(matches!(err, EngError::BadRequest(_)), "unexpected {err:?}");
+        assert_eq!(tight_proj.resident_f8_count(), 0);
+        assert_eq!(
+            tight
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::DenseWeights
+                )
+                .backed_bytes,
+            0
+        );
     }
 }

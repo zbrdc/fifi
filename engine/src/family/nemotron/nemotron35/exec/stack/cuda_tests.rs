@@ -1492,3 +1492,101 @@ fn cuda_executor_device_chain_accounts_mamba_mirror_in_live_ledger() {
     drop(session_a);
     assert_eq!(rec_bytes(), 0);
 }
+
+#[test]
+fn nemotron_executors_share_per_device_resource_ledger_and_adopt_weights() {
+    use crate::family::{
+        executor::ExecutorOps,
+        mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory, ResourceLedger},
+        nemotron::nemotron35::executor::NemotronExecutor,
+    };
+    let _gpu = super::gpu_test_lock();
+    if !cuda_device_present() {
+        return;
+    }
+    let spec_a = cuda_fixture_spec();
+    let source_a = NonzeroMixedSource::new();
+    let state_a = NemotronState::new(&spec_a, 12).unwrap();
+    let packed_admission = admit_cuda_plan(
+        CudaPlanInput {
+            host_base_bytes: ACTIVATION_WORKSPACE_BYTES + (1 << 20),
+            largest_tensor_bytes: 2048,
+            packed_pair_bytes: 512,
+            max_shape: [20, 32],
+            device_weight_cache_bytes: 0,
+        },
+        MemoryPolicy::default_share(),
+        admission::host_available_bytes().expect("measured host memory"),
+    )
+    .unwrap();
+    let stack_a = NemotronStack::new_cuda(spec_a, source_a, state_a, packed_admission).unwrap();
+    let f8_codes = [0x38u8; 16 * 32];
+    let packed = [0x10u8; 16 * 32 / 2];
+    let scale = [0x40u8; 16 * 32 / 16];
+    let (pre_dense, pre_expert) = (f8_codes.len() as u64, (packed.len() + scale.len()) as u64);
+    if let super::StackProjector::Cuda(cuda) = &mut *stack_a.shared.projector.borrow_mut() {
+        cuda.ensure_f8_resident("pre_exec_f8", &f8_codes, 1.0, [16, 32], false)
+            .expect("pre-bind f8 upload");
+        cuda.load_resident_expert(77, &packed, &scale, 1.0, [16, 32])
+            .expect("pre-bind expert upload");
+    } else {
+        panic!("expected CUDA projector");
+    }
+    let (exec_a, mut session_a) =
+        NemotronExecutor::new_with_max_seqs(stack_a, vec![2], 1).expect("exec A init");
+    let ledger_a: std::sync::Arc<ResourceLedger> = exec_a
+        .resource_ledger_arc()
+        .expect("exec A exposes resource ledger");
+    let backed = |cat| {
+        ledger_a
+            .snapshot()
+            .category(PhysicalMemoryDomain::DiscreteDevice, cat)
+            .backed_bytes
+    };
+    assert_eq!(backed(ResourceCategory::DenseWeights), pre_dense);
+    assert_eq!(backed(ResourceCategory::ExpertWeights), pre_expert);
+
+    let stack_b = cuda_stack();
+    let (exec_b, mut session_b) =
+        NemotronExecutor::new_with_max_seqs(stack_b, vec![2], 1).expect("exec B init");
+    let ledger_b: std::sync::Arc<ResourceLedger> = exec_b
+        .resource_ledger_arc()
+        .expect("exec B exposes resource ledger");
+    assert!(
+        std::sync::Arc::ptr_eq(&ledger_a, &ledger_b),
+        "executors on the same CUDA device must share one ResourceLedger"
+    );
+
+    session_a.stack_mut().set_mamba_device_chain(true);
+    session_a.stack_mut().step(0).expect("session A step");
+    session_b.stack_mut().set_mamba_device_chain(true);
+    session_b.stack_mut().step(1).expect("session B step");
+    let mirror_a = session_a
+        .stack()
+        .device_mamba
+        .borrow()
+        .as_ref()
+        .expect("mirror A")
+        .total_vram_bytes();
+    let mirror_b = session_b
+        .stack()
+        .device_mamba
+        .borrow()
+        .as_ref()
+        .expect("mirror B")
+        .total_vram_bytes();
+    assert_eq!(
+        backed(ResourceCategory::RecurrentState),
+        mirror_a + mirror_b
+    );
+
+    drop(session_b);
+    drop(exec_b);
+    assert_eq!(backed(ResourceCategory::RecurrentState), mirror_a);
+
+    drop(session_a);
+    drop(exec_a);
+    assert_eq!(backed(ResourceCategory::DenseWeights), 0);
+    assert_eq!(backed(ResourceCategory::ExpertWeights), 0);
+    assert_eq!(backed(ResourceCategory::RecurrentState), 0);
+}

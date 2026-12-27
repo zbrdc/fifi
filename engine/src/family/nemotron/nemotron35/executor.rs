@@ -95,14 +95,7 @@ impl<S: WeightSource> NemotronExecutor<S> {
         {
             return Err(bad("executor requires a pristine stack"));
         }
-        let ledger = match stack.device_memory_bytes()? {
-            Some((total, free)) => std::sync::Arc::new(
-                crate::family::mem::resource_ledger::ResourceLedger::from_current_host(
-                    total, free, 0,
-                ),
-            ),
-            None => crate::family::mem::resource_ledger::ResourceLedger::host_arc(),
-        };
+        let ledger = stack.resolve_resource_ledger()?;
         stack.bind_resource_ledger(&ledger);
         if let Some(reuse) = reuse.as_mut() {
             reuse.attach_resource_ledger(&ledger);
