@@ -809,157 +809,7 @@ fn load_choosing_inner(
         },
         choice.chosen.bytes
     );
-    let mut layers = Vec::with_capacity(LAYERS);
-    // The canonical spelling's merged per_layer_token_embd is read once and
-    // sliced per layer below; the legacy spelling reads each layer's own
-    // table instead.
-    let merged = match spelling.ple_table(0) {
-        Some(_) => None,
-        None => {
-            let name = spelling.per_layer_token_embd().ok_or_else(|| {
-                EngError::Checkpoint(
-                    "gguf model: the canonical spelling carries the merged table".to_string(),
-                )
-            })?;
-            let (ty, bytes) = weights.read_tensor(name)?;
-            Some((bytes, ty))
-        }
-    };
-    for layer in 0..LAYERS {
-        let global = NEMOTRON_BOLT_E4B.layers_attention[layer] == AttentionKind::Full;
-        let head = if global { GLOBAL_HEAD } else { LOCAL_HEAD };
-        let physical = layer < PHYSICAL_LAYERS;
-        // A shared layer attends into the cache of the last physical layer of its own kind.
-        let kv_source = if physical {
-            None
-        } else {
-            Some(NEMOTRON_BOLT_E4B.shared_kv_source(layer as u32)? as usize)
-        };
-        let base = format!("blk.{layer}.");
-        layers.push(BoltLayer {
-            attn_norm: vector(&weights, &ctx, &format!("{base}attn_norm.weight"), HIDDEN)?,
-            q_norm: vector(&weights, &ctx, &format!("{base}attn_q_norm.weight"), head)?,
-            k_norm: if physical {
-                Some(vector(
-                    &weights,
-                    &ctx,
-                    &format!("{base}attn_k_norm.weight"),
-                    head,
-                )?)
-            } else {
-                None
-            },
-            q: matrix(
-                &weights,
-                &ctx,
-                &format!("{base}attn_q.weight"),
-                HIDDEN,
-                HEADS * head,
-            )?,
-            k: if physical {
-                Some(matrix(
-                    &weights,
-                    &ctx,
-                    &format!("{base}attn_k.weight"),
-                    HIDDEN,
-                    KV_HEADS * head,
-                )?)
-            } else {
-                None
-            },
-            v: if physical {
-                Some(matrix(
-                    &weights,
-                    &ctx,
-                    &format!("{base}attn_v.weight"),
-                    HIDDEN,
-                    KV_HEADS * head,
-                )?)
-            } else {
-                None
-            },
-            out: matrix(
-                &weights,
-                &ctx,
-                &format!("{base}attn_output.weight"),
-                HEADS * head,
-                HIDDEN,
-            )?,
-            post_attn_norm: vector(
-                &weights,
-                &ctx,
-                &format!("{base}post_attention_norm.weight"),
-                HIDDEN,
-            )?,
-            ffn_norm: vector(&weights, &ctx, &format!("{base}ffn_norm.weight"), HIDDEN)?,
-            ffn_gate: matrix(
-                &weights,
-                &ctx,
-                &format!("{base}ffn_gate.weight"),
-                HIDDEN,
-                FFN,
-            )?,
-            ffn_up: matrix(&weights, &ctx, &format!("{base}ffn_up.weight"), HIDDEN, FFN)?,
-            ffn_down: matrix(
-                &weights,
-                &ctx,
-                &format!("{base}ffn_down.weight"),
-                FFN,
-                HIDDEN,
-            )?,
-            post_ffw_norm: vector(
-                &weights,
-                &ctx,
-                &format!("{base}post_ffw_norm.weight"),
-                HIDDEN,
-            )?,
-            ple_gate: matrix(
-                &weights,
-                &ctx,
-                &format!("{base}{}", spelling.ple_gate()),
-                HIDDEN,
-                PLE,
-            )?,
-            ple_proj: matrix(
-                &weights,
-                &ctx,
-                &format!("{base}{}", spelling.ple_proj()),
-                PLE,
-                HIDDEN,
-            )?,
-            post_ple_norm: vector(
-                &weights,
-                &ctx,
-                &format!("{base}{}", spelling.ple_post_norm()),
-                HIDDEN,
-            )?,
-            table: match spelling.ple_table(layer) {
-                Some(name) => matrix(&weights, &ctx, &name, PLE, VOCAB)?,
-                None => {
-                    let (merged, merged_ty) = merged.as_ref().ok_or_else(|| {
-                        EngError::Checkpoint(
-                            "gguf model: the merged table was hoisted for the canonical spelling"
-                                .to_string(),
-                        )
-                    })?;
-                    let bytes =
-                        ple_rows_from_merged(merged, *merged_ty, layer, PLE, LAYERS, VOCAB)?;
-                    matrix_from_bytes(
-                        &ctx,
-                        "per_layer_token_embd.weight",
-                        *merged_ty,
-                        PLE,
-                        VOCAB,
-                        &bytes,
-                    )?
-                }
-            },
-            scale: scalar(&weights, &format!("{base}layer_output_scale.weight"))?,
-            global,
-            head,
-            kv_source,
-        });
-    }
+    let layers = load_bolt_layers(&weights, spelling, &ctx)?;
     let embed = matrix(&weights, &ctx, "token_embd.weight", HIDDEN, VOCAB)?;
     let ple_model = matrix(
         &weights,
@@ -972,55 +822,13 @@ fn load_choosing_inner(
     let out_norm = vector(&weights, &ctx, "output_norm.weight", HIDDEN)?;
     let rope_freqs = Some(vector(&weights, &ctx, "rope_freqs.weight", 256)?);
     let eps = epsilon(&weights)?;
-    let vf = |len, value| vector_filled_on(&ctx, &stream, len, value);
-    let h = [
-        vf(HIDDEN, 0.0)?,
-        vf(HIDDEN, 0.0)?,
-        vf(HIDDEN, 0.0)?,
-        vf(HIDDEN, 0.0)?,
-    ];
-    // The attention split refuses a bad switch value before any allocation.
-    let attn_split = attn_split_wanted()?;
-    let attn_splits = device_attn_splits(&ctx)?;
-    let z = |bytes| zero_on(&ctx, &stream, bytes);
-    let scratch = Scratch {
-        h,
-        nrm: vf(HIDDEN, 0.0)?,
-        nrm2: vf(HIDDEN, 0.0)?,
-        q_normed: vf(HEADS * GLOBAL_HEAD, 0.0)?,
-        k_normed: vf(KV_HEADS * GLOBAL_HEAD, 0.0)?,
-        v_normed: vf(KV_HEADS * GLOBAL_HEAD, 0.0)?,
-        ones: vf(GLOBAL_HEAD, 1.0)?,
-        q: vf(HEADS * GLOBAL_HEAD, 0.0)?,
-        k: vf(KV_HEADS * GLOBAL_HEAD, 0.0)?,
-        v: vf(KV_HEADS * GLOBAL_HEAD, 0.0)?,
-        ctx_out: vf(HEADS * GLOBAL_HEAD, 0.0)?,
-        proj: vf(HIDDEN, 0.0)?,
-        gate: vf(FFN, 0.0)?,
-        up: vf(FFN, 0.0)?,
-        mixed: vf(FFN, 0.0)?,
-        down: vf(HIDDEN, 0.0)?,
-        ple_all: vf(LAYERS * PLE, 0.0)?,
-        ple_scaled: vf(LAYERS * PLE, 0.0)?,
-        ple_nrm: vf(PLE, 0.0)?,
-        ple_tbl: vf(PLE, 0.0)?,
-        ple_mixed: vf(PLE, 0.0)?,
-        q8_hidden: z(q8_1_bytes(HIDDEN, 1).expect("hidden q8 size"))?,
-        q8_ctx: z(q8_1_bytes(HEADS * GLOBAL_HEAD, 1).expect("context q8 size"))?,
-        q8_mixed: z(q8_1_bytes(FFN, 1).expect("mixed q8 size"))?,
-        q8_ple_mixed: z(q8_1_bytes(PLE, 1).expect("ple mixed q8 size"))?,
-        q8_head: z(q8_1_bytes(GLOBAL_HEAD, rows).expect("head q8 size"))?,
-        q8_qk: z(q8_1_bytes(GLOBAL_HEAD, rows * HEADS).expect("qk dump size"))?,
-        ids: z(rows * 4)?,
-        status: z(4)?,
-        attn_part: if attn_split {
-            Some(z(attn_part_bytes(attn_splits, rows))?)
-        } else {
-            None
-        },
-    };
-    let logits = vf(VOCAB, 0.0)?;
-    let logits_capped = vf(VOCAB, 0.0)?;
+    let BoltScratch {
+        scratch,
+        logits,
+        logits_capped,
+        attn_split,
+        attn_splits,
+    } = load_bolt_scratch(&ctx, &stream, rows)?;
     let wide_prefill = wide_load.build(&ctx, wide_geometry(cells))?;
     let gemm = DenseChunkGemm::new(&ctx, GEMM_K_MAX, rows)
         .inspect_err(|error| eprintln!("bolt cuda: no tensor-core prefill: {}", error.describe()))
@@ -1057,19 +865,7 @@ fn load_choosing_inner(
         VOCAB,
         Bolt::DRAW_WIDTH,
     )?;
-    let mut global_cow_index: Vec<Option<usize>> = vec![None; LAYERS];
-    let mut global_physical_count = 0usize;
-    for (index, layer) in layers.iter().enumerate() {
-        if layer.global && layer.physical() {
-            global_cow_index[index] = Some(global_physical_count);
-            global_physical_count += 1;
-        }
-    }
-    for (index, layer) in layers.iter().enumerate() {
-        if let Some(source) = layer.kv_source {
-            global_cow_index[index] = global_cow_index[source];
-        }
-    }
+    let (global_cow_index, global_physical_count) = bolt_cow_index(&layers);
     let (cow, effective_cells) = if gpu_cow {
         let cow_part_bytes =
             attn_q8_part_bytes_for(Bolt::WINDOW_ROWS, HEADS, GLOBAL_HEAD, attn_splits)?;
@@ -1082,28 +878,8 @@ fn load_choosing_inner(
         // memory-funded count), preventing eager multi-GiB over-allocation on high-VRAM cards and
         // unified-memory hosts like Jetson Xavier while leaving free memory for each session's
         // private sliding rings.
-        let funded_sessions = match named_sessions {
-            Some(sessions) => sessions,
-            None => {
-                let cost =
-                    crate::family::mem::hybrid_kv::spec_hybrid_seq_cost(&NEMOTRON_BOLT_E4B, rows)
-                        .ok_or_else(|| {
-                        EngError::MemoryPlan("the Bolt sequence cost overflows".into())
-                    })?;
-                crate::family::seq_plan::plan_seqs(
-                    crate::family::seq_plan::SeqInputs {
-                        free: held_after_part,
-                        headroom: crate::family::mem::DEVICE.bolt_headroom,
-                        cost,
-                        context: cells as u64,
-                        row_cap: crate::family::seq_plan::GLOBAL_SESSION_TARGET,
-                        ceiling: crate::family::seq_plan::GLOBAL_SESSION_TARGET,
-                    },
-                    None,
-                )?
-                .seqs
-            }
-        };
+        let funded_sessions =
+            bolt_cow_funded_sessions(named_sessions, held_after_part, rows, cells)?;
         let max_useful_cells = funded_sessions.saturating_mul(cells).max(cells);
         let capped_pool_cells = cow_pool_cells.min(max_useful_cells);
         let total_blocks = (capped_pool_cells / KV8_BT_BLOCK_TOKENS).max(2);
@@ -1203,6 +979,217 @@ fn load_choosing_inner(
         global_cow_index,
         cc,
     })
+}
+
+fn load_bolt_layers(
+    weights: &crate::weights::GgufWeights,
+    spelling: super::super::gguf::BoltSpelling,
+    ctx: &CudaContext,
+) -> Result<Vec<BoltLayer>, EngError> {
+    let mut layers = Vec::with_capacity(LAYERS);
+    // The canonical spelling's merged per_layer_token_embd is read once and
+    // sliced per layer below; the legacy spelling reads each layer's own
+    // table instead.
+    let merged = match spelling.ple_table(0) {
+        Some(_) => None,
+        None => {
+            let name = spelling.per_layer_token_embd().ok_or_else(|| {
+                EngError::Checkpoint(
+                    "gguf model: the canonical spelling carries the merged table".to_string(),
+                )
+            })?;
+            let (ty, bytes) = weights.read_tensor(name)?;
+            Some((bytes, ty))
+        }
+    };
+    for layer in 0..LAYERS {
+        let global = NEMOTRON_BOLT_E4B.layers_attention[layer] == AttentionKind::Full;
+        let head = if global { GLOBAL_HEAD } else { LOCAL_HEAD };
+        let physical = layer < PHYSICAL_LAYERS;
+        // A shared layer attends into the cache of the last physical layer of its own kind.
+        let kv_source = if physical {
+            None
+        } else {
+            Some(NEMOTRON_BOLT_E4B.shared_kv_source(layer as u32)? as usize)
+        };
+        let base = format!("blk.{layer}.");
+        let v = |s: &str, n: usize| vector(weights, ctx, &format!("{base}{s}"), n);
+        let m = |s: &str, k: usize, n: usize| matrix(weights, ctx, &format!("{base}{s}"), k, n);
+        layers.push(BoltLayer {
+            attn_norm: v("attn_norm.weight", HIDDEN)?,
+            q_norm: v("attn_q_norm.weight", head)?,
+            k_norm: if physical {
+                Some(v("attn_k_norm.weight", head)?)
+            } else {
+                None
+            },
+            q: m("attn_q.weight", HIDDEN, HEADS * head)?,
+            k: if physical {
+                Some(m("attn_k.weight", HIDDEN, KV_HEADS * head)?)
+            } else {
+                None
+            },
+            v: if physical {
+                Some(m("attn_v.weight", HIDDEN, KV_HEADS * head)?)
+            } else {
+                None
+            },
+            out: m("attn_output.weight", HEADS * head, HIDDEN)?,
+            post_attn_norm: v("post_attention_norm.weight", HIDDEN)?,
+            ffn_norm: v("ffn_norm.weight", HIDDEN)?,
+            ffn_gate: m("ffn_gate.weight", HIDDEN, FFN)?,
+            ffn_up: m("ffn_up.weight", HIDDEN, FFN)?,
+            ffn_down: m("ffn_down.weight", FFN, HIDDEN)?,
+            post_ffw_norm: v("post_ffw_norm.weight", HIDDEN)?,
+            ple_gate: m(spelling.ple_gate(), HIDDEN, PLE)?,
+            ple_proj: m(spelling.ple_proj(), PLE, HIDDEN)?,
+            post_ple_norm: v(spelling.ple_post_norm(), HIDDEN)?,
+            table: match spelling.ple_table(layer) {
+                Some(name) => matrix(weights, ctx, &name, PLE, VOCAB)?,
+                None => {
+                    let (merged, merged_ty) = merged.as_ref().ok_or_else(|| {
+                        EngError::Checkpoint(
+                            "gguf model: the merged table was hoisted for the canonical spelling"
+                                .to_string(),
+                        )
+                    })?;
+                    let bytes =
+                        ple_rows_from_merged(merged, *merged_ty, layer, PLE, LAYERS, VOCAB)?;
+                    matrix_from_bytes(
+                        ctx,
+                        "per_layer_token_embd.weight",
+                        *merged_ty,
+                        PLE,
+                        VOCAB,
+                        &bytes,
+                    )?
+                }
+            },
+            scale: scalar(weights, &format!("{base}layer_output_scale.weight"))?,
+            global,
+            head,
+            kv_source,
+        });
+    }
+    Ok(layers)
+}
+
+struct BoltScratch {
+    scratch: Scratch,
+    logits: Vector,
+    logits_capped: Vector,
+    attn_split: bool,
+    attn_splits: usize,
+}
+
+fn load_bolt_scratch(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    rows: usize,
+) -> Result<BoltScratch, EngError> {
+    let vf = |len, value| vector_filled_on(ctx, stream, len, value);
+    let h = [
+        vf(HIDDEN, 0.0)?,
+        vf(HIDDEN, 0.0)?,
+        vf(HIDDEN, 0.0)?,
+        vf(HIDDEN, 0.0)?,
+    ];
+    // The attention split refuses a bad switch value before any allocation.
+    let attn_split = attn_split_wanted()?;
+    let attn_splits = device_attn_splits(ctx)?;
+    let z = |bytes| zero_on(ctx, stream, bytes);
+    let scratch = Scratch {
+        h,
+        nrm: vf(HIDDEN, 0.0)?,
+        nrm2: vf(HIDDEN, 0.0)?,
+        q_normed: vf(HEADS * GLOBAL_HEAD, 0.0)?,
+        k_normed: vf(KV_HEADS * GLOBAL_HEAD, 0.0)?,
+        v_normed: vf(KV_HEADS * GLOBAL_HEAD, 0.0)?,
+        ones: vf(GLOBAL_HEAD, 1.0)?,
+        q: vf(HEADS * GLOBAL_HEAD, 0.0)?,
+        k: vf(KV_HEADS * GLOBAL_HEAD, 0.0)?,
+        v: vf(KV_HEADS * GLOBAL_HEAD, 0.0)?,
+        ctx_out: vf(HEADS * GLOBAL_HEAD, 0.0)?,
+        proj: vf(HIDDEN, 0.0)?,
+        gate: vf(FFN, 0.0)?,
+        up: vf(FFN, 0.0)?,
+        mixed: vf(FFN, 0.0)?,
+        down: vf(HIDDEN, 0.0)?,
+        ple_all: vf(LAYERS * PLE, 0.0)?,
+        ple_scaled: vf(LAYERS * PLE, 0.0)?,
+        ple_nrm: vf(PLE, 0.0)?,
+        ple_tbl: vf(PLE, 0.0)?,
+        ple_mixed: vf(PLE, 0.0)?,
+        q8_hidden: z(q8_1_bytes(HIDDEN, 1).expect("hidden q8 size"))?,
+        q8_ctx: z(q8_1_bytes(HEADS * GLOBAL_HEAD, 1).expect("context q8 size"))?,
+        q8_mixed: z(q8_1_bytes(FFN, 1).expect("mixed q8 size"))?,
+        q8_ple_mixed: z(q8_1_bytes(PLE, 1).expect("ple mixed q8 size"))?,
+        q8_head: z(q8_1_bytes(GLOBAL_HEAD, rows).expect("head q8 size"))?,
+        q8_qk: z(q8_1_bytes(GLOBAL_HEAD, rows * HEADS).expect("qk dump size"))?,
+        ids: z(rows * 4)?,
+        status: z(4)?,
+        attn_part: if attn_split {
+            Some(z(attn_part_bytes(attn_splits, rows))?)
+        } else {
+            None
+        },
+    };
+    let logits = vf(VOCAB, 0.0)?;
+    let logits_capped = vf(VOCAB, 0.0)?;
+    Ok(BoltScratch {
+        scratch,
+        logits,
+        logits_capped,
+        attn_split,
+        attn_splits,
+    })
+}
+
+fn bolt_cow_index(layers: &[BoltLayer]) -> (Vec<Option<usize>>, usize) {
+    let mut global_cow_index: Vec<Option<usize>> = vec![None; LAYERS];
+    let mut global_physical_count = 0usize;
+    for (index, layer) in layers.iter().enumerate() {
+        if layer.global && layer.physical() {
+            global_cow_index[index] = Some(global_physical_count);
+            global_physical_count += 1;
+        }
+    }
+    for (index, layer) in layers.iter().enumerate() {
+        if let Some(source) = layer.kv_source {
+            global_cow_index[index] = global_cow_index[source];
+        }
+    }
+    (global_cow_index, global_physical_count)
+}
+
+fn bolt_cow_funded_sessions(
+    named_sessions: Option<usize>,
+    held_after_part: u64,
+    rows: usize,
+    cells: usize,
+) -> Result<usize, EngError> {
+    match named_sessions {
+        Some(sessions) => Ok(sessions),
+        None => {
+            let cost =
+                crate::family::mem::hybrid_kv::spec_hybrid_seq_cost(&NEMOTRON_BOLT_E4B, rows)
+                    .ok_or_else(|| {
+                        EngError::MemoryPlan("the Bolt sequence cost overflows".into())
+                    })?;
+            Ok(crate::family::seq_plan::plan_seqs(
+                crate::family::seq_plan::SeqInputs {
+                    free: held_after_part,
+                    headroom: crate::family::mem::DEVICE.bolt_headroom,
+                    cost,
+                    context: cells as u64,
+                    row_cap: crate::family::seq_plan::GLOBAL_SESSION_TARGET,
+                    ceiling: crate::family::seq_plan::GLOBAL_SESSION_TARGET,
+                },
+                None,
+            )?
+            .seqs)
+        }
+    }
 }
 
 impl BoltSeq {
