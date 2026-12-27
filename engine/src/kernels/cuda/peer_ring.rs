@@ -585,6 +585,23 @@ enum StagedPublish {
     },
 }
 
+#[derive(Clone, Copy)]
+struct StagedPublishTarget {
+    slot: usize,
+    dst: u64,
+    seq: u32,
+    f32_payload: bool,
+}
+
+#[derive(Clone, Copy)]
+struct StagedPairLayout {
+    count_a: usize,
+    count_b: usize,
+    bytes_a: usize,
+    b_off_bytes: usize,
+    total_bytes: usize,
+}
+
 /// The mailboxes and sequence state of one device set. Not `Send`: the
 /// mailbox buffers share their contexts' leases and thread.
 pub(crate) struct PeerRing {
@@ -821,6 +838,212 @@ impl PeerRing {
         Ok(range)
     }
 
+    fn enqueue_direct_publish(
+        &self,
+        context: &CudaContext,
+        stream: &DeviceStream,
+        item: &PublishPayload<'_>,
+        owner: usize,
+        seq: u32,
+        f32_payload: bool,
+    ) -> Result<(), EngError> {
+        let dst = self.slot_address(owner, item.source(), seq)?;
+        match *item {
+            PublishPayload::Single { src, count, .. } => {
+                let raw = context.raw_range(&src)?;
+                context.launch_on(stream, |s| {
+                    native::peer_ring::publish(s, raw, dst, count, seq, f32_payload)
+                })
+            }
+            PublishPayload::Pair {
+                src_a,
+                count_a,
+                src_b,
+                count_b,
+                ..
+            } => {
+                let raw_a = context.raw_range(&src_a)?;
+                let raw_b = context.raw_range(&src_b)?;
+                context.launch_on(stream, |s| {
+                    native::peer_ring::publish_pair(
+                        s,
+                        raw_a,
+                        count_a,
+                        raw_b,
+                        count_b,
+                        dst,
+                        seq,
+                        f32_payload,
+                    )
+                })
+            }
+        }
+    }
+
+    fn enqueue_host_staged_d2h(
+        &self,
+        context: &CudaContext,
+        stream: &DeviceStream,
+        item: &PublishPayload<'_>,
+        slot: usize,
+        staged: &mut Vec<StagedPublish>,
+    ) -> Result<(), EngError> {
+        let source = item.source();
+        let staging = self
+            .host_staging
+            .as_ref()
+            .ok_or_else(|| bad("host staging storage is absent".into()))?;
+        let mut buffers = staging.buffers.borrow_mut();
+        let src_stage = buffers.src_stages[source]
+            .as_mut()
+            .ok_or_else(|| bad("source host staging slot is absent".into()))?;
+        src_stage.wait_if_pending(slot)?;
+        let (src_pinned, src_event) = src_stage.slot_pair_mut(slot);
+        match *item {
+            PublishPayload::Single { src, count, .. } => {
+                let total_bytes = count * VALUE_BYTES;
+                let queued = Self::enqueue_d2h(context, stream, src, src_pinned, 0, total_bytes);
+                Self::record_after_enqueue(src_pinned, stream, src_event, queued)?;
+                staged.push(StagedPublish::Single {
+                    source,
+                    count,
+                    total_bytes,
+                });
+            }
+            PublishPayload::Pair {
+                src_a,
+                count_a,
+                src_b,
+                count_b,
+                ..
+            } => {
+                let bytes_a = count_a * VALUE_BYTES;
+                let bytes_b = count_b * VALUE_BYTES;
+                let b_off_elems = native::peer_ring::pair_b_offset(count_a)
+                    .ok_or_else(|| bad("paired payload offset overflows".into()))?;
+                let b_off_bytes = b_off_elems * VALUE_BYTES;
+                let total_bytes = b_off_bytes + bytes_b;
+                let q1 = Self::enqueue_d2h(context, stream, src_a, src_pinned, 0, bytes_a);
+                if let Err(err) = q1 {
+                    return src_pinned.synchronize_after_enqueue(stream, Err(err));
+                }
+                let q2 =
+                    Self::enqueue_d2h(context, stream, src_b, src_pinned, b_off_bytes, bytes_b);
+                Self::record_after_enqueue(src_pinned, stream, src_event, q2)?;
+                staged.push(StagedPublish::Pair {
+                    source,
+                    count_a,
+                    count_b,
+                    bytes_a,
+                    b_off_bytes,
+                    total_bytes,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_host_staged_single(
+        owner_ctx: &CudaContext,
+        stream: &DeviceStream,
+        src_pinned: &PinnedBuf,
+        edge: &mut EdgeHostStage,
+        target: StagedPublishTarget,
+        count: usize,
+        total_bytes: usize,
+    ) -> Result<(), EngError> {
+        let (edge_pinned, edge_event) = edge.pinned.slot_pair_mut(target.slot);
+        src_pinned.copy_to(0, edge_pinned, 0, total_bytes)?;
+        let stage_range = Self::enqueue_h2d(
+            owner_ctx,
+            stream,
+            edge_pinned,
+            0,
+            &edge.devs[target.slot],
+            0,
+            total_bytes,
+        );
+        let raw_stage = match stage_range {
+            Ok(range) => {
+                Self::record_after_enqueue(edge_pinned, stream, edge_event, Ok(()))?;
+                owner_ctx.raw_range(&range)?
+            }
+            Err(err) => {
+                return Self::record_after_enqueue(edge_pinned, stream, edge_event, Err(err));
+            }
+        };
+        owner_ctx.launch_on(stream, |s| {
+            native::peer_ring::publish(
+                s,
+                raw_stage,
+                target.dst,
+                count,
+                target.seq,
+                target.f32_payload,
+            )
+        })
+    }
+
+    fn publish_host_staged_pair(
+        owner_ctx: &CudaContext,
+        stream: &DeviceStream,
+        src_pinned: &PinnedBuf,
+        edge: &mut EdgeHostStage,
+        target: StagedPublishTarget,
+        pair: StagedPairLayout,
+    ) -> Result<(), EngError> {
+        let bytes_b = pair.count_b * VALUE_BYTES;
+        let (edge_pinned, edge_event) = edge.pinned.slot_pair_mut(target.slot);
+        src_pinned.copy_to(0, edge_pinned, 0, pair.total_bytes)?;
+        let r_a = Self::enqueue_h2d(
+            owner_ctx,
+            stream,
+            edge_pinned,
+            0,
+            &edge.devs[target.slot],
+            0,
+            pair.bytes_a,
+        );
+        let range_a = match r_a {
+            Ok(range) => range,
+            Err(err) => {
+                return edge_pinned.synchronize_after_enqueue(stream, Err(err));
+            }
+        };
+        let r_b = Self::enqueue_h2d(
+            owner_ctx,
+            stream,
+            edge_pinned,
+            pair.b_off_bytes,
+            &edge.devs[target.slot],
+            pair.b_off_bytes,
+            bytes_b,
+        );
+        let range_b = match r_b {
+            Ok(range) => {
+                Self::record_after_enqueue(edge_pinned, stream, edge_event, Ok(()))?;
+                range
+            }
+            Err(err) => {
+                return Self::record_after_enqueue(edge_pinned, stream, edge_event, Err(err));
+            }
+        };
+        let raw_a = owner_ctx.raw_range(&range_a)?;
+        let raw_b = owner_ctx.raw_range(&range_b)?;
+        owner_ctx.launch_on(stream, |s| {
+            native::peer_ring::publish_pair(
+                s,
+                raw_a,
+                pair.count_a,
+                raw_b,
+                pair.count_b,
+                target.dst,
+                target.seq,
+                target.f32_payload,
+            )
+        })
+    }
+
     fn publish_batch(
         &self,
         contexts: &[CudaContext],
@@ -844,44 +1067,14 @@ impl PeerRing {
                 }
                 match self.routes[source][owner] {
                     LinkTransport::LocalSelf | LinkTransport::DirectP2P => {
-                        let dst = self.slot_address(owner, source, seq)?;
-                        match *item {
-                            PublishPayload::Single { src, count, .. } => {
-                                let raw = context.raw_range(&src)?;
-                                context.launch_on(&streams[source], |stream| {
-                                    native::peer_ring::publish(
-                                        stream,
-                                        raw,
-                                        dst,
-                                        count,
-                                        seq,
-                                        f32_payload,
-                                    )
-                                })?;
-                            }
-                            PublishPayload::Pair {
-                                src_a,
-                                count_a,
-                                src_b,
-                                count_b,
-                                ..
-                            } => {
-                                let raw_a = context.raw_range(&src_a)?;
-                                let raw_b = context.raw_range(&src_b)?;
-                                context.launch_on(&streams[source], |stream| {
-                                    native::peer_ring::publish_pair(
-                                        stream,
-                                        raw_a,
-                                        count_a,
-                                        raw_b,
-                                        count_b,
-                                        dst,
-                                        seq,
-                                        f32_payload,
-                                    )
-                                })?;
-                            }
-                        }
+                        self.enqueue_direct_publish(
+                            context,
+                            &streams[source],
+                            item,
+                            owner,
+                            seq,
+                            f32_payload,
+                        )?;
                     }
                     LinkTransport::HostStaged => {
                         has_host_staged = true;
@@ -889,83 +1082,7 @@ impl PeerRing {
                 }
             }
             if has_host_staged {
-                let staging = self
-                    .host_staging
-                    .as_ref()
-                    .ok_or_else(|| bad("host staging storage is absent".into()))?;
-                let mut buffers = staging.buffers.borrow_mut();
-                let src_stage = buffers.src_stages[source]
-                    .as_mut()
-                    .ok_or_else(|| bad("source host staging slot is absent".into()))?;
-                src_stage.wait_if_pending(slot)?;
-                let (src_pinned, src_event) = src_stage.slot_pair_mut(slot);
-                match *item {
-                    PublishPayload::Single { src, count, .. } => {
-                        let total_bytes = count * VALUE_BYTES;
-                        let queued = Self::enqueue_d2h(
-                            context,
-                            &streams[source],
-                            src,
-                            src_pinned,
-                            0,
-                            total_bytes,
-                        );
-                        Self::record_after_enqueue(
-                            src_pinned,
-                            &streams[source],
-                            src_event,
-                            queued,
-                        )?;
-                        staged.push(StagedPublish::Single {
-                            source,
-                            count,
-                            total_bytes,
-                        });
-                    }
-                    PublishPayload::Pair {
-                        src_a,
-                        count_a,
-                        src_b,
-                        count_b,
-                        ..
-                    } => {
-                        let bytes_a = count_a * VALUE_BYTES;
-                        let bytes_b = count_b * VALUE_BYTES;
-                        let b_off_elems = native::peer_ring::pair_b_offset(count_a)
-                            .ok_or_else(|| bad("paired payload offset overflows".into()))?;
-                        let b_off_bytes = b_off_elems * VALUE_BYTES;
-                        let total_bytes = b_off_bytes + bytes_b;
-                        let q1 = Self::enqueue_d2h(
-                            context,
-                            &streams[source],
-                            src_a,
-                            src_pinned,
-                            0,
-                            bytes_a,
-                        );
-                        if let Err(err) = q1 {
-                            return src_pinned
-                                .synchronize_after_enqueue(&streams[source], Err(err));
-                        }
-                        let q2 = Self::enqueue_d2h(
-                            context,
-                            &streams[source],
-                            src_b,
-                            src_pinned,
-                            b_off_bytes,
-                            bytes_b,
-                        );
-                        Self::record_after_enqueue(src_pinned, &streams[source], src_event, q2)?;
-                        staged.push(StagedPublish::Pair {
-                            source,
-                            count_a,
-                            count_b,
-                            bytes_a,
-                            b_off_bytes,
-                            total_bytes,
-                        });
-                    }
-                }
+                self.enqueue_host_staged_d2h(context, &streams[source], item, slot, &mut staged)?;
             }
         }
         if staged.is_empty() {
@@ -997,51 +1114,24 @@ impl PeerRing {
                     .as_mut()
                     .ok_or_else(|| bad("edge host staging slot is absent".into()))?;
                 edge.pinned.wait_if_pending(slot)?;
-                let (edge_pinned, edge_event) = edge.pinned.slot_pair_mut(slot);
+                let target = StagedPublishTarget {
+                    slot,
+                    dst,
+                    seq,
+                    f32_payload,
+                };
                 match entry {
                     StagedPublish::Single {
                         count, total_bytes, ..
-                    } => {
-                        src_pinned.copy_to(0, edge_pinned, 0, total_bytes)?;
-                        let stage_range = Self::enqueue_h2d(
-                            owner_ctx,
-                            &streams[owner],
-                            edge_pinned,
-                            0,
-                            &edge.devs[slot],
-                            0,
-                            total_bytes,
-                        );
-                        let raw_stage = match stage_range {
-                            Ok(range) => {
-                                Self::record_after_enqueue(
-                                    edge_pinned,
-                                    &streams[owner],
-                                    edge_event,
-                                    Ok(()),
-                                )?;
-                                owner_ctx.raw_range(&range)?
-                            }
-                            Err(err) => {
-                                return Self::record_after_enqueue(
-                                    edge_pinned,
-                                    &streams[owner],
-                                    edge_event,
-                                    Err(err),
-                                );
-                            }
-                        };
-                        owner_ctx.launch_on(&streams[owner], |stream| {
-                            native::peer_ring::publish(
-                                stream,
-                                raw_stage,
-                                dst,
-                                count,
-                                seq,
-                                f32_payload,
-                            )
-                        })?;
-                    }
+                    } => Self::publish_host_staged_single(
+                        owner_ctx,
+                        &streams[owner],
+                        src_pinned,
+                        edge,
+                        target,
+                        count,
+                        total_bytes,
+                    )?,
                     StagedPublish::Pair {
                         count_a,
                         count_b,
@@ -1049,68 +1139,20 @@ impl PeerRing {
                         b_off_bytes,
                         total_bytes,
                         ..
-                    } => {
-                        let bytes_b = count_b * VALUE_BYTES;
-                        src_pinned.copy_to(0, edge_pinned, 0, total_bytes)?;
-                        let r_a = Self::enqueue_h2d(
-                            owner_ctx,
-                            &streams[owner],
-                            edge_pinned,
-                            0,
-                            &edge.devs[slot],
-                            0,
+                    } => Self::publish_host_staged_pair(
+                        owner_ctx,
+                        &streams[owner],
+                        src_pinned,
+                        edge,
+                        target,
+                        StagedPairLayout {
+                            count_a,
+                            count_b,
                             bytes_a,
-                        );
-                        let range_a = match r_a {
-                            Ok(range) => range,
-                            Err(err) => {
-                                return edge_pinned
-                                    .synchronize_after_enqueue(&streams[owner], Err(err));
-                            }
-                        };
-                        let r_b = Self::enqueue_h2d(
-                            owner_ctx,
-                            &streams[owner],
-                            edge_pinned,
                             b_off_bytes,
-                            &edge.devs[slot],
-                            b_off_bytes,
-                            bytes_b,
-                        );
-                        let range_b = match r_b {
-                            Ok(range) => {
-                                Self::record_after_enqueue(
-                                    edge_pinned,
-                                    &streams[owner],
-                                    edge_event,
-                                    Ok(()),
-                                )?;
-                                range
-                            }
-                            Err(err) => {
-                                return Self::record_after_enqueue(
-                                    edge_pinned,
-                                    &streams[owner],
-                                    edge_event,
-                                    Err(err),
-                                );
-                            }
-                        };
-                        let raw_a = owner_ctx.raw_range(&range_a)?;
-                        let raw_b = owner_ctx.raw_range(&range_b)?;
-                        owner_ctx.launch_on(&streams[owner], |stream| {
-                            native::peer_ring::publish_pair(
-                                stream,
-                                raw_a,
-                                count_a,
-                                raw_b,
-                                count_b,
-                                dst,
-                                seq,
-                                f32_payload,
-                            )
-                        })?;
-                    }
+                            total_bytes,
+                        },
+                    )?,
                 }
             }
         }
