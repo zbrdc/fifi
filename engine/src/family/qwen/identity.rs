@@ -306,22 +306,10 @@ fn tensor_names(index: &Path) -> Result<Vec<String>, EngError> {
 
 /// The geometry a `qwen4exp` GGUF declares: its metadata and tensor table read into [`Dims`].
 /// Both models of the next shape carry that architecture string, so this is what identifies them.
-#[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(in crate::family::qwen) fn gguf_dims(path: &std::path::Path) -> Result<Dims, EngError> {
-    let limits = crate::family::qwen::flash_next::load::gguf::LIMITS;
-    let weights = crate::weights::GgufWeights::open_any_type(path, limits, None)?;
-    Ok(crate::family::qwen::flash_next::load::gguf::config::GgufConfig::read(&weights)?.dims)
-}
-
-/// This build compiles no GGUF reader for the next shape; the architecture string alone is never
-/// an identity, so such a file is refused rather than guessed at.
-#[cfg(not(any(test, all(feature = "native-cuda", target_os = "linux"))))]
-pub(in crate::family::qwen) fn gguf_dims(path: &std::path::Path) -> Result<Dims, EngError> {
-    Err(EngError::Checkpoint(format!(
-        "{}: this build has no GGUF reader for the next shape; the architecture string alone names \
-         no model",
-        path.display()
-    )))
+    use crate::family::qwen::flash_next::load::gguf_config::{GgufConfig, LIMITS};
+    let weights = crate::weights::GgufWeights::open_any_type(path, LIMITS, None)?;
+    Ok(GgufConfig::read(&weights)?.dims)
 }
 
 impl Dims {

@@ -23,7 +23,7 @@
 )]
 
 pub(in crate::family::qwen::flash_next) mod admission;
-pub(in crate::family::qwen) mod config;
+pub(in crate::family::qwen) use super::gguf_config as config;
 #[cfg(all(test, feature = "native-cuda", target_os = "linux"))]
 mod cuda_probe;
 mod delta_columns;
@@ -83,8 +83,7 @@ use crate::{
     EngError,
     family::{gguf_select, recipe::Global},
     weights::{
-        ExpertTensorNames, GgufExpertIndex, GgufLimits, GgufWeights, MetaValue,
-        gguf_experts::GgufRecordStore,
+        ExpertTensorNames, GgufExpertIndex, GgufWeights, MetaValue, gguf_experts::GgufRecordStore,
     },
 };
 
@@ -180,12 +179,7 @@ fn upload_indexer_pair(
     })
 }
 
-/// Bounds of the open: the metadata of a model with a 250,000-token vocabulary is about 10 MB;
-/// the largest tensor is the 30 GB n-gram table.
-pub(in crate::family::qwen) const LIMITS: GgufLimits = GgufLimits {
-    max_header_bytes: 256 << 20,
-    max_tensor_bytes: 1 << 40,
-};
+pub(in crate::family::qwen) use super::gguf_config::LIMITS;
 
 /// An opened Flash-Next GGUF: the checkpoint, its configuration and its tensor map.
 #[derive(Debug)]

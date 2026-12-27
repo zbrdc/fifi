@@ -38,11 +38,26 @@
 //! `rope.dimension_sections` is read and checked but not used: the model decodes text only, where the
 //! interleaved multi-axis rotary reduces to the plain rotary the step applies.
 
-use super::super::{Dims, product};
+#![cfg_attr(
+    not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+    allow(
+        dead_code,
+        reason = "CUDA and test loaders read full GgufConfig fields and helpers; non-CUDA builds read dims and LIMITS via identity::gguf_dims"
+    )
+)]
+
+use super::{Dims, product};
 use crate::{
     EngError,
     family::qwen::flash_next::step::ModelShape,
-    weights::{GgufHeader, GgufType, GgufWeights, MetaValue},
+    weights::{GgufHeader, GgufLimits, GgufType, GgufWeights, MetaValue},
+};
+
+/// Header and tensor size bounds for opening a `qwen4exp` GGUF.
+/// The header cap is 256 MiB and the tensor cap is 1 TiB.
+pub(in crate::family::qwen) const LIMITS: GgufLimits = GgufLimits {
+    max_header_bytes: 256 << 20,
+    max_tensor_bytes: 1 << 40,
 };
 
 /// The architecture string of the model's GGUF files.

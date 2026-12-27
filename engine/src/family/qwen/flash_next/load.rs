@@ -21,6 +21,7 @@ use crate::{
 
 #[cfg(any(test, all(feature = "native-cuda", target_os = "linux")))]
 pub(crate) mod gguf;
+pub(in crate::family::qwen) mod gguf_config;
 
 const MODEL: &str = "language_model.model.";
 
