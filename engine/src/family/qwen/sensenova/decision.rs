@@ -696,6 +696,7 @@ impl DecisionEngine {
 
     /// The hidden rows of `tokens` after the last block: on the device the engine holds, else
     /// on the host.
+    #[cfg(test)]
     fn hidden_rows(
         &self,
         projector: &mut impl Projector<Weight = GgufMatrix>,
@@ -727,11 +728,11 @@ impl DecisionEngine {
         request: &Value,
         cancel: &AtomicBool,
     ) -> Result<Option<(Value, u32)>, EngError> {
-        let (state, questions) = questions(request)?;
-        let mut answers = Map::with_capacity(questions.len());
-        let mut input_tokens = 0u64;
+        let (state, parsed) = questions(request)?;
         let tokenizer = self.tokenizer.tokenizer();
-        for (name, question) in questions {
+        let mut prepared = Vec::with_capacity(parsed.len());
+        let mut input_tokens = 0u64;
+        for (name, question) in parsed {
             if cancel.load(Ordering::SeqCst) {
                 return Ok(None);
             }
@@ -749,10 +750,15 @@ impl DecisionEngine {
                 )));
             }
             input_tokens += tokens.len() as u64;
-            let rows = self.hidden_rows(projector, &tokens)?;
-            let last = rows.last().ok_or_else(|| bad("empty prompt"))?;
+            prepared.push((name, question, tokens));
+        }
+        let Some(readouts) = self.readout_rows(projector, &prepared, cancel)? else {
+            return Ok(None);
+        };
+        let mut answers = Map::with_capacity(prepared.len());
+        for ((name, question, _), readout) in prepared.into_iter().zip(readouts) {
             let probabilities =
-                class_probabilities(projector, &self.weights, last, question.options.len())?;
+                class_probabilities(projector, &self.weights, &readout, question.options.len())?;
             answers.insert(name, answer(&question, &probabilities)?);
         }
         let body = json!({
@@ -764,6 +770,29 @@ impl DecisionEngine {
             body,
             u32::try_from(input_tokens).unwrap_or(u32::MAX),
         )))
+    }
+
+    fn readout_rows(
+        &self,
+        projector: &mut impl Projector<Weight = GgufMatrix>,
+        prepared: &[(String, Question, Vec<u32>)],
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<Vec<f32>>>, EngError> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if let Some(device) = &self.device {
+            let sequences: Vec<Vec<u32>> = prepared.iter().map(|(_, _, t)| t.clone()).collect();
+            return device.readout_rows_batch(projector, &self.weights, &sequences, cancel);
+        }
+        let mut readouts = Vec::with_capacity(prepared.len());
+        for (_, _, tokens) in prepared {
+            if cancel.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let rows = trunk(projector, &self.weights, tokens)?;
+            let last = rows.last().ok_or_else(|| bad("empty prompt"))?;
+            readouts.push(last.clone());
+        }
+        Ok(Some(readouts))
     }
 
     fn resource_ledger(&self) -> Option<Arc<ResourceLedger>> {
@@ -1555,5 +1584,118 @@ mod tests {
             worst <= largest(host_row) / 1024.0,
             "worst lane difference {worst:e}"
         );
+    }
+
+    /// Batched multi-question GPU pass matches single-question readouts and releases
+    /// `ExecutionWorkspace` bytes from `ResourceLedger` after completion.
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    #[ignore = "needs SENSENOVA_DECISION_GGUF, the released checkpoint, and a CUDA device"]
+    fn batched_multi_question_matches_single_question_readouts() {
+        let path = std::env::var("SENSENOVA_DECISION_GGUF").expect("set SENSENOVA_DECISION_GGUF");
+        let engine = DecisionEngine::open(std::path::Path::new(&path)).unwrap();
+        let device = super::super::decision_device::DecisionDevice::open(&engine.weights).unwrap();
+        let mut projector =
+            crate::family::project::gguf::GgufProjector::new(Arc::clone(&engine.weights.gguf))
+                .with_workers(workers());
+        let request = json!({
+            "state": "The order listed Hangzhou, but the shipping label said Suzhou. A worker checked the order and printed a new label. A second scan confirmed Hangzhou and a readable barcode. There is no record of loading the parcel.",
+            "questions": {
+                "issue": {
+                    "type": "choice",
+                    "instructions": "What was wrong at the first sorting check?",
+                    "criteria": {
+                        "barcode": "The barcode was unreadable",
+                        "address": "The city on the label differed from the order",
+                        "damage": "The parcel was damaged"
+                    }
+                },
+                "loaded": {
+                    "type": "noul",
+                    "instructions": "The record confirms that the parcel was loaded."
+                },
+                "verification": {
+                    "type": "score",
+                    "instructions": "How far did the team get in correcting the destination?",
+                    "criteria": [
+                        "Identified the mismatch",
+                        "Printed a new label but did not check it",
+                        "Scanned the new label and confirmed the city matches the order"
+                    ]
+                }
+            }
+        });
+        let (state, parsed) = questions(&request).unwrap();
+        let sequences: Vec<Vec<u32>> = parsed
+            .iter()
+            .map(|(_, q)| {
+                let prompt = render(&state, q, &engine.weights.codes).unwrap();
+                engine.tokenizer.tokenizer().encode(&prompt).unwrap()
+            })
+            .collect();
+        let ledger = device.resource_ledger();
+        let before = ledger
+            .snapshot()
+            .effective_physical
+            .committed_physical_bytes();
+        assert_eq!(before, STAGED_WEIGHT_BYTES as u64);
+        let cancel = AtomicBool::new(false);
+        let t_batch = std::time::Instant::now();
+        let batched = device
+            .readout_rows_batch(&mut projector, &engine.weights, &sequences, &cancel)
+            .unwrap()
+            .unwrap();
+        let batch_ms = t_batch.elapsed().as_secs_f64() * 1000.0;
+        let after = ledger
+            .snapshot()
+            .effective_physical
+            .committed_physical_bytes();
+        assert_eq!(after, STAGED_WEIGHT_BYTES as u64);
+        assert_eq!(batched.len(), sequences.len());
+        let t_single = std::time::Instant::now();
+        for (idx, ((name, question), seq)) in parsed.iter().zip(&sequences).enumerate() {
+            let single = device.rows(&mut projector, &engine.weights, seq).unwrap();
+            let single_last = single.last().unwrap();
+            let largest = single_last.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+            let worst = single_last
+                .iter()
+                .zip(&batched[idx])
+                .fold(0.0f32, |w, (a, b)| w.max((a - b).abs()));
+            eprintln!("question {name}: worst diff {worst:e} vs max {largest}");
+            assert!(
+                worst <= largest * 1e-4,
+                "{name}: {worst:e} > 1e-4 * {largest}"
+            );
+            let p_single = class_probabilities(
+                &mut projector,
+                &engine.weights,
+                single_last,
+                question.options.len(),
+            )
+            .unwrap();
+            let p_batch = class_probabilities(
+                &mut projector,
+                &engine.weights,
+                &batched[idx],
+                question.options.len(),
+            )
+            .unwrap();
+            let a_single = answer(question, &p_single).unwrap();
+            let a_batch = answer(question, &p_batch).unwrap();
+            match question.kind {
+                Kind::Choice => assert_eq!(a_single["choice"], a_batch["choice"]),
+                Kind::Noul => assert!(
+                    (a_single["noul"].as_f64().unwrap() - a_batch["noul"].as_f64().unwrap()).abs()
+                        < 1e-4
+                ),
+                Kind::Score => assert!(
+                    (a_single["score"].as_f64().unwrap() - a_batch["score"].as_f64().unwrap())
+                        .abs()
+                        < 1e-4
+                ),
+            }
+        }
+        let single_ms = t_single.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("3-question parity: batch={batch_ms:.1} ms vs single_sum={single_ms:.1} ms");
     }
 }

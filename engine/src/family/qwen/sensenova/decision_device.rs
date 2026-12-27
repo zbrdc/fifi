@@ -13,7 +13,7 @@
 use crate::{
     EngError,
     family::mem::resource_ledger::{
-        CommittedAllocation, ResourceCategory, ResourceLedger, ResourceOwnerKind,
+        CommittedAllocation, ResourceCategory, ResourceLedger, ResourceOwnerId, ResourceOwnerKind,
     },
     family::{
         project::{Projector, gguf::GgufMatrix},
@@ -42,7 +42,10 @@ use crate::{
     weights::{GgufType, GgufWeights},
 };
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 pub(crate) use super::decision::{ACTIVATION_HEADROOM_BYTES, STAGED_WEIGHT_BYTES};
 use super::weights::{Layer, Mixer};
@@ -129,6 +132,151 @@ pub(crate) fn qualified_default() -> bool {
 const READ_THREADS: usize = 4;
 /// Bytes of the pack scratch `add_norm_pack` writes below 17 rows.
 const PACK_BYTES: usize = 1_048_592;
+/// Free device memory kept outside transient batch workspaces.
+pub(crate) const WORK_FREE_MARGIN_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum activation rows allowed in a single batched pass across shared kernels.
+const MAX_BATCH_TOKENS: usize = if MAX_ROWS < DenseGemvShape::MAX_ACTIVATION_ROWS {
+    MAX_ROWS
+} else {
+    DenseGemvShape::MAX_ACTIVATION_ROWS
+};
+
+fn round_16(bytes: usize) -> Result<usize, EngError> {
+    bytes
+        .checked_add(15)
+        .map(|n| (n / 16) * 16)
+        .ok_or_else(|| EngError::MemoryPlan("sensenova-decision: workspace size overflows".into()))
+}
+
+fn row_bytes(tokens: usize, width: usize) -> Result<usize, EngError> {
+    tokens
+        .checked_mul(width)
+        .and_then(|elems| elems.checked_mul(4))
+        .ok_or_else(|| EngError::MemoryPlan("sensenova-decision: workspace size overflows".into()))
+}
+
+/// Computes the exact 16-byte-rounded device bytes of all 15 `Work` buffers.
+pub(crate) fn work_bytes(tokens: usize, shape: &LoopShape) -> Result<usize, EngError> {
+    let overflow = || EngError::MemoryPlan("sensenova-decision: workspace size overflows".into());
+    let delta_ld = shape
+        .qkvz_dim()
+        .checked_add(2 * shape.delta_value_heads)
+        .ok_or_else(overflow)?;
+    let conv_state = conv_bytes(ConvShape {
+        m: 1,
+        channels: shape.conv_dim(),
+        ld: delta_ld,
+    })?
+    .state;
+    let scan_state = shape
+        .delta_value_heads
+        .checked_mul(shape.delta_key_dim)
+        .and_then(|n| n.checked_mul(shape.delta_value_dim))
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(overflow)?;
+    let q_width = shape.heads_q * shape.head_dim;
+    let kv_width = shape.heads_kv * shape.head_dim;
+    let attn_ld = 2 * (q_width + kv_width);
+    let pack = tokens
+        .checked_mul(shape.hidden)
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(overflow)?
+        .max(PACK_BYTES);
+    let widths = [
+        shape.hidden,
+        shape.hidden,
+        shape.hidden,
+        shape.delta_inner().max(q_width),
+        delta_ld,
+        shape.conv_dim(),
+        attn_ld,
+        q_width,
+        kv_width,
+        kv_width,
+        2 * shape.feed_forward,
+        shape.feed_forward,
+    ];
+    let mut total = 0usize;
+    for width in widths {
+        total = total
+            .checked_add(round_16(row_bytes(tokens, width)?)?)
+            .ok_or_else(overflow)?;
+    }
+    for fixed in [conv_state, scan_state, pack] {
+        total = total.checked_add(round_16(fixed)?).ok_or_else(overflow)?;
+    }
+    Ok(total)
+}
+
+/// Returns true for a shape whose per-sequence slice strides are 16-byte aligned.
+pub(crate) fn can_batch_slices(shape: &LoopShape) -> bool {
+    let widths = [
+        shape.hidden,
+        shape.delta_inner(),
+        shape.heads_q * shape.head_dim,
+        shape.heads_kv * shape.head_dim,
+        shape.conv_dim(),
+        shape.qkvz_dim() + 2 * shape.delta_value_heads,
+        2 * (shape.heads_q + shape.heads_kv) * shape.head_dim,
+    ];
+    widths.into_iter().all(|w| w > 0 && w.is_multiple_of(4))
+}
+
+/// Computes the largest batch token count fitting `free_bytes` minus safety margin.
+pub(crate) fn max_batch_tokens_for_free(free_bytes: usize, shape: &LoopShape) -> usize {
+    let budget = free_bytes.saturating_sub(WORK_FREE_MARGIN_BYTES);
+    if work_bytes(1, shape).is_err_and(|_| true) || work_bytes(1, shape).is_ok_and(|b| b > budget) {
+        return 0;
+    }
+    let (mut lo, mut hi) = (1usize, MAX_BATCH_TOKENS);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if work_bytes(mid, shape).is_ok_and(|b| b <= budget) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+/// Greedily groups contiguous question lengths within `max_batch_tokens`.
+pub(crate) fn partition_batches(
+    lengths: &[usize],
+    max_batch_tokens: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let mut batches = Vec::new();
+    let mut start = 0;
+    while start < lengths.len() {
+        let mut sum = lengths[start];
+        let mut end = start + 1;
+        while end < lengths.len() {
+            let Some(next) = sum.checked_add(lengths[end]) else {
+                break;
+            };
+            if next > max_batch_tokens {
+                break;
+            }
+            sum = next;
+            end += 1;
+        }
+        batches.push(start..end);
+        start = end;
+    }
+    batches
+}
+
+fn token_offsets(lengths: &[usize]) -> Vec<(usize, usize)> {
+    let mut off = 0usize;
+    lengths
+        .iter()
+        .map(|&len| {
+            let cur = off;
+            off += len;
+            (cur, len)
+        })
+        .collect()
+}
 
 fn unsupported(detail: &str) -> EngError {
     EngError::Checkpoint(format!(
@@ -331,6 +479,7 @@ impl Block {
 }
 
 /// The activations of one pass, `tokens` rows in every buffer.
+/// `_alloc` sits last so all device buffers drop before ledger bytes release.
 struct Work {
     tokens: usize,
     /// The residual rows. The pass writes the embedding here at its start.
@@ -356,46 +505,64 @@ struct Work {
     gated: DeviceBuffer,
     /// The fp16 pack scratch of the norm kernel. No consumer reads it here.
     pack: DeviceBuffer,
+    _alloc: CommittedAllocation,
 }
 
 impl Work {
-    fn new(ctx: &CudaContext, tokens: usize, shape: &LoopShape) -> Result<Self, EngError> {
-        let rows = |width: usize| tokens * width * 4;
-        let pack = (tokens * shape.hidden * 2).max(PACK_BYTES);
-        let buffer = |bytes: usize| {
-            let round = |bytes: usize| bytes.div_ceil(16) * 16;
-            ctx.allocate(round(bytes))
-        };
-        Ok(Self {
+    fn new(
+        ctx: &CudaContext,
+        ledger: &ResourceLedger,
+        owner: ResourceOwnerId,
+        tokens: usize,
+        shape: &LoopShape,
+    ) -> Result<Self, EngError> {
+        let total = work_bytes(tokens, shape)?;
+        let reservation = ledger
+            .try_reserve(
+                owner,
+                ledger.canonical_device_domain(),
+                ResourceCategory::ExecutionWorkspace,
+                total as u64,
+            )
+            .map_err(|err| EngError::MemoryPlan(format!("sensenova-decision: {err}")))?;
+        let pack = row_bytes(tokens, shape.hidden)?
+            .checked_div(2)
+            .ok_or_else(|| EngError::MemoryPlan("sensenova-decision: pack size overflows".into()))?
+            .max(PACK_BYTES);
+        let buffer =
+            |bytes: usize| -> Result<DeviceBuffer, EngError> { ctx.allocate(round_16(bytes)?) };
+        let rows =
+            |width: usize| -> Result<DeviceBuffer, EngError> { buffer(row_bytes(tokens, width)?) };
+        let delta_ld = shape.qkvz_dim() + 2 * shape.delta_value_heads;
+        let conv_state_bytes = conv_bytes(ConvShape {
+            m: 1,
+            channels: shape.conv_dim(),
+            ld: delta_ld,
+        })?
+        .state;
+        let scan_state_bytes =
+            shape.delta_value_heads * shape.delta_key_dim * shape.delta_value_dim * 4;
+        let work = Self {
             tokens,
-            residual: buffer(rows(shape.hidden))?,
-            normed: buffer(rows(shape.hidden))?,
-            mixer: buffer(rows(shape.hidden))?,
-            core: buffer(rows(
-                shape.delta_inner().max(shape.heads_q * shape.head_dim),
-            ))?,
-            delta_proj: buffer(rows(shape.qkvz_dim() + 2 * shape.delta_value_heads))?,
-            conv_rows: buffer(rows(shape.conv_dim()))?,
+            residual: rows(shape.hidden)?,
+            normed: rows(shape.hidden)?,
+            mixer: rows(shape.hidden)?,
+            core: rows(shape.delta_inner().max(shape.heads_q * shape.head_dim))?,
+            delta_proj: rows(delta_ld)?,
+            conv_rows: rows(shape.conv_dim())?,
             // The byte count is the conv kernel's own: its state ring holds three taps a channel.
-            conv_state: buffer(
-                conv_bytes(ConvShape {
-                    m: tokens,
-                    channels: shape.conv_dim(),
-                    ld: shape.qkvz_dim() + 2 * shape.delta_value_heads,
-                })?
-                .state,
-            )?,
-            scan_state: buffer(
-                shape.delta_value_heads * shape.delta_key_dim * shape.delta_value_dim * 4,
-            )?,
-            attn_proj: buffer(rows(2 * (shape.heads_q + shape.heads_kv) * shape.head_dim))?,
-            q_rows: buffer(rows(shape.heads_q * shape.head_dim))?,
-            k_rows: buffer(rows(shape.heads_kv * shape.head_dim))?,
-            v_rows: buffer(rows(shape.heads_kv * shape.head_dim))?,
-            ffn: buffer(rows(2 * shape.feed_forward))?,
-            gated: buffer(rows(shape.feed_forward))?,
+            conv_state: buffer(conv_state_bytes)?,
+            scan_state: buffer(scan_state_bytes)?,
+            attn_proj: rows(2 * (shape.heads_q + shape.heads_kv) * shape.head_dim)?,
+            q_rows: rows(shape.heads_q * shape.head_dim)?,
+            k_rows: rows(shape.heads_kv * shape.head_dim)?,
+            v_rows: rows(shape.heads_kv * shape.head_dim)?,
+            ffn: rows(2 * shape.feed_forward)?,
+            gated: rows(shape.feed_forward)?,
             pack: buffer(pack)?,
-        })
+            _alloc: reservation.commit(),
+        };
+        Ok(work)
     }
 }
 
@@ -429,6 +596,7 @@ pub(crate) struct DecisionDevice {
     blocks: Vec<Block>,
     output_norm: DeviceBuffer,
     _weights_alloc: CommittedAllocation,
+    owner: ResourceOwnerId,
     ledger: Arc<ResourceLedger>,
     ctx: CudaContext,
 }
@@ -496,6 +664,7 @@ impl DecisionDevice {
             blocks,
             output_norm,
             _weights_alloc: weights_alloc,
+            owner,
             ledger,
             ctx,
         })
@@ -516,45 +685,123 @@ impl DecisionDevice {
     ) -> Result<Vec<Vec<f32>>, EngError> {
         check_tokens(tokens.len())?;
         let embedding = projector.rows(&weights.token_embd, tokens)?;
-        let hidden = self.trunk(&embedding, tokens.len())?;
+        let hidden = self.trunk_batch(&embedding, &[tokens.len()], false)?;
         Ok(hidden
             .chunks_exact(self.shape.hidden)
             .map(<[f32]>::to_vec)
             .collect())
     }
 
-    /// Runs the trunk over the token embedding (`tokens` rows of `hidden` floats) and returns
-    /// the hidden rows, `tokens * hidden` floats.
-    fn trunk(&self, embedding: &[f32], tokens: usize) -> Result<Vec<f32>, EngError> {
-        let hidden = self.shape.hidden;
-        if embedding.len() != tokens * hidden {
+    /// Returns the final readout row of each sequence, batching across one weight read.
+    /// Checks `cancel` between batches and returns `Ok(None)` on cancellation.
+    pub(crate) fn readout_rows_batch(
+        &self,
+        projector: &mut impl Projector<Weight = GgufMatrix>,
+        weights: &DecisionWeights,
+        sequences: &[Vec<u32>],
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<Vec<f32>>>, EngError> {
+        if sequences.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let lengths: Vec<usize> = sequences.iter().map(Vec::len).collect();
+        for &len in &lengths {
+            if len == 0 {
+                return Err(EngError::BadRequest(
+                    "sensenova-decision: empty prompt".into(),
+                ));
+            }
+            check_tokens(len)?;
+        }
+        let max_tokens = if can_batch_slices(&self.shape) {
+            let free = self.ctx.memory_info()?.free;
+            max_batch_tokens_for_free(free, &self.shape)
+        } else {
+            0
+        };
+        let mut readouts = Vec::with_capacity(sequences.len());
+        for batch in partition_batches(&lengths, max_tokens) {
+            if cancel.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            let batch_lengths = &lengths[batch.clone()];
+            let total: usize = batch_lengths.iter().sum();
+            let mut packed = Vec::with_capacity(total);
+            for seq in &sequences[batch] {
+                packed.extend_from_slice(seq);
+            }
+            let embedding = projector.rows(&weights.token_embd, &packed)?;
+            let hidden = self.trunk_batch(&embedding, batch_lengths, true)?;
+            for row in hidden.chunks_exact(self.shape.hidden) {
+                readouts.push(row.to_vec());
+            }
+        }
+        Ok(Some(readouts))
+    }
+
+    /// Runs one batched trunk pass over contiguous sequences in `lengths`.
+    /// Setting `readouts_only` to true downloads only the last row per sequence.
+    fn trunk_batch(
+        &self,
+        embedding: &[f32],
+        lengths: &[usize],
+        readouts_only: bool,
+    ) -> Result<Vec<f32>, EngError> {
+        let total_tokens: usize = lengths.iter().sum();
+        if total_tokens == 0 || total_tokens > MAX_BATCH_TOKENS {
             return Err(EngError::BadRequest(format!(
-                "sensenova-decision: the embedding holds {} values for {tokens} tokens of {hidden} lanes",
+                "sensenova-decision: batch has {total_tokens} tokens, outside 1..={MAX_BATCH_TOKENS}"
+            )));
+        }
+        let hidden = self.shape.hidden;
+        if embedding.len() != total_tokens * hidden {
+            return Err(EngError::BadRequest(format!(
+                "sensenova-decision: the embedding holds {} values for {total_tokens} tokens of {hidden} lanes",
                 embedding.len()
             )));
         }
-        let work = Work::new(&self.ctx, tokens, &self.shape)?;
+        let work = Work::new(
+            &self.ctx,
+            &self.ledger,
+            self.owner,
+            total_tokens,
+            &self.shape,
+        )?;
         let bytes: Vec<u8> = embedding
             .iter()
             .flat_map(|value| value.to_le_bytes())
             .collect();
         work.residual.write_at(&self.stream, 0, &bytes)?;
         let zeros = Zeros::new(&self.shape, work.conv_state.bytes());
+        let spans = token_offsets(lengths);
         for (at, block) in self.blocks.iter().enumerate() {
-            self.block(&work, at, block, &zeros)?;
+            self.block_batch(&work, at, block, &spans, &zeros)?;
         }
         // The last FFN output joins the residual. The kernel always writes a norm; the readout
         // takes the residual, so no f32 norm output is asked for.
         self.norm(
             &work,
-            Some(work.mixer.range(0, tokens * hidden * 4)?),
+            Some(work.mixer.range(0, total_tokens * hidden * 4)?),
             &self.output_norm,
             false,
         )?;
         self.stream.synchronize()?;
+        if readouts_only {
+            let mut out = Vec::with_capacity(spans.len() * hidden);
+            let mut row_bytes = vec![0u8; hidden * 4];
+            for &(off, len) in &spans {
+                let last = off + len - 1;
+                let range = work.residual.range(last * hidden * 4, hidden * 4)?;
+                self.ctx.download_range(range, &mut row_bytes)?;
+                for chunk in row_bytes.as_chunks::<4>().0 {
+                    out.push(f32::from_le_bytes(*chunk));
+                }
+            }
+            return Ok(out);
+        }
         let mut out = vec![0u8; work.residual.bytes()];
         self.ctx.download(&work.residual, &mut out)?;
-        out.truncate(tokens * hidden * 4);
+        out.truncate(total_tokens * hidden * 4);
         Ok(out
             .as_chunks::<4>()
             .0
@@ -588,30 +835,38 @@ impl DecisionDevice {
         )
     }
 
-    /// One block: the attention norm, the mixer, the residual add with the post norm and the
-    /// FFN. The FFN output stays in `mixer` for the next residual add.
-    fn block(&self, work: &Work, at: usize, block: &Block, zeros: &Zeros) -> Result<(), EngError> {
+    /// One block across batched sequences: shared norms, projections, and FFN, per-sequence mixers.
+    fn block_batch(
+        &self,
+        work: &Work,
+        at: usize,
+        block: &Block,
+        spans: &[(usize, usize)],
+        zeros: &Zeros,
+    ) -> Result<(), EngError> {
         let rows = work.tokens * self.shape.hidden * 4;
         let delta = (at > 0).then(|| work.mixer.range(0, rows)).transpose()?;
         self.norm(work, delta, &block.attn_norm, true)?;
         let normed = work.normed.range(0, rows)?;
         let mixer = work.mixer.range(0, rows)?;
         match &block.mixer {
-            MixerWeights::Delta { .. } => self.delta(work, block, normed, mixer, zeros)?,
-            MixerWeights::Attn { .. } => self.attention(work, block, normed, mixer)?,
+            MixerWeights::Delta { .. } => {
+                self.delta_batch(work, block, normed, mixer, spans, zeros)?
+            }
+            MixerWeights::Attn { .. } => self.attention_batch(work, block, normed, mixer, spans)?,
         }
         self.norm(work, Some(mixer), &block.post_norm, true)?;
         self.ffn(work, block, normed, mixer)
     }
 
-    /// The recurrent mixer of `block`: the projection, the conv, the scan and the out
-    /// projection. One pass has no history, so both states start at zero.
-    fn delta(
+    /// The recurrent mixer of `block`: batched projections, isolated per-sequence conv and scan.
+    fn delta_batch(
         &self,
         work: &Work,
         block: &Block,
         normed: DeviceRange<'_>,
         mixer: DeviceRange<'_>,
+        spans: &[(usize, usize)],
         zeros: &Zeros,
     ) -> Result<(), EngError> {
         let MixerWeights::Delta {
@@ -628,89 +883,88 @@ impl DecisionDevice {
         };
         let (ctx, stream) = (&self.ctx, &self.stream);
         let (tokens, hidden) = (work.tokens, self.shape.hidden);
-        let rows = |width: usize| tokens * width * 4;
         let (qkvz_dim, heads, key_heads) = (
             self.shape.qkvz_dim(),
             self.shape.delta_value_heads,
             self.shape.delta_key_heads,
         );
         let conv_dim = self.shape.conv_dim();
-        // The projection row: `[qkvz | beta | alpha]`.
+        let inner = self.shape.delta_inner();
         let ld = qkvz_dim + 2 * heads;
-        let proj = work.delta_proj.range(0, rows(ld))?;
+        let proj = work.delta_proj.range(0, tokens * ld * 4)?;
         qkvz.project(ctx, stream, normed, proj, At(tokens, hidden, 0, ld))?;
         beta_alpha.project(ctx, stream, normed, proj, At(tokens, hidden, qkvz_dim, ld))?;
-        work.conv_state.write_at(stream, 0, &zeros.conv)?;
-        let conv_out = work.conv_rows.range(0, rows(conv_dim))?;
-        ctx.gdn_conv(
-            stream,
-            ConvCall {
-                shape: ConvShape {
-                    m: tokens,
-                    channels: conv_dim,
-                    ld,
-                },
-                proj,
-                weights: conv.range(0, conv.bytes())?,
-                state: work.conv_state.range(0, zeros.conv.len())?,
-                out: conv_out,
-            },
-        )?;
-        work.scan_state.write_at(stream, 0, &zeros.scan)?;
-        let core = work.core.range(0, rows(self.shape.delta_inner()))?;
-        let scan = ScanShape {
-            m: tokens,
-            p0: 0,
-            ctx_tokens: tokens,
-            n_k_heads: key_heads,
-            n_v_heads: heads,
-            head_dim: self.shape.delta_key_dim,
-            conv_ld: conv_dim,
-            ld,
-            z_off: conv_dim,
-            beta_off: qkvz_dim,
-            alpha_off: qkvz_dim + heads,
-        };
         let form = GdnForm {
             key_heads: GdnKeyHeads::Tiled,
             l2: GdnL2::AddEps,
             gate: GdnGate::Silu,
         };
-        ctx.gdn_scan_seq_form(
-            stream,
-            GdnScanSeqCall {
-                shape: scan,
-                eps: self.shape.eps,
-                conv: conv_out,
-                proj,
-                weights: ScanWeights {
-                    a: a.range(0, a.bytes())?,
-                    dt_bias: dt_bias.range(0, dt_bias.bytes())?,
-                    norm_w: norm.range(0, norm.bytes())?,
+        for &(off, len) in spans {
+            let proj_s = work.delta_proj.range(off * ld * 4, len * ld * 4)?;
+            let conv_out_s = work
+                .conv_rows
+                .range(off * conv_dim * 4, len * conv_dim * 4)?;
+            let core_s = work.core.range(off * inner * 4, len * inner * 4)?;
+            work.conv_state.write_at(stream, 0, &zeros.conv)?;
+            ctx.gdn_conv(
+                stream,
+                ConvCall {
+                    shape: ConvShape {
+                        m: len,
+                        channels: conv_dim,
+                        ld,
+                    },
+                    proj: proj_s,
+                    weights: conv.range(0, conv.bytes())?,
+                    state: work.conv_state.range(0, zeros.conv.len())?,
+                    out: conv_out_s,
                 },
-                state: work.scan_state.range(0, zeros.scan.len())?,
-                o_out: core,
-                status: None,
-            },
-            form,
-        )?;
-        out.project(
-            ctx,
-            stream,
-            core,
-            mixer,
-            At(tokens, self.shape.delta_inner(), 0, hidden),
-        )
+            )?;
+            work.scan_state.write_at(stream, 0, &zeros.scan)?;
+            let scan = ScanShape {
+                m: len,
+                p0: 0,
+                ctx_tokens: len,
+                n_k_heads: key_heads,
+                n_v_heads: heads,
+                head_dim: self.shape.delta_key_dim,
+                conv_ld: conv_dim,
+                ld,
+                z_off: conv_dim,
+                beta_off: qkvz_dim,
+                alpha_off: qkvz_dim + heads,
+            };
+            ctx.gdn_scan_seq_form(
+                stream,
+                GdnScanSeqCall {
+                    shape: scan,
+                    eps: self.shape.eps,
+                    conv: conv_out_s,
+                    proj: proj_s,
+                    weights: ScanWeights {
+                        a: a.range(0, a.bytes())?,
+                        dt_bias: dt_bias.range(0, dt_bias.bytes())?,
+                        norm_w: norm.range(0, norm.bytes())?,
+                    },
+                    state: work.scan_state.range(0, zeros.scan.len())?,
+                    o_out: core_s,
+                    status: None,
+                },
+                form,
+            )?;
+        }
+        let core = work.core.range(0, tokens * inner * 4)?;
+        out.project(ctx, stream, core, mixer, At(tokens, inner, 0, hidden))
     }
 
-    /// The attention mixer of `block`. It runs the projection, the preparation (the q and k
-    /// norms and the rope), the full-row attention with its gate, and the out projection.
-    fn attention(
+    /// The attention mixer of `block`: batched projections, isolated per-sequence prep and attention.
+    fn attention_batch(
         &self,
         work: &Work,
         block: &Block,
         normed: DeviceRange<'_>,
         mixer: DeviceRange<'_>,
+        spans: &[(usize, usize)],
     ) -> Result<(), EngError> {
         let MixerWeights::Attn {
             q,
@@ -725,14 +979,12 @@ impl DecisionDevice {
         };
         let (ctx, stream) = (&self.ctx, &self.stream);
         let (tokens, hidden) = (work.tokens, self.shape.hidden);
-        let rows = |width: usize| tokens * width * 4;
         let (heads, kv_heads, head_dim) =
             (self.shape.heads_q, self.shape.heads_kv, self.shape.head_dim);
         let q_width = heads * head_dim;
         let kv_width = kv_heads * head_dim;
-        // The projection row: `[q | gate]` per head, then k, then v.
         let ld = 2 * q_width + 2 * kv_width;
-        let proj = work.attn_proj.range(0, rows(ld))?;
+        let proj = work.attn_proj.range(0, tokens * ld * 4)?;
         q.project(ctx, stream, normed, proj, At(tokens, hidden, 0, ld))?;
         k.project(
             ctx,
@@ -748,71 +1000,77 @@ impl DecisionDevice {
             proj,
             At(tokens, hidden, 2 * q_width + kv_width, ld),
         )?;
-        let (q_rows, k_rows, v_rows) = (
-            work.q_rows.range(0, rows(q_width))?,
-            work.k_rows.range(0, rows(kv_width))?,
-            work.v_rows.range(0, rows(kv_width))?,
-        );
         let (n_rot, rope_base) = self.rope;
-        ctx.attn_prep_chunk(
-            stream,
-            AttnPrepChunkCall {
-                shape: AttnPrepChunkShape {
-                    m: tokens,
-                    n_head: heads,
-                    n_kv_head: kv_heads,
-                    head_dim,
-                    n_rot,
-                    has_gate: true,
-                    slot: SlotMode::Position,
-                    rows: tokens,
-                    ld,
-                    p0: 0,
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        for &(off, len) in spans {
+            let proj_s = work.attn_proj.range(off * ld * 4, len * ld * 4)?;
+            let q_s = work.q_rows.range(off * q_width * 4, len * q_width * 4)?;
+            let k_s = work.k_rows.range(off * kv_width * 4, len * kv_width * 4)?;
+            let v_s = work.v_rows.range(off * kv_width * 4, len * kv_width * 4)?;
+            let core_s = work.core.range(off * q_width * 4, len * q_width * 4)?;
+            ctx.attn_prep_chunk(
+                stream,
+                AttnPrepChunkCall {
+                    shape: AttnPrepChunkShape {
+                        m: len,
+                        n_head: heads,
+                        n_kv_head: kv_heads,
+                        head_dim,
+                        n_rot,
+                        has_gate: true,
+                        slot: SlotMode::Position,
+                        rows: len,
+                        ld,
+                        p0: 0,
+                    },
+                    rope: RopeParams {
+                        eps: self.shape.eps,
+                        rope_base,
+                    },
+                    proj: proj_s,
+                    norms: Some((
+                        q_norm.range(0, q_norm.bytes())?,
+                        k_norm.range(0, k_norm.bytes())?,
+                    )),
+                    q: q_s,
+                    mode: PrepChunkMode::RowsOut {
+                        k_rows: k_s,
+                        v_rows: v_s,
+                    },
+                    status: None,
+                    inv_freq: None,
                 },
-                rope: RopeParams {
-                    eps: self.shape.eps,
-                    rope_base,
+            )?;
+            ctx.attn_full_rows(
+                stream,
+                AttnFullRowsCall {
+                    shape: AttnFullRowsShape {
+                        m: len,
+                        n_head: heads,
+                        n_kv_head: kv_heads,
+                        head_dim,
+                        q_off: 0,
+                        gate_off: head_dim,
+                        gate_step: 2 * head_dim,
+                        k_off: 0,
+                        v_off: 0,
+                        out_off: 0,
+                        ld_q: q_width,
+                        ld_gate: ld,
+                        ld_k: kv_width,
+                        ld_v: kv_width,
+                        ld_out: q_width,
+                    },
+                    scale,
+                    q: q_s,
+                    gate: Some(proj_s),
+                    k: k_s,
+                    v: v_s,
+                    out: core_s,
                 },
-                proj,
-                norms: Some((
-                    q_norm.range(0, q_norm.bytes())?,
-                    k_norm.range(0, k_norm.bytes())?,
-                )),
-                q: q_rows,
-                mode: PrepChunkMode::RowsOut { k_rows, v_rows },
-                status: None,
-                inv_freq: None,
-            },
-        )?;
-        let core = work.core.range(0, rows(q_width))?;
-        ctx.attn_full_rows(
-            stream,
-            AttnFullRowsCall {
-                shape: AttnFullRowsShape {
-                    m: tokens,
-                    n_head: heads,
-                    n_kv_head: kv_heads,
-                    head_dim,
-                    q_off: 0,
-                    gate_off: head_dim,
-                    gate_step: 2 * head_dim,
-                    k_off: 0,
-                    v_off: 0,
-                    out_off: 0,
-                    ld_q: q_width,
-                    ld_gate: ld,
-                    ld_k: kv_width,
-                    ld_v: kv_width,
-                    ld_out: q_width,
-                },
-                scale: 1.0 / (head_dim as f32).sqrt(),
-                q: q_rows,
-                gate: Some(proj),
-                k: k_rows,
-                v: v_rows,
-                out: core,
-            },
-        )?;
+            )?;
+        }
+        let core = work.core.range(0, tokens * q_width * 4)?;
         o.project(ctx, stream, core, mixer, At(tokens, q_width, 0, hidden))
     }
 
@@ -859,9 +1117,67 @@ impl DecisionDevice {
 #[cfg(test)]
 mod tests {
     use super::{
-        ACTIVATION_HEADROOM_BYTES, EngError, MAX_ROWS, STAGED_WEIGHT_BYTES, check_tokens,
-        fits_with_headroom, qualified_default,
+        ACTIVATION_HEADROOM_BYTES, EngError, LoopShape, MAX_BATCH_TOKENS, MAX_ROWS,
+        STAGED_WEIGHT_BYTES, WORK_FREE_MARGIN_BYTES, can_batch_slices, check_tokens,
+        fits_with_headroom, max_batch_tokens_for_free, partition_batches, qualified_default,
+        work_bytes,
     };
+
+    fn decision_4b_shape() -> LoopShape {
+        LoopShape {
+            hidden: 2560,
+            feed_forward: 9216,
+            heads_q: 16,
+            heads_kv: 4,
+            head_dim: 256,
+            delta_key_heads: 16,
+            delta_value_heads: 32,
+            delta_key_dim: 128,
+            delta_value_dim: 128,
+            conv_kernel: 4,
+            vocab: 248_320,
+            context: 262_144,
+            eps: 1e-6,
+        }
+    }
+
+    #[test]
+    fn work_bytes_matches_pinned_decision_4b_formula() {
+        let shape = decision_4b_shape();
+        assert_eq!(work_bytes(735, &shape).unwrap(), 230_433_536);
+        assert!(work_bytes(usize::MAX, &shape).is_err());
+    }
+
+    #[test]
+    fn can_batch_slices_accepts_decision_4b_and_rejects_unaligned_width() {
+        let shape = decision_4b_shape();
+        assert!(can_batch_slices(&shape));
+        let mut unaligned = shape;
+        unaligned.hidden = 2562;
+        assert!(!can_batch_slices(&unaligned));
+    }
+
+    #[test]
+    fn partition_batches_respects_budget_and_preserves_order() {
+        assert!(partition_batches(&[], 500).is_empty());
+        assert_eq!(partition_batches(&[240, 240, 255], 735), vec![0..3]);
+        assert_eq!(partition_batches(&[240, 240, 255], 500), vec![0..2, 2..3]);
+        assert_eq!(partition_batches(&[900, 100, 100], 500), vec![0..1, 1..3]);
+        assert_eq!(partition_batches(&[240, 240], 0), vec![0..1, 1..2]);
+    }
+
+    #[test]
+    fn max_batch_tokens_for_free_scales_with_budget_and_caps_at_max_rows() {
+        let shape = decision_4b_shape();
+        assert_eq!(max_batch_tokens_for_free(WORK_FREE_MARGIN_BYTES, &shape), 0);
+        let need_735 = work_bytes(735, &shape).unwrap() + WORK_FREE_MARGIN_BYTES;
+        assert_eq!(max_batch_tokens_for_free(need_735, &shape), 735);
+        assert_eq!(max_batch_tokens_for_free(need_735 - 1, &shape), 734);
+        assert_eq!(
+            max_batch_tokens_for_free(100 * (1 << 30), &shape),
+            MAX_BATCH_TOKENS
+        );
+    }
 
     fn fits_staged_weights(free_bytes: usize) -> bool {
         free_bytes >= STAGED_WEIGHT_BYTES
