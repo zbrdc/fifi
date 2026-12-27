@@ -3378,6 +3378,22 @@ fn process_dequeued_job<E: ExecutorOps>(
         drop(reserve);
         return ProcessOutcome::Continue;
     }
+    if let Some(decision) = job.decision.take() {
+        if !fresh {
+            unregister(shared, &job);
+        }
+        let error = EngError::BadRequest(
+            "decision: this executor does not support decision requests".to_string(),
+        );
+        let _ = job
+            .state
+            .send(JobState::at_job_end(&job.generation.sampler, None, None));
+        let _ = decision.reply.send(Err(error.clone()));
+        send_terminal(&job.events, JobEvent::Error(error));
+        drop(ticket);
+        drop(reserve);
+        return ProcessOutcome::Continue;
+    }
     if let Some(score) = job.score.take() {
         let mut score_ctx = ScoreDispatchContext {
             slots_empty: ctx.slots.is_empty(),

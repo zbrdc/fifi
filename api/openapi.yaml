@@ -464,6 +464,7 @@ components:
         - prefix_reuse
         - route_trace
         - token_scoring
+        - decision
         - context_limit_override
         - kv_dtypes
         - thinking
@@ -478,6 +479,11 @@ components:
             True only when the loaded executor implements `ExecutorOps::score`.
             The `POST /v1/score` route refuses an engine that advertises false
             rather than fabricating a score.
+        decision:
+          type: boolean
+          description: >-
+            True only when the loaded executor implements `ExecutorOps::decision`.
+            The `POST /v1/decision` route refuses an engine that advertises false.
         context_limit_override:
           type: boolean
         kv_dtypes:
@@ -2144,6 +2150,61 @@ components:
         length:
           type: integer
           description: The count of the ids.
+    DecisionRequest:
+      type: object
+      required: [state, questions]
+      description: >-
+        Server extension for SenseNova-Decision text classification requests.
+      properties:
+        model:
+          type: string
+          description: A model name from GET /v1/models.
+        x-engine:
+          type: string
+          description: The id of the engine to use. Overrides model.
+        x-session:
+          type: string
+          description: Optional session binding identifier.
+        state:
+          description: Input evidence text, JSON object, or JSON array.
+          oneOf:
+            - type: string
+            - type: object
+            - type: array
+        questions:
+          type: object
+          minProperties: 1
+          description: Map of question id to question specification.
+          additionalProperties:
+            $ref: "#/components/schemas/DecisionQuestion"
+    DecisionQuestion:
+      type: object
+      required: [type]
+      properties:
+        type:
+          type: string
+          enum: [choice, noul, score]
+        instructions:
+          type: string
+        criteria: {}
+    DecisionResponse:
+      type: object
+      required: [model, answers, usage]
+      properties:
+        model:
+          type: string
+        answers:
+          type: object
+          additionalProperties:
+            type: object
+        usage:
+          type: object
+          required: [input_tokens, output_tokens]
+          properties:
+            input_tokens:
+              type: integer
+            output_tokens:
+              type: integer
     ScoreRequest:
       type: object
       description: >-
@@ -2955,7 +3016,7 @@ components:
             memory_held_until_restart.
         capabilities:
           type: object
-          required: [token_scoring]
+          required: [token_scoring, decision]
           description: >-
             The capabilities this route can state from the loaded
             executor. A supervised or managed row omits the object
@@ -2967,6 +3028,12 @@ components:
                 True only when the loaded executor implements
                 `ExecutorOps::score`; `POST /v1/score` refuses an engine
                 that advertises false rather than fabricating a score.
+            decision:
+              type: boolean
+              description: >-
+                True only when the loaded executor implements
+                `ExecutorOps::decision`. `POST /v1/decision` refuses an engine
+                that advertises false.
         accounting:
           $ref: "#/components/schemas/EngineAccounting"
     EngineAccounting:
@@ -3623,6 +3690,40 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/CapacityConflict"
+        "422":
+          $ref: "#/components/responses/CheckpointFailure"
+        "500":
+          $ref: "#/components/responses/BackendFailure"
+        "503":
+          $ref: "#/components/responses/Overloaded"
+  /v1/decision:
+    post:
+      operationId: runDecision
+      summary: Structured classification decision (server extension)
+      description: >-
+        Server extension matching the SenseNova-Decision text request and
+        response schema. Runs serialized through the selected engine queue.
+      requestBody:
+        description: >-
+          The body may be at most 16 MiB. A larger body gets 400 bad_request.
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DecisionRequest"
+      responses:
+        "200":
+          description: Structured answers for every requested question.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DecisionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "422":
           $ref: "#/components/responses/CheckpointFailure"
         "500":

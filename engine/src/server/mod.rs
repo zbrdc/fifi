@@ -13,6 +13,7 @@ mod completions;
 pub(crate) mod config;
 #[cfg(test)]
 mod contract;
+mod decision;
 mod engines;
 mod error;
 mod fake;

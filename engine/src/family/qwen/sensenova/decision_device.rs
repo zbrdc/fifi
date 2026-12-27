@@ -12,6 +12,9 @@
 
 use crate::{
     EngError,
+    family::mem::resource_ledger::{
+        CommittedAllocation, ResourceCategory, ResourceLedger, ResourceOwnerKind,
+    },
     family::{
         project::{Projector, gguf::GgufMatrix},
         qwen::sensenova::decision::DecisionWeights,
@@ -39,24 +42,97 @@ use crate::{
     weights::{GgufType, GgufWeights},
 };
 
+use std::sync::Arc;
+
 use super::weights::{Layer, Mixer};
 
 /// Exact staged weight bytes of the pinned Decision-4B BF16 trunk.
 /// The sum covers 24 recurrent blocks, 8 attention blocks, and the output norm.
 pub(crate) const STAGED_WEIGHT_BYTES: usize = 7_142_027_264;
+/// Minimum free device memory kept above staged weights for activation buffers.
+pub(crate) const ACTIVATION_HEADROOM_BYTES: usize = 256 * 1024 * 1024;
 
 /// Returns true for a device whose free memory holds the staged trunk weights.
 pub(crate) fn fits_staged_weights(free_bytes: usize) -> bool {
     free_bytes >= STAGED_WEIGHT_BYTES
 }
 
+/// Returns true for a device with staged weight capacity plus activation headroom.
+pub(crate) fn fits_with_headroom(free_bytes: usize) -> bool {
+    free_bytes >= STAGED_WEIGHT_BYTES.saturating_add(ACTIVATION_HEADROOM_BYTES)
+}
+
+/// Sums the byte footprint of every tensor and vector staged on the device.
+pub(crate) fn staged_weight_bytes(weights: &DecisionWeights) -> Result<usize, EngError> {
+    let tensor_bytes = |matrix: &GgufMatrix| -> Result<usize, EngError> {
+        let name = matrix.name();
+        let tensor = weights
+            .gguf
+            .header()
+            .tensor(name)
+            .ok_or_else(|| unsupported(&format!("tensor {name} is missing")))?;
+        usize::try_from(tensor.byte_len())
+            .map_err(|_| unsupported(&format!("tensor {name} does not fit the address space")))
+    };
+    let vec_bytes = |values: &[f32]| values.len().checked_mul(4);
+    let mut total =
+        vec_bytes(&weights.output_norm).ok_or_else(|| unsupported("output_norm size overflows"))?;
+    for layer in &weights.layers {
+        let mut add = |bytes: usize| -> Result<(), EngError> {
+            total = total
+                .checked_add(bytes)
+                .ok_or_else(|| unsupported("staged weight byte sum overflows"))?;
+            Ok(())
+        };
+        add(vec_bytes(&layer.attn_norm).ok_or_else(|| unsupported("norm size overflows"))?)?;
+        add(vec_bytes(&layer.post_norm).ok_or_else(|| unsupported("norm size overflows"))?)?;
+        match &layer.mixer {
+            Mixer::Delta {
+                qkvz,
+                beta_alpha,
+                out,
+                conv,
+                a,
+                dt_bias,
+                norm,
+            } => {
+                for m in [qkvz, beta_alpha, out] {
+                    add(tensor_bytes(m)?)?;
+                }
+                for v in [conv, a, dt_bias, norm] {
+                    add(vec_bytes(v).ok_or_else(|| unsupported("vector size overflows"))?)?;
+                }
+            }
+            Mixer::Attn {
+                q,
+                k,
+                v,
+                o,
+                q_norm,
+                k_norm,
+            } => {
+                for m in [q, k, v, o] {
+                    add(tensor_bytes(m)?)?;
+                }
+                for vec in [q_norm, k_norm] {
+                    add(vec_bytes(vec).ok_or_else(|| unsupported("vector size overflows"))?)?;
+                }
+            }
+        }
+        for m in [&layer.ffn_gate, &layer.ffn_up, &layer.ffn_down] {
+            add(tensor_bytes(m)?)?;
+        }
+    }
+    Ok(total)
+}
+
 /// The value of an unset switch on Linux `native-cuda` builds.
-/// Returns true for a visible device 0 with enough free memory for the staged weights.
+/// Returns true for a visible device 0 with enough free memory for weights and headroom.
 /// Returns false for a missing device, a failed memory query, or insufficient free memory.
 pub(crate) fn qualified_default() -> bool {
     matches!(crate::kernels::cuda::device_count(), Ok(count) if count > 0)
         && crate::kernels::cuda::memory_info_first_device()
-            .is_ok_and(|(free, _)| fits_staged_weights(free))
+            .is_ok_and(|(free, _)| fits_with_headroom(free))
 }
 
 /// Threads of the parallel file read of one staged tensor.
@@ -353,8 +429,8 @@ impl Zeros {
 }
 
 /// The trunk on one CUDA device: the staged blocks. Every pass allocates its own workspace
-/// with the row count of its prompt, so nothing of one question carries into the next. The
-/// context is the last field, so Rust drops it after every buffer that shares its lease.
+/// with the row count of its prompt, so nothing of one question carries into the next. Fields
+/// drop in declaration order: buffers first, then the ledger commitment, then the context.
 pub(crate) struct DecisionDevice {
     stream: DeviceStream,
     shape: LoopShape,
@@ -362,11 +438,13 @@ pub(crate) struct DecisionDevice {
     rope: (usize, f32),
     blocks: Vec<Block>,
     output_norm: DeviceBuffer,
+    _weights_alloc: CommittedAllocation,
+    ledger: Arc<ResourceLedger>,
     ctx: CudaContext,
 }
 
 impl DecisionDevice {
-    /// Takes an adapter lease and stages every block of `weights` on the device.
+    /// Takes an adapter lease, reserves weight memory in `ResourceLedger`, and stages all blocks.
     pub(crate) fn open(weights: &DecisionWeights) -> Result<Self, EngError> {
         let shape = &weights.shape;
         if weights.rope.factor != 1.0 {
@@ -386,7 +464,27 @@ impl DecisionDevice {
                 shape.eps
             )));
         }
+        let staged_bytes = staged_weight_bytes(weights)?;
+        let required = staged_bytes.saturating_add(ACTIVATION_HEADROOM_BYTES);
         let ctx = CudaContext::with_admission(&admission())?;
+        let mem = ctx.memory_info()?;
+        if mem.free < required {
+            return Err(EngError::MemoryPlan(format!(
+                "sensenova-decision: device needs {required} B ({staged_bytes} B weights + \
+                 {ACTIVATION_HEADROOM_BYTES} B headroom), free VRAM is {} B",
+                mem.free
+            )));
+        }
+        let ledger = ResourceLedger::cuda_arc(&ctx)?;
+        let owner = ledger.register_owner(ResourceOwnerKind::Engine, "sensenova-decision");
+        let reservation = ledger
+            .try_reserve(
+                owner,
+                ledger.canonical_device_domain(),
+                ResourceCategory::DenseWeights,
+                staged_bytes as u64,
+            )
+            .map_err(|err| EngError::MemoryPlan(format!("sensenova-decision: {err}")))?;
         let stream = ctx.stream()?;
         let started = std::time::Instant::now();
         let blocks = weights
@@ -394,8 +492,10 @@ impl DecisionDevice {
             .iter()
             .map(|layer| Block::stage(&weights.gguf, &ctx, layer))
             .collect::<Result<Vec<_>, EngError>>()?;
+        let output_norm = f32_buffer(&ctx, &weights.output_norm)?;
+        let weights_alloc = reservation.commit();
         eprintln!(
-            "sensenova-decision: {} blocks staged on the device in {:.1} s",
+            "sensenova-decision: {} blocks ({staged_bytes} B) staged on the device in {:.1} s",
             blocks.len(),
             started.elapsed().as_secs_f32()
         );
@@ -404,9 +504,16 @@ impl DecisionDevice {
             shape: *shape,
             rope: (weights.rope.dims, weights.rope.freq_base),
             blocks,
-            output_norm: f32_buffer(&ctx, &weights.output_norm)?,
+            output_norm,
+            _weights_alloc: weights_alloc,
+            ledger,
             ctx,
         })
+    }
+
+    /// Returns the shared `ResourceLedger` tracking this device's staged weight allocation.
+    pub(crate) fn resource_ledger(&self) -> Arc<ResourceLedger> {
+        Arc::clone(&self.ledger)
     }
 
     /// The hidden rows of `tokens` after the last block, one per token: the trunk on the
@@ -762,8 +869,8 @@ impl DecisionDevice {
 #[cfg(test)]
 mod tests {
     use super::{
-        EngError, MAX_ROWS, STAGED_WEIGHT_BYTES, check_tokens, fits_staged_weights,
-        qualified_default,
+        ACTIVATION_HEADROOM_BYTES, EngError, MAX_ROWS, STAGED_WEIGHT_BYTES, check_tokens,
+        fits_staged_weights, fits_with_headroom, qualified_default,
     };
 
     /// The row cap is a refusal by name at the first count above it. The last count below passes.
@@ -792,13 +899,20 @@ mod tests {
         assert!(fits_staged_weights(STAGED_WEIGHT_BYTES));
         assert!(fits_staged_weights(STAGED_WEIGHT_BYTES + 1));
         assert!(fits_staged_weights(16 * (1 << 30)));
+        assert!(!fits_with_headroom(STAGED_WEIGHT_BYTES));
+        assert!(!fits_with_headroom(
+            STAGED_WEIGHT_BYTES + ACTIVATION_HEADROOM_BYTES - 1
+        ));
+        assert!(fits_with_headroom(
+            STAGED_WEIGHT_BYTES + ACTIVATION_HEADROOM_BYTES
+        ));
     }
 
-    /// On a live CUDA host, `qualified_default` matches the free-memory threshold on device 0.
+    /// On a live CUDA host, `qualified_default` matches weights plus activation headroom.
     #[test]
     #[ignore = "needs a CUDA device"]
     fn qualified_default_matches_first_device_free_memory() {
         let (free, _) = crate::kernels::cuda::memory_info_first_device().unwrap();
-        assert_eq!(qualified_default(), fits_staged_weights(free));
+        assert_eq!(qualified_default(), fits_with_headroom(free));
     }
 }

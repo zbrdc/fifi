@@ -372,6 +372,24 @@ fn discover(args: &ModelServeArgs) -> Result<Discovered, StartupError> {
             )));
         }
     }
+    if family == sensenova::decision::FAMILY {
+        if let Some(tokenizer) = args.tokenizer_dir.as_deref() {
+            check_sensenova_tokenizer_path(&args.model_dir, tokenizer).map_err(|error| {
+                StartupError(format!("serve --model: --tokenizer-dir: {error}"))
+            })?;
+        }
+        if !inspection
+            .gguf_files
+            .iter()
+            .any(|file| file.decision_type.as_deref() == Some(sensenova::decision::KIND))
+        {
+            return Err(StartupError(format!(
+                "serve --model: {} has no GGUF weights with decision.type={}",
+                args.model_dir.display(),
+                sensenova::decision::KIND
+            )));
+        }
+    }
     let has_nemochonk_gguf = inspection
         .gguf_files
         .iter()
@@ -396,7 +414,7 @@ fn discover(args: &ModelServeArgs) -> Result<Discovered, StartupError> {
         } else {
             "safetensors"
         }
-    } else if family == sensenova::FAMILY {
+    } else if family == sensenova::FAMILY || family == sensenova::decision::FAMILY {
         "gguf"
     } else if family == nemochonk::FAMILY {
         if has_nemochonk_gguf {
@@ -695,6 +713,11 @@ fn vet(args: &ModelServeArgs) -> Result<Vetted, StartupError> {
             sensenova::serve::select_gguf(&args.model_dir)
                 .map_err(|error| StartupError(describe_error(&error)))?,
         )
+    } else if discovered.family == sensenova::decision::FAMILY {
+        Some(
+            sensenova::decision::select_gguf(&args.model_dir)
+                .map_err(|error| StartupError(describe_error(&error)))?,
+        )
     } else if discovered.family == nemochonk::FAMILY {
         match nemochonk::serve::select_gguf(&args.model_dir) {
             Ok(file) => Some(file),
@@ -729,7 +752,10 @@ pub(crate) fn build_config(args: &ModelServeArgs) -> Result<Config, StartupError
     let web_dir = resolve_web_dir(args)?;
     // Refused before the resolution: a hub name would download the whole quant first.
     if let Some(family) = args.family.as_deref()
-        && matches!(family, sensenova::FAMILY | nemochonk::FAMILY)
+        && matches!(
+            family,
+            sensenova::FAMILY | sensenova::decision::FAMILY | nemochonk::FAMILY
+        )
     {
         refuse_non_qwen36_flags(family, args)?;
     }
@@ -755,6 +781,12 @@ pub(crate) fn build_config(args: &ModelServeArgs) -> Result<Config, StartupError
 
     let backend = if discovered.family == nemochonk::FAMILY {
         if discovered.weight_format == "gguf" && nemochonk::serve::cuda_enabled_for_gguf() {
+            "cuda"
+        } else {
+            "cpu"
+        }
+    } else if discovered.family == sensenova::decision::FAMILY {
+        if cfg!(all(feature = "native-cuda", target_os = "linux")) {
             "cuda"
         } else {
             "cpu"
@@ -1063,7 +1095,10 @@ fn refuse_non_qwen36_flags(family: &str, args: &ModelServeArgs) -> Result<(), St
         ),
     ] {
         if given {
-            let hint = if matches!(family, sensenova::FAMILY | nemochonk::FAMILY) {
+            let hint = if matches!(
+                family,
+                sensenova::FAMILY | sensenova::decision::FAMILY | nemochonk::FAMILY
+            ) {
                 ""
             } else {
                 "; write a --config file"
@@ -1083,6 +1118,7 @@ fn select_family(
     if let Some(family) = &args.family {
         if super::family_registry::is_detectable_family(family)
             || family == sensenova::FAMILY
+            || family == sensenova::decision::FAMILY
             || family == nemochonk::FAMILY
             || super::family_registry::gguf_architecture_families().any(|(_, name)| name == family)
         {
@@ -1119,6 +1155,14 @@ fn select_family(
             })
             .map(|(_, family)| family)
             .collect();
+    }
+    if matches.is_empty()
+        && inspection
+            .gguf_files
+            .iter()
+            .any(|fact| fact.decision_type.as_deref() == Some(sensenova::decision::KIND))
+    {
+        matches.push(sensenova::decision::FAMILY);
     }
     if matches.is_empty() && inspection.has_nemochonk_checkpoint() {
         matches.push(nemochonk::FAMILY);

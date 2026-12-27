@@ -178,6 +178,11 @@ impl GenerationState {
         Self::with_sampler(decoder, Sampler::greedy())
     }
 
+    /// Builds a placeholder state for non-sampling jobs such as `POST /v1/decision`.
+    pub(crate) fn non_sampling(decoder: IncrementalDecoder) -> Self {
+        Self::new(decoder)
+    }
+
     pub(crate) fn with_sampler(decoder: IncrementalDecoder, sampler: Sampler) -> Self {
         Self {
             decoder,
@@ -613,6 +618,22 @@ pub(crate) trait ExecutorOps {
     ) -> Result<ScoreOutput> {
         Err(EngError::BadRequest(
             "this executor does not support token scoring".into(),
+        ))
+    }
+    /// Reports true for an executor that implements [`Self::decision`].
+    /// The default is `false` so generation executors refuse `POST /v1/decision`.
+    fn supports_decision(&self) -> bool {
+        false
+    }
+    /// Answers one structured decision request serialized on the engine worker thread.
+    /// The default returns an explicit capability refusal.
+    fn decision(
+        &mut self,
+        _request: &crate::family::decision::DecisionRequest,
+        _cancel: &AtomicBool,
+    ) -> Result<crate::family::decision::DecisionOutput> {
+        Err(EngError::BadRequest(
+            "this executor does not support decision requests".into(),
         ))
     }
     /// Completes deferred work after a batch is sent, before another decode or job reset.
@@ -2838,6 +2859,65 @@ pub(crate) enum EitherExecutor<A, B> {
     Spec(B),
 }
 
+/// Generic `ExecutorOps` adapter for classifier-style decision engines.
+pub(crate) struct DecisionAdapter<R>(pub(crate) R);
+
+impl<R: crate::family::decision::DecisionRunner> ExecutorOps for DecisionAdapter<R> {
+    type Session = ();
+
+    fn enforces_output_constraints(&self) -> bool {
+        false
+    }
+
+    fn supports_decision(&self) -> bool {
+        true
+    }
+
+    fn decision(
+        &mut self,
+        request: &crate::family::decision::DecisionRequest,
+        cancel: &AtomicBool,
+    ) -> Result<crate::family::decision::DecisionOutput> {
+        self.0.run_decision(request, cancel)
+    }
+
+    fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
+        self.0.resource_ledger_arc()
+    }
+
+    fn check_prompt(&self, _prompt_tokens: usize) -> Result<()> {
+        Err(EngError::BadRequest(
+            "this engine serves decision requests via POST /v1/decision only".into(),
+        ))
+    }
+
+    fn history<'s>(&self, _st: &'s Self::Session) -> &'s [u32] {
+        &[]
+    }
+
+    fn reset(&mut self, _st: &mut Self::Session) -> Result<()> {
+        Ok(())
+    }
+
+    fn prefill(&mut self, _st: &mut Self::Session, _toks: &[u32]) -> Result<()> {
+        Err(EngError::BadRequest(
+            "this engine serves decision requests via POST /v1/decision only".into(),
+        ))
+    }
+
+    fn decode(
+        &mut self,
+        _st: &mut Self::Session,
+        _generation: &mut GenerationState,
+    ) -> Result<DecodeBatch> {
+        Err(EngError::BadRequest(
+            "this engine serves decision requests via POST /v1/decision only".into(),
+        ))
+    }
+
+    fn boundary(&mut self, _st: &mut Self::Session) {}
+}
+
 impl<A, B> ExecutorOps for EitherExecutor<A, B>
 where
     A: ExecutorOps<Session = DecodeSession>,
@@ -2873,6 +2953,24 @@ where
         match self {
             Self::Plain(a) => a.score(st, request, cancel),
             Self::Spec(b) => b.score(st, request, cancel),
+        }
+    }
+
+    fn supports_decision(&self) -> bool {
+        match self {
+            Self::Plain(a) => a.supports_decision(),
+            Self::Spec(b) => b.supports_decision(),
+        }
+    }
+
+    fn decision(
+        &mut self,
+        request: &crate::family::decision::DecisionRequest,
+        cancel: &AtomicBool,
+    ) -> Result<crate::family::decision::DecisionOutput> {
+        match self {
+            Self::Plain(a) => a.decision(request, cancel),
+            Self::Spec(b) => b.decision(request, cancel),
         }
     }
 

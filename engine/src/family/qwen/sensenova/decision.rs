@@ -19,7 +19,10 @@
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use serde_json::{Map, Value, json};
 
@@ -28,8 +31,16 @@ use crate::{
     env_switch::parse_tri_state_bool,
     family::{
         QWEN_PROTOCOL,
+        decision::{DecisionOutput, DecisionRequest, DecisionRunner},
+        engine_announce::spawn_planned_engine,
+        executor::{DecisionAdapter, StartedEngine},
+        gguf_select,
         math::{dot, expect_len, rms_plain, sigmoid, silu},
-        project::{Projector, gguf::GgufMatrix},
+        mem::resource_ledger::ResourceLedger,
+        project::{
+            Projector,
+            gguf::{GgufMatrix, GgufProjector},
+        },
         qwen::sensenova::{
             bool_array,
             step::{self, AttnView, LoopState},
@@ -37,17 +48,20 @@ use crate::{
         },
         step::loop_shape::{LoopShape, RopePlan},
     },
+    sched::worker::ReadyNote,
     tokenizer::{TokenizerBundle, gguf::bundle_from_lone_gguf_for},
-    weights::{GgufHeader, GgufLimits, GgufWeights, MetaValue},
+    weights::{GgufHeader, GgufLimits, GgufWeights, MetaValue, shared_header},
 };
 
+/// Serving family identifier registered in `server::family_registry`.
+pub(crate) const FAMILY: &str = "sensenova_decision";
 const ARCHITECTURE: &str = "qwen35";
 /// `qwen35.decision.type`: the one checkpoint this module reads.
 pub(crate) const KIND: &str = "sensenova-decision";
 const BLOCKS: usize = 32;
 /// Decision 4B, in the field order of the Loop family's geometry pin.
 const DECISION_4B_GEOMETRY: [usize; 11] = [2560, 9216, 16, 4, 256, 16, 128, 32, 128, 4, 248_320];
-const LIMITS: GgufLimits = GgufLimits {
+pub(crate) const LIMITS: GgufLimits = GgufLimits {
     max_header_bytes: 32 << 20,
     max_tensor_bytes: 8 << 30,
 };
@@ -694,11 +708,26 @@ impl DecisionEngine {
         projector: &mut impl Projector<Weight = GgufMatrix>,
         request: &Value,
     ) -> Result<Value, EngError> {
+        let cancel = AtomicBool::new(false);
+        self.infer_with_cancel(projector, request, &cancel)
+            .map(|(body, _)| body)
+    }
+
+    /// Answers every question of `request`, stopping between questions on cancellation.
+    pub(crate) fn infer_with_cancel(
+        &self,
+        projector: &mut impl Projector<Weight = GgufMatrix>,
+        request: &Value,
+        cancel: &AtomicBool,
+    ) -> Result<(Value, u32), EngError> {
         let (state, questions) = questions(request)?;
         let mut answers = Map::with_capacity(questions.len());
         let mut input_tokens = 0u64;
         let tokenizer = self.tokenizer.tokenizer();
         for (name, question) in questions {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(EngError::Cancelled);
+            }
             let tokens = tokenizer.encode(&render(&state, &question, &self.weights.codes)?)?;
             // The readout is the prompt's last token.
             if tokens.last() != Some(&self.readout) {
@@ -719,12 +748,124 @@ impl DecisionEngine {
                 class_probabilities(projector, &self.weights, last, question.options.len())?;
             answers.insert(name, answer(&question, &probabilities)?);
         }
-        Ok(json!({
+        let body = json!({
             "model": MODEL,
             "answers": Value::Object(answers),
             "usage": {"input_tokens": input_tokens, "output_tokens": 0},
-        }))
+        });
+        Ok((body, u32::try_from(input_tokens).unwrap_or(u32::MAX)))
     }
+
+    fn resource_ledger(&self) -> Option<Arc<ResourceLedger>> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if let Some(device) = &self.device {
+            return Some(device.resource_ledger());
+        }
+        None
+    }
+
+    fn uses_cuda(&self) -> bool {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            self.device.is_some()
+        }
+        #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+        {
+            false
+        }
+    }
+}
+
+/// Selects the single `sensenova-decision` GGUF checkpoint from a file or directory.
+pub(crate) fn select_gguf(model: &Path) -> Result<PathBuf, EngError> {
+    crate::storage_guard::require_local(model, "SenseNova-Decision model")?;
+    let (_, files) = gguf_select::candidates(model)?;
+    for file in files {
+        let header = crate::storage_guard::require_local(&file.path, "SenseNova-Decision GGUF")
+            .and_then(|()| shared_header(&file.path, LIMITS.max_header_bytes))?;
+        let is_decision = matches!(
+            (
+                header.meta("general.architecture"),
+                header.meta("qwen35.decision.type"),
+            ),
+            (
+                Some(MetaValue::String(arch)),
+                Some(MetaValue::String(kind)),
+            ) if arch == ARCHITECTURE && kind == KIND
+        );
+        if is_decision {
+            return Ok(file.path);
+        }
+    }
+    Err(model_error(&format!(
+        "no qwen35 checkpoint with decision.type={KIND} found at {}",
+        model.display()
+    )))
+}
+
+struct DecisionExecutor {
+    engine: DecisionEngine,
+    projector: GgufProjector,
+}
+
+impl DecisionRunner for DecisionExecutor {
+    fn run_decision(
+        &mut self,
+        request: &DecisionRequest,
+        cancel: &AtomicBool,
+    ) -> Result<DecisionOutput, EngError> {
+        let (body, input_tokens) =
+            self.engine
+                .infer_with_cancel(&mut self.projector, &request.payload, cancel)?;
+        Ok(DecisionOutput { body, input_tokens })
+    }
+
+    fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
+        self.engine.resource_ledger()
+    }
+}
+
+/// Starts a serving worker for SenseNova-Decision and returns `(started, cuda, env_explicit)`.
+pub(crate) fn start_engine(
+    model_dir: &Path,
+    ready_note: ReadyNote,
+) -> Result<(StartedEngine, bool, bool), EngError> {
+    let file = select_gguf(model_dir)?;
+    let bundle = bundle_from_lone_gguf_for(&file, QWEN_PROTOCOL)?;
+    let workers = std::thread::available_parallelism().map_or(1, |count| count.get());
+    let env_explicit = switch_setting(switch_raw().as_deref())?.is_some();
+    let cuda_active = Arc::new(AtomicBool::new(false));
+    let cuda_flag = Arc::clone(&cuda_active);
+    let (engine, context_limit) = spawn_planned_engine::<DecisionAdapter<DecisionExecutor>, _>(
+        1,
+        ready_note,
+        "sensenova-decision",
+        move |_, announce| {
+            let loaded = DecisionEngine::open(&file)?;
+            let loaded = with_device_for_serve(loaded)?;
+            let limit = u32::try_from(loaded.weights.shape.context).unwrap_or(u32::MAX);
+            cuda_flag.store(loaded.uses_cuda(), Ordering::SeqCst);
+            let projector =
+                GgufProjector::new(Arc::clone(&loaded.weights.gguf)).with_workers(workers);
+            announce(limit);
+            Ok((
+                DecisionAdapter(DecisionExecutor {
+                    engine: loaded,
+                    projector,
+                }),
+                (),
+            ))
+        },
+    )?;
+    Ok((
+        StartedEngine {
+            engine,
+            bundle,
+            context_limit,
+        },
+        cuda_active.load(Ordering::SeqCst),
+        env_explicit,
+    ))
 }
 
 /// `fifisrv decision --model <model.gguf> [--workers N] [--device cpu|cuda] < request.json`:
@@ -817,6 +958,40 @@ fn resolve_device_choice(
         Some(on) => Ok(on),
         None => Ok(switch_setting(raw)?.unwrap_or_else(default)),
     }
+}
+
+/// Puts the trunk of `engine` on CUDA device 0 for serving.
+/// Unset switches try the device and fall back to host CPU on memory or backend refusal.
+/// Explicit `FIFI_SENSENOVA_DECISION_CUDA=1` returns errors without fallback.
+#[cfg(all(feature = "native-cuda", target_os = "linux"))]
+fn with_device_for_serve(mut engine: DecisionEngine) -> Result<DecisionEngine, EngError> {
+    use super::decision_device::DecisionDevice;
+    let explicit = switch_setting(switch_raw().as_deref())?;
+    match explicit {
+        Some(false) => Ok(engine),
+        Some(true) => {
+            engine.device = Some(DecisionDevice::open(&engine.weights)?);
+            Ok(engine)
+        }
+        None => {
+            match DecisionDevice::open(&engine.weights) {
+                Ok(dev) => engine.device = Some(dev),
+                Err(err @ (EngError::MemoryPlan(_) | EngError::Backend { .. })) => {
+                    eprintln!(
+                        "sensenova-decision: CUDA unavailable ({}); falling back to CPU",
+                        err.describe()
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+            Ok(engine)
+        }
+    }
+}
+
+#[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+fn with_device_for_serve(engine: DecisionEngine) -> Result<DecisionEngine, EngError> {
+    with_device(engine, None)
 }
 
 /// Puts the trunk of `engine` on CUDA device 0 for the resolved device choice.

@@ -12,6 +12,7 @@
 //! job stops after its current pass.
 
 use crate::EngError;
+use crate::family::decision::{DecisionOutput, DecisionRequest};
 use crate::family::execution_identity::digest_of;
 use crate::family::executor::GenerationState;
 use crate::family::sampler::TokenLogprob;
@@ -578,6 +579,8 @@ pub(crate) struct Job {
     pub(super) generation: GenerationState,
     /// Present for a scoring job. `None` for a generation job.
     pub(super) score: Option<ScoreJob>,
+    /// Present for a decision job. `None` for generation and scoring jobs.
+    pub(super) decision: Option<DecisionJob>,
     pub(super) events: mpsc::Sender<JobEvent>,
     /// One-shot report of the state kinds this job's worker could name while their owner was
     /// alive (log-only). Dropping the sender without sending is the worker's silence.
@@ -613,6 +616,19 @@ pub(crate) struct ScoreJob {
     pub(crate) reply: ScoreReplySender,
 }
 
+/// The one-shot result of a decision job and the channel that carries it.
+pub(crate) type DecisionResult = std::result::Result<DecisionOutput, EngError>;
+pub(crate) type DecisionReply = oneshot::Receiver<DecisionResult>;
+type DecisionReplySender = oneshot::Sender<DecisionResult>;
+/// A submitted decision job, its event handle, and the one-shot reply receiver.
+pub(crate) type DecisionJobParts = (Job, JobHandle, DecisionReply);
+
+/// One decision job's payload and one-shot reply sender.
+pub(crate) struct DecisionJob {
+    pub(crate) request: DecisionRequest,
+    pub(crate) reply: DecisionReplySender,
+}
+
 pub(crate) struct JobHandle {
     pub(crate) events: mpsc::Receiver<JobEvent>,
     state: oneshot::Receiver<JobState>,
@@ -643,6 +659,7 @@ impl Job {
                 prompt,
                 generation,
                 score: None,
+                decision: None,
                 events,
                 state,
                 arrived_at: Instant::now(),
@@ -672,6 +689,40 @@ impl Job {
         let (reply, received) = oneshot::channel();
         job.score = Some(ScoreJob { request, reply });
         Ok((job, handle, received))
+    }
+
+    /// Builds a decision job carrying a JSON payload without pre-tokenized prompt ids.
+    /// Admission, cancellation, and request logging share the worker job lifecycle.
+    pub(crate) fn new_decision(
+        generation: GenerationState,
+        request: DecisionRequest,
+    ) -> DecisionJobParts {
+        let (events, receiver) = mpsc::channel(EVENT_CAPACITY);
+        let (state, state_report) = oneshot::channel();
+        let (reply, received) = oneshot::channel();
+        let cancel = Arc::clone(&generation.cancel);
+        (
+            Job {
+                prompt: Vec::new(),
+                generation,
+                score: None,
+                decision: Some(DecisionJob { request, reply }),
+                events,
+                state,
+                arrived_at: Instant::now(),
+                prefix_boundary: None,
+                root_boundary: None,
+                tenant_scope: None,
+                span: tracing::Span::none(),
+            },
+            JobHandle {
+                events: receiver,
+                state: state_report,
+                logprobs: None,
+                cancel,
+            },
+            received,
+        )
     }
 
     /// Takes the one-shot state sender out of the job for the one report a worker sends. It leaves

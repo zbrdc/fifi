@@ -332,6 +332,17 @@ fn dispatch_family_preflight(
                 checks,
             )
         }
+        PreflightKind::SenseNovaDecision => {
+            checks.retain(|check| check.name != "gguf header");
+            sensenova_decision_checks(ctx.model_dir, ctx.tokenizer_dir, ctx.candidate, &mut checks);
+            shallow_preflight(
+                ctx.model_dir,
+                ctx.tokenizer_dir,
+                ctx.inspection,
+                ctx.family,
+                checks,
+            )
+        }
         PreflightKind::NemoChonk => {
             checks.retain(|check| check.name != "gguf header");
             nemochonk_checks(ctx.model_dir, ctx.tokenizer_dir, ctx.candidate, &mut checks);
@@ -865,20 +876,20 @@ fn identify_family(
         ));
         return Some(crate::family::nemochonk::FAMILY.to_string());
     }
-    // A decision checkpoint is read by `fifisrv decision`; the server never serves it.
     if inspection.gguf_files.iter().any(|fact| {
         fact.decision_type.as_deref() == Some(crate::family::qwen::sensenova::decision::KIND)
     }) {
         checks.push(Check::new(
             "family",
-            CheckStatus::Fail,
+            CheckStatus::Pass,
             format!(
-                "this is a SenseNova-Decision checkpoint: the server does not serve it; answer its \
-                 requests with `fifisrv decision --model {}`",
-                inspection.weights_path.display()
+                "{} declares decision.type={}, which is the {} family",
+                inspection.weights_path.display(),
+                crate::family::qwen::sensenova::decision::KIND,
+                crate::family::qwen::sensenova::decision::FAMILY,
             ),
         ));
-        return None;
+        return Some(crate::family::qwen::sensenova::decision::FAMILY.to_string());
     }
     checks.push(Check::new(
         "family",
@@ -927,6 +938,54 @@ fn sensenova_checks(
                     "{} is the one weights file this family reads; other .gguf files in the directory are ignored",
                     path.display()
                 ),
+            ));
+            Check::new(
+                "tokenizer files",
+                CheckStatus::Pass,
+                format!("the tokenizer is embedded in {}", path.display()),
+            )
+        }
+        Err(error) => Check::new("weights and tokenizer", CheckStatus::Fail, error),
+    };
+    checks.push(outcome);
+}
+
+fn sensenova_decision_checks(
+    model: &Path,
+    tokenizer: &Path,
+    candidate: &Candidate,
+    checks: &mut Vec<Check>,
+) {
+    use crate::family::qwen::sensenova::decision::select_gguf;
+    use crate::server::config::check_sensenova_tokenizer_path;
+    use crate::tokenizer::gguf::GgufTokenizer;
+
+    checks.retain(|check| check.name != "tokenizer files");
+    if candidate.kv_dtype.is_some()
+        || candidate.prefill_rows.is_some()
+        || candidate.context_limit.is_some()
+    {
+        checks.push(Check::new(
+            "options",
+            CheckStatus::Fail,
+            "SenseNova-Decision uses the model's fixed context and has no KV cache".to_string(),
+        ));
+    }
+    let built = check_sensenova_tokenizer_path(model, tokenizer)
+        .map_err(|error| error.0)
+        .and_then(|()| select_gguf(model).map_err(|error| error.describe()))
+        .and_then(|path| {
+            GgufTokenizer::read_alone(&path)
+                .and_then(|tokenizer| tokenizer.parts())
+                .map(|_| path)
+                .map_err(|error| error.describe())
+        });
+    let outcome = match built {
+        Ok(path) => {
+            checks.push(Check::new(
+                "gguf header",
+                CheckStatus::Pass,
+                format!("{} is the SenseNova-Decision checkpoint", path.display()),
             ));
             Check::new(
                 "tokenizer files",
@@ -2655,7 +2714,7 @@ mod tests {
     }
 
     #[test]
-    fn a_decision_checkpoint_is_refused_with_the_command_that_reads_it() {
+    fn a_decision_checkpoint_is_detected_and_unknown_types_are_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("decision.gguf"),
@@ -2670,11 +2729,14 @@ mod tests {
         };
         let report = super::preflight(dir.path(), dir.path(), &candidate, &cuda_facts(22 << 30))
             .expect("report");
-        assert_eq!(report.family, None);
+        assert_eq!(
+            report.family.as_deref(),
+            Some(crate::family::qwen::sensenova::decision::FAMILY)
+        );
         let check = check_named(&report, "family");
-        assert_eq!(check.status, super::CheckStatus::Fail);
+        assert_eq!(check.status, super::CheckStatus::Pass, "{}", check.detail);
         assert!(
-            check.detail.contains("`fifisrv decision --model "),
+            check.detail.contains("sensenova_decision"),
             "{}",
             check.detail
         );

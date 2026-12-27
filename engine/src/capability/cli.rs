@@ -25,7 +25,7 @@ usage:
                     [--context <tokens>] [--kv <f32|bf16|q8>] [--json]
   fifisrv config validate <path> [--json]
   fifisrv config effective <path> [--json]
-  fifisrv decision --model <model.gguf> [--workers N]
+  fifisrv decision --model <model.gguf> [--workers N] [--device cpu|cuda]
                     answer the SenseNova-Decision text questions of one JSON request
   fifisrv --check-config <path>      same check as `config validate`, JSON output
   fifisrv --help | --version

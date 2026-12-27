@@ -48,6 +48,7 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .route("/v1/chat/completions", post(chat))
         .route("/v1/completions", post(completions))
         .route("/v1/score", post(score))
+        .route("/v1/decision", post(super::decision::decision))
         .route("/v1/responses", post(responses))
         .route("/v1/token/encode", post(encode))
         .route("/v1/token/decode", post(decode))
@@ -494,6 +495,7 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
                     "prefix_reuse_reason": entry.prefix_reuse_reason,
                     "route_trace": engine_route_trace,
                     "token_scoring": entry.handle.supports_score(),
+                    "decision": entry.handle.supports_decision(),
                     "grammar_constrained": entry.bundle.protocol().supports_output_constraints()
                         && entry.handle.enforces_output_constraints(),
                     "context_limit_override": super::model_serve::supports_runtime_context_limit(&entry.family),

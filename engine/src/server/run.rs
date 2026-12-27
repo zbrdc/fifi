@@ -810,6 +810,7 @@ fn load_engine_defaults(
             file,
         ))
     } else if config.family == sensenova::FAMILY
+        || config.family == sensenova::decision::FAMILY
         || config.family == nemochonk::FAMILY
         || config.family == nemotron_h_moe::FAMILY
         || crate::family::gguf_select::is_gguf_file(&config.model_dir)
@@ -860,15 +861,22 @@ fn resolve_engine_prefix_reuse(
     } else {
         false
     };
-    let prefix_reuse = entry_prefix_reuse_with(
-        config,
-        file_prefix_reuse,
-        flint_opt_in,
-        inkling_prefix_allowed,
-    );
+    let prefix_reuse = if config.family == sensenova::decision::FAMILY {
+        false
+    } else {
+        entry_prefix_reuse_with(
+            config,
+            file_prefix_reuse,
+            flint_opt_in,
+            inkling_prefix_allowed,
+        )
+    };
     // One structured note when neither key is set: what was decided, why, and how to roll it
     // back. A key that is set is the operator's own decision and is not explained here.
-    let prefix_reuse_reason = if file_prefix_reuse.is_none() && config.prefix_reuse.is_none() {
+    let prefix_reuse_reason = if config.family == sensenova::decision::FAMILY {
+        "SenseNova-Decision runs whole-sequence non-causal passes without a prefix cache"
+            .to_string()
+    } else if file_prefix_reuse.is_none() && config.prefix_reuse.is_none() {
         let (_, mut reason) =
             default_prefix_reuse_reason(config, std::env::var_os("Q36_P2P_PREFIX").as_deref());
         if config.family == flint::FAMILY && !flint_opt_in {
@@ -2039,6 +2047,39 @@ fn start_sensenova(
     })
 }
 
+fn start_sensenova_decision(
+    config: &EngineConfig,
+    _prefix_reuse: bool,
+    ready_note: ReadyNote,
+) -> Result<StartedEngine, EngError> {
+    let (started, cuda, env_explicit) =
+        sensenova::decision::start_engine(&config.model_dir, ready_note)?;
+    let (backend, backend_origin) = match (cuda, env_explicit) {
+        (true, true) => ("cuda", crate::capability::effective::Origin::Environment),
+        (true, false) => ("cuda", crate::capability::effective::Origin::Default),
+        (false, true) => ("cpu", crate::capability::effective::Origin::Environment),
+        (false, false) => ("cpu", crate::capability::effective::Origin::Default),
+    };
+    let effective = shared_served_effective(
+        backend,
+        backend_origin,
+        "gguf",
+        &config.model_dir,
+        started.context_limit,
+        crate::capability::effective::Origin::Derived,
+        false,
+        prefix_reuse_origin_of(config, config.prefix_reuse == Some(true)),
+        false,
+        None,
+    );
+    Ok(StartedEngine {
+        engine: started.engine,
+        bundle: Arc::new(started.bundle),
+        context_limit: started.context_limit,
+        effective,
+    })
+}
+
 /// The Raon-1 row. The weights are one GGUF file of architecture `raon1`. A directory may also hold
 /// a draft model, which is skipped. The tokenizer comes from the same file.
 fn start_raon1(
@@ -2294,6 +2335,7 @@ const FAMILY_STARTERS: &[(&str, Starter)] = &[
     (nemotron_h_moe::FAMILY, start_nemotron_h_moe),
     (gemma4::FAMILY, start_gemma4),
     (sensenova::FAMILY, start_sensenova),
+    (sensenova::decision::FAMILY, start_sensenova_decision),
     (nemochonk::FAMILY, start_nemochonk),
     (raon1::serve::FAMILY, start_raon1),
     (minicpm5::serve::FAMILY, start_minicpm5),

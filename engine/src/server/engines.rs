@@ -39,6 +39,7 @@ pub(crate) async fn list(State(state): State<Arc<AppState>>) -> Json<serde_json:
                 "memory_held_until_restart": entry.memory_held_until_restart(),
                 "capabilities": {
                     "token_scoring": entry.handle.supports_score(),
+                    "decision": entry.handle.supports_decision(),
                 },
             });
             let cells = row.as_object_mut().expect("row is an object");

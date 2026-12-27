@@ -410,6 +410,7 @@ pub(crate) fn plan_runtime_memory_demand_for_budget(
         f if f == inkling2_mini::FAMILY => plan_inkling2_mini_demand(engine),
         f if f == minicpm5::serve::FAMILY => plan_minicpm5_demand(engine),
         f if f == sensenova::FAMILY => plan_sensenova_demand(engine, budget),
+        f if f == sensenova::decision::FAMILY => plan_sensenova_decision_demand(engine, budget),
         f if f == nemochonk::FAMILY => plan_nemochonk_demand(engine, budget),
         f if f == crate::family::mellum::FAMILY => plan_mellum_demand(engine),
         f if f == muse_glimmer::FAMILY => plan_muse_glimmer_demand(engine),
@@ -2239,6 +2240,51 @@ fn plan_sensenova_demand_with(
         host_pinned_and_staging_bytes: 0,
         host_persistent_bytes: host_demand,
         headroom_bytes: 0,
+    })
+}
+
+fn plan_sensenova_decision_demand(
+    engine: &EngineConfig,
+    budget: PhysicalAdmissionBudget,
+) -> Result<RuntimeMemoryDemand, String> {
+    let path =
+        sensenova::decision::select_gguf(&engine.model_dir).map_err(|e| map_eng_err(engine, e))?;
+    let (weights, files) =
+        resolve_single_or_split_gguf_any_type(&path, sensenova::decision::LIMITS)
+            .map_err(|e| map_eng_err(engine, e))?;
+    require_nonempty_files(engine, &files)?;
+    let (total_weight_bytes, _, expansion, _, _) =
+        account_gguf_split_tensors(weights.header(), None, &[], false)
+            .map_err(|e| map_eng_err(engine, e))?;
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    let use_cuda = std::env::var("FIFI_SENSENOVA_DECISION_CUDA").as_deref() != Ok("0");
+    #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
+    let use_cuda = false;
+    let host_demand = total_weight_bytes.saturating_add(expansion);
+    if !use_cuda
+        && let Some(host_avail) = budget.host_available_bytes
+        && host_avail < host_demand
+    {
+        return Err(refuse_plan(
+            engine,
+            format!(
+                "CPU SenseNova-Decision host RAM demand {host_demand} B exceeds {host_avail} B"
+            ),
+        ));
+    }
+    Ok(RuntimeMemoryDemand {
+        family: engine.family.clone(),
+        referenced_files: files.unique_files.clone(),
+        unique_file_bytes: files.unique_bytes,
+        deduplicated_links: files.deduplicated_links,
+        weights_device_bytes: if use_cuda { total_weight_bytes } else { 0 },
+        expansion_and_repack_bytes: 0,
+        inference_state_bytes: 0,
+        workspace_and_peak_bytes: 0,
+        persistent_and_staging_bytes: 0,
+        host_pinned_and_staging_bytes: 0,
+        host_persistent_bytes: if use_cuda { 0 } else { host_demand },
+        headroom_bytes: if use_cuda { 256 * 1024 * 1024 } else { 0 },
     })
 }
 

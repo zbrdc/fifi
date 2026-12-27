@@ -192,6 +192,8 @@ struct Shared {
     enforces_constraints: AtomicBool,
     /// Whether the built executor implements `ExecutorOps::score`. Published once at load.
     supports_score: AtomicBool,
+    /// Whether the built executor implements `ExecutorOps::decision`. Published once at load.
+    supports_decision: AtomicBool,
     /// What the batch worker's ticks and session pool did, as counters a reader snapshots.
     ticks: batch_worker::TickCounters,
     /// Admission and preemption counters for metrics exposition.
@@ -251,6 +253,7 @@ impl Shared {
             constraints_published: AtomicBool::new(false),
             enforces_constraints: AtomicBool::new(false),
             supports_score: AtomicBool::new(false),
+            supports_decision: AtomicBool::new(false),
             ticks: batch_worker::TickCounters::default(),
             admission: crate::sched::admission::AdmissionCounters::default(),
             slo: crate::sched::slo::SloTracker::default(),
@@ -494,6 +497,11 @@ impl EngineHandle {
     pub(crate) fn supports_score(&self) -> bool {
         matches!(self.state(), EngineState::Ready | EngineState::Busy)
             && self.shared.supports_score.load(Ordering::SeqCst)
+    }
+    /// Reports true while the loaded executor accepts `POST /v1/decision` requests.
+    pub(crate) fn supports_decision(&self) -> bool {
+        matches!(self.state(), EngineState::Ready | EngineState::Busy)
+            && self.shared.supports_decision.load(Ordering::SeqCst)
     }
     /// What the built executor has reported about output constraints. `None` until it has
     /// reported. `Some(false)` only for a loaded executor that affirmatively says it does not
@@ -1401,6 +1409,7 @@ fn work_loaded<E: ExecutorOps>(
             prompt,
             generation,
             score,
+            decision,
             events,
             state,
             arrived_at: _,
@@ -1425,23 +1434,27 @@ fn work_loaded<E: ExecutorOps>(
         tracing::info!("job started");
         let events = current.insert(events);
         executor.set_tenant_scope(tenant_scope.as_deref());
-        let plan = PromptPlan {
-            tokens: &prompt,
-            boundary: prefix_boundary,
-            root: root_boundary,
+        let next = if let Some(decision) = decision {
+            run_decision_job(&mut executor, decision, &generation, events, state)
+        } else {
+            let plan = PromptPlan {
+                tokens: &prompt,
+                boundary: prefix_boundary,
+                root: root_boundary,
+            };
+            run_job(
+                &mut executor,
+                &mut session,
+                &plan,
+                generation,
+                score,
+                events,
+                state,
+                prefill_chunk,
+                shared,
+                &mut reserve,
+            )
         };
-        let next = run_job(
-            &mut executor,
-            &mut session,
-            &plan,
-            generation,
-            score,
-            events,
-            state,
-            prefill_chunk,
-            shared,
-            &mut reserve,
-        );
         *lock(&shared.running) = None;
         shared.sync_session_capacity(executor.session_capacity_bounds());
         shared.set_state(next);
@@ -1470,6 +1483,9 @@ fn publish_loaded_metadata<E: ExecutorOps>(
     shared
         .supports_score
         .store(executor.supports_score(), Ordering::SeqCst);
+    shared
+        .supports_decision
+        .store(executor.supports_decision(), Ordering::SeqCst);
     *lock(&shared.degradation) = executor.residency_degradation();
     if let Some(plan) = executor.mlx_execution_plan() {
         let _ = shared.mlx_execution.set(LoadedMlxExecution {
@@ -2276,6 +2292,58 @@ fn run_score_job<E: ExecutorOps>(
             next
         }
     }
+}
+
+/// Runs one decision job serialized on the worker thread.
+/// The one-shot reply carries the JSON answer and token count while `Finished` carries usage.
+fn run_decision_job<E: ExecutorOps>(
+    executor: &mut E,
+    decision: crate::sched::job::DecisionJob,
+    generation: &GenerationState,
+    events: &mpsc::Sender<JobEvent>,
+    state: oneshot::Sender<JobState>,
+) -> EngineState {
+    if !executor.supports_decision() {
+        let error = EngError::BadRequest(
+            "decision: this executor does not support decision requests".to_string(),
+        );
+        let _ = state.send(JobState::at_job_end(&generation.sampler, None, None));
+        let _ = decision.reply.send(Err(error.clone()));
+        send_terminal(events, JobEvent::Error(error));
+        return EngineState::Ready;
+    }
+    if generation.cancel.load(Ordering::SeqCst) {
+        send_cancelled(events, 0);
+        return EngineState::Ready;
+    }
+    let result = executor.decision(&decision.request, &generation.cancel);
+    let _ = state.send(JobState::at_job_end(&generation.sampler, None, None));
+    match result {
+        Ok(output) => {
+            let prompt_tokens = output.input_tokens;
+            let _ = decision.reply.send(Ok(output));
+            send_terminal(
+                events,
+                JobEvent::Finished(JobUsage {
+                    prompt_tokens,
+                    completion_tokens: 0,
+                    reused_tokens: 0,
+                    prefix: None,
+                    prefill_bank: None,
+                    dormant: None,
+                    prefill_pieces: PrefillPieces::default(),
+                    first_token_margin: None,
+                    session_park: None,
+                    layer_visits: None,
+                }),
+            );
+        }
+        Err(error) => {
+            let _ = decision.reply.send(Err(error.clone()));
+            send_terminal(events, JobEvent::Error(error));
+        }
+    }
+    EngineState::Ready
 }
 
 /// The final error for an admission the pool refused: the over-length form only for a pool ceiling

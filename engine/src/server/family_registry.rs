@@ -41,6 +41,7 @@ pub(crate) enum KvCacheSlot {
 pub(crate) enum PreflightKind {
     Shallow,
     SenseNova,
+    SenseNovaDecision,
     NemoChonk,
     Raon1CudaOnly,
     Gemma4,
@@ -230,6 +231,21 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
         runtime_launchable: true,
         supports_route_trace: false,
         kv_cache_slot: KvCacheSlot::TopLevel("sensenova"),
+    },
+    FamilyMeta {
+        name: sensenova::decision::FAMILY,
+        preflight: PreflightKind::SenseNovaDecision,
+        metal_resident_on_mlx: false,
+        holds_memory_until_restart: false,
+        // `qwen35` is shared with other architectures; detection matches `decision.type`.
+        gguf_architecture: None,
+        model_types: None,
+        accepts_context_limit: false,
+        runtime_context_limit: false,
+        runtime_kv_dtypes: EMPTY_SLICE,
+        runtime_launchable: true,
+        supports_route_trace: false,
+        kv_cache_slot: KvCacheSlot::None,
     },
     FamilyMeta {
         name: raon1::serve::FAMILY,

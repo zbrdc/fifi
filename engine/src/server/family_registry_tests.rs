@@ -288,6 +288,7 @@ fn family_metadata_matches_all_server_and_protocol_tables() {
     let mut expected_launchable: BTreeSet<&str> = meta_detect.iter().map(|(n, _)| *n).collect();
     expected_launchable.extend(meta_gguf.iter().map(|(_, n)| *n));
     expected_launchable.insert(crate::family::qwen::sensenova::FAMILY);
+    expected_launchable.insert(crate::family::qwen::sensenova::decision::FAMILY);
     expected_launchable.insert(crate::family::nemochonk::FAMILY);
     let actual_launchable: BTreeSet<&str> = family_registry::FAMILY_METADATA
         .iter()
@@ -325,6 +326,7 @@ fn family_metadata_matches_all_server_and_protocol_tables() {
                 "sensenova",
                 family_registry::KvCacheSlot::TopLevel("sensenova")
             ),
+            ("sensenova_decision", family_registry::KvCacheSlot::None),
             ("raon1", family_registry::KvCacheSlot::TopLevel("raon1")),
             (
                 "inkling2_loop",
@@ -375,6 +377,10 @@ fn family_metadata_matches_all_server_and_protocol_tables() {
             ("gemma4", family_registry::PreflightKind::Gemma4),
             ("inkling2_mini", family_registry::PreflightKind::Shallow),
             ("sensenova", family_registry::PreflightKind::SenseNova),
+            (
+                "sensenova_decision",
+                family_registry::PreflightKind::SenseNovaDecision
+            ),
             ("raon1", family_registry::PreflightKind::Raon1CudaOnly),
             ("inkling2_loop", family_registry::PreflightKind::Inkling2),
             ("mellum2_1", family_registry::PreflightKind::Shallow),

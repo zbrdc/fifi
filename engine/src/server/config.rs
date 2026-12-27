@@ -9,7 +9,10 @@ use crate::family::inkling::inkling2_mini::FAMILY as INKLING_FAMILY;
 use crate::family::mellum::FAMILY as MELLUM_FAMILY;
 use crate::family::nemochonk::FAMILY as NEMOCHONK_FAMILY;
 use crate::family::qwen::flash_next::{factory::FAMILY as FLASH_FAMILY, settings::FlashOptions};
-use crate::family::qwen::sensenova::{ARCHITECTURE as SENSENOVA_ARCH, FAMILY as SENSENOVA_FAMILY};
+use crate::family::qwen::sensenova::{
+    ARCHITECTURE as SENSENOVA_ARCH, FAMILY as SENSENOVA_FAMILY,
+    decision::FAMILY as SENSENOVA_DECISION_FAMILY,
+};
 use crate::family::{
     nemotron::nemotron35::factory::{FAMILY as NEMOTRON_FAMILY, NemotronOptions},
     qwen::qwen36::{
@@ -555,7 +558,11 @@ impl Config {
                         continue;
                     }
                 }
-            } else if engine.family == SENSENOVA_FAMILY && !engine.model_dir.exists() {
+            } else if matches!(
+                engine.family.as_str(),
+                SENSENOVA_FAMILY | SENSENOVA_DECISION_FAMILY
+            ) && !engine.model_dir.exists()
+            {
                 engine.tokenizer_dir = engine.model_dir.clone();
                 continue;
             }
@@ -908,8 +915,10 @@ fn collect_engine_family_errors(index: usize, engine: &EngineConfig, errors: &mu
             "engines[{index}] sets nemotron, which only the {NEMOTRON_FAMILY} family takes"
         ));
     }
-    if engine.family == SENSENOVA_FAMILY
-        && !engine.tokenizer_dir.as_os_str().is_empty()
+    if matches!(
+        engine.family.as_str(),
+        SENSENOVA_FAMILY | SENSENOVA_DECISION_FAMILY
+    ) && !engine.tokenizer_dir.as_os_str().is_empty()
         && let Err(error) = check_sensenova_tokenizer_path(&engine.model_dir, &engine.tokenizer_dir)
     {
         errors.push(format!("engines[{index}].tokenizer_dir: {error}"));
