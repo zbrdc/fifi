@@ -20,7 +20,6 @@ use std::sync::Arc;
 use crate::EngError;
 use crate::expert_tier::LayerOccupancySnapshot;
 use crate::family::expert_bank::pinned_region::read_pinned_buf;
-use crate::family::mem::HostFacts;
 use crate::family::mem::layer_rung::{
     self, Home as RungHome, Placement as RungPlacement, RungBudget, RungModel,
 };
@@ -28,6 +27,7 @@ use crate::family::mem::resource_ledger::{
     ExpertResidencyLedgerInput, ResourceLedger, ResourceOwnerId, ResourceOwnerKind,
     parse_tristate_switch, resolve_qualified_switch,
 };
+use crate::family::mem::{CUDA_HOST_STAGING_RESERVE, HostFacts};
 use crate::family::step::rows::{Rows, StepIo};
 use crate::kernels::cuda::resident::block_ops::BlockOp;
 use crate::kernels::cuda::resident::matvec_expert::ExpertMatvecCall;
@@ -211,11 +211,22 @@ fn contiguous_expert_runs(experts: &[u16]) -> Vec<(usize, usize)> {
     runs
 }
 
-/// Selects cold layer indices (relative to `cold_bytes`) to pin in host RAM via the shared
-/// [`layer_rung::place`] planner.
-fn plan_host_pinned_layers(cold_bytes: &[u64], host_budget_bytes: u64) -> Vec<bool> {
+/// Returns `(slot_bytes, total_bytes)` for the page-locked host DMA ring.
+/// Rejects arithmetic overflow in `max_slice * RING_BATCH * RING_DEPTH`.
+fn stage_host_ring_bytes(max_slice: usize) -> Result<(usize, u64), EngError> {
+    let slot_bytes = max_slice
+        .checked_mul(RING_BATCH)
+        .ok_or_else(|| EngError::MemoryPlan("ungated stage: ring slot overflows".into()))?;
+    let total = (slot_bytes as u64)
+        .checked_mul(RING_DEPTH as u64)
+        .ok_or_else(|| EngError::MemoryPlan("ungated stage: ring total overflows".into()))?;
+    Ok((slot_bytes, total))
+}
+
+/// Runs [`layer_rung::place`] against `host_spare` to select pinned cold layers.
+fn plan_host_pinned_with_spare(cold_bytes: &[u64], host_spare: u64) -> Vec<bool> {
     let mut mask = vec![false; cold_bytes.len()];
-    if cold_bytes.is_empty() || host_budget_bytes == 0 {
+    if cold_bytes.is_empty() || host_spare == 0 {
         return mask;
     }
     let Some(&max_layer) = cold_bytes.iter().max() else {
@@ -230,14 +241,14 @@ fn plan_host_pinned_layers(cold_bytes: &[u64], host_budget_bytes: u64) -> Vec<bo
         card_free: max_layer,
         state_bytes: 0,
         reserve_bytes: 0,
-        host_spare: host_budget_bytes,
+        host_spare,
     };
     let Ok(placement) = layer_rung::place(&model, &budget) else {
         return mask;
     };
     match placement {
         RungPlacement::Resident => {
-            let room = host_budget_bytes.saturating_sub(layer_rung::STAGE_CHUNK_RING_BYTES);
+            let room = host_spare.saturating_sub(layer_rung::STAGE_CHUNK_RING_BYTES);
             if cold_bytes.len() == 1 && cold_bytes[0] <= room {
                 mask[0] = true;
             }
@@ -249,6 +260,22 @@ fn plan_host_pinned_layers(cold_bytes: &[u64], host_budget_bytes: u64) -> Vec<bo
         }
     }
     mask
+}
+
+/// Selects cold layer indices in `cold_bytes` to pin in host RAM via [`layer_rung::place`].
+/// Always reserves [`CUDA_HOST_STAGING_RESERVE`].
+/// Deducts `disk_ring_bytes` for any plan that leaves a cold layer on disk.
+fn plan_host_pinned_layers(
+    cold_bytes: &[u64],
+    host_budget_bytes: u64,
+    disk_ring_bytes: u64,
+) -> Vec<bool> {
+    let after_reserve = host_budget_bytes.saturating_sub(CUDA_HOST_STAGING_RESERVE);
+    let all_pinned = plan_host_pinned_with_spare(cold_bytes, after_reserve);
+    if all_pinned.iter().all(|&pinned| pinned) {
+        return all_pinned;
+    }
+    plan_host_pinned_with_spare(cold_bytes, after_reserve.saturating_sub(disk_ring_bytes))
 }
 
 /// Advises the OS to drop clean page-cache pages for `name` after copying it to VRAM or pinned
@@ -302,14 +329,7 @@ impl StagePool {
         let [up_b, down_b] = widest.ungated_slice_bytes()?;
         let max_slice = up_b.max(down_b);
         let (ring, ring_total) = if has_disk_layers {
-            let slot_bytes = max_slice
-                .checked_mul(RING_BATCH)
-                .ok_or_else(|| EngError::MemoryPlan("ungated stage: ring slot overflows".into()))?;
-            let total = (slot_bytes as u64)
-                .checked_mul(RING_DEPTH as u64)
-                .ok_or_else(|| {
-                    EngError::MemoryPlan("ungated stage: ring total overflows".into())
-                })?;
+            let (slot_bytes, total) = stage_host_ring_bytes(max_slice)?;
             if let Ok(facts) = HostFacts::read("ungated stage pool", "UngatedExpertStore") {
                 facts.admit_payload(total, "ungated stage pinned ring")?;
             }
@@ -643,6 +663,7 @@ impl UngatedExpertStore {
         }
         let mut layers = Vec::with_capacity(layer_names.len());
         let mut cold_bytes = Vec::new();
+        let mut max_cold_slice = 0usize;
         let mut device_resident_bytes = 0u64;
         for (idx, names) in layer_names.iter().enumerate() {
             let up_t = gguf.header().tensor(&names.up).ok_or_else(|| {
@@ -688,6 +709,7 @@ impl UngatedExpertStore {
                     }
                 }
                 cold_bytes.push(up_t.byte_len().saturating_add(down_t.byte_len()));
+                max_cold_slice = max_cold_slice.max(slice_bytes[0].max(slice_bytes[1]));
                 LayerBacking::Disk
             };
             layers.push(UngatedLayer {
@@ -698,7 +720,12 @@ impl UngatedExpertStore {
             });
         }
 
-        let pin_mask = plan_host_pinned_layers(&cold_bytes, cfg.host_budget_bytes);
+        let disk_ring_bytes = if cold_bytes.is_empty() {
+            0
+        } else {
+            stage_host_ring_bytes(max_cold_slice)?.1
+        };
+        let pin_mask = plan_host_pinned_layers(&cold_bytes, cfg.host_budget_bytes, disk_ring_bytes);
         let mut host_pinned_expert_bytes = 0u64;
         let mut cold_idx = 0usize;
         let mut pinning_stopped = false;
@@ -1599,19 +1626,70 @@ mod tests {
 
     #[test]
     fn plan_host_pinned_layers_uses_layer_rung_budget() {
+        let reserve = CUDA_HOST_STAGING_RESERVE;
         let ring = layer_rung::STAGE_CHUNK_RING_BYTES;
-        assert!(plan_host_pinned_layers(&[], u64::MAX).is_empty());
-        assert_eq!(plan_host_pinned_layers(&[100, 100], 0), vec![false, false]);
+        let disk_ring = 50u64;
+        assert!(plan_host_pinned_layers(&[], u64::MAX, disk_ring).is_empty());
         assert_eq!(
-            plan_host_pinned_layers(&[100, 100], ring + 100),
+            plan_host_pinned_layers(&[100, 100], 0, disk_ring),
+            vec![false, false]
+        );
+        assert_eq!(
+            plan_host_pinned_layers(&[100, 100], reserve, disk_ring),
+            vec![false, false]
+        );
+        assert_eq!(
+            plan_host_pinned_layers(&[100, 100], reserve + ring, disk_ring),
+            vec![false, false]
+        );
+        assert_eq!(
+            plan_host_pinned_layers(&[100], reserve + ring + 99, disk_ring),
+            vec![false]
+        );
+        assert_eq!(
+            plan_host_pinned_layers(&[100], reserve + ring + 100, disk_ring),
+            vec![true]
+        );
+        assert_eq!(
+            plan_host_pinned_layers(&[100, 100], reserve + ring + 200, disk_ring),
+            vec![true, true]
+        );
+        assert_eq!(
+            plan_host_pinned_layers(&[100, 100], reserve + ring + 100, disk_ring),
+            vec![false, false]
+        );
+        assert_eq!(
+            plan_host_pinned_layers(&[100, 100], reserve + ring + disk_ring + 99, disk_ring),
+            vec![false, false]
+        );
+        assert_eq!(
+            plan_host_pinned_layers(&[100, 100], reserve + ring + disk_ring + 100, disk_ring),
             vec![true, false]
         );
         assert_eq!(
-            plan_host_pinned_layers(&[100, 100], ring + 200),
-            vec![true, true]
+            plan_host_pinned_layers(
+                &[100, 100, 100],
+                reserve + ring + disk_ring + 199,
+                disk_ring
+            ),
+            vec![true, false, false]
         );
-        assert_eq!(plan_host_pinned_layers(&[100], ring + 99), vec![false]);
-        assert_eq!(plan_host_pinned_layers(&[100], ring + 100), vec![true]);
+        assert_eq!(
+            plan_host_pinned_layers(
+                &[100, 100, 100],
+                reserve + ring + disk_ring + 200,
+                disk_ring
+            ),
+            vec![true, true, false]
+        );
+    }
+
+    #[test]
+    fn stage_host_ring_bytes_scales_and_rejects_overflow() {
+        assert_eq!(stage_host_ring_bytes(0).unwrap(), (0, 0));
+        assert_eq!(stage_host_ring_bytes(1024).unwrap(), (4096, 16_384));
+        assert!(stage_host_ring_bytes(usize::MAX).is_err());
+        assert!(stage_host_ring_bytes(usize::MAX / RING_BATCH + 1).is_err());
     }
 
     #[test]
