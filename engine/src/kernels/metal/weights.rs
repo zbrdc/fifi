@@ -1,15 +1,18 @@
 //! The tensors of a GGUF file on the device, over the file's pages with no copy.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::{DenseDtype, DeviceBuffer, DeviceRange, MetalContext, MetalQuantType};
 use crate::EngError;
 use crate::family::mapped_file::MappedFile;
 use crate::weights::{
-    GgufHeader, GgufType,
+    GgufHeader, GgufLimits, GgufType, GgufWeights,
     query_gate::{GateFuse, fused_shape, merge_per_head},
 };
+
+/// Upper bound on a single tensor byte span for opening a GGUF header through `GgufWeights`.
+const WEIGHT_MAP_MAX_TENSOR_BYTES: u64 = 1 << 40;
 
 /// One zero-copy mapped whole-page slice of a GGUF file.
 struct PageSlice {
@@ -68,48 +71,194 @@ fn permute_qk_rows(
     Ok(out)
 }
 
-/// The tensors of one mapped GGUF file. The map wraps whole pages into one or more zero-copy
-/// page-aligned device buffers bounded by the device's `maxBufferLength`. Each tensor's bytes are a
-/// range of its covering slice. The map uploads tensors crossing the tail partial page (or too
-/// large for a single mapped slice) as independent device copies. The GPU reads every page once at
-/// open: the first dispatch over them finds them mapped. Nothing here keeps the device from writing
-/// into the pages: a kernel binds them as input only.
-pub(crate) struct WeightMap {
-    /// Page-aligned zero-copy buffers over the file. Declared before the file: fields drop in
-    /// order, and every buffer must be gone before the mapped pages are unmapped.
+/// One mapped GGUF shard. Buffers precede `file` so every Metal handle drops before unmapping.
+struct MappedShard {
     pages: Vec<PageSlice>,
-    /// Uploaded copies for tensors touching a trailing unmapped partial page or crossing a cap.
     cut: Vec<(u64, DeviceBuffer)>,
-    header: GgufHeader,
     file: MappedFile,
 }
 
+/// Maps `[iv_lo, iv_hi)` in whole-page slices capped at `chunk_cap`, splitting on tensor edges.
+#[allow(clippy::too_many_arguments)]
+fn split_interval_pages(
+    context: &MetalContext,
+    bytes: &[u8],
+    iv_lo: usize,
+    iv_hi: usize,
+    chunk_cap: usize,
+    page: usize,
+    spans: &[(usize, usize)],
+    pages: &mut Vec<PageSlice>,
+) -> Result<(), EngError> {
+    let mut cursor = iv_lo;
+    while cursor < iv_hi {
+        let limit = cursor.saturating_add(chunk_cap).min(iv_hi);
+        let (chunk_end, next_cursor) = if limit == iv_hi {
+            (iv_hi, iv_hi)
+        } else if let Some(&(t_start, _)) = spans
+            .iter()
+            .find(|&&(t_start, t_end)| t_start < limit && t_end > limit)
+            && t_start >= cursor + page
+        {
+            let split_at = t_start - (t_start % page);
+            let earlier_crosses = spans
+                .iter()
+                .any(|&(p_start, p_end)| p_start < split_at && p_end > split_at);
+            let end = if earlier_crosses {
+                (split_at + page).min(limit)
+            } else {
+                split_at
+            };
+            (end, split_at)
+        } else {
+            (limit, limit)
+        };
+        let buffer = context.wrap_mapped(&bytes[cursor..chunk_end])?;
+        context.read_pages(&buffer)?;
+        pages.push(PageSlice {
+            offset: cursor,
+            buffer,
+        });
+        cursor = next_cursor;
+    }
+    Ok(())
+}
+
+/// Merges page-aligned intervals covering `spans` clipped to `full_page_end`.
+fn merged_page_intervals(
+    spans: &[(usize, usize)],
+    page: usize,
+    full_page_end: usize,
+) -> Vec<(usize, usize)> {
+    let mut raw: Vec<(usize, usize)> = spans
+        .iter()
+        .filter_map(|&(start, end)| {
+            let lo = start - (start % page);
+            let hi = end.div_ceil(page).saturating_mul(page).min(full_page_end);
+            (lo < hi).then_some((lo, hi))
+        })
+        .collect();
+    raw.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (lo, hi) in raw {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    merged
+}
+
+/// Maps only the non-excluded tensor spans of one shard into Metal page slices and tail copies.
+fn map_shard_pages(
+    context: &MetalContext,
+    file: MappedFile,
+    page: usize,
+    chunk_cap: usize,
+    spans: &[(usize, usize)],
+    has_exclusions: bool,
+) -> Result<MappedShard, EngError> {
+    if spans.is_empty() {
+        return Ok(MappedShard {
+            pages: Vec::new(),
+            cut: Vec::new(),
+            file,
+        });
+    }
+    let bytes: &[u8] = file.as_ref();
+    let mut pages = Vec::new();
+    let full_page_end = bytes.len() - (bytes.len() % page);
+    if !has_exclusions && bytes.len() <= chunk_cap {
+        let buffer = context.wrap_mapped(bytes)?;
+        context.read_pages(&buffer)?;
+        pages.push(PageSlice { offset: 0, buffer });
+    } else if !has_exclusions {
+        if full_page_end == 0 {
+            let _ = context.wrap_mapped(bytes)?;
+        }
+        split_interval_pages(
+            context,
+            bytes,
+            0,
+            full_page_end,
+            chunk_cap,
+            page,
+            spans,
+            &mut pages,
+        )?;
+    } else {
+        for (iv_lo, iv_hi) in merged_page_intervals(spans, page, full_page_end) {
+            split_interval_pages(
+                context, bytes, iv_lo, iv_hi, chunk_cap, page, spans, &mut pages,
+            )?;
+        }
+    }
+    let mut cut = Vec::new();
+    for &(start, end) in spans {
+        if slice_index_in(&pages, start, end - start).is_none() {
+            let copy = context.upload(&bytes[start..end])?;
+            cut.push((start as u64, copy));
+        }
+    }
+    Ok(MappedShard { pages, cut, file })
+}
+
+/// The tensors of one or more mapped GGUF shards. Whole pages become zero-copy Metal buffers
+/// capped at `maxBufferLength`. Partial tail or boundary tensors upload as separate copies.
+/// Excluded tensors stay mapped for host reads only.
+pub(crate) struct WeightMap {
+    shards: Vec<MappedShard>,
+    excluded: HashSet<String>,
+    header: GgufHeader,
+}
+
 impl WeightMap {
-    /// Maps `path`, gives its pages to the device and reads each page once, so that the first
-    /// dispatch over them finds them mapped. `max_header_bytes` bounds the header.
+    /// Maps `path` (single file or split shard set) and reads each mapped page once.
     pub(crate) fn open(
         context: &MetalContext,
         path: &Path,
         max_header_bytes: u64,
     ) -> Result<Self, EngError> {
-        let longest = context.max_buffer_length()?;
-        Self::open_with_max_buffer(context, path, max_header_bytes, longest)
+        Self::open_excluding(context, path, max_header_bytes, &[])
     }
 
+    /// Maps `path` while keeping tensors listed in `exclude` out of Metal device buffers.
+    pub(crate) fn open_excluding(
+        context: &MetalContext,
+        path: &Path,
+        max_header_bytes: u64,
+        exclude: &[&str],
+    ) -> Result<Self, EngError> {
+        let longest = context.max_buffer_length()?;
+        Self::open_excluding_with_max_buffer(context, path, max_header_bytes, longest, exclude)
+    }
+
+    #[cfg(test)]
     fn open_with_max_buffer(
         context: &MetalContext,
         path: &Path,
         max_header_bytes: u64,
         longest: usize,
     ) -> Result<Self, EngError> {
-        crate::storage_guard::require_local(path, "model weights")?;
-        let len = std::fs::metadata(path)
-            .map_err(|error| EngError::Checkpoint(format!("stat {}: {error}", path.display())))?
-            .len();
-        let file = MappedFile::open(path, len)
-            .map_err(|error| EngError::Checkpoint(format!("map {}: {error}", path.display())))?;
-        let bytes: &[u8] = file.as_ref();
-        let header = GgufHeader::from_bytes(bytes, len, max_header_bytes)?;
+        Self::open_excluding_with_max_buffer(context, path, max_header_bytes, longest, &[])
+    }
+
+    fn open_excluding_with_max_buffer(
+        context: &MetalContext,
+        path: &Path,
+        max_header_bytes: u64,
+        longest: usize,
+        exclude: &[&str],
+    ) -> Result<Self, EngError> {
+        let limits = GgufLimits {
+            max_header_bytes,
+            max_tensor_bytes: WEIGHT_MAP_MAX_TENSOR_BYTES,
+        };
+        let gguf = GgufWeights::open_any_type(path, limits, None)?;
+        let header = gguf.header().clone();
         let page = context.page_size()?;
         let chunk_cap = longest - (longest % page);
         if chunk_cap < page {
@@ -117,77 +266,49 @@ impl WeightMap {
                 "the device's longest buffer {longest} is smaller than one page ({page} bytes)"
             )));
         }
-
-        let mut pages = Vec::new();
-        if len <= chunk_cap as u64 {
-            let buffer = context.wrap_mapped(bytes)?;
-            context.read_pages(&buffer)?;
-            pages.push(PageSlice { offset: 0, buffer });
-        } else {
-            let full_page_end = bytes.len() - (bytes.len() % page);
-            if full_page_end == 0 {
-                let _ = context.wrap_mapped(bytes)?;
-            }
+        let excluded: HashSet<String> = exclude.iter().map(|name| (*name).to_owned()).collect();
+        let has_exclusions = !excluded.is_empty();
+        let mut shards = Vec::with_capacity(gguf.paths().len());
+        for (shard_idx, shard_path) in gguf.paths().iter().enumerate() {
+            crate::storage_guard::require_local(shard_path, "model weights")?;
+            let len = std::fs::metadata(shard_path)
+                .map_err(|error| {
+                    EngError::Checkpoint(format!("stat {}: {error}", shard_path.display()))
+                })?
+                .len();
+            let file = MappedFile::open(shard_path, len).map_err(|error| {
+                EngError::Checkpoint(format!("map {}: {error}", shard_path.display()))
+            })?;
             let mut spans: Vec<(usize, usize)> = header
                 .tensors()
                 .iter()
+                .filter(|t| t.shard() == shard_idx && !excluded.contains(t.name()))
                 .map(|t| (t.abs_offset() as usize, t.abs_range().end as usize))
                 .collect();
             spans.sort_unstable();
-            let mut cursor = 0usize;
-            while cursor < full_page_end {
-                let limit = cursor.saturating_add(chunk_cap).min(full_page_end);
-                let (chunk_end, next_cursor) = if limit == full_page_end {
-                    (full_page_end, full_page_end)
-                } else if let Some(&(t_start, _)) = spans
-                    .iter()
-                    .find(|&&(t_start, t_end)| t_start < limit && t_end > limit)
-                    && t_start >= cursor + page
-                {
-                    let split_at = t_start - (t_start % page);
-                    let earlier_crosses = spans
-                        .iter()
-                        .any(|&(p_start, p_end)| p_start < split_at && p_end > split_at);
-                    let end = if earlier_crosses {
-                        (split_at + page).min(limit)
-                    } else {
-                        split_at
-                    };
-                    (end, split_at)
-                } else {
-                    (limit, limit)
-                };
-                let buffer = context.wrap_mapped(&bytes[cursor..chunk_end])?;
-                context.read_pages(&buffer)?;
-                pages.push(PageSlice {
-                    offset: cursor,
-                    buffer,
-                });
-                cursor = next_cursor;
-            }
-        }
-
-        let mut cut = Vec::new();
-        for tensor in header.tensors() {
-            let range = tensor.abs_range();
-            let start = range.start as usize;
-            let byte_len = (range.end - range.start) as usize;
-            if slice_index_in(&pages, start, byte_len).is_none() {
-                let copy = context.upload(&bytes[start..range.end as usize])?;
-                cut.push((range.start, copy));
-            }
+            shards.push(map_shard_pages(
+                context,
+                file,
+                page,
+                chunk_cap,
+                &spans,
+                has_exclusions,
+            )?);
         }
         Ok(Self {
-            pages,
-            cut,
+            shards,
+            excluded,
             header,
-            file,
         })
     }
 
     #[cfg(test)]
     fn mapped_bytes(&self) -> usize {
-        self.pages.iter().map(|slice| slice.buffer.bytes()).sum()
+        self.shards
+            .iter()
+            .flat_map(|shard| shard.pages.iter())
+            .map(|slice| slice.buffer.bytes())
+            .sum()
     }
 
     /// The parsed header: the tensors with their types and dimensions.
@@ -195,37 +316,71 @@ impl WeightMap {
         &self.header
     }
 
-    /// Raw mapped bytes of the GGUF file (read-only).
+    /// Raw mapped bytes of shard 0 (read-only).
     pub(crate) fn file_bytes(&self) -> &[u8] {
-        self.file.as_ref()
+        self.shards[0].file.as_ref()
     }
 
-    /// The storage of tensor `name` in the file.
-    pub(crate) fn range(&self, name: &str) -> Result<DeviceRange<'_>, EngError> {
+    /// Raw mapped bytes of tensor `name` in its backing shard (works for excluded tensors).
+    pub(crate) fn tensor_bytes(&self, name: &str) -> Result<&[u8], EngError> {
         let tensor = self
             .header
             .tensor(name)
             .ok_or_else(|| EngError::BadRequest(format!("no tensor {name} in the mapped file")))?;
+        let shard = self.shards.get(tensor.shard()).ok_or_else(|| {
+            EngError::Checkpoint(format!(
+                "tensor {name} references missing shard {}",
+                tensor.shard()
+            ))
+        })?;
+        let start = usize::try_from(tensor.abs_offset())
+            .map_err(|_| EngError::Checkpoint(format!("tensor {name} offset overflows usize")))?;
+        let len = usize::try_from(tensor.byte_len())
+            .map_err(|_| EngError::Checkpoint(format!("tensor {name} length overflows usize")))?;
+        let end = start.checked_add(len).ok_or_else(|| {
+            EngError::Checkpoint(format!("tensor {name} byte range overflows usize"))
+        })?;
+        shard.file.as_ref().get(start..end).ok_or_else(|| {
+            EngError::Checkpoint(format!(
+                "tensor {name} range {start}..{end} exceeds shard {} length {}",
+                tensor.shard(),
+                shard.file.as_ref().len()
+            ))
+        })
+    }
+
+    /// The storage of tensor `name` in its backing shard.
+    pub(crate) fn range(&self, name: &str) -> Result<DeviceRange<'_>, EngError> {
+        if self.excluded.contains(name) {
+            return Err(EngError::BadRequest(format!(
+                "tensor {name} is excluded from device mapping"
+            )));
+        }
+        let tensor = self
+            .header
+            .tensor(name)
+            .ok_or_else(|| EngError::BadRequest(format!("no tensor {name} in the mapped file")))?;
+        let shard = &self.shards[tensor.shard()];
         let start = tensor.abs_offset();
-        // The ranges lie inside the file, whose length fits a usize.
+        // The ranges lie inside the shard, whose length fits a usize.
         let bytes = tensor.byte_len() as usize;
-        if let Some((_, copy)) = self.cut.iter().find(|(offset, _)| *offset == start) {
+        if let Some((_, copy)) = shard.cut.iter().find(|(offset, _)| *offset == start) {
             return copy.range(0, bytes);
         }
         let start_usize = start as usize;
         let idx =
-            super::weights::slice_index_in(&self.pages, start_usize, bytes).ok_or_else(|| {
+            super::weights::slice_index_in(&shard.pages, start_usize, bytes).ok_or_else(|| {
                 EngError::BadRequest(format!(
                     "mapped tensor {name} ({start}..{}) has no backing slice",
                     start_usize.saturating_add(bytes)
                 ))
             })?;
-        let slice = &self.pages[idx];
+        let slice = &shard.pages[idx];
         slice.buffer.range(start_usize - slice.offset, bytes)
     }
 
     /// Reads and dequantizes a single row `row` of a 2-D tensor `name` `[cols, rows]` directly
-    /// from the mapped GGUF pages without loading the rest of the tensor.
+    /// from its backing shard without loading the rest of the tensor.
     pub(crate) fn dequantize_row(&self, name: &str, row: usize) -> Result<Vec<f32>, EngError> {
         let tensor = self
             .header
@@ -243,23 +398,17 @@ impl WeightMap {
                 "row {row} out of range for {name} ({rows} rows)"
             )));
         }
-        let total_bytes = tensor.byte_len() as usize;
+        let tensor_data = self.tensor_bytes(name)?;
+        let total_bytes = tensor_data.len();
         if rows == 0 || !total_bytes.is_multiple_of(rows) {
             return Err(EngError::Checkpoint(format!(
                 "tensor {name} byte length {total_bytes} is not divisible by {rows} rows"
             )));
         }
         let row_bytes = total_bytes / rows;
-        let start = tensor.abs_offset() as usize + row * row_bytes;
+        let start = row * row_bytes;
         let end = start + row_bytes;
-        let bytes = self.file.as_ref();
-        if end > bytes.len() {
-            return Err(EngError::Checkpoint(format!(
-                "tensor {name} row {row} range {start}..{end} exceeds mapped file length {}",
-                bytes.len()
-            )));
-        }
-        let values = crate::weights::dequantize(tensor.ggml_type(), &bytes[start..end])?;
+        let values = crate::weights::dequantize(tensor.ggml_type(), &tensor_data[start..end])?;
         if values.len() != cols {
             return Err(EngError::Checkpoint(format!(
                 "tensor {name} row {row} decoded {} values, expected {cols}",
@@ -270,7 +419,7 @@ impl WeightMap {
     }
 
     /// Reads and dequantizes an entire 2-D tensor `name` `[cols, rows]` in row-major `[rows, cols]`
-    /// order directly from the mapped GGUF pages.
+    /// order directly from its backing shard.
     #[cfg_attr(
         not(feature = "native-ane"),
         allow(dead_code, reason = "used by Metal+ANE co-execution")
@@ -290,16 +439,8 @@ impl WeightMap {
             )));
         };
         let (cols, rows) = (cols as usize, rows as usize);
-        let start = tensor.abs_offset() as usize;
-        let end = start + tensor.byte_len() as usize;
-        let bytes = self.file.as_ref();
-        if end > bytes.len() {
-            return Err(EngError::Checkpoint(format!(
-                "tensor {name} range {start}..{end} exceeds mapped file length {}",
-                bytes.len()
-            )));
-        }
-        let values = crate::weights::dequantize(tensor.ggml_type(), &bytes[start..end])?;
+        let tensor_data = self.tensor_bytes(name)?;
+        let values = crate::weights::dequantize(tensor.ggml_type(), tensor_data)?;
         if values.len() != rows * cols {
             return Err(EngError::Checkpoint(format!(
                 "tensor {name} decoded {} values, expected {} ({rows}x{cols})",
@@ -328,6 +469,7 @@ pub(crate) struct MetalWeight {
 
 enum MetalWeightStorage {
     Mapped {
+        shard_index: usize,
         slice_index: usize,
         offset_in_slice: usize,
         bytes: usize,
@@ -365,6 +507,9 @@ impl MetalWeights {
     pub(crate) fn from_map(map: WeightMap) -> Self {
         let mut dense = HashMap::new();
         for tensor in map.header().tensors() {
+            if map.excluded.contains(tensor.name()) {
+                continue;
+            }
             let encoding = match tensor.ggml_type() {
                 GgufType::F16 => MetalWeightEncoding::Dense(DenseDtype::F16),
                 GgufType::Bf16 => MetalWeightEncoding::Dense(DenseDtype::Bf16),
@@ -384,17 +529,19 @@ impl MetalWeights {
                 }
                 _ => continue,
             };
+            let shard_index = tensor.shard();
+            let shard = &map.shards[shard_index];
             let start = tensor.abs_offset();
             let bytes = tensor.byte_len() as usize;
-            let cut_index = map.cut.iter().position(|(offset, _)| *offset == start);
+            let cut_index = shard.cut.iter().position(|(offset, _)| *offset == start);
             let (slice_index, offset_in_slice) = if cut_index.is_some() {
                 (0, 0)
             } else {
                 let start_usize = start as usize;
-                let Some(idx) = slice_index_in(&map.pages, start_usize, bytes) else {
+                let Some(idx) = slice_index_in(&shard.pages, start_usize, bytes) else {
                     continue;
                 };
-                (idx, start_usize - map.pages[idx].offset)
+                (idx, start_usize - shard.pages[idx].offset)
             };
             dense.insert(
                 tensor.name().to_owned(),
@@ -403,6 +550,7 @@ impl MetalWeights {
                     cols,
                     encoding,
                     storage: MetalWeightStorage::Mapped {
+                        shard_index,
                         slice_index,
                         offset_in_slice,
                         bytes,
@@ -491,11 +639,7 @@ impl MetalWeights {
                 let tensor = map.header().tensor(name).ok_or_else(|| {
                     EngError::Checkpoint(format!("tensor {name} is fused but not in the file"))
                 })?;
-                let start = tensor.abs_offset() as usize;
-                let end = start + tensor.byte_len() as usize;
-                let bytes = map.file_bytes().get(start..end).ok_or_else(|| {
-                    EngError::Checkpoint(format!("tensor {name} lies outside the mapped file"))
-                })?;
+                let bytes = map.tensor_bytes(name)?;
                 Ok((tensor, bytes))
             };
             let (query, q_bytes) = source(&fuse.query)?;
@@ -581,11 +725,7 @@ impl MetalWeights {
                         "tensor {name} is reordered but is not a resident Metal weight"
                     )));
                 };
-                let start = tensor.abs_offset() as usize;
-                let end = start + tensor.byte_len() as usize;
-                let bytes = map.file_bytes().get(start..end).ok_or_else(|| {
-                    EngError::Checkpoint(format!("tensor {name} lies outside the mapped file"))
-                })?;
+                let bytes = map.tensor_bytes(name)?;
                 let permuted = permute_qk_rows(bytes, rows, head_dim, name)?;
                 out.push((
                     name.clone(),
@@ -671,10 +811,9 @@ impl MetalWeights {
 
     pub(crate) fn has_raw(&self, name: &str) -> bool {
         self.raw.contains_key(name)
-            || self
-                .map
-                .as_ref()
-                .is_some_and(|map| map.header().tensor(name).is_some())
+            || self.map.as_ref().is_some_and(|map| {
+                !map.excluded.contains(name) && map.header().tensor(name).is_some()
+            })
     }
 
     pub(crate) fn dequantize_row(
@@ -716,6 +855,7 @@ impl MetalWeights {
         match &weight.storage {
             MetalWeightStorage::Owned(buffer) => buffer.range(0, buffer.bytes()),
             MetalWeightStorage::Mapped {
+                shard_index,
                 slice_index,
                 offset_in_slice,
                 bytes,
@@ -726,10 +866,11 @@ impl MetalWeights {
                         "mapped Metal weight used without its backing WeightMap".to_owned(),
                     )
                 })?;
+                let shard = &map.shards[*shard_index];
                 if let Some(index) = *cut_index {
-                    return map.cut[index].1.range(0, *bytes);
+                    return shard.cut[index].1.range(0, *bytes);
                 }
-                map.pages[*slice_index]
+                shard.pages[*slice_index]
                     .buffer
                     .range(*offset_in_slice, *bytes)
             }
@@ -849,7 +990,7 @@ mod tests {
         let map = WeightMap::open(&rig.ctx, file.path(), 1 << 20).expect("the map");
         assert_eq!(map.header().tensors().len(), 3);
         assert_eq!(map.mapped_bytes(), 16384);
-        let base = map.file.as_ref().as_ptr() as usize;
+        let base = map.shards[0].file.as_ref().as_ptr() as usize;
 
         // `a` ends in the whole pages: its storage is the file's own, and no host write.
         let a = map.range("a").expect("a");
@@ -866,7 +1007,7 @@ mod tests {
             assert_ne!(found.address(), base + range.start);
             assert_eq!(found.read().expect("the read"), bytes[range]);
         }
-        assert_eq!(map.cut.len(), 2);
+        assert_eq!(map.shards[0].cut.len(), 2);
         assert!(matches!(map.range("d"), Err(EngError::BadRequest(_))));
         assert_eq!(rig.ctx.live_buffers(), 3);
     }
@@ -884,7 +1025,7 @@ mod tests {
         let rig = Rig::new();
         let map = WeightMap::open(&rig.ctx, file.path(), 1 << 20).expect("the map");
         assert_eq!(map.mapped_bytes(), 1_064_960);
-        assert_eq!(map.cut.len(), 1, "only the tail is a copy");
+        assert_eq!(map.shards[0].cut.len(), 1, "only the tail is a copy");
         let drawn: Vec<f32> = (0..2 * 512)
             .map(|i| (i % 997) as f32 * 0.001 - 0.5)
             .collect();
@@ -903,7 +1044,10 @@ mod tests {
         let w_upload = uploaded
             .range(0, 1_048_576)
             .expect("the uploaded weight's range");
-        assert_eq!(w_pages.address(), map.file.as_ref().as_ptr() as usize + 128);
+        assert_eq!(
+            w_pages.address(),
+            map.shards[0].file.as_ref().as_ptr() as usize + 128
+        );
         let shape = DenseGemvShape::packed(2, 1024, 512);
 
         rig.ctx
@@ -958,7 +1102,7 @@ mod tests {
         let file = written(&bytes);
         let rig = Rig::new();
         let map = WeightMap::open(&rig.ctx, file.path(), 1 << 20).expect("the map");
-        assert_eq!(map.cut.len(), 1, "only the tail is a copy");
+        assert_eq!(map.shards[0].cut.len(), 1, "only the tail is a copy");
         let drawn: Vec<f32> = (0..COLS).map(|i| (i % 997) as f32 * 0.001 - 0.5).collect();
         let x = rig.ctx.upload(&f32_bytes(&drawn)).expect("the activation");
         let y = rig
@@ -1136,9 +1280,9 @@ mod tests {
         let map = WeightMap::open_with_max_buffer(&rig.ctx, file.path(), 1 << 20, page * 2)
             .expect("multi-slice map");
         assert!(
-            map.pages.len() >= 2,
+            map.shards[0].pages.len() >= 2,
             "expected multiple zero-copy page slices, got {}",
-            map.pages.len()
+            map.shards[0].pages.len()
         );
         for (i, name) in ["a", "b", "c", "tail"].into_iter().enumerate() {
             let range = map.range(name).expect(name);
@@ -1211,5 +1355,173 @@ mod tests {
         assert_eq!(head, &[0, 2, 4, 6, 1, 3, 5, 7]);
         assert_eq!(&permuted[head_dim..], &[8, 10, 12, 14, 9, 11, 13, 15]);
         assert!(permute_qk_rows(&source, 15, head_dim, "x").is_err());
+    }
+
+    fn split_gguf_shard(
+        split_no: u16,
+        split_count: u16,
+        total_tensors: u64,
+        tensors: &[(&str, GgufType, &[u64])],
+    ) -> Vec<u8> {
+        let mut out = vec![0x47, 0x47, 0x55, 0x46];
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        out.extend_from_slice(&3u64.to_le_bytes());
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        push_str(&mut out, "split.no");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&split_no.to_le_bytes());
+        push_str(&mut out, "split.count");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&split_count.to_le_bytes());
+        push_str(&mut out, "split.tensors.count");
+        out.extend_from_slice(&10u32.to_le_bytes());
+        out.extend_from_slice(&total_tensors.to_le_bytes());
+        let mut offset = 0u64;
+        for (name, ty, dims) in tensors {
+            push_str(&mut out, name);
+            out.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for dim in *dims {
+                out.extend_from_slice(&dim.to_le_bytes());
+            }
+            out.extend_from_slice(&ty.id().to_le_bytes());
+            out.extend_from_slice(&offset.to_le_bytes());
+            offset += payload_bytes(*ty, dims).div_ceil(32) * 32;
+        }
+        out.resize(out.len().div_ceil(32) * 32, 0);
+        out.reserve(offset as usize);
+        for (_, ty, dims) in tensors {
+            for i in 0..elements(dims) {
+                let seed = i + usize::from(split_no) * 1000;
+                match ty {
+                    GgufType::F32 => out.extend_from_slice(&(seed as f32).to_le_bytes()),
+                    GgufType::Bf16 => {
+                        out.extend_from_slice(&weight(seed).to_bits().to_le_bytes());
+                    }
+                    _ => unreachable!("the types the tests write"),
+                }
+            }
+            out.resize(out.len().div_ceil(32) * 32, 0);
+        }
+        out
+    }
+
+    #[test]
+    fn weight_map_opens_split_two_shard_gguf_and_reads_both_shards() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let s0_path = dir.path().join("split-00001-of-00002.gguf");
+        let s1_path = dir.path().join("split-00002-of-00002.gguf");
+        let s0 = split_gguf_shard(
+            0,
+            2,
+            4,
+            &[
+                ("blk.0.attn_q.weight", GgufType::Bf16, &[32, 64]),
+                ("pad0", GgufType::F32, &[4096]),
+            ],
+        );
+        let s1 = split_gguf_shard(
+            1,
+            2,
+            4,
+            &[
+                ("blk.0.attn_q_gate.weight", GgufType::Bf16, &[32, 64]),
+                ("pad1", GgufType::F32, &[4096]),
+            ],
+        );
+        std::fs::write(&s0_path, &s0).expect("write shard 0");
+        std::fs::write(&s1_path, &s1).expect("write shard 1");
+
+        let rig = Rig::new();
+        let map = WeightMap::open(&rig.ctx, &s0_path, 1 << 20).expect("open split map");
+        assert_eq!(map.shards.len(), 2);
+        let q_bytes = map.tensor_bytes("blk.0.attn_q.weight").expect("q bytes");
+        let g_bytes = map
+            .tensor_bytes("blk.0.attn_q_gate.weight")
+            .expect("g bytes");
+        assert_eq!(
+            map.range("blk.0.attn_q.weight")
+                .expect("q range")
+                .read()
+                .expect("q read"),
+            q_bytes
+        );
+        assert_eq!(
+            map.range("blk.0.attn_q_gate.weight")
+                .expect("g range")
+                .read()
+                .expect("g read"),
+            g_bytes
+        );
+        let row = map
+            .dequantize_row("blk.0.attn_q_gate.weight", 3)
+            .expect("dequantize row from shard 1");
+        assert_eq!(row.len(), 32);
+        for (c, &got) in row.iter().enumerate() {
+            assert_eq!(got, weight(1000 + 3 * 32 + c).to_f32());
+        }
+
+        let mut weights = super::MetalWeights::from_map(map);
+        weights
+            .fuse_gates(
+                &rig.ctx,
+                &[crate::weights::query_gate::GateFuse {
+                    query: "blk.0.attn_q.weight".to_owned(),
+                    gate: "blk.0.attn_q_gate.weight".to_owned(),
+                    head_dim: 16,
+                }],
+            )
+            .expect("cross-shard fuse_gates");
+        let fused = weights
+            .native("test", "blk.0.attn_q.weight")
+            .expect("fused weight");
+        assert_eq!(fused.n_rows(), 128);
+        assert_eq!(fused.k(), 32);
+    }
+
+    #[test]
+    fn weight_map_open_excluding_skips_mapping_excluded_tensor() {
+        let bytes = gguf_file(&[
+            ("blk.0.weight", GgufType::F32, &[16_384]),
+            ("per_layer_token_embd.weight", GgufType::F32, &[16_384]),
+        ]);
+        let file = written(&bytes);
+        let rig = Rig::new();
+        let page = rig.ctx.page_size().expect("page size");
+        let map = WeightMap::open_excluding(
+            &rig.ctx,
+            file.path(),
+            1 << 20,
+            &["per_layer_token_embd.weight"],
+        )
+        .expect("open excluding");
+        assert!(
+            map.header().tensor("per_layer_token_embd.weight").is_some(),
+            "excluded tensor remains in header"
+        );
+        let excl_bytes = map
+            .tensor_bytes("per_layer_token_embd.weight")
+            .expect("host tensor_bytes for excluded tensor");
+        assert_eq!(excl_bytes.len(), 65_536);
+        assert!(matches!(
+            map.range("per_layer_token_embd.weight"),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(
+            map.mapped_bytes() <= 65_536 + page,
+            "excluded pages must stay unmapped: mapped={} page={page}",
+            map.mapped_bytes()
+        );
+        let normal = map.range("blk.0.weight").expect("normal tensor mapped");
+        assert_eq!(
+            normal.read().expect("read normal"),
+            map.tensor_bytes("blk.0.weight").expect("normal bytes")
+        );
+        let weights = super::MetalWeights::from_map(map);
+        assert!(!weights.has_raw("per_layer_token_embd.weight"));
+        assert!(weights.has_raw("blk.0.weight"));
     }
 }
