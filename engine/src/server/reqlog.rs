@@ -958,6 +958,11 @@ impl RequestLog {
         self.job_state = state;
     }
 
+    /// Updates prompt tokens for requests whose count is known only after execution.
+    pub(crate) fn set_prompt_tokens(&mut self, prompt_tokens: u32) {
+        self.prompt_tokens = prompt_tokens;
+    }
+
     /// The report lands in the line's `prefix_*` keys only for a request with a boundary and a
     /// report that arrived. `None` omits the keys.
     pub(crate) fn done(

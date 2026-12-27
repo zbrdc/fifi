@@ -99,6 +99,7 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
         return Err(err);
     };
     log.set_job_state(handle.take_state());
+    log.set_prompt_tokens(output.input_tokens);
     let usage = Usage::new(output.input_tokens, 0, 0);
     log.done(
         FinishReason::Stop,

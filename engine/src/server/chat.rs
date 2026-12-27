@@ -293,6 +293,11 @@ pub(super) async fn submit_many_for_tenant(
         input.engine.as_deref(),
         input.model.as_deref(),
     )?;
+    if entry.handle.supports_decision() {
+        return Err(bad(
+            "this engine serves decision requests via POST /v1/decision only",
+        ));
+    }
     // A constraint this engine's executor does not enforce is refused here, before the request is
     // queued and before any stream header is written. The workers repeat the check for a job that
     // reaches them another way; both answer with the same sentence. An engine that has not reported

@@ -206,6 +206,11 @@ async fn submit(
         input.engine.as_deref(),
         input.model.as_deref(),
     )?;
+    if entry.handle.supports_decision() {
+        return Err(super::messages::bad(
+            "this engine serves decision requests via POST /v1/decision only",
+        ));
+    }
     let sampling = input.sampling.resolve(&entry.defaults)?;
     let bundle = Arc::clone(&entry.bundle);
     let text = input.prompt;
