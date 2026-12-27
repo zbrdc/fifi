@@ -8438,12 +8438,17 @@ mod tests {
         );
 
         let fallback = ResourceLedger::from_mac_option(None, Some(28 * GIB), 0, None, false, 0, 0);
-        assert_eq!(
-            fallback
-                .snapshot()
-                .domain(PhysicalMemoryDomain::UnifiedMemory),
-            ResourceMetrics::default()
-        );
+        let fallback_snap = fallback.snapshot();
+        let unified = fallback_snap.domain(PhysicalMemoryDomain::UnifiedMemory);
+        if fallback_snap.topology.is_unified() {
+            // On unified-memory hosts, host_arc() populates live OS static_reserve/external_usage.
+            assert_eq!(unified.backed_bytes, 0);
+            assert_eq!(unified.occupied_bytes, 0);
+            assert_eq!(unified.live_bytes, 0);
+            assert_eq!(unified.outstanding_credits, 0);
+        } else {
+            assert_eq!(unified, ResourceMetrics::default());
+        }
     }
 
     #[test]
