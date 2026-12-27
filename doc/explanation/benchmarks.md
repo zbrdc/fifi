@@ -32,7 +32,7 @@ The renderer generates each chart on this page from `scripts/charts/measurements
 
 ## Prompt reading and token generation on one RTX 3090 (24 GB)
 
-`Qwen3.6-35B-A3B` with `Q4_K_M` weights is the main model for a 24 GB card. All the runs in this section used fifi's default 8-bit KV cache except those that a table marks otherwise. The recorded run held a 21 GiB lease of VRAM on the card.
+This section measures `Qwen3.6-35B-A3B` with `Q4_K_M` weights on a 24 GB card. All the runs in this section used fifi's default 8-bit KV cache except those that a table marks otherwise. The recorded run held a 21 GiB lease of VRAM on the card.
 
 <p align="center">
   <picture>

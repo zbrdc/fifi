@@ -85,7 +85,7 @@ This table summarizes current family scope. See the [model reference](doc/refere
 
 | Family (`config` id) | Model | Backends and formats | Current scope |
 | --- | --- | --- | --- |
-| `qwen3_6_35b_a3b` | Qwen3.6-35B-A3B | CUDA GGUF, Apple Metal GGUF, Apple MLX 4-bit | Main long-context model. Qualified and default-on on single-card CUDA GGUF, M4 Max Metal, and MLX elsewhere. Honeycomb reuse, NVMe cache, and scoring are qualified on single-session CUDA. |
+| `qwen3_6_35b_a3b` | Qwen3.6-35B-A3B | CUDA GGUF, Apple Metal GGUF, Apple MLX 4-bit | Long-context MoE model. Qualified and default-on on single-card CUDA GGUF, M4 Max Metal, and MLX elsewhere. Honeycomb reuse, NVMe cache, and scoring are qualified on single-session CUDA. |
 | `inkling2_mini` | Inkling 2 Mini | Apple Metal safetensors, Apple MLX safetensors and GGUF | Native Metal qualified and default-on on M4 Max. MLX fallback measured. |
 | `inkling2_loop` | Inkling 2 Mini | CUDA GGUF and safetensors, CPU | CUDA qualified on one GPU and default-on when configured. Progressive KV and Honeycomb parking on qualified cards. Requires `--config`. |
 | `raon1` | Raon-1-mini | CUDA GGUF | Qualified on Ampere+ and default-on on qualified large discrete GPUs. Reads tokenizer and chat template from GGUF. |
