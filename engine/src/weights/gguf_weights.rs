@@ -731,6 +731,43 @@ impl GgufWeights {
         self.read_range_parallel_with_min(name, offset, buf, threads, Self::PARALLEL_READ_MIN_BYTES)
     }
 
+    /// Whether the underlying block device reported rotational media (`queue/rotational == 1`)
+    /// at open time.
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        expect(dead_code, reason = "used by the Linux CUDA loader and unit tests")
+    )]
+    pub(crate) fn is_rotational(&self) -> bool {
+        self.is_rotational
+    }
+
+    /// Effective parallel read worker count for `requested` workers after applying device
+    /// rotation, shared host-backing, and explicit `FIFI_LOAD_READ_THREADS` rules.
+    #[cfg_attr(
+        not(any(test, all(feature = "native-cuda", target_os = "linux"))),
+        expect(dead_code, reason = "used by the Linux CUDA loader and unit tests")
+    )]
+    pub(crate) fn effective_read_threads(&self, requested: usize) -> usize {
+        self.effective_read_threads_with_backing(
+            requested,
+            self.has_backing.load(Ordering::Acquire),
+        )
+    }
+
+    #[cfg_attr(
+        not(any(test, feature = "native-cuda")),
+        expect(dead_code, reason = "used by the CUDA loader and unit tests")
+    )]
+    fn effective_read_threads_with_backing(&self, requested: usize, has_backing: bool) -> usize {
+        effective_parallel_workers(
+            requested,
+            Self::MAX_READ_THREADS,
+            self.is_rotational,
+            has_backing,
+            self.explicit_read_threads,
+        )
+    }
+
     #[cfg_attr(
         not(any(test, feature = "native-cuda")),
         expect(dead_code, reason = "used by the CUDA loader and unit tests")
@@ -744,13 +781,7 @@ impl GgufWeights {
         min_bytes: usize,
     ) -> Result<(), EngError> {
         let has_backing = self.has_backing.load(Ordering::Acquire);
-        let workers = effective_parallel_workers(
-            threads,
-            Self::MAX_READ_THREADS,
-            self.is_rotational,
-            has_backing,
-            self.explicit_read_threads,
-        );
+        let workers = self.effective_read_threads_with_backing(threads, has_backing);
         let below_min =
             buf.len() < min_bytes && (!has_backing || buf.len() < PARALLEL_COPY_MIN_BYTES);
         if workers <= 1 || below_min {
@@ -2257,5 +2288,18 @@ mod tests {
         // Non-rotational storage (NVMe/SSD/non-Linux) keeps requested workers clamped to max.
         assert_eq!(effective_parallel_workers(4, 8, false, false, false), 4);
         assert_eq!(effective_parallel_workers(16, 8, false, false, false), 8);
+        // Opened weights expose consistent effective_read_threads matching the helper.
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(&dir, &gguf(&[], &[]));
+        let mut weights = GgufWeights::open(&path, LIMITS, None).unwrap();
+        weights.is_rotational = true;
+        weights.explicit_read_threads = false;
+        assert!(weights.is_rotational());
+        assert_eq!(weights.effective_read_threads(4), 1);
+        weights.explicit_read_threads = true;
+        assert_eq!(weights.effective_read_threads(4), 4);
+        weights.explicit_read_threads = false;
+        weights.has_backing.store(true, Ordering::Release);
+        assert_eq!(weights.effective_read_threads(4), 4);
     }
 }

@@ -475,7 +475,6 @@ pub(crate) struct LoadedModel {
 
 struct LoadPlan<'a> {
     tensors: Vec<PlannedTensor<'a>>,
-    index: HashMap<String, usize>,
     policy: LoadPolicy,
     drop_file: Option<&'a File>,
     /// The load layout - the `tiled_overrides` names of a native load upload as tiles beside
@@ -2113,17 +2112,6 @@ fn plan_load<'w>(
             names[slot]
         )));
     }
-    let skip: HashSet<usize> = fused
-        .iter()
-        .flat_map(|(_, s)| s.iter().copied())
-        .chain(gated.iter().map(|&(_, gate, _)| gate))
-        .collect();
-    let mut index = HashMap::with_capacity(names.len() - skip.len());
-    for (slot, &name) in names.iter().enumerate() {
-        if !skip.contains(&slot) {
-            index.insert(name.to_owned(), index.len());
-        }
-    }
     let mut tensors = plan_load_tensors(
         weights,
         names,
@@ -2161,7 +2149,6 @@ fn plan_load<'w>(
     let drop_file = policy.drop_file(weights.file(), options.drop_page_cache);
     Ok(LoadPlan {
         tensors,
-        index,
         policy,
         drop_file,
         layout,
@@ -2329,6 +2316,20 @@ fn gate_fuses(
     Ok(out)
 }
 
+/// Orders non-skipped planned tensor slots by `(shard, abs_offset, position)` so multi-hundred-
+/// tensor GGUF uploads stream sequentially without backward seeks while preserving layer-order
+/// expert placement (`select_host_experts`).
+fn sequential_upload_order(tensors: &[PlannedTensor<'_>], skip: &HashSet<usize>) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..tensors.len())
+        .filter(|pos| !skip.contains(pos))
+        .collect();
+    order.sort_by_key(|&pos| {
+        let t = tensors[pos].tensor;
+        (t.shard(), t.abs_offset(), pos)
+    });
+    order
+}
+
 /// Scans, then uploads the planned tensors. Tests call it to reach the upload
 /// loop with a tensor that admission would refuse.
 ///
@@ -2347,7 +2348,6 @@ fn transfer(
 ) -> Result<CudaWeights, EngError> {
     let LoadPlan {
         tensors,
-        index,
         policy,
         drop_file,
         layout,
@@ -2381,8 +2381,8 @@ fn transfer(
     }
     let mut loaded = CudaWeights {
         funding: Vec::new(),
-        weights: Vec::with_capacity(tensors.len()),
-        index,
+        weights: Vec::new(),
+        index: HashMap::new(),
         times: LoadTimes::default(),
     };
     // Declared AFTER `loaded` so any early `?` or unwind drains `ring.stream` BEFORE `loaded`
@@ -2398,17 +2398,18 @@ fn transfer(
         .into_iter()
         .map(|(query, gate, head_dim)| (query, (gate, head_dim)))
         .collect();
-    let mut skip: HashSet<usize> = fused_at
+    let skip: HashSet<usize> = fused_at
         .values()
         .flatten()
         .copied()
         .chain(gated_at.values().map(|&(gate, _)| gate))
         .collect();
-    for (position, planned_tensor) in tensors.iter().enumerate() {
+    let visit_order = sequential_upload_order(&tensors, &skip);
+    loaded.weights = Vec::with_capacity(visit_order.len());
+    loaded.index = HashMap::with_capacity(visit_order.len());
+    for position in visit_order {
+        let planned_tensor = &tensors[position];
         let tensor = planned_tensor.tensor;
-        if skip.remove(&position) {
-            continue;
-        }
         let weight = if let Some(sibs) = fused_at.remove(&position) {
             let sib_positions = sibs;
             let sibs = sib_positions.map(|slot| tensors[slot].tensor);
@@ -2505,6 +2506,9 @@ fn transfer(
                 },
             )?
         };
+        loaded
+            .index
+            .insert(weight.name().to_owned(), loaded.weights.len());
         loaded.weights.push(weight);
         if let Some(file) = drop_file {
             let file = if weights.is_split() {
@@ -2533,7 +2537,8 @@ fn transfer(
             "fifi: load_profile {}",
             serde_json::json!({
                 "phase": "borrowed_loader",
-                "read_threads": knobs.read_threads,
+                "read_threads": weights.effective_read_threads(knobs.read_threads),
+                "rotational": weights.is_rotational(),
                 "total_tensors": tensors.len(),
                 "native_tensors": p.tensors,
                 "native_bytes": p.bytes,

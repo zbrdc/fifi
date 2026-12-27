@@ -3747,7 +3747,6 @@ fn plan_of<'a>(
         .expect("plan the tensors");
     LoadPlan {
         tensors,
-        index: load_index(names).expect("index the names"),
         policy,
         drop_file,
         layout: WeightLayout::Tiled,
@@ -5004,4 +5003,36 @@ fn uninterleave_qk_row_restores_half_split_order_per_head() {
         .map(|local| uninterleave_qk_row(local, head_dim))
         .collect();
     assert_eq!(mapped, vec![0, 2, 4, 6, 1, 3, 5, 7]);
+}
+
+#[test]
+fn sequential_upload_order_sorts_by_shard_and_offset_skipping_fused() {
+    let entries = vec![
+        weight_entry("t0", GgufType::F32, (1, 4), vec![0u8; 16]),
+        weight_entry("t1_skip", GgufType::F32, (1, 4), vec![0u8; 16]),
+        weight_entry("t2", GgufType::F32, (1, 4), vec![0u8; 16]),
+        weight_entry("t3", GgufType::F32, (1, 4), vec![0u8; 16]),
+    ];
+    let (_dir, weights) = open_fixture(&entries);
+    let t0 = weights.header().tensor("t0").unwrap();
+    let t1 = weights.header().tensor("t1_skip").unwrap();
+    let t2 = weights.header().tensor("t2").unwrap();
+    let t3 = weights.header().tensor("t3").unwrap();
+    assert!(t0.abs_offset() < t1.abs_offset());
+    assert!(t1.abs_offset() < t2.abs_offset());
+    assert!(t2.abs_offset() < t3.abs_offset());
+    let mk = |tensor| super::PlannedTensor {
+        tensor,
+        bytes: tensor.byte_len(),
+        slice: None,
+        mapped: false,
+        encode: false,
+    };
+    // Input order: [t3, t1_skip, t2, t0, t2_tie]; skip slot 1 (t1_skip).
+    let planned = vec![mk(t3), mk(t1), mk(t2), mk(t0), mk(t2)];
+    let skip: std::collections::HashSet<usize> = [1].into_iter().collect();
+    assert_eq!(
+        super::sequential_upload_order(&planned, &skip),
+        vec![3, 2, 4, 0]
+    );
 }
