@@ -91,7 +91,7 @@ impl SelectiveCrossPassLru {
         }
     }
 
-    /// Returns the current pass cursor for `layer`, if `layer` is in range.
+    /// For a `layer` in range, returns the current pass cursor of `layer`.
     pub(crate) fn pass_cursor(&self, layer: usize) -> Option<usize> {
         self.pass_cursor.get(layer).copied()
     }

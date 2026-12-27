@@ -33,10 +33,10 @@ pub(crate) mod recipe_map;
 ))]
 pub(in crate::family) mod resident;
 
-/// The opt-in of the section timer's attention-core pair (`Q36_SECTION_CORE_MARKS=1`):
-/// those event nodes sit between the block's dependent kernels and cost real replay time
-/// on small GPUs (measured +30ms per token on the Xavier), so the default rig records only
-/// the boundary events and the core/proj split is an explicit attribution run.
+/// The opt-in of the section timer's attention-core pair (`Q36_SECTION_CORE_MARKS=1`): those event
+/// nodes sit between the block's dependent kernels. They cost real replay time on small GPUs
+/// (measured +30ms per token on the Xavier). Thus the default rig records only the boundary events,
+/// and the core/proj split is an explicit attribution run.
 pub(crate) fn section_core_marks() -> bool {
     std::env::var("Q36_SECTION_CORE_MARKS")
         .map(|value| value == "1")

@@ -5,9 +5,8 @@
 //! `LIVE_BYTES`, and every test makes its own contexts, so these tests assume
 //! `--test-threads=1`, as the device suite is always run.
 //!
-//! Each refusal is checked by the text of its error as well as its variant, so
-//! a test fails when another check refuses the call instead of the one under
-//! test.
+//! The tests check every refusal by the text of its error as well as its variant. Thus a refusal of
+//! the call by another check, not the one under test, makes a test fail.
 
 use crate::EngError;
 use crate::kernels::cuda::testkit;
@@ -311,12 +310,14 @@ fn pinned_copies_refuse_exhausted_sequence_before_dma() {
     assert_eq!(bytes, [7; 8]);
 }
 
-/// The completion query answers the record order, not the record's absence: `false` while the
-/// stream is still behind the recorded copy (a 256 MiB pinned H2D, tens of milliseconds at
-/// bus speed, asked within microseconds of the record), `true` once the wait drained the
-/// stream, and an event that was never recorded is refused instead of answering `true`
-/// (`cudaEventQuery` on an unrecorded event answers success — "already complete" — the wrong
-/// answer for a fence, which is why the guard lives in the query itself).
+/// The completion query answers the record order, not the record's absence. The query answers
+/// `false` for a stream that is still behind the recorded copy. The recorded copy is a 256 MiB
+/// pinned H2D that takes tens of milliseconds at bus speed. The test asks the query within
+/// microseconds of the record. The query answers `true` after `stream.synchronize()` drains the
+/// stream. The query refuses an event that was never recorded, instead of answering `true`.
+///
+/// `cudaEventQuery` on an unrecorded event answers success ("already complete"). Success is the
+/// wrong answer for a fence. For that reason, the guard lives in the query itself.
 #[test]
 fn an_event_query_answers_the_record_order_and_refuses_an_unrecorded_event() {
     if !testkit::device_present(

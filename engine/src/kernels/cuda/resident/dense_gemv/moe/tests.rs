@@ -1,6 +1,6 @@
 //! Device tests of the q8_1 expert schedule (3090): it stays close to the f32 products on a type
-//! with a window case, and a call it does not take (host picks) runs the f32 products with the
-//! same bits.
+//! with a window case. A call that the schedule does not take runs the f32 products with the same
+//! bits.
 
 use super::*;
 use crate::kernels::cuda::{

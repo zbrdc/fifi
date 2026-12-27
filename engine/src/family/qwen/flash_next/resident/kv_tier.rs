@@ -3,11 +3,11 @@
 //! `FIFI_MLX_CANONICAL_SNAPSHOT` not set to `0`).
 //!
 //! Keeps hot in-memory prefixes device-authoritative (`ResidentSnapshot`, zero permanent
-//! duplicate host copies). On spill or graceful stop, exports canonical chronological
-//! `StateSnapshot` bytes (DeltaNet rings/records, host PLE trailer, and QSA K/V/IndexKeys)
-//! through shared `kv_disk::HostStoreDisk` and `state_disk::open_host_store_disk`; on restart or
-//! cache miss, verifies and reimports device planes via
-//! `ResidentSnapshot::from_canonical_snapshot`.
+//! duplicate host copies). On spill or graceful stop, the tier exports canonical
+//! chronological `StateSnapshot` bytes (DeltaNet rings/records, host PLE trailer, and QSA
+//! K/V/IndexKeys) through shared `kv_disk::HostStoreDisk`
+//! and `state_disk::open_host_store_disk`. On restart or cache miss, the tier verifies
+//! and reimports device planes via `ResidentSnapshot::from_canonical_snapshot`.
 
 use super::{
     executor::FlashExecutor,
@@ -136,8 +136,8 @@ impl VecFamily for FlashDiskFamily<'_> {
 }
 
 impl FlashExecutor {
-    /// Opens the opt-in canonical `step-state-v2` disk tier when `prefix_reuse` is on,
-    /// `FIFI_MLX_CANONICAL_SNAPSHOT` is not `0`, and `kv_cache` or `FIFI_KV_CACHE*` opts in.
+    /// Opens the opt-in canonical `step-state-v2` disk tier. Requires `prefix_reuse` to be on,
+    /// `FIFI_MLX_CANONICAL_SNAPSHOT` != `0`, and `kv_cache` or `FIFI_KV_CACHE*` to opt in.
     pub(in super::super) fn enable_canonical_disk_tier(
         &mut self,
         artifact: &Path,

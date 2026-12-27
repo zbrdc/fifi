@@ -971,8 +971,8 @@ pub(crate) fn inspect(
 }
 
 impl InklingExpertSource {
-    /// Peak one-token staging arena for all physical layers. Expert choice
-    /// changes the disk ranges; each layer’s selected tensor widths are fixed.
+    /// Peak one-token staging arena for all physical layers. Expert choice changes the disk ranges.
+    /// Each layer’s selected tensor widths are fixed.
     pub fn one_token_staging_bytes(&self, page_size: usize) -> Result<u64, EngError> {
         Ok(self.prefill_staging_bytes(1, page_size)? as u64)
     }

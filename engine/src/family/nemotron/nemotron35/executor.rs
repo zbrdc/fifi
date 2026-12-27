@@ -381,8 +381,8 @@ impl<S: WeightSource> NemotronExecutor<S> {
 impl<S: WeightSource> ExecutorOps for NemotronExecutor<S> {
     type Session = NemotronSession<S>;
 
-    /// Both host and CUDA backends honour output constraints: unconstrained and pre-trigger
-    /// greedy steps use the device prediction directly while non-greedy sampling, logit modifiers,
+    /// Both host and CUDA backends honour output constraints. Unconstrained and pre-trigger greedy
+    /// steps use the device prediction directly. By contrast, non-greedy sampling, logit modifiers,
     /// logprobs, sample capture, and active grammar masks draw through `Sampler::sample`.
     fn enforces_output_constraints(&self) -> bool {
         true

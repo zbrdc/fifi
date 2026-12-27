@@ -94,7 +94,7 @@ pub(super) fn step_greedy(
 }
 
 /// Reads the embedding row of `token`, imports it packed, and dequantizes it to `[1, hidden]` in
-/// the activation dtype (the dequantized row is F32 and one cast moves it to BF16). One
+/// the activation dtype. The dequantized row is F32, and one cast moves it to BF16. One
 /// synchronization (one `import_packed_many` call). A token outside the table returns `BadRequest`
 /// from the read.
 fn embed_row(
@@ -538,9 +538,9 @@ pub(super) fn check_state_dtypes(layers: &[LayerState], act: Dtype) -> Result<()
     Ok(())
 }
 
-/// Returns `Backend` when `tensor` does not have the dtype that the step plans for it. MLX promotes
-/// mixed operands silently, so the dtype is the only honest witness of a stray F32 operand in a
-/// BF16 run. The check never fires in an F32 run. The prefill chunk loop runs the same guard.
+/// Returns `Backend` for a `tensor` that does not have the dtype that the step plans for it. MLX
+/// promotes mixed operands silently, so the dtype is the only honest witness of a stray F32 operand
+/// in a BF16 run. The check never fires in an F32 run. The prefill chunk loop runs the same guard.
 pub(super) fn check_dtype(
     what: &str,
     tensor: &ExecutionTensor,

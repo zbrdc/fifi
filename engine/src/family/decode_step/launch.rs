@@ -11,7 +11,8 @@ pub(in crate::family) enum DenseWeight<'w> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::family) struct MoeDims {
-    /// Token rows; decode runs at one row and verify windows size appropriately.
+    /// This field counts the token rows. Decode runs at one row, and verify windows
+    /// size appropriately.
     pub(in crate::family) rows: usize,
     /// Hidden size: router, shared-projection, and residual width.
     pub(in crate::family) hidden: usize,

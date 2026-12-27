@@ -238,9 +238,10 @@ pub(crate) fn mamba_ssd_env_enabled() -> bool {
     })
 }
 
-/// Allocates the bounded device-only TF32 SSD scratch buffer (`s_scratch || g_scratch`) when
-/// the device (`sm_80+`), geometry (`head_dim == 64`, `state_size` in `{128, 256}`,
-/// `num_heads <= 65535`), chunk size (`prefill_rows >= 64`), and `FIFI_CUDA_MAMBA_SSD` allow it.
+/// Allocates the bounded device-only TF32 SSD scratch buffer (`s_scratch || g_scratch`) for a
+/// device (`sm_80+`), a geometry (`head_dim == 64`, `state_size` in `{128, 256}`,
+/// `num_heads <= 65535`), a chunk size (`prefill_rows >= 64`), and a `FIFI_CUDA_MAMBA_SSD` setting
+/// that together allow it.
 #[cfg(feature = "native-cuda")]
 pub(crate) fn open_ssd_scratch(
     ctx: &crate::kernels::cuda::CudaContext,
@@ -286,7 +287,7 @@ pub(crate) struct MambaState<'a> {
 /// For `n == 1` (decode) this performs one `in_proj`, three fast Mamba kernels with fused SiLU
 /// gating (zero per-layer `cudaMemsetAsync`), and one `out_proj`. For `n > 1` (prefill) the
 /// projections batch across all `n` rows and dispatch to chunked TF32 Tensor Core SSD (`n >= 64`
-/// on `sm_80+` when `ssd_scratch` is present and `FIFI_CUDA_MAMBA_SSD != 0`) or register-resident
+/// on `sm_80+` with `ssd_scratch` present and `FIFI_CUDA_MAMBA_SSD != 0`) or register-resident
 /// FP32 `mamba_ssm_prefill`.
 #[cfg(feature = "native-cuda")]
 pub(crate) fn mix_cuda(

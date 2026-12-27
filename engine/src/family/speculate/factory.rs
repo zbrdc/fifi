@@ -160,8 +160,8 @@ pub(crate) struct FloodgatesInputs {
 
 /// Builds the configured drafter for any model family.
 ///
-/// Returns `Ok(None)` when `config.mode == DraftMode::Disabled`. For `DraftMode::Dflash`, returns
-/// the auto-detected DSpark or DFlash2 drafter together with its [`DflashSpec`].
+/// Returns `Ok(None)` for `config.mode == DraftMode::Disabled`. For `DraftMode::Dflash`, returns
+/// the auto-detected DSpark or DFlash2 drafter. The drafter comes with its [`DflashSpec`].
 pub(crate) fn build_drafter(
     config: &SpecConfig,
     mtp_head: Option<Box<dyn MtpHead>>,
@@ -169,8 +169,8 @@ pub(crate) fn build_drafter(
     build_drafter_with_floodgates(config, mtp_head, None)
 }
 
-/// Builds the configured drafter, including [`DraftMode::Floodgates`] when a looped model supplies
-/// [`FloodgatesInputs`].
+/// Builds the configured drafter, including [`DraftMode::Floodgates`] for a looped model
+/// that supplies [`FloodgatesInputs`].
 pub(crate) fn build_drafter_with_floodgates(
     config: &SpecConfig,
     mtp_head: Option<Box<dyn MtpHead>>,

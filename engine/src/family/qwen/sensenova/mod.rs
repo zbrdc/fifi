@@ -4,12 +4,10 @@
 //! full-attention layers, partial YaRN MRoPE, and two structural extensions
 //! the vendor graph adds on top:
 //!
-//! * **Loop**: the layer range `[loop.start, loop.end)` is executed
-//!   `loop.count` times per pass; every revisit owns its own recurrent and
-//!   K/V state while sharing the weights of the first visit.
-//! * **mHC** (multi-hop carry): layers whose physical index falls in
-//!   `[mhc.start, mhc.end)` replace the residual stream with two routed
-//!   streams merged by a Sinkhorn-normalized mixing matrix.
+//! * **Loop**: Each pass executes the layer range `[loop.start, loop.end)` `loop.count` times.
+//!   Every revisit owns its own recurrent and K/V state but shares the weights of the first visit.
+//! * **mHC** (multi-hop carry): layers whose physical index falls in `[mhc.start, mhc.end)` replace
+//!   the residual stream with two routed streams merged by a Sinkhorn-normalized mixing matrix.
 //!
 //! The math mirrors the vendor implementation at
 //! `OpenSenseNova/llama.cpp@24ea7bb7` (`src/models/sensenova-loop.cpp`,
@@ -186,8 +184,8 @@ impl LoopPlan {
         }
     }
 
-    /// GGUF block index that stores the weights of physical layer `p`.
-    /// The tail uses its logical index; revisits use the first pass's block.
+    /// GGUF block index that stores the weights of physical layer `p`. The tail uses its logical
+    /// index. Revisits use the first pass's block.
     pub(crate) fn block(&self, p: usize) -> usize {
         if p < self.loop_end {
             p

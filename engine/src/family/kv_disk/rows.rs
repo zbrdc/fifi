@@ -1,6 +1,6 @@
-//! Cutting a cache laid out `[heads][capacity][row]` to its valid rows and padding it back, the
-//! one shape of a stored attention cache: only the rows a snapshot covers go to disk, and a read
-//! gets a cache of the capacity its owner grows to.
+//! This module cuts a cache laid out `[heads][capacity][row]` to its valid rows and pads it back.
+//! That cut-and-pad is the one shape of a stored attention cache: only the rows a snapshot covers
+//! go to disk. A read gets a cache of the capacity its owner grows to.
 
 use crate::EngError;
 

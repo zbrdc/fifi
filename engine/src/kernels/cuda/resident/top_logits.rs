@@ -121,7 +121,7 @@ fn decode_row_score(bytes: &[u8; 60], n: usize) -> Result<RowScore, EngError> {
 
 impl CudaContext {
     /// Queues the compact row-score launch without allocating, copying, or synchronizing. This is
-    /// the capture-legal half of [`Self::row_score`]; the caller owns the disjoint 60-byte output
+    /// the capture-legal half of [`Self::row_score`]. The caller owns the disjoint 60-byte output
     /// buffer and reads it after the stream is synchronized. It performs no readback itself.
     pub(crate) fn row_score_launch(
         &self,
@@ -154,7 +154,7 @@ impl CudaContext {
     }
 
     /// Scores one row on the device through the shared top-logits reduction. `-inf` masks are
-    /// skipped; NaN, `+inf`, a masked selected token, and a row with fewer than two unmasked ids
+    /// skipped. NaN, `+inf`, a masked selected token, and a row with fewer than two unmasked ids
     /// are refused. The host receives 60 bytes, never the vocabulary row.
     pub(crate) fn row_score(
         &self,
@@ -313,9 +313,9 @@ impl CudaContext {
     /// Bytes required per row in the vocab-tiled online row-score accumulator buffer.
     pub(crate) const ROW_SCORE_ACCUM_BYTES: usize = top_logits::ROW_SCORE_ACCUM_BYTES;
 
-    /// Queues one vocab-tiled online compact score reduction over `[selected.len(), tile_n]`
-    /// starting at global vocabulary column `vocab_offset`. Pass `is_first` on tile 0 and
-    /// `is_last` on the final tile to write the finalized 60-byte `RowScore` records to `out`.
+    /// Queues one vocab-tiled online compact score reduction over `[selected.len(), tile_n]` from
+    /// global vocabulary column `vocab_offset`. Pass `is_first` on tile 0 and `is_last` on the
+    /// final tile to write the finalized 60-byte `RowScore` records to `out`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn row_score_batch_tile_launch(
         &self,

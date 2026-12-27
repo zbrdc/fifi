@@ -241,8 +241,8 @@ fn top_p_uses_the_mass_remaining_after_top_k() {
     }
 }
 
-/// A row with a few strong tokens, a body and a flat tail, `n` wide and not a multiple of
-/// anything: the shape of a model row at the sampler width.
+/// A row with a few strong tokens, a body and a flat tail, `n` wide and not a multiple of anything.
+/// The row has the shape of a model row at the sampler width.
 fn model_like_row(n: usize) -> Vec<f32> {
     (0..n)
         .map(|i| {

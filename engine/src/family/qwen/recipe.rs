@@ -11,10 +11,10 @@ use crate::weights::{GgufHeader, MetaValue};
 /// The architecture name of the routed-expert models of the lineage.
 pub(crate) const ROUTED_EXPERTS: &str = "qwen35moe";
 
-/// The routed-expert model of `header`: every `full_attention_interval`-th block attends, the
-/// delta inputs are stored apart, the feed-forward is a block of experts beside a gated shared
-/// expert, and rotary parameters (including optional YaRN scaling) are validated through
-/// [`crate::family::yarn_policy::YarnPolicy`]. Refuses a header of another architecture.
+/// The routed-expert model of `header`: every `full_attention_interval`-th block attends. The delta
+/// inputs are stored apart. The feed-forward is a block of experts beside a gated shared expert.
+/// [`crate::family::yarn_policy::YarnPolicy`] validates the rotary parameters (including optional
+/// YaRN scaling). Refuses a header of another architecture.
 pub(crate) fn routed_experts(header: &GgufHeader) -> Result<Model, EngError> {
     routed_experts_with_override(header, crate::family::yarn_policy::env_scale_override()?)
 }
@@ -105,9 +105,9 @@ pub(crate) fn routed_experts_with_override(
     })
 }
 
-/// The model of the lineage a file holds and the routing of its two-stream range: the
-/// routed-expert model by its architecture name, the looped model otherwise (its own reader
-/// refuses a header that is neither).
+/// The model of the lineage a file holds and the routing of its two-stream range. The function
+/// returns the routed-expert model by its architecture name and the looped model otherwise (its own
+/// reader refuses a header that is neither).
 #[cfg(feature = "native-cuda")]
 pub(crate) fn model_of(
     file: &std::sync::Arc<crate::weights::GgufWeights>,

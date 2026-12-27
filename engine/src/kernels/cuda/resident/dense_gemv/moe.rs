@@ -101,11 +101,11 @@ impl CudaContext {
     /// `quantize_q8_1` writes to the dead `products` region. Finally it computes the down products
     /// and the weighted sum.
     ///
-    /// Supports both device-routed resident stacks (`GgufMoePicks::Device` + `Stacks`) and
-    /// host-routed resident/cached/streamed experts (`GgufMoePicks::Host` + `Stacks` or
-    /// `Separate`) so decode activation precision (`q8_1`) is invariant across physical memory
-    /// tiers. Returns false, with nothing queued, unless both products have a `q8_1` case for
-    /// their types and row lengths.
+    /// Supports both device-routed resident stacks (`GgufMoePicks::Device` + `Stacks`)
+    /// and host-routed resident/cached/streamed experts (`GgufMoePicks::Host` + `Stacks`
+    /// or `Separate`) so decode activation precision (`q8_1`) is invariant across physical memory
+    /// tiers. Returns false, with nothing queued, on either product lacking a `q8_1` case for its
+    /// type or row length.
     fn gguf_moe_q8(&self, stream: &DeviceStream, c: &GgufMoeCall<'_>) -> Result<bool, EngError> {
         let [
             DenseDtype::PackedGguf(gate_gguf),

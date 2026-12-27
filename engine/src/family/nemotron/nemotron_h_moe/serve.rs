@@ -151,7 +151,7 @@ fn step_spec_from_nemotron_h_moe(
     })
 }
 
-/// Starts a `nemotron_h_moe` checkpoint on CUDA via [`start_pure_attn_card`].
+/// Launches a `nemotron_h_moe` checkpoint on CUDA via [`start_pure_attn_card`].
 /// Uses shared [`LoopStep`], [`CardDevice`], `HostStoreDisk`, and `ResourceLedger`.
 /// Uses `PooledStepHost` for configs accepted by `check_sessions()`, and `serial_reuse` for
 /// rejected configs or `FIFI_STEP_POOLED_SESSIONS=0`.

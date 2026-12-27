@@ -2,7 +2,7 @@
 //! [`StepStateLayout`].
 //!
 //! Specialist single-allocation CUDA steps (such as QSA + DeltaNet + PLE hybrids) describe their
-//! recurrent, sparse-attention, and auxiliary ring geometry once through [`StepStateLayout`], and
+//! recurrent, sparse-attention, and auxiliary ring geometry once through [`StepStateLayout`].
 //! [`ArenaStatePlan`] packs the resulting slots end-to-end into a `CudaContext::arena` allocation
 //! with checked tensor views, fixed-state boundary read/write, and canonical [`StateSnapshot`]
 //! export/import (`step-state-v2`).
@@ -104,7 +104,7 @@ pub(crate) struct QsaGeometry {
 
 #[allow(dead_code, reason = "used by native-cuda QSA model consumers")]
 impl QsaGeometry {
-    /// Validates `self` against the shared QSA resident CUDA kernel capability limits.
+    /// Checks `self` against the shared QSA resident CUDA kernel capability limits.
     pub(crate) fn validate_kernel_limits(self, owner: &str) -> Result<Self, EngError> {
         let bad = |detail: String| EngError::BadRequest(format!("{owner}: {detail}"));
         if self.head_dim != QSA_HEAD_DIM {
@@ -248,7 +248,7 @@ pub(crate) use crate::family::step::snapshot::{
     pack_resume_ple_parts, unpack_host_ple_tail, unpack_resume_ple_parts,
 };
 
-/// Validated specialist arena state plan backed by canonical [`StepStateLayout`].
+/// Checked specialist arena state plan backed by canonical [`StepStateLayout`].
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ArenaStatePlan {
@@ -260,8 +260,8 @@ pub(crate) struct ArenaStatePlan {
 
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 impl ArenaStatePlan {
-    /// Projects a validated [`StepStateLayout`] and per-layer mixer list onto a single
-    /// non-aliasing `DeviceArena` plan.
+    /// Projects a checked [`StepStateLayout`] and per-layer mixer list onto a single non-aliasing
+    /// `DeviceArena` plan.
     pub(crate) fn from_layout(
         layout: StepStateLayout,
         layers: &[AttentionKind],
@@ -473,7 +473,7 @@ impl ArenaStatePlan {
         Ok(out)
     }
 
-    /// Writes `slot` from raw little-endian bytes on `stream`, verifying exact byte length.
+    /// Writes `slot` from raw little-endian bytes on `stream`, checking exact byte length.
     pub(crate) fn write_slot(
         &self,
         arena: &DeviceArena,
