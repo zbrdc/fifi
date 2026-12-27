@@ -1508,7 +1508,8 @@ impl TargetEmbedding for GgufEmbedding {
 
 /// Verify windows one after the other, as a speculative session runs them, with window graphs and
 /// without. A graph recorded at one position runs again at the next ones, so the rows differ for
-/// a launch that keeps the position it was recorded at.
+/// a launch that keeps the position it was recorded at. The stream crosses a KV block of 128 rows,
+/// and each third window drops its last row, as a rejected draft does.
 #[test]
 #[ignore = "real checkpoint: set FIFI_WINDOW_PARITY_GGUF"]
 fn chained_verify_windows_give_the_same_rows_with_and_without_graphs() {
@@ -1537,12 +1538,13 @@ fn chained_verify_windows_give_the_same_rows_with_and_without_graphs() {
         crate::family::step::loop_step::serve::load_model(&ctx, &file, &model).unwrap(),
     ));
     let shape = &model.shape;
-    let ids = window_parity::stream_ids(&path, 48, shape.vocab).unwrap();
+    let ids = window_parity::stream_ids(&path, 144, shape.vocab).unwrap();
     let windows = |graphs: bool, k: usize| {
         let mut step =
             LoopStep::open_model(ctx.clone(), loaded, &model, routing, ids.len() + 1).unwrap();
-        step.enable_verify_spec(k - 1).expect("verify spec");
+        step.enable_verify_spec(k.max(2) - 1).expect("verify spec");
         step.host_set_verify_graphs_enabled(graphs);
+        let paged = step.state_for_test().is_external_kv();
         let tap_spec = TargetTapSpec::new(
             vec![FINAL_NORM_TAP_SENTINEL],
             shape.hidden,
@@ -1563,30 +1565,42 @@ fn chained_verify_windows_give_the_same_rows_with_and_without_graphs() {
         let mut subject = D1OnStep::new(StepWindowModel::over(backend), shape.vocab);
         let _ = take_verify_graph_counts();
         let mut rows = Vec::with_capacity(ids.len());
-        for tokens in ids.chunks(k) {
+        let (mut turn, began) = (0, std::time::Instant::now());
+        while rows.len() < ids.len() {
+            let tokens = &ids[rows.len()..ids.len().min(rows.len() + k)];
             subject.run_window(tokens).expect("the window");
-            rows.extend(subject.rows.iter().cloned());
+            turn += 1;
+            let discarded = usize::from(turn % 3 == 0 && tokens.len() > 1);
+            let kept = tokens.len() - discarded;
+            rows.extend(subject.rows.iter().take(kept).cloned());
             let commit = Commit {
                 committed_rows: rows.len(),
-                kept_rows: tokens.len(),
-                discarded_rows: 0,
-                state_slot: tokens.len() - 1,
+                kept_rows: kept,
+                discarded_rows: discarded,
+                state_slot: kept - 1,
             };
-            subject.commit_window(&commit).expect("keep every row");
+            subject.commit_window(&commit).expect("the commit");
         }
+        let window_ms = began.elapsed().as_secs_f64() * 1e3 / f64::from(turn);
         // Rows of NaN have equal bits, so a comparison alone would pass on a dead step.
         assert!(
             rows.iter().flatten().all(|v| v.is_finite()),
             "graphs={graphs} k={k}: a logit is not finite"
         );
-        (rows, take_verify_graph_counts())
+        (rows, take_verify_graph_counts(), paged, window_ms)
     };
-    for k in [2, 4, 8] {
-        let (eager, _) = windows(false, k);
-        let (graphed, (captures, replays)) = windows(true, k);
+    for k in [1, 2, 4, 8] {
+        let (eager, off, _, eager_ms) = windows(false, k);
+        let (graphed, (captures, replays), paged, graphed_ms) = windows(true, k);
         let difference = window_parity::differing(&graphed, &eager);
-        eprintln!("chained k={k}: captures={captures} replays={replays} {difference:?}");
+        eprintln!(
+            "chained k={k} paged={paged}: captures={captures} replays={replays} \
+             ms/window eager={eager_ms:.2} graphs={graphed_ms:.2} {difference:?}"
+        );
         assert!(difference.is_none(), "k={k}: {difference:?}");
+        assert_eq!(off, (0, 0), "k={k}: graphs ran while they were off");
+        // Only several rows over the paged pool run without a graph.
+        assert_eq!(replays > 0, k == 1 || !paged, "k={k}: replays={replays}");
     }
 }
 
