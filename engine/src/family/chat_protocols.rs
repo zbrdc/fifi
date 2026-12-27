@@ -399,9 +399,11 @@ const MUSE_GLIMMER_PRESERVED_TOKENS: &[&str] = &[
 
 const MUSE_GLIMMER_REQUIRED_TOKENS: &[&str] = MUSE_GLIMMER_PRESERVED_TOKENS;
 
-/// Muse Glimmer 1.5 (`muse_glimmer`: Harmony/ATEM recipient-tagged messages and ATEM tool calls).
-/// The chat template always reasons and takes `reasoning_effort` in low/medium/high/xhigh with
-/// default xhigh, so thinking-off is refused by the schema.
+/// Muse Glimmer 1.0 and 1.5 (`muse_glimmer`: Harmony/ATEM recipient-tagged text messages and
+/// ATEM tool calls).
+/// Templates always reason using `reasoning_strength` (1.0) or `reasoning_effort` (1.5) in
+/// low/medium/high/xhigh with default xhigh, so the schema refuses thinking-off.
+/// Vision and video `mmproj` encoders are not yet consumed (#174).
 pub const MUSE_GLIMMER_PROTOCOL: ChatProtocol = ChatProtocol {
     name: "muse_glimmer",
     thinking: ThinkingSchema::EffortOnly {

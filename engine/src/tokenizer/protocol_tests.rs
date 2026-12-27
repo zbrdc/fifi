@@ -2374,3 +2374,62 @@ fn muse_glimmer_protocol_reports_output_constraints() {
     assert!(QWEN_PROTOCOL.supports_output_constraints());
     assert!(NEMOCHONK_PROTOCOL.supports_output_constraints());
 }
+
+#[test]
+fn muse_glimmer_1_and_15_templates_map_effort_and_strength() {
+    let probe = [PromptMessage {
+        role: Role::User,
+        content: Some("hello".to_string()),
+        reasoning_content: None,
+        name: None,
+        tool_call_id: None,
+        tool_calls: Vec::new(),
+    }];
+
+    let v15 = ChatTemplate::for_protocol(
+        "effort={{ reasoning_effort }}|strength={{ reasoning_strength is defined }}<|start|>assistant",
+        MUSE_GLIMMER_PROTOCOL,
+    )
+    .expect("muse 1.5 template");
+    let v10 = ChatTemplate::for_protocol(
+        "strength={{ reasoning_strength }}|effort={{ reasoning_effort is defined }}<|start|>assistant",
+        MUSE_GLIMMER_PROTOCOL,
+    )
+    .expect("muse 1.0 template");
+
+    for (effort, word) in [
+        (ReasoningEffort::Low, "low"),
+        (ReasoningEffort::Medium, "medium"),
+        (ReasoningEffort::High, "high"),
+        (ReasoningEffort::XHigh, "xhigh"),
+    ] {
+        let control = ThinkingControl::with_effort(effort);
+        let r15 = v15.render(&probe, &[], control).expect("render 1.5");
+        assert_eq!(
+            r15,
+            format!("effort={word}|strength=false<|start|>assistant")
+        );
+        let r10 = v10.render(&probe, &[], control).expect("render 1.0");
+        assert_eq!(
+            r10,
+            format!("strength={word}|effort=false<|start|>assistant")
+        );
+    }
+
+    let r15_default = v15
+        .render(&probe, &[], ThinkingControl::DEFAULT)
+        .expect("default 1.5");
+    assert_eq!(r15_default, "effort=xhigh|strength=false<|start|>assistant");
+    let r10_default = v10
+        .render(&probe, &[], ThinkingControl::DEFAULT)
+        .expect("default 1.0");
+    assert_eq!(r10_default, "strength=xhigh|effort=false<|start|>assistant");
+    let r10_low = v10
+        .render(
+            &probe,
+            &[],
+            ThinkingControl::with_effort(ReasoningEffort::Low),
+        )
+        .expect("low 1.0");
+    assert_ne!(r10_low, r10_default);
+}

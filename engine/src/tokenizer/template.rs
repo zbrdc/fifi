@@ -88,6 +88,8 @@ pub struct ChatTemplate {
     /// scan keeps the tool loop's think blocks. Requires think replay. On by
     /// default with it. `=0` rolls back to plain demoted notices.
     pub(super) notice_toolwrap: bool,
+    /// Remaps `reasoning_effort` to `reasoning_strength` for Muse Glimmer 1.0 templates.
+    uses_reasoning_strength: bool,
     /// The added-token texts of the loaded tokenizer for a protocol whose data is ordinary
     /// (`HistoryPolicy::data_ordinary`), and empty otherwise. A render wraps data that
     /// contains one of them in [`DATA_OPEN`]..[`DATA_CLOSE`].
@@ -158,6 +160,8 @@ impl ChatTemplate {
                 },
             );
         }
+        let uses_reasoning_strength =
+            normalized.contains("reasoning_strength") && !normalized.contains("reasoning_effort");
         Ok(Self {
             env,
             protocol,
@@ -165,6 +169,7 @@ impl ChatTemplate {
             demote_mid_system,
             think_replay,
             notice_toolwrap,
+            uses_reasoning_strength,
             ordinary_data: OrdinaryData::default(),
         })
     }
@@ -598,6 +603,11 @@ fn build_context(
         serde_json::json!(generation_prompt),
     );
     template.protocol.apply_thinking(control, &mut context)?;
+    if template.uses_reasoning_strength
+        && let Some(effort) = context.remove("reasoning_effort")
+    {
+        context.insert("reasoning_strength".to_string(), effort);
+    }
     Ok(Value::from_serialize(serde_json::Value::Object(context)))
 }
 
