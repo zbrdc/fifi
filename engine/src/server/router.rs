@@ -469,8 +469,8 @@ async fn system(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
                 )
             };
             let prefix_reuse = entry.prefix_reuse && entry.handle.keeps_prefix_store();
-            let engine_route_trace =
-                route_trace_enabled && entry.family == crate::family::qwen::qwen36::factory::FAMILY;
+            let engine_route_trace = route_trace_enabled
+                && super::family_registry::supports_route_trace(&entry.family);
             let mut engine = serde_json::json!({
                 "id": entry.id,
                 "model": entry.model,

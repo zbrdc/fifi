@@ -388,6 +388,14 @@ fn family_metadata_matches_all_server_and_protocol_tables() {
         family_registry::preflight_kind("unknown"),
         family_registry::PreflightKind::Shallow
     );
+
+    let route_trace_families: Vec<&str> = family_registry::FAMILY_METADATA
+        .iter()
+        .filter(|e| family_registry::supports_route_trace(e.name))
+        .map(|e| e.name)
+        .collect();
+    assert_eq!(route_trace_families, vec!["qwen3_6_35b_a3b"]);
+    assert!(!family_registry::supports_route_trace("unknown"));
 }
 
 /// Every concrete family in `FAMILY_METADATA` (excluding the `qwen` alias resolved prior to
