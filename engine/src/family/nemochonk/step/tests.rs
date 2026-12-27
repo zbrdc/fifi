@@ -919,7 +919,7 @@ mod cuda_compact_decode_tests {
         kv_u32(&mut metadata, "nemochonk.ssm.group_count", 2);
         kv_u32(&mut metadata, "nemochonk.ssm.state_size", 16);
         kv_u32(&mut metadata, "nemochonk.ssm.time_step_rank", 2);
-        kv_u32(&mut metadata, "nemochonk.ssm.inner_size", 16);
+        kv_u32(&mut metadata, "nemochonk.ssm.inner_size", 32);
         kv_u32(&mut metadata, "nemochonk.ssm.conv_kernel", 4);
         kv_u32(&mut metadata, "nemochonk.hyper_connection.count", 3);
         kv_f32(&mut metadata, "nemochonk.rope.freq_base", 10_000.0);
@@ -950,8 +950,8 @@ mod cuda_compact_decode_tests {
         tensors.push(q8_matrix("blk.0.indexer.attn_k.weight", 8, 32, 9, 0.08));
         tensors.push(q8_matrix("blk.0.indexer.attn_q_b.weight", 16, 32, 10, 0.08));
         tensors.push(q8_matrix("blk.0.indexer.proj.weight", 2, 32, 11, 0.08));
-        tensors.push(norm("blk.0.indexer.q_norm.weight", 16, 12));
-        tensors.push(vector("blk.0.indexer.q_norm.bias", 16, 13, 0.02, 0.0));
+        tensors.push(norm("blk.0.indexer.q_norm.weight", 32, 12));
+        tensors.push(vector("blk.0.indexer.q_norm.bias", 32, 13, 0.02, 0.0));
         tensors.push(norm("blk.0.indexer.k_norm.weight", 8, 14));
         tensors.push(vector("blk.0.indexer.k_norm.bias", 8, 15, 0.02, 0.0));
         tensors.push(norm("blk.0.ffn_norm.weight", 32, 16));
