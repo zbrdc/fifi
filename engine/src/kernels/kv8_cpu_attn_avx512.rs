@@ -468,37 +468,38 @@ mod imp {
         }
     }
 
+    type QkBlockScores = ([[f32; MAX_BLOCK_TOKENS]; MAX_CHUNK_G], [f32; MAX_CHUNK_G]);
+
+    #[inline]
+    fn record_qk_score(
+        scores: &mut [f32; MAX_BLOCK_TOKENS],
+        block_max: &mut f32,
+        t: usize,
+        s: f32,
+    ) {
+        scores[t] = s;
+        if s > *block_max || s.is_nan() {
+            *block_max = s;
+        }
+    }
+
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
-    #[allow(clippy::too_many_arguments)]
-    fn attend_one_kv_head_block<const HEAD_DIM: usize, const SCALES_PER_ROW: usize>(
+    fn qk_score_block<const HEAD_DIM: usize, const SCALES_PER_ROW: usize>(
         chunk_g: usize,
         valid_tokens: usize,
-        q_chunk_raw: &[f32],
+        q_lo: [&[[f32; 16]]; 4],
+        q_hi: [&[[f32; 16]]; 4],
         k_codes: &[u8],
         k_scales: &[u8],
-        v_codes: &[u8],
-        v_scales: &[u8],
-        k_only_max: bool,
-        m_run: &mut [f32; MAX_CHUNK_G],
-        l_run: &mut [f32; MAX_CHUNK_G],
-        acc: &mut [[f32; HEAD_DIM]; MAX_CHUNK_G],
-    ) {
-        let q_chunks_per_head = HEAD_DIM / 16;
-        let (all_q, _) = q_chunk_raw[..chunk_g * HEAD_DIM].as_chunks::<16>();
-        let qh = |g: usize| -> &[[f32; 16]] {
-            let idx = g.min(chunk_g - 1);
-            &all_q[idx * q_chunks_per_head..(idx + 1) * q_chunks_per_head]
-        };
-        let q_lo = [qh(0), qh(1), qh(2), qh(3)];
+    ) -> QkBlockScores {
         let has_hi = chunk_g > 4;
-        let q_hi = [qh(4), qh(5), qh(6), qh(7)];
-
+        let lo_limit = chunk_g.min(4);
         let scale_bytes = SCALES_PER_ROW * 2;
         let mut scores = [[0.0f32; MAX_BLOCK_TOKENS]; MAX_CHUNK_G];
         let mut block_max = [f32::NEG_INFINITY; MAX_CHUNK_G];
 
-        // Phase 1: 4-head × 4-token register-blocked exact FP32 Q·K.
+        // 4-head × 4-token register-blocked exact FP32 Q·K.
         let mut t = 0usize;
         while t + 4 <= valid_tokens {
             let ks0 = load_f16_scales::<SCALES_PER_ROW>(&k_scales[t * scale_bytes..]);
@@ -509,26 +510,17 @@ mod imp {
 
             let lo =
                 qk_4heads_4tokens::<HEAD_DIM, SCALES_PER_ROW>(q_lo, k4, &ks0, &ks1, &ks2, &ks3);
-            let lo_limit = chunk_g.min(4);
             for g in 0..lo_limit {
-                for j in 0..4 {
-                    let s = lo[g][j];
-                    scores[g][t + j] = s;
-                    if s > block_max[g] || s.is_nan() {
-                        block_max[g] = s;
-                    }
+                for (j, &s) in lo[g].iter().enumerate() {
+                    record_qk_score(&mut scores[g], &mut block_max[g], t + j, s);
                 }
             }
             if has_hi {
                 let hi =
                     qk_4heads_4tokens::<HEAD_DIM, SCALES_PER_ROW>(q_hi, k4, &ks0, &ks1, &ks2, &ks3);
                 for g in 0..(chunk_g - 4) {
-                    for j in 0..4 {
-                        let sh = hi[g][j];
-                        scores[4 + g][t + j] = sh;
-                        if sh > block_max[4 + g] || sh.is_nan() {
-                            block_max[4 + g] = sh;
-                        }
+                    for (j, &s) in hi[g].iter().enumerate() {
+                        record_qk_score(&mut scores[4 + g], &mut block_max[4 + g], t + j, s);
                     }
                 }
             }
@@ -538,113 +530,99 @@ mod imp {
             let ks_arr = load_f16_scales::<SCALES_PER_ROW>(&k_scales[t * scale_bytes..]);
             let (k_chunks, _) = k_codes[t * HEAD_DIM..(t + 1) * HEAD_DIM].as_chunks::<16>();
             let r03 = qk_4heads_1token::<SCALES_PER_ROW>(q_lo, k_chunks, &ks_arr);
-            for g in 0..chunk_g.min(4) {
-                let s = r03[g];
-                scores[g][t] = s;
-                if s > block_max[g] || s.is_nan() {
-                    block_max[g] = s;
-                }
+            for g in 0..lo_limit {
+                record_qk_score(&mut scores[g], &mut block_max[g], t, r03[g]);
             }
             if has_hi {
                 let r47 = qk_4heads_1token::<SCALES_PER_ROW>(q_hi, k_chunks, &ks_arr);
                 for g in 0..(chunk_g - 4) {
-                    let s = r47[g];
-                    scores[4 + g][t] = s;
-                    if s > block_max[4 + g] || s.is_nan() {
-                        block_max[4 + g] = s;
-                    }
+                    record_qk_score(&mut scores[4 + g], &mut block_max[4 + g], t, r47[g]);
                 }
             }
             t += 1;
         }
+        (scores, block_max)
+    }
 
-        if k_only_max {
-            for g in 0..chunk_g {
-                if block_max[g] > m_run[g] || block_max[g].is_nan() {
-                    m_run[g] = block_max[g];
-                }
-            }
-            return;
-        }
-
-        // Exact block-level V & exp() skip when all heads sit below `m_run - 24.0`.
-        let mut active_heads_mask: u8 = 0;
-        for g in 0..chunk_g {
-            let cutoff = m_run[g] + LOGIT_SKIP_CUTOFF;
-            if block_max[g] >= cutoff || block_max[g].is_nan() || cutoff.is_nan() {
-                active_heads_mask |= 1u8 << g;
-            }
-        }
-        if active_heads_mask == 0 {
-            return;
-        }
-
-        // Phase 2: vectorized AVX-512 `exp_f32x16_nonpos` softmax + active-token bitmask.
-        let mut probs = [[0.0f32; MAX_BLOCK_TOKENS]; MAX_CHUNK_G];
-        let mut active_tokens: u128 = 0;
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
+    fn softmax_head_block<const HEAD_DIM: usize>(
+        valid_tokens: usize,
+        scores: &[f32; MAX_BLOCK_TOKENS],
+        block_max: f32,
+        m_run: &mut f32,
+        l_run: &mut f32,
+        acc: &mut [f32; HEAD_DIM],
+        probs: &mut [f32; MAX_BLOCK_TOKENS],
+    ) -> u128 {
         let full_blocks16 = valid_tokens / 16;
         let tail_start = full_blocks16 * 16;
         let cutoff_vec = _mm512_set1_ps(LOGIT_SKIP_CUTOFF);
         let zero_vec = _mm512_setzero_ps();
+        let mut active_tokens: u128 = 0;
 
-        for g in 0..chunk_g {
-            if (active_heads_mask & (1u8 << g)) == 0 {
-                continue;
+        let m_prev = *m_run;
+        let m_new = if block_max.is_nan() || m_prev.is_nan() {
+            f32::NAN
+        } else if block_max > m_prev {
+            block_max
+        } else {
+            m_prev
+        };
+        if m_new > m_prev && *l_run > 0.0 {
+            let corr = (m_prev - m_new).exp();
+            let corr_vec = _mm512_set1_ps(corr);
+            let (acc_chunks, _) = acc.as_chunks_mut::<16>();
+            for chunk in acc_chunks.iter_mut() {
+                let scaled = _mm512_mul_ps(load_f32x16(chunk), corr_vec);
+                store_f32x16(chunk, scaled);
             }
-            let m_prev = m_run[g];
-            let m_new = if block_max[g].is_nan() || m_prev.is_nan() {
-                f32::NAN
-            } else if block_max[g] > m_prev {
-                block_max[g]
-            } else {
-                m_prev
-            };
-            if m_new > m_prev && l_run[g] > 0.0 {
-                let corr = (m_prev - m_new).exp();
-                let corr_vec = _mm512_set1_ps(corr);
-                let (acc_chunks, _) = acc[g].as_chunks_mut::<16>();
-                for chunk in acc_chunks.iter_mut() {
-                    let scaled = _mm512_mul_ps(load_f32x16(chunk), corr_vec);
-                    store_f32x16(chunk, scaled);
-                }
-                l_run[g] *= corr;
-            }
-
-            let m_vec = _mm512_set1_ps(m_new);
-            let mut psum_vec = _mm512_setzero_ps();
-            let (s_chunks, _) = scores[g].as_chunks::<16>();
-            let (p_chunks, _) = probs[g].as_chunks_mut::<16>();
-            for b in 0..full_blocks16 {
-                let delta = _mm512_sub_ps(load_f32x16(&s_chunks[b]), m_vec);
-                let keep_mask = _mm512_cmp_ps_mask::<_CMP_NLT_UQ>(delta, cutoff_vec);
-                if keep_mask != 0 {
-                    let e = exp_f32x16_nonpos(delta);
-                    let masked_e = _mm512_mask_mov_ps(zero_vec, keep_mask, e);
-                    store_f32x16(&mut p_chunks[b], masked_e);
-                    psum_vec = _mm512_add_ps(psum_vec, masked_e);
-                    active_tokens |= (keep_mask as u128) << (b * 16);
-                }
-            }
-            let mut psum = _mm512_reduce_add_ps(psum_vec);
-            let cutoff = m_new + LOGIT_SKIP_CUTOFF;
-            for t in tail_start..valid_tokens {
-                let s = scores[g][t];
-                if s >= cutoff || s.is_nan() || cutoff.is_nan() {
-                    let p = (s - m_new).exp();
-                    probs[g][t] = p;
-                    psum += p;
-                    active_tokens |= 1u128 << t;
-                }
-            }
-            l_run[g] += psum;
-            m_run[g] = m_new;
+            *l_run *= corr;
         }
 
-        if active_tokens == 0 {
-            return;
+        let m_vec = _mm512_set1_ps(m_new);
+        let mut psum_vec = _mm512_setzero_ps();
+        let (s_chunks, _) = scores.as_chunks::<16>();
+        let (p_chunks, _) = probs.as_chunks_mut::<16>();
+        for b in 0..full_blocks16 {
+            let delta = _mm512_sub_ps(load_f32x16(&s_chunks[b]), m_vec);
+            let keep_mask = _mm512_cmp_ps_mask::<_CMP_NLT_UQ>(delta, cutoff_vec);
+            if keep_mask != 0 {
+                let e = exp_f32x16_nonpos(delta);
+                let masked_e = _mm512_mask_mov_ps(zero_vec, keep_mask, e);
+                store_f32x16(&mut p_chunks[b], masked_e);
+                psum_vec = _mm512_add_ps(psum_vec, masked_e);
+                active_tokens |= (keep_mask as u128) << (b * 16);
+            }
         }
+        let mut psum = _mm512_reduce_add_ps(psum_vec);
+        let cutoff = m_new + LOGIT_SKIP_CUTOFF;
+        for t in tail_start..valid_tokens {
+            let s = scores[t];
+            if s >= cutoff || s.is_nan() || cutoff.is_nan() {
+                let p = (s - m_new).exp();
+                probs[t] = p;
+                psum += p;
+                active_tokens |= 1u128 << t;
+            }
+        }
+        *l_run += psum;
+        *m_run = m_new;
+        active_tokens
+    }
 
-        // Phase 3: 32-token L1d-tiled register-blocked P·V accumulation.
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
+    fn pv_accumulate_block<const HEAD_DIM: usize, const SCALES_PER_ROW: usize>(
+        has_hi: bool,
+        valid_tokens: usize,
+        active_tokens: u128,
+        v_codes: &[u8],
+        v_scales: &[u8],
+        probs: &[[f32; MAX_BLOCK_TOKENS]; MAX_CHUNK_G],
+        acc: &mut [[f32; HEAD_DIM]; MAX_CHUNK_G],
+    ) {
+        let scale_bytes = SCALES_PER_ROW * 2;
         let mut vs_tile = [[0.0f32; SCALES_PER_ROW]; 32];
         let mut active_idx = [0usize; 32];
         let mut tile_base = 0usize;
@@ -676,7 +654,7 @@ mod imp {
                     &active_idx,
                     &vs_tile,
                     v_codes,
-                    &probs,
+                    probs,
                     acc,
                 );
             } else {
@@ -685,12 +663,103 @@ mod imp {
                     &active_idx,
                     &vs_tile,
                     v_codes,
-                    &probs,
+                    probs,
                     acc,
                 );
             }
             tile_base += 32;
         }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
+    #[allow(clippy::too_many_arguments)]
+    fn attend_one_kv_head_block<const HEAD_DIM: usize, const SCALES_PER_ROW: usize>(
+        chunk_g: usize,
+        valid_tokens: usize,
+        q_chunk_raw: &[f32],
+        k_codes: &[u8],
+        k_scales: &[u8],
+        v_codes: &[u8],
+        v_scales: &[u8],
+        k_only_max: bool,
+        m_run: &mut [f32; MAX_CHUNK_G],
+        l_run: &mut [f32; MAX_CHUNK_G],
+        acc: &mut [[f32; HEAD_DIM]; MAX_CHUNK_G],
+    ) {
+        let q_chunks_per_head = HEAD_DIM / 16;
+        let (all_q, _) = q_chunk_raw[..chunk_g * HEAD_DIM].as_chunks::<16>();
+        let qh = |g: usize| -> &[[f32; 16]] {
+            let idx = g.min(chunk_g - 1);
+            &all_q[idx * q_chunks_per_head..(idx + 1) * q_chunks_per_head]
+        };
+        let q_lo = [qh(0), qh(1), qh(2), qh(3)];
+        let has_hi = chunk_g > 4;
+        let q_hi = [qh(4), qh(5), qh(6), qh(7)];
+
+        // Phase 1: 4-head × 4-token register-blocked exact FP32 Q·K.
+        let (scores, block_max) = qk_score_block::<HEAD_DIM, SCALES_PER_ROW>(
+            chunk_g,
+            valid_tokens,
+            q_lo,
+            q_hi,
+            k_codes,
+            k_scales,
+        );
+
+        if k_only_max {
+            for g in 0..chunk_g {
+                if block_max[g] > m_run[g] || block_max[g].is_nan() {
+                    m_run[g] = block_max[g];
+                }
+            }
+            return;
+        }
+
+        // Exact block-level V & exp() skip when all heads sit below `m_run - 24.0`.
+        let mut active_heads_mask: u8 = 0;
+        for g in 0..chunk_g {
+            let cutoff = m_run[g] + LOGIT_SKIP_CUTOFF;
+            if block_max[g] >= cutoff || block_max[g].is_nan() || cutoff.is_nan() {
+                active_heads_mask |= 1u8 << g;
+            }
+        }
+        if active_heads_mask == 0 {
+            return;
+        }
+
+        // Phase 2: vectorized AVX-512 `exp_f32x16_nonpos` softmax + active-token bitmask.
+        let mut probs = [[0.0f32; MAX_BLOCK_TOKENS]; MAX_CHUNK_G];
+        let mut active_tokens: u128 = 0;
+        for g in 0..chunk_g {
+            if (active_heads_mask & (1u8 << g)) == 0 {
+                continue;
+            }
+            active_tokens |= softmax_head_block::<HEAD_DIM>(
+                valid_tokens,
+                &scores[g],
+                block_max[g],
+                &mut m_run[g],
+                &mut l_run[g],
+                &mut acc[g],
+                &mut probs[g],
+            );
+        }
+
+        if active_tokens == 0 {
+            return;
+        }
+
+        // Phase 3: 32-token L1d-tiled register-blocked P·V accumulation.
+        pv_accumulate_block::<HEAD_DIM, SCALES_PER_ROW>(
+            has_hi,
+            valid_tokens,
+            active_tokens,
+            v_codes,
+            v_scales,
+            &probs,
+            acc,
+        );
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,f16c,fma")]
