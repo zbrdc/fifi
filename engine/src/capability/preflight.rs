@@ -3592,117 +3592,6 @@ mod tests {
         assert_eq!(report.verdict, Verdict::Unsupported);
     }
 
-    fn write_test_muse_gguf(path: &std::path::Path, include_gate: bool) {
-        let mut buf = Vec::new();
-        let w_str = |b: &mut Vec<u8>, s: &str| {
-            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
-            b.extend_from_slice(s.as_bytes());
-        };
-        let w_u32 = |b: &mut Vec<u8>, k: &str, v: u32| {
-            w_str(b, k);
-            b.extend_from_slice(&4u32.to_le_bytes());
-            b.extend_from_slice(&v.to_le_bytes());
-        };
-        let w_f32 = |b: &mut Vec<u8>, k: &str, v: f32| {
-            w_str(b, k);
-            b.extend_from_slice(&6u32.to_le_bytes());
-            b.extend_from_slice(&v.to_le_bytes());
-        };
-        let swa_pattern = [true, false];
-        let mut tensors: Vec<(String, Vec<u64>, u32)> = vec![
-            ("token_embd.weight".into(), vec![256, 2], 12),
-            ("output.weight".into(), vec![256, 2], 12),
-            ("output_norm.weight".into(), vec![256], 0),
-        ];
-        for i in 0..swa_pattern.len() {
-            for (tail, dims, ty) in [
-                ("attn_norm.weight", vec![256], 0),
-                ("attn_q.weight", vec![256, 4096], 12),
-                ("attn_k.weight", vec![256, 256], 12),
-                ("attn_v.weight", vec![256, 256], 12),
-                ("attn_gate.weight", vec![256, 4096], 12),
-                ("attn_output.weight", vec![4096, 256], 12),
-                ("attn_q_norm.weight", vec![128], 0),
-                ("attn_k_norm.weight", vec![128], 0),
-                ("post_attention_norm.weight", vec![256], 0),
-                ("ffn_norm.weight", vec![256], 0),
-                ("ffn_gate.weight", vec![256, 256], 12),
-                ("ffn_up.weight", vec![256, 256], 12),
-                ("ffn_down.weight", vec![256, 256], 12),
-                ("post_ffw_norm.weight", vec![256], 0),
-            ] {
-                if !include_gate && tail == "attn_gate.weight" {
-                    continue;
-                }
-                tensors.push((format!("blk.{i}.{tail}"), dims, ty));
-            }
-        }
-        buf.extend_from_slice(b"GGUF");
-        buf.extend_from_slice(&3u32.to_le_bytes());
-        buf.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
-        buf.extend_from_slice(&14u64.to_le_bytes());
-        w_str(&mut buf, "general.architecture");
-        buf.extend_from_slice(&8u32.to_le_bytes());
-        w_str(&mut buf, crate::family::muse_glimmer::ARCH);
-        w_u32(
-            &mut buf,
-            "muse-glimmer.block_count",
-            swa_pattern.len() as u32,
-        );
-        w_u32(&mut buf, "muse-glimmer.context_length", 1_048_576);
-        w_u32(&mut buf, "muse-glimmer.embedding_length", 256);
-        w_u32(&mut buf, "muse-glimmer.feed_forward_length", 256);
-        w_u32(&mut buf, "muse-glimmer.attention.head_count", 32);
-        w_u32(&mut buf, "muse-glimmer.attention.head_count_kv", 2);
-        w_u32(&mut buf, "muse-glimmer.attention.key_length", 128);
-        w_u32(&mut buf, "muse-glimmer.attention.value_length", 128);
-        w_f32(
-            &mut buf,
-            "muse-glimmer.attention.layer_norm_rms_epsilon",
-            1e-5,
-        );
-        w_u32(&mut buf, "muse-glimmer.attention.sliding_window", 2048);
-        w_str(&mut buf, "muse-glimmer.attention.sliding_window_pattern");
-        buf.extend_from_slice(&9u32.to_le_bytes());
-        buf.extend_from_slice(&7u32.to_le_bytes());
-        buf.extend_from_slice(&(swa_pattern.len() as u64).to_le_bytes());
-        for b in swa_pattern {
-            buf.push(u8::from(b));
-        }
-        w_u32(&mut buf, "muse-glimmer.vocab_size", 2);
-        w_str(&mut buf, "tokenizer.ggml.tokens");
-        buf.extend_from_slice(&9u32.to_le_bytes());
-        buf.extend_from_slice(&8u32.to_le_bytes());
-        buf.extend_from_slice(&2u64.to_le_bytes());
-        w_str(&mut buf, "a");
-        w_str(&mut buf, "b");
-        let mut off = 0u64;
-        for (name, dims, ty) in &tensors {
-            w_str(&mut buf, name);
-            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
-            for &d in dims {
-                buf.extend_from_slice(&d.to_le_bytes());
-            }
-            buf.extend_from_slice(&ty.to_le_bytes());
-            buf.extend_from_slice(&off.to_le_bytes());
-            let elems: u64 = dims.iter().product();
-            let byte_len = match *ty {
-                0 => elems * 4,
-                12 => (elems / 256) * 144,
-                other => panic!("unexpected ggml type {other}"),
-            };
-            off += byte_len.next_multiple_of(32);
-        }
-        while !buf.len().is_multiple_of(32) {
-            buf.push(0);
-        }
-        let data_start = buf.len() as u64;
-        let mut file = std::fs::File::create(path).expect("create test muse gguf");
-        std::io::Write::write_all(&mut file, &buf).expect("write test muse gguf header");
-        file.set_len(data_start + off)
-            .expect("extend test muse gguf payload");
-    }
-
     #[test]
     fn muse_glimmer_preflight_validates_checkpoint_and_context_limit() {
         let dir = tempfile::tempdir().unwrap();
@@ -3710,7 +3599,11 @@ mod tests {
         for name in crate::capability::inspect::TOKENIZER_FILES {
             std::fs::write(root.join(name), "{}").unwrap();
         }
-        write_test_muse_gguf(&root.join("muse.gguf"), true);
+        crate::family::muse_glimmer::recipe::test_gguf::write_test_muse_gguf(
+            &root.join("muse.gguf"),
+            &[true, false],
+            true,
+        );
 
         let facts = cuda_facts(1 << 30);
         let ok = super::preflight(root, root, &super::Candidate::default(), &facts).unwrap();
@@ -3764,7 +3657,11 @@ mod tests {
         for name in crate::capability::inspect::TOKENIZER_FILES {
             std::fs::write(bad_root.join(name), "{}").unwrap();
         }
-        write_test_muse_gguf(&bad_root.join("muse.gguf"), false);
+        crate::family::muse_glimmer::recipe::test_gguf::write_test_muse_gguf(
+            &bad_root.join("muse.gguf"),
+            &[true, false],
+            false,
+        );
         let bad =
             super::preflight(bad_root, bad_root, &super::Candidate::default(), &facts).unwrap();
         assert_eq!(bad.verdict, Verdict::Unsupported);
