@@ -464,18 +464,7 @@ impl CpuForward {
                         None,
                     )?
                 {
-                    let retain_ok = pool_enabled
-                        && weights
-                            .resident_attention()
-                            .and_then(|(context, _)| context.memory_info().ok())
-                            .is_some_and(|info| info.free as u64 >= PREFILL_POOL_CHUNK_FREE_FLOOR);
-                    if retain_ok {
-                        let mut pool = self.prefill_pool.borrow_mut();
-                        pool.unified = pooled.unified;
-                        pool.resident_mlp =
-                            resident_mlp.and_then(resident_mlp::Workspace::into_pooled);
-                        pool.idle_checked = false;
-                    }
+                    self.retain_prefill_pool(pool_enabled, weights, pooled.unified, resident_mlp);
                     return Ok((Vec::new(), true));
                 }
                 // Drop any unused UnifiedPrefill before falling back to host prompt_visit.
@@ -514,24 +503,36 @@ impl CpuForward {
         }
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         {
-            let retain_ok = pool_enabled
-                && weights
-                    .resident_attention()
-                    .and_then(|(context, _)| context.memory_info().ok())
-                    .is_some_and(|info| info.free as u64 >= PREFILL_POOL_CHUNK_FREE_FLOOR);
             if let Some((_, attn)) = weights.resident_attention() {
                 weights.on_moe_heat_step_end(attn.stream(), true)?;
             }
-            if retain_ok {
-                let mut pool = self.prefill_pool.borrow_mut();
-                pool.resident_mlp = resident_mlp.and_then(resident_mlp::Workspace::into_pooled);
-                pool.idle_checked = false;
-            }
+            self.retain_prefill_pool(pool_enabled, weights, None, resident_mlp);
         }
         if !verify && self.taps.is_empty() {
             rows.clear();
         }
         Ok((rows, true))
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    fn retain_prefill_pool(
+        &self,
+        pool_enabled: bool,
+        weights: &GgufTextWeights,
+        unified: Option<walk::UnifiedPrefill>,
+        resident_mlp: Option<resident_mlp::Workspace>,
+    ) {
+        let retain_ok = pool_enabled
+            && weights
+                .resident_attention()
+                .and_then(|(context, _)| context.memory_info().ok())
+                .is_some_and(|info| info.free as u64 >= PREFILL_POOL_CHUNK_FREE_FLOOR);
+        if retain_ok {
+            let mut pool = self.prefill_pool.borrow_mut();
+            pool.unified = unified;
+            pool.resident_mlp = resident_mlp.and_then(resident_mlp::Workspace::into_pooled);
+            pool.idle_checked = false;
+        }
     }
 
     /// Releases any retained CUDA prefill workspaces unconditionally.
