@@ -704,6 +704,7 @@ impl DecisionDevice {
 
     /// The hidden rows of `tokens` after the last block, one per token: the trunk on the
     /// device over the token embedding that `projector` gathers on the host.
+    #[cfg(test)]
     pub(crate) fn rows(
         &self,
         projector: &mut impl Projector<Weight = GgufMatrix>,
