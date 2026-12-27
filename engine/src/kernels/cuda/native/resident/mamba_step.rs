@@ -583,10 +583,15 @@ pub(in crate::kernels::cuda) fn mamba_conv1d_prefill_launch(
     checked(code, stage)
 }
 
-pub(in crate::kernels::cuda) fn mamba_ssm_prefill_launch(
-    stream: &RawStream,
-    call: &MambaSsmPrefillRaw<'_>,
-) -> Result<(), DeviceFailure> {
+struct SsmPrefillExtents {
+    state_bytes: usize,
+    conv_bytes: usize,
+    proj_bytes: usize,
+    out_bytes: usize,
+    head_bytes: usize,
+}
+
+fn check_ssm_prefill_scalars(call: &MambaSsmPrefillRaw<'_>) -> Result<(), DeviceFailure> {
     if call.n_rows == 0
         || call.num_heads == 0
         || call.head_dim == 0
@@ -598,6 +603,10 @@ pub(in crate::kernels::cuda) fn mamba_ssm_prefill_launch(
     {
         return Err(invalid_argument());
     }
+    Ok(())
+}
+
+fn check_ssm_prefill_layout(call: &MambaSsmPrefillRaw<'_>) -> Result<usize, DeviceFailure> {
     let inner_size = call
         .num_heads
         .checked_mul(call.head_dim)
@@ -619,72 +628,114 @@ pub(in crate::kernels::cuda) fn mamba_ssm_prefill_launch(
     {
         return Err(invalid_argument());
     }
-    let state_bytes = inner_size
-        .checked_mul(call.state_size)
-        .and_then(|n| n.checked_mul(WORD_ALIGN))
-        .ok_or_else(invalid_argument)?;
-    let conv_bytes = call
-        .n_rows
-        .checked_mul(call.conv_dim)
-        .and_then(|n| n.checked_mul(WORD_ALIGN))
-        .ok_or_else(invalid_argument)?;
-    let proj_bytes = call
-        .n_rows
-        .checked_mul(call.proj_dim)
-        .and_then(|n| n.checked_mul(WORD_ALIGN))
-        .ok_or_else(invalid_argument)?;
-    let out_bytes = call
-        .n_rows
-        .checked_mul(inner_size)
-        .and_then(|n| n.checked_mul(WORD_ALIGN))
-        .ok_or_else(invalid_argument)?;
-    let head_bytes = call
-        .num_heads
-        .checked_mul(WORD_ALIGN)
-        .ok_or_else(invalid_argument)?;
-    if !call.ssm_state.address().addr().is_multiple_of(16)
-        || !call.conv_out.address().addr().is_multiple_of(16)
-    {
+    Ok(inner_size)
+}
+
+impl SsmPrefillExtents {
+    fn from_call(call: &MambaSsmPrefillRaw<'_>) -> Result<Self, DeviceFailure> {
+        check_ssm_prefill_scalars(call)?;
+        let inner_size = check_ssm_prefill_layout(call)?;
+        let state_bytes = inner_size
+            .checked_mul(call.state_size)
+            .and_then(|n| n.checked_mul(WORD_ALIGN))
+            .ok_or_else(invalid_argument)?;
+        let conv_bytes = call
+            .n_rows
+            .checked_mul(call.conv_dim)
+            .and_then(|n| n.checked_mul(WORD_ALIGN))
+            .ok_or_else(invalid_argument)?;
+        let proj_bytes = call
+            .n_rows
+            .checked_mul(call.proj_dim)
+            .and_then(|n| n.checked_mul(WORD_ALIGN))
+            .ok_or_else(invalid_argument)?;
+        let out_bytes = call
+            .n_rows
+            .checked_mul(inner_size)
+            .and_then(|n| n.checked_mul(WORD_ALIGN))
+            .ok_or_else(invalid_argument)?;
+        let head_bytes = call
+            .num_heads
+            .checked_mul(WORD_ALIGN)
+            .ok_or_else(invalid_argument)?;
+        Ok(Self {
+            state_bytes,
+            conv_bytes,
+            proj_bytes,
+            out_bytes,
+            head_bytes,
+        })
+    }
+}
+
+struct SsmPrefillSpans<'a> {
+    st: Span<'a>,
+    co: Span<'a>,
+    pr: Span<'a>,
+    db: Span<'a>,
+    al: Span<'a>,
+    dv: Span<'a>,
+    out: Span<'a>,
+    nf: Span<'a>,
+}
+
+fn check_ssm_prefill_disjoint(s: &SsmPrefillSpans<'_>) -> Result<(), DeviceFailure> {
+    let ok = span_apart_from(&s.st, &[&s.out, &s.co, &s.pr, &s.db, &s.al, &s.dv])
+        && span_apart_from(&s.out, &[&s.co, &s.pr])
+        && span_apart_from(&s.nf, &[&s.st, &s.out]);
+    if !ok {
         return Err(invalid_argument());
     }
-    let st = check_range(&call.ssm_state, state_bytes).ok_or_else(invalid_argument)?;
-    let co = check_range(&call.conv_out, conv_bytes).ok_or_else(invalid_argument)?;
-    let pr = check_range(&call.proj, proj_bytes).ok_or_else(invalid_argument)?;
-    let db = check_range(&call.dt_bias, head_bytes).ok_or_else(invalid_argument)?;
-    let al = check_range(&call.a_log, head_bytes).ok_or_else(invalid_argument)?;
-    let dv = check_range(&call.d, head_bytes).ok_or_else(invalid_argument)?;
-    let out = check_range(&call.out, out_bytes).ok_or_else(invalid_argument)?;
-    let nf = check_range(&call.nonfinite, WORD_ALIGN).ok_or_else(invalid_argument)?;
-    let apart = st.apart(&out)
-        && st.apart(&co)
-        && st.apart(&pr)
-        && st.apart(&db)
-        && st.apart(&al)
-        && st.apart(&dv)
-        && out.apart(&co)
-        && out.apart(&pr)
-        && nf.apart(&st)
-        && nf.apart(&out);
-    if !apart {
-        return Err(invalid_argument());
+    Ok(())
+}
+
+impl<'a> SsmPrefillSpans<'a> {
+    fn validate(
+        call: &MambaSsmPrefillRaw<'a>,
+        ext: &SsmPrefillExtents,
+    ) -> Result<(), DeviceFailure> {
+        if !call.ssm_state.address().addr().is_multiple_of(16)
+            || !call.conv_out.address().addr().is_multiple_of(16)
+        {
+            return Err(invalid_argument());
+        }
+        let spans = Self {
+            st: check_range(&call.ssm_state, ext.state_bytes).ok_or_else(invalid_argument)?,
+            co: check_range(&call.conv_out, ext.conv_bytes).ok_or_else(invalid_argument)?,
+            pr: check_range(&call.proj, ext.proj_bytes).ok_or_else(invalid_argument)?,
+            db: check_range(&call.dt_bias, ext.head_bytes).ok_or_else(invalid_argument)?,
+            al: check_range(&call.a_log, ext.head_bytes).ok_or_else(invalid_argument)?,
+            dv: check_range(&call.d, ext.head_bytes).ok_or_else(invalid_argument)?,
+            out: check_range(&call.out, ext.out_bytes).ok_or_else(invalid_argument)?,
+            nf: check_range(&call.nonfinite, WORD_ALIGN).ok_or_else(invalid_argument)?,
+        };
+        check_ssm_prefill_disjoint(&spans)
     }
+}
+
+pub(in crate::kernels::cuda) fn mamba_ssm_prefill_launch(
+    stream: &RawStream,
+    call: &MambaSsmPrefillRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let ext = SsmPrefillExtents::from_call(call)?;
+    SsmPrefillSpans::validate(call, &ext)?;
     let mut stage = STAGE_NONE;
     let code = unsafe {
         mamba_ssm_prefill_raw(
             call.ssm_state.address().cast(),
-            state_bytes,
+            ext.state_bytes,
             call.conv_out.address().cast(),
-            conv_bytes,
+            ext.conv_bytes,
             call.proj.address().cast(),
-            proj_bytes,
+            ext.proj_bytes,
             call.dt_bias.address().cast(),
-            head_bytes,
+            ext.head_bytes,
             call.a_log.address().cast(),
-            head_bytes,
+            ext.head_bytes,
             call.d.address().cast(),
-            head_bytes,
+            ext.head_bytes,
             call.out.address().cast(),
-            out_bytes,
+            ext.out_bytes,
             call.nonfinite.address().cast(),
             call.n_rows,
             call.num_heads,
