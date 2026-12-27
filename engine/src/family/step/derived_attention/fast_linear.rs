@@ -178,7 +178,7 @@ impl<'a> RawDerivedPage<'a> {
         let n = query.vector.len();
         let mut w_k = vec![0.0f64; k_layout.active];
         let mut q_bias = dot(query.vector, &self.k_aux[n..2 * n]);
-        for c in 0..k_layout.active {
+        for (c, w_k_slot) in w_k.iter_mut().enumerate() {
             let mut w = 0.0f64;
             for i in 0..n {
                 w += f64::from(self.k_inv8[i * n + c]) * f64::from(query.vector[i]);
@@ -187,7 +187,7 @@ impl<'a> RawDerivedPage<'a> {
             if !wc.is_finite() {
                 return Err(bad("non-finite key code-domain projection"));
             }
-            w_k[c] = wc;
+            *w_k_slot = wc;
             q_bias += k_layout.center_offsets[c] * wc;
         }
         if !q_bias.is_finite() {
