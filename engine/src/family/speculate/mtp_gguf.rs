@@ -65,10 +65,7 @@ impl GgufMtpConfig {
     /// Inspects a GGUF checkpoint header for an embedded `nextn` MTP block.
     pub(crate) fn from_weights(weights: &GgufWeights) -> Result<Self, EngError> {
         let h = weights.header();
-        let arch = match h.meta("general.architecture") {
-            Some(MetaValue::String(s)) if !s.is_empty() => s.clone(),
-            _ => return Err(bad("missing general.architecture")),
-        };
+        let arch = crate::family::gguf_model::read_architecture(h, bad)?.to_owned();
         let u32_of = |key: &str| -> Result<usize, EngError> {
             let full = format!("{arch}.{key}");
             h.meta_u32(&full)

@@ -62,12 +62,7 @@ impl DsparkConfig {
 
     fn read(weights: &GgufWeights) -> Result<Self, EngError> {
         let meta = Metadata(weights);
-        if !matches!(
-            weights.header().meta("general.architecture"),
-            Some(MetaValue::String(arch)) if arch == "dflash"
-        ) {
-            return Err(checkpoint("expected general.architecture=dflash"));
-        }
+        crate::family::gguf_model::expect_architecture(weights.header(), "dflash", checkpoint)?;
 
         for key in [
             "dflash.sample_from_anchor",

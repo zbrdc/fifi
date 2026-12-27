@@ -241,11 +241,9 @@ fn detect_dflash_kind(path: &Path) -> Result<DflashKind, EngError> {
     )?;
     w.require_single_file("DFlash")?;
     let h = w.header();
-    if !matches!(h.meta("general.architecture"), Some(MetaValue::String(a)) if a == "dflash") {
-        return Err(EngError::BadRequest(
-            "DFlash sidecar: general.architecture must be \"dflash\"".into(),
-        ));
-    }
+    crate::family::gguf_model::expect_architecture(h, "dflash", |msg| {
+        EngError::BadRequest(format!("DFlash sidecar: {msg}"))
+    })?;
     let is_dflash2 = h.meta_u32("dflash.selector_top_k").is_some_and(|k| k > 0)
         || matches!(
             h.meta("dflash.selector_softcap_after_correction"),

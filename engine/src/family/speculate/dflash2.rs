@@ -260,8 +260,8 @@ fn read_target_visits(weights: &GgufWeights) -> Result<Vec<usize>, EngError> {
 
 fn parse_and_validate(weights: &GgufWeights) -> Result<Dflash2Config, EngError> {
     let h = weights.header();
-    let is_dflash_arch =
-        matches!(h.meta("general.architecture"), Some(MetaValue::String(a)) if a == "dflash");
+    let is_dflash_arch = crate::family::gguf_model::read_architecture(h, EngError::Checkpoint)
+        .is_ok_and(|a| a == "dflash");
     let has_selector_top_k = h.meta_u32("dflash.selector_top_k").is_some_and(|k| k > 0);
     let has_softcap_flag = matches!(
         h.meta("dflash.selector_softcap_after_correction"),
