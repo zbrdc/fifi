@@ -6901,6 +6901,7 @@ impl ResourceLedger {
             occ.resident_bytes
         };
         let dev_staging = occ.staging_bytes.saturating_add(input.device_staging_bytes);
+        let dev_staging_reclaimable = input.device_staging_reclaimable_bytes.min(dev_staging);
         let host_staging = input
             .host_pinned_staging_bytes
             .saturating_add(input.host_pageable_staging_bytes);
@@ -6961,6 +6962,7 @@ impl ResourceLedger {
                     occupied_bytes: total_staging,
                     live_bytes: total_staging,
                     peak_live_bytes: total_staging,
+                    reclaimable_bytes: dev_staging_reclaimable,
                     pinned_bytes: input.host_pinned_staging_bytes,
                     ..ResourceMetrics::default()
                 },
@@ -6992,6 +6994,7 @@ impl ResourceLedger {
                     occupied_bytes: dev_staging,
                     live_bytes: dev_staging,
                     peak_live_bytes: dev_staging,
+                    reclaimable_bytes: dev_staging_reclaimable,
                     ..ResourceMetrics::default()
                 },
             );
@@ -7109,6 +7112,7 @@ pub(crate) struct ExpertResidencyLedgerInput {
     pub(crate) logical_expert_bytes: u64,
     pub(crate) occupancy: crate::expert_tier::LayerOccupancySnapshot,
     pub(crate) device_staging_bytes: u64,
+    pub(crate) device_staging_reclaimable_bytes: u64,
     pub(crate) host_pinned_expert_bytes: u64,
     pub(crate) host_pinned_staging_bytes: u64,
     pub(crate) host_pageable_staging_bytes: u64,
@@ -7151,6 +7155,7 @@ impl ResourceLedger {
                 logical_expert_bytes,
                 occupancy,
                 device_staging_bytes,
+                device_staging_reclaimable_bytes: 0,
                 host_pinned_expert_bytes,
                 host_pinned_staging_bytes,
                 host_pageable_staging_bytes: 0,
@@ -7282,6 +7287,7 @@ impl ResourceLedger {
             logical_expert_bytes: logical,
             occupancy: occ,
             device_staging_bytes: 0,
+            device_staging_reclaimable_bytes: 0,
             host_pinned_expert_bytes,
             host_pinned_staging_bytes,
             host_pageable_staging_bytes: 0,
@@ -7313,6 +7319,7 @@ pub(crate) struct ExpertLedgerBinding {
     logical_expert_bytes: u64,
     host_pinned_expert_bytes: u64,
     host_pinned_staging_bytes: u64,
+    device_staging_reclaimable: bool,
     /// Authoritative pageable host staging commitment for this binding. `sync_input` updates it
     /// monotonically (`fetch_max`) so stale caller snapshots passing `0` (such as
     /// `input_for_bank_tier`) never erase a previously committed pageable staging allocation.
@@ -7359,6 +7366,30 @@ impl ExpertLedgerBinding {
         occupancy: crate::expert_tier::LayerOccupancySnapshot,
         adopt_preallocated: bool,
     ) {
+        self.bind_with_host_pinned_inner(
+            ledger,
+            logical_expert_bytes,
+            device_staging_bytes,
+            host_pinned_expert_bytes,
+            host_pinned_staging_bytes,
+            occupancy,
+            adopt_preallocated,
+            false,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_with_host_pinned_inner(
+        &mut self,
+        ledger: &Arc<ResourceLedger>,
+        logical_expert_bytes: u64,
+        device_staging_bytes: u64,
+        host_pinned_expert_bytes: u64,
+        host_pinned_staging_bytes: u64,
+        occupancy: crate::expert_tier::LayerOccupancySnapshot,
+        adopt_preallocated: bool,
+        device_staging_reclaimable: bool,
+    ) {
         let same_ledger = self
             .ledger
             .as_ref()
@@ -7378,6 +7409,7 @@ impl ExpertLedgerBinding {
         self.logical_expert_bytes = logical_expert_bytes.max(occupancy.resident_bytes);
         self.host_pinned_expert_bytes = host_pinned_expert_bytes;
         self.host_pinned_staging_bytes = host_pinned_staging_bytes;
+        self.device_staging_reclaimable = device_staging_reclaimable;
         self.sync_with_host_pinned(
             occupancy,
             device_staging_bytes,
@@ -7404,6 +7436,7 @@ impl ExpertLedgerBinding {
                 Some(ledger.register_owner(ResourceOwnerKind::ExpertPool, "expert_ledger_binding"));
             self.host_pageable_staging_bytes
                 .store(input.host_pageable_staging_bytes, Ordering::Release);
+            self.device_staging_reclaimable = false;
         } else {
             if self.owner.is_none() {
                 self.owner = Some(
@@ -7461,6 +7494,7 @@ impl ExpertLedgerBinding {
             logical_expert_bytes: logical.max(occupancy.resident_bytes),
             occupancy,
             device_staging_bytes: device_staging,
+            device_staging_reclaimable_bytes: 0,
             host_pinned_expert_bytes: host_pinned_expert,
             host_pinned_staging_bytes: host_pinned_staging,
             host_pageable_staging_bytes: 0,
@@ -7524,6 +7558,11 @@ impl ExpertLedgerBinding {
                     logical_expert_bytes: self.logical_expert_bytes.max(occupancy.resident_bytes),
                     occupancy,
                     device_staging_bytes,
+                    device_staging_reclaimable_bytes: if self.device_staging_reclaimable {
+                        device_staging_bytes
+                    } else {
+                        0
+                    },
                     host_pinned_expert_bytes,
                     host_pinned_staging_bytes,
                     host_pageable_staging_bytes: self
@@ -7544,19 +7583,59 @@ impl ExpertLedgerBinding {
         host_pinned_staging_bytes: u64,
         adopt_preallocated: bool,
     ) {
+        self.bind_tables_inner(
+            ledger,
+            tables,
+            device_staging_bytes,
+            host_pinned_staging_bytes,
+            adopt_preallocated,
+            false,
+        );
+    }
+
+    /// Binds `LayerBlockTable` owners whose device staging bytes represent a reclaimable cache.
+    pub(crate) fn bind_tables_reclaimable<'a>(
+        &mut self,
+        ledger: &Arc<ResourceLedger>,
+        tables: impl IntoIterator<Item = &'a crate::expert_tier::LayerBlockTable>,
+        device_staging_bytes: u64,
+        host_pinned_staging_bytes: u64,
+        adopt_preallocated: bool,
+    ) {
+        self.bind_tables_inner(
+            ledger,
+            tables,
+            device_staging_bytes,
+            host_pinned_staging_bytes,
+            adopt_preallocated,
+            true,
+        );
+    }
+
+    fn bind_tables_inner<'a>(
+        &mut self,
+        ledger: &Arc<ResourceLedger>,
+        tables: impl IntoIterator<Item = &'a crate::expert_tier::LayerBlockTable>,
+        device_staging_bytes: u64,
+        host_pinned_staging_bytes: u64,
+        adopt_preallocated: bool,
+        device_staging_reclaimable: bool,
+    ) {
         let mut logical = 0u64;
         let mut occ = crate::expert_tier::LayerOccupancySnapshot::default();
         for t in tables {
             logical = logical.saturating_add(t.total_logical_bytes());
             occ = occ.saturating_add(t.occupancy_snapshot());
         }
-        self.bind(
+        self.bind_with_host_pinned_inner(
             ledger,
             logical,
             device_staging_bytes,
+            0,
             host_pinned_staging_bytes,
             occ,
             adopt_preallocated,
+            device_staging_reclaimable,
         );
     }
 
@@ -8681,6 +8760,7 @@ mod tests {
                 logical_expert_bytes: 2 * GIB,
                 occupancy: occ,
                 device_staging_bytes: 0,
+                device_staging_reclaimable_bytes: 0,
                 host_pinned_expert_bytes: 256 * MIB,
                 host_pinned_staging_bytes: 16 * MIB,
                 host_pageable_staging_bytes: 0,
@@ -8819,6 +8899,7 @@ mod tests {
                 logical_expert_bytes: 2 * GIB,
                 occupancy: occ,
                 device_staging_bytes: 0,
+                device_staging_reclaimable_bytes: 0,
                 host_pinned_expert_bytes: 256 * MIB,
                 host_pinned_staging_bytes: 16 * MIB,
                 host_pageable_staging_bytes: 0,
@@ -8897,6 +8978,7 @@ mod tests {
             logical_expert_bytes: 2 * GIB,
             occupancy: occ,
             device_staging_bytes: 0,
+            device_staging_reclaimable_bytes: 0,
             host_pinned_expert_bytes: 256 * MIB,
             host_pinned_staging_bytes: 16 * MIB,
             host_pageable_staging_bytes: 8 * MIB,
@@ -10769,6 +10851,7 @@ mod tests {
             logical_expert_bytes: 16 * GIB,
             occupancy: occ,
             device_staging_bytes: 64 << 20,
+            device_staging_reclaimable_bytes: 0,
             host_pinned_expert_bytes: 4 * GIB,
             host_pinned_staging_bytes: 128 << 20,
             host_pageable_staging_bytes: 0,
@@ -10833,6 +10916,7 @@ mod tests {
             logical_expert_bytes: 12 * GIB,
             occupancy: occ,
             device_staging_bytes: 0,
+            device_staging_reclaimable_bytes: 0,
             host_pinned_expert_bytes: 2 * GIB,
             host_pinned_staging_bytes: 64 << 20,
             host_pageable_staging_bytes: 0,
@@ -10927,6 +11011,7 @@ mod tests {
                 logical_expert_bytes: 20 * GIB,
                 occupancy: occ,
                 device_staging_bytes: 0,
+                device_staging_reclaimable_bytes: 0,
                 host_pinned_expert_bytes: 2 * GIB,
                 host_pinned_staging_bytes: 64 * MIB,
                 host_pageable_staging_bytes: 192 * MIB,
@@ -12742,6 +12827,7 @@ mod tests {
                 ..Default::default()
             },
             device_staging_bytes: 0,
+            device_staging_reclaimable_bytes: 0,
             host_pinned_expert_bytes: 0,
             host_pinned_staging_bytes: 64 * MIB,
             host_pageable_staging_bytes: pageable,
@@ -12863,6 +12949,7 @@ mod tests {
                 ..Default::default()
             },
             device_staging_bytes: 0,
+            device_staging_reclaimable_bytes: 0,
             host_pinned_expert_bytes: 0,
             host_pinned_staging_bytes: 64 * MIB,
             host_pageable_staging_bytes: pageable,
@@ -13116,6 +13203,7 @@ mod tests {
                 logical_expert_bytes: GIB,
                 occupancy: occ,
                 device_staging_bytes: 64 * MIB,
+                device_staging_reclaimable_bytes: 0,
                 host_pinned_expert_bytes: 32 * MIB,
                 host_pinned_staging_bytes: 16 * MIB,
                 host_pageable_staging_bytes: 8 * MIB,
@@ -13348,6 +13436,144 @@ mod tests {
                 .category(udev, ResourceCategory::StagingBuffers)
                 .pinned_bytes,
             16 * MIB
+        );
+    }
+
+    #[test]
+    fn expert_ledger_binding_reclaimable_device_staging_flows_into_headroom() {
+        let occ = crate::expert_tier::LayerOccupancySnapshot {
+            resident_bytes: 512 * MIB,
+            ..Default::default()
+        };
+
+        // 1. Discrete reclaimable device staging flows into StagingBuffers and pressure_headroom.
+        let discrete = Arc::new(ResourceLedger::discrete(4 * GIB, 8 * GIB));
+        let dev = PhysicalMemoryDomain::DiscreteDevice;
+        let host = PhysicalMemoryDomain::HostRam;
+        let mut binding = ExpertLedgerBinding::default();
+        binding.bind_tables_reclaimable(
+            &discrete,
+            std::iter::empty::<&crate::expert_tier::LayerBlockTable>(),
+            64 * MIB,
+            16 * MIB,
+            false,
+        );
+        binding.sync_device_staging(occ, 64 * MIB, false);
+        assert_eq!(
+            discrete
+                .snapshot()
+                .category(dev, ResourceCategory::StagingBuffers)
+                .reclaimable_bytes,
+            64 * MIB
+        );
+        assert_eq!(
+            discrete
+                .snapshot()
+                .category(host, ResourceCategory::StagingBuffers)
+                .reclaimable_bytes,
+            0
+        );
+        assert_eq!(
+            discrete
+                .pressure_headroom(None, 0, 1)
+                .device
+                .reclaimable_bytes,
+            64 * MIB
+        );
+        binding.sync_device_staging(occ, 96 * MIB, false);
+        assert_eq!(
+            discrete
+                .pressure_headroom(None, 0, 1)
+                .device
+                .reclaimable_bytes,
+            96 * MIB
+        );
+        binding.sync_device_staging(occ, 0, false);
+        assert_eq!(
+            discrete
+                .snapshot()
+                .category(dev, ResourceCategory::StagingBuffers)
+                .reclaimable_bytes,
+            0
+        );
+        assert_eq!(
+            discrete
+                .pressure_headroom(None, 0, 1)
+                .device
+                .reclaimable_bytes,
+            0
+        );
+
+        // 2. Unified topology keeps host_pinned_staging_bytes non-reclaimable.
+        let unified = Arc::new(ResourceLedger::unified(8 * GIB, None));
+        let udev = PhysicalMemoryDomain::UnifiedMemory;
+        let mut ubinding = ExpertLedgerBinding::default();
+        ubinding.bind_tables_reclaimable(
+            &unified,
+            std::iter::empty::<&crate::expert_tier::LayerBlockTable>(),
+            80 * MIB,
+            16 * MIB,
+            false,
+        );
+        ubinding.sync_device_staging(occ, 80 * MIB, false);
+        let us = unified.snapshot();
+        let ustage = us.category(udev, ResourceCategory::StagingBuffers);
+        assert_eq!(ustage.occupied_bytes, 96 * MIB);
+        assert_eq!(ustage.pinned_bytes, 16 * MIB);
+        assert_eq!(ustage.reclaimable_bytes, 80 * MIB);
+        assert_eq!(
+            unified
+                .pressure_headroom(None, 0, 1)
+                .device
+                .reclaimable_bytes,
+            80 * MIB
+        );
+
+        // 3. Oversized device_staging_reclaimable_bytes clamps to dev_staging.
+        let clamp = ResourceLedger::discrete(4 * GIB, 8 * GIB);
+        clamp.record_expert_residency(ExpertResidencyLedgerInput {
+            logical_expert_bytes: GIB,
+            occupancy: occ,
+            device_staging_bytes: 32 * MIB,
+            device_staging_reclaimable_bytes: 128 * MIB,
+            host_pinned_expert_bytes: 0,
+            host_pinned_staging_bytes: 0,
+            host_pageable_staging_bytes: 0,
+            transient_migration_bytes: 0,
+            adopt_preallocated: false,
+        });
+        assert_eq!(
+            clamp
+                .snapshot()
+                .category(dev, ResourceCategory::StagingBuffers)
+                .reclaimable_bytes,
+            32 * MIB
+        );
+
+        // 4. Default bind_tables keeps StagingBuffers non-reclaimable.
+        let non_reclaim = Arc::new(ResourceLedger::discrete(4 * GIB, 8 * GIB));
+        let mut nbinding = ExpertLedgerBinding::default();
+        nbinding.bind_tables(
+            &non_reclaim,
+            std::iter::empty::<&crate::expert_tier::LayerBlockTable>(),
+            64 * MIB,
+            16 * MIB,
+            false,
+        );
+        nbinding.sync_device_staging(occ, 64 * MIB, false);
+        assert_eq!(
+            non_reclaim
+                .snapshot()
+                .category(dev, ResourceCategory::StagingBuffers)
+                .reclaimable_bytes,
+            0
+        );
+        assert_eq!(
+            non_reclaim
+                .pressure_headroom(None, 0, 1)
+                .device
+                .reclaimable_bytes,
+            0
         );
     }
 }

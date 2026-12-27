@@ -2067,6 +2067,7 @@ fn record_whole_stack_experts<D: DeviceStep>(
                 ..Default::default()
             },
             device_staging_bytes: 0,
+            device_staging_reclaimable_bytes: 0,
             host_pinned_expert_bytes: residency.host_mapped_bytes,
             host_pinned_staging_bytes: 0,
             host_pageable_staging_bytes: 0,

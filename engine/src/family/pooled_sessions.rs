@@ -8124,6 +8124,7 @@ mod tests {
                 ..crate::expert_tier::LayerOccupancySnapshot::default()
             },
             device_staging_bytes: 0,
+            device_staging_reclaimable_bytes: 0,
             host_pinned_expert_bytes: 50,
             host_pinned_staging_bytes: 4,
             host_pageable_staging_bytes: 0,

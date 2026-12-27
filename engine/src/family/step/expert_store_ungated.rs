@@ -800,6 +800,7 @@ impl UngatedExpertStore {
                 logical_expert_bytes,
                 occupancy,
                 device_staging_bytes: 0,
+                device_staging_reclaimable_bytes: 0,
                 host_pinned_expert_bytes: self.host_pinned_expert_bytes,
                 host_pinned_staging_bytes: self.pinned_host_bytes(),
                 host_pageable_staging_bytes: 0,

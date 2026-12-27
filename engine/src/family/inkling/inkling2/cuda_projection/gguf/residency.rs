@@ -206,7 +206,7 @@ impl ResidentExperts {
         host_pinned_staging: u64,
         adopt: bool,
     ) {
-        self.ledger.bind_tables(
+        self.ledger.bind_tables_reclaimable(
             ledger,
             self.layer_tables.values(),
             self.cache_bytes,
@@ -1288,27 +1288,19 @@ mod compaction_tests {
             2 * block_bytes + 4096
         );
         resident.sync_ledger();
-        assert_eq!(
-            ledger
-                .snapshot()
-                .category(
-                    crate::family::mem::PhysicalMemoryDomain::DiscreteDevice,
-                    crate::family::mem::ResourceCategory::StagingBuffers
-                )
-                .occupied_bytes,
-            4096
+        let staged = ledger.snapshot().category(
+            crate::family::mem::PhysicalMemoryDomain::DiscreteDevice,
+            crate::family::mem::ResourceCategory::StagingBuffers,
         );
+        assert_eq!(staged.occupied_bytes, 4096);
+        assert_eq!(staged.reclaimable_bytes, 4096);
         resident.set_cache_bytes(0);
-        assert_eq!(
-            ledger
-                .snapshot()
-                .category(
-                    crate::family::mem::PhysicalMemoryDomain::DiscreteDevice,
-                    crate::family::mem::ResourceCategory::StagingBuffers
-                )
-                .peak_live_bytes,
-            4096
+        let cleared = ledger.snapshot().category(
+            crate::family::mem::PhysicalMemoryDomain::DiscreteDevice,
+            crate::family::mem::ResourceCategory::StagingBuffers,
         );
+        assert_eq!(cleared.peak_live_bytes, 4096);
+        assert_eq!(cleared.reclaimable_bytes, 0);
         assert_eq!(
             ledger
                 .snapshot()
