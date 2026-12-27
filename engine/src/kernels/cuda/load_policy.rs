@@ -264,12 +264,28 @@ pub(crate) fn decide(
     Ok((policy, vec![line]))
 }
 
-/// True for the one failure the loader retries: `native_error`'s non-terminal
-/// device out-of-memory at the allocate stage. Host chunk failures, "does not
-/// fit", admission and every `Backend` error do not match.
+/// Returns `true` for a non-terminal device out-of-memory failure from the
+/// allocate stage. Accepts the optional trailing byte-count suffix added by
+/// `named_allocation`. Rejects host chunk failures, size refusals, admission
+/// errors, and `Backend` errors.
 pub(crate) fn is_device_out_of_memory(error: &EngError) -> bool {
-    matches!(error, EngError::MemoryPlan(text)
-        if text.starts_with("cuda allocate: ") && text.ends_with("(status 2)"))
+    let EngError::MemoryPlan(text) = error else {
+        return false;
+    };
+    let Some(rest) = text.strip_prefix("cuda allocate: ") else {
+        return false;
+    };
+    let head = match rest.rsplit_once("; ") {
+        Some((head, tail))
+            if tail.strip_suffix(" bytes requested").is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            }) =>
+        {
+            head
+        }
+        _ => rest,
+    };
+    head.ends_with("(status 2)")
 }
 
 /// Drops every cached page of `file` (`posix_fadvise` with length 0 reaches
@@ -382,7 +398,54 @@ pub(crate) mod tests {
             (out_of_memory(), true),
             (
                 EngError::MemoryPlan(
+                    "cuda allocate: out of memory (status 2); 26366754816 bytes requested".into(),
+                ),
+                true,
+            ),
+            (
+                EngError::MemoryPlan(
+                    "cuda allocate: out of memory (status 2); 0 bytes requested".into(),
+                ),
+                true,
+            ),
+            (
+                EngError::MemoryPlan(
+                    "cuda allocate: other (status 1); 26366754816 bytes requested".into(),
+                ),
+                false,
+            ),
+            (
+                EngError::MemoryPlan(
+                    "cuda allocate: out of memory (status 2); abc bytes requested".into(),
+                ),
+                false,
+            ),
+            (
+                EngError::MemoryPlan(
+                    "cuda allocate: out of memory (status 2);  bytes requested".into(),
+                ),
+                false,
+            ),
+            (
+                EngError::MemoryPlan(
+                    "cuda allocate: out of memory (status 2); 123 bytes requested extra".into(),
+                ),
+                false,
+            ),
+            (
+                EngError::MemoryPlan("cuda allocate: out of memory (status 2); 123".into()),
+                false,
+            ),
+            (
+                EngError::MemoryPlan(
                     "cuda allocate: host source chunk of tensor w: memory allocation of 8 bytes failed"
+                        .into(),
+                ),
+                false,
+            ),
+            (
+                EngError::MemoryPlan(
+                    "cuda allocate: host source chunk of tensor w: memory allocation of 8 bytes failed; 8 bytes requested"
                         .into(),
                 ),
                 false,
