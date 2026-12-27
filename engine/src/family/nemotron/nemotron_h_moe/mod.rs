@@ -73,6 +73,45 @@ pub(crate) struct NemotronHMoeSpec {
     pub(crate) blocks: Vec<BlockKind>,
 }
 
+fn classify_blocks(
+    ff_lengths: &[u32],
+    kv_counts: &[u32],
+    moe_intermediate_size: usize,
+) -> Result<(usize, Vec<BlockKind>), EngError> {
+    let mut kv_heads = 0usize;
+    let mut blocks = Vec::with_capacity(ff_lengths.len());
+    for (i, (&ff, &kv)) in ff_lengths.iter().zip(kv_counts).enumerate() {
+        if ff > 0 && kv > 0 {
+            return Err(spec_err(format!(
+                "block {i} has both feed_forward_length={ff} and head_count_kv={kv}"
+            )));
+        }
+        if ff > 0 {
+            if ff as usize != moe_intermediate_size {
+                return Err(spec_err(format!(
+                    "block {i} feed_forward_length={ff} != expert_feed_forward_length={moe_intermediate_size}"
+                )));
+            }
+            blocks.push(BlockKind::Moe);
+            continue;
+        }
+        if kv > 0 {
+            let kv = kv as usize;
+            if kv_heads == 0 {
+                kv_heads = kv;
+            } else if kv != kv_heads {
+                return Err(spec_err(format!(
+                    "block {i} head_count_kv={kv} differs from earlier attention blocks ({kv_heads})"
+                )));
+            }
+            blocks.push(BlockKind::Attention);
+            continue;
+        }
+        blocks.push(BlockKind::Mamba);
+    }
+    Ok((kv_heads, blocks))
+}
+
 impl NemotronHMoeSpec {
     /// Parses and validates a [`NemotronHMoeSpec`] from a GGUF header and its backing file path
     /// (needed to read the per-layer `ArrayMeta` slices `feed_forward_length` and `head_count_kv`).
@@ -161,34 +200,7 @@ impl NemotronHMoeSpec {
             )));
         }
 
-        let mut kv_heads = 0usize;
-        let mut blocks = Vec::with_capacity(block_count);
-        for (i, (&ff, &kv)) in ff_lengths.iter().zip(&kv_counts).enumerate() {
-            if ff > 0 && kv > 0 {
-                return Err(spec_err(format!(
-                    "block {i} has both feed_forward_length={ff} and head_count_kv={kv}"
-                )));
-            } else if ff > 0 {
-                if ff as usize != moe_intermediate_size {
-                    return Err(spec_err(format!(
-                        "block {i} feed_forward_length={ff} != expert_feed_forward_length={moe_intermediate_size}"
-                    )));
-                }
-                blocks.push(BlockKind::Moe);
-            } else if kv > 0 {
-                let kv = kv as usize;
-                if kv_heads == 0 {
-                    kv_heads = kv;
-                } else if kv != kv_heads {
-                    return Err(spec_err(format!(
-                        "block {i} head_count_kv={kv} differs from earlier attention blocks ({kv_heads})"
-                    )));
-                }
-                blocks.push(BlockKind::Attention);
-            } else {
-                blocks.push(BlockKind::Mamba);
-            }
-        }
+        let (kv_heads, blocks) = classify_blocks(&ff_lengths, &kv_counts, moe_intermediate_size)?;
 
         let spec = Self {
             block_count,
@@ -233,6 +245,12 @@ impl NemotronHMoeSpec {
         if !self.rms_eps.is_finite() || self.rms_eps <= 0.0 {
             return Err(spec_err("rms_eps must be positive and finite"));
         }
+        self.validate_ssm()?;
+        self.validate_attention()?;
+        self.validate_moe()
+    }
+
+    fn validate_ssm(&self) -> Result<(), EngError> {
         if self.ssm_num_heads == 0
             || self.ssm_inner_size == 0
             || self.ssm_state_size == 0
@@ -245,6 +263,10 @@ impl NemotronHMoeSpec {
                 "invalid Mamba-2 SSM geometry (heads, inner_size, state_size, group_count, conv_kernel)",
             ));
         }
+        Ok(())
+    }
+
+    fn validate_attention(&self) -> Result<(), EngError> {
         if self.attention_count() > 0
             && (self.attention_heads == 0
                 || self.kv_heads == 0
@@ -255,6 +277,10 @@ impl NemotronHMoeSpec {
                 "invalid attention geometry (head_count must be a multiple of kv_heads)",
             ));
         }
+        Ok(())
+    }
+
+    fn validate_moe(&self) -> Result<(), EngError> {
         if self.moe_count() > 0
             && (self.expert_count == 0
                 || self.expert_used_count == 0
