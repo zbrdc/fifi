@@ -544,6 +544,7 @@ pub(crate) fn execute_prefill_transition<T: ResidencyTransitionTarget>(
             pcie_link_changed,
             eval: eval.as_ref().map(|(_, e, a)| (*e, *a)),
             committed_decision: None,
+            cache_cleared: kv_growth.is_some(),
         },
     )?;
     Ok(PrefillTransitionOutcome {
@@ -558,6 +559,7 @@ struct PrefillEvalContext {
     pcie_link_changed: bool,
     eval: Option<(OperationCostEstimate, MemoryAdmissionOutcome)>,
     committed_decision: Option<PhaseDecision>,
+    cache_cleared: bool,
 }
 
 fn run_prefill_promotion<T: ResidencyTransitionTarget>(
@@ -568,21 +570,25 @@ fn run_prefill_promotion<T: ResidencyTransitionTarget>(
     meta: PrefillEvalContext,
 ) -> Result<Option<PrefillPromotionReceipt>, EngError> {
     let t0 = Instant::now();
-    let headroom = target.device_headroom_bytes()?;
-    target.synchronize_readers("residency_prefill_promote_sync")?;
-    target.snapshot_warmth();
-    let released_workspace_bytes = target.release_transient_workspace();
-    let (cleared_cache_bytes, cleared_cache_slots) = target.clear_disposable_cache();
-
     let plan = rt
         .controller
         .allocation_for(ResidencyMode::PrefillWholeLayer);
     let limit = ExpertGrowthLimit {
-        headroom_bytes: headroom,
+        headroom_bytes: target.device_headroom_bytes()?,
         max_growth_bytes: plan
             .whole_bytes
             .saturating_sub(target.resident_expert_bytes()),
     };
+    if limit.max_growth_bytes == 0 {
+        if meta.cache_cleared {
+            target.refill_disposable_cache()?;
+        }
+        return Ok(None);
+    }
+    target.synchronize_readers("residency_prefill_promote_sync")?;
+    target.snapshot_warmth();
+    let released_workspace_bytes = target.release_transient_workspace();
+    let (cleared_cache_bytes, cleared_cache_slots) = target.clear_disposable_cache();
     let outcome = match target.promote_whole_layers(limit) {
         Ok(o) => o,
         Err((partial_promoted, err)) => {
@@ -842,6 +848,7 @@ pub(crate) fn execute_phase_decision<T: ResidencyTransitionTarget>(
                     pcie_link_changed: false,
                     eval: None,
                     committed_decision: Some(*decision),
+                    cache_cleared: false,
                 },
             ) {
                 Ok(receipt) => Ok(receipt.map_or(0, |r| r.bytes_migrated)),
@@ -1239,6 +1246,61 @@ mod tests {
         assert_eq!(promo.bytes_migrated, limit - before);
         assert_eq!(target.resident_expert_bytes(), limit);
         assert!(target.cache_bytes > target.layer_bytes);
+    }
+
+    #[test]
+    fn prefill_promotion_skips_sync_and_cache_churn_when_plan_is_full() {
+        let mut target = FakeTarget::new();
+        let mut rt = make_runtime(None);
+        let plan_bytes = rt
+            .controller
+            .allocation_for(ResidencyMode::PrefillWholeLayer)
+            .whole_bytes;
+        let full_layers = plan_bytes.div_ceil(target.layer_bytes) as u32;
+        target.whole_layers = (0..full_layers).collect();
+        let turn = WorkloadTurn {
+            fresh_prefill_tokens: 8192,
+            decode_tokens: 0,
+            cold_storage: false,
+        };
+        let free_now = target.free_device_bytes().unwrap();
+        let no_clear = run_prefill_promotion(
+            &mut rt,
+            &mut target,
+            free_now,
+            turn,
+            PrefillEvalContext {
+                fresh_prefill_tokens: 8192,
+                pcie_link: None,
+                pcie_link_changed: false,
+                eval: None,
+                committed_decision: None,
+                cache_cleared: false,
+            },
+        )
+        .unwrap();
+        assert!(no_clear.is_none());
+        assert!(target.sync_calls.is_empty());
+        assert_eq!(target.refill_calls, 0);
+
+        let cleared = run_prefill_promotion(
+            &mut rt,
+            &mut target,
+            free_now,
+            turn,
+            PrefillEvalContext {
+                fresh_prefill_tokens: 8192,
+                pcie_link: None,
+                pcie_link_changed: false,
+                eval: None,
+                committed_decision: None,
+                cache_cleared: true,
+            },
+        )
+        .unwrap();
+        assert!(cleared.is_none());
+        assert!(target.sync_calls.is_empty());
+        assert_eq!(target.refill_calls, 1);
     }
 
     #[test]
