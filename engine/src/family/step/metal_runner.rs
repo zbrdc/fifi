@@ -13,7 +13,7 @@ use super::delta;
 use super::ffn::{self, Join};
 use super::head::{Head, HeadWeight};
 use super::layout::{
-    AttentionSpec, PositionEncoding, RecurrentKind, SlidingWindow, StepStateLayout,
+    AttentionSpec, KV_INT8_G32, PositionEncoding, RecurrentKind, SlidingWindow, StepStateLayout,
 };
 use super::moe;
 use super::recipe::{Forward, Layer, Mixer, Model, Scoring, Site, Walk, gate_fuses};
@@ -25,7 +25,7 @@ use super::state::State;
 use super::state_disk::{RowStreamingReassembler, SparseSlotParts, export_sparse_snapshot_slot};
 use super::walk;
 use crate::EngError;
-use crate::family::kv_format::{KvFormat, KvRowShape};
+use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
 use crate::family::sampler::Sampler;
 use crate::family::scoring::CompactRow;
 use crate::family::session::{Kept, TokenStepper, sample_logits};
@@ -256,11 +256,63 @@ pub(crate) struct MetalStepRunner {
     max_chunk: usize,
     cache_rows: usize,
     family: &'static str,
+    kv_format: KvFormat,
     snapshot_shape: SnapshotShape,
     position_encoding: PositionEncoding,
     weights_hex: String,
     streaming_restore: Option<RowStreamingReassembler>,
     derived: super::derived_attention::metal_runtime::MetalStepDerived,
+}
+
+/// Resolves `FIFI_STEP_KV_FORMAT` for [`MetalStepRunner`]. Default stays `F16`. Setting `q8` or `int8`
+/// opts into `Int8G32` (`head_dim` signed `i8` codes followed by `head_dim / 32` `f16` scales).
+fn resolve_metal_step_kv_format(raw: Option<&str>) -> Result<KvFormat, EngError> {
+    let Some(pair) = super::parse_step_kv_plane_pair(raw)? else {
+        return Ok(KvFormat::F16);
+    };
+    if pair.k == KvFormat::F16 && pair.v == KvFormat::F16 && pair.transform == KvTransformMeta::NONE
+    {
+        return Ok(KvFormat::F16);
+    }
+    if pair.k == KV_INT8_G32 && pair.v == KV_INT8_G32 && pair.transform == KvTransformMeta::NONE {
+        return Ok(KV_INT8_G32);
+    }
+    Err(EngError::BadRequest(format!(
+        "FIFI_STEP_KV_FORMAT={} is not supported by MetalStepRunner (supported: f16, q8)",
+        pair.canonical_label()
+    )))
+}
+
+fn env_metal_step_kv_format() -> Result<KvFormat, EngError> {
+    let raw = crate::env_switch::read_env_opt(
+        "FIFI_STEP_KV_FORMAT",
+        std::env::var("FIFI_STEP_KV_FORMAT"),
+    )
+    .map_err(EngError::BadRequest)?;
+    resolve_metal_step_kv_format(raw.as_deref())
+}
+
+fn check_metal_kv_format_compat(kv_format: KvFormat) -> Result<(), EngError> {
+    if kv_format != KvFormat::F16 && kv_format != KV_INT8_G32 {
+        return Err(EngError::BadRequest(format!(
+            "MetalStepRunner only supports F16 or Int8G32 KV cache (got {kv_format:?})"
+        )));
+    }
+    if kv_format == KV_INT8_G32 && super::derived_state::enabled() {
+        return Err(EngError::BadRequest(
+            "MetalStepRunner does not support FIFI_STEP_KV_FORMAT=q8 together with FIFI_KVQ_DERIVED_STATE=1"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn metal_kv_format_tag(kv_format: KvFormat) -> &'static str {
+    if kv_format == KV_INT8_G32 {
+        "int8-g32"
+    } else {
+        "f16"
+    }
 }
 
 fn metal_derived_ring_rows(
@@ -447,11 +499,34 @@ impl MetalStepRunner {
             Option<RopeScaleOverride>,
         ) -> Result<super::trunk_recipe::Model, EngError>,
     ) -> Result<Self, EngError> {
+        let kv_format = env_metal_step_kv_format()?;
+        Self::open_gguf_routed_with_kv_format(
+            path,
+            cache_rows,
+            max_chunk,
+            arch,
+            kv_format,
+            parse_model,
+        )
+    }
+
+    pub(crate) fn open_gguf_routed_with_kv_format(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+        arch: &str,
+        kv_format: KvFormat,
+        parse_model: impl FnOnce(
+            &GgufHeader,
+            Option<RopeScaleOverride>,
+        ) -> Result<super::trunk_recipe::Model, EngError>,
+    ) -> Result<Self, EngError> {
         if cache_rows == 0 || max_chunk == 0 {
             return Err(EngError::BadRequest(format!(
                 "MetalStepRunner requires positive cache_rows ({cache_rows}) and max_chunk ({max_chunk})"
             )));
         }
+        check_metal_kv_format_compat(kv_format)?;
         let ctx = MetalContext::new()?;
         let map = WeightMap::open(&ctx, path, GGUF_MAX_HEADER_BYTES)?;
         let weights_bytes = ctx.live_bytes();
@@ -564,8 +639,11 @@ impl MetalStepRunner {
         let attn_status = ctx.upload(&0i32.to_le_bytes())?;
 
         let scratch_bytes = ctx.live_bytes().saturating_sub(weights_bytes);
-        let derived_ring_rows =
-            metal_derived_ring_rows(&layers, &[], &[], Some(attn_dims), cache_rows, max_chunk);
+        let derived_ring_rows = if kv_format == KV_INT8_G32 {
+            None
+        } else {
+            metal_derived_ring_rows(&layers, &[], &[], Some(attn_dims), cache_rows, max_chunk)
+        };
         let delta_bytes = slots
             .delta
             .saturating_mul(
@@ -605,7 +683,7 @@ impl MetalStepRunner {
         let state_layout = state_layout
             .attention_uniform(
                 slots.attend,
-                KvFormat::F16,
+                kv_format,
                 KvRowShape {
                     heads_kv: attn_dims.kv_heads as u64,
                     head_dim: attn_dims.head_dim as u64,
@@ -663,6 +741,7 @@ impl MetalStepRunner {
             max_chunk,
             cache_rows,
             family: model.family,
+            kv_format,
             snapshot_shape,
             position_encoding,
             weights_hex,
@@ -688,16 +767,20 @@ impl MetalStepRunner {
         } else {
             self.cache_rows
         };
-        self.derived = super::derived_attention::metal_runtime::MetalStepDerived::open(
-            &self.ctx,
-            &self.layers,
-            &self.attn_slot_window,
-            &self.attn_slot_dims,
-            self.attn_dims,
-            phys_rows,
-            self.max_chunk,
-            ring_mode,
-        )?;
+        self.derived = if self.kv_format == KV_INT8_G32 {
+            super::derived_attention::metal_runtime::MetalStepDerived::disabled()
+        } else {
+            super::derived_attention::metal_runtime::MetalStepDerived::open(
+                &self.ctx,
+                &self.layers,
+                &self.attn_slot_window,
+                &self.attn_slot_dims,
+                self.attn_dims,
+                phys_rows,
+                self.max_chunk,
+                ring_mode,
+            )?
+        };
         {
             let map_view = self.io(false).map();
             for (slot, layer) in self.layers.iter().enumerate() {
@@ -721,11 +804,23 @@ impl MetalStepRunner {
         max_chunk: usize,
         parse_spec: impl FnOnce(&GgufHeader, &[u8], usize, usize) -> Result<HybridMetalSpec, EngError>,
     ) -> Result<Self, EngError> {
+        let kv_format = env_metal_step_kv_format()?;
+        Self::open_gguf_hybrid_with_kv_format(path, cache_rows, max_chunk, kv_format, parse_spec)
+    }
+
+    pub(crate) fn open_gguf_hybrid_with_kv_format(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+        kv_format: KvFormat,
+        parse_spec: impl FnOnce(&GgufHeader, &[u8], usize, usize) -> Result<HybridMetalSpec, EngError>,
+    ) -> Result<Self, EngError> {
         if cache_rows == 0 || max_chunk == 0 {
             return Err(EngError::BadRequest(format!(
                 "MetalStepRunner requires positive cache_rows ({cache_rows}) and max_chunk ({max_chunk})"
             )));
         }
+        check_metal_kv_format_compat(kv_format)?;
         let ctx = MetalContext::new()?;
         let map = WeightMap::open(&ctx, path, GGUF_MAX_HEADER_BYTES)?;
         let weights_bytes = ctx.live_bytes();
@@ -830,18 +925,22 @@ impl MetalStepRunner {
             StepStateLayout::builder(cache_rows).position_encoding(spec.position_encoding.clone());
         for sw in spec.sliding_slots {
             layout_builder =
-                layout_builder.push_attention(AttentionSpec::uniform(KvFormat::F16, kv_shape, sw));
+                layout_builder.push_attention(AttentionSpec::uniform(kv_format, kv_shape, sw));
         }
         let state_layout = layout_builder.finalize()?;
         let snapshot_shape = SnapshotShape::from_layout(&state_layout, 0)?;
-        let derived_ring_rows = metal_derived_ring_rows(
-            &spec.layers,
-            &spec.attn_slot_window,
-            &spec.attn_slot_dims,
-            Some(attn_dims),
-            cache_rows,
-            max_chunk,
-        );
+        let derived_ring_rows = if kv_format == KV_INT8_G32 {
+            None
+        } else {
+            metal_derived_ring_rows(
+                &spec.layers,
+                &spec.attn_slot_window,
+                &spec.attn_slot_dims,
+                Some(attn_dims),
+                cache_rows,
+                max_chunk,
+            )
+        };
         let kv_bytes = metal_kv_admit_bytes(&state_layout, derived_ring_rows);
         super::metal_serve::check_metal_working_set_admission(
             spec.family,
@@ -891,6 +990,7 @@ impl MetalStepRunner {
             max_chunk,
             cache_rows,
             family: spec.family,
+            kv_format,
             snapshot_shape,
             position_encoding: spec.position_encoding,
             weights_hex,
@@ -1142,11 +1242,22 @@ impl MetalStepRunner {
         cache_rows: usize,
         max_chunk: usize,
     ) -> Result<Self, EngError> {
+        let kv_format = env_metal_step_kv_format()?;
+        Self::open_gguf_mellum_with_kv_format(path, cache_rows, max_chunk, kv_format)
+    }
+
+    pub(crate) fn open_gguf_mellum_with_kv_format(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+        kv_format: KvFormat,
+    ) -> Result<Self, EngError> {
         if cache_rows == 0 || max_chunk == 0 {
             return Err(EngError::BadRequest(format!(
                 "MetalStepRunner requires positive cache_rows ({cache_rows}) and max_chunk ({max_chunk})"
             )));
         }
+        check_metal_kv_format_compat(kv_format)?;
         let ctx = MetalContext::new()?;
         let map = WeightMap::open(&ctx, path, GGUF_MAX_HEADER_BYTES)?;
         let weights_bytes = ctx.live_bytes();
@@ -1352,14 +1463,18 @@ impl MetalStepRunner {
         let attn_status = ctx.upload(&0i32.to_le_bytes())?;
 
         let scratch_bytes = ctx.live_bytes().saturating_sub(weights_bytes);
-        let derived_ring_rows = metal_derived_ring_rows(
-            &layers,
-            &attn_slot_window,
-            &attn_slot_dims,
-            Some(full_dims),
-            cache_rows,
-            max_chunk,
-        );
+        let derived_ring_rows = if kv_format == KV_INT8_G32 {
+            None
+        } else {
+            metal_derived_ring_rows(
+                &layers,
+                &attn_slot_window,
+                &attn_slot_dims,
+                Some(full_dims),
+                cache_rows,
+                max_chunk,
+            )
+        };
         let position_encoding = PositionEncoding::rotary(
             rot_dims,
             freq_base,
@@ -1372,7 +1487,7 @@ impl MetalStepRunner {
             .position_encoding(position_encoding.clone())
             .attention_uniform(
                 block_count,
-                KvFormat::F16,
+                kv_format,
                 KvRowShape {
                     heads_kv: heads_kv as u64,
                     head_dim: head_dim as u64,
@@ -1430,6 +1545,7 @@ impl MetalStepRunner {
             max_chunk,
             cache_rows,
             family: "mellum",
+            kv_format,
             snapshot_shape,
             position_encoding,
             weights_hex,
@@ -1438,6 +1554,14 @@ impl MetalStepRunner {
         };
 
         runner.finish_open()
+    }
+
+    pub(crate) fn kv_format(&self) -> KvFormat {
+        self.kv_format
+    }
+
+    pub(crate) fn kv_format_tag(&self) -> &'static str {
+        metal_kv_format_tag(self.kv_format)
     }
 
     pub(crate) fn vocab(&self) -> usize {
@@ -2492,7 +2616,24 @@ impl Model<Metal> for MetalStepRunner {
             inv_freq,
             indexer: None,
             out: &self.core.mix_out,
-            q8: None,
+            // `Metal` fuses Int8G32 writes into `cache.k`/`cache.v`, so `k_rows`/`v_rows` are unused placeholders.
+            q8: (self.kv_format == KV_INT8_G32).then_some(attend::Q8Attend {
+                k_rows: &self.attn_query,
+                v_rows: &self.attn_query,
+                k_format: KV_INT8_G32,
+                v_format: KV_INT8_G32,
+                k_hi_offset: 0,
+                scales_offset: 0,
+                k_sink_offset: 0,
+                v_hi_offset: 0,
+                v_scales_offset: 0,
+                v_sink_offset: 0,
+                kv_transform: KvTransformMeta::NONE,
+                #[cfg(feature = "native-cuda")]
+                dormant: None,
+                #[cfg(feature = "native-cuda")]
+                cow: None,
+            }),
         };
         let at = if n > 1 {
             At::Chunk { p0, sm_count: 1 }
@@ -2877,7 +3018,7 @@ impl TokenStepper for MetalTokenStepper {
     }
 
     fn kv_dtype_label(&self) -> Option<String> {
-        Some("f16".to_owned())
+        Some(self.runner.kv_format_tag().to_owned())
     }
 
     fn abort_streaming_restore(&mut self) {
@@ -2917,11 +3058,21 @@ impl MetalStepRunner {
         cache_rows: usize,
         max_chunk: usize,
     ) -> Result<Self, EngError> {
-        Self::open_gguf_routed(
+        Self::open_gguf_qwen_with_kv_format(path, cache_rows, max_chunk, KvFormat::F16)
+    }
+
+    pub(super) fn open_gguf_qwen_with_kv_format(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+        kv_format: KvFormat,
+    ) -> Result<Self, EngError> {
+        Self::open_gguf_routed_with_kv_format(
             path,
             cache_rows,
             max_chunk,
             crate::family::qwen::recipe::ROUTED_EXPERTS,
+            kv_format,
             crate::family::qwen::recipe::routed_experts_with_override,
         )
     }
@@ -2931,12 +3082,60 @@ impl MetalStepRunner {
         cache_rows: usize,
         max_chunk: usize,
     ) -> Result<Self, EngError> {
-        Self::open_gguf_hybrid(
+        Self::open_gguf_muse_with_kv_format(path, cache_rows, max_chunk, KvFormat::F16)
+    }
+
+    pub(super) fn open_gguf_muse_with_kv_format(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+        kv_format: KvFormat,
+    ) -> Result<Self, EngError> {
+        Self::open_gguf_hybrid_with_kv_format(
             path,
             cache_rows,
             max_chunk,
+            kv_format,
             crate::family::muse_glimmer::metal_serve::hybrid_spec_from_mapped,
         )
+    }
+}
+
+#[cfg(test)]
+mod host_kv_format_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_metal_step_kv_format_defaults_f16_accepts_q8_and_rejects_others() {
+        assert_eq!(resolve_metal_step_kv_format(None).unwrap(), KvFormat::F16);
+        assert_eq!(
+            resolve_metal_step_kv_format(Some("")).unwrap(),
+            KvFormat::F16
+        );
+        assert_eq!(
+            resolve_metal_step_kv_format(Some("f16")).unwrap(),
+            KvFormat::F16
+        );
+        assert_eq!(
+            resolve_metal_step_kv_format(Some("q8")).unwrap(),
+            KV_INT8_G32
+        );
+        assert_eq!(
+            resolve_metal_step_kv_format(Some("int8")).unwrap(),
+            KV_INT8_G32
+        );
+        assert_eq!(
+            resolve_metal_step_kv_format(Some("int8-g32")).unwrap(),
+            KV_INT8_G32
+        );
+        assert_eq!(metal_kv_format_tag(KvFormat::F16), "f16");
+        assert_eq!(metal_kv_format_tag(KV_INT8_G32), "int8-g32");
+        for bad in ["int4", "f32", "bogus", "q8/f16"] {
+            assert!(
+                resolve_metal_step_kv_format(Some(bad)).is_err(),
+                "expected refusal for {bad:?}"
+            );
+        }
     }
 }
 
@@ -4679,6 +4878,10 @@ mod tests {
     }
 
     fn write_synthetic_muse_gguf(path: &Path) {
+        write_synthetic_muse_gguf_with_ctx(path, 64);
+    }
+
+    fn write_synthetic_muse_gguf_with_ctx(path: &Path, ctx_len: u32) {
         let hidden = 128usize;
         let ffn = 19_968usize;
         let vocab = 32usize;
@@ -4832,7 +5035,7 @@ mod tests {
         kv_f32!("muse-glimmer.rope.freq_base", 500_000.0);
         kv_f32!("muse-glimmer.rope.freq_base_swa", 500_000.0);
         kv_u32!("muse-glimmer.rope.dimension_count", head_dim as u32);
-        kv_u32!("muse-glimmer.context_length", 64);
+        kv_u32!("muse-glimmer.context_length", ctx_len);
         kv_u32!("muse-glimmer.attention.sliding_window", 8);
         write_gguf_str(&mut kv, "muse-glimmer.attention.sliding_window_pattern");
         kv.extend_from_slice(&9u32.to_le_bytes());
@@ -5720,6 +5923,426 @@ mod tests {
         assert!(
             restore_diff <= 1e-5,
             "mixed-latent put_back restore_diff={restore_diff}"
+        );
+    }
+
+    fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
+        let dot: f64 = a
+            .iter()
+            .zip(b)
+            .map(|(&x, &y)| (x as f64) * (y as f64))
+            .sum();
+        let na: f64 = a
+            .iter()
+            .map(|&x| (x as f64) * (x as f64))
+            .sum::<f64>()
+            .sqrt();
+        let nb: f64 = b
+            .iter()
+            .map(|&y| (y as f64) * (y as f64))
+            .sum::<f64>()
+            .sqrt();
+        dot / (na * nb)
+    }
+
+    #[test]
+    fn synthetic_muse_and_routed_int8_g32_match_prefill_f16_and_disk_tier() {
+        use crate::family::executor::ExecutorOps;
+        use crate::family::kv_disk::KvCacheSettings;
+        use crate::family::session::{DecodeSession, SaveKind, StoreLimits};
+        use crate::family::step::metal_serve::{
+            MetalDiskTierSpec, warm_and_build_metal_step_executor,
+        };
+        use crate::tokenizer::TokenizerIdentity;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Synthetic Muse-geometry (d=128, SWA RoPE + full NoPE + PostNorm + softcap).
+        let muse_path = dir.path().join("tiny-muse-q8.gguf");
+        write_synthetic_muse_gguf(&muse_path);
+        let prompt: Vec<u32> = (0..20).map(|i| ((i * 7 + 3) % 30) as u32).collect();
+
+        let mut f16_muse =
+            MetalStepRunner::open_gguf_muse_with_kv_format(&muse_path, 64, 16, KvFormat::F16)
+                .expect("open muse f16");
+        let f16_bytes = f16_muse.live_bytes();
+        f16_muse
+            .feed_tokens(&prompt[..prompt.len() - 1], 0)
+            .expect("f16 prefill");
+        let f16_logits = f16_muse
+            .decode_logits(*prompt.last().unwrap(), prompt.len() - 1)
+            .expect("f16 logits");
+
+        let mut q8_muse =
+            MetalStepRunner::open_gguf_muse_with_kv_format(&muse_path, 64, 16, KV_INT8_G32)
+                .expect("open muse int8-g32");
+        assert_eq!(q8_muse.kv_format(), KV_INT8_G32);
+        assert_eq!(q8_muse.kv_format_tag(), "int8-g32");
+        assert!(
+            q8_muse.live_bytes() < f16_bytes,
+            "expected Int8G32 live_bytes {} < F16 {}",
+            q8_muse.live_bytes(),
+            f16_bytes
+        );
+
+        let mut seq_logits = Vec::new();
+        for (pos, &tok) in prompt.iter().enumerate() {
+            seq_logits = q8_muse.decode_logits(tok, pos).expect("q8 seq decode");
+        }
+        q8_muse.reset().expect("reset");
+        q8_muse
+            .feed_tokens(&prompt[..prompt.len() - 1], 0)
+            .expect("q8 chunked prefill");
+        let q8_logits = q8_muse
+            .decode_logits(*prompt.last().unwrap(), prompt.len() - 1)
+            .expect("q8 prefill logits");
+        let seq_vs_pf = seq_logits
+            .iter()
+            .zip(&q8_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            seq_vs_pf <= 5e-3,
+            "muse Int8G32 prefill vs seq max_diff={seq_vs_pf}"
+        );
+        let cos = cosine_sim(&f16_logits, &q8_logits);
+        assert!(cos >= 0.999, "muse Int8G32 vs F16 cosine={cos:.6}");
+        drop(f16_muse);
+        drop(q8_muse);
+
+        // 2. Synthetic routed Qwen-geometry (d=256, gated + DeltaNet).
+        let qwen_path = dir.path().join("tiny-qwen-q8.gguf");
+        write_synthetic_qwen35moe_gguf(&qwen_path);
+        let mut qwen_f16 =
+            MetalStepRunner::open_gguf_qwen_with_kv_format(&qwen_path, 64, 16, KvFormat::F16)
+                .expect("open qwen f16");
+        let qwen_f16_bytes = qwen_f16.live_bytes();
+        qwen_f16
+            .feed_tokens(&prompt[..prompt.len() - 1], 0)
+            .expect("qwen f16 prefill");
+        let qwen_f16_logits = qwen_f16
+            .decode_logits(*prompt.last().unwrap(), prompt.len() - 1)
+            .expect("qwen f16 logits");
+
+        let mut qwen_q8 =
+            MetalStepRunner::open_gguf_qwen_with_kv_format(&qwen_path, 64, 16, KV_INT8_G32)
+                .expect("open qwen int8-g32");
+        assert!(
+            qwen_q8.live_bytes() < qwen_f16_bytes,
+            "expected routed Int8G32 live_bytes {} < F16 {}",
+            qwen_q8.live_bytes(),
+            qwen_f16_bytes
+        );
+        qwen_q8
+            .feed_tokens(&prompt[..prompt.len() - 1], 0)
+            .expect("qwen q8 prefill");
+        let qwen_q8_logits = qwen_q8
+            .decode_logits(*prompt.last().unwrap(), prompt.len() - 1)
+            .expect("qwen q8 logits");
+        let qwen_cos = cosine_sim(&qwen_f16_logits, &qwen_q8_logits);
+        assert!(
+            qwen_cos >= 0.999,
+            "qwen Int8G32 vs F16 cosine={qwen_cos:.6}"
+        );
+        drop(qwen_f16);
+        drop(qwen_q8);
+
+        // 3. Framed row-major NVMe disk save/restore + cross-format fail-closed rejection.
+        let disk_muse_path = dir.path().join("tiny-muse-disk-q8.gguf");
+        let long_len = crate::family::kv_disk::MIN_POSITIONS + 16;
+        let q8_ctx = (long_len + 64) as u32;
+        write_synthetic_muse_gguf_with_ctx(&disk_muse_path, q8_ctx);
+        let cache_dir = dir.path().join("kv-cache");
+        let kv_cfg = KvCacheSettings {
+            enabled: Some(true),
+            dir: Some(cache_dir),
+            quota_bytes: Some(256 << 20),
+        };
+        let text_id = TokenizerIdentity {
+            tokenizer_json: [0x31; 32],
+            tokenizer_config_json: [0x32; 32],
+            chat_template_jinja: [0x33; 32],
+            generation_config_json: [0x34; 32],
+        };
+        let long_prompt: Vec<u32> = (0..long_len).map(|i| ((i * 5 + 1) % 30) as u32).collect();
+        let limits = StoreLimits {
+            roots: 0,
+            entries: 34,
+        };
+        let open_exec = |fmt: KvFormat| {
+            let runner = MetalStepRunner::open_gguf_muse_with_kv_format(
+                &disk_muse_path,
+                q8_ctx as usize + 1,
+                16,
+                fmt,
+            )
+            .expect("open muse disk");
+            crate::family::kv_disk::with_test_probe_rate(
+                crate::family::kv_disk::HEALTHY_TEST_PROBE_RATE_BPS,
+                || {
+                    warm_and_build_metal_step_executor(
+                        runner,
+                        vec![],
+                        32,
+                        q8_ctx,
+                        16,
+                        Some(limits),
+                        MetalDiskTierSpec {
+                            label: "muse-q8-test",
+                            family_dir: "muse_glimmer",
+                            adapter: "metal-step-test",
+                            kv_cache: Some(&kv_cfg),
+                            text_identity: &text_id,
+                            numeric_path: "metal;kv=f16;prefill=16".to_owned(),
+                            default_on: false,
+                        },
+                    )
+                },
+            )
+            .expect("build exec")
+            .0
+        };
+        let tail_tok = 3u32;
+        let decode_next = |step: &mut MetalTokenStepper| {
+            step.feed(*long_prompt.last().unwrap()).expect("feed last");
+            step.logits(tail_tok).expect("tail logits")
+        };
+        let mut exec_a = open_exec(KV_INT8_G32);
+        let mut sess_a = DecodeSession::default();
+        exec_a.reset(&mut sess_a).expect("reset a");
+        exec_a
+            .prefill(&mut sess_a, &long_prompt)
+            .expect("prefill a");
+        assert!(
+            exec_a
+                .save_prefix(&sess_a, &long_prompt, SaveKind::Tip)
+                .expect("save tip")
+        );
+        exec_a.background_drain();
+        let ref_logits = decode_next(exec_a.step_mut());
+        drop(exec_a);
+
+        let mut query_prompt = long_prompt.clone();
+        query_prompt.push(tail_tok);
+
+        let mut exec_b = open_exec(KV_INT8_G32);
+        let mut sess_b = DecodeSession::default();
+        let restored = exec_b
+            .restore_prefix(&mut sess_b, &query_prompt)
+            .expect("restore b");
+        assert_eq!(restored, long_len);
+        let disk_logits = decode_next(exec_b.step_mut());
+        let max_abs = ref_logits
+            .iter()
+            .zip(&disk_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(max_abs, 0.0, "Int8G32 disk restore vs ref mismatch");
+        drop(exec_b);
+
+        // Fresh F16 executor must NOT hit the Int8G32 disk entry.
+        let mut exec_c = open_exec(KvFormat::F16);
+        let mut sess_c = DecodeSession::default();
+        assert_eq!(
+            exec_c
+                .restore_prefix(&mut sess_c, &query_prompt)
+                .expect("cross-format miss"),
+            0
+        );
+    }
+
+    #[test]
+    #[ignore = "needs MUSE_GLIMMER_GGUF_FILE and MUSE_GLIMMER_TOKENIZER_DIR on Apple Silicon Metal"]
+    fn real_gguf_muse_metal_int8_g32_qual_smoke() {
+        use crate::family::executor::ExecutorOps;
+        use crate::family::kv_disk::KvCacheSettings;
+        use crate::family::session::{DecodeSession, SaveKind, StoreLimits};
+        use crate::family::step::metal_serve::{
+            MetalDiskTierSpec, warm_and_build_metal_step_executor,
+        };
+        use crate::tokenizer::TokenizerBundle;
+
+        let gguf = std::path::PathBuf::from(
+            std::env::var("MUSE_GLIMMER_GGUF_FILE").expect("MUSE_GLIMMER_GGUF_FILE"),
+        );
+        let tok_dir = std::path::PathBuf::from(
+            std::env::var("MUSE_GLIMMER_TOKENIZER_DIR").expect("MUSE_GLIMMER_TOKENIZER_DIR"),
+        );
+        let bundle = TokenizerBundle::load_observed(&tok_dir).expect("load tokenizer");
+        let vocab = bundle.vocab_size() as usize;
+        let text_id = *bundle.identity();
+        let eos = bundle.eos_token_ids().to_vec();
+
+        // 1. 262K Int8G32 open + 1-token smoke.
+        let t0 = std::time::Instant::now();
+        let mut r262 =
+            MetalStepRunner::open_gguf_muse_with_kv_format(&gguf, 262_145, 1024, KV_INT8_G32)
+                .expect("open 262K Int8G32");
+        let open_s = t0.elapsed().as_secs_f64();
+        let live_262_mib = r262.live_bytes() as f64 / (1024.0 * 1024.0);
+        let ws_mib =
+            r262.recommended_max_working_set_size().unwrap_or(0) as f64 / (1024.0 * 1024.0);
+        let (tok0, _) = r262.decode_greedy(200_000, 0).expect("tok0");
+        eprintln!(
+            "MUSE_METAL_Q8_262K open_s={open_s:.2} live_mib={live_262_mib:.1} working_set_mib={ws_mib:.1} tok0={tok0}"
+        );
+        drop(r262);
+
+        // 2. 32K SWA-wrap (2,560 tokens > 2,048) warm prefix reuse + fresh-executor disk restore.
+        const CTX: u32 = 32_768;
+        const CHUNK: usize = 256;
+        const TURN1_TOKENS: usize = 2_560;
+        const DECODE_STEPS: usize = 64;
+        let mut turn1 = bundle
+            .tokenizer()
+            .encode("Review the following telemetry log and prepare a concise summary:\n")
+            .expect("encode seed");
+        let filler = bundle
+            .tokenizer()
+            .encode("Frame ok: latency 12.4 ms, active pages 256, ring aligned, checksum valid.\n")
+            .expect("encode filler");
+        while turn1.len() < TURN1_TOKENS {
+            turn1.extend_from_slice(&filler);
+        }
+        turn1.truncate(TURN1_TOKENS);
+        let tail_q = bundle
+            .tokenizer()
+            .encode("\nSummarize the key invariant in one short sentence.")
+            .expect("encode tail");
+        let mut full_prompt = turn1.clone();
+        full_prompt.extend_from_slice(&tail_q);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = dir.path().join("kv-q8");
+        let kv_cfg = KvCacheSettings {
+            enabled: Some(true),
+            dir: Some(cache_dir),
+            quota_bytes: Some(8u64 << 30),
+        };
+        let limits = StoreLimits {
+            roots: 0,
+            entries: 34,
+        };
+        let argmax_low_id = |logits: &[f32]| -> u32 {
+            let (mut best_i, mut best_v) = (0usize, f32::NEG_INFINITY);
+            for (i, &v) in logits.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            best_i as u32
+        };
+        let open_exec = |fmt: KvFormat| {
+            let runner = MetalStepRunner::open_gguf_muse_with_kv_format(
+                &gguf,
+                (CTX as usize) + 1,
+                CHUNK,
+                fmt,
+            )
+            .expect("open 32K Muse Metal");
+            warm_and_build_metal_step_executor(
+                runner,
+                eos.clone(),
+                vocab,
+                CTX,
+                CHUNK,
+                Some(limits),
+                MetalDiskTierSpec {
+                    label: "muse-metal-q8-qual",
+                    family_dir: "muse_glimmer",
+                    adapter: "metal-step",
+                    kv_cache: Some(&kv_cfg),
+                    text_identity: &text_id,
+                    numeric_path: format!("metal;kv=f16;prefill={CHUNK}"),
+                    default_on: false,
+                },
+            )
+            .expect("exec")
+        };
+        let decode_tail = |step: &mut MetalTokenStepper| {
+            step.feed(turn1[TURN1_TOKENS - 1]).expect("pending");
+            step.feed_rows(&tail_q[..tail_q.len() - 1]).expect("tail");
+            let first = step.logits(*tail_q.last().unwrap()).expect("l0");
+            let mut toks = vec![argmax_low_id(&first)];
+            for _ in 1..DECODE_STEPS {
+                let l = step.logits(*toks.last().unwrap()).expect("dec");
+                toks.push(argmax_low_id(&l));
+            }
+            (first, toks)
+        };
+        let (mut exec_a, live_32, note_a) = open_exec(KV_INT8_G32);
+        let mut st_a = DecodeSession::default();
+        exec_a.reset(&mut st_a).expect("reset a");
+        let tc = std::time::Instant::now();
+        for start in (0..TURN1_TOKENS).step_by(CHUNK) {
+            exec_a
+                .prefill(&mut st_a, &turn1[start..start + CHUNK])
+                .expect("cold prefill");
+        }
+        let cold_s = tc.elapsed().as_secs_f64();
+        assert!(
+            exec_a
+                .save_prefix(&st_a, &turn1, SaveKind::Tip)
+                .expect("save tip")
+        );
+        exec_a.background_drain();
+        let td = std::time::Instant::now();
+        let (ref_logits, q8_seq) = decode_tail(exec_a.step_mut());
+        let dec_s = td.elapsed().as_secs_f64();
+
+        let mut st_warm = DecodeSession::default();
+        let tw = std::time::Instant::now();
+        assert_eq!(
+            exec_a
+                .restore_prefix(&mut st_warm, &full_prompt)
+                .expect("warm"),
+            TURN1_TOKENS
+        );
+        let warm_ms = tw.elapsed().as_secs_f64() * 1e3;
+        let (warm_logits, warm_toks) = decode_tail(exec_a.step_mut());
+        let warm_max_abs = ref_logits
+            .iter()
+            .zip(&warm_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(warm_toks, q8_seq);
+        drop(exec_a);
+
+        let (mut exec_b, _, _) = open_exec(KV_INT8_G32);
+        let mut st_disk = DecodeSession::default();
+        let tr = std::time::Instant::now();
+        assert_eq!(
+            exec_b
+                .restore_prefix(&mut st_disk, &full_prompt)
+                .expect("disk"),
+            TURN1_TOKENS
+        );
+        let disk_ms = tr.elapsed().as_secs_f64() * 1e3;
+        let (disk_logits, disk_toks) = decode_tail(exec_b.step_mut());
+        let disk_max_abs = ref_logits
+            .iter()
+            .zip(&disk_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(disk_toks, q8_seq);
+        drop(exec_b);
+
+        // Compare step-0 cosine and 64-token greedy agreement vs F16.
+        let (mut exec_f16, _, _) = open_exec(KvFormat::F16);
+        let mut st_f = DecodeSession::default();
+        exec_f16.reset(&mut st_f).expect("reset f16");
+        for start in (0..TURN1_TOKENS).step_by(CHUNK) {
+            exec_f16
+                .prefill(&mut st_f, &turn1[start..start + CHUNK])
+                .expect("f16 prefill");
+        }
+        let (f16_logits, f16_seq) = decode_tail(exec_f16.step_mut());
+        let cos0 = cosine_sim(&f16_logits, &ref_logits);
+        let agree = q8_seq.iter().zip(&f16_seq).filter(|(a, b)| a == b).count();
+        eprintln!(
+            "MUSE_METAL_Q8_32K live_mib={:.1} cold_s={cold_s:.2} dec64_s={dec_s:.2} warm_ms={warm_ms:.2} warm_max_abs={warm_max_abs:.6} disk_ms={disk_ms:.2} disk_max_abs={disk_max_abs:.6} step0_cos={cos0:.6} f16_agree={agree}/{DECODE_STEPS}{note_a}",
+            live_32 as f64 / (1024.0 * 1024.0)
         );
     }
 }

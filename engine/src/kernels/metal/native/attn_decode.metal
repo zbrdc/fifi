@@ -38,17 +38,54 @@ constant constexpr uint kMaxKvLen = 0x40000000u;
 constant constexpr uint kKeyTile = 16u;
 constant constexpr uint kMaxGqaGroup = 8u;
 constant constexpr uint kMaxSplits = 128u;
+constant constexpr uint kInt8Group = 32u;
 
 static inline bool is_bad_kv_len(constant AttnDecodeParams &p, int kv_len_val) {
   return (kv_len_val < 1) || (uint(kv_len_val) >= kMaxKvLen)
          || (p.ring == 0u && uint(kv_len_val) + p.m - 1u > p.cache_rows);
 }
 
+static inline size_t kv_head_bytes_q8(uint head_dim) {
+  return size_t(head_dim) + size_t(head_dim >> 4u);
+}
+
+template <bool Q8, typename CacheT>
+static inline float load_kv_scalar(device const CacheT *cache, constant AttnDecodeParams &p,
+                                   uint cell, uint kh, uint tid) {
+  if constexpr (Q8) {
+    const size_t base_off =
+        (size_t(cell) * size_t(p.n_kv_head) + size_t(kh)) * kv_head_bytes_q8(p.head_dim);
+    device const int8_t *base = reinterpret_cast<device const int8_t *>(cache) + base_off;
+    const half scale = reinterpret_cast<device const half *>(base + p.head_dim)[tid >> 5u];
+    return float(base[tid]) * float(scale);
+  } else {
+    const size_t off =
+        (size_t(cell) * size_t(p.n_kv_head) + size_t(kh)) * size_t(p.head_dim) + size_t(tid);
+    return float(cache[off]);
+  }
+}
+
+template <bool Q8, typename CacheT>
+static inline half4 load_kv_half4(device const CacheT *cache, uint n_kv_head, uint hd, uint cell,
+                                  uint kh, uint d) {
+  if constexpr (Q8) {
+    const size_t base_off = (size_t(cell) * size_t(n_kv_head) + size_t(kh)) * kv_head_bytes_q8(hd);
+    device const int8_t *base = reinterpret_cast<device const int8_t *>(cache) + base_off;
+    const char4 q4 = *(device const char4 *)(base + d);
+    const float sc = float(reinterpret_cast<device const half *>(base + hd)[d >> 5u]);
+    return half4(float4(q4) * sc);
+  } else {
+    const size_t off = (size_t(cell) * size_t(n_kv_head) + size_t(kh)) * size_t(hd) + size_t(d);
+    return *(device const half4 *)(cache + off);
+  }
+}
+
 // ============================================================================
 // Single-pass GQA-grouped scalar/SIMD attention (`m < 16` or unsplit fallback)
 // ============================================================================
 
-static inline void attend_tile_gqa(device const half *k_cache, device const half *v_cache,
+template <bool Q8, typename CacheT>
+static inline void attend_tile_gqa(device const CacheT *k_cache, device const CacheT *v_cache,
                                    constant AttnDecodeParams &p, uint kh, uint tid, uint pos,
                                    uint tile_len, uint g_count,
                                    thread const float qd[kMaxGqaGroup],
@@ -61,14 +98,11 @@ static inline void attend_tile_gqa(device const half *k_cache, device const half
   const uint simd_lane = tid & 31u;
   const uint simd_id = tid >> 5u;
   const uint n_simds = p.head_dim >> 5u;
-  const size_t kv_stride = size_t(p.n_kv_head) * size_t(p.head_dim);
-  const size_t head_off = size_t(kh) * size_t(p.head_dim) + size_t(tid);
 
   for (uint j = 0u; j < tile_len; ++j) {
     const uint p_idx = pos + j;
     const uint cell = (p.ring != 0u) ? (p_idx % p.ring) : p_idx;
-    const size_t off = size_t(cell) * kv_stride + head_off;
-    const float kv = float(k_cache[off]);
+    const float kv = load_kv_scalar<Q8>(k_cache, p, cell, kh, tid);
     for (uint g = 0u; g < g_count; ++g) {
       const float partial = simd_sum(qd[g] * kv);
       if (simd_lane == 0u) {
@@ -111,15 +145,15 @@ static inline void attend_tile_gqa(device const half *k_cache, device const half
   for (uint j = 0u; j < tile_len; ++j) {
     const uint p_idx = pos + j;
     const uint cell = (p.ring != 0u) ? (p_idx % p.ring) : p_idx;
-    const size_t off = size_t(cell) * kv_stride + head_off;
-    const float vv = float(v_cache[off]);
+    const float vv = load_kv_scalar<Q8>(v_cache, p, cell, kh, tid);
     for (uint g = 0u; g < g_count; ++g) {
       acc[g] = fma(weights[g][j], vv, acc[g]);
     }
   }
 }
 
-static inline void attend_span_gqa(device const half *k_cache, device const half *v_cache,
+template <bool Q8, typename CacheT>
+static inline void attend_span_gqa(device const CacheT *k_cache, device const CacheT *v_cache,
                                    constant AttnDecodeParams &p, uint kh, uint tid, uint s_start,
                                    uint s_end, uint g_count,
                                    thread const float qd[kMaxGqaGroup],
@@ -131,26 +165,27 @@ static inline void attend_span_gqa(device const half *k_cache, device const half
                                    thread float acc[kMaxGqaGroup]) {
   uint pos = s_start;
   for (; pos + kKeyTile <= s_end; pos += kKeyTile) {
-    attend_tile_gqa(k_cache, v_cache, p, kh, tid, pos, kKeyTile, g_count, qd, partials, weights,
-                    alphas, m_max_tg, l_sum_tg, acc);
+    attend_tile_gqa<Q8>(k_cache, v_cache, p, kh, tid, pos, kKeyTile, g_count, qd, partials, weights,
+                        alphas, m_max_tg, l_sum_tg, acc);
   }
   const uint rem = s_end - pos;
   if (rem > 0u) {
-    attend_tile_gqa(k_cache, v_cache, p, kh, tid, pos, rem, g_count, qd, partials, weights, alphas,
-                    m_max_tg, l_sum_tg, acc);
+    attend_tile_gqa<Q8>(k_cache, v_cache, p, kh, tid, pos, rem, g_count, qd, partials, weights,
+                        alphas, m_max_tg, l_sum_tg, acc);
   }
 }
 
-kernel void attn_decode(device const float *q [[buffer(0)]],
-                        device const float *proj [[buffer(1)]],
-                        device const half *k_cache [[buffer(2)]],
-                        device const half *v_cache [[buffer(3)]],
-                        device const int *kv_len [[buffer(4)]],
-                        device const float *sinks [[buffer(5)]],
-                        device float *out [[buffer(6)]],
-                        constant AttnDecodeParams &p [[buffer(7)]],
-                        uint tid [[thread_index_in_threadgroup]],
-                        uint2 gid [[threadgroup_position_in_grid]]) {
+template <bool Q8, typename CacheT>
+static inline void attn_decode_impl(device const float *q, device const float *proj,
+                                    device const CacheT *k_cache, device const CacheT *v_cache,
+                                    device const int *kv_len, device const float *sinks,
+                                    device float *out, constant AttnDecodeParams &p,
+                                    threadgroup float partials[kMaxGqaGroup][kKeyTile][8],
+                                    threadgroup float weights[kMaxGqaGroup][kKeyTile],
+                                    threadgroup float alphas[kMaxGqaGroup],
+                                    threadgroup float m_max_tg[kMaxGqaGroup],
+                                    threadgroup float l_sum_tg[kMaxGqaGroup],
+                                    uint tid, uint2 gid) {
   const uint group = p.n_head / p.n_kv_head;
   const uint gqa_tiles = (group + kMaxGqaGroup - 1u) / kMaxGqaGroup;
   const uint kh = gid.x / gqa_tiles;
@@ -186,12 +221,6 @@ kernel void attn_decode(device const float *q [[buffer(0)]],
     acc[g] = 0.0f;
   }
 
-  threadgroup float partials[kMaxGqaGroup][kKeyTile][8];
-  threadgroup float weights[kMaxGqaGroup][kKeyTile];
-  threadgroup float alphas[kMaxGqaGroup];
-  threadgroup float m_max_tg[kMaxGqaGroup];
-  threadgroup float l_sum_tg[kMaxGqaGroup];
-
   if (tid < g_count) {
     const uint h = h0 + tid;
     const bool has_sinks = (p.flags & kFlagSinks) != 0u;
@@ -200,8 +229,8 @@ kernel void attn_decode(device const float *q [[buffer(0)]],
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  attend_span_gqa(k_cache, v_cache, p, kh, tid, start, end, g_count, qd, partials, weights, alphas,
-                  m_max_tg, l_sum_tg, acc);
+  attend_span_gqa<Q8>(k_cache, v_cache, p, kh, tid, start, end, g_count, qd, partials, weights,
+                      alphas, m_max_tg, l_sum_tg, acc);
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid < g_count) {
@@ -225,48 +254,121 @@ kernel void attn_decode(device const float *q [[buffer(0)]],
   }
 }
 
+kernel void attn_decode(device const float *q [[buffer(0)]],
+                        device const float *proj [[buffer(1)]],
+                        device const half *k_cache [[buffer(2)]],
+                        device const half *v_cache [[buffer(3)]],
+                        device const int *kv_len [[buffer(4)]],
+                        device const float *sinks [[buffer(5)]],
+                        device float *out [[buffer(6)]],
+                        constant AttnDecodeParams &p [[buffer(7)]],
+                        uint tid [[thread_index_in_threadgroup]],
+                        uint2 gid [[threadgroup_position_in_grid]]) {
+  threadgroup float partials[kMaxGqaGroup][kKeyTile][8];
+  threadgroup float weights[kMaxGqaGroup][kKeyTile];
+  threadgroup float alphas[kMaxGqaGroup];
+  threadgroup float m_max_tg[kMaxGqaGroup];
+  threadgroup float l_sum_tg[kMaxGqaGroup];
+  attn_decode_impl<false>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, partials, weights,
+                          alphas, m_max_tg, l_sum_tg, tid, gid);
+}
+
+kernel void attn_decode_q8(device const float *q [[buffer(0)]],
+                           device const float *proj [[buffer(1)]],
+                           device const int8_t *k_cache [[buffer(2)]],
+                           device const int8_t *v_cache [[buffer(3)]],
+                           device const int *kv_len [[buffer(4)]],
+                           device const float *sinks [[buffer(5)]],
+                           device float *out [[buffer(6)]],
+                           constant AttnDecodeParams &p [[buffer(7)]],
+                           uint tid [[thread_index_in_threadgroup]],
+                           uint2 gid [[threadgroup_position_in_grid]]) {
+  threadgroup float partials[kMaxGqaGroup][kKeyTile][8];
+  threadgroup float weights[kMaxGqaGroup][kKeyTile];
+  threadgroup float alphas[kMaxGqaGroup];
+  threadgroup float m_max_tg[kMaxGqaGroup];
+  threadgroup float l_sum_tg[kMaxGqaGroup];
+  attn_decode_impl<true>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, partials, weights,
+                         alphas, m_max_tg, l_sum_tg, tid, gid);
+}
+
 // ============================================================================
 // Zero-TG-memory, zero-barrier GQA FlashDecoding (`1` simdgroup per Q head,
 // all `g_count <= 8` Q heads of a KV head co-scheduled in one threadgroup to
 // share K/V loads in L1 cache at 100% GPU occupancy and full FP32 precision)
 // ============================================================================
 
-template <uint HD>
-static inline float dot_key_simd(device const half *k_cache, size_t off, uint lane, float4 q0,
+template <uint HD, bool Q8, typename CacheT>
+static inline float dot_key_simd(device const CacheT *k_cache, size_t off, uint lane, float4 q0,
                                  float4 q1, float2 q2) {
-  if constexpr (HD == 64u) {
-    const half2 kv = *(device const half2 *)(k_cache + off + lane * 2u);
-    return simd_sum(dot(q2, float2(kv)));
-  } else if constexpr (HD == 128u) {
-    const half4 kv = *(device const half4 *)(k_cache + off + lane * 4u);
-    return simd_sum(dot(q0, float4(kv)));
+  if constexpr (Q8) {
+    device const int8_t *base = reinterpret_cast<device const int8_t *>(k_cache) + off;
+    device const half *scales = reinterpret_cast<device const half *>(base + HD);
+    if constexpr (HD == 64u) {
+      const char2 kv = *(device const char2 *)(base + lane * 2u);
+      return simd_sum(dot(q2, float2(kv) * float(scales[lane >> 4u])));
+    } else if constexpr (HD == 128u) {
+      const char4 kv = *(device const char4 *)(base + lane * 4u);
+      return simd_sum(dot(q0, float4(kv) * float(scales[lane >> 3u])));
+    } else {
+      const char4 kv0 = *(device const char4 *)(base + lane * 4u);
+      const char4 kv1 = *(device const char4 *)(base + 128u + lane * 4u);
+      const float s0 = float(scales[lane >> 3u]);
+      const float s1 = float(scales[4u + (lane >> 3u)]);
+      return simd_sum(dot(q0, float4(kv0) * s0) + dot(q1, float4(kv1) * s1));
+    }
   } else {
-    const half4 kv0 = *(device const half4 *)(k_cache + off + lane * 4u);
-    const half4 kv1 = *(device const half4 *)(k_cache + off + 128u + lane * 4u);
-    return simd_sum(dot(q0, float4(kv0)) + dot(q1, float4(kv1)));
+    if constexpr (HD == 64u) {
+      const half2 kv = *(device const half2 *)(k_cache + off + lane * 2u);
+      return simd_sum(dot(q2, float2(kv)));
+    } else if constexpr (HD == 128u) {
+      const half4 kv = *(device const half4 *)(k_cache + off + lane * 4u);
+      return simd_sum(dot(q0, float4(kv)));
+    } else {
+      const half4 kv0 = *(device const half4 *)(k_cache + off + lane * 4u);
+      const half4 kv1 = *(device const half4 *)(k_cache + off + 128u + lane * 4u);
+      return simd_sum(dot(q0, float4(kv0)) + dot(q1, float4(kv1)));
+    }
   }
 }
 
-template <uint HD>
-static inline void fma_val_simd(device const half *v_cache, size_t off, uint lane, float w,
+template <uint HD, bool Q8, typename CacheT>
+static inline void fma_val_simd(device const CacheT *v_cache, size_t off, uint lane, float w,
                                 thread float4 &acc0, thread float4 &acc1, thread float2 &acc2) {
-  if constexpr (HD == 64u) {
-    const half2 vv = *(device const half2 *)(v_cache + off + lane * 2u);
-    acc2 = fma(float2(w), float2(vv), acc2);
-  } else if constexpr (HD == 128u) {
-    const half4 vv = *(device const half4 *)(v_cache + off + lane * 4u);
-    acc0 = fma(float4(w), float4(vv), acc0);
+  if constexpr (Q8) {
+    device const int8_t *base = reinterpret_cast<device const int8_t *>(v_cache) + off;
+    device const half *scales = reinterpret_cast<device const half *>(base + HD);
+    if constexpr (HD == 64u) {
+      const char2 vv = *(device const char2 *)(base + lane * 2u);
+      acc2 = fma(float2(w * float(scales[lane >> 4u])), float2(vv), acc2);
+    } else if constexpr (HD == 128u) {
+      const char4 vv = *(device const char4 *)(base + lane * 4u);
+      acc0 = fma(float4(w * float(scales[lane >> 3u])), float4(vv), acc0);
+    } else {
+      const char4 vv0 = *(device const char4 *)(base + lane * 4u);
+      const char4 vv1 = *(device const char4 *)(base + 128u + lane * 4u);
+      acc0 = fma(float4(w * float(scales[lane >> 3u])), float4(vv0), acc0);
+      acc1 = fma(float4(w * float(scales[4u + (lane >> 3u)])), float4(vv1), acc1);
+    }
   } else {
-    const half4 vv0 = *(device const half4 *)(v_cache + off + lane * 4u);
-    const half4 vv1 = *(device const half4 *)(v_cache + off + 128u + lane * 4u);
-    acc0 = fma(float4(w), float4(vv0), acc0);
-    acc1 = fma(float4(w), float4(vv1), acc1);
+    if constexpr (HD == 64u) {
+      const half2 vv = *(device const half2 *)(v_cache + off + lane * 2u);
+      acc2 = fma(float2(w), float2(vv), acc2);
+    } else if constexpr (HD == 128u) {
+      const half4 vv = *(device const half4 *)(v_cache + off + lane * 4u);
+      acc0 = fma(float4(w), float4(vv), acc0);
+    } else {
+      const half4 vv0 = *(device const half4 *)(v_cache + off + lane * 4u);
+      const half4 vv1 = *(device const half4 *)(v_cache + off + 128u + lane * 4u);
+      acc0 = fma(float4(w), float4(vv0), acc0);
+      acc1 = fma(float4(w), float4(vv1), acc1);
+    }
   }
 }
 
-template <uint HD>
-static inline void attn_decode_split_simd_impl(device const float *q, device const half *k_cache,
-                                               device const half *v_cache,
+template <uint HD, bool Q8, typename CacheT>
+static inline void attn_decode_split_simd_impl(device const float *q, device const CacheT *k_cache,
+                                               device const CacheT *v_cache,
                                                device const int *kv_len, device float *part,
                                                constant AttnDecodeParams &p, uint tid, uint3 gid) {
   const uint group = p.n_head / p.n_kv_head;
@@ -333,8 +435,9 @@ static inline void attn_decode_split_simd_impl(device const float *q, device con
   float m_max = -INFINITY;
   float l_sum = 0.0f;
 
-  const size_t kv_row_stride = size_t(p.n_kv_head) * size_t(HD);
-  const size_t kh_off = size_t(kh) * size_t(HD);
+  const size_t head_stride = Q8 ? kv_head_bytes_q8(HD) : size_t(HD);
+  const size_t kv_row_stride = size_t(p.n_kv_head) * head_stride;
+  const size_t kh_off = size_t(kh) * head_stride;
 
   uint pos = s_start;
   for (; pos + 4u <= s_end; pos += 4u) {
@@ -347,10 +450,10 @@ static inline void attn_decode_split_simd_impl(device const float *q, device con
     const size_t o2 = size_t(c2) * kv_row_stride + kh_off;
     const size_t o3 = size_t(c3) * kv_row_stride + kh_off;
 
-    const float sc0 = dot_key_simd<HD>(k_cache, o0, lane, q0, q1, q2);
-    const float sc1 = dot_key_simd<HD>(k_cache, o1, lane, q0, q1, q2);
-    const float sc2 = dot_key_simd<HD>(k_cache, o2, lane, q0, q1, q2);
-    const float sc3 = dot_key_simd<HD>(k_cache, o3, lane, q0, q1, q2);
+    const float sc0 = dot_key_simd<HD, Q8>(k_cache, o0, lane, q0, q1, q2);
+    const float sc1 = dot_key_simd<HD, Q8>(k_cache, o1, lane, q0, q1, q2);
+    const float sc2 = dot_key_simd<HD, Q8>(k_cache, o2, lane, q0, q1, q2);
+    const float sc3 = dot_key_simd<HD, Q8>(k_cache, o3, lane, q0, q1, q2);
 
     const float bmax = max(max(sc0, sc1), max(sc2, sc3));
     const float new_m = max(m_max, bmax);
@@ -377,10 +480,10 @@ static inline void attn_decode_split_simd_impl(device const float *q, device con
       acc0 *= alpha;
       acc1 *= alpha;
     }
-    fma_val_simd<HD>(v_cache, o0, lane, w0, acc0, acc1, acc2);
-    fma_val_simd<HD>(v_cache, o1, lane, w1, acc0, acc1, acc2);
-    fma_val_simd<HD>(v_cache, o2, lane, w2, acc0, acc1, acc2);
-    fma_val_simd<HD>(v_cache, o3, lane, w3, acc0, acc1, acc2);
+    fma_val_simd<HD, Q8>(v_cache, o0, lane, w0, acc0, acc1, acc2);
+    fma_val_simd<HD, Q8>(v_cache, o1, lane, w1, acc0, acc1, acc2);
+    fma_val_simd<HD, Q8>(v_cache, o2, lane, w2, acc0, acc1, acc2);
+    fma_val_simd<HD, Q8>(v_cache, o3, lane, w3, acc0, acc1, acc2);
     l_sum = fma(l_sum, alpha, (w0 + w1) + (w2 + w3));
     m_max = new_m;
   }
@@ -388,7 +491,7 @@ static inline void attn_decode_split_simd_impl(device const float *q, device con
   for (; pos < s_end; ++pos) {
     const uint c = (p.ring != 0u) ? (pos % p.ring) : pos;
     const size_t off = size_t(c) * kv_row_stride + kh_off;
-    const float sc = dot_key_simd<HD>(k_cache, off, lane, q0, q1, q2);
+    const float sc = dot_key_simd<HD, Q8>(k_cache, off, lane, q0, q1, q2);
     const float new_m = max(m_max, sc);
     float my_x = 0.0f;
     if (lane == 0u) my_x = sc - new_m;
@@ -405,7 +508,7 @@ static inline void attn_decode_split_simd_impl(device const float *q, device con
       acc0 *= alpha;
       acc1 *= alpha;
     }
-    fma_val_simd<HD>(v_cache, off, lane, w, acc0, acc1, acc2);
+    fma_val_simd<HD, Q8>(v_cache, off, lane, w, acc0, acc1, acc2);
     l_sum = fma(l_sum, alpha, w);
     m_max = new_m;
   }
@@ -432,7 +535,7 @@ kernel void attn_decode_split_simd_d64(device const float *q [[buffer(0)]],
                                        constant AttnDecodeParams &p [[buffer(5)]],
                                        uint tid [[thread_index_in_threadgroup]],
                                        uint3 gid [[threadgroup_position_in_grid]]) {
-  attn_decode_split_simd_impl<64u>(q, k_cache, v_cache, kv_len, part, p, tid, gid);
+  attn_decode_split_simd_impl<64u, false>(q, k_cache, v_cache, kv_len, part, p, tid, gid);
 }
 
 kernel void attn_decode_split_simd_d128(device const float *q [[buffer(0)]],
@@ -443,7 +546,7 @@ kernel void attn_decode_split_simd_d128(device const float *q [[buffer(0)]],
                                         constant AttnDecodeParams &p [[buffer(5)]],
                                         uint tid [[thread_index_in_threadgroup]],
                                         uint3 gid [[threadgroup_position_in_grid]]) {
-  attn_decode_split_simd_impl<128u>(q, k_cache, v_cache, kv_len, part, p, tid, gid);
+  attn_decode_split_simd_impl<128u, false>(q, k_cache, v_cache, kv_len, part, p, tid, gid);
 }
 
 kernel void attn_decode_split_simd_d256(device const float *q [[buffer(0)]],
@@ -454,7 +557,40 @@ kernel void attn_decode_split_simd_d256(device const float *q [[buffer(0)]],
                                         constant AttnDecodeParams &p [[buffer(5)]],
                                         uint tid [[thread_index_in_threadgroup]],
                                         uint3 gid [[threadgroup_position_in_grid]]) {
-  attn_decode_split_simd_impl<256u>(q, k_cache, v_cache, kv_len, part, p, tid, gid);
+  attn_decode_split_simd_impl<256u, false>(q, k_cache, v_cache, kv_len, part, p, tid, gid);
+}
+
+kernel void attn_decode_split_simd_q8_d64(device const float *q [[buffer(0)]],
+                                          device const int8_t *k_cache [[buffer(1)]],
+                                          device const int8_t *v_cache [[buffer(2)]],
+                                          device const int *kv_len [[buffer(3)]],
+                                          device float *part [[buffer(4)]],
+                                          constant AttnDecodeParams &p [[buffer(5)]],
+                                          uint tid [[thread_index_in_threadgroup]],
+                                          uint3 gid [[threadgroup_position_in_grid]]) {
+  attn_decode_split_simd_impl<64u, true>(q, k_cache, v_cache, kv_len, part, p, tid, gid);
+}
+
+kernel void attn_decode_split_simd_q8_d128(device const float *q [[buffer(0)]],
+                                           device const int8_t *k_cache [[buffer(1)]],
+                                           device const int8_t *v_cache [[buffer(2)]],
+                                           device const int *kv_len [[buffer(3)]],
+                                           device float *part [[buffer(4)]],
+                                           constant AttnDecodeParams &p [[buffer(5)]],
+                                           uint tid [[thread_index_in_threadgroup]],
+                                           uint3 gid [[threadgroup_position_in_grid]]) {
+  attn_decode_split_simd_impl<128u, true>(q, k_cache, v_cache, kv_len, part, p, tid, gid);
+}
+
+kernel void attn_decode_split_simd_q8_d256(device const float *q [[buffer(0)]],
+                                           device const int8_t *k_cache [[buffer(1)]],
+                                           device const int8_t *v_cache [[buffer(2)]],
+                                           device const int *kv_len [[buffer(3)]],
+                                           device float *part [[buffer(4)]],
+                                           constant AttnDecodeParams &p [[buffer(5)]],
+                                           uint tid [[thread_index_in_threadgroup]],
+                                           uint3 gid [[threadgroup_position_in_grid]]) {
+  attn_decode_split_simd_impl<256u, true>(q, k_cache, v_cache, kv_len, part, p, tid, gid);
 }
 
 // Pass 2 of split-KV FlashDecoding: merges the `n_splits` partial accumulators (plus optional
@@ -533,9 +669,10 @@ kernel void attn_decode_reduce(device const float *part [[buffer(0)]],
 // FlashAttention-2 Tiled Causal Prefill via simdgroup_matrix MMA
 // ============================================================================
 
-template <uint N_SG, uint HD>
+template <uint N_SG, uint HD, bool Q8, typename CacheT>
 static inline void attn_prefill_tiled_impl(device const float *q, device const float *proj,
-                                           device const half *k_cache, device const half *v_cache,
+                                           device const CacheT *k_cache,
+                                           device const CacheT *v_cache,
                                            device const int *kv_len, device const float *sinks,
                                            device float *out, constant AttnDecodeParams &p,
                                            threadgroup half *tg_kv, threadgroup float *tg_s,
@@ -623,21 +760,19 @@ static inline void attn_prefill_tiled_impl(device const float *q, device const f
     }
   }
 
-  const size_t kv_row_stride = size_t(p.n_kv_head) * size_t(HD);
-  const size_t kh_off = size_t(kh) * size_t(HD);
   threadgroup float *my_o = tg_o + sg * 64u;
   bool has_o = false;
 
   for (uint k0 = block_start; k0 < block_end; k0 += kBK) {
-    // 1. Cooperative coalesced half4 load of K[k0..k0+32, kh, 0..HD] into tg_kv.
+    // 1. Cooperative load of K[k0..k0+32, kh, 0..HD] into tg_kv (dequantized if Q8).
     for (uint idx = tid; idx < kBK * (HD / 4u); idx += kThreads) {
       const uint r = idx / (HD / 4u);
       const uint d = (idx % (HD / 4u)) * 4u;
       const uint pos = k0 + r;
       if (pos < block_end) {
         const uint cell = (p.ring != 0u) ? (pos % p.ring) : pos;
-        const device half *k_row = k_cache + size_t(cell) * kv_row_stride + kh_off;
-        *(threadgroup half4 *)(tg_kv + r * kKvStride + d) = *(device const half4 *)(k_row + d);
+        *(threadgroup half4 *)(tg_kv + r * kKvStride + d) =
+            load_kv_half4<Q8>(k_cache, p.n_kv_head, HD, cell, kh, d);
       } else {
         *(threadgroup half4 *)(tg_kv + r * kKvStride + d) = half4(0.0h);
       }
@@ -711,15 +846,15 @@ static inline void attn_prefill_tiled_impl(device const float *q, device const f
     // Wait for all simdgroups to finish reading K from tg_kv before loading V into tg_kv.
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 5. Cooperative coalesced half4 load of V[k0..k0+32, kh, 0..HD] into tg_kv.
+    // 5. Cooperative load of V[k0..k0+32, kh, 0..HD] into tg_kv (dequantized if Q8).
     for (uint idx = tid; idx < kBK * (HD / 4u); idx += kThreads) {
       const uint r = idx / (HD / 4u);
       const uint d = (idx % (HD / 4u)) * 4u;
       const uint pos = k0 + r;
       if (pos < block_end) {
         const uint cell = (p.ring != 0u) ? (pos % p.ring) : pos;
-        const device half *v_row = v_cache + size_t(cell) * kv_row_stride + kh_off;
-        *(threadgroup half4 *)(tg_kv + r * kKvStride + d) = *(device const half4 *)(v_row + d);
+        *(threadgroup half4 *)(tg_kv + r * kKvStride + d) =
+            load_kv_half4<Q8>(v_cache, p.n_kv_head, HD, cell, kh, d);
       } else {
         *(threadgroup half4 *)(tg_kv + r * kKvStride + d) = half4(0.0h);
       }
@@ -789,8 +924,8 @@ kernel void attn_prefill_q16_d64(device const float *q [[buffer(0)]],
   threadgroup float tg_s[16u * 32u];
   threadgroup half tg_p[16u * 32u];
   threadgroup float tg_o[2u * 64u];
-  attn_prefill_tiled_impl<2u, 64u>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, tg_kv, tg_s,
-                                   tg_p, tg_o, tid, gid);
+  attn_prefill_tiled_impl<2u, 64u, false>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, tg_kv,
+                                          tg_s, tg_p, tg_o, tid, gid);
 }
 
 kernel void attn_prefill_q16_d128(device const float *q [[buffer(0)]],
@@ -807,8 +942,8 @@ kernel void attn_prefill_q16_d128(device const float *q [[buffer(0)]],
   threadgroup float tg_s[16u * 32u];
   threadgroup half tg_p[16u * 32u];
   threadgroup float tg_o[2u * 64u];
-  attn_prefill_tiled_impl<2u, 128u>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, tg_kv, tg_s,
-                                    tg_p, tg_o, tid, gid);
+  attn_prefill_tiled_impl<2u, 128u, false>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, tg_kv,
+                                           tg_s, tg_p, tg_o, tid, gid);
 }
 
 kernel void attn_prefill_q16_d256(device const float *q [[buffer(0)]],
@@ -825,8 +960,8 @@ kernel void attn_prefill_q16_d256(device const float *q [[buffer(0)]],
   threadgroup float tg_s[16u * 32u];
   threadgroup half tg_p[16u * 32u];
   threadgroup float tg_o[2u * 64u];
-  attn_prefill_tiled_impl<2u, 256u>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, tg_kv, tg_s,
-                                    tg_p, tg_o, tid, gid);
+  attn_prefill_tiled_impl<2u, 256u, false>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, tg_kv,
+                                           tg_s, tg_p, tg_o, tid, gid);
 }
 
 kernel void attn_prefill_q32_d64(device const float *q [[buffer(0)]],
@@ -843,8 +978,8 @@ kernel void attn_prefill_q32_d64(device const float *q [[buffer(0)]],
   threadgroup float tg_s[32u * 32u];
   threadgroup half tg_p[32u * 32u];
   threadgroup float tg_o[4u * 64u];
-  attn_prefill_tiled_impl<4u, 64u>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, tg_kv, tg_s,
-                                   tg_p, tg_o, tid, gid);
+  attn_prefill_tiled_impl<4u, 64u, false>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, tg_kv,
+                                          tg_s, tg_p, tg_o, tid, gid);
 }
 
 kernel void attn_prefill_q32_d128(device const float *q [[buffer(0)]],
@@ -861,8 +996,8 @@ kernel void attn_prefill_q32_d128(device const float *q [[buffer(0)]],
   threadgroup float tg_s[32u * 32u];
   threadgroup half tg_p[32u * 32u];
   threadgroup float tg_o[4u * 64u];
-  attn_prefill_tiled_impl<4u, 128u>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, tg_kv, tg_s,
-                                    tg_p, tg_o, tid, gid);
+  attn_prefill_tiled_impl<4u, 128u, false>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, tg_kv,
+                                           tg_s, tg_p, tg_o, tid, gid);
 }
 
 kernel void attn_prefill_q32_d256(device const float *q [[buffer(0)]],
@@ -879,8 +1014,116 @@ kernel void attn_prefill_q32_d256(device const float *q [[buffer(0)]],
   threadgroup float tg_s[32u * 32u];
   threadgroup half tg_p[32u * 32u];
   threadgroup float tg_o[4u * 64u];
-  attn_prefill_tiled_impl<4u, 256u>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, tg_kv, tg_s,
-                                    tg_p, tg_o, tid, gid);
+  attn_prefill_tiled_impl<4u, 256u, false>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, tg_kv,
+                                           tg_s, tg_p, tg_o, tid, gid);
+}
+
+kernel void attn_prefill_q16_q8_d64(device const float *q [[buffer(0)]],
+                                    device const float *proj [[buffer(1)]],
+                                    device const int8_t *k_cache [[buffer(2)]],
+                                    device const int8_t *v_cache [[buffer(3)]],
+                                    device const int *kv_len [[buffer(4)]],
+                                    device const float *sinks [[buffer(5)]],
+                                    device float *out [[buffer(6)]],
+                                    constant AttnDecodeParams &p [[buffer(7)]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint2 gid [[threadgroup_position_in_grid]]) {
+  threadgroup half tg_kv[32u * (64u + 8u)];
+  threadgroup float tg_s[16u * 32u];
+  threadgroup half tg_p[16u * 32u];
+  threadgroup float tg_o[2u * 64u];
+  attn_prefill_tiled_impl<2u, 64u, true>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, tg_kv,
+                                         tg_s, tg_p, tg_o, tid, gid);
+}
+
+kernel void attn_prefill_q16_q8_d128(device const float *q [[buffer(0)]],
+                                     device const float *proj [[buffer(1)]],
+                                     device const int8_t *k_cache [[buffer(2)]],
+                                     device const int8_t *v_cache [[buffer(3)]],
+                                     device const int *kv_len [[buffer(4)]],
+                                     device const float *sinks [[buffer(5)]],
+                                     device float *out [[buffer(6)]],
+                                     constant AttnDecodeParams &p [[buffer(7)]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint2 gid [[threadgroup_position_in_grid]]) {
+  threadgroup half tg_kv[32u * (128u + 8u)];
+  threadgroup float tg_s[16u * 32u];
+  threadgroup half tg_p[16u * 32u];
+  threadgroup float tg_o[2u * 64u];
+  attn_prefill_tiled_impl<2u, 128u, true>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, tg_kv,
+                                          tg_s, tg_p, tg_o, tid, gid);
+}
+
+kernel void attn_prefill_q16_q8_d256(device const float *q [[buffer(0)]],
+                                     device const float *proj [[buffer(1)]],
+                                     device const int8_t *k_cache [[buffer(2)]],
+                                     device const int8_t *v_cache [[buffer(3)]],
+                                     device const int *kv_len [[buffer(4)]],
+                                     device const float *sinks [[buffer(5)]],
+                                     device float *out [[buffer(6)]],
+                                     constant AttnDecodeParams &p [[buffer(7)]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint2 gid [[threadgroup_position_in_grid]]) {
+  threadgroup half tg_kv[32u * (256u + 8u)];
+  threadgroup float tg_s[16u * 32u];
+  threadgroup half tg_p[16u * 32u];
+  threadgroup float tg_o[2u * 64u];
+  attn_prefill_tiled_impl<2u, 256u, true>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, tg_kv,
+                                          tg_s, tg_p, tg_o, tid, gid);
+}
+
+kernel void attn_prefill_q32_q8_d64(device const float *q [[buffer(0)]],
+                                    device const float *proj [[buffer(1)]],
+                                    device const int8_t *k_cache [[buffer(2)]],
+                                    device const int8_t *v_cache [[buffer(3)]],
+                                    device const int *kv_len [[buffer(4)]],
+                                    device const float *sinks [[buffer(5)]],
+                                    device float *out [[buffer(6)]],
+                                    constant AttnDecodeParams &p [[buffer(7)]],
+                                    uint tid [[thread_index_in_threadgroup]],
+                                    uint2 gid [[threadgroup_position_in_grid]]) {
+  threadgroup half tg_kv[32u * (64u + 8u)];
+  threadgroup float tg_s[32u * 32u];
+  threadgroup half tg_p[32u * 32u];
+  threadgroup float tg_o[4u * 64u];
+  attn_prefill_tiled_impl<4u, 64u, true>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, tg_kv,
+                                         tg_s, tg_p, tg_o, tid, gid);
+}
+
+kernel void attn_prefill_q32_q8_d128(device const float *q [[buffer(0)]],
+                                     device const float *proj [[buffer(1)]],
+                                     device const int8_t *k_cache [[buffer(2)]],
+                                     device const int8_t *v_cache [[buffer(3)]],
+                                     device const int *kv_len [[buffer(4)]],
+                                     device const float *sinks [[buffer(5)]],
+                                     device float *out [[buffer(6)]],
+                                     constant AttnDecodeParams &p [[buffer(7)]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint2 gid [[threadgroup_position_in_grid]]) {
+  threadgroup half tg_kv[32u * (128u + 8u)];
+  threadgroup float tg_s[32u * 32u];
+  threadgroup half tg_p[32u * 32u];
+  threadgroup float tg_o[4u * 64u];
+  attn_prefill_tiled_impl<4u, 128u, true>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, tg_kv,
+                                          tg_s, tg_p, tg_o, tid, gid);
+}
+
+kernel void attn_prefill_q32_q8_d256(device const float *q [[buffer(0)]],
+                                     device const float *proj [[buffer(1)]],
+                                     device const int8_t *k_cache [[buffer(2)]],
+                                     device const int8_t *v_cache [[buffer(3)]],
+                                     device const int *kv_len [[buffer(4)]],
+                                     device const float *sinks [[buffer(5)]],
+                                     device float *out [[buffer(6)]],
+                                     constant AttnDecodeParams &p [[buffer(7)]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint2 gid [[threadgroup_position_in_grid]]) {
+  threadgroup half tg_kv[32u * (256u + 8u)];
+  threadgroup float tg_s[32u * 32u];
+  threadgroup half tg_p[32u * 32u];
+  threadgroup float tg_o[4u * 64u];
+  attn_prefill_tiled_impl<4u, 256u, true>(q, proj, k_cache, v_cache, kv_len, sinks, out, p, tg_kv,
+                                          tg_s, tg_p, tg_o, tid, gid);
 }
 
 // Register-balanced D-split FlashAttention-2 prefill for head_dim in {128, 256}:

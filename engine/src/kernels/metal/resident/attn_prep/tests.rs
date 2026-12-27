@@ -555,3 +555,222 @@ fn attn_prep_nope_ungated_128_ring_matches_reference() {
         }
     }
 }
+
+fn cpu_pack_int8_g32(vals: &[f32]) -> Vec<u8> {
+    let head_dim = vals.len();
+    let mut out = vec![0u8; head_dim + (head_dim / 32) * 2];
+    for (g, chunk) in vals.as_chunks::<32>().0.iter().enumerate() {
+        let mut mag = 0.0f32;
+        for &x in chunk {
+            mag = if mag.is_nan() || x.is_nan() {
+                f32::NAN
+            } else {
+                mag.max(x.abs())
+            };
+        }
+        let scale = f16::from_f32(mag / 127.0);
+        let scale_bits = scale.to_bits();
+        out[head_dim + g * 2..head_dim + g * 2 + 2].copy_from_slice(&scale_bits.to_le_bytes());
+        let sf = scale.to_f32();
+        for (i, &x) in chunk.iter().enumerate() {
+            let q = x / sf;
+            let code = if scale_bits != 0 && !q.is_nan() {
+                q.round_ties_even().clamp(-127.0, 127.0) as i8
+            } else {
+                0
+            };
+            out[g * 32 + i] = code as u8;
+        }
+    }
+    out
+}
+
+#[test]
+fn attn_prep_q8_matches_reference_across_dims_ring_nan_and_validation() {
+    let ctx = MetalContext::new().expect("Metal context");
+    for &(head_dim, n_rot, has_gate, ring, pos0, m) in &[
+        (64usize, 64usize, false, 0usize, 2usize, 3usize),
+        (128usize, 0usize, false, 5usize, 7usize, 3usize),
+        (256usize, 64usize, true, 0usize, 4usize, 2usize),
+    ] {
+        let (n_head, n_kv_head, rows) = (4usize, 2usize, if ring > 0 { ring } else { 10 });
+        let q_stride = if has_gate { 2 * head_dim } else { head_dim };
+        let ld = n_head * q_stride + n_kv_head * 2 * head_dim + 4;
+        let eps = 1e-6f32;
+        let rope_base = 10_000.0f32;
+        let head_bytes = head_dim + (head_dim / 32) * 2;
+        let cache_bytes = rows * n_kv_head * head_bytes;
+        let mut proj: Vec<f32> = (0..m * ld)
+            .map(|i| (((i * 37 + 11) % 29) as f32 - 14.0) * 0.08)
+            .collect();
+        if head_dim == 128 {
+            // Exercise zero group and NaN propagation in V head 1.
+            let v1 = n_head * q_stride + n_kv_head * head_dim + head_dim;
+            proj[v1..v1 + 32].fill(0.0);
+            proj[v1 + 35] = f32::NAN;
+        }
+        let q_norm: Vec<f32> = (0..head_dim).map(|d| 0.8 + (d % 7) as f32 * 0.05).collect();
+        let k_norm: Vec<f32> = (0..head_dim).map(|d| 0.9 + (d % 5) as f32 * 0.04).collect();
+        let proj_buf = upload_f32s(&ctx, &proj);
+        let q_norm_buf = upload_f32s(&ctx, &q_norm);
+        let k_norm_buf = upload_f32s(&ctx, &k_norm);
+        let k_cache = ctx.upload(&vec![0u8; cache_bytes]).unwrap();
+        let v_cache = ctx.upload(&vec![0u8; cache_bytes]).unwrap();
+        let q_out = ctx.allocate(m * n_head * head_dim * 4).unwrap();
+        let shape = AttnPrepShape {
+            m,
+            n_head,
+            n_kv_head,
+            head_dim,
+            n_rot,
+            has_gate,
+            slot: if ring > 0 {
+                SlotMode::Ring(ring as u32)
+            } else {
+                SlotMode::Position
+            },
+            rows,
+            ld,
+        };
+        let rope = RopeParams { eps, rope_base };
+        if ring > 0 {
+            let pos_buf = ctx.upload(&(pos0 as i32).to_le_bytes()).unwrap();
+            let status_buf = ctx.upload(&0i32.to_le_bytes()).unwrap();
+            ctx.attn_prep_q8(AttnPrepCall {
+                shape,
+                rope,
+                proj: proj_buf.range(0, proj.len() * 4).unwrap(),
+                q_norm: Some(q_norm_buf.range(0, head_dim * 4).unwrap()),
+                k_norm: Some(k_norm_buf.range(0, head_dim * 4).unwrap()),
+                inv_freq: None,
+                k_cache: k_cache.range(0, cache_bytes).unwrap(),
+                v_cache: v_cache.range(0, cache_bytes).unwrap(),
+                q: q_out.range(0, q_out.bytes()).unwrap(),
+                pos: pos_buf.range(0, 4).unwrap(),
+                status: status_buf.range(0, 4).unwrap(),
+            })
+            .expect("attn_prep_q8 device pos");
+            assert_eq!(
+                u32::from_le_bytes(status_buf.read(0, 4).unwrap()[..4].try_into().unwrap()),
+                0
+            );
+        } else {
+            ctx.attn_prep_chunk_q8(AttnPrepChunkCall {
+                shape,
+                rope,
+                p0: pos0,
+                proj: proj_buf.range(0, proj.len() * 4).unwrap(),
+                q_norm: Some(q_norm_buf.range(0, head_dim * 4).unwrap()),
+                k_norm: Some(k_norm_buf.range(0, head_dim * 4).unwrap()),
+                inv_freq: None,
+                k_cache: k_cache.range(0, cache_bytes).unwrap(),
+                v_cache: v_cache.range(0, cache_bytes).unwrap(),
+                q: q_out.range(0, q_out.bytes()).unwrap(),
+            })
+            .expect("attn_prep_chunk_q8");
+        }
+        let got_k = k_cache.read(0, cache_bytes).unwrap();
+        let got_v = v_cache.read(0, cache_bytes).unwrap();
+        for t in 0..m {
+            let cell = if ring > 0 {
+                (pos0 + t) % ring
+            } else {
+                pos0 + t
+            };
+            for kh in 0..n_kv_head {
+                let k_src = &proj[t * ld + n_head * q_stride + kh * head_dim..][..head_dim];
+                let want_k =
+                    cpu_norm_and_rope(k_src, Some(&k_norm), eps, n_rot, pos0 + t, rope_base, None);
+                let want_k_bytes = cpu_pack_int8_g32(&want_k);
+                let off = (cell * n_kv_head + kh) * head_bytes;
+                // Scales must match bit-exact; codes within +/-1 for fast-math trig/rsqrt rounding.
+                assert_eq!(
+                    &got_k[off + head_dim..off + head_bytes],
+                    &want_k_bytes[head_dim..head_bytes],
+                    "k scales d={head_dim} t={t} kh={kh}"
+                );
+                for d in 0..head_dim {
+                    let gc = got_k[off + d] as i8 as i32;
+                    let wc = want_k_bytes[d] as i8 as i32;
+                    assert!(
+                        (gc - wc).abs() <= 1,
+                        "k code d={head_dim} t={t} kh={kh} ch={d}: got={gc} want={wc}"
+                    );
+                }
+                let v_src =
+                    &proj[t * ld + n_head * q_stride + (n_kv_head + kh) * head_dim..][..head_dim];
+                let want_v_bytes = cpu_pack_int8_g32(v_src);
+                assert_eq!(
+                    &got_v[off..off + head_bytes],
+                    &want_v_bytes[..],
+                    "v bytes d={head_dim} t={t} kh={kh}"
+                );
+            }
+        }
+        // Reject undersized cache buffer (F16 vs Int8G32 length guard).
+        let short_buf = ctx.allocate(cache_bytes - 4).unwrap();
+        let pos_buf = ctx.upload(&0i32.to_le_bytes()).unwrap();
+        let status_buf = ctx.upload(&0i32.to_le_bytes()).unwrap();
+        assert!(
+            ctx.attn_prep_q8(AttnPrepCall {
+                shape,
+                rope,
+                proj: proj_buf.range(0, proj.len() * 4).unwrap(),
+                q_norm: None,
+                k_norm: None,
+                inv_freq: None,
+                k_cache: short_buf.range(0, cache_bytes - 4).unwrap(),
+                v_cache: v_cache.range(0, cache_bytes).unwrap(),
+                q: q_out.range(0, q_out.bytes()).unwrap(),
+                pos: pos_buf.range(0, 4).unwrap(),
+                status: status_buf.range(0, 4).unwrap(),
+            })
+            .is_err()
+        );
+    }
+    // Invalid device pos sets status bit 4 and writes quiet NaN to Q.
+    let (m, n_head, n_kv_head, head_dim, rows) = (1usize, 2usize, 1usize, 128usize, 4usize);
+    let head_bytes = head_dim + (head_dim / 32) * 2;
+    let cache_bytes = rows * n_kv_head * head_bytes;
+    let ld = (n_head + 2 * n_kv_head) * head_dim;
+    let proj_buf = upload_f32s(&ctx, &vec![0.1f32; ld]);
+    let k_cache = ctx.upload(&vec![0u8; cache_bytes]).unwrap();
+    let v_cache = ctx.upload(&vec![0u8; cache_bytes]).unwrap();
+    let q_out = ctx.allocate(n_head * head_dim * 4).unwrap();
+    let pos_buf = ctx.upload(&(-1i32).to_le_bytes()).unwrap();
+    let status_buf = ctx.upload(&0i32.to_le_bytes()).unwrap();
+    ctx.attn_prep_q8(AttnPrepCall {
+        shape: AttnPrepShape {
+            m,
+            n_head,
+            n_kv_head,
+            head_dim,
+            n_rot: 0,
+            has_gate: false,
+            slot: SlotMode::Position,
+            rows,
+            ld,
+        },
+        rope: RopeParams {
+            eps: 1e-6,
+            rope_base: 10_000.0,
+        },
+        proj: proj_buf.range(0, ld * 4).unwrap(),
+        q_norm: None,
+        k_norm: None,
+        inv_freq: None,
+        k_cache: k_cache.range(0, cache_bytes).unwrap(),
+        v_cache: v_cache.range(0, cache_bytes).unwrap(),
+        q: q_out.range(0, q_out.bytes()).unwrap(),
+        pos: pos_buf.range(0, 4).unwrap(),
+        status: status_buf.range(0, 4).unwrap(),
+    })
+    .expect("attn_prep_q8 bad pos");
+    let st = i32::from_le_bytes(status_buf.read(0, 4).unwrap()[..4].try_into().unwrap());
+    assert_eq!(st, ATTN_STATUS_INVALID_STEP_STATE);
+    assert!(
+        read_f32s(&q_out, n_head * head_dim)
+            .iter()
+            .all(|v| v.is_nan())
+    );
+}

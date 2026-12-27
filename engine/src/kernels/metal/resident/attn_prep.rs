@@ -9,13 +9,14 @@ use super::super::context::{Grid, Shared};
 use super::super::frame::Frame;
 use super::super::native::Binding;
 use super::super::{DeviceRange, MetalContext};
-use super::{RANGE_ALIGN, overlaps, require_range};
+use super::{MetalKvFormat, RANGE_ALIGN, kv_head_bytes, overlaps, require_range};
 
 #[cfg(test)]
 mod tests;
 
 const SOURCE: &str = include_str!("../native/attn_prep.metal");
 const KERNEL: &str = "attn_prep";
+const KERNEL_Q8: &str = "attn_prep_q8";
 
 pub(crate) const ATTN_PREP_MAX_TOKENS: usize = 65_535;
 pub(crate) const ATTN_PREP_MAX_HEADS: usize = 256;
@@ -152,20 +153,47 @@ impl MetalContext {
     }
 
     #[cfg(test)]
+    pub(crate) fn attn_prep_q8(&self, call: AttnPrepCall<'_>) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.attn_prep_q8(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    #[cfg(test)]
     pub(crate) fn attn_prep_chunk(&self, call: AttnPrepChunkCall<'_>) -> Result<(), EngError> {
         let mut frame = self.frame();
         frame.attn_prep_chunk(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attn_prep_chunk_q8(&self, call: AttnPrepChunkCall<'_>) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.attn_prep_chunk_q8(call)?;
         frame.drain().map(|_| ())
     }
 }
 
 impl Frame {
     pub(crate) fn attn_prep(&mut self, call: AttnPrepCall<'_>) -> Result<(), EngError> {
+        self.attn_prep_with_format(call, MetalKvFormat::F16)
+    }
+
+    pub(crate) fn attn_prep_q8(&mut self, call: AttnPrepCall<'_>) -> Result<(), EngError> {
+        self.attn_prep_with_format(call, MetalKvFormat::Int8G32)
+    }
+
+    fn attn_prep_with_format(
+        &mut self,
+        call: AttnPrepCall<'_>,
+        kv_format: MetalKvFormat,
+    ) -> Result<(), EngError> {
         let shared = self.shared();
         let plan = plan_attn_prep(
             shared,
             call.shape,
             call.rope,
+            kv_format,
             call.proj,
             call.q_norm,
             call.k_norm,
@@ -178,15 +206,31 @@ impl Frame {
                 status: call.status,
             },
         )?;
-        self.encode_attn_prep(plan)
+        self.encode_attn_prep(plan, kv_format)
     }
 
     pub(crate) fn attn_prep_chunk(&mut self, call: AttnPrepChunkCall<'_>) -> Result<(), EngError> {
+        self.attn_prep_chunk_with_format(call, MetalKvFormat::F16)
+    }
+
+    pub(crate) fn attn_prep_chunk_q8(
+        &mut self,
+        call: AttnPrepChunkCall<'_>,
+    ) -> Result<(), EngError> {
+        self.attn_prep_chunk_with_format(call, MetalKvFormat::Int8G32)
+    }
+
+    fn attn_prep_chunk_with_format(
+        &mut self,
+        call: AttnPrepChunkCall<'_>,
+        kv_format: MetalKvFormat,
+    ) -> Result<(), EngError> {
         let shared = self.shared();
         let plan = plan_attn_prep(
             shared,
             call.shape,
             call.rope,
+            kv_format,
             call.proj,
             call.q_norm,
             call.k_norm,
@@ -196,11 +240,19 @@ impl Frame {
             call.q,
             PosSource::Immediate(call.p0),
         )?;
-        self.encode_attn_prep(plan)
+        self.encode_attn_prep(plan, kv_format)
     }
 
-    fn encode_attn_prep(&mut self, plan: PrepPlan) -> Result<(), EngError> {
-        let kernel = self.shared().kernel(KERNEL, SOURCE)?;
+    fn encode_attn_prep(
+        &mut self,
+        plan: PrepPlan,
+        kv_format: MetalKvFormat,
+    ) -> Result<(), EngError> {
+        let name = match kv_format {
+            MetalKvFormat::F16 => KERNEL,
+            MetalKvFormat::Int8G32 => KERNEL_Q8,
+        };
+        let kernel = self.shared().kernel(name, SOURCE)?;
         let grid: Grid = [plan.head_slots * plan.head_dim, plan.m, 1];
         self.encode(
             &kernel,
@@ -329,6 +381,7 @@ fn plan_attn_prep(
     shared: &Shared,
     s: AttnPrepShape,
     rope: RopeParams,
+    kv_format: MetalKvFormat,
     proj: DeviceRange<'_>,
     q_norm: Option<DeviceRange<'_>>,
     k_norm: Option<DeviceRange<'_>>,
@@ -344,11 +397,11 @@ fn plan_attn_prep(
         .and_then(|v| v.checked_add(row_w))
         .and_then(|v| v.checked_mul(4))
         .ok_or_else(|| EngError::BadRequest("Metal attn_prep proj size overflows".to_owned()))?;
+    let head_bytes = kv_head_bytes(s.head_dim, kv_format);
     let cache_need = s
         .rows
         .checked_mul(s.n_kv_head)
-        .and_then(|v| v.checked_mul(s.head_dim))
-        .and_then(|v| v.checked_mul(2))
+        .and_then(|v| v.checked_mul(head_bytes))
         .ok_or_else(|| EngError::BadRequest("Metal attn_prep cache size overflows".to_owned()))?;
     let q_need =
         s.m.checked_mul(s.n_head)

@@ -45,6 +45,31 @@ pub(crate) mod tail_reduce;
 /// The alignment Metal requires of a bound buffer range.
 pub(super) const RANGE_ALIGN: usize = 4;
 
+/// Cache element format shared by Metal rotary attention prep, decode, and prefill kernels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code, reason = "used by Metal rotary attention kernels on macOS")
+)]
+pub(crate) enum MetalKvFormat {
+    #[default]
+    F16,
+    /// Per-group symmetric signed 8-bit codes (`group=32`) followed by FP16 scales.
+    Int8G32,
+}
+
+/// Bytes occupied by one K or V head row of width `head_dim` under `fmt`.
+#[cfg_attr(
+    not(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")),
+    allow(dead_code, reason = "used by Metal rotary attention kernels on macOS")
+)]
+pub(crate) const fn kv_head_bytes(head_dim: usize, fmt: MetalKvFormat) -> usize {
+    match fmt {
+        MetalKvFormat::F16 => head_dim * 2,
+        MetalKvFormat::Int8G32 => head_dim + (head_dim / 32) * 2,
+    }
+}
+
 /// A range of a call: of this context, at least `need` bytes, at a multiple of `align` bytes
 /// into its buffer.
 pub(super) fn require_range(

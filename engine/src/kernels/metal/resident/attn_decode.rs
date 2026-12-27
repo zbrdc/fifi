@@ -8,32 +8,42 @@ use super::super::context::{Grid, Shared};
 use super::super::frame::Frame;
 use super::super::native::Binding;
 use super::super::{DeviceRange, MetalContext};
-use super::{RANGE_ALIGN, overlaps, require_range};
+use super::{MetalKvFormat, RANGE_ALIGN, kv_head_bytes, overlaps, require_range};
 
 #[cfg(test)]
 mod tests;
 
 const SOURCE: &str = include_str!("../native/attn_decode.metal");
 const KERNEL: &str = "attn_decode";
+const KERNEL_Q8: &str = "attn_decode_q8";
 const KERNEL_REDUCE: &str = "attn_decode_reduce";
 
-fn split_simd_kernel(head_dim: usize) -> &'static str {
-    match head_dim {
-        64 => "attn_decode_split_simd_d64",
-        128 => "attn_decode_split_simd_d128",
-        256 => "attn_decode_split_simd_d256",
+fn split_simd_kernel(head_dim: usize, kv_format: MetalKvFormat) -> &'static str {
+    match (kv_format, head_dim) {
+        (MetalKvFormat::F16, 64) => "attn_decode_split_simd_d64",
+        (MetalKvFormat::F16, 128) => "attn_decode_split_simd_d128",
+        (MetalKvFormat::F16, 256) => "attn_decode_split_simd_d256",
+        (MetalKvFormat::Int8G32, 64) => "attn_decode_split_simd_q8_d64",
+        (MetalKvFormat::Int8G32, 128) => "attn_decode_split_simd_q8_d128",
+        (MetalKvFormat::Int8G32, 256) => "attn_decode_split_simd_q8_d256",
         _ => unreachable!("validated head_dim in {{64, 128, 256}}"),
     }
 }
 
-fn prefill_tiled_kernel(head_dim: usize, bq: usize) -> &'static str {
-    match (bq, head_dim) {
-        (16, 64) => "attn_prefill_q16_d64",
-        (16, 128) => "attn_prefill_q16_d128",
-        (16, 256) => "attn_prefill_q16_d256",
-        (32, 64) => "attn_prefill_q32_d64",
-        (32, 128) => "attn_prefill_q32_d128",
-        (32, 256) => "attn_prefill_q32_d256",
+fn prefill_tiled_kernel(head_dim: usize, bq: usize, kv_format: MetalKvFormat) -> &'static str {
+    match (kv_format, bq, head_dim) {
+        (MetalKvFormat::F16, 16, 64) => "attn_prefill_q16_d64",
+        (MetalKvFormat::F16, 16, 128) => "attn_prefill_q16_d128",
+        (MetalKvFormat::F16, 16, 256) => "attn_prefill_q16_d256",
+        (MetalKvFormat::F16, 32, 64) => "attn_prefill_q32_d64",
+        (MetalKvFormat::F16, 32, 128) => "attn_prefill_q32_d128",
+        (MetalKvFormat::F16, 32, 256) => "attn_prefill_q32_d256",
+        (MetalKvFormat::Int8G32, 16, 64) => "attn_prefill_q16_q8_d64",
+        (MetalKvFormat::Int8G32, 16, 128) => "attn_prefill_q16_q8_d128",
+        (MetalKvFormat::Int8G32, 16, 256) => "attn_prefill_q16_q8_d256",
+        (MetalKvFormat::Int8G32, 32, 64) => "attn_prefill_q32_q8_d64",
+        (MetalKvFormat::Int8G32, 32, 128) => "attn_prefill_q32_q8_d128",
+        (MetalKvFormat::Int8G32, 32, 256) => "attn_prefill_q32_q8_d256",
         _ => unreachable!("validated prefill tile geometry"),
     }
 }
@@ -226,9 +236,46 @@ impl MetalContext {
     }
 
     #[cfg(test)]
+    pub(crate) fn attn_decode_q8(&self, call: AttnDecodeCall<'_>) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.attn_decode_q8(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    #[cfg(test)]
     pub(crate) fn attn_decode_split(&self, call: AttnDecodeSplitCall<'_>) -> Result<(), EngError> {
         let mut frame = self.frame();
         frame.attn_decode_split(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attn_decode_split_q8(
+        &self,
+        call: AttnDecodeSplitCall<'_>,
+    ) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.attn_decode_split_q8(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attn_decode_chunk_q8(
+        &self,
+        call: AttnDecodeChunkCall<'_>,
+    ) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.attn_decode_chunk_q8(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attn_decode_chunk_split_q8(
+        &self,
+        call: AttnDecodeChunkSplitCall<'_>,
+    ) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.attn_decode_chunk_split_q8(call)?;
         frame.drain().map(|_| ())
     }
 
@@ -244,6 +291,7 @@ impl MetalContext {
             call.shape,
             call.span,
             call.scale,
+            MetalKvFormat::F16,
             call.q,
             call.proj,
             call.k_cache,
@@ -253,18 +301,31 @@ impl MetalContext {
             call.out,
             1,
         )?;
-        frame.encode_attn_prefill_tiled(plan, bq)?;
+        frame.encode_attn_prefill_tiled(plan, bq, MetalKvFormat::F16)?;
         frame.drain().map(|_| ())
     }
 }
 
 impl Frame {
     pub(crate) fn attn_decode(&mut self, call: AttnDecodeCall<'_>) -> Result<(), EngError> {
+        self.attn_decode_with_format(call, MetalKvFormat::F16)
+    }
+
+    pub(crate) fn attn_decode_q8(&mut self, call: AttnDecodeCall<'_>) -> Result<(), EngError> {
+        self.attn_decode_with_format(call, MetalKvFormat::Int8G32)
+    }
+
+    fn attn_decode_with_format(
+        &mut self,
+        call: AttnDecodeCall<'_>,
+        kv_format: MetalKvFormat,
+    ) -> Result<(), EngError> {
         let plan = plan_attn_decode(
             self.shared(),
             call.shape,
             call.span,
             call.scale,
+            kv_format,
             call.q,
             call.proj,
             call.k_cache,
@@ -274,15 +335,30 @@ impl Frame {
             call.out,
             1,
         )?;
-        self.encode_attn_decode(plan)
+        self.encode_attn_decode(plan, kv_format)
     }
 
     pub(crate) fn attn_decode_split(
         &mut self,
         call: AttnDecodeSplitCall<'_>,
     ) -> Result<(), EngError> {
+        self.attn_decode_split_with_format(call, MetalKvFormat::F16)
+    }
+
+    pub(crate) fn attn_decode_split_q8(
+        &mut self,
+        call: AttnDecodeSplitCall<'_>,
+    ) -> Result<(), EngError> {
+        self.attn_decode_split_with_format(call, MetalKvFormat::Int8G32)
+    }
+
+    fn attn_decode_split_with_format(
+        &mut self,
+        call: AttnDecodeSplitCall<'_>,
+        kv_format: MetalKvFormat,
+    ) -> Result<(), EngError> {
         if call.n_splits <= 1 {
-            return self.attn_decode(call.call);
+            return self.attn_decode_with_format(call.call, kv_format);
         }
         let c = call.call;
         let part_need =
@@ -307,6 +383,7 @@ impl Frame {
             c.shape,
             c.span,
             c.scale,
+            kv_format,
             c.q,
             c.proj,
             c.k_cache,
@@ -316,18 +393,34 @@ impl Frame {
             c.out,
             call.n_splits,
         )?;
-        self.encode_attn_decode_split(plan, call.part.binding(), call.n_splits)
+        self.encode_attn_decode_split(plan, call.part.binding(), call.n_splits, kv_format)
     }
 
     pub(crate) fn attn_decode_chunk(
         &mut self,
         call: AttnDecodeChunkCall<'_>,
     ) -> Result<(), EngError> {
+        self.attn_decode_chunk_with_format(call, MetalKvFormat::F16)
+    }
+
+    pub(crate) fn attn_decode_chunk_q8(
+        &mut self,
+        call: AttnDecodeChunkCall<'_>,
+    ) -> Result<(), EngError> {
+        self.attn_decode_chunk_with_format(call, MetalKvFormat::Int8G32)
+    }
+
+    fn attn_decode_chunk_with_format(
+        &mut self,
+        call: AttnDecodeChunkCall<'_>,
+        kv_format: MetalKvFormat,
+    ) -> Result<(), EngError> {
         let plan = plan_attn_decode(
             self.shared(),
             call.shape,
             call.span,
             call.scale,
+            kv_format,
             call.q,
             call.proj,
             call.k_cache,
@@ -337,15 +430,30 @@ impl Frame {
             call.out,
             1,
         )?;
-        self.encode_attn_decode(plan)
+        self.encode_attn_decode(plan, kv_format)
     }
 
     pub(crate) fn attn_decode_chunk_split(
         &mut self,
         call: AttnDecodeChunkSplitCall<'_>,
     ) -> Result<(), EngError> {
+        self.attn_decode_chunk_split_with_format(call, MetalKvFormat::F16)
+    }
+
+    pub(crate) fn attn_decode_chunk_split_q8(
+        &mut self,
+        call: AttnDecodeChunkSplitCall<'_>,
+    ) -> Result<(), EngError> {
+        self.attn_decode_chunk_split_with_format(call, MetalKvFormat::Int8G32)
+    }
+
+    fn attn_decode_chunk_split_with_format(
+        &mut self,
+        call: AttnDecodeChunkSplitCall<'_>,
+        kv_format: MetalKvFormat,
+    ) -> Result<(), EngError> {
         if call.n_splits <= 1 {
-            return self.attn_decode_chunk(call.call);
+            return self.attn_decode_chunk_with_format(call.call, kv_format);
         }
         let c = call.call;
         let part_need =
@@ -370,6 +478,7 @@ impl Frame {
             c.shape,
             c.span,
             c.scale,
+            kv_format,
             c.q,
             c.proj,
             c.k_cache,
@@ -379,21 +488,33 @@ impl Frame {
             c.out,
             call.n_splits,
         )?;
-        self.encode_attn_decode_split(plan, call.part.binding(), call.n_splits)
+        self.encode_attn_decode_split(plan, call.part.binding(), call.n_splits, kv_format)
     }
 
-    fn encode_attn_decode(&mut self, plan: DecodePlan) -> Result<(), EngError> {
+    fn encode_attn_decode(
+        &mut self,
+        plan: DecodePlan,
+        kv_format: MetalKvFormat,
+    ) -> Result<(), EngError> {
         if plan.m >= 16 {
-            return match plan.head_dim {
-                128 => self.encode_attn_prefill_dsplit(plan, "attn_prefill_dsplit_q16_d128", 16),
-                256 => self.encode_attn_prefill_dsplit(plan, "attn_prefill_dsplit_q8_d256", 8),
+            return match (kv_format, plan.head_dim) {
+                (MetalKvFormat::F16, 128) => {
+                    self.encode_attn_prefill_dsplit(plan, "attn_prefill_dsplit_q16_d128", 16)
+                }
+                (MetalKvFormat::F16, 256) => {
+                    self.encode_attn_prefill_dsplit(plan, "attn_prefill_dsplit_q8_d256", 8)
+                }
                 _ => {
                     let bq = prefill_tile_bq(plan.m);
-                    self.encode_attn_prefill_tiled(plan, bq)
+                    self.encode_attn_prefill_tiled(plan, bq, kv_format)
                 }
             };
         }
-        let kernel = self.shared().kernel(KERNEL, SOURCE)?;
+        let name = match kv_format {
+            MetalKvFormat::F16 => KERNEL,
+            MetalKvFormat::Int8G32 => KERNEL_Q8,
+        };
+        let kernel = self.shared().kernel(name, SOURCE)?;
         let grid: Grid = [plan.gqa_grid_x(), plan.m, 1];
         self.encode(
             &kernel,
@@ -425,10 +546,15 @@ impl Frame {
         )
     }
 
-    fn encode_attn_prefill_tiled(&mut self, plan: DecodePlan, bq: usize) -> Result<(), EngError> {
+    fn encode_attn_prefill_tiled(
+        &mut self,
+        plan: DecodePlan,
+        bq: usize,
+        kv_format: MetalKvFormat,
+    ) -> Result<(), EngError> {
         let kernel = self
             .shared()
-            .kernel(prefill_tiled_kernel(plan.head_dim, bq), SOURCE)?;
+            .kernel(prefill_tiled_kernel(plan.head_dim, bq, kv_format), SOURCE)?;
         let threads = (bq / 8) * 32;
         let q_blocks = plan.m.div_ceil(bq);
         let grid: Grid = [plan.n_head * threads, q_blocks, 1];
@@ -447,10 +573,11 @@ impl Frame {
         plan: DecodePlan,
         part: Binding,
         n_splits: usize,
+        kv_format: MetalKvFormat,
     ) -> Result<(), EngError> {
         let split_kernel = self
             .shared()
-            .kernel(split_simd_kernel(plan.head_dim), SOURCE)?;
+            .kernel(split_simd_kernel(plan.head_dim, kv_format), SOURCE)?;
         let reduce_kernel = self.shared().kernel(KERNEL_REDUCE, SOURCE)?;
         let params = plan.params.bytes();
         // bindings: [q(0), proj(1), k_cache(2), v_cache(3), kv_len(4), sinks(5), out(6)]
@@ -528,6 +655,7 @@ fn validate_attn_decode_geometry(s: AttnShape, span: AttnSpan, scale: f32) -> Re
 fn validate_attn_decode_required_ranges(
     shared: &Shared,
     s: AttnShape,
+    kv_format: MetalKvFormat,
     q: &DeviceRange<'_>,
     k_cache: &DeviceRange<'_>,
     v_cache: &DeviceRange<'_>,
@@ -538,11 +666,11 @@ fn validate_attn_decode_required_ranges(
             .and_then(|v| v.checked_mul(s.head_dim))
             .and_then(|v| v.checked_mul(4))
             .ok_or_else(|| EngError::BadRequest("Metal attn_decode q size overflows".to_owned()))?;
+    let head_bytes = kv_head_bytes(s.head_dim, kv_format);
     let cache_need = s
         .cache_rows
         .checked_mul(s.n_kv_head)
-        .and_then(|v| v.checked_mul(s.head_dim))
-        .and_then(|v| v.checked_mul(2))
+        .and_then(|v| v.checked_mul(head_bytes))
         .ok_or_else(|| EngError::BadRequest("Metal attn_decode cache size overflows".to_owned()))?;
 
     require_range(shared, "q", q, q_need, RANGE_ALIGN)?;
@@ -639,6 +767,7 @@ fn plan_attn_decode(
     s: AttnShape,
     span: AttnSpan,
     scale: f32,
+    kv_format: MetalKvFormat,
     q: DeviceRange<'_>,
     proj: Option<DeviceRange<'_>>,
     k_cache: DeviceRange<'_>,
@@ -649,7 +778,7 @@ fn plan_attn_decode(
     n_splits: usize,
 ) -> Result<DecodePlan, EngError> {
     validate_attn_decode_geometry(s, span, scale)?;
-    validate_attn_decode_required_ranges(shared, s, &q, &k_cache, &v_cache, &out)?;
+    validate_attn_decode_required_ranges(shared, s, kv_format, &q, &k_cache, &v_cache, &out)?;
 
     let mut flags = 0u32;
     let (proj_range, ld, sinks_range) =

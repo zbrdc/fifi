@@ -6218,12 +6218,7 @@ impl Device for Metal {
         part: &MetalBuffer,
         attended: MetalRange<'_>,
     ) -> Result<(), EngError> {
-        if q8.is_some() {
-            return Err(EngError::BadRequest(format!(
-                "{}: Metal Q8 rotary attention is not implemented",
-                io.family
-            )));
-        }
+        let use_q8 = metal_rotary_use_q8(io.family, q8)?;
         let (q_norm, k_norm) = match norms {
             Some((q_norm, k_norm)) => (Some(q_norm), Some(k_norm)),
             None => (None, None),
@@ -6279,141 +6274,58 @@ impl Device for Metal {
                 pos,
                 kv_len,
                 status,
-            } => {
-                frame.attn_prep(MetalAttnPrepCall {
-                    shape: prep_shape,
-                    rope,
-                    proj,
-                    q_norm,
-                    k_norm,
-                    inv_freq,
-                    k_cache,
-                    v_cache,
-                    q: query,
-                    pos,
-                    status,
-                })?;
-                if n == 1
-                    && cache.window.is_none()
-                    && super::derived_attention::metal_runtime::encode_active_decode_if_ready(
-                        &mut frame,
-                        cache.slot,
-                        dims.kv_heads,
-                        dims.heads / dims.kv_heads,
-                        dims.head_dim,
-                        cache_rows,
-                        dims.scale,
-                        ld,
-                        query,
-                        k_cache,
-                        v_cache,
-                        kv_len,
-                        sinks,
-                        has_gate.then_some(proj),
-                        attended,
-                        status,
-                    )?
-                {
-                    return Ok(());
-                }
-                let call = MetalAttnDecodeCall {
-                    shape: decode_shape,
-                    span,
-                    scale: dims.scale,
-                    q: query,
-                    proj: has_gate.then_some(proj),
-                    k_cache,
-                    v_cache,
-                    kv_len,
-                    sinks,
-                    out: attended,
-                };
-                let n_splits = (dims.row_splits / n).max(1);
-                if n_splits > 1 {
-                    let part_bytes =
-                        metal_attn_decode_part_bytes(n, dims.heads, dims.head_dim, n_splits)?;
-                    frame.attn_decode_split(MetalAttnDecodeSplitCall {
-                        call,
-                        part: part.range(0, part_bytes)?,
-                        n_splits,
-                    })
-                } else {
-                    frame.attn_decode(call)
-                }
-            }
-            attend::At::Chunk { p0, .. } => {
-                frame.attn_prep_chunk(MetalAttnPrepChunkCall {
-                    shape: prep_shape,
-                    rope,
-                    p0,
-                    proj,
-                    q_norm,
-                    k_norm,
-                    inv_freq,
-                    k_cache,
-                    v_cache,
-                    q: query,
-                })?;
-                if cache.window.is_none() {
-                    super::derived_attention::metal_runtime::encode_capture_q_if_active(
-                        &mut frame,
-                        cache.slot,
-                        dims.kv_heads,
-                        dims.heads / dims.kv_heads,
-                        dims.head_dim,
-                        n,
-                        &query,
-                    )?;
-                    if super::derived_attention::metal_runtime::encode_active_prefill_if_ready(
-                        &mut frame,
-                        cache.slot,
-                        dims.kv_heads,
-                        dims.heads / dims.kv_heads,
-                        dims.head_dim,
-                        cache_rows,
-                        p0,
-                        n,
-                        dims.scale,
-                        ld,
-                        query,
-                        k_cache,
-                        v_cache,
-                        sinks,
-                        has_gate.then_some(proj),
-                        attended,
-                    )? {
-                        return Ok(());
-                    }
-                }
-                let call = MetalAttnDecodeChunkCall {
-                    shape: decode_shape,
-                    span,
-                    scale: dims.scale,
-                    kv_len: p0 + 1,
-                    q: query,
-                    proj: has_gate.then_some(proj),
-                    k_cache,
-                    v_cache,
-                    sinks,
-                    out: attended,
-                };
-                let n_splits = if p0 + n >= 256 {
-                    (dims.row_splits / n).max(1)
-                } else {
-                    1
-                };
-                if n_splits > 1 {
-                    let part_bytes =
-                        metal_attn_decode_part_bytes(n, dims.heads, dims.head_dim, n_splits)?;
-                    frame.attn_decode_chunk_split(MetalAttnDecodeChunkSplitCall {
-                        call,
-                        part: part.range(0, part_bytes)?,
-                        n_splits,
-                    })
-                } else {
-                    frame.attn_decode_chunk(call)
-                }
-            }
+            } => encode_metal_attn_row(
+                &mut frame,
+                use_q8,
+                dims,
+                cache.slot,
+                cache.window.is_none(),
+                n,
+                ld,
+                has_gate,
+                prep_shape,
+                rope,
+                decode_shape,
+                span,
+                proj,
+                q_norm,
+                k_norm,
+                inv_freq,
+                k_cache,
+                v_cache,
+                query,
+                part,
+                sinks,
+                attended,
+                pos,
+                kv_len,
+                status,
+            ),
+            attend::At::Chunk { p0, .. } => encode_metal_attn_chunk(
+                &mut frame,
+                use_q8,
+                dims,
+                cache.slot,
+                cache.window.is_none(),
+                n,
+                p0,
+                ld,
+                has_gate,
+                prep_shape,
+                rope,
+                decode_shape,
+                span,
+                proj,
+                q_norm,
+                k_norm,
+                inv_freq,
+                k_cache,
+                v_cache,
+                query,
+                part,
+                sinks,
+                attended,
+            ),
         }
     }
 
@@ -6771,6 +6683,240 @@ fn metal_mla_attend(
         done += piece;
     }
     Ok(())
+}
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+fn metal_rotary_use_q8(
+    family: &str,
+    q8: Option<attend::Q8Attend<'_, Metal>>,
+) -> Result<bool, EngError> {
+    let Some(cfg) = q8 else {
+        return Ok(false);
+    };
+    let is_int8_g32 = cfg.k_format == super::layout::KV_INT8_G32
+        && cfg.v_format == super::layout::KV_INT8_G32
+        && cfg.kv_transform == crate::family::kv_format::KvTransformMeta::NONE;
+    if !is_int8_g32 {
+        return Err(EngError::BadRequest(format!(
+            "{family}: Metal rotary attention only supports F16 or Int8G32 without transform (got k={:?}, v={:?})",
+            cfg.k_format, cfg.v_format
+        )));
+    }
+    Ok(true)
+}
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+#[allow(clippy::too_many_arguments)]
+fn encode_metal_attn_row(
+    frame: &mut crate::kernels::metal::Frame,
+    use_q8: bool,
+    dims: attend::Dims,
+    slot: usize,
+    is_full: bool,
+    n: usize,
+    ld: usize,
+    has_gate: bool,
+    prep_shape: MetalAttnPrepShape,
+    rope: MetalRopeParams,
+    decode_shape: MetalAttnShape,
+    span: MetalAttnSpan,
+    proj: MetalRange<'_>,
+    q_norm: Option<MetalRange<'_>>,
+    k_norm: Option<MetalRange<'_>>,
+    inv_freq: Option<MetalRange<'_>>,
+    k_cache: MetalRange<'_>,
+    v_cache: MetalRange<'_>,
+    query: MetalRange<'_>,
+    part: &MetalBuffer,
+    sinks: Option<MetalRange<'_>>,
+    attended: MetalRange<'_>,
+    pos: MetalRange<'_>,
+    kv_len: MetalRange<'_>,
+    status: MetalRange<'_>,
+) -> Result<(), EngError> {
+    let prep_call = MetalAttnPrepCall {
+        shape: prep_shape,
+        rope,
+        proj,
+        q_norm,
+        k_norm,
+        inv_freq,
+        k_cache,
+        v_cache,
+        q: query,
+        pos,
+        status,
+    };
+    if use_q8 {
+        frame.attn_prep_q8(prep_call)?;
+    } else {
+        frame.attn_prep(prep_call)?;
+    }
+    if !use_q8
+        && n == 1
+        && is_full
+        && super::derived_attention::metal_runtime::encode_active_decode_if_ready(
+            frame,
+            slot,
+            dims.kv_heads,
+            dims.heads / dims.kv_heads,
+            dims.head_dim,
+            decode_shape.cache_rows,
+            dims.scale,
+            ld,
+            query,
+            k_cache,
+            v_cache,
+            kv_len,
+            sinks,
+            has_gate.then_some(proj),
+            attended,
+            status,
+        )?
+    {
+        return Ok(());
+    }
+    let call = MetalAttnDecodeCall {
+        shape: decode_shape,
+        span,
+        scale: dims.scale,
+        q: query,
+        proj: has_gate.then_some(proj),
+        k_cache,
+        v_cache,
+        kv_len,
+        sinks,
+        out: attended,
+    };
+    let n_splits = (dims.row_splits / n).max(1);
+    if n_splits > 1 {
+        let part_bytes = metal_attn_decode_part_bytes(n, dims.heads, dims.head_dim, n_splits)?;
+        let split_call = MetalAttnDecodeSplitCall {
+            call,
+            part: part.range(0, part_bytes)?,
+            n_splits,
+        };
+        if use_q8 {
+            frame.attn_decode_split_q8(split_call)
+        } else {
+            frame.attn_decode_split(split_call)
+        }
+    } else if use_q8 {
+        frame.attn_decode_q8(call)
+    } else {
+        frame.attn_decode(call)
+    }
+}
+
+#[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+#[allow(clippy::too_many_arguments)]
+fn encode_metal_attn_chunk(
+    frame: &mut crate::kernels::metal::Frame,
+    use_q8: bool,
+    dims: attend::Dims,
+    slot: usize,
+    is_full: bool,
+    n: usize,
+    p0: usize,
+    ld: usize,
+    has_gate: bool,
+    prep_shape: MetalAttnPrepShape,
+    rope: MetalRopeParams,
+    decode_shape: MetalAttnShape,
+    span: MetalAttnSpan,
+    proj: MetalRange<'_>,
+    q_norm: Option<MetalRange<'_>>,
+    k_norm: Option<MetalRange<'_>>,
+    inv_freq: Option<MetalRange<'_>>,
+    k_cache: MetalRange<'_>,
+    v_cache: MetalRange<'_>,
+    query: MetalRange<'_>,
+    part: &MetalBuffer,
+    sinks: Option<MetalRange<'_>>,
+    attended: MetalRange<'_>,
+) -> Result<(), EngError> {
+    let prep_call = MetalAttnPrepChunkCall {
+        shape: prep_shape,
+        rope,
+        p0,
+        proj,
+        q_norm,
+        k_norm,
+        inv_freq,
+        k_cache,
+        v_cache,
+        q: query,
+    };
+    if use_q8 {
+        frame.attn_prep_chunk_q8(prep_call)?;
+    } else {
+        frame.attn_prep_chunk(prep_call)?;
+    }
+    if !use_q8 && is_full {
+        super::derived_attention::metal_runtime::encode_capture_q_if_active(
+            frame,
+            slot,
+            dims.kv_heads,
+            dims.heads / dims.kv_heads,
+            dims.head_dim,
+            n,
+            &query,
+        )?;
+        if super::derived_attention::metal_runtime::encode_active_prefill_if_ready(
+            frame,
+            slot,
+            dims.kv_heads,
+            dims.heads / dims.kv_heads,
+            dims.head_dim,
+            decode_shape.cache_rows,
+            p0,
+            n,
+            dims.scale,
+            ld,
+            query,
+            k_cache,
+            v_cache,
+            sinks,
+            has_gate.then_some(proj),
+            attended,
+        )? {
+            return Ok(());
+        }
+    }
+    let call = MetalAttnDecodeChunkCall {
+        shape: decode_shape,
+        span,
+        scale: dims.scale,
+        kv_len: p0 + 1,
+        q: query,
+        proj: has_gate.then_some(proj),
+        k_cache,
+        v_cache,
+        sinks,
+        out: attended,
+    };
+    let n_splits = if p0 + n >= 256 {
+        (dims.row_splits / n).max(1)
+    } else {
+        1
+    };
+    if n_splits > 1 {
+        let part_bytes = metal_attn_decode_part_bytes(n, dims.heads, dims.head_dim, n_splits)?;
+        let split_call = MetalAttnDecodeChunkSplitCall {
+            call,
+            part: part.range(0, part_bytes)?,
+            n_splits,
+        };
+        if use_q8 {
+            frame.attn_decode_chunk_split_q8(split_call)
+        } else {
+            frame.attn_decode_chunk_split(split_call)
+        }
+    } else if use_q8 {
+        frame.attn_decode_chunk_q8(call)
+    } else {
+        frame.attn_decode_chunk(call)
+    }
 }
 
 #[cfg(all(test, feature = "native-cuda"))]

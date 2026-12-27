@@ -887,3 +887,266 @@ fn attn_prefill_tiled_q16_and_q32_match_cpu_across_dims_tails_windows_and_sinks(
         }
     }
 }
+
+fn upload_int8_g32(
+    ctx: &MetalContext,
+    rows: usize,
+    n_kv_head: usize,
+    head_dim: usize,
+    values: &[f32],
+) -> (DeviceBuffer, Vec<f32>) {
+    let head_bytes = head_dim + (head_dim / 32) * 2;
+    let mut raw = vec![0u8; rows * n_kv_head * head_bytes];
+    let mut dequant = vec![0.0f32; values.len()];
+    for row in 0..rows {
+        for kh in 0..n_kv_head {
+            let src_base = (row * n_kv_head + kh) * head_dim;
+            let dst_base = (row * n_kv_head + kh) * head_bytes;
+            for g in 0..(head_dim / 32) {
+                let chunk = &values[src_base + g * 32..src_base + (g + 1) * 32];
+                let mag = chunk.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+                let scale = f16::from_f32(mag / 127.0);
+                let sb = scale.to_bits();
+                raw[dst_base + head_dim + g * 2..dst_base + head_dim + g * 2 + 2]
+                    .copy_from_slice(&sb.to_le_bytes());
+                let sf = scale.to_f32();
+                for (i, &x) in chunk.iter().enumerate() {
+                    let code = if sb != 0 {
+                        (x / sf).round_ties_even().clamp(-127.0, 127.0) as i8
+                    } else {
+                        0
+                    };
+                    raw[dst_base + g * 32 + i] = code as u8;
+                    dequant[src_base + g * 32 + i] = (code as f32) * sf;
+                }
+            }
+        }
+    }
+    (ctx.upload(&raw).expect("upload int8_g32"), dequant)
+}
+
+#[test]
+fn attn_decode_q8_scalar_split_and_tiled_prefill_match_cpu_reference() {
+    use super::AttnDecodeChunkSplitCall;
+    let ctx = MetalContext::new().expect("Metal context");
+    for &hd in &[64usize, 128usize, 256usize] {
+        let (n_head, n_kv_head, cache_rows) = (8usize, 2usize, 40usize);
+        let scale = (hd as f32).sqrt().recip();
+        let k_vals: Vec<f32> = (0..cache_rows * n_kv_head * hd)
+            .map(|i| (((i * 23 + 5) % 41) as f32 - 20.0) * 0.04)
+            .collect();
+        let v_vals: Vec<f32> = (0..cache_rows * n_kv_head * hd)
+            .map(|i| (((i * 19 + 3) % 37) as f32 - 18.0) * 0.05)
+            .collect();
+        let (k_buf, k_dq) = upload_int8_g32(&ctx, cache_rows, n_kv_head, hd, &k_vals);
+        let (v_buf, v_dq) = upload_int8_g32(&ctx, cache_rows, n_kv_head, hd, &v_vals);
+        let sinks: Vec<f32> = (0..n_head).map(|h| -0.5 + h as f32 * 0.1).collect();
+        let sinks_buf = upload_f32s(&ctx, &sinks);
+
+        // 1. Scalar + split-KV decode with SWA ring, sinks, and gate.
+        let (m, kv_len, window, ring) = (1usize, 37usize, 17usize, 24usize);
+        let ld = n_head * 2 * hd + 4;
+        let q: Vec<f32> = (0..m * n_head * hd)
+            .map(|i| (((i * 17 + 9) % 23) as f32 - 11.0) * 0.07)
+            .collect();
+        let proj: Vec<f32> = (0..m * ld)
+            .map(|i| (((i * 13 + 7) % 19) as f32 - 9.0) * 0.1)
+            .collect();
+        let q_buf = upload_f32s(&ctx, &q);
+        let proj_buf = upload_f32s(&ctx, &proj);
+        let kv_buf = ctx.upload(&(kv_len as i32).to_le_bytes()).unwrap();
+        let out_buf = ctx.allocate(q_buf.bytes()).unwrap();
+        let shape = AttnShape {
+            m,
+            n_head,
+            n_kv_head,
+            head_dim: hd,
+            cache_rows,
+            ld,
+        };
+        let span = AttnSpan { window, ring };
+        let call = AttnDecodeCall {
+            shape,
+            span,
+            scale,
+            q: q_buf.range(0, q_buf.bytes()).unwrap(),
+            proj: Some(proj_buf.range(0, proj_buf.bytes()).unwrap()),
+            k_cache: k_buf.range(0, k_buf.bytes()).unwrap(),
+            v_cache: v_buf.range(0, v_buf.bytes()).unwrap(),
+            kv_len: kv_buf.range(0, 4).unwrap(),
+            sinks: Some(sinks_buf.range(0, sinks_buf.bytes()).unwrap()),
+            out: out_buf.range(0, out_buf.bytes()).unwrap(),
+        };
+        let want = cpu_attn_decode(
+            shape,
+            span,
+            scale,
+            &q,
+            Some(&proj),
+            &k_dq,
+            &v_dq,
+            kv_len,
+            Some(&sinks),
+        );
+        ctx.attn_decode_q8(call).expect("attn_decode_q8");
+        for (i, (&g, &w)) in read_f32s(&out_buf, q.len()).iter().zip(&want).enumerate() {
+            assert!((g - w).abs() <= 1e-4, "scalar q8 d={hd} i={i}: {g} vs {w}");
+        }
+        let n_splits = 4usize;
+        let part_buf = ctx
+            .allocate(attn_decode_part_bytes(m, n_head, hd, n_splits).unwrap())
+            .unwrap();
+        ctx.attn_decode_split_q8(AttnDecodeSplitCall {
+            call,
+            part: part_buf.range(0, part_buf.bytes()).unwrap(),
+            n_splits,
+        })
+        .expect("attn_decode_split_q8");
+        for (i, (&g, &w)) in read_f32s(&out_buf, q.len()).iter().zip(&want).enumerate() {
+            assert!((g - w).abs() <= 1e-4, "split q8 d={hd} i={i}: {g} vs {w}");
+        }
+
+        // 2. Tiled prefill q16 (m=16) and q32 (m=28) with linear causal mask + gate + sinks.
+        for &mp in &[16usize, 28usize] {
+            let qp: Vec<f32> = (0..mp * n_head * hd)
+                .map(|i| (((i * 29 + 3) % 27) as f32 - 13.0) * 0.06)
+                .collect();
+            let pp: Vec<f32> = (0..mp * ld)
+                .map(|i| (((i * 11 + 5) % 17) as f32 - 8.0) * 0.1)
+                .collect();
+            let qp_buf = upload_f32s(&ctx, &qp);
+            let pp_buf = upload_f32s(&ctx, &pp);
+            let outp_buf = ctx.allocate(qp_buf.bytes()).unwrap();
+            let sp = AttnShape { m: mp, ..shape };
+            let ccall = AttnDecodeChunkCall {
+                shape: sp,
+                span: AttnSpan::FULL,
+                scale,
+                kv_len: 5,
+                q: qp_buf.range(0, qp_buf.bytes()).unwrap(),
+                proj: Some(pp_buf.range(0, pp_buf.bytes()).unwrap()),
+                k_cache: k_buf.range(0, k_buf.bytes()).unwrap(),
+                v_cache: v_buf.range(0, v_buf.bytes()).unwrap(),
+                sinks: Some(sinks_buf.range(0, sinks_buf.bytes()).unwrap()),
+                out: outp_buf.range(0, outp_buf.bytes()).unwrap(),
+            };
+            let wantp = cpu_attn_decode(
+                sp,
+                AttnSpan::FULL,
+                scale,
+                &qp,
+                Some(&pp),
+                &k_dq,
+                &v_dq,
+                5,
+                Some(&sinks),
+            );
+            ctx.attn_decode_chunk_q8(ccall)
+                .expect("attn_decode_chunk_q8");
+            for (i, (&g, &w)) in read_f32s(&outp_buf, qp.len())
+                .iter()
+                .zip(&wantp)
+                .enumerate()
+            {
+                assert!(
+                    (g - w).abs() <= 5e-3,
+                    "prefill q8 d={hd} m={mp} i={i}: {g} vs {w}"
+                );
+            }
+            let pbuf = ctx
+                .allocate(attn_decode_part_bytes(mp, n_head, hd, 2).unwrap())
+                .unwrap();
+            ctx.attn_decode_chunk_split_q8(AttnDecodeChunkSplitCall {
+                call: ccall,
+                part: pbuf.range(0, pbuf.bytes()).unwrap(),
+                n_splits: 2,
+            })
+            .expect("attn_decode_chunk_split_q8");
+            for (i, (&g, &w)) in read_f32s(&outp_buf, qp.len())
+                .iter()
+                .zip(&wantp)
+                .enumerate()
+            {
+                assert!(
+                    (g - w).abs() <= 1e-4,
+                    "chunk_split q8 d={hd} m={mp} i={i}: {g} vs {w}"
+                );
+            }
+        }
+
+        // 2b. Tiled prefill q16 (m=16) with SWA ring wrap (window=8, ring=24, kv_len=20).
+        {
+            let (mp, kv_len_r) = (16usize, 20usize);
+            let swa_span = AttnSpan {
+                window: 8,
+                ring: 24,
+            };
+            let qp: Vec<f32> = (0..mp * n_head * hd)
+                .map(|i| (((i * 31 + 11) % 23) as f32 - 11.0) * 0.06)
+                .collect();
+            let pp: Vec<f32> = (0..mp * ld)
+                .map(|i| (((i * 19 + 3) % 17) as f32 - 8.0) * 0.1)
+                .collect();
+            let qp_buf = upload_f32s(&ctx, &qp);
+            let pp_buf = upload_f32s(&ctx, &pp);
+            let outp_buf = ctx.allocate(qp_buf.bytes()).unwrap();
+            let sp = AttnShape { m: mp, ..shape };
+            let rcall = AttnDecodeChunkCall {
+                shape: sp,
+                span: swa_span,
+                scale,
+                kv_len: kv_len_r,
+                q: qp_buf.range(0, qp_buf.bytes()).unwrap(),
+                proj: Some(pp_buf.range(0, pp_buf.bytes()).unwrap()),
+                k_cache: k_buf.range(0, k_buf.bytes()).unwrap(),
+                v_cache: v_buf.range(0, v_buf.bytes()).unwrap(),
+                sinks: Some(sinks_buf.range(0, sinks_buf.bytes()).unwrap()),
+                out: outp_buf.range(0, outp_buf.bytes()).unwrap(),
+            };
+            let wantr = cpu_attn_decode(
+                sp,
+                swa_span,
+                scale,
+                &qp,
+                Some(&pp),
+                &k_dq,
+                &v_dq,
+                kv_len_r,
+                Some(&sinks),
+            );
+            ctx.attn_decode_chunk_q8(rcall)
+                .expect("attn_decode_chunk_q8 swa ring");
+            for (i, (&g, &w)) in read_f32s(&outp_buf, qp.len())
+                .iter()
+                .zip(&wantr)
+                .enumerate()
+            {
+                assert!(
+                    (g - w).abs() <= 5e-3,
+                    "prefill q8 swa ring d={hd} i={i}: {g} vs {w}"
+                );
+            }
+        }
+
+        // 3. Invalid kv_len=0 writes quiet NaN, and undersized cache is rejected.
+        let bad_kv = ctx.upload(&0i32.to_le_bytes()).unwrap();
+        ctx.attn_decode_q8(AttnDecodeCall {
+            kv_len: bad_kv.range(0, 4).unwrap(),
+            ..call
+        })
+        .expect("bad kv_len q8");
+        assert!(
+            read_f32s(&out_buf, q.len())
+                .iter()
+                .all(|v| v.to_bits() == 0x7fc0_0000)
+        );
+        let short_k = ctx.allocate(k_buf.bytes() - 4).unwrap();
+        assert!(
+            ctx.attn_decode_q8(AttnDecodeCall {
+                k_cache: short_k.range(0, short_k.bytes()).unwrap(),
+                ..call
+            })
+            .is_err()
+        );
+    }
+}

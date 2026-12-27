@@ -173,6 +173,31 @@ pub(crate) struct MetalDiskTierSpec<'a> {
     pub(crate) default_on: bool,
 }
 
+/// Rewrites `numeric_path` so disk-tier cache keys isolate distinct Metal KV cache formats.
+#[cfg_attr(
+    not(any(
+        test,
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    )),
+    allow(
+        dead_code,
+        reason = "used by warm_and_build_metal_step_executor on macOS"
+    )
+)]
+fn metal_numeric_path_with_kv(base: &str, kv_tag: &str) -> String {
+    if kv_tag == "f16" {
+        return base.to_owned();
+    }
+    if base.contains("kv=f16") {
+        return base.replace("kv=f16", &format!("kv={kv_tag}"));
+    }
+    let tag = format!("kv={kv_tag}");
+    if base.contains(&tag) {
+        return base.to_owned();
+    }
+    format!("{base};{tag}")
+}
+
 /// Warms a [`super::metal_runner::MetalStepRunner`]'s Metal compute pipelines (prefill and decode),
 /// wraps it in [`crate::family::executor::SerialDecode`], and optionally attaches bounded warm
 /// prefix reuse and framed streaming NVMe persistence using [`metal_prefix_reuse_budget`] and
@@ -206,9 +231,11 @@ pub(crate) fn warm_and_build_metal_step_executor(
     let _ = runner.decode_greedy(0, 0)?;
     runner.reset()?;
 
+    let kv_tag = runner.kv_format_tag();
     let mut disk_tier_note = String::new();
     let disk_tier = if reuse_limits.is_some() {
         let frame_rows = framed_layout_rows(runner.snapshot_shape(), context_limit as usize)?;
+        let numeric_path = metal_numeric_path_with_kv(&disk_spec.numeric_path, kv_tag);
         let opened = open_serial_disk_tier_framed_row_major(
             disk_spec.label,
             disk_spec.family_dir,
@@ -222,7 +249,7 @@ pub(crate) fn warm_and_build_metal_step_executor(
             context_limit as usize,
             runner.position_encoding(),
             max_chunk,
-            disk_spec.numeric_path,
+            numeric_path,
             frame_rows,
             disk_spec.default_on,
         )?;
@@ -326,6 +353,7 @@ where
         + 'static,
 {
     use crate::family::engine_announce::spawn_planned_engine;
+    use crate::family::executor::ExecutorOps;
     use crate::family::session::DecodeSession;
 
     let MetalLaunchSpec {
@@ -373,8 +401,12 @@ where
             },
         )?;
         let load_s = t0.elapsed().as_secs_f64();
+        let kv_tag = match exec.kv_dtype_label() {
+            Some(label) => label,
+            None => "f16".to_owned(),
+        };
         eprintln!(
-            "{label}: loaded {} in {load_s:.2}s ({selection_note}, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
+            "{label}: loaded {} in {load_s:.2}s ({selection_note}, kv={kv_tag}, context_limit={context_limit}, prefill_chunk={max_chunk} [{chunk_source}], metal_live_mib={:.1}{prefix_note})",
             gguf_path.display(),
             live_bytes as f64 / (1024.0 * 1024.0),
         );
@@ -546,5 +578,29 @@ mod tests {
         );
         assert!(match_qualified_metal_profile("Apple M4 Pro", 36usize << 30).is_none());
         assert!(match_qualified_metal_profile("Apple M3 Max", 36usize << 30).is_none());
+    }
+
+    #[test]
+    fn metal_numeric_path_isolates_kv_formats() {
+        assert_eq!(
+            metal_numeric_path_with_kv("metal;kv=f16;prefill=1024", "f16"),
+            "metal;kv=f16;prefill=1024"
+        );
+        assert_eq!(
+            metal_numeric_path_with_kv("metal;kv=f16;prefill=1024", "int8-g32"),
+            "metal;kv=int8-g32;prefill=1024"
+        );
+        assert_eq!(
+            metal_numeric_path_with_kv("metal;kv=f16;yarn=2.0000;prefill=512", "int8-g32"),
+            "metal;kv=int8-g32;yarn=2.0000;prefill=512"
+        );
+        assert_eq!(
+            metal_numeric_path_with_kv("metal;prefill=1024", "int8-g32"),
+            "metal;prefill=1024;kv=int8-g32"
+        );
+        assert_eq!(
+            metal_numeric_path_with_kv("metal;prefill=1024;kv=int8-g32", "int8-g32"),
+            "metal;prefill=1024;kv=int8-g32"
+        );
     }
 }
