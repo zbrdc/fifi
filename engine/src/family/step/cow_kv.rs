@@ -3176,10 +3176,73 @@ mod cuda {
                         scoring: attend::Scoring::Rotary { norms, sinks, .. },
                         ..
                     } => *norms && sinks.is_none(),
+                    Mixer::Attend {
+                        scoring: attend::Scoring::Sparse { attend, .. },
+                        ..
+                    } => matches!(
+                        attend.as_ref(),
+                        attend::Scoring::Rotary {
+                            norms: true,
+                            sinks: None,
+                            ..
+                        }
+                    ),
                     Mixer::Delta { .. } | Mixer::None => true,
                     Mixer::Mamba { .. } | Mixer::Attend { .. } => false,
                 }
         })
+    }
+
+    fn sparse_window_geometry_ok(heads: usize, kv_heads: usize, head_dim: usize) -> bool {
+        use crate::kernels::cuda::resident::qsa_attn::{
+            QSA_ATTN_HEAD, QSA_ATTN_MAX_GROUP, QSA_ATTN_MAX_KV_HEADS,
+        };
+        head_dim == QSA_ATTN_HEAD
+            && (1..=QSA_ATTN_MAX_KV_HEADS).contains(&kv_heads)
+            && heads >= kv_heads
+            && heads.is_multiple_of(kv_heads)
+            && heads / kv_heads <= QSA_ATTN_MAX_GROUP
+    }
+
+    fn window_batch_layer_kinds(layers: &[crate::family::step::recipe::Layer]) -> (bool, bool) {
+        use crate::family::step::attend;
+        use crate::family::step::recipe::Mixer;
+        let mut has_dense = false;
+        let mut has_sparse = false;
+        for layer in layers {
+            match &layer.mixer {
+                Mixer::Attend {
+                    scoring: attend::Scoring::Rotary { .. },
+                    ..
+                } => has_dense = true,
+                Mixer::Attend {
+                    scoring: attend::Scoring::Sparse { .. },
+                    ..
+                } => has_sparse = true,
+                _ => {}
+            }
+        }
+        (has_dense, has_sparse)
+    }
+
+    fn sparse_window_caps_ok(
+        spec: &StepPlanSpec,
+        dims: [usize; 5],
+        q8_kv: bool,
+        packed: bool,
+        kv_transform: KvTransformMeta,
+        cow_pool: Option<&StepCowPool>,
+        dormant: Option<&StepDormantExecutor>,
+    ) -> bool {
+        let [heads, kv_heads, head_dim, _, _] = dims;
+        sparse_window_geometry_ok(heads, kv_heads, head_dim)
+            && !q8_kv
+            && !packed
+            && !spec.has_sliding_windows()
+            && cow_pool.is_none()
+            && dormant.is_none()
+            && kv_transform.is_none()
+            && spec.indexer.is_some()
     }
 
     fn window_batch_geometry_ok(
@@ -3210,12 +3273,16 @@ mod cuda {
         cow_pool: Option<&StepCowPool>,
         dormant: Option<&StepDormantExecutor>,
     ) -> bool {
-        let layers_ok = window_batch_layers_ok(layers);
         let [q8_kv, batched_window, dq, exact_chunks, has_gate] = flags;
+        let [_, _, _, delta_k_dim, delta_v_dim] = dims;
+        let (has_dense_rotary, has_sparse) = window_batch_layer_kinds(layers);
         let packed = spec
             .kv_pair
             .is_some_and(crate::family::step::is_packed_kv_pair);
-        let geom_ok = window_batch_geometry_ok(spec, dims, q8_kv, packed);
+        let delta_ok = spec.delta_slots == 0 || (delta_k_dim == 128 && delta_v_dim == 128);
+        let dense_ok = !has_dense_rotary || window_batch_geometry_ok(spec, dims, q8_kv, packed);
+        let sparse_ok = !has_sparse
+            || sparse_window_caps_ok(spec, dims, q8_kv, packed, kv_transform, cow_pool, dormant);
         let tx_ok = if packed {
             cow_pool.is_none() && dormant.is_none()
         } else {
@@ -3223,7 +3290,7 @@ mod cuda {
         };
         let sliding = spec.has_sliding_windows();
         has_gate
-            && layers_ok
+            && window_batch_layers_ok(layers)
             && batched_window
             && !dormant.is_some_and(StepDormantExecutor::is_cow_backed)
             && (!sliding || (cow_pool.is_none() && !packed && dormant.is_none()))
@@ -3231,7 +3298,9 @@ mod cuda {
             && !dq
             && !exact_chunks
             && tx_ok
-            && geom_ok
+            && delta_ok
+            && dense_ok
+            && sparse_ok
     }
 
     /// Binds GGUF identity into optional GPU CoW pool and dormant recall executor.
@@ -7719,6 +7788,208 @@ mod tests {
             &[relative_layer],
             dims,
             flags,
+            KvTransformMeta::NONE,
+            None,
+            None,
+        ));
+    }
+
+    #[cfg(feature = "native-cuda")]
+    #[test]
+    fn step_can_batch_window_caps_accepts_f16_sparse_and_rejects_invalid_configs() {
+        use crate::family::spec::IndexerGeometry;
+        use crate::family::step::attend;
+        use crate::family::step::dormant_exec::StepPlanSpec;
+        use crate::family::step::indexer::{Indexer, IndexerNames};
+        use crate::family::step::layout::{QsaIndexFormat, QsaIndexerSpec};
+        use crate::family::step::recipe::{Forward, Layer, Mixer, Site};
+        let make_sparse_layer = |norms: bool, sinks: Option<String>| Layer {
+            norms: [Some("n".into()), None],
+            site: Site::Plain,
+            mixer: Mixer::Attend {
+                scoring: attend::Scoring::Sparse {
+                    attend: Box::new(attend::Scoring::Rotary {
+                        stem: "a".into(),
+                        gate: None,
+                        norms,
+                        sinks,
+                    }),
+                    indexer: Box::new(Indexer {
+                        names: IndexerNames {
+                            query: "iq".into(),
+                            key: "ik".into(),
+                            q_norm: "iqn".into(),
+                            k_norm: "ikn".into(),
+                        },
+                        geometry: IndexerGeometry {
+                            heads: 2,
+                            key_heads: 1,
+                            head_dim: 32,
+                            ratio: 4,
+                            budget: 4,
+                        },
+                    }),
+                },
+                slot: 0,
+            },
+            forward: Forward::None,
+        };
+        let idx_spec = QsaIndexerSpec::with_format(4, 32, QsaIndexFormat::Int8G32).unwrap();
+        let base_spec = StepPlanSpec::with_geometry(
+            "sparse-caps",
+            0,
+            0,
+            0,
+            1,
+            4,
+            1,
+            256,
+            false,
+            (0, [0; 4], 10_000.0, 1.0, 64),
+        );
+        let sparse_spec = base_spec.clone().with_indexer(idx_spec);
+        let sparse_layer = make_sparse_layer(true, None);
+        let dims = [4, 1, 256, 0, 0];
+        let f16_flags = [false, true, false, false, true];
+        assert!(step_can_batch_window_caps(
+            &sparse_spec,
+            std::slice::from_ref(&sparse_layer),
+            dims,
+            f16_flags,
+            KvTransformMeta::NONE,
+            None,
+            None,
+        ));
+        // Reject Q8 KV, missing indexer spec, wrong head_dim, ungated, transform, norms=false, sinks=Some.
+        assert!(!step_can_batch_window_caps(
+            &sparse_spec,
+            std::slice::from_ref(&sparse_layer),
+            dims,
+            [true, true, false, false, true],
+            KvTransformMeta::NONE,
+            None,
+            None,
+        ));
+        assert!(!step_can_batch_window_caps(
+            &base_spec,
+            std::slice::from_ref(&sparse_layer),
+            dims,
+            f16_flags,
+            KvTransformMeta::NONE,
+            None,
+            None,
+        ));
+        assert!(!step_can_batch_window_caps(
+            &sparse_spec,
+            std::slice::from_ref(&sparse_layer),
+            [4, 1, 128, 0, 0],
+            f16_flags,
+            KvTransformMeta::NONE,
+            None,
+            None,
+        ));
+        assert!(!step_can_batch_window_caps(
+            &sparse_spec,
+            std::slice::from_ref(&sparse_layer),
+            dims,
+            [false, true, false, false, false],
+            KvTransformMeta::NONE,
+            None,
+            None,
+        ));
+        assert!(!step_can_batch_window_caps(
+            &sparse_spec,
+            std::slice::from_ref(&sparse_layer),
+            dims,
+            f16_flags,
+            KvTransformMeta::FWHT_D256_SINK4_F16,
+            None,
+            None,
+        ));
+        assert!(!step_can_batch_window_caps(
+            &sparse_spec,
+            std::slice::from_ref(&make_sparse_layer(false, None)),
+            dims,
+            f16_flags,
+            KvTransformMeta::NONE,
+            None,
+            None,
+        ));
+        assert!(!step_can_batch_window_caps(
+            &sparse_spec,
+            std::slice::from_ref(&make_sparse_layer(true, Some("s".into()))),
+            dims,
+            f16_flags,
+            KvTransformMeta::NONE,
+            None,
+            None,
+        ));
+        // Reject packed KV pair and sliding window on sparse layers.
+        let packed_spec = sparse_spec
+            .clone()
+            .with_kv_pair(crate::family::kv_format::KvPlanePair::INT4_SYM_G32);
+        assert!(!step_can_batch_window_caps(
+            &packed_spec,
+            std::slice::from_ref(&sparse_layer),
+            dims,
+            f16_flags,
+            KvTransformMeta::NONE,
+            None,
+            None,
+        ));
+        let sliding_spec = sparse_spec
+            .clone()
+            .with_sliding_per_slot(vec![Some(
+                crate::family::step::layout::SlidingWindow::new(8, 0, 8).expect("sliding"),
+            )])
+            .expect("sliding_per_slot");
+        assert!(!step_can_batch_window_caps(
+            &sliding_spec,
+            std::slice::from_ref(&sparse_layer),
+            dims,
+            f16_flags,
+            KvTransformMeta::NONE,
+            None,
+            None,
+        ));
+        // Mixed dense rotary + sparse: G4 F16 fails dense_ok; G8 F16 d=256 succeeds.
+        let dense_layer = Layer {
+            norms: [Some("n".into()), None],
+            site: Site::Plain,
+            mixer: Mixer::Attend {
+                scoring: attend::Scoring::rotary("d".into(), None, true),
+                slot: 1,
+            },
+            forward: Forward::None,
+        };
+        let mixed_spec = StepPlanSpec::with_geometry(
+            "mixed-caps",
+            0,
+            0,
+            0,
+            2,
+            8,
+            1,
+            256,
+            false,
+            (0, [0; 4], 10_000.0, 1.0, 64),
+        )
+        .with_indexer(idx_spec);
+        let mixed_layers = [sparse_layer, dense_layer];
+        assert!(!step_can_batch_window_caps(
+            &mixed_spec,
+            &mixed_layers,
+            [4, 1, 256, 0, 0],
+            f16_flags,
+            KvTransformMeta::NONE,
+            None,
+            None,
+        ));
+        assert!(step_can_batch_window_caps(
+            &mixed_spec,
+            &mixed_layers,
+            [8, 1, 256, 0, 0],
+            f16_flags,
             KvTransformMeta::NONE,
             None,
             None,

@@ -1808,7 +1808,11 @@ impl<'a> LoopStep<'a> {
             ctx.device_multiprocessors()?,
             q8_kv || state.has_quantized_visit(),
             prefill_rows,
-            prefill::indexer_scratch(&layers, cache_rows),
+            prefill::indexer_scratch(
+                &layers,
+                cache_rows,
+                trained_ceiling_cells.max(ceiling_cells).max(cache_rows),
+            ),
             moe_dims,
             mamba_dims,
             &extensions,

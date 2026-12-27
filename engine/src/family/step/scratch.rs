@@ -698,6 +698,8 @@ pub(crate) struct LoopStepIndexerDims {
     pub(crate) dim: usize,
     pub(crate) cap_blocks: usize,
     pub(crate) budget_blocks: usize,
+    pub(crate) max_cap_blocks: usize,
+    pub(crate) max_budget_blocks: usize,
 }
 
 /// Optional channel-decay DeltaNet scratch geometry (`RuleNames::Channels`).
@@ -977,10 +979,12 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
         let indexer = s
             .indexer
             .map(|d| {
+                let score_elems = (rows * d.cap_blocks).max(d.max_cap_blocks);
+                let chosen_elems = (rows * d.budget_blocks).max(d.max_budget_blocks);
                 Ok::<_, EngError>(LoopStepIndexerRows {
                     queries: a.floats(rows * d.heads * d.dim)?,
-                    scores: a.floats(rows * d.cap_blocks)?,
-                    chosen: a.bytes(rows * d.budget_blocks * 4)?,
+                    scores: a.floats(score_elems)?,
+                    chosen: a.bytes(chosen_elems * 4)?,
                 })
             })
             .transpose()?;
@@ -1300,6 +1304,8 @@ mod tests {
                         dim: 128,
                         cap_blocks: 2048,
                         budget_blocks: 128,
+                        max_cap_blocks: 2048,
+                        max_budget_blocks: 128,
                     }),
                     moe: Some(super::super::moe::Dims {
                         hidden: 2048,
@@ -1458,6 +1464,8 @@ mod tests {
                 dim: 128,
                 cap_blocks: 256,
                 budget_blocks: 64,
+                max_cap_blocks: 256,
+                max_budget_blocks: 64,
             }),
             moe: Some(super::super::moe::Dims {
                 hidden: 2048,

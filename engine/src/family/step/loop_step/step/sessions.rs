@@ -67,6 +67,7 @@ pub(crate) struct LoopPrefixPath {
     q8_kv: bool,
     kv_pair: Option<crate::family::kv_format::KvPlanePair>,
     kv_transform: KvTransformMeta,
+    indexer: Option<crate::family::step::layout::QsaIndexerSpec>,
     delta_slots: usize,
     attend_slots: usize,
     heads_kv: usize,
@@ -144,7 +145,11 @@ impl LoopPart {
     }
 }
 
-struct WindowWalk<'m, 'a, 'b>(&'m LoopStep<'a>, &'m StepWindowTables<'b>);
+struct WindowWalk<'m, 'a, 'b>(
+    &'m LoopStep<'a>,
+    &'m StepWindowTables<'b>,
+    &'m [(&'b State, &'b DeviceBuffer, Option<&'b StepCowPart>)],
+);
 
 impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
     fn layer(&self, visit: usize) -> Result<&'m Layer, EngError> {
@@ -375,6 +380,90 @@ impl<'m, 'a, 'b> WindowWalk<'m, 'a, 'b> {
             StepOut::packed(&core.mix_out, n, step.shape.hidden)?,
         )
     }
+
+    fn mix_attend_sparse_multi(
+        &self,
+        visit: usize,
+        attend_scoring: &attend::Scoring,
+        indexer: &crate::family::step::indexer::Indexer,
+        slot: usize,
+        n: usize,
+    ) -> Result<(), EngError> {
+        let step = self.0;
+        let attend::Scoring::Rotary {
+            stem,
+            gate,
+            norms,
+            sinks,
+        } = attend_scoring
+        else {
+            return Err(EngError::BadRequest(format!(
+                "{}: visit {visit} scores by an indexer over a read the step does not run",
+                step.family
+            )));
+        };
+        if step.q8_kv || self.2.len() != n {
+            return Err(EngError::BadRequest(format!(
+                "{}: sparse batched window requires f16 KV and {n} matching parts (got q8_kv={}, parts={})",
+                step.family,
+                step.q8_kv,
+                self.2.len()
+            )));
+        }
+        let io = step.io(false);
+        let mut dims = step
+            .attn_slot_dims
+            .get(slot)
+            .copied()
+            .unwrap_or(step.attn_dims);
+        dims.row_splits = step.decode_row_splits(dims.row_splits, slot);
+        let resolved = attend::resolve(
+            &io.map(),
+            stem,
+            dims,
+            step.has_gate || gate.is_some(),
+            *norms,
+            sinks.as_deref(),
+        )?;
+        let indexer_dims = crate::family::step::indexer::IndexerDims::of(&indexer.geometry, dims)?;
+        let resolved_indexer = attend::resolve_indexer_on(&io.map(), indexer, indexer_dims)?;
+        let rows = &step.rows;
+        let attend_rows = attend::AttendRows {
+            input: rows.core.normed_rows(),
+            proj: &rows.core.proj,
+            query: &rows.q_out,
+            attended: StepRows::both(&rows.q8a, rows.attn_out()),
+            part: &rows.part,
+            inv_freq: &step.inv_freq,
+            indexer: rows.indexer.as_ref().map(|i| attend::IndexerRows {
+                queries: &i.queries,
+                scores: &i.scores,
+                chosen: &i.chosen,
+            }),
+            out: &rows.core.mix_out,
+            q8: None,
+        };
+        let mut parts = Vec::with_capacity(n);
+        for &(part_state, part_params, _) in self.2 {
+            parts.push((
+                part_state.cache(slot)?,
+                part_state.indexer_cache(slot)?,
+                attend::At::Row {
+                    pos: part_params.range(OFFSET_POS, 4)?,
+                    kv_len: part_params.range(OFFSET_KV_LEN, 4)?,
+                    status: part_params.range(OFFSET_STATUS, 4)?,
+                },
+            ));
+        }
+        attend::mix_sparse_parts(
+            &io,
+            &resolved,
+            &resolved_indexer,
+            indexer_dims,
+            &attend_rows,
+            parts,
+        )
+    }
 }
 
 impl Visits for WindowWalk<'_, '_, '_> {
@@ -414,9 +503,9 @@ impl Visits for WindowWalk<'_, '_, '_> {
                     n,
                 ),
                 Mixer::Attend {
-                    scoring: attend::Scoring::Sparse { .. },
-                    ..
-                } => Err(attend::sparse_unrun(visit)),
+                    scoring: attend::Scoring::Sparse { attend, indexer },
+                    slot,
+                } => self.mix_attend_sparse_multi(visit, attend, indexer, *slot, n),
                 Mixer::Attend { .. } => Err(EngError::BadRequest(format!(
                     "{}: batched window decode supports rotary gated attention only",
                     self.0.family
@@ -471,6 +560,16 @@ impl LoopStep<'_> {
                     scoring: attend::Scoring::Rotary { sinks: None, .. },
                     ..
                 } => {}
+                Mixer::Attend {
+                    scoring: attend::Scoring::Sparse { attend, .. },
+                    ..
+                } if !self.q8_kv
+                    && !self.state.has_quantized_visit()
+                    && self.spec.indexer.is_some()
+                    && self.kv_transform.is_none()
+                    && self.dormant.is_none()
+                    && self.cow_pool.is_none()
+                    && matches!(attend.as_ref(), attend::Scoring::Rotary { sinks: None, .. }) => {}
                 _ => {
                     return Err(EngError::BadRequest(
                         "engine config: max_seqs above 1 requires rotary/NoPE attention, per-head DeltaNet, or initialized Mamba-2"
@@ -910,6 +1009,7 @@ impl LoopStep<'_> {
             q8_kv: self.q8_kv,
             kv_pair: self.spec.kv_pair,
             kv_transform: self.kv_transform,
+            indexer: self.spec.indexer,
             delta_slots: self.spec.delta_slots,
             attend_slots: self.spec.attend_slots,
             heads_kv: self.spec.heads_kv,
@@ -1370,6 +1470,7 @@ impl LoopStep<'_> {
                 && !self.verify_window_active.get()
                 && self.expert_store.is_none()
                 && self.moe_heat.is_none()
+                && self.spec.indexer.is_none()
                 && tables.packed_slots.is_none()
                 && parts.iter().all(|p| !p.state.is_vmm_f16());
             let c_pfx = tables.cascade_shared_prefix;
@@ -1395,7 +1496,9 @@ impl LoopStep<'_> {
                     &self.stream,
                     key,
                     || {
-                        walk::visits(&mut WindowWalk(self, &tables), m, 0, |_, _| Ok(()))?;
+                        walk::visits(&mut WindowWalk(self, &tables, &part_refs), m, 0, |_, _| {
+                            Ok(())
+                        })?;
                         Ok(self.rows.core.cur.get())
                     },
                     || self.record_vmm_graph_fences(),
@@ -1420,7 +1523,9 @@ impl LoopStep<'_> {
                 self.rows.core.cur.set(end_cur);
                 Ok(())
             } else {
-                walk::visits(&mut WindowWalk(self, &tables), m, 0, |_, _| Ok(()))
+                walk::visits(&mut WindowWalk(self, &tables, &part_refs), m, 0, |_, _| {
+                    Ok(())
+                })
             }
         })();
         let fence_res = window_leases.finish_on(&self.ctx, &self.stream);
@@ -1470,3 +1575,6 @@ impl LoopStep<'_> {
         Ok(drawn)
     }
 }
+
+#[cfg(all(test, feature = "native-cuda"))]
+mod sparse_window_tests;

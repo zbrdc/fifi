@@ -197,6 +197,13 @@ fn check_indexer_on<D: Device>(
 
 /// The refusal of an indexer-scored visit by a walk or a backend that cannot run it. The visit
 /// never falls through to dense attention: a dense result differs from the model's.
+#[cfg_attr(
+    feature = "native-cuda",
+    allow(
+        dead_code,
+        reason = "called by non-CUDA recipe walk when sparse attention is unsupported"
+    )
+)]
 pub(crate) fn sparse_unrun(visit: usize) -> EngError {
     EngError::BadRequest(format!(
         "visit {visit} mixes by an indexer-scored attention, which this path does not run"
@@ -1443,21 +1450,27 @@ pub(crate) fn mix<D: Device>(
     )
 }
 
-/// One indexer-scored attention visit over `n` rows: the rotary read's projections and the
-/// indexer's into one strided row (`[query and gate | key | value | indexer queries | raw
-/// indexer key]`), then the device read of [`Device::sparse_attend`] over the chosen blocks.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn mix_sparse<'a, D: Device>(
+struct PreparedSparseVisit<'a, 'b, D: Device> {
+    ld: usize,
+    hidden: usize,
+    width: usize,
+    attended_f32: &'b D::Buffer,
+    scratch: &'b IndexerRows<'a, D>,
+    proj: D::Range<'b>,
+    norms: Option<(D::Range<'a>, D::Range<'a>)>,
+    inv_freq: D::Range<'b>,
+    q_norm: D::Range<'a>,
+    k_norm: D::Range<'a>,
+}
+
+fn prepare_sparse_visit<'a, 'b, D: Device>(
     io: &StepIo<'_, D>,
     layer: &Attend<'a, D>,
     indexer: &IndexerAttend<'a, D>,
     dims: IndexerDims,
-    rows: &AttendRows<'a, D>,
-    cache: Cache<'a, D>,
-    keys: IndexerCache<'a, D>,
+    rows: &'b AttendRows<'a, D>,
     n: usize,
-    at: At<'a, D>,
-) -> Result<(), EngError> {
+) -> Result<PreparedSparseVisit<'a, 'b, D>, EngError> {
     if rows.q8.is_some() {
         return Err(EngError::BadRequest(format!(
             "{}: an indexer-scored visit reads f16 keys and values, not q8_1",
@@ -1509,41 +1522,31 @@ pub(crate) fn mix_sparse<'a, D: Device>(
         )),
         None => None,
     };
-    let inv_freq = floats::<D>(rows.inv_freq, layer.rot_dims / 2)?;
-    let (query, attended) = (
-        floats::<D>(rows.query, n * width)?,
-        floats::<D>(attended_f32, n * width)?,
-    );
-    let (heads, idx_dim) = (dims.heads as usize, dims.head_dim as usize);
-    // A context shorter than the budget completes fewer blocks than the budget: the same
-    // selection over what the cache holds.
-    let cap_blocks = keys.spec.cap_blocks(cache.rows);
-    let budget_blocks = (dims.budget as usize / keys.spec.ratio as usize).min(cap_blocks);
-    let read = IndexerRead {
-        cache: keys,
-        budget_blocks,
-        q_norm: D::range_slice(indexer.q_norm, 0, idx_dim * F32)?,
-        k_norm: D::range_slice(indexer.k_norm, 0, idx_dim * F32)?,
-        queries: floats::<D>(scratch.queries, n * heads * idx_dim)?,
-        scores: floats::<D>(scratch.scores, n * cap_blocks)?,
-        chosen: D::buffer_range(scratch.chosen, 0, n * budget_blocks * 4)?,
-    };
-    D::sparse_attend(
-        io,
-        layer.dims(),
-        dims,
-        read,
-        cache,
+    let idx_dim = dims.head_dim as usize;
+    Ok(PreparedSparseVisit {
         ld,
-        n,
-        at,
+        hidden,
+        width,
+        attended_f32,
+        scratch,
         proj,
         norms,
-        inv_freq,
-        query,
-        rows.part,
-        attended,
-    )?;
+        inv_freq: floats::<D>(rows.inv_freq, layer.rot_dims / 2)?,
+        q_norm: D::range_slice(indexer.q_norm, 0, idx_dim * F32)?,
+        k_norm: D::range_slice(indexer.k_norm, 0, idx_dim * F32)?,
+    })
+}
+
+fn finish_sparse_visit<'a, D: Device>(
+    io: &StepIo<'_, D>,
+    layer: &Attend<'a, D>,
+    rows: &AttendRows<'a, D>,
+    attended_f32: &D::Buffer,
+    hidden: usize,
+    width: usize,
+    n: usize,
+) -> Result<(), EngError> {
+    let attended = floats::<D>(attended_f32, n * width)?;
     if io.reads_q8(layer.o, rows.attended, n) {
         D::quantize_q8_1_rows(io, attended, rows.attended.q8, width, n)?;
     }
@@ -1553,6 +1556,132 @@ pub(crate) fn mix_sparse<'a, D: Device>(
         rows.attended,
         n,
         Out::packed(rows.out, n, hidden)?,
+    )
+}
+
+/// One indexer-scored attention visit over `n` rows: the rotary read's projections and the
+/// indexer's into one strided row (`[query and gate | key | value | indexer queries | raw
+/// indexer key]`), then the device read of [`Device::sparse_attend`] over the chosen blocks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mix_sparse<'a, D: Device>(
+    io: &StepIo<'_, D>,
+    layer: &Attend<'a, D>,
+    indexer: &IndexerAttend<'a, D>,
+    dims: IndexerDims,
+    rows: &AttendRows<'a, D>,
+    cache: Cache<'a, D>,
+    keys: IndexerCache<'a, D>,
+    n: usize,
+    at: At<'a, D>,
+) -> Result<(), EngError> {
+    let prep = prepare_sparse_visit(io, layer, indexer, dims, rows, n)?;
+    let (query, attended) = (
+        floats::<D>(rows.query, n * prep.width)?,
+        floats::<D>(prep.attended_f32, n * prep.width)?,
+    );
+    let (heads, idx_dim) = (dims.heads as usize, dims.head_dim as usize);
+    // A context shorter than the budget completes fewer blocks than the budget: the same
+    // selection over what the cache holds.
+    let cap_blocks = keys.spec.cap_blocks(cache.rows);
+    let budget_blocks = (dims.budget as usize / keys.spec.ratio as usize).min(cap_blocks);
+    let read = IndexerRead {
+        cache: keys,
+        budget_blocks,
+        q_norm: prep.q_norm,
+        k_norm: prep.k_norm,
+        queries: floats::<D>(prep.scratch.queries, n * heads * idx_dim)?,
+        scores: floats::<D>(prep.scratch.scores, n * cap_blocks)?,
+        chosen: D::buffer_range(prep.scratch.chosen, 0, n * budget_blocks * 4)?,
+    };
+    D::sparse_attend(
+        io,
+        layer.dims(),
+        dims,
+        read,
+        cache,
+        prep.ld,
+        n,
+        at,
+        prep.proj,
+        prep.norms,
+        prep.inv_freq,
+        query,
+        rows.part,
+        attended,
+    )?;
+    finish_sparse_visit(
+        io,
+        layer,
+        rows,
+        prep.attended_f32,
+        prep.hidden,
+        prep.width,
+        n,
+    )
+}
+
+/// Batched indexer-scored attention visit across `parts.len()` independent sequences: batches
+/// all five input projections and the output projection across all rows while dispatching
+/// [`Device::sparse_attend`] once per sequence row with reused single-row indexer scratch.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "called by CUDA LoopStep WindowWalk")
+)]
+pub(crate) fn mix_sparse_parts<'a, D: Device>(
+    io: &StepIo<'_, D>,
+    layer: &Attend<'a, D>,
+    indexer: &IndexerAttend<'a, D>,
+    dims: IndexerDims,
+    rows: &AttendRows<'a, D>,
+    parts: Vec<(Cache<'a, D>, IndexerCache<'a, D>, At<'a, D>)>,
+) -> Result<(), EngError> {
+    let n = parts.len();
+    let prep = prepare_sparse_visit(io, layer, indexer, dims, rows, n)?;
+    let (heads, idx_dim) = (dims.heads as usize, dims.head_dim as usize);
+    let queries = floats::<D>(prep.scratch.queries, heads * idx_dim)?;
+    let layer_dims = layer.dims();
+    for (r, (cache, keys, at)) in parts.into_iter().enumerate() {
+        sparse_geometry_ok(layer_dims, dims, Some(cache.rows))?;
+        let cap_blocks = keys.spec.cap_blocks(cache.rows);
+        let budget_blocks = (dims.budget as usize / keys.spec.ratio as usize).min(cap_blocks);
+        let read = IndexerRead {
+            cache: keys,
+            budget_blocks,
+            q_norm: prep.q_norm,
+            k_norm: prep.k_norm,
+            queries,
+            scores: floats::<D>(prep.scratch.scores, cap_blocks)?,
+            chosen: D::buffer_range(prep.scratch.chosen, 0, budget_blocks * 4)?,
+        };
+        let row_proj = D::buffer_range(rows.proj, r * prep.ld * F32, prep.ld * F32)?;
+        let row_query = D::buffer_range(rows.query, r * prep.width * F32, prep.width * F32)?;
+        let row_attended =
+            D::buffer_range(prep.attended_f32, r * prep.width * F32, prep.width * F32)?;
+        D::sparse_attend(
+            io,
+            layer_dims,
+            dims,
+            read,
+            cache,
+            prep.ld,
+            1,
+            at,
+            row_proj,
+            prep.norms,
+            prep.inv_freq,
+            row_query,
+            rows.part,
+            row_attended,
+        )?;
+    }
+    finish_sparse_visit(
+        io,
+        layer,
+        rows,
+        prep.attended_f32,
+        prep.hidden,
+        prep.width,
+        n,
     )
 }
 

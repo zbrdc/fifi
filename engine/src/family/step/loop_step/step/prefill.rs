@@ -49,10 +49,15 @@ pub(super) fn exact_gemm() -> bool {
     *ON.get_or_init(|| std::env::var("FIFI_SENSENOVA_PREFILL_GEMM").is_ok_and(|v| v == "dq"))
 }
 
-/// The scratch the layers' indexer-scored visits need under a cache of `cache_rows`, or `None`
-/// when no visit scores by an indexer.
-pub(super) fn indexer_scratch(layers: &[Layer], cache_rows: usize) -> Option<IndexerScratch> {
+/// The scratch the layers' indexer-scored visits need under a cache of `cache_rows` (and single-row
+/// decode headroom up to `max_rows`), or `None` when no visit scores by an indexer.
+pub(super) fn indexer_scratch(
+    layers: &[Layer],
+    cache_rows: usize,
+    max_rows: usize,
+) -> Option<IndexerScratch> {
     let mut scratch: Option<IndexerScratch> = None;
+    let max_rows = max_rows.max(cache_rows);
     for layer in layers {
         let Mixer::Attend {
             scoring: attend::Scoring::Sparse { indexer, .. },
@@ -67,11 +72,15 @@ pub(super) fn indexer_scratch(layers: &[Layer], cache_rows: usize) -> Option<Ind
             .expect("the sparse visit's geometry was admitted at the load");
         let cap_blocks = spec.cap_blocks(cache_rows);
         let budget_blocks = spec.budget_blocks(indexer.geometry.budget as usize, cache_rows);
+        let max_cap_blocks = spec.cap_blocks(max_rows);
+        let max_budget_blocks = spec.budget_blocks(indexer.geometry.budget as usize, max_rows);
         let dims = IndexerScratch {
             heads: indexer.geometry.heads as usize,
             dim: indexer.geometry.head_dim as usize,
             cap_blocks,
             budget_blocks,
+            max_cap_blocks,
+            max_budget_blocks,
         };
         scratch = Some(match scratch {
             None => dims,
@@ -80,6 +89,8 @@ pub(super) fn indexer_scratch(layers: &[Layer], cache_rows: usize) -> Option<Ind
                 dim: seen.dim.max(dims.dim),
                 cap_blocks: seen.cap_blocks.max(dims.cap_blocks),
                 budget_blocks: seen.budget_blocks.max(dims.budget_blocks),
+                max_cap_blocks: seen.max_cap_blocks.max(dims.max_cap_blocks),
+                max_budget_blocks: seen.max_budget_blocks.max(dims.max_budget_blocks),
             },
         });
     }
