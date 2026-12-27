@@ -1,8 +1,10 @@
 // Shared resident block operations on Metal mirroring CUDA's `resident/block_ops.cu`:
 //   - `hc_static_read_rows`: static hyper-connection stream collapse with optional RMSNorm.
+//   - `hc_broadcast`: bit-exact broadcast of `[rows, dim]` into `[rows, streams, dim]`.
 //   - `clamped_relu2`: tanh-clamped squared ReLU with NaN propagation (`clamp <= 0` unclamped).
 //   - `layer_norm_rows`: arbitrary-dim affine LayerNorm at 4-byte alignment.
 //   - `sigmoid_bias_route_rows`: radix-key sigmoid-bias top-k routing matching MistralLarge5.
+//   - `weighted_sum_rows`: weighted reduction `out[d] = sum_r weights[r] * rows[r * dim + d]`.
 //   - `vec_add`: elementwise vector sum `out[i] = a[i] + b[i]`.
 //   - `rms_plain_rows`: arbitrary-dim weighted RMSNorm at 4-byte alignment.
 //
@@ -48,6 +50,17 @@ struct LayerNormParams {
 
 struct VecAddParams {
   uint count;
+};
+
+struct WeightedSumRowsParams {
+  uint count;
+  uint dim;
+};
+
+struct HcBroadcastParams {
+  uint rows;
+  uint streams;
+  uint dim;
 };
 
 constant constexpr uint kWideThreads = 256u;
@@ -309,4 +322,32 @@ kernel void vec_add(device const float *a [[buffer(0)]],
                     uint i [[thread_position_in_grid]]) {
   if (i >= p.count) return;
   out[i] = a[i] + b[i];
+}
+
+kernel void weighted_sum_rows(device const float *rows [[buffer(0)]],
+                              device const float *weights [[buffer(1)]],
+                              device float *out [[buffer(2)]],
+                              constant WeightedSumRowsParams &p [[buffer(3)]],
+                              uint d [[thread_position_in_grid]]) {
+  if (d >= p.dim) return;
+  float acc = 0.0f;
+  for (uint r = 0u; r < p.count; ++r) {
+    acc += weights[r] * rows[size_t(r) * size_t(p.dim) + size_t(d)];
+  }
+  out[d] = acc;
+}
+
+kernel void hc_broadcast(device const uint *src [[buffer(0)]],
+                         device uint *dst [[buffer(1)]],
+                         constant HcBroadcastParams &p [[buffer(2)]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint3 gid [[threadgroup_position_in_grid]]) {
+  const uint row = gid.y;
+  const uint stream = gid.z;
+  if (row >= p.rows || stream >= p.streams) return;
+  device const uint *in_row = src + size_t(row) * size_t(p.dim);
+  device uint *out_row = dst + (size_t(row) * size_t(p.streams) + size_t(stream)) * size_t(p.dim);
+  for (uint k = tid; k < p.dim; k += kWideThreads) {
+    out_row[k] = in_row[k];
+  }
 }

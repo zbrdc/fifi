@@ -1,8 +1,9 @@
 //! Shared resident block operations on Metal.
 //!
-//! This module mirrors six CUDA `resident/block_ops.rs` dispatches:
-//! static hyper-connection read, clamped squared ReLU, LayerNorm,
-//! sigmoid-bias top-k routing, vector addition, and arbitrary-width RMSNorm.
+//! This module mirrors eight CUDA `resident/block_ops.rs` dispatches.
+//! It covers static hyper-connection read, multi-stream broadcast, clamped squared ReLU,
+//! and LayerNorm. It also covers sigmoid-bias top-k routing, weighted row reduction,
+//! vector addition, and arbitrary-width RMSNorm.
 //! RMSNorm and LayerNorm accumulate reductions in `f32` because Metal lacks `fp64`.
 //! Every validation check returns `BadRequest` before any native call.
 
@@ -24,12 +25,17 @@ const KERNEL_SIGMOID_BIAS_ROUTE: &str = "sigmoid_bias_route_rows";
 const KERNEL_RMS_PLAIN: &str = "rms_plain_rows";
 const KERNEL_LAYER_NORM: &str = "layer_norm_rows";
 const KERNEL_VEC_ADD: &str = "vec_add";
+const KERNEL_WEIGHTED_SUM_ROWS: &str = "weighted_sum_rows";
+const KERNEL_HC_BROADCAST: &str = "hc_broadcast";
 
 const WIDE_THREADS: usize = 256;
 const ROUTE_THREADS: usize = 128;
 const MAX_ROWS: usize = 65_535;
+const MAX_BROADCAST_ROWS: usize = 65_536;
 const MAX_HYPER: usize = 16;
 const MAX_DIM: usize = 65_536;
+const MAX_BROADCAST_DIM: usize = 16_384;
+const MAX_WEIGHTED_ROWS: usize = 64;
 const MAX_COUNT: usize = 1 << 30;
 const MAX_EXPERTS: usize = 2_048;
 const MAX_TOP_K: usize = 64;
@@ -103,6 +109,26 @@ pub(crate) struct VecAddCall<'b> {
     pub(crate) out: DeviceRange<'b>,
 }
 
+/// Arguments for weighted row reduction `out[d] = sum_r weights[r] * rows[r * dim + d]`.
+#[derive(Clone, Copy)]
+pub(crate) struct WeightedSumRowsCall<'b> {
+    pub(crate) count: usize,
+    pub(crate) dim: usize,
+    pub(crate) rows: DeviceRange<'b>,
+    pub(crate) weights: DeviceRange<'b>,
+    pub(crate) out: DeviceRange<'b>,
+}
+
+/// Arguments for bit-exact broadcast of `[rows, dim]` into `[rows, streams, dim]`.
+#[derive(Clone, Copy)]
+pub(crate) struct HcBroadcastCall<'b> {
+    pub(crate) rows: usize,
+    pub(crate) streams: usize,
+    pub(crate) dim: usize,
+    pub(crate) src: DeviceRange<'b>,
+    pub(crate) dst: DeviceRange<'b>,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct HcStaticReadParams {
@@ -163,6 +189,25 @@ struct VecAddParams {
 }
 
 const _: () = assert!(std::mem::size_of::<VecAddParams>() == 4);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct WeightedSumRowsParams {
+    count: u32,
+    dim: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<WeightedSumRowsParams>() == 8);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HcBroadcastParams {
+    rows: u32,
+    streams: u32,
+    dim: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<HcBroadcastParams>() == 12);
 
 fn overflow() -> EngError {
     EngError::BadRequest("Metal block_ops byte size overflows".to_owned())
@@ -243,6 +288,18 @@ impl LayerNormParams {
 impl VecAddParams {
     fn bytes(self) -> [u8; 4] {
         write_words(&[self.count])
+    }
+}
+
+impl WeightedSumRowsParams {
+    fn bytes(self) -> [u8; 8] {
+        write_words(&[self.count, self.dim])
+    }
+}
+
+impl HcBroadcastParams {
+    fn bytes(self) -> [u8; 12] {
+        write_words(&[self.rows, self.streams, self.dim])
     }
 }
 
@@ -464,6 +521,64 @@ fn plan_vec_add(
     ))
 }
 
+fn plan_weighted_sum_rows(
+    shared: &Shared,
+    call: &WeightedSumRowsCall<'_>,
+) -> Result<([Binding; 3], [u8; 8]), EngError> {
+    if !(1..=MAX_WEIGHTED_ROWS).contains(&call.count) || !(1..=MAX_DIM).contains(&call.dim) {
+        return Err(EngError::BadRequest(format!(
+            "invalid Metal weighted_sum_rows geometry: count={}, dim={}",
+            call.count, call.dim
+        )));
+    }
+    let rows_need = byte_len(&[call.count, call.dim, VALUE_BYTES])?;
+    let weights_need = byte_len(&[call.count, VALUE_BYTES])?;
+    let out_need = byte_len(&[call.dim, VALUE_BYTES])?;
+    require_range(shared, "rows", &call.rows, rows_need, RANGE_ALIGN)?;
+    require_range(shared, "weights", &call.weights, weights_need, RANGE_ALIGN)?;
+    require_range(shared, "out", &call.out, out_need, RANGE_ALIGN)?;
+    check_disjoint("out", &call.out, "rows", &call.rows)?;
+    check_disjoint("out", &call.out, "weights", &call.weights)?;
+    let params = WeightedSumRowsParams {
+        count: call.count as u32,
+        dim: call.dim as u32,
+    };
+    Ok((
+        [
+            call.rows.binding(),
+            call.weights.binding(),
+            call.out.binding(),
+        ],
+        params.bytes(),
+    ))
+}
+
+fn plan_hc_broadcast(
+    shared: &Shared,
+    call: &HcBroadcastCall<'_>,
+) -> Result<([Binding; 2], [u8; 12]), EngError> {
+    if !(1..=MAX_BROADCAST_ROWS).contains(&call.rows)
+        || !(1..=MAX_HYPER).contains(&call.streams)
+        || !(1..=MAX_BROADCAST_DIM).contains(&call.dim)
+    {
+        return Err(EngError::BadRequest(format!(
+            "invalid Metal hc_broadcast geometry: rows={}, streams={}, dim={}",
+            call.rows, call.streams, call.dim
+        )));
+    }
+    let src_need = byte_len(&[call.rows, call.dim, VALUE_BYTES])?;
+    let dst_need = byte_len(&[call.rows, call.streams, call.dim, VALUE_BYTES])?;
+    require_range(shared, "src", &call.src, src_need, RANGE_ALIGN)?;
+    require_range(shared, "dst", &call.dst, dst_need, RANGE_ALIGN)?;
+    check_disjoint("dst", &call.dst, "src", &call.src)?;
+    let params = HcBroadcastParams {
+        rows: call.rows as u32,
+        streams: call.streams as u32,
+        dim: call.dim as u32,
+    };
+    Ok(([call.src.binding(), call.dst.binding()], params.bytes()))
+}
+
 impl MetalContext {
     /// Runs one batched static hyper-connection read and waits for completion.
     pub(crate) fn hc_static_read_rows(&self, call: HcStaticReadCall<'_>) -> Result<(), EngError> {
@@ -507,6 +622,20 @@ impl MetalContext {
     pub(crate) fn vec_add(&self, call: VecAddCall<'_>) -> Result<(), EngError> {
         let mut frame = self.frame();
         frame.vec_add(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    /// Runs one weighted row reduction dispatch and waits for completion.
+    pub(crate) fn weighted_sum_rows(&self, call: WeightedSumRowsCall<'_>) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.weighted_sum_rows(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    /// Runs one bit-exact multi-stream broadcast dispatch and waits for completion.
+    pub(crate) fn hc_broadcast(&self, call: HcBroadcastCall<'_>) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.hc_broadcast(call)?;
         frame.drain().map(|_| ())
     }
 }
@@ -569,6 +698,27 @@ impl Frame {
         let (bindings, params) = plan_vec_add(shared, &call)?;
         let kernel = shared.kernel(KERNEL_VEC_ADD, SOURCE)?;
         let grid: Grid = [call.count.div_ceil(WIDE_THREADS) * WIDE_THREADS, 1, 1];
+        self.encode(&kernel, &bindings, &params, grid, [WIDE_THREADS, 1, 1], 1)
+    }
+
+    /// Encodes one weighted row reduction dispatch into the frame.
+    pub(crate) fn weighted_sum_rows(
+        &mut self,
+        call: WeightedSumRowsCall<'_>,
+    ) -> Result<(), EngError> {
+        let shared = self.shared();
+        let (bindings, params) = plan_weighted_sum_rows(shared, &call)?;
+        let kernel = shared.kernel(KERNEL_WEIGHTED_SUM_ROWS, SOURCE)?;
+        let grid: Grid = [call.dim.div_ceil(WIDE_THREADS) * WIDE_THREADS, 1, 1];
+        self.encode(&kernel, &bindings, &params, grid, [WIDE_THREADS, 1, 1], 1)
+    }
+
+    /// Encodes one bit-exact multi-stream broadcast dispatch into the frame.
+    pub(crate) fn hc_broadcast(&mut self, call: HcBroadcastCall<'_>) -> Result<(), EngError> {
+        let shared = self.shared();
+        let (bindings, params) = plan_hc_broadcast(shared, &call)?;
+        let kernel = shared.kernel(KERNEL_HC_BROADCAST, SOURCE)?;
+        let grid: Grid = [WIDE_THREADS, call.rows, call.streams];
         self.encode(&kernel, &bindings, &params, grid, [WIDE_THREADS, 1, 1], 1)
     }
 }
