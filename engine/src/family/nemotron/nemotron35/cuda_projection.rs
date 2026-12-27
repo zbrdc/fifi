@@ -406,6 +406,7 @@ impl CudaProjector {
         dims: &[MambaDims],
         rings: &[&[u8]],
         records: &[&[u8]],
+        ledger: Option<&std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
     ) -> Result<(), EngError> {
         if self.mamba_runner.is_none() {
             self.mamba_runner = Some(F32MambaDeviceStep::new(&self.context)?);
@@ -416,9 +417,19 @@ impl CudaProjector {
             .expect("mamba runner initialized");
         let need_alloc = mirror.as_ref().is_none_or(|m| !m.matches_dims(dims));
         if need_alloc {
-            *mirror = Some(F32MambaMirror::new(&self.context, runner, dims)?);
+            // Drop any previous mirror first so replacement never double-reserves ledger VRAM.
+            *mirror = None;
+            *mirror = Some(F32MambaMirror::new_with_ledger(
+                &self.context,
+                runner,
+                dims,
+                ledger,
+            )?);
         }
         let m = mirror.as_mut().expect("mamba mirror allocated");
+        if let Some(ledger) = ledger {
+            m.bind_resource_ledger(ledger);
+        }
         if !m.is_valid() {
             runner.upload_mirror(m, rings, records)?;
         }

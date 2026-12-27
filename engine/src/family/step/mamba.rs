@@ -46,9 +46,27 @@ pub(crate) struct MambaDims {
 }
 
 impl MambaDims {
-    /// Validates positive dimensions, divisibility, and finite numerical parameters.
-    #[cfg(feature = "native-cuda")]
+    /// Validates dimensions, parameters, and byte sizes.
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        allow(
+            dead_code,
+            reason = "validated by CUDA Mamba-2 path and host overflow tests"
+        )
+    )]
     pub(crate) fn validate(&self) -> Result<(), crate::EngError> {
+        self.mirror_bytes().map(|_| ())
+    }
+
+    /// Returns double-buffered `(conv + ssm) * 2` F32 mirror bytes after validating overflow.
+    #[cfg_attr(
+        not(feature = "native-cuda"),
+        allow(
+            dead_code,
+            reason = "validated by CUDA Mamba-2 path and host overflow tests"
+        )
+    )]
+    pub(crate) fn mirror_bytes(&self) -> Result<u64, crate::EngError> {
         if self.num_heads == 0
             || self.head_dim == 0
             || self.state_size == 0
@@ -64,7 +82,37 @@ impl MambaDims {
                 "step mamba: invalid geometry or parameters {self:?}"
             )));
         }
-        Ok(())
+        let overflow = || {
+            crate::EngError::BadRequest(format!(
+                "step mamba: dimension or byte size overflow {self:?}"
+            ))
+        };
+        let inner = self
+            .num_heads
+            .checked_mul(self.head_dim)
+            .ok_or_else(overflow)?;
+        let grouped = self
+            .n_groups
+            .checked_mul(self.state_size)
+            .ok_or_else(overflow)?;
+        let two_grouped = grouped.checked_mul(2).ok_or_else(overflow)?;
+        let conv_dim = inner.checked_add(two_grouped).ok_or_else(overflow)?;
+        let _proj_dim = inner
+            .checked_add(conv_dim)
+            .and_then(|v| v.checked_add(self.num_heads))
+            .ok_or_else(overflow)?;
+        let ring_floats = conv_dim
+            .checked_mul(self.conv_kernel)
+            .ok_or_else(overflow)?;
+        let record_floats = inner.checked_mul(self.state_size).ok_or_else(overflow)?;
+        let f32_bytes = size_of::<f32>();
+        let conv_bytes = ring_floats.checked_mul(f32_bytes).ok_or_else(overflow)?;
+        let ssm_bytes = record_floats.checked_mul(f32_bytes).ok_or_else(overflow)?;
+        let layer_bytes = conv_bytes.checked_add(ssm_bytes).ok_or_else(overflow)?;
+        u64::try_from(layer_bytes)
+            .ok()
+            .and_then(|b| b.checked_mul(2))
+            .ok_or_else(overflow)
     }
 
     pub(crate) const fn inner_size(&self) -> usize {
@@ -505,6 +553,9 @@ pub(crate) struct F32MambaMirror {
     dims: Vec<MambaDims>,
     device_valid: bool,
     device_dirty: bool,
+    total_bytes: u64,
+    // Keep after `active`/`next` so CUDA buffers drop before ledger credits release.
+    ledger_hold: Option<crate::family::mem::resource_ledger::CommittedAllocation>,
 }
 
 #[cfg(feature = "native-cuda")]
@@ -514,12 +565,48 @@ impl F32MambaMirror {
         runner: &F32MambaDeviceStep,
         dims: &[MambaDims],
     ) -> Result<Self, EngError> {
+        Self::new_with_ledger(ctx, runner, dims, None)
+    }
+
+    pub(crate) fn new_with_ledger(
+        ctx: &crate::kernels::cuda::CudaContext,
+        runner: &F32MambaDeviceStep,
+        dims: &[MambaDims],
+        ledger: Option<&std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
+    ) -> Result<Self, EngError> {
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceOwnerKind,
+        };
+        let mut total_bytes = 0u64;
+        for &d in dims {
+            let layer_bytes = d.mirror_bytes()?;
+            total_bytes = total_bytes.checked_add(layer_bytes).ok_or_else(|| {
+                EngError::BadRequest("step mamba: mirror total VRAM byte overflow".into())
+            })?;
+        }
+        let reservation = match (total_bytes > 0, ledger) {
+            (true, Some(ledger)) => {
+                let domain = ledger.slot_domain(PhysicalMemoryDomain::DiscreteDevice);
+                let owner = ledger.register_owner(ResourceOwnerKind::Engine, "f32_mamba_mirror");
+                Some(
+                    ledger
+                        .try_reserve(owner, domain, ResourceCategory::RecurrentState, total_bytes)
+                        .map_err(|e| {
+                            EngError::BadRequest(format!(
+                                "step mamba: mirror VRAM ledger reserve failed ({total_bytes} B): {e}"
+                            ))
+                        })?,
+                )
+            }
+            _ => None,
+        };
         let mut active = Vec::with_capacity(dims.len());
         let mut next = Vec::with_capacity(dims.len());
         for &d in dims {
             active.push(runner.alloc_device_layer(ctx, d)?);
             next.push(runner.alloc_device_layer(ctx, d)?);
         }
+        let ledger_hold = reservation.map(|res| res.commit());
         Ok(Self {
             active,
             next,
@@ -527,7 +614,34 @@ impl F32MambaMirror {
             dims: dims.to_vec(),
             device_valid: false,
             device_dirty: false,
+            total_bytes,
+            ledger_hold,
         })
+    }
+
+    pub(crate) fn total_vram_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Adopts already-allocated mirror VRAM into `ledger` (idempotent).
+    pub(crate) fn bind_resource_ledger(
+        &mut self,
+        ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+    ) {
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceOwnerKind,
+        };
+        if self.ledger_hold.is_some() || self.total_bytes == 0 {
+            return;
+        }
+        let domain = ledger.slot_domain(PhysicalMemoryDomain::DiscreteDevice);
+        let owner = ledger.register_owner(ResourceOwnerKind::Engine, "f32_mamba_mirror");
+        self.ledger_hold = Some(ledger.adopt_preallocated(
+            owner,
+            domain,
+            ResourceCategory::RecurrentState,
+            self.total_bytes,
+        ));
     }
 
     pub(crate) fn matches_dims(&self, dims: &[MambaDims]) -> bool {
@@ -1373,6 +1487,76 @@ mod tests {
         assert_eq!(d.record_floats(), 524_288);
     }
 
+    #[test]
+    fn mamba_dims_mirror_bytes_matches_nemotron35_geometry() {
+        let d = MambaDims {
+            num_heads: 128,
+            head_dim: 64,
+            state_size: 128,
+            n_groups: 8,
+            conv_kernel: 4,
+            eps: 1e-5,
+            time_step_min: 0.001,
+        };
+        d.validate().expect("valid Nemotron-3.5 geometry");
+        let per_layer = d.mirror_bytes().expect("checked mirror bytes");
+        assert_eq!(per_layer, 8_716_288);
+        assert_eq!(per_layer.checked_mul(23), Some(200_474_624));
+    }
+
+    #[test]
+    fn mamba_dims_validate_rejects_arithmetic_overflow() {
+        let base = MambaDims {
+            num_heads: 1,
+            head_dim: 1,
+            state_size: 1,
+            n_groups: 1,
+            conv_kernel: 1,
+            eps: 1e-5,
+            time_step_min: 0.001,
+        };
+        let cases = [
+            // inner_size overflow
+            MambaDims {
+                num_heads: usize::MAX,
+                head_dim: 2,
+                ..base
+            },
+            // 2 * grouped_state overflow
+            MambaDims {
+                state_size: usize::MAX,
+                ..base
+            },
+            // ring_floats overflow (conv_dim = 3)
+            MambaDims {
+                conv_kernel: usize::MAX / 2,
+                ..base
+            },
+            // conv_bytes = ring_floats * 4 overflow (conv_dim = 3)
+            MambaDims {
+                conv_kernel: (usize::MAX / 12) + 1,
+                ..base
+            },
+            // ssm_bytes = record_floats * 4 overflow (inner = 8)
+            MambaDims {
+                num_heads: 2,
+                head_dim: 4,
+                state_size: (usize::MAX / 32) + 1,
+                ..base
+            },
+        ];
+        for dims in cases {
+            assert!(
+                matches!(dims.validate(), Err(crate::EngError::BadRequest(_))),
+                "expected overflow rejection for {dims:?}"
+            );
+            assert!(matches!(
+                dims.mirror_bytes(),
+                Err(crate::EngError::BadRequest(_))
+            ));
+        }
+    }
+
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
     fn det_f32(len: usize, seed: u64, scale: f32) -> Vec<f32> {
         let mut s = seed;
@@ -2180,6 +2364,79 @@ mod tests {
         );
         mirror.abort();
         // Verify rejected host/device errors never latched CUDA TERMINAL.
+        ctx.ensure_usable().expect("CUDA context remains usable");
+    }
+
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    #[test]
+    fn f32_mamba_mirror_ledger_reserves_refuses_adopts_and_releases() {
+        use crate::family::mem::resource_ledger::{
+            PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
+        };
+        if !crate::kernels::cuda::device_present(
+            "f32_mamba_mirror_ledger_reserves_refuses_adopts_and_releases",
+        ) {
+            return;
+        }
+        let ctx = crate::kernels::cuda::CudaContext::new().expect("CUDA context");
+        let runner = F32MambaDeviceStep::new(&ctx).expect("device step");
+        let dims = [MambaDims {
+            num_heads: 2,
+            head_dim: 4,
+            state_size: 4,
+            n_groups: 1,
+            conv_kernel: 4,
+            eps: 1e-5,
+            time_step_min: 0.001,
+        }; 4];
+        let total = dims[0].mirror_bytes().unwrap() * 4;
+        let rec_bytes = |ledger: &ResourceLedger| {
+            ledger
+                .snapshot()
+                .category(
+                    PhysicalMemoryDomain::DiscreteDevice,
+                    ResourceCategory::RecurrentState,
+                )
+                .backed_bytes
+        };
+        let dom_reserved = |ledger: &ResourceLedger| {
+            ledger
+                .snapshot()
+                .domain(PhysicalMemoryDomain::DiscreteDevice)
+                .reserved_credits_bytes
+        };
+
+        // Pre-allocation reservation commits exact VRAM and releases on Drop.
+        let ledger = std::sync::Arc::new(ResourceLedger::discrete(total * 2, 0));
+        {
+            let mirror = F32MambaMirror::new_with_ledger(&ctx, &runner, &dims, Some(&ledger))
+                .expect("mirror admitted within VRAM budget");
+            assert_eq!(mirror.total_vram_bytes(), total);
+            assert_eq!(rec_bytes(&ledger), total);
+            assert_eq!(dom_reserved(&ledger), 0);
+        }
+        assert_eq!(rec_bytes(&ledger), 0);
+        assert_eq!(dom_reserved(&ledger), 0);
+
+        // Tight capacity refuses allocation cleanly with zero leaked credits.
+        let tight = std::sync::Arc::new(ResourceLedger::discrete(total - 1, 0));
+        assert!(matches!(
+            F32MambaMirror::new_with_ledger(&ctx, &runner, &dims, Some(&tight)),
+            Err(EngError::BadRequest(_))
+        ));
+        assert_eq!(rec_bytes(&tight), 0);
+        assert_eq!(dom_reserved(&tight), 0);
+
+        // Late binding adopts preallocated VRAM idempotently and releases on Drop.
+        let late = std::sync::Arc::new(ResourceLedger::discrete(total * 2, 0));
+        {
+            let mut mirror = F32MambaMirror::new(&ctx, &runner, &dims).expect("unbound mirror");
+            assert_eq!(rec_bytes(&late), 0);
+            mirror.bind_resource_ledger(&late);
+            mirror.bind_resource_ledger(&late);
+            assert_eq!(rec_bytes(&late), total);
+        }
+        assert_eq!(rec_bytes(&late), 0);
         ctx.ensure_usable().expect("CUDA context remains usable");
     }
 }

@@ -341,6 +341,8 @@ pub(crate) struct NemotronShared<S> {
     expert_cache: RefCell<HashMap<(u32, ExpertIndex, ExpertProjection), Tensor>>,
     projector: RefCell<StackProjector>,
     hybrid: RefCell<Option<HybridRuntime>>,
+    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+    ledger: RefCell<Option<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>>>,
 }
 
 /// Shared-weight fork source for creating additional sessions over one stack.
@@ -406,10 +408,6 @@ pub struct NemotronStack<S> {
     #[cfg_attr(
         not(all(feature = "native-cuda", target_os = "linux")),
         allow(dead_code, reason = "populated by CUDA compact scoring")
-    )]
-    #[cfg_attr(
-        not(all(feature = "native-cuda", target_os = "linux")),
-        allow(dead_code, reason = "populated only by CUDA compact scoring")
     )]
     compact_row: Option<crate::family::scoring::CompactRow>,
     /// Post-`norm_f` hidden row saved when CUDA greedy argmax runs without downloading logits,
@@ -529,6 +527,8 @@ impl<S: WeightSource> NemotronStack<S> {
             expert_cache: RefCell::new(HashMap::new()),
             projector: RefCell::new(projector),
             hybrid: RefCell::new(None),
+            #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+            ledger: RefCell::new(None),
         });
         Ok(Self {
             attn_visit_of_block: visit_slots(&spec, super::super::NemotronBlockKind::Attention),
@@ -618,6 +618,13 @@ impl<S: WeightSource> NemotronStack<S> {
             std::sync::Arc::clone(ledger),
             ledger.canonical_host_domain(),
         );
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        {
+            *self.shared.ledger.borrow_mut() = Some(std::sync::Arc::clone(ledger));
+            if let Some(m) = self.device_mamba.borrow_mut().as_mut() {
+                m.bind_resource_ledger(ledger);
+            }
+        }
     }
 
     /// Drops live replacements without reallocating state or reloading the retained weights.
@@ -1813,8 +1820,15 @@ impl<S: WeightSource> NemotronStack<S> {
         }
         let active = self.working.as_ref().unwrap_or(&self.pristine);
         let (rings, records) = active.mamba_byte_slices()?;
+        let ledger = self.shared.ledger.borrow();
         if let StackProjector::Cuda(cuda) = &mut *self.shared.projector.borrow_mut() {
-            cuda.ensure_mamba_mirror(&mut self.device_mamba.borrow_mut(), &dims, &rings, &records)?;
+            cuda.ensure_mamba_mirror(
+                &mut self.device_mamba.borrow_mut(),
+                &dims,
+                &rings,
+                &records,
+                ledger.as_ref(),
+            )?;
         }
         Ok(())
     }
