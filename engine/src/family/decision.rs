@@ -24,7 +24,8 @@ pub(crate) struct DecisionOutput {
 }
 
 /// Backend contract wrapped by `executor::DecisionAdapter` for `POST /v1/decision`.
-pub(crate) trait DecisionRunner: Send + 'static {
+/// Engine runners live on a single worker thread so `Send` is not required.
+pub(crate) trait DecisionRunner: 'static {
     fn run_decision(
         &mut self,
         request: &DecisionRequest,
