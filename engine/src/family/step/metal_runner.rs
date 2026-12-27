@@ -226,6 +226,91 @@ fn open_metal_state<A: super::scratch::Alloc<Buf = MetalBuffer>>(
     State::from_layout(alloc, layout)
 }
 
+type SlotPlaneSpans = (
+    Option<super::state_disk::RowPlaneSpan>,
+    Option<super::state_disk::RowPlaneSpan>,
+);
+
+fn group_plane_spans_by_slot(
+    planes: Vec<super::state_disk::RowPlaneSpan>,
+    n_visits: usize,
+) -> Option<Vec<SlotPlaneSpans>> {
+    let mut by_slot = vec![(None, None); n_visits];
+    for span in planes {
+        let entry = by_slot.get_mut(span.visit_slot)?;
+        let slot = if span.is_value {
+            &mut entry.1
+        } else {
+            &mut entry.0
+        };
+        if slot.replace(span).is_some() {
+            return None;
+        }
+    }
+    Some(by_slot)
+}
+
+fn push_fixed_streaming_target<'a>(
+    targets: &mut Vec<crate::family::kv_disk::SlabTarget<'a>>,
+    buf: Option<&'a mut MetalBuffer>,
+    offset: usize,
+    len: usize,
+) -> Option<()> {
+    if len == 0 {
+        return Some(());
+    }
+    let slice = buf?.range_bytes_mut(0, len).ok()?;
+    targets.push((offset, slice));
+    Some(())
+}
+
+fn build_streaming_restore_targets<'a>(
+    state: &'a mut State<MetalBuffer>,
+    by_slot: Vec<SlotPlaneSpans>,
+    ring_len: usize,
+    record_len: usize,
+    total_bytes: usize,
+) -> Option<Vec<crate::family::kv_disk::SlabTarget<'a>>> {
+    let (ring_buf, record_buf, visits) = state.streaming_buffers_mut();
+    if visits.len() != by_slot.len() {
+        return None;
+    }
+    let mut targets: Vec<crate::family::kv_disk::SlabTarget<'a>> =
+        Vec::with_capacity(2 + by_slot.len() * 4);
+    push_fixed_streaming_target(&mut targets, ring_buf, 0, ring_len)?;
+    push_fixed_streaming_target(&mut targets, record_buf, ring_len, record_len)?;
+    let mut covered = ring_len + record_len;
+    for ((k_buf, v_buf, spec), (k_span, v_span)) in visits.into_iter().zip(by_slot) {
+        for (buf_opt, span_opt) in [(Some(k_buf), k_span), (v_buf, v_span)] {
+            let Some(span) = span_opt else {
+                continue;
+            };
+            let buf = buf_opt?;
+            let plane_len = span.slab_end.saturating_sub(span.slab_start);
+            if span.row_bytes == 0 || !plane_len.is_multiple_of(span.row_bytes) {
+                return None;
+            }
+            let rows = plane_len / span.row_bytes;
+            if rows == 0 {
+                continue;
+            }
+            super::state_disk::push_metal_plane_targets(
+                &mut targets,
+                buf,
+                spec.physical_rows,
+                spec.sliding.is_some(),
+                span.slab_start,
+                span.first_logical_pos,
+                rows,
+                span.row_bytes,
+            )
+            .ok()?;
+            covered = covered.saturating_add(plane_len);
+        }
+    }
+    (covered == total_bytes).then_some(targets)
+}
+
 impl MetalStepRunner {
     /// Opens a routed-expert delta+attention GGUF zero-copy on Metal using a caller-supplied recipe parser.
     pub(crate) fn open_gguf_routed(
@@ -1426,81 +1511,20 @@ impl MetalStepRunner {
         if self.frame.drain().is_err() {
             return Ok(false);
         }
-        let mut by_slot = vec![(None, None); self.snapshot_shape.visits.len()];
-        for span in planes {
-            let Some(entry) = by_slot.get_mut(span.visit_slot) else {
+        let Some(by_slot) = group_plane_spans_by_slot(planes, self.snapshot_shape.visits.len())
+        else {
+            return Ok(false);
+        };
+        let read_res = {
+            let Some(mut targets) = build_streaming_restore_targets(
+                &mut self.state,
+                by_slot,
+                ring_len,
+                record_len,
+                total_bytes,
+            ) else {
                 return Ok(false);
             };
-            if span.is_value {
-                if entry.1.replace(span).is_some() {
-                    return Ok(false);
-                }
-            } else if entry.0.replace(span).is_some() {
-                return Ok(false);
-            }
-        }
-        let read_res = {
-            let (ring_buf, record_buf, visits) = self.state.streaming_buffers_mut();
-            if visits.len() != by_slot.len() {
-                return Ok(false);
-            }
-            let mut targets: Vec<crate::family::kv_disk::SlabTarget<'_>> =
-                Vec::with_capacity(2 + by_slot.len() * 4);
-            if ring_len > 0 {
-                let Some(buf) = ring_buf else {
-                    return Ok(false);
-                };
-                let Ok(slice) = buf.range_bytes_mut(0, ring_len) else {
-                    return Ok(false);
-                };
-                targets.push((0, slice));
-            }
-            if record_len > 0 {
-                let Some(buf) = record_buf else {
-                    return Ok(false);
-                };
-                let Ok(slice) = buf.range_bytes_mut(0, record_len) else {
-                    return Ok(false);
-                };
-                targets.push((ring_len, slice));
-            }
-            let mut covered = ring_len + record_len;
-            for ((k_buf, v_buf, spec), (k_span, v_span)) in visits.into_iter().zip(by_slot) {
-                for (buf_opt, span_opt) in [(Some(k_buf), k_span), (v_buf, v_span)] {
-                    let Some(span) = span_opt else {
-                        continue;
-                    };
-                    let Some(buf) = buf_opt else {
-                        return Ok(false);
-                    };
-                    let plane_len = span.slab_end.saturating_sub(span.slab_start);
-                    if span.row_bytes == 0 || !plane_len.is_multiple_of(span.row_bytes) {
-                        return Ok(false);
-                    }
-                    let rows = plane_len / span.row_bytes;
-                    if rows == 0 {
-                        continue;
-                    }
-                    if super::state_disk::push_metal_plane_targets(
-                        &mut targets,
-                        buf,
-                        spec.physical_rows,
-                        spec.sliding.is_some(),
-                        span.slab_start,
-                        span.first_logical_pos,
-                        rows,
-                        span.row_bytes,
-                    )
-                    .is_err()
-                    {
-                        return Ok(false);
-                    }
-                    covered = covered.saturating_add(plane_len);
-                }
-            }
-            if covered != total_bytes {
-                return Ok(false);
-            }
             read(&mut targets)
         };
         if let Err(removed) = read_res {
