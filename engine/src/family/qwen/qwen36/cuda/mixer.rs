@@ -46,7 +46,7 @@ use crate::{
         resident::{
             add_norm_pack::AddNormCall,
             add_rmsnorm_q8::AddNormQ8Call,
-            attn_decode::AttnSpan,
+            attn_decode::{AttnSpan, AttnSplit},
             attn_decode_q8::{AttnDecodeQ8Call, AttnQ8Shape},
             attn_prep::{AttnPrepCall, AttnPrepRowsCall, RopeParams},
             gdn_conv::ConvCall,
@@ -159,6 +159,7 @@ pub(super) struct MixerViews<'a> {
 fn named_slots<'s>(
     plan: &StepPlan,
     ops: impl Iterator<Item = &'s BlockOp>,
+    skip_attn_part: bool,
 ) -> Result<Vec<(Slot, usize)>, EngError> {
     let mut indices: Vec<(Slot, usize)> = Vec::new();
     for op in ops {
@@ -166,9 +167,15 @@ fn named_slots<'s>(
             if indices.iter().any(|(known, _)| *known == slot) {
                 continue;
             }
-            let index = plan.index(slot).ok_or_else(|| {
-                EngError::BadRequest(format!("mixer views: the plan has no slot {slot:?}"))
-            })?;
+            let index = match plan.index(slot) {
+                Some(index) => index,
+                None if skip_attn_part && slot == Slot::AttnPart => continue,
+                None => {
+                    return Err(EngError::BadRequest(format!(
+                        "mixer views: the plan has no slot {slot:?}"
+                    )));
+                }
+            };
             indices.push((slot, index));
         }
     }
@@ -206,7 +213,7 @@ impl<'a> MixerViews<'a> {
                 CardOp::GatherK | CardOp::GatherV | CardOp::MixerSum => None,
             })
         };
-        let views = named_slots(plan, locals())?
+        let views = named_slots(plan, locals(), false)?
             .into_iter()
             .map(|(slot, index)| Ok((slot, arena.tensor(index)?)))
             .collect::<Result<Vec<_>, EngError>>()?;
@@ -227,7 +234,7 @@ impl<'a> MixerViews<'a> {
                 CardOp::GatherK | CardOp::GatherV | CardOp::MixerSum => None,
             })
         };
-        named_slots(plan, locals())
+        named_slots(plan, locals(), false)
     }
 
     pub(super) fn slot_indices(
@@ -238,30 +245,8 @@ impl<'a> MixerViews<'a> {
         moe_tiled: bool,
     ) -> Result<Vec<(Slot, usize)>, EngError> {
         let ops = KindOps::new(g, layout, kv_mode, moe_tiled)?;
-        let mut indices: Vec<(Slot, usize)> = Vec::new();
-        for op in ops.all() {
-            for slot in op.reads().into_iter().chain(op.writes()) {
-                if indices.iter().any(|(known, _)| *known == slot) {
-                    continue;
-                }
-                let index = match plan.index(slot) {
-                    Some(index) => index,
-                    None if slot == Slot::AttnPart
-                        && kv_mode == KvMode::Int8G32
-                        && layout == WeightLayout::Native =>
-                    {
-                        continue;
-                    }
-                    None => {
-                        return Err(EngError::BadRequest(format!(
-                            "mixer views: the plan has no slot {slot:?}"
-                        )));
-                    }
-                };
-                indices.push((slot, index));
-            }
-        }
-        Ok(indices)
+        let skip = kv_mode == KvMode::Int8G32 && layout == WeightLayout::Native;
+        named_slots(plan, ops.all(), skip)
     }
 
     fn get(&self, slot: Slot) -> Result<DeviceRange<'a>, EngError> {
@@ -509,6 +494,220 @@ impl<'a> Mixers<'a> {
         store.attend(self.context, run.stream, &mut scratch, call)
     }
 
+    fn kv_row_slice(&self, slot: Slot, at: usize) -> Result<DeviceRange<'a>, EngError> {
+        let g = &self.parts.geometry;
+        let kv_width = g.attn.heads_kv * g.attn.head_dim;
+        let view = self.view(slot)?;
+        view.buffer()
+            .range(view.offset() + at * F32, kv_width * F32)
+    }
+
+    fn run_kv8_append(
+        &self,
+        run: &Run<'_>,
+        kv: [Slot; 2],
+        at: [usize; 2],
+        planes: [Plane; 4],
+        fields: [StepField; 2],
+    ) -> Result<(), EngError> {
+        let ([k, v], [k_at, v_at], [pos, status]) = (kv, at, fields);
+        if let Some(paged) = self.parts.paged {
+            let page = PageId {
+                full_layer: run.ordinal,
+                group: run.io.admit_pos / paged.state.page_cells(),
+            };
+            return self.append_paged(
+                run,
+                PageToken {
+                    page,
+                    position: run.io.admit_pos,
+                    params: run.state.word(Word::StepParams)?,
+                    k: self.view(k)?,
+                    v: self.view(v)?,
+                },
+            );
+        }
+        let (ctx, stream, g) = (self.context, run.stream, &self.parts.geometry);
+        // The card's slice of the gathered full-width row: its K/V heads at `k_at`/`v_at`
+        // f32 values in, `heads_kv` heads wide, quantized into its sliced planes.
+        kv_hadamard::specialist_state_kv8_append(
+            (ctx, stream),
+            (run.state, run.ordinal),
+            self.parts.sparse.is_some(),
+            kv8_shape(g, run.state.layout().kv.capacity),
+            [self.kv_row_slice(k, k_at)?, self.kv_row_slice(v, v_at)?],
+            planes,
+            fields,
+        )?;
+        // R1: the sketch is derived state written once right after the one append, keyed by
+        // the same pos word; a refused launch sets the status mask and poisons the step. Only
+        // full-attention layers carry a plane.
+        if let Some(sp) = self.parts.sparse
+            && let Some(plane) = sp.plane_of(run.ordinal)
+        {
+            ctx.sparse_sketch(
+                stream,
+                SparseSketchShape {
+                    rows: 1,
+                    n_kv_head: sp.n_kv_head(),
+                    head_dim: sp.head_dim(),
+                    rank: sp.rank(),
+                    cells: sp.cells(),
+                },
+                SparseSketchData {
+                    k: self.view(k)?,
+                    basis: sp.basis_range()?,
+                    sketch: sp.sketch_plane(plane)?,
+                },
+                run.state.step_field(pos)?,
+                run.state.step_field(status)?,
+            )?;
+            // R3: note this row's sketch cell so attention checks sketch_covers against it.
+            sp.note_appended(run.io.admit_pos);
+        }
+        Ok(())
+    }
+
+    fn run_attn_decode_q8(
+        &self,
+        run: &Run<'_>,
+        slots: [Slot; 4],
+        planes: [Plane; 4],
+        kv_len: StepField,
+        split: AttnSplit,
+    ) -> Result<(), EngError> {
+        let ([q, proj, part, out], [k_codes, k_scales, v_codes, v_scales]) = (slots, planes);
+        let (ctx, stream, g) = (self.context, run.stream, &self.parts.geometry);
+        if let Some(paged) = self.parts.paged {
+            let visible_keys = run
+                .io
+                .admit_pos
+                .checked_add(1)
+                .ok_or_else(|| EngError::BadRequest("paged KV position overflows".into()))?;
+            return self.attend_paged(
+                run,
+                paged,
+                PageAttention {
+                    full_layer: run.ordinal,
+                    visible_keys,
+                    scale: g.attn.scale,
+                    q: self.view(q)?,
+                    proj: Some(self.view(proj)?),
+                    out: self.view(out)?,
+                },
+                run.state.step_field(kv_len)?,
+            );
+        }
+        // R2: the sparse chain replaces the dense call only when resources exist, the layer is
+        // full-attention, and basis/sketch match the visible window and KV capacity. Host errors
+        // propagate and poison the step; only the kernel's own refusal bit falls back to dense.
+        let visible_keys = run
+            .io
+            .admit_pos
+            .checked_add(1)
+            .ok_or_else(|| EngError::BadRequest("resident KV position overflows".into()))?;
+        let cap = run.state.layout().kv.capacity;
+        let sparse = match self.parts.sparse {
+            Some(sp)
+                if sp.cfg().basis_valid_for(visible_keys)
+                    && sp.sketch_covers(visible_keys)
+                    && sp.cells() == cap =>
+            {
+                sp.plane_of(run.ordinal).map(|plane| (sp, plane))
+            }
+            _ => None,
+        };
+        if let Some((sp, plane)) = sparse {
+            sp.note_launch(plane);
+            let status = sp.status_range()?;
+            sp.clear_status(stream)?;
+            // The sparse kernels read the append POS word (kv_len = *pos + 1), not dense kv_len.
+            ctx.sparse_score(
+                stream,
+                SparseScoreShape {
+                    n_q_head: sp.n_head(),
+                    n_kv_head: sp.n_kv_head(),
+                    head_dim: sp.head_dim(),
+                    rank: sp.rank(),
+                    cells: sp.cells(),
+                    sink: sp.sink(),
+                    recent: sp.recent(),
+                    scale: g.attn.scale,
+                },
+                SparseScoreData {
+                    q: self.view(q)?,
+                    basis: sp.basis_range()?,
+                    sketch: sp.sketch_plane(plane)?,
+                    scores: sp.scores_range()?,
+                },
+                run.state.step_field(StepField::Pos)?,
+                status,
+            )?;
+            ctx.sparse_topk(
+                stream,
+                SparseTopkShape {
+                    n_kv_head: sp.n_kv_head(),
+                    cells: sp.cells(),
+                    top_k: sp.top_k(),
+                    sink: sp.sink(),
+                    recent: sp.recent(),
+                },
+                SparseTopkData {
+                    scores: sp.scores_range()?,
+                    indices: sp.indices_range()?,
+                    counts: sp.counts_range()?,
+                },
+                run.state.step_field(StepField::Pos)?,
+                status,
+            )?;
+            ctx.sparse_decode(
+                stream,
+                SparseDecodeShape {
+                    n_kv_head: sp.n_kv_head(),
+                    n_head: sp.n_head(),
+                    head_dim: sp.head_dim(),
+                    cells: sp.cells(),
+                    row: sp.row(),
+                    scale: g.attn.scale,
+                },
+                SparseDecodeData {
+                    q: self.view(q)?,
+                    k_codes: run.state.kv_plane(run.ordinal, k_codes)?,
+                    k_scales: run.state.kv_plane(run.ordinal, k_scales)?,
+                    v_codes: run.state.kv_plane(run.ordinal, v_codes)?,
+                    v_scales: run.state.kv_plane(run.ordinal, v_scales)?,
+                    indices: sp.indices_range()?,
+                    counts: sp.counts_range()?,
+                    out: self.view(out)?,
+                    proj: Some(self.view(proj)?),
+                    status,
+                },
+            )?;
+            // R2, transactional: a refused decode wrote nothing to `out`, and this blocking
+            // readback orders the chain before the dense fallback overwrites `out`.
+            if !sp.decode_refused(stream)? {
+                return Ok(());
+            }
+        }
+        kv_hadamard::specialist_state_decode_q8(
+            (ctx, stream),
+            (run.state, run.ordinal),
+            self.parts.sparse.is_some(),
+            BLOCK_ROWS,
+            attn_q8_shape(g, cap),
+            split,
+            g.attn.scale,
+            [
+                self.view(q)?,
+                self.view(proj)?,
+                self.view(part)?,
+                self.view(out)?,
+            ],
+            planes,
+            kv_len,
+        )
+    }
+
     fn run_op(&self, run: &Run<'_>, op: &BlockOp) -> Result<(), EngError> {
         let (ctx, stream, g) = (self.context, run.stream, &self.parts.geometry);
         let (vw, cap) = (|s| self.view(s), run.state.layout().kv.capacity);
@@ -718,72 +917,13 @@ impl<'a> Mixers<'a> {
                 v_scales,
                 pos,
                 status,
-            } => {
-                if let Some(paged) = self.parts.paged {
-                    let page = PageId {
-                        full_layer: run.ordinal,
-                        group: run.io.admit_pos / paged.state.page_cells(),
-                    };
-                    self.append_paged(
-                        run,
-                        PageToken {
-                            page,
-                            position: run.io.admit_pos,
-                            params: run.state.word(Word::StepParams)?,
-                            k: self.view(k)?,
-                            v: self.view(v)?,
-                        },
-                    )
-                } else {
-                    // The card's slice of the gathered full-width row: its
-                    // K/V heads at `k_at` f32 values in, `heads_kv` heads
-                    // wide, quantized into its sliced planes.
-                    let kv_width = g.attn.heads_kv * g.attn.head_dim;
-                    let slice = |slot: Slot, at: usize| -> Result<_, EngError> {
-                        let view = self.view(slot)?;
-                        view.buffer()
-                            .range(view.offset() + at * F32, kv_width * F32)
-                    };
-                    kv_hadamard::specialist_state_kv8_append(
-                        (ctx, stream),
-                        (run.state, run.ordinal),
-                        self.parts.sparse.is_some(),
-                        kv8_shape(g, cap),
-                        [slice(k, k_at)?, slice(v, v_at)?],
-                        [k_codes, k_scales, v_codes, v_scales],
-                        [pos, status],
-                    )?;
-                    // R1: the sketch is derived state written exactly once, right after the
-                    // one append, keyed by the same pos word; a refused launch sets the step
-                    // status mask and poisons the step, so no partially committed sketch is
-                    // ever consumed. Only full-attention layers carry a plane.
-                    if let Some(sp) = self.parts.sparse
-                        && let Some(plane) = sp.plane_of(run.ordinal)
-                    {
-                        ctx.sparse_sketch(
-                            stream,
-                            SparseSketchShape {
-                                rows: 1,
-                                n_kv_head: sp.n_kv_head(),
-                                head_dim: sp.head_dim(),
-                                rank: sp.rank(),
-                                cells: sp.cells(),
-                            },
-                            SparseSketchData {
-                                k: self.view(k)?,
-                                basis: sp.basis_range()?,
-                                sketch: sp.sketch_plane(plane)?,
-                            },
-                            run.state.step_field(pos)?,
-                            run.state.step_field(status)?,
-                        )?;
-                        // R3: the append op just enqueued this row's sketch cell; the
-                        // attention op of the same step checks sketch_covers against it.
-                        sp.note_appended(run.io.admit_pos);
-                    }
-                    Ok(())
-                }
-            }
+            } => self.run_kv8_append(
+                run,
+                [k, v],
+                [k_at, v_at],
+                [k_codes, k_scales, v_codes, v_scales],
+                [pos, status],
+            ),
             BlockOp::AttnDecodeQ8 {
                 q,
                 proj,
@@ -795,143 +935,13 @@ impl<'a> Mixers<'a> {
                 part,
                 out,
                 split,
-            } => {
-                if let Some(paged) = self.parts.paged {
-                    let visible_keys = run.io.admit_pos.checked_add(1).ok_or_else(|| {
-                        EngError::BadRequest("paged KV position overflows".into())
-                    })?;
-                    self.attend_paged(
-                        run,
-                        paged,
-                        PageAttention {
-                            full_layer: run.ordinal,
-                            visible_keys,
-                            scale: g.attn.scale,
-                            q: self.view(q)?,
-                            proj: Some(self.view(proj)?),
-                            out: self.view(out)?,
-                        },
-                        run.state.step_field(kv_len)?,
-                    )
-                } else {
-                    // The authoritative dense call, verbatim: the pre-launch bypass and the
-                    // post-refusal fallback share it (R2).
-                    let dense = || {
-                        kv_hadamard::specialist_state_decode_q8(
-                            (ctx, stream),
-                            (run.state, run.ordinal),
-                            self.parts.sparse.is_some(),
-                            BLOCK_ROWS,
-                            attn_q8_shape(g, cap),
-                            split,
-                            g.attn.scale,
-                            [vw(q)?, vw(proj)?, vw(part)?, vw(out)?],
-                            [k_codes, k_scales, v_codes, v_scales],
-                            kv_len,
-                        )
-                    };
-                    // R2: the sparse chain replaces the dense call only when the resources
-                    // exist, the layer is full-attention, and the selection basis is valid for
-                    // the visible window. Otherwise the dense call runs, unmodified. Host-side
-                    // chain errors (status range, launches) do NOT fall back: they propagate
-                    // and poison the step — only the kernel's own refusal bit routes dense.
-                    let visible_keys = run.io.admit_pos.checked_add(1).ok_or_else(|| {
-                        EngError::BadRequest("resident KV position overflows".into())
-                    })?;
-                    // `cells` must equal the session's KV stride: the decode indexes the real
-                    // code/scale planes with it, so any drift reads misaligned rows.
-                    let sparse = match self.parts.sparse {
-                        Some(sp)
-                            if sp.cfg().basis_valid_for(visible_keys)
-                                && sp.sketch_covers(visible_keys)
-                                && sp.cells() == run.state.layout().kv.capacity =>
-                        {
-                            sp.plane_of(run.ordinal).map(|plane| (sp, plane))
-                        }
-                        _ => None,
-                    };
-                    match sparse {
-                        None => dense(),
-                        Some((sp, plane)) => {
-                            sp.note_launch(plane);
-                            let status = sp.status_range()?;
-                            sp.clear_status(stream)?;
-                            ctx.sparse_score(
-                                stream,
-                                SparseScoreShape {
-                                    n_q_head: sp.n_head(),
-                                    n_kv_head: sp.n_kv_head(),
-                                    head_dim: sp.head_dim(),
-                                    rank: sp.rank(),
-                                    cells: sp.cells(),
-                                    sink: sp.sink(),
-                                    recent: sp.recent(),
-                                    scale: g.attn.scale,
-                                },
-                                SparseScoreData {
-                                    q: self.view(q)?,
-                                    basis: sp.basis_range()?,
-                                    sketch: sp.sketch_plane(plane)?,
-                                    scores: sp.scores_range()?,
-                                },
-                                // The sparse kernels' device word is the POS of the token
-                                // being appended (kv_len = *pos + 1, the kv8_append word),
-                                // not the dense decode's kv_len count word.
-                                run.state.step_field(StepField::Pos)?,
-                                status,
-                            )?;
-                            ctx.sparse_topk(
-                                stream,
-                                SparseTopkShape {
-                                    n_kv_head: sp.n_kv_head(),
-                                    cells: sp.cells(),
-                                    top_k: sp.top_k(),
-                                    sink: sp.sink(),
-                                    recent: sp.recent(),
-                                },
-                                SparseTopkData {
-                                    scores: sp.scores_range()?,
-                                    indices: sp.indices_range()?,
-                                    counts: sp.counts_range()?,
-                                },
-                                run.state.step_field(StepField::Pos)?,
-                                status,
-                            )?;
-                            ctx.sparse_decode(
-                                stream,
-                                SparseDecodeShape {
-                                    n_kv_head: sp.n_kv_head(),
-                                    n_head: sp.n_head(),
-                                    head_dim: sp.head_dim(),
-                                    cells: sp.cells(),
-                                    row: sp.row(),
-                                    scale: g.attn.scale,
-                                },
-                                SparseDecodeData {
-                                    q: self.view(q)?,
-                                    k_codes: run.state.kv_plane(run.ordinal, k_codes)?,
-                                    k_scales: run.state.kv_plane(run.ordinal, k_scales)?,
-                                    v_codes: run.state.kv_plane(run.ordinal, v_codes)?,
-                                    v_scales: run.state.kv_plane(run.ordinal, v_scales)?,
-                                    indices: sp.indices_range()?,
-                                    counts: sp.counts_range()?,
-                                    out: self.view(out)?,
-                                    proj: Some(self.view(proj)?),
-                                    status,
-                                },
-                            )?;
-                            // R2, transactional: a refused decode wrote nothing to `out`, and
-                            // this blocking readback orders the whole chain; the dense
-                            // overwrite below is complete before any consumer runs.
-                            if sp.decode_refused(stream)? {
-                                dense()
-                            } else {
-                                Ok(())
-                            }
-                        }
-                    }
-                }
-            }
+            } => self.run_attn_decode_q8(
+                run,
+                [q, proj, part, out],
+                [k_codes, k_scales, v_codes, v_scales],
+                kv_len,
+                split,
+            ),
             // The card q8 decode: THIS card's query heads over ITS kv-head
             // range of the replicated planes. The head-major kv8 planes
             // make the range contiguous; the kernel's fixed GROUP mapping
@@ -955,7 +965,7 @@ impl<'a> Mixers<'a> {
                     n_head: g.attn.heads_q,
                     n_kv_head: kv_heads.1 - kv_heads.0,
                     head_dim: g.attn.head_dim,
-                    cells: run.state.layout().kv.capacity,
+                    cells: cap,
                     ld: g.attn.ld,
                 };
                 // The sub-range of one kv-head span inside the layer's
@@ -1006,33 +1016,24 @@ impl<'a> Mixers<'a> {
                 status,
             } => {
                 let kv_heads = super::card_attn::card_kv_heads(k_range, g.attn.head_dim)?;
-                fn row_extent(
-                    view: DeviceRange<'_>,
-                    k_range: (usize, usize),
-                ) -> Result<DeviceRange<'_>, EngError> {
+                let row_extent = |slot: Slot| -> Result<DeviceRange<'a>, EngError> {
+                    let view = self.view(slot)?;
                     view.buffer().range(
                         view.offset() + super::card_attn::card_slice_offset(k_range),
                         (k_range.1 - k_range.0) * F32,
                     )
-                }
+                };
                 ctx.attn_prep_rows(
                     stream,
                     AttnPrepRowsCall {
-                        shape: super::card_attn::card_prep_shape(
-                            g,
-                            kv_heads,
-                            run.state.layout().kv.capacity,
-                        ),
-                        rope: RopeParams {
-                            eps: g.eps,
-                            rope_base: g.attn.rope_base,
-                        },
+                        shape: super::card_attn::card_prep_shape(g, kv_heads, cap),
+                        rope,
                         admit_pos: run.io.admit_pos,
-                        proj: self.view(proj)?,
+                        proj: vw(proj)?,
                         norms: Some((run.weights.raw(q_norm)?, run.weights.raw(k_norm)?)),
-                        k_rows: row_extent(self.view(k_rows)?, k_range)?,
-                        v_rows: row_extent(self.view(v_rows)?, k_range)?,
-                        q: self.view(q)?,
+                        k_rows: row_extent(k_rows)?,
+                        v_rows: row_extent(v_rows)?,
+                        q: vw(q)?,
                         pos: run.state.step_field(pos)?,
                         status: run.state.step_field(status)?,
                         inv_freq: crate::family::yarn_policy::inv_freq_range(self.inv_freq)?,
@@ -1050,32 +1051,23 @@ impl<'a> Mixers<'a> {
                 v_plane,
                 pos,
                 status,
-            } => {
-                let shape = KvF16AppendShape {
+            } => ctx.kv_f16_append(
+                stream,
+                KvF16AppendShape {
                     rows: 1,
                     n_kv_head: g.attn.heads_kv,
                     head_dim: g.attn.head_dim,
-                    cells: run.state.layout().kv.capacity,
-                };
-                let kv_width = g.attn.heads_kv * g.attn.head_dim;
-                let slice = |slot: Slot, at: usize| -> Result<_, EngError> {
-                    let view = self.view(slot)?;
-                    view.buffer()
-                        .range(view.offset() + at * F32, kv_width * F32)
-                };
-                ctx.kv_f16_append(
-                    stream,
-                    shape,
-                    KvF16AppendData {
-                        k: slice(k, k_at)?,
-                        v: slice(v, v_at)?,
-                        k_cache: run.state.kv_plane(run.ordinal, k_plane)?,
-                        v_cache: run.state.kv_plane(run.ordinal, v_plane)?,
-                    },
-                    run.state.step_field(pos)?,
-                    run.state.step_field(status)?,
-                )
-            }
+                    cells: cap,
+                },
+                KvF16AppendData {
+                    k: self.kv_row_slice(k, k_at)?,
+                    v: self.kv_row_slice(v, v_at)?,
+                    k_cache: run.state.kv_plane(run.ordinal, k_plane)?,
+                    v_cache: run.state.kv_plane(run.ordinal, v_plane)?,
+                },
+                run.state.step_field(pos)?,
+                run.state.step_field(status)?,
+            ),
         }
     }
 }
