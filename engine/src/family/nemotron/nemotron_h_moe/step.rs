@@ -268,7 +268,9 @@ impl Step {
                 .saturating_add(s.vocab_size as u64);
             (expert_bytes, ws_elems.saturating_mul(4))
         };
-        let stage_key = format!("{FAMILY}:staging:{:p}", ledger.as_ref());
+        static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let stage_id = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let stage_key = format!("{FAMILY}:staging:{:p}:{stage_id}", ledger.as_ref());
         let total_staged = expert_staging_bytes.saturating_add(workspace_bytes);
         let stage_active = if crate::family::mem::host_ledger::HostLedger::is_active()
             && total_staged > 0
@@ -284,6 +286,11 @@ impl Step {
             true
         } else {
             false
+        };
+        // Guard immediately so subsequent reservation or state-allocation errors unstage cleanly.
+        let host_stage = HostLedgerStageGuard {
+            key: stage_key,
+            active: stage_active,
         };
         let expert_owner = ledger.register_owner(
             crate::family::mem::resource_ledger::ResourceOwnerKind::ExpertPool,
@@ -338,10 +345,7 @@ impl Step {
             ledger,
             _expert_staging: expert_staging,
             _workspace: workspace,
-            _host_stage: HostLedgerStageGuard {
-                key: stage_key,
-                active: stage_active,
-            },
+            _host_stage: host_stage,
             layout,
             kept_bytes,
         })

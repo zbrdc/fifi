@@ -1518,20 +1518,28 @@ fn plan_nemotron_h_moe_demand_with(
         host_persistent_bytes,
     ) = if cuda_route {
         // Matches nemotron_h_moe::serve::start_cuda_engine (token_embd stays in embed reserve).
-        let (dense_bytes, expert_bytes, expansion_bytes, _, _) =
-            account_gguf_split_tensors(&header, None, &["token_embd.weight"], true)
+        #[cfg(any(test, feature = "native-cuda"))]
+        let dense_owned = crate::family::step::recipe::dense_tensors(
+            &spec.recipe_layers(),
+            Some("output.weight"),
+        );
+        #[cfg(any(test, feature = "native-cuda"))]
+        let dense_set_owned: HashSet<&str> = dense_owned.iter().map(String::as_str).collect();
+        #[cfg(any(test, feature = "native-cuda"))]
+        let dense_set = Some(&dense_set_owned);
+        #[cfg(not(any(test, feature = "native-cuda")))]
+        let dense_set: Option<&HashSet<&str>> = None;
+        let (dense_bytes, expert_bytes, expansion_bytes, _, summary) =
+            account_gguf_split_tensors(&header, dense_set, &["token_embd.weight"], true)
                 .map_err(|e| map_eng_err(engine, e))?;
-        let kept_experts = match host_spill {
-            Some(spill) => expert_bytes.saturating_sub(spill),
-            None => expert_bytes,
-        };
-        let spilled_experts = expert_bytes.saturating_sub(kept_experts);
+        let spilled_experts = host_spill.map_or(0, |s| s.min(summary.spillable_routed_bytes));
+        let kept_experts = expert_bytes.saturating_sub(spilled_experts);
         (
             dense_bytes.saturating_add(kept_experts),
             expansion_bytes,
             state_bytes,
-            embed_table_keep_free_bytes(&header),
-            DEVICE.load_unplanned,
+            DEVICE.spare_min,
+            embed_table_keep_free_bytes(&header).saturating_add(DEVICE.load_unplanned),
             spilled_experts.saturating_add(file_bytes.min(DEVICE.part_charge)),
             spilled_experts,
         )
@@ -4313,24 +4321,18 @@ mod tests {
         let cuda = plan_nemotron_h_moe_demand_with(&engine, true, None).expect("cuda demand");
         assert!(cuda.weights_device_bytes > 0);
         assert!(cuda.inference_state_bytes > 0);
-        assert!(cuda.workspace_and_peak_bytes > 0);
-        assert_eq!(cuda.persistent_and_staging_bytes, DEVICE.load_unplanned);
+        assert_eq!(cuda.workspace_and_peak_bytes, DEVICE.spare_min);
+        assert!(cuda.persistent_and_staging_bytes > DEVICE.load_unplanned);
         assert_eq!(cuda.host_persistent_bytes, 0);
 
-        // Explicit host expert spill shifts routed bytes from device to host accounting.
-        let spill = 4096u64;
+        // Non-spillable F32/IQ4_NL routed stacks are not subtracted by FIFI_HOST_EXPERT_BYTES.
         let spilled =
-            plan_nemotron_h_moe_demand_with(&engine, true, Some(spill)).expect("spilled demand");
-        assert_eq!(
-            spilled
-                .weights_device_bytes
-                .saturating_add(spilled.host_persistent_bytes),
-            cuda.weights_device_bytes
-        );
-        assert_eq!(spilled.host_persistent_bytes, spill);
+            plan_nemotron_h_moe_demand_with(&engine, true, Some(4096)).expect("spilled demand");
+        assert_eq!(spilled.weights_device_bytes, cuda.weights_device_bytes);
+        assert_eq!(spilled.host_persistent_bytes, 0);
         assert_eq!(
             spilled.host_pinned_and_staging_bytes,
-            cuda.host_pinned_and_staging_bytes.saturating_add(spill)
+            cuda.host_pinned_and_staging_bytes
         );
 
         let cpu = plan_nemotron_h_moe_demand_with(&engine, false, None).expect("cpu demand");
