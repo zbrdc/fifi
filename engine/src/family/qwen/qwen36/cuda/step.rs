@@ -949,10 +949,7 @@ impl<'a> QwenResidentStep<'a> {
             )?,
             state_allocated: layout.bytes()?,
             // shortcut: 16-row KV8 dispatch uses the minimum 128-row arena; specialize if its VRAM cost matters.
-            cap: if layout.kv.mode == KvMode::Int8G32
-                && self.kv8_chunked_prefill
-                && self.m_sess_cap == 16
-            {
+            cap: if kv8 && self.m_sess_cap == 16 {
                 128
             } else {
                 self.m_sess_cap as usize
@@ -976,22 +973,9 @@ impl<'a> QwenResidentStep<'a> {
         }
         let direct_kv8 =
             kv8 && super::prefill::kv8_direct_prefill_active(self.context, &self.res.geometry)?;
-        let staging = if kv8 && !direct_kv8 {
-            let a = &self.res.geometry.attn;
-            Some(if fixed {
-                Kv8StagingPlan::for_context(
-                    fixed_staging_rows(layout.kv.capacity),
-                    a.heads_kv,
-                    a.head_dim,
-                )?
-            } else if context_staging {
-                Kv8StagingPlan::for_context(layout.kv.capacity, a.heads_kv, a.head_dim)?
-            } else {
-                Kv8StagingPlan::new(layout.kv.capacity, a.heads_kv, a.head_dim)?
-            })
-        } else {
-            None
-        };
+        let want_stage = kv8 && !direct_kv8;
+        let staging =
+            self.plan_kv8_staging(want_stage, layout.kv.capacity, context_staging, fixed)?;
         let (admitted, staging) = if fixed && direct_kv8 {
             let free = self.context.memory_info()?.free;
             let cost = admit_fixed_direct(&admit, &budget.extras, &costs, free)?;
@@ -1001,89 +985,7 @@ impl<'a> QwenResidentStep<'a> {
             );
             (Some(cost.m), None)
         } else if fixed {
-            let plan = staging.ok_or_else(|| {
-                EngError::MemoryPlan("fixed prefill admission: staging is absent".into())
-            })?;
-            // The wide flag offers the FULL_STAGE_TIER_ROWS full-split candidate; it is
-            // only a candidate where it is actually wider than today's stage.
-            if std::env::var_os(super::start::WIDE_STAGE_VAR).is_some()
-                && wide_stage
-                && !wide_stage_candidate(layout.kv.capacity, wide_stage)
-            {
-                eprintln!(
-                    "q36 cuda: wide CPF stage flag has no effect at {} context rows (needs more than {})",
-                    layout.kv.capacity, FULL_STAGE_TIER_ROWS
-                );
-            }
-            let wide = wide_stage_candidate(layout.kv.capacity, wide_stage)
-                .then(|| {
-                    let a = &self.res.geometry.attn;
-                    Kv8StagingPlan::for_context(FULL_STAGE_TIER_ROWS, a.heads_kv, a.head_dim)
-                })
-                .transpose()?;
-            // The plan construction above runs BEFORE the selector, so a MemoryPlan
-            // from it would refuse the boot rather than fall back — unreachable in
-            // practice: the tier geometry is fixed and bounded, so the constructor
-            // cannot overflow; only the selector's budget checks can refuse.
-            // One live snapshot gates BOTH candidates inside the selection, so a wide
-            // plan can never refuse a boot the default stage would have kept.
-            let free = self.context.memory_info()?.free;
-            // Boot ledger: the first attempt's exact admission inputs, so a
-            // refusal can be closed by subtraction (which charge grew) instead
-            // of guessed from the outside.
-            let ledger_cost = costs.iter().find(|cost| cost.m == admit.cap);
-            // Every figure the admission gates actually charge: the part term is
-            // the max of the flat charge and the chunk's own, the budget is the
-            // post-margin device free, and the staging figures are named per
-            // candidate. The spare minimum is the last owed charge.
-            eprintln!(
-                "{}",
-                ledger_line(&LedgerFigures {
-                    budget_post_margin: budget.device_free,
-                    live_free: free,
-                    state_allocated: admit.state_allocated,
-                    decode_arena: admit.decode_arena,
-                    chunk_rows: admit.cap,
-                    part: ledger_cost.map_or(0, |cost| cost.part),
-                    arena: ledger_cost.map_or(0, |cost| cost.arena),
-                    extras: &budget.extras,
-                    staging: &plan,
-                    wide: wide.as_ref(),
-                })
-            );
-            let full_capacity = plan.capacity;
-            let (cost, plan, choice) = admit_fixed_staged(
-                &admit,
-                &budget.extras,
-                &costs,
-                plan,
-                wide,
-                free,
-                layout.kv.capacity,
-            )?;
-            // A tight live snapshot degrades the stage rung by rung instead of
-            // refusing the boot. Above 131,072 rows the ladder adds up to 48 MiB
-            // (64 MiB stage -> 16 MiB floor) of headroom over the 32,768-row default
-            // stage, plus 192 MiB when a wide stage was offered and refused; at or
-            // below 131,072 rows it runs from the full-context stage down to the
-            // floor instead. A snapshot too tight for every rung down to the floor
-            // still refuses, with the original full-stage error.
-            if plan.capacity < full_capacity {
-                eprintln!(
-                    "q36 cuda: fixed admission refused at {full_capacity} stage rows, shrank stage to {} stage rows",
-                    plan.capacity
-                );
-            }
-            super::prefill::kv8_segment_query_rows(
-                super::prefill::chunk_attn_geometry(&self.res.geometry, cost.m),
-                layout.kv.capacity.div_ceil(plan.capacity),
-            )?;
-            let label = stage_label(choice, plan.capacity, full_capacity);
-            eprintln!(
-                "q36 cuda: fixed KV8 admission, {} rows, {} stage rows ({}), {} B margin, {} B live free; segmented attention enabled",
-                cost.m, plan.capacity, label, FIXED_ADMISSION_MARGIN, free
-            );
-            (Some(cost.m), Some(plan))
+            self.admit_fixed_kv8_staged(&budget, &admit, &costs, staging, wide_stage)?
         } else {
             // The unfixed admission's figures, so a start that keeps one token per step can be
             // closed by subtraction: which charge left no room.
@@ -1139,6 +1041,109 @@ impl<'a> QwenResidentStep<'a> {
         // record.
         self.refill_prefill_report();
         Ok(self.chunk_ready())
+    }
+
+    /// Plans optional KV8 FP16 staging for a prefill session.
+    fn plan_kv8_staging(
+        &self,
+        enabled: bool,
+        cap: usize,
+        context_staging: bool,
+        fixed: bool,
+    ) -> Result<Option<Kv8StagingPlan>, EngError> {
+        let a = &self.res.geometry.attn;
+        let rows = if fixed { fixed_staging_rows(cap) } else { cap };
+        match (enabled, fixed || context_staging) {
+            (false, _) => Ok(None),
+            (true, true) => Kv8StagingPlan::for_context(rows, a.heads_kv, a.head_dim).map(Some),
+            (true, false) => Kv8StagingPlan::new(rows, a.heads_kv, a.head_dim).map(Some),
+        }
+    }
+
+    /// Runs fixed-admission KV8 staging selection, boot-ledger logging, and segment validation.
+    fn admit_fixed_kv8_staged(
+        &self,
+        budget: &PrefillBudget,
+        admit: &AdmitFacts,
+        costs: &[crate::family::prefill::admission::ChunkCost],
+        staging: Option<Kv8StagingPlan>,
+        wide_stage: bool,
+    ) -> Result<(Option<usize>, Option<Kv8StagingPlan>), EngError> {
+        let kv_cap = self.state.layout().kv.capacity;
+        let plan = staging.ok_or_else(|| {
+            EngError::MemoryPlan("fixed prefill admission: staging is absent".into())
+        })?;
+        // The wide flag offers the FULL_STAGE_TIER_ROWS full-split candidate; it is
+        // only a candidate where it is actually wider than today's stage.
+        let wide_ok = wide_stage_candidate(kv_cap, wide_stage);
+        if std::env::var_os(super::start::WIDE_STAGE_VAR).is_some() && wide_stage && !wide_ok {
+            eprintln!(
+                "q36 cuda: wide CPF stage flag has no effect at {} context rows (needs more than {})",
+                kv_cap, FULL_STAGE_TIER_ROWS
+            );
+        }
+        let wide = wide_ok
+            .then(|| {
+                let a = &self.res.geometry.attn;
+                Kv8StagingPlan::for_context(FULL_STAGE_TIER_ROWS, a.heads_kv, a.head_dim)
+            })
+            .transpose()?;
+        // The plan construction above runs BEFORE the selector, so a MemoryPlan
+        // from it would refuse the boot rather than fall back — unreachable in
+        // practice: the tier geometry is fixed and bounded, so the constructor
+        // cannot overflow; only the selector's budget checks can refuse.
+        // One live snapshot gates BOTH candidates inside the selection, so a wide
+        // plan can never refuse a boot the default stage would have kept.
+        let free = self.context.memory_info()?.free;
+        // Boot ledger: the first attempt's exact admission inputs, so a
+        // refusal can be closed by subtraction (which charge grew) instead
+        // of guessed from the outside.
+        let ledger_cost = costs.iter().find(|cost| cost.m == admit.cap);
+        // Every figure the admission gates actually charge: the part term is
+        // the max of the flat charge and the chunk's own, the budget is the
+        // post-margin device free, and the staging figures are named per
+        // candidate. The spare minimum is the last owed charge.
+        eprintln!(
+            "{}",
+            ledger_line(&LedgerFigures {
+                budget_post_margin: budget.device_free,
+                live_free: free,
+                state_allocated: admit.state_allocated,
+                decode_arena: admit.decode_arena,
+                chunk_rows: admit.cap,
+                part: ledger_cost.map_or(0, |cost| cost.part),
+                arena: ledger_cost.map_or(0, |cost| cost.arena),
+                extras: &budget.extras,
+                staging: &plan,
+                wide: wide.as_ref(),
+            })
+        );
+        let full_capacity = plan.capacity;
+        let (cost, plan, choice) =
+            admit_fixed_staged(admit, &budget.extras, costs, plan, wide, free, kv_cap)?;
+        // A tight live snapshot degrades the stage rung by rung instead of
+        // refusing the boot. Above 131,072 rows the ladder adds up to 48 MiB
+        // (64 MiB stage -> 16 MiB floor) of headroom over the 32,768-row default
+        // stage, plus 192 MiB when a wide stage was offered and refused; at or
+        // below 131,072 rows it runs from the full-context stage down to the
+        // floor instead. A snapshot too tight for every rung down to the floor
+        // still refuses, with the original full-stage error.
+        if plan.capacity < full_capacity {
+            eprintln!(
+                "q36 cuda: fixed admission refused at {full_capacity} stage rows, shrank stage to {} stage rows",
+                plan.capacity
+            );
+        }
+        super::prefill::kv8_segment_query_rows(
+            super::prefill::chunk_attn_geometry(&self.res.geometry, cost.m),
+            kv_cap.div_ceil(plan.capacity),
+        )?;
+        let label = stage_label(choice, plan.capacity, full_capacity);
+        eprintln!(
+            "q36 cuda: fixed KV8 admission, {} rows, {} stage rows ({}), {} B margin, {} B live free; segmented attention enabled",
+            cost.m, plan.capacity, label, FIXED_ADMISSION_MARGIN, free
+        );
+        Ok((Some(cost.m), Some(plan)))
     }
 
     /// The chunk-gate verdict of this session: whether `feed_rows` may run the chunk path. The
@@ -1804,16 +1809,7 @@ impl<'a> QwenResidentStep<'a> {
                 "step: Q36_ROUTE_STAGE covers the plain MoE arm only, not tiered".to_owned(),
             ));
         }
-        let mut plan = self.readback_plan(want_logits)?;
-        if want_shortlist {
-            plan = if self.open_mass.is_some() {
-                ReadbackPlan::open_shortlist(self.res.dims.shape.vocab)?
-            } else if self.draw.is_some() {
-                ReadbackPlan::drawn_shortlist(self.res.dims.shape.vocab)?
-            } else {
-                ReadbackPlan::shortlist(self.res.dims.shape.vocab)?
-            };
-        }
+        let plan = self.resolve_token_readback_plan(want_logits, want_shortlist)?;
         // The start block is written at a committed boundary (the state is idle), then the step
         // is admitted; a refused write queues nothing. The marks stop reading meanwhile: the
         // elapsed queries are legal only after this token's read-back.
@@ -1853,30 +1849,7 @@ impl<'a> QwenResidentStep<'a> {
             Err(error) => return Err(self.fail(entered, error)),
         };
         let pair = self.read_back(&plan).inspect_err(|_| self.state.poison())?;
-        if let Some(stage) = self.route_stage.as_mut() {
-            // The one host readback of the stage (see `RouteStage`): the stream is drained by
-            // `read_back`, so this single `read_at` rides that sync and adds no wait of its own.
-            // A failure poisons like `read_back`'s own does, and the step index is claimed only
-            // after a successful read so the ring never shows a gap.
-            let picks =
-                read_staged_route(stage, &self.stream).inspect_err(|_| self.state.poison())?;
-            let step = crate::family::route_stage::begin_step();
-            if step < 2 {
-                let first = picks.first().expect("stage readback has layer 0");
-                let last = picks.last().expect("stage readback has the last layer");
-                eprintln!(
-                    "q36 route stage: step {step}: {} layers; layer 0 ids {:?} weights {:?} \
-                     gate {:.4}; layer {} ids {:?}",
-                    picks.len(),
-                    first.ids,
-                    first.weights,
-                    first.shared_gate,
-                    picks.len() - 1,
-                    last.ids
-                );
-            }
-            crate::family::route_stage::store(step, picks);
-        }
+        self.record_route_stage()?;
         if let Some(marks) = self.marks.as_mut() {
             marks.readable = true;
         }
@@ -1929,6 +1902,53 @@ impl<'a> QwenResidentStep<'a> {
                 Err(error)
             }
         }
+    }
+
+    /// Resolves the read-back plan for a token, preserving the logits-width validation order.
+    fn resolve_token_readback_plan(
+        &self,
+        want_logits: bool,
+        want_shortlist: bool,
+    ) -> Result<ReadbackPlan, EngError> {
+        let plan = self.readback_plan(want_logits)?;
+        if !want_shortlist {
+            return Ok(plan);
+        }
+        let v = self.res.dims.shape.vocab;
+        match (self.open_mass.is_some(), self.draw.is_some()) {
+            (true, _) => ReadbackPlan::open_shortlist(v),
+            (false, true) => ReadbackPlan::drawn_shortlist(v),
+            (false, false) => ReadbackPlan::shortlist(v),
+        }
+    }
+
+    /// Reads and stores one token's staged MoE routes for an active `Q36_ROUTE_STAGE`.
+    fn record_route_stage(&mut self) -> Result<(), EngError> {
+        let Some(stage) = self.route_stage.as_mut() else {
+            return Ok(());
+        };
+        // The one host readback of the stage (see `RouteStage`): the stream is drained by
+        // `read_back`, so this single `read_at` rides that sync and adds no wait of its own.
+        // A failure poisons like `read_back`'s own does, and the step index is claimed only
+        // after a successful read so the ring never shows a gap.
+        let picks = read_staged_route(stage, &self.stream).inspect_err(|_| self.state.poison())?;
+        let step = crate::family::route_stage::begin_step();
+        if step < 2 {
+            let first = picks.first().expect("stage readback has layer 0");
+            let last = picks.last().expect("stage readback has the last layer");
+            eprintln!(
+                "q36 route stage: step {step}: {} layers; layer 0 ids {:?} weights {:?} \
+                 gate {:.4}; layer {} ids {:?}",
+                picks.len(),
+                first.ids,
+                first.weights,
+                first.shared_gate,
+                picks.len() - 1,
+                last.ids
+            );
+        }
+        crate::family::route_stage::store(step, picks);
+        Ok(())
     }
 
     /// The read-back plan of one token. The row buffer is head-wide (the `lm_head` writes the
