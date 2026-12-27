@@ -1,5 +1,5 @@
 {
- "x-source-sha256": "e3708be1e40149ee8e9e487320144c4a2318145680d39af5042c0a841ec38786",
+ "x-source-sha256": "f835235620c733c915ca43d20272379b9da53814b9a70173aab8f8e65fbad1aa",
  "components": {
   "securitySchemes": {
    "apiKey": {
@@ -3114,8 +3114,7 @@
      },
      "questions": {
       "type": "object",
-      "minProperties": 1,
-      "description": "Map of question id to question specification.",
+      "description": "Nonempty map of question id to question specification.",
       "additionalProperties": {
        "$ref": "#/components/schemas/DecisionQuestion"
       }

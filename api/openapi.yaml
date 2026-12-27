@@ -2173,8 +2173,7 @@ components:
             - type: array
         questions:
           type: object
-          minProperties: 1
-          description: Map of question id to question specification.
+          description: Nonempty map of question id to question specification.
           additionalProperties:
             $ref: "#/components/schemas/DecisionQuestion"
     DecisionQuestion:
