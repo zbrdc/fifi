@@ -332,7 +332,12 @@ impl NemotronHMoeSpec {
     /// ReLU² MoE, and single-half `Mixer::None` / `Forward::None`).
     #[cfg(any(
         feature = "native-cuda",
-        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+        all(
+            test,
+            feature = "native-metal",
+            target_os = "macos",
+            target_arch = "aarch64"
+        )
     ))]
     pub(crate) fn recipe_layers(&self) -> Vec<crate::family::step::recipe::Layer> {
         use crate::family::step::{

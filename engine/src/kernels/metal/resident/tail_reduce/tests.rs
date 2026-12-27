@@ -486,8 +486,8 @@ fn metal_row_score_online_handles_softcap_increasing_and_extremes() {
     let n = 4_099usize;
     let mut rows = vec![0.0f32; 4 * n];
     // Row 0: strictly increasing slope 0.001 (exercises frequent online rescaling).
-    for j in 0..n {
-        rows[j] = j as f32 * 0.001 - 2.0;
+    for (j, slot) in rows.iter_mut().enumerate().take(n) {
+        *slot = j as f32 * 0.001 - 2.0;
     }
     // Row 1: gentle slope 1e-4 with ties and -inf holes.
     for j in 0..n {

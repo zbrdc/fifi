@@ -331,12 +331,15 @@ impl InklingResidentDecode {
     }
 }
 
+type VecLoader<'a> = &'a mut dyn FnMut(&str, usize) -> Result<Vec<f32>, EngError>;
+type RowLoader<'a> = &'a mut dyn FnMut(&str, usize, usize) -> Result<Vec<f32>, EngError>;
+
 struct ResidentLoad<'a, 'c> {
     meta: &'a SafetensorsShardReader,
     bytes: &'a [u8],
     cfg: &'a InklingDecodeConfig<'c>,
-    load_vec: &'a mut dyn FnMut(&str, usize) -> Result<Vec<f32>, EngError>,
-    load_row: &'a mut dyn FnMut(&str, usize, usize) -> Result<Vec<f32>, EngError>,
+    load_vec: VecLoader<'a>,
+    load_row: RowLoader<'a>,
 }
 
 impl MetalSafetensorsProjection {
