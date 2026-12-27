@@ -23,6 +23,7 @@ pub(crate) mod gdn_conv;
 pub(crate) mod gdn_delta;
 pub(crate) mod gdp_dsa;
 pub(crate) mod gguf_matvec;
+pub(crate) mod hyper;
 pub(crate) mod matvec_expert;
 pub(crate) mod moe_combine;
 pub(crate) mod relative_attention;
