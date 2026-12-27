@@ -2432,7 +2432,7 @@ mod tests {
             ledger
                 .snapshot()
                 .domain(PhysicalMemoryDomain::DiscreteDevice)
-                .reserved_credits_bytes
+                .outstanding_credits
         };
 
         // Pre-allocation reservation commits exact VRAM and releases on Drop.
