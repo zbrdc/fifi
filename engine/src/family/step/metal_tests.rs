@@ -1753,6 +1753,9 @@ fn make_quant_matrix(
                 MetalQuantType::Q6K => {
                     blk[208..210].copy_from_slice(&d.to_bits().to_le_bytes());
                 }
+                MetalQuantType::Mxfp4 => {
+                    blk[0] = (120 + ((r * 13 + b * 7 + seed as usize) % 11)) as u8;
+                }
             }
         }
     }
