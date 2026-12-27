@@ -34,8 +34,8 @@ use crate::family::expert_bank::host_tier::{
 };
 #[cfg(unix)]
 use crate::family::kv_disk::{
-    DiskReservationErr, SLAB_SWEEP_LOCK_FILE, SLAB_UNLINK_LEDGER_FILE, SharedDiskBudget,
-    SharedDiskResource, SharedDiskTier,
+    DiskReservationErr, DiskWriteReservation, SLAB_SWEEP_LOCK_FILE, SLAB_UNLINK_LEDGER_FILE,
+    SharedDiskBudget, SharedDiskResource, SharedDiskTier,
 };
 use crate::family::kv_format::{KvFormat, KvRowShape};
 use crate::family::parking::ParkedPayload;
@@ -1739,6 +1739,15 @@ impl NvmeBatchReadPlan {
 }
 
 #[cfg(unix)]
+struct SpillBlockEntry<'a> {
+    block_idx: usize,
+    chunk_id: ChunkId,
+    valid_tokens: usize,
+    kv_rows: &'a [u8],
+    fixed_digest: [u8; 32],
+}
+
+#[cfg(unix)]
 impl NvmeSpillFile {
     /// Validates `dir` with `storage_guard::require_local`, creates an unbounded `.slab` file
     /// with fixed slot stride `slot_stride_bytes`, and removes the file on `Drop`.
@@ -2179,15 +2188,14 @@ impl NvmeSpillFile {
         self.write_block_inner(block_idx, chunk_id, valid_tokens, kv_rows, digest, false)
     }
 
-    fn write_block_inner(
-        &mut self,
+    fn prepare_spill_entry<'a>(
+        &self,
         block_idx: usize,
         chunk_id: ChunkId,
         valid_tokens: usize,
-        kv_rows: &[u8],
+        kv_rows: &'a [u8],
         digest: &[u8],
-        replace_block: bool,
-    ) -> Result<(), EngError> {
+    ) -> Result<Option<SpillBlockEntry<'a>>, EngError> {
         if digest.len() != 32 {
             return Err(EngError::Checkpoint(
                 "dormant_stage: NVMe spill block digest must be 32 bytes".to_owned(),
@@ -2205,10 +2213,228 @@ impl NvmeSpillFile {
             && existing.valid_tokens == valid_tokens
             && existing.digest.as_slice() == digest
         {
-            return Ok(());
+            return Ok(None);
         }
         let mut fixed_digest = [0u8; 32];
         fixed_digest.copy_from_slice(digest);
+        Ok(Some(SpillBlockEntry {
+            block_idx,
+            chunk_id,
+            valid_tokens,
+            kv_rows,
+            fixed_digest,
+        }))
+    }
+
+    fn reserve_spill_slot_budget(
+        &self,
+        has_local_spare_slot: bool,
+        need_new_budget: bool,
+        has_old_keys: bool,
+        slot_budget_bytes: u64,
+    ) -> Result<Option<DiskWriteReservation>, EngError> {
+        if !(has_local_spare_slot && need_new_budget) {
+            return Ok(None);
+        }
+        let Some(budget) = self.budget.as_ref() else {
+            return Ok(None);
+        };
+        match budget.try_reserve_write(SharedDiskTier::Honeycomb, slot_budget_bytes) {
+            Ok(res) => Ok(Some(res)),
+            Err(DiskReservationErr::ExceedsQuota {
+                requested_bytes,
+                quota_bytes,
+            }) => Err(EngError::MemoryPlan(format!(
+                "dormant_stage: NVMe spill slot ({requested_bytes} B) exceeds shared Honeycomb quota ({quota_bytes} B)"
+            ))),
+            Err(DiskReservationErr::InsufficientHeadroom {
+                requested_bytes,
+                available_bytes,
+            }) => {
+                if !has_old_keys {
+                    return Err(EngError::MemoryPlan(format!(
+                        "dormant_stage: NVMe spill budget exhausted ({requested_bytes} B needed, {available_bytes} B available)"
+                    )));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn overwrite_existing_slot(
+        &mut self,
+        entry: SpillBlockEntry<'_>,
+        old_keys: Vec<(usize, ChunkId)>,
+        write_reservation: Option<DiskWriteReservation>,
+    ) -> Result<(), EngError> {
+        let Some(unfenced_key) = old_keys
+            .iter()
+            .copied()
+            .find(|k| !self.chunk_reader_fenced(k.1))
+        else {
+            drop(write_reservation);
+            return Err(EngError::MemoryPlan(format!(
+                "dormant_stage: NVMe spill slots for block {} are actively reader-fenced and no spare slot or headroom is available",
+                entry.block_idx
+            )));
+        };
+        // Slab or shared budget is at full physical capacity and `block_idx` already owns an
+        // unfenced slot: back up its payload in memory so write errors preserve the prior copy.
+        let reuse_slot = self.slots[&unfenced_key].clone();
+        let offset =
+            (reuse_slot.slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
+        #[cfg(test)]
+        if self.inject_write_failure {
+            drop(write_reservation);
+            return Err(EngError::Checkpoint(format!(
+                "dormant_stage: injected write failure for block {}",
+                entry.block_idx
+            )));
+        }
+        let file = self.file.as_ref().ok_or_else(|| {
+            EngError::Checkpoint("dormant_stage: NVMe spill file closed".to_owned())
+        })?;
+        let mut backup = crate::alloc_zeroed_bytes("dormant_stage spill backup", reuse_slot.len)?;
+        let backup_amp = read_slot_bytes(
+            file,
+            self.direct_file.as_ref(),
+            &mut self.io_buf,
+            &self.direct_io_report,
+            offset,
+            &mut backup,
+        )
+        .map_err(|e| {
+            EngError::Checkpoint(format!(
+                "dormant_stage: failed backing up block {} before overwrite: {e}",
+                entry.block_idx
+            ))
+        })?;
+        self.read_amplification_bytes = self.read_amplification_bytes.saturating_add(backup_amp);
+        match write_slot_bytes(
+            file,
+            self.direct_file.as_ref(),
+            &mut self.io_buf,
+            &self.direct_io_report,
+            offset,
+            entry.kv_rows,
+        ) {
+            Ok(amp) => {
+                self.write_amplification_bytes = self.write_amplification_bytes.saturating_add(amp);
+            }
+            Err(e) => {
+                let _ = write_slot_bytes(
+                    file,
+                    self.direct_file.as_ref(),
+                    &mut self.io_buf,
+                    &self.direct_io_report,
+                    offset,
+                    &backup,
+                );
+                return Err(EngError::Checkpoint(format!(
+                    "dormant_stage: failed overwriting block {} in NVMe spill: {e}",
+                    entry.block_idx
+                )));
+            }
+        }
+        for old_k in old_keys {
+            if let Some(old_slot) = self.slots.remove(&old_k)
+                && old_slot.slot_idx != reuse_slot.slot_idx
+            {
+                self.retire_or_defer_slot(old_k.1, old_slot.slot_idx);
+            }
+        }
+        self.write_bytes = self.write_bytes.saturating_add(entry.kv_rows.len() as u64);
+        self.slots.insert(
+            (entry.block_idx, entry.chunk_id),
+            NvmeSpillSlot {
+                slot_idx: reuse_slot.slot_idx,
+                len: entry.kv_rows.len(),
+                valid_tokens: entry.valid_tokens,
+                digest: entry.fixed_digest,
+            },
+        );
+        drop(write_reservation);
+        self.reconcile_shrink(0);
+        Ok(())
+    }
+
+    fn rollback_failed_fresh_write(
+        &mut self,
+        slot_idx: usize,
+        from_free: bool,
+        slot_budget_bytes: u64,
+        extended_past_tracked: bool,
+        write_reservation: Option<DiskWriteReservation>,
+    ) {
+        if let Some(res) = write_reservation {
+            if extended_past_tracked {
+                self.tracked_committed_bytes = self
+                    .tracked_committed_bytes
+                    .saturating_add(slot_budget_bytes);
+                res.commit(slot_budget_bytes);
+                self.free_slots.insert(slot_idx);
+                self.reconcile_shrink(0);
+            } else {
+                self.release_slot_alloc(slot_idx, from_free);
+                self.sync_budget_slab();
+                drop(res);
+            }
+        } else {
+            self.release_slot_alloc(slot_idx, from_free);
+            self.sync_budget_slab();
+        }
+    }
+
+    fn commit_written_slot(
+        &mut self,
+        entry: SpillBlockEntry<'_>,
+        slot_idx: usize,
+        slot_budget_bytes: u64,
+        old_keys: Vec<(usize, ChunkId)>,
+        write_reservation: Option<DiskWriteReservation>,
+    ) {
+        for old_k in old_keys {
+            if let Some(old_slot) = self.slots.remove(&old_k) {
+                self.retire_or_defer_slot(old_k.1, old_slot.slot_idx);
+            }
+        }
+        self.write_bytes = self.write_bytes.saturating_add(entry.kv_rows.len() as u64);
+        self.slots.insert(
+            (entry.block_idx, entry.chunk_id),
+            NvmeSpillSlot {
+                slot_idx,
+                len: entry.kv_rows.len(),
+                valid_tokens: entry.valid_tokens,
+                digest: entry.fixed_digest,
+            },
+        );
+        if let Some(res) = write_reservation {
+            self.tracked_committed_bytes = self
+                .tracked_committed_bytes
+                .saturating_add(slot_budget_bytes);
+            res.commit_with_honeycomb_slab(
+                slot_budget_bytes,
+                self.slab_source_id,
+                self.physical_accounting(),
+            );
+        }
+        self.reconcile_shrink(0);
+    }
+
+    fn write_block_inner(
+        &mut self,
+        block_idx: usize,
+        chunk_id: ChunkId,
+        valid_tokens: usize,
+        kv_rows: &[u8],
+        digest: &[u8],
+        replace_block: bool,
+    ) -> Result<(), EngError> {
+        let Some(entry) =
+            self.prepare_spill_entry(block_idx, chunk_id, valid_tokens, kv_rows, digest)?
+        else {
+            return Ok(());
+        };
 
         let old_keys: Vec<(usize, ChunkId)> = if replace_block {
             self.block_keys(block_idx)
@@ -2222,37 +2448,13 @@ impl NvmeSpillFile {
         let has_local_spare_slot = !self.free_slots.is_empty()
             || self.max_slots.is_none_or(|max| self.high_water_slots < max);
         let need_new_budget = self.free_slots.is_empty();
-        let write_reservation = if has_local_spare_slot && need_new_budget {
-            match self.budget.as_ref() {
-                Some(budget) => {
-                    match budget.try_reserve_write(SharedDiskTier::Honeycomb, slot_budget_bytes) {
-                        Ok(res) => Some(res),
-                        Err(DiskReservationErr::ExceedsQuota {
-                            requested_bytes,
-                            quota_bytes,
-                        }) => {
-                            return Err(EngError::MemoryPlan(format!(
-                                "dormant_stage: NVMe spill slot ({requested_bytes} B) exceeds shared Honeycomb quota ({quota_bytes} B)"
-                            )));
-                        }
-                        Err(DiskReservationErr::InsufficientHeadroom {
-                            requested_bytes,
-                            available_bytes,
-                        }) => {
-                            if old_keys.is_empty() {
-                                return Err(EngError::MemoryPlan(format!(
-                                    "dormant_stage: NVMe spill budget exhausted ({requested_bytes} B needed, {available_bytes} B available)"
-                                )));
-                            }
-                            None
-                        }
-                    }
-                }
-                None => None,
-            }
-        } else {
-            None
-        };
+        let write_reservation = self.reserve_spill_slot_budget(
+            has_local_spare_slot,
+            need_new_budget,
+            !old_keys.is_empty(),
+            slot_budget_bytes,
+        )?;
+
         struct InFlightBytesGuard(Arc<std::sync::atomic::AtomicU64>, u64);
         impl Drop for InFlightBytesGuard {
             fn drop(&mut self) {
@@ -2280,94 +2482,7 @@ impl NvmeSpillFile {
             if reserved_bytes > 0 {
                 self.sync_budget_slab();
             }
-            let Some(unfenced_key) = old_keys
-                .iter()
-                .copied()
-                .find(|k| !self.chunk_reader_fenced(k.1))
-            else {
-                drop(write_reservation);
-                return Err(EngError::MemoryPlan(format!(
-                    "dormant_stage: NVMe spill slots for block {block_idx} are actively reader-fenced and no spare slot or headroom is available"
-                )));
-            };
-            // Slab or shared budget is at full physical capacity and `block_idx` already owns an
-            // unfenced slot: back up its payload in memory so write errors preserve the prior copy.
-            let reuse_slot = self.slots[&unfenced_key].clone();
-            let offset =
-                (reuse_slot.slot_idx as u64).saturating_mul(self.aligned_slot_stride_bytes as u64);
-            #[cfg(test)]
-            if self.inject_write_failure {
-                drop(write_reservation);
-                return Err(EngError::Checkpoint(format!(
-                    "dormant_stage: injected write failure for block {block_idx}"
-                )));
-            }
-            let file = self.file.as_ref().ok_or_else(|| {
-                EngError::Checkpoint("dormant_stage: NVMe spill file closed".to_owned())
-            })?;
-            let mut backup =
-                crate::alloc_zeroed_bytes("dormant_stage spill backup", reuse_slot.len)?;
-            let backup_amp = read_slot_bytes(
-                file,
-                self.direct_file.as_ref(),
-                &mut self.io_buf,
-                &self.direct_io_report,
-                offset,
-                &mut backup,
-            )
-            .map_err(|e| {
-                EngError::Checkpoint(format!(
-                    "dormant_stage: failed backing up block {block_idx} before overwrite: {e}"
-                ))
-            })?;
-            self.read_amplification_bytes =
-                self.read_amplification_bytes.saturating_add(backup_amp);
-            match write_slot_bytes(
-                file,
-                self.direct_file.as_ref(),
-                &mut self.io_buf,
-                &self.direct_io_report,
-                offset,
-                kv_rows,
-            ) {
-                Ok(amp) => {
-                    self.write_amplification_bytes =
-                        self.write_amplification_bytes.saturating_add(amp);
-                }
-                Err(e) => {
-                    let _ = write_slot_bytes(
-                        file,
-                        self.direct_file.as_ref(),
-                        &mut self.io_buf,
-                        &self.direct_io_report,
-                        offset,
-                        &backup,
-                    );
-                    return Err(EngError::Checkpoint(format!(
-                        "dormant_stage: failed overwriting block {block_idx} in NVMe spill: {e}"
-                    )));
-                }
-            }
-            for old_k in old_keys {
-                if let Some(old_slot) = self.slots.remove(&old_k)
-                    && old_slot.slot_idx != reuse_slot.slot_idx
-                {
-                    self.retire_or_defer_slot(old_k.1, old_slot.slot_idx);
-                }
-            }
-            self.write_bytes = self.write_bytes.saturating_add(kv_rows.len() as u64);
-            self.slots.insert(
-                (block_idx, chunk_id),
-                NvmeSpillSlot {
-                    slot_idx: reuse_slot.slot_idx,
-                    len: kv_rows.len(),
-                    valid_tokens,
-                    digest: fixed_digest,
-                },
-            );
-            drop(write_reservation);
-            self.reconcile_shrink(0);
-            return Ok(());
+            return self.overwrite_existing_slot(entry, old_keys, write_reservation);
         }
 
         // Allocate and write into a fresh slot before retiring any prior copy for `block_idx`,
@@ -2413,23 +2528,13 @@ impl NvmeSpillFile {
                     apparent > self.tracked_committed_bytes
                 });
                 drop(in_flight_guard);
-                if let Some(res) = write_reservation {
-                    if extended_past_tracked {
-                        self.tracked_committed_bytes = self
-                            .tracked_committed_bytes
-                            .saturating_add(slot_budget_bytes);
-                        res.commit(slot_budget_bytes);
-                        self.free_slots.insert(slot_idx);
-                        self.reconcile_shrink(0);
-                    } else {
-                        self.release_slot_alloc(slot_idx, from_free);
-                        self.sync_budget_slab();
-                        drop(res);
-                    }
-                } else {
-                    self.release_slot_alloc(slot_idx, from_free);
-                    self.sync_budget_slab();
-                }
+                self.rollback_failed_fresh_write(
+                    slot_idx,
+                    from_free,
+                    slot_budget_bytes,
+                    extended_past_tracked,
+                    write_reservation,
+                );
                 return Err(EngError::Checkpoint(format!(
                     "dormant_stage: failed writing block {block_idx} to NVMe spill: {e}"
                 )));
@@ -2437,33 +2542,13 @@ impl NvmeSpillFile {
         };
         drop(in_flight_guard);
         self.write_amplification_bytes = self.write_amplification_bytes.saturating_add(write_amp);
-
-        for old_k in old_keys {
-            if let Some(old_slot) = self.slots.remove(&old_k) {
-                self.retire_or_defer_slot(old_k.1, old_slot.slot_idx);
-            }
-        }
-        self.write_bytes = self.write_bytes.saturating_add(kv_rows.len() as u64);
-        self.slots.insert(
-            (block_idx, chunk_id),
-            NvmeSpillSlot {
-                slot_idx,
-                len: kv_rows.len(),
-                valid_tokens,
-                digest: fixed_digest,
-            },
+        self.commit_written_slot(
+            entry,
+            slot_idx,
+            slot_budget_bytes,
+            old_keys,
+            write_reservation,
         );
-        if let Some(res) = write_reservation {
-            self.tracked_committed_bytes = self
-                .tracked_committed_bytes
-                .saturating_add(slot_budget_bytes);
-            res.commit_with_honeycomb_slab(
-                slot_budget_bytes,
-                self.slab_source_id,
-                self.physical_accounting(),
-            );
-        }
-        self.reconcile_shrink(0);
         Ok(())
     }
 
