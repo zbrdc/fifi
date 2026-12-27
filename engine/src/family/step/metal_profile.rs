@@ -12,13 +12,32 @@ use crate::EngError;
 /// (M4 Max 36 GiB reports 31.0 GiB).
 pub(crate) const METAL_QUALIFIED_M4_MAX_MIN_WORKING_SET_BYTES: usize = 28usize << 30;
 
+/// Data-driven qualified default-on Metal hardware profile entry.
+///
+/// Only physically qualified configurations belong in [`QUALIFIED_METAL_PROFILES`]. Untested
+/// Apple Silicon SKUs remain explicit opt-in until real-device qualification completes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QualifiedMetalProfile {
+    pub(crate) label: &'static str,
+    pub(crate) device_name_substring: &'static str,
+    pub(crate) min_working_set_bytes: usize,
+}
+
+/// Qualified default-on native Metal hardware profiles shared across Qwen3.6, Mellum 2.1, Flint,
+/// and Inkling 2 Mini.
+pub(crate) const QUALIFIED_METAL_PROFILES: &[QualifiedMetalProfile] = &[QualifiedMetalProfile {
+    label: "M4 Max",
+    device_name_substring: "M4 Max",
+    min_working_set_bytes: METAL_QUALIFIED_M4_MAX_MIN_WORKING_SET_BYTES,
+}];
+
 /// Shared tri-state native Metal backend selection outcome across model families.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MetalSelection {
     /// Explicit `<env_var>=1` opt-in.
     ExplicitOptIn,
-    /// Automatic default-on for qualified M4 Max configurations within the qualified ceiling.
-    QualifiedM4MaxDefault,
+    /// Automatic default-on for a matching entry in [`QUALIFIED_METAL_PROFILES`].
+    QualifiedProfileDefault(&'static str),
     /// Explicit `<env_var>=0` rollback or disable.
     ExplicitRollback,
     /// Native Metal unavailable or outside the qualified automatic envelope.
@@ -29,7 +48,7 @@ impl MetalSelection {
     /// Returns `true` for selections that run the native Metal backend.
     #[allow(dead_code)]
     pub(crate) fn use_metal(self) -> bool {
-        matches!(self, Self::ExplicitOptIn | Self::QualifiedM4MaxDefault)
+        matches!(self, Self::ExplicitOptIn | Self::QualifiedProfileDefault(_))
     }
 
     /// Formats a startup log label for this selection. `rollback_target` names the fallback
@@ -41,13 +60,13 @@ impl MetalSelection {
     pub(crate) fn label(self, env_var: &str, rollback_target: Option<&str>) -> String {
         match self {
             Self::ExplicitOptIn => format!("explicit {env_var}=1"),
-            Self::QualifiedM4MaxDefault => match rollback_target {
+            Self::QualifiedProfileDefault(profile) => match rollback_target {
                 Some(target) => {
                     format!(
-                        "default-on [qualified M4 Max; set {env_var}=0 to roll back to {target}]"
+                        "default-on [qualified {profile}; set {env_var}=0 to roll back to {target}]"
                     )
                 }
-                None => format!("default-on [qualified M4 Max; set {env_var}=0 to disable]"),
+                None => format!("default-on [qualified {profile}; set {env_var}=0 to disable]"),
             },
             Self::ExplicitRollback => match rollback_target {
                 Some(_) => format!("rollback {env_var}=0"),
@@ -129,8 +148,8 @@ pub(crate) fn resolve_metal_selection(
             let Some((device_name, working_set_bytes)) = device_profile else {
                 return Ok(MetalSelection::Unavailable(policy.no_device));
             };
-            if is_qualified_m4_max_profile(device_name, working_set_bytes) {
-                Ok(MetalSelection::QualifiedM4MaxDefault)
+            if let Some(profile) = match_qualified_metal_profile(device_name, working_set_bytes) {
+                Ok(MetalSelection::QualifiedProfileDefault(profile.label))
             } else {
                 Ok(MetalSelection::Unavailable(policy.outside_profile))
             }
@@ -149,7 +168,7 @@ pub(crate) fn check_metal_selection(
     rollback_msg: &str,
 ) -> Result<MetalSelection, EngError> {
     match selection {
-        MetalSelection::ExplicitOptIn | MetalSelection::QualifiedM4MaxDefault => Ok(selection),
+        MetalSelection::ExplicitOptIn | MetalSelection::QualifiedProfileDefault(_) => Ok(selection),
         MetalSelection::ExplicitRollback => Err(EngError::BadRequest(rollback_msg.to_owned())),
         MetalSelection::Unavailable(msg) => Err(EngError::BadRequest(msg.to_owned())),
     }
@@ -187,12 +206,26 @@ pub(crate) fn probe_metal_backend(
     check_metal_selection(selection, policy.rollback)
 }
 
-/// Returns `true` when `(device_name, working_set_bytes)` matches the qualified Apple M4 Max
-/// (`>= 28 GiB` working set) default-on Metal profile shared across Qwen3.6, Mellum 2.1, Flint,
-/// and Inkling 2 Mini.
-pub(crate) fn is_qualified_m4_max_profile(device_name: &str, working_set_bytes: usize) -> bool {
-    device_name.contains("M4 Max")
-        && working_set_bytes >= METAL_QUALIFIED_M4_MAX_MIN_WORKING_SET_BYTES
+/// Matches `(device_name, working_set_bytes)` against `profiles`, returning the first entry
+/// whose device-name substring matches and whose minimum working set is satisfied.
+pub(crate) fn match_qualified_metal_profile_in<'a>(
+    profiles: &'a [QualifiedMetalProfile],
+    device_name: &str,
+    working_set_bytes: usize,
+) -> Option<&'a QualifiedMetalProfile> {
+    profiles.iter().find(|profile| {
+        device_name.contains(profile.device_name_substring)
+            && working_set_bytes >= profile.min_working_set_bytes
+    })
+}
+
+/// Returns the matching entry from [`QUALIFIED_METAL_PROFILES`] when `(device_name,
+/// working_set_bytes)` satisfies a physically qualified default-on Metal profile.
+pub(crate) fn match_qualified_metal_profile(
+    device_name: &str,
+    working_set_bytes: usize,
+) -> Option<&'static QualifiedMetalProfile> {
+    match_qualified_metal_profile_in(QUALIFIED_METAL_PROFILES, device_name, working_set_bytes)
 }
 
 /// Probes the active Metal device name and `recommendedMaxWorkingSetSize` on Apple Silicon
@@ -248,7 +281,7 @@ mod tests {
             MetalSelection::Unavailable("non-metal")
         );
         assert!(MetalSelection::ExplicitOptIn.use_metal());
-        assert!(MetalSelection::QualifiedM4MaxDefault.use_metal());
+        assert!(MetalSelection::QualifiedProfileDefault("M4 Max").use_metal());
         assert!(!MetalSelection::ExplicitRollback.use_metal());
         assert!(!MetalSelection::Unavailable("x").use_metal());
         assert_eq!(
@@ -256,12 +289,54 @@ mod tests {
             "explicit FIFI_TEST_METAL=1"
         );
         assert_eq!(
-            MetalSelection::QualifiedM4MaxDefault.label("FIFI_TEST_METAL", Some("MLX")),
+            MetalSelection::QualifiedProfileDefault("M4 Max").label("FIFI_TEST_METAL", Some("MLX")),
             "default-on [qualified M4 Max; set FIFI_TEST_METAL=0 to roll back to MLX]"
         );
         assert_eq!(
-            MetalSelection::QualifiedM4MaxDefault.label("FIFI_TEST_METAL", None),
+            MetalSelection::QualifiedProfileDefault("M4 Max").label("FIFI_TEST_METAL", None),
             "default-on [qualified M4 Max; set FIFI_TEST_METAL=0 to disable]"
+        );
+        // Untested SKUs stay opt-in on the live table even with larger working sets.
+        let policy = MetalSelectionPolicy {
+            qualified_default_context: 32_768,
+            ..OPT_IN_ONLY
+        };
+        for (name, ws) in [
+            ("Apple M3 Max", 16usize << 30),
+            ("Apple M3 Max", 96usize << 30),
+            ("Apple M4 Pro", 36usize << 30),
+            ("Apple M5 Max", 128usize << 30),
+        ] {
+            assert_eq!(
+                resolve_metal_selection(&policy, true, None, 1_024, None, Some((name, ws)))
+                    .unwrap(),
+                MetalSelection::Unavailable("outside profile"),
+                "{name} {ws}"
+            );
+        }
+        // Synthetic profile table matches non-M4-Max entries purely by data.
+        const SYNTH_PROFILES: &[QualifiedMetalProfile] = &[QualifiedMetalProfile {
+            label: "Synth Gen2",
+            device_name_substring: "Synth Gen2",
+            min_working_set_bytes: 48usize << 30,
+        }];
+        assert_eq!(
+            match_qualified_metal_profile_in(SYNTH_PROFILES, "Vendor Synth Gen2", 48usize << 30)
+                .map(|p| p.label),
+            Some("Synth Gen2")
+        );
+        assert_eq!(
+            match_qualified_metal_profile_in(
+                SYNTH_PROFILES,
+                "Vendor Synth Gen2",
+                (48usize << 30) - 1
+            ),
+            None
+        );
+        assert_eq!(
+            MetalSelection::QualifiedProfileDefault("Synth Gen2")
+                .label("FIFI_TEST_METAL", Some("MLX")),
+            "default-on [qualified Synth Gen2; set FIFI_TEST_METAL=0 to roll back to MLX]"
         );
         assert_eq!(
             MetalSelection::ExplicitRollback.label("FIFI_TEST_METAL", Some("MLX")),

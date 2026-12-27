@@ -28,13 +28,13 @@ fn mellum_metal_selection_policy_and_rollback() {
     // Qualified M4 Max <= 32,768 promotes to default-on when unset or empty.
     assert_eq!(
         resolve_mellum_metal_selection(true, None, 32_768, m4_max).expect("m4 max 32k"),
-        MetalSelection::QualifiedM4MaxDefault
+        MetalSelection::QualifiedProfileDefault("M4 Max")
     );
     assert_eq!(
         resolve_mellum_metal_selection(true, Some(""), 4_096, m4_max).expect("m4 max 4k"),
-        MetalSelection::QualifiedM4MaxDefault
+        MetalSelection::QualifiedProfileDefault("M4 Max")
     );
-    assert!(check_mellum_selection(MetalSelection::QualifiedM4MaxDefault).is_ok());
+    assert!(check_mellum_selection(MetalSelection::QualifiedProfileDefault("M4 Max")).is_ok());
 
     // Explicit FIFI_MELLUM_METAL=0 rollback disables Metal even on qualified M4 Max.
     let rollback =

@@ -202,7 +202,7 @@ fn start_engine_with(
     #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
     match super::metal_serve::q36_metal_selection(model_dir, options, spec)? {
         selection @ (crate::family::step::metal_profile::MetalSelection::ExplicitOptIn
-        | crate::family::step::metal_profile::MetalSelection::QualifiedM4MaxDefault) => {
+        | crate::family::step::metal_profile::MetalSelection::QualifiedProfileDefault(_)) => {
             return super::metal_serve::start_qwen36_entry(
                 model_dir,
                 tokenizer_dir,

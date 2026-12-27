@@ -10,8 +10,8 @@ use std::time::Instant;
 
 use crate::EngError;
 use crate::family::step::metal_profile::{
-    MetalSelection, MetalSelectionPolicy, is_qualified_m4_max_profile, probe_metal_device_profile,
-    resolve_metal_selection,
+    MetalSelection, MetalSelectionPolicy, match_qualified_metal_profile,
+    probe_metal_device_profile, resolve_metal_selection,
 };
 #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
 use crate::family::step::metal_serve::{admit_metal_kept, metal_prefix_reuse_budget};
@@ -297,8 +297,8 @@ pub(crate) fn resolve_inkling2_mini_metal_prefix_reuse(
         Some("0") => Ok(false),
         Some("1") => Ok(true),
         None | Some("") => {
-            let qualified_hw =
-                device_profile.is_some_and(|(name, ws)| is_qualified_m4_max_profile(name, ws));
+            let qualified_hw = device_profile
+                .is_some_and(|(name, ws)| match_qualified_metal_profile(name, ws).is_some());
             Ok(qualified_hw && effective_context <= METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT)
         }
         Some(other) => Err(EngError::BadRequest(format!(
@@ -345,7 +345,8 @@ pub(crate) fn resolve_inkling_metal_disk_tier_default(
 ) -> bool {
     global_kv == InklingMetalKvFormat::F16
         && context_limit <= METAL_INKLING_QUALIFIED_DEFAULT_CONTEXT_LIMIT
-        && device_profile.is_some_and(|(name, ws)| is_qualified_m4_max_profile(name, ws))
+        && device_profile
+            .is_some_and(|(name, ws)| match_qualified_metal_profile(name, ws).is_some())
 }
 
 /// Validates that this build supports native Metal serving for Inkling 2 Mini.

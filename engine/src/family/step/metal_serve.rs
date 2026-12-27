@@ -403,7 +403,7 @@ pub(crate) fn select_gguf_for_arch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::family::step::metal_profile::is_qualified_m4_max_profile;
+    use crate::family::step::metal_profile::match_qualified_metal_profile;
 
     #[test]
     fn opt_in_flag_defaults_off_and_rejects_invalid_values() {
@@ -525,16 +525,26 @@ mod tests {
 
     #[test]
     fn shared_m4_max_profile_qualification() {
-        assert!(is_qualified_m4_max_profile("Apple M4 Max", 31usize << 30));
-        assert!(is_qualified_m4_max_profile(
-            "Apple M4 Max",
-            METAL_QUALIFIED_M4_MAX_MIN_WORKING_SET_BYTES
-        ));
-        assert!(!is_qualified_m4_max_profile(
-            "Apple M4 Max",
-            METAL_QUALIFIED_M4_MAX_MIN_WORKING_SET_BYTES - 1
-        ));
-        assert!(!is_qualified_m4_max_profile("Apple M4 Pro", 36usize << 30));
-        assert!(!is_qualified_m4_max_profile("Apple M3 Max", 36usize << 30));
+        assert_eq!(
+            match_qualified_metal_profile("Apple M4 Max", 31usize << 30).map(|p| p.label),
+            Some("M4 Max")
+        );
+        assert_eq!(
+            match_qualified_metal_profile(
+                "Apple M4 Max",
+                METAL_QUALIFIED_M4_MAX_MIN_WORKING_SET_BYTES
+            )
+            .map(|p| p.label),
+            Some("M4 Max")
+        );
+        assert!(
+            match_qualified_metal_profile(
+                "Apple M4 Max",
+                METAL_QUALIFIED_M4_MAX_MIN_WORKING_SET_BYTES - 1
+            )
+            .is_none()
+        );
+        assert!(match_qualified_metal_profile("Apple M4 Pro", 36usize << 30).is_none());
+        assert!(match_qualified_metal_profile("Apple M3 Max", 36usize << 30).is_none());
     }
 }

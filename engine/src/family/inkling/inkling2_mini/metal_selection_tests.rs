@@ -35,7 +35,11 @@ fn inkling_metal_default_selection_policy_and_rollback() {
         ("unset 256K M4 Max 28G", None, 262_144, m4_max_28g),
     ] {
         let sel = resolve_inkling2_mini_metal_selection(true, flag, true, ctx, dev).expect(label);
-        assert_eq!(sel, MetalSelection::QualifiedM4MaxDefault, "{label}");
+        assert_eq!(
+            sel,
+            MetalSelection::QualifiedProfileDefault("M4 Max"),
+            "{label}"
+        );
         assert!(sel.use_metal(), "{label}");
     }
 

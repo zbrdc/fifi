@@ -25,7 +25,11 @@ fn flint_metal_selection_policy_and_rollback() {
         ("unset 128K M4 Max", None, 131_072),
     ] {
         let sel = resolve_flint_metal_selection(true, flag, ctx, m4_max).expect(label);
-        assert_eq!(sel, MetalSelection::QualifiedM4MaxDefault, "{label}");
+        assert_eq!(
+            sel,
+            MetalSelection::QualifiedProfileDefault("M4 Max"),
+            "{label}"
+        );
         assert!(check_flint_selection(sel).is_ok(), "{label}");
     }
     assert_eq!(

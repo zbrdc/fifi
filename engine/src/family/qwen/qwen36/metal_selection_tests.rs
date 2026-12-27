@@ -40,7 +40,7 @@ fn q36_metal_default_promotes_only_qualified_m4_max_through_256k_and_honors_mlx_
     assert_eq!(
         resolve_q36_metal_selection(None, false, "qwen3_6_35b_a3b", true, 32_768, false, m4_max,)
             .expect("default 32K"),
-        MetalSelection::QualifiedM4MaxDefault
+        MetalSelection::QualifiedProfileDefault("M4 Max")
     );
     assert_eq!(
         resolve_q36_metal_selection(
@@ -53,7 +53,7 @@ fn q36_metal_default_promotes_only_qualified_m4_max_through_256k_and_honors_mlx_
             m4_max,
         )
         .expect("default 256K"),
-        MetalSelection::QualifiedM4MaxDefault
+        MetalSelection::QualifiedProfileDefault("M4 Max")
     );
 
     // Explicit rollback `FIFI_Q36_METAL=0` always stays on MLX even on qualified M4 Max.
