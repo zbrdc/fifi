@@ -6,28 +6,35 @@ use std::path::Path;
 
 use crate::EngError;
 use crate::family::kv_disk::KvCacheSettings;
-use crate::family::step::metal_profile::{MetalSelectionPolicy, probe_metal_backend};
+use crate::family::step::metal_profile::{
+    MetalSelection, MetalSelectionPolicy, probe_metal_backend,
+};
 use crate::sched::worker::{Engine, ReadyNote};
 use crate::tokenizer::TokenizerBundle;
 
-/// Default context limit for the opt-in Muse Glimmer native Metal launcher.
+/// Default context limit for Muse Glimmer native Metal serving.
 pub(crate) const DEFAULT_CONTEXT_LIMIT: u32 = 32_768;
 
-/// Maximum native context limit admitted by the opt-in Muse Glimmer native Metal launcher.
+/// Qualified default-on ceiling on Apple M4 Max (`>= 28 GiB` working set).
+pub(crate) const QUALIFIED_DEFAULT_CONTEXT_LIMIT: u32 = 262_144;
+
+/// Maximum native context limit admitted by the Muse Glimmer native Metal launcher.
 pub(crate) const MAX_CONTEXT_LIMIT: u32 = 262_144;
 
 const METAL_ENV: &str = "FIFI_MUSE_METAL";
 
-const METAL_POLICY: MetalSelectionPolicy = MetalSelectionPolicy::opt_in_only(
-    METAL_ENV,
-    "engine config: Muse Glimmer 1.5 Metal serving requires --features native-metal on Apple Silicon",
-    "engine config: Muse Glimmer 1.5 native Metal serving requires FIFI_MUSE_METAL=1 until Mac qualification completes",
-    "engine config: Muse Glimmer 1.5 native Metal serving disabled by FIFI_MUSE_METAL=0",
-);
+const METAL_POLICY: MetalSelectionPolicy = MetalSelectionPolicy {
+    env_var: METAL_ENV,
+    qualified_default_context: QUALIFIED_DEFAULT_CONTEXT_LIMIT,
+    require_native_for_opt_in: false,
+    non_metal: "engine config: Muse Glimmer 1.5 Metal serving requires --features native-metal on Apple Silicon",
+    over_context: "engine config: Muse Glimmer 1.5 native Metal serving requires FIFI_MUSE_METAL=1 above the qualified context limit",
+    no_device: "engine config: Muse Glimmer 1.5 native Metal serving requires FIFI_MUSE_METAL=1 (Metal device unavailable)",
+    outside_profile: "engine config: Muse Glimmer 1.5 native Metal serving requires FIFI_MUSE_METAL=1 outside the qualified M4 Max >= 28 GiB profile",
+    rollback: "engine config: Muse Glimmer 1.5 native Metal serving disabled by FIFI_MUSE_METAL=0",
+};
 
-/// Validates that Muse Glimmer native Metal serving is available on this build and opted in.
-/// Native Metal qualification is pending on Apple Silicon, so `FIFI_MUSE_METAL=1` is required.
-pub(crate) fn check_muse_metal_backend(context_limit: Option<u32>) -> Result<(), EngError> {
+fn select_muse_metal_backend(context_limit: Option<u32>) -> Result<MetalSelection, EngError> {
     if cfg!(all(
         feature = "native-metal",
         target_os = "macos",
@@ -47,7 +54,12 @@ pub(crate) fn check_muse_metal_backend(context_limit: Option<u32>) -> Result<(),
         context_limit,
         DEFAULT_CONTEXT_LIMIT,
     )
-    .map(|_| ())
+}
+
+/// Validates that Muse Glimmer native Metal serving is available on this build and permitted by
+/// `FIFI_MUSE_METAL` or the qualified Apple M4 Max default profile.
+pub(crate) fn check_muse_metal_backend(context_limit: Option<u32>) -> Result<(), EngError> {
+    select_muse_metal_backend(context_limit).map(|_| ())
 }
 
 /// Starts a Muse Glimmer 1.5 GGUF engine on native Metal (`MetalStepRunner` + shared
@@ -70,7 +82,7 @@ pub(crate) fn start_muse_entry(
         spawn_metal_step_engine,
     };
 
-    check_muse_metal_backend(context_limit)?;
+    let selection = select_muse_metal_backend(context_limit)?;
     let gguf_path = select_gguf_for_arch(model_dir, ARCH, "Muse Glimmer Metal model")?;
     let context_limit = context_limit.unwrap_or(DEFAULT_CONTEXT_LIMIT);
     let (max_chunk, chunk_source) = resolve_metal_prefill_chunk_from_env(None, context_limit)?;
@@ -81,7 +93,7 @@ pub(crate) fn start_muse_entry(
             open_stage: "opening Muse Glimmer Metal GGUF",
             family_dir: "muse_glimmer",
             adapter: "muse_glimmer.metal",
-            selection_note: "selection=FIFI_MUSE_METAL=1".to_owned(),
+            selection_note: format!("selection={}", selection.label(METAL_ENV, None)),
             gguf_path,
             context_limit,
             max_chunk,
@@ -161,11 +173,308 @@ pub(crate) fn start_muse_entry(
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_CONTEXT_LIMIT, MAX_CONTEXT_LIMIT};
+    use super::{
+        DEFAULT_CONTEXT_LIMIT, MAX_CONTEXT_LIMIT, METAL_POLICY, QUALIFIED_DEFAULT_CONTEXT_LIMIT,
+    };
+    use crate::family::step::metal_profile::{
+        MetalSelection, check_metal_selection, resolve_metal_selection,
+    };
 
     #[test]
     fn metal_context_limits_match_documented_ceiling() {
         assert_eq!(DEFAULT_CONTEXT_LIMIT, 32_768);
+        assert_eq!(QUALIFIED_DEFAULT_CONTEXT_LIMIT, 262_144);
         assert_eq!(MAX_CONTEXT_LIMIT, 262_144);
+    }
+
+    #[test]
+    fn muse_metal_selection_policy_matches_qualified_profile_and_rollback() {
+        let m4_max = Some(("Apple M4 Max", 31usize << 30));
+        let small = Some(("Apple M4", 16usize << 30));
+        assert_eq!(
+            resolve_metal_selection(&METAL_POLICY, true, None, 32_768, None, m4_max).unwrap(),
+            MetalSelection::QualifiedProfileDefault("M4 Max")
+        );
+        assert_eq!(
+            resolve_metal_selection(&METAL_POLICY, true, None, 262_144, None, m4_max).unwrap(),
+            MetalSelection::QualifiedProfileDefault("M4 Max")
+        );
+        assert!(matches!(
+            resolve_metal_selection(&METAL_POLICY, true, None, 262_145, None, m4_max).unwrap(),
+            MetalSelection::Unavailable(_)
+        ));
+        assert!(matches!(
+            resolve_metal_selection(&METAL_POLICY, true, None, 32_768, None, small).unwrap(),
+            MetalSelection::Unavailable(_)
+        ));
+        assert!(matches!(
+            resolve_metal_selection(&METAL_POLICY, true, None, 32_768, None, None).unwrap(),
+            MetalSelection::Unavailable(_)
+        ));
+        assert_eq!(
+            resolve_metal_selection(&METAL_POLICY, true, Some("1"), 262_144, None, small).unwrap(),
+            MetalSelection::ExplicitOptIn
+        );
+        let rollback =
+            resolve_metal_selection(&METAL_POLICY, true, Some("0"), 32_768, None, m4_max).unwrap();
+        assert_eq!(rollback, MetalSelection::ExplicitRollback);
+        assert!(check_metal_selection(rollback, METAL_POLICY.rollback).is_err());
+        assert!(matches!(
+            resolve_metal_selection(&METAL_POLICY, false, None, 32_768, None, m4_max).unwrap(),
+            MetalSelection::Unavailable(_)
+        ));
+        assert!(
+            resolve_metal_selection(&METAL_POLICY, true, Some("maybe"), 32_768, None, m4_max)
+                .is_err()
+        );
+    }
+
+    #[cfg(all(feature = "native-metal", target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    #[ignore = "needs MUSE_GLIMMER_GGUF_FILE and MUSE_GLIMMER_TOKENIZER_DIR on Apple Silicon Metal"]
+    fn real_gguf_metal_qual_prefix_disk_cancel_and_rollback() {
+        use super::{METAL_ENV, hybrid_spec_from_mapped, select_muse_metal_backend};
+        use crate::family::MUSE_GLIMMER_PROTOCOL;
+        use crate::family::executor::{ExecutorOps, KEPT_LIMITS};
+        use crate::family::kv_disk::KvCacheSettings;
+        use crate::family::session::{DecodeSession, SaveKind, TokenStepper};
+        use crate::family::step::metal_runner::MetalStepRunner;
+        use crate::family::step::metal_serve::{
+            MetalDiskTierSpec, auto_metal_prefill_chunk, warm_and_build_metal_step_executor,
+        };
+        use crate::tokenizer::TokenizerBundle;
+        use std::path::{Path, PathBuf};
+        use std::time::Instant;
+
+        let path =
+            PathBuf::from(std::env::var("MUSE_GLIMMER_GGUF_FILE").expect("MUSE_GLIMMER_GGUF_FILE"));
+        let tok_dir = PathBuf::from(
+            std::env::var("MUSE_GLIMMER_TOKENIZER_DIR").expect("MUSE_GLIMMER_TOKENIZER_DIR"),
+        );
+        let bundle = TokenizerBundle::load_observed_for(&tok_dir, MUSE_GLIMMER_PROTOCOL)
+            .expect("load Muse Glimmer tokenizer");
+        let text_identity = *bundle.identity();
+        let eos = bundle.eos_token_ids().to_vec();
+        let sampler_vocab = usize::try_from(bundle.vocab_size()).expect("vocab fits usize");
+
+        // 1. Default-on selection on live M4 Max when FIFI_MUSE_METAL is unset, plus =0 refusal.
+        let env_set = std::env::var_os(METAL_ENV).is_some();
+        if !env_set {
+            assert_eq!(
+                select_muse_metal_backend(None).expect("default selection"),
+                MetalSelection::QualifiedProfileDefault("M4 Max")
+            );
+            assert_eq!(
+                select_muse_metal_backend(Some(QUALIFIED_DEFAULT_CONTEXT_LIMIT))
+                    .expect("262K selection"),
+                MetalSelection::QualifiedProfileDefault("M4 Max")
+            );
+        }
+        let rb = resolve_metal_selection(
+            &METAL_POLICY,
+            true,
+            Some("0"),
+            DEFAULT_CONTEXT_LIMIT,
+            None,
+            Some(("Apple M4 Max", 31usize << 30)),
+        )
+        .expect("rollback selection");
+        assert!(check_metal_selection(rb, METAL_POLICY.rollback).is_err());
+
+        // 2. Full 262,144-context working-set admission and single-token smoke.
+        let chunk_262k = auto_metal_prefill_chunk(MAX_CONTEXT_LIMIT);
+        let t_262 = Instant::now();
+        let mut runner_262 = MetalStepRunner::open_gguf_hybrid(
+            &path,
+            (MAX_CONTEXT_LIMIT as usize) + 1,
+            chunk_262k,
+            hybrid_spec_from_mapped,
+        )
+        .expect("open 262K Muse Metal");
+        let live_262_mib = runner_262.live_bytes() as f64 / (1024.0 * 1024.0);
+        let ws_mib = runner_262
+            .recommended_max_working_set_size()
+            .expect("working set") as f64
+            / (1024.0 * 1024.0);
+        let (tok_262, _) = runner_262.decode_greedy(200_000, 0).expect("262K greedy");
+        eprintln!(
+            "MUSE_METAL_QUAL_262K open_s={:.2} chunk={chunk_262k} live_mib={live_262_mib:.1} working_set_mib={ws_mib:.1} tok0={tok_262}",
+            t_262.elapsed().as_secs_f64()
+        );
+        drop(runner_262);
+
+        // 3. Production executor qual: SWA wrap (> 2048), warm prefix reuse, NVMe restart, abort recovery.
+        const CTX: u32 = 32_768;
+        const CHUNK: usize = 256;
+        const TURN1_TOKENS: usize = 2560; // 10 * 256, crosses Muse sliding_window=2048
+        const DECODE_STEPS: usize = 32;
+
+        let mut turn1 = bundle
+            .tokenizer()
+            .encode("Review the following telemetry log and prepare a concise summary:\n")
+            .expect("encode seed");
+        let filler = bundle
+            .tokenizer()
+            .encode("Frame ok: latency 12.4 ms, active pages 256, ring aligned, checksum valid.\n")
+            .expect("encode filler");
+        while turn1.len() < TURN1_TOKENS {
+            turn1.extend_from_slice(&filler);
+        }
+        turn1.truncate(TURN1_TOKENS);
+        let tail_q = bundle
+            .tokenizer()
+            .encode("\nSummarize the key invariant in one short sentence.")
+            .expect("encode tail");
+        let mut full_prompt = turn1.clone();
+        full_prompt.extend_from_slice(&tail_q);
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = temp_dir.path().join("kv_cache");
+        let kv_cfg = KvCacheSettings {
+            enabled: Some(true),
+            dir: Some(cache_dir.clone()),
+            quota_bytes: Some(8u64 << 30),
+        };
+        let dir_bytes = |root: &Path| -> u64 {
+            fn walk(p: &Path) -> u64 {
+                let mut sum = 0u64;
+                if let Ok(entries) = std::fs::read_dir(p) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        sum += if path.is_dir() {
+                            walk(&path)
+                        } else {
+                            entry.metadata().map_or(0, |m| m.len())
+                        };
+                    }
+                }
+                sum
+            }
+            walk(root)
+        };
+        let argmax_low_id = |logits: &[f32]| -> u32 {
+            let (mut best_i, mut best_v) = (0usize, f32::NEG_INFINITY);
+            for (i, &v) in logits.iter().enumerate() {
+                if v > best_v {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            best_i as u32
+        };
+        let open_exec = || {
+            let runner = MetalStepRunner::open_gguf_hybrid(
+                &path,
+                (CTX as usize) + 1,
+                CHUNK,
+                hybrid_spec_from_mapped,
+            )
+            .expect("open 32K Muse Metal");
+            warm_and_build_metal_step_executor(
+                runner,
+                eos.clone(),
+                sampler_vocab,
+                CTX,
+                CHUNK,
+                Some(KEPT_LIMITS),
+                MetalDiskTierSpec {
+                    label: "muse_glimmer metal qual",
+                    family_dir: "muse_glimmer",
+                    adapter: "muse_glimmer.metal",
+                    kv_cache: Some(&kv_cfg),
+                    text_identity: &text_identity,
+                    numeric_path: format!("metal;kv=f16;prefill={CHUNK}"),
+                    default_on: false,
+                },
+            )
+            .expect("warm_and_build_metal_step_executor")
+        };
+        let decode_tail = |step: &mut crate::family::step::metal_runner::MetalTokenStepper| {
+            step.feed(turn1[TURN1_TOKENS - 1]).expect("pending tok");
+            step.feed_rows(&tail_q[..tail_q.len() - 1])
+                .expect("tail prefill");
+            let first = step.logits(*tail_q.last().expect("tail last")).expect("l0");
+            let mut toks = vec![argmax_low_id(&first)];
+            for _ in 1..DECODE_STEPS {
+                let l = step.logits(*toks.last().expect("prev")).expect("decode");
+                toks.push(argmax_low_id(&l));
+            }
+            (first, toks)
+        };
+
+        let (mut exec1, live_32_mib_bytes, prefix_note) = open_exec();
+        let mut st1 = DecodeSession::default();
+        exec1.reset(&mut st1).expect("reset1");
+        let t_cold = Instant::now();
+        for start in (0..TURN1_TOKENS).step_by(CHUNK) {
+            exec1
+                .prefill(&mut st1, &turn1[start..start + CHUNK])
+                .expect("cold prefill");
+        }
+        let cold_s = t_cold.elapsed().as_secs_f64();
+        assert!(
+            exec1
+                .save_prefix(&st1, &turn1, SaveKind::Tip)
+                .expect("save tip"),
+            "expected prefix save/spill"
+        );
+        exec1.background_drain();
+        let disk_bytes = dir_bytes(&cache_dir);
+        assert!(disk_bytes > 0, "expected persisted NVMe disk bytes > 0");
+        let (ref_logits, ref_tokens) = decode_tail(exec1.step_mut());
+
+        // Warm prefix restore on same executor.
+        let mut st_warm = DecodeSession::default();
+        let t_warm = Instant::now();
+        let warm_reused = exec1
+            .restore_prefix(&mut st_warm, &full_prompt)
+            .expect("warm restore");
+        let warm_ms = t_warm.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(warm_reused, TURN1_TOKENS, "warm prefix hit mismatch");
+        let (warm_logits, warm_tokens) = decode_tail(exec1.step_mut());
+        let warm_max_abs = ref_logits
+            .iter()
+            .zip(&warm_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(warm_tokens, ref_tokens, "warm prefix token mismatch");
+        drop(exec1);
+
+        // Process-restart NVMe disk restore on fresh executor.
+        let (mut exec2, _, _) = open_exec();
+        let mut st_disk = DecodeSession::default();
+        let t_disk = Instant::now();
+        let disk_reused = exec2
+            .restore_prefix(&mut st_disk, &full_prompt)
+            .expect("disk restore");
+        let disk_ms = t_disk.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(disk_reused, TURN1_TOKENS, "disk restore count mismatch");
+        let (disk_logits, disk_tokens) = decode_tail(exec2.step_mut());
+        let disk_max_abs = ref_logits
+            .iter()
+            .zip(&disk_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(disk_tokens, ref_tokens, "disk restore token mismatch");
+
+        // Mid-prefill abort recovery: partial prefill -> reset -> disk restore -> exact parity.
+        let mut st_abort = DecodeSession::default();
+        exec2.reset(&mut st_abort).expect("reset abort");
+        exec2
+            .prefill(&mut st_abort, &turn1[..512])
+            .expect("partial prefill");
+        let mut st_ok = DecodeSession::default();
+        exec2.reset(&mut st_ok).expect("reset recover");
+        let rec_reused = exec2
+            .restore_prefix(&mut st_ok, &full_prompt)
+            .expect("recover restore");
+        assert_eq!(rec_reused, TURN1_TOKENS, "recovery restore mismatch");
+        let (_, rec_tokens) = decode_tail(exec2.step_mut());
+        assert_eq!(rec_tokens, ref_tokens, "post-abort recovery token mismatch");
+
+        eprintln!(
+            "MUSE_METAL_QUAL_32K live_mib={:.1} cold_s={cold_s:.2} disk_bytes={disk_bytes} warm_reused={warm_reused} warm_ms={warm_ms:.1} warm_max_abs={warm_max_abs:.6} disk_reused={disk_reused} disk_ms={disk_ms:.1} disk_max_abs={disk_max_abs:.6} recover_ok=true prefix_note={prefix_note}",
+            live_32_mib_bytes as f64 / (1024.0 * 1024.0)
+        );
     }
 }
