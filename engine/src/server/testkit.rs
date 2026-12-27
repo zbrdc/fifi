@@ -457,6 +457,11 @@ struct Probe {
     sampling: Arc<Mutex<Option<SamplingParams>>>,
     delay: Duration,
     decodes: Arc<AtomicUsize>,
+    /// Optional one-shot gate pairing decode entry notification with a release signal.
+    decode_gate: Option<(
+        std::sync::mpsc::SyncSender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
     /// Reports a prefix store of no roots and no entries.
     no_store: bool,
 }
@@ -498,6 +503,10 @@ impl ExecutorOps for Probe {
         st: &mut Vec<u32>,
         generation: &mut GenerationState,
     ) -> Result<DecodeBatch, EngError> {
+        if let Some((entered, release)) = self.decode_gate.take() {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         std::thread::sleep(self.delay);
         self.decodes.fetch_add(1, Ordering::SeqCst);
         if generation.cancel.load(Ordering::SeqCst) {
@@ -549,18 +558,34 @@ pub(super) fn probes(delay: Duration) -> Probes {
     probes_behind(delay, None)
 }
 
+/// Returns a probe engine whose first `decode` signals `entered` and waits for `release`.
+pub(super) fn decode_gated_probes() -> (
+    Probes,
+    std::sync::mpsc::Receiver<()>,
+    std::sync::mpsc::SyncSender<()>,
+) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let probes = probes_with(Duration::ZERO, None, Some((entered_tx, release_rx)), false);
+    (probes, entered_rx, release_tx)
+}
+
 pub(super) fn gated_probes() -> (Probes, std::sync::mpsc::Sender<()>) {
     let (gate, wait) = std::sync::mpsc::channel::<()>();
     (probes_behind(Duration::ZERO, Some(wait)), gate)
 }
 
 fn probes_behind(delay: Duration, gate: Option<std::sync::mpsc::Receiver<()>>) -> Probes {
-    probes_with(delay, gate, false)
+    probes_with(delay, gate, None, false)
 }
 
 fn probes_with(
     delay: Duration,
     gate: Option<std::sync::mpsc::Receiver<()>>,
+    decode_gate: Option<(
+        std::sync::mpsc::SyncSender<()>,
+        std::sync::mpsc::Receiver<()>,
+    )>,
     no_store: bool,
 ) -> Probes {
     let prompt = Arc::new(Mutex::new(Vec::new()));
@@ -571,6 +596,7 @@ fn probes_with(
         sampling: Arc::clone(&sampling),
         delay,
         decodes: Arc::clone(&decodes),
+        decode_gate,
         no_store,
     };
     let engine = spawn_engine(512, move |_| {
@@ -610,7 +636,7 @@ pub(super) fn probe_engine_with_sampling() -> Probes {
 
 /// A probe engine whose executor reports a prefix store of no roots and no entries.
 pub(super) fn probe_engine_without_prefix_store() -> Probes {
-    probes_with(Duration::ZERO, None, true)
+    probes_with(Duration::ZERO, None, None, true)
 }
 
 struct LogitProbe<F> {

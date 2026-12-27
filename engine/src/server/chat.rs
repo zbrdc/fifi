@@ -1199,6 +1199,7 @@ mod tests {
     async fn exact_greedy_chat_reply_is_reissued_from_the_cache_with_a_fresh_id() {
         let _enabled = CacheEnabled::new();
         let engine = testkit::engine(testkit::script("Hello!"));
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
         let app = app(&engine, 4_096);
         let body = request(json!({"temperature": 0, "max_tokens": 8}));
         let (status, first_headers, first_bytes) =
@@ -1309,6 +1310,7 @@ mod tests {
             .concat(),
         );
         let body = request(json!({"temperature": 0, "max_tokens": 8}));
+        testkit::wait_for_state(&engine.handle(), EngineState::Ready);
         let first_app = app(&engine, 4_096);
         let (_, headers, _) = testkit::send(
             &first_app,
@@ -1341,12 +1343,42 @@ mod tests {
     #[tokio::test]
     async fn concurrent_identical_misses_both_execute_then_cache() {
         let _enabled = CacheEnabled::new();
-        let probes = testkit::probes(std::time::Duration::from_millis(50));
+        let (probes, entered, release) = testkit::decode_gated_probes();
+        testkit::wait_for_state(&probes.engine.handle(), EngineState::Ready);
         let app = app(&probes.engine, 4_096);
         let body = request(json!({"temperature": 0, "max_tokens": 1}));
         let first = testkit::post_json("/v1/chat/completions", &body);
         let second = testkit::post_json("/v1/chat/completions", &body);
-        let (a, b) = tokio::join!(testkit::send(&app, first), testkit::send(&app, second));
+        let coordinator = async {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut got_entered = false;
+            loop {
+                if !got_entered {
+                    match entered.try_recv() {
+                        Ok(()) => got_entered = true,
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            panic!("probe decode gate disconnected before entry");
+                        }
+                    }
+                }
+                if got_entered && probes.engine.handle().queued() > 0 {
+                    let _ = release.send(());
+                    return;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for decode entry ({got_entered}) and queued second request ({})",
+                    probes.engine.handle().queued()
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        };
+        let (a, b, ()) = tokio::join!(
+            testkit::send(&app, first),
+            testkit::send(&app, second),
+            coordinator
+        );
         for (status, headers, _) in [a, b] {
             assert_eq!(status, StatusCode::OK);
             assert!(headers.get("x-fifi-chat-cache").is_none());
