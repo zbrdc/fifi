@@ -1545,8 +1545,9 @@ impl StepModelHost for LoopStep<'static> {
             && !self.moe_heat_disables_graph()
             && super::step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), pos)
     }
-    fn host_ensure_rows(&self, pos: usize, m: usize) -> Result<(), EngError> {
-        ensure_rows(pos, m, self.cache_rows)
+    fn host_ensure_rows(&mut self, pos: usize, m: usize) -> Result<(), EngError> {
+        ensure_rows(pos, m, self.cache_rows)?;
+        self.ensure_cow_writable(pos, pos + m)
     }
     fn host_prepare_walk(&mut self) {
         self.sync_vmm_graph_generations();

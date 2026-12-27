@@ -496,7 +496,8 @@ pub(crate) trait StepModelHost: crate::family::step::recipe::Model {
     fn host_dq(&self) -> bool;
     fn host_prefill_piece(&self) -> Result<usize, EngError>;
     fn host_can_graph(&self, pos: usize) -> bool;
-    fn host_ensure_rows(&self, pos: usize, m: usize) -> Result<(), EngError>;
+    /// Makes the KV cells of `m` rows at `pos` writable, and refuses rows that do not fit.
+    fn host_ensure_rows(&mut self, pos: usize, m: usize) -> Result<(), EngError>;
     fn host_prepare_walk(&mut self);
     fn host_feed(&self, embed_rows: &[f32], m: usize, pos: usize) -> Result<(), EngError>;
     fn host_row_head(&self, row: usize) -> Result<(), EngError>;
