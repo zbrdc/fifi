@@ -48,6 +48,7 @@ pub(crate) enum PreflightKind {
     Qwen36,
     FlashNext,
     Flint,
+    MuseGlimmer,
 }
 
 /// Declarative per-family registration metadata shared by config validation, runtime
@@ -288,7 +289,7 @@ pub(crate) const FAMILY_METADATA: &[FamilyMeta] = &[
     },
     FamilyMeta {
         name: muse_glimmer::FAMILY,
-        preflight: PreflightKind::Shallow,
+        preflight: PreflightKind::MuseGlimmer,
         metal_resident_on_mlx: false,
         // Linux native-cuda acquires SingleEngineGuard and Box::leaks CudaWeights;
         // Apple Silicon native-metal owns WeightMap and drops cleanly.

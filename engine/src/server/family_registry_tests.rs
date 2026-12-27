@@ -379,7 +379,7 @@ fn family_metadata_matches_all_server_and_protocol_tables() {
             ("inkling2_loop", family_registry::PreflightKind::Inkling2),
             ("mellum2_1", family_registry::PreflightKind::Shallow),
             ("minicpm5", family_registry::PreflightKind::Shallow),
-            ("muse_glimmer", family_registry::PreflightKind::Shallow),
+            ("muse_glimmer", family_registry::PreflightKind::MuseGlimmer),
             ("nemochonk", family_registry::PreflightKind::NemoChonk),
             ("nemotron_h_moe", family_registry::PreflightKind::Shallow),
         ]
