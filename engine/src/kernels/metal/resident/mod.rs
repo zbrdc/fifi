@@ -28,6 +28,7 @@ pub(crate) mod matvec_expert;
 pub(crate) mod moe_combine;
 pub(crate) mod ple_block;
 pub(crate) mod qsa_index;
+pub(crate) mod qsa_select;
 pub(crate) mod relative_attention;
 pub(crate) mod relative_prep;
 pub(crate) mod rms_norm;
