@@ -294,15 +294,18 @@ impl HarmonyMatcher {
     }
     fn try_fill_fast_bitmask(&self, mask: &mut LogitBitmask) -> bool {
         match &self.stage {
-            HarmonyStage::Preamble { close_matched: 0 } => {
-                let Some(&delim) = self.framing.end_message.first() else {
+            HarmonyStage::Preamble { close_matched } => {
+                let Some((delim, suffix)) =
+                    unique_lead_suffix(&self.framing.end_message, *close_matched)
+                else {
                     return false;
                 };
                 let part = self.pieces.delimiter_partition(delim);
-                fill_words_and_residual(
+                fill_words_and_residual_with_suffix(
                     &self.pieces,
                     &part.safe_all_words,
                     &part.residual_tokens,
+                    suffix,
                     mask,
                     &self.stage,
                     &mut |st, byte| self.step_stage_mut(st, byte),
@@ -310,7 +313,9 @@ impl HarmonyMatcher {
                 true
             }
             HarmonyStage::Json { engine }
-                if !engine.is_complete() && engine.is_unconstrained_json_string() =>
+                if !engine.is_complete()
+                    && (engine.is_unconstrained_json_string()
+                        || engine.is_unconstrained_json_open_key()) =>
             {
                 fill_words_and_residual(
                     &self.pieces,
@@ -328,16 +333,23 @@ impl HarmonyMatcher {
                     AtemStage::StringValue {
                         exact: None,
                         utf8: Utf8Step::Ready,
-                        close_matched: 0,
+                        close_matched,
                         ..
-                    }
+                    } if close_matched < ATEM_PARAM_CLOSE.len()
                 ) =>
             {
-                let part = self.pieces.delimiter_partition(ATEM_PARAM_CLOSE[0]);
-                fill_words_and_residual(
+                debug_assert!(tag_has_unique_lead(ATEM_PARAM_CLOSE));
+                let AtemStage::StringValue { close_matched, .. } = state.stage else {
+                    unreachable!("matched StringValue");
+                };
+                let (delim, suffix) = unique_lead_suffix(ATEM_PARAM_CLOSE, close_matched)
+                    .expect("ATEM_PARAM_CLOSE has unique lead and matched < len");
+                let part = self.pieces.delimiter_partition(delim);
+                fill_words_and_residual_with_suffix(
                     &self.pieces,
                     &part.safe_utf8_words,
                     &part.residual_tokens,
+                    suffix,
                     mask,
                     &self.stage,
                     &mut |st, byte| self.step_stage_mut(st, byte),
@@ -350,7 +362,9 @@ impl HarmonyMatcher {
                     AtemStage::JsonValue {
                         engine,
                         closing: None
-                    } if !engine.is_complete() && engine.is_unconstrained_json_string()
+                    } if !engine.is_complete()
+                        && (engine.is_unconstrained_json_string()
+                            || engine.is_unconstrained_json_open_key())
                 ) =>
             {
                 fill_words_and_residual(
@@ -1103,8 +1117,12 @@ mod tests {
             b"<",
             b"<|eom|>",
             b"<|eom|>x",
+            b"|eom|>",
+            b"|eom|>x",
             b"</atem:parameter>",
             b"</atem:parameter>x",
+            b"atem:parameter>",
+            b"atem:parameter>x",
             b"to=self",
             b"to=user",
             b"to=weather",
@@ -1196,16 +1214,44 @@ mod tests {
         json_matcher.accept_token(msg).unwrap();
         assert_harmony_fast_matches_oracle(&mut json_matcher, "harmony_preamble");
 
-        json_matcher.accept_token(eom).unwrap();
-        json_matcher.accept_token(start).unwrap();
+        json_matcher.accept_token(u32::from(b'<')).unwrap();
+        json_matcher.accept_token(u32::from(b'|')).unwrap();
+        assert_harmony_fast_matches_oracle(&mut json_matcher, "harmony_preamble_partial");
+
+        // Test open JSON key and string on a fresh matcher.
+        let mut open_json = HarmonyMatcher::new(
+            &OutputConstraintKind::JsonSchema {
+                name: None,
+                schema: serde_json::json!({
+                    "type": "object",
+                    "properties": { "city": { "type": "string" } },
+                    "required": ["city"]
+                }),
+            },
+            MUSE_GLIMMER_PROTOCOL,
+            Arc::clone(&vocab.pieces),
+            eos_set.clone(),
+        )
+        .unwrap();
+        for &b in b"to=self" {
+            open_json.accept_token(u32::from(b)).unwrap();
+        }
+        open_json.accept_token(msg).unwrap();
+        open_json.accept_token(eom).unwrap();
+        open_json.accept_token(start).unwrap();
         for &b in b"assistant to=user" {
-            json_matcher.accept_token(u32::from(b)).unwrap();
+            open_json.accept_token(u32::from(b)).unwrap();
         }
-        json_matcher.accept_token(msg).unwrap();
-        for &b in br#"{"city":""# {
-            json_matcher.accept_token(u32::from(b)).unwrap();
+        open_json.accept_token(msg).unwrap();
+        for &b in br#"{"# {
+            open_json.accept_token(u32::from(b)).unwrap();
         }
-        assert_harmony_fast_matches_oracle(&mut json_matcher, "harmony_json_string");
+        open_json.accept_token(u32::from(b'"')).unwrap();
+        assert_harmony_fast_matches_oracle(&mut open_json, "harmony_json_open_key");
+        for &b in br#"city":""# {
+            open_json.accept_token(u32::from(b)).unwrap();
+        }
+        assert_harmony_fast_matches_oracle(&mut open_json, "harmony_json_string");
 
         let tools = vec![
             ToolSpec(serde_json::json!({
@@ -1260,7 +1306,12 @@ mod tests {
         }
         assert_harmony_fast_matches_oracle(&mut tool_matcher, "harmony_atem_string");
 
-        for &b in br#"</atem:parameter><atem:parameter name="meta">{"k":""# {
+        for &b in b"</" {
+            tool_matcher.accept_token(u32::from(b)).unwrap();
+        }
+        assert_harmony_fast_matches_oracle(&mut tool_matcher, "harmony_atem_string_partial");
+
+        for &b in br#"atem:parameter><atem:parameter name="meta">{"k":""# {
             tool_matcher.accept_token(u32::from(b)).unwrap();
         }
         assert_harmony_fast_matches_oracle(&mut tool_matcher, "harmony_atem_json");

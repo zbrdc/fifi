@@ -1980,25 +1980,54 @@ impl JsonEngineState {
             )
     }
 
+    fn is_unconstrained_json_open_key(&self) -> bool {
+        let [t] = self.threads.as_slice() else {
+            return false;
+        };
+        if t.preamble != PreambleStage::Body || t.complete || t.expect_value_ws.is_some() {
+            return false;
+        }
+        matches!(
+            t.stack.last(),
+            Some(JsonFrame::Object {
+                node,
+                stage: ObjStage::InKey {
+                    escape: StrEscape::None,
+                    utf8: Utf8Step::Ready,
+                    ..
+                },
+                ..
+            }) if match node {
+                None => true,
+                Some(n) => matches!(
+                    self.program.node(*n),
+                    SchemaNode::Object { additional, .. } if *additional != AdditionalProps::Forbid
+                ),
+            }
+        )
+    }
+
     fn try_fill_fast_bitmask(&self, pieces: &VocabPieces, mask: &mut LogitBitmask) -> bool {
         let [t] = self.threads.as_slice() else {
             return false;
         };
-        if matches!(t.preamble, PreambleStage::WaitClose { matched: 0 })
-            && let Some(&delim) = self.preamble_cfg.close_marker.first()
+        if let PreambleStage::WaitClose { matched } = t.preamble
+            && let Some((delim, suffix)) =
+                unique_lead_suffix(self.preamble_cfg.close_marker.as_slice(), matched)
         {
             let part = pieces.delimiter_partition(delim);
-            fill_words_and_residual(
+            fill_words_and_residual_with_suffix(
                 pieces,
                 &part.safe_all_words,
                 &part.residual_tokens,
+                suffix,
                 mask,
                 self,
                 &mut |st, byte| st.step_one_byte(byte),
             );
             return true;
         }
-        if self.is_unconstrained_json_string() {
+        if self.is_unconstrained_json_string() || self.is_unconstrained_json_open_key() {
             fill_words_and_residual(
                 pieces,
                 &pieces.plain_json_string_words,
@@ -3067,6 +3096,18 @@ fn fill_trie_bitmask<S: Clone>(
     }
 }
 
+fn tag_has_unique_lead(tag: &[u8]) -> bool {
+    tag.first().is_some_and(|lead| !tag[1..].contains(lead))
+}
+
+fn unique_lead_suffix(tag: &[u8], matched: usize) -> Option<(u8, &[u8])> {
+    if matched >= tag.len() || (matched > 0 && !tag_has_unique_lead(tag)) {
+        return None;
+    }
+    let suffix = if matched > 0 { &tag[matched..] } else { &[] };
+    Some((tag[0], suffix))
+}
+
 fn fill_words_and_residual<S: Clone>(
     pieces: &VocabPieces,
     words: &[u32],
@@ -3081,6 +3122,34 @@ fn fill_words_and_residual<S: Clone>(
         if idx >= mask.vocab {
             continue;
         }
+        let mut state = init_state.clone();
+        if pieces.bytes[idx].iter().all(|&b| step_byte(&mut state, b)) {
+            mask.set(tok_id, true);
+        }
+    }
+}
+
+fn fill_words_and_residual_with_suffix<S: Clone>(
+    pieces: &VocabPieces,
+    words: &[u32],
+    tokens: &[u32],
+    suffix: &[u8],
+    mask: &mut LogitBitmask,
+    init_state: &S,
+    step_byte: &mut impl FnMut(&mut S, u8) -> bool,
+) {
+    fill_words_and_residual(pieces, words, tokens, mask, init_state, step_byte);
+    if suffix.is_empty() {
+        return;
+    }
+    let mut suffix_toks = Vec::new();
+    pieces.collect_prefix_tokens(suffix, &mut suffix_toks);
+    for tok_id in suffix_toks {
+        let idx = tok_id as usize;
+        if idx >= mask.vocab {
+            continue;
+        }
+        mask.set(tok_id, false);
         let mut state = init_state.clone();
         if pieces.bytes[idx].iter().all(|&b| step_byte(&mut state, b)) {
             mask.set(tok_id, true);
@@ -3562,10 +3631,11 @@ struct ToolCallEngine {
     next_group_id: u64,
 }
 
-enum FastMaskKind {
-    AllExcept(u8),
-    Utf8Except(u8),
+enum FastMaskKind<'a> {
+    AllExcept { delim: u8, suffix: &'a [u8] },
+    Utf8Except { delim: u8, suffix: &'a [u8] },
     PlainJsonString,
+    PlainXmlKey,
 }
 
 const COLON_QUOTE: &[u8] = b"<|\"|>";
@@ -3697,25 +3767,32 @@ impl ToolCallEngine {
         })
     }
 
-    fn fast_mask_kind(&self) -> Option<FastMaskKind> {
+    fn fast_mask_kind(&self) -> Option<FastMaskKind<'_>> {
         let [t] = self.threads.as_slice() else {
             return None;
         };
         match t {
-            ToolCallThread::Preamble(PreambleStage::WaitClose { matched: 0 }) => self
-                .preamble
-                .close_marker
-                .first()
-                .copied()
-                .map(FastMaskKind::AllExcept),
+            ToolCallThread::Preamble(PreambleStage::WaitClose { matched }) => {
+                unique_lead_suffix(self.preamble.close_marker.as_slice(), *matched)
+                    .map(|(delim, suffix)| FastMaskKind::AllExcept { delim, suffix })
+            }
             ToolCallThread::MistralWait {
                 close_matched: 0,
                 call_matched: 0,
             } => {
                 let close = self.preamble.close_marker.as_slice();
                 let open = self.call_open_bytes();
-                (!close.is_empty() && !open.is_empty() && close[0] == open[0])
-                    .then_some(FastMaskKind::AllExcept(close[0]))
+                (!close.is_empty() && !open.is_empty() && close[0] == open[0]).then_some(
+                    FastMaskKind::AllExcept {
+                        delim: close[0],
+                        suffix: &[],
+                    },
+                )
+            }
+            ToolCallThread::XmlFuncParamKey { tool_idx, .. }
+                if self.tools[*tool_idx].additional != AdditionalProps::Forbid =>
+            {
+                Some(FastMaskKind::PlainXmlKey)
             }
             ToolCallThread::XmlFuncParamValue {
                 mode:
@@ -3723,7 +3800,7 @@ impl ToolCallEngine {
                         exact: None,
                         utf8: Utf8Step::Ready,
                         close_tag,
-                        close_matched: 0,
+                        close_matched,
                         ..
                     },
                 ..
@@ -3736,12 +3813,13 @@ impl ToolCallEngine {
                                 exact: None,
                                 utf8: Utf8Step::Ready,
                                 close_tag,
-                                close_matched: 0,
+                                close_matched,
                                 ..
                             },
                     },
                 ..
-            } => close_tag.first().copied().map(FastMaskKind::Utf8Except),
+            } => unique_lead_suffix(close_tag, *close_matched)
+                .map(|(delim, suffix)| FastMaskKind::Utf8Except { delim, suffix }),
             ToolCallThread::ColonBody {
                 active_val:
                     Some(TagValueMode::ColonBraceVal {
@@ -3756,13 +3834,18 @@ impl ToolCallEngine {
                 Some(ColonFrame::DelimString {
                     exact: None,
                     utf8: Utf8Step::Ready,
-                    close_pos: 5,
-                    pending_len: 0,
+                    close_pos,
+                    pending_len,
                     ..
-                })
+                }) if (5..10).contains(close_pos) && (*pending_len as usize) == close_pos - 5
             ) =>
             {
-                Some(FastMaskKind::Utf8Except(COLON_QUOTE[0]))
+                debug_assert!(tag_has_unique_lead(COLON_QUOTE));
+                let Some(ColonFrame::DelimString { close_pos, .. }) = stack.last() else {
+                    unreachable!("matched DelimString");
+                };
+                unique_lead_suffix(COLON_QUOTE, *close_pos - 5)
+                    .map(|(delim, suffix)| FastMaskKind::Utf8Except { delim, suffix })
             }
             ToolCallThread::JsonEnvelopeBody {
                 engine,
@@ -3772,7 +3855,10 @@ impl ToolCallEngine {
             | ToolCallThread::MistralArgs {
                 engine,
                 next_open_matched: 0,
-            } if !engine.is_complete() && engine.is_unconstrained_json_string() => {
+            } if !engine.is_complete()
+                && (engine.is_unconstrained_json_string()
+                    || engine.is_unconstrained_json_open_key()) =>
+            {
                 Some(FastMaskKind::PlainJsonString)
             }
             ToolCallThread::XmlFuncParamValue {
@@ -3785,7 +3871,10 @@ impl ToolCallEngine {
                         mode: TagValueMode::Json { engine },
                     },
                 ..
-            } if !engine.is_complete() && engine.is_unconstrained_json_string() => {
+            } if !engine.is_complete()
+                && (engine.is_unconstrained_json_string()
+                    || engine.is_unconstrained_json_open_key()) =>
+            {
                 Some(FastMaskKind::PlainJsonString)
             }
             _ => None,
@@ -3797,23 +3886,25 @@ impl ToolCallEngine {
             return false;
         };
         match kind {
-            FastMaskKind::AllExcept(delim) => {
+            FastMaskKind::AllExcept { delim, suffix } => {
                 let part = pieces.delimiter_partition(delim);
-                fill_words_and_residual(
+                fill_words_and_residual_with_suffix(
                     pieces,
                     &part.safe_all_words,
                     &part.residual_tokens,
+                    suffix,
                     mask,
                     self,
                     &mut |eng, byte| eng.step_one_byte(byte),
                 );
             }
-            FastMaskKind::Utf8Except(delim) => {
+            FastMaskKind::Utf8Except { delim, suffix } => {
                 let part = pieces.delimiter_partition(delim);
-                fill_words_and_residual(
+                fill_words_and_residual_with_suffix(
                     pieces,
                     &part.safe_utf8_words,
                     &part.residual_tokens,
+                    suffix,
                     mask,
                     self,
                     &mut |eng, byte| eng.step_one_byte(byte),
@@ -3824,6 +3915,16 @@ impl ToolCallEngine {
                     pieces,
                     &pieces.plain_json_string_words,
                     &pieces.non_plain_json_tokens,
+                    mask,
+                    self,
+                    &mut |eng, byte| eng.step_one_byte(byte),
+                );
+            }
+            FastMaskKind::PlainXmlKey => {
+                fill_words_and_residual(
+                    pieces,
+                    &pieces.plain_xml_key_words,
+                    &pieces.xml_key_gt_tokens,
                     mask,
                     self,
                     &mut |eng, byte| eng.step_one_byte(byte),
@@ -7895,6 +7996,23 @@ mod tests {
             b"a<b",
             b"a<",
             b"plain_ascii",
+            b"parameter>",
+            b"parameter>bad",
+            b"parameter>\n",
+            b"arg_value>x",
+            b"think>x",
+            b"path>\n",
+            b"path>bad",
+            b"bad path>",
+            b"bad<>",
+            b"\"|>}",
+            b"\"|>a",
+            b">",
+            b"\xFF>",
+            b"\xC2\xA0",
+            b"\xC2\xA0>",
+            b"path>",
+            b"obj>",
         ];
         for extra in extras {
             owned.push(extra.to_vec());
@@ -8032,11 +8150,79 @@ mod tests {
             assert_json_fast_matches_oracle(&mut matcher, &pieces, vocab, "WaitClose");
         }
 
-        for &b in br#"</think>{"text":""# {
+        // Partial WaitClose (`</` -> matched = 2) and 1-byte suffix (`</think` -> `>`) must match oracle.
+        for &b in b"</" {
+            matcher.accept_token(u32::from(b)).unwrap();
+        }
+        for vocab in [pieces.bytes.len(), 135] {
+            assert_json_fast_matches_oracle(&mut matcher, &pieces, vocab, "WaitClose_partial");
+        }
+        for &b in b"think" {
+            matcher.accept_token(u32::from(b)).unwrap();
+        }
+        for vocab in [pieces.bytes.len(), 135] {
+            assert_json_fast_matches_oracle(&mut matcher, &pieces, vocab, "WaitClose_1byte");
+        }
+
+        // Non-unique-lead close_marker (`||` at matched = 1) must fall back cleanly to trie.
+        let mut non_unique = JsonSchemaMatcher::new_with_preamble(
+            &schema,
+            Arc::clone(&pieces),
+            eos,
+            HashSet::from([eos]),
+            ReasoningPreamble {
+                start_in_reasoning: true,
+                allow_optional_open: false,
+                open_marker: b"||".to_vec(),
+                close_marker: b"||".to_vec(),
+            },
+        )
+        .unwrap();
+        non_unique.accept_token(u32::from(b'|')).unwrap();
+        let mut fallback_mask = LogitBitmask::empty(pieces.bytes.len());
+        assert!(
+            !non_unique
+                .state
+                .try_fill_fast_bitmask(&pieces, &mut fallback_mask)
+        );
+
+        for &b in b">{\"" {
+            matcher.accept_token(u32::from(b)).unwrap();
+        }
+        // Closed schema (`additionalProperties: false`) must fall back to the trie walk for keys.
+        let mut closed_mask = LogitBitmask::empty(pieces.bytes.len());
+        assert!(
+            !matcher
+                .state
+                .try_fill_fast_bitmask(&pieces, &mut closed_mask)
+        );
+
+        for &b in br#"text":""# {
             matcher.accept_token(u32::from(b)).unwrap();
         }
         for vocab in [pieces.bytes.len(), 135] {
             assert_json_fast_matches_oracle(&mut matcher, &pieces, vocab, "JsonString");
+        }
+
+        // Open schema (`additionalProperties` omitted) must accelerate ObjStage::InKey.
+        let open_schema = serde_json::json!({
+            "type": "object",
+            "properties": { "text": { "type": "string" } }
+        });
+        let mut open_matcher = JsonSchemaMatcher::new_with_preamble(
+            &open_schema,
+            Arc::clone(&pieces),
+            eos,
+            HashSet::from([eos]),
+            ReasoningPreamble::default(),
+        )
+        .unwrap();
+        for &b in br#"{"# {
+            open_matcher.accept_token(u32::from(b)).unwrap();
+        }
+        open_matcher.accept_token(u32::from(b'"')).unwrap();
+        for vocab in [pieces.bytes.len(), 135] {
+            assert_json_fast_matches_oracle(&mut open_matcher, &pieces, vocab, "JsonOpenKey");
         }
     }
 
@@ -8096,10 +8282,40 @@ mod tests {
                 b"",
             ),
             (
+                "xml_func_wait_partial",
+                CallGrammar::XmlFunction,
+                think_preamble.clone(),
+                b"</",
+            ),
+            (
+                "xml_func_open_key",
+                CallGrammar::XmlFunction,
+                ReasoningPreamble::default(),
+                b"<tool_call><function=meta><parameter=",
+            ),
+            (
+                "xml_func_open_key_partial",
+                CallGrammar::XmlFunction,
+                ReasoningPreamble::default(),
+                b"<tool_call><function=meta><parameter=re",
+            ),
+            (
+                "xml_func_open_key_seen",
+                CallGrammar::XmlFunction,
+                ReasoningPreamble::default(),
+                b"<tool_call><function=meta><parameter=obj>\n{\"k\":\"v\"}\n</parameter><parameter=",
+            ),
+            (
                 "xml_func_raw",
                 CallGrammar::XmlFunction,
                 ReasoningPreamble::default(),
                 b"<tool_call><function=echo><parameter=text>\n",
+            ),
+            (
+                "xml_func_raw_partial",
+                CallGrammar::XmlFunction,
+                ReasoningPreamble::default(),
+                b"<tool_call><function=echo><parameter=text>\n</",
             ),
             (
                 "xml_func_json",
@@ -8108,10 +8324,22 @@ mod tests {
                 b"<tool_call><function=meta><parameter=obj>\n{\"k\":\"",
             ),
             (
+                "xml_func_json_open_key",
+                CallGrammar::XmlFunction,
+                ReasoningPreamble::default(),
+                b"<tool_call><function=meta><parameter=obj>\n{\"",
+            ),
+            (
                 "xml_pairs_raw",
                 CallGrammar::XmlArgPairs,
                 ReasoningPreamble::default(),
                 b"<tool_call>echo<arg_key>text</arg_key><arg_value>",
+            ),
+            (
+                "xml_pairs_raw_partial",
+                CallGrammar::XmlArgPairs,
+                ReasoningPreamble::default(),
+                b"<tool_call>echo<arg_key>text</arg_key><arg_value></",
             ),
             (
                 "xml_pairs_json",
@@ -8124,6 +8352,12 @@ mod tests {
                 CallGrammar::ColonBrace,
                 ReasoningPreamble::default(),
                 b"<|tool_call>call:echo{text:<|\"|>",
+            ),
+            (
+                "colon_delim_partial",
+                CallGrammar::ColonBrace,
+                ReasoningPreamble::default(),
+                b"<|tool_call>call:echo{text:<|\"|><|",
             ),
             (
                 "json_env_str",
@@ -8163,6 +8397,26 @@ mod tests {
             assert_tool_fast_matches_oracle(&mut matcher, &pieces, full_vocab, label);
             assert_tool_fast_matches_oracle(&mut matcher, &pieces, 135, &format!("{label}_narrow"));
         }
+
+        // Closed XmlFuncParamKey (`additionalProperties: false` on `echo`) must fall back to trie.
+        let mut closed_key = ToolCallConstraintMatcher::new(
+            &tools,
+            None,
+            CallGrammar::XmlFunction,
+            Arc::clone(&pieces),
+            eos,
+            HashSet::from([eos]),
+            ReasoningPreamble::default(),
+        )
+        .unwrap();
+        feed_bytes_tool(&mut closed_key, b"<tool_call><function=echo><parameter=");
+        let mut closed_mask = LogitBitmask::empty(full_vocab);
+        assert!(
+            !closed_key
+                .engine
+                .try_fill_fast_bitmask(&pieces, &mut closed_mask),
+            "closed XmlFuncParamKey must fall back to trie"
+        );
 
         // Mismatched MistralWait close/open lead bytes must fall back cleanly to the trie walk.
         let mut mismatch = ToolCallConstraintMatcher::new(

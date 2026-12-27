@@ -93,6 +93,11 @@ pub struct VocabPieces {
     /// Word-packed bitmask (`vocab.div_ceil(32)`) of non-special, non-empty tokens passing
     /// [`is_valid_utf8_prefix`].
     pub(crate) valid_utf8_prefix_words: Vec<u32>,
+    /// Word-packed bitmask (`vocab.div_ceil(32)`) of non-special, non-empty tokens containing no
+    /// ASCII whitespace, `<`, or `>`.
+    pub(crate) plain_xml_key_words: Vec<u32>,
+    /// Non-special, non-empty token IDs containing `>` with no ASCII whitespace or `<` before it.
+    pub(crate) xml_key_gt_tokens: Vec<u32>,
     delimiter_partitions: Box<[OnceLock<Arc<DelimiterPartition>>; 256]>,
 }
 
@@ -525,6 +530,8 @@ impl VocabPieces {
         plain_json_string_words: &mut [u32],
         non_plain_json_tokens: &mut Vec<u32>,
         valid_utf8_prefix_words: &mut [u32],
+        plain_xml_key_words: &mut [u32],
+        xml_key_gt_tokens: &mut Vec<u32>,
     ) {
         if piece.is_empty() {
             return;
@@ -538,6 +545,43 @@ impl VocabPieces {
         }
         if is_valid_utf8_prefix(piece) {
             valid_utf8_prefix_words[word] |= bit;
+        }
+        if is_plain_xml_key(piece) {
+            plain_xml_key_words[word] |= bit;
+        } else if is_xml_key_gt_residual(piece) {
+            xml_key_gt_tokens.push(idx as u32);
+        }
+    }
+
+    /// Appends all non-special token IDs whose byte piece starts with `prefix`.
+    pub(crate) fn collect_prefix_tokens(&self, prefix: &[u8], out: &mut Vec<u32>) {
+        if prefix.is_empty() || self.trie_nodes.is_empty() {
+            return;
+        }
+        let mut node_idx = 0u32;
+        for &byte in prefix {
+            let node = &self.trie_nodes[node_idx as usize];
+            let start = node.child_start as usize;
+            let end = start + node.child_len as usize;
+            let Ok(pos) = self.trie_edges[start..end].binary_search_by_key(&byte, |&(b, _)| b)
+            else {
+                return;
+            };
+            node_idx = self.trie_edges[start + pos].1;
+        }
+        let mut stack = vec![node_idx];
+        while let Some(cur) = stack.pop() {
+            let node = &self.trie_nodes[cur as usize];
+            if node.token_len > 0 && cur != 0 {
+                let start = node.token_start as usize;
+                let end = start + node.token_len as usize;
+                out.extend_from_slice(&self.trie_terminals[start..end]);
+            }
+            let edge_start = node.child_start as usize;
+            let edge_end = edge_start + node.child_len as usize;
+            for &(_, next) in &self.trie_edges[edge_start..edge_end] {
+                stack.push(next);
+            }
         }
     }
 
@@ -591,6 +635,8 @@ impl VocabPieces {
         let mut plain_json_string_words = vec![0u32; word_len];
         let mut non_plain_json_tokens = Vec::new();
         let mut valid_utf8_prefix_words = vec![0u32; word_len];
+        let mut plain_xml_key_words = vec![0u32; word_len];
+        let mut xml_key_gt_tokens = Vec::new();
         for (idx, piece) in bytes.iter().enumerate() {
             if !is_special[idx] {
                 Self::record_piece_flags(
@@ -599,6 +645,8 @@ impl VocabPieces {
                     &mut plain_json_string_words,
                     &mut non_plain_json_tokens,
                     &mut valid_utf8_prefix_words,
+                    &mut plain_xml_key_words,
+                    &mut xml_key_gt_tokens,
                 );
             }
         }
@@ -613,6 +661,8 @@ impl VocabPieces {
             plain_json_string_words,
             non_plain_json_tokens,
             valid_utf8_prefix_words,
+            plain_xml_key_words,
+            xml_key_gt_tokens,
             delimiter_partitions: Self::empty_delimiter_partitions(),
         })
     }
@@ -636,6 +686,8 @@ impl VocabPieces {
         let mut plain_json_string_words = vec![0u32; word_len];
         let mut non_plain_json_tokens = Vec::new();
         let mut valid_utf8_prefix_words = vec![0u32; word_len];
+        let mut plain_xml_key_words = vec![0u32; word_len];
+        let mut xml_key_gt_tokens = Vec::new();
 
         for id in 0..vocab_size {
             let idx = id as usize;
@@ -667,6 +719,8 @@ impl VocabPieces {
                 &mut plain_json_string_words,
                 &mut non_plain_json_tokens,
                 &mut valid_utf8_prefix_words,
+                &mut plain_xml_key_words,
+                &mut xml_key_gt_tokens,
             );
         }
 
@@ -681,6 +735,8 @@ impl VocabPieces {
             plain_json_string_words,
             non_plain_json_tokens,
             valid_utf8_prefix_words,
+            plain_xml_key_words,
+            xml_key_gt_tokens,
             delimiter_partitions: Self::empty_delimiter_partitions(),
         }
     }
@@ -797,6 +853,21 @@ fn gpt2_unicode_to_byte(ch: char) -> Option<u8> {
 fn is_plain_safe_json_string(piece: &[u8]) -> bool {
     std::str::from_utf8(piece).is_ok()
         && piece.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\')
+}
+
+fn is_plain_xml_key(piece: &[u8]) -> bool {
+    piece
+        .iter()
+        .all(|&b| !b.is_ascii_whitespace() && b != b'<' && b != b'>')
+}
+
+fn is_xml_key_gt_residual(piece: &[u8]) -> bool {
+    let Some(pos) = piece.iter().position(|&b| b == b'>') else {
+        return false;
+    };
+    piece[..pos]
+        .iter()
+        .all(|&b| !b.is_ascii_whitespace() && b != b'<')
 }
 
 struct BuildTrieNode {
@@ -936,5 +1007,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn xml_key_flags_and_collect_prefix_tokens_match_piece_scan() {
+        let raw: &[&[u8]] = &[
+            b"",
+            b"path",
+            b"path>\n",
+            b"path>bad",
+            b"bad path>",
+            b"bad<>",
+            b"\xFF",
+            b"\xFF>",
+            b"\xC2\xA0",
+            b"\xC2\xA0>",
+            b"parameter>",
+            b"parameter>x",
+            b"special_slot",
+            b">",
+        ];
+        let pieces = VocabPieces::from_test_pieces(raw, &[(12, b"<|eos|>")]);
+        for (idx, piece) in raw.iter().enumerate() {
+            let word = idx / 32;
+            let bit = 1u32 << (idx % 32);
+            let in_plain = (pieces.plain_xml_key_words[word] & bit) != 0;
+            let in_gt = pieces.xml_key_gt_tokens.contains(&(idx as u32));
+            if idx == 12 || piece.is_empty() {
+                assert!(!in_plain && !in_gt);
+            } else {
+                assert_eq!(in_plain, is_plain_xml_key(piece));
+                assert_eq!(in_gt, is_xml_key_gt_residual(piece));
+            }
+        }
+        let mut out = Vec::new();
+        pieces.collect_prefix_tokens(b"", &mut out);
+        assert!(out.is_empty());
+        pieces.collect_prefix_tokens(b"parameter>", &mut out);
+        out.sort_unstable();
+        assert_eq!(out, vec![10, 11]);
+        out.clear();
+        pieces.collect_prefix_tokens(b"absent>", &mut out);
+        assert!(out.is_empty());
+        out.clear();
+        pieces.collect_prefix_tokens(b"path>", &mut out);
+        out.sort_unstable();
+        assert_eq!(out, vec![2, 3]);
     }
 }

@@ -696,7 +696,7 @@ pub(crate) fn sample_shortlist_masked_range_with_xf(
     let mask_bytes = bitmask_word_bytes(&bitmask.as_words()[..geom.mask_words]);
     mask_buf
         .buffer()
-        .write_at(stream, mask_buf.offset(), &mask_bytes)?;
+        .write_at_enqueue(stream, mask_buf.offset(), &mask_bytes)?;
     if !sampler.is_greedy() && sampler.params().top_k() == 0 && shortlist_fuse_mass_enabled() {
         let inv_temperature = (1.0 / sampler.params().temperature()) as f32;
         ctx.shortlist_masked_with_mass(
@@ -844,7 +844,7 @@ pub(crate) fn apply_logit_bitmask(
     let logits_range = logits.range(0, geom.logits_bytes)?;
     let mask_range = mask_buf.range(0, geom.mask_bytes)?;
     let bytes = bitmask_word_bytes(&bitmask.as_words()[..geom.mask_words]);
-    mask_buf.write_at(stream, 0, &bytes)?;
+    mask_buf.write_at_enqueue(stream, 0, &bytes)?;
     ctx.logit_mask(
         stream,
         LogitMaskCall {
