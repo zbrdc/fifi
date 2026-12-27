@@ -653,303 +653,319 @@ pub(crate) fn score_native_head_rows_batched<W: crate::kernels::cuda::NativeBloc
 }
 
 #[cfg(feature = "native-cuda")]
-pub(crate) fn score_native_head_rows_batched_mode<
-    W: crate::kernels::cuda::NativeBlocks + ?Sized,
->(
-    args: BatchedNativeHead<'_, W>,
+const SCORE_HEAD_ALIGN: usize = 256;
+
+#[cfg(feature = "native-cuda")]
+fn align_score_head(n: usize) -> Option<usize> {
+    n.checked_next_multiple_of(SCORE_HEAD_ALIGN)
+}
+
+#[cfg(feature = "native-cuda")]
+#[derive(Clone, Copy)]
+struct NativeHeadPrecision {
+    use_gemm_q: bool,
+    use_gemm_dq: bool,
+}
+
+#[cfg(feature = "native-cuda")]
+#[derive(Clone, Copy)]
+struct ScoreHeadLayout {
+    m: usize,
+    vocab: usize,
+    row_bytes: usize,
+    logits_row_bytes: usize,
+    compact_span: usize,
+}
+
+#[cfg(feature = "native-cuda")]
+#[derive(Clone, Copy)]
+struct VocabTiledHeadSetup {
+    plan: VocabTiledScorePlan,
+    fixup_span: usize,
+    w_row_bytes: usize,
+}
+
+#[cfg(feature = "native-cuda")]
+fn resolve_native_head_precision<W: crate::kernels::cuda::NativeBlocks + ?Sized>(
+    ctx: &CudaContext,
+    head: &W,
     mode: ScoreHeadPrecision,
-) -> Result<Option<Vec<CompactRow>>, EngError> {
-    use crate::family::step::rows::MATVEC_ROWS;
-    use crate::kernels::cuda::prefill::gemm_dq::GemmDqTypedCall;
-    use crate::kernels::cuda::prefill::gemm_q::{
-        self, GemmQDenseNativeCall, GemmQQuantizeCall, GemmQType, gemm_q_act_bytes,
-    };
-    use crate::kernels::cuda::resident::{
-        add_rmsnorm_q8::AddNormQ8Call, quantize_q8_1::q8_1_bytes,
-    };
-    const ALIGN: usize = 256;
-    let align_up = |n: usize| n.checked_next_multiple_of(ALIGN);
-    let m = args.selected.len();
-    if m == 0 {
-        return Ok(Some(Vec::new()));
-    }
-    let vocab = args.head.n_rows();
-    check_compact_vocab(vocab, args.sampler_vocab)?;
-    let row_bytes = args
-        .d
-        .checked_mul(4)
-        .ok_or_else(|| EngError::BadRequest("score: hidden row overflows bytes".into()))?;
-    let logits_row_bytes = vocab
-        .checked_mul(4)
-        .ok_or_else(|| EngError::BadRequest("score: vocabulary overflows bytes".into()))?;
-    let Some(compact_span) = m.checked_mul(60).and_then(align_up) else {
-        return Ok(None);
-    };
-    let avail = args.scratch.bytes();
-    if compact_span >= avail {
-        return Ok(None);
-    }
-    let gemm_q_serves = args.ctx.is_ampere().unwrap_or(false)
-        && GemmQType::of_prefill(args.head.quant()).is_some_and(|ty| {
-            ty.prefill_k_valid(args.ctx, args.head.k())
+) -> NativeHeadPrecision {
+    use crate::kernels::cuda::prefill::gemm_q::{self, GemmQType};
+    let gemm_q_serves = ctx.is_ampere().unwrap_or(false)
+        && GemmQType::of_prefill(head.quant()).is_some_and(|ty| {
+            ty.prefill_k_valid(ctx, head.k())
                 && ty
-                    .weight_bytes(args.head.n_rows(), args.head.k())
+                    .weight_bytes(head.n_rows(), head.k())
                     .is_some_and(|need| {
-                        args.head
-                            .offset()
+                        head.offset()
                             .checked_add(need)
-                            .is_some_and(|end| args.head.buffer().bytes() >= end)
+                            .is_some_and(|end| head.buffer().bytes() >= end)
                     })
         });
-    let gemm_dq_serves = gemm_q::dense_serves(args.ctx, args.head);
+    let gemm_dq_serves = gemm_q::dense_serves(ctx, head);
     let (use_gemm_q, use_gemm_dq) = match mode {
         ScoreHeadPrecision::GemmQ => (gemm_q_serves, !gemm_q_serves && gemm_dq_serves),
         ScoreHeadPrecision::GemmDq => (false, gemm_dq_serves),
         ScoreHeadPrecision::Matvec => (false, false),
     };
-    let q8_cap_for = |rows: usize| -> Option<usize> {
-        let base = q8_1_bytes(args.d, rows)?;
-        if use_gemm_q {
-            let mmq = gemm_q_act_bytes(args.d, rows).ok()?;
-            Some(base.max(mmq))
-        } else {
-            Some(base)
-        }
-    };
-    let max_b = m.min(CudaContext::ROW_SCORE_BATCH_MAX);
-    let fit_batch = |extra_bytes: usize| -> usize {
-        let fits = |cand: usize| -> bool {
-            let fit = (|| -> Option<usize> {
-                let norm_span = align_up(cand.checked_mul(row_bytes)?)?;
-                let q8_span = align_up(q8_cap_for(cand)?)?;
-                let logits_span = cand.checked_mul(logits_row_bytes)?;
-                compact_span
-                    .checked_add(extra_bytes)?
-                    .checked_add(norm_span)?
-                    .checked_add(q8_span)?
-                    .checked_add(logits_span)
-            })();
-            fit.is_some_and(|need| need <= avail)
-        };
-        fit_max_tile_rows(max_b, fits)
-    };
-    let b_plain = fit_batch(0);
-    let (b, internal_fixup_span) = if use_gemm_q && args.fixup.is_none() && b_plain > MATVEC_ROWS {
-        if let Some(need) = args.ctx.gemm_q_fixup_bytes().ok().and_then(align_up) {
-            let b_with = fit_batch(need);
-            if b_with > MATVEC_ROWS && (b_with == b_plain || b_with >= 32) {
-                (b_with, need)
-            } else {
-                (b_plain, 0)
-            }
-        } else {
-            (b_plain, 0)
-        }
-    } else {
-        (b_plain, 0)
-    };
-
-    // When tight scratch traps untiled execution below Tensor Core width (`b < min(m, 32)`),
-    // tile across vocabulary columns using exact FP64 online log-sum-exp/top-5 accumulation so
-    // scratch-constrained callers (e.g. Bolt's 2.6 MiB `ple_all` at 262K vocab) still execute
-    // wide `GemmQ` / `GemmDq` batches with zero extra VRAM.
-    let fixup_for_tiled = if use_gemm_q && args.fixup.is_none() {
-        args.ctx.gemm_q_fixup_bytes().ok().and_then(align_up)
-    } else {
-        Some(0)
-    };
-    let tiled_plan = if (use_gemm_q || use_gemm_dq) && m > MATVEC_ROWS && b < m.min(32) {
-        fixup_for_tiled.and_then(|fixup_need| {
-            let w_row_bytes = args.head.quant().weight_bytes(1, args.d)?;
-            if !(args.head.offset().is_multiple_of(16) && w_row_bytes > 0) {
-                return None;
-            }
-            plan_vocab_tiled_score_batch(
-                VocabTiledScoreInputs {
-                    m,
-                    max_b,
-                    b_untiled: b,
-                    sampler_vocab: args.sampler_vocab,
-                    row_bytes,
-                    compact_span,
-                    fixup_span: fixup_need,
-                    avail,
-                },
-                q8_cap_for,
-            )
-            .map(|plan| (plan, fixup_need, w_row_bytes))
-        })
-    } else {
-        None
-    };
-
-    if let Some((plan, tiled_fixup_span, w_row_bytes)) = tiled_plan {
-        let compact_out = args.scratch.slice(0, m * 60)?;
-        let fixup_off = compact_span;
-        let fixup_range = if !use_gemm_q {
-            None
-        } else if let Some(ext) = args.fixup {
-            Some(ext)
-        } else if tiled_fixup_span > 0 {
-            Some(args.scratch.slice(fixup_off, tiled_fixup_span)?)
-        } else {
-            None
-        };
-        let accum_off = fixup_off + tiled_fixup_span;
-        let accum_span = align_up(plan.batch_rows * CudaContext::ROW_SCORE_ACCUM_BYTES)
-            .expect("checked accum span");
-        let norm_off = accum_off + accum_span;
-        let norm_span = align_up(plan.batch_rows * row_bytes).expect("checked norm span");
-        let q8_off = norm_off + norm_span;
-        let q8_span = align_up(q8_cap_for(plan.batch_rows).expect("checked q8")).expect("checked");
-        let logits_off = q8_off + q8_span;
-        let will_gemm_q = use_gemm_q && fixup_range.is_some();
-
-        for off in (0..m).step_by(plan.batch_rows) {
-            let take = plan.batch_rows.min(m - off);
-            let h_slice = args.hidden.slice(off * row_bytes, take * row_bytes)?;
-            let norm_slice = args.scratch.slice(norm_off, take * row_bytes)?;
-            let q8_bytes = q8_1_bytes(args.d, take)
-                .ok_or_else(|| EngError::BadRequest("score: q8 batch overflows bytes".into()))?;
-            let q8_slice = args.scratch.slice(q8_off, q8_bytes)?;
-            let accum_slice = args
-                .scratch
-                .slice(accum_off, take * CudaContext::ROW_SCORE_ACCUM_BYTES)?;
-            let compact_slice = compact_out.slice(off * 60, take * 60)?;
-            args.ctx.add_rmsnorm_maybe_q8(
-                args.stream,
-                AddNormQ8Call {
-                    n: args.d,
-                    eps: args.eps,
-                    h: h_slice,
-                    delta: None,
-                    weight: args.output_norm,
-                    norm_out: norm_slice,
-                    q8: q8_slice,
-                    rows: take,
-                },
-                true,
-            )?;
-            let mmq_q8 = if will_gemm_q {
-                let mmq = args
-                    .scratch
-                    .slice(q8_off, gemm_q_act_bytes(args.d, take)?)?;
-                args.ctx.gemm_q_quantize(
-                    args.stream,
-                    GemmQQuantizeCall {
-                        k: args.d,
-                        row_stride: args.d,
-                        m: take,
-                        x: norm_slice,
-                        y: mmq,
-                    },
-                )?;
-                Some(mmq)
-            } else {
-                None
-            };
-            let mut v0 = 0usize;
-            while v0 < args.sampler_vocab {
-                let v_take = plan.vocab_tile.min(args.sampler_vocab - v0);
-                let tile_logits = args.scratch.slice(logits_off, take * v_take * 4)?;
-                if let (Some(mmq), Some(fixup)) = (mmq_q8, fixup_range) {
-                    args.ctx.gemm_q_dense_native(
-                        args.stream,
-                        GemmQDenseNativeCall {
-                            weight: args.head,
-                            w_seg: Some((v0, v_take)),
-                            m: take,
-                            q8_1: mmq,
-                            dst: tile_logits,
-                            ld: v_take,
-                            col_off: 0,
-                            fixup,
-                        },
-                    )?;
-                } else {
-                    let w_off = args
-                        .head
-                        .offset()
-                        .checked_add(v0.checked_mul(w_row_bytes).ok_or_else(|| {
-                            EngError::BadRequest("score: vocab tile weight offset overflows".into())
-                        })?)
-                        .ok_or_else(|| {
-                            EngError::BadRequest("score: vocab tile weight offset overflows".into())
-                        })?;
-                    args.ctx.gemm_dq(
-                        args.stream,
-                        args.head.quant(),
-                        GemmDqTypedCall {
-                            w: args.head.buffer().range(w_off, v_take * w_row_bytes)?,
-                            x: norm_slice,
-                            y: tile_logits,
-                            k: args.d,
-                            rows: v_take,
-                            ncols: take,
-                            x_col_stride: args.d,
-                            y_col_stride: v_take,
-                            x_f32: true,
-                        },
-                    )?;
-                }
-                if let Some(cap) = args.softcap {
-                    apply_softcap_batched(args.ctx, args.stream, tile_logits, take * v_take, cap)?;
-                }
-                args.ctx.row_score_batch_tile_launch(
-                    args.stream,
-                    tile_logits,
-                    v_take,
-                    v_take,
-                    v0,
-                    args.sampler_vocab,
-                    v0 == 0,
-                    v0 + v_take == args.sampler_vocab,
-                    &args.selected[off..off + take],
-                    accum_slice,
-                    compact_slice,
-                )?;
-                v0 += v_take;
-            }
-        }
-        return Ok(Some(
-            args.ctx
-                .row_score_batch_readback_range(args.stream, compact_out, m, args.sampler_vocab)?
-                .into_iter()
-                .map(compact_row_from_score)
-                .collect(),
-        ));
+    NativeHeadPrecision {
+        use_gemm_q,
+        use_gemm_dq,
     }
+}
 
-    if b == 0 {
-        return Ok(None);
+#[cfg(feature = "native-cuda")]
+fn q8_act_cap_bytes(d: usize, rows: usize, use_gemm_q: bool) -> Option<usize> {
+    use crate::kernels::cuda::prefill::gemm_q::gemm_q_act_bytes;
+    use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
+    let base = q8_1_bytes(d, rows)?;
+    if use_gemm_q {
+        let mmq = gemm_q_act_bytes(d, rows).ok()?;
+        Some(base.max(mmq))
+    } else {
+        Some(base)
     }
-    let compact_out = args.scratch.slice(0, m * 60)?;
-    let fixup_off = compact_span;
-    let fixup_range = if !use_gemm_q {
-        None
-    } else if let Some(ext) = args.fixup {
-        Some(ext)
+}
+
+#[cfg(feature = "native-cuda")]
+fn resolve_fixup_range<'a>(
+    use_gemm_q: bool,
+    ext_fixup: Option<DeviceRange<'a>>,
+    scratch: DeviceRange<'a>,
+    fixup_off: usize,
+    internal_fixup_span: usize,
+) -> Result<Option<DeviceRange<'a>>, EngError> {
+    if !use_gemm_q {
+        Ok(None)
+    } else if let Some(ext) = ext_fixup {
+        Ok(Some(ext))
     } else if internal_fixup_span > 0 {
-        Some(args.scratch.slice(fixup_off, internal_fixup_span)?)
+        Ok(Some(scratch.slice(fixup_off, internal_fixup_span)?))
     } else {
-        None
-    };
-    let norm_off = fixup_off + internal_fixup_span;
-    let norm_span = align_up(b * row_bytes).expect("checked");
-    let q8_off = norm_off + norm_span;
-    let q8_span = align_up(q8_cap_for(b).expect("checked")).expect("checked");
-    let logits_off = q8_off + q8_span;
+        Ok(None)
+    }
+}
 
-    for off in (0..m).step_by(b) {
-        let take = b.min(m - off);
-        let h_slice = args.hidden.slice(off * row_bytes, take * row_bytes)?;
-        let norm_slice = args.scratch.slice(norm_off, take * row_bytes)?;
+#[cfg(feature = "native-cuda")]
+fn readback_compact_rows(
+    ctx: &CudaContext,
+    stream: &DeviceStream,
+    compact_out: DeviceRange<'_>,
+    m: usize,
+    sampler_vocab: usize,
+) -> Result<Vec<CompactRow>, EngError> {
+    Ok(ctx
+        .row_score_batch_readback_range(stream, compact_out, m, sampler_vocab)?
+        .into_iter()
+        .map(compact_row_from_score)
+        .collect())
+}
+
+#[cfg(feature = "native-cuda")]
+fn run_vocab_tiled_native_head_batch<W: crate::kernels::cuda::NativeBlocks + ?Sized>(
+    args: &BatchedNativeHead<'_, W>,
+    use_gemm_q: bool,
+    layout: ScoreHeadLayout,
+    tiled: VocabTiledHeadSetup,
+) -> Result<Vec<CompactRow>, EngError> {
+    use crate::kernels::cuda::prefill::gemm_dq::GemmDqTypedCall;
+    use crate::kernels::cuda::prefill::gemm_q::{
+        GemmQDenseNativeCall, GemmQQuantizeCall, gemm_q_act_bytes,
+    };
+    use crate::kernels::cuda::resident::{
+        add_rmsnorm_q8::AddNormQ8Call, quantize_q8_1::q8_1_bytes,
+    };
+    let compact_out = args.scratch.slice(0, layout.m * 60)?;
+    let fixup_off = layout.compact_span;
+    let fixup_range = resolve_fixup_range(
+        use_gemm_q,
+        args.fixup,
+        args.scratch,
+        fixup_off,
+        tiled.fixup_span,
+    )?;
+    let accum_off = fixup_off + tiled.fixup_span;
+    let accum_span = align_score_head(tiled.plan.batch_rows * CudaContext::ROW_SCORE_ACCUM_BYTES)
+        .expect("checked accum span");
+    let norm_off = accum_off + accum_span;
+    let norm_span =
+        align_score_head(tiled.plan.batch_rows * layout.row_bytes).expect("checked norm span");
+    let q8_off = norm_off + norm_span;
+    let q8_span = align_score_head(
+        q8_act_cap_bytes(args.d, tiled.plan.batch_rows, use_gemm_q).expect("checked q8"),
+    )
+    .expect("checked");
+    let logits_off = q8_off + q8_span;
+    let will_gemm_q = use_gemm_q && fixup_range.is_some();
+
+    for off in (0..layout.m).step_by(tiled.plan.batch_rows) {
+        let take = tiled.plan.batch_rows.min(layout.m - off);
+        let h_slice = args
+            .hidden
+            .slice(off * layout.row_bytes, take * layout.row_bytes)?;
+        let norm_slice = args.scratch.slice(norm_off, take * layout.row_bytes)?;
         let q8_bytes = q8_1_bytes(args.d, take)
             .ok_or_else(|| EngError::BadRequest("score: q8 batch overflows bytes".into()))?;
         let q8_slice = args.scratch.slice(q8_off, q8_bytes)?;
-        let logits_slice = args.scratch.slice(logits_off, take * logits_row_bytes)?;
+        let accum_slice = args
+            .scratch
+            .slice(accum_off, take * CudaContext::ROW_SCORE_ACCUM_BYTES)?;
+        let compact_slice = compact_out.slice(off * 60, take * 60)?;
+        args.ctx.add_rmsnorm_maybe_q8(
+            args.stream,
+            AddNormQ8Call {
+                n: args.d,
+                eps: args.eps,
+                h: h_slice,
+                delta: None,
+                weight: args.output_norm,
+                norm_out: norm_slice,
+                q8: q8_slice,
+                rows: take,
+            },
+            true,
+        )?;
+        let mmq_q8 = if will_gemm_q {
+            let mmq = args
+                .scratch
+                .slice(q8_off, gemm_q_act_bytes(args.d, take)?)?;
+            args.ctx.gemm_q_quantize(
+                args.stream,
+                GemmQQuantizeCall {
+                    k: args.d,
+                    row_stride: args.d,
+                    m: take,
+                    x: norm_slice,
+                    y: mmq,
+                },
+            )?;
+            Some(mmq)
+        } else {
+            None
+        };
+        let mut v0 = 0usize;
+        while v0 < args.sampler_vocab {
+            let v_take = tiled.plan.vocab_tile.min(args.sampler_vocab - v0);
+            let tile_logits = args.scratch.slice(logits_off, take * v_take * 4)?;
+            if let (Some(mmq), Some(fixup)) = (mmq_q8, fixup_range) {
+                args.ctx.gemm_q_dense_native(
+                    args.stream,
+                    GemmQDenseNativeCall {
+                        weight: args.head,
+                        w_seg: Some((v0, v_take)),
+                        m: take,
+                        q8_1: mmq,
+                        dst: tile_logits,
+                        ld: v_take,
+                        col_off: 0,
+                        fixup,
+                    },
+                )?;
+            } else {
+                let w_off = args
+                    .head
+                    .offset()
+                    .checked_add(v0.checked_mul(tiled.w_row_bytes).ok_or_else(|| {
+                        EngError::BadRequest("score: vocab tile weight offset overflows".into())
+                    })?)
+                    .ok_or_else(|| {
+                        EngError::BadRequest("score: vocab tile weight offset overflows".into())
+                    })?;
+                args.ctx.gemm_dq(
+                    args.stream,
+                    args.head.quant(),
+                    GemmDqTypedCall {
+                        w: args
+                            .head
+                            .buffer()
+                            .range(w_off, v_take * tiled.w_row_bytes)?,
+                        x: norm_slice,
+                        y: tile_logits,
+                        k: args.d,
+                        rows: v_take,
+                        ncols: take,
+                        x_col_stride: args.d,
+                        y_col_stride: v_take,
+                        x_f32: true,
+                    },
+                )?;
+            }
+            if let Some(cap) = args.softcap {
+                apply_softcap_batched(args.ctx, args.stream, tile_logits, take * v_take, cap)?;
+            }
+            args.ctx.row_score_batch_tile_launch(
+                args.stream,
+                tile_logits,
+                v_take,
+                v_take,
+                v0,
+                args.sampler_vocab,
+                v0 == 0,
+                v0 + v_take == args.sampler_vocab,
+                &args.selected[off..off + take],
+                accum_slice,
+                compact_slice,
+            )?;
+            v0 += v_take;
+        }
+    }
+    readback_compact_rows(
+        args.ctx,
+        args.stream,
+        compact_out,
+        layout.m,
+        args.sampler_vocab,
+    )
+}
+
+#[cfg(feature = "native-cuda")]
+fn run_untiled_native_head_batch<W: crate::kernels::cuda::NativeBlocks + ?Sized>(
+    args: &BatchedNativeHead<'_, W>,
+    precision: NativeHeadPrecision,
+    layout: ScoreHeadLayout,
+    b: usize,
+    internal_fixup_span: usize,
+) -> Result<Vec<CompactRow>, EngError> {
+    use crate::family::step::rows::MATVEC_ROWS;
+    use crate::kernels::cuda::prefill::gemm_dq::GemmDqTypedCall;
+    use crate::kernels::cuda::prefill::gemm_q::{
+        GemmQDenseNativeCall, GemmQQuantizeCall, gemm_q_act_bytes,
+    };
+    use crate::kernels::cuda::resident::{
+        add_rmsnorm_q8::AddNormQ8Call, quantize_q8_1::q8_1_bytes,
+    };
+    let compact_out = args.scratch.slice(0, layout.m * 60)?;
+    let fixup_off = layout.compact_span;
+    let fixup_range = resolve_fixup_range(
+        precision.use_gemm_q,
+        args.fixup,
+        args.scratch,
+        fixup_off,
+        internal_fixup_span,
+    )?;
+    let norm_off = fixup_off + internal_fixup_span;
+    let norm_span = align_score_head(b * layout.row_bytes).expect("checked");
+    let q8_off = norm_off + norm_span;
+    let q8_span =
+        align_score_head(q8_act_cap_bytes(args.d, b, precision.use_gemm_q).expect("checked"))
+            .expect("checked");
+    let logits_off = q8_off + q8_span;
+
+    for off in (0..layout.m).step_by(b) {
+        let take = b.min(layout.m - off);
+        let h_slice = args
+            .hidden
+            .slice(off * layout.row_bytes, take * layout.row_bytes)?;
+        let norm_slice = args.scratch.slice(norm_off, take * layout.row_bytes)?;
+        let q8_bytes = q8_1_bytes(args.d, take)
+            .ok_or_else(|| EngError::BadRequest("score: q8 batch overflows bytes".into()))?;
+        let q8_slice = args.scratch.slice(q8_off, q8_bytes)?;
+        let logits_slice = args
+            .scratch
+            .slice(logits_off, take * layout.logits_row_bytes)?;
         let will_gemm_q = take > MATVEC_ROWS && fixup_range.is_some();
-        let will_gemm_dq = !will_gemm_q && take > MATVEC_ROWS && use_gemm_dq;
+        let will_gemm_dq = !will_gemm_q && take > MATVEC_ROWS && precision.use_gemm_dq;
         args.ctx.add_rmsnorm_maybe_q8(
             args.stream,
             AddNormQ8Call {
@@ -986,7 +1002,7 @@ pub(crate) fn score_native_head_rows_batched_mode<
                     m: take,
                     q8_1: mmq_q8,
                     dst: logits_slice,
-                    ld: vocab,
+                    ld: layout.vocab,
                     col_off: 0,
                     fixup,
                 },
@@ -1002,14 +1018,14 @@ pub(crate) fn score_native_head_rows_batched_mode<
                     w: args
                         .head
                         .buffer()
-                        .range(args.head.offset(), vocab * w_row_bytes)?,
+                        .range(args.head.offset(), layout.vocab * w_row_bytes)?,
                     x: norm_slice,
                     y: logits_slice,
                     k: args.d,
-                    rows: vocab,
+                    rows: layout.vocab,
                     ncols: take,
                     x_col_stride: args.d,
-                    y_col_stride: vocab,
+                    y_col_stride: layout.vocab,
                     x_f32: true,
                 },
             )?;
@@ -1018,24 +1034,168 @@ pub(crate) fn score_native_head_rows_batched_mode<
                 .matvec_invariant(args.ctx, args.stream, q8_slice, logits_slice, take)?;
         }
         if let Some(cap) = args.softcap {
-            apply_softcap_batched(args.ctx, args.stream, logits_slice, take * vocab, cap)?;
+            apply_softcap_batched(
+                args.ctx,
+                args.stream,
+                logits_slice,
+                take * layout.vocab,
+                cap,
+            )?;
         }
         args.ctx.row_score_batch_launch(
             args.stream,
             logits_slice,
-            vocab,
+            layout.vocab,
             args.sampler_vocab,
             &args.selected[off..off + take],
             compact_out.slice(off * 60, take * 60)?,
         )?;
     }
-    Ok(Some(
+    readback_compact_rows(
+        args.ctx,
+        args.stream,
+        compact_out,
+        layout.m,
+        args.sampler_vocab,
+    )
+}
+
+#[cfg(feature = "native-cuda")]
+pub(crate) fn score_native_head_rows_batched_mode<
+    W: crate::kernels::cuda::NativeBlocks + ?Sized,
+>(
+    args: BatchedNativeHead<'_, W>,
+    mode: ScoreHeadPrecision,
+) -> Result<Option<Vec<CompactRow>>, EngError> {
+    use crate::family::step::rows::MATVEC_ROWS;
+    let m = args.selected.len();
+    if m == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    let vocab = args.head.n_rows();
+    check_compact_vocab(vocab, args.sampler_vocab)?;
+    let row_bytes = args
+        .d
+        .checked_mul(4)
+        .ok_or_else(|| EngError::BadRequest("score: hidden row overflows bytes".into()))?;
+    let logits_row_bytes = vocab
+        .checked_mul(4)
+        .ok_or_else(|| EngError::BadRequest("score: vocabulary overflows bytes".into()))?;
+    let Some(compact_span) = m.checked_mul(60).and_then(align_score_head) else {
+        return Ok(None);
+    };
+    let avail = args.scratch.bytes();
+    if compact_span >= avail {
+        return Ok(None);
+    }
+    let precision = resolve_native_head_precision(args.ctx, args.head, mode);
+    let q8_cap_for = |rows: usize| q8_act_cap_bytes(args.d, rows, precision.use_gemm_q);
+    let max_b = m.min(CudaContext::ROW_SCORE_BATCH_MAX);
+    let fit_batch = |extra_bytes: usize| -> usize {
+        let fits = |cand: usize| -> bool {
+            let fit = (|| -> Option<usize> {
+                let norm_span = align_score_head(cand.checked_mul(row_bytes)?)?;
+                let q8_span = align_score_head(q8_cap_for(cand)?)?;
+                let logits_span = cand.checked_mul(logits_row_bytes)?;
+                compact_span
+                    .checked_add(extra_bytes)?
+                    .checked_add(norm_span)?
+                    .checked_add(q8_span)?
+                    .checked_add(logits_span)
+            })();
+            fit.is_some_and(|need| need <= avail)
+        };
+        fit_max_tile_rows(max_b, fits)
+    };
+    let b_plain = fit_batch(0);
+    let (b, internal_fixup_span) =
+        if precision.use_gemm_q && args.fixup.is_none() && b_plain > MATVEC_ROWS {
+            if let Some(need) = args
+                .ctx
+                .gemm_q_fixup_bytes()
+                .ok()
+                .and_then(align_score_head)
+            {
+                let b_with = fit_batch(need);
+                if b_with > MATVEC_ROWS && (b_with == b_plain || b_with >= 32) {
+                    (b_with, need)
+                } else {
+                    (b_plain, 0)
+                }
+            } else {
+                (b_plain, 0)
+            }
+        } else {
+            (b_plain, 0)
+        };
+
+    // When tight scratch traps untiled execution below Tensor Core width (`b < min(m, 32)`),
+    // tile across vocabulary columns using exact FP64 online log-sum-exp/top-5 accumulation so
+    // scratch-constrained callers (e.g. Bolt's 2.6 MiB `ple_all` at 262K vocab) still execute
+    // wide `GemmQ` / `GemmDq` batches with zero extra VRAM.
+    let fixup_for_tiled = if precision.use_gemm_q && args.fixup.is_none() {
         args.ctx
-            .row_score_batch_readback_range(args.stream, compact_out, m, args.sampler_vocab)?
-            .into_iter()
-            .map(compact_row_from_score)
-            .collect(),
-    ))
+            .gemm_q_fixup_bytes()
+            .ok()
+            .and_then(align_score_head)
+    } else {
+        Some(0)
+    };
+    let tiled_plan =
+        if (precision.use_gemm_q || precision.use_gemm_dq) && m > MATVEC_ROWS && b < m.min(32) {
+            fixup_for_tiled.and_then(|fixup_need| {
+                let w_row_bytes = args.head.quant().weight_bytes(1, args.d)?;
+                if !(args.head.offset().is_multiple_of(16) && w_row_bytes > 0) {
+                    return None;
+                }
+                plan_vocab_tiled_score_batch(
+                    VocabTiledScoreInputs {
+                        m,
+                        max_b,
+                        b_untiled: b,
+                        sampler_vocab: args.sampler_vocab,
+                        row_bytes,
+                        compact_span,
+                        fixup_span: fixup_need,
+                        avail,
+                    },
+                    q8_cap_for,
+                )
+                .map(|plan| VocabTiledHeadSetup {
+                    plan,
+                    fixup_span: fixup_need,
+                    w_row_bytes,
+                })
+            })
+        } else {
+            None
+        };
+
+    let layout = ScoreHeadLayout {
+        m,
+        vocab,
+        row_bytes,
+        logits_row_bytes,
+        compact_span,
+    };
+    if let Some(tiled) = tiled_plan {
+        return Ok(Some(run_vocab_tiled_native_head_batch(
+            &args,
+            precision.use_gemm_q,
+            layout,
+            tiled,
+        )?));
+    }
+    if b == 0 {
+        return Ok(None);
+    }
+    Ok(Some(run_untiled_native_head_batch(
+        &args,
+        precision,
+        layout,
+        b,
+        internal_fixup_span,
+    )?))
 }
 
 /// Pre-admitted transient scratch for scoring `m` contiguous hidden rows through a resident
