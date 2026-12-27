@@ -13,14 +13,16 @@ use crate::family::step::cow_kv::{
     COW_KV_BLOCK_TOKENS, CowBlockAccounting, common_shared_prefix_blocks_from_tables,
     plan_cow_pool_blocks_with_reserved,
 };
-use crate::property::report::{DEFAULT_BOUNDED_CASES, PropertyRun};
+use crate::property::report::{PropertyRun, bounded_cases, seed_for};
 
 #[test]
 fn cow_shared_prefix_is_invariant_to_suffix_writes_and_zero_blocks_stop_prefix() {
-    let seed = 0x434f_5750_5245_4658u64;
+    let name = "cow_shared_prefix_isolation";
+    let seed = seed_for(name);
+    let cases = bounded_cases();
     let started = Instant::now();
     let mut runner = TestRunner::new(Config {
-        cases: DEFAULT_BOUNDED_CASES,
+        cases,
         failure_persistence: None,
         rng_seed: RngSeed::Fixed(seed),
         ..Config::default()
@@ -29,31 +31,69 @@ fn cow_shared_prefix_is_invariant_to_suffix_writes_and_zero_blocks_stop_prefix()
         proptest::collection::vec(1u32..64, 0..=8),
         proptest::collection::vec(0u32..64, 0..=6),
         proptest::collection::vec(0u32..64, 0..=6),
+        proptest::collection::vec(0u32..64, 0..=6),
         0usize..=10,
         0usize..=10,
+        0usize..=10,
+        0usize..COW_KV_BLOCK_TOKENS,
+        0usize..COW_KV_BLOCK_TOKENS,
+        0usize..COW_KV_BLOCK_TOKENS,
     );
     let checks = Cell::new(0u64);
     runner
         .run(
             &strat,
-            |(shared, mut suffix_a, mut suffix_b, extra_a, extra_b)| {
+            |(
+                shared,
+                mut suffix_a,
+                mut suffix_b,
+                mut suffix_c,
+                extra_a,
+                extra_b,
+                extra_c,
+                rem_a,
+                rem_b,
+                rem_c,
+            )| {
                 let shared_len = shared.len();
                 let mut bt_a = shared.clone();
                 bt_a.append(&mut suffix_a);
                 let mut bt_b = shared.clone();
                 bt_b.append(&mut suffix_b);
-                let pos_a = (shared_len + extra_a).saturating_mul(COW_KV_BLOCK_TOKENS);
-                let pos_b = (shared_len + extra_b).saturating_mul(COW_KV_BLOCK_TOKENS);
+                let mut bt_c = shared.clone();
+                bt_c.append(&mut suffix_c);
+                let pos_a = (shared_len + extra_a)
+                    .saturating_mul(COW_KV_BLOCK_TOKENS)
+                    .saturating_add(rem_a);
+                let pos_b = (shared_len + extra_b)
+                    .saturating_mul(COW_KV_BLOCK_TOKENS)
+                    .saturating_add(rem_b);
+                let pos_c = (shared_len + extra_c)
+                    .saturating_mul(COW_KV_BLOCK_TOKENS)
+                    .saturating_add(rem_c);
 
-                let before =
+                // Arities < 2 always return 0 shared prefix blocks.
+                prop_assert_eq!(common_shared_prefix_blocks_from_tables(&[]), 0);
+                prop_assert_eq!(
+                    common_shared_prefix_blocks_from_tables(&[(&bt_a, pos_a)]),
+                    0
+                );
+
+                let before_2 =
                     common_shared_prefix_blocks_from_tables(&[(&bt_a, pos_a), (&bt_b, pos_b)]);
-                let min_full = (pos_a / COW_KV_BLOCK_TOKENS)
+                let before_3 = common_shared_prefix_blocks_from_tables(&[
+                    (&bt_a, pos_a),
+                    (&bt_b, pos_b),
+                    (&bt_c, pos_c),
+                ]);
+                let min_full_2 = (pos_a / COW_KV_BLOCK_TOKENS)
                     .min(bt_a.len())
                     .min((pos_b / COW_KV_BLOCK_TOKENS).min(bt_b.len()));
-                prop_assert!(before <= min_full);
-                prop_assert!(before >= shared_len.min(min_full));
+                prop_assert!(before_2 <= min_full_2);
+                prop_assert!(before_2 >= shared_len.min(min_full_2));
+                prop_assert!(before_3 <= before_2);
 
-                // Mutating suffix block `shared_len` on sequence A must leave the shared prefix unchanged.
+                // Mutating suffix block `shared_len` on sequence A leaves the shared prefix unchanged.
                 if bt_a.len() > shared_len {
                     let mut mutated_a = bt_a.clone();
                     mutated_a[shared_len] = mutated_a[shared_len].wrapping_add(1).max(1);
@@ -61,7 +101,7 @@ fn cow_shared_prefix_is_invariant_to_suffix_writes_and_zero_blocks_stop_prefix()
                         (&mutated_a, pos_a),
                         (&bt_b, pos_b),
                     ]);
-                    prop_assert_eq!(after.min(shared_len), before.min(shared_len));
+                    prop_assert_eq!(after.min(shared_len), before_2.min(shared_len));
                 }
                 // A NULL block (0) at index 0 always stops shared-prefix detection.
                 if !bt_a.is_empty() {
@@ -75,15 +115,26 @@ fn cow_shared_prefix_is_invariant_to_suffix_writes_and_zero_blocks_stop_prefix()
                         0
                     );
                 }
+                // An interior NULL block stops shared-prefix detection at or before that index.
+                if shared_len >= 2 {
+                    let mid = shared_len / 2;
+                    let mut interior_zero = bt_a.clone();
+                    interior_zero[mid] = 0;
+                    let got = common_shared_prefix_blocks_from_tables(&[
+                        (&interior_zero, pos_a),
+                        (&bt_b, pos_b),
+                    ]);
+                    prop_assert_eq!(got, mid.min(min_full_2));
+                }
                 checks.set(checks.get() + 1);
                 Ok(())
             },
         )
         .expect("cow shared-prefix property failed");
     PropertyRun::new(
-        "cow_shared_prefix_isolation",
+        name,
         seed,
-        DEFAULT_BOUNDED_CASES,
+        cases,
         started.elapsed(),
         vec![("checks", checks.get())],
     )
@@ -92,10 +143,12 @@ fn cow_shared_prefix_is_invariant_to_suffix_writes_and_zero_blocks_stop_prefix()
 
 #[test]
 fn cow_pool_sizing_and_admission_never_exceed_budget_or_logical_ceiling() {
-    let seed = 0x434f_5742_5544_4754u64;
+    let name = "cow_pool_budget_and_admission";
+    let seed = seed_for(name);
+    let cases = bounded_cases();
     let started = Instant::now();
     let mut runner = TestRunner::new(Config {
-        cases: DEFAULT_BOUNDED_CASES,
+        cases,
         failure_persistence: None,
         rng_seed: RngSeed::Fixed(seed),
         ..Config::default()
@@ -106,7 +159,7 @@ fn cow_pool_sizing_and_admission_never_exceed_budget_or_logical_ceiling() {
         0u64..(512 * 1024 * 1024),
         0usize..=16,
         0usize..=32_768,
-        1usize..=(64 * 1024 * 1024),
+        0usize..=(64 * 1024 * 1024),
         0usize..=32,
         0usize..=64,
         0usize..=64,
@@ -137,23 +190,30 @@ fn cow_pool_sizing_and_admission_never_exceed_budget_or_logical_ceiling() {
                     bytes_per_block,
                     reserved_blocks,
                 );
-                if total > 0 {
-                    let s = sessions.max(1);
+                let s = sessions.max(1);
+                let avail = free_bytes.saturating_sub(
+                    keep_free.saturating_add(delta_per_session.saturating_mul(s as u64)),
+                );
+                let min_blocks = 2usize.saturating_add(reserved_blocks);
+                if total == 0 {
+                    let cannot_afford = bytes_per_block == 0
+                        || (avail / bytes_per_block as u64) < min_blocks as u64;
+                    prop_assert!(ceiling_cells == 0 || cannot_afford);
+                } else {
+                    prop_assert!(ceiling_cells > 0);
+                    prop_assert!(bytes_per_block > 0);
                     let max_blocks = ceiling_cells.div_ceil(COW_KV_BLOCK_TOKENS).max(1);
                     let logical_cap = s
                         .saturating_mul(max_blocks)
                         .saturating_add(1)
                         .saturating_add(reserved_blocks);
                     prop_assert!(total <= logical_cap);
-                    prop_assert!(total >= 2usize.saturating_add(reserved_blocks));
-                    let avail = free_bytes.saturating_sub(
-                        keep_free.saturating_add(delta_per_session.saturating_mul(s as u64)),
-                    );
+                    prop_assert!(total >= min_blocks);
                     prop_assert!((total as u128) * (bytes_per_block as u128) <= avail as u128);
                 }
 
                 let usable = total.saturating_sub(1);
-                let acct = CowBlockAccounting {
+                let base_acct = CowBlockAccounting {
                     total_blocks: total,
                     usable_blocks: usable,
                     logical_committed_blocks: in_use.saturating_add(extra),
@@ -162,23 +222,47 @@ fn cow_pool_sizing_and_admission_never_exceed_budget_or_logical_ceiling() {
                     cow_transient_peak_blocks: transient,
                     bytes_per_block,
                 };
-                prop_assert_eq!(
-                    acct.can_admit_cow_mutation(extra),
-                    in_use.saturating_add(extra).saturating_add(transient) <= usable
-                );
-                prop_assert_eq!(
-                    acct.physical_vram_saved_bytes(),
-                    (acct.deduplicated_blocks() as u64).saturating_mul(bytes_per_block as u64)
-                );
+                // Monotonicity: larger mutation requests never become admissible once rejected.
+                let admit_now = base_acct.can_admit_cow_mutation(extra);
+                let admit_more = base_acct.can_admit_cow_mutation(extra.saturating_add(1));
+                prop_assert!(!(admit_more && !admit_now));
+                // Exact boundary: fitting precisely `usable_blocks` succeeds; one more fails.
+                if usable >= transient {
+                    let room = usable - transient;
+                    let boundary_acct = CowBlockAccounting {
+                        physical_in_use_blocks: room,
+                        ..base_acct
+                    };
+                    prop_assert!(boundary_acct.can_admit_cow_mutation(0));
+                    prop_assert!(!boundary_acct.can_admit_cow_mutation(1));
+                }
+                // Sharing invariant: extra logical copies over physical blocks increase savings by exact bytes_per_block.
+                let no_share = CowBlockAccounting {
+                    logical_committed_blocks: in_use,
+                    ..base_acct
+                };
+                prop_assert_eq!(no_share.deduplicated_blocks(), 0);
+                prop_assert_eq!(no_share.physical_vram_saved_bytes(), 0);
+                let one_shared = CowBlockAccounting {
+                    logical_committed_blocks: in_use.saturating_add(1),
+                    ..base_acct
+                };
+                if in_use < usize::MAX {
+                    prop_assert_eq!(one_shared.deduplicated_blocks(), 1);
+                    prop_assert_eq!(
+                        one_shared.physical_vram_saved_bytes(),
+                        bytes_per_block as u64
+                    );
+                }
                 checks.set(checks.get() + 1);
                 Ok(())
             },
         )
         .expect("cow pool sizing and admission property failed");
     PropertyRun::new(
-        "cow_pool_budget_and_admission",
+        name,
         seed,
-        DEFAULT_BOUNDED_CASES,
+        cases,
         started.elapsed(),
         vec![("checks", checks.get())],
     )

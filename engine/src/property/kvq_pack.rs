@@ -8,12 +8,25 @@ use proptest::prelude::*;
 use proptest::test_runner::{Config, RngSeed, TestRunner};
 
 use crate::family::kvq_codec::{Table, pack_rows, pack_words, unpack_rows};
-use crate::property::report::{DEFAULT_BOUNDED_CASES, PropertyRun};
+use crate::property::report::{PropertyRun, bounded_cases, seed_for};
+
+fn gain_strategy() -> impl Strategy<Value = f32> {
+    prop_oneof![
+        8 => -32.0f32..32.0f32,
+        1 => Just(0.0f32),
+        1 => Just(-0.0f32),
+        1 => Just(f16::from_bits(1).to_f32()),
+        1 => Just(f16::from_bits(0x8001).to_f32()),
+        1 => Just(f16::MIN_POSITIVE.to_f32()),
+        1 => Just(f16::MAX.to_f32()),
+        1 => Just(-f16::MAX.to_f32()),
+    ]
+}
 
 fn table_and_payload_strategy() -> impl Strategy<Value = (Table, Vec<i8>, Vec<f32>)> {
     (1usize..=32, any::<bool>(), 1usize..=6).prop_flat_map(|(n, is_v, n_tok)| {
         let bits = proptest::collection::vec(0u8..=8, n);
-        let gains = proptest::collection::vec(-32.0f32..32.0f32, n_tok);
+        let gains = proptest::collection::vec(gain_strategy(), n_tok);
         let raw_codes = proptest::collection::vec(any::<u8>(), n * n_tok);
         (Just((n, is_v, n_tok)), bits, gains, raw_codes).prop_map(
             |((n, is_v, n_tok), bits, gains, raw_codes)| {
@@ -41,10 +54,12 @@ fn table_and_payload_strategy() -> impl Strategy<Value = (Table, Vec<i8>, Vec<f3
 
 #[test]
 fn kvq_pack_unpack_round_trips_exact_codes_and_f16_gains() {
-    let seed = 0x4b56_5150_4143_4b31u64;
+    let name = "kvq_pack_unpack_round_trip";
+    let seed = seed_for(name);
+    let cases = bounded_cases();
     let started = Instant::now();
     let mut runner = TestRunner::new(Config {
-        cases: DEFAULT_BOUNDED_CASES,
+        cases,
         failure_persistence: None,
         rng_seed: RngSeed::Fixed(seed),
         ..Config::default()
@@ -82,9 +97,9 @@ fn kvq_pack_unpack_round_trips_exact_codes_and_f16_gains() {
         })
         .expect("kvq_codec pack/unpack round-trip property failed");
     PropertyRun::new(
-        "kvq_pack_unpack_round_trip",
+        name,
         seed,
-        DEFAULT_BOUNDED_CASES,
+        cases,
         started.elapsed(),
         vec![("rows", rows_checked.get())],
     )
