@@ -670,11 +670,8 @@ pub(crate) fn start_pure_attn_card(
                     crate::family::step::keep::admit,
                     crate::family::executor::KEPT_LIMITS,
                 );
-                format!(
-                    ", prefix_store={}/{}",
-                    crate::family::executor::KEPT_LIMITS.roots,
-                    crate::family::executor::KEPT_LIMITS.entries
-                )
+                let k = crate::family::executor::KEPT_LIMITS;
+                format!(", prefix_store={}/{}", k.roots, k.entries)
             } else {
                 String::new()
             };
