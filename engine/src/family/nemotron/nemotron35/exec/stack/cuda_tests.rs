@@ -1439,3 +1439,56 @@ fn cuda_mamba_device_chain_matches_cpu_across_prefill_decode_and_parts() {
         assert!(max_diff(&values(gs), &values(cs)) < 1e-4);
     }
 }
+
+#[test]
+fn cuda_executor_device_chain_accounts_mamba_mirror_in_live_ledger() {
+    use crate::family::{
+        executor::ExecutorOps,
+        mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory, ResourceLedger},
+        nemotron::nemotron35::executor::NemotronExecutor,
+    };
+    let _gpu = super::gpu_test_lock();
+    if !cuda_device_present() {
+        return;
+    }
+    let stack = cuda_stack();
+    let (mut executor, mut session_a) =
+        NemotronExecutor::new_with_max_seqs(stack, vec![2], 2).expect("executor init");
+    let ledger: std::sync::Arc<ResourceLedger> = executor
+        .resource_ledger_arc()
+        .expect("CUDA executor exposes resource ledger");
+    let rec_bytes = || {
+        ledger
+            .snapshot()
+            .category(
+                PhysicalMemoryDomain::DiscreteDevice,
+                ResourceCategory::RecurrentState,
+            )
+            .backed_bytes
+    };
+    assert_eq!(rec_bytes(), 0);
+
+    // Primary session reserves mirror VRAM from the live device-sized ledger.
+    session_a.stack_mut().set_mamba_device_chain(true);
+    session_a.stack_mut().step(0).expect("session A step");
+    let mirror_bytes = session_a
+        .stack()
+        .device_mamba
+        .borrow()
+        .as_ref()
+        .expect("mirror allocated")
+        .total_vram_bytes();
+    assert!(mirror_bytes > 0);
+    assert_eq!(rec_bytes(), mirror_bytes);
+
+    // Forked session shares the ledger and owner ID without double-counting or leaking.
+    let mut session_b = executor.new_session().expect("session B fork");
+    session_b.stack_mut().set_mamba_device_chain(true);
+    session_b.stack_mut().step(1).expect("session B step");
+    assert_eq!(rec_bytes(), mirror_bytes * 2);
+
+    drop(session_b);
+    assert_eq!(rec_bytes(), mirror_bytes);
+    drop(session_a);
+    assert_eq!(rec_bytes(), 0);
+}

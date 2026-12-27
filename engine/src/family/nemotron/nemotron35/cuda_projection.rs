@@ -406,7 +406,10 @@ impl CudaProjector {
         dims: &[MambaDims],
         rings: &[&[u8]],
         records: &[&[u8]],
-        ledger: Option<&std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
+        ledger: Option<(
+            &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+            crate::family::mem::resource_ledger::ResourceOwnerId,
+        )>,
     ) -> Result<(), EngError> {
         if self.mamba_runner.is_none() {
             self.mamba_runner = Some(F32MambaDeviceStep::new(&self.context)?);
@@ -427,8 +430,8 @@ impl CudaProjector {
             )?);
         }
         let m = mirror.as_mut().expect("mamba mirror allocated");
-        if let Some(ledger) = ledger {
-            m.bind_resource_ledger(ledger);
+        if let Some((ledger, owner)) = ledger {
+            m.bind_resource_ledger(ledger, owner);
         }
         if !m.is_valid() {
             runner.upload_mirror(m, rings, records)?;
@@ -812,6 +815,15 @@ impl CudaProjector {
     pub(crate) fn free_device_bytes(&self) -> Result<u64, EngError> {
         let info = self.context.memory_info()?;
         u64::try_from(info.free).map_err(|_| invalid("free device memory exceeds u64"))
+    }
+
+    /// Total and free device memory in bytes as the driver reports it.
+    pub(crate) fn device_memory_info(&self) -> Result<(u64, u64), EngError> {
+        let info = self.context.memory_info()?;
+        let total = u64::try_from(info.total).map_err(|_| invalid("device memory exceeds u64"))?;
+        let free =
+            u64::try_from(info.free).map_err(|_| invalid("free device memory exceeds u64"))?;
+        Ok((total, free))
     }
 
     pub(crate) fn stage_bytes(&self) -> u64 {

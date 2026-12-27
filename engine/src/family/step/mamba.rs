@@ -572,11 +572,12 @@ impl F32MambaMirror {
         ctx: &crate::kernels::cuda::CudaContext,
         runner: &F32MambaDeviceStep,
         dims: &[MambaDims],
-        ledger: Option<&std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>>,
+        ledger: Option<(
+            &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+            crate::family::mem::resource_ledger::ResourceOwnerId,
+        )>,
     ) -> Result<Self, EngError> {
-        use crate::family::mem::resource_ledger::{
-            PhysicalMemoryDomain, ResourceCategory, ResourceOwnerKind,
-        };
+        use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
         let mut total_bytes = 0u64;
         for &d in dims {
             let layer_bytes = d.mirror_bytes()?;
@@ -585,19 +586,21 @@ impl F32MambaMirror {
             })?;
         }
         let reservation = match (total_bytes > 0, ledger) {
-            (true, Some(ledger)) => {
-                let domain = ledger.slot_domain(PhysicalMemoryDomain::DiscreteDevice);
-                let owner = ledger.register_owner(ResourceOwnerKind::Engine, "f32_mamba_mirror");
-                Some(
-                    ledger
-                        .try_reserve(owner, domain, ResourceCategory::RecurrentState, total_bytes)
-                        .map_err(|e| {
-                            EngError::BadRequest(format!(
-                                "step mamba: mirror VRAM ledger reserve failed ({total_bytes} B): {e}"
-                            ))
-                        })?,
-                )
-            }
+            (true, Some((ledger, owner))) => Some(
+                // Pass DiscreteDevice directly so unified ledgers enforce accelerator_budget_bytes.
+                ledger
+                    .try_reserve(
+                        owner,
+                        PhysicalMemoryDomain::DiscreteDevice,
+                        ResourceCategory::RecurrentState,
+                        total_bytes,
+                    )
+                    .map_err(|e| {
+                        EngError::BadRequest(format!(
+                            "step mamba: mirror VRAM ledger reserve failed ({total_bytes} B): {e}"
+                        ))
+                    })?,
+            ),
             _ => None,
         };
         let mut active = Vec::with_capacity(dims.len());
@@ -627,18 +630,16 @@ impl F32MambaMirror {
     pub(crate) fn bind_resource_ledger(
         &mut self,
         ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+        owner: crate::family::mem::resource_ledger::ResourceOwnerId,
     ) {
-        use crate::family::mem::resource_ledger::{
-            PhysicalMemoryDomain, ResourceCategory, ResourceOwnerKind,
-        };
+        use crate::family::mem::resource_ledger::{PhysicalMemoryDomain, ResourceCategory};
         if self.ledger_hold.is_some() || self.total_bytes == 0 {
             return;
         }
-        let domain = ledger.slot_domain(PhysicalMemoryDomain::DiscreteDevice);
-        let owner = ledger.register_owner(ResourceOwnerKind::Engine, "f32_mamba_mirror");
+        // Pass DiscreteDevice directly so unified ledgers track unified_accel_committed_bytes.
         self.ledger_hold = Some(ledger.adopt_preallocated(
             owner,
-            domain,
+            PhysicalMemoryDomain::DiscreteDevice,
             ResourceCategory::RecurrentState,
             self.total_bytes,
         ));
@@ -1544,6 +1545,34 @@ mod tests {
                 state_size: (usize::MAX / 32) + 1,
                 ..base
             },
+            // grouped = n_groups * state_size overflow
+            MambaDims {
+                num_heads: 2,
+                n_groups: 2,
+                state_size: (usize::MAX / 2) + 1,
+                ..base
+            },
+            // conv_dim = inner + two_grouped overflow
+            MambaDims {
+                head_dim: 2,
+                state_size: usize::MAX / 2,
+                ..base
+            },
+            // proj_dim = inner + conv_dim + num_heads overflow
+            MambaDims {
+                state_size: usize::MAX / 2,
+                ..base
+            },
+            // layer_bytes = conv_bytes + ssm_bytes overflow
+            MambaDims {
+                state_size: (usize::MAX / 8) - 1,
+                ..base
+            },
+            // mirror_bytes = layer_bytes * 2 overflow
+            MambaDims {
+                state_size: (usize::MAX / 12) - 1,
+                ..base
+            },
         ];
         for dims in cases {
             assert!(
@@ -2371,7 +2400,7 @@ mod tests {
     #[test]
     fn f32_mamba_mirror_ledger_reserves_refuses_adopts_and_releases() {
         use crate::family::mem::resource_ledger::{
-            PhysicalMemoryDomain, ResourceCategory, ResourceLedger,
+            PhysicalMemoryDomain, ResourceCategory, ResourceLedger, ResourceOwnerKind,
         };
         if !crate::kernels::cuda::device_present(
             "f32_mamba_mirror_ledger_reserves_refuses_adopts_and_releases",
@@ -2408,9 +2437,11 @@ mod tests {
 
         // Pre-allocation reservation commits exact VRAM and releases on Drop.
         let ledger = std::sync::Arc::new(ResourceLedger::discrete(total * 2, 0));
+        let owner = ledger.register_owner(ResourceOwnerKind::Engine, "f32_mamba_mirror_test");
         {
-            let mirror = F32MambaMirror::new_with_ledger(&ctx, &runner, &dims, Some(&ledger))
-                .expect("mirror admitted within VRAM budget");
+            let mirror =
+                F32MambaMirror::new_with_ledger(&ctx, &runner, &dims, Some((&ledger, owner)))
+                    .expect("mirror admitted within VRAM budget");
             assert_eq!(mirror.total_vram_bytes(), total);
             assert_eq!(rec_bytes(&ledger), total);
             assert_eq!(dom_reserved(&ledger), 0);
@@ -2420,8 +2451,9 @@ mod tests {
 
         // Tight capacity refuses allocation cleanly with zero leaked credits.
         let tight = std::sync::Arc::new(ResourceLedger::discrete(total - 1, 0));
+        let tight_owner = tight.register_owner(ResourceOwnerKind::Engine, "f32_mamba_mirror_test");
         assert!(matches!(
-            F32MambaMirror::new_with_ledger(&ctx, &runner, &dims, Some(&tight)),
+            F32MambaMirror::new_with_ledger(&ctx, &runner, &dims, Some((&tight, tight_owner))),
             Err(EngError::BadRequest(_))
         ));
         assert_eq!(rec_bytes(&tight), 0);
@@ -2429,14 +2461,40 @@ mod tests {
 
         // Late binding adopts preallocated VRAM idempotently and releases on Drop.
         let late = std::sync::Arc::new(ResourceLedger::discrete(total * 2, 0));
+        let late_owner = late.register_owner(ResourceOwnerKind::Engine, "f32_mamba_mirror_test");
         {
             let mut mirror = F32MambaMirror::new(&ctx, &runner, &dims).expect("unbound mirror");
             assert_eq!(rec_bytes(&late), 0);
-            mirror.bind_resource_ledger(&late);
-            mirror.bind_resource_ledger(&late);
+            mirror.bind_resource_ledger(&late, late_owner);
+            mirror.bind_resource_ledger(&late, late_owner);
             assert_eq!(rec_bytes(&late), total);
         }
         assert_eq!(rec_bytes(&late), 0);
+
+        // Unified topology enforces accelerator_budget_bytes and tracks unified_accel_committed_bytes.
+        let uma_ok = std::sync::Arc::new(ResourceLedger::unified(total * 4, Some(total)));
+        let uma_owner = uma_ok.register_owner(ResourceOwnerKind::Engine, "f32_mamba_mirror_uma");
+        {
+            let _mirror =
+                F32MambaMirror::new_with_ledger(&ctx, &runner, &dims, Some((&uma_ok, uma_owner)))
+                    .expect("mirror admitted within unified accelerator budget");
+            assert_eq!(uma_ok.snapshot().unified_accel_committed_bytes, total);
+        }
+        assert_eq!(uma_ok.snapshot().unified_accel_committed_bytes, 0);
+
+        let uma_tight = std::sync::Arc::new(ResourceLedger::unified(total * 4, Some(total - 1)));
+        let uma_tight_owner =
+            uma_tight.register_owner(ResourceOwnerKind::Engine, "f32_mamba_mirror_uma");
+        assert!(matches!(
+            F32MambaMirror::new_with_ledger(
+                &ctx,
+                &runner,
+                &dims,
+                Some((&uma_tight, uma_tight_owner)),
+            ),
+            Err(EngError::BadRequest(_))
+        ));
+        assert_eq!(uma_tight.snapshot().unified_accel_committed_bytes, 0);
         ctx.ensure_usable().expect("CUDA context remains usable");
     }
 }

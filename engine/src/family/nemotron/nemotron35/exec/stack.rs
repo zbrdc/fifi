@@ -342,7 +342,12 @@ pub(crate) struct NemotronShared<S> {
     projector: RefCell<StackProjector>,
     hybrid: RefCell<Option<HybridRuntime>>,
     #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    ledger: RefCell<Option<std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>>>,
+    ledger: RefCell<
+        Option<(
+            std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
+            crate::family::mem::resource_ledger::ResourceOwnerId,
+        )>,
+    >,
 }
 
 /// Shared-weight fork source for creating additional sessions over one stack.
@@ -610,6 +615,14 @@ impl<S: WeightSource> NemotronStack<S> {
         self.working.as_ref().unwrap_or(&self.pristine)
     }
 
+    pub(in super::super) fn device_memory_bytes(&self) -> Result<Option<(u64, u64)>, EngError> {
+        #[cfg(all(feature = "native-cuda", target_os = "linux"))]
+        if let StackProjector::Cuda(cuda) = &*self.shared.projector.borrow() {
+            return cuda.device_memory_info().map(Some);
+        }
+        Ok(None)
+    }
+
     pub(in super::super) fn bind_resource_ledger(
         &self,
         ledger: &std::sync::Arc<crate::family::mem::resource_ledger::ResourceLedger>,
@@ -620,9 +633,28 @@ impl<S: WeightSource> NemotronStack<S> {
         );
         #[cfg(all(feature = "native-cuda", target_os = "linux"))]
         {
-            *self.shared.ledger.borrow_mut() = Some(std::sync::Arc::clone(ledger));
+            let owner = {
+                let mut slot = self.shared.ledger.borrow_mut();
+                match slot.as_ref() {
+                    Some((existing, owner)) => {
+                        assert!(
+                            std::sync::Arc::ptr_eq(existing, ledger),
+                            "NemotronShared already bound to a different ResourceLedger"
+                        );
+                        *owner
+                    }
+                    None => {
+                        let owner = ledger.register_owner(
+                            crate::family::mem::resource_ledger::ResourceOwnerKind::Engine,
+                            "f32_mamba_mirror",
+                        );
+                        *slot = Some((std::sync::Arc::clone(ledger), owner));
+                        owner
+                    }
+                }
+            };
             if let Some(m) = self.device_mamba.borrow_mut().as_mut() {
-                m.bind_resource_ledger(ledger);
+                m.bind_resource_ledger(ledger, owner);
             }
         }
     }
@@ -1827,7 +1859,7 @@ impl<S: WeightSource> NemotronStack<S> {
                 &dims,
                 &rings,
                 &records,
-                ledger.as_ref(),
+                ledger.as_ref().map(|(l, o)| (l, *o)),
             )?;
         }
         Ok(())
