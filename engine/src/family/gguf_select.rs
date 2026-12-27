@@ -230,9 +230,9 @@ pub(crate) fn select_by_architecture(
             .and_then(|header| {
                 // Discovery may have cached a header with a larger cap.
                 if header.header_len() > max_header_bytes {
-                    let mib = max_header_bytes >> 20;
+                    let limit = format_header_limit(max_header_bytes);
                     return Err(EngError::Checkpoint(format!(
-                        "{header_tag}: GGUF header exceeds {mib} MiB"
+                        "{header_tag}: GGUF header exceeds {limit}"
                     )));
                 }
                 Ok(header)
@@ -254,6 +254,14 @@ pub(crate) fn select_by_architecture(
         "{} has no {architecture} GGUF weights",
         model.display()
     )))
+}
+
+fn format_header_limit(max_header_bytes: u64) -> String {
+    if max_header_bytes >= (1 << 20) && (max_header_bytes & ((1 << 20) - 1)) == 0 {
+        format!("{} MiB", max_header_bytes >> 20)
+    } else {
+        format!("{max_header_bytes} bytes")
+    }
 }
 
 /// The chosen file and the log line that names it and the other candidates.
@@ -535,5 +543,34 @@ mod tests {
             error.contains("model.gguf is raon1") && error.contains("draft.gguf is draft"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn sub_mib_and_unaligned_header_limits_format_in_bytes() {
+        assert_eq!(super::format_header_limit(0), "0 bytes");
+        assert_eq!(super::format_header_limit(512), "512 bytes");
+        assert_eq!(super::format_header_limit((1 << 20) - 1), "1048575 bytes");
+        assert_eq!(super::format_header_limit(1 << 20), "1 MiB");
+        assert_eq!(super::format_header_limit((1 << 20) + 1), "1048577 bytes");
+        assert_eq!(super::format_header_limit(32 << 20), "32 MiB");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("cached.gguf");
+        let mut file = std::fs::File::create(&path).expect("create");
+        std::io::Write::write_all(
+            &mut file,
+            &crate::tokenizer::gguf::tests::tiny_gguf("raon1", "gpt2", "raon"),
+        )
+        .expect("write");
+        // shared_header caches files >= 1 MiB in a 4-slot FIFO. Run serialized if contending.
+        file.set_len(1 << 20).expect("pad to cache threshold");
+        drop(file);
+        let cached = crate::weights::shared_header(&path, 32 << 20).expect("warm cache");
+        assert!(cached.header_len() > 64);
+        let err = super::select_by_architecture(dir.path(), "raon1", "model", "file", 64, "hdr")
+            .unwrap_err()
+            .describe();
+        assert!(err.contains("exceeds 64 bytes"), "{err}");
+        assert!(!err.contains("0 MiB"), "{err}");
     }
 }
