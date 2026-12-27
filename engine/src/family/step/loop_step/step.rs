@@ -3731,11 +3731,6 @@ impl<'a> LoopStep<'a> {
     }
 
     #[cfg(test)]
-    pub(crate) fn spec_for_test(&self) -> &StepPlanSpec {
-        &self.spec
-    }
-
-    #[cfg(test)]
     pub(crate) fn state_for_test(&self) -> &crate::family::step::state::State {
         &self.state
     }

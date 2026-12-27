@@ -6764,7 +6764,7 @@ fn loop_step_park_format_mismatch_fails_closed() {
     // `ensure_loop_step_kv_compatible` rejects this; the pre-U-12 transform-only gate accepted it.
     let mut park_format_mismatch = SessionParkStore::from_loop_step_config(
         &f.ctx,
-        step_reopen.spec_for_test(),
+        step_reopen.resolved_spec(),
         false,
         park_cfg,
     )
@@ -7439,7 +7439,7 @@ fn loop_step_q8_hadamard_end_to_end() {
 
         let mut park_loop = SessionParkStore::from_loop_step_config(
             &f.ctx,
-            step_reopen.spec_for_test(),
+            step_reopen.resolved_spec(),
             true,
             park_cfg,
         )
