@@ -764,7 +764,9 @@ fn run_verify_spec_host<M: StepModelHost>(
         return Ok(None);
     };
     spec.ensure_taps(&ctx, &taps.spec().visits)?;
-    let graphs_enabled = spec.graphs_enabled();
+    // Several rows over the paged CoW pool take their first position from the host. A graph would
+    // keep the one it was captured at, so such a window runs without one.
+    let graphs_enabled = spec.graphs_enabled() && (m == 1 || !model.state().is_external_kv());
     model.host_set_verify_active(true);
     let run_res = (|| -> Result<(usize, VerifyStepKind), EngError> {
         let model_ref: &M = &*model;

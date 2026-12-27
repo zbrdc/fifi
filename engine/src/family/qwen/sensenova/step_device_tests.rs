@@ -1506,6 +1506,90 @@ impl TargetEmbedding for GgufEmbedding {
     }
 }
 
+/// Verify windows one after the other, as a speculative session runs them, with window graphs and
+/// without. A graph recorded at one position runs again at the next ones, so the rows differ for
+/// a launch that keeps the position it was recorded at.
+#[test]
+#[ignore = "real checkpoint: set FIFI_WINDOW_PARITY_GGUF"]
+fn chained_verify_windows_give_the_same_rows_with_and_without_graphs() {
+    use crate::family::speculate::taps::{
+        FINAL_NORM_TAP_SENTINEL, FeatureTapBuffer, TargetTapSpec,
+    };
+    use crate::family::step::spec_host::{StepModelHost, take_verify_graph_counts};
+    use crate::family::step::window_parity;
+
+    let Ok(path) = std::env::var("FIFI_WINDOW_PARITY_GGUF") else {
+        eprintln!("skipped: set FIFI_WINDOW_PARITY_GGUF");
+        return;
+    };
+    if !device_present("the chained verify windows") {
+        return;
+    }
+    let path = std::path::PathBuf::from(path);
+    let limits = GgufLimits {
+        max_header_bytes: 32 << 20,
+        max_tensor_bytes: 8 << 30,
+    };
+    let file = Arc::new(GgufWeights::open_any_type(&path, limits, None).unwrap());
+    let (model, routing) = crate::family::qwen::recipe::model_of(&file).unwrap();
+    let ctx = Rc::new(CudaContext::new().unwrap());
+    let loaded: &'static CudaWeights = Box::leak(Box::new(
+        crate::family::step::loop_step::serve::load_model(&ctx, &file, &model).unwrap(),
+    ));
+    let shape = &model.shape;
+    let ids = window_parity::stream_ids(&path, 48, shape.vocab).unwrap();
+    let windows = |graphs: bool, k: usize| {
+        let mut step =
+            LoopStep::open_model(ctx.clone(), loaded, &model, routing, ids.len() + 1).unwrap();
+        step.enable_verify_spec(k - 1).expect("verify spec");
+        step.host_set_verify_graphs_enabled(graphs);
+        let tap_spec = TargetTapSpec::new(
+            vec![FINAL_NORM_TAP_SENTINEL],
+            shape.hidden,
+            step.visit_count(),
+        );
+        let embedding = GgufEmbedding {
+            projector: std::cell::RefCell::new(GgufProjector::new(Arc::clone(&file))),
+            embd: GgufMatrix::new(
+                file.header(),
+                "token_embd.weight",
+                shape.vocab,
+                shape.hidden,
+            )
+            .unwrap(),
+        };
+        let taps = FeatureTapBuffer::new(tap_spec.expect("tap spec"));
+        let backend = TappedSpecBackend::over(step, taps, embedding);
+        let mut subject = D1OnStep::new(StepWindowModel::over(backend), shape.vocab);
+        let _ = take_verify_graph_counts();
+        let mut rows = Vec::with_capacity(ids.len());
+        for tokens in ids.chunks(k) {
+            subject.run_window(tokens).expect("the window");
+            rows.extend(subject.rows.iter().cloned());
+            let commit = Commit {
+                committed_rows: rows.len(),
+                kept_rows: tokens.len(),
+                discarded_rows: 0,
+                state_slot: tokens.len() - 1,
+            };
+            subject.commit_window(&commit).expect("keep every row");
+        }
+        // Rows of NaN have equal bits, so a comparison alone would pass on a dead step.
+        assert!(
+            rows.iter().flatten().all(|v| v.is_finite()),
+            "graphs={graphs} k={k}: a logit is not finite"
+        );
+        (rows, take_verify_graph_counts())
+    };
+    for k in [2, 4, 8] {
+        let (eager, _) = windows(false, k);
+        let (graphed, (captures, replays)) = windows(true, k);
+        let difference = window_parity::differing(&graphed, &eager);
+        eprintln!("chained k={k}: captures={captures} replays={replays} {difference:?}");
+        assert!(difference.is_none(), "k={k}: {difference:?}");
+    }
+}
+
 /// The real checkpoint through the window a speculative session runs
 /// (`StepWindowModel::run_window` on the shared step: the walked path, and the verify-spec graph
 /// path once `enable_verify_spec` is on), every window beside the one-row steps from the same
