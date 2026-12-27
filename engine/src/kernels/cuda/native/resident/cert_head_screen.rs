@@ -86,6 +86,76 @@ pub(in crate::kernels::cuda) struct CertHeadScreenRaw<'a> {
     pub(in crate::kernels::cuda) max_candidates: usize,
 }
 
+struct ScreenSizes {
+    w_q: usize,
+    scale: usize,
+    err: usize,
+    x: usize,
+    bounds: usize,
+    cand_ids: usize,
+    cand_count: usize,
+}
+
+fn screen_sizes(call: &CertHeadScreenRaw<'_>) -> Result<ScreenSizes, DeviceFailure> {
+    Ok(ScreenSizes {
+        w_q: call
+            .vocab
+            .checked_mul(call.hidden)
+            .ok_or_else(invalid_argument)?,
+        scale: call
+            .vocab
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(invalid_argument)?,
+        err: call
+            .vocab
+            .checked_mul(size_of::<f64>())
+            .ok_or_else(invalid_argument)?,
+        x: call
+            .hidden
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(invalid_argument)?,
+        bounds: call
+            .vocab
+            .checked_mul(2 * size_of::<f64>())
+            .ok_or_else(invalid_argument)?,
+        cand_ids: call
+            .max_candidates
+            .checked_mul(size_of::<u32>())
+            .ok_or_else(invalid_argument)?,
+        cand_count: size_of::<u32>(),
+    })
+}
+
+fn check_ranges_sized_aligned(
+    ranges: &[(&RawRange<'_>, usize, usize)],
+) -> Result<(), DeviceFailure> {
+    for &(range, bytes, align) in ranges {
+        if range.bytes < bytes || !range.offset.is_multiple_of(align) {
+            return Err(invalid_argument());
+        }
+    }
+    Ok(())
+}
+
+fn check_outputs_disjoint<'a>(
+    outputs: &[Span<'a>],
+    inputs: &[Span<'a>],
+) -> Result<(), DeviceFailure> {
+    for (i, out) in outputs.iter().enumerate() {
+        for other_out in &outputs[i + 1..] {
+            if !out.apart(other_out) {
+                return Err(invalid_argument());
+            }
+        }
+        for inp in inputs {
+            if !out.apart(inp) {
+                return Err(invalid_argument());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_cert_head_screen(call: &CertHeadScreenRaw<'_>) -> Result<(), DeviceFailure> {
     if !(1..=MAX_VOCAB).contains(&call.vocab)
         || !(1..=MAX_HIDDEN).contains(&call.hidden)
@@ -93,84 +163,32 @@ fn check_cert_head_screen(call: &CertHeadScreenRaw<'_>) -> Result<(), DeviceFail
     {
         return Err(invalid_argument());
     }
-
-    let w_q_bytes = call
-        .vocab
-        .checked_mul(call.hidden)
-        .ok_or_else(invalid_argument)?;
-    let scale_bytes = call
-        .vocab
-        .checked_mul(size_of::<f32>())
-        .ok_or_else(invalid_argument)?;
-    let err_bytes = call
-        .vocab
-        .checked_mul(size_of::<f64>())
-        .ok_or_else(invalid_argument)?;
-    let x_bytes = call
-        .hidden
-        .checked_mul(size_of::<f32>())
-        .ok_or_else(invalid_argument)?;
-    let bounds_bytes = call
-        .vocab
-        .checked_mul(2 * size_of::<f64>())
-        .ok_or_else(invalid_argument)?;
-    let cand_ids_bytes = call
-        .max_candidates
-        .checked_mul(size_of::<u32>())
-        .ok_or_else(invalid_argument)?;
-    let cand_count_bytes = size_of::<u32>();
-
-    let sized = call.w_q.bytes >= w_q_bytes
-        && call.row_scale.bytes >= scale_bytes
-        && call.err_l2.bytes >= err_bytes
-        && call.err_linf.bytes >= err_bytes
-        && call.x.bytes >= x_bytes
-        && call.bounds_out.bytes >= bounds_bytes
-        && call.state.bytes >= STATE_BYTES
-        && call.cand_ids.bytes >= cand_ids_bytes
-        && call.cand_count.bytes >= cand_count_bytes;
-
-    let aligned = call.row_scale.offset.is_multiple_of(4)
-        && call.err_l2.offset.is_multiple_of(8)
-        && call.err_linf.offset.is_multiple_of(8)
-        && call.x.offset.is_multiple_of(4)
-        && call.bounds_out.offset.is_multiple_of(8)
-        && call.state.offset.is_multiple_of(8)
-        && call.cand_ids.offset.is_multiple_of(4)
-        && call.cand_count.offset.is_multiple_of(4);
-
-    if !(sized && aligned) {
-        return Err(invalid_argument());
-    }
-
+    let s = screen_sizes(call)?;
+    check_ranges_sized_aligned(&[
+        (&call.w_q, s.w_q, 1),
+        (&call.row_scale, s.scale, 4),
+        (&call.err_l2, s.err, 8),
+        (&call.err_linf, s.err, 8),
+        (&call.x, s.x, 4),
+        (&call.bounds_out, s.bounds, 8),
+        (&call.state, STATE_BYTES, 8),
+        (&call.cand_ids, s.cand_ids, 4),
+        (&call.cand_count, s.cand_count, 4),
+    ])?;
     let outputs = [
-        Span::of(&call.bounds_out, bounds_bytes),
+        Span::of(&call.bounds_out, s.bounds),
         Span::of(&call.state, STATE_BYTES),
-        Span::of(&call.cand_ids, cand_ids_bytes),
-        Span::of(&call.cand_count, cand_count_bytes),
+        Span::of(&call.cand_ids, s.cand_ids),
+        Span::of(&call.cand_count, s.cand_count),
     ];
     let inputs = [
-        Span::of(&call.w_q, w_q_bytes),
-        Span::of(&call.row_scale, scale_bytes),
-        Span::of(&call.err_l2, err_bytes),
-        Span::of(&call.err_linf, err_bytes),
-        Span::of(&call.x, x_bytes),
+        Span::of(&call.w_q, s.w_q),
+        Span::of(&call.row_scale, s.scale),
+        Span::of(&call.err_l2, s.err),
+        Span::of(&call.err_linf, s.err),
+        Span::of(&call.x, s.x),
     ];
-
-    for (i, out) in outputs.iter().enumerate() {
-        for other_out in &outputs[i + 1..] {
-            if !out.apart(other_out) {
-                return Err(invalid_argument());
-            }
-        }
-        for inp in &inputs {
-            if !out.apart(inp) {
-                return Err(invalid_argument());
-            }
-        }
-    }
-
-    Ok(())
+    check_outputs_disjoint(&outputs, &inputs)
 }
 
 pub(in crate::kernels::cuda) fn cert_head_screen_launch(

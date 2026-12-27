@@ -166,15 +166,7 @@ fn plane_bytes(kv_heads: usize, cells: usize, head_dim: usize) -> Option<(usize,
     Some((codes, scales))
 }
 
-fn check_attn_decode_gemma(call: &AttnDecodeGemmaRaw<'_>) -> Result<(), DeviceFailure> {
-    let (codes, scales) =
-        plane_bytes(call.n_kv_head, call.cells, call.head_dim).ok_or_else(invalid_argument)?;
-    let q_bytes = call
-        .m
-        .checked_mul(call.n_q_head)
-        .and_then(|v| v.checked_mul(call.head_dim))
-        .and_then(|v| v.checked_mul(4))
-        .ok_or_else(invalid_argument)?;
+fn check_gemma_dims(call: &AttnDecodeGemmaRaw<'_>) -> Result<(), DeviceFailure> {
     let dims = (1..=64).contains(&call.m)
         && matches!(
             (call.n_q_head, call.n_kv_head),
@@ -186,6 +178,91 @@ fn check_attn_decode_gemma(call: &AttnDecodeGemmaRaw<'_>) -> Result<(), DeviceFa
         && crate::family::kv_ring::ring_admits(call.ring, call.window, call.m, call.cells)
         && call.scale.is_finite()
         && call.scale.abs() < 1e30;
+    if !dims {
+        return Err(invalid_argument());
+    }
+    Ok(())
+}
+
+fn check_gemma_ranges<'a>(
+    call: &AttnDecodeGemmaRaw<'a>,
+    q_bytes: usize,
+    reads: &[(&RawRange<'a>, usize, usize)],
+) -> Result<Span<'a>, DeviceFailure> {
+    if call.out.bytes < q_bytes || !call.out.offset.is_multiple_of(4) {
+        return Err(invalid_argument());
+    }
+    let output = Span::of(&call.out, q_bytes);
+    for &(range, bytes, alignment) in reads {
+        if range.bytes < bytes
+            || !range.offset.is_multiple_of(alignment)
+            || !output.apart(&Span::of(range, bytes))
+        {
+            return Err(invalid_argument());
+        }
+    }
+    Ok(output)
+}
+
+fn check_gemma_status<'a>(
+    call: &AttnDecodeGemmaRaw<'a>,
+    output: &Span<'a>,
+    reads: &[(&RawRange<'a>, usize, usize)],
+) -> Result<(), DeviceFailure> {
+    let Some(status) = &call.status else {
+        return Ok(());
+    };
+    let status_span = Span::of(status, 4);
+    if status.bytes < 4 || !status.offset.is_multiple_of(4) || !status_span.apart(output) {
+        return Err(invalid_argument());
+    }
+    for &(range, bytes, _) in reads {
+        if !status_span.apart(&Span::of(range, bytes)) {
+            return Err(invalid_argument());
+        }
+    }
+    Ok(())
+}
+
+fn check_gemma_split<'a>(
+    call: &AttnDecodeGemmaRaw<'a>,
+    output: &Span<'a>,
+    reads: &[(&RawRange<'a>, usize, usize)],
+) -> Result<(), DeviceFailure> {
+    if !call.split {
+        return Ok(());
+    }
+    let part = call.part.as_ref().ok_or_else(invalid_argument)?;
+    let part_floats =
+        attn_decode_gemma_part_floats(call.m, call.n_q_head, call.head_dim, call.max_splits)
+            .ok_or_else(invalid_argument)?;
+    let part_bytes = part_floats.checked_mul(4).ok_or_else(invalid_argument)?;
+    let part_span = Span::of(part, part_bytes);
+    if !(1..=128).contains(&call.max_splits)
+        || call.min_keys < 8
+        || part.bytes < part_bytes
+        || !part.offset.is_multiple_of(16)
+        || !output.apart(&part_span)
+    {
+        return Err(invalid_argument());
+    }
+    for &(range, bytes, _) in reads {
+        if !part_span.apart(&Span::of(range, bytes)) {
+            return Err(invalid_argument());
+        }
+    }
+    Ok(())
+}
+
+fn check_attn_decode_gemma(call: &AttnDecodeGemmaRaw<'_>) -> Result<(), DeviceFailure> {
+    let (codes, scales) =
+        plane_bytes(call.n_kv_head, call.cells, call.head_dim).ok_or_else(invalid_argument)?;
+    let q_bytes = call
+        .m
+        .checked_mul(call.n_q_head)
+        .and_then(|v| v.checked_mul(call.head_dim))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(invalid_argument)?;
     let reads = [
         (&call.q, q_bytes, 4),
         (&call.k_codes, codes, 1),
@@ -194,53 +271,10 @@ fn check_attn_decode_gemma(call: &AttnDecodeGemmaRaw<'_>) -> Result<(), DeviceFa
         (&call.v_scales, scales, 2),
         (&call.kv_len, 4, 4),
     ];
-    if !dims
-        || call.out.bytes < q_bytes
-        || !call.out.offset.is_multiple_of(4)
-        || reads.iter().any(|(range, bytes, alignment)| {
-            range.bytes < *bytes || !range.offset.is_multiple_of(*alignment)
-        })
-    {
-        return Err(invalid_argument());
-    }
-    let output = Span::of(&call.out, q_bytes);
-    if reads
-        .iter()
-        .any(|(range, bytes, _)| !output.apart(&Span::of(range, *bytes)))
-    {
-        return Err(invalid_argument());
-    }
-    if let Some(status) = &call.status {
-        let status_span = Span::of(status, 4);
-        if status.bytes < 4
-            || !status.offset.is_multiple_of(4)
-            || !status_span.apart(&output)
-            || reads
-                .iter()
-                .any(|(range, bytes, _)| !status_span.apart(&Span::of(range, *bytes)))
-        {
-            return Err(invalid_argument());
-        }
-    }
-    if call.split {
-        let part = call.part.as_ref().ok_or_else(invalid_argument)?;
-        let part_floats =
-            attn_decode_gemma_part_floats(call.m, call.n_q_head, call.head_dim, call.max_splits)
-                .ok_or_else(invalid_argument)?;
-        let part_bytes = part_floats.checked_mul(4).ok_or_else(invalid_argument)?;
-        let split_dims = (1..=128).contains(&call.max_splits) && call.min_keys >= 8;
-        if !split_dims
-            || part.bytes < part_bytes
-            || !part.offset.is_multiple_of(16)
-            || reads.iter().any(|(range, bytes, _)| {
-                !Span::of(part, part_bytes).apart(&Span::of(range, *bytes))
-            })
-            || !output.apart(&Span::of(part, part_bytes))
-        {
-            return Err(invalid_argument());
-        }
-    }
-    Ok(())
+    check_gemma_dims(call)?;
+    let output = check_gemma_ranges(call, q_bytes, &reads)?;
+    check_gemma_status(call, &output, &reads)?;
+    check_gemma_split(call, &output, &reads)
 }
 
 pub(in crate::kernels::cuda) fn attn_decode_gemma_launch(
