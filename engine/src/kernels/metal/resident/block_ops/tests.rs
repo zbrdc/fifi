@@ -1,0 +1,494 @@
+use super::super::super::{DeviceBuffer, MetalContext};
+use super::{ClampedRelu2Call, HcStaticReadCall, RmsPlainCall, SigmoidBiasRouteCall};
+use crate::EngError;
+
+fn upload_f32s(ctx: &MetalContext, values: &[f32]) -> DeviceBuffer {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    ctx.upload(&bytes).expect("upload f32s")
+}
+
+fn read_f32s(buf: &DeviceBuffer, count: usize) -> Vec<f32> {
+    let raw = buf.read(0, count * 4).expect("read f32s");
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect()
+}
+
+fn read_i32s(buf: &DeviceBuffer, count: usize) -> Vec<i32> {
+    let raw = buf.read(0, count * 4).expect("read i32s");
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| i32::from_le_bytes(*chunk))
+        .collect()
+}
+
+fn router_radix_key(value: f32) -> i32 {
+    let bits = value.to_bits();
+    if (bits as i32) < 0 {
+        (bits ^ 0x7fff_ffff) as i32
+    } else {
+        bits as i32
+    }
+}
+
+fn sigmoid_f64(x: f32) -> f32 {
+    (1.0f64 / (1.0f64 + (-f64::from(x)).exp())) as f32
+}
+
+fn cpu_sigmoid_bias_route(
+    logits: &[f32],
+    bias: &[f32],
+    top_k: usize,
+    bias_on_logits: bool,
+    routed_scale: f32,
+) -> (Vec<i32>, Vec<f32>) {
+    let scores: Vec<f32> = logits.iter().map(|&v| sigmoid_f64(v)).collect();
+    let mut ranking: Vec<(i32, usize)> = (0..logits.len())
+        .map(|e| {
+            let key = if bias_on_logits {
+                logits[e] + bias[e]
+            } else {
+                scores[e] + bias[e]
+            };
+            let key = if key.is_nan() { f32::INFINITY } else { key };
+            (router_radix_key(key), e)
+        })
+        .collect();
+    ranking.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    ranking.truncate(top_k);
+    let mass: f32 = ranking.iter().map(|&(_, e)| scores[e]).sum();
+    let ids = ranking.iter().map(|&(_, e)| e as i32).collect();
+    let weights = ranking
+        .iter()
+        .map(|&(_, e)| scores[e] / mass * routed_scale)
+        .collect();
+    (ids, weights)
+}
+
+#[test]
+fn hc_static_read_rows_matches_cpu_with_and_without_norm() {
+    let ctx = MetalContext::new().expect("Metal context");
+    let rows = 3usize;
+    let hyper = 4usize;
+    let eps = 1e-5f32;
+    let read_w = [0.25f32, -0.5, 0.75, 0.5];
+    let read_buf = upload_f32s(&ctx, &read_w);
+
+    for &dim in &[131usize, 512] {
+        let streams: Vec<f32> = (0..rows * hyper * dim)
+            .map(|i| (((i * 29 + 7) % 37) as f32 - 18.0) * 0.0625)
+            .collect();
+        let norm_w: Vec<f32> = (0..dim)
+            .map(|d| 0.5 + ((d * 13 + 5) % 19) as f32 * 0.05)
+            .collect();
+        let streams_buf = upload_f32s(&ctx, &streams);
+        let norm_buf = upload_f32s(&ctx, &norm_w);
+
+        for use_norm in [false, true] {
+            let out_buf = upload_f32s(&ctx, &vec![-77.0f32; rows * dim]);
+            ctx.hc_static_read_rows(HcStaticReadCall {
+                rows,
+                hyper,
+                dim,
+                eps,
+                streams: streams_buf.range(0, streams_buf.bytes()).unwrap(),
+                read_w: read_buf.range(0, read_buf.bytes()).unwrap(),
+                norm_w: use_norm.then(|| norm_buf.range(0, norm_buf.bytes()).unwrap()),
+                out: out_buf.range(0, out_buf.bytes()).unwrap(),
+            })
+            .expect("hc_static_read_rows");
+            let got = read_f32s(&out_buf, rows * dim);
+            for r in 0..rows {
+                let base = r * hyper * dim;
+                let mut mixed = vec![0.0f64; dim];
+                for (d, m) in mixed.iter_mut().enumerate() {
+                    let mut acc = 0.0f64;
+                    for (s, &rw) in read_w.iter().enumerate() {
+                        acc += f64::from(rw) * f64::from(streams[base + s * dim + d]);
+                    }
+                    *m = acc;
+                }
+                let inv = if use_norm {
+                    let sq: f64 = mixed.iter().map(|v| v * v).sum();
+                    1.0 / (sq / dim as f64 + f64::from(eps)).sqrt()
+                } else {
+                    1.0
+                };
+                for (d, &m) in mixed.iter().enumerate() {
+                    let want = if use_norm {
+                        m * inv * f64::from(norm_w[d])
+                    } else {
+                        m
+                    };
+                    let actual = f64::from(got[r * dim + d]);
+                    let tol = 1e-5 * want.abs().max(1.0);
+                    assert!(
+                        (actual - want).abs() <= tol,
+                        "hc_static_read dim={dim} use_norm={use_norm} r={r} d={d}: got={actual} want={want}"
+                    );
+                }
+            }
+        }
+
+        // Refusals: zero hyper, non-positive eps, overlap.
+        let out_buf = upload_f32s(&ctx, &vec![-33.0f32; rows * dim]);
+        let bad_hyper = ctx.hc_static_read_rows(HcStaticReadCall {
+            rows,
+            hyper: 0,
+            dim,
+            eps,
+            streams: streams_buf.range(0, streams_buf.bytes()).unwrap(),
+            read_w: read_buf.range(0, read_buf.bytes()).unwrap(),
+            norm_w: None,
+            out: out_buf.range(0, out_buf.bytes()).unwrap(),
+        });
+        assert!(matches!(bad_hyper, Err(EngError::BadRequest(_))));
+
+        let bad_eps = ctx.hc_static_read_rows(HcStaticReadCall {
+            rows,
+            hyper,
+            dim,
+            eps: 0.0,
+            streams: streams_buf.range(0, streams_buf.bytes()).unwrap(),
+            read_w: read_buf.range(0, read_buf.bytes()).unwrap(),
+            norm_w: None,
+            out: out_buf.range(0, out_buf.bytes()).unwrap(),
+        });
+        assert!(matches!(bad_eps, Err(EngError::BadRequest(_))));
+
+        let overlap = ctx.hc_static_read_rows(HcStaticReadCall {
+            rows,
+            hyper,
+            dim,
+            eps,
+            streams: streams_buf.range(0, streams_buf.bytes()).unwrap(),
+            read_w: read_buf.range(0, read_buf.bytes()).unwrap(),
+            norm_w: None,
+            out: streams_buf.range(0, rows * dim * 4).unwrap(),
+        });
+        assert!(matches!(overlap, Err(EngError::BadRequest(_))));
+    }
+}
+
+#[test]
+fn clamped_relu2_matches_cpu_clamped_unclamped_and_propagates_nan() {
+    let ctx = MetalContext::new().expect("Metal context");
+    let x = [
+        -1.0e6f32,
+        f32::NEG_INFINITY,
+        -16.0,
+        -2.5,
+        -0.0,
+        0.0,
+        0.75,
+        4.0,
+        16.0,
+        120.0,
+        1.0e6,
+        f32::INFINITY,
+        f32::NAN,
+    ];
+    let x_buf = upload_f32s(&ctx, &x);
+
+    for &clamp in &[16.0f32, 0.0, -1.0] {
+        let out_buf = upload_f32s(&ctx, &[-99.0f32; 13]);
+        ctx.clamped_relu2(ClampedRelu2Call {
+            count: x.len(),
+            clamp,
+            x: x_buf.range(0, x_buf.bytes()).unwrap(),
+            out: out_buf.range(0, out_buf.bytes()).unwrap(),
+        })
+        .expect("clamped_relu2");
+        let got = read_f32s(&out_buf, x.len());
+        for (i, (&xv, &actual)) in x.iter().zip(&got).enumerate() {
+            let v = if clamp > 0.0 {
+                clamp * (xv / clamp).tanh()
+            } else {
+                xv
+            };
+            let want = if v > 0.0 || v.is_nan() { v * v } else { 0.0 };
+            if want.is_nan() {
+                assert!(
+                    actual.is_nan(),
+                    "clamp={clamp} i={i} expected NaN got {actual}"
+                );
+            } else if want.is_infinite() {
+                assert!(
+                    actual.is_infinite() && actual.is_sign_positive(),
+                    "clamp={clamp} i={i} expected +inf got {actual}"
+                );
+            } else {
+                let tol = 1e-5 * want.abs().max(1.0);
+                assert!(
+                    (actual - want).abs() <= tol,
+                    "clamp={clamp} i={i} x={xv}: got={actual} want={want}"
+                );
+            }
+        }
+    }
+
+    // Refusals: zero count, NaN clamp, overlap.
+    let out_buf = upload_f32s(&ctx, &[-11.0f32; 13]);
+    assert!(matches!(
+        ctx.clamped_relu2(ClampedRelu2Call {
+            count: 0,
+            clamp: 16.0,
+            x: x_buf.range(0, x_buf.bytes()).unwrap(),
+            out: out_buf.range(0, out_buf.bytes()).unwrap(),
+        }),
+        Err(EngError::BadRequest(_))
+    ));
+    assert!(matches!(
+        ctx.clamped_relu2(ClampedRelu2Call {
+            count: x.len(),
+            clamp: f32::NAN,
+            x: x_buf.range(0, x_buf.bytes()).unwrap(),
+            out: out_buf.range(0, out_buf.bytes()).unwrap(),
+        }),
+        Err(EngError::BadRequest(_))
+    ));
+    assert!(matches!(
+        ctx.clamped_relu2(ClampedRelu2Call {
+            count: x.len(),
+            clamp: 16.0,
+            x: x_buf.range(0, x_buf.bytes()).unwrap(),
+            out: x_buf.range(0, x_buf.bytes()).unwrap(),
+        }),
+        Err(EngError::BadRequest(_))
+    ));
+}
+
+#[test]
+fn sigmoid_bias_route_rows_matches_mistral_oracle_and_edge_cases() {
+    let ctx = MetalContext::new().expect("Metal context");
+    let rows = 4usize;
+    let experts = 131usize;
+    let top_k = 6usize;
+    let routed_scale = 2.5f32;
+
+    let logits: Vec<f32> = (0..rows * experts)
+        .map(|i| (((i * 37 + 11) % 53) as f32 - 26.0) * 0.125)
+        .collect();
+    let bias: Vec<f32> = (0..experts)
+        .map(|e| (((e * 17 + 3) % 23) as f32 - 11.0) * 0.05)
+        .collect();
+    let logits_buf = upload_f32s(&ctx, &logits);
+    let bias_buf = upload_f32s(&ctx, &bias);
+
+    for bias_on_logits in [false, true] {
+        let ids_buf = ctx.allocate(rows * top_k * 4).unwrap();
+        let w_buf = upload_f32s(&ctx, &vec![-55.0f32; rows * top_k]);
+        ctx.sigmoid_bias_route_rows(SigmoidBiasRouteCall {
+            rows,
+            experts,
+            top_k,
+            bias_on_logits,
+            routed_scale,
+            logits: logits_buf.range(0, logits_buf.bytes()).unwrap(),
+            bias: bias_buf.range(0, bias_buf.bytes()).unwrap(),
+            out_ids: ids_buf.range(0, ids_buf.bytes()).unwrap(),
+            out_weights: w_buf.range(0, w_buf.bytes()).unwrap(),
+        })
+        .expect("sigmoid_bias_route_rows");
+        let got_ids = read_i32s(&ids_buf, rows * top_k);
+        let got_w = read_f32s(&w_buf, rows * top_k);
+        for r in 0..rows {
+            let (want_ids, want_w) = cpu_sigmoid_bias_route(
+                &logits[r * experts..(r + 1) * experts],
+                &bias,
+                top_k,
+                bias_on_logits,
+                routed_scale,
+            );
+            assert_eq!(
+                &got_ids[r * top_k..(r + 1) * top_k],
+                &want_ids[..],
+                "bias_on_logits={bias_on_logits} r={r}"
+            );
+            for k in 0..top_k {
+                let g = got_w[r * top_k + k];
+                let w = want_w[k];
+                let tol = 1e-5 * w.abs().max(1.0);
+                assert!(
+                    (g - w).abs() <= tol,
+                    "bias_on_logits={bias_on_logits} r={r} k={k}: got={g} want={w}"
+                );
+            }
+        }
+    }
+
+    // Edge cases: row 0 tests +0.0 > -0.0 and lower-id tie break; row 1 tests NaN -> +inf with
+    // lower-id tie break and NaN weight propagation; row 2 tests zero-mass NaN weights.
+    let edge_logits = [
+        -0.0f32,
+        0.0,
+        0.0,
+        -5.0, // row 0: experts 1, 2 tie at +0.0 above -0.0 at 0
+        f32::NAN,
+        1.0,
+        f32::NAN,
+        0.5, // row 1: NaN at 0, 2 -> +inf (lower id wins)
+        -1000.0,
+        -1000.0,
+        -1000.0,
+        -1000.0, // row 2: zero sigmoid mass -> NaN weights
+    ];
+    let edge_bias = [0.0f32; 4];
+    let el_buf = upload_f32s(&ctx, &edge_logits);
+    let eb_buf = upload_f32s(&ctx, &edge_bias);
+    let ei_buf = ctx.allocate(3 * 2 * 4).unwrap();
+    let ew_buf = upload_f32s(&ctx, &[-77.0f32; 6]);
+    ctx.sigmoid_bias_route_rows(SigmoidBiasRouteCall {
+        rows: 3,
+        experts: 4,
+        top_k: 2,
+        bias_on_logits: true,
+        routed_scale: 1.0,
+        logits: el_buf.range(0, el_buf.bytes()).unwrap(),
+        bias: eb_buf.range(0, eb_buf.bytes()).unwrap(),
+        out_ids: ei_buf.range(0, ei_buf.bytes()).unwrap(),
+        out_weights: ew_buf.range(0, ew_buf.bytes()).unwrap(),
+    })
+    .expect("edge sigmoid_bias_route_rows");
+    let e_ids = read_i32s(&ei_buf, 6);
+    let e_w = read_f32s(&ew_buf, 6);
+    assert_eq!(
+        &e_ids[0..2],
+        &[1, 2],
+        "+0.0 must outrank -0.0 and tie lower"
+    );
+    assert_eq!(&e_ids[2..4], &[0, 2], "NaN maps to +inf with lower-id tie");
+    assert!(
+        e_w[2].is_nan() && e_w[3].is_nan(),
+        "NaN mass must propagate NaN weights"
+    );
+    assert!(
+        e_w[4].is_nan() && e_w[5].is_nan(),
+        "zero mass must propagate NaN weights"
+    );
+
+    // Refusals: top_k > experts, non-finite scale, overlapping outputs.
+    assert!(matches!(
+        ctx.sigmoid_bias_route_rows(SigmoidBiasRouteCall {
+            rows: 3,
+            experts: 4,
+            top_k: 5,
+            bias_on_logits: false,
+            routed_scale: 1.0,
+            logits: el_buf.range(0, el_buf.bytes()).unwrap(),
+            bias: eb_buf.range(0, eb_buf.bytes()).unwrap(),
+            out_ids: ei_buf.range(0, ei_buf.bytes()).unwrap(),
+            out_weights: ew_buf.range(0, ew_buf.bytes()).unwrap(),
+        }),
+        Err(EngError::BadRequest(_))
+    ));
+    assert!(matches!(
+        ctx.sigmoid_bias_route_rows(SigmoidBiasRouteCall {
+            rows: 3,
+            experts: 4,
+            top_k: 2,
+            bias_on_logits: false,
+            routed_scale: f32::INFINITY,
+            logits: el_buf.range(0, el_buf.bytes()).unwrap(),
+            bias: eb_buf.range(0, eb_buf.bytes()).unwrap(),
+            out_ids: ei_buf.range(0, ei_buf.bytes()).unwrap(),
+            out_weights: ew_buf.range(0, ew_buf.bytes()).unwrap(),
+        }),
+        Err(EngError::BadRequest(_))
+    ));
+    assert!(matches!(
+        ctx.sigmoid_bias_route_rows(SigmoidBiasRouteCall {
+            rows: 3,
+            experts: 4,
+            top_k: 2,
+            bias_on_logits: false,
+            routed_scale: 1.0,
+            logits: el_buf.range(0, el_buf.bytes()).unwrap(),
+            bias: eb_buf.range(0, eb_buf.bytes()).unwrap(),
+            out_ids: ei_buf.range(0, ei_buf.bytes()).unwrap(),
+            out_weights: ei_buf.range(0, ei_buf.bytes()).unwrap(),
+        }),
+        Err(EngError::BadRequest(_))
+    ));
+}
+
+#[test]
+fn rms_plain_rows_matches_cpu_and_refuses_bad_args() {
+    let ctx = MetalContext::new().expect("Metal context");
+    let rows = 3usize;
+    let eps = 1e-5f32;
+    for &dim in &[131usize, 512] {
+        let x: Vec<f32> = (0..rows * dim)
+            .map(|i| (((i * 23 + 9) % 41) as f32 - 20.0) * 0.05)
+            .collect();
+        let w: Vec<f32> = (0..dim)
+            .map(|d| 0.25 + ((d * 11 + 7) % 17) as f32 * 0.0625)
+            .collect();
+        let x_buf = upload_f32s(&ctx, &x);
+        let w_buf = upload_f32s(&ctx, &w);
+        let out_buf = upload_f32s(&ctx, &vec![-88.0f32; rows * dim]);
+
+        ctx.rms_plain_rows(RmsPlainCall {
+            rows,
+            dim,
+            eps,
+            x: x_buf.range(0, x_buf.bytes()).unwrap(),
+            w: w_buf.range(0, w_buf.bytes()).unwrap(),
+            out: out_buf.range(0, out_buf.bytes()).unwrap(),
+        })
+        .expect("rms_plain_rows");
+        let got = read_f32s(&out_buf, rows * dim);
+        for r in 0..rows {
+            let row = &x[r * dim..(r + 1) * dim];
+            let sq: f64 = row.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            let inv = 1.0 / (sq / dim as f64 + f64::from(eps)).sqrt();
+            for (d, (&xv, &wv)) in row.iter().zip(&w).enumerate() {
+                let want = f64::from(xv) * inv * f64::from(wv);
+                let actual = f64::from(got[r * dim + d]);
+                let tol = 1e-5 * want.abs().max(1.0);
+                assert!(
+                    (actual - want).abs() <= tol,
+                    "rms_plain dim={dim} r={r} d={d}: got={actual} want={want}"
+                );
+            }
+        }
+
+        // Refusals: zero dim, negative eps, overlap.
+        assert!(matches!(
+            ctx.rms_plain_rows(RmsPlainCall {
+                rows,
+                dim: 0,
+                eps,
+                x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                out: out_buf.range(0, out_buf.bytes()).unwrap(),
+            }),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            ctx.rms_plain_rows(RmsPlainCall {
+                rows,
+                dim,
+                eps: -1e-5,
+                x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                out: out_buf.range(0, out_buf.bytes()).unwrap(),
+            }),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            ctx.rms_plain_rows(RmsPlainCall {
+                rows,
+                dim,
+                eps,
+                x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                out: x_buf.range(0, x_buf.bytes()).unwrap(),
+            }),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+}

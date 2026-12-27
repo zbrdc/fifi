@@ -49,6 +49,9 @@ pub(crate) use resident::attn_prep::{
     ATTN_PREP_MAX_TOKENS, ATTN_STATUS_INVALID_STEP_STATE, AttnPrepCall, AttnPrepChunkCall,
     AttnPrepShape, RopeParams, SlotMode,
 };
+pub(crate) use resident::block_ops::{
+    ClampedRelu2Call, HcStaticReadCall, RmsPlainCall, SigmoidBiasRouteCall,
+};
 pub(crate) use resident::dense_gemm::{GEMM_MAX_M, dense_gemm_mma_enabled};
 pub(crate) use resident::dense_gemv::{
     DenseDtype, DenseGemvBytes, DenseGemvCall, DenseGemvShape, dense_gemv_bytes,
