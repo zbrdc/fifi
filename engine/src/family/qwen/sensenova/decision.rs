@@ -728,9 +728,10 @@ impl DecisionEngine {
 }
 
 /// `fifisrv decision --model <model.gguf> [--workers N] [--device cpu|cuda] < request.json`:
-/// answers one SenseNova-Decision request and prints the vendor's JSON. The trunk runs on the
-/// host by default. `--device cuda` puts it on a CUDA device, and so does
-/// `FIFI_SENSENOVA_DECISION_CUDA=1`.
+/// answers one SenseNova-Decision request and prints the vendor's JSON.
+/// Linux `native-cuda` builds use device 0 automatically for at least 7.14 GB free.
+/// `--device cpu` and `FIFI_SENSENOVA_DECISION_CUDA=0` keep the trunk on the host.
+/// `--device cuda` and `FIFI_SENSENOVA_DECISION_CUDA=1` force the CUDA device.
 pub(crate) fn run(args: &[String]) -> Result<(), EngError> {
     let mut model: Option<PathBuf> = None;
     let mut device: Option<bool> = None;
@@ -748,7 +749,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), EngError> {
                     "Each question is one whole-sequence pass; the answer shape is the vendor's."
                 );
                 println!(
-                    "The trunk runs on the host by default. A build with native CUDA puts it on a CUDA device for --device cuda or FIFI_SENSENOVA_DECISION_CUDA=1."
+                    "Linux native CUDA builds use device 0 automatically for at least 7.14 GB free. Pass --device cpu or FIFI_SENSENOVA_DECISION_CUDA=0 to keep the host trunk. Pass --device cuda or FIFI_SENSENOVA_DECISION_CUDA=1 to force the device."
                 );
                 return Ok(());
             }
@@ -790,8 +791,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), EngError> {
     Ok(())
 }
 
-/// The environment switch of the device trunk: unset keeps the qualified default, `1` turns the
-/// trunk on and `0` off.
+/// The environment switch of the device trunk.
+/// Unset keeps the qualified default, `1` turns the trunk on, and `0` turns it off.
 pub(super) const ENV_SWITCH: &str = "FIFI_SENSENOVA_DECISION_CUDA";
 
 /// The raw value of the environment switch. The result is `None` for an unset switch.
@@ -805,32 +806,39 @@ fn switch_setting(raw: Option<&str>) -> Result<Option<bool>, EngError> {
     parse_tri_state_bool(ENV_SWITCH, raw, false).map_err(|message| bad(&message))
 }
 
-/// Puts the trunk of `engine` on a CUDA device for `--device cuda`. An unset `device` follows
-/// the switch. Every other choice keeps the trunk on the host.
+/// Resolves the device choice from the CLI flag, the environment switch, and the default.
+/// The CLI flag takes priority over the switch, and both take priority over `default`.
+fn resolve_device_choice(
+    device: Option<bool>,
+    raw: Option<&str>,
+    default: impl FnOnce() -> bool,
+) -> Result<bool, EngError> {
+    match device {
+        Some(on) => Ok(on),
+        None => Ok(switch_setting(raw)?.unwrap_or_else(default)),
+    }
+}
+
+/// Puts the trunk of `engine` on CUDA device 0 for the resolved device choice.
+/// An unset flag and switch follow `qualified_default`.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn with_device(
     mut engine: DecisionEngine,
     device: Option<bool>,
 ) -> Result<DecisionEngine, EngError> {
     use super::decision_device::{DecisionDevice, qualified_default};
-    let on = match device {
-        Some(on) => on,
-        None => switch_setting(switch_raw().as_deref())?.unwrap_or_else(qualified_default),
-    };
+    let on = resolve_device_choice(device, switch_raw().as_deref(), qualified_default)?;
     engine.device = on
         .then(|| DecisionDevice::open(&engine.weights))
         .transpose()?;
     Ok(engine)
 }
 
-/// The trunk of a build without native CUDA on Linux. `--device cuda` is a refusal there, and so
-/// is a switch that asks for the device. Every other choice keeps the trunk on the host.
+/// The trunk of a build without native CUDA on Linux.
+/// `--device cuda` and a truthy switch return a refusal.
 #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
 fn with_device(engine: DecisionEngine, device: Option<bool>) -> Result<DecisionEngine, EngError> {
-    let on = match device {
-        Some(on) => on,
-        None => switch_setting(switch_raw().as_deref())?.unwrap_or(false),
-    };
+    let on = resolve_device_choice(device, switch_raw().as_deref(), || false)?;
     if on {
         return Err(bad(&format!(
             "--device cuda and {ENV_SWITCH}=1 need a build with the native CUDA feature on Linux"
@@ -871,6 +879,29 @@ mod tests {
             assert!(matches!(switch_setting(raw), Ok(None)), "{raw:?}");
         }
         assert!(switch_setting(Some("maybe")).is_err());
+    }
+
+    /// CLI flags override the environment switch, and both override `default` without calling it.
+    #[test]
+    fn resolve_device_choice_honors_flag_env_and_default() {
+        let unused = || panic!("default must not run");
+        assert!(!resolve_device_choice(Some(false), Some("1"), unused).unwrap());
+        assert!(!resolve_device_choice(Some(false), Some("maybe"), unused).unwrap());
+        assert!(resolve_device_choice(Some(true), Some("0"), unused).unwrap());
+        for word in ["0", "false", "off"] {
+            assert!(!resolve_device_choice(None, Some(word), unused).unwrap());
+        }
+        for word in ["1", "true", "on"] {
+            assert!(resolve_device_choice(None, Some(word), unused).unwrap());
+        }
+        for raw in [None, Some(""), Some("  ")] {
+            assert!(resolve_device_choice(None, raw, || true).unwrap());
+            assert!(!resolve_device_choice(None, raw, || false).unwrap());
+        }
+        assert!(matches!(
+            resolve_device_choice(None, Some("maybe"), unused),
+            Err(EngError::BadRequest(_))
+        ));
     }
 
     fn codes() -> Vec<String> {

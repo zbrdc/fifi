@@ -41,10 +41,22 @@ use crate::{
 
 use super::weights::{Layer, Mixer};
 
-/// The value of an unset switch. No target has a qualification record for the trunk, so the
-/// default is off everywhere.
+/// Exact staged weight bytes of the pinned Decision-4B BF16 trunk.
+/// The sum covers 24 recurrent blocks, 8 attention blocks, and the output norm.
+pub(crate) const STAGED_WEIGHT_BYTES: usize = 7_142_027_264;
+
+/// Returns true for a device whose free memory holds the staged trunk weights.
+pub(crate) fn fits_staged_weights(free_bytes: usize) -> bool {
+    free_bytes >= STAGED_WEIGHT_BYTES
+}
+
+/// The value of an unset switch on Linux `native-cuda` builds.
+/// Returns true for a visible device 0 with enough free memory for the staged weights.
+/// Returns false for a missing device, a failed memory query, or insufficient free memory.
 pub(crate) fn qualified_default() -> bool {
-    false
+    matches!(crate::kernels::cuda::device_count(), Ok(count) if count > 0)
+        && crate::kernels::cuda::memory_info_first_device()
+            .is_ok_and(|(free, _)| fits_staged_weights(free))
 }
 
 /// Threads of the parallel file read of one staged tensor.
@@ -749,7 +761,10 @@ impl DecisionDevice {
 
 #[cfg(test)]
 mod tests {
-    use super::{EngError, MAX_ROWS, check_tokens};
+    use super::{
+        EngError, MAX_ROWS, STAGED_WEIGHT_BYTES, check_tokens, fits_staged_weights,
+        qualified_default,
+    };
 
     /// The row cap is a refusal by name at the first count above it. The last count below passes.
     #[test]
@@ -762,5 +777,28 @@ mod tests {
             text.contains(&MAX_ROWS.to_string()) && text.contains("--device cpu"),
             "{text}"
         );
+    }
+
+    /// Free memory below the staged weight byte count stays on the host trunk.
+    #[test]
+    fn fits_staged_weights_checks_the_threshold() {
+        assert_eq!(
+            24 * 225_923_840 + 8 * 214_980_608 + 10_240,
+            STAGED_WEIGHT_BYTES
+        );
+        assert!(!fits_staged_weights(0));
+        assert!(!fits_staged_weights(6 * (1 << 30)));
+        assert!(!fits_staged_weights(STAGED_WEIGHT_BYTES - 1));
+        assert!(fits_staged_weights(STAGED_WEIGHT_BYTES));
+        assert!(fits_staged_weights(STAGED_WEIGHT_BYTES + 1));
+        assert!(fits_staged_weights(16 * (1 << 30)));
+    }
+
+    /// On a live CUDA host, `qualified_default` matches the free-memory threshold on device 0.
+    #[test]
+    #[ignore = "needs a CUDA device"]
+    fn qualified_default_matches_first_device_free_memory() {
+        let (free, _) = crate::kernels::cuda::memory_info_first_device().unwrap();
+        assert_eq!(qualified_default(), fits_staged_weights(free));
     }
 }
