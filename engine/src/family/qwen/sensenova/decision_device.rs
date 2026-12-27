@@ -44,13 +44,8 @@ use crate::{
 
 use std::sync::Arc;
 
+pub(crate) use super::decision::{ACTIVATION_HEADROOM_BYTES, STAGED_WEIGHT_BYTES};
 use super::weights::{Layer, Mixer};
-
-/// Exact staged weight bytes of the pinned Decision-4B BF16 trunk.
-/// The sum covers 24 recurrent blocks, 8 attention blocks, and the output norm.
-pub(crate) const STAGED_WEIGHT_BYTES: usize = 7_142_027_264;
-/// Minimum free device memory kept above staged weights for activation buffers.
-pub(crate) const ACTIVATION_HEADROOM_BYTES: usize = 256 * 1024 * 1024;
 
 /// Returns true for a device whose free memory holds the staged trunk weights.
 pub(crate) fn fits_staged_weights(free_bytes: usize) -> bool {

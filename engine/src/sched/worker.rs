@@ -2313,15 +2313,17 @@ fn run_decision_job<E: ExecutorOps>(
         return EngineState::Ready;
     }
     if generation.cancel.load(Ordering::SeqCst) {
+        let _ = state.send(JobState::at_job_end(&generation.sampler, None, None));
+        let _ = decision.reply.send(Ok(None));
         send_cancelled(events, 0);
         return EngineState::Ready;
     }
     let result = executor.decision(&decision.request, &generation.cancel);
     let _ = state.send(JobState::at_job_end(&generation.sampler, None, None));
     match result {
-        Ok(output) => {
+        Ok(Some(output)) => {
             let prompt_tokens = output.input_tokens;
-            let _ = decision.reply.send(Ok(output));
+            let _ = decision.reply.send(Ok(Some(output)));
             send_terminal(
                 events,
                 JobEvent::Finished(JobUsage {
@@ -2337,6 +2339,10 @@ fn run_decision_job<E: ExecutorOps>(
                     layer_visits: None,
                 }),
             );
+        }
+        Ok(None) => {
+            let _ = decision.reply.send(Ok(None));
+            send_cancelled(events, 0);
         }
         Err(error) => {
             let _ = decision.reply.send(Err(error.clone()));

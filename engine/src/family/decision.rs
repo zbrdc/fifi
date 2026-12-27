@@ -29,7 +29,7 @@ pub(crate) trait DecisionRunner: Send + 'static {
         &mut self,
         request: &DecisionRequest,
         cancel: &AtomicBool,
-    ) -> Result<DecisionOutput, EngError>;
+    ) -> Result<Option<DecisionOutput>, EngError>;
 
     fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
         None

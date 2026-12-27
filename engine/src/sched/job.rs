@@ -616,8 +616,8 @@ pub(crate) struct ScoreJob {
     pub(crate) reply: ScoreReplySender,
 }
 
-/// The one-shot result of a decision job and the channel that carries it.
-pub(crate) type DecisionResult = std::result::Result<DecisionOutput, EngError>;
+/// The one-shot result of a decision job (`Ok(None)` on cancellation) and its channel.
+pub(crate) type DecisionResult = std::result::Result<Option<DecisionOutput>, EngError>;
 pub(crate) type DecisionReply = oneshot::Receiver<DecisionResult>;
 type DecisionReplySender = oneshot::Sender<DecisionResult>;
 /// A submitted decision job, its event handle, and the one-shot reply receiver.

@@ -93,6 +93,11 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
             return Err(err);
         }
     };
+    let Some(output) = output else {
+        let err = bad("decision: request cancelled");
+        log.fail(&err, 0);
+        return Err(err);
+    };
     log.set_job_state(handle.take_state());
     let usage = Usage::new(output.input_tokens, 0, 0);
     log.done(
@@ -108,9 +113,9 @@ async fn reply(state: &AppState, tenant: &TenantId, body: Body) -> Result<Respon
 
 async fn await_decision(
     handle: &mut crate::sched::job::JobHandle,
-    received: tokio::sync::oneshot::Receiver<Result<DecisionOutput, EngError>>,
+    received: crate::sched::job::DecisionReply,
     log: &mut RequestLog,
-) -> Result<(DecisionOutput, JobUsage), ServerError> {
+) -> Result<(Option<DecisionOutput>, JobUsage), ServerError> {
     let finished = loop {
         match handle.events.recv().await {
             Some(JobEvent::Started) => log.started(),
@@ -149,19 +154,33 @@ async fn await_decision(
 #[cfg(test)]
 mod tests {
     use crate::EngError;
-    use crate::family::decision::{DecisionOutput, DecisionRequest};
-    use crate::family::executor::{DecodeBatch, ExecutorOps, GenerationState};
+    use crate::family::decision::{DecisionOutput, DecisionRequest, DecisionRunner};
+    use crate::family::executor::{DecisionAdapter, ExecutorOps, GenerationState};
     use crate::sched::worker::{Engine, EngineState, spawn_engine};
     use crate::server::contract::{assert_pointer, assert_schema};
-    use crate::server::reqlog::{RecentRing, Sink};
     use crate::server::router::router;
     use crate::server::state::AppState;
     use crate::server::testkit;
+    use crate::tokenizer::DecodeBatch;
     use axum::Router;
     use axum::body::Body;
     use axum::http::{Request, StatusCode, header};
     use serde_json::{Value, json};
     use std::sync::{Arc, Mutex, atomic::AtomicBool};
+
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     struct FakeDecisionExec {
         reject_vision: bool,
@@ -182,9 +201,9 @@ mod tests {
             &mut self,
             request: &DecisionRequest,
             cancel: &AtomicBool,
-        ) -> Result<DecisionOutput, EngError> {
+        ) -> Result<Option<DecisionOutput>, EngError> {
             if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(EngError::Cancelled);
+                return Ok(None);
             }
             if self.reject_vision && request.payload.get("images").is_some() {
                 return Err(EngError::BadRequest(
@@ -202,7 +221,7 @@ mod tests {
                     "sensenova-decision: questions must be a nonempty object".into(),
                 ));
             }
-            Ok(DecisionOutput {
+            Ok(Some(DecisionOutput {
                 body: json!({
                     "model": "SenseNova-Decision",
                     "answers": {
@@ -224,7 +243,7 @@ mod tests {
                     "usage": {"input_tokens": 42, "output_tokens": 0}
                 }),
                 input_tokens: 42,
-            })
+            }))
         }
 
         fn history<'s>(&self, _st: &'s Self::Session) -> &'s [u32] {
@@ -263,25 +282,23 @@ mod tests {
                 (),
             ))
         })
+        .expect("spawn decision engine")
     }
 
-    fn app_with_log(engine: &Engine) -> (Router, Arc<Mutex<Vec<String>>>, Arc<RecentRing>) {
+    fn app_with_log(engine: &Engine) -> (Router, LogCapture) {
         testkit::wait_for_state(&engine.handle(), EngineState::Ready);
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let captured = Arc::clone(&lines);
-        let sink: Sink = Arc::new(move |line: &str| {
-            captured.lock().unwrap().push(line.to_string());
-        });
+        let capture = LogCapture::default();
         let entry = testkit::entry("dec", "sensenova-decision-4b", engine, 32_768);
-        let state = Arc::new(AppState::new(testkit::API_KEY, vec![entry]).with_request_log(sink));
-        let ring = state.recent_ring();
-        (router(state), lines, ring)
+        let state = Arc::new(
+            AppState::new(testkit::API_KEY, vec![entry]).with_request_log(capture.clone()),
+        );
+        (router(state), capture)
     }
 
     #[tokio::test]
     async fn decision_route_serves_and_matches_contract() {
         let engine = decision_engine();
-        let (app, lines, _ring) = app_with_log(&engine);
+        let (app, capture) = app_with_log(&engine);
         let payload = json!({
             "model": "sensenova-decision-4b",
             "x-engine": "dec",
@@ -305,9 +322,10 @@ mod tests {
         assert_eq!(body["answers"]["q1"]["choice"], "phishing");
         assert_eq!(body["usage"]["input_tokens"], 42);
 
-        let recorded = lines.lock().unwrap();
-        assert_eq!(recorded.len(), 1);
-        let row: Value = serde_json::from_str(&recorded[0]).unwrap();
+        let raw = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 1, "{raw}");
+        let row: Value = serde_json::from_str(lines[0]).unwrap();
         assert_eq!(row["endpoint"], "/v1/decision");
         assert_eq!(row["prompt_tokens"], 42);
 
@@ -347,7 +365,7 @@ mod tests {
     #[tokio::test]
     async fn decision_route_requires_auth_and_rejects_bad_requests() {
         let engine = decision_engine();
-        let (app, _, _) = app_with_log(&engine);
+        let (app, _) = app_with_log(&engine);
 
         let (status, _, _) = testkit::send(
             &app,
@@ -428,17 +446,40 @@ mod tests {
     }
 
     #[test]
-    fn decision_executor_honors_cancel_flag() {
-        let mut exec = FakeDecisionExec {
-            reject_vision: true,
-        };
-        let cancel = AtomicBool::new(true);
+    fn decision_executor_and_adapter_honor_contract() {
+        struct StubRunner;
+        impl DecisionRunner for StubRunner {
+            fn run_decision(
+                &mut self,
+                _request: &DecisionRequest,
+                cancel: &AtomicBool,
+            ) -> Result<Option<DecisionOutput>, EngError> {
+                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                Ok(Some(DecisionOutput {
+                    body: json!({"model": "m", "answers": {}, "usage": {"input_tokens": 1, "output_tokens": 0}}),
+                    input_tokens: 1,
+                }))
+            }
+        }
+        let mut adapter = DecisionAdapter(StubRunner);
+        assert!(adapter.supports_decision());
+        assert!(!adapter.supports_score());
+        assert!(!adapter.enforces_output_constraints());
+        assert!(adapter.resource_ledger_arc().is_none());
+        assert!(adapter.check_prompt(1).is_err());
+        assert!(adapter.prefill(&mut (), &[1]).is_err());
         let req = DecisionRequest {
             payload: json!({"state": "hi", "questions": {"q": {"type": "noul"}}}),
         };
         assert!(matches!(
-            exec.decision(&req, &cancel),
-            Err(EngError::Cancelled)
+            adapter.decision(&req, &AtomicBool::new(true)),
+            Ok(None)
+        ));
+        assert!(matches!(
+            adapter.decision(&req, &AtomicBool::new(false)),
+            Ok(Some(_))
         ));
     }
 }

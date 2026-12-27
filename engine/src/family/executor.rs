@@ -626,12 +626,12 @@ pub(crate) trait ExecutorOps {
         false
     }
     /// Answers one structured decision request serialized on the engine worker thread.
-    /// The default returns an explicit capability refusal.
+    /// Returns `Ok(None)` on cancellation. The default returns an explicit capability refusal.
     fn decision(
         &mut self,
         _request: &crate::family::decision::DecisionRequest,
         _cancel: &AtomicBool,
-    ) -> Result<crate::family::decision::DecisionOutput> {
+    ) -> Result<Option<crate::family::decision::DecisionOutput>> {
         Err(EngError::BadRequest(
             "this executor does not support decision requests".into(),
         ))
@@ -2877,7 +2877,7 @@ impl<R: crate::family::decision::DecisionRunner> ExecutorOps for DecisionAdapter
         &mut self,
         request: &crate::family::decision::DecisionRequest,
         cancel: &AtomicBool,
-    ) -> Result<crate::family::decision::DecisionOutput> {
+    ) -> Result<Option<crate::family::decision::DecisionOutput>> {
         self.0.run_decision(request, cancel)
     }
 
@@ -2967,7 +2967,7 @@ where
         &mut self,
         request: &crate::family::decision::DecisionRequest,
         cancel: &AtomicBool,
-    ) -> Result<crate::family::decision::DecisionOutput> {
+    ) -> Result<Option<crate::family::decision::DecisionOutput>> {
         match self {
             Self::Plain(a) => a.decision(request, cancel),
             Self::Spec(b) => b.decision(request, cancel),

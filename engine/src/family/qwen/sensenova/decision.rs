@@ -61,6 +61,12 @@ pub(crate) const KIND: &str = "sensenova-decision";
 const BLOCKS: usize = 32;
 /// Decision 4B, in the field order of the Loop family's geometry pin.
 const DECISION_4B_GEOMETRY: [usize; 11] = [2560, 9216, 16, 4, 256, 16, 128, 32, 128, 4, 248_320];
+/// Exact staged weight bytes of the pinned Decision-4B BF16 trunk.
+/// The sum covers 24 recurrent blocks, 8 attention blocks, and the output norm.
+pub(crate) const STAGED_WEIGHT_BYTES: usize = 7_142_027_264;
+/// Minimum free device memory kept above staged weights for activation buffers.
+pub(crate) const ACTIVATION_HEADROOM_BYTES: usize = 256 * 1024 * 1024;
+
 pub(crate) const LIMITS: GgufLimits = GgufLimits {
     max_header_bytes: 32 << 20,
     max_tensor_bytes: 8 << 30,
@@ -709,24 +715,25 @@ impl DecisionEngine {
         request: &Value,
     ) -> Result<Value, EngError> {
         let cancel = AtomicBool::new(false);
-        self.infer_with_cancel(projector, request, &cancel)
+        self.infer_with_cancel(projector, request, &cancel)?
             .map(|(body, _)| body)
+            .ok_or_else(|| bad("request cancelled"))
     }
 
-    /// Answers every question of `request`, stopping between questions on cancellation.
+    /// Answers every question of `request`, returning `Ok(None)` on cancellation.
     pub(crate) fn infer_with_cancel(
         &self,
         projector: &mut impl Projector<Weight = GgufMatrix>,
         request: &Value,
         cancel: &AtomicBool,
-    ) -> Result<(Value, u32), EngError> {
+    ) -> Result<Option<(Value, u32)>, EngError> {
         let (state, questions) = questions(request)?;
         let mut answers = Map::with_capacity(questions.len());
         let mut input_tokens = 0u64;
         let tokenizer = self.tokenizer.tokenizer();
         for (name, question) in questions {
             if cancel.load(Ordering::SeqCst) {
-                return Err(EngError::Cancelled);
+                return Ok(None);
             }
             let tokens = tokenizer.encode(&render(&state, &question, &self.weights.codes)?)?;
             // The readout is the prompt's last token.
@@ -753,7 +760,10 @@ impl DecisionEngine {
             "answers": Value::Object(answers),
             "usage": {"input_tokens": input_tokens, "output_tokens": 0},
         });
-        Ok((body, u32::try_from(input_tokens).unwrap_or(u32::MAX)))
+        Ok(Some((
+            body,
+            u32::try_from(input_tokens).unwrap_or(u32::MAX),
+        )))
     }
 
     fn resource_ledger(&self) -> Option<Arc<ResourceLedger>> {
@@ -813,11 +823,11 @@ impl DecisionRunner for DecisionExecutor {
         &mut self,
         request: &DecisionRequest,
         cancel: &AtomicBool,
-    ) -> Result<DecisionOutput, EngError> {
-        let (body, input_tokens) =
-            self.engine
-                .infer_with_cancel(&mut self.projector, &request.payload, cancel)?;
-        Ok(DecisionOutput { body, input_tokens })
+    ) -> Result<Option<DecisionOutput>, EngError> {
+        Ok(self
+            .engine
+            .infer_with_cancel(&mut self.projector, &request.payload, cancel)?
+            .map(|(body, input_tokens)| DecisionOutput { body, input_tokens }))
     }
 
     fn resource_ledger_arc(&self) -> Option<Arc<ResourceLedger>> {
@@ -943,7 +953,7 @@ fn switch_raw() -> Option<String> {
 
 /// The setting of the environment switch for its raw value. The result is `None` for an unset
 /// or blank switch. An unknown word is `BadRequest`.
-fn switch_setting(raw: Option<&str>) -> Result<Option<bool>, EngError> {
+pub(crate) fn switch_setting(raw: Option<&str>) -> Result<Option<bool>, EngError> {
     parse_tri_state_bool(ENV_SWITCH, raw, false).map_err(|message| bad(&message))
 }
 
@@ -965,7 +975,7 @@ fn resolve_device_choice(
 /// Explicit `FIFI_SENSENOVA_DECISION_CUDA=1` returns errors without fallback.
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]
 fn with_device_for_serve(mut engine: DecisionEngine) -> Result<DecisionEngine, EngError> {
-    use super::decision_device::DecisionDevice;
+    use super::decision_device::{DecisionDevice, qualified_default};
     let explicit = switch_setting(switch_raw().as_deref())?;
     match explicit {
         Some(false) => Ok(engine),
@@ -974,6 +984,12 @@ fn with_device_for_serve(mut engine: DecisionEngine) -> Result<DecisionEngine, E
             Ok(engine)
         }
         None => {
+            if !qualified_default() {
+                eprintln!(
+                    "sensenova-decision: CUDA device unavailable or below headroom; falling back to CPU"
+                );
+                return Ok(engine);
+            }
             match DecisionDevice::open(&engine.weights) {
                 Ok(dev) => engine.device = Some(dev),
                 Err(err @ (EngError::MemoryPlan(_) | EngError::Backend { .. })) => {

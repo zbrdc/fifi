@@ -366,7 +366,7 @@ pub(crate) fn check_sensenova_tokenizer_path(
         return Ok(());
     }
     Err(StartupError(format!(
-        "the {SENSENOVA_FAMILY} family uses the embedded GGUF tokenizer; use the model path (or the first shard of the model) instead of {}",
+        "this family uses the embedded GGUF tokenizer; use the model path (or the first shard of the model) instead of {}",
         tokenizer.display()
     )))
 }

@@ -2243,6 +2243,19 @@ fn plan_sensenova_demand_with(
     })
 }
 
+fn resolve_decision_cuda_mode(
+    raw: Option<&str>,
+    cuda_compiled: bool,
+    free_device_bytes: Option<u64>,
+    required_bytes: u64,
+) -> Result<bool, EngError> {
+    let explicit = sensenova::decision::switch_setting(raw)?;
+    Ok(match explicit {
+        Some(on) => on,
+        None => cuda_compiled && free_device_bytes.is_none_or(|free| free >= required_bytes),
+    })
+}
+
 fn plan_sensenova_decision_demand(
     engine: &EngineConfig,
     budget: PhysicalAdmissionBudget,
@@ -2256,11 +2269,25 @@ fn plan_sensenova_decision_demand(
     let (total_weight_bytes, _, expansion, _, _) =
         account_gguf_split_tensors(weights.header(), None, &[], false)
             .map_err(|e| map_eng_err(engine, e))?;
-    #[cfg(all(feature = "native-cuda", target_os = "linux"))]
-    let use_cuda = std::env::var("FIFI_SENSENOVA_DECISION_CUDA").as_deref() != Ok("0");
-    #[cfg(not(all(feature = "native-cuda", target_os = "linux")))]
-    let use_cuda = false;
-    let host_demand = total_weight_bytes.saturating_add(expansion);
+    let staged_bytes = sensenova::decision::STAGED_WEIGHT_BYTES as u64;
+    let headroom = sensenova::decision::ACTIVATION_HEADROOM_BYTES as u64;
+    let raw = std::env::var("FIFI_SENSENOVA_DECISION_CUDA").ok();
+    let use_cuda = resolve_decision_cuda_mode(
+        raw.as_deref(),
+        cfg!(all(feature = "native-cuda", target_os = "linux")),
+        budget.free_device_bytes,
+        staged_bytes.saturating_add(headroom),
+    )
+    .map_err(|e| map_eng_err(engine, e))?;
+    let host_embd_bytes = weights
+        .header()
+        .tensor("token_embd.weight")
+        .map_or(0, |info| info.byte_len());
+    let host_demand = if use_cuda {
+        host_embd_bytes
+    } else {
+        total_weight_bytes.saturating_add(expansion)
+    };
     if !use_cuda
         && let Some(host_avail) = budget.host_available_bytes
         && host_avail < host_demand
@@ -2277,15 +2304,48 @@ fn plan_sensenova_decision_demand(
         referenced_files: files.unique_files.clone(),
         unique_file_bytes: files.unique_bytes,
         deduplicated_links: files.deduplicated_links,
-        weights_device_bytes: if use_cuda { total_weight_bytes } else { 0 },
+        weights_device_bytes: if use_cuda { staged_bytes } else { 0 },
         expansion_and_repack_bytes: 0,
         inference_state_bytes: 0,
         workspace_and_peak_bytes: 0,
         persistent_and_staging_bytes: 0,
         host_pinned_and_staging_bytes: 0,
-        host_persistent_bytes: if use_cuda { 0 } else { host_demand },
-        headroom_bytes: if use_cuda { 256 * 1024 * 1024 } else { 0 },
+        host_persistent_bytes: host_demand,
+        headroom_bytes: if use_cuda { headroom } else { 0 },
     })
+}
+
+#[cfg(test)]
+mod decision_admission_tests {
+    use super::resolve_decision_cuda_mode;
+
+    #[test]
+    fn decision_cuda_mode_honors_tri_state_and_vram_fallback() {
+        let req = 7_410_462_720u64;
+        for word in ["0", "false", "off"] {
+            assert_eq!(
+                resolve_decision_cuda_mode(Some(word), true, Some(req * 2), req).unwrap(),
+                false
+            );
+        }
+        assert_eq!(
+            resolve_decision_cuda_mode(Some("1"), true, Some(1024), req).unwrap(),
+            true
+        );
+        assert_eq!(
+            resolve_decision_cuda_mode(None, true, Some(req - 1), req).unwrap(),
+            false
+        );
+        assert_eq!(
+            resolve_decision_cuda_mode(None, true, Some(req), req).unwrap(),
+            true
+        );
+        assert_eq!(
+            resolve_decision_cuda_mode(None, false, Some(req * 2), req).unwrap(),
+            false
+        );
+        assert!(resolve_decision_cuda_mode(Some("maybe"), true, Some(req), req).is_err());
+    }
 }
 
 fn sensenova_cuda_kv_and_recurrent(
