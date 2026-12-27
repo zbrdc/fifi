@@ -203,7 +203,7 @@ impl DormantBlockTracker {
 
     /// Seeds tracker state for `committed_tokens` all-hot blocks (used after importing a
     /// resident prefix snapshot directly onto device buffers).
-    #[cfg(feature = "native-cuda")]
+    #[cfg(any(test, feature = "native-cuda"))]
     pub(crate) fn seed_hot(&mut self, committed_tokens: usize) {
         let num_blocks = committed_tokens.div_ceil(self.config.block_tokens);
         self.committed_tokens = committed_tokens;
@@ -214,7 +214,7 @@ impl DormantBlockTracker {
     }
 
     /// Marks `block` as `CappedStub { chunk_id }` after an external pool victim eviction.
-    #[cfg(feature = "native-cuda")]
+    #[cfg(any(test, feature = "native-cuda"))]
     pub(crate) fn mark_capped(&mut self, block: usize, chunk_id: [u8; 32]) {
         if let Some(res) = self.residencies.get_mut(block) {
             *res = BlockResidency::CappedStub { chunk_id };
