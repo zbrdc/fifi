@@ -1188,6 +1188,16 @@ impl Sampler {
                 self.apply_modifiers(&mut working);
             }
             let tok = match bitmask {
+                Some(mask)
+                    if !mask.has_any_allowed_in(working.len())
+                        && matches!(self.grammar_phase(), Some(GrammarPhase::Constrained)) =>
+                {
+                    let eos = self.empty_grammar_mask_eos(working.len())?;
+                    let eos_logit = working[eos as usize];
+                    working.fill(f32::NEG_INFINITY);
+                    working[eos as usize] = eos_logit;
+                    eos
+                }
                 Some(mask) => {
                     mask.apply_to_logits(&mut working);
                     if working.len() > mask.vocab {
@@ -1273,6 +1283,30 @@ impl Sampler {
         } else {
             Ok(self.sample_with_keep(logits)?.0)
         }
+    }
+
+    fn empty_grammar_mask_eos(&mut self, vocab: usize) -> Result<u32, EngError> {
+        let Some(eos) = self
+            .grammar
+            .as_ref()
+            .map(LazyGrammarController::eos_token_id)
+        else {
+            return Err(EngError::BadRequest(
+                "the active mask removed every vocabulary token".to_owned(),
+            ));
+        };
+        if (eos as usize) >= vocab || self.banned_tokens.contains(&eos) {
+            return Err(EngError::BadRequest(
+                "the active mask removed every vocabulary token".to_owned(),
+            ));
+        }
+        if self.capture.is_some() {
+            // Forced deterministic single-token fallback consumes zero RNG state even on stochastic samplers.
+            let mut obs = SampleObservation::default();
+            obs.fill_greedy(eos);
+            self.record(&obs);
+        }
+        Ok(eos)
     }
 
     fn sample_masked(&mut self, masked_logits: &[f32]) -> Result<u32, EngError> {
@@ -5956,17 +5990,152 @@ mod open_draw_tests {
             }
         }
 
-        // Empty allowed set fails cleanly with BadRequest.
+        // Empty allowed set falls back to EOS when unbanned and in-vocab, and fails with
+        // BadRequest when EOS is banned.
         let empty_ctrl = LazyGrammarController::new(
             LazyGrammarConfig::new(vocab, eos, vec![]),
             AllowedTokenSet::new(vec![], vec![]),
         )
         .into_boxed();
         let mut empty_sampler = Sampler::greedy().with_lazy_grammar(empty_ctrl);
-        let err = empty_sampler
+        assert_eq!(empty_sampler.sample(&logits).unwrap(), eos);
+        assert_eq!(empty_sampler.grammar_phase(), Some(&GrammarPhase::Finished));
+
+        let banned_ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(vocab, eos, vec![]),
+            AllowedTokenSet::new(vec![], vec![]),
+        )
+        .into_boxed();
+        let mut banned_sampler = Sampler::greedy().with_lazy_grammar(banned_ctrl);
+        banned_sampler.set_banned_tokens(&[eos]);
+        let err = banned_sampler
             .sample(&logits)
-            .expect_err("all-masked logits must fail");
+            .expect_err("all-masked logits with banned EOS must fail");
         assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
+    }
+
+    #[test]
+    fn empty_grammar_mask_falls_back_to_eos_and_respects_bans_and_non_finite_logits() {
+        use crate::EngError;
+        use crate::tokenizer::GrammarPhase;
+
+        let vocab = 8usize;
+        let eos = 7u32;
+        let logits = [0.2f32, 1.5, 0.4, 3.0, -0.5, 0.0, 2.0, -1.0];
+
+        // Greedy and stochastic samplers both fall back to EOS, latch margin, record logprob 0.0
+        // and greedy capture observation, and advance grammar phase to Finished.
+        for params in [
+            SamplingParams::greedy(),
+            SamplingParams::new(0.8, 0.9, 2).unwrap(),
+        ] {
+            let ctrl = LazyGrammarController::new(
+                LazyGrammarConfig::new(vocab, eos, vec![]),
+                AllowedTokenSet::new(vec![], vec![]),
+            )
+            .into_boxed();
+            let mut s = Sampler::new(params, 17)
+                .with_logprobs(Some(2))
+                .unwrap()
+                .with_lazy_grammar(ctrl);
+            let cap = s.arm_capture(4);
+            let tok = s.sample(&logits).unwrap();
+            assert_eq!(tok, eos);
+            assert_eq!(s.grammar_phase(), Some(&GrammarPhase::Finished));
+            assert_eq!(s.first_top2_margin(), Some(3.0 - 2.0));
+            let lps = s.take_logprobs();
+            assert_eq!(lps.len(), 1);
+            assert_eq!(lps[0].token_id, eos);
+            assert_eq!(lps[0].logprob, 0.0);
+            assert_eq!(lps[0].top_logprobs, vec![(eos, 0.0)]);
+            let buf = cap.lock().unwrap();
+            assert_eq!(buf.positions.len(), 1);
+            assert_eq!(buf.positions[0].token, eos);
+            assert_eq!(buf.positions[0].kept, 1);
+            assert!(buf.positions[0].greedy);
+        }
+
+        // An allowed bit solely above logits.len() still triggers EOS fallback.
+        let high_ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(vocab + 8, eos, vec![]),
+            AllowedTokenSet::new(vec![(vocab + 1) as u32], vec![]),
+        )
+        .into_boxed();
+        let mut high_sampler = Sampler::greedy().with_lazy_grammar(high_ctrl);
+        assert_eq!(high_sampler.sample(&logits).unwrap(), eos);
+        assert_eq!(high_sampler.grammar_phase(), Some(&GrammarPhase::Finished));
+
+        // Banned EOS and out-of-vocab EOS both return BadRequest without corrupting grammar.
+        let ban_ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(vocab, eos, vec![]),
+            AllowedTokenSet::new(vec![], vec![]),
+        )
+        .into_boxed();
+        let mut ban_sampler = Sampler::greedy().with_lazy_grammar(ban_ctrl);
+        ban_sampler.set_banned_tokens(&[eos]);
+        let ban_err = ban_sampler.sample(&logits).unwrap_err();
+        assert!(matches!(ban_err, EngError::BadRequest(_)), "{ban_err:?}");
+        assert_eq!(
+            ban_sampler.grammar_phase(),
+            Some(&GrammarPhase::Constrained)
+        );
+
+        let oov_ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(vocab, vocab as u32, vec![]),
+            AllowedTokenSet::new(vec![], vec![]),
+        )
+        .into_boxed();
+        let mut oov_sampler = Sampler::greedy().with_lazy_grammar(oov_ctrl);
+        let oov_err = oov_sampler.sample(&logits).unwrap_err();
+        assert!(matches!(oov_err, EngError::BadRequest(_)), "{oov_err:?}");
+
+        // Out-of-vocab forced trigger token must still return BadRequest rather than emitting EOS.
+        let bad_trig_ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(vocab, eos, vec![0, vocab as u32]).with_bound_token(0),
+            AllowedTokenSet::new(vec![], vec![]),
+        )
+        .into_boxed();
+        let mut bad_trig_sampler = Sampler::greedy().with_lazy_grammar(bad_trig_ctrl);
+        assert_eq!(
+            bad_trig_sampler
+                .sample(&[5.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+                .unwrap(),
+            0
+        );
+        assert!(matches!(
+            bad_trig_sampler.grammar_phase(),
+            Some(GrammarPhase::ForcingTrigger { next_idx: 1 })
+        ));
+        let trig_err = bad_trig_sampler.sample(&logits).unwrap_err();
+        assert!(matches!(trig_err, EngError::BadRequest(_)), "{trig_err:?}");
+        assert!(matches!(
+            bad_trig_sampler.grammar_phase(),
+            Some(GrammarPhase::ForcingTrigger { next_idx: 1 })
+        ));
+
+        // Non-finite logits still fail with Backend even when the active mask is empty.
+        for bad in [
+            [f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [f32::INFINITY, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        ] {
+            let nf_ctrl = LazyGrammarController::new(
+                LazyGrammarConfig::new(vocab, eos, vec![]),
+                AllowedTokenSet::new(vec![], vec![]),
+            )
+            .into_boxed();
+            let mut nf_sampler = Sampler::greedy().with_lazy_grammar(nf_ctrl);
+            let nf_err = nf_sampler.sample(&bad).unwrap_err();
+            assert!(
+                matches!(
+                    nf_err,
+                    EngError::Backend {
+                        operation: "sample",
+                        ..
+                    }
+                ),
+                "{nf_err:?}"
+            );
+        }
     }
 
     #[test]

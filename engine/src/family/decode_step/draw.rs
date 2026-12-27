@@ -107,7 +107,7 @@ pub(crate) fn try_draw_masked_opt(
     let Some(mask) = sampler.next_grammar_bitmask()? else {
         return Ok(None);
     };
-    if mask.vocab < vocab {
+    if mask.vocab < vocab || !mask.has_any_allowed_in(vocab) {
         return Ok(None);
     }
     let Some(drawn) = draw(&mask, sampler)? else {

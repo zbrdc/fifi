@@ -1260,3 +1260,72 @@ fn atomic_window_prevalidates_bad_rows_and_propagates_sample_errors_atomically()
     assert_eq!(a.core.history(), [1, 2], "slot 0 history stays unmutated");
     assert_eq!(b.core.history(), [3, 4], "slot 1 history stays unmutated");
 }
+
+#[test]
+fn decode_window_handles_fully_masked_grammar_row_with_eos_fallback_and_isolated_abort() {
+    use crate::tokenizer::{
+        AllowedTokenSet, GrammarPhase, LazyGrammarConfig, LazyGrammarController,
+    };
+
+    let empty_ctrl = || {
+        LazyGrammarController::new(
+            LazyGrammarConfig::new(VOCAB, EOS, vec![]).with_reenter(false),
+            AllowedTokenSet::new(vec![], vec![]),
+        )
+        .into_boxed()
+    };
+
+    // (a) With EOS permitted, slot 1 falls back to EOS and finishes with Stop while slot 0 emits
+    // its normal token on both non-atomic and atomic windows.
+    for atomic in [false, true] {
+        let mut family = Rows::new(4);
+        family.atomic = atomic;
+        let mut s0 = session(&mut family, &[1]);
+        let mut s1 = session(&mut family, &[2]);
+        let mut g0 = generation(4);
+        let mut g1 = GenerationState::with_sampler(
+            IncrementalDecoder::new(&tokenizer()),
+            Sampler::greedy().with_lazy_grammar(empty_ctrl()),
+        )
+        .with_max_tokens(4);
+        let out = decode_window(
+            &mut family,
+            &mut [&mut s0, &mut s1],
+            &mut [&mut g0, &mut g1],
+        )
+        .expect("window");
+        let b0 = out[0].as_ref().expect("slot 0 ok");
+        let b1 = out[1].as_ref().expect("slot 1 ok");
+        assert_eq!(b0.tokens, vec![next_of(1)]);
+        assert_eq!(b0.finish, None);
+        assert_eq!(b1.tokens, vec![EOS]);
+        assert_eq!(b1.finish, Some(DecodeFinish::Stop));
+        assert_eq!(g1.sampler.grammar_phase(), Some(&GrammarPhase::Finished));
+    }
+
+    // (b) On a non-atomic window with EOS banned by min_tokens, only slot 1 aborts with
+    // BadRequest while slot 0 succeeds and slot 1 clears its temporary EOS ban.
+    let mut family = Rows::new(4);
+    let mut s0 = session(&mut family, &[1]);
+    let mut s1 = session(&mut family, &[2]);
+    let mut g0 = generation(4);
+    let mut g1 = GenerationState::with_sampler(
+        IncrementalDecoder::new(&tokenizer()),
+        Sampler::greedy().with_lazy_grammar(empty_ctrl()),
+    )
+    .with_max_tokens(4)
+    .with_min_tokens(1);
+    let out = decode_window(
+        &mut family,
+        &mut [&mut s0, &mut s1],
+        &mut [&mut g0, &mut g1],
+    )
+    .expect("non-atomic window");
+    let b0 = out[0].as_ref().expect("slot 0 must succeed");
+    assert_eq!(b0.tokens, vec![next_of(1)]);
+    assert_eq!(b0.finish, None);
+    let err1 = out[1].as_ref().expect_err("slot 1 must abort");
+    assert!(matches!(err1, EngError::BadRequest(_)), "{err1:?}");
+    assert!(!g1.sampler.has_logits_modifiers());
+    assert_eq!(g1.sampler.grammar_phase(), Some(&GrammarPhase::Constrained));
+}

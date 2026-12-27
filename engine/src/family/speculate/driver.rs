@@ -2399,4 +2399,87 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn speculator_rejects_drafts_and_stops_on_fully_masked_grammar_row() {
+        use crate::tokenizer::{
+            AllowedTokenSet, DecodeFinish, GrammarPhase, LazyGrammarConfig, LazyGrammarController,
+        };
+
+        let limits = Limits {
+            eos: &[7],
+            sampler_vocab: VOCAB,
+            context_limit: CONTEXT,
+        };
+        let make_ctrl = |eos: u32| {
+            LazyGrammarController::new(
+                LazyGrammarConfig::new(VOCAB, eos, vec![4]).with_reenter(false),
+                AllowedTokenSet::new(vec![], vec![]),
+            )
+            .into_boxed()
+        };
+
+        // Row 0 draws 4 (matching draft 0) and enters Constrained with an empty mask; row 1
+        // substitutes EOS 7, rejects remaining drafts [5, 6], and stops cleanly matching solo.
+        let mut lm_spec = Lm::new(Shape::Sharp);
+        let mut sess_spec = DecodeSession::default();
+        sess_spec
+            .prefill(&mut lm_spec, &PROMPT, CONTEXT)
+            .expect("prefill");
+        let mut gen_spec = generation(Sampler::greedy().with_lazy_grammar(make_ctrl(7)), 10);
+        let mut spec = Speculator::new(ScriptedDraft::new([4, 5, 6]), 3);
+        let spec_batch = spec
+            .decode(&mut sess_spec, &mut lm_spec, &mut gen_spec, &limits)
+            .expect("spec decode");
+        assert_eq!(spec_batch.tokens, vec![4, 7]);
+        assert_eq!(spec_batch.finish, Some(DecodeFinish::Stop));
+        assert_eq!(
+            gen_spec.sampler.grammar_phase(),
+            Some(&GrammarPhase::Finished)
+        );
+
+        let mut lm_solo = Lm::new(Shape::Sharp);
+        let mut sess_solo = DecodeSession::default();
+        sess_solo
+            .prefill(&mut lm_solo, &PROMPT, CONTEXT)
+            .expect("prefill");
+        let mut gen_solo = generation(Sampler::greedy().with_lazy_grammar(make_ctrl(7)), 10);
+        let mut solo_tokens = Vec::new();
+        loop {
+            let b = sess_solo
+                .decode(&mut lm_solo, &mut gen_solo, &limits)
+                .expect("solo decode");
+            solo_tokens.extend(b.tokens);
+            if b.finish.is_some() {
+                break;
+            }
+        }
+        assert_eq!(spec_batch.tokens, solo_tokens);
+        assert_eq!(
+            gen_spec.sampler.grammar_state_digest(),
+            gen_solo.sampler.grammar_state_digest()
+        );
+
+        // Negative control: out-of-vocab EOS fails row 1 with BadRequest and rolls back grammar
+        // state to pre-window Unconstrained without committing draft 0.
+        let mut lm_err = Lm::new(Shape::Sharp);
+        let mut sess_err = DecodeSession::default();
+        sess_err
+            .prefill(&mut lm_err, &PROMPT, CONTEXT)
+            .expect("prefill");
+        let mut gen_err = generation(
+            Sampler::greedy().with_lazy_grammar(make_ctrl(VOCAB as u32)),
+            10,
+        );
+        let pre_phase = gen_err.sampler.grammar_phase().cloned();
+        let pre_grammar = gen_err.sampler.grammar_state_digest();
+        let mut spec_err = Speculator::new(ScriptedDraft::new([4, 5, 6]), 3)
+            .with_rollback_ring(RecurrentRollbackRing::new(8).expect("ring"));
+        let err = spec_err
+            .decode(&mut sess_err, &mut lm_err, &mut gen_err, &limits)
+            .expect_err("unusable EOS on empty mask must fail");
+        assert!(matches!(err, EngError::BadRequest(_)), "{err:?}");
+        assert_eq!(gen_err.sampler.grammar_phase(), pre_phase.as_ref());
+        assert_eq!(gen_err.sampler.grammar_state_digest(), pre_grammar);
+    }
 }

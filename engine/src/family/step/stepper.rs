@@ -2595,6 +2595,7 @@ impl<D: DeviceStep> TokenStepper for DeviceStepper<D> {
             let bitmask = self.checked(bitmask)?;
             if let Some(mask) = bitmask
                 && mask.vocab >= sampler_vocab
+                && mask.has_any_allowed_in(sampler_vocab)
             {
                 self.begin();
                 let decoded = self.device.decode_to_logits(token, self.pos);

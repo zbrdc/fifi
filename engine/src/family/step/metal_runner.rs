@@ -2270,6 +2270,7 @@ impl TokenStepper for MetalTokenStepper {
                 if sampler.can_shortlist_sample_masked(true)
                     && let Some(mask) = sampler.next_grammar_bitmask()?
                     && mask.vocab >= sampler_vocab
+                    && mask.has_any_allowed_in(sampler_vocab)
                     && mask.as_words().len() >= sampler_vocab.div_ceil(32)
                 {
                     let open_draw = !sampler.is_greedy() && sampler.params().top_k() == 0;

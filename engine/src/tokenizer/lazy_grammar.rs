@@ -147,6 +147,29 @@ impl LogitBitmask {
         self.words.iter().map(|w| w.count_ones() as usize).sum()
     }
 
+    /// Reports whether any token in `0..limit.min(self.vocab)` is allowed.
+    pub fn has_any_allowed_in(&self, limit: usize) -> bool {
+        let capped = limit.min(self.vocab);
+        let full_words = capped / 32;
+        if self.words.iter().take(full_words).any(|&w| w != 0) {
+            return true;
+        }
+        let rem = capped % 32;
+        if rem > 0 {
+            let tail_mask = (1u32 << rem) - 1;
+            return self
+                .words
+                .get(full_words)
+                .is_some_and(|&w| (w & tail_mask) != 0);
+        }
+        false
+    }
+
+    /// Reports whether no token in `0..self.vocab` is allowed.
+    pub fn is_empty(&self) -> bool {
+        !self.has_any_allowed_in(self.vocab)
+    }
+
     /// Borrows the packed `u32` words for upload or inspection.
     #[inline]
     pub fn as_words(&self) -> &[u32] {
@@ -394,6 +417,11 @@ impl<M: ConstraintMatcher> LazyGrammarController<M> {
     /// Current controller phase.
     pub fn phase(&self) -> &GrammarPhase {
         &self.phase
+    }
+
+    /// Returns the configured end-of-sequence token ID.
+    pub fn eos_token_id(&self) -> u32 {
+        self.eos_token_id
     }
 
     /// Returns the digest that names this controller: the active grammar, its phase and its
@@ -8512,5 +8540,35 @@ mod tests {
         println!(
             "248K RawString: uncached_fast_us={uncached_fast_us:.2} cached_fast_us={cached_fast_us:.2} trie_oracle_us={trie_oracle_us:.2}"
         );
+    }
+
+    #[test]
+    fn logit_bitmask_empty_and_bounded_allowed_checks() {
+        for vocab in [0usize, 32, 33, 64] {
+            let empty = LogitBitmask::empty(vocab);
+            assert!(empty.is_empty());
+            assert!(!empty.has_any_allowed_in(vocab));
+            assert!(!empty.has_any_allowed_in(vocab.saturating_add(16)));
+        }
+
+        let mut mask = LogitBitmask::empty(33);
+        mask.set(32, true);
+        assert!(!mask.is_empty());
+        assert!(!mask.has_any_allowed_in(0));
+        assert!(!mask.has_any_allowed_in(32));
+        assert!(mask.has_any_allowed_in(33));
+        assert!(mask.has_any_allowed_in(64));
+
+        let mut word_mask = LogitBitmask::empty(64);
+        word_mask.set(31, true);
+        assert!(!word_mask.has_any_allowed_in(31));
+        assert!(word_mask.has_any_allowed_in(32));
+        assert!(word_mask.has_any_allowed_in(64));
+
+        let ctrl = LazyGrammarController::new(
+            LazyGrammarConfig::new(33, 17, vec![]),
+            AllowedTokenSet::new(vec![], vec![]),
+        );
+        assert_eq!(ctrl.eos_token_id(), 17);
     }
 }

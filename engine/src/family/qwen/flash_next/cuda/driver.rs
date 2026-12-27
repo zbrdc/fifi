@@ -985,6 +985,7 @@ impl<D: TokenDevice, F: TokenFeeds> TokenStepper for TokenDriver<D, F> {
             if sampler.can_shortlist_sample_masked(true)
                 && let Some(mask) = sampler.next_grammar_bitmask()?
                 && mask.vocab >= sampler_vocab
+                && mask.has_any_allowed_in(sampler_vocab)
             {
                 let picked = match self.run_token(
                     token,
