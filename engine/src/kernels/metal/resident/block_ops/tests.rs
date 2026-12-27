@@ -181,8 +181,12 @@ fn clamped_relu2_matches_cpu_clamped_unclamped_and_propagates_nan() {
         f32::NEG_INFINITY,
         -16.0,
         -2.5,
+        -1.0e-2,
+        -1.0e-4,
         -0.0,
         0.0,
+        1.0e-4,
+        1.0e-2,
         0.75,
         4.0,
         16.0,
@@ -194,7 +198,7 @@ fn clamped_relu2_matches_cpu_clamped_unclamped_and_propagates_nan() {
     let x_buf = upload_f32s(&ctx, &x);
 
     for &clamp in &[16.0f32, 0.0, -1.0] {
-        let out_buf = upload_f32s(&ctx, &[-99.0f32; 13]);
+        let out_buf = upload_f32s(&ctx, &[-99.0f32; 17]);
         ctx.clamped_relu2(ClampedRelu2Call {
             count: x.len(),
             clamp,
@@ -231,7 +235,7 @@ fn clamped_relu2_matches_cpu_clamped_unclamped_and_propagates_nan() {
     }
 
     // Refusals: zero count, NaN clamp, overlap.
-    let out_buf = upload_f32s(&ctx, &[-11.0f32; 13]);
+    let out_buf = upload_f32s(&ctx, &[-11.0f32; 17]);
     assert!(matches!(
         ctx.clamped_relu2(ClampedRelu2Call {
             count: 0,
@@ -336,7 +340,8 @@ fn sigmoid_bias_route_rows_matches_mistral_oracle_and_edge_cases() {
         -1000.0,
         -1000.0, // row 2: zero sigmoid mass -> NaN weights
     ];
-    let edge_bias = [0.0f32; 4];
+    // Use -0.0 bias for expert 0 so IEEE-754 (-0.0) + (-0.0) stays -0.0 (not +0.0).
+    let edge_bias = [-0.0f32, 0.0, 0.0, 0.0];
     let el_buf = upload_f32s(&ctx, &edge_logits);
     let eb_buf = upload_f32s(&ctx, &edge_bias);
     let ei_buf = ctx.allocate(3 * 2 * 4).unwrap();

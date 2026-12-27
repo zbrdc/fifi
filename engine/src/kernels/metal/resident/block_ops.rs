@@ -3,6 +3,7 @@
 //! This module mirrors four CUDA `resident/block_ops.rs` dispatches:
 //! static hyper-connection read, clamped squared ReLU, sigmoid-bias top-k routing,
 //! and arbitrary-width RMSNorm.
+//! `f32` sum-of-squares reductions are used for RMSNorm because Metal lacks `fp64`.
 //! Every validation check returns `BadRequest` before any native call.
 
 #[cfg(test)]
@@ -147,17 +148,18 @@ fn check_disjoint(
     Ok(())
 }
 
-fn pack_words<const N: usize>(words: [u32; N]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(N * 4);
-    for w in words {
-        out.extend_from_slice(&w.to_le_bytes());
+fn write_words<const B: usize>(words: &[u32]) -> [u8; B] {
+    debug_assert_eq!(words.len() * 4, B);
+    let mut out = [0u8; B];
+    for (slot, &w) in words.iter().enumerate() {
+        out[slot * 4..slot * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
     out
 }
 
 impl HcStaticReadParams {
-    fn bytes(self) -> Vec<u8> {
-        pack_words([
+    fn bytes(self) -> [u8; 20] {
+        write_words(&[
             self.hyper,
             self.dim,
             self.rows,
@@ -168,14 +170,14 @@ impl HcStaticReadParams {
 }
 
 impl ClampedRelu2Params {
-    fn bytes(self) -> Vec<u8> {
-        pack_words([self.count, self.clamp.to_bits()])
+    fn bytes(self) -> [u8; 8] {
+        write_words(&[self.count, self.clamp.to_bits()])
     }
 }
 
 impl SigmoidBiasRouteParams {
-    fn bytes(self) -> Vec<u8> {
-        pack_words([
+    fn bytes(self) -> [u8; 20] {
+        write_words(&[
             self.experts,
             self.top_k,
             self.bias_on_logits,
@@ -186,15 +188,15 @@ impl SigmoidBiasRouteParams {
 }
 
 impl RmsPlainParams {
-    fn bytes(self) -> Vec<u8> {
-        pack_words([self.dim, self.rows, self.eps.to_bits()])
+    fn bytes(self) -> [u8; 12] {
+        write_words(&[self.dim, self.rows, self.eps.to_bits()])
     }
 }
 
 fn plan_hc_static_read(
     shared: &Shared,
     call: &HcStaticReadCall<'_>,
-) -> Result<([Binding; 4], Vec<u8>), EngError> {
+) -> Result<([Binding; 4], [u8; 20]), EngError> {
     if !(1..=MAX_ROWS).contains(&call.rows)
         || !(1..=MAX_HYPER).contains(&call.hyper)
         || !(1..=MAX_DIM).contains(&call.dim)
@@ -244,7 +246,7 @@ fn plan_hc_static_read(
 fn plan_clamped_relu2(
     shared: &Shared,
     call: &ClampedRelu2Call<'_>,
-) -> Result<([Binding; 2], Vec<u8>), EngError> {
+) -> Result<([Binding; 2], [u8; 8]), EngError> {
     if !(1..=MAX_COUNT).contains(&call.count) || !call.clamp.is_finite() {
         return Err(EngError::BadRequest(format!(
             "invalid Metal clamped_relu2 parameters: count={}, clamp={}",
@@ -265,7 +267,7 @@ fn plan_clamped_relu2(
 fn plan_sigmoid_bias_route(
     shared: &Shared,
     call: &SigmoidBiasRouteCall<'_>,
-) -> Result<([Binding; 4], Vec<u8>), EngError> {
+) -> Result<([Binding; 4], [u8; 20]), EngError> {
     if !(1..=MAX_ROWS).contains(&call.rows)
         || !(1..=MAX_EXPERTS).contains(&call.experts)
         || !(1..=MAX_TOP_K).contains(&call.top_k)
@@ -316,7 +318,7 @@ fn plan_sigmoid_bias_route(
 fn plan_rms_plain(
     shared: &Shared,
     call: &RmsPlainCall<'_>,
-) -> Result<([Binding; 3], Vec<u8>), EngError> {
+) -> Result<([Binding; 3], [u8; 12]), EngError> {
     if !(1..=MAX_ROWS).contains(&call.rows)
         || !(1..=MAX_DIM).contains(&call.dim)
         || !call.eps.is_finite()

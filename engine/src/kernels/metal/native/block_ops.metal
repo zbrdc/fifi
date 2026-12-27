@@ -4,6 +4,8 @@
 //   - `sigmoid_bias_route_rows`: radix-key sigmoid-bias top-k routing matching MistralLarge5.
 //   - `rms_plain_rows`: arbitrary-dim weighted RMSNorm at 4-byte alignment.
 //
+// MSL lacks `fp64`, so `hc_static_read_rows` (with norm) and `rms_plain_rows` accumulate
+// sum-of-squares in `f32` (consistent with `rms_norm.metal`).
 // Parameter struct layouts mirror the `#[repr(C)]` definitions in `resident/block_ops.rs`.
 
 #include <metal_stdlib>
