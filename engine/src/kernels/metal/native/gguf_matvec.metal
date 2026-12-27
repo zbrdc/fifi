@@ -78,7 +78,7 @@ constant constexpr float kMxfp4Values[16] = {
     0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f,
 };
 
-// Exact power-of-two inverse of the 2^24 boost used for subnormal UE8M0 scales (e < 2).
+// Exact power-of-two inverse of the 2^24 boost used for subnormal/near-subnormal UE8M0 scales (e < 32).
 constant constexpr float kMxfp4SubInvBoost = 5.9604644775390625e-8f; // 2^-24
 
 static inline void scale_min_k4(device const uchar *scales, uint g, thread uint &sc,
@@ -1326,6 +1326,8 @@ struct DotMxfp4 {
     }
   }
 
+  // Folds `acc_sub * 2^-24` per 256-column tile rather than row-wide like `dot_vec`, which can
+  // differ by ~1 ULP on multi-tile rows with `e < 32` scales.
   template <uint BM>
   static inline void accum_tile(device const uchar *wrow, uint col_base, uint col_rem, uint lane,
                                 threadgroup const float *x_tile, thread float (&acc)[BM],

@@ -88,7 +88,7 @@ fn dequant_matrix(quant: MetalQuantType, bytes: &[u8], rows: usize, cols: usize)
 }
 
 #[test]
-fn gguf_matvec_dense_matches_dequant_oracle_for_all_six_formats() {
+fn gguf_matvec_dense_matches_dequant_oracle_for_all_seven_formats() {
     let ctx = MetalContext::new().expect("Metal context");
     for (idx, &quant) in ALL_FORMATS.iter().enumerate() {
         let cols = if quant.block_size() == 32 { 288 } else { 512 };
@@ -236,7 +236,7 @@ fn gguf_matvec_expert_matches_oracle_and_guards_ids_and_nonfinite_scales() {
 }
 
 #[test]
-fn gguf_gemm_tiled_matches_single_row_matvec_bit_for_bit_for_all_six_formats() {
+fn gguf_gemm_tiled_matches_single_row_matvec_bit_for_bit_for_all_seven_formats() {
     let ctx = MetalContext::new().expect("Metal context");
     for (idx, &quant) in ALL_FORMATS.iter().enumerate() {
         let cols = if quant.block_size() == 32 { 288 } else { 512 };
@@ -336,7 +336,7 @@ fn gguf_gemm_tiled_matches_single_row_matvec_bit_for_bit_for_all_six_formats() {
 }
 
 #[test]
-fn gguf_grouped_expert_gemm_matches_per_token_matvec_bit_for_bit_for_all_six_formats() {
+fn gguf_grouped_expert_gemm_matches_per_token_matvec_bit_for_bit_for_all_seven_formats() {
     let ctx = MetalContext::new().expect("Metal context");
     let n_tokens = 12usize;
     let top_k = 3usize;
@@ -460,7 +460,7 @@ fn gguf_grouped_expert_gemm_matches_per_token_matvec_bit_for_bit_for_all_six_for
 }
 
 #[test]
-fn all_six_formats_vectorized_vec1_vec2_vec4_match_scalar_dense_and_expert() {
+fn all_seven_formats_vectorized_vec1_vec2_vec4_match_scalar_dense_and_expert() {
     let ctx = MetalContext::new().expect("Metal context");
     let modes = [
         MatvecDecodeMode::Vec1,
@@ -745,7 +745,7 @@ fn gguf_matvec_decode_ab_bandwidth() {
 }
 
 #[test]
-fn all_six_formats_fused_expert_swiglu_matches_separate_gate_up_swiglu() {
+fn all_seven_formats_fused_expert_swiglu_matches_separate_gate_up_swiglu() {
     let ctx = MetalContext::new().expect("Metal context");
     let n_expert = 5usize;
     let n_used = 4usize;
@@ -877,7 +877,7 @@ fn all_six_formats_fused_expert_swiglu_matches_separate_gate_up_swiglu() {
 }
 
 #[test]
-fn gguf_gemm_mma_and_grouped_mma_match_single_row_for_all_six_formats() {
+fn gguf_gemm_mma_and_grouped_mma_match_single_row_for_all_seven_formats() {
     let ctx = MetalContext::new().expect("Metal context");
 
     // 1. Dense simdgroup_matrix MMA across all 6 formats, non-aligned rows/M and padded strides.
@@ -1264,7 +1264,7 @@ fn gguf_gemm_mma_and_grouped_mma_match_single_row_for_all_six_formats() {
 }
 
 #[test]
-fn gguf_gemm_mma64_and_grouped_mma_wide_buckets_match_cpu_for_all_six_formats() {
+fn gguf_gemm_mma64_and_grouped_mma_wide_buckets_match_cpu_for_all_seven_formats() {
     let ctx = MetalContext::new().expect("Metal context");
 
     // 1. Wide-M dense MMA64 (rows=640, m=71 -> 20*2 = 40 >= 40 TGs) and small-row fallback
@@ -1458,7 +1458,7 @@ fn gguf_gemm_mma64_and_grouped_mma_wide_buckets_match_cpu_for_all_six_formats() 
 }
 
 #[test]
-fn gguf_gemm_mma64x64_256t_matches_cpu_for_all_six_formats() {
+fn gguf_gemm_mma64x64_256t_matches_cpu_for_all_seven_formats() {
     let ctx = MetalContext::new().expect("Metal context");
 
     // Wide-MN 256-thread dense MMA64x64 (rows=1285, m=71 -> 21*2 = 42 >= 40 TGs, non-multiple

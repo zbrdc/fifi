@@ -730,7 +730,7 @@ fn weighted_sum_rows_matches_cpu_and_refuses_bad_args() {
                 );
             }
 
-            // Refusals: count == 0, count == 65, dim == 0, overlap with rows or weights.
+            // Refusals: count == 0, count == 65, dim == 0, dim == 65_537, overlap with rows or weights.
             let run_refused = |c: usize, d: usize, out_target: &DeviceBuffer| {
                 ctx.weighted_sum_rows(WeightedSumRowsCall {
                     count: c,
@@ -753,6 +753,10 @@ fn weighted_sum_rows_matches_cpu_and_refuses_bad_args() {
                 Err(EngError::BadRequest(_))
             ));
             assert!(matches!(
+                run_refused(count, 65_537, &out_buf),
+                Err(EngError::BadRequest(_))
+            ));
+            assert!(matches!(
                 run_refused(count, dim, &rows_buf),
                 Err(EngError::BadRequest(_))
             ));
@@ -768,6 +772,34 @@ fn weighted_sum_rows_matches_cpu_and_refuses_bad_args() {
             ));
         }
     }
+
+    // Exercise MAX_WEIGHTED_ROWS (64) and permitted read-read overlap (weights inside rows).
+    let (max_count, small_dim) = (64usize, 32usize);
+    let max_rows: Vec<f32> = (0..max_count * small_dim)
+        .map(|i| (((i * 13 + 7) % 29) as f32 - 14.0) * 0.0625)
+        .collect();
+    let max_rows_buf = upload_f32s(&ctx, &max_rows);
+    let max_out_buf = upload_f32s(&ctx, &vec![-55.0f32; small_dim]);
+    ctx.weighted_sum_rows(WeightedSumRowsCall {
+        count: max_count,
+        dim: small_dim,
+        rows: max_rows_buf.range(0, max_rows_buf.bytes()).unwrap(),
+        weights: max_rows_buf.range(0, max_count * 4).unwrap(),
+        out: max_out_buf.range(0, max_out_buf.bytes()).unwrap(),
+    })
+    .expect("weighted_sum_rows count=64 with read-read overlap");
+    let got_max = read_f32s(&max_out_buf, small_dim);
+    for (d, &actual) in got_max.iter().enumerate() {
+        let mut want = 0.0f32;
+        for r in 0..max_count {
+            want += max_rows[r] * max_rows[r * small_dim + d];
+        }
+        let tol = 1e-5 * want.abs().max(1.0);
+        assert!(
+            (actual - want).abs() <= tol,
+            "weighted_sum_rows count=64 dim={small_dim} d={d}: got={actual} want={want}"
+        );
+    }
 }
 
 #[test]
@@ -777,11 +809,12 @@ fn hc_broadcast_copies_bit_exact_and_refuses_bad_args() {
     let mut src: Vec<f32> = (0..rows * dim)
         .map(|i| (((i * 23 + 5) % 41) as f32 - 20.0) * 0.1)
         .collect();
-    // Embed sign-sensitive zero, subnormal, and quiet NaN payload bit patterns.
+    // Embed sign-sensitive zero, subnormal, quiet NaN, and signaling NaN payload bit patterns.
     src[0] = -0.0f32;
     src[1] = 0.0f32;
     src[2] = f32::from_bits(1);
     src[3] = f32::from_bits(0x7fc0_1234);
+    src[4] = f32::from_bits(0x7f80_1234);
     src[dim + 257] = -0.0f32;
     src[2 * dim + 299] = f32::from_bits(0x7fc0_1234);
 
@@ -809,9 +842,10 @@ fn hc_broadcast_copies_bit_exact_and_refuses_bad_args() {
         }
     }
 
-    // Refusals: rows == 0, streams == 0/17, dim == 0/16_385, dst overlapping src.
+    // Refusals: rows == 0/65_537, streams == 0/17, dim == 0/16_385, overlap, alignment, size.
     for &(bad_rows, bad_streams, bad_dim) in &[
         (0usize, streams, dim),
+        (65_537, streams, dim),
         (rows, 0, dim),
         (rows, 17, dim),
         (rows, streams, 0),
@@ -834,6 +868,37 @@ fn hc_broadcast_copies_bit_exact_and_refuses_bad_args() {
             streams,
             dim,
             src: dst_buf.range(0, src_buf.bytes()).unwrap(),
+            dst: dst_buf.range(0, dst_buf.bytes()).unwrap(),
+        }),
+        Err(EngError::BadRequest(_))
+    ));
+    assert!(matches!(
+        ctx.hc_broadcast(HcBroadcastCall {
+            rows,
+            streams,
+            dim,
+            src: dst_buf.range(4, src_buf.bytes()).unwrap(),
+            dst: dst_buf.range(0, dst_buf.bytes()).unwrap(),
+        }),
+        Err(EngError::BadRequest(_))
+    ));
+    let padded_src = upload_f32s(&ctx, &vec![0.0f32; rows * dim + 1]);
+    assert!(matches!(
+        ctx.hc_broadcast(HcBroadcastCall {
+            rows,
+            streams,
+            dim,
+            src: padded_src.range(2, src_buf.bytes()).unwrap(),
+            dst: dst_buf.range(0, dst_buf.bytes()).unwrap(),
+        }),
+        Err(EngError::BadRequest(_))
+    ));
+    assert!(matches!(
+        ctx.hc_broadcast(HcBroadcastCall {
+            rows,
+            streams,
+            dim,
+            src: src_buf.range(0, src_buf.bytes() - 4).unwrap(),
             dst: dst_buf.range(0, dst_buf.bytes()).unwrap(),
         }),
         Err(EngError::BadRequest(_))

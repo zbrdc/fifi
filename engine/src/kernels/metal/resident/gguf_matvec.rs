@@ -706,7 +706,7 @@ impl Frame {
         )
     }
 
-    /// Fused routed-expert `act = silu(w_gate * x) * (w_up * x)` for decode (`NR = 2`, 128 threads/TG).
+    /// Fused routed-expert `act = silu(w_gate * x) * (w_up * x)` for decode (`NR = 1`, 256 threads/TG).
     pub(crate) fn gguf_matvec_expert_swiglu(
         &mut self,
         call: GgufExpertSwigluCall<'_>,

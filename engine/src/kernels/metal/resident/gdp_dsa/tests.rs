@@ -80,6 +80,7 @@ fn gdp_step_matches_cpu_two_steps_with_and_without_decay_min_and_refuses_bad_arg
         (2usize, 4usize, 2usize, 4usize, 3usize, Some(-0.25f32)),
         (2, 4, 2, 4, 3, None),
         (2, 8, 2, 80, 2, Some(-0.25f32)), // exercises dv > GDP_THREADS (64) strided loop
+        (2, 256, 2, 4, 8, Some(-0.25f32)), // exercises max 10,240 B dynamic threadgroup memory
     ];
     for &(qkh, d, vh, dv, hh, decay_min) in &shapes {
         let q_dim = qkh * d;
@@ -299,6 +300,8 @@ fn dsa_append_score_and_gqa_match_cpu_dense_and_sparse_and_refuse_bad_args() {
     for &(heads, kv_h, hd, dsa_h, dsa_hd, topk, max_ctx) in &[
         (4usize, 2usize, 4usize, 2usize, 4usize, 2usize, 5usize),
         (2, 1, 192, 2, 16, 2, 4), // exercises hd > 128 multi-chunk accumulator loop
+        (2, 1, 8, 2, 16, 2, 4),   // exercises dsa_hd > kv_w
+        (2, 1, 448, 2, 16, 2, 4), // exercises hd > 384 (all 4 acc[4] chunks)
     ] {
         let (attn_scale, weight_scale) = (0.5f32, 0.25f32);
         let d_kc = upload_f32s(&ctx, &vec![0.0f32; max_ctx * kv_h * hd]);
