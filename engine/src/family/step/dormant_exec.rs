@@ -10457,6 +10457,14 @@ pub(crate) fn plan_step_rows_with_tiers<P>(
 ) -> Result<PlannedStepRows, EngError> {
     let per_position = step_bytes_per_position(spec)?;
     let q8 = spec.q8_kv()?;
+    if spec.indexer.is_none() {
+        crate::family::step::check_spec_kv_experimental(
+            spec.kv_pair,
+            spec.q8_default_on,
+            spec.resolved_kv_pair()?,
+            crate::family::step::step_kv_experimental_opt_in(),
+        )?;
+    }
     let dormant = DormantExecConfig::from_env()?;
     if dormant.is_some() {
         spec.check_dormant_topology_support()?;

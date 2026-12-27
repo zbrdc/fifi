@@ -668,6 +668,31 @@ pub(crate) fn step_kv_experimental_opt_in() -> bool {
         .unwrap_or(false)
 }
 
+/// Requires `FIFI_STEP_KV_EXPERIMENTAL=1` for an unqualified non-float KV plane pair on a
+/// `LoopStep` plan without an explicit `kv_pair`.
+#[cfg_attr(
+    not(feature = "native-cuda"),
+    allow(dead_code, reason = "called by CUDA LoopStep planning")
+)]
+pub(crate) fn check_spec_kv_experimental(
+    explicit_pair: Option<crate::family::kv_format::KvPlanePair>,
+    q8_default_on: bool,
+    resolved: crate::family::kv_format::KvPlanePair,
+    experimental_opt_in: bool,
+) -> Result<(), crate::EngError> {
+    if explicit_pair.is_some()
+        || q8_default_on
+        || (resolved.k.is_float() && resolved.v.is_float())
+        || experimental_opt_in
+    {
+        return Ok(());
+    }
+    Err(crate::EngError::BadRequest(format!(
+        "FIFI_STEP_KV_FORMAT={} is unqualified for this model/device; set FIFI_STEP_KV_EXPERIMENTAL=1 to opt in",
+        resolved.spec_tag()
+    )))
+}
+
 /// Resolves `Int8G32` KV cache activation on compatible attention layers (`(D=256, group in {4, 8})`
 /// or `(D=128, group in {8, 16})`) through the one authoritative [`KvPlanePair`] reader.
 ///
@@ -726,5 +751,21 @@ mod step_kv_format_tests {
         let pair = parse_step_kv_plane_pair(Some("bf16")).unwrap().unwrap();
         assert_eq!(pair.k, KvFormat::Bf16);
         assert!(super::resolve_step_kv_plane_pair(16, 2, 256, Some("bf16"), true).is_err());
+    }
+
+    #[test]
+    fn unqualified_non_float_kv_requires_experimental_opt_in() {
+        use crate::family::kv_format::{KvPlanePair, KvTransformMeta};
+
+        let f16 = KvPlanePair::uniform(KvFormat::F16, KvTransformMeta::NONE);
+        let q8 = KvPlanePair::uniform(super::layout::KV_INT8_G32, KvTransformMeta::NONE);
+
+        assert!(super::check_spec_kv_experimental(None, true, q8, false).is_ok());
+        assert!(super::check_spec_kv_experimental(Some(q8), false, q8, false).is_ok());
+        assert!(super::check_spec_kv_experimental(None, false, f16, false).is_ok());
+        let err = super::check_spec_kv_experimental(None, false, q8, false)
+            .expect_err("unqualified q8 must require FIFI_STEP_KV_EXPERIMENTAL=1");
+        assert!(err.describe().contains("FIFI_STEP_KV_EXPERIMENTAL=1"));
+        assert!(super::check_spec_kv_experimental(None, false, q8, true).is_ok());
     }
 }

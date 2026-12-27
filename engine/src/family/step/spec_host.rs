@@ -2,7 +2,7 @@
 //!
 //! Connects a device step's tapped forward walk and on-device recurrent rollback checkpoints to
 //! [`StepWindowModel`], [`CudaHeadOutput`], [`Dflash2Drafter`], and [`SpeculativeDecode`].
-//! Opt-in via `FIFI_SENSENOVA_DFLASH2_GGUF` (default-off).
+//! Opt-in via `FIFI_DFLASH2_GGUF` (legacy alias `FIFI_SENSENOVA_DFLASH2_GGUF`, default-off).
 
 use std::cell::Cell;
 use std::path::PathBuf;
@@ -1231,69 +1231,208 @@ pub(crate) struct Dflash2ServeOptions {
     pub(crate) verify_graphs: bool,
 }
 
-/// Whether the environment asks for DFlash2 speculation: `FIFI_SENSENOVA_DFLASH2_GGUF` names a
-/// draft file. Read without parsing the other settings or opening the file.
+fn first_non_empty_os(
+    primary: Option<std::ffi::OsString>,
+    legacy: Option<std::ffi::OsString>,
+) -> Option<std::ffi::OsString> {
+    primary
+        .filter(|value| !value.is_empty())
+        .or_else(|| legacy.filter(|value| !value.is_empty()))
+}
+
+fn first_non_empty_env(
+    primary: Result<String, std::env::VarError>,
+    legacy: Result<String, std::env::VarError>,
+) -> Option<String> {
+    primary
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| legacy.ok().filter(|value| !value.trim().is_empty()))
+}
+
+fn parse_dflash2_options(
+    gguf: Option<std::ffi::OsString>,
+    max_drafts: Option<String>,
+    adaptive: Option<String>,
+    tap_mode: Option<String>,
+    verify_graph: Option<String>,
+) -> Result<Option<Dflash2ServeOptions>, EngError> {
+    let Some(raw_path) = gguf.filter(|path| !path.is_empty()) else {
+        return Ok(None);
+    };
+    let max_drafts = match max_drafts {
+        Some(v) if !v.trim().is_empty() => {
+            let parsed = v.trim().parse::<usize>().map_err(|_| {
+                EngError::BadRequest(format!(
+                    "FIFI_DFLASH2_MAX_DRAFTS must be a positive integer, got {v:?}"
+                ))
+            })?;
+            if parsed == 0 {
+                return Err(EngError::BadRequest(
+                    "FIFI_DFLASH2_MAX_DRAFTS must be >= 1".into(),
+                ));
+            }
+            Some(parsed)
+        }
+        _ => None,
+    };
+    let adaptive = adaptive
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
+    let tap_mode = match tap_mode {
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" | "pre" => Dflash2TapMode::Pre,
+            "post" => Dflash2TapMode::Post,
+            other => {
+                return Err(EngError::BadRequest(format!(
+                    "FIFI_DFLASH2_TAP_MODE must be 'pre' or 'post', got {other:?}"
+                )));
+            }
+        },
+        None => Dflash2TapMode::Pre,
+    };
+    let verify_graphs = verify_graph.is_none_or(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off"
+        )
+    });
+    Ok(Some(Dflash2ServeOptions {
+        drafter_path: PathBuf::from(raw_path),
+        max_drafts,
+        adaptive,
+        tap_mode,
+        verify_graphs,
+    }))
+}
+
+/// Whether the environment asks for DFlash2 speculation: `FIFI_DFLASH2_GGUF` (or legacy
+/// `FIFI_SENSENOVA_DFLASH2_GGUF`) names a draft file. Read without parsing the other settings or
+/// opening the file.
 pub(crate) fn dflash2_requested() -> bool {
-    std::env::var_os("FIFI_SENSENOVA_DFLASH2_GGUF").is_some_and(|path| !path.is_empty())
+    first_non_empty_os(
+        std::env::var_os("FIFI_DFLASH2_GGUF"),
+        std::env::var_os("FIFI_SENSENOVA_DFLASH2_GGUF"),
+    )
+    .is_some()
 }
 
 impl Dflash2ServeOptions {
-    /// Reads opt-in DFlash2 serving variables. Returns `Ok(None)` when
-    /// `FIFI_SENSENOVA_DFLASH2_GGUF` is unset or empty (default-off).
+    /// Reads opt-in DFlash2 serving variables, preferring `FIFI_DFLASH2_*` with fallback to
+    /// legacy `FIFI_SENSENOVA_DFLASH2_*`. Returns `Ok(None)` when the draft path is unset or empty.
     pub(crate) fn from_env() -> Result<Option<Self>, EngError> {
-        if !dflash2_requested() {
+        let gguf = first_non_empty_os(
+            std::env::var_os("FIFI_DFLASH2_GGUF"),
+            std::env::var_os("FIFI_SENSENOVA_DFLASH2_GGUF"),
+        );
+        if gguf.is_none() {
             return Ok(None);
         }
-        let Some(raw_path) = std::env::var_os("FIFI_SENSENOVA_DFLASH2_GGUF") else {
-            return Ok(None);
-        };
-        if raw_path.is_empty() {
-            return Ok(None);
+        let max_drafts = first_non_empty_env(
+            std::env::var("FIFI_DFLASH2_MAX_DRAFTS"),
+            std::env::var("FIFI_SENSENOVA_DFLASH2_MAX_DRAFTS"),
+        );
+        let adaptive = first_non_empty_env(
+            std::env::var("FIFI_DFLASH2_ADAPTIVE"),
+            std::env::var("FIFI_SENSENOVA_DFLASH2_ADAPTIVE"),
+        );
+        let tap_mode = first_non_empty_env(
+            std::env::var("FIFI_DFLASH2_TAP_MODE"),
+            std::env::var("FIFI_SENSENOVA_DFLASH2_TAP_MODE"),
+        );
+        let verify_graph = std::env::var("FIFI_VERIFY_GRAPH").ok();
+        parse_dflash2_options(gguf, max_drafts, adaptive, tap_mode, verify_graph)
+    }
+}
+
+#[cfg(test)]
+mod dflash2_options_tests {
+    use std::env::VarError;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    use super::{Dflash2TapMode, first_non_empty_env, first_non_empty_os, parse_dflash2_options};
+
+    #[test]
+    fn unset_and_empty_paths_disable_dflash2() {
+        assert!(
+            parse_dflash2_options(None, None, None, None, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_dflash2_options(Some(OsString::new()), None, None, None, None)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn primary_overrides_legacy_and_empty_primary_falls_back() {
+        assert_eq!(
+            first_non_empty_os(
+                Some(OsString::from("/primary.gguf")),
+                Some(OsString::from("/legacy.gguf"))
+            ),
+            Some(OsString::from("/primary.gguf"))
+        );
+        assert_eq!(
+            first_non_empty_os(Some(OsString::new()), Some(OsString::from("/legacy.gguf"))),
+            Some(OsString::from("/legacy.gguf"))
+        );
+        assert_eq!(
+            first_non_empty_env(Ok("5".to_owned()), Ok("3".to_owned())),
+            Some("5".to_owned())
+        );
+        assert_eq!(
+            first_non_empty_env(Ok("   ".to_owned()), Ok("post".to_owned())),
+            Some("post".to_owned())
+        );
+        assert_eq!(
+            first_non_empty_env(Err(VarError::NotPresent), Ok("1".to_owned())),
+            Some("1".to_owned())
+        );
+    }
+
+    #[test]
+    fn parses_valid_options_and_rejects_invalid_values() {
+        let opts = parse_dflash2_options(
+            Some(OsString::from("/draft.gguf")),
+            Some("6".to_owned()),
+            Some("true".to_owned()),
+            Some("post".to_owned()),
+            Some("0".to_owned()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(opts.drafter_path, PathBuf::from("/draft.gguf"));
+        assert_eq!(opts.max_drafts, Some(6));
+        assert!(opts.adaptive);
+        assert_eq!(opts.tap_mode, Dflash2TapMode::Post);
+        assert!(!opts.verify_graphs);
+
+        for bad in ["0", "abc"] {
+            assert!(
+                parse_dflash2_options(
+                    Some(OsString::from("/draft.gguf")),
+                    Some(bad.to_owned()),
+                    None,
+                    None,
+                    None,
+                )
+                .is_err(),
+                "{bad:?}"
+            );
         }
-        let max_drafts = match std::env::var("FIFI_SENSENOVA_DFLASH2_MAX_DRAFTS") {
-            Ok(v) if !v.trim().is_empty() => {
-                let parsed = v.trim().parse::<usize>().map_err(|_| {
-                    EngError::BadRequest(format!(
-                        "FIFI_SENSENOVA_DFLASH2_MAX_DRAFTS must be a positive integer, got {v:?}"
-                    ))
-                })?;
-                if parsed == 0 {
-                    return Err(EngError::BadRequest(
-                        "FIFI_SENSENOVA_DFLASH2_MAX_DRAFTS must be >= 1".into(),
-                    ));
-                }
-                Some(parsed)
-            }
-            _ => None,
-        };
-        let adaptive = std::env::var("FIFI_SENSENOVA_DFLASH2_ADAPTIVE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
-        let tap_mode = match std::env::var("FIFI_SENSENOVA_DFLASH2_TAP_MODE") {
-            Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-                "" | "pre" => Dflash2TapMode::Pre,
-                "post" => Dflash2TapMode::Post,
-                other => {
-                    return Err(EngError::BadRequest(format!(
-                        "FIFI_SENSENOVA_DFLASH2_TAP_MODE must be 'pre' or 'post', got {other:?}"
-                    )));
-                }
-            },
-            Err(_) => Dflash2TapMode::Pre,
-        };
-        let verify_graphs = std::env::var("FIFI_VERIFY_GRAPH").ok().is_none_or(|v| {
-            !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off"
+        assert!(
+            parse_dflash2_options(
+                Some(OsString::from("/draft.gguf")),
+                None,
+                None,
+                Some("mid".to_owned()),
+                None,
             )
-        });
-        Ok(Some(Self {
-            drafter_path: PathBuf::from(raw_path),
-            max_drafts,
-            adaptive,
-            tap_mode,
-            verify_graphs,
-        }))
+            .is_err()
+        );
     }
 }
 
