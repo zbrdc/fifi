@@ -9131,6 +9131,15 @@ mod tests {
         }
 
         let ledger = ResourceLedger::discrete(24 * GIB, 64 * GIB);
+        // Warm once before measuring: on macOS pthread::Mutex lazily allocates its
+        // 64 B OnceBox on the first lock() call, independent of steady-state updates.
+        ledger.update_backing(
+            PhysicalMemoryDomain::DiscreteDevice,
+            ResourceCategory::DenseWeights,
+            0,
+            0,
+        );
+        let _ = black_box(ledger.snapshot());
         const UPDATE_ITERS: u64 = 120_000;
         const SNAPSHOT_STRIDE: u64 = 12; // 10,000 full snapshots + 120,000 updates = 130,000 ops
 
