@@ -545,3 +545,138 @@ fn attn_full_rows_refuses_short_misaligned_and_overlapping_ranges() {
         worst.at
     );
 }
+
+#[test]
+#[ignore = "needs a CUDA device; run by name with the device suites"]
+fn attn_full_rows_tiled_boundaries_and_scale_extremes() {
+    let mut rng = Rng::new(0xB00D_A532);
+    let boundary_cases = [
+        // Exact Bc=32 tile boundaries and tails for both head dims (128 and 256).
+        (plain(31, 4, 2, 128), false, 0.088),
+        (plain(32, 4, 2, 128), true, 0.088),
+        (plain(33, 4, 4, 128), true, 0.088),
+        (plain(63, 8, 1, 128), false, 0.088),
+        (plain(64, 4, 1, 256), true, 0.0625),
+        (plain(65, 16, 4, 256), true, 0.0625),
+        (decision(31), true, 0.0625),
+        (decision(32), true, 0.0625),
+        (decision(33), true, 0.0625),
+        (decision(131), true, 0.0625),
+        // Covers m=1 on D=128, mixed valid_q inside a warp (total_q % kQPerWarp != 0),
+        // group=16 multi-tile on both D=128 and D=256, and non-zero offsets/wider strides.
+        (plain(1, 1, 1, 128), false, 0.088),
+        (plain(33, 1, 1, 256), true, 0.0625),
+        (plain(33, 16, 1, 128), true, 0.088),
+        (plain(33, 16, 1, 256), true, 0.0625),
+        (
+            with(&plain(35, 1, 1, 128), |s| {
+                s.q_off = 4;
+                s.k_off = 8;
+                s.v_off = 12;
+                s.out_off = 4;
+                s.gate_off = 8;
+                s.ld_q = 140;
+                s.ld_k = 144;
+                s.ld_v = 148;
+                s.ld_out = 140;
+                s.ld_gate = 144;
+            }),
+            true,
+            0.088,
+        ),
+        (plain(33, 16, 2, 128), true, 0.0), // uniform weights (scale == 0.0)
+        (plain(33, 16, 4, 256), true, 0.0), // uniform weights (D=256)
+        (plain(33, 8, 2, 256), false, 4.0), // peaked softmax (D=256)
+    ];
+
+    for (shape, gated, scale) in boundary_cases {
+        let need = needs(&shape).unwrap();
+        let rig = Rig::new(shape, scale, gated, &mut rng).unwrap();
+        rig.run().unwrap();
+        let out = rig.out_bytes().unwrap();
+        let worst = grade(&rig, &need, &out);
+        report(
+            &format!(
+                "boundary m {} h {}/{} d {} gated {gated} scale {scale}",
+                shape.m, shape.n_head, shape.n_kv_head, shape.head_dim
+            ),
+            &worst,
+        );
+        assert!(
+            worst.ratio <= FULL0,
+            "boundary m {} h {}/{} d {} gated {gated} scale {scale}: ratio {:.4e} at {:?} above {FULL0:.4e}",
+            shape.m,
+            shape.n_head,
+            shape.n_kv_head,
+            shape.head_dim,
+            worst.ratio,
+            worst.at
+        );
+    }
+
+    // Determinism at multi-tile length (m = 131).
+    let rig = Rig::new(decision(131), 0.0625, true, &mut rng).unwrap();
+    rig.run().unwrap();
+    let first = rig.out_bytes().unwrap();
+    let second = rig.rerun().unwrap();
+    assert_eq!(first, second, "two multi-tile launches differ");
+}
+
+#[test]
+#[ignore = "needs a CUDA device; run by name with the device suites"]
+fn attn_full_rows_long_context_smoke_and_timing() {
+    let mut rng = Rng::new(0x4C4F_4E47);
+    for m in [242usize, 735, 2048, 4096] {
+        let shape = decision(m);
+        let need = needs(&shape).unwrap();
+        let rig = Rig::new(shape, 0.0625, true, &mut rng).unwrap();
+        // Warmup launch.
+        rig.run().unwrap();
+        let t0 = std::time::Instant::now();
+        let iters = if m <= 735 { 5 } else { 3 };
+        for _ in 0..iters {
+            rig.ctx
+                .attn_full_rows(&rig.stream, rig.call().unwrap())
+                .unwrap();
+        }
+        rig.stream.synchronize().unwrap();
+        let avg_ms = t0.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+        let out_bytes = rig.out_bytes().unwrap();
+        let width = shape.n_head * shape.head_dim;
+        for (i, byte) in out_bytes.iter().enumerate() {
+            let column = i.saturating_sub(PAD) / 4;
+            let written = i >= PAD && i < PAD + need.out && {
+                let c = column % shape.ld_out;
+                c >= shape.out_off && c < shape.out_off + width
+            };
+            assert!(
+                written || *byte == FILL,
+                "m={m}: byte {i} outside written columns changed to {byte:#x}"
+            );
+        }
+        for t in [0, m / 2, m - 1] {
+            for h in 0..shape.n_head {
+                let base = PAD + (t * shape.ld_out + shape.out_off + h * shape.head_dim) * 4;
+                for d in 0..shape.head_dim {
+                    let at = base + d * 4;
+                    let v = f32::from_le_bytes(out_bytes[at..at + 4].try_into().unwrap());
+                    assert!(v.is_finite(), "m={m} non-finite at ({t},{h},{d}): {v}");
+                }
+            }
+            for h in [0, shape.n_head - 1] {
+                let (want, mag) = rig.reference(t, h);
+                let base = PAD + (t * shape.ld_out + shape.out_off + h * shape.head_dim) * 4;
+                for d in 0..shape.head_dim {
+                    let at = base + d * 4;
+                    let got = f32::from_le_bytes(out_bytes[at..at + 4].try_into().unwrap());
+                    let ratio = (f64::from(got) - want[d]).abs() / mag[d];
+                    assert!(
+                        ratio <= FULL0,
+                        "m={m} ({t},{h},{d}) ratio {ratio:.4e} > {FULL0:.4e}"
+                    );
+                }
+            }
+        }
+        eprintln!("attn_full_rows timing (wall+sync): m={m} avg_ms={avg_ms:.3} iters={iters}");
+    }
+}

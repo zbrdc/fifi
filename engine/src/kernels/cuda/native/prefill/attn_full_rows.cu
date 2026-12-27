@@ -94,114 +94,269 @@ bool valid_attn_full_rows(const inference_cuda_attn_full_rows_args *a) {
     return out_apart(a, out);
 }
 
-/* Block (t, kh): thread d of head_dim lanes. The kGroup query heads of kv head kh share one
- * pass over the keys, so each k and v row is read once per kv head. A thread keeps its lane of
- * every head's query, accumulator, running maximum and denominator in registers. */
-template <int kHeadDim, int kGroup>
-__global__ void attn_full_rows_k(const float *__restrict__ q, const float *__restrict__ gate,
-                                 const float *__restrict__ k, const float *__restrict__ v,
-                                 float *__restrict__ out, int m, int q_off, int gate_off,
-                                 int gate_step, int k_off, int v_off, int out_off, int ld_q,
-                                 int ld_gate, int ld_k, int ld_v, int ld_out, float scale) {
-    constexpr int kWarps = kHeadDim / 32;
-    __shared__ float warp_sum[kWarps][kGroup];
+/* Shared-memory tiled pure-FP32 FlashAttention-2-style kernel (Bc = 32 keys per tile,
+ * 8 warps = 256 threads per block, float4 coalesced transfers, warp-parallel online softmax).
+ * Only two instantiations exist:
+ *   - kHeadDim = 128, kQPerWarp = 4 (32 queries/block, K+V in 32,768 B smem, 2 barriers/tile)
+ *   - kHeadDim = 256, kQPerWarp = 2 (16 queries/block, K reused by V in 32,768 B smem, 4 barriers/tile)
+ * Zero narrowing to FP16/TF32; IEEE expf and division; fixed deterministic reduction order. */
+constexpr int kTileKeys = 32;
+constexpr int kThreads = 256;
 
-    const int64_t t = blockIdx.x;
-    const int h0 = blockIdx.y * kGroup;
-    const int d = threadIdx.x;
-    const int lane = d & 31;
-    const int warp = d >> 5;
-
-    float query[kGroup];
-    float acc[kGroup];
-    float run_max[kGroup];
-    float den[kGroup];
+__device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int g = 0; g < kGroup; ++g) {
-        query[g] = q[t * ld_q + q_off + (h0 + g) * kHeadDim + d];
-        acc[g] = 0.0f;
-        run_max[g] = -INFINITY;
-        den[g] = 0.0f;
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(kFull, v, offset);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(kFull, v, offset));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float4 scale_gated(float4 acc, float den, bool has_gate, float4 g) {
+    float4 o;
+    o.x = acc.x / den;
+    o.y = acc.y / den;
+    o.z = acc.z / den;
+    o.w = acc.w / den;
+    if (has_gate) {
+        o.x *= 1.0f / (1.0f + expf(-g.x));
+        o.y *= 1.0f / (1.0f + expf(-g.y));
+        o.z *= 1.0f / (1.0f + expf(-g.z));
+        o.w *= 1.0f / (1.0f + expf(-g.w));
+    }
+    return o;
+}
+
+template <int kHeadDim, int kQPerWarp>
+__global__ void __launch_bounds__(kThreads, 2)
+attn_full_rows_k(const float *__restrict__ q, const float *__restrict__ gate,
+                 const float *__restrict__ k, const float *__restrict__ v,
+                 float *__restrict__ out, int m, int group_shift, int group_mask, int q_off,
+                 int gate_off, int gate_step, int k_off, int v_off, int out_off, int ld_q,
+                 int ld_gate, int ld_k, int ld_v, int ld_out, float scale) {
+    static_assert((kHeadDim == 128 && kQPerWarp == 4) || (kHeadDim == 256 && kQPerWarp == 2),
+                  "unsupported tiled attn_full_rows geometry");
+    constexpr int kWarps = kThreads / 32;
+    constexpr int kBlockQ = kWarps * kQPerWarp;
+    constexpr int kVecsPerRow = kHeadDim / 4;
+    constexpr int kTileVecs = kTileKeys * kVecsPerRow;
+    constexpr int kRowShift = (kHeadDim == 128) ? 5 : 6;
+    constexpr int kColMask = kVecsPerRow - 1;
+
+    __shared__ __align__(16) float4 smem_raw[2048];
+    float4 *s_k = smem_raw;
+    float4 *s_v = (kHeadDim == 128) ? (smem_raw + 1024) : smem_raw;
+
+    const int tx = (int)threadIdx.x;
+    const int warp = tx >> 5;
+    const int lane = tx & 31;
+    const int kh = (int)blockIdx.y;
+    const int group = group_mask + 1;
+    const int total_q = m * group;
+    const int q_base = (int)blockIdx.x * kBlockQ + warp * kQPerWarp;
+
+    float4 q0[kQPerWarp];
+    float4 q1[kQPerWarp];
+    float4 acc0[kQPerWarp];
+    float4 acc1[kQPerWarp];
+    float run_max[kQPerWarp];
+    float den[kQPerWarp];
+
+#pragma unroll
+    for (int qi = 0; qi < kQPerWarp; ++qi) {
+        const int q_idx = q_base + qi;
+        const bool valid_q = q_idx < total_q;
+        if (valid_q) {
+            const int64_t t = q_idx >> group_shift;
+            const int h = kh * group + (q_idx & group_mask);
+            const float *qp = q + t * ld_q + q_off + h * kHeadDim;
+            q0[qi] = __ldg(reinterpret_cast<const float4 *>(qp) + lane);
+            if constexpr (kHeadDim == 256) {
+                q1[qi] = __ldg(reinterpret_cast<const float4 *>(qp) + lane + 32);
+            } else {
+                q1[qi] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        } else {
+            q0[qi] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            q1[qi] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        acc0[qi] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        acc1[qi] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        run_max[qi] = -INFINITY;
+        den[qi] = 0.0f;
     }
 
-    const float *k_lane = k + k_off + blockIdx.y * kHeadDim + d;
-    const float *v_lane = v + v_off + blockIdx.y * kHeadDim + d;
+    const float *k_head = k + k_off + kh * kHeadDim;
+    const float *v_head = v + v_off + kh * kHeadDim;
 
-    for (int j = 0; j < m; ++j) {
-        const float key = k_lane[(int64_t)j * ld_k];
-        const float value = v_lane[(int64_t)j * ld_v];
+    for (int j0 = 0; j0 < m; j0 += kTileKeys) {
+        const int tile_len = (m - j0 < kTileKeys) ? (m - j0) : kTileKeys;
+
 #pragma unroll
-        for (int g = 0; g < kGroup; ++g) {
-            float s = query[g] * key;
-#pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                s += __shfl_down_sync(kFull, s, offset);
+        for (int idx = tx; idx < kTileVecs; idx += kThreads) {
+            const int row = idx >> kRowShift;
+            if (row < tile_len) {
+                const int c4 = idx & kColMask;
+                const int64_t j = (int64_t)(j0 + row);
+                s_k[idx] = __ldg(reinterpret_cast<const float4 *>(k_head + j * ld_k) + c4);
+                if constexpr (kHeadDim == 128) {
+                    s_v[idx] = __ldg(reinterpret_cast<const float4 *>(v_head + j * ld_v) + c4);
+                }
             }
+        }
+        __syncthreads();
+
+        float my_s[kQPerWarp];
+#pragma unroll
+        for (int qi = 0; qi < kQPerWarp; ++qi) {
+            my_s[qi] = -INFINITY;
+        }
+        for (int b = 0; b < tile_len; ++b) {
+            const float4 *k_row = s_k + b * kVecsPerRow;
+            const float4 k0 = k_row[lane];
+            const float4 k1 = (kHeadDim == 256) ? k_row[lane + 32]
+                                                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+            for (int qi = 0; qi < kQPerWarp; ++qi) {
+                float partial = q0[qi].x * k0.x + q0[qi].y * k0.y +
+                                q0[qi].z * k0.z + q0[qi].w * k0.w;
+                if constexpr (kHeadDim == 256) {
+                    partial += q1[qi].x * k1.x + q1[qi].y * k1.y +
+                               q1[qi].z * k1.z + q1[qi].w * k1.w;
+                }
+                const float dot = warp_sum(partial);
+                if (lane == b) {
+                    my_s[qi] = dot * scale;
+                }
+            }
+        }
+
+        float my_p[kQPerWarp];
+#pragma unroll
+        for (int qi = 0; qi < kQPerWarp; ++qi) {
+            const float tile_max = warp_max(my_s[qi]);
+            const float new_max = fmaxf(run_max[qi], tile_max);
+            float kept = 0.0f;
             if (lane == 0) {
-                warp_sum[warp][g] = s;
+                kept = (run_max[qi] == -INFINITY || new_max == -INFINITY)
+                           ? 0.0f
+                           : expf(run_max[qi] - new_max);
+            }
+            kept = __shfl_sync(kFull, kept, 0);
+            my_p[qi] = (lane < tile_len && new_max != -INFINITY)
+                           ? expf(my_s[qi] - new_max)
+                           : 0.0f;
+            const float tile_den = warp_sum(my_p[qi]);
+            run_max[qi] = new_max;
+            den[qi] = den[qi] * kept + tile_den;
+            acc0[qi].x *= kept;
+            acc0[qi].y *= kept;
+            acc0[qi].z *= kept;
+            acc0[qi].w *= kept;
+            if constexpr (kHeadDim == 256) {
+                acc1[qi].x *= kept;
+                acc1[qi].y *= kept;
+                acc1[qi].z *= kept;
+                acc1[qi].w *= kept;
             }
         }
-        __syncthreads();
+
+        if constexpr (kHeadDim == 256) {
+            __syncthreads();
 #pragma unroll
-        for (int g = 0; g < kGroup; ++g) {
-            float s = warp_sum[0][g];
-#pragma unroll
-            for (int w = 1; w < kWarps; ++w) {
-                s += warp_sum[w][g];
+            for (int idx = tx; idx < kTileVecs; idx += kThreads) {
+                const int row = idx >> kRowShift;
+                if (row < tile_len) {
+                    const int c4 = idx & kColMask;
+                    const int64_t j = (int64_t)(j0 + row);
+                    s_v[idx] = __ldg(reinterpret_cast<const float4 *>(v_head + j * ld_v) + c4);
+                }
             }
-            s *= scale;
-            /* Online softmax: rescale what the earlier keys accumulated, then add this key. */
-            const float new_max = fmaxf(run_max[g], s);
-            const float kept = expf(run_max[g] - new_max);
-            const float p = expf(s - new_max);
-            run_max[g] = new_max;
-            den[g] = den[g] * kept + p;
-            acc[g] = acc[g] * kept + p * value;
+            __syncthreads();
         }
-        /* Every thread read warp_sum before the next key overwrites it. */
+
+        for (int b = 0; b < tile_len; ++b) {
+            const float4 *v_row = s_v + b * kVecsPerRow;
+            const float4 v0 = v_row[lane];
+            const float4 v1 = (kHeadDim == 256) ? v_row[lane + 32]
+                                                : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+            for (int qi = 0; qi < kQPerWarp; ++qi) {
+                const float p = __shfl_sync(kFull, my_p[qi], b);
+                acc0[qi].x = fmaf(p, v0.x, acc0[qi].x);
+                acc0[qi].y = fmaf(p, v0.y, acc0[qi].y);
+                acc0[qi].z = fmaf(p, v0.z, acc0[qi].z);
+                acc0[qi].w = fmaf(p, v0.w, acc0[qi].w);
+                if constexpr (kHeadDim == 256) {
+                    acc1[qi].x = fmaf(p, v1.x, acc1[qi].x);
+                    acc1[qi].y = fmaf(p, v1.y, acc1[qi].y);
+                    acc1[qi].z = fmaf(p, v1.z, acc1[qi].z);
+                    acc1[qi].w = fmaf(p, v1.w, acc1[qi].w);
+                }
+            }
+        }
         __syncthreads();
     }
 
+    const bool has_gate = gate != NULL;
 #pragma unroll
-    for (int g = 0; g < kGroup; ++g) {
-        float o = acc[g] / den[g];
-        if (gate != NULL) {
-            const float gate_lane =
-                gate[t * ld_gate + gate_off + (h0 + g) * gate_step + d];
-            o *= 1.0f / (1.0f + expf(-gate_lane));
+    for (int qi = 0; qi < kQPerWarp; ++qi) {
+        const int q_idx = q_base + qi;
+        if (q_idx < total_q) {
+            const int64_t t = q_idx >> group_shift;
+            const int h = kh * group + (q_idx & group_mask);
+            float4 g0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 g1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (has_gate) {
+                const float *gp = gate + t * ld_gate + gate_off + h * gate_step;
+                g0 = __ldg(reinterpret_cast<const float4 *>(gp) + lane);
+                if constexpr (kHeadDim == 256) {
+                    g1 = __ldg(reinterpret_cast<const float4 *>(gp) + lane + 32);
+                }
+            }
+            float *op = out + t * ld_out + out_off + h * kHeadDim;
+            *reinterpret_cast<float4 *>(op + lane * 4) =
+                scale_gated(acc0[qi], den[qi], has_gate, g0);
+            if constexpr (kHeadDim == 256) {
+                *reinterpret_cast<float4 *>(op + (lane + 32) * 4) =
+                    scale_gated(acc1[qi], den[qi], has_gate, g1);
+            }
         }
-        out[t * ld_out + out_off + (h0 + g) * kHeadDim + d] = o;
     }
 }
 
-template <int kHeadDim, int kGroup>
-void launch_group(const inference_cuda_attn_full_rows_args *a, void *stream, Failure &failure) {
-    const dim3 grid(a->m, a->n_kv_head);
-    attn_full_rows_k<kHeadDim, kGroup><<<grid, kHeadDim, 0, (cudaStream_t)stream>>>(
+template <int kHeadDim, int kQPerWarp>
+void launch_tiled(const inference_cuda_attn_full_rows_args *a, void *stream, Failure &failure) {
+    const int group = a->n_head / a->n_kv_head;
+    int group_shift = 0;
+    while ((1 << group_shift) < group) {
+        ++group_shift;
+    }
+    const int group_mask = group - 1;
+    const int total_q = a->m * group;
+    constexpr int kBlockQ = (kThreads / 32) * kQPerWarp;
+    const dim3 grid((unsigned)((total_q + kBlockQ - 1) / kBlockQ), (unsigned)a->n_kv_head);
+    attn_full_rows_k<kHeadDim, kQPerWarp><<<grid, kThreads, 0, (cudaStream_t)stream>>>(
         (const float *)a->q, (const float *)a->gate, (const float *)a->k, (const float *)a->v,
-        (float *)a->out, a->m, a->q_off, a->gate_off, a->gate_step, a->k_off, a->v_off, a->out_off,
-        a->ld_q, a->ld_gate, a->ld_k, a->ld_v, a->ld_out, a->scale);
+        (float *)a->out, a->m, group_shift, group_mask, a->q_off, a->gate_off, a->gate_step,
+        a->k_off, a->v_off, a->out_off, a->ld_q, a->ld_gate, a->ld_k, a->ld_v, a->ld_out,
+        a->scale);
     failure.record(cudaGetLastError(), INFERENCE_CUDA_STAGE_LAUNCH);
-}
-
-/* One instantiation per group; valid_shape admits only these five. */
-template <int kHeadDim>
-void launch_dim(const inference_cuda_attn_full_rows_args *a, void *stream, Failure &failure) {
-    switch (a->n_head / a->n_kv_head) {
-        case 1: launch_group<kHeadDim, 1>(a, stream, failure); break;
-        case 2: launch_group<kHeadDim, 2>(a, stream, failure); break;
-        case 4: launch_group<kHeadDim, 4>(a, stream, failure); break;
-        case 8: launch_group<kHeadDim, 8>(a, stream, failure); break;
-        default: launch_group<kHeadDim, 16>(a, stream, failure); break;
-    }
 }
 
 Failure launch(const inference_cuda_attn_full_rows_args *a, void *stream) {
     Failure failure;
     if (a->head_dim == 128) {
-        launch_dim<128>(a, stream, failure);
+        launch_tiled<128, 4>(a, stream, failure);
     } else {
-        launch_dim<256>(a, stream, failure); // valid_shape admits only 128 and 256
+        launch_tiled<256, 2>(a, stream, failure); // valid_shape admits only 128 and 256
     }
     return failure;
 }
