@@ -334,6 +334,62 @@ pub(crate) fn entry_layout(
     Ok(layout)
 }
 
+fn validate_grouped_plane(
+    head_dim: usize,
+    group: usize,
+    align: usize,
+    label: &str,
+) -> Result<usize, EngError> {
+    if group == 0 || !head_dim.is_multiple_of(align) || !head_dim.is_multiple_of(group) {
+        return Err(EngError::BadRequest(format!(
+            "invalid {label} plane geometry"
+        )));
+    }
+    Ok(head_dim / group)
+}
+
+fn asym_param_row_bytes(
+    head_dim: usize,
+    align: usize,
+    group: usize,
+    param_bytes: usize,
+) -> Option<usize> {
+    if group == 0
+        || param_bytes == 0
+        || !head_dim.is_multiple_of(align)
+        || !head_dim.is_multiple_of(group)
+    {
+        return None;
+    }
+    Some((head_dim / group) * param_bytes)
+}
+
+fn split_scale_plane_row_bytes(
+    format: KvFormat,
+    row_shape: KvRowShape,
+) -> Result<Vec<usize>, EngError> {
+    let single_head = KvRowShape {
+        heads_kv: 1,
+        head_dim: row_shape.head_dim,
+    };
+    let (lo, hi) = format.split_plane_bytes(single_head)?;
+    let scales = format.scale_bytes(single_head)?;
+    let mut parts = vec![usize::try_from(lo).map_err(|_| {
+        EngError::MemoryPlan("plane subtensor primary bytes overflow usize".into())
+    })?];
+    if hi > 0 {
+        parts.push(usize::try_from(hi).map_err(|_| {
+            EngError::MemoryPlan("plane subtensor secondary bytes overflow usize".into())
+        })?);
+    }
+    if scales > 0 {
+        parts.push(usize::try_from(scales).map_err(|_| {
+            EngError::MemoryPlan("plane subtensor scale bytes overflow usize".into())
+        })?);
+    }
+    Ok(parts)
+}
+
 /// Returns the per-row byte width of each contiguous sub-tensor inside one canonical attention
 /// plane (`[head 0: rows 0..fed][head 1: rows 0..fed]...`), matching `SnapshotShape` and
 /// `qwen36::resident::state::snapshot_io`.
@@ -350,100 +406,49 @@ pub(crate) fn plane_subtensor_row_bytes(
         KvFormat::Affine8 { group, param_bytes } => {
             let group = group as usize;
             let param_bytes = param_bytes as usize;
-            if group == 0
-                || param_bytes == 0
-                || !head_dim.is_multiple_of(4)
-                || !head_dim.is_multiple_of(group)
-            {
-                return Err(EngError::BadRequest(format!(
-                    "invalid Affine8 plane geometry: head_dim={head_dim} group={group} param_bytes={param_bytes}"
-                )));
-            }
-            let groups = head_dim / group;
-            let param_row = groups * param_bytes;
+            let param_row = asym_param_row_bytes(head_dim, 4, group, param_bytes).ok_or_else(
+                || {
+                    EngError::BadRequest(format!(
+                        "invalid Affine8 plane geometry: head_dim={head_dim} group={group} param_bytes={param_bytes}"
+                    ))
+                },
+            )?;
             Ok(vec![head_dim, param_row, param_row])
         }
         KvFormat::Int8 { group, scale_bytes } => {
-            let group = group as usize;
-            let scale_bytes = scale_bytes as usize;
-            if group == 0 || !head_dim.is_multiple_of(group) {
-                return Err(EngError::BadRequest("invalid Int8 plane geometry".into()));
-            }
-            Ok(vec![head_dim + (head_dim / group) * scale_bytes])
+            let groups = validate_grouped_plane(head_dim, group as usize, 1, "Int8")?;
+            Ok(vec![head_dim + groups * scale_bytes as usize])
         }
         KvFormat::Int4 { group, scale_bytes } => {
-            let group = group as usize;
-            let scale_bytes = scale_bytes as usize;
-            if group == 0 || !head_dim.is_multiple_of(2) || !head_dim.is_multiple_of(group) {
-                return Err(EngError::BadRequest("invalid Int4 plane geometry".into()));
-            }
-            Ok(vec![head_dim / 2 + (head_dim / group) * scale_bytes])
+            let groups = validate_grouped_plane(head_dim, group as usize, 2, "Int4")?;
+            Ok(vec![head_dim / 2 + groups * scale_bytes as usize])
         }
         KvFormat::Int4Asym { group, param_bytes } => {
-            let group = group as usize;
-            let param_bytes = param_bytes as usize;
-            if group == 0
-                || param_bytes == 0
-                || !head_dim.is_multiple_of(2)
-                || !head_dim.is_multiple_of(group)
-            {
-                return Err(EngError::BadRequest(
-                    "invalid Int4Asym plane geometry".into(),
-                ));
-            }
-            let param_row = (head_dim / group) * param_bytes;
+            let param_row = asym_param_row_bytes(head_dim, 2, group as usize, param_bytes as usize)
+                .ok_or_else(|| EngError::BadRequest("invalid Int4Asym plane geometry".into()))?;
             Ok(vec![head_dim / 2, param_row, param_row])
         }
         KvFormat::Int6 { group, scale_bytes } => {
-            let group = group as usize;
-            let scale_bytes = scale_bytes as usize;
-            if group == 0 || !head_dim.is_multiple_of(4) || !head_dim.is_multiple_of(group) {
-                return Err(EngError::BadRequest("invalid Int6 plane geometry".into()));
-            }
+            let groups = validate_grouped_plane(head_dim, group as usize, 4, "Int6")?;
             Ok(vec![
                 head_dim / 2,
                 head_dim / 4,
-                (head_dim / group) * scale_bytes,
+                groups * scale_bytes as usize,
             ])
         }
         KvFormat::Int5 { group, scale_bytes } => {
-            let group = group as usize;
-            let scale_bytes = scale_bytes as usize;
-            if group == 0 || !head_dim.is_multiple_of(8) || !head_dim.is_multiple_of(group) {
-                return Err(EngError::BadRequest("invalid Int5 plane geometry".into()));
-            }
+            let groups = validate_grouped_plane(head_dim, group as usize, 8, "Int5")?;
             Ok(vec![
                 head_dim / 2,
                 head_dim / 8,
-                (head_dim / group) * scale_bytes,
+                groups * scale_bytes as usize,
             ])
         }
         KvFormat::Fp8E4m3 { .. }
         | KvFormat::MxFp8 { .. }
         | KvFormat::MxFp4 { .. }
         | KvFormat::NvFp4 { .. }
-        | KvFormat::Int3Qjl { .. } => {
-            let single_head = KvRowShape {
-                heads_kv: 1,
-                head_dim: row_shape.head_dim,
-            };
-            let (lo, hi) = format.split_plane_bytes(single_head)?;
-            let scales = format.scale_bytes(single_head)?;
-            let mut parts = vec![usize::try_from(lo).map_err(|_| {
-                EngError::MemoryPlan("plane subtensor primary bytes overflow usize".into())
-            })?];
-            if hi > 0 {
-                parts.push(usize::try_from(hi).map_err(|_| {
-                    EngError::MemoryPlan("plane subtensor secondary bytes overflow usize".into())
-                })?);
-            }
-            if scales > 0 {
-                parts.push(usize::try_from(scales).map_err(|_| {
-                    EngError::MemoryPlan("plane subtensor scale bytes overflow usize".into())
-                })?);
-            }
-            Ok(parts)
-        }
+        | KvFormat::Int3Qjl { .. } => split_scale_plane_row_bytes(format, row_shape),
     }
 }
 
