@@ -1921,7 +1921,7 @@ pub(crate) fn select_explicit_gguf_card_reuse(
     })
 }
 
-/// The disk identity samples every tensor; compute it only after admitting persistence.
+/// The disk identity samples every tensor. Compute it only after admitting persistence.
 #[cfg_attr(
     all(not(feature = "native-cuda"), not(test)),
     expect(dead_code, reason = "called by CUDA card starts and tests")

@@ -1621,7 +1621,7 @@ impl HostStoreDisk {
     }
 
     /// Land exactly the caller's scoped candidate. Only the selector may choose a fallback.
-    /// Returns true if the read removed a damaged entry.
+    /// Returns `true` only on removal of a damaged entry during the read.
     pub(crate) fn promote_candidate<F: HostFamily>(
         &mut self,
         family: &mut F,

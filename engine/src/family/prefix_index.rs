@@ -436,7 +436,7 @@ impl<V> TokenPrefixIndex<V> {
     /// the stored entry maximizing `(shared_positions, key.len())` with
     /// `shared_positions >= min_shared`.
     ///
-    /// Equal-scoring keys are interchangeable; the cached winner can survive a tie.
+    /// Equal-scoring keys are interchangeable. A tie can keep the cached winner.
     /// Caller requires `tokens.len() >= 2` and `min_key_len >= 2`.
     pub(crate) fn best_lcp(
         &self,
