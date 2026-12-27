@@ -1749,6 +1749,144 @@ fn prefix_report_from<S>(
     })
 }
 
+// Saves one warmed snapshot when host admission and the store byte budget allow it.
+fn cache_warmed_prefix_entry<S>(
+    store: &mut PrefixStore<S, (u64, usize)>,
+    budget: u64,
+    admit: HostAdmit,
+    key: &[u32],
+    path: (u64, usize),
+    entry: S,
+    bytes_of: fn(&S) -> u64,
+) {
+    let Some(&pending) = key.last() else {
+        return;
+    };
+    let incoming = bytes_of(&entry);
+    let need = usize::try_from(incoming).unwrap_or(usize::MAX);
+    if incoming > budget || admit(need).is_err() {
+        return;
+    }
+    while store.snapshots().map(bytes_of).sum::<u64>() + incoming > budget {
+        if !store.evict_lru_one(None) {
+            break;
+        }
+    }
+    if store.snapshots().map(bytes_of).sum::<u64>() + incoming <= budget {
+        let _ = store.save_loaded(key, pending, path, SaveKind::Tip, entry);
+    }
+}
+
+fn try_restore_prefix_from_disk<S: TokenStepper>(
+    step: &mut S,
+    reuse: &mut Reuse,
+    st: &mut DecodeSession,
+    below: &[u32],
+    prompt_len: usize,
+    ram_best: usize,
+) -> Result<Option<usize>> {
+    let restore_began = std::time::Instant::now();
+    if step.supports_streaming_disk_io() {
+        let Some(disk_tier) = reuse.disk_tier.as_mut() else {
+            return Ok(None);
+        };
+        let Some(key_len) =
+            disk_tier.promote_streaming_for_prompt(step, below, prompt_len, ram_best, reuse.piece)
+        else {
+            return Ok(None);
+        };
+        st.apply_restored_prefix(&below[..key_len]);
+        let new_path = (step.kept_generation(), reuse.piece);
+        reuse.store.retain_path(&new_path);
+        if !step.keeps_full_state_in_ram() {
+            reuse.store.drop_above(key_len);
+        }
+        return Ok(Some(key_len));
+    }
+    if !step.supports_full_snapshot() {
+        return Ok(None);
+    }
+    let Some(disk_tier) = reuse.disk_tier.as_mut() else {
+        return Ok(None);
+    };
+    let Some((key_len, snap)) =
+        disk_tier.promote_snapshot_for_prompt(below, prompt_len, ram_best, reuse.piece)
+    else {
+        return Ok(None);
+    };
+    let snap_bytes = snap.payload_bytes();
+    step.import_snapshot(&snap)?;
+    let restore_ms = restore_began.elapsed().as_secs_f64() * 1_000.0;
+    disk_tier.record_restore_sample(snap_bytes, restore_ms);
+    st.apply_restored_prefix(&below[..key_len]);
+    let new_path = (step.kept_generation(), reuse.piece);
+    reuse.store.retain_path(&new_path);
+    if !step.keeps_full_state_in_ram() {
+        reuse.store.drop_above(key_len);
+    }
+    if let Ok(kept) = step.warm_kept_from_snapshot(snap) {
+        cache_warmed_prefix_entry(
+            &mut reuse.store,
+            reuse.budget,
+            reuse.admit,
+            &below[..key_len],
+            new_path,
+            kept,
+            Kept::bytes,
+        );
+    }
+    Ok(Some(key_len))
+}
+
+fn try_restore_spec_prefix_from_disk<S: WindowModel, D: Drafter>(
+    model: &mut S,
+    speculator: &mut Speculator<D>,
+    reuse: &mut SpecReuse,
+    st: &mut DecodeSession,
+    below: &[u32],
+    prompt_len: usize,
+    ram_best: usize,
+) -> Result<Option<usize>> {
+    let restore_began = std::time::Instant::now();
+    if !model.supports_full_snapshot() {
+        return Ok(None);
+    }
+    let Some(disk_tier) = reuse.disk_tier.as_mut() else {
+        return Ok(None);
+    };
+    let Some((key_len, snap)) =
+        disk_tier.promote_snapshot_for_prompt(below, prompt_len, ram_best, reuse.piece)
+    else {
+        return Ok(None);
+    };
+    let snap_bytes = snap.payload_bytes();
+    model.import_snapshot(&snap)?;
+    let restore_ms = restore_began.elapsed().as_secs_f64() * 1_000.0;
+    disk_tier.record_restore_sample(snap_bytes, restore_ms);
+    st.apply_restored_prefix(&below[..key_len]);
+    speculator.reset_acceptance();
+    let new_path = (model.kept_generation(), reuse.piece);
+    reuse.store.retain_path(&new_path);
+    if !model.keeps_full_state_in_ram() {
+        reuse.store.drop_above(key_len);
+    }
+    if let Ok(kept) = model.warm_kept_from_snapshot(snap) {
+        let taps = model.snapshot_taps();
+        if taps.as_ref().is_none_or(|t| t.total_rows() == kept.rows) {
+            cache_warmed_prefix_entry(
+                &mut reuse.store,
+                reuse.budget,
+                reuse.admit,
+                &below[..key_len],
+                new_path,
+                SpecKept { kept, taps },
+                SpecKept::bytes,
+            );
+        }
+    }
+    Ok(Some(key_len))
+}
+
 impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
     fn accounting_slot(&self) -> Option<crate::family::mem::accounting_report::AccountingSlot> {
         self.step.accounting_slot()
@@ -2099,66 +2237,9 @@ impl<S: TokenStepper> ExecutorOps for SerialDecode<S> {
             &prompt[..tip.min(prompt.len())]
         };
         let ram_best = reuse.store.longest_candidate_len(below, &path).unwrap_or(0);
-        let restore_began = std::time::Instant::now();
-        if self.step.supports_streaming_disk_io() {
-            if let Some(disk_tier) = reuse.disk_tier.as_mut()
-                && let Some(key_len) = disk_tier.promote_streaming_for_prompt(
-                    &mut self.step,
-                    below,
-                    prompt.len(),
-                    ram_best,
-                    reuse.piece,
-                )
-            {
-                st.apply_restored_prefix(&below[..key_len]);
-                let new_path = (self.step.kept_generation(), reuse.piece);
-                reuse.store.retain_path(&new_path);
-                if !self.step.keeps_full_state_in_ram() {
-                    reuse.store.drop_above(key_len);
-                }
-                return Ok(key_len);
-            }
-        } else if self.step.supports_full_snapshot()
-            && let Some(disk_tier) = reuse.disk_tier.as_mut()
-            && let Some((key_len, snap)) =
-                disk_tier.promote_snapshot_for_prompt(below, prompt.len(), ram_best, reuse.piece)
+        if let Some(key_len) =
+            try_restore_prefix_from_disk(&mut self.step, reuse, st, below, prompt.len(), ram_best)?
         {
-            let snap_bytes = snap.payload_bytes();
-            self.step.import_snapshot(&snap)?;
-            let restore_ms = restore_began.elapsed().as_secs_f64() * 1_000.0;
-            disk_tier.record_restore_sample(snap_bytes, restore_ms);
-            st.apply_restored_prefix(&below[..key_len]);
-            let new_path = (self.step.kept_generation(), reuse.piece);
-            reuse.store.retain_path(&new_path);
-            if !self.step.keeps_full_state_in_ram() {
-                reuse.store.drop_above(key_len);
-            }
-            if let Some(&pending) = below[..key_len].last()
-                && let Ok(kept) = self.step.warm_kept_from_snapshot(snap)
-            {
-                let incoming = kept.bytes();
-                let need = usize::try_from(incoming).unwrap_or(usize::MAX);
-                if incoming <= reuse.budget && (reuse.admit)(need).is_ok() {
-                    while reuse.store.snapshots().map(Kept::bytes).sum::<u64>() + incoming
-                        > reuse.budget
-                    {
-                        if !reuse.store.evict_lru_one(None) {
-                            break;
-                        }
-                    }
-                    if reuse.store.snapshots().map(Kept::bytes).sum::<u64>() + incoming
-                        <= reuse.budget
-                    {
-                        let _ = reuse.store.save_loaded(
-                            &below[..key_len],
-                            pending,
-                            new_path,
-                            SaveKind::Tip,
-                            kept,
-                        );
-                    }
-                }
-            }
             return Ok(key_len);
         }
         let mut promoted_from_disk = false;
@@ -2664,54 +2745,15 @@ impl<S: WindowModel, D: Drafter> ExecutorOps for SpeculativeDecode<S, D> {
             &prompt[..tip.min(prompt.len())]
         };
         let ram_best = reuse.store.longest_candidate_len(below, &path).unwrap_or(0);
-        let restore_began = std::time::Instant::now();
-        if self.model.supports_full_snapshot()
-            && let Some(disk_tier) = reuse.disk_tier.as_mut()
-            && let Some((key_len, snap)) =
-                disk_tier.promote_snapshot_for_prompt(below, prompt.len(), ram_best, reuse.piece)
-        {
-            let snap_bytes = snap.payload_bytes();
-            self.model.import_snapshot(&snap)?;
-            let restore_ms = restore_began.elapsed().as_secs_f64() * 1_000.0;
-            disk_tier.record_restore_sample(snap_bytes, restore_ms);
-            st.apply_restored_prefix(&below[..key_len]);
-            self.speculator.reset_acceptance();
-            let new_path = (self.model.kept_generation(), reuse.piece);
-            reuse.store.retain_path(&new_path);
-            if !self.model.keeps_full_state_in_ram() {
-                reuse.store.drop_above(key_len);
-            }
-            if let Some(&pending) = below[..key_len].last()
-                && let Ok(kept) = self.model.warm_kept_from_snapshot(snap)
-            {
-                let taps = self.model.snapshot_taps();
-                let valid_taps = taps.as_ref().is_none_or(|t| t.total_rows() == kept.rows);
-                if valid_taps {
-                    let entry = SpecKept { kept, taps };
-                    let incoming = entry.bytes();
-                    let need = usize::try_from(incoming).unwrap_or(usize::MAX);
-                    if incoming <= reuse.budget && (reuse.admit)(need).is_ok() {
-                        while reuse.store.snapshots().map(SpecKept::bytes).sum::<u64>() + incoming
-                            > reuse.budget
-                        {
-                            if !reuse.store.evict_lru_one(None) {
-                                break;
-                            }
-                        }
-                        if reuse.store.snapshots().map(SpecKept::bytes).sum::<u64>() + incoming
-                            <= reuse.budget
-                        {
-                            let _ = reuse.store.save_loaded(
-                                &below[..key_len],
-                                pending,
-                                new_path,
-                                SaveKind::Tip,
-                                entry,
-                            );
-                        }
-                    }
-                }
-            }
+        if let Some(key_len) = try_restore_spec_prefix_from_disk(
+            &mut self.model,
+            &mut self.speculator,
+            reuse,
+            st,
+            below,
+            prompt.len(),
+            ram_best,
+        )? {
             return Ok(key_len);
         }
         let model = &mut self.model;
