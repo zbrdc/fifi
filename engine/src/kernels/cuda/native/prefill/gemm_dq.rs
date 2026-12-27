@@ -603,49 +603,80 @@ pub(in crate::kernels::cuda) fn gemm_dq_mmid_type(ty: QuantType) -> bool {
     ) || ty.is_codebook()
 }
 
-pub(in crate::kernels::cuda) fn gemm_dq_mmid_launch(
-    stream: &RawStream,
-    call: &GemmDqMmidRaw<'_>,
-) -> Result<(), DeviceFailure> {
-    let ty = call.ty;
-    let id = grouped_type_id(ty).ok_or_else(invalid_argument)?;
-    if !gemm_dq_mmid_type(ty) {
-        return Err(invalid_argument());
+/// Derived byte extents and alignment rules for a [`GemmDqMmidRaw`] launch.
+struct GemmDqMmidExtents {
+    w_align: usize,
+    row_bytes: usize,
+    need_w: usize,
+    need_x: usize,
+    need_y: usize,
+    need_ids: usize,
+    need_bounds: usize,
+}
+
+impl GemmDqMmidExtents {
+    fn from_call(
+        call: &GemmDqMmidRaw<'_>,
+        qk: usize,
+        block_bytes: usize,
+    ) -> Result<Self, DeviceFailure> {
+        let w_align = if matches!(call.ty, QuantType::Q4K | QuantType::Q5K) {
+            16
+        } else {
+            2
+        };
+        let row_bytes = (call.k / qk)
+            .checked_mul(block_bytes)
+            .ok_or_else(invalid_argument)?;
+        let need_w = row_bytes
+            .checked_mul(call.rows)
+            .and_then(|expert| {
+                call.n_experts
+                    .checked_sub(1)?
+                    .checked_mul(call.expert_stride)?
+                    .checked_add(expert)
+            })
+            .ok_or_else(invalid_argument)?;
+        let x_rows = call.total_cols.div_ceil(call.x_div.max(1));
+        let need_x = x_rows
+            .checked_sub(1)
+            .and_then(|head| head.checked_mul(call.x_row_stride))
+            .and_then(|head| head.checked_add(call.k))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(invalid_argument)?;
+        let need_y = call
+            .total_cols
+            .checked_sub(1)
+            .and_then(|head| head.checked_mul(call.y_row_stride))
+            .and_then(|head| head.checked_add(call.rows))
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(invalid_argument)?;
+        let need_ids = call
+            .total_cols
+            .checked_mul(4)
+            .ok_or_else(invalid_argument)?;
+        let need_bounds = call
+            .n_experts
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(invalid_argument)?;
+        Ok(Self {
+            w_align,
+            row_bytes,
+            need_w,
+            need_x,
+            need_y,
+            need_ids,
+            need_bounds,
+        })
     }
-    let (qk, block_bytes) = (ty.block_size(), ty.block_bytes());
-    let w_align = if matches!(ty, QuantType::Q4K | QuantType::Q5K) {
-        16
-    } else {
-        2
-    };
-    let row_bytes = (call.k / qk).checked_mul(block_bytes);
-    let need_w = row_bytes
-        .and_then(|row| row.checked_mul(call.rows))
-        .and_then(|expert| {
-            call.n_experts
-                .checked_sub(1)?
-                .checked_mul(call.expert_stride)?
-                .checked_add(expert)
-        });
-    let x_rows = call.total_cols.div_ceil(call.x_div.max(1));
-    let need_x = x_rows
-        .checked_sub(1)
-        .and_then(|head| head.checked_mul(call.x_row_stride))
-        .and_then(|head| head.checked_add(call.k))
-        .and_then(|n| n.checked_mul(4));
-    let need_y = call
-        .total_cols
-        .checked_sub(1)
-        .and_then(|head| head.checked_mul(call.y_row_stride))
-        .and_then(|head| head.checked_add(call.rows))
-        .and_then(|n| n.checked_mul(4));
-    let need_ids = call.total_cols.checked_mul(4);
-    let need_bounds = call.n_experts.checked_add(1).and_then(|n| n.checked_mul(4));
-    let (Some(need_w), Some(need_x), Some(need_y), Some(need_ids), Some(need_bounds)) =
-        (need_w, need_x, need_y, need_ids, need_bounds)
-    else {
-        return Err(invalid_argument());
-    };
+}
+
+fn check_gemm_dq_mmid_dims(
+    call: &GemmDqMmidRaw<'_>,
+    qk: usize,
+    ext: &GemmDqMmidExtents,
+) -> Result<(), DeviceFailure> {
     let ints_fit = [
         call.k,
         call.rows,
@@ -661,31 +692,11 @@ pub(in crate::kernels::cuda) fn gemm_dq_mmid_launch(
             .total_cols
             .checked_mul(call.x_row_stride.max(call.y_row_stride))
             .is_some_and(|n| n <= i32::MAX as usize);
-    let y_span = Span::of(&call.y, need_y);
-    let apart = [
-        Span::of(&call.w, need_w),
-        Span::of(&call.x, need_x),
-        Span::of(&call.ids_dst, need_ids),
-        Span::of(&call.expert_bounds, need_bounds),
-    ]
-    .iter()
-    .all(|other| y_span.apart(other));
     if !ints_fit
-        || !apart
-        || !call.w.offset().is_multiple_of(w_align)
-        || !call.expert_stride.is_multiple_of(w_align)
-        || !call.x.offset().is_multiple_of(16)
+        || !call.expert_stride.is_multiple_of(ext.w_align)
         || !call.x_row_stride.is_multiple_of(4)
         || !matches!(call.col_tile, 0 | 64 | 128)
-        || !call.y.offset().is_multiple_of(4)
-        || !call.ids_dst.offset().is_multiple_of(4)
-        || !call.expert_bounds.offset().is_multiple_of(4)
-        || call.w.bytes() < need_w
-        || call.x.bytes() < need_x
-        || call.y.bytes() < need_y
-        || call.ids_dst.bytes() < need_ids
-        || call.expert_bounds.bytes() < need_bounds
-        || call.expert_stride < row_bytes.unwrap_or(0).saturating_mul(call.rows)
+        || call.expert_stride < ext.row_bytes.saturating_mul(call.rows)
         || call.k == 0
         || call.rows == 0
         || call.n_experts == 0
@@ -698,6 +709,52 @@ pub(in crate::kernels::cuda) fn gemm_dq_mmid_launch(
     {
         return Err(invalid_argument());
     }
+    Ok(())
+}
+
+fn check_gemm_dq_mmid_spans(
+    call: &GemmDqMmidRaw<'_>,
+    ext: &GemmDqMmidExtents,
+) -> Result<(), DeviceFailure> {
+    let y_span = Span::of(&call.y, ext.need_y);
+    let apart = [
+        Span::of(&call.w, ext.need_w),
+        Span::of(&call.x, ext.need_x),
+        Span::of(&call.ids_dst, ext.need_ids),
+        Span::of(&call.expert_bounds, ext.need_bounds),
+    ]
+    .iter()
+    .all(|other| y_span.apart(other));
+    if !apart
+        || !call.w.offset().is_multiple_of(ext.w_align)
+        || !call.x.offset().is_multiple_of(16)
+        || !call.y.offset().is_multiple_of(4)
+        || !call.ids_dst.offset().is_multiple_of(4)
+        || !call.expert_bounds.offset().is_multiple_of(4)
+        || call.w.bytes() < ext.need_w
+        || call.x.bytes() < ext.need_x
+        || call.y.bytes() < ext.need_y
+        || call.ids_dst.bytes() < ext.need_ids
+        || call.expert_bounds.bytes() < ext.need_bounds
+    {
+        return Err(invalid_argument());
+    }
+    Ok(())
+}
+
+pub(in crate::kernels::cuda) fn gemm_dq_mmid_launch(
+    stream: &RawStream,
+    call: &GemmDqMmidRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let ty = call.ty;
+    let id = grouped_type_id(ty).ok_or_else(invalid_argument)?;
+    if !gemm_dq_mmid_type(ty) {
+        return Err(invalid_argument());
+    }
+    let qk = ty.block_size();
+    let ext = GemmDqMmidExtents::from_call(call, qk, ty.block_bytes())?;
+    check_gemm_dq_mmid_dims(call, qk, &ext)?;
+    check_gemm_dq_mmid_spans(call, &ext)?;
     let table = table_of(ty);
     let mut stage = STAGE_NONE;
     let int = |v: usize| c_int::try_from(v).map_err(|_| invalid_argument());
