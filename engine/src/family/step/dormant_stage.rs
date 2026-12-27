@@ -33,6 +33,10 @@ use crate::family::expert_bank::host_tier::{
     read_at_least_retry, write_all_at_retry,
 };
 #[cfg(unix)]
+use crate::family::expert_bank::io_uring_reader::{
+    DEFAULT_URING_QD, FixedBufferUringReader, IoUringProbeReport, parse_io_uring_opt_in_env,
+};
+#[cfg(unix)]
 use crate::family::kv_disk::{
     DiskReservationErr, DiskWriteReservation, SLAB_SWEEP_LOCK_FILE, SLAB_UNLINK_LEDGER_FILE,
     SharedDiskBudget, SharedDiskResource, SharedDiskTier,
@@ -914,6 +918,8 @@ pub(crate) struct NvmeSpillFile {
     file: Option<File>,
     direct_file: Option<File>,
     direct_io_report: DirectIoProbeReport,
+    uring_reader: Option<std::sync::Mutex<FixedBufferUringReader>>,
+    uring_report: IoUringProbeReport,
     io_buf: AlignedIoBuffer,
     path: PathBuf,
     slot_stride_bytes: usize,
@@ -1848,6 +1854,8 @@ impl NvmeSpillFile {
         if slot_stride_bytes == 0 {
             return Err(bad_request("NVMe spill slot_stride_bytes must be nonzero"));
         }
+        // Validate `FIFI_KV_DORMANT_IO_URING` before creating any slab file on disk.
+        let io_uring_enabled = parse_io_uring_opt_in_env()?;
         let max_bytes = Some(crate::family::kv_disk::bounded_slab_max_bytes(
             dir, max_bytes,
         )?);
@@ -1920,6 +1928,26 @@ impl NvmeSpillFile {
             }
         };
         let io_buf = AlignedIoBuffer::with_alignment(direct_io_report.alignment.mem_align_bytes);
+        let (uring_reader, uring_report) = if !io_uring_enabled {
+            (None, IoUringProbeReport::disabled())
+        } else if !direct_io_report.active || direct_file.is_none() {
+            (None, IoUringProbeReport::direct_io_inactive())
+        } else {
+            let align = direct_io_report
+                .alignment
+                .mem_align_bytes
+                .max(
+                    usize::try_from(direct_io_report.alignment.read_offset_align_bytes)
+                        .unwrap_or(usize::MAX),
+                )
+                .max(crate::family::expert_bank::host_tier::SECTOR as usize);
+            let (reader, report) = FixedBufferUringReader::probe_and_open(
+                DEFAULT_URING_QD,
+                aligned_slot_stride_bytes,
+                align,
+            );
+            (reader.map(std::sync::Mutex::new), report)
+        };
         direct_io_report.emit_open_trace(
             "dormant_stage_nvme",
             direct_io_req,
@@ -1930,6 +1958,8 @@ impl NvmeSpillFile {
             file: Some(file),
             direct_file,
             direct_io_report,
+            uring_reader,
+            uring_report,
             io_buf,
             path,
             slot_stride_bytes,
@@ -2733,27 +2763,136 @@ impl NvmeSpillFile {
                     .collect()
             })
             .unwrap_or_default();
-        let file = match self.file.as_ref() {
-            Some(f) => f,
-            None => {
-                drop(reader_fences);
-                return Err((
-                    Vec::new(),
-                    EngError::Checkpoint("dormant_stage: NVMe spill file closed".to_owned()),
-                ));
-            }
+        let res = if let (Some(uring_mtx), Some(direct_file)) =
+            (self.uring_reader.as_ref(), self.direct_file.as_ref())
+            && self.direct_io_report.active
+            && self.aligned_slot_stride_bytes <= self.uring_report.registered_slot_bytes
+            && !plan.disk_items.iter().any(|it| it.prefer_buffered)
+        {
+            self.execute_blocks_batch_io_uring(uring_mtx, direct_file, plan)
+        } else {
+            let file = match self.file.as_ref() {
+                Some(f) => f,
+                None => {
+                    drop(reader_fences);
+                    return Err((
+                        Vec::new(),
+                        EngError::Checkpoint("dormant_stage: NVMe spill file closed".to_owned()),
+                    ));
+                }
+            };
+            crate::family::session_park::execute_coalesced_slab_reads(
+                file,
+                self.direct_file.as_ref(),
+                &self.direct_io_report,
+                self.aligned_slot_stride_bytes,
+                &plan.disk_items,
+                Some(&self.read_recycle_pool),
+                "dormant_stage",
+            )
         };
-        let res = crate::family::session_park::execute_coalesced_slab_reads(
-            file,
-            self.direct_file.as_ref(),
-            &self.direct_io_report,
-            self.aligned_slot_stride_bytes,
-            &plan.disk_items,
-            Some(&self.read_recycle_pool),
-            "dormant_stage",
-        );
         drop(reader_fences);
         res
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    pub(crate) fn io_uring_report(&self) -> &IoUringProbeReport {
+        &self.uring_report
+    }
+
+    #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+    fn execute_blocks_batch_io_uring(
+        &self,
+        uring_mtx: &std::sync::Mutex<FixedBufferUringReader>,
+        direct_file: &File,
+        plan: &NvmeBatchReadPlan,
+    ) -> Result<crate::family::session_park::CoalescedSlabReadSummary, (Vec<ChunkId>, EngError)>
+    {
+        use sha2::{Digest, Sha256};
+        let wall_t0 = Instant::now();
+        let stride = self.aligned_slot_stride_bytes as u64;
+        let align = self
+            .direct_io_report
+            .alignment
+            .mem_align_bytes
+            .max(
+                usize::try_from(self.direct_io_report.alignment.read_offset_align_bytes)
+                    .unwrap_or(usize::MAX),
+            )
+            .max(crate::family::expert_bank::host_tier::SECTOR as usize);
+        let requests: Vec<(u64, usize)> = plan
+            .disk_items
+            .iter()
+            .map(|it| ((it.slot_idx as u64) * stride, it.len))
+            .collect();
+        let total_logical: usize = plan.disk_items.iter().map(|it| it.len).sum();
+        let physical_u64: u64 = plan
+            .disk_items
+            .iter()
+            .map(|it| it.len.checked_next_multiple_of(align).unwrap_or(it.len) as u64)
+            .sum();
+        let mut packed = Vec::with_capacity(total_logical);
+        let mut items = Vec::with_capacity(plan.disk_items.len());
+        let mut bad_cids: Vec<ChunkId> = Vec::new();
+        let mut verify_ns = 0u64;
+        let mut guard = uring_mtx.lock().unwrap_or_else(|p| p.into_inner());
+        let io_res = guard.read_batch_with(direct_file, &requests, |idx, bytes| {
+            let it = &plan.disk_items[idx];
+            let tv = Instant::now();
+            let digest: [u8; 32] = Sha256::digest(bytes).into();
+            verify_ns = verify_ns.saturating_add(tv.elapsed().as_nanos() as u64);
+            if digest != it.expected_digest {
+                bad_cids.push(it.chunk_id);
+                return Ok(());
+            }
+            let off = packed.len();
+            packed.extend_from_slice(bytes);
+            items.push((it.out_idx, off, bytes.len()));
+            Ok(())
+        });
+        drop(guard);
+        let item_errors = match io_res {
+            Ok(errs) => errs,
+            Err(ring_err) => {
+                // Ring-wide failure: preserve healthy on-disk chunks rather than purging all.
+                return Err((Vec::new(), ring_err));
+            }
+        };
+        if !item_errors.is_empty() {
+            let mut failed_cids: Vec<ChunkId> = item_errors
+                .iter()
+                .map(|(req_idx, _)| plan.disk_items[*req_idx].chunk_id)
+                .collect();
+            failed_cids.extend(bad_cids);
+            let first_msg = &item_errors[0].1;
+            return Err((
+                failed_cids,
+                EngError::Checkpoint(format!(
+                    "dormant_stage: io_uring batch failed: {first_msg:?}"
+                )),
+            ));
+        }
+        if !bad_cids.is_empty() {
+            return Err((
+                bad_cids,
+                EngError::Checkpoint(
+                    "dormant_stage: io_uring block SHA-256 verification mismatch".to_owned(),
+                ),
+            ));
+        }
+        let wall_ns = wall_t0.elapsed().as_nanos() as u64;
+        let logical_u64 = total_logical as u64;
+        Ok(crate::family::session_park::CoalescedSlabReadSummary {
+            runs: vec![crate::family::session_park::VerifiedDiskRun { items, buf: packed }],
+            coalesced_requests: plan.disk_items.len(),
+            logical_read_bytes: logical_u64,
+            read_amplification_bytes: physical_u64.saturating_sub(logical_u64),
+            direct_nvme_read_bytes: physical_u64,
+            page_cache_read_bytes: 0,
+            io_ns: wall_ns.saturating_sub(verify_ns),
+            verify_ns,
+            wall_ns,
+        })
     }
 
     #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
@@ -6269,6 +6408,84 @@ mod tests {
             !spill_path.exists(),
             "NvmeSpillFile must unlink its slab file on Drop"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nvme_spill_file_io_uring_batch_matches_pread_and_purges_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill_root = dir.path().join("spill-uring");
+        let stride = 16_384usize;
+        let mut spill = NvmeSpillFile::open_with_budget(
+            &spill_root,
+            9,
+            stride,
+            None,
+            None,
+            DirectIoRequest::OptIn,
+        )
+        .unwrap();
+        assert!(!spill.io_uring_report().active);
+        assert_eq!(
+            spill.io_uring_report().fallback,
+            Some(crate::family::expert_bank::io_uring_reader::IoUringFallbackReason::DisabledByConfig)
+        );
+        if !spill.direct_io_report().active {
+            eprintln!("skipping io_uring NvmeSpillFile test: direct I/O inactive");
+            return;
+        }
+        let align = spill
+            .direct_io_report()
+            .alignment
+            .mem_align_bytes
+            .max(
+                usize::try_from(spill.direct_io_report().alignment.read_offset_align_bytes)
+                    .unwrap_or(usize::MAX),
+            )
+            .max(crate::family::expert_bank::host_tier::SECTOR as usize);
+        let (reader, report) =
+            FixedBufferUringReader::probe_and_open(8, spill.aligned_slot_stride_bytes(), align);
+        let Some(reader) = reader else {
+            eprintln!(
+                "skipping io_uring NvmeSpillFile test: {:?}",
+                report.fallback
+            );
+            return;
+        };
+        spill.uring_reader = Some(std::sync::Mutex::new(reader));
+        spill.uring_report = report;
+
+        let p0 = vec![0x11_u8; stride];
+        let d0: [u8; 32] = Sha256::digest(&p0).into();
+        let p1 = vec![0x22_u8; stride / 2];
+        let d1: [u8; 32] = Sha256::digest(&p1).into();
+        spill.write_block(0, [10; 32], 16, &p0, &d0).unwrap();
+        spill.write_block(1, [11; 32], 8, &p1, &d1).unwrap();
+
+        let got = spill
+            .read_blocks_batch(&[(1, [11; 32]), (0, [10; 32])])
+            .unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, 0);
+        assert_eq!(got[0].1, 8);
+        assert_eq!(got[0].2.kv_rows, p1);
+        assert_eq!(got[1].0, 1);
+        assert_eq!(got[1].1, 16);
+        assert_eq!(got[1].2.kv_rows, p0);
+
+        // Corrupt block 0 on disk and verify batch read purges only block 0.
+        spill
+            .file
+            .as_ref()
+            .expect("open slab")
+            .write_at(&[0xEE], 0)
+            .unwrap();
+        assert!(matches!(
+            spill.read_blocks_batch(&[(0, [10; 32]), (1, [11; 32])]),
+            Err(EngError::Checkpoint(_))
+        ));
+        assert!(!spill.contains(0, [10; 32]));
+        assert!(spill.contains(1, [11; 32]));
     }
 
     #[test]

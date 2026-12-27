@@ -15,6 +15,7 @@ pub(crate) mod cold_staging;
 pub(crate) mod cross_pass_pin;
 pub(crate) mod extent_read;
 pub(crate) mod host_tier;
+pub(crate) mod io_uring_reader;
 pub(crate) mod layer_adaptive;
 pub(crate) mod layer_stream;
 #[cfg(all(feature = "native-cuda", target_os = "linux"))]

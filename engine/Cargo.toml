@@ -77,6 +77,11 @@ rustix = { version = "=1.1.5", default-features = false, features = ["fs", "proc
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 rustix = { version = "=1.1.5", default-features = false, features = ["rand"] }
 
+# Linux `io_uring` (`IORING_OP_READ_FIXED`) and `mmap`/`munmap` for opt-in small-block NVMe reads.
+# Both features depend solely on `linux-raw-sys`, already locked in `Cargo.lock`.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "=1.1.5", default-features = false, features = ["io_uring", "mm"] }
+
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
 static_assertions = "=1.1.0"
 
