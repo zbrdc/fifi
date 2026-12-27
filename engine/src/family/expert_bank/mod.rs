@@ -951,6 +951,7 @@ mod heterogeneous_bank_tests {
     use crate::family::device_budget::KvPlan;
     use crate::family::execution_identity::TierPlanRecord;
     use crate::family::expert_bank::bank_tier::TierChoice;
+    use crate::family::expert_placement::ExpertPlacementMode;
     use crate::family::mem::moe_context::{
         HostFrame, HostMemory, HostPinPlan, HostTerms, TierInputs, TierPlan, TierShape,
     };
@@ -1158,12 +1159,31 @@ mod heterogeneous_bank_tests {
         let placement = pin_plan
             .expert_placement_heterogeneous(&geom, TierChoice::Disk, Some(500_000_000))
             .unwrap();
+        assert_eq!(placement.mode, ExpertPlacementMode::DiskStreamed);
         assert_eq!(
             placement.vram_bytes,
             Some(geom.total_device_bytes().unwrap())
         );
+        assert_eq!(placement.ram_bytes, Some(pin_plan.store_bytes));
+        assert_eq!(placement.disk_bytes, Some(500_000_000));
         assert_eq!(placement.slots_per_layer, None);
         assert_eq!(placement.layer_slots_min_max, Some(geom.slot_bounds()));
+
+        let host_placement = pin_plan
+            .expert_placement_heterogeneous(&geom, TierChoice::Inclusive, Some(500_000_000))
+            .unwrap();
+        assert_eq!(host_placement.mode, ExpertPlacementMode::HostStreamed);
+        assert_eq!(host_placement.disk_bytes, None);
+
+        let all_res_geom =
+            HeterogeneousBankGeometry::new(64, 4, vec![64; 4], vec![1_024_000u64; 4]).unwrap();
+        let res_placement = pin_plan
+            .expert_placement_heterogeneous(&all_res_geom, TierChoice::Disk, Some(500_000_000))
+            .unwrap();
+        assert_eq!(res_placement.mode, ExpertPlacementMode::Resident);
+        assert_eq!(res_placement.disk_bytes, None);
+        assert_eq!(res_placement.slots_per_layer, Some(64));
+        assert_eq!(res_placement.layer_slots_min_max, None);
     }
 }
 
