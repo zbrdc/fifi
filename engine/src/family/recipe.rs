@@ -1107,48 +1107,7 @@ mod tests {
     ))]
     mod step_layers {
         use super::*;
-        use crate::family::gguf_model::Inventory;
-        use crate::family::qwen::qwen36::recipe_map::Qwen36GgufMap;
-        use crate::family::step::trunk_recipe::{Blocks, every_nth_attends, layers as specialist};
         use std::collections::BTreeSet;
-
-        fn mixer(layer: &Layer) -> (&'static str, usize) {
-            match &layer.mixer {
-                Mixer::Delta { slot, .. } => ("delta", *slot),
-                Mixer::Attend { slot, .. } => ("attend", *slot),
-                Mixer::Mamba { slot, .. } => ("mamba", *slot),
-                Mixer::None => ("none", 0),
-            }
-        }
-
-        #[test]
-        fn the_shared_builder_reproduces_the_specialist_layers_of_qwen36() {
-            let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B).unwrap();
-            let types = |_: &str| None;
-            let map = Qwen36GgufMap::new(&inventory, &types);
-            let shared = Recipe::from_spec(&QWEN3_6_35B_A3B)
-                .unwrap()
-                .layers(&map)
-                .unwrap();
-            let (specialist, slots) = specialist(
-                &every_nth_attends(40, 4),
-                Blocks {
-                    split_delta_inputs: true,
-                    experts: true,
-                },
-            );
-            assert_eq!(shared.len(), specialist.len());
-            for (index, (a, b)) in shared.iter().zip(&specialist).enumerate() {
-                assert!(matches!(a.site, StepSite::Plain), "visit {index}");
-                assert_eq!(
-                    a.tensors(),
-                    b.tensors(),
-                    "visit {index}: tensors in load order"
-                );
-                assert_eq!(mixer(a), mixer(b), "visit {index}: the mixer's slot");
-            }
-            assert_eq!((slots.delta, slots.attend), (30, 10));
-        }
 
         /// A map of names by layer and role.
         struct Named(Vec<(u32, Role, String)>);

@@ -220,4 +220,54 @@ mod tests {
         assert_eq!(map.storage(3, Role::QProj), Some(GgufType::Q4K));
         assert_eq!(map.storage(0, Role::QProj), None);
     }
+
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    fn mixer(layer: &crate::family::step::recipe::Layer) -> (&'static str, usize) {
+        use crate::family::step::recipe::Mixer;
+        match &layer.mixer {
+            Mixer::Delta { slot, .. } => ("delta", *slot),
+            Mixer::Attend { slot, .. } => ("attend", *slot),
+            Mixer::Mamba { slot, .. } => ("mamba", *slot),
+            Mixer::None => ("none", 0),
+        }
+    }
+
+    #[cfg(any(
+        feature = "native-cuda",
+        all(feature = "native-metal", target_os = "macos", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn the_shared_builder_reproduces_the_specialist_layers_of_qwen36() {
+        use crate::family::step::recipe::Site as StepSite;
+        use crate::family::step::trunk_recipe::{Blocks, every_nth_attends, layers as specialist};
+
+        let inventory = Inventory::for_spec(&QWEN3_6_35B_A3B).unwrap();
+        let types = |_: &str| None;
+        let map = Qwen36GgufMap::new(&inventory, &types);
+        let shared = Recipe::from_spec(&QWEN3_6_35B_A3B)
+            .unwrap()
+            .layers(&map)
+            .unwrap();
+        let (specialist, slots) = specialist(
+            &every_nth_attends(40, 4),
+            Blocks {
+                split_delta_inputs: true,
+                experts: true,
+            },
+        );
+        assert_eq!(shared.len(), specialist.len());
+        for (index, (a, b)) in shared.iter().zip(&specialist).enumerate() {
+            assert!(matches!(a.site, StepSite::Plain), "visit {index}");
+            assert_eq!(
+                a.tensors(),
+                b.tensors(),
+                "visit {index}: tensors in load order"
+            );
+            assert_eq!(mixer(a), mixer(b), "visit {index}: the mixer's slot");
+        }
+        assert_eq!((slots.delta, slots.attend), (30, 10));
+    }
 }
