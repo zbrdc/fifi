@@ -47,11 +47,6 @@ use std::sync::Arc;
 pub(crate) use super::decision::{ACTIVATION_HEADROOM_BYTES, STAGED_WEIGHT_BYTES};
 use super::weights::{Layer, Mixer};
 
-/// Returns true for a device whose free memory holds the staged trunk weights.
-pub(crate) fn fits_staged_weights(free_bytes: usize) -> bool {
-    free_bytes >= STAGED_WEIGHT_BYTES
-}
-
 /// Returns true for a device with staged weight capacity plus activation headroom.
 pub(crate) fn fits_with_headroom(free_bytes: usize) -> bool {
     free_bytes >= STAGED_WEIGHT_BYTES.saturating_add(ACTIVATION_HEADROOM_BYTES)
@@ -865,8 +860,12 @@ impl DecisionDevice {
 mod tests {
     use super::{
         ACTIVATION_HEADROOM_BYTES, EngError, MAX_ROWS, STAGED_WEIGHT_BYTES, check_tokens,
-        fits_staged_weights, fits_with_headroom, qualified_default,
+        fits_with_headroom, qualified_default,
     };
+
+    fn fits_staged_weights(free_bytes: usize) -> bool {
+        free_bytes >= STAGED_WEIGHT_BYTES
+    }
 
     /// The row cap is a refusal by name at the first count above it. The last count below passes.
     #[test]
