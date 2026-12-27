@@ -8507,10 +8507,12 @@ impl SessionParkStore {
                         // The slot predates this transaction: rollback must not remove it.
                         nvme.touch(&ev_cid);
                         self.tx_set_block_tier(tx, ev_cid, BlockTier::Nvme);
+                        self.recycle_evicted_payload(ev_payload);
                         continue;
                     }
                     if was_clean && !ev_pinned {
                         ram_dropped.push(ev_cid);
+                        self.recycle_evicted_payload(ev_payload);
                         continue;
                     }
                 }
@@ -8678,13 +8680,13 @@ impl SessionParkStore {
             }
             let pos = prefixes.partition_point(|&(len, _)| len <= lcp);
             if pos > 0 {
-                let idx = prefixes[pos - 1].1;
+                let ancestor_idx = prefixes[pos - 1].1;
                 if matches!(
-                    self.anchors[idx].kind,
+                    self.anchors[ancestor_idx].kind,
                     AnchorKind::TurnPreThink | AnchorKind::Block
                 ) {
                     // These kinds witness divergence, so promotion cannot affect later matches.
-                    self.anchors[idx].kind = AnchorKind::Fork;
+                    self.anchors[ancestor_idx].kind = AnchorKind::Fork;
                     promoted = true;
                     remaining -= 1;
                     if remaining == 0 {

@@ -783,6 +783,8 @@ fn finishing_prefix_covers_background_spills_until_publication() {
     tier.pump(&shape_of, 1024);
     tier.cache.set_tenant_scope(Some("b"));
     let other_copy = tier.longest_covered_prefix_len_in_scope(&base, None, false);
+    assert!(!tier.has_scoped(&base, None));
+    assert!(tier.has_scoped(&base, Some("a")));
     tier.cache.set_tenant_scope(Some("a"));
     tier.pump(&shape_of, usize::MAX);
     assert_eq!(tier.pending_bytes(), 0);

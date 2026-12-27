@@ -1060,13 +1060,10 @@ impl DiskTier {
         !self.queued.is_empty() || self.copying.is_some() || !self.finishing.is_empty()
     }
 
-    fn is_queued_or_copying_scoped(&self, key: &[u32], tenant_scope: Option<&str>) -> bool {
+    fn is_queued_scoped(&self, key: &[u32], tenant_scope: Option<&str>) -> bool {
         self.queued
             .iter()
             .any(|held| held.key == key && held.tenant_scope.as_deref() == tenant_scope)
-            || self.copying.as_ref().is_some_and(|c| {
-                c.held.key == key && c.held.tenant_scope.as_deref() == tenant_scope
-            })
     }
 
     /// Whether `key` is already on disk, waiting for the writer or being copied.
@@ -1075,11 +1072,15 @@ impl DiskTier {
     }
 
     pub(crate) fn has_scoped(&self, key: &[u32], tenant_scope: Option<&str>) -> bool {
-        if self.is_queued_or_copying_scoped(key, tenant_scope) {
+        if self.is_queued_scoped(key, tenant_scope) {
             return true;
         }
         let (namespace, published) = self.cache.scoped_presence(key, tenant_scope);
         published
+            || self
+                .copying
+                .as_ref()
+                .is_some_and(|c| c.job.namespace == namespace && c.held.key == key)
             || self
                 .finishing
                 .iter()
@@ -1093,8 +1094,15 @@ impl DiskTier {
         key: &[u32],
         tenant_scope: Option<&str>,
     ) -> bool {
-        !self.is_queued_or_copying_scoped(key, tenant_scope)
-            && self.cache.has_exact_in_scope(key, tenant_scope)
+        if self.is_queued_scoped(key, tenant_scope) {
+            return false;
+        }
+        let (namespace, published) = self.cache.scoped_presence(key, tenant_scope);
+        published
+            && !self
+                .copying
+                .as_ref()
+                .is_some_and(|c| c.job.namespace == namespace && c.held.key == key)
     }
 
     /// Evaluates and records anti-thrash admission rules for background (`Watermark`/`Budget`)
