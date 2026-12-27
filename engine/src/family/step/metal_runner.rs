@@ -12,30 +12,34 @@ use super::attend::{self, At, AttendRows};
 use super::delta;
 use super::ffn::{self, Join};
 use super::head::{Head, HeadWeight};
+use super::input_rows::{MetalNgramBlock, NgramRowSource, gather as gather_ngram};
 use super::layout::{
-    AttentionSpec, KV_INT8_G32, PositionEncoding, RecurrentKind, SlidingWindow, StepStateLayout,
+    AttentionSpec, KV_INT8_G32, PositionEncoding, QsaIndexFormat, QsaIndexerSpec, RecurrentKind,
+    SlidingWindow, StepStateLayout,
 };
 use super::moe;
 use super::recipe::{Forward, Layer, Mixer, Model, Scoring, Site, Walk, gate_fuses};
-use super::rows::{Metal, Out, Rows, StepIo, q8};
+use super::rows::{Device, HyperDtype, Metal, Out, Rows, StepIo, q8};
 use super::scratch::{Core, OnMetal, Widths, Zeroed};
-use super::site;
+use super::site::{self, Gated, GatedWeights};
 use super::snapshot::SnapshotShape;
 use super::state::State;
 use super::state_disk::{RowStreamingReassembler, SparseSlotParts, export_sparse_snapshot_slot};
-use super::walk;
+use super::walk::{self, Visits};
 use crate::EngError;
 use crate::family::kv_format::{KvFormat, KvRowShape, KvTransformMeta};
 use crate::family::sampler::Sampler;
 use crate::family::scoring::CompactRow;
 use crate::family::session::{Kept, TokenStepper, sample_logits};
 use crate::family::yarn_policy::{self, RopeScaleOverride, YarnPolicy};
+use crate::kernels::metal::resident::qsa_attn::QSA_ATTN_PART_STRIDE;
 use crate::kernels::metal::resident::tail_reduce::{SHORTLIST_K, TailScratch};
 use crate::kernels::metal::{
-    DeviceBuffer as MetalBuffer, HcBroadcastCall, HcMeanRowsCall, MetalContext, MetalFrame,
-    MetalWeights, WeightMap,
+    DenseDtype, DeviceBuffer as MetalBuffer, HcBroadcastCall, HcMeanRowsCall, MetalContext,
+    MetalFrame, MetalWeights, WeightMap,
 };
-use crate::weights::{GgufHeader, MetaValue};
+use crate::weights::{GgufHeader, MetaValue, dequantize};
+use half::f16;
 
 /// Model-agnostic geometry passed by a hybrid-attention family into [`MetalStepRunner::open_gguf_hybrid`].
 pub(crate) struct HybridMetalSpec {
@@ -219,6 +223,459 @@ fn alloc_mixed_latent_scratch(
     Ok((mixed, channel, latent))
 }
 
+/// Declarative gated hyper-connection site layout for [`MetalStepRunner::open_gguf_gated_sparse`].
+#[allow(
+    dead_code,
+    reason = "wired into Qwen4 Metal serving in a follow-up slice"
+)]
+pub(crate) struct GatedSiteSpec {
+    pub(crate) branches: usize,
+    pub(crate) rank: usize,
+    pub(crate) head_tensors: [String; 3],
+    pub(crate) head_dtype: HyperDtype,
+    pub(crate) half_dtypes: [HyperDtype; 2],
+}
+
+/// Declarative QSA sparse indexer layout for [`MetalStepRunner::open_gguf_gated_sparse`].
+#[allow(
+    dead_code,
+    reason = "wired into Qwen4 Metal serving in a follow-up slice"
+)]
+pub(crate) struct SparseIndexerSpec {
+    pub(crate) dims: attend::IndexerDims,
+    pub(crate) format: QsaIndexFormat,
+}
+
+/// Declarative n-gram PLE block specification for [`MetalStepRunner::open_gguf_gated_sparse`].
+#[allow(
+    dead_code,
+    reason = "wired into Qwen4 Metal serving in a follow-up slice"
+)]
+pub(crate) struct NgramSpec {
+    pub(crate) layer: usize,
+    pub(crate) branches: usize,
+    pub(crate) hidden: usize,
+    pub(crate) embed: usize,
+    pub(crate) rows_per_token: usize,
+    pub(crate) row_dim: usize,
+    pub(crate) row_bytes: usize,
+    pub(crate) conv_kernel: usize,
+    pub(crate) ngram: usize,
+    pub(crate) eps: f32,
+    pub(crate) scale: f32,
+    pub(crate) dtype: DenseDtype,
+    pub(crate) key: String,
+    pub(crate) value: String,
+    pub(crate) norm_key: String,
+    pub(crate) norm_query: String,
+    pub(crate) norm_conv: String,
+    pub(crate) conv: String,
+    pub(crate) source: Box<dyn NgramRowSource>,
+}
+
+/// Model-agnostic geometry passed into [`MetalStepRunner::open_gguf_gated_sparse`].
+#[allow(
+    dead_code,
+    reason = "wired into Qwen4 Metal serving in a follow-up slice"
+)]
+pub(crate) struct GatedSparseModelSpec {
+    pub(crate) family: &'static str,
+    pub(crate) layers: Vec<Layer>,
+    pub(crate) hidden: usize,
+    pub(crate) vocab: usize,
+    pub(crate) eps: f32,
+    pub(crate) delta_dims: Option<delta::Dims>,
+    pub(crate) delta_heads_form: delta::GdnHeadsForm,
+    pub(crate) attn_dims: attend::Dims,
+    /// `(experts, used, expert_ff, shared_ff)` for routed MoE layers.
+    pub(crate) moe_dims: Option<(usize, usize, usize, usize)>,
+    pub(crate) inv_freqs: Vec<f32>,
+    pub(crate) position_encoding: PositionEncoding,
+    pub(crate) gated: GatedSiteSpec,
+    pub(crate) sparse: SparseIndexerSpec,
+    pub(crate) ngram: Option<NgramSpec>,
+    pub(crate) exclude_tensors: Vec<String>,
+    pub(crate) gamma_one_plus_w_f16: Vec<String>,
+    pub(crate) gamma_one_plus_w_f32: Vec<String>,
+    pub(crate) f16_cast_raw: Vec<String>,
+}
+
+struct GatedScratch {
+    branches: usize,
+    rank: usize,
+    head_tensors: [String; 3],
+    head_dtype: HyperDtype,
+    half_dtypes: [HyperDtype; 2],
+    gate: MetalBuffer,
+    normed: MetalBuffer,
+    low: MetalBuffer,
+    mix: MetalBuffer,
+}
+
+#[allow(
+    dead_code,
+    reason = "wired into Qwen4 Metal serving in a follow-up slice"
+)]
+fn encode_f16_le(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 2);
+    for &v in values {
+        out.extend_from_slice(&f16::from_f32(v).to_bits().to_le_bytes());
+    }
+    out
+}
+
+#[allow(
+    dead_code,
+    reason = "wired into Qwen4 Metal serving in a follow-up slice"
+)]
+fn stage_converted_weights(
+    ctx: &MetalContext,
+    map: &WeightMap,
+    spec: &GatedSparseModelSpec,
+) -> Result<Vec<(String, MetalBuffer)>, EngError> {
+    let mut out = Vec::new();
+    for name in &spec.gamma_one_plus_w_f16 {
+        let t = map.header().tensor(name).ok_or_else(|| {
+            EngError::Checkpoint(format!("{}: missing tensor {name}", spec.family))
+        })?;
+        let vals = dequantize(t.ggml_type(), map.tensor_bytes(name)?)?;
+        let shifted: Vec<f32> = vals.into_iter().map(|v| v - 1.0).collect();
+        out.push((name.clone(), ctx.upload(&encode_f16_le(&shifted))?));
+    }
+    for name in &spec.gamma_one_plus_w_f32 {
+        let t = map.header().tensor(name).ok_or_else(|| {
+            EngError::Checkpoint(format!("{}: missing tensor {name}", spec.family))
+        })?;
+        let vals = dequantize(t.ggml_type(), map.tensor_bytes(name)?)?;
+        let shifted: Vec<f32> = vals.into_iter().map(|v| v - 1.0).collect();
+        out.push((name.clone(), ctx.upload(&f32_bytes(&shifted))?));
+    }
+    for name in &spec.f16_cast_raw {
+        let t = map.header().tensor(name).ok_or_else(|| {
+            EngError::Checkpoint(format!("{}: missing tensor {name}", spec.family))
+        })?;
+        if matches!(
+            t.ggml_type(),
+            crate::weights::GgufType::F16
+                | crate::weights::GgufType::Bf16
+                | crate::weights::GgufType::Q80
+        ) {
+            continue;
+        }
+        let vals = dequantize(t.ggml_type(), map.tensor_bytes(name)?)?;
+        out.push((name.clone(), ctx.upload(&encode_f16_le(&vals))?));
+    }
+    Ok(out)
+}
+
+#[allow(
+    dead_code,
+    reason = "wired into Qwen4 Metal serving in a follow-up slice"
+)]
+fn checked_bytes(what: &str, dims: &[usize]) -> Result<usize, EngError> {
+    dims.iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| EngError::MemoryPlan(format!("{what} bytes overflow")))
+}
+
+#[allow(
+    dead_code,
+    reason = "wired into Qwen4 Metal serving in a follow-up slice"
+)]
+fn validate_gated_sparse_spec(spec: &GatedSparseModelSpec) -> Result<(), EngError> {
+    if spec.hidden == 0 || spec.vocab == 0 || spec.gated.branches == 0 || spec.gated.rank == 0 {
+        return Err(EngError::BadRequest(format!(
+            "{}: hidden, vocab, gated.branches, and gated.rank must be positive",
+            spec.family
+        )));
+    }
+    if let Some(d) = spec.delta_dims
+        && d.conv_kernel == 0
+    {
+        return Err(EngError::BadRequest(format!(
+            "{}: delta conv_kernel must be at least 1",
+            spec.family
+        )));
+    }
+    if let Some(ng) = spec.ngram.as_ref() {
+        if ng.layer > spec.layers.len() {
+            return Err(EngError::BadRequest(format!(
+                "{}: ngram layer {} exceeds layer count {}",
+                spec.family,
+                ng.layer,
+                spec.layers.len()
+            )));
+        }
+        if ng.branches != spec.gated.branches || ng.hidden != spec.hidden {
+            return Err(EngError::BadRequest(format!(
+                "{}: ngram shape ({}x{}) does not match gated site ({}x{})",
+                spec.family, ng.branches, ng.hidden, spec.gated.branches, spec.hidden
+            )));
+        }
+        if ng.conv_kernel < 2 || ng.ngram == 0 {
+            return Err(EngError::BadRequest(format!(
+                "{}: ngram requires conv_kernel >= 2 and ngram >= 1",
+                spec.family
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[allow(
+    dead_code,
+    reason = "wired into Qwen4 Metal serving in a follow-up slice"
+)]
+fn gated_sparse_widths<'a>(
+    ctx: &'a MetalContext,
+    spec: &GatedSparseModelSpec,
+    max_chunk: usize,
+) -> Result<(Zeroed<OnMetal<'a>>, Widths), EngError> {
+    let hq = spec.attn_dims.heads;
+    let hkv = spec.attn_dims.kv_heads;
+    let hd = spec.attn_dims.head_dim;
+    let idx_q = checked_bytes(
+        "indexer query width",
+        &[
+            spec.sparse.dims.heads as usize,
+            spec.sparse.dims.head_dim as usize,
+        ],
+    )?;
+    let idx_k = spec.sparse.dims.head_dim as usize;
+    let qg_cols = checked_bytes("sparse query+gate width", &[hq, 2, hd])?;
+    let kv_cols = checked_bytes("sparse kv width", &[2, hkv, hd])?;
+    let sparse_proj = qg_cols
+        .checked_add(kv_cols)
+        .and_then(|v| v.checked_add(idx_q))
+        .and_then(|v| v.checked_add(idx_k))
+        .ok_or_else(|| EngError::MemoryPlan("sparse projection width overflow".to_owned()))?;
+    let delta_proj = match spec.delta_dims {
+        Some(d) => {
+            let vd2 = d
+                .value_dim
+                .checked_add(2)
+                .ok_or_else(|| EngError::MemoryPlan("delta width overflow".to_owned()))?;
+            let tail = checked_bytes("delta tail width", &[d.value_heads, vd2])?;
+            d.conv_dim
+                .checked_add(tail)
+                .ok_or_else(|| EngError::MemoryPlan("delta projection width overflow".to_owned()))?
+        }
+        None => 0,
+    };
+    let conv = spec.delta_dims.map_or(0, |d| d.conv_dim);
+    let attn_read = checked_bytes("attention read width", &[hq, hd])?;
+    let delta_read = match spec.delta_dims {
+        Some(d) => checked_bytes("delta read width", &[d.value_heads, d.value_dim])?,
+        None => 0,
+    };
+    let widths = Widths {
+        rows: max_chunk,
+        hidden: spec.hidden,
+        streams: spec.gated.branches,
+        proj: delta_proj.max(sparse_proj),
+        conv,
+        read: delta_read.max(attn_read),
+        product: 0,
+        vocab: spec.vocab,
+        fixup: 4,
+    };
+    Ok((Zeroed(OnMetal(ctx)), widths))
+}
+
+#[allow(clippy::type_complexity)]
+#[allow(
+    dead_code,
+    reason = "wired into Qwen4 Metal serving in a follow-up slice"
+)]
+fn build_gated_moe(
+    ctx: &MetalContext,
+    alloc: &Zeroed<OnMetal<'_>>,
+    moe_dims: Option<(usize, usize, usize, usize)>,
+    hidden: usize,
+    max_chunk: usize,
+) -> Result<
+    (
+        Option<(moe::Dims, moe::Scratch<MetalBuffer>)>,
+        Option<usize>,
+        Option<(MetalBuffer, MetalBuffer, MetalBuffer)>,
+    ),
+    EngError,
+> {
+    let Some((experts, used, inner, shared_inner)) = moe_dims else {
+        return Ok((None, None, None));
+    };
+    let dims = moe::Dims {
+        hidden,
+        inner,
+        experts,
+        used,
+        gated_shared: true,
+    };
+    let scratch = moe::Scratch::new(alloc, dims, max_chunk)?;
+    let shared_gate_up = ctx.allocate(checked_bytes(
+        "shared gate+up",
+        &[max_chunk, 2, shared_inner, 4],
+    )?)?;
+    let shared_act = ctx.allocate(checked_bytes("shared act", &[max_chunk, shared_inner, 4])?)?;
+    let shared_act_q8 = ctx.allocate(q8(shared_inner, max_chunk).max(4))?;
+    Ok((
+        Some((dims, scratch)),
+        Some(shared_inner),
+        Some((shared_gate_up, shared_act, shared_act_q8)),
+    ))
+}
+
+#[allow(
+    dead_code,
+    reason = "wired into Qwen4 Metal serving in a follow-up slice"
+)]
+fn build_gated_sparse_scratch(
+    ctx: &MetalContext,
+    spec: &mut GatedSparseModelSpec,
+    cache_rows: usize,
+    max_chunk: usize,
+) -> Result<
+    (
+        GatedScratch,
+        IndexerScratch,
+        Option<MetalNgramRuntime>,
+        usize,
+    ),
+    EngError,
+> {
+    let width = checked_bytes("gated width", &[spec.gated.branches, spec.hidden])?;
+    let gated = GatedScratch {
+        branches: spec.gated.branches,
+        rank: spec.gated.rank,
+        head_tensors: spec.gated.head_tensors.clone(),
+        head_dtype: spec.gated.head_dtype,
+        half_dtypes: spec.gated.half_dtypes,
+        gate: ctx.allocate(checked_bytes(
+            "gated gate",
+            &[max_chunk, spec.gated.branches, 4],
+        )?)?,
+        normed: ctx.allocate(checked_bytes("gated normed", &[max_chunk, width, 4])?)?,
+        low: ctx.allocate(checked_bytes(
+            "gated low",
+            &[max_chunk, spec.gated.rank, 4],
+        )?)?,
+        mix: ctx.allocate(checked_bytes("gated mix", &[max_chunk, width, 4])?)?,
+    };
+    let ratio = spec.sparse.dims.ratio as usize;
+    if ratio == 0 {
+        return Err(EngError::BadRequest(format!(
+            "{}: sparse indexer ratio must be positive",
+            spec.family
+        )));
+    }
+    let idx_heads = spec.sparse.dims.heads as usize;
+    let idx_dim = spec.sparse.dims.head_dim as usize;
+    let cap_blocks = cache_rows.div_ceil(ratio);
+    let budget_blocks = (spec.sparse.dims.budget as usize / ratio).min(cap_blocks);
+    let indexer = IndexerScratch {
+        queries: ctx.allocate(checked_bytes(
+            "indexer queries",
+            &[max_chunk, idx_heads, idx_dim, 4],
+        )?)?,
+        scores: ctx.allocate(checked_bytes(
+            "indexer scores",
+            &[max_chunk, cap_blocks, 4],
+        )?)?,
+        chosen: ctx.allocate(checked_bytes(
+            "indexer chosen",
+            &[max_chunk, budget_blocks.max(1), 4],
+        )?)?,
+    };
+    let Some(ng) = spec.ngram.take() else {
+        return Ok((gated, indexer, None, 0));
+    };
+    let ring_len = super::input_rows::ring_len(width, ng.conv_kernel, ng.ngram)?;
+    let ring_bytes = checked_bytes("ngram ring", &[ring_len, 4])?;
+    let raw_bytes = checked_bytes("ngram raw", &[max_chunk, ng.rows_per_token, ng.row_bytes])?;
+    let rt = MetalNgramRuntime {
+        raw: ctx.allocate(raw_bytes.max(4))?,
+        rows: ctx.allocate(checked_bytes("ngram rows", &[max_chunk, ng.embed, 4])?)?,
+        keys: ctx.allocate(checked_bytes("ngram keys", &[max_chunk, width, 4])?)?,
+        projected: ctx.allocate(checked_bytes(
+            "ngram projected",
+            &[max_chunk, ng.hidden, 4],
+        )?)?,
+        gated: ctx.allocate(checked_bytes("ngram gated", &[width, 4])?)?,
+        normed: ctx.allocate(checked_bytes("ngram normed", &[width, 4])?)?,
+        update: ctx.allocate(checked_bytes("ngram update", &[max_chunk, width, 4])?)?,
+        ring: ctx.upload(&vec![0u8; ring_bytes])?,
+        history: Vec::new(),
+        spec: ng,
+    };
+    Ok((gated, indexer, Some(rt), ring_bytes))
+}
+
+#[allow(
+    dead_code,
+    reason = "wired into Qwen4 Metal serving in a follow-up slice"
+)]
+fn build_gated_sparse_layout(
+    spec: &GatedSparseModelSpec,
+    cache_rows: usize,
+) -> Result<StepStateLayout, EngError> {
+    let mut delta_slots = 0usize;
+    let mut layout =
+        StepStateLayout::builder(cache_rows).position_encoding(spec.position_encoding.clone());
+    let row_shape = KvRowShape {
+        heads_kv: spec.attn_dims.kv_heads as u64,
+        head_dim: spec.attn_dims.head_dim as u64,
+    };
+    let qsa_spec = QsaIndexerSpec::with_format(
+        spec.sparse.dims.ratio,
+        spec.sparse.dims.head_dim,
+        spec.sparse.format,
+    )?;
+    for layer in &spec.layers {
+        match &layer.mixer {
+            Mixer::Delta { .. } => delta_slots += 1,
+            Mixer::Attend { scoring, .. } => {
+                let mut attn_spec = AttentionSpec::uniform(KvFormat::F16, row_shape, None);
+                if matches!(scoring, Scoring::Sparse { .. }) {
+                    attn_spec.indexer = Some(qsa_spec);
+                }
+                layout = layout.push_attention(attn_spec);
+            }
+            Mixer::Mamba { .. } | Mixer::None => {}
+        }
+    }
+    if delta_slots > 0 {
+        let d = spec.delta_dims.ok_or_else(|| {
+            EngError::BadRequest(format!("{}: delta layers require delta_dims", spec.family))
+        })?;
+        layout = layout.recurrent_with_kind(
+            RecurrentKind::DeltaNet,
+            delta_slots,
+            d.conv_dim * (d.conv_kernel - 1),
+            d.value_heads * d.key_dim * d.value_dim,
+        );
+    }
+    layout.finalize()
+}
+
+struct IndexerScratch {
+    queries: MetalBuffer,
+    scores: MetalBuffer,
+    chosen: MetalBuffer,
+}
+
+struct MetalNgramRuntime {
+    spec: NgramSpec,
+    raw: MetalBuffer,
+    rows: MetalBuffer,
+    keys: MetalBuffer,
+    projected: MetalBuffer,
+    gated: MetalBuffer,
+    normed: MetalBuffer,
+    update: MetalBuffer,
+    ring: MetalBuffer,
+    history: Vec<u32>,
+}
+
 /// Shared resident Metal runner executing any [`Layer`] recipe over mapped GGUF weights.
 pub(crate) struct MetalStepRunner {
     ctx: MetalContext,
@@ -227,6 +684,7 @@ pub(crate) struct MetalStepRunner {
     weights: MetalWeights,
     layers: Vec<Layer>,
     delta_dims: Option<delta::Dims>,
+    delta_heads_form: delta::GdnHeadsForm,
     attn_dims: Option<attend::Dims>,
     attn_slot_dims: Vec<attend::Dims>,
     attn_slot_window: Vec<Option<usize>>,
@@ -239,6 +697,10 @@ pub(crate) struct MetalStepRunner {
     mixed_site: Option<MetalMixedSiteScratch>,
     channel_delta: Option<MetalChannelDeltaScratch>,
     latent: Option<MetalLatentScratch>,
+    streams: usize,
+    gated: Option<GatedScratch>,
+    indexer_scratch: Option<IndexerScratch>,
+    ngram: Option<MetalNgramRuntime>,
     core: Core<MetalBuffer>,
     state: State<MetalBuffer>,
     attn_query: MetalBuffer,
@@ -712,6 +1174,7 @@ impl MetalStepRunner {
             weights,
             layers,
             delta_dims: Some(delta_dims),
+            delta_heads_form: delta::GdnHeadsForm::GgmlSilu,
             attn_dims: Some(attn_dims),
             attn_slot_dims: Vec::new(),
             attn_slot_window: Vec::new(),
@@ -724,6 +1187,10 @@ impl MetalStepRunner {
             mixed_site: None,
             channel_delta: None,
             latent: None,
+            streams: 1,
+            gated: None,
+            indexer_scratch: None,
+            ngram: None,
             core,
             state,
             attn_query,
@@ -788,13 +1255,173 @@ impl MetalStepRunner {
                 layer.check_with(&map_view, self.delta_dims, attn)?;
             }
             let _ = map_view.native("output.weight")?;
-            let _ = map_view.raw("output_norm.weight")?;
+            if let Some(g) = &self.gated {
+                for name in &g.head_tensors {
+                    let _ = map_view.raw(name)?;
+                }
+            } else {
+                let _ = map_view.raw("output_norm.weight")?;
+            }
         }
         let _ = self
             .weights
             .dequantize_row(self.family, "token_embd.weight", 0)?;
 
         Ok(self)
+    }
+
+    /// Opens a gated hyper-connection, QSA sparse-attention, and optional n-gram PLE GGUF on Metal.
+    #[allow(
+        dead_code,
+        reason = "wired into Qwen4 Metal serving in a follow-up slice"
+    )]
+    pub(crate) fn open_gguf_gated_sparse(
+        path: &Path,
+        cache_rows: usize,
+        max_chunk: usize,
+        parse_spec: impl FnOnce(&GgufHeader) -> Result<GatedSparseModelSpec, EngError>,
+    ) -> Result<Self, EngError> {
+        if cache_rows == 0 || max_chunk == 0 {
+            return Err(EngError::BadRequest(format!(
+                "MetalStepRunner requires positive cache_rows ({cache_rows}) and max_chunk ({max_chunk})"
+            )));
+        }
+        let ctx = MetalContext::new()?;
+        let probe = crate::weights::GgufWeights::open_any_type(
+            path,
+            crate::weights::GgufLimits {
+                max_header_bytes: GGUF_MAX_HEADER_BYTES,
+                max_tensor_bytes: 1 << 40,
+            },
+            None,
+        )?;
+        let mut spec = parse_spec(probe.header())?;
+        drop(probe);
+        validate_gated_sparse_spec(&spec)?;
+        let exclude_refs: Vec<&str> = spec.exclude_tensors.iter().map(String::as_str).collect();
+        let map = WeightMap::open_excluding(&ctx, path, GGUF_MAX_HEADER_BYTES, &exclude_refs)?;
+        let weights_hex = crate::weights::sha256_hex(
+            &crate::weights::gguf_identity_digest(map.header(), path, None).map_err(|error| {
+                EngError::Checkpoint(format!("{} metal prefix identity: {error}", spec.family))
+            })?,
+        );
+        let staged_raw = stage_converted_weights(&ctx, &map, &spec)?;
+        let mut weights = MetalWeights::from_map(map);
+        for (name, buf) in staged_raw {
+            weights.insert_raw(name, buf);
+        }
+        weights.fuse_gates(&ctx, &gate_fuses(&spec.layers, spec.attn_dims.head_dim))?;
+        let weights_bytes = ctx.live_bytes();
+
+        let (alloc, widths) = gated_sparse_widths(&ctx, &spec, max_chunk)?;
+        let core = Core::new(&alloc, widths)?;
+        let (moe, shared_ff, ffn_scratch) =
+            build_gated_moe(&ctx, &alloc, spec.moe_dims, spec.hidden, max_chunk)?;
+        let state_layout = build_gated_sparse_layout(&spec, cache_rows)?;
+        let (gated_scratch, indexer_scratch, ngram_rt, extra_fixed_bytes) =
+            build_gated_sparse_scratch(&ctx, &mut spec, cache_rows, max_chunk)?;
+        let hq = spec.attn_dims.heads;
+        let hd = spec.attn_dims.head_dim;
+        let attn_query = ctx.allocate(checked_bytes("attn_query", &[max_chunk, hq, hd, 4])?)?;
+        let sparse_part_bytes = checked_bytes(
+            "QSA part",
+            &[
+                max_chunk,
+                hq,
+                spec.attn_dims.row_splits,
+                QSA_ATTN_PART_STRIDE,
+                4,
+            ],
+        )?;
+        let part_bytes = spec
+            .attn_dims
+            .row_part_bytes(max_chunk)?
+            .max(sparse_part_bytes);
+        let attn_part = ctx.allocate(part_bytes)?;
+        let inv_freq = ctx.upload(&f32_bytes(&spec.inv_freqs))?;
+        let pos_buf = ctx.upload(&0i32.to_le_bytes())?;
+        let kv_len_buf = ctx.upload(&1i32.to_le_bytes())?;
+        let attn_status = ctx.upload(&0i32.to_le_bytes())?;
+        let frame = MetalFrame::new(ctx.frame());
+        let tail = TailScratch::new(&ctx)?;
+
+        let derived_ring_rows = None;
+        let kv_bytes = metal_kv_admit_bytes(&state_layout, derived_ring_rows);
+        let state_and_scratch = ctx
+            .live_bytes()
+            .saturating_sub(weights_bytes)
+            .saturating_add(state_layout.recurrent_slab_bytes())
+            .saturating_add(state_layout.qsa_raw_rings_bytes());
+        super::metal_serve::check_metal_working_set_admission(
+            spec.family,
+            weights_bytes,
+            kv_bytes,
+            state_and_scratch,
+            cache_rows,
+            ctx.recommended_max_working_set_size()?,
+        )?;
+        let mut snapshot_shape = SnapshotShape::from_layout(&state_layout, 0)?;
+        if extra_fixed_bytes > 0 {
+            let total = snapshot_shape
+                .extra_fixed
+                .unwrap_or(0)
+                .checked_add(extra_fixed_bytes)
+                .ok_or_else(|| {
+                    EngError::MemoryPlan("extra_fixed snapshot size overflow".to_owned())
+                })?;
+            snapshot_shape.extra_fixed = Some(total);
+        }
+        let state = open_metal_state(&alloc, &state_layout, derived_ring_rows, spec.family)?;
+
+        let runner = Self {
+            ctx,
+            frame,
+            tail,
+            weights,
+            layers: spec.layers,
+            delta_dims: spec.delta_dims,
+            delta_heads_form: spec.delta_heads_form,
+            attn_dims: Some(spec.attn_dims),
+            attn_slot_dims: Vec::new(),
+            attn_slot_window: Vec::new(),
+            attn_slot_swa: Vec::new(),
+            moe,
+            dense_ff: None,
+            shared_ff,
+            ffn_scratch,
+            ffn_join: Join::Swiglu,
+            mixed_site: None,
+            channel_delta: None,
+            latent: None,
+            streams: spec.gated.branches,
+            gated: Some(gated_scratch),
+            indexer_scratch: Some(indexer_scratch),
+            ngram: ngram_rt,
+            core,
+            state,
+            attn_query,
+            attn_part,
+            inv_freq,
+            inv_freq_swa: None,
+            pos_buf,
+            kv_len_buf,
+            attn_status,
+            hidden: spec.hidden,
+            vocab: spec.vocab,
+            eps: spec.eps,
+            embed_norm_eps: None,
+            final_softcap: None,
+            max_chunk,
+            cache_rows,
+            family: spec.family,
+            kv_format: KvFormat::F16,
+            snapshot_shape,
+            position_encoding: spec.position_encoding,
+            weights_hex,
+            streaming_restore: None,
+            derived: super::derived_attention::metal_runtime::MetalStepDerived::disabled(),
+        };
+        runner.finish_open()
     }
 
     /// Opens a hybrid-attention GGUF zero-copy on Metal from a caller-supplied [`HybridMetalSpec`].
@@ -961,6 +1588,7 @@ impl MetalStepRunner {
             weights,
             layers: spec.layers,
             delta_dims: None,
+            delta_heads_form: delta::GdnHeadsForm::GgmlSilu,
             attn_dims: Some(attn_dims),
             attn_slot_dims: spec.attn_slot_dims,
             attn_slot_window: spec.attn_slot_window,
@@ -973,6 +1601,10 @@ impl MetalStepRunner {
             mixed_site: None,
             channel_delta: None,
             latent: None,
+            streams: 1,
+            gated: None,
+            indexer_scratch: None,
+            ngram: None,
             core,
             state,
             attn_query,
@@ -1168,6 +1800,7 @@ impl MetalStepRunner {
             weights,
             layers: spec.layers,
             delta_dims: Some(spec.delta_dims),
+            delta_heads_form: delta::GdnHeadsForm::GgmlSilu,
             attn_dims: None,
             attn_slot_dims: Vec::new(),
             attn_slot_window: Vec::new(),
@@ -1180,6 +1813,10 @@ impl MetalStepRunner {
             mixed_site: Some(mixed),
             channel_delta: Some(channel),
             latent: Some(latent),
+            streams: 1,
+            gated: None,
+            indexer_scratch: None,
+            ngram: None,
             core,
             state,
             attn_query,
@@ -1517,6 +2154,7 @@ impl MetalStepRunner {
             weights,
             layers,
             delta_dims: None,
+            delta_heads_form: delta::GdnHeadsForm::GgmlSilu,
             attn_dims: Some(full_dims),
             attn_slot_dims,
             attn_slot_window,
@@ -1529,6 +2167,10 @@ impl MetalStepRunner {
             mixed_site: None,
             channel_delta: None,
             latent: None,
+            streams: 1,
+            gated: None,
+            indexer_scratch: None,
+            ngram: None,
             core,
             state,
             attn_query,
@@ -2012,6 +2654,11 @@ impl MetalStepRunner {
     /// Resets every carried DeltaNet ring/record and KV cache plane on the GPU.
     pub(crate) fn reset(&mut self) -> Result<(), EngError> {
         self.state.reset(&self.frame)?;
+        if let Some(ng) = &mut self.ngram {
+            ng.ring
+                .zero_at(&mut self.frame.borrow_mut(), 0, ng.ring.bytes())?;
+            ng.history.clear();
+        }
         self.frame.drain()?;
         self.attn_status.write(0, &0u32.to_le_bytes())?;
         if let Some((_, scratch)) = &self.moe {
@@ -2025,6 +2672,11 @@ impl MetalStepRunner {
     /// words, leaving position-addressed KV cache planes intact for prompt prefix reuse.
     pub(crate) fn reset_running(&mut self) -> Result<(), EngError> {
         self.state.reset_running_on::<Metal>(&self.frame)?;
+        if let Some(ng) = &mut self.ngram {
+            ng.ring
+                .zero_at(&mut self.frame.borrow_mut(), 0, ng.ring.bytes())?;
+            ng.history.clear();
+        }
         self.frame.drain()?;
         self.attn_status.write(0, &0u32.to_le_bytes())?;
         if let Some((_, scratch)) = &self.moe {
@@ -2045,6 +2697,12 @@ impl MetalStepRunner {
     /// Captures the carried recurrent running state after `rows` committed positions while leaving
     /// position-addressed KV cache planes resident on Metal.
     pub(crate) fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+        if self.ngram.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{}: keep is not supported with n-gram PLE state",
+                self.family
+            )));
+        }
         if rows > self.cache_rows {
             return Err(EngError::BadRequest(format!(
                 "{}: kept row count {rows} exceeds cache capacity {}",
@@ -2061,6 +2719,12 @@ impl MetalStepRunner {
     /// Restores a kept recurrent running state onto Metal. Rejects mismatched depth or shape
     /// before mutating any buffer; zeroes running state if a write fails mid-way.
     pub(crate) fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+        if self.ngram.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{}: put_back is not supported with n-gram PLE state",
+                self.family
+            )));
+        }
         if kept.rows > self.cache_rows {
             return Err(EngError::BadRequest(format!(
                 "{}: kept step state at {} rows exceeds cache capacity {}",
@@ -2132,6 +2796,106 @@ impl MetalStepRunner {
         }
     }
 
+    fn prepare_chunk_inputs(&mut self, chunk: &[u32]) -> Result<(), EngError> {
+        let mut host_rows = Vec::with_capacity(chunk.len() * self.streams * self.hidden);
+        for &tok in chunk {
+            let mut row =
+                self.weights
+                    .dequantize_row(self.family, "token_embd.weight", tok as usize)?;
+            normalize_embed_row(&mut row, self.embed_norm_eps);
+            for _ in 0..self.streams {
+                host_rows.extend_from_slice(&row);
+            }
+        }
+        self.write_input_rows(&host_rows, chunk.len())?;
+        if let Some(ng) = &mut self.ngram {
+            let batch = gather_ngram(&*ng.spec.source, &ng.history, chunk)?;
+            let expected = chunk
+                .len()
+                .checked_mul(ng.spec.rows_per_token)
+                .and_then(|v| v.checked_mul(ng.spec.row_bytes))
+                .ok_or_else(|| EngError::BadRequest("n-gram batch bytes overflow".to_owned()))?;
+            if batch.bytes.len() != expected {
+                return Err(EngError::Checkpoint(format!(
+                    "{}: gathered {} n-gram bytes, expected {expected}",
+                    self.family,
+                    batch.bytes.len()
+                )));
+            }
+            ng.raw.write(0, &batch.bytes)?;
+            ng.history = batch.history;
+        }
+        Ok(())
+    }
+
+    fn fold_ngram(&self, n: usize) -> Result<(), EngError> {
+        let Some(ng) = &self.ngram else {
+            return Ok(());
+        };
+        let s = &ng.spec;
+        let width = s.branches * s.hidden;
+        let io = self.io(false);
+        let ring_len = super::input_rows::ring_len(width, s.conv_kernel, s.ngram)?;
+        let block = MetalNgramBlock {
+            branches: s.branches,
+            hidden: s.hidden,
+            embed: s.embed,
+            rows_per_token: s.rows_per_token,
+            row_dim: s.row_dim,
+            row_bytes: s.row_bytes,
+            conv_kernel: s.conv_kernel,
+            ngram: s.ngram,
+            eps: s.eps,
+            scale: s.scale,
+            dtype: s.dtype,
+            key: io.raw(&s.key)?,
+            value: io.raw(&s.value)?,
+            norm_key: io.raw(&s.norm_key)?,
+            norm_query: io.raw(&s.norm_query)?,
+            norm_conv: io.raw(&s.norm_conv)?,
+            conv: io.raw(&s.conv)?,
+            raw: ng.raw.range(0, ng.raw.bytes())?,
+            rows: ng.rows.range(0, ng.rows.bytes())?,
+            keys: ng.keys.range(0, ng.keys.bytes())?,
+            projected: ng.projected.range(0, ng.projected.bytes())?,
+            gated: ng.gated.range(0, ng.gated.bytes())?,
+            normed: ng.normed.range(0, ng.normed.bytes())?,
+            update: ng.update.range(0, ng.update.bytes())?,
+            ring: ng.ring.range(0, ring_len * 4)?,
+        };
+        block.project(&self.frame, n)?;
+        let (cur, next) = (self.core.cur.get(), self.core.cur.get() ^ 1);
+        let bytes = n * width * 4;
+        block.fold(
+            &self.frame,
+            self.core.resid[cur].range(0, bytes)?,
+            self.core.resid[next].range(0, bytes)?,
+            n,
+        )?;
+        self.core.cur.set(next);
+        Ok(())
+    }
+
+    fn run_chunk_walk(&self, n: usize, pos: usize) -> Result<(), EngError> {
+        let mut walker = Walk(self);
+        walker.begin(n)?;
+        if self.ngram.as_ref().is_some_and(|ng| ng.spec.layer == 0) {
+            self.fold_ngram(n)?;
+        }
+        let range = walker.range();
+        walk::visits_in(&mut walker, range, n, pos, |visit, half| {
+            if half == walk::Half::Forward
+                && self
+                    .ngram
+                    .as_ref()
+                    .is_some_and(|ng| visit + 1 == ng.spec.layer)
+            {
+                self.fold_ngram(n)?;
+            }
+            Ok(())
+        })
+    }
+
     /// Feeds `tokens` starting at `p0` through the trunk in chunks of at most `max_chunk`,
     /// advancing recurrent and KV cache state without running the output head.
     ///
@@ -2156,22 +2920,14 @@ impl MetalStepRunner {
             let chunk = &tokens[offset..(offset + self.max_chunk).min(tokens.len())];
             let pos = p0 + offset;
             let n = chunk.len();
-            let mut host_rows = Vec::with_capacity(n * self.hidden);
-            for &tok in chunk {
-                let mut row =
-                    self.weights
-                        .dequantize_row(self.family, "token_embd.weight", tok as usize)?;
-                normalize_embed_row(&mut row, self.embed_norm_eps);
-                host_rows.extend_from_slice(&row);
-            }
+            self.prepare_chunk_inputs(chunk)?;
             if n == 1 {
                 self.pos_buf.write(0, &(pos as i32).to_le_bytes())?;
                 self.kv_len_buf
                     .write(0, &((pos + 1) as i32).to_le_bytes())?;
             }
-            self.write_input_rows(&host_rows, n)?;
             let _drv = self.derived.scope();
-            walk::visits(&mut Walk(self), n, pos, |_, _| Ok(()))?;
+            self.run_chunk_walk(n, pos)?;
             drop(_drv);
             self.frame.drain()?;
             self.check_status_words()?;
@@ -2193,19 +2949,37 @@ impl MetalStepRunner {
                 self.family, self.cache_rows
             )));
         }
-        let mut row =
-            self.weights
-                .dequantize_row(self.family, "token_embd.weight", token as usize)?;
-        normalize_embed_row(&mut row, self.embed_norm_eps);
+        self.prepare_chunk_inputs(&[token])?;
         self.pos_buf.write(0, &(pos as i32).to_le_bytes())?;
         self.kv_len_buf
             .write(0, &((pos + 1) as i32).to_le_bytes())?;
-        self.write_input_rows(&row, 1)?;
         let _drv = self.derived.scope();
-        walk::visits(&mut Walk(self), 1, pos, |_, _| Ok(()))?;
+        self.run_chunk_walk(1, pos)?;
         drop(_drv);
         let io = self.io(false);
         let cur = self.core.cur.get();
+        if let Some(g) = &self.gated {
+            let gated = self.gated_site()?;
+            let weights = GatedWeights {
+                dtype: g.head_dtype,
+                norm: io.raw(&g.head_tensors[0])?,
+                down: io.raw(&g.head_tensors[1])?,
+                up: io.raw(&g.head_tensors[2])?,
+                inject: None,
+            };
+            gated.read(&io, weights, &self.core.resid[cur], 1)?;
+            io.project(
+                io.native("output.weight")?,
+                self.core.normed_rows(),
+                &self.core.logits,
+                1,
+            )?;
+            if let Some(cap) = self.final_softcap {
+                let logits = self.core.logits.range(0, self.vocab * 4)?;
+                Metal::softcap_in_place(&io, logits, self.vocab, cap)?;
+            }
+            return Ok(());
+        }
         let x = if let Some(ms) = &self.mixed_site {
             site::hc_mean_row(&io, 0, self.hidden, &self.core.resid[cur], &ms.head)?;
             ms.head.range(0, self.hidden * 4)?
@@ -2354,8 +3128,14 @@ impl MetalStepRunner {
                 self.family, self.vocab
             )));
         }
-        self.feed_tokens(inputs, pos)?;
         let tile_cap = self.tail.ensure_row_score_batch(&self.ctx, self.vocab, n)?;
+        if self.gated.is_some() && n > tile_cap {
+            return Err(EngError::BadRequest(format!(
+                "{}: gated head compact batch requires single-tile chunk (n <= {tile_cap})",
+                self.family
+            )));
+        }
+        self.feed_tokens(inputs, pos)?;
         let cur = self.core.cur.get();
         let mut out = Vec::with_capacity(n);
         for offset in (0..n).step_by(tile_cap) {
@@ -2393,24 +3173,36 @@ impl MetalStepRunner {
                         fixup: &self.core.fixup,
                         exact: false,
                     };
-                    let norm_weight = io.raw("output_norm.weight")?;
                     let head_weight = io.native("output.weight")?;
-                    io.norm(
-                        tile_n,
-                        crate::family::step::rows::Norm {
-                            d: self.hidden,
-                            eps: self.eps,
-                            x,
-                            delta: None,
-                            weight: <Metal as crate::family::step::rows::Device>::range_slice(
-                                norm_weight,
-                                0,
-                                self.hidden * 4,
-                            )?,
-                        },
-                        normed_f32,
-                        normed_q8,
-                    )?;
+                    if let Some(g) = &self.gated {
+                        let gated = self.gated_site()?;
+                        let weights = GatedWeights {
+                            dtype: g.head_dtype,
+                            norm: io.raw(&g.head_tensors[0])?,
+                            down: io.raw(&g.head_tensors[1])?,
+                            up: io.raw(&g.head_tensors[2])?,
+                            inject: None,
+                        };
+                        gated.read(&io, weights, &self.core.resid[cur], tile_n)?;
+                    } else {
+                        let norm_weight = io.raw("output_norm.weight")?;
+                        io.norm(
+                            tile_n,
+                            crate::family::step::rows::Norm {
+                                d: self.hidden,
+                                eps: self.eps,
+                                x,
+                                delta: None,
+                                weight: <Metal as crate::family::step::rows::Device>::range_slice(
+                                    norm_weight,
+                                    0,
+                                    self.hidden * 4,
+                                )?,
+                            },
+                            normed_f32,
+                            normed_q8,
+                        )?;
+                    }
                     io.project(head_weight, self.core.normed_rows(), logits_buf, tile_n)?;
                 }
                 self.tail.encode_row_score_batch(
@@ -2580,6 +3372,10 @@ impl Model<Metal> for MetalStepRunner {
         ))
     }
 
+    fn delta_heads_form(&self) -> delta::GdnHeadsForm {
+        self.delta_heads_form
+    }
+
     fn attend(
         &self,
         n: usize,
@@ -2615,7 +3411,11 @@ impl Model<Metal> for MetalStepRunner {
             attended: Rows::both(&self.core.read_q8, &self.core.read),
             part: &self.attn_part,
             inv_freq,
-            indexer: None,
+            indexer: self.indexer_scratch.as_ref().map(|s| attend::IndexerRows {
+                queries: &s.queries,
+                scores: &s.scores,
+                chosen: &s.chosen,
+            }),
             out: &self.core.mix_out,
             // `Metal` fuses Int8G32 writes into `cache.k`/`cache.v`, so `k_rows`/`v_rows` are unused placeholders.
             q8: (self.kv_format == KV_INT8_G32).then_some(attend::Q8Attend {
@@ -2650,6 +3450,36 @@ impl Model<Metal> for MetalStepRunner {
 
     fn attend_window(&self, slot: usize) -> Option<usize> {
         self.attn_slot_window.get(slot).copied().flatten()
+    }
+
+    fn gated_site(&self) -> Result<Gated<'_, Metal>, EngError> {
+        let Some(g) = &self.gated else {
+            return Err(EngError::BadRequest(format!(
+                "{}: no gated hyper-connection site configured",
+                self.family
+            )));
+        };
+        Ok(Gated {
+            branches: g.branches,
+            hidden: self.hidden,
+            rank: g.rank,
+            eps: self.eps,
+            input: &self.core.normed,
+            gate: &g.gate,
+            normed: &g.normed,
+            low: &g.low,
+            mix: &g.mix,
+        })
+    }
+
+    fn gated_dtype(&self, half: walk::Half) -> Result<HyperDtype, EngError> {
+        let Some(g) = &self.gated else {
+            return Err(EngError::BadRequest(format!(
+                "{}: no gated hyper-connection site configured",
+                self.family
+            )));
+        };
+        Ok(g.half_dtypes[half as usize])
     }
 
     fn dense(&self, n: usize) -> Result<(Join, ffn::Scratch<'_, Metal>), EngError> {
@@ -6344,6 +7174,1302 @@ mod tests {
         eprintln!(
             "MUSE_METAL_Q8_32K live_mib={:.1} cold_s={cold_s:.2} dec64_s={dec_s:.2} warm_ms={warm_ms:.2} warm_max_abs={warm_max_abs:.6} disk_ms={disk_ms:.2} disk_max_abs={disk_max_abs:.6} step0_cos={cos0:.6} f16_agree={agree}/{DECODE_STEPS}{note_a}",
             live_32 as f64 / (1024.0 * 1024.0)
+        );
+    }
+
+    struct MemNgramSource {
+        row_dim: usize,
+        row_bytes: usize,
+        vocab: usize,
+        table: Vec<u8>,
+    }
+
+    impl NgramRowSource for MemNgramSource {
+        fn row_dim(&self) -> usize {
+            self.row_dim
+        }
+
+        fn row_bytes(&self) -> usize {
+            self.row_bytes
+        }
+
+        fn plan(
+            &self,
+            history: &[u32],
+            token: u32,
+        ) -> Result<crate::family::step::input_rows::RowPlan, EngError> {
+            let prev = history.last().copied().unwrap_or(0);
+            let r0 = (token as u64) % (self.vocab as u64);
+            let r1 =
+                ((prev as u64).wrapping_mul(3).wrapping_add(token as u64)) % (self.vocab as u64);
+            Ok(crate::family::step::input_rows::RowPlan {
+                rows: vec![r0, r1],
+                history: vec![token],
+            })
+        }
+
+        fn read_rows(&self, rows: &[u64], out: &mut Vec<u8>) -> Result<(), EngError> {
+            for &r in rows {
+                let off = (r as usize) * self.row_bytes;
+                out.extend_from_slice(&self.table[off..off + self.row_bytes]);
+            }
+            Ok(())
+        }
+    }
+
+    struct SyntheticQwen4Ref {
+        hidden: usize,
+        vocab: usize,
+        branches: usize,
+        rank: usize,
+        eps: f32,
+        key_heads: usize,
+        key_dim: usize,
+        value_heads: usize,
+        value_dim: usize,
+        conv_kernel: usize,
+        experts: usize,
+        used: usize,
+        ff: usize,
+        hq: usize,
+        hkv: usize,
+        hd: usize,
+        rot_dims: usize,
+        idx_heads: usize,
+        idx_dim: usize,
+        ratio: usize,
+        budget: usize,
+        ngram_embed: usize,
+        ngram_row_dim: usize,
+        ngram_row_bytes: usize,
+        ngram_rows_per_token: usize,
+        ngram_conv_k: usize,
+        ngram_order: usize,
+        ngram_scale: f32,
+        inv_freq: Vec<f32>,
+        ple_table: Vec<u8>,
+        tensors: std::collections::HashMap<String, Vec<f64>>,
+    }
+
+    struct RefState {
+        conv_ring: Vec<f64>,
+        rec: Vec<f64>,
+        history: Vec<u32>,
+        ple_ring: Vec<f64>,
+        k_cache: Vec<Vec<f64>>,
+        v_cache: Vec<Vec<f64>>,
+        idx_ring: Vec<Vec<f64>>,
+        idx_keys: Vec<Vec<f64>>,
+    }
+
+    impl SyntheticQwen4Ref {
+        fn w(&self, name: &str) -> &[f64] {
+            self.tensors
+                .get(name)
+                .unwrap_or_else(|| panic!("missing ref tensor {name}"))
+        }
+
+        fn shifted(&self, name: &str) -> Vec<f64> {
+            self.w(name).iter().map(|&v| v - 1.0).collect()
+        }
+
+        fn matvec(&self, name: &str, x: &[f64], rows: usize, cols: usize) -> Vec<f64> {
+            let w = self.w(name);
+            (0..rows)
+                .map(|r| {
+                    w[r * cols..(r + 1) * cols]
+                        .iter()
+                        .zip(x)
+                        .map(|(&a, &b)| a * b)
+                        .sum()
+                })
+                .collect()
+        }
+
+        fn matvec_slice(w: &[f64], x: &[f64], rows: usize, cols: usize) -> Vec<f64> {
+            (0..rows)
+                .map(|r| {
+                    w[r * cols..(r + 1) * cols]
+                        .iter()
+                        .zip(x)
+                        .map(|(&a, &b)| a * b)
+                        .sum()
+                })
+                .collect()
+        }
+
+        fn sigmoid(x: f64) -> f64 {
+            if x >= 0.0 {
+                1.0 / (1.0 + (-x).exp())
+            } else {
+                let e = x.exp();
+                e / (1.0 + e)
+            }
+        }
+
+        fn silu(x: f64) -> f64 {
+            x * Self::sigmoid(x)
+        }
+
+        fn rms_plain(x: &[f64], w: &[f64], eps: f64) -> Vec<f64> {
+            let ss: f64 = x.iter().map(|&v| v * v).sum();
+            let denom = (ss / x.len() as f64 + eps).sqrt();
+            x.iter().zip(w).map(|(&v, &wi)| v * wi / denom).collect()
+        }
+
+        fn rms_zero_centered(x: &[f64], w: &[f64], eps: f64) -> Vec<f64> {
+            let ss: f64 = x.iter().map(|&v| v * v).sum();
+            let denom = (ss / x.len() as f64 + eps).sqrt();
+            x.iter()
+                .zip(w)
+                .map(|(&v, &wi)| v * (1.0 + wi) / denom)
+                .collect()
+        }
+
+        fn rope(x: &mut [f64], inv_freq: &[f32], pos: usize) {
+            let half = inv_freq.len();
+            for j in 0..half {
+                let (sn, cs) = (pos as f64 * f64::from(inv_freq[j])).sin_cos();
+                let (a, b) = (x[j], x[j + half]);
+                x[j] = a * cs - b * sn;
+                x[j + half] = a * sn + b * cs;
+            }
+        }
+
+        fn round_trip_int8g32(src: &[f64]) -> Vec<f64> {
+            let mut out = vec![0.0f64; src.len()];
+            for g in 0..(src.len() / 32) {
+                let lo = g * 32;
+                let amax = src[lo..lo + 32]
+                    .iter()
+                    .fold(0.0f64, |acc, &v| acc.max(v.abs()));
+                let scale = f16::from_f32((amax as f32) / 127.0).to_f64();
+                for (dst, &val) in out[lo..lo + 32].iter_mut().zip(&src[lo..lo + 32]) {
+                    let q = if scale == 0.0 || !scale.is_finite() {
+                        0.0f32
+                    } else {
+                        ((val as f32) / (scale as f32))
+                            .round_ties_even()
+                            .clamp(-127.0, 127.0)
+                    };
+                    *dst = f64::from(q) * scale;
+                }
+            }
+            out
+        }
+
+        fn hyper_read(
+            &self,
+            resid: &[f64],
+            norm: &str,
+            down: &str,
+            up: &str,
+            inject: Option<&str>,
+        ) -> (Vec<f64>, Option<Vec<f64>>) {
+            let (b, h, r, w) = (
+                self.branches,
+                self.hidden,
+                self.rank,
+                self.branches * self.hidden,
+            );
+            let nw: Vec<f64> = self
+                .w(norm)
+                .iter()
+                .map(|&v| f64::from(f16::from_f32((v - 1.0) as f32).to_f32()))
+                .collect();
+            let mut normed = vec![0.0f64; w];
+            for s in 0..b {
+                let off = s * h;
+                normed[off..off + h].copy_from_slice(&Self::rms_zero_centered(
+                    &resid[off..off + h],
+                    &nw[off..off + h],
+                    f64::from(self.eps),
+                ));
+            }
+            let bf = b as f64;
+            let down_raw = self.matvec(down, &normed, r, w);
+            let low: Vec<f64> = down_raw.into_iter().map(|v| Self::silu(v / bf)).collect();
+            let gate = inject.map(|inj| {
+                self.matvec(inj, &normed, b, w)
+                    .into_iter()
+                    .map(|v| 2.0 * Self::sigmoid(v / bf))
+                    .collect()
+            });
+            let mix = self.matvec(up, &low, w, r);
+            let mixed: Vec<f64> = (0..h)
+                .map(|d| {
+                    (0..b)
+                        .map(|s| Self::sigmoid(mix[s * h + d]) * normed[s * h + d])
+                        .sum::<f64>()
+                        / bf
+                })
+                .collect();
+            (mixed, gate)
+        }
+
+        fn hyper_apply(&self, resid: &mut [f64], gate: &[f64], branch: &[f64]) {
+            for s in 0..self.branches {
+                for d in 0..self.hidden {
+                    resid[s * self.hidden + d] += gate[s] * branch[d];
+                }
+            }
+        }
+
+        fn delta_step(&self, x: &[f64], conv_ring: &mut [f64], rec: &mut [f64]) -> Vec<f64> {
+            let (kh, kd, vh, vd, ck) = (
+                self.key_heads,
+                self.key_dim,
+                self.value_heads,
+                self.value_dim,
+                self.conv_kernel,
+            );
+            let q_dim = kh * kd;
+            let v_dim = vh * vd;
+            let conv_dim = 2 * q_dim + v_dim;
+            let qkv_gate = self.matvec(
+                "blk.0.attn_qkv_gate.weight",
+                x,
+                conv_dim + v_dim,
+                self.hidden,
+            );
+            let ba = self.matvec("blk.0.ssm_beta_alpha.weight", x, 2 * vh, self.hidden);
+            let taps = self.w("blk.0.ssm_conv1d.weight");
+            let mut conv = vec![0.0f64; conv_dim];
+            for c in 0..conv_dim {
+                let mut acc = taps[c * ck + (ck - 1)] * qkv_gate[c];
+                for k in 0..(ck - 1) {
+                    acc += taps[c * ck + k] * conv_ring[c * (ck - 1) + k];
+                }
+                conv[c] = Self::silu(acc);
+                conv_ring.copy_within((c * (ck - 1) + 1)..((c + 1) * (ck - 1)), c * (ck - 1));
+                conv_ring[c * (ck - 1) + (ck - 2)] = qkv_gate[c];
+            }
+            let a_w = self.w("blk.0.ssm_a");
+            let dt_b = self.w("blk.0.ssm_dt.bias");
+            let norm_w = self.w("blk.0.ssm_norm.weight");
+            let z = &qkv_gate[conv_dim..];
+            let mut read = vec![0.0f64; v_dim];
+            let inv_sqrt_d = 1.0 / (kd as f64).sqrt();
+            for h in 0..vh {
+                let k_head = h % kh;
+                let q_raw = &conv[k_head * kd..(k_head + 1) * kd];
+                let k_raw = &conv[q_dim + k_head * kd..q_dim + (k_head + 1) * kd];
+                let v_raw = &conv[2 * q_dim + h * vd..2 * q_dim + (h + 1) * vd];
+                let q_ss: f64 = q_raw.iter().map(|&u| u * u).sum();
+                let k_ss: f64 = k_raw.iter().map(|&u| u * u).sum();
+                let q_inv = 1.0 / (q_ss + f64::from(self.eps)).sqrt() * inv_sqrt_d;
+                let k_inv = 1.0 / (k_ss + f64::from(self.eps)).sqrt();
+                let sq: Vec<f64> = q_raw.iter().map(|&u| u * q_inv).collect();
+                let sk: Vec<f64> = k_raw.iter().map(|&u| u * k_inv).collect();
+                let alpha = ba[vh + h] + dt_b[h];
+                let sp = if alpha > 20.0 {
+                    alpha
+                } else {
+                    (1.0 + alpha.exp()).ln()
+                };
+                let decay = (sp * a_w[h]).exp();
+                let beta = Self::sigmoid(ba[h]);
+                let st = &mut rec[h * kd * vd..(h + 1) * kd * vd];
+                let mut o = vec![0.0f64; vd];
+                for j in 0..vd {
+                    let mut pred = 0.0f64;
+                    for i in 0..kd {
+                        st[i * vd + j] *= decay;
+                        pred += st[i * vd + j] * sk[i];
+                    }
+                    let delta = (v_raw[j] - pred) * beta;
+                    let mut oj = 0.0f64;
+                    for i in 0..kd {
+                        st[i * vd + j] += sk[i] * delta;
+                        oj += st[i * vd + j] * sq[i];
+                    }
+                    o[j] = oj;
+                }
+                let o_norm = Self::rms_plain(&o, norm_w, f64::from(self.eps));
+                for j in 0..vd {
+                    read[h * vd + j] = o_norm[j] * Self::sigmoid(z[h * vd + j]);
+                }
+            }
+            self.matvec("blk.0.ssm_out.weight", &read, self.hidden, v_dim)
+        }
+
+        fn moe_step(&self, stem: &str, x: &[f64]) -> Vec<f64> {
+            let logits = self.matvec(
+                &format!("{stem}.ffn_gate_inp.weight"),
+                x,
+                self.experts,
+                self.hidden,
+            );
+            let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let exps: Vec<f64> = logits.iter().map(|&l| (l - max_l).exp()).collect();
+            let sum_e: f64 = exps.iter().sum();
+            let mut probs: Vec<(usize, f64)> = exps
+                .into_iter()
+                .enumerate()
+                .map(|(i, e)| (i, e / sum_e))
+                .collect();
+            probs.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            let top_sum: f64 = probs[..self.used].iter().map(|p| p.1).sum();
+            let g_exps = self.w(&format!("{stem}.ffn_gate_exps.weight"));
+            let u_exps = self.w(&format!("{stem}.ffn_up_exps.weight"));
+            let d_exps = self.w(&format!("{stem}.ffn_down_exps.weight"));
+            let mut out = vec![0.0f64; self.hidden];
+            for &(eid, raw_p) in &probs[..self.used] {
+                let weight = raw_p / top_sum;
+                let g_off = eid * self.ff * self.hidden;
+                let d_off = eid * self.hidden * self.ff;
+                let g = Self::matvec_slice(
+                    &g_exps[g_off..g_off + self.ff * self.hidden],
+                    x,
+                    self.ff,
+                    self.hidden,
+                );
+                let u = Self::matvec_slice(
+                    &u_exps[g_off..g_off + self.ff * self.hidden],
+                    x,
+                    self.ff,
+                    self.hidden,
+                );
+                let act: Vec<f64> = g
+                    .into_iter()
+                    .zip(u)
+                    .map(|(gi, ui)| Self::silu(gi) * ui)
+                    .collect();
+                let down = Self::matvec_slice(
+                    &d_exps[d_off..d_off + self.hidden * self.ff],
+                    &act,
+                    self.hidden,
+                    self.ff,
+                );
+                for (dst, &d_val) in out.iter_mut().zip(&down) {
+                    *dst += weight * d_val;
+                }
+            }
+            let sg_w = self.w(&format!("{stem}.ffn_gate_inp_shexp.weight"));
+            let sg_gate = Self::sigmoid(sg_w.iter().zip(x).map(|(&a, &b)| a * b).sum());
+            let sg = self.matvec(
+                &format!("{stem}.ffn_gate_shexp.weight"),
+                x,
+                self.ff,
+                self.hidden,
+            );
+            let su = self.matvec(
+                &format!("{stem}.ffn_up_shexp.weight"),
+                x,
+                self.ff,
+                self.hidden,
+            );
+            let s_act: Vec<f64> = sg
+                .into_iter()
+                .zip(su)
+                .map(|(gi, ui)| Self::silu(gi) * ui)
+                .collect();
+            let s_down = self.matvec(
+                &format!("{stem}.ffn_down_shexp.weight"),
+                &s_act,
+                self.hidden,
+                self.ff,
+            );
+            for (dst, &sd_val) in out.iter_mut().zip(&s_down) {
+                *dst += sg_gate * sd_val;
+            }
+            out
+        }
+
+        fn ple_step(&self, tok: u32, history: &mut Vec<u32>, resid: &mut [f64], ring: &mut [f64]) {
+            let prev = history.last().copied().unwrap_or(0);
+            *history = vec![tok];
+            let r0 = (tok as usize) % self.vocab;
+            let r1 = (prev as usize * 3 + tok as usize) % self.vocab;
+            let mut raw = Vec::with_capacity(self.ngram_rows_per_token * self.ngram_row_bytes);
+            for r in [r0, r1] {
+                let off = r * self.ngram_row_bytes;
+                raw.extend_from_slice(&self.ple_table[off..off + self.ngram_row_bytes]);
+            }
+            let decoded: Vec<f64> = dequantize(crate::weights::GgufType::Iq4Nl, &raw)
+                .expect("ref dequantize iq4_nl")
+                .into_iter()
+                .map(|v| f64::from(v) * f64::from(self.ngram_scale))
+                .collect();
+            let width = self.branches * self.hidden;
+            let keys = self.matvec("blk.1.ple_key.weight", &decoded, width, self.ngram_embed);
+            let val = self.matvec(
+                "blk.1.ple_value.weight",
+                &decoded,
+                self.hidden,
+                self.ngram_embed,
+            );
+            let nk = self.shifted("blk.1.ple_norm_key.weight");
+            let nq = self.shifted("blk.1.ple_norm_query.weight");
+            let nc = self.shifted("blk.1.ple_norm_conv.weight");
+            let conv = self.w("blk.1.ple_conv1d.weight");
+            let mut gated = vec![0.0f64; width];
+            let mut normed = vec![0.0f64; width];
+            for b in 0..self.branches {
+                let (lo, hi) = (b * self.hidden, (b + 1) * self.hidden);
+                let kn = Self::rms_zero_centered(&keys[lo..hi], &nk[lo..hi], f64::from(self.eps));
+                let qn = Self::rms_zero_centered(&resid[lo..hi], &nq[lo..hi], f64::from(self.eps));
+                let dot: f64 = kn.iter().zip(&qn).map(|(a, b)| a * b).sum();
+                let d = dot / (self.hidden as f64).sqrt();
+                let shaped = d.abs().max(1e-6).sqrt().copysign(d);
+                let g = Self::sigmoid(shaped);
+                for (dst, &v_i) in gated[lo..hi].iter_mut().zip(&val) {
+                    *dst = g * v_i;
+                }
+                let ns = Self::rms_zero_centered(&gated[lo..hi], &nc[lo..hi], f64::from(self.eps));
+                normed[lo..hi].copy_from_slice(&ns);
+            }
+            let taps = self.ngram_conv_k - 1;
+            let stride = taps * self.ngram_order;
+            for c in 0..width {
+                let kw = &conv[c * self.ngram_conv_k..(c + 1) * self.ngram_conv_k];
+                let slot = &mut ring[c * stride..(c + 1) * stride];
+                let mut acc = kw[taps] * normed[c];
+                for (k, &wk) in kw[..taps].iter().enumerate() {
+                    acc += wk * slot[k * self.ngram_order];
+                }
+                resid[c] += gated[c] + acc * Self::sigmoid(acc);
+                slot.copy_within(1..stride, 0);
+                slot[stride - 1] = normed[c];
+            }
+        }
+
+        fn sparse_attn_step(&self, x: &[f64], pos: usize, state: &mut RefState) -> Vec<f64> {
+            let (hq, hkv, hd, ih, id) = (self.hq, self.hkv, self.hd, self.idx_heads, self.idx_dim);
+            let qg = self.matvec("blk.1.attn_q.weight", x, 2 * hq * hd, self.hidden);
+            let k_proj = self.matvec("blk.1.attn_k.weight", x, hkv * hd, self.hidden);
+            let v_proj = self.matvec("blk.1.attn_v.weight", x, hkv * hd, self.hidden);
+            let qn_w = self.w("blk.1.attn_q_norm.weight");
+            let kn_w = self.w("blk.1.attn_k_norm.weight");
+            let mut qs = Vec::with_capacity(hq);
+            let mut gs = Vec::with_capacity(hq);
+            for h in 0..hq {
+                let off = h * 2 * hd;
+                let mut qh = Self::rms_plain(&qg[off..off + hd], qn_w, f64::from(self.eps));
+                Self::rope(&mut qh, &self.inv_freq, pos);
+                qs.push(qh);
+                gs.push(qg[off + hd..off + 2 * hd].to_vec());
+            }
+            for kh in 0..hkv {
+                let off = kh * hd;
+                let mut k_h = Self::rms_plain(&k_proj[off..off + hd], kn_w, f64::from(self.eps));
+                Self::rope(&mut k_h, &self.inv_freq, pos);
+                state.k_cache[pos][off..off + hd].copy_from_slice(&k_h);
+                state.v_cache[pos][off..off + hd].copy_from_slice(&v_proj[off..off + hd]);
+            }
+            let iq_raw = self.matvec("blk.1.indexer.q_proj.weight", x, ih * id, self.hidden);
+            let ik_raw = self.matvec("blk.1.indexer.k_proj.weight", x, id, self.hidden);
+            let iqn_w = self.shifted("blk.1.indexer.q_norm.weight");
+            let ikn_w = self.shifted("blk.1.indexer.k_norm.weight");
+            state.idx_ring[pos % self.ratio] = ik_raw;
+            if (pos + 1).is_multiple_of(self.ratio) {
+                let mut pooled = vec![0.0f64; id];
+                for row in state.idx_ring.iter().take(self.ratio) {
+                    for (dst, &v_d) in pooled.iter_mut().zip(row) {
+                        *dst += v_d / self.ratio as f64;
+                    }
+                }
+                let mut kn = Self::rms_zero_centered(&pooled, &ikn_w, f64::from(self.eps));
+                Self::rope(&mut kn, &self.inv_freq, (pos / self.ratio) * self.ratio);
+                state.idx_keys.push(Self::round_trip_int8g32(&kn));
+            }
+            let complete = (pos + 1) / self.ratio;
+            let budget_blocks = self.budget / self.ratio;
+            let mut chosen: Vec<usize> = if complete <= budget_blocks {
+                (0..complete).collect()
+            } else {
+                let mut q_idx = Vec::with_capacity(ih);
+                for h in 0..ih {
+                    let mut qh = Self::rms_zero_centered(
+                        &iq_raw[h * id..(h + 1) * id],
+                        &iqn_w,
+                        f64::from(self.eps),
+                    );
+                    Self::rope(&mut qh, &self.inv_freq, pos);
+                    q_idx.push(qh);
+                }
+                let scale = 1.0 / (id as f64).sqrt();
+                let mut scored: Vec<(usize, f64)> = (0..complete)
+                    .map(|b| {
+                        let s: f64 = q_idx
+                            .iter()
+                            .map(|qh| {
+                                qh.iter()
+                                    .zip(&state.idx_keys[b])
+                                    .map(|(&a, &c)| a * c)
+                                    .sum::<f64>()
+                                    .max(0.0)
+                            })
+                            .sum::<f64>()
+                            * scale;
+                        (b, s)
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                let mut top: Vec<usize> = scored[..budget_blocks].iter().map(|s| s.0).collect();
+                top.sort_unstable();
+                top
+            };
+            let mut positions = Vec::new();
+            for b in chosen.drain(..) {
+                for r in 0..self.ratio {
+                    positions.push(b * self.ratio + r);
+                }
+            }
+            for p in (complete * self.ratio)..=pos {
+                positions.push(p);
+            }
+            let scale = 1.0 / (hd as f64).sqrt();
+            let group = hq / hkv;
+            let mut attended = vec![0.0f64; hq * hd];
+            for h in 0..hq {
+                let kh = h / group;
+                let scores: Vec<f64> = positions
+                    .iter()
+                    .map(|&p| {
+                        qs[h]
+                            .iter()
+                            .zip(&state.k_cache[p][kh * hd..(kh + 1) * hd])
+                            .map(|(&a, &c)| a * c)
+                            .sum::<f64>()
+                            * scale
+                    })
+                    .collect();
+                let m = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let exps: Vec<f64> = scores.iter().map(|&s| (s - m).exp()).collect();
+                let sum_e: f64 = exps.iter().sum();
+                for d in 0..hd {
+                    let v: f64 = positions
+                        .iter()
+                        .zip(&exps)
+                        .map(|(&p, &e)| (e / sum_e) * state.v_cache[p][kh * hd + d])
+                        .sum();
+                    attended[h * hd + d] = v * Self::sigmoid(gs[h][d]);
+                }
+            }
+            self.matvec("blk.1.attn_output.weight", &attended, self.hidden, hq * hd)
+        }
+
+        fn step(&self, tok: u32, pos: usize, state: &mut RefState) -> Vec<f32> {
+            let emb = &self.w("token_embd.weight")
+                [(tok as usize) * self.hidden..(tok as usize + 1) * self.hidden];
+            let mut resid = Vec::with_capacity(self.branches * self.hidden);
+            for _ in 0..self.branches {
+                resid.extend_from_slice(emb);
+            }
+            // blk.0: gated hyper + DeltaNet + routed MoE.
+            let (x0, g0) = self.hyper_read(
+                &resid,
+                "blk.0.attn_hc_norm.weight",
+                "blk.0.attn_hc_down.weight",
+                "blk.0.attn_hc_up.weight",
+                Some("blk.0.attn_hc_inject.weight"),
+            );
+            let d_out = self.delta_step(&x0, &mut state.conv_ring, &mut state.rec);
+            self.hyper_apply(&mut resid, g0.as_deref().unwrap(), &d_out);
+            let (x0f, g0f) = self.hyper_read(
+                &resid,
+                "blk.0.ffn_hc_norm.weight",
+                "blk.0.ffn_hc_down.weight",
+                "blk.0.ffn_hc_up.weight",
+                Some("blk.0.ffn_hc_inject.weight"),
+            );
+            let m0 = self.moe_step("blk.0", &x0f);
+            self.hyper_apply(&mut resid, g0f.as_deref().unwrap(), &m0);
+            // PLE n-gram block before layer 1.
+            self.ple_step(tok, &mut state.history, &mut resid, &mut state.ple_ring);
+            // blk.1: gated hyper + QSA sparse attention + routed MoE.
+            let (x1, g1) = self.hyper_read(
+                &resid,
+                "blk.1.attn_hc_norm.weight",
+                "blk.1.attn_hc_down.weight",
+                "blk.1.attn_hc_up.weight",
+                Some("blk.1.attn_hc_inject.weight"),
+            );
+            let a_out = self.sparse_attn_step(&x1, pos, state);
+            self.hyper_apply(&mut resid, g1.as_deref().unwrap(), &a_out);
+            let (x1f, g1f) = self.hyper_read(
+                &resid,
+                "blk.1.ffn_hc_norm.weight",
+                "blk.1.ffn_hc_down.weight",
+                "blk.1.ffn_hc_up.weight",
+                Some("blk.1.ffn_hc_inject.weight"),
+            );
+            let m1 = self.moe_step("blk.1", &x1f);
+            self.hyper_apply(&mut resid, g1f.as_deref().unwrap(), &m1);
+            // Gated head.
+            let (head_x, _) = self.hyper_read(
+                &resid,
+                "output_hc_norm.weight",
+                "output_hc_down.weight",
+                "output_hc_up.weight",
+                None,
+            );
+            self.matvec("output.weight", &head_x, self.vocab, self.hidden)
+                .into_iter()
+                .map(|v| v as f32)
+                .collect()
+        }
+    }
+
+    fn write_synthetic_qwen4_gguf(path: &Path) -> SyntheticQwen4Ref {
+        use crate::weights::GgufType;
+
+        struct TensorSpec {
+            name: String,
+            dims: Vec<u64>,
+            ggml_type: u32,
+            data: Vec<u8>,
+        }
+
+        let (hidden, vocab, branches, rank, eps) = (64usize, 32usize, 4usize, 16usize, 1e-6f32);
+        let width = branches * hidden;
+        let (key_heads, key_dim, value_heads, value_dim, conv_kernel) =
+            (1usize, 128usize, 2usize, 128usize, 4usize);
+        let conv_dim = 2 * key_heads * key_dim + value_heads * value_dim;
+        let (experts, used, ff) = (4usize, 2usize, 64usize);
+        let (hq, hkv, hd, rot_dims, freq_base) =
+            (4usize, 2usize, 256usize, 64usize, 1_000_000.0f32);
+        let (idx_heads, idx_dim, ratio, budget) = (2usize, 64usize, 4usize, 4usize);
+        let (ngram_row_dim, ngram_row_bytes, ngram_rows_per_token, ngram_conv_k, ngram_order) =
+            (160usize, 90usize, 2usize, 4usize, 2usize);
+        let ngram_embed = ngram_rows_per_token * ngram_row_dim;
+        let ngram_scale = 0.5f32;
+        let inv_freq: Vec<f32> = (0..rot_dims / 2)
+            .map(|i| f64::from(freq_base).powf(-(2.0 * i as f64) / rot_dims as f64) as f32)
+            .collect();
+
+        let mut st = 0x5e20_0001u32;
+        let mut next_f32 = |amp: f32| -> f32 {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((st >> 16) as f32 / 32767.5 - 1.0) * amp
+        };
+        struct Builder {
+            tensors: Vec<TensorSpec>,
+            refs: std::collections::HashMap<String, Vec<f64>>,
+        }
+        impl Builder {
+            fn add_f32(&mut self, name: &str, dims: Vec<u64>, vals: Vec<f32>) {
+                self.refs.insert(
+                    name.to_owned(),
+                    vals.iter().map(|&v| f64::from(v)).collect(),
+                );
+                self.tensors.push(TensorSpec {
+                    name: name.to_owned(),
+                    dims,
+                    ggml_type: 0,
+                    data: f32_bytes(&vals),
+                });
+            }
+            fn add_f16(&mut self, name: &str, dims: Vec<u64>, vals: Vec<f32>) {
+                let bytes = encode_f16_le(&vals);
+                let dec: Vec<f64> = vals
+                    .iter()
+                    .map(|&v| f64::from(f16::from_f32(v).to_f32()))
+                    .collect();
+                self.refs.insert(name.to_owned(), dec);
+                self.tensors.push(TensorSpec {
+                    name: name.to_owned(),
+                    dims,
+                    ggml_type: 1,
+                    data: bytes,
+                });
+            }
+            fn add_q80(&mut self, name: &str, dims: Vec<u64>, seed: u64) {
+                let cols = dims[0] as usize;
+                let rows: usize = dims[1..].iter().map(|&d| d as usize).product();
+                let data = make_quant_bytes(MetalQuantType::Q80, rows, cols, seed);
+                let dec: Vec<f64> = dequantize(GgufType::Q80, &data)
+                    .expect("dequantize q80")
+                    .into_iter()
+                    .map(f64::from)
+                    .collect();
+                self.refs.insert(name.to_owned(), dec);
+                self.tensors.push(TensorSpec {
+                    name: name.to_owned(),
+                    dims,
+                    ggml_type: 8,
+                    data,
+                });
+            }
+        }
+        let mut b = Builder {
+            tensors: Vec::new(),
+            refs: std::collections::HashMap::new(),
+        };
+
+        b.add_q80("token_embd.weight", vec![hidden as u64, vocab as u64], 11);
+        b.add_q80("output.weight", vec![hidden as u64, vocab as u64], 12);
+        let one_plus_f16 = |n: usize, nf: &mut dyn FnMut(f32) -> f32| -> Vec<f32> {
+            (0..n).map(|_| 1.0 + nf(0.15)).collect()
+        };
+        b.add_f16(
+            "output_hc_norm.weight",
+            vec![width as u64],
+            one_plus_f16(width, &mut next_f32),
+        );
+        b.add_f16(
+            "output_hc_down.weight",
+            vec![width as u64, rank as u64],
+            (0..rank * width).map(|_| next_f32(0.08)).collect(),
+        );
+        b.add_f16(
+            "output_hc_up.weight",
+            vec![rank as u64, width as u64],
+            (0..rank * width).map(|_| next_f32(0.08)).collect(),
+        );
+
+        for stem in ["blk.0", "blk.1"] {
+            for half in ["attn", "ffn"] {
+                b.add_f16(
+                    &format!("{stem}.{half}_hc_norm.weight"),
+                    vec![width as u64],
+                    one_plus_f16(width, &mut next_f32),
+                );
+                b.add_f16(
+                    &format!("{stem}.{half}_hc_down.weight"),
+                    vec![width as u64, rank as u64],
+                    (0..rank * width).map(|_| next_f32(0.08)).collect(),
+                );
+                b.add_f16(
+                    &format!("{stem}.{half}_hc_up.weight"),
+                    vec![rank as u64, width as u64],
+                    (0..rank * width).map(|_| next_f32(0.08)).collect(),
+                );
+                b.add_f16(
+                    &format!("{stem}.{half}_hc_inject.weight"),
+                    vec![width as u64, branches as u64],
+                    (0..branches * width).map(|_| next_f32(0.08)).collect(),
+                );
+            }
+        }
+
+        // blk.0: DeltaNet (fused inputs).
+        b.add_q80(
+            "blk.0.attn_qkv_gate.weight",
+            vec![hidden as u64, (conv_dim + value_heads * value_dim) as u64],
+            101,
+        );
+        b.add_q80(
+            "blk.0.ssm_beta_alpha.weight",
+            vec![hidden as u64, (2 * value_heads) as u64],
+            102,
+        );
+        b.add_q80(
+            "blk.0.ssm_out.weight",
+            vec![(value_heads * value_dim) as u64, hidden as u64],
+            103,
+        );
+        b.add_f32(
+            "blk.0.ssm_conv1d.weight",
+            vec![conv_kernel as u64, conv_dim as u64],
+            (0..conv_dim * conv_kernel)
+                .map(|_| next_f32(0.08))
+                .collect(),
+        );
+        b.add_f32("blk.0.ssm_a", vec![value_heads as u64], vec![-0.45, -0.75]);
+        b.add_f32(
+            "blk.0.ssm_dt.bias",
+            vec![value_heads as u64],
+            vec![0.15, -0.20],
+        );
+        b.add_f32(
+            "blk.0.ssm_norm.weight",
+            vec![value_dim as u64],
+            (0..value_dim).map(|_| 0.95 + next_f32(0.1)).collect(),
+        );
+
+        // blk.1: QSA sparse attention.
+        b.add_q80(
+            "blk.1.attn_q.weight",
+            vec![hidden as u64, (2 * hq * hd) as u64],
+            201,
+        );
+        b.add_q80(
+            "blk.1.attn_k.weight",
+            vec![hidden as u64, (hkv * hd) as u64],
+            202,
+        );
+        b.add_q80(
+            "blk.1.attn_v.weight",
+            vec![hidden as u64, (hkv * hd) as u64],
+            203,
+        );
+        b.add_q80(
+            "blk.1.attn_output.weight",
+            vec![(hq * hd) as u64, hidden as u64],
+            204,
+        );
+        b.add_f32(
+            "blk.1.attn_q_norm.weight",
+            vec![hd as u64],
+            (0..hd).map(|_| 0.95 + next_f32(0.1)).collect(),
+        );
+        b.add_f32(
+            "blk.1.attn_k_norm.weight",
+            vec![hd as u64],
+            (0..hd).map(|_| 0.95 + next_f32(0.1)).collect(),
+        );
+        b.add_f16(
+            "blk.1.indexer.q_proj.weight",
+            vec![hidden as u64, (idx_heads * idx_dim) as u64],
+            (0..idx_heads * idx_dim * hidden)
+                .map(|_| next_f32(0.08))
+                .collect(),
+        );
+        b.add_f16(
+            "blk.1.indexer.k_proj.weight",
+            vec![hidden as u64, idx_dim as u64],
+            (0..idx_dim * hidden).map(|_| next_f32(0.08)).collect(),
+        );
+        b.add_f32(
+            "blk.1.indexer.q_norm.weight",
+            vec![idx_dim as u64],
+            (0..idx_dim).map(|_| 1.0 + next_f32(0.12)).collect(),
+        );
+        b.add_f32(
+            "blk.1.indexer.k_norm.weight",
+            vec![idx_dim as u64],
+            (0..idx_dim).map(|_| 1.0 + next_f32(0.12)).collect(),
+        );
+
+        // PLE IQ4_NL table (excluded from WeightMap) + blk.1 PLE weights.
+        let mut ple_table = Vec::with_capacity(vocab * ngram_row_bytes);
+        for _ in 0..(vocab * ngram_row_dim / 32) {
+            let d = 0.04 + next_f32(0.03).abs();
+            ple_table.extend_from_slice(&f16::from_f32(d).to_bits().to_le_bytes());
+            for _ in 0..16 {
+                let lo = (next_f32(7.0).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                let hi = (next_f32(7.0).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                ple_table.push(lo | (hi << 4));
+            }
+        }
+        b.tensors.push(TensorSpec {
+            name: "per_layer_token_embd.weight".to_owned(),
+            dims: vec![ngram_row_dim as u64, vocab as u64],
+            ggml_type: GgufType::Iq4Nl.id(),
+            data: ple_table.clone(),
+        });
+        b.add_f16(
+            "blk.1.ple_key.weight",
+            vec![ngram_embed as u64, width as u64],
+            (0..width * ngram_embed).map(|_| next_f32(0.06)).collect(),
+        );
+        b.add_f16(
+            "blk.1.ple_value.weight",
+            vec![ngram_embed as u64, hidden as u64],
+            (0..hidden * ngram_embed).map(|_| next_f32(0.06)).collect(),
+        );
+        b.add_f32(
+            "blk.1.ple_norm_key.weight",
+            vec![width as u64],
+            (0..width).map(|_| 1.0 + next_f32(0.15)).collect(),
+        );
+        b.add_f32(
+            "blk.1.ple_norm_query.weight",
+            vec![width as u64],
+            (0..width).map(|_| 1.0 + next_f32(0.15)).collect(),
+        );
+        b.add_f32(
+            "blk.1.ple_norm_conv.weight",
+            vec![width as u64],
+            (0..width).map(|_| 1.0 + next_f32(0.15)).collect(),
+        );
+        b.add_f32(
+            "blk.1.ple_conv1d.weight",
+            vec![ngram_conv_k as u64, width as u64],
+            (0..width * ngram_conv_k).map(|_| next_f32(0.25)).collect(),
+        );
+
+        for (idx, stem) in ["blk.0", "blk.1"].into_iter().enumerate() {
+            let base = 300 + (idx as u64) * 20;
+            b.add_f32(
+                &format!("{stem}.ffn_gate_inp.weight"),
+                vec![hidden as u64, experts as u64],
+                (0..experts * hidden).map(|_| next_f32(0.08)).collect(),
+            );
+            b.add_f32(
+                &format!("{stem}.ffn_gate_inp_shexp.weight"),
+                vec![hidden as u64],
+                (0..hidden).map(|_| next_f32(0.08)).collect(),
+            );
+            b.add_q80(
+                &format!("{stem}.ffn_gate_exps.weight"),
+                vec![hidden as u64, ff as u64, experts as u64],
+                base + 1,
+            );
+            b.add_q80(
+                &format!("{stem}.ffn_up_exps.weight"),
+                vec![hidden as u64, ff as u64, experts as u64],
+                base + 2,
+            );
+            b.add_q80(
+                &format!("{stem}.ffn_down_exps.weight"),
+                vec![ff as u64, hidden as u64, experts as u64],
+                base + 3,
+            );
+            b.add_q80(
+                &format!("{stem}.ffn_gate_shexp.weight"),
+                vec![hidden as u64, ff as u64],
+                base + 4,
+            );
+            b.add_q80(
+                &format!("{stem}.ffn_up_shexp.weight"),
+                vec![hidden as u64, ff as u64],
+                base + 5,
+            );
+            b.add_q80(
+                &format!("{stem}.ffn_down_shexp.weight"),
+                vec![ff as u64, hidden as u64],
+                base + 6,
+            );
+        }
+
+        let Builder { tensors, refs } = b;
+        let mut kv = Vec::new();
+        write_kv_str(&mut kv, "general.architecture", "qwen4exp");
+        write_kv_u32(&mut kv, "general.alignment", 32);
+        write_kv_u32(&mut kv, "qwen4exp.block_count", 2);
+        write_kv_u32(&mut kv, "qwen4exp.context_length", 32);
+        write_kv_u32(&mut kv, "qwen4exp.embedding_length", hidden as u32);
+        let mut header = Vec::new();
+        header.extend_from_slice(b"GGUF");
+        header.extend_from_slice(&3u32.to_le_bytes());
+        header.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        header.extend_from_slice(&5u64.to_le_bytes());
+        header.extend_from_slice(&kv);
+        let mut data_off = 0u64;
+        for t in &tensors {
+            write_gguf_str(&mut header, &t.name);
+            header.extend_from_slice(&(t.dims.len() as u32).to_le_bytes());
+            for &d in &t.dims {
+                header.extend_from_slice(&d.to_le_bytes());
+            }
+            header.extend_from_slice(&t.ggml_type.to_le_bytes());
+            header.extend_from_slice(&data_off.to_le_bytes());
+            data_off += (t.data.len() as u64).next_multiple_of(32);
+        }
+        header.resize(header.len().next_multiple_of(32), 0);
+        let mut file = std::fs::File::create(path).expect("create synthetic qwen4 gguf");
+        file.write_all(&header).expect("write header");
+        for t in &tensors {
+            file.write_all(&t.data).expect("write tensor");
+            let pad = t.data.len().next_multiple_of(32) - t.data.len();
+            if pad > 0 {
+                file.write_all(&vec![0u8; pad]).expect("write pad");
+            }
+        }
+        let min_len = 65_536usize;
+        let cur_len = header.len() + data_off as usize;
+        if cur_len < min_len {
+            file.write_all(&vec![0u8; min_len - cur_len])
+                .expect("write page pad");
+        }
+        file.flush().expect("flush synthetic qwen4 gguf");
+
+        SyntheticQwen4Ref {
+            hidden,
+            vocab,
+            branches,
+            rank,
+            eps,
+            key_heads,
+            key_dim,
+            value_heads,
+            value_dim,
+            conv_kernel,
+            experts,
+            used,
+            ff,
+            hq,
+            hkv,
+            hd,
+            rot_dims,
+            idx_heads,
+            idx_dim,
+            ratio,
+            budget,
+            ngram_embed,
+            ngram_row_dim,
+            ngram_row_bytes,
+            ngram_rows_per_token,
+            ngram_conv_k,
+            ngram_order,
+            ngram_scale,
+            inv_freq,
+            ple_table,
+            tensors: refs,
+        }
+    }
+
+    #[test]
+    fn metal_step_runner_qwen4_gated_sparse_ngram_matches_host_reference() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tiny-qwen4.gguf");
+        let r = write_synthetic_qwen4_gguf(&path);
+        let ple_table = r.ple_table.clone();
+        let (cache_rows, max_chunk) = (32usize, 8usize);
+        let mut runner =
+            MetalStepRunner::open_gguf_gated_sparse(&path, cache_rows, max_chunk, |_| {
+                let hc_halves = |stem: &str| {
+                    [
+                        [
+                            format!("{stem}.attn_hc_norm.weight"),
+                            format!("{stem}.attn_hc_down.weight"),
+                            format!("{stem}.attn_hc_up.weight"),
+                            format!("{stem}.attn_hc_inject.weight"),
+                        ],
+                        [
+                            format!("{stem}.ffn_hc_norm.weight"),
+                            format!("{stem}.ffn_hc_down.weight"),
+                            format!("{stem}.ffn_hc_up.weight"),
+                            format!("{stem}.ffn_hc_inject.weight"),
+                        ],
+                    ]
+                };
+                let moe_names = |stem: &str| {
+                    Forward::Routed(moe::Names {
+                        router: format!("{stem}.ffn_gate_inp.weight"),
+                        rule: moe::Router::Softmax {
+                            shared_gate: format!("{stem}.ffn_gate_inp_shexp.weight"),
+                        },
+                        stacks: [
+                            format!("{stem}.ffn_gate_exps.weight"),
+                            format!("{stem}.ffn_up_exps.weight"),
+                            format!("{stem}.ffn_down_exps.weight"),
+                        ],
+                        shared: [
+                            format!("{stem}.ffn_gate_shexp.weight"),
+                            format!("{stem}.ffn_up_shexp.weight"),
+                            format!("{stem}.ffn_down_shexp.weight"),
+                        ],
+                    })
+                };
+                let idx_geom = crate::family::spec::IndexerGeometry {
+                    heads: r.idx_heads as u32,
+                    key_heads: 1,
+                    head_dim: r.idx_dim as u32,
+                    ratio: r.ratio as u32,
+                    budget: r.budget as u32,
+                };
+                let layers = vec![
+                    Layer {
+                        norms: [None, None],
+                        site: Site::Gated {
+                            halves: hc_halves("blk.0"),
+                        },
+                        mixer: Mixer::Delta {
+                            names: Box::new(delta::DeltaNames::fused("blk.0")),
+                            slot: 0,
+                        },
+                        forward: moe_names("blk.0"),
+                    },
+                    Layer {
+                        norms: [None, None],
+                        site: Site::Gated {
+                            halves: hc_halves("blk.1"),
+                        },
+                        mixer: Mixer::Attend {
+                            scoring: Scoring::Sparse {
+                                attend: Box::new(Scoring::Rotary {
+                                    stem: "blk.1".to_owned(),
+                                    gate: None,
+                                    norms: true,
+                                    sinks: None,
+                                }),
+                                indexer: Box::new(crate::family::step::indexer::Indexer {
+                                    names: crate::family::step::indexer::IndexerNames {
+                                        query: "blk.1.indexer.q_proj.weight".to_owned(),
+                                        key: "blk.1.indexer.k_proj.weight".to_owned(),
+                                        q_norm: "blk.1.indexer.q_norm.weight".to_owned(),
+                                        k_norm: "blk.1.indexer.k_norm.weight".to_owned(),
+                                    },
+                                    geometry: idx_geom,
+                                }),
+                            },
+                            slot: 0,
+                        },
+                        forward: moe_names("blk.1"),
+                    },
+                ];
+                let mut gamma_f16 = vec!["output_hc_norm.weight".to_owned()];
+                for stem in ["blk.0", "blk.1"] {
+                    for half in ["attn", "ffn"] {
+                        gamma_f16.push(format!("{stem}.{half}_hc_norm.weight"));
+                    }
+                }
+                let gamma_f32 = vec![
+                    "blk.1.indexer.q_norm.weight".to_owned(),
+                    "blk.1.indexer.k_norm.weight".to_owned(),
+                    "blk.1.ple_norm_key.weight".to_owned(),
+                    "blk.1.ple_norm_query.weight".to_owned(),
+                    "blk.1.ple_norm_conv.weight".to_owned(),
+                ];
+                Ok(GatedSparseModelSpec {
+                    family: "qwen4exp-test",
+                    layers,
+                    hidden: r.hidden,
+                    vocab: r.vocab,
+                    eps: r.eps,
+                    delta_dims: Some(delta::Dims {
+                        key_heads: r.key_heads,
+                        key_dim: r.key_dim,
+                        value_heads: r.value_heads,
+                        value_dim: r.value_dim,
+                        conv_kernel: r.conv_kernel,
+                        conv_dim: 2 * r.key_heads * r.key_dim + r.value_heads * r.value_dim,
+                    }),
+                    delta_heads_form: delta::GdnHeadsForm::AddEpsSigmoid,
+                    attn_dims: attend::Dims {
+                        heads: r.hq,
+                        kv_heads: r.hkv,
+                        head_dim: r.hd,
+                        rot_dims: r.rot_dims,
+                        freq_base: 1_000_000.0,
+                        eps: r.eps,
+                        scale: 1.0 / (r.hd as f32).sqrt(),
+                        row_splits: 4,
+                    },
+                    moe_dims: Some((r.experts, r.used, r.ff, r.ff)),
+                    inv_freqs: r.inv_freq.clone(),
+                    position_encoding: PositionEncoding::Rotary {
+                        rot_dims: r.rot_dims,
+                        freq_base_bits: 1_000_000.0f32.to_bits(),
+                        scaling_factor_bits: 1.0f32.to_bits(),
+                        original_context: cache_rows,
+                        sections: [0, 0, 0],
+                        local_freq_base_bits: None,
+                    },
+                    gated: GatedSiteSpec {
+                        branches: r.branches,
+                        rank: r.rank,
+                        head_tensors: [
+                            "output_hc_norm.weight".to_owned(),
+                            "output_hc_down.weight".to_owned(),
+                            "output_hc_up.weight".to_owned(),
+                        ],
+                        head_dtype: HyperDtype::F16,
+                        half_dtypes: [HyperDtype::F16, HyperDtype::F16],
+                    },
+                    sparse: SparseIndexerSpec {
+                        dims: attend::IndexerDims::new(
+                            r.idx_heads as u32,
+                            r.idx_dim as u32,
+                            r.ratio as u32,
+                            r.budget as u32,
+                            r.rot_dims as u32,
+                            1_000_000.0,
+                            r.eps,
+                        )?,
+                        format: QsaIndexFormat::Int8G32,
+                    },
+                    ngram: Some(NgramSpec {
+                        layer: 1,
+                        branches: r.branches,
+                        hidden: r.hidden,
+                        embed: r.ngram_embed,
+                        rows_per_token: r.ngram_rows_per_token,
+                        row_dim: r.ngram_row_dim,
+                        row_bytes: r.ngram_row_bytes,
+                        conv_kernel: r.ngram_conv_k,
+                        ngram: r.ngram_order,
+                        eps: r.eps,
+                        scale: r.ngram_scale,
+                        dtype: DenseDtype::F16,
+                        key: "blk.1.ple_key.weight".to_owned(),
+                        value: "blk.1.ple_value.weight".to_owned(),
+                        norm_key: "blk.1.ple_norm_key.weight".to_owned(),
+                        norm_query: "blk.1.ple_norm_query.weight".to_owned(),
+                        norm_conv: "blk.1.ple_norm_conv.weight".to_owned(),
+                        conv: "blk.1.ple_conv1d.weight".to_owned(),
+                        source: Box::new(MemNgramSource {
+                            row_dim: r.ngram_row_dim,
+                            row_bytes: r.ngram_row_bytes,
+                            vocab: r.vocab,
+                            table: ple_table,
+                        }),
+                    }),
+                    exclude_tensors: vec!["per_layer_token_embd.weight".to_owned()],
+                    gamma_one_plus_w_f16: gamma_f16,
+                    gamma_one_plus_w_f32: gamma_f32,
+                    f16_cast_raw: Vec::new(),
+                })
+            })
+            .expect("open_gguf_gated_sparse");
+
+        // Fail-closed lifecycle checks for PLE n-gram and QSA sparse state.
+        match runner.keep(1) {
+            Err(EngError::BadRequest(msg)) => assert!(msg.contains("n-gram PLE"), "got: {msg}"),
+            Ok(_) => panic!("keep must refuse ngram PLE"),
+            Err(other) => panic!("expected BadRequest for keep, got {other:?}"),
+        }
+        let dummy_kept = Kept {
+            rows: 1,
+            parts: Vec::new(),
+        };
+        let put_err = runner
+            .put_back(&dummy_kept)
+            .expect_err("put_back must refuse ngram PLE");
+        assert!(matches!(put_err, EngError::BadRequest(ref msg) if msg.contains("n-gram PLE")));
+        assert!(matches!(
+            runner.export_sparse_slot(4, 0),
+            Err(EngError::BadRequest(ref msg)) if msg.contains("extra fixed")
+        ));
+        assert!(matches!(
+            runner.begin_streaming_restore(4),
+            Err(EngError::BadRequest(ref msg)) if msg.contains("extra fixed")
+        ));
+
+        let tokens = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let conv_dim = 2 * r.key_heads * r.key_dim + r.value_heads * r.value_dim;
+        let ple_ring_len = crate::family::step::input_rows::ring_len(
+            r.branches * r.hidden,
+            r.ngram_conv_k,
+            r.ngram_order,
+        )
+        .expect("ple ring_len");
+        let mut ref_state = RefState {
+            conv_ring: vec![0.0f64; conv_dim * (r.conv_kernel - 1)],
+            rec: vec![0.0f64; r.value_heads * r.key_dim * r.value_dim],
+            history: Vec::new(),
+            ple_ring: vec![0.0f64; ple_ring_len],
+            k_cache: vec![vec![0.0f64; r.hkv * r.hd]; cache_rows],
+            v_cache: vec![vec![0.0f64; r.hkv * r.hd]; cache_rows],
+            idx_ring: vec![vec![0.0f64; r.idx_dim]; r.ratio],
+            idx_keys: Vec::new(),
+        };
+        let mut seq_last = Vec::new();
+
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let got = runner.decode_logits(tok, pos).expect("decode_logits");
+            let want = r.step(tok, pos, &mut ref_state);
+            let mut max_abs = 0.0f32;
+            let mut max_mag = 0.0f32;
+            for (&g, &w) in got.iter().zip(&want) {
+                assert!(g.is_finite(), "non-finite logit at pos {pos}");
+                max_abs = max_abs.max((g - w).abs());
+                max_mag = max_mag.max(g.abs());
+            }
+            assert!(max_mag > 1e-4, "trivial logits at pos {pos}: {max_mag}");
+            assert!(max_abs <= 5e-3, "pos {pos} decode max_abs={max_abs} > 5e-3");
+            if pos + 1 == tokens.len() {
+                seq_last = got;
+            }
+        }
+
+        runner.reset().expect("reset");
+        runner.feed_tokens(&tokens[..9], 0).expect("feed_tokens");
+        let prefill_last = runner
+            .decode_logits(tokens[9], 9)
+            .expect("decode_logits after prefill");
+        let prefill_diff = prefill_last
+            .iter()
+            .zip(&seq_last)
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            prefill_diff <= 2e-3,
+            "prefill+decode vs sequential decode max_abs={prefill_diff} > 2e-3"
         );
     }
 }
