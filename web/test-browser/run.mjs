@@ -3190,6 +3190,25 @@ try {
     const b = document.querySelector('#inspector-compare').getBoundingClientRect();
     return JSON.stringify({ under: Math.round(b.top - p.top), height: Math.round(b.height), paneTop: Math.round(p.top), content: Math.round(pane.scrollHeight), client: Math.round(pane.clientHeight), paneW: pane.clientWidth, paneH: pane.clientHeight, rootW: document.querySelector('#inspector-compare').parentElement.offsetWidth, rootH: document.querySelector('#inspector-compare').parentElement.offsetHeight });
   })()`));
+  // How far the finished body moves the button depends on the font. The finished row beside the
+  // request has the same fields, so it is chosen first to measure that. A spacer under the list
+  // then gives the pane the room for the button to move and still be in sight: a list whose
+  // button leaves the pane is closed, not fitted.
+  const fitRowKey = await evaluate("window.__rows('inspector-request').find((key) => key !== '' && key !== 'r-live')");
+  await pickOption("inspector-request", fitRowKey);
+  await waitFor(() => evaluate(`window.__chosen('inspector-request') === ${JSON.stringify(fitRowKey)} && document.querySelector('#inspector-pane-request .outcome-badge') !== null`), "the finished request is chosen", 20000);
+  const finishedBody = await underNow();
+  await pickOption("inspector-request", "r-live");
+  await waitFor(() => evaluate("window.__chosen('inspector-request') === 'r-live' && document.querySelector('#inspector-pane-request').textContent.includes('In flight in decode')"), "the in-flight request is chosen", 20000);
+  const unspaced = await underNow();
+  const spacer = Math.max(0, (finishedBody.under - unspaced.under) - (unspaced.content - 20 - unspaced.under - unspaced.height - 8));
+  await evaluate(`(() => {
+    const el = document.createElement('div');
+    el.id = 'fit-spacer';
+    el.style.cssText = 'flex: none; height: ${spacer}px';
+    document.querySelector('#inspector-pane-request').append(el);
+    return true;
+  })()`);
   const activeBody = await underNow();
   const listHeight = JSON.parse(await evaluate(`(async () => {
     const button = document.querySelector('#inspector-compare');
@@ -3254,6 +3273,7 @@ try {
   if (await evaluate("document.querySelector('#inspector-compare').getAttribute('aria-expanded') === 'true'")) {
     await evaluate("document.querySelector('#inspector-compare').click(); true");
   }
+  await evaluate("document.querySelector('#fit-spacer').remove(); true");
   await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
   await sleep(300);
   // The server's own in-flight row carries another start time than the finished row the board
@@ -3273,18 +3293,20 @@ try {
   await evaluate(`document.querySelector('.monitor-pause').click(); true`);
   await waitFor(() => evaluate("document.querySelector('.monitor-pause').getAttribute('aria-pressed') === 'false'"), "Monitor is resumed", 5000);
   // The run is unsettled, not failed, unless the room was established, the list really opened
-  // under its button, the pane really did not scroll, the button's move would really have
+  // under its button, the pane really did not scroll, the button is still in sight after its
+  // move (a list whose button is out of sight is closed), the button's move would really have
   // carried a list left where it was past the bottom of the part of the pane that shows, and
   // nothing the list is fitted to changed its size across the sweep.
   const grew = movedList ? movedList.under - beforeHere.under : 0;
   const wouldCross = grew + 2 + listHeight > room + 8;
+  const inSight = !!movedList && movedList.under + beforeHere.height <= movedList.paneH;
   const range = beforeHere.content - beforeHere.client;
   const sameSize = !!movedList && movedList.paneW === beforeHere.paneW && movedList.paneH === beforeHere.paneH
     && movedList.rootW === beforeHere.rootW && movedList.rootH === beforeHere.rootH;
   if (!hitHere || !openedHere.open || openedHere.up || !openedHere.inside || room < listHeight
-    || Math.abs(range - 20) > 2 || !sameSize || movedList.scrollTop !== 0 || !wouldCross) {
+    || Math.abs(range - 20) > 2 || !sameSize || movedList.scrollTop !== 0 || !inSight || !wouldCross) {
     unsettle("the comparison list before the body is rebuilt",
-      JSON.stringify({ grew, hitHere, openedHere, beforeHere, activeBody, listHeight, room, range, sameSize, movedList }));
+      JSON.stringify({ grew, hitHere, openedHere, beforeHere, activeBody, finishedBody, spacer, listHeight, room, range, sameSize, inSight, movedList }));
   } else {
     check("an open list is fitted again when a sweep rebuilds the body above it at another height, with nothing scrolled",
       movedList.state.open && movedList.state.inside && movedList.state.first && movedList.state.last,
