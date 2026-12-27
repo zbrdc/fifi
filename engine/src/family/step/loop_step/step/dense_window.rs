@@ -106,7 +106,8 @@ impl StepVerifyBackend for DensePair<'_> {
         spec.finish_norm_and_head_device(
             &s.io(false),
             &core.resid[core.cur.get()],
-            s.output_norm,
+            s.output_norm
+                .ok_or_else(|| EngError::BadRequest("dense stage requires output_norm".into()))?,
             &core.normed,
             &core.normed_q8,
             s.shape.eps,

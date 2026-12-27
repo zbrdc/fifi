@@ -325,7 +325,7 @@ impl LoopStep<'_> {
         )
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn set_prefill_attention_partition(
         &mut self,
         sm_count: usize,

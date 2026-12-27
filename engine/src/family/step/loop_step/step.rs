@@ -74,7 +74,7 @@ use crate::family::step::moe;
 use crate::family::step::trunk_recipe::{Blocks, Model, Visit, layers};
 use crate::family::yarn_policy::YarnPolicy;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) mod dense_window;
 #[cfg(all(test, feature = "native-cuda"))]
 mod dsa_step_tests;
@@ -115,7 +115,7 @@ pub(crate) enum Carried {
 #[cfg(test)]
 type StageTrace = Vec<(String, Vec<f32>)>;
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) enum DenseStageEnd {
     Transfer,
     CacheOnly,
@@ -2346,7 +2346,7 @@ impl<'a> LoopStep<'a> {
     }
 
     /// Only the stage boundary needs a host copy. Cache-only chunks still run every visit.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn run_dense_stage(
         &mut self,
         input: &[u8],
@@ -2378,7 +2378,7 @@ impl<'a> LoopStep<'a> {
     }
 
     /// Unconstrained greedy audit after the dense head, independent of where embeddings live.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn dense_stage_pick(&self) -> Result<u32, EngError> {
         use crate::kernels::cuda::resident::argmax_rows::{ArgmaxRowsCall, argmax_rows_part_bytes};
         use crate::kernels::cuda::resident::step_params::{RESULT_PAIR_BYTES, ResultPair};
