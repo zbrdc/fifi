@@ -88,7 +88,6 @@ const BLOCK_TOKENS_DEFAULT: usize = 128;
 const BLOCK_TOKENS_MIN: usize = 16;
 const BLOCK_TOKENS_MAX: usize = 256;
 const SINK_BLOCKS_DEFAULT: usize = 2;
-const RECENT_BLOCKS_DEFAULT: usize = 17;
 const HOT_BLOCKS_DEFAULT: usize = 128;
 const RANK_DEFAULT: usize = 16;
 const ADAPTIVE_EVERY_DEFAULT: usize = 8;
@@ -108,6 +107,39 @@ const BOUNDED_MAX_PAGE_BLOCKS: usize = 64;
 const PREFILL_COLD_BLOCKS_DEFAULT: usize = 64;
 const PREFILL_SPARSE_SAMPLES: usize = 8;
 const NVME_ALIGN_BYTES: u64 = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DefaultBlockCounts {
+    hot_blocks: usize,
+    sink_blocks: usize,
+    recent_blocks: usize,
+    prefill_cold_blocks: usize,
+}
+
+fn scale_blocks_for_block_tokens(default_blocks_at_128: usize, block_tokens: usize) -> usize {
+    default_blocks_at_128
+        .saturating_mul(BLOCK_TOKENS_DEFAULT)
+        .div_ceil(block_tokens.max(1))
+        .max(1)
+}
+
+fn scale_recent_blocks_for_block_tokens(block_tokens: usize) -> usize {
+    RECENT_DEFAULT
+        .div_ceil(block_tokens.max(1))
+        .saturating_add(1)
+}
+
+fn resolve_default_block_counts(block_tokens: usize) -> DefaultBlockCounts {
+    DefaultBlockCounts {
+        hot_blocks: scale_blocks_for_block_tokens(HOT_BLOCKS_DEFAULT, block_tokens),
+        sink_blocks: scale_blocks_for_block_tokens(SINK_BLOCKS_DEFAULT, block_tokens),
+        recent_blocks: scale_recent_blocks_for_block_tokens(block_tokens),
+        prefill_cold_blocks: scale_blocks_for_block_tokens(
+            PREFILL_COLD_BLOCKS_DEFAULT,
+            block_tokens,
+        ),
+    }
+}
 
 fn bad_request(detail: impl Into<String>) -> EngError {
     EngError::BadRequest(format!("dormant_exec: {}", detail.into()))
@@ -243,17 +275,18 @@ impl DormantExecConfig {
             Ok(v) if v.eq_ignore_ascii_case("exact") => DormantMode::Exact,
             Ok(v) => return Err(bad_request(format!("invalid FIFI_KV_DORMANT_MODE={v:?}"))),
         };
+        let bt = parse_block_tokens_env()?;
+        let defaults = resolve_default_block_counts(bt);
         let high_watermark_blocks =
-            parse_usize_env("FIFI_KV_DORMANT_HOT_BLOCKS", HOT_BLOCKS_DEFAULT)?;
+            parse_usize_env("FIFI_KV_DORMANT_HOT_BLOCKS", defaults.hot_blocks)?;
         if high_watermark_blocks < 6 {
             return Err(bad_request(format!(
                 "FIFI_KV_DORMANT_HOT_BLOCKS ({high_watermark_blocks}) must be >= 6"
             )));
         }
-        let bt = parse_block_tokens_env()?;
         let max_prot = (high_watermark_blocks * 3 / 4).saturating_sub(2).max(2);
-        let sink_blocks = SINK_BLOCKS_DEFAULT.min(max_prot / 2).max(1);
-        let recent_blocks = RECENT_BLOCKS_DEFAULT.min(max_prot - sink_blocks).max(1);
+        let sink_blocks = defaults.sink_blocks.min(max_prot / 2).max(1);
+        let recent_blocks = defaults.recent_blocks.min(max_prot - sink_blocks).max(1);
         let low_watermark_blocks = (high_watermark_blocks * 3 / 4)
             .max(sink_blocks + recent_blocks + 1)
             .min(high_watermark_blocks);
@@ -278,7 +311,7 @@ impl DormantExecConfig {
             parse_usize_env("FIFI_KV_DORMANT_BLOCK_SKETCH_SUB_TOKENS", 0)?;
         let prefill_cold_blocks = parse_usize_env(
             "FIFI_KV_DORMANT_PREFILL_COLD_BLOCKS",
-            PREFILL_COLD_BLOCKS_DEFAULT,
+            defaults.prefill_cold_blocks,
         )?;
         let storage = HoneycombStorageConfig::from_env(bt)?;
 
@@ -1276,7 +1309,10 @@ impl StepDormantExecutor {
     /// Fixed (capacity-independent) device bytes allocated by [`SparseExec`] and slot scratch.
     pub(crate) fn fixed_bytes(n_kv_head: usize, head_dim: usize, cfg: &DormantExecConfig) -> u64 {
         let row = cfg.max_top_k + cfg.sink + cfg.recent;
-        let exp_row = row + SELECT_EVERY_DEFAULT + EXPAND_HOT_BLOCKS_DEFAULT * cfg.block_tokens;
+        let exp_row = row
+            + SELECT_EVERY_DEFAULT
+            + scale_blocks_for_block_tokens(EXPAND_HOT_BLOCKS_DEFAULT, cfg.block_tokens)
+                * cfg.block_tokens;
         let sparse_fixed =
             n_kv_head * cfg.rank * head_dim * 4 + n_kv_head * row * 4 + n_kv_head * 4 + 4;
         let scratch_est = 16 * (4 + n_kv_head * exp_row * 4 + n_kv_head * 4);
@@ -1346,9 +1382,11 @@ impl StepDormantExecutor {
         };
         let select_every =
             parse_usize_env("FIFI_KV_DORMANT_SELECT_EVERY", default_select_every)?.max(1);
-        let expand_hot_blocks =
-            parse_usize_env("FIFI_KV_DORMANT_EXPAND_BLOCKS", EXPAND_HOT_BLOCKS_DEFAULT)?
-                .min(config.low_watermark_blocks);
+        let expand_hot_blocks = parse_usize_env(
+            "FIFI_KV_DORMANT_EXPAND_BLOCKS",
+            scale_blocks_for_block_tokens(EXPAND_HOT_BLOCKS_DEFAULT, config.block_tokens),
+        )?
+        .min(config.low_watermark_blocks);
 
         let sparse = if config.mode == DormantMode::Sparse {
             let geom = SparseGeometry {
@@ -8839,8 +8877,10 @@ fn bounded_page_cells_for(
     hot_pool_blocks: usize,
     bt: usize,
 ) -> Result<usize, EngError> {
+    let max_page_blocks = scale_blocks_for_block_tokens(BOUNDED_MAX_PAGE_BLOCKS, bt);
+    let default_page_blocks = scale_blocks_for_block_tokens(BOUNDED_DEFAULT_PAGE_BLOCKS, bt);
     let max_logical = PAGED_SPLITS
-        .checked_mul(BOUNDED_MAX_PAGE_BLOCKS)
+        .checked_mul(max_page_blocks)
         .and_then(|v| v.checked_mul(bt))
         .ok_or_else(|| EngError::MemoryPlan("bounded dormant paged capacity overflow".into()))?;
     if logical_rows > max_logical {
@@ -8849,10 +8889,8 @@ fn bounded_page_cells_for(
         )));
     }
     let min_page_blocks = logical_rows.div_ceil(PAGED_SPLITS * bt).max(1);
-    let default_blocks = BOUNDED_DEFAULT_PAGE_BLOCKS.min(hot_pool_blocks.max(1));
-    let page_blocks = min_page_blocks
-        .max(default_blocks)
-        .min(BOUNDED_MAX_PAGE_BLOCKS);
+    let default_blocks = default_page_blocks.min(hot_pool_blocks.max(1));
+    let page_blocks = min_page_blocks.max(default_blocks).min(max_page_blocks);
     Ok(page_blocks * bt)
 }
 
@@ -10140,7 +10178,7 @@ pub(crate) fn plan_step_rows_for_free_with_tiers(
                     };
                 if bounded_eligible && hot_pool_blocks < trained.div_ceil(bt) {
                     let max_paged = PAGED_SPLITS
-                        .saturating_mul(BOUNDED_MAX_PAGE_BLOCKS)
+                        .saturating_mul(scale_blocks_for_block_tokens(BOUNDED_MAX_PAGE_BLOCKS, bt))
                         .saturating_mul(bt);
                     let kept_hot = cfg.low_watermark_blocks.min(hot_pool_blocks);
                     let candidate_upper = trained.min(max_paged);
@@ -16007,5 +16045,40 @@ mod tests {
         ));
         assert!(base(64, 32).validate().is_ok());
         assert!(base(64, 0).validate().is_ok());
+    }
+
+    #[test]
+    fn default_block_counts_preserve_token_budgets_across_block_tokens() {
+        let base_128 = resolve_default_block_counts(128);
+        assert_eq!(base_128.hot_blocks, HOT_BLOCKS_DEFAULT);
+        assert_eq!(base_128.sink_blocks, SINK_BLOCKS_DEFAULT);
+        assert_eq!(base_128.recent_blocks, 17);
+        assert_eq!(base_128.prefill_cold_blocks, PREFILL_COLD_BLOCKS_DEFAULT);
+
+        for bt in [16usize, 32, 64, 128, 256] {
+            let d = resolve_default_block_counts(bt);
+            assert_eq!(d.hot_blocks * bt, 16_384, "bt={bt} hot tokens");
+            assert_eq!(d.sink_blocks * bt, 256, "bt={bt} sink tokens");
+            assert_eq!((d.recent_blocks - 1) * bt, 2_048, "bt={bt} recent tokens");
+            assert_eq!(d.prefill_cold_blocks * bt, 8_192, "bt={bt} prefill cold");
+            assert_eq!(
+                scale_blocks_for_block_tokens(EXPAND_HOT_BLOCKS_DEFAULT, bt) * bt,
+                8_192,
+                "bt={bt} expand tokens"
+            );
+            assert_eq!(
+                scale_blocks_for_block_tokens(BOUNDED_MAX_PAGE_BLOCKS, bt) * bt,
+                8_192,
+                "bt={bt} max page tokens"
+            );
+            let low = (d.hot_blocks * 3 / 4)
+                .max(d.sink_blocks + d.recent_blocks + 1)
+                .min(d.hot_blocks);
+            assert!(d.sink_blocks + d.recent_blocks < low);
+            assert!(low <= d.hot_blocks);
+            let page_cells = bounded_page_cells_for(4_096, d.hot_blocks, bt).unwrap();
+            assert!(page_cells.is_multiple_of(bt));
+            assert!(page_cells >= 4_096 / PAGED_SPLITS);
+        }
     }
 }
