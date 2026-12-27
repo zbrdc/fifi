@@ -38,13 +38,6 @@ const FLAG_SIGMOID_GATE: u32 = 1 << 1;
 
 /// Output gate activation applied after per-head RMS normalization.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "wired by Metal::gdn_delta_heads AddEpsSigmoid in #166/#259"
-    )
-)]
 pub(crate) enum GdnDeltaGate {
     #[default]
     Silu,
@@ -140,7 +133,7 @@ impl MetalContext {
         not(test),
         allow(
             dead_code,
-            reason = "wired by Metal::gdn_delta_heads AddEpsSigmoid in #166/#259"
+            reason = "called by MetalContext::gdn_delta and unit tests; Metal::gdn_delta_heads uses Frame::gdn_delta_with_gate"
         )
     )]
     pub(crate) fn gdn_delta_with_gate(
@@ -159,13 +152,6 @@ impl Frame {
         self.gdn_delta_with_gate(call, GdnDeltaGate::Silu)
     }
 
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "wired by Metal::gdn_delta_heads AddEpsSigmoid in #166/#259"
-        )
-    )]
     pub(crate) fn gdn_delta_with_gate(
         &mut self,
         call: GdnDeltaCall<'_>,

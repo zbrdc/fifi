@@ -159,8 +159,8 @@ use crate::kernels::metal::{
     ExpertMatvecCall as MetalExpertMatvecCall, GDN_EPS as METAL_GDN_EPS,
     GDN_HEAD_DIM as METAL_GDN_HEAD_DIM, GEMM_MAX_M, GdnConvCall as MetalGdnConvCall,
     GdnConvShape as MetalGdnConvShape, GdnDeltaCall as MetalGdnDeltaCall,
-    GdnDeltaShape as MetalGdnDeltaShape, GdnDeltaWeights as MetalGdnDeltaWeights,
-    GgufExpertMatvecCall as MetalGgufExpertMatvecCall,
+    GdnDeltaGate as MetalGdnDeltaGate, GdnDeltaShape as MetalGdnDeltaShape,
+    GdnDeltaWeights as MetalGdnDeltaWeights, GgufExpertMatvecCall as MetalGgufExpertMatvecCall,
     GgufExpertSwigluCall as MetalGgufExpertSwigluCall,
     GgufGroupedExpertCall as MetalGgufGroupedExpertCall, GgufMatvecCall as MetalGgufMatvecCall,
     GgufMoeGroupCall as MetalGgufMoeGroupCall, MetalContext, MetalFrame, MetalWeight,
@@ -5817,37 +5817,38 @@ impl Device for Metal {
         state: MetalRange<'_>,
         out: MetalRange<'_>,
     ) -> Result<(), EngError> {
-        if shape.form != delta::GdnHeadsForm::GgmlSilu {
-            return Err(EngError::BadRequest(format!(
-                "{}: Metal gdn_delta does not yet implement {:?}",
-                io.family, shape.form
-            )));
-        }
+        let gate = match shape.form {
+            delta::GdnHeadsForm::GgmlSilu => MetalGdnDeltaGate::Silu,
+            delta::GdnHeadsForm::AddEpsSigmoid => MetalGdnDeltaGate::Sigmoid,
+        };
         if shape.value_dim != METAL_GDN_HEAD_DIM {
             return Err(EngError::BadRequest(format!(
                 "{}: Metal gdn_delta requires value_dim == {METAL_GDN_HEAD_DIM}, got {}",
                 io.family, shape.value_dim
             )));
         }
-        io.stream.borrow_mut().gdn_delta(MetalGdnDeltaCall {
-            shape: MetalGdnDeltaShape {
-                m: shape.m,
-                n_k_heads: shape.key_heads,
-                n_v_heads: shape.value_heads,
-                conv_ld: shape.conv_ld,
-                ld: shape.ld,
-                z_off: shape.z_off,
-                beta_off: shape.beta_off,
-                alpha_off: shape.alpha_off,
-                grouped_key_heads: false,
+        io.stream.borrow_mut().gdn_delta_with_gate(
+            MetalGdnDeltaCall {
+                shape: MetalGdnDeltaShape {
+                    m: shape.m,
+                    n_k_heads: shape.key_heads,
+                    n_v_heads: shape.value_heads,
+                    conv_ld: shape.conv_ld,
+                    ld: shape.ld,
+                    z_off: shape.z_off,
+                    beta_off: shape.beta_off,
+                    alpha_off: shape.alpha_off,
+                    grouped_key_heads: false,
+                },
+                eps: METAL_GDN_EPS,
+                conv,
+                proj,
+                weights: MetalGdnDeltaWeights { a, dt_bias, norm_w },
+                state,
+                out,
             },
-            eps: METAL_GDN_EPS,
-            conv,
-            proj,
-            weights: MetalGdnDeltaWeights { a, dt_bias, norm_w },
-            state,
-            out,
-        })
+            gate,
+        )
     }
 
     fn rotary_attend(
@@ -7033,6 +7034,206 @@ mod exact_batch_contract_tests {
         assert_eq!(MATVEC_ROWS, EXACT_BATCH_ROWS);
         const {
             assert!(FEW_ROWS <= EXACT_BATCH_ROWS);
+        }
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "native-metal",
+    target_os = "macos",
+    target_arch = "aarch64"
+))]
+mod metal_gdn_tests {
+    use super::*;
+
+    fn upload_f32s(ctx: &MetalContext, values: &[f32]) -> MetalBuffer {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        ctx.upload(&bytes).expect("upload f32s")
+    }
+
+    fn read_f32s(buf: &MetalBuffer, count: usize) -> Vec<f32> {
+        let raw = buf.read(0, count * 4).expect("read f32s");
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect()
+    }
+
+    #[test]
+    fn metal_gdn_delta_heads_dispatches_add_eps_sigmoid() {
+        let ctx = MetalContext::new().expect("Metal context");
+        let weights = MetalWeights::default();
+        let q8 = ctx.allocate(64).expect("q8 scratch");
+        let fixup = ctx.allocate(64).expect("fixup scratch");
+        let m = 2usize;
+        let key_heads = 2usize;
+        let value_heads = 4usize;
+        let d = METAL_GDN_HEAD_DIM;
+        let conv_ld = (2 * key_heads + value_heads) * d;
+        let z_off = 0usize;
+        let beta_off = value_heads * d;
+        let alpha_off = beta_off + value_heads;
+        let ld = alpha_off + value_heads;
+
+        let conv: Vec<f32> = (0..m * conv_ld)
+            .map(|i| (((i * 23 + 11) % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let proj: Vec<f32> = (0..m * ld)
+            .map(|i| (((i * 19 + 5) % 25) as f32 - 12.0) * 0.07)
+            .collect();
+        let a: Vec<f32> = (0..value_heads).map(|h| -0.25 - h as f32 * 0.15).collect();
+        let dt_bias: Vec<f32> = (0..value_heads).map(|h| -0.3 + h as f32 * 0.2).collect();
+        let norm_w: Vec<f32> = (0..d).map(|j| 0.85 + (j % 11) as f32 * 0.03).collect();
+        let init_state: Vec<f32> = (0..value_heads * d * d)
+            .map(|i| (((i * 13 + 7) % 19) as f32 - 9.0) * 0.01)
+            .collect();
+
+        let conv_buf = upload_f32s(&ctx, &conv);
+        let proj_buf = upload_f32s(&ctx, &proj);
+        let a_buf = upload_f32s(&ctx, &a);
+        let dt_buf = upload_f32s(&ctx, &dt_bias);
+        let nw_buf = upload_f32s(&ctx, &norm_w);
+        let out_len = m * value_heads * d;
+        let state_len = value_heads * d * d;
+
+        let run_form = |form: delta::GdnHeadsForm, value_dim: usize| {
+            let state_buf = upload_f32s(&ctx, &init_state);
+            let out_buf = ctx.allocate(out_len * 4).expect("out buf");
+            let frame = MetalFrame::new(ctx.frame());
+            let io = StepIo {
+                family: "metal-gdn-test",
+                ctx: &ctx,
+                stream: &frame,
+                weights: &weights,
+                derived: None,
+                product_q8: &q8,
+                fixup: &fixup,
+                exact: false,
+            };
+            let shape = delta::HeadsShape {
+                m,
+                p0: 0,
+                context: m,
+                key_heads,
+                value_heads,
+                value_dim,
+                conv_ld,
+                ld,
+                z_off,
+                beta_off,
+                alpha_off,
+                form,
+            };
+            Metal::gdn_delta_heads(
+                &io,
+                shape,
+                conv_buf.range(0, conv_buf.bytes()).expect("conv"),
+                proj_buf.range(0, proj_buf.bytes()).expect("proj"),
+                a_buf.range(0, a_buf.bytes()).expect("a"),
+                dt_buf.range(0, dt_buf.bytes()).expect("dt_bias"),
+                nw_buf.range(0, nw_buf.bytes()).expect("norm_w"),
+                state_buf.range(0, state_buf.bytes()).expect("state"),
+                out_buf.range(0, out_buf.bytes()).expect("out"),
+            )?;
+            frame.drain()?;
+            Ok::<_, EngError>((
+                read_f32s(&out_buf, out_len),
+                read_f32s(&state_buf, state_len),
+            ))
+        };
+
+        assert!(matches!(
+            run_form(delta::GdnHeadsForm::AddEpsSigmoid, 64),
+            Err(EngError::BadRequest(_))
+        ));
+
+        let (got_sig, got_state) =
+            run_form(delta::GdnHeadsForm::AddEpsSigmoid, d).expect("AddEpsSigmoid launch");
+        let (got_silu, _) = run_form(delta::GdnHeadsForm::GgmlSilu, d).expect("GgmlSilu launch");
+
+        let max_vs_silu = got_sig
+            .iter()
+            .zip(&got_silu)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_vs_silu > 1e-2,
+            "AddEpsSigmoid unexpectedly matched GgmlSilu (max_diff={max_vs_silu})"
+        );
+
+        let mut ref_state: Vec<f64> = init_state.iter().map(|&v| v as f64).collect();
+        let mut ref_out = vec![0.0f32; out_len];
+        let inv_sqrt_d = (d as f64).sqrt().recip();
+        let eps = METAL_GDN_EPS as f64;
+        for t in 0..m {
+            for h in 0..value_heads {
+                // Tiled key-head order matches GdnForm::FLASH_NEXT_GGUF.
+                let kh = h % key_heads;
+                let c_row = t * conv_ld;
+                let p_row = t * ld;
+                let q_raw = &conv[c_row + kh * d..c_row + (kh + 1) * d];
+                let k_raw = &conv[c_row + (key_heads + kh) * d..c_row + (key_heads + kh + 1) * d];
+                let v_row =
+                    &conv[c_row + (2 * key_heads + h) * d..c_row + (2 * key_heads + h + 1) * d];
+                let q_ss: f64 = q_raw.iter().map(|&x| (x as f64) * (x as f64)).sum();
+                let k_ss: f64 = k_raw.iter().map(|&x| (x as f64) * (x as f64)).sum();
+                let q_n: Vec<f64> = q_raw
+                    .iter()
+                    .map(|&x| (x as f64) / (q_ss + eps).sqrt() * inv_sqrt_d)
+                    .collect();
+                let k_n: Vec<f64> = k_raw
+                    .iter()
+                    .map(|&x| (x as f64) / (k_ss + eps).sqrt())
+                    .collect();
+                let beta = 1.0 / (1.0 + (-(proj[p_row + beta_off + h] as f64)).exp());
+                let x_sp = proj[p_row + alpha_off + h] as f64 + dt_bias[h] as f64;
+                let sp = if x_sp > 20.0 {
+                    x_sp
+                } else {
+                    (1.0 + x_sp.exp()).ln()
+                };
+                let decay = (sp * a[h] as f64).exp();
+                let s_base = h * d * d;
+                let mut o = vec![0.0f64; d];
+                for j in 0..d {
+                    let mut pred = 0.0f64;
+                    for i in 0..d {
+                        pred += ref_state[s_base + i * d + j] * decay * k_n[i];
+                    }
+                    let delta = (v_row[j] as f64 - pred) * beta;
+                    let mut oj = 0.0f64;
+                    for i in 0..d {
+                        let idx = s_base + i * d + j;
+                        let s_new = ref_state[idx] * decay + k_n[i] * delta;
+                        ref_state[idx] = s_new;
+                        oj += s_new * q_n[i];
+                    }
+                    o[j] = oj;
+                }
+                let o_ss: f64 = o.iter().map(|&v| v * v).sum();
+                let inv_rms = 1.0 / (o_ss / d as f64 + eps).sqrt();
+                for j in 0..d {
+                    let z = proj[p_row + z_off + h * d + j] as f64;
+                    let sig = 1.0 / (1.0 + (-z).exp());
+                    ref_out[(t * value_heads + h) * d + j] =
+                        (o[j] * inv_rms * norm_w[j] as f64 * sig) as f32;
+                }
+            }
+        }
+        for (idx, (&got, &want)) in got_sig.iter().zip(&ref_out).enumerate() {
+            assert!(
+                (got - want).abs() <= 1e-4 * want.abs().max(1.0),
+                "out idx={idx}: got={got} want={want}"
+            );
+        }
+        for (idx, (&got, &want)) in got_state.iter().zip(&ref_state).enumerate() {
+            let want_f32 = want as f32;
+            assert!(
+                (got - want_f32).abs() <= 1e-4 * want_f32.abs().max(1.0),
+                "state idx={idx}: got={got} want={want_f32}"
+            );
         }
     }
 }
