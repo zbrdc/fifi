@@ -284,28 +284,8 @@ impl ResidentSnapshot {
         if !delta_refs.is_empty() {
             kernels.evaluate(&delta_refs)?;
         }
-        for layer in &self.layers {
-            if let LayerState::Delta { ring, .. } = layer {
-                let read = tensor_bytes(kernels, ring)?;
-                if read.dtype() != Dtype::F32 {
-                    return Err(EngError::BadRequest(
-                        "a DeltaNet conv ring array is not F32".into(),
-                    ));
-                }
-                rings.extend_from_slice(host(&read)?);
-            }
-        }
-        for layer in &self.layers {
-            if let LayerState::Delta { rec, .. } = layer {
-                let read = tensor_bytes(kernels, rec)?;
-                if read.dtype() != Dtype::F32 {
-                    return Err(EngError::BadRequest(
-                        "a DeltaNet state record array is not F32".into(),
-                    ));
-                }
-                records.extend_from_slice(host(&read)?);
-            }
-        }
+        self.append_delta_f32(kernels, &mut rings, true)?;
+        self.append_delta_f32(kernels, &mut records, false)?;
 
         let mut segments: Vec<(usize, Vec<u8>)> = Vec::new();
         if !rings.is_empty() {
@@ -318,47 +298,9 @@ impl ResidentSnapshot {
         // Build GPU slices for only rows `skip_prefix_rows..fed` across all attention layers,
         // evaluate in one Metal batch, then read back only those dirty slices.
         let dirty_rows = fed - skip_prefix_rows;
-        let mut cursor = rings_len + records_len;
-        let mut dirty_slices: Vec<(usize, usize, usize, ExecutionTensor)> = Vec::new();
         if dirty_rows > 0 {
-            let start_row = u32::try_from(skip_prefix_rows)
-                .map_err(|_| EngError::BadRequest("skip_prefix_rows overflows u32".into()))?;
-            let stop_row =
-                u32::try_from(fed).map_err(|_| EngError::BadRequest("fed overflows u32".into()))?;
-            for layer in &self.layers {
-                if let LayerState::Attn(cache) = layer {
-                    if cache.len != fed {
-                        return Err(EngError::BadRequest(
-                            "attention cache length differs from snapshot position".into(),
-                        ));
-                    }
-                    for tensor in cache.tensors() {
-                        let &[_, heads, cap, width] = tensor.shape() else {
-                            return Err(EngError::BadRequest(
-                                "an attention cache tensor is not [1, heads, cap, width]".into(),
-                            ));
-                        };
-                        if (cap as usize) < fed {
-                            return Err(EngError::BadRequest(
-                                "attention cache capacity is shorter than snapshot position".into(),
-                            ));
-                        }
-                        let row_bytes = width as usize * tensor.dtype().byte_width() as usize;
-                        let sliced = kernels.slice(
-                            tensor,
-                            &[0, 0, start_row, 0],
-                            &[1, heads, stop_row, width],
-                        )?;
-                        dirty_slices.push((cursor, heads as usize, row_bytes, sliced));
-                        cursor += heads as usize * fed * row_bytes;
-                    }
-                }
-            }
-            let slice_refs: Vec<&ExecutionTensor> =
-                dirty_slices.iter().map(|(_, _, _, t)| t).collect();
-            if !slice_refs.is_empty() {
-                kernels.evaluate(&slice_refs)?;
-            }
+            let dirty_slices =
+                self.slice_attn_rows(kernels, skip_prefix_rows, fed, rings_len + records_len)?;
             for (tensor_base, heads, row_bytes, sliced) in dirty_slices {
                 let read = tensor_bytes(kernels, &sliced)?;
                 let raw = host(&read)?;
@@ -441,76 +383,95 @@ impl ResidentSnapshot {
                 "{total} B of canonical Q36 snapshot do not fit in host memory"
             ))
         })?;
-        // 1. All DeltaNet conv rings in layer order.
-        for layer in &self.layers {
-            if let LayerState::Delta { ring, .. } = layer {
-                let read = tensor_bytes(kernels, ring)?;
-                if read.dtype() != Dtype::F32 {
-                    return Err(EngError::BadRequest(
-                        "a DeltaNet conv ring array is not F32".into(),
-                    ));
-                }
-                data.extend_from_slice(host(&read)?);
-            }
-        }
-        // 2. All DeltaNet recurrent state records in layer order.
-        for layer in &self.layers {
-            if let LayerState::Delta { rec, .. } = layer {
-                let read = tensor_bytes(kernels, rec)?;
-                if read.dtype() != Dtype::F32 {
-                    return Err(EngError::BadRequest(
-                        "a DeltaNet state record array is not F32".into(),
-                    ));
-                }
-                data.extend_from_slice(host(&read)?);
-            }
-        }
+        // 1. All DeltaNet conv rings, then 2. all DeltaNet recurrent state records in layer order.
+        self.append_delta_f32(kernels, &mut data, true)?;
+        self.append_delta_f32(kernels, &mut data, false)?;
         // 3. Each attention visit's K then V planes sliced to `0..fed` on device (no slack readback)
         //    and evaluated in one batch before reading back to host memory.
         if fed > 0 {
-            let stop_row = u32::try_from(fed)
-                .map_err(|_| EngError::BadRequest("snapshot position overflows u32".into()))?;
-            let mut sliced_tensors: Vec<ExecutionTensor> = Vec::new();
-            for layer in &self.layers {
-                if let LayerState::Attn(cache) = layer {
-                    if cache.len != fed {
-                        return Err(EngError::BadRequest(
-                            "attention cache length differs from snapshot position".into(),
-                        ));
-                    }
-                    for tensor in cache.tensors() {
-                        let &[_, heads, cap, width] = tensor.shape() else {
-                            return Err(EngError::BadRequest(
-                                "an attention cache tensor is not [1, heads, cap, width]".into(),
-                            ));
-                        };
-                        if (cap as usize) < fed {
-                            return Err(EngError::BadRequest(
-                                "attention cache capacity is shorter than snapshot position".into(),
-                            ));
-                        }
-                        if cap as usize == fed {
-                            sliced_tensors.push(tensor.share());
-                        } else {
-                            sliced_tensors.push(kernels.slice(
-                                tensor,
-                                &[0, 0, 0, 0],
-                                &[1, heads, stop_row, width],
-                            )?);
-                        }
-                    }
-                }
-            }
-            let slice_refs: Vec<&ExecutionTensor> = sliced_tensors.iter().collect();
-            if !slice_refs.is_empty() {
-                kernels.evaluate(&slice_refs)?;
-            }
-            for tensor in &sliced_tensors {
+            for (_, _, _, tensor) in &self.slice_attn_rows(kernels, 0, fed, 0)? {
                 let read = tensor_bytes(kernels, tensor)?;
                 data.extend_from_slice(host(&read)?);
             }
         }
         StateSnapshot::from_parts(shape, fed, data)
+    }
+
+    fn append_delta_f32(
+        &self,
+        kernels: &mut MlxKernels,
+        out: &mut Vec<u8>,
+        pick_ring: bool,
+    ) -> Result<(), EngError> {
+        let label = if pick_ring {
+            "a DeltaNet conv ring array is not F32"
+        } else {
+            "a DeltaNet state record array is not F32"
+        };
+        for layer in &self.layers {
+            if let LayerState::Delta { ring, rec } = layer {
+                let tensor = if pick_ring { ring } else { rec };
+                let read = tensor_bytes(kernels, tensor)?;
+                if read.dtype() != Dtype::F32 {
+                    return Err(EngError::BadRequest(label.into()));
+                }
+                out.extend_from_slice(host(&read)?);
+            }
+        }
+        Ok(())
+    }
+
+    fn slice_attn_rows(
+        &self,
+        kernels: &mut MlxKernels,
+        start_row: usize,
+        fed: usize,
+        mut cursor: usize,
+    ) -> Result<Vec<(usize, usize, usize, ExecutionTensor)>, EngError> {
+        let start_u32 = u32::try_from(start_row)
+            .map_err(|_| EngError::BadRequest("skip_prefix_rows overflows u32".into()))?;
+        let stop_u32 = u32::try_from(fed)
+            .map_err(|_| EngError::BadRequest("snapshot position overflows u32".into()))?;
+        let mut sliced_tensors = Vec::new();
+        for layer in &self.layers {
+            if let LayerState::Attn(cache) = layer {
+                if cache.len != fed {
+                    return Err(EngError::BadRequest(
+                        "attention cache length differs from snapshot position".into(),
+                    ));
+                }
+                for tensor in cache.tensors() {
+                    let &[_, heads, cap, width] = tensor.shape() else {
+                        return Err(EngError::BadRequest(
+                            "an attention cache tensor is not [1, heads, cap, width]".into(),
+                        ));
+                    };
+                    if (cap as usize) < fed {
+                        return Err(EngError::BadRequest(
+                            "attention cache capacity is shorter than snapshot position".into(),
+                        ));
+                    }
+                    let row_bytes = width as usize * tensor.dtype().byte_width() as usize;
+                    let sliced = if start_row == 0 && cap as usize == fed {
+                        tensor.share()
+                    } else {
+                        kernels.slice(
+                            tensor,
+                            &[0, 0, start_u32, 0],
+                            &[1, heads, stop_u32, width],
+                        )?
+                    };
+                    sliced_tensors.push((cursor, heads as usize, row_bytes, sliced));
+                    cursor += heads as usize * fed * row_bytes;
+                }
+            }
+        }
+        let slice_refs: Vec<&ExecutionTensor> =
+            sliced_tensors.iter().map(|(_, _, _, t)| t).collect();
+        if !slice_refs.is_empty() {
+            kernels.evaluate(&slice_refs)?;
+        }
+        Ok(sliced_tensors)
     }
 
     /// Appends the snapshot's layers to `out`, one object per layer in model order. Reads every
