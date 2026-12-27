@@ -433,7 +433,7 @@ impl PrefillVisitCtx<'_, '_> {
         &self,
         frame: &mut Frame,
         bank_stream: &DeviceBuffer,
-        (bank_blocks, bank_first_block): (usize, usize),
+        (first_block, blocks): (usize, usize),
         (cq_key, ctrl_prefix, gamma_key): (&str, &str, &str),
         (raw_src, out): (&DeviceBuffer, &DeviceBuffer),
     ) -> Result<(), EngError> {
@@ -443,7 +443,7 @@ impl PrefillVisitCtx<'_, '_> {
         self.encode_depth_mix(
             frame,
             bank_stream,
-            (bank_first_block, bank_blocks),
+            (first_block, blocks),
             (cq, None),
             &rp.ctrl_msg,
         )?;
@@ -1067,7 +1067,7 @@ impl PrefillVisitCtx<'_, '_> {
         for pass in 0..self.cfg.num_passes {
             let start = self.cfg.core_start + pass * width;
             if pass > 0 {
-                bank_info = Some((n_sealed, prelude_blocks + 1));
+                bank_info = Some((prelude_blocks + 1, n_sealed));
                 cur_is_a = !cur_is_a;
                 n_sealed = prelude_blocks;
                 let t_enc = self.prof.then(Instant::now);
