@@ -1,11 +1,13 @@
 // Shared resident block operations on Metal mirroring CUDA's `resident/block_ops.cu`:
 //   - `hc_static_read_rows`: static hyper-connection stream collapse with optional RMSNorm.
 //   - `clamped_relu2`: tanh-clamped squared ReLU with NaN propagation (`clamp <= 0` unclamped).
+//   - `layer_norm_rows`: arbitrary-dim affine LayerNorm at 4-byte alignment.
 //   - `sigmoid_bias_route_rows`: radix-key sigmoid-bias top-k routing matching MistralLarge5.
+//   - `vec_add`: elementwise vector sum `out[i] = a[i] + b[i]`.
 //   - `rms_plain_rows`: arbitrary-dim weighted RMSNorm at 4-byte alignment.
 //
-// MSL lacks `fp64`, so `hc_static_read_rows` (with norm) and `rms_plain_rows` accumulate
-// sum-of-squares in `f32` (consistent with `rms_norm.metal`).
+// MSL lacks `fp64`, so `hc_static_read_rows` (with norm), `rms_plain_rows`, and `layer_norm_rows`
+// accumulate reductions in `f32` (two-pass mean/variance for LayerNorm; consistent with `rms_norm.metal`).
 // Parameter struct layouts mirror the `#[repr(C)]` definitions in `resident/block_ops.rs`.
 
 #include <metal_stdlib>
@@ -36,6 +38,16 @@ struct RmsPlainParams {
   uint dim;
   uint rows;
   float eps;
+};
+
+struct LayerNormParams {
+  uint dim;
+  uint rows;
+  float eps;
+};
+
+struct VecAddParams {
+  uint count;
 };
 
 constant constexpr uint kWideThreads = 256u;
@@ -243,4 +255,58 @@ kernel void rms_plain_rows(device const float *x [[buffer(0)]],
   for (uint d = tid; d < p.dim; d += kWideThreads) {
     row_out[d] = (row_x[d] * inv) * w[d];
   }
+}
+
+kernel void layer_norm_rows(device const float *x [[buffer(0)]],
+                            device const float *w [[buffer(1)]],
+                            device const float *b [[buffer(2)]],
+                            device float *out [[buffer(3)]],
+                            constant LayerNormParams &p [[buffer(4)]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint2 gid [[threadgroup_position_in_grid]]) {
+  const uint row = gid.y;
+  if (row >= p.rows) return;
+  device const float *row_x = x + size_t(row) * size_t(p.dim);
+  device float *row_out = out + size_t(row) * size_t(p.dim);
+
+  threadgroup float partial[kWideWarps];
+  float sum = 0.0f;
+  for (uint d = tid; d < p.dim; d += kWideThreads) {
+    sum += row_x[d];
+  }
+  const float warp_sum = lane_sum(sum);
+  if ((tid & 31u) == 0u) {
+    partial[tid >> 5u] = warp_sum;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float total = ((partial[0] + partial[1]) + (partial[2] + partial[3])) +
+                      ((partial[4] + partial[5]) + (partial[6] + partial[7]));
+  const float mean = precise::divide(total, float(p.dim));
+  // Wait until every thread reads `partial` for `mean` before reusing it for variance.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float var = 0.0f;
+  for (uint d = tid; d < p.dim; d += kWideThreads) {
+    const float delta = row_x[d] - mean;
+    var += delta * delta;
+  }
+  const float warp_var = lane_sum(var);
+  if ((tid & 31u) == 0u) {
+    partial[tid >> 5u] = warp_var;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float total_var = ((partial[0] + partial[1]) + (partial[2] + partial[3])) +
+                          ((partial[4] + partial[5]) + (partial[6] + partial[7]));
+  const float inv = precise::rsqrt(precise::divide(total_var, float(p.dim)) + p.eps);
+  for (uint d = tid; d < p.dim; d += kWideThreads) {
+    row_out[d] = ((row_x[d] - mean) * inv) * w[d] + b[d];
+  }
+}
+
+kernel void vec_add(device const float *a [[buffer(0)]],
+                    device const float *b [[buffer(1)]],
+                    device float *out [[buffer(2)]],
+                    constant VecAddParams &p [[buffer(3)]],
+                    uint i [[thread_position_in_grid]]) {
+  if (i >= p.count) return;
+  out[i] = a[i] + b[i];
 }

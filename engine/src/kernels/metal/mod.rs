@@ -50,7 +50,8 @@ pub(crate) use resident::attn_prep::{
     AttnPrepShape, RopeParams, SlotMode,
 };
 pub(crate) use resident::block_ops::{
-    ClampedRelu2Call, HcStaticReadCall, RmsPlainCall, SigmoidBiasRouteCall,
+    ClampedRelu2Call, HcStaticReadCall, LayerNormCall, RmsPlainCall, SigmoidBiasRouteCall,
+    VecAddCall,
 };
 pub(crate) use resident::dense_gemm::{GEMM_MAX_M, dense_gemm_mma_enabled};
 pub(crate) use resident::dense_gemv::{
@@ -73,6 +74,7 @@ pub(crate) use resident::gdn_conv::{GdnConvCall, GdnConvShape};
 pub(crate) use resident::gdn_delta::{
     GDN_EPS, GDN_HEAD_DIM, GdnDeltaCall, GdnDeltaShape, GdnDeltaWeights,
 };
+pub(crate) use resident::gdp_dsa::{DsaAppendScoreCall, DsaGqaCall, GdpStepCall};
 pub(crate) use resident::gguf_matvec::{
     GgufExpertMatvecCall, GgufExpertSwigluCall, GgufGroupedExpertCall, GgufMatvecCall,
     GgufMoeGroupCall, MetalQuantType, moe_bounds_u32_len,

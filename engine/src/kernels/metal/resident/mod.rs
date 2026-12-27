@@ -21,6 +21,7 @@ pub(crate) mod derived_k2v1_attn;
 pub(crate) mod fp_quant_matvec;
 pub(crate) mod gdn_conv;
 pub(crate) mod gdn_delta;
+pub(crate) mod gdp_dsa;
 pub(crate) mod gguf_matvec;
 pub(crate) mod matvec_expert;
 pub(crate) mod moe_combine;

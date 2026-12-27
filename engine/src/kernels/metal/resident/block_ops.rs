@@ -1,9 +1,9 @@
 //! Shared resident block operations on Metal.
 //!
-//! This module mirrors four CUDA `resident/block_ops.rs` dispatches:
-//! static hyper-connection read, clamped squared ReLU, sigmoid-bias top-k routing,
-//! and arbitrary-width RMSNorm.
-//! `f32` sum-of-squares reductions are used for RMSNorm because Metal lacks `fp64`.
+//! This module mirrors six CUDA `resident/block_ops.rs` dispatches:
+//! static hyper-connection read, clamped squared ReLU, LayerNorm,
+//! sigmoid-bias top-k routing, vector addition, and arbitrary-width RMSNorm.
+//! RMSNorm and LayerNorm accumulate reductions in `f32` because Metal lacks `fp64`.
 //! Every validation check returns `BadRequest` before any native call.
 
 #[cfg(test)]
@@ -22,6 +22,8 @@ const KERNEL_HC_STATIC_READ: &str = "hc_static_read_rows";
 const KERNEL_CLAMPED_RELU2: &str = "clamped_relu2";
 const KERNEL_SIGMOID_BIAS_ROUTE: &str = "sigmoid_bias_route_rows";
 const KERNEL_RMS_PLAIN: &str = "rms_plain_rows";
+const KERNEL_LAYER_NORM: &str = "layer_norm_rows";
+const KERNEL_VEC_ADD: &str = "vec_add";
 
 const WIDE_THREADS: usize = 256;
 const ROUTE_THREADS: usize = 128;
@@ -80,6 +82,27 @@ pub(crate) struct RmsPlainCall<'b> {
     pub(crate) out: DeviceRange<'b>,
 }
 
+/// Arguments for batched arbitrary-width affine LayerNorm.
+#[derive(Clone, Copy)]
+pub(crate) struct LayerNormCall<'b> {
+    pub(crate) rows: usize,
+    pub(crate) dim: usize,
+    pub(crate) eps: f32,
+    pub(crate) x: DeviceRange<'b>,
+    pub(crate) w: DeviceRange<'b>,
+    pub(crate) b: DeviceRange<'b>,
+    pub(crate) out: DeviceRange<'b>,
+}
+
+/// Arguments for elementwise vector addition `out[i] = a[i] + b[i]`.
+#[derive(Clone, Copy)]
+pub(crate) struct VecAddCall<'b> {
+    pub(crate) count: usize,
+    pub(crate) a: DeviceRange<'b>,
+    pub(crate) b: DeviceRange<'b>,
+    pub(crate) out: DeviceRange<'b>,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct HcStaticReadParams {
@@ -122,6 +145,24 @@ struct RmsPlainParams {
 }
 
 const _: () = assert!(std::mem::size_of::<RmsPlainParams>() == 12);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LayerNormParams {
+    dim: u32,
+    rows: u32,
+    eps: f32,
+}
+
+const _: () = assert!(std::mem::size_of::<LayerNormParams>() == 12);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VecAddParams {
+    count: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<VecAddParams>() == 4);
 
 fn overflow() -> EngError {
     EngError::BadRequest("Metal block_ops byte size overflows".to_owned())
@@ -190,6 +231,18 @@ impl SigmoidBiasRouteParams {
 impl RmsPlainParams {
     fn bytes(self) -> [u8; 12] {
         write_words(&[self.dim, self.rows, self.eps.to_bits()])
+    }
+}
+
+impl LayerNormParams {
+    fn bytes(self) -> [u8; 12] {
+        write_words(&[self.dim, self.rows, self.eps.to_bits()])
+    }
+}
+
+impl VecAddParams {
+    fn bytes(self) -> [u8; 4] {
+        write_words(&[self.count])
     }
 }
 
@@ -347,6 +400,70 @@ fn plan_rms_plain(
     ))
 }
 
+fn plan_layer_norm(
+    shared: &Shared,
+    call: &LayerNormCall<'_>,
+) -> Result<([Binding; 4], [u8; 12]), EngError> {
+    if !(1..=MAX_ROWS).contains(&call.rows)
+        || !(1..=MAX_DIM).contains(&call.dim)
+        || !call.eps.is_finite()
+        || call.eps <= 0.0
+    {
+        return Err(EngError::BadRequest(format!(
+            "invalid Metal layer_norm geometry: rows={}, dim={}, eps={}",
+            call.rows, call.dim, call.eps
+        )));
+    }
+    let row_need = byte_len(&[call.rows, call.dim, VALUE_BYTES])?;
+    let param_need = byte_len(&[call.dim, VALUE_BYTES])?;
+    require_range(shared, "x", &call.x, row_need, RANGE_ALIGN)?;
+    require_range(shared, "w", &call.w, param_need, RANGE_ALIGN)?;
+    require_range(shared, "b", &call.b, param_need, RANGE_ALIGN)?;
+    require_range(shared, "out", &call.out, row_need, RANGE_ALIGN)?;
+    check_disjoint("out", &call.out, "x", &call.x)?;
+    check_disjoint("out", &call.out, "w", &call.w)?;
+    check_disjoint("out", &call.out, "b", &call.b)?;
+    let params = LayerNormParams {
+        dim: call.dim as u32,
+        rows: call.rows as u32,
+        eps: call.eps,
+    };
+    Ok((
+        [
+            call.x.binding(),
+            call.w.binding(),
+            call.b.binding(),
+            call.out.binding(),
+        ],
+        params.bytes(),
+    ))
+}
+
+fn plan_vec_add(
+    shared: &Shared,
+    call: &VecAddCall<'_>,
+) -> Result<([Binding; 3], [u8; 4]), EngError> {
+    if !(1..=MAX_COUNT).contains(&call.count) {
+        return Err(EngError::BadRequest(format!(
+            "invalid Metal vec_add count: {}",
+            call.count
+        )));
+    }
+    let need = byte_len(&[call.count, VALUE_BYTES])?;
+    require_range(shared, "a", &call.a, need, RANGE_ALIGN)?;
+    require_range(shared, "b", &call.b, need, RANGE_ALIGN)?;
+    require_range(shared, "out", &call.out, need, RANGE_ALIGN)?;
+    check_disjoint("out", &call.out, "a", &call.a)?;
+    check_disjoint("out", &call.out, "b", &call.b)?;
+    let params = VecAddParams {
+        count: call.count as u32,
+    };
+    Ok((
+        [call.a.binding(), call.b.binding(), call.out.binding()],
+        params.bytes(),
+    ))
+}
+
 impl MetalContext {
     /// Runs one batched static hyper-connection read and waits for completion.
     pub(crate) fn hc_static_read_rows(&self, call: HcStaticReadCall<'_>) -> Result<(), EngError> {
@@ -376,6 +493,20 @@ impl MetalContext {
     pub(crate) fn rms_plain_rows(&self, call: RmsPlainCall<'_>) -> Result<(), EngError> {
         let mut frame = self.frame();
         frame.rms_plain_rows(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    /// Runs one batched arbitrary-width affine LayerNorm dispatch and waits for completion.
+    pub(crate) fn layer_norm_rows(&self, call: LayerNormCall<'_>) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.layer_norm_rows(call)?;
+        frame.drain().map(|_| ())
+    }
+
+    /// Runs one elementwise vector addition dispatch and waits for completion.
+    pub(crate) fn vec_add(&self, call: VecAddCall<'_>) -> Result<(), EngError> {
+        let mut frame = self.frame();
+        frame.vec_add(call)?;
         frame.drain().map(|_| ())
     }
 }
@@ -420,6 +551,24 @@ impl Frame {
         let (bindings, params) = plan_rms_plain(shared, &call)?;
         let kernel = shared.kernel(KERNEL_RMS_PLAIN, SOURCE)?;
         let grid: Grid = [WIDE_THREADS, call.rows, 1];
+        self.encode(&kernel, &bindings, &params, grid, [WIDE_THREADS, 1, 1], 1)
+    }
+
+    /// Encodes one batched arbitrary-width affine LayerNorm dispatch into the frame.
+    pub(crate) fn layer_norm_rows(&mut self, call: LayerNormCall<'_>) -> Result<(), EngError> {
+        let shared = self.shared();
+        let (bindings, params) = plan_layer_norm(shared, &call)?;
+        let kernel = shared.kernel(KERNEL_LAYER_NORM, SOURCE)?;
+        let grid: Grid = [WIDE_THREADS, call.rows, 1];
+        self.encode(&kernel, &bindings, &params, grid, [WIDE_THREADS, 1, 1], 1)
+    }
+
+    /// Encodes one elementwise vector addition dispatch into the frame.
+    pub(crate) fn vec_add(&mut self, call: VecAddCall<'_>) -> Result<(), EngError> {
+        let shared = self.shared();
+        let (bindings, params) = plan_vec_add(shared, &call)?;
+        let kernel = shared.kernel(KERNEL_VEC_ADD, SOURCE)?;
+        let grid: Grid = [call.count.div_ceil(WIDE_THREADS) * WIDE_THREADS, 1, 1];
         self.encode(&kernel, &bindings, &params, grid, [WIDE_THREADS, 1, 1], 1)
     }
 }

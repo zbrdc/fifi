@@ -497,3 +497,172 @@ fn rms_plain_rows_matches_cpu_and_refuses_bad_args() {
         ));
     }
 }
+
+#[test]
+fn layer_norm_rows_matches_cpu_and_refuses_bad_args() {
+    let ctx = MetalContext::new().expect("Metal context");
+    let rows = 3usize;
+    let eps = 1e-6f32;
+    for &dim in &[131usize, 300] {
+        let x: Vec<f32> = (0..rows * dim)
+            .map(|i| (((i * 29 + 5) % 43) as f32 - 19.0) * 0.05)
+            .collect();
+        let w: Vec<f32> = (0..dim)
+            .map(|d| 0.5 + ((d * 13 + 3) % 19) as f32 * 0.0625)
+            .collect();
+        let b: Vec<f32> = (0..dim)
+            .map(|d| (((d * 7 + 1) % 23) as f32 - 11.0) * 0.02)
+            .collect();
+        let x_buf = upload_f32s(&ctx, &x);
+        let w_buf = upload_f32s(&ctx, &w);
+        let b_buf = upload_f32s(&ctx, &b);
+        let out_buf = upload_f32s(&ctx, &vec![-77.0f32; rows * dim]);
+
+        ctx.layer_norm_rows(LayerNormCall {
+            rows,
+            dim,
+            eps,
+            x: x_buf.range(0, x_buf.bytes()).unwrap(),
+            w: w_buf.range(0, w_buf.bytes()).unwrap(),
+            b: b_buf.range(0, b_buf.bytes()).unwrap(),
+            out: out_buf.range(0, out_buf.bytes()).unwrap(),
+        })
+        .expect("layer_norm_rows");
+        let got = read_f32s(&out_buf, rows * dim);
+        for r in 0..rows {
+            let row = &x[r * dim..(r + 1) * dim];
+            let mean: f64 = row.iter().map(|&v| f64::from(v)).sum::<f64>() / dim as f64;
+            let var: f64 = row
+                .iter()
+                .map(|&v| {
+                    let delta = f64::from(v) - mean;
+                    delta * delta
+                })
+                .sum::<f64>()
+                / dim as f64;
+            let inv = 1.0 / (var + f64::from(eps)).sqrt();
+            for d in 0..dim {
+                let want = ((f64::from(row[d]) - mean) * inv) * f64::from(w[d]) + f64::from(b[d]);
+                let actual = f64::from(got[r * dim + d]);
+                let tol = 1e-5 * want.abs().max(1.0);
+                assert!(
+                    (actual - want).abs() <= tol,
+                    "layer_norm dim={dim} r={r} d={d}: got={actual} want={want}"
+                );
+            }
+        }
+
+        // Refusals: zero rows, zero dim, non-positive eps, overlap (x/w/b).
+        assert!(matches!(
+            ctx.layer_norm_rows(LayerNormCall {
+                rows: 0,
+                dim,
+                eps,
+                x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                b: b_buf.range(0, b_buf.bytes()).unwrap(),
+                out: out_buf.range(0, out_buf.bytes()).unwrap(),
+            }),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            ctx.layer_norm_rows(LayerNormCall {
+                rows,
+                dim: 0,
+                eps,
+                x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                b: b_buf.range(0, b_buf.bytes()).unwrap(),
+                out: out_buf.range(0, out_buf.bytes()).unwrap(),
+            }),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            ctx.layer_norm_rows(LayerNormCall {
+                rows,
+                dim,
+                eps: 0.0,
+                x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                b: b_buf.range(0, b_buf.bytes()).unwrap(),
+                out: out_buf.range(0, out_buf.bytes()).unwrap(),
+            }),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            ctx.layer_norm_rows(LayerNormCall {
+                rows,
+                dim,
+                eps,
+                x: x_buf.range(0, x_buf.bytes()).unwrap(),
+                w: w_buf.range(0, w_buf.bytes()).unwrap(),
+                b: b_buf.range(0, b_buf.bytes()).unwrap(),
+                out: x_buf.range(0, x_buf.bytes()).unwrap(),
+            }),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+}
+
+#[test]
+fn vec_add_matches_cpu_and_refuses_bad_args() {
+    let ctx = MetalContext::new().expect("Metal context");
+    for &count in &[1usize, 300] {
+        let a: Vec<f32> = (0..count)
+            .map(|i| (((i * 17 + 3) % 31) as f32 - 15.0) * 0.25)
+            .collect();
+        let b: Vec<f32> = (0..count)
+            .map(|i| (((i * 13 + 7) % 29) as f32 - 14.0) * 0.125)
+            .collect();
+        let a_buf = upload_f32s(&ctx, &a);
+        let b_buf = upload_f32s(&ctx, &b);
+        let out_buf = upload_f32s(&ctx, &vec![-66.0f32; count]);
+
+        ctx.vec_add(VecAddCall {
+            count,
+            a: a_buf.range(0, a_buf.bytes()).unwrap(),
+            b: b_buf.range(0, b_buf.bytes()).unwrap(),
+            out: out_buf.range(0, out_buf.bytes()).unwrap(),
+        })
+        .expect("vec_add");
+        let got = read_f32s(&out_buf, count);
+        for i in 0..count {
+            let want = a[i] + b[i];
+            assert_eq!(
+                got[i].to_bits(),
+                want.to_bits(),
+                "vec_add count={count} i={i}: got={} want={want}",
+                got[i]
+            );
+        }
+
+        // Refusals: zero count, overlap with a or b.
+        assert!(matches!(
+            ctx.vec_add(VecAddCall {
+                count: 0,
+                a: a_buf.range(0, a_buf.bytes()).unwrap(),
+                b: b_buf.range(0, b_buf.bytes()).unwrap(),
+                out: out_buf.range(0, out_buf.bytes()).unwrap(),
+            }),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            ctx.vec_add(VecAddCall {
+                count,
+                a: a_buf.range(0, a_buf.bytes()).unwrap(),
+                b: b_buf.range(0, b_buf.bytes()).unwrap(),
+                out: a_buf.range(0, a_buf.bytes()).unwrap(),
+            }),
+            Err(EngError::BadRequest(_))
+        ));
+        assert!(matches!(
+            ctx.vec_add(VecAddCall {
+                count,
+                a: a_buf.range(0, a_buf.bytes()).unwrap(),
+                b: b_buf.range(0, b_buf.bytes()).unwrap(),
+                out: b_buf.range(0, b_buf.bytes()).unwrap(),
+            }),
+            Err(EngError::BadRequest(_))
+        ));
+    }
+}
