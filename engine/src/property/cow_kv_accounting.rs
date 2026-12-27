@@ -89,9 +89,11 @@ fn cow_shared_prefix_is_invariant_to_suffix_writes_and_zero_blocks_stop_prefix()
                 let min_full_2 = (pos_a / COW_KV_BLOCK_TOKENS)
                     .min(bt_a.len())
                     .min((pos_b / COW_KV_BLOCK_TOKENS).min(bt_b.len()));
+                let min_full_3 = min_full_2.min((pos_c / COW_KV_BLOCK_TOKENS).min(bt_c.len()));
                 prop_assert!(before_2 <= min_full_2);
                 prop_assert!(before_2 >= shared_len.min(min_full_2));
                 prop_assert!(before_3 <= before_2);
+                prop_assert!(before_3 >= shared_len.min(min_full_3));
 
                 // Mutating suffix block `shared_len` on sequence A leaves the shared prefix unchanged.
                 if bt_a.len() > shared_len {
@@ -115,7 +117,7 @@ fn cow_shared_prefix_is_invariant_to_suffix_writes_and_zero_blocks_stop_prefix()
                         0
                     );
                 }
-                // An interior NULL block stops shared-prefix detection at or before that index.
+                // An interior NULL block on table A or C stops shared-prefix detection at that index.
                 if shared_len >= 2 {
                     let mid = shared_len / 2;
                     let mut interior_zero = bt_a.clone();
@@ -125,6 +127,14 @@ fn cow_shared_prefix_is_invariant_to_suffix_writes_and_zero_blocks_stop_prefix()
                         (&bt_b, pos_b),
                     ]);
                     prop_assert_eq!(got, mid.min(min_full_2));
+                    let mut interior_zero_c = bt_c.clone();
+                    interior_zero_c[mid] = 0;
+                    let got_3 = common_shared_prefix_blocks_from_tables(&[
+                        (&bt_a, pos_a),
+                        (&bt_b, pos_b),
+                        (&interior_zero_c, pos_c),
+                    ]);
+                    prop_assert_eq!(got_3, mid.min(min_full_3));
                 }
                 checks.set(checks.get() + 1);
                 Ok(())

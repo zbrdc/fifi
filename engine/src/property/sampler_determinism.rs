@@ -9,21 +9,31 @@ use proptest::test_runner::{Config, RngSeed, TestRunner};
 use crate::family::sampler::{Sampler, SamplingParams};
 use crate::property::report::{PropertyRun, bounded_cases, seed_for};
 
+fn logit_row_strategy(vocab: usize) -> impl Strategy<Value = Vec<f32>> {
+    // Choose discrete vs continuous at row level so all-discrete rows yield frequent exact
+    // (including cross-block) max-logit ties even at vocab >= 256.
+    prop_oneof![
+        1 => proptest::collection::vec((-4i8..=4i8).prop_map(f32::from), vocab),
+        1 => proptest::collection::vec(-20.0f32..20.0f32, vocab),
+    ]
+}
+
 fn draw_case_strategy() -> impl Strategy<Value = (f64, f64, u32, u64, u64, Vec<Vec<f32>>)> {
+    let vocab_strat = prop_oneof![
+        3 => 1usize..=48,
+        1 => 256usize..=272, // Covers checked_block_argmax (GREEDY_BLOCK_SIZE = 256).
+    ];
     (
         0.0f64..=2.0f64,
         0.05f64..=1.0f64,
         0u32..=16u32,
         any::<u64>(),
         any::<u64>(),
-        1usize..=48,
-        1usize..=6,
+        vocab_strat,
+        1usize..=4,
     )
         .prop_flat_map(|(temp, top_p, top_k, seed_a, seed_b, vocab, steps)| {
-            let logits = proptest::collection::vec(
-                proptest::collection::vec(-20.0f32..20.0f32, vocab),
-                steps,
-            );
+            let logits = proptest::collection::vec(logit_row_strategy(vocab), steps);
             (Just((temp, top_p, top_k, seed_a, seed_b)), logits)
         })
         .prop_map(|((temp, top_p, top_k, seed_a, seed_b), logits)| {
