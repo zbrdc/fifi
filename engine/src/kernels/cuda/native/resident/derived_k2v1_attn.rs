@@ -942,6 +942,147 @@ fn fits_aligned(r: &RawRange<'_>, need: usize, align: usize) -> bool {
     r.bytes >= need && r.offset.is_multiple_of(align)
 }
 
+fn check_fits_all(checks: &[(&RawRange<'_>, usize, usize)]) -> Result<(), DeviceFailure> {
+    for &(r, need, align) in checks {
+        if !fits_aligned(r, need, align) {
+            return Err(invalid_argument());
+        }
+    }
+    Ok(())
+}
+
+struct K2v1GqaSlots {
+    slots: usize,
+    tbl_pages: usize,
+}
+
+struct K2v1GqaDims {
+    hd: usize,
+    rows: usize,
+    kw: usize,
+    vw: usize,
+    splits: usize,
+    gqa: usize,
+    slots: usize,
+    tbl_pages: usize,
+    hkv: usize,
+}
+
+struct K2v1GqaExtents {
+    q: usize,
+    kp: usize,
+    vp: usize,
+    inv: usize,
+    aux: usize,
+    sp: usize,
+    out_v: usize,
+}
+
+fn k2v1_gqa_slots(
+    n_pages: usize,
+    hkv: usize,
+    table_shared: c_int,
+) -> Result<K2v1GqaSlots, DeviceFailure> {
+    if hkv > 65_535 {
+        return Err(invalid_argument());
+    }
+    let slots = product(&[n_pages, hkv])?;
+    if slots > 65_535 || (hkv > 1 && table_shared != 0) {
+        return Err(invalid_argument());
+    }
+    let tbl_pages = match table_shared {
+        0 => slots,
+        1 => 1,
+        _ => return Err(invalid_argument()),
+    };
+    Ok(K2v1GqaSlots { slots, tbl_pages })
+}
+
+fn k2v1_gqa_dims(
+    ints: DerivedK2v1GqaInts,
+    n_kv_head: c_int,
+    exact_k2v1: bool,
+) -> Result<K2v1GqaDims, DeviceFailure> {
+    let (hd, rows, kw, vw, splits, gqa, n_pages, hkv) = (
+        size(ints.head_dim)?,
+        size(ints.rows)?,
+        size(ints.k_row_words)?,
+        size(ints.v_row_words)?,
+        size(ints.n_splits)?,
+        size(ints.gqa_group)?,
+        size(ints.n_pages)?,
+        size(n_kv_head)?,
+    );
+    let page_slots = k2v1_gqa_slots(n_pages, hkv, ints.table_shared)?;
+    if exact_k2v1 && (kw > 32 || vw > 32) {
+        return Err(invalid_argument());
+    }
+    Ok(K2v1GqaDims {
+        hd,
+        rows,
+        kw,
+        vw,
+        splits,
+        gqa,
+        slots: page_slots.slots,
+        tbl_pages: page_slots.tbl_pages,
+        hkv,
+    })
+}
+
+fn k2v1_gqa_extents(d: &K2v1GqaDims) -> Result<K2v1GqaExtents, DeviceFailure> {
+    let total_parts = product(&[d.slots, d.splits])?;
+    let _ = product(&[total_parts, d.gqa])?;
+    Ok(K2v1GqaExtents {
+        q: product(&[d.hkv, d.gqa, d.hd, 4])?,
+        kp: product(&[d.slots, d.rows, d.kw, 4])?,
+        vp: product(&[d.slots, d.rows, d.vw, 4])?,
+        inv: product(&[d.tbl_pages, d.hd, d.hd])?,
+        aux: product(&[d.tbl_pages, 3, d.hd, 4])?,
+        sp: product(&[total_parts, d.gqa, 4])?,
+        out_v: product(&[total_parts, d.gqa, d.hd, 4])?,
+    })
+}
+
+fn validate_k2v1_gqa_io(
+    io: &DerivedK2v1GqaDataRaw<'_>,
+    n_kv_head: c_int,
+    exact_k2v1: bool,
+) -> Result<(), DeviceFailure> {
+    let d = k2v1_gqa_dims(io.ints, n_kv_head, exact_k2v1)?;
+    let e = k2v1_gqa_extents(&d)?;
+    check_fits_all(&[
+        (&io.q, e.q, 4),
+        (&io.k_packed, e.kp, 4),
+        (&io.k_inv8, e.inv, 4),
+        (&io.k_aux, e.aux, 4),
+        (&io.v_packed, e.vp, 4),
+        (&io.v_inv8, e.inv, 4),
+        (&io.v_aux, e.aux, 4),
+        (&io.out_m, e.sp, 4),
+        (&io.out_l, e.sp, 4),
+        (&io.out_v, e.out_v, 4),
+        (&io.status, 4, 4),
+    ])?;
+    check_disjoint(
+        &[
+            Span::of(&io.q, e.q),
+            Span::of(&io.k_packed, e.kp),
+            Span::of(&io.k_inv8, e.inv),
+            Span::of(&io.k_aux, e.aux),
+            Span::of(&io.v_packed, e.vp),
+            Span::of(&io.v_inv8, e.inv),
+            Span::of(&io.v_aux, e.aux),
+        ],
+        &[
+            Span::of(&io.out_m, e.sp),
+            Span::of(&io.out_l, e.sp),
+            Span::of(&io.out_v, e.out_v),
+            Span::of(&io.status, 4),
+        ],
+    )
+}
+
 #[cfg_attr(
     not(test),
     expect(
@@ -1041,80 +1182,11 @@ pub(in crate::kernels::cuda) fn derived_k2v1_attn_gqa_heads_launch(
     n_kv_head: c_int,
     exact_k2v1: bool,
 ) -> Result<(), DeviceFailure> {
+    validate_k2v1_gqa_io(&io, n_kv_head, exact_k2v1)?;
     let i = io.ints;
-    let (hd, rows, kw, vw, splits, gqa, n_pages, hkv) = (
-        size(i.head_dim)?,
-        size(i.rows)?,
-        size(i.k_row_words)?,
-        size(i.v_row_words)?,
-        size(i.n_splits)?,
-        size(i.gqa_group)?,
-        size(i.n_pages)?,
-        size(n_kv_head)?,
-    );
-    if hkv > 65_535 || product(&[n_pages, hkv])? > 65_535 || (hkv > 1 && i.table_shared != 0) {
-        return Err(invalid_argument());
-    }
-    let slots = product(&[n_pages, hkv])?;
-    let tbl_pages = match i.table_shared {
-        0 => slots,
-        1 => 1,
-        _ => return Err(invalid_argument()),
-    };
-    if exact_k2v1 && (kw > 32 || vw > 32) {
-        return Err(invalid_argument());
-    }
-    let total_parts = product(&[slots, splits])?;
-    let _ = product(&[total_parts, gqa])?;
-    let q_need = product(&[hkv, gqa, hd, 4])?;
-    let kp_need = product(&[slots, rows, kw, 4])?;
-    let vp_need = product(&[slots, rows, vw, 4])?;
-    let inv_need = product(&[tbl_pages, hd, hd])?;
-    let aux_need = product(&[tbl_pages, 3, hd, 4])?;
-    let sp_need = product(&[total_parts, gqa, 4])?;
-    let out_v_need = product(&[total_parts, gqa, hd, 4])?;
-    if !(fits_aligned(&io.q, q_need, 4)
-        && fits_aligned(&io.k_packed, kp_need, 4)
-        && fits_aligned(&io.k_inv8, inv_need, 4)
-        && fits_aligned(&io.k_aux, aux_need, 4)
-        && fits_aligned(&io.v_packed, vp_need, 4)
-        && fits_aligned(&io.v_inv8, inv_need, 4)
-        && fits_aligned(&io.v_aux, aux_need, 4)
-        && fits_aligned(&io.out_m, sp_need, 4)
-        && fits_aligned(&io.out_l, sp_need, 4)
-        && fits_aligned(&io.out_v, out_v_need, 4)
-        && fits_aligned(&io.status, 4, 4))
-    {
-        return Err(invalid_argument());
-    }
-    let writes = [
-        Span::of(&io.out_m, sp_need),
-        Span::of(&io.out_l, sp_need),
-        Span::of(&io.out_v, out_v_need),
-        Span::of(&io.status, 4),
-    ];
-    let reads = [
-        Span::of(&io.q, q_need),
-        Span::of(&io.k_packed, kp_need),
-        Span::of(&io.k_inv8, inv_need),
-        Span::of(&io.k_aux, aux_need),
-        Span::of(&io.v_packed, vp_need),
-        Span::of(&io.v_inv8, inv_need),
-        Span::of(&io.v_aux, aux_need),
-    ];
-    for (wi, w) in writes.iter().enumerate() {
-        if !reads.iter().all(|r| w.apart(r)) {
-            return Err(invalid_argument());
-        }
-        for w2 in &writes[wi + 1..] {
-            if !w.apart(w2) {
-                return Err(invalid_argument());
-            }
-        }
-    }
     let mut stage = STAGE_NONE;
     // SAFETY: sizes, 4-byte alignment, and pairwise disjointness of all written ranges were
-    // proved above and are rechecked by the C entry.
+    // proved by `validate_k2v1_gqa_io` and are rechecked by the C entry.
     let status = if n_kv_head == 1 {
         let args = DerivedK2v1GqaArgsRaw {
             q: io.q.address().cast_const(),
@@ -1346,6 +1418,139 @@ pub(in crate::kernels::cuda) fn derived_exact_tail_launch(
     checked(status, stage)
 }
 
+#[derive(Clone, Copy)]
+struct MergeCombineDims {
+    hd: usize,
+    hg: usize,
+    m: usize,
+}
+
+struct MergeCombineDrvPtrs {
+    drv_m: *const c_void,
+    drv_l: *const c_void,
+    drv_v: *const c_void,
+}
+
+struct MergeCombinePtrs {
+    drv: MergeCombineDrvPtrs,
+    sinks: *const c_void,
+    proj: *const c_void,
+}
+
+fn validate_merge_combine_drv<'a>(
+    io: &DerivedK2v1MergeCombineDataRaw<'a>,
+    dims: MergeCombineDims,
+    reads: &mut Vec<Span<'a>>,
+) -> Result<MergeCombineDrvPtrs, DeviceFailure> {
+    let i = io.ints;
+    if i.n_pages == 0 {
+        if i.n_splits != 0 || io.drv_m.is_some() || io.drv_l.is_some() || io.drv_v.is_some() {
+            return Err(invalid_argument());
+        }
+        return Ok(MergeCombineDrvPtrs {
+            drv_m: std::ptr::null(),
+            drv_l: std::ptr::null(),
+            drv_v: std::ptr::null(),
+        });
+    }
+    let (Some(dm), Some(dl), Some(dv)) = (&io.drv_m, &io.drv_l, &io.drv_v) else {
+        return Err(invalid_argument());
+    };
+    let n_pages = size(i.n_pages)?;
+    let n_splits = size(i.n_splits)?;
+    let drv_m_need = product(&[dims.m, n_pages, dims.hg, n_splits, 4])?;
+    let drv_v_need = product(&[drv_m_need, dims.hd])?;
+    check_fits_all(&[
+        (dm, drv_m_need, 4),
+        (dl, drv_m_need, 4),
+        (dv, drv_v_need, 4),
+    ])?;
+    reads.push(Span::of(dm, drv_m_need));
+    reads.push(Span::of(dl, drv_m_need));
+    reads.push(Span::of(dv, drv_v_need));
+    Ok(MergeCombineDrvPtrs {
+        drv_m: dm.address().cast_const(),
+        drv_l: dl.address().cast_const(),
+        drv_v: dv.address().cast_const(),
+    })
+}
+
+fn validate_merge_combine_sinks<'a>(
+    sinks: Option<&RawRange<'a>>,
+    hg: usize,
+    reads: &mut Vec<Span<'a>>,
+) -> Result<*const c_void, DeviceFailure> {
+    let Some(s) = sinks else {
+        return Ok(std::ptr::null());
+    };
+    let need = product(&[hg, 4])?;
+    if !fits_aligned(s, need, 4) {
+        return Err(invalid_argument());
+    }
+    reads.push(Span::of(s, need));
+    Ok(s.address().cast_const())
+}
+
+fn validate_merge_combine_proj<'a>(
+    proj: Option<&RawRange<'a>>,
+    ints: DerivedK2v1MergeCombineInts,
+    dims: MergeCombineDims,
+    reads: &mut Vec<Span<'a>>,
+) -> Result<*const c_void, DeviceFailure> {
+    let Some(p) = proj else {
+        return Ok(std::ptr::null());
+    };
+    if ints.head_base < 0 || ints.ld < 0 {
+        return Err(invalid_argument());
+    }
+    let head_base = size(ints.head_base)?;
+    let ld = size(ints.ld)?;
+    let need_ld = head_base
+        .checked_add(dims.hg)
+        .and_then(|v| v.checked_mul(2))
+        .and_then(|v| v.checked_mul(dims.hd))
+        .ok_or_else(invalid_argument)?;
+    if ld < need_ld {
+        return Err(invalid_argument());
+    }
+    let p_need = product(&[dims.m, ld, 4])?;
+    if !fits_aligned(p, p_need, 4) {
+        return Err(invalid_argument());
+    }
+    reads.push(Span::of(p, p_need));
+    Ok(p.address().cast_const())
+}
+
+fn validate_merge_combine_io(
+    io: &DerivedK2v1MergeCombineDataRaw<'_>,
+    ex_splits: usize,
+    dims: MergeCombineDims,
+) -> Result<MergeCombinePtrs, DeviceFailure> {
+    let ex_m_need = product(&[dims.m, dims.hg, ex_splits, 4])?;
+    let ex_v_need = product(&[ex_m_need, dims.hd])?;
+    let out_need = product(&[dims.m, dims.hg, dims.hd, 4])?;
+    check_fits_all(&[
+        (&io.ex_m, ex_m_need, 4),
+        (&io.ex_l, ex_m_need, 4),
+        (&io.ex_v, ex_v_need, 4),
+        (&io.out, out_need, 4),
+        (&io.status, 4, 4),
+    ])?;
+    let mut reads = vec![
+        Span::of(&io.ex_m, ex_m_need),
+        Span::of(&io.ex_l, ex_m_need),
+        Span::of(&io.ex_v, ex_v_need),
+    ];
+    let drv = validate_merge_combine_drv(io, dims, &mut reads)?;
+    let sinks = validate_merge_combine_sinks(io.sinks.as_ref(), dims.hg, &mut reads)?;
+    let proj = validate_merge_combine_proj(io.proj.as_ref(), io.ints, dims, &mut reads)?;
+    check_disjoint(
+        &reads,
+        &[Span::of(&io.out, out_need), Span::of(&io.status, 4)],
+    )?;
+    Ok(MergeCombinePtrs { drv, sinks, proj })
+}
+
 pub(in crate::kernels::cuda) fn derived_k2v1_merge_combine_heads_launch(
     stream: &RawStream,
     io: DerivedK2v1MergeCombineDataRaw<'_>,
@@ -1362,109 +1567,20 @@ pub(in crate::kernels::cuda) fn derived_k2v1_merge_combine_heads_launch(
         return Err(invalid_argument());
     }
     let hg = product(&[hkv, gqa])?;
-    let ex_m_need = product(&[hg, ex_splits, 4])?;
-    let ex_v_need = product(&[ex_m_need, hd])?;
-    let out_need = product(&[hg, hd, 4])?;
-    if !(fits_aligned(&io.ex_m, ex_m_need, 4)
-        && fits_aligned(&io.ex_l, ex_m_need, 4)
-        && fits_aligned(&io.ex_v, ex_v_need, 4)
-        && fits_aligned(&io.out, out_need, 4)
-        && fits_aligned(&io.status, 4, 4))
-    {
-        return Err(invalid_argument());
-    }
-    let mut reads = vec![
-        Span::of(&io.ex_m, ex_m_need),
-        Span::of(&io.ex_l, ex_m_need),
-        Span::of(&io.ex_v, ex_v_need),
-    ];
-    let (drv_m_ptr, drv_l_ptr, drv_v_ptr) = if i.n_pages == 0 {
-        if i.n_splits != 0 || io.drv_m.is_some() || io.drv_l.is_some() || io.drv_v.is_some() {
-            return Err(invalid_argument());
-        }
-        (std::ptr::null(), std::ptr::null(), std::ptr::null())
-    } else {
-        let (Some(dm), Some(dl), Some(dv)) = (&io.drv_m, &io.drv_l, &io.drv_v) else {
-            return Err(invalid_argument());
-        };
-        let n_pages = size(i.n_pages)?;
-        let n_splits = size(i.n_splits)?;
-        let drv_m_need = product(&[n_pages, hg, n_splits, 4])?;
-        let drv_v_need = product(&[drv_m_need, hd])?;
-        if !(fits_aligned(dm, drv_m_need, 4)
-            && fits_aligned(dl, drv_m_need, 4)
-            && fits_aligned(dv, drv_v_need, 4))
-        {
-            return Err(invalid_argument());
-        }
-        reads.push(Span::of(dm, drv_m_need));
-        reads.push(Span::of(dl, drv_m_need));
-        reads.push(Span::of(dv, drv_v_need));
-        (
-            dm.address().cast_const(),
-            dl.address().cast_const(),
-            dv.address().cast_const(),
-        )
-    };
-    let sinks_ptr = match &io.sinks {
-        Some(s) => {
-            let need = product(&[hg, 4])?;
-            if !fits_aligned(s, need, 4) {
-                return Err(invalid_argument());
-            }
-            reads.push(Span::of(s, need));
-            s.address().cast_const()
-        }
-        None => std::ptr::null(),
-    };
-    let proj_ptr = match &io.proj {
-        Some(p) => {
-            if i.head_base < 0 || i.ld < 0 {
-                return Err(invalid_argument());
-            }
-            let head_base = usize::try_from(i.head_base).map_err(|_| invalid_argument())?;
-            let ld = usize::try_from(i.ld).map_err(|_| invalid_argument())?;
-            let need_ld = head_base
-                .checked_add(hg)
-                .and_then(|v| v.checked_mul(2))
-                .and_then(|v| v.checked_mul(hd))
-                .ok_or_else(invalid_argument)?;
-            if ld < need_ld {
-                return Err(invalid_argument());
-            }
-            let p_need = product(&[ld, 4])?;
-            if !fits_aligned(p, p_need, 4) {
-                return Err(invalid_argument());
-            }
-            reads.push(Span::of(p, p_need));
-            p.address().cast_const()
-        }
-        None => std::ptr::null(),
-    };
-    let writes = [Span::of(&io.out, out_need), Span::of(&io.status, 4)];
-    for (wi, w) in writes.iter().enumerate() {
-        if !reads.iter().all(|r| w.apart(r)) {
-            return Err(invalid_argument());
-        }
-        for w2 in &writes[wi + 1..] {
-            if !w.apart(w2) {
-                return Err(invalid_argument());
-            }
-        }
-    }
+    let ptrs = validate_merge_combine_io(&io, ex_splits, MergeCombineDims { hd, hg, m: 1 })?;
     let mut stage = STAGE_NONE;
     // SAFETY: sizes, 4-byte alignment, and pairwise disjointness of all written ranges were
-    // proved above and are rechecked by the C entry.
+    // proved by `validate_merge_combine_io` and are rechecked by the C entry.
     let status = if n_kv_head == 1 {
         let args = DerivedK2v1MergeCombineArgsRaw {
-            drv_m: drv_m_ptr,
-            drv_l: drv_l_ptr,
-            drv_v: drv_v_ptr,
+            drv_m: ptrs.drv.drv_m,
+            drv_l: ptrs.drv.drv_l,
+            drv_v: ptrs.drv.drv_v,
             ex_m: io.ex_m.address().cast_const(),
             ex_l: io.ex_l.address().cast_const(),
             ex_v: io.ex_v.address().cast_const(),
-            sinks: sinks_ptr,
-            proj: proj_ptr,
+            sinks: ptrs.sinks,
+            proj: ptrs.proj,
             out: io.out.address(),
             status: io.status.address(),
             head_dim: i.head_dim,
@@ -1481,14 +1597,14 @@ pub(in crate::kernels::cuda) fn derived_k2v1_merge_combine_heads_launch(
         }
     } else {
         let args = DerivedK2v1MergeCombineHeadsArgsRaw {
-            drv_m: drv_m_ptr,
-            drv_l: drv_l_ptr,
-            drv_v: drv_v_ptr,
+            drv_m: ptrs.drv.drv_m,
+            drv_l: ptrs.drv.drv_l,
+            drv_v: ptrs.drv.drv_v,
             ex_m: io.ex_m.address().cast_const(),
             ex_l: io.ex_l.address().cast_const(),
             ex_v: io.ex_v.address().cast_const(),
-            sinks: sinks_ptr,
-            proj: proj_ptr,
+            sinks: ptrs.sinks,
+            proj: ptrs.proj,
             out: io.out.address(),
             status: io.status.address(),
             head_dim: i.head_dim,
@@ -1690,10 +1806,29 @@ fn exact_tail_i32_bounds_ok(
         && sink_exact.checked_add(sealed_rows).is_some()
 }
 
-pub(in crate::kernels::cuda) fn derived_exact_tail_ring_launch(
-    stream: &RawStream,
-    io: DerivedExactTailRingDataRaw<'_>,
-) -> Result<(), DeviceFailure> {
+struct ExactTailRingDims {
+    hd: usize,
+    gqa: usize,
+    hkv: usize,
+    cache_rows: usize,
+    n_splits: usize,
+    m: usize,
+}
+
+struct ExactTailSinkPtrs {
+    k: *const c_void,
+    v: *const c_void,
+}
+
+struct ExactTailRingPtrs {
+    kv_len: *const c_void,
+    sink_k: *const c_void,
+    sink_v: *const c_void,
+}
+
+fn validate_exact_tail_ring_dims(
+    io: &DerivedExactTailRingDataRaw<'_>,
+) -> Result<ExactTailRingDims, DeviceFailure> {
     let i = io.ints;
     let (hd, gqa, hkv, cache_rows, n_splits, m) = (
         size(i.head_dim)?,
@@ -1713,61 +1848,99 @@ pub(in crate::kernels::cuda) fn derived_exact_tail_ring_launch(
     {
         return Err(invalid_argument());
     }
-    let q_need = product(&[m, hkv, gqa, hd, 4])?;
-    let kv_need = product(&[cache_rows, hkv, hd, 2])?;
-    let m_need = product(&[m, hkv, gqa, n_splits, 4])?;
-    let v_need = product(&[m_need, hd])?;
-    if !(fits_aligned(&io.q, q_need, 4)
-        && fits_aligned(&io.k_cache, kv_need, 2)
-        && fits_aligned(&io.v_cache, kv_need, 2)
-        && fits_aligned(&io.out_m, m_need, 4)
-        && fits_aligned(&io.out_l, m_need, 4)
-        && fits_aligned(&io.out_v, v_need, 4)
-        && fits_aligned(&io.status, 4, 4))
-    {
-        return Err(invalid_argument());
-    }
-    let mut reads = vec![
-        Span::of(&io.q, q_need),
-        Span::of(&io.k_cache, kv_need),
-        Span::of(&io.v_cache, kv_need),
-    ];
-    let kv_len_ptr = if io.p0 == -1 {
-        let Some(kvl) = &io.kv_len else {
+    Ok(ExactTailRingDims {
+        hd,
+        gqa,
+        hkv,
+        cache_rows,
+        n_splits,
+        m,
+    })
+}
+
+fn validate_exact_tail_kv_len<'a>(
+    kv_len: Option<&RawRange<'a>>,
+    p0: c_int,
+    m: usize,
+    reads: &mut Vec<Span<'a>>,
+) -> Result<*const c_void, DeviceFailure> {
+    if p0 == -1 {
+        let Some(kvl) = kv_len else {
             return Err(invalid_argument());
         };
         if m != 1 || !fits_aligned(kvl, 4, 4) {
             return Err(invalid_argument());
         }
         reads.push(Span::of(kvl, 4));
-        kvl.address().cast_const()
+        Ok(kvl.address().cast_const())
     } else {
-        if io.kv_len.is_some() {
+        if kv_len.is_some() {
             return Err(invalid_argument());
         }
-        std::ptr::null()
-    };
-    let (sink_k_ptr, sink_v_ptr) = if io.ring_mode == 0 {
+        Ok(std::ptr::null())
+    }
+}
+
+fn validate_exact_tail_sinks<'a>(
+    io: &DerivedExactTailRingDataRaw<'a>,
+    hkv: usize,
+    hd: usize,
+    reads: &mut Vec<Span<'a>>,
+) -> Result<ExactTailSinkPtrs, DeviceFailure> {
+    let i = io.ints;
+    if io.ring_mode == 0 {
         if io.sink_k.is_some() || io.sink_v.is_some() {
             return Err(invalid_argument());
         }
-        (std::ptr::null(), std::ptr::null())
-    } else if let (Some(sk), Some(sv)) = (&io.sink_k, &io.sink_v) {
+        return Ok(ExactTailSinkPtrs {
+            k: std::ptr::null(),
+            v: std::ptr::null(),
+        });
+    }
+    if let (Some(sk), Some(sv)) = (&io.sink_k, &io.sink_v) {
         let sink_rows = size(i.sink_exact)?;
         let sink_need = product(&[sink_rows, hkv, hd, 2])?;
-        if !(fits_aligned(sk, sink_need, 2) && fits_aligned(sv, sink_need, 2)) {
-            return Err(invalid_argument());
-        }
+        check_fits_all(&[(sk, sink_need, 2), (sv, sink_need, 2)])?;
         reads.push(Span::of(sk, sink_need));
         reads.push(Span::of(sv, sink_need));
-        (sk.address().cast_const(), sv.address().cast_const())
-    } else if (i.sink_exact > 0 && i.sealed_rows > 0)
-        || (io.sink_k.is_some() != io.sink_v.is_some())
-    {
+        return Ok(ExactTailSinkPtrs {
+            k: sk.address().cast_const(),
+            v: sv.address().cast_const(),
+        });
+    }
+    if (i.sink_exact > 0 && i.sealed_rows > 0) || (io.sink_k.is_some() != io.sink_v.is_some()) {
         return Err(invalid_argument());
-    } else {
-        (std::ptr::null(), std::ptr::null())
-    };
+    }
+    Ok(ExactTailSinkPtrs {
+        k: std::ptr::null(),
+        v: std::ptr::null(),
+    })
+}
+
+fn validate_exact_tail_ring_io(
+    io: &DerivedExactTailRingDataRaw<'_>,
+) -> Result<ExactTailRingPtrs, DeviceFailure> {
+    let d = validate_exact_tail_ring_dims(io)?;
+    let q_need = product(&[d.m, d.hkv, d.gqa, d.hd, 4])?;
+    let kv_need = product(&[d.cache_rows, d.hkv, d.hd, 2])?;
+    let m_need = product(&[d.m, d.hkv, d.gqa, d.n_splits, 4])?;
+    let v_need = product(&[m_need, d.hd])?;
+    check_fits_all(&[
+        (&io.q, q_need, 4),
+        (&io.k_cache, kv_need, 2),
+        (&io.v_cache, kv_need, 2),
+        (&io.out_m, m_need, 4),
+        (&io.out_l, m_need, 4),
+        (&io.out_v, v_need, 4),
+        (&io.status, 4, 4),
+    ])?;
+    let mut reads = vec![
+        Span::of(&io.q, q_need),
+        Span::of(&io.k_cache, kv_need),
+        Span::of(&io.v_cache, kv_need),
+    ];
+    let kv_len = validate_exact_tail_kv_len(io.kv_len.as_ref(), io.p0, d.m, &mut reads)?;
+    let sinks = validate_exact_tail_sinks(io, d.hkv, d.hd, &mut reads)?;
     check_disjoint(
         &reads,
         &[
@@ -1777,13 +1950,26 @@ pub(in crate::kernels::cuda) fn derived_exact_tail_ring_launch(
             Span::of(&io.status, 4),
         ],
     )?;
+    Ok(ExactTailRingPtrs {
+        kv_len,
+        sink_k: sinks.k,
+        sink_v: sinks.v,
+    })
+}
+
+pub(in crate::kernels::cuda) fn derived_exact_tail_ring_launch(
+    stream: &RawStream,
+    io: DerivedExactTailRingDataRaw<'_>,
+) -> Result<(), DeviceFailure> {
+    let ptrs = validate_exact_tail_ring_io(&io)?;
+    let i = io.ints;
     let args = DerivedExactTailRingArgsRaw {
         q: io.q.address().cast_const(),
         k_cache: io.k_cache.address().cast_const(),
         v_cache: io.v_cache.address().cast_const(),
-        sink_k: sink_k_ptr,
-        sink_v: sink_v_ptr,
-        kv_len: kv_len_ptr,
+        sink_k: ptrs.sink_k,
+        sink_v: ptrs.sink_v,
+        kv_len: ptrs.kv_len,
         out_m: io.out_m.address(),
         out_l: io.out_l.address(),
         out_v: io.out_v.address(),
@@ -1802,7 +1988,8 @@ pub(in crate::kernels::cuda) fn derived_exact_tail_ring_launch(
         pad: 0,
     };
     let mut stage = STAGE_NONE;
-    // SAFETY: sizes, alignments, and pairwise disjointness verified above and rechecked in C.
+    // SAFETY: sizes, alignments, and pairwise disjointness verified by
+    // `validate_exact_tail_ring_io` and rechecked in C.
     let status = unsafe {
         derived_exact_tail_ring_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage)
     };
@@ -1833,98 +2020,16 @@ pub(in crate::kernels::cuda) fn derived_k2v1_merge_combine_rows_launch(
         return Err(invalid_argument());
     }
     let hg = product(&[hkv, gqa])?;
-    let ex_m_need = product(&[m, hg, ex_splits, 4])?;
-    let ex_v_need = product(&[ex_m_need, hd])?;
-    let out_need = product(&[m, hg, hd, 4])?;
-    if !(fits_aligned(&io.ex_m, ex_m_need, 4)
-        && fits_aligned(&io.ex_l, ex_m_need, 4)
-        && fits_aligned(&io.ex_v, ex_v_need, 4)
-        && fits_aligned(&io.out, out_need, 4)
-        && fits_aligned(&io.status, 4, 4))
-    {
-        return Err(invalid_argument());
-    }
-    let mut reads = vec![
-        Span::of(&io.ex_m, ex_m_need),
-        Span::of(&io.ex_l, ex_m_need),
-        Span::of(&io.ex_v, ex_v_need),
-    ];
-    let (drv_m_ptr, drv_l_ptr, drv_v_ptr) = if i.n_pages == 0 {
-        if i.n_splits != 0 || io.drv_m.is_some() || io.drv_l.is_some() || io.drv_v.is_some() {
-            return Err(invalid_argument());
-        }
-        (std::ptr::null(), std::ptr::null(), std::ptr::null())
-    } else {
-        let (Some(dm), Some(dl), Some(dv)) = (&io.drv_m, &io.drv_l, &io.drv_v) else {
-            return Err(invalid_argument());
-        };
-        let n_pages = size(i.n_pages)?;
-        let n_splits = size(i.n_splits)?;
-        let drv_m_need = product(&[m, n_pages, hg, n_splits, 4])?;
-        let drv_v_need = product(&[drv_m_need, hd])?;
-        if !(fits_aligned(dm, drv_m_need, 4)
-            && fits_aligned(dl, drv_m_need, 4)
-            && fits_aligned(dv, drv_v_need, 4))
-        {
-            return Err(invalid_argument());
-        }
-        reads.push(Span::of(dm, drv_m_need));
-        reads.push(Span::of(dl, drv_m_need));
-        reads.push(Span::of(dv, drv_v_need));
-        (
-            dm.address().cast_const(),
-            dl.address().cast_const(),
-            dv.address().cast_const(),
-        )
-    };
-    let sinks_ptr = match &io.sinks {
-        Some(s) => {
-            let need = product(&[hg, 4])?;
-            if !fits_aligned(s, need, 4) {
-                return Err(invalid_argument());
-            }
-            reads.push(Span::of(s, need));
-            s.address().cast_const()
-        }
-        None => std::ptr::null(),
-    };
-    let proj_ptr = match &io.proj {
-        Some(p) => {
-            if i.head_base < 0 || i.ld < 0 {
-                return Err(invalid_argument());
-            }
-            let head_base = usize::try_from(i.head_base).map_err(|_| invalid_argument())?;
-            let ld = usize::try_from(i.ld).map_err(|_| invalid_argument())?;
-            let need_ld = head_base
-                .checked_add(hg)
-                .and_then(|v| v.checked_mul(2))
-                .and_then(|v| v.checked_mul(hd))
-                .ok_or_else(invalid_argument)?;
-            if ld < need_ld {
-                return Err(invalid_argument());
-            }
-            let p_need = product(&[m, ld, 4])?;
-            if !fits_aligned(p, p_need, 4) {
-                return Err(invalid_argument());
-            }
-            reads.push(Span::of(p, p_need));
-            p.address().cast_const()
-        }
-        None => std::ptr::null(),
-    };
-    check_disjoint(
-        &reads,
-        &[Span::of(&io.out, out_need), Span::of(&io.status, 4)],
-    )?;
+    let ptrs = validate_merge_combine_io(&io, ex_splits, MergeCombineDims { hd, hg, m })?;
     let args = DerivedK2v1MergeCombineRowsArgsRaw {
-        drv_m: drv_m_ptr,
-        drv_l: drv_l_ptr,
-        drv_v: drv_v_ptr,
+        drv_m: ptrs.drv.drv_m,
+        drv_l: ptrs.drv.drv_l,
+        drv_v: ptrs.drv.drv_v,
         ex_m: io.ex_m.address().cast_const(),
         ex_l: io.ex_l.address().cast_const(),
         ex_v: io.ex_v.address().cast_const(),
-        sinks: sinks_ptr,
-        proj: proj_ptr,
+        sinks: ptrs.sinks,
+        proj: ptrs.proj,
         out: io.out.address(),
         status: io.status.address(),
         head_dim: i.head_dim,
@@ -1939,7 +2044,8 @@ pub(in crate::kernels::cuda) fn derived_k2v1_merge_combine_rows_launch(
         pad: 0,
     };
     let mut stage = STAGE_NONE;
-    // SAFETY: sizes, alignments, and pairwise disjointness verified above and rechecked in C.
+    // SAFETY: sizes, alignments, and pairwise disjointness verified by
+    // `validate_merge_combine_io` and rechecked in C.
     let status = unsafe {
         derived_k2v1_merge_combine_rows_launch_raw(&raw const args, stream.0.as_ptr(), &mut stage)
     };
