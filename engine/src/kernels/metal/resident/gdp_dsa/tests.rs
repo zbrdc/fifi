@@ -80,7 +80,7 @@ fn gdp_step_matches_cpu_two_steps_with_and_without_decay_min_and_refuses_bad_arg
         (2usize, 4usize, 2usize, 4usize, 3usize, Some(-0.25f32)),
         (2, 4, 2, 4, 3, None),
         (2, 8, 2, 80, 2, Some(-0.25f32)), // exercises dv > GDP_THREADS (64) strided loop
-        (2, 256, 2, 4, 8, Some(-0.25f32)), // exercises max 10,240 B dynamic threadgroup memory
+        (2, 256, 2, 256, 8, Some(-0.25f32)), // exercises max 10,240 B dynamic threadgroup memory
     ];
     for &(qkh, d, vh, dv, hh, decay_min) in &shapes {
         let q_dim = qkh * d;

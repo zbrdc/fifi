@@ -880,7 +880,7 @@ fn all_seven_formats_fused_expert_swiglu_matches_separate_gate_up_swiglu() {
 fn gguf_gemm_mma_and_grouped_mma_match_single_row_for_all_seven_formats() {
     let ctx = MetalContext::new().expect("Metal context");
 
-    // 1. Dense simdgroup_matrix MMA across all 6 formats, non-aligned rows/M and padded strides.
+    // 1. Dense simdgroup_matrix MMA across all 7 formats, non-aligned rows/M and padded strides.
     for (idx, &quant) in ALL_FORMATS.iter().enumerate() {
         let cols = if quant.block_size() == 32 { 288 } else { 512 };
         let rows = 37usize;
@@ -998,7 +998,7 @@ fn gguf_gemm_mma_and_grouped_mma_match_single_row_for_all_seven_formats() {
     }
 
     // 2. Hybrid grouped MoE MMA exercising count = 0, 1, 2, 4 (register path) and 6, 7, 20 (MMA +
-    //    multi-tile base += 16 path) across all 6 formats.
+    //    multi-tile base += 16 path) across all 7 formats.
     let n_tokens = 20usize;
     let top_k = 2usize;
     let n_expert = 7usize;
@@ -1268,7 +1268,7 @@ fn gguf_gemm_mma64_and_grouped_mma_wide_buckets_match_cpu_for_all_seven_formats(
     let ctx = MetalContext::new().expect("Metal context");
 
     // 1. Wide-M dense MMA64 (rows=640, m=71 -> 20*2 = 40 >= 40 TGs) and small-row fallback
-    //    (rows=32, m=64 -> gguf_gemm16) across all 6 formats, plus non-finite scale refusal.
+    //    (rows=32, m=64 -> gguf_gemm16) across all 7 formats, plus non-finite scale refusal.
     for (idx, &quant) in ALL_FORMATS.iter().enumerate() {
         let cols = if quant.block_size() == 32 { 288 } else { 512 };
         for &(rows, m) in &[(640usize, 71usize), (32usize, 64usize)] {
@@ -1462,7 +1462,7 @@ fn gguf_gemm_mma64x64_256t_matches_cpu_for_all_seven_formats() {
     let ctx = MetalContext::new().expect("Metal context");
 
     // Wide-MN 256-thread dense MMA64x64 (rows=1285, m=71 -> 21*2 = 42 >= 40 TGs, non-multiple
-    // of 64 tail in both M and N) across all 6 formats.
+    // of 64 tail in both M and N) across all 7 formats.
     for (idx, &quant) in ALL_FORMATS.iter().enumerate() {
         let cols = if quant.block_size() == 32 { 288 } else { 512 };
         let rows = 1285usize;
