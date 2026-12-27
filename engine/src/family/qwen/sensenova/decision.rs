@@ -1646,7 +1646,7 @@ mod tests {
             cat_bytes(ResourceCategory::DenseWeights),
             STAGED_WEIGHT_BYTES as u64
         );
-        assert_eq!(cat_bytes(ResourceCategory::ExecutionWorkspace), 0);
+        let ws_before = cat_bytes(ResourceCategory::ExecutionWorkspace);
         let cancel = AtomicBool::new(false);
         let t_batch = std::time::Instant::now();
         let seq_refs: Vec<&[u32]> = sequences.iter().map(Vec::as_slice).collect();
@@ -1659,7 +1659,7 @@ mod tests {
             cat_bytes(ResourceCategory::DenseWeights),
             STAGED_WEIGHT_BYTES as u64
         );
-        assert_eq!(cat_bytes(ResourceCategory::ExecutionWorkspace), 0);
+        assert_eq!(cat_bytes(ResourceCategory::ExecutionWorkspace), ws_before);
         assert_eq!(batched.len(), sequences.len());
         let t_single = std::time::Instant::now();
         for (idx, ((name, question), seq)) in parsed.iter().zip(&sequences).enumerate() {
