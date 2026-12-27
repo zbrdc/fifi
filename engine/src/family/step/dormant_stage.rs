@@ -3086,6 +3086,22 @@ enum CandidateColdState {
 }
 
 #[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
+fn admit_to_ram_or_nvme(probe: &mut ColdAdmissionProbe, charge: u64) -> bool {
+    if charge <= probe.ram_budget_bytes && probe.ram_avail_bytes >= charge {
+        probe.ram_avail_bytes -= charge;
+        return true;
+    }
+    match probe.nvme_free_slots {
+        None => true,
+        Some(rem) if rem > 0 => {
+            probe.nvme_free_slots = Some(rem - 1);
+            true
+        }
+        Some(_) => false,
+    }
+}
+
+#[cfg_attr(not(any(test, feature = "native-cuda")), allow(dead_code))]
 fn simulate_admissible_demotions(
     mut probe: ColdAdmissionProbe,
     candidates: &[(u64, CandidateColdState)],
@@ -3109,41 +3125,18 @@ fn simulate_admissible_demotions(
                 if probe.peer_free_slots > 0 {
                     probe.peer_free_slots -= 1;
                     admitted += 1;
-                } else if probe.has_peer {
+                } else {
                     // Full peer slab spills 1 victim (up to full block) to ParkStore/NVMe.
-                    if probe.max_park_charge <= probe.ram_budget_bytes
-                        && probe.ram_avail_bytes >= probe.max_park_charge
-                    {
-                        probe.ram_avail_bytes -= probe.max_park_charge;
-                        admitted += 1;
-                    } else if match probe.nvme_free_slots {
-                        None => true,
-                        Some(rem) if rem > 0 => {
-                            probe.nvme_free_slots = Some(rem - 1);
-                            true
-                        }
-                        Some(_) => false,
-                    } {
+                    let charge = if probe.has_peer {
+                        probe.max_park_charge
+                    } else {
+                        *park_charge
+                    };
+                    if admit_to_ram_or_nvme(&mut probe, charge) {
                         admitted += 1;
                     } else {
                         break;
                     }
-                } else if *park_charge <= probe.ram_budget_bytes
-                    && probe.ram_avail_bytes >= *park_charge
-                {
-                    probe.ram_avail_bytes -= *park_charge;
-                    admitted += 1;
-                } else if match probe.nvme_free_slots {
-                    None => true,
-                    Some(rem) if rem > 0 => {
-                        probe.nvme_free_slots = Some(rem - 1);
-                        true
-                    }
-                    Some(_) => false,
-                } {
-                    admitted += 1;
-                } else {
-                    break;
                 }
             }
         }
