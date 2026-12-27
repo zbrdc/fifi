@@ -122,13 +122,6 @@ pub(crate) mod moe_heat_tally;
 pub(crate) mod multi_row;
 pub(crate) mod pack_rows;
 pub(crate) mod paged_position;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the first caller is the device PLE step of the Flash-Next serve path"
-    )
-)]
 pub(crate) mod ple_block;
 #[cfg(test)]
 pub(crate) mod q6_f32;

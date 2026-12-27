@@ -74,6 +74,8 @@ use crate::family::step::moe;
 use crate::family::step::trunk_recipe::{Blocks, Model, Visit, layers};
 use crate::family::yarn_policy::YarnPolicy;
 
+#[cfg(all(test, feature = "native-cuda"))]
+mod gated_ngram_tests;
 mod prefill;
 mod sessions;
 
@@ -157,7 +159,10 @@ pub(crate) struct LoopStep<'a> {
     shared_ff: usize,
     has_gate: bool,
     head: &'a NativeWeight,
-    output_norm: &'a DeviceBuffer,
+    output_norm: Option<&'a DeviceBuffer>,
+    gated_site: Option<crate::family::step::site::GatedSpec>,
+    gdn_form: delta::GdnHeadsForm,
+    ngram: Option<crate::family::step::input_rows::LoopStepNgramRuntime>,
     softcap: Option<f32>,
     embed_norm_eps: Option<f32>,
     shape: LoopShape,
@@ -289,6 +294,9 @@ pub(crate) struct MixedSiteConfig {
 pub(crate) struct StepExtensions {
     pub(crate) streams: usize,
     pub(crate) mixed_site: Option<MixedSiteConfig>,
+    pub(crate) gated_site: Option<crate::family::step::site::GatedSpec>,
+    pub(crate) gdn_form: delta::GdnHeadsForm,
+    pub(crate) ngram: Option<crate::family::step::input_rows::LoopStepNgramSpec>,
     pub(crate) ffn_join: crate::family::step::ffn::Join,
     pub(crate) channel_delta: Option<crate::family::step::scratch::ChannelDeltaScratchSpec>,
     pub(crate) derived_weights: Option<CudaWeights>,
@@ -299,6 +307,9 @@ impl Default for StepExtensions {
         Self {
             streams: 1,
             mixed_site: None,
+            gated_site: None,
+            gdn_form: delta::GdnHeadsForm::default(),
+            ngram: None,
             ffn_join: crate::family::step::ffn::Join::Swiglu,
             channel_delta: None,
             derived_weights: None,
@@ -330,6 +341,24 @@ impl StepExtensions {
                     "{family}: Site::Mixed eps and magnitude must be finite and positive"
                 )));
             }
+        }
+        if let Some(g) = &self.gated_site {
+            if self.mixed_site.is_some() {
+                return Err(EngError::BadRequest(format!(
+                    "{family}: Site::Gated cannot be combined with Site::Mixed"
+                )));
+            }
+            if self.streams != g.branches {
+                return Err(EngError::BadRequest(format!(
+                    "{family}: Site::Gated requires {} streams, got {}",
+                    g.branches, self.streams
+                )));
+            }
+        }
+        if self.mixed_site.is_some() && self.ngram.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{family}: n-gram PLE rows cannot be combined with Site::Mixed"
+            )));
         }
         if let Some(d) = self.channel_delta
             && (d.time_step_rank == 0 || d.heads == 0 || d.width == 0)
@@ -385,15 +414,6 @@ fn resolve_step_whole_stack_residency(
         residency.host_mapped_bytes,
     )?;
     Ok((residency.host_mapped_bytes > 0).then_some(residency))
-}
-
-/// An F32 tensor the loader copied as read: the conv, `ssm_a`, the biases and every norm.
-fn side<'a>(
-    weights: &'a CudaWeights,
-    family: &'static str,
-    name: &str,
-) -> Result<&'a DeviceBuffer, EngError> {
-    crate::family::step::rows::raw(weights, family, name)
 }
 
 pub(super) use crate::family::step::dormant_exec::{bytes_range, floats, le_f32};
@@ -602,6 +622,23 @@ impl StepSpec {
             MAX_SPLITS
         }
     }
+}
+
+/// Returns whether a step configuration can back its attention planes with a shared CoW pool.
+fn cow_eligible_for(
+    cache_rows: usize,
+    is_packed: bool,
+    attn_slot_window: &[Option<usize>],
+    has_indexer: bool,
+    has_gated: bool,
+    has_ngram: bool,
+) -> bool {
+    cache_rows > 1
+        && !is_packed
+        && !attn_slot_window.iter().any(Option::is_some)
+        && !has_indexer
+        && !has_gated
+        && !has_ngram
 }
 
 /// Whether the active state's materialized rows belong entirely to the running execution.
@@ -1661,8 +1698,14 @@ impl<'a> LoopStep<'a> {
         let params = ctx.upload(&[0u8; STEP_PARAMS_BYTES])?;
         let (d, a, ff) = (delta_dims, attn_dims, shape.feed_forward);
         let dg = [d.key_dim, d.value_dim, d.conv_kernel, h, ff, a.row_splits];
-        let cow_eligible =
-            cache_rows > 1 && !is_packed && !attn_slot_window.iter().any(Option::is_some);
+        let cow_eligible = cow_eligible_for(
+            cache_rows,
+            is_packed,
+            &attn_slot_window,
+            spec.indexer.is_some(),
+            extensions.gated_site.is_some(),
+            extensions.ngram.is_some(),
+        );
         let derived_ring_rows = (crate::family::step::derived_state::enabled()
             && !q8_kv
             && !is_packed
@@ -1764,7 +1807,15 @@ impl<'a> LoopStep<'a> {
         // Take `expert_store` ONLY after every fallible allocation above succeeded so callers
         // (such as `serve.rs`'s `table > 0` fallback retry) retain it across `MemoryPlan` retries.
         let head = native(weights, family, "output.weight")?;
-        let output_norm = side(weights, family, "output_norm.weight")?;
+        let (output_norm, ngram_rt, gated_dims, ngram_dims) =
+            crate::family::step::input_rows::open_head_and_ngram(
+                &ctx,
+                weights,
+                &map,
+                (h, layers.len()),
+                extensions.gated_site.as_ref(),
+                extensions.ngram.clone(),
+            )?;
         let ones_router = ctx.upload(&le_f32(&vec![1.0; 2 * h]))?;
         let inv_freq = ctx.upload(&le_f32(&inv_freq_host))?;
         let (rows, moe) = prefill::open_rows_and_moe(
@@ -1780,6 +1831,8 @@ impl<'a> LoopStep<'a> {
             moe_dims,
             mamba_dims,
             &extensions,
+            gated_dims,
+            ngram_dims,
         )?;
         let mamba_scan = mamba_dims
             .map(|d| {
@@ -1830,6 +1883,9 @@ impl<'a> LoopStep<'a> {
             has_gate,
             head,
             output_norm,
+            gated_site: extensions.gated_site,
+            gdn_form: extensions.gdn_form,
+            ngram: ngram_rt,
             softcap,
             embed_norm_eps,
             state,
@@ -1897,7 +1953,21 @@ impl<'a> LoopStep<'a> {
     /// One token: `embed_row` is the gathered embedding row of the drawn token at `pos`.
     /// Enqueues the trunk and the head; the caller drains and reads [`Self::logits_row`].
     pub(crate) fn decode(&mut self, embed_row: &[f32], pos: usize) -> Result<(), EngError> {
-        self.decode_inner(embed_row, pos, None)
+        self.decode_inner(embed_row, pos, None, None)
+    }
+
+    /// One decode step with an explicit token ID for steps carrying n-gram PLE input rows.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "consumed by Slice 4B qwen4exp GGUF opener")
+    )]
+    pub(crate) fn decode_with_ngram_token(
+        &mut self,
+        embed_row: &[f32],
+        pos: usize,
+        token: u32,
+    ) -> Result<(), EngError> {
+        self.decode_inner(embed_row, pos, Some(token), None)
     }
 
     pub(crate) fn note_dormant_tokens(&mut self, p0: usize, toks: &[u32]) -> Result<(), EngError> {
@@ -1920,7 +1990,7 @@ impl<'a> LoopStep<'a> {
         pos: usize,
         trace: &mut Vec<Vec<f32>>,
     ) -> Result<(), EngError> {
-        self.decode_inner(embed_row, pos, Some(trace))
+        self.decode_inner(embed_row, pos, None, Some(trace))
     }
 
     pub(super) fn decode_heat_guard(&self) -> DecodeHeatGuard<'_> {
@@ -2076,6 +2146,8 @@ impl<'a> LoopStep<'a> {
         }
         let use_graph = !eval_active
             && !drv_seal
+            && self.gated_site.is_none()
+            && self.ngram.is_none()
             && !self.moe_heat_disables_graph()
             && step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), pos);
         if use_graph {
@@ -2132,20 +2204,30 @@ impl<'a> LoopStep<'a> {
         &mut self,
         embed_row: &[f32],
         pos: usize,
+        ngram_token: Option<u32>,
         trace: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<(), EngError> {
-        let h = self.shape.hidden;
-        if embed_row.len() != h {
-            return Err(EngError::BadRequest(
-                "the embed row length is not hidden".to_owned(),
-            ));
+        let w = self.stream_width();
+        if embed_row.len() != w {
+            return Err(EngError::BadRequest(format!(
+                "the embed row length {} is not stream width {w}",
+                embed_row.len()
+            )));
         }
-        ensure_rows(pos, 1, self.cache_rows)?;
-        self.ensure_cow_writable(pos, pos + 1)?;
-        self.record_tok(pos, None, embed_row)?;
+        crate::family::step::input_rows::stage_decode_ngram(
+            self.family,
+            self.ngram.as_ref(),
+            ngram_token,
+        )?;
+        ensure_rows(pos, 1, self.cache_rows).inspect_err(|_| self.clear_ngram())?;
+        self.ensure_cow_writable(pos, pos + 1)
+            .inspect_err(|_| self.clear_ngram())?;
+        self.record_tok(pos, ngram_token, embed_row)
+            .inspect_err(|_| self.clear_ngram())?;
         if trace.is_some() {
             let _drv = self.derived.scope(true, Some(pos + 1));
-            self.walk(&le_f32(embed_row), 1, pos, trace)?;
+            self.walk(&le_f32(embed_row), 1, pos, trace)
+                .inspect_err(|_| self.clear_ngram())?;
             self.head(0, self.dq)?;
             if self.derived.sync_changed() {
                 self.forget_records();
@@ -2155,11 +2237,13 @@ impl<'a> LoopStep<'a> {
             }
             return Ok(());
         }
-        self.feed(&le_f32(embed_row), 1, pos)?;
+        self.feed(&le_f32(embed_row), 1, pos)
+            .inspect_err(|_| self.clear_ngram())?;
         self.exec_decode_step(pos, false, |s| {
             s.visits(1, pos, None)?;
             s.head(0, s.dq)
         })
+        .inspect_err(|_| self.clear_ngram())
     }
 
     /// Drops the recorded steps: the next steps record again.
@@ -2174,7 +2258,28 @@ impl<'a> LoopStep<'a> {
     /// Gives the step the embedding table of the file, on the device: a decode step can then
     /// take a token id and leave the id of the largest logit, and prefill chunks can gather
     /// rows on the device via [`Self::prefill_tokens`].
+    pub(super) fn reject_gated_or_ngram(&self, op: &str) -> Result<(), EngError> {
+        if self.gated_site.is_some() || self.ngram.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{}: {op} is unsupported on gated/n-gram steps",
+                self.family
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn reject_ngram(&self, op: &str) -> Result<(), EngError> {
+        if self.ngram.is_some() {
+            return Err(EngError::BadRequest(format!(
+                "{}: {op} is unsupported on n-gram steps",
+                self.family
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn set_embedding(&mut self, table: EmbedTable) -> Result<(), EngError> {
+        self.reject_gated_or_ngram("device embedding tail")?;
         let cap = self.rows.piece_rows.max(1);
         let tail = Tail::from_shared_chunks(&self.ctx, Rc::new(table), self.shape.vocab, cap)?;
         self.tail = Some(tail);
@@ -2186,6 +2291,8 @@ impl<'a> LoopStep<'a> {
     pub(crate) fn takes_token_chunks(&self) -> bool {
         self.dormant.is_none()
             && self.embed_norm_eps.is_none()
+            && self.gated_site.is_none()
+            && self.ngram.is_none()
             && self.tail.as_ref().is_some_and(|t| t.chunk_capacity() > 0)
     }
 
@@ -2207,6 +2314,7 @@ impl<'a> LoopStep<'a> {
     /// Allocates multi-layout CUDA verify graphs, on-device per-row recurrent checkpoints,
     /// device tap staging, and batched verify logits/argmax scratch up to `max_drafts + 1` rows.
     pub(crate) fn enable_verify_spec(&mut self, max_drafts: usize) -> Result<(), EngError> {
+        self.reject_gated_or_ngram("speculative verify")?;
         let s = &self.shape;
         let v = VerifySpecState::allocate(&self.ctx, &self.state, max_drafts, s.hidden, s.vocab)?;
         self.verify_spec = Some(v);
@@ -2402,7 +2510,7 @@ impl<'a> LoopStep<'a> {
         p0: usize,
         trace: &mut Vec<Vec<f32>>,
     ) -> Result<(), EngError> {
-        let m = embed_rows.len() / self.shape.hidden;
+        let m = embed_rows.len() / self.stream_width();
         self.forget_records();
         self.walk(&le_f32(embed_rows), m, p0, Some(trace))
     }
@@ -2661,6 +2769,9 @@ impl<'a> LoopStep<'a> {
             cow.reset_in_place(&self.stream, pool.active_namespace())?;
         }
         self.state.reset(&self.stream)?;
+        if let Some(ng) = &self.ngram {
+            ng.reset(&self.stream)?;
+        }
         self.rows.core.cur.set(0);
         Ok(())
     }
@@ -2670,6 +2781,7 @@ impl<'a> LoopStep<'a> {
     /// so the new sequence has the bits it has after [`Self::reset`], and a sequence that
     /// returns to a kept state finds its rows below that position.
     pub(crate) fn reset_running(&mut self) -> Result<(), EngError> {
+        self.reject_ngram("reset_running")?;
         self.finish_moe_evict_mailbox_if_armed()?;
         if self.derived.reset() {
             self.forget_records();
@@ -2693,12 +2805,14 @@ impl<'a> LoopStep<'a> {
 
     /// The GDN state and the conv rings after `rows` positions, once the queued steps ran.
     pub(crate) fn keep(&self, rows: usize) -> Result<Kept, EngError> {
+        self.reject_ngram("keep")?;
         keep::keep(&self.state, &self.stream, rows)
     }
 
     /// Returns to a kept state. The copies land in the buffers the recorded steps name, so both
     /// records stay valid: the next decode step replays.
     pub(crate) fn put_back(&mut self, kept: &Kept) -> Result<(), EngError> {
+        self.reject_ngram("put_back")?;
         if self.derived.reset() {
             self.forget_records();
         }
@@ -3035,7 +3149,7 @@ mod step_extensions_tests {
                 heads: 40,
                 width: 5120,
             }),
-            derived_weights: None,
+            ..StepExtensions::default()
         };
         ext.validate("test")
             .expect("mixed+situ+channel_delta valid");

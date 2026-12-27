@@ -25,6 +25,8 @@ use crate::kernels::cuda::resident::mhc_route::{MhcAverageCall, MhcMergeCall, Mh
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::pack_rows::{PackRowsCall, PackSegment};
 #[cfg(feature = "native-cuda")]
+use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
+#[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::router::{RouterLogitsCall, RouterShape};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::{DeviceBuffer, DeviceRange};
@@ -80,7 +82,7 @@ pub(crate) struct Routed<'a> {
     pub(crate) normed: &'a DeviceBuffer,
     pub(crate) normed_q8: &'a DeviceBuffer,
     pub(crate) logits: &'a DeviceBuffer,
-    /// The branch input rows a route writes. It may be `normed`: the router has read those
+    /// The branch input rows a route writes. It may be `normed`: the router reads those
     /// rows by the time the input lands.
     pub(crate) input: &'a DeviceBuffer,
     pub(crate) cell: &'a DeviceBuffer,
@@ -299,6 +301,154 @@ impl Mixed<'_> {
     }
 }
 
+/// Quantizes `n` `h`-wide `f32` site-input rows into `q8_out` with checked byte math.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn quantize_site_input(
+    io: &StepIo<'_>,
+    input: &DeviceBuffer,
+    q8_out: &DeviceBuffer,
+    h: usize,
+    n: usize,
+) -> Result<(), EngError> {
+    let f32_bytes = n
+        .checked_mul(h)
+        .and_then(|v| v.checked_mul(F32))
+        .ok_or_else(|| {
+            EngError::BadRequest(format!("{}: site input byte count overflows", io.family))
+        })?;
+    let q8_bytes = q8_1_bytes(h, n).ok_or_else(|| {
+        EngError::BadRequest(format!("{}: site q8_1 byte count overflows", io.family))
+    })?;
+    io.ctx.quantize_q8_1_rows(
+        io.stream,
+        QuantizeCall {
+            x: input.range(0, f32_bytes)?,
+            y: q8_out.range(0, q8_bytes)?,
+            k: h,
+            ncols: n,
+        },
+    )
+}
+
+/// Static specification of a gated multi-stream residual site and its final head read.
+#[cfg(feature = "native-cuda")]
+#[derive(Clone, Debug)]
+pub(crate) struct GatedSpec {
+    pub(crate) branches: usize,
+    pub(crate) rank: usize,
+    /// `[norm, down, up]` tensor names for the final head site read (`inject: None`).
+    pub(crate) head_names: [String; 3],
+    /// Weight encoding for `[Mixer, Forward, Head]`.
+    pub(crate) dtypes: [HyperDtype; 3],
+}
+
+#[cfg(feature = "native-cuda")]
+impl GatedSpec {
+    /// Checks non-zero geometry and returns `branches * hidden`.
+    pub(crate) fn validate(&self, hidden: usize) -> Result<usize, EngError> {
+        if hidden == 0 || self.branches == 0 || self.rank == 0 {
+            return Err(EngError::BadRequest(format!(
+                "gated site requires positive hidden ({hidden}), branches ({}), and rank ({})",
+                self.branches, self.rank
+            )));
+        }
+        self.branches
+            .checked_mul(hidden)
+            .ok_or_else(|| EngError::BadRequest("gated site width overflows".to_owned()))
+    }
+
+    /// Builds a [`Gated`] view over `core.normed` and `rows`.
+    pub(crate) fn site<'a>(
+        &self,
+        family: &str,
+        hidden: usize,
+        eps: f32,
+        core: &'a super::scratch::Core,
+        rows: Option<&'a super::scratch::LoopStepGatedRows>,
+    ) -> Result<Gated<'a>, EngError> {
+        let rows = rows
+            .ok_or_else(|| EngError::BadRequest(format!("{family}: missing gated site scratch")))?;
+        Ok(Gated {
+            branches: self.branches,
+            hidden,
+            rank: self.rank,
+            eps,
+            input: &core.normed,
+            gate: &rows.gate,
+            normed: &rows.normed,
+            low: &rows.low,
+            mix: &rows.mix,
+        })
+    }
+
+    /// Weight encoding for `half`.
+    pub(crate) fn dtype(&self, half: super::walk::Half) -> HyperDtype {
+        self.dtypes[half as usize]
+    }
+}
+
+/// Resolves an optional [`GatedSpec`] into a [`Gated`] view and rejects an absent spec.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn gated_site_opt<'a>(
+    spec: Option<&GatedSpec>,
+    family: &str,
+    hidden: usize,
+    eps: f32,
+    core: &'a super::scratch::Core,
+    rows: Option<&'a super::scratch::LoopStepGatedRows>,
+) -> Result<Gated<'a>, EngError> {
+    let spec = spec.ok_or_else(|| {
+        EngError::BadRequest(format!("{family}: this step has no gated residual site"))
+    })?;
+    spec.site(family, hidden, eps, core, rows)
+}
+
+/// Resolves the [`HyperDtype`] for `half` on an optional [`GatedSpec`] and rejects an absent spec.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn gated_dtype_opt(
+    spec: Option<&GatedSpec>,
+    family: &str,
+    half: super::walk::Half,
+) -> Result<HyperDtype, EngError> {
+    spec.map(|s| s.dtype(half)).ok_or_else(|| {
+        EngError::BadRequest(format!("{family}: this step has no gated residual site"))
+    })
+}
+
+/// Dispatches either a gated head read or standard `output_norm.weight` head row.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_native_head_row(
+    io: &StepIo<'_>,
+    gated_spec: Option<&GatedSpec>,
+    output_norm: Option<&DeviceBuffer>,
+    gated_rows: Option<&super::scratch::LoopStepGatedRows>,
+    hidden: usize,
+    eps: f32,
+    head: &crate::kernels::cuda::NativeWeight,
+    softcap: Option<f32>,
+    core: &super::scratch::Core,
+    row: usize,
+) -> Result<(), EngError> {
+    if let Some(spec) = gated_spec {
+        let gated = spec.site(io.family, hidden, eps, core, gated_rows)?;
+        return gated_native_head_row(io, &gated, spec, head, softcap, core, row);
+    }
+    let output_norm = output_norm.ok_or_else(|| {
+        EngError::BadRequest(format!("{}: missing output_norm.weight", io.family))
+    })?;
+    super::dormant_exec::step_native_head_row(
+        io,
+        output_norm,
+        eps,
+        head,
+        softcap,
+        core,
+        row,
+        hidden,
+    )
+}
+
 /// The gated site of a model: `branches` streams of `hidden` values per row, the residual
 /// itself. The read norms the streams and mixes them through the low rank into the branch input,
 /// and writes the gate of every stream; the apply adds the branch output to each stream under
@@ -351,14 +501,38 @@ impl Gated<'_> {
         resid: &DeviceBuffer,
         n: usize,
     ) -> Result<(), EngError> {
-        let width = self.branches * self.hidden;
+        self.read_at(io, weights, resid, 0, n)
+    }
+
+    /// Reads `n` rows starting at `row_offset` from `resid`.
+    pub(crate) fn read_at(
+        &self,
+        io: &StepIo<'_>,
+        weights: GatedWeights<'_>,
+        resid: &DeviceBuffer,
+        row_offset: usize,
+        n: usize,
+    ) -> Result<(), EngError> {
+        let width = self
+            .branches
+            .checked_mul(self.hidden)
+            .ok_or_else(|| EngError::BadRequest("gated site width overflows".to_owned()))?;
+        let row_bytes = width
+            .checked_mul(F32)
+            .ok_or_else(|| EngError::BadRequest("gated site row bytes overflow".to_owned()))?;
+        let start = row_offset
+            .checked_mul(row_bytes)
+            .ok_or_else(|| EngError::BadRequest("gated site row offset overflows".to_owned()))?;
+        let len = n
+            .checked_mul(row_bytes)
+            .ok_or_else(|| EngError::BadRequest("gated site input bytes overflow".to_owned()))?;
         let gated = weights.inject.is_some();
         io.ctx.hyper_read(
             io.stream,
             HyperReadCall {
                 shape: self.shape(n),
                 eps: self.eps,
-                x: floats(resid, 0, n * width)?,
+                x: resid.range(start, len)?,
                 weights: HyperWeights {
                     dtype: weights.dtype,
                     norm: weights.norm,
@@ -399,6 +573,46 @@ impl Gated<'_> {
             },
         )
     }
+}
+
+/// Runs a gated head read (`inject: None`) on residual row `row`, projects via native `head`,
+/// and applies optional logit `softcap` into `core.logits`.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gated_native_head_row(
+    io: &StepIo<'_>,
+    gated: &Gated<'_>,
+    spec: &GatedSpec,
+    head: &crate::kernels::cuda::NativeWeight,
+    softcap: Option<f32>,
+    core: &super::scratch::Core,
+    row: usize,
+) -> Result<(), EngError> {
+    use super::rows::{Cuda, Device};
+    if !std::ptr::eq(gated.input, &core.normed) {
+        return Err(EngError::BadRequest(format!(
+            "{}: gated head input must alias core.normed",
+            io.family
+        )));
+    }
+    let weights = GatedWeights {
+        dtype: spec.dtypes[2],
+        norm: io.raw(&spec.head_names[0])?,
+        down: io.raw(&spec.head_names[1])?,
+        up: io.raw(&spec.head_names[2])?,
+        inject: None,
+    };
+    gated.read_at(io, weights, &core.resid[core.cur.get()], row, 1)?;
+    if !io.exact {
+        quantize_site_input(io, gated.input, &core.normed_q8, gated.hidden, 1)?;
+    }
+    io.project(head, core.normed_rows(), &core.logits, 1)?;
+    if let Some(cap) = softcap {
+        let vocab = Cuda::weight_rows(head);
+        let logits = floats(&core.logits, 0, vocab)?;
+        Cuda::softcap_in_place(io, logits, vocab, cap)?;
+    }
+    Ok(())
 }
 
 /// Static multi-stream hyper-connection site for arbitrary `branches` in `1..=16`: collapses

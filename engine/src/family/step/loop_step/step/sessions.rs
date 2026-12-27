@@ -443,6 +443,7 @@ impl LoopStep<'_> {
 
     /// Whether this step can host multiple sessions through [`crate::family::pooled_sessions::PooledSessions`].
     pub(crate) fn check_sessions(&self) -> Result<(), EngError> {
+        self.reject_gated_or_ngram("max_seqs above 1")?;
         if let Some(d) = &self.dormant {
             if d.mode() != DormantMode::Exact {
                 return Err(EngError::BadRequest(
@@ -1435,12 +1436,18 @@ impl LoopStep<'_> {
         self.finish_moe_heat_step(false)?;
 
         let final_resid = &self.rows.core.resid[self.rows.core.cur.get()];
+        let output_norm = self.output_norm.ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "{}: batched window decode requires output_norm.weight",
+                self.family
+            ))
+        })?;
         let drawn = finish_window_draw_and_status(
             &self.ctx,
             &self.stream,
             window,
             self.head,
-            self.output_norm,
+            output_norm,
             final_resid,
             &self.rows.core.normed,
             &self.rows.core.normed_q8,

@@ -119,13 +119,6 @@ pub(in crate::kernels::cuda) mod moe_heat_tally;
 pub(in crate::kernels::cuda) mod multi_row;
 pub(in crate::kernels::cuda) mod pack_rows;
 pub(in crate::kernels::cuda) mod paged_position;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the first caller is the device PLE step of the Flash-Next serve path"
-    )
-)]
 pub(in crate::kernels::cuda) mod ple_block;
 #[cfg(test)]
 pub(in crate::kernels::cuda) mod q6_f32;

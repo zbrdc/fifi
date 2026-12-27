@@ -32,6 +32,16 @@ fn f32_rows<'a, D: Device>(
     })
 }
 
+/// Numerical rule of a per-head gated DeltaNet layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum GdnHeadsForm {
+    /// GGML key/query L2 normalization and SiLU output gate.
+    #[default]
+    GgmlSilu,
+    /// Add-epsilon L2 normalization and sigmoid output gate (tiled key heads).
+    AddEpsSigmoid,
+}
+
 /// Geometry of a per-head gated DeltaNet recurrence launch across backends.
 #[derive(Clone, Copy)]
 pub(crate) struct HeadsShape {
@@ -46,6 +56,7 @@ pub(crate) struct HeadsShape {
     pub(crate) z_off: usize,
     pub(crate) beta_off: usize,
     pub(crate) alpha_off: usize,
+    pub(crate) form: GdnHeadsForm,
 }
 
 /// The weights and the widths of one delta-rule layer.
@@ -467,6 +478,20 @@ pub(crate) fn mix<D: Device>(
     n: usize,
     p0: usize,
 ) -> Result<(), EngError> {
+    mix_with_form(io, layer, rows, state, n, p0, GdnHeadsForm::GgmlSilu)
+}
+
+/// One delta-rule visit over `n` rows whose first row sits at `p0`, selecting the per-head
+/// normalization and output-gate convention.
+pub(crate) fn mix_with_form<D: Device>(
+    io: &StepIo<'_, D>,
+    layer: &Delta<'_, D>,
+    rows: &DeltaRows<'_, D>,
+    state: DeltaState<'_, D>,
+    n: usize,
+    p0: usize,
+    form: GdnHeadsForm,
+) -> Result<(), EngError> {
     let (vh, vd, conv_dim) = (layer.value_heads, layer.value_dim, layer.conv_dim);
     let (hidden, read_floats) = (D::weight_rows(layer.out), vh * vd);
     let read_f32 = f32_rows(io, rows.read.f32, "what it reads")?;
@@ -543,6 +568,7 @@ pub(crate) fn mix<D: Device>(
                     z_off: conv_dim,
                     beta_off: fused,
                     alpha_off: fused + vh,
+                    form,
                 },
                 conv,
                 proj,
@@ -758,6 +784,10 @@ fn mix_householder<D: Device>(
 /// partial acceptance rolls back on-device with zero trunk replay; a walk without them passes
 /// `None` and nothing is kept.
 #[cfg(feature = "native-cuda")]
+#[allow(
+    dead_code,
+    reason = "default GgmlSilu wrapper retained alongside mix_checkpointed_with_form; cited in window-parity-sweep.md"
+)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mix_checkpointed(
     io: &StepIo<'_, super::rows::Cuda>,
@@ -769,8 +799,35 @@ pub(crate) fn mix_checkpointed(
     n: usize,
     p0: usize,
 ) -> Result<(), EngError> {
+    mix_checkpointed_with_form(
+        io,
+        layer,
+        rows,
+        state,
+        slot,
+        checkpoints,
+        n,
+        p0,
+        GdnHeadsForm::GgmlSilu,
+    )
+}
+
+/// [`mix_checkpointed`] with an explicit per-head normalization and output-gate convention.
+#[cfg(feature = "native-cuda")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mix_checkpointed_with_form(
+    io: &StepIo<'_, super::rows::Cuda>,
+    layer: &Delta<'_, super::rows::Cuda>,
+    rows: &DeltaRows<'_, super::rows::Cuda>,
+    state: DeltaState<'_, super::rows::Cuda>,
+    slot: usize,
+    checkpoints: Option<&super::state::DeltaCheckpoints>,
+    n: usize,
+    p0: usize,
+    form: GdnHeadsForm,
+) -> Result<(), EngError> {
     if n <= 1 || !matches!(layer.rule, Rule::Heads { .. }) {
-        return mix(io, layer, rows, state, n, p0);
+        return mix_with_form(io, layer, rows, state, n, p0, form);
     }
     let (vh, vd, conv_dim) = (layer.value_heads, layer.value_dim, layer.conv_dim);
     let (hidden, read_floats) = (
@@ -843,6 +900,7 @@ pub(crate) fn mix_checkpointed(
                 z_off: conv_dim,
                 beta_off: fused,
                 alpha_off: fused + vh,
+                form,
             },
             conv_out_row,
             proj_row,

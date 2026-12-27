@@ -85,7 +85,10 @@ pub(crate) trait Alloc {
 
     /// `count` f32 values.
     fn floats(&self, count: usize) -> Result<Self::Buf, EngError> {
-        self.bytes(count * size_of::<f32>())
+        let bytes = count.checked_mul(size_of::<f32>()).ok_or_else(|| {
+            EngError::BadRequest(format!("scratch float byte count overflows usize: {count}"))
+        })?;
+        self.bytes(bytes)
     }
 
     /// The q8_1 rows of `rows` rows of `width` values.
@@ -704,6 +707,24 @@ pub(crate) struct ChannelDeltaScratchSpec {
     pub(crate) width: usize,
 }
 
+/// Optional gated multi-stream hyper-connection scratch dimensions for a shared `LoopStep` arena.
+#[cfg(feature = "native-cuda")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LoopStepGatedDims {
+    pub(crate) branches: usize,
+    pub(crate) rank: usize,
+}
+
+/// Optional n-gram PLE input-row scratch dimensions for a shared `LoopStep` arena.
+#[cfg(feature = "native-cuda")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LoopStepNgramDims {
+    pub(crate) branches: usize,
+    pub(crate) embed: usize,
+    pub(crate) rows_per_token: usize,
+    pub(crate) row_bytes: usize,
+}
+
 /// Shape and feature specification for a shared `LoopStep` CUDA execution scratch arena.
 #[cfg(feature = "native-cuda")]
 #[derive(Clone, Copy)]
@@ -724,6 +745,29 @@ pub(crate) struct LoopStepScratchSpec {
     pub(crate) channel_delta: Option<ChannelDeltaScratchSpec>,
     pub(crate) indexer: Option<LoopStepIndexerDims>,
     pub(crate) moe: Option<super::moe::Dims>,
+    pub(crate) gated: Option<LoopStepGatedDims>,
+    pub(crate) ngram: Option<LoopStepNgramDims>,
+}
+
+/// Optional gated multi-stream hyper-connection scratch buffers (`input` aliases `core.normed`).
+#[cfg(feature = "native-cuda")]
+pub(crate) struct LoopStepGatedRows<B = DeviceBuffer> {
+    pub(crate) gate: B,
+    pub(crate) normed: B,
+    pub(crate) low: B,
+    pub(crate) mix: B,
+}
+
+/// Optional n-gram PLE input-row scratch buffers for a chunk walk.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct LoopStepNgramRows<B = DeviceBuffer> {
+    pub(crate) raw: B,
+    pub(crate) rows: B,
+    pub(crate) keys: B,
+    pub(crate) projected: B,
+    pub(crate) gated: B,
+    pub(crate) normed: B,
+    pub(crate) update: B,
 }
 
 /// Optional multi-stream mixed-site scratch buffers (`Site::Mixed`).
@@ -778,17 +822,38 @@ pub(crate) struct LoopStepScratch<B = DeviceBuffer> {
     pub(crate) channel_delta: Option<LoopStepChannelDeltaRows<B>>,
     pub(crate) indexer: Option<LoopStepIndexerRows<B>>,
     pub(crate) moe: Option<super::moe::Scratch<B>>,
+    pub(crate) gated: Option<LoopStepGatedRows<B>>,
+    pub(crate) ngram: Option<LoopStepNgramRows<B>>,
 }
 
-/// Declares all shared `LoopStep` execution scratch buffers across three lifetime classes:
+#[cfg(feature = "native-cuda")]
+fn checked_scratch_elems(what: &str, a: usize, b: usize) -> Result<usize, EngError> {
+    a.checked_mul(b)
+        .ok_or_else(|| EngError::BadRequest(format!("loop step scratch {what} overflows")))
+}
+
+#[cfg(feature = "native-cuda")]
+fn q8_act_or_gemm_bytes(width: usize, rows: usize) -> Result<usize, EngError> {
+    let q8_bytes = crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes(width, rows)
+        .ok_or_else(|| EngError::BadRequest("a q8 rows size overflows".to_owned()))?;
+    Ok(
+        q8_bytes.max(crate::kernels::cuda::prefill::gemm_q::gemm_q_act_bytes(
+            width, rows,
+        )?),
+    )
+}
+
+/// Declares all shared `LoopStep` execution scratch buffers across four lifetime classes:
 /// - Phase `(0, usize::MAX)` persistent: residual ping-pong, norms, branch outputs, `product_q8`,
-///   `fixup`, `logits`, `shortlist`, mHC routing buffers, and load-time-zeroed MoE buffers
+///   `fixup`, `logits`, `shortlist`, mHC/gated routing buffers, and load-time-zeroed MoE buffers
 ///   (`status`, `gated.1`, `shared` pinned automatically by [`ArenaCount::zeroed`]).
 /// - Phase `(1, 1)` mixer (Attention / Gated DeltaNet / QSA): `core.{proj, conv_out, read,
-///   read_q8}`, `attn_out`, `q_out`, `q8a`, `part`, `kv_q8`, and `indexer`.
+///   read_q8}`, `attn_out`, `q_out`, `q8a`, `part`, `kv_q8`, `channel_delta`, and `indexer`.
 /// - Phase `(2, 2)` FFN / MoE: `gu`, `act`, `q8f`, and non-zeroed `moe::Scratch` buffers.
+/// - Phase `(3, 3)` n-gram PLE input rows: `raw`, `rows`, `keys`, `projected`, `gated`, `normed`,
+///   and `update`.
 ///
-/// Mixer and FFN/MoE phases run sequentially within every layer and never overlap (even under
+/// Mixer, FFN/MoE, and n-gram PLE phases run sequentially and never overlap (even under
 /// `FIFI_CUDA_AUX_STREAM`, which overlaps only within-phase shared+routed FFN or Q/K/V work),
 /// and `prefill_compact_rows` borrows only one post-walk scratch buffer alongside Phase-0
 /// `resid` and `fixup`.
@@ -798,7 +863,6 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
     s: &LoopStepScratchSpec,
 ) -> Result<LoopStepScratch<A::Buf>, EngError> {
     use crate::kernels::cuda::prefill::attn_prefill::CPF_ATTN_PART_CAP;
-    use crate::kernels::cuda::prefill::gemm_q::gemm_q_act_bytes;
     use crate::kernels::cuda::resident::quantize_q8_1::q8_1_bytes;
 
     if s.streams == 0 {
@@ -812,6 +876,19 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
             super::site::MIXED,
             s.streams
         )));
+    }
+    if let Some(g) = s.gated {
+        if s.mixed_site {
+            return Err(EngError::BadRequest(
+                "loop_step scratch: Site::Gated cannot be combined with Site::Mixed".to_owned(),
+            ));
+        }
+        if s.streams != g.branches {
+            return Err(EngError::BadRequest(format!(
+                "loop_step scratch: Site::Gated requires {} streams, got {}",
+                g.branches, s.streams
+            )));
+        }
     }
     if let Some(d) = s.channel_delta
         && (d.time_step_rank == 0 || d.heads == 0 || d.width == 0)
@@ -839,8 +916,8 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
         },
         [(0, usize::MAX), (1, 1), (1, 1)],
     )?;
-    let (streams, routed, router_normed, router_q8, router_logits, route_cell, mixed_site) = a
-        .in_phase(0, usize::MAX, |a| {
+    let (streams, routed, router_normed, router_q8, router_logits, route_cell, mixed_site, gated) =
+        a.in_phase(0, usize::MAX, |a| {
             let mixed_site = s
                 .mixed_site
                 .then(|| {
@@ -848,6 +925,18 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
                         branch: a.floats(rows * h)?,
                         post: a.floats(rows * s.streams)?,
                         comb: a.floats(rows * s.streams * s.streams)?,
+                    })
+                })
+                .transpose()?;
+            let gated = s
+                .gated
+                .map(|g| {
+                    let width = checked_scratch_elems("gated width", g.branches, h)?;
+                    Ok::<_, EngError>(LoopStepGatedRows {
+                        gate: a.floats(checked_scratch_elems("gated gate", rows, g.branches)?)?,
+                        normed: a.floats(checked_scratch_elems("gated normed", rows, width)?)?,
+                        low: a.floats(checked_scratch_elems("gated low", rows, g.rank)?)?,
+                        mix: a.floats(checked_scratch_elems("gated mix", rows, width)?)?,
                     })
                 })
                 .transpose()?;
@@ -859,6 +948,7 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
                 a.floats(rows * 8)?,
                 a.floats(rows * 6)?,
                 mixed_site,
+                gated,
             ))
         })?;
     let (attn_out, q_out, q8a, part, kv_q8, channel_delta, indexer) = a.in_phase(1, 1, |a| {
@@ -895,7 +985,7 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
         Ok((
             a.floats(rows * s.q_width)?,
             a.floats(rows * s.q_width)?,
-            a.bytes(gemm_q_act_bytes(s.q_width, rows)?)?,
+            a.bytes(q8_act_or_gemm_bytes(s.q_width, rows)?)?,
             a.bytes(CPF_ATTN_PART_CAP)?,
             kv_q8,
             channel_delta,
@@ -910,9 +1000,26 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
         Ok((
             a.floats(rows * 2 * s.ff)?,
             a.floats(rows * s.ff)?,
-            a.bytes(gemm_q_act_bytes(s.ff, rows)?)?,
+            a.bytes(q8_act_or_gemm_bytes(s.ff, rows)?)?,
             moe,
         ))
+    })?;
+    let ngram = a.in_phase(3, 3, |a| {
+        s.ngram
+            .map(|ng| {
+                let width = checked_scratch_elems("ngram width", ng.branches, h)?;
+                let raw_rows = checked_scratch_elems("ngram raw rows", rows, ng.rows_per_token)?;
+                Ok::<_, EngError>(LoopStepNgramRows {
+                    raw: a.bytes(checked_scratch_elems("ngram raw", raw_rows, ng.row_bytes)?)?,
+                    rows: a.floats(checked_scratch_elems("ngram rows", rows, ng.embed)?)?,
+                    keys: a.floats(checked_scratch_elems("ngram keys", rows, width)?)?,
+                    projected: a.floats(checked_scratch_elems("ngram projected", rows, h)?)?,
+                    gated: a.floats(width)?,
+                    normed: a.floats(width)?,
+                    update: a.floats(checked_scratch_elems("ngram update", rows, width)?)?,
+                })
+            })
+            .transpose()
     })?;
     Ok(LoopStepScratch {
         core,
@@ -934,6 +1041,8 @@ pub(crate) fn declare_loop_step_scratch<A: PhasedAlloc>(
         channel_delta,
         indexer,
         moe,
+        gated,
+        ngram,
     })
 }
 
@@ -1162,6 +1271,8 @@ mod tests {
                         used: 8,
                         gated_shared: true,
                     }),
+                    gated: None,
+                    ngram: None,
                 },
             ),
             // Qwen4 / Flash-Next sparse-attention MoE geometry with QSA indexer.
@@ -1170,7 +1281,7 @@ mod tests {
                 LoopStepScratchSpec {
                     rows: 1024,
                     hidden: 2048,
-                    streams: 1,
+                    streams: 4,
                     ff: 1024,
                     proj_width: 12_288,
                     conv_width: 8192,
@@ -1195,6 +1306,16 @@ mod tests {
                         used: 8,
                         gated_shared: true,
                     }),
+                    gated: Some(LoopStepGatedDims {
+                        branches: 4,
+                        rank: 64,
+                    }),
+                    ngram: Some(LoopStepNgramDims {
+                        branches: 4,
+                        embed: 320,
+                        rows_per_token: 2,
+                        row_bytes: 90,
+                    }),
                 },
             ),
             // Dense hybrid LoopStep geometry (SenseNova).
@@ -1217,6 +1338,8 @@ mod tests {
                     channel_delta: None,
                     indexer: None,
                     moe: None,
+                    gated: None,
+                    ngram: None,
                 },
             ),
         ];
@@ -1257,6 +1380,52 @@ mod tests {
                 }
             }
         }
+
+        // Widths not divisible by MATRIX_ROW_PADDING (512) need more q8_1 bytes than gemm_q
+        // bytes; pin both q8a (phase 1) and q8f (phase 2) to >= q8_1_bytes(width, rows).
+        for (rows, width, expected) in [(8usize, 256usize, 4608usize), (32, 768, 36_864)] {
+            assert_eq!(q8_act_or_gemm_bytes(width, rows).unwrap(), expected);
+            let spec = LoopStepScratchSpec {
+                rows,
+                hidden: width,
+                streams: 1,
+                ff: width,
+                proj_width: width,
+                conv_width: width,
+                value_width: width,
+                q_width: width,
+                kv_width: width,
+                vocab: 64,
+                fixup: 0,
+                q8_kv: false,
+                mixed_site: false,
+                channel_delta: None,
+                indexer: None,
+                moe: None,
+                gated: None,
+                ngram: None,
+            };
+            let count = ArenaCount::default();
+            let _ = declare_loop_step_scratch(&count, &spec).expect("non-512 q8 scratch");
+            let p1_q8 = count
+                .tensors()
+                .iter()
+                .filter(|t| t.first == 1 && t.last == 1 && t.bytes == expected)
+                .count();
+            let p2_q8 = count
+                .tensors()
+                .iter()
+                .filter(|t| t.first == 2 && t.last == 2 && t.bytes == expected)
+                .count();
+            assert_eq!(
+                p1_q8, 2,
+                "rows={rows} width={width}: expected read_q8 and q8a == {expected} bytes"
+            );
+            assert_eq!(
+                p2_q8, 1,
+                "rows={rows} width={width}: expected q8f == {expected} bytes"
+            );
+        }
     }
 
     #[test]
@@ -1295,6 +1464,8 @@ mod tests {
                 used: 8,
                 gated_shared: true,
             }),
+            gated: None,
+            ngram: None,
         };
         let live_before = ctx.live_bytes();
         let (sc, planned) = open_loop_step_scratch(&ctx, &spec).expect("open loop step scratch");
@@ -1336,6 +1507,8 @@ mod tests {
             channel_delta: None,
             indexer: None,
             moe: None,
+            gated: None,
+            ngram: None,
         };
         let mixed = LoopStepScratchSpec {
             streams: super::super::site::MIXED,
@@ -1377,12 +1550,31 @@ mod tests {
             channel_delta: None,
             indexer: None,
             moe: None,
+            gated: None,
+            ngram: None,
         };
         let bad = [
             LoopStepScratchSpec { streams: 0, ..base },
             LoopStepScratchSpec {
                 streams: 2,
                 mixed_site: true,
+                ..base
+            },
+            LoopStepScratchSpec {
+                streams: 4,
+                mixed_site: true,
+                gated: Some(LoopStepGatedDims {
+                    branches: 4,
+                    rank: 16,
+                }),
+                ..base
+            },
+            LoopStepScratchSpec {
+                streams: 2,
+                gated: Some(LoopStepGatedDims {
+                    branches: 4,
+                    rank: 16,
+                }),
                 ..base
             },
             LoopStepScratchSpec {

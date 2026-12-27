@@ -12,16 +12,16 @@
 //! A block keeps two things between chunks: the token history the hash reads, and the convolution
 //! ring the kernels advance in place. A session restores both.
 //!
-//! The execution is CUDA-only today; a step on another device refuses input rows by name until a
+//! The execution is CUDA-only today. A step on another device refuses input rows by name until a
 //! block for it is implemented and qualified.
 
 // No step folds input rows in yet: the Qwen4 step is the first caller, and its tests reach the
 // provider and the gather until then.
 #![cfg_attr(
-    not(test),
+    not(any(test, feature = "native-cuda")),
     allow(
         dead_code,
-        reason = "the first step that folds input rows in is still to come"
+        reason = "the first step that folds input rows in is still to come on non-CUDA builds"
     )
 )]
 
@@ -262,7 +262,314 @@ use crate::kernels::cuda::resident::ple_block::{PleConvCall, PleGateCall, PleRow
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::row_add::{MAX_ROW_ADD_ELEMS, RowAddCall};
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::{CudaContext, DeviceRange, DeviceStream};
+use crate::kernels::cuda::{CudaContext, DeviceBuffer, DeviceRange, DeviceStream};
+
+/// Specification for a shared-step CUDA n-gram PLE input-row block.
+#[cfg(feature = "native-cuda")]
+#[derive(Clone)]
+pub(crate) struct LoopStepNgramSpec {
+    /// Logical visit index before which the n-gram block folds into the residual (`0` folds right
+    /// after `begin`, `k > 0` folds right after visit `k - 1`).
+    pub(crate) layer: usize,
+    pub(crate) branches: usize,
+    pub(crate) hidden: usize,
+    pub(crate) embed: usize,
+    pub(crate) rows_per_token: usize,
+    pub(crate) row_dim: usize,
+    pub(crate) row_bytes: usize,
+    pub(crate) conv_kernel: usize,
+    pub(crate) ngram: usize,
+    pub(crate) scale: f32,
+    pub(crate) dtype: DenseDtype,
+    /// `[key, value, norm_key, norm_query, norm_conv, conv]` raw tensor names in `CudaWeights`.
+    pub(crate) names: [String; 6],
+    pub(crate) source: std::sync::Arc<dyn NgramRowSource>,
+}
+
+/// Owned runtime state of a CUDA n-gram PLE input-row block inside a shared step.
+#[cfg(feature = "native-cuda")]
+pub(crate) struct LoopStepNgramRuntime {
+    pub(crate) spec: LoopStepNgramSpec,
+    ring: DeviceBuffer,
+    history: std::cell::RefCell<Vec<u32>>,
+    pending_tokens: std::cell::RefCell<Vec<u32>>,
+}
+
+#[cfg(feature = "native-cuda")]
+impl LoopStepNgramRuntime {
+    /// Validates `spec`, verifies all six raw tensors in `map`, and allocates the zeroed ring.
+    pub(crate) fn open(
+        ctx: &CudaContext,
+        spec: LoopStepNgramSpec,
+        layer_count: usize,
+        map: &super::rows::Map<'_>,
+    ) -> Result<Self, EngError> {
+        if spec.layer > layer_count {
+            return Err(EngError::BadRequest(format!(
+                "{}: n-gram layer {} exceeds {layer_count} visits",
+                map.family, spec.layer
+            )));
+        }
+        let width = spec
+            .branches
+            .checked_mul(spec.hidden)
+            .ok_or_else(|| EngError::BadRequest("the n-gram width overflows".to_owned()))?;
+        if width == 0 || !width.is_multiple_of(32) {
+            return Err(EngError::BadRequest(format!(
+                "{}: n-gram width {width} must be a positive multiple of 32",
+                map.family
+            )));
+        }
+        if spec.rows_per_token == 0
+            || spec.embed == 0
+            || spec.row_dim == 0
+            || spec.row_bytes == 0
+            || spec.conv_kernel < 2
+            || !spec.scale.is_finite()
+        {
+            return Err(EngError::BadRequest(format!(
+                "{}: invalid n-gram block geometry",
+                map.family
+            )));
+        }
+        if spec.rows_per_token.checked_mul(spec.row_dim) != Some(spec.embed) {
+            return Err(EngError::BadRequest(format!(
+                "{}: n-gram rows_per_token * row_dim must equal embed ({})",
+                map.family, spec.embed
+            )));
+        }
+        if spec.source.row_dim() != spec.row_dim || spec.source.row_bytes() != spec.row_bytes {
+            return Err(EngError::BadRequest(format!(
+                "{}: n-gram row source geometry does not match spec",
+                map.family
+            )));
+        }
+        for name in &spec.names {
+            map.raw(name)?;
+        }
+        let ring_elems = ring_len(width, spec.conv_kernel, spec.ngram)?;
+        let ring_bytes = ring_elems
+            .checked_mul(F32)
+            .ok_or_else(|| EngError::MemoryPlan("the n-gram ring bytes overflow".to_owned()))?;
+        let ring = ctx.upload(&vec![0u8; ring_bytes])?;
+        Ok(Self {
+            spec,
+            ring,
+            history: std::cell::RefCell::new(Vec::new()),
+            pending_tokens: std::cell::RefCell::new(Vec::new()),
+        })
+    }
+
+    /// Stages the token IDs for the next chunk walk.
+    pub(crate) fn stage_tokens(&self, tokens: &[u32]) {
+        let mut pending = self.pending_tokens.borrow_mut();
+        pending.clear();
+        pending.extend_from_slice(tokens);
+    }
+
+    /// Clears any staged chunk token IDs without advancing history.
+    pub(crate) fn clear_staged(&self) {
+        self.pending_tokens.borrow_mut().clear();
+    }
+
+    /// Zeros the convolution ring on `stream` and clears token history.
+    pub(crate) fn reset(&self, stream: &DeviceStream) -> Result<(), EngError> {
+        self.ring.zero_at(stream, 0, self.ring.bytes())?;
+        self.history.borrow_mut().clear();
+        self.pending_tokens.borrow_mut().clear();
+        Ok(())
+    }
+
+    /// Projects and folds staged n-gram rows from `cur` into `next` on `io.stream`.
+    pub(crate) fn fold_chunk(
+        &self,
+        io: &super::rows::StepIo<'_>,
+        scratch: &super::scratch::LoopStepNgramRows,
+        cur: &DeviceBuffer,
+        next: &DeviceBuffer,
+        n: usize,
+        eps: f32,
+    ) -> Result<(), EngError> {
+        let tokens = self.pending_tokens.borrow().clone();
+        if tokens.len() != n {
+            return Err(EngError::BadRequest(format!(
+                "{}: expected {n} staged n-gram tokens, got {}",
+                io.family,
+                tokens.len()
+            )));
+        }
+        let history = self.history.borrow().clone();
+        let batch = gather(&*self.spec.source, &history, &tokens)?;
+        if batch.rows_per_token != self.spec.rows_per_token || batch.row_dim != self.spec.row_dim {
+            return Err(EngError::BadRequest(format!(
+                "{}: gathered n-gram batch geometry does not match spec",
+                io.family
+            )));
+        }
+        scratch.raw.write_at_enqueue(io.stream, 0, &batch.bytes)?;
+        let width = self.spec.branches * self.spec.hidden;
+        let total_bytes = n
+            .checked_mul(width)
+            .and_then(|v| v.checked_mul(F32))
+            .ok_or_else(|| EngError::BadRequest("the n-gram residual bytes overflow".to_owned()))?;
+        let block = NgramBlock {
+            branches: self.spec.branches,
+            hidden: self.spec.hidden,
+            embed: self.spec.embed,
+            rows_per_token: self.spec.rows_per_token,
+            row_dim: self.spec.row_dim,
+            row_bytes: self.spec.row_bytes,
+            conv_kernel: self.spec.conv_kernel,
+            ngram: self.spec.ngram,
+            eps,
+            scale: self.spec.scale,
+            dtype: self.spec.dtype,
+            key: io.raw(&self.spec.names[0])?,
+            value: io.raw(&self.spec.names[1])?,
+            norm_key: io.raw(&self.spec.names[2])?,
+            norm_query: io.raw(&self.spec.names[3])?,
+            norm_conv: io.raw(&self.spec.names[4])?,
+            conv: io.raw(&self.spec.names[5])?,
+            raw: scratch.raw.range(0, scratch.raw.bytes())?,
+            rows: scratch.rows.range(0, scratch.rows.bytes())?,
+            keys: scratch.keys.range(0, scratch.keys.bytes())?,
+            projected: scratch.projected.range(0, scratch.projected.bytes())?,
+            gated: scratch.gated.range(0, scratch.gated.bytes())?,
+            normed: scratch.normed.range(0, scratch.normed.bytes())?,
+            update: scratch.update.range(0, scratch.update.bytes())?,
+            ring: self.ring.range(0, self.ring.bytes())?,
+        };
+        block.project(io.ctx, io.stream, n)?;
+        block.fold(
+            io.ctx,
+            io.stream,
+            cur.range(0, total_bytes)?,
+            next.range(0, total_bytes)?,
+            n,
+        )?;
+        *self.history.borrow_mut() = batch.history;
+        self.pending_tokens.borrow_mut().clear();
+        Ok(())
+    }
+
+    /// Folds staged n-gram rows between `core.resid[cur]` and `core.resid[cur ^ 1]`, flipping `cur`.
+    pub(crate) fn fold_core(
+        &self,
+        io: &super::rows::StepIo<'_>,
+        scratch: Option<&super::scratch::LoopStepNgramRows>,
+        core: &super::scratch::Core,
+        n: usize,
+        eps: f32,
+    ) -> Result<(), EngError> {
+        let scratch = scratch.ok_or_else(|| {
+            EngError::BadRequest(format!("{}: missing n-gram scratch buffers", io.family))
+        })?;
+        let (cur, next) = (core.cur.get(), core.cur.get() ^ 1);
+        self.fold_chunk(io, scratch, &core.resid[cur], &core.resid[next], n, eps)?;
+        core.cur.set(next);
+        Ok(())
+    }
+}
+
+/// Validates optional gated head tensors and opens an optional n-gram PLE runtime.
+#[cfg(feature = "native-cuda")]
+pub(crate) type HeadAndNgram<'a> = (
+    Option<&'a DeviceBuffer>,
+    Option<LoopStepNgramRuntime>,
+    Option<super::scratch::LoopStepGatedDims>,
+    Option<super::scratch::LoopStepNgramDims>,
+);
+
+#[cfg(feature = "native-cuda")]
+pub(crate) fn open_head_and_ngram<'a>(
+    ctx: &CudaContext,
+    weights: &'a crate::family::project::cuda::CudaWeights,
+    map: &super::rows::Map<'_>,
+    (hidden, layer_count): (usize, usize),
+    gated_site: Option<&super::site::GatedSpec>,
+    ngram: Option<LoopStepNgramSpec>,
+) -> Result<HeadAndNgram<'a>, EngError> {
+    let (output_norm, gated_dims) = match gated_site {
+        Some(spec) => {
+            spec.validate(hidden)?;
+            for name in &spec.head_names {
+                map.raw(name)?;
+            }
+            (
+                None,
+                Some(super::scratch::LoopStepGatedDims {
+                    branches: spec.branches,
+                    rank: spec.rank,
+                }),
+            )
+        }
+        None => (
+            Some(super::rows::raw(weights, map.family, "output_norm.weight")?),
+            None,
+        ),
+    };
+    let (ngram_rt, ngram_dims) = match ngram {
+        Some(spec) => {
+            let expected_branches = gated_site.map_or(1, |g| g.branches);
+            if spec.branches != expected_branches || spec.hidden != hidden {
+                return Err(EngError::BadRequest(format!(
+                    "{}: n-gram geometry ({}x{}) does not match step residual ({expected_branches}x{hidden})",
+                    map.family, spec.branches, spec.hidden
+                )));
+            }
+            let dims = super::scratch::LoopStepNgramDims {
+                branches: spec.branches,
+                embed: spec.embed,
+                rows_per_token: spec.rows_per_token,
+                row_bytes: spec.row_bytes,
+            };
+            let rt = LoopStepNgramRuntime::open(ctx, spec, layer_count, map)?;
+            (Some(rt), Some(dims))
+        }
+        None => (None, None),
+    };
+    Ok((output_norm, ngram_rt, gated_dims, ngram_dims))
+}
+
+/// Validates n-gram token presence and length before a prefill walk.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn validate_prefill_ngram(
+    family: &str,
+    ngram: Option<&LoopStepNgramRuntime>,
+    tokens: Option<&[u32]>,
+    rows: usize,
+) -> Result<(), EngError> {
+    match (ngram, tokens) {
+        (Some(_), None) => Err(EngError::BadRequest(format!(
+            "{family}: n-gram step requires token ids for prefill"
+        ))),
+        (Some(_), Some(nt)) if nt.len() != rows => Err(EngError::BadRequest(format!(
+            "{family}: n-gram token count {} does not match {rows} rows",
+            nt.len()
+        ))),
+        (None, Some(_)) => Err(EngError::BadRequest(format!(
+            "{family}: prefill_with_ngram_tokens called on non-n-gram step"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// Validates and stages a single token ID for a decode step carrying n-gram rows.
+#[cfg(feature = "native-cuda")]
+pub(crate) fn stage_decode_ngram(
+    family: &str,
+    ngram: Option<&LoopStepNgramRuntime>,
+    token: Option<u32>,
+) -> Result<(), EngError> {
+    let Some(ng) = ngram else {
+        return Ok(());
+    };
+    let tok = token.ok_or_else(|| {
+        EngError::BadRequest(format!("{family}: n-gram step requires a token id"))
+    })?;
+    ng.stage_tokens(&[tok]);
+    Ok(())
+}
 
 #[cfg(feature = "native-cuda")]
 const F32: usize = size_of::<f32>();
@@ -370,6 +677,13 @@ impl NgramBlock<'_> {
     /// The bytes of every buffer a chunk of `rows` tokens needs, aside from the tensors and the
     /// ring: the stored rows, the decoded rows, the keys, the value, the update, and the two
     /// single-token scratch rows. A step charges these to its workspace before it allocates.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "workspace charge helper retained for Slice 4B admission sizing"
+        )
+    )]
     pub(crate) fn workspace_bytes(&self, rows: usize) -> Result<u64, EngError> {
         let overflow = || EngError::MemoryPlan("the n-gram workspace overflows".to_owned());
         let width = self.checked_width().map_err(|_| overflow())?;

@@ -3133,8 +3133,35 @@ impl Device for Cuda {
             ],
         )?;
         // A few rows run the one-step rule row after row, so each has the bits of a step of its
-        // own.
-        if shape.m <= FEW_ROWS {
+        // own. AddEpsSigmoid uses gdn_scan_seq_form for every row count, matching GdnForm::FLASH_NEXT_GGUF.
+        if shape.form == delta::GdnHeadsForm::AddEpsSigmoid {
+            io.ctx.gdn_scan_seq_form(
+                io.stream,
+                GdnScanSeqCall {
+                    shape: ScanShape {
+                        m: shape.m,
+                        p0: shape.p0 as i64,
+                        ctx_tokens: shape.context,
+                        n_k_heads: shape.key_heads,
+                        n_v_heads: shape.value_heads,
+                        head_dim: shape.value_dim,
+                        conv_ld: shape.conv_ld,
+                        ld: shape.ld,
+                        z_off: shape.z_off,
+                        beta_off: shape.beta_off,
+                        alpha_off: shape.alpha_off,
+                    },
+                    eps: GDN_SCAN_EPS,
+                    conv,
+                    proj,
+                    weights: ScanWeights { a, dt_bias, norm_w },
+                    state,
+                    o_out: out,
+                    status: None,
+                },
+                GdnForm::FLASH_NEXT_GGUF,
+            )
+        } else if shape.m <= FEW_ROWS {
             io.ctx.gdn_delta(
                 io.stream,
                 CudaDeltaCall {
@@ -5790,6 +5817,12 @@ impl Device for Metal {
         state: MetalRange<'_>,
         out: MetalRange<'_>,
     ) -> Result<(), EngError> {
+        if shape.form != delta::GdnHeadsForm::GgmlSilu {
+            return Err(EngError::BadRequest(format!(
+                "{}: Metal gdn_delta does not yet implement {:?}",
+                io.family, shape.form
+            )));
+        }
         if shape.value_dim != METAL_GDN_HEAD_DIM {
             return Err(EngError::BadRequest(format!(
                 "{}: Metal gdn_delta requires value_dim == {METAL_GDN_HEAD_DIM}, got {}",

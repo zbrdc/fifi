@@ -26,7 +26,6 @@ use crate::EngError;
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::hyper::HyperDtype;
 #[cfg(feature = "native-cuda")]
-use crate::kernels::cuda::resident::quantize_q8_1::{QuantizeCall, q8_1_bytes};
 #[cfg(feature = "native-cuda")]
 use crate::kernels::cuda::resident::row_scale::RowScaleCall;
 use crate::weights::query_gate::GateFuse;
@@ -657,11 +656,13 @@ impl Layer {
                 halves.iter().flatten().collect()
             }
             Site::Gated { halves } => {
-                halves
-                    .iter()
-                    .flat_map(|half| &half[1..])
-                    .try_for_each(|matrix| map.native(matrix).map(drop))?;
-                halves.iter().map(|half| &half[0]).collect()
+                if self.norms.iter().any(Option::is_some) {
+                    return Err(EngError::BadRequest(format!(
+                        "{}: a gated site fuses its norm and requires norms: [None, None]",
+                        map.family
+                    )));
+                }
+                halves.iter().flatten().collect()
             }
             Site::PostNorm { post, scale, .. } => post.iter().chain(scale.iter()).collect(),
             Site::DepthAttention {
@@ -880,6 +881,10 @@ pub(crate) trait Model<D: Device = DefaultDevice> {
     /// The widths of the delta-rule layers and the rows of the per-channel rule.
     fn delta(&self) -> Result<(delta::Dims, Option<ChannelRows<'_, D>>), EngError> {
         unsupported(self.family(), "a delta-rule layer")
+    }
+    /// Per-head DeltaNet normalization and output-gate convention.
+    fn delta_heads_form(&self) -> delta::GdnHeadsForm {
+        delta::GdnHeadsForm::GgmlSilu
     }
     /// Optional on-device per-row recurrent checkpoints active during a multi-row verify walk.
     #[cfg(feature = "native-cuda")]
@@ -1143,6 +1148,93 @@ fn mixer_skips_q8<D: Device>(io: &StepIo<'_, D>, mixer: &Mixer, n: usize) -> boo
 }
 
 #[cfg(feature = "native-cuda")]
+fn check_site_input(
+    family: &str,
+    core: &Core,
+    input: &crate::kernels::cuda::DeviceBuffer,
+    input_hidden: usize,
+    h: usize,
+    label: &str,
+) -> Result<(), EngError> {
+    if input_hidden != h || !std::ptr::eq(input, &core.normed) {
+        return Err(EngError::BadRequest(format!(
+            "{family}: {label} site input must alias core.normed with width {h} (got {input_hidden})"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+fn quantize_site_if_needed<M: Model>(
+    m: &M,
+    io: &StepIo<'_>,
+    layer: &Layer,
+    half: Half,
+    input: &crate::kernels::cuda::DeviceBuffer,
+    n: usize,
+) -> Result<(), EngError> {
+    if !(half == Half::Mixer && mixer_skips_q8(&m.io(m.exact(n)), &layer.mixer, n)) {
+        site::quantize_site_input(io, input, &m.core().normed_q8, m.hidden(), n)?;
+    }
+    Ok(())
+}
+
+#[cfg(feature = "native-cuda")]
+fn read_gated_site<M: Model>(
+    m: &M,
+    io: &StepIo<'_>,
+    layer: &Layer,
+    half_names: &[String; 4],
+    half: Half,
+    cur: &crate::kernels::cuda::DeviceBuffer,
+    n: usize,
+) -> Result<(), EngError> {
+    let gated = m.gated_site()?;
+    check_site_input(
+        m.family(),
+        m.core(),
+        gated.input,
+        gated.hidden,
+        m.hidden(),
+        "gated",
+    )?;
+    let [norm, down, up, inject] = half_names;
+    let weights = GatedWeights {
+        dtype: m.gated_dtype(half)?,
+        norm: io.raw(norm)?,
+        down: io.raw(down)?,
+        up: io.raw(up)?,
+        inject: Some(io.raw(inject)?),
+    };
+    gated.read(io, weights, cur, n)?;
+    quantize_site_if_needed(m, io, layer, half, gated.input, n)
+}
+
+#[cfg(feature = "native-cuda")]
+fn read_static_hyper_site<M: Model>(
+    m: &M,
+    io: &StepIo<'_>,
+    layer: &Layer,
+    half_names: &[String; 4],
+    half: Half,
+    cur: &crate::kernels::cuda::DeviceBuffer,
+    n: usize,
+) -> Result<(), EngError> {
+    let sh = m.static_hyper_site()?;
+    check_site_input(
+        m.family(),
+        m.core(),
+        sh.input,
+        sh.hidden,
+        m.hidden(),
+        "static-hyper",
+    )?;
+    let [read_w, norm_w, _, _] = half_names;
+    sh.read(io, io.raw(read_w)?, Some(io.raw(norm_w)?), cur, n)?;
+    quantize_site_if_needed(m, io, layer, half, sh.input, n)
+}
+
+#[cfg(feature = "native-cuda")]
 impl<M: Model> Visits for Walk<'_, M> {
     fn input_rows(&mut self, visit: usize, n: usize, p0: usize) -> Result<(), EngError> {
         self.0.input_rows(visit, n, p0)
@@ -1270,56 +1362,11 @@ impl<M: Model> Visits for Walk<'_, M> {
                 (mixed.input.range(0, n * h * 4)?, None)
             }
             Site::Gated { halves } => {
-                let gated = m.gated_site()?;
-                let [norm, down, up, inject] = &halves[half as usize];
-                let weights = GatedWeights {
-                    dtype: m.gated_dtype(half)?,
-                    norm: io.raw(norm)?,
-                    down: io.raw(down)?,
-                    up: io.raw(up)?,
-                    inject: Some(io.raw(inject)?),
-                };
-                // The read writes the normed branch input, so a gated layer carries no norms.
-                gated.read(&io, weights, cur, n)?;
-                (gated.input.range(0, n * h * 4)?, None)
+                read_gated_site(m, &io, layer, &halves[half as usize], half, cur, n)?;
+                return m.tap(visit, half, Stage::Read);
             }
             Site::StaticHyper { halves } => {
-                let sh = m.static_hyper_site()?;
-                if sh.hidden != h || !std::ptr::eq(sh.input, &core.normed) {
-                    return Err(EngError::BadRequest(format!(
-                        "{}: static-hyper site input must alias core.normed with width {h} (got {})",
-                        m.family(),
-                        sh.hidden
-                    )));
-                }
-                let [read_w, norm_w, _, _] = &halves[half as usize];
-                sh.read(&io, io.raw(read_w)?, Some(io.raw(norm_w)?), cur, n)?;
-                if !(half == Half::Mixer && mixer_skips_q8(&m.io(m.exact(n)), &layer.mixer, n)) {
-                    let f32_bytes =
-                        n.checked_mul(h)
-                            .and_then(|v| v.checked_mul(4))
-                            .ok_or_else(|| {
-                                EngError::BadRequest(format!(
-                                    "{}: static-hyper input byte count overflows",
-                                    m.family()
-                                ))
-                            })?;
-                    let q8_bytes = q8_1_bytes(h, n).ok_or_else(|| {
-                        EngError::BadRequest(format!(
-                            "{}: static-hyper q8_1 byte count overflows",
-                            m.family()
-                        ))
-                    })?;
-                    io.ctx.quantize_q8_1_rows(
-                        io.stream,
-                        QuantizeCall {
-                            x: sh.input.range(0, f32_bytes)?,
-                            y: core.normed_q8.range(0, q8_bytes)?,
-                            k: h,
-                            ncols: n,
-                        },
-                    )?;
-                }
+                read_static_hyper_site(m, &io, layer, &halves[half as usize], half, cur, n)?;
                 return m.tap(visit, half, Stage::Read);
             }
             Site::DepthAttention { queries, seal, .. } => {
@@ -1384,7 +1431,7 @@ impl<M: Model> Visits for Walk<'_, M> {
                     // the bits of a one-row step, whether the walk keeps per-row checkpoints or
                     // not. A longer chunk is a prompt's: its rows take the chunk scan.
                     if n > 1 && (m.delta_checkpoints().is_some() || m.verify_window(n)) {
-                        delta::mix_checkpointed(
+                        delta::mix_checkpointed_with_form(
                             &io,
                             &resolved,
                             &rows,
@@ -1393,9 +1440,18 @@ impl<M: Model> Visits for Walk<'_, M> {
                             m.delta_checkpoints(),
                             n,
                             p0,
+                            m.delta_heads_form(),
                         )?;
                     } else {
-                        delta::mix(&io, &resolved, &rows, state, n, p0)?;
+                        delta::mix_with_form(
+                            &io,
+                            &resolved,
+                            &rows,
+                            state,
+                            n,
+                            p0,
+                            m.delta_heads_form(),
+                        )?;
                     }
                 }
                 Mixer::Mamba { slot, .. } => m.mamba(visit, *slot, n, p0)?,
@@ -1734,7 +1790,15 @@ impl<M: Model<D>, D: Device> Visits for DeviceWalk<'_, M, D> {
                         ..core.delta_rows_for::<D>()
                     };
                     let state = m.state().delta_for::<D>(*slot, &resolved)?;
-                    delta::mix(&io, &resolved, &rows, state, n, p0)?;
+                    delta::mix_with_form(
+                        &io,
+                        &resolved,
+                        &rows,
+                        state,
+                        n,
+                        p0,
+                        m.delta_heads_form(),
+                    )?;
                 }
                 Mixer::Mamba { slot, .. } => m.mamba(visit, *slot, n, p0)?,
                 Mixer::None => {}

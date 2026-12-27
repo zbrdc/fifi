@@ -16,8 +16,8 @@ use crate::family::step::layout::QsaIndexerSpec;
 use crate::family::step::recipe::{Layer, Mixer, Model, Walk};
 use crate::family::step::rows::{FEW_ROWS, Out as StepOut, Rows as StepRows, StepIo};
 use crate::family::step::scratch::{
-    Core, LoopStepIndexerDims as IndexerScratch, LoopStepScratch, LoopStepScratchSpec,
-    open_loop_step_scratch,
+    Core, LoopStepGatedDims, LoopStepIndexerDims as IndexerScratch, LoopStepNgramDims,
+    LoopStepScratch, LoopStepScratchSpec, open_loop_step_scratch,
 };
 use crate::family::step::spec_host::{
     StepModelHost, TappedStep, VerifySpecState, can_run_verify_spec_host,
@@ -26,8 +26,9 @@ use crate::family::step::spec_host::{
     verify_rows_tapped_model,
 };
 use crate::family::step::state::{DeltaCheckpoints, State};
-use crate::family::step::walk::{self, Half};
+use crate::family::step::walk::{self, Half, Visits};
 use crate::family::step::{attend, delta, ffn, site};
+use crate::kernels::cuda::resident::hyper::HyperDtype;
 use crate::weights::GgufHeader;
 
 /// Rows of one chunk unless the admitted geometry selects another size
@@ -121,6 +122,8 @@ pub(super) fn open_rows_and_moe(
     moe_dims: Option<moe::Dims>,
     mamba_dims: Option<crate::family::step::mamba::MambaDims>,
     ext: &super::StepExtensions,
+    gated: Option<LoopStepGatedDims>,
+    ngram: Option<LoopStepNgramDims>,
 ) -> Result<(Rows, Option<(moe::Dims, moe::Scratch)>), EngError> {
     let h = shape.hidden;
     let ff = shape.feed_forward.max(dense_ff).max(shared_ff);
@@ -152,6 +155,8 @@ pub(super) fn open_rows_and_moe(
         channel_delta: ext.channel_delta,
         indexer,
         moe: moe_dims,
+        gated,
+        ngram,
     };
     let (mut sc, _) = open_loop_step_scratch(ctx, &spec)?;
     let moe = moe_dims.zip(sc.moe.take());
@@ -166,11 +171,50 @@ pub(super) fn open_rows_and_moe(
 }
 
 impl LoopStep<'_> {
-    /// The prompt: `embed_rows` holds `[m][hidden]`, token `t` at position `p0 + t`. Every
-    /// chunk walks the 56 visits; the head runs on the last row, so `logits_row` is the next
+    /// Row width of external embeddings. Keys off `gated_site` because `Site::Mixed` keeps
+    /// hidden-wide rows.
+    pub(super) fn stream_width(&self) -> usize {
+        self.shape.hidden * self.gated_site.as_ref().map_or(1, |g| g.branches)
+    }
+
+    pub(super) fn clear_ngram(&self) {
+        if let Some(ng) = &self.ngram {
+            ng.clear_staged();
+        }
+    }
+
+    pub(super) fn fold_ngram(&self, n: usize) -> Result<(), EngError> {
+        let Some(ng) = &self.ngram else {
+            return Ok(());
+        };
+        ng.fold_core(
+            &self.io(self.exact(n)),
+            self.rows.ngram.as_ref(),
+            &self.rows.core,
+            n,
+            self.shape.eps,
+        )
+    }
+
+    /// The prompt: `embed_rows` holds `[m][stream_width]`, token `t` at position `p0 + t`. Every
+    /// chunk walks the visits; the head runs on the last row, so `logits_row` is the next
     /// token's row, as after a decode step.
     pub(crate) fn prefill(&mut self, embed_rows: &[f32], p0: usize) -> Result<(), EngError> {
-        self.prefill_with(embed_rows, &[], p0)
+        self.prefill_with(embed_rows, &[], None, p0)
+    }
+
+    /// Prompt prefill with explicit token IDs for steps carrying n-gram PLE input rows.
+    #[cfg_attr(
+        not(test),
+        allow(dead_code, reason = "consumed by Slice 4B qwen4exp GGUF opener")
+    )]
+    pub(crate) fn prefill_with_ngram_tokens(
+        &mut self,
+        embed_rows: &[f32],
+        tokens: &[u32],
+        p0: usize,
+    ) -> Result<(), EngError> {
+        self.prefill_with(embed_rows, &[], Some(tokens), p0)
     }
 
     /// Token-id prompt prefill: gathers chunk embeddings directly on the device via
@@ -179,21 +223,27 @@ impl LoopStep<'_> {
         if tokens.is_empty() {
             return Err(EngError::BadRequest("the token chunk is empty".to_owned()));
         }
-        self.prefill_with(&[], tokens, p0)
+        self.prefill_with(&[], tokens, None, p0)
     }
 
     fn prefill_with(
         &mut self,
         embed_rows: &[f32],
         tokens: &[u32],
+        ngram_tokens: Option<&[u32]>,
         p0: usize,
     ) -> Result<(), EngError> {
         self.finish_moe_evict_mailbox_if_armed()?;
-        let h = self.shape.hidden;
+        let h = self.stream_width();
         let by_tok = !tokens.is_empty();
         let rows = if by_tok {
             let cap = self.tail.as_ref().map_or(0, super::Tail::chunk_capacity);
-            if cap == 0 || self.dormant.is_some() || self.embed_norm_eps.is_some() {
+            if cap == 0
+                || self.dormant.is_some()
+                || self.embed_norm_eps.is_some()
+                || self.gated_site.is_some()
+                || self.ngram.is_some()
+            {
                 return Err(EngError::BadRequest(format!(
                     "{}: prefill_tokens unavailable on this step",
                     self.family
@@ -203,11 +253,17 @@ impl LoopStep<'_> {
         } else {
             if embed_rows.is_empty() || !embed_rows.len().is_multiple_of(h) {
                 return Err(EngError::BadRequest(
-                    "the embed rows are empty or not whole hidden-wide rows".to_owned(),
+                    "the embed rows are empty or not whole stream-wide rows".to_owned(),
                 ));
             }
             embed_rows.len() / h
         };
+        crate::family::step::input_rows::validate_prefill_ngram(
+            self.family,
+            self.ngram.as_ref(),
+            ngram_tokens,
+            rows,
+        )?;
         // A chunk may regrow the workspace the recorded step holds: the next steps record again.
         self.forget_records();
         if !by_tok && let Some(d) = &self.dormant {
@@ -237,8 +293,12 @@ impl LoopStep<'_> {
                 drop(_drv);
                 self.derived.sync();
             } else {
+                if let (Some(ng), Some(nt)) = (&self.ngram, ngram_tokens) {
+                    ng.stage_tokens(&nt[cur..cur + m]);
+                }
                 let slice = &embed_rows[cur * h..(cur + m) * h];
-                self.walk(&le_f32(slice), m, chunk_p0, None)?;
+                self.walk(&le_f32(slice), m, chunk_p0, None)
+                    .inspect_err(|_| self.clear_ngram())?;
                 drop(_drv);
                 self.derived.sync();
                 if let Some(d) = &self.dormant {
@@ -259,7 +319,7 @@ impl LoopStep<'_> {
         )? {
             self.forget_records();
         }
-        self.head(m - 1, false)?;
+        self.head(m - 1, self.dq)?;
         self.finish_moe_heat_step(true)
     }
 
@@ -285,6 +345,13 @@ impl LoopStep<'_> {
         sampler_vocab: usize,
     ) -> Result<Vec<crate::family::scoring::CompactRow>, EngError> {
         self.finish_moe_evict_mailbox_if_armed()?;
+        self.reject_gated_or_ngram("prefill_compact_rows")?;
+        let output_norm = self.output_norm.ok_or_else(|| {
+            EngError::BadRequest(format!(
+                "{}: prefill_compact_rows requires output_norm.weight",
+                self.family
+            ))
+        })?;
         let h = self.shape.hidden;
         if embed_rows.is_empty()
             || !embed_rows.len().is_multiple_of(h)
@@ -336,7 +403,7 @@ impl LoopStep<'_> {
                     hidden,
                     d: h,
                     eps: self.shape.eps,
-                    output_norm: self.output_norm.range(0, h * F32)?,
+                    output_norm: output_norm.range(0, h * F32)?,
                     head: self.head,
                     scratch: scratch_buf.range(0, scratch_buf.bytes())?,
                     fixup: Some(
@@ -369,15 +436,17 @@ impl LoopStep<'_> {
 
     /// The output norm of residual row `row` and the head, into the logits row.
     pub(super) fn head(&self, row: usize, exact: bool) -> Result<(), EngError> {
-        crate::family::step::dormant_exec::step_native_head_row(
+        site::dispatch_native_head_row(
             &self.io(exact),
+            self.gated_site.as_ref(),
             self.output_norm,
+            self.rows.gated.as_ref(),
+            self.shape.hidden,
             self.shape.eps,
             self.head,
             self.softcap,
             &self.rows.core,
             row,
-            self.shape.hidden,
         )
     }
 
@@ -386,11 +455,12 @@ impl LoopStep<'_> {
         &self,
         trace: &mut Option<&mut Vec<Vec<f32>>>,
         buffer: &DeviceBuffer,
+        width: usize,
     ) -> Result<(), EngError> {
         let Some(trace) = trace.as_deref_mut() else {
             return Ok(());
         };
-        let mut bytes = vec![0u8; self.shape.hidden * F32];
+        let mut bytes = vec![0u8; width * F32];
         buffer.read_at(&self.stream, 0, &mut bytes)?;
         let row = bytes.as_chunks::<4>().0.iter();
         trace.push(row.map(|c| f32::from_le_bytes(*c)).collect());
@@ -443,14 +513,28 @@ impl LoopStep<'_> {
         mut trace: Option<&mut Vec<Vec<f32>>>,
     ) -> Result<(), EngError> {
         self.trace_active.set(trace.is_some());
-        let res = walk::visits(&mut Walk(self), m, p0, |_, half| {
-            let rows = match half {
-                Half::Mixer => &self.rows.core.mix_out,
-                Half::Forward => &self.rows.core.resid[self.rows.core.cur.get()],
-            };
-            self.snap(&mut trace, rows)
-        });
+        let mut walker = Walk(self);
+        let res = (|| {
+            walker.begin(m)?;
+            if self.ngram.as_ref().is_some_and(|ng| ng.spec.layer == 0) {
+                self.fold_ngram(m)?;
+            }
+            let range = walker.range();
+            walk::visits_in(&mut walker, range, m, p0, |_, half| {
+                let (rows, width) = match half {
+                    Half::Mixer => (&self.rows.core.mix_out, self.shape.hidden),
+                    Half::Forward => (
+                        &self.rows.core.resid[self.rows.core.cur.get()],
+                        self.stream_width(),
+                    ),
+                };
+                self.snap(&mut trace, rows, width)
+            })
+        })();
         self.trace_active.set(false);
+        if res.is_err() {
+            self.clear_ngram();
+        }
         res
     }
 
@@ -614,6 +698,17 @@ impl Model for LoopStep<'_> {
         )
     }
 
+    fn input_rows(&self, visit: usize, n: usize, _p0: usize) -> Result<(), EngError> {
+        if self
+            .ngram
+            .as_ref()
+            .is_some_and(|ng| visit + 1 == ng.spec.layer)
+        {
+            self.fold_ngram(n)?;
+        }
+        Ok(())
+    }
+
     fn delta(&self) -> Result<(delta::Dims, Option<delta::ChannelRows<'_>>), EngError> {
         let channels = self
             .rows
@@ -629,6 +724,10 @@ impl Model for LoopStep<'_> {
                 strengths: &c.strengths,
             });
         Ok((self.delta_dims, channels))
+    }
+
+    fn delta_heads_form(&self) -> delta::GdnHeadsForm {
+        self.gdn_form
     }
 
     fn mixed_site(&self) -> Result<site::Mixed<'_>, EngError> {
@@ -876,6 +975,21 @@ impl Model for LoopStep<'_> {
             cell: &rows.route_cell,
         })
     }
+
+    fn gated_site(&self) -> Result<site::Gated<'_>, EngError> {
+        site::gated_site_opt(
+            self.gated_site.as_ref(),
+            self.family,
+            self.shape.hidden,
+            self.shape.eps,
+            &self.rows.core,
+            self.rows.gated.as_ref(),
+        )
+    }
+
+    fn gated_dtype(&self, half: Half) -> Result<HyperDtype, EngError> {
+        site::gated_dtype_opt(self.gated_site.as_ref(), self.family, half)
+    }
 }
 
 impl StepModelHost for LoopStep<'static> {
@@ -887,6 +1001,7 @@ impl StepModelHost for LoopStep<'static> {
     }
     fn host_output_norm(&self) -> &DeviceBuffer {
         self.output_norm
+            .expect("gated steps reject StepModelHost verify")
     }
     fn host_head(&self) -> &NativeWeight {
         self.head
@@ -907,7 +1022,9 @@ impl StepModelHost for LoopStep<'static> {
         })
     }
     fn host_can_graph(&self, pos: usize) -> bool {
-        !self.moe_heat_disables_graph()
+        self.gated_site.is_none()
+            && self.ngram.is_none()
+            && !self.moe_heat_disables_graph()
             && super::step_can_capture_graph(self.dormant.as_deref(), self.active_cow.as_ref(), pos)
     }
     fn host_ensure_rows(&self, pos: usize, m: usize) -> Result<(), EngError> {
@@ -974,6 +1091,7 @@ impl TappedStep for LoopStep<'static> {
         pos: usize,
         taps: &mut FeatureTapBuffer,
     ) -> Result<(), EngError> {
+        self.reject_gated_or_ngram("feed_tapped")?;
         feed_tapped_model(self, embed_rows, pos, taps)?;
         self.finish_moe_heat_step(true)
     }
@@ -983,6 +1101,7 @@ impl TappedStep for LoopStep<'static> {
         pos: usize,
         taps: &mut FeatureTapBuffer,
     ) -> Result<Vec<f32>, EngError> {
+        self.reject_gated_or_ngram("decode_tapped")?;
         let out = self.with_decode_heat(|s| decode_tapped_model(s, embed_row, pos, taps))?;
         self.finish_moe_heat_step(false)?;
         Ok(out)
@@ -994,6 +1113,7 @@ impl TappedStep for LoopStep<'static> {
         taps: &mut FeatureTapBuffer,
         vocab: usize,
     ) -> Result<Option<u32>, EngError> {
+        self.reject_gated_or_ngram("decode_greedy_tapped")?;
         let out =
             self.with_decode_heat(|s| decode_greedy_tapped_model(s, embed_row, pos, taps, vocab))?;
         if out.is_some() {
@@ -1008,6 +1128,7 @@ impl TappedStep for LoopStep<'static> {
         taps: &mut FeatureTapBuffer,
         vocab: usize,
     ) -> Result<Option<Vec<u32>>, EngError> {
+        self.reject_gated_or_ngram("verify_rows_greedy_tapped")?;
         let out = self.with_decode_heat(|s| {
             verify_rows_greedy_tapped_model(s, embed_rows, pos, taps, vocab)
         })?;
@@ -1022,6 +1143,7 @@ impl TappedStep for LoopStep<'static> {
         pos: usize,
         taps: &mut FeatureTapBuffer,
     ) -> Result<Vec<Vec<f32>>, EngError> {
+        self.reject_gated_or_ngram("verify_rows_tapped")?;
         let out = self.with_decode_heat(|s| verify_rows_tapped_model(s, embed_rows, pos, taps))?;
         self.finish_moe_heat_step(false)?;
         Ok(out)
@@ -1038,6 +1160,7 @@ impl TappedStep for LoopStep<'static> {
         pos: usize,
         taps: &mut FeatureTapBuffer,
     ) -> Result<bool, EngError> {
+        self.reject_gated_or_ngram("verify_rows_device_only_tapped")?;
         let ran =
             self.with_decode_heat(|s| verify_rows_device_only_model(s, embed_rows, pos, taps))?;
         if ran {
