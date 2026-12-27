@@ -623,7 +623,7 @@ pub(crate) struct SplitKvLoadSpec<'a> {
 }
 
 /// Builds load-time [`NumericalTerms`] for a split-KV engine without depending on any disk tier,
-/// pool size, or backing mode. Returns `None` when `weights` is empty.
+/// pool size, or backing mode. Returns `None` for empty `weights`.
 #[cfg(any(test, feature = "native-cuda"))]
 pub(crate) fn split_kv_load_terms(
     weights: String,
@@ -668,7 +668,7 @@ pub(crate) fn split_kv_load_terms(
     })
 }
 
-/// Appends shared CUDA numerical switches (`fp_tc`, `sub256`, and optional DeltaNet scan flags).
+/// Appends shared CUDA GEMM numerical switches (`fp_tc`, `sub256`).
 #[cfg(feature = "native-cuda")]
 pub(crate) fn push_cuda_gemm_switches(
     switches: &mut Vec<String>,
@@ -679,7 +679,7 @@ pub(crate) fn push_cuda_gemm_switches(
     switches.push(format!("sub256={}", gemm_q::sub256_prefill_enabled(ctx)));
 }
 
-/// Appends DeltaNet prefill scan switches when the loaded layout carries DeltaNet layers.
+/// Appends DeltaNet prefill scan switches for layouts with DeltaNet layers.
 #[cfg(feature = "native-cuda")]
 pub(crate) fn push_cuda_delta_switches(switches: &mut Vec<String>) {
     use crate::kernels::cuda::{prefill::gdn_scan_seq, resident::gdn_conv};

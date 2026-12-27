@@ -922,7 +922,10 @@ impl StateSnapshot {
 
     /// Absolute position of the first stored row for attention visit `slot`.
     #[cfg_attr(
-        not(all(test, feature = "native-cuda")),
+        not(any(
+            all(test, feature = "native-cuda"),
+            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+        )),
         expect(dead_code, reason = "window metadata accessor for restore and tests")
     )]
     pub(crate) fn first_stored_row(&self, slot: usize) -> Option<usize> {
@@ -932,7 +935,10 @@ impl StateSnapshot {
     /// Verifies that this snapshot's canonical [`SnapshotShape`] matches `expected`, failing
     /// closed on any format, geometry, sliding-window, indexer, or position-encoding mismatch.
     #[cfg_attr(
-        not(test),
+        not(any(
+            test,
+            all(feature = "native-mlx", target_os = "macos", target_arch = "aarch64")
+        )),
         expect(
             dead_code,
             reason = "canonical shape guard for MLX/device restore and tests"

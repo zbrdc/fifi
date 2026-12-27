@@ -298,8 +298,8 @@ impl Shared {
     /// Publish the loaded arithmetic and placement separately before accepting jobs.
     fn publish_load_identity(&self, executor: &impl ExecutorOps) {
         *lock(&self.degradation) = executor.residency_degradation();
-        if let Some(terms) = executor.numerical_terms()
-            && crate::family::engine_identity::EngineIdentity::Enabled.on()
+        if crate::family::engine_identity::EngineIdentity::Enabled.on()
+            && let Some(terms) = executor.numerical_terms()
         {
             let identity = crate::family::execution_identity::EngineNumericalIdentity::new(terms);
             let _ = self.numerical_digest.set(identity.digest);
@@ -1873,9 +1873,6 @@ fn publish_loaded_metadata<E: ExecutorOps>(
             plan: plan.clone(),
             worker_piece_rows: prefill_chunk,
         });
-    }
-    if let Some(placement) = executor.expert_placement() {
-        let _ = shared.expert_placement.set(*placement);
     }
     if let Some(slot) = executor.accounting_slot() {
         // The parent issued this worker's commitment; carry its identity so a report can bind.
