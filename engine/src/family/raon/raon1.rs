@@ -227,13 +227,20 @@ impl Raon1Spec {
 
     /// Type and dims of one suffix. Every role pins the exact Q4_K_M type it was
     /// converted to, the down experts included, per layer.
-    #[allow(clippy::too_many_lines)]
+    ///
+    /// The two helpers partition all `Suffix` variants. The golden role-table test
+    /// checks every emitted variant and its shape.
     fn shape(self, layer: usize, suffix: Suffix) -> (GgufType, Vec<u64>) {
-        use GgufType::{F16, F32, Q4K, Q6K, Q80};
-        let h = self.hidden;
-        let w = self.proj_width();
-        let mix = self.mix_count();
-        match suffix {
+        self.shape_core_and_ssm(suffix)
+            .or_else(|| self.shape_mla_and_ffn(layer, suffix))
+            .unwrap_or_else(|| unreachable!("unhandled suffix {suffix:?}"))
+    }
+
+    /// Type and dims for norm, mHC, RDA, shared attention, and SSM tensors.
+    fn shape_core_and_ssm(self, suffix: Suffix) -> Option<(GgufType, Vec<u64>)> {
+        use GgufType::{F16, F32, Q6K, Q80};
+        let (h, w, mix) = (self.hidden, self.proj_width(), self.mix_count());
+        Some(match suffix {
             Suffix::AttnNorm | Suffix::FfnNorm => (F32, vec![h]),
             Suffix::HcAttnBase | Suffix::HcFfnBase => (F32, vec![mix]),
             Suffix::HcAttnFn | Suffix::HcFfnFn => (F16, vec![self.streams * h, mix]),
@@ -250,6 +257,15 @@ impl Raon1Spec {
             Suffix::SsmFA => (F16, vec![h, self.time_step_rank]),
             Suffix::SsmFB => (F16, vec![self.time_step_rank, w]),
             Suffix::SsmNorm => (F32, vec![self.head_dim]),
+            _ => return None,
+        })
+    }
+
+    /// Type and dims for MLA, MoE FFN, and dense FFN tensors.
+    fn shape_mla_and_ffn(self, layer: usize, suffix: Suffix) -> Option<(GgufType, Vec<u64>)> {
+        use GgufType::{F32, Q4K, Q6K, Q80};
+        let h = self.hidden;
+        Some(match suffix {
             Suffix::AttnQA => (Q6K, vec![h, self.q_lora]),
             Suffix::AttnQANorm => (F32, vec![self.q_lora]),
             Suffix::AttnQB => (Q80, vec![self.q_lora, self.heads * self.key_mla]),
@@ -265,7 +281,8 @@ impl Raon1Spec {
             Suffix::ExpProbsB => (F32, vec![self.experts]),
             Suffix::FfnGate | Suffix::FfnUp => (Q4K, vec![h, self.dense_inter]),
             Suffix::FfnDown => (Q6K, vec![self.dense_inter, h]),
-        }
+            _ => return None,
+        })
     }
 }
 
